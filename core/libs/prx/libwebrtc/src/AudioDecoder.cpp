@@ -41,12 +41,13 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
-#include <stdexcept>
-
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 
 namespace {
 
@@ -62,6 +63,17 @@ void DeleteFrame(void* frame) {
         throw std::invalid_argument(message);
     using Destructor = void(APS5_VABI*)(void*);
     reinterpret_cast<Destructor>(const_cast<void*>(destructor))(frame);
+}
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() { errno = savedErrno; }
+};
+
+bool WritableParseResult(WebRtcAudioDecoderParseResult* object) {
+    ErrnoGuard guard;
+    const GuestArena::HostWrite hostWrite(object, sizeof(*object));
+    return hostWrite.Open() && GuestWritable_nid_no_patch(object, sizeof(*object));
 }
 
 }
@@ -90,7 +102,7 @@ void APS5_VABI _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(WebRtcAu
     WebRtcAudioDecoderParseResult source{};
     if (!GuestPtr<WebRtcAudioDecoderParseResult>(other).CopyIn(source))
         throw std::invalid_argument("AudioDecoder::ParseResult move constructor requires a readable source");
-    if (!GuestWritable_nid_no_patch(other, sizeof(*other)) || !GuestWritable_nid_no_patch(result, sizeof(*result)))
+    if (!WritableParseResult(other) || !WritableParseResult(result))
         throw std::invalid_argument("AudioDecoder::ParseResult move constructor requires writable objects");
     void* const cleared = nullptr;
     const auto otherFrame = reinterpret_cast<std::uintptr_t>(other) + offsetof(WebRtcAudioDecoderParseResult, frame);

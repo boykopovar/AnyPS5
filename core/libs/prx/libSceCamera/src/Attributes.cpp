@@ -1,4 +1,5 @@
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include "prx/libc/include/General.hpp"
@@ -98,7 +99,8 @@ int APS5_VABI sceCameraGetAutoExposureGain(std::int32_t handle, std::uint32_t ch
     const int savedErrno = errno;
     if (option) {
         std::uint32_t size = 0;
-        const bool copiedIn = GuestCopyIn_nid_no_patch(&size, &option->sizeThis, sizeof(size));
+        const auto sizeField = reinterpret_cast<const std::uint8_t*>(option) + offsetof(CameraAutoExposureGainTarget, sizeThis);
+        const bool copiedIn = GuestCopyIn_nid_no_patch(&size, sizeField, sizeof(size));
         errno = savedErrno;
         if (!copiedIn || size != sizeof(CameraAutoExposureGainTarget)) return SCE_CAMERA_ERROR_PARAM;
     }

@@ -21,6 +21,7 @@ constexpr int SAVE_DATA_ERROR_NO_SPACE_FS = -2137063414;
 constexpr int SAVE_DATA_ERROR_INTERNAL = -2137063413;          // 0x809F000B
 constexpr int SAVE_DATA_ERROR_INVALID_LOGIN_USER = -2137063407;  // 0x809F0011
 constexpr int SAVE_DATA_ERROR_MEMORY_NOT_READY = -2137063406;  // 0x809F0012
+constexpr int SAVE_DATA_ERROR_NOT_SIGNED_IN = -2137030654;  // 0x809F8002
 
 constexpr std::uint32_t SAVE_DATA_MOUNT_MODE_RDONLY = 1;
 constexpr std::uint32_t SAVE_DATA_MOUNT_MODE_RDWR = 2;
@@ -28,6 +29,8 @@ constexpr std::uint32_t SAVE_DATA_MOUNT_MODE_CREATE = 4;
 constexpr std::uint32_t SAVE_DATA_MOUNT_MODE_CREATE2 = 32;
 constexpr std::uint32_t SAVE_DATA_UMOUNT_MODE_BACKUP = 0x10000;
 constexpr std::uint32_t SAVE_DATA_UMOUNT_MODE_BACKUP_FORCE = 0x1;
+constexpr std::uint32_t SAVE_DATA_UMOUNT_MODE_INVALIDATE = 0x2;
+constexpr std::uint32_t SAVE_DATA_PREPARE_MODE_MASK = 0x3;
 
 constexpr std::uint64_t SAVE_DATA_BLOCKS_MIN2 = 96;
 constexpr std::uint64_t SAVE_DATA_BLOCKS_MAX = 16384;
@@ -53,6 +56,13 @@ struct MountSlot {
     std::int32_t user_id = 0;
     std::string mount_point;
     std::string real_path;
+    std::int32_t resource = 0;
+    std::string transaction_dir;
+    bool committed = false;
+
+    std::string data_path() const {
+        return transaction_dir.empty() ? real_path : transaction_dir + "/save";
+    }
 };
 
 inline std::array<MountSlot, SAVE_DATA_MOUNT_SLOTS> g_slots;

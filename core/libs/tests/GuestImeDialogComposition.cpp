@@ -1,4 +1,5 @@
 #include "prx/libSceImeDialog/include/Api.hpp"
+#include "prx/libSceImeDialog/include/PadKeyboard.hpp"
 #include "SceTypes.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceIme/include/ImeKeyboardView.hpp"
@@ -29,6 +30,12 @@ void Publish(ImeHostInputKind kind, const char* text = "", std::int32_t start = 
     input.start = start;
     input.length = length;
     ImePublishInput_nid_postfix(input);
+}
+
+void PressPad(std::uint32_t buttons) {
+    ImePublishPad_nid_postfix({0, 128, 128, 0});
+    ImePublishPad_nid_postfix({buttons, 128, 128, 0});
+    ImePublishPad_nid_postfix({0, 128, 128, 0});
 }
 
 Param DialogParam(char16_t* buffer, std::uint32_t maxLength) {
@@ -112,12 +119,38 @@ void CheckEditKeysAndPad() {
     for (const auto kind : {ImeHostInputKind::Backspace, ImeHostInputKind::Delete, ImeHostInputKind::Left, ImeHostInputKind::Right, ImeHostInputKind::Home, ImeHostInputKind::End}) Publish(kind);
     auto view = View();
     Require(view.text == u"abc" && view.caret == 3 && view.preedit == u"ni", "an editing key acted while composing");
+    for (const auto buttons : {ImeDialog::PadButtonCross, ImeDialog::PadButtonSquare, ImeDialog::PadButtonL1,
+                               ImeDialog::PadButtonR1, ImeDialog::PadButtonL1 | ImeDialog::PadButtonSquare}) {
+        PressPad(buttons);
+        view = View();
+        Require(view.text == u"abc" && view.caret == 3 && view.preedit == u"ni", "a controller edit acted while composing");
+    }
     Publish(ImeHostInputKind::Preedit, "");
     Publish(ImeHostInputKind::Left);
     Publish(ImeHostInputKind::Backspace);
     view = View();
     Require(view.text == u"ac" && view.caret == 1, "editing keys do not work after the composition ends");
+    PressPad(ImeDialog::PadButtonSquare);
+    view = View();
+    Require(view.text == u"c" && view.caret == 0, "controller editing does not resume after the composition ends");
     Close();
+}
+
+void CheckPadFinish() {
+    for (const auto buttons : {ImeDialog::PadButtonR2, ImeDialog::PadButtonCircle}) {
+        char16_t buffer[16] = u"keep";
+        const Param param = DialogParam(buffer, 8);
+        Open(param);
+        Publish(ImeHostInputKind::Preedit, "ni", 2, 0);
+        PressPad(buttons);
+        Require(sceImeDialogGetStatus() == StatusRunning && View().preedit.empty(), "the controller finished the dialog while composing");
+        PressPad(buttons);
+        Require(sceImeDialogGetStatus() == StatusFinished, "the next controller press did not finish the dialog");
+        const auto expected = buttons == ImeDialog::PadButtonR2 ? EndStatusOk : EndStatusUserCanceled;
+        Require(EndStatus() == expected, "the controller returned the wrong end status");
+        Require(std::u16string(buffer) == u"keep", "the uncommitted composition reached the guest buffer");
+        Close();
+    }
 }
 
 void CheckClosing() {
@@ -185,6 +218,7 @@ int main() {
     CheckLifecycle();
     CheckCancel();
     CheckEditKeysAndPad();
+    CheckPadFinish();
     CheckClosing();
     CheckSelectionAndCaretOffsets();
     CheckMalformedPreedit();

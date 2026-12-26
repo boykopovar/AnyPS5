@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -21,10 +22,12 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <iostream>
 #include <mutex>
 #include <span>
+#include <string_view>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -362,6 +365,19 @@ bool WritesPending(std::uint64_t address, std::size_t bytes) {
     return recorder->PendingWriteOverlaps(address, bytes);
 }
 
+bool CountStagedCopies = false;
+
+std::array<std::uint64_t, 2> CopyTraceTotals() {
+    const auto* trace = AgcDriver::PerformanceTrace::Thread();
+    Require(trace != nullptr && AgcDriver::PerformanceTrace::Recording(), "storage flush ordering: copy-trace totals are disabled");
+    std::array<std::uint64_t, 2> totals{};
+    for (const auto& total : trace->Collect().totals) {
+        if (std::string_view(total.scope) == "Graphics.Copy") totals[0] += total.count;
+        if (std::string_view(total.scope) == "Graphics.Copy.bytes") totals[1] += total.count;
+    }
+    return totals;
+}
+
 void RunStoredAgain(AgcDriver::VulkanDevice& device, const GuestBlock& guest, std::size_t offset, std::size_t images, bool unrelated) {
     const auto first = guest.Address() + offset;
     const auto target = device.Target();
@@ -372,7 +388,15 @@ void RunStoredAgain(AgcDriver::VulkanDevice& device, const GuestBlock& guest, st
     }
     for (const auto& store : stores) device.Dispatch(store, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(StoreImageCode.data()));
     const std::string subject = "storage flush ordering, " + std::to_string(images) + (images == 1 ? " image" : " images") + (unrelated ? " under another stamped write" : "");
+    const bool traced = CountStagedCopies && images == 1 && !unrelated;
+    const auto copiesBefore = traced ? CopyTraceTotals() : std::array<std::uint64_t, 2>{};
     Require(AgcDriver::Graphics::StorageTexture::FlushPending(first, ImageBytes * images, nullptr, "test"), subject + " stored again in the open batch: the first store left no results pending");
+    if (traced) {
+        const auto copiesAfter = CopyTraceTotals();
+        const auto commands = copiesAfter[0] - copiesBefore[0];
+        const auto bytes = copiesAfter[1] - copiesBefore[1];
+        Require(commands == 2u && bytes == 2u * ImageBytes, subject + " staged write-back: expected 2 copy commands and " + std::to_string(2u * ImageBytes) + " copy bytes in the trace, got " + std::to_string(commands) + " and " + std::to_string(bytes));
+    }
     const auto& context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     const bool imported = AgcDriver::Graphics::ExistingHostImportFor(context, first, ImageBytes * images) != nullptr;
     const bool compared = imported && AgcDriver::Graphics::ComparedHostImportCovers(context, first, ImageBytes * images);
@@ -418,10 +442,43 @@ void RunStoredAloneAfterJoint(AgcDriver::VulkanDevice& device, const GuestBlock&
     Require(words[0] == Restored && words[FarDword] == Restored, what + "the newer texels did not land over the joint store");
 }
 
+void RunPartialKeptRanges(AgcDriver::VulkanDevice& device, const GuestBlock& guest) {
+    const auto first = guest.Address() + BlockBytes / 4u;
+    const auto target = device.Target();
+    const auto store = Compile(StoreImageCode, ImageUserData(first), target);
+    const auto restore = Compile(RestoreImageCode, ImageUserData(first), target);
+    device.Dispatch(store, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(StoreImageCode.data()));
+    const std::string what = "storage flush ordering, write-back with CPU-kept ranges: ";
+    Require(AgcDriver::Graphics::StorageTexture::FlushPending(first, ImageBytes, nullptr, "test"), what + "the initial image store left no results pending");
+    device.Dispatch(restore, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(RestoreImageCode.data()));
+    const auto keptBytes = std::min<std::size_t>(ShadowUnitBytes, ImageBytes);
+    const auto keptWords = keptBytes / sizeof(std::uint32_t);
+    auto* words = guest.Words() + (BlockBytes / 4u) / sizeof(std::uint32_t);
+    std::fill(words, words + keptWords, Overwritten);
+    const std::vector<std::uint32_t> outside(words + keptWords, words + ImageBytes / sizeof(std::uint32_t));
+    const auto copiesBefore = CopyTraceTotals();
+    Require(AgcDriver::Graphics::StorageTexture::FlushPending(first, ImageBytes, nullptr, "test"), what + "the second image store left no results pending");
+    const auto copiesAfter = CopyTraceTotals();
+    const auto copiedBytes = copiesAfter[1] - copiesBefore[1];
+    const auto expectedBytes = ImageBytes - keptBytes;
+    Require(copiedBytes == 2u * expectedBytes && copiedBytes < 2u * ImageBytes, what + "expected " + std::to_string(2u * expectedBytes) + " copied bytes across the kept ranges, got " + std::to_string(copiedBytes));
+    device.WaitIdle();
+    Require(std::all_of(words, words + keptWords, [](std::uint32_t word) { return word == Overwritten; }), what + "the CPU-kept range was changed by write-back");
+    for (std::size_t index = 0; index < outside.size(); ++index) {
+        const auto expected = keptWords + index == FarDword ? Restored : outside[index];
+        Require(words[keptWords + index] == expected, what + "dword " + std::to_string(keptWords + index) + " outside the CPU-kept blocks holds " + std::to_string(words[keptWords + index]) + " after write-back, expected " + std::to_string(expected));
+    }
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
+        CountStagedCopies = argc > 1 && std::string(argv[1]) == "--stored-again" && std::getenv("APS5_NO_HOST_IMPORT") != nullptr;
+        if (CountStagedCopies) {
+            AgcDriver::PerformanceTrace::BindThread("storage flush ordering copy trace");
+            AgcDriver::PerformanceTrace::SetOverlayTotals(true);
+        }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         const bool watched = AgcDriver::GuestMemory::WriteWatched();
@@ -431,6 +488,7 @@ int main(int argc, char** argv) {
             RunStoredAgain(*device, guest, BlockBytes / 8u * 5u, 2, false);
             RunStoredAgain(*device, guest, BlockBytes / 8u * 3u, 1, true);
             RunStoredAloneAfterJoint(*device, guest, BlockBytes / 8u * 5u);
+            if (CountStagedCopies) RunPartialKeptRanges(*device, guest);
             std::puts("storage flush ordering stored-again tests passed");
             return 0;
         }

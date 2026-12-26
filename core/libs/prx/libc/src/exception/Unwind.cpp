@@ -140,12 +140,30 @@ _Unwind_Reason_Code CallPersonality(Word personality, _Unwind_Action actions, _U
 #endif
     return (actions & _UA_SEARCH_PHASE) ? _URC_FATAL_PHASE1_ERROR : _URC_FATAL_PHASE2_ERROR;
 }
-#if defined(__linux__) || defined(__APPLE__)
-void SearchHeader(const Byte* header, Lookup& query);
 
+#if defined(__linux__)
+void* CallerUnwinder(void* returnAddress, const char* name, void* own) {
+    Dl_info caller {};
+    if (!dladdr(returnAddress, &caller) || !caller.dli_fname) return nullptr;
+    void* object = dlopen(caller.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+    if (!object) return nullptr;
+    void* found = dlsym(object, name);
+    dlclose(object);
+    return found == own ? nullptr : found;
+}
+
+void* HostUnwinder(void* returnAddress, const char* name, void* own) {
+    if (void* found = CallerUnwinder(returnAddress, name, own)) return found;
+    void* next = dlsym(RTLD_NEXT, name);
+    return next == own ? nullptr : next;
+}
+#endif
+
+#if defined(__linux__) || defined(__APPLE__)
 int FindFrame(dl_phdr_info* info, std::size_t, void* argument) {
     auto& query = *static_cast<Lookup*>(argument);
     const Byte* header = nullptr;
+    Word headerSize = 0;
     bool contains = false;
     for (unsigned i = 0; i < info->dlpi_phnum; ++i) {
         const auto& ph = info->dlpi_phdr[i];
@@ -154,33 +172,41 @@ int FindFrame(dl_phdr_info* info, std::size_t, void* argument) {
             contains = true;
             query.segment = start;
         }
-        if (ph.p_type == PT_GNU_EH_FRAME) header = reinterpret_cast<const Byte*>(start);
+        if (ph.p_type == PT_GNU_EH_FRAME) {
+            header = reinterpret_cast<const Byte*>(start);
+            headerSize = ph.p_memsz;
+        }
         if (ph.p_type == PT_LOAD && (ph.p_flags & PF_X)) query.text = start;
         if (ph.p_type == PT_LOAD && (ph.p_flags & PF_W)) query.data = start;
     }
-    if (!contains || !header || header[0] != 1) return 0;
-    SearchHeader(header, query);
+    if (!contains || !header || headerSize < 4 || Word(header) > ~Word(0) - headerSize || header[0] != 1) return 0;
+    if (!SearchEhFrameHeader(header, header + headerSize, query)) {
+        query.fde = nullptr;
+        query.fdeBegin = nullptr;
+        query.fdeEnd = nullptr;
+        query.cieBegin = nullptr;
+        query.cieEnd = nullptr;
+        return 1;
+    }
+    const Word fdeAddr = Word(query.fde);
+    for (unsigned i = 0; i < info->dlpi_phnum; ++i) {
+        const auto& ph = info->dlpi_phdr[i];
+        if (ph.p_type != PT_LOAD) continue;
+        const Word start = info->dlpi_addr + ph.p_vaddr;
+        if (fdeAddr >= start && fdeAddr - start < ph.p_memsz) {
+            query.fdeBegin = reinterpret_cast<const Byte*>(start);
+            query.fdeEnd = reinterpret_cast<const Byte*>(start + ph.p_memsz);
+            query.cieBegin = query.fdeBegin;
+            query.cieEnd = query.fdeEnd;
+            return 1;
+        }
+    }
+    query.fde = nullptr;
+    query.fdeBegin = nullptr;
+    query.fdeEnd = nullptr;
+    query.cieBegin = nullptr;
+    query.cieEnd = nullptr;
     return 1;
-}
-
-void SearchHeader(const Byte* header, Lookup& query) {
-    const Byte* p = header + 4;
-    Encoded(p, header[1], Word(header));
-    Word count = Encoded(p, header[2]);
-    if (header[3] == 255) return;
-    unsigned width = EncodingSize(header[3]);
-    const Byte* table = p;
-    Word lo = 0, hi = count;
-    while (lo < hi) {
-        Word mid = lo + (hi - lo) / 2;
-        p = table + mid * width * 2;
-        Word begin = Encoded(p, header[3], Word(header));
-        if (begin <= query.pc) lo = mid + 1; else hi = mid;
-    }
-    if (lo) {
-        p = table + (lo - 1) * width * 2 + width;
-        query.fde = reinterpret_cast<const Byte*>(Encoded(p, header[3], Word(header)));
-    }
 }
 
 #ifdef LIBC_UNWIND_FIND_OBJECT
@@ -221,6 +247,40 @@ void SetBases(Lookup& query, const ObjectBases& bases) {
         if (query.pc >= load.start && query.pc - load.start < load.size) query.segment = load.start;
 }
 
+void LookupInObject(const Byte* header, const ObjectBases& bases, Lookup& query) {
+    const Byte* headerEnd = nullptr;
+    const Word headerAddr = Word(header);
+    for (const auto& load : bases.loads) {
+        if (headerAddr >= load.start && headerAddr - load.start < load.size) {
+            headerEnd = reinterpret_cast<const Byte*>(load.start + load.size);
+            break;
+        }
+    }
+    if (!headerEnd || !SearchEhFrameHeader(header, headerEnd, query)) {
+        query.fde = nullptr;
+        query.fdeBegin = nullptr;
+        query.fdeEnd = nullptr;
+        query.cieBegin = nullptr;
+        query.cieEnd = nullptr;
+        return;
+    }
+    const Word fdeAddr = Word(query.fde);
+    for (const auto& load : bases.loads) {
+        if (fdeAddr >= load.start && fdeAddr - load.start < load.size) {
+            query.fdeBegin = reinterpret_cast<const Byte*>(load.start);
+            query.fdeEnd = reinterpret_cast<const Byte*>(load.start + load.size);
+            query.cieBegin = query.fdeBegin;
+            query.cieEnd = query.fdeEnd;
+            return;
+        }
+    }
+    query.fde = nullptr;
+    query.fdeBegin = nullptr;
+    query.fdeEnd = nullptr;
+    query.cieBegin = nullptr;
+    query.cieEnd = nullptr;
+}
+
 bool FindFrameFast(Lookup& query) {
     dl_find_object object {};
     if (_dl_find_object(reinterpret_cast<void*>(query.pc), &object) != 0 || object.dlfo_eh_frame == nullptr) return false;
@@ -234,7 +294,7 @@ bool FindFrameFast(Lookup& query) {
         auto found = bases.find(key);
         if (found != bases.end()) {
             SetBases(query, found->second);
-            SearchHeader(header, query);
+            LookupInObject(header, found->second, query);
             return true;
         }
     }
@@ -244,8 +304,8 @@ bool FindFrameFast(Lookup& query) {
         std::lock_guard lock(mutex);
         const auto found = bases.emplace(key, ObjectBases {probe.lookup.text, probe.lookup.data, std::move(probe.loads)}).first;
         SetBases(query, found->second);
+        LookupInObject(header, found->second, query);
     }
-    SearchHeader(header, query);
     return true;
 }
 #endif
@@ -258,12 +318,7 @@ bool DecodeCandidate(_Unwind_Context& context, Frame& frame, const Lookup& query
     Byte lsdaEncoding;
     if (!DecodeRange(frame, query, p, augmentation, lsdaEncoding)) return false;
     if (query.pc < frame.start || query.pc - frame.start >= frame.length) return false;
-    if (*augmentation == 'z') {
-        Word size = Uleb(p);
-        const Byte* end = p + size;
-        if (lsdaEncoding != 255) frame.lsda = Encoded(p, lsdaEncoding, query.data, frame.start, query.text);
-        p = end;
-    }
+    if (!DecodeFdeAugmentation(frame, query, p, augmentation, lsdaEncoding)) return false;
     frame.begin = p;
     context.region = frame.start;
     context.lsda = frame.lsda;
@@ -300,13 +355,38 @@ const FrameIndex& IndexFrames(const ImageKey& key, const Byte* begin, const Byte
             const Byte* cursor;
             const char* augmentation;
             Byte lsdaEncoding;
-            if (DecodeRange(candidate, Lookup {0, record}, cursor, augmentation, lsdaEncoding))
+            if (DecodeRange(candidate, Lookup {0, record, 0, 0, 0, end, begin, begin, end}, cursor, augmentation, lsdaEncoding))
                 index.emplace_back(candidate.start, record);
         }
         p = next;
     }
     std::sort(index.begin(), index.end());
     return index;
+}
+
+Word EffectiveSectionSize(const IMAGE_SECTION_HEADER& section) {
+    return EffectiveSectionSize(section.Misc.VirtualSize, section.SizeOfRawData);
+}
+
+bool SectionBounds(const Byte* base, const IMAGE_SECTION_HEADER& section, const Byte*& begin, const Byte*& end) {
+    return SectionBounds(base, section.VirtualAddress, section.Misc.VirtualSize, section.SizeOfRawData, begin, end);
+}
+
+bool SectionBoundsFor(const Byte* base, const IMAGE_NT_HEADERS64* nt, const Byte* ptr, const Byte*& begin, const Byte*& end) {
+    if (!base || !nt || !ptr) return false;
+    const auto* sections = IMAGE_FIRST_SECTION(nt);
+    const Word addr = Word(ptr);
+    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        const Byte* sectionBegin = nullptr;
+        const Byte* sectionEnd = nullptr;
+        if (!SectionBounds(base, sections[i], sectionBegin, sectionEnd)) continue;
+        if (addr >= Word(sectionBegin) && addr < Word(sectionEnd)) {
+            begin = sectionBegin;
+            end = sectionEnd;
+            return true;
+        }
+    }
+    return false;
 }
 
 const IMAGE_NT_HEADERS64* ImageHeaders(Word pc, const Byte*& base) {
@@ -359,7 +439,7 @@ bool VirtualUnwind(_Unwind_Context& context, Frame& frame) {
     bool dwarf = false;
     for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
         if (std::memcmp(sections[i].Name, ".ehmeta", 8) == 0 || std::memcmp(sections[i].Name, ".ehfram", 8) == 0) dwarf = true;
-        if (std::memcmp(sections[i].Name, ".sehgcc", 8) == 0 && sections[i].Misc.VirtualSize >= 2 * sizeof(PEXCEPTION_ROUTINE))
+        if (std::memcmp(sections[i].Name, ".sehgcc", 8) == 0 && EffectiveSectionSize(sections[i]) >= 2 * sizeof(PEXCEPTION_ROUTINE))
             personalities = reinterpret_cast<const PEXCEPTION_ROUTINE*>(base + sections[i].VirtualAddress);
     }
     if (dwarf && !personalities) return false;
@@ -439,17 +519,28 @@ struct CompactDwarfAttempt {
     Frame* frame;
     Lookup* query;
     const Byte* eh;
+    const Byte* ehEnd;
     Word base;
 };
 
 bool TryCompactDwarf(std::uint32_t ehOffset, void* user) {
     auto* attempt = static_cast<CompactDwarfAttempt*>(user);
+    if (!attempt->eh || !attempt->ehEnd || attempt->ehEnd <= attempt->eh) return false;
+    if (ehOffset >= static_cast<std::size_t>(attempt->ehEnd - attempt->eh)) return false;
     attempt->query->fde = attempt->eh + ehOffset;
+    attempt->query->fdeBegin = attempt->eh;
+    attempt->query->fdeEnd = attempt->ehEnd;
+    attempt->query->cieBegin = attempt->eh;
+    attempt->query->cieEnd = attempt->ehEnd;
     attempt->query->text = attempt->base;
     attempt->query->data = attempt->base;
     Frame decoded {};
     if (!DecodeCandidate(*attempt->context, decoded, *attempt->query)) {
         attempt->query->fde = nullptr;
+        attempt->query->fdeBegin = nullptr;
+        attempt->query->fdeEnd = nullptr;
+        attempt->query->cieBegin = nullptr;
+        attempt->query->cieEnd = nullptr;
         return false;
     }
     *attempt->frame = decoded;
@@ -463,7 +554,8 @@ bool AppleCompact(_Unwind_Context& context, Frame& frame, Lookup& query) {
     if (query.pc < base) return false;
     const std::span<const Byte> unwind{sections.unwind, static_cast<std::size_t>(sections.unwindSize)};
     const std::span<const Byte> eh = sections.eh == nullptr ? std::span<const Byte>{} : std::span<const Byte>{sections.eh, static_cast<std::size_t>(sections.ehSize)};
-    CompactDwarfAttempt attempt {&context, &frame, &query, sections.eh, base};
+    const Byte* ehEnd = sections.eh == nullptr ? nullptr : sections.eh + sections.ehSize;
+    CompactDwarfAttempt attempt {&context, &frame, &query, sections.eh, ehEnd, base};
     CompactEntry entry {};
     const auto target = static_cast<std::uint32_t>(query.pc - base);
     const auto status = ParseCompactUnwind(unwind, eh, target, TryCompactDwarf, &attempt, entry);
@@ -514,6 +606,7 @@ bool DecodeFrame(_Unwind_Context& context, Frame& frame) {
         unsigned long size = 0;
         const Byte* p = getsectiondata(static_cast<const mach_header_64*>(image.dli_fbase), "__TEXT", "__eh_frame", &size);
         if (!p) return false;
+        const Byte* begin = p;
         const Byte* end = p + size;
         while (end - p >= 8) {
             const Byte* record = p;
@@ -523,6 +616,10 @@ bool DecodeFrame(_Unwind_Context& context, Frame& frame) {
             const Byte* next = p + length;
             if (Read<std::uint32_t>(p)) {
                 query.fde = record;
+                query.fdeBegin = begin;
+                query.fdeEnd = end;
+                query.cieBegin = begin;
+                query.cieEnd = end;
                 frame = {};
                 if (DecodeCandidate(context, frame, query)) return true;
             }
@@ -542,39 +639,48 @@ bool DecodeFrame(_Unwind_Context& context, Frame& frame) {
     if (!nt) return false;
     const auto* sections = IMAGE_FIRST_SECTION(nt);
     for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
-        const Word start = Word(base) + sections[i].VirtualAddress;
-        if (query.pc >= start && query.pc - start < sections[i].Misc.VirtualSize) query.segment = start;
+        const Byte* sectionBegin = nullptr;
+        const Byte* sectionEnd = nullptr;
+        if (SectionBounds(base, sections[i], sectionBegin, sectionEnd) && query.pc >= Word(sectionBegin) && query.pc < Word(sectionEnd))
+            query.segment = Word(sectionBegin);
     }
     for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
         const auto& section = sections[i];
         if (std::memcmp(section.Name, ".ehmeta", 8) == 0) {
-            const Byte* metadata = base + section.VirtualAddress;
+            const Byte* metadata = nullptr;
+            const Byte* metadataEnd = nullptr;
+            if (!SectionBounds(base, section, metadata, metadataEnd) || static_cast<std::size_t>(metadataEnd - metadata) < sizeof(std::uint32_t)) return false;
             const Byte* header = base + Read<std::uint32_t>(metadata);
-            if (header[0] != 1 || header[3] == 255) return false;
-            const Byte* p = header + 4;
-            Encoded(p, header[1], Word(header));
-            const Word count = Encoded(p, header[2]);
-            const auto width = EncodingSize(header[3]);
-            const Byte* table = p;
-            Word lo = 0, hi = count;
-            while (lo < hi) {
-                const Word mid = lo + (hi - lo) / 2;
-                p = table + mid * width * 2;
-                if (Encoded(p, header[3], Word(header)) <= query.pc) lo = mid + 1;
-                else hi = mid;
+            const Byte* headerBegin = nullptr;
+            const Byte* headerEnd = nullptr;
+            if (!SectionBoundsFor(base, nt, header, headerBegin, headerEnd)) return false;
+            if (!SearchEhFrameHeader(header, headerEnd, query)) return false;
+            if (!SectionBoundsFor(base, nt, query.fde, query.fdeBegin, query.fdeEnd)) {
+                query.fde = nullptr;
+                query.fdeBegin = nullptr;
+                query.fdeEnd = nullptr;
+                query.cieBegin = nullptr;
+                query.cieEnd = nullptr;
+                return false;
             }
-            if (!lo) return false;
-            p = table + (lo - 1) * width * 2 + width;
-            query.fde = reinterpret_cast<const Byte*>(Encoded(p, header[3], Word(header)));
+            query.cieBegin = query.fdeBegin;
+            query.cieEnd = query.fdeEnd;
             return DecodeCandidate(context, frame, query);
         }
         if (std::memcmp(section.Name, ".ehfram", 8) != 0) continue;
-        const Byte* frames = base + section.VirtualAddress;
-        const ImageKey key {Word(base), nt->FileHeader.TimeDateStamp, nt->OptionalHeader.CheckSum, nt->OptionalHeader.SizeOfImage, section.VirtualAddress, section.Misc.VirtualSize};
-        const auto& index = IndexFrames(key, frames, frames + section.Misc.VirtualSize);
+        const Byte* frames = nullptr;
+        const Byte* framesEnd = nullptr;
+        if (!SectionBounds(base, section, frames, framesEnd)) continue;
+        const Word framesSize = static_cast<Word>(framesEnd - frames);
+        const ImageKey key {Word(base), nt->FileHeader.TimeDateStamp, nt->OptionalHeader.CheckSum, nt->OptionalHeader.SizeOfImage, section.VirtualAddress, framesSize};
+        const auto& index = IndexFrames(key, frames, framesEnd);
         auto found = std::upper_bound(index.begin(), index.end(), query.pc, [](Word pc, const std::pair<Word, const Byte*>& entry) { return pc < entry.first; });
         if (found == index.begin()) continue;
         query.fde = std::prev(found)->second;
+        query.fdeBegin = frames;
+        query.fdeEnd = framesEnd;
+        query.cieBegin = frames;
+        query.cieEnd = framesEnd;
         frame = {};
         if (DecodeCandidate(context, frame, query)) return true;
     }
@@ -741,6 +847,34 @@ bool Step(_Unwind_Context& context) {
     return true;
 }
 
+#ifdef __APPLE__
+constexpr std::size_t CleanupCapacity = 64;
+thread_local _Unwind_Exception* installedCleanups[CleanupCapacity] {};
+thread_local std::size_t installedCleanupCount {};
+
+void RecordCleanup(_Unwind_Exception* exception) {
+    if (installedCleanupCount == CleanupCapacity) {
+        std::memmove(installedCleanups, installedCleanups + 1, (CleanupCapacity - 1) * sizeof(*installedCleanups));
+        --installedCleanupCount;
+    }
+    installedCleanups[installedCleanupCount++] = exception;
+}
+
+bool HasCleanup(_Unwind_Exception* exception) {
+    return std::find(installedCleanups, installedCleanups + installedCleanupCount, exception) != installedCleanups + installedCleanupCount;
+}
+
+bool TakeCleanup(_Unwind_Exception* exception) {
+    for (std::size_t index = installedCleanupCount; index-- != 0;) {
+        if (installedCleanups[index] != exception) continue;
+        std::memmove(installedCleanups + index, installedCleanups + index + 1, (installedCleanupCount - index - 1) * sizeof(*installedCleanups));
+        --installedCleanupCount;
+        return true;
+    }
+    return false;
+}
+#endif
+
 _Unwind_Reason_Code PhaseTwo(_Unwind_Context context, _Unwind_Exception* exception) {
     for (unsigned depth = 0; depth < 65536; ++depth) {
         Frame frame; Rules rules;
@@ -762,6 +896,9 @@ _Unwind_Reason_Code PhaseTwo(_Unwind_Context context, _Unwind_Exception* excepti
             if (frame.personality) {
                 auto result = CallPersonality(frame.personality, actions, exception, &context);
                 if (result == _URC_INSTALL_CONTEXT) {
+#ifdef __APPLE__
+                    if (!(actions & _UA_HANDLER_FRAME)) RecordCleanup(exception);
+#endif
                     context.registers[7] += context.argumentsSize;
                     LibcRestoreRegisters(context.registers);
                 }
@@ -970,6 +1107,13 @@ bool LibcUnwindHasFrame_nid_no_patch(const std::uintptr_t* registers) {
 
 extern "C" {
 _Unwind_Reason_Code APS5_VABI _Unwind_RaiseException_nid_postfix(_Unwind_Exception* exception) {
+#if defined(__linux__)
+    if (!LibcException::Native(exception->exception_class)) {
+        using Raise = _Unwind_Reason_Code (*)(_Unwind_Exception*);
+        const auto raise = reinterpret_cast<Raise>(LibcUnwind::CallerUnwinder(__builtin_return_address(0), "_Unwind_RaiseException", reinterpret_cast<void*>(&_Unwind_RaiseException_nid_postfix)));
+        if (raise) return raise(exception);
+    }
+#endif
     _Unwind_Context start;
     LibcCaptureRegisters(start.registers);
     if (!LibcUnwind::Step(start)) return _URC_FATAL_PHASE1_ERROR;
@@ -992,10 +1136,13 @@ _Unwind_Reason_Code APS5_VABI _Unwind_RaiseException_nid_postfix(_Unwind_Excepti
 }
 
 [[noreturn]] void APS5_VABI _Unwind_Resume_nid_postfix(_Unwind_Exception* exception) {
+#ifdef __APPLE__
+    LibcUnwind::TakeCleanup(exception);
+#endif
 #if defined(__linux__)
     if (!LibcException::Native(exception->exception_class) && !exception->private_1) {
         using Resume = void (*)(_Unwind_Exception*);
-        const auto resume = reinterpret_cast<Resume>(dlsym(RTLD_NEXT, "_Unwind_Resume"));
+        const auto resume = reinterpret_cast<Resume>(LibcUnwind::HostUnwinder(__builtin_return_address(0), "_Unwind_Resume", reinterpret_cast<void*>(&_Unwind_Resume_nid_postfix)));
         if (!resume) std::abort();
         resume(exception);
     }
@@ -1008,6 +1155,13 @@ _Unwind_Reason_Code APS5_VABI _Unwind_RaiseException_nid_postfix(_Unwind_Excepti
 }
 
 _Unwind_Reason_Code APS5_VABI _Unwind_Resume_or_Rethrow_nid_postfix(_Unwind_Exception* exception) {
+#if defined(__linux__)
+    if (!LibcException::Native(exception->exception_class)) {
+        using Rethrow = _Unwind_Reason_Code (*)(_Unwind_Exception*);
+        const auto rethrow = reinterpret_cast<Rethrow>(LibcUnwind::CallerUnwinder(__builtin_return_address(0), "_Unwind_Resume_or_Rethrow", reinterpret_cast<void*>(&_Unwind_Resume_or_Rethrow_nid_postfix)));
+        if (rethrow) return rethrow(exception);
+    }
+#endif
     if (exception->private_1) _Unwind_Resume_nid_postfix(exception);
     return _Unwind_RaiseException_nid_postfix(exception);
 }

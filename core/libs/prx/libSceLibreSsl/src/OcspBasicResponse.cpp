@@ -4,11 +4,13 @@
 #include <algorithm>
 #include <atomic>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include "prx/libSceLibreSsl/libSceLibreSsl.hpp"
 #include "prx/libSceLibreSsl/include/OcspResponse.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace {
 
@@ -41,20 +43,21 @@ static_assert(offsetof(LibreSslX509, references) == 28);
 
 constexpr std::int32_t MinimumNodes = 4;
 
+struct GuestFree {
+    void operator()(void* pointer) const { free_nid_postfix(pointer); }
+};
+
 LibreSslStack* NewCertificateStack() {
-    auto* const stack = static_cast<LibreSslStack*>(malloc_nid_postfix(sizeof(LibreSslStack)));
+    std::unique_ptr<LibreSslStack, GuestFree> stack(static_cast<LibreSslStack*>(malloc_nid_postfix(sizeof(LibreSslStack))));
     if (!stack) return nullptr;
     stack->data = static_cast<char**>(realloc_nid_postfix(nullptr, MinimumNodes * sizeof(char*)));
-    if (!stack->data) {
-        free_nid_postfix(stack);
-        return nullptr;
-    }
+    if (!stack->data) return nullptr;
     std::fill_n(stack->data, MinimumNodes, nullptr);
     stack->comp = nullptr;
     stack->numAlloc = MinimumNodes;
     stack->num = 0;
     stack->sorted = 0;
-    return stack;
+    return stack.release();
 }
 
 template <typename T>
@@ -120,7 +123,11 @@ int APS5_VABI OCSP_basic_add1_cert_nid_postfix(LibreSslOcspBasicResponse* respon
     if (references) {
         Load(references, __func__);
         const int savedErrno = errno;
-        const bool writable = GuestWritable_nid_no_patch(references, sizeof(*references));
+        bool writable = false;
+        {
+            const GuestArena::HostWrite write(references, sizeof(*references));
+            writable = write.Open() && GuestWritable_nid_no_patch(references, sizeof(*references));
+        }
         errno = savedErrno;
         if (!writable) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     }
@@ -132,7 +139,17 @@ int APS5_VABI OCSP_basic_add1_cert_nid_postfix(LibreSslOcspBasicResponse* respon
     }
     if (!PushCertificate(value.certs, certificate, __func__)) return 0;
     if (!references) throw std::invalid_argument("OCSP_basic_add1_cert: null certificate");
-    std::atomic_ref<std::int32_t>(*references).fetch_add(1);
+    {
+        const int savedErrno = errno;
+        bool open = false;
+        {
+            const GuestArena::HostWrite write(references, sizeof(*references));
+            open = write.Open();
+            if (open) std::atomic_ref<std::int32_t>(*references).fetch_add(1);
+        }
+        errno = savedErrno;
+        if (!open) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    }
     return 1;
 }
 

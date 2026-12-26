@@ -1,3 +1,4 @@
+#include "BdaAbi.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubgroupBarrier.hpp"
 #include "Recompiler.hpp"
 #include <spirv/unified1/spirv.hpp>
@@ -83,7 +84,7 @@ ShaderRecompiler::RecompileResult recompileProgram(std::span<const std::uint32_t
     request.target.vulkanVersion = 0x00403000u;
     request.target.spirvVersion = 0x00010600u;
     request.target.subgroupSize = 32;
-    request.target.bdaAbiVersion = 1;
+    request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
     request.target.supportedCapabilities = capabilities;
     request.target.supportedExtensions = extensions;
     request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
@@ -166,7 +167,8 @@ void verifyEmittedBarriers() {
 void verifyLdsLockFenceDrivers() {
     for (const auto& item : Cases) {
         require(AgcDriver::LdsLockFencesRequired(item.driver) == (item.driver == VK_DRIVER_ID_MOLTENVK), "driver " + std::to_string(static_cast<int>(item.driver)) + ": expected LDS lock fences only on MoltenVK");
-        require(AgcDriver::DeviceAtomicWorkgroupMemoryBarriersRequired(item.driver) == (item.driver == VK_DRIVER_ID_AMD_PROPRIETARY), "driver " + std::to_string(static_cast<int>(item.driver)) + ": expected workgroup-memory device atomic barriers only on AMD proprietary");
+        require(!AgcDriver::DeviceAtomicWorkgroupMemoryBarriersRequired(item.driver, "26.12.1 (LLPC)"), "driver " + std::to_string(static_cast<int>(item.driver)) + ": expected no workgroup-memory device atomic barriers with the LLPC compiler");
+        require(AgcDriver::DeviceAtomicWorkgroupMemoryBarriersRequired(item.driver, "26.12.1 (AMD proprietary shader compiler)") == (item.driver == VK_DRIVER_ID_AMD_PROPRIETARY), "driver " + std::to_string(static_cast<int>(item.driver)) + ": expected workgroup-memory device atomic barriers only on AMD proprietary");
     }
 }
 

@@ -5,7 +5,10 @@
 #include "SceTypes.hpp"
 #include "tests/TemporaryFile.hpp"
 
+#include <array>
 #include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -24,10 +27,53 @@ void ClobberErrno(std::uintptr_t, std::size_t) {
     errno = 99;
 }
 
+constexpr std::size_t NotificationRequestSize = 0xc30;
+constexpr std::size_t NotificationKindOffset = 0;
+constexpr std::size_t NotificationTargetOffset = 4;
+constexpr std::size_t NotificationTypeOffset = 0xc;
+constexpr std::size_t NotificationReservedLongOffset = 0x14;
+constexpr std::size_t NotificationReservedIntOffset = 0x1c;
+constexpr std::size_t NotificationTextOffset = 0x2d;
+constexpr std::size_t NotificationTextStride = 0xb4;
+
+std::size_t g_capturedRequestCount = 0;
+std::array<unsigned char, NotificationRequestSize> g_capturedRequest{};
+
+void CaptureNotificationRequest(std::uintptr_t address, std::size_t bytes) {
+    errno = 99;
+    if (bytes != NotificationRequestSize) return;
+    std::memcpy(g_capturedRequest.data(), reinterpret_cast<const void*>(address), bytes);
+    ++g_capturedRequestCount;
+}
+
+void ResetCapturedNotificationRequest() {
+    g_capturedRequestCount = 0;
+    g_capturedRequest.fill(0xaa);
+}
+
 void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "SysUtil notification: %s\n", message);
     std::abort();
+}
+
+void RequireCapturedParamsRequest(std::int32_t expectedType, const std::string& first, const std::string& second, const std::string& third, const char* message) {
+    Require(g_capturedRequestCount == 1, message);
+    Require(first.size() < NotificationTextStride && second.size() < NotificationTextStride && third.size() < NotificationTextStride, "expected notification field exceeds slot capacity");
+    std::array<unsigned char, NotificationRequestSize> expected{};
+    const std::int32_t kind = 11;
+    const std::uint32_t target = 0xffffffffu;
+    const std::int64_t reservedLong = -1;
+    const std::int32_t reservedInt = -1;
+    std::memcpy(expected.data() + NotificationKindOffset, &kind, sizeof(kind));
+    std::memcpy(expected.data() + NotificationTargetOffset, &target, sizeof(target));
+    std::memcpy(expected.data() + NotificationTypeOffset, &expectedType, sizeof(expectedType));
+    std::memcpy(expected.data() + NotificationReservedLongOffset, &reservedLong, sizeof(reservedLong));
+    std::memcpy(expected.data() + NotificationReservedIntOffset, &reservedInt, sizeof(reservedInt));
+    std::memcpy(expected.data() + NotificationTextOffset, first.data(), first.size());
+    std::memcpy(expected.data() + NotificationTextOffset + NotificationTextStride, second.data(), second.size());
+    std::memcpy(expected.data() + NotificationTextOffset + NotificationTextStride * 2, third.data(), third.size());
+    Require(g_capturedRequest == expected, message);
 }
 
 class StandardErrorCapture {
@@ -156,6 +202,43 @@ int main() {
     Require(sceSysUtilSendSystemNotificationWithAppName(1, "app") == notSupported, "kind 9 must reach the unsupported host notification handler");
     Require(sceSysUtilSendSystemNotificationWithAppInfo(1, "app", "info") == notSupported, "app info must reach the unsupported host notification handler");
     Require(sceSysUtilSendSystemNotificationWithAppNameRelatedToUser(1, 42, "app") == notSupported, "kind 10 must reach the unsupported host notification handler");
+    static_assert(sizeof(SysUtilNotificationWithParams) == 0x21c);
+    static_assert(offsetof(SysUtilNotificationWithParams, first) == 0);
+    static_assert(offsetof(SysUtilNotificationWithParams, second) == 0xb4);
+    static_assert(offsetof(SysUtilNotificationWithParams, third) == 0x168);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(CaptureNotificationRequest);
+    SysUtilNotificationWithParams populatedParams{};
+    std::memcpy(populatedParams.first, "first", sizeof("first"));
+    populatedParams.first[sizeof("first")] = 'Z';
+    std::memcpy(populatedParams.second, "second", sizeof("second"));
+    std::memcpy(populatedParams.third, "third", sizeof("third"));
+    ResetCapturedNotificationRequest();
+    Require(sceSysUtilSendSystemNotificationWithParams(1, populatedParams) == notSupported, "kind 11 must reach the unsupported host notification handler");
+    RequireCapturedParamsRequest(1, "first", "second", "third", "kind 11 request fields must match populated params");
+    const SysUtilNotificationWithParams emptyParams{};
+    ResetCapturedNotificationRequest();
+    Require(sceSysUtilSendSystemNotificationWithParams(0, emptyParams) == notSupported, "empty params with zero type must reach the unsupported host notification handler");
+    RequireCapturedParamsRequest(0, "", "", "", "kind 11 request fields must match empty params with zero type");
+    ResetCapturedNotificationRequest();
+    Require(sceSysUtilSendSystemNotificationWithParams(-1, emptyParams) == notSupported, "empty params with negative type must reach the unsupported host notification handler");
+    RequireCapturedParamsRequest(-1, "", "", "", "kind 11 request fields must match empty params with negative type");
+    SysUtilNotificationWithParams unterminatedParams{};
+    std::memset(unterminatedParams.first, 'a', sizeof(unterminatedParams.first));
+    std::memset(unterminatedParams.second, 'b', sizeof(unterminatedParams.second));
+    std::memset(unterminatedParams.third, 'c', sizeof(unterminatedParams.third));
+    ResetCapturedNotificationRequest();
+    errno = 71;
+    Require(sceSysUtilSendSystemNotificationWithParams(42, unterminatedParams) == notSupported, "unterminated params must reach the unsupported host notification handler");
+    Require(errno == 71, "unterminated params notification clobbered errno");
+    RequireCapturedParamsRequest(42, std::string(NotificationTextStride - 1, 'a'), std::string(NotificationTextStride - 1, 'b'), std::string(NotificationTextStride - 1, 'c'), "kind 11 request must truncate and null-terminate unterminated params");
+    SysUtilNotificationWithParams mixedParams{};
+    std::memset(mixedParams.second, 'x', sizeof(mixedParams.second) - 1);
+    mixedParams.second[sizeof(mixedParams.second) - 1] = '\0';
+    mixedParams.third[0] = 'z';
+    ResetCapturedNotificationRequest();
+    Require(sceSysUtilSendSystemNotificationWithParams(0x7fffffff, mixedParams) == notSupported, "mixed params with max type must reach the unsupported host notification handler");
+    RequireCapturedParamsRequest(0x7fffffff, "", std::string(NotificationTextStride - 1, 'x'), "z", "kind 11 request fields must match mixed params with max type");
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrno);
     Require(sceSysUtilSendSystemNotificationWithUserName(1, "user") == notSupported, "kind 12 must reach the unsupported host notification handler");
     Require(sceSysUtilSendSystemNotificationWithUserNameInfo(1, "user", "info") == notSupported, "kind 13 must reach the unsupported host notification handler");
     Require(sceSysUtilSendAddressingSystemNotification(1, 2) == notSupported, "kind 14 must reach the unsupported host notification handler");

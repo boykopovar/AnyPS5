@@ -104,6 +104,21 @@ test("discards its incomplete output recursively", async () => {
   assert.deepEqual(removed, ["app-linux", { recursive: true }]);
 });
 
+test("cleanup succeeds if the incomplete output folder is already gone", async () => {
+  let removals = 0;
+  const parent = {
+    async removeEntry() {
+      removals++;
+      throw missingDirectory();
+    }
+  };
+  const transaction = new OutputDirectoryTransaction(parent, "partial-linux", {});
+  assert.deepEqual(await abortAndDiscardOutput(transaction, null), []);
+  await transaction.discard();
+  assert.equal(removals, 1);
+  assert.throws(() => transaction.commit(), /no longer active/u);
+});
+
 test("keeps completed output and reports cleanup failures", async () => {
   let removeCount = 0;
   const parent = {

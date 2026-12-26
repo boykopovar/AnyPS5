@@ -49,7 +49,7 @@ void CopyKeyOutputs(const TKey* key, const char* function, const std::pair<const
         return;
     TKey guestKey{};
     if (!CopyGuestInPreservingErrno(guestKey, key))
-        NotImplemented_nid_no_patch(function);
+        GuestFault_nid_no_patch(function);
     const void* previous[N]{};
     bool written[N]{};
     for (std::size_t i = 0; i < N; ++i) {
@@ -62,7 +62,7 @@ void CopyKeyOutputs(const TKey* key, const char* function, const std::pair<const
                 if (written[j - 1])
                     CopyGuestOutPreservingErrno(fields[j - 1].first, previous[j - 1]);
             }
-            NotImplemented_nid_no_patch(function);
+            GuestFault_nid_no_patch(function);
         }
         written[i] = hadPrior;
     }

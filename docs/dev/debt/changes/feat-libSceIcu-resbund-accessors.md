@@ -1,0 +1,5 @@
+# libSceIcu
+
+## change [ICU resource bundle exports]
+
+- [ICU resource bundle exports](../../../core/libs/prx/libSceIcu/ResourceBundle.cpp) implement the early returns of ICU 68.2; the sink and swap paths still throw `NotImplemented_nid_no_patch`. [ResourceAccess.cpp](../../../core/libs/prx/libSceIcu/ResourceAccess.cpp) reads the bundle fields and passes the lookup to the bundled ICU. A guest handle is the bundled ICU's own `UResourceBundle`, which the openers in [LegacyExports.cpp](../../../core/libs/prx/libSceIcu/LegacyExports.cpp) return: `fRes` at 108, `fSize` at 128, 136 bytes. [ResourceBundle.cpp](../../../core/libs/prx/libSceIcu/ResourceBundle.cpp), [ResourceUtf8.cpp](../../../core/libs/prx/libSceIcu/ResourceUtf8.cpp) and [ResourceCount.cpp](../../../core/libs/prx/libSceIcu/ResourceCount.cpp) still read the ICU 68.2 offsets 172, 192 and 196, so they misread such a handle; [#19670](https://github.com/boykopovar/AnyPS5/pull/19670) settles the first two. Unverified on a console. Closes when: every reader takes the bundled layout.

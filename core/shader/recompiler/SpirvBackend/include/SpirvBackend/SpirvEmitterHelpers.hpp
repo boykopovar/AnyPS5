@@ -14,7 +14,12 @@ IrShaderStage StageOf(const SpirvEmitterState& state);
 const ShaderVertexInputInfo& VertexInfo(const SpirvEmitterState& state);
 const ShaderPixelInputInfo& PixelInfo(const SpirvEmitterState& state);
 const ShaderWorkgroupInputInfo* ShaderWorkgroupInput(const SpirvEmitterState& state);
+std::array<std::uint32_t, 3> WorkgroupLocalSize(const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives, bool spannedWave, std::uint32_t laneCount, std::uint32_t splitWaves = 1u);
+std::array<std::uint32_t, 3> WholeWaveLocalSize(const std::array<std::uint32_t, 3>& size, std::uint32_t waveSize);
 std::array<std::uint32_t, 3> WorkgroupLocalSize(const SpirvEmitterState& state, const ShaderWorkgroupInputInfo& workgroup);
+bool OrderedLdsLanesActive(std::uint32_t waveSize, std::uint32_t hostSubgroupSize, std::uint32_t laneCount);
+bool OrderedLdsLanesActive(const SpirvEmitterState& state);
+std::uint32_t OrderedLdsScratchDwords(const ShaderWorkgroupInputInfo& workgroup, std::uint32_t waveSize, std::uint32_t hostSubgroupSize, std::uint32_t laneCount, bool computeDerivatives, bool spannedWave, bool hasOrderedExchange, IrShaderStage stage);
 std::uint32_t MeshWindowInvocations(const SpirvEmitterState& state);
 const RdnaImageDimensionInfo& RdnaImageDimensionInfoFor(RdnaImageDimension dimension);
 std::uint32_t TypeVoid(SpirvEmitterState& state);
@@ -127,6 +132,9 @@ void EmitReturnReleasingScratch(SpirvEmitterState& state);
 void VerifyScratchPoolReturns(const SpirvEmitterState& state, const std::vector<std::uint32_t>& words);
 std::uint32_t EmitLdsLockPointer(SpirvEmitterState& state);
 std::uint32_t EmitAtomicLockPointer(SpirvEmitterState& state, std::uint32_t index);
+bool DemoteToHelperAvailable(const SpirvEmitterState& state);
+std::uint32_t EmitLockSkipsInvocation(SpirvEmitterState& state);
+std::uint32_t EmitGdsAtomicLockPointer(SpirvEmitterState& state);
 std::uint32_t EmitQwordAtomicLockPointer(SpirvEmitterState& state, std::uint32_t guest);
 std::uint32_t EmitLdsBufferU64Pointer(SpirvEmitterState& state, std::uint32_t index);
 MemoryResourceAccess PrepareMemoryResourceAccess(SpirvEmitterState& state, const MemoryInfo& mem);
@@ -145,7 +153,8 @@ std::uint32_t EmitUFloatToF32Bits(SpirvEmitterState& state, std::uint32_t raw, s
 std::uint32_t NormalizeFormatComponent(SpirvEmitterState& state, const SpirvBufferFormatInfo& info, std::uint32_t component, std::uint32_t raw);
 std::uint32_t NormalizeFormatComponentWidth(SpirvEmitterState& state, SpirvFormatComponentType type, std::uint32_t bits, std::uint32_t raw);
 std::uint32_t EmitD16FormatComponent(SpirvEmitterState& state, const SpirvBufferFormatInfo& info, std::uint32_t component, std::uint32_t raw);
-std::uint32_t EmitFormatStoreComponent(SpirvEmitterState& state, const SpirvBufferFormatInfo& info, std::uint32_t component, std::uint32_t data);
+std::uint32_t EmitFormatStoreComponent(SpirvEmitterState& state, const SpirvBufferFormatInfo& info, std::uint32_t component, std::uint32_t data, bool unormTiesUp = false);
+std::uint32_t EmitTruncatedUnormStoreComponent(SpirvEmitterState& state, std::uint32_t data, std::uint32_t maximum);
 std::uint32_t EmitD16StoreComponent(SpirvEmitterState& state, const SpirvBufferFormatInfo& info, std::uint32_t component, std::uint32_t half);
 void EmitDeviceAtomicMemoryBarrier(SpirvEmitterState& state);
 void EmitDeviceAtomicMemoryBarrier(SpirvEmitterState& state, std::uint32_t memorySemantics);
@@ -153,10 +162,12 @@ std::uint32_t EmitDsSwizzleTargetLane(SpirvEmitterState& state, std::uint32_t su
 std::uint32_t EmitAndConstant(SpirvEmitterState& state, std::uint32_t value, std::uint32_t mask);
 std::uint32_t EmitShiftRightConstant(SpirvEmitterState& state, std::uint32_t value, std::uint32_t shift);
 std::uint32_t EmitCompareU32Constant(SpirvEmitterState& state, std::uint32_t opcode, std::uint32_t value, std::uint32_t constant);
-std::uint32_t EmitSubConstantMinusU32(SpirvEmitterState& state, std::uint32_t constant, std::uint32_t value);
 std::uint32_t EmitF32ToF16RtzBits(SpirvEmitterState& state, std::uint32_t f32);
 std::uint32_t EmitMinMaxU32Value(SpirvEmitterState& state, std::uint32_t lhs, std::uint32_t rhs, bool maxValue);
 std::uint32_t EmitMinMaxI32Value(SpirvEmitterState& state, std::uint32_t lhs, std::uint32_t rhs, bool maxValue);
+F32NanSource& EmitF32NanSource(SpirvEmitterState& state, std::uint32_t value, bool fromFloat);
+std::uint32_t EmitF32NanPredicate(SpirvEmitterState& state, F32NanSource& source);
+std::uint32_t EmitF32NanDefaultPayload(SpirvEmitterState& state, F32NanSource& source);
 F32Class EmitClassifyF32Bits(SpirvEmitterState& state, std::uint32_t bits);
 F32Class EmitClassifyF32(SpirvEmitterState& state, std::uint32_t value);
 std::uint32_t EmitClassMaskBitMatch(SpirvEmitterState& state, std::uint32_t mask, std::uint32_t bit, std::uint32_t classMatch);
@@ -164,6 +175,7 @@ std::uint32_t EmitClassMaskF32(SpirvEmitterState& state, std::uint32_t value, st
 std::uint32_t EmitMinMaxF32Value(SpirvEmitterState& state, std::uint32_t lhs, std::uint32_t rhs, bool maxValue);
 std::uint32_t EmitTrigCycleF32(SpirvEmitterState& state, std::uint32_t src, bool preserveSignedZero);
 void EmitF16DenormPreserve(SpirvEmitterState& state);
+void EmitF64DenormPreserve(SpirvEmitterState& state);
 std::uint32_t EmitF16BitsToF32(SpirvEmitterState& state, std::uint32_t bits);
 std::uint32_t EmitF16BitsToF32AnyNan(SpirvEmitterState& state, std::uint32_t bits);
 std::uint32_t EmitF16BitsToF32Decoded(SpirvEmitterState& state, std::uint32_t bits);
@@ -172,11 +184,17 @@ void EmitProgram(SpirvEmitterState& state);
 void DefineGetBdaPointer(SpirvEmitterState& state);
 void DefineDot2F32F16Function(SpirvEmitterState& state);
 void DefineIntegerFloat64Functions(SpirvEmitterState& state);
-void DefineReciprocalCorrectionFunction(SpirvEmitterState& state);
+void DefineTranscendentalFunctions(SpirvEmitterState& state);
+std::uint32_t HardwareTranscendental32(SpirvEmitterState& state, IrOpcode opcode, std::uint32_t value);
+bool ExactReciprocal();
+std::uint32_t HardwareReciprocal32(SpirvEmitterState& state, std::uint32_t value, std::uint32_t fallback);
+std::uint32_t HardwareRootReciprocal32(SpirvEmitterState& state, std::uint32_t value, std::uint32_t fallback);
+std::uint32_t HardwareRoot32(SpirvEmitterState& state, std::uint32_t value, std::uint32_t fallback);
 void EmitLabel(SpirvEmitterState& state, std::uint32_t label);
 std::uint32_t Unary(SpirvEmitterState& state, std::uint32_t opcode, std::uint32_t type, std::uint32_t value);
 std::uint32_t Binary(SpirvEmitterState& state, std::uint32_t opcode, std::uint32_t type, std::uint32_t lhs, std::uint32_t rhs);
 std::uint32_t Select(SpirvEmitterState& state, std::uint32_t type, std::uint32_t condition, std::uint32_t trueValue, std::uint32_t falseValue);
+bool IsOrderedConditionalExchange(const SpirvEmitterState& state, const IrValue& inst);
 std::uint32_t AtomicIncrement(SpirvEmitterState& state, std::uint32_t old, std::uint32_t limit);
 std::uint32_t AtomicDecrement(SpirvEmitterState& state, std::uint32_t old, std::uint32_t limit);
 std::uint32_t AtomicUSubSat(SpirvEmitterState& state, std::uint32_t old, std::uint32_t value);
@@ -195,6 +213,14 @@ std::uint32_t EmitGlsl(SpirvEmitterState& state, TArguments... arguments) {
     return EmitNative<spv::OpExtInst, TValueType>(state, GlslStd450(state), TOpcode, arguments...);
 }
 
+struct NestedRegionGuard {
+    explicit NestedRegionGuard(SpirvEmitterState& state) : state(state) { ++state.nestedRegionDepth; }
+    ~NestedRegionGuard() { --state.nestedRegionDepth; }
+    NestedRegionGuard(const NestedRegionGuard&) = delete;
+    NestedRegionGuard& operator=(const NestedRegionGuard&) = delete;
+    SpirvEmitterState& state;
+};
+
 template<typename TFunction>
 void EmitIfCondition(SpirvEmitterState& state, std::uint32_t condition, TFunction&& function) {
     const auto thenLabel = state.module.AllocateId();
@@ -202,29 +228,32 @@ void EmitIfCondition(SpirvEmitterState& state, std::uint32_t condition, TFunctio
     state.module.AddFunction(spv::OpSelectionMerge, mergeLabel, spv::SelectionControlMaskNone);
     state.module.AddFunction(spv::OpBranchConditional, condition, thenLabel, mergeLabel);
     EmitLabel(state, thenLabel);
-    function();
+    {
+        const NestedRegionGuard nested(state);
+        function();
+    }
     state.module.AddFunction(spv::OpBranch, mergeLabel);
     EmitLabel(state, mergeLabel);
 }
 
 template<typename TFunction>
 std::uint32_t EmitValueOrDefaultIfCondition(SpirvEmitterState& state, std::uint32_t condition, std::uint32_t type, std::uint32_t defaultValue, TFunction&& function) {
+    const auto entryLabel = state.currentLabel;
     const auto thenLabel = state.module.AllocateId();
-    const auto thenExit = state.module.AllocateId();
-    const auto elseLabel = state.module.AllocateId();
     const auto mergeLabel = state.module.AllocateId();
     state.module.AddFunction(spv::OpSelectionMerge, mergeLabel, spv::SelectionControlMaskNone);
-    state.module.AddFunction(spv::OpBranchConditional, condition, thenLabel, elseLabel);
+    state.module.AddFunction(spv::OpBranchConditional, condition, thenLabel, mergeLabel);
     EmitLabel(state, thenLabel);
-    const auto thenValue = function();
-    state.module.AddFunction(spv::OpBranch, thenExit);
-    EmitLabel(state, thenExit);
-    state.module.AddFunction(spv::OpBranch, mergeLabel);
-    EmitLabel(state, elseLabel);
+    std::uint32_t thenValue = 0u;
+    {
+        const NestedRegionGuard nested(state);
+        thenValue = function();
+    }
+    const auto thenEnd = state.currentLabel;
     state.module.AddFunction(spv::OpBranch, mergeLabel);
     EmitLabel(state, mergeLabel);
     const auto value = state.module.AllocateId();
-    state.module.AddFunction(spv::OpPhi, type, value, thenValue, thenExit, defaultValue, elseLabel);
+    state.module.AddFunction(spv::OpPhi, type, value, thenValue, thenEnd, defaultValue, entryLabel);
     return value;
 }
 
@@ -233,30 +262,32 @@ std::uint32_t EmitValueOrZeroIfCondition(SpirvEmitterState& state, std::uint32_t
     return EmitValueOrDefaultIfCondition(state, condition, TypeU32(state), ConstantU32(state, 0u), std::forward<TFunction>(function));
 }
 
-// Same structure with both arms emitting code; each arm gets its own exit block so the phi stays
-// valid when an arm opens nested selections.
 template<typename TThen, typename TElse>
 std::uint32_t EmitValueIfElse(SpirvEmitterState& state, std::uint32_t condition, std::uint32_t type, TThen&& thenFunction, TElse&& elseFunction) {
     const auto thenLabel = state.module.AllocateId();
-    const auto thenExit = state.module.AllocateId();
     const auto elseLabel = state.module.AllocateId();
-    const auto elseExit = state.module.AllocateId();
     const auto mergeLabel = state.module.AllocateId();
     state.module.AddFunction(spv::OpSelectionMerge, mergeLabel, spv::SelectionControlMaskNone);
     state.module.AddFunction(spv::OpBranchConditional, condition, thenLabel, elseLabel);
     EmitLabel(state, thenLabel);
-    const auto thenValue = thenFunction();
-    state.module.AddFunction(spv::OpBranch, thenExit);
-    EmitLabel(state, thenExit);
+    std::uint32_t thenValue = 0u;
+    {
+        const NestedRegionGuard nested(state);
+        thenValue = thenFunction();
+    }
+    const auto thenEnd = state.currentLabel;
     state.module.AddFunction(spv::OpBranch, mergeLabel);
     EmitLabel(state, elseLabel);
-    const auto elseValue = elseFunction();
-    state.module.AddFunction(spv::OpBranch, elseExit);
-    EmitLabel(state, elseExit);
+    std::uint32_t elseValue = 0u;
+    {
+        const NestedRegionGuard nested(state);
+        elseValue = elseFunction();
+    }
+    const auto elseEnd = state.currentLabel;
     state.module.AddFunction(spv::OpBranch, mergeLabel);
     EmitLabel(state, mergeLabel);
     const auto value = state.module.AllocateId();
-    state.module.AddFunction(spv::OpPhi, type, value, thenValue, thenExit, elseValue, elseExit);
+    state.module.AddFunction(spv::OpPhi, type, value, thenValue, thenEnd, elseValue, elseEnd);
     return value;
 }
 
@@ -296,7 +327,11 @@ std::uint32_t AtomicUpdateTyped(SpirvEmitterState& state, std::uint32_t pointer,
     state.module.AddFunction(spv::OpBranch, header);
     EmitLabel(state, header);
     state.module.AddFunction(spv::OpPhi, type, observed, initial, preheader, exchanged, cont);
-    const auto next = function(observed);
+    std::uint32_t next = 0u;
+    {
+        const NestedRegionGuard nested(state);
+        next = function(observed);
+    }
     state.module.AddFunction(spv::OpAtomicCompareExchange, type, exchanged, pointer, ConstantU32(state, scope), ConstantU32(state, spv::MemorySemanticsMaskNone), ConstantU32(state, spv::MemorySemanticsMaskNone), next, observed);
     const auto success = state.module.AllocateId();
     state.module.AddFunction(spv::OpIEqual, TypeBool(state), success, exchanged, observed);
@@ -338,9 +373,10 @@ std::uint32_t LockedDeviceUpdate(SpirvEmitterState& state, std::uint32_t lock, s
     const auto fence = [&] {
         state.module.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsUniformMemoryMask | spv::MemorySemanticsImageMemoryMask));
     };
+    const auto skipped = EmitLockSkipsInvocation(state);
     state.module.AddFunction(spv::OpBranch, header);
     EmitLabel(state, header);
-    state.module.AddFunction(spv::OpPhi, TypeBool(state), done, ConstantBool(state, false), entry, doneNext, cont);
+    state.module.AddFunction(spv::OpPhi, TypeBool(state), done, skipped, entry, doneNext, cont);
     state.module.AddFunction(spv::OpPhi, type, result, zero, entry, resultNext, cont);
     state.module.AddFunction(spv::OpLoopMerge, merge, cont, spv::LoopControlMaskNone);
     state.module.AddFunction(spv::OpBranch, body);
@@ -361,7 +397,11 @@ std::uint32_t LockedDeviceUpdate(SpirvEmitterState& state, std::uint32_t lock, s
     state.module.AddFunction(spv::OpBranchConditional, acquired, critical, attemptMerge);
     EmitLabel(state, critical);
     fence();
-    const auto old = update();
+    std::uint32_t old = 0u;
+    {
+        const NestedRegionGuard nested(state);
+        old = update();
+    }
     fence();
     const auto released = state.module.AllocateId();
     state.module.AddFunction(spv::OpAtomicExchange, TypeU32(state), released, lock, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone), ConstantU32(state, 0u));

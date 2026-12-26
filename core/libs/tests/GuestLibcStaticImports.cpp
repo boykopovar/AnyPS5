@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <thread>
@@ -167,6 +168,50 @@ void TestMtxTrylock() {
     }).join();
 
     _Mtx_destroy_nid_postfix(&recMutex);
+
+    alignas(8) unsigned char destroyed[128] = {};
+    void* staleHandle = destroyed;
+    Require(_Mtx_trylock_nid_postfix(&staleHandle) == 4);
+
+    void* lazyHandle = nullptr;
+    Require(_Mtx_trylock_nid_postfix(&lazyHandle) == threadSuccess && lazyHandle != nullptr);
+    Require(_Mtx_trylock_nid_postfix(&lazyHandle) == threadBusy);
+    Require(_Mtx_unlock_nid_postfix(&lazyHandle) == threadSuccess);
+    _Mtx_destroy_nid_postfix(&lazyHandle);
+
+    void* destroyedHandle = nullptr;
+    Require(_Mtx_init_nid_postfix(&destroyedHandle, mutexTryable) == threadSuccess && destroyedHandle != nullptr);
+    _Mtx_destroy_nid_postfix(&destroyedHandle);
+    Require(_Mtx_trylock_nid_postfix(&destroyedHandle) == 4);
+    _Mtx_destroy_nid_postfix(&destroyedHandle);
+    Require(_Mtx_trylock_nid_postfix(&destroyedHandle) == 4);
+}
+
+void TestLibcxxStreambufDefaults() {
+    constexpr auto Sync = _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE4syncEv_nid_postfix;
+    constexpr auto SetBuffer = _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6setbufEPcl_nid_postfix;
+    constexpr auto Overflow = _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE8overflowEi_nid_postfix;
+    constexpr auto PutbackFailure = _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE9pbackfailEi_nid_postfix;
+    constexpr auto Available = _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE9showmanycEv_nid_postfix;
+    constexpr auto Underflow = _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE9underflowEv_nid_postfix;
+
+    std::array<std::uintptr_t, 8> stream{0x12, 0x34, 0x56, 0x78};
+    std::array<char, 4> buffer{'k', 'e', 'e', 'p'};
+    const auto originalStream = stream;
+    const auto originalBuffer = buffer;
+
+    Require(Sync(stream.data()) == 0);
+    Require(Available(stream.data()) == 0);
+    Require(SetBuffer(stream.data(), buffer.data(), buffer.size()) == stream.data());
+    Require(SetBuffer(stream.data(), nullptr, std::numeric_limits<std::int64_t>::max()) == stream.data());
+    Require(Underflow(stream.data()) == -1);
+    for (const int character : {-1, 0, 0x41, 0xff}) {
+        Require(Overflow(stream.data(), character) == -1);
+        Require(PutbackFailure(stream.data(), character) == -1);
+    }
+
+    Require(stream == originalStream);
+    Require(buffer == originalBuffer);
 }
 
 void TestThrdSleep() {
@@ -230,11 +275,33 @@ static void TestLibcxxRegexDot() {
     }
 }
 
+void TestLibcxxStreambufMetadata() {
+    std::array<std::uint64_t, 8> buffer{};
+    buffer.fill(0x1020304050607080);
+    const auto original = buffer;
+    std::uint64_t locale = 0x1122334455667788;
+    _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5imbueERKNS_6localeE_nid_postfix(buffer.data(), &locale);
+    Require(buffer == original && locale == 0x1122334455667788);
+
+    const auto& type = _ZTINSt3__115basic_streambufIcNS_11char_traitsIcEEEE_nid_postfix;
+    Require(std::strcmp(type.name, "NSt3__115basic_streambufIcNS_11char_traitsIcEEEE") == 0);
+    const auto addressPoint = reinterpret_cast<std::uintptr_t>(type.vtable);
+    Require(addressPoint >= sizeof(void*));
+    const void* metatype = nullptr;
+    std::memcpy(&metatype, reinterpret_cast<const void*>(addressPoint - sizeof(metatype)), sizeof(metatype));
+    Require(metatype != nullptr);
+    LibcException::ClassTypeRecord metatypeRecord{};
+    std::memcpy(&metatypeRecord, metatype, sizeof(metatypeRecord));
+    Require(std::strcmp(metatypeRecord.name, "N10__cxxabiv117__class_type_infoE") == 0);
+}
+
 int main() {
+    TestLibcxxStreambufMetadata();
     TestLibcxxRegexDot();
     TestNearbyintf();
     TestLibcxxErrorCategory();
     TestMtxTrylock();
     TestThrdSleep();
+    TestLibcxxStreambufDefaults();
     return 0;
 }

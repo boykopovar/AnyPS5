@@ -5,6 +5,10 @@
 #include <cerrno>
 #include <filesystem>
 #include <new>
+#ifdef __APPLE__
+#include <string>
+#include <sys/stat.h>
+#endif
 #ifdef _WIN32
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include <cstddef>
@@ -21,6 +25,14 @@ static bool IsWindowsLink(const std::filesystem::path& path) {
     FindClose(search);
     return (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
         (data.dwReserved0 == IO_REPARSE_TAG_SYMLINK || data.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT);
+}
+
+static bool SupportsPosixRename(HANDLE file) {
+    FILE_REMOTE_PROTOCOL_INFO remote{};
+    if (GetFileInformationByHandleEx(file, FileRemoteProtocolInfo, &remote, sizeof(remote))) return false;
+    DWORD flags = 0;
+    constexpr DWORD posixUnlinkRename = 0x00000400;
+    return !GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, nullptr, &flags, nullptr, 0) || (flags & posixUnlinkRename) != 0;
 }
 #else
 static bool IsWindowsLink(const std::filesystem::path&) {
@@ -41,9 +53,6 @@ std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, c
         const auto nameBytes = target.native().size() * sizeof(wchar_t);
         std::vector<std::byte> buffer(sizeof(RenameInfo) + nameBytes);
         auto* info = reinterpret_cast<RenameInfo*>(buffer.data());
-        constexpr DWORD replaceExisting = 0x00000001, posixSemantics = 0x00000002, ignoreReadOnly = 0x00000040;
-        const auto attributes = GetFileAttributesW(target.c_str());
-        info->flags = replaceExisting | posixSemantics | (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) ? ignoreReadOnly : 0);
         info->nameBytes = static_cast<DWORD>(nameBytes);
         std::memcpy(info->name, target.c_str(), nameBytes);
         std::error_code sourceError;
@@ -51,8 +60,18 @@ std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, c
         const auto& openSource = sourceError ? source : sourcePath;
         const auto handle = CreateFileW(openSource.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
         if (handle == INVALID_HANDLE_VALUE) return std::error_code(static_cast<int>(GetLastError()), std::system_category());
+        const bool posixRename = SupportsPosixRename(handle);
+        const auto attributes = GetFileAttributesW(target.c_str());
+        const bool readOnly = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) != 0;
+        constexpr DWORD replaceExisting = 0x00000001, posixSemantics = 0x00000002, ignoreReadOnly = 0x00000040;
+        info->flags = replaceExisting | (posixRename ? posixSemantics | (readOnly ? ignoreReadOnly : 0) : 0);
+        const bool madeWritable = !posixRename && readOnly && SetFileAttributesW(target.c_str(), attributes & ~FILE_ATTRIBUTE_READONLY);
+        std::error_code compared;
+        const bool sameFile = madeWritable && fs::equivalent(openSource, target, compared);
         constexpr auto renameInfoEx = static_cast<FILE_INFO_BY_HANDLE_CLASS>(22);
-        if (!SetFileInformationByHandle(handle, renameInfoEx, info, static_cast<DWORD>(buffer.size()))) error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+        if (!SetFileInformationByHandle(handle, posixRename ? renameInfoEx : FileRenameInfo, info, static_cast<DWORD>(buffer.size())))
+            error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+        if (madeWritable && (error || sameFile)) SetFileAttributesW(target.c_str(), attributes);
         CloseHandle(handle);
         return error;
     }
@@ -64,6 +83,23 @@ std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, c
     return error;
 #else
     fs::rename(source, destination, error);
+#ifdef __APPLE__
+    if (error == std::errc::permission_denied && replacesExisting) {
+        struct stat from{};
+        struct stat to{};
+        if (::lstat(source.c_str(), &from) == 0 && ::lstat(destination.c_str(), &to) == 0 && S_ISDIR(from.st_mode) && S_ISDIR(to.st_mode) && (to.st_mode & S_IWUSR) == 0) {
+            const auto target = "/.vol/" + std::to_string(to.st_dev) + "/" + std::to_string(to.st_ino);
+            const mode_t mode = to.st_mode & 07777;
+            if (::chmod(target.c_str(), mode | S_IWUSR) == 0) {
+                error.clear();
+                fs::rename(source, destination, error);
+                struct stat left{};
+                if (::stat(target.c_str(), &left) == 0 && left.st_ino == to.st_ino) ::chmod(target.c_str(), mode);
+            }
+        }
+    }
+#endif
+    if (error == std::errc::file_exists) return std::make_error_code(std::errc::directory_not_empty);
     return error;
 #endif
 }
@@ -233,6 +269,7 @@ extern "C" int RenameGuestPath_nid_no_patch(const char* from, const char* to) {
         RecordWrittenPath_nid_no_patch(destination);
         return 0;
     } catch (const std::bad_alloc&) { errno = 12; return -1; }
+      catch (const GuestPathAmbiguityError&) { errno = 2; return -1; }
       catch (const std::filesystem::filesystem_error& error) {
         errno = FilesystemError(error.code());
         return -1;

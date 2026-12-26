@@ -1,0 +1,5 @@
+# libwebrtc
+
+## add Public source implementations
+
+- [webrtc::AudioMixerImpl::Create()](../../../core/libs/prx/libwebrtc/src/AudioMixerImpl.cpp) (libwebrtc) - unverified on the console: the `RefCountedObject<AudioMixerImpl>` vtable order, the `Source` slots (0 `GetAudioFrameWithInfo`, 2 `PreferredSampleRate`), the 17576-byte layout with `Mutex` as one guest `pthread_mutex_t`, Dinkumware vector growth. Adapted from M134's [audio_mixer_impl.cc](https://webrtc.googlesource.com/src/+/8d78f5de6c27b2c793039989ea381f1428fb0100/modules/audio_mixer/audio_mixer_impl.cc) and `default_output_rate_calculator.cc`, the same at M127, without `RTC_DCHECK` as the `Immediate returns` entry shows a release build: a source can be added twice, and a null one throws in `Mix`. Rates above 48000 Hz and removing an absent source, out-of-bounds reads upstream, throw `NotImplemented`. The `kError` warning uses M134's line 137; the trace event and histogram stay out, as no export enables them. A failing pthread call throws. Closes when: compared with the console.

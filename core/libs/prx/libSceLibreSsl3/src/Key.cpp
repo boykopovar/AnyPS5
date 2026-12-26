@@ -161,9 +161,12 @@
  */
 
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/Key.hpp"
+#include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libSceLibreSsl3/include/Reference.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
 #include <cerrno>
@@ -191,11 +194,20 @@ bool CopyGuestOutPreservingErrno(T* destination, const T& value) {
     return GuestPtr<T>(destination).CopyOut(value);
 }
 
+struct SavedErrno {
+    int value = errno;
+    ~SavedErrno() { errno = value; }
+};
+
 template <typename T>
 int RetainGuest(T* object, const char* function) {
     std::int32_t* const references = &object->references;
     std::int32_t current{};
-    if (!CopyGuestInPreservingErrno(current, references) || !GuestWritable_nid_no_patch(references, sizeof(current)))
+    if (!CopyGuestInPreservingErrno(current, references))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    SavedErrno savedErrno;
+    const GuestArena::HostWrite write(references, sizeof(current));
+    if (!write.Open() || !GuestWritable_nid_no_patch(references, sizeof(current)))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     return Retain_nid_no_patch(*references);
 }
@@ -216,7 +228,7 @@ void CopyRsaOutputs(const LibreSsl3Rsa* rsa, const char* function, const char* n
         return;
     LibreSsl3Rsa guestRsa{};
     if (!CopyGuestInPreservingErrno(guestRsa, rsa))
-        NotImplemented_nid_no_patch(function);
+        GuestFault_nid_no_patch(function);
     const void* previous[N]{};
     bool written[N]{};
     for (std::size_t i = 0; i < N; ++i) {
@@ -230,7 +242,7 @@ void CopyRsaOutputs(const LibreSsl3Rsa* rsa, const char* function, const char* n
                 if (written[j - 1])
                     CopyGuestOutPreservingErrno(fields[j - 1].first, previous[j - 1]);
             }
-            NotImplemented_nid_no_patch(function);
+            GuestFault_nid_no_patch(function);
         }
         written[i] = hadPrior;
     }
@@ -246,8 +258,19 @@ int APS5_VABI EVP_PKEY_bits_nid_postfix(const LibreSsl3EvpPkey* key) {
     LibreSsl3EvpPkey guestKey{};
     if (!CopyGuestInPreservingErrno(guestKey, key))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    if (!guestKey.method)
+    if (!guestKey.method) {
+        if (guestKey.type == 408 && guestKey.key) {
+            LibreSsl3EcKey ec{};
+            if (!CopyGuestInPreservingErrno(ec, static_cast<const LibreSsl3EcKey*>(guestKey.key)))
+                NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+            if (!ec.group) return 0;
+            const auto* group = static_cast<const EcGroup*>(ec.group);
+            if (!GuestReadable_nid_no_patch(group, sizeof(EcGroup)))
+                NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+            return EC_GROUP_order_bits_nid_postfix(group);
+        }
         return 0;
+    }
     PkeyBitsFunction bits{};
     if (!CopyGuestInPreservingErrno(bits, reinterpret_cast<const PkeyBitsFunction*>(static_cast<const unsigned char*>(guestKey.method) + PkeyBitsOffset)))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);

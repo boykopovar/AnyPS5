@@ -1,11 +1,15 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Recipe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/EpochProofCounters.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
@@ -14,6 +18,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "Recompiler.hpp"
+#include "HostImportWatch.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -27,6 +32,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstdint>
@@ -40,6 +46,7 @@
 #include <new>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace AgcDriver {
@@ -117,11 +124,22 @@ constexpr std::array<std::uint32_t, 17> SampledPixelCode{
     0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 13> TriangleStoreCode{
+    0x7e1002ffu, 0x40400000u,
+    0x7d840081u, 0x020810f3u,
+    0x7d840082u, 0x020a10f3u,
+    0x7e0c02f0u, 0x7e0e02f2u,
+    0x7e3c0300u, 0x7e3e0280u,
+    0xf0201f08u, 0x0000041eu,
+    0xbf810000u,
+};
+
 constexpr std::size_t StoringCodeOffset = 768;
 constexpr std::size_t SampledCodeOffset = 1024;
 constexpr std::size_t MultisampleTargetOffset = 32768;
 constexpr std::uint32_t TexelSide = 64;
 constexpr std::uint32_t Format8888Unorm = 56;
+constexpr std::uint32_t Format32x4Float = 77;
 constexpr std::uint32_t Type2D = 9;
 
 alignas(16) constexpr std::array<std::uint32_t, 4> OutsideWords{0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
@@ -328,9 +346,17 @@ private:
     AgcDriver::Graphics::AddressDrawReuseCounts before = AgcDriver::Graphics::AddressDrawReuseCounters();
 };
 
+bool Rebasing() {
+    return std::getenv("APS5_NO_SPACE_REBASE") == nullptr;
+}
+
+bool Transitions() {
+    return std::getenv("APS5_DRAW_TRANSITIONS") != nullptr;
+}
+
 std::uint64_t Builds() {
     const auto counters = AgcDriver::Graphics::BdaResources::TableCacheCounters();
-    return counters.hits + counters.misses - AgcDriver::Graphics::AddressDrawReuseVerifications();
+    return counters.hits + counters.misses - AgcDriver::Graphics::AddressDrawReuseVerifications() - AgcDriver::Graphics::AddressDrawRebases();
 }
 
 float Level(std::uint8_t value) {
@@ -477,6 +503,25 @@ struct Scene {
     }
 };
 
+void StoreTriangleImage(Scene& scene, std::uint64_t address) {
+    constexpr std::uint32_t Texels = 4;
+    const std::vector<std::uint32_t> userData{
+        static_cast<std::uint32_t>(address >> 8u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32x4Float << 20u) | (((Texels - 1u) & 3u) << 30u),
+        (Texels - 1u) >> 2u, 0xfacu | (Type2D << 28u), 0u, 0u, 0u, 0u,
+    };
+    const auto code = AddressOf(TriangleStoreCode.data());
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{code, std::as_bytes(std::span(TriangleStoreCode))}}};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, code, TriangleStoreCode, 0, {}},
+        {32, 0, userData, ShaderRecompiler::ShaderComputeStageInfo{{Texels, 1, 1}, 0u, {true, false, false}, false, 1}, std::nullopt, std::nullopt, memory},
+        scene.device.Target(),
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    scene.device.Dispatch(ShaderRecompiler::Recompile(request), 1, 1, 1, {}, code);
+}
+
 bool Imported(Scene& scene) {
     scene.Store(scene.constants, 0, 255);
     const auto color = scene.DrawnColor();
@@ -521,6 +566,75 @@ void IdleFree(Scene& scene) {
     Require(scene.DrawnColor() == 90, "address draw space reuse: the draw after the free did not read the guest constant");
     Require(Builds() == rebuilt + 1, "address draw space reuse: the draw after a free inside its address space did not build its resources again");
     scene.spare.Register(true);
+}
+
+void MappedRead(Scene& scene) {
+    using AgcDriver::Graphics::AddressDrawReuse;
+    constexpr std::size_t Slot = PointerSlots + 512;
+    scene.Store(scene.constants, 0, 70);
+    scene.PointThrough(Slot, scene.constants.Address());
+    Require(scene.DrawnColor() == 70 && scene.DrawnColor() == 70, "address draw space reuse: the draws through a pointer before the mapping did not read the guest constant");
+    const auto plainSets = AgcDriver::Graphics::ShaderResources::DrawSetWrites();
+    Require(scene.DrawnColor() == 70 && scene.DrawnColor() == 70, "address draw space reuse: the repeated draws through a pointer before the mapping did not read the guest constant");
+    const auto plainHits = AgcDriver::Graphics::ShaderResources::DrawSetWrites() - plainSets;
+    scene.Point(scene.constants.Address());
+    Require(scene.DrawnColor() == 70 && scene.DrawnColor() == 70, "address draw space reuse: the direct draws before the mapping did not read the guest constant");
+    Pages mapped{BlockBytes};
+    scene.Store(mapped, 0, 130);
+    mapped.Register(false);
+    {
+        const Outcomes outcomes;
+        const auto built = Builds();
+        Require(scene.DrawnColor() == 70, "address draw space reuse: the first draw after the mapping did not read the guest constant");
+        Require(outcomes[AddressDrawReuse::SpaceChanged] == 1 && outcomes.Total() == 1 && Builds() == built + 1, "address draw space reuse: the first draw after an allocation was mapped counted " + outcomes.Text() + " and " + std::to_string(Builds() - built) + " builds, expected one refusal for a space change and a build of the new address space");
+    }
+    scene.PointThrough(Slot, mapped.Address());
+    const Outcomes outcomes;
+    const auto built = Builds();
+    const auto rebased = AgcDriver::Graphics::AddressDrawRebases();
+    const auto color = scene.DrawnColor();
+    Require(color == 130, "address draw space reuse: a cached draw reading through a pointer into an allocation mapped after its build read " + std::to_string(color) + " instead of 130");
+    if (Rebasing() && Transitions()) {
+        Require(outcomes[AddressDrawReuse::Reused] == 1 && outcomes.Total() == 1 && Builds() == built + 1 && AgcDriver::Graphics::AddressDrawRebases() == rebased + 1, "address draw space reuse: with APS5_DRAW_TRANSITIONS a cached draw after another draw built the new address space counted " + outcomes.Text() + ", " + std::to_string(Builds() - built) + " builds and " + std::to_string(AgcDriver::Graphics::AddressDrawRebases() - rebased) + " rebases, expected one reuse rebased onto that space and a build for the draw's own descriptor sets");
+    } else if (Rebasing()) {
+        Require(outcomes[AddressDrawReuse::Reused] == 1 && outcomes.Total() == 1 && Builds() == built && AgcDriver::Graphics::AddressDrawRebases() == rebased + 1, "address draw space reuse: a cached draw after another draw built the new address space counted " + outcomes.Text() + ", " + std::to_string(Builds() - built) + " builds and " + std::to_string(AgcDriver::Graphics::AddressDrawRebases() - rebased) + " rebases, expected one reuse rebased onto that space");
+    } else {
+        Require(outcomes[AddressDrawReuse::SpaceChanged] == 1 && outcomes.Total() == 1 && Builds() == built + 1, "address draw space reuse: with APS5_NO_SPACE_REBASE a cached draw after another draw built the new address space counted " + outcomes.Text() + ", expected one refusal for a space change and a build");
+    }
+    {
+        const auto sets = AgcDriver::Graphics::ShaderResources::DrawSetWrites();
+        const auto built = Builds();
+        Require(scene.DrawnColor() == 130 && scene.DrawnColor() == 130, "address draw space reuse: the repeated draws through the pointer into the mapped allocation did not read it");
+        const auto hits = AgcDriver::Graphics::ShaderResources::DrawSetWrites() - sets;
+        if (Rebasing() && Transitions()) Require(Builds() == built + 1, "address draw space reuse: with APS5_DRAW_TRANSITIONS two repeated draws after the rebased hit made " + std::to_string(Builds() - built) + " builds, expected one: the template whose own descriptor sets point at the replaced address table is dropped after its first rebuild, and the next draw builds it again");
+        if (Rebasing() && !Transitions()) Require(Builds() == built && hits <= plainHits, "address draw space reuse: two repeated draws rebased onto the new address space wrote " + std::to_string(hits) + " draw descriptor sets and " + std::to_string(Builds() - built) + " builds, expected no build and no more than the " + std::to_string(plainHits) + " sets of two repeated draws before the mapping");
+    }
+    scene.Point(scene.constants.Address());
+    Require(scene.DrawnColor() == 70, "address draw space reuse: the direct draw after the mapped reads did not read the guest constant");
+    scene.Wait();
+}
+
+void ReplacedRead(Scene& scene) {
+    using AgcDriver::Graphics::AddressDrawReuse;
+    constexpr std::size_t Slot = PointerSlots + 512;
+    scene.Store(scene.constants, 0, 150);
+    scene.PointThrough(Slot, scene.constants.Address());
+    Require(scene.DrawnColor() == 150 && scene.DrawnColor() == 150, "address draw space reuse: the draws through a pointer before the vertex allocation was replaced did not read the guest constant");
+    scene.Point(scene.constants.Address());
+    Require(scene.DrawnColor() == 150 && scene.DrawnColor() == 150, "address draw space reuse: the direct draws before the vertex allocation was replaced did not read the guest constant");
+    scene.Wait();
+    scene.vertices.Unregister();
+    scene.vertices.Register(false);
+    Require(scene.DrawnColor() == 150, "address draw space reuse: the first draw after its vertex allocation was replaced did not read the guest constant");
+    scene.PointThrough(Slot, scene.constants.Address());
+    const Outcomes outcomes;
+    const auto built = Builds();
+    const auto rebased = AgcDriver::Graphics::AddressDrawRebases();
+    const auto color = scene.DrawnColor();
+    Require(color == 150, "address draw space reuse: the cached draw after its vertex allocation was replaced read " + std::to_string(color) + " instead of 150");
+    Require(outcomes[AddressDrawReuse::SpaceChanged] == 1 && outcomes.Total() == 1 && Builds() == built + 1 && AgcDriver::Graphics::AddressDrawRebases() == rebased, "address draw space reuse: a cached draw whose vertex allocation was removed and registered again counted " + outcomes.Text() + ", " + std::to_string(Builds() - built) + " builds and " + std::to_string(AgcDriver::Graphics::AddressDrawRebases() - rebased) + " rebases, expected one refusal for a space change and a build");
+    scene.Point(scene.constants.Address());
+    scene.Wait();
 }
 
 void NoRecipe(Scene& scene) {
@@ -679,6 +793,149 @@ void PendingSnapshotWrite(Scene& scene) {
     Require(outcomes[AddressDrawReuse::SnapshotChanged] == 1 && outcomes.Total() == 1 && Builds() == built + 1, "address draw space reuse: a draw whose captured snapshot a pending GPU write changed counted " + outcomes.Text() + " and " + std::to_string(Builds() - built) + " builds, expected one refusal for a changed snapshot and a build");
     scene.snapshots = plain;
     scene.Point(value);
+}
+
+void RequireReused(const Outcomes& outcomes, std::uint64_t draws, const std::string& what) {
+    using AgcDriver::Graphics::AddressDrawReuse;
+    if (AgcDriver::Graphics::ShaderResources::SpaceReuseDisabled()) return;
+    Require(outcomes[AddressDrawReuse::Reused] == draws && outcomes.Total() == draws, "address draw space reuse: " + what + " counted " + outcomes.Text() + ", expected " + std::to_string(draws) + " reused");
+}
+
+void PendingImageVertices(Scene& scene) {
+    constexpr std::uint8_t Before = 60;
+    constexpr std::uint8_t Hidden = 130;
+    constexpr std::uint8_t After = 220;
+    const auto address = scene.spare.Address();
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{address, address + sizeof(Triangle)}}};
+    scene.Point(scene.constants.Address());
+    std::memcpy(scene.spare.Data(), Triangle.data(), sizeof(Triangle));
+    scene.Fetch(scene.spare, 0);
+    scene.Store(scene.constants, 0, Before);
+    Require(scene.DrawnColor() == Before && scene.DrawnColor() == Before, "address draw space reuse: the draws before the image store did not read the guest constant");
+    std::memset(scene.spare.Data(), 0, sizeof(Triangle));
+    scene.Store(scene.constants, 0, Hidden);
+    Require(scene.DrawnColor() == Before, "address draw space reuse: a draw whose three vertices are zero covered the target");
+    scene.Store(scene.constants, 0, After);
+    StoreTriangleImage(scene, address);
+    Require(AgcDriver::Graphics::StorageTexture::AnyPendingOverlaps(range), "address draw space reuse: the image store over the vertex buffer left no pending result");
+    const Outcomes outcomes;
+    scene.Draw();
+    const auto color = scene.Color();
+    AgcDriver::Graphics::StorageTexture::FlushPending(address, sizeof(Triangle), nullptr, "test read-back");
+    scene.Wait();
+    std::array<std::array<float, 4>, 3> stored{};
+    AgcDriver::GuestMemory::Read(address, std::as_writable_bytes(std::span(stored)), 1);
+    Require(stored == Triangle, "address draw space reuse: the image store did not write the full-screen triangle");
+    RequireReused(outcomes, 1, "a draw whose vertex buffer lies under a pending storage image");
+    Require(color == After, "address draw space reuse: a draw whose vertex buffer lies under a pending storage image left " + std::to_string(color) + " instead of " + std::to_string(After) + ": it read the vertices from before the image was stored");
+    scene.Fetch(0);
+}
+
+void PendingLabelConstant(Scene& scene) {
+    using AgcDriver::Graphics::Recorder;
+    constexpr std::uint8_t Before = 80;
+    constexpr std::uint8_t After = 190;
+    scene.Point(scene.constants.Address());
+    scene.Store(scene.constants, 0, Before);
+    Require(scene.DrawnColor() == Before && scene.DrawnColor() == Before, "address draw space reuse: the draws before the label did not read the guest constant");
+    const auto level = Level(After);
+    const Outcomes outcomes;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        scene.Draw();
+        auto* recorder = Recorder::Active();
+        Require(recorder != nullptr, "address draw space reuse: no active recorder");
+        const auto pending = Recorder::PendingCompletionLabels();
+        recorder->AfterCompletions(scene.constants.Address(), std::as_bytes(std::span(&level, 1)), 1, 0, false);
+        Require(Recorder::PendingCompletionLabels() == pending + 1, "address draw space reuse: the label over the constant is not a pending completion store");
+        scene.Draw();
+    }
+    const auto color = scene.Color();
+    RequireReused(outcomes, 2, "the draws around a completion label over their constant");
+    Require(color == After, "address draw space reuse: a draw after a label that a completion stores over its constant read " + std::to_string(color) + " instead of " + std::to_string(After));
+}
+
+void PendingDepthExpand(Scene& scene) {
+    using namespace AgcDriver::Graphics;
+    constexpr std::uint8_t Before = 70;
+    constexpr std::uint8_t After = 200;
+    Pages source{BlockBytes};
+    const std::vector<float> depth(BlockBytes / sizeof(float), Level(After));
+    std::memcpy(source.Data(), depth.data(), BlockBytes);
+    source.Register(true);
+    Pages plane{BlockBytes};
+    plane.Register(true);
+    scene.Store(plane, 0, Before);
+    scene.Point(plane.Address());
+    Require(scene.DrawnColor() == Before && scene.DrawnColor() == Before, "address draw space reuse: the draws before the depth expand did not read the guest constant");
+    const auto stored = DepthExpandCounts().stored;
+    const Outcomes outcomes;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        scene.Draw();
+        DepthExpandPass pass{};
+        pass.source.address = source.Address();
+        pass.source.extent = {Width, Height};
+        pass.source.format = VK_FORMAT_D32_SFLOAT;
+        pass.destination = plane.Address();
+        RunDepthExpandPass(AgcDriver::VulkanDeviceTestAccess::ContextOf(scene.device), pass);
+        Require(DepthExpandCounts().stored == stored, "address draw space reuse: the depth expand stored its plane itself");
+        scene.Draw();
+    }
+    const auto color = scene.Color();
+    RequireReused(outcomes, 2, "the draws around a depth expand over their constant");
+    Require(color == After, "address draw space reuse: a draw after a depth expand into the memory of its constant read " + std::to_string(color) + " instead of " + std::to_string(After));
+    Require(DepthExpandCounts().stored == stored + 1, "address draw space reuse: the draw after the depth expand stored " + std::to_string(DepthExpandCounts().stored - stored) + " expanded planes, expected 1");
+    scene.Point(scene.constants.Address());
+    scene.Wait();
+}
+
+void QueuedReadDepthExpand(Scene& scene) {
+    using namespace AgcDriver::Graphics;
+    using AgcDriver::DriverDetail::DrawPipeline;
+    constexpr std::uint8_t Before = 70;
+    constexpr std::uint8_t After = 200;
+    Pages source{BlockBytes};
+    const std::vector<float> depth(BlockBytes / sizeof(float), Level(After));
+    std::memcpy(source.Data(), depth.data(), BlockBytes);
+    source.Register(true);
+    Pages plane{BlockBytes};
+    plane.Register(true);
+    scene.Store(plane, 0, Before);
+    scene.Point(plane.Address());
+    Require(scene.DrawnColor() == Before && scene.DrawnColor() == Before, "address draw space reuse: the draws before the queued read did not read the guest constant");
+    const auto stored = DepthExpandCounts().stored;
+    const Outcomes outcomes;
+    const auto released = std::make_shared<std::atomic<bool>>(false);
+    struct Release {
+        std::shared_ptr<std::atomic<bool>> flag;
+        ~Release() { flag->store(true, std::memory_order_release); }
+    };
+    {
+        const Release release{released};
+        DrawPipeline::Queue0().Enqueue([released] { while (!released->load(std::memory_order_acquire)) std::this_thread::yield(); }, {}, 0, {}, {{plane.Address(), plane.Address() + BlockBytes}}, true);
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        scene.Draw();
+        DepthExpandPass pass{};
+        pass.source.address = source.Address();
+        pass.source.extent = {Width, Height};
+        pass.source.format = VK_FORMAT_D32_SFLOAT;
+        pass.destination = plane.Address();
+        RunDepthExpandPass(AgcDriver::VulkanDeviceTestAccess::ContextOf(scene.device), pass);
+        scene.Draw();
+        Require(DepthExpandCounts().stored == stored, "address draw space reuse: a depth expand was stored into memory a queued draw still reads");
+        RequireReused(outcomes, 2, "the draws around a depth expand into memory a queued draw reads");
+    }
+    DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        scene.Draw();
+    }
+    const auto color = scene.Color();
+    Require(color == After, "address draw space reuse: a draw after a queued draw retired read " + std::to_string(color) + " instead of the expanded " + std::to_string(After));
+    Require(DepthExpandCounts().stored == stored + 1, "address draw space reuse: the expanded plane held for a queued draw was stored " + std::to_string(DepthExpandCounts().stored - stored) + " times, expected 1");
+    scene.Point(scene.constants.Address());
+    scene.Wait();
 }
 
 struct Ring {
@@ -1043,6 +1300,8 @@ void Disabled(Scene& scene) {
     Require(Builds() == before + 1, "address draw space reuse: with APS5_NO_ADDRESS_DRAW_REUSE=1 a repeated address-based draw did not build its resources again");
 }
 
+bool shadowCasesUnwatched = false;
+
 void ShadowedConstants(Scene& scene, bool cpuOverwrite) {
     using namespace AgcDriver::Graphics;
     constexpr std::uint8_t Before = 40;
@@ -1051,6 +1310,10 @@ void ShadowedConstants(Scene& scene, bool cpuOverwrite) {
     scene.Store(scene.constants, 0, Before);
     scene.Point(scene.constants.Address());
     Require(scene.DrawnColor() == Before && scene.DrawnColor() == Before, "address draw space reuse: the shadow control draws read the wrong constant");
+    if (!AgcDriver::GuestMemory::Watched(scene.constants.Address(), BlockBytes)) {
+        shadowCasesUnwatched = true;
+        return;
+    }
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(scene.device);
@@ -1095,20 +1358,52 @@ void LimitPinWait() {
 
 using Case = void (*)(Scene&);
 
+void EpochMirrors(Scene& scene, bool expected) {
+    Require(AgcDriver::Graphics::ShaderResources::EpochProofs() == expected, std::string("address draw space reuse: epoch proofs are ") + (expected ? "off" : "on") + " where the gate expects them " + (expected ? "on" : "off"));
+    auto& counts = AgcDriver::Graphics::EpochProofCounts();
+    scene.Store(scene.constants, 0, 70);
+    Require(scene.DrawnColor() == 70, "address draw space reuse: the draw before the epoch did not read the guest constant");
+    const auto builds = Builds();
+    const auto reused = counts.mirrorReuses.Sum();
+    const auto refreshed = counts.mirrorRefreshes.Sum();
+    const auto seen = [&] { return std::to_string(counts.mirrorReuses.Sum() - reused) + " reused, " + std::to_string(counts.mirrorRefreshes.Sum() - refreshed) + " refreshed"; };
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        scene.Draw();
+        scene.device.WaitIdle();
+        const bool first = expected ? counts.mirrorRefreshes.Sum() - refreshed == 1 && counts.mirrorReuses.Sum() == reused : counts.mirrorRefreshes.Sum() == refreshed && counts.mirrorReuses.Sum() == reused;
+        Require(first, std::string("address draw space reuse: the first retake of a cached space in a collect epoch ") + (expected ? "did not refresh it" : "was counted while epoch proofs are off") + " (" + seen() + ")");
+        scene.Draw();
+        scene.device.WaitIdle();
+    }
+    Require(scene.Color() == 70 && Builds() == builds, "address draw space reuse: the draws inside one collect epoch were not served by the cached build");
+    const bool second = expected ? counts.mirrorRefreshes.Sum() - refreshed == 1 && counts.mirrorReuses.Sum() - reused == 1 : counts.mirrorRefreshes.Sum() == refreshed && counts.mirrorReuses.Sum() == reused;
+    Require(second, std::string("address draw space reuse: ") + (expected ? "the second retake of a cached space in one collect epoch did not reuse the epoch's refresh" : "a cached space reused its epoch's refresh while epoch proofs are off") + " (" + seen() + ")");
+    scene.Store(scene.constants, 0, 30);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(scene.DrawnColor() == 30, "address draw space reuse: a CPU write before a new collect epoch was not seen by the next draw");
+}
+
 struct NamedCase {
     const char* name;
     Case run;
 };
 
-constexpr std::array<NamedCase, 17> DefaultCases{{
+constexpr std::array<NamedCase, 22> DefaultCases{{
     {"unchanged", UnchangedInputs},
     {"cpu-write", CpuWrite},
     {"idle-free", IdleFree},
+    {"mapped-read", MappedRead},
+    {"replaced-read", ReplacedRead},
     {"no-recipe", NoRecipe},
     {"moved-vertices", MovedVertices},
     {"fault-per-use", FaultPerUse},
     {"counters", Counters},
     {"pending-snapshot-write", PendingSnapshotWrite},
+    {"pending-image-vertices", PendingImageVertices},
+    {"pending-label-constant", PendingLabelConstant},
+    {"pending-depth-expand", PendingDepthExpand},
     {"ring-same-constants", RingSameConstants},
     {"ring-own-constants", RingOwnConstants},
     {"ring-old-slot-write", RingOldSlotWrite},
@@ -1125,9 +1420,14 @@ constexpr std::array<NamedCase, 2> HeldCases{{
     {"held-space-in-use", HeldSpaceInUse},
 }};
 
-constexpr std::array<NamedCase, 3> TransitionCases{{
+constexpr std::array<NamedCase, 1> QueuedCases{{
+    {"queued-read-depth-expand", QueuedReadDepthExpand},
+}};
+
+constexpr std::array<NamedCase, 4> TransitionCases{{
     {"unchanged", UnchangedInputs},
     {"idle-free", IdleFree},
+    {"mapped-read", MappedRead},
     {"moved-vertices", MovedVertices},
 }};
 
@@ -1137,7 +1437,9 @@ int main(int argc, char** argv) {
     try {
         const std::string mode = argc > 1 ? argv[1] : "";
         const std::string only = mode == "--case" && argc > 2 ? argv[2] : "";
-        Require(mode.empty() || mode == "--off" || mode == "--transitions" || mode == "--verify" || mode == "--held" || !only.empty(), "usage: [--off | --transitions | --verify | --held | --case <name>]");
+        if (mode == "--epoch-mirrors") AgcDriver::GuestMemory::MarkProofThread();
+        const bool epochMirrors = mode == "--epoch-mirrors" && argc > 2 && (std::string(argv[2]) == "on" || std::string(argv[2]) == "off");
+        Require(mode.empty() || epochMirrors || mode == "--off" || mode == "--transitions" || mode == "--verify" || mode == "--held" || mode == "--queued" || !only.empty(), "usage: [--off | --transitions | --verify | --held | --queued | --case <name> | --epoch-mirrors on|off]");
         Require(mode != "--verify" || std::getenv("APS5_VERIFY_ADDRESS_DRAW_REUSE") != nullptr, "address draw space reuse: --verify needs APS5_VERIFY_ADDRESS_DRAW_REUSE=1");
         Require(mode != "--held" || std::getenv("APS5_RELEASE_ON_UNLOCK") != nullptr, "address draw space reuse: --held needs APS5_RELEASE_ON_UNLOCK=1");
         LimitPinWait();
@@ -1151,17 +1453,35 @@ int main(int argc, char** argv) {
             }
             const Outcomes outcomes;
             const auto verifiedBefore = AgcDriver::Graphics::AddressDrawReuseVerifications();
-            if (mode == "--off") {
+            if (epochMirrors) {
+                EpochMirrors(scene, std::string(argv[2]) == "on");
+            } else if (mode == "--off") {
                 Disabled(scene);
             } else {
-                const std::span<const NamedCase> cases = mode == "--transitions" ? std::span<const NamedCase>(TransitionCases) : mode == "--held" ? std::span<const NamedCase>(HeldCases) : std::span<const NamedCase>(DefaultCases);
+                const std::span<const NamedCase> cases = mode == "--transitions" ? std::span<const NamedCase>(TransitionCases) : mode == "--held" ? std::span<const NamedCase>(HeldCases) : mode == "--queued" ? std::span<const NamedCase>(QueuedCases) : std::span<const NamedCase>(DefaultCases);
                 bool ran = false;
                 for (const auto& entry : cases) {
                     if (!only.empty() && only != entry.name) continue;
+                    if (entry.run == ShadowPublish || entry.run == ShadowCpuOverwrite) {
+                        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(scene.device);
+                        if (!AgcDriver::Graphics::UnitShadowEnabled() || !AgcDriver::Graphics::WatchedAfterSettle(context, scene.constants.Address(), BlockBytes)) {
+                            std::printf("skipped, %s needs a write-watched constant import for unit shadows\n", entry.name);
+                            if (!only.empty()) return VulkanTestSkipped;
+                            continue;
+                        }
+                        if (!only.empty() && !HostImportsKeepWriteWatch(context)) return VulkanTestSkipped;
+                    }
                     entry.run(scene);
                     ran = true;
                 }
                 Require(ran, "address draw space reuse: no case is named " + only);
+                if (shadowCasesUnwatched && !only.empty()) {
+                    std::puts("skipped, the constant's host import is compared, not write-watched: unit shadows cover write-watched imports only (on Linux APS5_WRITE_WATCH_IMPORTS=watch keeps imports watched)");
+                    scene.Wait();
+                    return VulkanTestSkipped;
+                }
+                if (shadowCasesUnwatched) std::puts("address draw space reuse: shadow-publish and shadow-cpu-overwrite not run, the constant's host import is compared, not write-watched");
             }
             if (mode == "--verify") {
                 const auto verified = AgcDriver::Graphics::AddressDrawReuseVerifications() - verifiedBefore;
@@ -1171,7 +1491,7 @@ int main(int argc, char** argv) {
             }
             scene.Wait();
         }
-        std::printf("address draw space reuse tests passed%s%s\n", mode.empty() ? "" : " ", only.empty() ? mode.c_str() : only.c_str());
+        std::printf("address draw space reuse tests passed%s%s%s%s\n", mode.empty() ? "" : " ", only.empty() ? mode.c_str() : only.c_str(), epochMirrors ? " " : "", epochMirrors ? argv[2] : "");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -30,6 +30,16 @@ static bool ThrowsWithMessage(const char* message, TCall call) {
 }
 
 template <typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).find("faults on") != std::string::npos;
+    }
+    return false;
+}
+
+template <typename TCall>
 static bool ReportsNotImplemented(const char* name, TCall call) {
     try {
         call();
@@ -111,6 +121,10 @@ static void CheckRemovedRangeKeys() {
         Require(buffer[0] == 0 && buffer[0xf] == 0 && buffer[0x10] == 0xaa);
         Require(libSceRegMgrUnknown_wpJW0oIM6rg_nid_no_patch(key, buffer, 0x800) == badSize);
         Require(libSceRegMgrUnknown_wpJW0oIM6rg_nid_no_patch(key, buffer, 0x7ff) == 0 && buffer[0x7fe] == 0 && buffer[0x7ff] == 0xaa);
+        void* const unwritable = reinterpret_cast<void*>(std::uintptr_t{16});
+        Require(Faults([&] { libSceRegMgrUnknown_csy_minus_cEETOKg_nid_no_patch(key, static_cast<std::int32_t*>(unwritable)); }));
+        Require(Faults([&] { libSceRegMgrUnknown_iHi1Omn25M4_nid_no_patch(key, static_cast<char*>(unwritable), 4); }));
+        Require(Faults([&] { libSceRegMgrUnknown_wpJW0oIM6rg_nid_no_patch(key, unwritable, 4); }));
     }
     for (const std::uint32_t key : {0x077fffffu, 0x07840000u, 0x07000000u, 0x87800000u, 0x08800000u, 0u, 0xffffffffu}) {
         std::int32_t word = 7;
@@ -239,9 +253,9 @@ static void CheckStringAndMemsetHelpers() {
     Require(errno == 71);
     Require(sceRegMgrMemset(nullptr, 0xAA, 4) == errorPtr);
     Require(errno == 71);
-    Require(sceRegMgrMemset(reinterpret_cast<void*>(0x10), 0xAA, 4) == errorPtr);
+    Require(Faults([&] { sceRegMgrMemset(reinterpret_cast<void*>(0x10), 0xAA, 4); }));
     Require(errno == 71);
-    Require(sceRegMgrMemset(pages + page - 2, 0xAA, 4) == errorPtr);
+    Require(Faults([&] { sceRegMgrMemset(pages + page - 2, 0xAA, 4); }));
     Require(errno == 71);
 
     char copied[8];
@@ -269,10 +283,10 @@ static void CheckStringAndMemsetHelpers() {
     Require(errno == 71);
     Require(copied[0] == 0x5A);
 
-    Require(sceRegMgrStrncpy(copied, reinterpret_cast<const char*>(0x10), 4) == errorStr);
+    Require(Faults([&] { sceRegMgrStrncpy(copied, reinterpret_cast<const char*>(0x10), 4); }));
     Require(errno == 71);
     Require(copied[0] == 0x5A);
-    Require(sceRegMgrStrncpy(reinterpret_cast<char*>(0x10), "abc", 4) == errorStr);
+    Require(Faults([&] { sceRegMgrStrncpy(reinterpret_cast<char*>(0x10), "abc", 4); }));
     Require(errno == 71);
 
     char* input = pages + page - 3;
@@ -284,7 +298,7 @@ static void CheckStringAndMemsetHelpers() {
 
     std::memcpy(input, "abc", 3);
     std::memset(copied, 0x5A, sizeof(copied));
-    Require(sceRegMgrStrncpy(copied, input, sizeof(copied)) == errorStr);
+    Require(Faults([&] { sceRegMgrStrncpy(copied, input, sizeof(copied)); }));
     Require(errno == 71);
     Require(copied[0] == 0x5A);
 

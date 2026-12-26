@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "unicode/ucnv.h"
 #include "ucnv_bld.h"
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -405,13 +407,54 @@ struct ScopedHostWriteHook {
 template<class TCall>
 void RequireRuntimeErrorKeepingErrno(TCall call, const char* message) {
     errno = 71;
-    bool threw = false;
+    const auto notImplemented = NotImplementedCalls_nid_no_patch();
+    bool faulted = false;
     try {
         call();
-    } catch (const std::runtime_error&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), " called with an input the console module faults on") != nullptr;
     }
-    Require(threw && errno == 71, message);
+    Require(faulted && errno == 71 && NotImplementedCalls_nid_no_patch() == notImplemented, message);
+}
+
+void GetterRoundTrip() {
+    std::int32_t error = 0;
+    UConverter* converter = u_getDefaultConverter_nid_postfix(&error);
+    Require(error == 0 && converter, "getter converter opens");
+    Icu::ConverterFromUCallback fromAction = nullptr;
+    Icu::ConverterToUCallback toAction = nullptr;
+    Icu::ConverterFromUCallback previousFrom = nullptr;
+    Icu::ConverterToUCallback previousTo = nullptr;
+    const void* context = &error;
+    const void* previous = nullptr;
+    const char* first = "first";
+
+    ucnv_setFromUCallBack(converter, UCNV_FROM_U_CALLBACK_SKIP_nid_postfix, first, &previousFrom, &previous, &error);
+    errno = 71;
+    ucnv_getFromUCallBack_nid_postfix(converter, &fromAction, &context);
+    Require(errno == 71 && fromAction == UCNV_FROM_U_CALLBACK_SKIP_nid_postfix && context == first, "FROM getter default pair");
+    ucnv_setFromUCallBack(converter, CountingSkip, &fromCalls, &previousFrom, &previous, &error);
+    ucnv_getFromUCallBack_nid_postfix(converter, &fromAction, &context);
+    Require(fromAction == CountingSkip && context == &fromCalls, "FROM getter guest pair");
+    ucnv_setFromUCallBack(converter, previousFrom, previous, nullptr, nullptr, &error);
+    ucnv_getFromUCallBack_nid_postfix(converter, &fromAction, &context);
+    Require(error == 0 && fromAction == UCNV_FROM_U_CALLBACK_SKIP_nid_postfix && context == first, "FROM getter restored pair");
+
+    ucnv_setToUCallBack(converter, UCNV_TO_U_CALLBACK_STOP_nid_postfix, first, &previousTo, &previous, &error);
+    ucnv_getToUCallBack_nid_postfix(converter, &toAction, &context);
+    Require(error == 0 && toAction == UCNV_TO_U_CALLBACK_STOP_nid_postfix && context == first, "TO getter pair");
+
+    auto* badContext = reinterpret_cast<const void**>(std::uintptr_t{0x10});
+    auto* badAction = reinterpret_cast<Icu::ConverterToUCallback*>(std::uintptr_t{0x10});
+    toAction = UCNV_TO_U_CALLBACK_SKIP_nid_postfix;
+    errno = 71;
+    Require(Rejects([&] { ucnv_getToUCallBack_nid_postfix(converter, &toAction, badContext); }) && errno == 71,
+            "getter rejects an unwritable context");
+    Require(toAction == UCNV_TO_U_CALLBACK_SKIP_nid_postfix, "rejected getter leaves the action unchanged");
+    context = first;
+    Require(Rejects([&] { ucnv_getToUCallBack_nid_postfix(converter, badAction, &context); }) && context == first,
+            "getter rejects an unwritable action");
+    u_releaseDefaultConverter_nid_postfix(converter);
 }
 
 void SetterHostWrite() {
@@ -494,6 +537,22 @@ void SetterHostWrite() {
             "TO setter rejects unmapped oldContext and preserves errno");
         Require(g_expectedHostWriteHits == 1, "TO setter opens HostWrite for unmapped oldContext");
 
+        auto* badStatus = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
+        auto* roStatus = reinterpret_cast<std::int32_t*>(page + 64);
+        RequireRuntimeErrorKeepingErrno(
+            [&] { ucnv_setFromUCallBack(converter, UCNV_FROM_U_CALLBACK_SKIP_nid_postfix, nullptr, nullptr, nullptr, badStatus); },
+            "FROM setter faults on an unreadable status");
+        RequireRuntimeErrorKeepingErrno(
+            [&] { ucnv_setToUCallBack(converter, UCNV_TO_U_CALLBACK_SKIP_nid_postfix, nullptr, nullptr, nullptr, badStatus); },
+            "TO setter faults on an unreadable status");
+        RequireRuntimeErrorKeepingErrno(
+            [&] { ucnv_setFromUCallBack(nullptr, UCNV_FROM_U_CALLBACK_SKIP_nid_postfix, nullptr, nullptr, nullptr, roStatus); },
+            "FROM setter faults on a read-only status for a null converter");
+        RequireRuntimeErrorKeepingErrno(
+            [&] { ucnv_setToUCallBack(nullptr, UCNV_TO_U_CALLBACK_SKIP_nid_postfix, nullptr, nullptr, nullptr, roStatus); },
+            "TO setter faults on a read-only status for a null converter");
+        Require(*roStatus == 0, "read-only status stays zero");
+
         errno = EBUSY;
         g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(&validFromAction);
         g_expectedHostWriteBytes = sizeof(validFromAction);
@@ -528,6 +587,7 @@ int main() {
     ReplacementCallbacks();
     SetterArguments();
     SetterRoundTrip();
+    GetterRoundTrip();
     WriteBytes();
     SetterHostWrite();
 }

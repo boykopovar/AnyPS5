@@ -134,11 +134,30 @@ const NameEntry* EntryAt(const Stack& entries, int index, const char* function) 
     return reinterpret_cast<const NameEntry*>(CopyGuestInPreservingErrno(entries.data + index, function));
 }
 
+bool ParentNeedsData(const LibreSslAsn1Object* object) {
+    return object && object->nid == 0;
+}
+
+bool ParentShortName(const LibreSslAsn1Object* object, std::string& output) {
+    const int nid = LibreSslObjectNid_nid_no_patch(object);
+    if (nid == 0) return false;
+    const char* shortName = LibreSslObjectShortName_nid_no_patch(nid);
+    if (!shortName) return false;
+    output = shortName;
+    return true;
+}
+
+int ParentText(char* buffer, int length, const LibreSslAsn1Object* object) {
+    return i2t_ASN1_OBJECT_nid_postfix(buffer, length, object);
+}
+
+constexpr LibreSslObjectNaming ParentNaming{&ParentNeedsData, &ParentShortName, &ParentText};
+
 } // namespace
 
 extern "C" {
 
-char* APS5_VABI X509_NAME_oneline_nid_postfix(const void* name, char* buffer, int length) {
+char* LibreSslX509NameOneline_nid_no_patch(const void* name, char* buffer, int length, const LibreSslObjectNaming* naming) {
     Buffer* grown = nullptr;
     if (!buffer) {
         grown = static_cast<Buffer*>(calloc_nid_postfix(1, sizeof(Buffer)));
@@ -188,14 +207,16 @@ char* APS5_VABI X509_NAME_oneline_nid_postfix(const void* name, char* buffer, in
             objectData = CopyGuestBytesInPreservingErrno(object.data, object.length, __func__);
             object.data = objectData.data();
         };
-        if (object.nid == 0) copyObjectData();
-        const int nid = LibreSslObjectNid_nid_no_patch(copied);
+        if (naming->needsData(copied)) copyObjectData();
+        std::string shortNameBuffer;
         const char* shortName = nullptr;
-        char text[80];
-        if (nid == 0 || !(shortName = LibreSslObjectShortName_nid_no_patch(nid))) {
+        char text[80]{};
+        if (!naming->shortName(copied, shortNameBuffer)) {
             copyObjectData();
-            i2t_ASN1_OBJECT_nid_postfix(text, sizeof(text), copied);
+            naming->text(text, sizeof(text), copied);
             shortName = text;
+        } else {
+            shortName = shortNameBuffer.c_str();
         }
         const int nameLength = static_cast<int>(std::strlen(shortName));
         const Asn1String value = CopyGuestInPreservingErrno(entry.value, __func__);
@@ -248,6 +269,10 @@ char* APS5_VABI X509_NAME_oneline_nid_postfix(const void* name, char* buffer, in
     }
     CopyGuestBytesOutPreservingErrno(result, written.c_str(), written.size() + 1, __func__);
     return result;
+}
+
+char* APS5_VABI X509_NAME_oneline_nid_postfix(const void* name, char* buffer, int length) {
+    return LibreSslX509NameOneline_nid_no_patch(name, buffer, length, &ParentNaming);
 }
 
 }

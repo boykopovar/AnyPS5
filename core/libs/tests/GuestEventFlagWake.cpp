@@ -201,7 +201,7 @@ static void RequireUnusableOutputsFault() {
     const ReadOnlyTimeout readOnly(1000);
     pattern = 0;
     errno = 71;
-    Require(sceKernelWaitEventFlag(flag, 0x2, EVF_WAITMODE_OR, &pattern, readOnly.Get()) == SCE_KERNEL_ERROR_EFAULT && errno == 71 && pattern == 0x5 && *readOnly.Get() == 1000);
+    Require(sceKernelWaitEventFlag(flag, 0x2, EVF_WAITMODE_OR, &pattern, readOnly.Get()) == SCE_KERNEL_ERROR_EFAULT && errno == 71 && pattern == 0 && *readOnly.Get() == 1000);
     Require(APS5_Test_GetEventFlagWaiterCount(flag) == 0);
     Require(sceKernelPollEventFlag(flag, 0x4, EVF_WAITMODE_OR | EVF_WAITMODE_CLEAR_PAT, &pattern) == SCE_OK && pattern == 0x5);
     Require(sceKernelPollEventFlag(flag, 0x4, EVF_WAITMODE_OR, &pattern) == SCE_KERNEL_ERROR_EBUSY && pattern == 0x1);

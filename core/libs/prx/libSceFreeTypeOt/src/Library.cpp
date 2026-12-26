@@ -4,6 +4,8 @@
 #include "prx/libc/include/General.hpp"
 
 #include <ft2build.h>
+#include FT_DRIVER_H
+#include FT_MODULE_H
 #include FT_RENDER_H
 
 #include <cerrno>
@@ -32,9 +34,36 @@ bool CopyIn(void* destination, const void* source, std::size_t bytes) {
 
 FT_Library ReadLibrary(FreeType::GuestLibrary* library) {
     FT_Library host = nullptr;
-    if (!CopyIn(&host, &library->host, sizeof(host)) || !host) NotImplemented_nid_no_patch("FT_Lookup_Renderer");
+    if (!CopyIn(&host, &library->host, sizeof(host)) || !host) GuestFault_nid_no_patch("FT_Lookup_Renderer");
     return host;
 }
+
+void SelectClassicInterpreter(FreeType::GuestLibrary* library, const char* caller) {
+    FT_Library host = nullptr;
+    if (!CopyIn(&host, &library->host, sizeof(host))) GuestFault_nid_no_patch(caller);
+    const FT_UInt version = TT_INTERPRETER_VERSION_35;
+    static_cast<void>(FT_Property_Set(host, "truetype", "interpreter-version", &version));
+}
+
+}
+
+extern "C" {
+
+int APS5_VABI sceFreeTypeOtInitFreeType_nid_no_patch(FreeType::GuestLibrary** alibrary) {
+    const int error = FreeTypeInitFreeType_nid_no_patch(alibrary);
+    if (error != 0) return error;
+    FreeType::GuestLibrary* library = nullptr;
+    if (!CopyIn(&library, alibrary, sizeof(library))) GuestFault_nid_no_patch(__func__);
+    SelectClassicInterpreter(library, __func__);
+    return 0;
+}
+APS5_EXPORT("GNsiLzm4SH8", sceFreeTypeOtInitFreeType_nid_no_patch);
+
+void APS5_VABI sceFreeTypeOtAddDefaultModules_nid_no_patch(FreeType::GuestLibrary* library) {
+    FreeTypeAddDefaultModules_nid_no_patch(library);
+    if (library) SelectClassicInterpreter(library, __func__);
+}
+APS5_EXPORT("pSgOzwkzx4Y", sceFreeTypeOtAddDefaultModules_nid_no_patch);
 
 }
 
@@ -53,7 +82,7 @@ namespace {
 
 FT_ListNode ReadNode(FT_Library library, void** node) {
     FT_ListNode current = nullptr;
-    if (!CopyIn(&current, node, sizeof(current))) NotImplemented_nid_no_patch("FT_Lookup_Renderer");
+    if (!CopyIn(&current, node, sizeof(current))) GuestFault_nid_no_patch("FT_Lookup_Renderer");
     if (!current) return nullptr;
     FT_ListNode entry = library->renderers.head;
     while (entry && entry != current) entry = entry->next;
@@ -65,7 +94,7 @@ void WriteNode(void** node, FT_ListNode value) {
     const int saved = errno;
     const bool ok = GuestCopyOut_nid_no_patch(node, &value, sizeof(value));
     errno = saved;
-    if (!ok) NotImplemented_nid_no_patch("FT_Lookup_Renderer");
+    if (!ok) GuestFault_nid_no_patch("FT_Lookup_Renderer");
 }
 
 }

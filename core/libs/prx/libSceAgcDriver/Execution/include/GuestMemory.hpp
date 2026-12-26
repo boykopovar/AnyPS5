@@ -9,16 +9,28 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
+#ifdef __linux__
+#include <link.h>
+#endif
+
 namespace AgcDriver::GuestMemory {
+
+#ifdef __linux__
+void MergeGuestImageExtent(const dl_phdr_info& image, std::uintptr_t& first, std::uintptr_t& last) noexcept;
+#endif
 
 void CheckRange(const void* pointer, std::size_t bytes, std::size_t alignment, bool writable = false);
 // CheckRange without throwing: whether the whole range is mapped with the requested access.
 bool Accessible(const void* pointer, std::size_t bytes, bool writable = false);
+#ifdef _WIN32
+bool PageStateCachedForTest(std::uintptr_t address, std::size_t bytes);
+#endif
 // The accessible parts [begin, end) of a range, in address order. GPU heaps are often bound whole while
 // the guest commits their pages on demand, so a binding can cover reserved but uncommitted pages.
 std::vector<std::pair<std::uint64_t, std::uint64_t>> CommittedRanges(std::uint64_t address, std::size_t bytes, bool writable = false);
@@ -37,13 +49,57 @@ std::uint64_t ReadLabel(std::uint64_t address, std::size_t bytes);
 // scratch heaps): uncommitted pages read as zeros, are not compared, and are never stored.
 void ReadCommitted(std::uint64_t address, std::span<std::byte> destination);
 void ReadCommittedUnsynced(std::uint64_t address, std::span<std::byte> destination);
+void ReadCommittedCheckedUnsynced(std::uint64_t address, std::span<std::byte> destination);
 bool EqualsCommitted(std::uint64_t address, std::span<const std::byte> bytes);
+bool RepeatsCommitted(std::uint64_t address, std::uint64_t stride, std::size_t count, std::span<const std::byte> element);
 // EqualsCommitted without the flush hook: the caller has decided that the recorded GPU work
 // writing the range need not be waited for (the dispatch-cache validation in Driver.cpp).
 bool EqualsCommittedUnsynced(std::uint64_t address, std::span<const std::byte> bytes);
 void PageDigests(std::uint64_t address, std::span<const std::byte> bytes, std::vector<std::uint64_t>& digests);
 bool EqualsCommittedDigests(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests);
 bool EqualsCommittedDigestsUnsynced(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests);
+struct DigestAliases {
+    std::uint64_t serial = 0;
+    std::size_t count = 0;
+    std::array<std::uintptr_t, 8> ranges{};
+    bool operator==(const DigestAliases&) const = default;
+};
+class DigestMemo {
+public:
+    struct Stamp {
+        std::uint64_t thread = 0;
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t epoch = 0;
+        std::uint64_t writes = 0;
+        std::uint64_t unwatched = 0;
+        std::uint64_t mapping = 0;
+        std::uint64_t signals = 0;
+        DigestAliases aliases{};
+        bool operator==(const Stamp&) const = default;
+    };
+
+    void Reset(std::uint64_t address, std::span<const std::byte> bytes);
+    const std::vector<std::uint64_t>& Digests() const { return digests; }
+    bool HasMatch() const { return stamp.epoch != 0 && !digests.empty(); }
+
+private:
+    friend bool EqualsCommittedDigestsOnce(std::uint64_t, std::size_t, DigestMemo&, bool, bool (*)(std::uint64_t, std::size_t), bool);
+    std::vector<std::uint64_t> digests;
+    Stamp stamp;
+};
+enum class DigestMemoMode : std::uint8_t { Off, On, Verify };
+DigestMemoMode DigestEpochMemo();
+bool EqualsCommittedDigestsOnce(std::uint64_t address, std::size_t bytes, DigestMemo& memo, bool gpuWritePending, bool (*writePendingOver)(std::uint64_t address, std::size_t bytes) = nullptr, bool reuseAliases = true);
+void NoteGuestSignal();
+struct DigestMemoCounts {
+    std::uint64_t hits = 0, verified = 0, mismatches = 0, unequal = 0;
+    std::uint64_t first = 0, epoch = 0, storesOver = 0, storesAnywhere = 0, unwatched = 0, mapping = 0, hostWritesOver = 0, hostWritesAnywhere = 0, signals = 0, pending = 0, noEpoch = 0, openWrites = 0, unlisted = 0;
+    std::uint64_t writeBumps = 0, hostWriteNotes = 0, hostWriteNotesAnywhere = 0, aliasedNotes = 0, signalBumps = 0;
+    std::uint64_t aliasesReused = 0, aliasesListed = 0, aliasesVerified = 0, aliasesWrong = 0, aliasesKeptListed = 0;
+};
+DigestMemoCounts DigestMemoCounted();
+std::string DigestMemoReport();
 // EqualsCommittedUnsynced for a caller that treats an unmapped page as a miss (the dispatch-cache
 // validation's per-run compare): one walk of the page states, one memcmp per mapped run, no profile
 // counter and no reason string. Unmapped: some page of the range is not readable (or the address
@@ -51,9 +107,10 @@ bool EqualsCommittedDigestsUnsynced(std::uint64_t address, std::size_t bytes, st
 enum class Compare : std::uint8_t { Equal, Differs, Unmapped };
 Compare CompareMapped(std::uint64_t address, std::span<const std::byte> bytes);
 void SetCompareMappedHook(void (*hook)(std::uint64_t address, std::size_t bytes));
+void NoteCompareMapped(std::uint64_t address, std::size_t bytes);
 Compare CopyMapped(std::uint64_t address, std::span<std::byte> out);
 void WriteChangedCommitted(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original);
-void Write(std::uint64_t address, std::span<const std::byte> source, std::size_t alignment = 1);
+void Write(std::uint64_t address, std::span<const std::byte> source, std::size_t alignment = 1, const std::function<void()>& stored = {});
 // Stores the parts of `current` that differ from `original` (the guest bytes the GPU started from), so
 // guest writes made meanwhile to untouched bytes survive. Compares in 256-byte blocks.
 void WriteChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original);
@@ -134,18 +191,26 @@ std::uint64_t MarkPossiblyWritten(std::uint64_t address, std::size_t bytes, std:
 void ForgetKnownZero(std::uint64_t address, std::size_t bytes);
 std::uint64_t KnownZeroMarks();
 void MaterializeKnownZero(std::uint64_t address, std::size_t bytes);
+void MaterializeCommitted_nid_no_patch(std::uint64_t address, std::size_t bytes);
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std::function<void()>& store);
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std::function<void(std::span<std::byte>)>& store);
-std::uint64_t StoreOwnBytes(std::uint64_t address, std::span<const std::byte> source);
+std::uint64_t StoreOwnBytes(std::uint64_t address, std::span<const std::byte> source, const std::function<void()>& stored = {});
 void SetOwnStoreCompare(bool compare);
+void SetStoreGuard(void (*guard)(std::uint64_t address, std::size_t bytes));
 void SetLeftWatchCompare(bool compare);
 void SeedComparedPages(std::uint64_t address, std::span<const std::byte> bytes);
 void UpdateComparedPages(std::uint64_t address, std::span<const std::byte> bytes);
+void ForgetComparedPages(std::uint64_t address, std::size_t bytes);
 void ChangedComparedPages(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& changed);
 void SetComparedDecisionHookForTest(void (*hook)());
 bool StoredOver(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool DriverStoredOver(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool StoredAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
+// The byte ranges the driver stored over [address, address + bytes) after `generation`, merged and in
+// address order; nullopt when they are not known exactly (a CPU store, a dropped or possible piece,
+// a page written beside the pieces, an unwatched part).
+std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> DriverStoredRanges_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
+bool OverwrittenAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 // Collect epoch: within one epoch a range already collected is not walked again, CollectWrites
 // returns the current generation instead. A guest write landing between two collects of the same
 // epoch is seen by the next epoch, which is the ordering real hardware gives a CPU write made while a
@@ -178,8 +243,40 @@ std::uint64_t CollectSince();
 std::uint64_t SteadyNanoseconds();
 void AdoptLatestCollectEpoch();
 std::uint64_t ProofSerial();
+enum class StoreSite : std::uint8_t { Driver, NonDraw, CopiedWriters, CompletionLabel, WriteBack, OwnStore, Written, GuestWriteBack, HeldWriteBack, LateCompletionLabel, GpuMutex, Count };
+const char* StoreSiteName(StoreSite site);
+inline constexpr std::size_t StoreSiteCount = static_cast<std::size_t>(StoreSite::Count);
+struct ProofBreakCounts {
+    std::array<std::uint64_t, StoreSiteCount> sites{};
+    std::uint64_t emptyWriteBacks = 0;
+    std::uint64_t unchangedWriteBacks = 0;
+};
+bool ProofBreaksCounted();
+void HoldProofBreaksForTest(bool held);
+ProofBreakCounts TakeProofBreakCounts();
 std::uint64_t OwnProofBreaks();
-void BreakProofs();
+void BreakProofs(StoreSite site = StoreSite::Driver);
+void BreakProofs(std::uint64_t address, std::size_t bytes, StoreSite site = StoreSite::Driver);
+struct ProofBreak {
+    StoreSite site = StoreSite::Driver;
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+};
+class ProofBreakTrace {
+public:
+    ProofBreakTrace();
+    ~ProofBreakTrace();
+    ProofBreakTrace(const ProofBreakTrace&) = delete;
+    ProofBreakTrace& operator=(const ProofBreakTrace&) = delete;
+    void Note(const ProofBreak& entry);
+    const std::vector<ProofBreak>& Breaks() const { return breaks; }
+    std::uint64_t Count() const { return count; }
+
+private:
+    std::vector<ProofBreak> breaks;
+    std::uint64_t count = 0;
+    ProofBreakTrace* previous = nullptr;
+};
 void MarkProofThread();
 std::uint64_t CollectEpoch();
 std::uint64_t CollectEpochBumps();
@@ -187,6 +284,7 @@ void SetCollectPrefetch(bool enabled);
 std::uint64_t CollectPrefetchWalks();
 std::uint64_t ThreadCollectEpoch();
 std::uint64_t UnwatchSerial();
+bool UnwatchChangesSince(std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, std::uint64_t& current);
 std::uint64_t CollectWritesUncached(std::uint64_t address, std::size_t bytes);
 struct GpuUseObservation {
     std::uint64_t address = 0;
@@ -219,6 +317,7 @@ std::uint64_t UntrackedHint(std::uint64_t address, std::size_t bytes);
 bool UnchangedSinceCollected(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool CpuWroteSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool UnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
+bool CpuUnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool StoreUnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 // Per 64 KiB tracker block of [address, address + bytes) (block 0 holds `address`): `changed[k]`
 // receives whether the block was stamped after generations[k] (UnchangedSince over that block
@@ -228,7 +327,8 @@ bool StoreUnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, st
 // watched arena, or for a generation of 0, a block reads as changed.
 constexpr std::uint8_t BlockUnchanged = 0;
 constexpr std::uint8_t BlockWritten = 1;
-bool ChangedBlocks(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> generations, std::span<std::uint8_t> changed, std::span<std::uint8_t> cpu = {});
+bool ChangedBlocks(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> generations, std::span<std::uint8_t> changed, std::span<std::uint8_t> cpu = {}, std::uint64_t* observedGeneration = nullptr);
+void BlocksUnchangedSince(std::span<const UnchangedQuery> queries, std::span<std::uint8_t> unchanged);
 
 // Serializes device work: draws, dispatches, presentation and the deferred write-backs below. The
 // mutex is recursive; it is wrapped so every acquisition (std::lock_guard at any site) measures how
@@ -263,6 +363,7 @@ private:
     std::uint32_t depth = 0;
 };
 GpuMutexType& GpuMutex();
+void SetGpuMutexBlockHookForTest(void (*hook)());
 std::function<bool()> YieldToGpuMutexWaiters(std::function<bool()> stop);
 // Called on the thread that just gave up its outermost hold, right after the mutex was released:
 // work the hold deferred to run without it (the recorder's release of the objects completed batches
@@ -303,10 +404,17 @@ unsigned long long CodeOffset(const void* address);
 // every read and store through this interface calls first. Code that reads guest memory directly
 // calls FlushGpuWrites itself.
 void SetFlushHook(void (*hook)(std::uint64_t address, std::size_t bytes));
+void SetQueuedWriteRecorder(bool (*recorder)(std::uint64_t address, std::size_t bytes));
+bool RecordQueuedWrites(std::uint64_t address, std::size_t bytes);
+void SetQueuedWriteSubmitter(void (*submitter)());
+void SubmitQueuedWrites();
 auto CurrentFlushHook() -> void (*)(std::uint64_t address, std::size_t bytes);
-void SetReadGuard(void (*guard)(std::uint64_t address, std::size_t bytes));
+using ReadGuard = void (*)(std::uint64_t address, std::size_t bytes);
+void SetReadGuard(ReadGuard guard);
+void SetReadGuards(ReadGuard access, ReadGuard observation);
 void GuardRead(std::uint64_t address, std::size_t bytes);
 void FlushGpuWrites(std::uint64_t address, std::size_t bytes);
+void RetireFlushHook();
 void PrepareHostWrite(std::uintptr_t address, std::size_t bytes);
 bool StopHostWrites(std::uint32_t boundMs);
 std::uint64_t LockedHostWrites();
@@ -325,6 +433,7 @@ std::string HostWriteReport();
 // the states it consulted were current and no page it read changed its mapping meanwhile.
 std::uint64_t ForgetSerial();
 std::uint64_t ForgetStamp(std::uint64_t address, std::size_t bytes);
+bool ForgetTracked();
 
 // Attribution of guest memory accesses (the [hooksync] line in Recorder.cpp and the read-site
 // counts of the [guestmem] line, APS5_PROFILE_DRAW): a sync the flush hook makes for an access has

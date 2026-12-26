@@ -1,0 +1,5 @@
+# libSceNet
+
+## change [sceNetSetsockopt](../../../core/libs/prx/libSceNet/Export.cpp) (libSceNet) stores `SO_ONESBCAST`
+
+- [sceNetSetsockopt](../../../core/libs/prx/libSceNet/Export.cpp) (libSceNet) stores `SO_ONESBCAST` (`0x10000`, [shadPS4's `ORBIS_NET_SO_ONESBCAST`](https://github.com/shadps4-emu/shadPS4/blob/main/src/core/libraries/net/net_types.h)) per socket, and sends ignore it. FreeBSD 11.4's [ip(4)](https://man.freebsd.org/cgi/man.cgi?manpath=FreeBSD+11.4-RELEASE&query=ip&sektion=4) has a like-named `IPPROTO_IP` option that sends a datagram for an interface's directed broadcast address, such as 192.168.2.255, out of that interface to 255.255.255.255; whether the console's `SOL_SOCKET` option does this is not verified. Here host routing selects the interface and the destination is not rewritten. `sceNetGetsockopt` reads it back as `0x10000` and `SO_NBIO` as `0x100`, or 0, as a PS5 (firmware 13.59, payload process, [#18108](https://github.com/boykopovar/AnyPS5/pull/18108)) does. PPSA34501 sets it and crashes later when it fails with `EOPNOTSUPP`.

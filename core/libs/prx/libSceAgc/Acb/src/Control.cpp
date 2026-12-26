@@ -1,9 +1,15 @@
 #include "prx/libSceAgc/Acb/include/Control.hpp"
 
 #include "prx/libSceAgc/Command/include/Control.hpp"
+#include "prx/libSceAgc/Command/include/RegisterDefaults.hpp"
+#include "prx/libSceAgc/Acb/include/Memory.hpp"
+#include "prx/libSceAgcDriver/include/AgcDriver.hpp"
+#include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
+#include <limits>
 #include "prx/libSceAgc/Command/include/Memory.hpp"
 #include "prx/libSceAgc/Command/include/Packet.hpp"
 #include "prx/libSceAgc/DcbState/include/Marker.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Resource/include/Registration.hpp"
 #include <array>
@@ -21,6 +27,13 @@ constexpr std::uint32_t CompletePacketWords = 12;
 constexpr std::uint32_t InactivePacketWords = 9;
 constexpr std::uint32_t MaxWorkloadId = 63;
 constexpr std::uint32_t MaxActiveCount = 63;
+
+bool ReserveReset(CommandBuffer* buffer, std::uint32_t words, bool checkCallback) {
+    if (Agc::Command::AvailableWords(*buffer, __func__) >= words) return true;
+    if (buffer->callback == nullptr || words > std::numeric_limits<std::uint32_t>::max() - buffer->reserved_dw) return false;
+    const auto grown = buffer->callback(buffer, words + buffer->reserved_dw, buffer->user_data);
+    return (!checkCallback || grown) && Agc::Command::AvailableWords(*buffer, __func__) >= words;
+}
 
 std::uint32_t* NewWorkloadPacket(CommandBuffer* buf, std::uint32_t words, const char* function) {
     auto* packet = Agc::Command::Allocate(buf, words, function);
@@ -52,16 +65,46 @@ uint32_t APS5_VABI sceAgcAcbJumpGetSize(void) {
     return 16;
 }
 
-// Encoded as the custom DISPATCH_RESET NOP packet the driver consumes on compute queues.
-uint32_t* APS5_VABI sceAgcAcbResetQueue(CommandBuffer* buf, uint32_t op, uint32_t value) {
-    (void)value;
+std::uint32_t* APS5_VABI sceAgcAcbResetQueue(CommandBuffer* buf, std::uint32_t flags, std::uint32_t instance) {
     Agc::Command::Require(buf != nullptr, __func__, "null command buffer");
-    constexpr std::uint32_t OpcodeNop = 0x10;
-    constexpr std::uint32_t CustomDispatchReset = 0x09;
-    auto* packet = Agc::Command::Allocate(buf, 2, __func__);
-    packet[0] = Agc::Command::Header(OpcodeNop, 2, CustomDispatchReset << 2);
-    packet[1] = op;
-    return packet;
+    flags &= 0xffffu;
+    if ((flags & 0x8000u) == 0 && instance >= 2) NotImplemented_nid_no_patch(__func__);
+    const auto state = Agc::Command::GetQueueResetState(instance, (flags & 0x8000u) != 0);
+    const Agc::Command::CommandBufferAllocationScope allocation(buf);
+    const auto marker = 0xce000000u | (!state.external ? 0x200000u : 0u) | flags;
+    const auto prefixWords = sceAgcDriverUserDataGetPacketSize(4);
+    if (!ReserveReset(buf, prefixWords, false)) return nullptr;
+    auto* result = buf->cursor_up;
+    AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(result), prefixWords * sizeof(*result));
+    buf->cursor_up += sceAgcDriverUserDataWritePacket(buf->cursor_up, 1, marker, &state.version, sizeof(state.version));
+    if ((flags & 0x80u) != 0) {
+        if (!ReserveReset(buf, 2, true)) return nullptr;
+        auto* event = buf->cursor_up;
+        AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(event), 2 * sizeof(*event));
+        buf->cursor_up += 2;
+        event[0] = Agc::Command::Header(0x46u, 2);
+        event[1] = 0x407u;
+    }
+    if ((flags & 2u) != 0) {
+        const auto commands = state.commands;
+        if (commands.empty()) return nullptr;
+        if (!ReserveReset(buf, static_cast<std::uint32_t>(commands.size()), true)) return nullptr;
+        auto* restore = buf->cursor_up;
+        AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(restore), commands.size_bytes());
+        buf->cursor_up += commands.size();
+        std::memcpy(restore, commands.data(), commands.size() * sizeof(std::uint32_t));
+    }
+    if ((flags & 0x140u) != 0) {
+        const auto cache = (flags & 0x100u) != 0 ? 0xc3a1u : 0xc1u;
+        const auto words = static_cast<std::uint32_t>(sceAgcAcbAcquireMemGetSize() / sizeof(std::uint32_t));
+        if (!ReserveReset(buf, words, true)) return nullptr;
+        sceAgcAcbAcquireMem(buf, cache, nullptr, 0, 0);
+    }
+    const auto suffixWords = sceAgcDriverUserDataGetPacketSize(0);
+    if (!ReserveReset(buf, suffixWords, false)) return nullptr;
+    AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(buf->cursor_up), suffixWords * sizeof(*buf->cursor_up));
+    buf->cursor_up += sceAgcDriverUserDataWritePacket(buf->cursor_up, 1, (marker & 0xcf600000u) | 0x800000u, nullptr, 0);
+    return result;
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbRewind(CommandBuffer* buf, std::uint32_t initialState) {
@@ -132,20 +175,15 @@ std::uint32_t* APS5_VABI sceAgcAcbSetWorkloadStreamInactive(CommandBuffer* buf, 
 }
 
 uint32_t* APS5_VABI sceAgcAcbPushMarker(CommandBuffer* buf, const char* str, uint32_t color) {
-    (void)color;
-    return Agc::Marker::Push(buf, str, __func__);
+    return Agc::Marker::Push(buf, str, color, 0u, __func__);
 }
 
 uint32_t* APS5_VABI sceAgcAcbPushMarkerSpan(CommandBuffer* buf, const char* str, uint32_t length, uint32_t color) {
-    (void)color;
-    return Agc::Marker::PushSpan(buf, str, length, __func__);
+    return Agc::Marker::PushSpan(buf, str, length, color, 0u, __func__);
 }
 
 uint32_t* APS5_VABI sceAgcAcbSetMarkerSpan(CommandBuffer* buf, const char* str, uint32_t length, uint32_t color) {
-    (void)color;
-    auto* packet = Agc::Marker::PushSpan(buf, str, length, __func__);
-    Agc::Marker::Pop(buf, __func__);
-    return packet;
+    return Agc::Marker::SetSpan(buf, str, length, color, 0u, __func__);
 }
 
 uint32_t* APS5_VABI sceAgcAcbPopMarker(CommandBuffer* buf) {
@@ -153,10 +191,7 @@ uint32_t* APS5_VABI sceAgcAcbPopMarker(CommandBuffer* buf) {
 }
 
 uint32_t* APS5_VABI sceAgcAcbSetMarker(CommandBuffer* buf, const char* str, uint32_t color) {
-    (void)color;
-    auto* packet = Agc::Marker::Push(buf, str, __func__);
-    Agc::Marker::Pop(buf, __func__);
-    return packet;
+    return Agc::Marker::Set(buf, str, color, 0u, __func__);
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbAtomicGds(CommandBuffer* buf, std::uint32_t control, std::uint32_t mode, std::uint32_t gdsOp, std::uint32_t src, std::uint16_t offset, std::uint16_t index, std::uint32_t mask, std::uint32_t data, std::uint64_t compareData, std::uint64_t extraData) {

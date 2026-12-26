@@ -43,10 +43,12 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/GuestStringStorage.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -230,13 +232,24 @@ void ReleaseServer(WebRtcIceServer& server) {
     ReleaseString(server.uri);
 }
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() { errno = savedErrno; }
+};
+
+bool WritableServer(WebRtcIceServer* server) {
+    ErrnoGuard guard;
+    const GuestArena::HostWrite hostWrite(server, sizeof(*server));
+    return hostWrite.Open() && GuestWritable_nid_no_patch(server, sizeof(*server));
+}
+
 }
 
 extern "C" {
 
 void APS5_VABI _ZN6webrtc23PeerConnectionInterface9IceServerC1Ev_nid_postfix(WebRtcIceServer* server) {
     WebRtcIceServer host;
-    if (!server || !GuestWritable_nid_no_patch(server, sizeof(*server)) || !GuestPtr<WebRtcIceServer>(server).CopyIn(host))
+    if (!server || !WritableServer(server) || !GuestPtr<WebRtcIceServer>(server).CopyIn(host))
         throw std::invalid_argument("IceServer constructor requires an object");
     InitServer(host);
     if (!GuestPtr<WebRtcIceServer>(server).CopyOut(host))
@@ -249,7 +262,7 @@ void APS5_VABI _ZN6webrtc23PeerConnectionInterface9IceServerC1ERKS1__nid_postfix
     WebRtcIceServer source;
     if (!GuestPtr<const WebRtcIceServer>(other).CopyIn(source))
         throw std::invalid_argument("IceServer copy constructor requires a readable source");
-    if (!GuestWritable_nid_no_patch(server, sizeof(*server)))
+    if (!WritableServer(server))
         throw std::invalid_argument("IceServer copy constructor requires a writable object");
     ValidateServer(source);
     WebRtcIceServer copy;
@@ -273,7 +286,7 @@ void APS5_VABI _ZN6webrtc23PeerConnectionInterface9IceServerC1ERKS1__nid_postfix
 
 void APS5_VABI _ZN6webrtc23PeerConnectionInterface9IceServerD1Ev_nid_postfix(WebRtcIceServer* server) {
     WebRtcIceServer host;
-    if (!server || !GuestWritable_nid_no_patch(server, sizeof(*server)) || !GuestPtr<WebRtcIceServer>(server).CopyIn(host))
+    if (!server || !WritableServer(server) || !GuestPtr<WebRtcIceServer>(server).CopyIn(host))
         throw std::invalid_argument("IceServer destructor requires an object");
     ValidateServer(host);
     ReleaseServer(host);

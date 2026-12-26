@@ -31,6 +31,7 @@ namespace {
 constexpr int SaveDataErrorParameter = -2137063424;
 constexpr int SaveDataErrorNotInitialized = -2137063423;
 constexpr int SaveDataErrorBusy = -2137063421;
+constexpr int SaveDataErrorNotFound = -2137063416;
 
 int failures = 0;
 
@@ -87,6 +88,12 @@ void Write(const std::filesystem::path& path) {
     std::ofstream(path) << "data";
 }
 
+void WriteParamJson(const std::filesystem::path& work) {
+    const auto paramPath = work / "app0" / "sce_sys" / "param.json";
+    std::filesystem::create_directories(paramPath.parent_path());
+    std::ofstream(paramPath) << R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"SaveDataDeleteTest"}}})";
+}
+
 std::vector<char> Read(const std::filesystem::path& path) {
     std::ifstream stream(path, std::ios::binary);
     if (!stream) return {};
@@ -114,6 +121,7 @@ int main() {
     const auto work = root / "work";
     const auto kept = work / "_sd" / "kept" / "data.bin";
     const auto victim = work / "victim" / "important.txt";
+    WriteParamJson(work);
     Write(kept);
     Write(victim);
     const auto previous = std::filesystem::current_path();
@@ -173,6 +181,15 @@ int main() {
         Check(readMountedData && std::memcmp(buffer.data(), mountedPayload, sizeof(mountedPayload)) == 0, "mounted data remains accessible through /savedata0");
         Check(WriteMountedFile(updatedPayload, sizeof(updatedPayload)), "the live /savedata0 alias remains writable after delete");
         Check(Read(kept) == std::vector<char>(updatedPayload, updatedPayload + sizeof(updatedPayload)), "writes through /savedata0 remain attached to the save");
+
+        SceSaveDataTitleId foreignMountedTitle{};
+        std::memcpy(foreignMountedTitle.data, "CUSA99999", sizeof("CUSA99999"));
+        SaveDataDelete foreignMountedDel{};
+        foreignMountedDel.dir_name = &dirName;
+        foreignMountedDel.title_id = &foreignMountedTitle;
+        Check(sceSaveDataDelete(&foreignMountedDel) == SaveDataErrorNotFound, "foreign title_id returns NOT_FOUND while mounted");
+        Check(Read(kept) == std::vector<char>(updatedPayload, updatedPayload + sizeof(updatedPayload)), "foreign title_id preserves mounted backing data");
+
         Check(sceSaveDataUmount2(0, &mountResult.mount_point) == 0, "the mounted save unmounts");
     }
 
@@ -181,9 +198,40 @@ int main() {
     badMount3.mount_mode = 2;
     Check(sceSaveDataMount3(&badMount3, reinterpret_cast<SaveDataMountResult*>(0x10)) == SaveDataErrorParameter, "unwritable mount3 result returns PARAMETER");
 
+    const auto keptBeforeTitleChecks = Read(kept);
+    Check(!keptBeforeTitleChecks.empty(), "kept save data exists before title_id checks");
+
+    errno = 71;
+    SaveDataDelete badTitleDel{};
+    badTitleDel.dir_name = &dirName;
+    badTitleDel.title_id = reinterpret_cast<const SceSaveDataTitleId*>(0x10);
+    Check(sceSaveDataDelete(&badTitleDel) == SaveDataErrorParameter, "unreadable title_id returns PARAMETER");
+    Check(errno == 71, "unreadable title_id preserves errno");
+    Check(std::filesystem::exists(kept) && Read(kept) == keptBeforeTitleChecks, "unreadable title_id leaves _sd/kept/data.bin intact");
+
+    SceSaveDataTitleId foreignTitle{};
+    std::memcpy(foreignTitle.data, "CUSA99999", sizeof("CUSA99999"));
+    SaveDataDelete foreignDel{};
+    foreignDel.dir_name = &dirName;
+    foreignDel.title_id = &foreignTitle;
+    Check(sceSaveDataDelete(&foreignDel) == SaveDataErrorNotFound, "foreign title_id returns NOT_FOUND after unmount");
+    Check(std::filesystem::exists(kept) && Read(kept) == keptBeforeTitleChecks, "foreign title_id leaves _sd/kept/data.bin intact after unmount");
+
     Check(Delete("kept", 5) == 0, "a valid name is deleted");
     Check(!std::filesystem::exists(kept.parent_path()), "the valid save directory is gone");
     Check(std::filesystem::exists(victim), "the directory beside the save root is untouched");
+
+    const auto dedicated = work / "_sd" / "running_title_save" / "data.bin";
+    Write(dedicated);
+    SceSaveDataDirName dedicatedDir{};
+    std::memcpy(dedicatedDir.data, "running_title_save", sizeof("running_title_save"));
+    SceSaveDataTitleId runningTitle{};
+    std::memcpy(runningTitle.data, "PPSA00000", sizeof("PPSA00000"));
+    SaveDataDelete matchingDel{};
+    matchingDel.dir_name = &dedicatedDir;
+    matchingDel.title_id = &runningTitle;
+    Check(sceSaveDataDelete(&matchingDel) == 0, "matching running title_id succeeds");
+    Check(!std::filesystem::exists(dedicated.parent_path()), "matching running title_id deletes dedicated save directory");
 
     errno = 71;
     Check(sceSaveDataDelete(reinterpret_cast<const SaveDataDelete*>(0x10)) == SaveDataErrorParameter, "unreadable del returns PARAMETER");

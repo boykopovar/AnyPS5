@@ -220,6 +220,18 @@ int main(int argc, char** argv) {
             Require(sceKernelReleaseFlexibleMemory(region, page * 4) == 0);
             Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == before);
         }
+        constexpr std::size_t poolBytes = std::size_t{2} << 20;
+        void* pool = nullptr;
+        Require(sceKernelMemoryPoolReserve(nullptr, poolBytes, poolBytes, 0, &pool) == 0);
+        void* inside = pool;
+        Require(sceKernelMapFlexibleMemory(&inside, page * 4, 3, 0x10) == 0 && inside == pool);
+        checkBudget(before - page * 4);
+        Require(sceKernelMemoryPoolReserve(pool, poolBytes, poolBytes, 0x90, &inside) == SCE_KERNEL_ERROR_ENOMEM);
+        checkBudget(before - page * 4);
+        Require(sceKernelMemoryPoolReserve(pool, poolBytes, poolBytes, 0x10, &inside) == 0 && inside == pool);
+        checkBudget(before);
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(pool), poolBytes) == 0);
+        checkBudget(before);
         for (int api = 0; api < 4; ++api) {
             constexpr auto directPage = PS5_PAGE_SIZE;
             const auto checkDirectBudget = [&](std::size_t expected) {

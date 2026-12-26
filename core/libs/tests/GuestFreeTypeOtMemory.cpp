@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <memory>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -523,7 +524,8 @@ void InternalCallers() {
     FreeType::OtMemFree(&recorder.memory, tags);
     Require(recorder.frees == 2, "an internal caller frees its array");
     Require(procmapQueries == 0, "internal callers allocate and free without guest pointer checks");
-    FreeType::GuestOutline outline{};
+    auto outlinePtr = std::make_unique<FreeType::GuestOutline>();
+    auto& outline = *outlinePtr;
     Require(FT_Outline_New_Internal_nid_postfix(&recorder.memory, 512, 16, &outline) == 0, "an outline allocates its arrays");
     Require(outline.points && outline.tags && outline.contours && Filled(outline.tags, 512, 0), "an outline gets cleared arrays");
     Require(FT_Outline_Done_Internal_nid_postfix(&recorder.memory, &outline) == 0 && recorder.frees == 5, "an outline frees its arrays");

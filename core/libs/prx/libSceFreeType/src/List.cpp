@@ -1,6 +1,25 @@
+// Ported from FreeType 2.13.3 src/base/ftutil.c (FT_List functions).
+/****************************************************************************
+ *
+ * ftutil.c
+ *
+ *   FreeType utility file for memory and list management (body).
+ *
+ * Copyright (C) 2002-2024 by
+ * David Turner, Robert Wilhelm, and Werner Lemberg.
+ *
+ * This file is part of the FreeType project, and may only be used,
+ * modified, and distributed under the terms of the FreeType project
+ * license, LICENSE.TXT.  By continuing to use, modify, or distribute
+ * this file you indicate that you have read the license and
+ * understand and accept it fully.
+ *
+ */
+
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestList.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <cerrno>
 #include <cstddef>
@@ -47,9 +66,17 @@ void SetTail(GuestListRec* list, GuestListNodeRec* value, const char* func) {
     Store(&list->tail, value, func);
 }
 
+bool IsGuestWritable(void* address, std::size_t size) {
+    const int saved = errno;
+    const GuestArena::HostWrite guard(address, size);
+    const bool ok = guard.Open() && GuestWritable_nid_no_patch(address, size);
+    errno = saved;
+    return ok;
+}
+
 void RequireWritable(const char* func, GuestListRec* list, std::initializer_list<GuestListNodeRec*> nodes = {}) {
-    bool writable = GuestWritable_nid_no_patch(list, sizeof(*list));
-    for (auto* node : nodes) writable = writable && (!node || GuestWritable_nid_no_patch(node, sizeof(*node)));
+    bool writable = IsGuestWritable(list, sizeof(*list));
+    for (auto* node : nodes) writable = writable && (!node || IsGuestWritable(node, sizeof(*node)));
     if (!writable) NotImplementedAt_nid_no_patch(func, __FILE__, __LINE__);
 }
 

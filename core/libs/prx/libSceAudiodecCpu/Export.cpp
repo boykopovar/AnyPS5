@@ -1,5 +1,6 @@
 #include "prx/libSceAudiodecCpu/include/Api.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
@@ -8,6 +9,7 @@
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace {
 
@@ -91,7 +93,14 @@ void CopyOut(void* destination, const void* source, std::size_t bytes, const cha
 
 void EnsureWritable(void* destination, std::size_t bytes, const char* message) {
     if (bytes == 0) return;
-    const bool writable = ValidGuestRange(destination, bytes) && GuestWritable_nid_no_patch(destination, bytes);
+    if (!ValidGuestRange(destination, bytes)) throw std::runtime_error(message);
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(destination, bytes);
+        writable = guard.Open() && GuestWritable_nid_no_patch(destination, bytes);
+    }
+    errno = savedErrno;
     if (!writable) throw std::runtime_error(message);
 }
 

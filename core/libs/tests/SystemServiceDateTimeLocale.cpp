@@ -447,6 +447,27 @@ void RequireRefused(const char* configured) {
     Require(refused, std::string("refused with the variable's name: \"") + configured + "\"");
 }
 
+void RequireConsoleTimeZone() {
+    using namespace std::chrono;
+    const auto utc = sys_days{2026y / December / 3} + hours{20} + minutes{15};
+    const auto epoch = static_cast<std::time_t>(duration_cast<seconds>(utc.time_since_epoch()).count());
+    std::tm local{};
+    local.tm_year = 126;
+    local.tm_mon = 11;
+    local.tm_mday = 4;
+    local.tm_hour = 7;
+    local.tm_min = 15;
+    local.tm_isdst = 1;
+    const auto summer = SystemServiceDateTime::ToConsoleTimeZone(epoch, local);
+    Require(summer.summer && summer.minutes == 600, "a title adding 60 minutes to the returned zone gets 07:15 in Lord Howe summer time");
+
+    local.tm_hour = 6;
+    local.tm_min = 45;
+    local.tm_isdst = 0;
+    const auto standard = SystemServiceDateTime::ToConsoleTimeZone(epoch, local);
+    Require(!standard.summer && standard.minutes == 630, "without summer time the returned zone is the host offset");
+}
+
 void RequireSettings() {
     RequireSetting(nullptr, 1, "unset");
     RequireSetting("", 1, "empty");
@@ -458,7 +479,25 @@ void RequireSettings() {
     RequireSetting("AUTO", 7, "AUTO");
     RequireSetting("Auto", 7, "Auto");
     RequireSetting("aUtO", 7, "aUtO");
-    for (const char* text : {"3", "-1", "+1", " 1", "1 ", "1x", "0x1", "1.0", "99999999999", "auto ", " auto", "autoo", "aut", "-auto", "au to", "yes", "\t", "\xC3\xA4uto", "x"}) RequireRefused(text);
+    for (const char* text : {"3", "-1", "+1", " 1", "1 ", "1x", "0x1", "1.0", "99999999999", "auto ", " auto", "autoo", "aut", "-auto", "au to", "host", "yes", "\t", "\xC3\xA4uto", "x"}) RequireRefused(text);
+    for (const char* text : {"host", "HOST", "Host", "auto", "AUTO"}) {
+        int hostCalls = 0;
+        const int value = SystemServiceDateTime::ParseSetting(text, "ANYPS5_TIME_FORMAT", "time format", 1, 1, [&hostCalls] {
+            ++hostCalls;
+            return 0;
+        }, "caller", true);
+        Require(value == 0 && hostCalls == 1, std::string("host alias accepted for time format: ") + text);
+    }
+    for (const char* text : {"2", "host ", " host", "hosts", "hos"}) {
+        bool refused = false;
+        try {
+            SystemServiceDateTime::ParseSetting(text, "ANYPS5_TIME_FORMAT", "time format", 1, 1, [] { return 0; }, "caller", true);
+        } catch (const std::runtime_error& error) {
+            const std::string expected = std::string("caller: ANYPS5_TIME_FORMAT must be a console time format number from 0 to 1, auto or host, not \"") + text + "\"";
+            refused = expected == error.what();
+        }
+        Require(refused, std::string("time format refused with variable name and host alias: ") + text);
+    }
 }
 
 }
@@ -484,6 +523,7 @@ int main() {
 #if defined(__APPLE__)
     RequireMacLocales();
 #endif
+    RequireConsoleTimeZone();
     RequireSettings();
     if (failures != 0) return 1;
     std::puts("system service date and time locale: all checks passed");

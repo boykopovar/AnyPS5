@@ -11,6 +11,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTextureLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -35,6 +36,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -46,6 +48,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 #include <mutex>
 #ifdef _WIN32
@@ -88,6 +91,7 @@ constexpr std::uint32_t Format8Uint = 5;
 constexpr std::uint32_t Float10_11_11Info = 0x0718u;
 constexpr std::uint32_t Format11_11_10Float = 36;
 constexpr std::uint32_t Format32Float = 22;
+constexpr std::uint32_t Format16Unorm = 7;
 constexpr std::uint32_t Type2DMsaa = 14;
 constexpr std::uint32_t TileRenderTarget = 0x1b;
 constexpr std::uint32_t TileZ64KBX = 0x18;
@@ -226,15 +230,21 @@ bool BlocksWriteWatched() {
 }
 
 struct Block {
-    explicit Block(std::size_t bytes, bool watched = false, bool initialise = true) : bytes(bytes), watched(watched) {
+    explicit Block(std::size_t bytes, bool watched = false, bool initialise = true, bool direct = false) : bytes(bytes), watched(watched) {
+        Require(!direct || watched, "direct test memory must be write-watched");
 #ifdef _WIN32
         if (watched) {
-            data = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, BlockBytes));
-            GuestArena::GuestArenaCommit_nid_postfix(data, bytes, PAGE_READWRITE, bytes);
+            data = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, direct ? 2u * 1024u * 1024u : BlockBytes));
+            if (direct) {
+                section.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, static_cast<DWORD>(static_cast<std::uint64_t>(bytes) >> 32u), static_cast<DWORD>(bytes), nullptr));
+                Require(section != nullptr, "cannot create direct test memory");
+                GuestArena::GuestArenaMapDirect_nid_postfix(data, bytes, section.get(), 0, PAGE_READWRITE);
+            } else GuestArena::GuestArenaCommit_nid_postfix(data, bytes, PAGE_READWRITE, bytes);
         } else {
             data = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
         }
 #else
+        Require(!direct, "direct test memory requires Windows");
         if (watched) {
             void* raw = mmap(nullptr, bytes + BlockBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             Require(raw != MAP_FAILED, "cannot map the color target");
@@ -263,6 +273,7 @@ struct Block {
         if (watched) {
             GuestArena::GuestArenaReset_nid_postfix(data, bytes);
             GuestArena::GuestArenaRelease_nid_postfix(data, bytes);
+            if (section != nullptr) GuestArena::GuestArenaForgetSection_nid_postfix(section.get());
         } else {
             VirtualFree(data, 0, MEM_RELEASE);
         }
@@ -281,6 +292,9 @@ struct Block {
     std::size_t bytes;
     bool watched;
     std::uint8_t* data = nullptr;
+#ifdef _WIN32
+    std::unique_ptr<void, decltype(&CloseHandle)> section{nullptr, CloseHandle};
+#endif
 };
 
 AgcDriver::Graphics::ColorTarget DecodeTarget(std::uint64_t address, std::uint32_t sampleShift = SampleShift, VkExtent2D extent = {Side, Side}, std::uint32_t infoBits = 0u, std::uint32_t lastArraySlice = 0u) {
@@ -548,7 +562,7 @@ bool DeclaresCapability(std::span<const std::uint32_t> words, spv::Capability ca
 std::vector<std::array<float, 4>> RunLoad(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, 8>& texture, bool arrayed, std::uint32_t fragments) {
     std::vector<std::uint32_t> userData;
     const auto program = CompileLoad(device, texture, userData, arrayed);
-    Require(!DeclaresCapability(program.spirv, spv::CapabilityImageMSArray), "the multisampled image_load declared ImageMSArray, which only multisampled arrayed storage images need");
+    Require(!DeclaresCapability(program.spirv.Words(), spv::CapabilityImageMSArray), "the multisampled image_load declared ImageMSArray, which only multisampled arrayed storage images need");
     std::vector<std::array<float, 4>> loaded(Side * Side * fragments);
     const auto codeAddress = reinterpret_cast<std::uintptr_t>((arrayed ? ArrayLoadCode : LoadCode).data());
     for (std::uint32_t first = 0; first < loaded.size(); first += Threads) {
@@ -613,8 +627,8 @@ void CheckFirstSampleReads(AgcDriver::VulkanDevice& device, const std::array<std
     Require(!distinct || differs, "no pixel's sample 0 differs from its other samples " + what);
 }
 
-std::array<std::uint32_t, 8> CompressedDescriptor(const Block& block, std::uint32_t tileMode, std::uint64_t htile) {
-    auto texture = TargetDescriptor(block, SampleShift, Format16161616Float, tileMode);
+std::array<std::uint32_t, 8> CompressedDescriptor(const Block& block, std::uint32_t tileMode, std::uint64_t htile, std::uint32_t format = Format16161616Float) {
+    auto texture = TargetDescriptor(block, SampleShift, format, tileMode);
     const auto meta = htile >> 8u;
     texture[6] = (1u << 20u) | (1u << 21u) | (static_cast<std::uint32_t>(meta & 0xffu) << 24u);
     texture[7] = static_cast<std::uint32_t>(meta >> 8u);
@@ -801,6 +815,38 @@ void CheckOverwrittenTarget(AgcDriver::VulkanDevice& device) {
     }
     Require(refusal.find("whose samples are only on the host") != std::string::npos, "a target drawn again after the title wrote over it is not guarded");
     std::puts("a drawn 4x target in watched memory stays guarded until the title writes over its color memory; the next guarded read then retires it, and a later draw guards the new target");
+}
+
+void CheckKnownZeroInitialTarget(AgcDriver::VulkanDevice& device) {
+    Block fresh(4u * BlockBytes, true, false);
+    if (!AgcDriver::GuestMemory::Watched(fresh.Address(), fresh.bytes)) {
+        std::puts("known-zero initial target not tested: the guest block is not write-watched");
+        return;
+    }
+    const auto color = DecodeTarget(fresh);
+    const auto colorBytes = static_cast<std::size_t>(AgcDriver::Graphics::MultisampledColorBytes(color));
+    Require(colorBytes >= 4096u && colorBytes <= fresh.bytes, "the fresh 4x target's color memory does not fit its block");
+#ifdef _WIN32
+    std::size_t marked = 0;
+    GuestArena::GuestArenaKnownZero_nid_no_patch(static_cast<std::uintptr_t>(fresh.Address()), colorBytes, [](void* context, std::uintptr_t begin, std::uintptr_t end) {
+        *static_cast<std::size_t*>(context) += static_cast<std::size_t>(end - begin);
+    }, &marked);
+    if (marked == 0) {
+        std::puts("known-zero initial target not tested: the fresh arena block has no known-zero pages");
+        return;
+    }
+#endif
+    Draw(device, TargetState(color));
+    device.WaitIdle();
+    for (std::size_t offset = 0; offset < colorBytes; offset += 4096u) static_cast<void>(*reinterpret_cast<const volatile std::uint8_t*>(fresh.data + offset));
+    std::string refusal;
+    try {
+        AgcDriver::Graphics::RequireNoMultisampleTarget(fresh.Address(), 64u, "a read of a drawn target over memory the title only read");
+    } catch (const std::exception& error) {
+        refusal = error.what();
+    }
+    Require(refusal.find("whose samples are only on the host") != std::string::npos, "a guest read of a target drawn over never-touched memory retired it: " + refusal);
+    std::puts("a 4x target drawn over never-touched watched memory stays guarded after the title reads its pages");
 }
 
 bool Refused(std::uint64_t address, std::size_t bytes, const char* access) {
@@ -1036,6 +1082,47 @@ void RequireRefused(AgcDriver::VulkanDevice& device, const std::array<std::uint3
     Require(refusal.find(expected) != std::string::npos, what + " was not refused: " + refusal);
 }
 
+void CheckHtileClears(AgcDriver::VulkanDevice& device) {
+    const auto bytes = static_cast<std::size_t>(AgcDriver::Graphics::HtileMetadataBytes({Side, Side}));
+    struct ClearedFormat {
+        std::uint32_t guest;
+        std::array<float, 4> zero;
+        std::array<float, 4> one;
+    };
+    const auto integer = std::bit_cast<float>(255u);
+    const std::array formats{ClearedFormat{Format32Float, {0.0f, 0.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f, 1.0f}}, ClearedFormat{Format16Unorm, {0.0f, 0.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f, 1.0f}}, ClearedFormat{Format16161616Float, {}, Ones}, ClearedFormat{Format8888Uint, {}, {integer, integer, integer, integer}}};
+    const auto words = [&](Block& block, std::uint32_t even, std::uint32_t odd) {
+        for (std::size_t index = 0; index < bytes / sizeof(std::uint32_t); ++index) std::memcpy(block.data + BlockBytes + index * sizeof(std::uint32_t), index % 2u == 0u ? &even : &odd, sizeof(even));
+    };
+    const bool integers = (AgcDriver::VulkanDeviceTestAccess::ContextOf(device).limits.sampledImageIntegerSampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0;
+    for (const auto& format : formats) {
+        if (format.guest == Format8888Uint && !integers) {
+            std::puts("HTILE clears of a 4x 8_8_8_8_UINT texture not tested: sampledImageIntegerSampleCounts lacks VK_SAMPLE_COUNT_4_BIT");
+            continue;
+        }
+        const auto name = " of a Z swizzle surface of guest format " + std::to_string(format.guest);
+        for (const auto& [even, odd, one] : {std::tuple{0xfffffff0u, 0xfffffff0u, true}, std::tuple{0xfffc00f0u, 0xfffc0000u, true}, std::tuple{0xfffc03f0u, 0xfffffff0u, true}, std::tuple{0x000000f0u, 0x00000300u, false}}) {
+            Block block(2u * BlockBytes);
+            StoreWords(block, BlockBytes, 0x3e803e80u);
+            words(block, even, odd);
+            const auto descriptor = CompressedDescriptor(block, TileZ64KBX, block.Address() + BlockBytes, format.guest);
+            char held[64];
+            std::snprintf(held, sizeof(held), "HTILE words 0x%08x and 0x%08x", even, odd);
+            CheckUniform(LoadSamples(device, descriptor), one ? format.one : format.zero, "from " + std::string(held) + name);
+            AgcDriver::Graphics::NoteColorMetadataFill(block.Address() + BlockBytes, bytes, one ? 0u : 0xfffffff0u);
+            CheckUniform(LoadSamples(device, descriptor), one ? format.zero : format.one, "after a fill of the other clear over the whole HTILE" + name);
+            AgcDriver::Graphics::NoteColorMetadataFill(block.Address() + BlockBytes, bytes, even);
+            CheckUniform(LoadSamples(device, descriptor), one ? format.one : format.zero, "after a fill of the first clear over the whole HTILE" + name);
+        }
+    }
+    for (const auto& [even, odd, format] : {std::tuple{0xfffffff0u, 0u, Format32Float}, std::tuple{0xfffffff0u, 0xffffffffu, Format32Float}, std::tuple{0xfffffff1u, 0xfffffff1u, Format32Float}, std::tuple{0xfffffff0u, 0xfffffff0u, Format8Uint}}) {
+        Block block(2u * BlockBytes);
+        words(block, even, odd);
+        RequireRefused(device, CompressedDescriptor(block, TileZ64KBX, block.Address() + BlockBytes, format), "which is neither all cleared to 0.0", "loading a Z swizzle texture whose HTILE proves no one clear");
+    }
+    std::puts("a 4x Z swizzle texture no draw rendered to reads 0.0 or 1.0 from HTILE cleared in either layout, also after fills of its whole HTILE, and mixed or compressed HTILE is refused");
+}
+
 std::vector<std::array<float, 4>> StoreInitial(const Block& block, std::uint32_t fragments, std::uint32_t pipeBankXor, bool uniform) {
     using namespace AgcDriver::Graphics;
     const MultisampleTextureLayout layout(TextureTileMode::kR64KBX, 8u, fragments, Side, Side, 1u, pipeBankXor);
@@ -1077,6 +1164,34 @@ void CheckDrawOverInitial(const AgcDriver::Graphics::State& state, const std::ve
     Require(drawn != 0u && untouched != 0u, "nonuniform samples were not checked on both sides of the draw");
 }
 
+float NormalHalf(std::uint16_t bits) {
+    Require((bits & 0x8000u) == 0u && (bits & 0x7c00u) != 0u && (bits & 0x7c00u) != 0x7c00u, "a resolved component is not a positive normal number");
+    return std::ldexp(static_cast<float>(0x400u + (bits & 0x3ffu)), static_cast<int>(bits >> 10u) - 25);
+}
+
+void CheckResolveOfInitial(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& source, const std::vector<std::array<float, 4>>& expected, std::uint32_t fragments) {
+    using namespace AgcDriver::Graphics;
+    Block resolved(BlockBytes);
+    const auto destination = DecodeTarget(resolved.Address(), 0u);
+    device.ColorMetadataPass({ColorMetadataPass::Mode::Resolve, {destination}, source});
+    StorageTexture::FlushPending(resolved.Address(), resolved.bytes, nullptr, "test read-back");
+    device.WaitIdle();
+    std::vector<std::byte> stored(resolved.bytes);
+    AgcDriver::GuestMemory::Read(resolved.Address(), stored);
+    const ColorTargetLayout layout(Side, Side, destination.tileMode, destination.elementBytes);
+    for (std::uint32_t y = 0u; y < Side; ++y) {
+        for (std::uint32_t x = 0u; x < Side; ++x) {
+            std::array<std::uint16_t, 4> texel{};
+            std::memcpy(texel.data(), stored.data() + layout.Offset(x, y), sizeof(texel));
+            for (std::size_t component = 0u; component < texel.size(); ++component) {
+                float sum = 0.0f;
+                for (std::uint32_t sample = 0u; sample < fragments; ++sample) sum += expected[(y * Side + x) * fragments + sample][component];
+                Require(NormalHalf(texel[component]) == sum / static_cast<float>(fragments), "a resolve of samples no draw touched does not average guest memory");
+            }
+        }
+    }
+}
+
 int NonuniformInitialContents(AgcDriver::VulkanDevice& device) {
     using namespace AgcDriver::Graphics;
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
@@ -1094,6 +1209,8 @@ int NonuniformInitialContents(AgcDriver::VulkanDevice& device) {
             const std::vector<std::uint8_t> before(block.data, block.data + block.bytes);
             auto color = DecodeTarget(block.Address(), shift);
             color.pipeBankXor = pipeBankXor;
+            CheckResolveOfInitial(device, color, expected, fragments);
+            ClearMultisampleTargets(context.device);
             const auto state = TargetState(color);
             Draw(device, state);
             auto descriptor = TargetDescriptor(block, shift);
@@ -1486,6 +1603,368 @@ void HtileHiZPatch(AgcDriver::VulkanDevice& device) {
     std::puts("the HTILE Hi-Z patch kernel writes the bounds of cleared tiles only; over a native depth owner it is skipped when it writes no byte and kept when it changes a cleared tile");
 }
 
+alignas(256) constexpr std::array<std::uint32_t, 40> HtileHiZWholeWordCode{
+    0xbfa00002u, 0xd7460008u, 0x04010a05u, 0xe0382000u, 0x80000008u, 0xbf8c3f70u, 0x360e048fu, 0x3612068fu,
+    0x360c028fu, 0x360a008fu, 0x7d840ef9u, 0x06868680u, 0x7d8412f9u, 0x06868880u, 0x7d840cf9u, 0x06868a80u,
+    0x7d840a80u, 0xd5010006u, 0x00180902u, 0xd5010007u, 0x00200903u, 0xd5010005u, 0x00280901u, 0xd5010004u,
+    0x01a80900u, 0x7d8a04f9u, 0x06068406u, 0x7d8a0707u, 0x7d8a02f9u, 0x06068605u, 0x7d8a00f9u, 0x06068804u,
+    0x88ea6a04u, 0x88ea6a06u, 0x88ea6a08u, 0xbefe046au, 0xbf880002u, 0xe0782000u, 0x80000408u, 0xbf810000u};
+
+std::vector<std::uint32_t> HtileHiZUserData(std::uint64_t address, std::uint32_t records, std::uint32_t value) {
+    return {static_cast<std::uint32_t>(address), (static_cast<std::uint32_t>(address >> 32u) & 0xffffu) | (16u << 16u), records, 0x01016facu, value};
+}
+
+template <std::size_t Words>
+void DispatchHtileHiZ(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, Words>& code, std::uint64_t address, std::uint32_t records, std::uint32_t value) {
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{32u, 1u, 1u}, 0u, {true, false, false}, false, 1u};
+    const auto userData = HtileHiZUserData(address, records, value);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(std::span(code))}}};
+    ShaderRecompiler::RecompileRequest request{{ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0u, {}}, {32u, 0u, userData, compute, std::nullopt, std::nullopt, memory}, device.Target(), {0u, 0u, 0u, 128u}};
+    request.useCache = false;
+    device.Dispatch(ShaderRecompiler::Recompile(request), records / 32u, 1u, 1u);
+}
+
+void DispatchHtileHiZWholeWord(AgcDriver::VulkanDevice& device, std::uint64_t address, std::uint32_t records, std::uint32_t value) {
+    DispatchHtileHiZ(device, HtileHiZWholeWordCode, address, records, value);
+}
+
+void HtileHiZPatchWholeWord(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    constexpr std::uint32_t records = 64u;
+    constexpr std::uint32_t value = 0x12345670u;
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{32u, 1u, 1u}, 0u, {true, false, false}, false, 1u};
+    const std::array<std::uint32_t, 5> packet{0u, records / 32u, 1u, 1u, 1u};
+    Block buffer(BlockBytes);
+    std::vector<std::uint32_t> original(records * 4u);
+    for (std::uint32_t index = 0; index < original.size(); ++index) {
+        const auto kind = index % 4u;
+        original[index] = kind == 0u ? 0xfffffff0u : kind == 1u ? 0x0000000fu | (index << 12u) : kind == 2u ? index << 4u : 0xabc00005u;
+    }
+    std::memcpy(buffer.data, original.data(), original.size() * 4u);
+    DispatchHtileHiZWholeWord(device, buffer.Address(), records, value);
+    device.WaitIdle();
+    const auto* words = reinterpret_cast<const std::uint32_t*>(buffer.data);
+    for (std::uint32_t index = 0; index < original.size(); ++index) Require(words[index] == ((original[index] & 15u) == 0u ? value : original[index]), "the whole-word HTILE Hi-Z patch kernel did not replace cleared tiles only, at word " + std::to_string(index));
+    const auto userData = HtileHiZUserData(buffer.Address(), records, value);
+    const auto whole = MatchHtileClearedHiZPatch(HtileHiZWholeWordCode, userData, compute, packet, 0u);
+    Require(whole && whole->address == buffer.Address() && whole->bytes == records * 16u && whole->value == value && !whole->keepLow12, "the whole-word HTILE Hi-Z patch kernel was not recognized as replacing whole words");
+    const auto kept = MatchHtileClearedHiZPatch(HtileHiZPatchCode, userData, compute, packet, 0u);
+    Require(kept && kept->keepLow12, "the HTILE Hi-Z patch kernel that keeps the low 12 bits was not recognized as keeping them");
+    auto renamed = HtileHiZWholeWordCode;
+    renamed[1] = 0xd746000cu;
+    renamed[4] = 0x8000000cu;
+    renamed[38] = 0x8000040cu;
+    Require(MatchHtileClearedHiZPatch(renamed, userData, compute, packet, 0u).has_value(), "the whole-word HTILE Hi-Z patch with its index in another register was not recognized");
+    const std::array<std::pair<std::size_t, std::uint32_t>, 4> changes{{{6u, 0x360e0487u}, {18u, 0x00180702u}, {27u, 0x7d8a0507u}, {34u, 0xbf800000u}}};
+    const std::array<const char*, 4> what{"tests 3 low bits", "selects user data 3", "compares a word with another word", "stores under a mask that misses one word"};
+    for (std::size_t change = 0; change < changes.size(); ++change) {
+        auto altered = HtileHiZWholeWordCode;
+        altered[changes[change].first] = changes[change].second;
+        Require(!MatchHtileClearedHiZPatch(altered, userData, compute, packet, 0u), std::string("a kernel that ") + what[change] + " was recognized as the HTILE Hi-Z patch");
+    }
+    Require(!MatchHtileClearedHiZPatch(std::span(HtileHiZWholeWordCode).first(37u), userData, compute, packet, 0u), "a whole-word HTILE Hi-Z patch with no store was recognized");
+    auto statusWord = HtileHiZWholeWordCode;
+    statusWord[4] = 0x80800008u;
+    Require(!MatchHtileClearedHiZPatch(statusWord, userData, compute, packet, 0u), "a kernel whose load also writes a TFE status dword was recognized as the HTILE Hi-Z patch");
+    std::vector<std::uint32_t> narrowed(HtileHiZWholeWordCode.begin(), HtileHiZWholeWordCode.end());
+    narrowed[35] = 0x88fe6a7eu;
+    narrowed.insert(narrowed.begin() + 27, 0xbe8e2404u);
+    Require(!MatchHtileClearedHiZPatch(narrowed, userData, compute, packet, 0u), "a kernel that compares words after narrowing exec to the lanes where one word changed was recognized as the HTILE Hi-Z patch");
+    std::vector<std::uint32_t> skipsOnOneWord(HtileHiZWholeWordCode.begin(), HtileHiZWholeWordCode.end());
+    skipsOnOneWord[35] = 0xbefe0404u;
+    skipsOnOneWord[36] = 0xbf880003u;
+    skipsOnOneWord.insert(skipsOnOneWord.begin() + 37, 0x88fe6a7eu);
+    Require(!MatchHtileClearedHiZPatch(skipsOnOneWord, userData, compute, packet, 0u), "a kernel that skips its store when no lane changed one word, then widens exec to every changed lane, was recognized as the HTILE Hi-Z patch");
+    const std::array<std::uint32_t, 5> wave32Packet{packet[0], packet[1], packet[2], packet[3], packet[4] | 0x8000u};
+    const auto indexAround = [](std::initializer_list<std::uint32_t> narrowing) {
+        std::vector<std::uint32_t> code(HtileHiZWholeWordCode.begin(), HtileHiZWholeWordCode.end());
+        code[38] = 0x8000040cu;
+        code[35] = 0x88fe6a7eu;
+        code.insert(code.begin() + 35, narrowing);
+        code.insert(code.begin() + 1, 0x7e1a0300u);
+        return code;
+    };
+    Require(MatchHtileClearedHiZPatch(indexAround({0xd746000cu, 0x04350a05u, 0xbe8e2404u}), userData, compute, wave32Packet, 0u).has_value(), "a kernel that computes its store index on every lane and then narrows exec was not recognized as the HTILE Hi-Z patch");
+    Require(!MatchHtileClearedHiZPatch(indexAround({0xbe8e2404u, 0xd746000cu, 0x04350a05u}), userData, compute, wave32Packet, 0u), "a kernel that computes its store index after narrowing exec to the lanes where one word changed was recognized as the HTILE Hi-Z patch");
+    std::vector<std::uint32_t> halfMask(HtileHiZWholeWordCode.begin(), HtileHiZWholeWordCode.end());
+    halfMask[29] = 0x06068405u;
+    halfMask[33] = 0x886a6a05u;
+    halfMask.insert(halfMask.begin() + 27, 0x88050404u);
+    Require(MatchHtileClearedHiZPatch(halfMask, userData, compute, wave32Packet, 0u).has_value(), "a wave32 kernel that keeps one word's changed lanes in the next register before comparing another word was not recognized as the HTILE Hi-Z patch");
+    Require(!MatchHtileClearedHiZPatch(halfMask, userData, compute, packet, 0u), "a wave64 kernel that reads the high half of a compare mask as another word's changed lanes was recognized as the HTILE Hi-Z patch");
+    auto lowHalfOr = HtileHiZWholeWordCode;
+    lowHalfOr[32] = 0x88040406u;
+    lowHalfOr[33] = 0x88ea6a04u;
+    Require(MatchHtileClearedHiZPatch(lowHalfOr, userData, compute, wave32Packet, 0u).has_value(), "a wave32 kernel that joins two words' changed lanes with s_or_b32 was not recognized as the HTILE Hi-Z patch");
+    Require(!MatchHtileClearedHiZPatch(lowHalfOr, userData, compute, packet, 0u), "a wave64 kernel that joins two words' changed lanes with s_or_b32, which drops the high half of one mask, was recognized as the HTILE Hi-Z patch");
+    std::puts("the whole-word HTILE Hi-Z patch kernel replaces cleared tiles only and is recognized by what it stores, not by its registers");
+}
+
+int HtileHiZPatchAfterClear(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    namespace Harness = DepthFastClearHarness;
+    {
+        Block probe(BlockBytes);
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint32_t, 4> zero{};
+        const bool stored = device.FillBuffer(probe.Address(), 4096u, zero);
+        device.WaitIdle();
+        if (!stored) {
+            std::puts("skipped the HTILE Hi-Z patch after-state: the device cannot fill imported guest memory");
+            return VulkanTestSkipped;
+        }
+    }
+    const auto shaders = Harness::Compile(device);
+    const auto context = device.graphicsContext();
+    constexpr auto bytes = static_cast<std::uint32_t>(Harness::HtileBytes);
+    struct Outcome {
+        bool known = false;
+        bool cleared = false;
+        bool waited = false;
+        bool took = false;
+        std::uint32_t first = 0;
+    };
+    const auto run = [&](std::optional<std::uint32_t> filled, bool record, bool keep, bool storeBetween = false, bool retireBetween = false) {
+        Block depth(BlockBytes);
+        Block htile(BlockBytes);
+        const Harness::Surface surface{depth.Address(), 0u, htile.Address(), false, VK_FORMAT_D32_SFLOAT};
+        Require(Harness::Draw(device, shaders, surface, {.depthWrite = true}) == Harness::Covered, "a new depth surface was not cleared to DB_DEPTH_CLEAR (1.0)");
+        Require(Harness::Draw(device, shaders, surface, {}) == 0u, "a draw at depth 0.5 passed LESS against the 0.5 written before it");
+        Outcome outcome;
+        std::optional<HtileMaskClear> after;
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            const auto pattern = filled.has_value() ? std::array<std::uint32_t, 4>{*filled, *filled, *filled, *filled} : std::array<std::uint32_t, 4>{0x010u, 0x0a0u, 0x150u, 0x3f0u};
+            Require(device.FillBuffer(htile.Address(), bytes, pattern), "the HTILE write before the Hi-Z patch was not recorded on the GPU");
+            if (!filled.has_value()) device.NoteHtileMask({htile.Address(), bytes, 0x3f0u, 0u});
+            after = HtileHiZPatchAfter(context, HtileClearedHiZPatch{htile.Address(), bytes, 0u, false});
+            if (storeBetween) Require(device.FillBuffer(htile.Address(), 4096u, std::array<std::uint32_t, 4>{0xfffc000fu, 0xfffc000fu, 0xfffc000fu, 0xfffc000fu}), "the HTILE write between the Hi-Z patch's inference and its dispatch was not recorded on the GPU");
+        }
+        if (retireBetween) device.WaitIdle();
+        outcome.known = after.has_value();
+        if (record) DispatchHtileHiZWholeWord(device, htile.Address(), bytes / 16u, 0u);
+        if (keep && after.has_value()) device.NoteHtileMask(*after);
+        const auto waits = Recorder::ThreadHookWaits();
+        const auto taken = HtileHiZPatchCounts().taken;
+        outcome.cleared = Harness::Draw(device, shaders, surface, {.depthWrite = true}) == Harness::Covered;
+        outcome.waited = Recorder::ThreadHookWaits() != waits;
+        outcome.took = HtileHiZPatchCounts().taken != taken;
+        device.WaitIdle();
+        outcome.first = *reinterpret_cast<const std::uint32_t*>(htile.data);
+        ClearDepthSurfaces(context.device);
+        return outcome;
+    };
+    enum class Current { Cleared, Mixed, Expanded };
+    enum class Twist { None, FillBetween, HalfPatch, FillAfter, CpuStoreAfterFinish };
+    constexpr std::uint32_t CpuWord = 0x8000000fu;
+    const auto current = [&](Current words, Twist twist) {
+        Block depth(BlockBytes);
+        Block htile(BlockBytes);
+        const Harness::Surface surface{depth.Address(), 0u, htile.Address(), false, VK_FORMAT_D32_SFLOAT};
+        Require(Harness::Draw(device, shaders, surface, {.depthWrite = true}) == Harness::Covered, "a new depth surface was not cleared to DB_DEPTH_CLEAR (1.0)");
+        Require(Harness::Draw(device, shaders, surface, {}) == 0u, "a draw at depth 0.5 passed LESS against the 0.5 written before it");
+        device.WaitIdle();
+        auto* htileWords = reinterpret_cast<std::uint32_t*>(htile.data);
+        for (std::uint32_t index = 0; index < bytes / 4u; ++index) htileWords[index] = words == Current::Cleared || (words == Current::Mixed && index % 3u != 1u) ? 0u : 0xfffc000fu;
+        Outcome outcome;
+        std::optional<HtileMaskClear> after;
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            after = HtileHiZPatchAfter(context, HtileClearedHiZPatch{htile.Address(), twist == Twist::HalfPatch ? bytes / 2u : bytes, 0u, false});
+            if (twist == Twist::FillBetween) Require(device.FillBuffer(htile.Address(), bytes, std::array<std::uint32_t, 4>{}), "the HTILE fill after the Hi-Z patch's read was not recorded on the GPU");
+        }
+        outcome.known = after.has_value();
+        DispatchHtileHiZWholeWord(device, htile.Address(), (twist == Twist::HalfPatch ? bytes / 2u : bytes) / 16u, 0u);
+        if (after.has_value()) device.NoteHtileMask(*after);
+        if (twist == Twist::FillAfter) {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            Require(device.FillBuffer(htile.Address(), 4096u, std::array<std::uint32_t, 4>{}), "the HTILE fill after the Hi-Z patch was not recorded on the GPU");
+        }
+        if (twist == Twist::CpuStoreAfterFinish) {
+            bool settled = false;
+            {
+                std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                auto* recorder = Recorder::Active();
+                Require(recorder != nullptr, "the HTILE Hi-Z patch fixture has no active recorder");
+                recorder->Submit();
+            }
+            for (int attempt = 0; attempt < 10000 && !settled; ++attempt) {
+                {
+                    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                    settled = Recorder::Active()->PendingWriteSettled(htile.Address(), bytes);
+                }
+                if (!settled) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            Require(settled, "the HTILE Hi-Z patch's batch did not finish on the GPU within 10 s");
+            for (std::uint32_t index = 0; index < bytes / 4u; ++index) htileWords[index] = CpuWord;
+        }
+        const auto waits = Recorder::ThreadHookWaits();
+        const auto taken = HtileHiZPatchCounts().taken;
+        outcome.cleared = Harness::Draw(device, shaders, surface, {.depthWrite = true}) == Harness::Covered;
+        outcome.waited = Recorder::ThreadHookWaits() != waits;
+        outcome.took = HtileHiZPatchCounts().taken != taken;
+        device.WaitIdle();
+        outcome.first = htileWords[0];
+        ClearDepthSurfaces(context.device);
+        return outcome;
+    };
+    const auto before = HtileHiZPatchCounts();
+    const auto taken = run(0u, true, true);
+    const auto unregistered = run(0u, true, false);
+    const auto masked = run(std::nullopt, true, true);
+    const auto unrecorded = run(std::nullopt, false, true);
+    const auto expanded = run(0xfu, true, true);
+    const auto clearedNow = current(Current::Cleared, Twist::None);
+    const auto keptNow = current(Current::Mixed, Twist::None);
+    const auto raced = current(Current::Expanded, Twist::FillBetween);
+    const auto beforeRefusals = HtileHiZPatchCounts();
+    const auto half = current(Current::Cleared, Twist::HalfPatch);
+    const auto uncovered = HtileHiZPatchCounts();
+    const auto newer = current(Current::Expanded, Twist::FillAfter);
+    const auto counts = HtileHiZPatchCounts();
+    const auto cpuStored = current(Current::Cleared, Twist::CpuStoreAfterFinish);
+    const auto cpuCounts = HtileHiZPatchCounts();
+    std::printf("the CPU stored expanded words after the Hi-Z patch's batch finished: known=%d took=%d cleared=%d first=0x%08x, binds refused after every write had finished %llu\n", cpuStored.known, cpuStored.took, cpuStored.cleared, cpuStored.first, static_cast<unsigned long long>(cpuCounts.bindSettled - counts.bindSettled));
+    Require(cpuStored.known && !cpuStored.took && !cpuStored.cleared && cpuStored.first == CpuWord && cpuCounts.bindSettled == counts.bindSettled + 1u, "a depth bind took an HTILE Hi-Z after-state after the patch's batch had finished and the CPU stored expanded words over the HTILE, or did not name that refusal");
+    const auto switched = [&](bool beforePatch) {
+        Block depth(BlockBytes);
+        Block htile(BlockBytes);
+        const Harness::Surface surface{depth.Address(), 0u, htile.Address(), false, VK_FORMAT_D32_SFLOAT};
+        Require(Harness::Draw(device, shaders, surface, {.depthWrite = true}) == Harness::Covered, "a new depth surface was not cleared to DB_DEPTH_CLEAR (1.0)");
+        Require(Harness::Draw(device, shaders, surface, {}) == 0u, "a draw at depth 0.5 passed LESS against the 0.5 written before it");
+        Outcome outcome;
+        std::optional<HtileMaskClear> after;
+        RuntimeSwitches::Assign(RuntimeSwitch::NoHtileHiZAfterState, beforePatch);
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            Require(device.FillBuffer(htile.Address(), bytes, std::array<std::uint32_t, 4>{}), "the HTILE write before the Hi-Z patch was not recorded on the GPU");
+            after = HtileHiZPatchAfter(context, HtileClearedHiZPatch{htile.Address(), bytes, 0u, false});
+        }
+        outcome.known = after.has_value();
+        DispatchHtileHiZWholeWord(device, htile.Address(), bytes / 16u, 0u);
+        if (after.has_value()) device.NoteHtileMask(*after);
+        RuntimeSwitches::Assign(RuntimeSwitch::NoHtileHiZAfterState, true);
+        const auto waits = Recorder::ThreadHookWaits();
+        const auto taken = HtileHiZPatchCounts().taken;
+        outcome.cleared = Harness::Draw(device, shaders, surface, {.depthWrite = true}) == Harness::Covered;
+        outcome.waited = Recorder::ThreadHookWaits() != waits;
+        outcome.took = HtileHiZPatchCounts().taken != taken;
+        RuntimeSwitches::Assign(RuntimeSwitch::NoHtileHiZAfterState, false);
+        device.WaitIdle();
+        outcome.first = *reinterpret_cast<const std::uint32_t*>(htile.data);
+        ClearDepthSurfaces(context.device);
+        return outcome;
+    };
+    const auto offAtPatch = switched(true);
+    const auto offAtBind = switched(false);
+    const auto switchedCounts = HtileHiZPatchCounts();
+    std::printf("APS5_NO_HTILE_HIZ_AFTER_STATE set before the patch: known=%d took=%d cleared=%d waited=%d; set between the patch and the bind: known=%d took=%d cleared=%d waited=%d; patches left to the bind's read %llu\n", offAtPatch.known, offAtPatch.took, offAtPatch.cleared, offAtPatch.waited, offAtBind.known, offAtBind.took, offAtBind.cleared, offAtBind.waited, static_cast<unsigned long long>(switchedCounts.switchedOff - counts.switchedOff));
+    std::printf("HTILE Hi-Z patch after a fill of 0: known=%d took=%d cleared=%d waited=%d first=0x%08x; not registered: took=%d cleared=%d; after a mask clear: known=%d took=%d cleared=%d waited=%d; mask clear with no patch write: took=%d cleared=%d; after a fill of 0xf: known=%d took=%d cleared=%d waited=%d; nothing pending, cleared tiles: known=%d took=%d cleared=%d waited=%d first=0x%08x; nothing pending, some tiles expanded: known=%d took=%d cleared=%d waited=%d; a fill between the read and the patch: known=%d took=%d cleared=%d; patch over half the HTILE: took=%d cleared=%d; a fill after the patch: took=%d cleared=%d\n", taken.known, taken.took, taken.cleared, taken.waited, taken.first, unregistered.took, unregistered.cleared, masked.known, masked.took, masked.cleared, masked.waited, unrecorded.took, unrecorded.cleared, expanded.known, expanded.took, expanded.cleared, expanded.waited, clearedNow.known, clearedNow.took, clearedNow.cleared, clearedNow.waited, clearedNow.first, keptNow.known, keptNow.took, keptNow.cleared, keptNow.waited, raced.known, raced.took, raced.cleared, half.took, half.cleared, newer.took, newer.cleared);
+    Require(taken.known && taken.took && taken.cleared && !taken.waited && taken.first == 0xfffc000fu, "a depth bind after a whole-word HTILE Hi-Z patch over a pending fill of 0 waited for the GPU or did not take the clear");
+    Require(!unregistered.took && unregistered.cleared, "a depth bind after an HTILE Hi-Z patch with no after-state took one or lost the clear");
+    Require(masked.known && masked.took && masked.cleared && !masked.waited, "a depth bind after a whole-word HTILE Hi-Z patch over a pending mask clear waited for the GPU or did not take the clear");
+    Require(!unrecorded.took && unrecorded.cleared, "an HTILE Hi-Z patch after-state was taken although no write of the patch was recorded after it");
+    Require(expanded.known && expanded.took && !expanded.cleared && !expanded.waited, "a depth bind after an HTILE Hi-Z patch over a pending fill of expanded tiles took a clear or read the HTILE back");
+    Require(clearedNow.known && clearedNow.took && clearedNow.cleared && !clearedNow.waited && clearedNow.first == 0xfffc000fu, "a depth bind after an HTILE Hi-Z patch over cleared tiles with no write pending waited for the GPU or did not take the clear");
+    Require(keptNow.known && keptNow.took && !keptNow.cleared && !keptNow.waited, "a depth bind after an HTILE Hi-Z patch over partly expanded tiles with no write pending read the HTILE back or took a clear");
+    Require(raced.known && !raced.took && raced.cleared, "an HTILE Hi-Z patch after-state read from memory was taken although another write over the HTILE was recorded before the patch");
+    Require(half.known && !half.took && half.cleared && uncovered.bindUncovered == beforeRefusals.bindUncovered + 1u, "a depth bind over an HTILE that a Hi-Z patch covered only in part took its after-state or did not name that refusal");
+    Require(newer.known && !newer.took && !newer.cleared && counts.bindNewer == uncovered.bindNewer + 1u, "a depth bind after a write newer than the Hi-Z patch took its after-state or did not name that refusal");
+    Require(counts.fromFill >= before.fromFill + 3u && counts.fromMask >= before.fromMask + 2u && counts.fromCurrent >= before.fromCurrent + 3u && counts.registered >= before.registered + 5u && counts.taken >= before.taken + 5u && counts.kept >= before.kept + 2u, "the HTILE Hi-Z patch counters did not count the before-states, registrations and the binds that took one");
+    Require(!offAtPatch.known && !offAtPatch.took && offAtPatch.cleared && switchedCounts.switchedOff == counts.switchedOff + 1u, "with APS5_NO_HTILE_HIZ_AFTER_STATE set an HTILE Hi-Z patch registered an after-state, or the depth bind did not read the HTILE back");
+    Require(offAtBind.known && !offAtBind.took && offAtBind.cleared && switchedCounts.bindSwitchedOff == counts.bindSwitchedOff + 1u && switchedCounts.bindUnexpressed == counts.bindUnexpressed, "a depth bind took an HTILE Hi-Z after-state registered before APS5_NO_HTILE_HIZ_AFTER_STATE was set instead of reading the HTILE back, or did not count the switch as the reason");
+    const auto storedBetween = run(0u, true, true, true);
+    std::printf("a write between the Hi-Z patch's inference over a pending fill of 0 and its dispatch: known=%d took=%d cleared=%d waited=%d first=0x%08x\n", storedBetween.known, storedBetween.took, storedBetween.cleared, storedBetween.waited, storedBetween.first);
+    Require(storedBetween.known && !storedBetween.took && !storedBetween.cleared, "a depth bind took an HTILE Hi-Z after-state inferred over a pending fill although another write over the HTILE was recorded between the inference and the patch");
+    const auto retiredBetween = run(0u, true, true, true, true);
+    std::printf("a write between the Hi-Z patch's inference over a pending fill of 0 and its dispatch, both batches retired before the patch: known=%d took=%d cleared=%d waited=%d first=0x%08x\n", retiredBetween.known, retiredBetween.took, retiredBetween.cleared, retiredBetween.waited, retiredBetween.first);
+    Require(retiredBetween.known && !retiredBetween.took && !retiredBetween.cleared, "a depth bind took an HTILE Hi-Z after-state inferred over a pending fill whose batch retired, with another write over the HTILE recorded and retired between the inference and the patch");
+    const auto finishedFill = [&] {
+        Block depth(BlockBytes);
+        Block htile(BlockBytes);
+        const Harness::Surface surface{depth.Address(), 0u, htile.Address(), false, VK_FORMAT_D32_SFLOAT};
+        Require(Harness::Draw(device, shaders, surface, {.depthWrite = true}) == Harness::Covered, "a new depth surface was not cleared to DB_DEPTH_CLEAR (1.0)");
+        Require(Harness::Draw(device, shaders, surface, {}) == 0u, "a draw at depth 0.5 passed LESS against the 0.5 written before it");
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            Require(device.FillBuffer(htile.Address(), bytes, std::array<std::uint32_t, 4>{}), "the HTILE fill before the Hi-Z patch was not recorded on the GPU");
+            auto* recorder = Recorder::Active();
+            Require(recorder != nullptr, "the HTILE Hi-Z patch fixture has no active recorder");
+            recorder->Submit();
+        }
+        bool settled = false;
+        for (int attempt = 0; attempt < 10000 && !settled; ++attempt) {
+            {
+                std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                settled = Recorder::Active()->PendingWriteSettled(htile.Address(), bytes);
+            }
+            if (!settled) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Require(settled, "the HTILE fill's batch did not finish on the GPU within 10 s");
+        auto* htileWords = reinterpret_cast<std::uint32_t*>(htile.data);
+        for (std::uint32_t index = 0; index < bytes / 4u; ++index) htileWords[index] = CpuWord;
+        Outcome outcome;
+        std::optional<HtileMaskClear> after;
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            Require(Recorder::Active()->PendingWriteOverlaps(htile.Address(), bytes), "the finished HTILE fill was reaped before the Hi-Z patch read it");
+            after = HtileHiZPatchAfter(context, HtileClearedHiZPatch{htile.Address(), bytes, 0u, false});
+        }
+        outcome.known = after.has_value();
+        DispatchHtileHiZWholeWord(device, htile.Address(), bytes / 16u, 0u);
+        if (after.has_value()) device.NoteHtileMask(*after);
+        const auto waits = Recorder::ThreadHookWaits();
+        const auto taken = HtileHiZPatchCounts().taken;
+        outcome.cleared = Harness::Draw(device, shaders, surface, {.depthWrite = true}) == Harness::Covered;
+        outcome.waited = Recorder::ThreadHookWaits() != waits;
+        outcome.took = HtileHiZPatchCounts().taken != taken;
+        device.WaitIdle();
+        outcome.first = htileWords[0];
+        ClearDepthSurfaces(context.device);
+        return outcome;
+    };
+    const auto beforeFinished = HtileHiZPatchCounts();
+    const auto storedAfterFill = finishedFill();
+    const auto finishedCounts = HtileHiZPatchCounts();
+    std::printf("the CPU stored expanded words after a fill of 0 finished on the GPU, before its batch was reaped and the Hi-Z patch was recorded: known=%d took=%d cleared=%d waited=%d first=0x%08x, patches refused over a finished write %llu\n", storedAfterFill.known, storedAfterFill.took, storedAfterFill.cleared, storedAfterFill.waited, storedAfterFill.first, static_cast<unsigned long long>(finishedCounts.finishedWrite - beforeFinished.finishedWrite));
+    Require(!storedAfterFill.known && !storedAfterFill.took && !storedAfterFill.cleared && storedAfterFill.first == CpuWord && finishedCounts.finishedWrite == beforeFinished.finishedWrite + 1u, "an HTILE Hi-Z patch inferred its before-state from a fill that had finished on the GPU, over words the CPU stored after it, or did not name that refusal");
+    constexpr std::uint32_t VrsWord = 0x00000c00u;
+    const auto keptVrs = [&](std::uint32_t vrsEncoding) {
+        Block depth(BlockBytes);
+        Block stencil(BlockBytes);
+        Block htile(BlockBytes);
+        const Harness::Surface surface{depth.Address(), stencil.Address(), htile.Address(), true, VK_FORMAT_D32_SFLOAT_S8_UINT, 0u, 0u, 0u, vrsEncoding};
+        Require(Harness::Draw(device, shaders, surface, {.depthWrite = true}) == Harness::Covered, "a new depth and stencil surface was not cleared to DB_DEPTH_CLEAR (1.0)");
+        Require(Harness::Draw(device, shaders, surface, {}) == 0u, "a draw at depth 0.5 passed LESS against the 0.5 written before it on a depth and stencil surface");
+        Outcome outcome;
+        std::optional<HtileMaskClear> after;
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            Require(device.FillBuffer(htile.Address(), bytes, std::array<std::uint32_t, 4>{VrsWord, VrsWord, VrsWord, VrsWord}), "the HTILE fill with VRS bits before the Hi-Z patch was not recorded on the GPU");
+            after = HtileHiZPatchAfter(context, HtileClearedHiZPatch{htile.Address(), bytes, 0u, true});
+        }
+        outcome.known = after.has_value();
+        DispatchHtileHiZ(device, HtileHiZPatchCode, htile.Address(), bytes / 16u, 0u);
+        if (after.has_value()) device.NoteHtileMask(*after);
+        const auto waits = Recorder::ThreadHookWaits();
+        const auto taken = HtileHiZPatchCounts().taken;
+        outcome.cleared = Harness::Draw(device, shaders, surface, {.depthWrite = true}) == Harness::Covered;
+        outcome.waited = Recorder::ThreadHookWaits() != waits;
+        outcome.took = HtileHiZPatchCounts().taken != taken;
+        device.WaitIdle();
+        outcome.first = *reinterpret_cast<const std::uint32_t*>(htile.data);
+        ClearDepthSurfaces(context.device);
+        return outcome;
+    };
+    const auto twoBitVrs = keptVrs(1u);
+    const auto noVrs = keptVrs(0u);
+    std::printf("a keep-low-12 Hi-Z patch over a pending fill of 0x%08x on a depth and stencil HTILE: with the two-bit VRS encoding known=%d took=%d cleared=%d first=0x%08x; without VRS known=%d took=%d cleared=%d first=0x%08x\n", VrsWord, twoBitVrs.known, twoBitVrs.took, twoBitVrs.cleared, twoBitVrs.first, noVrs.known, noVrs.took, noVrs.cleared, noVrs.first);
+    Require(twoBitVrs.known && twoBitVrs.took && twoBitVrs.cleared && twoBitVrs.first == 0xffffffffu, "a depth bind that took a keep-low-12 HTILE Hi-Z after-state on a target with the two-bit VRS encoding did not keep the VRS bits 10-11 the patch kept, or did not take the clear");
+    Require(noVrs.known && noVrs.took && noVrs.cleared && noVrs.first == 0xfffff3ffu, "a depth bind that took a keep-low-12 HTILE Hi-Z after-state on a depth and stencil target without VRS did not store the expanded cleared word, or did not take the clear");
+    std::puts("a depth bind after an HTILE Hi-Z patch over a known pending fill or mask clear, or over current memory with no write pending, takes the patched words without a GPU wait, cleared or not; an unregistered after-state, one with no patch write after it, or one read before another write reads the HTILE back");
+    return 0;
+}
+
 void Readback(AgcDriver::VulkanDevice& device) {
     using namespace AgcDriver::Graphics;
     auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
@@ -1873,6 +2352,68 @@ void UniformInitialRefusals(AgcDriver::VulkanDevice& device) {
     std::puts("uniform initial refusal checks passed: unreadable memory, differing padding, no storage features, retained owner");
 }
 
+AgcDriver::Graphics::ColorTarget DecodeCompressedCmaskTarget(const Block& colorMemory, const Block& cmask, const Block& fmask) {
+    constexpr std::uint32_t shift = 1u;
+    AgcDriver::Registers cx{{0x318, static_cast<std::uint32_t>(colorMemory.Address() >> 8u)}, {0x31b, 0u}, {0x31c, Float16x4Info | 0x4000u}, {0x31d, (shift << 12u) | (shift << 15u)}, {0x31e, 0u}, {0x31f, static_cast<std::uint32_t>(cmask.Address() >> 8u)}, {0x321, static_cast<std::uint32_t>(fmask.Address() >> 8u)}, {0x390, static_cast<std::uint32_t>(colorMemory.Address() >> 40u)}, {0x398, static_cast<std::uint32_t>(cmask.Address() >> 40u)}, {0x3a0, static_cast<std::uint32_t>(fmask.Address() >> 40u)}, {0x3b0, ((Side - 1u) << 14u) | (Side - 1u)}, {0x3b8, TiledAttrib3}};
+    const auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
+    Require(color.samples == 2u && color.elementBytes == 8u && color.cmaskAddress == cmask.Address() && !color.cmaskFastClear && color.dccAddress == 0u, "the CMASK fixture did not decode as a compressed two-sample target without fast clear or DCC");
+    return color;
+}
+
+void FillCompressedCmaskMetadata(Block& cmask, Block& fmask, bool mixed) {
+    for (std::size_t index = 0u; index < cmask.bytes; ++index) cmask.data[index] = mixed ? static_cast<std::uint8_t>(index * 37u) : 0u;
+    for (std::size_t index = 0u; index < fmask.bytes; ++index) fmask.data[index] = static_cast<std::uint8_t>(index * 11u);
+}
+
+int UniformInitialCmask(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    if ((context.limits.framebufferColorSampleCounts & 2u) == 0u || (context.limits.sampledImageColorSampleCounts & 2u) == 0u) {
+        std::puts("uniform initial contents under a compressed CMASK skipped, the device has no two-sample color images");
+        return VulkanTestSkipped;
+    }
+    for (const bool mixed : {false, true}) {
+        Block colorMemory(4u * BlockBytes), cmask(BlockBytes), fmask(BlockBytes);
+        FillCompressedCmaskMetadata(cmask, fmask, mixed);
+        StoreWords(colorMemory, colorMemory.bytes, FillOnes);
+        const std::vector<std::uint8_t> before(colorMemory.data, colorMemory.data + colorMemory.bytes), metadata(cmask.data, cmask.data + cmask.bytes);
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            PrepareMultisampleTargetForDraw_nid_no_patch(context, DecodeCompressedCmaskTarget(colorMemory, cmask, fmask));
+        }
+        CheckUniform(LoadSamples(device, TargetDescriptor(colorMemory, 1u), 2u), Ones, mixed ? "uniform initialization under a mixed compressed CMASK" : "uniform initialization under a zero compressed CMASK");
+        Require(std::equal(before.begin(), before.end(), colorMemory.data) && std::equal(metadata.begin(), metadata.end(), cmask.data), "uniform initialization under a compressed CMASK changed guest bytes");
+        device.SubmitRecorded(true);
+        device.WaitIdle();
+        ClearCachedTextures(context.device);
+        ClearMultisampleTargets(context.device);
+        std::printf("uniform initial contents under a %s compressed CMASK import as their texel\n", mixed ? "mixed" : "zero");
+    }
+    return 0;
+}
+
+void UniformInitialCmaskRefusal(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    for (const bool mixed : {false, true}) {
+        Block colorMemory(4u * BlockBytes), cmask(BlockBytes), fmask(BlockBytes);
+        FillCompressedCmaskMetadata(cmask, fmask, mixed);
+        StoreWords(colorMemory, colorMemory.bytes, FillOnes);
+        colorMemory.data[BlockBytes - 1u] ^= 1u;
+        const std::vector<std::uint8_t> before(colorMemory.data, colorMemory.data + colorMemory.bytes);
+        const auto color = DecodeCompressedCmaskTarget(colorMemory, cmask, fmask);
+        std::string refusal;
+        try {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            PrepareMultisampleTargetForDraw_nid_no_patch(context, color);
+        } catch (const std::runtime_error& error) { refusal = error.what(); }
+        Require(refusal.find("with CMASK require a modeled metadata import") != std::string::npos, "differing fragments under a compressed CMASK were not refused: " + refusal);
+        Require(std::equal(before.begin(), before.end(), colorMemory.data), "a refused CMASK import changed guest contents");
+        Require(!MultisampleColorTargetOver(color.address, static_cast<std::size_t>(MultisampledColorBytes(color))), "a refused CMASK import left a resident owner");
+    }
+    std::puts("differing fragments under a zero or mixed compressed CMASK refuse without an owner or byte changes");
+}
+
 void UniformInitialFlushHook(AgcDriver::VulkanDevice& device) {
     using namespace AgcDriver::Graphics;
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
@@ -2127,13 +2668,13 @@ int InitialReuse(AgcDriver::VulkanDevice& device) {
 
 int ReusedPublication(AgcDriver::VulkanDevice& device, std::string_view cause, std::string_view route) {
     using namespace AgcDriver::Graphics;
-    const bool automatic = route != "explicit";
-    Require(route == "explicit" || route == "cpu" || route == "display" || route == "display_texels", "unknown publication read route");
-    Require(cause == "live" || cause == "claimed" || cause == "written" || cause == "same_cpu" || cause == "same_driver" || cause == "same_gpu" || cause == "adjacent_driver", "unknown publication reuse case");
+    const bool automatic = route != "explicit" && route != "gpu";
+    Require(route == "explicit" || route == "gpu" || route == "cpu" || route == "display" || route == "display_texels", "unknown publication read route");
+    Require(cause == "live" || cause == "claimed" || cause == "written" || cause == "same_cpu" || cause == "same_driver" || cause == "same_gpu" || cause == "adjacent_driver" || cause == "stored_driver" || cause == "stored_whole_driver" || cause == "filled_driver" || cause == "filled_beside_driver", "unknown publication reuse case");
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     if (!InitialCountSupported(context, VK_FORMAT_R16G16B16A16_SFLOAT, Samples)) return VulkanTestSkipped;
     Block block(2u * BlockBytes, true);
-    if ((cause == "written" || cause.starts_with("same_") || cause == "adjacent_driver") && !AgcDriver::GuestMemory::Watched(block.Address(), block.bytes)) return VulkanTestSkipped;
+    if ((cause == "written" || cause.starts_with("same_") || cause.ends_with("_driver")) && !AgcDriver::GuestMemory::Watched(block.Address(), block.bytes)) return VulkanTestSkipped;
     const auto color = DecodeTarget(block);
     StoreInitial(block, Samples, 0u, false);
     Draw(device, TargetState(color));
@@ -2158,13 +2699,21 @@ int ReusedPublication(AgcDriver::VulkanDevice& device, std::string_view cause, s
     }
     if (cause == "same_gpu") AgcDriver::GuestMemory::MarkWritten(tail, 16u);
     if (cause == "adjacent_driver") AgcDriver::GuestMemory::MarkWritten(block.Address() + colorBytes, 16u);
+    const bool storedInside = route == "gpu" && (cause == "same_driver" || cause == "same_gpu" || cause == "stored_driver" || cause == "filled_driver");
+    const bool storedMiddle = cause == "stored_driver" || cause.starts_with("filled_");
+    const auto storedOffset = storedMiddle ? colorBytes / 2u : cause == "stored_whole_driver" ? 0u : colorBytes - 16u;
+    const auto storedBytes = storedMiddle ? 256u : cause == "stored_whole_driver" ? colorBytes : 16u;
+    if (cause == "filled_driver") NoteColorMetadataFill(block.Address() + storedOffset, storedBytes, 0x5a5a5a5au);
+    if (cause == "filled_beside_driver") NoteColorMetadataFill(block.Address() + storedOffset - storedBytes, 2u * storedBytes, 0x5a5a5a5au);
+    if (storedMiddle || cause == "stored_whole_driver") AgcDriver::GuestMemory::StoreOwnBytes(block.Address() + storedOffset, std::vector<std::byte>(storedBytes, std::byte{0x5au}));
     const auto* begin = reinterpret_cast<const std::byte*>(block.data);
     const std::vector<std::byte> before(begin, begin + block.bytes);
     auto expected = before;
-    if (cause == "live" || cause == "adjacent_driver") {
+    if (cause == "live" || cause == "adjacent_driver" || storedInside) {
         const MultisampleTextureLayout layout(TextureTileMode::kR64KBX, color.elementBytes, Samples, Side, Side, 1u, 0u);
         layout.Tile(HalfSamples(loaded), std::span(expected).first(colorBytes));
         Require(expected != before, "the live publication control has no changed native samples");
+        if (storedInside) std::copy_n(before.begin() + storedOffset, storedBytes, expected.begin() + storedOffset);
     }
     if (automatic) {
         std::array<std::byte, 16> read{};
@@ -2178,11 +2727,31 @@ int ReusedPublication(AgcDriver::VulkanDevice& device, std::string_view cause, s
             const auto expectedImage = route == "display" ? AgcDriver::DecodeDisplayBuffer(display, footprint) : AgcDriver::DisplayBufferTexels(display, footprint);
             Require(image == expectedImage, "the display read observed stale bytes of a native color owner");
         }
+    } else if (route == "gpu") {
+        const auto guardText = [&] {
+            try {
+                RequireNoMultisampleTarget(block.Address(), 64u, "GPU read reuse validation");
+            } catch (const std::exception& error) {
+                return std::string(error.what());
+            }
+            return std::string();
+        };
+        const auto guardBefore = guardText();
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            PublishMultisampleColorUnderGpuRead_nid_no_patch(block.Address(), 64u);
+        }
+        if (cause != "live" && cause != "adjacent_driver" && !storedInside && cause != "stored_whole_driver") {
+            Require(std::equal(before.begin(), before.end(), begin), "a GPU read publication changed the bytes of a changed owner");
+            Require(guardText() == guardBefore, "a GPU read publication dropped a changed owner without its samples");
+            std::printf("native color publication reuse: %.*s, GPU read, changed owner %s\n", static_cast<int>(cause.size()), cause.data(), guardBefore.empty() ? "already retired by the guest write" : "kept and refused");
+            return 0;
+        }
     } else PublishMultisampleTargetColor_nid_no_patch(context, color);
     Require(std::equal(expected.begin(), expected.end(), begin), "publication overwrote reused guest data or lost live native samples");
     RequireReadbackRefused(context, color, "requires an existing resident target");
     RequireNoMultisampleTarget(block.Address(), colorBytes, "after publication of a reused or live owner");
-    std::printf("native color publication reuse: %.*s, %s, complete bytes and retirement passed\n", static_cast<int>(cause.size()), cause.data(), automatic ? "CPU read" : "explicit");
+    std::printf("native color publication reuse: %.*s, %s, complete bytes and retirement passed\n", static_cast<int>(cause.size()), cause.data(), automatic ? "CPU read" : route == "gpu" ? "GPU read" : "explicit");
     return 0;
 }
 
@@ -2272,7 +2841,11 @@ void Publication(AgcDriver::VulkanDevice& device, bool automatic = false) {
                     else if (profile == 1u) AgcDriver::GuestMemory::ReadCommitted(block.Address(), read);
                     else AgcDriver::GuestMemory::ReadCommittedUnsynced(block.Address(), read);
                 } else {
-                    PublishMultisampleTargetColor_nid_no_patch(context, color);
+                    if (profile == 2u) {
+                        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                        PublishMultisampleColorUnderGpuRead_nid_no_patch(block.Address() + colorBytes / 2u, 64u);
+                        Require(std::equal(expected.begin(), expected.end(), reinterpret_cast<const std::byte*>(block.data)), "a GPU read did not publish the native samples before the read");
+                    } else PublishMultisampleTargetColor_nid_no_patch(context, color);
                     AgcDriver::GuestMemory::Read(block.Address(), read);
                 }
                 RequireNoMultisampleTarget(block.Address(), colorBytes, "after explicit publication");
@@ -2483,6 +3056,61 @@ void ColdTextureDcc(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
     std::printf("Cold DCC color: %u samples preserve clears across overlapping imports and adjacent stores, and refuse real zero and nonzero stores\n", samples);
 }
 
+void ImportedRunTextureDcc(AgcDriver::VulkanDevice& device) {
+#ifdef _WIN32
+    using namespace AgcDriver::Graphics;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    for (const std::uint8_t stored : {0u, 1u}) {
+        Block color(2u * 1024u * 1024u, true, false, true), metadata(BlockBytes, true);
+        std::memset(metadata.data, 0x40, metadata.bytes);
+        std::uintptr_t first = 0, end = 0;
+        Require(GuestArena::GuestArenaResidentSpan_nid_postfix(color.Address(), color.bytes, &first, &end) && first == color.Address() && end == color.Address() + color.bytes, "the imported-run fixture is not a single resident run");
+        const auto neighbor = color.Address() + BlockBytes;
+        Require(AgcDriver::GuestMemory::ImportWatched(neighbor, BlockBytes, [&] {
+            GuestArena::HostImportAccess access(reinterpret_cast<void*>(neighbor), BlockBytes);
+            return true;
+        }), "the neighboring resident-run import failed");
+        auto target = DecodePackedFloatTarget(color);
+        Require(MultisampledColorBytes(target) <= BlockBytes, "the imported-run color overlaps its neighboring import");
+        target.dccAddress = metadata.Address();
+        target.dccPipeAligned = true;
+        target.dccAlphaOnMsb = true;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            MaterializeMultisampleTargetClear(context, target);
+        }
+        auto words = TargetDescriptor(color, SampleShift, Format11_11_10Float);
+        words[6] = (1u << 19u) | (1u << 21u) | (1u << 22u) | (static_cast<std::uint32_t>(metadata.Address() >> 8u) << 24u);
+        words[7] = static_cast<std::uint32_t>(metadata.Address() >> 16u);
+        const std::array<float, 4> expected{0.0f, 0.0f, 0.0f, 1.0f};
+        CheckUniform(LoadSamples(device, words, Samples), expected, "a DCC texture beside an imported resident-run subrange");
+        Require(AgcDriver::GuestMemory::ImportWatched(color.Address(), BlockBytes, [] { return true; }), "the overlapping resident-run import failed");
+        CheckUniform(LoadSamples(device, words, Samples), expected, "an imported-run DCC texture after an overlapping import");
+        static_cast<volatile std::uint8_t*>(color.data)[color.bytes - 1u] = 7u;
+        CheckUniform(LoadSamples(device, words, Samples), expected, "an imported-run DCC texture after an adjacent store");
+        *static_cast<volatile std::uint8_t*>(color.data) = stored;
+        RequireRefused(device, words, "writes to a resident multisampled DCC", stored == 0u ? "a real zero store over imported-run DCC color" : "a real nonzero store over imported-run DCC color");
+        device.SubmitRecorded(true);
+        device.WaitIdle();
+        ClearCachedTextures(context.device);
+        ClearMultisampleTargets(context.device);
+    }
+    std::puts("Imported-run DCC color preserves samples across imports and adjacent stores, and refuses real zero and nonzero stores");
+#else
+    static_cast<void>(device);
+#endif
+}
+
+void FailDccMaterialization() {
+    AgcDriver::Graphics::SetMultisampleDccMaterializeHookForTest(nullptr);
+    throw std::runtime_error("injected DCC color materialization failure");
+}
+
+void FailDccAfterRecreate() {
+    AgcDriver::Graphics::SetMultisampleDccRecreateHookForTest(nullptr);
+    throw std::runtime_error("injected DCC post-recreation failure");
+}
+
 void TextureDccTarget(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
     using namespace AgcDriver::Graphics;
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
@@ -2559,6 +3187,48 @@ void TextureDccTarget(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
         }
         clear();
     }
+#ifdef _WIN32
+    {
+        Block color(8u * BlockBytes, true), dcc(BlockBytes, true);
+        std::memset(dcc.data, 0x40, dcc.bytes);
+        auto target = DecodeTarget(color.Address(), shift);
+        target.dccAddress = dcc.Address();
+        target.dccPipeAligned = true;
+        target.dccAlphaOnMsb = true;
+        bind(target);
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> metadata{{{dcc.Address(), dcc.Address() + dcc.bytes}}};
+        Require(MultisampleDccUnwatchLocksGpu(metadata), "the original DCC target has no guard");
+        auto recreated = target;
+        recreated.pipeBankXor ^= 0x4000u;
+        SetMultisampleDccMaterializeHookForTest(&FailDccMaterialization);
+        std::string failure;
+        try {
+            bind(recreated);
+        } catch (const std::exception& error) {
+            failure = error.what();
+        }
+        SetMultisampleDccMaterializeHookForTest(nullptr);
+        Require(failure == "injected DCC color materialization failure", "recreation did not propagate the materialization failure: " + failure);
+        bind(recreated);
+        Require(MultisampleDccUnwatchLocksGpu(metadata), "recreation retry left the DCC target without guards");
+        device.SubmitRecorded(true);
+        device.WaitIdle();
+        SetMultisampleDccRecreateHookForTest(&FailDccAfterRecreate);
+        failure.clear();
+        try {
+            Draw(device, TargetState(target));
+        } catch (const std::exception& error) {
+            failure = error.what();
+        }
+        SetMultisampleDccRecreateHookForTest(nullptr);
+        Require(failure == "injected DCC post-recreation failure", "recorded recreation did not propagate its failure: " + failure);
+        Draw(device, TargetState(target));
+        device.SubmitRecorded(true);
+        device.WaitIdle();
+        Require(MultisampleDccUnwatchLocksGpu(metadata), "recorded recreation retry left the DCC target without guards");
+        clear();
+    }
+#endif
     std::printf("Texture DCC owner as color target: samples=%u, CMASK, FMASK and DCC control taken; alpha placement, stores, drawn owners and later changes refused\n", samples);
 }
 
@@ -2831,15 +3501,29 @@ int main(int argc, char** argv) {
             const auto samples = static_cast<std::uint32_t>(std::stoul(argv[2]));
             Require(samples == 2u || samples == 4u || samples == 8u, "the cold DCC probe requires two, four or eight samples");
             const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
-            if ((context.limits.framebufferColorSampleCounts & samples) == 0u || (context.limits.sampledImageColorSampleCounts & samples) == 0u) return VulkanTestSkipped;
+            if ((context.limits.framebufferColorSampleCounts & samples) == 0u || (context.limits.sampledImageColorSampleCounts & samples) == 0u) {
+                std::printf("cold texture DCC skipped, the device does not render or sample %u-sample color\n", samples);
+                return VulkanTestSkipped;
+            }
             ColdTextureDcc(*device, samples);
             return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--imported-run-texture-dcc") {
+#ifdef _WIN32
+            ImportedRunTextureDcc(*device);
+            return 0;
+#else
+            return VulkanTestSkipped;
+#endif
         }
         if (argc == 3 && (std::string_view(argv[1]) == "--initial-texture-dcc" || std::string_view(argv[1]) == "--texture-dcc-target")) {
             const auto samples = static_cast<std::uint32_t>(std::stoul(argv[2]));
             Require(samples == 2u || samples == 4u || samples == 8u, "unsupported initial texture sample count");
             const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
-            if ((context.limits.framebufferColorSampleCounts & samples) == 0u || (context.limits.sampledImageColorSampleCounts & samples) == 0u) return VulkanTestSkipped;
+            if ((context.limits.framebufferColorSampleCounts & samples) == 0u || (context.limits.sampledImageColorSampleCounts & samples) == 0u) {
+                std::printf("%s skipped, the device does not render or sample %u-sample color\n", argv[1] + 2, samples);
+                return VulkanTestSkipped;
+            }
             if (std::string_view(argv[1]) == "--texture-dcc-target") TextureDccTarget(*device, samples);
             else InitialTextureDcc(*device, samples);
             return 0;
@@ -2896,7 +3580,17 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--initial-uniform") { UniformInitialContents(*device); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--initial-uniform_refusals") { UniformInitialRefusals(*device); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--initial-uniform_hook") { UniformInitialFlushHook(*device); return 0; }
+        if (argc == 2 && std::string_view(argv[1]) == "--initial-uniform_cmask") return UniformInitialCmask(*device);
+        if (argc == 2 && std::string_view(argv[1]) == "--initial-uniform_cmask_refusal") { UniformInitialCmaskRefusal(*device); return 0; }
+        if (argc == 2 && std::string_view(argv[1]) == "--htile-clears") {
+            const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+            if ((context.limits.sampledImageColorSampleCounts & Samples) == 0u) return VulkanTestSkipped;
+            CheckHtileClears(*device);
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--htile-hiz-patch") { HtileHiZPatch(*device); return 0; }
+        if (argc == 2 && std::string_view(argv[1]) == "--htile-hiz-patch-whole-word") { HtileHiZPatchWholeWord(*device); return 0; }
+        if (argc == 2 && std::string_view(argv[1]) == "--htile-hiz-patch-after-clear") return HtileHiZPatchAfterClear(*device);
         Block block(4u * BlockBytes);
         Block other(BlockBytes);
         Block output(2u * 1024u * 1024u);
@@ -2958,6 +3652,7 @@ int main(int argc, char** argv) {
             std::puts("DIM 2D reads of a drawn 4x 8_8_8_8_UINT target and of 8_8_8_8_SINT color memory no draw rendered to return each pixel's sample 0 bit for bit");
         }
         CheckOverwrittenTarget(*device);
+        CheckKnownZeroInitialTarget(*device);
         CheckClaimedTargets(*device);
         if (!FormatlessMultisampleWrites(AgcDriver::VulkanDeviceTestAccess::ContextOf(*device))) {
             std::puts("multisampled target fills, stores and swizzle modes skipped, the device does not enable multisampled formatless storage writes");
@@ -3095,15 +3790,14 @@ int main(int argc, char** argv) {
             StoreWords(swizzled, colorBytes, FillOnes);
             CheckUniform(LoadSamples(*device, swizzled, Format16161616Float, mode), Ones, "from the uniform memory of a " + std::to_string(mode) + " swizzle surface no draw rendered to");
         }
-        const auto htileBytes = AgcDriver::Graphics::HtileMetadataBytes({Side, Side});
-        Require(htileBytes <= BlockBytes, "the HTILE of the 4x texture does not fit one block");
+        constexpr std::size_t htileBytes = 4096u;
         Block cleared(2u * BlockBytes);
         StoreWords(cleared, colorBytes, FillOnes);
         const auto clearedHtile = cleared.Address() + BlockBytes;
         CheckUniform(LoadSamples(*device, CompressedDescriptor(cleared, TileZ64KBX, clearedHtile)), {}, "from a Z swizzle surface whose HTILE is all cleared to 0.0 over memory of other values");
         AgcDriver::Graphics::NoteColorMetadataFill(clearedHtile, sizeof(std::uint32_t), 0u);
         RequireRefused(*device, CompressedDescriptor(cleared, TileZ64KBX, clearedHtile), "over the HTILE", "loading a Z swizzle texture after a fill over part of its HTILE");
-        AgcDriver::Graphics::NoteColorMetadataFill(clearedHtile, static_cast<std::size_t>(htileBytes), 0u);
+        AgcDriver::Graphics::NoteColorMetadataFill(clearedHtile, htileBytes, 0u);
         CheckUniform(LoadSamples(*device, CompressedDescriptor(cleared, TileZ64KBX, clearedHtile)), {}, "from a Z swizzle surface after a fill of 0 over its whole HTILE");
         Block expanded(2u * BlockBytes);
         StoreWords(expanded, colorBytes, FillOnes);
@@ -3113,14 +3807,14 @@ int main(int argc, char** argv) {
         StoreWords(replaced, colorBytes, FillOnes);
         const auto replacedHtile = replaced.Address() + BlockBytes;
         CheckUniform(LoadSamples(*device, CompressedDescriptor(replaced, TileZ64KBX, replacedHtile)), {}, "from a Z swizzle surface whose HTILE is all cleared, before its HTILE alone is replaced");
-        AgcDriver::Graphics::RetireResidentImagesOver_nid_no_patch(replacedHtile, static_cast<std::size_t>(htileBytes));
+        AgcDriver::Graphics::RetireResidentImagesOver_nid_no_patch(replacedHtile, htileBytes);
         std::fill_n(reinterpret_cast<std::uint32_t*>(replaced.data + BlockBytes), htileBytes / sizeof(std::uint32_t), 0xffffffffu);
         CheckUniform(LoadSamples(*device, CompressedDescriptor(replaced, TileZ64KBX, replacedHtile)), Ones, "from a Z swizzle surface after its HTILE alone was replaced by expanded tiles");
         Block partial(2u * BlockBytes);
         StoreWords(partial, colorBytes, FillOnes);
         const std::uint32_t expandedTile = 0xfu;
         std::memcpy(partial.data + BlockBytes + htileBytes - sizeof(expandedTile), &expandedTile, sizeof(expandedTile));
-        RequireRefused(*device, CompressedDescriptor(partial, TileZ64KBX, partial.Address() + BlockBytes), "neither all cleared to 0.0 nor all expanded", "loading a Z swizzle texture whose HTILE mixes cleared and expanded tiles");
+        RequireRefused(*device, CompressedDescriptor(partial, TileZ64KBX, partial.Address() + BlockBytes), "which is neither all cleared to 0.0", "loading a Z swizzle texture whose HTILE mixes cleared and expanded tiles");
         Block display(2u * BlockBytes);
         StoreWords(display, colorBytes, FillOnes);
         RequireRefused(*device, CompressedDescriptor(display, TileD64KBX, display.Address() + BlockBytes), "compression metadata", "loading a D swizzle multisampled texture no draw rendered to with compression metadata");

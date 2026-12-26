@@ -2,7 +2,7 @@
 
 ## change [sceRegMgrMemset]
 
-- [sceRegMgrMemset](../../../core/libs/prx/libSceRegMgr/Export.cpp) (libSceRegMgr) - the [PS5 3.20 inventory](https://github.com/DNNDHH/PS5-3.20_Libs/blob/cf6eede3f6588d779664e01874638f09484324b7/libSceRegMgr.c) resolves the NID (`7WBGJ8aph1M`) to the name only; the signature was measured on a PS5 Pro payload process (13.60): it is the libc `memset(void*, int, size_t)` returning the destination pointer with raw fill semantics, and a null destination returns `(void*)1` without writing (four null arguments answer 1). Implemented as that mapping; unwritable non-null destinations are not guarded - like the console, which ended the session when asked to fill far past a buffer.
+- [sceRegMgrMemset](../../../core/libs/prx/libSceRegMgr/Export.cpp) (libSceRegMgr) - the [PS5 3.20 inventory](https://github.com/DNNDHH/PS5-3.20_Libs/blob/cf6eede3f6588d779664e01874638f09484324b7/libSceRegMgr.c) resolves the NID (`7WBGJ8aph1M`) to the name only; the signature was measured on a PS5 Pro payload process (13.60): it is the libc `memset(void*, int, size_t)` returning the destination pointer with raw fill semantics, and a null destination returns `(void*)1` without writing (four null arguments answer 1). Implemented as that mapping; unwritable or unreadable non-null pointers call `GuestFault_nid_no_patch`, as the console faults.
 
 ## change [sceRegMgrStrncpy]
 

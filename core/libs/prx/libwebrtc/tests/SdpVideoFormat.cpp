@@ -367,6 +367,227 @@ void TestVideoFormatInvalid() {
     Require(live.empty());
 }
 
+
+void InitEmptyMap(WebRtcStringMap& map) {
+    map.beginNode = EndNode(map);
+    map.root = nullptr;
+    map.size = 0;
+}
+
+void AttachThreeParameters(WebRtcStringMap& map) {
+    auto* root = MakeNode("level-idx", "5", true);
+    auto* left = MakeNode("a\xe9-first", "0", false);
+    auto* right = MakeNode("x-long-parameter", std::string(60, 'q'), false);
+    root->links.left = left;
+    root->links.right = right;
+    root->links.parent = EndNode(map);
+    left->links.parent = root;
+    right->links.parent = root;
+    map.root = root;
+    map.beginNode = left;
+    map.size = 3;
+}
+
+void FreeMap(WebRtcStringMap& map) {
+    WebRtcSdpVideoFormat holder;
+    InitEmptyVideoFormat(holder, "");
+    if (map.root) {
+        holder.parameters = map;
+        holder.parameters.root->links.parent = EndNode(holder.parameters);
+    }
+    _ZN6webrtc14SdpVideoFormatD1Ev_nid_postfix(&holder);
+    InitEmptyMap(map);
+}
+
+void FreeString(WebRtcGuestString& value) {
+    if (value.capacity > WebRtcGuestStringInlineCapacity)
+        GuestStringStorage::Deallocate(value.pointer, value.capacity + 1);
+    InitGuestString(value, "");
+}
+
+void FreeModes(WebRtcScalabilityModeVector& modes) {
+    if (modes.sizeAndIsAllocated & 1)
+        GuestStringStorage::Deallocate(modes.allocated.data, modes.allocated.capacity);
+    modes.sizeAndIsAllocated = 0;
+}
+
+void RequireSameTree(const WebRtcStringMapNode* copy, const WebRtcStringMapNode* source, const WebRtcStringMapNode* parent) {
+    Require((copy == nullptr) == (source == nullptr));
+    if (!source)
+        return;
+    Require(copy != source && copy->links.parent == parent);
+    Require(copy->links.isBlack == source->links.isBlack);
+    Require(ReadGuestString(copy->key) == ReadGuestString(source->key));
+    Require(ReadGuestString(copy->value) == ReadGuestString(source->value));
+    if (source->key.capacity > WebRtcGuestStringInlineCapacity)
+        Require(copy->key.pointer != source->key.pointer);
+    if (source->value.capacity > WebRtcGuestStringInlineCapacity)
+        Require(copy->value.pointer != source->value.pointer);
+    RequireSameTree(copy->links.left, source->links.left, copy);
+    RequireSameTree(copy->links.right, source->links.right, copy);
+}
+
+void TestVideoFormatConstructor() {
+    WebRtcGuestString name;
+    InitGuestString(name, "H264-with-a-name-longer-than-fifteen");
+    WebRtcStringMap parameters;
+    InitEmptyMap(parameters);
+    AttachThreeParameters(parameters);
+    WebRtcSdpVideoFormat modesHolder;
+    InitEmptyVideoFormat(modesHolder, "");
+    SetInlineModes(modesHolder, {0, 7, 33});
+    const WebRtcScalabilityModeVector modes = modesHolder.scalabilityModes;
+
+    const WebRtcGuestString nameBefore = name;
+    const WebRtcStringMap parametersBefore = parameters;
+    const auto liveBefore = live;
+    WebRtcSdpVideoFormat format;
+    std::memset(&format, 0xcd, sizeof(format));
+    errno = 53;
+    _ZN6webrtc14SdpVideoFormatC1ERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEERKNS1_3mapIS7_S7_NS1_4lessIS7_EENS5_INS1_4pairIS8_S7_EEEEEERKN4absl13InlinedVectorINS_15ScalabilityModeELm34ENS5_ISL_EEEE_nid_postfix(&format, &name, &parameters, &modes);
+    Require(errno == 53);
+    Require(std::memcmp(&name, &nameBefore, sizeof(name)) == 0);
+    Require(std::memcmp(&parameters, &parametersBefore, sizeof(parameters)) == 0);
+    Require(live.size() == liveBefore.size() + 6);
+    Require(ReadGuestString(format.name) == "H264-with-a-name-longer-than-fifteen");
+    Require(format.name.pointer != name.pointer && format.name.capacity == 47 && format.name.reserved == 0);
+    Require(format.parameters.size == 3);
+    RequireSameTree(format.parameters.root, parameters.root, EndNode(format.parameters));
+    Require(format.parameters.beginNode == format.parameters.root->links.left);
+    Require(std::memcmp(&format.scalabilityModes, &modes, sizeof(modes)) == 0);
+    _ZN6webrtc14SdpVideoFormatD1Ev_nid_postfix(&format);
+    Require(live == liveBefore);
+
+    WebRtcSdpVideoFormat source;
+    InitEmptyVideoFormat(source, "VP9-with-a-name-longer-than-fifteen");
+    AttachVideoParameters(source);
+    SetAllocatedModes(source, 10, 136);
+    std::memset(&format, 0xcd, sizeof(format));
+    _ZN6webrtc14SdpVideoFormatC1ERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEERKNS1_3mapIS7_S7_NS1_4lessIS7_EENS5_INS1_4pairIS8_S7_EEEEEERKN4absl13InlinedVectorINS_15ScalabilityModeELm34ENS5_ISL_EEEE_nid_postfix(&format, &source.name, &source.parameters, &source.scalabilityModes);
+    Require(ReadGuestString(format.name) == "VP9-with-a-name-longer-than-fifteen");
+    RequireSameTree(format.parameters.root, source.parameters.root, EndNode(format.parameters));
+    Require(format.parameters.size == 2 && format.parameters.beginNode == format.parameters.root);
+    Require(format.scalabilityModes.sizeAndIsAllocated == ((10 << 1) | 1));
+    Require(format.scalabilityModes.allocated.data != source.scalabilityModes.allocated.data);
+    Require(format.scalabilityModes.allocated.capacity == 68);
+    Require(std::memcmp(format.scalabilityModes.allocated.data, source.scalabilityModes.allocated.data, 10) == 0);
+    _ZN6webrtc14SdpVideoFormatD1Ev_nid_postfix(&format);
+    _ZN6webrtc14SdpVideoFormatD1Ev_nid_postfix(&source);
+
+    WebRtcGuestString shortName;
+    InitGuestString(shortName, "VP8");
+    WebRtcStringMap empty;
+    InitEmptyMap(empty);
+    WebRtcScalabilityModeVector noModes;
+    std::memset(&noModes, 0x77, sizeof(noModes));
+    noModes.sizeAndIsAllocated = 0;
+    std::memset(&format, 0xcd, sizeof(format));
+    _ZN6webrtc14SdpVideoFormatC1ERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEERKNS1_3mapIS7_S7_NS1_4lessIS7_EENS5_INS1_4pairIS8_S7_EEEEEERKN4absl13InlinedVectorINS_15ScalabilityModeELm34ENS5_ISL_EEEE_nid_postfix(&format, &shortName, &empty, &noModes);
+    Require(ReadGuestString(format.name) == "VP8" && format.name.capacity == WebRtcGuestStringInlineCapacity);
+    Require(format.parameters.size == 0 && format.parameters.root == nullptr);
+    Require(format.parameters.beginNode == EndNode(format.parameters));
+    Require(format.scalabilityModes.sizeAndIsAllocated == 0);
+    for (const std::uint8_t byte : format.scalabilityModes.inlined) Require(byte == 0xcd);
+    _ZN6webrtc14SdpVideoFormatD1Ev_nid_postfix(&format);
+
+    WebRtcSdpVideoFormat emptyHeap;
+    InitEmptyVideoFormat(emptyHeap, "");
+    SetAllocatedModes(emptyHeap, 0, 68);
+    std::memset(&format, 0xcd, sizeof(format));
+    const auto liveBeforeEmpty = live;
+    _ZN6webrtc14SdpVideoFormatC1ERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEERKNS1_3mapIS7_S7_NS1_4lessIS7_EENS5_INS1_4pairIS8_S7_EEEEEERKN4absl13InlinedVectorINS_15ScalabilityModeELm34ENS5_ISL_EEEE_nid_postfix(&format, &shortName, &empty, &emptyHeap.scalabilityModes);
+    Require(live == liveBeforeEmpty && format.scalabilityModes.sizeAndIsAllocated == 0);
+    _ZN6webrtc14SdpVideoFormatD1Ev_nid_postfix(&format);
+    _ZN6webrtc14SdpVideoFormatD1Ev_nid_postfix(&emptyHeap);
+
+    FreeMap(parameters);
+    FreeString(name);
+    Require(live.empty());
+}
+
+void TestVideoFormatConstructorAllocationFailure() {
+    WebRtcGuestString name;
+    InitGuestString(name, "H264-with-a-name-longer-than-fifteen");
+    WebRtcStringMap parameters;
+    InitEmptyMap(parameters);
+    AttachThreeParameters(parameters);
+    WebRtcSdpVideoFormat modesHolder;
+    InitEmptyVideoFormat(modesHolder, "");
+    SetAllocatedModes(modesHolder, 70, 70);
+    const auto liveBaseline = live;
+    std::size_t successes = 0;
+    for (std::size_t allowed = 0; allowed < 9 && successes == 0; ++allowed) {
+        WebRtcSdpVideoFormat format;
+        std::memset(&format, 0xcd, sizeof(format));
+        bool threw = false;
+        failAfterAllocations = allocationCounter + allowed;
+        try {
+            _ZN6webrtc14SdpVideoFormatC1ERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEERKNS1_3mapIS7_S7_NS1_4lessIS7_EENS5_INS1_4pairIS8_S7_EEEEEERKN4absl13InlinedVectorINS_15ScalabilityModeELm34ENS5_ISL_EEEE_nid_postfix(&format, &name, &parameters, &modesHolder.scalabilityModes);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        failAfterAllocations = static_cast<std::size_t>(-1);
+        if (threw) {
+            Require(live == liveBaseline);
+            Require(format.scalabilityModes.sizeAndIsAllocated == 0xcdcdcdcdcdcdcdcdull);
+            continue;
+        }
+        Require(allowed == 7);
+        ++successes;
+        _ZN6webrtc14SdpVideoFormatD1Ev_nid_postfix(&format);
+        Require(live == liveBaseline);
+    }
+    Require(successes == 1);
+    FreeModes(modesHolder.scalabilityModes);
+    FreeMap(parameters);
+    FreeString(name);
+    Require(live.empty());
+}
+
+void TestVideoFormatConstructorInvalid() {
+    WebRtcGuestString name;
+    InitGuestString(name, "AV1");
+    WebRtcStringMap parameters;
+    InitEmptyMap(parameters);
+    WebRtcScalabilityModeVector modes{};
+    WebRtcSdpVideoFormat target;
+    std::memset(&target, 0xcd, sizeof(target));
+    const ReadOnlyPage readOnly;
+    auto* const readOnlyFormat = static_cast<WebRtcSdpVideoFormat*>(readOnly.address);
+    const auto construct = [&](WebRtcSdpVideoFormat* format, const WebRtcGuestString* n, const WebRtcStringMap* p, const WebRtcScalabilityModeVector* m) {
+        return ThrowsInvalid([&] { _ZN6webrtc14SdpVideoFormatC1ERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEERKNS1_3mapIS7_S7_NS1_4lessIS7_EENS5_INS1_4pairIS8_S7_EEEEEERKN4absl13InlinedVectorINS_15ScalabilityModeELm34ENS5_ISL_EEEE_nid_postfix(format, n, p, m); });
+    };
+
+    Require(construct(nullptr, &name, &parameters, &modes));
+    Require(construct(readOnlyFormat, &name, &parameters, &modes));
+    Require(construct(&target, nullptr, &parameters, &modes));
+    Require(construct(&target, &name, nullptr, &modes));
+    Require(construct(&target, &name, &parameters, nullptr));
+
+    name.size = 16;
+    Require(construct(&target, &name, &parameters, &modes));
+    InitGuestString(name, "AV1");
+    parameters.size = 1;
+    Require(construct(&target, &name, &parameters, &modes));
+    InitEmptyMap(parameters);
+    parameters.beginNode = nullptr;
+    Require(construct(&target, &name, &parameters, &modes));
+    InitEmptyMap(parameters);
+    modes.sizeAndIsAllocated = (WebRtcScalabilityModeCount + 1) << 1;
+    Require(construct(&target, &name, &parameters, &modes));
+    modes.allocated.data = nullptr;
+    modes.allocated.capacity = 8;
+    modes.sizeAndIsAllocated = (4 << 1) | 1;
+    Require(construct(&target, &name, &parameters, &modes));
+    std::uint8_t storage[8]{};
+    modes.allocated.data = storage;
+    modes.allocated.capacity = 3;
+    Require(construct(&target, &name, &parameters, &modes));
+    Require(target.scalabilityModes.sizeAndIsAllocated == 0xcdcdcdcdcdcdcdcdull);
+    Require(target.name.capacity == 0xcdcdcdcdcdcdcdcdull);
+    Require(live.empty());
+}
+
 }
 
 int main() {
@@ -380,6 +601,9 @@ int main() {
     TestVideoFormatScalabilityModes();
     TestVideoFormatAllocationFailure();
     TestVideoFormatInvalid();
+    TestVideoFormatConstructor();
+    TestVideoFormatConstructorAllocationFailure();
+    TestVideoFormatConstructorInvalid();
     std::puts("libwebrtc SdpVideoFormat tests passed");
     return 0;
 }

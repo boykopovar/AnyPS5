@@ -1,4 +1,5 @@
 import argparse
+import errno
 import json
 import mmap
 import os
@@ -28,11 +29,24 @@ def main(argv=None):
                 inner, _, headers = parse_elf(data)
                 size = len(data)
     except (OSError, ValueError, Refused, struct.error) as error:
-        parser.error(str(error))
+        parser.error(f"{error} (input: {args.input})")
     fields = ("index", "type", "flags", "offset", "vaddr", "size", "memory", "align")
-    print(json.dumps({"size": size, "magic": magic, "inner_elf": inner,
-                      "records": [{"flags": flags, "offset": offset, "size": size} for flags, offset, size in records],
-                      "program_headers": [{field: header[field] for field in fields} for header in headers]}, indent=2))
+    output = json.dumps({"size": size, "magic": magic, "inner_elf": inner,
+                         "records": [{"flags": flags, "offset": offset, "size": size} for flags, offset, size in records],
+                         "program_headers": [{field: header[field] for field in fields} for header in headers]}, indent=2)
+    try:
+        print(output)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
     return 0
 
 

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <string>
 
 namespace NKWebKit {
@@ -34,13 +35,9 @@ bool NumberOf(JSContext* qctx, JSValue value, double* out) {
     return failed == 0;
 }
 
-bool LocalWallTimeToUtc(JSContext* qctx, const DateIntrinsics& intrinsics, double wall, double* utc) {
+bool LocalWallTimeToUtcWithQuickJs(JSContext* qctx, const DateIntrinsics& intrinsics, double wall, double* utc) {
     const double fraction = wall - std::trunc(wall);
     wall = std::trunc(wall);
-    if (!(std::fabs(wall) <= kMaxTime + 2.0 * kMsPerDay)) {
-        *utc = kNaN;
-        return true;
-    }
     const std::int64_t wallMs = static_cast<std::int64_t>(wall);
     const std::int64_t msPerDay = static_cast<std::int64_t>(kMsPerDay);
     const std::int64_t days = wallMs >= 0 ? wallMs / msPerDay : -((-wallMs + msPerDay - 1) / msPerDay);
@@ -87,6 +84,21 @@ bool LocalWallTimeToUtc(JSContext* qctx, const DateIntrinsics& intrinsics, doubl
     if (!NumberOf(qctx, time, utc)) return false;
     *utc += fraction;
     return true;
+}
+
+bool LocalWallTimeToUtc(JSContext* qctx, const DateIntrinsics& intrinsics, double wall, double* utc) {
+    constexpr double maxTimezoneLookupMs = kMaxTime + 2.0 * kMsPerDay;
+    if (!(std::fabs(wall) <= maxTimezoneLookupMs)) {
+        *utc = kNaN;
+        return true;
+    }
+    try {
+        const auto offset = _ZN3WTF24calculateLocalTimeOffsetEdNS_8TimeTypeE(wall, WTF::TimeType::LocalTime);
+        *utc = wall - offset.offset;
+        return true;
+    } catch (const std::runtime_error&) {
+        return LocalWallTimeToUtcWithQuickJs(qctx, intrinsics, wall, utc);
+    }
 }
 
 bool ParseDateString(JSContext* qctx, const DateIntrinsics& intrinsics, JSValueConst string, double* out) {

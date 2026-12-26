@@ -29,6 +29,132 @@ template <typename Function> static bool Throws(Function function) {
     return false;
 }
 
+struct RecordingStreamCtx {
+    NpStreamCtx base;
+    std::size_t notifyCount;
+    std::size_t totalBytes;
+    std::size_t lastSize;
+    std::uint8_t lastBytes[16];
+};
+
+int APS5_VABI RecordStreamNotify(NpStreamCtx* self, const void* data, std::size_t size) {
+    auto* ctx = reinterpret_cast<RecordingStreamCtx*>(self);
+    ++ctx->notifyCount;
+    ctx->totalBytes += size;
+    ctx->lastSize = size;
+    const std::size_t copySize = size < sizeof(ctx->lastBytes) ? size : sizeof(ctx->lastBytes);
+    if (copySize != 0) std::memcpy(ctx->lastBytes, data, copySize);
+    return 0;
+}
+
+struct MockStreamReader {
+    NpStreamReader base;
+    std::size_t firstReport;
+    std::size_t secondReport;
+    std::size_t calls;
+    std::uint8_t payload[4];
+};
+
+int APS5_VABI MockStreamRead(NpStreamReader* self, void*, void* out, std::size_t size, std::size_t* read) {
+    auto* reader = reinterpret_cast<MockStreamReader*>(self);
+    const std::size_t report = reader->calls++ == 0 ? reader->firstReport : reader->secondReport;
+    const std::size_t copySize = report < size ? report : size;
+    if (copySize != 0 && copySize <= sizeof(reader->payload)) std::memcpy(out, reader->payload, copySize);
+    *read = report;
+    return 0;
+}
+
+struct MockStreamWriter {
+    NpStreamWriter base;
+    std::size_t report;
+};
+
+int APS5_VABI MockStreamWrite(NpStreamWriter* self, void*, const void*, std::size_t, std::size_t* written) {
+    *written = reinterpret_cast<MockStreamWriter*>(self)->report;
+    return 0;
+}
+
+const void* const RecordingStreamCtxVtable[] = {
+    nullptr, nullptr, reinterpret_cast<const void*>(&RecordStreamNotify),
+};
+
+const void* const MockStreamReaderVtable[] = {
+    nullptr, nullptr, reinterpret_cast<const void*>(&MockStreamRead),
+};
+
+const void* const MockStreamWriterVtable[] = {
+    nullptr, nullptr, reinterpret_cast<const void*>(&MockStreamWrite),
+};
+
+static void TestStreamNotifyBounds() {
+    constexpr int streamBufferTooSmall = static_cast<int>(0x80559E0Du);
+
+    {
+        MockStreamReader reader{{MockStreamReaderVtable}, 4, 16, 0, {0x11, 0x22, 0x33, 0x44}};
+        RecordingStreamCtx ctx{{RecordingStreamCtxVtable}, 0, 0, 0, {}};
+        std::uint8_t out[4]{};
+        std::size_t readCount = 0xAA;
+        CHECK(_ZN3sce2np12StreamReader7ReadAllEPNS0_6HandleEPNS0_9StreamCtxEPvmPm(
+                  &reader.base, nullptr, &ctx.base, out, sizeof(out), &readCount) == streamBufferTooSmall);
+        CHECK(reader.calls == 2);
+        CHECK(ctx.notifyCount == 1 && ctx.totalBytes == 4 && ctx.lastSize == 4);
+        CHECK(std::memcmp(ctx.lastBytes, reader.payload, 4) == 0);
+    }
+
+    {
+        MockStreamReader reader{{MockStreamReaderVtable}, 4, 0, 0, {0x11, 0x22, 0x33, 0x44}};
+        RecordingStreamCtx ctx{{RecordingStreamCtxVtable}, 0, 0, 0, {}};
+        std::uint8_t out[4]{};
+        std::size_t readCount = 0;
+        CHECK(_ZN3sce2np12StreamReader7ReadAllEPNS0_6HandleEPNS0_9StreamCtxEPvmPm(
+                  &reader.base, nullptr, &ctx.base, out, sizeof(out), &readCount) == 0);
+        CHECK(reader.calls == 2 && readCount == 4);
+        CHECK(ctx.totalBytes == 4 && std::memcmp(out, reader.payload, 4) == 0);
+    }
+
+    {
+        MockStreamReader reader{{MockStreamReaderVtable}, 8, 0, 0, {0x10, 0x20, 0x30, 0x40}};
+        RecordingStreamCtx ctx{{RecordingStreamCtxVtable}, 0, 0, 0, {}};
+        std::uint8_t out[4]{};
+        std::size_t readCount = 0;
+        CHECK(_ZN3sce2np12StreamReader4ReadEPNS0_6HandleEPNS0_9StreamCtxEPvmPm(
+                  &reader.base, nullptr, &ctx.base, out, sizeof(out), &readCount) == streamBufferTooSmall);
+        CHECK(ctx.notifyCount == 0 && ctx.totalBytes == 0);
+    }
+
+    {
+        MockStreamReader reader{{MockStreamReaderVtable}, 3, 0, 0, {0x51, 0x62, 0x73, 0x84}};
+        RecordingStreamCtx ctx{{RecordingStreamCtxVtable}, 0, 0, 0, {}};
+        std::uint8_t out[4]{};
+        std::size_t readCount = 0;
+        CHECK(_ZN3sce2np12StreamReader4ReadEPNS0_6HandleEPNS0_9StreamCtxEPvmPm(
+                  &reader.base, nullptr, &ctx.base, out, sizeof(out), &readCount) == 0);
+        CHECK(readCount == 3 && ctx.notifyCount == 1 && ctx.totalBytes == 3 && ctx.lastSize == 3);
+        CHECK(std::memcmp(ctx.lastBytes, reader.payload, 3) == 0);
+    }
+
+    {
+        MockStreamWriter writer{{MockStreamWriterVtable}, 8};
+        RecordingStreamCtx ctx{{RecordingStreamCtxVtable}, 0, 0, 0, {}};
+        const std::uint8_t data[4]{0xA1, 0xB2, 0xC3, 0xD4};
+        std::size_t writtenCount = 0;
+        CHECK(_ZN3sce2np12StreamWriter5WriteEPNS0_6HandleEPNS0_9StreamCtxEPKvmPm(
+                  &writer.base, nullptr, &ctx.base, data, sizeof(data), &writtenCount) == streamBufferTooSmall);
+        CHECK(ctx.notifyCount == 0 && ctx.totalBytes == 0);
+    }
+
+    {
+        MockStreamWriter writer{{MockStreamWriterVtable}, 3};
+        RecordingStreamCtx ctx{{RecordingStreamCtxVtable}, 0, 0, 0, {}};
+        const std::uint8_t data[4]{0xA1, 0xB2, 0xC3, 0xD4};
+        std::size_t writtenCount = 0;
+        CHECK(_ZN3sce2np12StreamWriter5WriteEPNS0_6HandleEPNS0_9StreamCtxEPKvmPm(
+                  &writer.base, nullptr, &ctx.base, data, sizeof(data), &writtenCount) == 0);
+        CHECK(writtenCount == 3 && ctx.notifyCount == 1 && ctx.totalBytes == 3 && ctx.lastSize == 3);
+        CHECK(std::memcmp(ctx.lastBytes, data, 3) == 0);
+    }
+}
+
 int main() {
     constexpr int invalidArgument = static_cast<int>(0x80558009u);
     constexpr int bufferTooSmall = static_cast<int>(0x80558008u);
@@ -204,6 +330,7 @@ int main() {
     CHECK(sceNpRtcParseRFC3339(&parsed, "") < 0);
     CHECK(sceNpRtcParseRFC3339(&parsed, "1970-01-01") < 0);
     CHECK(sceNpRtcParseRFC3339(&parsed, "2020-99-99T99:99:99.00Z") < 0);
+    TestStreamNotifyBounds();
     std::puts("NP common RTC tests passed");
     return 0;
 }

@@ -17,8 +17,22 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <vector>
+#include <string_view>
+#ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#if defined(__linux__) || defined(__APPLE__)
+#include <sys/resource.h>
+#endif
+#endif
 
 namespace {
 
@@ -36,6 +50,39 @@ void RequireInvalidArgument(TAction action, std::source_location location = std:
         return;
     }
     Require(false, location);
+}
+
+template <typename TAction>
+void RequireFaultPreservingErrno(TAction action, std::source_location location = std::source_location::current()) {
+    errno = 71;
+    bool faulted = false;
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    Require(faulted && errno == 71, location);
+}
+
+template <typename TAction>
+void RequireInvalidArgumentPreservingErrno(TAction action, std::source_location location = std::source_location::current()) {
+    errno = 71;
+    RequireInvalidArgument(action, location);
+    Require(errno == 71, location);
+}
+
+long PeakKilobytes() {
+#if defined(__linux__) || defined(__APPLE__)
+    rusage usage{};
+    getrusage(RUSAGE_SELF, &usage);
+#ifdef __APPLE__
+    return usage.ru_maxrss / 1024;
+#else
+    return usage.ru_maxrss;
+#endif
+#else
+    return 0;
+#endif
 }
 
 const char Name[] = "test method";
@@ -116,6 +163,121 @@ int APS5_VABI CreateFailure(LibreSsl::Bio* bio) {
 int APS5_VABI Destroy(LibreSsl::Bio*) {
     ++destroyed;
     return 1;
+}
+
+void TestAsn1ValuesBounds() {
+    {
+        constexpr std::size_t largeLength = 1100000;
+        std::vector<char> largeText(largeLength + 1, 'a');
+        for (std::size_t index = 0; index < largeLength; ++index)
+            largeText[index] = static_cast<char>('a' + (index % 26));
+        largeText[largeLength] = '\0';
+        Asn1String large{0, 4, nullptr, 0};
+        errno = 71;
+        Require(ASN1_STRING_set_nid_postfix(&large, largeText.data(), -1) == 1);
+        Require(errno == 71 && large.length == static_cast<int>(largeLength) && large.data != nullptr);
+        Require(std::memcmp(large.data, largeText.data(), largeLength) == 0 && large.data[largeLength] == 0);
+        free_nid_postfix(large.data);
+        Require(liveBlocks == 0);
+    }
+    {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        const std::size_t page = info.dwPageSize;
+        auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(pages != nullptr);
+        DWORD previous = 0;
+        Require(VirtualProtect(pages + page, page, PAGE_NOACCESS, &previous) != 0);
+#else
+        const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        auto* pages = static_cast<unsigned char*>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        Require(pages != MAP_FAILED);
+        Require(mprotect(pages + page, page, PROT_NONE) == 0);
+#endif
+        constexpr std::size_t tailLength = 13;
+        auto* tail = reinterpret_cast<char*>(pages + page - (tailLength + 1));
+        std::memset(tail, 'z', tailLength);
+        tail[tailLength] = '\0';
+        Asn1String pageEnd{0, 4, nullptr, 0};
+        errno = 71;
+        Require(ASN1_STRING_set_nid_postfix(&pageEnd, tail, -1) == 1);
+        Require(errno == 71 && pageEnd.length == static_cast<int>(tailLength) && pageEnd.data != nullptr);
+        Require(std::memcmp(pageEnd.data, tail, tailLength) == 0 && pageEnd.data[tailLength] == 0);
+        free_nid_postfix(pageEnd.data);
+
+        pageEnd = {0, 4, nullptr, 0};
+        Require(ASN1_STRING_set_nid_postfix(&pageEnd, "kept", 4) == 1);
+        auto* const keptData = pageEnd.data;
+        tail[tailLength] = 'z';
+        errno = 71;
+        Require(ASN1_STRING_set_nid_postfix(&pageEnd, tail, -1) == 0);
+        Require(errno == 71 && pageEnd.data == keptData && pageEnd.length == 4);
+        errno = 71;
+        Require(ASN1_STRING_set_nid_postfix(&pageEnd, reinterpret_cast<const void*>(std::uintptr_t{0x10}), -1) == 0);
+        Require(errno == 71 && pageEnd.data == keptData && pageEnd.length == 4);
+        Require(ASN1_STRING_set_nid_postfix(&pageEnd, "kept", -2) == 0);
+        Require(pageEnd.data == nullptr && pageEnd.length == 0 && pageEnd.type == 4 && liveBlocks == 0);
+        Require(ASN1_STRING_set_nid_postfix(&pageEnd, "kept", 4) == 1);
+        Require(ASN1_STRING_set_nid_postfix(&pageEnd, reinterpret_cast<const void*>(std::uintptr_t{0x10}), 3) == 0);
+        Require(pageEnd.data == nullptr && pageEnd.length == 0 && pageEnd.type == 4 && liveBlocks == 0);
+
+        unsigned char borrowedBuf[5] = {'b', 'o', 'r', 'r', 0};
+        Asn1String borrowed{4, 12, borrowedBuf, 0x10 | 0x24};
+        Require(ASN1_STRING_set_nid_postfix(&borrowed, "next", 4) == 1);
+        Require(borrowed.type == 12 && borrowed.flags == 0x24 && borrowed.length == 4);
+        Require(borrowed.data != borrowedBuf && std::memcmp(borrowed.data, "next", 5) == 0);
+        Require(std::memcmp(borrowedBuf, "borr", 5) == 0);
+        free_nid_postfix(borrowed.data);
+        Require(liveBlocks == 0);
+#ifdef _WIN32
+        VirtualFree(pages, 0, MEM_RELEASE);
+#else
+        munmap(pages, page * 2);
+#endif
+    }
+    {
+        auto* const unmapped = reinterpret_cast<Asn1String*>(std::uintptr_t{0x10});
+        auto* const unmappedData = reinterpret_cast<unsigned char*>(std::uintptr_t{0x10});
+        RequireFaultPreservingErrno([&] { ASN1_STRING_set_nid_postfix(unmapped, "abc", 3); });
+        RequireFaultPreservingErrno([&] { ASN1_INTEGER_set_nid_postfix(unmapped, 42); });
+        Asn1String badString{4, 4, unmappedData, 0};
+        RequireInvalidArgumentPreservingErrno([&] { ASN1_STRING_set_nid_postfix(&badString, "abc", 3); });
+        Require(badString.data == unmappedData && badString.length == 4);
+        Asn1String badInteger{4, 2, unmappedData, 0};
+        RequireInvalidArgumentPreservingErrno([&] { ASN1_INTEGER_set_nid_postfix(&badInteger, 42); });
+        Require(badInteger.data == unmappedData && badInteger.length == 4);
+        Require(liveBlocks == 0);
+    }
+    {
+        auto* const unmappedData = reinterpret_cast<unsigned char*>(std::uintptr_t{0x10});
+        const long rssBefore = PeakKilobytes();
+        Asn1String hugeCmpA{0x7fffffff, 4, unmappedData, 0};
+        Asn1String hugeCmpB{0x7fffffff, 4, unmappedData, 0};
+        RequireFaultPreservingErrno([&] { ASN1_OCTET_STRING_cmp_nid_postfix(&hugeCmpA, &hugeCmpB); });
+        auto* hugeInt = static_cast<Asn1String*>(malloc_nid_postfix(sizeof(Asn1String)));
+        Require(hugeInt != nullptr);
+        *hugeInt = {0x7fffffff, 2, unmappedData, 0};
+        RequireInvalidArgumentPreservingErrno([&] { ASN1_INTEGER_free_nid_postfix(hugeInt); });
+        Require(hugeInt->data == unmappedData && hugeInt->length == 0x7fffffff);
+        free_nid_postfix(hugeInt);
+        const long rssAfter = PeakKilobytes();
+        Require(rssAfter - rssBefore < 64 * 1024);
+
+        constexpr int multiChunkLength = 9000;
+        std::vector<unsigned char> firstBytes(multiChunkLength, 0x3C);
+        std::vector<unsigned char> secondBytes(multiChunkLength, 0x3C);
+        Asn1String multiA{multiChunkLength, 4, firstBytes.data(), 0};
+        Asn1String multiB{multiChunkLength, 4, secondBytes.data(), 0};
+        errno = 71;
+        Require(ASN1_OCTET_STRING_cmp_nid_postfix(&multiA, &multiB) == 0 && errno == 71);
+        secondBytes[5000] = 0x5E;
+        errno = 71;
+        Require(ASN1_OCTET_STRING_cmp_nid_postfix(&multiA, &multiB) < 0 && errno == 71);
+        errno = 71;
+        Require(ASN1_OCTET_STRING_cmp_nid_postfix(&multiB, &multiA) > 0 && errno == 71);
+        Require(liveBlocks == 0);
+    }
 }
 
 }
@@ -242,16 +404,16 @@ int main() {
         errno = 71;
         auto* const readOnlyMethod = reinterpret_cast<LibreSsl::BioMethod*>(pages.ReadOnly());
         auto* const guardMethod = reinterpret_cast<LibreSsl::BioMethod*>(pages.Guard());
-        RequireInvalidArgument([&] { BIO_meth_set_write_nid_postfix(readOnlyMethod, &Write); });
-        RequireInvalidArgument([&] { BIO_meth_set_read_nid_postfix(readOnlyMethod, &Read); });
-        RequireInvalidArgument([&] { BIO_meth_set_ctrl_nid_postfix(readOnlyMethod, &Control); });
-        RequireInvalidArgument([&] { BIO_meth_set_create_nid_postfix(readOnlyMethod, &Create); });
-        RequireInvalidArgument([&] { BIO_meth_set_destroy_nid_postfix(readOnlyMethod, &Destroy); });
-        RequireInvalidArgument([&] { BIO_meth_set_write_nid_postfix(guardMethod, &Write); });
-        RequireInvalidArgument([&] { BIO_meth_set_read_nid_postfix(guardMethod, &Read); });
-        RequireInvalidArgument([&] { BIO_meth_set_ctrl_nid_postfix(guardMethod, &Control); });
-        RequireInvalidArgument([&] { BIO_meth_set_create_nid_postfix(guardMethod, &Create); });
-        RequireInvalidArgument([&] { BIO_meth_set_destroy_nid_postfix(guardMethod, &Destroy); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_write_nid_postfix(readOnlyMethod, &Write); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_read_nid_postfix(readOnlyMethod, &Read); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_ctrl_nid_postfix(readOnlyMethod, &Control); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_create_nid_postfix(readOnlyMethod, &Create); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_destroy_nid_postfix(readOnlyMethod, &Destroy); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_write_nid_postfix(guardMethod, &Write); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_read_nid_postfix(guardMethod, &Read); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_ctrl_nid_postfix(guardMethod, &Control); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_create_nid_postfix(guardMethod, &Create); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_destroy_nid_postfix(guardMethod, &Destroy); });
 
         nextZeroedBlock = pages.ReadOnly();
         RequireInvalidArgument([&] { BIO_meth_new_nid_postfix(9, Name); });
@@ -261,11 +423,17 @@ int main() {
     {
         errno = 71;
         auto* const unmapped = reinterpret_cast<LibreSsl::BioMethod*>(0x10);
-        RequireInvalidArgument([&] { BIO_meth_set_write_nid_postfix(unmapped, &Write); });
-        RequireInvalidArgument([&] { BIO_meth_set_read_nid_postfix(unmapped, &Read); });
-        RequireInvalidArgument([&] { BIO_meth_set_ctrl_nid_postfix(unmapped, &Control); });
-        RequireInvalidArgument([&] { BIO_meth_set_create_nid_postfix(unmapped, &Create); });
-        RequireInvalidArgument([&] { BIO_meth_set_destroy_nid_postfix(unmapped, &Destroy); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_write_nid_postfix(nullptr, &Write); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_read_nid_postfix(nullptr, &Read); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_ctrl_nid_postfix(nullptr, &Control); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_create_nid_postfix(nullptr, &Create); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_destroy_nid_postfix(nullptr, &Destroy); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_write_nid_postfix(unmapped, &Write); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_read_nid_postfix(unmapped, &Read); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_ctrl_nid_postfix(unmapped, &Control); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_create_nid_postfix(unmapped, &Create); });
+        RequireFaultPreservingErrno([&] { BIO_meth_set_destroy_nid_postfix(unmapped, &Destroy); });
         Require(errno == 71 && liveBlocks == 0);
     }
+    TestAsn1ValuesBounds();
 }

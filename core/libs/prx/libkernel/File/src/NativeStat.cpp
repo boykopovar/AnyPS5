@@ -14,6 +14,7 @@
 #include "prx/libkernel/File/include/WindowsSymbolicLink.hpp"
 #include "prx/libc/include/WindowsDescriptor.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
+#include "prx/libc/include/GuestFileName.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include <io.h>
 #include <sys/stat.h>
@@ -118,7 +119,7 @@ static int DoLstat(const std::filesystem::path& p, NativeStat* st) {
         return 0;
     }
     st->st_mode = SymbolicLinkMode;
-    st->st_size = static_cast<__int64>(target.size());
+    st->st_size = static_cast<__int64>(GuestFileName::FromHost(target).size());
     st->isSymbolicLink = true;
     return 0;
 }
@@ -290,6 +291,18 @@ bool FillLinkStat(const std::filesystem::path& nativePath, FileStat* sb) {
     NativeStat st{};
     if (DoLstat(nativePath, &st) != 0) return false;
     CopyNativeStat(st, sb);
+    return true;
+}
+
+bool TryReadFileIdentity(const std::filesystem::path& nativePath, FileIdentity* identity) {
+    NativeStat st{};
+    if (DoStat(nativePath, &st) != 0) return false;
+#ifdef _WIN32
+    if (!st.hasIdentity) return false;
+    *identity = FileIdentity{st.identity.dwVolumeSerialNumber, (static_cast<std::uint64_t>(st.identity.nFileIndexHigh) << 32) | st.identity.nFileIndexLow, false};
+#else
+    *identity = FileIdentity{static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino), false};
+#endif
     return true;
 }
 

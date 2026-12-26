@@ -5,10 +5,14 @@
 #include "SpirvBackend/SpirvBufferFormat.hpp"
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvDescriptors.hpp"
+#include "SpirvBackend/SpirvMemory/SpirvFormatConvert.hpp"
+#include "SpirvBackend/SpirvOutline.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "RdnaDecoder/RdnaImageOpDecoder.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "ImageTableAbi.hpp"
+#include "BindlessImageAbi.hpp"
+#include "DeviceImageTableAbi.hpp"
 #include <span>
 #include <initializer_list>
 #include <algorithm>
@@ -20,6 +24,8 @@
 #include <cstdlib>
 #include <optional>
 #include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -51,16 +57,50 @@ struct SampleSetup {
 
 std::uint32_t RuntimeImageSwizzle(SpirvEmitterState& state, std::uint32_t resource, std::uint32_t component) {
     const bool table = state.program.Info().images.at(resource).table != NoTable;
-    if (!table && !state.registrationModules) return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageBase + resource * PipelineSpecialization::ImageWords + 1u + component, component + 4u);
+    const auto& layout = state.program.Metadata().bindings;
+    if (!table && layout.sampledImageStateCount != 0u) {
+        const auto packed = EmitShaderDataDwordLoad(state, layout.SampledImageStateDword() + resource);
+        return EmitAndConstant(state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), packed, ConstantU32(state, component * 3u)), 7u);
+    }
+    if (!table && !state.runtimeImageHeaps) return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageBase + resource * PipelineSpecialization::ImageWords + 1u + component, component + 4u);
     if (table && !state.tableAccess.active) FailEmit("image table swizzle requested outside a table access");
+    if (table && state.tableAccess.swizzle.at(component).selector != 0u) return state.tableAccess.swizzle.at(component).selector;
     const auto descriptor = table ? state.tableAccess.dword3 : RuntimeImageDword(state, resource, offsetof(RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t) + 3u);
     return Binary(state, spv::OpBitwiseAnd, TypeU32(state), Binary(state, spv::OpShiftRightLogical, TypeU32(state), descriptor, ConstantU32(state, component * 3u)), ConstantU32(state, 7u));
 }
 
-std::uint32_t RuntimeSwizzledComponent(SpirvEmitterState& state, std::uint32_t selector, const std::array<std::uint32_t, 4>& components) {
-    auto result = Select(state, TypeU32(state), Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, 1u)), ConstantU32(state, 1u), ConstantU32(state, 0u));
-    for (std::uint32_t index = 0u; index < components.size(); ++index) result = Select(state, TypeU32(state), Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, index + 4u)), components[index], result);
-    return result;
+std::uint32_t RuntimeImageSwizzleMode(SpirvEmitterState& state, std::uint32_t resource) {
+    const bool table = state.program.Info().images.at(resource).table != NoTable;
+    if (!table && !state.registrationModules) return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::PackedStoreSwizzleModeBase + resource, 0u);
+    if (table && !state.tableAccess.active) FailEmit("image table swizzle mode requested outside a table access");
+    const auto descriptor = table ? state.tableAccess.dword3 : RuntimeImageDword(state, resource, offsetof(RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t) + 3u);
+    return EmitAndConstant(state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), descriptor, ConstantU32(state, 20u)), 0x1fu);
+}
+
+SpirvSwizzleSelector DecodeSwizzleSelector(SpirvEmitterState& state, std::uint32_t selector) {
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    SpirvSwizzleSelector decoded;
+    decoded.selector = selector;
+    decoded.index = Binary(state, spv::OpBitwiseAnd, u32, selector, ConstantU32(state, 3u));
+    decoded.channel = Binary(state, spv::OpULessThan, boolean, Binary(state, spv::OpISub, u32, selector, ConstantU32(state, 4u)), ConstantU32(state, 4u));
+    decoded.one = Binary(state, spv::OpIEqual, boolean, selector, ConstantU32(state, 1u));
+    return decoded;
+}
+
+SpirvSwizzleSelector SwizzleSelectorOf(SpirvEmitterState& state, std::uint32_t resource, std::uint32_t component) {
+    const bool table = state.program.Info().images.at(resource).table != NoTable;
+    if (table && state.tableAccess.active && state.tableAccess.swizzle.at(component).selector != 0u) return state.tableAccess.swizzle.at(component);
+    return DecodeSwizzleSelector(state, RuntimeImageSwizzle(state, resource, component));
+}
+
+std::uint32_t RuntimeSwizzledComponent(SpirvEmitterState& state, const SpirvSwizzleSelector& selector, const std::array<std::uint32_t, 4>& components, std::uint32_t one) {
+    const auto u32 = TypeU32(state);
+    const auto vector = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), vector, components[0], components[1], components[2], components[3]);
+    const auto picked = state.module.AllocateId();
+    state.module.AddFunction(spv::OpVectorExtractDynamic, u32, picked, vector, selector.index);
+    return Select(state, u32, selector.channel, picked, Select(state, u32, selector.one, one, ConstantU32(state, 0u)));
 }
 
 std::uint32_t EffectiveDmask(const MemoryInfo& mem) {
@@ -308,11 +348,43 @@ std::uint32_t VolumeSliceInRange(SpirvValueEmitContext& ctx, const ImageEmitAcce
     return Binary(state, spv::OpULessThan, TypeBool(state), AddressU32(ctx, access, 2u), depth);
 }
 
+bool VolumeLineAddress(const ImageEmitAccess& access) {
+    return access.mem.imageDimension == RdnaImageDimension::Dim3D && access.image.dimension == RdnaImageDimension::Dim1D;
+}
+
+std::uint32_t LineTexelInRange(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
+    auto& state = ctx.state;
+    state.module.EmitCapability(spv::CapabilityImageQuery);
+    const auto image = LoadSampledImageDescriptor(state, access.mem.resource);
+    const auto lod = LodU32(ctx, access);
+    const auto levels = state.module.AllocateId();
+    state.module.AddFunction(spv::OpImageQueryLevels, TypeU32(state), levels, image);
+    const auto lodInside = Binary(state, spv::OpULessThan, TypeBool(state), lod, levels);
+    const auto width = state.module.AllocateId();
+    state.module.AddFunction(spv::OpImageQuerySizeLod, TypeU32(state), width, image, Select(state, TypeU32(state), lodInside, lod, ConstantU32(state, 0u)));
+    return Binary(state, spv::OpLogicalAnd, TypeBool(state), lodInside, Binary(state, spv::OpULessThan, TypeBool(state), AddressU32(ctx, access, 0u), width));
+}
+
 std::uint32_t DrefValueF32(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const ImageSampleLayout& layout) {
     if (layout.dref == NoImageComponent || access.mem.imageAddressComponents <= layout.dref) {
         ctx.Fail(access.inst, "has no depth reference in the image address");
     }
     return AddressF32(ctx, access, layout.dref);
+}
+
+std::uint32_t CompareReferenceF32(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t reference) {
+    auto& state = ctx.state;
+    const auto u32 = TypeU32(state);
+    const auto format = state.registrationModules
+        ? Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpShiftRightLogical, u32, RuntimeImageDword(state, access.mem.resource, offsetof(RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t) + 1u), ConstantU32(state, 20u)), ConstantU32(state, 0x1ffu))
+        : state.module.SpecializationConstant(u32, PipelineSpecialization::CompareReferenceFormatBase + access.mem.resource, 0u);
+    const auto f32 = TypeF32(state);
+    const auto scaled = Binary(state, spv::OpFMul, f32, reference, ConstantF32Value(state, 65535.0f));
+    const auto roundedCode = EmitGlsl<GLSLstd450FClamp, IrType::F32>(state, EmitGlsl<GLSLstd450RoundEven, IrType::F32>(state, scaled), ConstantF32Value(state, 0.0f), ConstantF32Value(state, 65535.0f));
+    const auto normalized = Binary(state, spv::OpFDiv, f32, roundedCode, ConstantF32Value(state, 65535.0f));
+    const auto inRange = Binary(state, spv::OpLogicalAnd, TypeBool(state), Binary(state, spv::OpFOrdGreaterThanEqual, TypeBool(state), reference, ConstantF32Value(state, 0.0f)), Binary(state, spv::OpFOrdLessThanEqual, TypeBool(state), reference, ConstantF32Value(state, 1.0f)));
+    const auto selected = Select(state, f32, inRange, normalized, reference);
+    return Select(state, f32, Binary(state, spv::OpIEqual, TypeBool(state), format, ConstantU32(state, static_cast<std::uint32_t>(IrBufferFormat::Format16UNorm))), selected, reference);
 }
 
 std::uint32_t SampledComponentBits(SpirvValueEmitContext& ctx, std::uint32_t value, IrTextureNumericClass numericClass) {
@@ -362,6 +434,7 @@ std::uint32_t ResultVector(SpirvValueEmitContext& ctx, const ImageEmitAccess& ac
             state.module.AddFunction(spv::OpCompositeExtract, ImageScalarType(state, valueClass), result, value, component);
             return result;
         };
+        const bool convertedSint = access.image.conversionFormat != IrBufferFormat::Invalid && GetFormatInfo(access.image.conversionFormat).type == SpirvFormatComponentType::Sint;
         for (std::uint32_t word = 0; word < mem.dataDwords; word++) {
             const auto lowIndex = word * 2u;
             const auto highIndex = lowIndex + 1u;
@@ -370,7 +443,7 @@ std::uint32_t ResultVector(SpirvValueEmitContext& ctx, const ImageEmitAccess& ac
             if (integer) {
                 const auto saturate = [&](std::uint32_t bits) {
                     const auto clamped = state.module.AllocateId();
-                    if (valueClass == IrTextureNumericClass::Uint) {
+                    if (valueClass == IrTextureNumericClass::Uint && !convertedSint) {
                         state.module.AddFunction(spv::OpExtInst, TypeU32(state), clamped, GlslStd450(state), GLSLstd450UMin, bits, ConstantU32(state, 0xffffu));
                         return clamped;
                     }
@@ -405,7 +478,13 @@ std::uint32_t ResultVector(SpirvValueEmitContext& ctx, const ImageEmitAccess& ac
     }
     std::uint32_t constantComponents = 0u;
     if (mem.dataBits == 32u && !dref && !gather && access.inst.Opcode() == IrOpcode::ImageSampleRaw && access.image.table == NoTable) {
-        constantComponents = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageComponentBase + mem.resource, 0u);
+        const auto& layout = state.program.Metadata().bindings;
+        if (layout.sampledImageStateCount != 0u) {
+            const auto packed = EmitShaderDataDwordLoad(state, layout.SampledImageStateDword() + mem.resource);
+            constantComponents = Binary(state, spv::OpShiftRightLogical, TypeU32(state), packed, ConstantU32(state, RuntimeAbi::SampledImageComponentShift));
+        } else {
+            constantComponents = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageComponentBase + mem.resource, 0u);
+        }
     }
     std::uint32_t component[4] = {};
     for (std::uint32_t index = 0; index < 4u; index++) {
@@ -421,7 +500,7 @@ std::uint32_t ResultVector(SpirvValueEmitContext& ctx, const ImageEmitAccess& ac
         } else {
             component[index] = SampledComponentBits(ctx, scalar, valueClass);
         }
-        if (access.image.depthBits && !gather) {
+        if (access.image.depthBits && !gather && mem.imageByElements == 0u) {
             const auto selector = RuntimeImageSwizzle(state, mem.resource, index);
             const auto one = Binary(state, spv::OpLogicalOr, TypeBool(state), Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, 1u)), Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, 7u)));
             component[index] = Select(state, TypeU32(state), Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, 4u)), component[index], Select(state, TypeU32(state), one, ConstantU32(state, 1u), ConstantU32(state, 0u)));
@@ -434,6 +513,21 @@ std::uint32_t ResultVector(SpirvValueEmitContext& ctx, const ImageEmitAccess& ac
             const auto constantBits = Select(state, TypeU32(state), equals(Component::FloatOne), ConstantU32(state, 0x3f800000u), Select(state, TypeU32(state), equals(Component::IntegerOne), ConstantU32(state, 1u), ConstantU32(state, 0u)));
             component[index] = Select(state, TypeU32(state), equals(Component::None), component[index], constantBits);
         }
+    }
+    const auto result = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result, component[0], component[1], component[2], component[3]);
+    return result;
+}
+
+std::uint32_t CanonicalSampleNans(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t bits, IrTextureNumericClass numericClass, bool dref) {
+    auto& state = ctx.state;
+    if (numericClass != IrTextureNumericClass::Float || dref || access.mem.dataBits != 32u || access.image.depthBits || access.image.depthUnorm16) return bits;
+    std::uint32_t component[4] = {};
+    for (std::uint32_t index = 0; index < 4u; index++) {
+        const auto scalar = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), scalar, bits, index);
+        const auto nan = Unary(state, spv::OpIsNan, TypeBool(state), Unary(state, spv::OpBitcast, TypeF32(state), scalar));
+        component[index] = Select(state, TypeU32(state), nan, ConstantU32(state, 0xffc00000u), scalar);
     }
     const auto result = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result, component[0], component[1], component[2], component[3]);
@@ -506,25 +600,89 @@ std::uint32_t DecodeSrgbTexel(SpirvEmitterState& state, std::uint32_t color) {
     return result;
 }
 
+bool ReportsLayers(RdnaImageDimension requested) {
+    return requested != RdnaImageDimension::Dim1D && requested != RdnaImageDimension::Dim2D && requested != RdnaImageDimension::Dim2DMsaa;
+}
+
+std::uint32_t DescriptorDimensions(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
+    auto& state = ctx.state;
+    const auto resource = access.mem.resource;
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto zero = ConstantU32(state, 0u);
+    const auto one = ConstantU32(state, 1u);
+    const auto id = PipelineSpecialization::DescriptorQueryBase + 4u * resource;
+    const auto word = [&](std::uint32_t index, std::uint32_t slot) {
+        if (state.registrationModules) return RuntimeImageDword(state, resource, offsetof(RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t) + index);
+        return state.module.SpecializationConstant(u32, id + slot, 0u);
+    };
+    const auto extract = [&](std::uint32_t value, std::uint32_t offset, std::uint32_t bits) {
+        return EmitBitFieldUExtract(state, value, ConstantU32(state, offset), ConstantU32(state, bits));
+    };
+    const auto add = [&](std::uint32_t left, std::uint32_t right) { return Binary(state, spv::OpIAdd, u32, left, right); };
+    const auto either = [&](std::uint32_t left, std::uint32_t right) { return Binary(state, spv::OpLogicalOr, boolean, left, right); };
+    const auto address = word(1u, 0u);
+    const auto extent = word(2u, 1u);
+    const auto view = word(3u, 3u);
+    const auto slices = word(4u, 2u);
+    const auto present = state.registrationModules
+        ? Binary(state, spv::OpIEqual, boolean, EmitAndConstant(state, RuntimeImageDword(state, resource, offsetof(RuntimeAbi::ResourceMetadata, flags) / sizeof(std::uint32_t)), 1u), zero)
+        : Binary(state, spv::OpINotEqual, boolean, view, zero);
+    const auto type = extract(view, 28u, 4u);
+    const auto is = [&](enum ShaderRecompiler::ImageType expected) { return Binary(state, spv::OpIEqual, boolean, type, ConstantU32(state, static_cast<std::uint32_t>(expected))); };
+    const auto volume = is(ShaderRecompiler::ImageType::Color3D);
+    const auto cube = is(ShaderRecompiler::ImageType::Cube);
+    const auto multisampled = either(is(ShaderRecompiler::ImageType::Color2DMsaa), is(ShaderRecompiler::ImageType::Color2DMsaaArray));
+    const auto line = either(is(ShaderRecompiler::ImageType::Color1D), is(ShaderRecompiler::ImageType::Color1DArray));
+    const auto single = either(is(ShaderRecompiler::ImageType::Color1D), either(is(ShaderRecompiler::ImageType::Color2D), is(ShaderRecompiler::ImageType::Color2DMsaa)));
+    const auto firstLevel = Select(state, u32, multisampled, zero, extract(view, 12u, 4u));
+    const auto lastLevel = Select(state, u32, multisampled, zero, extract(view, 16u, 4u));
+    const auto levels = Select(state, u32, present, add(Binary(state, spv::OpISub, u32, lastLevel, firstLevel), one), zero);
+    const auto lod = AddressU32(ctx, access, 0);
+    const auto exists = Binary(state, spv::OpULessThan, boolean, lod, levels);
+    const auto level = add(firstLevel, Select(state, u32, exists, lod, zero));
+    const auto inRange = Binary(state, spv::OpLogicalAnd, boolean, exists, Binary(state, spv::OpUGreaterThanEqual, boolean, level, extract(address, 16u, 4u)));
+    const auto atLevel = [&](std::uint32_t lastTexel) {
+        const auto size = Binary(state, spv::OpShiftRightLogical, u32, add(lastTexel, one), level);
+        return Select(state, u32, Binary(state, spv::OpIEqual, boolean, size, zero), one, size);
+    };
+    const auto width = atLevel(Binary(state, spv::OpBitwiseOr, u32, Binary(state, spv::OpShiftLeftLogical, u32, extract(extent, 0u, 12u), ConstantU32(state, 2u)), extract(address, 30u, 2u)));
+    const auto height = atLevel(extract(extent, 14u, 14u));
+    const auto lastSlice = extract(slices, 0u, 13u);
+    auto layers = zero;
+    if (ReportsLayers(access.mem.imageDimension)) {
+        const auto count = add(Binary(state, spv::OpISub, u32, lastSlice, extract(slices, 16u, 13u)), one);
+        const auto faces = Select(state, u32, Binary(state, spv::OpIEqual, boolean, count, one), ConstantU32(state, 6u), count);
+        layers = Select(state, u32, single, one, Select(state, u32, cube, faces, count));
+    }
+    layers = Select(state, u32, volume, atLevel(lastSlice), layers);
+    const auto component = [&](std::uint32_t value) { return Select(state, u32, inRange, value, zero); };
+    const auto size = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), size, component(width), component(Select(state, u32, line, layers, height)), component(Select(state, u32, line, zero, layers)), levels);
+    return size;
+}
+
 std::uint32_t QueryDimensions(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     auto& state = ctx.state;
+    if (ResourceMaterializer::DescriptorOnlyQuery(access.image)) return DescriptorDimensions(ctx, access);
     const auto dimension = access.image.dimension;
     const auto& info = RdnaImageDimensionInfoFor(dimension);
     const auto image = LoadSampledImageDescriptor(state, access.mem.resource);
     const auto size = state.module.AllocateId();
-    std::uint32_t levels = 0u;
-    std::uint32_t inRange = 0u;
+    const auto lod = AddressU32(ctx, access, 0);
+    std::uint32_t levels = ConstantU32(state, 1u);
+    if (info.multisampled == 0u) {
+        levels = state.module.AllocateId();
+        state.module.AddFunction(spv::OpImageQueryLevels, TypeU32(state), levels, image);
+    }
+    const auto inRange = Binary(state, spv::OpULessThan, TypeBool(state), lod, levels);
     if (info.multisampled != 0u) {
         state.module.AddFunction(spv::OpImageQuerySize, ImageViewSizeType(state, dimension), size, image);
     } else {
-        levels = state.module.AllocateId();
-        state.module.AddFunction(spv::OpImageQueryLevels, TypeU32(state), levels, image);
-        const auto lod = AddressU32(ctx, access, 0);
-        inRange = Binary(state, spv::OpULessThan, TypeBool(state), lod, levels);
         state.module.AddFunction(spv::OpImageQuerySizeLod, ImageViewSizeType(state, dimension), size, image, Select(state, TypeU32(state), inRange, lod, ConstantU32(state, 0)));
     }
     const auto components = info.coordinateComponents;
-    std::uint32_t result[4] = {ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, info.multisampled != 0u ? 1u : 0u)};
+    std::uint32_t result[4] = {ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0), levels};
     if (components == 1u) {
         result[0] = size;
     } else {
@@ -533,17 +691,21 @@ std::uint32_t QueryDimensions(SpirvValueEmitContext& ctx, const ImageEmitAccess&
             state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), result[index], size, index);
         }
     }
-    if (access.mem.imageDimension == RdnaImageDimension::Dim3D && dimension == RdnaImageDimension::Dim2D) {
+    const auto requested = access.mem.imageDimension;
+    if ((dimension == RdnaImageDimension::Dim2D || dimension == RdnaImageDimension::Dim2DMsaa) && (requested == RdnaImageDimension::Dim3D || (ReportsLayers(requested) && !GcnGuestShaders()))) {
         result[2] = ConstantU32(state, 1);
     }
-    const auto requested = access.mem.imageDimension;
-    if ((requested == RdnaImageDimension::Dim1D || requested == RdnaImageDimension::Dim2D || requested == RdnaImageDimension::Dim2DMsaa) && dimension != RdnaImageDimension::Dim3D && !(GcnGuestShaders() && access.image.cube)) {
+    if (dimension == RdnaImageDimension::Dim1D && ReportsLayers(requested) && !GcnGuestShaders()) {
+        result[1] = ConstantU32(state, 1);
+    }
+    if (!ReportsLayers(requested) && dimension != RdnaImageDimension::Dim3D && !(GcnGuestShaders() && access.image.cube)) {
         result[2] = ConstantU32(state, 0);
     }
-    if (info.multisampled == 0u) {
-        for (std::uint32_t index = 0; index < 3u; index++) result[index] = Select(state, TypeU32(state), inRange, result[index], ConstantU32(state, 0));
-        result[3] = levels;
+    if (access.image.dimension == RdnaImageDimension::Dim2DArray && access.mem.imageDimension == RdnaImageDimension::Dim2DArray) {
+        const auto limit = CubeFaceLimit(state, access.mem.resource);
+        result[2] = Select(state, TypeU32(state), Binary(state, spv::OpINotEqual, TypeBool(state), limit, ConstantU32(state, 0u)), limit, result[2]);
     }
+    for (std::uint32_t index = 0; index < 3u; index++) result[index] = Select(state, TypeU32(state), inRange, result[index], ConstantU32(state, 0));
     const auto vector = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), vector, result[0], result[1], result[2], result[3]);
     return vector;
@@ -605,6 +767,37 @@ bool MirrorsSampleIfUnnormalized(SpirvValueEmitContext& ctx, const ImageEmitAcce
     return !setup.dref && !access.image.cube && (dimension == RdnaImageDimension::Dim1D || dimension == RdnaImageDimension::Dim2D) && MirrorsIfUnnormalized(ctx.state.program.Info().samplers.at(access.mem.sampler));
 }
 
+bool ScalesSampleIfUnnormalized(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const SampleSetup& setup) {
+    const auto dimension = access.image.dimension;
+    return !setup.dref && !access.image.cube && (dimension == RdnaImageDimension::Dim1D || dimension == RdnaImageDimension::Dim2D) && ScalesIfUnnormalized(ctx.state.program.Info().samplers.at(access.mem.sampler));
+}
+
+std::uint32_t ScaledUnnormalizedCoord(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const SampleSetup& setup, std::uint32_t coord) {
+    auto& state = ctx.state;
+    const auto f32 = TypeF32(state);
+    const auto u32 = TypeU32(state);
+    const auto components = setup.dimensionInfo.spatialComponents;
+    state.module.EmitCapability(spv::CapabilityImageQuery);
+    const auto size = state.module.AllocateId();
+    state.module.AddFunction(spv::OpImageQuerySizeLod, ImageViewSizeType(state, access.image.dimension), size, LoadSampledImageDescriptor(state, access.mem.resource), ConstantU32(state, 0u));
+    std::array<std::uint32_t, 2> values{};
+    for (std::uint32_t index = 0; index < components; ++index) {
+        auto x = coord;
+        auto extent = size;
+        if (components != 1u) {
+            x = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, f32, x, coord, index);
+            extent = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, u32, extent, size, index);
+        }
+        values[index] = Binary(state, spv::OpFDiv, f32, x, Unary(state, spv::OpConvertUToF, f32, extent));
+    }
+    if (components == 1u) return values[0];
+    const auto result = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 2), result, values[0], values[1]);
+    return result;
+}
+
 std::uint32_t MirroredUnnormalizedCoord(SpirvValueEmitContext& ctx, const SampleSetup& setup, std::uint32_t coord, std::uint32_t axes) {
     auto& state = ctx.state;
     const auto f32 = TypeF32(state);
@@ -629,6 +822,41 @@ std::uint32_t MirroredUnnormalizedCoord(SpirvValueEmitContext& ctx, const Sample
     const auto result = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 2), result, values[0], values[1]);
     return result;
+}
+
+std::uint32_t HalfBorderClampedCoord(SpirvValueEmitContext& ctx, const SampleSetup& setup, std::uint32_t coord, std::uint32_t axes, std::uint32_t size) {
+    auto& state = ctx.state;
+    const auto f32 = TypeF32(state);
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto components = setup.dimensionInfo.spatialComponents;
+    std::array<std::uint32_t, 2> values{};
+    for (std::uint32_t index = 0; index < components; ++index) {
+        auto x = coord;
+        auto extent = size;
+        if (components != 1u) {
+            x = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, f32, x, coord, index);
+            extent = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, u32, extent, size, index);
+        }
+        const auto clamped = state.module.AllocateId();
+        state.module.AddFunction(spv::OpExtInst, f32, clamped, GlslStd450(state), GLSLstd450FClamp, x, ConstantF32(state, 0u), Unary(state, spv::OpConvertUToF, f32, extent));
+        const auto halfBorder = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, axes, ConstantU32(state, 1u << index)), ConstantU32(state, 0u));
+        values[index] = Select(state, f32, halfBorder, clamped, x);
+    }
+    if (components == 1u) return values[0];
+    const auto result = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 2), result, values[0], values[1]);
+    return result;
+}
+
+std::uint32_t HalfBorderUnnormalizedCoord(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const SampleSetup& setup, std::uint32_t coord, std::uint32_t axes) {
+    auto& state = ctx.state;
+    state.module.EmitCapability(spv::CapabilityImageQuery);
+    const auto size = state.module.AllocateId();
+    state.module.AddFunction(spv::OpImageQuerySizeLod, ImageViewSizeType(state, access.image.dimension), size, LoadSampledImageDescriptor(state, access.mem.resource), ConstantU32(state, 0u));
+    return HalfBorderClampedCoord(ctx, setup, coord, axes, size);
 }
 
 std::uint32_t HorizontalOffsets(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
@@ -659,8 +887,8 @@ SpirvBufferFormatInfo ImageConversionFormat(const ImageResource& image) {
     }
     const auto info = GetImageFormatInfo(format);
     const auto remapped = image.resourceClass == ImageResourceClass::Storage ? RemapStorageTextureFormat(format) : RemapTextureFormat(format);
-    if (SampledTextureNumericClass(remapped) != IrTextureNumericClass::Uint || remapped == format || (info.type != SpirvFormatComponentType::Uint && info.type != SpirvFormatComponentType::Unorm && info.type != SpirvFormatComponentType::Float) || !info.packedBitfield || (info.byteSize != 2u && info.byteSize != 4u) || info.componentCount == 0u || info.componentCount > 4u) {
-        throw std::runtime_error("image conversion format is not a packed 16-bit or 32-bit unsigned integer, unorm or float format");
+    if (SampledTextureNumericClass(remapped) != IrTextureNumericClass::Uint || remapped == format || (info.type != SpirvFormatComponentType::Uint && info.type != SpirvFormatComponentType::Sint && info.type != SpirvFormatComponentType::Unorm && info.type != SpirvFormatComponentType::Snorm && info.type != SpirvFormatComponentType::Float) || !info.packedBitfield || (info.byteSize != 2u && info.byteSize != 4u) || info.componentCount == 0u || info.componentCount > 4u) {
+        throw std::runtime_error("image conversion format is not a packed 16-bit or 32-bit integer, normalized or float format");
     }
     return info;
 }
@@ -672,6 +900,133 @@ void RequireConvertedUnormAccess(SpirvValueEmitContext& ctx, const ImageEmitAcce
             ctx.Fail(access.inst, "selects a channel the converted image format does not have");
         }
     }
+}
+
+enum class ConversionKind : std::uint32_t {
+    Raw,
+    Unorm,
+    UFloat,
+    UFloat6E4,
+};
+
+struct ConversionComponent {
+    ConversionKind kind = ConversionKind::Raw;
+    std::uint32_t offset = 0;
+    std::uint32_t bits = 0;
+};
+
+std::optional<std::array<ConversionComponent, 4>> DataDrivenConversion(const ImageResource& mode) {
+    if (mode.conversionFormat == IrBufferFormat::Invalid || mode.conversionFormat == FmaskExpansion || mode.srgbDecode || mode.depthBits || mode.depthUnorm16 || mode.packedFormat != IrBufferFormat::Invalid || mode.numericClass != IrTextureNumericClass::Uint) return std::nullopt;
+    const auto info = ImageConversionFormat(mode);
+    std::array<ConversionComponent, 4> components{};
+    for (std::uint32_t component = 0u; component < components.size(); ++component) {
+        const auto physical = component % info.componentCount;
+        auto& entry = components[component];
+        entry.offset = info.componentBitOffset[physical];
+        entry.bits = info.componentBits[physical];
+        if (info.format == IrBufferFormat::Format6E4Float) {
+            entry.kind = physical < 3u ? ConversionKind::UFloat6E4 : ConversionKind::Unorm;
+        } else if (info.type == SpirvFormatComponentType::Uint) {
+            entry.kind = ConversionKind::Raw;
+        } else if (info.type == SpirvFormatComponentType::Unorm) {
+            entry.kind = ConversionKind::Unorm;
+        } else if (info.type == SpirvFormatComponentType::Float && (entry.bits == 10u || entry.bits == 11u)) {
+            entry.kind = ConversionKind::UFloat;
+        } else {
+            return std::nullopt;
+        }
+        if (entry.bits == 0u || entry.bits >= 32u) return std::nullopt;
+    }
+    return components;
+}
+
+bool MergedConversionModes(const IrValue& inst, const MemoryInfo& memory, const ImageResource& a, const ImageResource& b) {
+    if (inst.Opcode() != IrOpcode::ImageRead || memory.dataBits != 32u || memory.imagePacked || memory.imageByElements != 0u || a.table == NoTable || a.conversionFormat == b.conversionFormat) return false;
+    if (!DataDrivenConversion(a).has_value() || !DataDrivenConversion(b).has_value()) return false;
+    auto left = a;
+    auto right = b;
+    left.conversionFormat = IrBufferFormat::Invalid;
+    right.conversionFormat = IrBufferFormat::Invalid;
+    right.shaderSwizzle = left.shaderSwizzle;
+    return left == right;
+}
+
+std::uint32_t UnpackConversionModes(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t texel) {
+    auto& state = ctx.state;
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto& modes = state.tableAccess.conversionModes;
+    std::vector<std::uint32_t> chosen;
+    std::vector<std::array<ConversionComponent, 4>> layouts;
+    std::vector<std::uint32_t> ones;
+    for (const auto& [index, mode] : modes) {
+        const auto info = ImageConversionFormat(*mode);
+        if (info.type == SpirvFormatComponentType::Unorm || info.type == SpirvFormatComponentType::Float) RequireConvertedUnormAccess(ctx, ImageEmitAccess{access.inst, access.mem, *mode, access.address}, info);
+        const auto layout = DataDrivenConversion(*mode);
+        if (!layout.has_value()) ctx.Fail(access.inst, "merges an image mode whose conversion is not data-driven");
+        layouts.push_back(*layout);
+        ones.push_back(ConstantU32(state, FormattedConstantBits(info, SpirvFormattedSourceKind::One)));
+        chosen.push_back(Binary(state, spv::OpIEqual, boolean, state.tableAccess.modeSelector, ConstantU32(state, index)));
+    }
+    const auto choose = [&](const std::vector<std::uint32_t>& values) {
+        auto result = values.back();
+        for (std::size_t member = values.size() - 1u; member-- > 0u;) {
+            if (values[member] != values.back()) result = Select(state, u32, chosen[member], values[member], result);
+        }
+        return result;
+    };
+    const auto chooseF32 = [&](const std::vector<std::uint32_t>& values) {
+        auto result = values.back();
+        for (std::size_t member = values.size() - 1u; member-- > 0u;) {
+            if (values[member] != values.back()) result = Select(state, TypeF32(state), chosen[member], values[member], result);
+        }
+        return result;
+    };
+    const auto packed = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeExtract, u32, packed, texel, 0u);
+    std::array<std::uint32_t, 4> components{};
+    for (std::uint32_t component = 0u; component < components.size(); ++component) {
+        std::vector<std::uint32_t> offsets, widths, mantissas, scales;
+        for (const auto& layout : layouts) {
+            const auto& entry = layout[component];
+            offsets.push_back(ConstantU32(state, entry.offset));
+            widths.push_back(ConstantU32(state, entry.bits));
+            mantissas.push_back(ConstantU32(state, entry.bits == 11u ? 6u : 5u));
+            scales.push_back(ConstantF32Value(state, UFloatSubnormalScale(entry.bits)));
+        }
+        const auto width = choose(widths);
+        const auto raw = state.module.AllocateId();
+        state.module.AddFunction(spv::OpBitFieldUExtract, u32, raw, packed, choose(offsets), width);
+        std::vector<std::pair<ConversionKind, std::uint32_t>> kinds;
+        for (const auto kind : {ConversionKind::Raw, ConversionKind::Unorm, ConversionKind::UFloat, ConversionKind::UFloat6E4}) {
+            std::uint32_t any = 0u;
+            for (std::size_t member = 0; member < layouts.size(); ++member) {
+                if (layouts[member][component].kind != kind) continue;
+                any = any == 0u ? chosen[member] : Binary(state, spv::OpLogicalOr, boolean, any, chosen[member]);
+            }
+            if (any != 0u) kinds.emplace_back(kind, any);
+        }
+        const auto convert = [&](ConversionKind kind) {
+            switch (kind) {
+                case ConversionKind::Raw: return raw;
+                case ConversionKind::Unorm: return NormalizeFormatComponentWidth(state, SpirvFormatComponentType::Unorm, width, raw);
+                case ConversionKind::UFloat: return EmitUFloatWidthToF32Bits(state, raw, choose(mantissas), chooseF32(scales));
+                case ConversionKind::UFloat6E4: return EmitUFloat6E4ToF32Bits(state, raw);
+            }
+            FailEmit("unknown image conversion kind");
+        };
+        auto value = convert(kinds.back().first);
+        for (std::size_t kind = kinds.size() - 1u; kind-- > 0u;) value = Select(state, u32, kinds[kind].second, convert(kinds[kind].first), value);
+        components[component] = value;
+    }
+    const auto one = choose(ones);
+    std::uint32_t selected[4] = {};
+    for (std::uint32_t component = 0; component < 4u; component++) {
+        selected[component] = RuntimeSwizzledComponent(state, SwizzleSelectorOf(state, access.mem.resource, component), components, one);
+    }
+    const auto result = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result, selected[0], selected[1], selected[2], selected[3]);
+    return result;
 }
 
 std::uint32_t ExpandFmaskTexel(SpirvEmitterState& state, const ImageEmitAccess& access, std::uint32_t texel) {
@@ -722,7 +1077,7 @@ std::uint32_t ExpandFmaskTexel(SpirvEmitterState& state, const ImageEmitAccess& 
     const auto wide = Binary(state, spv::OpUGreaterThan, TypeBool(state), samples, ConstantU32(state, 8u));
     const std::array<std::uint32_t, 4> components{replicatedLow, expandedHigh, Select(state, u32, wide, replicatedLow, ConstantU32(state, 0u)), Select(state, u32, wide, expandedHigh, ConstantU32(state, 0u))};
     std::uint32_t selected[4] = {};
-    for (std::uint32_t component = 0; component < 4u; component++) selected[component] = RuntimeSwizzledComponent(state, RuntimeImageSwizzle(state, resource, component), components);
+    for (std::uint32_t component = 0; component < 4u; component++) selected[component] = RuntimeSwizzledComponent(state, SwizzleSelectorOf(state, resource, component), components, ConstantU32(state, 1u));
     const auto result = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result, selected[0], selected[1], selected[2], selected[3]);
     return result;
@@ -736,11 +1091,12 @@ std::uint32_t UnpackImageTexel(SpirvValueEmitContext& ctx, const ImageEmitAccess
     if (access.image.conversionFormat == FmaskExpansion) {
         return ExpandFmaskTexel(state, access, texel);
     }
+    if (!state.tableAccess.conversionModes.empty() && access.image.conversionFormat != IrBufferFormat::Invalid) return UnpackConversionModes(ctx, access, texel);
     const auto info = ImageConversionFormat(access.image);
     if (info.format == IrBufferFormat::Invalid) {
         return texel;
     }
-    const bool unorm = info.type == SpirvFormatComponentType::Unorm || info.type == SpirvFormatComponentType::Float;
+    const bool unorm = info.type == SpirvFormatComponentType::Unorm || info.type == SpirvFormatComponentType::Snorm || info.type == SpirvFormatComponentType::Float;
     if (unorm) {
         RequireConvertedUnormAccess(ctx, access, info);
     }
@@ -749,7 +1105,8 @@ std::uint32_t UnpackImageTexel(SpirvValueEmitContext& ctx, const ImageEmitAccess
     std::array<std::uint32_t, 4> components{ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0)};
     for (std::uint32_t component = 0; component < info.componentCount; component++) {
         components[component] = state.module.AllocateId();
-        state.module.AddFunction(spv::OpBitFieldUExtract, TypeU32(state), components[component], packed, ConstantU32(state, info.componentBitOffset[component]), ConstantU32(state, info.componentBits[component]));
+        const auto extract = info.type == SpirvFormatComponentType::Sint || info.type == SpirvFormatComponentType::Snorm ? spv::OpBitFieldSExtract : spv::OpBitFieldUExtract;
+        state.module.AddFunction(extract, TypeU32(state), components[component], packed, ConstantU32(state, info.componentBitOffset[component]), ConstantU32(state, info.componentBits[component]));
         if (unorm) {
             components[component] = NormalizeFormatComponent(state, info, component, components[component]);
         }
@@ -759,9 +1116,7 @@ std::uint32_t UnpackImageTexel(SpirvValueEmitContext& ctx, const ImageEmitAccess
     }
     std::uint32_t selected[4] = {};
     for (std::uint32_t component = 0; component < 4u; component++) {
-        const auto selector = RuntimeImageSwizzle(state, access.mem.resource, component);
-        const auto value = RuntimeSwizzledComponent(state, selector, components);
-        selected[component] = Select(state, TypeU32(state), Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, 1u)), ConstantU32(state, FormattedConstantBits(info, SpirvFormattedSourceKind::One)), value);
+        selected[component] = RuntimeSwizzledComponent(state, SwizzleSelectorOf(state, access.mem.resource, component), components, ConstantU32(state, FormattedConstantBits(info, SpirvFormattedSourceKind::One)));
     }
     const auto result = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result, selected[0], selected[1], selected[2], selected[3]);
@@ -775,7 +1130,7 @@ std::uint32_t LoadedTexelResult(SpirvValueEmitContext& ctx, const ImageEmitAcces
         return ResultVector(ctx, access, unpacked, numericClass, false, false);
     }
     const auto info = ImageConversionFormat(access.image);
-    if (info.format == IrBufferFormat::Invalid || (info.type != SpirvFormatComponentType::Unorm && info.type != SpirvFormatComponentType::Float)) {
+    if (info.format == IrBufferFormat::Invalid || (info.type != SpirvFormatComponentType::Unorm && info.type != SpirvFormatComponentType::Snorm && info.type != SpirvFormatComponentType::Float)) {
         return ResultVector(ctx, access, unpacked, numericClass, false, false);
     }
     return ResultVector(ctx, access, Unary(state, spv::OpBitcast, TypeF32Vector(state, 4), unpacked), IrTextureNumericClass::Float, false, false);
@@ -845,7 +1200,7 @@ std::uint32_t UnpackImageGather(SpirvValueEmitContext& ctx, const ImageEmitAcces
         return gathered;
     }
     const auto component = ImageGatherComponent(EffectiveDmask(access.mem));
-    const auto selector = RuntimeImageSwizzle(state, access.mem.resource, component);
+    const auto selector = SwizzleSelectorOf(state, access.mem.resource, component);
     std::uint32_t values[4] = {};
     for (std::uint32_t lane = 0; lane < 4u; lane++) {
         const auto packed = state.module.AllocateId();
@@ -856,7 +1211,7 @@ std::uint32_t UnpackImageGather(SpirvValueEmitContext& ctx, const ImageEmitAcces
             components[index] = state.module.AllocateId();
             state.module.AddFunction(spv::OpBitFieldUExtract, TypeU32(state), components[index], packed, ConstantU32(state, info.componentBitOffset[physical]), ConstantU32(state, info.componentBits[physical]));
         }
-        values[lane] = RuntimeSwizzledComponent(state, selector, components);
+        values[lane] = RuntimeSwizzledComponent(state, selector, components, ConstantU32(state, 1u));
     }
     const auto result = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result, values[0], values[1], values[2], values[3]);
@@ -940,6 +1295,7 @@ std::uint32_t EmitVolumeGatherLz(SpirvValueEmitContext& ctx, const ImageEmitAcce
     };
     const auto shifted = [&](std::uint32_t op, std::uint32_t value, std::uint32_t amount) { return Binary(state, op, u32, value, amount); };
     const auto below = [&](std::uint32_t value, std::uint32_t literal) { return Binary(state, spv::OpULessThan, boolean, value, ConstantU32(state, literal)); };
+    const auto offsets = setup.layout.offset != NoImageComponent ? PackedOffset(ctx, access, setup.layout) : 0u;
     std::uint32_t extents[3] = {};
     std::uint32_t starts[3] = {};
     for (std::uint32_t axis = 0; axis < 3u; axis++) {
@@ -950,12 +1306,12 @@ std::uint32_t EmitVolumeGatherLz(SpirvValueEmitContext& ctx, const ImageEmitAcce
         extents[axis] = Unary(state, spv::OpBitcast, i32, extent);
         const auto raw = state.module.AllocateId();
         state.module.AddFunction(spv::OpCompositeExtract, f32, raw, setup.coord, axis);
-        const auto finite = Select(state, f32, Unary(state, spv::OpIsInf, boolean, raw), Select(state, f32, Binary(state, spv::OpFOrdLessThan, boolean, raw, ConstantF32(state, 0u)), ConstantF32(state, 0xc0800000u), ConstantF32(state, 0x40800000u)), raw);
+        const auto finite = Select(state, f32, Unary(state, spv::OpIsInf, boolean, raw), Select(state, f32, Binary(state, spv::OpFOrdLessThan, boolean, raw, ConstantF32(state, 0u)), ConstantF32(state, 0xc2800000u), ConstantF32(state, 0x42800000u)), raw);
         const auto coord = Select(state, f32, Unary(state, spv::OpIsNan, boolean, raw), ConstantF32(state, 0u), finite);
         const auto wrapped = exact(spv::OpFSub, f32, coord, floorOf(coord));
         const auto mirrored = exact(spv::OpFSub, f32, coord, exact(spv::OpFMul, f32, floorOf(exact(spv::OpFMul, f32, coord, ConstantF32(state, 0x3f000000u))), ConstantF32(state, 0x40000000u)));
         const auto bounded = state.module.AllocateId();
-        state.module.AddFunction(spv::OpExtInst, f32, bounded, GlslStd450(state), GLSLstd450FClamp, coord, ConstantF32(state, 0xc0800000u), ConstantF32(state, 0x40800000u));
+        state.module.AddFunction(spv::OpExtInst, f32, bounded, GlslStd450(state), GLSLstd450FClamp, coord, ConstantF32(state, 0xc2800000u), ConstantF32(state, 0x42800000u));
         const auto reduced = Select(state, f32, equal(modes[axis], 0u), wrapped, Select(state, f32, equal(modes[axis], 1u), mirrored, bounded));
         const auto bits = Unary(state, spv::OpBitcast, u32, reduced);
         const auto negative = Binary(state, spv::OpINotEqual, boolean, shifted(spv::OpShiftRightLogical, bits, ConstantU32(state, 31u)), ConstantU32(state, 0u));
@@ -993,12 +1349,18 @@ std::uint32_t EmitVolumeGatherLz(SpirvValueEmitContext& ctx, const ImageEmitAcce
             snapped = Binary(state, spv::OpISub, i32, snapped, ConstantI32(state, 128));
         }
         starts[axis] = Binary(state, spv::OpShiftRightArithmetic, i32, snapped, ConstantI32(state, 8));
+        if (offsets != 0u) {
+            const auto offset = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, i32, offset, offsets, axis);
+            starts[axis] = Binary(state, spv::OpIAdd, i32, starts[axis], offset);
+        }
     }
     const auto resolve = [&](std::initializer_list<std::uint32_t> indices, std::uint32_t axis, std::uint32_t mode) {
         const auto extent = extents[axis];
         const auto last = Binary(state, spv::OpISub, i32, extent, ConstantI32(state, 1));
         const auto modulo = [&](std::uint32_t value, std::uint32_t period) {
-            const auto lifted = Unary(state, spv::OpBitcast, u32, Binary(state, spv::OpIAdd, i32, value, period));
+            const auto lift = Binary(state, spv::OpIMul, i32, period, ConstantI32(state, 64));
+            const auto lifted = Unary(state, spv::OpBitcast, u32, Binary(state, spv::OpIAdd, i32, value, lift));
             return Unary(state, spv::OpBitcast, i32, Binary(state, spv::OpUMod, u32, lifted, Unary(state, spv::OpBitcast, u32, period)));
         };
         const auto extInst = [&](std::uint32_t op, std::uint32_t a, std::uint32_t b, std::uint32_t c) {
@@ -1020,17 +1382,21 @@ std::uint32_t EmitVolumeGatherLz(SpirvValueEmitContext& ctx, const ImageEmitAcce
         }
         std::uint32_t low = 0u;
         std::uint32_t pinned = 0u;
+        std::uint32_t inPlace = 0u;
         if (footprint) {
             low = extInst(GLSLstd450SMin, sources[0], sources[1], 0u);
             pinned = extInst(GLSLstd450SClamp, low, ConstantI32(state, -1), last);
+            inPlace = Binary(state, spv::OpIEqual, boolean, pinned, low);
         }
         const auto period = Binary(state, spv::OpIMul, i32, extent, ConstantI32(state, 2));
         std::vector<std::pair<std::uint32_t, std::uint32_t>> resolved;
         auto source = sources.begin();
+        std::int32_t position = 0;
         for (const auto index : indices) {
             auto effective = *source++;
             if (footprint) {
-                effective = Select(state, i32, halfBorder, Binary(state, spv::OpIAdd, i32, pinned, Binary(state, spv::OpISub, i32, effective, low)), effective);
+                const auto ascending = Binary(state, spv::OpIAdd, i32, pinned, ConstantI32(state, position++));
+                effective = Select(state, i32, halfBorder, Select(state, i32, inPlace, effective, ascending), effective);
             }
             const auto phase = modulo(index, period);
             const auto mirrored = Select(state, i32, Binary(state, spv::OpSLessThan, boolean, phase, extent), phase, Binary(state, spv::OpISub, i32, Binary(state, spv::OpISub, i32, period, ConstantI32(state, 1)), phase));
@@ -1103,12 +1469,21 @@ std::uint32_t FloatClamp(SpirvEmitterState& state, std::uint32_t value, std::uin
     return clamped;
 }
 
-std::uint32_t GatherLodSupported(SpirvEmitterState& state, std::uint32_t sampler) {
-    const auto samplerState = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::GatherLodBase + sampler, 4u << 24u);
+std::uint32_t GatherBorderColor(SpirvEmitterState& state, std::uint32_t sampler) {
+    return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::GatherBorderBase + sampler, 0u);
+}
+
+std::uint32_t GatherLodSupported(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
+    auto& state = ctx.state;
+    const auto samplerState = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::GatherLodBase + access.mem.sampler, 4u << 24u);
     const auto boolean = TypeBool(state);
+    const auto borderColor = GatherBorderColor(state, access.mem.sampler);
+    const bool converted = ImageConversionFormat(access.image).format != IrBufferFormat::Invalid;
+    const auto borderSupported = converted ? Binary(state, spv::OpIEqual, boolean, borderColor, ConstantU32(state, 0u)) : Binary(state, spv::OpINotEqual, boolean, borderColor, ConstantU32(state, 3u));
     const auto supported = [&](std::uint32_t shift) {
         const auto mode = EmitAndConstant(state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), samplerState, ConstantU32(state, shift)), 7u);
-        return Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpINotEqual, boolean, mode, ConstantU32(state, 4u)), Binary(state, spv::OpINotEqual, boolean, mode, ConstantU32(state, 6u)));
+        const auto withoutBorder = Binary(state, spv::OpINotEqual, boolean, mode, ConstantU32(state, 6u));
+        return Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpINotEqual, boolean, mode, ConstantU32(state, 4u)), Binary(state, spv::OpLogicalOr, boolean, withoutBorder, borderSupported));
     };
     return Binary(state, spv::OpLogicalAnd, boolean, supported(24u), supported(27u));
 }
@@ -1143,15 +1518,16 @@ std::uint32_t EmitTwoDimensionalGatherLod(SpirvValueEmitContext& ctx, const Imag
     state.module.AddFunction(spv::OpExtInst, f32, raised, GlslStd450(state), GLSLstd450NMax, ceiling, imageMinLod);
     const auto lod = FloatClamp(state, raised, ZeroF32(state), lastLevel);
     const auto rounded = state.module.AllocateId();
-    state.module.AddFunction(spv::OpExtInst, f32, rounded, GlslStd450(state), GLSLstd450Ceil, Binary(state, spv::OpFAdd, f32, lod, ConstantF32(state, 0x3f000000u)));
-    const auto nearest = FloatClamp(state, Binary(state, spv::OpFSub, f32, rounded, ConstantF32(state, 0x3f800000u)), ZeroF32(state), lastLevel);
+    state.module.AddFunction(spv::OpExtInst, f32, rounded, GlslStd450(state), GLSLstd450Floor, Binary(state, spv::OpFAdd, f32, lod, ConstantF32(state, 0x3f008000u)));
+    const auto nearest = FloatClamp(state, rounded, ZeroF32(state), lastLevel);
     const auto mipNone = Binary(state, spv::OpINotEqual, boolean, field(30u, 1u), ConstantU32(state, 0u));
     const auto imageMinLevel = state.module.AllocateId();
     state.module.AddFunction(spv::OpExtInst, f32, imageMinLevel, GlslStd450(state), GLSLstd450Floor, imageMinLod);
     const auto baseLevel = FloatClamp(state, imageMinLevel, ZeroF32(state), lastLevel);
     const auto level = Select(state, i32, mipNone, Unary(state, spv::OpConvertFToS, i32, baseLevel), Unary(state, spv::OpConvertFToS, i32, nearest));
     const auto size = state.module.AllocateId();
-    state.module.AddFunction(spv::OpImageQuerySizeLod, TypeI32Vector(state, 2), size, image, ConstantI32(state, 0));
+    const bool arrayed = access.image.dimension == RdnaImageDimension::Dim2DArray;
+    state.module.AddFunction(spv::OpImageQuerySizeLod, TypeI32Vector(state, arrayed ? 3u : 2u), size, image, ConstantI32(state, 0));
     std::uint32_t extent[2] = {};
     std::uint32_t first[2] = {};
     for (std::uint32_t axis = 0; axis < 2u; axis++) {
@@ -1165,25 +1541,80 @@ std::uint32_t EmitTwoDimensionalGatherLod(SpirvValueEmitContext& ctx, const Imag
         extent[axis] = Select(state, i32, Binary(state, spv::OpIEqual, boolean, queried, ConstantI32(state, 0)), Unary(state, spv::OpBitcast, i32, texels), Unary(state, spv::OpBitcast, i32, levelTexels));
         const auto coord = state.module.AllocateId();
         state.module.AddFunction(spv::OpCompositeExtract, f32, coord, setup.coord, axis);
-        const auto scaled = Binary(state, spv::OpFSub, f32, Binary(state, spv::OpFMul, f32, coord, Unary(state, spv::OpConvertSToF, f32, extent[axis])), ConstantF32(state, 0x3f000000u));
-        const auto floored = state.module.AllocateId();
-        state.module.AddFunction(spv::OpExtInst, f32, floored, GlslStd450(state), GLSLstd450Floor, scaled);
+        const auto exact = [&](std::uint32_t op, std::uint32_t lhs, std::uint32_t rhs) {
+            const auto id = Binary(state, op, f32, lhs, rhs);
+            state.module.AddAnnotation(spv::OpDecorate, id, spv::DecorationNoContraction);
+            return id;
+        };
+        const auto floorOf = [&](std::uint32_t value) {
+            const auto id = state.module.AllocateId();
+            state.module.AddFunction(spv::OpExtInst, f32, id, GlslStd450(state), GLSLstd450Floor, value);
+            return id;
+        };
+        const auto scaled = exact(spv::OpFMul, exact(spv::OpFMul, coord, Unary(state, spv::OpConvertSToF, f32, extent[axis])), ConstantF32(state, 0x43800000u));
+        const auto whole = floorOf(scaled);
+        const auto carry = Select(state, f32, Binary(state, spv::OpFOrdGreaterThanEqual, boolean, exact(spv::OpFSub, scaled, whole), ConstantF32(state, 0x3f000000u)), ConstantF32(state, 0x3f800000u), ZeroF32(state));
+        const auto snapped = exact(spv::OpFAdd, whole, carry);
+        const auto floored = floorOf(exact(spv::OpFMul, exact(spv::OpFSub, snapped, ConstantF32(state, 0x43000000u)), ConstantF32(state, 0x3b800000u)));
         first[axis] = Unary(state, spv::OpConvertFToS, i32, FloatClamp(state, floored, ConstantF32(state, 0xcb800000u), ConstantF32(state, 0x4b800000u)));
+    }
+    std::uint32_t layer = 0;
+    if (arrayed) {
+        const auto layers = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, i32, layers, size, 2u);
+        const auto slice = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, f32, slice, setup.coord, 2u);
+        const auto rounded = state.module.AllocateId();
+        state.module.AddFunction(spv::OpExtInst, f32, rounded, GlslStd450(state), GLSLstd450RoundEven, slice);
+        layer = state.module.AllocateId();
+        state.module.AddFunction(spv::OpExtInst, i32, layer, GlslStd450(state), GLSLstd450SClamp, Unary(state, spv::OpConvertFToS, i32, rounded), ConstantI32(state, 0), Binary(state, spv::OpISub, i32, layers, ConstantI32(state, 1)));
+    }
+    if (setup.layout.offset != NoImageComponent) {
+        const auto offset = PackedOffset(ctx, access, setup.layout);
+        for (std::uint32_t axis = 0; axis < 2u; axis++) {
+            const auto texels = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, i32, texels, offset, axis);
+            first[axis] = Binary(state, spv::OpIAdd, i32, first[axis], texels);
+        }
     }
     const auto vectorType = ImageVectorType(state, setup.numericClass, 4);
     const auto scalarType = ImageScalarType(state, setup.numericClass);
     const auto component = ImageConversionFormat(access.image).format == IrBufferFormat::Invalid ? ImageGatherComponent(EffectiveDmask(access.mem)) : 0u;
+    const bool integer = setup.numericClass == IrTextureNumericClass::Uint || setup.numericClass == IrTextureNumericClass::Sint;
+    const auto constant = [&](std::uint32_t value) { return setup.numericClass == IrTextureNumericClass::Sint ? ConstantI32(state, static_cast<std::int32_t>(value)) : integer ? ConstantU32(state, value) : ConstantF32(state, std::bit_cast<std::uint32_t>(static_cast<float>(value))); };
+    const auto borderColor = GatherBorderColor(state, access.mem.sampler);
+    auto borderSet = Binary(state, spv::OpIEqual, boolean, borderColor, ConstantU32(state, 2u));
+    if (ImageConversionFormat(access.image).format == IrBufferFormat::Invalid) {
+        const auto selector = RuntimeImageSwizzle(state, access.mem.resource, component);
+        const auto selects = [&](std::uint32_t op, std::uint32_t value) { return Binary(state, op, boolean, selector, ConstantU32(state, value)); };
+        const auto opaque = Binary(state, spv::OpINotEqual, boolean, borderColor, ConstantU32(state, 0u));
+        const auto white = Binary(state, spv::OpLogicalAnd, boolean, selects(spv::OpUGreaterThanEqual, 4u), borderSet);
+        const auto alpha = Binary(state, spv::OpLogicalAnd, boolean, selects(spv::OpIEqual, 7u), opaque);
+        borderSet = Binary(state, spv::OpLogicalOr, boolean, selects(spv::OpIEqual, 1u), Binary(state, spv::OpLogicalOr, boolean, white, alpha));
+    }
+    const auto border = Select(state, scalarType, borderSet, constant(1u), constant(0u));
+    const auto outside = [&](std::uint32_t mode, std::uint32_t texel, std::uint32_t texels) {
+        const auto beyond = Binary(state, spv::OpLogicalOr, boolean, Binary(state, spv::OpSLessThan, boolean, texel, ConstantI32(state, 0)), Binary(state, spv::OpSGreaterThanEqual, boolean, texel, texels));
+        return Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpIEqual, boolean, mode, ConstantU32(state, 6u)), beyond);
+    };
     const std::int32_t corners[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
     std::uint32_t values[4] = {};
     for (std::uint32_t index = 0; index < 4u; index++) {
-        const auto x = GatherAddress(state, field(24u, 7u), Binary(state, spv::OpIAdd, i32, first[0], ConstantI32(state, corners[index][0])), extent[0]);
-        const auto y = GatherAddress(state, field(27u, 7u), Binary(state, spv::OpIAdd, i32, first[1], ConstantI32(state, corners[index][1])), extent[1]);
+        const auto column = Binary(state, spv::OpIAdd, i32, first[0], ConstantI32(state, corners[index][0]));
+        const auto row = Binary(state, spv::OpIAdd, i32, first[1], ConstantI32(state, corners[index][1]));
+        const auto x = GatherAddress(state, field(24u, 7u), column, extent[0]);
+        const auto y = GatherAddress(state, field(27u, 7u), row, extent[1]);
         const auto texelCoord = state.module.AllocateId();
-        state.module.AddFunction(spv::OpCompositeConstruct, TypeI32Vector(state, 2), texelCoord, x, y);
+        if (arrayed) {
+            state.module.AddFunction(spv::OpCompositeConstruct, TypeI32Vector(state, 3), texelCoord, x, y, layer);
+        } else {
+            state.module.AddFunction(spv::OpCompositeConstruct, TypeI32Vector(state, 2), texelCoord, x, y);
+        }
         const auto texel = state.module.AllocateId();
         state.module.AddFunction(spv::OpImageFetch, vectorType, texel, image, texelCoord, spv::ImageOperandsLodMask, level);
-        values[index] = state.module.AllocateId();
-        state.module.AddFunction(spv::OpCompositeExtract, scalarType, values[index], texel, component);
+        const auto fetched = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, scalarType, fetched, texel, component);
+        values[index] = Select(state, scalarType, Binary(state, spv::OpLogicalOr, boolean, outside(field(24u, 7u), column, extent[0]), outside(field(27u, 7u), row, extent[1])), border, fetched);
     }
     const auto result = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeConstruct, vectorType, result, values[0], values[1], values[2], values[3]);
@@ -1199,7 +1630,10 @@ std::uint32_t PackImageTexel(SpirvValueEmitContext& ctx, const ImageEmitAccess& 
     if (info.format == IrBufferFormat::Format6E4Float) {
         ctx.Fail(access.inst, "stores a 10_10_10_2 float image, which is not implemented");
     }
-    const bool unorm = info.type == SpirvFormatComponentType::Unorm || info.type == SpirvFormatComponentType::Float;
+    const bool unorm = info.type == SpirvFormatComponentType::Unorm || info.type == SpirvFormatComponentType::Snorm || info.type == SpirvFormatComponentType::Float;
+    const bool unormTiesUp = info.format == IrBufferFormat::Format5_6_5UNorm ||
+                             info.format == IrBufferFormat::Format5_5_5_1UNorm ||
+                             info.format == IrBufferFormat::Format4_4_4_4UNorm;
     if (unorm) {
         RequireConvertedUnormAccess(ctx, access, info);
     }
@@ -1210,7 +1644,9 @@ std::uint32_t PackImageTexel(SpirvValueEmitContext& ctx, const ImageEmitAccess& 
         auto clamped = value;
         if (unorm) {
             if (access.mem.dataBits == 16u) clamped = Unary(state, spv::OpBitcast, TypeU32(state), EmitF16BitsToF32(state, value));
-            clamped = EmitFormatStoreComponent(state, info, component, clamped);
+            clamped = EmitFormatStoreComponent(state, info, component, clamped, unormTiesUp);
+        } else if (info.type == SpirvFormatComponentType::Sint) {
+            clamped = access.mem.dataBits == 16u ? EmitD16StoreComponent(state, info, component, value) : EmitFormatStoreComponent(state, info, component, value);
         } else {
             const auto maximum = ConstantU32(state, info.componentBits[component] == 32u ? UINT32_MAX : (1u << info.componentBits[component]) - 1u);
             const auto within = Binary(state, spv::OpULessThan, TypeBool(state), value, maximum);
@@ -1231,6 +1667,7 @@ SpirvBufferFormatInfo SintStorageFormat(const ImageResource& image) {
         return {};
     }
     const auto info = GetImageFormatInfo(format);
+    if (info.packedBitfield) return {};
     if (image.numericClass != IrTextureNumericClass::Uint || info.type != SpirvFormatComponentType::Sint || info.packedBitfield || info.componentCount == 0u || info.byteSize == 12u) {
         throw std::runtime_error("storage image conversion format is not a SINT format written through a UINT view");
     }
@@ -1240,7 +1677,8 @@ SpirvBufferFormatInfo SintStorageFormat(const ImageResource& image) {
 std::uint32_t StoreTexel(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t data, bool integer) {
     auto& state = ctx.state;
     const auto& mem = access.mem;
-    const auto sint = SintStorageFormat(access.image);
+    const bool narrowUint = NarrowImageAtomicBits(access.image) != 0u && !NarrowImageAtomicSigned(access.image);
+    const auto sint = narrowUint ? GetImageFormatInfo(access.image.conversionFormat) : SintStorageFormat(access.image);
     const auto storageFormat = GetImageFormatInfo(access.image.conversionFormat);
     const auto float16 = access.image.resourceClass == ImageResourceClass::Storage && access.image.numericClass == IrTextureNumericClass::Uint &&
         (access.image.conversionFormat == IrBufferFormat::Format16Float || access.image.conversionFormat == IrBufferFormat::Format16_16Float || access.image.conversionFormat == IrBufferFormat::Format16_16_16_16Float);
@@ -1430,17 +1868,18 @@ void EmitByReadOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
         texelMemory.componentCount = components;
         const ImageEmitAccess texelAccess{access.inst, texelMemory, access.image, access.address};
         std::uint32_t words[4] = {ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0)};
-        for (std::uint32_t element = 0; element < elements; ++element) {
+        std::uint32_t texelBits = 0;
+        if (packed) {
+            const auto info = PackedTexelFormat(ctx, access);
+            for (std::uint32_t component = 0; component < info.componentCount; ++component) texelBits += info.componentBits[component];
+        }
+        for (std::uint32_t element = 0; texelBits * elements <= 32u && element < elements; ++element) {
             const auto column = Binary(state, spv::OpIAdd, TypeU32(state), first, ConstantU32(state, element));
             const auto coord = state.module.AllocateId();
             state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 2), coord, column, row);
             const auto color = state.module.AllocateId();
             state.module.AddFunction(spv::OpImageFetch, ImageVectorType(state, access.image.numericClass, 4), color, image, coord, spv::ImageOperandsLodMask, queryLod);
             if (packed) {
-                const auto info = PackedTexelFormat(ctx, access);
-                std::uint32_t texelBits = 0;
-                for (std::uint32_t component = 0; component < info.componentCount; ++component) texelBits += info.componentBits[component];
-                if (texelBits * elements > 32u) ctx.Fail(access.inst, "is a MIMG PCK2/PCK4 load whose elements do not fit one dword");
                 const auto raw = state.module.AllocateId();
                 state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), raw, PackedImageTexel(ctx, access, color), 0u);
                 const auto bits = Binary(state, spv::OpBitwiseAnd, TypeU32(state), raw, ConstantU32(state, texelBits == 32u ? 0xffffffffu : (1u << texelBits) - 1u));
@@ -1466,16 +1905,32 @@ struct StorageReadAlias {
     std::vector<std::uint32_t> modes;
 };
 
+std::uint32_t StorageReadSwizzled(SpirvEmitterState& state, std::uint32_t resource, std::uint32_t texel, IrTextureNumericClass numericClass) {
+    const auto u32 = TypeU32(state);
+    const auto words = numericClass == IrTextureNumericClass::Uint ? texel : Unary(state, spv::OpBitcast, TypeU32Vector(state, 4), texel);
+    std::array<std::uint32_t, 4> channels{};
+    for (std::uint32_t channel = 0u; channel < 4u; ++channel) {
+        channels[channel] = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, u32, channels[channel], words, channel);
+    }
+    const auto one = ConstantU32(state, numericClass == IrTextureNumericClass::Float ? 0x3f800000u : 1u);
+    std::array<std::uint32_t, 4> selected{};
+    for (std::uint32_t component = 0u; component < 4u; ++component) selected[component] = RuntimeSwizzledComponent(state, SwizzleSelectorOf(state, resource, component), channels, one);
+    const auto swizzled = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), swizzled, selected[0], selected[1], selected[2], selected[3]);
+    return numericClass == IrTextureNumericClass::Uint ? swizzled : Unary(state, spv::OpBitcast, ImageVectorType(state, numericClass, 4), swizzled);
+}
+
 StorageReadAlias StorageReadAliasFor(SpirvEmitterState& state, const ImageEmitAccess& access) {
     if (state.registrationModules || access.mem.imagePacked || access.mem.imageHasMip || access.mem.imageDimension != access.image.dimension || access.image.table != NoTable) return {};
-    if (std::ranges::find(state.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityStorageImageReadWithoutFormat)) == state.supportedCapabilities.end()) return {};
+    const bool formatless = std::ranges::find(state.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityStorageImageReadWithoutFormat)) != state.supportedCapabilities.end();
     const auto& info = state.program.Info();
     StorageReadAlias alias;
     alias.image = ResourceMaterializer::StorageReadImage(info, access.mem.resource);
     if (alias.image == NoTable || alias.image >= info.runtimeImageModes.size()) return {};
     const auto& modes = info.runtimeImageModes[alias.image];
     for (std::uint32_t index = 0u; index < modes.size(); ++index) {
-        if (ResourceMaterializer::StorageReadCandidate(modes[index], access.image)) alias.modes.push_back(index);
+        if ((formatless || modes[index].atomic) && ResourceMaterializer::StorageReadCandidate(modes[index], access.image)) alias.modes.push_back(index);
     }
     return alias;
 }
@@ -1485,12 +1940,42 @@ std::uint32_t StorageReadTexel(SpirvEmitterState& state, std::uint32_t image, co
     state.runtimeImage = &mode;
     const auto pointer = StorageImageDescriptorPointer(state, image);
     state.runtimeImage = sampled;
-    state.module.EmitCapability(spv::CapabilityStorageImageReadWithoutFormat);
     const auto descriptor = state.module.AllocateId();
     state.module.AddFunction(spv::OpLoad, ImageType(state, mode), descriptor, pointer);
+    if (mode.atomic64) {
+        if (state.requirements.imageAtomicLocks) {
+            const auto pair = state.module.AllocateId();
+            state.module.AddFunction(spv::OpImageRead, TypeU32Vector(state, 4), pair, descriptor, coord);
+            return pair;
+        }
+        const auto scalar = TypeScalarU64(state);
+        const auto wide = state.module.AllocateId();
+        state.module.AddFunction(spv::OpImageRead, state.module.Type(spv::OpTypeVector, scalar, 4u), wide, descriptor, coord);
+        const auto texel = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, scalar, texel, wide, 0u);
+        const auto pair = Unary(state, spv::OpBitcast, TypeU64(state), texel);
+        const auto low = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), low, pair, 0u);
+        const auto high = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), high, pair, 1u);
+        const auto loaded = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), loaded, low, high, ConstantU32(state, 0u), ConstantU32(state, 1u));
+        return loaded;
+    }
+    if (!mode.atomic) state.module.EmitCapability(spv::CapabilityStorageImageReadWithoutFormat);
     const auto raw = state.module.AllocateId();
     state.module.AddFunction(spv::OpImageRead, ImageVectorType(state, mode.numericClass, 4), raw, descriptor, coord);
-    if (mode.conversionFormat == IrBufferFormat::Invalid || GetImageFormatInfo(mode.conversionFormat).packedBitfield) return raw;
+    if (mode.atomic) {
+        if (numericClass == IrTextureNumericClass::Uint) return raw;
+        if (numericClass == IrTextureNumericClass::Sint) return Unary(state, spv::OpBitcast, ImageVectorType(state, numericClass, 4), raw);
+        const auto word = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), word, raw, 0u);
+        const auto zero = ConstantF32Value(state, 0.0f);
+        const auto texel = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, ImageVectorType(state, numericClass, 4), texel, Unary(state, spv::OpBitcast, TypeF32(state), word), zero, zero, ConstantF32Value(state, 1.0f));
+        return texel;
+    }
+    if (mode.conversionFormat == IrBufferFormat::Invalid || (numericClass == IrTextureNumericClass::Uint && GetImageFormatInfo(mode.conversionFormat).packedBitfield)) return raw;
     const auto format = GetFormatInfo(mode.conversionFormat);
     const bool sint = numericClass == IrTextureNumericClass::Sint;
     const auto scalar = sint ? TypeI32(state) : TypeF32(state);
@@ -1500,8 +1985,14 @@ std::uint32_t StorageReadTexel(SpirvEmitterState& state, std::uint32_t image, co
             components[component] = sint ? ConstantI32(state, component == 3u ? 1 : 0) : ConstantF32Value(state, component == 3u ? 1.0f : 0.0f);
             continue;
         }
-        const auto word = state.module.AllocateId();
-        state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), word, raw, component);
+        auto word = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), word, raw, format.packedBitfield ? 0u : component);
+        if (format.packedBitfield) {
+            const auto bits = format.componentBits[component];
+            const auto field = state.module.AllocateId();
+            state.module.AddFunction(spv::OpBitFieldUExtract, TypeU32(state), field, word, ConstantU32(state, format.componentBitOffset[component]), ConstantU32(state, bits));
+            word = Binary(state, spv::OpShiftLeftLogical, TypeU32(state), field, ConstantU32(state, 15u - bits));
+        }
         if (sint) {
             const auto shift = ConstantU32(state, 32u - format.componentBits[component]);
             const auto value = Unary(state, spv::OpBitcast, scalar, word);
@@ -1524,6 +2015,15 @@ std::uint32_t StorageReadTexel(SpirvEmitterState& state, std::uint32_t image, co
     return texel;
 }
 
+std::uint32_t CubeFaceInRange(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t condition) {
+    if (access.image.dimension != RdnaImageDimension::Dim2DArray || access.mem.imageDimension != RdnaImageDimension::Dim2DArray || access.image.table != NoTable) return condition;
+    auto& state = ctx.state;
+    const auto limit = CubeFaceLimit(state, access.mem.resource);
+    const auto layer = AddressU32(ctx, access, 2u);
+    const auto inside = Binary(state, spv::OpLogicalOr, TypeBool(state), Binary(state, spv::OpIEqual, TypeBool(state), limit, ConstantU32(state, 0u)), Binary(state, spv::OpULessThan, TypeBool(state), layer, limit));
+    return Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, inside);
+}
+
 void EmitReadOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     if (access.mem.imageByElements != 0u) {
         EmitByReadOp(ctx, access);
@@ -1536,6 +2036,9 @@ void EmitReadOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     if (access.mem.imageDimension == RdnaImageDimension::Dim3D && (access.image.dimension == RdnaImageDimension::Dim2D || access.image.dimension == RdnaImageDimension::Dim1D)) {
         condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, Binary(state, spv::OpIEqual, TypeBool(state), AddressU32(ctx, access, 2u), ConstantU32(state, 0u)));
     }
+    if (VolumeLineAddress(access)) {
+        condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, LineTexelInRange(ctx, access));
+    }
     const bool layeredAddress = access.mem.imageDimension == RdnaImageDimension::Dim1DArray || access.mem.imageDimension == RdnaImageDimension::Dim2DArray;
     if (layeredAddress && !GcnGuestShaders() && !access.image.layerRows && (access.image.dimension == RdnaImageDimension::Dim2D || access.image.dimension == RdnaImageDimension::Dim1D)) {
         const auto layer = AddressU32(ctx, access, AddressDimension(access).coordinateComponents - 1u);
@@ -1544,6 +2047,7 @@ void EmitReadOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     if (VolumeSliceAddress(access)) {
         condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, VolumeSliceInRange(ctx, access, LoadSampledImageDescriptor(state, access.mem.resource), LodU32(ctx, access)));
     }
+    condition = CubeFaceInRange(ctx, access, condition);
     ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, TypeU32Vector(state, 4), ConstantU32CompositeZero(state, 4), [&]() {
         const auto descriptor = LoadSampledImageDescriptor(state, access.mem.resource);
         const auto color = state.module.AllocateId();
@@ -1568,7 +2072,10 @@ void EmitReadOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
         auto texel = color;
         for (const auto mode : alias.modes) {
             const auto chosen = Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, mode + 1u));
-            texel = EmitValueOrDefaultIfCondition(state, chosen, vector, texel, [&]() { return StorageReadTexel(state, alias.image, modes[mode], coord, numericClass); });
+            texel = EmitValueOrDefaultIfCondition(state, chosen, vector, texel, [&]() {
+                const auto stored = StorageReadTexel(state, alias.image, modes[mode], coord, numericClass);
+                return modes[mode].atomic64 || access.image.conversionFormat != IrBufferFormat::Invalid ? stored : StorageReadSwizzled(state, access.mem.resource, stored, numericClass);
+            });
         }
         return LoadedTexelResult(ctx, access, texel, numericClass);
     }));
@@ -1697,14 +2204,28 @@ void EmitPackedByStoreOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& acce
         auto inside = Binary(state, spv::OpLogicalAnd, TypeBool(state), Binary(state, spv::OpULessThan, TypeBool(state), x, width), Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), Binary(state, spv::OpISub, TypeU32(state), width, x), ConstantU32(state, elements)));
         inside = Binary(state, spv::OpLogicalAnd, TypeBool(state), inside, Binary(state, spv::OpULessThan, TypeBool(state), y, height));
         const auto lane = Binary(state, spv::OpBitwiseAnd, TypeU32(state), x, ConstantU32(state, groupTexels - 1u));
+        const auto zOrder = texelBits == 8u ? Binary(state, spv::OpIEqual, TypeBool(state), RuntimeImageSwizzleMode(state, access.mem.resource), ConstantU32(state, 24u)) : 0u;
+        const auto zByte = texelBits == 8u ? Binary(state, spv::OpBitwiseOr, TypeU32(state), Binary(state, spv::OpBitwiseAnd, TypeU32(state), x, ConstantU32(state, 1u)), Binary(state, spv::OpShiftLeftLogical, TypeU32(state), Binary(state, spv::OpBitwiseAnd, TypeU32(state), y, ConstantU32(state, 1u)), ConstantU32(state, 1u))) : 0u;
         const auto word = state.module.AllocateId();
         state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), word, ctx.Arg(access.inst, 2), 0u);
         const auto mipLod = access.image.mipMode == ImageMipMode::DynamicStorage ? lod : 0u;
         for (std::uint32_t element = 0; element < elements; ++element) {
-            const auto enabled = Binary(state, spv::OpLogicalAnd, TypeBool(state), inside, Binary(state, spv::OpULessThan, TypeBool(state), Binary(state, spv::OpIAdd, TypeU32(state), lane, ConstantU32(state, element)), ConstantU32(state, groupTexels)));
+            auto enabled = Binary(state, spv::OpULessThan, TypeBool(state), Binary(state, spv::OpIAdd, TypeU32(state), lane, ConstantU32(state, element)), ConstantU32(state, groupTexels));
+            auto coordX = Binary(state, spv::OpIAdd, TypeU32(state), x, ConstantU32(state, element));
+            auto coordY = y;
+            if (texelBits == 8u) {
+                const auto byte = Binary(state, spv::OpIAdd, TypeU32(state), zByte, ConstantU32(state, element));
+                const auto zX = Binary(state, spv::OpBitwiseOr, TypeU32(state), Binary(state, spv::OpBitwiseAnd, TypeU32(state), x, ConstantU32(state, ~1u)), Binary(state, spv::OpBitwiseAnd, TypeU32(state), byte, ConstantU32(state, 1u)));
+                const auto zY = Binary(state, spv::OpBitwiseOr, TypeU32(state), Binary(state, spv::OpBitwiseAnd, TypeU32(state), y, ConstantU32(state, ~1u)), Binary(state, spv::OpShiftRightLogical, TypeU32(state), byte, ConstantU32(state, 1u)));
+                const auto zEnabled = Binary(state, spv::OpLogicalAnd, TypeBool(state), Binary(state, spv::OpULessThan, TypeBool(state), byte, ConstantU32(state, 4u)), Binary(state, spv::OpULessThan, TypeBool(state), zY, height));
+                enabled = Select(state, TypeBool(state), zOrder, zEnabled, enabled);
+                coordX = Select(state, TypeU32(state), zOrder, zX, coordX);
+                coordY = Select(state, TypeU32(state), zOrder, zY, coordY);
+            }
+            enabled = Binary(state, spv::OpLogicalAnd, TypeBool(state), inside, enabled);
             EmitIfCondition(state, enabled, [&]() {
                 const auto coord = state.module.AllocateId();
-                state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 2), coord, Binary(state, spv::OpIAdd, TypeU32(state), x, ConstantU32(state, element)), y);
+                state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 2), coord, coordX, coordY);
                 const auto shifted = element == 0u ? word : Binary(state, spv::OpShiftRightLogical, TypeU32(state), word, ConstantU32(state, element * texelBits));
                 const auto bits = Binary(state, spv::OpBitwiseAnd, TypeU32(state), shifted, ConstantU32(state, (1u << texelBits) - 1u));
                 const auto source = state.module.AllocateId();
@@ -1715,9 +2236,83 @@ void EmitPackedByStoreOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& acce
     });
 }
 
+void EmitByStoreOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
+    auto& state = ctx.state;
+    const auto elements = access.mem.imageByElements;
+    const auto components = elements != 0u ? access.mem.dataDwords / elements : 0u;
+    if (access.image.dimension != RdnaImageDimension::Dim2D || components == 0u || components * elements != access.mem.dataDwords || access.mem.dataDwords > 4u || access.mem.dataBits != 32u) {
+        ctx.Fail(access.inst, "is a MIMG BY2/BY4 store outside the measured 2D, 32-bit data subset");
+    }
+    state.module.EmitCapability(spv::CapabilityImageQuery);
+    const auto condition = ctx.Arg(access.inst, 3);
+    EmitIfCondition(state, condition, [&]() {
+        const auto image = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, ImageType(state, access.image), image, StorageImageDescriptorPointer(state, access.mem.resource));
+        const auto x = AddressU32(ctx, access, 0);
+        const auto y = AddressU32(ctx, access, 1);
+        const auto lod = LodU32(ctx, access);
+        const auto shiftLod = Select(state, TypeU32(state), Binary(state, spv::OpUGreaterThan, TypeBool(state), lod, ConstantU32(state, 31u)), ConstantU32(state, 31u), lod);
+        const auto size = state.module.AllocateId();
+        state.module.AddFunction(spv::OpImageQuerySize, ImageViewSizeType(state, access.image.dimension), size, image);
+        const auto levelExtent = [&](std::uint32_t axis) {
+            const auto base = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), base, size, axis);
+            const auto shifted = Binary(state, spv::OpShiftRightLogical, TypeU32(state), base, shiftLod);
+            return Select(state, TypeU32(state), Binary(state, spv::OpUGreaterThan, TypeBool(state), shifted, ConstantU32(state, 1)), shifted, ConstantU32(state, 1));
+        };
+        const auto width = levelExtent(0u);
+        const auto height = levelExtent(1u);
+        auto inside = Binary(state, spv::OpLogicalAnd, TypeBool(state), Binary(state, spv::OpULessThan, TypeBool(state), x, width), Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), Binary(state, spv::OpISub, TypeU32(state), width, x), ConstantU32(state, elements)));
+        inside = Binary(state, spv::OpLogicalAnd, TypeBool(state), inside, Binary(state, spv::OpULessThan, TypeBool(state), y, height));
+        if (access.image.mipMode == ImageMipMode::DynamicStorage) {
+            const auto count = state.registrationModules ? RuntimeMipCount(state, access.mem.resource) : state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::MipCountBase + access.mem.resource, access.image.mipCount);
+            inside = Binary(state, spv::OpLogicalAnd, TypeBool(state), inside, Binary(state, spv::OpULessThan, TypeBool(state), lod, count));
+        }
+        const auto u32 = TypeU32(state);
+        const auto boolean = TypeBool(state);
+        const auto texelBytes = access.image.byTexelBytes;
+        if (texelBytes == 0u || texelBytes * elements > 4u) ctx.Fail(access.inst, "is a MIMG BY2/BY4 store outside the measured byte-sized formats");
+        const auto groupTexels = ConstantU32(state, 4u / texelBytes);
+        const auto lane = Binary(state, spv::OpBitwiseAnd, u32, x, ConstantU32(state, 4u / texelBytes - 1u));
+        const auto data = ctx.Arg(access.inst, 2);
+        MemoryInfo texelMemory = access.mem;
+        texelMemory.dmask = (1u << components) - 1u;
+        texelMemory.dataDwords = components;
+        texelMemory.componentCount = components;
+        const ImageEmitAccess texelAccess{access.inst, texelMemory, access.image, access.address};
+        const bool uintImage = access.image.numericClass == IrTextureNumericClass::Uint;
+        const auto mipLod = access.image.mipMode == ImageMipMode::DynamicStorage ? lod : 0u;
+        for (std::uint32_t element = 0; element < elements; ++element) {
+            const auto enabled = Binary(state, spv::OpLogicalAnd, boolean, inside, Binary(state, spv::OpULessThan, boolean, Binary(state, spv::OpIAdd, u32, lane, ConstantU32(state, element)), groupTexels));
+            EmitIfCondition(state, enabled, [&]() {
+                const auto column = Binary(state, spv::OpIAdd, u32, x, ConstantU32(state, element));
+                const auto coord = state.module.AllocateId();
+                state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 2), coord, column, y);
+                std::uint32_t lanes[4] = {ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0)};
+                for (std::uint32_t component = 0; component < components; ++component) {
+                    const auto value = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), value, data, element * components + component);
+                    lanes[component] = value;
+                }
+                const auto source = state.module.AllocateId();
+                state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), source, lanes[0], lanes[1], lanes[2], lanes[3]);
+                auto texel = StoreTexel(ctx, texelAccess, source, uintImage);
+                if (!uintImage && !access.mem.imagePacked && !access.image.atomic && access.image.table == NoTable && access.image.conversionFormat == IrBufferFormat::Invalid) texel = QuantizeStoreTexel(state, access.mem.resource, texel);
+                EmitStorageImageWrite(state, access.mem.resource, mipLod, coord, texel, ImageSampleIndex(ctx, access));
+            });
+        }
+    });
+}
+
+void EmitAtomic64ImageStore(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t coord, std::uint32_t texel);
+
 void EmitWriteOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     if (access.mem.imagePacked && access.mem.imageByElements != 0u) {
         EmitPackedByStoreOp(ctx, access);
+        return;
+    }
+    if (access.mem.imageByElements != 0u) {
+        EmitByStoreOp(ctx, access);
         return;
     }
     auto& state = ctx.state;
@@ -1737,11 +2332,16 @@ void EmitWriteOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
         state.module.AddFunction(spv::OpLoad, ImageType(state, access.image), image, StorageImageDescriptorPointer(state, access.mem.resource));
         condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, VolumeSliceInRange(ctx, access, image, std::nullopt));
     }
+    condition = CubeFaceInRange(ctx, access, condition);
     EmitIfCondition(state, condition, [&]() {
         const auto mipLod = access.image.mipMode == ImageMipMode::DynamicStorage ? LodU32(ctx, access) : 0u;
         const auto coord = CoordU32(ctx, access);
         auto texel = access.mem.imagePacked ? PackedStoreTexel(ctx, access, ctx.Arg(access.inst, 2)) : StoreTexel(ctx, access, ctx.Arg(access.inst, 2), uintImage);
         if (!uintImage && !access.mem.imagePacked && !access.image.atomic && access.image.table == NoTable && access.image.conversionFormat == IrBufferFormat::Invalid) texel = QuantizeStoreTexel(state, access.mem.resource, texel);
+        if (access.image.atomic64) {
+            EmitAtomic64ImageStore(ctx, access, coord, texel);
+            return;
+        }
         EmitStorageImageWrite(state, access.mem.resource, mipLod, coord, texel, ImageSampleIndex(ctx, access));
     });
 }
@@ -1825,6 +2425,104 @@ std::uint32_t LockedImageAtomic64(SpirvValueEmitContext& ctx, const ImageEmitAcc
     });
 }
 
+void EmitAtomic64ImageStore(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t coord, std::uint32_t texel) {
+    auto& state = ctx.state;
+    if (access.image.numericClass != IrTextureNumericClass::Uint || access.mem.imagePacked || access.mem.dmask != 3u || access.mem.dataBits != 32u) ctx.Fail(access.inst, "is a store other than two whole dwords to an image used by 64-bit atomics, which is not implemented");
+    if (RdnaImageDimensionInfoFor(access.image.dimension).multisampled != 0u || access.image.mipMode == ImageMipMode::DynamicStorage) ctx.Fail(access.inst, "is a store to a multisampled or mipped image used by 64-bit atomics, which is not implemented");
+    if (state.requirements.imageAtomicLocks) {
+        const auto lock = EmitAtomicLockPointer(state, ImageTexelLockIndex(state, coord, RdnaImageDimensionInfoFor(access.image.dimension).coordinateComponents));
+        LockedDeviceUpdate(state, lock, TypeU32(state), ConstantU32(state, 0u), [&]() {
+            EmitStorageImageWrite(state, access.mem.resource, 0u, coord, texel, 0u);
+            return ConstantU32(state, 0u);
+        });
+        return;
+    }
+    const auto scalar = TypeScalarU64(state);
+    const auto pair = state.module.AllocateId();
+    state.module.AddFunction(spv::OpVectorShuffle, TypeU64(state), pair, texel, texel, 0u, 1u);
+    const auto wide = Unary(state, spv::OpBitcast, scalar, pair);
+    const auto zero = state.module.Constant(spv::OpConstant, scalar, 0u, 0u);
+    const auto stored = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, state.module.Type(spv::OpTypeVector, scalar, 4u), stored, wide, zero, zero, zero);
+    const auto image = state.module.AllocateId();
+    state.module.AddFunction(spv::OpLoad, ImageType(state, access.image), image, StorageImageDescriptorPointer(state, access.mem.resource));
+    if (access.image.table != NoTable) DecorateTableNonUniform(state, image);
+    state.module.AddFunction(spv::OpImageWrite, image, coord, stored);
+}
+
+std::uint32_t NarrowImageAtomicNext(SpirvEmitterState& state, IrOpcode opcode, std::uint32_t current, std::uint32_t data, std::uint32_t comparator, std::uint32_t bits) {
+    const auto u32 = TypeU32(state);
+    const auto extend = [&](std::uint32_t value) {
+        const auto shift = ConstantU32(state, 32u - bits);
+        return Binary(state, spv::OpShiftRightArithmetic, u32, Binary(state, spv::OpShiftLeftLogical, u32, value, shift), shift);
+    };
+    const auto pick = [&](spv::Op compare, bool signedCompare) {
+        const auto lhs = signedCompare ? extend(data) : data;
+        const auto rhs = signedCompare ? extend(current) : current;
+        return Select(state, u32, Binary(state, compare, TypeBool(state), lhs, rhs), data, current);
+    };
+    std::uint32_t next = 0;
+    switch (opcode) {
+    case IrOpcode::ImageAtomicSwap32: next = data; break;
+    case IrOpcode::ImageAtomicCmpSwap32: next = Select(state, u32, Binary(state, spv::OpIEqual, TypeBool(state), current, comparator), data, current); break;
+    case IrOpcode::ImageAtomicIAdd32: next = Binary(state, spv::OpIAdd, u32, current, data); break;
+    case IrOpcode::ImageAtomicISub32: next = Binary(state, spv::OpISub, u32, current, data); break;
+    case IrOpcode::ImageAtomicSMin32: next = pick(spv::OpSLessThan, true); break;
+    case IrOpcode::ImageAtomicUMin32: next = pick(spv::OpULessThan, false); break;
+    case IrOpcode::ImageAtomicSMax32: next = pick(spv::OpSGreaterThan, true); break;
+    case IrOpcode::ImageAtomicUMax32: next = pick(spv::OpUGreaterThan, false); break;
+    case IrOpcode::ImageAtomicAnd32: next = Binary(state, spv::OpBitwiseAnd, u32, current, data); break;
+    case IrOpcode::ImageAtomicOr32: next = Binary(state, spv::OpBitwiseOr, u32, current, data); break;
+    case IrOpcode::ImageAtomicXor32: next = Binary(state, spv::OpBitwiseXor, u32, current, data); break;
+    case IrOpcode::ImageAtomicInc32: next = AtomicIncrement(state, current, data); break;
+    case IrOpcode::ImageAtomicDec32: next = AtomicDecrement(state, current, data); break;
+    default: FailEmit("opcode is not an integer image atomic an 8- or 16-bit texel can take");
+    }
+    return Binary(state, spv::OpBitwiseAnd, u32, next, ConstantU32(state, (1u << bits) - 1u));
+}
+
+std::uint32_t LockedNarrowImageAtomic(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
+    auto& state = ctx.state;
+    const auto opcode = access.inst.Opcode();
+    const auto bits = NarrowImageAtomicBits(access.image);
+    const auto u32 = TypeU32(state);
+    if (!state.requirements.narrowImageAtomicLocks) ctx.Fail(access.inst, "is an 8- or 16-bit image atomic in a program prepared without its texel locks");
+    if (RdnaImageDimensionInfoFor(access.image.dimension).multisampled != 0u || access.image.table != NoTable) ctx.Fail(access.inst, "is an 8- or 16-bit atomic on a multisampled image or an image table entry, which is not implemented");
+    const auto mask = ConstantU32(state, (1u << bits) - 1u);
+    const auto coord = CoordU32(ctx, access);
+    const auto data = Binary(state, spv::OpBitwiseAnd, u32, ctx.Arg(access.inst, 2), mask);
+    const auto comparator = opcode == IrOpcode::ImageAtomicCmpSwap32 ? Binary(state, spv::OpBitwiseAnd, u32, ctx.Arg(access.inst, 3), mask) : 0u;
+    const auto lock = EmitAtomicLockPointer(state, ImageTexelLockIndex(state, coord, RdnaImageDimensionInfoFor(access.image.dimension).coordinateComponents));
+    return LockedDeviceUpdate(state, lock, u32, ConstantU32(state, 0u), [&]() {
+        const auto image = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, ImageType(state, access.image), image, StorageImageDescriptorPointer(state, access.mem.resource));
+        const auto texel = state.module.AllocateId();
+        state.module.AddFunction(spv::OpImageRead, TypeU32Vector(state, 4), texel, image, coord);
+        const auto component = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, u32, component, texel, 0u);
+        const auto old = Binary(state, spv::OpBitwiseAnd, u32, component, mask);
+        auto next = NarrowImageAtomicNext(state, opcode, old, data, comparator, bits);
+        if (opcode == IrOpcode::ImageAtomicSwap32) {
+            const auto held = state.module.AllocateId();
+            state.module.AddFunction(spv::OpAtomicLoad, u32, held, lock, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone));
+            next = Binary(state, spv::OpBitwiseOr, u32, next, Binary(state, spv::OpBitwiseAnd, u32, old, Binary(state, spv::OpISub, u32, held, ConstantU32(state, 1u))));
+        }
+        const auto zero = ConstantU32(state, 0u);
+        const auto stored = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), stored, next, zero, zero, zero);
+        state.module.AddFunction(spv::OpImageWrite, image, coord, stored);
+        return old;
+    });
+}
+
+std::uint32_t ImageAtomicsIgnored(SpirvEmitterState& state, std::uint32_t resource) {
+    const auto& layout = state.program.Metadata().bindings;
+    const auto flags = layout.sampledImageStateCount != 0u
+        ? EmitShiftRightConstant(state, EmitShaderDataDwordLoad(state, layout.SampledImageStateDword() + resource), RuntimeAbi::SampledImageComponentShift)
+        : state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageComponentBase + resource, 0u);
+    return EmitCompareU32Constant(state, spv::OpINotEqual, EmitAndConstant(state, flags, PipelineSpecialization::ImageAtomicsIgnored), 0u);
+}
+
 void EmitAtomicOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     auto& state = ctx.state;
     const auto opcode = access.inst.Opcode();
@@ -1834,12 +2532,30 @@ void EmitAtomicOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
         const auto layer = AddressU32(ctx, access, AddressDimension(access).coordinateComponents - 1u);
         condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, Binary(state, spv::OpIEqual, TypeBool(state), layer, ConstantU32(state, 0u)));
     }
+    condition = CubeFaceInRange(ctx, access, condition);
+    const bool wide = IsImageAtomic64Opcode(opcode);
+    const auto resultType = wide ? TypeU64(state) : TypeU32(state);
+    auto skipped = wide ? ConstantU64(state, 0u) : ConstantU32(state, 0u);
+    if (access.image.table == NoTable) {
+        const auto ignored = ImageAtomicsIgnored(state, access.mem.resource);
+        condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, Unary(state, spv::OpLogicalNot, TypeBool(state), ignored));
+        auto selector = ignored;
+        if (wide) {
+            selector = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 2u), selector, ignored, ignored);
+        }
+        skipped = Select(state, resultType, selector, ctx.Arg(access.inst, 2), skipped);
+    }
+    if (NarrowImageAtomicBits(access.image) != 0u) {
+        ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, resultType, skipped, [&]() { return LockedNarrowImageAtomic(ctx, access); }));
+        return;
+    }
     if (IsImageAtomic64Opcode(opcode) && state.requirements.imageAtomicLocks) {
-        ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, TypeU64(state), ConstantU64(state, 0u), [&]() { return LockedImageAtomic64(ctx, access); }));
+        ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, resultType, skipped, [&]() { return LockedImageAtomic64(ctx, access); }));
         return;
     }
     if (IsImageAtomic64Opcode(opcode)) {
-        ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, TypeU64(state), ConstantU64(state, 0u), [&]() {
+        ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, resultType, skipped, [&]() {
             const auto scalar = TypeScalarU64(state);
             const auto pointer = state.module.AllocateId();
             state.module.AddFunction(spv::OpImageTexelPointer, TypePointer(state, spv::StorageClassImage, scalar), pointer, StorageImageDescriptorPointer(state, access.mem.resource), CoordU32(ctx, access), ConstantU32(state, 0));
@@ -1862,7 +2578,7 @@ void EmitAtomicOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
         return;
     }
     const auto value = ctx.Arg(access.inst, 2);
-    ctx.Define(access.inst, EmitValueOrZeroIfCondition(state, condition, [&]() {
+    ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, resultType, skipped, [&]() {
         const auto pointer = state.module.AllocateId();
         const auto pointerType = TypePointer(state, spv::StorageClassImage, TypeU32(state));
         state.module.AddFunction(spv::OpImageTexelPointer, pointerType, pointer, StorageImageDescriptorPointer(state, access.mem.resource), CoordU32(ctx, access), ImageSampleIndex(ctx, access));
@@ -1894,6 +2610,252 @@ void EmitAtomicOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     }));
 }
 
+std::uint32_t PointSampleExtractF32(SpirvValueEmitContext& ctx, const SampleSetup& setup, std::uint32_t coord, std::uint32_t component) {
+    if (setup.dimensionInfo.coordinateComponents == 1u) return coord;
+    const auto value = ctx.state.module.AllocateId();
+    ctx.state.module.AddFunction(spv::OpCompositeExtract, TypeF32(ctx.state), value, coord, component);
+    return value;
+}
+
+std::uint32_t PointSampleComposeF32(SpirvValueEmitContext& ctx, const std::array<std::uint32_t, 3>& values, std::uint32_t components) {
+    auto& state = ctx.state;
+    if (components == 1u) return values[0];
+    const auto result = state.module.AllocateId();
+    if (components == 2u) state.module.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 2), result, values[0], values[1]);
+    else state.module.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 3), result, values[0], values[1], values[2]);
+    return result;
+}
+
+std::uint32_t PointSampleSpatialCoord(SpirvValueEmitContext& ctx, const SampleSetup& setup, std::uint32_t coord) {
+    const auto spatial = setup.dimensionInfo.spatialComponents;
+    if (setup.dimensionInfo.coordinateComponents == spatial) return coord;
+    std::array<std::uint32_t, 3> values{};
+    for (std::uint32_t component = 0; component < spatial; ++component) values[component] = PointSampleExtractF32(ctx, setup, coord, component);
+    return PointSampleComposeF32(ctx, values, spatial);
+}
+
+std::array<std::uint32_t, 3> PointSampleExtents(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const SampleSetup& setup, std::uint32_t image, std::uint32_t level) {
+    auto& state = ctx.state;
+    state.module.EmitCapability(spv::CapabilityImageQuery);
+    const auto u32 = TypeU32(state);
+    const auto size = state.module.AllocateId();
+    state.module.AddFunction(spv::OpImageQuerySizeLod, ImageViewSizeType(state, access.image.dimension), size, image, level);
+    std::array<std::uint32_t, 3> extents{};
+    const auto spatial = setup.dimensionInfo.spatialComponents;
+    if (setup.dimensionInfo.coordinateComponents == 1u) {
+        extents[0] = size;
+        return extents;
+    }
+    for (std::uint32_t component = 0; component < spatial; ++component) {
+        const auto value = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, u32, value, size, component);
+        extents[component] = value;
+    }
+    return extents;
+}
+
+std::uint32_t PointSampleGlslFMax(SpirvEmitterState& state, std::uint32_t lhs, std::uint32_t rhs) {
+    const auto value = state.module.AllocateId();
+    state.module.AddFunction(spv::OpExtInst, TypeF32(state), value, GlslStd450(state), GLSLstd450FMax, lhs, rhs);
+    return value;
+}
+
+std::uint32_t PointSampleLevelU32(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const SampleSetup& setup, std::uint32_t image, std::uint32_t pointState, std::uint32_t coord) {
+    auto& state = ctx.state;
+    const auto& mem = access.mem;
+    const auto u32 = TypeU32(state);
+    const auto f32 = TypeF32(state);
+    const bool levelZero = HasFlag(mem, RdnaImageSampleFlagLevelZero);
+    const bool explicitLod = HasFlag(mem, RdnaImageSampleFlagLod);
+    const bool derivative = HasFlag(mem, RdnaImageSampleFlagDerivative);
+    const bool implicit = !levelZero && !explicitLod && !derivative && !ImageSampleExplicitLod(mem.imageSampleFlags, state.program.Resources().stage);
+    if (!levelZero && !explicitLod && !derivative && !implicit) return ConstantU32(state, 0u);
+    state.module.EmitCapability(spv::CapabilityImageQuery);
+    const auto levels = state.module.AllocateId();
+    state.module.AddFunction(spv::OpImageQueryLevels, u32, levels, image);
+    const auto lastLevel = Binary(state, spv::OpISub, u32, levels, ConstantU32(state, 1u));
+    const auto lastLevelF32 = Unary(state, spv::OpConvertUToF, f32, lastLevel);
+    const auto mask = ConstantU32(state, PipelineSpecialization::PointRoundCoordLodMask);
+    const auto minRaw = Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpShiftRightLogical, u32, pointState, ConstantU32(state, PipelineSpecialization::PointRoundCoordMinLodShift)), mask);
+    const auto maxRaw = Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpShiftRightLogical, u32, pointState, ConstantU32(state, PipelineSpecialization::PointRoundCoordMaxLodShift)), mask);
+    const auto units = ConstantF32Value(state, 1.0f / 256.0f);
+    const auto minLod = Binary(state, spv::OpFMul, f32, Unary(state, spv::OpConvertUToF, f32, minRaw), units);
+    const auto maxLod = Binary(state, spv::OpFMul, f32, Unary(state, spv::OpConvertUToF, f32, maxRaw), units);
+    if (implicit) {
+        const auto sampled = MakeSampledImage(state, mem.resource, mem.sampler);
+        const auto lod = state.module.AllocateId();
+        state.module.AddFunction(spv::OpImageQueryLod, TypeF32Vector(state, 2), lod, sampled, PointSampleSpatialCoord(ctx, setup, coord));
+        auto selected = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, f32, selected, lod, 0u);
+        selected = FloatClamp(state, selected, minLod, maxLod);
+        if (setup.layout.clamp != NoImageComponent) selected = PointSampleGlslFMax(state, selected, AddressF32(ctx, access, setup.layout.clamp));
+        if (access.image.table == NoTable && !state.registrationModules) {
+            const auto imageMin = Unary(state, spv::OpBitcast, f32, state.module.SpecializationConstant(u32, PipelineSpecialization::MinLodBase + mem.resource, 0u));
+            selected = PointSampleGlslFMax(state, selected, imageMin);
+        }
+        const auto nearest = state.module.AllocateId();
+        state.module.AddFunction(spv::OpExtInst, f32, nearest, GlslStd450(state), GLSLstd450Floor, Binary(state, spv::OpFAdd, f32, selected, ConstantF32Value(state, 0.5f)));
+        const auto clamped = FloatClamp(state, nearest, ZeroF32(state), lastLevelF32);
+        return Unary(state, spv::OpConvertFToU, u32, clamped);
+    }
+    std::uint32_t lambda = 0u;
+    if (explicitLod) {
+        lambda = AddressF32(ctx, access, setup.layout.lod);
+        if (setup.layout.bias != NoImageComponent) lambda = Binary(state, spv::OpFAdd, f32, lambda, AddressF32(ctx, access, setup.layout.bias));
+        if (AppliesLodBiasInShader(state.program.Info().samplers.at(mem.sampler))) {
+            const auto guestBias = Unary(state, spv::OpBitcast, f32, state.module.SpecializationConstant(u32, PipelineSpecialization::SamplerLodBiasBase + mem.sampler, 0u));
+            lambda = Binary(state, spv::OpFAdd, f32, lambda, guestBias);
+        }
+    } else {
+        lambda = ZeroF32(state);
+    }
+    auto clamped = FloatClamp(state, lambda, minLod, maxLod);
+    if (setup.layout.clamp != NoImageComponent) clamped = PointSampleGlslFMax(state, clamped, AddressF32(ctx, access, setup.layout.clamp));
+    if (access.image.table == NoTable && !state.registrationModules) {
+        const auto imageMin = Unary(state, spv::OpBitcast, f32, state.module.SpecializationConstant(u32, PipelineSpecialization::MinLodBase + mem.resource, 0u));
+        clamped = PointSampleGlslFMax(state, clamped, imageMin);
+    }
+    clamped = FloatClamp(state, clamped, ZeroF32(state), lastLevelF32);
+    const auto nearest = state.module.AllocateId();
+    state.module.AddFunction(spv::OpExtInst, f32, nearest, GlslStd450(state), GLSLstd450Floor, Binary(state, spv::OpFAdd, f32, clamped, ConstantF32Value(state, 0.5f)));
+    auto selected = FloatClamp(state, nearest, ZeroF32(state), lastLevelF32);
+    return Unary(state, spv::OpConvertFToU, u32, selected);
+}
+
+std::uint32_t PointSampleSnapComponent(SpirvValueEmitContext& ctx, std::uint32_t value, std::uint32_t extent, bool unnormalized) {
+    auto& state = ctx.state;
+    const auto f32 = TypeF32(state);
+    const auto boolean = TypeBool(state);
+    const auto scaled = unnormalized ? value : Binary(state, spv::OpFMul, f32, value, Unary(state, spv::OpConvertUToF, f32, extent));
+    const auto floored = state.module.AllocateId();
+    state.module.AddFunction(spv::OpExtInst, f32, floored, GlslStd450(state), GLSLstd450Floor, scaled);
+    const auto fraction = Binary(state, spv::OpFSub, f32, scaled, floored);
+    const auto aboveLower = Binary(state, spv::OpFOrdGreaterThanEqual, boolean, fraction, ConstantF32Value(state, 1.0f / 128.0f));
+    const auto belowUpper = Binary(state, spv::OpFOrdLessThan, boolean, fraction, ConstantF32Value(state, 127.0f / 128.0f));
+    const auto safeFraction = Binary(state, spv::OpLogicalAnd, boolean, aboveLower, belowUpper);
+    const auto inRangeLow = Binary(state, spv::OpFOrdGreaterThanEqual, boolean, scaled, ConstantF32Value(state, -16384.0f));
+    const auto inRangeHigh = Binary(state, spv::OpFOrdLessThanEqual, boolean, scaled, ConstantF32Value(state, 16384.0f));
+    const auto reliable = Binary(state, spv::OpLogicalAnd, boolean, inRangeLow, inRangeHigh);
+    const auto fast = Binary(state, spv::OpLogicalAnd, boolean, safeFraction, reliable);
+    return EmitValueIfElse(state, fast, f32, [&] {
+        return value;
+    }, [&] {
+        state.module.EmitCapability(spv::CapabilityInt64);
+        const auto u32 = TypeU32(state);
+        const auto i32 = TypeI32(state);
+        const auto u64 = TypeScalarU64(state);
+        const auto i64 = state.module.Type(spv::OpTypeInt, 64u, 1u);
+        const auto c64 = [&](std::uint64_t bits) { return state.module.Constant(spv::OpConstant, u64, static_cast<std::uint32_t>(bits), static_cast<std::uint32_t>(bits >> 32u)); };
+        const auto bits = Unary(state, spv::OpBitcast, u32, value);
+        const auto sign = Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpShiftRightLogical, u32, bits, ConstantU32(state, 31u)), ConstantU32(state, 1u));
+        const auto exponent = Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpShiftRightLogical, u32, bits, ConstantU32(state, 23u)), ConstantU32(state, 0xffu));
+        const auto mantissa = Binary(state, spv::OpBitwiseAnd, u32, bits, ConstantU32(state, 0x7fffffu));
+        const auto isSubnormal = Binary(state, spv::OpIEqual, boolean, exponent, ConstantU32(state, 0u));
+        const auto isNonFinite = Binary(state, spv::OpIEqual, boolean, exponent, ConstantU32(state, 0xffu));
+        const auto significand = Select(state, u32, isSubnormal, mantissa, Binary(state, spv::OpBitwiseOr, u32, mantissa, ConstantU32(state, 0x800000u)));
+        const auto exponentSigned = Unary(state, spv::OpBitcast, i32, exponent);
+        const auto kValue = Select(state, i32, isSubnormal, ConstantI32(state, -141), Binary(state, spv::OpISub, i32, exponentSigned, ConstantI32(state, 142)));
+        const auto multiplier = unnormalized ? ConstantU32(state, 1u) : extent;
+        const auto product = Binary(state, spv::OpIMul, u64, Unary(state, spv::OpUConvert, u64, significand), Unary(state, spv::OpUConvert, u64, multiplier));
+        const auto kNonNegative = Binary(state, spv::OpSGreaterThanEqual, boolean, kValue, ConstantI32(state, 0));
+        const auto kBits = Unary(state, spv::OpBitcast, u32, kValue);
+        const auto kShift = Select(state, u32, Binary(state, spv::OpUGreaterThan, boolean, kBits, ConstantU32(state, 63u)), ConstantU32(state, 63u), kBits);
+        const auto maxIndex = c64(0x7fffffffffffffffull);
+        const auto shifted = Binary(state, spv::OpShiftLeftLogical, u64, product, kShift);
+        const auto limit = Binary(state, spv::OpShiftRightLogical, u64, maxIndex, kShift);
+        const auto positiveOverflow = Binary(state, spv::OpLogicalOr, boolean, Binary(state, spv::OpSGreaterThan, boolean, kValue, ConstantI32(state, 63)), Binary(state, spv::OpUGreaterThan, boolean, product, limit));
+        const auto roundedPositive = Select(state, u64, positiveOverflow, maxIndex, shifted);
+        const auto sSigned = Binary(state, spv::OpISub, i32, ConstantI32(state, 0), kValue);
+        const auto sBits = Unary(state, spv::OpBitcast, u32, sSigned);
+        const auto tooFar = Binary(state, spv::OpUGreaterThanEqual, boolean, sBits, ConstantU32(state, 64u));
+        const auto sShift = Select(state, u32, Binary(state, spv::OpUGreaterThan, boolean, sBits, ConstantU32(state, 63u)), ConstantU32(state, 63u), sBits);
+        const auto quotient = Binary(state, spv::OpShiftRightLogical, u64, product, sShift);
+        const auto bit = Binary(state, spv::OpISub, u32, sBits, ConstantU32(state, 1u));
+        const auto bitShift = Select(state, u32, Binary(state, spv::OpUGreaterThan, boolean, bit, ConstantU32(state, 63u)), ConstantU32(state, 63u), bit);
+        const auto one = c64(1u);
+        const auto guard = Binary(state, spv::OpBitwiseAnd, u64, Binary(state, spv::OpShiftRightLogical, u64, product, bitShift), one);
+        const auto stickyMask = Binary(state, spv::OpISub, u64, Binary(state, spv::OpShiftLeftLogical, u64, one, bitShift), one);
+        const auto sticky = Binary(state, spv::OpBitwiseAnd, u64, product, stickyMask);
+        const auto guardSet = Binary(state, spv::OpINotEqual, boolean, guard, c64(0u));
+        const auto stickySet = Binary(state, spv::OpINotEqual, boolean, sticky, c64(0u));
+        const auto odd = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, u64, quotient, one), c64(0u));
+        const auto increment = Binary(state, spv::OpLogicalAnd, boolean, guardSet, Binary(state, spv::OpLogicalOr, boolean, stickySet, odd));
+        const auto roundedUp = Select(state, u64, increment, Binary(state, spv::OpIAdd, u64, quotient, one), quotient);
+        const auto roundedNegative = Select(state, u64, tooFar, c64(0u), roundedUp);
+        const auto magnitude = Select(state, u64, kNonNegative, roundedPositive, roundedNegative);
+        const auto signedMagnitude = Unary(state, spv::OpBitcast, i64, magnitude);
+        const auto negative = Binary(state, spv::OpINotEqual, boolean, sign, ConstantU32(state, 0u));
+        const auto signedValue = Select(state, i64, negative, Unary(state, spv::OpSNegate, i64, signedMagnitude), signedMagnitude);
+        const auto index = Binary(state, spv::OpShiftRightArithmetic, i64, signedValue, ConstantU32(state, 8u));
+        const auto coordinate = Unary(state, spv::OpConvertSToF, f32, index);
+        const auto centre = Binary(state, spv::OpFAdd, f32, coordinate, ConstantF32Value(state, 0.5f));
+        const auto snapped = unnormalized ? centre : Binary(state, spv::OpFDiv, f32, centre, Unary(state, spv::OpConvertUToF, f32, extent));
+        return Select(state, f32, isNonFinite, value, snapped);
+    });
+}
+
+std::uint32_t PointSampleBuildCoord(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const SampleSetup& setup, std::uint32_t coord) {
+    const auto& dimensionInfo = setup.dimensionInfo;
+    const auto spatial = dimensionInfo.spatialComponents;
+    const auto components = dimensionInfo.coordinateComponents;
+    std::array<std::uint32_t, 3> values{};
+    for (std::uint32_t component = 0; component < components; ++component) {
+        const auto value = PointSampleExtractF32(ctx, setup, coord, component);
+        if (component < spatial) values[component] = PointSampleSnapComponent(ctx, value, 0u, true);
+        else values[component] = value;
+    }
+    return PointSampleComposeF32(ctx, values, components);
+}
+
+std::uint32_t PointSampleNormalizedCoord(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const SampleSetup& setup, std::uint32_t pointState, std::uint32_t coord) {
+    auto& state = ctx.state;
+    const auto image = LoadSampledImageDescriptor(state, access.mem.resource);
+    const auto level = PointSampleLevelU32(ctx, access, setup, image, pointState, coord);
+    const auto extents = PointSampleExtents(ctx, access, setup, image, level);
+    const auto& dimensionInfo = setup.dimensionInfo;
+    const auto spatial = dimensionInfo.spatialComponents;
+    const auto components = dimensionInfo.coordinateComponents;
+    std::array<std::uint32_t, 3> values{};
+    for (std::uint32_t component = 0; component < components; ++component) {
+        const auto value = PointSampleExtractF32(ctx, setup, coord, component);
+        if (component < spatial) values[component] = PointSampleSnapComponent(ctx, value, extents[component], false);
+        else values[component] = value;
+    }
+    return PointSampleComposeF32(ctx, values, components);
+}
+
+std::uint32_t PointRoundSampleCoord(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const SampleSetup& setup) {
+    auto& state = ctx.state;
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto pointState = state.module.SpecializationConstant(u32, PipelineSpecialization::PointRoundCoordBase + access.mem.sampler, 0u);
+    auto snap = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, pointState, ConstantU32(state, PipelineSpecialization::PointRoundCoordSnap)), ConstantU32(state, 0u));
+    const bool implicit = !HasFlag(access.mem, RdnaImageSampleFlagLevelZero) && !HasFlag(access.mem, RdnaImageSampleFlagLod) && !HasFlag(access.mem, RdnaImageSampleFlagDerivative) && !ImageSampleExplicitLod(access.mem.imageSampleFlags, state.program.Resources().stage);
+    const bool derivative = HasFlag(access.mem, RdnaImageSampleFlagDerivative);
+    const bool requireFixed = derivative || (implicit && setup.layout.bias != NoImageComponent);
+    if (requireFixed || implicit) {
+        const auto fixed = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, pointState, ConstantU32(state, PipelineSpecialization::PointRoundCoordFixedLevel)), ConstantU32(state, 0u));
+        if (requireFixed) {
+            snap = Binary(state, spv::OpLogicalAnd, boolean, snap, fixed);
+        } else {
+            const auto biasClear = Binary(state, spv::OpIEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, pointState, ConstantU32(state, PipelineSpecialization::PointRoundCoordGuestBiasBeyond)), ConstantU32(state, 0u));
+            snap = Binary(state, spv::OpLogicalAnd, boolean, snap, Binary(state, spv::OpLogicalOr, boolean, biasClear, fixed));
+        }
+    }
+    const auto components = setup.dimensionInfo.coordinateComponents;
+    const auto type = components == 1u ? TypeF32(state) : TypeF32Vector(state, components);
+    return EmitValueIfElse(state, snap, type, [&] {
+        const auto unnormalized = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, pointState, ConstantU32(state, PipelineSpecialization::PointRoundCoordUnnormalized)), ConstantU32(state, 0u));
+        return EmitValueIfElse(state, unnormalized, type, [&] {
+            return PointSampleBuildCoord(ctx, access, setup, setup.coord);
+        }, [&] {
+            return PointSampleNormalizedCoord(ctx, access, setup, pointState, setup.coord);
+        });
+    }, [&] {
+        return setup.coord;
+    });
+}
+
 SampleSetup MakeSampleSetup(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     const auto& dimensionInfo = RdnaImageDimensionInfoFor(access.image.dimension);
     auto layout = Layout(access.mem);
@@ -1902,11 +2864,11 @@ SampleSetup MakeSampleSetup(SpirvValueEmitContext& ctx, const ImageEmitAccess& a
     if (dref && access.image.conversionFormat != IrBufferFormat::Invalid) {
         ctx.Fail(access.inst, "uses depth comparison with a packed integer image");
     }
-    const bool filtered = !dref && access.inst.Opcode() == IrOpcode::ImageSampleRaw;
+    const bool filtered = !dref && (access.inst.Opcode() == IrOpcode::ImageSampleRaw || access.inst.Opcode() == IrOpcode::ImageGatherRaw);
     if (!filtered && ImageConversionFormat(access.image).type == SpirvFormatComponentType::Unorm) {
         ctx.Fail(access.inst, "samples or gathers a converted unorm image, which needs filtering in the shader and is not implemented");
     }
-    if (ImageConversionFormat(access.image).type == SpirvFormatComponentType::Float) {
+    if (ImageConversionFormat(access.image).type == SpirvFormatComponentType::Float && !(filtered && IsConvertedSampleTextureFormat(access.image.conversionFormat))) {
         ctx.Fail(access.inst, "samples or gathers a converted float image, which needs filtering in the shader and is not implemented");
     }
     auto coord = CoordF32(ctx, access, layout.coord, dimensionInfo.coordinateComponents, AddressDimension(access).coordinateComponents);
@@ -1914,15 +2876,24 @@ SampleSetup MakeSampleSetup(SpirvValueEmitContext& ctx, const ImageEmitAccess& a
         if (dref || access.inst.Opcode() != IrOpcode::ImageSampleRaw || (access.mem.imageSampleFlags != RdnaImageSampleFlagLevelZero && access.mem.imageSampleFlags != RdnaImageSampleFlagLod)) ctx.Fail(access.inst, "reads a 1D array laid out as rows of a 2D image other than by image_sample_lz or image_sample_l");
         coord = LayerRowsCoord(ctx, access, coord);
     }
-    return {dimensionInfo, layout, access.image.numericClass, dref, coord};
+    SampleSetup setup{dimensionInfo, layout, access.image.numericClass, dref, coord};
+    const auto& sampler = ctx.state.program.Info().samplers.at(access.mem.sampler);
+    const bool pointRoundSampled = sampler.table == NoTable && (sampler.uses & (SamplerUseExplicitLod | SamplerUseImplicitLod | SamplerUseGradient | SamplerUseCompare)) != 0u;
+    if (!GcnGuestShaders() && !access.image.cube && !access.image.layerRows && dimensionInfo.multisampled == 0u && access.inst.Opcode() != IrOpcode::ImageGatherRaw && pointRoundSampled) setup.coord = PointRoundSampleCoord(ctx, access, setup);
+    return setup;
 }
 
 void EmitPackedHorizontalGatherOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     auto& state = ctx.state;
     const auto& mem = access.mem;
     const auto dimension = access.image.dimension;
-    if (dimension != RdnaImageDimension::Dim1D && dimension != RdnaImageDimension::Dim2D) {
+    const bool rows = dimension == RdnaImageDimension::Dim2D || dimension == RdnaImageDimension::Dim2DArray || dimension == RdnaImageDimension::Dim3D;
+    const bool layered = dimension == RdnaImageDimension::Dim1DArray || dimension == RdnaImageDimension::Dim2DArray;
+    if (!rows && !layered && dimension != RdnaImageDimension::Dim1D) {
         ctx.Fail(access.inst, "is a packed horizontal gather of an image dimension whose row and slice rules are not measured");
+    }
+    if (access.image.layerRows) {
+        ctx.Fail(access.inst, "is a packed horizontal gather of a 1D array laid out as rows of a 2D image, which is not implemented");
     }
     if (Layout(mem).clamp != NoImageComponent || HasFlag(mem, RdnaImageSampleFlagCompare)) {
         ctx.Fail(access.inst, "is a packed horizontal gather with depth comparison or an LOD clamp, which is not implemented");
@@ -1936,15 +2907,14 @@ void EmitPackedHorizontalGatherOp(SpirvValueEmitContext& ctx, const ImageEmitAcc
         texelBits += info.componentBits[component];
     }
     std::uint32_t streamWords[4] = {ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0)};
-    std::uint32_t rowInside = 0;
-    const bool twoDimensional = dimension == RdnaImageDimension::Dim2D;
     if (texelBits <= 32u) {
+        const auto components = RdnaImageDimensionInfoFor(dimension).coordinateComponents;
         state.module.EmitCapability(spv::CapabilityImageQuery);
         const auto image = LoadSampledImageDescriptor(state, mem.resource);
         const auto size = state.module.AllocateId();
-        state.module.AddFunction(spv::OpImageQuerySizeLod, twoDimensional ? TypeI32Vector(state, 2) : TypeI32(state), size, image, ConstantU32(state, 0));
+        state.module.AddFunction(spv::OpImageQuerySizeLod, components == 1u ? TypeI32(state) : TypeI32Vector(state, components), size, image, ConstantU32(state, 0));
         const auto extent = [&](std::uint32_t axis) {
-            if (!twoDimensional) {
+            if (components == 1u) {
                 return size;
             }
             const auto value = state.module.AllocateId();
@@ -1978,18 +2948,29 @@ void EmitPackedHorizontalGatherOp(SpirvValueEmitContext& ctx, const ImageEmitAcc
         const auto width = extent(0u);
         const auto anchor = texelFloor(0u, width, true);
         std::uint32_t row = 0;
-        if (twoDimensional) {
+        if (rows) {
             const auto height = extent(1u);
-            const auto rawRow = texelFloor(1u, height, false);
-            rowInside = Binary(state, spv::OpSLessThan, TypeBool(state), rawRow, height);
-            row = clampInto(rawRow, height);
+            row = clampInto(texelFloor(1u, height, false), height);
+        }
+        std::uint32_t slice = 0;
+        if (dimension == RdnaImageDimension::Dim3D) {
+            const auto depth = extent(2u);
+            slice = clampInto(texelFloor(2u, depth, false), depth);
+        } else if (layered) {
+            const auto axis = components - 1u;
+            const auto rounded = state.module.AllocateId();
+            state.module.AddFunction(spv::OpExtInst, TypeF32(state), rounded, GlslStd450(state), GLSLstd450RoundEven, AddressF32(ctx, access, axis));
+            slice = clampInto(Unary(state, spv::OpConvertFToS, TypeI32(state), rounded), extent(axis));
         }
         for (std::uint32_t element = 0; element < 4u; element++) {
             const auto column = clampInto(Binary(state, spv::OpIAdd, TypeI32(state), anchor, ConstantI32(state, static_cast<std::int32_t>(element) - 1)), width);
             std::uint32_t coord = column;
-            if (twoDimensional) {
+            if (components == 2u) {
                 coord = state.module.AllocateId();
-                state.module.AddFunction(spv::OpCompositeConstruct, TypeI32Vector(state, 2), coord, column, row);
+                state.module.AddFunction(spv::OpCompositeConstruct, TypeI32Vector(state, 2), coord, column, rows ? row : slice);
+            } else if (components == 3u) {
+                coord = state.module.AllocateId();
+                state.module.AddFunction(spv::OpCompositeConstruct, TypeI32Vector(state, 3), coord, column, row, slice);
             }
             const auto color = state.module.AllocateId();
             state.module.AddFunction(spv::OpImageFetch, ImageVectorType(state, access.image.numericClass, 4), color, image, coord, spv::ImageOperandsLodMask, ConstantI32(state, 0));
@@ -2012,7 +2993,7 @@ void EmitPackedHorizontalGatherOp(SpirvValueEmitContext& ctx, const ImageEmitAcc
             continue;
         }
         if (texelBits <= 32u) {
-            selected[next] = rowInside != 0u ? Select(state, TypeU32(state), rowInside, streamWords[bit], ConstantU32(state, 0)) : streamWords[bit];
+            selected[next] = streamWords[bit];
         }
         next++;
     }
@@ -2035,6 +3016,11 @@ void EmitGatherOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         EmitEmulatedSample(ctx, access, setup, false, true);
         return;
     }
+    if (!setup.dref && IsConvertedSampleTextureFormat(access.image.conversionFormat)) {
+        if (HasFlag(mem, RdnaImageSampleFlagGatherHorizontal)) ctx.Fail(access.inst, "is a horizontal gather of a converted image, which is not implemented");
+        EmitEmulatedSample(ctx, access, setup, true, true);
+        return;
+    }
     if (dimension == RdnaImageDimension::Dim1D || dimension == RdnaImageDimension::Dim1DArray || access.image.remappedDepth1D) {
         if (setup.dref || !HasFlag(mem, RdnaImageSampleFlagLevelZero) || HasFlag(mem, RdnaImageSampleFlagGatherHorizontal) || access.image.remappedDepth1D) {
             ctx.Fail(access.inst, "has an unsupported 1D gather variant");
@@ -2044,7 +3030,7 @@ void EmitGatherOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         return;
     }
     if (dimension == RdnaImageDimension::Dim3D) {
-        if (setup.dref || !HasFlag(mem, RdnaImageSampleFlagLevelZero) || HasFlag(mem, RdnaImageSampleFlagGatherHorizontal) || setup.layout.offset != NoImageComponent) {
+        if (setup.dref || !HasFlag(mem, RdnaImageSampleFlagLevelZero) || HasFlag(mem, RdnaImageSampleFlagGatherHorizontal)) {
             ctx.Fail(access.inst, "has an unsupported 3D gather variant");
         }
         const auto sample = EmitVolumeGatherLz(ctx, access, setup);
@@ -2055,7 +3041,7 @@ void EmitGatherOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
     const auto sample = state.module.AllocateId();
     std::vector<std::uint32_t> words;
     if (setup.dref) {
-        const auto drefValue = DrefValueF32(ctx, access, setup.layout);
+        const auto drefValue = CompareReferenceF32(ctx, access, DrefValueF32(ctx, access, setup.layout));
         words = {spv::OpImageDrefGather, TypeF32Vector(state, 4), sample, sampled, setup.coord, drefValue};
     } else {
         std::uint32_t component = 0;
@@ -2087,9 +3073,9 @@ void EmitGatherOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         gathered = state.module.AllocateId();
         state.module.AddFunction(spv::OpCompositeConstruct, ImageVectorType(state, resultNumericClass, 4), gathered, component, component, component, component);
     }
-    if (HasFlag(mem, RdnaImageSampleFlagLod) && setup.layout.lod != NoImageComponent && !setup.dref && dimension == RdnaImageDimension::Dim2D && !access.image.cube && !access.image.remappedDepth1D && setup.layout.offset == NoImageComponent && !HasFlag(mem, RdnaImageSampleFlagGatherHorizontal) && state.program.Info().images.at(mem.resource).table == NoTable && state.program.Info().samplers.at(mem.sampler).table == NoTable) {
+    if (HasFlag(mem, RdnaImageSampleFlagLod) && setup.layout.lod != NoImageComponent && !setup.dref && (dimension == RdnaImageDimension::Dim2D || (dimension == RdnaImageDimension::Dim2DArray && setup.layout.offset == NoImageComponent)) && !access.image.cube && !access.image.remappedDepth1D && !HasFlag(mem, RdnaImageSampleFlagGatherHorizontal) && state.program.Info().images.at(mem.resource).table == NoTable && state.program.Info().samplers.at(mem.sampler).table == NoTable) {
         const auto fetched = EmitTwoDimensionalGatherLod(ctx, access, setup);
-        const auto supported = GatherLodSupported(state, mem.sampler);
+        const auto supported = GatherLodSupported(ctx, access);
         const auto scalarType = ImageScalarType(state, resultNumericClass);
         std::uint32_t lanes[4] = {};
         for (std::uint32_t lane = 0; lane < 4u; lane++) {
@@ -2223,12 +3209,23 @@ void EmitEmulatedSample(SpirvValueEmitContext& ctx, const ImageEmitAccess& acces
     };
     if (gather) {
         const auto half = f32Constant(0.5f);
-        const auto x0 = Binary(state, spv::OpIAdd, i32, Unary(state, spv::OpConvertFToS, i32, ext(f32, GLSLstd450Floor, {Binary(state, spv::OpFSub, f32, scaledU, half)})), offsetX);
-        const auto y0 = Binary(state, spv::OpIAdd, i32, Unary(state, spv::OpConvertFToS, i32, ext(f32, GLSLstd450Floor, {Binary(state, spv::OpFSub, f32, scaledV, half)})), offsetY);
+        const auto corner = [&](std::uint32_t scaled) {
+            auto centre = Binary(state, spv::OpFSub, f32, scaled, half);
+            if (converted) {
+                const auto steps = Binary(state, spv::OpFMul, f32, centre, f32Constant(256.0f));
+                const auto whole = ext(f32, GLSLstd450Floor, {steps});
+                const auto up = ext(f32, GLSLstd450Step, {half, Binary(state, spv::OpFSub, f32, steps, whole)});
+                centre = Binary(state, spv::OpFMul, f32, Binary(state, spv::OpFAdd, f32, whole, up), f32Constant(1.0f / 256.0f));
+            }
+            return Unary(state, spv::OpConvertFToS, i32, ext(f32, GLSLstd450Floor, {centre}));
+        };
+        const auto x0 = Binary(state, spv::OpIAdd, i32, corner(scaledU), offsetX);
+        const auto y0 = Binary(state, spv::OpIAdd, i32, corner(scaledV), offsetY);
         const auto x1 = Binary(state, spv::OpIAdd, i32, x0, ConstantI32(state, 1));
         const auto y1 = Binary(state, spv::OpIAdd, i32, y0, ConstantI32(state, 1));
+        const auto component = converted ? ImageGatherComponent(EffectiveDmask(mem)) : 0u;
         const auto gathered = state.module.AllocateId();
-        state.module.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 4), gathered, compareTexel(x0, y1)[0], compareTexel(x1, y1)[0], compareTexel(x1, y0)[0], compareTexel(x0, y0)[0]);
+        state.module.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 4), gathered, compareTexel(x0, y1)[component], compareTexel(x1, y1)[component], compareTexel(x1, y0)[component], compareTexel(x0, y0)[component]);
         ctx.Define(access.inst, ResultVector(ctx, access, gathered, IrTextureNumericClass::Float, false, true));
         return;
     }
@@ -2261,7 +3258,7 @@ void EmitEmulatedSample(SpirvValueEmitContext& ctx, const ImageEmitAccess& acces
         return mix(top, bottom, weightV);
     });
     if (converted) {
-        ctx.Define(access.inst, ResultVector(ctx, access, filtered, IrTextureNumericClass::Float, false, false));
+        ctx.Define(access.inst, CanonicalSampleNans(ctx, access, ResultVector(ctx, access, filtered, IrTextureNumericClass::Float, false, false), IrTextureNumericClass::Float, false));
         return;
     }
     const auto result = filtered;
@@ -2284,7 +3281,7 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         EmitEmulatedSample(ctx, access, setup, false, false);
         return;
     }
-    if (!setup.dref && IsConvertedUnormTextureFormat(image.conversionFormat)) {
+    if (!setup.dref && IsConvertedSampleTextureFormat(image.conversionFormat)) {
         EmitEmulatedSample(ctx, access, setup, true, false);
         return;
     }
@@ -2299,7 +3296,7 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
     std::uint32_t drefValue = 0;
     if (setup.dref) {
         resultType = TypeF32(state);
-        drefValue = DrefValueF32(ctx, access, setup.layout);
+        drefValue = CompareReferenceF32(ctx, access, DrefValueF32(ctx, access, setup.layout));
     }
     std::uint32_t operandMask = 0;
     std::vector<std::uint32_t> operands;
@@ -2350,7 +3347,8 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         return value->HasImmediate() ? value : nullptr;
     };
     const bool hasOffset = setup.layout.offset != NoImageComponent;
-    const bool foldOffset = hasOffset && FoldsTexelOffsets(state.program.Info().samplers.at(mem.sampler)) && ResourceMaterializer::UnnormalizedSampleMismatch(image) == nullptr;
+    const bool takesUnnormalized = ResourceMaterializer::UnnormalizedSampleMismatch(image) == nullptr;
+    const bool foldOffset = hasOffset && takesUnnormalized && FoldsTexelOffsets(state.program.Info().samplers.at(mem.sampler));
     const auto foldedMask = operandMask;
     const auto foldedOperands = operands;
     const bool gatherExtended = std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(spv::CapabilityImageGatherExtended)) != state.supportedCapabilities.end();
@@ -2395,32 +3393,61 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         return sample;
     };
     const bool mirrors = MirrorsSampleIfUnnormalized(ctx, access, setup);
-    const auto emitSample = [&](std::uint32_t coord, std::uint32_t mask, const std::vector<std::uint32_t>& arguments, std::uint32_t sampleOpcode) {
+    const bool scales = ScalesSampleIfUnnormalized(ctx, access, setup);
+    const auto emitMirroredSample = [&](std::uint32_t coord, std::uint32_t mask, const std::vector<std::uint32_t>& arguments, std::uint32_t sampleOpcode) {
         if (!mirrors) return emitDirectSample(coord, mask, arguments, sampleOpcode);
         const auto axes = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::MirrorUnnormalizedBase + mem.sampler, 0u);
-        const auto mirrored = Binary(state, spv::OpINotEqual, TypeBool(state), axes, ConstantU32(state, 0u));
-        return EmitValueIfElse(state, mirrored, resultType, [&] {
-            return emitDirectSample(MirroredUnnormalizedCoord(ctx, setup, coord, axes), mask, arguments, sampleOpcode);
+        const auto halfBorderAxes = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::HalfBorderUnnormalizedBase + mem.sampler, 0u);
+        const auto addressed = Binary(state, spv::OpINotEqual, TypeBool(state), Binary(state, spv::OpBitwiseOr, TypeU32(state), axes, halfBorderAxes), ConstantU32(state, 0u));
+        return EmitValueIfElse(state, addressed, resultType, [&] {
+            return emitDirectSample(HalfBorderUnnormalizedCoord(ctx, access, setup, MirroredUnnormalizedCoord(ctx, setup, coord, axes), halfBorderAxes), mask, arguments, sampleOpcode);
         }, [&] {
             return emitDirectSample(coord, mask, arguments, sampleOpcode);
+        });
+    };
+    const auto emitSample = [&](std::uint32_t coord, std::uint32_t mask, const std::vector<std::uint32_t>& arguments, std::uint32_t sampleOpcode) {
+        if (!scales) return emitMirroredSample(coord, mask, arguments, sampleOpcode);
+        const auto scaled = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ScaleUnnormalizedBase + mem.sampler, 0u);
+        const auto selected = Binary(state, spv::OpINotEqual, TypeBool(state), scaled, ConstantU32(state, 0u));
+        return EmitValueIfElse(state, selected, resultType, [&] {
+            auto folded = coord;
+            if (mirrors) folded = MirroredUnnormalizedCoord(ctx, setup, coord, state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::MirrorUnnormalizedBase + mem.sampler, 0u));
+            auto scaledArguments = arguments;
+            if ((mask & spv::ImageOperandsGradMask) != 0u) {
+                for (std::size_t index = 0; index < 2u; ++index) scaledArguments[index] = ScaledUnnormalizedCoord(ctx, access, setup, arguments[index]);
+            }
+            return emitDirectSample(ScaledUnnormalizedCoord(ctx, access, setup, folded), mask, scaledArguments, sampleOpcode);
+        }, [&] {
+            return emitMirroredSample(coord, mask, arguments, sampleOpcode);
         });
     };
     const auto emitBiasedSample = [&](std::uint32_t coord, std::uint32_t mask, const std::vector<std::uint32_t>& arguments, std::uint32_t sampleOpcode) {
         if (!AppliesLodBiasInShader(state.program.Info().samplers.at(mem.sampler))) return emitSample(coord, mask, arguments, sampleOpcode);
         const auto f32 = TypeF32(state);
         const auto selector = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::SamplerLodBiasBase + mem.sampler, 0u);
-        const auto beyondLimit = Binary(state, spv::OpINotEqual, TypeBool(state), selector, ConstantU32(state, 0u));
-        return EmitValueIfElse(state, beyondLimit, resultType, [&] {
-            const auto bias = Unary(state, spv::OpBitcast, f32, selector);
+        const auto guestBias = Unary(state, spv::OpBitcast, f32, selector);
+        const auto biasMagnitude = Binary(state, spv::OpBitwiseAnd, TypeU32(state), selector, ConstantU32(state, 0x7fffffffu));
+        const auto beyondLimit = Binary(state, spv::OpUGreaterThan, TypeBool(state), biasMagnitude, ConstantU32(state, 0x41700000u));
+        auto useGradients = beyondLimit;
+        if (!explicitLod && !access.image.cube) {
+            const auto pointState = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::PointRoundCoordBase + mem.sampler, 0u);
+            const auto snaps = Binary(state, spv::OpINotEqual, TypeBool(state), Binary(state, spv::OpBitwiseAnd, TypeU32(state), pointState, ConstantU32(state, PipelineSpecialization::PointRoundCoordSnap)), ConstantU32(state, 0u));
+            useGradients = Binary(state, spv::OpLogicalOr, TypeBool(state), beyondLimit, snaps);
+        }
+        return EmitValueIfElse(state, useGradients, resultType, [&] {
+            const auto bias = Select(state, f32, beyondLimit, guestBias, ZeroF32(state));
             auto biased = arguments;
+            const auto nanToZero = [&](std::uint32_t value) { return Select(state, f32, Unary(state, spv::OpIsNan, TypeBool(state), value), ZeroF32(state), value); };
             if ((mask & spv::ImageOperandsLodMask) != 0u) {
-                biased.front() = clampLod(Binary(state, spv::OpFAdd, f32, unclampedLod, bias));
+                const auto lod = HasFlag(mem, RdnaImageSampleFlagLod) ? nanToZero(unclampedLod) : unclampedLod;
+                biased.front() = clampLod(Binary(state, spv::OpFAdd, f32, lod, bias));
                 return emitSample(coord, mask, biased, sampleOpcode);
             }
             auto gradMask = mask;
             auto total = bias;
             if ((mask & spv::ImageOperandsBiasMask) != 0u) {
-                total = Binary(state, spv::OpFAdd, f32, total, biased.front());
+                const auto shaderBias = EmitGlsl<GLSLstd450FClamp, IrType::F32>(state, nanToZero(biased.front()), ConstantF32Value(state, -16.0f), ConstantF32Value(state, 16.0f - 1.0f / 256.0f));
+                total = Binary(state, spv::OpFAdd, f32, total, shaderBias);
                 biased.erase(biased.begin());
                 gradMask &= ~static_cast<std::uint32_t>(spv::ImageOperandsBiasMask);
             }
@@ -2443,8 +3470,89 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
     };
     std::uint32_t sample = 0;
     const bool alreadyBaseLevel = !hasOffset && opcode == spv::OpImageSampleExplicitLod && operandMask == spv::ImageOperandsLodMask && !HasFlag(mem, RdnaImageSampleFlagLod) && setup.layout.clamp == NoImageComponent;
-    const bool baseLevelIfUnnormalized = !setup.dref && !alreadyBaseLevel && SamplesBaseLevelIfUnnormalized(state.program.Info().samplers.at(mem.sampler));
-    if (baseLevelIfUnnormalized) {
+    const bool scaledIfUnnormalized = !setup.dref && takesUnnormalized && (operandMask & spv::ImageOperandsLodMask) != 0u && SamplesScaledIfUnnormalized(state.program.Info().samplers.at(mem.sampler));
+    const bool baseLevelIfUnnormalized = !setup.dref && !alreadyBaseLevel && takesUnnormalized && SamplesBaseLevelIfUnnormalized(state.program.Info().samplers.at(mem.sampler));
+    if (scaledIfUnnormalized) {
+        const auto selector = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::UnnormalizedScaledBase + mem.sampler, 0u);
+        const auto mode = Binary(state, spv::OpBitwiseAnd, TypeU32(state), selector, ConstantU32(state, 3u));
+        const auto scaled = Binary(state, spv::OpINotEqual, TypeBool(state), mode, ConstantU32(state, 0u));
+        sample = EmitValueIfElse(state, scaled, resultType, [&] {
+            state.module.EmitCapability(spv::CapabilityImageQuery);
+            const auto image = LoadSampledImageDescriptor(state, mem.resource);
+            const auto f32 = TypeF32(state);
+            const auto u32 = TypeU32(state);
+            const auto mask = hasOffset ? foldedMask : operandMask;
+            const auto& arguments = hasOffset ? foldedOperands : operands;
+            auto lodArgument = arguments[(mask & spv::ImageOperandsBiasMask) != 0u ? 1u : 0u];
+            const auto lodSteps = state.module.AllocateId();
+            state.module.AddFunction(spv::OpExtInst, f32, lodSteps, GlslStd450(state), GLSLstd450Floor, Binary(state, spv::OpFAdd, f32, Binary(state, spv::OpFMul, f32, lodArgument, ConstantF32(state, 0x43800000u)), ConstantF32(state, 0x3f000000u)));
+            lodArgument = Binary(state, spv::OpFDiv, f32, lodSteps, ConstantF32(state, 0x43800000u));
+            const auto lodField = [&](std::uint32_t shift) {
+                const auto field = Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpShiftRightLogical, u32, selector, ConstantU32(state, shift)), ConstantU32(state, 0xfffu));
+                return Binary(state, spv::OpFDiv, f32, Unary(state, spv::OpConvertUToF, f32, field), ConstantF32(state, 0x43800000u));
+            };
+            const auto effectiveLod = state.module.AllocateId();
+            state.module.AddFunction(spv::OpExtInst, f32, effectiveLod, GlslStd450(state), GLSLstd450FClamp, lodArgument, lodField(2u), lodField(14u));
+            const auto level = Unary(state, spv::OpConvertFToS, TypeI32(state), Binary(state, spv::OpFAdd, f32, effectiveLod, ConstantF32(state, 0x3f000000u)));
+            const auto levels = state.module.AllocateId();
+            state.module.AddFunction(spv::OpImageQueryLevels, TypeU32(state), levels, image);
+            const auto lastLevel = Binary(state, spv::OpISub, TypeI32(state), Unary(state, spv::OpBitcast, TypeI32(state), levels), ConstantI32(state, 1));
+            const auto clamped = state.module.AllocateId();
+            state.module.AddFunction(spv::OpExtInst, TypeI32(state), clamped, GlslStd450(state), GLSLstd450SClamp, level, ConstantI32(state, 0), lastLevel);
+            const auto size = state.module.AllocateId();
+            state.module.AddFunction(spv::OpImageQuerySizeLod, ImageViewSizeType(state, access.image.dimension), size, image, clamped);
+            const auto& imageInfo = RdnaImageDimensionInfoFor(access.image.dimension);
+            const auto components = imageInfo.spatialComponents;
+            auto unscaled = hasOffset ? FoldedOffsetCoord(ctx, access, setup) : setup.coord;
+            if (mirrors) unscaled = MirroredUnnormalizedCoord(ctx, setup, unscaled, state.module.SpecializationConstant(u32, PipelineSpecialization::MirrorUnnormalizedBase + mem.sampler, 0u));
+            if (mirrors) unscaled = HalfBorderClampedCoord(ctx, setup, unscaled, state.module.SpecializationConstant(u32, PipelineSpecialization::HalfBorderUnnormalizedBase + mem.sampler, 0u), size);
+            const auto point = Binary(state, spv::OpIEqual, TypeBool(state), mode, ConstantU32(state, 2u));
+            std::vector<std::uint32_t> scaledComponents;
+            const auto total = imageInfo.coordinateComponents;
+            for (std::uint32_t index = 0; index < total; ++index) {
+                const auto spatial = index < components;
+                const auto source = spatial ? unscaled : setup.coord;
+                auto component = source;
+                if ((spatial && hasOffset ? components : total) != 1u) {
+                    component = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpCompositeExtract, f32, component, source, index);
+                }
+                if (spatial) {
+                    auto extent = size;
+                    if (total != 1u) {
+                        extent = state.module.AllocateId();
+                        state.module.AddFunction(spv::OpCompositeExtract, u32, extent, size, index);
+                    }
+                    const auto extentF = Unary(state, spv::OpConvertUToF, f32, extent);
+                    const auto linear = Binary(state, spv::OpFDiv, f32, component, extentF);
+                    const auto center = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpExtInst, f32, center, GlslStd450(state), GLSLstd450Floor, component);
+                    component = Select(state, f32, point, Binary(state, spv::OpFDiv, f32, Binary(state, spv::OpFAdd, f32, center, ConstantF32(state, 0x3f000000u)), extentF), linear);
+                }
+                scaledComponents.push_back(component);
+            }
+            std::uint32_t scaledCoord = scaledComponents.front();
+            if (total != 1u) {
+                scaledCoord = state.module.AllocateId();
+                std::vector<std::uint32_t> words = {spv::OpCompositeConstruct, TypeF32Vector(state, total), scaledCoord};
+                words.insert(words.end(), scaledComponents.begin(), scaledComponents.end());
+                state.module.AddFunction(words);
+            }
+            auto scaledArguments = arguments;
+            scaledArguments[(mask & spv::ImageOperandsBiasMask) != 0u ? 1u : 0u] = Unary(state, spv::OpConvertSToF, f32, clamped);
+            return emitDirectSample(scaledCoord, mask, scaledArguments, opcode);
+        }, [&] {
+            if (!foldOffset) return emitBiasedSample(setup.coord, operandMask, operands, opcode);
+            if (!offsetOperand) return emitBiasedSample(FoldedOffsetCoord(ctx, access, setup), foldedMask, foldedOperands, opcode);
+            const auto foldSelector = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::FoldOffsetBase + mem.sampler, 0u);
+            const auto folded = Binary(state, spv::OpINotEqual, TypeBool(state), foldSelector, ConstantU32(state, 0u));
+            return EmitValueIfElse(state, folded, resultType, [&] {
+                return emitBiasedSample(FoldedOffsetCoord(ctx, access, setup), foldedMask, foldedOperands, opcode);
+            }, [&] {
+                return emitBiasedSample(setup.coord, operandMask, operands, opcode);
+            });
+        });
+    } else if (baseLevelIfUnnormalized) {
         const auto selector = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::UnnormalizedBaseLevelBase + mem.sampler, 0u);
         const auto unnormalized = Binary(state, spv::OpINotEqual, TypeBool(state), selector, ConstantU32(state, 0u));
         sample = EmitValueIfElse(state, unnormalized, resultType, [&] {
@@ -2477,7 +3585,7 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         state.module.AddFunction(spv::OpPhi, resultType, sample, foldSample, foldEnd, operandSample, operandEnd);
     }
     const auto result = setup.dref ? sample : UnpackImageTexel(ctx, access, sample);
-    ctx.Define(access.inst, ResultVector(ctx, access, result, setup.numericClass, setup.dref, false));
+    ctx.Define(access.inst, CanonicalSampleNans(ctx, access, ResultVector(ctx, access, result, setup.numericClass, setup.dref, false), setup.numericClass, setup.dref));
 }
 
 void EmitConstantSwizzleSample(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
@@ -2673,6 +3781,7 @@ TableWord EmitTableWord(SpirvValueEmitContext& ctx, const IrValue& inst, std::ui
     const auto& sources = state.program.Resources().descriptorSources;
     if (handle->ArgumentCount() == 0u || source >= sources.size() || !sources[source].tableColumn.has_value()) ctx.Fail(inst, "has an image table handle without its column");
     const auto& column = *sources[source].tableColumn;
+    if (column.dynamic) ctx.Fail(inst, "reads a descriptor whose address is known only at run time outside the bindless heap");
     const auto offset = ctx.Def(handle->Argument(0));
     const auto header = ImageTableAbi::TableHeader(table);
     const auto& parent = sources.at(column.heapSource).tableColumn;
@@ -2761,6 +3870,11 @@ TableAccessResult EmitTableAccess(SpirvValueEmitContext& ctx, const IrValue& ins
         state.tableAccess.uniform = base.source < sources.size() && sources[base.source].tableColumn.has_value() && sources[base.source].tableColumn->selected;
         if (!state.tableAccess.uniform) DecorateTableNonUniform(state, state.tableAccess.element);
         state.tableAccess.dword3 = dword3;
+        const bool swizzled = inst.Opcode() != IrOpcode::ImageQueryDimensions && inst.Opcode() != IrOpcode::ImageQueryLod && ImageOpcodeInfoOf(inst.Opcode()).access != ImageAccess::Atomic;
+        for (std::uint32_t component = 0u; swizzled && component < state.tableAccess.swizzle.size(); ++component) {
+            const auto selector = Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpShiftRightLogical, u32, dword3, ConstantU32(state, component * 3u)), ConstantU32(state, 7u));
+            state.tableAccess.swizzle[component] = DecodeSwizzleSelector(state, selector);
+        }
     }
     if (tableSampler) {
         const auto& sampler = state.program.Info().samplers.at(memory.sampler);
@@ -2772,23 +3886,901 @@ TableAccessResult EmitTableAccess(SpirvValueEmitContext& ctx, const IrValue& ins
         const auto element = TableMapAt(state, record, ImageTableAbi::SamplerRecordElement);
         const auto rejected = both(selected, flagged(flags));
         EmitTableFault(ctx, inst, word, flags, both(both(exec, live), rejected));
-        const auto end = Binary(state, spv::OpIAdd, u32, element, ConstantU32(state, ImageTableAbi::SamplerEntryElements));
+        const auto hasIntegerBorder = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, flags, ConstantU32(state, ImageTableAbi::SamplerHasIntegerBorderFlag)), ConstantU32(state, 0u));
+        const auto entryElements = Select(state, u32, hasIntegerBorder, ConstantU32(state, ImageTableAbi::SamplerBorderEntryElements), ConstantU32(state, ImageTableAbi::SamplerEntryElements));
+        const auto end = Binary(state, spv::OpIAdd, u32, element, entryElements);
         const auto inBounds = Binary(state, spv::OpULessThanEqual, boolean, end, LoadTableMap(state, ConstantU32(state, ImageTableAbi::HeaderSamplerCount)));
         const auto outside = both(both(selected, negate(rejected)), negate(inBounds));
         EmitTableFault(ctx, inst, word, ConstantU32(state, ImageTableAbi::OutsideSnapshotPoison), both(both(exec, live), outside));
         const auto checked = both(both(selected, negate(rejected)), inBounds);
-        const auto entry = Binary(state, spv::OpShiftRightLogical, u32, element, ConstantU32(state, 2u));
-        const auto driverFault = LoadTableMap(state, Select(state, u32, checked, Binary(state, spv::OpIAdd, u32, LoadTableMap(state, ConstantU32(state, ImageTableAbi::HeaderSamplerFaults)), entry), ConstantU32(state, 0u)));
+        const auto driverFault = LoadTableMap(state, Select(state, u32, checked, Binary(state, spv::OpIAdd, u32, LoadTableMap(state, ConstantU32(state, ImageTableAbi::HeaderSamplerFaults)), element), ConstantU32(state, 0u)));
         const auto driverRejected = both(checked, flagged(driverFault));
         EmitTableFault(ctx, inst, word, driverFault, both(both(exec, live), driverRejected));
         result.valid = both(result.valid, both(checked, negate(driverRejected)));
         state.tableAccess.samplerElement = element;
+        state.tableAccess.samplerHasIntegerBorder = hasIntegerBorder;
         DecorateTableNonUniform(state, state.tableAccess.samplerElement);
     }
     state.tableAccess.active = true;
     return result;
 }
 
+constexpr std::uint32_t BindlessOk = 0u;
+constexpr std::uint32_t BindlessNull = 1u;
+constexpr std::uint32_t BindlessMiss = 2u;
+constexpr std::uint32_t BindlessRefused = 3u;
+constexpr std::uint32_t BindlessSlow = 4u;
+constexpr std::uint32_t BindlessStatusShift = 24u;
+constexpr std::uint32_t BindlessSamplerRejected = 0x100u;
+
+struct BindlessColumn {
+    const TableColumn* column = nullptr;
+    const IrValue* offset = nullptr;
+    std::vector<const IrValue*> heap;
+};
+
+BindlessColumn BindlessColumnOf(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t source, std::size_t argument, std::uint32_t width) {
+    const auto& sources = ctx.state.program.Resources().descriptorSources;
+    const IrValue* handle = inst.Argument(argument)->Resolve();
+    if (source >= sources.size() || !sources[source].tableColumn.has_value()) ctx.Fail(inst, "has a bindless table handle without its column");
+    const auto& column = *sources[source].tableColumn;
+    if (column.heapSource >= sources.size()) ctx.Fail(inst, "has a bindless table column without its heap source");
+    const auto& kept = ctx.state.program.Metadata().bindlessHandleWords;
+    const auto words = kept.find(handle);
+    const auto heapWords = column.dynamic ? (column.address ? 2u : 4u) : sources[column.heapSource].dwordCount;
+    if (handle->ArgumentCount() != width || words == kept.end() || words->second.size() != heapWords) ctx.Fail(inst, "has a bindless table handle without its local heap dwords");
+    BindlessColumn found{&column, handle->Argument(0), {}};
+    for (const auto* reference : words->second) found.heap.push_back(reference->Argument(0));
+    return found;
+}
+
+std::array<const IrValue*, 4> BindlessDirectSampler(SpirvValueEmitContext& ctx, const IrValue& inst) {
+    const IrValue* handle = inst.Argument(1)->Resolve();
+    const auto& kept = ctx.state.program.Metadata().bindlessHandleWords;
+    const auto words = kept.find(handle);
+    if (handle->Opcode() != IrOpcode::GetSamplerResource || words == kept.end() || words->second.size() != 4u) ctx.Fail(inst, "has a bindless direct sampler handle without its canonical S# dwords");
+    return {words->second[0]->Argument(0), words->second[1]->Argument(0), words->second[2]->Argument(0), words->second[3]->Argument(0)};
+}
+
+std::uint32_t BindlessWide(SpirvEmitterState& state, std::uint32_t value) {
+    return Unary(state, spv::OpUConvert, TypeScalarU64(state), value);
+}
+
+std::uint32_t BindlessPair(SpirvEmitterState& state, std::uint32_t low, std::uint32_t high) {
+    const auto u64 = TypeScalarU64(state);
+    return Binary(state, spv::OpBitwiseOr, u64, BindlessWide(state, low), Binary(state, spv::OpShiftLeftLogical, u64, BindlessWide(state, high), BdaConstant(state, 32u)));
+}
+
+std::uint32_t BindlessLow(SpirvEmitterState& state, std::uint32_t value) {
+    return Unary(state, spv::OpUConvert, TypeU32(state), value);
+}
+
+std::uint32_t BindlessHigh(SpirvEmitterState& state, std::uint32_t value) {
+    return Unary(state, spv::OpUConvert, TypeU32(state), Binary(state, spv::OpShiftRightLogical, TypeScalarU64(state), value, BdaConstant(state, 32u)));
+}
+
+std::uint32_t BindlessAddWrapping(SpirvEmitterState& state, std::uint32_t address, std::uint32_t addend, std::uint32_t& wrapped) {
+    const auto boolean = TypeBool(state);
+    const auto sum = Binary(state, spv::OpIAdd, TypeScalarU64(state), address, addend);
+    wrapped = Binary(state, spv::OpLogicalOr, boolean, wrapped, Binary(state, spv::OpULessThan, boolean, sum, address));
+    return sum;
+}
+
+std::uint32_t BindlessAddSignedWrapping(SpirvEmitterState& state, std::uint32_t address, std::uint32_t immediate, std::uint32_t& wrapped) {
+    const auto delta = static_cast<std::int32_t>(immediate & ~3u);
+    if (delta == 0) return address;
+    if (delta > 0) return BindlessAddWrapping(state, address, BdaConstant(state, static_cast<std::uint64_t>(delta)), wrapped);
+    const auto boolean = TypeBool(state);
+    const auto magnitude = BdaConstant(state, static_cast<std::uint64_t>(-static_cast<std::int64_t>(delta)));
+    wrapped = Binary(state, spv::OpLogicalOr, boolean, wrapped, Binary(state, spv::OpUGreaterThan, boolean, magnitude, address));
+    return Binary(state, spv::OpISub, TypeScalarU64(state), address, magnitude);
+}
+
+std::uint32_t BindlessMin(SpirvEmitterState& state, std::uint32_t left, std::uint32_t right) {
+    return Select(state, TypeScalarU64(state), Binary(state, spv::OpULessThan, TypeBool(state), left, right), left, right);
+}
+
+struct BindlessAddress {
+    std::uint32_t address = 0;
+    std::uint32_t count = 0;
+    std::uint32_t invalid = 0;
+    std::uint32_t base = 0;
+    std::uint32_t unreadable = 0;
+    std::uint32_t rejected = 0;
+};
+
+std::uint32_t BindlessPhysicalLoad(SpirvEmitterState& state, std::uint32_t base, std::uint32_t word);
+
+BindlessAddress EmitBindlessAddress(SpirvValueEmitContext& ctx, const IrValue& inst, const BindlessColumn& column, bool recording) {
+    auto& state = ctx.state;
+    const auto u32 = TypeU32(state);
+    const auto u64 = TypeScalarU64(state);
+    const auto boolean = TypeBool(state);
+    const auto& info = *column.column;
+    const auto& heap = column.heap;
+    const auto word = [&](std::uint32_t index) { return ctx.Def(heap[index]); };
+    const auto offset = ctx.Def(column.offset);
+    const auto dwords = BdaConstant(state, info.dwordCount);
+    const auto carried = info.foldedCarry == 0u ? ConstantBool(state, false)
+        : Binary(state, spv::OpLogicalAnd, boolean,
+                 Binary(state, spv::OpUGreaterThanEqual, boolean, offset, ConstantU32(state, info.foldedAddend)),
+                 Binary(state, spv::OpUGreaterThan, boolean, offset, ConstantU32(state, 0xffffffffu - info.foldedCarry)));
+    if (info.address) {
+        if (heap.size() != 2u) ctx.Fail(inst, "has a bindless pointer column without its two address dwords");
+        auto wrapped = ConstantBool(state, false);
+        auto address = BindlessAddWrapping(state, BindlessPair(state, word(0), word(1)), BindlessWide(state, Binary(state, spv::OpBitwiseAnd, u32, offset, ConstantU32(state, ~3u))), wrapped);
+        address = BindlessAddSignedWrapping(state, address, info.offset, wrapped);
+        const auto unaligned = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, u64, address, BdaConstant(state, 3u)), BdaConstant(state, 0u));
+        const auto invalid = Binary(state, spv::OpLogicalOr, boolean, Binary(state, spv::OpLogicalOr, boolean, unaligned, carried), wrapped);
+        const auto count = Select(state, u32, invalid, ConstantU32(state, 0u), ConstantU32(state, info.dwordCount));
+        return {address, count, invalid, address, 0u, invalid};
+    }
+    if (heap.size() != 4u) ctx.Fail(inst, "has a bindless buffer column without its four V# dwords");
+    const auto base = Binary(state, spv::OpBitwiseAnd, u64, BindlessPair(state, word(0), word(1)), BdaConstant(state, 0xffffffffffffull));
+    const auto stride = EmitBitFieldUExtract(state, word(1), ConstantU32(state, 16u), ConstantU32(state, 14u));
+    const auto records = BindlessWide(state, word(2));
+    const auto size = Select(state, u64, Binary(state, spv::OpIEqual, boolean, stride, ConstantU32(state, 0u)), records, Binary(state, spv::OpIMul, u64, BindlessWide(state, stride), records));
+    const auto invalidDescriptor = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpShiftRightLogical, u32, word(3), ConstantU32(state, 30u)), ConstantU32(state, 0u));
+    const auto invalid = Binary(state, spv::OpLogicalOr, boolean, invalidDescriptor, carried);
+    const auto inRange = [&](std::uint32_t immediate) {
+        const auto start = Binary(state, spv::OpIAdd, u64, BindlessWide(state, offset), BdaConstant(state, immediate));
+        const auto aligned = Binary(state, spv::OpBitwiseAnd, u64, start, BdaConstant(state, ~std::uint64_t{3u}));
+        const auto limit = BdaConstant(state, 0xffffffffull);
+        const auto carried = Select(state, u64, Binary(state, spv::OpULessThanEqual, boolean, start, limit), Binary(state, spv::OpIAdd, u64, Binary(state, spv::OpShiftRightLogical, u64, Binary(state, spv::OpISub, u64, limit, start), BdaConstant(state, 2u)), BdaConstant(state, 1u)), BdaConstant(state, 0u));
+        const auto end = Binary(state, spv::OpIAdd, u64, aligned, BdaConstant(state, 4u));
+        const auto sized = Select(state, u64, Binary(state, spv::OpUGreaterThanEqual, boolean, size, end), Binary(state, spv::OpIAdd, u64, Binary(state, spv::OpShiftRightLogical, u64, Binary(state, spv::OpISub, u64, size, end), BdaConstant(state, 2u)), BdaConstant(state, 1u)), BdaConstant(state, 0u));
+        return std::pair{aligned, BindlessMin(state, carried, sized)};
+    };
+    if (!info.indirect) {
+        const auto [aligned, count] = inRange(info.offset);
+        const auto clamped = Select(state, u64, invalid, BdaConstant(state, 0u), BindlessMin(state, count, dwords));
+        return {Binary(state, spv::OpIAdd, u64, base, aligned), BindlessLow(state, clamped), invalid, base, 0u, invalid};
+    }
+    const auto [aligned, count] = inRange(info.offset);
+    const auto readable = Binary(state, spv::OpLogicalAnd, boolean, Unary(state, spv::OpLogicalNot, boolean, invalid), Binary(state, spv::OpUGreaterThanEqual, boolean, count, BdaConstant(state, 2u)));
+    const auto uvec2 = TypeU32Vector(state, 2u);
+    const auto zeroPair = state.module.Constant(spv::OpConstantComposite, uvec2, ConstantU32(state, 0u), ConstantU32(state, 0u));
+    auto read = readable;
+    auto wrapped = ConstantBool(state, false);
+    const auto readPointer = [&](std::uint32_t at) {
+        const auto inBounds = Unary(state, spv::OpLogicalNot, boolean, wrapped);
+        if (recording) {
+            return EmitValueOrDefaultIfCondition(state, Binary(state, spv::OpLogicalAnd, boolean, readable, inBounds), uvec2, zeroPair, [&] {
+                const auto words = EmitBdaDwordReads(ctx, inst, at, 0u, 2u, true);
+                const auto value = state.module.AllocateId();
+                state.module.AddFunction(spv::OpCompositeConstruct, uvec2, value, words[0], words[1]);
+                return value;
+            });
+        }
+        if (state.bdaProbeFunction == 0u) {
+            read = ConstantBool(state, false);
+            return zeroPair;
+        }
+        read = Binary(state, spv::OpLogicalAnd, boolean, read, inBounds);
+        const auto physical = EmitValueOrDefaultIfCondition(state, read, u64, BdaConstant(state, 0u), [&] {
+            const auto found = state.module.AllocateId();
+            state.module.AddFunction(spv::OpFunctionCall, u64, found, state.bdaProbeFunction, at, ConstantU32(state, 8u), ConstantU32(state, inst.Flags<MemoryFlags>().pc));
+            return found;
+        });
+        const auto aligned = Binary(state, spv::OpIEqual, boolean, Binary(state, spv::OpBitwiseAnd, u64, physical, BdaConstant(state, 3u)), BdaConstant(state, 0u));
+        read = Binary(state, spv::OpLogicalAnd, boolean, read, Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpINotEqual, boolean, physical, BdaConstant(state, 0u)), aligned));
+        return EmitValueOrDefaultIfCondition(state, read, uvec2, zeroPair, [&] {
+            const auto value = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeConstruct, uvec2, value, BindlessPhysicalLoad(state, physical, ConstantU32(state, 0u)), BindlessPhysicalLoad(state, physical, ConstantU32(state, 1u)));
+            return value;
+        });
+    };
+    auto pair = readPointer(Binary(state, spv::OpIAdd, u64, base, aligned));
+    const auto part = [&](std::uint32_t index) {
+        const auto value = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, u32, value, pair, index);
+        return value;
+    };
+    const auto addLink = [&](std::uint32_t from, std::uint32_t offset, std::uint32_t immediate) {
+        auto linkWrapped = ConstantBool(state, false);
+        const auto sum = BindlessAddSignedWrapping(state, BindlessAddWrapping(state, from, BdaConstant(state, offset & ~3u), linkWrapped), immediate, linkWrapped);
+        if (!recording) linkWrapped = Binary(state, spv::OpLogicalAnd, boolean, read, linkWrapped);
+        wrapped = Binary(state, spv::OpLogicalOr, boolean, wrapped, linkWrapped);
+        return sum;
+    };
+    auto address = BindlessPair(state, part(0u), part(1u));
+    for (const auto& hop : info.pointerHops) {
+        pair = readPointer(addLink(address, hop.offset, hop.immediate));
+        address = BindlessPair(state, part(0u), part(1u));
+    }
+    address = addLink(address, info.indirectOffset, info.indirectImmediate);
+    const auto inBounds = Unary(state, spv::OpLogicalNot, boolean, wrapped);
+    const auto unreadable = recording ? 0u : Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpLogicalAnd, boolean, readable, inBounds), Unary(state, spv::OpLogicalNot, boolean, read));
+    const auto counted = Binary(state, spv::OpLogicalAnd, boolean, read, inBounds);
+    const auto rejected = Binary(state, spv::OpLogicalOr, boolean, invalid, Binary(state, spv::OpLogicalAnd, boolean, readable, wrapped));
+    return {address, Select(state, u32, counted, ConstantU32(state, info.dwordCount), ConstantU32(state, 0u)), rejected, base, unreadable, Unary(state, spv::OpLogicalNot, boolean, counted)};
+}
+
+std::uint32_t BindlessSamplerClass(const SpirvEmitterState& state, const MemoryInfo& memory, const IrValue& inst) {
+    if (!ImageOpcodeInfoOf(inst.Opcode()).needsSampler) return BindlessImageAbi::NoSamplerClass;
+    const auto& samplers = state.program.Info().samplers;
+    if (memory.sampler >= samplers.size()) return BindlessImageAbi::NoSamplerClass;
+    return samplers[memory.sampler].table != NoTable ? BindlessImageAbi::TableSamplerClass : BindlessImageAbi::DirectSamplerClass;
+}
+
+struct BindlessInputs {
+    std::vector<std::uint32_t> scalars;
+    std::vector<const IrValue*> values;
+    bool indirect = false;
+};
+
+BindlessInputs BindlessInputsOf(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& memory) {
+    auto& state = ctx.state;
+    const auto& info = state.program.Info();
+    BindlessInputs inputs;
+    const auto column = [&](std::uint32_t source, std::size_t argument, std::uint32_t width) {
+        const auto found = BindlessColumnOf(ctx, inst, source, argument, width);
+        inputs.indirect = inputs.indirect || found.column->indirect;
+        inputs.scalars.push_back(source);
+        inputs.values.push_back(found.offset);
+        inputs.values.insert(inputs.values.end(), found.heap.begin(), found.heap.end());
+    };
+    inputs.scalars.push_back(memory.resource);
+    column(info.images.at(memory.resource).source, 0u, 8u);
+    const auto samplerClass = BindlessSamplerClass(state, memory, inst);
+    inputs.scalars.push_back(samplerClass);
+    if (samplerClass == BindlessImageAbi::TableSamplerClass) {
+        column(info.samplers.at(memory.sampler).source, 1u, 4u);
+    } else if (samplerClass == BindlessImageAbi::DirectSamplerClass) {
+        for (const auto* word : BindlessDirectSampler(ctx, inst)) inputs.values.push_back(word);
+    }
+    return inputs;
+}
+
+std::vector<std::uint32_t> BindlessKeyOf(SpirvValueEmitContext& ctx, const BindlessInputs& inputs) {
+    auto key = inputs.scalars;
+    for (const auto* value : inputs.values) key.push_back(ctx.Def(value));
+    return key;
+}
+
+std::uint32_t BindlessVector(SpirvEmitterState& state, std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint32_t w) {
+    const auto value = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4u), value, x, y, z, w);
+    return value;
+}
+
+std::uint32_t BindlessExtract(SpirvEmitterState& state, std::uint32_t vector, std::uint32_t index) {
+    const auto value = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), value, vector, index);
+    return value;
+}
+
+struct BindlessArguments {
+    SpirvBindlessProbe probe;
+    std::uint32_t addressed = 0;
+};
+
+BindlessArguments EmitBindlessArguments(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& memory, bool recording) {
+    auto& state = ctx.state;
+    const auto& info = state.program.Info();
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto image = EmitBindlessAddress(ctx, inst, BindlessColumnOf(ctx, inst, info.images.at(memory.resource).source, 0u, 8u), recording);
+    const auto samplerClass = BindlessSamplerClass(state, memory, inst);
+    auto samplerAddress = BdaConstant(state, 0u);
+    auto samplerCount = ConstantU32(state, 0u);
+    auto samplerWords = ConstantU32CompositeZero(state, 4u);
+    std::uint32_t samplerInvalid = 0u;
+    std::uint32_t samplerBase = 0u;
+    std::uint32_t samplerUnreadable = 0u;
+    std::uint32_t samplerRejected = 0u;
+    std::uint32_t addressed = 0u;
+    if (samplerClass == BindlessImageAbi::TableSamplerClass) {
+        const auto sampler = EmitBindlessAddress(ctx, inst, BindlessColumnOf(ctx, inst, info.samplers.at(memory.sampler).source, 1u, 4u), recording);
+        samplerAddress = sampler.address;
+        samplerCount = sampler.count;
+        samplerInvalid = sampler.invalid;
+        samplerBase = sampler.base;
+        samplerUnreadable = sampler.unreadable;
+        samplerRejected = sampler.rejected;
+        addressed = 1u;
+    } else if (samplerClass == BindlessImageAbi::DirectSamplerClass) {
+        const auto words = BindlessDirectSampler(ctx, inst);
+        const auto raw0 = ctx.Def(words[0]);
+        const auto reduction = Binary(state, spv::OpBitwiseAnd, u32, raw0, ConstantU32(state, 3u << 29u));
+        const auto word0 = Select(state, u32, Binary(state, spv::OpIEqual, boolean, reduction, ConstantU32(state, 3u << 29u)), Binary(state, spv::OpBitwiseAnd, u32, raw0, ConstantU32(state, ~(3u << 29u))), raw0);
+        samplerWords = BindlessVector(state, word0, ctx.Def(words[1]), ctx.Def(words[2]), ctx.Def(words[3]));
+    }
+    const auto id = ResourceMaterializer::BindlessInterfaceId(info.images.at(memory.resource), info.runtimeImageModes.at(memory.resource));
+    auto counts = Binary(state, spv::OpBitwiseOr, u32, image.count, Binary(state, spv::OpShiftLeftLogical, u32, samplerCount, ConstantU32(state, 4u)));
+    if (samplerRejected != 0u) counts = Binary(state, spv::OpBitwiseOr, u32, counts, Select(state, u32, samplerRejected, ConstantU32(state, BindlessSamplerRejected), ConstantU32(state, 0u)));
+    SpirvBindlessProbe probe;
+    probe.image = image.address;
+    probe.sampler = samplerAddress;
+    probe.samplerWords = samplerWords;
+    probe.extra = BindlessVector(state, ConstantU32(state, static_cast<std::uint32_t>(id)), ConstantU32(state, static_cast<std::uint32_t>(id >> 32u)), ConstantU32(state, samplerClass), counts);
+    probe.invalid = image.invalid;
+    probe.base = image.base;
+    if (samplerInvalid != 0u) {
+        const auto imageInvalid = image.invalid != 0u ? image.invalid : ConstantBool(state, false);
+        probe.invalid = Binary(state, spv::OpLogicalOr, boolean, imageInvalid, samplerInvalid);
+        probe.base = Select(state, TypeScalarU64(state), imageInvalid, image.base, samplerBase);
+    }
+    probe.unreadable = image.unreadable;
+    probe.samplerUnreadable = samplerUnreadable;
+    return {probe, addressed};
+}
+
+SpirvBindlessProbe EmitBindlessProbe(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& memory) {
+    auto& state = ctx.state;
+    const auto uvec4 = TypeU32Vector(state, 4u);
+    auto [probe, addressed] = EmitBindlessArguments(ctx, inst, memory, false);
+    probe.result = state.module.AllocateId();
+    state.module.AddFunction(spv::OpFunctionCall, uvec4, probe.result, state.bindlessProbeFunctions[addressed], probe.image, probe.sampler, probe.samplerWords, probe.extra, ConstantU32(state, 0u), ConstantBool(state, false));
+    return probe;
+}
+
+bool BindlessDominates(const SpirvEmitterState& state, const IrBlock* dominator, const IrBlock* block);
+
+SpirvBindlessProbe BindlessProbeFor(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& memory) {
+    auto& state = ctx.state;
+    if (!state.reuseBindlessProbes) return EmitBindlessProbe(ctx, inst, memory);
+    const auto key = BindlessKeyOf(ctx, BindlessInputsOf(ctx, inst, memory));
+    if (const auto found = state.bindlessHoisted.find(key); found != state.bindlessHoisted.end()) {
+        for (const auto& [block, probe] : found->second) {
+            if (BindlessDominates(state, block, state.currentBlock)) return probe;
+        }
+    }
+    if (state.bindlessProbeBlock != state.currentBlock) {
+        state.bindlessBlockProbes.clear();
+        state.bindlessProbeBlock = state.currentBlock;
+    }
+    if (const auto found = state.bindlessBlockProbes.find(key); found != state.bindlessBlockProbes.end()) return found->second;
+    return state.bindlessBlockProbes.emplace(key, EmitBindlessProbe(ctx, inst, memory)).first->second;
+}
+
+struct BindlessAccess {
+    std::uint32_t valid = 0;
+    std::uint32_t selector = 0;
+};
+
+BindlessAccess EmitBindlessAccess(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& memory) {
+    auto& state = ctx.state;
+    const auto addressed = BindlessSamplerClass(state, memory, inst) == BindlessImageAbi::TableSamplerClass ? 1u : 0u;
+    if (state.bindlessProbeFunctions[addressed] == 0 || state.bindlessLookupFunctions[addressed] == 0 || state.faultBufferVariable == 0) ctx.Fail(inst, "reads a bindless image without its lookup functions or fault buffer");
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto uvec4 = TypeU32Vector(state, 4u);
+    const auto probe = BindlessProbeFor(ctx, inst, memory);
+    const auto exec = ctx.Arg(inst, inst.ArgumentCount() - 1u);
+    const auto pc = ConstantU32(state, inst.Flags<MemoryFlags>().pc);
+    const auto status = Binary(state, spv::OpShiftRightLogical, u32, BindlessExtract(state, probe.result, 0u), ConstantU32(state, BindlessStatusShift));
+    auto unreadable = probe.unreadable;
+    if (probe.samplerUnreadable != 0u) {
+        const auto samplerNeeded = Binary(state, spv::OpLogicalAnd, boolean, probe.samplerUnreadable, Binary(state, spv::OpINotEqual, boolean, status, ConstantU32(state, BindlessNull)));
+        unreadable = unreadable != 0u ? Binary(state, spv::OpLogicalOr, boolean, unreadable, samplerNeeded) : samplerNeeded;
+    }
+    auto redo = Binary(state, spv::OpLogicalAnd, boolean, exec, Binary(state, spv::OpUGreaterThanEqual, boolean, status, ConstantU32(state, BindlessMiss)));
+    if (unreadable != 0u) redo = Binary(state, spv::OpLogicalAnd, boolean, redo, Unary(state, spv::OpLogicalNot, boolean, unreadable));
+    auto result = EmitValueOrDefaultIfCondition(state, redo, uvec4, probe.result, [&] {
+        const auto record = ConstantBool(state, true);
+        const auto looked = state.module.AllocateId();
+        state.module.AddFunction(spv::OpFunctionCall, uvec4, looked, state.bindlessLookupFunctions[addressed], probe.image, probe.sampler, probe.samplerWords, probe.extra, pc, record);
+        return looked;
+    });
+    if (unreadable != 0u) {
+        result = EmitValueOrDefaultIfCondition(state, Binary(state, spv::OpLogicalAnd, boolean, exec, unreadable), uvec4, result, [&] {
+            const auto read = EmitBindlessArguments(ctx, inst, memory, true).probe;
+            const auto record = ConstantBool(state, true);
+            const auto looked = state.module.AllocateId();
+            state.module.AddFunction(spv::OpFunctionCall, uvec4, looked, state.bindlessLookupFunctions[addressed], read.image, read.sampler, read.samplerWords, read.extra, pc, record);
+            return looked;
+        });
+    }
+    if (probe.invalid != 0u) {
+        EmitIfCondition(state, Binary(state, spv::OpLogicalAnd, boolean, exec, probe.invalid), [&] {
+            RecordBdaFaultWords(state, BindlessLow(state, probe.base), BindlessHigh(state, probe.base), ConstantU32(state, 0u), pc, BdaAbi::FaultReason::InvalidDescriptor);
+        });
+    }
+    const auto first = BindlessExtract(state, result, 0u);
+    BindlessAccess access;
+    access.valid = Binary(state, spv::OpIEqual, boolean, Binary(state, spv::OpShiftRightLogical, u32, first, ConstantU32(state, BindlessStatusShift)), ConstantU32(state, BindlessOk));
+    access.selector = BindlessExtract(state, result, 1u);
+    state.tableAccess = {};
+    state.tableAccess.bindless = true;
+    state.tableAccess.element = Binary(state, spv::OpBitwiseAnd, u32, first, ConstantU32(state, BindlessImageAbi::SlotMask));
+    DecorateTableNonUniform(state, state.tableAccess.element);
+    state.tableAccess.dword3 = BindlessExtract(state, result, 2u);
+    const bool swizzled = inst.Opcode() != IrOpcode::ImageQueryDimensions && inst.Opcode() != IrOpcode::ImageQueryLod && ImageOpcodeInfoOf(inst.Opcode()).access != ImageAccess::Atomic;
+    for (std::uint32_t component = 0u; swizzled && component < state.tableAccess.swizzle.size(); ++component) {
+        const auto selector = Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpShiftRightLogical, u32, state.tableAccess.dword3, ConstantU32(state, component * 3u)), ConstantU32(state, 7u));
+        state.tableAccess.swizzle[component] = DecodeSwizzleSelector(state, selector);
+    }
+    if (BindlessSamplerClass(state, memory, inst) != BindlessImageAbi::NoSamplerClass) {
+        state.tableAccess.samplerElement = BindlessExtract(state, result, 3u);
+        DecorateTableNonUniform(state, state.tableAccess.samplerElement);
+    }
+    state.tableAccess.active = true;
+    return access;
+}
+
+std::uint32_t BindlessHash(SpirvEmitterState& state, std::span<const std::uint32_t> key) {
+    namespace Table = DeviceImageTableAbi;
+    const auto u32 = TypeU32(state);
+    const auto constant = [&](std::uint32_t value) { return ConstantU32(state, value); };
+    const auto rotate = [&](std::uint32_t value, std::uint32_t bits) {
+        return Binary(state, spv::OpBitwiseOr, u32, Binary(state, spv::OpShiftLeftLogical, u32, value, constant(bits)), Binary(state, spv::OpShiftRightLogical, u32, value, constant(32u - bits)));
+    };
+    auto hash = constant(Table::HashSeed);
+    for (const auto word : key) {
+        const auto mixed = Binary(state, spv::OpIMul, u32, rotate(Binary(state, spv::OpIMul, u32, word, constant(Table::HashC1)), 15u), constant(Table::HashC2));
+        hash = Binary(state, spv::OpIAdd, u32, Binary(state, spv::OpIMul, u32, rotate(Binary(state, spv::OpBitwiseXor, u32, hash, mixed), 13u), constant(5u)), constant(Table::HashRound));
+    }
+    const auto shiftXor = [&](std::uint32_t value, std::uint32_t bits) { return Binary(state, spv::OpBitwiseXor, u32, value, Binary(state, spv::OpShiftRightLogical, u32, value, constant(bits))); };
+    hash = Binary(state, spv::OpBitwiseXor, u32, hash, constant(Table::KeyWords * 4u));
+    hash = Binary(state, spv::OpIMul, u32, shiftXor(hash, 16u), constant(Table::HashMix1));
+    hash = Binary(state, spv::OpIMul, u32, shiftXor(hash, 13u), constant(Table::HashMix2));
+    return shiftXor(hash, 16u);
+}
+
+std::uint32_t BindlessPhysicalPointer(SpirvEmitterState& state, std::uint32_t base, std::uint32_t word) {
+    const auto pointer = state.module.AllocateId();
+    const auto address = Binary(state, spv::OpIAdd, TypeScalarU64(state), base, BindlessWide(state, Binary(state, spv::OpShiftLeftLogical, TypeU32(state), word, ConstantU32(state, 2u))));
+    state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, address);
+    return pointer;
+}
+
+std::uint32_t BindlessPhysicalLoad(SpirvEmitterState& state, std::uint32_t base, std::uint32_t word) {
+    base = BdaReadAddress(state, base, Binary(state, spv::OpINotEqual, TypeBool(state), base, BdaConstant(state, 0u)));
+    const auto value = state.module.AllocateId();
+    state.module.AddFunction(spv::OpLoad, TypeU32(state), value, BindlessPhysicalPointer(state, base, word), spv::MemoryAccessAlignedMask, 4u);
+    return value;
+}
+
+std::uint32_t BindlessHeaderWord(SpirvEmitterState& state, std::uint32_t index) {
+    const auto pointer = state.module.AllocateId();
+    state.module.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state), pointer, state.bindlessHeaderVariable, ConstantU32(state, 0u), ConstantU32(state, index));
+    const auto value = state.module.AllocateId();
+    state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
+    return value;
+}
+
+std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool addressed) {
+    namespace Table = DeviceImageTableAbi;
+    const auto u32 = TypeU32(state);
+    const auto u64 = TypeScalarU64(state);
+    const auto uvec4 = TypeU32Vector(state, 4u);
+    const auto boolean = TypeBool(state);
+    const auto constant = [&](std::uint32_t value) { return ConstantU32(state, value); };
+    const auto binary = [&](std::uint32_t op, std::uint32_t type, std::uint32_t left, std::uint32_t right) { return Binary(state, op, type, left, right); };
+    const auto equal = [&](std::uint32_t left, std::uint32_t right) { return binary(spv::OpIEqual, boolean, left, right); };
+    const auto both = [&](std::uint32_t left, std::uint32_t right) { return binary(spv::OpLogicalAnd, boolean, left, right); };
+    const auto either = [&](std::uint32_t left, std::uint32_t right) { return binary(spv::OpLogicalOr, boolean, left, right); };
+    const auto negate = [&](std::uint32_t value) { return Unary(state, spv::OpLogicalNot, boolean, value); };
+    const auto load = [&](std::uint32_t variable, std::uint32_t type) {
+        const auto value = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, type, value, variable);
+        return value;
+    };
+    const auto function = state.module.AllocateId();
+    state.module.AddName(function, std::string(full ? "bindless_lookup" : "bindless_probe") + (addressed ? "_table_sampler" : ""));
+    state.module.AddFunction(spv::OpFunction, uvec4, function, spv::FunctionControlDontInlineMask, state.module.Type(spv::OpTypeFunction, uvec4, u64, u64, uvec4, uvec4, u32, boolean));
+    const auto image = state.module.AllocateId();
+    const auto sampler = state.module.AllocateId();
+    const auto samplerParameter = state.module.AllocateId();
+    const auto extra = state.module.AllocateId();
+    const auto pc = state.module.AllocateId();
+    const auto record = state.module.AllocateId();
+    state.module.AddFunction(spv::OpFunctionParameter, u64, image);
+    state.module.AddFunction(spv::OpFunctionParameter, u64, sampler);
+    state.module.AddFunction(spv::OpFunctionParameter, uvec4, samplerParameter);
+    state.module.AddFunction(spv::OpFunctionParameter, uvec4, extra);
+    state.module.AddFunction(spv::OpFunctionParameter, u32, pc);
+    state.module.AddFunction(spv::OpFunctionParameter, boolean, record);
+    EmitLabel(state, state.module.AllocateId());
+    const auto stepVariable = state.module.AllocateId();
+    const auto doneVariable = state.module.AllocateId();
+    const auto foundVariable = state.module.AllocateId();
+    state.module.AddFunction(spv::OpVariable, TypePointer(state, spv::StorageClassFunction, u32), stepVariable, spv::StorageClassFunction);
+    state.module.AddFunction(spv::OpVariable, TypePointer(state, spv::StorageClassFunction, boolean), doneVariable, spv::StorageClassFunction);
+    state.module.AddFunction(spv::OpVariable, TypePointer(state, spv::StorageClassFunction, uvec4), foundVariable, spv::StorageClassFunction);
+    const auto hashVariable = full ? state.module.AllocateId() : 0u;
+    const auto claimVariable = full ? state.module.AllocateId() : 0u;
+    const auto settledVariable = full ? state.module.AllocateId() : 0u;
+    if (full) {
+        state.module.AddFunction(spv::OpVariable, TypePointer(state, spv::StorageClassFunction, u32), hashVariable, spv::StorageClassFunction);
+        state.module.AddFunction(spv::OpVariable, TypePointer(state, spv::StorageClassFunction, boolean), claimVariable, spv::StorageClassFunction);
+        state.module.AddFunction(spv::OpVariable, TypePointer(state, spv::StorageClassFunction, boolean), settledVariable, spv::StorageClassFunction);
+        state.module.AddFunction(spv::OpStore, hashVariable, constant(0u));
+    }
+    const auto counts = BindlessExtract(state, extra, 3u);
+    const auto imageCount = binary(spv::OpBitwiseAnd, u32, counts, constant(0xfu));
+    const auto samplerCount = binary(spv::OpBitwiseAnd, u32, binary(spv::OpShiftRightLogical, u32, counts, constant(4u)), constant(0xfu));
+    const auto read = [&](std::uint32_t address, std::uint32_t count, std::uint32_t dwords, std::array<std::uint32_t, 8>& words) {
+        if (full) {
+            const auto span = state.bdaSpanReadFunctions[0][0];
+            for (std::uint32_t quad = 0; quad < dwords / 4u; ++quad) {
+                if (span != 0u) {
+                    const auto first = constant(quad * 4u);
+                    const auto clamped = Select(state, u32, binary(spv::OpUGreaterThan, boolean, count, first), binary(spv::OpISub, u32, count, first), constant(0u));
+                    const auto limited = Select(state, u32, binary(spv::OpUGreaterThan, boolean, clamped, constant(4u)), constant(4u), clamped);
+                    const auto used = binary(spv::OpISub, u32, binary(spv::OpShiftLeftLogical, u32, constant(1u), limited), constant(1u));
+                    const auto values = EmitValueOrDefaultIfCondition(state, binary(spv::OpINotEqual, boolean, used, constant(0u)), uvec4, ConstantU32CompositeZero(state, 4u), [&] {
+                        const auto loaded = state.module.AllocateId();
+                        state.module.AddFunction(spv::OpFunctionCall, uvec4, loaded, span, address, constant(quad * 16u), used, pc);
+                        return loaded;
+                    });
+                    for (std::uint32_t dword = 0; dword < 4u; ++dword) words[quad * 4u + dword] = BindlessExtract(state, values, dword);
+                    continue;
+                }
+                for (std::uint32_t dword = 0; dword < 4u; ++dword) {
+                    const auto index = quad * 4u + dword;
+                    words[index] = EmitValueOrZeroIfCondition(state, binary(spv::OpULessThan, boolean, constant(index), count), [&] {
+                        const auto pair = state.module.AllocateId();
+                        state.module.AddFunction(spv::OpFunctionCall, TypeU32Vector(state, 2u), pair, state.bdaDwordReadFunctions[0][0], binary(spv::OpIAdd, u64, address, BdaConstant(state, index * 4u)), pc);
+                        return BindlessExtract(state, pair, 0u);
+                    });
+                }
+            }
+            return ConstantBool(state, true);
+        }
+        if (state.bdaProbeFunction == 0u) {
+            for (std::uint32_t dword = 0; dword < dwords; ++dword) words[dword] = constant(0u);
+            return binary(spv::OpIEqual, boolean, count, constant(0u));
+        }
+        const auto present = binary(spv::OpINotEqual, boolean, count, constant(0u));
+        const auto physical = EmitValueOrDefaultIfCondition(state, present, u64, BdaConstant(state, 0u), [&] {
+            const auto found = state.module.AllocateId();
+            state.module.AddFunction(spv::OpFunctionCall, u64, found, state.bdaProbeFunction, address, binary(spv::OpShiftLeftLogical, u32, count, constant(2u)), pc);
+            return found;
+        });
+        const auto usable = either(negate(present), both(binary(spv::OpINotEqual, boolean, physical, BdaConstant(state, 0u)), binary(spv::OpIEqual, boolean, binary(spv::OpBitwiseAnd, u64, physical, BdaConstant(state, 3u)), BdaConstant(state, 0u))));
+        for (std::uint32_t dword = 0; dword < dwords; ++dword) {
+            words[dword] = EmitValueOrZeroIfCondition(state, both(usable, binary(spv::OpULessThan, boolean, constant(dword), count)), [&] { return BindlessPhysicalLoad(state, physical, constant(dword)); });
+        }
+        return usable;
+    };
+    std::array<std::uint32_t, 8> words{};
+    const auto imageUsable = read(image, imageCount, 8u, words);
+    auto null = either(equal(imageCount, constant(0u)), both(equal(words[0], constant(0u)), equal(binary(spv::OpBitwiseAnd, u32, words[1], constant(0xffu)), constant(0u))));
+    auto unbound = equal(imageCount, constant(Table::DescriptorWords));
+    for (const auto word : words) unbound = both(unbound, equal(word, constant(0xffffffffu)));
+    null = either(null, unbound);
+    std::array<std::uint32_t, 8> samplerRead{};
+    const auto samplerUsable = addressed ? read(sampler, Select(state, u32, both(imageUsable, null), constant(0u), samplerCount), 4u, samplerRead) : ConstantBool(state, true);
+    std::array<std::uint32_t, Table::KeyWords> key{};
+    for (std::uint32_t word = 0; word < Table::DescriptorWords; ++word) {
+        const auto mask = BindlessImageAbi::MaskedDescriptorWord(word, 0xffffffffu);
+        key[word] = mask == 0xffffffffu ? words[word] : binary(spv::OpBitwiseAnd, u32, words[word], constant(mask));
+    }
+    key[Table::InterfaceWord] = BindlessExtract(state, extra, 0u);
+    key[Table::InterfaceWord + 1u] = BindlessExtract(state, extra, 1u);
+    key[Table::SamplerClassWord] = BindlessExtract(state, extra, 2u);
+    for (std::uint32_t word = 0; word < Table::SamplerWords; ++word) key[Table::SamplerWord + word] = addressed ? samplerRead[word] : BindlessExtract(state, samplerParameter, word);
+    const auto slow = negate(both(imageUsable, samplerUsable));
+    if (addressed) null = either(null, binary(spv::OpINotEqual, boolean, binary(spv::OpBitwiseAnd, u32, counts, constant(BindlessSamplerRejected)), constant(0u)));
+    state.module.AddFunction(spv::OpStore, foundVariable, ConstantU32CompositeZero(state, 4u));
+    EmitIfCondition(state, both(negate(slow), negate(null)), [&] {
+        const auto hash = BindlessHash(state, key);
+        if (full) state.module.AddFunction(spv::OpStore, hashVariable, hash);
+        const auto table = BindlessPair(state, BindlessHeaderWord(state, Table::HeaderTableLow), BindlessHeaderWord(state, Table::HeaderTableHigh));
+        const auto mask = BindlessHeaderWord(state, Table::HeaderMask);
+        const auto home = binary(spv::OpBitwiseAnd, u32, hash, mask);
+        state.module.AddFunction(spv::OpStore, stepVariable, constant(0u));
+        state.module.AddFunction(spv::OpStore, doneVariable, ConstantBool(state, false));
+        const auto loopHeader = state.module.AllocateId();
+        const auto body = state.module.AllocateId();
+        const auto continuation = state.module.AllocateId();
+        const auto merge = state.module.AllocateId();
+        state.module.AddFunction(spv::OpBranch, loopHeader);
+        EmitLabel(state, loopHeader);
+        const auto step = load(stepVariable, u32);
+        const auto done = load(doneVariable, boolean);
+        const auto searching = both(negate(done), binary(spv::OpULessThan, boolean, step, constant(Table::ProbeSteps)));
+        state.module.AddFunction(spv::OpLoopMerge, merge, continuation, spv::LoopControlMaskNone);
+        state.module.AddFunction(spv::OpBranchConditional, searching, body, merge);
+        EmitLabel(state, body);
+        const auto bucket = binary(spv::OpIMul, u32, binary(spv::OpBitwiseAnd, u32, binary(spv::OpIAdd, u32, home, step), mask), constant(Table::BucketWords));
+        const auto at = [&](std::uint32_t word) { return BindlessPhysicalLoad(state, table, binary(spv::OpIAdd, u32, bucket, constant(word))); };
+        const auto live = equal(at(Table::StateWord), constant(Table::LiveState));
+        auto same = live;
+        for (std::uint32_t word = 0; word < Table::KeyWords; ++word) same = both(same, equal(at(word), key[word]));
+        const auto hit = BindlessVector(state, at(Table::SlotWord), at(Table::ModeWord), at(Table::FaultWord), binary(spv::OpIAdd, u32, at(Table::SamplerSlotWord), constant(1u)));
+        const auto previous = load(foundVariable, uvec4);
+        const auto selector = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 4u), selector, same, same, same, same);
+        state.module.AddFunction(spv::OpStore, foundVariable, Select(state, uvec4, selector, hit, previous));
+        state.module.AddFunction(spv::OpStore, doneVariable, either(negate(live), same));
+        state.module.AddFunction(spv::OpBranch, continuation);
+        EmitLabel(state, continuation);
+        state.module.AddFunction(spv::OpStore, stepVariable, binary(spv::OpIAdd, u32, step, constant(1u)));
+        state.module.AddFunction(spv::OpBranch, loopHeader);
+        EmitLabel(state, merge);
+    });
+    const auto found = load(foundVariable, uvec4);
+    const auto present = binary(spv::OpINotEqual, boolean, BindlessExtract(state, found, 3u), constant(0u));
+    const auto fault = BindlessExtract(state, found, 2u);
+    const auto refused = binary(spv::OpINotEqual, boolean, fault, constant(0u));
+    auto status = Select(state, u32, refused, constant(BindlessRefused), constant(BindlessOk));
+    status = Select(state, u32, present, status, constant(BindlessMiss));
+    status = Select(state, u32, null, constant(BindlessNull), status);
+    status = Select(state, u32, slow, constant(BindlessSlow), status);
+    if (full) {
+        EmitIfCondition(state, both(record, equal(status, constant(BindlessMiss))), [&] {
+            const auto seen = BindlessPair(state, BindlessHeaderWord(state, Table::HeaderSeenLow), BindlessHeaderWord(state, Table::HeaderSeenHigh));
+            const auto seenSlots = BindlessHeaderWord(state, Table::HeaderSeenSlots);
+            auto tag = constant(Table::SeenTagSeed);
+            for (const auto word : key) tag = binary(spv::OpIMul, u32, binary(spv::OpBitwiseXor, u32, tag, word), constant(Table::SeenTagPrime));
+            tag = binary(spv::OpBitwiseOr, u32, tag, constant(1u));
+            const auto unset = equal(seenSlots, constant(0u));
+            state.module.AddFunction(spv::OpStore, claimVariable, unset);
+            state.module.AddFunction(spv::OpStore, settledVariable, unset);
+            state.module.AddFunction(spv::OpStore, stepVariable, constant(0u));
+            const auto seenHash = load(hashVariable, u32);
+            const auto seenMask = binary(spv::OpISub, u32, seenSlots, constant(1u));
+            const auto seenHeader = state.module.AllocateId();
+            const auto seenBody = state.module.AllocateId();
+            const auto seenContinue = state.module.AllocateId();
+            const auto seenMerge = state.module.AllocateId();
+            state.module.AddFunction(spv::OpBranch, seenHeader);
+            EmitLabel(state, seenHeader);
+            const auto seenStep = load(stepVariable, u32);
+            const auto settled = load(settledVariable, boolean);
+            const auto probing = both(negate(settled), binary(spv::OpULessThan, boolean, seenStep, constant(Table::SeenProbeSteps)));
+            state.module.AddFunction(spv::OpLoopMerge, seenMerge, seenContinue, spv::LoopControlMaskNone);
+            state.module.AddFunction(spv::OpBranchConditional, probing, seenBody, seenMerge);
+            EmitLabel(state, seenBody);
+            const auto slotIndex = binary(spv::OpBitwiseAnd, u32, binary(spv::OpIAdd, u32, seenHash, seenStep), seenMask);
+            const auto current = state.module.AllocateId();
+            state.module.AddFunction(spv::OpAtomicLoad, u32, current, BindlessPhysicalPointer(state, seen, slotIndex), constant(spv::ScopeDevice), constant(spv::MemorySemanticsMaskNone));
+            const auto previous = EmitValueOrDefaultIfCondition(state, equal(current, constant(0u)), u32, current, [&] {
+                const auto exchanged = state.module.AllocateId();
+                state.module.AddFunction(spv::OpAtomicCompareExchange, u32, exchanged, BindlessPhysicalPointer(state, seen, slotIndex), constant(spv::ScopeDevice), constant(spv::MemorySemanticsMaskNone), constant(spv::MemorySemanticsMaskNone), tag, constant(0u));
+                return exchanged;
+            });
+            const auto won = equal(previous, constant(0u));
+            state.module.AddFunction(spv::OpStore, claimVariable, won);
+            state.module.AddFunction(spv::OpStore, settledVariable, either(won, equal(previous, tag)));
+            state.module.AddFunction(spv::OpBranch, seenContinue);
+            EmitLabel(state, seenContinue);
+            state.module.AddFunction(spv::OpStore, stepVariable, binary(spv::OpIAdd, u32, seenStep, constant(1u)));
+            state.module.AddFunction(spv::OpBranch, seenHeader);
+            EmitLabel(state, seenMerge);
+            const auto report = either(load(claimVariable, boolean), negate(load(settledVariable, boolean)));
+            EmitIfCondition(state, report, [&] {
+                const auto ring = BindlessPair(state, BindlessHeaderWord(state, Table::HeaderRingLow), BindlessHeaderWord(state, Table::HeaderRingHigh));
+                const auto capacity = BindlessHeaderWord(state, Table::HeaderRingCapacity);
+                const auto index = state.module.AllocateId();
+                state.module.AddFunction(spv::OpAtomicIAdd, u32, index, BindlessPhysicalPointer(state, ring, constant(Table::RingCountWord)), constant(spv::ScopeDevice), constant(spv::MemorySemanticsMaskNone), constant(1u));
+                EmitIfCondition(state, binary(spv::OpULessThan, boolean, index, capacity), [&] {
+                    const auto first = binary(spv::OpIAdd, u32, constant(Table::RingRecordsWord), binary(spv::OpIMul, u32, index, constant(Table::RecordWords)));
+                    const auto store = [&](std::uint32_t word, std::uint32_t value) {
+                        state.module.AddFunction(spv::OpStore, BindlessPhysicalPointer(state, ring, binary(spv::OpIAdd, u32, first, constant(word))), value, spv::MemoryAccessAlignedMask, 4u);
+                    };
+                    for (std::uint32_t word = 0; word < Table::KeyWords; ++word) store(word, key[word]);
+                    store(Table::RecordPcWord, pc);
+                });
+            });
+        });
+        EmitIfCondition(state, both(record, equal(status, constant(BindlessRefused))), [&] {
+            RecordBdaFaultWords(state, BindlessLow(state, image), BindlessHigh(state, image), binary(spv::OpISub, u32, fault, constant(1u)), pc, BdaAbi::FaultReason::BindlessRefused);
+        });
+    }
+    const auto ok = equal(status, constant(BindlessOk));
+    const auto slot = Select(state, u32, ok, binary(spv::OpBitwiseAnd, u32, BindlessExtract(state, found, 0u), constant(BindlessImageAbi::SlotMask)), constant(0u));
+    const auto samplerSlot = Select(state, u32, ok, binary(spv::OpBitwiseAnd, u32, binary(spv::OpISub, u32, BindlessExtract(state, found, 3u), constant(1u)), constant(BindlessImageAbi::SlotMask)), constant(0u));
+    const auto result = BindlessVector(state, binary(spv::OpBitwiseOr, u32, binary(spv::OpShiftLeftLogical, u32, status, constant(BindlessStatusShift)), slot), Select(state, u32, ok, BindlessExtract(state, found, 1u), constant(InvalidTableSelector)), words[3], samplerSlot);
+    state.module.AddFunction(spv::OpReturnValue, result);
+    state.module.AddFunction(spv::OpFunctionEnd);
+    return function;
+}
+
+std::unordered_map<const IrBlock*, std::uint32_t> BindlessLoopComponents(const IrProgram& program) {
+    const auto& order = program.BlockOrder();
+    std::unordered_map<const IrBlock*, std::uint32_t> index;
+    for (std::uint32_t at = 0; at < order.size(); ++at) index.emplace(order[at], at);
+    std::vector<std::uint32_t> number(order.size(), 0u);
+    std::vector<std::uint32_t> low(order.size(), 0u);
+    std::vector<bool> stacked(order.size(), false);
+    std::vector<std::uint32_t> stack;
+    std::unordered_map<const IrBlock*, std::uint32_t> cyclic;
+    std::uint32_t components = 0;
+    std::uint32_t counter = 0;
+    struct Frame {
+        std::uint32_t block;
+        std::size_t next;
+    };
+    for (std::uint32_t root = 0; root < order.size(); ++root) {
+        if (number[root] != 0u) continue;
+        std::vector<Frame> frames{{root, 0u}};
+        number[root] = low[root] = ++counter;
+        stack.push_back(root);
+        stacked[root] = true;
+        while (!frames.empty()) {
+            auto& frame = frames.back();
+            const auto& successors = order[frame.block]->Successors();
+            if (frame.next < successors.size()) {
+                const auto found = index.find(successors[frame.next++]);
+                if (found == index.end()) continue;
+                const auto successor = found->second;
+                if (number[successor] == 0u) {
+                    number[successor] = low[successor] = ++counter;
+                    stack.push_back(successor);
+                    stacked[successor] = true;
+                    frames.push_back({successor, 0u});
+                } else if (stacked[successor]) {
+                    low[frame.block] = std::min(low[frame.block], number[successor]);
+                }
+                continue;
+            }
+            const auto block = frame.block;
+            frames.pop_back();
+            if (!frames.empty()) low[frames.back().block] = std::min(low[frames.back().block], low[block]);
+            if (low[block] != number[block]) continue;
+            std::vector<std::uint32_t> component;
+            for (;;) {
+                const auto member = stack.back();
+                stack.pop_back();
+                stacked[member] = false;
+                component.push_back(member);
+                if (member == block) break;
+            }
+            const auto& own = order[block]->Successors();
+            const bool selfLoop = std::find(own.begin(), own.end(), order[block]) != own.end();
+            if (component.size() > 1u || selfLoop) {
+                for (const auto member : component) cyclic.emplace(order[member], components);
+                ++components;
+            }
+        }
+    }
+    return cyclic;
+}
+
+bool BindlessDominates(const SpirvEmitterState& state, const IrBlock* dominator, const IrBlock* block) {
+    while (block != nullptr) {
+        if (block == dominator) return true;
+        const auto found = state.bindlessDominators.find(block);
+        if (found == state.bindlessDominators.end() || found->second == block) return false;
+        block = found->second;
+    }
+    return false;
+}
+
+void PlanBindlessHoists(SpirvValueEmitContext& ctx) {
+    auto& state = ctx.state;
+    state.bindlessHoistPlanned = true;
+    const auto& order = state.program.BlockOrder();
+    if (order.empty() || !order.front()->Predecessors().empty()) return;
+    std::vector<const IrBlock*> postorder;
+    std::unordered_map<const IrBlock*, std::uint32_t> number;
+    std::vector<std::pair<const IrBlock*, std::size_t>> stack{{order.front(), 0u}};
+    std::unordered_map<const IrBlock*, bool> seen{{order.front(), true}};
+    while (!stack.empty()) {
+        auto& [block, next] = stack.back();
+        const auto& successors = block->Successors();
+        if (next < successors.size()) {
+            const IrBlock* successor = successors[next++];
+            if (!seen[successor]) {
+                seen[successor] = true;
+                stack.push_back({successor, 0u});
+            }
+            continue;
+        }
+        number[block] = static_cast<std::uint32_t>(postorder.size());
+        postorder.push_back(block);
+        stack.pop_back();
+    }
+    auto& idom = state.bindlessDominators;
+    idom[order.front()] = order.front();
+    const auto intersect = [&](const IrBlock* left, const IrBlock* right) {
+        while (left != right) {
+            while (number.at(left) < number.at(right)) left = idom.at(left);
+            while (number.at(right) < number.at(left)) right = idom.at(right);
+        }
+        return left;
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (auto at = postorder.rbegin(); at != postorder.rend(); ++at) {
+            const IrBlock* block = *at;
+            if (block == order.front()) continue;
+            const IrBlock* chosen = nullptr;
+            for (const IrBlock* predecessor : block->Predecessors()) {
+                if (!idom.contains(predecessor)) continue;
+                chosen = chosen == nullptr ? predecessor : intersect(predecessor, chosen);
+            }
+            if (chosen != nullptr && (!idom.contains(block) || idom.at(block) != chosen)) {
+                idom[block] = chosen;
+                changed = true;
+            }
+        }
+    }
+    const auto components = BindlessLoopComponents(state.program);
+    const auto writesGuestMemory = [](IrOpcode opcode) {
+        const auto buffer = BufferAccessOf(opcode);
+        const auto address = AddressOpcodeInfoOf(opcode).access;
+        const auto image = ImageOpcodeInfoOf(opcode).access;
+        return buffer == BufferAccess::Write || buffer == BufferAccess::Atomic || address == AddressAccess::Write || address == AddressAccess::Atomic || image == ImageAccess::Write || image == ImageAccess::Atomic || opcode == IrOpcode::Barrier;
+    };
+    std::unordered_set<const IrBlock*> writeBlocks;
+    for (const IrBlock* candidate : order) {
+        for (const IrValue* inst : candidate->Instructions()) {
+            if (writesGuestMemory(inst->Opcode())) {
+                writeBlocks.insert(candidate);
+                break;
+            }
+        }
+    }
+    const auto hasWriteBetween = [&](const IrBlock* from, const IrBlock* to) {
+        if (writeBlocks.empty()) return false;
+        if (writeBlocks.contains(to)) return true;
+        std::vector<const IrBlock*> work;
+        std::unordered_set<const IrBlock*> visited{to};
+        for (const IrBlock* pred : to->Predecessors()) {
+            if (pred != from && visited.insert(pred).second) work.push_back(pred);
+        }
+        while (!work.empty()) {
+            const IrBlock* current = work.back();
+            work.pop_back();
+            if (writeBlocks.contains(current)) return true;
+            for (const IrBlock* pred : current->Predecessors()) {
+                if (pred != from && visited.insert(pred).second) work.push_back(pred);
+            }
+        }
+        return false;
+    };
+    const auto& info = state.program.Info();
+    const auto stage = state.program.Resources().stage;
+    for (const IrBlock* block : order) {
+        const auto member = components.find(block);
+        if (member == components.end()) continue;
+        const auto component = member->second;
+        const IrBlock* target = block;
+        while (target != nullptr && components.contains(target) && components.at(target) == component) {
+            const auto found = idom.find(target);
+            target = found == idom.end() || found->second == target ? nullptr : found->second;
+        }
+        if (target == nullptr || hasWriteBetween(target, block)) continue;
+        for (const IrValue* inst : block->Instructions()) {
+            if (ImageOpcodeInfoOf(inst->Opcode()).access == ImageAccess::None) continue;
+            const auto& memory = ctx.Memory(*inst);
+            if (!ResourceMaterializer::BindlessImage(info, stage, memory.resource)) continue;
+            const auto inputs = BindlessInputsOf(ctx, *inst, memory);
+            const auto available = [&](const IrValue* value) {
+                const IrValue* resolved = value->Resolve();
+                return resolved->HasImmediate() || (resolved->Parent() != nullptr && BindlessDominates(state, resolved->Parent(), target));
+            };
+            const bool hoist = !inputs.indirect && std::all_of(inputs.values.begin(), inputs.values.end(), available);
+            if (!hoist) continue;
+            state.bindlessHoistAt[target].push_back(inst);
+        }
+    }
+}
+
+}
+
+void DefineBindlessFunctions(SpirvEmitterState& state) {
+    if (!state.bindlessImages) return;
+    if (state.bindlessHeaderVariable == 0u || state.bdaDwordReadFunctions[0][0] == 0u || state.bdaFaultFunction == 0u) throw std::runtime_error("bindless images need the heap header, the BDA read functions and the fault buffer");
+    const auto& info = state.program.Info();
+    const auto stage = state.program.Resources().stage;
+    bool tableSamplers = false;
+    for (const auto& pair : info.sampledPairs) tableSamplers = tableSamplers || (ResourceMaterializer::BindlessImage(info, stage, pair.image) && info.samplers.at(pair.sampler).table != NoTable);
+    state.bindlessProbeFunctions[0] = DefineBindlessLookup(state, false, false);
+    state.bindlessLookupFunctions[0] = DefineBindlessLookup(state, true, false);
+    if (!tableSamplers) return;
+    state.bindlessProbeFunctions[1] = DefineBindlessLookup(state, false, true);
+    state.bindlessLookupFunctions[1] = DefineBindlessLookup(state, true, true);
+}
+
+void EmitBindlessEntryProbes(SpirvValueEmitContext& ctx) {
+    auto& state = ctx.state;
+    if (!state.bindlessImages || !state.reuseBindlessProbes) return;
+    if (!state.bindlessHoistPlanned) PlanBindlessHoists(ctx);
+    const auto planned = state.bindlessHoistAt.find(state.currentBlock);
+    if (planned == state.bindlessHoistAt.end()) return;
+    for (const IrValue* inst : planned->second) {
+        const auto& memory = ctx.Memory(*inst);
+        const auto key = BindlessKeyOf(ctx, BindlessInputsOf(ctx, *inst, memory));
+        auto& probes = state.bindlessHoisted[key];
+        if (std::any_of(probes.begin(), probes.end(), [&](const auto& probe) { return BindlessDominates(state, probe.first, state.currentBlock); })) continue;
+        probes.emplace_back(state.currentBlock, EmitBindlessProbe(ctx, *inst, memory));
+    }
 }
 
 void EmitImageOperation(SpirvModule& module, const IrValue& value, std::uint32_t resultId) {
@@ -2854,7 +4846,10 @@ bool SameImageModeForInstruction(const IrValue& inst, const MemoryInfo& memory, 
         return false;
     }
     const auto opcode = inst.Opcode();
-    if (ImageOpcodeInfoOf(opcode).access == ImageAccess::Atomic || opcode == IrOpcode::ImageQueryDimensions) {
+    if (ImageOpcodeInfoOf(opcode).access == ImageAccess::Atomic) {
+        return NarrowImageAtomicBits(a) == NarrowImageAtomicBits(b);
+    }
+    if (opcode == IrOpcode::ImageQueryDimensions) {
         return true;
     }
     if (opcode == IrOpcode::ImageQueryLod) {
@@ -2872,7 +4867,7 @@ bool SameImageModeForInstruction(const IrValue& inst, const MemoryInfo& memory, 
         return a.conversionFormat == b.conversionFormat && (a.conversionFormat == IrBufferFormat::Invalid || a.shaderSwizzle == b.shaderSwizzle);
     }
     if (opcode == IrOpcode::ImageWrite) {
-        if (a.mipMode != b.mipMode) {
+        if (a.mipMode != b.mipMode || (memory.imageByElements != 0u && a.byTexelBytes != b.byTexelBytes)) {
             return false;
         }
         if (memory.imagePacked) {
@@ -2889,49 +4884,31 @@ bool SameImageModeForInstruction(const IrValue& inst, const MemoryInfo& memory, 
     return false;
 }
 
-void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
+std::uint32_t DirectImageModeSelector(SpirvEmitterState& state, std::uint32_t resource) {
+    if (state.registrationModules || !state.runtimeImageHeaps) return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageBase + resource * PipelineSpecialization::ImageWords, 0u);
+    const auto flags = RuntimeImageDword(state, resource, offsetof(RuntimeAbi::ResourceMetadata, flags) / sizeof(std::uint32_t));
+    return EmitAndConstant(state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), flags, ConstantU32(state, 1u)), RuntimeAbi::ImageModeMask);
+}
+
+void EmitCheckedImageMode(SpirvValueEmitContext& ctx, const IrValue& inst, const ImageResource& mode) {
     auto& state = ctx.state;
     const auto& memory = ctx.Memory(inst);
-    const auto& base = ImageResourceOf(state, memory);
-    const auto imageInfo = ImageOpcodeInfoOf(inst.Opcode());
-    const auto& samplers = state.program.Info().samplers;
-    const bool tableSampler = imageInfo.needsSampler && memory.sampler < samplers.size() && samplers[memory.sampler].table != NoTable;
-    const bool tables = base.table != NoTable || tableSampler;
-    const auto modes = base.table != NoTable ? state.program.Info().runtimeImageModes.at(memory.resource) : ResourceMaterializer::RuntimeImageModes(base);
-    std::uint32_t tableSelector = 0u;
-    std::uint32_t samplerGuard = 0u;
-    if (tables) {
-        const auto access = EmitTableAccess(ctx, inst, memory, base, tableSampler);
-        if (access.unsupported) {
-            state.tableAccess = {};
-            return;
-        }
-        if (base.table != NoTable) {
-            const auto mode = Binary(state, spv::OpBitwiseAnd, TypeU32(state), Binary(state, spv::OpShiftRightLogical, TypeU32(state), access.flags, ConstantU32(state, ImageTableAbi::ModeShift)), ConstantU32(state, ImageTableAbi::ModeMask));
-            tableSelector = Select(state, TypeU32(state), access.valid, mode, ConstantU32(state, InvalidTableSelector));
-        } else {
-            tableSelector = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageBase + memory.resource * PipelineSpecialization::ImageWords, 0u);
-            samplerGuard = access.valid;
-        }
+    state.runtimeImage = &mode;
+    if (mode.depthBits && memory.dataBits == 16u) {
+        ctx.Fail(inst, "depth bits require a 32-bit image result");
+    } else {
+        EmitImageMode(ctx, inst, mode);
     }
-    const auto emitMode = [&](const ImageResource& mode) {
-        state.runtimeImage = &mode;
-        if (mode.depthBits && memory.dataBits == 16u) {
-            ctx.Fail(inst, "depth bits require a 32-bit image result");
-        } else {
-            EmitImageMode(ctx, inst, mode);
-        }
-    };
-    if (modes.size() == 1u && !tables) {
-        emitMode(modes.front());
-        state.runtimeImage = nullptr;
-        return;
-    }
-    const auto selector = tables ? tableSelector : state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageBase + memory.resource * PipelineSpecialization::ImageWords, 0u);
+}
+
+void EmitImageVariants(SpirvValueEmitContext& ctx, const IrValue& inst, const ImageResource& base, std::span<const ImageResource> modes, bool tables, std::uint32_t selector, std::uint32_t samplerGuard) {
+    auto& state = ctx.state;
+    const auto& memory = ctx.Memory(inst);
     const bool returnsValue = inst.Opcode() != IrOpcode::ImageWrite;
     const auto guardedId = returnsValue ? ctx.Result(inst) : 0u;
     ctx.definitions.Erase(&inst);
     const bool exits = !state.continueTarget;
+    const bool zeroDefault = tables || (!state.registrationModules && state.runtimeImageHeaps);
     const auto guardMerge = samplerGuard != 0u ? state.module.AllocateId() : 0u;
     const auto guardSkip = samplerGuard != 0u ? state.module.AllocateId() : 0u;
     if (samplerGuard != 0u) {
@@ -2942,17 +4919,22 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
     }
     const auto resultId = returnsValue && samplerGuard != 0u ? state.module.AllocateId() : guardedId;
     const auto merge = state.module.AllocateId();
-    const auto invalid = tables || exits ? state.module.AllocateId() : merge;
-    const auto undefined = returnsValue && !tables && !exits ? state.module.AllocateId() : 0u;
+    const auto invalid = zeroDefault || exits ? state.module.AllocateId() : merge;
+    const auto undefined = returnsValue && !zeroDefault && !exits ? state.module.AllocateId() : 0u;
     std::vector<std::uint32_t> labels(modes.size());
     std::vector<bool> emitLabel(modes.size(), false);
+    std::vector<std::vector<std::uint32_t>> members(modes.size());
     std::vector<std::uint32_t> words{spv::OpSwitch, selector, invalid};
     for (std::uint32_t index = 0u; index < modes.size(); ++index) {
         if (base.table != NoTable && !TableModeEmitted(modes[index])) continue;
         std::uint32_t reused = 0u;
+        const auto oneCase = [&](std::uint32_t prev) {
+            return SameImageModeForInstruction(inst, memory, modes[prev], modes[index]) || (tables && MergedConversionModes(inst, memory, modes[prev], modes[index]));
+        };
         for (std::uint32_t prev = 0u; prev < index; ++prev) {
-            if (emitLabel[prev] && SameImageModeForInstruction(inst, memory, modes[prev], modes[index])) {
+            if (emitLabel[prev] && oneCase(prev)) {
                 reused = labels[prev];
+                members[prev].push_back(index);
                 break;
             }
         }
@@ -2961,9 +4943,11 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
         } else {
             labels[index] = state.module.AllocateId();
             emitLabel[index] = true;
+            members[index].push_back(index);
         }
         words.insert(words.end(), {index, labels[index]});
     }
+    SpirvOutline outline(state);
     std::vector<std::uint32_t> incoming;
     if (undefined != 0u) {
         state.module.AddFunction(spv::OpUndef, TypeId(state, inst.Type()), undefined);
@@ -2974,14 +4958,21 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
     for (std::uint32_t index = 0u; index < modes.size(); ++index) {
         if (!emitLabel[index]) continue;
         EmitLabel(state, labels[index]);
-        emitMode(modes[index]);
+        state.tableAccess.conversionModes.clear();
+        const bool converted = std::ranges::any_of(members[index], [&](std::uint32_t member) { return modes[member].conversionFormat != modes[index].conversionFormat; });
+        if (converted) {
+            state.tableAccess.modeSelector = selector;
+            for (const auto member : members[index]) state.tableAccess.conversionModes.emplace_back(member, &modes[member]);
+        }
+        EmitCheckedImageMode(ctx, inst, modes[index]);
+        state.tableAccess.conversionModes.clear();
         if (returnsValue) incoming.insert(incoming.end(), {ctx.Def(&inst), state.currentLabel});
         ctx.definitions.Erase(&inst);
         state.module.AddFunction(spv::OpBranch, merge);
     }
     state.runtimeImage = nullptr;
     state.tableAccess = {};
-    if (tables) {
+    if (zeroDefault) {
         EmitLabel(state, invalid);
         if (returnsValue) incoming.insert(incoming.end(), {ZeroResult(ctx, inst), invalid});
         state.module.AddFunction(spv::OpBranch, merge);
@@ -2995,14 +4986,137 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
         phi.insert(phi.end(), incoming.begin(), incoming.end());
         state.module.AddFunction(phi);
     }
+    outline.End(returnsValue ? TypeId(state, inst.Type()) : TypeVoid(state), returnsValue ? resultId : 0u);
+    const auto resultLabel = state.currentLabel;
     if (samplerGuard != 0u) {
         state.module.AddFunction(spv::OpBranch, guardMerge);
         EmitLabel(state, guardSkip);
         state.module.AddFunction(spv::OpBranch, guardMerge);
         EmitLabel(state, guardMerge);
-        if (returnsValue) state.module.AddFunction(spv::OpPhi, TypeId(state, inst.Type()), guardedId, resultId, merge, ZeroResult(ctx, inst), guardSkip);
+        if (returnsValue) state.module.AddFunction(spv::OpPhi, TypeId(state, inst.Type()), guardedId, resultId, resultLabel, ZeroResult(ctx, inst), guardSkip);
     }
     if (returnsValue) ctx.definitions.Emplace(&inst, guardedId);
+}
+
+void EmitBindlessQuadSamples(SpirvValueEmitContext& ctx, const IrValue& inst, const ImageResource& base, std::span<const ImageResource> modes, const BindlessAccess& access) {
+    auto& state = ctx.state;
+    state.module.EmitCapability(spv::CapabilityGroupNonUniformQuad);
+    state.module.EmitCapability(spv::CapabilityGroupNonUniformBallot);
+    if (state.subgroupLocalInvocationIdVariable == 0) FailEmit("SubgroupLocalInvocationId was not declared for bindless quad sampling");
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto scope = ConstantU32(state, spv::ScopeSubgroup);
+    const auto invalid = ConstantU32(state, InvalidTableSelector);
+    const auto hostLane = state.module.AllocateId();
+    state.module.AddFunction(spv::OpLoad, u32, hostLane, state.subgroupLocalInvocationIdVariable);
+    const auto ballot = state.module.AllocateId();
+    state.module.AddFunction(spv::OpGroupNonUniformBallot, TypeU32Vector(state, 4u), ballot, scope, ConstantBool(state, true));
+    const auto quadBase = Binary(state, spv::OpBitwiseAnd, u32, hostLane, ConstantU32(state, ~3u));
+    const auto original = state.tableAccess;
+    struct Selection {
+        std::uint32_t valid;
+        std::uint32_t selector;
+        std::uint32_t element;
+        std::uint32_t sampler;
+        std::uint32_t dword3;
+    };
+    const Selection local{access.valid, access.selector, original.element, original.samplerElement, original.dword3};
+    const bool sampled = original.samplerElement != 0u;
+    const auto same = [&](const Selection& left, const Selection& right) {
+        const auto equal = [&](std::uint32_t a, std::uint32_t b) { return Binary(state, spv::OpIEqual, boolean, a, b); };
+        auto match = Binary(state, spv::OpLogicalAnd, boolean, equal(left.selector, right.selector), equal(left.element, right.element));
+        match = Binary(state, spv::OpLogicalAnd, boolean, match, equal(left.dword3, right.dword3));
+        if (sampled) match = Binary(state, spv::OpLogicalAnd, boolean, match, equal(left.sampler, right.sampler));
+        return match;
+    };
+    std::array<Selection, 4> quad{};
+    for (std::uint32_t lane = 0; lane < quad.size(); ++lane) {
+        const auto index = ConstantU32(state, lane);
+        const auto source = Binary(state, spv::OpBitwiseOr, u32, quadBase, index);
+        const auto balloted = state.module.AllocateId();
+        state.module.AddFunction(spv::OpGroupNonUniformBallotBitExtract, boolean, balloted, scope, ballot, source);
+        const auto active = Binary(state, spv::OpLogicalOr, boolean, balloted, Binary(state, spv::OpIEqual, boolean, source, hostLane));
+        const auto broadcast = [&](std::uint32_t type, std::uint32_t value, std::uint32_t fallback) {
+            const auto result = state.module.AllocateId();
+            state.module.AddFunction(spv::OpGroupNonUniformQuadBroadcast, type, result, scope, value, index);
+            return Select(state, type, active, result, fallback);
+        };
+        const auto zero = ConstantU32(state, 0u);
+        quad[lane] = {broadcast(boolean, local.valid, ConstantBool(state, false)), broadcast(u32, local.selector, invalid),
+            broadcast(u32, local.element, zero), sampled ? broadcast(u32, local.sampler, zero) : 0u, broadcast(u32, local.dword3, zero)};
+    }
+    const auto resultId = ctx.Result(inst);
+    ctx.definitions.Erase(&inst);
+    auto result = ZeroResult(ctx, inst);
+    for (std::size_t lane = 0; lane < quad.size(); ++lane) {
+        const auto& choice = quad[lane];
+        auto distinct = choice.valid;
+        for (std::size_t earlier = 0; earlier < lane; ++earlier) {
+            const auto duplicate = Binary(state, spv::OpLogicalAnd, boolean, quad[earlier].valid, same(choice, quad[earlier]));
+            distinct = Binary(state, spv::OpLogicalAnd, boolean, distinct, Unary(state, spv::OpLogicalNot, boolean, duplicate));
+        }
+        state.tableAccess = original;
+        state.tableAccess.element = choice.element;
+        state.tableAccess.samplerElement = choice.sampler;
+        state.tableAccess.dword3 = choice.dword3;
+        DecorateTableNonUniform(state, choice.element);
+        if (sampled) DecorateTableNonUniform(state, choice.sampler);
+        EmitImageVariants(ctx, inst, base, modes, true, Select(state, u32, distinct, choice.selector, invalid), 0u);
+        const auto sampledValue = ctx.Def(&inst);
+        ctx.definitions.Erase(&inst);
+        const auto matches = Binary(state, spv::OpLogicalAnd, boolean, local.valid, same(local, choice));
+        const auto take = Binary(state, spv::OpLogicalAnd, boolean, distinct, matches);
+        const auto mask = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 4u), mask, take, take, take, take);
+        result = Select(state, TypeId(state, inst.Type()), mask, sampledValue, result);
+    }
+    state.module.AddFunction(spv::OpCopyObject, TypeId(state, inst.Type()), resultId, result);
+    ctx.definitions.Emplace(&inst, resultId);
+}
+
+void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
+    auto& state = ctx.state;
+    const auto& memory = ctx.Memory(inst);
+    const auto& base = ImageResourceOf(state, memory);
+    const auto imageInfo = ImageOpcodeInfoOf(inst.Opcode());
+    const auto& samplers = state.program.Info().samplers;
+    const bool tableSampler = imageInfo.needsSampler && memory.sampler < samplers.size() && samplers[memory.sampler].table != NoTable;
+    const bool tables = base.table != NoTable || tableSampler;
+    const auto directModes = base.table == NoTable ? ResourceMaterializer::RuntimeImageModes(base) : std::vector<ImageResource>{};
+    const std::span<const ImageResource> modes = base.table == NoTable ? std::span<const ImageResource>(directModes) : std::span<const ImageResource>(state.program.Info().runtimeImageModes.at(memory.resource));
+    std::uint32_t tableSelector = 0u;
+    std::uint32_t samplerGuard = 0u;
+    if (state.bindlessImages && ResourceMaterializer::BindlessImage(state.program.Info(), state.program.Resources().stage, memory.resource)) {
+        const auto access = EmitBindlessAccess(ctx, inst, memory);
+        tableSelector = access.selector;
+        const bool derivatives = inst.Opcode() == IrOpcode::ImageQueryLod ||
+            ((inst.Opcode() == IrOpcode::ImageSampleRaw || inst.Opcode() == IrOpcode::ImageGatherRaw) &&
+             !ImageSampleExplicitLod(memory.imageSampleFlags, state.program.Resources().stage));
+        if (state.bindlessQuadUniform && derivatives) {
+            EmitBindlessQuadSamples(ctx, inst, base, modes, access);
+            return;
+        }
+    } else if (tables) {
+        const auto access = EmitTableAccess(ctx, inst, memory, base, tableSampler);
+        if (access.unsupported) {
+            state.tableAccess = {};
+            return;
+        }
+        if (base.table != NoTable) {
+            const auto mode = Binary(state, spv::OpBitwiseAnd, TypeU32(state), Binary(state, spv::OpShiftRightLogical, TypeU32(state), access.flags, ConstantU32(state, ImageTableAbi::ModeShift)), ConstantU32(state, ImageTableAbi::ModeMask));
+            tableSelector = Select(state, TypeU32(state), access.valid, mode, ConstantU32(state, InvalidTableSelector));
+        } else {
+            tableSelector = DirectImageModeSelector(state, memory.resource);
+            samplerGuard = access.valid;
+        }
+    }
+    if (modes.size() == 1u && !tables) {
+        EmitCheckedImageMode(ctx, inst, modes.front());
+        state.runtimeImage = nullptr;
+        return;
+    }
+    const auto selector = tables ? tableSelector : DirectImageModeSelector(state, memory.resource);
+    EmitImageVariants(ctx, inst, base, modes, tables, selector, samplerGuard);
 }
 
 void EmitGetImageResource(SpirvValueEmitContext& context) {
@@ -3206,12 +5320,14 @@ void EmitImageBvhIntersectRay(SpirvValueEmitContext& ctx, const IrValue& inst) {
         const auto boxSort = op(spv::OpINotEqual, boolean, op(spv::OpBitwiseAnd, u32, word[1], uint(0x80000000u)), uint(0u));
         const auto barycentrics = op(spv::OpINotEqual, boolean, op(spv::OpBitwiseAnd, u32, word[3], uint(1u << 24u)), uint(0u));
         const auto nodeAddress = op(spv::OpIAdd, u64, op(spv::OpShiftLeftLogical, u64, baseUnits, BdaConstant(state, 8u)), op(spv::OpShiftLeftLogical, u64, op(spv::OpBitwiseAnd, u64, node, BdaConstant(state, ~std::uint64_t{7u})), BdaConstant(state, 3u)));
+        const auto isImage = op(spv::OpINotEqual, boolean, op(spv::OpBitwiseAnd, u32, word[3], uint(0x80000000u)), uint(0u));
         const auto within = [&](spv::Op compare) {
-            const auto inRange = op(compare, boolean, nodeIndex, lastNode);
+            const auto inRange = both(isImage, op(compare, boolean, nodeIndex, lastNode));
             return node64 ? inRange : both(op(spv::OpINotEqual, boolean, baseUnits, BdaConstant(state, 0u)), inRange);
         };
         const auto valid = within(spv::OpULessThanEqual);
-        const auto isTriangle = both(valid, op(spv::OpULessThanEqual, boolean, type, uint(3u)));
+        const auto isTriangleType = op(spv::OpULessThanEqual, boolean, type, uint(3u));
+        const auto isTriangle = both(valid, isTriangleType);
         const auto isBox16 = both(valid, op(spv::OpIEqual, boolean, type, uint(4u)));
         const auto isBox32 = both(within(spv::OpULessThan), op(spv::OpIEqual, boolean, type, uint(5u)));
 
@@ -3245,16 +5361,37 @@ void EmitImageBvhIntersectRay(SpirvValueEmitContext& ctx, const IrValue& inst) {
             }
             const auto pc = uint(inst.Flags<MemoryFlags>().pc);
             const auto bytes = uint(count * 4u);
-            const auto physical = state.module.AllocateId();
-            state.module.AddFunction(spv::OpFunctionCall, u64, physical, state.bdaProbeFunction, nodeAddress, bytes, pc);
-            const auto mapped = both(op(spv::OpINotEqual, boolean, physical, BdaConstant(state, 0u)), op(spv::OpIEqual, boolean, op(spv::OpBitwiseAnd, u64, physical, BdaConstant(state, 3u)), BdaConstant(state, 0u)));
-            EmitIfCondition(state, Unary(state, spv::OpLogicalNot, boolean, mapped), [&] { RecordBdaFault(state, nodeAddress, bytes, pc, BdaAbi::FaultReason::Unmapped); });
+            const auto probe = [&](std::uint32_t address, std::uint32_t length) {
+                const auto physical = state.module.AllocateId();
+                state.module.AddFunction(spv::OpFunctionCall, u64, physical, state.bdaProbeFunction, address, length, pc);
+                return physical;
+            };
+            const auto usable = [&](std::uint32_t physical) {
+                return both(op(spv::OpINotEqual, boolean, physical, BdaConstant(state, 0u)), op(spv::OpIEqual, boolean, op(spv::OpBitwiseAnd, u64, physical, BdaConstant(state, 3u)), BdaConstant(state, 0u)));
+            };
+            constexpr std::uint32_t splitDwords = 16u;
+            const auto physical = probe(nodeAddress, bytes);
+            auto mapped = usable(physical);
+            std::array<std::uint32_t, 2> parts{physical, physical};
+            if (count > splitDwords) {
+                const auto whole = mapped;
+                const auto part = [&](std::uint32_t offset, std::uint32_t length) {
+                    return EmitValueIfElse(state, whole, u64, [&] { return op(spv::OpIAdd, u64, physical, BdaConstant(state, offset)); }, [&] { return probe(op(spv::OpIAdd, u64, nodeAddress, BdaConstant(state, offset)), uint(length)); });
+                };
+                parts = {part(0u, splitDwords * 4u), part(splitDwords * 4u, (count - splitDwords) * 4u)};
+                mapped = both(usable(parts[0]), usable(parts[1]));
+            }
+            const auto unmapped = Unary(state, spv::OpLogicalNot, boolean, mapped);
+            EmitIfCondition(state, unmapped, [&] { RecordBdaFault(state, nodeAddress, bytes, pc, BdaAbi::FaultReason::Unmapped); });
+            StopBdaInvocationIf(state, unmapped);
             for (std::uint32_t first = 0; first < count; first += 4u) {
                 const auto quad = EmitValueOrDefaultIfCondition(state, mapped, result4, ConstantU32CompositeZero(state, 4u), [&] {
                     std::array<std::uint32_t, 4> values{};
+                    const bool upper = first >= splitDwords;
+                    const auto base = parts[upper ? 1u : 0u];
                     for (std::uint32_t i = 0; i < 4u; ++i) {
                         const auto pointer = state.module.AllocateId();
-                        state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, op(spv::OpIAdd, u64, physical, BdaConstant(state, (first + i) * 4u)));
+                        state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, op(spv::OpIAdd, u64, base, BdaConstant(state, (first + i - (upper ? splitDwords : 0u)) * 4u)));
                         values[i] = state.module.AllocateId();
                         state.module.AddFunction(spv::OpLoad, u32, values[i], pointer, spv::MemoryAccessAlignedMask, 4u);
                     }
@@ -3382,7 +5519,9 @@ void EmitImageBvhIntersectRay(SpirvValueEmitContext& ctx, const IrValue& inst) {
             return compose(children);
         };
 
-        const auto none = compose({invalid, invalid, invalid, invalid});
+        const auto isTrianglePastEnd = both(isTriangleType, op(spv::OpUGreaterThan, boolean, nodeIndex, lastNode));
+        const auto untested = [&](std::uint32_t pastEnd) { return selectU(isImage, selectU(isTrianglePastEnd, pastEnd, invalid), uint(0u)); };
+        const auto none = compose({untested(uint(0x7f800000u)), untested(uint(0x3f800000u)), untested(selectU(barycentrics, uint(0u), invalid)), untested(uint(0u))});
         const auto tested = EmitValueOrDefaultIfCondition(state, isTriangle, result4, none, triangle);
         const auto box16 = EmitValueOrDefaultIfCondition(state, isBox16, result4, tested, [&] { return boxes(true); });
         return EmitValueOrDefaultIfCondition(state, isBox32, result4, box16, [&] { return boxes(false); });

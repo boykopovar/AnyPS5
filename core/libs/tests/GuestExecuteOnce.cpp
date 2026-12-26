@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <thread>
@@ -59,17 +60,26 @@ static int APS5_VABI NullProbe(void*, void*, void**) { ++nullCalls; return 1; }
 static int APS5_VABI UnmappedProbe(void*, void*, void**) { ++unmappedCalls; return 1; }
 static int APS5_VABI ReadOnlyProbe(void*, void*, void**) { ++readOnlyCalls; return 1; }
 
-static int* MapReadOnlyZero() {
+static int* MapWritableZero() {
 #ifdef _WIN32
     void* page = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     Require(page != nullptr);
-    DWORD previous = 0;
-    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
 #else
-    void* page = mmap(nullptr, 4096, PROT_READ, MAP_ANON | MAP_PRIVATE, -1, 0);
+    void* page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     Require(page != MAP_FAILED);
 #endif
     return static_cast<int*>(page);
+}
+
+static int* MapReadOnlyZero() {
+    int* page = MapWritableZero();
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(page, 4096, PROT_READ) == 0);
+#endif
+    return page;
 }
 
 static void UnmapPage(int* page) {
@@ -78,6 +88,28 @@ static void UnmapPage(int* page) {
 #else
     Require(munmap(page, 4096) == 0);
 #endif
+}
+
+static int APS5_VABI UnmapThenSucceed(void*, void* arg, void**) {
+    UnmapPage(static_cast<int*>(arg));
+    return 1;
+}
+
+struct VanishState {
+    int* flag;
+    std::atomic<bool> started{false};
+    std::atomic<int> arrived{0};
+    std::atomic<int> attempts{0};
+};
+
+static int APS5_VABI UnmapWhileWaiting(void*, void* arg, void**) {
+    auto& state = *static_cast<VanishState*>(arg);
+    ++state.attempts;
+    state.started = true;
+    while (state.arrived.load() != 1) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    UnmapPage(state.flag);
+    return 0;
 }
 
 int main() {
@@ -112,4 +144,17 @@ int main() {
     Require(ExecuteOnce(readOnly, ReadOnlyProbe, nullptr) == 1);
     Require(readOnlyCalls == -7 && *readOnly == 0 && errno == ESRCH);
     UnmapPage(readOnly);
+
+    int* vanishing = MapWritableZero();
+    Require(ExecuteOnce(vanishing, UnmapThenSucceed, vanishing) == 1);
+
+    VanishState vanish{MapWritableZero()};
+    std::thread waiter([&] {
+        while (!vanish.started.load()) std::this_thread::yield();
+        ++vanish.arrived;
+        Require(ExecuteOnce(vanish.flag, Unreachable, nullptr) == 1);
+    });
+    Require(ExecuteOnce(vanish.flag, UnmapWhileWaiting, &vanish) == 0);
+    waiter.join();
+    Require(vanish.attempts == 1);
 }
