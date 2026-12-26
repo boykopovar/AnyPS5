@@ -208,8 +208,7 @@ const void* APS5_VABI WKPageGetBackForwardList(const void* pageRef) {
 }
 
 const void* APS5_VABI WKPageGetContext(const void* pageRef) {
-    NKWebKit::PageLoader::Of(pageRef, __func__);
-    return NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__)->configuration->context.Get();
+    return &NKWebKit::PageLoader::Of(pageRef, __func__).Context();
 }
 
 const void* APS5_VABI WKPageGetFocusedFrame(const void* pageRef) {

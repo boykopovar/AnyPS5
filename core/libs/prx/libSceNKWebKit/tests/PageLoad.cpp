@@ -1902,6 +1902,32 @@ void TestProcessSwapOfRelatedPages() {
     }
 }
 
+void TestRelatedPageOfAnotherContext() {
+    for (const auto version : kSdkVersions) {
+        const ProgramOf program(version);
+        currentScene = "related page of another context";
+        const auto swaps = [](bool isFirst) {
+            const SwappingContext first;
+            const SwappingContext second;
+            WKPreferencesSetProcessSwapOnNavigationEnabled((isFirst ? second : first).preferences.Get(), false);
+            const auto view = first.Open();
+            const auto* page = WKViewGetPage(view.Get());
+            Require(!LoadSwapsProcess(page, "https://a.test/1"));
+            const auto related = second.Open(page);
+            const auto* relatedPage = WKViewGetPage(related.Get());
+            Require(WKPageGetContext(relatedPage) == first.context.Get());
+            if (LoadSwapsProcess(relatedPage, "https://b.test/2")) return true;
+            WKPageClose(page);
+            WKPageTerminate(relatedPage);
+            WKPageLoadHTMLString(relatedPage, Text("<title>x</title>").Get(), Address("https://c.test/3").Get());
+            RunUntilIdle();
+            Require(Quoted(Owned(WKPageCopyTitle(relatedPage))) == "'x'" && WKPageGetContext(relatedPage) == first.context.Get());
+            return false;
+        };
+        Require(swaps(true) && !swaps(false));
+    }
+}
+
 void TestProcessSwapInASingleProcess() {
     for (const auto version : kSdkVersions) {
         const ProgramOf program(version);
@@ -2361,6 +2387,7 @@ int main() {
     TestProcessSwapAfterTwoSites();
     TestProcessSwapOfRelatedPages();
     TestProcessSwapInASingleProcess();
+    TestRelatedPageOfAnotherContext();
     TestConfiguration();
     TestTypesThatAFrameCanShow();
     TestProgramOfWebKit616();

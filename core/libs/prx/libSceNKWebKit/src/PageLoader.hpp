@@ -91,6 +91,7 @@ struct WebProcess {
     bool launched = false;
     bool running = false;
     std::int32_t identifier = 0;
+    Retained<Object> context;
     std::vector<Page*> pages;
     std::size_t shutdownPreventingScopes = 0;
     bool hasCommittedLoad = false;
@@ -146,6 +147,7 @@ public:
     std::shared_ptr<WebProcess> EnsureRunningProcess(const char* function);
     std::vector<Page*> RelatedPages() const;
     std::int32_t ProcessIdentifier() const;
+    Object& Context() const;
 
     void SetStateClient(const WKPageStateClientV0& client) { pageLoadState.SetClient(client); }
     void SetNavigationClient(const WKPageNavigationClientV3& client) { navigationClient = client; }

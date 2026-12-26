@@ -360,7 +360,7 @@ std::string_view WithoutFragment(std::string_view url) {
 }
 
 ProcessPool& PoolOf(const Page& page) {
-    return static_cast<ProcessPool&>(*page.configuration->context);
+    return static_cast<ProcessPool&>(page.loader->Context());
 }
 
 }  // namespace
@@ -559,6 +559,10 @@ std::int32_t PageLoader::ProcessIdentifier() const {
     return page.isClosed ? 0 : process->identifier;
 }
 
+Object& PageLoader::Context() const {
+    return process->context ? *process->context : *page.configuration->context;
+}
+
 bool PageLoader::hasRunningProcess() const {
     return !page.isClosed && isAttachedToProcess;
 }
@@ -609,6 +613,7 @@ void PageLoader::launchProcess(const char* function) {
         launched = std::make_shared<WebProcess>();
         launched->launched = true;
         launched->running = true;
+        launched->context = Retained<Object>::Share(&pool);
         pool.webProcesses.push_back(launched);
         DispatchOnMainRunLoop([launching = std::weak_ptr(launched)] {
             const auto process = launching.lock();
