@@ -1132,6 +1132,7 @@ private:
     VkPipeline boundChangedCopyPipeline = VK_NULL_HANDLE;
     PFN_vkCmdPushDescriptorSetKHR cmdPushChangedCopySet = nullptr;
     int sampleCounterState = 0;
+    VkResult sampleReadFailure = VK_SUCCESS;
     std::unique_ptr<Buffer> sampleCounter;
     VkPipelineLayout sampleLayout = VK_NULL_HANDLE;
     VkPipeline samplePipeline = VK_NULL_HANDLE;
@@ -1210,11 +1211,12 @@ private:
     VkResult awaitSubmit(const Batch& batch) const;
     VkResult awaitFenceAfterIdle(Batch& batch);
     void finish(bool wait, int source, bool releaseNow = false, bool publishActions = true);
+    std::exception_ptr retireFront(bool wait, int source, bool releaseNow = false, bool publishActions = true);
     void DrainValidationFailure();
     void latchIndirectFault(const Batch& batch);
     void discard(std::unique_ptr<Batch> batch) noexcept;
     static void runDiscards(Batch& batch) noexcept;
-    static void skipCompletions(Batch& batch, bool skipped) noexcept;
+    void skipCompletions(Batch& batch, bool skipped, VkResult result) noexcept;
     void park(std::unique_ptr<Batch> batch) noexcept;
     void removeLabels(Batch& batch);
     void release(Batch& batch) noexcept;

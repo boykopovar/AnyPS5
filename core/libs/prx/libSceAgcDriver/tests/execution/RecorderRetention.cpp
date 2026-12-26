@@ -1061,7 +1061,19 @@ void SampleReadFailure(const Graphics::Context& probed) {
         failQueryResults.store(false);
         if (failedQueryResults.load() == 0) Fail(what + ": the sample read was not reached");
         labels = recorder.PendingLabels();
+        const auto totalFails = [&](const std::string& when) {
+            std::string error;
+            try {
+                static_cast<void>(recorder.SamplesTotal());
+            } catch (const std::exception& failure) {
+                error = failure.what();
+            }
+            if (error.find("vkGetQueryPoolResults occlusion") == std::string::npos) Fail(what + ": the sample total " + when + (error.empty() ? " was reported complete" : " failed with: " + error));
+        };
+        totalFails("after it");
+        recorder.OpenBatch();
         Drain(recorder, what);
+        totalFails("after a later batch whose read succeeded");
     }
     if (completions != 1) Fail(what + ": the completion ran " + std::to_string(completions) + " times");
     if (labels != 0) Fail(what + ": the finished batch's label entry stayed in the table");
