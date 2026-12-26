@@ -12,14 +12,19 @@ from pad_timeline import compile_timeline, load_timeline
 def preview(document, repeat=1, gap_ms=200, start_delay_ms=0):
     compiled = compile_timeline(document, MAX_SEQUENCE, repeat, gap_ms, start_delay_ms)
     events = []
+    idle_intervals = []
+    previous_end = 0
     for line in compiled.splitlines()[1:]:
         at_ms, hold_ms, buttons, *axes = map(int, line.split())
+        if at_ms > previous_end:
+            idle_intervals.append({"start_ms": previous_end, "end_ms": at_ms})
         event = {"at_ms": at_ms, "hold_ms": hold_ms, "buttons": buttons}
         if axes:
             event["left_stick"], event["right_stick"] = axes[:2], axes[2:]
         events.append(event)
+        previous_end = at_ms + hold_ms
     return {"preview": True, "event_count": len(events), "duration_ms": events[-1]["at_ms"] + events[-1]["hold_ms"],
-            "events": events}
+            "idle_intervals": idle_intervals, "events": events}
 
 
 def main(argv=None):
@@ -43,7 +48,9 @@ def main(argv=None):
     if args.json:
         output = json.dumps(result, indent=2) + "\n"
     else:
+        idle = ", ".join(f"[{gap['start_ms']}, {gap['end_ms']})" for gap in result["idle_intervals"])
         lines = [f"Preview only: {result['event_count']} events, ending at {result['duration_ms']} ms. No controller command file was written.",
+                 f"Idle intervals: {idle} ms." if idle else "Idle intervals: none.",
                  "at_ms hold_ms button_mask"]
         for event in result["events"]:
             sticks = f" left {event['left_stick']} right {event['right_stick']}" if "left_stick" in event else ""
