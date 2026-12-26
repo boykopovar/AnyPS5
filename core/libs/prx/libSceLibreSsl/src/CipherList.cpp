@@ -294,8 +294,13 @@
  * https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libssl/ssl_ciph.c
  * https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libssl/s3_lib.c
  * Copyright (C) 1995-1998 Eric Young (eay@cryptsoft.com) */
+/* The LibreSSL 4.0.0 mode is derived from (openbsd ce488b78e0bd994780569df718596b9776ff681a):
+ * https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libssl/ssl_ciph.c
+ * https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libssl/s3_lib.c
+ * Copyright (C) 1995-1998 Eric Young (eay@cryptsoft.com) */
 
 #include "prx/libSceLibreSsl/include/CipherList.hpp"
+#include "prx/libSceLibreSsl3/include/RemovedSuites.hpp"
 #include "prx/libc/include/Api.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -306,6 +311,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/General.hpp"
@@ -343,12 +349,14 @@ constexpr std::uint64_t KeyRsa = 0x1;
 constexpr std::uint64_t KeyDhe = 0x8;
 constexpr std::uint64_t KeyEcdhe = 0x80;
 constexpr std::uint64_t KeyGost = 0x200;
+constexpr std::uint64_t KeyTls13 = 0x400;
 
 constexpr std::uint64_t AuthRsa = 0x1;
 constexpr std::uint64_t AuthDss = 0x2;
 constexpr std::uint64_t AuthNull = 0x4;
 constexpr std::uint64_t AuthEcdsa = 0x40;
 constexpr std::uint64_t AuthGost01 = 0x200;
+constexpr std::uint64_t AuthTls13 = 0x400;
 
 constexpr std::uint64_t EncDes = 0x1;
 constexpr std::uint64_t Enc3Des = 0x2;
@@ -379,6 +387,7 @@ constexpr std::uint64_t MacStreebog256 = 0x80;
 constexpr std::uint64_t ProtocolSslV3 = 0x2;
 constexpr std::uint64_t ProtocolTlsV1 = ProtocolSslV3;
 constexpr std::uint64_t ProtocolTlsV12 = 0x4;
+constexpr std::uint64_t ProtocolTlsV13 = 0x8;
 
 constexpr std::uint64_t StrongMask = 0x1fc;
 constexpr std::uint64_t StrengthLow = 0x20;
@@ -477,6 +486,14 @@ const Cipher Ciphers[] = {
 
 constexpr int CipherCount = static_cast<int>(std::size(Ciphers));
 
+const Cipher Tls13Ciphers[] = {
+    {1, "TLS_AES_128_GCM_SHA256", 0x03001301, KeyTls13, AuthTls13, EncAes128Gcm, MacAead, ProtocolTlsV13, StrengthHigh, 0x80, 128, 128},
+    {1, "TLS_AES_256_GCM_SHA384", 0x03001302, KeyTls13, AuthTls13, EncAes256Gcm, MacAead, ProtocolTlsV13, StrengthHigh, 0x100, 256, 256},
+    {1, "TLS_CHACHA20_POLY1305_SHA256", 0x03001303, KeyTls13, AuthTls13, EncChaCha20Poly1305, MacAead, ProtocolTlsV13, StrengthHigh, 0x80, 256, 256},
+};
+
+const Cipher EcdheRsaDesCbc3Medium = {1, "ECDHE-RSA-DES-CBC3-SHA", 0x0300C012, KeyEcdhe, AuthRsa, Enc3Des, MacSha1, ProtocolSslV3, StrengthMedium, 0xC030, 112, 168};
+
 const Cipher Aliases[] = {
     {.name = "ALL", .encryption = ~EncNull},
     {.name = "COMPLEMENTOFALL", .encryption = EncNull},
@@ -528,12 +545,15 @@ const Cipher Aliases[] = {
     {.name = "SSLv3", .protocol = ProtocolSslV3},
     {.name = "TLSv1", .protocol = ProtocolTlsV1},
     {.name = "TLSv1.2", .protocol = ProtocolTlsV12},
+    {.name = "TLSv1.3", .protocol = ProtocolTlsV13},
     {.name = "LOW", .strengthFlags = StrengthLow},
     {.name = "MEDIUM", .strengthFlags = StrengthMedium},
     {.name = "HIGH", .strengthFlags = StrengthHigh},
 };
 
 constexpr int AliasCount = static_cast<int>(std::size(Aliases));
+
+constexpr std::string_view AliasesGoneIn4[] = {"kGOST", "aGOST01", "aGOST", "DES", "IDEA", "GOST94", "GOST89MAC", "STREEBOG256"};
 
 constexpr const char* DefaultCipherList = "ALL:!aNULL:!eNULL:!SSLv2";
 
@@ -746,13 +766,23 @@ DisabledMasks GetDisabled() {
     return disabled;
 }
 
-void CollectCiphers(int numberOfCiphers, const DisabledMasks& disabled, const std::uint64_t* removed, std::size_t removedCount,
-    std::vector<CipherOrder>& coList, CipherOrder** headOut, CipherOrder** tailOut) {
+std::vector<const Cipher*> AvailableCiphers(bool libreSsl4) {
+    std::vector<const Cipher*> available;
+    for (const Cipher& cipher : Ciphers) {
+        if (!libreSsl4 || std::find(RemovedSuites.begin(), RemovedSuites.end(), cipher.id) == RemovedSuites.end())
+            available.push_back(libreSsl4 && cipher.id == EcdheRsaDesCbc3Medium.id ? &EcdheRsaDesCbc3Medium : &cipher);
+    }
+    if (libreSsl4)
+        for (const Cipher& cipher : Tls13Ciphers) available.push_back(&cipher);
+    std::sort(available.begin(), available.end(), [](const Cipher* left, const Cipher* right) { return left->id > right->id; });
+    return available;
+}
+
+void CollectCiphers(const std::vector<const Cipher*>& available, const DisabledMasks& disabled, std::vector<CipherOrder>& coList,
+    CipherOrder** headOut, CipherOrder** tailOut) {
     int coListNum = 0;
-    for (int index = 0; index < numberOfCiphers; ++index) {
-        const Cipher* const cipher = static_cast<const Cipher*>(LibreSslCipherAt_nid_no_patch(static_cast<unsigned int>(index)));
-        if (cipher != nullptr && cipher->valid &&
-            std::find(removed, removed + removedCount, cipher->id) == removed + removedCount &&
+    for (const Cipher* const cipher : available) {
+        if (cipher->valid &&
             !(cipher->keyExchange & disabled.keyExchange) &&
             !(cipher->authentication & disabled.authentication) &&
             !(cipher->encryption & disabled.encryption) &&
@@ -788,7 +818,7 @@ void CollectCiphers(int numberOfCiphers, const DisabledMasks& disabled, const st
 }
 
 void CollectAliases(std::vector<const Cipher*>& caList, int numberOfGroupAliases, const DisabledMasks& disabled,
-    CipherOrder* head) {
+    CipherOrder* head, bool libreSsl4) {
     const std::uint64_t maskKeyExchange = ~disabled.keyExchange;
     const std::uint64_t maskAuthentication = ~disabled.authentication;
     const std::uint64_t maskEncryption = ~disabled.encryption;
@@ -802,6 +832,11 @@ void CollectAliases(std::vector<const Cipher*>& caList, int numberOfGroupAliases
     }
 
     for (int index = 0; index < numberOfGroupAliases; ++index) {
+        const std::string_view name = Aliases[index].name;
+        if (libreSsl4 ? std::find(std::begin(AliasesGoneIn4), std::end(AliasesGoneIn4), name) != std::end(AliasesGoneIn4)
+                      : name == "TLSv1.3")
+            continue;
+
         const std::uint64_t keyExchange = Aliases[index].keyExchange;
         const std::uint64_t authentication = Aliases[index].authentication;
         const std::uint64_t encryption = Aliases[index].encryption;
@@ -837,7 +872,7 @@ void CollectAliases(std::vector<const Cipher*>& caList, int numberOfGroupAliases
 
 void ApplyRule(std::uint64_t keyExchange, std::uint64_t authentication, std::uint64_t encryption, std::uint64_t mac,
     std::uint64_t protocol, std::uint64_t strengthFlags, int rule, int strengthBits, CipherOrder** headOut,
-    CipherOrder** tailOut) {
+    CipherOrder** tailOut, std::uint64_t cipherId = 0) {
     CipherOrder* head;
     CipherOrder* tail;
     CipherOrder* current;
@@ -866,6 +901,8 @@ void ApplyRule(std::uint64_t keyExchange, std::uint64_t authentication, std::uin
         next = reverse ? current->prev : current->next;
 
         cipher = current->cipher;
+
+        if (cipherId != 0 && cipher->id != cipherId) continue;
 
         if (strengthBits >= 0) {
             if (strengthBits != cipher->strengthBits) continue;
@@ -940,9 +977,16 @@ int StrengthSort(CipherOrder** headOut, CipherOrder** tailOut) {
     return 1;
 }
 
+bool AcceptSecurityLevel(const char* command) {
+    const int level = command[9] - '0';
+    if (level < 0 || level > 5) return false;
+    if (level != 1) NotImplemented_nid_no_patch("LibreSSL cipher rule @SECLEVEL other than 1");
+    return true;
+}
+
 int ProcessRuleString(const char* ruleString, CipherOrder** headOut, CipherOrder** tailOut,
-    const std::vector<const Cipher*>& caList) {
-    std::uint64_t keyExchange, authentication, encryption, mac, protocol;
+    const std::vector<const Cipher*>& caList, bool libreSsl4, bool& tls13Seen) {
+    std::uint64_t keyExchange, authentication, encryption, mac, protocol, cipherId;
     std::uint64_t strengthFlags;
     int multi, found = 0, rule, retval, ok, buflen = 0;
     std::size_t j;
@@ -951,6 +995,7 @@ int ProcessRuleString(const char* ruleString, CipherOrder** headOut, CipherOrder
     char ch;
 
     retval = 1;
+    tls13Seen = false;
     l = ruleString;
     for (;;) {
         ch = *l;
@@ -986,17 +1031,19 @@ int ProcessRuleString(const char* ruleString, CipherOrder** headOut, CipherOrder
         strengthFlags = 0;
 
         for (;;) {
+            cipherId = 0;
             ch = *l;
             buf = l;
             buflen = 0;
             while ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || ch == '-' ||
-                ch == '.') {
+                ch == '.' || (libreSsl4 && (ch == '_' || ch == '='))) {
                 ch = *(++l);
                 buflen++;
             }
 
             if (buflen == 0) {
                 LibreSslPutError_nid_no_patch(ErrLibSsl, ErrFunctionNone, InvalidCommand, __FILE__, __LINE__);
+                if (libreSsl4) return 0;
                 retval = found = 0;
                 if (*l != '\0') l++;
                 break;
@@ -1088,6 +1135,11 @@ int ProcessRuleString(const char* ruleString, CipherOrder** headOut, CipherOrder
                 }
             }
 
+            if (libreSsl4 && caList[j]->valid) {
+                cipherId = caList[j]->id;
+                if (caList[j]->protocol == ProtocolTlsV13) tls13Seen = true;
+            }
+
             if (!caList[j]->valid && caList[j]->protocol) {
                 if (protocol) {
                     protocol &= caList[j]->protocol;
@@ -1105,14 +1157,17 @@ int ProcessRuleString(const char* ruleString, CipherOrder** headOut, CipherOrder
 
         if (rule == RuleSpecial) {
             ok = 0;
-            if ((buflen == 8) && !std::strncmp(buf, "STRENGTH", 8))
+            if ((buflen == 8) && !std::strncmp(buf, "STRENGTH", 8)) {
                 ok = StrengthSort(headOut, tailOut);
-            else
-                LibreSslPutError_nid_no_patch(ErrLibSsl, ErrFunctionNone, InvalidCommand, __FILE__, __LINE__);
+            } else {
+                ok = libreSsl4 && buflen == 10 && !std::strncmp(buf, "SECLEVEL=", 9) && AcceptSecurityLevel(buf);
+                if (!ok) LibreSslPutError_nid_no_patch(ErrLibSsl, ErrFunctionNone, InvalidCommand, __FILE__, __LINE__);
+            }
             if (ok == 0) retval = 0;
             while ((*l != '\0') && !IsItemSeparator(*l)) l++;
         } else if (found) {
-            ApplyRule(keyExchange, authentication, encryption, mac, protocol, strengthFlags, rule, -1, headOut, tailOut);
+            if (protocol == ProtocolTlsV13) tls13Seen = true;
+            ApplyRule(keyExchange, authentication, encryption, mac, protocol, strengthFlags, rule, -1, headOut, tailOut, cipherId);
         } else {
             while ((*l != '\0') && !IsItemSeparator(*l)) l++;
         }
@@ -1168,7 +1223,7 @@ const void* LibreSslCipherById_nid_no_patch(std::uint64_t id) {
 }
 
 LibreSslStack* LibreSslCreateCipherList_nid_no_patch(LibreSslStack** cipherList, LibreSslStack** cipherListById,
-    const char* rules, const std::uint64_t* removed, std::size_t removedCount) {
+    const char* rules, bool libreSsl4) {
     int ok, numberOfCiphers, numberOfAliasMax, numberOfGroupAliases;
     LibreSslStack* cipherStack;
     LibreSslStack* tmpCipherList;
@@ -1183,13 +1238,20 @@ LibreSslStack* LibreSslCreateCipherList_nid_no_patch(LibreSslStack** cipherList,
 
     const DisabledMasks disabled = GetDisabled();
 
-    numberOfCiphers = LibreSslCipherCount_nid_no_patch();
+    std::vector<const Cipher*> available;
+    try {
+        available = AvailableCiphers(libreSsl4);
+    } catch (const std::bad_alloc&) {
+        LibreSslPutError_nid_no_patch(ErrLibSsl, ErrFunctionNone, MallocFailure, __FILE__, __LINE__);
+        return nullptr;
+    }
+    numberOfCiphers = static_cast<int>(available.size());
     if (!AllocateScratch(coList, static_cast<std::size_t>(numberOfCiphers))) {
         LibreSslPutError_nid_no_patch(ErrLibSsl, ErrFunctionNone, MallocFailure, __FILE__, __LINE__);
         return nullptr;
     }
 
-    CollectCiphers(numberOfCiphers, disabled, removed, removedCount, coList, &head, &tail);
+    CollectCiphers(available, disabled, coList, &head, &tail);
 
     ApplyRule(KeyEcdhe, 0, 0, 0, 0, 0, RuleAdd, -1, &head, &tail);
     ApplyRule(KeyEcdhe, 0, 0, 0, 0, 0, RuleDel, -1, &head, &tail);
@@ -1213,6 +1275,8 @@ LibreSslStack* LibreSslCreateCipherList_nid_no_patch(LibreSslStack** cipherList,
     if (!StrengthSort(&head, &tail)) return nullptr;
 
     ApplyRule(0, 0, 0, 0, 0, 0, RuleDel, -1, &head, &tail);
+    ApplyRule(0, 0, 0, 0, ProtocolTlsV13, 0, RuleAdd, -1, &head, &tail);
+    ApplyRule(0, 0, 0, 0, ProtocolTlsV13, 0, RuleDel, -1, &head, &tail);
 
     numberOfGroupAliases = AliasCount;
     numberOfAliasMax = numberOfCiphers + numberOfGroupAliases + 1;
@@ -1220,25 +1284,34 @@ LibreSslStack* LibreSslCreateCipherList_nid_no_patch(LibreSslStack** cipherList,
         LibreSslPutError_nid_no_patch(ErrLibSsl, ErrFunctionNone, MallocFailure, __FILE__, __LINE__);
         return nullptr;
     }
-    CollectAliases(caList, numberOfGroupAliases, disabled, head);
+    CollectAliases(caList, numberOfGroupAliases, disabled, head, libreSsl4);
 
     ok = 1;
+    bool tls13Seen = false;
     ruleP = rules;
     if (std::strncmp(rules, "DEFAULT", 7) == 0) {
-        ok = ProcessRuleString(DefaultCipherList, &head, &tail, caList);
+        ok = ProcessRuleString(DefaultCipherList, &head, &tail, caList, libreSsl4, tls13Seen);
         ruleP += 7;
         if (*ruleP == ':') ruleP++;
     }
 
-    if (ok && (std::strlen(ruleP) > 0)) ok = ProcessRuleString(ruleP, &head, &tail, caList);
+    if (ok && (std::strlen(ruleP) > 0)) ok = ProcessRuleString(ruleP, &head, &tail, caList, libreSsl4, tls13Seen);
 
     if (!ok) return nullptr;
 
     if ((cipherStack = StackNewNull()) == nullptr) return nullptr;
 
+    bool anyActive = false;
     for (current = head; current != nullptr; current = current->next) {
-        if (current->active) StackPush(cipherStack, const_cast<Cipher*>(current->cipher));
+        anyActive |= current->active != 0;
+        const bool selected = current->active || (!tls13Seen && current->cipher->protocol == ProtocolTlsV13);
+        if (selected && !StackPush(cipherStack, const_cast<Cipher*>(current->cipher)) && libreSsl4) {
+            StackFree(cipherStack);
+            LibreSslPutError_nid_no_patch(ErrLibSsl, ErrFunctionNone, MallocFailure, __FILE__, __LINE__);
+            return nullptr;
+        }
     }
+    if (!anyActive) cipherStack->num = 0;
 
     tmpCipherList = StackDup(cipherStack);
     if (tmpCipherList == nullptr) {
@@ -1255,8 +1328,7 @@ LibreSslStack* LibreSslCreateCipherList_nid_no_patch(LibreSslStack** cipherList,
     return cipherStack;
 }
 
-int LibreSslSetCipherList_nid_no_patch(LibreSslCtx* ctx, const char* rules, const std::uint64_t* removed, std::size_t removedCount,
-    const char* function) {
+int LibreSslSetCipherList_nid_no_patch(LibreSslCtx* ctx, const char* rules, bool libreSsl4, const char* function) {
     if (!ctx) GuestFault_nid_no_patch(function);
     auto* const internal = LoadGuestField<LibreSslCtxInternal*>(ctx, offsetof(LibreSslCtx, internal), function);
     if (!internal) throw std::invalid_argument(std::string(function) + ": null internal state");
@@ -1264,7 +1336,7 @@ int LibreSslSetCipherList_nid_no_patch(LibreSslCtx* ctx, const char* rules, cons
     auto* cipherListById = LoadGuestField<LibreSslStack*>(internal, offsetof(LibreSslCtxInternal, cipherListById), function);
     RequireGuestWritable(ctx, offsetof(LibreSslCtx, cipherList), sizeof(cipherList), function);
     RequireGuestWritable(internal, offsetof(LibreSslCtxInternal, cipherListById), sizeof(cipherListById), function);
-    LibreSslStack* const stack = LibreSslCreateCipherList_nid_no_patch(&cipherList, &cipherListById, rules, removed, removedCount);
+    LibreSslStack* const stack = LibreSslCreateCipherList_nid_no_patch(&cipherList, &cipherListById, rules, libreSsl4);
     StoreGuestField(ctx, offsetof(LibreSslCtx, cipherList), cipherList, function);
     StoreGuestField(internal, offsetof(LibreSslCtxInternal, cipherListById), cipherListById, function);
     if (stack == nullptr) return 0;
@@ -1276,7 +1348,7 @@ int LibreSslSetCipherList_nid_no_patch(LibreSslCtx* ctx, const char* rules, cons
 }
 
 int APS5_VABI SSL_CTX_set_cipher_list_nid_postfix(LibreSslCtx* ctx, const char* rules) {
-    return LibreSslSetCipherList_nid_no_patch(ctx, rules, nullptr, 0, __func__);
+    return LibreSslSetCipherList_nid_no_patch(ctx, rules, false, __func__);
 }
 
 }

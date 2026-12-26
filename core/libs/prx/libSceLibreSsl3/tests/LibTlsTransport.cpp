@@ -3,6 +3,7 @@
 #include "prx/libSceLibreSsl3/include/LibTls.hpp"
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "tests/SslCertificateFixture.hpp"
 
 #ifdef _WIN32
@@ -36,6 +37,7 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <vector>
 
 using ConnectSocket = int (APS5_VABI*)(TlsContext*, int, const char*);
 using Handshake = int (APS5_VABI*)(TlsContext*);
@@ -236,6 +238,21 @@ struct Server {
         });
     }
 };
+
+void* APS5_VABI Allocate(std::size_t size) { return std::malloc(size ? size : 1); }
+void APS5_VABI Release(void* pointer) { std::free(pointer); }
+void* APS5_VABI Callocate(std::size_t count, std::size_t size) { return std::calloc(count ? count : 1, size ? size : 1); }
+void* APS5_VABI Reallocate(void* pointer, std::size_t size) { return std::realloc(pointer, size ? size : 1); }
+void* APS5_VABI Align(std::size_t, std::size_t) { throw std::runtime_error("unexpected aligned allocation"); }
+void* APS5_VABI Realign(void*, std::size_t, std::size_t) { throw std::runtime_error("unexpected aligned reallocation"); }
+int APS5_VABI PosixAlign(void**, std::size_t, std::size_t) { throw std::runtime_error("unexpected posix_memalign"); }
+
+void RegisterHeap() {
+    std::array<void*, 10> api{reinterpret_cast<void*>(Allocate), reinterpret_cast<void*>(Release),
+        reinterpret_cast<void*>(Callocate), reinterpret_cast<void*>(Reallocate), reinterpret_cast<void*>(Align),
+        reinterpret_cast<void*>(Realign), reinterpret_cast<void*>(PosixAlign)};
+    ApplicationHeapRegister_nid_no_patch(api.data());
+}
 
 int OpenGuestSocket(std::uint16_t port) {
     const int descriptor = socket_nid_postfix(2, 1, 6);
@@ -640,19 +657,6 @@ void TestErrors(Server& server) {
         Check(close_nid_postfix(sock) == 0);
         thread.join();
     }
-    auto checkConnectThrows = [](TlsConfig* config, int sock) {
-        TlsContext* client = tls_client_nid_postfix();
-        Check(client != nullptr);
-        Check(tls_configure_nid_postfix(client, config) == 0);
-        bool threw = false;
-        try {
-            (void)tls_connect_socket_nid_postfix(client, sock, "localhost");
-        } catch (const std::runtime_error&) {
-            threw = true;
-        }
-        Check(threw);
-        tls_free_nid_postfix(client);
-    };
     auto checkConnectFails = [](TlsConfig* config, int sock) {
         TlsContext* client = tls_client_nid_postfix();
         Check(client != nullptr);
@@ -675,11 +679,6 @@ void TestErrors(Server& server) {
         Check(tls_config_set_key_mem_nid_postfix(keyConfig, dummyKey, sizeof(dummyKey)) == 0);
         checkConnectFails(keyConfig, sock);
         tls_config_free_nid_postfix(keyConfig);
-
-        TlsConfig* cipherConfig = MakeConfig(RootPem, sizeof(RootPem) - 1);
-        Check(tls_config_set_ciphers_nid_postfix(cipherConfig, "compat") == 0);
-        checkConnectThrows(cipherConfig, sock);
-        tls_config_free_nid_postfix(cipherConfig);
         Check(close_nid_postfix(sock) == 0);
     }
     server.RequireClientCertificate();
@@ -904,6 +903,87 @@ void TestSystemCaFallback(Server& server) {
     }
 }
 
+std::vector<int> OfferedSuites(Server& server, const char* preset, const char* rejected = nullptr) {
+    std::vector<unsigned char> hello;
+    std::thread thread([&server, &hello] {
+        mbedtls_net_context client;
+        mbedtls_net_init(&client);
+        if (mbedtls_net_poll(&server.listener, MBEDTLS_NET_POLL_READ, 5000) == 1 &&
+            mbedtls_net_accept(&server.listener, &client, nullptr, 0, nullptr) == 0) {
+            std::array<unsigned char, 4096> buffer{};
+            while (hello.size() < 5 || hello.size() < 5u + (hello[3] << 8 | hello[4])) {
+                const int count = mbedtls_net_recv_timeout(&client, buffer.data(), buffer.size(), 5000);
+                if (count <= 0) break;
+                hello.insert(hello.end(), buffer.begin(), buffer.begin() + count);
+            }
+        }
+        mbedtls_net_free(&client);
+    });
+    const int sock = OpenGuestSocket(server.port);
+    TlsConfig* config = MakeConfig(RootPem, sizeof(RootPem) - 1);
+    Check(tls_config_set_ciphers_nid_postfix(config, preset) == 0);
+    if (rejected) Check(tls_config_set_ciphers_nid_postfix(config, rejected) == -1);
+    TlsContext* client = tls_client_nid_postfix();
+    Check(client != nullptr);
+    Check(tls_configure_nid_postfix(client, config) == 0);
+    Check(tls_connect_socket_nid_postfix(client, sock, "localhost") == 0);
+    Check(tls_handshake_nid_postfix(client) == -1);
+    thread.join();
+    tls_free_nid_postfix(client);
+    tls_config_free_nid_postfix(config);
+    Check(close_nid_postfix(sock) == 0);
+
+    constexpr std::size_t SessionIdLength = 5 + 4 + 2 + 32;
+    Check(hello.size() > SessionIdLength);
+    std::size_t at = SessionIdLength + 1 + hello[SessionIdLength];
+    Check(hello.size() >= at + 2);
+    const std::size_t end = at + 2 + (hello[at] << 8 | hello[at + 1]);
+    Check(hello.size() >= end);
+    std::vector<int> suites;
+    for (at += 2; at < end; at += 2) {
+        const int suite = hello[at] << 8 | hello[at + 1];
+        if (suite != 0x00FF) suites.push_back(suite);
+    }
+    return suites;
+}
+
+std::vector<int> Negotiable(std::initializer_list<int> suites) {
+    std::vector<int> known;
+    for (const int suite : suites)
+        if (mbedtls_ssl_ciphersuite_from_id(suite)) known.push_back(suite);
+    return known;
+}
+
+void TestPresetCiphers(Server& server) {
+    const auto secure = Negotiable({0x1302, 0x1303, 0x1301, 0xC030, 0xC02C, 0xCCA9, 0xCCA8, 0xC02F, 0xC02B,
+        0x009F, 0xCCAA, 0x009E});
+    const auto compat = Negotiable({0x1302, 0x1303, 0x1301, 0xC030, 0xC02C, 0xC028, 0xC024, 0xC014, 0xC00A,
+        0x009F, 0x006B, 0x0039, 0xCCA9, 0xCCA8, 0xCCAA, 0x00C4, 0x0088, 0x009D, 0x003D, 0x0035, 0x00C0, 0x0084,
+        0xC02F, 0xC02B, 0xC027, 0xC023, 0xC013, 0xC009, 0x009E, 0x0067, 0x0033, 0x00BE, 0x0045, 0x009C, 0x003C,
+        0x002F, 0x00BA, 0x0041});
+    auto legacy = compat;
+    for (const int suite : Negotiable({0xC012, 0xC008, 0x0016, 0x000A})) legacy.push_back(suite);
+    auto all = compat;
+    for (const int suite : Negotiable({0xC011, 0xC007, 0x0005, 0x0004, 0xC012, 0xC008, 0x0016, 0x000A}))
+        all.push_back(suite);
+
+    Check(OfferedSuites(server, "secure") == secure);
+    Check(OfferedSuites(server, "default") == secure);
+    Check(OfferedSuites(server, "compat") == compat);
+    Check(OfferedSuites(server, "legacy") == legacy);
+    Check(OfferedSuites(server, "all") == all);
+    Check(OfferedSuites(server, "insecure") == all);
+}
+
+void TestCustomCiphers(Server& server) {
+    const char* mixed = "ADH:RC4-MD5:NULL-SHA:ECDHE-RSA-AES128-GCM-SHA256:AES128-SHA";
+    const auto expected = Negotiable({0x1302, 0x1303, 0x1301, 0xC02F, 0x002F});
+    Check(OfferedSuites(server, mixed) == expected);
+    Check(OfferedSuites(server, mixed, "bogus") == expected);
+    Check(OfferedSuites(server, "ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:+ECDHE-RSA-AES128-SHA:!TLSv1.3") ==
+        Negotiable({0xC014, 0xC013}));
+}
+
 void TestReset(Server& server) {
     auto thread = server.Spawn(ServerMode::Reset);
     const int sock = OpenGuestSocket(server.port);
@@ -933,6 +1013,7 @@ int main() {
 #ifndef _WIN32
     std::signal(SIGPIPE, SIG_IGN);
 #endif
+    RegisterHeap();
     Server server;
     TestHandshakeAndExchange(server);
     TestImplicitHandshakeAndNoVerifyName(server, "mismatch.example");
@@ -948,6 +1029,8 @@ int main() {
 #endif
     TestErrors(server);
     TestSystemCaFallback(server);
+    TestPresetCiphers(server);
+    TestCustomCiphers(server);
     TestReset(server);
     std::puts("libtls transport tests passed");
     return 0;

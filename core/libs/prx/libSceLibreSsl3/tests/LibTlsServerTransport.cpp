@@ -3,6 +3,7 @@
 #include "prx/libSceLibreSsl3/include/LibTls.hpp"
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "tests/SslCertificateFixture.hpp"
 
 #ifdef _WIN32
@@ -28,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <thread>
 #include <type_traits>
 
@@ -152,6 +154,21 @@ struct Peer {
     }
 };
 
+void* APS5_VABI Allocate(std::size_t size) { return std::malloc(size ? size : 1); }
+void APS5_VABI Release(void* pointer) { std::free(pointer); }
+void* APS5_VABI Callocate(std::size_t count, std::size_t size) { return std::calloc(count ? count : 1, size ? size : 1); }
+void* APS5_VABI Reallocate(void* pointer, std::size_t size) { return std::realloc(pointer, size ? size : 1); }
+void* APS5_VABI Align(std::size_t, std::size_t) { throw std::runtime_error("unexpected aligned allocation"); }
+void* APS5_VABI Realign(void*, std::size_t, std::size_t) { throw std::runtime_error("unexpected aligned reallocation"); }
+int APS5_VABI PosixAlign(void**, std::size_t, std::size_t) { throw std::runtime_error("unexpected posix_memalign"); }
+
+void RegisterHeap() {
+    std::array<void*, 10> api{reinterpret_cast<void*>(Allocate), reinterpret_cast<void*>(Release),
+        reinterpret_cast<void*>(Callocate), reinterpret_cast<void*>(Reallocate), reinterpret_cast<void*>(Align),
+        reinterpret_cast<void*>(Realign), reinterpret_cast<void*>(PosixAlign)};
+    ApplicationHeapRegister_nid_no_patch(api.data());
+}
+
 int OpenGuestSocket(std::uint16_t port) {
     const int descriptor = socket_nid_postfix(2, 1, 6);
     Check(descriptor >= 0);
@@ -260,6 +277,34 @@ void TestPemWithoutNul() {
     tls_free_nid_postfix(server);
 }
 
+void TestPresetCiphers() {
+    static const int offered[] = {0xC023, 0xC027, 0};
+    Peer peer;
+    mbedtls_ssl_conf_ciphersuites(&peer.config, offered);
+    for (const char* preset : {"secure", "compat"}) {
+        TlsConfig* config = ServerConfig(true, true);
+        Check(tls_config_set_ciphers_nid_postfix(config, preset) == 0);
+        TlsContext* server = tls_server_nid_postfix();
+        Check(server != nullptr);
+        Check(tls_configure_nid_postfix(server, config) == 0);
+        if (std::strcmp(preset, "compat") == 0) {
+            Exchange(peer, server);
+        } else {
+            auto thread = peer.Spawn();
+            const int descriptor = OpenGuestSocket(peer.port);
+            TlsContext* connection = nullptr;
+            Check(tls_accept_socket_nid_postfix(server, &connection, descriptor) == 0);
+            Check(tls_handshake_nid_postfix(connection) == -1);
+            tls_free_nid_postfix(connection);
+            Check(close_nid_postfix(descriptor) == 0);
+            thread.join();
+            Check(!peer.handshakeOk);
+        }
+        tls_config_free_nid_postfix(config);
+        tls_free_nid_postfix(server);
+    }
+}
+
 void TestInvalidArguments() {
     Peer peer;
     const int descriptor = OpenGuestSocket(peer.port);
@@ -345,8 +390,10 @@ int main() {
 #ifndef _WIN32
     std::signal(SIGPIPE, SIG_IGN);
 #endif
+    RegisterHeap();
     TestAcceptAndExchange();
     TestPemWithoutNul();
+    TestPresetCiphers();
     TestInvalidArguments();
     TestConfigurationValidation();
     std::puts("libtls server transport tests passed");
