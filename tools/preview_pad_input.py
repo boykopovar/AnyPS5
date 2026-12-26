@@ -4,7 +4,7 @@ import stat
 import sys
 from pathlib import Path
 
-from pad_input import MAX_SEQUENCE, button_mask, format_pulse, next_sequence
+from pad_input import MAX_SEQUENCE, button_mask, format_pulse, next_sequence, write_stdout
 
 
 def main(argv=None):
@@ -74,9 +74,10 @@ def main(argv=None):
         if args.touch is not None:
             x, y, contact_id, active = args.touch
             preview["touch"] = {"x": x, "y": y, "id": contact_id, "active": bool(active)}
-        print(json.dumps(preview))
+        output = json.dumps(preview)
     else:
-        print(format_pulse(sequence, button, args.hold_ms, sticks or None, touch))
+        output = format_pulse(sequence, button, args.hold_ms, sticks or None, touch)
+    write_stdout(output + "\n")
     return 0
 
 
