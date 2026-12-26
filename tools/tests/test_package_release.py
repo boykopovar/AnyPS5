@@ -1881,6 +1881,28 @@ class ReleasePackageTests(unittest.TestCase):
                 cache.write_text("// comment\n" + line + "\n", encoding="utf-8")
                 self.assertIs(package_release.cmake_option(self.build, "FLAG"), expected)
 
+    def test_native_packaging_reads_a_fresh_cmake_cache_once_per_call(self):
+        cache = self.build / "CMakeCache.txt"
+        cache.write_text("ANYPS5_ENABLE_ASAN:BOOL=OFF\nANYPS5_ENABLE_TSAN:BOOL=OFF\nAPS5_ENABLE_TRACY:BOOL=ON\n",
+                         encoding="utf-8")
+        tracy = self.library.with_name("libTracyClient.so.1")
+        tracy.write_bytes(b"Tracy client")
+        with patch.object(package_release, "read_cmake_cache", wraps=package_release.read_cmake_cache) as read_cache:
+            package_release.package("linux", self.build, self.output, "v1")
+            self.assertEqual(read_cache.call_count, 1)
+        with zipfile.ZipFile(self.output / "prx-linux-v1.zip") as archive:
+            self.assertIn("libs/libmimalloc.so", archive.namelist())
+            self.assertIn("libs/libTracyClient.so.1", archive.namelist())
+
+        cache.write_text("ANYPS5_ENABLE_ASAN:BOOL=ON\nANYPS5_ENABLE_TSAN:BOOL=OFF\nAPS5_ENABLE_TRACY:BOOL=OFF\n",
+                         encoding="utf-8")
+        with patch.object(package_release, "read_cmake_cache", wraps=package_release.read_cmake_cache) as read_cache:
+            package_release.package("linux", self.build, self.output, "v1")
+            self.assertEqual(read_cache.call_count, 1)
+        with zipfile.ZipFile(self.output / "prx-linux-v1.zip") as archive:
+            self.assertNotIn("libs/libmimalloc.so", archive.namelist())
+            self.assertNotIn("libs/libTracyClient.so.1", archive.namelist())
+
     def test_reproducible_native_archives_keep_executable_bits_and_generated_notices(self):
         epoch = 1700000001
         (self.source / "core/libs/prx/libSceFreeType").mkdir()
