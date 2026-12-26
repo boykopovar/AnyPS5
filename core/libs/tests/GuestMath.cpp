@@ -3810,6 +3810,42 @@ static void CheckScaledHyperbolic() {
     std::printf("Scaled hyperbolic checks: %u\n", checks);
 }
 
+static void CheckFloatOverflowStatus() {
+    const RestoreFloatingPointState saved;
+    const unsigned savedCsr = _mm_getcsr();
+    const int rounding[] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+    constexpr std::uint32_t lastExpm1[] = {0x7f7fff84u, 0x7f7fff83u, 0x7f7fff85u, 0x7f7fff83u};
+    for (unsigned mode = 0; mode != 4; ++mode) {
+        Require(std::fesetenv(FE_DFL_ENV) == 0 && std::fesetround(rounding[mode]) == 0);
+        for (const unsigned sticky : {0u, 4u, 32u}) {
+            const unsigned control = 0x1f80u | (mode << 13) | sticky;
+            const auto check = [&](auto call, std::uint32_t x, unsigned sse, unsigned x87, int error) {
+                GuestCpu::SetX87Status(static_cast<std::uint16_t>((GuestCpu::X87Status() & ~0x3fu) | sticky));
+                _mm_setcsr(control);
+                errno = 37;
+                const float result = call(std::bit_cast<float>(x));
+                Require(errno == error && _mm_getcsr() == (control | sse));
+                Require((GuestCpu::X87Status() & 0x3fu) == (sticky | x87));
+                return std::bit_cast<std::uint32_t>(result);
+            };
+            Require(check(expm1f_nid_postfix, 0x42b17217u, 0x20, 0, 37) == lastExpm1[mode]);
+            for (auto x : {0x42b17218u, 0x42b17219u, 0x7f7fffffu})
+                Require(check(expm1f_nid_postfix, x, 0x28, 0x28, ERANGE) == 0x7f800000u);
+            Require(check(expm1f_nid_postfix, 0xff7fffffu, 0x20, 0, 37) == 0xbf800000u);
+            Require(check(expm1f_nid_postfix, 0x7f800000u, 0, 0, 37) == 0x7f800000u);
+            Require(check(expm1f_nid_postfix, 0xff800123u, 1, 0, 37) == 0xffc00123u);
+            for (const std::uint32_t sign : {0u, 0x80000000u}) {
+                const bool finite = rounding[mode] == FE_TOWARDZERO || rounding[mode] == (sign ? FE_UPWARD : FE_DOWNWARD);
+                Require((check(sinhf_nid_postfix, sign | 0x42b2d4fcu, 0x20, 0, 37) & 0x7fffffffu) < 0x7f800000u);
+                for (auto x : {0x42b2d4fdu, 0x42b2d4feu, 0x7f7fffffu})
+                    Require(check(sinhf_nid_postfix, sign | x, 0x28, 0x28, ERANGE) == (sign | (finite ? 0x7f7fffffu : 0x7f800000u)));
+                Require(check(sinhf_nid_postfix, sign | 0x7f800000u, 0, 0, 37) == (sign | 0x7f800000u));
+            }
+        }
+    }
+    _mm_setcsr(savedCsr);
+}
+
 static void CheckSinhf() {
     const float infinity = std::numeric_limits<float>::infinity();
     const struct { std::uint32_t input; std::uint32_t output; } cases[] = {
@@ -6345,6 +6381,7 @@ int main() {
     CheckScaledHyperbolic();
     CheckScaledSineBits();
     CheckLog10fLog2fConsoleBits();
+    CheckFloatOverflowStatus();
     CheckSinhf();
     CheckAtanhf();
     CheckLogfConsoleBits();
