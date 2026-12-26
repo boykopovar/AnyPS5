@@ -180,7 +180,7 @@ void queuedClear(AgcDriver::VulkanDevice& device) {
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
         const std::vector<std::byte> cleared(color.cmaskBytes);
         const auto stamp = AgcDriver::GuestMemory::MarkWritten(color.cmaskAddress, cleared.size());
-        const int reason = device.WriteLabelOnGpu(color.cmaskAddress, cleared, stamp, 0, false);
+        const int reason = device.WriteLabelOnGpu(color.cmaskAddress, cleared, AgcDriver::GuestMemory::LabelStoreWidth(color.cmaskAddress, cleared.size()), stamp, 0, false);
         Require(reason == 0, "the CMASK clear was not queued behind the draw, reason " + std::to_string(reason));
     }
     draw(device, color, {{40, 0}, {Width - 40, Height}}, false);

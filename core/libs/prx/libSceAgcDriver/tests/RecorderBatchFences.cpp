@@ -1095,7 +1095,7 @@ void FlushOfBatchWithCompletionsAtSubmitTakesTheMutex(Mode mode) {
         {"recorded work", [](Recorder& recorder) { static_cast<void>(recorder.AfterRecordedWork([] {})); }},
         {"a completion label", [](Recorder& recorder) {
              const std::array<std::byte, 4> label{};
-             recorder.AfterCompletions(Address(10), label, 1, 0, false);
+             recorder.AfterCompletions(Address(10), label, 4, 1, 0, false);
          }},
         {"a validation", [](Recorder& recorder) { recorder.OnValidated([] {}); }},
     }};
@@ -1120,7 +1120,7 @@ void FlushOfBatchGivenCompletionsAfterSubmitTakesTheMutex(Mode mode) {
         {"recorded work", [](Recorder& recorder) { static_cast<void>(recorder.AfterRecordedWork([] {})); }},
         {"a GPU-stored completion label", [](Recorder& recorder) {
              const std::array<std::byte, 4> label{};
-             recorder.AfterCompletions(Address(11), label, 1, 0, true);
+             recorder.AfterCompletions(Address(11), label, 4, 1, 0, true);
          }},
         {"a write over its range", [](Recorder& recorder) {
              recorder.OnWriteComplete(Address(11), Length, [] {});
@@ -1148,7 +1148,7 @@ void FlushOfGpuStoredLabelTakesTheMutex(Mode mode) {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         recorder->NotePendingWrite(Address(12), Length);
         const std::array<std::byte, 16> label{};
-        recorder->AfterCompletions(Address(12), label, 1, 0, true);
+        recorder->AfterCompletions(Address(12), label, 4, 1, 0, true);
         recorder->Submit();
     }
     CompleteAll();
@@ -1284,7 +1284,7 @@ void FlushOfLateLabelOverAnEarlierBatchTakesTheMutex(Mode mode) {
         Batch(*recorder, 23);
         Batch(*recorder, 24);
         const std::array<std::byte, 4> label{};
-        recorder->AfterCompletions(Address(23), label, 1, 0, false);
+        recorder->AfterCompletions(Address(23), label, 4, 1, 0, false);
     }
     CompleteAll();
     Expect(mode, FlushBlockedByTheMutex(mode, 23, "a late label"), "a flush over an earlier batch's range that a later batch was given a completion label for after its submit returned while another thread held the GPU mutex");
