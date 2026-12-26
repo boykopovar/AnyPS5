@@ -53,6 +53,18 @@ def windows_runtime(build):
     raise RuntimeError(f"CMAKE_CXX_COMPILER is not configured in {cache}")
 
 
+def validate_windows_import_library_names(names):
+    seen = {}
+    for name in names:
+        folded = Path(name).name.casefold()
+        previous = seen.get(folded)
+        if previous is not None and previous != name:
+            raise RuntimeError(
+                f"Windows import library archive names collide case-insensitively: {previous} and {name}"
+            )
+        seen[folded] = name
+
+
 def cmake_option(build, name):
     cache = build / "CMakeCache.txt"
     if not cache.is_file():
@@ -260,6 +272,7 @@ def package(platform, build, output, version):
             if not path.is_absolute() or path.resolve().parent != directory or path.suffix != ".a":
                 raise RuntimeError(f"Invalid import library path: {value}")
             imports[name] = path
+        validate_windows_import_library_names(path.name for path in imports.values())
         if set(imports) != {Path(name).stem for name in expected} or len({path.name for path in imports.values()}) != len(imports):
             raise RuntimeError("Import library manifest does not match release libraries")
         unpatched.extend((imports[name], "libs/implib/" + imports[name].name) for name in sorted(imports))
