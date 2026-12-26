@@ -169,6 +169,8 @@ int LibreSslBioDescriptor_nid_no_patch(const LibreSsl::Bio* bio);
 void LibreSslClear_nid_no_patch(LibreSslSsl* ssl);
 void LibreSslClearCipherState_nid_no_patch(LibreSslSsl& ssl, LibreSslSslInternal& internal, const char* function);
 void LibreSslReleaseConnection_nid_no_patch(const LibreSslSsl* ssl);
+using LibreSslReleaseExtraCertificate = void (APS5_VABI*)(void* certificate);
+void LibreSslSetExtraCertificateRelease_nid_no_patch(LibreSslReleaseExtraCertificate release);
 std::size_t LibreSslConnectionCount_nid_no_patch();
 int APS5_VABI LibreSslConnect_nid_no_patch(LibreSslSsl* ssl);
 int APS5_VABI LibreSslAccept_nid_no_patch(LibreSslSsl* ssl);

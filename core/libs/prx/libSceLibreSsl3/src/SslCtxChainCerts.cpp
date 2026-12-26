@@ -1,5 +1,6 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl/include/Api.hpp"
+#include "prx/libSceLibreSsl/include/SslInternal.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -41,6 +42,11 @@ void APS5_VABI ReleaseCertificate(void* pointer) {
         }
     }
 }
+
+[[maybe_unused]] const bool releaseRegistered = [] {
+    LibreSslSetExtraCertificateRelease_nid_no_patch(ReleaseCertificate);
+    return true;
+}();
 
 }
 
