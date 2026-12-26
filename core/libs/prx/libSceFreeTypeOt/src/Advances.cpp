@@ -35,7 +35,10 @@ int UseEmHeight(GuestFaceRec* face, std::uint32_t count, std::int32_t flags, std
     const char* format = FT_Get_Font_Format(host);
     if (!FT_HAS_VERTICAL(host) && format && std::strcmp(format, "TrueType") == 0) {
         std::int64_t advance = host->units_per_EM;
-        if (!(flags & FT_LOAD_NO_SCALE)) advance = (advance * host->size->metrics.y_scale + 32) / 64;
+        if (!(flags & FT_LOAD_NO_SCALE)) {
+            const auto scale = static_cast<std::uint64_t>(static_cast<std::int64_t>(host->size->metrics.y_scale));
+            advance = static_cast<std::int64_t>(static_cast<std::uint64_t>(advance) * scale + 32) / 64;
+        }
         const std::vector<std::int64_t> values(count, advance);
         const std::size_t bytes = values.size() * sizeof(std::int64_t);
         const GuestArena::HostWrite write(advances, bytes);
