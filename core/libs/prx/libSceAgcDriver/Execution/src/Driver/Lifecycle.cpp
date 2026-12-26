@@ -678,10 +678,6 @@ std::unique_lock<std::mutex> HoldAsyncLog() {
     return AsyncLog::Get().Hold();
 }
 
-void StopProfileOutput_nid_no_patch() {
-    if (auto* output = createdProfileOutput.load(std::memory_order_acquire)) output->Stop();
-}
-
 }
 
 extern "C" void* AgcDriverStaticTable_nid_postfix() {
