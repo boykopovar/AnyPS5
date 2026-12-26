@@ -25,6 +25,7 @@ struct DisplayBuffer {
     std::uint32_t alignment = 65536;
 };
 
+inline constexpr std::uint32_t DisplayTilingLinear = 1;
 inline constexpr std::uint32_t DisplayTilingGcn = 2;
 
 std::size_t DisplayBufferSize(const DisplayBuffer& buffer);

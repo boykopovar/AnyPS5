@@ -400,7 +400,7 @@ int APS5_VABI sceVideoOutWaitVblank(int handle) try {
     std::unique_lock lock(cfg->mutex);
     cfg->Check();
     const uint64_t count = cfg->vblankStatus.count;
-    cfg->vblankCond.wait(lock, cfg->shutdownToken, [&] { return !cfg->opened || cfg->closing || cfg->failure || cfg->vblankStatus.count != count; });
+    cfg->vblankCond.wait(lock, cfg->shutdownToken, [&] { return !cfg->opened || cfg->closing || cfg->failure || (cfg->vblankStatus.count != count && !cfg->OwnLinearFlipDue(count + 1)); });
     cfg->Check();
     return 0;
 } catch (const ProcessShutdown&) {

@@ -7,6 +7,7 @@
 #include "prx/libSceVideoOut/include/InventoryExports.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PadStatusOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
@@ -20,15 +21,19 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <future>
 #include <initializer_list>
+#include <iterator>
 #include <string>
 #include <limits>
+#include <mutex>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -983,7 +988,7 @@ void testPresentation() {
         check(cfg->vblankCond.wait_for(lock, std::chrono::seconds(15), [&] { return (cfg->failure && cfg->flipStatus.flipPendingNum == 0) || cfg->flipStatus.count == target; }), "presentation did not complete");
         if (cfg->failure) std::rethrow_exception(cfg->failure);
         check(cfg->flipStatus.flipArg == -123456789 && cfg->flipStatus.currentBuffer == index && cfg->flipStatus.flipPendingNum == 0, "presentation status is wrong");
-        check(cfg->lastFlipVblank >= previousVblank + 3, "flip rate did not wait for its interval");
+        check(cfg->vblankStatus.count >= previousVblank + 3, "flip rate did not wait for its interval");
         lock.unlock();
         checkFlipTimes(handle, beforeSubmit, afterSubmit);
         attribute.width = 65;
@@ -1397,6 +1402,282 @@ BusyLoop prepareBusyLoop(std::uint32_t iterations, std::uint32_t dispatchCount =
     return {result, label, std::move(commands)};
 }
 
+std::jthread holdPresenter(std::chrono::milliseconds time) {
+    std::promise<void> held;
+    auto holding = held.get_future();
+    std::jthread holder([time, held = std::move(held)](std::stop_token stop) mutable {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        held.set_value();
+        std::mutex mutex;
+        std::unique_lock waiting(mutex);
+        std::condition_variable_any().wait_for(waiting, stop, time, [] { return false; });
+    });
+    holding.wait();
+    return holder;
+}
+
+void finishBlankFlip(int handle, VideoOutConfig& cfg) {
+    check(sceVideoOutSubmitFlip(handle, VIDEO_OUT_BUFFER_INDEX_BLANK, 1, 0) == 0, "the blank flip was not accepted");
+    {
+        std::unique_lock lock(cfg.mutex);
+        check(cfg.vblankCond.wait_for(lock, std::chrono::seconds(15), [&] { return cfg.failure || cfg.flipStatus.count == 1; }), "the blank flip did not complete");
+        if (cfg.failure) std::rethrow_exception(cfg.failure);
+    }
+    AgcDriverWaitIdle_nid_postfix();
+}
+
+std::array<std::uint32_t*, 2> registerLinearBuffers(int handle, std::array<std::vector<std::uint32_t>, 2>& allocations, std::uint32_t width, std::uint32_t height) {
+    constexpr std::size_t alignmentWords = 16384;
+    std::array<std::uint32_t*, 2> pictures{};
+    std::array<VideoOutBuffers, 2> buffers{};
+    for (std::size_t i = 0; i < buffers.size(); ++i) {
+        allocations[i].resize(static_cast<std::size_t>(width) * height + alignmentWords);
+        pictures[i] = reinterpret_cast<std::uint32_t*>((reinterpret_cast<std::uintptr_t>(allocations[i].data()) + 65535u) & ~std::uintptr_t{65535u});
+        buffers[i] = {pictures[i], nullptr, {nullptr, nullptr}};
+    }
+    VideoOutBufferAttribute2 attribute{};
+    sceVideoOutSetBufferAttribute2(&attribute, 0x8000000022000000ull, 1, width, height, 0, 0, 0);
+    check(sceVideoOutRegisterBuffers2(handle, 0, 0, buffers.data(), 2, &attribute, 0, nullptr) == 0, "the linear buffers were not registered");
+    return pictures;
+}
+
+void testLinearVblankPacing() {
+    constexpr std::uint32_t width = 1920;
+    constexpr std::uint32_t height = 1080;
+    constexpr std::size_t words = static_cast<std::size_t>(width) * height;
+    constexpr std::size_t bitmapHeaderBytes = 54;
+    constexpr std::uint32_t greyStep = 0x0a0a0a;
+    constexpr int frames = 24;
+    constexpr int heldFrame = 6;
+    const char* dumps = std::getenv("APS5_DUMP_FRAMES");
+    check(dumps != nullptr && std::string(dumps) == std::to_string(frames), "the linear pacing test runs with APS5_DUMP_FRAMES=24");
+    const int handle = sceVideoOutOpen(255, 0, 0, nullptr);
+    auto cfg = VideoOutDriver::Get().GetConfig(handle);
+    std::array<std::vector<std::uint32_t>, 2> allocations;
+    const auto pictures = registerLinearBuffers(handle, allocations, width, height);
+    finishBlankFlip(handle, *cfg);
+    std::jthread holder;
+    std::vector<int> presentedFrames;
+    std::string late;
+    auto counted = AgcDriver::VulkanDevice::PresentCounts();
+    const auto newlyRead = [&counted] {
+        const auto previous = std::exchange(counted, AgcDriver::VulkanDevice::PresentCounts());
+        const auto presented = counted.presents - previous.presents;
+        return std::pair{presented, presented + counted.acquireDrops - previous.acquireDrops};
+    };
+    for (int frame = 0; frame < frames; ++frame) {
+        if (frame == heldFrame) holder = holdPresenter(std::chrono::milliseconds(120));
+        std::fill_n(pictures[frame % 2], words, 0xff000000u | (static_cast<std::uint32_t>(frame + 1) * greyStep));
+        check(sceVideoOutSubmitFlip(handle, frame % 2, 1, frame) == 0, "the flip was not accepted");
+        check(sceVideoOutWaitVblank(handle) == 0, "the vblank wait failed");
+        const auto [presented, read] = newlyRead();
+        if (read > 1) late += " " + std::to_string(frame);
+        if (presented != 0) presentedFrames.push_back(frame);
+    }
+    holder.join();
+    {
+        std::unique_lock lock(cfg->mutex);
+        check(cfg->vblankCond.wait_for(lock, std::chrono::seconds(15), [&] { return cfg->failure || cfg->flipStatus.count == frames + 1; }), "the linear presentations did not complete");
+        if (cfg->failure) std::rethrow_exception(cfg->failure);
+    }
+    if (newlyRead().second != 0) late += " " + std::to_string(frames);
+    sceVideoOutUnregisterBuffers(handle, 0);
+    sceVideoOutClose(handle);
+    LibcRunShutdown_nid_postfix();
+    std::vector<int> pictureFrames;
+    for (;;) {
+        char name[32];
+        std::snprintf(name, sizeof(name), "frame_%03d.bmp", static_cast<int>(pictureFrames.size()));
+        std::ifstream file(name, std::ios::binary);
+        const std::vector<char> bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        if (bytes.size() <= bitmapHeaderBytes) break;
+        std::vector<std::uint32_t> pixels((bytes.size() - bitmapHeaderBytes) / sizeof(std::uint32_t));
+        std::memcpy(pixels.data(), bytes.data() + bitmapHeaderBytes, pixels.size() * sizeof(std::uint32_t));
+        const auto colour = pixels.front() & 0xffffffu;
+        const bool single = std::ranges::all_of(pixels, [colour](std::uint32_t pixel) { return (pixel & 0xffffffu) == colour; });
+        pictureFrames.push_back(single && colour % greyStep == 0 ? static_cast<int>(colour / greyStep) - 1 : -1);
+    }
+    check(late.empty(), ("flips were still unread when their vblank wait returned, read by frame" + late).c_str());
+    check(pictureFrames.size() == presentedFrames.size() && pictureFrames.size() > heldFrame, (std::to_string(pictureFrames.size()) + " pictures were dumped for " + std::to_string(presentedFrames.size()) + " presented flips").c_str());
+    std::string wrong;
+    for (std::size_t picture = 0; picture < pictureFrames.size(); ++picture) {
+        if (pictureFrames[picture] != presentedFrames[picture]) wrong += " " + std::to_string(presentedFrames[picture]) + ":" + std::to_string(pictureFrames[picture]);
+    }
+    check(wrong.empty(), ("pictures were read after the title drew over their buffers, flip:frame" + wrong).c_str());
+}
+
+void testLinearOverlayWait() {
+    constexpr int frames = 24;
+    constexpr int heldFrame = 6;
+    const int mainHandle = sceVideoOutOpen(255, 0, 0, nullptr);
+    const int overlayHandle = sceVideoOutOpen(255, 1, 0, nullptr);
+    auto mainCfg = VideoOutDriver::Get().GetConfig(mainHandle);
+    auto overlayCfg = VideoOutDriver::Get().GetConfig(overlayHandle);
+    std::array<std::vector<std::uint32_t>, 2> allocations;
+    registerLinearBuffers(overlayHandle, allocations, 1280, 720);
+    finishBlankFlip(mainHandle, *mainCfg);
+    finishBlankFlip(overlayHandle, *overlayCfg);
+    std::jthread holder;
+    std::string early;
+    for (int frame = 0; frame < frames; ++frame) {
+        if (frame == heldFrame) {
+            holder = holdPresenter(std::chrono::milliseconds(120));
+            check(sceVideoOutSubmitFlip(mainHandle, VIDEO_OUT_BUFFER_INDEX_BLANK, 1, 0) == 0, "the main flip was not accepted");
+        }
+        check(sceVideoOutSubmitFlip(overlayHandle, frame % 2, 1, frame) == 0, "the overlay flip was not accepted");
+        check(sceVideoOutWaitVblank(overlayHandle) == 0, "the vblank wait failed");
+        std::lock_guard lock(overlayCfg->mutex);
+        if (overlayCfg->flipStatus.currentBuffer != frame % 2) early += " " + std::to_string(frame);
+    }
+    holder.join();
+    sceVideoOutUnregisterBuffers(overlayHandle, 0);
+    sceVideoOutClose(overlayHandle);
+    sceVideoOutClose(mainHandle);
+    LibcRunShutdown_nid_postfix();
+    check(early.empty(), ("the vblank wait returned while the overlay still showed the previous buffer, at frame" + early).c_str());
+}
+
+void testLinearWaitAfterThreadEnd() {
+    const int handle = sceVideoOutOpen(255, 0, 0, nullptr);
+    auto cfg = VideoOutDriver::Get().GetConfig(handle);
+    std::array<std::vector<std::uint32_t>, 2> allocations;
+    registerLinearBuffers(handle, allocations, 1280, 720);
+    finishBlankFlip(handle, *cfg);
+    auto holder = holdPresenter(std::chrono::seconds(10));
+    bool accepted = false;
+    std::thread([&] { accepted = sceVideoOutSubmitFlip(handle, 0, 1, 0) == 0; }).join();
+    auto waiting = std::async(std::launch::async, [handle] { return sceVideoOutWaitVblank(handle) == 0; });
+    const bool returned = waiting.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    holder.request_stop();
+    holder.join();
+    const bool waited = waiting.get();
+    {
+        std::unique_lock lock(cfg->mutex);
+        check(cfg->vblankCond.wait_for(lock, std::chrono::seconds(15), [&] { return cfg->failure || cfg->flipStatus.flipPendingNum == 0; }), "the flip did not complete");
+        if (cfg->failure) std::rethrow_exception(cfg->failure);
+    }
+    sceVideoOutUnregisterBuffers(handle, 0);
+    sceVideoOutClose(handle);
+    LibcRunShutdown_nid_postfix();
+    check(accepted && waited, "the flip or the vblank wait was refused");
+    check(returned, "a vblank wait was held by the flip of a thread that had ended");
+}
+
+void testLinearWaitBesideFlips() {
+    const char* limit = std::getenv("ANYPS5_FPS_LIMIT");
+    check(limit != nullptr && std::string(limit) == "20", "the linear wait test runs with ANYPS5_FPS_LIMIT=20");
+    constexpr std::int32_t backlog = 4;
+    constexpr int waits = 10;
+    const int handle = sceVideoOutOpen(255, 0, 0, nullptr);
+    auto cfg = VideoOutDriver::Get().GetConfig(handle);
+    std::array<std::vector<std::uint32_t>, 2> allocations;
+    registerLinearBuffers(handle, allocations, 1280, 720);
+    std::atomic<int> refused = 0;
+    std::jthread flipping([&](std::stop_token stop) {
+        for (int frame = 0; !stop.stop_requested(); ++frame) {
+            if (sceVideoOutSubmitFlip(handle, frame % 2, 1, frame) != 0) ++refused;
+        }
+    });
+    {
+        std::unique_lock lock(cfg->mutex);
+        check(cfg->vblankCond.wait_for(lock, std::chrono::seconds(10), [&] { return cfg->failure || (cfg->flipStatus.count != 0 && cfg->flipStatus.flipPendingNum >= backlog); }), "the flips did not pile up");
+        if (cfg->failure) std::rethrow_exception(cfg->failure);
+    }
+    auto waiting = std::async(std::launch::async, [handle] {
+        int failed = 0;
+        for (int i = 0; i < waits; ++i) failed += sceVideoOutWaitVblank(handle) != 0;
+        return failed;
+    });
+    const bool returned = waiting.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    flipping.request_stop();
+    flipping.join();
+    const int failed = waiting.get();
+    {
+        std::unique_lock lock(cfg->mutex);
+        check(cfg->vblankCond.wait_for(lock, std::chrono::seconds(10), [&] { return cfg->failure || cfg->flipStatus.flipPendingNum == 0; }), "the piled up flips did not complete");
+        if (cfg->failure) std::rethrow_exception(cfg->failure);
+    }
+    sceVideoOutUnregisterBuffers(handle, 0);
+    sceVideoOutClose(handle);
+    LibcRunShutdown_nid_postfix();
+    check(refused == 0 && failed == 0, "a flip or a vblank wait was refused");
+    check(returned, "ten vblank waits did not return within two seconds while another thread flipped");
+}
+
+void testVblankPacedBacklog() {
+    const int handle = sceVideoOutOpen(255, 0, 0, nullptr);
+    auto cfg = VideoOutDriver::Get().GetConfig(handle);
+    std::array<std::vector<std::byte>, 2> allocations{std::vector<std::byte>(6 * 65536 + 65535), std::vector<std::byte>(6 * 65536 + 65535)};
+    std::array<VideoOutBuffers, 2> buffers{};
+    for (std::size_t i = 0; i < buffers.size(); ++i) {
+        const auto storage = alignedBuffer(allocations[i]);
+        fillBuffer(storage, 259, 137);
+        buffers[i] = {storage.data(), nullptr, {nullptr, nullptr}};
+    }
+    VideoOutBufferAttribute2 attribute{};
+    sceVideoOutSetBufferAttribute2(&attribute, 0x8000000000000000ull, 0, 259, 137, 0, 0, 0);
+    sceVideoOutRegisterBuffers2(handle, 0, 0, buffers.data(), 2, &attribute, 0, nullptr);
+    constexpr int frames = 60;
+    constexpr int heldFrame = 6;
+    std::jthread holder;
+    int least = frames;
+    for (int frame = 0; frame < frames; ++frame) {
+        if (frame == heldFrame) holder = holdPresenter(std::chrono::milliseconds(120));
+        check(sceVideoOutSubmitFlip(handle, frame % 2, 1, frame) == 0, "the flip was not accepted");
+        check(sceVideoOutWaitVblank(handle) == 0, "the vblank wait failed");
+        if (frame < frames / 2) continue;
+        std::lock_guard lock(cfg->mutex);
+        least = std::min(least, static_cast<int>(cfg->flipStatus.flipPendingNum));
+    }
+    holder.join();
+    {
+        std::unique_lock lock(cfg->mutex);
+        check(cfg->vblankCond.wait_for(lock, std::chrono::seconds(15), [&] { return cfg->failure || cfg->flipStatus.count == frames; }), "the paced presentations did not complete");
+        if (cfg->failure) std::rethrow_exception(cfg->failure);
+    }
+    sceVideoOutUnregisterBuffers(handle, 0);
+    sceVideoOutClose(handle);
+    LibcRunShutdown_nid_postfix();
+    check(least <= 1, ("one stall of the presenter left " + std::to_string(least) + " flips pending for good").c_str());
+}
+
+void testQueuedFlipInterval() {
+    const int handle = sceVideoOutOpen(255, 0, 0, nullptr);
+    auto cfg = VideoOutDriver::Get().GetConfig(handle);
+    std::vector<std::byte> allocation(6 * 65536 + 65535);
+    const auto storage = alignedBuffer(allocation);
+    fillBuffer(storage, 259, 137);
+    VideoOutBuffers buffer{storage.data(), nullptr, {nullptr, nullptr}};
+    VideoOutBufferAttribute2 attribute{};
+    sceVideoOutSetBufferAttribute2(&attribute, 0x8000000000000000ull, 0, 259, 137, 0, 0, 0);
+    sceVideoOutRegisterBuffers2(handle, 0, 0, &buffer, 1, &attribute, 0, nullptr);
+    check(sceVideoOutSetFlipRate(handle, 2) == 0, "flip rate was not applied");
+    constexpr std::uint64_t interval = 3;
+    constexpr std::uint64_t queuedFlips = 4;
+    const auto submit = [&] { check(sceVideoOutSubmitFlip(handle, 0, 1, 0) == 0, "the flip was not accepted"); };
+    const auto vblankWhenShown = [&](std::uint64_t flips) {
+        std::unique_lock lock(cfg->mutex);
+        check(cfg->vblankCond.wait_for(lock, std::chrono::seconds(15), [&] { return cfg->failure || cfg->flipStatus.count == flips; }), "the flip did not complete");
+        if (cfg->failure) std::rethrow_exception(cfg->failure);
+        return cfg->vblankStatus.count;
+    };
+    submit();
+    const auto started = vblankWhenShown(1);
+    std::uint64_t earliest;
+    {
+        std::lock_guard lock(cfg->mutex);
+        earliest = std::max(cfg->lastFlipVblank + queuedFlips * interval, started + (queuedFlips - 1) * interval);
+    }
+    for (std::uint64_t flip = 1; flip < queuedFlips; ++flip) submit();
+    vblankWhenShown(2);
+    submit();
+    const auto shown = vblankWhenShown(1 + queuedFlips);
+    sceVideoOutUnregisterBuffers(handle, 0);
+    sceVideoOutClose(handle);
+    LibcRunShutdown_nid_postfix();
+    check(shown >= earliest, "a flip that was submitted behind queued ones was shown before its interval");
+}
+
 void testReleaseVblank() {
     const int handle = sceVideoOutOpen(255, 0, 0, nullptr);
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
@@ -1417,7 +1698,7 @@ void testReleaseVblank() {
         const bool done = cfg->vblankCond.wait_for(lock, std::chrono::seconds(15), [&] { return cfg->failure || cfg->flipStatus.count == 1; });
         if (cfg->failure) std::rethrow_exception(cfg->failure);
         check(done, "the flip did not complete");
-        check(cfg->lastFlipVblank >= 3, "the first flip was released before its configured interval");
+        check(cfg->vblankStatus.count >= 3, "the first flip was released before its configured interval");
     }
     sceVideoOutUnregisterBuffers(handle, 0);
     sceVideoOutClose(handle);
@@ -2032,6 +2313,12 @@ int runTests(int argc, char** argv) {
         else if (argc == 2 && std::string(argv[1]) == "backtoback") testBackToBack();
         else if (argc == 2 && std::string(argv[1]) == "fps_limit") testFrameLimit();
         else if (argc == 2 && std::string(argv[1]) == "backlog") testFlipBacklog();
+        else if (argc == 2 && std::string(argv[1]) == "linear_pacing") testLinearVblankPacing();
+        else if (argc == 2 && std::string(argv[1]) == "linear_wait") testLinearWaitBesideFlips();
+        else if (argc == 2 && std::string(argv[1]) == "linear_overlay") testLinearOverlayWait();
+        else if (argc == 2 && std::string(argv[1]) == "linear_thread_end") testLinearWaitAfterThreadEnd();
+        else if (argc == 2 && std::string(argv[1]) == "paced_backlog") testVblankPacedBacklog();
+        else if (argc == 2 && std::string(argv[1]) == "queued_interval") testQueuedFlipInterval();
         else if (argc == 2 && std::string(argv[1]) == "dcc") testCompressedPresentation();
         else if (argc == 2 && std::string(argv[1]) == "pacing") testReleaseVblank();
         else if (argc == 2 && std::string(argv[1]) == "aftergpu") testFlipAfterGpuWork();
