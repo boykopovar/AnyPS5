@@ -269,6 +269,7 @@ private:
     BindlessPrepared prepare(const DeviceImageKeys::Key& key);
     void prepareServedTable(Tracked& table, Lock& lock);
     void commitTable(Tracked& table, Recorder& recorder, Lock& lock, std::size_t limit);
+    void noteDropRelease(Recorder& recorder);
     void commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock, bool missed = false, const Tracked* primed = nullptr);
     bool serveLargestOnDemand(const char* reason);
     void install(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock);
@@ -344,6 +345,10 @@ private:
     std::uint64_t roomShortStarts = 0;
     std::uint64_t failedAllocationEvictions = 0;
     std::uint64_t allocationDropSerial = 0;
+    std::uint64_t allocationDropHold = 0;
+    bool allocationDropPending = false;
+    std::uint64_t emptyDropSerial = 0;
+    std::uint64_t emptyDropBytes = 0;
     std::uint64_t lastRings = 0;
     std::uint64_t lastDropped = 0;
     std::uint64_t lastRecords = 0;

@@ -811,6 +811,13 @@ bool TextureService::serveLargestOnDemand(const char* reason) {
     return true;
 }
 
+void TextureService::noteDropRelease(Recorder& recorder) {
+    if (!allocationDropPending || recorder.CompletedThrough() < allocationDropSerial) return;
+    const auto hold = GuestMemory::GpuHoldSerial();
+    if (allocationDropHold == 0u) allocationDropHold = hold;
+    else if (hold != allocationDropHold) allocationDropPending = false;
+}
+
 void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock, bool missed, const Tracked* primed) {
     std::size_t index = 0;
     std::size_t deferred = 0;
@@ -845,12 +852,21 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                 }
             }
             lock.lock();
-            if (again && refusal.empty() && options.deviceRoomSource && pinnedBytes > fallbackBytes && recorder.CompletedThrough() >= allocationDropSerial) {
-                allocationDropSerial = recorder.OpenSerial();
+            if (again) noteDropRelease(recorder);
+            if (again && refusal.empty() && options.deviceRoomSource && pinnedBytes > fallbackBytes && !allocationDropPending && (recorder.OpenSerial() != emptyDropSerial || pinnedBytes > emptyDropBytes)) {
+                const auto open = recorder.OpenSerial();
                 const auto idleFrom = idleSerial(recorder);
                 const auto held = pinnedBytes;
                 const auto before = totals.evicted;
                 if (idleFrom > options.idleSubmits) evictIdle(recorder, 0u, idleFrom - options.idleSubmits, std::max(fallbackBytes, pinnedBytes / 4u * 3u), RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent), std::nullopt, fallbackBytes);
+                if (totals.evicted != before) {
+                    allocationDropSerial = open;
+                    allocationDropHold = 0u;
+                    allocationDropPending = true;
+                } else {
+                    emptyDropSerial = open;
+                    emptyDropBytes = held;
+                }
                 ++failedAllocationEvictions;
                 if (failedAllocationEvictions <= 5u || (failedAllocationEvictions & (failedAllocationEvictions - 1u)) == 0u) {
                     const auto room = options.deviceRoomSource ? options.deviceRoomSource() : DeviceRoom{};
@@ -1473,6 +1489,7 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
     {
         Lock lock(mutex);
         checkRefusalMapping(recorder);
+        noteDropRelease(recorder);
         const auto serial = recorder.OpenSerial();
         seenSerial = std::max(seenSerial, serial);
         for (const auto id : served) {
