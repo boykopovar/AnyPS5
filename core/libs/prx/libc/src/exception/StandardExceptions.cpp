@@ -1274,10 +1274,11 @@ const ExceptionVtable SceV2FilesystemError {0, &SceV2FilesystemErrorType, GuestD
 
 extern "C" {
 [[noreturn]] void APS5_VABI _ZNSt10filesystem18_Xfilesystem_errorEPKcSt10error_code_nid_postfix(const char* message, LibcException::ErrorCode code) {
+    if (message == nullptr || code.category == nullptr) GuestFault_nid_no_patch(__func__);
     LibcException::ThrowFilesystemError(LibcException::FilesystemError, message, nullptr, nullptr, code);
 }
 [[noreturn]] void APS5_VABI _ZNSt10filesystem18_Xfilesystem_errorEPKcRKNS_4pathESt10error_code_nid_postfix(const char* message, const GuestLocale::String* path, LibcException::ErrorCode code) {
-    if (!path) throw std::invalid_argument("_Xfilesystem_error: null path");
+    if (message == nullptr || path == nullptr || code.category == nullptr) GuestFault_nid_no_patch(__func__);
     LibcException::ThrowFilesystemError(LibcException::FilesystemError, message, path, nullptr, code);
 }
 [[noreturn]] void FilesystemErrorTwoPaths_nid_no_patch(const char* message, const GuestLocale::String* path1, const GuestLocale::String* path2, LibcException::ErrorCode code) {
@@ -1285,6 +1286,7 @@ extern "C" {
     LibcException::ThrowFilesystemError(LibcException::FilesystemError, message, path1, path2, code);
 }
 [[noreturn]] void APS5_VABI _ZNSt10filesystem18_Xfilesystem_errorEPKcRKNS_4pathES4_St10error_code_nid_postfix(const char* message, const GuestLocale::String* path1, const GuestLocale::String* path2, LibcException::ErrorCode code) {
+    if (message == nullptr || path1 == nullptr || path2 == nullptr || code.category == nullptr) GuestFault_nid_no_patch(__func__);
     FilesystemErrorTwoPaths_nid_no_patch(message, path1, path2, code);
 }
 [[noreturn]] void APS5_VABI _ZNSt8__sce_v210filesystem18_Xfilesystem_errorEPKcNS_10error_codeE_nid_postfix(const char* message, LibcException::ErrorCode code) {
