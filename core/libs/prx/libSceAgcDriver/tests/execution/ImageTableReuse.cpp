@@ -225,12 +225,19 @@ std::vector<std::uint32_t> Dispatch(AgcDriver::VulkanDevice& device, const Shade
     return red;
 }
 
-std::vector<std::uint32_t> DispatchOnQueue(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& program, std::uint32_t element) {
+std::vector<std::uint32_t> DispatchOnQueue(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& program, std::uint32_t element, bool adoptEpoch = false) {
     std::vector<std::uint32_t> row;
     std::exception_ptr failure;
+    const auto producerEpoch = AgcDriver::GuestMemory::ThreadCollectEpoch();
     std::thread queue([&] {
         try {
-            AgcDriver::GuestMemory::BumpCollectEpoch();
+            if (adoptEpoch) {
+                AgcDriver::GuestMemory::AdoptLatestCollectEpoch();
+                Require(producerEpoch != 0 && AgcDriver::GuestMemory::ThreadCollectEpoch() == producerEpoch,
+                        "image table reuse: the receiving queue did not adopt the producer's collect epoch");
+            } else {
+                AgcDriver::GuestMemory::BumpCollectEpoch();
+            }
             row = Dispatch(device, program, element);
         } catch (...) {
             failure = std::current_exception();
@@ -894,6 +901,30 @@ bool RunScopedTableDrops(AgcDriver::VulkanDevice& device, const GuestBlock& bloc
     return true;
 }
 
+#ifdef _WIN32
+bool RunRewatchedTable(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    if (!AgcDriver::GuestMemory::WriteWatched() || AgcDriver::Graphics::HostImportCovers(device.graphicsContext(), AddressOf(block.Texels(0)), TextureBytes)) return false;
+    const auto result = CompileTable(device, block);
+    const auto address = AddressOf(block.Texels(0));
+    AgcDriver::GuestMemory::UnwatchImportBookkeeping(address, 4096);
+    Require(!AgcDriver::GuestMemory::Watched(address, TextureBytes), "image table reuse: the texture never left the write watch");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        for (std::uint64_t dispatch = 0; dispatch <= CpuWriteResolutions; ++dispatch) {
+            Require(Dispatch(device, result, 0) == Row(block.Texels(0)), "image table reuse: the rewatched table sampled the wrong texels");
+        }
+    }
+    Require(AgcDriver::GuestMemory::Watched(address, TextureBytes), "image table reuse: sampling did not restore tracking for the private texture");
+    const auto before = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, 0) == Row(block.Texels(0)), "image table reuse: a reused rewatched table sampled the wrong texels");
+    Expect(before, 1, 0, "a table read again after returning its private texture to tracking");
+    Fill(block, 0, 0.875f);
+    Require(DispatchOnQueue(device, result, 0) == Row(block.Texels(0)), "image table reuse: a new queue missed a CPU write to a rewatched texture");
+    return true;
+}
+#endif
+
 bool RunLargeTableBudget(AgcDriver::VulkanDevice& device) {
     if (!AgcDriver::GuestMemory::WriteWatched()) return false;
     constexpr std::uint32_t SmallTables = 6;
@@ -938,6 +969,11 @@ bool RunSharedTable(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     AgcDriver::GuestMemory::BumpCollectEpoch();
     Require(Dispatch(device, result, 5) == Row(block.Texels(5)), "image table reuse: the initial queue sampled the wrong texels");
     auto before = AgcDriver::Graphics::ImageTableReuses();
+    Fill(block, 5, 0.875f);
+    Require(DispatchOnQueue(device, result, 5, true) == Row(block.Texels(5)), "image table reuse: an adopted collect epoch hid a later CPU write");
+    Expect(before, 0, 1, "a tracked CPU write before a different queue adopts the producer's epoch");
+
+    before = AgcDriver::Graphics::ImageTableReuses();
     Require(DispatchOnQueue(device, result, 9) == Row(block.Texels(9)), "image table reuse: the next queue sampled the wrong texels");
     Expect(before, 1, 0, "an exact table used from another queue");
 
@@ -1067,6 +1103,15 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block, const Gu
 int main(int argc, char** argv) {
     try {
         const std::string selected = argc > 1 ? argv[1] : "";
+#ifdef _WIN32
+        if (selected == "--rewatched-table") {
+            GuestBlock block(UnimportableBytes);
+            const auto device = OpenVulkanTestDevice();
+            if (!device || !RunRewatchedTable(*device, block)) return VulkanTestSkipped;
+            std::puts("image table reuse: the rewatched table test passed");
+            return 0;
+        }
+#endif
         if (selected == "--rejected-variant") {
             GuestBlock block(UnimportableBytes);
             const auto device = OpenVulkanTestDevice();
