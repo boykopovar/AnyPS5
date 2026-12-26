@@ -129,7 +129,7 @@ bool PrintName(LibreSsl::Bio* bio, const void* guestName, const char* title) {
 }
 
 bool PrintVersion(LibreSsl::Bio* bio, const void* guestVersion) {
-    const std::int64_t version = ASN1_INTEGER_get_nid_postfix(reinterpret_cast<const Asn1String*>(guestVersion));
+    const std::int64_t version = ASN1_INTEGER_get_nid_disambig1_nid_postfix(reinterpret_cast<const Asn1String*>(guestVersion));
     std::string text(VersionIndent, ' ');
     text += "Version: ";
     text += Decimal(static_cast<std::uint64_t>(version) + 1);

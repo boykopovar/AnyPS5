@@ -300,9 +300,6 @@ APS5_EXPORT("LATrF+dIZYI", CMAC_Init_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("SHA224_Update_nid_no_patch") "jmp *__imp_SHA224_Update_nid_postfix(%rip)\n");
 APS5_EXPORT("LvLMwrQ0tdc", SHA224_Update_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("ASN1_INTEGER_get_nid_no_patch") "jmp *__imp_ASN1_INTEGER_get_nid_postfix(%rip)\n");
-APS5_EXPORT("LxB5h8w0zVI", ASN1_INTEGER_get_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("OCSP_BASICRESP_free_nid_no_patch") "jmp *__imp_OCSP_BASICRESP_free_nid_postfix(%rip)\n");
 APS5_EXPORT("M8ySIkxecJ4", OCSP_BASICRESP_free_nid_no_patch);
 

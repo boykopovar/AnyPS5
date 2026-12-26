@@ -17,6 +17,7 @@ static const SharedExport SharedExports[] = {
     {"RSA_public_encrypt", "VcKj43HAQDk"},
     {"RSA_public_decrypt", "X-ncAvI14sg"},
     {"RSA_private_encrypt", "bR0UooC+SX8"},
+    {"ASN1_INTEGER_get", "LxB5h8w0zVI"},
     {"RSA_private_decrypt", "zYLz0S-xya0"},
     {"RSA_sign", "HohNCzDzBW0"},
     {"RSA_verify", "kPVQ5FK0f24"},
