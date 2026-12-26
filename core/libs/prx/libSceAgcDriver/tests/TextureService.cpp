@@ -2114,6 +2114,41 @@ void allocationFloorTests(const Device& device) {
     std::cout << "allocation failure, floor: 40 surfaces held over a floor of 39.5, no whole texture dropped under it\n";
 }
 
+void allocationServeTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.idleSubmits = 1u;
+    options.deviceRoomSource = [] { return TextureService::DeviceRoom{8ull << 30u, 20ull << 30u}; };
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto older = service.Register(fixture.Registration(0u, 28u));
+    const std::array<std::uint64_t, 1> first{older};
+    service.Serve(first, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    fixture.resolver->onCommit = [&recorder] {
+        Advance(recorder);
+        Advance(recorder);
+    };
+    fixture.resolver->failImage = fixture.records[29].image;
+    fixture.resolver->failCommits = 1u;
+    const std::array<std::uint64_t, 2> both{older, service.Register(fixture.Registration(28u, 2u))};
+    service.Serve(both, recorder);
+    Require(fixture.resolver->onCommit == nullptr, "the fixture did not submit during the serve");
+    Require(fixture.resolver->failCommits == 0u, "the fixture did not fail the allocation");
+    const auto evicted = service.Totals().evicted;
+    Require(evicted == 0u, "a texture allocation that failed after two submits in its serve dropped entries of a table served in the same call: " + std::to_string(evicted) + " evicted");
+    for (std::uint32_t record = 0u; record < 30u; ++record) {
+        const auto found = service.Find(fixture.Key(record));
+        Require(found && found->fault == 0u, "a table served with a failed allocation was not complete after the serve");
+    }
+    recorder.Sync();
+    std::cout << "allocation failure, serve: two submits inside the serve, no entry of its tables dropped\n";
+}
+
 void fixedBudgetAllocationTests(const Device& device) {
     Fixture fixture(device);
     Recorder recorder(fixture.context, device.Timeline());
@@ -3398,6 +3433,7 @@ int main(int argc, char** argv) {
         allocationReleaseTests(*device);
         allocationIdleTests(*device);
         allocationFloorTests(*device);
+        allocationServeTests(*device);
         fixedBudgetAllocationTests(*device);
         keepRecentTests(*device);
         sharedBudgetTests(*device);

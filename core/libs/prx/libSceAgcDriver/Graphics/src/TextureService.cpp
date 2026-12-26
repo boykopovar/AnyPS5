@@ -846,11 +846,11 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             }
             lock.lock();
             if (again && refusal.empty() && options.deviceRoomSource && pinnedBytes > fallbackBytes && recorder.CompletedThrough() >= allocationDropSerial) {
-                const auto open = recorder.OpenSerial();
-                allocationDropSerial = open;
+                allocationDropSerial = recorder.OpenSerial();
+                const auto idleFrom = idleSerial(recorder);
                 const auto held = pinnedBytes;
                 const auto before = totals.evicted;
-                if (open > options.idleSubmits) evictIdle(recorder, 0u, open - options.idleSubmits, std::max(fallbackBytes, pinnedBytes / 4u * 3u), RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent), std::nullopt, fallbackBytes);
+                if (idleFrom > options.idleSubmits) evictIdle(recorder, 0u, idleFrom - options.idleSubmits, std::max(fallbackBytes, pinnedBytes / 4u * 3u), RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent), std::nullopt, fallbackBytes);
                 ++failedAllocationEvictions;
                 if (failedAllocationEvictions <= 5u || (failedAllocationEvictions & (failedAllocationEvictions - 1u)) == 0u) {
                     const auto room = options.deviceRoomSource ? options.deviceRoomSource() : DeviceRoom{};
