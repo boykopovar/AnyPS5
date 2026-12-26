@@ -80,6 +80,7 @@ struct SpirvEmitInfo {
     bool meshWindowBuffer = false;
     std::uint32_t splitStateLanes = 0;
     std::uint32_t scratchPoolSlotDwords = 0;
+    bool orderedAppend = false;
     bool anySubgroupSize = false;
     std::string keptPastUnreachable;
 };

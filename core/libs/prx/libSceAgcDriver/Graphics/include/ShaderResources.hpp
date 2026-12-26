@@ -427,6 +427,7 @@ public:
     void RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out, bool dataWritten = true, bool unknownImageReads = false) const;
     void MovedRunAccesses(const DrawBindings& bindings, std::vector<std::array<std::uint64_t, 3>>& out) const;
     bool HoldsLease() const { return guestMemory.HoldsLease(); }
+    VkDescriptorBufferInfo guestFillTarget(std::uint64_t address, std::size_t bytes) const { return guestMemory.FillTarget(address, bytes); }
     bool StorePages() const;
     bool SpaceReuse() const { return spaceReuse; }
     static bool SpaceReuseDisabled();

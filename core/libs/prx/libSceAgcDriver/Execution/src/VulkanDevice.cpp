@@ -3301,7 +3301,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     std::ranges::fill(state->emptyBuffer->Bytes(), std::byte{0});
     state->oversizedBuffer = std::make_unique<Graphics::Buffer>(graphicsContext(), Graphics::EmptyBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     std::ranges::fill(state->oversizedBuffer->Bytes(), std::byte{0});
-    if (!compileOnly && Pm4::GdsImportable() && Graphics::HostImportFor(graphicsContext(), Pm4::GdsAddress(), Pm4::GdsBytes, Graphics::ImportRequester::Map) == nullptr) Pm4::RejectGdsImport();
+    if (!compileOnly && Pm4::GdsImportable() && Graphics::HostImportFor(graphicsContext(), Pm4::GdsAddress(), Pm4::GdsAllocationBytes, Graphics::ImportRequester::Map) == nullptr) Pm4::RejectGdsImport();
     if (!state->imageInt64Atomics || !state->bufferInt64Atomics || state->storageImageWithoutFormat) {
         state->atomicLockTable = std::make_unique<Graphics::Buffer>(graphicsContext(), ShaderRecompiler::RuntimeAbi::AtomicLockCount * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
         const auto words = state->atomicLockTable->Bytes();
@@ -5804,6 +5804,11 @@ void VulkanDevice::setWorkGroupCountLimitX(std::uint32_t limit) {
     if (state->contextReady) state->context.limits.maxComputeWorkGroupCount[0] = limit;
 }
 
+void VulkanDevice::setWorkGroupCountLimitY(std::uint32_t limit) {
+    state->properties.limits.maxComputeWorkGroupCount[1] = limit;
+    if (state->contextReady) state->context.limits.maxComputeWorkGroupCount[1] = limit;
+}
+
 std::uint64_t VulkanDevice::StorageBufferRangeLimit() const {
     return state->properties.limits.maxStorageBufferRange;
 }
@@ -7368,6 +7373,14 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     if (record.pushStages != 0) {
         context.Resolved(&Graphics::DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, record.objects->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, Graphics::ComputePushConstantBytes, record.pushBytes->data());
     }
+    const auto orderedTurn = record.shader->program->orderedAppend ? std::optional(resources.guestFillTarget(Pm4::GdsAddress() + Pm4::GdsOrderedTurnOffset, sizeof(std::uint32_t))) : std::nullopt;
+    const auto resetOrderedTurn = [&] {
+        if (!orderedTurn.has_value()) return;
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, orderedTurn->buffer, orderedTurn->offset, orderedTurn->range, 0u);
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    };
+    resetOrderedTurn();
     static const bool reportingDispatch = LibcRunReportEnabled_nid_no_patch();
     if (reportingDispatch) recorder.NoteGuestWork(commands);
     const auto gpuTiming = recorder.BeginGpuTiming(record.programAddress != 0 ? record.programAddress : record.shader->program->variantId);
@@ -7469,17 +7482,20 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
             }
             const std::uint32_t stepX = limit[0] / groupMultiplier;
             Graphics::Require(stepX != 0u, "Vulkan dispatch: maxComputeWorkGroupCount[0] holds fewer workgroups than one split guest workgroup needs");
+            const std::uint32_t stepY = orderedTurn.has_value() && record.x > stepX ? 1u : limit[1];
+            const std::uint32_t stepZ = orderedTurn.has_value() && (record.x > stepX || record.y > limit[1]) ? 1u : limit[2];
             const auto dispatchChunk = context.Resolved(&Graphics::DeviceFunctions::cmdDispatch, "vkCmdDispatch");
             bool firstChunk = true;
-            for (std::uint32_t zBase = 0; zBase < record.z; zBase += limit[2]) {
-                for (std::uint32_t yBase = 0; yBase < record.y; yBase += limit[1]) {
+            for (std::uint32_t zBase = 0; zBase < record.z; zBase += stepZ) {
+                for (std::uint32_t yBase = 0; yBase < record.y; yBase += stepY) {
                     for (std::uint64_t xBase = 0; xBase < record.x; xBase += stepX) {
                         if (!firstChunk) {
                             Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
                             context.BindComputePipeline(commands, specializedComputePipeline(context, *record.shader->program, *record.objects, {static_cast<std::uint32_t>(xBase), yBase, zBase}, storePages, record.programAddress));
+                            resetOrderedTurn();
                         }
                         firstChunk = false;
-                        dispatchChunk(commands, static_cast<std::uint32_t>(std::min<std::uint64_t>(stepX, record.x - xBase)) * groupMultiplier, std::min(limit[1], record.y - yBase), std::min(limit[2], record.z - zBase));
+                        dispatchChunk(commands, static_cast<std::uint32_t>(std::min<std::uint64_t>(stepX, record.x - xBase)) * groupMultiplier, std::min(stepY, record.y - yBase), std::min(stepZ, record.z - zBase));
                     }
                 }
             }

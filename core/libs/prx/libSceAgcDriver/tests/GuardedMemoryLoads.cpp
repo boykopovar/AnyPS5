@@ -2,6 +2,7 @@
 #include <spirv/unified1/spirv.hpp>
 #undef SPV_ENABLE_UTILITY_CODE
 #include <spirv/unified1/GLSL.std.450.h>
+#include "RuntimeAbi.hpp"
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include "SpirvBackend/SpirvEmitter.hpp"
@@ -307,7 +308,7 @@ private:
             require(isGuestPointer(instruction[3]), "unknown array length in access fixture");
             if (invocation && rootName(instruction[3]).starts_with("buffers")) return SplitLoadDwords;
             if (rootName(instruction[3]).starts_with("buffers")) return bufferLength;
-            return rootName(instruction[3]) == "scratch_pool" ? PoolDwords : 16;
+            return rootName(instruction[3]) == "scratch_pool" ? PoolDwords : rootName(instruction[3]) == "gds" ? 16 + RuntimeAbi::GdsMetadataDwords : 16;
         case spv::OpUMod: return argument(3) % argument(4);
         case spv::OpUDiv: return argument(3) / argument(4);
         case spv::OpAtomicIDecrement: return 0;
