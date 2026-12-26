@@ -105,15 +105,23 @@ int APS5_VABI strerror_r_nid_postfix(int error, char* buffer, std::size_t length
 }
 
 void APS5_VABI perror_nid_postfix(const char* prefix) {
-    if (!_Stderr_nid_postfix.IsOpen()) return;
+    const FileStreamOperation_nid_no_patch operation(&_Stderr_nid_postfix);
+    if (!operation.Open()) return;
     const int saved = *__error_nid_postfix();
     char message[128];
     strerror_r_nid_postfix(saved, message, sizeof(message));
     _Stderr_nid_postfix.Orientation(-1);
     auto* stream = GetNativeStream(&_Stderr_nid_postfix);
+    if (!_Stderr_nid_postfix.SwitchToWriting()) {
+        *__error_nid_postfix() = saved;
+        return;
+    }
     std::string copied;
-    if (prefix && CopyGuestString_nid_no_patch(prefix, 65536, copied) == 0 && !copied.empty()) std::fprintf(stream, "%s: %s\n", copied.c_str(), message);
-    else std::fprintf(stream, "%s\n", message);
+    const int written = (prefix && CopyGuestString_nid_no_patch(prefix, 65536, copied) == 0 && !copied.empty())
+        ? std::fprintf(stream, "%s: %s\n", copied.c_str(), message)
+        : std::fprintf(stream, "%s\n", message);
+    if (written < 0) _Stderr_nid_postfix.DropFailedUnbufferedWrite();
+    _Stderr_nid_postfix.SyncStatus();
     *__error_nid_postfix() = saved;
 }
 

@@ -1,4 +1,7 @@
 import argparse
+import contextlib
+import errno
+import io
 import hashlib
 import json
 import os
@@ -36,6 +39,31 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    output = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(output):
+            return report(argv)
+    finally:
+        write_output(output.getvalue())
+
+
+def write_output(text):
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
+
+
+def report(argv):
     parser = argparse.ArgumentParser(description="Inventory the public header package inputs and content hashes without creating archives")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     args = parser.parse_args(argv)
@@ -45,14 +73,14 @@ def main(argv=None):
         headers = public_headers(root)
         license_file = root / "LICENSE"
         if not license_file.is_file() or license_file.stat().st_size == 0:
-            raise ValueError("Missing project license")
+            raise ValueError(f"Missing project license: {license_file}")
         inputs = [(path, "include/anyps5/" + path.relative_to(libs).as_posix()) for path in headers]
         inputs.append((license_file, "LICENSE"))
         entries = []
         for path, destination in sorted(inputs, key=lambda entry: entry[1]):
             size, digest = hash_input(path)
             if destination == "LICENSE" and size == 0:
-                raise ValueError("Missing project license")
+                raise ValueError(f"Missing project license: {license_file}")
             entries.append({"path": destination, "size": size, "sha256": digest})
     except (OSError, ValueError, RuntimeError) as error:
         parser.error(str(error))

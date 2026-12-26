@@ -120,6 +120,32 @@ std::uint32_t EmitUFloatToF32Bits(SpirvEmitterState& state, std::uint32_t raw, s
     return EmitBitcastF32ToU32(state, result);
 }
 
+float UFloatSubnormalScale(std::uint32_t bits) {
+    return std::ldexp(1.0f, 1 - 15 - static_cast<int>(bits == 11u ? 6u : 5u));
+}
+
+std::uint32_t EmitUFloatWidthToF32Bits(SpirvEmitterState& state, std::uint32_t raw, std::uint32_t mantissaBits, std::uint32_t subnormalScale) {
+    const auto mantissaMask = EmitBinaryU32(state, spv::OpISub, EmitBinaryU32(state, spv::OpShiftLeftLogical, ConstantU32(state, 1u), mantissaBits), ConstantU32(state, 1u));
+    const auto mantissa = EmitBinaryU32(state, spv::OpBitwiseAnd, raw, mantissaMask);
+    const auto exponent = EmitBinaryU32(state, spv::OpBitwiseAnd, EmitBinaryU32(state, spv::OpShiftRightLogical, raw, mantissaBits), ConstantU32(state, 0x1fu));
+    const auto exponent32 = EmitAddU32(state, exponent, ConstantU32(state, 127u - 15u));
+    const auto exponentBits = EmitBinaryU32(state, spv::OpShiftLeftLogical, exponent32, ConstantU32(state, 23));
+    const auto mantissaBits32 = EmitBinaryU32(state, spv::OpShiftLeftLogical, mantissa, EmitBinaryU32(state, spv::OpISub, ConstantU32(state, 23u), mantissaBits));
+    const auto normalBits = EmitBinaryU32(state, spv::OpBitwiseOr, exponentBits, mantissaBits32);
+    const auto normal = EmitBitcastU32ToF32(state, normalBits);
+    const auto specialBits = EmitBinaryU32(state, spv::OpBitwiseOr, ConstantU32(state, 0x7f800000u), mantissaBits32);
+    const auto special = EmitBitcastU32ToF32(state, specialBits);
+    const auto mantissaF32 = state.module.AllocateId();
+    const auto subnormal = state.module.AllocateId();
+    state.module.AddFunction(spv::OpConvertUToF, TypeF32(state), mantissaF32, mantissa);
+    state.module.AddFunction(spv::OpFMul, TypeF32(state), subnormal, mantissaF32, subnormalScale);
+    const auto zeroExponent = EmitCompareU32Constant(state, spv::OpIEqual, exponent, 0);
+    const auto specialExponent = EmitCompareU32Constant(state, spv::OpIEqual, exponent, 31);
+    const auto finite = EmitTBufferSelectF32(state, zeroExponent, subnormal, normal);
+    const auto result = EmitTBufferSelectF32(state, specialExponent, special, finite);
+    return EmitBitcastF32ToU32(state, result);
+}
+
 std::uint32_t EmitUFloat6E4ToF32Bits(SpirvEmitterState& state, std::uint32_t raw) {
     const auto mantissa = EmitBinaryU32(state, spv::OpBitwiseAnd, raw, ConstantU32(state, 0x3fu));
     const auto exponent = EmitBinaryU32(state, spv::OpBitwiseAnd, EmitBinaryU32(state, spv::OpShiftRightLogical, raw, ConstantU32(state, 6u)), ConstantU32(state, 0xfu));
@@ -268,7 +294,7 @@ std::uint32_t F32BitsToSmallFloatRtz(SpirvEmitterState& state, std::uint32_t bit
     return EmitOrU32(state, sign, magnitude);
 }
 
-std::uint32_t NormStoreBits(SpirvEmitterState& state, std::uint32_t bits, std::uint32_t maximum, bool signedFormat) {
+std::uint32_t NormStoreBits(SpirvEmitterState& state, std::uint32_t bits, std::uint32_t maximum, bool signedFormat, bool tiesUp = false, bool truncate = false) {
     const auto value = EmitBitcastU32ToF32(state, bits);
     const auto magnitudeBits = EmitAndConstant(state, bits, 0x7fffffffu);
     const auto magnitude = EmitBitcastU32ToF32(state, magnitudeBits);
@@ -286,15 +312,20 @@ std::uint32_t NormStoreBits(SpirvEmitterState& state, std::uint32_t bits, std::u
     const auto integer = EmitOrU32(state, EmitBinaryU32(state, spv::OpShiftRightLogical, low, ConstantU32(state, 24u)), EmitBinaryU32(state, spv::OpShiftLeftLogical, high, ConstantU32(state, 8u)));
     const auto fraction = EmitAndConstant(state, low, 0xffffffu);
     const auto fixed = EmitOrU32(state, EmitBinaryU32(state, spv::OpShiftLeftLogical, integer, ConstantU32(state, 16u)), EmitBinaryU32(state, spv::OpShiftRightLogical, fraction, ConstantU32(state, 8u)));
-    const auto sticky = EmitCompareU32Constant(state, spv::OpINotEqual, EmitAndConstant(state, fraction, 0xffu), 0u);
     const auto safeExtra = Ext(state, TypeU32(state), GLSLstd450UMin, extra, ConstantU32(state, 16u));
     const auto quotient = EmitBinaryU32(state, spv::OpShiftRightLogical, EmitBinaryU32(state, spv::OpShiftRightLogical, fixed, ConstantU32(state, 16u)), safeExtra);
     const auto remainder = EmitBinaryU32(state, spv::OpISub, fixed, EmitBinaryU32(state, spv::OpShiftLeftLogical, EmitBinaryU32(state, spv::OpShiftLeftLogical, quotient, ConstantU32(state, 16u)), safeExtra));
     const auto half = EmitBinaryU32(state, spv::OpShiftLeftLogical, ConstantU32(state, 1u << 15u), safeExtra);
-    const auto odd = EmitCompareU32Constant(state, spv::OpINotEqual, EmitAndConstant(state, quotient, 1u), 0u);
-    const auto tie = EmitLogicalAndBool(state, Binary(state, spv::OpIEqual, TypeBool(state), remainder, half), EmitLogicalOrBool(state, sticky, odd));
-    const auto up = EmitLogicalOrBool(state, UnsignedGreater(state, remainder, half), tie);
-    const auto rounded = EmitAddU32(state, quotient, EmitSelectValueU32(state, up, ConstantU32(state, 1u), ConstantU32(state, 0u)));
+    const auto up = [&] {
+        if (tiesUp && !signedFormat) {
+            return Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), remainder, half);
+        }
+        const auto sticky = EmitCompareU32Constant(state, spv::OpINotEqual, EmitAndConstant(state, fraction, 0xffu), 0u);
+        const auto odd = EmitCompareU32Constant(state, spv::OpINotEqual, EmitAndConstant(state, quotient, 1u), 0u);
+        const auto tie = EmitLogicalAndBool(state, Binary(state, spv::OpIEqual, TypeBool(state), remainder, half), EmitLogicalOrBool(state, sticky, odd));
+        return EmitLogicalOrBool(state, UnsignedGreater(state, remainder, half), tie);
+    }();
+    const auto rounded = truncate ? quotient : EmitAddU32(state, quotient, EmitSelectValueU32(state, up, ConstantU32(state, 1u), ConstantU32(state, 0u)));
     auto result = EmitSelectValueU32(state, UnsignedGreater(state, extra, ConstantU32(state, 16u)), ConstantU32(state, 0u), rounded);
     const auto full = Binary(state, spv::OpFOrdGreaterThanEqual, TypeBool(state), magnitude, ConstantF32Value(state, 1.0f));
     result = EmitSelectValueU32(state, full, ConstantU32(state, maximum), result);
@@ -305,6 +336,14 @@ std::uint32_t NormStoreBits(SpirvEmitterState& state, std::uint32_t bits, std::u
     }
     const auto negative = EmitCompareU32Constant(state, spv::OpINotEqual, EmitAndConstant(state, bits, 0x80000000u), 0u);
     return EmitSelectValueU32(state, negative, Unary(state, spv::OpSNegate, TypeU32(state), result), result);
+}
+
+std::uint32_t TwoBitSnormStoreBits(SpirvEmitterState& state, std::uint32_t bits) {
+    const auto value = EmitBitcastU32ToF32(state, bits);
+    const auto magnitude = EmitBitcastU32ToF32(state, EmitAndConstant(state, bits, 0x7fffffffu));
+    const auto nonzero = Binary(state, spv::OpFOrdGreaterThanEqual, TypeBool(state), magnitude, ConstantF32Value(state, 0.5f));
+    const auto negative = Binary(state, spv::OpFOrdLessThan, TypeBool(state), value, ConstantF32Value(state, 0.0f));
+    return EmitSelectValueU32(state, nonzero, EmitSelectValueU32(state, negative, ConstantU32(state, 3u), ConstantU32(state, 1u)), ConstantU32(state, 0u));
 }
 
 }
@@ -346,7 +385,11 @@ std::uint32_t EmitD16FormatComponent(SpirvEmitterState& state, const SpirvBuffer
     }
 }
 
-std::uint32_t EmitFormatStoreComponent(SpirvEmitterState& state, const SpirvBufferFormatInfo& info, std::uint32_t component, std::uint32_t data) {
+std::uint32_t EmitTruncatedUnormStoreComponent(SpirvEmitterState& state, std::uint32_t data, std::uint32_t maximum) {
+    return NormStoreBits(state, data, maximum, false, false, true);
+}
+
+std::uint32_t EmitFormatStoreComponent(SpirvEmitterState& state, const SpirvBufferFormatInfo& info, std::uint32_t component, std::uint32_t data, bool unormTiesUp) {
     if (info.format == IrBufferFormat::Format6E4Float) {
         FailEmit("stores a 10_10_10_2 float format, which is not implemented");
     }
@@ -364,10 +407,12 @@ std::uint32_t EmitFormatStoreComponent(SpirvEmitterState& state, const SpirvBuff
     }
     case SpirvFormatComponentType::Unorm:
     case SpirvFormatComponentType::Uscaled:
-        return NormStoreBits(state, data, mask, false);
+        return NormStoreBits(state, data, mask, false, unormTiesUp && info.type == SpirvFormatComponentType::Unorm);
     case SpirvFormatComponentType::Snorm:
-    case SpirvFormatComponentType::Sscaled:
+        if (bits == 2u) return TwoBitSnormStoreBits(state, data);
         return EmitAndConstant(state, NormStoreBits(state, data, mask >> 1u, true), mask);
+    case SpirvFormatComponentType::Sscaled:
+        return EmitAndConstant(state, NormStoreBits(state, data, mask >> 1u, true, false), mask);
     case SpirvFormatComponentType::Float:
         if (bits == 32u) return data;
         if (bits == 16u) return F32BitsToSmallFloatRtz(state, data, 10u, true);

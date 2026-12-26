@@ -30,7 +30,9 @@ if(BUILD_TESTING)
     set(agcCaptureTraceQueueShutdownPath "${agcCaptureTraceDirectory}/queue-shutdown/trace.log")
     set(agcCaptureTraceQueueCumulativePath "${agcCaptureTraceDirectory}/queue-cumulative/trace.log")
     add_test(NAME agc_capture_trace_path_default COMMAND agc_capture_trace_tests path-default)
-    add_test(NAME agc_capture_trace_path_empty COMMAND agc_capture_trace_tests path-empty)
+    add_test(NAME agc_capture_trace_path_empty COMMAND "${Python3_EXECUTABLE}" -c
+            "import os, subprocess, sys; sys.exit(subprocess.call(sys.argv[1:], env=dict(os.environ, APS5_CAPTURE_TRACE_PATH='')))"
+            $<TARGET_FILE:agc_capture_trace_tests> path-empty)
     set_tests_properties(agc_capture_trace_path_empty PROPERTIES ENVIRONMENT "APS5_CAPTURE_TRACE_PATH=")
     add_test(NAME agc_capture_trace_path_explicit COMMAND agc_capture_trace_tests path-explicit)
     set_tests_properties(agc_capture_trace_path_explicit PROPERTIES ENVIRONMENT "APS5_CAPTURE_TRACE_PATH=${agcCaptureTraceExplicitPath}")
@@ -63,6 +65,14 @@ if(BUILD_TESTING)
         configure_windows_unwind(agc_capture_trace_unload_fixture)
         add_dependencies(agc_capture_trace_tests agc_capture_trace_unload_fixture)
         file(MAKE_DIRECTORY "${agcCaptureTraceDirectory}/dll-shutdown")
+        foreach(mode unpaired-surrogate-writes unpaired-surrogate-open-failure)
+            string(REPLACE "-" "_" testMode "${mode}")
+            file(MAKE_DIRECTORY "${agcCaptureTraceDirectory}/${mode}")
+            add_test(NAME agc_capture_trace_${testMode} COMMAND agc_capture_trace_tests ${mode})
+            set_tests_properties(agc_capture_trace_${testMode} PROPERTIES ENVIRONMENT "APS5_CAPTURE_TRACE=1"
+                WORKING_DIRECTORY "${agcCaptureTraceDirectory}/${mode}"
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endforeach()
         add_test(NAME agc_capture_trace_dll_shutdown COMMAND agc_capture_trace_tests dll-shutdown $<TARGET_FILE:agc_capture_trace_unload_fixture>)
         set_tests_properties(agc_capture_trace_dll_shutdown PROPERTIES TIMEOUT 15
                 ENVIRONMENT "APS5_CAPTURE_TRACE=1;APS5_CAPTURE_TRACE_PATH=${agcCaptureTraceDirectory}/dll-shutdown/trace.log")

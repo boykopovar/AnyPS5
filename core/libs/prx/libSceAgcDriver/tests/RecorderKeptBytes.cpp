@@ -172,6 +172,24 @@ void OpenBatchUnderBudget() {
     Expect(recorder.InFlightKeptBytes() == 0, "a synced recorder still counts " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes in flight");
 }
 
+void KeepCountsBytesOfARetainedOwner() {
+    mock = MockDevice{};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(mockContext());
+    auto object = std::make_shared<int>(1);
+    recorder.Keep(object);
+    recorder.Keep(object, 100);
+    recorder.Keep(object, 20);
+    Expect(object.use_count() == 2, "a batch kept one owner " + std::to_string(object.use_count() - 1) + " times");
+    auto other = std::shared_ptr<int>(object.get(), [](int*) {});
+    recorder.Keep(other, 3);
+    Expect(other.use_count() == 2, "Keep dropped a second owner at the same address");
+    recorder.Keep(nullptr, 1000);
+    recorder.Submit();
+    Expect(recorder.InFlightKeptBytes() == 123, "the batch counts " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes, not the bytes of every Keep");
+    recorder.Sync();
+}
+
 void InFlightWithinTwiceTheBudget() {
     mock = MockDevice{};
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -224,6 +242,29 @@ void CountFollowsEveryPath() {
     Expect(recorder.InFlightKeptBytes() == Budget, "a plain Submit did not count the batch's kept bytes in flight");
     for (auto& [fence, signaled] : mock.signaled) signaled = true;
     Expect(recorder.Reap() && recorder.InFlightKeptBytes() == 0, "a reaped batch still counts " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes in flight");
+}
+
+void SubmittedWorkRunningFollowsTheLastBatch() {
+    mock = MockDevice{};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(mockContext());
+    Expect(!recorder.SubmittedWorkRunning(), "a recorder with nothing submitted reported running GPU work");
+    recorder.Keep(std::make_shared<int>(0));
+    Expect(!recorder.SubmittedWorkRunning(), "an open, unsubmitted batch counted as running GPU work");
+    recorder.Submit();
+    recorder.Keep(std::make_shared<int>(1));
+    recorder.Submit();
+    Expect(recorder.InFlightBatches() == 2 && recorder.SubmittedWorkRunning(), "two unfinished submitted batches did not count as running GPU work");
+    auto last = mock.signaled.end();
+    --last;
+    last->second = true;
+    Expect(!recorder.SubmittedWorkRunning(), "finished last batch still counted as running GPU work");
+    last->second = false;
+    mock.signaled.begin()->second = true;
+    Expect(recorder.SubmittedWorkRunning(), "a finished first batch hid the unfinished last one");
+    for (auto& [fence, signaled] : mock.signaled) signaled = true;
+    recorder.Sync();
+    Expect(!recorder.SubmittedWorkRunning(), "a synced recorder reported running GPU work");
 }
 
 void SharedOwnerCountsOncePerBatch() {
@@ -433,12 +474,14 @@ int main() {
             Expect(weak.expired() && other.use_count() == 1, "retention outlived batch completion");
         }
         OpenBatchUnderBudget();
+        KeepCountsBytesOfARetainedOwner();
         InFlightWithinTwiceTheBudget();
         SyncedWithinTwiceTheBudget();
         CountFollowsEveryPath();
         SharedOwnerCountsOncePerBatch();
         RetentionGrowsWithoutDuplicates();
         RetentionAfterFailedSubmission();
+        SubmittedWorkRunningFollowsTheLastBatch();
         SeparateStoresOfOneRunAreOrdered();
         FailedSubmission(VK_ERROR_OUT_OF_HOST_MEMORY, VK_SUCCESS);
         FailedSubmission(VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_SUCCESS);

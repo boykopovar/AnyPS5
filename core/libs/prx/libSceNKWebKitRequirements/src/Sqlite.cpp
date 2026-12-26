@@ -1,5 +1,6 @@
 #include "prx/libSceNKWebKitRequirements/include/Sqlite.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <sqlite3.h>
 
@@ -446,7 +447,13 @@ int APS5_VABI sqlite3_open_v2_nid_postfix(const char* filename, sqlite3** db, in
     static_cast<void>(vfs);
     if (!db) return SQLITE_MISUSE;
     sqlite3* localDb = nullptr;
-    const bool writable = GuestWritable_nid_no_patch(db, sizeof(localDb));
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite write(db, sizeof(localDb));
+        writable = write.Open() && GuestWritable_nid_no_patch(db, sizeof(localDb));
+    }
+    errno = savedErrno;
     if (!writable) return SQLITE_MISUSE;
     const int ready = InitializeGuestVfs();
     if (ready != SQLITE_OK) {
@@ -456,7 +463,9 @@ int APS5_VABI sqlite3_open_v2_nid_postfix(const char* filename, sqlite3** db, in
         return ready;
     }
     const int result = sqlite3_open_v2(filename, &localDb, flags, nullptr);
+    const int copyErrno = errno;
     const bool copiedOut = GuestCopyOut_nid_no_patch(db, &localDb, sizeof(localDb));
+    errno = copyErrno;
     if (!copiedOut) {
         if (localDb) sqlite3_close(localDb);
         return SQLITE_MISUSE;

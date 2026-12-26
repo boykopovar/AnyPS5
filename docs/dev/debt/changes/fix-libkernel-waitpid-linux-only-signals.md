@@ -1,0 +1,5 @@
+# libkernel
+
+## change [waitpid and wait]
+
+- [waitpid and wait](../../../core/libs/prx/libkernel/System/src/Process.cpp) (libkernel) reaps [posix_spawn](../../../core/libs/prx/libSceLibcInternal/Spawn.cpp) children, whose guest process IDs are the host's. On Linux the host call runs: a stopped or killed child's signal (bits 8-15 or 0-6) is mapped (7, 10, 12, 16, 17, 18, 19, 20, 23, 29, 30, 31 to 10, 30, 31, 10, 20, 19, 17, 18, 16, 23, 65, 12 per FreeBSD 11.4's `linux_to_bsd_sigtbl`; realtime ones stay), a continued status becomes 0x13, and guest `WCONTINUED` 4 becomes Linux 8. On Windows an unrecognized exit code keeps the guest `exit` byte layout, so `exit(-1)` reads as 255, and a structured-exception code maps to `SIGSEGV`, `SIGILL`, `SIGTRAP`, `SIGFPE` or `SIGABRT` (access violation/stack overflow, illegal instruction, breakpoint, division, fastfail). Windows has no stop/continue status; unknown `options` bits fail with `EINVAL`. Without an unreaped matching child, even after another thread reaps it, the call gives `ECHILD`.

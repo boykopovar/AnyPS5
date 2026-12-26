@@ -1,6 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceAmpr/include/Api.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/exceptions/Runtime.hpp"
@@ -133,6 +134,25 @@ static void TestThreadJoin() {
     Require(_Thrd_join_nid_postfix(Start(ReturnArgument, reinterpret_cast<void*>(std::intptr_t{0x100000003})), &code) == ThrdSuccess);
     Require(code == 3);
     Require(_Thrd_join_nid_postfix(Start(ReturnArgument, nullptr), nullptr) == ThrdSuccess);
+    auto* const unwritableCode = reinterpret_cast<int*>(std::uintptr_t{0x10});
+    static int joinHostWrites = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t, std::size_t) {
+        ++joinHostWrites;
+        errno = 99;
+    });
+    const auto pending = Start(ReturnArgument, reinterpret_cast<void*>(std::intptr_t{11}));
+    joinHostWrites = 0;
+    errno = 71;
+    Require(_Thrd_join_nid_postfix(pending, unwritableCode) == ThrdError && joinHostWrites > 0 && errno == 71);
+    code = 0;
+    Require(_Thrd_join_nid_postfix(pending, &code) == ThrdSuccess && code == 11);
+    const auto pendingV2 = Start(ReturnArgument, reinterpret_cast<void*>(std::intptr_t{12}));
+    joinHostWrites = 0;
+    errno = 71;
+    Require(_ZNSt8__sce_v210_Thrd_joinEP7pthreadPi_nid_postfix(pendingV2, unwritableCode) == ThrdError && joinHostWrites > 0 && errno == 71);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    code = 0;
+    Require(_ZNSt8__sce_v210_Thrd_joinEP7pthreadPi_nid_postfix(pendingV2, &code) == ThrdSuccess && code == 12);
 
     static std::atomic<bool> release{false};
     const auto detached = Start(WaitForRelease, &release);

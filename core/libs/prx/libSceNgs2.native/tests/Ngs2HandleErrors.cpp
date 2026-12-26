@@ -2,6 +2,7 @@
 #include "prx/libSceNgs2.native/include/Api.hpp"
 #include "prx/libSceNgs2/include/Api.hpp"
 #include "tests/ExportLookup.hpp"
+#include "tests/CommandLineArgument.hpp"
 
 #include <cerrno>
 #include <cstdint>
@@ -23,7 +24,7 @@ static void CheckExportLinked() {
     Require(linked != nullptr);
 }
 
-static void CheckPendingExports(const char* path) {
+static void CheckPendingExports(const std::filesystem::path& path) {
     struct Export {
         int (APS5_VABI* function)(void);
         const char* name;
@@ -48,7 +49,7 @@ static void CheckPendingExports(const char* path) {
     }
 }
 
-static void CheckCorePendingExports(const char* path) {
+static void CheckCorePendingExports(const std::filesystem::path& path) {
     struct Export {
         void (*function)(void);
         const char* name;
@@ -426,6 +427,28 @@ static void CheckRackCreateArguments() {
     Status(sceNgs2SystemDestroy(system, nullptr), SCE_NGS2_OK, "system destroy failed");
 }
 
+static std::int32_t APS5_VABI FailedAllocate(Ngs2ContextBufferInfo*) {
+    return static_cast<std::int32_t>(0x8002000Cu);
+}
+
+static void CheckAllocatorFailure() {
+    constexpr int allocationError = static_cast<int>(0x8002000Cu);
+    constexpr uintptr_t sentinel = 0x5a5a;
+    const Ngs2BufferAllocator allocator{FailedAllocate, CountedRelease, 0};
+    uintptr_t handle = sentinel;
+    Returned(sceNgs2SystemCreateWithAllocator(nullptr, &allocator, &handle), allocationError, "sceNgs2SystemCreateWithAllocator", "a failing alloc handler");
+    Require(handle == sentinel && allocations == 0);
+    const auto system = CreateSystem();
+    Returned(sceNgs2RackCreateWithAllocator(system, SCE_NGS2_RACK_ID_SUBMIXER, nullptr, &allocator, &handle), allocationError, "sceNgs2RackCreateWithAllocator", "a failing alloc handler");
+    Require(handle == sentinel && allocations == 0);
+    const Ngs2BufferAllocator working{CountedAllocate, CountedRelease, 0};
+    Returned(sceNgs2RackCreateWithAllocator(system, SCE_NGS2_RACK_ID_SUBMIXER, nullptr, &working, &handle), SCE_NGS2_OK, "sceNgs2RackCreateWithAllocator", "a working alloc handler after a failure");
+    Require(handle != sentinel && allocations == 1);
+    Status(sceNgs2RackDestroy(handle, nullptr), SCE_NGS2_OK, "rack destroy failed");
+    Status(sceNgs2SystemDestroy(system, nullptr), SCE_NGS2_OK, "system destroy failed");
+    Require(allocations == 0);
+}
+
 static void CheckSystemOption() {
     constexpr int outputError = static_cast<int>(0x804A8010u);
     constexpr int sizeError = static_cast<int>(0x804A8013u);
@@ -642,6 +665,7 @@ int main(int argc, char** argv) {
         CheckRackCreateGuestPointers();
         CheckDestroyGuestPointers();
         CheckRackCreateArguments();
+        CheckAllocatorFailure();
         CheckRackInfoGuestPointers();
         CheckResetOption();
         CheckSystemOption();
@@ -653,8 +677,8 @@ int main(int argc, char** argv) {
         CheckFftQuerySize();
         CheckEnumeration();
         CheckExportLinked();
-        CheckPendingExports(argc > 1 ? argv[1] : nullptr);
-        CheckCorePendingExports(argc > 2 ? argv[2] : nullptr);
+        CheckPendingExports(argc > 1 ? ArgumentPath(argv, 1) : std::filesystem::path());
+        CheckCorePendingExports(argc > 2 ? ArgumentPath(argv, 2) : std::filesystem::path());
         std::cout << "NGS2 PS5 handle errors and validation precedence checked\n";
         return 0;
     } catch (const std::exception& error) {

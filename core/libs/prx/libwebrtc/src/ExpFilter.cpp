@@ -41,15 +41,32 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
+#include <cerrno>
 #include <cmath>
 #include <stdexcept>
+
+namespace {
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() { errno = savedErrno; }
+};
+
+bool WritableFilter(WebRtcExpFilter* filter) {
+    ErrnoGuard guard;
+    const GuestArena::HostWrite hostWrite(filter, sizeof(*filter));
+    return hostWrite.Open() && GuestWritable_nid_no_patch(filter, sizeof(*filter));
+}
+
+}
 
 extern "C" {
 
 void APS5_VABI _ZN3rtc9ExpFilter5ResetEf_nid_postfix(WebRtcExpFilter* filter, float alpha) {
-    if (!filter || !GuestWritable_nid_no_patch(filter, sizeof(*filter)))
+    if (!filter || !WritableFilter(filter))
         throw std::invalid_argument("ExpFilter::Reset requires a filter");
     WebRtcExpFilter host{};
     if (!GuestPtr<WebRtcExpFilter>(filter).CopyIn(host))
@@ -61,7 +78,7 @@ void APS5_VABI _ZN3rtc9ExpFilter5ResetEf_nid_postfix(WebRtcExpFilter* filter, fl
 }
 
 float APS5_VABI _ZN3rtc9ExpFilter5ApplyEff_nid_postfix(WebRtcExpFilter* filter, float exponent, float sample) {
-    if (!filter || !GuestWritable_nid_no_patch(filter, sizeof(*filter)))
+    if (!filter || !WritableFilter(filter))
         throw std::invalid_argument("ExpFilter::Apply requires a filter");
     WebRtcExpFilter host{};
     if (!GuestPtr<WebRtcExpFilter>(filter).CopyIn(host))

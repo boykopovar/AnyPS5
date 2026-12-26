@@ -1,4 +1,4 @@
-#include "prx/libcairo/include/FontFace.hpp"
+#include "prx/libcairo/libcairo.hpp"
 #include "prx/libfontconfig/libfontconfig.hpp"
 
 #include <chrono>
@@ -6,7 +6,6 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <stdexcept>
 #include <string>
 #include <type_traits>
 
@@ -20,16 +19,6 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "cairo ft font face: %s\n", message);
     std::abort();
-}
-
-template <class Callback>
-bool Throws(Callback&& callback) {
-    try {
-        callback();
-    } catch (const std::runtime_error&) {
-        return true;
-    }
-    return false;
 }
 
 bool IsNil(CairoFontFace* face, int status) {
@@ -84,6 +73,22 @@ void CheckMissingFile(const std::string& missing) {
     CairoFontFace* face = FaceFor(missing, nullptr);
     Require(face == FaceFor(missing, nullptr), "missing files share the nil face");
     Require(IsNil(face, 18), "missing file gives CAIRO_STATUS_FILE_NOT_FOUND");
+    const CairoMatrix identity{1, 0, 0, 1, 0, 0};
+    auto* options = cairo_font_options_create();
+    auto* scaled = cairo_scaled_font_create(face, &identity, &identity, options);
+    Require(cairo_scaled_font_status(scaled) == 18, "scaled font preserves the missing file error");
+    auto* noMemory = cairo_scaled_font_get_font_face(scaled);
+    Require(IsNil(noMemory, 1), "failed scaled font returns the no-memory face");
+    auto* surface = cairo_image_surface_create(0, 1, 1);
+    auto* context = cairo_create(surface);
+    cairo_set_font_face(context, face);
+    Require(cairo_surface_status(cairo_get_target(context)) == 18, "context preserves the missing file error");
+    cairo_set_font_face(context, noMemory);
+    Require(cairo_surface_status(cairo_get_target(context)) == 18, "context keeps its first error");
+    cairo_destroy(context);
+    cairo_surface_destroy(surface);
+    cairo_scaled_font_destroy(scaled);
+    cairo_font_options_destroy(options);
     Require(cairo_font_face_reference(face) == face, "nil face reference");
     cairo_font_face_destroy(face);
     Require(IsNil(face, 18), "nil face survives destroy");
@@ -168,7 +173,10 @@ int main() {
     const auto name = "anyps5-cairo-ft-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const std::string file = name + ".ttf";
     { std::ofstream output(std::filesystem::current_path() / file, std::ios::binary); output << "font"; }
-    Require(Throws([] { cairo_ft_font_face_create_for_pattern(nullptr); }), "null pattern throws");
+    CairoFontFace* nullPattern = cairo_ft_font_face_create_for_pattern(nullptr);
+    Require(IsNil(nullPattern, 1), "null pattern gives the no-memory nil face");
+    cairo_font_face_destroy(nullPattern);
+    Require(cairo_ft_font_face_create_for_pattern(nullptr) == nullPattern && IsNil(nullPattern, 1), "null pattern keeps the shared nil face");
     CheckUnresolvedPattern();
     CheckMissingFile(name + "-missing.ttf");
     CheckReadableFile(file);

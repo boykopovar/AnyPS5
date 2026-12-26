@@ -10,7 +10,17 @@
 #include <cstring>
 #include <initializer_list>
 #include <string_view>
+#include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -72,6 +82,36 @@ void CheckLongLanguageTag() {
     }
 }
 
+void CheckKeywordFailure(const std::string& locale, std::int32_t expectedStatus) {
+    const std::string expected = locale.substr(0, locale.find('@') + 1);
+    for (const std::int32_t capacity : {0, 2, 64}) {
+        std::array<char, 80> buffer{};
+        buffer.fill('Q');
+        std::int32_t status = 0;
+        const auto length = uloc_canonicalize(locale.c_str(), buffer.data(), capacity, &status);
+        assert(length == static_cast<std::int32_t>(expected.size()));
+        assert(status == expectedStatus);
+        const auto copied = static_cast<std::size_t>(std::min(capacity, length));
+        assert(std::memcmp(buffer.data(), expected.data(), copied) == 0);
+        for (std::size_t index = copied; index < buffer.size(); ++index) assert(buffer[index] == 'Q');
+    }
+}
+
+void CheckKeywordFailures() {
+    for (const char* locale : {"en@a=", "en@a= ;b=c", "en@=b", "en@ =b", "en@a=b;;c=d", "en@a=b;c", "en@a=b;c;d=e"})
+        CheckKeywordFailure(locale, 3);
+    CheckKeywordFailure("en@abcdefghijklmnopqrstuvwxy=1", 5);
+    CheckKeywordFailure("en@a                        =1", 5);
+    std::string many = "en@";
+    for (char name = 'a'; name < 'a' + 25; ++name) many += std::string(1, name) + "=1;";
+    std::array<char, 160> buffer{};
+    std::int32_t status = 0;
+    assert(uloc_canonicalize(many.c_str(), buffer.data(), 160, &status) == static_cast<std::int32_t>(many.size()) - 1);
+    assert(status == 0 && many.compare(0, many.size() - 1, buffer.data()) == 0);
+    CheckKeywordFailure(many + "a=2", 5);
+    CheckKeywordFailure(many + "z=2", 5);
+}
+
 void CheckKeyword(const char* locale, const char* keyword, const char* expected,
                   std::int32_t expectedStatus = 0) {
     for (const std::int32_t capacity : {0, 1, 2, 3, 4, 5, 8, 64}) {
@@ -93,9 +133,108 @@ void CheckKeyword(const char* locale, const char* keyword, const char* expected,
     }
 }
 
+struct GuardedPage {
+    char* page = nullptr;
+    std::size_t size = 0;
+
+    GuardedPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        page = static_cast<char*>(VirtualAlloc(nullptr, 3 * size, MEM_RESERVE, PAGE_NOACCESS));
+        assert(page != nullptr && VirtualAlloc(page, 2 * size, MEM_COMMIT, PAGE_READWRITE) != nullptr);
+#else
+        size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        void* mapping = mmap(nullptr, 3 * size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        assert(mapping != MAP_FAILED);
+        page = static_cast<char*>(mapping);
+        assert(mprotect(page + 2 * size, size, PROT_NONE) == 0);
+#endif
+    }
+
+    void ReadOnly() {
+#ifdef _WIN32
+        DWORD old = 0;
+        assert(VirtualProtect(page + size, size, PAGE_READONLY, &old) != 0);
+#else
+        assert(mprotect(page + size, size, PROT_READ) == 0);
+#endif
+    }
+
+    char* Writable() const { return page; }
+    char* ReadOnlyPage() const { return page + size; }
+    char* Unmapped() const { return page + 2 * size; }
+};
+
+template<typename TAction>
+void RequireRejected(TAction action) {
+    bool rejected = false;
+    try {
+        action();
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    assert(rejected);
+}
+
+void CheckGuestPointers() {
+    GuardedPage guard;
+    const char* edge = guard.ReadOnlyPage() - 6;
+    std::memcpy(guard.ReadOnlyPage() - 6, "en_US", 6);
+    std::memcpy(guard.ReadOnlyPage() + guard.size - 16, "de_DE@x=y", 10);
+    auto* readOnlyStatus = reinterpret_cast<std::int32_t*>(guard.ReadOnlyPage());
+    *readOnlyStatus = 0;
+    const char* readOnlyLocale = guard.ReadOnlyPage() + guard.size - 16;
+    std::memcpy(guard.Unmapped() - 4, "en_U", 4);
+    guard.ReadOnly();
+    auto* unmappedStatus = reinterpret_cast<std::int32_t*>(guard.Unmapped());
+    const char* unmapped = guard.Unmapped();
+    const char* straddling = guard.Unmapped() - 4;
+    std::array<char, 16> output{};
+    std::int32_t status = 0;
+
+    output.fill('Q');
+    assert(uloc_getParent(edge, output.data(), 16, &status) == 2 && status == 0);
+    assert(std::string_view(output.data()) == "en");
+    output.fill('Q');
+    assert(uloc_getParent(readOnlyLocale, output.data(), 16, readOnlyStatus) == 2 && *readOnlyStatus == 0);
+    assert(std::string_view(output.data()) == "de");
+    output.fill('Q');
+    assert(uloc_getKeywordValue(readOnlyLocale, "x", output.data(), 16, &status) == 1 && status == 0);
+    assert(std::string_view(output.data()) == "y");
+
+    RequireRejected([&] { uloc_getParent(unmapped, output.data(), 16, &status); });
+    RequireRejected([&] { uloc_getParent(straddling, output.data(), 16, &status); });
+    RequireRejected([&] { uloc_getParent("en_US", guard.Unmapped(), 16, &status); });
+    RequireRejected([&] { uloc_getParent("en_US", guard.ReadOnlyPage(), 16, &status); });
+    RequireRejected([&] { uloc_getParent("en_US", output.data(), 16, unmappedStatus); });
+    RequireRejected([&] { uloc_getParent("en_US", output.data(), 2, readOnlyStatus); });
+    RequireRejected([&] { uloc_getParent("en_US", output.data(), -1, readOnlyStatus); });
+    assert(status == 0 && *readOnlyStatus == 0);
+
+    RequireRejected([&] { uloc_getKeywordValue(unmapped, "x", output.data(), 16, &status); });
+    RequireRejected([&] { uloc_getKeywordValue(straddling, "x", output.data(), 16, &status); });
+    RequireRejected([&] { uloc_getKeywordValue("de@x=y", unmapped, output.data(), 16, &status); });
+    RequireRejected([&] { uloc_getKeywordValue("de@x=y", "x", guard.Unmapped(), 16, &status); });
+    RequireRejected([&] { uloc_getKeywordValue("de@x=y", "x", guard.ReadOnlyPage(), 16, &status); });
+    RequireRejected([&] { uloc_getKeywordValue("de@x=y", "x", output.data(), 16, unmappedStatus); });
+    RequireRejected([&] { uloc_getKeywordValue("de@x=y", "x", output.data(), 1, readOnlyStatus); });
+    assert(status == 0 && *readOnlyStatus == 0);
+
+    status = 15;
+    assert(uloc_getParent(unmapped, guard.Unmapped(), 16, &status) == 0 && status == 15);
+    assert(uloc_getKeywordValue(unmapped, unmapped, guard.Unmapped(), 16, &status) == 0 && status == 15);
+    status = 0;
+    assert(uloc_getKeywordValue("de@x=y", "x-y", guard.Unmapped(), 16, &status) == 0 && status == 1);
+    status = 0;
+    assert(uloc_getParent(unmapped, guard.Unmapped(), -1, &status) == 0 && status == 1);
+}
+
 }
 
 int main() {
+    CheckGuestPointers();
     Check(uloc_getLanguage, true, {
         {"en", "en"}, {"EN-us", "en"}, {"sr_Latn_RS@currency=EUR", "sr"},
         {"root", ""}, {"und", ""}, {"_US", ""}, {"i-klingon", "i-klingon"},
@@ -104,6 +243,8 @@ int main() {
         {"x-foo", "x-foo"}, {"I_Enochian", "i-enochian"}, {"x-foo_US", "x-foo"}, {"X-", "x-"},
         {"i-klingon-Latn-DE", "i-klingon"}, {"x", "x"}, {"i.utf8", "i"},
         {"i-hakka_MT_XEMXIJA", "i-hakka"}, {"I-hakka_MX", "i-hakka"}, {"X-KLINGON_us_SANJOSE", "x-klingon"},
+        {"ROOT", ""}, {"root@kw=foo", "root"}, {"root_US", "root"}, {"Root-Latn", "root"}, {"root.utf8", "root"},
+        {"UND", ""}, {"und_US", ""}, {"Und-Latn", ""}, {"und@kw=foo", ""}, {"und.utf8", "und"}, {"undx", "undx"},
     });
     Check(uloc_getCountry, true, {
         {"en", ""}, {"en_US", "US"}, {"en-US", "US"}, {"zh_Hant_TW", "TW"},
@@ -111,7 +252,7 @@ int main() {
         {"en__POSIX", ""}, {"sr_Latn_RS@currency=EUR", "RS"}, {"eng_USA", "US"},
         {"de-deu", "DE"}, {"zho_Hant_TWN", "TW"}, {"sr_Latn_SRB", "RS"}, {"en_XYZ", "XYZ"},
         {"en_XEA", "XEA"}, {"en_a1", "A1"}, {"en_12", "12"}, {"en_1ab", "1AB"},
-        {"en__US", ""}, {"en_Latn__US", ""}, {"x-foo_US", "US"}, {"i-klingon-Latn-DE", "DE"},
+        {"en__US", ""}, {"en_Latn__US", ""}, {"x-foo_US", "US"}, {"i-klingon-Latn-DE", "DE"}, {"root_US", "US"}, {"und_US", "US"},
         {"I-hakka_MX", "MX"}, {"X-KLINGON_us_SANJOSE", "US"},
     });
     Check(uloc_getScript, true, {
@@ -132,6 +273,14 @@ int main() {
         {"x-elmer", ""}, {"en-a-bbb-x-foo", "en"}, {"i-klingon@currency=EUR", "i-klingon"},
         {"x-private@currency=EUR", "x-private"}, {"x_foo", "x-foo"}, {"i-klingon.utf8", "i-klingon.utf8"},
         {"zh_YUE", "zh_YUE"}, {"art_LOJBAN", "art__LOJBAN"},
+        {"root@kw=foo", "root"}, {"root_US", "root_US"}, {"root.utf8", "root.utf8"}, {"und.utf8", "und.utf8"},
+        {"und_US", "_US"}, {"und@kw=foo", ""},
+        {"en_", "en__"}, {"en_US_", "en_US_"}, {"fr_FR_foo_", "fr_FR_FOO_"}, {"en_US_FOO__BAR", "en_US_FOO__BAR"},
+        {"_", "__"}, {"en_Latn_", "en_Latn__"}, {"en_US__POSIX", "en_US_POSIX"}, {"x-foo_", "x-foo__"},
+        {"en_US_FOO___", "en_US_FOO___"}, {"en___POSIX", "en___POSIX"},
+        {"no@ny", "no@ny"}, {"no-no.utf32@B", "no_NO.utf32@B"}, {"qz-qz@Euro", "qz_QZ@Euro"},
+        {"en_GB@EURO", "en_GB@EURO"}, {"no-no-ny.utf8@B", "no_NO_NY.utf8@B"}, {"mr@", "mr@"},
+        {"en@a;b", "en@a;b"}, {"en@a;b=c", "en"}, {"en@currency=EUR", "en"},
     });
     Check(uloc_canonicalize, false, {
         {"EN-us", "en_US"}, {"eN_LatN_us", "en_Latn_US"},
@@ -140,6 +289,23 @@ int main() {
         {"de_DE@currency=EUR;collation=phonebook", "de_DE@collation=phonebook;currency=EUR"},
         {"fr@collation=phonebook", "fr@collation=phonebook"},
         {"deu_DEU@currency=EUR", "de_DE@currency=EUR"},
+        {"en_Hant_IL_VALLEY_GIRL@ currency = EUR; calendar = Japanese ;", "en_Hant_IL_VALLEY_GIRL@calendar=Japanese;currency=EUR"},
+        {"es_ES_PREEURO@CALendar=Japanese", "es_ES_PREEURO@calendar=Japanese"},
+        {"es_ES_EURO@SHOUT=zipeedeedoodah", "es_ES_EURO@shout=zipeedeedoodah"},
+        {"en@currency=USD;currency=EUR", "en@currency=USD"}, {"en@b=1;a=2;B=3", "en@a=2;b=1"},
+        {"en@a1=x;a=y", "en@a=y;a1=x"}, {"en@c u r=U S", "en@cur=U S"}, {"en@a=1;", "en@a=1"},
+        {"en@a=1;  ", "en@a=1"}, {"en@a;b=c", "en"}, {"en@a=b=c;d==", "en@a=b=c;d=="},
+        {"en@abcdefghijklmnopqrstuvwx=1", "en@abcdefghijklmnopqrstuvwx=1"},
+        {"no@ny", "no__NY"}, {"no-no.utf32@B", "no_NO_B"}, {"qz-qz@Euro", "qz_QZ_EURO"},
+        {"root@kw=foo", "root@kw=foo"}, {"ROOT@kw=foo", "root@kw=foo"}, {"root_US", "root_US"}, {"root.utf8", "root"},
+        {"und.utf8", "und"}, {"und_US", "_US"}, {"und@kw=foo", "@kw=foo"}, {"@calendar=gregorian", "@calendar=gregorian"},
+        {"en_", "en__"}, {"en_US_", "en_US_"}, {"fr_FR_foo_", "fr_FR_FOO_"}, {"en_US_FOO__BAR", "en_US_FOO__BAR"},
+        {"_", "__"}, {"en_Latn_", "en_Latn__"}, {"en_US__POSIX", "en_US_POSIX"}, {"en_.utf8", "en__"},
+        {"en_US_@", "en_US_"}, {"en_US_@foo", "en_US_FOO"},
+        {"en_GB@EURO", "en_GB_EURO"}, {"no-no-ny.utf8@B", "no_NO_NY_B"}, {"en@", "en__"},
+        {"en_Latn@FOO", "en_Latn_FOO"}, {"en_Latn_US@FOO", "en_Latn_US_FOO"},
+        {"art@lojban", "jbo"}, {"zh@yue", "zh__YUE"}, {"en@a;b", "en__A;B"},
+        {"en@a-b,c", "en__A_B_C"}, {"en@foo.bar", "en__FOO"}, {"en@foo@bar", "en__FOO"}, {"@FOO", "__FOO"},
         {"en-12", "en_12"}, {"en__US", "en__US"},
         {"en-u-attr2-attr1", "en@attribute=attr1-attr2"}, {"de-DE-x-ab", "de_DE@x=ab"},
         {"en-u-ca-buddhist", "en@calendar=buddhist"}, {"en-u-ca-gregory-nu-thai", "en@calendar=gregorian;numbers=thai"},
@@ -158,6 +324,44 @@ int main() {
         {"zh_YUE_FOO", "zh_YUE_FOO"}, {"zh_MIN", "zh_MIN"}, {"yue", "yue"},
     });
     CheckLongLanguageTag();
+    CheckKeywordFailures();
+    const std::string defaultName(uloc_getDefault());
+    const std::string defaultWithEncoding = defaultName + ".utf8";
+    const std::string defaultWithKeyword = defaultName + "@currency=EUR";
+    const std::string defaultWithKeywords = defaultName + "@collation=phonebook;currency=EUR";
+    const std::string defaultWithVariant = defaultName + "@foo";
+    const std::string defaultCanonicalVariant = defaultName + "__FOO";
+    Check(uloc_getBaseName, false, {
+        {"i-default_US", defaultName.c_str()},
+        {"i-default-extra", "en"},
+        {"i-default.utf8", defaultWithEncoding.c_str()},
+        {"i-default@currency=EUR", defaultName.c_str()},
+        {"i-default@foo", defaultWithVariant.c_str()},
+        {"i-default-extra@currency=EUR", defaultName.c_str()},
+        {"i-default_US.utf8@currency=EUR", defaultWithEncoding.c_str()},
+    });
+    Check(uloc_canonicalize, false, {
+        {"i-default_US", defaultName.c_str()},
+        {"i-default-extra", "en@x=i-default-extra"},
+        {"i-default.utf8", defaultName.c_str()},
+        {"i-default@currency=EUR", defaultWithKeyword.c_str()},
+        {"i-default@foo", defaultCanonicalVariant.c_str()},
+        {"i-default-extra@currency=EUR", defaultWithKeyword.c_str()},
+        {"i-default@currency=EUR;collation=phonebook", defaultWithKeywords.c_str()},
+    });
+    std::array<char, 64> boundary{};
+    std::int32_t boundaryStatus = 0;
+    const auto boundaryLength = uloc_getBaseName(
+        "i-defaults", boundary.data(), static_cast<std::int32_t>(boundary.size()), &boundaryStatus);
+    assert(boundaryStatus == 0);
+    assert(std::string_view(boundary.data(), static_cast<std::size_t>(boundaryLength)) !=
+           std::string_view(defaultName));
+    boundaryStatus = 0;
+    const auto upperLength = uloc_canonicalize(
+        "I-DEFAULT_US", boundary.data(), static_cast<std::int32_t>(boundary.size()), &boundaryStatus);
+    assert(boundaryStatus == 0);
+    assert(std::string_view(boundary.data(), static_cast<std::size_t>(upperLength)) !=
+           std::string_view(defaultName));
     CheckKeyword("en_US@currency=USD", "currency", "USD");
     CheckKeyword("de_DE@currency=EUR;collation=phonebook", "collation", "phonebook");
     CheckKeyword("en@Currency=USD", "CURRENCY", "USD");

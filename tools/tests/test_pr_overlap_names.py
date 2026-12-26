@@ -4,10 +4,13 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pr_overlap
@@ -41,7 +44,7 @@ def commit_on_base(base, message, files):
     return run("rev-parse", "HEAD")
 
 
-class NamesLookupTests(unittest.TestCase):
+class NamesLookupFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         seed = tempfile.TemporaryDirectory()
@@ -84,6 +87,8 @@ class NamesLookupTests(unittest.TestCase):
         self.prs = {n: {"ref": f"refs/pr/{n}", "sha": sha, "author": f"author{n}", "title": f"title {n}", "depends": set()}
                     for n, sha in self.numbers.items()}
 
+
+class NamesLookupTests(NamesLookupFixture):
     def test_finds_the_pull_requests_that_add_each_name(self):
         found = pr_overlap.pull_requests_with(["pending_nid_postfix", "legacy_target", "done", "absent"], self.prs, 2)
         self.assertEqual(found, {"pending": [1], "legacy_target": [2], "done": [], "absent": []})
@@ -136,6 +141,8 @@ class NamesLookupTests(unittest.TestCase):
                 pr = {"ref": "refs/pr/4", "sha": sha, "author": "author4", "title": "insertion", "depends": set()}
                 self.assertEqual(pr_overlap.pull_requests_with(["done"], {4: pr}, 2), {"done": expected})
 
+
+class NamesAliasTests(NamesLookupFixture):
     def test_finds_body_edits_through_an_existing_nid_alias(self):
         path = "core/libs/prx/libSceExample/Export.cpp"
         source = ('int APS5_VABI legacyHelper_nid_no_patch() {\n    return 0;\n}\n'
@@ -157,6 +164,9 @@ class NamesLookupTests(unittest.TestCase):
         pr = {"ref": "refs/pr/4", "sha": sha, "author": "author4", "title": "handler edit", "depends": set()}
         self.assertEqual(pr_overlap.pull_requests_with(["done"], {4: pr}, 2), {"done": [4]})
 
+
+
+class NamesReportTests(NamesLookupFixture):
     def test_reports_the_state_on_the_base_through_names_and_nid_aliases(self):
         status = pr_overlap.main_status(["done", "pending", "legacy_target", "absent"], "refs/pr/base")
         library = "core/libs/prx/libSceExample"
@@ -164,6 +174,20 @@ class NamesLookupTests(unittest.TestCase):
         self.assertEqual(status["pending"], {library: "stub"})
         self.assertEqual(status["legacy_target"], {library: "stub"})
         self.assertEqual(status["absent"], {})
+
+    def test_reports_the_state_on_the_base_without_tar_extraction_filters(self):
+        extract = tarfile.TarFile.extractall
+
+        def extract_without_filters(archive, path=".", members=None, *, numeric_owner=False):
+            return extract(archive, path, members, numeric_owner=numeric_owner)
+
+        without_filters = types.SimpleNamespace(open=tarfile.open)
+        with mock.patch.object(pr_overlap, "tarfile", without_filters), \
+                mock.patch.object(tarfile.TarFile, "extractall", extract_without_filters):
+            status = pr_overlap.main_status(["done", "pending"], "refs/pr/base")
+        library = "core/libs/prx/libSceExample"
+        self.assertEqual(status["done"], {library: "implemented"})
+        self.assertEqual(status["pending"], {library: "stub"})
 
     def test_report_lists_state_and_pull_requests(self):
         names = ["pending", "absent"]
@@ -191,6 +215,20 @@ class NamesLookupTests(unittest.TestCase):
         self.assertIn("main: no matching PS5 export", text)
         self.assertIn("open: no matching PS5 export changes", text)
         self.assertNotIn("open: none", text)
+
+    def test_names_from_a_subdirectory_matches_the_root(self):
+        outputs = {}
+        for subdirectory in (".", "core/libs/prx"):
+            os.chdir(Path(self.tmp.name, subdirectory))
+            stdout = io.StringIO()
+            with patch.object(pr_overlap, "open_prs", return_value=self.prs), patch.object(pr_overlap, "fetch_heads"), \
+                    patch.object(pr_overlap, "base_commit", return_value="refs/pr/base"), patch.object(pr_overlap, "BASE_REF"), \
+                    patch.object(pr_overlap, "progress"), contextlib.redirect_stdout(stdout):
+                self.assertEqual(pr_overlap.main(["--repo", "owner/project", "--names", "pending", "done"]), 0)
+            outputs[subdirectory] = stdout.getvalue()
+        self.assertIn("pending\n  main: core/libs/prx/libSceExample (stub)\n", outputs["."])
+        self.assertIn("done\n  main: core/libs/prx/libSceExample (implemented)\n", outputs["."])
+        self.assertEqual(outputs["core/libs/prx"], outputs["."])
 
     def test_names_excludes_the_other_modes(self):
         with self.assertRaises(SystemExit):

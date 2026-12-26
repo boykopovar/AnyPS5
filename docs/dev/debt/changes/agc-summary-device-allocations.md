@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Summary device allocations](../../../core/libs/prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp) (libSceAgcDriver) - `device_allocations` counts the buffer pool's buffer allocations and slab blocks, the reference store's host copies, staging shadows and host-pointer imports only: image memory (image slabs and separate image allocations), resident mirror memory, the host import settle, batch and probe buffers, Linux dma-buf chunks and every allocation made outside these owners are not counted. `reference_storage` is host memory, not device memory, and counts only the copies the reference store hands out and takes back, not a copy its caller drops. An allocation made before recording started and freed after it counts only its free. The totals are read when a line closes, so an allocation recorded just before a boundary can land in the next line. Closes when: every `vkAllocateMemory` and `vkFreeMemory` of the driver is classified by an owner in the summary.

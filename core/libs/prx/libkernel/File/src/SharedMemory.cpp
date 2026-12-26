@@ -19,6 +19,7 @@
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
+#include <memory>
 
 #ifdef _WIN32
 #include <fcntl.h>
@@ -67,7 +68,8 @@ const std::wstring& WindowsNamedRoot() {
         ::CloseHandle(handle);
         if (error != ERROR_SUCCESS)
             throw std::system_error(static_cast<int>(error), std::system_category(), "resolving the named shared-memory temporary root");
-        return (std::filesystem::path(std::wstring(pathBuffer.data(), length)) / L"AnyPS5" / L"shm").wstring();
+        return (std::filesystem::path(std::wstring(pathBuffer.data(), length)) /
+                File::WindowsSharedMemoryNamespaceDirectoryNameForCurrentProcess_nid_no_patch()).wstring();
     }();
     return root;
 }
@@ -340,33 +342,22 @@ DWORD SetWindowsNamedPermissions(HANDLE handle, int mode) {
     return result;
 }
 
+void ReapUnlinkedWindowsObject(const std::filesystem::path& orphanPath) {
+    const HANDLE orphan = ::CreateFileW(orphanPath.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (orphan != INVALID_HANDLE_VALUE) ::CloseHandle(orphan);
+}
+
 void CleanupUnlinkedWindowsObjects(const std::filesystem::path& objectPath, const std::string& name) {
     const auto pattern = objectPath.parent_path() / (std::wstring(name.begin(), name.end()) + L"-unlinked-*.dat");
     WIN32_FIND_DATAW data{};
     const HANDLE search = ::FindFirstFileW(pattern.c_str(), &data);
     if (search == INVALID_HANDLE_VALUE) return;
     do {
-        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-            const auto orphanPath = objectPath.parent_path() / data.cFileName;
-            HANDLE orphan = ::CreateFileW(orphanPath.c_str(), DELETE, 0, nullptr, OPEN_EXISTING,
-                FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-            if (orphan != INVALID_HANDLE_VALUE) {
-                FILE_DISPOSITION_INFO deletion{TRUE};
-                ::SetFileInformationByHandle(orphan, FileDispositionInfo, &deletion, sizeof(deletion));
-                ::CloseHandle(orphan);
-            }
-        }
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+            ReapUnlinkedWindowsObject(objectPath.parent_path() / data.cFileName);
     } while (::FindNextFileW(search, &data));
     ::FindClose(search);
-}
-
-void ReapUnlinkedWindowsObject(const std::filesystem::path& orphanPath) {
-    HANDLE orphan = ::CreateFileW(orphanPath.c_str(), DELETE, 0, nullptr, OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (orphan == INVALID_HANDLE_VALUE) return;
-    FILE_DISPOSITION_INFO deletion{TRUE};
-    ::SetFileInformationByHandle(orphan, FileDispositionInfo, &deletion, sizeof(deletion));
-    ::CloseHandle(orphan);
 }
 
 class WindowsNamedLock {
@@ -425,7 +416,6 @@ int OpenNamedFile(const char* path, int flags, int mode) {
     std::filesystem::path objectPath;
     try {
         objectPath = WindowsNamedPath(hostName);
-        EnsurePrivateWindowsDirectory(objectPath.parent_path().parent_path());
         EnsurePrivateWindowsDirectory(objectPath.parent_path(), true);
         CleanupUnlinkedWindowsObjects(objectPath, hostName);
     } catch (const std::system_error& error) {
@@ -695,7 +685,6 @@ int CreateAnonymousFile() {
 #ifdef _WIN32
     static std::atomic<unsigned> sequence{0};
     const auto root = std::filesystem::path(WindowsNamedRoot());
-    EnsurePrivateWindowsDirectory(root.parent_path());
     EnsurePrivateWindowsDirectory(root, true);
     std::random_device random;
     for (int attempt = 0; attempt < 64; ++attempt) {
@@ -751,6 +740,45 @@ bool IsSharedMemoryDescriptor_nid_no_patch(int descriptor) {
 }
 
 #ifdef _WIN32
+std::wstring WindowsSharedMemoryNamespaceDirectoryName_nid_no_patch(std::wstring_view userSid, bool elevated) {
+    if (userSid.empty() || userSid.find_first_of(L"\\/") != std::wstring_view::npos)
+        throw std::invalid_argument("invalid Windows shared-memory user SID");
+    return L"AnyPS5-shm-" + std::wstring(userSid) + (elevated ? L"-elevated" : L"-unelevated");
+}
+
+std::wstring WindowsSharedMemoryNamespaceDirectoryNameForCurrentProcess_nid_no_patch() {
+    HANDLE rawToken = nullptr;
+    if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &rawToken))
+        throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(), "opening the current process token for shared memory");
+
+    std::unique_ptr<void, decltype(&::CloseHandle)> token(rawToken, ::CloseHandle);
+    DWORD userSize = 0;
+    const BOOL userQuery = ::GetTokenInformation(token.get(), TokenUser, nullptr, 0, &userSize);
+    const DWORD userQueryError = userQuery ? ERROR_SUCCESS : ::GetLastError();
+    if (userQuery || userQueryError != ERROR_INSUFFICIENT_BUFFER || userSize < sizeof(TOKEN_USER))
+        throw std::system_error(static_cast<int>(userQuery ? ERROR_INVALID_DATA : userQueryError), std::system_category(),
+                                "sizing the current process user SID for shared memory");
+
+    std::vector<std::uint8_t> userBuffer(userSize);
+    if (!::GetTokenInformation(token.get(), TokenUser, userBuffer.data(), userSize, &userSize))
+        throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(), "reading the current process user SID for shared memory");
+
+    const auto* user = reinterpret_cast<const TOKEN_USER*>(userBuffer.data());
+    LPWSTR rawSid = nullptr;
+    if (!::ConvertSidToStringSidW(user->User.Sid, &rawSid))
+        throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(), "formatting the current process user SID for shared memory");
+
+    std::unique_ptr<wchar_t, decltype(&::LocalFree)> sid(rawSid, ::LocalFree);
+    TOKEN_ELEVATION elevation{};
+    DWORD elevationSize = 0;
+    if (!::GetTokenInformation(token.get(), TokenElevation, &elevation, sizeof(elevation), &elevationSize))
+        throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(), "reading the current process elevation for shared memory");
+    if (elevationSize < sizeof(elevation))
+        throw std::system_error(static_cast<int>(ERROR_INVALID_DATA), std::system_category(), "reading the current process elevation for shared memory");
+
+    return WindowsSharedMemoryNamespaceDirectoryName_nid_no_patch(sid.get(), elevation.TokenIsElevated != 0);
+}
+
 int SetSharedMemoryMode_nid_no_patch(int descriptor, int mode) {
     return SetSharedMemoryModeInternal(descriptor, mode);
 }
@@ -915,7 +943,9 @@ std::int64_t WriteSharedMemory_nid_no_patch(int descriptor, const void* buffer, 
     if (position >= status.st_size) return 0;
     const auto count = std::min<std::uint64_t>(size, static_cast<std::uint64_t>(status.st_size - position));
 #ifdef _WIN32
-    const auto result = ::_write(fd, buffer, static_cast<unsigned int>(std::min<std::uint64_t>(count, std::numeric_limits<unsigned int>::max())));
+    const auto result = File::TransferDescriptor(reinterpret_cast<HANDLE>(::_get_osfhandle(fd)), [&] {
+        return ::_write(fd, buffer, static_cast<unsigned int>(std::min<std::uint64_t>(count, std::numeric_limits<unsigned int>::max())));
+    });
 #else
     const auto result = ::write(fd, buffer, static_cast<std::size_t>(count));
 #endif
@@ -948,10 +978,13 @@ std::int64_t PwriteSharedMemory_nid_no_patch(int descriptor, const void* buffer,
     overlapped.Offset = static_cast<DWORD>(offset);
     overlapped.OffsetHigh = static_cast<DWORD>(static_cast<std::uint64_t>(offset) >> 32u);
     DWORD written = 0;
-    const BOOL succeeded = ::WriteFile(handle, buffer, static_cast<DWORD>(std::min<std::uint64_t>(count, std::numeric_limits<DWORD>::max())), &written, &overlapped);
-    const DWORD writeError = succeeded ? ERROR_SUCCESS : ::GetLastError();
+    DWORD writeError = ERROR_SUCCESS;
+    GuestArena::RetryWhileReplaced([&] {
+        writeError = ::WriteFile(handle, buffer, static_cast<DWORD>(std::min<std::uint64_t>(count, std::numeric_limits<DWORD>::max())), &written, &overlapped) ? ERROR_SUCCESS : ::GetLastError();
+        return GuestArena::HostRefusedBuffer(writeError);
+    });
     if (!::SetFilePointerEx(handle, previous, nullptr, FILE_BEGIN)) throw std::runtime_error("pwrite: restoring the host file position failed");
-    if (!succeeded) { errno = writeError == ERROR_ACCESS_DENIED ? EBADF : EIO; return -1; }
+    if (writeError != ERROR_SUCCESS) { errno = writeError == ERROR_ACCESS_DENIED ? EBADF : EIO; return -1; }
     const auto result = written;
 #else
     const auto result = ::pwrite(fd, buffer, static_cast<std::size_t>(count), static_cast<off_t>(offset));

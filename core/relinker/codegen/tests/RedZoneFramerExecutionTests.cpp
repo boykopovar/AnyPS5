@@ -16,13 +16,20 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
+#if defined(__x86_64__) && (defined(__linux__) || defined(__APPLE__))
 #include <signal.h>
 #include <sys/mman.h>
+#if defined(__APPLE__)
+#include <sys/ucontext.h>
+#else
 #include <ucontext.h>
 #endif
+#endif
 
-#if (defined(__linux__) || defined(_WIN32)) && (defined(__x86_64__) || defined(_M_X64))
+#if (defined(__linux__) || defined(_WIN32) || defined(__APPLE__)) && (defined(__x86_64__) || defined(_M_X64))
 
 namespace {
 
@@ -75,6 +82,24 @@ LONG CALLBACK clobberBelowRsp(EXCEPTION_POINTERS* exception) {
 }
 #else
 
+#if defined(__APPLE__)
+void clobberBelowRsp(int, siginfo_t*, void* context) {
+    auto* ucontext = static_cast<ucontext_t*>(context);
+    if (ucontext == nullptr || ucontext->uc_mcontext == nullptr) return;
+    auto& registers = ucontext->uc_mcontext->__ss;
+    const auto rip = static_cast<std::uintptr_t>(registers.__rip);
+    const auto base = reinterpret_cast<std::uintptr_t>(arena);
+    if (rip < base || rip >= base + kArenaBytes) {
+        registers.__rflags &= ~static_cast<std::uint64_t>(0x100);
+        outsideSteps = outsideSteps + 1;
+        return;
+    }
+    if (!calibratingSingleStep)
+        std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(registers.__rsp) - 0x80), kClobber, 0x80);
+    steps = steps + 1;
+}
+#else
+
 void clobberBelowRsp(int, siginfo_t*, void* context) {
     auto& registers = static_cast<ucontext_t*>(context)->uc_mcontext.gregs;
     const auto rip = static_cast<std::uintptr_t>(registers[REG_RIP]);
@@ -89,6 +114,7 @@ void clobberBelowRsp(int, siginfo_t*, void* context) {
     steps = steps + 1;
 }
 #endif
+#endif
 
 class ExecutableArena {
 public:
@@ -96,7 +122,11 @@ public:
 #ifdef _WIN32
         arena = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, kArenaBytes, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
 #else
+#if defined(__APPLE__)
+        const auto mapped = mmap(nullptr, kArenaBytes, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
+#else
         const auto mapped = mmap(nullptr, kArenaBytes, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
         arena = mapped == MAP_FAILED ? nullptr : static_cast<std::uint8_t*>(mapped);
 #endif
     }
@@ -202,6 +232,19 @@ bool hostHasBmi1() {
     return __builtin_cpu_supports("bmi") != 0;
 }
 
+bool hostHasMovbe() {
+    unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+    return __get_cpuid(1u, &eax, &ebx, &ecx, &edx) != 0 && (ecx & (1u << 22)) != 0;
+}
+
+bool hostHasAvx() {
+    return __builtin_cpu_supports("avx") != 0;
+}
+
+bool hostHasSse41() {
+    return __builtin_cpu_supports("sse4.1") != 0;
+}
+
 const std::vector<std::uint8_t> FramelessPushes{0x53, 0x41, 0x56, 0x41, 0x57};
 const std::vector<std::uint8_t> FramelessPops{0x41, 0x5f, 0x41, 0x5e, 0x5b, 0xc3};
 
@@ -250,17 +293,17 @@ std::vector<Leaf> skippedDirectRspLeaves() {
             0x53, 0x48, 0x83, 0xec, 0x10, 0x48, 0x89, 0x3c, 0x24, 0x48, 0x89, 0x74, 0x24, 0xf0,
             0xc4, 0xe1, 0xf9, 0x6e, 0xc4, 0xc4, 0xc1, 0xf9, 0x7e, 0xc0, 0x49, 0x8b, 0x00,
             0x48, 0x83, 0xc4, 0x10, 0x5b, 0xc3,
-        }, kA},
+        }, kA, hostHasAvx()},
         {"leaf reading rsp through pinsrq", {
             0x53, 0x48, 0x83, 0xec, 0x10, 0x48, 0x89, 0x3c, 0x24, 0x48, 0x89, 0x74, 0x24, 0xf0,
             0x66, 0x48, 0x0f, 0x3a, 0x22, 0xc4, 0x01, 0x66, 0x49, 0x0f, 0x3a, 0x16, 0xc0, 0x01, 0x49, 0x8b, 0x00,
             0x48, 0x83, 0xc4, 0x10, 0x5b, 0xc3,
-        }, kA},
+        }, kA, hostHasSse41()},
         {"leaf reading rsp through movbe", {
             0x53, 0x48, 0x83, 0xec, 0x10, 0x48, 0x89, 0x3c, 0x24, 0x4c, 0x8d, 0x4c, 0x24, 0xf0,
             0x49, 0x0f, 0x38, 0xf1, 0x21, 0x4d, 0x0f, 0x38, 0xf0, 0x01, 0x48, 0x89, 0x74, 0x24, 0xf0, 0x49, 0x8b, 0x00,
             0x48, 0x83, 0xc4, 0x10, 0x5b, 0xc3,
-        }, kA},
+        }, kA, hostHasMovbe()},
         {"leaf writing rsp through immediate imul", {
             0x53, 0x48, 0x83, 0xec, 0x10, 0x48, 0x89, 0x3c, 0x24, 0x4c, 0x8d, 0x4c, 0x24, 0xf0,
             0x4d, 0x8d, 0x41, 0x10, 0x4d, 0x89, 0x01, 0x49, 0x6b, 0x21, 0x01, 0x48, 0x8b, 0x04, 0x24,
@@ -340,6 +383,73 @@ std::vector<Leaf> widenedLeaves() {
     };
 }
 
+std::vector<Leaf> branchingLeaves() {
+    return {
+        {"leaf without pushes whose ret follows its loop branch", {
+            0x48, 0x89, 0x7c, 0x24, 0xf0, 0x31, 0xc0, 0xb9, 0x08, 0x00, 0x00, 0x00,
+            0x48, 0x03, 0x44, 0x24, 0xf0, 0xff, 0xc9, 0x75, 0xf7, 0xc3,
+        }, 8 * kA},
+        {"leaf without pushes whose first ret follows a jb over it", {
+            0x48, 0x89, 0x7c, 0x24, 0xf0, 0x48, 0x89, 0x74, 0x24, 0xf8, 0x48, 0x8b, 0x44, 0x24, 0xf0,
+            0x48, 0x39, 0xf7, 0x72, 0x01, 0xc3, 0x48, 0x03, 0x44, 0x24, 0xf8, 0xc3,
+        }, kA + kB},
+        {"leaf without pushes whose prologue takes in a test and a je", {
+            0x48, 0x85, 0xff, 0x74, 0x0e, 0x48, 0x89, 0x7c, 0x24, 0xf0, 0x48, 0x8b, 0x44, 0x24, 0xf0,
+            0x48, 0x01, 0xf0, 0xc3, 0xb8, 0x07, 0x00, 0x00, 0x00, 0xc3,
+        }, kA + kB},
+        {"leaf pushing rbx that leaves through a jump to the next leaf", {
+            0x53, 0x48, 0x89, 0x7c, 0x24, 0xf0, 0x48, 0x8b, 0x5c, 0x24, 0xf0, 0x48, 0x01, 0xda,
+            0x5b, 0xe9, 0x1c, 0x00, 0x00, 0x00,
+        }, kA + kB + kC},
+        {"leaf spilling its second and third arguments that the jump reaches", {
+            0x48, 0x89, 0x54, 0x24, 0xf8, 0x48, 0x89, 0x74, 0x24, 0xf0, 0x48, 0x8b, 0x44, 0x24, 0xf8,
+            0x48, 0x03, 0x44, 0x24, 0xf0, 0xc3,
+        }, kB + kC},
+    };
+}
+
+std::vector<Leaf> calledLeaves() {
+    return {
+        {"leaf without pushes framed through its entry, as a je targets its ret", {
+            0x48, 0x89, 0x7c, 0x24, 0xf0, 0x48, 0x89, 0xf0, 0x48, 0x85, 0xf6, 0x74, 0x05,
+            0x48, 0x8b, 0x44, 0x24, 0xf0, 0xc3,
+        }, kA},
+        {"leaf whose jne lands on its 1-byte ret after a spill below rsp", {
+            0x48, 0x89, 0x7c, 0x24, 0xf0, 0x48, 0x8b, 0x44, 0x24, 0xf0, 0x48, 0x39, 0xf7, 0x75, 0x03,
+            0x48, 0x01, 0xf0, 0xc3,
+        }, kA},
+    };
+}
+
+std::vector<Leaf> relocatedLeaves() {
+    return {
+        {"leaf without prologue pushes that pushes and pops rbx around its spill below rsp", {
+            0x48, 0x89, 0x7c, 0x24, 0xf0, 0x53, 0x48, 0x89, 0xf3, 0x48, 0x8b, 0x44, 0x24, 0xf8,
+            0x48, 0x01, 0xd8, 0x5b, 0x48, 0x03, 0x44, 0x24, 0xf0, 0xc3,
+        }, 2 * kA + kB},
+        {"frame-pointer leaf allocating with sub in its body and leaving through leave", {
+            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10, 0x48, 0x89, 0x7d, 0xe0, 0x48, 0x89, 0x34, 0x24,
+            0x48, 0x8b, 0x45, 0xe0, 0x48, 0x03, 0x04, 0x24, 0xc9, 0xc3,
+        }, kA + kB},
+        {"leaf pushing a register after its first instruction and spilling to the bottom of its red zone", {
+            0x48, 0x89, 0xf8, 0x57, 0x48, 0x89, 0x74, 0x24, 0x80, 0x48, 0x03, 0x44, 0x24, 0x80, 0x5f,
+            0x48, 0x01, 0xf8, 0xc3,
+        }, 2 * kA + kB},
+        {"leaf allocating a local with push rax, using it at rsp and freeing it with add", {
+            0x48, 0x89, 0xf8, 0x50, 0x48, 0x89, 0x34, 0x24, 0x48, 0x89, 0x7c, 0x24, 0xc0, 0x48, 0x03, 0x04,
+            0x24, 0x48, 0x03, 0x44, 0x24, 0xc0, 0x48, 0x83, 0xc4, 0x08, 0xc3,
+        }, 2 * kA + kB},
+        {"leaf reading a pushed register at rsp and freeing its slot with add instead of a pop", {
+            0x48, 0x89, 0x7c, 0x24, 0xf0, 0x56, 0x48, 0x8b, 0x04, 0x24, 0x48, 0x83, 0xc4, 0x08, 0x48, 0x03,
+            0x44, 0x24, 0xf0, 0xc3,
+        }, kA + kB},
+        {"frame-pointer leaf reading a register pushed after its frame through rbp and freeing it with leave", {
+            0x55, 0x48, 0x89, 0xe5, 0x56, 0x48, 0x89, 0x7d, 0x80, 0x48, 0x8b, 0x45, 0xf8, 0x48, 0x03, 0x45,
+            0x80, 0xc9, 0xc3,
+        }, kA + kB},
+    };
+}
+
 void writeRel32(std::uint8_t* at, const std::uint64_t target, const std::uint64_t next) {
     const auto displacement = static_cast<std::int64_t>(target) - static_cast<std::int64_t>(next);
     require(displacement >= std::numeric_limits<std::int32_t>::min() && displacement <= std::numeric_limits<std::int32_t>::max(), "a stub jump is out of rel32 range");
@@ -360,7 +470,7 @@ struct Image {
     std::vector<std::size_t> Ends;
 };
 
-Image place(const std::vector<Leaf>& leaves) {
+Image place(const std::vector<Leaf>& leaves, const std::vector<std::uint8_t>& gap = {}) {
     Image image;
     std::size_t at = 0x40;
     for (const auto& leaf : leaves) {
@@ -376,6 +486,7 @@ Image place(const std::vector<Leaf>& leaves) {
         image.Bytes.resize(image.Starts[index], 0xcc);
         image.Bytes.insert(image.Bytes.end(), leaves[index].Code.begin(), leaves[index].Code.end());
         image.Ends.push_back(image.Bytes.size());
+        image.Bytes.insert(image.Bytes.end(), gap.begin(), gap.end());
     }
     image.Bytes.resize((image.Bytes.size() + 15) / 16 * 16 + 16, 0xcc);
     require(image.Bytes.size() <= kStubBase, "the leaves do not fit before the stubs");
@@ -388,7 +499,7 @@ struct Framing {
     std::vector<Codegen::RedZoneDisplacement> Displacements;
 };
 
-Framing load(const Image& image, const bool frame) {
+Framing load(const Image& image, const bool frame, const bool relocate = false) {
     std::fill_n(arena, kArenaBytes, 0xcc);
     std::copy(image.Bytes.begin(), image.Bytes.end(), arena);
 #ifdef _WIN32
@@ -405,7 +516,7 @@ Framing load(const Image& image, const bool frame) {
     const std::vector<Domain::ProgramHeader> segments{{1, 5, 0, base, base, image.Bytes.size(), image.Bytes.size(), 16}};
     std::vector<Codegen::RedZoneFunction> functions;
     for (std::size_t index = 0; index < image.Starts.size(); ++index) functions.push_back({base + image.Starts[index], base + image.Ends[index]});
-    framing.Sites = Codegen::FrameRedZoneFunctions(image.Bytes, segments, functions, {}, framing.Report, framing.Displacements);
+    framing.Sites = Codegen::FrameRedZoneFunctions(image.Bytes, segments, functions, {}, framing.Report, framing.Displacements, {}, relocate);
     for (const auto& moved : framing.Displacements) std::copy(moved.Bytes.begin(), moved.Bytes.end(), arena + moved.Offset);
     std::size_t cursor = kStubBase;
     for (const auto& site : framing.Sites) {
@@ -474,8 +585,8 @@ std::string hex(const std::uint64_t value) {
     return text.str();
 }
 
-Codegen::RedZoneFrameReport runLeaves(const std::vector<Leaf>& leaves) {
-    const auto image = place(leaves);
+Codegen::RedZoneFrameReport runLeaves(const std::vector<Leaf>& leaves, const std::vector<std::uint8_t>& gap = {}, const bool relocate = false) {
+    const auto image = place(leaves, gap);
     load(image, false);
     std::vector<Run> plain, clobbered;
     for (std::size_t index = 0; index < leaves.size(); ++index) {
@@ -490,11 +601,13 @@ Codegen::RedZoneFrameReport runLeaves(const std::vector<Leaf>& leaves) {
         require(clobbered.back().Steps > 0, std::string(leaves[index].Name) + ": the clobber did not run");
         require(clobbered.back().Result != leaves[index].Expected, std::string(leaves[index].Name) + ": the unframed leaf survived writes below rsp, so the case proves nothing");
     }
-    const auto framing = load(image, true);
-    require(framing.Report.Framed == leaves.size(), "only " + std::to_string(framing.Report.Framed) + " of " + std::to_string(leaves.size()) + " leaves were framed");
+    const auto framing = load(image, true, relocate);
+    const auto framed = relocate ? framing.Report.Relocated : framing.Report.Framed;
+    require(framed == leaves.size(), "only " + std::to_string(framed) + " of " + std::to_string(leaves.size()) + " leaves were " + (relocate ? "relocated" : "framed"));
+    require(!relocate || framing.Report.Framed == 0, "a leaf meant for relocation was framed in place");
     for (std::size_t index = 0; index < leaves.size(); ++index) {
         if (!leaves[index].HostRuns) {
-            std::cout << leaves[index].Name << ": framed but not executed, this CPU cannot execute an instruction in it\n";
+            std::cout << leaves[index].Name << ": framed but not executed, the host CPUID does not report bmi1\n";
             continue;
         }
         const auto calm = run(image.Starts[index], false);
@@ -511,6 +624,10 @@ void verifySkippedLeaves(const std::vector<Leaf>& leaves) {
     const auto image = place(leaves);
     const auto framing = load(image, true);
     for (std::size_t index = 0; index < leaves.size(); ++index) {
+        if (!leaves[index].HostRuns) {
+            std::cout << leaves[index].Name << ": left unframed but not executed, this CPU cannot execute an instruction in it\n";
+            continue;
+        }
         const auto executed = run(image.Starts[index], false);
         require(executed.Result == leaves[index].Expected,
                 std::string(leaves[index].Name) + ": returned " + hex(executed.Result) + " after framing pass, not " + hex(leaves[index].Expected));
@@ -532,12 +649,19 @@ int main() {
         }
         const SingleStepHandler singleStepHandler;
         runLeaves(framedLeaves());
+        runLeaves(framedLeaves(), std::vector<std::uint8_t>(16, 0x66));
         const auto stubbed = runLeaves(stubbedLeaves());
         require(stubbed.OperandStubs == 3 && stubbed.StubbedOperands == 5, "the leaves were framed with " + std::to_string(stubbed.OperandStubs) + " operand stubs carrying " + std::to_string(stubbed.StubbedOperands) + " rsp operands, not 3 carrying 5");
         const auto backward = runLeaves(backwardStubbedLeaves());
         require(backward.OperandStubs == 2 && backward.StubbedOperands == 3 && backward.MovedOperands == 5, "the leaves comparing at rsp before a branch were framed with " + std::to_string(backward.OperandStubs) + " operand stubs carrying " + std::to_string(backward.StubbedOperands) + " rsp operands and " + std::to_string(backward.MovedOperands) + " moved in place, not 2 carrying 3 and 5");
+        const auto relocated = runLeaves(relocatedLeaves(), {}, true);
+        require(relocated.RelocatedOperands == 14, "the relocated leaves moved " + std::to_string(relocated.RelocatedOperands) + " rsp operands, not 14");
         const auto widened = runLeaves(widenedLeaves());
         require(widened.WidenedPrologues == 8 && widened.WidenedExits == 9 && widened.WidenedOperands == 12, "the leaves with short prologues and exits were framed with " + std::to_string(widened.WidenedPrologues) + " widened prologues, " + std::to_string(widened.WidenedExits) + " widened exits and " + std::to_string(widened.WidenedOperands) + " rsp operands in them, not 8, 9 and 12");
+        const auto branching = runLeaves(branchingLeaves());
+        require(branching.Exits == 7, "the branching leaves were framed with " + std::to_string(branching.Exits) + " exits, not 7");
+        const auto called = runLeaves(calledLeaves());
+        require(called.FramedByCall == 2 && called.Exits == 0, "the leaves whose ret a branch targets were framed with " + std::to_string(called.FramedByCall) + " leaves framed through their entry and " + std::to_string(called.Exits) + " exits, not 2 and 0");
         verifySkippedLeaves(skippedDirectRspLeaves());
         std::cout << "red-zone framer execution tests passed\n";
         return 0;
@@ -553,7 +677,11 @@ int main() {
 #else
 
 int main() {
-    std::cout << "skipped: the red-zone framer execution tests require x86-64 Linux or Windows\n";
+#if defined(__APPLE__) && defined(__aarch64__)
+    std::cout << "skipped, an arm64 build cannot execute x86-64 guest code\n";
+#else
+    std::cout << "skipped, the red-zone framer execution tests require an x86-64 Linux, Windows or macOS build\n";
+#endif
     return 77;
 }
 

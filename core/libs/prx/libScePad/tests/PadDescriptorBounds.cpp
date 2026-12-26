@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <stdexcept>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -26,6 +27,17 @@ void Require(bool condition, std::source_location loc = std::source_location::cu
         std::fprintf(stderr, "Require failed at line %u\n", loc.line());
         std::abort();
     }
+}
+
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 void TestPortIndexLimits() {
@@ -146,9 +158,9 @@ void TestTransactionalOutputPointerSafety() {
     Require(scePadDeviceClassGetExtendedInformation(handle, static_cast<PadDeviceClassExtendedInformation*>(readOnlyPage)) == PAD_ERROR_INVALID_ARG);
     Require(errno == 71);
 
-    Require(scePadDeviceClassParseData(handle, &validData, reinterpret_cast<PadDeviceClassData*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadDeviceClassParseData(handle, &validData, reinterpret_cast<PadDeviceClassData*>(0x10)); }, "scePadDeviceClassParseData"));
     Require(errno == 71);
-    Require(scePadDeviceClassParseData(handle, &validData, static_cast<PadDeviceClassData*>(readOnlyPage)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadDeviceClassParseData(handle, &validData, static_cast<PadDeviceClassData*>(readOnlyPage)); }, "scePadDeviceClassParseData"));
     Require(errno == 71);
 
 #ifdef _WIN32

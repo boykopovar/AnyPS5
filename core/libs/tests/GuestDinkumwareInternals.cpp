@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <bit>
 #include <cerrno>
 #include <cfenv>
 #include <cmath>
@@ -107,11 +108,80 @@ void CheckHexRange(TFloat (APS5_VABI *parse)(const char*, char**, std::int64_t, 
     }
 }
 
+void TestDecimalFloat() {
+    const auto saved = _mm_getcsr();
+    struct Example {
+        const char* text;
+        int consumed;
+        std::uint32_t bits[4];
+        unsigned flags;
+    };
+    const Example examples[] = {
+        {"1e-40", 5, {0x116c3, 0x116c1, 0x116ca, 0x116c1}, 0x32},
+        {"  -1.5tail", 6, {0xbfc00000, 0xbfbfffff, 0xbfc00000, 0xbfbfffff}, 0x20},
+        {"0.999999999999999", 17, {0x3f800000, 0x3f7fffff, 0x3f800000, 0x3f7fffff}, 0x20},
+        {"-1.000049948", 12, {0xbf8001a3, 0xbf8001a3, 0xbf8001a4, 0xbf8001a3}, 0x20},
+        {"1e-46", 5, {0, 0, 9, 0}, 0x32},
+        {"1e39", 4, {0x7f800000, 0x7f7fffff, 0x7f800000, 0x7f7fffff}, 0x28},
+    };
+    for (const auto& example : examples) {
+        for (unsigned mode = 0; mode < 4; ++mode) {
+            _mm_setcsr(0x1f80 | (mode << 13));
+            char* end = nullptr;
+            int error = -1;
+            *__error_nid_postfix() = 97;
+            const auto bits = std::bit_cast<std::uint32_t>(_Stofx_nid_postfix(example.text, &end, 0, &error));
+            const auto flags = _mm_getcsr() & 0x3f;
+            const bool rangeLost = bits == 0 || bits == 0x7f800000;
+            Require(bits == example.bits[mode], "decimal _Stofx follows the selected rounding mode");
+            Require(flags == example.flags, "decimal _Stofx status flags");
+            Require(end == example.text + example.consumed, "decimal _Stofx end pointer");
+            Require(error == (rangeLost ? 1 : 0) && *__error_nid_postfix() == (rangeLost ? RangeError : 97), "decimal _Stofx range reporting");
+        }
+    }
+    _mm_setcsr(0x1f80);
+    Require(std::bit_cast<std::uint32_t>(_Stof_nid_postfix("1e-34", nullptr, -6)) == 0x116c3, "_Stof applies the external decimal scale");
+    Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(u"1e-34", nullptr, -6)) == 0x116c3, "_WStof applies the external decimal scale");
+    _mm_setcsr(saved);
+}
+
+void TestDecimalScaleLimits() {
+    struct Case {
+        const char* text;
+        std::int64_t scale;
+        std::uint32_t bits;
+        unsigned flags;
+    };
+    constexpr Case cases[] = {
+        {"1e999999999", -999999999, 0x3f800000, 0},
+        {"1e-999999999", 999999999, 0x3f800000, 0},
+        {"1e1000000000", -1000000000, 0, 0x32},
+        {"1e-1000000000", 1000000000, 0x7f800000, 0x28},
+        {"1e1", INT64_MAX, 0, 0x32},
+        {"1e-1", INT64_MIN, 0x7f800000, 0x28}
+    };
+    const auto saved = _mm_getcsr();
+    for (const auto& item : cases) {
+        _mm_setcsr(0x1f80);
+        char* end = nullptr;
+        int error = -1;
+        *__error_nid_postfix() = 97;
+        const auto actual = std::bit_cast<std::uint32_t>(_Stofx_nid_postfix(item.text, &end, item.scale, &error));
+        const auto flags = _mm_getcsr() & 0x3f;
+        Require(actual == item.bits && flags == item.flags, "_Stofx decimal scale limits");
+        Require(end == item.text + std::strlen(item.text), "_Stofx consumes the complete exponent");
+        const bool range = item.flags != 0;
+        Require(error == (range ? 1 : 0) && *__error_nid_postfix() == (range ? RangeError : 97), "_Stofx scale limit range reporting");
+    }
+    _mm_setcsr(saved);
+}
+
 void TestHexRange() {
     std::fenv_t saved;
     Require(std::fegetenv(&saved) == 0 && std::fesetround(FE_TONEAREST) == 0, "save hexadecimal range test environment");
     CheckHexRange(_Stofx_nid_postfix, _Stof_nid_postfix, "0X1p128", "0X1p-150");
     CheckHexRange(_Stodx_nid_postfix, _Stod_nid_postfix, "0x1p1024", "0x1p-1075");
+    CheckHexRange(_Stodx_nid_postfix, _Stod_nid_postfix, "0x1.00000000000001p1024", "0x1.00000000000001p-1075");
     CheckHexRange(_Stoldx_nid_postfix, _Stold_nid_postfix, "0x1p16384", "0x1p-16446");
     Require(std::fesetenv(&saved) == 0, "restore hexadecimal range test environment");
 }
@@ -379,6 +449,103 @@ void TestFloatErrors() {
     Require(_Stold_nid_postfix("1.5", &end, -1) == 0.15L, "_Stold");
     error = 99;
     Require(std::isnan(_Stodx_nid_postfix("nan", &end, 2, &error)) && error == 0 && end[0] == '\0', "_Stodx NaN");
+}
+
+template<typename TFloat>
+void CheckScaledHexadecimal(TFloat (APS5_VABI *parse)(const char*, char**, std::int64_t, int*), const char* text, std::int64_t pten, TFloat expected, long consumed, bool rangeLost) {
+    constexpr std::size_t Bytes = std::numeric_limits<TFloat>::digits == 64 ? 10 : sizeof(TFloat);
+    for (const bool nullError : {false, true}) {
+        *__error_nid_postfix() = 97;
+        int error = 123;
+        char* end = nullptr;
+        const TFloat value = parse(text, &end, pten, nullError ? nullptr : &error);
+        if (std::memcmp(&value, &expected, Bytes) != 0 || end - text != consumed || error != (nullError ? 123 : rangeLost ? 1 : 0) || *__error_nid_postfix() != (rangeLost ? RangeError : 97)) {
+            std::fprintf(stderr, "Dinkumware internals: scaled hexadecimal %s with scale %lld\n", text, static_cast<long long>(pten));
+            std::exit(1);
+        }
+    }
+}
+
+void TestScaledHexadecimal() {
+    static const char* const Texts[9] = {"0x3", "0x1.8p+2rest", "-0x3", "0x0", "-0x0", "0x1p-149", "0x1p-1074", "0x1p+1023", "0x1.fffffffffffffp1023"};
+    static const long Consumed[9] = {3, 8, 4, 3, 4, 8, 9, 9, 22};
+    static const std::int64_t Scales[7] = {-400, -30, -1, 1, 10, 30, 400};
+    static const float Float[9][7] = {
+        {0.0f, 0x1.e6c72p-99f, 0x1.333334p-2f, 0x1.ep4f, 0x1.bf08ecp34f, 0x1.2eec2ep101f, HUGE_VALF},
+        {0.0f, 0x1.e6c72p-98f, 0x1.333334p-1f, 0x1.ep5f, 0x1.bf08ecp35f, 0x1.2eec2ep102f, HUGE_VALF},
+        {-0.0f, -0x1.e6c72p-99f, -0x1.333334p-2f, -0x1.ep4f, -0x1.bf08ecp34f, -0x1.2eec2ep101f, -HUGE_VALF},
+        {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+        {-0.0f, -0.0f, -0.0f, -0.0f, -0.0f, -0.0f, -0.0f},
+        {0.0f, 0.0f, 0.0f, 0x1.4p-146f, 0x1.2a05f2p-116f, 0x1.93e594p-50f, HUGE_VALF},
+        {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, HUGE_VALF},
+        {0.0f, HUGE_VALF, HUGE_VALF, HUGE_VALF, HUGE_VALF, HUGE_VALF, HUGE_VALF},
+        {0.0f, HUGE_VALF, HUGE_VALF, HUGE_VALF, HUGE_VALF, HUGE_VALF, HUGE_VALF},
+    };
+    static const double Double[9][7] = {
+        {0.0, 0x1.e6c71fe61a3efp-99, 0x1.3333333333333p-2, 0x1.ep4, 0x1.bf08ebp34, 0x1.2eec2eb3869afp101, HUGE_VAL},
+        {0.0, 0x1.e6c71fe61a3efp-98, 0x1.3333333333333p-1, 0x1.ep5, 0x1.bf08ebp35, 0x1.2eec2eb3869afp102, HUGE_VAL},
+        {-0.0, -0x1.e6c71fe61a3efp-99, -0x1.3333333333333p-2, -0x1.ep4, -0x1.bf08ebp34, -0x1.2eec2eb3869afp101, -HUGE_VAL},
+        {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
+        {-0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0},
+        {0.0, 0x1.4484bfeebc2ap-249, 0x1.999999999999ap-153, 0x1.4p-146, 0x1.2a05f2p-116, 0x1.93e5939a08ceap-50, HUGE_VAL},
+        {0.0, 0.0, 0.0, 0xap-1074, 0x2540be400p-1074, 0x1.93e5939a08ceap-975, HUGE_VAL},
+        {0.0, 0x1.4484bfeebc2ap923, 0x1.999999999999ap1019, HUGE_VAL, HUGE_VAL, HUGE_VAL, HUGE_VAL},
+        {0.0, 0x1.4484bfeebc29fp924, 0x1.9999999999999p1020, HUGE_VAL, HUGE_VAL, HUGE_VAL, HUGE_VAL},
+    };
+    static const long double LongDouble[9][7] = {
+        {0xe0fdbd0badae7877p-1391L, 0xf3638ff30d1f7a4ap-162L, 0x999999999999999ap-65L, 0xf000000000000000p-59L, 0xdf84758000000000p-29L, 0x97761759c34d7b27p38L, 0xa3d8afd698b7fb6cp1267L},
+        {0xe0fdbd0badae7877p-1390L, 0xf3638ff30d1f7a4ap-161L, 0x999999999999999ap-64L, 0xf000000000000000p-58L, 0xdf84758000000000p-28L, 0x97761759c34d7b27p39L, 0xa3d8afd698b7fb6cp1268L},
+        {-0xe0fdbd0badae7877p-1391L, -0xf3638ff30d1f7a4ap-162L, -0x999999999999999ap-65L, -0xf000000000000000p-59L, -0xdf84758000000000p-29L, -0x97761759c34d7b27p38L, -0xa3d8afd698b7fb6cp1267L},
+        {0.0L, 0.0L, 0.0L, 0.0L, 0.0L, 0.0L, 0.0L},
+        {-0.0L, -0.0L, -0.0L, -0.0L, -0.0L, -0.0L, -0.0L},
+        {0x95fe7e07c91efafap-1541L, 0xa2425ff75e14fc32p-312L, 0xcccccccccccccccdp-216L, 0xa000000000000000p-209L, 0x9502f90000000000p-179L, 0xc9f2c9cd04674edfp-113L, 0xda763fc8cb9ff9e6p1116L},
+        {0x95fe7e07c91efafap-2466L, 0xa2425ff75e14fc32p-1237L, 0xcccccccccccccccdp-1141L, 0xa000000000000000p-1134L, 0x9502f90000000000p-1104L, 0xc9f2c9cd04674edfp-1038L, 0xda763fc8cb9ff9e6p191L},
+        {0x95fe7e07c91efafap-369L, 0xa2425ff75e14fc32p860L, 0xcccccccccccccccdp956L, 0xa000000000000000p963L, 0x9502f90000000000p993L, 0xc9f2c9cd04674edfp1059L, 0xda763fc8cb9ff9e6p2288L},
+        {0x95fe7e07c91ef64ap-368L, 0xa2425ff75e14f720p861L, 0xccccccccccccc666p957L, 0x9ffffffffffffb00p964L, 0x9502f8fffffffb58p994L, 0xc9f2c9cd0467488fp1060L, 0xda763fc8cb9ff312p2289L},
+    };
+    for (int index = 0; index < 9; ++index) for (int column = 0; column < 7; ++column) {
+        const bool rangeLost = (column == 0 || column == 6) && index != 3 && index != 4;
+        CheckScaledHexadecimal(_Stofx_nid_postfix, Texts[index], Scales[column], Float[index][column], Consumed[index], rangeLost);
+        CheckScaledHexadecimal(_Stodx_nid_postfix, Texts[index], Scales[column], Double[index][column], Consumed[index], rangeLost);
+        CheckScaledHexadecimal(_Stoldx_nid_postfix, Texts[index], Scales[column], LongDouble[index][column], Consumed[index], false);
+    }
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "0x1p-1075", 1, 0x5p-1074, 9, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "-0x1p-1075", 1, -0x5p-1074, 10, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "0x1p0", 30, 1e30, 5, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "0x1p0", -30, 1e-30, 5, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "0x1p-1022", 400, HUGE_VAL, 9, true);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "0x1p1024", -1, 0x1.999999999999ap1020, 8, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, " \t-0X0001.800000p+2tail", 1, -60.0, 19, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "0x0.3p0", 1, 1.875, 7, false);
+    CheckScaledHexadecimal(_Stofx_nid_postfix, "-0x0.3p0", 1, -1.875f, 8, false);
+    CheckScaledHexadecimal(_Stoldx_nid_postfix, "0x0.3p0", -1, 0x999999999999999ap-69L, 7, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "0x.p1", 5, 0.0, 1, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "-0xg", -5, -0.0, 2, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "0x1p0", std::numeric_limits<std::int64_t>::max(), HUGE_VAL, 5, true);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "-0x1p0", std::numeric_limits<std::int64_t>::min(), -0.0, 6, true);
+    CheckScaledHexadecimal(_Stofx_nid_postfix, "0x1p999999999999999999999", std::numeric_limits<std::int64_t>::min(), 0.0f, 25, true);
+    CheckScaledHexadecimal(_Stofx_nid_postfix, "0x1p-999999999999999999999", std::numeric_limits<std::int64_t>::max(), HUGE_VALF, 26, true);
+    CheckScaledHexadecimal(_Stofx_nid_postfix, "0x1p999999999999999999999", 1, HUGE_VALF, 25, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "0x1p9223372036854775807", 1, HUGE_VAL, 23, false);
+    CheckScaledHexadecimal(_Stoldx_nid_postfix, "0x1p9223372036854775807", 1, HUGE_VALL, 23, false);
+    CheckScaledHexadecimal(_Stofx_nid_postfix, "-0x1p-999999999999999999999", 1, -0.0f, 27, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "-0x1p-9223372036854775808", 1, -0.0, 25, false);
+    CheckScaledHexadecimal(_Stoldx_nid_postfix, "-0x1p-9223372036854775808", 1, -0.0L, 25, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "0x1p-9223372036854775808", -320, 0.0, 24, false);
+    CheckScaledHexadecimal(_Stofx_nid_postfix, "0x1p-9223372036854775808", -40, 0.0f, 24, false);
+    {
+        const std::string fraction = "0x1." + std::string(4096, '0') + "1p9223372036854775807";
+        CheckScaledHexadecimal(_Stodx_nid_postfix, fraction.c_str(), -1, HUGE_VAL, static_cast<long>(fraction.size()), false);
+        const std::string integer = "0x1" + std::string(4096, '0') + "p-9223372036854775808";
+        CheckScaledHexadecimal(_Stodx_nid_postfix, integer.c_str(), 1, 0.0, static_cast<long>(integer.size()), false);
+    }
+    CheckScaledHexadecimal(_Stofx_nid_postfix, "0xC000.p-455g", 36, 0.0f, 12, false);
+    CheckScaledHexadecimal(_Stofx_nid_postfix, "0x1p455", -45, HUGE_VALF, 7, false);
+    CheckScaledHexadecimal(_Stofx_nid_postfix, "0x1p4", -40, 0x116c2p-145f, 5, false);
+    CheckScaledHexadecimal(_Stodx_nid_postfix, "0x1p10", -320, 0x7e8p-1064, 6, false);
+    CheckScaledHexadecimal(_Stoldx_nid_postfix, "0x1p70", -4940, 0x663278e62p-16375L, 6, false);
+    CheckStod("0x3", -1, 0x1.3333333333333p-2, 3, 0, "scaled hexadecimal through _Stod");
+    CheckStod("0x1p-1074", 400, HUGE_VAL, 9, RangeError, "scaled hexadecimal range loss through _Stod");
 }
 
 void TestScaledNan() {
@@ -946,10 +1113,12 @@ void TestLongLogExports() {
 }
 
 int main() {
+    TestDecimalFloat();
     TestStod();
     CheckNoConversion(_Stodx_nid_postfix);
     CheckNoConversion(_Stofx_nid_postfix);
     CheckNoConversion(_Stoldx_nid_postfix);
+    TestDecimalScaleLimits();
     TestHexRange();
     TestUnscaledHexadecimal();
     TestLongDoubleHexadecimalPrecision();
@@ -957,6 +1126,7 @@ int main() {
     TestDoubleHelpers();
     TestFloatingRounds();
     TestFloatErrors();
+    TestScaledHexadecimal();
     TestScaledNan();
     TestIntegerErrors();
     TestIntegerOutputsUnmapped();

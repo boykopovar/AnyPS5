@@ -78,7 +78,6 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
  */
 
-#ifdef _WIN32
 namespace {
 
 void PrintWindowsToStandardError(const char* format, const void* args) {
@@ -88,7 +87,6 @@ void PrintWindowsToStandardError(const char* format, const void* args) {
 }
 
 }
-#endif
 
 struct WTFLogChannel {
     std::uint8_t state;
@@ -127,27 +125,11 @@ std::string& Accumulator() {
     return *text;
 }
 
-#ifdef _WIN32
 std::string FormatText(const char* format, const void* args) {
     std::string text;
     LibcDetail::FormatWindows(nullptr, 0, format, args, &text);
     return text;
 }
-#else
-std::string FormatText(const char* format, std::va_list args) {
-    std::va_list copy;
-    va_copy(copy, args);
-    const int length = std::vsnprintf(nullptr, 0, format, copy);
-    va_end(copy);
-    if (length <= 0) {
-        return {};
-    }
-    std::string text(static_cast<std::size_t>(length) + 1, '\0');
-    std::vsnprintf(text.data(), text.size(), format, args);
-    text.resize(static_cast<std::size_t>(length));
-    return text;
-}
-#endif
 
 void AccumulateAndLog(std::string text) {
     if (text.empty() || text.back() != '\n') {
@@ -197,7 +179,7 @@ extern "C" {
 #else
         std::va_list args;
         va_start(args, format);
-        std::vfprintf(stderr, format, args);
+        PrintWindowsToStandardError(format, args);
         va_end(args);
 #endif
         std::fprintf(stderr, "\n");
@@ -260,7 +242,7 @@ void APS5_VABI WTFReportAssertionFailureWithMessage(const char* file, int line, 
 #else
         std::va_list args;
         va_start(args, format);
-        std::vfprintf(stderr, format, args);
+        PrintWindowsToStandardError(format, args);
         va_end(args);
 #endif
     }
@@ -282,7 +264,7 @@ void APS5_VABI WTFReportFatalError(const char* file, int line, const char* funct
 #else
         std::va_list args;
         va_start(args, format);
-        std::vfprintf(stderr, format, args);
+        PrintWindowsToStandardError(format, args);
         va_end(args);
 #endif
     }
@@ -300,7 +282,7 @@ void APS5_VABI WTFReportError(const char* file, int line, const char* function, 
 #else
         std::va_list args;
         va_start(args, format);
-        std::vfprintf(stderr, format, args);
+        PrintWindowsToStandardError(format, args);
         va_end(args);
 #endif
     }
@@ -323,7 +305,7 @@ void APS5_VABI WTFLogAlways(const char* format, ...) {
 #else
     std::va_list args;
     va_start(args, format);
-    std::vfprintf(stderr, format, args);
+    PrintWindowsToStandardError(format, args);
     va_end(args);
 #endif
     std::fprintf(stderr, "\n");
@@ -360,7 +342,7 @@ void APS5_VABI WTFLog(void* channel, const char* format, ...) {
 #else
     std::va_list args;
     va_start(args, format);
-    std::vfprintf(stderr, format, args);
+    PrintWindowsToStandardError(format, args);
     va_end(args);
 #endif
     std::fprintf(stderr, "\n");
@@ -382,7 +364,7 @@ void APS5_VABI WTFLogVerbose(const char* file, int line, const char* function, v
 #else
     std::va_list args;
     va_start(args, format);
-    std::vfprintf(stderr, format, args);
+    PrintWindowsToStandardError(format, args);
     va_end(args);
 #endif
     std::fprintf(stderr, "\n(%s:%d %s)\n", GuestText(file).c_str(), line, GuestText(function).c_str());
@@ -404,7 +386,7 @@ void APS5_VABI WTFLogWithLevel(void* channel, std::uint32_t level, const char* f
 #else
     std::va_list args;
     va_start(args, format);
-    std::vfprintf(stderr, format, args);
+    PrintWindowsToStandardError(format, args);
     va_end(args);
 #endif
     std::fprintf(stderr, "\n");
@@ -430,10 +412,12 @@ void* APS5_VABI WTFLogChannelByName(void** channels, std::size_t count, const ch
         return nullptr;
     }
     for (std::size_t i = 0; i < count; ++i) {
-        if (!channels[i]) {
+        void* channel = nullptr;
+        if (!GuestCopyIn_nid_no_patch(&channel, channels + i, sizeof(channel))) throw std::invalid_argument("WTFLogChannelByName: unreadable channels");
+        if (!channel) {
             continue;
         }
-        auto* ch = static_cast<WTFLogChannel*>(channels[i]);
+        auto* ch = static_cast<WTFLogChannel*>(channel);
         if (ch->name && StrCaseCmp(ch->name, name) == 0) {
             return ch;
         }
@@ -446,10 +430,12 @@ void APS5_VABI WTFInitializeLogChannelStatesFromString(void** channels, std::siz
         return;
     }
     for (std::size_t i = 0; i < count; ++i) {
-        if (!channels[i]) {
+        void* channel = nullptr;
+        if (!GuestCopyIn_nid_no_patch(&channel, channels + i, sizeof(channel))) throw std::invalid_argument("WTFInitializeLogChannelStatesFromString: unreadable channels");
+        if (!channel) {
             continue;
         }
-        auto* ch = static_cast<WTFLogChannel*>(channels[i]);
+        auto* ch = static_cast<WTFLogChannel*>(channel);
         if (StrCaseCmp(logLevel, "all") == 0 || (ch->name && StrCaseCmp(logLevel, ch->name) == 0)) {
             ch->state = 1;
         }
@@ -486,7 +472,9 @@ void APS5_VABI WTFPrintBacktrace(void** stack, int size) {
         return;
     }
     for (int i = 0; i < size; ++i) {
-        std::fprintf(stderr, "%-3d %p\n", i, stack[i]);
+        void* frame = nullptr;
+        if (!GuestCopyIn_nid_no_patch(&frame, stack + i, sizeof(frame))) throw std::invalid_argument("WTFPrintBacktrace: unreadable stack");
+        std::fprintf(stderr, "%-3d %p\n", i, frame);
     }
 }
 
@@ -513,7 +501,7 @@ void APS5_VABI _ZN3WTF8dataLogFEPKcz(const char* format, ...) {
 #else
     std::va_list args;
     va_start(args, format);
-    std::vfprintf(stderr, format, args);
+    PrintWindowsToStandardError(format, args);
     va_end(args);
 #endif
 }
@@ -522,11 +510,7 @@ void APS5_VABI _ZN3WTF9dataLogFVEPKcP13__va_list_tag(const char* format, void* a
     if (!format || !argList) {
         return;
     }
-#ifdef _WIN32
     PrintWindowsToStandardError(format, argList);
-#else
-    std::vfprintf(stderr, format, *reinterpret_cast<std::va_list*>(argList));
-#endif
 }
 
 void APS5_VABI _ZN3WTF14dataLogFStringEPKc(const char* str) {

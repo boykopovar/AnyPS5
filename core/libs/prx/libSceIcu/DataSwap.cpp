@@ -4,6 +4,7 @@
 #include "normalizer2impl.h"
 #include "rbbidata.h"
 #include "ucmndata.h"
+#include "ucnv_bld.h"
 #include "ucnv_io.h"
 #include "ucol_swp.h"
 #include "udataswp.h"
@@ -185,9 +186,19 @@ std::int32_t APS5_VABI ucnv_swapAliases_nid_postfix(const UDataSwapper* swapper,
     return Run<ucnv_swapAliases>(swapper, inData, length, outData, status);
 }
 
+std::int32_t APS5_VABI ucnv_swap_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,
+    void* outData, std::int32_t* status) {
+    return Run<ucnv_swap>(swapper, inData, length, outData, status);
+}
+
 std::int32_t APS5_VABI uchar_swapNames_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,
     void* outData, std::int32_t* status) {
     return Run<uchar_swapNames>(swapper, inData, length, outData, status);
+}
+
+std::int32_t APS5_VABI utrie_swap_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,
+    void* outData, std::int32_t* status) {
+    return Run<utrie_swap>(swapper, inData, length, outData, status);
 }
 
 std::int32_t APS5_VABI ubrk_swap_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,
@@ -198,6 +209,21 @@ std::int32_t APS5_VABI ubrk_swap_nid_postfix(const UDataSwapper* swapper, const 
 std::int32_t APS5_VABI udict_swap_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,
     void* outData, std::int32_t* status) {
     return Run<udict_swap>(swapper, inData, length, outData, status);
+}
+
+std::int32_t APS5_VABI utrie2_swap_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,
+    void* outData, std::int32_t* status) {
+    return Run<utrie2_swap>(swapper, inData, length, outData, status);
+}
+
+std::int32_t APS5_VABI utrie_swapAnyVersion_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,
+    void* outData, std::int32_t* status) {
+    return Run<utrie_swapAnyVersion>(swapper, inData, length, outData, status);
+}
+
+std::int32_t APS5_VABI ucptrie_swap_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,
+    void* outData, std::int32_t* status) {
+    return Run<ucptrie_swap>(swapper, inData, length, outData, status);
 }
 
 }

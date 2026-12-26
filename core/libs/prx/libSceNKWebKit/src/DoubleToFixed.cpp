@@ -29,7 +29,9 @@
 #include "prx/libSceNKWebKit/include/DoubleConversionExports.hpp"
 #include "prx/libSceNKWebKit/src/WtfTextAbi.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -37,6 +39,17 @@
 #include <string>
 
 namespace {
+
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() { errno = saved; }
+};
+
+bool IsGuestWritable(void* address, std::size_t size) {
+    const ErrnoGuard errnoGuard;
+    const GuestArena::HostWrite guard(address, size);
+    return guard.Open() && GuestWritable_nid_no_patch(address, size);
+}
 
 using NKWebKit::WtfAbi::DoubleConversionStringBuilder;
 using NKWebKit::WtfAbi::DoubleToStringConverter;
@@ -121,7 +134,7 @@ _ZNK3WTF17double_conversion23DoubleToStringConverter7ToFixedEdiPNS0_13StringBuil
         throw std::invalid_argument("DoubleToFixed: buffer address overflow");
     auto* output = reinterpret_cast<void*>(bufferAddress + static_cast<unsigned>(builder.position));
     auto* position = reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(resultBuilder) + offsetof(DoubleConversionStringBuilder, position));
-    if (!GuestWritable_nid_no_patch(position, sizeof(builder.position)) || !GuestWritable_nid_no_patch(output, result.size()))
+    if (!IsGuestWritable(position, sizeof(builder.position)) || (!result.empty() && !IsGuestWritable(output, result.size())))
         throw std::invalid_argument("DoubleToFixed: unwritable output");
     builder.position += static_cast<int>(result.size());
     if (!GuestCopyOut_nid_no_patch(output, result.data(), result.size()) || !GuestCopyOut_nid_no_patch(position, &builder.position, sizeof(builder.position)))

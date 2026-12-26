@@ -1,4 +1,8 @@
 #include "prx/libSceLibreSsl3/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cerrno>
 #include <cstddef>
@@ -9,6 +13,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -60,6 +65,9 @@ public:
         return static_cast<T*>(data);
     }
 
+    void* Data() const { return data; }
+    std::size_t Size() const { return bytes; }
+
     void Protect() {
 #ifdef _WIN32
         DWORD previous{};
@@ -74,11 +82,20 @@ private:
     std::size_t bytes = 0;
 };
 
+static std::uintptr_t g_hostWriteAddr = 0;
+static std::size_t g_hostWriteBytes = 0;
+static std::size_t g_hostWriteHits = 0;
+
+static void HostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_hostWriteAddr && bytes == g_hostWriteBytes) ++g_hostWriteHits;
+    errno = EIO;
+}
+
 template <typename TAction>
 static void Rejects(TAction action, std::source_location location = std::source_location::current()) {
     errno = EINVAL;
     bool threw = false;
-    try { action(); } catch (const std::runtime_error&) { threw = true; }
+    try { action(); } catch (const std::runtime_error& error) { threw = std::string_view(error.what()).find("faults on") != std::string_view::npos; }
     Require(threw, location);
     Require(errno == EINVAL, location);
 }
@@ -187,8 +204,47 @@ int main() {
         ReadOnlyPage roOutPage;
         auto* roOutVoid = roOutPage.Set<void*>(sentinelVoid);
         roOutPage.Protect();
-        Rejects([&] { X509_PUBKEY_get0_param_nid_postfix(&returnedOid, &returnedKey, &returnedLength, roOutVoid, roPubkey); });
-        Require(returnedOid == sentinelVoid && returnedKey == sentinelBytes && returnedLength == -77 && *roOutVoid == sentinelVoid);
+        struct MappedOutputs {
+            void* oid;
+            const unsigned char* key;
+            int length;
+            void* algorithm;
+        };
+        ReadOnlyPage writableOutPage;
+        auto* mappedOut = writableOutPage.Set(MappedOutputs{sentinelVoid, sentinelBytes, -77, sentinelVoid});
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(roOutVoid);
+        g_hostWriteBytes = sizeof(*roOutVoid);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        Rejects([&] { X509_PUBKEY_get0_param_nid_postfix(&mappedOut->oid, &mappedOut->key, &mappedOut->length, roOutVoid, roPubkey); });
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(g_hostWriteHits == 1);
+        Require(mappedOut->oid == sentinelVoid && mappedOut->key == sentinelBytes && mappedOut->length == -77 && *roOutVoid == sentinelVoid);
+
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(&mappedOut->algorithm);
+        g_hostWriteBytes = sizeof(mappedOut->algorithm);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        errno = EINVAL;
+        Require(X509_PUBKEY_get0_param_nid_postfix(&mappedOut->oid, &mappedOut->key, &mappedOut->length, &mappedOut->algorithm, roPubkey) == 1);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(errno == EINVAL && g_hostWriteHits == 2);
+        Require(mappedOut->oid == oid && mappedOut->key == keyBytes && mappedOut->length == 5 && mappedOut->algorithm == roAlgor);
+
+#ifndef _WIN32
+        if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+            *mappedOut = MappedOutputs{nullptr, nullptr, -1, nullptr};
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(writableOutPage.Data(), writableOutPage.Size());
+            if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(writableOutPage.Data()), writableOutPage.Size())) {
+                const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(writableOutPage.Data()), writableOutPage.Size(), ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(writableOutPage.Data()), writableOutPage.Size(), ignore, nullptr);
+                Require(X509_PUBKEY_get0_param_nid_postfix(&mappedOut->oid, &mappedOut->key, &mappedOut->length, &mappedOut->algorithm, roPubkey) == 1);
+                Require(mappedOut->oid == oid && mappedOut->key == keyBytes && mappedOut->length == 5 && mappedOut->algorithm == roAlgor);
+            }
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(writableOutPage.Data(), writableOutPage.Size());
+        }
+#endif
     }
 
     std::puts("libSceLibreSsl3 X509 public-key parameter tests passed");

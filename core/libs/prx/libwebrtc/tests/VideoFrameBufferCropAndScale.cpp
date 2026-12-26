@@ -3,7 +3,9 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +14,16 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -516,6 +528,94 @@ void TestInvalid() {
     Release(source);
 }
 
+struct GuardedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 4096;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(base, pageSize, PAGE_READONLY, &oldProtect) != 0);
+        Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+        void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+        Require(mprotect(base, pageSize, PROT_READ) == 0);
+        Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 3);
+#endif
+    }
+
+    unsigned char* ReadOnly() const { return base; }
+    unsigned char* Guard() const { return base + pageSize * 2; }
+};
+
+void TestGuardedPointers() {
+    GuardedPages pages;
+    Buffer* source = CreatePattern(8, 6, 8, 4, 4);
+    const std::size_t before = allocations.size();
+    const std::size_t callsBefore = allocationCalls;
+    void* out = source;
+
+    auto* guardResult = reinterpret_cast<void**>(pages.Guard());
+    auto* roResult = reinterpret_cast<void**>(pages.ReadOnly());
+    auto* guardBuffer = reinterpret_cast<WebRtcVideoFrameBuffer*>(pages.Guard());
+
+    errno = EAGAIN;
+    RequireThrows<std::invalid_argument>([&] {
+        _ZN6webrtc16VideoFrameBuffer12CropAndScaleEiiiiii_nid_postfix(guardResult, reinterpret_cast<WebRtcVideoFrameBuffer*>(&source->buffer), 0, 0, 8, 6, 4, 4);
+    });
+    RequireThrows<std::invalid_argument>([&] {
+        _ZN6webrtc16VideoFrameBuffer12CropAndScaleEiiiiii_nid_postfix(roResult, reinterpret_cast<WebRtcVideoFrameBuffer*>(&source->buffer), 0, 0, 8, 6, 4, 4);
+    });
+    RequireThrows<std::invalid_argument>([&] {
+        _ZN6webrtc16VideoFrameBuffer12CropAndScaleEiiiiii_nid_postfix(&out, guardBuffer, 0, 0, 8, 6, 4, 4);
+    });
+
+    WebRtcVideoFrameBuffer badVtableBuffer{reinterpret_cast<void* const*>(pages.Guard())};
+    RequireThrows<std::invalid_argument>([&] {
+        _ZN6webrtc16VideoFrameBuffer12CropAndScaleEiiiiii_nid_postfix(&out, &badVtableBuffer, 0, 0, 8, 6, 4, 4);
+    });
+
+    void* nonExecVtable[21]{};
+    nonExecVtable[7] = pages.ReadOnly();
+    WebRtcVideoFrameBuffer nonExecBuffer{nonExecVtable};
+    RequireThrows<std::invalid_argument>([&] {
+        _ZN6webrtc16VideoFrameBuffer12CropAndScaleEiiiiii_nid_postfix(&out, &nonExecBuffer, 0, 0, 8, 6, 4, 4);
+    });
+
+    Require(out == source && source->refCount.load() == 1);
+    Require(allocations.size() == before && allocationCalls == callsBefore);
+
+    std::uint8_t* const savedData = source->buffer.data;
+    source->buffer.data = pages.Guard();
+    RequireThrows<std::invalid_argument>([&] {
+        _ZN6webrtc16VideoFrameBuffer12CropAndScaleEiiiiii_nid_postfix(&out, reinterpret_cast<WebRtcVideoFrameBuffer*>(&source->buffer), 0, 0, 8, 6, 4, 4);
+    });
+    source->buffer.data = savedData;
+    Require(out == source && source->refCount.load() == 1);
+    Require(allocations.size() == before);
+    Require(errno == EAGAIN);
+
+    Release(source);
+}
+
 }
 
 int main() {
@@ -534,6 +634,7 @@ int main() {
         TestAGuestBufferIsConverted();
         TestTheScalerLimits();
         TestInvalid();
+        TestGuardedPointers();
         Require(allocations.empty());
     } catch (const std::exception& error) {
         std::fprintf(stderr, "VideoFrameBuffer::CropAndScale exception: %s\n", error.what());

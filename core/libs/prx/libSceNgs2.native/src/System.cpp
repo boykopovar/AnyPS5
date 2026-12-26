@@ -1,5 +1,6 @@
 #include "prx/libSceNgs2.native/tests/Ngs2Test.hpp"
 #include <algorithm>
+#include <array>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -239,14 +240,14 @@ int Ngs2ReleaseBuffer(const Ngs2BufferAllocator& allocator, Ngs2ContextBufferInf
     return allocator.free_handler == nullptr ? SCE_NGS2_OK : allocator.free_handler(&bufferInfo);
 }
 
-static Ngs2ContextBufferInfo Allocate(const Ngs2BufferAllocator* allocator, std::size_t size) {
+static int Allocate(const Ngs2BufferAllocator* allocator, std::size_t size, Ngs2ContextBufferInfo& bufferInfo) {
     if (allocator->free_handler == nullptr) APS5_INVALID_ARG_EX;
-    Ngs2ContextBufferInfo bufferInfo{};
     bufferInfo.host_buffer_size = size;
     bufferInfo.user_data = allocator->user_data;
     const int result = allocator->alloc_handler(&bufferInfo);
+    if (result < 0) return result;
     if (result != SCE_NGS2_OK) throw std::runtime_error("NGS2: the allocator handler failed with " + std::to_string(result));
-    return bufferInfo;
+    return SCE_NGS2_OK;
 }
 
 static Ngs2SystemOption DefaultSystemOption() {
@@ -411,7 +412,9 @@ int APS5_VABI sceNgs2SystemCreateWithAllocator(const Ngs2SystemOption* option, c
     Ngs2JobPlan plan;
     const int planned = PlanJobs(checked, plan);
     if (planned < 0) return planned;
-    const auto bufferInfo = Allocate(&localAllocator, plan.size);
+    Ngs2ContextBufferInfo bufferInfo{};
+    const int allocated = Allocate(&localAllocator, plan.size, bufferInfo);
+    if (allocated < 0) return allocated;
     const Ngs2Lock lock;
     try {
         const int created = CreateSystem(checked, bufferInfo, localAllocator, handle);
@@ -514,6 +517,13 @@ int APS5_VABI sceNgs2SystemSetSampleRate(uintptr_t system_handle, uint32_t sampl
             }
         }
     }
+    if (sample_rate != system->option.sample_rate) {
+        for (auto* rack : system->racks) {
+            for (auto& voice : rack->voices) {
+                for (auto& filter : voice.customFilter) filter.pending = filter.enabled;
+            }
+        }
+    }
     system->option.sample_rate = sample_rate;
     return SCE_NGS2_OK;
 }
@@ -573,18 +583,24 @@ int APS5_VABI sceNgs2SystemRender(uintptr_t system_handle, const Ngs2RenderBuffe
         system = Ngs2FindSystem(system_handle);
     }
     if (system == nullptr) return SCE_NGS2_ERROR_INVALID_SYSTEM_HANDLE;
-    if (num_buffer_info > 31) return SCE_NGS2_ERROR_INVALID_NUM_RENDER_BUFFERS;
+    constexpr std::uint32_t MaxRenderBufferCount = 31;
+    if (num_buffer_info > MaxRenderBufferCount) return SCE_NGS2_ERROR_INVALID_NUM_RENDER_BUFFERS;
     if (buffer_info == nullptr || num_buffer_info == 0) APS5_INVALID_ARG_EX;
+    std::array<Ngs2RenderBufferInfo, MaxRenderBufferCount> localBufferInfo;
+    const auto bufferInfoSize = static_cast<std::size_t>(num_buffer_info) * sizeof(localBufferInfo[0]);
+    if (!ReadGuestBytes(localBufferInfo.data(), buffer_info, bufferInfoSize)) APS5_INVALID_ARG_EX;
+    const auto* buffers = localBufferInfo.data();
     for (std::uint32_t i = 0; i < num_buffer_info; i++) {
-        const auto waveform_type = buffer_info[i].waveform_type;
+        const auto waveform_type = buffers[i].waveform_type;
         if (waveform_type != SCE_NGS2_WAVEFORM_TYPE_PCM_I16L && waveform_type != SCE_NGS2_WAVEFORM_TYPE_PCM_I16B &&
             waveform_type != SCE_NGS2_WAVEFORM_TYPE_PCM_F32L && waveform_type != SCE_NGS2_WAVEFORM_TYPE_PCM_F32B) {
             return SCE_NGS2_ERROR_INVALID_WAVEFORM_TYPE;
         }
-        if (buffer_info[i].buffer == nullptr) return SCE_NGS2_ERROR_INVALID_RENDER_BUFFER;
+        if (buffers[i].buffer == nullptr) return SCE_NGS2_ERROR_INVALID_RENDER_BUFFER;
     }
-    if (PS4_LIBRARY && std::any_of(buffer_info, buffer_info + num_buffer_info, [](const Ngs2RenderBufferInfo& info) { return Ngs2Ps4UnsupportedBufferChannels(info.num_channels); })) {
-        Ngs2RenderRefused(*system, buffer_info, num_buffer_info);
+    if (PS4_LIBRARY &&
+        std::any_of(buffers, buffers + num_buffer_info, [](const Ngs2RenderBufferInfo& info) { return Ngs2Ps4UnsupportedBufferChannels(info.num_channels); })) {
+        Ngs2RenderRefused(*system, buffers, num_buffer_info);
         return SCE_NGS2_ERROR_PS4_INVALID_NUM_CHANNELS;
     }
     SystemLockState* state = nullptr;
@@ -593,7 +609,7 @@ int APS5_VABI sceNgs2SystemRender(uintptr_t system_handle, const Ngs2RenderBuffe
         std::lock_guard locks(SystemLockMutex());
         auto& found = SystemLocks().at(system_handle);
         if (found.depth != 0 && found.owner != self) {
-            Ngs2RenderSilence(*system, buffer_info, num_buffer_info);
+            Ngs2RenderSilence(*system, buffers, num_buffer_info);
             return SCE_NGS2_OK;
         }
         found.owner = self;
@@ -613,7 +629,7 @@ int APS5_VABI sceNgs2SystemRender(uintptr_t system_handle, const Ngs2RenderBuffe
             ReleaseSystemLock(*state);
         }
     } release{state, system};
-    Ngs2RenderSystem(*system, buffer_info, num_buffer_info);
+    Ngs2RenderSystem(*system, buffers, num_buffer_info);
     return SCE_NGS2_OK;
 }
 

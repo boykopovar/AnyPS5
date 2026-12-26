@@ -41,6 +41,7 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
 #include <cerrno>
@@ -52,6 +53,11 @@ struct ErrnoGuard {
     int savedErrno = errno;
     ~ErrnoGuard() { errno = savedErrno; }
 };
+
+bool WritableOptions(WebRtcPacketOptions* options) {
+    const GuestArena::HostWrite hostWrite(options, sizeof(*options));
+    return hostWrite.Open() && GuestWritable_nid_no_patch(options, sizeof(*options));
+}
 
 void ApplyDefaults(WebRtcPacketOptions& host) {
     host.packetId = -1;
@@ -72,7 +78,7 @@ void APS5_VABI _ZN6webrtc13PacketOptionsC1Ev_nid_postfix(WebRtcPacketOptions* op
         throw std::invalid_argument("PacketOptions constructor requires options");
     WebRtcPacketOptions host{};
     ErrnoGuard guard;
-    if (!GuestWritable_nid_no_patch(options, sizeof(*options)) ||
+    if (!WritableOptions(options) ||
         !GuestPtr<const WebRtcPacketOptions>(options).CopyIn(host))
         throw std::invalid_argument("PacketOptions constructor requires options");
     ApplyDefaults(host);
@@ -88,7 +94,7 @@ void APS5_VABI _ZN6webrtc13PacketOptionsC1ERKS0__nid_postfix(WebRtcPacketOptions
     WebRtcPacketOptions copy{};
     WebRtcPacketOptions host{};
     ErrnoGuard guard;
-    if (!GuestWritable_nid_no_patch(options, sizeof(*options)))
+    if (!WritableOptions(options))
         throw std::invalid_argument("PacketOptions copy constructor requires options");
     if (!GuestPtr<const WebRtcPacketOptions>(other).CopyIn(copy))
         throw std::invalid_argument("PacketOptions copy constructor requires a source");

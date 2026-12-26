@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libkernel/Equeue/include/EdgeWatch.hpp"
 #include "prx/libc/include/General.hpp"
@@ -8,6 +9,8 @@
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/File/include/HostStreams.hpp"
 #include "prx/libkernel/File/include/RandomDevice.hpp"
+#include "prx/libkernel/File/include/SharedMemory.hpp"
+#include "prx/libkernel/Semaphore/include/Ksem.hpp"
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
@@ -41,6 +44,7 @@ constexpr int GUEST_EPERM = 1;
 constexpr int GUEST_ENOENT = 2;
 constexpr int GUEST_EBADF = 9;
 constexpr int GUEST_EFAULT = 14;
+constexpr int GUEST_EEXIST = 17;
 constexpr int GUEST_ENODEV = 19;
 constexpr int GUEST_EINVAL = 22;
 constexpr int GUEST_ENFILE = 23;
@@ -65,15 +69,25 @@ constexpr std::uint32_t NOTE_FFOR = 0x80000000;
 constexpr std::uint32_t NOTE_FFCOPY = 0xc0000000;
 constexpr std::uint32_t NOTE_TRIGGER = 0x01000000;
 constexpr std::uint32_t NOTE_LOWAT = 0x0001;
+constexpr std::uint32_t NOTE_FILE_POLL = 0x0002;
 constexpr std::uint32_t NOTE_SECONDS = 0x0001;
 constexpr std::uint32_t NOTE_MSECONDS = 0x0002;
 constexpr std::uint32_t NOTE_USECONDS = 0x0004;
 constexpr std::uint32_t NOTE_NSECONDS = 0x0008;
 constexpr std::uint32_t NOTE_TIMER_PRECMASK = NOTE_SECONDS | NOTE_MSECONDS | NOTE_USECONDS | NOTE_NSECONDS;
 constexpr std::uint16_t KNOTE_CLEARED_FLAGS = EV_ADD | EV_DELETE | EV_ENABLE | EV_DISABLE | EV_FORCEONESHOT;
+constexpr std::uint64_t ZERO_TIMER_CHANGE_INTERVAL_NS = 100'000;
 
-std::mutex g_kqueueMutex;
-std::unordered_map<int, KernelEqueueRef> g_kqueues;
+struct KqueueRegistry {
+    std::mutex mutex;
+    std::unordered_map<int, KernelEqueueRef> queues;
+};
+
+KqueueRegistry& Kqueues() {
+    static auto* registry = new KqueueRegistry();
+    return *registry;
+}
+
 std::mutex g_kqueueWatchMutex;
 
 int PosixFailure(int error) {
@@ -86,9 +100,9 @@ int GuestErrno(int sceError) {
 }
 
 KernelEqueueRef FindKqueue(int descriptor) {
-    std::lock_guard lock(g_kqueueMutex);
-    const auto found = g_kqueues.find(descriptor);
-    return found != g_kqueues.end() ? found->second : KernelEqueueRef{};
+    std::lock_guard lock(Kqueues().mutex);
+    const auto found = Kqueues().queues.find(descriptor);
+    return found != Kqueues().queues.end() ? found->second : KernelEqueueRef{};
 }
 
 int ReserveDescriptor() {
@@ -96,14 +110,6 @@ int ReserveDescriptor() {
     return ::_open("NUL", _O_RDONLY | _O_BINARY);
 #else
     return ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-#endif
-}
-
-void ReleaseDescriptor(int descriptor) {
-#ifdef _WIN32
-    ::_close(descriptor);
-#else
-    ::close(descriptor);
 #endif
 }
 
@@ -172,9 +178,6 @@ std::int64_t DescriptorLowWater(const KernelEvent& change) {
     if ((change.fflags & NOTE_LOWAT) == 0 || !GuestSockets::IsOpen(static_cast<int>(change.ident))) {
         return 0;
     }
-    if (change.data < 1 && change.filter == EVFILT_WRITE) {
-        NotImplemented_nid_no_patch("kevent: EVFILT_WRITE with NOTE_LOWAT below 1 on a socket");
-    }
     if (change.data > 1 && GuestSockets::Type(static_cast<int>(change.ident)) != 1) {
         NotImplemented_nid_no_patch("kevent: NOTE_LOWAT above 1 on a socket that is not a stream");
     }
@@ -192,7 +195,12 @@ void RejectEdgeWriteMark(const KernelEvent& change, std::int64_t lowWater) {
 }
 
 bool LowWaterAlwaysMet(const KernelEvent& change) {
-    return change.filter == EVFILT_READ && (change.fflags & NOTE_LOWAT) != 0 && change.data < 1 && GuestSockets::IsOpen(static_cast<int>(change.ident));
+    return (change.fflags & NOTE_LOWAT) != 0 && change.data < 1 && GuestSockets::IsOpen(static_cast<int>(change.ident));
+}
+
+int AddKnote(const KernelEqueueRef& queue, KernelEqueueEvent& event, const KernelEvent& change) {
+    event.enabled = (change.flags & EV_DISABLE) == 0;
+    return GuestErrno(queue->AddEvent(event, true));
 }
 
 int AddStandardInputKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
@@ -203,12 +211,16 @@ int AddStandardInputKnote(const KernelEqueueRef& queue, KernelEvent& change, std
     event.event.data = 0;
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 bool PollEdge(KernelEqueueEvent* e) {
     auto& watch = *static_cast<EdgeWatch::Watch*>(e->filter.data);
-    if (watch.TakeEdge()) {
+    const auto edge = watch.TakeEdge();
+    if (!edge) {
+        return false;
+    }
+    if (*edge) {
         watch.armed = true;
     }
     if (!watch.armed) {
@@ -217,7 +229,7 @@ bool PollEdge(KernelEqueueEvent* e) {
     std::int64_t data = 0;
     bool eof = false;
     if (!GuestSockets::Ready(static_cast<int>(e->event.ident), e->event.filter == EVFILT_WRITE, &data, &eof)) {
-        if (!e->lowWaterAlwaysMet || GuestSockets::Listening(static_cast<int>(e->event.ident))) {
+        if (!e->lowWaterAlwaysMet || GuestSockets::Listening(static_cast<int>(e->event.ident)) || (e->event.filter == EVFILT_WRITE && !GuestSockets::Sendable(static_cast<int>(e->event.ident)))) {
             watch.armed = false;
             return false;
         }
@@ -238,14 +250,18 @@ void ResetEdge(KernelEqueueEvent* e) {
     e->triggered = false;
 }
 
-void WatchEdges(KernelEqueueEvent& event, bool socket) {
+bool WatchEdges(KernelEqueueEvent& event, bool socket) {
     const int descriptor = static_cast<int>(event.event.ident);
     auto watch = EdgeWatch::Watch::Open(socket ? GuestSockets::NativeDescriptor(descriptor) : descriptor, descriptor, event.event.filter == EVFILT_WRITE);
+    if (!watch) {
+        return false;
+    }
     event.filter.data = watch.get();
     event.filter.waitDescriptor = watch->Descriptor();
     event.filter.owner = std::move(watch);
     event.filter.pollFunc = PollEdge;
     event.filter.resetFunc = ResetEdge;
+    return true;
 }
 
 bool PollKqueue(KernelEqueueEvent* e) {
@@ -323,18 +339,38 @@ int AddKqueueKnote(const KernelEqueueRef& queue, const KernelEqueueRef& watched,
     }
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
+}
+
+bool PollsFile(const KernelEvent& change) {
+    return change.filter == EVFILT_READ && (change.fflags & NOTE_FILE_POLL) != 0;
+}
+
+int AddFileKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
+    if ((flags & EV_CLEAR) != 0) {
+        NotImplemented_nid_no_patch(change.filter == EVFILT_READ ? "kevent: EV_CLEAR EVFILT_READ on a regular file" : "kevent: EV_CLEAR EVFILT_WRITE on a regular file");
+    }
+    auto event = EqueueFileEvent(static_cast<int>(change.ident), change.filter, flags, change.udata);
+    event.lowWaterAlwaysMet = PollsFile(change);
+    change.fflags = 0;
+    change.data = 0;
+    return AddKnote(queue, event, change);
 }
 
 int AddDescriptorKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
     const int descriptor = static_cast<int>(change.ident);
+    if (IsKsemDescriptor(descriptor) || File::IsSharedMemoryDescriptor_nid_no_patch(descriptor)) {
+        change.fflags = 0;
+        change.data = 0;
+        return GUEST_EINVAL;
+    }
     if (const auto watched = FindKqueue(descriptor)) {
         if (change.filter != EVFILT_READ) {
             return GUEST_EINVAL;
         }
         return AddKqueueKnote(queue, watched, change, flags);
     }
-    if (File::IsRandomDevice(descriptor)) {
+    if (File::IsRandomDevice(descriptor) || File::IsNullDevice(descriptor)) {
         change.fflags = 0;
         change.data = 0;
         return GUEST_ENODEV;
@@ -348,7 +384,10 @@ int AddDescriptorKnote(const KernelEqueueRef& queue, KernelEvent& change, std::u
     bool writable = false;
     const bool pipe = !socket && (change.filter == EVFILT_READ ? GuestSockets::PipeReadState(descriptor, &data, &eof) : GuestSockets::PipeWriteState(descriptor, &data, &eof, &writable));
     if (!socket && !pipe) {
-        NotImplemented_nid_no_patch(change.filter == EVFILT_READ ? "kevent: EVFILT_READ on a descriptor that is neither a socket nor the read end of a pipe" : "kevent: EVFILT_WRITE on a descriptor that is neither a socket nor the write end of a pipe");
+        if (EqueueRegularFile(descriptor) && !IsJitSharedMemory(descriptor)) {
+            return AddFileKnote(queue, change, flags);
+        }
+        NotImplemented_nid_no_patch(change.filter == EVFILT_READ ? "kevent: EVFILT_READ on a descriptor that is neither a socket, the read end of a pipe nor a regular file" : "kevent: EVFILT_WRITE on a descriptor that is neither a socket, the write end of a pipe nor a regular file");
     }
     if (pipe && change.filter == EVFILT_WRITE && eof) {
         return GUEST_EPIPE;
@@ -360,12 +399,12 @@ int AddDescriptorKnote(const KernelEqueueRef& queue, KernelEvent& change, std::u
     auto event = EqueueDescriptorEvent(descriptor, change.filter, flags, change.udata);
     event.lowWater = lowWater;
     event.lowWaterAlwaysMet = LowWaterAlwaysMet(change);
-    if ((flags & EV_CLEAR) != 0) {
-        WatchEdges(event, socket);
+    if ((flags & EV_CLEAR) != 0 && !WatchEdges(event, socket)) {
+        return GUEST_EBADF;
     }
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 int AddTimerKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
@@ -385,7 +424,8 @@ int AddTimerKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16
     }
     const std::uint64_t now = KernelEqueuePrivate::MonotonicNs();
     KernelEqueueEvent event{};
-    event.deadlineNs = *periodNs <= std::numeric_limits<std::uint64_t>::max() - now ? now + *periodNs : std::numeric_limits<std::uint64_t>::max();
+    const bool periodOverflows = *periodNs == std::numeric_limits<std::uint64_t>::max();
+    event.deadlineNs = periodOverflows && (flags & EV_ONESHOT) != 0 ? now : *periodNs <= std::numeric_limits<std::uint64_t>::max() - now ? now + *periodNs : std::numeric_limits<std::uint64_t>::max();
     event.intervalNs = (flags & EV_ONESHOT) != 0 ? 0 : *periodNs;
     event.event = change;
     event.event.flags = static_cast<std::uint16_t>(flags | EV_CLEAR);
@@ -393,7 +433,7 @@ int AddTimerKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16
     event.event.data = 0;
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 int AddFsKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
@@ -404,7 +444,7 @@ int AddFsKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t 
     event.event.data = 0;
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 bool DefinedProcessChange(const KernelEqueueRef& queue, const KernelEvent& change) {
@@ -425,7 +465,7 @@ int AddProcessKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint
     event.event.data = 0;
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 int AddSignalKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
@@ -436,7 +476,7 @@ int AddSignalKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint1
     event.event.data = 0;
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 int AddUserKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
@@ -450,7 +490,7 @@ int AddUserKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_
     };
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 void TouchUserKnote(KernelEqueueEvent& event, KernelEvent& change) {
@@ -468,25 +508,29 @@ void TouchUserKnote(KernelEqueueEvent& event, KernelEvent& change) {
     }
     event.event.data = change.data;
     if ((change.flags & EV_CLEAR) != 0) {
-        event.triggered = false;
+        event.triggered = event.forcedOneshot;
     }
 }
 
-int ModifyKnote(const KernelEqueueRef& queue, KernelEvent& change);
+int ModifyKnote(const KernelEqueueRef& queue, KernelEvent& change, bool setDefaultTimerPeriod = false);
 
 int ModifyTimerKnote(const KernelEqueueRef& queue, KernelEvent& change) {
     if ((change.flags & ~(EV_ADD | EV_ONESHOT | EV_ENABLE | EV_DISABLE)) != 0) {
         NotImplemented_nid_no_patch("kevent: changing an EVFILT_TIMER with flags other than EV_ADD, EV_ONESHOT, EV_ENABLE and EV_DISABLE");
     }
-    const auto periodNs = TimerPeriodNanos(change.data, change.fflags);
-    if (change.data <= 0 || (change.fflags & ~NOTE_TIMER_PRECMASK) != 0 || !periodNs) {
-        NotImplemented_nid_no_patch("kevent: re-adding an EVFILT_TIMER with a period of 0 or less or an unknown unit");
+    auto periodNs = TimerPeriodNanos(change.data, change.fflags);
+    if (change.data < 0 || (change.fflags & ~NOTE_TIMER_PRECMASK) != 0 || !periodNs) {
+        NotImplemented_nid_no_patch("kevent: re-adding an EVFILT_TIMER with a negative period or an unknown unit");
+    }
+    if (*periodNs == 0) {
+        periodNs = ZERO_TIMER_CHANGE_INTERVAL_NS;
     }
     bool oneShot = false;
     bool overflow = false;
-    const int error = GuestErrno(queue->EditEvent(change.ident, change.filter, [&change, &oneShot, &overflow, periodNs](KernelEqueueEvent& event) {
+    const bool oneShotChange = (change.flags & EV_ONESHOT) != 0;
+    const int error = GuestErrno(queue->EditEvent(change.ident, change.filter, [&change, &oneShot, &overflow, oneShotChange, periodNs](KernelEqueueEvent& event) {
         if (event.intervalNs == 0) {
-            oneShot = true;
+            oneShot = !oneShotChange;
             return;
         }
         if (!event.enabled) {
@@ -530,7 +574,7 @@ void RetriggerAioKnote(KernelEqueueEvent& event) {
     event.triggered = true;
 }
 
-int ModifyKnote(const KernelEqueueRef& queue, KernelEvent& change) {
+int ModifyKnote(const KernelEqueueRef& queue, KernelEvent& change, bool setDefaultTimerPeriod) {
     if (change.filter == EVFILT_TIMER && ((change.flags & EV_ADD) != 0 || change.data != 0 || change.fflags != 0)) {
         NotImplemented_nid_no_patch("kevent: changing an existing EVFILT_TIMER");
     }
@@ -540,14 +584,17 @@ int ModifyKnote(const KernelEqueueRef& queue, KernelEvent& change) {
     if (change.filter == EVFILT_VNODE) {
         RequireVnodeNotes(change.fflags);
     }
-    return GuestErrno(queue->EditEvent(change.ident, change.filter, [&change, descriptor, lowWater, alwaysMet](KernelEqueueEvent& event) {
+    return GuestErrno(queue->EditEvent(change.ident, change.filter, [&change, descriptor, lowWater, alwaysMet, setDefaultTimerPeriod](KernelEqueueEvent& event) {
         if (event.filter.pollFunc == PollEdge) {
             RejectEdgeWriteMark(change, lowWater);
         }
         event.event.udata = change.udata;
+        if (setDefaultTimerPeriod && event.intervalNs != 0) {
+            event.intervalNs = ZERO_TIMER_CHANGE_INTERVAL_NS;
+        }
         if (descriptor) {
             event.lowWater = lowWater;
-            event.lowWaterAlwaysMet = alwaysMet;
+            event.lowWaterAlwaysMet = event.filter.repoll ? PollsFile(change) : alwaysMet;
         }
         if ((change.flags & EV_ENABLE) != 0) {
             event.enabled = true;
@@ -558,6 +605,7 @@ int ModifyKnote(const KernelEqueueRef& queue, KernelEvent& change) {
         if ((change.flags & EV_FORCEONESHOT) != 0) {
             event.event.flags = static_cast<std::uint16_t>(event.event.flags | EV_ONESHOT);
             event.triggered = true;
+            event.forcedOneshot = true;
         }
         if (event.enabled && event.filter.pollFunc == PollEdge) {
             static_cast<EdgeWatch::Watch*>(event.filter.data)->armed = true;
@@ -574,6 +622,14 @@ int ModifyKnote(const KernelEqueueRef& queue, KernelEvent& change) {
         }
     }));
 }
+
+#ifdef _WIN32
+void DropReplacedWatch(const KernelEqueueRef& queue, const KernelEvent& change) {
+    queue->DeleteEvent(change.ident, change.filter, [](const KernelEqueueEvent& event) {
+        return event.filter.pollFunc == PollEdge && static_cast<const EdgeWatch::Watch*>(event.filter.data)->Replaced();
+    });
+}
+#endif
 
 int Register(const KernelEqueueRef& queue, int kqueueDescriptor, KernelEvent& change) {
     if ((change.flags & (EV_ENABLE | EV_DISABLE)) == (EV_ENABLE | EV_DISABLE)) {
@@ -598,6 +654,11 @@ int Register(const KernelEqueueRef& queue, int kqueueDescriptor, KernelEvent& ch
         if ((change.flags & EV_ADD) == 0) {
             return GUEST_ENOENT;
         }
+        if (File::IsRandomDevice(static_cast<int>(change.ident)) || File::IsNullDevice(static_cast<int>(change.ident))) {
+            change.fflags = 0;
+            change.data = 0;
+            return GUEST_ENODEV;
+        }
         if (!MeasuredProcdescDescriptor(static_cast<int>(change.ident))) {
             NotImplemented_nid_no_patch("kevent: EVFILT_PROCDESC on a kind of descriptor that was not measured");
         }
@@ -617,7 +678,13 @@ int Register(const KernelEqueueRef& queue, int kqueueDescriptor, KernelEvent& ch
             return error;
         }
     }
-    if (!queue->HasEvent(change.ident, change.filter)) {
+#ifdef _WIN32
+    if ((change.flags & EV_ADD) != 0 && (change.filter == EVFILT_READ || change.filter == EVFILT_WRITE)) {
+        DropReplacedWatch(queue, change);
+    }
+#endif
+    const KernelEvent requested = change;
+    while (!queue->HasEvent(change.ident, change.filter)) {
         if ((change.flags & EV_ADD) == 0) {
             return GUEST_ENOENT;
         }
@@ -637,14 +704,14 @@ int Register(const KernelEqueueRef& queue, int kqueueDescriptor, KernelEvent& ch
             const std::uint32_t notes = change.fflags;
             change.fflags = 0;
             change.data = 0;
-            error = AddVnodeEvent(queue, static_cast<int>(change.ident), notes, flags, change.udata);
+            error = AddVnodeEvent(queue, static_cast<int>(change.ident), notes, flags, change.udata, (change.flags & EV_DISABLE) == 0);
         } else {
             error = AddDescriptorKnote(queue, change, flags);
         }
-        if (error == 0 && (change.flags & EV_DISABLE) != 0) {
-            queue->EditEvent(change.ident, change.filter, [](KernelEqueueEvent& event) { event.enabled = false; });
+        if (error != GUEST_EEXIST) {
+            return error;
         }
-        return error;
+        change = requested;
     }
     if ((change.flags & EV_DELETE) != 0) {
         return GuestErrno(queue->DeleteEvent(change.ident, change.filter));
@@ -652,7 +719,8 @@ int Register(const KernelEqueueRef& queue, int kqueueDescriptor, KernelEvent& ch
     if (change.filter == EVFILT_TIMER && ((change.flags & EV_ADD) != 0 || change.data != 0 || change.fflags != 0)) {
         return ModifyTimerKnote(queue, change);
     }
-    return ModifyKnote(queue, change);
+    const bool setDefaultTimerPeriod = change.filter == EVFILT_TIMER && (change.flags & (EV_ENABLE | EV_DISABLE)) != 0;
+    return ModifyKnote(queue, change, setDefaultTimerPeriod);
 }
 
 std::optional<std::uint64_t> ScanDeadline(const KernelTimespec& timeout) {
@@ -674,8 +742,8 @@ int ReserveKqueueDescriptor() {
 }
 
 void RegisterKqueueDescriptor(int descriptor, KernelEqueueRef queue) {
-    std::lock_guard lock(g_kqueueMutex);
-    g_kqueues[descriptor] = std::move(queue);
+    std::lock_guard lock(Kqueues().mutex);
+    Kqueues().queues[descriptor] = std::move(queue);
 }
 
 KernelEqueueRef FindKqueueDescriptor(int descriptor) {
@@ -692,13 +760,13 @@ void KqueueDescriptorClosed(int descriptor) {
     KernelEqueueRef closed;
     std::vector<KernelEqueueRef> queues;
     {
-        std::lock_guard lock(g_kqueueMutex);
-        const auto found = g_kqueues.find(descriptor);
-        if (found != g_kqueues.end()) {
+        std::lock_guard lock(Kqueues().mutex);
+        const auto found = Kqueues().queues.find(descriptor);
+        if (found != Kqueues().queues.end()) {
             closed = std::move(found->second);
-            g_kqueues.erase(found);
+            Kqueues().queues.erase(found);
         }
-        for (const auto& [kqueueDescriptor, queue] : g_kqueues) {
+        for (const auto& [kqueueDescriptor, queue] : Kqueues().queues) {
             queues.push_back(queue);
         }
     }
@@ -713,8 +781,8 @@ void KqueueDescriptorClosed(int descriptor) {
 void KqueueSignalSent(int guest) {
     std::vector<KernelEqueueRef> queues;
     {
-        std::lock_guard lock(g_kqueueMutex);
-        for (const auto& [kqueueDescriptor, queue] : g_kqueues) {
+        std::lock_guard lock(Kqueues().mutex);
+        for (const auto& [kqueueDescriptor, queue] : Kqueues().queues) {
             queues.push_back(queue);
         }
     }
@@ -728,8 +796,8 @@ void KqueueSignalSent(int guest) {
 
 static std::vector<KernelEqueueRef> AllKqueues() {
     std::vector<KernelEqueueRef> queues;
-    std::lock_guard lock(g_kqueueMutex);
-    for (const auto& [kqueueDescriptor, queue] : g_kqueues) {
+    std::lock_guard lock(Kqueues().mutex);
+    for (const auto& [kqueueDescriptor, queue] : Kqueues().queues) {
         queues.push_back(queue);
     }
     return queues;
@@ -784,8 +852,8 @@ void KqueueAioFree_nid_no_patch(std::uintptr_t ident, std::uint64_t token) {
 void KqueueDescriptorReadShut(int descriptor) {
     std::vector<KernelEqueueRef> queues;
     {
-        std::lock_guard lock(g_kqueueMutex);
-        for (const auto& [kqueueDescriptor, queue] : g_kqueues) {
+        std::lock_guard lock(Kqueues().mutex);
+        for (const auto& [kqueueDescriptor, queue] : Kqueues().queues) {
             queues.push_back(queue);
         }
     }
@@ -805,8 +873,8 @@ int APS5_VABI kqueue_nid_postfix() {
     }
     auto queue = std::make_shared<KernelEqueuePrivate>(static_cast<KernelEqueue>(descriptor), true);
     queue->SetName("kqueue");
-    std::lock_guard lock(g_kqueueMutex);
-    g_kqueues[descriptor] = std::move(queue);
+    std::lock_guard lock(Kqueues().mutex);
+    Kqueues().queues[descriptor] = std::move(queue);
     return descriptor;
 }
 
@@ -829,32 +897,34 @@ int APS5_VABI kevent_nid_postfix(int descriptor, const KernelEvent* changelist, 
         return PosixFailure(GUEST_EFAULT);
     }
     int errors = 0;
-    for (int i = 0; i < nchanges; ++i) {
-        KernelEvent change{};
-        if (!GuestCopyIn_nid_no_patch(&change, changelist + i, sizeof(change))) {
+    KernelEvent changes[KQ_NEVENTS];
+    for (int copied = 0; copied < nchanges;) {
+        const int batch = std::min(nchanges - copied, KQ_NEVENTS);
+        if (!GuestCopyIn_nid_no_patch(changes, changelist + copied, static_cast<std::size_t>(batch) * sizeof(KernelEvent))) {
             return PosixFailure(GUEST_EFAULT);
         }
-        if (change.filter == 0) {
-            continue;
-        }
-        change.flags = static_cast<std::uint16_t>(change.flags & ~EV_SYSFLAGS);
-        const int error = Register(queue, descriptor, change);
-        if (error == 0 && (change.flags & EV_RECEIPT) == 0) {
-            continue;
-        }
-        if (nevents == 0) {
-            return error == 0 ? 0 : PosixFailure(error);
-        }
-        change.flags = EV_ERROR;
-        change.data = error;
-        if (eventlist != nullptr) {
-            if (!GuestCopyOut_nid_no_patch(eventlist, &change, sizeof(change))) {
-                return PosixFailure(GUEST_EFAULT);
+        copied += batch;
+        for (int i = 0; i < batch; ++i) {
+            KernelEvent& change = changes[i];
+            if (change.filter == 0) {
+                continue;
             }
-            ++eventlist;
+            change.flags = static_cast<std::uint16_t>(change.flags & ~EV_SYSFLAGS);
+            const int error = Register(queue, descriptor, change);
+            if (error == 0 && (change.flags & EV_RECEIPT) == 0) {
+                continue;
+            }
+            if (nevents == 0) {
+                return error == 0 ? 0 : PosixFailure(error);
+            }
+            change.flags = EV_ERROR;
+            change.data = error;
+            if (GuestCopyOut_nid_no_patch(eventlist, &change, sizeof(change))) {
+                ++eventlist;
+            }
+            --nevents;
+            ++errors;
         }
-        --nevents;
-        ++errors;
     }
     if (errors != 0) {
         return errors;

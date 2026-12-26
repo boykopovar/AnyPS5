@@ -1,5 +1,6 @@
 #include "prx/libcairo/include/Context.hpp"
 #include "prx/libcairo/include/Surface.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <array>
 #ifdef NDEBUG
@@ -9,8 +10,10 @@
 #include <climits>
 #include <cstdint>
 #include <cstdio>
+#include <cerrno>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <type_traits>
 
 static_assert(std::is_same_v<decltype(cairo_image_surface_create(0, 1, 1)), CairoSurface*>);
@@ -325,11 +328,34 @@ void CheckNegativeStridePaintOrientation() {
 
 }
 
+template <typename Fn>
+void Faults(Fn fn) {
+    const auto before = NotImplementedCalls_nid_no_patch();
+    errno = 71;
+    bool faulted = false;
+    try {
+        fn();
+    } catch (const std::runtime_error&) {
+        faulted = errno == 71;
+    }
+    assert(faulted && NotImplementedCalls_nid_no_patch() == before);
+}
+
+void CheckNullFaults() {
+    Faults([] { cairo_surface_create_similar(nullptr, 0x1000, 4, 4); });
+    Faults([] { cairo_surface_create_for_rectangle(nullptr, 0, 0, 4, 4); });
+    Faults([] { cairo_surface_create_for_rectangle(nullptr, 0, 0, std::numeric_limits<double>::quiet_NaN(), 4); });
+    CairoSurface* negative = cairo_surface_create_for_rectangle(nullptr, 0, 0, -1, 4);
+    assert(negative && cairo_surface_status(negative) == 32);
+    cairo_surface_destroy(negative);
+}
+
 int main() {
     CheckStrideAndErrors();
     CheckBorrowedDataAndLifetime();
     CheckSimilarAndSubsurfaces();
     CheckDeviceScale();
     CheckNegativeStridePaintOrientation();
+    CheckNullFaults();
     std::puts("guest cairo image/surface tests passed");
 }

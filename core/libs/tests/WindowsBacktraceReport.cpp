@@ -23,6 +23,23 @@ LONG WINAPI EndAfterReport(EXCEPTION_POINTERS* info) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+int repeatedFatalCount = 0;
+
+LONG WINAPI ContinueRepeatedFatal(EXCEPTION_POINTERS* info) {
+    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) return EXCEPTION_CONTINUE_SEARCH;
+    ++repeatedFatalCount;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+int TestRepeatedFatal() {
+    if (AddVectoredExceptionHandler(0, ContinueRepeatedFatal) == nullptr) return 1;
+    RaiseException(EXCEPTION_ILLEGAL_INSTRUCTION, 0, 0, nullptr);
+    RaiseException(EXCEPTION_ILLEGAL_INSTRUCTION, 0, 0, nullptr);
+    if (repeatedFatalCount != 2) return 1;
+    std::fputs("repeated fatal exceptions reached the next handler\n", stderr);
+    return 0;
+}
+
 [[gnu::noinline]] void FaultHoldingObject() {
     AddVectoredExceptionHandler(0, EndAfterReport);
     auto* object = static_cast<std::uint64_t*>(VirtualAlloc(nullptr, 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
@@ -74,6 +91,7 @@ LONG WINAPI ShrinkSourceInterval(EXCEPTION_POINTERS* info) {
 
 int main(int argc, char** argv) {
     if (__error_nid_postfix() == nullptr) return 1;
+    if (argc == 2 && std::strcmp(argv[1], "repeat-fatal") == 0) return TestRepeatedFatal();
     if (argc == 2 && std::strcmp(argv[1], "fault") == 0) FaultHoldingObject();
     if (argc == 2 && std::strncmp(argv[1], "guarded-", 8) == 0) GuardedWildFault(argv[1]);
     if (argc == 2 && std::strcmp(argv[1], "report") == 0) {
