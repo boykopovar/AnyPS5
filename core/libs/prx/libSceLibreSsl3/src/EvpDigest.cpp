@@ -1,6 +1,7 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl3/include/PkeyContext.hpp"
 #include "prx/libSceLibreSsl3/include/PkeyMethod.hpp"
+#include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -15,6 +16,9 @@ using LibreSsl3::DigestMethod;
 constexpr std::uint64_t Cleaned = 2;
 constexpr std::uint64_t Reuse = 4;
 constexpr std::uint64_t KeepKeyContext = 0x400;
+constexpr int EvpLibrary = 6;
+constexpr int AnyFunction = 0xfff;
+constexpr int MallocFailure = 65;
 
 void* RequireData(DigestContext* context, const char* function) {
     if (!context || !context->data) NotImplemented_nid_no_patch(function);
@@ -140,21 +144,26 @@ void APS5_VABI EVP_MD_CTX_free_nid_postfix(DigestContext* context) {
 }
 
 int APS5_VABI EVP_DigestInit_nid_postfix(DigestContext* context, const DigestMethod* digest) {
-    if (!context || !digest) NotImplemented_nid_no_patch(__func__);
-    const DigestMethod method = CopyIn(digest, __func__);
-    if (method.contextSize < 0 || !method.init) NotImplemented_nid_no_patch(__func__);
+    if (!context) GuestFault_nid_no_patch(__func__);
     RequireWritable(context, sizeof(DigestContext), __func__);
+    if (!digest) {
+        CopyOut(context, DigestContext{}, __func__);
+        GuestFault_nid_no_patch(__func__);
+    }
+    const DigestMethod method = CopyIn(digest, __func__);
     DigestContext initialized{};
     initialized.digest = digest;
     if (method.contextSize) {
         initialized.update = method.update;
-        initialized.data = calloc_nid_postfix(1, static_cast<std::size_t>(method.contextSize));
+        if (method.contextSize > 0) initialized.data = calloc_nid_postfix(1, static_cast<std::size_t>(method.contextSize));
         if (!initialized.data) {
             CopyOut(context, initialized, __func__);
-            NotImplemented_nid_no_patch(__func__);
+            LibreSslPutError_nid_no_patch(EvpLibrary, AnyFunction, MallocFailure);
+            return 0;
         }
     }
     CopyOut(context, initialized, __func__);
+    if (!method.init) GuestFault_nid_no_patch(__func__);
     return method.init(context);
 }
 

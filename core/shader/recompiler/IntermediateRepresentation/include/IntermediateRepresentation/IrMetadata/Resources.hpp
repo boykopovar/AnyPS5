@@ -12,6 +12,13 @@
 
 namespace ShaderRecompiler {
 
+struct BufferReadZeroMask {
+    std::uint32_t slot = 0;
+    std::uint32_t mask = 0;
+
+    bool operator==(const BufferReadZeroMask& other) const = default;
+};
+
 struct BufferResource {
     static constexpr std::uint32_t NoImageAlias = std::numeric_limits<std::uint32_t>::max();
 
@@ -27,6 +34,10 @@ struct BufferResource {
     std::uint32_t formattedReadMask = 0;
     bool scalar = false;
     std::uint8_t typedAlignment = 1;
+    bool dynamicAccess = false;
+    std::uint32_t staticReadExtent = 0;
+    bool baseFormattedReads = false;
+    std::vector<BufferReadZeroMask> baseReadZeroMasks;
 
     bool operator==(const BufferResource& other) const = default;
 };
@@ -103,15 +114,17 @@ struct ImageResource {
     bool constantSwizzle = false;
     bool constantSwizzleCompatible = true;
     bool cubeFaceCompatible = true;
+    bool shortCubeCompatible = true;
     bool flatVolumeCompatible = true;
     bool singleMipPlaneBiasCompatible = false;
     bool volumeArraySampleCompatible = false;
     bool adjustedSample = false;
     bool flatLineCompatible = true;
     bool flatVolumeLineCompatible = true;
-    bool dimensionQueryOnly = true;
+    bool dimensionQueryOnly = false;
     bool sampledOnly = true;
     bool foldTexelOffsetsOnly = false;
+    bool cubeTexelOffsetsOnly = false;
     bool convertedSamples = false;
     bool remappedDepth1D = false;
     bool gathered = false;
@@ -122,6 +135,7 @@ struct ImageResource {
     bool volumeGather = false;
     std::uint32_t byElements = 0;
     std::uint32_t byComponents = 0;
+    std::uint32_t byTexelBytes = 0;
     IrBufferFormat packedFormat = IrBufferFormat::Invalid;
     std::uint32_t emulatedCompare = 0;
     std::uint32_t table = NoTable;
@@ -189,8 +203,16 @@ inline bool SamplesBaseLevelIfUnnormalized(const SamplerResource& sampler) {
     return (sampler.uses & (SamplerUseImplicitLod | SamplerUseGradient)) != 0u && (sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseImplicitLod | SamplerUseGradient | SamplerUseNonZeroLod | SamplerUseOffset)) == 0u && !sampler.depthCompare;
 }
 
+inline bool SamplesScaledIfUnnormalized(const SamplerResource& sampler) {
+    return sampler.table == NoTable && !sampler.depthCompare && (sampler.uses & SamplerUseNonZeroLod) != 0u && (sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseNonZeroLod | SamplerUseOffset)) == 0u;
+}
+
 inline bool MirrorsIfUnnormalized(const SamplerResource& sampler) {
     return sampler.table == NoTable && !sampler.depthCompare && sampler.uses != 0u && ((sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseOffset | SamplerUseNonZeroLod)) == 0u || SamplesBaseLevelIfUnnormalized(sampler));
+}
+
+inline bool ScalesIfUnnormalized(const SamplerResource& sampler) {
+    return sampler.table == NoTable && !sampler.depthCompare && sampler.uses != 0u && (sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseImplicitLod | SamplerUseOffset | SamplerUseNonZeroLod)) == 0u;
 }
 
 inline bool AppliesLodBiasInShader(const SamplerResource& sampler) {

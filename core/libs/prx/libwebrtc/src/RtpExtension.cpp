@@ -42,8 +42,14 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <stdexcept>
 
 namespace {
@@ -60,9 +66,50 @@ void ReleaseGuestString(WebRtcGuestString& string) {
     _ZdlPv_nid_postfix(storage);
 }
 
+void CopyUri(char* destination, const char* uri, std::size_t size, const char* function) {
+    if (size != 0 && (!uri || !GuestReadable_nid_no_patch(uri, size)))
+        GuestFault_nid_no_patch(function);
+    std::array<char, GuestStringLargeAllocation> chunk{};
+    for (std::size_t offset = 0; offset < size; offset += chunk.size()) {
+        const std::size_t count = std::min(chunk.size(), size - offset);
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), uri + offset, count))
+            GuestFault_nid_no_patch(function);
+        std::memcpy(destination + offset, chunk.data(), count);
+    }
+    destination[size] = '\0';
+}
+
 }
 
 extern "C" {
+
+void APS5_VABI _ZN6webrtc12RtpExtensionC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEi_nid_postfix(WebRtcRtpExtension* extension, const char* uri, std::size_t uriSize, std::int32_t id) {
+    if (!extension)
+        GuestFault_nid_no_patch(__func__);
+    {
+        const GuestArena::HostWrite hostWrite(extension, sizeof(*extension));
+        if (!hostWrite.Open() || !GuestWritable_nid_no_patch(extension, sizeof(*extension)))
+            GuestFault_nid_no_patch(__func__);
+    }
+    WebRtcRtpExtension host{};
+    host.uri.size = uriSize;
+    host.uri.capacity = uriSize <= GuestStringInlineCapacity ? GuestStringInlineCapacity : uriSize | GuestStringInlineCapacity;
+    char* data = host.uri.buffer;
+    if (host.uri.capacity > GuestStringInlineCapacity)
+        data = host.uri.pointer = static_cast<char*>(GuestStringStorage::Allocate(host.uri.capacity + 1));
+    try {
+        CopyUri(data, uri, uriSize, __func__);
+    } catch (...) {
+        ReleaseGuestString(host.uri);
+        throw;
+    }
+    host.id = id;
+    host.encrypt = false;
+    if (!GuestCopyOut_nid_no_patch(extension, &host, sizeof(host))) {
+        ReleaseGuestString(host.uri);
+        GuestFault_nid_no_patch(__func__);
+    }
+}
 
 void APS5_VABI _ZN6webrtc12RtpExtensionD1Ev_nid_postfix(WebRtcRtpExtension* extension) {
     if (!extension)

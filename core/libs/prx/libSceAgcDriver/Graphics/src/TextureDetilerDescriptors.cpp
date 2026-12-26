@@ -37,6 +37,7 @@ void TextureDetiler::resetRing(DescriptorRing& ring, const char* resetWhat) {
 
 VkDescriptorSet TextureDetiler::allocateFrom(DescriptorRing& ring, VkDescriptorSetLayout layout, const std::vector<VkDescriptorPoolSize>& sizes, const char* createWhat, const char* allocateWhat, const char* resetWhat) {
     constexpr std::uint32_t setsPerPool = 64;
+    constexpr std::size_t maxPools = 64;
     auto* recorder = Recorder::Active();
     const bool standalone = recorder == nullptr || standaloneBatches.load(std::memory_order_acquire) != 0;
     if (ring.pools.empty() || ring.used == setsPerPool) {
@@ -49,6 +50,23 @@ VkDescriptorSet TextureDetiler::allocateFrom(DescriptorRing& ring, VkDescriptorS
                 if (ring.serials[index] <= completed && !(ring.standaloneUsers[index] && standaloneInFlight)) {
                     next = index;
                     break;
+                }
+            }
+            if (next == ring.pools.size() && ring.pools.size() >= maxPools) {
+                const auto openSerial = recorder->OpenSerial();
+                std::size_t oldest = ring.pools.size();
+                std::uint64_t oldestSerial = std::numeric_limits<std::uint64_t>::max();
+                for (std::size_t index = 0; index < ring.pools.size(); ++index) {
+                    if (ring.standaloneUsers[index] && standaloneInFlight) continue;
+                    if (ring.serials[index] >= openSerial) continue;
+                    if (ring.serials[index] < oldestSerial) {
+                        oldestSerial = ring.serials[index];
+                        oldest = index;
+                    }
+                }
+                if (oldest < ring.pools.size()) {
+                    recorder->FinishUpTo(oldestSerial);
+                    next = oldest;
                 }
             }
         }

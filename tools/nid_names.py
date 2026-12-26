@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 import argparse
+import contextlib
+import errno
+import io
 import shutil
 import hashlib
 import json
@@ -487,7 +490,10 @@ def source_data_definitions(text):
 def collect_unknowns():
     found = {}
     for path in source_files(PRX):
-        text = path.read_text(encoding="utf-8")
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as error:
+            raise ValueError(f"{path}: {error}") from error
         for nid, name in source_aliases(text):
             if "unknown" in name.lower():
                 found.setdefault(nid, "%s:%s" % (path.relative_to(ROOT).as_posix(), name))
@@ -497,7 +503,10 @@ def collect_unknowns():
 def collect_real_names():
     names = set()
     for path in source_files(ROOT / "core" / "libs"):
-        text = _join_continuations(path.read_text(encoding="utf-8"))
+        try:
+            text = _join_continuations(path.read_text(encoding="utf-8"))
+        except UnicodeDecodeError as error:
+            raise ValueError(f"{path}: {error}") from error
         for match in _source_definitions_joined(text):
             name = match.group(1)
             names.add(name)
@@ -514,7 +523,10 @@ def collect_real_names():
 def source_locations(nids):
     matches = []
     for path in source_files(PRX):
-        text = _join_continuations(path.read_text(encoding="utf-8"))
+        try:
+            text = _join_continuations(path.read_text(encoding="utf-8"))
+        except UnicodeDecodeError as error:
+            raise ValueError(f"{path}: {error}") from error
         exports = set(_source_aliases_joined(text))
         names = [match.group(1) for match in _source_definitions_joined(text)]
         names.extend(_source_assembly_definitions_joined(text))
@@ -566,7 +578,10 @@ def nid_arguments(arguments, options):
 
 def symbol_file(path):
     if path == "-":
-        text = sys.stdin.buffer.read().decode("utf-8-sig") if hasattr(sys.stdin, "buffer") else sys.stdin.read().removeprefix("\ufeff")
+        try:
+            text = sys.stdin.buffer.read().decode("utf-8-sig") if hasattr(sys.stdin, "buffer") else sys.stdin.read().removeprefix("\ufeff")
+        except UnicodeDecodeError as error:
+            raise ValueError(f"stdin: {error}") from error
     else:
         try:
             text = Path(path).read_text(encoding="utf-8-sig")
@@ -579,6 +594,31 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    output = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(output):
+            return report(argv)
+    finally:
+        write_output(output.getvalue())
+
+
+def write_output(text):
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
+
+
+def report(argv):
     parser = argparse.ArgumentParser(
         description="Suggest real names for Unknown NID stubs")
     parser.add_argument("--db", default=os.environ.get("ANYPS5_NID_DB"),

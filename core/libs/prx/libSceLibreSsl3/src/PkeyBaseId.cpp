@@ -22,6 +22,10 @@ constexpr int NidRsaPss = 912;
 constexpr int NidX25519 = 950;
 constexpr int NidEd25519 = 952;
 
+struct PkeyHeader {
+    int type;
+};
+
 template <typename T>
 bool CopyGuestInPreservingErrno(T& destination, const T* source) {
     const int savedErrno = errno;
@@ -56,10 +60,22 @@ int BaseType(int type) {
 
 }
 
+extern "C" int APS5_VABI EVP_PKEY_type_nid_disambig1_nid_postfix(int type) {
+    return BaseType(type);
+}
+
 extern "C" int APS5_VABI EVP_PKEY_base_id_nid_postfix(const LibreSsl3EvpPkey* key) {
     if (!key) throw std::invalid_argument("EVP_PKEY_base_id requires a key");
     LibreSsl3EvpPkey guestKey{};
     if (!CopyGuestInPreservingErrno(guestKey, key))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return BaseType(guestKey.type);
+}
+
+extern "C" int APS5_VABI EVP_PKEY_id_nid_disambig1_nid_postfix(const LibreSsl3EvpPkey* key) {
+    if (!key) throw std::invalid_argument("EVP_PKEY_id requires a key");
+    PkeyHeader header{};
+    if (!CopyGuestInPreservingErrno(header, reinterpret_cast<const PkeyHeader*>(key)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return header.type;
 }

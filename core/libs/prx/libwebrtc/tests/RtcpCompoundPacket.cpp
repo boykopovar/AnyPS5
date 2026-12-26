@@ -2,12 +2,21 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include <vector>
 
 namespace {
@@ -32,6 +41,63 @@ void Require(bool condition, std::source_location location = std::source_locatio
     if (condition) return;
     std::fprintf(stderr, "libwebrtc rtcp::CompoundPacket check failed at line %u\n", location.line());
     std::abort();
+}
+
+enum class Access { ReadWrite, ReadOnly, None };
+
+struct GuardedPages {
+    std::size_t pageSize = 0;
+    std::size_t size = 0;
+    unsigned char* base = nullptr;
+
+    explicit GuardedPages(std::size_t bytes = 1) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        size = (bytes + pageSize - 1) / pageSize * pageSize;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+#else
+        pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        size = (bytes + pageSize - 1) / pageSize * pageSize;
+        void* mapped = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        base = mapped == MAP_FAILED ? nullptr : static_cast<unsigned char*>(mapped);
+#endif
+        Require(base != nullptr);
+    }
+
+    ~GuardedPages() {
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, size);
+#endif
+    }
+
+    GuardedPages(const GuardedPages&) = delete;
+    GuardedPages& operator=(const GuardedPages&) = delete;
+
+    template<typename T> T* As(std::size_t offset = 0) const { return reinterpret_cast<T*>(base + offset); }
+
+    void Protect(Access access, std::size_t offset = 0) const {
+#ifdef _WIN32
+        DWORD previous = 0;
+        const DWORD mode = access == Access::ReadWrite ? PAGE_READWRITE : access == Access::ReadOnly ? PAGE_READONLY : PAGE_NOACCESS;
+        Require(VirtualProtect(base + offset, size - offset, mode, &previous) != 0);
+#else
+        const int mode = access == Access::ReadWrite ? PROT_READ | PROT_WRITE : access == Access::ReadOnly ? PROT_READ : PROT_NONE;
+        Require(mprotect(base + offset, size - offset, mode) == 0);
+#endif
+    }
+};
+
+template<typename TAction> bool ThrowsInvalidArgument(TAction action) {
+    try {
+        action();
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
 }
 
 template<typename TAction> void RequireInvalidArgument(TAction action, std::source_location location = std::source_location::current()) {
@@ -184,6 +250,184 @@ void TestNullArgumentsThrow() {
 
 }
 
+void TestInaccessibleGuestPointersThrow() {
+    const int freesBefore = frees;
+    GuardedPages hidden;
+    hidden.Protect(Access::None);
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc4rtcp14CompoundPacketC1Ev_nid_postfix(hidden.As<WebRtcRtcpCompoundPacket>()); }));
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc4rtcp14CompoundPacketD1Ev_nid_postfix(hidden.As<WebRtcRtcpCompoundPacket>()); }));
+    GuardedPages readOnly;
+    auto* constant = readOnly.As<WebRtcRtcpCompoundPacket>();
+    _ZN6webrtc4rtcp14CompoundPacketC1Ev_nid_postfix(constant);
+    readOnly.Protect(Access::ReadOnly);
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc4rtcp14CompoundPacketC1Ev_nid_postfix(constant); }));
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc4rtcp14CompoundPacketD1Ev_nid_postfix(constant); }));
+
+    std::vector<FakePacket> packets {Fake(1), FakePacket {hidden.As<void>(), 2, 4, true}, Fake(3)};
+    WebRtcRtcpCompoundPacket compound;
+    _ZN6webrtc4rtcp14CompoundPacketC1Ev_nid_postfix(&compound);
+    Append(compound, packets, 3);
+    deleted.clear();
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc4rtcp14CompoundPacketD1Ev_nid_postfix(&compound); }));
+    Require(ThrowsInvalidArgument([&] { Slot<BlockLengthFunction>(compound, 2)(&compound); }));
+    Require(deleted.empty() && frees == freesBefore && compound.appendedBegin != nullptr);
+    packets[1] = Fake(2);
+
+    GuardedPages list(2 * hidden.pageSize);
+    auto** tail = list.As<void*>(list.pageSize - 2 * sizeof(void*));
+    tail[0] = &packets[0];
+    tail[1] = &packets[2];
+    list.Protect(Access::None, list.pageSize);
+    WebRtcRtcpCompoundPacket huge;
+    _ZN6webrtc4rtcp14CompoundPacketC1Ev_nid_postfix(&huge);
+    huge.appendedBegin = tail;
+    huge.appendedEnd = tail + (std::size_t {1} << 40);
+    huge.appendedCapacity = huge.appendedEnd;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc4rtcp14CompoundPacketD1Ev_nid_postfix(&huge); }));
+    Require(ThrowsInvalidArgument([&] { Slot<BlockLengthFunction>(huge, 2)(&huge); }));
+    Require(deleted.empty() && frees == freesBefore);
+
+    _ZN6webrtc4rtcp14CompoundPacketD1Ev_nid_postfix(&compound);
+    Require(deleted == std::vector<int> {1, 2, 3} && frees == freesBefore + 1);
+}
+
+template<typename TAction> void RequireFault(TAction action, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        Require(std::string_view(error.what()).find("faults on") != std::string_view::npos, location);
+        return;
+    }
+    Require(false, location);
+}
+
+void AppendPacket(WebRtcRtcpCompoundPacket* compound, void** holder) {
+    _ZN6webrtc4rtcp14CompoundPacket6AppendENSt8__sce_v210unique_ptrINS0_10RtcpPacketENS2_14default_deleteIS4_EEEE_nid_postfix(compound, holder);
+}
+
+void TestAppendGrowsLikeTheConsoleVector() {
+    std::vector<FakePacket> packets;
+    for (int id = 0; id < 600; ++id)
+        packets.push_back(Fake(id, static_cast<std::size_t>(id % 5)));
+    WebRtcRtcpCompoundPacket compound;
+    _ZN6webrtc4rtcp14CompoundPacketC1Ev_nid_postfix(&compound);
+    std::size_t capacity = 0;
+    std::size_t length = 0;
+    int reallocations = 0;
+    const int freesBefore = frees;
+    for (std::size_t index = 0; index < packets.size(); ++index) {
+        void** previous = compound.appendedBegin;
+        void* holder = &packets[index];
+        AppendPacket(&compound, &holder);
+        Require(holder == nullptr);
+        if (index == capacity) {
+            capacity = std::max(index + 1, capacity + capacity / 2);
+            ++reallocations;
+            Require(compound.appendedBegin != previous);
+        } else {
+            Require(compound.appendedBegin == previous);
+        }
+        length += packets[index].length;
+        Require(static_cast<std::size_t>(compound.appendedEnd - compound.appendedBegin) == index + 1);
+        Require(static_cast<std::size_t>(compound.appendedCapacity - compound.appendedBegin) == capacity);
+    }
+    Require(frees == freesBefore + reallocations - 1);
+    for (std::size_t index = 0; index < packets.size(); ++index)
+        Require(compound.appendedBegin[index] == &packets[index]);
+    Require(capacity * sizeof(void*) >= 0x1000);
+    Require(Slot<BlockLengthFunction>(compound, 2)(&compound) == length);
+    void* raw = compound.appendedBegin[-1];
+    deleted.clear();
+    _ZN6webrtc4rtcp14CompoundPacketD1Ev_nid_postfix(&compound);
+    Require(deleted.size() == packets.size() && deleted.front() == 0 && deleted.back() == 599 && lastFreed == raw);
+}
+
+void TestAppendUsesSpareCapacity() {
+    std::vector<FakePacket> packets {Fake(1, 12), Fake(2, 20)};
+    WebRtcRtcpCompoundPacket compound;
+    _ZN6webrtc4rtcp14CompoundPacketC1Ev_nid_postfix(&compound);
+    Append(compound, packets, 3);
+    void** storage = compound.appendedBegin;
+    FakePacket third = Fake(3, 8);
+    void* holder = &third;
+    const int allocationsBefore = allocations;
+    const int freesBefore = frees;
+    AppendPacket(&compound, &holder);
+    Require(holder == nullptr && allocations == allocationsBefore && frees == freesBefore);
+    Require(compound.appendedBegin == storage && compound.appendedEnd == storage + 3 && compound.appendedCapacity == storage + 3 && storage[2] == &third);
+    std::array<std::uint8_t, 4> buffer {};
+    std::size_t index = 0;
+    created.clear();
+    Require(Slot<CreateFunction>(compound, 3)(&compound, buffer.data(), &index, buffer.size(), nullptr, nullptr));
+    Require(created == std::vector<int> {1, 2, 3} && index == 3 && buffer[2] == 3);
+    FakePacket fourth = Fake(4);
+    holder = &fourth;
+    AppendPacket(&compound, &holder);
+    Require(compound.appendedCapacity - compound.appendedBegin == 4 && compound.appendedBegin[3] == &fourth && lastFreed == storage);
+    deleted.clear();
+    _ZN6webrtc4rtcp14CompoundPacketD1Ev_nid_postfix(&compound);
+    Require(deleted == std::vector<int> {1, 2, 3, 4});
+}
+
+void TestAppendChecksAndFaults() {
+    WebRtcRtcpCompoundPacket compound;
+    _ZN6webrtc4rtcp14CompoundPacketC1Ev_nid_postfix(&compound);
+    void* empty = nullptr;
+    try {
+        AppendPacket(&compound, &empty);
+        Require(false);
+    } catch (const std::runtime_error& error) {
+        Require(std::string_view(error.what()).find("Check failed: packet") != std::string_view::npos);
+    }
+    Require(compound.appendedBegin == nullptr);
+
+    FakePacket packet = Fake(9);
+    void* holder = &packet;
+    GuardedPages hidden;
+    hidden.Protect(Access::None);
+    GuardedPages readOnly;
+    *readOnly.As<void*>() = &packet;
+    _ZN6webrtc4rtcp14CompoundPacketC1Ev_nid_postfix(readOnly.As<WebRtcRtcpCompoundPacket>(64));
+    readOnly.Protect(Access::ReadOnly);
+    RequireFault([&] { AppendPacket(&compound, nullptr); });
+    RequireFault([&] { AppendPacket(&compound, hidden.As<void*>()); });
+    RequireFault([&] { AppendPacket(&compound, readOnly.As<void*>()); });
+    RequireFault([&] { AppendPacket(nullptr, &holder); });
+    RequireFault([&] { AppendPacket(hidden.As<WebRtcRtcpCompoundPacket>(), &holder); });
+    RequireFault([&] { AppendPacket(readOnly.As<WebRtcRtcpCompoundPacket>(64), &holder); });
+    Require(holder == &packet && compound.appendedBegin == nullptr);
+
+    GuardedPages list;
+    WebRtcRtcpCompoundPacket unreadable;
+    _ZN6webrtc4rtcp14CompoundPacketC1Ev_nid_postfix(&unreadable);
+    unreadable.appendedBegin = list.As<void*>();
+    unreadable.appendedEnd = unreadable.appendedBegin + 2;
+    unreadable.appendedCapacity = unreadable.appendedEnd;
+    list.Protect(Access::None);
+    const int allocationsBefore = allocations;
+    const int freesBefore = frees;
+    RequireFault([&] { AppendPacket(&unreadable, &holder); });
+    Require(holder == &packet && allocations == allocationsBefore + 1 && frees == freesBefore + 1 && unreadable.appendedBegin == list.As<void*>());
+
+    WebRtcRtcpCompoundPacket full;
+    _ZN6webrtc4rtcp14CompoundPacketC1Ev_nid_postfix(&full);
+    full.appendedBegin = list.As<void*>();
+    full.appendedEnd = full.appendedBegin;
+    full.appendedCapacity = full.appendedBegin + 2;
+    RequireFault([&] { AppendPacket(&full, &holder); });
+    list.Protect(Access::ReadOnly);
+    RequireFault([&] { AppendPacket(&full, &holder); });
+    Require(holder == &packet && full.appendedEnd == full.appendedBegin);
+
+    WebRtcRtcpCompoundPacket broken;
+    _ZN6webrtc4rtcp14CompoundPacketC1Ev_nid_postfix(&broken);
+    broken.appendedBegin = reinterpret_cast<void**>(std::uintptr_t {64});
+    broken.appendedEnd = reinterpret_cast<void**>(std::uintptr_t {32});
+    broken.appendedCapacity = broken.appendedBegin;
+    RequireInvalidArgument([&] { AppendPacket(&broken, &holder); });
+    Require(holder == &packet);
+}
+
 int main() {
     const std::array<void*, 10> api {
         reinterpret_cast<void*>(&TestAllocate), reinterpret_cast<void*>(&TestFree),
@@ -197,5 +441,9 @@ int main() {
     TestVtableForwardsToAppendedPackets();
     TestDeletingDestructorFreesTheObject();
     TestNullArgumentsThrow();
+    TestInaccessibleGuestPointersThrow();
+    TestAppendGrowsLikeTheConsoleVector();
+    TestAppendUsesSpareCapacity();
+    TestAppendChecksAndFaults();
     return 0;
 }

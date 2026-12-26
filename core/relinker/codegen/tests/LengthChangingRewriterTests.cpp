@@ -380,7 +380,8 @@ std::size_t AppendCie(
     const std::uint8_t lsdaEncoding,
     const std::uint64_t frameAddress,
     const std::optional<std::pair<std::uint8_t, std::uint64_t>>& personality = {},
-    std::size_t* personalityField = nullptr
+    std::size_t* personalityField = nullptr,
+    const std::uint64_t codeAlignmentFactor = 1
 ) {
     const auto start = frame.size();
     AppendU32(frame, 0);
@@ -398,7 +399,7 @@ std::size_t AppendCie(
             AppendByte(frame, 'P');
     }
     AppendByte(frame, 0);
-    AppendByte(frame, 1);
+    AppendUleb(frame, codeAlignmentFactor);
     AppendByte(frame, 0x78);
     AppendByte(frame, 16);
     if (encoded) {
@@ -573,6 +574,48 @@ void TestUnwindEdgeCases(const std::size_t originalSize, const Codegen::AddressM
     PatchLength(crossingFrame, crossingFde.Start);
     RequireFailure([&] { Codegen::FixupEhFrame(crossingFrame, kFrameAddress, code, map); }, "CFI location crosses", "CFI row spanning the cut was accepted");
 
+    Bytes setLocCrossingFrame;
+    const auto setLocCrossingCie = AppendCie(setLocCrossingFrame, kEncodePcRelSdata4, kEncodeOmit, kFrameAddress);
+    const auto setLocCrossingFde = AppendFde(setLocCrossingFrame, setLocCrossingCie, kEncodePcRelSdata4, kFrameAddress, 0x1008, 0x08, std::nullopt);
+    AppendByte(setLocCrossingFrame, 0x01);
+    AppendPointer(setLocCrossingFrame, kFrameAddress + setLocCrossingFrame.size(), kEncodePcRelSdata4, 0x100A);
+    AppendByte(setLocCrossingFrame, 0x46);
+    PatchLength(setLocCrossingFrame, setLocCrossingFde.Start);
+    RequireFailure([&] { Codegen::FixupEhFrame(setLocCrossingFrame, kFrameAddress, code, map); }, "CFI location crosses", "CFI row spanning the cut after a set_loc was accepted");
+
+    Bytes setLocStableFrame;
+    const auto setLocStableCie = AppendCie(setLocStableFrame, kEncodePcRelSdata4, kEncodeOmit, kFrameAddress);
+    const auto setLocStableFde = AppendFde(setLocStableFrame, setLocStableCie, kEncodePcRelSdata4, kFrameAddress, 0x1008, 0x08, std::nullopt);
+    AppendByte(setLocStableFrame, 0x01);
+    const auto setLocStableField = setLocStableFrame.size();
+    AppendPointer(setLocStableFrame, kFrameAddress + setLocStableField, kEncodePcRelSdata4, 0x100A);
+    AppendByte(setLocStableFrame, 0x0E);
+    AppendByte(setLocStableFrame, 0x10);
+    PatchLength(setLocStableFrame, setLocStableFde.Start);
+    Codegen::FixupEhFrame(setLocStableFrame, kFrameAddress, code, map);
+    Require(Read<std::uint32_t>(setLocStableFrame, setLocStableFde.RangeField) == 0x0C, "FDE with a set_loc before the cut did not grow its pc_range");
+    Require(ReadEncodedAddress(setLocStableFrame, setLocStableField, kFrameAddress, kEncodePcRelSdata4) == 0x100A, "set_loc before the cut moved");
+
+    Bytes setLocShiftedFrame;
+    const auto setLocShiftedCie = AppendCie(setLocShiftedFrame, kEncodePcRelSdata4, kEncodeOmit, kFrameAddress);
+    const auto setLocShiftedFde = AppendFde(setLocShiftedFrame, setLocShiftedCie, kEncodePcRelSdata4, kFrameAddress, 0x1010, 0x07, std::nullopt);
+    AppendByte(setLocShiftedFrame, 0x01);
+    const auto setLocShiftedField = setLocShiftedFrame.size();
+    AppendPointer(setLocShiftedFrame, kFrameAddress + setLocShiftedField, kEncodePcRelSdata4, 0x1012);
+    AppendByte(setLocShiftedFrame, 0x42);
+    PatchLength(setLocShiftedFrame, setLocShiftedFde.Start);
+    Codegen::FixupEhFrame(setLocShiftedFrame, kFrameAddress, code, map);
+    Require(ReadEncodedAddress(setLocShiftedFrame, setLocShiftedFde.BeginField, kFrameAddress, kEncodePcRelSdata4) == 0x1014, "FDE with a set_loc after the cut did not move its pc_begin");
+    Require(ReadEncodedAddress(setLocShiftedFrame, setLocShiftedField, kFrameAddress, kEncodePcRelSdata4) == 0x1016, "set_loc into shifted code did not move");
+
+    Bytes setLocOutsideFrame;
+    const auto setLocOutsideCie = AppendCie(setLocOutsideFrame, kEncodePcRelSdata4, kEncodeOmit, kFrameAddress);
+    const auto setLocOutsideFde = AppendFde(setLocOutsideFrame, setLocOutsideCie, kEncodePcRelSdata4, kFrameAddress, 0x1008, 0x08, std::nullopt);
+    AppendByte(setLocOutsideFrame, 0x01);
+    AppendPointer(setLocOutsideFrame, kFrameAddress + setLocOutsideFrame.size(), kEncodePcRelSdata4, 0x1000);
+    PatchLength(setLocOutsideFrame, setLocOutsideFde.Start);
+    RequireFailure([&] { Codegen::FixupEhFrame(setLocOutsideFrame, kFrameAddress, code, map); }, "outside its FDE", "set_loc before its FDE was accepted");
+
     Bytes indirectLsdaFrame;
     const auto indirectLsdaCie = AppendCie(indirectLsdaFrame, kEncodePcRelSdata4, kEncodePcRelIndirectSdata4, kFrameAddress);
     (void)AppendFde(indirectLsdaFrame, indirectLsdaCie, kEncodePcRelSdata4, kFrameAddress, 0x1010, 0x04, LsdaPointer{kEncodePcRelIndirectSdata4, 0x9000});
@@ -631,6 +674,108 @@ void TestUnwindEdgeCases(const std::size_t originalSize, const Codegen::AddressM
     (void)AppendFde(outsidePersonalityFrame, outsidePersonalityCie, kEncodePcRelSdata4, kFrameAddress, 0x1010, 0x04, std::nullopt);
     Codegen::FixupEhFrame(outsidePersonalityFrame, kFrameAddress, code, map);
     Require(ReadEncodedAddress(outsidePersonalityFrame, outsidePersonalityField, kFrameAddress, kEncodePcRelSdata4) == 0x9000, "Personality pointer outside the code moved");
+
+    Bytes scaledStableFrame;
+    const auto scaledStableCie = AppendCie(scaledStableFrame, kEncodePcRelSdata4, kEncodeOmit, kFrameAddress, std::nullopt, nullptr, 4);
+    const auto scaledStableFde = AppendFde(scaledStableFrame, scaledStableCie, kEncodePcRelSdata4, kFrameAddress, 0x1000, 0x08, std::nullopt);
+    AppendByte(scaledStableFrame, 0x42);
+    PatchLength(scaledStableFrame, scaledStableFde.Start);
+    Codegen::FixupEhFrame(scaledStableFrame, kFrameAddress, code, map);
+    Require(Read<std::uint32_t>(scaledStableFrame, scaledStableFde.RangeField) == 0x08, "Scaled CFI advance within FDE before the cut was rejected");
+
+    Bytes scaledCrossingFrame;
+    const auto scaledCrossingCie = AppendCie(scaledCrossingFrame, kEncodePcRelSdata4, kEncodeOmit, kFrameAddress, std::nullopt, nullptr, 4);
+    const auto scaledCrossingFde = AppendFde(scaledCrossingFrame, scaledCrossingCie, kEncodePcRelSdata4, kFrameAddress, 0x1008, 0x08, std::nullopt);
+    AppendByte(scaledCrossingFrame, 0x42);
+    PatchLength(scaledCrossingFrame, scaledCrossingFde.Start);
+    RequireFailure([&] { Codegen::FixupEhFrame(scaledCrossingFrame, kFrameAddress, code, map); }, "CFI location crosses", "Scaled DW_CFA_advance_loc spanning the cut was accepted");
+
+    Bytes scaledLoc1CrossingFrame;
+    const auto scaledLoc1CrossingCie = AppendCie(scaledLoc1CrossingFrame, kEncodePcRelSdata4, kEncodeOmit, kFrameAddress, std::nullopt, nullptr, 4);
+    const auto scaledLoc1CrossingFde = AppendFde(scaledLoc1CrossingFrame, scaledLoc1CrossingCie, kEncodePcRelSdata4, kFrameAddress, 0x1008, 0x08, std::nullopt);
+    AppendByte(scaledLoc1CrossingFrame, 0x02);
+    AppendByte(scaledLoc1CrossingFrame, 0x02);
+    PatchLength(scaledLoc1CrossingFrame, scaledLoc1CrossingFde.Start);
+    RequireFailure([&] { Codegen::FixupEhFrame(scaledLoc1CrossingFrame, kFrameAddress, code, map); }, "CFI location crosses", "Scaled DW_CFA_advance_loc1 spanning the cut was accepted");
+
+    Bytes scaledLoc2CrossingFrame;
+    const auto scaledLoc2CrossingCie = AppendCie(scaledLoc2CrossingFrame, kEncodePcRelSdata4, kEncodeOmit, kFrameAddress, std::nullopt, nullptr, 4);
+    const auto scaledLoc2CrossingFde = AppendFde(scaledLoc2CrossingFrame, scaledLoc2CrossingCie, kEncodePcRelSdata4, kFrameAddress, 0x1008, 0x08, std::nullopt);
+    AppendByte(scaledLoc2CrossingFrame, 0x03);
+    AppendByte(scaledLoc2CrossingFrame, 0x02);
+    AppendByte(scaledLoc2CrossingFrame, 0x00);
+    PatchLength(scaledLoc2CrossingFrame, scaledLoc2CrossingFde.Start);
+    RequireFailure([&] { Codegen::FixupEhFrame(scaledLoc2CrossingFrame, kFrameAddress, code, map); }, "CFI location crosses", "Scaled DW_CFA_advance_loc2 spanning the cut was accepted");
+
+    Bytes scaledLoc4CrossingFrame;
+    const auto scaledLoc4CrossingCie = AppendCie(scaledLoc4CrossingFrame, kEncodePcRelSdata4, kEncodeOmit, kFrameAddress, std::nullopt, nullptr, 4);
+    const auto scaledLoc4CrossingFde = AppendFde(scaledLoc4CrossingFrame, scaledLoc4CrossingCie, kEncodePcRelSdata4, kFrameAddress, 0x1008, 0x08, std::nullopt);
+    AppendByte(scaledLoc4CrossingFrame, 0x04);
+    AppendU32(scaledLoc4CrossingFrame, 2);
+    PatchLength(scaledLoc4CrossingFrame, scaledLoc4CrossingFde.Start);
+    RequireFailure([&] { Codegen::FixupEhFrame(scaledLoc4CrossingFrame, kFrameAddress, code, map); }, "CFI location crosses", "Scaled DW_CFA_advance_loc4 spanning the cut was accepted");
+
+    Bytes scaledInteriorFrame;
+    const auto scaledInteriorCie = AppendCie(scaledInteriorFrame, kEncodePcRelSdata4, kEncodeOmit, kFrameAddress, std::nullopt, nullptr, 7);
+    const auto scaledInteriorFde = AppendFde(scaledInteriorFrame, scaledInteriorCie, kEncodePcRelSdata4, kFrameAddress, 0x1008, 0x08, std::nullopt);
+    AppendByte(scaledInteriorFrame, 0x41);
+    PatchLength(scaledInteriorFrame, scaledInteriorFde.Start);
+    RequireFailure([&] { Codegen::FixupEhFrame(scaledInteriorFrame, kFrameAddress, code, map); }, "inside a rewritten instruction", "Scaled CFI advance landing inside the cut was accepted");
+
+    Bytes scaledBoundaryFrame;
+    const auto scaledBoundaryCie = AppendCie(scaledBoundaryFrame, kEncodePcRelSdata4, kEncodeOmit, kFrameAddress, std::nullopt, nullptr, 2);
+    const auto scaledBoundaryFde = AppendFde(scaledBoundaryFrame, scaledBoundaryCie, kEncodePcRelSdata4, kFrameAddress, 0x1008, 0x08, std::nullopt);
+    AppendByte(scaledBoundaryFrame, 0x43);
+    PatchLength(scaledBoundaryFrame, scaledBoundaryFde.Start);
+    Codegen::FixupEhFrame(scaledBoundaryFrame, kFrameAddress, code, map);
+    Require(Read<std::uint32_t>(scaledBoundaryFrame, scaledBoundaryFde.RangeField) == 0x0C, "Scaled CFI advance stopping at the cut boundary was rejected");
+
+    Bytes advancePastFdeFrame;
+    const auto advancePastFdeCie = AppendCie(advancePastFdeFrame, kEncodePcRelSdata4, kEncodeOmit, kFrameAddress);
+    const auto advancePastFde = AppendFde(advancePastFdeFrame, advancePastFdeCie, kEncodePcRelSdata4, kFrameAddress, 0x1000, 0x08, std::nullopt);
+    AppendByte(advancePastFdeFrame, 0x49);
+    PatchLength(advancePastFdeFrame, advancePastFde.Start);
+    RequireFailure([&] { Codegen::FixupEhFrame(advancePastFdeFrame, kFrameAddress, code, map); }, "outside its FDE", "CFI advance past its FDE end was accepted");
+
+    Bytes scaledAdvancePastFdeFrame;
+    const auto scaledAdvancePastFdeCie = AppendCie(scaledAdvancePastFdeFrame, kEncodePcRelSdata4, kEncodeOmit, kFrameAddress, std::nullopt, nullptr, 4);
+    const auto scaledAdvancePastFde = AppendFde(scaledAdvancePastFdeFrame, scaledAdvancePastFdeCie, kEncodePcRelSdata4, kFrameAddress, 0x1000, 0x08, std::nullopt);
+    AppendByte(scaledAdvancePastFdeFrame, 0x43);
+    PatchLength(scaledAdvancePastFdeFrame, scaledAdvancePastFde.Start);
+    RequireFailure([&] { Codegen::FixupEhFrame(scaledAdvancePastFdeFrame, kFrameAddress, code, map); }, "outside its FDE", "Scaled CFI advance past its FDE end was accepted");
+
+    Bytes loc4PastFdeAfterCutFrame;
+    const auto loc4PastFdeAfterCutCie = AppendCie(loc4PastFdeAfterCutFrame, kEncodePcRelSdata4, kEncodeOmit, kFrameAddress);
+    const auto loc4PastFdeAfterCut = AppendFde(loc4PastFdeAfterCutFrame, loc4PastFdeAfterCutCie, kEncodePcRelSdata4, kFrameAddress, 0x1010, 0x07, std::nullopt);
+    AppendByte(loc4PastFdeAfterCutFrame, 0x04);
+    AppendU32(loc4PastFdeAfterCutFrame, 0xFFFFFFFFu);
+    PatchLength(loc4PastFdeAfterCutFrame, loc4PastFdeAfterCut.Start);
+    RequireFailure([&] { Codegen::FixupEhFrame(loc4PastFdeAfterCutFrame, kFrameAddress, code, map); }, "outside its FDE", "DW_CFA_advance_loc4 past FDE after the cut was accepted");
+
+    Bytes scaledOverflowFrame;
+    const auto scaledOverflowCie = AppendCie(scaledOverflowFrame, kEncodePcRelSdata4, kEncodeOmit, kFrameAddress, std::nullopt, nullptr, std::uint64_t{1} << 63);
+    const auto scaledOverflowFde = AppendFde(scaledOverflowFrame, scaledOverflowCie, kEncodePcRelSdata4, kFrameAddress, 0x1010, 0x07, std::nullopt);
+    AppendByte(scaledOverflowFrame, 0x42);
+    PatchLength(scaledOverflowFrame, scaledOverflowFde.Start);
+    RequireFailure([&] { Codegen::FixupEhFrame(scaledOverflowFrame, kFrameAddress, code, map); }, "outside its FDE", "Overflowing scaled CFI advance was accepted");
+
+    Bytes setLocThenScaledPastFrame;
+    const auto setLocThenScaledPastCie = AppendCie(setLocThenScaledPastFrame, kEncodePcRelSdata4, kEncodeOmit, kFrameAddress, std::nullopt, nullptr, 2);
+    const auto setLocThenScaledPastFde = AppendFde(setLocThenScaledPastFrame, setLocThenScaledPastCie, kEncodePcRelSdata4, kFrameAddress, 0x1010, 0x07, std::nullopt);
+    AppendByte(setLocThenScaledPastFrame, 0x01);
+    AppendPointer(setLocThenScaledPastFrame, kFrameAddress + setLocThenScaledPastFrame.size(), kEncodePcRelSdata4, 0x1012);
+    AppendByte(setLocThenScaledPastFrame, 0x42);
+    AppendByte(setLocThenScaledPastFrame, 0x41);
+    PatchLength(setLocThenScaledPastFrame, setLocThenScaledPastFde.Start);
+    RequireFailure([&] { Codegen::FixupEhFrame(setLocThenScaledPastFrame, kFrameAddress, code, map); }, "outside its FDE", "Scaled CFI advance past FDE after set_loc was accepted");
+
+    Bytes zeroAlignmentFrame;
+    const auto zeroAlignmentCie = AppendCie(zeroAlignmentFrame, kEncodePcRelSdata4, kEncodeOmit, kFrameAddress, std::nullopt, nullptr, 0);
+    const auto zeroAlignmentFde = AppendFde(zeroAlignmentFrame, zeroAlignmentCie, kEncodePcRelSdata4, kFrameAddress, 0x1008, 0x08, std::nullopt);
+    AppendByte(zeroAlignmentFrame, 0x42);
+    PatchLength(zeroAlignmentFrame, zeroAlignmentFde.Start);
+    Codegen::FixupEhFrame(zeroAlignmentFrame, kFrameAddress, code, map);
+    Require(Read<std::uint32_t>(zeroAlignmentFrame, zeroAlignmentFde.RangeField) == 0x0C, "Zero code alignment factor advance was rejected");
 }
 
 void TestIdentityPass(const Bytes& growCode, const Codegen::AddressMap& growMap, const Bytes& frame, const std::uint64_t frameAddress) {

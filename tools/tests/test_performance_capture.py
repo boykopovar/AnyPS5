@@ -401,6 +401,58 @@ class LossEvidence(CaptureFixture):
                 self.assertEqual(result["completeness"], expected)
                 self.assertTrue(result["warnings"])
 
+    def test_gpu_loss_without_first_loss_marker(self):
+        self.summary["trace_dropped"] = True
+        self.summary["trace_dropped_threads"] = {
+            "gpu": {"events_lost": 1, "totals_full": False},
+            "presenter": {"events_lost": 2, "totals_full": False},
+        }
+        gpu_track = {"name": "thread_name", "ph": "M", "ts": 0, "pid": 42, "tid": 2,
+                     "args": {"name": "gpu"}}
+        presenter_marker = {"name": "trace buffer full", "ph": "i", "ts": 10000,
+                            "pid": 42, "tid": 1, "args": {"events_lost": 2}}
+        self.trace["traceEvents"].extend((gpu_track, presenter_marker))
+        self.write_summary()
+        self.write_trace()
+        result = self.capture_fixture()
+        self.assertEqual(result["state"], "complete", result)
+        self.assertEqual(result["completeness"], {"events": "incomplete", "totals": "complete"})
+        self.assertTrue(result["warnings"])
+
+        for count, expected in ((performance_capture.UINT64_MAX, "complete"),
+                                (performance_capture.UINT64_MAX + 1, "invalid")):
+            with self.subTest(summary_gpu_loss_count=count):
+                self.summary["trace_dropped_threads"]["gpu"]["events_lost"] = count
+                self.write_summary()
+                self.assertEqual(self.capture_fixture()["state"], expected)
+        self.summary["trace_dropped_threads"]["gpu"]["events_lost"] = 1
+        self.write_summary()
+
+        presenter_marker["args"]["events_lost"] = 3
+        self.write_trace()
+        self.assertEqual(self.capture_fixture()["state"], "invalid")
+        presenter_marker["args"]["events_lost"] = 2
+
+        self.trace["traceEvents"].remove(gpu_track)
+        self.write_trace()
+        self.assertEqual(self.capture_fixture()["state"], "invalid")
+        self.trace["traceEvents"].append(gpu_track)
+
+        self.summary["trace_dropped_threads"]["gpu"]["events_full_after_s"] = 0.01
+        self.write_summary()
+        self.write_trace()
+        self.assertEqual(self.capture_fixture()["state"], "invalid")
+        del self.summary["trace_dropped_threads"]["gpu"]["events_full_after_s"]
+        self.write_summary()
+
+        gpu_marker = {**presenter_marker, "tid": 2}
+        self.trace["traceEvents"].append(gpu_marker)
+        for count, expected in ((0, "invalid"), (2, "invalid"), (1, "complete")):
+            with self.subTest(gpu_marker_count=count):
+                gpu_marker["args"] = {"events_lost": count}
+                self.write_trace()
+                self.assertEqual(self.capture_fixture()["state"], expected)
+
     def test_loss_counts_agree_for_threads_with_the_same_name(self):
         self.trace["traceEvents"].append({"name": "thread_name", "ph": "M", "ts": 0, "pid": 42, "tid": 2,
                                           "args": {"name": "presenter"}})

@@ -140,9 +140,9 @@ Node* ReadRoot(void* const* rootp) {
 
 void* APS5_VABI tsearch_nid_postfix(const void* key, void** rootp, int (APS5_VABI *compare)(const void*, const void*)) {
     if (!rootp) return nullptr;
-    if (!compare) throw std::invalid_argument("tsearch: null comparison function");
     if (!GuestWritable_nid_no_patch(rootp, sizeof(void*))) throw std::invalid_argument("tsearch: unwritable root");
     Node* root = ReadRoot(rootp);
+    if (root != nullptr && !compare) throw std::invalid_argument("tsearch: null comparison function");
     Node* found = nullptr;
     bool failed = false;
     Node* updated = Insert(root, key, compare, found, failed);
@@ -156,8 +156,8 @@ void* APS5_VABI tsearch_nid_postfix(const void* key, void** rootp, int (APS5_VAB
 
 void* APS5_VABI tfind_nid_postfix(const void* key, void* const* rootp, int (APS5_VABI *compare)(const void*, const void*)) {
     if (!rootp) return nullptr;
-    if (!compare) throw std::invalid_argument("tfind: null comparison function");
     Node* node = ReadRoot(rootp);
+    if (node != nullptr && !compare) throw std::invalid_argument("tfind: null comparison function");
     while (node != nullptr) {
         const int order = compare(key, node->key);
         if (order == 0) return &node->key;
@@ -168,9 +168,10 @@ void* APS5_VABI tfind_nid_postfix(const void* key, void* const* rootp, int (APS5
 
 void* APS5_VABI tdelete_nid_postfix(const void* key, void** rootp, int (APS5_VABI *compare)(const void*, const void*)) {
     if (!rootp) return nullptr;
-    if (!compare) throw std::invalid_argument("tdelete: null comparison function");
     if (!GuestWritable_nid_no_patch(rootp, sizeof(void*))) throw std::invalid_argument("tdelete: unwritable root");
     Node* root = ReadRoot(rootp);
+    if (root == nullptr) return nullptr;
+    if (!compare) throw std::invalid_argument("tdelete: null comparison function");
     Node* parent = nullptr;
     bool found = false;
     Node* updated = Remove(root, nullptr, key, compare, parent, found);

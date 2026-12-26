@@ -178,6 +178,41 @@ int main() {
         Require(Contains(exact, depth.address, depth.address + depthBytes) && !Touches(exact, depth.address + depthBytes, depth.address + depthBytes + 1), "the exact depth range is not DepthSliceBytes");
         Require(Contains(exact, depth.stencilAddress, depth.stencilAddress + stencilBytes) && !Touches(exact, depth.stencilAddress + stencilBytes, depth.stencilAddress + stencilBytes + 1), "the exact stencil range is not DepthSliceBytes");
         for (const auto& [begin, end] : exact) Require(Contains(estimated, begin, end), "an exact range is not inside the estimates");
+        for (const std::uint32_t samples : {1u, 2u, 4u, 8u}) {
+            for (const std::uint32_t layers : {1u, 3u}) {
+                for (const bool pitched : {false, true}) {
+                    auto planeTargets = targets;
+                    auto& planes = *planeTargets.depth;
+                    planes.samples = samples;
+                    planes.layers = layers;
+                    const auto depthPlane = AgcDriver::Graphics::DepthPlaneBytes(planes, 4);
+                    const auto stencilPlane = AgcDriver::Graphics::DepthPlaneBytes(planes, 1);
+                    if (pitched) {
+                        planes.depthSlicePitch = static_cast<std::uint32_t>(depthPlane + 0x10000u);
+                        planes.stencilSlicePitch = static_cast<std::uint32_t>(stencilPlane + 0x20000u);
+                    }
+                    const auto depthEnd = planes.address + (pitched ? planes.depthSlicePitch : depthPlane) * (layers - 1u) + depthPlane;
+                    const auto stencilEnd = planes.stencilAddress + (pitched ? planes.stencilSlicePitch : stencilPlane) * (layers - 1u) + stencilPlane;
+                    const auto planeExact = DrawWriteRanges(planeTargets, none, true);
+                    const auto planeEstimated = DrawWriteRanges(planeTargets, none, false);
+                    const auto where = " of a " + std::to_string(samples) + "-sample depth target with " + std::to_string(layers) + (pitched ? " pitched" : "") + " layers";
+                    Require(Contains(planeExact, planes.address, depthEnd) && !Touches(planeExact, depthEnd, depthEnd + 1), "the exact depth range" + where + " does not end with its last plane");
+                    Require(Contains(planeExact, planes.stencilAddress, stencilEnd) && !Touches(planeExact, stencilEnd, stencilEnd + 1), "the exact stencil range" + where + " does not end with its last plane");
+                    for (const auto& [begin, end] : planeExact) Require(Contains(planeEstimated, begin, end), "an exact range" + where + " is not inside the estimates");
+                }
+            }
+        }
+        auto layeredTargets = targets;
+        auto& layered = layeredTargets.color;
+        layered.surfaceExtent = {1920, 1080};
+        layered.mipCount = 5;
+        layered.layers = 3;
+        layered.dccAddress = 0;
+        layered.cmaskAddress = 0;
+        const auto chainBytes = AgcDriver::Graphics::ComputeSurfaceSize(AgcDriver::Graphics::ComputeElementMipLayout(AgcDriver::Graphics::ColorTextureTileMode(layered.tileMode), 4, 1920, 1080, 5), 1);
+        const auto layeredEnd = layered.address + 2u * chainBytes + layered.bytes;
+        const auto layeredExact = DrawWriteRanges(layeredTargets, none, true);
+        Require(chainBytes > layered.bytes && Contains(layeredExact, layered.address, layeredEnd) && !Touches(layeredExact, layeredEnd, layeredEnd + 1), "the exact color range of a layered view of a mipmapped array does not step layers by the whole mip chain");
         const auto drawRanges = [&](const ShaderRecompiler::RecompileResult& result, bool exactWrites) {
             const std::array<AgcDriver::Graphics::CompiledShader, 1> only{{{ShaderRecompiler::ShaderStage::Fragment, &result, 0}}};
             return DrawWriteRanges(state, only, exactWrites);

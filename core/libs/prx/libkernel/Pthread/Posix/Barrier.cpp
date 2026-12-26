@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/Pthread/include/Barrier.hpp"
 #include "prx/libc/include/General.hpp"
 #include <climits>
 #include <condition_variable>
@@ -111,10 +112,10 @@ int APS5_VABI pthread_barrier_destroy_nid_postfix(PthreadBarrierPrivate** barrie
 }
 
 int APS5_VABI pthread_barrier_setname_np_nid_postfix(PthreadBarrierPrivate** barrier, const char* name) {
-    if (!barrier) throw std::invalid_argument("pthread_barrier_setname_np: null barrier");
+    if (!barrier) GuestFault_nid_no_patch(__func__);
     PthreadBarrierPrivate* handle = nullptr;
     if (!GuestCopyIn_nid_no_patch(&handle, barrier, sizeof(handle))) return 14;
-    if (!handle) throw std::invalid_argument("pthread_barrier_setname_np: barrier is not initialized or was destroyed");
+    if (!handle) GuestFault_nid_no_patch(__func__);
     auto& value = *handle;
     std::lock_guard lock(value.mutex);
     if (value.named) return 35;

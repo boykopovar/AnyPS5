@@ -2,6 +2,7 @@
 #include "prx/libSceFreeType/libSceFreeType.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "FontFixture.hpp"
+#include "tests/CommandLineArgument.hpp"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -16,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <random>
 #include <source_location>
 #include <vector>
@@ -40,12 +42,12 @@ static void Require(bool condition, std::source_location location = std::source_
     }
 }
 
-static auto Load(const char* path) {
+static auto Load(const std::filesystem::path& path) {
 #ifdef _WIN32
-    auto module = LoadLibraryW(std::filesystem::path(path).c_str());
+    auto module = LoadLibraryW(path.c_str());
     if (!module) std::fprintf(stderr, "LoadLibraryW failed: %lu\n", GetLastError());
 #else
-    auto module = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    auto module = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!module) std::fprintf(stderr, "%s\n", dlerror());
 #endif
     Require(module != nullptr);
@@ -308,6 +310,72 @@ static void CheckErrors(const Api& api, FreeType::GuestLibrary* library, FT_Libr
     Require(api.doneBitmap(library, &target) == 0 && FT_Bitmap_Done(nativeLibrary, &native) == 0);
 }
 
+static std::int64_t WholePixels(std::int64_t value) {
+    return value & ~std::int64_t{63};
+}
+
+static void CheckWideOffsets(const Api& api, FreeType::GuestLibrary* library, FT_Library nativeLibrary) {
+    const Color color{70, 140, 210, 255};
+    const FT_Color nativeColor{color.blue, color.green, color.red, color.alpha};
+    constexpr std::int64_t wide = std::int64_t{1} << 40;
+    constexpr std::int64_t lowest = std::numeric_limits<std::int64_t>::min();
+    constexpr std::int64_t highest = std::numeric_limits<std::int64_t>::max();
+    const std::array<GuestVector, 5> positions{{{wide + 197, -wide + 7}, {-wide - 1, wide}, {highest, lowest}, {lowest + 5, highest - 70}, {130, 2 * wide}}};
+    std::uint32_t seed = 101;
+    for (const auto& position : positions) {
+        const Source source = MakeSource(FT_PIXEL_MODE_GRAY, 3, 5, false, seed++);
+        const FT_Bitmap nativeSource = source.Native();
+        GuestBitmap guest{};
+        GuestVector guestOffset{-wide, highest};
+        FT_Bitmap native;
+        FT_Bitmap_Init(&native);
+        FT_Vector nativeOffset{};
+        Require(api.blend(library, &source.guest, position, &guest, &guestOffset, color) == 0);
+        Require(FT_Bitmap_Blend(nativeLibrary, &nativeSource, {static_cast<FT_Pos>(position.x & 63), static_cast<FT_Pos>(position.y & 63)}, &native,
+                                &nativeOffset, nativeColor) == 0);
+        Require(guestOffset.x == WholePixels(position.x) && guestOffset.y == WholePixels(position.y));
+        CheckSame(guest, native, {}, nativeOffset);
+        FT_Bitmap full;
+        FT_Bitmap_Init(&full);
+        FT_Vector fullOffset{};
+        if constexpr (sizeof(FT_Pos) == sizeof(std::int64_t)) {
+            Require(FT_Bitmap_Blend(nativeLibrary, &nativeSource, {static_cast<FT_Pos>(position.x), static_cast<FT_Pos>(position.y)}, &full, &fullOffset,
+                                    nativeColor) == 0);
+            CheckSame(guest, full, guestOffset, fullOffset);
+        }
+
+        const GuestBitmap placed = guest;
+        const GuestVector placedOffset = guestOffset;
+        const auto pixels = Pixels(guest.buffer, guest.rows, guest.pitch);
+        Require(api.blend(library, &source.guest, position, &guest, &guestOffset, color) == FT_Err_Invalid_Argument);
+        Require(guest.buffer == placed.buffer && guest.rows == placed.rows && guest.width == placed.width && guest.pitch == placed.pitch);
+        Require(guest.pixel_mode == placed.pixel_mode && Pixels(guest.buffer, guest.rows, guest.pitch) == pixels);
+        Require(guestOffset.x == placedOffset.x && guestOffset.y == placedOffset.y);
+        if constexpr (sizeof(FT_Pos) == sizeof(std::int64_t)) {
+            Require(FT_Bitmap_Blend(nativeLibrary, &nativeSource, {static_cast<FT_Pos>(position.x), static_cast<FT_Pos>(position.y)}, &full, &fullOffset,
+                                    nativeColor) == FT_Err_Invalid_Argument);
+            CheckSame(guest, full, guestOffset, fullOffset);
+        }
+
+        GuestVector farOffset{position.y, position.x};
+        Require(api.blend(library, &source.guest, {64, 64}, &guest, &farOffset, color) == FT_Err_Invalid_Argument);
+        Require(farOffset.x == position.y && farOffset.y == position.x && Pixels(guest.buffer, guest.rows, guest.pitch) == pixels);
+        Require(guest.rows == placed.rows && guest.width == placed.width);
+        if constexpr (sizeof(FT_Pos) == sizeof(std::int64_t)) {
+            FT_Vector farNative{static_cast<FT_Pos>(position.y), static_cast<FT_Pos>(position.x)};
+            Require(FT_Bitmap_Blend(nativeLibrary, &nativeSource, {64, 64}, &full, &farNative, nativeColor) == FT_Err_Invalid_Argument);
+            Require(farNative.x == farOffset.x && farNative.y == farOffset.y);
+        }
+        Require(api.doneBitmap(library, &guest) == 0 && FT_Bitmap_Done(nativeLibrary, &native) == 0 && FT_Bitmap_Done(nativeLibrary, &full) == 0);
+
+        const Source none = MakeSource(FT_PIXEL_MODE_NONE, 2, 2, false, seed++);
+        GuestBitmap empty{};
+        GuestVector kept{position.y, position.x};
+        Require(api.blend(library, &none.guest, position, &empty, &kept, color) == 0);
+        Require(empty.buffer == nullptr && empty.rows == 0 && empty.width == 0 && kept.x == position.y && kept.y == position.x);
+    }
+}
+
 static void CheckGlyphSlotTarget(const Api& api, FreeType::GuestLibrary* library, FT_Library nativeLibrary) {
     const auto font = FontFixture::BuildFont(1, {});
     FreeType::GuestFaceRec* face = nullptr;
@@ -457,10 +525,10 @@ int main(int argc, char** argv) {
     Require(argc == 4);
     const bool patched = std::strcmp(argv[3], "patched") == 0;
     Require(patched || std::strcmp(argv[3], "unpatched") == 0);
-    auto module = Load(argv[1]);
-    auto base = Load(argv[2]);
+    auto module = Load(ArgumentPath(argv, 1));
+    auto base = Load(ArgumentPath(argv, 2));
 #ifdef _WIN32
-    auto kernel = Load((std::filesystem::path(argv[2]).parent_path() / "libkernel.prx").string().c_str());
+    auto kernel = Load(ArgumentPath(argv, 2).parent_path() / "libkernel.prx");
     const KernelApi kernelApi{
         Import<decltype(KernelApi::allocate)>(kernel, patched ? "rTXw65xmLIA" : "sceKernelAllocateDirectMemory"),
         Import<decltype(KernelApi::map)>(kernel, patched ? "L-Q3LEjIbgA" : "sceKernelMapDirectMemory"),
@@ -481,6 +549,7 @@ int main(int argc, char** argv) {
     Require(api.initialize(&library) == 0 && FT_Init_FreeType(&nativeLibrary) == 0);
     CheckSequences(api, library, nativeLibrary);
     CheckErrors(api, library, nativeLibrary);
+    CheckWideOffsets(api, library, nativeLibrary);
     CheckInPlaceHost(api, library, nativeLibrary);
     CheckGlyphSlotTarget(api, library, nativeLibrary);
 #ifdef _WIN32

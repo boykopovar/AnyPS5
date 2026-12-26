@@ -10,6 +10,10 @@
 #include <string>
 #include <vector>
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
+
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include "Ngs2Internal.hpp"
@@ -19,11 +23,6 @@ static constexpr bool PS4_LIBRARY = true;
 #else
 static constexpr bool PS4_LIBRARY = false;
 #endif
-
-
-static void ReadPcm(const Ngs2Voice& voice, const std::uint8_t* frame, float* out) {
-    Ngs2ReadPcmFrame(voice.waveformType, voice.channels, frame, out);
-}
 
 void Ngs2BindSamplerBlock(Ngs2Voice& voice, bool restartDecoder) {
     if (voice.blocks.empty()) return;
@@ -40,17 +39,22 @@ void Ngs2BindSamplerBlock(Ngs2Voice& voice, bool restartDecoder) {
     block.started = true;
 }
 
+static bool RepeatBlockData(Ngs2Block& block) {
+    if (block.info.num_repeats <= 1) return false;
+    if (block.info.num_repeats != UINT32_MAX) block.info.num_repeats--;
+    block.numRepeated++;
+    block.dataCursor = 0;
+    return true;
+}
+
 bool Ngs2FinishBlock(Ngs2Voice& voice) {
     auto& block = voice.blocks.front();
     if (block.data != nullptr) {
         voice.decodedBytes += block.info.data_size > block.dataCursor ? block.info.data_size - block.dataCursor : 0;
     }
-    const bool repeat = block.info.num_repeats > 1;
+    const bool repeat = RepeatBlockData(block);
     if (repeat) {
-        if (block.info.num_repeats != UINT32_MAX) block.info.num_repeats--;
-        block.numRepeated++;
         block.started = false;
-        block.dataCursor = 0;
         if (voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_ATRAC9) {
             voice.atrac9.restartOnDrain = true;
         }
@@ -80,6 +84,7 @@ bool Ngs2FinishBlock(Ngs2Voice& voice) {
 std::uint32_t Ngs2ReadSamplerPcm(Ngs2Voice& voice, float* dest, std::uint32_t stride, std::uint32_t count) {
     std::uint32_t written = 0;
     const auto frameBytes = voice.channels * Ngs2PcmSampleBytes(voice.waveformType);
+    if (frameBytes == 0) return 0;
     while (written < count && !voice.blocks.empty()) {
         auto& block = voice.blocks.front();
         if (!block.started) {
@@ -93,28 +98,48 @@ std::uint32_t Ngs2ReadSamplerPcm(Ngs2Voice& voice, float* dest, std::uint32_t st
         if (block.data != nullptr && block.dataCursor >= block.info.data_size) {
             if (voice.blocks.size() == 1 && voice.acceptsBlocks) break;
             const auto samples = static_cast<std::uint64_t>(block.info.num_skip_samples) + block.info.num_samples;
-            if (block.info.num_repeats == UINT32_MAX && voice.blocks.size() > 1 && block.info.data_size != 0 && samples * frameBytes > block.info.data_size) {
-                block.dataCursor = 0;
-                ++block.numRepeated;
-                continue;
-            }
+            if (voice.blocks.size() > 1 && block.info.data_size != 0 && samples * frameBytes > block.info.data_size && RepeatBlockData(block)) continue;
             Ngs2FinishBlock(voice);
             continue;
         }
         if (block.data != nullptr && block.info.data_size - block.dataCursor < frameBytes) throw std::runtime_error("NGS2: a partial PCM frame is not implemented");
-        float frame[NGS2_MAX_CHANNELS];
-        ReadPcm(voice, block.data == nullptr ? nullptr : block.data + block.dataCursor, frame);
-        for (std::uint32_t channel = 0; channel < voice.channels; ++channel) dest[static_cast<std::size_t>(channel) * stride + written] = frame[channel];
-        ++written;
-        const auto consumed = block.info.num_skip_samples + block.info.num_samples - voice.pcmRemaining;
-        --voice.pcmRemaining;
-        if (consumed >= block.info.num_skip_samples) ++voice.decodedSamples;
-        voice.decodedBytes += frameBytes;
-        block.dataCursor += frameBytes;
-        if (voice.pcmRemaining != 0 && (written == count || block.dataCursor == block.info.data_size)) {
+        std::uint32_t run = std::min(count - written, voice.pcmRemaining);
+        if (block.data != nullptr) {
+            const std::size_t availFrames = (block.info.data_size - block.dataCursor) / frameBytes;
+            if (availFrames < run) run = static_cast<std::uint32_t>(availFrames);
+        }
+        Ngs2ReadPcmFrames(voice.waveformType, voice.channels,
+            block.data == nullptr ? nullptr : block.data + block.dataCursor,
+            dest + written, stride, run);
+        const std::uint64_t totalBlockSamples = static_cast<std::uint64_t>(block.info.num_skip_samples) + block.info.num_samples;
+        if (voice.pcmRemaining <= totalBlockSamples) {
+            const std::uint64_t consumedStart = totalBlockSamples - voice.pcmRemaining;
+            const std::uint64_t consumedEnd = consumedStart + run;
+            const std::uint64_t skip = block.info.num_skip_samples;
+            if (consumedEnd > skip) voice.decodedSamples += consumedEnd - std::max(consumedStart, skip);
+        } else {
+            const std::uint32_t total32 = block.info.num_skip_samples + block.info.num_samples;
+            for (std::uint32_t s = 0; s < run; ++s) {
+                const std::uint32_t blockSample = total32 - (voice.pcmRemaining - s);
+                if (blockSample >= block.info.num_skip_samples) ++voice.decodedSamples;
+            }
+        }
+        written += run;
+        voice.pcmRemaining -= run;
+        const std::size_t prevCursor = block.dataCursor;
+        const std::size_t chunkBytes = static_cast<std::size_t>(run) * frameBytes;
+        voice.decodedBytes += chunkBytes;
+        block.dataCursor += chunkBytes;
+        const bool crossedDataSize = block.data == nullptr && block.info.data_size != 0 &&
+            block.info.data_size % frameBytes == 0 &&
+            prevCursor < block.info.data_size && block.dataCursor > block.info.data_size;
+        if ((voice.pcmRemaining != 0 && (written == count || block.dataCursor == block.info.data_size)) || crossedDataSize) {
             voice.waveformData = block.data == nullptr ? nullptr : block.data + block.dataCursor;
         }
         if (voice.pcmRemaining == 0) Ngs2FinishBlock(voice);
+    }
+    if (!PS4_LIBRARY && voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_PCM_I16L) {
+        std::atomic_ref<bool>(voice.pcmCursorPossible).store(!voice.blocks.empty() && voice.blocks.front().started, std::memory_order_release);
     }
     return written;
 }
@@ -135,17 +160,20 @@ static void RenderSampler(Ngs2Voice& voice, std::uint32_t grain, std::uint32_t s
     Ngs2ConsumeSampler(voice, grain, systemRate);
     if (voice.channels != channels) {
         voice.samples.assign(static_cast<std::size_t>(grain) * voice.channels, 0.0f);
+        for (auto& buffer : voice.customBuffers) buffer.assign(voice.samples.size(), 0.0f);
         voice.hasSamples = false;
         return;
     }
-    for (auto& filter : voice.filters) {
-        if (filter.pending) {
-            const auto parameter = filter.parameter;
-            Ngs2SetFilter(voice, parameter);
+    if (!voice.IsMultiBufferSampler()) {
+        for (auto& filter : voice.filters) {
+            if (filter.pending) {
+                const auto parameter = filter.parameter;
+                Ngs2SetFilter(voice, parameter);
+            }
+            if (!filter.enabled || (!voice.hasSamples && !Ngs2FilterHasHistory(filter))) continue;
+            Ngs2ApplyFilter(voice, filter, grain);
+            voice.hasSamples = true;
         }
-        if (!filter.enabled || (!voice.hasSamples && !Ngs2FilterHasHistory(filter))) continue;
-        Ngs2ApplyFilter(voice, filter, grain);
-        voice.hasSamples = true;
     }
     const bool buffered = voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_ATRAC9 && voice.atrac9.windowCursor * voice.channels < voice.atrac9.window.size();
     if ((voice.state == Ngs2PlayState::Playing || voice.state == Ngs2PlayState::Paused) && voice.samplerEnded && !buffered) {
@@ -153,7 +181,85 @@ static void RenderSampler(Ngs2Voice& voice, std::uint32_t grain, std::uint32_t s
     }
 }
 
-static void RenderVoice(Ngs2Voice& voice, const std::vector<Ngs2Voice*>& voices, std::uint32_t grain, std::uint32_t systemRate);
+struct Ngs2IncomingEdge {
+    std::uint32_t sourceIndex;
+    std::uint32_t portIndex;
+};
+
+struct Ngs2RenderGraph {
+    std::uint64_t topologyGeneration = 0;
+    std::vector<Ngs2Voice*> voices;
+    std::vector<std::size_t> rackIndices;
+    std::vector<std::uint32_t> incomingOffsets;
+    std::vector<std::uint32_t> incomingCursor;
+    std::vector<Ngs2IncomingEdge> incomingEdges;
+};
+
+struct Ngs2RenderJob {
+    Ngs2Voice* voice;
+    const Ngs2RenderGraph* graph;
+    std::uint32_t grain;
+    std::uint32_t sampleRate;
+    std::exception_ptr error;
+};
+
+struct Ngs2RenderScratch {
+    Ngs2RenderGraph graph;
+    std::vector<std::uint32_t> depth;
+    std::vector<std::uint8_t> visiting;
+    std::vector<std::size_t> order;
+    std::vector<Ngs2RenderJob> jobs;
+    std::vector<std::vector<float>> mixes;
+    std::vector<std::uint8_t> mixUsed;
+    std::vector<float> mapped;
+    std::vector<std::pair<Ngs2Voice*, Ngs2QueuedCallback>> events;
+};
+
+void Ngs2RenderScratchDeleter::operator()(Ngs2RenderScratch* scratch) const {
+    delete scratch;
+}
+
+struct ScratchLease {
+    Ngs2System& system;
+    Ngs2RenderScratchPtr owned;
+    bool borrowed = false;
+
+    explicit ScratchLease(Ngs2System& value) : system(value) {
+        if (!system.renderScratchInUse) {
+            owned = system.renderScratch ? std::move(system.renderScratch) : Ngs2RenderScratchPtr(new Ngs2RenderScratch());
+            system.renderScratchInUse = true;
+            borrowed = true;
+        } else {
+            owned.reset(new Ngs2RenderScratch());
+        }
+    }
+
+    ~ScratchLease() {
+        if (borrowed) {
+            owned->jobs.clear();
+            owned->events.clear();
+            system.renderScratch = std::move(owned);
+            system.renderScratchInUse = false;
+        }
+    }
+
+    Ngs2RenderScratch& Get() { return *owned; }
+};
+
+struct OutputByteList {
+    static constexpr std::size_t InlineCapacity = 32;
+    std::array<std::size_t, InlineCapacity> inlineData{};
+    std::vector<std::size_t> heapData;
+
+    explicit OutputByteList(std::size_t count) {
+        if (count > InlineCapacity) heapData.assign(count, 0);
+    }
+
+    std::size_t& operator[](std::size_t index) { return heapData.empty() ? inlineData[index] : heapData[index]; }
+    std::size_t operator[](std::size_t index) const { return heapData.empty() ? inlineData[index] : heapData[index]; }
+};
+
+static void RenderVoice(Ngs2Voice& voice, const Ngs2RenderGraph& graph, std::uint32_t grain, std::uint32_t systemRate);
 
 struct Ngs2DefaultRow {
     float mono;
@@ -307,86 +413,275 @@ static std::uint32_t PortOutputs(const Ngs2Voice& voice, const Ngs2Voice& source
     return static_cast<std::uint32_t>(matrix == nullptr ? channels : std::min<std::size_t>(channels, matrix->size() / source.channels));
 }
 
-static std::vector<float> PortGains(const Ngs2Voice& voice, const Ngs2Voice& source, const Ngs2Port& port, std::uint32_t& outputs) {
-    const auto* matrix = port.matrix < 0 || source.matrices[port.matrix].empty() ? nullptr : &source.matrices[port.matrix];
-    const auto channels = voice.InputChannels();
-    outputs = PortOutputs(voice, source, port);
-    std::vector<float> gains(static_cast<std::size_t>(outputs) * source.channels);
-    for (std::uint32_t dst = 0; dst < outputs; dst++) {
-        for (std::uint32_t src = 0; src < source.channels; src++) {
-            const float level = matrix == nullptr ? Ngs2DefaultLevel(source.channels, src, channels, dst) : (*matrix)[dst * source.channels + src];
-            gains[dst * source.channels + src] = level * port.volume;
-        }
+static void ForEachGainFrame(float before, float now, std::uint32_t grain, const auto& consume) {
+    if (before == now) {
+        for (std::uint32_t i = 0; i < grain; i++) consume(i, now);
+        return;
     }
-    return gains;
+    const float step = (now - before) / static_cast<float>(grain);
+    std::array<float, 8> lanes;
+    for (std::size_t lane = 0; lane < lanes.size(); lane++) lanes[lane] = before + static_cast<float>(lane) * step;
+    for (std::uint32_t i = 0; i < grain; i++) {
+        auto& level = lanes[i % lanes.size()];
+        consume(i, level);
+        level += 8.0f * step;
+    }
 }
 
-static void MixPort(Ngs2Voice& voice, const Ngs2Voice& source, const Ngs2Port& port, std::uint32_t sourceBuffer, const std::vector<float>& gains, std::vector<float>& destSamples, std::uint32_t grain) {
+static void FillPortGains(const Ngs2Voice& voice, const Ngs2Voice& source, const Ngs2Port& port, std::uint32_t outputs, float* gains) {
+    if (outputs == 0) return;
+    const auto* matrix = port.matrix < 0 || source.matrices[port.matrix].empty() ? nullptr : &source.matrices[port.matrix];
+    const auto channels = voice.InputChannels();
+    const auto sourceChannels = source.channels;
+    const float volume = port.volume;
+    if (matrix != nullptr) {
+        const auto count = static_cast<std::size_t>(outputs) * sourceChannels;
+        const float* levels = matrix->data();
+        for (std::size_t i = 0; i < count; ++i) gains[i] = levels[i] * volume;
+        return;
+    }
+    RequireMappedChannels(sourceChannels, channels);
+    if (PS4_LIBRARY || (HasDefaultMap(sourceChannels) && HasDefaultMap(channels))) {
+        for (std::uint32_t dst = 0; dst < outputs; ++dst) {
+            float* row = gains + static_cast<std::size_t>(dst) * sourceChannels;
+            for (std::uint32_t src = 0; src < sourceChannels; ++src) {
+                row[src] = RowLevel(DEFAULT_MAP[sourceChannels - 1][src], channels, dst) * volume;
+            }
+        }
+        return;
+    }
+    for (std::uint32_t dst = 0; dst < outputs; ++dst) {
+        float* row = gains + static_cast<std::size_t>(dst) * sourceChannels;
+        for (std::uint32_t src = 0; src < sourceChannels; ++src) {
+            row[src] = OddCountLevel(sourceChannels, src, channels, dst) * volume;
+        }
+    }
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+static const bool kRenderCpuHasAvx2 = [] {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") != 0;
+}();
+
+static const bool kRenderCpuHasAvx2Fma = [] {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") != 0 && __builtin_cpu_supports("fma") != 0;
+}();
+
+static inline bool RenderCpuHasAvx2() { return kRenderCpuHasAvx2; }
+static inline bool RenderCpuHasAvx2Fma() { return kRenderCpuHasAvx2Fma; }
+
+[[gnu::target("avx2,fma")]]
+static void MixAccumulateConstantAvx2Fma(float* out, const float* in, float gain, std::uint32_t grain) {
+    const __m256 vgain = _mm256_set1_ps(gain);
+    std::uint32_t i = 0;
+    for (; i + 16 <= grain; i += 16) {
+        const __m256 in0 = _mm256_loadu_ps(in + i);
+        const __m256 in1 = _mm256_loadu_ps(in + i + 8);
+        const __m256 out0 = _mm256_loadu_ps(out + i);
+        const __m256 out1 = _mm256_loadu_ps(out + i + 8);
+        _mm256_storeu_ps(out + i, _mm256_fmadd_ps(in0, vgain, out0));
+        _mm256_storeu_ps(out + i + 8, _mm256_fmadd_ps(in1, vgain, out1));
+    }
+    for (; i + 8 <= grain; i += 8) {
+        const __m256 vin = _mm256_loadu_ps(in + i);
+        const __m256 vout = _mm256_loadu_ps(out + i);
+        _mm256_storeu_ps(out + i, _mm256_fmadd_ps(vin, vgain, vout));
+    }
+    if (i < grain) {
+        const __m128 sgain = _mm_set_ss(gain);
+        for (; i < grain; ++i) {
+            out[i] = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(in[i]), sgain, _mm_set_ss(out[i])));
+        }
+    }
+}
+
+[[gnu::target("avx2,fma")]]
+static void MixAccumulateRampAvx2Fma(float* out, const float* in, const float* initialLanes, float step8, std::uint32_t grain) {
+    __m256 vlevel = _mm256_loadu_ps(initialLanes);
+    const __m256 vstep8 = _mm256_set1_ps(step8);
+    std::uint32_t i = 0;
+    for (; i + 8 <= grain; i += 8) {
+        const __m256 vin = _mm256_loadu_ps(in + i);
+        const __m256 vout = _mm256_loadu_ps(out + i);
+        _mm256_storeu_ps(out + i, _mm256_fmadd_ps(vin, vlevel, vout));
+        vlevel = _mm256_add_ps(vlevel, vstep8);
+    }
+    if (i < grain) {
+        alignas(32) float rem[8];
+        _mm256_store_ps(rem, vlevel);
+        for (std::uint32_t lane = 0; i < grain; ++i, ++lane) {
+            out[i] = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(in[i]), _mm_set_ss(rem[lane]), _mm_set_ss(out[i])));
+        }
+    }
+}
+
+[[gnu::target("avx2")]]
+static float DetectPeakAvx2(const float* samples, std::uint32_t count) {
+    const __m256 signMask = _mm256_set1_ps(-0.0f);
+    __m256 vmax = _mm256_setzero_ps();
+    std::uint32_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+        const __m256 v = _mm256_andnot_ps(signMask, _mm256_loadu_ps(samples + i));
+        vmax = _mm256_max_ps(v, vmax);
+    }
+    const __m128 hi = _mm256_extractf128_ps(vmax, 1);
+    const __m128 lo = _mm256_castps256_ps128(vmax);
+    __m128 m = _mm_max_ps(hi, lo);
+    m = _mm_max_ps(_mm_movehl_ps(m, m), m);
+    m = _mm_max_ss(_mm_shuffle_ps(m, m, 1), m);
+    float value = _mm_cvtss_f32(m);
+    for (; i < count; ++i) value = std::max(value, std::abs(samples[i]));
+    return value;
+}
+
+[[gnu::target("avx2")]]
+static void ScaleSamplesAvx2(float* samples, float scale, std::uint32_t count) {
+    const __m256 vscale = _mm256_set1_ps(scale);
+    std::uint32_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+        _mm256_storeu_ps(samples + i, _mm256_mul_ps(_mm256_loadu_ps(samples + i), vscale));
+    }
+    for (; i < count; ++i) samples[i] *= scale;
+}
+
+[[gnu::target("avx2")]]
+static void ScaleSamplesByTableAvx2(float* samples, const float* gains, std::uint32_t count) {
+    std::uint32_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+        _mm256_storeu_ps(samples + i, _mm256_mul_ps(_mm256_loadu_ps(samples + i), _mm256_loadu_ps(gains + i)));
+    }
+    for (; i < count; ++i) samples[i] *= gains[i];
+}
+
+[[gnu::target("avx2")]]
+static std::size_t WriteOutputI16Avx2(std::int16_t* pcm, const float* mix, std::size_t count) {
+    const __m256 vscale = _mm256_set1_ps(32767.0f);
+    const __m256 vmin = _mm256_set1_ps(-32767.0f);
+    const __m256 vmax = _mm256_set1_ps(32767.0f);
+    std::size_t i = 0;
+    for (; i + 16 <= count; i += 16) {
+        const __m256 s0 = _mm256_mul_ps(_mm256_loadu_ps(mix + i), vscale);
+        const __m256 s1 = _mm256_mul_ps(_mm256_loadu_ps(mix + i + 8), vscale);
+        const __m256 o0 = _mm256_cmp_ps(s0, s0, _CMP_ORD_Q);
+        const __m256 o1 = _mm256_cmp_ps(s1, s1, _CMP_ORD_Q);
+        const __m256 c0 = _mm256_and_ps(_mm256_min_ps(_mm256_max_ps(s0, vmin), vmax), o0);
+        const __m256 c1 = _mm256_and_ps(_mm256_min_ps(_mm256_max_ps(s1, vmin), vmax), o1);
+        const __m256i i0 = _mm256_cvttps_epi32(c0);
+        const __m256i i1 = _mm256_cvttps_epi32(c1);
+        const __m256i packed = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(pcm + i), packed);
+    }
+    return i;
+}
+#endif
+
+static void MixPort(Ngs2Voice& voice, const Ngs2Voice& source, const Ngs2Port& port, std::uint32_t sourceBuffer,
+                    const float* gains, std::uint32_t outputs, std::vector<float>& destSamples, std::uint32_t grain) {
     const auto& sourceSamples = source.Samples(sourceBuffer);
-    if (sourceSamples.size() != static_cast<std::size_t>(grain) * source.channels ||
+    const auto sourceChannels = source.channels;
+    if (sourceSamples.size() != static_cast<std::size_t>(grain) * sourceChannels ||
         destSamples.size() != static_cast<std::size_t>(grain) * voice.InputChannels()) {
         throw std::runtime_error("NGS2: channel layout changes during input rendering are not implemented");
     }
-    for (std::size_t entry = 0; entry < gains.size(); entry++) {
-        float* out = destSamples.data() + entry / source.channels * grain;
-        const float* in = sourceSamples.data() + entry % source.channels * grain;
-        const float now = gains[entry];
-        const float before = port.mixed ? port.mixedGains[entry] : now;
-        if (before == now && now == 0.0f) continue;
-        if (before == now) {
-            for (std::uint32_t i = 0; i < grain; i++) out[i] = std::fma(in[i], now, out[i]);
-            continue;
-        }
-        const float step = (now - before) / static_cast<float>(grain);
-        float lanes[8];
-        for (int lane = 0; lane < 8; lane++) lanes[lane] = before + static_cast<float>(lane) * step;
-        for (std::uint32_t i = 0; i < grain; i++) {
-            out[i] = std::fma(in[i], lanes[i % 8], out[i]);
-            lanes[i % 8] += 8.0f * step;
+    const bool hadMixed = port.mixed;
+    const float* prevGains = hadMixed ? port.mixedGains.data() : nullptr;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    const bool avx2Fma = RenderCpuHasAvx2Fma();
+#endif
+    std::size_t entry = 0;
+    for (std::uint32_t dst = 0; dst < outputs; ++dst) {
+        float* out = destSamples.data() + static_cast<std::size_t>(dst) * grain;
+        for (std::uint32_t src = 0; src < sourceChannels; ++src, ++entry) {
+            const float now = gains[entry];
+            const float before = hadMixed ? prevGains[entry] : now;
+            if (before == now && now == 0.0f) continue;
+            const float* in = sourceSamples.data() + static_cast<std::size_t>(src) * grain;
+            if (before == now) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (avx2Fma) {
+                    MixAccumulateConstantAvx2Fma(out, in, now, grain);
+                    continue;
+                }
+#endif
+                for (std::uint32_t i = 0; i < grain; ++i) out[i] = std::fma(in[i], now, out[i]);
+            } else {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (avx2Fma) {
+                    const float step = (now - before) / static_cast<float>(grain);
+                    alignas(32) float lanes[8];
+                    for (std::size_t lane = 0; lane < 8; ++lane) lanes[lane] = before + static_cast<float>(lane) * step;
+                    MixAccumulateRampAvx2Fma(out, in, lanes, 8.0f * step, grain);
+                    continue;
+                }
+#endif
+                ForEachGainFrame(before, now, grain, [&](std::uint32_t i, float level) {
+                    out[i] = std::fma(in[i], level, out[i]);
+                });
+            }
         }
     }
 }
 
-static void MixInputs(Ngs2Voice& voice, const std::vector<Ngs2Voice*>& voices, std::uint32_t grain, std::uint32_t systemRate) {
+static void MixInputs(Ngs2Voice& voice, const Ngs2RenderGraph& graph, std::uint32_t grain, std::uint32_t systemRate) {
     auto& key = voice.compressor.keySamples;
     const bool useKey = !PS4_LIBRARY && voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER &&
         voice.rack->maxInputs >= 2 && (voice.compressor.param.flags & 0x9u) == 0x8u;
-    if (useKey) key.assign(voice.samples.size(), 0.0f);
-    else key.clear();
-    for (auto* source : voices) {
-        for (std::size_t p = 0; p < source->ports.size(); p++) {
-            auto& port = source->ports[p];
-            if (port.dest != &voice) continue;
-            if (!PortMixesAudio(port)) {
-                if (source->channels != 0) {
-                    port.mixedOutputs = PortOutputs(voice, *source, port);
-                    port.mixedSources = source->channels;
-                    port.mixedGains.assign(static_cast<std::size_t>(port.mixedOutputs) * source->channels, 0.0f);
-                    port.mixed = true;
-                }
-                continue;
+    if (useKey) {
+        key.resize(voice.samples.size());
+        std::fill(key.begin(), key.end(), 0.0f);
+    } else {
+        key.clear();
+    }
+    const auto voiceIndex = voice.renderIndex;
+    const auto edgeBegin = graph.incomingOffsets[voiceIndex];
+    const auto edgeEnd = graph.incomingOffsets[voiceIndex + 1];
+    std::array<float, NGS2_MAX_CHANNELS * NGS2_MAX_CHANNELS> stackGains;
+    std::vector<float> heapGains;
+    for (std::uint32_t e = edgeBegin; e < edgeEnd; ++e) {
+        const auto edge = graph.incomingEdges[e];
+        auto* source = graph.voices[edge.sourceIndex];
+        auto& port = source->ports[edge.portIndex];
+        if (port.dest != &voice) continue;
+        if (!PortMixesAudio(port)) {
+            if (source->channels != 0) {
+                port.mixedOutputs = PortOutputs(voice, *source, port);
+                port.mixedSources = source->channels;
+                const auto entryCount = static_cast<std::size_t>(port.mixedOutputs) * source->channels;
+                port.mixedGains.resize(entryCount);
+                std::fill(port.mixedGains.begin(), port.mixedGains.end(), 0.0f);
+                port.mixed = true;
             }
-            const auto destInput = port.destInput;
-            RenderVoice(*source, voices, grain, systemRate);
-            if (port.dest != &voice || port.destInput != destInput) {
-                throw std::runtime_error("NGS2: patch changes during source rendering are not implemented");
-            }
-            if (source->channels == 0) continue;
-            std::uint32_t outputs = 0;
-            auto gains = PortGains(voice, *source, port, outputs);
-            if (port.mixed && (port.mixedOutputs != outputs || port.mixedSources != source->channels)) port.mixed = false;
-            const bool secondaryInput = destInput != 0 && voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER;
-            if (source->hasSamples && !source->KilledForRender() && (!secondaryInput || (useKey && destInput == 1))) {
-                const auto sourceBuffer = source->rack->customPortBuffers.empty() ? 0u : source->rack->customPortBuffers[p];
-                auto& samples = secondaryInput ? key : voice.Samples(destInput);
-                MixPort(voice, *source, port, sourceBuffer, gains, samples, grain);
-                if (!secondaryInput) voice.hasSamples = true;
-            }
-            port.mixedGains = std::move(gains);
-            port.mixedOutputs = outputs;
-            port.mixedSources = source->channels;
-            port.mixed = true;
+            continue;
         }
+        const auto destInput = port.destInput;
+        RenderVoice(*source, graph, grain, systemRate);
+        if (port.dest != &voice || port.destInput != destInput) {
+            throw std::runtime_error("NGS2: patch changes during source rendering are not implemented");
+        }
+        if (source->channels == 0) continue;
+        const std::uint32_t outputs = PortOutputs(voice, *source, port);
+        const std::size_t entryCount = static_cast<std::size_t>(outputs) * source->channels;
+        float* gainsData = stackGains.data();
+        if (entryCount > stackGains.size()) {
+            heapGains.resize(entryCount);
+            gainsData = heapGains.data();
+        }
+        FillPortGains(voice, *source, port, outputs, gainsData);
+        if (port.mixed && (port.mixedOutputs != outputs || port.mixedSources != source->channels)) port.mixed = false;
+        const bool secondaryInput = destInput != 0 && voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER;
+        if (source->hasSamples && !source->KilledForRender() && (!secondaryInput || (useKey && destInput == 1))) {
+            const auto sourceBuffer = source->rack->customPortBuffers.empty() ? 0u : source->rack->customPortBuffers[edge.portIndex];
+            auto& samples = secondaryInput ? key : voice.Samples(destInput);
+            MixPort(voice, *source, port, sourceBuffer, gainsData, outputs, samples, grain);
+            if (!secondaryInput) voice.hasSamples = true;
+        }
+        port.mixedGains.resize(entryCount);
+        if (entryCount != 0) std::memcpy(port.mixedGains.data(), gainsData, entryCount * sizeof(float));
+        port.mixedOutputs = outputs;
+        port.mixedSources = source->channels;
+        port.mixed = true;
     }
 }
 
@@ -413,25 +708,46 @@ static void ProcessCompressor(Ngs2Voice& voice, std::uint32_t grain, std::uint32
     if (voice.userFxHandler != nullptr) throw std::runtime_error("NGS2: a submixer compressor on a voice with a UserFx handler is not implemented");
     const auto channels = std::min<std::uint32_t>(voice.channels, NGS2_MAX_CHANNELS);
     const auto& detector = compressor.keySamples.empty() ? voice.samples : compressor.keySamples;
-    const float attack = CompressorCoefficient(param.attack_time, sampleRate);
-    const float release = CompressorCoefficient(param.release_time, sampleRate);
+    if (!compressor.cachedCoefficients || compressor.cachedSampleRate != sampleRate ||
+        compressor.cachedAttackTime != param.attack_time || compressor.cachedReleaseTime != param.release_time) {
+        compressor.cachedAttack = CompressorCoefficient(param.attack_time, sampleRate);
+        compressor.cachedRelease = CompressorCoefficient(param.release_time, sampleRate);
+        compressor.cachedAttackTime = param.attack_time;
+        compressor.cachedReleaseTime = param.release_time;
+        compressor.cachedSampleRate = sampleRate;
+        compressor.cachedCoefficients = true;
+    }
+    const float attack = compressor.cachedAttack;
+    const float release = compressor.cachedRelease;
     const bool knee = CompressorKnee(param.knee);
+    const float kneeStart = knee ? param.threshold * (1.0f - param.knee * 0.5f) : param.threshold;
+    const float kneeWidth = param.threshold - kneeStart;
+    const bool rms = (param.flags & 2u) != 0;
+    const bool linked = PS4_LIBRARY || (param.flags & 0x20u) == 0;
+    const bool lfeApart = (param.flags & (PS4_LIBRARY ? 0x8u : 0x10u)) != 0;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    const bool avx2 = RenderCpuHasAvx2();
+#endif
     std::array<float, NGS2_MAX_CHANNELS> level{};
+    alignas(32) float gainCurve[32];
     for (std::uint32_t start = 0; start < grain; start += 32) {
         const auto count = std::min<std::uint32_t>(32, grain - start);
         for (std::uint32_t channel = 0; channel < channels; channel++) {
             const float* samples = detector.data() + static_cast<std::size_t>(channel) * grain + start;
             float value = 0.0f;
-            if ((param.flags & 2u) != 0) {
+            if (rms) {
                 for (std::uint32_t i = 0; i < count; i++) value += samples[i] * samples[i];
                 value = std::sqrt(value / static_cast<float>(count));
             } else {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (avx2 && count >= 8) value = DetectPeakAvx2(samples, count);
+                else
+#endif
                 for (std::uint32_t i = 0; i < count; i++) value = std::max(value, std::abs(samples[i]));
             }
             level[channel] = value;
         }
-        if (PS4_LIBRARY || (param.flags & 0x20u) == 0) {
-            const bool lfeApart = (param.flags & (PS4_LIBRARY ? 0x8u : 0x10u)) != 0;
+        if (linked) {
             float loudest = 0.0f;
             for (std::uint32_t channel = 0; channel < channels; channel++) {
                 if (!lfeApart || channel != 3) loudest = std::max(loudest, level[channel]);
@@ -440,10 +756,23 @@ static void ProcessCompressor(Ngs2Voice& voice, std::uint32_t grain, std::uint32
                 if (!lfeApart || channel != 3) level[channel] = loudest;
             }
         }
-        const float kneeStart = knee ? param.threshold * (1.0f - param.knee * 0.5f) : param.threshold;
-        const float kneeWidth = param.threshold - kneeStart;
+        bool hasCurve = false;
+        float curveLevel = 0.0f;
+        float curveStartGain = 0.0f;
+        float curveEndGain = 0.0f;
         for (std::uint32_t channel = 0; channel < channels; channel++) {
             const float x = level[channel];
+            float& gain = compressor.gain[channel];
+            float* samples = voice.samples.data() + static_cast<std::size_t>(channel) * grain + start;
+            if (hasCurve && x == curveLevel && gain == curveStartGain) {
+                gain = curveEndGain;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (avx2 && count >= 8) ScaleSamplesByTableAvx2(samples, gainCurve, count);
+                else
+#endif
+                for (std::uint32_t i = 0; i < count; i++) samples[i] *= gainCurve[i];
+                continue;
+            }
             float target = 1.0f;
             if (x > kneeStart && x - kneeStart <= kneeWidth) {
                 const float d = x - kneeStart;
@@ -451,14 +780,38 @@ static void ProcessCompressor(Ngs2Voice& voice, std::uint32_t grain, std::uint32
             } else if (x > kneeStart) {
                 target = mastering ? param.threshold / x : (param.threshold + (x - param.threshold) * param.ratio) / x;
             }
-            float& gain = compressor.gain[channel];
             const float coefficient = gain <= target ? release : attack;
-            float* samples = voice.samples.data() + static_cast<std::size_t>(channel) * grain + start;
-            for (std::uint32_t i = 0; i < count; i++) {
-                gain = coefficient * gain + (1.0f - coefficient) * target;
-                samples[i] *= gain * param.level;
+            const float offset = (1.0f - coefficient) * target;
+            const float next = coefficient * gain + offset;
+            if (next == gain) {
+                const float scale = gain * param.level;
+                if (scale != 1.0f) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                    if (avx2 && count >= 8) ScaleSamplesAvx2(samples, scale, count);
+                    else
+#endif
+                    for (std::uint32_t i = 0; i < count; i++) samples[i] *= scale;
+                }
+                if (std::abs(target - gain) <= 0.01f) gain = target;
+                continue;
             }
-            if (std::abs(target - gain) <= 0.01f && (mastering || coefficient * gain + (1.0f - coefficient) * target == gain)) gain = target;
+            const float startGain = gain;
+            float g = gain;
+            for (std::uint32_t i = 0; i < count; i++) {
+                g = coefficient * g + offset;
+                gainCurve[i] = g * param.level;
+            }
+            gain = g;
+            if (std::abs(target - gain) <= 0.01f && (mastering || coefficient * gain + offset == gain)) gain = target;
+            hasCurve = true;
+            curveLevel = x;
+            curveStartGain = startGain;
+            curveEndGain = gain;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (avx2 && count >= 8) ScaleSamplesByTableAvx2(samples, gainCurve, count);
+            else
+#endif
+            for (std::uint32_t i = 0; i < count; i++) samples[i] *= gainCurve[i];
         }
     }
 }
@@ -476,12 +829,17 @@ void Ngs2UpdatePeakMeter(Ngs2Voice& voice, std::uint32_t grain) {
         voice.peakMeterCursor = 0;
     }
     for (std::uint32_t channel = 0; channel < voice.channels; channel++) {
+        const float* channelSamples = voice.samples.data() + static_cast<std::size_t>(channel) * grain;
         float value = 0.0f;
         if (voice.peakMeterMode == 1) {
-            for (std::uint32_t i = 0; i < grain; i++) value = std::max(value, std::abs(voice.samples[channel * grain + i]));
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (RenderCpuHasAvx2() && grain >= 8) value = DetectPeakAvx2(channelSamples, grain);
+            else
+#endif
+            for (std::uint32_t i = 0; i < grain; i++) value = std::max(value, std::abs(channelSamples[i]));
         } else {
             for (std::uint32_t i = 0; i < grain; i++) {
-                const float sample = voice.samples[channel * grain + i];
+                const float sample = channelSamples[i];
                 value += sample * sample;
             }
         }
@@ -490,6 +848,8 @@ void Ngs2UpdatePeakMeter(Ngs2Voice& voice, std::uint32_t grain) {
     voice.peakMeterCursor = (voice.peakMeterCursor + 1) % blocks;
     voice.peakMeterCount = std::min<std::uint32_t>(voice.peakMeterCount + 1, blocks);
     float height = 0.0f;
+    const bool customMastering = voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING;
+    if (customMastering) voice.masteringChannelPeaks.resize(voice.channels);
     for (std::uint32_t channel = 0; channel < voice.channels; channel++) {
         float channelPeak = 0.0f;
         if (voice.peakMeterMode == 1) {
@@ -500,12 +860,13 @@ void Ngs2UpdatePeakMeter(Ngs2Voice& voice, std::uint32_t grain) {
             for (std::uint32_t block = 0; block < voice.peakMeterCount; block++) channelPeak += voice.peakMeterHistory[channel][block];
             channelPeak = std::sqrt(channelPeak / static_cast<float>(voice.peakMeterCount * grain));
         }
+        if (customMastering) voice.masteringChannelPeaks[channel] = channelPeak;
         height = std::max(height, channelPeak);
     }
     voice.peakHeight = height;
 }
 
-static void RenderVoice(Ngs2Voice& voice, const std::vector<Ngs2Voice*>& voices, std::uint32_t grain, std::uint32_t systemRate) {
+static void RenderVoice(Ngs2Voice& voice, const Ngs2RenderGraph& graph, std::uint32_t grain, std::uint32_t systemRate) {
     if (voice.rendered) return;
     if (voice.rendering) throw std::invalid_argument("NGS2: the voice patches form a cycle");
     voice.rendering = true;
@@ -513,43 +874,58 @@ static void RenderVoice(Ngs2Voice& voice, const std::vector<Ngs2Voice*>& voices,
         bool& active;
         ~RenderingScope() { active = false; }
     } renderingScope{voice.rendering};
-    voice.samples.assign(static_cast<std::size_t>(grain) * voice.InputChannels(), 0.0f);
-    for (auto& buffer : voice.customBuffers) buffer.assign(static_cast<std::size_t>(grain) * voice.InputChannels(), 0.0f);
+    const auto rackId = voice.rack->rackId;
+    const bool isSampler = rackId == SCE_NGS2_RACK_ID_SAMPLER || rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER;
+    const bool transitionOrPaused = voice.state == Ngs2PlayState::Paused ||
+        voice.outputTransition == Ngs2VoiceTransition::Stop || voice.outputTransition == Ngs2VoiceTransition::Kill;
+    const bool pitchShiftActive = transitionOrPaused &&
+        (isSampler || voice.IsMixer() || (!voice.customPitchShift.empty() && Ngs2HasPitchShift(voice)));
+    const bool frozenSampler = isSampler && voice.state == Ngs2PlayState::Paused && voice.pausedAfterDecode;
+    const bool active = (voice.state == Ngs2PlayState::Playing || pitchShiftActive) && voice.channels != 0;
+    const bool directSamplerRender = active && isSampler && !frozenSampler &&
+        voice.outputTransition != Ngs2VoiceTransition::Kill && voice.InputChannels() == voice.channels;
+    const auto inputSamples = static_cast<std::size_t>(grain) * voice.InputChannels();
+    voice.samples.resize(inputSamples);
+    if (!directSamplerRender) std::fill(voice.samples.begin(), voice.samples.end(), 0.0f);
+    for (auto& buffer : voice.customBuffers) {
+        buffer.resize(inputSamples);
+        std::fill(buffer.begin(), buffer.end(), 0.0f);
+    }
     voice.hasSamples = false;
-    const bool pitchShiftActive = (Ngs2HasPitchShift(voice) || voice.IsSampler() || voice.IsMixer()) &&
-        (voice.state == Ngs2PlayState::Paused || voice.outputTransition == Ngs2VoiceTransition::Stop || voice.outputTransition == Ngs2VoiceTransition::Kill);
-    const bool frozenSampler = voice.IsSampler() && voice.state == Ngs2PlayState::Paused &&
-        (voice.stateFlags & (SCE_NGS2_VOICE_STATE_FLAG_PAUSED | SCE_NGS2_VOICE_STATE_FLAG_PLAYING)) ==
-        (SCE_NGS2_VOICE_STATE_FLAG_PAUSED | SCE_NGS2_VOICE_STATE_FLAG_PLAYING);
-    if ((voice.state == Ngs2PlayState::Playing || pitchShiftActive) && voice.channels != 0) {
-        if (voice.rack->rackId == SCE_NGS2_RACK_ID_SAMPLER || voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) {
+    if (active) {
+        if (isSampler) {
+            if (voice.IsMultiBufferSampler() && (voice.outputTransition != Ngs2VoiceTransition::None || voice.state == Ngs2PlayState::Paused ||
+                (voice.stateFlags & SCE_NGS2_VOICE_STATE_FLAG_PAUSED) != 0)) {
+                throw std::runtime_error("NGS2: multi-buffer custom sampler transitions are not verified");
+            }
             if (frozenSampler) RunFiltersOverSilence(voice, grain);
             else if (voice.outputTransition != Ngs2VoiceTransition::Kill) RenderSampler(voice, grain, systemRate);
         } else {
-            MixInputs(voice, voices, grain, systemRate);
+            MixInputs(voice, graph, grain, systemRate);
             if (voice.masteringLfe.enabled) Ngs2ApplyMasteringLfe(voice, grain, systemRate);
-            if (voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER ||
-                (!PS4_LIBRARY && voice.rack->rackId == SCE_NGS2_RACK_ID_MASTERING)) {
+            if (rackId == SCE_NGS2_RACK_ID_SUBMIXER || (!PS4_LIBRARY && rackId == SCE_NGS2_RACK_ID_MASTERING)) {
                 ProcessCompressor(voice, grain, systemRate);
             }
         }
-        if (voice.rack->rackId == SCE_NGS2_RACK_ID_REVERB && voice.reverb) voice.hasSamples = Ngs2ProcessReverb(voice, grain, systemRate);
-        Ngs2ProcessLegacyUserFx(voice, grain, systemRate);
-        Ngs2ProcessUserFx(voice, grain, systemRate);
-        Ngs2ApplyVoiceGain(voice, grain);
-        Ngs2UpdatePeakMeter(voice, grain);
+        if (rackId == SCE_NGS2_RACK_ID_REVERB && voice.reverb) voice.hasSamples = Ngs2ProcessReverb(voice, grain, systemRate);
+        if (voice.userFxHandler != nullptr) Ngs2ProcessLegacyUserFx(voice, grain, systemRate);
+        if (!voice.userFx.empty() || !voice.customUserFx.empty()) Ngs2ProcessUserFx(voice, grain, systemRate);
+        if (voice.outputTransition != Ngs2VoiceTransition::None || voice.state == Ngs2PlayState::Paused ||
+            (voice.stateFlags & SCE_NGS2_VOICE_STATE_FLAG_PAUSED) != 0) {
+            Ngs2ApplyVoiceGain(voice, grain);
+        }
+        if (rackId != SCE_NGS2_RACK_ID_CUSTOM_MASTERING) {
+            if (voice.peakMeterMode != 0) Ngs2UpdatePeakMeter(voice, grain);
+            else voice.peakHeight = 0.0f;
+        }
     }
-    if (voice.samples.size() != static_cast<std::size_t>(grain) * voice.channels) voice.samples.assign(static_cast<std::size_t>(grain) * voice.channels, 0.0f);
+    const auto outputSamples = static_cast<std::size_t>(grain) * voice.channels;
+    if (voice.samples.size() != outputSamples) {
+        voice.samples.resize(outputSamples);
+        std::fill(voice.samples.begin(), voice.samples.end(), 0.0f);
+    }
     voice.rendered = true;
 }
-
-struct Ngs2RenderJob {
-    Ngs2Voice* voice;
-    const std::vector<Ngs2Voice*>* voices;
-    std::uint32_t grain;
-    std::uint32_t sampleRate;
-    std::exception_ptr error;
-};
 
 static void APS5_VABI RunRenderJob(void* context, std::uint32_t index) {
     auto& job = static_cast<Ngs2RenderJob*>(context)[index];
@@ -558,7 +934,7 @@ static void APS5_VABI RunRenderJob(void* context, std::uint32_t index) {
         bool previous;
         ~WorkerScope() { Ngs2SetJobWorker(previous); }
     } workerScope{previous};
-    try { RenderVoice(*job.voice, *job.voices, job.grain, job.sampleRate); }
+    try { RenderVoice(*job.voice, *job.graph, job.grain, job.sampleRate); }
     catch (...) {
         job.error = std::current_exception();
         std::fill(job.voice->samples.begin(), job.voice->samples.end(), 0.0f);
@@ -568,47 +944,103 @@ static void APS5_VABI RunRenderJob(void* context, std::uint32_t index) {
 }
 
 static bool ScheduledVoice(const Ngs2Voice& voice) {
-    return voice.channels != 0 && (voice.state == Ngs2PlayState::Playing ||
-        ((voice.IsSampler() || voice.IsMixer() || Ngs2HasPitchShift(voice)) && (voice.state == Ngs2PlayState::Paused || voice.outputTransition == Ngs2VoiceTransition::Stop || voice.outputTransition == Ngs2VoiceTransition::Kill)));
+    if (voice.channels == 0) return false;
+    if (voice.state == Ngs2PlayState::Playing) return true;
+    const bool transitionOrPaused = voice.state == Ngs2PlayState::Paused ||
+        voice.outputTransition == Ngs2VoiceTransition::Stop || voice.outputTransition == Ngs2VoiceTransition::Kill;
+    return transitionOrPaused && (voice.IsSampler() || voice.IsMixer() || (!voice.customPitchShift.empty() && Ngs2HasPitchShift(voice)));
 }
 
-static void RenderScheduled(Ngs2System& system, const std::vector<Ngs2Voice*>& voices, std::uint32_t grain) {
+static void BuildRenderGraph(const Ngs2System& system, Ngs2RenderGraph& graph) {
+    graph.topologyGeneration = 0;
+    graph.voices.clear();
+    graph.rackIndices.clear();
+    for (std::size_t rackIndex = 0; rackIndex < system.racks.size(); ++rackIndex) {
+        auto* rack = system.racks[rackIndex];
+        for (auto& voice : rack->voices) {
+            voice.renderIndex = static_cast<std::uint32_t>(graph.voices.size());
+            graph.voices.push_back(&voice);
+            graph.rackIndices.push_back(rackIndex);
+        }
+    }
+    const std::size_t voiceCount = graph.voices.size();
+    graph.incomingOffsets.assign(voiceCount + 1, 0);
+    for (std::size_t sourceIndex = 0; sourceIndex < voiceCount; ++sourceIndex) {
+        const auto* source = graph.voices[sourceIndex];
+        for (const auto& port : source->ports) {
+            const auto* dest = port.dest;
+            if (dest == nullptr || dest->rack == nullptr || dest->rack->system != &system) continue;
+            const auto destIndex = dest->renderIndex;
+            if (destIndex < voiceCount && graph.voices[destIndex] == dest) ++graph.incomingOffsets[destIndex + 1];
+        }
+    }
+    for (std::size_t i = 0; i < voiceCount; ++i) graph.incomingOffsets[i + 1] += graph.incomingOffsets[i];
+    graph.incomingEdges.resize(graph.incomingOffsets[voiceCount]);
+    graph.incomingCursor.resize(voiceCount);
+    if (voiceCount != 0) std::memcpy(graph.incomingCursor.data(), graph.incomingOffsets.data(), voiceCount * sizeof(std::uint32_t));
+    for (std::size_t sourceIndex = 0; sourceIndex < voiceCount; ++sourceIndex) {
+        const auto* source = graph.voices[sourceIndex];
+        for (std::size_t p = 0; p < source->ports.size(); ++p) {
+            const auto* dest = source->ports[p].dest;
+            if (dest == nullptr || dest->rack == nullptr || dest->rack->system != &system) continue;
+            const auto destIndex = dest->renderIndex;
+            if (destIndex < voiceCount && graph.voices[destIndex] == dest) {
+                graph.incomingEdges[graph.incomingCursor[destIndex]++] = {
+                    static_cast<std::uint32_t>(sourceIndex),
+                    static_cast<std::uint32_t>(p),
+                };
+            }
+        }
+    }
+    graph.topologyGeneration = system.topologyGeneration;
+}
+
+static void RenderScheduled(Ngs2System& system, Ngs2RenderScratch& scratch, std::uint32_t grain) {
     auto& manager = system.jobManagers[0];
     const auto& option = manager.option;
     if (option.submit_handler == nullptr || option.flush_handler == nullptr || option.join_handler == nullptr) {
         throw std::invalid_argument("NGS2: an active render job manager requires submit, flush and join handlers");
     }
-    std::vector<std::uint32_t> depth(voices.size());
-    std::vector<std::uint8_t> visiting(voices.size());
+    const auto& graph = scratch.graph;
+    const auto& voices = graph.voices;
+    auto& depth = scratch.depth;
+    auto& visiting = scratch.visiting;
+    depth.assign(voices.size(), 0);
+    visiting.assign(voices.size(), 0);
     const auto rank = [&](auto&& self, std::size_t i) -> std::uint32_t {
         if (depth[i] != 0) return depth[i];
         if (visiting[i] != 0) throw std::invalid_argument("NGS2: the voice patches form a cycle");
         visiting[i] = 1;
         std::uint32_t value = 1;
         if (!voices[i]->IsSampler()) {
-            for (std::size_t j = 0; j < voices.size(); ++j) {
-                if (!ScheduledVoice(*voices[j])) continue;
-                for (const auto& port : voices[j]->ports) {
-                    if (port.dest == voices[i] && PortMixesAudio(port)) value = std::max(value, self(self, j) + 1);
-                }
+            const auto edgeBegin = graph.incomingOffsets[i];
+            const auto edgeEnd = graph.incomingOffsets[i + 1];
+            for (std::uint32_t e = edgeBegin; e < edgeEnd; ++e) {
+                const auto edge = graph.incomingEdges[e];
+                const auto* source = voices[edge.sourceIndex];
+                if (!ScheduledVoice(*source)) continue;
+                const auto& port = source->ports[edge.portIndex];
+                if (port.dest == voices[i] && PortMixesAudio(port)) value = std::max(value, self(self, edge.sourceIndex) + 1);
             }
         }
         visiting[i] = 0;
         return depth[i] = value;
     };
-    std::vector<std::size_t> order;
+    auto& order = scratch.order;
+    order.clear();
     for (std::size_t i = 0; i < voices.size(); ++i) {
         if (ScheduledVoice(*voices[i])) { rank(rank, i); order.push_back(i); }
-        else RenderVoice(*voices[i], voices, grain, system.option.sample_rate);
+        else RenderVoice(*voices[i], graph, grain, system.option.sample_rate);
     }
-    const auto rackIndex = [&](const Ngs2Voice* voice) { return std::find(system.racks.begin(), system.racks.end(), voice->rack) - system.racks.begin(); };
+    const auto& rackIndices = graph.rackIndices;
     std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
         if (depth[a] != depth[b]) return depth[a] < depth[b];
-        return rackIndex(voices[a]) > rackIndex(voices[b]);
+        return rackIndices[a] > rackIndices[b];
     });
-    std::vector<Ngs2RenderJob> jobs;
+    auto& jobs = scratch.jobs;
+    jobs.clear();
     jobs.reserve(order.size());
-    for (auto i : order) jobs.push_back({voices[i], &voices, grain, system.option.sample_rate, {}});
+    for (auto i : order) jobs.push_back({voices[i], &graph, grain, system.option.sample_rate, {}});
     system.jobsExecuting = true;
     struct JobScope {
         Ngs2System& system;
@@ -667,17 +1099,22 @@ static float MasteringOutputLevel(std::uint32_t channels, std::uint32_t channel,
     return Ngs2DefaultLevel(channels, channel, outputChannels, dest);
 }
 
-static std::vector<float>& OutputMix(std::vector<std::vector<float>>& mixes, const Ngs2RenderBufferInfo* bufferInfo, std::uint32_t numBufferInfo,
+static std::vector<float>& OutputMix(Ngs2RenderScratch& scratch, const Ngs2RenderBufferInfo* bufferInfo, std::uint32_t numBufferInfo,
                                      const Ngs2Voice& voice, std::uint32_t grain) {
     if (voice.outputId >= numBufferInfo) throw std::invalid_argument("NGS2: mastering output " + std::to_string(voice.outputId) + " has no render buffer");
     const auto& output = bufferInfo[voice.outputId];
     const auto sampleBytes = SampleBytes(output.waveform_type);
     if (output.num_channels != voice.channels && !HasMasteringMap(voice.channels, output.num_channels)) throw std::runtime_error("NGS2: mixing " + std::to_string(voice.channels) + " mastering channels into " + std::to_string(output.num_channels) + " is not implemented");
-    if (output.buffer == nullptr || output.buffer_size < static_cast<std::size_t>(grain) * output.num_channels * sampleBytes) {
+    const auto needed = static_cast<std::size_t>(grain) * output.num_channels;
+    if (output.buffer == nullptr || output.buffer_size < needed * sampleBytes) {
         throw std::invalid_argument("NGS2: render buffer " + std::to_string(voice.outputId) + " is missing or too small");
     }
-    auto& mix = mixes[voice.outputId];
-    if (mix.empty()) mix.resize(static_cast<std::size_t>(grain) * output.num_channels);
+    auto& mix = scratch.mixes[voice.outputId];
+    if (!scratch.mixUsed[voice.outputId]) {
+        mix.resize(needed);
+        std::fill(mix.begin(), mix.end(), 0.0f);
+        scratch.mixUsed[voice.outputId] = 1;
+    }
     return mix;
 }
 
@@ -687,15 +1124,21 @@ static void WriteOutput(const Ngs2RenderBufferInfo& output, const std::vector<fl
         return;
     }
     auto* pcm = static_cast<std::int16_t*>(output.buffer);
-    for (std::size_t i = 0; i < mix.size(); i++) {
-        const float scaled = mix[i] * 32767.0f;
+    const float* mixData = mix.data();
+    const std::size_t count = mix.size();
+    std::size_t i = 0;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (count >= 16 && RenderCpuHasAvx2()) i = WriteOutputI16Avx2(pcm, mixData, count);
+#endif
+    for (; i < count; i++) {
+        const float scaled = mixData[i] * 32767.0f;
         pcm[i] = std::isnan(scaled) ? 0 : static_cast<std::int16_t>(std::clamp(scaled, -32767.0f, 32767.0f));
     }
 }
 
-static std::vector<std::size_t> OutputBytes(const Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo, std::uint32_t numBufferInfo) {
+static OutputByteList OutputBytes(const Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo, std::uint32_t numBufferInfo) {
     const auto grain = system.option.num_grain_samples;
-    std::vector<std::size_t> outputBytes(numBufferInfo);
+    OutputByteList outputBytes(numBufferInfo);
     for (std::uint32_t i = 0; i < numBufferInfo; i++) {
         const auto& output = bufferInfo[i];
         if (output.buffer == nullptr) continue;
@@ -728,16 +1171,31 @@ void Ngs2RenderSilence(const Ngs2System& system, const Ngs2RenderBufferInfo* buf
 void Ngs2RenderSystem(Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo, std::uint32_t numBufferInfo) {
     const auto grain = system.option.num_grain_samples;
     const auto outputBytes = OutputBytes(system, bufferInfo, numBufferInfo);
-    std::vector<Ngs2Voice*> voices;
+    ScratchLease lease(system);
+    auto& scratch = lease.Get();
+    auto& graph = scratch.graph;
     for (auto* rack : system.racks) {
+        const bool isCustomMastering = rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING;
+        const bool isSamplerRack = rack->rackId == SCE_NGS2_RACK_ID_SAMPLER || rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER;
         for (auto& voice : rack->voices) {
-            voice.ApplyPendingControls();
+            if (!voice.pendingControls.empty()) voice.ApplyPendingControls();
+            else {
+                voice.pendingPlay = false;
+                voice.KillForRender(false);
+            }
             voice.decodePendingAtGrain = Ngs2DecodePending(voice);
+            if (!PS4_LIBRARY && isSamplerRack && voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_PCM_I16L) {
+                const bool frozen = voice.state == Ngs2PlayState::Paused && voice.pausedAfterDecode;
+                const bool mayStart = ScheduledVoice(voice) && !frozen && voice.outputTransition != Ngs2VoiceTransition::Kill;
+                voice.pcmCursorPossible = !voice.blocks.empty() && (voice.blocks.front().started || mayStart);
+            }
             voice.rendered = false;
             Ngs2PublishSamplerState(voice);
-            voices.push_back(&voice);
+            if (isCustomMastering) voice.publishedMasteringChannelPeaks = voice.masteringChannelPeaks;
         }
     }
+    if (graph.topologyGeneration != system.topologyGeneration) BuildRenderGraph(system, graph);
+    const auto& voices = graph.voices;
     {
         struct ProcessingScope {
             Ngs2System& system;
@@ -745,41 +1203,61 @@ void Ngs2RenderSystem(Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo
             explicit ProcessingScope(Ngs2System& value) : system(value), previous(value.processingVoices) { system.processingVoices = true; }
             ~ProcessingScope() { system.processingVoices = previous; }
         } processing(system);
-        if (system.jobManagers[0].handle != 0) RenderScheduled(system, voices, grain);
-        std::vector<std::vector<float>> mixes(numBufferInfo);
+        if (system.jobManagers[0].handle != 0) RenderScheduled(system, scratch, grain);
+        if (scratch.mixes.size() < numBufferInfo) scratch.mixes.resize(numBufferInfo);
+        scratch.mixUsed.assign(numBufferInfo, 0);
         for (auto* voice : voices) {
-            RenderVoice(*voice, voices, grain, system.option.sample_rate);
+            RenderVoice(*voice, graph, grain, system.option.sample_rate);
             if ((voice->rack->rackId != SCE_NGS2_RACK_ID_MASTERING && voice->rack->rackId != SCE_NGS2_RACK_ID_CUSTOM_MASTERING) || !voice->hasSamples || voice->KilledForRender() || Ngs2MasteringOutputUnbound(*voice, numBufferInfo)) continue;
-            auto& mix = OutputMix(mixes, bufferInfo, numBufferInfo, *voice, grain);
+            auto& mix = OutputMix(scratch, bufferInfo, numBufferInfo, *voice, grain);
+            float* mixData = mix.data();
             const std::uint32_t outputChannels = bufferInfo[voice->outputId].num_channels;
+            const auto gain = voice->masteringGain.value_or(Ngs2MasteringGain{});
             if (!PS4_LIBRARY && voice->rack->rackId == SCE_NGS2_RACK_ID_MASTERING) {
-                std::vector<float> mapped(grain);
+                const auto previous = voice->renderedMasteringGain.value_or(gain);
+                scratch.mapped.resize(grain);
+                float* mapped = scratch.mapped.data();
                 for (std::uint32_t dest = 0; dest < outputChannels; dest++) {
-                    std::fill(mapped.begin(), mapped.end(), 0.0f);
+                    std::fill(mapped, mapped + grain, 0.0f);
                     for (std::uint32_t channel = 0; channel < voice->channels; channel++) {
                         const float map = MasteringOutputLevel(voice->channels, channel, outputChannels, dest, false);
                         if (map == 0.0f) continue;
-                        for (std::uint32_t i = 0; i < grain; i++) mapped[i] += voice->samples[channel * grain + i] * map;
+                        const float* src = voice->samples.data() + static_cast<std::size_t>(channel) * grain;
+                        for (std::uint32_t i = 0; i < grain; i++) mapped[i] += src[i] * map;
                     }
                     const bool lfe = dest == 3 && voice->channels >= 4 && outputChannels >= 4;
-                    const float level = lfe ? voice->lfeLevel : voice->fbwLevel;
-                    for (std::uint32_t i = 0; i < grain; i++) mix[i * outputChannels + dest] += mapped[i] * level;
+                    const float before = lfe ? previous.lfe : previous.fbw;
+                    const float now = lfe ? gain.lfe : gain.fbw;
+                    if (before == now) {
+                        for (std::uint32_t i = 0; i < grain; i++) mixData[static_cast<std::size_t>(i) * outputChannels + dest] += mapped[i] * now;
+                    } else {
+                        ForEachGainFrame(before, now, grain, [&](std::uint32_t i, float level) {
+                            mixData[static_cast<std::size_t>(i) * outputChannels + dest] += mapped[i] * level;
+                        });
+                    }
                 }
                 continue;
             }
             for (std::uint32_t channel = 0; channel < voice->channels; channel++) {
                 const bool lfe = channel == 3 && (voice->channels == 6 || voice->channels == 8);
-                const float level = lfe ? voice->lfeLevel : voice->fbwLevel;
+                const float level = lfe ? gain.lfe : gain.fbw;
+                const float* src = voice->samples.data() + static_cast<std::size_t>(channel) * grain;
                 for (std::uint32_t dest = 0; dest < outputChannels; dest++) {
                     const float map = MasteringOutputLevel(voice->channels, channel, outputChannels, dest, voice->rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING);
                     if (map == 0.0f) continue;
-                    for (std::uint32_t i = 0; i < grain; i++) mix[i * outputChannels + dest] += voice->samples[channel * grain + i] * level * map;
+                    for (std::uint32_t i = 0; i < grain; i++) mixData[static_cast<std::size_t>(i) * outputChannels + dest] += src[i] * level * map;
                 }
             }
         }
         for (std::uint32_t i = 0; i < numBufferInfo; i++) {
-            if (!mixes[i].empty()) WriteOutput(bufferInfo[i], mixes[i]);
+            if (scratch.mixUsed[i]) WriteOutput(bufferInfo[i], scratch.mixes[i]);
             else if (outputBytes[i] != 0) std::memset(bufferInfo[i].buffer, 0, outputBytes[i]);
+        }
+    }
+    if (!PS4_LIBRARY) {
+        for (auto* rack : system.racks) {
+            if (rack->rackId != SCE_NGS2_RACK_ID_MASTERING) continue;
+            for (auto& voice : rack->voices) voice.renderedMasteringGain = voice.masteringGain;
         }
     }
     for (auto* rack : system.racks) {
@@ -788,15 +1266,22 @@ void Ngs2RenderSystem(Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo
             if (voice->state == Ngs2PlayState::Stopped) voice->state = Ngs2PlayState::Empty;
             const bool wasPaused = (voice->stateFlags & SCE_NGS2_VOICE_STATE_FLAG_PAUSED) != 0;
             voice->stateFlags = static_cast<std::uint32_t>(voice->state);
-            if (wasPaused && voice->state == Ngs2PlayState::Paused && voice->IsSampler()) voice->stateFlags |= SCE_NGS2_VOICE_STATE_FLAG_PLAYING;
-            if (voice->state == Ngs2PlayState::Playing && voice->IsSampler() && voice->samplerStarved && voice->acceptsBlocks) voice->stateFlags |= SCE_NGS2_VOICE_STATE_FLAG_EMPTY;
+            voice->pausedAfterDecode = wasPaused && voice->state == Ngs2PlayState::Paused && voice->IsSampler();
+            if (voice->pausedAfterDecode && !PS4_LIBRARY) voice->stateFlags |= SCE_NGS2_VOICE_STATE_FLAG_PLAYING;
+            if (voice->state == Ngs2PlayState::Playing && voice->IsSampler() && voice->samplerStarved && voice->acceptsBlocks) {
+                voice->stateFlags = PS4_LIBRARY
+                    ? static_cast<std::uint32_t>(SCE_NGS2_VOICE_STATE_FLAG_INUSE | SCE_NGS2_VOICE_STATE_FLAG_EMPTY)
+                    : static_cast<std::uint32_t>(voice->stateFlags | SCE_NGS2_VOICE_STATE_FLAG_EMPTY);
+            }
             Ngs2PublishSamplerState(*voice);
         }
-        std::vector<std::pair<Ngs2Voice*, Ngs2QueuedCallback>> events;
+        auto& events = scratch.events;
+        events.clear();
         for (auto& voice : rack->voices) {
             voice.dispatchBlockCallbacks.swap(voice.pendingBlockCallbacks);
             for (const auto& event : voice.dispatchBlockCallbacks) events.emplace_back(&voice, event);
         }
+        if (events.empty()) continue;
         struct CallbackScope {
             Ngs2Rack& rack;
             ~CallbackScope() { for (auto& voice : rack.voices) voice.dispatchBlockCallbacks.clear(); }

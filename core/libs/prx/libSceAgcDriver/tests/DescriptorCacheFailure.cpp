@@ -7,6 +7,8 @@
 #include <cstring>
 #include <exception>
 #include <new>
+#include <span>
+#include <vector>
 
 namespace {
 thread_local bool failNextAllocation = false;
@@ -42,6 +44,7 @@ struct VulkanObjects {
     std::uint32_t createdPools = 0;
     bool failAfterLayout = false;
     bool failAfterPool = false;
+    bool rejectChainPool = false;
     std::array<bool, 32> poolUsed{};
 } objects;
 
@@ -64,7 +67,8 @@ VKAPI_ATTR void VKAPI_CALL DestroyLayout(VkDevice, VkDescriptorSetLayout, const 
     --objects.layouts;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL CreatePool(VkDevice, const VkDescriptorPoolCreateInfo*, const VkAllocationCallbacks*, VkDescriptorPool* pool) {
+VKAPI_ATTR VkResult VKAPI_CALL CreatePool(VkDevice, const VkDescriptorPoolCreateInfo* info, const VkAllocationCallbacks*, VkDescriptorPool* pool) {
+    if (objects.rejectChainPool && info->maxSets > 1u) return VK_ERROR_FRAGMENTATION;
     RequireTest(objects.next < objects.poolUsed.size(), "mock pool capacity exceeded");
     *pool = reinterpret_cast<VkDescriptorPool>(objects.next++);
     ++objects.pools;
@@ -166,6 +170,25 @@ bool PoolFailure(bool updateAfterBind, bool grow) {
     return objects.layouts == 0 && objects.pools == 0;
 }
 
+bool LayoutBindingFlags() {
+    objects = {};
+    {
+        DescriptorCache cache(TestContext());
+        const std::array<VkDescriptorSetLayoutBinding, 2> bindings{{binding, {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}}};
+        const std::array<std::uint32_t, 8> tableKey{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2, VK_SHADER_STAGE_COMPUTE_BIT};
+        const std::array<VkDescriptorBindingFlags, 2> flags{0, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT};
+        const auto table = cache.Layout(tableKey, bindings, false, flags);
+        const auto plain = cache.Layout(key, std::span(&binding, 1), true);
+        const auto tableFlags = cache.BindingFlags(table);
+        const auto plainFlags = cache.BindingFlags(plain);
+        RequireTest(tableFlags.has_value() && *tableFlags == std::vector<VkDescriptorBindingFlags>(flags.begin(), flags.end()), "a layout did not report the binding flags it was created with");
+        RequireTest(plainFlags.has_value() && *plainFlags == std::vector<VkDescriptorBindingFlags>{VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT}, "a layout created without flags did not report its update-after-bind default");
+        RequireTest(!cache.BindingFlags(reinterpret_cast<VkDescriptorSetLayout>(std::uintptr_t{0x7777})).has_value(), "a layout the cache never made reported binding flags");
+    }
+    std::printf("binding flags: unowned=%u\n", objects.layouts);
+    return objects.layouts == 0;
+}
+
 bool KeptSetFailure() {
     objects = {};
     {
@@ -198,10 +221,25 @@ bool KeptSetFailure() {
 
 int main() {
     int failures = 0;
+    objects = {};
+    {
+        DescriptorCache cache(TestContext());
+        const auto layout = cache.Layout(key, std::span(&binding, 1), true);
+        objects.rejectChainPool = true;
+        const auto allocation = cache.Allocate(layout, std::span(&size, 1), true);
+        RequireTest(allocation.set != VK_NULL_HANDLE && cache.Counters().dedicatedPools == 1u, "an update-after-bind pool under pressure did not allocate the exact set");
+        cache.Free(allocation);
+        const auto created = objects.createdPools;
+        const auto reused = cache.Allocate(layout, std::span(&size, 1), true);
+        RequireTest(reused.set == allocation.set && cache.Counters().reusedSets == 1u && objects.createdPools == created, "an update-after-bind pool under pressure destroyed a kept set that matched instead of reusing it");
+        cache.Free(reused);
+    }
+    RequireTest(objects.layouts == 0u && objects.pools == 0u, "the fallback pool was leaked");
     for (const bool updateAfterBind : {false, true}) {
         if (!LayoutFailure(updateAfterBind)) ++failures;
         for (const bool grow : {false, true}) if (!PoolFailure(updateAfterBind, grow)) ++failures;
     }
     if (!KeptSetFailure()) ++failures;
+    if (!LayoutBindingFlags()) ++failures;
     return failures == 0 ? 0 : 1;
 }

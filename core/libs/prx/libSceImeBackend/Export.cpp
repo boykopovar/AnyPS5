@@ -126,8 +126,9 @@ void APS5_VABI sceImeBackendParamInit(void* param) {
     unsigned char local[0x28] = {};
     std::memset(local, 0xff, 4);
     const int savedErrno = errno;
-    GuestCopyOut_nid_no_patch(param, local, sizeof(local));
+    const bool copied = GuestCopyOut_nid_no_patch(param, local, sizeof(local));
     errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceImeBackendOpen(const SceImeBackendParam* param, void* reserved) {

@@ -24,10 +24,14 @@ struct BindingAllocationResult : CompiledBindingLayout {
 
 class BindingAllocator {
 public:
-    [[nodiscard]] BindingAllocationResult Allocate(IrProgram& program, const BindingLayout& layout, bool registrationModules = false, bool stencilReplay = false) const;
+    [[nodiscard]] BindingAllocationResult Allocate(IrProgram& program, const BindingLayout& layout, bool registrationModules = false, bool stencilReplay = false, bool runtimeDescriptorHeaps = true) const;
     [[nodiscard]] const IrDescriptorBinding& FindBinding(const IrBindingLayout& layout, DescriptorBindingKind kind) const;
 
 };
+
+std::uint32_t DriverStorageBufferCount(bool workgroupMemory, bool scratchPool, bool splitState, bool bindlessHeap);
+bool FitsDescriptorLimits(const IrBindingLayout& layout, const DescriptorTargetLimits& limits, std::uint32_t driverStorageBuffers = 0u, bool bindlessHeap = false);
+bool ProvidesInactiveImages(const IrBindingLayout& layout, const DescriptorTargetLimits& limits);
 
 }
 

@@ -106,6 +106,8 @@ def presentmon_stream(raw, run):
     chain = parse_swapchain(run["swapchain"])
     application = run["application"].casefold()
     for row in reader:
+        if not row:
+            continue
         if len(row) != len(header):
             raise ValueError(f"CSV line {reader.line_num} has the wrong column count")
         for field, index in loss_columns:
@@ -306,7 +308,10 @@ def presentmon_aggregate(pairs):
 def compare_presentmon_series(path, sha256):
     path = Path(path)
     raw, source, _ = read_pinned(path, sha256, MAX_MANIFEST_BYTES)
-    plan = read_presentmon_plan(raw)
+    try:
+        plan = read_presentmon_plan(raw)
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"{path}: {error}") from error
     runs = load_presentmon_runs(plan["runs"], path.parent, plan["duration_s"])
     pairs = compare_presentmon_pairs(runs)
     aggregate = presentmon_aggregate(pairs)

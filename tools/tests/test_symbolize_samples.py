@@ -744,16 +744,32 @@ class SymbolizeSamplesTests(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
                 self.assertIn("bad-address.txt:2:", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
-        samples.write_text("# 5 samples\nMy Game.exe 0xABCD 5 5\n", encoding="utf-8")
-        self.assertEqual(symbolize_samples.load(samples).self_counts[("My Game.exe", "0xABCD")], 5)
+        for space in (" ", "\u00a0"):
+            with self.subTest(space=space):
+                fields = space.join(("My Game.exe", "0xABCD", "5", "5"))
+                samples.write_text(f"# 5 samples\n{fields}\n", encoding="utf-8")
+                self.assertEqual(symbolize_samples.load(samples).self_counts[("My Game.exe", "0xABCD")], 5)
 
     def test_collapsed_stack_with_spaced_numeric_module_name_keeps_its_count(self):
         samples = self.root / "worker.collapsed.txt"
-        stack = "ntdll.dll+0x10;My 2 Game.exe+0x1011"
-        samples.write_text(f"# samples=5 depth=64 truncated=0\n{stack} 5\n", encoding="utf-8")
-        capture = symbolize_samples.load(samples)
-        self.assertEqual(capture.stacks, {stack: 5})
-        self.assertEqual(capture.self_counts, {})
+        stacks = (
+            "ntdll.dll+0x10;My 2 Game.exe+0x1011",
+            "ntdll.dll+0x10;module 0x1 last\u00a0part.exe+0x1011",
+            "module 0x1 last\u00a0part.exe+0x1011",
+        )
+        prefixes = (
+            ("", {}),
+            ("# samples=5 depth=64 truncated=0\n", {}),
+            ("# 5 samples\n", {}),
+            ("# 10 samples\nouter;inner 5\n", {"outer;inner": 5}),
+        )
+        for prefix, preceding_stacks in prefixes:
+            for stack in stacks:
+                with self.subTest(prefix=prefix, stack=stack):
+                    samples.write_text(f"{prefix}{stack} 5\n", encoding="utf-8")
+                    capture = symbolize_samples.load(samples)
+                    self.assertEqual(capture.stacks, {**preceding_stacks, stack: 5})
+                    self.assertEqual(capture.self_counts, {})
 
     def test_collapsed_stack_rejects_empty_frames(self):
         samples = self.root / "worker.collapsed.txt"
@@ -1008,6 +1024,12 @@ class SymbolizeSamplesTests(unittest.TestCase):
             ("module-size-arabic-hex", "# 5 samples\nlibSceAgcDriver.prx 0x1011 5 5\n# module libSceAgcDriver.prx \u0663\u0660\u0660\u0660 0x6ad92ac4\n", 3),
             ("module-size-prefixed-arabic", "# 5 samples\nlibSceAgcDriver.prx 0x1011 5 5\n# module libSceAgcDriver.prx 0x\u0663000 0x6ad92ac4\n", 3),
             ("module-missing-timestamp", "# 5 samples\nlibSceAgcDriver.prx 0x1011 5 5\n# module libSceAgcDriver.prx 0x3000\n", 3),
+            ("address-self-incomplete-frame", "# 9 samples\nlibSceAgcDriver.prx 0x1011 many+0xNOTHEX 9\n", 2),
+            ("address-self-offset-only", "# 9 samples\nlibSceAgcDriver.prx 0x1011 +0x10 9\n", 2),
+            ("worker-self-frame-suffix", "# 9 samples\nlibSceAgcDriver.prx 0x1011 many+0x10 9\n", 2),
+            ("headerless-self-frame-suffix", "libSceAgcDriver.prx 0x1011 many+0x10 9\n", 1),
+            ("identity-only-self-frame-suffix", "# module libSceAgcDriver.prx 0x3000 0x10\nlibSceAgcDriver.prx 0x1011 many+0x10 9\n", 2),
+            ("thread-self-frame-suffix", "thread 7 samples 9\n  libSceAgcDriver.prx 0x1011 many+0x10 9\n", 2),
         ]
         for label, text, line_number in cases:
             with self.subTest(case=label):
@@ -1063,6 +1085,53 @@ class SymbolizeSamplesTests(unittest.TestCase):
         self.assertEqual(errors, "")
         self.assertEqual(lines[0], "9 samples")
         self.assertIn(f"4  44.4%  {unicode_name}!short", lines[2])
+
+    def test_only_file_newlines_separate_sample_records(self):
+        name = "module\u2028separator.prx"
+        build_pe(self.libs / name)
+        header = f"# module {name} {SIZE_OF_IMAGE:#x} {TIMESTAMP:#x}"
+        capture = self.root / "capture.txt"
+        for newline in ("\n", "\r\n", "\r"):
+            for record in (f"{name}+0x1011 2", f"{name} 0x1011 2 2"):
+                with self.subTest(newline=newline, record=record):
+                    capture.write_bytes(("\ufeff" + newline.join((header, record))).encode("utf-8"))
+                    samples = symbolize_samples.load(capture)
+                    symbolizer = symbolize_samples.Symbolizer([self.libs], samples.headers, False)
+                    total, self_counts, inclusive = symbolize_samples.sample_counts(symbolizer, samples)
+                    self.assertEqual(total, 2)
+                    self.assertEqual(self_counts, {f"{name}!short": 2})
+                    self.assertEqual(inclusive, self_counts)
+
+    def test_leading_whitespace_does_not_merge_module_identities(self):
+        ordinary = "module.prx"
+        build_pe(self.libs / ordinary)
+        capture = self.root / "capture.txt"
+        for prefix in ("\u2028", " "):
+            prefixed = prefix + ordinary
+            build_pe(self.libs / prefixed, timestamp=TIMESTAMP + 1)
+            headers = (
+                f"# module {ordinary} {SIZE_OF_IMAGE:#x} {TIMESTAMP:#x}\r\n"
+                f"# module {prefixed} {SIZE_OF_IMAGE:#x} {TIMESTAMP + 1:#x}\r\n"
+            )
+            address_rows = (f"{ordinary} 0x1011 2 2\r\n", f"{prefixed} 0x1011 3 3\r\n")
+            formats = {
+                "worker": "".join(address_rows),
+                "thread": "thread 7 samples 5\r\n" + "".join("  " + row for row in address_rows),
+                "collapsed": f"{ordinary}+0x1011 2\r\n{prefixed}+0x1011 3\r\n",
+            }
+            for kind, rows in formats.items():
+                with self.subTest(prefix=prefix, kind=kind):
+                    capture.write_bytes((headers + rows).encode("utf-8"))
+                    samples = symbolize_samples.load(capture)
+                    self.assertEqual(samples.headers, {
+                        ordinary: (SIZE_OF_IMAGE, TIMESTAMP),
+                        prefixed: (SIZE_OF_IMAGE, TIMESTAMP + 1),
+                    })
+                    symbolizer = symbolize_samples.Symbolizer([self.libs], samples.headers, False)
+                    total, self_counts, inclusive = symbolize_samples.sample_counts(symbolizer, samples)
+                    self.assertEqual(total, 5)
+                    self.assertEqual(self_counts, {f"{ordinary}!short": 2, f"{prefixed}!short": 3})
+                    self.assertEqual(inclusive, self_counts)
 
     def test_unusable_inputs_are_usage_errors(self):
         good = self.root / "good.collapsed.txt"
@@ -1462,6 +1531,47 @@ class CandidateModuleTests(unittest.TestCase):
 
 
 class ThreadFilterInputTests(unittest.TestCase):
+    def test_since_rejects_snapshots_at_the_selected_thread_address_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            earlier, later = root / "earlier.txt", root / "later.txt"
+
+            def capture(path, rows, extra):
+                lines = ["# module example.exe 0x10000 0x1"]
+                for thread, count in rows:
+                    lines.append(f"thread {thread} samples {count + extra}")
+                    for index in range(count):
+                        samples = 1 + extra if index == 0 else 1
+                        lines.append(f"  example.exe {0x1000 + index:#x} {samples} {samples}")
+                path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            capture(earlier, [(7, 40), (8, 39)], 0)
+            capture(later, [(7, 40), (8, 39)], 1)
+            command = [sys.executable, symbolize_samples.__file__, str(later),
+                       "--since", str(earlier), "--libs", str(root), "--json"]
+            for options in ([], ["--thread", "7"], ["--thread", "7", "--require-matching-window"]):
+                with self.subTest(options=options):
+                    result = subprocess.run(command + options, capture_output=True, text=True, timeout=5)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("earlier snapshot", result.stderr)
+                    self.assertIn("thread 7", result.stderr)
+                    self.assertIn("40-address limit", result.stderr)
+
+            kept = subprocess.run(command + ["--thread", "8", "--require-matching-window"],
+                                  capture_output=True, text=True, timeout=5)
+            self.assertEqual(kept.returncode, 0, kept.stderr)
+            report = json.loads(kept.stdout)
+            self.assertEqual(report["samples"], 1)
+            self.assertEqual(report["self"], [{"symbol": "example.exe+0x1000", "count": 1}])
+
+            capture(earlier, [(7, 39)], 0)
+            capture(later, [(7, 40)], 0)
+            result = subprocess.run(command, capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("later snapshot", result.stderr)
+
     def test_address_captures_without_thread_headings_reject_thread_filter(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1809,8 +1919,15 @@ class WindowHelperTests(unittest.TestCase):
         self.assertEqual(report["modules"], [])
 class HeaderWindowTests(unittest.TestCase):
     def test_read_headers_marks_a_repeated_module_name_as_ambiguous(self):
-        lines = ["# module libA 0x10 0x20", "# module libB 0x1 0x2", "# module liba 0x9 0x9", "not a header"]
-        self.assertEqual(symbolize_samples.read_headers(lines), {"liba": False, "libb": (1, 2)})
+        for repeated in (
+            "# module liba 0x9 0x9",
+            "#\u00a0module liba 0x9 0x9",
+            "# module\u00a0liba 0x9 0x9",
+            "# module liba\u00a00x9\u00a00x9",
+        ):
+            with self.subTest(repeated=repeated):
+                lines = ["# module libA 0x10 0x20", "# module libB 0x1 0x2", repeated, "not a header"]
+                self.assertEqual(symbolize_samples.read_headers(lines), {"liba": False, "libb": (1, 2)})
 
     def test_window_subtracts_counters_and_keeps_the_later_headers(self):
         later = symbolize_samples.Samples()

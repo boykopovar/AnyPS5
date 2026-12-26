@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionProgress.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Queues/QueueCensus.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -66,6 +67,7 @@ struct Submission {
     std::uint64_t serial;
     std::uint32_t queue;
     std::vector<std::uint32_t> commands;
+    std::shared_ptr<const std::vector<std::uint32_t>> censusCommands;
     std::shared_ptr<SubmissionProgress> progress;
 
     std::shared_ptr<const ShaderRegistry> shaders;
@@ -83,6 +85,7 @@ struct Submission {
 
     std::uint64_t received = 0;
     std::vector<std::uint64_t> labelWrites;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> storedRanges;
     std::set<std::size_t> heldAtSubmit;
     std::chrono::steady_clock::time_point receivedAt{};
     std::chrono::steady_clock::time_point copiedAt{};
@@ -106,8 +109,17 @@ struct Submission {
         std::shared_ptr<const PreparedWaits> waits{};
         std::uint64_t copiedAt = 0;
         bool copiedUnderWrite = false;
+        std::size_t copiedWords = 0;
+        std::shared_ptr<const std::vector<std::uint32_t>> source{};
     };
     std::vector<IndirectSegment> indirectSegments;
+    const std::uint32_t* root = nullptr;
+    std::size_t rootWords = 0;
+    std::uint64_t rootCopiedAt = 0;
+    bool rootCopiedUnderWrite = false;
+    bool rootUnread = false;
+    PreparedWaits rootWaits;
+    std::size_t loweredPackets = 0;
 };
 
 struct QueueWorker {
@@ -117,7 +129,9 @@ struct QueueWorker {
     std::unordered_map<std::uint64_t, std::uint32_t> unfinishedWrites;
     std::uint64_t executingWaitFree = 0;
     bool executingWaits = false;
+    bool executing = false;
     alignas(64) std::atomic<std::uint64_t> executingPacket{0};
+    QueueCensusSegment census;
     std::thread thread;
 };
 

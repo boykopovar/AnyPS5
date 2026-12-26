@@ -323,7 +323,8 @@ void CheckBy(const Result& result, const Format& format, std::uint32_t selected,
         const auto level = mip ? Input[lane * 4u + 2u] : 0u;
         const auto width = level < Levels ? std::max(Width >> level, 1u) : 0u;
         const auto height = level < Levels ? std::max(Height >> level, 1u) : 0u;
-        const bool inside = column < width && width - column >= elements && row < height;
+        const bool fits = !packed || format.bytes * elements <= 4u;
+        const bool inside = fits && column < width && width - column >= elements && row < height;
         std::array<std::uint32_t, 4> expected{};
         for (std::uint32_t element = 0; inside && element < elements; ++element) {
             const auto raw = Raw(format, selected, level, (column & ~(elements - 1u)) + element, row);
@@ -351,7 +352,9 @@ void ByLoads(AgcDriver::VulkanDevice& device) {
     constexpr std::array formats{
         Format{1u, 1u, 1u}, Format{5u, 1u, 1u}, Format{6u, 1u, 1u}, Format{2u, 1u, 1u},
         Format{7u, 2u, 1u}, Format{11u, 2u, 1u}, Format{12u, 2u, 1u}, Format{8u, 2u, 1u}, Format{13u, 2u, 1u},
-        Format{14u, 2u, 2u}, Format{18u, 2u, 2u}, Format{19u, 2u, 2u}, Format{15u, 2u, 2u}};
+        Format{14u, 2u, 2u}, Format{18u, 2u, 2u}, Format{19u, 2u, 2u}, Format{15u, 2u, 2u},
+        Format{20u, 4u, 1u}, Format{21u, 4u, 1u}, Format{23u, 4u, 2u}, Format{27u, 4u, 2u}, Format{28u, 4u, 2u},
+        Format{56u, 4u, 4u}, Format{60u, 4u, 4u}, Format{61u, 4u, 4u}};
     for (const auto opcode : {0x42u, 0x43u, 0x4au, 0x4bu, 0x70u, 0x71u, 0x73u, 0x74u}) {
         const bool packed = opcode >= 0x70u;
         const auto elements = packed ? opcode == 0x71u || opcode == 0x74u ? 4u : 2u : (opcode & 1u) != 0u ? 4u : 2u;
@@ -359,13 +362,14 @@ void ByLoads(AgcDriver::VulkanDevice& device) {
         std::map<std::uint32_t, std::uint64_t> artifacts;
         std::map<std::uint32_t, std::vector<std::uint32_t>> tableCodes;
         for (const auto& format : formats) {
-            if (elements == 4u && format.bytes != 1u) continue;
+            const bool fits = format.bytes * elements <= 4u;
+            if (!packed && !fits) continue;
             if (packed && (format.id == 2u || format.id == 8u || format.id == 13u || format.id == 15u)) continue;
             const auto count = packed ? 1u : elements * format.components;
             const auto dmask = (1u << count) - 1u;
             auto [code, inserted] = tableCodes.try_emplace(dmask, Code(opcode, dmask, true));
             const auto directCode = Code(opcode, dmask, false);
-            const Format other = format.bytes == 1u ? Format{5u, 1u, 1u} : format.components == 2u ? Format{18u, 2u, 2u} : Format{11u, 2u, 1u};
+            const Format other = format.bytes == 1u || !fits ? Format{5u, 1u, 1u} : format.components == 2u ? Format{18u, 2u, 2u} : Format{11u, 2u, 1u};
             FillTexture(0u, format);
             FillTexture(1u, other);
             if (format.id == 13u) {
@@ -394,6 +398,17 @@ void ByLoads(AgcDriver::VulkanDevice& device) {
                 auto& artifact = artifacts[dmask];
                 if (artifact != 0u) Require(table.cacheHit && table.artifact == artifact, name + ": runtime format rebuilt BY shader");
                 artifact = table.artifact;
+            }
+            for (const auto swizzle : {0xf2eu, 0x924u, 0x000u, 0x249u}) {
+                SetEntry(0u, Descriptor(0u, format, swizzle));
+                const auto name = "table BY/PCK opcode " + std::to_string(opcode) + " format " + std::to_string(format.id) + " swizzle " + std::to_string(swizzle);
+                const auto direct = Run(device, directCode, 0u);
+                CheckBy(direct, format, 0u, elements, dmask, mip, packed, name + " direct");
+                const auto table = Run(device, code->second, 0u);
+                Require(table.tables != 0u && table.log.find("image table:") == std::string::npos, name + ": valid entry rejected:\n" + table.log);
+                CheckBy(table, format, 0u, elements, dmask, mip, packed, name);
+                Require(table.words == direct.words, name + ": direct/table raw-bit mismatch");
+                Require(table.cacheHit && table.artifact == artifacts[dmask], name + ": T# swizzle rebuilt BY shader");
             }
             Require(Texels == initial, "table BY/PCK load wrote texture storage");
         }
@@ -429,10 +444,10 @@ bool PackedLoadable(const Format& format) {
 
 void PackedStores(AgcDriver::VulkanDevice& device) {
     constexpr std::array formats{
-        Format{5u, 1u, 1u}, Format{11u, 2u, 1u}, Format{12u, 2u, 1u}, Format{18u, 2u, 2u}, Format{19u, 2u, 2u},
+        Format{5u, 1u, 1u}, Format{6u, 1u, 1u}, Format{11u, 2u, 1u}, Format{12u, 2u, 1u}, Format{18u, 2u, 2u}, Format{19u, 2u, 2u},
         Format{20u, 4u, 1u}, Format{21u, 4u, 1u}, Format{22u, 4u, 1u, true},
-        Format{27u, 4u, 2u}, Format{28u, 4u, 2u}, Format{60u, 4u, 4u}, Format{62u, 8u, 2u},
-        Format{63u, 8u, 2u}, Format{64u, 8u, 2u, true}, Format{69u, 8u, 4u},
+        Format{27u, 4u, 2u}, Format{28u, 4u, 2u}, Format{60u, 4u, 4u}, Format{61u, 4u, 4u}, Format{62u, 8u, 2u},
+        Format{63u, 8u, 2u}, Format{64u, 8u, 2u, true}, Format{69u, 8u, 4u}, Format{70u, 8u, 4u},
         Format{1u, 1u, 1u}, Format{2u, 1u, 1u}, Format{7u, 2u, 1u}, Format{8u, 2u, 1u}, Format{13u, 2u, 1u},
         Format{14u, 2u, 2u}, Format{23u, 4u, 2u}, Format{29u, 4u, 2u}, Format{56u, 4u, 4u}, Format{57u, 4u, 4u},
         Format{65u, 8u, 4u}, Format{71u, 8u, 4u},
@@ -703,26 +718,22 @@ void UnsupportedStores(AgcDriver::VulkanDevice& device) {
     FillTexture(1u, Format{11u, 2u, 1u});
     FillInput(false);
     const auto initial = Texels;
+    std::vector<std::vector<std::uint32_t>> programs;
     for (const auto opcode : {0x52u, 0x53u, 0x5au, 0x5bu}) {
-        for (const auto table : {false, true}) {
-            const auto code = Code(opcode, (opcode & 1u) != 0u ? 15u : 3u, table);
-            std::string refusal;
-            try {
-                Run(device, code, 0u, 1u, false);
-            } catch (const std::exception& error) {
-                refusal = error.what();
-            }
-            Require(refusal.find("stores are not implemented") != std::string::npos, "unsupported BY store opcode " + std::to_string(opcode) + " was not rejected before GPU submission: " + refusal);
-            Require(Texels == initial, "unsupported BY store compilation modified an image");
-        }
+        const auto dmask = (opcode & 1u) != 0u ? 15u : 3u;
+        const auto direct = Run(device, Code(opcode, dmask, false), 0u, 1u, false);
+        Require(direct.faults == 0u && direct.tables == 0u, "BY2/BY4 store opcode " + std::to_string(opcode) + " rejected a direct identity-swizzled 2D image");
+        const auto table = Run(device, programs.emplace_back(Code(opcode, dmask, true)), 0u);
+        Require(table.log.find("image table:") != std::string::npos, "BY2/BY4 store opcode " + std::to_string(opcode) + " through an image table was not poisoned:\n" + table.log);
+        Require(Texels == initial, "BY2/BY4 store through an image table modified an image");
     }
     SetEntry(0u, Descriptor(0u, Format{5u, 1u, 1u}));
     for (const auto opcode : {0x76u, 0x77u, 0x79u, 0x7au}) {
-        const auto poisoned = Run(device, Code(opcode, 1u, true), 0u);
+        const auto poisoned = Run(device, programs.emplace_back(Code(opcode, 1u, true)), 0u);
         Require(poisoned.faults != 0u && poisoned.log.find("image table:") != std::string::npos, "PCK store opcode " + std::to_string(opcode) + " through an image table was not poisoned");
         Require(Texels == initial, "PCK store opcode " + std::to_string(opcode) + " through an image table modified an image");
     }
-    std::cout << "BY stores rejected without GPU submission and PCK stores through image tables poisoned\n";
+    std::cout << "BY stores accepted directly and poisoned through image tables; PCK stores poisoned through image tables\n";
 }
 
 struct Rejection {
@@ -742,16 +753,12 @@ void RejectedEntries(AgcDriver::VulkanDevice& device) {
         Rejection{2u, 1u, {5u, 1u, 1u}, 0xf2eu},
         Rejection{0x42u, 3u, {20u, 4u, 1u}, Identity},
         Rejection{0x43u, 15u, {11u, 2u, 1u}, Identity},
-        Rejection{0x42u, 3u, {5u, 1u, 1u}, 0xf2eu},
         Rejection{0x70u, 1u, {2u, 1u, 1u}, Identity},
         Rejection{0x70u, 1u, {13u, 2u, 1u}, Identity},
-        Rejection{0x70u, 1u, {20u, 4u, 1u}, Identity},
-        Rejection{0x71u, 1u, {11u, 2u, 1u}, Identity},
-        Rejection{0x74u, 1u, {18u, 2u, 2u}, Identity},
-        Rejection{0x70u, 1u, {5u, 1u, 1u}, 0xf2eu},
+        Rejection{0x70u, 1u, {22u, 4u, 1u}, Identity},
+        Rejection{0x71u, 1u, {13u, 2u, 1u}, Identity},
+        Rejection{0x74u, 1u, {15u, 2u, 2u}, Identity},
         Rejection{10u, 1u, {44u, 4u, 4u}, Identity},
-        Rejection{10u, 1u, {6u, 1u, 1u}, Identity},
-        Rejection{10u, 1u, {61u, 4u, 4u}, Identity},
         Rejection{10u, 1u, {50u, 4u, 4u}, Identity},
         Rejection{10u, 1u, {133u, 2u, 3u}, Identity},
         Rejection{10u, 1u, {72u, 12u, 3u}, Identity},

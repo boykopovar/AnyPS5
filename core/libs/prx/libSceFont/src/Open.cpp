@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -39,6 +40,12 @@ struct OpenRequest {
     std::uint32_t subFontIndex;
     std::int32_t uniqueId;
 };
+
+bool RetainFontObject(FontObj* node) {
+    std::uint32_t refcount = 0;
+    if (!CopyInGuest(refcount, &node->refcount) || refcount == std::numeric_limits<std::uint32_t>::max()) return false;
+    return CopyOutGuest(&node->refcount, refcount + 1);
+}
 
 FontHandle PrepareHandle(FontLibNative* library, FontHandle existing) {
     if (existing) {
@@ -165,9 +172,12 @@ int OpenFontInContext(const OpenRequest& request, std::uint32_t libraryLock, Fon
         rc = SCE_FONT_ERROR_FONT_OPEN_MAX;
         if ((lockWord & COUNT_MASK) != COUNT_MASK) {
             if (FontObj* node = FindSubFont(fontObj, request.subFontIndex)) {
-                ++node->refcount;
-                fontObj = node;
-                rc = SCE_FONT_OK;
+                if (RetainFontObject(node)) {
+                    fontObj = node;
+                    rc = SCE_FONT_OK;
+                } else {
+                    rc = SCE_FONT_ERROR_FATAL;
+                }
             } else {
                 needOpen = true;
             }
@@ -243,6 +253,7 @@ void WarnMissingSystemFont(std::uint32_t fontSetType) {
 
 void CopyStyleToCache(FontHandleNative* font) {
     std::memcpy(&font->cached_style.state, &font->style, sizeof(StyleStateBlock));
+    font->cached_style.cache_flags_and_direction &= 0xFFFF0000u;
 }
 
 template <typename TCall>
@@ -404,9 +415,10 @@ static int OpenFontInstanceLocal(FontHandle fontHandle, FontHandle setupFont, Fo
                 rc = SCE_FONT_ERROR_FONT_OPEN_MAX;
             } else if (!node) {
                 rc = SCE_FONT_ERROR_FATAL;
-            } else {
-                ++node->refcount;
+            } else if (RetainFontObject(node)) {
                 ++updated;
+            } else {
+                rc = SCE_FONT_ERROR_FATAL;
             }
             std::atomic_ref<std::uint32_t>(*lockWord).store(updated & ~LOCK_BIT, std::memory_order_release);
         }
@@ -508,7 +520,12 @@ int APS5_VABI sceFontCloseFont(FontHandle fontHandle) {
         ReleaseFontLock(font, fontLock);
         return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
     }
-    ReleaseFontObjectsForHandle(font);
+    const int closeRc = ReleaseFontObjectsForHandle(font);
+    if (closeRc != SCE_FONT_OK) {
+        ReleaseLibraryLock(library, libraryLock);
+        ReleaseFontLock(font, fontLock);
+        return closeRc;
+    }
     const std::uint16_t flags = font->flags;
     if ((flags & HANDLE_OWNED) != 0) UnlinkFontFromLibrary(library, fontHandle);
     RemoveState(fontHandle);
@@ -525,27 +542,29 @@ int APS5_VABI sceFontCloseFont(FontHandle fontHandle) {
 int APS5_VABI sceFontGetLibrary(FontHandle fontHandle, FontLibrary* pLibrary) {
     const auto* font = GetNativeFont(fontHandle);
     if (!font || font->magic != HANDLE_MAGIC) {
-        if (pLibrary && !CopyOutGuest(pLibrary, FontLibrary{})) return SCE_FONT_ERROR_INVALID_PARAMETER;
+        if (pLibrary && !CopyOutGuest(pLibrary, FontLibrary{})) GuestFault_nid_no_patch(__func__);
         return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
     }
-    if (!pLibrary || !CopyOutGuest(pLibrary, font->library)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!pLibrary) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!CopyOutGuest(pLibrary, font->library)) GuestFault_nid_no_patch(__func__);
     return SCE_FONT_OK;
 }
 
 int APS5_VABI sceFontGetFontGlyphsCount(FontHandle fontHandle, std::uint32_t* glyphsCount) {
     const auto* font = GetNativeFont(fontHandle);
     if (!font || font->magic != HANDLE_MAGIC) {
-        if (glyphsCount) CopyOutGuest(glyphsCount, std::uint32_t{0});
+        if (glyphsCount && !CopyOutGuest(glyphsCount, std::uint32_t{0})) GuestFault_nid_no_patch(__func__);
         return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
     }
-    if (!glyphsCount || !CopyOutGuest(glyphsCount, std::uint32_t{0})) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!glyphsCount) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!CopyOutGuest(glyphsCount, std::uint32_t{0})) GuestFault_nid_no_patch(__func__);
     std::uint32_t count = 0;
     const int rc = CallOpenFontObject(fontHandle, [&](const SysDriver& driver, FontObj* obj) {
         if (!driver.glyphs_count) return SCE_FONT_ERROR_FATAL;
         return driver.glyphs_count(obj, &count);
     });
     if (rc != SCE_FONT_OK) count = 0;
-    if (!CopyOutGuest(glyphsCount, count)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!CopyOutGuest(glyphsCount, count)) GuestFault_nid_no_patch(__func__);
     return rc;
 }
 

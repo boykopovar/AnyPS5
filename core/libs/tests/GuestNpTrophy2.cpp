@@ -3,6 +3,7 @@
 #include "prx/libSceNpTrophy2/include/NpTrophy2Constants.hpp"
 #include "prx/libSceNpTrophy2/include/NpTrophy2Types.hpp"
 #include "tests/ExportLookup.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -13,7 +14,7 @@ static void Require(bool value) { if (!value) std::abort(); }
 
 static void APS5_VABI OnUnlock(int, int, void*) {}
 
-static void ResolvePendingExports(const char* path) {
+static void ResolvePendingExports(const std::filesystem::path& path) {
     struct Export {
         int (APS5_VABI* function)(void);
         const char* name;
@@ -71,7 +72,7 @@ int main(int argc, char** argv) {
 
     auto* volatile linked = &sceNpTrophy2SystemCreateContext;
     Require(linked != nullptr);
-    ResolvePendingExports(argc > 1 ? argv[1] : nullptr);
+    ResolvePendingExports(argc > 1 ? ArgumentPath(argv, 1) : std::filesystem::path());
 
     NpTrophy2GameDetails details{};
     NpTrophy2GameData data{};
@@ -99,6 +100,16 @@ int main(int argc, char** argv) {
     Require(sceNpTrophy2GetRewardIcon(1, 1, 1, nullptr, &iconSize) == SCE_NP_TROPHY2_ERROR_ICON_FILE_NOT_FOUND);
     Require(iconSize == 0);
     Require(sceNpTrophy2GetRewardIcon(1, 1, 1, nullptr, nullptr) == SCE_NP_TROPHY2_ERROR_ICON_FILE_NOT_FOUND);
+    std::size_t gameIconSize = 1234;
+    Require(sceNpTrophy2GetGameIcon(1, 1, nullptr, &gameIconSize) == SCE_NP_TROPHY2_ERROR_ICON_FILE_NOT_FOUND);
+    Require(gameIconSize == 0);
+    std::size_t groupIconSize = 1234;
+    Require(sceNpTrophy2GetGroupIcon(1, 1, 2, nullptr, &groupIconSize) == SCE_NP_TROPHY2_ERROR_ICON_FILE_NOT_FOUND);
+    Require(groupIconSize == 0);
+    std::size_t trophyIconSize = 1234;
+    Require(sceNpTrophy2GetTrophyIcon(1, 1, 3, nullptr, &trophyIconSize) == SCE_NP_TROPHY2_ERROR_ICON_FILE_NOT_FOUND);
+    Require(trophyIconSize == 0);
+    Require(sceNpTrophy2GetTrophyIcon(1, 1, 3, nullptr, nullptr) == SCE_NP_TROPHY2_ERROR_ICON_FILE_NOT_FOUND);
 
     int handle = -1;
     Require(sceNpTrophy2CreateHandle(&handle) == SCE_NP_TROPHY2_OK);

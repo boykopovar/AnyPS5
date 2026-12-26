@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include "SceTypes.hpp"
 #include "prx/libSceFreeTypeOt/include/Calc.hpp"
@@ -19,16 +20,19 @@ std::uint64_t Magnitude(std::int64_t value) {
     return value < 0 ? 0 - static_cast<std::uint64_t>(value) : static_cast<std::uint64_t>(value);
 }
 
+[[noreturn]] void SignedOverflow(const char* function) {
+    throw std::runtime_error(std::string(function) + ": signed 64-bit overflow, undefined in FreeType 2.4.11, is not implemented");
+}
+
 std::int64_t CheckedMulDiv(std::int64_t a, std::int64_t b, std::int64_t c, bool rounded, const char* function) {
-    const std::uint64_t x = Magnitude(a);
-    const std::uint64_t y = Magnitude(b);
+    constexpr std::int64_t Min = std::numeric_limits<std::int64_t>::min();
+    if (a == Min || b == Min || c == Min) SignedOverflow(function);
     const std::uint64_t z = Magnitude(c);
-    if (x > 0x7FFFFFFF || y > 0x7FFFFFFF || z > 0x7FFFFFFF || (z == 0 && (x == 0 || y == 0))) {
-        NotImplemented_nid_no_patch(function);
-    }
-    const std::uint64_t quotient = z == 0 ? 0x7FFFFFFF : (x * y + (rounded ? z >> 1 : 0)) / z;
-    if (quotient > 0xFFFFFFFF) {
-        NotImplemented_nid_no_patch(function);
+    std::uint64_t quotient = 0x7FFFFFFF;
+    if (z != 0) {
+        const unsigned __int128 dividend = static_cast<unsigned __int128>(Magnitude(a)) * Magnitude(b) + (rounded ? z >> 1 : 0);
+        if (dividend > static_cast<unsigned __int128>(std::numeric_limits<std::int64_t>::max())) SignedOverflow(function);
+        quotient = static_cast<std::uint64_t>(dividend / z);
     }
     const auto result = static_cast<std::int64_t>(quotient);
     return ((a < 0) != (b < 0)) != (c < 0) ? -result : result;
@@ -36,7 +40,7 @@ std::int64_t CheckedMulDiv(std::int64_t a, std::int64_t b, std::int64_t c, bool 
 
 std::int64_t ScaledDivisor(std::int64_t scaling, const char* function) {
     if (scaling > std::numeric_limits<std::int64_t>::max() / 0x10000 || scaling < std::numeric_limits<std::int64_t>::min() / 0x10000) {
-        NotImplemented_nid_no_patch(function);
+        SignedOverflow(function);
     }
     return scaling * 0x10000;
 }
@@ -122,6 +126,11 @@ int APS5_VABI sceFreeTypeOtGlyphTransform_nid_no_patch(FreeType::GuestGlyphRec* 
 }
 APS5_EXPORT("AVEEb57HhUw", sceFreeTypeOtGlyphTransform_nid_no_patch);
 
+void APS5_VABI sceFreeTypeOtLibraryVersion_nid_no_patch(FreeType::GuestLibrary* library, std::int32_t* major, std::int32_t* minor, std::int32_t* patch) {
+    FreeTypeLibraryVersion_nid_no_patch(library, major, minor, patch, 2, 4, 11);
+}
+APS5_EXPORT("5qqbXOGlHw4", sceFreeTypeOtLibraryVersion_nid_no_patch);
+
 int APS5_VABI sceFreeTypeOtLibrarySetLcdFilter_nid_no_patch() {
     return 7;
 }
@@ -131,16 +140,6 @@ int APS5_VABI sceFreeTypeOtLibrarySetLcdFilterWeights_nid_no_patch() {
     return 7;
 }
 APS5_EXPORT("GiuNQjoj4fs", sceFreeTypeOtLibrarySetLcdFilterWeights_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOtUnknown_C_PpdS5zris_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("C-PpdS5zris", sceFreeTypeOtUnknown_C_PpdS5zris_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOtUnknown_g8eLxL9VAhU_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("g8eLxL9VAhU", sceFreeTypeOtUnknown_g8eLxL9VAhU_nid_no_patch);
 
 int APS5_VABI sceFreeTypeOtOutlineGetBitmap_nid_no_patch(FreeType::GuestLibrary* library, FreeType::GuestOutline* outline,
                                                        const FreeType::GuestBitmap* bitmap) {
@@ -210,47 +209,6 @@ const char* APS5_VABI FT_Trace_Get_Name_nid_no_patch(int idx) {
 }
 APS5_EXPORT("64XMq6sDxUo", FT_Trace_Get_Name_nid_no_patch);
 
-int APS5_VABI sceFreeTypeOtUnknown_4xG87W9dTSg_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("4xG87W9dTSg", sceFreeTypeOtUnknown_4xG87W9dTSg_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOtUnknown_4_SScYDT5Pg_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("4+SScYDT5Pg", sceFreeTypeOtUnknown_4_SScYDT5Pg_nid_no_patch);
-
-int APS5_VABI ft_corner_is_flat_nid_postfix(std::int64_t in_x, std::int64_t in_y, std::int64_t out_x, std::int64_t out_y) {
-    const __int128 ax = static_cast<__int128>(in_x) + static_cast<__int128>(out_x);
-    const __int128 ay = static_cast<__int128>(in_y) + static_cast<__int128>(out_y);
-    const auto hypot = [](__int128 x, __int128 y) -> unsigned __int128 {
-        const auto ux = static_cast<unsigned __int128>(x < 0 ? -x : x);
-        const auto uy = static_cast<unsigned __int128>(y < 0 ? -y : y);
-        return ux > uy ? ux + ((3 * uy) >> 3) : uy + ((3 * ux) >> 3);
-    };
-    const auto inDist = hypot(in_x, in_y);
-    const auto outDist = hypot(out_x, out_y);
-    const auto hypotDist = hypot(ax, ay);
-    const auto sumDist = inDist + outDist;
-    if (sumDist < hypotDist) {
-        return 1;
-    }
-    return (sumDist - hypotDist) < (hypotDist >> 4) ? 1 : 0;
-}
-
-int APS5_VABI ft_corner_orientation_nid_postfix(std::int64_t in_x, std::int64_t in_y, std::int64_t out_x, std::int64_t out_y) {
-    const auto negate = [](std::int64_t value) { return static_cast<std::int64_t>(0 - static_cast<std::uint64_t>(value)); };
-    if (in_y == 0) return static_cast<int>(in_x >= 0 ? out_y : negate(out_y));
-    if (in_x == 0) return static_cast<int>(in_y >= 0 ? negate(out_x) : out_x);
-    if (out_y == 0) return static_cast<int>(out_x >= 0 ? in_y : negate(in_y));
-    if (out_x == 0) return static_cast<int>(out_y >= 0 ? negate(in_x) : in_x);
-    const auto delta = static_cast<std::int64_t>(
-        static_cast<std::uint64_t>(in_x) * static_cast<std::uint64_t>(out_y) -
-        static_cast<std::uint64_t>(in_y) * static_cast<std::uint64_t>(out_x)
-    );
-    return (delta > 0) - (delta < 0);
-}
-
 std::int64_t APS5_VABI FT_MulDiv_No_Round_nid_postfix(std::int64_t a, std::int64_t b, std::int64_t c) {
     return CheckedMulDiv(a, b, c, false, __func__);
 }
@@ -308,12 +266,12 @@ void APS5_VABI FT_Vector_Transform_Scaled_nid_postfix(FreeType::GuestVector* vec
     std::uint64_t jumpBuffer[12];
     const auto address = reinterpret_cast<std::uintptr_t>(validator);
     if (!validator || address > std::numeric_limits<std::uintptr_t>::max() - (JumpBufferOffset + sizeof(jumpBuffer) - 1))
-        NotImplemented_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(__func__);
 
     const auto* guestBuffer = reinterpret_cast<const void*>(address + JumpBufferOffset);
     auto* guestError = reinterpret_cast<void*>(address + ErrorOffset);
-    if (!GuestCopyIn_nid_no_patch(jumpBuffer, guestBuffer, sizeof(jumpBuffer)) ||
-        !GuestCopyOut_nid_no_patch(guestError, &error, sizeof(error))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(guestError, &error, sizeof(error)) ||
+        !GuestCopyIn_nid_no_patch(jumpBuffer, guestBuffer, sizeof(jumpBuffer))) GuestFault_nid_no_patch(__func__);
     longjmp_nid_postfix(jumpBuffer, 1);
 }
 
@@ -359,6 +317,10 @@ void APS5_VABI ft_synthesize_vertical_metrics_nid_postfix(FreeType::GuestGlyphMe
     errno = writeErrno;
 }
 
+int APS5_VABI ft_validator_run_nid_postfix(void*) {
+    return -1;
+}
+
 void* APS5_VABI ft_service_list_lookup_nid_postfix(const GuestServiceDesc* descriptors, const char* service_id) {
     if (!descriptors || !service_id) {
         return nullptr;
@@ -388,7 +350,7 @@ void APS5_VABI ft_validator_init_nid_postfix(void* validator, const std::uint8_t
     };
     static_assert(sizeof(Fields) == 24 && offsetof(Fields, level) == 16 && offsetof(Fields, error) == 20);
     const Fields fields{base, limit, level, 0};
-    if (!GuestCopyOut_nid_no_patch(validator, &fields, sizeof(fields))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(validator, &fields, sizeof(fields))) GuestFault_nid_no_patch(__func__);
 }
 
 }

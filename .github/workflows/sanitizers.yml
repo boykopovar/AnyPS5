@@ -43,9 +43,16 @@ jobs:
         run: |
           if [ -f "$RUNNER_TEMP/submodule-gitdirs.tar" ]; then tar -xf "$RUNNER_TEMP/submodule-gitdirs.tar"; fi
           git submodule update --init --recursive --depth 1 --jobs 8
-      - if: steps.submodule-cache.outputs.cache-hit != 'true'
-        run: tar -cf "$RUNNER_TEMP/submodule-gitdirs.tar" .git/modules
-      - if: steps.submodule-cache.outputs.cache-hit != 'true'
+      - id: submodule-snapshot
+        if: steps.submodule-cache.outputs.cache-hit != 'true'
+        run: |
+          if tar -cf "$RUNNER_TEMP/submodule-gitdirs.tar" .git/modules; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            rm -f "$RUNNER_TEMP/submodule-gitdirs.tar" || true
+            echo "::warning::Submodule cache snapshot was not saved"
+          fi
+      - if: steps.submodule-snapshot.outputs.ready == 'true'
         uses: actions/cache/save@v6
         continue-on-error: true
         with:
@@ -54,13 +61,13 @@ jobs:
       - name: Install the build and test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ninja-build libx11-dev libxext-dev libxrandr-dev libasound2-dev libpulse-dev mesa-vulkan-drivers
+          sudo apt-get install -y --no-install-recommends ninja-build libx11-dev libxext-dev libxrandr-dev libudev-dev libasound2-dev libpulse-dev mesa-vulkan-drivers
       - name: Free disk space for the sanitizer build
         run: |
           df -h /
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
-      - uses: hendrikmuhs/ccache-action@v1.2.26
+      - uses: hendrikmuhs/ccache-action@v1.2.28
         with:
           key: sanitizers
           max-size: 2G

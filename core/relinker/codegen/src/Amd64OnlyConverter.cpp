@@ -1,5 +1,6 @@
 #include <codegen/IAmd64OnlyConverter.hpp>
 #include <codegen/IInstructionScanner.hpp>
+#include <codegen/CodegenTypes.hpp>
 #include <codegen/CodegenException.hpp>
 #include <codegen/x86/Amd64OnlySubstitutionTable.hpp>
 #include <codegen/x86/DecodedInstruction.hpp>
@@ -36,6 +37,41 @@ constexpr std::uint32_t kExecutableSegment = 1;
 constexpr std::uint8_t kLea = 0x8D;
 constexpr std::uint64_t kIslandSearchBytes = 0x100;
 constexpr std::size_t kFlagScanBytes = 0x80;
+constexpr std::size_t kMaxX64InstructionLength = 15;
+constexpr std::size_t kLocalWindowRadius = 512;
+constexpr std::size_t kNoMatchIndex = std::numeric_limits<std::size_t>::max();
+
+struct ByteWindow {
+    std::size_t Begin;
+    std::size_t End;
+};
+
+struct LeaTableCandidate {
+    std::uint64_t Table;
+    bool AddressSize32;
+};
+
+struct SegmentAnalysis {
+    std::vector<std::uint64_t> BranchTargets;
+    std::vector<InstructionMatch> LocalMatches;
+    std::vector<std::uint64_t> InstructionStarts;
+    std::set<std::size_t> NonEntryWindowStarts;
+    std::set<std::size_t> CodeRunBreaks;
+};
+
+bool _blocksFollowingInfo(const DecodedInstructionInfo& info) {
+    return info.FlowKind != ControlFlowKind::Sequential && info.FlowKind != ControlFlowKind::ConditionalBranch;
+}
+
+bool _paddingInfo(const std::span<const std::uint8_t> seg, const std::size_t offset, const DecodedInstructionInfo& info) {
+    if (info.IsTwoByteOpcode)
+        return info.Opcode == X64OpcodeConstants::TwoByteNopModRm;
+    if (info.Opcode != X64OpcodeConstants::OneByteNop)
+        return info.Length == 1 && seg[offset] == X64OpcodeConstants::OneByteInt3;
+    const auto prefixes = seg.subspan(offset, info.OpcodeOffset);
+    return (info.RexPrefix & X64OpcodeConstants::RexBBit) == 0 &&
+           std::find(prefixes.begin(), prefixes.end(), X64OpcodeConstants::PrefixRep) == prefixes.end();
+}
 
 struct Placement {
     std::vector<TrampolineSite> Sites;
@@ -47,15 +83,22 @@ struct Placement {
 class WindowPlacer {
 public:
     WindowPlacer(
-        std::vector<std::uint8_t>& seg,
+        const std::span<std::uint8_t> seg,
         const std::vector<InstructionMatch>& matches,
         const Domain::ProgramHeader& ph,
-        const std::set<std::uint64_t>& branchTargets,
+        const std::vector<Domain::CodeRange>& data,
+        const std::vector<std::uint64_t>& branchTargets,
         const std::set<std::size_t>& pending,
+        const std::set<std::size_t>& movableNops,
+        const std::set<std::size_t>& movableNopOffsets,
         const std::set<std::size_t>& claimed,
+        const std::vector<std::uint64_t>& instructionStarts,
+        const std::set<std::size_t>& nonEntryWindowStarts,
+        const std::set<std::size_t>& codeRunBreaks,
+        const std::optional<std::size_t> firstModifiedOffset,
         const IAmd64OnlyInstructionMatcher& matcher,
         const bool keepSegmentAccesses
-    ) : _seg(seg), _matches(matches), _ph(ph), _branchTargets(branchTargets), _pending(pending), _claimed(claimed), _matcher(matcher), _keepSegmentAccesses(keepSegmentAccesses) {}
+    ) : _seg(seg), _matches(matches), _ph(ph), _data(data), _branchTargets(branchTargets), _pending(pending), _movableNops(movableNops), _movableNopOffsets(movableNopOffsets), _claimed(claimed), _instructionStarts(instructionStarts), _nonEntryWindowStarts(nonEntryWindowStarts), _codeRunBreaks(codeRunBreaks), _firstModifiedOffset(firstModifiedOffset), _matcher(matcher), _keepSegmentAccesses(keepSegmentAccesses) {}
 
     [[nodiscard]] std::optional<Placement> Window(const std::size_t index) const {
         std::optional<Placement> fallback;
@@ -70,7 +113,7 @@ public:
                 if (auto placement = _relocate(index, *first, index))
                     return placement;
             }
-            if (!fallback && index + 1 < _matches.size() && _pending.contains(index + 1))
+            if (!fallback && index + 1 < _matches.size() && _pending.contains(index + 1) && !_claimed.contains(index + 1) && !_keptSegment(index + 1, avoidSegment))
                 fallback = _relocate(index, index, index + 1, true);
         }
         return fallback;
@@ -100,12 +143,19 @@ public:
     }
 
 private:
-    std::vector<std::uint8_t>& _seg;
+    std::span<std::uint8_t> _seg;
     const std::vector<InstructionMatch>& _matches;
     const Domain::ProgramHeader& _ph;
-    const std::set<std::uint64_t>& _branchTargets;
+    const std::vector<Domain::CodeRange>& _data;
+    const std::vector<std::uint64_t>& _branchTargets;
     const std::set<std::size_t>& _pending;
+    const std::set<std::size_t>& _movableNops;
+    const std::set<std::size_t>& _movableNopOffsets;
     const std::set<std::size_t>& _claimed;
+    const std::vector<std::uint64_t>& _instructionStarts;
+    const std::set<std::size_t>& _nonEntryWindowStarts;
+    const std::set<std::size_t>& _codeRunBreaks;
+    std::optional<std::size_t> _firstModifiedOffset;
     const IAmd64OnlyInstructionMatcher& _matcher;
     const bool _keepSegmentAccesses;
     X64InstructionDecoder _decoder;
@@ -117,7 +167,7 @@ private:
     [[nodiscard]] DecodedInstructionInfo _info(const std::size_t index) const { return _decoder.DecodeInstruction(_seg.data() + _matches[index].Offset, _matches[index].Length); }
 
     [[nodiscard]] bool _entered(const std::uint64_t start, const std::uint64_t end) const {
-        const auto hit = _branchTargets.upper_bound(start);
+        const auto hit = std::upper_bound(_branchTargets.begin(), _branchTargets.end(), start);
         return hit != _branchTargets.end() && *hit < end;
     }
 
@@ -127,23 +177,78 @@ private:
     }
 
     [[nodiscard]] bool _padding(const std::size_t index) const {
-        const auto info = _info(index);
-        if (info.IsTwoByteOpcode)
-            return info.Opcode == X64OpcodeConstants::TwoByteNopModRm;
-        if (info.Opcode != X64OpcodeConstants::OneByteNop)
-            return _int3(index);
-        const auto prefixes = _bytes(index).first(info.OpcodeOffset);
-        return (info.RexPrefix & X64OpcodeConstants::RexBBit) == 0 && std::find(prefixes.begin(), prefixes.end(), X64OpcodeConstants::PrefixRep) == prefixes.end();
+        if (_movableNops.contains(index))
+            return false;
+        return _paddingInfo(_seg, static_cast<std::size_t>(_matches[index].Offset), _info(index));
+    }
+
+    [[nodiscard]] bool _overlapsData(const std::size_t offset, const std::size_t length) const {
+        if (_data.empty())
+            return false;
+        const auto range = std::upper_bound(
+            _data.begin(),
+            _data.end(),
+            static_cast<std::uint64_t>(offset),
+            [](const std::uint64_t offVal, const Domain::CodeRange& item) { return offVal < item.End; }
+        );
+        return range != _data.end() && range->Begin < offset + length;
+    }
+
+    [[nodiscard]] bool _mayBeEnteredAtBoundary(const std::size_t windowStart) const {
+        const auto boundaryOffset = static_cast<std::size_t>(_matches[windowStart].Offset);
+        if (!_firstModifiedOffset || *_firstModifiedOffset >= boundaryOffset)
+            return !_nonEntryWindowStarts.contains(windowStart);
+        std::size_t cursor = boundaryOffset;
+        while (cursor > 0) {
+            if (_codeRunBreaks.contains(cursor))
+                return true;
+            const auto back = std::min<std::size_t>(cursor, kMaxX64InstructionLength);
+            std::size_t prev = cursor;
+            for (std::size_t delta = 1; delta <= back; ++delta) {
+                const auto candidate = cursor - delta;
+                if ((_instructionStarts[candidate >> 6] & (std::uint64_t{1} << (candidate & 63))) != 0) {
+                    prev = candidate;
+                    break;
+                }
+            }
+            if (prev == cursor || _overlapsData(prev, cursor - prev))
+                return true;
+            if (_movableNopOffsets.contains(prev))
+                return false;
+            std::size_t pos = prev;
+            bool allPadding = true;
+            while (pos < cursor) {
+                DecodedInstructionInfo info{};
+                try {
+                    info = _decoder.DecodeInstruction(_seg.data() + pos, cursor - pos);
+                } catch (const CodegenException&) {
+                    return true;
+                }
+                if (info.Length == 0 || pos + info.Length > cursor)
+                    return true;
+                if (_blocksFollowingInfo(info))
+                    return true;
+                if (!_paddingInfo(_seg, pos, info))
+                    allPadding = false;
+                pos += info.Length;
+            }
+            if (!allPadding)
+                return false;
+            cursor = prev;
+        }
+        return true;
     }
 
     [[nodiscard]] bool _mayBeEntered(const std::size_t index) const {
         for (auto previous = index; previous > 0; --previous) {
-            if (_end(previous - 1) != _address(previous) || _blocksFollowing(previous - 1))
+            if (_end(previous - 1) != _address(previous))
+                return _mayBeEnteredAtBoundary(previous);
+            if (_blocksFollowing(previous - 1))
                 return true;
             if (!_padding(previous - 1))
                 return false;
         }
-        return true;
+        return _mayBeEnteredAtBoundary(0);
     }
 
     [[nodiscard]] bool _enteredWithin(const std::size_t first, const std::size_t last) const {
@@ -161,8 +266,12 @@ private:
         return kind != ControlFlowKind::Sequential && kind != ControlFlowKind::ConditionalBranch;
     }
 
+    [[nodiscard]] bool _keptSegment(const std::size_t index, const bool avoidSegment) const {
+        return (avoidSegment || _keepSegmentAccesses) && _info(index).SegmentPrefix != 0;
+    }
+
     [[nodiscard]] bool _movable(const std::size_t index, const bool last, const bool avoidSegment = false) const {
-        return !_claimed.contains(index) && !_pending.contains(index) && (last || !_blocksFollowing(index)) && !((avoidSegment || _keepSegmentAccesses) && _info(index).SegmentPrefix != 0);
+        return !_claimed.contains(index) && !_pending.contains(index) && (last || !_blocksFollowing(index)) && !_keptSegment(index, avoidSegment);
     }
 
     [[nodiscard]] TrampolineSite _site(const std::uint64_t start, const std::size_t length, LoweredBody body) const {
@@ -185,8 +294,12 @@ private:
     [[nodiscard]] std::optional<std::size_t> _forwardEnd(const std::size_t index, const bool avoidSegment) const {
         for (auto last = index + 1; last < _matches.size(); ++last) {
             const bool spans = _spansJump(index, last);
-            if (!_pending.contains(last) && !_movable(last, spans, avoidSegment))
+            if (_pending.contains(last)) {
+                if (_claimed.contains(last) || _keptSegment(last, avoidSegment))
+                    return std::nullopt;
+            } else if (!_movable(last, spans, avoidSegment)) {
                 return std::nullopt;
+            }
             if (spans)
                 return last;
         }
@@ -265,7 +378,7 @@ private:
         if (reach < std::numeric_limits<std::int8_t>::min() || reach > std::numeric_limits<std::int8_t>::max())
             return std::nullopt;
 
-        const auto target = _branchTargets.lower_bound(island);
+        const auto target = std::lower_bound(_branchTargets.begin(), _branchTargets.end(), island);
         if (target != _branchTargets.end() && *target < island + kJmpRel32.Size)
             return std::nullopt;
 
@@ -323,12 +436,13 @@ private:
 
 class Amd64OnlyConverter : public IAmd64OnlyConverter {
 public:
-    Amd64OnlyConverter(const Amd64OnlyTarget target, std::function<void(std::uint64_t, std::uint64_t)> progress, const bool keepSegmentAccesses) : _matcher(MakeAmd64OnlyInstructionMatcher(target)), progress(std::move(progress)), _keepSegmentAccesses(keepSegmentAccesses), _tolerantScan(target == Amd64OnlyTarget::FlushOnly) {}
+    Amd64OnlyConverter(const Amd64OnlyTarget target, std::function<void(std::uint64_t, std::uint64_t)> progress, const bool keepSegmentAccesses, const bool reportRosettaHostFeatures) : _matcher(MakeAmd64OnlyInstructionMatcher(target, reportRosettaHostFeatures)), progress(std::move(progress)), _keepSegmentAccesses(keepSegmentAccesses), _tolerantScan(target == Amd64OnlyTarget::FlushOnly) {}
 
     [[nodiscard]] ConvertResult Convert(
         std::vector<std::uint8_t> fileBytes,
         const std::vector<Domain::ProgramHeader>& segments,
-        const std::vector<Domain::CodeRange>& dataRanges
+        const std::vector<Domain::CodeRange>& dataRanges,
+        const std::vector<Domain::CodeRange>& unwindRanges
     ) const override;
 
 private:
@@ -348,91 +462,212 @@ private:
         const Domain::ProgramHeader& ph,
         const std::vector<Domain::ProgramHeader>& segments,
         const std::vector<Domain::CodeRange>& dataRanges,
+        const std::vector<Domain::CodeRange>& unwindRanges,
         ConvertResult& result,
         std::uint64_t completed,
         std::uint64_t total
     ) const;
 
-    [[nodiscard]] static std::set<std::uint64_t> _collectBranchTargets(
-        const std::vector<std::uint8_t>& seg,
-        const std::vector<InstructionMatch>& matches,
+    [[nodiscard]] static SegmentAnalysis _analyzeTrampolineSegment(
+        std::span<const std::uint8_t> seg,
+        std::size_t decodedLimit,
         const Domain::ProgramHeader& ph,
         const std::vector<std::uint8_t>& fileBytes,
-        const std::vector<Domain::ProgramHeader>& segments
+        const std::vector<Domain::ProgramHeader>& segments,
+        const std::vector<Domain::CodeRange>& data,
+        const std::vector<Domain::CodeRange>& unwind,
+        const std::vector<ByteWindow>& windows,
+        bool tolerantScan
     );
 };
 
-std::set<std::uint64_t> Amd64OnlyConverter::_collectBranchTargets(
-    const std::vector<std::uint8_t>& seg,
-    const std::vector<InstructionMatch>& matches,
+SegmentAnalysis Amd64OnlyConverter::_analyzeTrampolineSegment(
+    const std::span<const std::uint8_t> seg,
+    const std::size_t decodedLimit,
     const Domain::ProgramHeader& ph,
     const std::vector<std::uint8_t>& fileBytes,
-    const std::vector<Domain::ProgramHeader>& segments
+    const std::vector<Domain::ProgramHeader>& segments,
+    const std::vector<Domain::CodeRange>& data,
+    const std::vector<Domain::CodeRange>& unwind,
+    const std::vector<ByteWindow>& windows,
+    const bool tolerantScan
 ) {
-    const auto startsInstruction = [&](const std::uint64_t address) {
-        const auto offset = address - ph.MappedAddress;
-        const auto match = std::lower_bound(matches.begin(), matches.end(), offset, [](const InstructionMatch& item, const std::uint64_t value) { return item.Offset < value; });
-        return match != matches.end() && match->Offset == offset;
+    SegmentAnalysis analysis;
+    std::vector<std::uint64_t> instrStarts((seg.size() + 63) / 64, 0);
+    const auto setStart = [&](const std::size_t offset) {
+        instrStarts[offset >> 6] |= (std::uint64_t{1} << (offset & 63));
     };
-    const auto pastPrefixes = [&](const std::uint64_t address) {
-        const auto offset = address - ph.MappedAddress;
-        const auto after = std::upper_bound(matches.begin(), matches.end(), offset, [](const std::uint64_t value, const InstructionMatch& item) { return value < item.Offset; });
-        if (after == matches.begin())
-            return false;
-        const auto& match = *std::prev(after);
-        const auto inside = offset - match.Offset;
-        return inside != 0 && inside < match.Length && inside > DecodedInstruction{seg.data() + match.Offset, match.Length}.OpcodeOffset();
+    const auto hasStart = [&](const std::size_t offset) {
+        return (instrStarts[offset >> 6] & (std::uint64_t{1} << (offset & 63))) != 0;
     };
+
     const X64InstructionDecoder decoder;
-    std::set<std::uint64_t> targets;
-    for (const auto& match : matches) {
-        const auto info = decoder.DecodeInstruction(seg.data() + match.Offset, match.Length);
-        const auto next = ph.MappedAddress + match.Offset + info.Length;
+    std::vector<std::uint64_t> rawBranchTargets;
+    std::vector<LeaTableCandidate> leaTables;
+    const bool collectWindows = !windows.empty();
+    std::size_t winIdx = 0;
+    std::size_t unwindIdx = 0;
+    std::size_t prevEnd = 0;
+    bool mayBeEntered = true;
+
+    const auto overlapsData = [&](const std::size_t offset, const std::size_t length) {
+        if (data.empty()) return false;
+        const auto range = std::upper_bound(
+            data.begin(),
+            data.end(),
+            static_cast<std::uint64_t>(offset),
+            [](const std::uint64_t offVal, const Domain::CodeRange& item) { return offVal < item.End; }
+        );
+        return range != data.end() && range->Begin < offset + length;
+    };
+
+    for (std::size_t off = 0; off < decodedLimit;) {
+        while (unwindIdx < unwind.size() && unwind[unwindIdx].End <= off)
+            ++unwindIdx;
+        const bool outsideUnwindRanges = !unwind.empty() && (unwindIdx == unwind.size() || off < unwind[unwindIdx].Begin);
+        const std::size_t nextUnwindRange = outsideUnwindRanges && unwindIdx < unwind.size() ? static_cast<std::size_t>(unwind[unwindIdx].Begin) : seg.size();
+        DecodedInstructionInfo info{};
+        try {
+            info = decoder.DecodeInstruction(seg.data() + off, seg.size() - off);
+        } catch (const CodegenException&) {
+            if (!outsideUnwindRanges && !tolerantScan)
+                throw;
+            mayBeEntered = true;
+            ++off;
+            continue;
+        }
+        if (info.Length > nextUnwindRange - off) {
+            mayBeEntered = true;
+            off = nextUnwindRange;
+            continue;
+        }
+        if (overlapsData(off, info.Length)) {
+            mayBeEntered = true;
+            off += info.Length;
+            continue;
+        }
+        if (collectWindows && off > 0 && off != prevEnd)
+            analysis.CodeRunBreaks.insert(off);
+        prevEnd = off + info.Length;
+        setStart(off);
+
+        if (collectWindows) {
+            while (winIdx < windows.size() && windows[winIdx].End <= off)
+                ++winIdx;
+            if (winIdx < windows.size() && off >= windows[winIdx].Begin) {
+                if (analysis.LocalMatches.empty() || analysis.LocalMatches.back().Offset + analysis.LocalMatches.back().Length != off) {
+                    if (!mayBeEntered)
+                        analysis.NonEntryWindowStarts.insert(analysis.LocalMatches.size());
+                }
+                analysis.LocalMatches.push_back({off, info.Length});
+            }
+            if (_blocksFollowingInfo(info))
+                mayBeEntered = true;
+            else if (!_paddingInfo(seg, off, info))
+                mayBeEntered = false;
+        }
+
+        const auto next = ph.MappedAddress + off + info.Length;
         if (info.HasBranchTarget && !info.HasRipRelativeDisp) {
             const auto displacement = static_cast<std::uint64_t>(info.BranchDisp);
             const auto target = next + displacement;
             const auto wrapped = info.BranchDisp < 0 ? target > next : target < next;
-            if (!wrapped && !pastPrefixes(target))
-                targets.insert(target);
+            if (!wrapped)
+                rawBranchTargets.push_back(target);
         } else if (info.HasRipRelativeDisp && info.Opcode == kLea) {
             std::int32_t displacement;
-            std::memcpy(&displacement, seg.data() + match.Offset + info.RipRelativeDispOffset, sizeof(displacement));
-            const auto prefixes = std::span(seg).subspan(match.Offset, info.OpcodeOffset);
+            std::memcpy(&displacement, seg.data() + off + info.RipRelativeDispOffset, sizeof(displacement));
+            const auto prefixes = seg.subspan(off, info.OpcodeOffset);
             const bool tableAddress32 = info.AddressSize32 || ((info.RexPrefix & X64OpcodeConstants::RexWBit) == 0 &&
                 std::find(prefixes.begin(), prefixes.end(), X64OpcodeConstants::PrefixOperandSize) == prefixes.end());
+            bool overflow = false;
             if (!tableAddress32) {
                 if (displacement < 0 && next < static_cast<std::uint64_t>(-static_cast<std::int64_t>(displacement)))
-                    continue;
+                    overflow = true;
                 if (displacement > 0 && std::numeric_limits<std::uint64_t>::max() - next < static_cast<std::uint64_t>(displacement))
-                    continue;
+                    overflow = true;
             }
-            auto table = next + static_cast<std::uint64_t>(static_cast<std::int64_t>(displacement));
-            if (tableAddress32) table = static_cast<std::uint32_t>(table);
-            for (const auto& data : segments) {
-                if (data.Type != kLoadSegment || table < data.MappedAddress || table - data.MappedAddress >= data.FileSize)
-                    continue;
-                if (data.Offset > fileBytes.size() || data.FileSize > fileBytes.size() - data.Offset)
-                    throw CodegenException("Segment exceeds the file", data.Offset);
-                for (auto entry = table; entry - data.MappedAddress + sizeof(std::int32_t) <= data.FileSize; entry += sizeof(std::int32_t)) {
-                    std::int32_t relative;
-                    std::memcpy(&relative, fileBytes.data() + data.Offset + (entry - data.MappedAddress), sizeof(relative));
-                    if (!info.AddressSize32) {
-                        if (relative < 0 && table < static_cast<std::uint64_t>(-static_cast<std::int64_t>(relative)))
-                            break;
-                        if (relative > 0 && std::numeric_limits<std::uint64_t>::max() - table < static_cast<std::uint64_t>(relative))
-                            break;
-                    }
-                    const auto target = info.AddressSize32
-                        ? static_cast<std::uint64_t>(static_cast<std::uint32_t>(table + static_cast<std::uint64_t>(static_cast<std::int64_t>(relative))))
-                        : table + static_cast<std::uint64_t>(static_cast<std::int64_t>(relative));
-                    if (!startsInstruction(target))
+            if (!overflow) {
+                auto table = next + static_cast<std::uint64_t>(static_cast<std::int64_t>(displacement));
+                if (tableAddress32)
+                    table = static_cast<std::uint32_t>(table);
+                leaTables.push_back({table, info.AddressSize32});
+            }
+        }
+        off += info.Length;
+    }
+
+    const auto startsInstruction = [&](const std::uint64_t address) {
+        if (address < ph.MappedAddress)
+            return false;
+        const auto offset = address - ph.MappedAddress;
+        return offset < seg.size() && hasStart(static_cast<std::size_t>(offset));
+    };
+    const auto pastPrefixes = [&](const std::uint64_t address) {
+        if (address < ph.MappedAddress)
+            return false;
+        const auto offset = address - ph.MappedAddress;
+        if (offset >= seg.size() || hasStart(static_cast<std::size_t>(offset)))
+            return false;
+        const auto offSize = static_cast<std::size_t>(offset);
+        const auto back = std::min<std::size_t>(offSize, kMaxX64InstructionLength - 1);
+        for (std::size_t delta = 1; delta <= back; ++delta) {
+            const auto prev = offSize - delta;
+            if (!hasStart(prev))
+                continue;
+            const auto prevLen = decoder.Decode(seg.data() + prev, seg.size() - prev);
+            return delta < prevLen && delta > DecodedInstruction{seg.data() + prev, prevLen}.OpcodeOffset();
+        }
+        return false;
+    };
+
+    analysis.BranchTargets.reserve(rawBranchTargets.size());
+    for (const auto target : rawBranchTargets) {
+        if (!pastPrefixes(target))
+            analysis.BranchTargets.push_back(target);
+    }
+
+    std::sort(leaTables.begin(), leaTables.end(), [](const LeaTableCandidate& left, const LeaTableCandidate& right) {
+        return left.Table != right.Table ? left.Table < right.Table : left.AddressSize32 < right.AddressSize32;
+    });
+    leaTables.erase(std::unique(leaTables.begin(), leaTables.end(), [](const LeaTableCandidate& left, const LeaTableCandidate& right) {
+        return left.Table == right.Table && left.AddressSize32 == right.AddressSize32;
+    }), leaTables.end());
+
+    std::set<std::uint64_t> leaTargets;
+    for (const auto& candidate : leaTables) {
+        for (const auto& data : segments) {
+            if (data.Type != kLoadSegment || candidate.Table < data.MappedAddress || candidate.Table - data.MappedAddress >= data.FileSize)
+                continue;
+            if (data.Offset > fileBytes.size() || data.FileSize > fileBytes.size() - data.Offset)
+                throw CodegenException("Segment exceeds the file", data.Offset);
+            for (auto entry = candidate.Table; entry - data.MappedAddress + sizeof(std::int32_t) <= data.FileSize; entry += sizeof(std::int32_t)) {
+                std::int32_t relative;
+                std::memcpy(&relative, fileBytes.data() + data.Offset + (entry - data.MappedAddress), sizeof(relative));
+                if (!candidate.AddressSize32) {
+                    if (relative < 0 && candidate.Table < static_cast<std::uint64_t>(-static_cast<std::int64_t>(relative)))
                         break;
-                    targets.insert(target);
+                    if (relative > 0 && std::numeric_limits<std::uint64_t>::max() - candidate.Table < static_cast<std::uint64_t>(relative))
+                        break;
                 }
+                const auto target = candidate.AddressSize32
+                    ? static_cast<std::uint64_t>(static_cast<std::uint32_t>(candidate.Table + static_cast<std::uint64_t>(static_cast<std::int64_t>(relative))))
+                    : candidate.Table + static_cast<std::uint64_t>(static_cast<std::int64_t>(relative));
+                if (!startsInstruction(target))
+                    break;
+                leaTargets.insert(target);
             }
         }
     }
-    return targets;
+    analysis.BranchTargets.insert(analysis.BranchTargets.end(), leaTargets.begin(), leaTargets.end());
+
+    for (const auto& range : data)
+        analysis.BranchTargets.push_back(ph.MappedAddress + range.Begin);
+    std::sort(analysis.BranchTargets.begin(), analysis.BranchTargets.end());
+    analysis.BranchTargets.erase(std::unique(analysis.BranchTargets.begin(), analysis.BranchTargets.end()), analysis.BranchTargets.end());
+    if (collectWindows)
+        analysis.InstructionStarts = std::move(instrStarts);
+    return analysis;
 }
 
 void Amd64OnlyConverter::_convertSegment(
@@ -440,6 +675,7 @@ void Amd64OnlyConverter::_convertSegment(
     const Domain::ProgramHeader& ph,
     const std::vector<Domain::ProgramHeader>& segments,
     const std::vector<Domain::CodeRange>& dataRanges,
+    const std::vector<Domain::CodeRange>& unwindRanges,
     ConvertResult& result,
     std::uint64_t completed,
     std::uint64_t total
@@ -448,39 +684,79 @@ void Amd64OnlyConverter::_convertSegment(
         throw CodegenException("Code segment exceeds the file", ph.Offset);
     const auto segOffset = static_cast<std::size_t>(ph.Offset);
     const auto segSize = static_cast<std::size_t>(ph.FileSize);
-
-    std::vector<std::uint8_t> seg(
-        fileBytes.begin() + static_cast<std::ptrdiff_t>(segOffset),
-        fileBytes.begin() + static_cast<std::ptrdiff_t>(segOffset + segSize)
-    );
+    const std::span<std::uint8_t> seg(fileBytes.data() + segOffset, segSize);
 
     std::vector<Domain::CodeRange> data;
     for (const auto& range : dataRanges)
         if (range.End > ph.MappedAddress && range.Begin < ph.MappedAddress + segSize)
             data.push_back({range.Begin > ph.MappedAddress ? range.Begin - ph.MappedAddress : 0, std::min<std::uint64_t>(range.End - ph.MappedAddress, segSize)});
     data = MergeCodeRanges(std::move(data));
-    const auto scanner = MakeInstructionScanner([&](auto offset, auto) { if (progress) progress(completed + offset, total); }, {}, _tolerantScan);
-    auto matches = _atFileOffset(ph.Offset, [&] {
-        if (data.empty()) return scanner->ScanCodeSection(seg, 0, seg.size());
-        auto masked = seg;
-        for (const auto& range : data) std::fill(masked.begin() + static_cast<std::ptrdiff_t>(range.Begin), masked.begin() + static_cast<std::ptrdiff_t>(range.End), std::uint8_t{0x90});
-        return scanner->ScanCodeSection(masked, 0, masked.size());
-    });
-    std::erase_if(matches, [&](const InstructionMatch& match) {
-        const auto range = std::upper_bound(data.begin(), data.end(), match.Offset, [](const std::uint64_t offset, const Domain::CodeRange& item) { return offset < item.End; });
-        return range != data.end() && range->Begin < match.Offset + match.Length;
-    });
+    std::vector<Domain::CodeRange> unwind;
+    for (const auto& range : unwindRanges)
+        if (range.End > range.Begin && range.End > ph.MappedAddress && range.Begin < ph.MappedAddress + segSize)
+            unwind.push_back({range.Begin > ph.MappedAddress ? range.Begin - ph.MappedAddress : 0, std::min<std::uint64_t>(range.End - ph.MappedAddress, segSize)});
+    unwind = MergeCodeRanges(std::move(unwind));
 
-    if (progress) progress(completed + segSize, total);
+    std::vector<std::uint8_t> masked;
+    std::span<const std::uint8_t> scanSeg = seg;
+    if (!data.empty()) {
+        masked.assign(seg.begin(), seg.end());
+        for (const auto& range : data)
+            std::fill(masked.begin() + static_cast<std::ptrdiff_t>(range.Begin), masked.begin() + static_cast<std::ptrdiff_t>(range.End), std::uint8_t{0x90});
+        scanSeg = masked;
+    }
+    const auto overlapsData = [&](const std::size_t offset, const std::size_t length) {
+        if (data.empty()) return false;
+        const auto range = std::upper_bound(
+            data.begin(),
+            data.end(),
+            static_cast<std::uint64_t>(offset),
+            [](const std::uint64_t offVal, const Domain::CodeRange& item) { return offVal < item.End; }
+        );
+        return range != data.end() && range->Begin < offset + length;
+    };
+
+    const X64InstructionDecoder decoder;
     std::vector<Pending> pending;
-    for (std::size_t index = 0; index < matches.size(); ++index) {
-        if (progress && index != 0 && index % 4096 == 0) progress(completed + segSize + matches[index].Offset, total);
-        const auto& match = matches[index];
-        const auto next = match.Offset + match.Length;
-        const std::span<const std::uint8_t> following(seg.data() + next, next < seg.size() ? std::min<std::size_t>(seg.size() - next, kFlagScanBytes) : 0);
-        auto substitution = _atFileOffset(ph.Offset + match.Offset, [&] { return _matcher->Match(seg.data() + match.Offset, match.Length, {}, following); });
-        if (substitution.has_value())
-            pending.push_back({index, match, std::move(*substitution)});
+    std::size_t decodedLimit = 0;
+    std::size_t unwindIdx = 0;
+    std::size_t lastReport = 0;
+    if (progress) progress(completed, total);
+    while (decodedLimit < segSize) {
+        while (unwindIdx < unwind.size() && unwind[unwindIdx].End <= decodedLimit)
+            ++unwindIdx;
+        const bool outsideUnwindRanges = !unwind.empty() && (unwindIdx == unwind.size() || decodedLimit < unwind[unwindIdx].Begin);
+        const std::size_t nextUnwindRange = outsideUnwindRanges && unwindIdx < unwind.size() ? static_cast<std::size_t>(unwind[unwindIdx].Begin) : segSize;
+        const std::uint8_t* scanCursor = scanSeg.data() + decodedLimit;
+        const std::size_t available = segSize - decodedLimit;
+        std::size_t length = 0;
+        try {
+            length = decoder.Decode(scanCursor, available);
+        } catch (const CodegenException& e) {
+            if (std::all_of(scanCursor, scanCursor + available, [](const std::uint8_t b) { return b == 0; }))
+                break;
+            if (!outsideUnwindRanges && !_tolerantScan)
+                throw CodegenException(std::string("Cannot decode instruction: ") + e.what(), ph.Offset + decodedLimit);
+            ++decodedLimit;
+            continue;
+        }
+        if (length > nextUnwindRange - decodedLimit) {
+            decodedLimit = nextUnwindRange;
+            continue;
+        }
+        const auto next = decodedLimit + length;
+        if (!overlapsData(decodedLimit, length)) {
+            const std::uint8_t* cursor = seg.data() + decodedLimit;
+            const std::span<const std::uint8_t> following(seg.data() + next, next < segSize ? std::min<std::size_t>(segSize - next, kFlagScanBytes) : 0);
+            auto substitution = _atFileOffset(ph.Offset + decodedLimit, [&] { return _matcher->Match(cursor, length, {}, following); });
+            if (substitution.has_value())
+                pending.push_back({kNoMatchIndex, InstructionMatch{decodedLimit, length}, std::move(*substitution)});
+        }
+        decodedLimit = next;
+        if (progress && decodedLimit - lastReport >= 65536) {
+            progress(completed + std::uint64_t{2} * decodedLimit, total);
+            lastReport = decodedLimit;
+        }
     }
     if (progress) progress(completed + std::uint64_t{2} * segSize, total);
     if (pending.empty()) {
@@ -491,20 +767,69 @@ void Amd64OnlyConverter::_convertSegment(
     const bool needsBranchTargets = std::any_of(pending.begin(), pending.end(), [](const Pending& item) {
         return item.Substitution.Lowering == Amd64OnlyLowering::Trampoline;
     });
-    auto branchTargets = needsBranchTargets ? _collectBranchTargets(seg, matches, ph, fileBytes, segments) : std::set<std::uint64_t>{};
-    for (const auto& range : data) branchTargets.insert(ph.MappedAddress + range.Begin);
+    std::vector<ByteWindow> windows;
+    if (needsBranchTargets) {
+        for (const auto& item : pending) {
+            if (item.Substitution.Lowering != Amd64OnlyLowering::Trampoline || item.Instruction.Length >= Amd64OnlySubstitutionTable::kJmpRel32.Size)
+                continue;
+            const auto off = static_cast<std::size_t>(item.Instruction.Offset);
+            const auto begin = off > kLocalWindowRadius ? off - kLocalWindowRadius : 0;
+            const auto end = std::min<std::size_t>(decodedLimit, off + kLocalWindowRadius);
+            if (!windows.empty() && begin <= windows.back().End)
+                windows.back().End = std::max(windows.back().End, end);
+            else
+                windows.push_back({begin, end});
+        }
+    }
 
+    const auto analysis = needsBranchTargets
+        ? _analyzeTrampolineSegment(scanSeg, decodedLimit, ph, fileBytes, segments, data, unwind, windows, _tolerantScan)
+        : SegmentAnalysis{};
+    const auto& branchTargets = analysis.BranchTargets;
+    const auto& matches = analysis.LocalMatches;
+
+    const auto writeInPlace = [&](const Pending& item) {
+        const auto& match = item.Instruction;
+        const auto& bytes = item.Substitution.ReplacementBytes;
+        if (bytes.size() != match.Length)
+            throw CodegenException("Intel substitution changes the instruction length", ph.Offset + match.Offset);
+        std::copy(bytes.begin(), bytes.end(), seg.begin() + static_cast<std::ptrdiff_t>(match.Offset));
+    };
     std::set<std::size_t> pendingIndices;
-    for (const auto& item : pending)
-        pendingIndices.insert(item.Index);
+    std::set<std::size_t> movableNops;
+    std::set<std::size_t> movableNopOffsets;
     std::set<std::size_t> claimed;
     std::set<std::size_t> consumed;
+    std::optional<std::size_t> firstModifiedOffset;
+    const auto noteModification = [&](const std::size_t offset) {
+        if (!firstModifiedOffset || offset < *firstModifiedOffset)
+            firstModifiedOffset = offset;
+    };
+    std::size_t cursor = 0;
+    for (auto& item : pending) {
+        if (!matches.empty()) {
+            while (cursor < matches.size() && matches[cursor].Offset < item.Instruction.Offset)
+                ++cursor;
+            if (cursor < matches.size() && matches[cursor].Offset == item.Instruction.Offset)
+                item.Index = cursor;
+        }
+        if (item.Substitution.MovableNop) {
+            writeInPlace(item);
+            const auto offset = static_cast<std::size_t>(item.Instruction.Offset);
+            noteModification(offset);
+            movableNopOffsets.insert(offset);
+            if (item.Index != kNoMatchIndex)
+                movableNops.insert(item.Index);
+        } else if (item.Index != kNoMatchIndex) {
+            pendingIndices.insert(item.Index);
+        }
+    }
 
     std::size_t processed = 0;
     for (const auto& item : pending) {
         if (progress && processed != 0 && processed % 256 == 0) progress(completed + std::uint64_t{2} * segSize + item.Instruction.Offset, total);
         ++processed;
-        if (consumed.contains(item.Index))
+        if (item.Index != kNoMatchIndex && consumed.contains(item.Index))
             continue;
         const auto& match = item.Instruction;
         const auto& substitution = item.Substitution;
@@ -514,19 +839,23 @@ void Amd64OnlyConverter::_convertSegment(
 
         switch (substitution.Lowering) {
         case Amd64OnlyLowering::InPlace: {
-            if (substitution.ReplacementBytes.size() != match.Length)
-                throw CodegenException("Intel substitution changes the instruction length", fileOffset);
-            std::copy(substitution.ReplacementBytes.begin(), substitution.ReplacementBytes.end(), seg.begin() + static_cast<std::ptrdiff_t>(match.Offset));
+            if (!substitution.MovableNop) {
+                writeInPlace(item);
+                noteModification(static_cast<std::size_t>(match.Offset));
+            }
             replacementLength = substitution.ReplacementBytes.size();
             ++result.ReplacedCount;
             break;
         }
         case Amd64OnlyLowering::Trampoline: {
             if (substitution.RelocatableWindow && match.Length < Amd64OnlySubstitutionTable::kJmpRel32.Size) {
-                WindowPlacer placer(seg, matches, ph, branchTargets, pendingIndices, claimed, *_matcher, _keepSegmentAccesses);
+                WindowPlacer placer(seg, matches, ph, data, branchTargets, pendingIndices, movableNops, movableNopOffsets, claimed, analysis.InstructionStarts, analysis.NonEntryWindowStarts, analysis.CodeRunBreaks, firstModifiedOffset, *_matcher, _keepSegmentAccesses);
                 auto placement = placer.Window(item.Index);
-                if (!placement)
+                if (!placement) {
                     placement = placer.Island(item.Index);
+                    if (placement)
+                        noteModification(static_cast<std::size_t>(match.Offset));
+                }
                 if (!placement)
                     throw CodegenException("No room for a jump to the stub of " + substitution.InstructionName + " within its neighbours or a nearby island", fileOffset);
                 for (auto& site : placement->Sites)
@@ -541,7 +870,8 @@ void Amd64OnlyConverter::_convertSegment(
                 std::size_t siteLength = match.Length;
                 auto stub = substitution;
                 if (siteLength < Amd64OnlySubstitutionTable::kJmpRel32.Size) {
-                    const X64InstructionDecoder decoder;
+                    if (item.Index == kNoMatchIndex)
+                        throw CodegenException("AMD-only instruction too short for a jump and not followed by an instruction", fileOffset);
                     std::vector<std::span<const std::uint8_t>> sequence{std::span<const std::uint8_t>(seg.data() + match.Offset, match.Length)};
                     std::size_t trailingBytes = 0;
                     for (auto next = item.Index + 1; siteLength < Amd64OnlySubstitutionTable::kJmpRel32.Size; ++next) {
@@ -553,10 +883,11 @@ void Amd64OnlyConverter::_convertSegment(
                         const std::span<const std::uint8_t> bytes(seg.data() + following.Offset, following.Length);
                         const auto info = decoder.DecodeInstruction(bytes.data(), bytes.size());
                         const bool amdOnly = _matcher->Match(bytes.data(), bytes.size()).has_value();
-                        if (amdOnly && trailingBytes == 0) {
+                        const bool keepSegment = _keepSegmentAccesses && info.SegmentPrefix != 0;
+                        if (amdOnly && trailingBytes == 0 && !keepSegment) {
                             sequence.push_back(bytes);
                             taken.push_back(next);
-                        } else if (amdOnly || info.FlowKind != ControlFlowKind::Sequential || info.HasBranchTarget || (_keepSegmentAccesses && info.SegmentPrefix != 0)) {
+                        } else if (amdOnly || info.FlowKind != ControlFlowKind::Sequential || info.HasBranchTarget || keepSegment) {
                             throw CodegenException("AMD-only instruction too short for a jump is followed by an instruction that cannot move", ph.Offset + following.Offset);
                         } else {
                             trailingBytes += following.Length;
@@ -569,7 +900,7 @@ void Amd64OnlyConverter::_convertSegment(
                         throw CodegenException("AMD-only instruction sequence has no out-of-line lowering", fileOffset);
                     stub = std::move(*relocated);
                 }
-                const auto hit = branchTargets.upper_bound(address);
+                const auto hit = std::upper_bound(branchTargets.begin(), branchTargets.end(), address);
                 if (hit != branchTargets.end() && *hit < address + siteLength)
                     throw CodegenException("Branch enters an AMD-only instruction", ph.Offset + (*hit - ph.MappedAddress));
                 const auto begin = seg.begin() + static_cast<std::ptrdiff_t>(match.Offset);
@@ -584,8 +915,10 @@ void Amd64OnlyConverter::_convertSegment(
                 });
                 replacementLength = stub.StubBody.size();
                 consumed.insert(taken.begin(), taken.end());
-                for (auto k = item.Index; k < matches.size() && matches[k].Offset < match.Offset + siteLength; ++k)
-                    claimed.insert(k);
+                if (item.Index != kNoMatchIndex) {
+                    for (auto k = item.Index; k < matches.size() && matches[k].Offset < match.Offset + siteLength; ++k)
+                        claimed.insert(k);
+                }
             } catch (const CodegenException&) {
                 if (!substitution.Optional)
                     throw;
@@ -603,16 +936,14 @@ void Amd64OnlyConverter::_convertSegment(
         result.Reports.push_back({substitution.InstructionName, fileOffset, match.Length, replacementLength, substitution.Lowering});
     }
 
-    if (seg.size() != segSize)
-        throw CodegenException("Code segment size changed during Intel conversion", ph.Offset);
-    std::copy(seg.begin(), seg.end(), fileBytes.begin() + static_cast<std::ptrdiff_t>(segOffset));
     if (progress) progress(completed + std::uint64_t{3} * segSize, total);
 }
 
 ConvertResult Amd64OnlyConverter::Convert(
     std::vector<std::uint8_t> fileBytes,
     const std::vector<Domain::ProgramHeader>& segments,
-    const std::vector<Domain::CodeRange>& dataRanges
+    const std::vector<Domain::CodeRange>& dataRanges,
+    const std::vector<Domain::CodeRange>& unwindRanges
 ) const {
     ConvertResult result{};
     std::uint64_t total = 0;
@@ -625,7 +956,7 @@ ConvertResult Amd64OnlyConverter::Convert(
     std::uint64_t completed = 0;
     for (const auto& ph : segments) {
         if (ph.Type != kLoadSegment || (ph.Flags & kExecutableSegment) == 0) continue;
-        _convertSegment(fileBytes, ph, segments, dataRanges, result, completed, total);
+        _convertSegment(fileBytes, ph, segments, dataRanges, unwindRanges, result, completed, total);
         completed += 3 * ph.FileSize;
     }
     if (progress) progress(total, total);
@@ -635,8 +966,8 @@ ConvertResult Amd64OnlyConverter::Convert(
 
 }
 
-std::unique_ptr<IAmd64OnlyConverter> MakeAmd64OnlyConverter(const Amd64OnlyTarget target, std::function<void(std::uint64_t, std::uint64_t)> progress, const bool keepSegmentAccesses) {
-    return std::make_unique<Amd64OnlyConverter>(target, std::move(progress), keepSegmentAccesses);
+std::unique_ptr<IAmd64OnlyConverter> MakeAmd64OnlyConverter(const Amd64OnlyTarget target, std::function<void(std::uint64_t, std::uint64_t)> progress, const bool keepSegmentAccesses, const bool reportRosettaHostFeatures) {
+    return std::make_unique<Amd64OnlyConverter>(target, std::move(progress), keepSegmentAccesses, reportRosettaHostFeatures);
 }
 
 }

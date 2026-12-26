@@ -14,7 +14,22 @@ static void Require(bool condition, const char* message) {
 constexpr int Base = static_cast<int>(0x81740000u);
 
 using Decode6 = decltype(&sceOpusMultistreamDecDecodeWithPriority);
+using Decode8 = decltype(&sceOpusMultistreamDecDecodeWithPriorityAndTimeout);
 using Decode5 = decltype(&sceOpusMultistreamDecDecode);
+
+static void CheckDecode8(Decode8 decode, const char* name, void* p) {
+    Require(decode(nullptr, p, 1, p, 1, 40, 0xFFFFFFFFu, nullptr) == Base, name);
+    Require(decode(p, nullptr, 1, p, 1, 40, 0xFFFFFFFFu, nullptr) == Base + 6, name);
+    for (const std::uint32_t bytes : {0x1f4cu, 0xffffffffu}) Require(decode(p, p, bytes, p, 1, 40, 0xFFFFFFFFu, nullptr) == Base + 7, name);
+    Require(decode(p, p, 1, nullptr, 1, 40, 0xFFFFFFFFu, nullptr) == Base + 8, name);
+    for (const std::int32_t count : {0, -1}) Require(decode(p, p, 1, p, count, 40, 0xFFFFFFFFu, nullptr) == Base + 9, name);
+    for (const std::int32_t priority : {19, 101, 0, -1}) Require(decode(p, p, 1, p, 1, priority, 0xFFFFFFFFu, nullptr) == Base + 10, name);
+    Require(decode(nullptr, nullptr, 0xffffffffu, nullptr, 0, 0, 0xFFFFFFFFu, nullptr) == Base, name);
+    Require(decode(p, nullptr, 0xffffffffu, nullptr, 0, 0, 0xFFFFFFFFu, nullptr) == Base + 6, name);
+    Require(decode(p, p, 0xffffffffu, nullptr, 0, 0, 0xFFFFFFFFu, nullptr) == Base + 7, name);
+    Require(decode(p, p, 1, nullptr, 0, 0, 0xFFFFFFFFu, nullptr) == Base + 8, name);
+    Require(decode(p, p, 1, p, 0, 0, 0xFFFFFFFFu, nullptr) == Base + 9, name);
+}
 
 static void CheckDecode6(Decode6 decode, const char* name, void* p) {
     Require(decode(nullptr, p, 1, p, 1, 40) == Base, name);
@@ -47,13 +62,13 @@ int main() {
     for (const std::int32_t channels : {0, 3, -1}) Require(sceOpusDecCreate(p, 48000, channels) == Base + 3, "Create: channels");
     Require(sceOpusDecCancel(nullptr) == Base, "Cancel: null state");
     Require(sceOpusMultistreamDecDestroy(nullptr) == Base, "MultistreamDestroy: null state");
-    Require(sceOpusMultistreamDecCtl(nullptr) == Base, "MultistreamCtl: null state");
+    Require(sceOpusMultistreamDecCtl(nullptr, 0) == Base, "MultistreamCtl: null state");
     Require(sceOpusMultistreamDecCancel(nullptr) == Base, "MultistreamCancel: null state");
 
     CheckDecode6(sceOpusMultistreamDecDecodeWithPriority, "MultistreamDecodeWithPriority", p);
     CheckDecode6(sceOpusMultistreamDecDecodeFloatWithPriority, "MultistreamDecodeFloatWithPriority", p);
-    CheckDecode6(sceOpusMultistreamDecDecodeFloatWithPriorityAndTimeout, "MultistreamDecodeFloatWithPriorityAndTimeout", p);
-    CheckDecode6(sceOpusMultistreamDecDecodeWithPriorityAndTimeout, "MultistreamDecodeWithPriorityAndTimeout", p);
+    CheckDecode8(sceOpusMultistreamDecDecodeFloatWithPriorityAndTimeout, "MultistreamDecodeFloatWithPriorityAndTimeout", p);
+    CheckDecode8(sceOpusMultistreamDecDecodeWithPriorityAndTimeout, "MultistreamDecodeWithPriorityAndTimeout", p);
     CheckDecode5(sceOpusMultistreamDecDecode, "MultistreamDecode", p);
     CheckDecode5(sceOpusMultistreamDecDecodeFloat, "MultistreamDecodeFloat", p);
 

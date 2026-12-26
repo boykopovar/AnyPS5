@@ -13,7 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import rebase_verify
 
-REBASE_VERIFY_TEST_SHARDS = 3
+REBASE_VERIFY_TEST_SHARDS = 6
 
 
 def iter_test_cases(suite):
@@ -34,6 +34,19 @@ def rebase_verify_test_shard(shard, shard_count=REBASE_VERIFY_TEST_SHARDS):
         raise ValueError("shard index must be within the shard count")
     tests = discovered_test_cases()
     return unittest.TestSuite(test for index, test in enumerate(tests) if index % shard_count == shard)
+
+
+@contextlib.contextmanager
+def c_locale():
+    saved = os.environ.get("LC_ALL")
+    os.environ["LC_ALL"] = "C"
+    try:
+        yield
+    finally:
+        if saved is None:
+            os.environ.pop("LC_ALL", None)
+        else:
+            os.environ["LC_ALL"] = saved
 
 
 class TestShardTests(unittest.TestCase):
@@ -616,7 +629,7 @@ class CountHelperTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / ".git").write_text("invalid gitdir\n", encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "Git could not resolve the base branch:.*fatal:"):
+            with c_locale(), self.assertRaisesRegex(ValueError, "Git could not resolve the base branch:.*fatal:"):
                 rebase_verify.default_onto(root)
 
     def test_default_onto_names_the_onto_option_when_no_base_branch_exists(self):

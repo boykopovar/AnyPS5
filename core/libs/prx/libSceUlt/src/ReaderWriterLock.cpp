@@ -3,6 +3,7 @@
 #include "prx/libSceUlt/SceUltTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <condition_variable>
 #include <cstdint>
@@ -14,6 +15,8 @@
 #include <vector>
 
 namespace {
+
+constexpr std::size_t RwLockShardCount = 32;
 
 struct UltReaderWriterLockState {
     std::mutex _mutex;
@@ -29,16 +32,25 @@ struct UltReaderWriterLockState {
     std::vector<UltWaitRecord> _waiterRecords;
 };
 
-std::mutex gLocksMutex;
-std::unordered_map<void*, std::shared_ptr<UltReaderWriterLockState>> gLocks;
+struct alignas(64) RwLockShard {
+    std::mutex mutex;
+    std::unordered_map<void*, std::shared_ptr<UltReaderWriterLockState>> entries;
+};
+
+std::array<RwLockShard, RwLockShardCount> gLockShards;
+
+std::size_t RwShardIndex(const void* key) {
+    return (reinterpret_cast<std::uintptr_t>(key) >> 6) & (RwLockShardCount - 1);
+}
 
 int FindLock(void* rwlock, std::shared_ptr<UltReaderWriterLockState>& state) {
     if (rwlock == nullptr) {
         return ULT_ERROR_NULL;
     }
-    std::lock_guard<std::mutex> lock(gLocksMutex);
-    const auto it = gLocks.find(rwlock);
-    if (it == gLocks.end()) {
+    auto& shard = gLockShards[RwShardIndex(rwlock)];
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    const auto it = shard.entries.find(rwlock);
+    if (it == shard.entries.end()) {
         return ULT_ERROR_STATE;
     }
     state = it->second;
@@ -69,23 +81,27 @@ int Wait(UltReaderWriterLockState& state, std::unique_lock<std::mutex>& lock, bo
 }
 
 bool UltReaderWriterLocksWaitOn(void* pool) {
-    std::lock_guard<std::mutex> lock(gLocksMutex);
-    for (const auto& entry : gLocks) {
-        if (entry.second->_waitingPool != pool) continue;
-        std::lock_guard<std::mutex> stateLock(entry.second->_mutex);
-        if (entry.second->_waiters != 0) return true;
+    for (auto& shard : gLockShards) {
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        for (const auto& entry : shard.entries) {
+            if (entry.second->_waitingPool != pool) continue;
+            std::lock_guard<std::mutex> stateLock(entry.second->_mutex);
+            if (entry.second->_waiters != 0) return true;
+        }
     }
     return false;
 }
 
 void UltFinalizeReaderWriterLocks() {
-    std::lock_guard<std::mutex> lock(gLocksMutex);
-    for (const auto& entry : gLocks) {
-        std::lock_guard<std::mutex> stateLock(entry.second->_mutex);
-        entry.second->_alive = false;
-        entry.second->_released.notify_all();
+    for (auto& shard : gLockShards) {
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        for (const auto& entry : shard.entries) {
+            std::lock_guard<std::mutex> stateLock(entry.second->_mutex);
+            entry.second->_alive = false;
+            entry.second->_released.notify_all();
+        }
+        shard.entries.clear();
     }
-    gLocks.clear();
 }
 
 extern "C" {
@@ -107,12 +123,13 @@ int APS5_VABI sceUltReaderWriterLockCreate(void* rwlock, const char* name, void*
     auto state = std::make_shared<UltReaderWriterLockState>();
     state->_waitingPool = waitingQueueResourcePool;
     if (!CopyUltName(state->_name, name)) return ULT_ERROR_NULL;
-    std::lock_guard<std::mutex> lock(gLocksMutex);
-    if (gLocks.contains(rwlock)) {
+    auto& shard = gLockShards[RwShardIndex(rwlock)];
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    if (shard.entries.contains(rwlock)) {
         return ULT_ERROR_STATE;
     }
     if (!ClearUltObject(rwlock, 256)) return ULT_ERROR_NULL;
-    gLocks[rwlock] = std::move(state);
+    shard.entries[rwlock] = std::move(state);
     return ULT_OK;
 }
 
@@ -120,9 +137,10 @@ int APS5_VABI sceUltReaderWriterLockDestroy(void* rwlock) {
     if (rwlock == nullptr) {
         return ULT_ERROR_NULL;
     }
-    std::lock_guard<std::mutex> lock(gLocksMutex);
-    const auto it = gLocks.find(rwlock);
-    if (it == gLocks.end()) {
+    auto& shard = gLockShards[RwShardIndex(rwlock)];
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    const auto it = shard.entries.find(rwlock);
+    if (it == shard.entries.end()) {
         return ULT_ERROR_STATE;
     }
     const auto owner = it->second;
@@ -132,7 +150,7 @@ int APS5_VABI sceUltReaderWriterLockDestroy(void* rwlock) {
         return ULT_ERROR_BUSY;
     }
     state._alive = false;
-    gLocks.erase(it);
+    shard.entries.erase(it);
     return ULT_OK;
 }
 
@@ -143,7 +161,9 @@ int APS5_VABI sceUltReaderWriterLockLockRead(void* rwlock) {
     if (!state->_alive || HeldByCaller(*state)) {
         return ULT_ERROR_STATE;
     }
-    if (const int waited = Wait(*state, lock, false, 1); waited != ULT_OK) return waited;
+    if (state->_writing) {
+        if (const int waited = Wait(*state, lock, false, 1); waited != ULT_OK) return waited;
+    }
     ++state->_readers;
     return ULT_OK;
 }
@@ -169,7 +189,7 @@ int APS5_VABI sceUltReaderWriterLockUnlockRead(void* rwlock) {
     if (!state->_alive || state->_readers == 0) {
         return ULT_ERROR_STATE;
     }
-    if (--state->_readers == 0) {
+    if (--state->_readers == 0 && state->_waiters != 0) {
         state->_released.notify_all();
     }
     return ULT_OK;
@@ -182,7 +202,9 @@ int APS5_VABI sceUltReaderWriterLockLockWrite(void* rwlock) {
     if (!state->_alive || HeldByCaller(*state)) {
         return ULT_ERROR_STATE;
     }
-    if (const int waited = Wait(*state, lock, true, 2); waited != ULT_OK) return waited;
+    if (state->_writing || state->_readers != 0) {
+        if (const int waited = Wait(*state, lock, true, 2); waited != ULT_OK) return waited;
+    }
     state->_ownerIdentity = UltCurrentOwnerIdentity_nid_no_patch();
     state->_writing = true;
     state->_writer = std::this_thread::get_id();
@@ -212,10 +234,13 @@ int APS5_VABI sceUltReaderWriterLockUnlockWrite(void* rwlock) {
     if (!state->_alive || !HeldByCaller(*state)) {
         return ULT_ERROR_STATE;
     }
+    const bool hasWaiters = state->_waiters != 0;
     state->_writing = false;
     state->_writer = {};
     state->_ownerIdentity = {};
-    state->_released.notify_all();
+    if (hasWaiters) {
+        state->_released.notify_all();
+    }
     return ULT_OK;
 }
 

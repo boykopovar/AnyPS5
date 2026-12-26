@@ -1,9 +1,11 @@
 #include "prx/libSceJxr/libSceJxr.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -35,17 +37,28 @@ void Check(const char* error, const char* function) {
 class Guards {
 public:
     explicit Guards(const char* function) : function(function) {}
+    ~Guards() {
+        overflow.clear();
+        while (count > 0) writes[--count].reset();
+    }
 
     void Add(const void* pointer, std::ptrdiff_t offset, std::size_t bytes) {
         if (!pointer) return;
         const auto address = reinterpret_cast<std::uintptr_t>(pointer) + static_cast<std::uintptr_t>(offset);
-        writes.push_back(std::make_unique<GuestArena::HostWrite>(reinterpret_cast<void*>(address), bytes));
-        if (!writes.back()->Open()) Fail(function, "output is not writable");
+        if (count < writes.size()) {
+            auto& slot = writes[count++].emplace(reinterpret_cast<void*>(address), bytes);
+            if (!slot.Open()) Fail(function, "output is not writable");
+            return;
+        }
+        overflow.push_back(std::make_unique<GuestArena::HostWrite>(reinterpret_cast<void*>(address), bytes));
+        if (!overflow.back()->Open()) Fail(function, "output is not writable");
     }
 
 private:
     const char* function;
-    std::vector<std::unique_ptr<GuestArena::HostWrite>> writes;
+    std::array<std::optional<GuestArena::HostWrite>, 33> writes{};
+    std::size_t count = 0;
+    std::vector<std::unique_ptr<GuestArena::HostWrite>> overflow;
 };
 
 void* const* Table(void* table, std::size_t channel, const char* function) {

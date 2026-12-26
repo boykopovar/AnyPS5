@@ -5,6 +5,7 @@
 #include "prx/libc/include/general/ExportMacros.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceHmd/Hmd.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libSceUserService/UserService.hpp"
@@ -96,20 +97,22 @@ std::int32_t BeforeInitialize(std::int32_t answer, const char* name) {
 
 bool CopyGuestOut(void* dst, const void* src, std::size_t size) {
     const auto preserved = errno;
-    const bool ok = GuestCopyOut_nid_no_patch(dst, src, size);
+    bool ok = false;
+    {
+        const GuestArena::HostWrite guard(dst, size);
+        ok = guard.Open() &&
+            GuestWritable_nid_no_patch(dst, size) &&
+            GuestCopyOut_nid_no_patch(dst, src, size);
+    }
     errno = preserved;
     return ok;
 }
 
 std::int32_t GetDeviceInformation(Hmd2::DeviceInformation* info) {
-    const int savedErrno = errno;
     if (!info) return Hmd2::ParameterNull;
     Hmd2::DeviceInformation localInfo{};
     if (!initialized) {
-        const bool copied = GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo));
-        errno = savedErrno;
-        if (!copied) return Hmd2::ParameterNull;
-        return Hmd2::NotInitialized;
+        return CopyGuestOut(info, &localInfo, sizeof(localInfo)) ? Hmd2::NotInitialized : Hmd2::ParameterNull;
     }
     localInfo.status = Hmd2::DeviceStatus::NotDetected;
     if (ApplicationCompiledSdkVersion() < Hmd2::UserIdSdkVersion) localInfo.userId = -1;
@@ -118,10 +121,7 @@ std::int32_t GetDeviceInformation(Hmd2::DeviceInformation* info) {
     localInfo.latency90Hz = 5555;
     localInfo.latency120Hz = 4160;
     localInfo.virtualImageDistance = 2.0f;
-    const bool copied = GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo));
-    errno = savedErrno;
-    if (!copied) return Hmd2::ParameterNull;
-    return 0;
+    return CopyGuestOut(info, &localInfo, sizeof(localInfo)) ? 0 : Hmd2::ParameterNull;
 }
 
 }
@@ -140,11 +140,7 @@ int APS5_VABI sceHmd2ReprojectionGetStatus(Hmd2::ReprojectionStatus* status) {
         const std::uint64_t timestamp = now + index * step;
         std::memcpy(bytes + 0x28 + index * 8, &timestamp, sizeof(timestamp));
     }
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(status, bytes, localBytes.size());
-    errno = savedErrno;
-    if (!copied) return Hmd2::ParameterNull;
-    return 0;
+    return CopyGuestOut(status, bytes, localBytes.size()) ? 0 : Hmd2::ParameterNull;
 }
 
 Hmd2::SizeAlign APS5_VABI sceHmd2ReprojectionQuerySeeThroughBufferSizeAlign() {
@@ -161,11 +157,7 @@ std::int32_t APS5_VABI sceHmd2GetFieldOfView(std::int32_t handle, Hmd2::FieldOfV
     if (!fieldOfView) return Hmd2::ParameterNull;
     if (handle == 0 || handle != openHandle) return Hmd2::InvalidHandle;
     if (!initialized) return Hmd2::NotInitialized;
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(fieldOfView, &DefaultFieldOfView, sizeof(DefaultFieldOfView));
-    errno = savedErrno;
-    if (!copied) return Hmd2::ParameterNull;
-    return 0;
+    return CopyGuestOut(fieldOfView, &DefaultFieldOfView, sizeof(DefaultFieldOfView)) ? 0 : Hmd2::ParameterNull;
 }
 
 std::int32_t APS5_VABI sceHmd2GetDeviceInformationByHandle(std::int32_t handle, Hmd2::DeviceInformation* info) {
@@ -191,38 +183,41 @@ std::int32_t APS5_VABI sceHmd2Close(std::int32_t handle) {
 
 static std::int32_t Hmd2GazeHandle(const Hmd2::GazeResultParameter* param, const void* result, std::uint32_t resultSize, const char* name) {
     if (!param || !result) return Hmd2::ParameterNull;
-    std::uint32_t size;
-    std::memcpy(&size, result, sizeof(size));
-    if (param->size != sizeof(Hmd2::GazeResultParameter) || size != resultSize) return Hmd2::ParameterInvalid;
+    Hmd2::GazeResultParameter localParam{};
+    std::uint32_t size = 0;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&localParam, param, sizeof(localParam)) &&
+                        GuestCopyIn_nid_no_patch(&size, result, sizeof(size));
+    errno = savedErrno;
+    if (!copied) return Hmd2::ParameterNull;
+    if (localParam.size != sizeof(Hmd2::GazeResultParameter) || size != resultSize) return Hmd2::ParameterInvalid;
     std::lock_guard lock(stateMutex);
-    if (openHandle == 0 || param->handle != openHandle) return Hmd2::InvalidHandle;
+    if (openHandle == 0 || localParam.handle != openHandle) return Hmd2::InvalidHandle;
     NotImplemented_nid_no_patch(name);
     return 0;
 }
 
-static void Hmd2StoreInvalidGaze(std::byte* result, std::size_t offset) {
+static bool Hmd2StoreInvalidGaze(std::byte* result, std::size_t offset, std::size_t span) {
+    std::array<std::byte, 0x38 - 4> image{};
     const std::int32_t invalidIndex = -1;
     const float invalidPair[2] = {-0.0f, 0.0f};
     const float invalidScalar = -1.0f;
-    std::memcpy(result + 4, &invalidIndex, sizeof(invalidIndex));
-    std::memcpy(result + offset, invalidPair, sizeof(invalidPair));
-    std::memcpy(result + offset + sizeof(invalidPair), &invalidScalar, sizeof(invalidScalar));
+    std::memcpy(image.data(), &invalidIndex, sizeof(invalidIndex));
+    std::memcpy(image.data() + offset - 4, invalidPair, sizeof(invalidPair));
+    std::memcpy(image.data() + offset + 4, &invalidScalar, sizeof(invalidScalar));
+    return CopyGuestOut(result + 4, image.data(), span);
 }
 
 int APS5_VABI sceHmd2GazeGetResult(const Hmd2::GazeResultParameter* param, Hmd2::GazeResult* result) {
     const std::int32_t status = Hmd2GazeHandle(param, result, 0x38, __func__);
     if (status != Hmd2::InvalidHandle) return status;
-    auto* bytes = reinterpret_cast<std::byte*>(result);
-    std::memset(bytes + 4, 0, 0x38 - 4);
-    Hmd2StoreInvalidGaze(bytes, 0x14);
-    return status;
+    return Hmd2StoreInvalidGaze(reinterpret_cast<std::byte*>(result), 0x14, 0x38 - 4) ? status : Hmd2::ParameterNull;
 }
 
 int APS5_VABI sceHmd2GazeGetResultForFoveatedRendering(const Hmd2::GazeResultParameter* param, Hmd2::FoveatedRenderingResult* result) {
     const std::int32_t status = Hmd2GazeHandle(param, result, 0x18, __func__);
     if (status != Hmd2::InvalidHandle) return status;
-    Hmd2StoreInvalidGaze(reinterpret_cast<std::byte*>(result), 8);
-    return status;
+    return Hmd2StoreInvalidGaze(reinterpret_cast<std::byte*>(result), 8, 0x18 - 8) ? status : Hmd2::ParameterNull;
 }
 
 std::int32_t APS5_VABI sceHmd2GetDeviceInformation(Hmd2::DeviceInformation* info) {
@@ -234,11 +229,7 @@ std::int32_t APS5_VABI sceHmd2GetFieldOfViewWithoutHandle(Hmd2::FieldOfView* fie
     std::lock_guard lock(stateMutex);
     if (!fieldOfView) return Hmd2::ParameterNull;
     if (!initialized) return Hmd2::NotInitialized;
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(fieldOfView, &DefaultFieldOfView, sizeof(DefaultFieldOfView));
-    errno = savedErrno;
-    if (!copied) return Hmd2::ParameterNull;
-    return 0;
+    return CopyGuestOut(fieldOfView, &DefaultFieldOfView, sizeof(DefaultFieldOfView)) ? 0 : Hmd2::ParameterNull;
 }
 
 std::int32_t APS5_VABI sceHmd2Open(std::int32_t userId, std::int32_t type, std::int32_t index, const void* param) {

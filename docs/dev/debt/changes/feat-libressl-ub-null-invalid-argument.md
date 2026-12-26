@@ -2,7 +2,7 @@
 
 ## change [EVP_PKEY_id]
 
-- [EVP_PKEY_id](../../../core/libs/prx/libSceLibreSsl/src/PkeyId.cpp) returns the key's stored type, the first 32-bit field in LibreSSL 2.5.4's `EVP_PKEY` layout. Its signature and behavior follow [p_lib.c](https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libcrypto/evp/p_lib.c) and [evp.h](https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libcrypto/evp/evp.h); PS5 behavior has not been independently measured. A null key throws `std::invalid_argument` where the reference dereferences it, as undefined input rather than a missing path.
+- [EVP_PKEY_id](../../../core/libs/prx/libSceLibreSsl/src/PkeyId.cpp) returns the key's stored type, the first 32-bit field in LibreSSL 2.5.4's `EVP_PKEY` layout. Its signature and behavior follow [p_lib.c](https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libcrypto/evp/p_lib.c) and [evp.h](https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libcrypto/evp/evp.h); PS5 behavior has not been independently measured. A null or unreadable key faults, as the reference dereferences it.
 
 ## change [OCSP_check_validity]
 

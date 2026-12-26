@@ -11,6 +11,7 @@
 #include <cstring>
 #include <exception>
 #include <new>
+#include <string>
 #include <string_view>
 #include <stdexcept>
 #include <vector>
@@ -206,6 +207,17 @@ bool RejectsKeepingErrno(F call) {
     return false;
 }
 
+template <class F>
+bool FaultsKeepingErrno(F call) {
+    errno = 71;
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return errno == 71 && std::strstr(error.what(), "the console module faults on") != nullptr;
+    }
+    return false;
+}
+
 std::size_t PageSize() {
 #ifdef _WIN32
     SYSTEM_INFO info;
@@ -336,10 +348,23 @@ void GuestPointers() {
     std::array<std::int64_t, 9> offsets{};
     std::array<std::int32_t, 9> errors{};
 
-    Require(RejectsKeepingErrno([&] {
+    {
+        std::int64_t* badOffsets = nullptr;
+        std::int64_t badCount = 0;
+        Require(FaultsKeepingErrno([&] {
+                    FT_Raccess_Get_DataOffsets_nid_postfix(unmappedLibrary, &session.stream, 0, 0, 0, &badOffsets, &badCount);
+                }),
+                "data offsets fault on an unmapped library, as the console dereference does");
+        Require(FaultsKeepingErrno([&] {
+                    FT_Raccess_Get_DataOffsets_nid_postfix(nullptr, &session.stream, 0, 0, 0, &badOffsets, &badCount);
+                }),
+                "data offsets fault on a null library");
+    }
+
+    Require(FaultsKeepingErrno([&] {
                 FT_Raccess_Guess_nid_postfix(unmappedLibrary, nullptr, mutableBase, newNames.data(), offsets.data(), errors.data());
             }),
-            "guess refuses an unmapped library");
+            "guess faults on an unmapped library, as the console dereference does");
     Require(RejectsKeepingErrno([&] {
                 FT_Raccess_Guess_nid_postfix(&nullMemoryLibrary, nullptr, mutableBase, newNames.data(), offsets.data(), errors.data());
             }),
@@ -508,10 +533,62 @@ void OffsetAllocationFailures() {
     }
 }
 
+bool FaultsKeepingErrno(const char* function, auto call) {
+    errno = 71;
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return errno == 71 && std::string(error.what()).starts_with(std::string(function) + " called with an input the console module faults on");
+    }
+    return false;
+}
+
+void OutputPointerCase(int which) {
+    const char* function = "FT_Raccess_Get_DataOffsets_nid_postfix";
+    const std::size_t pageSize = PageSize();
+    char* pages = MapPages(2 * pageSize);
+    char* readOnly = pages;
+    std::memset(readOnly, 0x5A, pageSize);
+    Protect(readOnly, pageSize, true);
+    auto* unmappedLong = reinterpret_cast<std::int64_t*>(std::uintptr_t{0x10});
+    auto* readOnlyLong = reinterpret_cast<std::int64_t*>(readOnly);
+    auto* unmappedOffsets = reinterpret_cast<std::int64_t**>(std::uintptr_t{0x10});
+    auto* readOnlyOffsets = reinterpret_cast<std::int64_t**>(readOnly);
+    const std::int64_t readOnlySentinel = *readOnlyLong;
+    const Fork fork = MakeFork(0, false);
+    Session session(fork.bytes);
+    std::int64_t* offsets = nullptr;
+    std::int64_t count = -1;
+    if (which == 0 || which == 1) {
+        auto* badCount = which == 0 ? unmappedLong : readOnlyLong;
+        Require(FaultsKeepingErrno(function, [&] {
+                    FT_Raccess_Get_DataOffsets_nid_postfix(&session.library, &session.stream, 0x140 + 28, 0x100, Post, &offsets, badCount);
+                }),
+                "data offsets faults on an unwritable count");
+        Require(offsets == nullptr && session.recorder.attempts == 0, "an unwritable count faults before any allocation");
+    } else if (which == 2 || which == 3) {
+        auto** badOffsets = which == 2 ? unmappedOffsets : readOnlyOffsets;
+        Require(FaultsKeepingErrno(function, [&] {
+                    FT_Raccess_Get_DataOffsets_nid_postfix(&session.library, &session.stream, 0x140 + 28, 0x100, Post, badOffsets, &count);
+                }),
+                "data offsets faults on an unwritable offsets pointer");
+        Require(count == 3, "count is written before offsets, as in the original");
+        Require(session.recorder.allocs == 2 && session.recorder.frees == 2, "both tables are freed when the offsets write faults");
+    } else {
+        Require(FT_Raccess_Get_DataOffsets_nid_postfix(&session.library, &session.stream, 0x140 + 28, 0x100, Post, &offsets, &count) == 0 && count == 3 && offsets,
+                "writable output pointers still succeed");
+        ft_mem_free_nid_postfix(&session.recorder.memory, offsets);
+    }
+    Require(*readOnlyLong == readOnlySentinel, "the read-only page is untouched");
+}
 }
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--watched") return CheckWatched();
+    if (argc == 3 && std::string_view(argv[1]) == "--output") {
+        OutputPointerCase(std::atoi(argv[2]));
+        return 0;
+    }
     if (argc != 1) return 1;
     HeaderAndOffsets(0, false);
     HeaderAndOffsets(0x80, true);
@@ -520,6 +597,7 @@ int main(int argc, char** argv) {
     GuessValidAndPageEnd();
     GuestPointers();
     OffsetAllocationFailures();
+    for (int which = 0; which < 5; ++which) OutputPointerCase(which);
     std::puts("Guest FreeType Ot raccess tests passed");
     return 0;
 }

@@ -1,10 +1,14 @@
 from collections import defaultdict
 import argparse
 import ast
+import errno
+import io
 import itertools
 import json
+import os
 import re
 import subprocess
+import symtable
 import sys
 from pathlib import Path
 
@@ -159,10 +163,18 @@ def cpp_source(text, keep_strings=False):
     return "".join(out)
 
 
+def read_cache(build):
+    cache = Path(build) / "CMakeCache.txt"
+    try:
+        return cache.read_text(encoding="utf-8-sig").splitlines()
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{cache}: {error}") from error
+
+
 def ninja(build):
     program, generator = None, None
     configurations = []
-    for line in (Path(build) / "CMakeCache.txt").read_text(encoding="utf-8-sig").splitlines():
+    for line in read_cache(build):
         if line.startswith("CMAKE_MAKE_PROGRAM:"):
             program = line.partition("=")[2]
         elif line.startswith("CMAKE_GENERATOR:"):
@@ -226,7 +238,7 @@ def compiled(build):
 
 def skipped_libraries(build):
     enabled = False
-    for line in (Path(build) / "CMakeCache.txt").read_text(encoding="utf-8-sig").splitlines():
+    for line in read_cache(build):
         name, _, value = line.partition(":")
         on = value.partition("=")[2].strip().upper() in ("ON", "1", "TRUE", "YES", "Y")
         if name in ("ANYPS5_RELINKER_ONLY", "ANYPS5_BUILD_WASM") and on:
@@ -238,7 +250,7 @@ def skipped_libraries(build):
 
 def source_directory(build):
     cache = Path(build) / "CMakeCache.txt"
-    for line in cache.read_text(encoding="utf-8-sig").splitlines():
+    for line in read_cache(build):
         name, _, value = line.partition("=")
         if name == "CMAKE_HOME_DIRECTORY:INTERNAL" and value:
             return Path(value)
@@ -409,10 +421,15 @@ def registered(build):
     return names
 
 
+def source_path(root, name):
+    return root / os.fsdecode(name.encode("utf-8", errors="surrogateescape"))
+
+
 def listed(root):
     output = subprocess.run(["git", "-c", "core.quotePath=false", "-C", str(root), "ls-files", "-z", "--cached", "--others",
-                             "--exclude-standard"], capture_output=True, check=True).stdout.decode("utf-8", errors="replace")
-    return sorted(set(filter(None, output.split("\0"))))
+                             "--exclude-standard"], capture_output=True, check=True).stdout.decode("utf-8", errors="surrogateescape")
+    root_path = Path(root)
+    return sorted(name for name in set(output.split("\0")) if name and source_path(root_path, name).is_file())
 
 
 def folded_run_lines(lines, content_indent):
@@ -435,27 +452,67 @@ def folded_run_lines(lines, content_indent):
         yield " ".join(paragraph)
 
 
+def workflow_condition_value(lines, start, indent, value):
+    value = _HASH_COMMENT.split(value, 1)[0].strip()
+    block = re.fullmatch(r"[|>](?:[1-9][+-]?|[+-][1-9]?)?", value) is not None
+    explicit = _YAML_INDENT.search(value) if block else None
+    content_indent = indent + int(explicit[0]) if explicit else None
+    parts = [] if block else [value]
+    end = start
+    while end < len(lines):
+        line = lines[end]
+        text = line.lstrip()
+        if text:
+            if not block and text.startswith("#"):
+                end += 1
+                continue
+            line_indent = len(line) - len(text)
+            if line_indent <= indent or (content_indent is not None and line_indent < content_indent):
+                break
+            if block and content_indent is None:
+                content_indent = line_indent
+            parts.append(text if block else _HASH_COMMENT.split(text, 1)[0])
+        end += 1
+    value = ("\n" if block else " ").join(parts).strip()
+    if not block and len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1]
+    return value, end
+
+
+def workflow_condition_is_false(value):
+    return re.fullmatch(r"false|\$\{\{\s*false\s*\}\}", value.strip(), re.IGNORECASE) is not None
+
+
 def workflow_run_lines(content):
     parents = []
     step_key_indent = None
+    step_number = 0
     block_indent = None
     folded = None
     content_indent = None
-    for line in content.splitlines():
+    run_scope = None
+    run_lines = []
+    disabled_jobs = set()
+    disabled_steps = set()
+    lines = content.splitlines()
+    condition_end = 0
+    for index, line in enumerate(lines):
+        if index < condition_end:
+            continue
         text = line.lstrip()
         indent = len(line) - len(text)
         if folded is not None:
             if not text or indent > block_indent:
                 folded.append(line)
                 continue
-            yield from folded_run_lines(folded, content_indent)
+            run_lines.extend((run_scope, command) for command in folded_run_lines(folded, content_indent))
             folded = None
             block_indent = None
         if not text or text.startswith("#"):
             continue
         if block_indent is not None:
             if indent > block_indent:
-                yield line
+                run_lines.append((run_scope, line))
                 continue
             block_indent = None
         sequence = _YAML_SEQUENCE.match(text)
@@ -470,13 +527,24 @@ def workflow_run_lines(content):
             text = text[sequence.end():]
             if step:
                 step_key_indent = key_indent
+                step_number += 1
         match = _YAML_KEY.match(text)
         if match is None:
             continue
         key, value = match[2], match[3] or ""
         if key == "steps" and len(path) == 2 and path[0] == "jobs":
             step_key_indent = None
+        job_condition = len(path) == 2 and path[0] == "jobs"
+        step_condition = step and key_indent == step_key_indent
+        if key == "if" and (job_condition or step_condition):
+            condition, condition_end = workflow_condition_value(lines, index + 1, key_indent, value)
+            if workflow_condition_is_false(condition):
+                if step_condition:
+                    disabled_steps.add((path[1], step_number))
+                else:
+                    disabled_jobs.add(path[1])
         if step and key_indent == step_key_indent and key == "run":
+            run_scope = path[1], step_number
             if value.startswith(("|", ">")):
                 block_indent = key_indent
                 if value.startswith(">"):
@@ -484,10 +552,13 @@ def workflow_run_lines(content):
                     explicit = _YAML_INDENT.search(value.split()[0])
                     content_indent = key_indent + int(explicit[0]) if explicit else None
             elif value:
-                yield value
+                run_lines.append((run_scope, value))
         parents.append((key_indent, key))
     if folded is not None:
-        yield from folded_run_lines(folded, content_indent)
+        run_lines.extend((run_scope, command) for command in folded_run_lines(folded, content_indent))
+    for scope, command in run_lines:
+        if scope[0] not in disabled_jobs and scope not in disabled_steps:
+            yield command
 
 
 def disabled_properties(command, arguments):
@@ -532,7 +603,7 @@ def run_scripts(root, files, invocations=None):
     root_path = Path(root)
     for name in files:
         if name.endswith("CMakeLists.txt") or name.endswith(".cmake"):
-            content = (root_path / name).read_text(encoding="utf-8", errors="replace")
+            content = source_path(root_path, name).read_text(encoding="utf-8", errors="replace")
             tests = []
             scopes = []
             for index, (command, arguments) in enumerate(commands(content)):
@@ -584,7 +655,7 @@ def run_scripts(root, files, invocations=None):
                             invocations.append([VARIABLE.sub(lambda match: variables.get(match.group(1), match.group()), argument)
                                                 .rpartition("}")[2].lstrip("/") for argument in arguments])
         elif name.startswith(".github/workflows/") and name.endswith((".yml", ".yaml")):
-            for line in workflow_run_lines((root_path / name).read_text(encoding="utf-8", errors="replace")):
+            for line in workflow_run_lines(source_path(root_path, name).read_text(encoding="utf-8", errors="replace")):
                 if line.lstrip().startswith("#"):
                     continue
                 line = _HASH_COMMENT.split(line, 1)[0]
@@ -597,8 +668,9 @@ def run_scripts(root, files, invocations=None):
 
 
 def unittest_classes(path):
-    classes = {node.name: node for node in ast.parse(path.read_text(encoding="utf-8", errors="replace")).body
-               if isinstance(node, ast.ClassDef)}
+    source = path.read_text(encoding="utf-8", errors="replace")
+    module = ast.parse(source)
+    classes = {node.name: node for node in module.body if isinstance(node, ast.ClassDef)}
 
     def lineage(name, seen):
         found = {name}
@@ -610,12 +682,78 @@ def unittest_classes(path):
                 found.add(base)
         return found
 
-    def tested(name):
-        return name in classes and any(isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test")
-                                       for item in classes[name].body)
+    def known_base(base):
+        if isinstance(base, ast.Name):
+            return base.id in classes or base.id == "object"
+        return (isinstance(base, ast.Attribute) and isinstance(base.value, ast.Name)
+                and base.value.id == "unittest" and base.attr in {"TestCase", "IsolatedAsyncioTestCase"})
 
-    return [name for name in classes if any(base.endswith("TestCase") for base in lineage(name, {name}))
-            and any(tested(base) for base in lineage(name, {name}))]
+    def known_class_decorator(decorator):
+        return (isinstance(decorator, ast.Call) and isinstance(decorator.func, ast.Attribute)
+                and isinstance(decorator.func.value, ast.Name) and decorator.func.value.id == "unittest"
+                and decorator.func.attr in {"skip", "skipIf", "skipUnless"})
+
+    def known_class_keyword(keyword):
+        value = keyword.value
+        if keyword.arg != "metaclass" or not isinstance(value, ast.Name) or value.id != "type":
+            return False
+        if any(isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names)
+               for node in ast.walk(module)):
+            return False
+        symbol = symtable.symtable(source, str(path), "exec").lookup("type")
+        return not (symbol.is_assigned() or symbol.is_imported() or symbol.is_declared_global())
+
+    def unresolved_class_setup(node):
+        return (any(not known_class_decorator(decorator) for decorator in node.decorator_list)
+                or any(not known_class_keyword(keyword) for keyword in node.keywords))
+
+    def unittest_bindings(body):
+        pending = list(body)
+        while pending:
+            item = pending.pop()
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                name = item.name
+            elif isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store):
+                name = item.id
+            elif isinstance(item, ast.alias):
+                name = item.asname or item.name
+            else:
+                if isinstance(item, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                    targets = item.targets if isinstance(item, ast.Assign) else [item.target]
+                    if all(isinstance(target, ast.Name) for target in targets):
+                        value = item.value
+                        if isinstance(value, ast.UnaryOp):
+                            if isinstance(value.op, ast.Not):
+                                pending.append(value.operand)
+                                continue
+                            if isinstance(value.op, (ast.UAdd, ast.USub)):
+                                value = value.operand
+                        if value is None or isinstance(value, (ast.Constant, ast.List, ast.Tuple, ast.Dict, ast.Set,
+                                                               ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                            continue
+                if not isinstance(item, (ast.Import, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                    pending.extend(ast.iter_child_nodes(item))
+                continue
+            if name.startswith("test") or name == "__init_subclass__":
+                yield name
+
+    suites = {}
+    for name in classes:
+        bases = lineage(name, {name})
+        if not any(base.endswith("TestCase") for base in bases):
+            continue
+        ancestors = [classes[base] for base in bases & classes.keys()]
+        bindings = {ancestor.name: set(unittest_bindings(ancestor.body)) for ancestor in ancestors}
+        if any(unresolved_class_setup(ancestor)
+               or (ancestor.name != name and "__init_subclass__" in bindings[ancestor.name])
+               for ancestor in ancestors):
+            suites[name] = None
+            continue
+        methods = {method for names in bindings.values() for method in names if method != "__init_subclass__"}
+        if methods:
+            unresolved = any(not known_base(parent) for ancestor in ancestors for parent in ancestor.bases)
+            suites[name] = None if unresolved else methods
+    return suites
 
 
 def _unselected_classes_from(root, files, invocations):
@@ -642,13 +780,14 @@ def _unselected_classes_from(root, files, invocations):
             continue
         if any(not any(argument.partition(".")[0].isidentifier() for argument in names) for names in runs):
             continue
-        classes = unittest_classes(root_path / name)
+        classes = unittest_classes(source_path(root_path, name))
         selected = set()
         for names in runs:
             if not any(argument.partition(".")[0] in classes for argument in names):
                 selected.update(classes)
             selected.update(names)
-        if missing := [cls for cls in classes if cls not in selected]:
+        if missing := [cls for cls, methods in classes.items() if cls not in selected
+                       and not (methods and all(f"{cls}.{method}" in selected for method in methods))]:
             unselected[name] = missing
     return unselected
 
@@ -683,6 +822,36 @@ _DEFAULT_UNRUN_SCRIPTS = unrun_scripts
 _DEFAULT_UNSELECTED_CLASSES = unselected_classes
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
+def emit_stdout(*values, sep=" ", end="\n"):
+    write_stdout(sep.join(str(value) for value in values) + end)
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -710,20 +879,20 @@ def main(argv=None):
         except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
             parser.error(f"--scripts reads the source tree from git, so run it in a git checkout: {error}")
         if args.json:
-            print(json.dumps({"mode": "scripts", "tests": scripts, "unregistered": unrun, "unselected": unselected,
+            emit_stdout(json.dumps({"mode": "scripts", "tests": scripts, "unregistered": unrun, "unselected": unselected,
                               "registered": sorted(set(scripts) - set(unrun))}, sort_keys=True))
             return int(bool(unrun or unselected))
         for name in unrun:
-            print(f"error: {name} is a test script that no add_test or workflow runs")
+            emit_stdout(f"error: {name} is a test script that no add_test or workflow runs")
         for name, classes in unselected.items():
-            print(f"error: {name} runs only some of its test classes; never run: {', '.join(classes)}")
+            emit_stdout(f"error: {name} runs only some of its test classes; never run: {', '.join(classes)}")
         if unrun:
-            print(f"{len(unrun)} test script(s) would never run: register each with add_test, or run it from a workflow")
+            emit_stdout(f"{len(unrun)} test script(s) would never run: register each with add_test, or run it from a workflow")
         if unselected:
-            print(f"{len(unselected)} test script(s) leave test classes unrun: name each class in an add_test, or run the whole script")
+            emit_stdout(f"{len(unselected)} test script(s) leave test classes unrun: name each class in an add_test, or run the whole script")
         if unrun or unselected:
             return 1
-        print(f"{len(scripts)} test script(s), each run by an add_test or a workflow")
+        emit_stdout(f"{len(scripts)} test script(s), each run by an add_test or a workflow")
         return 0
     try:
         every = sorted(built(args.build))
@@ -734,41 +903,41 @@ def main(argv=None):
         parser.error(str(error))
     if args.list:
         for name in every:
-            print(f"{'run' if name in run else 'NOT RUN'}  {name}")
+            emit_stdout(f"{'run' if name in run else 'NOT RUN'}  {name}")
         return 0
     unrun = sorted(set(every) - run)
     stale = sorted(KNOWN_UNRUN & run)
     fresh = sorted(set(unrun) - KNOWN_UNRUN)
     if args.json:
-        print(json.dumps({"mode": "executables", "tests": every, "registered": sorted(set(every) & run),
+        emit_stdout(json.dumps({"mode": "executables", "tests": every, "registered": sorted(set(every) & run),
                           "unregistered": unrun, "known_unrun": sorted(set(unrun) & KNOWN_UNRUN),
                           "stale_exceptions": stale, "new_unregistered": fresh,
                           "unbuilt_exports": None if unbuilt is None else [path.as_posix() for path in unbuilt]}, sort_keys=True))
         return int(not every or bool(stale or fresh or unbuilt))
     if not every:
-        print(f"no test executables found under {args.build}; is it configured with -DBUILD_TESTING=ON?")
+        emit_stdout(f"no test executables found under {args.build}; is it configured with -DBUILD_TESTING=ON?")
         return 1
     for name in sorted(set(unrun) & KNOWN_UNRUN):
-        print(f"note: {name} is built and not run, as recorded")
+        emit_stdout(f"note: {name} is built and not run, as recorded")
     for name in sorted(skipped or ()):
-        print(f"note: {name} is not built in this ASan/TSan configuration")
+        emit_stdout(f"note: {name} is not built in this ASan/TSan configuration")
     for name in stale:
-        print(f"error: {name} is run by ctest now; remove it from KNOWN_UNRUN")
+        emit_stdout(f"error: {name} is run by ctest now; remove it from KNOWN_UNRUN")
     for name in fresh:
-        print(f"error: {name} is built but no ctest test runs it")
+        emit_stdout(f"error: {name} is built but no ctest test runs it")
     if fresh:
-        print(f"{len(fresh)} test executable(s) would never run: ctest reports a full pass over what it knows, so a test nobody registered is invisible in CI")
+        emit_stdout(f"{len(fresh)} test executable(s) would never run: ctest reports a full pass over what it knows, so a test nobody registered is invisible in CI")
     for path in unbuilt or []:
-        print(f"error: {path.as_posix()} defines APS5_VABI functions but no target compiles it")
+        emit_stdout(f"error: {path.as_posix()} defines APS5_VABI functions but no target compiles it")
     if unbuilt:
-        print(f"{len(unbuilt)} library source(s) are never built: their exports are counted but never exported; list each in its library's add_library or target_sources")
+        emit_stdout(f"{len(unbuilt)} library source(s) are never built: their exports are counted but never exported; list each in its library's add_library or target_sources")
     if stale or fresh or unbuilt:
         return 1
-    print(f"{len(every)} test executable(s), {len(unrun)} built and not run as recorded, none new")
+    emit_stdout(f"{len(every)} test executable(s), {len(unrun)} built and not run as recorded, none new")
     if unbuilt is None:
-        print("the core/libs/prx libraries are not part of this build; library sources were not checked")
+        emit_stdout("the core/libs/prx libraries are not part of this build; library sources were not checked")
     else:
-        print("every core/libs/prx source that defines an APS5_VABI function is compiled")
+        emit_stdout("every core/libs/prx source that defines an APS5_VABI function is compiled")
     return 0
 
 

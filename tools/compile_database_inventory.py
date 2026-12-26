@@ -1,6 +1,9 @@
 import argparse
+import functools
+import errno
 import json
 import ntpath
+import os
 import posixpath
 import stat
 import sys
@@ -17,23 +20,27 @@ def output_key(paths, directory, output):
 
 
 def latest_ninja_outputs(log, paths, build_directory):
+    key = functools.lru_cache(maxsize=16384)(lambda output: output_key(paths, build_directory, output))
     if not stat.S_ISREG(log.stat().st_mode):
         raise ValueError(f"{log}: Ninja log must be a regular file")
-    with log.open(encoding="utf-8-sig") as source:
-        if source.readline().rstrip("\n") not in NINJA_LOG_HEADERS:
-            raise ValueError(f"{log}: unsupported Ninja build log header")
-        outputs = {}
-        for line_number, line in enumerate(source, 2):
-            try:
-                start, end, _, output, _ = line.rstrip("\n").split("\t")
-                start, end = int(start), int(end)
-                if not output or not 0 <= start <= end:
-                    raise ValueError
-            except ValueError:
-                raise ValueError(f"{log}:{line_number}: invalid Ninja build log record") from None
-            outputs[output_key(paths, build_directory, output)] = {
-                "output": output, "duration_ms": end - start,
-            }
+    try:
+        with log.open(encoding="utf-8-sig") as source:
+            if source.readline().rstrip("\n") not in NINJA_LOG_HEADERS:
+                raise ValueError(f"{log}: unsupported Ninja build log header")
+            outputs = {}
+            for line_number, line in enumerate(source, 2):
+                try:
+                    start, end, _, output, _ = line.rstrip("\n").split("\t")
+                    start, end = int(start), int(end)
+                    if not output or not 0 <= start <= end:
+                        raise ValueError
+                except ValueError:
+                    raise ValueError(f"{log}:{line_number}: invalid Ninja build log record") from None
+                outputs[key(output)] = {
+                    "output": output, "duration_ms": end - start,
+                }
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{log}: {error}") from error
     return outputs
 
 
@@ -69,6 +76,22 @@ def add_ninja_timings(units, log, build_directory):
     }
 
 
+def write_output(text):
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -83,7 +106,16 @@ def main(argv=None):
     try:
         if not stat.S_ISREG(args.database.stat().st_mode):
             raise ValueError(f"{args.database}: compilation database must be a regular file")
-        entries = compilation_database(args.database.read_text(encoding="utf-8-sig"), args.database)
+        try:
+            text = args.database.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError as error:
+            raise ValueError(f"{args.database}: {error}") from error
+        try:
+            entries = compilation_database(text, args.database)
+        except ValueError as error:
+            if str(error).startswith(f"{args.database}: "):
+                raise
+            raise ValueError(f"{args.database}: {error}") from error
         units = {}
         for index, item in enumerate(entries):
             record = {"arguments": item["arguments"]} if "arguments" in item else {"command": item["command"]}
@@ -102,7 +134,7 @@ def main(argv=None):
         for (directory, file), records in sorted(units.items())]}
     if timing is not None:
         report["ninja_timings"] = timing
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    write_output(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     return 0
 
 

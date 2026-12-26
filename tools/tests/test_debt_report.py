@@ -54,6 +54,10 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(debt_report.entry_names(text), ["sceA", "sceB", "sceC", "fchmodat"])
         self.assertEqual(debt_report.entry_names(f"- [Nine unnamed exports]({LINK}) - return 0"), [])
 
+    def test_subjects_without_a_link_are_empty(self):
+        self.assertEqual(debt_report.subjects("sceA has no link"), [])
+        self.assertEqual(debt_report.entry_names("sceA has no link"), [])
+
     def test_generic_words_are_not_names(self):
         text = f"- [libSceExample]({LINK}) - parameterless `int` declarations through `_nid_postfix`, see `sceD`"
         self.assertEqual(debt_report.entry_names(text), ["sceD"])
@@ -157,6 +161,33 @@ class LabelTests(unittest.TestCase):
             write(root, {"core/libs/prx/libSceExample/Export.cpp": "int APS5_VABI sceA() { return 0; }\n"})
             self.assertEqual(debt_report.stale(f"- [sceA]({GONE}) - throws", root), "missing link core/libs/prx/libSceExample/Gone.cpp")
             self.assertIsNone(debt_report.stale(f"- [sceA]({LINK}) - throws", root))
+
+    def test_stale_without_a_link_is_none(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertIsNone(debt_report.stale("sceA has no link", Path(directory)))
+
+    def test_test_words_reads_a_non_ascii_test_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write(root, {"core/libs/tests/GuestUnicode.cpp": "// \u00e9t\u00e9\nint main() { return testMarker(); }\n"})
+            self.assertIn("testMarker", debt_report.test_words(root))
+
+    def test_test_words_keep_a_name_with_an_unknown_nid_suffix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write(root, {"core/libs/tests/GuestSched.cpp": "int main() { return sceFoo_nid_other(); }\n"})
+            words = debt_report.test_words(root)
+        self.assertIn("sceFoo_nid_other", words)
+
+    def test_exported_names_reads_a_non_ascii_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write(root, {"core/libs/prx/libSceExample/Export.cpp": (
+                "// \u00e9\n"
+                "int APS5_VABI sceUnicode() { return 0; }\n"
+                "int fchownat_nid_postfix() { return 0; }\n"
+            )})
+            self.assertEqual(debt_report.exported_names(root), {"sceUnicode", "fchownat"})
 
 
 class ReportTests(unittest.TestCase):
@@ -320,6 +351,10 @@ class ReportTests(unittest.TestCase):
         stderr = stderr_bytes.decode("utf-8", errors="replace")
         self.assertEqual(process.returncode, 0)
         self.assertEqual(stderr, "")
+
+    def test_report_without_entries_is_empty(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(debt_report.report(Path(directory)), [])
 
 
 class DebtFilesTests(unittest.TestCase):
