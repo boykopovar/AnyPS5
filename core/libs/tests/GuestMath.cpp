@@ -5565,6 +5565,44 @@ static void CheckExpm1OverflowEnvironment() {
     _mm_setcsr(savedCsr);
 }
 
+static void CheckLogarithmStatus() {
+    const RestoreFloatingPointState saved;
+    const unsigned savedCsr = _mm_getcsr();
+    const int rounding[] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+    for (unsigned mode = 0; mode != 4; ++mode) {
+        Require(std::fesetenv(FE_DFL_ENV) == 0 && std::fesetround(rounding[mode]) == 0);
+        for (unsigned denorm : {0u, 0x40u, 0x8000u, 0x8040u}) {
+            for (unsigned sticky : {0u, 1u, 4u, 32u}) {
+                const unsigned control = 0x1f80u | (mode << 13) | denorm | sticky;
+                const auto check = [&](auto call, auto x, auto expected, unsigned sse, unsigned x87, int error) {
+                    GuestCpu::SetX87Status(static_cast<std::uint16_t>((GuestCpu::X87Status() & ~0x3fu) | sticky));
+                    _mm_setcsr(control);
+                    errno = 37;
+                    const auto bits = std::bit_cast<decltype(expected)>(call(x));
+                    const int observed = errno;
+                    Require(bits == expected && observed == error);
+                    Require(_mm_getcsr() == (control | sse));
+                    Require((GuestCpu::X87Status() & 0x3fu) == (sticky | x87));
+                };
+                for (const float zero : {0.0f, -0.0f}) {
+                    check(log_nid_postfix, static_cast<double>(zero), 0xfff0000000000000ull, 4, 4, ERANGE);
+                    check(logf_nid_postfix, zero, 0xff800000u, 4, 4, ERANGE);
+                }
+                check(log1pf_nid_postfix, -1.0f, 0xff800000u, 0, 0, 37);
+                for (const float x : {-0x1.000002p0f, -2.0f, -std::numeric_limits<float>::max(), -std::numeric_limits<float>::infinity()}) {
+                    check(log1pf_nid_postfix, x, 0xffc00000u, 1, 1, EDOM);
+                }
+                check(log1pf_nid_postfix, std::numeric_limits<float>::infinity(), 0x7f800000u, 0, 0, 37);
+                check(log1pf_nid_postfix, std::bit_cast<float>(0xffc12345u), 0xffc12345u, 1, 1, EDOM);
+                check(log1pf_nid_postfix, std::bit_cast<float>(0xff812345u), 0xffc12345u, 1, 1, EDOM);
+                check(log1pf_nid_postfix, std::bit_cast<float>(0x7fc12345u), 0x7fc12345u, 0, 0, 37);
+                check(log1pf_nid_postfix, std::bit_cast<float>(0x7f812345u), 0x7fc12345u, 1, 0, 37);
+            }
+        }
+    }
+    _mm_setcsr(savedCsr);
+}
+
 static void CheckLog1pDomainEnvironment() {
     const RestoreFloatingPointState saved;
     const unsigned savedCsr = _mm_getcsr();
@@ -6062,6 +6100,7 @@ int main() {
     CheckAtanhEdgeFlags();
     CheckExpm1OverflowEnvironment();
     CheckLog1pDomainEnvironment();
+    CheckLogarithmStatus();
     CheckHypotConsoleBits();
     CheckPowConsoleBits();
     CheckExpConsoleBits();
