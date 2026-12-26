@@ -906,7 +906,7 @@ bool RunRewatchedTable(AgcDriver::VulkanDevice& device, const GuestBlock& block)
     if (!AgcDriver::GuestMemory::WriteWatched() || AgcDriver::Graphics::HostImportCovers(device.graphicsContext(), AddressOf(block.Texels(0)), TextureBytes)) return false;
     const auto result = CompileTable(device, block);
     const auto address = AddressOf(block.Texels(0));
-    AgcDriver::GuestMemory::Unwatch(address, 4096);
+    AgcDriver::GuestMemory::UnwatchImportBookkeeping(address, 4096);
     Require(!AgcDriver::GuestMemory::Watched(address, TextureBytes), "image table reuse: the texture never left the write watch");
     AgcDriver::GuestMemory::BumpCollectEpoch();
     {
