@@ -393,6 +393,20 @@ class HelperTests(unittest.TestCase):
                   "int APS5_VABI sceExampleOne(int* p) { return Load(p); }\nint APS5_VABI sceExampleTwo(int* p) { return Load(p, 1); }\n")
         self.assertEqual(self.helper_findings(source), [("sceExampleTwo", "p", ["helper call"], ["Load"])])
 
+    def test_comparisons_do_not_hide_a_helper_or_a_call(self):
+        source = ("inline bool InRange(int base) { return base < 2 || base == 9; }\n"
+                  "inline int Load(int* p) { return *p > (3 >> 1) ? 1 : 0; }\n"
+                  "int APS5_VABI sceExampleLoad(int* p) { return Load(p); }\n"
+                  "int APS5_VABI sceExampleCompare(int* p, int limit) { return limit < Load(p) && limit > (3); }\n")
+        self.assertEqual(self.helper_findings(source), [("sceExampleLoad", "p", ["helper call"], ["Load"]),
+                                                        ("sceExampleCompare", "p", ["helper call"], ["Load"])])
+
+    def test_a_qualified_call_of_the_same_name_leaves_the_file(self):
+        source = ("namespace {\nint Load(int& total, int* p) { return Example::Load(total, p); }\n}\n"
+                  "int APS5_VABI sceExampleLoad(int* p) { int total = 0; return Load(total, p); }\n")
+        self.assertEqual(self.helper_findings(source, "namespace Example {\nint Load(int& total, int* p) { return total + *p; }\n}\n"),
+                         [("sceExampleLoad", "p", ["helper call"], ["Load > Load"])])
+
     def test_helpers_of_other_files_need_external_linkage(self):
         source = "int APS5_VABI sceExampleOther(int* p) { return Example::Load(p); }\n"
         self.assertEqual(self.helper_findings(source, "namespace Example {\nint Load(int* p) { return *p; }\n}\n"),

@@ -60,7 +60,7 @@ _CODE_TOKEN = re.compile(r"(?:[0-9]|\.[0-9])[A-Za-z0-9_.']*|[A-Za-z_][A-Za-z0-9_
 _PRE_TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.'")
 _STRING_PREFIXES = frozenset(("u8", "u", "U", "L"))
 _RAW_PREFIXES = frozenset(("R", "u8R", "uR", "UR", "LR"))
-_HELPER_NAME = re.compile(rf"\b(\w+)\s*(?:{CAST_TYPE}\s*)?\(")
+_HELPER_NAME = re.compile(rf"\b(\w+)(?=(\s*(?:{CAST_TYPE.replace('[^<>]', '[^<>;{}]')}\s*)?)\()")
 _HELPER_BODY = re.compile(r"\s*(?:const\s*)?(?:noexcept\s*)?(?:->\s*[\w:<>*&\s]+?)?\{")
 _NOT_HELPERS = frozenset(("if", "for", "while", "switch", "catch", "return", "constexpr", "requires", *SAFE, *UNEVALUATED, *RAW_CALLS))
 HELPER_KIND = "helper call"
@@ -538,7 +538,7 @@ def helper_definitions(text, source=None, header=False):
         before = text[:match.start()][-256:].rstrip()
         if not before or not (before[-1].isalnum() or before[-1] in "_*&>:"):
             continue
-        open_paren = match.end() - 1
+        open_paren = match.end(2)
         close_paren = closing(text, open_paren)
         body = _HELPER_BODY.match(text, close_paren + 1)
         if body is None:
@@ -560,23 +560,24 @@ class Helpers:
         for definition in definitions:
             self.by_name.setdefault(definition.name, []).append(definition)
 
-    def candidates(self, name, count, source):
+    def candidates(self, name, count, source, caller=None):
         found = [helper for helper in self.by_name.get(name, ())
-                 if helper.required <= count <= len(helper.pointers) and (not helper.internal or helper.source == source)]
+                 if helper is not caller and helper.required <= count <= len(helper.pointers) and (not helper.internal or helper.source == source)]
         found = [helper for helper in found if helper.source == source] or found
         return [] if any(helper.exported for helper in found) else found
 
-    def passed(self, body, names, source):
+    def passed(self, body, names, source, caller=None):
         for match in _HELPER_NAME.finditer(body):
             called = match.group(1)
             if called in _NOT_HELPERS or called not in self.by_name:
                 continue
             if body[:match.start()][-8:].rstrip().endswith((".", "->", "std::")):
                 continue
-            open_paren = match.end() - 1
+            open_paren = match.end(2)
             inside = body[open_paren + 1:closing(body, open_paren)]
             arguments = split_top_level(inside, angles=False) if inside.strip() else []
-            for helper in self.candidates(called, len(arguments), source):
+            qualified = body[:match.start()].rstrip().endswith("::")
+            for helper in self.candidates(called, len(arguments), source, caller if qualified else None):
                 for position, (offset, argument) in enumerate(arguments):
                     if helper.pointers[position] is not None:
                         for name in names:
@@ -596,7 +597,7 @@ class Helpers:
             name = helper.pointers[position]
             body = quiet(helper.body)
             direct = _all_accesses(body, {name})[name] or _all_checked_argument_accesses(quiet(helper.body, safe=False), {name})[name]
-            onward = [] if direct else [(target, place) for _, _, target, place in self.passed(body, {name}, helper.source)]
+            onward = [] if direct else [(target, place) for _, _, target, place in self.passed(body, {name}, helper.source, helper)]
             self.steps[key] = bool(direct), onward
         return self.steps[key]
 
