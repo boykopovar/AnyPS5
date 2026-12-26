@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
+#include <limits>
 #include <span>
 #include <string>
 #include <utility>
@@ -33,6 +34,15 @@ constexpr std::uint32_t Format8888UNorm = 56;
 constexpr std::uint32_t Format8UNorm = 1;
 constexpr std::uint32_t Format88UNorm = 14;
 constexpr std::uint32_t IdentitySwizzle = 0xfacu;
+constexpr std::uint32_t ClampBorder = 6u;
+constexpr std::uint32_t MirrorOnceBorder = 7u;
+
+struct Clamps {
+    std::uint32_t x = 2u;
+    std::uint32_t y = 2u;
+    std::uint32_t z = 2u;
+    std::uint32_t border = 0u;
+};
 
 struct Shape {
     const char* name;
@@ -70,8 +80,8 @@ std::array<std::uint32_t, 8> TextureDescriptor(const Shape& shape, std::uint32_t
     };
 }
 
-std::array<std::uint32_t, 4> SamplerDescriptor() {
-    return {(2u << 3u) | (2u << 6u), 0u, 0u, 0u};
+std::array<std::uint32_t, 4> SamplerDescriptor(const Clamps& clamps) {
+    return {clamps.x | (clamps.y << 3u) | (clamps.z << 6u), 0u, 0u, clamps.border << 30u};
 }
 
 std::uint8_t TexelByte(std::uint32_t x, std::uint32_t y, std::uint32_t layer, std::uint32_t c) {
@@ -119,24 +129,69 @@ void FillInput(const Shape& shape) {
     }
 }
 
-std::uint32_t Slice(const Shape& shape, float z) {
-    const auto last = static_cast<std::int32_t>(shape.layers) - 1;
-    if (shape.type == 10u) return static_cast<std::uint32_t>(std::clamp(static_cast<std::int32_t>(std::floor(z * static_cast<float>(shape.layers))), 0, last));
-    if (shape.layers == 1u) return 0u;
-    const auto base = static_cast<std::int32_t>(shape.baseArray);
-    return static_cast<std::uint32_t>(std::clamp(base + static_cast<std::int32_t>(std::nearbyint(z)), base, last));
+void FillBoundaryInput(const Shape& shape) {
+    constexpr float Infinity = std::numeric_limits<float>::infinity();
+    constexpr float NaN = std::numeric_limits<float>::quiet_NaN();
+    constexpr std::array<float, 16> steps{0.0f, 1.0f, 2.0f, 0.5f, -1.0f, 3.0f, -0.5f, 1.5f, -2.0f, 4.0f, -4.0f, 6.0f, 65.0f, -65.0f, Infinity, -Infinity};
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        const auto coordinate = [&](std::uint32_t step, float extent, float centre) {
+            if (step == 32u) return NaN;
+            const float base = steps[step % steps.size()];
+            if (step < steps.size()) return (base + centre) / extent;
+            return (base + centre) / extent - (0.4f / 256.0f) / extent;
+        };
+        const float depth = shape.type == 10u ? static_cast<float>(shape.layers) : 1.0f;
+        Input[tid * 4u + 0u] = std::bit_cast<std::uint32_t>(coordinate(tid + 1u, static_cast<float>(Width), 0.5f));
+        Input[tid * 4u + 1u] = std::bit_cast<std::uint32_t>(coordinate((tid * 5u + 3u) % 33u, static_cast<float>(Height), 0.0f));
+        Input[tid * 4u + 2u] = std::bit_cast<std::uint32_t>(shape.dim == Shape2D.dim ? 0.0f : coordinate((tid * 7u + 1u) % 33u, depth, 0.0f));
+        Input[tid * 4u + 3u] = 0u;
+    }
 }
 
-std::array<std::uint32_t, 4> Expected(const Shape& shape, std::uint32_t tid, std::uint32_t dmask, std::uint32_t bytes) {
+std::int64_t Texel(float coordinate, std::uint32_t extent, double centre) {
+    if (std::isnan(coordinate)) coordinate = 0.0f;
+    const double bounded = std::clamp(static_cast<double>(coordinate), -4096.0, 4096.0);
+    return static_cast<std::int64_t>(std::floor(std::nearbyint(bounded * extent * 256.0) / 256.0 - centre));
+}
+
+std::int64_t VolumeSlice(float z, std::uint32_t depth, std::uint32_t mode, bool& border) {
+    const auto extent = static_cast<std::int64_t>(depth);
+    const auto last = extent - 1;
+    if (mode < 2u && std::isinf(z)) z = 0.0f;
+    auto slice = Texel(z, depth, 0.0);
+    if (mode == 0u) return (slice % extent + extent) % extent;
+    if (mode == 1u) {
+        const auto phase = (slice % (2 * extent) + 2 * extent) % (2 * extent);
+        return phase < extent ? phase : 2 * extent - 1 - phase;
+    }
+    if ((mode & 1u) != 0u && slice < 0) slice = -1 - slice;
+    border = border || (mode >= ClampBorder && (slice < 0 || slice > last));
+    return std::clamp<std::int64_t>(slice, 0, last);
+}
+
+std::uint32_t Slice(const Shape& shape, float z, const Clamps& clamps, bool& border) {
+    const auto last = static_cast<std::int32_t>(shape.layers) - 1;
+    if (shape.type == 10u) return static_cast<std::uint32_t>(VolumeSlice(z, shape.layers, clamps.z, border));
+    if (shape.layers == 1u) return 0u;
+    const auto base = static_cast<std::int32_t>(shape.baseArray);
+    const float layer = std::isnan(z) ? 0.0f : std::clamp(std::nearbyint(z), 0.0f, 100.0f);
+    return static_cast<std::uint32_t>(std::clamp(base + static_cast<std::int32_t>(layer), base, last));
+}
+
+std::array<std::uint32_t, 4> Expected(const Shape& shape, std::uint32_t tid, std::uint32_t dmask, std::uint32_t bytes, const Clamps& clamps) {
     const float u = std::bit_cast<float>(Input[tid * 4u + 0u]);
     const float v = std::bit_cast<float>(Input[tid * 4u + 1u]);
     const float z = std::bit_cast<float>(Input[tid * 4u + 2u]);
-    const auto anchor = static_cast<std::int32_t>(std::floor(u * static_cast<float>(Width) - 0.5f));
-    const auto row = static_cast<std::uint32_t>(std::clamp(static_cast<std::int32_t>(std::floor(v * static_cast<float>(Height))), 0, static_cast<int>(Height) - 1));
-    const auto slice = Slice(shape, z);
+    const auto anchor = Texel(u, Width, 0.5);
+    const auto unclampedRow = Texel(v, Height, 0.0);
+    const auto row = static_cast<std::uint32_t>(std::clamp<std::int64_t>(unclampedRow, 0, Height - 1u));
+    bool border = clamps.y == ClampBorder && unclampedRow != row;
+    const auto slice = Slice(shape, z, clamps, border);
     std::uint32_t stream[4] = {};
     for (std::uint32_t element = 0; element < 4u; ++element) {
-        const auto column = static_cast<std::uint32_t>(std::clamp(anchor + static_cast<std::int32_t>(element) - 1, 0, static_cast<int>(Width) - 1));
+        const auto unclampedColumn = anchor + static_cast<std::int64_t>(element) - 1;
+        const auto column = static_cast<std::uint32_t>(std::clamp<std::int64_t>(unclampedColumn, 0, Width - 1u));
+        if (border || (clamps.x == ClampBorder && unclampedColumn != column)) continue;
         for (std::uint32_t c = 0; c < bytes; ++c) {
             const auto bit = (element * bytes + c) * 8u;
             stream[bit / 32u] |= static_cast<std::uint32_t>(TexelByte(column, row, slice, c)) << (bit % 32u);
@@ -150,12 +205,12 @@ std::array<std::uint32_t, 4> Expected(const Shape& shape, std::uint32_t tid, std
     return selected;
 }
 
-ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const Shape& shape, std::span<const std::uint32_t> program, std::uint32_t format = Format8888UNorm) {
+ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const Shape& shape, std::span<const std::uint32_t> program, std::uint32_t format = Format8888UNorm, const Clamps& clamps = {}) {
     std::vector<std::uint32_t> userData(20, 0u);
     const auto input = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(sizeof(Input)));
     const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
     const auto texture = TextureDescriptor(shape, format);
-    const auto sampler = SamplerDescriptor();
+    const auto sampler = SamplerDescriptor(clamps);
     std::copy(input.begin(), input.end(), userData.begin());
     std::copy(output.begin(), output.end(), userData.begin() + 4);
     std::copy(texture.begin(), texture.end(), userData.begin() + 8);
@@ -172,19 +227,36 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const
     return ShaderRecompiler::Recompile(request);
 }
 
-void RunGather4h(AgcDriver::VulkanDevice& device, const Shape& shape, std::uint32_t dmask, std::uint32_t format, std::uint32_t bytes) {
+void RunGather4h(AgcDriver::VulkanDevice& device, const Shape& shape, std::uint32_t dmask, std::uint32_t format, std::uint32_t bytes, const Clamps& clamps = {}) {
     PckGather4h[4] = 0xf1880000u | (dmask << 8u) | (shape.dim << 3u);
     Output.fill(0xdeadbeefu);
-    const auto result = Compile(device, shape, PckGather4h, format);
+    const auto result = Compile(device, shape, PckGather4h, format, clamps);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(PckGather4h.data()));
     device.WaitIdle();
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
-        const auto expected = Expected(shape, tid, dmask, bytes);
+        const auto expected = Expected(shape, tid, dmask, bytes, clamps);
         for (std::uint32_t component = 0; component < static_cast<std::uint32_t>(std::popcount(dmask)); ++component) {
             const std::uint32_t actual = Output[tid * 4u + component];
-            Require(actual == expected[component], std::string("packed horizontal gather: ") + shape.name + " format " + std::to_string(format) + " dmask " + std::to_string(dmask) + " thread " + std::to_string(tid) + " register " + std::to_string(component) + " is " + Hex(actual) + ", expected " + Hex(expected[component]));
+            Require(actual == expected[component], std::string("packed horizontal gather: ") + shape.name + " format " + std::to_string(format) + " dmask " + std::to_string(dmask) + " clamps " + std::to_string(clamps.x) + "/" + std::to_string(clamps.y) + "/" + std::to_string(clamps.z) + " border " + std::to_string(clamps.border) + " thread " + std::to_string(tid) + " register " + std::to_string(component) + " is " + Hex(actual) + ", expected " + Hex(expected[component]));
         }
     }
+}
+
+void RunClamps(AgcDriver::VulkanDevice& device, const Shape& shape) {
+    std::vector<Clamps> modes{{ClampBorder, ClampBorder, ClampBorder, 1u}, {ClampBorder, ClampBorder, MirrorOnceBorder, 2u}};
+    for (std::uint32_t mode = 0; mode < 8u; ++mode) {
+        modes.push_back({mode, 2u, 2u, 0u});
+        modes.push_back({2u, mode, 2u, 0u});
+        if (shape.dim != Shape2D.dim) modes.push_back({2u, 2u, mode, 0u});
+    }
+    for (const auto& clamps : modes) {
+        FillInput(shape);
+        RunGather4h(device, shape, 0xfu, Format8888UNorm, 4u, clamps);
+        FillBoundaryInput(shape);
+        RunGather4h(device, shape, 0xfu, Format8888UNorm, 4u, clamps);
+    }
+    FillTexels(shape, Format8UNorm, 1u);
+    RunGather4h(device, shape, 0x1u, Format8UNorm, 1u, {ClampBorder, ClampBorder, ClampBorder, 0u});
 }
 
 void RunGather8h(AgcDriver::VulkanDevice& device, std::uint32_t dmask) {
@@ -222,6 +294,7 @@ int main() {
                 FillTexels(shape, format, bytes);
                 for (const std::uint32_t dmask : {0xfu, 0x1u, 0x5u, 0xau, 0x8u, 0x3u, 0x2u}) RunGather4h(*device, shape, dmask, format, bytes);
             }
+            RunClamps(*device, shape);
         }
         FillTexels(Shape2D, Format8888UNorm, 4u);
         FillInput(Shape2D);

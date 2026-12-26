@@ -173,6 +173,7 @@ enum SamplerUse : std::uint16_t {
     SamplerUseAdjust = 1u << 7u,
     SamplerUseNonZeroLod = 1u << 8u,
     SamplerUseGatherLod = 1u << 9u,
+    SamplerUsePackedGather = 1u << 10u,
 };
 
 inline bool ImageSampleExplicitLod(std::uint32_t flags, IrShaderStage stage) {
