@@ -834,9 +834,10 @@ static void remove_abandoned_working_copies() try {
     std::filesystem::directory_iterator entry(TRANSACTION_DIR, error);
     for (; !error && entry != std::filesystem::directory_iterator{}; entry.increment(error)) {
         const auto name = entry->path().filename().native();
+        if (!std::ranges::all_of(name, [](auto digit) { return digit >= '0' && digit <= '9'; })) continue;
         const auto status = entry->symlink_status(error);
         if (error) return;
-        if (!std::ranges::all_of(name, [](auto digit) { return digit >= '0' && digit <= '9'; }) || is_link(entry->path(), status) || !std::filesystem::is_directory(status)) continue;
+        if (is_link(entry->path(), status) || !std::filesystem::is_directory(status)) continue;
         std::error_code ignored;
         RemoveTree(entry->path(), ignored);
     }
