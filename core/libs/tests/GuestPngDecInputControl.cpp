@@ -514,6 +514,27 @@ void CheckStreamHeaderValidation(const std::vector<std::uint8_t>& rgbPng, const 
     Require(parseWith(2, hugePalette, 7, info, source) == invalidData);
     Require(source.offset <= 128);
 
+    struct InvalidPalette {
+        std::uint8_t colorType;
+        std::uint8_t length;
+    };
+    constexpr InvalidPalette invalidPalettes[] = {{0, 3}, {2, 4}, {3, 0}, {4, 3}, {6, 4}};
+    for (const auto [colorType, length] : invalidPalettes) {
+        std::vector<std::uint8_t> header(rgbPng.begin(), rgbPng.begin() + 8);
+        std::vector<std::uint8_t> fields(rgbPng.begin() + 16, rgbPng.begin() + 29);
+        fields[9] = colorType;
+        AppendTestChunk(header, "IHDR", fields);
+        header.insert(header.end(), {0, 0, 0, length, 'P', 'L', 'T', 'E'});
+        TestDecoder decoder(IMAGE_WIDTH);
+        Source input{&header, 0, header.size(), static_cast<std::int32_t>(header.size())};
+        PngDecInputControlParam param{};
+        param.operation = 0x10;
+        param.input = &ReadChunk;
+        param.input_argument = &input;
+        Require(scePngDecDecodeWithInputControl(decoder.handle, &param, &info) == invalidData);
+        Require(input.calls == 1);
+    }
+
     std::vector<std::uint8_t> badPaletteCrc = palette;
     badPaletteCrc[56] ^= 1u;
     badPaletteCrc.insert(badPaletteCrc.end(), 4096, 0);
