@@ -416,6 +416,7 @@ struct SpirvTarget {
     bool tessellationEvaluationSubgroups = true;
     bool pixelWave32Subgroups = false;
     bool float16DenormPreserve = false;
+    bool coupledF16F64Denorms = false;
     bool spannedWaves = false;
     bool spannedAnySubgroup = false;
     bool windowSelects = false;
@@ -1091,6 +1092,7 @@ struct RecompileResult : CompiledShaderArtifact, ShaderInvocation {
     bool cacheHit = false;
     std::uint32_t workgroupMemoryDwords = 0;
     std::vector<std::uint32_t> shaderDataUserWords;
+    std::shared_ptr<const std::vector<PipelineSpecializationConstant>> preparedConstants;
     [[nodiscard]] std::uint64_t PipelineVariantId() const { return specializationId != 0 ? specializationId : variantId; }
     [[nodiscard]] PipelineIdentity Identity() const {
         const auto hash = spirv.ContentHash();
