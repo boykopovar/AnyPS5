@@ -62,6 +62,7 @@ struct State {
     SceFiosHandle lastHandle = 0;
     bool initialized = false;
     bool terminating = false;
+    const void* terminatingOwner = nullptr;
     std::uint64_t terminationGeneration = 0;
     bool terminationAbandoned = false;
     bool workerRunning = false;
@@ -822,18 +823,27 @@ bool UpdateParameters(const void* params) {
 
 namespace {
 
-void ReleaseFiosTerminatingOnThreadExit(void*) {
+struct TerminateExitContext {
+    Pthread joinedWorker = nullptr;
+    bool workerJoined = false;
+};
+
+void ReleaseFiosTerminatingOnThreadExit(void* raw) {
+    auto* context = static_cast<TerminateExitContext*>(raw);
     const std::lock_guard lock(Global().mutex);
     State& state = Global();
-    if (!state.terminating) return;
+    if (state.terminatingOwner != context) return;
     state.terminating = false;
+    state.terminatingOwner = nullptr;
     state.terminationAbandoned = true;
+    if (context->workerJoined && state.worker == context->joinedWorker) state.worker = nullptr;
     state.finished.NotifyAll();
 }
 
 }
 
 void Terminate() {
+    TerminateExitContext exitContext;
     TimedWait::ThreadExitCleanup exitCleanup;
     for (;;) {
         Pthread workerToJoin = nullptr;
@@ -852,8 +862,11 @@ void Terminate() {
                 continue;
             }
             state.terminating = true;
+            state.terminatingOwner = &exitContext;
             state.terminationAbandoned = false;
-            exitCleanup.Register(ReleaseFiosTerminatingOnThreadExit, nullptr);
+            exitContext.joinedWorker = nullptr;
+            exitContext.workerJoined = false;
+            exitCleanup.Register(ReleaseFiosTerminatingOnThreadExit, &exitContext);
 
             for (const SceFiosOp id : state.pending) {
                 if (const auto op = FindOp(state, id)) {
@@ -890,17 +903,36 @@ void Terminate() {
             if (scePthreadJoin(workerToJoin, nullptr) != 0) {
                 const std::lock_guard lock(Global().mutex);
                 State& state = Global();
-                state.terminating = false;
-                state.terminationAbandoned = true;
-                state.finished.NotifyAll();
+                if (state.terminatingOwner == &exitContext) {
+                    state.terminating = false;
+                    state.terminatingOwner = nullptr;
+                    state.terminationAbandoned = true;
+                    state.finished.NotifyAll();
+                }
+                exitCleanup.Unregister();
                 throw std::runtime_error("libSceFios2: scePthreadJoin failed");
             }
+            exitContext.workerJoined = true;
+            exitContext.joinedWorker = workerToJoin;
             const std::lock_guard lock(Global().mutex);
             if (Global().worker == workerToJoin) Global().worker = nullptr;
         }
 
-        ArchiveUnmountAll();
-        CloseAllFiles();
+        try {
+            ArchiveUnmountAll();
+            CloseAllFiles();
+        } catch (...) {
+            const std::lock_guard lock(Global().mutex);
+            State& state = Global();
+            if (state.terminatingOwner == &exitContext) {
+                state.terminating = false;
+                state.terminatingOwner = nullptr;
+                state.terminationAbandoned = true;
+                state.finished.NotifyAll();
+            }
+            exitCleanup.Unregister();
+            throw;
+        }
 
         {
             const std::lock_guard lock(Global().mutex);
@@ -914,11 +946,12 @@ void Terminate() {
             state.initialized = false;
             state.retainedException = nullptr;
             state.terminating = false;
+            state.terminatingOwner = nullptr;
             state.terminationAbandoned = false;
             ++state.terminationGeneration;
+            exitCleanup.Unregister();
             state.finished.NotifyAll();
         }
-        exitCleanup.Unregister();
 
         if (retainedException) std::rethrow_exception(retainedException);
         return;

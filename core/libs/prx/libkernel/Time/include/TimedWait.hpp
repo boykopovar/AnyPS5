@@ -229,10 +229,7 @@ public:
         DeliverDeferred();
         waitSignal(waiter);
         lock.lock();
-        {
-            DeliveryDeferral deferral;
-            retireWaiter(waiter);
-        }
+        retireWaiter(waiter);
 #endif
     }
 
@@ -261,10 +258,7 @@ public:
         DeliverDeferred();
         const bool signaled = waitSignalUntil(waiter, deadlineNanos);
         lock.lock();
-        {
-            DeliveryDeferral deferral;
-            retireWaiter(waiter);
-        }
+        retireWaiter(waiter);
         return signaled;
 #endif
     }

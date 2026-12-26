@@ -1790,10 +1790,12 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
 
 struct JoinWaitExit {
     Pthread thread;
+    std::unique_lock<std::mutex>* lock;
 };
 
 static void ReleaseJoinWaitOnThreadExit(void* raw) {
     auto* context = static_cast<JoinWaitExit*>(raw);
+    if (context->lock->owns_lock()) context->lock->unlock();
     const std::lock_guard lock(context->thread->_join_mtx);
     context->thread->_joining = false;
 }
@@ -1839,7 +1841,7 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
                 deadline = TimedWait::DeadlineNanos(static_cast<std::uint64_t>((nanos + 999) / 1000));
             }
             {
-                JoinWaitExit exitContext{thread};
+                JoinWaitExit exitContext{thread, &lock};
                 TimedWait::ThreadExitCleanup exitCleanup;
                 exitCleanup.Register(ReleaseJoinWaitOnThreadExit, &exitContext);
                 ThreadCancel::Wait(thread->_join_cv, lock, deadline);
