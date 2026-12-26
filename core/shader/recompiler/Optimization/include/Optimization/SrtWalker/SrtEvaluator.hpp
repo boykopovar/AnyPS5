@@ -249,6 +249,7 @@ private:
     std::uint32_t* _nullRoots = nullptr;
     std::uint32_t _addressDepth = 0;
     std::size_t _descriptorBytes = 0;
+    int _nested = 0;
     std::uint64_t _walk = 0;
     FailedReads _failed;
     std::vector<Failure> _failures;

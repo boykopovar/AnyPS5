@@ -100,6 +100,8 @@ bool BasicEvaluator<TNode>::EvaluateWide(TNode value, std::uint64_t& result) {
     if (_masked && IsRuntimeSelect(inst.Opcode()) && inst.ArgumentCount() == 3 && ActiveMaskImplies(_program, _activeMask, inst.Argument(0))) {
         return EvaluateWide(inst.Argument(1), result);
     }
+    const bool forwards = inst.Opcode() == IrOpcode::ReadConst || inst.Opcode() == IrOpcode::BitCastU32F32 || inst.Opcode() == IrOpcode::BitCastF32U32;
+    if (_nested > 0 && _runtime.userDataUse != nullptr && (inst.Opcode() == IrOpcode::LoadAddressU32 || inst.Opcode() == IrOpcode::ReadConstBuffer) && IsRawRead(_program, inst.Opcode(), inst.template Flags<MemoryFlags>().index)) _runtime.userDataUse->operandReads.push_back(inst.Identity());
     if (inst.Id() < _dense.Size()) {
         auto& slot = _dense.At(inst.Id());
         if (slot.stamp == _dense.Done()) {
@@ -117,7 +119,10 @@ bool BasicEvaluator<TNode>::EvaluateWide(TNode value, std::uint64_t& result) {
         const auto failedBefore = _failed;
         const auto nullRootsBefore = _nullRoots != nullptr ? *_nullRoots : 0u;
         std::uint64_t out = 0;
-        if (!EvaluateInst(inst, out)) {
+        if (!forwards) ++_nested;
+        const bool evaluated = EvaluateInst(inst, out);
+        if (!forwards) --_nested;
+        if (!evaluated) {
             const bool repeatable = _failed.cycles == failedBefore.cycles && (_nullRoots == nullptr || *_nullRoots == nullRootsBefore);
             if (repeatable) slot = {_dense.Failed(), RecordFailure(failedBefore)};
             else slot.stamp = 0;
@@ -137,7 +142,9 @@ bool BasicEvaluator<TNode>::EvaluateWide(TNode value, std::uint64_t& result) {
     }
     _visiting.push_back(inst.Identity());
     std::uint64_t out = 0;
+    if (!forwards) ++_nested;
     const bool evaluated = EvaluateInst(inst, out);
+    if (!forwards) --_nested;
     _visiting.pop_back();
     if (!evaluated) {
         static const bool debug = std::getenv("APS5_SRT_DEBUG") != nullptr;
@@ -304,7 +311,10 @@ bool BasicEvaluator<TNode>::EvaluateRawRead(const TNode& inst, std::uint64_t& re
         result = 0;
         return true;
     }
-    if (_runtime.userDataUse != nullptr) _runtime.userDataUse->reads.emplace_back(address, origin);
+    if (_runtime.userDataUse != nullptr) {
+        _runtime.userDataUse->reads.emplace_back(address, origin);
+        _runtime.userDataUse->readInstructions.push_back(inst.Identity());
+    }
     if (_inaccessible != nullptr && _runtime.accessible != nullptr && !_runtime.accessible(_runtime.userContext, address, sizeof(std::uint32_t)) && LoadedFromMemoryNode(handle)) {
         NoteInaccessible({true, inst.template Flags<MemoryFlags>().pc, address});
         return false;
@@ -658,6 +668,7 @@ bool BasicEvaluator<TNode>::EvaluateInst(const TNode& inst, std::uint64_t& resul
             active._firstLane = inst.Identity();
             active._addressDepth = _addressDepth;
             active._descriptorBytes = _descriptorBytes;
+            active._nested = _nested;
             active.ReportInaccessibleReads(_inaccessible);
             active.ReportNullRootReads(_nullRoots);
             const bool evaluated = active.EvaluateWide(inst.Argument(0), result);
@@ -686,9 +697,11 @@ bool BasicEvaluator<TNode>::EvaluateInst(const TNode& inst, std::uint64_t& resul
                 const auto savedBytes = _cleanEvaluator->_descriptorBytes;
                 _cleanEvaluator->_addressDepth = _addressDepth;
                 _cleanEvaluator->_descriptorBytes = _descriptorBytes;
+                _cleanEvaluator->_nested += _nested;
                 const auto failedBefore = _cleanEvaluator->_failed;
                 const bool ok = _cleanEvaluator->EvaluateWide(TNode::SrtRead(_program, slot), result);
                 _failed.Add(_cleanEvaluator->_failed, failedBefore);
+                _cleanEvaluator->_nested -= _nested;
                 _cleanEvaluator->_addressDepth = savedDepth;
                 _cleanEvaluator->_descriptorBytes = savedBytes;
                 return ok;

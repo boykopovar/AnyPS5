@@ -157,21 +157,12 @@ void Driver::replaceDrawEntry(std::shared_ptr<DrawEntry>& entry, std::shared_ptr
     entry = std::move(replacement);
 }
 
-void Driver::promoteDrawEntry(std::shared_ptr<DrawEntry>& entry, std::span<const std::size_t> ranks, std::span<const std::shared_ptr<DispatchVariant>> matched) {
-    auto promoted = std::make_shared<DrawEntry>();
-    promoted->decode = entry->decode;
-    promoted->stages = entry->stages;
-    promoted->shape = entry->shape;
-    promoted->recipes.store(entry->recipes.load());
+void Driver::promoteDrawEntry(std::shared_ptr<DrawEntry>& entry, std::span<const std::size_t> ranks) {
     for (std::size_t i = 0; i < ranks.size(); ++i) {
         if (ranks[i] == 0) continue;
-        auto& variants = promoted->stages[i];
-        variants.erase(variants.begin() + static_cast<std::ptrdiff_t>(ranks[i]));
-        variants.insert(variants.begin(), matched[i]);
+        auto& variants = entry->stages[i];
+        std::rotate(variants.begin(), variants.begin() + static_cast<std::ptrdiff_t>(ranks[i]), variants.begin() + static_cast<std::ptrdiff_t>(ranks[i] + 1u));
     }
-    promoted->touched = entry->touched;
-    promoted->order = entry->order;
-    replaceDrawEntry(entry, std::move(promoted));
 }
 
 void Driver::accountDrawVariant(const DispatchVariant& variant, bool added) {
@@ -269,9 +260,15 @@ bool Driver::admitDrawKey(std::uint64_t key, std::uint64_t shape) {
     const auto pendingOf = drawRelocationsPending.find(key);
     if (pendingOf != drawRelocationsPending.end() && pendingOf->second.identity != 0) {
         const auto& pending = pendingOf->second;
-        if (pending.alias != 0) {
+        if (pending.aliases.structure != 0) {
             const auto trial = drawRelocationTrials.find(pending.identity);
-            if (drawKeySightings->SeenBefore(pending.alias ^ 0x9e3779b97f4a7c15ull) && trial != drawRelocationTrials.end()) {
+            bool aliasSeen = false;
+            for (std::size_t stage = 0; stage < pending.aliases.content.size(); ++stage) {
+                if (pending.aliases.content[stage] == 0) continue;
+                const auto stageKey = (pending.aliases.structure ^ (pending.aliases.content[stage] + 0x9e3779b97f4a7c15ull + stage)) * 0x100000001b3ull;
+                if (drawKeySightings->SeenBefore(stageKey)) aliasSeen = true;
+            }
+            if (aliasSeen && trial != drawRelocationTrials.end()) {
                 auto& state = trial->second;
                 if (state.productive || state.hits != 0 || state.admissions < DrawRelocationTrial::ProbationAdmissions) {
                     if (!state.productive && state.hits == 0) ++state.admissions;

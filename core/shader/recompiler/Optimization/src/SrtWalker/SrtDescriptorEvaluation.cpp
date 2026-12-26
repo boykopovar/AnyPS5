@@ -1,5 +1,6 @@
 #include "Optimization/SrtWalker/SrtDescriptorEvaluation.hpp"
 #include "Optimization/SrtWalker/SrtEvaluator.hpp"
+#include "Optimization/SrtWalker/SrtInstructionPredicates.hpp"
 #include "Optimization/SrtWalker/SrtTape.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 
@@ -165,6 +166,17 @@ bool evaluateRuntimeSources(const IrResourcePlan& program, std::span<const std::
                     return Fail("descriptor source " + std::to_string(sourceIndex) + " dword " + std::to_string(index) + ": " + detail);
                 }
             }
+        }
+        if (runtime.userDataUse != nullptr && source->dwordCount != 0) {
+            TNode lead = TNode::SourceDword(program, sourceIndex, 0);
+            if (lead.Valid() && !lead.HasImmediate() && lead.Opcode() == IrOpcode::ReadConst && lead.ArgumentCount() == 2) {
+                const TNode slot = lead.Argument(1);
+                if (slot.Valid() && slot.HasImmediate() && slot.Type() == IrType::U32 && slot.ImmediateBits() < program.srtReads.size()) {
+                    const TNode value = TNode::SrtRead(program, static_cast<std::uint32_t>(slot.ImmediateBits()));
+                    if (value.Valid()) lead = value;
+                }
+            }
+            if (lead.Valid() && !lead.HasImmediate() && IsRawRead(program, lead.Opcode(), lead.template Flags<MemoryFlags>().index)) runtime.userDataUse->sourceLeads.emplace_back(sourceIndex, lead.Identity());
         }
         evaluated.push_back(value);
     }

@@ -40,12 +40,46 @@
 #include <utility>
 #include <vector>
 
+namespace AgcDriver::DriverDetail {
+
+struct DriverTestAccess {
+    static void Account(DispatchVariant& variant, bool added) { Driver::Get().accountDrawVariant(variant, added); }
+    static void Promote(std::shared_ptr<DrawEntry>& entry, std::span<const std::size_t> ranks) { Driver::Get().promoteDrawEntry(entry, ranks); }
+    static bool Referenced(const ShaderRecompiler::RecompileResult* result) { return Driver::Get().drawCacheResultReferences.contains(result); }
+    static std::uint64_t Variants() { return Driver::Get().drawCacheVariants; }
+};
+
+}
+
 namespace {
 
 using AgcDriver::Graphics::Require;
 using AgcDriver::DriverDetail::DrawFinisher;
 using AgcDriver::DriverDetail::DrawMiss;
 using AgcDriver::DriverDetail::DrawPipeline;
+using AgcDriver::DriverDetail::DriverTestAccess;
+
+void PromotionKeepsOwnedVariants() {
+    auto newer = std::make_shared<AgcDriver::DriverDetail::DispatchVariant>();
+    newer->compiled = std::make_shared<const ShaderRecompiler::RecompileResult>();
+    auto older = std::make_shared<AgcDriver::DriverDetail::DispatchVariant>();
+    older->compiled = std::make_shared<const ShaderRecompiler::RecompileResult>();
+    auto entry = std::make_shared<AgcDriver::DriverDetail::DrawEntry>();
+    entry->stages.resize(1);
+    entry->stages[0] = {newer, older};
+    const auto base = DriverTestAccess::Variants();
+    DriverTestAccess::Account(*newer, true);
+    DriverTestAccess::Account(*older, true);
+    const std::array<std::size_t, 1> ranks{1};
+    DriverTestAccess::Promote(entry, ranks);
+    Require(entry->stages[0].size() == 2 && entry->stages[0][0] == older && entry->stages[0][1] == newer, "promoting an older draw variant did not rotate the entry's own variants");
+    Require(DriverTestAccess::Variants() == base + 2, "promoting an older draw variant changed the counted variant total");
+    Require(DriverTestAccess::Referenced(newer->compiled.get()) && DriverTestAccess::Referenced(older->compiled.get()), "promoting an older draw variant changed the counted compiled results");
+    DriverTestAccess::Account(*entry->stages[0][0], false);
+    DriverTestAccess::Account(*entry->stages[0][1], false);
+    Require(DriverTestAccess::Variants() == base, "evicting a promoted draw entry did not release exactly its own variants");
+    Require(!DriverTestAccess::Referenced(newer->compiled.get()) && !DriverTestAccess::Referenced(older->compiled.get()), "evicting a promoted draw entry did not release its compiled results");
+}
 
 alignas(256) constexpr std::array<std::uint32_t, 8> VertexCode{0x7e000208u, 0x7e020280u, 0x7e040280u, 0x7e0602f2u, 0xf80008cfu, 0x03020100u, 0xbf810000u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 8> SecondVertexCode = VertexCode;
@@ -59,6 +93,7 @@ alignas(256) constexpr std::array<std::uint32_t, 16> ForwardedPixelCode{
     0xf4040080u, 0xfa000000u, 0xbf8cc07fu, 0xf4000101u, 0xfa000000u, 0xbf8cc07fu, 0x7e000204u, 0xd5480001u,
     0x02050800u, 0x7e020d01u, 0xf800180fu, 0x00010100u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
 };
+alignas(256) constexpr std::array<std::uint32_t, 16> DataOnlyPixelCode = ForwardedPixelCode;
 alignas(16) std::array<float, 4> Other{0.5f, 0.0f, 0.0f, 0.0f};
 alignas(16) std::array<float, 4> ForwardedData{};
 alignas(32) std::array<std::array<std::uint64_t, 4>, 6> AlignedTables{};
@@ -80,6 +115,7 @@ alignas(8) Header SecondVertexHeader{};
 alignas(8) Header RecipeVertexHeader{};
 alignas(8) Header TriangleVertexHeader{};
 alignas(8) Header ForwardedPixelHeader{};
+alignas(8) Header DataOnlyPixelHeader{};
 
 const Shader* Registered(Header& header, const std::uint32_t* code, std::size_t bytes, std::uint8_t type) {
     header.shader.file_header = 0x34333231u;
@@ -529,6 +565,41 @@ void MovedForwardedWordReachesStageDataHit(bool libraries, bool inputs = false) 
     Require(second.empty(), mode + ": a draw through a second moved table drew wrong pixels: " + second);
 }
 
+void DataOnlyMovedTableKeepsItsStage(bool libraries) {
+    Registered(TriangleVertexHeader, TriangleVertexCode.data(), sizeof(TriangleVertexCode), 2);
+    Registered(DataOnlyPixelHeader, DataOnlyPixelCode.data(), sizeof(DataOnlyPixelCode), 1);
+    const auto mode = std::string(libraries ? "with" : "without") + " graphics pipeline libraries";
+    constexpr std::byte Kept{0x40};
+    const auto draw = [&](const void* table) {
+        ColorMemory.fill(Kept);
+        auto commands = DrawFrom({table}, TriangleVertexCode.data(), DataOnlyPixelCode.data(), ColorMemory.data(), LinearAttrib3);
+        Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+        Require(sceAgcDriverSubmitDcb(&packet) == 0, "the draw submission failed");
+        AgcDriverWaitIdle_nid_postfix();
+        AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(ColorMemory.data()), ColorMemory.size());
+        return AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
+    };
+    const auto data = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ForwardedData.data()));
+    for (auto& table : AlignedTables) table[0] = data;
+    ForwardedData = {1.0f, 0.0f, 0.0f, 0.0f};
+    draw(AlignedTables[0].data());
+    const auto before = draw(AlignedTables[0].data());
+    ForwardedData[0] = 0.25f;
+    const auto after = draw(AlignedTables[1].data());
+    Require(after.lookups == before.lookups + 1, mode + ": the moved-table draw did not run exactly once");
+    Require(after.dataHits == before.dataHits + 1, mode + ": a draw whose table pointer moved was not a data-only hit (" + std::to_string(after.dataHits - before.dataHits) + " data-only hits, " + std::to_string(after.dataStagesReused - before.dataStagesReused) + " stages reused, " + std::to_string(after.dataStagesCompiled - before.dataStagesCompiled) + " compiled)");
+    Require(after.dataStagesCompiled == before.dataStagesCompiled, mode + ": a draw whose table pointer moved compiled a stage (" + std::to_string(after.dataStagesCompiled - before.dataStagesCompiled) + " compiled)");
+    Require(after.dataStagesReused == before.dataStagesReused + 2, mode + ": a draw whose table pointer moved reused " + std::to_string(after.dataStagesReused - before.dataStagesReused) + " stages, expected both");
+    std::size_t drawn = 0;
+    for (std::size_t at = 0; at < ColorMemory.size(); at += 4u) {
+        const std::array<std::uint8_t, 4> pixel{static_cast<std::uint8_t>(ColorMemory[at]), static_cast<std::uint8_t>(ColorMemory[at + 1]), static_cast<std::uint8_t>(ColorMemory[at + 2]), static_cast<std::uint8_t>(ColorMemory[at + 3])};
+        if (pixel == std::array<std::uint8_t, 4>{0x40u, 0x40u, 0x40u, 0x40u}) continue;
+        Require(pixel == std::array<std::uint8_t, 4>{64u, 0u, 0u, 64u}, mode + ": a data-only hit through the moved table drew a stale pixel " + std::to_string(at / 4u) + " = " + std::to_string(pixel[0]) + "," + std::to_string(pixel[1]) + "," + std::to_string(pixel[2]) + "," + std::to_string(pixel[3]));
+        ++drawn;
+    }
+    Require(drawn != 0u, mode + ": a data-only hit through the moved table wrote no pixels");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -552,7 +623,8 @@ int main(int argc, char** argv) {
         const bool evicted = argc == 2 && std::string(argv[1]) == "--evicted";
         const bool kept = argc == 2 && std::string(argv[1]) == "--kept";
         const bool finisher = argc == 2 && std::string(argv[1]) == "--finisher";
-        if (!evicted && !kept && !finisher) SplitRunsNameTheirSharedWords();
+        const bool promoteOwn = argc == 2 && std::string(argv[1]) == "--promote-own";
+        if (!evicted && !kept && !finisher && !promoteOwn) SplitRunsNameTheirSharedWords();
         bool libraries = false;
         {
             const auto device = OpenVulkanTestDevice();
@@ -560,6 +632,12 @@ int main(int argc, char** argv) {
             libraries = device->GraphicsPipelineLibraries();
         }
         if (!libraries && std::getenv("APS5_NO_GPL") == nullptr) return VulkanTestSkipped;
+        if (promoteOwn) {
+            PromotionKeepsOwnedVariants();
+            AgcDriverShutdown_nid_postfix();
+            std::cout << "A promoted draw variant kept the entry's own counted variants\n";
+            return 0;
+        }
         if (retryInputs) {
             RelocatedDrawsReuseTheirRecipe(libraries, true);
             MovedForwardedWordReachesStageDataHit(libraries);
@@ -589,6 +667,7 @@ int main(int argc, char** argv) {
         RelocatedDrawsReuseTheirRecipe(libraries);
         UnrelocatedAliasesStayOut(libraries);
         MovedForwardedWordReachesStageDataHit(libraries);
+        DataOnlyMovedTableKeepsItsStage(libraries);
         if (std::getenv("APS5_VERIFY_DRAW_RECIPE") != nullptr) {
             const auto counters = AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
             Require(counters.verifyDecodeMismatches == 0, "the effective relocated draw decode differed from its full decode");

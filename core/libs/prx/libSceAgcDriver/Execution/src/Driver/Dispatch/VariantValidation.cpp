@@ -74,6 +74,7 @@ void Driver::appendEntryRegions(const DispatchVariant& variant, std::vector<Shad
 }
 
 void Driver::writeDataWords(ShaderRecompiler::RecompileResult& result, const DispatchVariant& variant, const std::vector<std::uint32_t>& words) {
+    if (variant.flatBinding >= result.bindings.size() || variant.dataSlots.size() < variant.dataPositions.size()) return;
     auto& descriptor = result.bindings[variant.flatBinding].guestDescriptor;
     for (std::size_t k = 0; k < variant.dataPositions.size(); ++k) {
         if (variant.dataSlots[k] < descriptor.size()) descriptor[variant.dataSlots[k]] = words[variant.dataPositions[k]];
@@ -81,6 +82,7 @@ void Driver::writeDataWords(ShaderRecompiler::RecompileResult& result, const Dis
 }
 
 std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::patchDataWords(const DispatchVariant& variant, const std::vector<std::uint32_t>& words) {
+    if (variant.compiled == nullptr || variant.flatBinding >= variant.compiled->bindings.size() || variant.dataSlots.size() < variant.dataPositions.size()) return variant.compiled;
     auto patched = *variant.compiled;
     writeDataWords(patched, variant, words);
     return Graphics::RecordPatchedGraphicsPipelineStageInput(*variant.compiled, std::move(patched));
