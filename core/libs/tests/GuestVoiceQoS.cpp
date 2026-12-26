@@ -36,6 +36,7 @@ int main(int argc, char** argv) {
     constexpr int initialized = static_cast<int>(0x804E0905);
     constexpr int notInitialized = static_cast<int>(0x804E0901);
     constexpr int voiceNotInitialized = static_cast<int>(0x804E0801);
+    constexpr int limitReached = static_cast<int>(0x804E0907);
     const auto appType = static_cast<std::int32_t>(std::strtoul(argv[1], nullptr, 16));
     std::vector<std::uint8_t> memory(0x40000, 0xAA);
     Require(sceVoiceQoSEnd() == notInitialized);
@@ -248,9 +249,15 @@ int main(int argc, char** argv) {
     Require(errno == 71);
     std::int32_t duplicate = -1;
     Require(sceVoiceQoSConnect(&duplicate, local, remote) == 0 && duplicate > 0 && duplicate != connection);
-    Require(sceVoiceQoSDisconnect(duplicate) == 0);
+    std::vector<std::int32_t> connectionIds{connection, duplicate};
+    for (std::int32_t expected = 2; expected < connectionLimit; ++expected) {
+        std::int32_t created = -1;
+        Require(sceVoiceQoSConnect(&created, local, remote) == 0 && created == expected);
+        connectionIds.push_back(created);
+    }
+    std::int32_t exhaustedConnection = 123;
+    Require(sceVoiceQoSConnect(&exhaustedConnection, local, remote) == limitReached && exhaustedConnection == -1);
 
-    constexpr int limitReached = static_cast<int>(0x804E0907);
     std::int32_t otherLocal = 12;
     Require(sceVoiceQoSCreateLocalEndpoint(&otherLocal, 1, 0, 0) == limitReached && otherLocal == -1);
     Require(sceVoiceQoSCreateLocalEndpoint(&otherLocal, 2, 0, 0) == limitReached && otherLocal == -1);
