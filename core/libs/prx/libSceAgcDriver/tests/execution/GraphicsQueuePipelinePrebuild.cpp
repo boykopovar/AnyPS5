@@ -253,8 +253,12 @@ int main(int argc, char** argv) {
         }
         const auto start = std::chrono::steady_clock::now();
         const auto limit = prebuild ? std::chrono::seconds(60) : std::chrono::seconds(2);
-        while (VulkanDevice::ComputePipelineCounts().created < before.created + 1 && std::chrono::steady_clock::now() - start < limit) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        const auto waiting = VulkanDevice::ComputePipelineCounts();
+        const auto builtAhead = [&](const VulkanDevice::ComputePipelineCreation& counts, const VulkanDevice::ComputePipelineCreation& from) { return counts.created >= from.created + 1 && (!prebuild || counts.ahead > from.ahead); };
+        auto waiting = VulkanDevice::ComputePipelineCounts();
+        while (!builtAhead(waiting, before) && std::chrono::steady_clock::now() - start < limit) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            waiting = VulkanDevice::ComputePipelineCounts();
+        }
         Require(Slots[1].done == 0, "the dispatch behind the wait ran before the wait passed");
         if (prebuild) {
             Require(waiting.created == before.created + 1, "queue 0 did not build the pipeline of the dispatch behind a wait while the worker waited: " + std::to_string(waiting.created - before.created) + " pipelines created");
@@ -294,8 +298,11 @@ int main(int argc, char** argv) {
             Require(sceAgcDriverSubmitDcb(&againPacket) == 0, "the second graphics queue submit failed");
             WaitDone(Slots[0], "the dispatch before the second wait did not finish");
             const auto secondStart = std::chrono::steady_clock::now();
-            while (VulkanDevice::ComputePipelineCounts().created < second.created + 1 && std::chrono::steady_clock::now() - secondStart < limit) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            const auto held = VulkanDevice::ComputePipelineCounts();
+            auto held = VulkanDevice::ComputePipelineCounts();
+            while (!builtAhead(held, second) && std::chrono::steady_clock::now() - secondStart < limit) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                held = VulkanDevice::ComputePipelineCounts();
+            }
             Require(Slots[1].done == 0, "the dispatch behind the second wait ran before the wait passed");
             if (prebuild) {
                 Require(held.created == second.created + 1 && held.ahead > second.ahead, "queue 0 did not build ahead the pipeline of another program at an address it had walked before: " + std::to_string(held.created - second.created) + " pipelines created");
