@@ -98,6 +98,37 @@ class ConfirmTests(unittest.TestCase):
     def test_a_file_type_change_alone_is_not_confirmed(self):
         self.assertFalse(self.confirm(OLD, ["link"], {("base", "link"): (40960, "blob", "same")}))
 
+    def test_an_object_without_tree_entries_is_not_compared_as_a_path(self):
+        api = Api([], ["a.cpp"])
+        real = api.__call__
+
+        def fake(*args):
+            if args[:2] == ("api", "graphql") and "pullRequests" not in args[3]:
+                data = json.loads(real(*args))
+                data["data"]["repository"] = {"b0": {}, "m0": {}}
+                return json.dumps(data)
+            return real(*args)
+
+        with patch.object(pr_unchanged.pr_labels, "gh", fake), self.assertRaisesRegex(ValueError, "cannot compare b tree entries"):
+            pr_unchanged.unchanged_since("o/r", OLD, MAIN, ["a.cpp"])
+
+    def test_a_malformed_tree_prevents_confirmation_and_writes(self):
+        api = Api([node(base=OLD)], ["a.cpp"])
+        real = api.__call__
+
+        def fake(*args):
+            if args[:2] == ("api", "graphql") and "pullRequests" not in args[3]:
+                data = json.loads(real(*args))
+                data["data"]["repository"] = {"b0": {}, "m0": {}}
+                return json.dumps(data)
+            return real(*args)
+
+        code, out, err = MainTests().run_main(fake)
+        self.assertEqual(code, "1 pull requests not checked: #7")
+        self.assertEqual(out, "")
+        self.assertIn("cannot read #7: cannot compare b tree entries", err)
+        self.assertEqual(api.calls, [])
+
     def test_a_missing_folder_counts_as_changed(self):
         api = Api([], ["gone/a.cpp"])
         real = api.__call__
@@ -310,7 +341,7 @@ class MainTests(unittest.TestCase):
                 self.assertEqual(api.pages, [])
             return api(*args)
 
-        code, out, err = self.run_main(fake)
+        code, out, err = MainTests().run_main(fake)
         self.assertEqual(code, 0)
         self.assertEqual(queries, [None, "after=next", None, "after=next"])
         self.assertEqual([call[2] for call in api.calls if call[:2] == ("pr", "edit")], ["9", "10"])
