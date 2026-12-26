@@ -6123,7 +6123,7 @@ long double APS5_VABI atan2l_nid_postfix(long double y, long double x) {
     if (quadrant == 2) return Pi - (z - PiLow);
     return (z - PiLow) - Pi;
 }
-/* Adapted from FreeBSD release/11.4.0 lib/msun/src/s_ccosh.c, s_csinh.c, s_cexp.c and k_exp.c: https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/lib/msun/src/s_ccosh.c */
+/* Adapted from FreeBSD release/11.4.0 lib/msun/src/s_ccosh.c, s_csinh.c, s_cexp.c, k_exp.c and their float forms s_ccoshf.c, s_csinhf.c, s_cexpf.c and k_expf.c: https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/lib/msun/src/s_ccosh.c */
 /*-
  * Copyright (c) 2005 Bruce D. Evans and Steven G. Kargl
  * All rights reserved.
@@ -6207,7 +6207,7 @@ long double APS5_VABI atan2l_nid_postfix(long double y, long double x) {
  */
 extern "C++" {
 template<typename T>
-using ComplexExponentialValue = std::conditional_t<std::is_same_v<T, double>, __complex__ double, __complex__ long double>;
+using ComplexExponentialValue = std::conditional_t<std::is_same_v<T, float>, __complex__ float, std::conditional_t<std::is_same_v<T, double>, __complex__ double, __complex__ long double>>;
 
 template<typename T>
 static ComplexExponentialValue<T> ComplexExponentialMake(T real, T imaginary) {
@@ -6217,19 +6217,33 @@ static ComplexExponentialValue<T> ComplexExponentialMake(T real, T imaginary) {
     return result;
 }
 
+static float ComplexExponentialCos(float x) { return cosf_nid_postfix(x); }
 static double ComplexExponentialCos(double x) { return cos_nid_postfix(x); }
 static long double ComplexExponentialCos(long double x) { return CoslMsun(x); }
+static float ComplexExponentialSin(float x) { return sinf_nid_postfix(x); }
 static double ComplexExponentialSin(double x) { return sin_nid_postfix(x); }
 static long double ComplexExponentialSin(long double x) { return SinlMsun(x); }
+static float ComplexExponentialCosh(float x) { return coshf_nid_postfix(x); }
 static double ComplexExponentialCosh(double x) { return cosh_nid_postfix(x); }
 static long double ComplexExponentialCosh(long double x) { return CoshlMsun(x); }
+static float ComplexExponentialSinh(float x) { return sinhf_nid_postfix(x); }
 static double ComplexExponentialSinh(double x) { return sinh_nid_postfix(x); }
 static long double ComplexExponentialSinh(long double x) { return SinhlMsun(x); }
+static float ComplexExponentialExp(float x) { return expf_nid_postfix(x); }
 static double ComplexExponentialExp(double x) { return exp_nid_postfix(x); }
 static long double ComplexExponentialExp(long double x) { return ExplMsun(x); }
 
 template<typename T>
 struct ComplexExponentialLimits;
+
+template<>
+struct ComplexExponentialLimits<float> {
+    static constexpr float Large = 9;
+    static constexpr float ScaledStart = 0x1.62e43p+6f;
+    static constexpr float ScaledEnd = 0x1.8000eap+7f;
+    static constexpr float HyperbolicScaledEnd = 0x1.8163cep+7f;
+    static constexpr float Huge = 0x1p127f;
+};
 
 template<>
 struct ComplexExponentialLimits<double> {
@@ -6248,6 +6262,19 @@ struct ComplexExponentialLimits<long double> {
     static constexpr long double HyperbolicScaledEnd = ScaledEnd + 0xb17217f7d1cf79acp-64L;
     static constexpr long double Huge = 0x1p16383L;
 };
+
+static void ScaledComplexExponential(float x, float y, int exponent, float& real, float& imaginary) {
+    constexpr int Reduction = 235;
+    constexpr float ReductionLn2 = 162.88958740f;
+    int reducedExponent;
+    const float mantissa = std::frexp(expf_nid_postfix(x - ReductionLn2), &reducedExponent);
+    const float value = std::ldexp(mantissa, 128);
+    exponent += reducedExponent - 128 + Reduction;
+    const float scale1 = std::ldexp(1.0f, exponent / 2);
+    const float scale2 = std::ldexp(1.0f, exponent - exponent / 2);
+    real = cosf_nid_postfix(y) * value * scale1 * scale2;
+    imaginary = sinf_nid_postfix(y) * value * scale1 * scale2;
+}
 
 static void ScaledComplexExponential(double x, double y, int exponent, double& real, double& imaginary) {
     constexpr int Reduction = 1799;
@@ -6351,6 +6378,14 @@ static ComplexExponentialValue<T> ComplexExp(T x, T y) {
     const T exponential = ComplexExponentialExp(x);
     return ComplexExponentialMake(exponential * ComplexExponentialCos(y), exponential * ComplexExponentialSin(y));
 }
+}
+__complex__ float APS5_VABI ccoshf_nid_postfix(__complex__ float z) { return ComplexCosh(__real__ z, __imag__ z); }
+__complex__ float APS5_VABI csinhf_nid_postfix(__complex__ float z) { return ComplexSinh(__real__ z, __imag__ z); }
+__complex__ float APS5_VABI cexpf_nid_postfix(__complex__ float z) { return ComplexExp(__real__ z, __imag__ z); }
+__complex__ float APS5_VABI ccosf_nid_postfix(__complex__ float z) { return ComplexCosh(-__imag__ z, __real__ z); }
+__complex__ float APS5_VABI csinf_nid_postfix(__complex__ float z) {
+    const __complex__ float result = ComplexSinh(__imag__ z, __real__ z);
+    return ComplexExponentialMake(__imag__ result, __real__ result);
 }
 __complex__ double APS5_VABI ccosh_nid_postfix(__complex__ double z) { return ComplexCosh(__real__ z, __imag__ z); }
 __complex__ double APS5_VABI csinh_nid_postfix(__complex__ double z) { return ComplexSinh(__real__ z, __imag__ z); }
