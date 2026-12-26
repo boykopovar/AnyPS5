@@ -1,0 +1,5 @@
+# libc
+
+## change [Dinkumware mutexes and conditions]
+
+- [Dinkumware mutexes and conditions](../../../core/libs/prx/libc/src/Threads.cpp) (libc) take pointer-to-handle arguments ([#3079](https://github.com/boykopovar/AnyPS5/pull/3079)). The title's `_Mtx_lock` maps `0` to `_Thrd_success` (0), `0x8002000b` to `_Thrd_busy` (3), and other failures to `_Thrd_error` (4); its internal mutex init recognizes recursive flag `0x100`, while every other type uses default attributes. A plain mutex fails to relock, so those defaults look error-checking; unconfirmed. The title's `_Mtx_unlock` and `_Cnd_wait` return success regardless of their internal result. Invalid ownership is a no-op; invalid handles, host wait errors and destroying a locked mutex throw; neither is confirmed on a console. On Windows `sceKernelRaiseException` reaches a thread blocked in them; `_Execute_once`, libc++'s `__call_once` and `_Thrd_sleep` take a raise only when they return. The condition waits are cancellation points on Windows but not on Linux or macOS

@@ -29,6 +29,8 @@ extern std::uintptr_t _ZTVSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIc
 extern std::uintptr_t _ZTVSt7codecvtIwc9_MbstatetE_nid_postfix[13];
 extern std::uintptr_t _ZTVSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE_nid_postfix[14];
 extern std::uintptr_t _ZTVSt7collateIcE_nid_postfix[9];
+extern std::uintptr_t _ZTVSt7collateIwE_nid_postfix[9];
+extern std::uintptr_t _ZTVSt8numpunctIwE_nid_postfix[11];
 extern std::uintptr_t _ZTVSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE_nid_postfix[13];
 extern std::uintptr_t _ZTVSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE_nid_postfix[13];
 extern std::uintptr_t _ZTVSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE_nid_postfix[17];
@@ -118,13 +120,99 @@ static void CheckCollateVtableObject() {
     Require(vtable->hash(&facet, "abc", "abc" + 3) == -1792535898324117685LL);
 }
 
+static void CheckWideCollateVtableObject() {
+    const auto& slots = _ZTVSt7collateIwE_nid_postfix;
+    Require(sizeof(slots) == 72 && slots[0] == 0 && slots[1] == 0);
+    const GuestLocale::Implementation* locale = _ZSt21_sceLibcClassicLocale_nid_postfix;
+    GuestLocale::Facet* built = nullptr;
+    Require(_ZNSt7collateIwE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(&built, &locale) == 1 && built != nullptr);
+    Require(std::memcmp(&slots[2], built->vtable, sizeof(GuestLocale::CollateVtable)) == 0);
+    built->vtable->deleteObject(built);
+    const auto* vtable = reinterpret_cast<const GuestLocale::CollateVtable*>(&slots[2]);
+    auto* facet = static_cast<GuestLocale::CollateFacet*>(_Znwm_nid_postfix(sizeof(GuestLocale::CollateFacet)));
+    *facet = {{&vtable->facet, 0, 0}, nullptr, nullptr};
+    vtable->facet.destroy(&facet->base);
+    vtable->facet.retain(&facet->base);
+    Require(facet->base.references == 1);
+    Require(vtable->facet.release(&facet->base) == &facet->base && facet->base.references == 0);
+    const char16_t low[] = u"ÿ";
+    const char16_t high[] = u"Ā";
+    const auto* lowFirst = reinterpret_cast<const char*>(low);
+    const auto* highFirst = reinterpret_cast<const char*>(high);
+    Require(vtable->compare(facet, lowFirst, lowFirst + 2, highFirst, highFirst + 2) < 0);
+    Require(vtable->compare(facet, highFirst, highFirst + 2, lowFirst, lowFirst + 2) > 0);
+    Require(vtable->compare(facet, highFirst, highFirst + 2, highFirst, highFirst + 2) == 0);
+    const char16_t text[] = u"abc";
+    const auto* first = reinterpret_cast<const char*>(text);
+    GuestLocale::String result{};
+    Require(vtable->transform(&result, facet, first, first + 6) == &result);
+    Require(result.size == 3 && result.capacity == 7 && std::memcmp(result.buffer, text, sizeof(text)) == 0);
+    Require(vtable->hash(facet, first, first + 6) == -1792535898324117685LL);
+    vtable->facet.deleteObject(&facet->base);
+}
+
+static bool StringEquals(const GuestLocale::String& value, const char* expected) {
+    const std::size_t length = std::strlen(expected);
+    return value.size == length && value.capacity == 15 && std::memcmp(value.buffer, expected, length + 1) == 0;
+}
+
+static void CheckWideNumpunctVtableObject() {
+    const auto& slots = _ZTVSt8numpunctIwE_nid_postfix;
+    Require(sizeof(slots) == 88 && slots[0] == 0 && slots[1] == 0);
+    const GuestLocale::Implementation* locale = _ZSt21_sceLibcClassicLocale_nid_postfix;
+    GuestLocale::Facet* built = nullptr;
+    Require(_ZNSt8numpunctIwE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(&built, &locale) == 4 && built != nullptr);
+    Require(std::memcmp(&slots[2], built->vtable, sizeof(GuestLocale::WideNumpunctVtable)) == 0);
+    built->vtable->deleteObject(built);
+    const auto* vtable = reinterpret_cast<const GuestLocale::WideNumpunctVtable*>(&slots[2]);
+    const std::uint16_t falseName[] = {'n', 'o', 0};
+    const std::uint16_t trueName[] = {'y', 'e', 's', 0};
+    auto* facet = static_cast<GuestLocale::WideNumpunctFacet*>(_Znwm_nid_postfix(sizeof(GuestLocale::WideNumpunctFacet)));
+    *facet = {{&vtable->facet, 0, 0}, "\3", 0x066b, 0x066c, falseName, trueName};
+    vtable->facet.destroy(&facet->base);
+    vtable->facet.retain(&facet->base);
+    Require(facet->base.references == 1);
+    Require(vtable->facet.release(&facet->base) == &facet->base && facet->base.references == 0);
+    Require(vtable->decimalPoint(facet) == 0x066b && vtable->thousandsSep(facet) == 0x066c);
+    GuestLocale::String grouping{};
+    GuestLocale::String falsename{};
+    GuestLocale::String truename{};
+    Require(vtable->grouping(&grouping, facet) == &grouping && StringEquals(grouping, "\3"));
+    Require(vtable->falsename(&falsename, facet) == &falsename && falsename.size == 2 && falsename.capacity == 7);
+    Require(std::memcmp(falsename.buffer, falseName, sizeof(falseName)) == 0);
+    Require(vtable->truename(&truename, facet) == &truename && truename.size == 3 && truename.capacity == 7);
+    Require(std::memcmp(truename.buffer, trueName, sizeof(trueName)) == 0);
+    vtable->facet.deleteObject(&facet->base);
+}
+
 static void CheckNumpunctVtableObject() {
-    for (std::uintptr_t& slot : _ZTVSt8numpunctIcE_nid_postfix) {
-        Require(slot == 0);
-        slot = 0x1111;
-        Require(slot == 0x1111);
-        slot = 0;
-    }
+    const auto& slots = _ZTVSt8numpunctIcE_nid_postfix;
+    Require(sizeof(slots) == 88 && slots[0] == 0 && slots[1] == 0);
+    for (std::size_t index = 2; index < std::size(slots); ++index) Require(slots[index] != 0);
+    const auto* vtable = reinterpret_cast<const GuestLocale::NumpunctVtable*>(&slots[2]);
+    GuestLocale::NumpunctFacet facet{};
+    _ZNSt8numpunctIcEC2Em_nid_postfix(&facet, 0);
+    Require(facet.base.vtable == &vtable->facet && facet.base.references == 0);
+    vtable->facet.retain(&facet.base);
+    Require(facet.base.references == 1);
+    Require(vtable->facet.release(&facet.base) == &facet.base && facet.base.references == 0);
+    Require(vtable->decimalPoint(&facet) == '.' && vtable->thousandsSep(&facet) == ',');
+    GuestLocale::String grouping{};
+    GuestLocale::String falsename{};
+    GuestLocale::String truename{};
+    Require(vtable->grouping(&grouping, &facet) == &grouping && StringEquals(grouping, ""));
+    Require(vtable->falsename(&falsename, &facet) == &falsename && StringEquals(falsename, "false"));
+    Require(vtable->truename(&truename, &facet) == &truename && StringEquals(truename, "true"));
+    Require(_ZNKSt8numpunctIcE13decimal_pointEv_nid_postfix(&facet) == '.' && _ZNKSt8numpunctIcE13thousands_sepEv_nid_postfix(&facet) == ',');
+    GuestLocale::String publicTruename{};
+    Require(_ZNKSt8numpunctIcE8truenameEv_nid_postfix(&publicTruename, &facet) == &publicTruename && StringEquals(publicTruename, "true"));
+    vtable->facet.destroy(&facet.base);
+    auto* owned = static_cast<GuestLocale::NumpunctFacet*>(_Znwm_nid_postfix(sizeof(GuestLocale::NumpunctFacet)));
+    _ZNSt8numpunctIcEC1Em_nid_postfix(owned, 1);
+    Require(owned->base.vtable == &vtable->facet && owned->base.references == 1);
+    vtable->facet.deleteObject(&owned->base);
+    RequireException([&] { vtable->facet.destroy(nullptr); });
+    RequireException([&] { vtable->facet.deleteObject(nullptr); });
 }
 
 static void CheckMessagesVtableObject() {
@@ -684,13 +772,30 @@ static void CheckCtypeVtableObject() {
 }
 
 static void CheckTimePutVtableObject() {
-    Require(sizeof(_ZTVSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE_nid_postfix) == kTimePutCharVtableSlots * sizeof(std::uintptr_t));
-    for (std::uintptr_t& slot : _ZTVSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE_nid_postfix) {
-        Require(slot == 0);
-        slot = 0x1111;
-        Require(slot == 0x1111);
-        slot = 0;
-    }
+    auto& slots = _ZTVSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE_nid_postfix;
+    Require(sizeof(slots) == kTimePutCharVtableSlots * sizeof(std::uintptr_t));
+    Require(slots[0] == 0 && slots[1] == 0);
+    const GuestLocale::Implementation* locale = _ZSt21_sceLibcClassicLocale_nid_postfix;
+    GuestLocale::Facet* built = nullptr;
+    Require(_ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(&built, &locale) == 5 && built != nullptr);
+    Require(std::memcmp(&slots[2], built->vtable, sizeof(GuestLocale::TimePutVtable)) == 0);
+    built->vtable->deleteObject(built);
+    const auto* table = reinterpret_cast<const GuestLocale::TimePutVtable*>(&slots[2]);
+    auto* facet = static_cast<GuestLocale::Facet*>(_Znwm_nid_postfix(sizeof(GuestLocale::Facet)));
+    *facet = {&table->facet, 0, 0};
+    table->facet.destroy(facet);
+    table->facet.retain(facet);
+    Require(facet->references == 1);
+    Require(table->facet.release(facet) == facet && facet->references == 0);
+    GuestTm time{};
+    time.tm_year = 126;
+    char storage[8];
+    char* next = storage;
+    char* end = storage + sizeof(storage);
+    TestStreambuf stream{{&g_testStreambufVtable, {}, &next, {}, &end}, {}, 0, 100};
+    const GuestLocale::OutputIterator out = table->put(facet, {false, &stream.buffer}, nullptr, '*', &time, 'Y', 0);
+    Require(!out.failed && out.buffer == &stream.buffer && next == storage + 4 && std::memcmp(storage, "2026", 4) == 0 && stream.offered == 0);
+    table->facet.deleteObject(facet);
 }
 
 static void CheckCtypeCharConversions() {
@@ -719,14 +824,41 @@ static void CheckCtypeCharConversions() {
     Require(slots->narrowRange(&facet, source + 3, source + 3, '?', nullptr) == source + 3);
 }
 
+struct WideTestStreambuf {
+    GuestLocale::Streambuf buffer;
+    std::u16string accepted;
+};
+
+int APS5_VABI WideTestOverflow(GuestLocale::Streambuf* self, int character) {
+    reinterpret_cast<WideTestStreambuf*>(self)->accepted += static_cast<char16_t>(character);
+    return character;
+}
+
+const GuestLocale::StreambufVtable g_wideTestStreambufVtable{{}, WideTestOverflow};
+
 static void CheckTimePutWideVtableObject() {
-    Require(sizeof(_ZTVSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE_nid_postfix) == kTimePutWideVtableSlots * sizeof(std::uintptr_t));
-    for (std::uintptr_t& slot : _ZTVSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE_nid_postfix) {
-        Require(slot == 0);
-        slot = 0x1111;
-        Require(slot == 0x1111);
-        slot = 0;
-    }
+    auto& slots = _ZTVSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE_nid_postfix;
+    Require(sizeof(slots) == kTimePutWideVtableSlots * sizeof(std::uintptr_t));
+    Require(slots[0] == 0 && slots[1] == 0);
+    const GuestLocale::Implementation* locale = _ZSt21_sceLibcClassicLocale_nid_postfix;
+    GuestLocale::Facet* built = nullptr;
+    Require(_ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(&built, &locale) == 5 && built != nullptr);
+    Require(std::memcmp(&slots[2], built->vtable, sizeof(GuestLocale::WideTimePutVtable)) == 0);
+    built->vtable->deleteObject(built);
+    const auto* table = reinterpret_cast<const GuestLocale::WideTimePutVtable*>(&slots[2]);
+    auto* facet = static_cast<GuestLocale::Facet*>(_Znwm_nid_postfix(sizeof(GuestLocale::Facet)));
+    *facet = {&table->facet, 0, 0};
+    table->facet.destroy(facet);
+    table->facet.retain(facet);
+    Require(facet->references == 1);
+    Require(table->facet.release(facet) == facet && facet->references == 0);
+    GuestTm time{};
+    time.tm_year = 126;
+    char* noBuffer = nullptr;
+    WideTestStreambuf stream{{&g_wideTestStreambufVtable, {}, &noBuffer, {}, &noBuffer}, {}};
+    const GuestLocale::OutputIterator out = table->put(facet, {false, &stream.buffer}, nullptr, u'*', &time, 'Y', 0);
+    Require(!out.failed && out.buffer == &stream.buffer && stream.accepted == u"2026");
+    table->facet.deleteObject(facet);
 }
 
 static void CheckNumPutVtableObject() {
@@ -829,6 +961,7 @@ int main() {
     CheckWideNumPutVtableObject();
     CheckFacetGetcat();
     CheckCollateVtableObject();
+    CheckWideCollateVtableObject();
     CheckTimeGetVtableObject();
     CheckTimeGetWideVtableObject();
     CheckNumGetWideVtableObject();
@@ -840,6 +973,7 @@ int main() {
     CheckTimePutVtableObject();
     CheckMoneyGetVtableObject();
     CheckNumpunctVtableObject();
+    CheckWideNumpunctVtableObject();
     CheckMessagesVtableObject();
     CheckTimePutWideVtableObject();
     CheckMoneyPutVtableObject();

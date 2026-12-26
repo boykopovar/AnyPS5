@@ -1,10 +1,12 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <cerrno>
 #include <cstdlib>
 #include <stdexcept>
 
 #ifndef _WIN32
 #include <csignal>
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -50,6 +52,14 @@ int main() {
         _Cnd_init_with_name_nid_postfix(nullptr, "NullHandle");
     });
 
+    void* unnamed = nullptr;
+    errno = 0;
+    Require(_Cnd_init_with_name_nid_postfix(&unnamed, reinterpret_cast<const char*>(0x10)) != success && errno == 14 && unnamed == nullptr);
+    Require(_Cnd_init_with_name_nid_postfix(&unnamed, "ThirtyOneCharacterConditionName") == success && unnamed != nullptr);
+    _Cnd_destroy_nid_postfix(&unnamed);
+    errno = 0;
+    Require(_Cnd_init_with_name_nid_postfix(&unnamed, "ThirtyTwoCharacterConditionNames") != success && errno == 63 && unnamed == nullptr);
+
     Require(&_ZSt10adopt_lock_nid_postfix != &_ZSt10defer_lock_nid_postfix);
     Require(&_ZSt10adopt_lock_nid_postfix != &_ZSt11try_to_lock_nid_postfix);
     Require(&_ZSt10adopt_lock_nid_postfix != &_ZSt6ignore_nid_postfix);
@@ -61,6 +71,8 @@ int main() {
     const pid_t child = fork();
     Require(child >= 0);
     if (child == 0) {
+        const rlimit noCore{1, 1};
+        setrlimit(RLIMIT_CORE, &noCore);
         __cxa_call_unexpected_nid_postfix(nullptr);
         std::_Exit(1);
     }

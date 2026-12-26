@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -8,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 #ifdef _WIN32
@@ -116,19 +118,46 @@ void DataFilePropertySets() {
             "NFKC casefold property set");
 }
 
-template<class F>
-void RequiresRuntimeErrorKeepingErrno(F call, const char* message) {
-    errno = 71;
-    bool threw = false;
-    try {
-        call();
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    Require(threw && errno == 71, message);
+void EmojiStringItems() {
+    constexpr std::int32_t keycaps = 66;
+    std::int32_t error = Success;
+    const auto* set = u_getBinaryPropertySet_nid_postfix(keycaps, &error);
+    Require(set && error == Success && uset_getItemCount_nid_postfix(set) == 12, "twelve emoji keycap sequences");
+    Require(!uset_contains_nid_postfix(set, '#'), "a keycap component is not a member on its own");
+    auto* copy = uset_openEmpty_nid_postfix();
+    uset_addAll_nid_postfix(copy, set);
+    uset_add_nid_postfix(copy, 'a');
+    uset_addAll_nid_postfix(copy, set);
+    Require(uset_getItemCount_nid_postfix(copy) == 13 && uset_getItemCount_nid_postfix(set) == 12, "union keeps distinct strings and ranges");
+    std::int32_t start = 7, end = 8;
+    std::array<char16_t, 4> output{u'?', u'?', u'?', u'?'};
+    Require(uset_getItem_nid_postfix(copy, 1, &start, &end, output.data(), 2, &error) == 3 && error == BufferOverflow,
+            "short buffer reports the entire sequence length");
+    Require(output[0] == u'?' && start == 7 && end == 8, "a short string read leaves the outputs intact");
+    error = Success;
+    Require(uset_getItem_nid_postfix(copy, 1, nullptr, nullptr, output.data(), 3, &error) == 3 && error == -124,
+            "exact capacity gives the not-terminated warning");
+    Require(output == std::array<char16_t, 4>{u'#', 0xfe0f, 0x20e3, u'?'}, "string item follows ranges and preserves UTF-16 units");
+    Require(uset_getItem_nid_postfix(copy, 1, nullptr, nullptr, output.data(), 4, &error) == 3 && error == Success && output[3] == 0,
+            "space for a terminator clears the warning");
+    uset_close_nid_postfix(copy);
 }
 
-void BinaryPropertySetGuestPointers() {
+template<class F>
+void RequiresGuestFaultKeepingErrno(F call, const char* function, const char* message) {
+    errno = 71;
+    const auto notImplemented = NotImplementedCalls_nid_no_patch();
+    bool faulted = false;
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const std::string expected = std::string(function) + " called with an input the console module faults on";
+        faulted = std::string(error.what()).starts_with(expected);
+    }
+    Require(faulted && errno == 71 && NotImplementedCalls_nid_no_patch() == notImplemented, message);
+}
+
+void ErrorGuestPointers() {
 #ifdef _WIN32
     const std::size_t pageSize = 4096;
     void* page = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -152,12 +181,28 @@ void BinaryPropertySetGuestPointers() {
     auto* unmapped = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
     constexpr std::int32_t alphabetic = 0;
 
-    RequiresRuntimeErrorKeepingErrno([&] { u_getBinaryPropertySet_nid_postfix(alphabetic, unmapped); },
-                                     "unreadable error throws and keeps errno");
-    RequiresRuntimeErrorKeepingErrno([&] { u_getBinaryPropertySet_nid_postfix(-1, readOnlyZero); },
-                                     "unwritable error throws and keeps errno");
+    RequiresGuestFaultKeepingErrno([&] { u_getBinaryPropertySet_nid_postfix(alphabetic, unmapped); },
+                                   "u_getBinaryPropertySet_nid_postfix", "unreadable error faults and keeps errno");
+    RequiresGuestFaultKeepingErrno([&] { u_getBinaryPropertySet_nid_postfix(-1, readOnlyZero); },
+                                   "u_getBinaryPropertySet_nid_postfix", "unwritable error faults and keeps errno");
     Require(u_getBinaryPropertySet_nid_postfix(-1, readOnlyFailing) == nullptr, "read-only incoming error returns immediately");
     Require(u_getBinaryPropertySet_nid_postfix(alphabetic, readOnlyZero) != nullptr, "success does not write the error");
+
+    USet* set = uset_openEmpty_nid_postfix();
+    uset_addRange_nid_postfix(set, 0x41, 0x5a);
+    std::int32_t start = 3, end = 4;
+    RequiresGuestFaultKeepingErrno([&] { uset_getItem_nid_postfix(set, 0, &start, &end, nullptr, 0, unmapped); },
+                                   "uset_getItem_nid_postfix", "item: unreadable error faults and keeps errno");
+    RequiresGuestFaultKeepingErrno([&] { uset_getItem_nid_postfix(set, -1, &start, &end, nullptr, 0, readOnlyZero); },
+                                   "uset_getItem_nid_postfix", "item: unwritable error for a negative index faults");
+    RequiresGuestFaultKeepingErrno([&] { uset_getItem_nid_postfix(set, 1, &start, &end, nullptr, 0, readOnlyZero); },
+                                   "uset_getItem_nid_postfix", "item: unwritable error past the items faults");
+    Require(start == 3 && end == 4, "faulted item calls leave the outputs alone");
+    Require(uset_getItem_nid_postfix(set, 0, &start, &end, nullptr, 0, readOnlyFailing) == 0 && start == 3,
+            "item: read-only incoming error returns immediately");
+    Require(uset_getItem_nid_postfix(set, 0, &start, &end, nullptr, 0, readOnlyZero) == 0 && start == 0x41 && end == 0x5a,
+            "item: success does not write the error");
+    uset_close_nid_postfix(set);
 
 #ifdef _WIN32
     VirtualFree(page, 0, MEM_RELEASE);
@@ -316,7 +361,8 @@ int main() {
     Empty();
     BinaryPropertySet();
     DataFilePropertySets();
-    BinaryPropertySetGuestPointers();
+    EmojiStringItems();
+    ErrorGuestPointers();
     SingleCodePoints();
     CodePointRanges();
     Union();

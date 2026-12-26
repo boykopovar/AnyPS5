@@ -6,6 +6,7 @@ import json
 import re
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -236,6 +237,23 @@ class Gfx1013ProfileTests(unittest.TestCase):
 
 
 class ScanTests(unittest.TestCase):
+    def test_raw_literals_keep_braces_and_comment_markers_inside_the_string(self):
+        body = 'auto text = u8R"tag(" } // inside\n/* inside */ { \\ )tag"; return 7;'
+        source = f'int first() {{ {body} }} // removed\nint second() {{ return 2; }}'
+        stripped = shader_scan.strip_comments(source)
+        self.assertEqual(len(stripped), len(source))
+        self.assertEqual(shader_scan.function_body(stripped, "first").strip(), body)
+        self.assertEqual(shader_scan.function_body(stripped, "second").strip(), "return 2;")
+        self.assertNotIn("removed", stripped)
+
+    def test_digit_separators_keep_following_braces_and_comments_visible(self):
+        source = "int first() { return 0xDEAD'BEEF'CAFE'0001; } // removed\nint second() { return 1'000; }"
+        stripped = shader_scan.strip_comments(source)
+        self.assertNotIn("removed", stripped)
+        self.assertEqual(shader_scan.function_body(stripped, "first").strip(), "return 0xDEAD'BEEF'CAFE'0001;")
+        self.assertEqual(shader_scan.function_body(stripped, "second").strip(), "return 1'000;")
+        self.assertEqual(shader_scan.function_body("int letter() { return u8'}'; }", "letter").strip(), "return u8'}';")
+
     def test_known_answers_on_a_small_tree(self):
         with tempfile.TemporaryDirectory() as directory:
             write_tree(directory)
@@ -274,6 +292,33 @@ class ScanTests(unittest.TestCase):
             sites = shader_scan.unsupported_throws(shader_scan.read_tree(directory))
         self.assertEqual([(s["file"], s["line"]) for s in sites], [("Ir/Lower.cpp", 1), ("Ir/Lower.cpp", 6), ("Ir/Lower.cpp", 7), ("Top.cpp", 1)])
         self.assertEqual(sites[0]["message"], "Unsupported image type")
+
+    def test_unsupported_throws_match_digit_separators(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "core/shader/recompiler/Ir/Separator.cpp"
+            path.parent.mkdir(parents=True)
+            path.write_text("void a() {}\n"
+                            "void b() { throw std::runtime_error(\"unsupported \" + std::to_string(1'024)); }\n",
+                            encoding="utf-8")
+            sites = shader_scan.unsupported_throws(shader_scan.read_tree(directory))
+        self.assertEqual([(s["file"], s["line"]) for s in sites], [("Ir/Separator.cpp", 2)])
+
+    def test_unsupported_throws_keep_digit_separators_apart_from_character_literals(self):
+        for call in ("make_error(1'024, ';', \"unsupported\")", "make_error(0xFF'FF, u8';', L';', \"unsupported\")",
+                     "make_error(u8'a', 'b', \"unsupported;\")"):
+            with self.subTest(call=call), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "core/shader/recompiler/Ir/Separator.cpp"
+                path.parent.mkdir(parents=True)
+                path.write_text(f"void b() {{ throw {call}; }}\n", encoding="utf-8")
+                sites = shader_scan.unsupported_throws(shader_scan.read_tree(directory))
+                self.assertEqual([(s["file"], s["line"]) for s in sites], [("Ir/Separator.cpp", 1)])
+
+    def test_throw_scan_of_unterminated_digit_runs_finishes_quickly(self):
+        for text in ("throw " + " ".join("0" * 40), "throw " + " ".join(["12'34"] * 40), "throw " + " ".join(["0x1F"] * 40)):
+            with self.subTest(text=text[:16]):
+                start = time.perf_counter()
+                self.assertIsNone(shader_scan.THROW.search(text))
+                self.assertLess(time.perf_counter() - start, 1)
 
     def test_a_missing_opcode_table_stops_the_scan_naming_it(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -501,6 +546,67 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertEqual(out, "")
             self.assertIn("no SOP1 opcode table", err)
+
+
+class StripCommentsTests(unittest.TestCase):
+    def test_strip_comments_blanks_comments_and_keeps_strings(self):
+        source = 'int a; // gone\n/* gone too */ int b; const char* s = "// kept";\n'
+        cleaned = shader_scan.strip_comments(source)
+        self.assertIn("int a;", cleaned)
+        self.assertIn("int b;", cleaned)
+        self.assertNotIn("gone", cleaned)
+        self.assertIn('"// kept"', cleaned)
+        self.assertEqual(cleaned.count("\n"), source.count("\n"))
+
+
+class SkipLiteralTests(unittest.TestCase):
+    def test_skip_literal_honours_escapes(self):
+        source = 'x"ab\\"c"y'
+        self.assertEqual(source[shader_scan.skip_literal(source, 1)], '"')
+        self.assertEqual(shader_scan.skip_literal(source, 1), len(source) - 2)
+
+
+class FunctionBodyTests(unittest.TestCase):
+    def test_function_body_returns_text_between_braces(self):
+        source = "int f(int x) { return 1; }\nint g() { }\n"
+        self.assertEqual(shader_scan.function_body(source, "f"), " return 1; ")
+        self.assertIsNone(shader_scan.function_body(source, "missing"))
+
+
+class ArrayAndCaseTests(unittest.TestCase):
+    def test_array_body_and_case_names(self):
+        source = "static const int arr[] = { 1, 2 };"
+        self.assertEqual(shader_scan.array_body(source, "arr"), " 1, 2 ")
+        body = "case Kind::A: case Kind::B: case Other::C:"
+        self.assertEqual(shader_scan.case_names(body, "Kind"), {"A", "B"})
+class ValueHelperTests(unittest.TestCase):
+    def test_need_returns_a_value_and_refuses_none(self):
+        self.assertEqual(shader_scan.need(3, "count"), 3)
+        with self.assertRaisesRegex(shader_scan.ScanError, "no count"):
+            shader_scan.need(None, "count")
+
+    def test_throw_areas_counts_sites_by_first_path_part_most_first(self):
+        sites = [{"file": "a/x.cpp"}, {"file": "a/y.cpp"}, {"file": "b.cpp"}]
+        self.assertEqual(shader_scan.throw_areas(sites),
+                         [{"name": "a", "count": 2}, {"name": "Recompiler", "count": 1}])
+
+    def test_classify_maps_flat_and_own_encoding_tags(self):
+        self.assertEqual(shader_scan.classify("ENC_FLAT_GLBL", "x"), ("GLOBAL", "base"))
+        self.assertEqual(shader_scan.classify("ENC_FLAT_SCRATCH", "x"), ("SCRATCH", "base"))
+        self.assertEqual(shader_scan.classify("ENC_SMEM", "x"), ("SMEM", "base"))
+        self.assertIsNone(shader_scan.classify("OTHER", "x"))
+
+    def test_classify_reads_dpp_forms_of_vector_encodings(self):
+        self.assertEqual(shader_scan.classify("VOP2_VOP_DPP16", "x"), ("VOP2", "dpp16"))
+        self.assertEqual(shader_scan.classify("VOPC_VOP_DPP8", "x"), ("VOPC", "dpp8"))
+class BodyAfterTests(unittest.TestCase):
+    def test_body_after_returns_the_text_between_the_matching_braces(self):
+        self.assertEqual(shader_scan.body_after('int f() { return 1; }', re.compile(r'int f\(\)')), ' return 1; ')
+        self.assertEqual(shader_scan.body_after('int f() { if (a) { b(); } }', re.compile(r'int f\(\)')), ' if (a) { b(); } ')
+
+    def test_body_after_is_none_without_a_header_or_a_body(self):
+        self.assertIsNone(shader_scan.body_after('int g();', re.compile(r'int g\(\)')))
+        self.assertIsNone(shader_scan.body_after('x', re.compile(r'int h\(')))
 
 
 if __name__ == "__main__":

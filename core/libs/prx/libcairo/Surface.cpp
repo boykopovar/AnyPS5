@@ -66,7 +66,7 @@ int APS5_VABI cairo_image_surface_get_stride(CairoSurface* surface) {
 
 CairoSurface* APS5_VABI cairo_surface_create_similar(CairoSurface* other, int content,
                                                      int width, int height) {
-    if (!other) NotImplemented_nid_no_patch(__func__);
+    if (!other) GuestFault_nid_no_patch(__func__);
     return Guest(aps5_cairo_surface_create_similar(Backend(other), static_cast<cairo_content_t>(content),
                                                    width, height));
 }
@@ -74,7 +74,7 @@ CairoSurface* APS5_VABI cairo_surface_create_similar(CairoSurface* other, int co
 CairoSurface* APS5_VABI cairo_surface_create_for_rectangle(CairoSurface* target,
                                                            double x, double y,
                                                            double width, double height) {
-    if (!target) NotImplemented_nid_no_patch(__func__);
+    if (!target && !(width < 0 || height < 0)) GuestFault_nid_no_patch(__func__);
     return Guest(aps5_cairo_surface_create_for_rectangle(Backend(target), x, y, width, height));
 }
 
@@ -83,6 +83,10 @@ CairoSurface* APS5_VABI cairo_surface_reference(CairoSurface* surface) {
 }
 
 void APS5_VABI cairo_surface_destroy(CairoSurface* surface) {
+    aps5_cairo_surface_destroy(Backend(surface));
+}
+
+void CairoSurfaceDestroy_nid_no_patch(CairoSurface* surface) {
     aps5_cairo_surface_destroy(Backend(surface));
 }
 

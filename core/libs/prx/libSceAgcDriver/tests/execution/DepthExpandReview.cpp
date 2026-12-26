@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
@@ -30,6 +31,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -79,6 +81,13 @@ alignas(256) constexpr std::array<std::uint32_t, 4> PixelCode{
 constexpr std::array<std::uint32_t, 10> LoadCode{
     0x34020084u, 0xe0381000u, 0x80000201u, 0xbf8c3f70u, 0xf0001f08u, 0x00020602u, 0xbf8c3f70u, 0xe0781000u, 0x80010601u, 0xbf810000u,
 };
+
+alignas(256) constexpr std::array<std::uint32_t, 40> HtileHiZWholeWordCode{
+    0xbfa00002u, 0xd7460008u, 0x04010a05u, 0xe0382000u, 0x80000008u, 0xbf8c3f70u, 0x360e048fu, 0x3612068fu,
+    0x360c028fu, 0x360a008fu, 0x7d840ef9u, 0x06868680u, 0x7d8412f9u, 0x06868880u, 0x7d840cf9u, 0x06868a80u,
+    0x7d840a80u, 0xd5010006u, 0x00180902u, 0xd5010007u, 0x00200903u, 0xd5010005u, 0x00280901u, 0xd5010004u,
+    0x01a80900u, 0x7d8a04f9u, 0x06068406u, 0x7d8a0707u, 0x7d8a02f9u, 0x06068605u, 0x7d8a00f9u, 0x06068804u,
+    0x88ea6a04u, 0x88ea6a06u, 0x88ea6a08u, 0xbefe046au, 0xbf880002u, 0xe0782000u, 0x80000408u, 0xbf810000u};
 
 constexpr std::array<std::uint32_t, 8> BufferLoadCode{
     0x34020082u, 0xe0301000u, 0x80000201u, 0xbf8c3f70u, 0x34020084u, 0xe0701000u, 0x80010201u, 0xbf810000u,
@@ -232,6 +241,7 @@ struct DrawState {
     std::uint64_t stencilWriteBase = 0;
     const Triangle* vertices = &Gradient;
     bool pixelShader = false;
+    std::uint32_t width = Width;
 };
 
 DrawState DepthDrawn(const Surfaces& surfaces, const Triangle& vertices, std::uint32_t stencilInfo = StencilInfo) {
@@ -253,17 +263,17 @@ DrawState Expand(std::uint64_t writeBase, std::uint32_t stencilInfo = StencilInf
 }
 
 std::vector<std::uint32_t> Draw(const Surfaces& surfaces, const DrawState& state) {
-    const auto extent = (Height << 16u) | Width;
+    const auto extent = (Height << 16u) | state.width;
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
         {0x2d5, 0x2000}, {0x1b6, 0}, {0x203, 0}, {0x2dc, 0xaa00}, {0x293, 0},
         {0x80, 0}, {0x8d, 0}, {0x83, 0xffff}, {0x8c, 0xa}, {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
         {0x206, 0x43f}, {0x204, 0x80000}, {0x205, 0x240}, {0x8f, 0}, {0x202, ColorDisabled},
         {0x1c4, 0}, {0x1c5, 0}, {0x1c3, 4}, {0x207, 0}, {0xc, 0}, {0x81, 0x80000000}, {0x90, 0x80000000}, {0x94, 0x80000000},
         {0xb4, 0}, {0xb5, std::bit_cast<std::uint32_t>(1.0f)}, {0x114, 0}, {0x113, std::bit_cast<std::uint32_t>(1.0f)},
-        {0x10f, std::bit_cast<std::uint32_t>(Width / 2.0f)}, {0x110, std::bit_cast<std::uint32_t>(Width / 2.0f)},
+        {0x10f, std::bit_cast<std::uint32_t>(state.width / 2.0f)}, {0x110, std::bit_cast<std::uint32_t>(state.width / 2.0f)},
         {0x111, std::bit_cast<std::uint32_t>(Height / 2.0f)}, {0x112, std::bit_cast<std::uint32_t>(Height / 2.0f)},
         {0xd, extent}, {0x82, extent}, {0x91, extent}, {0x95, extent},
-        {0x002, state.view}, {0x007, ((Height - 1u) << 16u) | (Width - 1u)}, {0x00a, 0}, {0x00b, std::bit_cast<std::uint32_t>(1.0f)},
+        {0x002, state.view}, {0x007, ((Height - 1u) << 16u) | (state.width - 1u)}, {0x00a, 0}, {0x00b, std::bit_cast<std::uint32_t>(1.0f)},
         {0x010, state.zInfo}, {0x011, state.stencilInfo}, {0x201, 0}, {0x10b, state.stencilControl}, {0x10c, state.stencilReference}, {0x10d, 0},
         {0x000, state.renderControl}, {0x200, state.depthControl},
         {0x8e, state.pixelShader ? 0xffffffffu : 0u}, {0x2f8, 0u}, {0x292, 2u},
@@ -651,6 +661,68 @@ void SecondSlice(TexelReader& reader) {
     std::puts("  slice 0 of the write base still holds what the CPU wrote");
 }
 
+Surfaces NewLiveSurface(TexelReader& reader, bool stencil, std::uint32_t width, const std::string& what, bool readStencil = true, std::uint32_t zInfo = ZInfo) {
+    const auto live = NewSurfaces();
+    auto draw = DepthDrawn(live, Gradient, stencil ? StencilInfo : NoStencilInfo);
+    draw.width = width;
+    draw.zInfo = zInfo;
+    if (stencil) {
+        draw.depthControl = StencilReplaceAlways;
+        draw.stencilControl = StencilPassReplace;
+        draw.stencilReference = StencilValue | (0xffu << 8u) | (0xffu << 16u);
+    }
+    Submit(Draw(live, draw), what + ": depth draw into the surface at the write base");
+    if (stencil && readStencil) RequireSame(reader.Read(live.stencil, Format8Uint, what + ": stencil at the write base"), std::vector<std::uint32_t>(Texels, StencilValue), what + ": stencil drawn at the write base");
+    return live;
+}
+
+void LiveSurfaceCovered(TexelReader& reader, bool liveStencil, bool readStencil = true) {
+    const auto name = std::string(!liveStencil ? "covered live depth surface" : readStencil ? "covered live depth and stencil surface" : "covered live depth and unread stencil surface");
+    std::puts(!liveStencil ? "an expand whose write base holds a live depth-only surface it covers whole" : readStencil ? "an expand whose write base holds a live depth and stencil surface it covers whole" : "an expand whose write base holds a live depth and stencil surface it covers whole, its stencil plane never read before the expand");
+    const auto live = NewLiveSurface(reader, liveStencil, Width, name, readStencil);
+    const auto surfaces = NewSurfaces();
+    Submit(Draw(surfaces, DepthDrawn(surfaces, SecondGradient)), name + ": depth draw into the read surface");
+    Submit(Draw(surfaces, Expand(live.depth)), name + ": DB expand");
+    const auto depth = RequireDepth(reader, surfaces.depth, SecondGradient, name + ": read base");
+    RequireExpanded(reader, live.depth, depth, name);
+    if (!liveStencil) return;
+    RequireSame(reader.Read(live.stencil, Format8Uint, name + ": stencil plane of the retired surface"), std::vector<std::uint32_t>(Texels, StencilValue), name + ": stencil plane of the retired surface");
+    std::vector<std::byte> raw(static_cast<std::size_t>(DepthSliceBytes({Width, Height}, 1u)));
+    AgcDriver::GuestMemory::Read(live.stencil, raw);
+    RequireSame(Detiled(live.stencil, raw, Format8Uint, 1u), std::vector<std::uint32_t>(Texels, StencilValue), name + ": raw read of the retired surface's stencil plane");
+}
+
+void RequireRefused(const Surfaces& surfaces, const DrawState& expand, std::string_view reason, const std::string& name) {
+    bool refused = false;
+    try {
+        Submit(Draw(surfaces, expand), name + ": DB expand");
+    } catch (const std::exception& error) {
+        refused = std::string_view(error.what()).find(reason) != std::string_view::npos;
+        if (!refused) throw;
+    }
+    std::printf("  %s: the expand %s\n", name.c_str(), refused ? "is refused" : "ran");
+    Require(refused, "depth expand review: " + name + ": the expand was not refused");
+}
+
+void LiveSurfacePartlyCovered(TexelReader& reader) {
+    std::puts("an expand whose write base holds a wider live depth surface");
+    const auto live = NewLiveSurface(reader, false, Width + 32u, "partly covered live surface");
+    const auto surfaces = NewSurfaces();
+    Submit(Draw(surfaces, DepthDrawn(surfaces, SecondGradient)), "partly covered live surface: depth draw into the read surface");
+    RequireRefused(surfaces, Expand(live.depth), "into a live depth surface it does not cover", "partly covered live surface");
+}
+
+void LiveStencilPlaneOnly(TexelReader& reader, bool d16) {
+    const auto name = std::string(d16 ? "live 16-bit depth stencil plane" : "live stencil plane");
+    std::puts(d16 ? "an expand whose stencil write base holds the stencil plane of a live Z_16 surface with drawn depth at another base" : "an expand whose stencil write base holds the stencil plane of a live surface with drawn depth at another base");
+    const auto live = NewLiveSurface(reader, true, Width, name, true, d16 ? Z16Info : ZInfo);
+    const auto surfaces = NewSurfaces();
+    Submit(Draw(surfaces, DepthDrawn(surfaces, SecondGradient)), name + ": depth draw into the read surface");
+    auto expand = Expand(NewPlane());
+    expand.stencilWriteBase = live.stencil;
+    RequireRefused(surfaces, expand, "into the stencil plane of a live depth surface whose host-only depth it does not write", name);
+}
+
 void StencilMoved(TexelReader& reader, bool depthMoves) {
     const auto name = std::string(depthMoves ? "depth and stencil expand" : "stencil-only expand");
     std::puts(depthMoves ? "an out-of-place expand of the depth and stencil planes" : "an out-of-place expand of the stencil plane alone, the depth plane in place");
@@ -687,12 +759,64 @@ void StencilMoved(TexelReader& reader, bool depthMoves) {
 
 }
 
-int main() {
+void HtileHiZPatchThroughDispatch() {
+    const auto surfaces = NewSurfaces();
+    Submit(Draw(surfaces, DepthDrawn(surfaces, Gradient, NoStencilInfo)), "HTILE Hi-Z patch dispatch: first depth draw");
+    auto* kernel = NewBlock(Block);
+    std::memcpy(kernel, HtileHiZWholeWordCode.data(), sizeof(HtileHiZWholeWordCode));
+    constexpr auto records = static_cast<std::uint32_t>(Block / 16u);
+    const std::array<std::uint32_t, 5> userData{static_cast<std::uint32_t>(surfaces.htile), (static_cast<std::uint32_t>(surfaces.htile >> 32u) & 0xffffu) | (16u << 16u), records, 0x01016facu, 0u};
+    std::vector<std::uint32_t> words;
+    const auto code = Address(kernel);
+    SetRegister(words, SetShReg, 0x20c, static_cast<std::uint32_t>(code >> 8u));
+    SetRegister(words, SetShReg, 0x20d, static_cast<std::uint32_t>(code >> 40u) & 0xffu);
+    SetRegister(words, SetShReg, 0x207, 32u);
+    SetRegister(words, SetShReg, 0x208, 1u);
+    SetRegister(words, SetShReg, 0x209, 1u);
+    SetRegister(words, SetShReg, 0x213, (static_cast<std::uint32_t>(userData.size()) << 1u) | (1u << 7u));
+    for (std::uint32_t i = 0; i < userData.size(); ++i) SetRegister(words, SetShReg, 0x240 + i, userData[i]);
+    words.insert(words.end(), {0xc0000000u | (3u << 16u) | (DispatchDirect << 8u), records / 32u, 1u, 1u, 1u});
+    const auto draw = Draw(surfaces, DepthDrawn(surfaces, SecondGradient, NoStencilInfo));
+    words.insert(words.end(), draw.begin(), draw.end());
+    const auto before = HtileHiZPatchCounts();
+    const auto waits = Recorder::HookWaits();
+    Submit(std::move(words), "HTILE Hi-Z patch dispatch: the patch and a depth draw in one DCB");
+    const auto after = HtileHiZPatchCounts();
+    const bool waited = Recorder::HookWaits() != waits;
+    std::printf("an HTILE Hi-Z patch sent through the PM4 dispatch path, then a depth draw: %llu matched, %llu after-states registered, %llu binds took one, waited=%d\n", static_cast<unsigned long long>(after.matched - before.matched), static_cast<unsigned long long>(after.registered - before.registered), static_cast<unsigned long long>(after.taken - before.taken), waited);
+    Require(after.matched == before.matched + 1u && after.registered == before.registered + 1u && after.taken == before.taken + 1u && !waited, "an HTILE Hi-Z patch sent through the PM4 dispatch path did not register its after-state for the next depth bind, or that bind waited for the GPU");
+}
+
+int main(int argc, char** argv) {
     try {
         if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
         Register(VertexShader, VertexCode.data(), sizeof(VertexCode), 2);
         Register(PixelShader, PixelCode.data(), sizeof(PixelCode), 1);
         TexelReader reader;
+        if (argc > 1 && std::string_view(argv[1]) == "--partly-covered-live") {
+            LiveSurfacePartlyCovered(reader);
+            std::puts("depth expand review refusal test passed");
+            std::fflush(stdout);
+#ifdef _WIN32
+            TerminateProcess(GetCurrentProcess(), 0);
+#endif
+            std::_Exit(0);
+        }
+        if (argc > 1 && (std::string_view(argv[1]) == "--live-stencil-plane" || std::string_view(argv[1]) == "--live-d16-stencil-plane")) {
+            LiveStencilPlaneOnly(reader, std::string_view(argv[1]) == "--live-d16-stencil-plane");
+            std::puts("depth expand review refusal test passed");
+            std::fflush(stdout);
+#ifdef _WIN32
+            TerminateProcess(GetCurrentProcess(), 0);
+#endif
+            std::_Exit(0);
+        }
+        if (argc > 1 && std::string_view(argv[1]) == "--htile-hiz-patch-dispatch") {
+            HtileHiZPatchThroughDispatch();
+            AgcDriverShutdown_nid_postfix();
+            std::puts("depth expand review HTILE Hi-Z patch dispatch test passed");
+            return 0;
+        }
         DepthOnlySurface(reader);
         StencilKept(reader);
         InPlaceUnchanged(reader);
@@ -705,6 +829,9 @@ int main() {
         SecondSlice(reader);
         StencilMoved(reader, true);
         StencilMoved(reader, false);
+        LiveSurfaceCovered(reader, false);
+        LiveSurfaceCovered(reader, true);
+        LiveSurfaceCovered(reader, true, false);
         AgcDriverShutdown_nid_postfix();
         std::puts("depth expand review tests passed");
         return 0;

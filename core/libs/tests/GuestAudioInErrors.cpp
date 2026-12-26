@@ -9,7 +9,9 @@
 #include <cstdlib>
 #include <exception>
 #include <source_location>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -24,8 +26,10 @@ namespace {
 
 constexpr int UserId = 0x10000000;
 constexpr int InvalidHandle = static_cast<int>(0x80260101);
+constexpr int InvalidParam = static_cast<int>(0x80260106);
 constexpr int InvalidPointer = static_cast<int>(0x80260105);
 constexpr int InvalidState = static_cast<int>(0x80260109);
+constexpr int InvalidDevice = static_cast<int>(0x8026010F);
 constexpr int TestErrno = EBUSY;
 
 void ClobberErrnoHook(std::uintptr_t, std::size_t) {
@@ -63,6 +67,16 @@ bool Throws(Call call) {
         call();
     } catch (const std::exception&) {
         return true;
+    }
+    return false;
+}
+
+template <typename Call>
+bool Faults(Call call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
     }
     return false;
 }
@@ -141,7 +155,6 @@ void TestHandleStatusInfo(const GuardPage& guard) {
 
 void TestGainErrors(const GuardPage& guard) {
     float* const badPointers[] = {
-        nullptr,
         reinterpret_cast<float*>(static_cast<std::uintptr_t>(0x10)),
         static_cast<float*>(guard.Unreadable()),
         static_cast<float*>(guard.ReadOnly()),
@@ -151,9 +164,8 @@ void TestGainErrors(const GuardPage& guard) {
         float gain = -2.5f;
         ExpectErrno([&] { return sceAudioInGetGain(badHandle, &gain); }, InvalidHandle);
         Require(gain == 1.0f);
-        for (float* pointer : badPointers) {
-            ExpectErrno([&] { return sceAudioInGetGain(badHandle, pointer); }, InvalidPointer);
-        }
+        ExpectErrno([&] { return sceAudioInGetGain(badHandle, nullptr); }, InvalidPointer);
+        for (float* pointer : badPointers) Require(Faults([&] { sceAudioInGetGain(badHandle, pointer); }));
     }
 
     const int handle = sceAudioInOpen(UserId, 0, 0, 128, 48000, 2);
@@ -161,17 +173,15 @@ void TestGainErrors(const GuardPage& guard) {
     float gain = 0.0f;
     ExpectErrno([&] { return sceAudioInGetGain(handle, &gain); }, 0);
     Require(gain == 1.0f);
-    for (float* pointer : badPointers) {
-        ExpectErrno([&] { return sceAudioInGetGain(handle, pointer); }, InvalidPointer);
-    }
+    ExpectErrno([&] { return sceAudioInGetGain(handle, nullptr); }, InvalidPointer);
+    for (float* pointer : badPointers) Require(Faults([&] { sceAudioInGetGain(handle, pointer); }));
 
     Require(sceAudioInClose(handle) == 0);
     gain = 0.25f;
     ExpectErrno([&] { return sceAudioInGetGain(handle, &gain); }, InvalidState);
     Require(gain == 1.0f);
-    for (float* pointer : badPointers) {
-        ExpectErrno([&] { return sceAudioInGetGain(handle, pointer); }, InvalidPointer);
-    }
+    ExpectErrno([&] { return sceAudioInGetGain(handle, nullptr); }, InvalidPointer);
+    for (float* pointer : badPointers) Require(Faults([&] { sceAudioInGetGain(handle, pointer); }));
 }
 
 void TestInputErrors(const GuardPage& guard) {
@@ -204,6 +214,21 @@ void TestInputErrors(const GuardPage& guard) {
     Require(sceAudioInClose(handle) == 0);
     ExpectErrno([&] { return sceAudioInInput(handle, nullptr); }, InvalidState);
     ExpectErrno([&] { return sceAudioInInput(handle, buffer.data()); }, InvalidState);
+}
+
+void TestDeviceTypeGates() {
+    for (const int type : {-2, -1, 0, 5, 8, 32, 33}) {
+        ExpectErrno([&] { return sceAudioInSetUserMute(type, 8, 1); }, InvalidDevice);
+        ExpectErrno([&] { return sceAudioInSetDeviceMuteStatus(type, 8, 1); }, InvalidDevice);
+    }
+
+    for (const int type : {-2, -1, 0, 5, 6}) {
+        ExpectErrno([&] { return sceAudioInSetMicLevel(type, 8, 50, 0, 0); }, InvalidDevice);
+        ExpectErrno([&] { return sceAudioInSetMicrophoneLevel(type, 8, 50, 0); }, InvalidDevice);
+    }
+
+    ExpectErrno([&] { return sceAudioInSetMicLevel(-1, 8, 101, 0, 0); }, InvalidParam);
+    ExpectErrno([&] { return sceAudioInSetMicrophoneLevel(5, 8, 101, 0); }, InvalidParam);
 }
 
 void TestConcurrentHandleStatusInfo() {
@@ -245,6 +270,7 @@ int main() {
         TestHandleStatusInfo(guard);
         TestGainErrors(guard);
         TestInputErrors(guard);
+        TestDeviceTypeGates();
     }
     TestConcurrentHandleStatusInfo();
     std::puts("AudioIn error and errno tests passed");

@@ -6,12 +6,24 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 namespace {
 
 void ClobberErrno(std::uintptr_t, std::size_t) { errno = 99; }
 
 void Require(bool value) { if (!value) std::abort(); }
+
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
 
 void VerifyParamFields(const std::uint8_t* data) {
     for (std::size_t index = 0; index < 0x10; ++index) Require(data[index] == 0);
@@ -55,9 +67,9 @@ int main() {
     errno = EIO;
     sceEditMp4InitializeParam(nullptr);
     Require(errno == EIO);
-    sceEditMp4InitializeParam(reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x10)));
+    Require(Faults([] { sceEditMp4InitializeParam(reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x10))); }, "sceEditMp4InitializeParam"));
     Require(errno == EIO);
-    sceEditMp4InitializeParam(reinterpret_cast<void*>(~std::uintptr_t{0}));
+    Require(Faults([] { sceEditMp4InitializeParam(reinterpret_cast<void*>(~std::uintptr_t{0})); }, "sceEditMp4InitializeParam"));
     Require(errno == EIO);
 
     Require(sceEditMp4QueryMemSize() == 0x387d30);
@@ -103,6 +115,10 @@ int main() {
     Require(sceEditMp4Initialize(nullptr, nullptr) == nullArgument);
     errno = 71;
     Require(sceEditMp4Initialize(param.data(), &handleOut) == invalidParam);
+    Require(errno == 71);
+    Require(sceEditMp4Initialize(reinterpret_cast<const void*>(std::uintptr_t{0x10}), &handleOut) == invalidParam);
+    Require(errno == 71);
+    Require(sceEditMp4Initialize(reinterpret_cast<const void*>(~std::uintptr_t{0}), &handleOut) == invalidParam);
     Require(errno == 71);
     Require(handleOut == 0x1234);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);

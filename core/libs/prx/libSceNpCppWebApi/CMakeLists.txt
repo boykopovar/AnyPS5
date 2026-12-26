@@ -1,6 +1,52 @@
 add_library(libSceNpCppWebApi SHARED EXCLUDE_FROM_ALL Export.cpp)
 target_include_directories(libSceNpCppWebApi PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(libSceNpCppWebApi PRIVATE libc libkernel)
 configure_windows_unwind(libSceNpCppWebApi)
+target_sources(libSceNpCppWebApi PRIVATE StringSubstrings.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_np_cpp_web_api_native_accessors_tests ${LIBS_INCLUDE_DIR}/tests/GuestNpCppWebApiNativeAccessors.cpp)
+    target_include_directories(guest_np_cpp_web_api_native_accessors_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_np_cpp_web_api_native_accessors_tests PRIVATE libSceNpCppWebApi libc)
+    configure_windows_unwind(guest_np_cpp_web_api_native_accessors_tests)
+    add_test(NAME guest_np_cpp_web_api_native_accessors COMMAND guest_np_cpp_web_api_native_accessors_tests)
+    set_tests_properties(guest_np_cpp_web_api_native_accessors PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_np_cpp_web_api_native_accessors PROPERTIES
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_np_cpp_web_api_session_fields_tests NO_RUNTIME_DLL_STAGING
+        ${LIBS_INCLUDE_DIR}/tests/GuestNpCppWebApiSessionFields.cpp)
+    target_include_directories(guest_np_cpp_web_api_session_fields_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_np_cpp_web_api_session_fields_tests PRIVATE ${CMAKE_DL_LIBS})
+    configure_windows_unwind(guest_np_cpp_web_api_session_fields_tests)
+    add_custom_target(guest_np_cpp_web_api_session_field_modules DEPENDS
+        ${PATCHED_DIR}/libSceNpCppWebApi.prx ${PATCHED_DIR}/libkernel.prx ${LIBC_PATCHED})
+    add_dependencies(guest_np_cpp_web_api_session_fields_tests guest_np_cpp_web_api_session_field_modules)
+    add_test(NAME guest_np_cpp_web_api_session_fields COMMAND guest_np_cpp_web_api_session_fields_tests
+        ${PATCHED_DIR}/libSceNpCppWebApi.prx)
+    set_tests_properties(guest_np_cpp_web_api_session_fields PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_np_cpp_web_api_session_fields PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:${PATCHED_DIR}")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_np_cpp_web_api_native_iterators_tests ${LIBS_INCLUDE_DIR}/tests/GuestNpCppWebApiNativeIterators.cpp)
+    target_include_directories(guest_np_cpp_web_api_native_iterators_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_np_cpp_web_api_native_iterators_tests PRIVATE libSceNpCppWebApi libc)
+    configure_windows_unwind(guest_np_cpp_web_api_native_iterators_tests)
+    add_test(NAME guest_np_cpp_web_api_native_iterators COMMAND guest_np_cpp_web_api_native_iterators_tests)
+    set_tests_properties(guest_np_cpp_web_api_native_iterators PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_np_cpp_web_api_native_iterators PROPERTIES
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
 
 if(BUILD_TESTING)
     add_test_executable(guest_np_cpp_web_api_product_tests ${LIBS_INCLUDE_DIR}/tests/GuestNpCppWebApiProduct.cpp)
@@ -50,7 +96,7 @@ if(BUILD_TESTING)
     endif()
     add_test_executable(guest_np_cpp_web_api_string_tests ${LIBS_INCLUDE_DIR}/tests/GuestNpCppWebApiString.cpp)
     target_include_directories(guest_np_cpp_web_api_string_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_np_cpp_web_api_string_tests PRIVATE libSceNpCppWebApi libc)
+    target_link_libraries(guest_np_cpp_web_api_string_tests PRIVATE libSceNpCppWebApi libc libkernel)
     configure_windows_unwind(guest_np_cpp_web_api_string_tests)
     add_test(NAME guest_np_cpp_web_api_string COMMAND guest_np_cpp_web_api_string_tests)
     add_test_executable(guest_np_cpp_web_api_title_cloud_storage_tests ${LIBS_INCLUDE_DIR}/tests/GuestNpCppWebApiTitleCloudStorage.cpp)
@@ -76,19 +122,21 @@ if(BUILD_TESTING)
         set_tests_properties(guest_np_cpp_web_api_string guest_np_cpp_web_api_alias_append
             guest_np_cpp_web_api_alias_string_vector guest_np_cpp_web_api_alias_intrusive_vector
             guest_np_cpp_web_api_binary
-            PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+            PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
 endif()
 
 if(BUILD_TESTING)
     add_test_executable(guest_np_cpp_web_api_activities_tests ${LIBS_INCLUDE_DIR}/tests/GuestNpCppWebApiActivities.cpp)
     target_include_directories(guest_np_cpp_web_api_activities_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_np_cpp_web_api_activities_tests PRIVATE libSceNpCppWebApi libc)
+    target_link_libraries(guest_np_cpp_web_api_activities_tests PRIVATE libSceNpCppWebApi libc libkernel)
     configure_windows_unwind(guest_np_cpp_web_api_activities_tests)
     add_test(NAME guest_np_cpp_web_api_activities COMMAND guest_np_cpp_web_api_activities_tests)
     if(WIN32)
         set_tests_properties(guest_np_cpp_web_api_activities
-            PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+            PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
 endif()
 

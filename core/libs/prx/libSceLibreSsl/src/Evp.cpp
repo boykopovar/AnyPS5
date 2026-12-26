@@ -179,6 +179,7 @@
 #include <stdexcept>
 #include <string>
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace {
 static_assert(sizeof(EvpMd) == 120);
@@ -215,24 +216,24 @@ constexpr int TooLarge = 164;
 
 template <typename T>
 void CopyGuestInPreservingErrno(const void* guestAddress, T& hostValue, const char* caller) {
-    const int savedErrno = errno;
     const bool ok = GuestCopyIn_nid_no_patch(&hostValue, guestAddress, sizeof(T));
-    errno = savedErrno;
     if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
 }
 
 void RequireGuestWritablePreservingErrno(void* guestAddress, std::size_t bytes, const char* caller) {
     const int savedErrno = errno;
-    const bool ok = GuestWritable_nid_no_patch(guestAddress, bytes);
+    bool ok = false;
+    {
+        const GuestArena::HostWrite write(guestAddress, bytes);
+        ok = write.Open() && GuestWritable_nid_no_patch(guestAddress, bytes);
+    }
     errno = savedErrno;
     if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
 }
 
 template <typename T>
 void CopyGuestOutPreservingErrno(void* guestAddress, const T& hostValue, const char* caller) {
-    const int savedErrno = errno;
     const bool ok = GuestCopyOut_nid_no_patch(guestAddress, &hostValue, sizeof(T));
-    errno = savedErrno;
     if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
 }
 
@@ -309,7 +310,7 @@ int Fail(int reason) {
 }
 
 template<class TContext> TContext& RequireContext(TContext* context, const char* function) {
-    if (!context) throw std::invalid_argument(std::string(function) + ": null context");
+    if (!context) GuestFault_nid_no_patch(function);
     return *context;
 }
 

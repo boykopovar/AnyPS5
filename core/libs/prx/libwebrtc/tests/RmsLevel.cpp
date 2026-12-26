@@ -1,4 +1,5 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -7,6 +8,7 @@
 #include <unistd.h>
 #endif
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -40,72 +42,6 @@ template<typename TAction> void RequireInvalidArgument(TAction action, std::sour
         return;
     }
     Require(false, location);
-}
-
-bool Cleared(const WebRtcRmsLevel& level) {
-    return level.sumSquare == 0.f && level.sampleCount == 0 && level.maxSumSquare == 0.f && !level.hasBlockSize;
-}
-
-WebRtcRmsLevel Constructed() {
-    WebRtcRmsLevel level;
-    std::memset(&level, 0x5a, sizeof(level));
-    construct(&level);
-    return level;
-}
-
-void Analyze(WebRtcRmsLevel& level, const std::vector<std::int16_t>& samples) {
-    analyze(&level, samples.data(), samples.size());
-}
-
-void TestConstruct() {
-    auto level = Constructed();
-    Require(Cleared(level));
-    Require(average(&level) == 127);
-    Require(Cleared(level));
-    destroy(&level);
-}
-
-void TestLevels() {
-    auto level = Constructed();
-    Analyze(level, std::vector<std::int16_t>(160, 1000));
-    Require(level.sampleCount == 160 && level.hasBlockSize && level.blockSize == 160);
-    Require(level.sumSquare == 1.6e8f && level.maxSumSquare == 1.6e8f);
-    Analyze(level, std::vector<std::int16_t>(160, 0));
-    Require(level.sampleCount == 320 && level.sumSquare == 1.6e8f && level.maxSumSquare == 1.6e8f);
-    Require(average(&level) == 33);
-    Require(Cleared(level));
-
-    Analyze(level, std::vector<std::int16_t>(160, 1000));
-    Require(average(&level) == 30);
-    Analyze(level, std::vector<std::int16_t>(160, 1));
-    Require(average(&level) == 90);
-    std::vector<std::int16_t> fullScale(160);
-    for (std::size_t index = 0; index < fullScale.size(); ++index) fullScale[index] = index % 2 == 0 ? 32767 : -32767;
-    Analyze(level, fullScale);
-    Require(average(&level) == 0);
-    Analyze(level, std::vector<std::int16_t>(160, 0));
-    Require(average(&level) == 127);
-    std::vector<std::int16_t> faint(4800, 0);
-    faint[17] = 1;
-    Analyze(level, faint);
-    Require(average(&level) == 126);
-}
-
-void TestBlockSize() {
-    auto level = Constructed();
-    Analyze(level, std::vector<std::int16_t>(160, 1000));
-    analyze(&level, nullptr, 0);
-    Require(level.sampleCount == 160 && level.blockSize == 160);
-    Analyze(level, std::vector<std::int16_t>(80, 0));
-    Require(level.sampleCount == 80 && level.blockSize == 80 && level.sumSquare == 0.f && level.maxSumSquare == 0.f);
-    Require(average(&level) == 127);
-}
-
-void TestNull() {
-    RequireInvalidArgument([] { construct(nullptr); });
-    RequireInvalidArgument([] { destroy(nullptr); });
-    RequireInvalidArgument([] { analyze(nullptr, nullptr, 0); });
-    RequireInvalidArgument([] { average(nullptr); });
 }
 
 struct GuardedPage {
@@ -157,21 +93,122 @@ struct GuardedPage {
     }
 };
 
+bool Cleared(const WebRtcRmsLevel& level) {
+    return level.sumSquare == 0.f && level.sampleCount == 0 && level.maxSumSquare == 0.f && !level.hasBlockSize;
+}
+
+WebRtcRmsLevel* ConstructIn(GuardedPage& page) {
+    auto* level = page.As<WebRtcRmsLevel>();
+    std::memset(level, 0x5a, sizeof(*level));
+    construct(level);
+    return level;
+}
+
+void Analyze(WebRtcRmsLevel* level, const std::vector<std::int16_t>& samples) {
+    analyze(level, samples.data(), samples.size());
+}
+
+void TestConstruct() {
+    GuardedPage page;
+    auto* level = ConstructIn(page);
+    Require(Cleared(*level));
+    Require(average(level) == 127);
+    Require(Cleared(*level));
+    destroy(level);
+}
+
+void TestLevels() {
+    GuardedPage page;
+    auto* level = ConstructIn(page);
+    Analyze(level, std::vector<std::int16_t>(160, 1000));
+    Require(level->sampleCount == 160 && level->hasBlockSize && level->blockSize == 160);
+    Require(level->sumSquare == 1.6e8f && level->maxSumSquare == 1.6e8f);
+    Analyze(level, std::vector<std::int16_t>(160, 0));
+    Require(level->sampleCount == 320 && level->sumSquare == 1.6e8f && level->maxSumSquare == 1.6e8f);
+    Require(average(level) == 33);
+    Require(Cleared(*level));
+
+    Analyze(level, std::vector<std::int16_t>(160, 1000));
+    Require(average(level) == 30);
+    Analyze(level, std::vector<std::int16_t>(160, 1));
+    Require(average(level) == 90);
+    std::vector<std::int16_t> fullScale(160);
+    for (std::size_t index = 0; index < fullScale.size(); ++index) fullScale[index] = index % 2 == 0 ? 32767 : -32767;
+    Analyze(level, fullScale);
+    Require(average(level) == 0);
+    Analyze(level, std::vector<std::int16_t>(160, 0));
+    Require(average(level) == 127);
+    std::vector<std::int16_t> faint(4800, 0);
+    faint[17] = 1;
+    Analyze(level, faint);
+    Require(average(level) == 126);
+}
+
+void TestBlockSize() {
+    GuardedPage page;
+    auto* level = ConstructIn(page);
+    Analyze(level, std::vector<std::int16_t>(160, 1000));
+    analyze(level, nullptr, 0);
+    Require(level->sampleCount == 160 && level->blockSize == 160);
+    Analyze(level, std::vector<std::int16_t>(80, 0));
+    Require(level->sampleCount == 80 && level->blockSize == 80 && level->sumSquare == 0.f && level->maxSumSquare == 0.f);
+    Require(average(level) == 127);
+}
+
+void TestNull() {
+    RequireInvalidArgument([] { construct(nullptr); });
+    RequireInvalidArgument([] { destroy(nullptr); });
+    RequireInvalidArgument([] { analyze(nullptr, nullptr, 0); });
+    RequireInvalidArgument([] { average(nullptr); });
+}
+
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteSize = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
 void TestGuardedPointers() {
     {
         GuardedPage page;
         construct(page.As<WebRtcRmsLevel>());
         page.SetReadOnly();
         std::vector<std::int16_t> samples(160, 1000);
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(page.base);
+        g_expectedHostWriteSize = sizeof(WebRtcRmsLevel);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
         RequireInvalidArgument([&] { construct(page.As<WebRtcRmsLevel>()); });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+        g_expectedHostWriteHits = 0;
+        errno = 72;
         RequireInvalidArgument([&] { analyze(page.As<WebRtcRmsLevel>(), samples.data(), samples.size()); });
+        Require(g_expectedHostWriteHits == 1 && errno == 72);
+        g_expectedHostWriteHits = 0;
+        errno = 73;
         RequireInvalidArgument([&] { average(page.As<WebRtcRmsLevel>()); });
+        Require(g_expectedHostWriteHits == 1 && errno == 73);
     }
     {
         GuardedPage dataPage;
         dataPage.SetInaccessible();
-        auto level = Constructed();
-        RequireInvalidArgument([&] { analyze(&level, dataPage.As<const std::int16_t>(), 160); });
+        GuardedPage levelPage;
+        auto* level = ConstructIn(levelPage);
+        RequireInvalidArgument([&] { analyze(level, dataPage.As<const std::int16_t>(), 160); });
     }
 }
 

@@ -8,9 +8,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <new>
+#include <random>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -124,6 +126,21 @@ void alloc_exhaustion_and_gap_reuse() {
     DirectMemoryFree(0, kPool);
 }
 
+void alloc_past_a_long_used_run() {
+    const uint64_t prefix = 96 * 1024 * kPage;
+    int64_t a, b, c, d;
+    CHECK(DirectMemoryAlloc(0, kPool, prefix, 0, 1, &a) == 0 && a == 0);
+    CHECK(DirectMemoryAlloc(0, kPool, kPage, 0, 1, &b) == 0 && b == static_cast<int64_t>(prefix));
+    CHECK(DirectMemoryAlloc(0, kPool, prefix, 0, 1, &c) == 0 && c == static_cast<int64_t>(prefix + kPage));
+    DirectMemoryFree(b, kPage);
+    CHECK(DirectMemoryAlloc(0, kPool, 2 * kPage, 0, 1, &d) == 0 && d == static_cast<int64_t>(2 * prefix + kPage));
+    CHECK(DirectMemoryAlloc(0, static_cast<int64_t>(prefix), kPage, 0, 1, &d) == SCE_KERNEL_ERROR_EAGAIN);
+    CHECK(DirectMemoryAlloc(0, static_cast<int64_t>(2 * prefix + kPage), 2 * kPage, 0, 1, &d) == SCE_KERNEL_ERROR_EAGAIN);
+    CHECK(DirectMemoryAlloc(0, kPool, kPage, 0, 1, &d) == 0 && d == static_cast<int64_t>(prefix));
+    DirectMemoryFree(0, kPool);
+    CHECK(PoolEmpty());
+}
+
 void free_out_of_range_is_ignored() {
     int64_t a;
     CHECK(DirectMemoryAlloc(0, kPool, 4 * kPage, 0, 7, &a) == 0 && a == 0);
@@ -172,6 +189,104 @@ void alloc_skips_a_claimed_release() {
     CHECK(DirectMemoryAlloc(0, 4 * kPage, kPage, 0, 1, &b) == 0 && b == static_cast<int64_t>(kPage));
     DirectMemoryFree(0, kPool);
     CHECK(PoolEmpty());
+}
+
+void alloc_skips_a_long_used_run() {
+    constexpr uint64_t kRun = 16384;
+    int64_t a = -1;
+    bool placed = true;
+    for (uint64_t i = 0; i < kRun; ++i) placed = placed && DirectMemoryAlloc(0, kPool, kPage, 0, 1, &a) == 0 && a == static_cast<int64_t>(i * kPage);
+    CHECK(placed);
+    CHECK(DirectMemoryAlloc(0, kPool, 4 * kPage, 0, 1, &a) == 0 && a == static_cast<int64_t>(kRun * kPage));
+    DirectMemoryFree(static_cast<int64_t>(100 * kPage), 3 * kPage);
+    CHECK(DirectMemoryAlloc(0, kPool, 4 * kPage, 0, 1, &a) == 0 && a == static_cast<int64_t>((kRun + 4) * kPage));
+    CHECK(DirectMemoryAlloc(0, kPool, 4 * kPage, 5 * kPage, 1, &a) == 0 && a == static_cast<int64_t>((kRun + 11) * kPage));
+    CHECK(DirectMemoryAlloc(0, kPool, 3 * kPage, 0, 1, &a) == 0 && a == static_cast<int64_t>(100 * kPage));
+    CHECK(DirectMemoryAlloc(0, static_cast<int64_t>(kRun * kPage), kPage, 0, 1, &a) == SCE_KERNEL_ERROR_EAGAIN);
+    CHECK(DirectMemoryAlloc(0, static_cast<int64_t>(kRun * kPage + kPage / 2), kPage, 0, 1, &a) == SCE_KERNEL_ERROR_EAGAIN);
+    DirectMemoryFree(0, kPool);
+    CHECK(PoolEmpty());
+
+    CHECK(DirectMemoryAlloc(static_cast<int64_t>(kPool - kRun * kPage), INT64_MAX, kRun * kPage, 0, 1, &a) == 0 && a == static_cast<int64_t>(kPool - kRun * kPage));
+    CHECK(DirectMemoryAlloc(static_cast<int64_t>(kPool - kRun * kPage), INT64_MAX, kPage, 0, 1, &a) == SCE_KERNEL_ERROR_EAGAIN);
+    CHECK(DirectMemoryAlloc(static_cast<int64_t>(kPool - (kRun + 3) * kPage), INT64_MAX, kPage, kPage + 1, 1, &a) == 0 && a == static_cast<int64_t>(kPool - (kRun + 2) * kPage));
+    DirectMemoryFree(0, kPool);
+    CHECK(PoolEmpty());
+}
+
+struct FirstFitModel {
+    std::vector<bool> used = std::vector<bool>(static_cast<size_t>(kPool / kPage), false);
+    std::map<uint64_t, uint64_t> claims;
+
+    bool Claimed(uint64_t lo, uint64_t hi) const {
+        return std::any_of(claims.begin(), claims.end(), [&](const auto& claim) { return claim.first < hi && lo < claim.second; });
+    }
+
+    int64_t Find(uint64_t start, uint64_t end, uint64_t len, uint64_t align) const {
+        for (uint64_t cur = (start + align - 1) / align * align; cur <= end && len <= end - cur; cur += align) {
+            bool fits = !Claimed(cur, cur + len);
+            for (uint64_t page = cur / kPage; fits && page < (cur + len) / kPage; ++page) fits = !used[static_cast<size_t>(page)];
+            if (fits) return static_cast<int64_t>(cur);
+        }
+        return -1;
+    }
+
+    void Mark(uint64_t lo, uint64_t hi, bool value) {
+        for (uint64_t page = lo / kPage; page < hi / kPage; ++page) used[static_cast<size_t>(page)] = value;
+    }
+};
+
+void alloc_matches_a_first_fit_model() {
+    constexpr uint64_t kWindowPages = 512;
+    const uint64_t alignments[] = {0, kPage / 2, kPage, kPage + 1, 2 * kPage, 3 * kPage - 1, 3 * kPage, 4 * kPage, 16 * kPage};
+    for (const uint64_t seed : {1u, 2u, 3u}) {
+        std::mt19937_64 rng(seed);
+        const auto pick = [&](uint64_t lo, uint64_t hi) { return std::uniform_int_distribution<uint64_t>(lo, hi)(rng); };
+        FirstFitModel model;
+        int mismatches = 0;
+        for (int op = 0; op < 4000 && mismatches == 0; ++op) {
+            const uint64_t kind = pick(0, 9);
+            if (kind < 5) {
+                const uint64_t len = pick(1, 8) * kPage;
+                const uint64_t alignment = alignments[pick(0, std::size(alignments) - 1)];
+                const uint64_t align = (std::max(alignment, kPage) + kPage - 1) / kPage * kPage;
+                const uint64_t start = pick(0, kWindowPages) * kPage + (pick(0, 3) == 0 ? kPage / 2 : 0);
+                const uint64_t end = pick(0, 7) == 0 ? (pick(0, 1) == 0 ? kPool : static_cast<uint64_t>(INT64_MAX)) : start + pick(1, kWindowPages) * kPage;
+                const int64_t expected = model.Find(start, std::min(end, kPool), len, align);
+                int64_t out = -1;
+                const int result = DirectMemoryAlloc(static_cast<int64_t>(start), static_cast<int64_t>(end), len, alignment, 1, &out);
+                if (expected < 0 ? result != SCE_KERNEL_ERROR_EAGAIN : (result != 0 || out != expected)) {
+                    std::printf("  seed %llu op %d: alloc start 0x%llx end 0x%llx len 0x%llx alignment 0x%llx returned %d at 0x%llx, the model expects 0x%llx\n", static_cast<unsigned long long>(seed), op, static_cast<unsigned long long>(start), static_cast<unsigned long long>(end), static_cast<unsigned long long>(len), static_cast<unsigned long long>(alignment), result, static_cast<unsigned long long>(out), static_cast<unsigned long long>(expected));
+                    ++mismatches;
+                }
+                if (expected >= 0 && result == 0) model.Mark(static_cast<uint64_t>(out), static_cast<uint64_t>(out) + len, true);
+            } else if (kind < 8) {
+                const uint64_t lo = pick(0, kWindowPages) * kPage;
+                const uint64_t len = pick(1, 16) * kPage;
+                DirectMemoryFree(static_cast<int64_t>(lo), len);
+                model.Mark(lo, lo + len, false);
+            } else if (kind < 9) {
+                const uint64_t lo = pick(0, kWindowPages) * kPage;
+                const uint64_t len = pick(1, 8) * kPage;
+                if (model.Claimed(lo, lo + len)) continue;
+                if (DirectMemoryReleaseClaimed(lo, lo + len, nullptr)) {
+                    std::printf("  seed %llu op %d: 0x%llx+0x%llx is claimed, the model has no claim there\n", static_cast<unsigned long long>(seed), op, static_cast<unsigned long long>(lo), static_cast<unsigned long long>(len));
+                    ++mismatches;
+                    continue;
+                }
+                CHECK(DirectMemoryClaimRelease(static_cast<int64_t>(lo), len, false));
+                model.claims.emplace(lo, lo + len);
+            } else if (!model.claims.empty()) {
+                const auto claim = std::next(model.claims.begin(), static_cast<std::ptrdiff_t>(pick(0, model.claims.size() - 1)));
+                DirectMemoryAbandonRelease(static_cast<int64_t>(claim->first), claim->second - claim->first);
+                model.claims.erase(claim);
+            }
+        }
+        CHECK(mismatches == 0);
+        for (const auto& claim : model.claims) DirectMemoryAbandonRelease(static_cast<int64_t>(claim.first), claim.second - claim.first);
+        DirectMemoryFree(0, kPool);
+        CHECK(PoolEmpty());
+    }
 }
 
 void HoldMap(uint64_t first, uint64_t last) {
@@ -333,6 +448,28 @@ void retype_node_bad_alloc_rolls_back() {
     DirectMemoryFree(0, kPool);
 }
 
+void retype_with_spares_allocates_nothing() {
+    int64_t a;
+    CHECK(DirectMemoryAlloc(0, kPool, 8 * kPage, 0, 3, &a) == 0 && a == 0);
+    DirectMemoryBlocks spares = DirectMemoryRetypeSpares();
+    CHECK(BlockIs(0, 0, 8 * kPage, 3));
+    bool retypeAllocated = false;
+    {
+        NewBudget guard(0);
+        try {
+            DirectMemoryRetypeWithSpares(static_cast<int64_t>(2 * kPage), 2 * kPage, 9, spares);
+        } catch (const std::bad_alloc&) {
+            retypeAllocated = true;
+        }
+    }
+    CHECK(!retypeAllocated);
+    CHECK(spares.empty());
+    CHECK(BlockIs(0, 0, 2 * kPage, 3));
+    CHECK(BlockIs(2 * kPage, 2 * kPage, 4 * kPage, 9));
+    CHECK(BlockIs(4 * kPage, 4 * kPage, 8 * kPage, 3));
+    DirectMemoryFree(0, kPool);
+}
+
 void forget_exception_propagates_and_rolls_back() {
     int64_t a;
     CHECK(DirectMemoryAlloc(0, kPool, 8 * kPage, 0, 3, &a) == 0 && a == 0);
@@ -367,10 +504,13 @@ const Case kCases[] = {
     {"alloc_rounding_alignment_and_clamping", alloc_rounding_alignment_and_clamping},
     {"alloc_non_power_of_two_alignment", alloc_non_power_of_two_alignment},
     {"alloc_exhaustion_and_gap_reuse", alloc_exhaustion_and_gap_reuse},
+    {"alloc_past_a_long_used_run", alloc_past_a_long_used_run},
     {"free_out_of_range_is_ignored", free_out_of_range_is_ignored},
     {"retype_out_of_range_is_ignored", retype_out_of_range_is_ignored},
     {"free_partial_and_spanning", free_partial_and_spanning},
     {"alloc_skips_a_claimed_release", alloc_skips_a_claimed_release},
+    {"alloc_skips_a_long_used_run", alloc_skips_a_long_used_run},
+    {"alloc_matches_a_first_fit_model", alloc_matches_a_first_fit_model},
     {"claims_wait_for_map_holds", claims_wait_for_map_holds},
     {"retype_splits_and_skips_gaps", retype_splits_and_skips_gaps},
     {"retype_locked_needs_the_pool_lock", retype_locked_needs_the_pool_lock},
@@ -379,6 +519,7 @@ const Case kCases[] = {
     {"alloc_unexpected_exception_propagates", alloc_unexpected_exception_propagates},
     {"free_node_bad_alloc_rolls_back", free_node_bad_alloc_rolls_back},
     {"retype_node_bad_alloc_rolls_back", retype_node_bad_alloc_rolls_back},
+    {"retype_with_spares_allocates_nothing", retype_with_spares_allocates_nothing},
     {"forget_exception_propagates_and_rolls_back", forget_exception_propagates_and_rolls_back},
 };
 
@@ -403,6 +544,11 @@ bool DirectMemoryTryAddReleaseClaim(std::uint64_t first, std::uint64_t last) {
     if (std::any_of(g_mapHolds.begin(), g_mapHolds.end(), [&](const auto& hold) { return hold.first < last && first < hold.second; })) return false;
     g_releaseClaims.emplace(first, last);
     return true;
+}
+
+bool DirectMemoryMapHeld(std::uint64_t first, std::uint64_t last) {
+    std::lock_guard<std::mutex> lock(g_mapHoldLock);
+    return std::any_of(g_mapHolds.begin(), g_mapHolds.end(), [&](const auto& hold) { return hold.first < last && first < hold.second; });
 }
 
 void DirectMemoryRemoveReleaseClaim(std::uint64_t first) { g_releaseClaims.erase(first); }

@@ -1,5 +1,7 @@
 #include "prx/libSceNpTus/libSceNpTus.hpp"
 #include "SceTypes.hpp"
+#include "ProcessParametersFixture.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +24,11 @@ constexpr int TooManyNpId = static_cast<int>(0x80550719u);
 int context = 0;
 alignas(8) unsigned char buffer[1024];
 alignas(8) unsigned char friendsArray[100 * 0x210];
+alignas(16) std::byte processParameters[0x40]{};
+
+void SetCompiledSdkVersion(std::uint32_t version) {
+    std::memcpy(processParameters + 0x10, &version, sizeof(version));
+}
 unsigned char npId[64];
 NpOnlineId virtualUser{};
 NpOnlineId virtualUsers[2]{};
@@ -78,6 +85,25 @@ struct FriendsOption {
     std::uint32_t* hits;
 };
 
+bool IsFilled(std::uint64_t begin, std::uint64_t end, unsigned char value) {
+    return std::all_of(friendsArray + begin, friendsArray + end, [value](unsigned char byte) { return byte == value; });
+}
+
+void CheckFriendsZeroing(const char* name, int req, std::uint64_t entrySize, std::uint64_t longEntrySize, const std::function<int(int, int, int, void*, std::uint64_t, int, const FriendsOption*)>& call) {
+    for (const std::uint32_t version : {0x05500000u, 0x09000000u, 0x054fffffu, 0u}) {
+        SetCompiledSdkVersion(version);
+        for (const std::uint64_t size : {2 * entrySize, 2 * longEntrySize}) {
+            std::memset(friendsArray, 0xaa, sizeof(friendsArray));
+            Require(call(req, 1, 1, friendsArray, size + 8, 2, nullptr) == InvalidAlignment && IsFilled(0, size + 8, 0xaa), name, "an array of the wrong size was written");
+            Require(call(req, -1, 1, friendsArray, size, 2, nullptr) == InvalidArgument, name, "a negative slot id was taken");
+            const unsigned char expected = version >= 0x05500000u ? 0 : 0xaa;
+            Require(IsFilled(0, size, expected), name, "the array was not zeroed from SDK 5.50 only");
+            Require(IsFilled(size, sizeof(friendsArray), 0xaa), name, "bytes past the array were written");
+        }
+    }
+    SetCompiledSdkVersion(0);
+}
+
 void CheckFriends(const char* name, int accepted, int maxSortType, std::uint64_t entrySize, std::uint64_t longEntrySize, bool waits, const std::function<int(int, int, int, void*, std::uint64_t, int, const FriendsOption*)>& call) {
     const int req = NewRequest();
     const auto size = [&](int count) { return static_cast<std::uint64_t>(count) * entrySize; };
@@ -107,6 +133,7 @@ void CheckFriends(const char* name, int accepted, int maxSortType, std::uint64_t
     Require(call(9999, 1, 1, friendsArray, size(2), 2, nullptr) == InvalidId, name, "an unknown request was not refused with INVALID_ID");
     int result = 0;
     if (!waits) Require(sceNpTusWaitAsync(req, &result) == 0 && result == SignedOut, name, "the request did not finish signed out");
+    CheckFriendsZeroing(name, req, entrySize, longEntrySize, call);
     sceNpTusDeleteRequest(req);
 }
 
@@ -146,9 +173,33 @@ void CheckTss(const char* name, int accepted, const std::function<int(int, int, 
     sceNpTusDeleteRequest(req);
 }
 
+void CheckTssStorage(const char* name, int accepted, const std::function<int(int, int, void*, std::uint64_t, std::uint64_t*, const TssOption*)>& call) {
+    const int req = NewRequest();
+    unsigned char data[16];
+    std::memset(data, 0x5a, sizeof(data));
+    std::uint64_t content = 0x5a5a5a5a5a5a5a5aull;
+    TssOption shortOption{sizeof(TssOption) - 8, nullptr, nullptr, nullptr};
+    Require(call(9999, -1, data, sizeof(data), &content, &shortOption) == InvalidAlignment, name, "the option size was not checked first");
+    Require(call(9999, -1, data, sizeof(data), &content, nullptr) == InvalidArgument, name, "a negative slot was not checked before the request lookup");
+    Require(call(9999, 0, nullptr, sizeof(data), nullptr, nullptr) == InvalidId, name, "null outputs did not reach the request lookup");
+    Require(call(9999, 0x7fffffff, data, 1ull << 40, &content, nullptr) == InvalidId, name, "a large slot or size was refused before the request lookup");
+    errno = 71;
+    Require(call(req, 0, data, sizeof(data), &content, reinterpret_cast<const TssOption*>(0x10)) == InvalidArgument, name, "an unreadable option was taken");
+    Require(errno == 71, name, "errno was changed");
+    std::uint64_t offset = 4;
+    TssOption option{sizeof(TssOption), &offset, &offset, nullptr};
+    Require(call(req, 0x7fffffff, data, 1ull << 40, &content, &option) == accepted, name, "slot 0x7fffffff with a 2^40-byte size and a valid option was refused");
+    Require(call(req, 16, data, sizeof(data), &content, nullptr) == accepted, name, "slot 16 was refused");
+    Require(content == 0x5a5a5a5a5a5a5a5aull && data[0] == 0x5a && data[15] == 0x5a, name, "an output was written offline");
+    int result = 0;
+    if (accepted == 0) Require(sceNpTusWaitAsync(req, &result) == 0 && result == SignedOut, name, "the request did not finish signed out");
+    sceNpTusDeleteRequest(req);
+}
+
 }
 
 int main() {
+    if (!ProcessParametersFixture::Install(processParameters, sizeof(processParameters))) return 1;
     std::memset(npId, 'n', sizeof(npId));
     std::memset(npIds, 'n', sizeof(npIds));
     std::strcpy(virtualUser.data, "virtual");
@@ -278,6 +329,9 @@ int main() {
     CheckAsync("sceNpTusDeleteMultiSlotDataVUserAsync", [&](int req) { return sceNpTusDeleteMultiSlotDataVUserAsync(req, &virtualUser, slots, 2, nullptr); }, [&]() { return sceNpTusDeleteMultiSlotDataVUserAsync(9999, &virtualUser, slots, 2, nullptr); }, [&](int req) { return sceNpTusDeleteMultiSlotDataVUserAsync(req, &virtualUser, slots, 2, &buffer); });
     CheckSync("sceNpTusDeleteMultiSlotDataVUser", [&](int req) { return sceNpTusDeleteMultiSlotDataVUser(req, &virtualUser, slots, 2, nullptr); });
     CheckTss("sceNpTssGetDataAsync", 0, [&](int req, int slotId, void* status, std::uint64_t statusSize, const TssOption* option) { return sceNpTssGetDataAsync(req, slotId, status, statusSize, buffer, 16, option); });
+    CheckTssStorage("sceNpTssGetStorageAsync", 0, [&](int req, int slot, void* data, std::uint64_t maxSize, std::uint64_t* contentLength, const TssOption* option) { return sceNpTssGetStorageAsync(req, slot, data, maxSize, contentLength, option); });
+    CheckTssStorage("sceNpTssGetStorage", SignedOut, [&](int req, int slot, void* data, std::uint64_t maxSize, std::uint64_t* contentLength, const TssOption* option) { return sceNpTssGetStorage(req, slot, data, maxSize, contentLength, option); });
+    Require(sceNpTusSetThreadParam(0x300, 0x3f) == 0 && sceNpTusSetThreadParam(0, 0) == 0 && sceNpTusSetThreadParam(-1, 1ull << 63) == 0, "sceNpTusSetThreadParam", "a priority and affinity were refused");
     CheckTss("sceNpTssGetData", SignedOut, [&](int req, int slotId, void* status, std::uint64_t statusSize, const TssOption* option) { return sceNpTssGetData(req, slotId, status, statusSize, buffer, 16, option); });
     {
         const int req = NewRequest();

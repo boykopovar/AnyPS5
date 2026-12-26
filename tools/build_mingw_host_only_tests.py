@@ -1,10 +1,16 @@
 import argparse
+import functools
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
+
+from check_test_registration import INCLUDED_SOURCE, cpp_source
+from performance_compare import unique_json_object
+from select_tests import changed_verdict_test_names, chunks
 
 BUILD_WIDE_PREFIXES = ("3rdparty/", "cmake/", ".gitmodules")
 
@@ -32,32 +38,52 @@ def target_document(value, path):
     return target
 
 
+def read_cmake_reply(path):
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError(f"{path}: CMake reply must be a regular file")
+    try:
+        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_json_object)
+    except RecursionError as error:
+        raise ValueError(f"{path}: CMake reply is nested too deeply") from error
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from error
+
+
 def read_reply(build_dir):
     reply_dir = build_dir / ".cmake" / "api" / "v1" / "reply"
-    indexes = list(reply_dir.glob("index-*.json"))
+    indexes = [*reply_dir.glob("index-*.json"), *reply_dir.glob("error-*.json")]
     if not indexes:
         raise ValueError(f"{reply_dir}: no CMake File API index; configure with the codemodel-v2 query first")
-    index = max(indexes, key=lambda path: path.stat().st_mtime_ns)
-    document = object_document(json.loads(index.read_text(encoding="utf-8")), index, "CMake File API index")
+    index = max(indexes, key=lambda path: (path.name.split("-", 1)[1], path.name.startswith("error-")))
+    if index.name.startswith("error-"):
+        raise ValueError(f"{index}: latest CMake generation failed; configure successfully before selecting targets")
+    document = object_document(read_cmake_reply(index), index, "CMake File API index")
     reply = object_document(document.get("reply", {}), index, "CMake File API reply")
     codemodel = reply.get("codemodel-v2")
+    if codemodel is None:
+        objects = object_entries(document.get("objects", []), index, "CMake File API objects")
+        codemodel = next((entry for entry in objects if entry.get("kind") == "codemodel"
+                          and object_document(entry.get("version"), index, "CMake codemodel version").get("major") == 2), None)
     if codemodel is None:
         raise ValueError(f"{index}: missing codemodel-v2 reply")
     codemodel = object_document(codemodel, index, "CMake codemodel reference")
     if not codemodel:
         raise ValueError(f"{index}: missing codemodel-v2 reply")
     model_path = reply_dir / codemodel["jsonFile"]
-    model = object_document(json.loads(model_path.read_text(encoding="utf-8")), model_path, "CMake codemodel")
-    configurations = model.get("configurations", [])
+    model = object_document(read_cmake_reply(model_path), model_path, "CMake codemodel")
+    configurations = object_entries(model.get("configurations", []), model_path, "CMake configurations")
     if len(configurations) != 1:
         raise ValueError(f"{index}: expected one CMake configuration, found {len(configurations)}")
-    configuration = object_document(configurations[0], model_path, "CMake configuration")
+    configuration = configurations[0]
     targets = {}
-    for target in configuration.get("targets", []):
-        target = object_document(target, model_path, "CMake target reference")
+    for target in object_entries(configuration.get("targets", []), model_path, "CMake target references"):
+        target_id = target.get("id")
+        if not isinstance(target_id, str) or not target_id:
+            raise ValueError(f"{model_path}: invalid CMake target id (expected a nonempty string)")
+        if target_id in targets:
+            raise ValueError(f"{model_path}: duplicate CMake target id {target_id!r}")
         target_path = reply_dir / target["jsonFile"]
-        targets[target["id"]] = target_document(
-            json.loads(target_path.read_text(encoding="utf-8")), target_path)
+        targets[target_id] = target_document(read_cmake_reply(target_path), target_path)
     return Path(model["paths"]["source"]).resolve(), targets
 
 
@@ -160,14 +186,43 @@ def source_relative_path(source_root, source):
         return None
 
 
-def target_reached_sources(target, targets, source_root):
+@functools.cache
+def included_sources(source_root, relative, include_dirs):
+    source = source_root / relative
+    try:
+        text = source.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ()
+    if '.cpp"' not in text.replace("\\\n", "").replace("\\\r\n", ""):
+        return ()
+    found = []
+    for name in INCLUDED_SOURCE.findall(cpp_source(text, keep_strings=True)):
+        for directory in (source.parent, *(source_root / include for include in include_dirs)):
+            included = (directory / name).resolve()
+            if included.is_file():
+                included = source_relative_path(source_root, included)
+                if included is not None:
+                    found.append(included)
+                break
+    return tuple(found)
+
+
+def compile_group_includes(target):
+    return [tuple(entry["path"] for entry in group.get("includes") or []
+                  if isinstance(entry, dict) and isinstance(entry.get("path"), str) and entry["path"])
+            if isinstance(group, dict) else () for group in target.get("compileGroups") or []]
+
+
+def target_reached_sources(target, targets, source_root, include_product_libraries=False):
     reached = set()
+    pending = []
     visited = set()
     queue = [target]
     if "id" in target:
         visited.add(target["id"])
     while queue:
         current = queue.pop()
+        groups = compile_group_includes(current)
         for item in current.get("sources") or []:
             if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not item["path"]:
                 raise ValueError("invalid target source: expected an object with a nonempty path")
@@ -175,6 +230,8 @@ def target_reached_sources(target, targets, source_root):
                 relative = source_relative_path(source_root, source_root / item["path"])
                 if relative is not None:
                     reached.add(relative)
+                    index = item.get("compileGroupIndex")
+                    pending.append((relative, groups[index] if isinstance(index, int) and 0 <= index < len(groups) else ()))
         dependencies = current.get("dependencies", [])
         if not isinstance(dependencies, list) or any(not isinstance(dep, dict) for dep in dependencies):
             raise ValueError("invalid dependency list: expected a list of objects")
@@ -186,16 +243,24 @@ def target_reached_sources(target, targets, source_root):
             kind = dependency.get("type")
             if kind not in {"OBJECT_LIBRARY", "STATIC_LIBRARY", "INTERFACE_LIBRARY", "SHARED_LIBRARY", "MODULE_LIBRARY"}:
                 continue
-            if kind in {"SHARED_LIBRARY", "MODULE_LIBRARY"} and is_product_library(dependency, source_root):
+            if (not include_product_libraries and kind in {"SHARED_LIBRARY", "MODULE_LIBRARY"}
+                    and is_product_library(dependency, source_root)):
                 continue
             if dep_id not in visited:
                 visited.add(dep_id)
                 queue.append(dependency)
+    while pending:
+        relative, include_dirs = pending.pop()
+        for included in included_sources(source_root, relative, include_dirs):
+            if included not in reached:
+                reached.add(included)
+                pending.append((included, include_dirs))
     return reached
 
 
 def host_only_test_targets(source_root, targets, changed_paths=None):
     qualifying_targets = []
+    product_by_link_command = {}
     for target in targets.values():
         if target.get("type") != "EXECUTABLE":
             continue
@@ -205,9 +270,14 @@ def host_only_test_targets(source_root, targets, changed_paths=None):
         except ValueError:
             continue
         sources = [source_root / source["path"] for source in target.get("sources", []) if not source.get("isGenerated")]
-        if not any("tests" in source.parts and source.is_relative_to(source_root / "core" / "libs") for source in sources):
+        if not any(is_core_libs_test_source(source, source_root / "core" / "libs") for source in sources):
             continue
-        if links_guest_libc(target) or links_product_library(target, targets, source_root):
+        if links_guest_libc(target):
+            continue
+        command = link_command(target)
+        if command not in product_by_link_command:
+            product_by_link_command[command] = links_product_library(target, targets, source_root)
+        if product_by_link_command[command]:
             continue
         qualifying_targets.append(target)
     selected = sorted({target["name"] for target in qualifying_targets}, key=str.casefold)
@@ -232,6 +302,13 @@ def host_only_test_targets(source_root, targets, changed_paths=None):
     return sorted(set(matched), key=str.casefold)
 
 
+def read_changed_paths(path):
+    data = path.read_bytes()
+    if b"\0" in data:
+        return [name for name in data.decode("utf-8").split("\0") if name]
+    return data.decode("utf-8-sig").splitlines()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="build core/libs test executables that do not link guest libc")
     parser.add_argument("build_dir", type=Path)
@@ -240,7 +317,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         source_root, targets = read_reply(Path(os.path.realpath(args.build_dir)))
-        changed_paths = args.changed_paths.read_text(encoding="utf-8-sig").splitlines() if args.changed_paths else None
+        changed_paths = read_changed_paths(args.changed_paths) if args.changed_paths else None
+        if changed_verdict_test_names(args.build_dir, source_root, changed_paths):
+            print("CTest verdict-only change: the changed-tests step will link the selected executables")
+            return 0
         selected = host_only_test_targets(source_root, targets, changed_paths)
         if not selected:
             print("No changed host-only core/libs test executables require a link check")
@@ -248,7 +328,8 @@ def main(argv=None):
         print("Host-only core/libs test executables:")
         print("\n".join(selected))
         if not args.list_only:
-            subprocess.run(["cmake", "--build", str(args.build_dir), "--parallel", "3", "--target", *selected], check=True)
+            for batch in chunks(selected):
+                subprocess.run(["cmake", "--build", str(args.build_dir), "--parallel", "3", "--target", *batch], check=True)
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError, subprocess.CalledProcessError) as error:
         print(f"{parser.prog}: {error}", file=sys.stderr)
         return 1
