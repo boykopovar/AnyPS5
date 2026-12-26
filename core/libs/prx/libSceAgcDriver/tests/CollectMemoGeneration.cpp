@@ -34,7 +34,7 @@ namespace {
 
 constexpr std::uint64_t Block = 65536;
 constexpr std::uint64_t Page = 4096;
-constexpr std::uint64_t Span = 128 * Block;
+constexpr std::uint64_t Span = 2176 * Block;
 std::uint64_t Base = std::uint64_t{1} << 32;
 constexpr std::chrono::seconds Patience{10};
 
@@ -52,6 +52,7 @@ struct FakeWatch {
     bool released = false;
     bool timedOut = false;
     bool failWalks = false;
+    bool failFresh = false;
     std::size_t maxCoverBytes = 0;
     std::size_t walks = 0;
 };
@@ -107,6 +108,12 @@ bool GuestWriteWatchCollect_nid_postfix(std::uintptr_t address, std::size_t byte
     return true;
 }
 
+bool GuestWriteWatchCollectFresh_nid_postfix(std::uintptr_t, std::size_t, void (*)(void* context, std::uintptr_t begin, std::uintptr_t end), void*) {
+    auto& fake = Fake();
+    const std::lock_guard lock(fake.mutex);
+    return !fake.failFresh;
+}
+
 }
 
 }
@@ -159,6 +166,12 @@ void SetFailing(bool failing) {
     fake.failWalks = failing;
 }
 
+void SetFreshFailing(bool failing) {
+    auto& fake = Fake();
+    const std::lock_guard lock(fake.mutex);
+    fake.failFresh = failing;
+}
+
 void CheckFailedWalkIsRetried() {
     BumpCollectEpoch();
     const auto address = Base + 11 * Page + 16;
@@ -176,13 +189,13 @@ void Store(std::uint64_t address) {
 }
 #else
 struct Arena {
-    static constexpr std::size_t Bytes = 128 * Block;
+    static constexpr std::size_t Bytes = Span;
     void* memory = nullptr;
     Arena() {
         memory = GuestArena::GuestArenaAllocate_nid_postfix(Bytes, Block);
         Require(memory != nullptr, "the guest arena allocation failed");
         GuestArena::GuestArenaCommit_nid_postfix(memory, Bytes, PAGE_READWRITE, Bytes);
-        std::memset(memory, 0x11, Bytes);
+        std::memset(memory, 0x11, 128 * Block);
         Base = reinterpret_cast<std::uint64_t>(memory);
     }
     ~Arena() {
@@ -190,6 +203,14 @@ struct Arena {
         GuestArena::GuestArenaRelease_nid_postfix(memory, Bytes);
     }
 };
+
+bool FailFreshCollect(std::uintptr_t, std::size_t, void (*)(void*, std::uintptr_t, std::uintptr_t), void*) {
+    return false;
+}
+
+void SetFreshFailing(bool failing) {
+    SetFreshCollectHook(failing ? &FailFreshCollect : nullptr);
+}
 
 void Store(std::uint64_t address) {
     auto* byte = reinterpret_cast<volatile std::uint8_t*>(address);
@@ -288,6 +309,7 @@ struct Pause {
     bool reached = false;
     bool released = false;
     bool timedOut = false;
+    std::atomic<bool> anyThread{false};
     std::atomic<std::size_t> walks{0};
 };
 
@@ -301,7 +323,7 @@ thread_local bool PauseThisThread = false;
 void Hook(int point) {
     auto& pause = PauseState();
     if (point == 1) pause.walks.fetch_add(1);
-    if (!PauseThisThread || point != pause.point) return;
+    if ((!PauseThisThread && !pause.anyThread.load()) || point != pause.point) return;
     std::unique_lock lock(pause.mutex);
     pause.reached = true;
     pause.changed.notify_all();
@@ -314,7 +336,7 @@ std::size_t OsWalks() {
 
 class PausedWalk {
 public:
-    PausedWalk(int point, std::function<void()> work) {
+    PausedWalk(int point, std::function<void()> work, bool anyThread = false) {
         auto& pause = PauseState();
         {
             const std::lock_guard lock(pause.mutex);
@@ -323,6 +345,7 @@ public:
             pause.released = false;
             pause.timedOut = false;
         }
+        pause.anyThread.store(anyThread);
         thread = std::thread([work = std::move(work)] {
             PauseThisThread = true;
             work();
@@ -337,6 +360,7 @@ public:
             const std::lock_guard lock(pause.mutex);
             pause.released = true;
         }
+        pause.anyThread.store(false);
         pause.changed.notify_all();
         if (thread.joinable()) thread.join();
         Require(!pause.timedOut, "a paused walk timed out");
@@ -503,7 +527,7 @@ void CheckMappingChangeForcesWalk() {
 void CheckFailedRequestPublishesNothing() {
     BumpCollectEpoch();
 #ifdef _WIN32
-    const auto address = Base + 127 * Block;
+    const auto address = Base + Span - Block;
     Require(Observe(address, 3 * Block).status != Observation::Status::Complete, "a request past the committed range completed");
 #else
     const auto address = Base + 94 * Block;
@@ -767,6 +791,133 @@ void FinishExitWalk() {
     std::exit(0);
 }
 
+template <typename Condition>
+bool WaitUntil(Condition condition) {
+    const auto until = std::chrono::steady_clock::now() + Patience;
+    while (!condition()) {
+        if (std::chrono::steady_clock::now() >= until) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+void CollectBlocks(std::uint64_t first, std::size_t count) {
+    for (std::size_t index = 0; index < count; ++index) Require(CollectWrites(first + index * Block, Block) != 0, "a block's collect failed");
+}
+
+void StartIdlePrefetch() {
+    WalkTwoRangePeriods(Base + 100 * Block, Base + 104 * Block);
+    BumpCollectEpoch();
+    BumpCollectEpoch();
+    SetCollectPrefetch(true);
+}
+
+bool PrefetchedNextPeriod(std::uint64_t first, std::size_t count) {
+    BumpCollectEpoch();
+    CollectBlocks(first, count);
+    BumpCollectEpoch();
+    const auto before = CollectPrefetchWalks();
+    BumpCollectEpoch();
+    return WaitUntil([&] { return CollectPrefetchWalks() >= before + count; });
+}
+
+std::uint64_t PrefetchBlocks() {
+    return Base + 128 * Block;
+}
+
+void CheckReusedPrefetchDoesNotBackOff(std::size_t count) {
+    const auto first = PrefetchBlocks();
+    StartIdlePrefetch();
+    Require(PrefetchedNextPeriod(first, count), "the prefetch did not walk every block of the previous period");
+    const auto walks = OsWalks();
+    CollectBlocks(first, count);
+    Require(OsWalks() == walks, "a prefetched block was walked again");
+    BumpCollectEpoch();
+    Require(PrefetchedNextPeriod(Base + 100 * Block, 1) && CollectPrefetchBackoff() == 0, "the prefetch backed off although all " + std::to_string(count) + " prefetched blocks were reused");
+    SetCollectPrefetch(false);
+}
+
+void CheckUnusedPrefetchBacksOff() {
+    StartIdlePrefetch();
+    Require(PrefetchedNextPeriod(PrefetchBlocks(), 100), "the prefetch did not walk every block of the previous period");
+    BumpCollectEpoch();
+    Require(WaitUntil([] { return CollectPrefetchBackoff() != 0; }), "the prefetch did not back off although no prefetched block was reused");
+    SetCollectPrefetch(false);
+}
+
+void CheckForegroundWalkIsNotPrefetchReuse() {
+    constexpr std::size_t count = 40;
+    const auto first = PrefetchBlocks();
+    StartIdlePrefetch();
+    Require(PrefetchedNextPeriod(first, count), "the prefetch did not walk the first blocks");
+    BumpCollectEpoch();
+    for (std::size_t index = 0; index < count; ++index) Require(CollectWritesUncached(first + index * Block, Block) != 0, "a later walk of a prefetched block failed");
+    const auto walks = OsWalks();
+    CollectBlocks(first, count);
+    Require(OsWalks() == walks, "the later walks were not reused");
+    Require(PrefetchedNextPeriod(first + count * Block, count), "the prefetch did not walk the second blocks");
+    BumpCollectEpoch();
+    Require(WaitUntil([] { return CollectPrefetchBackoff() != 0; }), "the reuse of a foreground walk was credited to the prefetch");
+    SetCollectPrefetch(false);
+}
+
+void CheckPrefetchYieldsUnderContention() {
+    const auto busy = Base + 116 * Block;
+    WalkTwoRangePeriods(Base + 112 * Block, Base + 114 * Block);
+    SetCollectPrefetch(true);
+    const auto before = CollectPrefetchWalks();
+    {
+        PausedWalk walker(1, [&] { CollectWritesUncached(busy, Block); });
+        BumpCollectEpoch();
+        Require(WaitUntil([] { return CollectPrefetchBackoff() != 0; }), "the prefetch did not yield to the thread holding the tracker lock");
+        walker.Release();
+    }
+    Require(CollectPrefetchWalks() == before, "the prefetch walked although the tracker lock was held");
+    SetCollectPrefetch(true);
+    BumpCollectEpoch();
+    Require(WaitForPrefetch(before), "the prefetch did not resume when uncontended");
+    SetCollectPrefetch(false);
+}
+
+std::atomic<bool> UnwatchHeld{false};
+std::atomic<bool> UnwatchReleased{false};
+std::atomic<bool> UnwatchTimedOut{false};
+
+void HoldUnwatch(std::uint64_t, std::size_t) {
+    UnwatchHeld.store(true);
+    if (!WaitUntilSet(UnwatchReleased)) UnwatchTimedOut.store(true);
+}
+
+void CheckPrefetchYieldsToResumedLock() {
+    WalkTwoRangePeriods(Base + 112 * Block, Base + 114 * Block);
+    SetCollectPrefetch(true);
+    SetFreshFailing(true);
+    SetUnwatchHook(&HoldUnwatch);
+    std::thread writer([] { MarkWritten(Base + 120 * Block, Page); });
+    const bool held = WaitUntilSet(UnwatchHeld);
+    bool contended = false;
+    std::exception_ptr failure;
+    try {
+        PausedWalk prefetch(1, [] { BumpCollectEpoch(); }, true);
+        const auto before = CollectPrefetchContentions();
+        UnwatchReleased.store(true);
+        contended = WaitUntil([&] { return CollectPrefetchContentions() != before; });
+        prefetch.Release();
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    UnwatchReleased.store(true);
+    writer.join();
+    SetUnwatchHook(nullptr);
+    SetFreshFailing(false);
+    Require(held && !UnwatchTimedOut.load(), "the failed collect did not hold the unwatch hook");
+    Require(contended, "a thread taking the suspended tracker lock back was not counted as waiting behind the prefetch");
+    if (failure) std::rethrow_exception(failure);
+    BumpCollectEpoch();
+    Require(WaitUntil([] { return CollectPrefetchBackoff() != 0; }), "the prefetch did not back off for a thread taking the suspended tracker lock back");
+    SetCollectPrefetch(false);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -824,6 +975,12 @@ int main(int argc, char** argv) {
         CheckSharedWalks();
         CheckStoreAfterSubmit();
         CheckPrefetchAnswersNextPeriod();
+        CheckReusedPrefetchDoesNotBackOff(100);
+        CheckReusedPrefetchDoesNotBackOff(2048);
+        CheckUnusedPrefetchBacksOff();
+        CheckForegroundWalkIsNotPrefetchReuse();
+        CheckPrefetchYieldsUnderContention();
+        CheckPrefetchYieldsToResumedLock();
     } catch (const std::exception& error) {
         std::cerr << "collect memo generation test failed: " << error.what() << "\n";
         return 1;

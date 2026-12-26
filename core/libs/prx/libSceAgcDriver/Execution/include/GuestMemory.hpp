@@ -285,6 +285,8 @@ std::uint64_t CollectEpoch();
 std::uint64_t CollectEpochBumps();
 void SetCollectPrefetch(bool enabled);
 std::uint64_t CollectPrefetchWalks();
+std::uint64_t CollectPrefetchContentions();
+std::uint64_t CollectPrefetchBackoff();
 std::uint64_t ThreadCollectEpoch();
 std::uint64_t UnwatchSerial();
 bool UnwatchChangesSince(std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, std::uint64_t& current);
