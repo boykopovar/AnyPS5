@@ -148,6 +148,22 @@ void addPosition(const IrValue& inst, InputPositions& positions) {
     (center ? positions.center : BarycentricInputOf(kind) != kind ? positions.sample : positions.standard) |= inputBit(inst);
 }
 
+bool sharesSlotWithHalfRead(const IrProgram& program, const ShaderPixelInputInfo& pixel, std::uint32_t inputs) {
+    std::uint32_t slots = 0;
+    for (std::uint32_t input = 0; input < 32u && input < pixel.inputNum; ++input) {
+        if ((inputs >> input & 1u) != 0u && !pixel.InputIsDefault(input)) slots |= 1u << pixel.InputSlot(input);
+    }
+    for (const auto& block : program.Blocks()) {
+        for (const IrValue* inst : block->Instructions()) {
+            if (inst->Opcode() != IrOpcode::GetInterpolationParameterF16) continue;
+            const auto input = inst->Argument(0)->Resolve()->ImmediateU32();
+            if (input >= pixel.inputNum || pixel.InputHalfIsDefault(input, inst->Argument(3)->Resolve()->ImmediateU32() != 0u)) continue;
+            if ((slots >> pixel.InputSlot(input) & 1u) != 0u) return true;
+        }
+    }
+    return false;
+}
+
 void setPositions(IrProgram& program, const InputPositions& positions) {
     program.Metadata().pixelCenterInputs = positions.center;
     program.Metadata().pixelSampleInputs = positions.sample;
@@ -207,7 +223,7 @@ bool HostInterpolationChecker::Lower(IrProgram& program, const ShaderPixelInputI
         }
     }
     if (positions.Several() != 0u) return false;
-    if (sharesSlots(program, pixel, firstVertex)) return false;
+    if (sharesSlots(program, pixel, firstVertex) || sharesSlotWithHalfRead(program, pixel, positions.center | positions.sample)) return false;
     if (!removeHostInterpolation(program, selects)) return false;
     bool smooth = false;
     bool noPerspective = false;

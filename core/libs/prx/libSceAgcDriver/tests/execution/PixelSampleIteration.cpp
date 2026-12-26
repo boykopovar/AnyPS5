@@ -77,6 +77,7 @@ constexpr std::array<std::uint32_t, 6> AttributeReads{0xc8500000, 0xc8510001, 0x
 constexpr std::array<std::uint32_t, 4> TwoPositionReads{0xc8500000, 0xc8510001, 0xc8540102, 0xc8550103};
 constexpr std::array<std::uint32_t, 3> SharedSlotReads{0xc8500000, 0xc8510001, 0xc8560400};
 constexpr std::array<std::uint32_t, 6> SharedHighHalfReads{0xc8500000, 0xc8510001, 0xd7420016, 0x00020101, 0xd75a0015, 0x045a0301};
+constexpr std::array<std::uint32_t, 7> SharedFixedHighHalfReads{0xc8500000, 0xc8510001, 0x7e2e0280, 0xd7420016, 0x00022f01, 0xd75a0015, 0x045a2f01};
 constexpr std::array<std::uint32_t, 4> SharedFlatReads{0xc8500000, 0xc8510001, 0xc8540400, 0xc8550401};
 constexpr std::uint32_t HighHalfOnly = 0x03080020;
 constexpr std::uint32_t FlatShade = 0x400;
@@ -96,6 +97,7 @@ alignas(256) constexpr auto AttributeExportCode = ReadAttributes(AttributeReads,
 alignas(256) constexpr auto TwoPositionExportCode = ReadAttributes(TwoPositionReads, TwoPositionExport);
 alignas(256) constexpr auto SharedSlotExportCode = ReadAttributes(SharedSlotReads, TwoPositionExport);
 alignas(256) constexpr auto SharedHighHalfExportCode = ReadAttributes(SharedHighHalfReads, TwoPositionExport);
+alignas(256) constexpr auto SharedFixedHighHalfExportCode = ReadAttributes(SharedFixedHighHalfReads, TwoPositionExport);
 alignas(256) constexpr auto SharedFlatExportCode = ReadAttributes(SharedFlatReads, TwoPositionExport);
 
 struct Corner {
@@ -508,7 +510,7 @@ void ExpectAttributeModules() {
         std::uint32_t control;
         std::span<const std::uint32_t> code;
     };
-    for (const auto& sharer : {SlotSharer{"per vertex", 0u, SharedSlotExportCode}, SlotSharer{"per vertex for its high half", HighHalfOnly, SharedHighHalfExportCode}, SlotSharer{"flat", FlatShade, SharedFlatExportCode}}) {
+    for (const auto& sharer : {SlotSharer{"per vertex", 0u, SharedSlotExportCode}, SlotSharer{"per vertex for its high half", HighHalfOnly, SharedHighHalfExportCode}, SlotSharer{"at the first vertex for its high half", HighHalfOnly, SharedFixedHighHalfExportCode}, SlotSharer{"flat", FlatShade, SharedFlatExportCode}}) {
         shared.secondControl = sharer.control;
         for (const bool barycentrics : {true, false}) {
             const auto module = PixelModule(shared, true, sharer.code, barycentrics);
