@@ -292,6 +292,17 @@ int main() {
             badPosition.position[channel] = badPosition.channels;
             Require(Throws<std::invalid_argument>([&] { AudioOut2WritePadFrames(validPad, badPosition, writeOut, 1); }), "write pad frames rejects out-of-range channel position");
         }
+
+        auto duplicatePosition = quad;
+        duplicatePosition.position[AUDIO_OUT2_PAD_VIBRATION_LEFT] = duplicatePosition.position[AUDIO_OUT2_PAD_SPEAKER_LEFT];
+        float unchangedOut[AUDIO_OUT2_PAD_DEVICE_CHANNELS_MAX] = {0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f};
+        Require(Throws<std::invalid_argument>([&] { AudioOut2WritePadFrames(validPad, duplicatePosition, unchangedOut, 1); }),
+                "write pad frames rejects duplicate speaker and vibration destinations");
+        Require(unchangedOut[0] == 0.25f && unchangedOut[1] == 0.5f && unchangedOut[2] == 0.75f &&
+                unchangedOut[3] == 1.0f && unchangedOut[4] == 1.25f && unchangedOut[5] == 1.5f,
+                "duplicate pad destinations are rejected before output is cleared");
+        Require(Throws<std::invalid_argument>([&] { AudioOut2WritePadFrames(nullptr, duplicatePosition, nullptr, 0); }),
+                "duplicate pad destinations remain invalid when no frames are written");
     }
     return 0;
 }
