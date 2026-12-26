@@ -472,7 +472,7 @@ static void ShortHoldsLeaveTheClockRunning() {
             std::this_thread::sleep_for(std::chrono::milliseconds(40));
             const auto guestElapsed = GuestNanos() - guest;
             const auto ticks = sceKernelReadTsc() - tsc;
-            KernelResumeGuestClock_nid_no_patch();
+            KernelResumeGuestClockForPipeline_nid_no_patch();
             if (RealNanos(Clock::now() - start) >= PauseDelay) return false;
             Require(guestElapsed >= 35 * Millisecond);
             Require(ticks * 1000 / HostTscFrequency_nid_no_patch() >= 35);
@@ -495,7 +495,7 @@ static void LongHoldStopsTheClockAfterTheDelay() {
     const auto frozenProcess = sceKernelGetProcessTime();
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     Require(GuestNanos() == frozen && sceKernelReadTsc() == frozenTsc && sceKernelGetProcessTime() == frozenProcess);
-    KernelResumeGuestClock_nid_no_patch();
+    KernelResumeGuestClockForPipeline_nid_no_patch();
     const auto delayTicks = TicksFromNanos(PauseDelay, HostTscFrequency_nid_no_patch());
     Require(frozen >= guestBefore + PauseDelay && frozen <= guestAfter + PauseDelay);
     Require(frozenTsc >= tscBefore + delayTicks && frozenTsc <= tscAfter + delayTicks);
@@ -513,15 +513,15 @@ static void OverlappingHoldsShareOneDelay() {
     const auto after = GuestNanos();
     std::this_thread::sleep_for(std::chrono::milliseconds(60));
     Require(KernelPauseGuestClockForPipeline_nid_no_patch());
-    KernelResumeGuestClock_nid_no_patch();
+    KernelResumeGuestClockForPipeline_nid_no_patch();
     Require(KernelPauseGuestClockForPipeline_nid_no_patch());
     std::this_thread::sleep_for(std::chrono::milliseconds(80));
-    KernelResumeGuestClock_nid_no_patch();
+    KernelResumeGuestClockForPipeline_nid_no_patch();
     const auto frozen = GuestNanos();
     Require(frozen >= before + PauseDelay && frozen <= after + PauseDelay);
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     Require(GuestNanos() == frozen);
-    KernelResumeGuestClock_nid_no_patch();
+    KernelResumeGuestClockForPipeline_nid_no_patch();
 }
 
 static void ClockStaysMonotonicAcrossDelayedHolds() {
@@ -541,7 +541,7 @@ static void ClockStaysMonotonicAcrossDelayedHolds() {
     for (const unsigned length : {0u, 20u, 99u, 100u, 101u, 130u, 0u, 160u}) {
         Require(KernelPauseGuestClockForPipeline_nid_no_patch());
         std::this_thread::sleep_for(std::chrono::milliseconds(length));
-        KernelResumeGuestClock_nid_no_patch();
+        KernelResumeGuestClockForPipeline_nid_no_patch();
     }
     stop.store(true);
     reader.join();
@@ -554,9 +554,9 @@ static void SleepEndingBeforeTheDelayIsNotHeld() {
         Require(KernelPauseGuestClockForPipeline_nid_no_patch());
         const auto pausedBefore = KernelGuestClockPausedNanos_nid_no_patch();
         Require(sceKernelUsleep_nid_postfix(30000) == 0);
-        const bool inTime = RealNanos(Clock::now() - start) < PauseDelay;
         const auto pausedAfter = KernelGuestClockPausedNanos_nid_no_patch();
-        KernelResumeGuestClock_nid_no_patch();
+        const bool inTime = RealNanos(Clock::now() - start) < PauseDelay;
+        KernelResumeGuestClockForPipeline_nid_no_patch();
         if (!inTime) return false;
         Require(pausedAfter == pausedBefore);
         return true;
@@ -571,7 +571,7 @@ static void SleepReachingPastTheDelayWaitsOutTheHold() {
         held.store(true);
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
         resuming = Clock::now();
-        KernelResumeGuestClock_nid_no_patch();
+        KernelResumeGuestClockForPipeline_nid_no_patch();
     });
     while (!held.load()) std::this_thread::yield();
     const auto guestStart = GuestNanos();
@@ -588,9 +588,13 @@ static void ResumeWaitReturnsWhileTheClockStillRuns() {
         const auto start = Clock::now();
         Require(KernelPauseGuestClockForPipeline_nid_no_patch());
         const auto generation = KernelGuestClockPauseGeneration_nid_no_patch();
-        const bool inTime = RealNanos(Clock::now() - start) < PauseDelay / 2;
-        if (inTime) KernelWaitGuestClockResume_nid_no_patch(generation, UINT64_MAX, false);
-        KernelResumeGuestClock_nid_no_patch();
+        std::thread resumer([] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            KernelResumeGuestClockForPipeline_nid_no_patch();
+        });
+        KernelWaitGuestClockResume_nid_no_patch(generation, UINT64_MAX, false);
+        const bool inTime = RealNanos(Clock::now() - start) < PauseDelay;
+        resumer.join();
         return inTime;
     });
 }
@@ -607,12 +611,51 @@ static void ImmediateHoldStopsTheClockInsideADelayedOne() {
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
         const bool stopped = GuestNanos() == held && sceKernelReadTsc() == heldTsc;
         KernelResumeGuestClock_nid_no_patch();
-        KernelResumeGuestClock_nid_no_patch();
+        KernelResumeGuestClockForPipeline_nid_no_patch();
         if (!inTime) return false;
         Require(stopped && held - armed < PauseDelay / 2);
         Require(GuestNanos() >= held && sceKernelReadTsc() >= heldTsc);
         return true;
     });
+}
+
+static void DelayedHoldRunsOnAfterAnImmediateOneEnds() {
+    RetryLateAttempts([] {
+        const auto start = Clock::now();
+        Require(KernelPauseGuestClockForPipeline_nid_no_patch());
+        KernelPauseGuestClock_nid_no_patch();
+        const auto held = GuestNanos();
+        const auto heldTsc = sceKernelReadTsc();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        KernelResumeGuestClock_nid_no_patch();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const auto running = GuestNanos();
+        const auto runningTsc = sceKernelReadTsc();
+        const bool inTime = RealNanos(Clock::now() - start) < PauseDelay;
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        const auto stopped = GuestNanos();
+        const auto stoppedTsc = sceKernelReadTsc();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const bool stays = GuestNanos() == stopped && sceKernelReadTsc() == stoppedTsc;
+        KernelResumeGuestClockForPipeline_nid_no_patch();
+        if (!inTime) return false;
+        Require(running > held && runningTsc > heldTsc);
+        Require(stays && stopped >= running && stoppedTsc >= runningTsc);
+        Require(stopped - held <= 80 * Millisecond);
+        return true;
+    });
+}
+
+static void ImmediateHoldOutlivesADelayedOne() {
+    KernelPauseGuestClock_nid_no_patch();
+    const auto held = GuestNanos();
+    Require(KernelPauseGuestClockForPipeline_nid_no_patch());
+    KernelResumeGuestClockForPipeline_nid_no_patch();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    Require(GuestNanos() == held);
+    KernelResumeGuestClock_nid_no_patch();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    Require(GuestNanos() > held);
 }
 
 static void ImmediateHoldNeedsNoDelay() {
@@ -636,6 +679,8 @@ int main(int argc, char** argv) {
         OverlappingHoldsShareOneDelay();
         ClockStaysMonotonicAcrossDelayedHolds();
         ImmediateHoldStopsTheClockInsideADelayedOne();
+        DelayedHoldRunsOnAfterAnImmediateOneEnds();
+        ImmediateHoldOutlivesADelayedOne();
         ImmediateHoldNeedsNoDelay();
         SleepWithoutPauseTakesRealTime();
         SleepEndingBeforeTheDelayIsNotHeld();

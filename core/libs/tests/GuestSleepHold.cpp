@@ -312,7 +312,7 @@ static void DeadlineBeforeTheDelayedPauseIsNotCredited() {
         const bool armedInTime = Since(start) < milliseconds(480);
         std::this_thread::sleep_for(milliseconds(400));
         const bool returned = sleeper.done.load();
-        KernelResumeGuestClock_nid_no_patch();
+        KernelResumeGuestClockForPipeline_nid_no_patch();
         Require(WaitFor(sleeper.done, milliseconds(5000)));
         if (!armedInTime) continue;
         Require(returned);
@@ -333,7 +333,7 @@ static void ImmediatePauseBeforeTheDeadlineIsCredited() {
         std::this_thread::sleep_for(milliseconds(300));
         const bool returned = sleeper.done.load();
         KernelResumeGuestClock_nid_no_patch();
-        KernelResumeGuestClock_nid_no_patch();
+        KernelResumeGuestClockForPipeline_nid_no_patch();
         Require(WaitFor(sleeper.done, milliseconds(5000)));
         if (!pausedInTime) continue;
         Require(!returned);

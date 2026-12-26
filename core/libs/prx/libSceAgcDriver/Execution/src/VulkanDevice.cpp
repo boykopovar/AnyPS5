@@ -3844,7 +3844,7 @@ namespace {
 struct PipelineWaitClockPause {
     const bool paused = !buildingAhead && KernelPauseGuestClockForPipeline_nid_no_patch();
     PipelineWaitClockPause() = default;
-    ~PipelineWaitClockPause() { if (paused) KernelResumeGuestClock_nid_no_patch(); }
+    ~PipelineWaitClockPause() { if (paused) KernelResumeGuestClockForPipeline_nid_no_patch(); }
     PipelineWaitClockPause(const PipelineWaitClockPause&) = delete;
     PipelineWaitClockPause& operator=(const PipelineWaitClockPause&) = delete;
 };
