@@ -222,23 +222,29 @@ static SDL_AudioDeviceID openOutputDevice(const DeviceSettings& settings, SDL_Au
 static SDL_AudioDeviceID openVibrationDevice(const DeviceSettings& settings, SDL_AudioSpec& obtained, AudioOut2PadLayout& padLayout) {
     const int count = SDL_GetNumAudioDevices(0);
     if (count < 0) throw std::runtime_error(std::string("AudioOut: could not enumerate controller sound cards: ") + SDL_GetError());
+    std::string lastOpenError;
     for (int index = 0; index < count; ++index) {
         const char* name = SDL_GetAudioDeviceName(index, 0);
         if (!AudioOut2IsPadAudioDevice(name)) continue;
         const std::string controllerName(name);
         SDL_AudioSpec native{};
         if (SDL_GetAudioDeviceSpec(index, 0, &native) == 0 && native.channels != 0 && native.channels != AUDIO_OUT2_PAD_CHANNELS) continue;
-        padLayout = AudioOut2PadLayoutForDriver(SDL_GetCurrentAudioDriver());
+        const auto candidateLayout = AudioOut2PadLayoutForDriver(SDL_GetCurrentAudioDriver());
         SDL_AudioSpec desired{};
         desired.freq = static_cast<int>(settings.freq);
         desired.format = AUDIO_F32SYS;
-        desired.channels = static_cast<Uint8>(padLayout.channels);
+        desired.channels = static_cast<Uint8>(candidateLayout.channels);
         desired.samples = static_cast<Uint16>(settings.samplesNum);
         const auto device = SDL_OpenAudioDevice(controllerName.c_str(), 0, &desired, &obtained, 0);
-        if (device == 0) throw std::runtime_error(std::string("AudioOut: could not open the controller sound card: ") + SDL_GetError());
+        if (device == 0) {
+            lastOpenError = "AudioOut: could not open the controller sound card '" + controllerName + "': " + SDL_GetError();
+            continue;
+        }
+        padLayout = candidateLayout;
         SDL_PauseAudioDevice(device, 0);
         return device;
     }
+    if (!lastOpenError.empty()) throw std::runtime_error(lastOpenError);
     return 0;
 }
 
