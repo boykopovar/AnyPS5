@@ -670,6 +670,51 @@ void testPrivateCompositeTableLoadFolding() {
     }
 }
 
+void testLogicOfOneKnownOperandDecidesABranch() {
+    for (const auto op : {spv::OpLogicalAnd, spv::OpLogicalOr}) {
+        for (const bool known : {false, true}) {
+            for (const bool knownFirst : {false, true}) {
+                SpirvModule module;
+                module.EmitCapability(spv::CapabilityShader);
+                const auto typeVoid = module.Type(spv::OpTypeVoid);
+                const auto typeBool = module.Type(spv::OpTypeBool);
+                const auto typeU32 = module.Type(spv::OpTypeInt, 32u, 0u);
+                const auto knownValue = module.Constant(known ? spv::OpConstantTrue : spv::OpConstantFalse, typeBool);
+                const auto zero = module.Constant(spv::OpConstant, typeU32, 0u);
+                const auto typeInputPtr = module.Type(spv::OpTypePointer, spv::StorageClassInput, typeU32);
+                const auto typePrivatePtr = module.Type(spv::OpTypePointer, spv::StorageClassPrivate, typeU32);
+                const auto typeFunction = module.Type(spv::OpTypeFunction, typeVoid);
+                const auto input = module.DefineGlobalVariable(typeInputPtr, spv::StorageClassInput);
+                const auto output = module.DefineGlobalVariable(typePrivatePtr, spv::StorageClassPrivate);
+                const auto lane = module.AllocateId();
+                const auto unknown = module.AllocateId();
+                const auto condition = module.AllocateId();
+                const auto taken = module.AllocateId();
+                const auto merge = module.AllocateId();
+                module.AddFunction(spv::OpFunction, typeVoid, module.AllocateId(), spv::FunctionControlMaskNone, typeFunction);
+                module.AddFunction(spv::OpLabel, module.AllocateId());
+                module.AddFunction(spv::OpLoad, typeU32, lane, input);
+                module.AddFunction(spv::OpUGreaterThan, typeBool, unknown, lane, zero);
+                module.AddFunction(op, typeBool, condition, knownFirst ? knownValue : unknown, knownFirst ? unknown : knownValue);
+                module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+                module.AddFunction(spv::OpBranchConditional, condition, taken, merge);
+                module.AddFunction(spv::OpLabel, taken);
+                module.AddFunction(spv::OpStore, output, lane);
+                module.AddFunction(spv::OpBranch, merge);
+                module.AddFunction(spv::OpLabel, merge);
+                module.AddFunction(spv::OpReturn);
+                module.AddFunction(spv::OpFunctionEnd);
+                const auto counts = opcodeCounts(ShaderRecompiler::SpecializeSpirv(module.Finalize()));
+                const bool decided = known == (op == spv::OpLogicalOr);
+                const std::string label = std::string(op == spv::OpLogicalOr ? "OpLogicalOr" : "OpLogicalAnd") + (known ? " with true " : " with false ") + (knownFirst ? "first" : "second");
+                check(!counts.contains(op), (label + " was not simplified").c_str());
+                check(counts.contains(spv::OpBranchConditional) != decided, (label + " did not decide its branch").c_str());
+                check(counts.contains(spv::OpStore) == (!decided || known), (label + " kept or lost the store behind its branch").c_str());
+            }
+        }
+    }
+}
+
 void testBlockBallotsOfOnePredicateShareOneBallot() {
     SpirvModule module;
     const auto typeBool = module.Type(spv::OpTypeBool);
@@ -1782,6 +1827,7 @@ int main() {
     testIdsStayUniqueBeyondCacheCapacity();
     testUnusedWideConstantsLeaveWithTheirType();
     testEmittedWordsAreStable();
+    testLogicOfOneKnownOperandDecidesABranch();
     testBlockBallotsOfOnePredicateShareOneBallot();
     testInternedSpirvSharesEqualWords();
     testInternedSpirvReleasesUnusedWords();
