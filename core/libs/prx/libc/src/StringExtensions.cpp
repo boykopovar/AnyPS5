@@ -259,18 +259,26 @@ char* APS5_VABI dirname_nid_postfix(const char* path) {
     return buffer;
 }
 
-std::size_t APS5_VABI strnlen_nid_postfix(const char* text, std::size_t limit) {
+std::size_t APS5_VABI strnlen_nid_no_patch(const char* text, std::size_t limit) {
     if (limit == 0) return 0;
     limit = (std::min)(limit, static_cast<std::size_t>(UINTPTR_MAX - reinterpret_cast<std::uintptr_t>(text)));
     const void* end = std::memchr(text, '\0', limit);
     return end == nullptr ? limit : static_cast<std::size_t>(static_cast<const char*>(end) - text);
 }
 
-std::size_t APS5_VABI strnlen_s_nid_postfix(const char* text, std::size_t limit) {
+std::size_t APS5_VABI strnlen_nid_postfix(const char* text, std::size_t limit) {
+    return strnlen_nid_no_patch(text, limit);
+}
+
+std::size_t APS5_VABI strnlen_s_nid_no_patch(const char* text, std::size_t limit) {
     return text ? strnlen_nid_postfix(text, limit) : 0;
 }
 
-char* APS5_VABI strsep_nid_postfix(char** text, const char* delimiters) {
+std::size_t APS5_VABI strnlen_s_nid_postfix(const char* text, std::size_t limit) {
+    return strnlen_s_nid_no_patch(text, limit);
+}
+
+char* APS5_VABI strsep_nid_no_patch(char** text, const char* delimiters) {
     char* token = nullptr;
     if (!GuestCopyIn_nid_no_patch(&token, text, sizeof(token))) throw std::runtime_error("strsep: unreadable cursor");
     if (token == nullptr) return nullptr;
@@ -307,16 +315,32 @@ char* APS5_VABI strsep_nid_postfix(char** text, const char* delimiters) {
     return token;
 }
 
-char* APS5_VABI strncat_nid_postfix(char* destination, const char* source, std::size_t limit) {
+char* APS5_VABI strsep_nid_postfix(char** text, const char* delimiters) {
+    return strsep_nid_no_patch(text, delimiters);
+}
+
+char* APS5_VABI strncat_nid_no_patch(char* destination, const char* source, std::size_t limit) {
     return std::strncat(destination, source, limit);
 }
 
-char* APS5_VABI strpbrk_nid_postfix(const char* text, const char* accept) {
+char* APS5_VABI strncat_nid_postfix(char* destination, const char* source, std::size_t limit) {
+    return strncat_nid_no_patch(destination, source, limit);
+}
+
+char* APS5_VABI strpbrk_nid_no_patch(const char* text, const char* accept) {
     return const_cast<char*>(std::strpbrk(text, accept));
 }
 
-std::size_t APS5_VABI strcspn_nid_postfix(const char* text, const char* reject) {
+char* APS5_VABI strpbrk_nid_postfix(const char* text, const char* accept) {
+    return strpbrk_nid_no_patch(text, accept);
+}
+
+std::size_t APS5_VABI strcspn_nid_no_patch(const char* text, const char* reject) {
     return std::strcspn(text, reject);
+}
+
+std::size_t APS5_VABI strcspn_nid_postfix(const char* text, const char* reject) {
+    return strcspn_nid_no_patch(text, reject);
 }
 
 void APS5_VABI strmode_nid_postfix(int mode, char* guestBuffer) {
@@ -362,7 +386,7 @@ void APS5_VABI strmode_nid_postfix(int mode, char* guestBuffer) {
     GuestCopyOut_nid_no_patch(guestBuffer, buffer, sizeof(buffer));
 }
 
-std::size_t APS5_VABI strlcat_nid_postfix(char* destination, const char* source, std::size_t capacity) {
+std::size_t APS5_VABI strlcat_nid_no_patch(char* destination, const char* source, std::size_t capacity) {
     const auto destinationLength = strnlen_nid_postfix(destination, capacity);
     const auto sourceLength = std::strlen(source);
     if (destinationLength < capacity) {
@@ -372,6 +396,10 @@ std::size_t APS5_VABI strlcat_nid_postfix(char* destination, const char* source,
         destination[destinationLength + count] = '\0';
     }
     return destinationLength + sourceLength;
+}
+
+std::size_t APS5_VABI strlcat_nid_postfix(char* destination, const char* source, std::size_t capacity) {
+    return strlcat_nid_no_patch(destination, source, capacity);
 }
 
 char* APS5_VABI stpcpy_nid_postfix(char* destination, const char* source) {
@@ -393,7 +421,7 @@ char* APS5_VABI stpncpy_nid_postfix(char* destination, const char* source, std::
     return destination + length;
 }
 
-char* APS5_VABI strtok_r_nid_postfix(char* text, const char* delimiters, char** state) {
+char* APS5_VABI strtok_r_nid_no_patch(char* text, const char* delimiters, char** state) {
     static const char exhausted[] = "";
     if (text == nullptr) text = *state;
     if (text == nullptr) return nullptr;
@@ -408,9 +436,17 @@ char* APS5_VABI strtok_r_nid_postfix(char* text, const char* delimiters, char** 
     return text;
 }
 
-char* APS5_VABI strtok_nid_postfix(char* text, const char* delimiters) {
+char* APS5_VABI strtok_r_nid_postfix(char* text, const char* delimiters, char** state) {
+    return strtok_r_nid_no_patch(text, delimiters, state);
+}
+
+char* APS5_VABI strtok_nid_no_patch(char* text, const char* delimiters) {
     thread_local char* state = nullptr;
     return strtok_r_nid_postfix(text, delimiters, &state);
+}
+
+char* APS5_VABI strtok_nid_postfix(char* text, const char* delimiters) {
+    return strtok_nid_no_patch(text, delimiters);
 }
 
 int APS5_VABI __inet_aton_nid_postfix(const char* text, void* address) {

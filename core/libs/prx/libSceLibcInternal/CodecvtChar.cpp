@@ -119,7 +119,7 @@ void APS5_VABI _ZNSt7codecvtIcc9_MbstatetEC2ERKSt8_Locinfom_nid_postfix(GuestLoc
 
 void APS5_VABI _ZNSt7codecvtIcc9_MbstatetED0Ev_nid_postfix(GuestLocale::Facet* self) {
     if (self == nullptr) throw std::invalid_argument("codecvt<char, char>::~codecvt: null object");
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 }

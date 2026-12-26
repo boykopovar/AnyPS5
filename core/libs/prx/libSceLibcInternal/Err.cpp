@@ -30,14 +30,18 @@ const char* ProgramName() {
 
 void Report(const char* format, VaList* args, const int* code) {
     FileStream* const stream = ErrFile();
-    fprintf_nid_postfix(stream, "%s: ", ProgramName());
+    fputs_nid_postfix(ProgramName(), stream);
+    fputs_nid_postfix(": ", stream);
 
     if (format != nullptr) {
         vfprintf_nid_postfix(stream, format, args);
 
         if (code != nullptr) fputs_nid_postfix(": ", stream);
     }
-    if (code != nullptr) fprintf_nid_postfix(stream, "%s\n", strerror_nid_postfix(*code));
+    if (code != nullptr) {
+        fputs_nid_postfix(strerror_nid_postfix(*code), stream);
+        fputs_nid_postfix("\n", stream);
+    }
     else fputs_nid_postfix("\n", stream);
 }
 

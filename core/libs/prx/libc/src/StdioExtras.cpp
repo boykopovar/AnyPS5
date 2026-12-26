@@ -72,10 +72,14 @@ extern "C" {
 
 #endif
 
-[[noreturn]] void APS5_VABI _Assert_nid_postfix(const char* message, const char* location) {
+[[noreturn]] void APS5_VABI _Assert_nid_no_patch(const char* message, const char* location) {
     std::fprintf(stderr, "[libc] guest assertion failed: %s (%s)\n", AssertionText(message).c_str(), AssertionText(location).c_str());
     std::fflush(stderr);
     std::abort();
+}
+
+[[noreturn]] void APS5_VABI _Assert_nid_postfix(const char* message, const char* location) {
+    _Assert_nid_no_patch(message, location);
 }
 
 extern "C" FileStream* __stderrp_nid_postfix;
@@ -92,29 +96,45 @@ extern "C" FileStream* __stderrp_nid_postfix;
 }
 
 // Only the "C" locale exists.
-const char* APS5_VABI setlocale_nid_postfix(int, const char* locale) {
+const char* APS5_VABI setlocale_nid_no_patch(int, const char* locale) {
     if (locale == nullptr) return "C";
     std::string name;
     if (CopyGuestString_nid_no_patch(locale, 2, name) == 0 && (name.empty() || name == "C")) return "C";
     return nullptr;
 }
 
+const char* APS5_VABI setlocale_nid_postfix(int a0, const char* locale) {
+    return setlocale_nid_no_patch(a0, locale);
+}
+
 GuestNewHandler APS5_VABI _ZSt15set_new_handlerPFvvE_nid_postfix(GuestNewHandler handler) {
     return g_newHandler.exchange(handler);
 }
 
-GuestNewHandler APS5_VABI _ZSt15get_new_handlerv_nid_postfix() {
+GuestNewHandler APS5_VABI _ZSt15get_new_handlerv_nid_no_patch() {
     return g_newHandler.load();
+}
+
+GuestNewHandler APS5_VABI _ZSt15get_new_handlerv_nid_postfix() {
+    return _ZSt15get_new_handlerv_nid_no_patch();
 }
 
 unsigned char _ZSt7nothrow_nid_postfix = 0;
 
+void* APS5_VABI _Znwm_nid_no_patch(std::size_t size) {
+    return Allocate(size);
+}
+
 void* APS5_VABI _Znwm_nid_postfix(std::size_t size) {
+    return _Znwm_nid_no_patch(size);
+}
+
+void* APS5_VABI _Znam_nid_no_patch(std::size_t size) {
     return Allocate(size);
 }
 
 void* APS5_VABI _Znam_nid_postfix(std::size_t size) {
-    return Allocate(size);
+    return _Znam_nid_no_patch(size);
 }
 
 void* APS5_VABI _ZnwmSt11align_val_t_nid_postfix(std::size_t size, std::size_t alignment) {
@@ -137,8 +157,12 @@ void* APS5_VABI _ZnamRKSt9nothrow_t_nid_postfix(std::size_t size, const void*) n
     }
 }
 
-void APS5_VABI _ZdlPv_nid_postfix(void* pointer) {
+void APS5_VABI _ZdlPv_nid_no_patch(void* pointer) {
     if (pointer != nullptr) ApplicationHeapFree_nid_no_patch(pointer);
+}
+
+void APS5_VABI _ZdlPv_nid_postfix(void* pointer) {
+    _ZdlPv_nid_no_patch(pointer);
 }
 
 void APS5_VABI _ZdlPvRKSt9nothrow_t_nid_postfix(void* pointer, const void*) noexcept {
@@ -146,8 +170,12 @@ void APS5_VABI _ZdlPvRKSt9nothrow_t_nid_postfix(void* pointer, const void*) noex
 
 }
 
-void APS5_VABI _ZdaPv_nid_postfix(void* pointer) {
+void APS5_VABI _ZdaPv_nid_no_patch(void* pointer) {
     if (pointer != nullptr) ApplicationHeapFree_nid_no_patch(pointer);
+}
+
+void APS5_VABI _ZdaPv_nid_postfix(void* pointer) {
+    _ZdaPv_nid_no_patch(pointer);
 }
 
 void APS5_VABI _ZdlPvm_nid_postfix(void* pointer, std::size_t) {
@@ -158,9 +186,13 @@ void APS5_VABI _ZdaPvm_nid_postfix(void* pointer, std::size_t) {
     if (pointer != nullptr) ApplicationHeapFree_nid_no_patch(pointer);
 }
 
-void APS5_VABI _ZdlPvSt11align_val_t_nid_postfix(void* pointer, std::size_t alignment) {
+void APS5_VABI _ZdlPvSt11align_val_t_nid_no_patch(void* pointer, std::size_t alignment) {
     (void)alignment;
     if (pointer != nullptr) ApplicationHeapFree_nid_no_patch(pointer);
+}
+
+void APS5_VABI _ZdlPvSt11align_val_t_nid_postfix(void* pointer, std::size_t alignment) {
+    _ZdlPvSt11align_val_t_nid_no_patch(pointer, alignment);
 }
 
 void APS5_VABI _ZdlPvmSt11align_val_t_nid_postfix(void* pointer, std::size_t, std::size_t alignment) {

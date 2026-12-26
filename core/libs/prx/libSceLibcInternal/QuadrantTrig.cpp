@@ -23,7 +23,7 @@ bool KnownAtanArguments(long double x, int flags) {
 }
 
 double AtanDouble(double x, int flags) {
-    const double angle = atan_nid_postfix(x);
+    const double angle = atan_nid_no_patch(x);
     const int quadrant = (flags & QuadrantFlags) >> 1;
     const double sign = quadrant == 1 || quadrant == 3 ? -1.0 : 1.0;
     const double high = quadrant == 0 ? 0.0 : quadrant == 3 ? 2.0 * HalfPiHigh : HalfPiHigh;
@@ -156,11 +156,11 @@ long double APS5_VABI _LAtan_nid_postfix(long double x, int flags) {
 }
 
 double APS5_VABI _Tan_nid_postfix(double x, int quadrants) {
-    return Tangent(x, quadrants, tan_nid_postfix);
+    return Tangent(x, quadrants, tan_nid_no_patch);
 }
 
 float APS5_VABI _FTan_nid_postfix(float x, int quadrants) {
-    return Tangent(x, quadrants, tanf_nid_postfix);
+    return Tangent(x, quadrants, tanf_nid_no_patch);
 }
 
 long double APS5_VABI _LTan_nid_postfix(long double x, int quadrants) {
@@ -168,11 +168,11 @@ long double APS5_VABI _LTan_nid_postfix(long double x, int quadrants) {
 }
 
 double APS5_VABI _Sincos_nid_postfix(double x, double* cosine) {
-    return SineCosine(x, cosine, sin_nid_postfix, cos_nid_postfix, "_Sincos");
+    return SineCosine(x, cosine, sin_nid_no_patch, cos_nid_no_patch, "_Sincos");
 }
 
 float APS5_VABI _FSincos_nid_postfix(float x, float* cosine) {
-    return SineCosine(x, cosine, sinf_nid_postfix, cosf_nid_postfix, "_FSincos");
+    return SineCosine(x, cosine, sinf_nid_no_patch, cosf_nid_no_patch, "_FSincos");
 }
 
 long double APS5_VABI _LSincos_nid_postfix(long double x, long double* cosine) {

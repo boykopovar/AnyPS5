@@ -292,9 +292,9 @@ bool CompareIterators(GuestLocale::InputIterator* first, GuestLocale::InputItera
 std::uint64_t EnsureFacetId(std::uint64_t& id) {
     std::atomic_ref<std::uint64_t> slot(id);
     if (slot.load() == 0) {
-        _Locksyslock_nid_postfix();
+        _Locksyslock_nid_no_patch();
         if (slot.load() == 0) slot.store(static_cast<std::uint64_t>(++_ZNSt6locale2id7_Id_cntE_nid_postfix));
-        _Unlocksyslock_nid_postfix();
+        _Unlocksyslock_nid_no_patch();
     }
     return slot.load();
 }
@@ -329,10 +329,10 @@ struct CtypeTraits<char> {
     static bool Is(const GuestLocale::Facet* ctype, short mask, char ch) {
         if (ctype != nullptr) {
             const auto* ct = reinterpret_cast<const GuestLocale::CtypeFacet*>(ctype);
-            const short* table = ct->classification != nullptr ? ct->classification : _Getpctype_nid_postfix();
+            const short* table = ct->classification != nullptr ? ct->classification : _Getpctype_nid_no_patch();
             return (table[static_cast<unsigned char>(ch)] & mask) != 0;
         }
-        return (_Getpctype_nid_postfix()[static_cast<unsigned char>(ch)] & mask) != 0;
+        return (_Getpctype_nid_no_patch()[static_cast<unsigned char>(ch)] & mask) != 0;
     }
 
     static char Narrow(const GuestLocale::Facet* ctype, char ch, char fallback) {
@@ -355,7 +355,7 @@ struct CtypeTraits<char> {
             const auto* ct = reinterpret_cast<const GuestLocale::CtypeFacet*>(ctype);
             if (ct->lower != nullptr) return static_cast<char>(ct->lower[static_cast<unsigned char>(ch)]);
         }
-        return static_cast<char>(_Getptolower_nid_postfix()[static_cast<unsigned char>(ch)]);
+        return static_cast<char>(_Getptolower_nid_no_patch()[static_cast<unsigned char>(ch)]);
     }
 };
 
@@ -378,7 +378,7 @@ struct CtypeTraits<std::uint16_t> {
             }
         }
         const int narrowed = _Wctob_nid_postfix(ch);
-        return narrowed != -1 && (_Getpctype_nid_postfix()[static_cast<unsigned char>(narrowed)] & mask) != 0;
+        return narrowed != -1 && (_Getpctype_nid_no_patch()[static_cast<unsigned char>(narrowed)] & mask) != 0;
     }
 
     static char Narrow(const GuestLocale::Facet* ctype, std::uint16_t ch, char fallback) {
@@ -928,7 +928,7 @@ void APS5_VABI TimeFieldsDestroyFacet_nid_no_patch(GuestLocale::Facet*) {}
 
 void APS5_VABI TimeFieldsDeleteFacet_nid_no_patch(GuestLocale::Facet* self) {
     if (self == nullptr) GuestFault_nid_no_patch(__func__);
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 void APS5_VABI TimeFieldsDestroyWideTimeGet_nid_no_patch(GuestLocale::Facet* self) {
@@ -937,7 +937,7 @@ void APS5_VABI TimeFieldsDestroyWideTimeGet_nid_no_patch(GuestLocale::Facet* sel
 
 void APS5_VABI TimeFieldsDeleteWideTimeGet_nid_no_patch(GuestLocale::Facet* self) {
     _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED2Ev_nid_postfix(self);
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 void APS5_VABI TimeFieldsRetainFacet_nid_no_patch(GuestLocale::Facet* self) {
@@ -1077,9 +1077,9 @@ std::size_t APS5_VABI _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIw
             struct FacetGuard {
                 void* ptr;
                 ~FacetGuard() {
-                    if (ptr != nullptr) _ZdlPv_nid_postfix(ptr);
+                    if (ptr != nullptr) _ZdlPv_nid_no_patch(ptr);
                 }
-            } guard{_Znwm_nid_postfix(sizeof(GuestTimeGetWideFacet))};
+            } guard{_Znwm_nid_no_patch(sizeof(GuestTimeGetWideFacet))};
             ConstructWideTimeGetFacet(static_cast<GuestLocale::Facet*>(guard.ptr), name, 0, __func__);
             auto* object = static_cast<GuestLocale::Facet*>(guard.ptr);
             Store(facet, object, __func__, "facet pointer");

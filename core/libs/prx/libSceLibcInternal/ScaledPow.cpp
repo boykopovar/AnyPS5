@@ -5,11 +5,11 @@
 extern "C" {
 
 double APS5_VABI _Pow_nid_postfix(double x, double y, short*) {
-    return pow_nid_postfix(x, y);
+    return pow_nid_no_patch(x, y);
 }
 
 float APS5_VABI _FPow_nid_postfix(float x, float y, short*) {
-    return powf_nid_postfix(x, y);
+    return powf_nid_no_patch(x, y);
 }
 
 long double APS5_VABI _LPow_nid_postfix(long double x, long double y, short* exponent) {

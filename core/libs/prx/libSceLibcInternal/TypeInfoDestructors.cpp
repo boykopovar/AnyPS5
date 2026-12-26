@@ -6,7 +6,7 @@
 namespace {
 
 void RunTypeInfoDestructor(void* self, bool deleting) {
-    if (deleting) _ZdlPv_nid_postfix(self);
+    if (deleting) _ZdlPv_nid_no_patch(self);
 }
 
 }
