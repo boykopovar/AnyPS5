@@ -12952,6 +12952,11 @@ void verifyHostInterpolationFirst() {
     inputs = slotInputs({0x0u, 0x400u, 0x22u, 0x320u}, mixed, true);
     require(inputs.size() == 1u && inputs[0].first == 0u && inputs[0].second, "host interpolation first did not keep KHR barycentrics for a slot read flat and interpolated");
     require(!recompileSlots({0x0u, 0x400u, 0x22u, 0x320u}, mixed, true).barycentricEmulation.active, "host interpolation first emulated barycentrics the device provides");
+    static constexpr std::array<std::uint32_t, 7> besideVertex{0xc8100000u, 0xc8110001u, 0xc8160400u, 0xc81a0401u, 0xf800180fu, 0x06060504u, 0xbf810000u};
+    inputs = slotInputs({0x0u, 0x1u}, besideVertex, true);
+    require(inputs.size() == 2u && inputs[0].first == 0u && !inputs[0].second && inputs[1].first == 1u && inputs[1].second, "host interpolation first read a plain v_interp input per vertex beside an input whose vertices are read");
+    inputs = slotInputs({0x3u, 0x3u}, besideVertex, true);
+    require(inputs.size() == 1u && inputs[0].first == 3u && inputs[0].second, "host interpolation first declared one slot both interpolated and per vertex");
     using namespace ShaderRecompiler;
     const RequestSerializer serializer;
     const auto replayFixture = [&](std::initializer_list<std::uint32_t> controls, std::span<const std::uint32_t> code) {
@@ -12979,6 +12984,7 @@ void verifyHostInterpolationFirst() {
     };
     replayFixture({0x3u, 0x3u}, shared);
     replayFixture({0x0u, 0x400u, 0x22u, 0x320u}, mixed);
+    replayFixture({0x0u, 0x1u}, besideVertex);
 }
 
 void verifyF16PixelParameterSlots() {
