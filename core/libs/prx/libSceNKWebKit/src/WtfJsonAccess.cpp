@@ -361,7 +361,7 @@ private:
 };
 
 struct OwnedStringBuilder {
-    OwnedStringBuilder() { builder.is8Bit = true; }
+    OwnedStringBuilder() { WtfAbi::Clear(builder); }
     OwnedStringBuilder(const OwnedStringBuilder&) = delete;
     OwnedStringBuilder& operator=(const OwnedStringBuilder&) = delete;
     ~OwnedStringBuilder() { WtfAbi::Clear(builder); }

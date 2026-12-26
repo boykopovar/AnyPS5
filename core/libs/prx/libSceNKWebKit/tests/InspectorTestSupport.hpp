@@ -70,7 +70,9 @@ inline std::string Read(const StringImpl* string) {
 
 inline std::string Serialize(const NKWebKit::JsonAbi::Value* value) {
     if (!value) return "<none>";
-    NKWebKit::JsonAbi::StringBuilder output{String(), nullptr, nullptr, false, true, 0, true};
+    NKWebKit::JsonAbi::StringBuilder output{};
+    NKWebKit::WtfAbi::Clear(output);
+    output.shouldCrashOnOverflow = true;
     value->vptr->writeJSON(value, output);
     const String text = NKWebKit::WtfAbi::ToString(output);
     NKWebKit::WtfAbi::Clear(output);
