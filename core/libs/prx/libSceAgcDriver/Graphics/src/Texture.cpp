@@ -5750,7 +5750,10 @@ std::shared_ptr<Buffer> StorageTexture::ComposeGuestBytes(const Context& context
     GuestMemory::ReadCommittedUnsynced(address, staging->Bytes());
     if (guest != nullptr) guest->assign(staging->Bytes().begin(), staging->Bytes().end());
     if (collected != nullptr) *collected = before;
-    for (const auto& image : images) image->recordPendingInto(recorder, address, address + bytes, staging->Handle());
+    for (const auto& image : images) {
+        image->recordPendingInto(recorder, address, address + bytes, staging->Handle());
+        image->lent = true;
+    }
     recorder.Keep(staging, bytes);
     return staging;
 }
