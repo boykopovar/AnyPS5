@@ -222,15 +222,18 @@ std::uint64_t MonotonicDeadline(const GuestTimespec* abstime) {
 
 struct OpenWaitCleanup {
     std::shared_ptr<Open>* open;
+    PooledBuffer* scratch;
 };
 
 static const auto ReleaseOpenOnThreadExit = [](void* argument) APS5_VABI {
-    static_cast<OpenWaitCleanup*>(argument)->open->reset();
+    auto* context = static_cast<OpenWaitCleanup*>(argument);
+    context->open->reset();
+    if (context->scratch) context->scratch->data.reset();
 };
 
 class OpenWaitGuard {
 public:
-    explicit OpenWaitGuard(std::shared_ptr<Open>& open) : context{&open} {
+    explicit OpenWaitGuard(std::shared_ptr<Open>& open, PooledBuffer* scratch = nullptr) : context{&open, scratch} {
         __pthread_cleanup_push_imp_nid_postfix(ReleaseOpenOnThreadExit, &context, &handler);
     }
     ~OpenWaitGuard() { __pthread_cleanup_pop_imp_nid_postfix(0); }
@@ -243,10 +246,10 @@ private:
 };
 
 template <typename Ready>
-int WaitFor(std::shared_ptr<Open>& open, std::unique_lock<std::mutex>& lock, TimedWait::Condition& signal, const GuestTimespec* abstime, Ready ready) {
+int WaitFor(std::shared_ptr<Open>& open, std::unique_lock<std::mutex>& lock, TimedWait::Condition& signal, const GuestTimespec* abstime, Ready ready, PooledBuffer* scratch = nullptr) {
     if (ready()) return 0;
     if (open->nonblocking) return GuestEagain;
-    OpenWaitGuard guard(open);
+    OpenWaitGuard guard(open, scratch);
     if (abstime == nullptr) {
         signal.Wait(lock, ready);
         return 0;
@@ -366,7 +369,7 @@ int APS5_VABI kmq_timedsend_nid_postfix(int descriptor, const char* message, std
     }
     std::unique_lock lock(queue.lock);
     const auto space = [&] { return static_cast<std::int64_t>(queue.Count()) < queue.maxmsg; };
-    if (const int error = WaitFor(open, lock, queue.writable, abstime != nullptr ? &deadline : nullptr, space)) return Fail(error);
+    if (const int error = WaitFor(open, lock, queue.writable, abstime != nullptr ? &deadline : nullptr, space, &heapScratch)) return Fail(error);
     if (queue.head == queue.messages.size()) {
         queue.messages.clear();
         queue.head = 0;
