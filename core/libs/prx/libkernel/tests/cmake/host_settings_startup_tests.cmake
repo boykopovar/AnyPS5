@@ -1,0 +1,13 @@
+add_test_executable(host_settings_startup_tests ${LIBS_INCLUDE_DIR}/tests/HostSettingsStartup.cpp)
+target_include_directories(host_settings_startup_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(host_settings_startup_tests PRIVATE libSceVideoOut libSceAgcDriver libkernel libc)
+configure_windows_unwind(host_settings_startup_tests)
+foreach(case aspect environment absent invalid output)
+    add_test(NAME host_settings_startup_${case} COMMAND host_settings_startup_tests ${case})
+    set_tests_properties(host_settings_startup_${case} PROPERTIES TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(host_settings_startup_${case} PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endforeach()
+set_tests_properties(host_settings_startup_output PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK videoout_app0)

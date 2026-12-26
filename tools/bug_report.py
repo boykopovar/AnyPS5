@@ -105,6 +105,7 @@ anyps5-report.json        the run report of the last run, redacted
 anyps5.log                the log of the run (ANYPS5_LOG_FILE), redacted
 anyps5-input.ini          the shared input mapping, redacted
 anyps5-input-profile.ini  the title's input mapping overrides, redacted
+anyps5-settings.ini       the display settings file, redacted
 anyps5-settings.txt       the ANYPS5_ and APS5_ environment variables of the run, redacted
 host.txt                  operating system, machine and Python version
 README.txt                this file
@@ -140,7 +141,7 @@ def host_text():
     )
 
 
-def bundle_members(report, *, home, user, host, log=None, input_config=None, environ=None):
+def bundle_members(report, *, home, user, host, log=None, input_config=None, settings_file=None, environ=None):
     try:
         data = json.loads(Path(report).read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_object)
     except ValueError as error:
@@ -171,6 +172,8 @@ def bundle_members(report, *, home, user, host, log=None, input_config=None, env
                 members["anyps5.log"] = redact(stream.read(), **identity)
     if input_config is not None and Path(input_config).is_file():
         members["anyps5-input.ini"] = redact(Path(input_config).read_text(encoding="utf-8", errors="replace"), **identity)
+    if settings_file is not None and Path(settings_file).is_file():
+        members["anyps5-settings.ini"] = redact(Path(settings_file).read_text(encoding="utf-8", errors="replace"), **identity)
     if environ is not None:
         members["anyps5-settings.txt"] = settings_text(environ, identity)
     members["host.txt"] = redact(host_text(), **identity)
@@ -178,11 +181,11 @@ def bundle_members(report, *, home, user, host, log=None, input_config=None, env
     return ((name, content.encode("utf-8", errors="backslashreplace")) for name, content in members.items())
 
 
-def make_bundle(report, out, *, home, user, host, log=None, input_config=None, environ=None):
+def make_bundle(report, out, *, home, user, host, log=None, input_config=None, settings_file=None, environ=None):
     out = Path(out)
     if out.exists():
         raise FileExistsError(f"{out} already exists")
-    members = bundle_members(report, home=home, user=user, host=host, log=log, input_config=input_config, environ=environ)
+    members = bundle_members(report, home=home, user=user, host=host, log=log, input_config=input_config, settings_file=settings_file, environ=environ)
     names = []
     destination = out.open("xb")
     try:
@@ -214,6 +217,7 @@ def main(argv=None):
     parser.add_argument("--log", default=os.environ.get("ANYPS5_LOG_FILE") or None, help="log file to include (default: ANYPS5_LOG_FILE)")
     default_config = os.environ.get("ANYPS5_INPUT_CONFIG") or "anyps5-input.ini"
     parser.add_argument("--input-config", default=default_config, help="input mapping to include (default: ANYPS5_INPUT_CONFIG or ./anyps5-input.ini)")
+    parser.add_argument("--settings-file", default="anyps5-settings.ini", help="display settings file to include (default: ./anyps5-settings.ini)")
     parser.add_argument("--out", default="bug-report.zip", help="bundle to write; an existing file is never overwritten (default: bug-report.zip)")
     parser.add_argument("--preview", action="store_true", help="list redacted ZIP entries and uncompressed sizes without writing an archive")
     args = parser.parse_args(argv)
@@ -221,7 +225,7 @@ def main(argv=None):
         print(f"bug_report: no run report at {args.report}", file=sys.stderr)
         return 1
     try:
-        inputs = dict(log=args.log, input_config=args.input_config, environ=os.environ, **identities())
+        inputs = dict(log=args.log, input_config=args.input_config, settings_file=args.settings_file, environ=os.environ, **identities())
         if args.preview:
             sizes = sorted((name, len(content)) for name, content in bundle_members(args.report, **inputs))
             for name, size in sizes:

@@ -436,6 +436,25 @@ On Linux, set `ANYPS5_HEADLESS=1` to present without creating a visible Vulkan w
 
 On Linux, the bundled SDL2 requests server-side window decorations when the Wayland compositor advertises xdg-decoration. Compositors without xdg-decoration, including GNOME, use libdecor when it is available. If libdecor fails to configure the window within three seconds, AnyPS5 retries with xdg-shell. The retry can open without decorations, and startup reports an error if the compositor fails to configure that window too. Set `SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR=0` to disable libdecor, `SDL_VIDEO_WAYLAND_PREFER_LIBDECOR=1` to try it first, or `SDL_VIDEODRIVER=x11` to select X11 or XWayland.
 
+### Settings file
+
+Create `anyps5-settings.ini` beside the converted app's executable to keep its display settings, so you do not have to set environment variables at each start:
+
+```ini
+# Fullscreen with FSR upscaling
+ANYPS5_FULLSCREEN=1
+ANYPS5_UPSCALE=fsr
+```
+
+The file accepts `ANYPS5_FULLSCREEN`, `ANYPS5_WINDOW_MODE`, `ANYPS5_WINDOW_SIZE`, `ANYPS5_DISPLAY_INDEX`, `ANYPS5_ASPECT`, `ANYPS5_UPSCALE`, `ANYPS5_FSR_SHARPNESS` and `APS5_OUTPUT_RESOLUTION`, one `NAME=value` per line, each at most once. The values are the same as for the [environment variables](#display-resolution-and-window-size) and the [upscaling settings](#upscaling). `#` or `;` starts a comment. Save the file as UTF-8.
+
+- A variable that is already set in the environment wins over the file.
+- The file is read once, when the app starts, so a change applies at the next start. A program that the app starts inherits the values, so it reports them as already set and does not see an edit made while the app runs.
+- An unknown name, a repeated name, a missing value or any other invalid line stops the app at start with an error that names the file and the line.
+- `APS5_OUTPUT_RESOLUTION` only sets the display class that the app is told about. The app chooses its own render size and can ignore it.
+
+When the file is loaded, the app writes a line such as `[settings] anyps5-settings.ini: ANYPS5_FULLSCREEN=1 applied, ANYPS5_UPSCALE already set` to standard error, which a `--windows-gui` build started from Explorer writes to `anyps5.log`. If that line is missing, check that the file is beside the executable and that Windows did not save it as `anyps5-settings.ini.txt`.
+
 ### VR compatibility
 
 AnyPS5 does not currently support PS VR2 headsets or PC VR headsets connected through an OpenXR runtime. It does not provide headset tracking, stereoscopic output or reprojection. A VR title may skip its headset setup when no device is detected, but that does not mean its VR gameplay is supported.
@@ -907,13 +926,13 @@ ANYPS5_LOG_FILE=run.log ./app.elf
 Run `python3 tools/bug_report.py --preview` to list the redacted bundle entries and their uncompressed sizes.
 The preview creates no ZIP and prints no file contents.
 
-`python3 tools/bug_report.py` gathers what a bug report needs into one zip file: the run report `anyps5-report.json`, the log, and the input mapping, with your personal details redacted. It also writes `host.txt` with the operating system, machine and Python version, and a `README.txt` that says what was redacted.
+`python3 tools/bug_report.py` gathers what a bug report needs into one zip file: the run report `anyps5-report.json`, the log, the input mapping and the settings file, with your personal details redacted. It also writes `host.txt` with the operating system, machine and Python version, and a `README.txt` that says what was redacted.
 
-- By default it reads `./anyps5-report.json`, the log named by `ANYPS5_LOG_FILE` and the input mapping named by `ANYPS5_INPUT_CONFIG` (or `./anyps5-input.ini`), and writes `bug-report.zip`. Use `--report`, `--log`, `--input-config` and `--out` to choose other files.
+- By default it reads `./anyps5-report.json`, the log named by `ANYPS5_LOG_FILE` and the input mapping named by `ANYPS5_INPUT_CONFIG` (or `./anyps5-input.ini`), and writes `bug-report.zip`. It also includes `./anyps5-settings.ini`, the [settings file](#settings-file), when it exists. Use `--report`, `--log`, `--input-config`, `--settings-file` and `--out` to choose other files.
 - The bundle includes `anyps5-settings.txt` with redacted values for `ANYPS5_*` and `APS5_*` variables set in the environment of the bundling command. Run it with the same settings used to launch the app to record those settings.
 - If the report names a title, the tool looks for `anyps5-input.<TITLEID>.ini` beside the shared mapping, even if the shared file is absent. The bundle includes that title's overrides as `anyps5-input-profile.ini`.
 - Redaction replaces your home directory with `~`, your user and host names with `<user>` and `<host>`, and IPv4 addresses with `<ip>`. It matches whole words only, so a user name inside another word is not changed. It does not know other personal details, such as a name typed into a title, a file name that contains your name, or an IPv6 address; open the bundle and check it before you attach it.
-- A missing log or input mapping is left out of the bundle. The run report must be valid JSON. An existing bundle is never overwritten: the command exits with status 1 and names the file.
+- A missing log, input mapping or settings file is left out of the bundle. The run report must be valid JSON. An existing bundle is never overwritten: the command exits with status 1 and names the file.
 
 ### Frame watchdog
 
