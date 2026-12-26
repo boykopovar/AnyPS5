@@ -23,6 +23,7 @@ struct SpirvRequirements {
     bool functionLds = false;
     bool ldsLock = false;
     bool ldsBufferInt64Atomics = false;
+    bool ldsSharedInt64Atomics = false;
     std::uint32_t functionLdsDwords = 0;
     std::unordered_map<const IrValue*, std::uint32_t> functionLdsAddresses;
     bool functionScratch = false;

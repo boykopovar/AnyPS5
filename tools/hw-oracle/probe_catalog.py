@@ -1,6 +1,8 @@
 import argparse
 from datetime import datetime, timezone
+import errno
 import hashlib
+import io
 import json
 import os
 import platform
@@ -287,8 +289,30 @@ def generate(probes, catalog_digest, output_dir):
 
 
 def list_probes(probes):
-    for probe in probes:
-        print(f"{probe['id']}\t{probe['instruction']}\t{len(probe['rows'])} rows\t{probe['description']}")
+    if sys.stdout is None:
+        return
+    try:
+        for probe in probes:
+            sys.stdout.write(f"{probe['id']}\t{probe['instruction']}\t{len(probe['rows'])} rows\t{probe['description']}\n")
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def validate_device_label(value):
