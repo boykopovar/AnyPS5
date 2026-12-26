@@ -3,6 +3,8 @@
 
 #include <stop_token>
 
+#include "prx/libc/include/general/VabiMacros.hpp"
+
 class ProcessShutdown final {};
 
 extern "C" void LibcRegisterShutdown_nid_postfix(void (*callback)());
@@ -14,6 +16,8 @@ extern "C" void LibcRequestExit_nid_postfix(int code);
 extern "C" [[noreturn]] void LibcAwaitExit_nid_postfix();
 extern "C" void LibcStartExit_nid_postfix();
 extern "C" bool LibcExitStarted_nid_no_patch();
+extern "C" int HostThreadAtexit_nid_no_patch(void (APS5_VABI *destructor)(void*), void* object);
+extern "C" void LibcRunThreadAtexit_nid_no_patch();
 extern "C" [[noreturn]] void LibcExit_nid_no_patch(int code);
 extern "C" [[noreturn]] void LibcExitWithoutHandlers_nid_no_patch(int code);
 extern "C" [[noreturn]] void LibcTerminate_nid_no_patch(int code);

@@ -168,6 +168,12 @@ int DriveNestedExit() {
     std::puts("Guest nested exit completed");
     return 0;
 }
+int dsoHandle = 0;
+
+void APS5_VABI AppendThreadFinalizer(void* object) {
+    AppendMarker(static_cast<const char*>(object));
+}
+
 int DriveExitOrder() {
     const auto self = OwnExecutable();
     const auto marker = std::filesystem::temp_directory_path() / ("anyps5-exit-order-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".txt");
@@ -181,7 +187,7 @@ int DriveExitOrder() {
     std::error_code ignored;
     std::filesystem::remove(marker, ignored);
     Require(code == 0);
-    Require(text == "guest finalizer\nshutdown\n");
+    Require(text == "second thread finalizer\nfirst thread finalizer\nguest finalizer\nshutdown\n");
     std::puts("Guest finalizers ran before shutdown");
     return 0;
 }
@@ -286,7 +292,11 @@ int main(int argc, char** argv) {
     }
     if (argc > firstArgument && std::strcmp(argv[firstArgument], "--exit-order") == 0) {
         LibcRegisterShutdown_nid_postfix(GuestExitShutdown);
+        static char first[] = "first thread finalizer";
+        static char second[] = "second thread finalizer";
+        Require(__cxa_thread_atexit_nid_postfix(AppendThreadFinalizer, first, &dsoHandle) == 0);
         Require(__cxa_atexit_nid_postfix(CheckShutdownStillRunning, nullptr, nullptr) == 0);
+        Require(__cxa_thread_atexit_nid_postfix(AppendThreadFinalizer, second, &dsoHandle) == 0);
         exit_nid_postfix(0);
 
         return 2;

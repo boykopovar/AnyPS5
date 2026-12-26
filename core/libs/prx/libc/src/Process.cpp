@@ -259,6 +259,7 @@ bool LibcExitStarted_nid_no_patch() {
 
 [[noreturn]] void LibcExit_nid_no_patch(int code) {
     StartExit();
+    LibcRunThreadAtexit_nid_no_patch();
     CxaFinalize_nid_no_patch(nullptr);
     LibcRunShutdown_nid_postfix();
     LibcRunReportFinishExit_nid_no_patch(code);
