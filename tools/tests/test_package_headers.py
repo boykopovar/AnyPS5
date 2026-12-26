@@ -48,6 +48,34 @@ class PackageHeadersBasicArchiveTests(unittest.TestCase):
             for name, content in expected.items():
                 self.assertEqual(archive.extractfile(name).read(), content)
 
+    def test_both_archives_use_one_snapshot_when_a_header_changes_mid_package(self):
+        original_writestr = zipfile.ZipFile.writestr
+        for epoch in (None, "1700000000"):
+            self.api.write_bytes(b"#pragma once\nstruct Original {};\n")
+            output = self.root / ("snapshot-default" if epoch is None else "snapshot-fixed")
+            zip_path = output / "prx-headers-v1.zip"
+            changed = False
+
+            def write_then_change(archive, *args, **kwargs):
+                nonlocal changed
+                result = original_writestr(archive, *args, **kwargs)
+                if archive.filename == str(zip_path) and not changed:
+                    self.api.write_bytes(b"#pragma once\nstruct Changed {};\n")
+                    changed = True
+                return result
+
+            with patch.object(zipfile.ZipFile, "writestr", write_then_change):
+                with patch.object(package_headers, "source_date_epoch",
+                                  return_value=None if epoch is None else int(epoch)):
+                    package_headers.package(self.root, output, "v1")
+            self.assertTrue(changed)
+            with zipfile.ZipFile(zip_path) as archive:
+                zip_content = archive.read("include/anyps5/prx/libSample/Api.hpp")
+            with tarfile.open(output / "prx-headers-v1.tar.gz") as archive:
+                tar_content = archive.extractfile("include/anyps5/prx/libSample/Api.hpp").read()
+            self.assertEqual(zip_content, b"#pragma once\nstruct Original {};\n")
+            self.assertEqual(tar_content, zip_content)
+
     def test_package_with_source_date_epoch(self):
         epoch = "1700000000"
         with patch.dict(os.environ, {"SOURCE_DATE_EPOCH": epoch}):
