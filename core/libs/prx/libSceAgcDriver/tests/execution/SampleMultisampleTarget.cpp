@@ -1164,6 +1164,34 @@ void CheckDrawOverInitial(const AgcDriver::Graphics::State& state, const std::ve
     Require(drawn != 0u && untouched != 0u, "nonuniform samples were not checked on both sides of the draw");
 }
 
+float NormalHalf(std::uint16_t bits) {
+    Require((bits & 0x8000u) == 0u && (bits & 0x7c00u) != 0u && (bits & 0x7c00u) != 0x7c00u, "a resolved component is not a positive normal number");
+    return std::ldexp(static_cast<float>(0x400u + (bits & 0x3ffu)), static_cast<int>(bits >> 10u) - 25);
+}
+
+void CheckResolveOfInitial(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& source, const std::vector<std::array<float, 4>>& expected, std::uint32_t fragments) {
+    using namespace AgcDriver::Graphics;
+    Block resolved(BlockBytes);
+    const auto destination = DecodeTarget(resolved.Address(), 0u);
+    device.ColorMetadataPass({ColorMetadataPass::Mode::Resolve, {destination}, source});
+    StorageTexture::FlushPending(resolved.Address(), resolved.bytes, nullptr, "test read-back");
+    device.WaitIdle();
+    std::vector<std::byte> stored(resolved.bytes);
+    AgcDriver::GuestMemory::Read(resolved.Address(), stored);
+    const ColorTargetLayout layout(Side, Side, destination.tileMode, destination.elementBytes);
+    for (std::uint32_t y = 0u; y < Side; ++y) {
+        for (std::uint32_t x = 0u; x < Side; ++x) {
+            std::array<std::uint16_t, 4> texel{};
+            std::memcpy(texel.data(), stored.data() + layout.Offset(x, y), sizeof(texel));
+            for (std::size_t component = 0u; component < texel.size(); ++component) {
+                float sum = 0.0f;
+                for (std::uint32_t sample = 0u; sample < fragments; ++sample) sum += expected[(y * Side + x) * fragments + sample][component];
+                Require(NormalHalf(texel[component]) == sum / static_cast<float>(fragments), "a resolve of samples no draw touched does not average guest memory");
+            }
+        }
+    }
+}
+
 int NonuniformInitialContents(AgcDriver::VulkanDevice& device) {
     using namespace AgcDriver::Graphics;
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
@@ -1181,6 +1209,8 @@ int NonuniformInitialContents(AgcDriver::VulkanDevice& device) {
             const std::vector<std::uint8_t> before(block.data, block.data + block.bytes);
             auto color = DecodeTarget(block.Address(), shift);
             color.pipeBankXor = pipeBankXor;
+            CheckResolveOfInitial(device, color, expected, fragments);
+            ClearMultisampleTargets(context.device);
             const auto state = TargetState(color);
             Draw(device, state);
             auto descriptor = TargetDescriptor(block, shift);
