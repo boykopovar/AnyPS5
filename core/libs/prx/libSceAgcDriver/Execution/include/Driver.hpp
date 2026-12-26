@@ -24,6 +24,14 @@ struct AwaitedWait {
     std::uint32_t bytes = 0;
 };
 
+struct SkippedDispatchPrebuilds {
+    std::uint64_t items = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t overBudget = 0;
+    std::uint64_t itemLimit = 0;
+    std::uint64_t byteLimit = 0;
+};
+
 struct RetiredOwners {
     std::uint64_t color = 0;
     std::uint64_t depthOwners = 0;
@@ -120,6 +128,7 @@ extern "C" void AgcDriverCheckFailure_nid_postfix();
 extern "C" void AgcDriverWaitForPipelineJournal_nid_postfix();
 extern "C" void AgcDriverPipelineBuildProgress_nid_no_patch(std::uint64_t* building, std::uint64_t* built, std::uint64_t* replayDone, std::uint64_t* replayTotal);
 extern "C" std::uint64_t AgcDriverDispatchesAdoptedAhead_nid_postfix();
+extern "C" void AgcDriverSkippedDispatchPrebuilds_nid_postfix(AgcDriver::SkippedDispatchPrebuilds* counts);
 extern "C" std::uint64_t AgcDriverDispatchesRejectedAhead_nid_postfix();
 extern "C" void AgcDriverWorkCounters_nid_postfix(AgcDriver::WorkCounters* counters);
 extern "C" void AgcDriverRequestBatchStamps_nid_postfix();

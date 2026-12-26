@@ -2630,7 +2630,7 @@ public:
             if (pool == nullptr) continue;
             std::unique_lock lock(pool->mutex, std::try_to_lock);
             if (!lock.owns_lock()) return std::nullopt;
-            pending += pool->tasks.size() + pool->background.size() + pool->running;
+            pending += pool->tasks.size() + pool->background.size() + pool->idleTasks.size() + pool->running;
         }
         return pending;
     }
@@ -2709,6 +2709,22 @@ public:
         task();
     }
 
+    bool SubmitIdle(std::function<void()> task) {
+        {
+            std::lock_guard lock(mutex);
+            if (closed || threads < budgetedLimit + 2u) return false;
+            idleTasks.push_back({std::move(task)});
+        }
+        ready.notify_one();
+        return true;
+    }
+
+    void DropIdle() {
+        std::deque<Task> dropped;
+        std::lock_guard lock(mutex);
+        dropped.swap(idleTasks);
+    }
+
     void Prioritize(const PreparedShaders& prepared) {
         std::lock_guard lock(mutex);
         moveToFront(prepared);
@@ -2757,6 +2773,8 @@ public:
             }
             std::ranges::move(background, std::back_inserter(dropped));
             background.clear();
+            std::ranges::move(idleTasks, std::back_inserter(dropped));
+            idleTasks.clear();
             idle.wait(lock, [&] { return tasks.empty() && running == 0; });
             joined.swap(workers);
         }
@@ -2842,6 +2860,7 @@ private:
         PerformanceTrace::BindThread("shader prepare", TraceThread::DefaultCapacity / 8);
         for (;;) {
             Task task;
+            bool fromIdle = false;
             {
                 std::unique_lock lock(pool.mutex);
                 auto next = pool.tasks.end();
@@ -2849,12 +2868,19 @@ private:
                 pool.ready.wait(lock, [&] {
                     next = std::ranges::find_if(pool.tasks, [&](const Task& queued) { return !queued.budgeted || pool.budgetedRunning < pool.budgetedLimit; });
                     fromBackground = !pool.background.empty() && (next == pool.tasks.end() || pool.foregroundRun >= ForegroundBeforeBackground);
-                    return fromBackground || next != pool.tasks.end() || (pool.closed && pool.tasks.empty());
+                    fromIdle = !pool.idleTasks.empty() && !pool.idleRunning && pool.tasks.empty() && pool.background.empty() && pool.budgetedRunning == 0;
+                    return fromBackground || fromIdle || next != pool.tasks.end() || (pool.closed && pool.tasks.empty());
                 });
                 if (fromBackground) {
                     task = std::move(pool.background.front());
                     pool.background.pop_front();
                     pool.foregroundRun = 0;
+                } else if (fromIdle) {
+                    task = std::move(pool.idleTasks.front());
+                    pool.idleTasks.pop_front();
+                    pool.idleRunning = true;
+                    task.sequence = ++pool.submitted;
+                    pool.unfinished.insert(task.sequence);
                 } else if (next == pool.tasks.end()) {
                     liveWorkers.fetch_sub(1, std::memory_order_acq_rel);
                     return nullptr;
@@ -2877,9 +2903,10 @@ private:
                 std::lock_guard lock(pool.mutex);
                 --pool.running;
                 if (budgeted) --pool.budgetedRunning;
+                if (fromIdle) pool.idleRunning = false;
                 pool.unfinished.erase(sequence);
                 pool.disown(prepared, sequence);
-                drained = pool.tasks.empty() && pool.background.empty() && pool.running == 0;
+                drained = pool.tasks.empty() && pool.background.empty() && pool.idleTasks.empty() && pool.running == 0;
                 pool.idle.notify_all();
             }
             if (budgeted) pool.ready.notify_all();
@@ -2904,6 +2931,8 @@ private:
     std::deque<Task> tasks;
     std::atomic<std::size_t> waitingPrograms{0};
     std::deque<Task> background;
+    std::deque<Task> idleTasks;
+    bool idleRunning = false;
     unsigned foregroundRun = 0;
     std::vector<Worker> workers;
     unsigned threads = 0;
@@ -3048,6 +3077,14 @@ void PrioritizeLibraryPrebuilds(std::span<const std::uint64_t> programs) {
 
 void SubmitComputePrebuild(std::function<void()> task) {
     RegistrationPreparePool::Prebuild().Submit(std::move(task), nullptr, true);
+}
+
+bool SubmitIdleComputePrebuild(std::function<void()> task) {
+    return RegistrationPreparePool::Prebuild().SubmitIdle(std::move(task));
+}
+
+void DropIdleComputePrebuilds() {
+    if (auto* pool = RegistrationPreparePool::ExistingPrebuild()) pool->DropIdle();
 }
 
 void AwaitLibraryPrebuilds() {
