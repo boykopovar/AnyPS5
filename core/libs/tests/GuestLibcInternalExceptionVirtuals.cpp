@@ -12,6 +12,7 @@
 #include <exception>
 #include <new>
 #include <stdexcept>
+#include <string>
 #include <typeinfo>
 
 struct TypeRecord { const void* vtable; const char* name; const TypeRecord* base; };
@@ -225,6 +226,52 @@ void CheckFutureCategoryMessage() {
     }
 }
 
+std::string ReadMessage(GuestLocale::String& result) {
+    const bool heap = result.capacity > 15;
+    const std::string text(heap ? result.pointer : result.buffer, result.size);
+    REQUIRE((heap ? result.pointer : result.buffer)[result.size] == 0);
+    if (heap) _ZdlPv_nid_postfix(result.pointer);
+    return text;
+}
+
+void CheckSystemCategoryMembers() {
+    const auto* system = _ZSt15system_categoryv_nid_postfix();
+    const auto* generic = _ZSt16generic_categoryv_nid_postfix();
+    for (int value : {0, 2, 12, 44, 99999}) {
+        GuestLocale::String result;
+        std::memset(&result, 0xcd, sizeof(result));
+        REQUIRE(_ZNKSt22_System_error_category7messageEi_nid_postfix(&result, system, value) == &result);
+        const char* expected = _ZSt13_Syserror_mapi_nid_postfix(value);
+        REQUIRE(ReadMessage(result) == (expected ? expected : "unknown error"));
+    }
+    const auto known = _ZNKSt22_System_error_category23default_error_conditionEi_nid_postfix(system, 2);
+    REQUIRE(known.reserved == 0 && known.value == 2 && known.category == generic);
+    const auto unknown = _ZNKSt22_System_error_category23default_error_conditionEi_nid_postfix(system, 44);
+    REQUIRE(unknown.reserved == 0 && unknown.value == 44 && unknown.category == system);
+}
+
+void CheckIostreamCategoryMessage() {
+    const auto* system = _ZSt15system_categoryv_nid_postfix();
+    GuestLocale::String result;
+    std::memset(&result, 0xcd, sizeof(result));
+    REQUIRE(_ZNKSt24_Iostream_error_category7messageEi_nid_postfix(&result, system, 1) == &result);
+    REQUIRE(result.reserved == 0);
+    REQUIRE(ReadMessage(result) == "iostream stream error");
+    for (int value : {0, 2, 99999}) {
+        std::memset(&result, 0xcd, sizeof(result));
+        REQUIRE(_ZNKSt24_Iostream_error_category7messageEi_nid_postfix(&result, system, value) == &result);
+        const char* expected = _ZSt13_Syserror_mapi_nid_postfix(value);
+        REQUIRE(ReadMessage(result) == (expected ? expected : "unknown error"));
+    }
+}
+
+void CheckIostreamCategoryDestructor() {
+    const auto* system = _ZSt15system_categoryv_nid_postfix();
+    LibcException::CategoryObject object{system->vtable};
+    _ZNSt24_Iostream_error_categoryD1Ev_nid_postfix(&object);
+    REQUIRE(object.vtable == system->vtable);
+}
+
 void CheckSystemErrorDoraise() {
     LibcException::SystemErrorObject* source = nullptr;
     try { _ZSt16_Throw_Cpp_errori_nid_postfix(4); }
@@ -316,6 +363,9 @@ int main() {
     CheckFutureErrorWhat();
     CheckFutureErrorDoraise();
     CheckFutureCategoryMessage();
+    CheckSystemCategoryMembers();
+    CheckIostreamCategoryMessage();
+    CheckIostreamCategoryDestructor();
     CheckSystemErrorDoraise();
     CheckSetRaiseHandler();
 
