@@ -844,7 +844,25 @@ void forgetWaitingJoins(HostImports& state) {
 }
 
 void forgetTrapRefusalsBefore(HostImports& state, std::uint64_t generation) {
-    forgetTrapRefusals(state, [&](const auto& refusal) { return refusal.second.generation < generation; });
+    if (state.trapRefusals.empty()) return;
+    for (auto it = state.trapRefusals.begin(); it != state.trapRefusals.end();) {
+        auto& refusal = it->second;
+        if (refusal.generation >= generation) {
+            ++it;
+            continue;
+        }
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+        std::uint64_t current = 0;
+        const auto begin = it->first.first;
+        const auto end = begin + it->first.second;
+        if (!GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(refusal.generation, spans, current) || std::any_of(spans.begin(), spans.end(), [&](const auto& span) { return span.first < end && begin < span.second; })) {
+            it = state.trapRefusals.erase(it);
+            continue;
+        }
+        refusal.generation = std::max(generation, current);
+        ++it;
+    }
+    state.trapRefusalCount.store(state.trapRefusals.size(), std::memory_order_release);
 }
 
 void rememberTrapRefusal(HostImports& state, std::uint64_t base, std::uint64_t bytes, std::uint64_t generation) {
