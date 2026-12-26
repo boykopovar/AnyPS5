@@ -2,6 +2,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -162,14 +163,21 @@ static void CheckWideNumpunctVtableObject() {
     const GuestLocale::Implementation* locale = _ZSt21_sceLibcClassicLocale_nid_postfix;
     GuestLocale::Facet* built = nullptr;
     Require(_ZNSt8numpunctIwE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(&built, &locale) == 4 && built != nullptr);
-    Require(std::memcmp(&slots[2], built->vtable, sizeof(GuestLocale::WideNumpunctVtable)) == 0);
+    constexpr std::size_t DestructorBytes = 2 * sizeof(std::uintptr_t);
+    Require(std::memcmp(&slots[4], reinterpret_cast<const std::byte*>(built->vtable) + DestructorBytes, sizeof(GuestLocale::WideNumpunctVtable) - DestructorBytes) == 0);
     built->vtable->deleteObject(built);
     const auto* vtable = reinterpret_cast<const GuestLocale::WideNumpunctVtable*>(&slots[2]);
     const std::uint16_t falseName[] = {'n', 'o', 0};
     const std::uint16_t trueName[] = {'y', 'e', 's', 0};
+    const auto fill = [&](GuestLocale::WideNumpunctFacet* target) {
+        const auto copy = [](const auto& text) { return std::memcpy(_Znam_nid_postfix(sizeof(text)), text, sizeof(text)); };
+        *target = {{&vtable->facet, 0, 0}, static_cast<char*>(copy("\3")), 0x066b, 0x066c, static_cast<std::uint16_t*>(copy(falseName)), static_cast<std::uint16_t*>(copy(trueName))};
+    };
+    GuestLocale::WideNumpunctFacet destroyed{};
+    fill(&destroyed);
+    vtable->facet.destroy(&destroyed.base);
     auto* facet = static_cast<GuestLocale::WideNumpunctFacet*>(_Znwm_nid_postfix(sizeof(GuestLocale::WideNumpunctFacet)));
-    *facet = {{&vtable->facet, 0, 0}, "\3", 0x066b, 0x066c, falseName, trueName};
-    vtable->facet.destroy(&facet->base);
+    fill(facet);
     vtable->facet.retain(&facet->base);
     Require(facet->base.references == 1);
     Require(vtable->facet.release(&facet->base) == &facet->base && facet->base.references == 0);

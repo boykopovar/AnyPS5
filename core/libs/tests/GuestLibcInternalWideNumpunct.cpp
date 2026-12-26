@@ -84,6 +84,55 @@ const GuestLocale::WideNumpunctVtable g_derivedVtable{{FacetNop, FacetNop, Facet
 const std::uint16_t g_offName[] = {'d', 'i', 's', 'a', 'b', 'l', 'e', 'd', 0};
 const std::uint16_t g_onName[] = {0x00e9, 'i', 0};
 
+void CheckConstructed(GuestLocale::WideNumpunctFacet& facet, std::uint32_t references, std::uint32_t reserved, char16_t separator) {
+    Require(facet.base.vtable == reinterpret_cast<const GuestLocale::FacetVtable*>(&_ZTVSt8numpunctIwE_nid_postfix[2]), "a constructed facet uses the exported vtable");
+    Require(facet.base.references == references && facet.base.reserved == reserved, "the constructor stores the 64-bit reference count");
+    Require(sceLibcInternalWideNumpunctDecimalPoint_nid_no_patch(&facet) == u'.', "a constructed facet has L'.'");
+    Require(sceLibcInternalWideNumpunctThousandsSep_nid_no_patch(&facet) == separator, "a constructed facet has the expected thousands separator");
+    Require(CallNarrow(sceLibcInternalWideNumpunctGrouping_nid_no_patch, &facet).empty(), "a constructed facet has no grouping");
+    Require(CallWide(sceLibcInternalWideNumpunctFalsename_nid_no_patch, &facet, WideInlineCapacity) == u"false", "a constructed facet has L\"false\"");
+    Require(CallWide(sceLibcInternalWideNumpunctTruename_nid_no_patch, &facet, WideInlineCapacity) == u"true", "a constructed facet has L\"true\"");
+}
+
+void CheckConstruction() {
+    const std::size_t references = 0x200000001ULL;
+    GuestLocale::LocinfoStorage locinfo{};
+    _ZNSt8_LocinfoC1EPKc_nid_postfix(&locinfo, "C");
+    for (auto construct : {&_ZNSt8numpunctIwEC1Em_nid_postfix, &_ZNSt8numpunctIwEC2Em_nid_postfix}) {
+        GuestLocale::WideNumpunctFacet facet{};
+        construct(&facet, references);
+        CheckConstructed(facet, 1, 2, u',');
+        _ZNSt8numpunctIwED1Ev_nid_postfix(&facet);
+    }
+    for (auto construct : {&_ZNSt8numpunctIwEC1EPKcmb_nid_postfix, &_ZNSt8numpunctIwEC2EPKcmb_nid_postfix}) {
+        for (bool isDefault : {false, true}) {
+            GuestLocale::WideNumpunctFacet facet{};
+            construct(&facet, "C", 5, isDefault);
+            CheckConstructed(facet, 5, 0, isDefault ? u',' : u'\0');
+            _ZNSt8numpunctIwED2Ev_nid_postfix(&facet);
+        }
+    }
+    for (auto construct : {&_ZNSt8numpunctIwEC1ERKSt8_Locinfomb_nid_postfix, &_ZNSt8numpunctIwEC2ERKSt8_Locinfomb_nid_postfix}) {
+        GuestLocale::WideNumpunctFacet facet{};
+        construct(&facet, &locinfo, 0, false);
+        CheckConstructed(facet, 0, 0, u'\0');
+        _ZNSt8numpunctIwED1Ev_nid_postfix(&facet);
+    }
+    GuestLocale::WideNumpunctFacet initialized{{nullptr, 9, 9}, nullptr, 0, 0, nullptr, nullptr};
+    _ZNSt8numpunctIwE5_InitERKSt8_Locinfob_nid_postfix(&initialized, &locinfo, true);
+    Require(initialized.base.vtable == nullptr && initialized.base.references == 9 && initialized.base.reserved == 9, "_Init keeps the facet header");
+    Require(initialized.decimalPoint == u'.' && initialized.thousandsSep == u',', "_Init fills the separators");
+    _ZNSt8numpunctIwED1Ev_nid_postfix(&initialized);
+
+    for (int i = 0; i < 2; ++i) {
+        auto* facet = static_cast<GuestLocale::WideNumpunctFacet*>(_Znwm_nid_postfix(sizeof(GuestLocale::WideNumpunctFacet)));
+        _ZNSt8numpunctIwEC1Em_nid_postfix(facet, 0);
+        if (i == 0) _ZNSt8numpunctIwED0Ev_nid_postfix(facet);
+        else facet->base.vtable->deleteObject(&facet->base);
+    }
+    _ZNSt8_LocinfoD1Ev_nid_postfix(&locinfo);
+}
+
 }
 
 int main() {
@@ -125,5 +174,6 @@ int main() {
     Require(CallWide(sceLibcInternalWideNumpunctDoTruename_nid_no_patch, &derived, WideInlineCapacity) == u"éi", "do_truename copies the facet's 16-bit true name");
 
     created->vtable->deleteObject(created);
+    CheckConstruction();
     return 0;
 }
