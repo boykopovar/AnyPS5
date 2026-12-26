@@ -35,6 +35,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/LabelDemand.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4Opcodes.hpp"
 #include "prx/libc/include/CpuTopology.hpp"
 #include "prx/libc/include/RunReport.hpp"
@@ -563,6 +564,8 @@ constexpr std::int64_t NoPendingLabel = std::numeric_limits<std::int64_t>::min()
 constexpr BarrierMask PassEndBarrier{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
 constexpr BarrierMask LabelLeadingBarrier{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
 std::atomic<std::int64_t> pendingLabelSince{NoPendingLabel};
+std::atomic<std::int64_t> pendingUncoveredLabelSince{NoPendingLabel};
+std::mutex pendingLabelMutex;
 std::atomic<std::uint64_t> writeGeneration{0};
 std::atomic<std::uint64_t> publishGeneration{0};
 std::atomic<std::uint64_t> completionLabels{0};
@@ -578,6 +581,19 @@ std::atomic<std::uint64_t> fencesKept{0};
 std::atomic<std::uint64_t> writeBacksOverLabels{0};
 // Completion labels that entered the pending count at a write-back (see NoteWrittenBack).
 std::atomic<std::uint64_t> completionLabelsCountedLate{0};
+
+void notePendingLabel(bool covered) {
+    std::lock_guard lock(pendingLabelMutex);
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    if (pendingLabelSince.load(std::memory_order_relaxed) == NoPendingLabel) pendingLabelSince.store(now, std::memory_order_release);
+    if (!covered && pendingUncoveredLabelSince.load(std::memory_order_relaxed) == NoPendingLabel) pendingUncoveredLabelSince.store(now, std::memory_order_release);
+}
+
+void resetPendingLabels() {
+    std::lock_guard lock(pendingLabelMutex);
+    pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
+    pendingUncoveredLabelSince.store(NoPendingLabel, std::memory_order_release);
+}
 
 void SubtractCount(std::atomic<std::uint64_t>& counter, std::uint64_t count) {
     auto current = counter.load(std::memory_order_acquire);
@@ -1634,7 +1650,8 @@ Recorder::~Recorder() {
         submittedPendingWrites.store(nullptr, std::memory_order_release);
         openPendingWrites.store(nullptr, std::memory_order_release);
         publishGeneration.fetch_add(1, std::memory_order_release);
-        pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
+        resetPendingLabels();
+        LabelDemand::ReleaseAll();
         completionLabels.store(0, std::memory_order_release);
         completionStores.store(0, std::memory_order_release);
         writeBackCompletions.store(0, std::memory_order_release);
@@ -1703,6 +1720,21 @@ std::optional<std::chrono::steady_clock::time_point> Recorder::PendingLabelSince
     const auto since = pendingLabelSince.load(std::memory_order_acquire);
     if (since == NoPendingLabel) return std::nullopt;
     return std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(since));
+}
+
+std::optional<std::chrono::steady_clock::time_point> Recorder::PendingUncoveredLabelSince() {
+    const auto since = pendingUncoveredLabelSince.load(std::memory_order_acquire);
+    if (since == NoPendingLabel) return std::nullopt;
+    return std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(since));
+}
+
+bool Recorder::UncoverPendingLabels() {
+    std::lock_guard lock(pendingLabelMutex);
+    const auto since = pendingLabelSince.load(std::memory_order_acquire);
+    if (since == NoPendingLabel) return false;
+    const auto current = pendingUncoveredLabelSince.load(std::memory_order_acquire);
+    if (current == NoPendingLabel || current > since) pendingUncoveredLabelSince.store(since, std::memory_order_release);
+    return true;
 }
 
 std::uint64_t Recorder::WriteGeneration() {
@@ -4723,7 +4755,7 @@ std::shared_ptr<Buffer> Recorder::containingDrawSnapshot(std::uint64_t address, 
     for (std::size_t probe = 0; probe < ContainingSnapshotProbes && entry != drawSnapshots.begin(); ++probe) {
         --entry;
         const auto& [start, use, held] = entry->first;
-        if (use != SnapshotUse::Storage || start + held < address + bytes || (address - start) % alignment != 0) continue;
+        if (use != SnapshotUse::Storage || !entry->second.owned.words.empty() || start + held < address + bytes || (address - start) % alignment != 0) continue;
         if (!MappingUnchanged(entry->second.forgetSerial, address, bytes) || !GuestMemory::UnchangedSince(address, bytes, entry->second.generation)) continue;
         auto& recency = drawSnapshotPools[SnapshotPool(use)].recency;
         recency.splice(recency.end(), recency, entry->second.recent);
@@ -4761,8 +4793,11 @@ void Recorder::KeepDrawSnapshot(std::uint64_t address, std::size_t bytes, std::u
     }
     while (!pool.recency.empty() && (pool.bytes + bytes > budget || pool.recency.size() >= maxEntries)) {
         const auto victim = drawSnapshots.find(pool.recency.front());
-        if (!storage) {
-            const bool ownedVictim = !victim->second.owned.words.empty();
+        const bool ownedVictim = !victim->second.owned.words.empty();
+        if (storage) {
+            OwnedDrawTraceCount(ownedVictim ? "OwnedStorage.evicted_owned" : "OwnedStorage.evicted_other");
+            if (ownedInsertion) OwnedDrawTraceCount(ownedVictim ? "OwnedStorage.evicted_owned_by_owned" : "OwnedStorage.evicted_other_by_owned");
+        } else {
             OwnedDrawTraceCount(ownedVictim ? "OwnedDraw.evicted_owned" : "OwnedDraw.evicted_other");
             if (ownedInsertion) OwnedDrawTraceCount(ownedVictim ? "OwnedDraw.evicted_owned_by_owned" : "OwnedDraw.evicted_other_by_owned");
         }
@@ -4779,18 +4814,18 @@ void Recorder::KeepDrawSnapshot(std::uint64_t address, std::size_t bytes, std::u
     pool.bytes += bytes;
 }
 
-Recorder::OwnedDrawInputProof Recorder::ArmOwnedDrawInput(std::uint64_t address, std::size_t bytes) const {
+Recorder::OwnedDrawInputProof Recorder::ArmOwnedDrawInput(std::uint64_t address, std::size_t bytes, SnapshotUse use) const {
     GuestMemory::AssertGpuLockHeld("arm owned draw input");
-    OwnedDrawTraceCount("OwnedDraw.arm_attempt");
+    OwnedDrawTraceCount(use == SnapshotUse::Storage ? "OwnedStorage.arm_attempt" : "OwnedDraw.arm_attempt");
     if (bytes == 0 || bytes > DrawInputBudget || bytes > std::numeric_limits<std::uint64_t>::max() - address || !GuestMemory::WriteWatched() || PendingWriteOverlaps(address, bytes)) {
-        OwnedDrawTraceCount("OwnedDraw.arm_refused");
+        OwnedDrawTraceCount(use == SnapshotUse::Storage ? "OwnedStorage.arm_refused" : "OwnedDraw.arm_refused");
         return {};
     }
     OwnedDrawInputProof proof;
     proof.words.resize((address + bytes - 1) / 65536 - address / 65536 + 1);
-    OwnedDrawTraceCount("OwnedDraw.arm_blocks_requested", proof.words.size());
+    OwnedDrawTraceCount(use == SnapshotUse::Storage ? "OwnedStorage.arm_blocks_requested" : "OwnedDraw.arm_blocks_requested", proof.words.size());
     if (!GuestArena::GuestArenaArmOwned_nid_no_patch(static_cast<std::uintptr_t>(address), bytes, proof.words.data(), proof.words.size(), 1)) {
-        OwnedDrawTraceCount("OwnedDraw.arm_refused");
+        OwnedDrawTraceCount(use == SnapshotUse::Storage ? "OwnedStorage.arm_refused" : "OwnedDraw.arm_refused");
         return {};
     }
     proof.registry = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
@@ -4798,31 +4833,30 @@ Recorder::OwnedDrawInputProof Recorder::ArmOwnedDrawInput(std::uint64_t address,
     proof.since = GuestMemory::TrackerGeneration();
     proof.note = NewestWriteNote(address, bytes);
     if (proof.since == 0 || (proof.forget & 1u) != 0) {
-        OwnedDrawTraceCount("OwnedDraw.arm_refused");
+        OwnedDrawTraceCount(use == SnapshotUse::Storage ? "OwnedStorage.arm_refused" : "OwnedDraw.arm_refused");
         return {};
     }
-    OwnedDrawTraceCount("OwnedDraw.arm_success");
+    OwnedDrawTraceCount(use == SnapshotUse::Storage ? "OwnedStorage.arm_success" : "OwnedDraw.arm_success");
     return proof;
 }
 
-bool Recorder::ownedDrawInputHolds(std::uint64_t address, std::size_t bytes, const OwnedDrawInputProof& proof) const {
+bool Recorder::ownedDrawInputHolds(std::uint64_t address, std::size_t bytes, const OwnedDrawInputProof& proof, SnapshotUse use) const {
     GuestMemory::AssertGpuLockHeld("check owned draw input");
-    OwnedDrawTraceCount("OwnedDraw.proof_check");
+    OwnedDrawTraceCount(use == SnapshotUse::Storage ? "OwnedStorage.proof_check" : "OwnedDraw.proof_check");
     if (proof.words.empty() || proof.since == 0 || (proof.forget & 1u) != 0 || !GuestMemory::WriteWatched()) return false;
     if (proof.registry != GuestAllocations::GuestAllocationsGeneration_nid_postfix() || proof.forget != GuestMemory::ForgetSerial()) return false;
     if (PendingWriteOverlaps(address, bytes) || proof.note != NewestWriteNote(address, bytes) || GuestMemory::NewestStamp(address, bytes) > proof.since) return false;
-    OwnedDrawTraceCount("OwnedDraw.arena_check");
-    OwnedDrawTraceCount("OwnedDraw.check_blocks_requested", proof.words.size());
+    OwnedDrawTraceCount(use == SnapshotUse::Storage ? "OwnedStorage.arena_check" : "OwnedDraw.arena_check");
+    OwnedDrawTraceCount(use == SnapshotUse::Storage ? "OwnedStorage.check_blocks_requested" : "OwnedDraw.check_blocks_requested", proof.words.size());
     return GuestArena::GuestArenaOwnedUnchanged_nid_no_patch(static_cast<std::uintptr_t>(address), bytes, proof.words.data(), proof.words.size());
 }
 
 std::shared_ptr<Buffer> Recorder::ReusableOwnedDrawInput(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::uint32_t* derived, std::size_t from, std::uint32_t* lowest) {
     GuestMemory::AssertGpuLockHeld("reuse owned draw input");
-    Require(use != SnapshotUse::Storage, "an owned draw input is a vertex or index buffer");
     const auto found = drawSnapshots.find({address, use, bytes});
     if (found == drawSnapshots.end() || found->second.owned.words.empty() || found->second.from > from) return {};
-    if (!ownedDrawInputHolds(address, bytes, found->second.owned)) {
-        OwnedDrawTraceCount("OwnedDraw.invalidated");
+    if (!ownedDrawInputHolds(address, bytes, found->second.owned, use)) {
+        OwnedDrawTraceCount(use == SnapshotUse::Storage ? "OwnedStorage.invalidated" : "OwnedDraw.invalidated");
         eraseDrawSnapshot(found, MirrorDrop::Owned);
         return {};
     }
@@ -4834,7 +4868,7 @@ std::shared_ptr<Buffer> Recorder::ReusableOwnedDrawInput(std::uint64_t address, 
             return {};
         }
         const bool equal = GuestMemory::EqualsCommittedUnsynced(address + held, found->second.buffer->Bytes().subspan(held, bytes - held));
-        if (!ownedDrawInputHolds(address, bytes, found->second.owned)) {
+        if (!ownedDrawInputHolds(address, bytes, found->second.owned, use)) {
             eraseDrawSnapshot(found, MirrorDrop::Owned);
             return {};
         }
@@ -4844,13 +4878,12 @@ std::shared_ptr<Buffer> Recorder::ReusableOwnedDrawInput(std::uint64_t address, 
     recency.splice(recency.end(), recency, found->second.recent);
     if (derived != nullptr) *derived = found->second.derived;
     if (lowest != nullptr) *lowest = found->second.lowest;
-    OwnedDrawTraceCount("OwnedDraw.reused");
+    OwnedDrawTraceCount(use == SnapshotUse::Storage ? "OwnedStorage.reused" : "OwnedDraw.reused");
     return found->second.buffer;
 }
 
 void Recorder::KeepOwnedDrawInput(std::uint64_t address, std::size_t bytes, const OwnedDrawInputProof& proof, std::shared_ptr<Buffer> buffer, SnapshotUse use, std::uint32_t derived, std::size_t from, std::uint32_t lowest) {
-    Require(use != SnapshotUse::Storage, "an owned draw input is a vertex or index buffer");
-    if (buffer == nullptr || buffer->Bytes().size() < bytes || from > bytes || !ownedDrawInputHolds(address, bytes, proof)) return;
+    if (buffer == nullptr || buffer->Bytes().size() < bytes || from > bytes || !ownedDrawInputHolds(address, bytes, proof, use)) return;
     auto kept = proof;
     KeepDrawSnapshot(address, bytes, proof.since, proof.forget, std::move(buffer), use, derived, from, lowest, true);
     if (const auto found = drawSnapshots.find({address, use, bytes}); found != drawSnapshots.end()) {
@@ -5694,7 +5727,7 @@ void Recorder::markBehindCompletion(const Batch& batch, std::uint64_t begin, std
     }
 }
 
-void Recorder::NoteLabel(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue) {
+void Recorder::NoteLabel(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool covered) {
     ensureOpen();
     // The table entry before the write note: the note bumps the write generation a poller
     // watches, and a poller that sees the bump then finds the label without the GPU mutex.
@@ -5709,9 +5742,7 @@ void Recorder::NoteLabel(std::uint64_t address, std::span<const std::byte> bytes
         wideLabelBytes = std::max<std::uint64_t>(wideLabelBytes, bytes.size());
         recordedWideLabels.store(wideLabels.size(), std::memory_order_relaxed);
     }
-    if (activeRecorder == this && pendingLabelSince.load(std::memory_order_relaxed) == NoPendingLabel) {
-        pendingLabelSince.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
-    }
+    if (activeRecorder == this) notePendingLabel(covered);
     noteWriteOn(*open, address, bytes.size(), true);
 }
 
@@ -5852,9 +5883,7 @@ void Recorder::AfterCompletions(std::uint64_t address, std::span<const std::byte
     // poller that sees the bump then finds the label without the GPU mutex.
     noteLabelOn(batch, address, bytes, stamp, queue, behindCompletion);
     noteWriteOn(batch, address, bytes.size(), true);
-    if (&batch == open.get() && activeRecorder == this && pendingLabelSince.load(std::memory_order_relaxed) == NoPendingLabel) {
-        pendingLabelSince.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
-    }
+    if (&batch == open.get() && activeRecorder == this) notePendingLabel(false);
 }
 
 bool Recorder::AfterRecordedWork(std::function<void()> action) {
@@ -5864,9 +5893,7 @@ bool Recorder::AfterRecordedWork(std::function<void()> action) {
     batch.completions.push_back(std::move(action));
     ++batch.completionLabelCount;
     completionLabels.fetch_add(1, std::memory_order_acq_rel);
-    if (&batch == open.get() && activeRecorder == this && pendingLabelSince.load(std::memory_order_relaxed) == NoPendingLabel) {
-        pendingLabelSince.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
-    }
+    if (&batch == open.get() && activeRecorder == this) notePendingLabel(false);
     return true;
 }
 
@@ -6117,7 +6144,10 @@ void Recorder::Submit() {
     inFlight.push_back(std::move(batch));
     inFlightKeptBytes += inFlight.back()->keptBytes;
     publishSubmitted(*inFlight.back());
-    if (activeRecorder == this) pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
+    if (activeRecorder == this) {
+        resetPendingLabels();
+        LabelDemand::ReleaseSubmitted(*this);
+    }
 }
 
 std::uint64_t Recorder::SubmitAndEpoch() {
@@ -6951,7 +6981,10 @@ void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
     if (batch->completionStoreCount != 0) SubtractCount(completionStores, batch->completionStoreCount);
     if (batch->writeBackCompletionCount != 0) SubtractCount(writeBackCompletions, batch->writeBackCompletionCount);
     if (batch->validationCount != 0) SubtractCount(validationCompletions, batch->validationCount);
-    if (activeRecorder == this) pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
+    if (activeRecorder == this) {
+        resetPendingLabels();
+        LabelDemand::ReleaseSubmitted(*this);
+    }
     release(*batch);
     try {
         publishPendingWrites();
