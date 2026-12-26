@@ -16,6 +16,12 @@ if(BUILD_TESTING)
     add_test(NAME agc_driver_pipeline_journal_undecodable_module COMMAND agc_driver_pipeline_journal_tests --undecodable-module)
     add_test(NAME agc_driver_pipeline_journal_compile_only COMMAND agc_driver_pipeline_journal_tests --compile-only)
     add_test(NAME agc_driver_pipeline_journal_compile_only_descriptor_limits COMMAND agc_driver_pipeline_journal_tests --compile-only)
+    if(APPLE AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "PipelineJournal" IN_LIST ANYPS5_AGC_EXECUTION_TESTS))
+        add_dependencies(agc_driver_pipeline_journal_tests agc_pipeline_warm)
+        add_test(NAME agc_pipeline_warm_macos_memory_cap
+            COMMAND agc_driver_pipeline_journal_tests --warm-memory-cap $<TARGET_FILE:agc_pipeline_warm>)
+        set_tests_properties(agc_pipeline_warm_macos_memory_cap PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    endif()
     if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test(NAME agc_driver_compute_pipeline_host_reserve COMMAND agc_driver_pipeline_journal_tests --compile-reserve)
         set_tests_properties(agc_driver_compute_pipeline_host_reserve PROPERTIES
@@ -28,10 +34,10 @@ if(BUILD_TESTING)
     add_test(NAME agc_driver_compute_pipeline_background_fallback COMMAND agc_driver_pipeline_journal_tests --background-fallback)
     set_tests_properties(agc_driver_compute_pipeline_background_fallback PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_PIPELINE_JOURNAL=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     set_tests_properties(agc_driver_pipeline_journal_undecodable_module PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-    set_tests_properties(agc_driver_pipeline_journal_compile_only PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     set_tests_properties(agc_driver_pipeline_journal_compile_only_descriptor_limits PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_RUNTIME_DESCRIPTOR_FIELDS=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     add_test(NAME agc_driver_pipeline_journal_compute_bench COMMAND agc_driver_pipeline_journal_tests --compute-bench)
     set_tests_properties(agc_driver_pipeline_journal_compute_bench PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    set_tests_properties(agc_driver_pipeline_journal_compile_only PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     if(WIN32)
         set_tests_properties(agc_driver_pipeline_journal_undecodable_module agc_driver_pipeline_journal_compute_bench agc_driver_pipeline_journal_compute_input agc_driver_pipeline_journal_compute_input_recover_header agc_driver_pipeline_journal_graphics_input agc_driver_pipeline_journal_graphics_input_admission agc_driver_pipeline_journal_graphics_input_stage_retry agc_driver_pipeline_journal_graphics_input_store_change agc_driver_compute_pipeline_background_fallback agc_driver_pipeline_journal_recipe_codec agc_driver_pipeline_journal_compile_only agc_driver_pipeline_journal_compile_only_descriptor_limits PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
@@ -66,12 +72,24 @@ endif()
 if(BUILD_TESTING AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "PipelineJournal" IN_LIST ANYPS5_AGC_EXECUTION_TESTS))
     target_sources(agc_driver_pipeline_journal_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/PipelineInputsCheck.cpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineInputs.cpp")
-    target_link_libraries(agc_driver_pipeline_journal_tests PRIVATE libzstd_static mbedcrypto)
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/PipelineRetranslate.cpp")
     add_test(NAME agc_driver_pipeline_journal_compute_inputs COMMAND agc_driver_pipeline_journal_tests --verify-compute-inputs)
     set_tests_properties(agc_driver_pipeline_journal_compute_inputs PROPERTIES
         ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     if(WIN32)
         set_tests_properties(agc_driver_pipeline_journal_compute_inputs PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_dependencies(agc_driver_pipeline_journal_tests agc_pipeline_warm)
+    add_test(NAME agc_driver_pipeline_retranslate_compute COMMAND ${CMAKE_COMMAND}
+        "-DTEST=$<TARGET_FILE:agc_driver_pipeline_journal_tests>"
+        "-DWARM=$<TARGET_FILE:agc_pipeline_warm>"
+        "-DTEST_ROOT=$<TARGET_FILE_DIR:agc_driver_pipeline_journal_tests>"
+        -P "${CMAKE_CURRENT_LIST_DIR}/../PipelineRetranslateCompute.cmake")
+    set_tests_properties(agc_driver_pipeline_retranslate_compute PROPERTIES TIMEOUT 30
+        SKIP_REGULAR_EXPRESSION "compute retranslation fixture requires Vulkan"
+        FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
+    if(WIN32)
+        set_tests_properties(agc_driver_pipeline_retranslate_compute PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()

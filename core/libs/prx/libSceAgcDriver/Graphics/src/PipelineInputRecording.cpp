@@ -5,7 +5,6 @@
 #include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
-#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderCacheSourceVersion.hpp"
 #include "ShaderDiskCache.hpp"
@@ -30,8 +29,6 @@ namespace AgcDriver::Graphics {
 
 namespace {
 
-constexpr const char* ConvertedSamplesName = "convertedSamples";
-constexpr const char* LayerRowSamplesName = "layerRowSamples";
 constexpr const char* SpirvOptimizerSwitch = "APS5_SPIRV_OPT";
 constexpr const char* RuntimeDescriptorFieldsSwitch = "APS5_RUNTIME_DESCRIPTOR_FIELDS";
 
@@ -57,7 +54,9 @@ constexpr std::array<std::string_view, 19> NeutralSwitches{
     "APS5_TRACE_SPECIALIZATION_VARIANTS",
 };
 
-const PipelineInputSwitches& translationSwitches() {
+}
+
+const PipelineInputSwitches& CurrentPipelineInputSwitches() {
     static const auto switches = [] {
         PipelineInputSwitches found;
         const auto add = [&](std::string_view name) {
@@ -80,6 +79,8 @@ const PipelineInputSwitches& translationSwitches() {
     }();
     return switches;
 }
+
+namespace {
 
 void reportFailure(const char* detail) {
     static std::atomic<unsigned> reports{0};
@@ -373,9 +374,9 @@ PipelineInputRequest materializedInput(const ShaderRecompiler::RecompileRequest&
     request.context.memory = memory;
     PipelineInputRequest input;
     input.stage = request.shader.stage;
-    input.switches = translationSwitches();
+    input.switches = CurrentPipelineInputSwitches();
     input.target = PipelineInputTargetFields(request.target);
-    input.context = {{ConvertedSamplesName, request.context.convertedSamples ? 1u : 0u}, {LayerRowSamplesName, request.context.layerRowSamples ? 1u : 0u}};
+    input.context = PipelineInputContextFields(request.context);
     if (capture) {
         for (const auto& view : capture->snapshot.registeredImages) {
             const PipelineInputImageView observed{view.provenance.dwords, view.effective.dwords};
@@ -431,10 +432,13 @@ bool PipelineInputsEnabled() {
     return pipelineInputsConfigured() && PipelineJournalEnabled();
 }
 
+std::filesystem::path PipelineInputsFile(const std::filesystem::path& directory) {
+    return PipelineJournalFile(directory).replace_extension(".inputs");
+}
+
 std::filesystem::path PipelineInputsPath() {
-    auto path = PipelineJournalPath();
-    if (!path.empty()) path.replace_extension(".inputs");
-    return path;
+    const auto journal = PipelineJournalPath();
+    return journal.empty() ? journal : PipelineInputsFile(journal.parent_path());
 }
 
 bool RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,

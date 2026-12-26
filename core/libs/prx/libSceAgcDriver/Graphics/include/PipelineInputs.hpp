@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -115,7 +116,10 @@ struct PipelineInputRequest {
     ShaderRecompiler::PipelineIdentity output;
     std::uint64_t buildSourceVersion = 0;
     std::uint64_t sourceVersion = 0;
+    std::uint64_t recordOffset = 0;
 };
+
+enum class PipelineInputReadMode { Full, Metadata };
 
 struct PipelineInputCompute {
     PipelineInputId id{};
@@ -240,6 +244,7 @@ struct PipelineInputsContents {
     std::uint64_t records = 0;
     std::uint64_t validBytes = 0;
     std::uint64_t bytes = 0;
+    std::uint64_t heldBytes = 0;
 };
 
 [[nodiscard]] PipelineShaderSha256 ShaderCodeSha256(std::span<const std::uint32_t> code);
@@ -275,6 +280,14 @@ struct PipelineInputsContents {
     std::span<const PortableStageInput> stages = {},
     std::span<const PortableGraphicsRecipe> graphics = {}, std::size_t* refused = nullptr);
 
+struct PortableCarryResult {
+    std::size_t carried = 0;
+    std::size_t alreadyStored = 0;
+    std::size_t lost = 0;
+};
+
+[[nodiscard]] PortableCarryResult CarryPortableInputs(const std::filesystem::path& source, const std::filesystem::path& target);
+
 [[nodiscard]] PipelineInputId PipelineRequestInputId(const PipelineInputRequest& request);
 [[nodiscard]] PipelineInputTarget PipelineInputTargetFields(const ShaderRecompiler::SpirvTarget& target);
 [[nodiscard]] PipelineInputTarget PipelineInputContextFields(const ShaderRecompiler::GuestContext& context);
@@ -282,10 +295,15 @@ struct PipelineInputsContents {
 [[nodiscard]] std::string ApplyPipelineInputContext(const PipelineInputTarget& recorded, ShaderRecompiler::GuestContext& context);
 [[nodiscard]] PipelineInputId ComputePipelineInputId(const PipelineInputId& request);
 void SetPipelineInputsReadLimitForTest(std::size_t bytes);
+[[nodiscard]] bool SkipsOnlyPortableInputs(const PipelineInputsContents& contents, std::string_view reason);
 [[nodiscard]] std::uint64_t PipelineInputsMaxBytes();
 [[nodiscard]] std::uint64_t PipelineInputsPerPipeline();
 [[nodiscard]] std::filesystem::path PipelineInputsLockPath(const std::filesystem::path& path);
 bool UpgradeLockedPipelineInputs(const std::filesystem::path& path);
+bool UpgradePipelineInputs(const std::filesystem::path& path);
+[[nodiscard]] std::size_t PipelineInputsReadHoldLimit();
+[[nodiscard]] std::size_t PipelineInputMetadataHeldBytes(const PipelineInputRequest& request);
+[[nodiscard]] std::size_t PipelineInputMetadataHeldBytes(const PipelineInputCompute& compute);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputsHeader();
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputRecord(PipelineInputKind kind, std::uint32_t version, std::span<const std::pair<std::uint32_t, std::vector<std::byte>>> fields);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputRequest(const PipelineInputRequest& request);
@@ -296,10 +314,14 @@ bool UpgradeLockedPipelineInputs(const std::filesystem::path& path);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputGraphics(const PipelineInputGraphics& graphics);
 [[nodiscard]] PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     const std::function<void(const PipelineInputRequest&)>& visitRequest = {},
-    const std::function<void(const PipelineInputGraphics&)>& visitGraphics = {});
+    const std::function<void(const PipelineInputGraphics&)>& visitGraphics = {},
+    PipelineInputReadMode mode = PipelineInputReadMode::Full);
+[[nodiscard]] std::string ReadPipelineInputRequestBody(const std::filesystem::path& path, const PipelineInputRequest& request);
 
 [[nodiscard]] bool PipelineInputsEnabled();
 [[nodiscard]] std::filesystem::path PipelineInputsPath();
+[[nodiscard]] std::filesystem::path PipelineInputsFile(const std::filesystem::path& directory);
+[[nodiscard]] const PipelineInputSwitches& CurrentPipelineInputSwitches();
 bool RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
                                 const ShaderRecompiler::RecompileResult& result, const ShaderRecompiler::ResourceCapture* capture);
 [[nodiscard]] std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordGraphicsPipelineStageInput(
