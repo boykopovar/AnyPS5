@@ -488,9 +488,16 @@ def package_web(build, output, version, revision):
     epoch = package_headers.source_date_epoch()
     source = build / "web"
     entries = [((ROOT if name == "LICENSE" else source) / name, name) for name in WEB_FILES]
+    failures = []
     for file, _ in entries:
-        if not file.is_file() or file.stat().st_size == 0:
-            raise RuntimeError(f"Missing or empty web release file: {file}")
+        if not file.exists():
+            failures.append(f"{file.name} (missing)")
+        elif not file.is_file():
+            failures.append(f"{file.name} (not a file)")
+        elif file.stat().st_size == 0:
+            failures.append(f"{file.name} (empty)")
+    if failures:
+        raise RuntimeError("Invalid web release files: " + "; ".join(failures))
     name = f"web-{version}.zip"
     destination = output / name
     if destination.exists() and not destination.is_file():
