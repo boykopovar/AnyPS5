@@ -22288,15 +22288,25 @@ bool guardedKeyStoreTests(const Device& device, Recorder& recorder) {
         recorder.Sync();
         return static_cast<std::uint32_t>(*late);
     };
+    bool blockReported = false;
+    {
+        const auto generation = AgcDriver::GuestMemory::CollectWritesUncached(keysAddress, keyCount);
+        *static_cast<volatile std::uint32_t*>(static_cast<void*>(keys + 400)) = 0x12345678u;
+        static_cast<void>(AgcDriver::GuestMemory::CollectWritesUncached(keysAddress, keyCount));
+        const std::array<std::uint64_t, 2> generations{generation, generation};
+        std::array<std::uint8_t, 2> changed{}, cpu{};
+        blockReported = generation != 0 && AgcDriver::GuestMemory::ChangedBlocks(keysAddress, keyCount, generations, changed, cpu) && cpu[0] != 0 && cpu[1] == 0;
+    }
+    Require(!blocksWatched || blockReported, "a CPU write into a watched key block was not reported");
+    const bool blockLeft = guarded && blockReported;
     const auto leftBefore = Recorder::StoreCounts().keyBlocksLeftToCpu;
     const auto late = lateStore(0x12345678u);
-    const bool blockLeft = Recorder::StoreCounts().keyBlocksLeftToCpu > leftBefore;
     const std::uint8_t lateBlock = blockLeft ? 0x00 : 0xff;
     Require(keys[0] == lateBlock && keys[396] == lateBlock && keys[404] == lateBlock, blockLeft ? "a guarded key store wrote into a block the CPU wrote after it was recorded" : "the key store did not store the keys");
     Require(keys[keyCount / 2] == 0xff && keys[keyCount - 1] == 0xff, "the key store did not store the keys of a block the CPU left alone");
     Require(late == (guarded ? 0x12345678u : 0xffffffffu), guarded ? "a guarded key store overwrote a CPU store made after it was recorded" : "an unguarded key store kept a CPU store made after it was recorded");
     Require(!guarded || Recorder::StoreCounts().keyStoresGuarded > guardedAfterFill, "the second key store was not counted as guarded");
-    Require(guarded ? !blocksWatched || blockLeft : !blockLeft, "the block the CPU wrote was not counted as left to it");
+    Require(Recorder::StoreCounts().keyBlocksLeftToCpu == leftBefore + (blockLeft ? 1u : 0u), "the blocks left to the CPU were counted wrongly");
     if (!guarded) return true;
     if (!blockLeft) {
         std::cout << "guest writes not reported by block: a late CPU store of the value the keys held not tested\n";
