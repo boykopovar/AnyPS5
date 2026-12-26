@@ -959,9 +959,19 @@ private:
         FirstLaneOffset baseLane;
         bool laneBase = false;
         bool sharedHeap = true;
+        IrValue* samplerDword3 = sampler && words > 3u ? tableSamplerDword3(handle, handle.Argument(3), plan.adjustedWords) : nullptr;
+        const auto wordAt = [&](std::uint32_t dword) -> IrValue* { return samplerDword3 != nullptr && dword == 3u ? samplerDword3 : handle.Argument(dword); };
+        const auto stripLeaves = [&](std::uint32_t dword, std::vector<IrValue*>& leaves) {
+            if (!sampler || dword != 3u) return;
+            std::vector<IrValue*> stripped;
+            for (IrValue* leaf : leaves) {
+                IrValue* kept = tableSamplerDword3(handle, leaf, plan.adjustedWords);
+                if (std::ranges::find(stripped, kept) == stripped.end()) stripped.push_back(kept);
+            }
+            leaves = std::move(stripped);
+        };
         for (std::uint32_t dword = 0; dword < words; dword++) {
-            IrValue* word = handle.Argument(dword);
-            if (sampler && dword == 3u) word = tableSamplerDword3(handle, word, plan.adjustedWords);
+            IrValue* word = wordAt(dword);
             IrValue* read = ResolveInvariantPhi(m_program.Resources(), word);
             if (read == nullptr) return false;
             if (sampler && dword == 3u) read = tableSamplerDword3(handle, read, plan.adjustedWords);
@@ -1008,7 +1018,8 @@ private:
             }
             std::vector<IrValue*> leaves;
             std::vector<IrValue*> phis;
-            DwordLeaves(*handle.Argument(dword), leaves, phis);
+            DwordLeaves(*wordAt(dword), leaves, phis);
+            stripLeaves(dword, leaves);
             for (IrValue* leaf : leaves) {
                 std::uint32_t leafIndex = 0;
                 const MemoryInfo* leafMemory = ScalarReadMemory(*leaf, leafIndex);
@@ -1050,12 +1061,13 @@ private:
         };
         for (std::uint32_t dword = 1; dword < words; dword++) {
             std::vector<std::pair<const IrValue*, const IrValue*>> pairs;
-            if (carried ? !CongruentDword(*descriptor, *handle.Argument(dword), dword, pairs) : !ReadAtHandle(*handle.Argument(dword))) {
+            if (carried ? !CongruentDword(*descriptor, *wordAt(dword), dword, pairs) : !ReadAtHandle(*wordAt(dword))) {
                 return false;
             }
             std::vector<IrValue*> leaves;
             std::vector<IrValue*> phis;
-            DwordLeaves(*handle.Argument(dword), leaves, phis);
+            DwordLeaves(*wordAt(dword), leaves, phis);
+            stripLeaves(dword, leaves);
             if (!carried && !std::ranges::all_of(leaves, [&](IrValue* leaf) { return atSharedOffset(*leaf, dword); })) {
                 return false;
             }
