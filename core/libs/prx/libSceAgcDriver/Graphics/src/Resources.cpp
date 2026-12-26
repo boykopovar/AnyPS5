@@ -131,7 +131,7 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
 #ifdef __APPLE__
         ClearPooledTail(mapping, size, std::min<VkDeviceSize>(capacity, allocationBytes), properties);
 #endif
-        if (allocation->bufferBytes != size && !transferOnly) {
+        if (allocation->bufferBytes != size && (!transferOnly || allocation->bufferBytes < size)) {
             context.Resolved(&DeviceFunctions::destroyBuffer, "vkDestroyBuffer")(context.device, buffer, nullptr);
             buffer = VK_NULL_HANDLE;
             deviceAddress = 0;
@@ -267,7 +267,7 @@ DeviceBuffer::DeviceBuffer(const Context& context, std::size_t size, VkBufferUsa
         allocationBytes = pooled->allocationBytes;
         capacity = pooled->bytes;
         bufferBytes = pooled->bufferBytes;
-        if (pooled->bufferBytes == size || transferOnly) {
+        if (pooled->bufferBytes == size || (transferOnly && pooled->bufferBytes > size)) {
             ready = true;
             return;
         }

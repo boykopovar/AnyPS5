@@ -547,6 +547,40 @@ void TransferOnlySizes(const Context& context) {
         ExpectCreated({}, "a transfer-only device buffer reusing the pooled VkBuffer of its class");
         Require(reused.Size() == 2500, "a pooled transfer-only device buffer does not expose its requested bytes");
     }
+    auto hostGrowth = context;
+    hostGrowth.bufferPool = std::make_shared<BufferPool>(hostGrowth);
+    CreatedSizes().clear();
+    {
+        AgcDriver::Graphics::Buffer small(hostGrowth, 80, usage);
+        ExpectCreated({80}, "a fresh smaller transfer-only buffer");
+    }
+    {
+        AgcDriver::Graphics::Buffer grown(hostGrowth, 100, usage);
+        ExpectCreated({100}, "a growing transfer-only buffer replacing its undersized VkBuffer");
+        Require(grown.Size() == 100 && grown.Bytes().size() == 100, "a grown transfer-only buffer does not expose its requested bytes");
+    }
+    {
+        AgcDriver::Graphics::Buffer shrunk(hostGrowth, 80, usage);
+        ExpectCreated({}, "a shrinking transfer-only buffer reusing its larger pooled VkBuffer");
+        Require(shrunk.Size() == 80 && shrunk.Bytes().size() == 80, "a shrunk transfer-only buffer does not expose its requested bytes");
+    }
+    auto deviceGrowth = context;
+    deviceGrowth.bufferPool = std::make_shared<BufferPool>(deviceGrowth);
+    CreatedSizes().clear();
+    {
+        AgcDriver::Graphics::DeviceBuffer small(deviceGrowth, 2500, usage);
+        ExpectCreated({2500}, "a fresh smaller transfer-only device buffer");
+    }
+    {
+        AgcDriver::Graphics::DeviceBuffer grown(deviceGrowth, 3000, usage);
+        ExpectCreated({3000}, "a growing transfer-only device buffer replacing its undersized VkBuffer");
+        Require(grown.Size() == 3000, "a grown transfer-only device buffer does not expose its requested bytes");
+    }
+    {
+        AgcDriver::Graphics::DeviceBuffer shrunk(deviceGrowth, 2500, usage);
+        ExpectCreated({}, "a shrinking transfer-only device buffer reusing its larger pooled VkBuffer");
+        Require(shrunk.Size() == 2500, "a shrunk transfer-only device buffer does not expose its requested bytes");
+    }
 }
 
 void ExactSizes(const Context& context) {
