@@ -23,6 +23,7 @@
 #include "prx/libkernel/File/include/NativeStat.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -2181,10 +2182,44 @@ struct AprQueue {
 
 struct AprCompletion {
     std::mutex mutex;
-    std::condition_variable done;
+    TimedWait::Condition done;
     std::set<std::uint32_t> outstanding;
     std::map<std::uint32_t, int> failures;
     std::uint32_t issued = 0;
+};
+
+class CompletionLock {
+public:
+    explicit CompletionLock(AprCompletion& completion) : mutex(completion.mutex) { lock(); }
+    ~CompletionLock() {
+        if (locked) unlock();
+    }
+    CompletionLock(const CompletionLock&) = delete;
+    CompletionLock& operator=(const CompletionLock&) = delete;
+
+    void lock() {
+#ifndef _WIN32
+        deferral.emplace();
+#endif
+        mutex.lock();
+        locked = true;
+    }
+
+    void unlock() {
+        locked = false;
+        mutex.unlock();
+#ifndef _WIN32
+        deferral.reset();
+        TimedWait::DeliverDeferred();
+#endif
+    }
+
+private:
+    std::mutex& mutex;
+    bool locked = false;
+#ifndef _WIN32
+    std::optional<TimedWait::DeliveryDeferral> deferral;
+#endif
 };
 
 constexpr std::size_t MaxRecordedFailures = 4096;
@@ -2204,7 +2239,7 @@ void _complete(bool amm, std::uint32_t id, int status) {
             while (completion.failures.size() > MaxRecordedFailures) completion.failures.erase(completion.failures.begin());
         }
     }
-    completion.done.notify_all();
+    completion.done.NotifyAll();
 }
 
 AprQueue* _startQueue(bool amm) {
@@ -2252,6 +2287,12 @@ AprQueue& _queue(bool amm, std::uint32_t priority) {
 }
 
 std::optional<std::uint32_t> _submit(const std::uint8_t* base, std::uint32_t bytes, std::uintptr_t origin, bool amm, std::uint32_t priority = 0, std::uint32_t* guestId = nullptr, std::uint32_t* guestResult = nullptr) {
+#ifndef _WIN32
+    struct DeliverAfterSubmit {
+        ~DeliverAfterSubmit() { TimedWait::DeliverDeferred(); }
+    } deliverAfterSubmit;
+    TimedWait::DeliveryDeferral deferral;
+#endif
     auto& queue = _queue(amm, priority);
     auto& completion = _completion(amm);
     std::lock_guard submitLock(queue.submit);
@@ -2293,8 +2334,8 @@ std::optional<std::uint32_t> _submit(const std::uint8_t* base, std::uint32_t byt
 
 int _submissionStatus(std::uint32_t id, bool amm, bool wait) {
     auto& completion = _completion(amm);
-    std::unique_lock lock(completion.mutex);
-    if (wait) completion.done.wait(lock, [&] { return id > completion.issued || !completion.outstanding.contains(id); });
+    CompletionLock lock(completion);
+    if (wait) completion.done.Wait(lock, [&] { return id > completion.issued || !completion.outstanding.contains(id); });
     const auto failure = completion.failures.find(id);
     return failure == completion.failures.end() ? 0 : failure->second;
 }
@@ -2311,7 +2352,7 @@ bool AmmSubmitted_nid_no_patch(std::uint32_t id) {
     if (id == 0) return false;
     {
         auto& completion = _completion(true);
-        std::lock_guard lock(completion.mutex);
+        CompletionLock lock(completion);
         if (id > completion.issued) return false;
     }
     _waitSubmitted(id, true);
