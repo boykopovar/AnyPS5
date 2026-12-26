@@ -1283,7 +1283,8 @@ int APS5_VABI sceNgs2VoiceControl(uintptr_t voice_handle, const Ngs2VoiceParamHe
     if (voice.rack->system == nullptr && !voice.pendingControls.empty()) voice.ApplyPendingControls();
     try {
         for (const auto* param = param_list;; param = reinterpret_cast<const Ngs2VoiceParamHeader*>(reinterpret_cast<const std::uint8_t*>(param) + param->next)) {
-            if (!PS4_LIBRARY && voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER && (param->id & 0xffff00e0u) == 0x40000000u) {
+            const bool positioned = voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER || voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER;
+            if (!PS4_LIBRARY && positioned && (param->id & 0xffff00e0u) == 0x40000000u) {
                 const auto& modules = voice.rack->customModuleIds;
                 const auto index = param->id & 0x1fu;
                 if (index >= modules.size() || modules[index] != ((param->id >> 8) & 0xffu)) return SCE_NGS2_ERROR_INVALID_PARAM_ID;
