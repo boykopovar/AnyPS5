@@ -2931,8 +2931,13 @@ void EmitPackedHorizontalGatherOp(SpirvValueEmitContext& ctx, const ImageEmitAcc
     for (std::uint32_t component = 0; component < info.componentCount; component++) {
         texelBits += info.componentBits[component];
     }
+    const std::uint32_t elements = HasFlag(mem, RdnaImageSampleFlagGatherEight) ? 8u : 4u;
+    const bool fits = texelBits * elements <= 128u;
+    if (elements == 8u && fits && dimension != RdnaImageDimension::Dim2D) {
+        ctx.Fail(access.inst, "is a packed eight-texel gather of an image that is not 2D, which is not measured");
+    }
     std::uint32_t streamWords[4] = {ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0)};
-    if (texelBits <= 32u) {
+    if (fits) {
         const auto components = RdnaImageDimensionInfoFor(dimension).coordinateComponents;
         state.module.EmitCapability(spv::CapabilityImageQuery);
         const auto image = LoadSampledImageDescriptor(state, mem.resource);
@@ -2987,8 +2992,8 @@ void EmitPackedHorizontalGatherOp(SpirvValueEmitContext& ctx, const ImageEmitAcc
             state.module.AddFunction(spv::OpExtInst, TypeF32(state), rounded, GlslStd450(state), GLSLstd450RoundEven, AddressF32(ctx, access, axis));
             slice = clampInto(Unary(state, spv::OpConvertFToS, TypeI32(state), rounded), extent(axis));
         }
-        for (std::uint32_t element = 0; element < 4u; element++) {
-            const auto column = clampInto(Binary(state, spv::OpIAdd, TypeI32(state), anchor, ConstantI32(state, static_cast<std::int32_t>(element) - 1)), width);
+        for (std::uint32_t element = 0; element < elements; element++) {
+            const auto column = clampInto(Binary(state, spv::OpIAdd, TypeI32(state), anchor, ConstantI32(state, static_cast<std::int32_t>(element) - static_cast<std::int32_t>(elements / 2u - 1u))), width);
             std::uint32_t coord = column;
             if (components == 2u) {
                 coord = state.module.AllocateId();
@@ -3017,7 +3022,7 @@ void EmitPackedHorizontalGatherOp(SpirvValueEmitContext& ctx, const ImageEmitAcc
         if (((mem.dmask >> bit) & 1u) == 0u) {
             continue;
         }
-        if (texelBits <= 32u) {
+        if (fits) {
             selected[next] = streamWords[bit];
         }
         next++;
