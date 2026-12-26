@@ -40,6 +40,7 @@ void TimedWait_DeliverDeferred_nid_no_patch();
 void TimedWait_RegisterThreadExitCleanup_nid_no_patch(ThreadExitCleanupNode* node, void (*run)(void*), void* argument);
 void TimedWait_UnregisterThreadExitCleanup_nid_no_patch(ThreadExitCleanupNode* node);
 void TimedWait_RunThreadExitCleanup_nid_no_patch();
+void TimedWait_ReleaseAbandonedWaits_nid_no_patch();
 void TimedWait_ConditionNotifyOne_nid_no_patch(Condition* condition);
 void TimedWait_ConditionNotifyAll_nid_no_patch(Condition* condition);
 Waiter* TimedWait_ConditionEnqueue_nid_no_patch(Condition* condition);
@@ -72,7 +73,6 @@ Waiter* TimedWait_BeginPark_nid_no_patch(const void* key);
 bool TimedWait_FinishPark_nid_no_patch(const void* key, Waiter* waiter, const std::uint64_t* deadlineNanos);
 void TimedWait_CancelPark_nid_no_patch(const void* key, Waiter* waiter);
 void TimedWait_Unpark_nid_no_patch(const void* key);
-void TimedWait_ReleaseAbandonedWaits_nid_no_patch();
 #endif
 }
 
@@ -113,6 +113,7 @@ inline void UnregisterThreadExitCleanup(ThreadExitCleanupNode* node) {
     TimedWait_UnregisterThreadExitCleanup_nid_no_patch(node);
 }
 inline void RunThreadExitCleanup() { TimedWait_RunThreadExitCleanup_nid_no_patch(); }
+inline void ReleaseAbandonedWaits() { TimedWait_ReleaseAbandonedWaits_nid_no_patch(); }
 
 class ThreadExitCleanup {
 public:
@@ -148,7 +149,6 @@ inline bool FinishPark(const void* key, Waiter* waiter, const std::uint64_t* dea
 }
 inline void CancelPark(const void* key, Waiter* waiter) { TimedWait_CancelPark_nid_no_patch(key, waiter); }
 inline void Unpark(const void* key) { TimedWait_Unpark_nid_no_patch(key); }
-inline void ReleaseAbandonedWaits() { TimedWait_ReleaseAbandonedWaits_nid_no_patch(); }
 
 template <class TTryLock>
 bool ParkAcquire(const void* key, TTryLock tryLock, const std::uint64_t* deadlineNanos) {
@@ -228,8 +228,11 @@ public:
         }
         DeliverDeferred();
         waitSignal(waiter);
-        retireWaiter(waiter);
         lock.lock();
+        {
+            DeliveryDeferral deferral;
+            retireWaiter(waiter);
+        }
 #endif
     }
 
@@ -257,8 +260,11 @@ public:
         }
         DeliverDeferred();
         const bool signaled = waitSignalUntil(waiter, deadlineNanos);
-        retireWaiter(waiter);
         lock.lock();
+        {
+            DeliveryDeferral deferral;
+            retireWaiter(waiter);
+        }
         return signaled;
 #endif
     }
