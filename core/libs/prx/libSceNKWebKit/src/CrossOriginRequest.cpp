@@ -126,6 +126,7 @@
 #include "prx/libSceNKWebKit/include/ResourceRequestExports.hpp"
 #include "prx/libSceNKWebKit/include/SecurityOriginExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreParsersExports.hpp"
+#include "prx/libSceNKWebKit/src/SecurityOriginView.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -346,12 +347,6 @@ struct CopiedSecurityOrigin {
         return reinterpret_cast<SecurityOrigin*>(storage);
     }
 
-    ~CopiedSecurityOrigin() {
-        StringImpl* nullImpl = nullptr;
-        std::memcpy(storage + offsetof(SecurityOrigin, domain), &nullImpl, sizeof(nullImpl));
-        std::memcpy(storage + offsetof(SecurityOrigin, filePath), &nullImpl, sizeof(nullImpl));
-    }
-
     CopiedSecurityOrigin() = default;
     CopiedSecurityOrigin(const CopiedSecurityOrigin&) = delete;
     CopiedSecurityOrigin& operator=(const CopiedSecurityOrigin&) = delete;
@@ -360,8 +355,6 @@ struct CopiedSecurityOrigin {
 void CopyGuestSecurityOrigin(const SecurityOrigin* guestOrigin, CopiedSecurityOrigin& out, const char* function) {
     if (!GuestCopyIn_nid_no_patch(out.storage, guestOrigin, sizeof(out.storage)))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    std::uint32_t variantIndex = 0;
-    std::memcpy(&variantIndex, out.storage + offsetof(SecurityOrigin, data) + offsetof(NKWebKit::WebCoreAbi::SecurityOriginData, index), sizeof(variantIndex));
     const auto cloneFieldAt = [&](std::size_t offset) {
         const StringImpl* rawImpl = nullptr;
         std::memcpy(&rawImpl, out.storage + offset, sizeof(rawImpl));
@@ -369,12 +362,18 @@ void CopyGuestSecurityOrigin(const SecurityOrigin* guestOrigin, CopiedSecurityOr
         StringImpl* hostImpl = out.ownedStrings.back().impl;
         std::memcpy(out.storage + offset, &hostImpl, sizeof(hostImpl));
     };
-    if (variantIndex == NKWebKit::WebCoreAbi::kSecurityOriginTupleIndex) {
-        cloneFieldAt(offsetof(SecurityOrigin, data) + offsetof(SecurityOriginTuple, protocol));
-        cloneFieldAt(offsetof(SecurityOrigin, data) + offsetof(SecurityOriginTuple, host));
-    }
-    cloneFieldAt(offsetof(SecurityOrigin, domain));
-    cloneFieldAt(offsetof(SecurityOrigin, filePath));
+    NKWebKit::WebCoreAbi::WithSecurityOriginLayout([&]<typename TOrigin>(std::type_identity<TOrigin>) {
+        static_assert(sizeof(TOrigin) == sizeof(out.storage));
+        std::uint32_t variantIndex = NKWebKit::WebCoreAbi::kSecurityOriginTupleIndex;
+        if constexpr (std::is_same_v<TOrigin, SecurityOrigin>)
+            std::memcpy(&variantIndex, out.storage + offsetof(TOrigin, data) + offsetof(NKWebKit::WebCoreAbi::SecurityOriginData, index), sizeof(variantIndex));
+        if (variantIndex == NKWebKit::WebCoreAbi::kSecurityOriginTupleIndex) {
+            cloneFieldAt(offsetof(TOrigin, data) + offsetof(SecurityOriginTuple, protocol));
+            cloneFieldAt(offsetof(TOrigin, data) + offsetof(SecurityOriginTuple, host));
+        }
+        cloneFieldAt(offsetof(TOrigin, domain));
+        cloneFieldAt(offsetof(TOrigin, filePath));
+    });
 }
 
 bool EqualIgnoringCase(std::u16string_view value, std::u16string_view expected) {

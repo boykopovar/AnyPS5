@@ -152,14 +152,22 @@ def write_tar_archive(target, entries, epoch):
                     archive.addfile(info, content)
 
 
+def stale_prx_files(libraries, expected, intentionally_excluded=()):
+    excluded = set(expected) | set(intentionally_excluded)
+    return sorted(library.name for library in libraries if library.is_file() and library.name not in excluded)
+
+
 def package(platform, build, output, version):
     if not re.fullmatch(r"v[0-9A-Za-z][0-9A-Za-z._-]*", version) or version.endswith("."):
         raise ValueError(f"Invalid release tag for asset filenames: {version}")
     epoch = package_headers.source_date_epoch()
     libraries = sorted((build / "core/libs/libs").glob("*.prx"))
     expected = {f"{directory.name}.prx" for directory in (ROOT / "core/libs/prx").iterdir() if directory.is_dir() and not directory.name.startswith(".")}
+    intentionally_excluded = set()
     if linux_sanitizer_build(platform, build):
+        intentionally_excluded.add("libSceAddressSanitizer.prx")
         expected.discard("libSceAddressSanitizer.prx")
+    stale = stale_prx_files(libraries, expected, intentionally_excluded)
     missing = expected - {library.name for library in libraries}
     if missing:
         raise RuntimeError(f"Missing patched libraries: {', '.join(sorted(missing))}")
@@ -316,6 +324,7 @@ def package(platform, build, output, version):
         if needs_jpeg_notices:
             jpeg_attribution.unlink()
         promote_native_assets(staging, output)
+    return stale
 
 
 def release_link_targets(revision):
@@ -520,7 +529,11 @@ def main(argv=None):
                         help="collect Markdown files from this directory. docs/user also includes the root README and translation archives. With --revision, use a clean checkout of "
                         "that commit and set GITHUB_REPOSITORY to its GitHub repository when packaging a fork")
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--report-stale", action="store_true",
+                        help="list ignored PRX files after native packaging")
     args = parser.parse_args(argv)
+    if args.report_stale and args.platform not in ("linux", "windows"):
+        parser.error("--report-stale requires --platform linux or --platform windows")
     try:
         output = resolve_release_path(args.output)
         if args.docs is not None:
@@ -542,7 +555,10 @@ def main(argv=None):
             else:
                 if args.revision is not None:
                     parser.error("--revision requires --platform web")
-                package(args.platform, build, output, args.version)
+                stale = package(args.platform, build, output, args.version)
+                if args.report_stale:
+                    print("Ignored PRX files:")
+                    print("\n".join(stale) if stale else "(none)")
     except (RuntimeError, ValueError, OSError) as error:
         parser.error(str(error))
     return 0
