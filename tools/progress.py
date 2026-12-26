@@ -541,8 +541,8 @@ def parameter_type(declaration):
 
 
 class Definition:
-    def __init__(self, name, text, match, follow_qualified):
-        self.name, self.follow_qualified, self.start = name, follow_qualified, match.start()
+    def __init__(self, name, text, match):
+        self.name, self.start = name, match.start()
         self._text = text
         self._match = match
         self._parsed_signature = False
@@ -709,8 +709,8 @@ def reaching_definitions(texts, headers, asm_names):
             has_stub = True
         helpers = {}
         for match in _iter_stub_wrappers(text):
-            helpers.setdefault(match.group(1), []).append(Definition(match.group(1), text, match, True))
-        definitions = ([Definition(match.group(1), text, match, False) for match in DEFINITION.finditer(text)]
+            helpers.setdefault(match.group(1), []).append(Definition(match.group(1), text, match))
+        definitions = ([Definition(match.group(1), text, match) for match in DEFINITION.finditer(text)]
                        if "APS5_VABI" in text else [])
         for definition in definitions:
             exports.setdefault(definition.name, []).append(definition)
@@ -734,7 +734,7 @@ def reaching_definitions(texts, headers, asm_names):
                     name = call.group(1)
                     if name not in known:
                         continue
-                    if not definition.follow_qualified and _is_qualified(body, call.start()):
+                    if _is_qualified(body, call.start()):
                         continue
                     if name == STUB:
                         entries = None
