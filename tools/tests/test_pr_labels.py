@@ -549,6 +549,16 @@ class MainTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         sleep_mock.assert_called_once_with(0.01)
 
+
+    def test_gh_retries_on_explicit_status_marker(self):
+        failed = subprocess.CompletedProcess([], 1, stdout="", stderr="status: 503")
+        success = subprocess.CompletedProcess([], 0, stdout="success\n", stderr="")
+        with patch.object(pr_labels.subprocess, "run", side_effect=[failed, success]) as run, \
+                patch.object(pr_labels.time, "sleep") as sleep_mock:
+            self.assertEqual(pr_labels.gh("test", delay=0.01), "success\n")
+        self.assertEqual(run.call_count, 2)
+        sleep_mock.assert_called_once_with(0.01)
+
     def test_gh_retries_broken_responses_and_connection_timeouts(self):
         for message in ("stream error: stream ID 1; CANCEL; received from peer", "unexpected EOF",
                         "connectex: A connection attempt failed because the connected party "
@@ -570,7 +580,7 @@ class MainTests(unittest.TestCase):
 
         def fake_run(cmd, **kwargs):
             calls.append(cmd)
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 404: Not Found")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 404: Not Found for /repos/owner/repo/pulls/15003")
 
         with patch.object(pr_labels.subprocess, "run", side_effect=fake_run), \
                 patch.object(pr_labels.time, "sleep") as sleep_mock:
