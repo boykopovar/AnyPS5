@@ -1056,10 +1056,11 @@ private:
         action.sa_flags = SA_SIGINFO | SA_RESTART | (previous.sa_flags & SA_ONSTACK);
         sigfillset(&action.sa_mask);
         for (const int fault : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT}) sigdelset(&action.sa_mask, fault);
-        if (sigaction(signal, &action, &previous) != 0) return false;
-        if (((action.sa_flags ^ previous.sa_flags) & SA_ONSTACK) == 0) return true;
-        action.sa_flags ^= SA_ONSTACK;
-        return sigaction(signal, &action, nullptr) == 0;
+        for (struct sigaction replaced{};; action.sa_flags ^= SA_ONSTACK) {
+            if (sigaction(signal, &action, &replaced) != 0) return false;
+            if (replaced.sa_sigaction != &ReadTraps::fault) previous = replaced;
+            if (((action.sa_flags ^ previous.sa_flags) & SA_ONSTACK) == 0) return true;
+        }
     }
 
     static void fault(int signal, siginfo_t* info, void* context) {
