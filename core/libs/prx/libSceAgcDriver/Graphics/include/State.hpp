@@ -158,6 +158,7 @@ struct DepthTarget {
     bool depthPartiallyResident = false;
     bool stencilPartiallyResident = false;
     std::uint32_t gcnSliceTiles = 0;
+    std::optional<TextureTileMode> gcnTileMode;
 
     bool operator==(const DepthTarget& other) const {
         return address == other.address && stencilAddress == other.stencilAddress && extent.width == other.extent.width &&
@@ -166,7 +167,7 @@ struct DepthTarget {
             htileAddress == other.htileAddress && htileStencil == other.htileStencil && samples == other.samples && depthSwizzle == other.depthSwizzle &&
             pipeBankXor == other.pipeBankXor && firstSlice == other.firstSlice && lastSlice == other.lastSlice && iterate256 == other.iterate256 &&
             htilePipeAligned == other.htilePipeAligned && htileVrsEncoding == other.htileVrsEncoding && htileDepthOnly == other.htileDepthOnly &&
-            gcn == other.gcn && gcnSliceTiles == other.gcnSliceTiles && gcnDepthTileIndex == other.gcnDepthTileIndex && gcnStencilTileIndex == other.gcnStencilTileIndex && gcnDepthTileSplit == other.gcnDepthTileSplit && gcnStencilTileSplit == other.gcnStencilTileSplit && depthPartiallyResident == other.depthPartiallyResident && stencilPartiallyResident == other.stencilPartiallyResident &&
+            gcn == other.gcn && gcnTileMode == other.gcnTileMode && gcnSliceTiles == other.gcnSliceTiles && gcnDepthTileIndex == other.gcnDepthTileIndex && gcnStencilTileIndex == other.gcnStencilTileIndex && gcnDepthTileSplit == other.gcnDepthTileSplit && gcnStencilTileSplit == other.gcnStencilTileSplit && depthPartiallyResident == other.depthPartiallyResident && stencilPartiallyResident == other.stencilPartiallyResident &&
             layers == other.layers && depthSlicePitch == other.depthSlicePitch && stencilSlicePitch == other.stencilSlicePitch && htileSlicePitch == other.htileSlicePitch;
     }
 };

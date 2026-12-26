@@ -528,8 +528,13 @@ DepthTarget decodeDepthPlane(const Registers& cx) {
     if (gcn) {
         const auto size = read(cx, 0x016);
         depth.extent = {((size & 0x7ffu) + 1u) * 8u, (((size >> 11u) & 0x7ffu) + 1u) * 8u};
+        if (zFormat != 0) depth.gcnTileMode = GcnTileMode((read(cx, 0x010) >> 20u) & 7u);
         const auto slice = find(cx, 0x017);
         depth.gcnSliceTiles = slice != cx.end() ? (slice->second & 0x3fffffu) + 1u : depth.extent.width / 8u * (depth.extent.height / 8u);
+        if (depth.samples == 1u) {
+            depth.depthSlicePitch = depth.gcnSliceTiles * 64u * (zFormat == 1 ? 2u : 4u);
+            depth.stencilSlicePitch = depth.gcnSliceTiles * 64u;
+        }
         depth.gcnDepthTileIndex = (read(cx, 0x010) >> 20u) & 7u;
         depth.gcnStencilTileIndex = (stencilInfo >> 20u) & 7u;
         depth.gcnDepthTileSplit = (read(cx, 0x010) >> 13u) & 7u;
@@ -580,8 +585,8 @@ DepthTarget decodeDepthPlane(const Registers& cx) {
         if (depth.stencilAddress != 0) depth.stencilAddress += stencilMips.at(viewMip).tiledOffset;
         depth.extent = {depthMips.at(viewMip).width, depthMips.at(viewMip).height};
     } else if (const auto slice = view & 0x1fffu; slice != 0) {
-        if (depth.address != 0) depth.address += static_cast<std::uint64_t>(slice) * DepthPlaneBytes(depth, zFormat == 1 ? 2u : 4u);
-        if (depth.stencilAddress != 0) depth.stencilAddress += static_cast<std::uint64_t>(slice) * DepthPlaneBytes(depth, 1u);
+        if (depth.address != 0) depth.address += static_cast<std::uint64_t>(slice) * (depth.depthSlicePitch != 0u ? depth.depthSlicePitch : DepthPlaneBytes(depth, zFormat == 1 ? 2u : 4u));
+        if (depth.stencilAddress != 0) depth.stencilAddress += static_cast<std::uint64_t>(slice) * (depth.stencilSlicePitch != 0u ? depth.stencilSlicePitch : DepthPlaneBytes(depth, 1u));
     }
     depth.format = zFormat == 1 ? (stencil ? VK_FORMAT_D16_UNORM_S8_UINT : VK_FORMAT_D16_UNORM) : (stencil ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT);
     depth.htileDepthOnly = (stencilInfo & (1u << 29u)) != 0u;
