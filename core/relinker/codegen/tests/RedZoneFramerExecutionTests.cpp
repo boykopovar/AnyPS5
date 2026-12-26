@@ -5,6 +5,7 @@
 #endif
 #include <codegen/x86/RedZoneFramer.hpp>
 #include <codegen/x86/StubBodyBuilder.hpp>
+#include <codegen/x86/X64InstructionDecoder.hpp>
 #include <algorithm>
 #include <csignal>
 #include <cstdint>
@@ -41,6 +42,7 @@ constexpr std::size_t kArenaBytes = 0x10000;
 constexpr std::size_t kStubBase = 0x4000;
 constexpr std::size_t kRunnerBase = 0xc000;
 constexpr std::size_t kProbeBase = kRunnerBase - 0x100;
+constexpr std::size_t kScratchBase = kProbeBase - 0x40;
 constexpr std::uint8_t kClobber = 0xa5;
 constexpr std::uint64_t kA = 0x1111, kB = 0x2222, kC = 0x3333, kD = 0x4444;
 
@@ -48,6 +50,16 @@ std::uint8_t* arena = nullptr;
 volatile std::sig_atomic_t steps = 0;
 volatile std::sig_atomic_t outsideSteps = 0;
 volatile std::sig_atomic_t calibratingSingleStep = 0;
+const std::uintptr_t* faultingStores = nullptr;
+std::size_t faultingStoreCount = 0;
+volatile std::sig_atomic_t storeClobbers = 0;
+
+bool clobbersAt(const std::uintptr_t rip) {
+    if (faultingStores == nullptr) return true;
+    if (std::find(faultingStores, faultingStores + faultingStoreCount, rip) == faultingStores + faultingStoreCount) return false;
+    storeClobbers = storeClobbers + 1;
+    return true;
+}
 constexpr int kCalibrationInstructions = 128;
 
 struct SteppingDegraded : std::runtime_error {
@@ -75,7 +87,7 @@ LONG CALLBACK clobberBelowRsp(EXCEPTION_POINTERS* exception) {
         outsideSteps = outsideSteps + 1;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    if (!calibratingSingleStep) std::memset(reinterpret_cast<void*>(registers.Rsp - 0x80), kClobber, 0x80);
+    if (!calibratingSingleStep && clobbersAt(registers.Rip)) std::memset(reinterpret_cast<void*>(registers.Rsp - 0x80), kClobber, 0x80);
     registers.EFlags |= 0x100u;
     steps = steps + 1;
     return EXCEPTION_CONTINUE_EXECUTION;
@@ -94,7 +106,7 @@ void clobberBelowRsp(int, siginfo_t*, void* context) {
         outsideSteps = outsideSteps + 1;
         return;
     }
-    if (!calibratingSingleStep)
+    if (!calibratingSingleStep && clobbersAt(rip))
         std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(registers.__rsp) - 0x80), kClobber, 0x80);
     steps = steps + 1;
 }
@@ -109,7 +121,7 @@ void clobberBelowRsp(int, siginfo_t*, void* context) {
         outsideSteps = outsideSteps + 1;
         return;
     }
-    if (!calibratingSingleStep)
+    if (!calibratingSingleStep && clobbersAt(rip))
         std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(registers[REG_RSP]) - 0x80), kClobber, 0x80);
     steps = steps + 1;
 }
@@ -497,9 +509,10 @@ struct Framing {
     Codegen::RedZoneFrameReport Report;
     std::vector<Codegen::TrampolineSite> Sites;
     std::vector<Codegen::RedZoneDisplacement> Displacements;
+    std::vector<std::pair<std::size_t, std::size_t>> Stubs;
 };
 
-Framing load(const Image& image, const bool frame, const bool relocate = false) {
+Framing load(const Image& image, const bool frame, const bool guardStores = false, const bool relocate = false) {
     std::fill_n(arena, kArenaBytes, 0xcc);
     std::copy(image.Bytes.begin(), image.Bytes.end(), arena);
 #ifdef _WIN32
@@ -516,14 +529,15 @@ Framing load(const Image& image, const bool frame, const bool relocate = false) 
     const std::vector<Domain::ProgramHeader> segments{{1, 5, 0, base, base, image.Bytes.size(), image.Bytes.size(), 16}};
     std::vector<Codegen::RedZoneFunction> functions;
     for (std::size_t index = 0; index < image.Starts.size(); ++index) functions.push_back({base + image.Starts[index], base + image.Ends[index]});
-    framing.Sites = Codegen::FrameRedZoneFunctions(image.Bytes, segments, functions, {}, framing.Report, framing.Displacements, {}, relocate);
+    const Codegen::RedZoneStoreGuards guards{segments};
+    framing.Sites = Codegen::FrameRedZoneFunctions(image.Bytes, segments, functions, {}, framing.Report, framing.Displacements, {}, relocate, {}, guardStores ? &guards : nullptr);
     for (const auto& moved : framing.Displacements) std::copy(moved.Bytes.begin(), moved.Bytes.end(), arena + moved.Offset);
     std::size_t cursor = kStubBase;
     for (const auto& site : framing.Sites) {
         const auto at = static_cast<std::size_t>(site.Address - base);
         require(std::equal(site.OriginalBytes.begin(), site.OriginalBytes.end(), arena + at), "a framed site's bytes changed before it was patched");
         cursor = (cursor + 15) / 16 * 16;
-        require(cursor + site.Body.size() <= kProbeBase, "the stubs do not fit before the calibration probe");
+        require(cursor + site.Body.size() <= kScratchBase, "the stubs do not fit before the scratch memory");
         auto* stub = arena + cursor;
         std::copy(site.Body.begin(), site.Body.end(), stub);
         Codegen::ApplyStubRelocations(std::span<std::uint8_t>(stub, site.ReturnBranchOffset), site.Relocations, site.Address, base + cursor, site.Offset);
@@ -531,6 +545,7 @@ Framing load(const Image& image, const bool frame, const bool relocate = false) 
         std::fill_n(arena + at, site.Length, 0x90);
         arena[at] = 0xe9;
         writeRel32(arena + at + 1, base + cursor, site.Address + 5);
+        framing.Stubs.emplace_back(cursor, site.ReturnBranchOffset);
         cursor += site.Body.size();
     }
     return framing;
@@ -601,7 +616,7 @@ Codegen::RedZoneFrameReport runLeaves(const std::vector<Leaf>& leaves, const std
         require(clobbered.back().Steps > 0, std::string(leaves[index].Name) + ": the clobber did not run");
         require(clobbered.back().Result != leaves[index].Expected, std::string(leaves[index].Name) + ": the unframed leaf survived writes below rsp, so the case proves nothing");
     }
-    const auto framing = load(image, true, relocate);
+    const auto framing = load(image, true, false, relocate);
     const auto framed = relocate ? framing.Report.Relocated : framing.Report.Framed;
     require(framed == leaves.size(), "only " + std::to_string(framed) + " of " + std::to_string(leaves.size()) + " leaves were " + (relocate ? "relocated" : "framed"));
     require(!relocate || framing.Report.Framed == 0, "a leaf meant for relocation was framed in place");
@@ -617,6 +632,92 @@ Codegen::RedZoneFrameReport runLeaves(const std::vector<Leaf>& leaves, const std
         require(framed.Result == leaves[index].Expected, std::string(leaves[index].Name) + ": the framed leaf returned " + hex(framed.Result) + " under writes below rsp, not " + hex(leaves[index].Expected));
         std::cout << leaves[index].Name << ": unframed " << hex(plain[index].Result) << " alone and " << hex(clobbered[index].Result) << " under the clobber (" << clobbered[index].Steps << " steps); framed " << hex(framed.Result) << " under the clobber (" << framed.Steps << " steps)\n";
     }
+    return framing.Report;
+}
+
+std::vector<std::uint8_t> withScratch(std::vector<std::uint8_t> code, const std::size_t immediate) {
+    const auto scratch = reinterpret_cast<std::uint64_t>(arena + kScratchBase);
+    for (std::size_t index = 0; index < 8; ++index) code[immediate + index] = static_cast<std::uint8_t>(scratch >> (8 * index));
+    return code;
+}
+
+std::vector<Leaf> shrinkWrappedLeaves() {
+    return {
+        {"leaf pushing rbx after an early exit, storing through rdi with a spill 0x20 below rsp", withScratch({
+            0x48, 0x89, 0x74, 0x24, 0xe0, 0x48, 0xbf, 0, 0, 0, 0, 0, 0, 0, 0, 0x48, 0x85, 0xff, 0x74, 0x08,
+            0x53, 0x48, 0x89, 0xd3, 0x48, 0x89, 0x1f, 0x5b, 0x48, 0x8b, 0x44, 0x24, 0xe0, 0x48, 0x03, 0x07, 0xc3,
+        }, 7), kB + kC},
+    };
+}
+
+std::vector<Leaf> switchLeaves() {
+    return {
+        {"switch whose 2-byte stores sit between branch targets, with a spill 0x20 below rsp", withScratch({
+            0x48, 0x89, 0x74, 0x24, 0xe0, 0x48, 0xbf, 0, 0, 0, 0, 0, 0, 0, 0,
+            0x89, 0xd0, 0x83, 0xe0, 0x01, 0x83, 0xf8, 0x01, 0x77, 0x16,
+            0x48, 0x8d, 0x0d, 0x1a, 0x00, 0x00, 0x00, 0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0,
+            0x89, 0x37, 0xeb, 0x02, 0x89, 0x17,
+            0x48, 0x8b, 0x44, 0x24, 0xe0, 0x8b, 0x0f, 0x48, 0x01, 0xc8, 0xc3,
+        }, 7), kB + (kC & 0xffffffffu)},
+        {"switch taking its other case, selected by an even rbx", withScratch({
+            0x48, 0x89, 0x74, 0x24, 0xe0, 0x48, 0xbf, 0, 0, 0, 0, 0, 0, 0, 0,
+            0x89, 0xd8, 0x83, 0xe0, 0x01, 0x83, 0xf8, 0x01, 0x77, 0x16,
+            0x48, 0x8d, 0x0d, 0x1a, 0x00, 0x00, 0x00, 0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0,
+            0x89, 0x37, 0xeb, 0x02, 0x89, 0x17,
+            0x48, 0x8b, 0x44, 0x24, 0xe0, 0x8b, 0x0f, 0x48, 0x01, 0xc8, 0xc3,
+        }, 7), kB + (kB & 0xffffffffu)},
+    };
+}
+
+std::vector<std::uintptr_t> storesOf(const std::vector<std::pair<std::size_t, std::size_t>>& ranges) {
+    const Codegen::X64InstructionDecoder decoder;
+    std::vector<std::uintptr_t> stores;
+    for (const auto& [begin, end] : ranges)
+        for (auto at = begin; at < end;) {
+            const auto info = decoder.DecodeInstruction(arena + at, end - at);
+            const auto* code = arena + at;
+            const bool store = info.HasMemoryOperand && info.HasModRm && !info.IsTwoByteOpcode && (info.Opcode == 0x88 || info.Opcode == 0x89 || info.Opcode == 0xc6 || info.Opcode == 0xc7);
+            const bool stack = (info.ModRmByte & 7) == 4 && (code[info.ModRmOffset + 1] & 7) == 4;
+            if (store && !stack) stores.push_back(reinterpret_cast<std::uintptr_t>(code));
+            at += info.Length;
+        }
+    return stores;
+}
+
+Codegen::RedZoneFrameReport runGuardedLeaves(const std::vector<Leaf>& leaves, const std::vector<std::uint8_t>& gap = {}) {
+    const auto image = place(leaves, gap);
+    load(image, false);
+    std::vector<std::pair<std::size_t, std::size_t>> code;
+    for (std::size_t index = 0; index < leaves.size(); ++index) code.emplace_back(image.Starts[index], image.Ends[index]);
+    auto stores = storesOf(code);
+    faultingStores = stores.data();
+    faultingStoreCount = stores.size();
+    std::vector<Run> clobbered;
+    for (std::size_t index = 0; index < leaves.size(); ++index) {
+        require(run(image.Starts[index], false).Result == leaves[index].Expected, std::string(leaves[index].Name) + ": the unguarded leaf returned the wrong value without the clobber");
+        clobbered.push_back(clobberedRun(image.Starts[index]));
+        require(clobbered.back().Result != leaves[index].Expected, std::string(leaves[index].Name) + ": the unguarded leaf survived a fault at its store, so the case proves nothing");
+    }
+    const auto framing = load(image, true, true);
+    require(framing.Report.Framed == 0 && framing.Report.Guarded == leaves.size() && framing.Report.Skipped.empty(), "only " + std::to_string(framing.Report.Guarded) + " of " + std::to_string(leaves.size()) + " leaves had their stores guarded");
+    std::vector<std::pair<std::size_t, std::size_t>> stubs;
+    for (const auto& [at, length] : framing.Stubs) stubs.emplace_back(at, at + length);
+    stores = storesOf(code);
+    const auto copies = storesOf(stubs);
+    stores.insert(stores.end(), copies.begin(), copies.end());
+    faultingStores = stores.data();
+    faultingStoreCount = stores.size();
+    for (std::size_t index = 0; index < leaves.size(); ++index) {
+        const auto calm = run(image.Starts[index], false);
+        storeClobbers = 0;
+        const auto guarded = clobberedRun(image.Starts[index]);
+        require(storeClobbers > 0, std::string(leaves[index].Name) + ": the clobber never ran at a store of the guarded leaf, so the case proves nothing");
+        require(calm.Result == leaves[index].Expected, std::string(leaves[index].Name) + ": the guarded leaf returned " + hex(calm.Result) + " without the clobber, not " + hex(leaves[index].Expected));
+        require(guarded.Result == leaves[index].Expected, std::string(leaves[index].Name) + ": the guarded leaf returned " + hex(guarded.Result) + " under a fault at its store, not " + hex(leaves[index].Expected));
+        std::cout << leaves[index].Name << ": unguarded " << hex(clobbered[index].Result) << " under a fault at its store; guarded " << hex(guarded.Result) << "\n";
+    }
+    faultingStores = nullptr;
+    faultingStoreCount = 0;
     return framing.Report;
 }
 
@@ -663,6 +764,10 @@ int main() {
         const auto called = runLeaves(calledLeaves());
         require(called.FramedByCall == 2 && called.Exits == 0, "the leaves whose ret a branch targets were framed with " + std::to_string(called.FramedByCall) + " leaves framed through their entry and " + std::to_string(called.Exits) + " exits, not 2 and 0");
         verifySkippedLeaves(skippedDirectRspLeaves());
+        const auto shrinkWrapped = runGuardedLeaves(shrinkWrappedLeaves());
+        require(shrinkWrapped.GuardStubs == 1, "the shrink-wrapped leaf was guarded with " + std::to_string(shrinkWrapped.GuardStubs) + " stubs, not 1");
+        const auto switches = runGuardedLeaves(switchLeaves(), {0xef, 0xff, 0xff, 0xff, 0xf3, 0xff, 0xff, 0xff});
+        require(switches.ResolvedJumpTables == 2 && switches.IslandStubs == 4, "the switches were guarded after reading " + std::to_string(switches.ResolvedJumpTables) + " jump tables with " + std::to_string(switches.IslandStubs) + " stores reached through padding, not 2 and 4");
         std::cout << "red-zone framer execution tests passed\n";
         return 0;
     } catch (const SteppingDegraded& error) {
