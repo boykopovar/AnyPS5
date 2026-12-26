@@ -248,6 +248,53 @@ class PrepareDistinctPathTests(ReleaseNotesCase):
                         self.assertEqual([path.read_bytes() for path in paths], before)
 
 
+class PrepareNestedOutputTests(ReleaseNotesCase):
+    def assertNestedRejected(self, body, full):
+        source = self.root / "nested-notes.json"
+        source.write_text(json.dumps({"body": "release notes"}), encoding="utf-8")
+        original = source.read_bytes()
+        for check in (False, True):
+            with self.subTest(body=body, full=full, check=check):
+                with self.assertRaisesRegex(ValueError, "output paths cannot contain one another") as error:
+                    prepare_release_notes.prepare_notes(source, body, full, check=check)
+                self.assertIn(str(body), str(error.exception))
+                self.assertIn(str(full), str(error.exception))
+                self.assertEqual(source.read_bytes(), original)
+                self.assertFalse(body.exists())
+                self.assertFalse(full.exists())
+                self.assertEqual(list(self.root.rglob(".release-notes-*")), [])
+
+    def test_nested_outputs_are_rejected_in_both_directions_and_modes(self):
+        for index, reverse in enumerate((False, True)):
+            parent = self.root / f"case-{index}" / "out"
+            if reverse:
+                body, full = parent / "body.md", parent
+            else:
+                body, full = parent, parent / "full.md"
+            self.assertNestedRejected(body, full)
+
+    def test_nested_outputs_through_a_symlinked_parent_are_rejected(self):
+        target = self.root / "physical"
+        target.mkdir()
+        link = self.root / "linked"
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"cannot create directory symlink: {error}")
+        self.assertNestedRejected(link / "out", link / "out" / "full.md")
+
+    def test_sibling_outputs_with_common_path_prefix_are_allowed(self):
+        source = self.root / "notes.json"
+        source.write_text(json.dumps({"body": "release notes"}), encoding="utf-8")
+        for index, names in enumerate((("body", "full"), ("body", "body-full"))):
+            with self.subTest(names=names):
+                out = self.root / f"out-{index}"
+                body, full = (out / name for name in names)
+                prepare_release_notes.prepare_notes(source, body, full)
+                self.assertEqual(body.read_bytes(), b"release notes")
+                self.assertEqual(full.read_bytes(), b"release notes")
+
+
 class PrepareDestinationTests(ReleaseNotesCase):
     @unittest.skipUnless(hasattr(os, "mkfifo"), "requires POSIX named pipes")
     def test_write_preserves_a_named_pipe_destination(self):
