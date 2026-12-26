@@ -19,6 +19,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ReferenceStorage.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
@@ -1718,6 +1719,10 @@ void rewatchSettledImports(HostImports& state) {
         const auto stop = (base + import->second.bytes + settleBlockBytes - 1) & ~(settleBlockBytes - 1);
         if ((first != base || stop != base + import->second.bytes) && comparedImportShares(state, base, first, stop)) continue;
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{first, stop}}};
+        if (MultisampleDccUnwatchLocksGpu(span)) {
+            ++state.settlesKeptCompared;
+            continue;
+        }
         static const bool keepUnderImages = std::getenv("APS5_NO_REWATCH_UNDER_IMAGES") != nullptr;
         if (keepUnderImages && StorageTexture::AnyLiveOverlaps(span)) {
             ++state.settlesKeptCompared;
@@ -1732,7 +1737,7 @@ void rewatchSettledImports(HostImports& state) {
     }
     state.settleReady.clear();
     if (ranges.empty()) return;
-    GuestMemory::Rewatch(ranges);
+    GuestMemory::RewatchSettled(ranges);
     for (const auto base : bases) {
         const auto import = state.imports.find(base);
         if (import == state.imports.end() || !GuestMemory::Watched(base, static_cast<std::size_t>(import->second.bytes))) continue;
@@ -2300,7 +2305,7 @@ void rewatchRetired(const HostImports& state, std::vector<std::pair<std::uint64_
         const auto stop = (span.second + writeWatchBlockBytes - 1) & ~(writeWatchBlockBytes - 1);
         return DepthSurfacePendingResultsOverlap(first, stop - first);
     });
-    if (!spans.empty()) GuestMemory::Rewatch(spans);
+    if (!spans.empty()) GuestMemory::RewatchSettled(spans);
 }
 
 std::uint64_t retireLeastRecent(const Context& context, HostImports& state, const GuestAllocations::Lease& lease, std::uint64_t wanted, std::uint64_t begin, std::uint64_t end) {
@@ -3441,7 +3446,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
     const auto check = [&](std::map<std::uint64_t, HostImport>::iterator it) {
         const bool leased = sameRange(it->second, lease);
         if (leased || stillRegistered(it->second)) {
-            if (it->second.unwatched) GuestMemory::Unwatch(it->first, it->second.bytes);
+            if (it->second.unwatched) GuestMemory::UnwatchImportBookkeeping(it->first, it->second.bytes);
             if (leased) kept.push_back(it->first);
             else state.pendingImports.insert(it->first);
             if (trace && !leased) std::fprintf(stderr, "[gpu] host import of 0x%llx+0x%llx kept: the range is missing only from an older lease\n", static_cast<unsigned long long>(it->first), static_cast<unsigned long long>(it->second.bytes));
@@ -3635,7 +3640,7 @@ bool refreshedFromLoggedChanges(const Context& context, HostImports& state) {
     }
     const auto alignment = context.hostImportAlignment;
     for (const auto* entry : checked) {
-        if (entry->unwatched) GuestMemory::Unwatch(entry->base, entry->bytes);
+        if (entry->unwatched) GuestMemory::UnwatchImportBookkeeping(entry->base, entry->bytes);
         if (entry->joined) continue;
         const auto desired = desiredRun(local, entry->base, alignment);
         if (!desired || desired->first > entry->base || entry->base + entry->bytes > desired->second || peekImport(state, desired->first, desired->second) != nullptr) continue;
@@ -6359,6 +6364,63 @@ std::uint64_t HostImportSetGeneration() {
     return importSetGeneration.load(std::memory_order_acquire);
 }
 
+#ifdef _WIN32
+namespace {
+
+constexpr std::uint32_t SampledRewatchReturns = 4;
+constexpr std::uint32_t SampledRewatchesPerPresent = 64;
+
+struct SampledRewatch {
+    std::uint64_t first = 0;
+    std::uint64_t stop = 0;
+    std::uint64_t backing = 0;
+    std::uint64_t present = 0;
+    std::uint32_t returns = 0;
+};
+
+struct SampledRewatchBudget {
+    std::uint64_t present = 0;
+    std::uint32_t used = 0;
+};
+
+SampledRewatch& sampledRewatch(std::uint64_t first) {
+    struct Slot {};
+    auto& attempts = HostThreadLocal<std::array<SampledRewatch, 512>, Slot>();
+    return attempts[(first / settlePageBytes) % attempts.size()];
+}
+
+SampledRewatchBudget& sampledRewatchBudget() {
+    struct Slot {};
+    return HostThreadLocal<SampledRewatchBudget, Slot>();
+}
+
+}
+#endif
+
+std::size_t SampledRewatchesLeft() {
+#ifdef _WIN32
+    auto& budget = sampledRewatchBudget();
+    if (const auto present = Recorder::Presents(); budget.present != present) budget = {present, 0};
+    return SampledRewatchesPerPresent - budget.used;
+#else
+    return 0;
+#endif
+}
+
+bool SampledRewatchDue(std::uint64_t address, std::size_t bytes) {
+#ifdef _WIN32
+    if (bytes == 0 || bytes > UINTPTR_MAX - address || address + bytes > UINTPTR_MAX - (settlePageBytes - 1u)) return false;
+    const auto first = address & ~(settlePageBytes - 1u);
+    const auto stop = (address + bytes + settlePageBytes - 1u) & ~(settlePageBytes - 1u);
+    const auto& attempt = sampledRewatch(first);
+    return attempt.first != first || attempt.stop != stop || (attempt.returns < SampledRewatchReturns && attempt.present != Recorder::Presents());
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    return false;
+#endif
+}
+
 bool RewatchSampledRange(std::uint64_t address, std::size_t bytes) {
 #ifdef _WIN32
     if (!GuestMemory::GpuMutex().HeldByThisThread() || bytes == 0 || bytes > UINTPTR_MAX - address || address + bytes > UINTPTR_MAX - (writeWatchBlockBytes - 1u)) return false;
@@ -6367,27 +6429,11 @@ bool RewatchSampledRange(std::uint64_t address, std::size_t bytes) {
     const auto pin = GuestAllocations::GuestAllocationsPinReadable_nid_no_patch(first, static_cast<std::size_t>(stop - first));
     if (pin == nullptr) return false;
 
-    struct Attempt {
-        std::uint64_t first = 0;
-        std::uint64_t stop = 0;
-        std::uint64_t backing = 0;
-        std::uint64_t present = 0;
-        std::uint32_t returns = 0;
-    };
-    struct AttemptsSlot {};
-    auto& attempts = HostThreadLocal<std::array<Attempt, 512>, AttemptsSlot>();
-    auto& attempt = attempts[(first / settlePageBytes) % attempts.size()];
+    auto& attempt = sampledRewatch(first);
     const auto present = Recorder::Presents();
-    if (attempt.first == first && attempt.stop == stop && attempt.backing == pin->backingSerial && (attempt.returns >= 4u || attempt.present == present)) return false;
-    struct AttemptBudget {
-        std::uint64_t present = 0;
-        std::uint32_t used = 0;
-    };
-    struct AttemptBudgetSlot {};
-    auto& budget = HostThreadLocal<AttemptBudget, AttemptBudgetSlot>();
-    if (budget.present != present) budget = {present, 0};
-    if (budget.used >= 64u) return false;
-    ++budget.used;
+    if (attempt.first == first && attempt.stop == stop && attempt.backing == pin->backingSerial && (attempt.returns >= SampledRewatchReturns || attempt.present == present)) return false;
+    if (SampledRewatchesLeft() == 0) return false;
+    ++sampledRewatchBudget().used;
     if (attempt.first == first && attempt.stop == stop && attempt.backing == pin->backingSerial) {
         attempt.present = present;
     } else {
@@ -6401,7 +6447,7 @@ bool RewatchSampledRange(std::uint64_t address, std::size_t bytes) {
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
     if (comparedImportShares(state, std::numeric_limits<std::uint64_t>::max(), blockFirst, blockStop) ||
-        StorageTexture::AnyLiveOverlaps(span) || DepthSurfacePendingResultsOverlap(blockFirst, blockBytes) ||
+        MultisampleDccUnwatchLocksGpu(span) || StorageTexture::AnyLiveOverlaps(span) || DepthSurfacePendingResultsOverlap(blockFirst, blockBytes) ||
         Recorder::SnapshotWriteOverlaps(blockFirst, blockBytes)) return false;
     if (!GuestMemory::RewatchPrivate(address, bytes)) return false;
     ++attempt.returns;

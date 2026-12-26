@@ -659,6 +659,18 @@ bool GuestWritesQueuedIn(std::uint64_t address, std::size_t bytes) {
     return recorder != nullptr && recorder->GuestWritesPendingIn(address, bytes);
 }
 
+bool ReclaimsUntracked() {
+#ifdef _WIN32
+    static const bool enabled = [] {
+        const auto* setting = std::getenv("APS5_RECLAIM_UNTRACKED");
+        return setting != nullptr && std::string_view(setting) == "1";
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
 std::optional<bool> PeekPrecompared(std::uint64_t serial) {
     auto& precompared = Precompared();
     if (precompared.equal.empty()) return std::nullopt;
@@ -1601,11 +1613,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     if (flushAsked) scanned.reset();
     if (!keys.has_value()) keys = scanKeys();
 #ifdef _WIN32
-    static const bool rewatchSampled = [] {
-        const auto* setting = std::getenv("APS5_RECLAIM_UNTRACKED");
-        return setting != nullptr && std::string_view(setting) == "1";
-    }();
-    if (rewatchSampled && !disabled && source == nullptr && generation == 0 && resource.dccAddress == 0 &&
+    if (ReclaimsUntracked() && !disabled && source == nullptr && generation == 0 && resource.dccAddress == 0 &&
         *keys == DccKeys::Uncompressed && RewatchSampledRange(address, bytes)) {
         generation = GuestMemory::CollectWrites(address, bytes);
     }
@@ -3678,6 +3686,7 @@ void logTableLookups(const ReusedTable& table, const std::vector<std::shared_ptr
 
 void SkipComparedLookups(const ReusedTable& table, std::vector<std::shared_ptr<Texture>>& proved) {
     std::uint64_t skipped = 0;
+    auto rewatches = ReclaimsUntracked() ? SampledRewatchesLeft() : 0;
     {
         auto& cache = Textures();
         std::lock_guard lock(cache.mutex);
@@ -3691,6 +3700,10 @@ void SkipComparedLookups(const ReusedTable& table, std::vector<std::shared_ptr<T
             const auto address = entry.resource.baseAddress;
             const auto bytes = static_cast<std::size_t>(entry.guestBytes);
             if (!known.has_value() || !*known || Recorder::SnapshotWriteOverlaps(address, bytes) || GuestWritesQueuedIn(address, bytes)) continue;
+            if (rewatches != 0 && SampledRewatchDue(address, bytes)) {
+                --rewatches;
+                continue;
+            }
             GuestMemory::FlushGpuWrites(address, bytes);
             touchTexture(cache, it);
             logLookup({texture.get(), entry.resource, entry.guestBytes, DccKeys::Uncompressed, 0, nullptr});
