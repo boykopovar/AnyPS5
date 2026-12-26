@@ -11,6 +11,8 @@
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include <array>
+#include <atomic>
 #include <cstring>
 #include <cstdint>
 #include <mutex>
@@ -28,6 +30,7 @@ struct MemoryFunctions {
     Icu::MemoryFree release = nullptr;
 };
 
+std::array<std::atomic<Icu::LibraryCleanup>, 8> Cleanups{};
 std::mutex MemoryLock;
 MemoryFunctions Memory;
 const std::int32_t ZeroMemory[] = {0, 0, 0, 0, 0, 0};
@@ -160,6 +163,8 @@ void APS5_VABI u_setTimeZoneFilesDirectory_nid_postfix(const char* path, std::in
 
 
 void APS5_VABI u_cleanup_nid_postfix() {
+    for (std::size_t library = 0; library < Cleanups.size(); ++library)
+        ucln_cleanupOne_nid_postfix(static_cast<std::int32_t>(library));
     {
         const std::lock_guard lock(MemoryLock);
         Memory = {};
@@ -167,6 +172,19 @@ void APS5_VABI u_cleanup_nid_postfix() {
     const std::lock_guard lock(DirectoryLock);
     DataDirectory.clear();
     TimeZoneDirectory.clear();
+}
+
+void APS5_VABI ucln_registerCleanup_nid_postfix(std::int32_t library, Icu::LibraryCleanup callback) {
+    if (library >= 0 && static_cast<std::size_t>(library) < Cleanups.size()) Cleanups[library] = callback;
+}
+
+void APS5_VABI ucln_cleanupOne_nid_postfix(std::int32_t library) {
+    if (library < 0 || static_cast<std::size_t>(library) >= Cleanups.size()) APS5_INVALID_ARG_EX;
+    auto& slot = Cleanups[library];
+    if (const auto callback = slot.exchange(nullptr)) {
+        callback();
+        slot = nullptr;
+    }
 }
 
 void IcuReleaseMemory_nid_no_patch(void* memory) {
