@@ -28,6 +28,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <shared_mutex>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
@@ -2700,44 +2701,132 @@ std::size_t inputsFootprint(const ResolutionInputs& inputs) {
     return footprint;
 }
 
+constexpr std::size_t ResolutionMemoEntries = 256;
+constexpr std::size_t ResolutionMemoWords = std::size_t{1} << 23u;
+
+std::uint64_t resolutionKey(std::uint64_t hash, const ImageTableSnapshot& snapshot) {
+    for (const auto* columns : {&snapshot.tables, &snapshot.nested}) {
+        for (const auto& column : *columns) {
+            hash = (hash ^ column.base) * 0x100000001b3ull;
+            hash = (hash ^ reinterpret_cast<std::uintptr_t>(column.codes.data())) * 0x100000001b3ull;
+            hash = (hash ^ reinterpret_cast<std::uintptr_t>(column.words.data())) * 0x100000001b3ull;
+            hash = (hash ^ reinterpret_cast<std::uintptr_t>(column.pointers.data())) * 0x100000001b3ull;
+        }
+    }
+    return hash;
+}
+
+struct ResolutionColumn {
+    std::uint64_t base;
+    std::uint64_t size;
+    std::uint32_t records;
+    std::uint32_t keys;
+    std::uint32_t fault;
+    bool outside;
+    bool nested;
+    bool pointerKeyed;
+    std::weak_ptr<const void> pointers;
+    std::weak_ptr<const void> codes;
+    std::weak_ptr<const void> words;
+    std::vector<ImageTableColumnSnapshot::ResourceView> resourceViews;
+
+    explicit ResolutionColumn(const ImageTableColumnSnapshot& column)
+        : base(column.base), size(column.size), records(column.records), keys(column.keys), fault(column.fault),
+          outside(column.outside), nested(column.nested), pointerKeyed(column.pointerKeyed), pointers(column.pointers.Identity()),
+          codes(column.codes.Identity()), words(column.words.Identity()), resourceViews(column.resourceViews) {}
+
+    bool Matches(const ImageTableColumnSnapshot& column) const {
+        return base == column.base && size == column.size && records == column.records && keys == column.keys && fault == column.fault &&
+               outside == column.outside && nested == column.nested && pointerKeyed == column.pointerKeyed && column.pointers.Shares(pointers) &&
+               column.codes.Shares(codes) && column.words.Shares(words) && resourceViews == column.resourceViews;
+    }
+};
+
+bool sameColumns(const std::vector<ResolutionColumn>& held, const std::vector<ImageTableColumnSnapshot>& columns) {
+    return std::ranges::equal(held, columns, &ResolutionColumn::Matches);
+}
+
 struct ResolutionMemoEntry {
+    struct Block {
+        const void* data;
+        std::size_t words;
+    };
+
     ResolutionInputs inputs;
-    std::vector<ImageTableColumnSnapshot> tables;
-    std::vector<ImageTableColumnSnapshot> nested;
+    std::vector<ResolutionColumn> tables;
+    std::vector<ResolutionColumn> nested;
     std::shared_ptr<const ResolvedImageTables> resolved;
-    std::size_t footprint = 0;
+    std::vector<Block> blocks;
+    std::size_t words = 0;
+    std::atomic<std::uint64_t> used{0};
+
+    bool MeasureFootprint() {
+        words = inputsFootprint(inputs) + heldWords(resolved->map) + heldWords(resolved->elements) + heldWords(resolved->samplers) + heldWords(resolved->poison);
+        for (const auto* columns : {&tables, &nested}) {
+            words += heldWords(*columns);
+            for (const auto& column : *columns) {
+                words += heldWords(column.resourceViews);
+                for (const auto& view : column.resourceViews) {
+                    if (!view.words.empty()) blocks.push_back({view.words.data(), heldWords(view.words)});
+                    words += heldWords(view.identities);
+                }
+            }
+        }
+        std::ranges::sort(blocks, {}, &Block::data);
+        blocks.erase(std::ranges::unique(blocks, {}, &Block::data).begin(), blocks.end());
+        words += heldWords(blocks);
+        auto total = words;
+        for (const auto& block : blocks) total += block.words;
+        return total <= ResolutionMemoWords;
+    }
 };
 
 struct ResolutionMemo {
-    std::mutex mutex;
-    std::vector<ResolutionMemoEntry> entries;
+    using Entries = std::unordered_multimap<std::uint64_t, std::unique_ptr<ResolutionMemoEntry>>;
+    std::shared_mutex mutex;
+    Entries entries;
+    std::atomic<std::uint64_t> clock{1};
+    std::unordered_map<const void*, std::size_t> owners;
+    std::size_t words = 0;
+
+    void Remove(Entries::iterator it) {
+        const auto& entry = *it->second;
+        words -= entry.words;
+        for (const auto& block : entry.blocks) {
+            const auto use = owners.find(block.data);
+            if (--use->second == 0) {
+                words -= block.words;
+                owners.erase(use);
+            }
+        }
+        entries.erase(it);
+    }
+
+    void Insert(std::uint64_t key, std::unique_ptr<ResolutionMemoEntry> added) {
+        added->used.store(clock.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
+        const auto it = entries.emplace(key, std::move(added));
+        auto& entry = *it->second;
+        words += entry.words;
+        std::size_t tracked = 0;
+        try {
+            for (const auto& block : entry.blocks) {
+                if (owners[block.data]++ == 0u) words += block.words;
+                ++tracked;
+            }
+        } catch (...) {
+            entry.blocks.resize(tracked);
+            Remove(it);
+            throw;
+        }
+        while (entries.size() > ResolutionMemoEntries || words > ResolutionMemoWords) {
+            Remove(std::ranges::min_element(entries, {}, [](const auto& item) { return item.second->used.load(std::memory_order_relaxed); }));
+        }
+    }
 };
 
 ResolutionMemo& resolutionMemo() {
     static ResolutionMemo memo;
     return memo;
-}
-
-constexpr std::size_t ResolutionMemoEntries = 256;
-constexpr std::size_t ResolutionMemoWords = std::size_t{1} << 23u;
-
-bool sameColumns(const std::vector<ImageTableColumnSnapshot>& left, const std::vector<ImageTableColumnSnapshot>& right) {
-    if (left.size() != right.size()) return false;
-    for (std::size_t index = 0; index < left.size(); index++) {
-        const auto& a = left[index];
-        const auto& b = right[index];
-        if (a.base != b.base || a.size != b.size || a.records != b.records || a.keys != b.keys || a.fault != b.fault || a.outside != b.outside || a.nested != b.nested || a.pointerKeyed != b.pointerKeyed || !a.pointers.Shares(b.pointers) || !a.codes.Shares(b.codes) || !a.words.Shares(b.words) || a.resourceViews != b.resourceViews) return false;
-    }
-    return true;
-}
-
-std::size_t resolutionFootprint(const ResolvedImageTables& resolved, const std::vector<ImageTableColumnSnapshot>& tables) {
-    std::size_t footprint = heldWords(resolved.map) + heldWords(resolved.elements) + heldWords(resolved.samplers) + heldWords(resolved.poison) + heldWords(tables);
-    for (const auto& table : tables) {
-        footprint += heldWords(table.codes) + heldWords(table.words) + heldWords(table.pointers) + heldWords(table.readRanges) + heldWords(table.resourceViews);
-        for (const auto& view : table.resourceViews) footprint += heldWords(view.words) + heldWords(view.identities);
-    }
-    return footprint;
 }
 
 ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey, bool gcn) {
@@ -3140,47 +3229,45 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::ResolveImageTab
     }
     const auto reducing = reducingSamplers(info, snapshot);
     const auto hash = resolutionInputsHash(info, reducing, gcn);
+    const auto key = resolutionKey(hash, snapshot.tables);
     auto& memo = resolutionMemo();
+    const auto find = [&]() -> std::shared_ptr<const ResolvedImageTables> {
+        const auto [first, last] = std::as_const(memo.entries).equal_range(key);
+        for (auto it = first; it != last; ++it) {
+            auto& entry = *it->second;
+            if (!sameInputs(entry.inputs, hash, gcn, info, reducing) || !sameColumns(entry.tables, snapshot.tables.tables) || !sameColumns(entry.nested, snapshot.tables.nested)) continue;
+            auto used = entry.used.load(std::memory_order_relaxed);
+            const auto stamp = memo.clock.fetch_add(1, std::memory_order_relaxed);
+            while (used < stamp && !entry.used.compare_exchange_weak(used, stamp, std::memory_order_relaxed)) {}
+            return entry.resolved;
+        }
+        return {};
+    };
     std::shared_ptr<const ResolvedImageTables> shared;
     {
-        std::lock_guard lock(memo.mutex);
-        const auto found = std::find_if(memo.entries.begin(), memo.entries.end(), [&](const ResolutionMemoEntry& entry) { return sameInputs(entry.inputs, hash, gcn, info, reducing) && sameColumns(entry.tables, snapshot.tables.tables) && sameColumns(entry.nested, snapshot.tables.nested); });
-        if (found != memo.entries.end()) {
-            std::rotate(memo.entries.begin(), found, found + 1);
-            shared = memo.entries.front().resolved;
+        std::shared_lock lock(memo.mutex);
+        shared = find();
+    }
+    if (shared) {
+        totals.resolutionsShared.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        auto resolved = std::make_shared<const ResolvedImageTables>(resolveImageTables(info, snapshot, memoKey, gcn));
+        totals.resolutions.fetch_add(1, std::memory_order_relaxed);
+        auto added = std::make_unique<ResolutionMemoEntry>();
+        added->inputs = resolutionInputs(info, reducing, hash, gcn);
+        added->tables = std::vector<ResolutionColumn>(snapshot.tables.tables.begin(), snapshot.tables.tables.end());
+        added->nested = std::vector<ResolutionColumn>(snapshot.tables.nested.begin(), snapshot.tables.nested.end());
+        added->resolved = resolved;
+        if (!added->MeasureFootprint()) return resolved;
+        std::unique_lock lock(memo.mutex);
+        shared = find();
+        if (!shared) {
+            memo.Insert(key, std::move(added));
+            return resolved;
         }
     }
-    if (shared != nullptr) {
-        totals.resolutionsShared.fetch_add(1, std::memory_order_relaxed);
-        if (VerifyTableResolutionReuse() && resolveImageTables(info, snapshot, 0u, gcn) != *shared) throw std::runtime_error("a shared image table resolution differs from resolving the table again");
-        return shared;
-    }
-    auto resolved = std::make_shared<const ResolvedImageTables>(resolveImageTables(info, snapshot, memoKey, gcn));
-    totals.resolutions.fetch_add(1, std::memory_order_relaxed);
-    ResolutionMemoEntry added{resolutionInputs(info, reducing, hash, gcn), snapshot.tables.tables, snapshot.tables.nested, resolved, 0u};
-    added.footprint = resolutionFootprint(*resolved, added.tables) + resolutionFootprint({}, added.nested) + inputsFootprint(added.inputs);
-    if (added.footprint > ResolutionMemoWords) return resolved;
-    std::unique_lock lock(memo.mutex);
-    const auto raced = std::find_if(memo.entries.begin(), memo.entries.end(), [&](const ResolutionMemoEntry& entry) { return entry.inputs == added.inputs && sameColumns(entry.tables, added.tables) && sameColumns(entry.nested, added.nested); });
-    if (raced != memo.entries.end()) {
-        std::rotate(memo.entries.begin(), raced, raced + 1);
-        shared = memo.entries.front().resolved;
-        lock.unlock();
-        if (VerifyTableResolutionReuse() && resolveImageTables(info, snapshot, 0u, gcn) != *shared) throw std::runtime_error("a shared image table resolution differs from resolving the table again");
-        return shared;
-    }
-    memo.entries.insert(memo.entries.begin(), std::move(added));
-    std::size_t kept = 0;
-    std::size_t total = 0;
-    for (std::size_t index = 0; index < memo.entries.size(); index++) {
-        auto& entry = memo.entries[index];
-        if (kept == ResolutionMemoEntries || total + entry.footprint > ResolutionMemoWords) continue;
-        total += entry.footprint;
-        if (kept != index) memo.entries[kept] = std::move(entry);
-        kept++;
-    }
-    memo.entries.resize(kept);
-    return resolved;
+    if (VerifyTableResolutionReuse() && resolveImageTables(info, snapshot, 0u, gcn) != *shared) throw std::runtime_error("a shared image table resolution differs from resolving the table again");
+    return shared;
 }
 
 namespace {
