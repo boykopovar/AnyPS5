@@ -150,7 +150,7 @@ int APS5_VABI sceAudioOut2LoPortSetAttributes(AudioOut2PortHandle port, const Au
 }
 
 int APS5_VABI sceAudioOut2LoPortSetAttributesEx(AudioOut2PortHandle port, const AudioOut2Attribute* attributes, uint32_t num) {
-    return sceAudioOut2PortSetAttributesEx(port, attributes, num);
+    return sceAudioOut2PortSetAttributes(port, attributes, num);
 }
 
 int APS5_VABI sceAudioOut2LoPortGetState(AudioOut2PortHandle port, AudioOut2PortState* state) {
