@@ -71,6 +71,19 @@ inline constexpr std::uint32_t ReferenceZero = 3u;
 [[nodiscard]] inline std::uint32_t Reference(std::uint32_t state) { return (state >> ReferenceShift) & 0x3u; }
 }
 
+namespace VolumeFilter {
+
+inline constexpr std::uint32_t NearestSlice = 1u << 0u;
+inline constexpr std::uint32_t BlendSlices = 1u << 1u;
+inline constexpr std::uint32_t Truncate = 1u << 2u;
+inline constexpr std::uint32_t Periodic = 1u << 3u;
+inline constexpr std::uint32_t ReduceMin = 1u << 4u;
+inline constexpr std::uint32_t ReduceMax = 1u << 5u;
+inline constexpr std::uint32_t HoldsBaseLevel = 1u << 6u;
+inline constexpr std::uint32_t LevelZeroReadsBaseLevel = 1u << 7u;
+
+}
+
 namespace VolumeGather {
 inline constexpr std::uint32_t ClampXShift = 0u;
 inline constexpr std::uint32_t ClampYShift = 3u;

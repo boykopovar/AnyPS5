@@ -72,6 +72,7 @@ inline constexpr std::uint32_t FmaskFormatBase = 58048u;
 inline constexpr std::uint32_t VolumeGatherBase = 58176u;
 inline constexpr std::uint32_t GatherImageShapeBase = 58432u;
 inline constexpr std::uint32_t StorageReadBase = 58560u;
+inline constexpr std::uint32_t VolumeFilterBase = 59008u;
 inline constexpr std::uint32_t HalfBorderUnnormalizedBase = 59968u;
 inline constexpr std::uint32_t UnnormalizedScaledBase = 60096u;
 inline constexpr std::uint32_t PointRoundCoordBase = 58752u;
