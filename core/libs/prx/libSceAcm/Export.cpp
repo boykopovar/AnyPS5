@@ -1067,7 +1067,7 @@ int APS5_VABI sceAcmBatchWait(AcmContextId context, AcmBatchId batch, uint32_t t
 }
 
 int APS5_VABI sceAcmContextCreate(AcmContextId* context) {
-    if (!context) return SCE_ACM_ERROR_BAD_POINTER;
+    if (!context || !GuestWritable_nid_no_patch(context, sizeof(*context))) return SCE_ACM_ERROR_BAD_POINTER;
     AcmContextId id = g_nextContext.fetch_add(1, std::memory_order_relaxed);
     while (id == 0) id = g_nextContext.fetch_add(1, std::memory_order_relaxed);
     {
