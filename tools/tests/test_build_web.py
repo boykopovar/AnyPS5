@@ -839,6 +839,25 @@ class WebReleaseValidationTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "Invalid web release definition in revision"):
                         build_web.release_web_files("0" * 40)
 
+    def test_historical_web_files_parser_requires_one_supported_declaration(self):
+        revision = "1234567890abcdef1234567890abcdef12345678"
+        for code, expected in (
+                ('WEB_FILES = ("index.html", "app.mjs")', {"index.html", "app.mjs"}),
+                ('WEB_FILES: tuple = ("index.html", "app.mjs")', {"index.html", "app.mjs"})):
+            with self.subTest(code=code), patch.object(
+                    subprocess, "run", return_value=subprocess.CompletedProcess([], 0, code, "")):
+                self.assertEqual(build_web.release_web_files(revision), expected)
+        ambiguous = (
+            'WEB_FILES = ("index.html",)\nWEB_FILES = ("app.mjs",)',
+            'WEB_FILES: tuple = ("index.html",)\nWEB_FILES = ("app.mjs",)',
+            'WEB_FILES = ("index.html",)\nWEB_FILES += ("app.mjs",)',
+        )
+        for code in ambiguous:
+            with self.subTest(code=code), patch.object(
+                    subprocess, "run", return_value=subprocess.CompletedProcess([], 0, code, "")):
+                with self.assertRaisesRegex(ValueError, f"Invalid web release definition in revision: {revision}"):
+                    build_web.release_web_files(revision)
+
     def test_historical_web_files_parser_rejects_missing_revision(self):
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 128, "", "fatal: bad object")):
             with self.assertRaisesRegex(ValueError, "Cannot resolve release revision: 0000000000000000000000000000000000000000"):
