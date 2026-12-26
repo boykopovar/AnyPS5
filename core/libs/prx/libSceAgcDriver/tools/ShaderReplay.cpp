@@ -1,5 +1,6 @@
 // agc_shader_replay <shader_*.req>...: replays compute recompile requests the driver saved with
 // APS5_DUMP_SHADERS=1, running the same resource analysis and recompile steps without the game.
+#include "BdaAbi.hpp"
 #include "ControlFlow/GraphBuilder.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "ControlFlow/Structurizer.hpp"
@@ -160,6 +161,8 @@ bool Replay(const std::filesystem::path& path) {
     if (const bool captured = request.request.target.descriptorLimits.has_value(), replayed = ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true); captured != replayed) {
         std::printf("%s: warning: captured with %s %s, replayed with it %s\n", Display(path).c_str(), ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFieldsSwitch, SwitchState(captured), SwitchState(replayed));
     }
+    const auto recordedBdaAbi = request.request.target.bdaAbiVersion;
+    if (recordedBdaAbi != 0u) request.request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
     if (g_maintenance8) request.request.target.nonConstantImageOffsets = true;
     if (g_bindless) request.request.target.bindlessImages = true;
     if (g_robust2) request.request.target.robustBufferAccess2 = true;
@@ -189,6 +192,7 @@ bool Replay(const std::filesystem::path& path) {
         request.request.target.coupledF16F64Denorms = g_coupledF16F64Denorms;
     }
     std::printf("%s: %zu code words, %zu user data, %zu memory regions, wave%u\n", Display(path).c_str(), request.request.shader.code.size(), request.request.context.userData.size(), request.request.context.memory.size(), request.request.context.waveSize);
+    if (recordedBdaAbi != request.request.target.bdaAbiVersion) std::printf("  recorded for BDA ABI %u, replayed for %u\n", recordedBdaAbi, request.request.target.bdaAbiVersion);
     if (request.request.context.compute.has_value()) {
         const auto& compute = *request.request.context.compute;
         std::printf("  compute: threads %ux%ux%u, lds %u dwords, group ids %d%d%d, tg size %d, thread id components %u\n", compute.numThreads[0], compute.numThreads[1], compute.numThreads[2], compute.ldsSizeDwords, compute.groupIdEnable[0], compute.groupIdEnable[1], compute.groupIdEnable[2], compute.tgSizeEnable, compute.threadIdComponentCount);
@@ -309,9 +313,9 @@ bool Replay(const std::filesystem::path& path) {
                 phase = "materialize";
                 const auto result = invocation->Materialize(*capture);
                 std::printf("  materialized: %zu SPIR-V words\n", result->spirv.size());
-                return OutputSpirv(path, result->spirv);
+                return OutputSpirv(path, result->spirv.Words());
             }
-            return OutputSpirv(path, ShaderRecompiler::GetPreparedArtifact(*handle).spirv);
+            return OutputSpirv(path, ShaderRecompiler::GetPreparedArtifact(*handle).spirv.Words());
         } catch (const ShaderRecompiler::NanSpeculationRetry& retry) {
             if (retried) {
                 std::printf("  %s failed after the retry: %s\n", phase, FirstLine(retry.what()).c_str());
@@ -336,7 +340,7 @@ bool Replay(const std::filesystem::path& path) {
                 }
             }
         }
-        return OutputSpirv(path, result.spirv);
+        return OutputSpirv(path, result.spirv.Words());
     } catch (const std::exception& error) {
         std::printf("  recompile failed: %s\n", FirstLine(error.what()).c_str());
         return false;
