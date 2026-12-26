@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -838,6 +839,15 @@ void testStallStopsOnlyWithoutProgress() {
     testOutOfOrderCompletionsCountAsProgress();
 }
 
+void testCaptureAloneHoldsNoPipelineBuild() {
+    check(std::getenv("APS5_PAUSE_CLOCK_FOR_PIPELINES") == nullptr, "the clock test needs APS5_PAUSE_CLOCK_FOR_PIPELINES unset");
+    check(KernelGuestClockPauseEnabled_nid_no_patch(), "a frame capture did not enable the guest clock pause");
+    check(!AgcDriver::PipelineBuildClockPause::Enabled(), "a frame capture turned on the pipeline build clock holds");
+    const auto generation = KernelGuestClockPauseGeneration_nid_no_patch();
+    { const AgcDriver::PipelineBuildClockPause pause(true); }
+    check(KernelGuestClockPauseGeneration_nid_no_patch() == generation, "a pipeline build held the guest clock because a frame capture is configured");
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc > 1 && std::string(argv[1]) == "stall") {
@@ -856,6 +866,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc > 1 && std::string(argv[1]) == "clock") {
+            testCaptureAloneHoldsNoPipelineBuild();
             testClockHeldWhileStoring();
             std::puts("frame capture clock tests passed");
             return 0;

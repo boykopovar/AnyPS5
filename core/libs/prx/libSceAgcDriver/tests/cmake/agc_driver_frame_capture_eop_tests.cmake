@@ -19,7 +19,9 @@ if(BUILD_TESTING)
                 TIMEOUT 120)
         if(WIN32)
             set_tests_properties(agc_driver_frame_capture_clock PROPERTIES ENVIRONMENT_MODIFICATION
-                    "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+                    "APS5_PAUSE_CLOCK_FOR_PIPELINES=unset:;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        else()
+            set_tests_properties(agc_driver_frame_capture_clock PROPERTIES ENVIRONMENT_MODIFICATION "APS5_PAUSE_CLOCK_FOR_PIPELINES=unset:")
         endif()
         add_test(NAME agc_driver_frame_capture_waiting COMMAND agc_driver_frame_capture_eop_tests waiting)
         set_tests_properties(agc_driver_frame_capture_waiting PROPERTIES
