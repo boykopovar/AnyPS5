@@ -99,10 +99,6 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        if (device->DriverId() == VK_DRIVER_ID_NVIDIA_PROPRIETARY) {
-            std::puts("skipped, the device reports NVIDIA's proprietary driver, which returns a cached value for the plain load after the fence");
-            return VulkanTestSkipped;
-        }
         GuestBlock guest;
         Run(*device, guest);
         std::puts("acquire after atomic tests passed");
