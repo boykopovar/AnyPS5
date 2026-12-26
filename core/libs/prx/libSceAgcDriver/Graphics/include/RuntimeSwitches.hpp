@@ -12,6 +12,7 @@ namespace AgcDriver::Graphics {
 
 enum class RuntimeSwitch : std::size_t {
     NoBarrierBatch,
+    NoEpochProofs,
     NoGuardSpans,
     ArmResident,
     NoOwnedDrawInputs,
@@ -28,6 +29,7 @@ enum class RuntimeSwitch : std::size_t {
     NoAliasViews,
     NoTargetMemo,
     NoTargetMemoOverlapCache,
+    NoOwnedDrawSnapshots,
     ArmBlocks,
     NoStagePoolReuse,
     IndexInPlaceBehindWriter,
