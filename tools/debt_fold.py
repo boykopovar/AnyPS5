@@ -359,7 +359,7 @@ def _blobs(root, revision):
 def _histories(root, revision, paths):
     histories, commit = {}, None
     wanted = [DEBT_CHANGES] if len(paths) > 100 else sorted(paths)
-    for item in _git(root, "log", "-z", "--format=@%H", "--name-only", revision, "--", *wanted).decode("utf-8", errors="replace").split("\0"):
+    for item in _git(root, "log", "-z", "-c", "--format=@%H", "--name-only", revision, "--", *wanted).decode("utf-8", errors="replace").split("\0"):
         item = item.lstrip("\n")
         if item.startswith("@"):
             commit = item[1:]
@@ -376,7 +376,7 @@ def _line_commits(root, revision, path, ranges):
 
 def _operation_lines(text, operation):
     lines, end = text.split("\n"), operation.line
-    if operation.body:
+    if operation.body.strip():
         while not lines[end].strip():
             end += 1
         end += operation.body.count("\n") + 1

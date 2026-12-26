@@ -735,6 +735,14 @@ class StaleTests(unittest.TestCase):
         self.change_fragment()
         self.assertEqual(self.git("rev-list", "--count", "--merges", "HEAD"), "1")
         self.assertEqual(self.run_fold("--stale"), "")
+        correction = self.git("rev-parse", "HEAD")
+        self.change_entry()
+        self.assertIn(f"after this fragment ({correction[:12]})", self.run_fold("--stale"))
+
+    def test_reads_a_remove_operation_followed_by_a_line_of_spaces(self):
+        self.commit(self.FRAGMENT, "# libSceExample\n\n## remove [sceExampleA]\n \n")
+        self.change_entry()
+        self.assertIn(f"{self.FRAGMENT}:3: warning", self.run_fold("--stale"))
 
     def test_finds_a_fragment_whose_name_git_quotes(self):
         name = 'docs/dev/debt/changes/a"b.md'
