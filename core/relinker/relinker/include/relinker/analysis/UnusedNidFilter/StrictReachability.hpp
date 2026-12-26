@@ -38,6 +38,7 @@ struct StrictReachabilityInput {
 
 struct StrictReachabilityResult {
     std::set<VirtualAddress> ImportSlots;
+    std::set<VirtualAddress> DirectImportSlots;
     std::size_t InstructionCount = 0;
     std::size_t IndirectTransfers = 0;
     std::size_t LiveRegions = 0;
