@@ -1911,6 +1911,15 @@ int APS5_VABI sceNetListen(int s, int backlog) {
     return 0;
 }
 
+static bool host_timeout_ended_accept(const NativeSocketHandle& listener) {
+#ifdef __linux__
+    return errno == EAGAIN && !listener.nonblock.load() && (listener.shutdownFlags.load() & KernelSocketPoll::ReceiveShut) == 0;
+#else
+    static_cast<void>(listener);
+    return false;
+#endif
+}
+
 int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
     std::uint32_t capacity = 0;
     if (addr && (!GuestCopyIn_nid_no_patch(&capacity, addrlen, sizeof(capacity)) ||
@@ -1928,9 +1937,12 @@ int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
     NativeLength peer_length = sizeof(peer);
     bool readShut = false;
     const NativeSocket accepted = native_transfer(*listener.native, 0, false, [&](int) {
-        peer_length = sizeof(peer);
-        const NativeSocket result = ::accept(listener.native->value,
-            addr ? reinterpret_cast<sockaddr*>(&peer) : nullptr, addr ? &peer_length : nullptr);
+        NativeSocket result;
+        do {
+            peer_length = sizeof(peer);
+            result = ::accept(listener.native->value,
+                addr ? reinterpret_cast<sockaddr*>(&peer) : nullptr, addr ? &peer_length : nullptr);
+        } while (result == INVALID_NATIVE_SOCKET && host_timeout_ended_accept(*listener.native));
         if (result != INVALID_NATIVE_SOCKET || (listener.native->shutdownFlags.load() & KernelSocketPoll::ReceiveShut) == 0) return result;
 #ifdef _WIN32
         readShut = WSAGetLastError() == WSAEWOULDBLOCK;
@@ -1975,10 +1987,8 @@ int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
         connection.native->ipOptions.sendLowWater = listener.native->ipOptions.sendLowWater;
         connection.native->ipOptions.receiveLowWater = listener.native->ipOptions.receiveLowWater;
     }
-#ifdef _WIN32
     connection.native->receiveTimeout = listener.native->receiveTimeout.load();
     connection.native->sendTimeout = listener.native->sendTimeout.load();
-#endif
     {
         std::lock_guard lk(g_mutex);
         const auto it = g_socks.find(s);
@@ -2135,6 +2145,13 @@ static void end_connect(int s, const Sock& socket, bool pending) {
     errno = saved;
 }
 
+static bool connect_still_waits(int s, const Sock& socket) {
+    std::lock_guard lock(g_mutex);
+    const auto current = g_socks.find(s);
+    return current != g_socks.end() && current->second.native == socket.native && !current->second.aborted &&
+        !socket.native->nonblock.load() && socket.native->shutdownFlags.load() == 0;
+}
+
 static bool send_before_connect(int s, const Sock& snapshot) {
     if (const auto hook = g_sendStartForTests.load()) hook(s);
     for (;;) {
@@ -2274,7 +2291,15 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
         if (const auto hook = g_connectStartForTests.load()) hook(s);
     }
 #endif
-    if (::connect(socket.native->value, reinterpret_cast<const sockaddr*>(&native), native_length) == 0) {
+    int connected = ::connect(socket.native->value, reinterpret_cast<const sockaddr*>(&native), native_length);
+#ifdef __linux__
+    if (began && connected != 0 && errno == EINPROGRESS) {
+        while (connected != 0 && (errno == EINPROGRESS || errno == EALREADY) && connect_still_waits(s, socket))
+            connected = ::connect(socket.native->value, reinterpret_cast<const sockaddr*>(&native), native_length);
+        if (connected != 0 && errno == EALREADY) errno = EINPROGRESS;
+    }
+#endif
+    if (connected == 0) {
 #ifdef _WIN32
         if (socket.type == NET_SOCK_STREAM) note_connect_pending(s, socket, false);
 #elif defined(__linux__)

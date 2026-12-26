@@ -2070,6 +2070,71 @@ static void RequireTimeout(int socket, int option, int expected) {
     }
 }
 
+static void CheckAcceptWaitsPastReceiveTimeout() {
+    const int listener = sceNetSocket("timed-listener", 2, 1, 6);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    Require(listener >= 0 && sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0 && sceNetListen(listener, 1) == 0);
+    std::uint32_t size = address.size();
+    Require(sceNetGetsockname(listener, address.data(), &size) == 0);
+    const int receiveTimeout = 50000;
+    const int sendTimeout = 60000;
+    Require(sceNetSetsockopt(listener, 0xffff, 0x1106, &receiveTimeout, sizeof(receiveTimeout)) == 0);
+    Require(sceNetSetsockopt(listener, 0xffff, 0x1105, &sendTimeout, sizeof(sendTimeout)) == 0);
+    const int client = sceNetSocket("late-client", 2, 1, 6);
+    Require(client >= 0);
+    auto connecting = std::async(std::launch::async, [&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        return sceNetConnect(client, address.data(), address.size());
+    });
+    const int accepted = sceNetAccept(listener, nullptr, nullptr);
+    Require(accepted >= 0);
+    Require(connecting.get() == 0);
+    RequireTimeout(accepted, 0x1006, receiveTimeout);
+    RequireTimeout(accepted, 0x1005, sendTimeout);
+    for (const int descriptor : {accepted, client, listener}) Require(sceNetSocketClose(descriptor) == 0);
+}
+
+#ifdef __linux__
+static void CheckConnectWaitsPastSendTimeout() {
+    const int listener = sceNetSocket("full-listener", 2, 1, 6);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    Require(listener >= 0 && sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0 && sceNetListen(listener, 0) == 0);
+    std::uint32_t size = address.size();
+    Require(sceNetGetsockname(listener, address.data(), &size) == 0);
+    const int on = 1;
+    std::vector<int> sockets;
+    bool full = false;
+    for (int attempt = 0; attempt < 8 && !full; ++attempt) {
+        const int client = sceNetSocket("queued-client", 2, 1, 6);
+        Require(client >= 0 && sceNetSetsockopt(client, 0xffff, 0x1200, &on, sizeof(on)) == 0);
+        sockets.push_back(client);
+        if (sceNetConnect(client, address.data(), address.size()) == 0) continue;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::array<std::uint8_t, 16> peer{};
+        std::uint32_t peerSize = peer.size();
+        full = sceNetGetpeername(client, peer.data(), &peerSize) != 0;
+    }
+    Require(full);
+    const int timed = sceNetSocket("timed-client", 2, 1, 6);
+    const int sendTimeout = 100000;
+    Require(timed >= 0 && sceNetSetsockopt(timed, 0xffff, 0x1105, &sendTimeout, sizeof(sendTimeout)) == 0);
+    sockets.push_back(timed);
+    auto accepting = std::async(std::launch::async, [listener, count = sockets.size()] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        std::vector<int> accepted;
+        while (accepted.size() < count) accepted.push_back(sceNetAccept(listener, nullptr, nullptr));
+        return accepted;
+    });
+    Require(sceNetConnect(timed, address.data(), address.size()) == 0);
+    for (const int descriptor : accepting.get()) {
+        Require(descriptor >= 0);
+        sockets.push_back(descriptor);
+    }
+    sockets.push_back(listener);
+    for (const int descriptor : sockets) Require(sceNetSocketClose(descriptor) == 0);
+}
+#endif
+
 static void CheckKernelTimeouts() {
     const int descriptor = sceNetSocket("kernel-timeouts", 2, 2, 17);
     Require(descriptor >= 0);
@@ -4716,7 +4781,9 @@ int main(int argc, char** argv) {
     CheckRejectedArguments();
     CheckDontWait();
     CheckNoSignal();
+    CheckAcceptWaitsPastReceiveTimeout();
 #ifdef __linux__
+    CheckConnectWaitsPastSendTimeout();
     CheckSendDuringConnect();
 #endif
     CheckAddressText(2, "127.0.0.1");
