@@ -2704,7 +2704,7 @@ class ReleaseMainTests(unittest.TestCase):
             (root / "README.md").write_text("# Project", encoding="utf-8")
             translation = root / "docs/translations/tr/README.md"
             translation.parent.mkdir(parents=True)
-            translation.write_text("[English](../../../README.md)", encoding="utf-8")
+            translation.write_text("[English][home]\n\n[home]: ../../../README.md#overview\n", encoding="utf-8")
             (root / ".gitmodules").write_text(
                 '[submodule "vendor.example"]\n'
                 'path = "3rdparty/example" # release submodule path\n'
@@ -2721,6 +2721,7 @@ class ReleaseMainTests(unittest.TestCase):
                 "[Wrapped](\n\tusage.md#run)\n"
                 "[Here](#run) [External](https://example.com) `[Example](usage.md)`\n"
                 "[Literal](`code` usage.md)\n"
+                "[Readme][home]\n\n[home]: ../../README.md#guide\n",
                 "[Blank line](\n\nusage.md)\n",
                 encoding="utf-8",
             )
@@ -2740,7 +2741,10 @@ class ReleaseMainTests(unittest.TestCase):
                 self.assertEqual(package_release.main(["--docs", str(docs), "--output", str(output), "--revision", revision]), 0)
             github = f"https://github.com/owner/fork"
             with zipfile.ZipFile(output / "README.translations.zip") as archive:
-                self.assertEqual(archive.read("tr/README.md").decode(), f"[English]({github}/blob/{revision}/README.md)")
+                self.assertEqual(
+                    archive.read("tr/README.md").decode(),
+                    f"[English][home]\n\n[home]: {github}/blob/{revision}/README.md#overview\n",
+                )
             expected = [
                 f"[English]({github}/blob/{revision}/README.md) "
                 f"[Usage]({github}/blob/{revision}/docs/user/usage.md#run) "
@@ -2757,6 +2761,7 @@ class ReleaseMainTests(unittest.TestCase):
                 "[Blank line](\n",
                 "\n",
                 "usage.md)\n",
+                f"[Readme][home]\n\n[home]: {github}/blob/{revision}/README.md#guide\n",
             ]
             actual = (output / "guide.md").read_text(encoding="utf-8").splitlines(keepends=True)
             self.assertEqual(actual, expected)

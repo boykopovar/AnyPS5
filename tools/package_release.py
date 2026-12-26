@@ -346,12 +346,13 @@ def release_link_targets(revision):
 def release_link_destinations(text, masked):
     boundaries = re.compile(r"[()\s]")
     pattern = re.compile(r"\[[^\]]+\]\(([ \t]*(?:(?:\r\n?|\n)[ \t]*)?)(<[^<>\r\n]*>|(?!<))")
+    spans = []
     for match in pattern.finditer(masked):
         if match[1] != text[match.start(1):match.end(1)]:
             continue
         start, end = match.span(2)
         if start != end:
-            yield start, end
+            spans.append((start, end))
             continue
         depth = 0
         for token in boundaries.finditer(masked, end):
@@ -362,8 +363,14 @@ def release_link_destinations(text, masked):
                 depth -= 1
             else:
                 if depth == 0:
-                    yield start, token.start()
+                    spans.append((start, token.start()))
                 break
+    reference = re.compile(r"(?m)^[ \t]{0,3}\[[^\]\r\n]+\]:[ \t]*(<[^<>\r\n]*>|(?:\\.|[^ \t\r\n])*)")
+    for match in reference.finditer(masked):
+        start, end = match.span(1)
+        if start != end:
+            spans.append((start, end))
+    yield from sorted(spans)
 
 
 def release_document(document, repository, revision, directories, submodule_links):
