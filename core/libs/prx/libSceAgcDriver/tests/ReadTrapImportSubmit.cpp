@@ -218,7 +218,7 @@ public:
         throw std::runtime_error("no memory type for the buffer");
     }
 
-    VkResult Fill(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, std::uint32_t value) const {
+    VkResult Fill(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, std::uint32_t value, const char* what) const {
         VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         allocate.commandPool = pool;
         allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -241,7 +241,14 @@ public:
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &commands;
         VkResult result = deviceFunction<PFN_vkQueueSubmit>("vkQueueSubmit")(queue, 1, &submit, fence);
-        if (result == VK_SUCCESS) result = deviceFunction<PFN_vkWaitForFences>("vkWaitForFences")(device, 1, &fence, VK_TRUE, 5'000'000'000ull);
+        if (result == VK_SUCCESS) {
+            result = deviceFunction<PFN_vkWaitForFences>("vkWaitForFences")(device, 1, &fence, VK_TRUE, 5'000'000'000ull);
+            if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
+                std::fprintf(stderr, "%s: waiting for the fill returned %d and the submission may still be pending\n", what, static_cast<int>(result));
+                std::fflush(nullptr);
+                std::_Exit(1);
+            }
+        }
         deviceFunction<PFN_vkDestroyFence>("vkDestroyFence")(device, fence, nullptr);
         deviceFunction<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(device, pool, 1, &commands);
         return result;
@@ -300,7 +307,7 @@ void Require(bool condition, const std::string& what) {
 
 void HeldTrapKeepsSubmitting(const Gpu& gpu, std::uint8_t* bytes, std::size_t page, BoundBuffer& imported, const char* kind) {
     const auto size = static_cast<VkDeviceSize>(Pages * page);
-    Check(gpu.Fill(imported.buffer, 0, size, 0x22222222u), (std::string(kind) + ": fill of the whole import").c_str());
+    Check(gpu.Fill(imported.buffer, 0, size, 0x22222222u, "fill of the whole import"), (std::string(kind) + ": fill of the whole import").c_str());
     Require(bytes[0] == 0x22 && bytes[TrappedPage * page] == 0x22, std::string(kind) + ": the import does not show the GPU's fill");
     BoundBuffer other(gpu);
     other.Create(page, nullptr);
@@ -311,8 +318,8 @@ void HeldTrapKeepsSubmitting(const Gpu& gpu, std::uint8_t* bytes, std::size_t pa
     allocate.memoryTypeIndex = gpu.MemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     other.Bind(allocate);
     Require(SetAccessible(bytes + TrappedPage * page, page, false), std::string(kind) + ": cannot make a page of the import inaccessible");
-    const VkResult unrelated = gpu.Fill(other.buffer, 0, page, 0x77777777u);
-    const VkResult inside = unrelated == VK_SUCCESS ? gpu.Fill(imported.buffer, WrittenPage * page, page, 0x88888888u) : unrelated;
+    const VkResult unrelated = gpu.Fill(other.buffer, 0, page, 0x77777777u, "fill outside the import while a page of it was inaccessible");
+    const VkResult inside = unrelated == VK_SUCCESS ? gpu.Fill(imported.buffer, WrittenPage * page, page, 0x88888888u, "fill of another page of the import while a page of it was inaccessible") : unrelated;
     Require(SetAccessible(bytes + TrappedPage * page, page, true), std::string(kind) + ": cannot restore the inaccessible page");
     Require(unrelated == VK_SUCCESS, std::string(kind) + ": a submission that does not touch the import failed with " + std::to_string(static_cast<int>(unrelated)) + " while a page of the import was inaccessible");
     Require(inside == VK_SUCCESS, std::string(kind) + ": a fill of another page of the import failed with " + std::to_string(static_cast<int>(inside)) + " while a page of the import was inaccessible");
@@ -431,12 +438,17 @@ bool DmaBufImport(const Gpu& gpu) {
 }
 
 int main() {
+#ifdef _WIN32
+    constexpr bool windows = true;
+#else
+    constexpr bool windows = false;
+#endif
     const char* required = std::getenv("ANYPS5_REQUIRE_VULKAN");
     const bool mustRun = required != nullptr && std::string_view(required) == "1";
     try {
         Gpu gpu;
         int ran = 0;
-        if (!gpu.hostPointer || !AgcDriver::Graphics::ChooseMemoryPolicy({.driver = gpu.driver, .hostPointerImport = true}).readTrapsOverHostPointerImports) {
+        if (!gpu.hostPointer || !AgcDriver::Graphics::ChooseMemoryPolicy({.driver = gpu.driver, .windows = windows, .hostPointerImport = true}).readTrapsOverHostPointerImports) {
             std::printf("host pointer import: not run, this driver keeps label read traps off host pointer imports\n");
         } else if (HostPointerImport(gpu)) {
             ++ran;
