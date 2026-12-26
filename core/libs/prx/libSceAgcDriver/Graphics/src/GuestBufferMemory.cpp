@@ -2867,39 +2867,54 @@ bool SplitsMixedImports() {
     return splits;
 }
 
-std::vector<std::pair<std::uint64_t, std::uint64_t>> importKinds(const GuestAllocations::Range& range, std::uint64_t alignment) {
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> kinds;
-    bool mapped = false;
-    void* view = nullptr;
+struct ImportKind {
+    std::uint64_t begin;
+    std::uint64_t end;
+    bool shared;
+};
+
+std::vector<ImportKind> importKinds(const GuestAllocations::Range& range, std::uint64_t alignment) {
+    std::vector<ImportKind> kinds;
     const auto end = range.address + range.bytes;
     for (auto cursor = range.address; cursor < end;) {
         MEMORY_BASIC_INFORMATION info{};
         if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) == 0 || info.State != MEM_COMMIT) return {};
         const auto next = std::min(end, reinterpret_cast<std::uint64_t>(info.BaseAddress) + info.RegionSize);
         const bool shared = info.Type == MEM_MAPPED;
-        if (!kinds.empty() && shared == mapped && (!shared || info.AllocationBase == view)) {
-            kinds.back().second = next;
+        if (!kinds.empty() && kinds.back().shared == shared) {
+            kinds.back().end = next;
         } else {
             if (cursor % alignment != 0) return {};
-            kinds.emplace_back(cursor, next);
+            kinds.push_back({cursor, next, shared});
         }
-        mapped = shared;
-        view = info.AllocationBase;
         cursor = next;
     }
     return kinds;
+}
+
+std::uint64_t mappedPieceEnd(const HostImports& state, std::uint64_t cursor, std::uint64_t end) {
+    for (auto it = state.imports.lower_bound(cursor); it != state.imports.end() && it->first < end; ++it) {
+        const auto importEnd = it->second.base + it->second.bytes;
+        if (it->second.label || importEnd > end) continue;
+        return it->first == cursor ? importEnd : it->first;
+    }
+    return end;
 }
 
 std::vector<ImportPiece> mixedImportPieces(const Context& context, HostImports& state, const std::shared_ptr<const GuestAllocations::Range>& range, const GuestAllocations::Lease& lease) {
     const auto alignment = context.hostImportAlignment;
     if (!SplitsMixedImports() || alignment == 0 || range->address % alignment != 0 || range->bytes % alignment != 0) return {};
     const auto kinds = importKinds(*range, alignment);
-    if (kinds.size() < 2) return {};
+    if (kinds.empty() || (kinds.size() == 1 && !kinds.front().shared)) return {};
     std::vector<ImportPiece> pieces;
-    for (const auto& [begin, end] : kinds) {
-        const auto* entry = importRunAt(context, state, ImportRun{begin, end - begin, {range}}, false, begin, lease, end, false, ImportRequester::Build);
-        if (entry == nullptr || entry->base > begin || entry->base + entry->bytes < end) return {};
-        pieces.push_back({begin, end, entry});
+    for (const auto& [begin, end, shared] : kinds) {
+        for (auto cursor = begin; cursor < end;) {
+            const auto stop = shared ? mappedPieceEnd(state, cursor, end) : end;
+            const auto* entry = importRunAt(context, state, ImportRun{cursor, stop - cursor, {range}}, false, cursor, lease, stop, false, ImportRequester::Build);
+            if (entry == nullptr || entry->base > cursor || entry->base + entry->bytes < stop) return {};
+            pieces.push_back({cursor, stop, entry});
+            cursor = stop;
+        }
     }
     return pieces;
 }
