@@ -295,7 +295,7 @@ public:
         request->flipMode = static_cast<int>(info.mode);
         request->flipArg = info.argument;
         request->submitTsc = sceKernelReadTsc();
-        request->submitter = std::this_thread::get_id();
+        request->submitter = VideoOutThreadToken();
         std::vector<std::shared_ptr<FlipRequest>> held;
         std::lock_guard queueLock(queue->mutex);
         if (queue->failure) std::rethrow_exception(queue->failure);
@@ -378,6 +378,12 @@ private:
     std::shared_ptr<FlipQueue> queue;
 };
 
+}
+
+std::uint64_t VideoOutThreadToken() {
+    static std::atomic<std::uint64_t> issued{0};
+    static thread_local const std::uint64_t token = ++issued;
+    return token;
 }
 
 FlipRequest::~FlipRequest() {

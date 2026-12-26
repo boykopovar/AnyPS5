@@ -148,6 +148,8 @@ struct BufferAttributeGroup {
 
 AgcDriver::DisplayBuffer DescribeVideoOutBuffer(const VideoOutBuffer& buffer, const BufferAttributeGroup& group);
 
+std::uint64_t VideoOutThreadToken();
+
 struct EventRegistration {
     KernelEqueue eq = 0;
     uint64_t generation = 0;
@@ -186,7 +188,7 @@ struct VideoOutConfig {
     VideoOutFlipStatus flipStatus{};
     VideoOutVblankStatus vblankStatus{};
     VideoOutVblankStatus preVblankStatus{};
-    std::map<std::uint64_t, std::thread::id> unreadLinearFlips;
+    std::map<std::uint64_t, std::uint64_t> unreadLinearFlips;
 
     std::array<VideoOutBuffer, VIDEO_OUT_BUFFER_NUM_MAX> buffers{};
     alignas(std::atomic_ref<std::uint64_t>::required_alignment) std::array<std::uint64_t, VIDEO_OUT_BUFFER_NUM_MAX> bufferLabels{};
@@ -197,7 +199,7 @@ struct VideoOutConfig {
     bool Closed() const { return !opened || closing; }
 
     bool OwnLinearFlipDue(std::uint64_t vblank) const {
-        return std::ranges::any_of(unreadLinearFlips, [vblank](const auto& flip) { return flip.first <= vblank && flip.second == std::this_thread::get_id(); });
+        return std::ranges::any_of(unreadLinearFlips, [vblank](const auto& flip) { return flip.first <= vblank && flip.second == VideoOutThreadToken(); });
     }
 
     bool FlipModeMatchesLink(int mode) const {
@@ -233,7 +235,7 @@ struct FlipRequest final : AgcDriver::IFlipRequest, std::enable_shared_from_this
     int flipRate = 0;
     int64_t flipArg = 0;
     std::uint64_t vblank = 0;
-    std::thread::id submitter;
+    std::uint64_t submitter = 0;
     std::uint64_t submitTsc = 0;
     uint32_t width = 0;
     uint32_t height = 0;
