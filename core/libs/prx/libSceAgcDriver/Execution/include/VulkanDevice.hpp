@@ -310,6 +310,10 @@ public:
         std::uint64_t checked, exact, moved, refused, filtered, rebuilt, kept, served, inPlace;
     };
     static DispatchMoveCount DispatchMoveCounts();
+    struct DispatchCacheCount {
+        std::uint64_t misses, invalidated;
+    };
+    static DispatchCacheCount DispatchCacheCounts();
     void ResolveMemory(std::uint64_t address, std::size_t bytes, bool writable);
     void* Window() const;
     void Resize(std::uint32_t width, std::uint32_t height);

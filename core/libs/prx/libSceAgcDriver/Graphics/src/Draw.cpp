@@ -3215,12 +3215,13 @@ ResolvedResources resolveDrawResources(const Context& context, const State& stat
                     }
                 }
             }
-            const bool valid = spaceHeld && cached->Revalidate(shaders);
-            if (counted && spaceHeld && !valid) reuse = AddressDrawReuse::Revalidation;
             auto* recorder = Recorder::Active();
             std::optional<std::vector<ShaderResources::MovedBuffer>> moved;
-            if (valid && recorder != nullptr) moved = cached->MovedReadOnlyBuffers(shaders, *recorder, &state.color);
-            if (moved.has_value()) {
+            if (spaceHeld && recorder != nullptr) moved = cached->MovedReadOnlyBuffers(shaders, *recorder, &state.color);
+            const bool moveRefused = spaceHeld && recorder != nullptr && !moved.has_value();
+            const bool valid = spaceHeld && !moveRefused && cached->Revalidate(shaders, nullptr, moved ? std::span<const ShaderResources::MovedBuffer>(*moved) : std::span<const ShaderResources::MovedBuffer>{});
+            if (counted && spaceHeld && !valid && !moveRefused) reuse = AddressDrawReuse::Revalidation;
+            if (valid && moved.has_value()) {
                 if (trimKey) CheckBufferAliases(*cached, shaders, state.color, draw.indexAddress, indexBytes);
                 if (counted && verifyAddressDrawReuse()) verifyServedSpace(context, state, draw, shaders, snapshots, indexBytes, *cached);
                 static_cast<void>(heldSpace.release());
@@ -3229,9 +3230,9 @@ ResolvedResources resolveDrawResources(const Context& context, const State& stat
                 outcome.kind = KindTemplateHit;
                 countCache(&DrawProfile::cacheHits);
                 if (counted) reuse = AddressDrawReuse::Reused;
-            } else if (valid || inUse) {
-                if (valid && cached->SpaceReuse()) static_cast<void>(cached->ReleaseSpace());
-                if (valid && counted) reuse = AddressDrawReuse::MovedBuffer;
+            } else if (valid || moveRefused || inUse) {
+                if ((valid || moveRefused) && cached->SpaceReuse()) static_cast<void>(cached->ReleaseSpace());
+                if ((valid || moveRefused) && counted) reuse = AddressDrawReuse::MovedBuffer;
                 countCache(&DrawProfile::cacheMisses);
             } else {
                 if (cached->SpaceReuse()) static_cast<void>(cached->ReleaseSpace());
@@ -4062,7 +4063,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     }
     const PassAccess passAccess{passReads, passWrites, passImages, passAttachments.Span(), unknownMemory, unknownWrites, passWriteOnly};
     const bool fenced = state.depth.has_value() || !record.proxies.empty();
-    resources.RequireGuestBuffers();
+    resources.RequireGuestBuffers(record.moved);
     if (UsesMeshWindow(shaders)) PrepareMeshWindow(context);
     const bool parallelThis = ParallelAtlasEnabled() && !DrawFaultTokens() && trace == nullptr && state.depth.has_value() && !state.hasColorTarget && state.samples == 1u && !state.rasterizerDiscard && record.pipeline->DynamicRendering() && !record.pipeline->BindsColor() && !recorder->CountingSamples() && !gpuIndirect && !meshIndirect && !captured;
     const auto start = recorder->StartDrawPass(passKey, inputs.indexInputBehindGpuWrite || capture || readsTarget || gpuIndirect || meshIndirect || captured || heap || !record.staged.empty() || PixelFunctionLdsSubgroup(shaders) != 0u || record.anchor != nullptr, fenced, passAccess, parallelThis);
@@ -6467,8 +6468,11 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
         if (resources == nullptr || !resources->Reusable() || resources->SpaceReuse()) return miss(DrawRecipeMiss::TemplateGone);
     }
     Require(resources->Reusable(), "draw recipe over a non-reusable template");
+    const DrawMultisampleAttachments attachments(multisampleOwners);
+    const auto moved = resources->MovedReadOnlyBuffers(shaders, *recorder, &state.color);
+    if (!moved.has_value()) return miss(DrawRecipeMiss::Buffers);
     const auto proofStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    const bool proved = resources->ProveCurrent(shaders, &result.proof);
+    const bool proved = resources->ProveCurrent(shaders, &result.proof, *moved);
     if (profile) result.proofUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - proofStart).count();
     if (!proved) {
         SharedResourceCache().Remove(recipe.key, resources.get());
@@ -6479,8 +6483,6 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
         return miss(DrawRecipeMiss::Proof);
     }
     resources->RequireStorageDccKeysWritable();
-    const auto moved = resources->MovedReadOnlyBuffers(shaders, *recorder, &state.color);
-    if (!moved.has_value()) return miss(DrawRecipeMiss::Buffers);
     if (multisampled) {
         const auto& sources = resources->MultisampleSources();
         for (const auto& color : state.colors) {

@@ -3901,7 +3901,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
         // collects cost the same wherever they run.
         if (precollectImages()) phase(BuildPhase::Precollect);
         if (drawBuild && !usesBda && std::all_of(allocations.begin(), allocations.end(), [&](const Allocation& allocation) { return !allocation.guest || allocation.pushByte >= 0 || (allocation.dataAllocation >= 0 && allocation.dataByte < allocations[static_cast<std::size_t>(allocation.dataAllocation)].size); })) guestMemory.AllowAdjustedRegions();
-        requireGuestBuffers();
+        synchronizeGuestBuffers();
         guestMemory.UploadPrepare(usesBda);
         timing.uploadMs = phase(BuildPhase::Upload);
         splitSets = SplitsSets(context, shaders);
@@ -4174,7 +4174,7 @@ void ShaderResources::buildComplete() {
         resolveImageTables();
         Require(registeredImageViewsCurrent(registeredImageViews), "AGC graphics: registered image range changed during resource materialization");
         timing.bindingsMs += phase(BuildPhase::Images);
-        requireGuestBuffers();
+        synchronizeGuestBuffers();
         guestMemory.UploadFinish(usesBda, htileClear);
         timing.uploadMs += phase(BuildPhase::Upload);
         if (usesBda) bda = std::make_unique<BdaResources>(context, guestMemory, faultReportOnly);
@@ -6192,12 +6192,13 @@ void ShaderResources::reportVerifiedWork(const ProofWorkTrace& work) const {
     std::fprintf(stderr, "[epoch-proofs] verify: the full proof behind a reused proof did work the exit skipped: %llu CPU write syncs, %llu storage image uploads (the set's storage images: %s; %zu sampled textures)\n", static_cast<unsigned long long>(work.Count(ProofWork::CpuWriteSync)), static_cast<unsigned long long>(work.Count(ProofWork::StorageUpload)), images.empty() ? "none" : images.c_str(), textures.size());
 }
 
-bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofReport* report) {
+bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofReport* report, std::span<const MovedBuffer> moved) {
     if (!registeredImageViewsCurrent(registeredImageViews)) {
         if (report != nullptr) *report = {ProofPath::Full, ProofFailure::Other};
         proved.epoch = 0;
         return false;
     }
+    synchronizeGuestBuffers(moved);
     if (EpochProofs() && !perUseTextures) {
         static const bool noFastRevalidate = std::getenv("APS5_NO_FAST_REVALIDATE") != nullptr;
         const auto stamp = currentExitStamp();
@@ -9802,7 +9803,7 @@ std::size_t ShaderResources::DrawUploadLimit() {
 }
 
 std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved, bool movedOnly, const BdaResources* faultRecord) const {
-    requireGuestBuffers(moved);
+    synchronizeGuestBuffers(moved);
     if ((_set == VK_NULL_HANDLE && fragment.set == VK_NULL_HANDLE) || (usesBda && !spaceReuse)) return {};
     prepareFaultSlot();
     auto split = guestMemory.SplitInPlaceReads();
@@ -10066,6 +10067,27 @@ void ShaderResources::RecordDrawUse(VkCommandBuffer commands, VkPipelineLayout l
     const auto fragmentSet = own ? fragment.set : use->bindings->fragmentAllocation.set;
     if (set != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
     if (fragmentSet != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet, 1, &fragmentSet, 0, nullptr);
+}
+
+void ShaderResources::synchronizeGuestBuffers(std::span<const MovedBuffer> moved) const {
+    for (const auto written : {true, false}) {
+        for (std::size_t index = 0; index < allocations.size(); ++index) {
+            const auto& item = allocations[index];
+            if (!item.guest || item.written != written) continue;
+            const auto override = std::find_if(moved.begin(), moved.end(), [&](const MovedBuffer& entry) { return entry.allocation == index; });
+            const auto address = override != moved.end() ? override->address : item.address;
+            const auto bytes = override != moved.end() ? override->size : item.size;
+            if (written) {
+                RequireNoResidentDepthRead_nid_no_patch(address, bytes, htileClear, true, DepthReadCause::Write);
+                RequireNoMultisampleColorTarget(address, bytes, "a shader buffer write");
+            }
+            else {
+                RequireNoResidentDepthRead_nid_no_patch(address, bytes, htileClear, true, DepthReadCause::Access);
+                PublishMultisampleColorUnderGpuRead_nid_no_patch(address, bytes);
+                RequireNoMultisampleColorTarget(address, bytes, "a shader buffer read");
+            }
+        }
+    }
 }
 
 void ShaderResources::prepareFaultSlot() const {

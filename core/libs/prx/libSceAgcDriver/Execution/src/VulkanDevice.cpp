@@ -6738,6 +6738,7 @@ struct RecordedDispatch {
     int cpuReason = 0;
     std::array<std::uint32_t, 3> threadGroup{};
     std::array<std::uint32_t, 3> threadLimit{};
+    std::span<const Graphics::ShaderResources::MovedBuffer> movedBuffers{};
 };
 
 struct DispatchCompletion {
@@ -6756,6 +6757,7 @@ struct DispatchCompletion {
     DispatchTimer& timer;
     PerformanceTimer& timing;
     char* groupsText;
+    std::span<const Graphics::ShaderResources::MovedBuffer> movedBuffers{};
 };
 
 VkDevice VulkanDevice::Device() const {
@@ -6774,6 +6776,12 @@ VulkanDevice::DispatchMoveCount VulkanDevice::DispatchMoveCounts() {
         count.filtered += moves.filtered[i].load();
     }
     return count;
+}
+
+VulkanDevice::DispatchCacheCount VulkanDevice::DispatchCacheCounts() {
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    const auto& counters = Dispatches();
+    return {counters.cacheMisses, counters.cacheInvalidated};
 }
 
 bool VulkanDevice::DispatchRecipes() {
@@ -7178,7 +7186,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     if (recorder.HasQueuedKeyStores() && (resources.HoldsLease() || recorder.AnyQueuedKeyStore(touches))) recorder.FlushKeyStores();
     if (recorder.HasQueuedStores() && (resources.HoldsLease() || recorder.AnyQueuedStore(touches))) recorder.FlushStores();
     static_cast<void>(Graphics::StorageTexture::StoreDrawnLinearTouching("dispatch access", touches, resources.HoldsLease()));
-    resources.RequireGuestBuffers();
+    resources.RequireGuestBuffers(record.movedBuffers);
     static_cast<void>(resources.RefreshStorageChangedOutsideWatch());
     std::shared_ptr<ScratchPool> pool;
     if (const auto slotDwords = record.shader->program->scratchPoolSlotDwords; slotDwords != 0) {
@@ -7809,6 +7817,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
     bool refusedMove = false;
     double revalidateMs = 0;
     std::shared_ptr<Graphics::ShaderResources::DrawBindings> overlay;
+    std::vector<Graphics::ShaderResources::MovedBuffer> movedBuffers;
     if (prepared != nullptr && prepared->presyncSerial != 0) {
         timer.restart();
         ReapRecorded(prepared->presyncSerial);
@@ -7882,12 +7891,19 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
             cached = state->resourceCache.Find(contentKey);
         }
         if (cached != nullptr) {
-            if (cached->Revalidate(shaders[0])) {
+            Graphics::ShaderResources::MoveProof proof;
+            std::optional<std::vector<Graphics::ShaderResources::MovedBuffer>> moved = std::vector<Graphics::ShaderResources::MovedBuffer>{};
+            if (DispatchMove() && !exactEntry) {
+                moved = cached->MovedDispatchBuffers(shaders[0], state->recorder.get(), DispatchMoveBytes(), proof);
+                if (moved.has_value() && threadGroup != std::array<std::uint32_t, 3>{}) {
+                    const auto data = cached->shaderDataAllocation(shaders[0]);
+                    if (data.has_value() && std::ranges::any_of(*moved, [&](const Graphics::ShaderResources::MovedBuffer& entry) { return entry.allocation == *data; })) moved.reset();
+                }
+            }
+            if (!moved.has_value() || cached->Revalidate(shaders[0], nullptr, *moved)) {
                 bool usable = true;
                 if (DispatchMove() && !exactEntry) {
                     auto& moves = DispatchMoves();
-                    Graphics::ShaderResources::MoveProof proof;
-                    auto moved = cached->MovedDispatchBuffers(shaders[0], state->recorder.get(), DispatchMoveBytes(), proof);
                     moves.checked.fetch_add(1, std::memory_order_relaxed);
                     if (moved.has_value() && !moved->empty()) {
                         overlay = cached->PrepareDrawBindings(*state->recorder, *moved, true);
@@ -7923,6 +7939,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
                 }
                 if (usable) {
                     if (refusedMove || exactEntry) DispatchMoves().served.fetch_add(1, std::memory_order_relaxed);
+                    if (overlay != nullptr && moved.has_value()) movedBuffers = std::move(*moved);
                     resources = std::move(cached);
                     fromCache = true;
                     ++d.cacheHits;
@@ -7982,7 +7999,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
         timing.Mark("pipeline_create");
         timer.phase(PhasePipeline);
     }
-    DispatchCompletion completion{context, shaders, pushStages, pushBytes, objects, resources, contentKey, cacheable, fromCache, revalidateMs, overlay, lookupsBefore, timer, timing, groupsText};
+    DispatchCompletion completion{context, shaders, pushStages, pushBytes, objects, resources, contentKey, cacheable, fromCache, revalidateMs, overlay, lookupsBefore, timer, timing, groupsText, movedBuffers};
     return recordCompletedDispatch(shader, x, y, z, arguments, programAddress, recipeOut, threadGroup, htileClear, completion);
 }
 
@@ -8009,6 +8026,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::recordCompletedDispatch(const Shader
     record.resourceKeyMatched = fromCache;
     record.indirect = arguments != 0;
     record.bindings = overlay;
+    record.movedBuffers = completion.movedBuffers;
     record.threadGroup = threadGroup;
     if (arguments != 0) decideIndirect(record, outcome, groupsText);
     const bool indirect = record.arguments != 0 || outcome.cpuReason != 0;
@@ -8123,10 +8141,27 @@ RecipeOutcome VulkanDevice::DispatchRecipe(const ShaderRecompiler::RecompileResu
         }
         counters.verified.fetch_add(1, std::memory_order_relaxed);
     }
+    Graphics::ShaderResources::MoveProof moveProof;
+    std::optional<std::vector<Graphics::ShaderResources::MovedBuffer>> moved = std::vector<Graphics::ShaderResources::MovedBuffer>{};
+    if (recipe.movesBuffers) {
+        if (!DispatchMove() || Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoMovedRecipes)) return RecipeOutcome::Rebuild;
+        FlushBufferDepthPlanes(shader);
+        moved = hit->resources->MovedDispatchBuffers(shaders[0], state->recorder.get(), DispatchMoveBytes(), moveProof);
+        if (moved.has_value() && threadGroup != std::array<std::uint32_t, 3>{}) {
+            const auto data = hit->resources->shaderDataAllocation(shaders[0]);
+            if (data.has_value() && std::ranges::any_of(*moved, [&](const Graphics::ShaderResources::MovedBuffer& entry) { return entry.allocation == *data; })) moved.reset();
+        }
+        auto& moves = DispatchMoves();
+        moves.recipeChecked.fetch_add(1, std::memory_order_relaxed);
+        if (!moved.has_value()) {
+            moves.recipeRefused.fetch_add(1, std::memory_order_relaxed);
+            return RecipeOutcome::Rebuild;
+        }
+    }
     const auto waitedBefore = profile ? Graphics::Recorder::ThreadWaitedMs() : 0.0;
     const auto proofStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     Graphics::ShaderResources::ProofReport report;
-    const bool proved = hit->resources->ProveCurrent(shaders[0], &report);
+    const bool proved = hit->resources->ProveCurrent(shaders[0], &report, *moved);
     if (profile) {
         counters.proofNs.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - proofStart).count()), std::memory_order_relaxed);
         timer.add(PhaseResourcesHookWaits, Graphics::Recorder::ThreadWaitedMs() - waitedBefore);
@@ -8141,32 +8176,17 @@ RecipeOutcome VulkanDevice::DispatchRecipe(const ShaderRecompiler::RecompileResu
         return RecipeOutcome::Rebuild;
     }
     std::shared_ptr<Graphics::ShaderResources::DrawBindings> movedBindings;
-    if (recipe.movesBuffers) {
-        if (!DispatchMove() || Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoMovedRecipes)) return RecipeOutcome::Rebuild;
-        FlushBufferDepthPlanes(shader);
-        Graphics::ShaderResources::MoveProof moveProof;
-        auto moved = hit->resources->MovedDispatchBuffers(shaders[0], state->recorder.get(), DispatchMoveBytes(), moveProof);
-        if (moved.has_value() && threadGroup != std::array<std::uint32_t, 3>{}) {
-            const auto data = hit->resources->shaderDataAllocation(shaders[0]);
-            if (data.has_value() && std::ranges::any_of(*moved, [&](const Graphics::ShaderResources::MovedBuffer& entry) { return entry.allocation == *data; })) moved.reset();
-        }
+    if (!moved->empty()) {
         auto& moves = DispatchMoves();
-        moves.recipeChecked.fetch_add(1, std::memory_order_relaxed);
-        if (!moved.has_value()) {
+        movedBindings = hit->resources->PrepareDrawBindings(*state->recorder, *moved, true);
+        if (movedBindings == nullptr || movedBindings->allocation.set == VK_NULL_HANDLE) {
             moves.recipeRefused.fetch_add(1, std::memory_order_relaxed);
             return RecipeOutcome::Rebuild;
         }
-        if (!moved->empty()) {
-            movedBindings = hit->resources->PrepareDrawBindings(*state->recorder, *moved, true);
-            if (movedBindings == nullptr || movedBindings->allocation.set == VK_NULL_HANDLE) {
-                moves.recipeRefused.fetch_add(1, std::memory_order_relaxed);
-                return RecipeOutcome::Rebuild;
-            }
-            moves.recipeMoved.fetch_add(1, std::memory_order_relaxed);
-            moves.recipeBuffers.fetch_add(moveProof.buffers, std::memory_order_relaxed);
-            moves.recipeInPlace.fetch_add(moveProof.inPlace, std::memory_order_relaxed);
-            moves.recipeBytes.fetch_add(moveProof.bytes, std::memory_order_relaxed);
-        }
+        moves.recipeMoved.fetch_add(1, std::memory_order_relaxed);
+        moves.recipeBuffers.fetch_add(moveProof.buffers, std::memory_order_relaxed);
+        moves.recipeInPlace.fetch_add(moveProof.inPlace, std::memory_order_relaxed);
+        moves.recipeBytes.fetch_add(moveProof.bytes, std::memory_order_relaxed);
     }
     counters.proofPaths[static_cast<std::size_t>(report.path)].fetch_add(1, std::memory_order_relaxed);
     ++d.cacheHits;
@@ -8176,6 +8196,7 @@ RecipeOutcome VulkanDevice::DispatchRecipe(const ShaderRecompiler::RecompileResu
     RecordedDispatch record{&context, &shaders[0], hit->resources, hit->objects, recipe.pushes ? VkShaderStageFlags{VK_SHADER_STAGE_COMPUTE_BIT} : VkShaderStageFlags{0}, &recipe.pushBytes, x, y, z, arguments, nullptr, programAddress, dataRefresh, recipe.dataWordsHash, 0, &timer};
     record.resourceKeyMatched = verify != nullptr || recipe.movesBuffers;
     record.bindings = movedBindings;
+    record.movedBuffers = *moved;
     record.indirect = arguments != 0;
     record.threadGroup = threadGroup;
     if (arguments != 0) decideIndirect(record, outcome, groupsText);
