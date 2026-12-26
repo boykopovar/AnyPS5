@@ -2613,7 +2613,7 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
         if (shared && run.exact) tracker.exactObservations[tracker.nextExactObservation++ % tracker.exactObservations.size()] = {run.first, run.stop, tick, walkStarted};
         ++done;
     }
-    if (shared && status == Status::Refused) tracker.refusedObservations[WriteTracker::refusedSlot(first, stop)] = {first, stop, tick, walkStarted, untrapped};
+    if (shared && status == Status::Refused && !tracker.refusedSince(first, stop, 0)) tracker.refusedObservations[WriteTracker::refusedSlot(first, stop)] = {first, stop, tick, walkStarted, untrapped};
     lock.Stabilize();
     const auto generation = tracker.generation.load(std::memory_order_relaxed);
     observationPoint(2);
