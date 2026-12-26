@@ -10275,9 +10275,13 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
         const auto held = std::span(original).subspan(static_cast<std::size_t>(begin - descriptor.baseAddress), static_cast<std::size_t>(layerBytes(layer)));
         const std::vector<std::byte> before(again ? held.begin() : held.end(), held.end());
         if (again || !layerOriginal[layer]) GuestMemory::ReadCommittedUnsynced(begin, held);
-        if (holdsKeyClear) return;
+        if (holdsKeyClear && !again) return;
         GuestMemory::CollectWrittenBlocks(begin, held.size(), decidedAt, guestWritten);
         for (const auto& [from, to] : guestWritten) {
+            if (holdsKeyClear) {
+                std::memcpy(held.data() + (from - begin), before.data() + (from - begin), static_cast<std::size_t>(to - from));
+                continue;
+            }
             for (auto at = from; at < to;) {
                 const auto next = std::min(to, (at & ~(page - 1)) + page);
                 const auto offset = static_cast<std::size_t>(at - begin);
