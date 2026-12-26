@@ -83,6 +83,8 @@ struct Session {
     bool pendingOutput = false;
     bool closeNotifyQueued = false;
     bool failed = false;
+    bool peerCloseNotify = false;
+    bool eofWithoutCloseNotify = false;
     int hostError = 0;
     std::size_t queuedWrite = 0;
     mbedtls_entropy_context entropy;
@@ -289,6 +291,12 @@ std::int64_t Handshake(TlsContext* context, Session& session) {
     return -1;
 }
 
+int CloseResult(TlsContext* context, const Session& session) {
+    if (!session.eofWithoutCloseNotify) return 0;
+    TlsTransportSetError_nid_no_patch(context, "EOF without close notify");
+    return -1;
+}
+
 int ValidateServer(const TlsTransportConfig& settings, char* error, std::size_t length) {
     const auto fail = [error, length](const char* message) {
         std::snprintf(error, length, "%s", message);
@@ -342,13 +350,13 @@ int TlsTransportClose_nid_no_patch(TlsContext* context) {
     const auto session = Find(context);
     if (!session) return 0;
     std::unique_lock lock(session->mutex);
-    if (session->closed) return 0;
+    if (session->closed) return CloseResult(context, *session);
     if (!session->connected) return 0;
     if (session->failed) {
         session->closed = true;
         session->socketOwner.reset();
         session->socket = static_cast<std::uintptr_t>(-1);
-        return 0;
+        return CloseResult(context, *session);
     }
     session->hostError = 0;
     session->closing = true;
@@ -372,11 +380,11 @@ int TlsTransportClose_nid_no_patch(TlsContext* context) {
     session->closed = true;
     session->socketOwner.reset();
     session->socket = static_cast<std::uintptr_t>(-1);
-    if (result != 0) {
+    if (result != 0 && !session->eofWithoutCloseNotify) {
         SetError(context, *session, result, "shutdown");
         return -1;
     }
-    return 0;
+    return CloseResult(context, *session);
 }
 
 void TlsTransportFree_nid_no_patch(TlsContext* context) {
@@ -520,6 +528,7 @@ std::int64_t TlsTransportRead_nid_no_patch(TlsContext* context, void* buffer, st
         TlsTransportSetError_nid_no_patch(context, "invalid read buffer");
         return -1;
     }
+    if (session->peerCloseNotify) return 0;
     std::vector<unsigned char> output(chunk);
     session->hostError = 0;
     const int result = mbedtls_ssl_read(&session->ssl, output.data(), chunk);
@@ -530,6 +539,8 @@ std::int64_t TlsTransportRead_nid_no_patch(TlsContext* context, void* buffer, st
         }
         return result;
     }
+    if (result == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) session->peerCloseNotify = true;
+    else if (result == 0) session->eofWithoutCloseNotify = true;
     if (result == 0 || result == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
     const auto mapped = session->Map(result);
     if (mapped == WantPollIn || mapped == WantPollOut) return mapped;
