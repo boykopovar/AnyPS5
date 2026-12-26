@@ -89,7 +89,7 @@ VKAPI_ATTR VkResult VKAPI_CALL createImage(VkDevice, const VkImageCreateInfo* in
 VKAPI_ATTR void VKAPI_CALL imageMemoryRequirements(VkDevice, VkImage image, VkMemoryRequirements* requirements) {
     const auto& info = mock.images.at(image);
     const bool extra = info.mipLevels == 1u && info.extent.width == 1u && info.extent.height == 1u && info.extent.depth == 1u;
-    *requirements = {extra && mock.extraImageRequirementBytes != 0 ? mock.extraImageRequirementBytes : mock.imageRequirementBytes, 1024, 0x3};
+    *requirements = {extra && mock.extraImageRequirementBytes != 0 ? mock.extraImageRequirementBytes : mock.imageRequirementBytes, 1024, extra && mock.extraImageRequirementBytes != 0 ? 0x2u : 0x3u};
 }
 
 VKAPI_ATTR void VKAPI_CALL imageMemoryRequirements2(VkDevice device, const VkImageMemoryRequirementsInfo2* info, VkMemoryRequirements2* requirements) {
@@ -698,6 +698,8 @@ void TestExtraMipAllocationAccounting() {
     constexpr VkDeviceSize small = 3000u;
     for (const auto sizes : {std::pair{large, small}, std::pair{small, large}, std::pair{small, small}}) {
         auto context = mockContext();
+        context.memory.memoryTypes[1].propertyFlags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        context.memory.memoryHeaps[1].flags |= VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
         TextureDetiler detiler(context);
         auto descriptor = storageSurface(28u, 1u, 10u);
         GuestSurface memory(static_cast<std::size_t>(DescribeSurface(descriptor).guestBytes));
@@ -706,6 +708,7 @@ void TestExtraMipAllocationAccounting() {
         mock.imageRequirementBytes = sizes.first;
         mock.extraImageRequirementBytes = sizes.second;
         const auto texture = StorageTexture::Create(context, detiler, descriptor, 0u);
+        Require(texture->AllocationBytesOnHeap(0u) == sizes.first && texture->AllocationBytesOnHeap(1u) == 5u * sizes.second, "storage memory was charged to the wrong heap");
         const auto footprint = [&](VkDeviceSize bytes) { return slabs && bytes == small ? VkDeviceSize{3072u} : bytes; };
         const auto standalone = [&](VkDeviceSize bytes) { return !slabs || bytes == large; };
         const auto pages = [&](VkDeviceSize bytes) { return standalone(bytes) ? (bytes + 0xffffu) & ~VkDeviceSize{0xffffu} : VkDeviceSize{0}; };

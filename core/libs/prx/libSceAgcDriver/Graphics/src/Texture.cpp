@@ -8920,9 +8920,11 @@ std::pair<VkDeviceSize, VkDeviceSize> StorageTexture::CachedMemoryOnHeap(VkDevic
     std::lock_guard lock(live.mutex);
     std::pair<VkDeviceSize, VkDeviceSize> total{};
     for (const auto* texture : live.textures) {
-        if (texture->context.device != device || !texture->Cached() || texture->MemoryHeap() != heap) continue;
-        total.first += texture->AllocationBytes();
-        total.second += texture->BudgetBytes();
+        if (texture->context.device != device || !texture->Cached()) continue;
+        const auto bytes = texture->AllocationBytesOnHeap(heap);
+        total.first += bytes;
+        total.second += bytes;
+        if (texture->MemoryHeap() == heap) total.second += texture->BudgetBytes() - texture->AllocationBytes();
     }
     return total;
 }

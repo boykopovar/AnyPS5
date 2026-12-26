@@ -679,6 +679,7 @@ public:
         return bytes;
     }
     VkDeviceSize AllocationBytes() const { return memoryBytes + extraMipMemoryBytes; }
+    VkDeviceSize AllocationBytesOnHeap(std::uint32_t heap) const;
     std::optional<std::uint32_t> MemoryHeap() const;
     VkDeviceSize AllocationFootprint() const;
     bool StandaloneAllocation() const { return imageAllocation && !imageAllocation.Slab(); }

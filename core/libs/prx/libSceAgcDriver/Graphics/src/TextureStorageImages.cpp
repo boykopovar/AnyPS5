@@ -6,6 +6,14 @@
 
 namespace AgcDriver::Graphics {
 
+VkDeviceSize StorageTexture::AllocationBytesOnHeap(std::uint32_t heap) const {
+    VkDeviceSize bytes = MemoryHeap() == heap ? memoryBytes : 0u;
+    for (const auto& extra : extraMipImages) {
+        if (extra->MemoryHeap() == heap) bytes += extra->memoryBytes;
+    }
+    return bytes;
+}
+
 VkDeviceSize StorageTexture::AllocationFootprint() const {
     auto bytes = imageAllocation.Footprint();
     for (const auto& extra : extraMipImages) bytes += extra->allocation.Footprint();
