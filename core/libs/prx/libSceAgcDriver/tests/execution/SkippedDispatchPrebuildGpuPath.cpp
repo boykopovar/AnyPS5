@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/SkippedPrebuildBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include <algorithm>
@@ -145,6 +146,19 @@ void CheckSkip(std::size_t slot, std::uint32_t initiator, const std::string& for
     Require(counted.created == skipped.created + 1u - expected, "the counted dispatch in " + form + " created " + std::to_string(counted.created - skipped.created) + " compute pipelines, expected " + std::to_string(1u - expected));
 }
 
+void CheckFirstUse() {
+    const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    AgcDriver::ProfilePrint_nid_no_patch("[skipped-first-use] skip\n");
+    RunIndirect(0, Empty, "the empty dispatch before the first use");
+    AwaitPrebuilds();
+    const auto skipped = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    Require(skipped.created == before.created + 1u && skipped.ahead == before.ahead + 1u, "the empty dispatch did not build its pipeline ahead");
+    AgcDriver::ProfilePrint_nid_no_patch("[skipped-first-use] counted\n");
+    for (int run = 0; run < 2; ++run) RunIndirect(0, Counted, "a counted dispatch of the prebuilt pipeline");
+    AgcDriver::ProfilePrint_nid_no_patch("[skipped-first-use] end\n");
+    AgcDriver::ProfileOutput_nid_no_patch().Flush();
+}
+
 void CheckBudget() {
     using Budget = AgcDriver::DriverDetail::SkippedPrebuildBudget;
     Budget budget(3, 100);
@@ -277,6 +291,7 @@ int main(int argc, char** argv) {
         Setup();
         if (mode == "--session-limit") CheckSessionLimit();
         else if (mode == "--priority") CheckPriority();
+        else if (mode == "--first-use") CheckFirstUse();
         else {
             CheckSkip(0, GroupCounts, "group counts", mode == "--off");
             CheckSkip(1, ThreadDimensions, "thread dimensions", mode == "--off");
