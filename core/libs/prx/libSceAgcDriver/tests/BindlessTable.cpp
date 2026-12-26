@@ -786,8 +786,10 @@ void discardTests(const Device& device) {
     ++modeOf[updated];
     Require(table.Insert(RecordKey(updated), DeviceImageValue{fixture.slots[updated], modeOf[updated], 0u, 0u}) == DeviceImageKeys::Insertion::Updated,
             "the discard fixture did not update a published key");
+    std::shared_ptr<void> held;
     for (const auto& output : discarded) {
         table.Publish(recorder);
+        if (output == discarded.back()) held = table.HoldRing();
         fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *output, 0x777u), Groups);
         Recorder::FailNextSubmitsForTest(1u);
         bool failed = false;
@@ -800,6 +802,7 @@ void discardTests(const Device& device) {
         Require(failed, "the injected submit failure did not fail the batch");
         Require(table.Totals().pendingRings == 0u, "a discarded batch left its miss ring recorded as pending");
     }
+    const auto beforeRelease = table.Totals();
     table.Publish(recorder);
     fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *result, 0x778u), Groups);
     recorder.OweHostRead();
@@ -808,6 +811,10 @@ void discardTests(const Device& device) {
     const auto failures = Mismatches(result->Bytes(), Threads, [&](std::uint32_t id) { return fixture.Expected(id, Iterations, false, imageOf, modeOf); }, "lookup after a discarded publication");
     Require(failures == 0u, std::to_string(failures) + " invocations read a key table whose publication was discarded with its batch");
     Require(!table.TakeMisses().empty(), "a pending seen-table clear was lost when its batch submission failed");
+    const auto afterHeld = table.Totals();
+    Require(afterHeld.pendingRings == 0u && afterHeld.drained == beforeRelease.drained + 1u, "a discarded batch whose miss ring is held was drained or left pending");
+    held.reset();
+    Require(table.TakeMisses().empty() && table.Totals().drained == afterHeld.drained && table.Totals().pendingRings == 0u, "releasing the held miss ring of a discarded batch drained it");
     std::cout << "discarded publication tests passed\n";
     recorder.Sync();
     recorder.FlushDeferredReleases();

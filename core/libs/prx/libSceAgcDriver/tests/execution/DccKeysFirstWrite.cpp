@@ -1781,6 +1781,10 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--store-after-title-write") {
             untracked.emplace(false);
             RunStoreAfterTitleWrite(*device, untracked->Data(), "plain");
+            if (!AgcDriver::GuestMemory::WriteWatched()) {
+                std::puts("store after a title write: unwatched memory passed; guest memory has no write watch, so a write-watched surface is not tested: skipped");
+                return VulkanTestSkipped;
+            }
             watched.emplace(true);
             RunStoreAfterTitleWrite(*device, watched->Data(), "arena");
             std::puts("store after a title write tests passed");

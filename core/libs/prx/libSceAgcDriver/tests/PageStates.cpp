@@ -520,9 +520,21 @@ void CheckReadOnlyRuns() {
     const bool armed = GuestArena::GuestArenaArmWriteNotices_nid_no_patch(reinterpret_cast<std::uintptr_t>(block), Unit);
     GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
     Require(armed && GuestArena::GuestArenaWriteNoticePages_nid_no_patch() - pagesBefore == Unit / page, "arming one private block did not count its pages");
-    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(block), 4 * Unit);
-    Require(Accessible(block, page, true), "a private block armed for write notices is not writable for the guest");
-    Require(Accessible(readOnly, page) && !Accessible(readOnly, page, true), "a read-only range beside an armed private block took the protection of the block");
+    const auto query = [&](bool blockFirst, const std::string& when) {
+        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(block), 4 * Unit);
+        const auto checkBlock = [&] { Require(Accessible(block, page, true), (when + ": a private block armed for write notices is not writable for the guest").c_str()); };
+        const auto checkReadOnly = [&] { Require(Accessible(readOnly, page) && !Accessible(readOnly, page, true), (when + ": a read-only range beside an armed private block took the protection of the block").c_str()); };
+        if (blockFirst) checkBlock();
+        checkReadOnly();
+        checkBlock();
+        checkReadOnly();
+    };
+    query(true, "armed, the block queried first");
+    query(false, "armed, the read-only range queried first");
+    static_cast<volatile std::uint8_t*>(static_cast<void*>(block))[0] = 1;
+    Require(!GuestArena::GuestArenaWriteNoticesArmed_nid_no_patch(reinterpret_cast<std::uintptr_t>(block), Unit), "a store left its private block armed for write notices");
+    query(true, "after a store, the block queried first");
+    query(false, "after a store, the read-only range queried first");
     std::puts("read-only private ranges are described whole until a private block is armed");
 }
 

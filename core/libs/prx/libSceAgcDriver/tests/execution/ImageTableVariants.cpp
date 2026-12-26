@@ -212,6 +212,7 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const
     };
     auto result = ShaderRecompiler::Recompile(request);
     const auto binding = std::find_if(result.bindings.begin(), result.bindings.end(), [](const ShaderRecompiler::DescriptorBinding& candidate) { return candidate.role == ShaderRecompiler::DescriptorRole::ImageTable; });
+    Require(!HeapMode() || result.bindlessHeap, "image table variants (heap): the shader does not use the bindless heap");
     Require(HeapMode() || (binding != result.bindings.end() && binding->guestDescriptor.size() == static_cast<std::size_t>(Records) * 8u), "image table variants: the shader does not bind the whole table");
     return result;
 }
@@ -559,6 +560,16 @@ int main(int argc, char** argv) {
         GuestBlock block;
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (HeapMode() && !device->BindlessImagesEnabled()) {
+            const auto& reason = device->BindlessUnsupportedReason();
+            Require(!reason.empty(), "image table variants (heap): a supported device failed to initialize the bindless heap");
+            std::printf("image table variants (heap): skipped, the device lacks %s\n", reason.c_str());
+            return VulkanTestSkipped;
+        }
+        if (HeapMode() && device->DriverId() == VK_DRIVER_ID_MESA_LLVMPIPE) {
+            std::puts("image table variants (heap): skipped, unproven on CPU Vulkan (llvmpipe): it faults on a raw-address load that no invocation takes (issue #29543)");
+            return VulkanTestSkipped;
+        }
         if (HeapMode()) {
             RunRawHeap(*device, block);
             return 0;

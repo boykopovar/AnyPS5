@@ -208,6 +208,12 @@ int main(int argc, char** argv) {
         if (!device) return VulkanTestSkipped;
         Require(AgcDriver::Graphics::DepthSliceBytes(PlaneExtent, 4u) == PlaneBytes, "the 384x200 depth plane is not six 64 KiB tiles");
         const bool sharedPlane = argc == 2 && std::string_view(argv[1]) == "--deferred-store-redraw-shared";
+#ifndef _WIN32
+        if (sharedPlane) {
+            std::puts("depth plane deferred store over a shared view: two views of one section need Windows: skipped");
+            return VulkanTestSkipped;
+        }
+#endif
         auto* blocks = static_cast<std::byte*>(AllocateBlocks(Block + PlaneBytes, true, sharedPlane));
         auto* plane = reinterpret_cast<float*>(blocks + Block);
         const auto base = reinterpret_cast<std::uintptr_t>(plane);
