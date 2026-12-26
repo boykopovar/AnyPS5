@@ -512,6 +512,22 @@ class ImportAuditTests(unittest.TestCase):
                     self.assertEqual(data["library_mismatch"], 0)
                     self.assertEqual(data["imports"][0]["providers"], ["libSceSsl.prx"])
 
+    def test_usbd_sdk_dependency_uses_libsceusbd(self):
+        work = self.work
+        registry, result = work.root / "game.registry.json", work.root / "audit.json"
+        for kind, provider in (("pe", build_pe(["AAAAAAAAAAA"])), ("elf", exporting("AAAAAAAAAAA"))):
+            (work.libs / "libSceUsbd.prx").write_bytes(provider)
+            for library in ("libSceUsbd.so", ""):
+                with self.subTest(kind=kind, library=library):
+                    write_registry(registry, [("AAAAAAAAAAA", library)])
+                    registry.with_name("game.needed.json").write_text(json.dumps(["libSceUsbd.so"]))
+                    code, _, err = work.run(registry, "--strict-providers", "--json", str(result))
+                    self.assertEqual((code, err), (0, ""))
+                    data = json.loads(result.read_text())
+                    self.assertEqual(data["missing_libraries"], {})
+                    self.assertEqual(data["library_mismatch"], 0)
+                    self.assertEqual(data["imports"][0]["providers"], ["libSceUsbd.prx"])
+
     def test_elf_suffix_lookup_keeps_the_suffix_case_and_missing_libraries(self):
         work = self.work
         (work.libs / "libSceA.prx").write_bytes(exporting("AAAAAAAAAAA"))
