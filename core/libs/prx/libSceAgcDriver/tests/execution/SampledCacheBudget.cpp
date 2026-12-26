@@ -2522,9 +2522,13 @@ bool TestStorageBudgetSampleCopy(Context context) {
     const auto each = admit(0);
     admit(1);
     const auto beforeCopy = live();
-    StorageTexture::FindLive(block.Surface(1), SurfaceBytes)->SampleZeroAttachment(VK_FORMAT_R32_UINT, 0, 0, *samples);
+    const auto cachedBefore = TextureCacheUsage().storageBytes;
+    auto copied = StorageTexture::FindLive(block.Surface(1), SurfaceBytes);
+    copied->SampleZeroAttachment(VK_FORMAT_R32_UINT, 0, 0, *samples);
     const auto withCopy = live();
     Require(withCopy > beforeCopy, "the multisampled copy of a cached storage image is missing from the live storage bytes of its heap");
+    Require(TextureCacheUsage().storageBytes == cachedBefore + copied->SampleZeroBytes(), "the storage image cache does not count the multisampled copy an image got after it was cached");
+    copied.reset();
     OverrideCacheBudgetForTest(withCopy - 1u);
     Require(recorder.ReapForSubmission() == nullptr, "the submit-time reclaim failed after a cached storage image gained a multisampled copy");
     Require(!storageCached(block.Surface(0)) && storageCached(block.Surface(1)), "a multisampled copy put the heap over its storage budget, and the next submission did not release the least recently used cached image");
@@ -2535,6 +2539,17 @@ bool TestStorageBudgetSampleCopy(Context context) {
     Require(!storageCached(block.Surface(1)), "a heap over its storage budget did not evict its least recently used image, which has a multisampled copy");
     Require(storageCached(block.Surface(2)) && storageCached(block.Surface(3)), "the multisampled copy of an evicted storage image was not counted as released, and one more image was evicted");
     OverrideCacheBudgetForTest(0);
+    Require(TextureCacheUsage().storageBytes == 2u * each, "the storage image cache still counts the multisampled copy of an evicted image");
+    const auto uncached = StorageTexture::FindLive(block.Surface(3), SurfaceBytes);
+    uncached->SampleZeroAttachment(VK_FORMAT_R32_UINT, 0, 0, *samples);
+    ClearCachedTextures(context.device);
+    recorder.Sync();
+    const auto kept = recorder.OpenKeptBytes();
+    const std::array<std::uint32_t, 4> zero{};
+    const char* refusal = "";
+    Require(!uncached->Cached() && uncached->FillClear(zero, StorageTexture::WholeImage, refusal), std::string("an uncached storage image was not cleared in the open batch: ") + refusal);
+    Require(recorder.OpenKeptBytes() == kept + uncached->BudgetBytes() + uncached->SampleZeroBytes(), "an uncached storage image is charged to its batch without its multisampled copy: " + std::to_string(recorder.OpenKeptBytes() - kept) + " bytes");
+    recorder.Sync();
     std::puts("storage budget multisampled copy tests passed");
     return true;
 }

@@ -92,6 +92,7 @@ struct TextureCacheUse {
     std::uint64_t digestBytes = 0;
 };
 TextureCacheUse TextureCacheUsage();
+void RechargeCachedStorageImage(const StorageTexture& image);
 void OverrideCacheBudgetForTest(std::uint64_t bytes);
 void SampledFromStorageForTest(bool enabled);
 std::uint64_t SampledTextureCacheBudget(const Context& context);

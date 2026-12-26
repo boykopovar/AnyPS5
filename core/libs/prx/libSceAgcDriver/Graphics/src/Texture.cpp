@@ -171,7 +171,7 @@ TextureProfile& Profile() {
 
 void keepStorageTexture(Recorder& recorder, std::shared_ptr<StorageTexture> texture) {
     if (texture == nullptr) return;
-    if (!texture->Cached()) recorder.KeepBytes(texture.get(), static_cast<std::size_t>(texture->BudgetBytes()));
+    if (!texture->Cached()) recorder.KeepBytes(texture.get(), static_cast<std::size_t>(texture->HeldBytes()));
     recorder.Keep(std::move(texture));
 }
 
@@ -3014,6 +3014,7 @@ std::shared_ptr<SampleZeroColor> StorageTexture::SampleZeroAttachment(VkFormat f
         live.budgetBytes.fetch_add(copy->Memory().Size(), std::memory_order_relaxed);
         countLiveHeapBytes(live, context.device, allocationHeap(context, copy->Memory()), copy->Memory().Size(), true);
     }
+    RechargeCachedStorageImage(*this);
     if (auto* recorder = Recorder::Active(); recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread()) recorder->RequestStorageReclaim();
     return copy;
 }
@@ -9001,6 +9002,12 @@ std::uint64_t StorageTexture::LiveBudgetBytes(VkDevice device, std::uint32_t hea
 
 std::optional<std::uint32_t> StorageTexture::MemoryHeap() const {
     return allocationHeap(context, imageAllocation);
+}
+
+bool StorageTexture::HoldsMemoryOn(std::uint32_t heap) const {
+    if (MemoryHeap() == heap) return true;
+    std::lock_guard lock(Live().mutex);
+    return std::ranges::any_of(sampleZeroColors, [&](const auto& entry) { return allocationHeap(context, entry.second->Memory()) == heap; });
 }
 
 std::pair<std::size_t, std::uint64_t> StorageTexture::LiveUncached(VkDevice device) {
