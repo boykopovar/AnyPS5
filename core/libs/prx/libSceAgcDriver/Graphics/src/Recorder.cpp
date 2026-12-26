@@ -811,7 +811,7 @@ struct ClearAccessesTag {};
 using ClearAccesses = HostThreadSlot<std::uint64_t, ClearAccessesTag>;
 
 bool ClearAccess(std::uint64_t address, std::size_t bytes) {
-    return StorageTexture::PendingClearOnThread(address, bytes) && LiveUnitsClear(address, bytes) && !ThreadSnapshotOverlaps(address, bytes);
+    return StorageTexture::PendingClearOnThread(address, bytes) && LiveUnitsClear(address, bytes) && !ResidentShadowsOverlap(address, bytes) && !ThreadSnapshotOverlaps(address, bytes);
 }
 
 // Whether one merged range of the snapshot contains [address, end) entirely.
@@ -1250,6 +1250,7 @@ bool flushForAccess(std::uint64_t address, std::size_t bytes, const Recorder* dr
     // rest of this one's, and this queue's queued label follows every batch of its own in flight
     // anyway, so the write-back landing first is the order the hardware gives.
     static_cast<void>(Recorder::RecordQueuedLabelsOver(address, bytes));
+    if (drawRecorder == nullptr) static_cast<void>(LandResidentShadows(address, bytes, ResidentLand::Access, true));
     if (HookClearAccess() && HookSnapshotEnabled() && !HookFlushCpuBlocks() && ClearAccess(address, bytes) && !(GuestMemory::CurrentReadSite() == GuestMemory::ReadSite::HostWrite && AnyPublishInProgress())) {
         ClearAccesses::Set(ClearAccesses::Get() + 1);
         return true;

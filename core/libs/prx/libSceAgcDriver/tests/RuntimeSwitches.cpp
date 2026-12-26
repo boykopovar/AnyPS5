@@ -63,6 +63,9 @@ void parse() {
     Require(Refusal("60:APS5_NO_BARRIER_BATCH+APS5_NO_BARRIER_BATCH").find("listed twice") != std::string::npos, "a duplicate switch was not refused");
     Require(Refusal("60:+APS5_NO_BARRIER_BATCH").find("empty switch name") != std::string::npos && Refusal("60:APS5_NO_BARRIER_BATCH+").find("empty switch name") != std::string::npos, "an empty switch name was not refused");
     Require(Refusal("60:").find("no switch listed") != std::string::npos, "an empty switch list was not refused");
+#ifndef _WIN32
+    Require(Refusal("60:APS5_RESIDENT_STAGING").find("Windows only") != std::string::npos && Refusal("60:A|X=APS5_RESIDENT_STAGING").find("Windows only") != std::string::npos && Refusal("60:APS5_READBACK_RINGS").find("Windows only") != std::string::npos, "a Windows-only switch was not refused outside Windows");
+#endif
     Require(!Refusal("APS5_NO_BARRIER_BATCH").empty(), "a missing phase length was not refused");
     Require(!Refusal("0.5:APS5_NO_BARRIER_BATCH").empty() && !Refusal("x:APS5_NO_BARRIER_BATCH").empty() && !Refusal("-5:APS5_NO_BARRIER_BATCH").empty() && !Refusal("inf:APS5_NO_BARRIER_BATCH").empty(), "a bad phase length was not refused");
     Require(!Refusal("10:APS5_NO_BARRIER_BATCH", "", "10").empty() && !Refusal("10:APS5_NO_BARRIER_BATCH", "", "x").empty(), "a bad settle was not refused");

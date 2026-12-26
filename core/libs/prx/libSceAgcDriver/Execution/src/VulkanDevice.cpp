@@ -1550,6 +1550,11 @@ struct VulkanDevice::State {
             }
             if (recorder) {
                 try {
+                    static_cast<void>(Graphics::LandResidentShadows(0, std::numeric_limits<std::size_t>::max(), Graphics::ResidentLand::Access, true, device));
+                } catch (const std::exception& error) {
+                    std::fprintf(stderr, "[gpu] resident shadow teardown: %s\n", error.what());
+                }
+                try {
                     Graphics::PublishAllShadows(context, Graphics::PublishReason::Teardown);
                     recorder->Sync();
                 } catch (const std::exception& error) {
@@ -3903,6 +3908,7 @@ void VulkanDevice::PrepareForReplacement() {
     DriverDetail::AwaitLibraryPrebuilds();
     Graphics::FlushCachedTextures(state->device);
     Graphics::PublishAllShadows(state->context, Graphics::PublishReason::Teardown);
+    static_cast<void>(Graphics::LandResidentShadows(0, std::numeric_limits<std::size_t>::max(), Graphics::ResidentLand::Access, true, state->device));
     WaitIdle();
     if (state->textureService) state->textureService->StopWorker();
     Graphics::DestroyShadows(state->device);
@@ -4616,6 +4622,8 @@ VulkanDevice::CopyOutcome VulkanDevice::CopyBuffer(std::uint64_t destination, st
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> ranges{{{source, source + bytes}, {destination, destination + bytes}}};
         if (Graphics::StorageTexture::AnyPendingOverlaps(ranges)) return CopyOutcome::Image;
         if (Graphics::AnyShadowedOverlaps(ranges)) return CopyOutcome::Shadow;
+        if (Graphics::ResidentShadowsOverlap(source, bytes)) return CopyOutcome::SourceUnsettled;
+        if (Graphics::ResidentShadowsOverlap(destination, bytes)) return CopyOutcome::DestinationUnsettled;
         if (recorder.PendingWriteOverlaps(source, bytes)) {
             if (!recorder.PendingWriteSettled(source, bytes)) return CopyOutcome::SourcePending;
             if (completionStoreOverlaps(source) || recorder.PendingLabelIn(source, bytes)) return CopyOutcome::SourceUnsettled;

@@ -23,12 +23,14 @@ constexpr std::size_t Block = 65536;
 constexpr std::uint8_t Stored = 0xab;
 
 std::atomic<unsigned> resolved{0};
+std::atomic<bool> resolvedWrite{false};
 
 void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
 void Resolve(std::uintptr_t begin, std::uintptr_t end) {
+    resolvedWrite.store(GuestWriteWatchReadTrapResolvingWrite_nid_postfix(), std::memory_order_release);
     std::memset(reinterpret_cast<void*>(begin), Stored, end - begin);
     resolved.fetch_add(1, std::memory_order_acq_rel);
 }
@@ -77,8 +79,11 @@ void CheckTrap() {
     Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), 2 * Page), "a read-write range was not trapped");
     Require(Protection(region.base) == PAGE_NOACCESS && Protection(region.base + Page) == PAGE_NOACCESS, "a trapped page stayed accessible");
     Require(Protection(region.base + 2 * Page) == PAGE_READWRITE, "a trap took a page outside its range");
+    Require(GuestWriteWatchHoldsReadTrap_nid_postfix(region.Address(), 2 * Page) && !GuestWriteWatchHoldsReadTrap_nid_postfix(region.Address(), Page), "the trap was not reported held for exactly its range");
     Require(region.ReadFromThread(Page + 5) == Stored, "a read of a trapped page did not see the resolver's store");
     Require(resolved.load() == 1, "the resolver did not run exactly once");
+    Require(!resolvedWrite.load(), "a read of a trapped page was resolved as a write");
+    Require(!GuestWriteWatchHoldsReadTrap_nid_postfix(region.Address(), 2 * Page), "a resolved trap was still reported held");
     Require(Protection(region.base) == PAGE_READWRITE && Protection(region.base + Page) == PAGE_READWRITE, "a resolved trap did not give back its pages");
     Require(region.base[0] == Stored, "the resolver did not store the whole range");
     region.base[0] = 0x22;
@@ -89,6 +94,7 @@ void CheckRelease() {
     Region region(Block);
     Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), Page), "a read-write page was not trapped");
     GuestWriteWatchReleaseReads_nid_postfix(region.Address(), Page);
+    Require(!GuestWriteWatchHoldsReadTrap_nid_postfix(region.Address(), Page), "a released trap was still reported held");
     Require(Protection(region.base) == PAGE_READWRITE, "a released trap kept its page");
     Require(region.base[3] == 0x11 && resolved.load() == 0, "releasing a trap ran the resolver");
 }
@@ -98,6 +104,7 @@ void CheckHostWrite() {
     Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), Page), "a read-write page was not trapped");
     GuestWriteWatchBeginHostWrite_nid_postfix(region.base, 16);
     Require(resolved.load() == 1 && Protection(region.base) == PAGE_READWRITE, "a host write over a trapped page did not resolve it first");
+    Require(resolvedWrite.load(), "a host write over a trapped page was resolved as a read");
     region.base[0] = 0x33;
     Require(!GuestWriteWatchTrapReads_nid_postfix(region.Address(), Page), "a page under a host write was trapped");
     GuestWriteWatchEndHostWrite_nid_postfix(region.base, 16);
@@ -153,6 +160,10 @@ void CheckTrapped() {
     Require(count() == 2 * Page, "the trapped range was not reported");
     Require(region.ReadFromThread(Page) == Stored, "a read of a trapped page did not see the resolver's store");
     Require(count() == 0, "a resolved range was still reported as trapped");
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(4), Page) && GuestWriteWatchTrapReads_nid_postfix(region.Address(3), Page) && GuestWriteWatchTrapReads_nid_postfix(region.Address(6), Page), "three pages were not trapped");
+    GuestWriteWatchReadTraps_nid_postfix(region.Address(3), 3 * Page + 1, +[](void* context, std::uintptr_t begin, std::uintptr_t end) { static_cast<std::vector<std::pair<std::uintptr_t, std::uintptr_t>>*>(context)->emplace_back(begin, end); }, &runs);
+    Require(runs.size() == 2 && runs[0] == std::pair{region.Address(3), region.Address(5)} && runs[1] == std::pair{region.Address(6), region.Address(7)}, "adjacent traps were not reported as one run beside a separate one");
 }
 
 void CheckGeneration() {
@@ -164,7 +175,14 @@ void CheckGeneration() {
     GuestWriteWatchReleaseReads_nid_postfix(region.Address(3), Page);
     const auto released = GuestWriteWatchReadTrapGeneration_nid_postfix();
     Require(released != held, "releasing a trap kept the generation");
+    const auto changes = GuestWriteWatchReadTrapChanges_nid_postfix();
+    Require(changes != 0, "the change counter cannot tell that nothing was asked yet");
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(3), Page), "a released page was not trapped again");
+    GuestWriteWatchReleaseReads_nid_postfix(region.Address(3), Page);
+    const auto reopened = GuestWriteWatchReadTrapChanges_nid_postfix();
+    Require(reopened != changes, "releasing a trap kept the change counter");
     Require(region.ReadFromThread(Page) == Stored, "a read of a trapped page did not see the resolver's store");
+    Require(GuestWriteWatchReadTrapChanges_nid_postfix() != reopened, "resolving a trap kept the change counter");
     Require(GuestWriteWatchReadTrapGeneration_nid_postfix() != released, "resolving a trap kept the generation");
 }
 
@@ -212,6 +230,7 @@ void CheckStore() {
     std::thread writer([&] { static_cast<volatile std::uint8_t*>(region.base)[Page + 5] = 0x5c; });
     writer.join();
     Require(resolved.load() == 1, "a store into a trapped page did not resolve the trap exactly once");
+    Require(resolvedWrite.load(), "a store into a trapped page was resolved as a read");
     Require(region.base[Page + 5] == 0x5c, "the resolver ran after the store into a trapped page and overwrote it");
     Require(region.base[0] == Stored && region.base[Page + 6] == Stored, "a store into a trapped page did not see the resolver's bytes around it");
     Require(Protection(region.base) == PAGE_READWRITE && Protection(region.base + Page) == PAGE_READWRITE, "a store into a trapped page did not give back its pages");
@@ -269,6 +288,7 @@ void CheckBypassOnly() {
     Region region(Block);
     Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), 2 * Page), "a read-write range was not trapped");
     std::uint8_t seen = 0;
+    const auto changes = GuestWriteWatchReadTrapChanges_nid_postfix();
     std::thread reader([&] {
         bypassing = true;
         seen = static_cast<volatile std::uint8_t*>(region.base)[3];
@@ -277,6 +297,7 @@ void CheckBypassOnly() {
     Require(seen == 0x11, "a read by a bypassing thread did not see the bytes under the trap");
     Require(resolved.load() == 0, "a read by a bypassing thread ran the resolver");
     Require(Protection(region.base) == PAGE_READWRITE, "a read by a bypassing thread did not open its page");
+    Require(GuestWriteWatchReadTrapChanges_nid_postfix() != changes, "opening a page for a bypassing thread kept the change counter");
     Require(Protection(region.base + Page) == PAGE_NOACCESS, "a read by a bypassing thread opened a trapped page it did not read");
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> trapped;
     GuestWriteWatchReadTraps_nid_postfix(region.Address(), region.bytes, +[](void* context, std::uintptr_t begin, std::uintptr_t end) { static_cast<std::vector<std::pair<std::uintptr_t, std::uintptr_t>>*>(context)->emplace_back(begin, end); }, &trapped);
