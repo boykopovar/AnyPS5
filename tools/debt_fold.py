@@ -347,27 +347,40 @@ def _blobs(root, revision):
     texts, offset = {}, 0
     for path in objects:
         end = data.index(b"\n", offset)
-        size = int(data[offset:end].split()[2])
+        name, *header = data[offset:end].decode("ascii", errors="replace").split()
+        if len(header) != 2:
+            raise HistoryError(f"git cat-file: no object {name}")
+        size = int(header[1])
         texts[path] = data[end + 1:end + 1 + size].decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
         offset = end + 2 + size
     return texts
 
 
-def _last_commits(root, revision, paths):
-    commits, commit = {}, None
+def _histories(root, revision, paths):
+    histories, commit = {}, None
     wanted = [DEBT_CHANGES] if len(paths) > 100 else sorted(paths)
-    for line in _git(root, "log", "--format=@%H", "--name-only", revision, "--", *wanted).decode("utf-8", errors="replace").split("\n"):
-        if line.startswith("@"):
-            commit = line[1:]
-        elif line:
-            commits.setdefault(line, commit)
-    return commits
+    for item in _git(root, "log", "-z", "--format=@%H", "--name-only", revision, "--", *wanted).decode("utf-8", errors="replace").split("\0"):
+        item = item.lstrip("\n")
+        if item.startswith("@"):
+            commit = item[1:]
+        elif item:
+            histories.setdefault(item, []).append(commit)
+    return histories
 
 
 def _line_commits(root, revision, path, ranges):
     limits = [f"-L{begin + 1},{end}" for begin, end in sorted(ranges)]
     text = _git(root, "blame", "--porcelain", *limits, revision, "--", path).decode("utf-8", errors="replace")
-    return {int(number): commit for commit, number in re.findall(r"^([0-9a-f]{40}) \d+ (\d+)", text, re.M)}
+    return {int(number): commit for commit, number in re.findall(r"^([0-9a-f]{40,}) \d+ (\d+)", text, re.M)}
+
+
+def _operation_lines(text, operation):
+    lines, end = text.split("\n"), operation.line
+    if operation.body:
+        while not lines[end].strip():
+            end += 1
+        end += operation.body.count("\n") + 1
+    return operation.line - 1, end
 
 
 def _ancestry(root, revision, commits):
@@ -424,25 +437,35 @@ def stale(root, base=None, head="HEAD"):
             targets.append((operation, file, span))
     if not targets:
         return []
-    fragments = _last_commits(root, revision, {operation.fragment for operation, _, _ in targets})
+    histories = _histories(root, revision, {operation.fragment for operation, _, _ in targets})
+    targets = [target for target in targets if target[0].fragment in histories]
 
-    with ThreadPoolExecutor(8) as executor:
-        lines = dict(zip(ranges, executor.map(lambda file: _line_commits(root, revision, file, ranges[file]), ranges)))
-    candidates = []
-    for operation, file, (begin, end) in targets:
-        fragment = fragments.get(operation.fragment)
-        if fragment is None:
-            continue
-        commits = {lines[file][number] for number in range(begin + 1, end + 1)}
-        if fragment in own:
-            commits -= own
+    def blame(ranges):
+        with ThreadPoolExecutor(8) as executor:
+            return dict(zip(ranges, executor.map(lambda path: _line_commits(root, revision, path, ranges[path]), ranges)))
+
+    def commits_of(lines, path, span):
+        return {lines[path][number] for number in range(span[0] + 1, span[1] + 1)}
+
+    lines = blame(ranges)
+    changes = [(operation, file, commits_of(lines, file, span)) for operation, file, span in targets]
+    before = _ancestry(root, revision, set().union(*(commits for _, _, commits in changes)))
+    if touched is None:
+        changes = [change for change in changes if not all(before(commit, histories[change[0].fragment][-1]) for commit in change[2])]
+    ranges = {}
+    for operation, _, _ in changes:
+        ranges.setdefault(operation.fragment, set()).add(_operation_lines(texts[operation.fragment], operation))
+    lines = blame(ranges)
+    findings = []
+    for operation, file, commits in changes:
+        written = commits_of(lines, operation.fragment, _operation_lines(texts[operation.fragment], operation))
+        if written & own:
+            commits = commits - own
         elif touched is not None:
-            commits &= own
-        candidates += [(operation, file, fragment, commit) for commit in sorted(commits - {fragment})]
-    if not candidates:
-        return []
-    before = _ancestry(root, revision, {candidate[3] for candidate in candidates})
-    return [candidate for candidate in candidates if not before(candidate[3], candidate[2])]
+            commits = commits & own
+        newest = next((commit for commit in histories[operation.fragment] if commit in written), min(written))
+        findings += [(operation, file, newest, commit) for commit in sorted(commits) if not any(before(commit, line) for line in written)]
+    return findings
 
 
 def main(argv=None):
@@ -496,7 +519,7 @@ def main(argv=None):
     elif args.check or args.stale:
         try:
             findings = stale(args.root, None if args.stale else base_ref.resolve(args.root, args.base))
-        except (HistoryError, ValueError) as error:
+        except (HistoryError, OSError, ValueError) as error:
             print(f"did not check for stale fragments: {error}", file=sys.stderr)
             return 0
         for operation, file, fragment, commit in findings:

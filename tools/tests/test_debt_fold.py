@@ -715,6 +715,59 @@ class StaleTests(unittest.TestCase):
         self.assertEqual(self.run_fold("--check", "--base", "main"), "")
         self.assertIn("warning", self.run_fold("--stale"))
 
+    def test_changing_another_operation_of_the_fragment_keeps_the_warning(self):
+        self.commit(self.FRAGMENT, (self.root / self.FRAGMENT).read_text(encoding="utf-8") + "\n## remove [sceExampleB]\n")
+        self.git("checkout", "-qb", "branch")
+        self.change_entry()
+        self.commit(self.FRAGMENT, (self.root / self.FRAGMENT).read_text(encoding="utf-8").replace("## remove [sceExampleB]", "## remove [sceExampleB]("))
+        for args in (("--check", "--base", "main"), ("--stale",)):
+            with self.subTest(args=args):
+                error = self.run_fold(*args)
+                self.assertIn(f"{self.FRAGMENT}:3: warning", error)
+                self.assertEqual(error.count("warning"), 1)
+
+    def test_a_correction_in_a_merge_commit_clears_the_warning(self):
+        self.git("checkout", "-qb", "branch", "HEAD")
+        self.commit("other.md", "other\n")
+        self.git("checkout", "-q", "main")
+        self.change_entry()
+        self.git("merge", "-q", "--no-commit", "branch")
+        self.change_fragment()
+        self.assertEqual(self.git("rev-list", "--count", "--merges", "HEAD"), "1")
+        self.assertEqual(self.run_fold("--stale"), "")
+
+    def test_finds_a_fragment_whose_name_git_quotes(self):
+        name = 'docs/dev/debt/changes/a"b.md'
+        self.git("-c", "core.protectNTFS=false", "update-index", "--add", "--cacheinfo", f"100644,{self.git('rev-parse', f'HEAD:{self.FRAGMENT}')},{name}")
+        self.git("commit", "-qm", "docs: add a fragment")
+        (self.root / DEBT).write_bytes((self.root / DEBT).read_bytes().replace(b"(libSceExample) - ", b"(libSceExample) - now "))
+        self.git("add", DEBT)
+        self.git("commit", "-qm", "docs: change the entry")
+        self.assertIn(name, [finding[0].fragment for finding in debt_fold.stale(self.root)])
+
+    def test_reads_sha256_commit_names(self):
+        repository = self.root.parent / "sha256"
+        repository.mkdir()
+        self.git("init", "-q", "-b", "main", "--object-format=sha256", cwd=repository)
+        self.git("config", "core.autocrlf", "false", cwd=repository)
+        fragment = (self.root / self.FRAGMENT).read_text(encoding="utf-8")
+        self.root = repository
+        self.commit(DEBT, BASE)
+        self.commit(self.FRAGMENT, fragment)
+        self.change_entry()
+        self.assertIn(f"{self.FRAGMENT}:3: warning", self.run_fold("--stale"))
+
+    def test_says_so_and_passes_when_an_object_is_missing(self):
+        name = self.git("rev-parse", f"HEAD:{DEBT}")
+        run = debt_fold._git
+        with patch.object(debt_fold, "_git", lambda root, *args, data=None: run(root, *args, data=data and data.replace(name.encode(), b"0" * 40))):
+            self.assertIn("did not check for stale fragments: git cat-file: no object", self.run_fold("--stale"))
+
+    def test_says_so_and_passes_without_git(self):
+        with patch("subprocess.run", side_effect=FileNotFoundError(2, "No such file or directory")):
+            self.assertIn("did not check for stale fragments", self.run_fold("--check"))
+            self.assertIn("did not check for stale fragments", self.run_fold("--stale"))
+
     def test_says_so_and_passes_without_enough_history(self):
         self.change_entry()
         shallow = self.root.parent / "shallow"
