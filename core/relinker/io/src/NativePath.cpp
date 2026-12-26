@@ -4,6 +4,10 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <winioctl.h>
+#include <array>
+#include <cstddef>
+#include <cstring>
 #include <memory>
 #endif
 
@@ -120,6 +124,84 @@ std::filesystem::path WeaklyCanonicalPath(const std::filesystem::path& path) {
     }
 #endif
     return std::filesystem::weakly_canonical(path);
+}
+
+bool OutputPathExists(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const auto attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const auto error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return false;
+        return std::filesystem::exists(path);
+    }
+    if (!(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return true;
+    const auto handle = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        const auto error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return false;
+        throw std::filesystem::filesystem_error("Cannot follow output link", path, {static_cast<int>(error), std::system_category()});
+    }
+    CloseHandle(handle);
+    return true;
+#else
+    return std::filesystem::exists(path);
+#endif
+}
+
+std::optional<std::filesystem::path> ReadSymlinkTarget(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const auto attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const auto error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return std::nullopt;
+        throw std::filesystem::filesystem_error("Cannot inspect output link", path, {static_cast<int>(error), std::system_category()});
+    }
+    if (!(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return std::nullopt;
+    const auto handle = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+        throw std::filesystem::filesystem_error("Cannot open output link", path, {static_cast<int>(GetLastError()), std::system_category()});
+    const std::unique_ptr<void, decltype(&CloseHandle)> held(handle, CloseHandle);
+    std::array<std::byte, MAXIMUM_REPARSE_DATA_BUFFER_SIZE> data{};
+    DWORD size = 0;
+    if (!DeviceIoControl(handle, FSCTL_GET_REPARSE_POINT, nullptr, 0, data.data(), static_cast<DWORD>(data.size()), &size, nullptr))
+        throw std::filesystem::filesystem_error("Cannot read output link", path, {static_cast<int>(GetLastError()), std::system_category()});
+
+    struct SymlinkHeader {
+        ULONG tag;
+        USHORT dataLength;
+        USHORT reserved;
+        USHORT substituteOffset;
+        USHORT substituteLength;
+        USHORT printOffset;
+        USHORT printLength;
+        ULONG flags;
+    } header{};
+    const auto malformed = [&] {
+        throw std::filesystem::filesystem_error("Invalid output link", path, std::make_error_code(std::errc::invalid_argument));
+    };
+    if (size < sizeof(header.tag)) malformed();
+    std::memcpy(&header, data.data(), sizeof(header));
+    if (header.tag != IO_REPARSE_TAG_SYMLINK) return std::nullopt;
+    const auto end = offsetof(SymlinkHeader, substituteOffset) + header.dataLength;
+    const auto begin = sizeof(header) + header.substituteOffset;
+    if (end > size || begin + header.substituteLength > end || !header.substituteLength ||
+        header.substituteLength % sizeof(wchar_t) || header.substituteOffset % sizeof(wchar_t)) malformed();
+    std::wstring name(header.substituteLength / sizeof(wchar_t), L'\0');
+    std::memcpy(name.data(), data.data() + begin, header.substituteLength);
+    if (name.find(L'\0') != std::wstring::npos) malformed();
+    if (header.flags & SYMLINK_FLAG_RELATIVE) return name;
+    if (name.starts_with(L"\\??\\UNC\\")) return L"\\\\" + name.substr(8);
+    if (name.starts_with(L"\\??\\")) {
+        if (name.size() >= 7 && name[5] == L':' && name[6] == L'\\') return name.substr(4);
+        return L"\\\\?\\" + name.substr(4);
+    }
+    return name;
+#else
+    if (!std::filesystem::is_symlink(path)) return std::nullopt;
+    return std::filesystem::read_symlink(path);
+#endif
 }
 
 }

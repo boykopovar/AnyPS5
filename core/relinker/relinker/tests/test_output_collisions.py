@@ -189,26 +189,40 @@ def filesystem_aliases(relinker, work):
 
 
 def check_dangling_output_links(relinker, work):
-    for layout in ("direct", "chain", "directory", "distinct"):
+    layouts = ["direct", "absolute", "chain", "directory", "distinct"]
+    if os.name != "nt":
+        layouts.extend(["parent-alias", "parent-input", "parent-distinct"])
+    for layout in layouts:
         case = work / f"dangling-{layout}"
         command, paths, _ = prepare(case, True)
         output = paths["executable"]
         registry = paths["registry"]
         paths["diagnostics"].write_bytes(b"previous diagnostics")
+        distinct = layout in ("distinct", "parent-distinct")
+        if layout == "directory" or layout.startswith("parent-"):
+            module = paths["module"]
+            module.parent.rmdir()
+            module.parent.parent.rmdir()
         try:
             if layout == "direct":
                 output.symlink_to(registry.name)
+            elif layout == "absolute":
+                output.symlink_to(registry)
             elif layout == "directory":
-                module = paths["module"]
-                module.parent.rmdir()
-                module.parent.parent.rmdir()
                 (case / "modules").symlink_to(module.parent.relative_to(case), target_is_directory=True)
                 output.symlink_to(Path("modules") / module.name)
+            elif layout in ("parent-alias", "parent-input"):
+                (case / "alias").symlink_to(registry.name if layout == "parent-alias" else "input.elf")
+                output.symlink_to("app0/../alias")
+            elif layout == "parent-distinct":
+                (case / "deep/child").mkdir(parents=True)
+                (case / "redirect").symlink_to("deep/child", target_is_directory=True)
+                output.symlink_to("app0/../redirect/../" + registry.name)
             else:
                 links = case / "links"
                 links.mkdir()
-                output.symlink_to("links/next")
-                (links / "next").symlink_to("../shared" if layout == "chain" else "shared")
+                output.symlink_to(Path("links") / "next")
+                (links / "next").symlink_to(Path("..") / "shared" if layout == "chain" else "shared")
                 registry.symlink_to(case / "shared")
         except OSError as error:
             if os.name != "nt" or error.winerror != 1314:
@@ -219,17 +233,21 @@ def check_dangling_output_links(relinker, work):
         for options in (["--dry-run"], ["--dry-run-json"], []):
             result = subprocess.run([str(relinker), *options, *command], cwd=case,
                                     capture_output=True, text=True, encoding="utf-8", timeout=20)
-            if layout != "distinct":
-                assert result.returncode == 2 and "Output paths collide" in result.stderr, (layout, options, result)
+            if not distinct:
+                expected = "output would overwrite the input executable" if layout == "parent-input" else "Output paths collide"
+                assert result.returncode == 2 and expected in result.stderr, (layout, options, result)
                 if options == ["--dry-run-json"]:
                     assert not result.stdout, result.stdout
             else:
                 assert result.returncode == 0, (result.stdout, result.stderr)
-            if options or layout != "distinct":
+            if options or not distinct:
                 assert tree_snapshot(case) == before, (layout, options)
-        if layout == "distinct":
+        if distinct:
             assert output.is_symlink() and output.read_bytes().startswith(b"MZ")
-            assert registry.is_symlink()
+            if layout == "distinct":
+                assert registry.is_symlink()
+            else:
+                assert output.samefile(case / "deep" / registry.name)
             json.loads(registry.read_text())
 
 
