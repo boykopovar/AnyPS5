@@ -252,9 +252,6 @@ APS5_EXPORT("HH8uEbhmUbg", SSL_use_PrivateKey_ASN1_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("d2i_OCSP_RESPONSE_nid_no_patch") "jmp *__imp_d2i_OCSP_RESPONSE_nid_postfix(%rip)\n");
 APS5_EXPORT("HQyBEpH4h+E", d2i_OCSP_RESPONSE_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("HMAC_nid_no_patch") "jmp *__imp_HMAC_nid_postfix(%rip)\n");
-APS5_EXPORT("HYgtW9iS5Fk", HMAC_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("ENGINE_cleanup_nid_no_patch") "jmp *__imp_ENGINE_cleanup_nid_postfix(%rip)\n");
 APS5_EXPORT("Htr6CcbIOGQ", ENGINE_cleanup_nid_no_patch);
 

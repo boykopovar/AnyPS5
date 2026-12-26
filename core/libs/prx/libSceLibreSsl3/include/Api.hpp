@@ -415,6 +415,8 @@ const EvpMd* APS5_VABI EVP_ecdsa_nid_postfix();
 int APS5_VABI HKDF_nid_postfix(std::uint8_t* outKey, std::size_t outLength, const EvpMd* digest, const std::uint8_t* secret, std::size_t secretLength, const std::uint8_t* salt, std::size_t saltLength, const std::uint8_t* info, std::size_t infoLength);
 void APS5_VABI HMAC_CTX_free_nid_postfix(void* context);
 void* APS5_VABI HMAC_CTX_new_nid_postfix();
+unsigned char* APS5_VABI HMAC_nid_disambig1_nid_postfix(const EvpMd* digest, const void* key, int keyLength, const unsigned char* data, std::size_t length,
+    unsigned char* output, std::uint32_t* outputLength);
 int APS5_VABI OPENSSL_init_ssl_nid_postfix(std::uint64_t options, const void* settings);
 LibreSsl3EvpPkey* APS5_VABI PEM_read_bio_PrivateKey_nid_disambig1_nid_postfix(LibreSsl::Bio* bio,
     LibreSsl3EvpPkey** key, LibreSslPemPasswordCallback passwordCallback, void* userData);
