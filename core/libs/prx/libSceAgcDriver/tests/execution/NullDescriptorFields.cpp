@@ -254,7 +254,7 @@ void SampleImages(AgcDriver::VulkanDevice& device, const Setting& setting, std::
         return words;
     };
     const auto formatlessOnes = RunImage(device, code, target, ones(Image(0u, Type2D, 0u)), minimum, prefix + "min-reduction sample of a T# with address 0, no format and DST_SEL 1 for every component");
-    RequireNullReads(formatlessOnes, zero, prefix + "min-reduction sample of a T# with address 0, no format and DST_SEL 1 for every component");
+    for (std::uint32_t component = 0; component < Lanes * 4u; ++component) Require(formatlessOnes.output[component] == 1u, prefix + "min-reduction sample of a T# with address 0, no format and DST_SEL 1 for every component: lane " + std::to_string(component / 4u) + " component " + std::to_string(component % 4u) + " is " + Hex(formatlessOnes.output[component]) + ", expected the integer 1");
     const auto constantNull = RunImage(device, code, target, ones(Image(0u, Type2D, ImageFormat32Float)), minimum, prefix + "min-reduction sample of a 32_FLOAT T# with address 0 and DST_SEL 1 for every component");
     RequireNullReads(constantNull, zero, prefix + "min-reduction sample of a 32_FLOAT T# with address 0 and DST_SEL 1 for every component");
     Require(constantNull.SameModule(formatlessOnes), prefix + "a 32_FLOAT T# with address 0 and DST_SEL 1 for every component, whose bound mode returns the constants, did not keep mode 0");
