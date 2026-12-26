@@ -1,10 +1,13 @@
 import json
 import os
 from pathlib import Path
+import contextlib
+import io
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -44,6 +47,60 @@ class FeatureTests(unittest.TestCase):
         captured = self.root / "captured"
         captured.write_text(result.stdout)
         self.assertEqual(previous_sequence(captured), 18446744073709550001)
+
+    def test_explicit_sequence_preview_skips_all_destination_filesystem_checks(self):
+        import preview_pad_input
+        output = io.StringIO()
+        arguments = ["--sequence", "17", "cross", "--left-stick", "0", "255",
+                     "--touch", "10", "20", "3", "0"]
+        with mock.patch.object(Path, "is_symlink", side_effect=AssertionError("destination inspected")), \
+                mock.patch.object(Path, "stat", side_effect=AssertionError("destination inspected")), \
+                mock.patch.object(preview_pad_input, "next_sequence", side_effect=AssertionError("sequence read")), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(preview_pad_input.main(arguments), 0)
+        self.assertEqual(output.getvalue(), "17 16384 300 0 255 128 128 touch(10,20,3,0)\n")
+        structured = self.cli("preview_pad_input.py", "--sequence", "17", "release", "--json")
+        self.assertEqual(structured.returncode, 0, structured.stderr)
+        self.assertEqual(json.loads(structured.stdout), {"sequence": "17", "button_mask": 0, "hold_ms": 300})
+
+    def test_explicit_sequence_rejects_a_destination_and_invalid_sequences(self):
+        destination = self.root / "command"
+        for arguments in ((destination, "cross", "--sequence", "17"),
+                          ("--sequence", "0", "cross"), ("--sequence", "18446744073709551616", "cross")):
+            with self.subTest(arguments=arguments):
+                result = self.cli("preview_pad_input.py", *arguments)
+                self.assertEqual((result.returncode, result.stdout), (2, ""))
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertFalse(destination.exists())
+
+    def test_json_preview_preserves_large_sequence_and_optional_inputs_without_writes(self):
+        path = self.root / "command"
+        original = b"18446744073709550000 16384 300\n"
+        path.write_bytes(original)
+        result = self.cli("preview_pad_input.py", path, "cross", "--hold-ms", 5000,
+                          "--left-stick", 0, 255, "--touch", 1919, 942, 127, 1, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "sequence": "18446744073709550001",
+            "button_mask": 16384,
+            "hold_ms": 5000,
+            "left_stick": [0, 255],
+            "right_stick": [128, 128],
+            "touch": {"x": 1919, "y": 942, "id": 127, "active": True},
+        })
+        self.assertEqual(path.read_bytes(), original)
+
+        inactive = self.cli("preview_pad_input.py", path, "release", "--touch", 0, 0, 0, 0, "--json")
+        self.assertEqual(inactive.returncode, 0, inactive.stderr)
+        value = json.loads(inactive.stdout)
+        self.assertEqual(value["touch"], {"x": 0, "y": 0, "id": 0, "active": False})
+        self.assertNotIn("left_stick", value)
+
+        omitted = self.cli("preview_pad_input.py", path, "release", "--json")
+        self.assertEqual(omitted.returncode, 0, omitted.stderr)
+        self.assertNotIn("touch", json.loads(omitted.stdout))
+        self.assertNotIn("left_stick", json.loads(omitted.stdout))
+        self.assertEqual(path.read_bytes(), original)
 
     def test_invalid_and_exhausted_inputs_leave_the_destination_unchanged(self):
         path = self.root / "command"
