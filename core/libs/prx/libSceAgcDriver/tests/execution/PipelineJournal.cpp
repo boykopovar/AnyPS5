@@ -1376,6 +1376,43 @@ void UndecodableModuleIsNotExpanded() {
     Require(grown < ClaimedBytes / 2u, "loading a module record whose 64-byte frame claims a 1 GiB module raised the peak resident memory by " + std::to_string(grown >> 20u) + " MiB");
 }
 
+void RecordComputeProgram(AgcDriver::VulkanDevice& device, std::uint32_t salt) {
+    using namespace NarrowConstantStoreFixture;
+    Block compute(BlockBytes);
+    const auto code = ComputeCode(salt);
+    device.Dispatch(CompileCompute(device, code, AddressWords(compute), 32), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    device.WaitIdle();
+    AgcDriver::Graphics::FlushPipelineJournal();
+}
+
+void SharedStartTests(const std::string& program, bool foreign) {
+    const auto path = AgcDriver::Graphics::PipelineJournalPath();
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the device sharing the journal could not be opened");
+    device->WaitForPipelineJournalReplay();
+    Require(!std::filesystem::exists(path), "the journal exists before the other process starts it");
+    Require(std::system(("\"" + program + "\" --shared-start-peer").c_str()) == 0, "the other process did not record its pipeline");
+    const auto shared = ReadJournalComputeIdentities(path);
+    Require(shared.size() == 1, "the other process did not write one compute pipeline");
+    if (foreign) {
+        std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+        file.seekg(JournalHeaderBytes - 1u);
+        const auto last = file.get();
+        file.seekp(JournalHeaderBytes - 1u);
+        file.put(static_cast<char>(last ^ 0xff));
+        file.close();
+        Require(!file.fail(), "the journal header could not be changed to another device");
+    }
+    const auto before = Snapshot();
+    RecordComputeProgram(*device, 1);
+    const auto after = Snapshot();
+    Require(after.journal.recordedCompute == before.journal.recordedCompute + 1 && after.journal.writeFailures == before.journal.writeFailures, "the pipeline was not recorded into the journal the other process started");
+    const auto identities = ReadJournalComputeIdentities(path);
+    const bool kept = std::ranges::find(identities, shared.front()) != identities.end();
+    Require(kept == !foreign, foreign ? "the journal of another device was not replaced" : "the pipeline the other process recorded was deleted");
+    Require(identities.size() == (foreign ? 1u : 2u), "the journal holds " + std::to_string(identities.size()) + " compute pipelines after the shared start");
+}
+
 }
 
 std::filesystem::path PipelineCacheFile() {
@@ -1576,6 +1613,13 @@ int main(int argc, char** argv) {
             BackgroundCreateFallback(*device);
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--shared-start-peer") {
+            const auto device = OpenVulkanTestDevice();
+            if (!device) return VulkanTestSkipped;
+            device->WaitForPipelineJournalReplay();
+            RecordComputeProgram(*device, 0);
+            return 0;
+        }
         const auto directory = std::filesystem::temp_directory_path() / ("aps5-pipeline-journal-test-" + std::to_string(std::random_device{}()));
         std::filesystem::create_directories(directory);
         SetEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
@@ -1766,6 +1810,11 @@ int main(int argc, char** argv) {
         if (argc >= 2 && std::string(argv[1]) == "--undecodable-module") {
             UndecodableModuleIsNotExpanded();
             std::puts("pipeline journal undecodable module passed");
+            return 0;
+        }
+        if (argc == 2 && (std::string_view(argv[1]) == "--shared-start" || std::string_view(argv[1]) == "--foreign-start")) {
+            SharedStartTests(argv[0], std::string_view(argv[1]) == "--foreign-start");
+            std::puts("pipeline journal shared start passed");
             return 0;
         }
         JournalTests();

@@ -293,7 +293,7 @@ bool DriverBindlessResolver::Current(const BindlessResolution& resolution) {
     AppendNativeDepthReadState(resolution.address, static_cast<std::size_t>(resolution.bytes), blockers);
     AppendMultisampleColorReadState(resolution.address, static_cast<std::size_t>(resolution.bytes), blockers);
     if (!blockers.empty()) return false;
-    if (resolution.depthServed ? DepthSurfaceClearPendingAt(resolution.address) : !resolution.perUse && DepthPlanesStaleOver(resolution.address, static_cast<std::size_t>(resolution.bytes))) return false;
+    if (resolution.depthServed ? DepthSurfaceClearPendingAt(resolution.address) : !resolution.perUse && DepthUnitsStaleOver(resolution.address, static_cast<std::size_t>(resolution.bytes))) return false;
     if (const auto serial = DepthSurfacesSerial(); resolution.depthSurfaces != serial) {
         if (DepthSurfaceIncarnationAt(resolution.address) != resolution.depthSurface) return false;
         resolution.depthSurfaces = serial;

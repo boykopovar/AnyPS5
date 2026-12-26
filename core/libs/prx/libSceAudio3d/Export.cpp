@@ -65,12 +65,16 @@ constexpr std::uint32_t AUDIO3D_OBJECT_ATTRIBUTE_PRIORITY = 2;
 constexpr std::uint32_t AUDIO3D_OBJECT_ATTRIBUTE_POSITION = 3;
 constexpr std::uint32_t AUDIO3D_OBJECT_ATTRIBUTE_SPREAD = 4;
 constexpr std::uint32_t AUDIO3D_OBJECT_ATTRIBUTE_GAIN = 5;
-constexpr std::uint32_t AUDIO3D_OBJECT_ATTRIBUTE_RESTRICTED = 6;
+constexpr std::uint32_t AUDIO3D_OBJECT_ATTRIBUTE_PASSTHROUGH = 6;
 constexpr std::uint32_t AUDIO3D_OBJECT_ATTRIBUTE_RESET_STATE = 7;
 constexpr std::uint32_t AUDIO3D_OBJECT_ATTRIBUTE_APPLICATION_SPECIFIC = 8;
-constexpr std::uint32_t AUDIO3D_OBJECT_ATTRIBUTE_PASSTHROUGH = 9;
-constexpr std::uint32_t AUDIO3D_OBJECT_ATTRIBUTE_HEAD_TRACKED = 10;
+constexpr std::uint32_t AUDIO3D_OBJECT_ATTRIBUTE_AMBISONICS = 9;
+constexpr std::uint32_t AUDIO3D_OBJECT_ATTRIBUTE_RESTRICTED = 10;
 constexpr std::uint32_t AUDIO3D_OBJECT_ATTRIBUTE_OUTPUT_ROUTE = 11;
+constexpr std::uint32_t AUDIO3D_PASSTHROUGH_NONE = 0;
+constexpr std::uint32_t AUDIO3D_PASSTHROUGH_LEFT = 1;
+constexpr std::uint32_t AUDIO3D_PASSTHROUGH_RIGHT = 2;
+constexpr std::uint32_t AUDIO3D_AMBISONICS_NONE = 0xFFFFFFFF;
 constexpr std::uint32_t AUDIO3D_OBJECT_ID_MASK = 0x7FFFFFFF;
 constexpr std::uint64_t AUDIO3D_MAX_OBJECT_ATTRIBUTES = 1024;
 constexpr std::uint32_t AUDIO3D_ATTRIBUTE_LATE_REVERB_LEVEL = 0x10001;
@@ -129,8 +133,8 @@ struct Audio3dObjectAttributes {
     float spread = 0.0f;
     std::uint32_t priority = 0;
     bool restricted = false;
-    bool passthrough = false;
-    bool head_tracked = false;
+    std::uint32_t passthrough = AUDIO3D_PASSTHROUGH_NONE;
+    std::uint32_t ambisonics = AUDIO3D_AMBISONICS_NONE;
     std::uint32_t output_route = AUDIO3D_OUTPUT_ROUTE_BOTH;
 };
 
@@ -466,7 +470,10 @@ int APS5_VABI sceAudio3dPortAdvance(uint32_t port_id) {
             const auto& attributes = obj.attributes;
             float objGain = 1.0f;
             float objPan = 0.0f;
-            Audio3dInternal::SpatializeObject(attributes.x, attributes.y, attributes.z, attributes.gain, attributes.spread, g_port.downmix_spread_radius, false, attributes.passthrough, objGain, objPan);
+            const bool unplaced = attributes.passthrough != AUDIO3D_PASSTHROUGH_NONE || attributes.ambisonics != AUDIO3D_AMBISONICS_NONE;
+            Audio3dInternal::SpatializeObject(attributes.x, attributes.y, attributes.z, attributes.gain, attributes.spread, g_port.downmix_spread_radius, false, unplaced, objGain, objPan);
+            if (attributes.passthrough == AUDIO3D_PASSTHROUGH_LEFT) objPan = -1.0f;
+            else if (attributes.passthrough == AUDIO3D_PASSTHROUGH_RIGHT) objPan = 1.0f;
             sources.push_back(Audio3dInternal::Source{
                 block.pcm.data(),
                 block.samples,
@@ -778,18 +785,18 @@ int APS5_VABI sceAudio3dObjectSetAttributes(uint32_t port_id, uint32_t object_id
                     resetPcm = true;
                     break;
                 case AUDIO3D_OBJECT_ATTRIBUTE_PASSTHROUGH: {
-                    if (attribute.value_size >= sizeof(std::uint8_t)) {
-                        std::uint8_t value = 0;
+                    if (attribute.value_size >= sizeof(std::uint32_t)) {
+                        std::uint32_t value = 0;
                         if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
-                        updated.passthrough = value != 0;
+                        updated.passthrough = value;
                     }
                     break;
                 }
-                case AUDIO3D_OBJECT_ATTRIBUTE_HEAD_TRACKED: {
-                    if (attribute.value_size >= sizeof(std::uint8_t)) {
-                        std::uint8_t value = 0;
+                case AUDIO3D_OBJECT_ATTRIBUTE_AMBISONICS: {
+                    if (attribute.value_size >= sizeof(std::uint32_t)) {
+                        std::uint32_t value = 0;
                         if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
-                        updated.head_tracked = value != 0;
+                        updated.ambisonics = value;
                     }
                     break;
                 }
