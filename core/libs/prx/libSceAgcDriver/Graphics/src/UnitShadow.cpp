@@ -86,6 +86,7 @@ struct UnitShadow {
     std::uint64_t importBase = 0;
     std::uint64_t importBytes = 0;
     VkBuffer importBuffer = VK_NULL_HANDLE;
+    VkDeviceMemory importMemory = VK_NULL_HANDLE;
     VkDeviceAddress importAddress = 0;
     std::uint64_t importLead = 0;
     std::uint64_t base = 0;
@@ -276,6 +277,7 @@ std::shared_ptr<UnitShadow> findOrCreate(Shadows& registry, const Context& conte
     shadow->importBase = import.base;
     shadow->importBytes = import.bytes;
     shadow->importBuffer = import.buffer;
+    shadow->importMemory = import.memory;
     shadow->importAddress = import.address;
     shadow->importLead = import.lead;
     shadow->base = import.base & ~(UnitBytes - 1);
@@ -446,8 +448,40 @@ bool recordCopiesOnCpu(const UnitShadow& shadow, const std::vector<SlabCopies>& 
 
 // Records the copies as one command group into the active recorder's open batch (a waited batch
 // without one). `ranges` are the guest ranges copied, for the note and the hazard tracker.
-void recordCopies(const UnitShadow& shadow, const std::vector<SlabCopies>& copies, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::uint64_t bytes) {
+std::vector<SlabCopies> copyBackAfterBatch(Recorder& recorder, const UnitShadow& shadow, const std::vector<SlabCopies>& copies) {
+    std::vector<std::uint8_t> accepted(copies.size(), 0);
+    const Recorder::LaneBuffer destination{shadow.importBuffer, shadow.importMemory, shadow.importBytes, true};
+    try {
+        for (std::size_t i = 0; i < copies.size(); ++i) {
+            const auto& entry = copies[i];
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> guest;
+            for (const auto& region : entry.regions) {
+                const auto address = shadow.importBase + region.dstOffset - shadow.importLead;
+                guest.emplace_back(address, address + region.size);
+            }
+            const Recorder::LaneBuffer source{entry.slab->buffer, entry.slab->memory, SlabBytes(*entry.slab), false};
+            accepted[i] = recorder.CopyBackAfterBatch(source, destination, entry.regions, guest, entry.slab) ? 1 : 0;
+        }
+    } catch (...) {
+    }
+    std::vector<SlabCopies> left;
+    for (std::size_t i = 0; i < copies.size(); ++i) {
+        if (accepted[i] == 0) left.push_back(copies[i]);
+    }
+    return left;
+}
+
+void recordCopies(const UnitShadow& shadow, const std::vector<SlabCopies>& copies, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::uint64_t bytes, PublishReason reason) {
     const auto& context = shadow.context;
+    if (auto* lane = Recorder::Active(); lane != nullptr && reason == PublishReason::Hook && shadow.importMemory != VK_NULL_HANDLE && lane->CopyBackLane()) {
+        const auto left = copyBackAfterBatch(*lane, shadow, copies);
+        if (left.size() != copies.size()) {
+            if (!left.empty()) recordCopies(shadow, left, ranges, bytes, PublishReason::Count);
+            else lane->NoteStampedWrites(ranges);
+            lane->Submit();
+            return;
+        }
+    }
     using CommandClass = Recorder::CommandClass;
     auto* recorder = Recorder::Active();
     std::unique_ptr<CommandBatch> batch;
@@ -613,7 +647,7 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
         std::fprintf(stderr, "[shadow] publish %s: 0x%llx+0x%llx, %zu units, %.2f MiB, %zu slabs (packet 0x%x queue 0x%x)\n", ReasonNames[static_cast<std::size_t>(reason)], static_cast<unsigned long long>(ranges.front().first), static_cast<unsigned long long>(ranges.back().second - ranges.front().first), units, bytes / 1048576.0, copies.size(), packet.opcode, packet.queue);
     }
     if (const auto hook = publishSelectedHook.load(std::memory_order_acquire)) hook(ranges.front().first, ranges.front().second);
-    if (!publishOnCpu() || !recordCopiesOnCpu(*shadow, copies, ranges, bytes, checked)) recordCopies(*shadow, copies, ranges, bytes);
+    if (!publishOnCpu() || !recordCopiesOnCpu(*shadow, copies, ranges, bytes, checked)) recordCopies(*shadow, copies, ranges, bytes, reason);
     if (ShadowVerify()) verifyPublished(*shadow, copies);
     return units;
 }

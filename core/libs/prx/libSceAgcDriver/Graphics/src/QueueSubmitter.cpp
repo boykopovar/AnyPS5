@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ThreadPriority.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/HostThread.hpp"
+#include <array>
 #include <cstdio>
 #include <exception>
 #include <map>
@@ -188,13 +189,26 @@ void QueueSubmitter::run() {
         submission.commandBufferCount = 1;
         submission.pCommandBuffers = &job.commands;
         VkTimelineSemaphoreSubmitInfoKHR timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO_KHR};
-        VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        std::array<VkSemaphore, 2> waits{};
+        std::array<std::uint64_t, 2> waitValues{};
+        std::array<VkPipelineStageFlags, 2> waitStages{};
+        std::uint32_t waitCount = 0;
         if (job.wait != VK_NULL_HANDLE) {
-            submission.waitSemaphoreCount = 1;
-            submission.pWaitSemaphores = &job.wait;
-            submission.pWaitDstStageMask = &waitStage;
-            timeline.waitSemaphoreValueCount = 1;
-            timeline.pWaitSemaphoreValues = &job.waitValue;
+            waits[waitCount] = job.wait;
+            waitValues[waitCount] = job.waitValue;
+            waitStages[waitCount++] = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        }
+        if (job.transfer != VK_NULL_HANDLE) {
+            waits[waitCount] = job.transfer;
+            waitValues[waitCount] = job.transferValue;
+            waitStages[waitCount++] = job.transferStages;
+        }
+        if (waitCount != 0) {
+            submission.waitSemaphoreCount = waitCount;
+            submission.pWaitSemaphores = waits.data();
+            submission.pWaitDstStageMask = waitStages.data();
+            timeline.waitSemaphoreValueCount = waitCount;
+            timeline.pWaitSemaphoreValues = waitValues.data();
         }
         if (job.signal != VK_NULL_HANDLE) {
             submission.signalSemaphoreCount = 1;
@@ -202,7 +216,7 @@ void QueueSubmitter::run() {
             timeline.signalSemaphoreValueCount = 1;
             timeline.pSignalSemaphoreValues = &job.signalValue;
         }
-        if (job.wait != VK_NULL_HANDLE || job.signal != VK_NULL_HANDLE) submission.pNext = &timeline;
+        if (waitCount != 0 || job.signal != VK_NULL_HANDLE) submission.pNext = &timeline;
         VkResult result;
         {
             std::lock_guard queueLock(queueMutex);

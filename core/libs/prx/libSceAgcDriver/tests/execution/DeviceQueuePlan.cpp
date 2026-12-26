@@ -70,6 +70,28 @@ void check(const WindowCase& test) {
     Require(expected, std::string("device queue plan with a window, ") + test.name + ": got " + describe(plan));
 }
 
+struct TransferCase {
+    const char* name;
+    std::vector<VkQueueFamilyProperties> families;
+    bool settles;
+    bool transfer;
+    std::uint32_t transferFamily;
+    std::uint32_t transferIndex;
+};
+
+void check(const TransferCase& test) {
+    for (const bool presents : {false, true}) {
+        const auto shared = AgcDriver::PlanDeviceQueues(test.families, 0, test.settles, true, presents);
+        const auto plan = AgcDriver::PlanDeviceQueues(test.families, 0, test.settles, true, presents, true);
+        const std::string got = describe(plan) + ", transfer " + (plan.transfer ? std::to_string(plan.transferFamily) + ":" + std::to_string(plan.transferIndex) : std::string("none"));
+        Require(!shared.transfer, std::string("device queue plan, ") + test.name + ": a transfer queue was planned without being asked for");
+        const bool kept = plan.mainCount == shared.mainCount && plan.present == shared.present && plan.presentIndex == shared.presentIndex && plan.settle == shared.settle && plan.settleFamily == shared.settleFamily && plan.settleIndex == shared.settleIndex && plan.sparseBinding == shared.sparseBinding && plan.sparseFamily == shared.sparseFamily && plan.sparseIndex == shared.sparseIndex;
+        Require(kept, std::string("device queue plan, ") + test.name + ": the transfer queue changed the other queues: " + got);
+        const bool expected = plan.transfer == test.transfer && (!test.transfer || (plan.transferFamily == test.transferFamily && plan.transferIndex == test.transferIndex));
+        Require(expected, std::string("device queue plan with a transfer queue, ") + test.name + ": got " + got);
+    }
+}
+
 }
 
 int main() {
@@ -95,6 +117,20 @@ int main() {
             {"sparse-only family preferred, with a window", {family(Graphics | Sparse, 16), family(VK_QUEUE_TRANSFER_BIT | Sparse, 2), family(Sparse, 1)}, true, 3, true, 2, true, 0, 1, 2, 0},
         };
         for (const auto& test : windowCases) check(test);
+        constexpr VkQueueFlags Transfer = VK_QUEUE_TRANSFER_BIT;
+        const std::vector<TransferCase> transferCases{
+            {"a transfer-only family", {family(Graphics | Sparse, 16), family(Transfer, 2), family(VK_QUEUE_COMPUTE_BIT | Transfer, 8)}, true, true, 1, 0},
+            {"a transfer-only family that also binds", {family(Graphics, 16), family(Transfer | Sparse, 2)}, true, true, 1, 1},
+            {"a transfer-only family listed after a compute family", {family(Graphics, 16), family(VK_QUEUE_COMPUTE_BIT | Transfer, 8), family(Transfer, 1)}, true, true, 2, 0},
+            {"only graphics and compute families", {family(Graphics, 16), family(VK_QUEUE_COMPUTE_BIT | Transfer, 8)}, true, false, 0, 0},
+            {"one family", {family(Graphics, 1)}, true, false, 0, 0},
+            {"settle took the one queue of the transfer family", {family(Graphics, 1), family(Transfer, 1)}, true, false, 0, 0},
+            {"settle took the first queue of the transfer family", {family(Graphics, 1), family(Transfer, 2)}, true, true, 1, 1},
+            {"settle and sparse took two queues of the transfer family", {family(Graphics, 1), family(Transfer | Sparse, 2)}, true, false, 0, 0},
+            {"settle and sparse took two of three queues", {family(Graphics, 1), family(Transfer | Sparse, 3)}, true, true, 1, 2},
+            {"no settles, a one-queue transfer family", {family(Graphics, 1), family(Transfer, 1)}, false, true, 1, 0},
+        };
+        for (const auto& test : transferCases) check(test);
         std::puts("device queue plan tests passed");
         return 0;
     } catch (const std::exception& error) {
