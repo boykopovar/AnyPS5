@@ -78,6 +78,23 @@ static void TestTypeIDs() {
     Require(WKContextGetTypeID() == 85);
 }
 
+struct RetainedWhileDeleted final : NKWebKit::ObjectOf<NKWebKit::ObjectType::Data> {
+    explicit RetainedWhileDeleted(int& deletions) : deletions(deletions) {}
+
+    ~RetainedWhileDeleted() override {
+        Require(++deletions == 1);
+        WKRelease(WKRetain(this));
+    }
+
+    int& deletions;
+};
+
+static void TestRetainWhileDeleted() {
+    int deletions = 0;
+    WKRelease(new RetainedWhileDeleted(deletions));
+    Require(deletions == 1);
+}
+
 static void TestRetainRelease() {
     auto* s = WKStringCreateWithUTF8CString("hello");
     Require(WKGetTypeID(s) == WKStringGetTypeID());
@@ -4577,6 +4594,7 @@ static void TestView() {
 int main() {
     TestTypeIDs();
     TestRetainRelease();
+    TestRetainWhileDeleted();
     TestStrings();
     TestURL();
     TestArray();

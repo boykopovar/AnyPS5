@@ -156,7 +156,9 @@ public:
     virtual ObjectType Type() const = 0;
     void Ref() const { references.fetch_add(1, std::memory_order_relaxed); }
     void Deref() const {
-        if (references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
+        if (references.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+        references.store(1, std::memory_order_relaxed);
+        delete this;
     }
 
 private:
