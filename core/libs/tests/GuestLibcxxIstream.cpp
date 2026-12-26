@@ -91,6 +91,7 @@ std::int64_t APS5_VABI Xsgetn(Buffer* buffer, char* destination, std::int64_t co
 
 int APS5_VABI Underflow(Buffer* buffer) {
     Note(buffer, "u");
+    if (buffer->installed != nullptr) *buffer->installed = buffer->successor;
     return Refill(buffer) ? static_cast<unsigned char>(*buffer->getCurrent) : -1;
 }
 
@@ -377,6 +378,17 @@ void TestGetLine() {
     run(small, std::numeric_limits<std::int64_t>::min(), 'q', "");
     small.Expect(FailBit, 0);
     Require(small.Position() == 0);
+
+    Fixture replaced;
+    Buffer second{.vtable = BufferMethods.data()};
+    second.getStart = second.getCurrent = replaced.bytes.data();
+    second.getEnd = replaced.bytes.data() + replaced.bytes.size();
+    replaced.buffer.getCurrent = replaced.buffer.getEnd;
+    replaced.buffer.installed = &replaced.stream.ios.buffer;
+    replaced.buffer.successor = &second;
+    run(replaced, 10, 'b', "x");
+    replaced.Expect(0, 2);
+    Require(replaced.buffer.getCurrent == replaced.buffer.getStart && second.getCurrent == second.getStart + 2);
 
     Fixture last;
     last.buffer.refills = 0;

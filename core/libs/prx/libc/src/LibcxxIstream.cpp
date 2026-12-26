@@ -355,24 +355,25 @@ void* Seek(void* self, TMove&& move) {
 void* ReadLine(void* self, char* destination, std::int64_t count, char delimiter) {
     auto* const ios = IosOf(self);
     std::int64_t extracted = 0;
-    const auto advance = [&](Streambuf* buffer) {
-        Bump(buffer);
+    const auto currentBuffer = [ios] { return ReadField<Streambuf*>(ios, offsetof(Ios, buffer)); };
+    const auto advance = [&] {
+        Bump(currentBuffer());
         WriteField<std::int64_t>(self, offsetof(Istream, lastCount), ++extracted);
     };
     WriteField<std::int64_t>(self, offsetof(Istream, lastCount), extracted);
     std::uint32_t state = 0;
     if (Enter(self, ios)) {
         try {
-            Transfer(ios, state, [&](Streambuf* buffer) {
+            Transfer(ios, state, [&](Streambuf*) {
                 while (true) {
-                    const int value = Peek(buffer);
+                    const int value = Peek(currentBuffer());
                     if (value == EndOfFile) {
                         state |= EofBit;
                         break;
                     }
                     const char character = static_cast<char>(value);
                     if (character == delimiter) {
-                        advance(buffer);
+                        advance();
                         break;
                     }
                     if (extracted + 1 >= count) {
@@ -380,7 +381,7 @@ void* ReadLine(void* self, char* destination, std::int64_t count, char delimiter
                         break;
                     }
                     Write(destination++, character);
-                    advance(buffer);
+                    advance();
                 }
             });
         } catch (const InaccessibleStream&) {
