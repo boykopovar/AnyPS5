@@ -439,6 +439,16 @@ def collect_docs(source, output, revision=None):
             members.add(member.casefold())
             guide = "USAGE" if document.name == "run-report.md" else document.stem
             archives.setdefault(f"{guide}.translations.zip", []).append((member, document))
+    if revision is not None:
+        release_documents = set(documents)
+        release_documents.update(document for entries in archives.values() for _, document in entries)
+        for document in sorted(release_documents):
+            relative = document.relative_to(ROOT).as_posix()
+            try:
+                subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{revision}:{relative}"],
+                               check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except subprocess.CalledProcessError as error:
+                raise ValueError(f"Documentation input is not present at requested revision: {relative}") from error
     assets = [document.name for document in documents] + list(archives)
     names = {file.name.casefold() for file in output.iterdir()} if output.exists() else set()
     for name in assets:
