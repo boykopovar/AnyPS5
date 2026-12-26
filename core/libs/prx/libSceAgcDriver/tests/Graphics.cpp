@@ -14764,6 +14764,17 @@ void unorm10_11_11TargetTests() {
     changed.context[0x31c] |= 7u << 8u;
     const auto floating = AgcDriver::Graphics::DecodeState(changed);
     Require(floating.color.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && floating.color.packing == ColorExportPacking::None, "a 10_11_11 float target changed");
+    changed.context[0x31c] = (changed.context[0x31c] & ~0x1800u) | (2u << 11u);
+    const auto swapped = AgcDriver::Graphics::DecodeState(changed);
+    Require(swapped.color.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && swapped.color.componentMapping == 0xc6u && swapped.color.packing == ColorExportPacking::None, "a reversed 10_11_11 float target did not decode with swapped components");
+    Require(AgcDriver::Graphics::ExportMappings(swapped)[0] == 0xc6u, "a reversed 10_11_11 float target did not reverse its exports");
+    changed = queue;
+    changed.context[0x31c] = (changed.context[0x31c] & ~0x1800u) | (2u << 11u);
+    const auto swappedUnorm = AgcDriver::Graphics::DecodeState(changed);
+    Require(swappedUnorm.color.format == VK_FORMAT_R32_UINT && swappedUnorm.color.componentMapping == 0xc6u && swappedUnorm.color.packing == ColorExportPacking::Unorm10_11_11, "a reversed 10_11_11 unorm target did not decode with swapped components");
+    changed = queue;
+    changed.context[0x31c] = (changed.context[0x31c] & ~0x1f7cu) | (6u << 2u) | (7u << 8u) | (1u << 11u);
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "unsupported color format 6 number type 7 component swap 1");
     changed = queue;
     changed.context[0x31c] |= 1u << 8u;
     expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "unsupported color format 6 number type 1");
