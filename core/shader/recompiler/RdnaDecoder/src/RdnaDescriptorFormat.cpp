@@ -14,7 +14,7 @@ struct FormatInfo {
     bool sint32;
 };
 
-constexpr std::array<FormatInfo, 110> kFormatInfoTable {{
+constexpr std::array<FormatInfo, 114> kFormatInfoTable {{
     {IrBufferFormat::Format8UNorm, true, false, false},
     {IrBufferFormat::Format8SNorm, true, false, false},
     {IrBufferFormat::Format8UScaled, true, false, false},
@@ -96,6 +96,10 @@ constexpr std::array<FormatInfo, 110> kFormatInfoTable {{
     {IrBufferFormat::Format1_5_5_5UNorm, true, false, false},
     {IrBufferFormat::Format4_4_4_4UNorm, true, false, false},
     {IrBufferFormat::Format8_24UNorm, true, false, false},
+    {IrBufferFormat::Format8_24UInt, true, true, false},
+    {IrBufferFormat::Format24_8UNorm, true, false, false},
+    {IrBufferFormat::Format24_8UInt, true, true, false},
+    {IrBufferFormat::FormatX24_8_32UInt, true, true, false},
     {IrBufferFormat::Format4_4UNorm, true, false, false},
     {IrBufferFormat::FormatX24_8_32Float, true, false, false},
     {IrBufferFormat::Fmask8_S2_F1, true, false, false},
@@ -280,6 +284,7 @@ std::array<std::uint32_t, 8> GcnImageWords(std::span<const std::uint32_t, 8> gcn
     words[3] = (gcn[3] & 0x000fffffu) | (type << 28u);
     words[4] = (layered ? (gcn[5] >> 13u) & 0x1fffu : gcn[4] & 0x1fffu) | ((gcn[5] & 0x1fffu) << 16u);
     words[5] = lastLevel << 4u;
+    words[6] = layered ? (gcn[4] & 0x1fffu) << 8u : 0u;
     words[7] = ((gcn[3] >> 20u) & 0x1fu) | (((gcn[3] >> 25u) & 1u) << 5u) | (((gcn[4] >> 13u) & 0x3fffu) << 6u);
     return words;
 }
@@ -287,7 +292,7 @@ std::array<std::uint32_t, 8> GcnImageWords(std::span<const std::uint32_t, 8> gcn
 std::uint32_t GcnBufferWord3(std::uint32_t word1, std::uint32_t word3) {
     const std::uint32_t format = GcnBufferFormats()[(word3 >> 12u) & 0x7fu];
     const std::uint32_t outOfBounds = ((word1 >> 16u) & 0x3fffu) != 0u ? 1u : 3u;
-    return (word3 & 0xc0e00fffu) | (format << 12u) | (outOfBounds << 28u);
+    return (word3 & 0xc0f80fffu) | (format << 12u) | (outOfBounds << 28u);
 }
 
 IrTextureNumericClass VertexInputNumericClass(IrBufferFormat format) {
