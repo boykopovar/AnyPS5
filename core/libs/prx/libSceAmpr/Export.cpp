@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceAmpr/include/Api.hpp"
+#include "prx/libkernel/include/Api.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <cstddef>
@@ -1127,8 +1128,7 @@ int APS5_VABI sceAmprAmmGetVirtualAddressRanges(std::uint64_t* start, std::uint6
 }
 
 int APS5_VABI sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(int threshold) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold(threshold);
 }
 
 int APS5_VABI sceAmprAmmSubmitCommandBuffer(void* base, std::uint32_t offset, std::uint32_t priority) {
