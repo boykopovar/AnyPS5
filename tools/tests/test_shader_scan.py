@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -384,6 +385,28 @@ class ReportTests(unittest.TestCase):
         invalid = {**before, "shader_source": {"profiles": {"gfx1013": {**profile, "dpp": {"total": 1, "decoded": 2}}}}}
         with self.assertRaisesRegex(ValueError, "count exceeds"):
             progress.validate_snapshot(invalid)
+        invalid = {**before, "shader_source": {"profiles": {"gfx1013": {
+            "instructions": {"total": 10, "decoded": 2, "translated": 9},
+            "dpp": {"total": 0, "decoded": 0}}}}}
+        with self.assertRaisesRegex(ValueError, "gfx1013.instructions.translated must not exceed decoded"):
+            progress.validate_snapshot(invalid)
+        for instructions in ({"total": 10, "decoded": 2, "translated": 2},
+                             {"total": 0, "decoded": 0, "translated": 0}):
+            valid = {**before, "shader_source": {"profiles": {"gfx1013": {
+                "instructions": instructions, "dpp": {"total": 0, "decoded": 0}}}}}
+            progress.validate_snapshot(valid)
+        progress.validate_snapshot(before)
+
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = Path(directory) / "baseline.json"
+            candidate = Path(directory) / "candidate.json"
+            baseline.write_text(json.dumps(before), encoding="utf-8")
+            candidate.write_text(json.dumps(invalid), encoding="utf-8")
+            result = subprocess.run([sys.executable, str(TOOLS / "progress.py"), "--compare", str(baseline), str(candidate)],
+                                    capture_output=True, encoding="utf-8", timeout=15)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("translated must not exceed decoded", result.stderr)
 
     def test_badge_shows_decoded_over_total_and_says_what_it_measures(self):
         svg = progress.shader_source_badge(self.SOURCE)
