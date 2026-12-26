@@ -2031,6 +2031,11 @@ std::uint32_t EmitMinMaxF32Value(SpirvEmitterState& state, std::uint32_t lhs, st
         const auto positive = Binary(state, spv::OpFOrdGreaterThan, TypeBool(state), rhs, lhs);
         return Select(state, TypeF32(state), positive, rhs, lhs);
     }
+    if (state.nativeMinMaxF32) {
+        const auto native = state.module.AllocateId();
+        state.module.AddFunction(spv::OpExtInst, TypeF32(state), native, GlslStd450(state), maxValue ? GLSLstd450NMax : GLSLstd450NMin, lhs, rhs);
+        return Select(state, TypeF32(state), Binary(state, spv::OpFUnordNotEqual, TypeBool(state), native, native), lhs, native);
+    }
     const auto u32 = TypeU32(state);
     const auto boolean = TypeBool(state);
     const auto lhsBits = Unary(state, spv::OpBitcast, u32, lhs);
