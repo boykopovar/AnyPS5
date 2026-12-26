@@ -430,6 +430,29 @@ class CheckCompileRecordedCommandTests(CheckCompileFixture):
 
 
 class CheckCompilePathSelectionTests(CheckCompileFixture):
+    def test_explicit_alias_paths_schedule_one_task_with_all_configurations(self):
+        first = self.source("a.cpp")
+        second = self.source("b.cpp")
+        log = self.root / "invocations.log"
+        script = self.compiler(
+            "import sys\nfrom pathlib import Path\n"
+            "with Path(sys.argv[1]).open('a', encoding='utf-8') as output:\n"
+            "    output.write('run\\n')\n")
+        def configuration(source, output):
+            return {"directory": str(self.build), "file": str(source),
+                    "arguments": [sys.executable, str(script), str(log), "-c", "-o", output, str(source)]}
+        self.manifest([configuration(first, "a-debug.o"), configuration(first, "a-release.o"),
+                       configuration(second, "b.o")])
+        planned = self.tool("--dry-run", "a.cpp", "./a.cpp", "b.cpp")
+        self.assertEqual(planned.returncode, 0, planned.stdout + planned.stderr)
+        units = json.loads(planned.stdout)["translation_units"]
+        self.assertEqual([unit["source"] for unit in units], [str(first), str(second)])
+        self.assertEqual([len(unit["commands"]) for unit in units], [2, 1])
+        result = self.tool("a.cpp", "./a.cpp", "b.cpp")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "2 translation units compile\n")
+        self.assertEqual(log.read_text(encoding="utf-8").splitlines(), ["run", "run", "run"])
+
     def test_a_changed_file_with_a_non_ascii_name_is_checked(self):
         self.failing("caf\u00e9.cpp")
         subprocess.run(["git", "-C", str(self.root), "add", "caf\u00e9.cpp"], check=True)
