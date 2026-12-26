@@ -816,6 +816,32 @@ void LineMetrics() {
     Require(forwarded.finish(library) == 0, "release line metrics library");
 }
 
+void VerticalAdvances(decltype(&FT_Get_Advance_nid_postfix) getAdvance, decltype(&FT_Get_Advances_nid_postfix) getAdvances) {
+    const auto bytes = TypographicMetricsFont();
+    FreeType::GuestLibrary* library = nullptr;
+    FreeType::GuestFaceRec* face = nullptr;
+    Require(forwarded.init(&library) == 0 &&
+                forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0 &&
+                forwarded.pixelSizes(face, 0, 18) == 0,
+            "open vertical advance face");
+    const std::pair<std::int32_t, std::int64_t> cases[]{{FT_LOAD_NO_SCALE | FT_LOAD_VERTICAL_LAYOUT, 1000},
+                                                        {FT_LOAD_NO_HINTING | FT_LOAD_VERTICAL_LAYOUT, 1179641},
+                                                        {FT_LOAD_TARGET_LIGHT | FT_LOAD_VERTICAL_LAYOUT, 1179641},
+                                                        {FT_LOAD_VERTICAL_LAYOUT, 1441792},
+                                                        {FT_LOAD_NO_SCALE, 500}};
+    for (const auto& [flags, expected] : cases) {
+        std::int64_t one = -1;
+        std::int64_t many = -1;
+        Require(getAdvance(face, 0, flags, &one) == 0 && one == expected && getAdvances(face, 0, 1, flags, &many) == 0 && many == expected,
+                "a font without vertical metrics advances by its em height as in FreeType 2.4.11");
+    }
+    std::int64_t untouched = 77;
+    Require(getAdvance(face, 0xffff, FT_LOAD_NO_SCALE | FT_LOAD_VERTICAL_LAYOUT, &untouched) == FT_Err_Invalid_Glyph_Index && untouched == 77 &&
+                getAdvance(nullptr, 0, FT_LOAD_NO_SCALE | FT_LOAD_VERTICAL_LAYOUT, &untouched) == FT_Err_Invalid_Face_Handle && untouched == 77,
+            "a rejected vertical advance query writes nothing");
+    Require(forwarded.doneFace(face) == 0 && forwarded.finish(library) == 0, "release vertical advance face");
+}
+
 void Synthesis() {
     const std::vector<unsigned char> bytes = SquareGlyphFont('A', 700);
     FreeType::GuestLibrary* library = nullptr;
@@ -1924,6 +1950,11 @@ int main(int argc, char** argv) {
         Resolve(sizeExports.requestSize, library, patched, "PaDk9bdmdhU", "sceFreeTypeOtRequestSize_nid_no_patch");
         Resolve(sizeExports.activateSize, library, patched, "EBvr2CZnjVo", "FT_Activate_Size_nid_postfix");
         TrueTypeSizes();
+        decltype(&FT_Get_Advance_nid_postfix) getAdvance = nullptr;
+        decltype(&FT_Get_Advances_nid_postfix) getAdvances = nullptr;
+        Resolve(getAdvance, library, patched, "dMSDtQsYuJM", "sceFreeTypeOtGetAdvance_nid_no_patch");
+        Resolve(getAdvances, library, patched, "l55oKq6zmrA", "sceFreeTypeOtGetAdvances_nid_no_patch");
+        VerticalAdvances(getAdvance, getAdvances);
     }
     TrackKerningExports track{};
 #ifdef _WIN32
