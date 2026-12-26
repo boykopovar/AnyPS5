@@ -433,6 +433,7 @@ int APS5_VABI sceAudioOut2ContextCreate(const AudioOut2ContextParam* params, voi
         CloseDevice(unused->device);
         delete unused;
     });
+    context->hostGain = HostGainRamp(AUDIO_OUT2_SAMPLE_RATE / 100, HostVolumeGain_nid_no_patch());
     context->padSpeakerFallbackGain = padSpeakerFallbackGain;
     context->grain = guestParams.num_grains ? guestParams.num_grains : AUDIO_OUT2_DEFAULT_GRAIN;
     context->queueDepth = guestParams.queue_depth ? guestParams.queue_depth : 1;
