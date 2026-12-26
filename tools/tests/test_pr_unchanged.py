@@ -37,7 +37,7 @@ class Api:
         self.comments = comments
         self.calls = []
 
-    def __call__(self, *args):
+    def __call__(self, *args, **kwargs):
         if args[:2] == ("api", "graphql"):
             query = args[3]
             if "pullRequests" in query:
@@ -102,7 +102,7 @@ class ConfirmTests(unittest.TestCase):
         api = Api([], ["gone/a.cpp"])
         real = api.__call__
 
-        def fake(*args):
+        def fake(*args, **kwargs):
             if args[:2] == ("api", "graphql") and "pullRequests" not in args[3]:
                 data = json.loads(real(*args))
                 data["data"]["repository"]["m0"] = None
@@ -183,11 +183,57 @@ class MainTests(unittest.TestCase):
         self.assertEqual(api.calls, [])
         self.assertIn("would comment on #7", out)
 
+    def test_a_comment_stored_before_a_lost_response_is_not_posted_twice(self):
+        api = Api([node()])
+        posts = []
+        stored = False
+
+        def flaky(*args, **kwargs):
+            nonlocal stored
+            if args[:3] == ("api", "-X", "POST"):
+                posts.append(kwargs.get("attempts"))
+                stored = True
+                raise pr_unchanged.subprocess.CalledProcessError(1, "gh", stderr="connection reset")
+            if args[:2] == ("api", "--paginate") and "/comments" in args[2]:
+                return "1" if stored else "0"
+            return api(*args)
+
+        code, out, err = self.run_main(flaky)
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(posts, [1])
+        self.assertIn("commented on #7", out)
+
+        api.pages = [page([node()])]
+        code, _, _ = self.run_main(flaky)
+        self.assertEqual(code, 0)
+        self.assertEqual(posts, [1])
+
+    def test_a_failed_comment_and_marker_lookup_report_both_errors(self):
+        api = Api([node()])
+        post_failed = False
+
+        def failing(*args, **kwargs):
+            nonlocal post_failed
+            if args[:3] == ("api", "-X", "POST"):
+                post_failed = True
+                raise pr_unchanged.subprocess.CalledProcessError(1, "gh", stderr="POST connection reset")
+            if post_failed and args[:2] == ("api", "--paginate") and "/comments" in args[2]:
+                raise pr_unchanged.subprocess.CalledProcessError(1, "gh", stderr="GET unavailable")
+            if args[:2] == ("api", "--paginate") and "/comments" in args[2]:
+                return "0"
+            return api(*args)
+
+        code, _, err = self.run_main(failing)
+        self.assertEqual(code, "1 pull requests not checked: #7")
+        self.assertIn("POST connection reset", err)
+        self.assertIn("GET unavailable", err)
+
     def test_a_failed_comment_is_retried_on_the_next_run(self):
         api = Api([node()])
         real = api.__call__
 
-        def failing(*args):
+        def failing(*args, **kwargs):
             if args[:3] == ("api", "-X", "POST"):
                 raise pr_unchanged.subprocess.CalledProcessError(1, "gh", stderr="HTTP 502")
             return real(*args)
@@ -214,7 +260,7 @@ class MainTests(unittest.TestCase):
         api = Api([node(number=7), node(number=8), node(number=9)])
         real = api.__call__
 
-        def flaky(*args):
+        def flaky(*args, **kwargs):
             if args[:2] == ("api", "--paginate") and args[2] == "repos/o/r/issues/7/comments":
                 raise pr_unchanged.subprocess.CalledProcessError(1, "gh", stderr="HTTP 502\n")
             if args[:2] == ("api", "--paginate") and args[2] == "repos/o/r/issues/8/comments":
@@ -228,7 +274,7 @@ class MainTests(unittest.TestCase):
         self.assertIn("commented on #9", out)
 
     def test_gh_failure_while_reading_pull_requests_is_a_usage_error(self):
-        def failing(*args):
+        def failing(*args, **kwargs):
             raise pr_unchanged.subprocess.CalledProcessError(1, "gh", stderr="HTTP 401: Bad credentials\n")
         code, out, err = self.run_main(failing)
         self.assertEqual(code, 2)
@@ -236,7 +282,7 @@ class MainTests(unittest.TestCase):
         self.assertIn("error: HTTP 401: Bad credentials\n", err)
 
     def test_graphql_errors_are_reported(self):
-        def fake(*args):
+        def fake(*args, **kwargs):
             return json.dumps({"errors": [{"message": "boom"}]})
         code, _, err = self.run_main(fake)
         self.assertEqual(code, 2)
@@ -282,7 +328,7 @@ class MainTests(unittest.TestCase):
         api = Api([node(base=anykyty_head)])
         api.pages = [page([node(base=anykyty_head)], head=anykyty_head)]
 
-        def capture(*args):
+        def capture(*args, **kwargs):
             if args[:2] == ("api", "graphql") and "pullRequests" in args[3]:
                 seen.append(args)
             return api(*args)
@@ -303,7 +349,7 @@ class MainTests(unittest.TestCase):
             data["data"]["repository"]["ref"]["target"]["oid"] = OLD
         queries = []
 
-        def fake(*args):
+        def fake(*args, **kwargs):
             if args[:2] == ("api", "graphql"):
                 queries.append(next((part for part in args if part.startswith("after=")), None))
             elif args[:2] == ("pr", "edit") or args[:3] == ("api", "-X", "POST"):
