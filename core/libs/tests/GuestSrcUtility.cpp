@@ -516,6 +516,8 @@ void CheckOutputRejectedBeforeAllocation() {
     const pid_t probe = fork();
     Require(probe >= 0, "fork must succeed");
     if (probe == 0) {
+        void* reserved = mmap(nullptr, Span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (reserved == MAP_FAILED) _exit(54);
         struct rusage probeBefore {};
         if (getrusage(RUSAGE_SELF, &probeBefore) != 0) _exit(50);
         std::vector<std::uint8_t> resident;
