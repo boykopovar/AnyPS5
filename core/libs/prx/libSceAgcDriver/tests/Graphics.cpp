@@ -4992,6 +4992,18 @@ void msaaEnableClearDepthTests() {
     Require(state.colors.size() == 1 && state.colors[0].samples == 4, "PPSA18216's draw B lost its 4x color target");
     Require(state.stencilTest && !state.depthTest && state.depth && state.depth->format == VK_FORMAT_D32_SFLOAT_S8_UINT && state.stencilFront.compareOp == VK_COMPARE_OP_ALWAYS, "PPSA18216's draw B (DB_DEPTH_CONTROL 0x711) lost its 4x stencil plane");
     Require(state.stencilFront.passOp == VK_STENCIL_OP_REPLACE && state.stencilFront.failOp == VK_STENCIL_OP_REPLACE && state.stencilFront.depthFailOp == VK_STENCIL_OP_REPLACE && state.stencilFront.writeMask == 0xffu && state.stencilFront.reference == 0u, "PPSA18216's draw B did not decode as a stencil clear to 0");
+    {
+        auto sliced = queue;
+        sliced.context[0x007] = (511u << 16u) | 511u;
+        const auto first = DecodeState(sliced);
+        sliced.context[0x002] = (1u << 13u) | 1u;
+        const auto second = DecodeState(sliced);
+        Require(first.depth && second.depth && first.depth->samples == 4u && second.depth->samples == 4u && first.depth->firstSlice == 0u && second.depth->firstSlice == 1u && second.depth->layers == 1u, "a view of slice 1 of a 4-sample depth array did not decode with its samples and slice");
+        const auto depthStep = second.depth->address - first.depth->address;
+        const auto stencilStep = second.depth->stencilAddress - first.depth->stencilAddress;
+        Require(depthStep == 0x400000u, "slice 1 of a 4-sample 512x512 D32 depth array starts " + std::to_string(depthStep) + " bytes after slice 0, expected 4194304");
+        Require(stencilStep == 0x100000u, "slice 1 of a 4-sample 512x512 stencil array starts " + std::to_string(stencilStep) + " bytes after slice 0, expected 1048576");
+    }
     requireCentered(state, "a 4x depth and stencil target rasterized without MSAA_ENABLE (PPSA18216's draw B)");
     Require(AgcDriver::Graphics::DrawRejection(queue, false).empty(), "the precheck refused PPSA18216's draw B");
     queue.context[0x200] = 0x710;
@@ -15649,7 +15661,7 @@ void float11_11_10TargetTests() {
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &packed, 0}}};
     Require(AgcDriver::Graphics::ValidateShaders(shaders, state, subgroup, false) == std::set<std::uint32_t>{0u}, "the packed float export did not reach attachment 0");
     auto invalid = request;
-    invalid.context.pixel->targetExportPacking[0] = static_cast<ColorExportPacking>(static_cast<std::uint8_t>(ColorExportPacking::Unorm4_4_4_4Truncated) + 1u);
+    invalid.context.pixel->targetExportPacking[0] = static_cast<ColorExportPacking>(static_cast<std::uint8_t>(ShaderRecompiler::LastColorExportPacking) + 1u);
     expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(invalid)); }, "invalid prepared fragment export packing");
 }
 
