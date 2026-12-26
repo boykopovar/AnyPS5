@@ -284,6 +284,11 @@ if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 if(BUILD_TESTING)
+    add_test_executable(audio_propagation_fft_input_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/AudioPropagationFftInput.cpp)
+    target_include_directories(audio_propagation_fft_input_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    configure_host_test_executable(audio_propagation_fft_input_tests)
+    add_test(NAME audio_propagation_fft_input COMMAND audio_propagation_fft_input_tests)
+
     add_test_executable(guest_system_logger_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/GuestSystemLogger.cpp)
     target_include_directories(guest_system_logger_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(guest_system_logger_tests PRIVATE libSceSystemLogger libc libkernel)
