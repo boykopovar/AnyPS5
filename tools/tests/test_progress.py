@@ -282,8 +282,10 @@ class ProgressTests(unittest.TestCase):
 
         report = progress.report(baseline, candidate)
         self.assertIn("now sharing sources", report)
-        self.assertNotIn("implemented", report)
-        self.assertNotIn("removed", report)
+        self.assertIn("| A | `B` |", report)
+        self.assertIn("| B | `C` |", report)
+        self.assertNotIn("✅", report)
+        self.assertNotIn("🗑️", report)
 
     def test_report_rejects_shared_source_cycles(self):
         baseline = self.report_snapshot()

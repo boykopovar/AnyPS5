@@ -1544,9 +1544,10 @@ def small_delta(delta):
 
 
 def compare(title, column, unit, base, head):
+    direct_owners = {group["name"]: group["shared_sources"] for group in head["groups"] if "shared_sources" in group}
     owners = comparison_owners({group["name"]: group for group in head["groups"]})
     previous = {g["name"]: g.get("shared_sources") for g in base["groups"]}
-    shared = {(name, owner) for name, owner in owners.items() if previous.get(name) != owner}
+    shared = {(name, owner) for name, owner in direct_owners.items() if previous.get(name) != owner}
     base_done, head_done = names(base, "done", owners), names(head, "done", owners)
     base_all, head_all = base_done | names(base, "todo", owners), head_done | names(head, "todo", owners)
     implemented, declared = head_done - base_done, head_all - base_all - head_done
