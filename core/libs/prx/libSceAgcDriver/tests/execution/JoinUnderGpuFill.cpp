@@ -304,6 +304,7 @@ int main(int argc, char** argv) {
         }
         std::printf("join under gpu fill: %u rounds of %zu KiB filled on the GPU page by page, from the top in every other round, %u joins per round %s; the fill was running before %u joins, after %u, before and after %u; from the submit to idle %.2f ms per round, a join %.2f ms; %llu pages checked: byte 0 differs from the last fill in %llu pages (%llu hold the fill before, %llu of them in rounds filled from the top, %u rounds with a loss), byte %zu in %llu pages\n", count.rounds, FilledBytes >> 10u, JoinsPerRound, waitFirst ? "made after waiting for the fill" : "made while the fill was submitted", count.runningAtJoin, count.runningAfterJoin, count.runningAcrossJoin, count.untilIdleMs / count.rounds, count.joinMs / (count.rounds * JoinsPerRound), static_cast<unsigned long long>(count.pages), static_cast<unsigned long long>(count.firstLost), static_cast<unsigned long long>(count.firstPrevious), static_cast<unsigned long long>(count.firstLostDownward), count.roundsWithLoss, ControlOffset, static_cast<unsigned long long>(count.controlLost));
         Require(count.firstLost == 0 && count.controlLost == 0, Text("GPU stores into the joined pages were lost"));
+        Require(waitFirst || count.runningAtJoin != 0, Text("the fill had ended before every join, so no join was made while GPU work wrote into its pages"));
         std::puts("join under gpu fill tests passed");
         return 0;
     } catch (const std::exception& error) {
