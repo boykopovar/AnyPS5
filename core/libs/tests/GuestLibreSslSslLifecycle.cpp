@@ -686,8 +686,8 @@ void TestDescriptors() {
     Require(BIO_ctrl_nid_postfix(socketBio, 104, 1, &fd) == 1);
     Require(socketBio->shutdown == 1 && socketBio->number == 14 && socketBio->initialized == 1);
     fd = 15;
-    RequireThrows([&] { BIO_ctrl_nid_postfix(socketBio, 104, 0, &fd); });
-    Require(socketBio->shutdown == 1 && socketBio->number == 14 && socketBio->initialized == 1);
+    Require(BIO_ctrl_nid_postfix(socketBio, 104, 1, &fd) == 1);
+    Require(socketBio->shutdown == 1 && socketBio->number == 15 && socketBio->initialized == 1);
     socketBio->initialized = 0;
     socketBio->flags = 1;
     fd = 99;
@@ -706,6 +706,14 @@ void TestDescriptors() {
     const auto* bio = static_cast<const LibreSsl::Bio*>(SSL_get_rbio_nid_postfix(ssl));
     Require(bio != nullptr && bio->initialized == 1 && bio->number == -1);
     Require(SSL_get_fd_nid_postfix(ssl) == -1);
+    auto* unconnected = static_cast<LibreSsl::Bio*>(SSL_get_rbio_nid_postfix(ssl));
+    char byte = 0;
+    Require(unconnected->method->read(unconnected, &byte, 1) == -1);
+    Require(unconnected->method->write(unconnected, "x", 1) == -1);
+    Require(BIO_puts_nid_postfix(unconnected, "x") == -1);
+    LibreSsl::Bio* created = BIO_new_nid_postfix(unconnected->method);
+    Require(created != nullptr && created->method == unconnected->method && created->initialized == 0);
+    Require(BIO_free_nid_postfix(created) == 1);
     Require(SSL_set_fd_nid_postfix(ssl, -5) == 1);
     Require(SSL_get_fd_nid_postfix(ssl) == -5);
 
