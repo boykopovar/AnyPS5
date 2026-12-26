@@ -86,5 +86,6 @@
 #include "Copy.hpp"
 #include "UtfConversions.hpp"
 #include "ConverterFileSeparator.hpp"
+#include "NormalizationObjects.hpp"
 #include "CanonicalIteratorObject.hpp"
 #include "BreakIterator.hpp"

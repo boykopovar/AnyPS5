@@ -54,6 +54,7 @@ namespace {
 
 using AgcDriver::Graphics::BindlessMemory;
 using AgcDriver::Graphics::BindlessPrepared;
+using AgcDriver::Graphics::BindlessProducerQuery;
 using AgcDriver::Graphics::BindlessResolution;
 using AgcDriver::Graphics::BindlessResolver;
 using AgcDriver::Graphics::BindlessTable;
@@ -629,6 +630,11 @@ public:
     }
     BindlessPrepared Prepare(const DeviceImageKeys::Key& key) override {
         const auto count = ++prepares;
+        if (std::exchange(settleOnPrepare, false)) {
+            producer.reset();
+            producers.clear();
+            ++producerSerial;
+        }
         if (onPrepare != nullptr) onPrepare(key);
         if (key[Table::SamplerClassWord] == Abi::TableSamplerKeyClass) {
             const std::pair half{key[Abi::SamplerVariantWord], key[Table::SamplerWord + 1u]};
@@ -665,6 +671,7 @@ public:
             resolution.samplerOwner = sampler;
             return resolution;
         }
+        if (producer && *producer == prepared.address && refuseWhilePending) throw std::runtime_error("test surface has unresolved producer results");
         auto image = *std::static_pointer_cast<std::uint32_t>(prepared.state);
         if (failCommits != 0u && image == failImage) {
             --failCommits;
@@ -694,6 +701,21 @@ public:
         return resolution;
     }
     bool Current(const BindlessResolution&) override { return true; }
+    void ScanProducers(std::span<BindlessProducerQuery> queries) override {
+        if (std::exchange(settleOnScan, false)) {
+            producer.reset();
+            ++producerSerial;
+        }
+        for (auto& query : queries) {
+            if (query.resolution->owner == nullptr) {
+                const auto state = std::static_pointer_cast<std::uint32_t>(query.resolution->state);
+                ++(state != nullptr && Surface(*state) == query.begin ? ownerlessPrepared : ownerlessUnprepared);
+            }
+            query.pending = (producer && query.begin <= *producer && *producer < query.end) ||
+                std::ranges::any_of(producers, [&](std::uint64_t address) { return query.begin <= address && address < query.end; });
+        }
+    }
+    std::optional<std::uint64_t> ProducerSerial() override { return producerSerial; }
     bool RefreshGeneration(BindlessPrepared& prepared) override {
         ++refreshes;
         if (prepared.settled.has_value()) return true;
@@ -726,6 +748,14 @@ public:
     std::set<std::uint32_t> dcc;
     std::map<std::uint32_t, std::uint32_t> variants;
     std::set<std::pair<std::uint32_t, std::uint32_t>> refusedSamplers;
+    std::optional<std::uint64_t> producer;
+    std::set<std::uint64_t> producers;
+    std::uint64_t producerSerial = 0;
+    std::uint64_t ownerlessPrepared = 0;
+    std::uint64_t ownerlessUnprepared = 0;
+    bool refuseWhilePending = false;
+    bool settleOnPrepare = false;
+    bool settleOnScan = false;
 
 private:
     Samplers samplerFactory;
@@ -1484,7 +1514,7 @@ struct PairReader {
     std::uint32_t Expected(std::uint32_t record) const {
         const auto& item = fixture.records[record];
         if (item.mode == RefusedMode || missing.contains(record)) return 0u;
-        const auto texel = Images::Texel(item.image, record & 63u, (record >> 6u) & 63u) + (item.mode & 0xffu);
+        const auto texel = Images::Texel(fixture.resolver->reused.contains(item.image) ? (item.image + Remapped) % DistinctImages : item.image, record & 63u, (record >> 6u) & 63u) + (item.mode & 0xffu);
         const auto found = fixture.resolver->variants.find(item.image);
         const auto variant = found == fixture.resolver->variants.end() ? 0u : found->second;
         const auto image = service.Find(fixture.ImageHalf(record));
@@ -2041,6 +2071,224 @@ void samplerReleaseTests(const Device& device) {
         recorder.FlushDeferredReleases();
     }
     std::cout << "sampler halves: the budget and an unmap release image halves only, and what is read stays exact\n";
+}
+
+void tableSamplerProducerTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    PairReader reader(fixture, service, recorder, 2u);
+    for (std::uint32_t record = 0; record < 2u; ++record) reader.Choose(record, 5u);
+    const std::array<std::uint64_t, 1> served{service.Register({fixture.Address(0u), 2u, 32u, {BindlessUse{InterfaceId, Abi::TableSamplerClass, {}}}})};
+    service.Serve(served, recorder);
+    reader.missing = {0u, 1u};
+    reader.Read("table sampler before its miss", 0xc10u);
+    reader.missing.clear();
+    service.Serve(served, recorder);
+    const auto first = service.Find(fixture.ImageHalf(0u));
+    const auto control = service.Find(fixture.ImageHalf(1u));
+    const auto half = service.Find(Fixture::SamplerHalf(0u, 5u));
+    Require(first && first->fault == 0u && control && control->fault == 0u && half && half->fault == 0u, "the sampler words read from the table were not installed from their misses");
+    reader.Read("table sampler lookup", 0xc11u);
+
+    fixture.resolver->producer = fixture.resolver->Surface(fixture.records[0].image);
+    fixture.resolver->refuseWhilePending = false;
+    service.Serve(served, recorder);
+    const auto blocked = service.Find(fixture.ImageHalf(0u));
+    Require(blocked && blocked->fault != 0u, "a pending producer left a resident image half read with a sampler from the table visible");
+    Require(service.Find(fixture.ImageHalf(1u)) == control && service.Find(Fixture::SamplerHalf(0u, 5u)) == half, "an unrelated image half or the sampler half changed when the producer was examined");
+    reader.missing = {0u};
+    reader.Read("table sampler producer lookup", 0xc12u);
+    reader.missing.clear();
+
+    fixture.resolver->producer.reset();
+    fixture.resolver->reused.insert(fixture.records[0].image);
+    const auto misses = fixture.table->Totals().misses;
+    service.Serve(served, recorder);
+    const auto recovered = service.Find(fixture.ImageHalf(0u));
+    Require(recovered && recovered->fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, recovered->slot), "the next serve did not retry the image half refused for its producer");
+    reader.Read("table sampler recovered lookup", 0xc13u);
+    Require(fixture.table->Totals().misses == misses, "a resident sampler half missed again after its image half's producer cleared");
+    recorder.Sync();
+    std::cout << "table sampler producer: a resident image half read with a sampler from the table refused while its producer was pending and retried on the next serve\n";
+}
+
+void pairProducerTests(const Device& device) {
+    constexpr std::uint32_t Count = 4u;
+    TextureService::Options options;
+    options.worker = false;
+    for (const bool present : {false, true}) {
+        Fixture fixture(device);
+        fixture.resolver->variants = {{fixture.records[0].image, Abi::SamplerVariant::Compare}};
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        PairReader reader(fixture, service, recorder, Count);
+        for (std::uint32_t record = 0; record < Count; ++record) reader.Choose(record, record % 2u);
+        fixture.resolver->producer = fixture.resolver->Surface(fixture.records[0].image);
+        fixture.resolver->refuseWhilePending = true;
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, Count, 0u, 2u))};
+        service.Serve(served, recorder);
+        const auto blocked = service.Find(fixture.ImageHalf(0u));
+        Require(blocked && blocked->fault != 0u && !service.Find(Fixture::SamplerHalf(Abi::SamplerVariant::Compare, 0u)).has_value(), "a blocked image half was admitted or brought sampler halves of a variant it does not have yet");
+        reader.missing = {0u};
+        reader.Read("blocked image half of a new pair", 0xc20u);
+        reader.missing.clear();
+        fixture.resolver->producer.reset();
+        if (present) service.Revalidate(recorder);
+        service.Serve(served, recorder);
+        Require(service.Find(Fixture::SamplerHalf(Abi::SamplerVariant::Compare, 0u)).has_value() && service.Find(Fixture::SamplerHalf(Abi::SamplerVariant::Compare, 1u)).has_value(), "a recovered image half did not bring the sampler halves of its variant");
+        reader.Read("recovered pair", 0xc21u);
+        Require(fixture.table->Totals().misses == 0u, "a primed pair missed after its producer cleared");
+        recorder.Sync();
+    }
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        auto lazy = options;
+        lazy.lazy = true;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, lazy);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        PairReader reader(fixture, service, recorder, 1u);
+        reader.Choose(0u, 3u);
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, 1u, 0u, 1u))};
+        service.Serve(served, recorder);
+        reader.missing = {0u};
+        reader.Read("lazy pair before its miss", 0xc30u);
+        fixture.resolver->producer = fixture.resolver->Surface(fixture.records[0].image);
+        fixture.resolver->refuseWhilePending = true;
+        service.Serve(served, recorder);
+        const auto blocked = service.Find(fixture.ImageHalf(0u));
+        Require(blocked && blocked->fault != 0u && !service.Find(Fixture::SamplerHalf(0u, 3u)).has_value(), "a missed pair with a pending producer was admitted");
+        reader.Read("blocked missed pair", 0xc31u);
+        fixture.resolver->producer.reset();
+        service.Serve(served, recorder);
+        const auto recovered = service.Find(fixture.ImageHalf(0u));
+        Require(recovered && recovered->fault == 0u, "a missed image half refused for its producer was not retried");
+        reader.Read("recovered image half before its sampler's miss", 0xc32u);
+        reader.missing.clear();
+        service.Serve(served, recorder);
+        reader.Read("recovered missed pair", 0xc33u);
+        Require(fixture.table->Totals().misses == 2u, "a pair first missed while its producer was pending did not take exactly one image miss and one sampler miss: " + std::to_string(fixture.table->Totals().misses));
+        recorder.Sync();
+    }
+    std::cout << "pair producer: a new and a missed image half refused while their producer was pending and completed with their sampler halves\n";
+}
+
+void pendingProducerTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    fixture.resolver->dcc = {0u, Remapped};
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 2u))};
+    service.Serve(served, recorder);
+    const auto key = fixture.Key(0u);
+    const auto control = fixture.Key(1u);
+    const auto initial = service.Find(key);
+    const auto initialControl = service.Find(control);
+    Require(initial && initial->fault == 0u && initialControl && initialControl->fault == 0u, "both producer test entries must initially resolve");
+
+    fixture.resolver->producer = fixture.resolver->Surface(0u);
+    fixture.resolver->refuseWhilePending = false;
+    service.Serve(served, recorder);
+    const auto blocked = service.Find(key);
+    Require(blocked && blocked->fault != 0u, "a pending producer with unchanged guest generation left the stale heap entry visible");
+    Require(service.Find(control) == initialControl, "an unrelated heap entry changed when the producer was examined");
+    fixture.mask = 1u;
+    fixture.Dispatch(recorder, 0xc00u);
+    recorder.Sync();
+    Require(fixture.Check("pending producer lookup", [](std::uint32_t record) { return record == 1u; }) == 0u, "the GPU lookup after a pending-producer refusal did not read zero for the blocked key and the texel for the control");
+    fixture.mask = Fixture::Records - 1u;
+
+    const auto commits = fixture.resolver->commits.load();
+    service.Revalidate(recorder);
+    Require(fixture.resolver->commits.load() == commits, "a present retried a heap entry while its producer still blocked access");
+    fixture.resolver->producer.reset();
+    fixture.resolver->reused.insert(0u);
+    service.Revalidate(recorder);
+    const auto recovered = service.Find(key);
+    Require(recovered && recovered->fault == 0u && recovered->slot != initial->slot, "present did not refresh the refused key after the producer cleared");
+    Require(service.Find(control) == initialControl, "an unrelated heap entry was refreshed with the producer");
+
+    fixture.resolver->producer = fixture.resolver->Surface(0u);
+    ++fixture.resolver->producerSerial;
+    service.Serve(served, recorder);
+    const auto announced = service.Find(key);
+    Require(announced && announced->fault != 0u, "a pending producer that came with a producer serial change left the stale heap entry visible");
+    Require(service.Find(control) == initialControl, "an unrelated heap entry changed when the producer with a new serial was examined");
+    fixture.resolver->producer.reset();
+    ++fixture.resolver->producerSerial;
+    service.Revalidate(recorder);
+    const auto announcedRecovered = service.Find(key);
+    Require(announcedRecovered && announcedRecovered->fault == 0u && announcedRecovered->slot != 0u, "present did not refresh the key refused for a producer that came with a serial change");
+
+    fixture.resolver->producer = fixture.resolver->Surface(0u);
+    fixture.resolver->refuseWhilePending = true;
+    service.Serve({}, recorder);
+    Require(service.Find(key).value().fault != 0u, "an unenumerated per-use refresh did not refuse the producer's image");
+    fixture.resolver->producer.reset();
+    service.Revalidate(recorder);
+    const auto perUseRecovered = service.Find(key);
+    Require(perUseRecovered && perUseRecovered->fault == 0u && perUseRecovered->slot != 0u,
+            "an unenumerated per-use refresh lost the producer retry footprint");
+
+    const auto laterKey = fixture.Key(2u);
+    fixture.resolver->producer = fixture.resolver->Surface(2u);
+    fixture.resolver->refuseWhilePending = true;
+    const std::array later{service.Register(fixture.Registration(2u, 1u))};
+    service.Serve(later, recorder);
+    Require(service.Find(laterKey).value().fault != 0u, "an initially blocked producer admitted a sampleable image");
+    fixture.resolver->producer.reset();
+    service.Revalidate(recorder);
+    const auto laterValue = service.Find(laterKey).value();
+    Require(laterValue.fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, laterValue.slot), "an initially blocked producer lost its retry range");
+
+    const auto racedKey = fixture.Key(3u);
+    fixture.resolver->producer = fixture.resolver->Surface(3u);
+    fixture.resolver->refuseWhilePending = true;
+    fixture.resolver->settleOnScan = true;
+    const std::array raced{service.Register(fixture.Registration(3u, 1u))};
+    service.Serve(raced, recorder);
+    Require(!fixture.resolver->settleOnScan && service.Find(racedKey).has_value(), "the first refusal of a blocked producer did not scan the producers");
+    service.Revalidate(recorder);
+    const auto racedValue = service.Find(racedKey).value();
+    Require(racedValue.fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, racedValue.slot), "a producer change during the first refusal's scan lost the retry range");
+    Require(fixture.resolver->ownerlessPrepared != 0u && fixture.resolver->ownerlessUnprepared == 0u, "a producer scan of a refused entry's retry range lost the prepared descriptor its source compatibility check reads");
+    recorder.Sync();
+}
+
+void producerSettlesDuringServeTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 2u))};
+    service.Serve(served, recorder);
+    const auto first = fixture.Key(0u);
+    const auto second = fixture.Key(1u);
+    const auto initialSecond = service.Find(second);
+    Require(service.Find(first).value().fault == 0u && initialSecond && initialSecond->fault == 0u, "both producer entries must initially resolve");
+    fixture.resolver->producers = {fixture.resolver->Surface(0u), fixture.resolver->Surface(1u)};
+    fixture.resolver->settleOnPrepare = true;
+    service.Serve(served, recorder);
+    Require(!fixture.resolver->settleOnPrepare && service.Find(first).value().fault != 0u, "the first key was not refused while its producer was pending at the scan");
+    const auto settled = service.Find(second);
+    Require(settled && settled->fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, settled->slot), "a key whose producer settled during the serve was refused from the earlier scan");
+    recorder.Sync();
+    std::cout << "producer settled during a serve: a later key was rechecked instead of refused from the earlier scan\n";
 }
 
 void serveSubmitTests(const Device& device) {
@@ -4605,6 +4853,13 @@ int main(int argc, char** argv) {
         }
         if (mode == "--one-dimensional-array") {
             oneDimensionalArrayTests(*device);
+            return 0;
+        }
+        if (mode == "--pending-producer") {
+            pendingProducerTests(*device);
+            producerSettlesDuringServeTests(*device);
+            tableSamplerProducerTests(*device);
+            pairProducerTests(*device);
             return 0;
         }
         serviceTests(*device);
