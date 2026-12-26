@@ -768,6 +768,37 @@ bool MirrorsSampleIfUnnormalized(SpirvValueEmitContext& ctx, const ImageEmitAcce
     return !setup.dref && !access.image.cube && (dimension == RdnaImageDimension::Dim1D || dimension == RdnaImageDimension::Dim2D) && MirrorsIfUnnormalized(ctx.state.program.Info().samplers.at(access.mem.sampler));
 }
 
+bool ScalesSampleIfUnnormalized(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const SampleSetup& setup) {
+    const auto dimension = access.image.dimension;
+    return !setup.dref && !access.image.cube && (dimension == RdnaImageDimension::Dim1D || dimension == RdnaImageDimension::Dim2D) && ScalesIfUnnormalized(ctx.state.program.Info().samplers.at(access.mem.sampler));
+}
+
+std::uint32_t ScaledUnnormalizedCoord(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const SampleSetup& setup, std::uint32_t coord) {
+    auto& state = ctx.state;
+    const auto f32 = TypeF32(state);
+    const auto u32 = TypeU32(state);
+    const auto components = setup.dimensionInfo.spatialComponents;
+    state.module.EmitCapability(spv::CapabilityImageQuery);
+    const auto size = state.module.AllocateId();
+    state.module.AddFunction(spv::OpImageQuerySizeLod, ImageViewSizeType(state, access.image.dimension), size, LoadSampledImageDescriptor(state, access.mem.resource), ConstantU32(state, 0u));
+    std::array<std::uint32_t, 2> values{};
+    for (std::uint32_t index = 0; index < components; ++index) {
+        auto x = coord;
+        auto extent = size;
+        if (components != 1u) {
+            x = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, f32, x, coord, index);
+            extent = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, u32, extent, size, index);
+        }
+        values[index] = Binary(state, spv::OpFDiv, f32, x, Unary(state, spv::OpConvertUToF, f32, extent));
+    }
+    if (components == 1u) return values[0];
+    const auto result = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 2), result, values[0], values[1]);
+    return result;
+}
+
 std::uint32_t MirroredUnnormalizedCoord(SpirvValueEmitContext& ctx, const SampleSetup& setup, std::uint32_t coord, std::uint32_t axes) {
     auto& state = ctx.state;
     const auto f32 = TypeF32(state);
@@ -3514,8 +3545,8 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         }, sampleDirectly);
     };
     const bool mirrors = MirrorsSampleIfUnnormalized(ctx, access, setup);
-    const auto emitSample = [&](std::uint32_t coord, std::uint32_t mask, const std::vector<std::uint32_t>& arguments, std::uint32_t sampleOpcode) {
-        if (filtersSlices) return emitVolumeSample(coord, mask, arguments, sampleOpcode);
+    const bool scales = ScalesSampleIfUnnormalized(ctx, access, setup);
+    const auto emitMirroredSample = [&](std::uint32_t coord, std::uint32_t mask, const std::vector<std::uint32_t>& arguments, std::uint32_t sampleOpcode) {
         if (!mirrors) return emitDirectSample(coord, mask, arguments, sampleOpcode);
         const auto axes = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::MirrorUnnormalizedBase + mem.sampler, 0u);
         const auto halfBorderAxes = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::HalfBorderUnnormalizedBase + mem.sampler, 0u);
@@ -3524,6 +3555,23 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
             return emitDirectSample(HalfBorderUnnormalizedCoord(ctx, access, setup, MirroredUnnormalizedCoord(ctx, setup, coord, axes), halfBorderAxes), mask, arguments, sampleOpcode);
         }, [&] {
             return emitDirectSample(coord, mask, arguments, sampleOpcode);
+        });
+    };
+    const auto emitSample = [&](std::uint32_t coord, std::uint32_t mask, const std::vector<std::uint32_t>& arguments, std::uint32_t sampleOpcode) {
+        if (filtersSlices) return emitVolumeSample(coord, mask, arguments, sampleOpcode);
+        if (!scales) return emitMirroredSample(coord, mask, arguments, sampleOpcode);
+        const auto scaled = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ScaleUnnormalizedBase + mem.sampler, 0u);
+        const auto selected = Binary(state, spv::OpINotEqual, TypeBool(state), scaled, ConstantU32(state, 0u));
+        return EmitValueIfElse(state, selected, resultType, [&] {
+            auto folded = coord;
+            if (mirrors) folded = MirroredUnnormalizedCoord(ctx, setup, coord, state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::MirrorUnnormalizedBase + mem.sampler, 0u));
+            auto scaledArguments = arguments;
+            if ((mask & spv::ImageOperandsGradMask) != 0u) {
+                for (std::size_t index = 0; index < 2u; ++index) scaledArguments[index] = ScaledUnnormalizedCoord(ctx, access, setup, arguments[index]);
+            }
+            return emitDirectSample(ScaledUnnormalizedCoord(ctx, access, setup, folded), mask, scaledArguments, sampleOpcode);
+        }, [&] {
+            return emitMirroredSample(coord, mask, arguments, sampleOpcode);
         });
     };
     const auto emitBiasedSample = [&](std::uint32_t coord, std::uint32_t mask, const std::vector<std::uint32_t>& arguments, std::uint32_t sampleOpcode) {
@@ -5466,18 +5514,37 @@ void EmitImageBvhIntersectRay(SpirvValueEmitContext& ctx, const IrValue& inst) {
             }
             const auto pc = uint(inst.Flags<MemoryFlags>().pc);
             const auto bytes = uint(count * 4u);
-            const auto physical = state.module.AllocateId();
-            state.module.AddFunction(spv::OpFunctionCall, u64, physical, state.bdaProbeFunction, nodeAddress, bytes, pc);
-            const auto mapped = both(op(spv::OpINotEqual, boolean, physical, BdaConstant(state, 0u)), op(spv::OpIEqual, boolean, op(spv::OpBitwiseAnd, u64, physical, BdaConstant(state, 3u)), BdaConstant(state, 0u)));
+            const auto probe = [&](std::uint32_t address, std::uint32_t length) {
+                const auto physical = state.module.AllocateId();
+                state.module.AddFunction(spv::OpFunctionCall, u64, physical, state.bdaProbeFunction, address, length, pc);
+                return physical;
+            };
+            const auto usable = [&](std::uint32_t physical) {
+                return both(op(spv::OpINotEqual, boolean, physical, BdaConstant(state, 0u)), op(spv::OpIEqual, boolean, op(spv::OpBitwiseAnd, u64, physical, BdaConstant(state, 3u)), BdaConstant(state, 0u)));
+            };
+            constexpr std::uint32_t splitDwords = 16u;
+            const auto physical = probe(nodeAddress, bytes);
+            auto mapped = usable(physical);
+            std::array<std::uint32_t, 2> parts{physical, physical};
+            if (count > splitDwords) {
+                const auto whole = mapped;
+                const auto part = [&](std::uint32_t offset, std::uint32_t length) {
+                    return EmitValueIfElse(state, whole, u64, [&] { return op(spv::OpIAdd, u64, physical, BdaConstant(state, offset)); }, [&] { return probe(op(spv::OpIAdd, u64, nodeAddress, BdaConstant(state, offset)), uint(length)); });
+                };
+                parts = {part(0u, splitDwords * 4u), part(splitDwords * 4u, (count - splitDwords) * 4u)};
+                mapped = both(usable(parts[0]), usable(parts[1]));
+            }
             const auto unmapped = Unary(state, spv::OpLogicalNot, boolean, mapped);
             EmitIfCondition(state, unmapped, [&] { RecordBdaFault(state, nodeAddress, bytes, pc, BdaAbi::FaultReason::Unmapped); });
             StopBdaInvocationIf(state, unmapped);
             for (std::uint32_t first = 0; first < count; first += 4u) {
                 const auto quad = EmitValueOrDefaultIfCondition(state, mapped, result4, ConstantU32CompositeZero(state, 4u), [&] {
                     std::array<std::uint32_t, 4> values{};
+                    const bool upper = first >= splitDwords;
+                    const auto base = parts[upper ? 1u : 0u];
                     for (std::uint32_t i = 0; i < 4u; ++i) {
                         const auto pointer = state.module.AllocateId();
-                        state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, op(spv::OpIAdd, u64, physical, BdaConstant(state, (first + i) * 4u)));
+                        state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, op(spv::OpIAdd, u64, base, BdaConstant(state, (first + i - (upper ? splitDwords : 0u)) * 4u)));
                         values[i] = state.module.AllocateId();
                         state.module.AddFunction(spv::OpLoad, u32, values[i], pointer, spv::MemoryAccessAlignedMask, 4u);
                     }
