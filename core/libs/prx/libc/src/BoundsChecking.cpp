@@ -215,7 +215,7 @@ int APS5_VABI wcrtomb_s_nid_postfix(std::size_t* result, char* destination, std:
     return length == failed ? guestEilseq : 0;
 }
 
-int APS5_VABI mbstowcs_s_nid_postfix(std::size_t* result, std::uint16_t* destination, std::size_t capacity, const char* source, std::size_t limit) {
+int APS5_VABI mbstowcs_s_nid_no_patch(std::size_t* result, std::uint16_t* destination, std::size_t capacity, const char* source, std::size_t limit) {
     const std::uint16_t terminator = 0;
     const auto fault = [&] {
         GuestCopyOut_nid_no_patch(result, &failed, sizeof(failed));
@@ -262,6 +262,10 @@ int APS5_VABI mbstowcs_s_nid_postfix(std::size_t* result, std::uint16_t* destina
     const std::size_t index = converted.size();
     converted.push_back(terminator);
     return report(index) && store() ? 0 : fault();
+}
+
+int APS5_VABI mbstowcs_s_nid_postfix(std::size_t* result, std::uint16_t* destination, std::size_t capacity, const char* source, std::size_t limit) {
+    return mbstowcs_s_nid_no_patch(result, destination, capacity, source, limit);
 }
 
 int APS5_VABI mbsrtowcs_s_nid_postfix(std::size_t* result, std::uint16_t* destination, std::size_t capacity, const char** source, std::size_t limit, void* state) {

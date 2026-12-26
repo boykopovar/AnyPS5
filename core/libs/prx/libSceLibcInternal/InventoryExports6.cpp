@@ -35,7 +35,7 @@ int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEED1Ev_nid_postfix() {
 }
 
 void APS5_VABI _ZNSt7codecvtIwc9_MbstatetED0Ev_nid_postfix(void* self) {
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 int APS5_VABI _ZNSt13basic_filebufIcSt11char_traitsIcEE9pbackfailEi_nid_postfix() {
@@ -144,7 +144,7 @@ void APS5_VABI _thread_init_stub_nid_postfix(void) {
 }
 
 void APS5_VABI _ZNSt24_Iostream_error_categoryD0Ev_nid_postfix(void* self) {
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 int APS5_VABI _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC2Em_nid_postfix() {
@@ -188,7 +188,7 @@ int APS5_VABI _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1Em
 }
 
 void APS5_VABI _ZNSt8messagesIwED0Ev_nid_postfix(void* self) {
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 void APS5_VABI _ZNSt7codecvtIDsc9_MbstatetED1Ev_nid_postfix(void* self) {
@@ -221,7 +221,7 @@ int APS5_VABI malloc_check_memory_bounds_nid_postfix() {
 }
 
 void APS5_VABI _ZNSt8messagesIcED0Ev_nid_postfix(void* self) {
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE5uflowEv_nid_postfix() {
@@ -234,7 +234,7 @@ void APS5_VABI _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC2ER
 }
 
 void APS5_VABI _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEED0Ev_nid_postfix(void* self) {
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 int APS5_VABI malloc_get_footer_value_nid_postfix() {
@@ -263,7 +263,7 @@ int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE5imbueERKSt6locale_nid_po
 }
 
 void APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEED0Ev_nid_postfix(void* self) {
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 void APS5_VABI _ZNSt7codecvtIcc9_MbstatetE5_InitERKSt8_Locinfo_nid_postfix(void* self, const void* locinfo) {

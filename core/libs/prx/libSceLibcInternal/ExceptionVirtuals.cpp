@@ -38,7 +38,7 @@ extern "C" {
 
 [[noreturn]] void APS5_VABI sceLibcInternalBadAllocDoraise_nid_no_patch(const LibcException::ExceptionObject* self) {
     if (!self) throw std::invalid_argument("exception object is null");
-    _ZSt11_Xbad_allocv_nid_postfix();
+    _ZSt11_Xbad_allocv_nid_no_patch();
 }
 APS5_EXPORT("pS-t9AJblSM", sceLibcInternalBadAllocDoraise_nid_no_patch);
 

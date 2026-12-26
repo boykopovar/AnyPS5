@@ -211,13 +211,21 @@ void StartExit() {
 
 extern "C" {
 
-[[noreturn]] void APS5_VABI _Exit_nid_postfix(int code) {
+[[noreturn]] static void TerminateWithCaller(int code, void* caller) {
     static const bool trace = std::getenv("APS5_TRACE_EXIT") != nullptr;
     if (trace) {
-        std::fprintf(stderr, "[libc] _Exit(%d) called from %p\n", code, __builtin_return_address(0));
+        std::fprintf(stderr, "[libc] _Exit(%d) called from %p\n", code, caller);
         std::fflush(stderr);
     }
     LibcTerminate_nid_no_patch(code);
+}
+
+[[noreturn]] void APS5_VABI _Exit_nid_no_patch(int code) {
+    TerminateWithCaller(code, __builtin_return_address(0));
+}
+
+[[noreturn]] void APS5_VABI _Exit_nid_postfix(int code) {
+    TerminateWithCaller(code, __builtin_return_address(0));
 }
 
 [[noreturn]] void LibcTerminate_nid_no_patch(int code) {
@@ -285,17 +293,27 @@ void APS5_VABI exit_nid_postfix(int code) {
     LibcExit_nid_no_patch(status);
 }
 
-[[noreturn]] void APS5_VABI abort_nid_postfix(
+[[noreturn]] static void AbortWithCaller(void* caller) {
+    LibcRunEndFlush_nid_no_patch();
+    std::fprintf(stderr, "[libc] abort() called from %p\n", caller);
+    std::fflush(nullptr);
+    LogFileFlush_nid_no_patch();
+    std::abort();
+}
+
+[[noreturn]] void APS5_VABI abort_nid_no_patch(
     uint64_t arg0, uint64_t arg1, uint64_t arg2,
     uint64_t arg3, uint64_t arg4, uint64_t arg5
 ) {
     (void)arg0; (void)arg1; (void)arg2;
     (void)arg3; (void)arg4; (void)arg5;
-    LibcRunEndFlush_nid_no_patch();
-    std::fprintf(stderr, "[libc] abort() called from %p\n", __builtin_return_address(0));
-    std::fflush(nullptr);
-    LogFileFlush_nid_no_patch();
-    std::abort();
+    AbortWithCaller(__builtin_return_address(0));
+}
+
+[[noreturn]] void APS5_VABI abort_nid_postfix(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5) {
+    (void)arg0; (void)arg1; (void)arg2;
+    (void)arg3; (void)arg4; (void)arg5;
+    AbortWithCaller(__builtin_return_address(0));
 }
 
 int* APS5_VABI libc_error_nid_postfix() {
@@ -318,10 +336,15 @@ int* APS5_VABI __error_nid_postfix() {
     GuestStackChkFail_nid_no_patch();
 }
 
-int APS5_VABI atexit_nid_postfix(GuestExitCallback func) {
+int APS5_VABI atexit_nid_no_patch(GuestExitCallback func) {
     if (func == nullptr)
         return 0;
     return __cxa_atexit_nid_postfix(RunGuestExitCallback, reinterpret_cast<void*>(func), nullptr);
+}
+
+
+int APS5_VABI atexit_nid_postfix(GuestExitCallback func) {
+    return atexit_nid_no_patch(func);
 }
 
 namespace {
@@ -337,7 +360,7 @@ int APS5_VABI at_quick_exit_nid_postfix(GuestExitCallback func) {
     return 0;
 }
 
-[[noreturn]] void APS5_VABI quick_exit_nid_postfix(int status) {
+[[noreturn]] void APS5_VABI quick_exit_nid_no_patch(int status) {
     std::vector<GuestExitCallback> callbacks;
     {
         std::lock_guard lock(quickExitMutex);
@@ -346,6 +369,11 @@ int APS5_VABI at_quick_exit_nid_postfix(GuestExitCallback func) {
     for (auto it = callbacks.rbegin(); it != callbacks.rend(); ++it) (*it)();
     _Exit_nid_postfix(status);
 
+}
+
+
+[[noreturn]] void APS5_VABI quick_exit_nid_postfix(int status) {
+    quick_exit_nid_no_patch(status);
 }
 
 int APS5_VABI daemon_nid_postfix(int noChdir, int noClose) {

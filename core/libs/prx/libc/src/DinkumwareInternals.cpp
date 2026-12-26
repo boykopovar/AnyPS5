@@ -745,7 +745,7 @@ short APS5_VABI _Exp_nid_postfix(double* value, double y, std::int64_t offset) {
     return WriteExpValue(value, output, kind, "_Exp");
 }
 
-short APS5_VABI _FExp_nid_postfix(float* value, float y, std::int64_t offset) {
+short APS5_VABI _FExp_nid_no_patch(float* value, float y, std::int64_t offset) {
     const float x = ReadExpValue(value, "_FExp");
     offset = std::clamp<std::int64_t>(offset, -200000, 200000);
     std::fexcept_t entryFlags;
@@ -817,6 +817,10 @@ short APS5_VABI _FExp_nid_postfix(float* value, float y, std::int64_t offset) {
     const short result = ScaleProduct(output, factor, y, exponent + offset);
     const short kind = ScaledResult(result, output, entryFlags, entryErrno);
     return WriteExpValue(value, output, kind, "_FExp");
+}
+
+short APS5_VABI _FExp_nid_postfix(float* value, float y, std::int64_t offset) {
+    return _FExp_nid_no_patch(value, y, offset);
 }
 
 double APS5_VABI _Sin_nid_postfix(double x, unsigned int quadrant) {

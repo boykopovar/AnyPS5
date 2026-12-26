@@ -31,7 +31,7 @@ void APS5_VABI _ZNSt16nested_exceptionD0Ev_nid_postfix(void* self) {
         return;
     }
     _ZNSt16nested_exceptionD1Ev_nid_postfix(self);
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 }

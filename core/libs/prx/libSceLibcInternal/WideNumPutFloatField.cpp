@@ -120,7 +120,7 @@ const GuestLocale::Facet* ReadFacetSlot(const GuestLocale::Implementation& imple
 const GuestLocale::Facet* FindFacet(const GuestLocale::Implementation& locale, std::uint64_t id) {
     if (id == 0) return nullptr;
     if (const GuestLocale::Facet* facet = ReadFacetSlot(locale, id)) return facet;
-    const GuestLocale::Implementation* globalPtr = _ZNSt6locale16_GetgloballocaleEv_nid_postfix();
+    const GuestLocale::Implementation* globalPtr = _ZNSt6locale16_GetgloballocaleEv_nid_no_patch();
     if (globalPtr == nullptr) return nullptr;
     GuestLocale::Implementation global{};
     if (!CopyIn(global, globalPtr)) throw std::invalid_argument("num_put<wchar_t>::_Fput: unreadable global locale");
@@ -198,10 +198,10 @@ std::string TakeGrouping(const GuestLocale::WideNumpunctFacet* punct, const Gues
     } catch (const std::invalid_argument&) {
         throw;
     } catch (...) {
-        _ZdlPv_nid_postfix(releaseTarget);
+        _ZdlPv_nid_no_patch(releaseTarget);
         throw;
     }
-    _ZdlPv_nid_postfix(releaseTarget);
+    _ZdlPv_nid_no_patch(releaseTarget);
     text.resize(value.size);
     return text;
 }
@@ -276,7 +276,7 @@ GuestLocale::OutputIterator APS5_VABI _ZNKSt7num_putIwSt19ostreambuf_iteratorIwS
     const bool hex = (ios.flags & IosHexFloat) == IosHexFloat;
     const std::size_t foundExp = raw.find_first_of(hex ? "pP" : "eE");
     const std::size_t exponent = foundExp == std::string::npos ? count : foundExp;
-    const char hostPoint = localeconv_nid_postfix()->decimal_point[0];
+    const char hostPoint = localeconv_nid_no_patch()->decimal_point[0];
     const std::size_t pointOffset = raw.find(hostPoint);
     std::vector<std::uint16_t> text = WidenDigits(localeImpl, raw.data(), count);
     const GuestLocale::Facet* punct = StreamWideNumpunct(localeImpl);

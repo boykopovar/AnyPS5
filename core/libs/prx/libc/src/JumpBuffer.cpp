@@ -116,7 +116,7 @@ asm(".text\n"
     "2:\n"
     APS5_JUMP_ASM_CALL("abort")
     "    ud2\n"
-    APS5_ASM_FUNCTION("longjmp_nid_postfix")
+    APS5_ASM_FUNCTION("longjmp_nid_no_patch")
     "    mov %rdi, %rbx\n"
     "    mov %esi, %r12d\n"
     "    and $-16, %rsp\n"
@@ -195,3 +195,11 @@ asm(".text\n"
     "    mov 56(%rdi), %r15\n"
     "    fldcw 64(%rdi)\n"
     "    jmp *0(%rdi)\n");
+extern "C" {
+[[noreturn]] void APS5_VABI longjmp_nid_no_patch(std::uint64_t* buffer, int value);
+[[noreturn]] void APS5_VABI longjmp_nid_postfix(std::uint64_t* buffer, int value);
+}
+
+[[noreturn]] void APS5_VABI longjmp_nid_postfix(std::uint64_t* buffer, int value) {
+    longjmp_nid_no_patch(buffer, value);
+}
