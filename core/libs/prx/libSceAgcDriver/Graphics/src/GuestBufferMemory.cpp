@@ -134,6 +134,16 @@ bool singleGuestView(const GuestTopology& topology, std::uint64_t begin, std::ui
 
 }
 
+GuestViews GuestViewsOf(std::uint64_t address, std::size_t bytes) {
+    auto topology = guestTopology(address, address + bytes);
+    if (topology.listing != ViewListing::Listed) return {{address, address + bytes}};
+    return std::move(topology.views);
+}
+
+void FlushGpuWritesAtEveryView(std::uint64_t address, std::size_t bytes) {
+    for (const auto& [begin, end] : GuestViewsOf(address, bytes)) GuestMemory::FlushGpuWrites(begin, static_cast<std::size_t>(end - begin));
+}
+
 // Image mirrors. The main guest image (the PE at 0x7ff6b...) is MEM_IMAGE memory, which
 // VK_EXT_external_memory_host refuses, and address-based shaders map every registered range, so each
 // of their builds copied the whole image (~55 MiB: ~40 MiB of read-only sections snapshotted and copied

@@ -1,0 +1,4 @@
+target_link_libraries(agc_driver_indirect_records_other_address_tests PRIVATE libkernel)
+if(BUILD_TESTING)
+    agc_add_draw_pipeline_test(agc_driver_indirect_records_other_address)
+endif()
