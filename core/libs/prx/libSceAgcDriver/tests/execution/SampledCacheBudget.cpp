@@ -14,6 +14,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/SampleOrder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/SampleZeroColor.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
@@ -2405,6 +2407,53 @@ bool TestStorageBudgetOversized(Context context) {
     return true;
 }
 
+struct SampleZeroColorPipelines {
+    VkDevice device;
+    ~SampleZeroColorPipelines() { ClearSampleZeroColors(device); }
+};
+
+bool TestStorageBudgetSampleCopy(Context context) {
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    constexpr std::array<std::uint32_t, 3> SampleCounts{2, 4, 8};
+    const auto samples = std::find_if(SampleCounts.begin(), SampleCounts.end(), [&](std::uint32_t count) { return SampleOrderStorageFormat(context, VK_FORMAT_R32_UINT, sizeof(std::uint32_t), count) == VK_FORMAT_R32_UINT; });
+    if (samples == SampleCounts.end()) {
+        std::puts("skipped, the device has no multisampled R32_UINT storage images");
+        return false;
+    }
+    const auto heap = prepareStorageHeap(context);
+    const SampleZeroColorPipelines pipelines{context.device};
+    Block block(context);
+    Recorder recorder(context);
+    recorder.Activate();
+    const auto live = [&] { return StorageTexture::LiveBudgetBytes(context.device, heap); };
+    const auto admit = [&](std::size_t surface) {
+        const auto image = CachedStorageSurface(context, Resource(block.Surface(surface)));
+        requireOnHeap(image, heap, "storage image");
+        recorder.Sync();
+        gpu.unlock();
+        gpu.lock();
+        return image->BudgetBytes();
+    };
+    const auto each = admit(0);
+    admit(1);
+    const auto beforeCopy = live();
+    StorageTexture::FindLive(block.Surface(1), SurfaceBytes)->SampleZeroAttachment(VK_FORMAT_R32_UINT, 0, 0, *samples);
+    const auto withCopy = live();
+    Require(withCopy > beforeCopy, "the multisampled copy of a cached storage image is missing from the live storage bytes of its heap");
+    OverrideCacheBudgetForTest(withCopy - 1u);
+    Require(recorder.ReapForSubmission() == nullptr, "the submit-time reclaim failed after a cached storage image gained a multisampled copy");
+    Require(!storageCached(block.Surface(0)) && storageCached(block.Surface(1)), "a multisampled copy put the heap over its storage budget, and the next submission did not release the least recently used cached image");
+    OverrideCacheBudgetForTest(0);
+    admit(2);
+    OverrideCacheBudgetForTest(2u * each);
+    admit(3);
+    Require(!storageCached(block.Surface(1)), "a heap over its storage budget did not evict its least recently used image, which has a multisampled copy");
+    Require(storageCached(block.Surface(2)) && storageCached(block.Surface(3)), "the multisampled copy of an evicted storage image was not counted as released, and one more image was evicted");
+    OverrideCacheBudgetForTest(0);
+    std::puts("storage budget multisampled copy tests passed");
+    return true;
+}
+
 bool TestStorageEntriesHost(Context context) {
     const auto heap = prepareStorageHeap(context);
     Block block(context);
@@ -3251,7 +3300,7 @@ int main(int argc, char** argv) {
     try {
         const std::string mode = argc > 1 ? argv[1] : "";
         const bool memory = mode == "memory";
-        const bool dynamicBudget = memory || mode == "budget-report-age" || mode == "budget-pressure" || mode == "budget-heap" || mode == "budget-storage-heap" || mode == "budget-storage-cached-host" || mode == "budget-storage-forced-host" || mode == "budget-storage-entries-host" || mode == "budget-storage-oversized";
+        const bool dynamicBudget = memory || mode == "budget-report-age" || mode == "budget-pressure" || mode == "budget-heap" || mode == "budget-storage-heap" || mode == "budget-storage-cached-host" || mode == "budget-storage-forced-host" || mode == "budget-storage-entries-host" || mode == "budget-storage-oversized" || mode == "budget-storage-sample-copy";
         if (mode == "collect-refusals" || mode == "pending-fail-count" || mode.starts_with("lookup-memo-proofs")) {
 #ifdef _WIN32
             _putenv_s("APS5_PROFILE_DRAW", "1");
@@ -3327,11 +3376,13 @@ int main(int argc, char** argv) {
             ClearCachedTextures(context.device);
             return 0;
         }
-        if (mode == "budget-storage-heap" || mode == "budget-storage-cached-host" || mode == "budget-storage-forced-host" || mode == "budget-storage-entries-host" || mode == "budget-storage-oversized") {
+        if (mode == "budget-storage-heap" || mode == "budget-storage-cached-host" || mode == "budget-storage-forced-host" || mode == "budget-storage-entries-host" || mode == "budget-storage-oversized" || mode == "budget-storage-sample-copy") {
             bool ran = false;
             try {
                 if (mode == "budget-storage-oversized") {
                     ran = TestStorageBudgetOversized(context);
+                } else if (mode == "budget-storage-sample-copy") {
+                    ran = TestStorageBudgetSampleCopy(context);
                 } else {
                     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
                     if (mode == "budget-storage-heap") ran = TestStorageBudgetHeap(context);

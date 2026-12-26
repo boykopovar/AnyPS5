@@ -3006,14 +3006,14 @@ std::shared_ptr<SampleZeroColor> StorageTexture::SampleZeroAttachment(VkFormat f
     if (!(attachable && planar && mip < descriptor.mipCount && elementFormat != VK_FORMAT_UNDEFINED && AllowsViewFormat(format) && AllowsViewFormat(elementFormat) && StorageFormatOrUndefined(context, elementFormat) == elementFormat)) RefuseSampleZeroColor("the copy needs a 2D image with a storage view of its elements");
     const VkExtent2D extent{std::max(descriptor.width >> mip, 1u), std::max(descriptor.height >> mip, 1u)};
     const auto copy = std::make_shared<SampleZeroColor>(context, format, elementFormat, extent, samples, elementLayerView(mip, layer));
-    sampleZeroColors.emplace(key, copy);
-    const auto heap = allocationHeap(context, copy->Memory());
-    const std::uint64_t bytes = copy->Memory().Size();
-    auto& live = Live();
-    std::lock_guard lock(live.mutex);
-    sampleZeroMemory.emplace_back(heap, bytes);
-    live.budgetBytes.fetch_add(bytes, std::memory_order_relaxed);
-    countLiveHeapBytes(live, context.device, heap, bytes, true);
+    {
+        auto& live = Live();
+        std::lock_guard lock(live.mutex);
+        sampleZeroColors.emplace(key, copy);
+        live.budgetBytes.fetch_add(copy->Memory().Size(), std::memory_order_relaxed);
+        countLiveHeapBytes(live, context.device, allocationHeap(context, copy->Memory()), copy->Memory().Size(), true);
+    }
+    if (auto* recorder = Recorder::Active(); recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread()) recorder->RequestStorageReclaim();
     return copy;
 }
 
@@ -8897,10 +8897,10 @@ std::pair<VkDeviceSize, VkDeviceSize> StorageTexture::CachedMemoryOnHeap(VkDevic
     std::pair<VkDeviceSize, VkDeviceSize> total{};
     for (const auto* texture : live.textures) {
         if (texture->context.device != device || !texture->Cached()) continue;
-        for (const auto& [copyHeap, bytes] : texture->sampleZeroMemory) {
-            if (copyHeap != heap) continue;
-            total.first += bytes;
-            total.second += bytes;
+        for (const auto& [key, copy] : texture->sampleZeroColors) {
+            if (allocationHeap(texture->context, copy->Memory()) != heap) continue;
+            total.first += copy->Memory().Size();
+            total.second += copy->Memory().Size();
         }
         if (texture->MemoryHeap() != heap) continue;
         total.first += texture->AllocationBytes();
@@ -10316,9 +10316,9 @@ StorageTexture::~StorageTexture() {
         if (std::erase(live.textures, this) != 0) {
             live.budgetBytes.fetch_sub(BudgetBytes(), std::memory_order_relaxed);
             countLiveHeapBytes(live, context.device, MemoryHeap(), BudgetBytes(), false);
-            for (const auto& [heap, bytes] : sampleZeroMemory) {
-                live.budgetBytes.fetch_sub(bytes, std::memory_order_relaxed);
-                countLiveHeapBytes(live, context.device, heap, bytes, false);
+            for (const auto& [key, copy] : sampleZeroColors) {
+                live.budgetBytes.fetch_sub(copy->Memory().Size(), std::memory_order_relaxed);
+                countLiveHeapBytes(live, context.device, allocationHeap(context, copy->Memory()), copy->Memory().Size(), false);
             }
         }
     }
@@ -10372,6 +10372,13 @@ std::uint64_t StorageTexture::GuestBytes() const {
 
 std::uint64_t StorageTexture::BudgetBytes() const {
     return std::max<std::uint64_t>(AllocationBytes(), GuestBytes());
+}
+
+std::uint64_t StorageTexture::SampleZeroBytes() const {
+    std::lock_guard lock(Live().mutex);
+    std::uint64_t bytes = 0;
+    for (const auto& [key, copy] : sampleZeroColors) bytes += copy->Memory().Size();
+    return bytes;
 }
 
 VkImageView StorageTexture::View() const {

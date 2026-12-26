@@ -855,7 +855,7 @@ void refreshForView(StorageTexture& source, const GuestTextureResource& resource
 std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, std::uint32_t mip, std::uint64_t guestBytes = 0, bool written = false, std::optional<std::pair<std::uint32_t, std::uint32_t>> layers = std::nullopt);
 
 std::uint64_t heldBytes(const StorageTexture& image) {
-    return image.BudgetBytes();
+    return image.BudgetBytes() + image.SampleZeroBytes();
 }
 
 // Whether a sampled texture over `resource` can be a view of the surface's cached storage image
