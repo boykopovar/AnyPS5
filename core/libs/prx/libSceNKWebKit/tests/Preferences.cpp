@@ -50,16 +50,16 @@ struct BooleanCase {
     void (APS5_VABI *set)(const void*, bool);
     bool (APS5_VABI *get)(const void*);
     bool initial;
+    bool acceptsNull = false;
 };
 
 const BooleanCase booleanCases[]{
     {"AccessibilityObjectModelEnabled", WKPreferencesSetAccessibilityObjectModelEnabled, WKPreferencesGetAccessibilityObjectModelEnabled, false},
-    {"AriaReflectionEnabled", WKPreferencesSetAriaReflectionEnabled, WKPreferencesGetAriaReflectionEnabled, false},
+    {"AriaReflectionEnabled", WKPreferencesSetAriaReflectionEnabled, WKPreferencesGetAriaReflectionEnabled, true},
     {"IsITPDatabaseEnabled", WKPreferencesSetIsITPDatabaseEnabled, WKPreferencesGetIsITPDatabaseEnabled, false},
     {"IsNSURLSessionWebSocketEnabled", WKPreferencesSetIsNSURLSessionWebSocketEnabled, WKPreferencesGetIsNSURLSessionWebSocketEnabled, false},
     {"UseLegacyTextAlignPositionedElementBehavior", WKPreferencesSetUseLegacyTextAlignPositionedElementBehavior, WKPreferencesUseLegacyTextAlignPositionedElementBehavior, false},
     {"AVFoundationEnabled", WKPreferencesSetAVFoundationEnabled, WKPreferencesGetAVFoundationEnabled, false},
-    {"Accelerated2DCanvasEnabled", WKPreferencesSetAccelerated2DCanvasEnabled, WKPreferencesGetAccelerated2DCanvasEnabled, true},
     {"AcceleratedCompositingEnabled", WKPreferencesSetAcceleratedCompositingEnabled, WKPreferencesGetAcceleratedCompositingEnabled, true},
     {"AcceleratedDrawingEnabled", WKPreferencesSetAcceleratedDrawingEnabled, WKPreferencesGetAcceleratedDrawingEnabled, true},
     {"AggressiveTileRetentionEnabled", WKPreferencesSetAggressiveTileRetentionEnabled, WKPreferencesGetAggressiveTileRetentionEnabled, false},
@@ -76,7 +76,7 @@ const BooleanCase booleanCases[]{
     {"AuthorAndUserStylesEnabled", WKPreferencesSetAuthorAndUserStylesEnabled, WKPreferencesGetAuthorAndUserStylesEnabled, true},
     {"BackspaceKeyNavigationEnabled", WKPreferencesSetBackspaceKeyNavigationEnabled, WKPreferencesGetBackspaceKeyNavigationEnabled, true},
     {"BeaconAPIEnabled", WKPreferencesSetBeaconAPIEnabled, WKPreferencesGetBeaconAPIEnabled, true},
-    {"CSSOMViewScrollingAPIEnabled", WKPreferencesSetCSSOMViewScrollingAPIEnabled, WKPreferencesGetCSSOMViewScrollingAPIEnabled, false},
+    {"CSSOMViewScrollingAPIEnabled", WKPreferencesSetCSSOMViewScrollingAPIEnabled, WKPreferencesGetCSSOMViewScrollingAPIEnabled, true},
     {"CanvasUsesAcceleratedDrawing", WKPreferencesSetCanvasUsesAcceleratedDrawing, WKPreferencesGetCanvasUsesAcceleratedDrawing, true},
     {"CaptureAudioInGPUProcessEnabled", WKPreferencesSetCaptureAudioInGPUProcessEnabled, WKPreferencesGetCaptureAudioInGPUProcessEnabled, false},
     {"CaptureAudioInUIProcessEnabled", WKPreferencesSetCaptureAudioInUIProcessEnabled, WKPreferencesGetCaptureAudioInUIProcessEnabled, false},
@@ -120,7 +120,6 @@ const BooleanCase booleanCases[]{
     {"ImageControlsEnabled", WKPreferencesSetImageControlsEnabled, WKPreferencesGetImageControlsEnabled, false},
     {"InlineMediaPlaybackRequiresPlaysInlineAttribute", WKPreferencesSetInlineMediaPlaybackRequiresPlaysInlineAttribute, WKPreferencesGetInlineMediaPlaybackRequiresPlaysInlineAttribute, false},
     {"InspectorAdditionsEnabled", WKPreferencesSetInspectorAdditionsEnabled, WKPreferencesGetInspectorAdditionsEnabled, false},
-    {"InspectorUsesWebKitUserInterface", WKPreferencesSetInspectorUsesWebKitUserInterface, WKPreferencesGetInspectorUsesWebKitUserInterface, false},
     {"InteractiveFormValidationEnabled", WKPreferencesSetInteractiveFormValidationEnabled, WKPreferencesGetInteractiveFormValidationEnabled, true},
     {"IntersectionObserverEnabled", WKPreferencesSetIntersectionObserverEnabled, WKPreferencesGetIntersectionObserverEnabled, true},
     {"InvisibleMediaAutoplayPermitted", WKPreferencesSetInvisibleMediaAutoplayPermitted, WKPreferencesGetInvisibleMediaAutoplayPermitted, true},
@@ -172,7 +171,7 @@ const BooleanCase booleanCases[]{
     {"ScrollingPerformanceLoggingEnabled", WKPreferencesSetScrollingPerformanceLoggingEnabled, WKPreferencesGetScrollingPerformanceLoggingEnabled, false},
     {"SelectTrailingWhitespaceEnabled", WKPreferencesSetSelectTrailingWhitespaceEnabled, WKPreferencesGetSelectTrailingWhitespaceEnabled, false},
     {"SelectionPaintingWithoutSelectionGapsEnabled", WKPreferencesSetSelectionPaintingWithoutSelectionGapsEnabled, WKPreferencesGetSelectionPaintingWithoutSelectionGapsEnabled, false},
-    {"ServerTimingEnabled", WKPreferencesSetServerTimingEnabled, WKPreferencesGetServerTimingEnabled, true},
+    {"ServerTimingEnabled", WKPreferencesSetServerTimingEnabled, WKPreferencesGetServerTimingEnabled, false},
     {"ServiceControlsEnabled", WKPreferencesSetServiceControlsEnabled, WKPreferencesGetServiceControlsEnabled, false},
     {"ShouldAllowUserInstalledFonts", WKPreferencesSetShouldAllowUserInstalledFonts, WKPreferencesGetShouldAllowUserInstalledFonts, true},
     {"ShouldConvertPositionStyleOnCopy", WKPreferencesSetShouldConvertPositionStyleOnCopy, WKPreferencesGetShouldConvertPositionStyleOnCopy, false},
@@ -212,10 +211,20 @@ const BooleanCase booleanCases[]{
     {"WebAuthenticationEnabled", WKPreferencesSetWebAuthenticationEnabled, WKPreferencesGetWebAuthenticationEnabled, false},
     {"WebAuthenticationLocalAuthenticatorEnabled", WKPreferencesSetWebAuthenticationLocalAuthenticatorEnabled, WKPreferencesGetWebAuthenticationLocalAuthenticatorEnabled, false},
     {"WebGLEnabled", WKPreferencesSetWebGLEnabled, WKPreferencesGetWebGLEnabled, true},
-    {"WebRTCLegacyAPIEnabled", WKPreferencesSetWebRTCLegacyAPIEnabled, WKPreferencesGetWebRTCLegacyAPIEnabled, false},
     {"WebRTCMDNSICECandidatesEnabled", WKPreferencesSetWebRTCMDNSICECandidatesEnabled, WKPreferencesGetWebRTCMDNSICECandidatesEnabled, false},
     {"WebSecurityEnabled", WKPreferencesSetWebSecurityEnabled, WKPreferencesGetWebSecurityEnabled, true},
     {"WebShareEnabled", WKPreferencesSetWebShareEnabled, WKPreferencesGetWebShareEnabled, false},
+    {"AVFoundationNSURLSessionEnabled", WKPreferencesSetAVFoundationNSURLSessionEnabled, WKPreferencesGetAVFoundationNSURLSessionEnabled, false, true},
+    {"EncryptedMediaAPIEnabled", WKPreferencesSetEncryptedMediaAPIEnabled, WKPreferencesGetEncryptedMediaAPIEnabled, false},
+    {"JavaEnabled", WKPreferencesSetJavaEnabled, WKPreferencesGetJavaEnabled, true, true},
+    {"JavaEnabledForLocalFiles", WKPreferencesSetJavaEnabledForLocalFiles, WKPreferencesGetJavaEnabledForLocalFiles, true, true},
+    {"KeygenElementEnabled", WKPreferencesSetKeygenElementEnabled, WKPreferencesGetKeygenElementEnabled, false, true},
+    {"LoadsSiteIconsIgnoringImageLoadingPreference", WKPreferencesSetLoadsSiteIconsIgnoringImageLoadingPreference, WKPreferencesGetLoadsSiteIconsIgnoringImageLoadingPreference, false, true},
+    {"MediaSourceEnabled", WKPreferencesSetMediaSourceEnabled, WKPreferencesGetMediaSourceEnabled, false},
+    {"PaginateDuringLayoutEnabled", WKPreferencesSetPaginateDuringLayoutEnabled, WKPreferencesGetPaginateDuringLayoutEnabled, false, true},
+    {"RequestAnimationFrameEnabled", WKPreferencesSetRequestAnimationFrameEnabled, WKPreferencesGetRequestAnimationFrameEnabled, true, true},
+    {"SourceBufferChangeTypeEnabled", WKPreferencesSetSourceBufferChangeTypeEnabled, WKPreferencesGetSourceBufferChangeTypeEnabled, false},
+    {"SubpixelAntialiasedLayerTextEnabled", WKPreferencesSetSubpixelAntialiasedLayerTextEnabled, WKPreferencesGetSubpixelAntialiasedLayerTextEnabled, false, true},
 };
 
 void Booleans() {
@@ -234,6 +243,7 @@ void Booleans() {
             Require(entry.get(copy.Get()) == !value);
             Require(entry.get(preferences.Get()) == value);
         }
+        if (entry.acceptsNull) continue;
         RequireThrows<std::invalid_argument>([&] { entry.get(nullptr); });
         RequireThrows<std::invalid_argument>([&] { entry.set(nullptr, true); });
     }
@@ -250,6 +260,22 @@ void LegacyTabToLinks() {
 }
 
 void Deprecated() {
+    WKPreferencesSetAccelerated2DCanvasEnabled(nullptr, true);
+    Require(WKPreferencesGetAccelerated2DCanvasEnabled(nullptr) == false);
+    WKPreferencesSetAccelerated2DCanvasEnabled(nullptr, false);
+    Require(WKPreferencesGetAccelerated2DCanvasEnabled(nullptr) == false);
+    WKPreferencesSetApplicationChromeModeEnabled(nullptr, true);
+    Require(WKPreferencesGetApplicationChromeModeEnabled(nullptr) == false);
+    WKPreferencesSetApplicationChromeModeEnabled(nullptr, false);
+    Require(WKPreferencesGetApplicationChromeModeEnabled(nullptr) == false);
+    WKPreferencesSetInspectorUsesWebKitUserInterface(nullptr, true);
+    Require(WKPreferencesGetInspectorUsesWebKitUserInterface(nullptr) == false);
+    WKPreferencesSetInspectorUsesWebKitUserInterface(nullptr, false);
+    Require(WKPreferencesGetInspectorUsesWebKitUserInterface(nullptr) == false);
+    WKPreferencesSetWebRTCLegacyAPIEnabled(nullptr, true);
+    Require(WKPreferencesGetWebRTCLegacyAPIEnabled(nullptr) == false);
+    WKPreferencesSetWebRTCLegacyAPIEnabled(nullptr, false);
+    Require(WKPreferencesGetWebRTCLegacyAPIEnabled(nullptr) == false);
     WKPreferencesSetAVFoundationNSURLSessionEnabled(nullptr, true);
     Require(WKPreferencesGetAVFoundationNSURLSessionEnabled(nullptr) == true);
     WKPreferencesSetAVFoundationNSURLSessionEnabled(nullptr, false);
@@ -488,13 +514,58 @@ void Strings() {
     }
 }
 
+void FeatureLists() {
+    const auto start = Create();
+    for (const auto* key : {
+        u"CSS3DTransformInteroperabilityEnabled", u"CSSColorMixEnabled", u"CSSContainerQueriesEnabled",
+        u"CSSCounterStyleAtRulesEnabled", u"CSSCustomPropertiesAndValuesEnabled",
+        u"CSSGradientInterpolationColorSpacesEnabled", u"CSSMotionPathEnabled", u"CSSRelativeColorSyntaxEnabled",
+        u"InertAttributeEnabled", u"LazyIframeLoadingEnabled", u"LineHeightUnitsEnabled",
+        u"LiveRangeSelectionEnabled", u"OverflowClipEnabled", u"OverscrollBehaviorEnabled",
+        u"PerformanceResourceTimingSensitivePropertiesEnabled", u"RequestSubmitEnabled",
+        u"ScrollToTextFragmentEnabled", u"SharedWorkerEnabled", u"WebAnimationsCompositeOperationsEnabled",
+        u"WebAnimationsMutableTimelinesEnabled"})
+        Require(!start->GetBool(key));
+    const auto change = [&](const char16_t* key, bool experimental) {
+        auto preferences = Create();
+        auto name = NKWebKit::Make<NKWebKit::String>(std::u16string(key));
+        const auto set = experimental ? WKPreferencesSetExperimentalFeatureForKey : WKPreferencesSetInternalDebugFeatureForKey;
+        set(preferences.Get(), !start->GetBool(key), name.Get());
+        return preferences->GetBool(key) != start->GetBool(key);
+    };
+    for (const auto* key : {
+        u"CoreMathMLEnabled", u"FTPEnabled", u"IsFirstPartyWebsiteDataRemovalDisabled",
+        u"IsSameSiteStrictEnforcementEnabled", u"IsThirdPartyCookieBlockingDisabled", u"LinkSanitizerEnabled",
+        u"PageAtRuleSupportEnabled", u"PassiveWheelListenersAsDefaultOnDocument",
+        u"PreferPageRenderingUpdatesNear60FPSEnabled", u"PrivateClickMeasurementDebugModeEnabled",
+        u"RequestIdleCallbackEnabled", u"SpringTimingFunctionEnabled", u"UserGesturePromisePropagationEnabled"})
+        Require(change(key, true) && !change(key, false));
+    for (const auto* key : {
+        u"IsFirstPartyWebsiteDataRemovalLiveOnTestingEnabled", u"IsFirstPartyWebsiteDataRemovalReproTestingEnabled",
+        u"LineHeightUnitsEnabled", u"LiveRangeSelectionEnabled", u"SelectionFlippingEnabled"})
+        Require(!change(key, true) && change(key, false));
+    for (const auto* key : {
+        u"DisplayListDrawingEnabled", u"LegacyLineLayoutVisualCoverageEnabled",
+        u"WebAnimationsCSSIntegrationEnabled", u"WebAnimationsEnabled"})
+        Require(!change(key, true) && !change(key, false));
+}
+
 void Features() {
     auto preferences = Create();
     auto javascript = NKWebKit::Make<NKWebKit::String>(std::u16string(u"JavaScriptEnabled"));
     WKPreferencesSetExperimentalFeatureForKey(preferences.Get(), false, javascript.Get());
-    Require(!WKPreferencesGetJavaScriptEnabled(preferences.Get()));
-    WKPreferencesSetInternalDebugFeatureForKey(preferences.Get(), true, javascript.Get());
+    WKPreferencesSetInternalDebugFeatureForKey(preferences.Get(), false, javascript.Get());
     Require(WKPreferencesGetJavaScriptEnabled(preferences.Get()));
+    auto experimental = NKWebKit::Make<NKWebKit::String>(std::u16string(u"HighlightAPIEnabled"));
+    WKPreferencesSetInternalDebugFeatureForKey(preferences.Get(), true, experimental.Get());
+    Require(!WKPreferencesGetHighlightAPIEnabled(preferences.Get()));
+    WKPreferencesSetExperimentalFeatureForKey(preferences.Get(), true, experimental.Get());
+    Require(WKPreferencesGetHighlightAPIEnabled(preferences.Get()));
+    auto internal = NKWebKit::Make<NKWebKit::String>(std::u16string(u"FullScreenEnabled"));
+    WKPreferencesSetExperimentalFeatureForKey(preferences.Get(), true, internal.Get());
+    Require(!WKPreferencesGetFullScreenEnabled(preferences.Get()));
+    WKPreferencesSetInternalDebugFeatureForKey(preferences.Get(), true, internal.Get());
+    Require(WKPreferencesGetFullScreenEnabled(preferences.Get()));
     auto disabled = NKWebKit::Make<NKWebKit::String>(std::u16string(u"WebAudioEnabled"));
     WKPreferencesSetWebAudioEnabled(preferences.Get(), true);
     WKPreferencesSetExperimentalFeatureForKey(preferences.Get(), false, disabled.Get());
@@ -511,25 +582,31 @@ void Features() {
     WKPreferencesSetStorageAccessAPIEnabled(preferences.Get(), false);
     WKPreferencesSetHighlightAPIEnabled(preferences.Get(), false);
     WKPreferencesSetAcceleratedDrawingEnabled(preferences.Get(), false);
-    Require(!WKPreferencesGetApplicationChromeModeEnabled(preferences.Get()));
-    WKPreferencesSetApplicationChromeModeEnabled(preferences.Get(), true);
-    Require(WKPreferencesGetApplicationChromeModeEnabled(preferences.Get()));
-    RequireThrows<std::invalid_argument>([&] { WKPreferencesSetApplicationChromeModeEnabled(nullptr, true); });
-    RequireThrows<std::invalid_argument>([&] { WKPreferencesGetApplicationChromeModeEnabled(nullptr); });
+    WKPreferencesSetAriaReflectionEnabled(preferences.Get(), false);
+    WKPreferencesSetCSSOMViewScrollingAPIEnabled(preferences.Get(), false);
+    WKPreferencesSetKeygenElementEnabled(preferences.Get(), true);
     WKPreferencesSetCompositingBordersVisible(preferences.Get(), true);
     WKPreferencesSetFullScreenEnabled(preferences.Get(), true);
+    WKPreferencesSetFrameFlatteningEnabled(preferences.Get(), true);
+    WKPreferencesSetSimpleLineLayoutEnabled(preferences.Get(), false);
+    WKPreferencesSetRequestAnimationFrameEnabled(preferences.Get(), false);
+    WKPreferencesSetWebGLEnabled(preferences.Get(), false);
     WKPreferencesSetDefaultFontSize(preferences.Get(), 23);
     WKPreferencesEnableAllExperimentalFeatures(preferences.Get());
-    Require(WKPreferencesGetStorageAccessAPIEnabled(preferences.Get()));
-    Require(WKPreferencesGetHighlightAPIEnabled(preferences.Get()));
+    Require(!WKPreferencesGetStorageAccessAPIEnabled(preferences.Get()) && !WKPreferencesGetWebGLEnabled(preferences.Get()));
+    Require(WKPreferencesGetHighlightAPIEnabled(preferences.Get()) && WKPreferencesGetServerTimingEnabled(preferences.Get()));
     Require(!WKPreferencesGetAcceleratedDrawingEnabled(preferences.Get()));
+    Require(!WKPreferencesGetAriaReflectionEnabled(preferences.Get()) && !WKPreferencesGetCSSOMViewScrollingAPIEnabled(preferences.Get()));
     Require(WKPreferencesGetFullScreenEnabled(preferences.Get()));
     Require(WKPreferencesGetDefaultFontSize(preferences.Get()) == 23);
     WKPreferencesResetAllInternalDebugFeatures(preferences.Get());
-    Require(WKPreferencesGetAcceleratedDrawingEnabled(preferences.Get()));
-    Require(!WKPreferencesGetCompositingBordersVisible(preferences.Get()));
-    Require(WKPreferencesGetHighlightAPIEnabled(preferences.Get()));
-    Require(WKPreferencesGetFullScreenEnabled(preferences.Get()));
+    Require(!WKPreferencesGetAcceleratedDrawingEnabled(preferences.Get()) && !WKPreferencesGetRequestAnimationFrameEnabled(preferences.Get()));
+    Require(WKPreferencesGetAriaReflectionEnabled(preferences.Get()) && WKPreferencesGetCSSOMViewScrollingAPIEnabled(preferences.Get()));
+    Require(!WKPreferencesGetKeygenElementEnabled(preferences.Get()));
+    Require(WKPreferencesGetCompositingBordersVisible(preferences.Get()));
+    Require(WKPreferencesGetHighlightAPIEnabled(preferences.Get()) && WKPreferencesGetServerTimingEnabled(preferences.Get()));
+    Require(!WKPreferencesGetFullScreenEnabled(preferences.Get()) && !WKPreferencesGetFrameFlatteningEnabled(preferences.Get()));
+    Require(WKPreferencesGetSimpleLineLayoutEnabled(preferences.Get()));
     WKPreferencesSetJavaScriptEnabled(preferences.Get(), false);
     WKPreferencesResetTestRunnerOverrides(preferences.Get());
     Require(!WKPreferencesGetJavaScriptEnabled(preferences.Get()));
@@ -558,7 +635,7 @@ void DialogElementFeatureKey() {
     Require(WKPreferencesGetDialogElementEnabled(preferences.Get()));
 }
 
-void CreationAndUnknownDefaults() {
+void Creation() {
     auto identifier = NKWebKit::Make<NKWebKit::String>(std::u16string(u"shared identifier"));
     auto first = NKWebKit::Retained<NKWebKit::Preferences>::Adopt(NKWebKit::Cast<NKWebKit::Preferences>(
         WKPreferencesCreateWithIdentifier(identifier.Get()), __func__));
@@ -577,51 +654,30 @@ void CreationAndUnknownDefaults() {
     RequireThrows<std::invalid_argument>([] { WKPreferencesCreateCopy(nullptr); });
     RequireThrows<std::invalid_argument>([&] { WKPreferencesCreateWithIdentifier(first.Get()); });
     RequireThrows<std::invalid_argument>([&] { WKPreferencesGetJavaScriptEnabled(identifier.Get()); });
-    RequireThrows<std::runtime_error>([&] { WKPreferencesGetMediaSourceEnabled(second.Get()); });
-    WKPreferencesSetMediaSourceEnabled(second.Get(), false);
-    Require(!WKPreferencesGetMediaSourceEnabled(second.Get()));
-    WKPreferencesSetMediaSourceEnabled(second.Get(), true);
-    Require(WKPreferencesGetMediaSourceEnabled(second.Get()));
-    auto copyMediaSourceEnabled = Copy(second.Get());
-    Require(WKPreferencesGetMediaSourceEnabled(copyMediaSourceEnabled.Get()));
-    RequireThrows<std::runtime_error>([&] { WKPreferencesGetEncryptedMediaAPIEnabled(second.Get()); });
-    WKPreferencesSetEncryptedMediaAPIEnabled(second.Get(), false);
-    Require(!WKPreferencesGetEncryptedMediaAPIEnabled(second.Get()));
-    WKPreferencesSetEncryptedMediaAPIEnabled(second.Get(), true);
-    Require(WKPreferencesGetEncryptedMediaAPIEnabled(second.Get()));
-    auto copyEncryptedMediaAPIEnabled = Copy(second.Get());
-    Require(WKPreferencesGetEncryptedMediaAPIEnabled(copyEncryptedMediaAPIEnabled.Get()));
-    RequireThrows<std::runtime_error>([&] { WKPreferencesGetSourceBufferChangeTypeEnabled(second.Get()); });
-    WKPreferencesSetSourceBufferChangeTypeEnabled(second.Get(), false);
-    Require(!WKPreferencesGetSourceBufferChangeTypeEnabled(second.Get()));
-    WKPreferencesSetSourceBufferChangeTypeEnabled(second.Get(), true);
-    Require(WKPreferencesGetSourceBufferChangeTypeEnabled(second.Get()));
-    auto copySourceBufferChangeTypeEnabled = Copy(second.Get());
-    Require(WKPreferencesGetSourceBufferChangeTypeEnabled(copySourceBufferChangeTypeEnabled.Get()));
-    auto sourceKey = NKWebKit::Make<NKWebKit::String>(std::u16string(u"SourceBufferChangeTypeEnabled"));
-    RequireThrows<std::runtime_error>([&] { WKPreferencesSetExperimentalFeatureForKey(second.Get(), false, sourceKey.Get()); });
-    auto mediaKey = NKWebKit::Make<NKWebKit::String>(std::u16string(u"MediaSourceEnabled"));
-    WKPreferencesSetExperimentalFeatureForKey(first.Get(), false, mediaKey.Get());
-    Require(!WKPreferencesGetMediaSourceEnabled(first.Get()));
-    auto copiedUnknown = Copy(anonymous.Get());
-    RequireThrows<std::runtime_error>([&] { WKPreferencesGetMediaSourceEnabled(copiedUnknown.Get()); });
+}
+
+void MediaFeatureKeys() {
+    auto preferences = Create();
+    const auto enable = [&](const char16_t* key) {
+        const auto name = NKWebKit::Make<NKWebKit::String>(std::u16string(key));
+        WKPreferencesSetExperimentalFeatureForKey(preferences.Get(), true, name.Get());
+        WKPreferencesSetInternalDebugFeatureForKey(preferences.Get(), true, name.Get());
+    };
+    enable(u"EncryptedMediaAPIEnabled");
+    enable(u"SourceBufferChangeTypeEnabled");
+    enable(u"WebMParserEnabled");
+    WKPreferencesEnableAllExperimentalFeatures(preferences.Get());
+    Require(!WKPreferencesGetEncryptedMediaAPIEnabled(preferences.Get()));
+    Require(!WKPreferencesGetSourceBufferChangeTypeEnabled(preferences.Get()));
+    Require(!preferences->GetBool(u"WebMParserEnabled"));
 }
 
 void Accelerated2DCanvas() {
     auto preferences = Create();
-    Require(WKPreferencesGetAccelerated2DCanvasEnabled(preferences.Get()));
-    Require(WKPreferencesGetCanvasUsesAcceleratedDrawing(preferences.Get()));
-
     WKPreferencesSetAccelerated2DCanvasEnabled(preferences.Get(), false);
-    Require(!WKPreferencesGetAccelerated2DCanvasEnabled(preferences.Get()));
-    Require(!WKPreferencesGetCanvasUsesAcceleratedDrawing(preferences.Get()));
-
-    WKPreferencesSetCanvasUsesAcceleratedDrawing(preferences.Get(), true);
-    Require(WKPreferencesGetAccelerated2DCanvasEnabled(preferences.Get()));
     Require(WKPreferencesGetCanvasUsesAcceleratedDrawing(preferences.Get()));
-
-    RequireThrows<std::invalid_argument>([&] { WKPreferencesGetAccelerated2DCanvasEnabled(nullptr); });
-    RequireThrows<std::invalid_argument>([&] { WKPreferencesSetAccelerated2DCanvasEnabled(nullptr, true); });
+    WKPreferencesSetAccelerated2DCanvasEnabled(preferences.Get(), true);
+    Require(!WKPreferencesGetAccelerated2DCanvasEnabled(preferences.Get()));
 }
 
 }
@@ -634,7 +690,9 @@ int main() {
     Numeric();
     Strings();
     Features();
+    FeatureLists();
     DialogElementFeatureKey();
-    CreationAndUnknownDefaults();
-    std::puts("WKPreferences: defaults, boolean round trips, deprecated APIs, numeric boundaries, Unicode/null strings, copies, features and unknown media defaults passed");
+    Creation();
+    MediaFeatureKeys();
+    std::puts("WKPreferences: defaults, boolean round trips, deprecated APIs, numeric boundaries, Unicode/null strings, copies and features passed");
 }

@@ -1,0 +1,9 @@
+# libSceNKWebKit
+
+## change [Media preferences]
+
+- [Media preferences](../../../core/libs/prx/libSceNKWebKit/src/Preferences.cpp) (libSceNKWebKit) - the start values of `MediaSourceEnabled`, `EncryptedMediaAPIEnabled` and `SourceBufferChangeTypeEnabled` depend on build options that are unknown. From 9.00 on they throw until a value is set. In every other program all three start false: only without media source does `requiresTextTrackRepresentation` sit in virtual slot 91 of `MediaPlayerPrivateInterface`, where [#23471](https://github.com/boykopovar/AnyPS5/pull/23471) read it from a module that fits upstream 613. The PS5 3.20 names in [LegacyExports.hpp](../../../core/libs/prx/libSceNKWebKit/include/LegacyExports.hpp) hold `SourceBuffer` and `JSSourceBuffer` functions, which upstream compiles only with media source, so there it would start on; `platformDefaultMediaSourceEnabled` returns true for every program. Closes when: compared with a console module.
+
+## add Functional
+
+- [Preference defaults](../../../core/libs/prx/libSceNKWebKit/src/Preferences.cpp) (libSceNKWebKit) - console overrides are unverified. A program gets the start values and feature lists, also of keys without a getter, of the WebKit Sony published for its SDK version: 616.1.27 from 9.00, otherwise 613.1.17. Older WebKits are not served yet. A console takes the module from its system, not from the program: this choice is a rule of this library. The values were read from PC builds of 613.1.17 and 616.1.27. Seven getters whose key 613.1.17 lacks and sixteen whose key 616.1.27 lacks, such as `WebAnimations`, keep the old start value. `WKPreferencesGetAccelerated2DCanvasEnabled` and `WKPreferencesGetApplicationChromeModeEnabled` return 0, as [#13936](https://github.com/boykopovar/AnyPS5/pull/13936) read from a module. Pairs that one version made constant accept null in every program, which the others dereference. Closes when: compared with a console module.

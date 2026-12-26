@@ -1,459 +1,511 @@
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace NKWebKit {
 namespace {
 
-enum class FeatureKind { None, Boolean, Testable, Internal, Unverified };
+enum class FeatureKind { None, Boolean, Experimental, Internal, Unverified };
 
-struct Definition {
+struct Default {
     Preferences::Value value;
     FeatureKind feature;
 };
 
+class Definition {
+public:
+    Definition(Preferences::Value value, FeatureKind feature) : v613{value, feature}, v616{std::move(value), feature} {}
+    Definition(Default v613, Default v616) : v613(std::move(v613)), v616(std::move(v616)) {}
+
+    const Default& OfProgram() const {
+        return ProgramWebKitVersion() == WebKitVersion::V616 ? v616 : v613;
+    }
+
+private:
+    Default v613;
+    Default v616;
+};
+
 const std::map<std::u16string_view, Definition, std::less<>>& Definitions() {
+    using enum FeatureKind;
     static const std::map<std::u16string_view, Definition, std::less<>> definitions{
-        {u"AbortSignalAnyOperationEnabled", {false, FeatureKind::Testable}},
-        {u"AcceleratedCompositingEnabled", {true, FeatureKind::Boolean}},
-        {u"AcceleratedCompositingForFixedPositionEnabled", {false, FeatureKind::Boolean}},
-        {u"AcceleratedDrawingEnabled", {true, FeatureKind::Internal}},
-        {u"AccentColorEnabled", {false, FeatureKind::Testable}},
-        {u"AccessHandleEnabled", {false, FeatureKind::Testable}},
-        {u"AccessibilityObjectModelEnabled", {false, FeatureKind::Testable}},
-        {u"AggressiveTileRetentionEnabled", {false, FeatureKind::Boolean}},
-        {u"AllowContentSecurityPolicySourceStarToMatchAnyProtocol", {false, FeatureKind::Boolean}},
-        {u"AllowCrossOriginSubresourcesToAskForCredentials", {false, FeatureKind::Boolean}},
-        {u"AllowDisplayOfInsecureContent", {false, FeatureKind::Boolean}},
-        {u"AllowFileAccessFromFileURLs", {false, FeatureKind::Boolean}},
-        {u"AllowMediaContentTypesRequiringHardwareSupportAsFallback", {false, FeatureKind::Boolean}},
-        {u"AllowMultiElementImplicitSubmission", {false, FeatureKind::Boolean}},
-        {u"AllowRunningOfInsecureContent", {false, FeatureKind::Boolean}},
-        {u"AllowSettingAnyXHRHeaderFromFileURLs", {false, FeatureKind::Boolean}},
-        {u"AllowTopNavigationToDataURLs", {false, FeatureKind::Boolean}},
-        {u"AllowUniversalAccessFromFileURLs", {false, FeatureKind::Boolean}},
-        {u"AllowsInlineMediaPlayback", {true, FeatureKind::Boolean}},
-        {u"AllowsInlineMediaPlaybackAfterFullscreen", {false, FeatureKind::Boolean}},
-        {u"AllowsPictureInPictureMediaPlayback", {false, FeatureKind::Boolean}},
-        {u"AnimatedImageAsyncDecodingEnabled", {true, FeatureKind::Boolean}},
-        {u"AppBadgeEnabled", {false, FeatureKind::Internal}},
-        {u"ApplicationChromeModeEnabled", {false, FeatureKind::Boolean}},
-        {u"AppleMailPaginationQuirkEnabled", {false, FeatureKind::Boolean}},
-                {u"AriaReflectionEnabled", {false, FeatureKind::Testable}},
-        {u"AriaReflectionForElementReferencesEnabled", {true, FeatureKind::Testable}},
-        {u"AspectRatioEnabled", {true, FeatureKind::Testable}},
-        {u"AspectRatioOfImgFromWidthAndHeightEnabled", {true, FeatureKind::Testable}},
-        {u"AsyncClipboardAPIEnabled", {false, FeatureKind::Testable}},
-        {u"AsyncFrameScrollingEnabled", {true, FeatureKind::Internal}},
-        {u"AsyncOverflowScrollingEnabled", {true, FeatureKind::Internal}},
-        {u"AsynchronousSpellCheckingEnabled", {false, FeatureKind::Boolean}},
-        {u"AudioControlsScaleWithPageZoom", {true, FeatureKind::Boolean}},
-        {u"AudioDescriptionsEnabled", {false, FeatureKind::Testable}},
-        {u"AuthorAndUserStylesEnabled", {true, FeatureKind::Boolean}},
-        {u"AutomaticLiveResizeEnabled", {false, FeatureKind::Internal}},
-        {u"BackspaceKeyNavigationEnabled", {true, FeatureKind::Boolean}},
-        {u"BeaconAPIEnabled", {true, FeatureKind::Testable}},
-        {u"BlobRegistryTopOriginPartitioningEnabled", {false, FeatureKind::Internal}},
-        {u"BroadcastChannelEnabled", {true, FeatureKind::Testable}},
-        {u"BroadcastChannelOriginPartitioningEnabled", {true, FeatureKind::Testable}},
-        {u"CSS3DTransformInteroperabilityEnabled", {true, FeatureKind::Testable}},
-        {u"CSSCascadeLayersEnabled", {true, FeatureKind::Testable}},
-        {u"CSSColor4", {true, FeatureKind::Testable}},
-        {u"CSSColorContrastEnabled", {false, FeatureKind::Testable}},
-        {u"CSSColorMixEnabled", {true, FeatureKind::Testable}},
-        {u"CSSContainIntrinsicSizeEnabled", {true, FeatureKind::Testable}},
-        {u"CSSContainerQueriesEnabled", {true, FeatureKind::Testable}},
-        {u"CSSContainmentEnabled", {true, FeatureKind::Testable}},
-        {u"CSSContentVisibilityEnabled", {false, FeatureKind::Testable}},
-        {u"CSSCounterStyleAtRuleImageSymbolsEnabled", {false, FeatureKind::Testable}},
-        {u"CSSCounterStyleAtRulesEnabled", {true, FeatureKind::Testable}},
-        {u"CSSCustomPropertiesAndValuesEnabled", {true, FeatureKind::Testable}},
-        {u"CSSFontFaceSizeAdjustEnabled", {true, FeatureKind::Testable}},
-        {u"CSSGradientInterpolationColorSpacesEnabled", {true, FeatureKind::Testable}},
-        {u"CSSGradientPremultipliedAlphaInterpolationEnabled", {true, FeatureKind::Testable}},
-        {u"CSSIndividualTransformPropertiesEnabled", {true, FeatureKind::Testable}},
-        {u"CSSInputSecurityEnabled", {false, FeatureKind::Testable}},
-        {u"CSSMarginTrimEnabled", {true, FeatureKind::Testable}},
-        {u"CSSMotionPathEnabled", {true, FeatureKind::Testable}},
-        {u"CSSNestingEnabled", {true, FeatureKind::Testable}},
-        {u"CSSOMViewScrollingAPIEnabled", {false, FeatureKind::Testable}},
-        {u"CSSOMViewSmoothScrollingEnabled", {false, FeatureKind::Testable}},
-        {u"CSSRelativeColorSyntaxEnabled", {true, FeatureKind::Testable}},
-        {u"CSSRhythmicSizingEnabled", {false, FeatureKind::Testable}},
-        {u"CSSScrollAnchoringEnabled", {false, FeatureKind::Testable}},
-        {u"CSSScrollbarColorEnabled", {false, FeatureKind::Testable}},
-        {u"CSSScrollbarGutterEnabled", {false, FeatureKind::Testable}},
-        {u"CSSScrollbarWidthEnabled", {false, FeatureKind::Testable}},
-        {u"CSSTextAlignLastEnabled", {true, FeatureKind::Testable}},
-        {u"CSSTextBoxTrimEnabled", {false, FeatureKind::Testable}},
-        {u"CSSTextGroupAlignEnabled", {false, FeatureKind::Testable}},
-        {u"CSSTextJustifyEnabled", {false, FeatureKind::Testable}},
-        {u"CSSTextSpacingEnabled", {false, FeatureKind::Testable}},
-        {u"CSSTextUnderlinePositionLeftRightEnabled", {false, FeatureKind::Internal}},
-        {u"CSSTextWrapNewValuesEnabled", {false, FeatureKind::Testable}},
-        {u"CSSTypedOMColorEnabled", {false, FeatureKind::Testable}},
-        {u"CSSTypedOMEnabled", {true, FeatureKind::Testable}},
-        {u"CSSWhiteSpaceLonghandsEnabled", {false, FeatureKind::Testable}},
-        {u"CSSWordBreakAutoEnabled", {false, FeatureKind::Testable}},
-        {u"CacheAPIEnabled", {true, FeatureKind::Boolean}},
-        {u"CanvasColorSpaceEnabled", {false, FeatureKind::Testable}},
-        {u"CanvasFiltersEnabled", {false, FeatureKind::Internal}},
-        {u"CanvasUsesAcceleratedDrawing", {true, FeatureKind::Boolean}},
-        {u"CaretBrowsingEnabled", {false, FeatureKind::Boolean}},
-        {u"ClearSiteDataHTTPHeaderEnabled", {true, FeatureKind::Testable}},
-        {u"ClientBadgeEnabled", {false, FeatureKind::Internal}},
-        {u"ColorFilterEnabled", {false, FeatureKind::Boolean}},
-        {u"CompositingBordersVisible", {false, FeatureKind::Internal}},
-        {u"CompositingRepaintCountersVisible", {false, FeatureKind::Internal}},
-        {u"CompressionStreamEnabled", {true, FeatureKind::Testable}},
-        {u"ConstantPropertiesEnabled", {true, FeatureKind::Boolean}},
-        {u"ConstructableStylesheetsEnabled", {true, FeatureKind::Testable}},
-        {u"ContactPickerAPIEnabled", {false, FeatureKind::Testable}},
-        {u"ContentDispositionAttachmentSandboxEnabled", {false, FeatureKind::Boolean}},
-        {u"CookieConsentAPIEnabled", {false, FeatureKind::Internal}},
-        {u"CookieEnabled", {true, FeatureKind::Boolean}},
-        {u"CookieStoreAPIEnabled", {false, FeatureKind::Testable}},
-        {u"CoreMathMLEnabled", {false, FeatureKind::Internal}},
-        {u"CrossOriginEmbedderPolicyEnabled", {true, FeatureKind::Testable}},
-        {u"CrossOriginOpenerPolicyEnabled", {true, FeatureKind::Testable}},
-        {u"CursiveFontFamily", {Preferences::StringValue{u"Comic Sans MS"}, FeatureKind::None}},
-        {u"CustomPasteboardDataEnabled", {false, FeatureKind::Boolean}},
-        {u"DNSPrefetchingEnabled", {false, FeatureKind::Boolean}},
-        {u"DOMPasteAccessRequestsEnabled", {false, FeatureKind::Internal}},
-        {u"DOMPasteAllowed", {false, FeatureKind::Boolean}},
-        {u"DOMTestingAPIsEnabled", {false, FeatureKind::Internal}},
-        {u"DOMTimersThrottlingEnabled", {true, FeatureKind::Boolean}},
-        {u"DataTransferItemsEnabled", {false, FeatureKind::Boolean}},
-        {u"DatabasesEnabled", {true, FeatureKind::Boolean}},
-        {u"DeferredCSSParserEnabled", {false, FeatureKind::Boolean}},
-        {u"DeclarativeShadowDOMEnabled", {true, FeatureKind::Testable}},
-        {u"DeclarativeShadowDOMInDOMParserEnabled", {false, FeatureKind::Testable}},
-        {u"DefaultARIAForCustomElementsEnabled", {true, FeatureKind::Testable}},
-        {u"DefaultFixedFontSize", {double{13}, FeatureKind::None}},
-        {u"DefaultFontSize", {double{16}, FeatureKind::None}},
-        {u"DefaultTextEncodingName", {Preferences::StringValue{u"ISO-8859-1"}, FeatureKind::None}},
-        {u"DeprecateRSAESPKCSWebCryptoEnabled", {true, FeatureKind::Testable}},
-        {u"DeprecationReportingEnabled", {false, FeatureKind::Testable}},
-        {u"DeferredCSSParserEnabled", {false, FeatureKind::Boolean}},
-        {u"DeveloperExtrasEnabled", {false, FeatureKind::Boolean}},
-        {u"DeviceHeight", {std::uint32_t{0}, FeatureKind::None}},
-        {u"DeviceWidth", {std::uint32_t{0}, FeatureKind::None}},
-        {u"DiagnosticLoggingEnabled", {false, FeatureKind::Boolean}},
-        {u"DialogElementEnabled", {true, FeatureKind::Testable}},
-        {u"DirPseudoEnabled", {true, FeatureKind::Testable}},
-        {u"DirectoryUploadEnabled", {false, FeatureKind::Boolean}},
-        {u"DisabledAdaptationsMetaTagEnabled", {false, FeatureKind::Boolean}},
-        {u"DisallowSyncXHRDuringPageDismissalEnabled", {true, FeatureKind::Testable}},
-        {u"DisplayListDrawingEnabled", {false, FeatureKind::Internal}},
-        {u"DoNotTrackEnabled", {false, FeatureKind::Boolean}},
-        {u"EditableLinkBehavior", {std::uint32_t{4}, FeatureKind::None}},
-        {u"EmbedElementEnabled", {true, FeatureKind::Testable}},
-        {u"EnableInheritURIQueryComponent", {false, FeatureKind::Boolean}},
-        {u"EncryptedMediaAPIEnabled", {std::monostate{}, FeatureKind::Unverified}},
-        {u"EnterKeyHintEnabled", {false, FeatureKind::Internal}},
-        {u"EnumeratingAllNetworkInterfacesEnabled", {false, FeatureKind::Internal}},
-        {u"EnumeratingVisibleNetworkInterfacesEnabled", {false, FeatureKind::Internal}},
-        {u"EventHandlerDrivenSmoothKeyboardScrollingEnabled", {false, FeatureKind::Internal}},
-        {u"ExtendedAudioDescriptionsEnabled", {false, FeatureKind::Testable}},
-        {u"FTPDirectoryTemplatePath", {Preferences::StringValue{u""}, FeatureKind::None}},
-        {u"FTPEnabled", {false, FeatureKind::Boolean}},
-        {u"FantasyFontFamily", {Preferences::StringValue{u"Impact"}, FeatureKind::None}},
-        {u"FetchAPIEnabled", {true, FeatureKind::Testable}},
-        {u"FetchAPIKeepAliveEnabled", {true, FeatureKind::Testable}},
-        {u"FetchMetadataEnabled", {true, FeatureKind::Testable}},
-        {u"FetchPriorityEnabled", {false, FeatureKind::Testable}},
-        {u"FileReaderAPIEnabled", {true, FeatureKind::Boolean}},
-        {u"FileSystemAccessEnabled", {false, FeatureKind::Testable}},
-        {u"FixedFontFamily", {Preferences::StringValue{u"Courier New"}, FeatureKind::None}},
-        {u"FlexFormattingContextIntegrationEnabled", {false, FeatureKind::Internal}},
-        {u"FocusVisibleEnabled", {true, FeatureKind::Testable}},
-        {u"ForceCompositingMode", {false, FeatureKind::Boolean}},
-        {u"ForceFTPDirectoryListings", {false, FeatureKind::Boolean}},
-        {u"ForceWebGLUsesLowPower", {false, FeatureKind::Boolean}},
-        {u"FormAssociatedCustomElementsEnabled", {true, FeatureKind::Testable}},
-        {u"FrameFlatteningEnabled", {false, FeatureKind::Boolean}},
-        {u"FullScreenEnabled", {false, FeatureKind::Boolean}},
-        {u"FullscreenRequirementForScreenOrientationLockingEnabled", {true, FeatureKind::Boolean}},
-        {u"GenericCueAPIEnabled", {true, FeatureKind::Testable}},
-        {u"GoogleAntiFlickerOptimizationQuirkEnabled", {true, FeatureKind::Testable}},
-        {u"HTTPEquivEnabled", {true, FeatureKind::Testable}},
-        {u"HasPseudoClassEnabled", {true, FeatureKind::Testable}},
-        {u"HiddenPageCSSAnimationSuspensionEnabled", {false, FeatureKind::Boolean}},
-        {u"HiddenPageDOMTimerThrottlingAutoIncreases", {false, FeatureKind::Boolean}},
-        {u"HiddenPageDOMTimerThrottlingEnabled", {false, FeatureKind::Boolean}},
-        {u"HighlightAPIEnabled", {false, FeatureKind::Testable}},
-        {u"HyperlinkAuditingEnabled", {true, FeatureKind::Boolean}},
-        {u"ICECandidateFilteringEnabled", {true, FeatureKind::Internal}},
-        {u"ImperativeSlotAPIEnabled", {true, FeatureKind::Testable}},
-        {u"InactiveMediaCaptureSteamRepromptIntervalInMinutes", {double{10}, FeatureKind::None}},
-        {u"IncompleteImageBorderEnabled", {false, FeatureKind::Boolean}},
-        {u"IncrementalRenderingSuppressionTimeout", {double{5}, FeatureKind::None}},
-        {u"IndexedDBAPIEnabled", {true, FeatureKind::Boolean}},
-        {u"IndexedDBAPIExposeIndexedDBToWindowOrWorkerEnabled", {false, FeatureKind::Internal}},
-        {u"InertAttributeEnabled", {true, FeatureKind::Testable}},
-        {u"InlineFormattingContextIntegrationEnabled", {true, FeatureKind::Testable}},
-        {u"InlineMediaPlaybackRequiresPlaysInlineAttribute", {false, FeatureKind::Boolean}},
-        {u"InspectorAdditionsEnabled", {false, FeatureKind::Boolean}},
-        {u"InlinePredictionsEnabled", {false, FeatureKind::Boolean}},
-        {u"InspectorAttachedHeight", {std::uint32_t{500}, FeatureKind::None}},
-        {u"InspectorAttachedWidth", {std::uint32_t{750}, FeatureKind::None}},
-        {u"InspectorAttachmentSide", {std::uint32_t{0}, FeatureKind::None}},
-        {u"InspectorStartsAttached", {true, FeatureKind::Boolean}},
-        {u"InspectorWindowFrame", {Preferences::StringValue{u""}, FeatureKind::None}},
-        {u"InspectorUsesWebKitUserInterface", {false, FeatureKind::Boolean}},
-        {u"InteractionRegionInlinePadding", {double{4}, FeatureKind::None}},
-        {u"InteractionRegionMinimumCornerRadius", {double{8}, FeatureKind::None}},
-        {u"InspectorAdditionsEnabled", {false, FeatureKind::Boolean}},
-        {u"InteractiveFormValidationEnabled", {true, FeatureKind::Boolean}},
-        {u"IntersectionObserverEnabled", {true, FeatureKind::Testable}},
-        {u"InvisibleAutoplayNotPermitted", {false, FeatureKind::Boolean}},
-        {u"IsFirstPartyWebsiteDataRemovalDisabled", {false, FeatureKind::Boolean}},
-        {u"IsFirstPartyWebsiteDataRemovalLiveOnTestingEnabled", {false, FeatureKind::Boolean}},
-        {u"IsFirstPartyWebsiteDataRemovalReproTestingEnabled", {false, FeatureKind::Boolean}},
-        {u"IsITPDatabaseEnabled", {false, FeatureKind::Boolean}},
-        {u"IsNSURLSessionWebSocketEnabled", {false, FeatureKind::Boolean}},
-        {u"IsLoggedInAPIEnabled", {false, FeatureKind::Testable}},
-        {u"IsSameSiteStrictEnforcementEnabled", {false, FeatureKind::Internal}},
-        {u"IsThirdPartyCookieBlockingDisabled", {false, FeatureKind::Boolean}},
-        {u"ItpDebugModeEnabled", {false, FeatureKind::Boolean}},
-        {u"JavaScriptCanAccessClipboard", {false, FeatureKind::Boolean}},
-        {u"JavaScriptCanOpenWindowsAutomatically", {true, FeatureKind::Boolean}},
-        {u"JavaScriptEnabled", {true, FeatureKind::Testable}},
-        {u"JavaScriptMarkupEnabled", {true, FeatureKind::Boolean}},
-        {u"JavaScriptRuntimeFlags", {std::uint32_t{0}, FeatureKind::None}},
-        {u"LargeImageAsyncDecodingEnabled", {true, FeatureKind::Boolean}},
-        {u"LayoutFallbackWidth", {std::uint32_t{980}, FeatureKind::None}},
-        {u"LayoutFormattingContextEnabled", {false, FeatureKind::Internal}},
-        {u"LayoutViewportHeightExpansionFactor", {double{0}, FeatureKind::None}},
-        {u"LazyIframeLoadingEnabled", {true, FeatureKind::Testable}},
-        {u"LazyImageLoadingEnabled", {true, FeatureKind::Testable}},
-        {u"LegacyLineLayoutVisualCoverageEnabled", {false, FeatureKind::Internal}},
-        {u"LineHeightUnitsEnabled", {true, FeatureKind::Testable}},
-        {u"LinkModulePreloadEnabled", {true, FeatureKind::Testable}},
-        {u"LinkPreconnect", {false, FeatureKind::Boolean}},
-        {u"LinkPreconnectEarlyHintsEnabled", {false, FeatureKind::Testable}},
-        {u"LinkPrefetchEnabled", {false, FeatureKind::Testable}},
-        {u"LinkPreloadEnabled", {true, FeatureKind::Boolean}},
-        {u"LinkPreloadResponsiveImagesEnabled", {false, FeatureKind::Testable}},
-        {u"LinkSanitizerEnabled", {false, FeatureKind::Internal}},
-        {u"LiveRangeSelectionEnabled", {true, FeatureKind::Testable}},
-        {u"LoadDeferringEnabled", {true, FeatureKind::Boolean}},
-        {u"LoadsImagesAutomatically", {true, FeatureKind::Boolean}},
-        {u"LocalFileContentSniffingEnabled", {false, FeatureKind::Internal}},
-        {u"LocalStorageEnabled", {true, FeatureKind::Testable}},
-        {u"LogsPageMessagesToSystemConsoleEnabled", {false, FeatureKind::Internal}},
-        {u"LongRunningMediaCaptureStreamRepromptIntervalInHours", {double{24}, FeatureKind::None}},
-        {u"LowPowerVideoAudioBufferSizeEnabled", {true, FeatureKind::Boolean}},
-        {u"MainContentUserGestureOverrideEnabled", {false, FeatureKind::Boolean}},
-        {u"MasonryEnabled", {false, FeatureKind::Testable}},
-        {u"MasonryTrackAlignmentEnabled", {false, FeatureKind::Testable}},
-        {u"MaxParseDuration", {double{-1}, FeatureKind::None}},
-        {u"MediaAudioCodecIDsAllowedInLockdownMode", {Preferences::StringValue{u"aac ,zaac,qaac,caac,.mp3,mp4a"}, FeatureKind::None}},
-        {u"MediaCapabilitiesEnabled", {true, FeatureKind::Boolean}},
-        {u"MediaCapabilitiesExtensionsEnabled", {true, FeatureKind::Testable}},
-        {u"MediaCaptionFormatTypesAllowedInLockdownMode", {Preferences::StringValue{u"c608,wvtt"}, FeatureKind::None}},
-        {u"MediaCodecTypesAllowedInLockdownMode", {Preferences::StringValue{u"mp4a.40,avc1"}, FeatureKind::None}},
-        {u"MediaContainerTypesAllowedInLockdownMode", {Preferences::StringValue{u"video/mp4,audio/mp4,video/x-m4v,audio/x-m4a,audio/mp3,application/x-mpegURL,application/vnd.apple.mpegURL,video/mp2t,video/iso.segment,audio/aac,audio/mpeg,audio/ac3,audio/eac3,video/mpeg2,text/vtt"}, FeatureKind::None}},
-        {u"MediaContentTypesRequiringHardwareSupport", {Preferences::StringValue{u""}, FeatureKind::None}},
-        {u"MediaControlsScaleWithPageZoom", {true, FeatureKind::Boolean}},
-        {u"MediaDataLoadsAutomatically", {true, FeatureKind::Boolean}},
-        {u"MediaEnabled", {true, FeatureKind::Boolean}},
-        {u"MediaPlayable", {true, FeatureKind::Boolean}},
-        {u"MediaPreferredFullscreenWidth", {double{960}, FeatureKind::None}},
-        {u"MediaPreloadingEnabled", {false, FeatureKind::Boolean}},
-        {u"MediaSourceEnabled", {std::monostate{}, FeatureKind::Boolean}},
-        {u"MediaUserGestureInheritsFromDocument", {false, FeatureKind::Boolean}},
-        {u"MediaVideoCodecIDsAllowedInLockdownMode", {Preferences::StringValue{u"avc1,zavc,qavc,cavc"}, FeatureKind::None}},
-        {u"MenuItemElementEnabled", {false, FeatureKind::Boolean}},
-        {u"MinimumFontSize", {double{0}, FeatureKind::None}},
-        {u"MinimumLogicalFontSize", {double{9}, FeatureKind::None}},
-        {u"MockCaptureDevicesPromptEnabled", {true, FeatureKind::Boolean}},
-        {u"MockScrollbarsControllerEnabled", {false, FeatureKind::Boolean}},
-        {u"MockScrollbarsEnabled", {false, FeatureKind::Boolean}},
-        {u"ModernMediaControlsEnabled", {true, FeatureKind::Boolean}},
-        {u"MomentumScrollingAnimatorEnabled", {true, FeatureKind::Internal}},
-        {u"NeedsAdobeFrameReloadingQuirk", {false, FeatureKind::Boolean}},
-        {u"NeedsFrameNameFallbackToIdQuirk", {false, FeatureKind::Boolean}},
-        {u"NeedsKeyboardEventDisambiguationQuirks", {false, FeatureKind::Boolean}},
-        {u"NeedsSiteSpecificQuirks", {true, FeatureKind::Boolean}},
-        {u"NeedsStorageAccessFromFileURLsQuirk", {true, FeatureKind::Boolean}},
-        {u"OfflineWebApplicationCacheEnabled", {true, FeatureKind::Boolean}},
-        {u"OverflowClipEnabled", {true, FeatureKind::Testable}},
-        {u"OverscrollBehaviorEnabled", {true, FeatureKind::Testable}},
-        {u"PageAtRuleSupportEnabled", {false, FeatureKind::Internal}},
-        {u"PageVisibilityBasedProcessSuppressionEnabled", {true, FeatureKind::Internal}},
-        {u"PaintTimingEnabled", {true, FeatureKind::Testable}},
-        {u"PassiveTouchListenersAsDefaultOnDocument", {true, FeatureKind::Boolean}},
-        {u"PassiveWheelListenersAsDefaultOnDocument", {true, FeatureKind::Boolean}},
-        {u"PasswordEchoDuration", {double{2}, FeatureKind::None}},
-        {u"PasswordEchoEnabled", {false, FeatureKind::Boolean}},
-        {u"PerformanceNavigationTimingAPIEnabled", {true, FeatureKind::Testable}},
-        {u"PerformanceResourceTimingSensitivePropertiesEnabled", {true, FeatureKind::Testable}},
-        {u"PermissionsAPIEnabled", {false, FeatureKind::Testable}},
-        {u"PictographFontFamily", {Preferences::StringValue{u"Times"}, FeatureKind::None}},
-        {u"PitchCorrectionAlgorithm", {std::uint32_t{0}, FeatureKind::None}},
-        {u"PlayStationMediaPlayerEnabled", {true, FeatureKind::Boolean}},
-        {u"PluginsEnabled", {false, FeatureKind::Boolean}},
-        {u"PopoverAttributeEnabled", {false, FeatureKind::Testable}},
-        {u"PreferPageRenderingUpdatesNear60FPSEnabled", {true, FeatureKind::Boolean}},
-        {u"PreferSandboxedMediaParsing", {true, FeatureKind::Internal}},
-        {u"PrivateClickMeasurementDebugModeEnabled", {false, FeatureKind::Boolean}},
-        {u"PrivateClickMeasurementEnabled", {true, FeatureKind::Boolean}},
-        {u"PrivateClickMeasurementFraudPreventionEnabled", {false, FeatureKind::Testable}},
-        {u"ProcessSwapOnCrossSiteNavigationEnabled", {false, FeatureKind::Testable}},
-        {u"ProcessSwapOnCrossSiteWindowOpenEnabled", {false, FeatureKind::Internal}},
-        {u"PunchOutWhiteBackgroundsInDarkMode", {false, FeatureKind::Boolean}},
-        {u"ReadableByteStreamAPIEnabled", {false, FeatureKind::Testable}},
-        {u"ReferrerPolicyAttributeEnabled", {true, FeatureKind::Testable}},
-        {u"ReportingEnabled", {false, FeatureKind::Testable}},
-        {u"RequestIdleCallbackEnabled", {false, FeatureKind::Internal}},
-        {u"RequestSubmitEnabled", {true, FeatureKind::Testable}},
-        {u"RequestVideoFrameCallbackEnabled", {false, FeatureKind::Testable}},
-        {u"RequiresPageVisibilityToPlayAudio", {false, FeatureKind::Boolean}},
-        {u"RequiresUserGestureForAudioPlayback", {false, FeatureKind::Boolean}},
-        {u"RequiresUserGestureForMediaPlayback", {false, FeatureKind::Boolean}},
-        {u"RequiresUserGestureForVideoPlayback", {false, FeatureKind::Boolean}},
-        {u"RequiresUserGestureToLoadVideo", {false, FeatureKind::Boolean}},
-        {u"ResizeObserverEnabled", {true, FeatureKind::Testable}},
-        {u"ResourceLoadSchedulingEnabled", {true, FeatureKind::Internal}},
-        {u"ResourceUsageOverlayVisible", {false, FeatureKind::Internal}},
-        {u"RestrictedHTTPResponseAccess", {true, FeatureKind::Internal}},
-        {u"SKAttributionEnabled", {true, FeatureKind::Boolean}},
-        {u"SafeBrowsingEnabled", {true, FeatureKind::Boolean}},
-        {u"SampledPageTopColorMaxDifference", {double{0}, FeatureKind::None}},
-        {u"SampledPageTopColorMinHeight", {double{0}, FeatureKind::None}},
-        {u"SansSerifFontFamily", {Preferences::StringValue{u"Helvetica"}, FeatureKind::None}},
-        {u"ScreenOrientationAPIEnabled", {false, FeatureKind::Testable}},
-        {u"ScreenOrientationLockingAPIEnabled", {false, FeatureKind::Testable}},
-        {u"ScreenWakeLockAPIEnabled", {true, FeatureKind::Testable}},
-        {u"ScrollAnimatorEnabled", {false, FeatureKind::Boolean}},
-        {u"ScrollToTextFragmentEnabled", {true, FeatureKind::Testable}},
-        {u"ScrollToTextFragmentIndicatorEnabled", {true, FeatureKind::Boolean}},
-        {u"ScrollingPerformanceTestingEnabled", {false, FeatureKind::Internal}},
-        {u"SecureContextChecksEnabled", {true, FeatureKind::Internal}},
-        {u"SelectTrailingWhitespaceEnabled", {false, FeatureKind::Boolean}},
-        {u"SelectionPaintingWithoutSelectionGapsEnabled", {false, FeatureKind::Boolean}},
-        {u"SelectionAPIForShadowDOMEnabled", {true, FeatureKind::Testable}},
-        {u"SelectionFlippingEnabled", {true, FeatureKind::Boolean}},
-        {u"SendMouseEventsToDisabledFormControlsEnabled", {false, FeatureKind::Testable}},
-        {u"SerifFontFamily", {Preferences::StringValue{u"Times"}, FeatureKind::None}},
-        {u"ServerTimingEnabled", {true, FeatureKind::Testable}},
-        {u"ShapeDetection", {false, FeatureKind::Testable}},
-        {u"SharedWorkerEnabled", {true, FeatureKind::Testable}},
-        {u"ShouldAllowUserInstalledFonts", {true, FeatureKind::Boolean}},
-        {u"ShouldConvertInvalidURLsToBlank", {true, FeatureKind::Boolean}},
-        {u"ShouldConvertPositionStyleOnCopy", {false, FeatureKind::Boolean}},
-        {u"ShouldDecidePolicyBeforeLoadingQuickLookPreview", {false, FeatureKind::Boolean}},
-        {u"ShouldDeferAsynchronousScriptsUntilAfterDocumentLoadOrFirstPaint", {true, FeatureKind::Testable}},
-        {u"ShouldDisplayCaptions", {false, FeatureKind::Boolean}},
-        {u"ShouldDisplaySubtitles", {false, FeatureKind::Boolean}},
-        {u"ShouldDisplayTextDescriptions", {false, FeatureKind::Boolean}},
-        {u"ShouldDropNearSuspendedAssertionAfterDelay", {false, FeatureKind::Internal}},
-        {u"ShouldIgnoreMetaViewport", {false, FeatureKind::Boolean}},
-        {u"ShouldPrintBackgrounds", {false, FeatureKind::Boolean}},
-        {u"ShouldRespectImageOrientation", {false, FeatureKind::Boolean}},
-        {u"ShouldRestrictBaseURLSchemes", {false, FeatureKind::Boolean}},
-        {u"ShouldSuppressTextInputFromEditingDuringProvisionalNavigation", {false, FeatureKind::Boolean}},
-        {u"ShouldTakeNearSuspendedAssertions", {true, FeatureKind::Internal}},
-        {u"ShouldUseServiceWorkerShortTimeout", {false, FeatureKind::Boolean}},
-        {u"ShowMediaStatsContextMenuItemEnabled", {false, FeatureKind::Boolean}},
-        {u"ShowModalDialogEnabled", {false, FeatureKind::Boolean}},
-        {u"ShowsToolTipOverTruncatedText", {false, FeatureKind::Boolean}},
-        {u"ShowsURLsInToolTipsEnabled", {false, FeatureKind::Boolean}},
-        {u"SimpleLineLayoutDebugBordersEnabled", {false, FeatureKind::Boolean}},
-        {u"SimpleLineLayoutEnabled", {true, FeatureKind::Boolean}},
-        {u"ShrinksStandaloneImagesToFit", {true, FeatureKind::Boolean}},
-        {u"SiteIsolationEnabled", {false, FeatureKind::Internal}},
-        {u"SmartInsertDeleteEnabled", {true, FeatureKind::Boolean}},
-        {u"SourceBufferChangeTypeEnabled", {std::monostate{}, FeatureKind::Unverified}},
-        {u"SpatialNavigationEnabled", {false, FeatureKind::Boolean}},
-        {u"SpeechRecognitionEnabled", {false, FeatureKind::Testable}},
-        {u"SpeechSynthesisAPIEnabled", {true, FeatureKind::Boolean}},
-        {u"SpringTimingFunctionEnabled", {false, FeatureKind::Internal}},
-        {u"Standalone", {false, FeatureKind::Boolean}},
-        {u"StandardFontFamily", {Preferences::StringValue{u"Times"}, FeatureKind::None}},
-        {u"StorageAPIEnabled", {false, FeatureKind::Testable}},
-        {u"StorageAPIEstimateEnabled", {false, FeatureKind::Testable}},
-        {u"StorageAccessAPIEnabled", {true, FeatureKind::Testable}},
-        {u"StorageBlockingPolicy", {std::uint32_t{1}, FeatureKind::None}},
-        {u"StrictSecureDecodingForAllObjC", {true, FeatureKind::Internal}},
-        {u"SubgridEnabled", {true, FeatureKind::Testable}},
-        {u"SuppressesIncrementalRendering", {false, FeatureKind::Boolean}},
-        {u"SyntheticEditingCommandsEnabled", {true, FeatureKind::Testable}},
-        {u"SystemLayoutDirection", {std::uint32_t{0}, FeatureKind::None}},
-        {u"TabsToLinks", {false, FeatureKind::Boolean}},
-        {u"TelephoneNumberParsingEnabled", {false, FeatureKind::Boolean}},
-        {u"TemporaryTileCohortRetentionEnabled", {true, FeatureKind::Boolean}},
-        {u"TextAreasAreResizable", {true, FeatureKind::Boolean}},
-        {u"TextInteractionEnabled", {true, FeatureKind::Boolean}},
-        {u"ThirdPartyIframeRedirectBlockingEnabled", {true, FeatureKind::Testable}},
-        {u"ThreadedScrollingEnabled", {true, FeatureKind::Boolean}},
-        {u"TiledScrollingIndicatorVisible", {false, FeatureKind::Internal}},
-        {u"TrackConfigurationEnabled", {false, FeatureKind::Testable}},
-        {u"TransformStreamAPIEnabled", {true, FeatureKind::Testable}},
-        {u"TreatsAnyTextCSSLinkAsStylesheet", {false, FeatureKind::Boolean}},
-        {u"UndoManagerAPIEnabled", {false, FeatureKind::Internal}},
-        {u"UnprefixedFullscreenAPIEnabled", {true, FeatureKind::Testable}},
-        {u"UpgradeKnownHostsToHTTPSEnabled", {true, FeatureKind::Internal}},
-        {u"UseGeneralDirectoryForStorage", {true, FeatureKind::Internal}},
-        {u"UseGiantTiles", {false, FeatureKind::Boolean}},
-        {u"UseImageDocumentForSubframePDF", {false, FeatureKind::Boolean}},
-        {u"UseLegacyBackgroundSizeShorthandBehavior", {false, FeatureKind::Boolean}},
-        {u"UseLegacyTextAlignPositionedElementBehavior", {false, FeatureKind::Boolean}},
-        {u"UsePreHTML5ParserQuirks", {false, FeatureKind::Boolean}},
-        {u"UserActivationAPIEnabled", {true, FeatureKind::Testable}},
-        {u"UserGesturePromisePropagationEnabled", {true, FeatureKind::Internal}},
-        {u"UserInterfaceDirectionPolicy", {std::uint32_t{0}, FeatureKind::None}},
-        {u"UsesBackForwardCache", {true, FeatureKind::Boolean}},
-        {u"UsesEncodingDetector", {false, FeatureKind::Boolean}},
-        {u"VerifyWindowOpenUserGestureFromUIProcess", {false, FeatureKind::Testable}},
-        {u"VerticalFormControlsEnabled", {false, FeatureKind::Testable}},
-        {u"VideoPresentationModeAPIEnabled", {true, FeatureKind::Boolean}},
-        {u"VideoQualityIncludesDisplayCompositingEnabled", {false, FeatureKind::Boolean}},
-        {u"ViewGestureDebuggingEnabled", {false, FeatureKind::Boolean}},
-        {u"VisibleDebugOverlayRegions", {std::uint32_t{0}, FeatureKind::None}},
-        {u"VisualViewportAPIEnabled", {true, FeatureKind::Testable}},
-        {u"VisualViewportEnabled", {true, FeatureKind::Boolean}},
-        {u"WantsBalancedSetDefersLoadingBehavior", {false, FeatureKind::Boolean}},
-        {u"WebAPIStatisticsEnabled", {false, FeatureKind::Internal}},
-        {u"WebAPIsInShadowRealmEnabled", {false, FeatureKind::Internal}},
-        {u"WebAnimationsCSSIntegrationEnabled", {true, FeatureKind::Testable}},
-        {u"WebAnimationsCompositeOperationsEnabled", {true, FeatureKind::Testable}},
-        {u"WebAnimationsCustomEffectsEnabled", {false, FeatureKind::Testable}},
-        {u"WebAnimationsCustomFrameRateEnabled", {false, FeatureKind::Testable}},
-        {u"WebAnimationsEnabled", {true, FeatureKind::Testable}},
-        {u"WebAnimationsIterationCompositeEnabled", {true, FeatureKind::Testable}},
-        {u"WebAnimationsMutableTimelinesEnabled", {true, FeatureKind::Testable}},
-        {u"WebAuthenticationLocalAuthenticatorEnabled", {false, FeatureKind::Boolean}},
-        {u"WebCryptoSafeCurvesEnabled", {false, FeatureKind::Testable}},
-        {u"WebGLDraftExtensionsEnabled", {false, FeatureKind::Internal}},
-        {u"WebGLEnabled", {true, FeatureKind::Testable}},
-        {u"WebGLTimerQueriesEnabled", {false, FeatureKind::Boolean}},
-        {u"WebGPUEnabled", {false, FeatureKind::Internal}},
-        {u"WebInspectorEngineeringSettingsAllowed", {false, FeatureKind::Internal}},
-        {u"WebLocksAPIEnabled", {true, FeatureKind::Testable}},
-        {u"WebMParserEnabled", {std::monostate{}, FeatureKind::Unverified}},
-        {u"WebMusicPlayerEnabled", {false, FeatureKind::Boolean}},
-        {u"WebRTCAudioLatencyAdaptationEnabled", {true, FeatureKind::Internal}},
-        {u"WebRTCLegacyAPIEnabled", {false, FeatureKind::Boolean}},
-        {u"WebRTCMDNSICECandidatesEnabled", {false, FeatureKind::Boolean}},
-        {u"WebSecurityEnabled", {true, FeatureKind::Boolean}},
-        {u"WebShareEnabled", {false, FeatureKind::Boolean}},
-        {u"WebShareFileAPIEnabled", {false, FeatureKind::Testable}},
-        {u"WebSocketEnabled", {true, FeatureKind::Boolean}},
-        {u"WheelEventGesturesBecomeNonBlocking", {true, FeatureKind::Testable}},
-        {u"WindowFocusRestricted", {true, FeatureKind::Boolean}},
-        {u"WirelessPlaybackTargetAPIEnabled", {true, FeatureKind::Boolean}},
+        {u"AbortSignalAnyOperationEnabled", {{false, None}, {false, Experimental}}},
+        {u"AcceleratedCompositingEnabled", {true, Boolean}},
+        {u"AcceleratedCompositingForFixedPositionEnabled", {false, Boolean}},
+        {u"AcceleratedDrawingEnabled", {{true, None}, {true, Internal}}},
+        {u"AccentColorEnabled", {false, Experimental}},
+        {u"AccessHandleEnabled", {false, Experimental}},
+        {u"AccessibilityObjectModelEnabled", {false, Experimental}},
+        {u"AggressiveTileRetentionEnabled", {false, Boolean}},
+        {u"AllowContentSecurityPolicySourceStarToMatchAnyProtocol", {false, Boolean}},
+        {u"AllowCrossOriginSubresourcesToAskForCredentials", {false, Boolean}},
+        {u"AllowDisplayOfInsecureContent", {false, Boolean}},
+        {u"AllowFileAccessFromFileURLs", {false, Boolean}},
+        {u"AllowMediaContentTypesRequiringHardwareSupportAsFallback", {false, Boolean}},
+        {u"AllowMultiElementImplicitSubmission", {false, Boolean}},
+        {u"AllowRunningOfInsecureContent", {false, Boolean}},
+        {u"AllowSettingAnyXHRHeaderFromFileURLs", {false, Boolean}},
+        {u"AllowTopNavigationToDataURLs", {false, Boolean}},
+        {u"AllowUniversalAccessFromFileURLs", {false, Boolean}},
+        {u"AllowsInlineMediaPlayback", {true, Boolean}},
+        {u"AllowsInlineMediaPlaybackAfterFullscreen", {false, Boolean}},
+        {u"AllowsPictureInPictureMediaPlayback", {false, Boolean}},
+        {u"AlwaysUseAcceleratedOverflowScroll", {false, None}},
+        {u"AnimatedImageAsyncDecodingEnabled", {true, Boolean}},
+        {u"AppBadgeEnabled", {{false, None}, {false, Internal}}},
+        {u"AppleMailPaginationQuirkEnabled", {false, Boolean}},
+        {u"ApplicationChromeModeEnabled", {false, None}},
+        {u"AriaReflectionEnabled", {{true, Internal}, {false, Experimental}}},
+        {u"AriaReflectionForElementReferencesEnabled", {{false, None}, {true, Experimental}}},
+        {u"AspectRatioEnabled", {true, Experimental}},
+        {u"AspectRatioOfImgFromWidthAndHeightEnabled", {true, Experimental}},
+        {u"AsyncClipboardAPIEnabled", {false, Experimental}},
+        {u"AsyncFrameScrollingEnabled", {true, Internal}},
+        {u"AsyncOverflowScrollingEnabled", {true, Internal}},
+        {u"AsynchronousSpellCheckingEnabled", {false, Boolean}},
+        {u"AudioControlsScaleWithPageZoom", {{false, None}, {true, Boolean}}},
+        {u"AudioDescriptionsEnabled", {{false, None}, {false, Experimental}}},
+        {u"AuthorAndUserStylesEnabled", {true, Boolean}},
+        {u"AutomaticLiveResizeEnabled", {{false, None}, {false, Internal}}},
+        {u"BackspaceKeyNavigationEnabled", {true, Boolean}},
+        {u"BeaconAPIEnabled", {{true, None}, {true, Experimental}}},
+        {u"BlankAnchorTargetImpliesNoOpenerEnabled", {{true, Experimental}, {false, None}}},
+        {u"BlobRegistryTopOriginPartitioningEnabled", {{false, None}, {false, Internal}}},
+        {u"BroadcastChannelEnabled", {true, Experimental}},
+        {u"BroadcastChannelOriginPartitioningEnabled", {true, Experimental}},
+        {u"CSS3DTransformInteroperabilityEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"CSSCascadeLayersEnabled", {true, Experimental}},
+        {u"CSSColor4", {true, Experimental}},
+        {u"CSSColorContrastEnabled", {false, Experimental}},
+        {u"CSSColorMixEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"CSSContainIntrinsicSizeEnabled", {{false, None}, {true, Experimental}}},
+        {u"CSSContainerQueriesEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"CSSContainmentEnabled", {true, Experimental}},
+        {u"CSSContentVisibilityEnabled", {{false, None}, {false, Experimental}}},
+        {u"CSSCounterStyleAtRuleImageSymbolsEnabled", {false, Experimental}},
+        {u"CSSCounterStyleAtRulesEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"CSSCustomPropertiesAndValuesEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"CSSFontFaceSizeAdjustEnabled", {{false, None}, {true, Experimental}}},
+        {u"CSSGradientInterpolationColorSpacesEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"CSSGradientPremultipliedAlphaInterpolationEnabled", {true, Experimental}},
+        {u"CSSIndividualTransformPropertiesEnabled", {true, Experimental}},
+        {u"CSSInputSecurityEnabled", {false, Experimental}},
+        {u"CSSLogicalEnabled", {{false, Internal}, {false, None}}},
+        {u"CSSMarginTrimEnabled", {{false, None}, {true, Experimental}}},
+        {u"CSSMotionPathEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"CSSNestingEnabled", {{false, None}, {true, Experimental}}},
+        {u"CSSOMViewScrollingAPIEnabled", {{true, Internal}, {false, Experimental}}},
+        {u"CSSOMViewSmoothScrollingEnabled", {false, Experimental}},
+        {u"CSSRelativeColorSyntaxEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"CSSRhythmicSizingEnabled", {{false, None}, {false, Experimental}}},
+        {u"CSSScrollAnchoringEnabled", {{false, None}, {false, Experimental}}},
+        {u"CSSScrollbarColorEnabled", {{false, None}, {false, Experimental}}},
+        {u"CSSScrollbarGutterEnabled", {{false, None}, {false, Experimental}}},
+        {u"CSSScrollbarWidthEnabled", {{false, None}, {false, Experimental}}},
+        {u"CSSTextAlignLastEnabled", {{false, None}, {true, Experimental}}},
+        {u"CSSTextBoxTrimEnabled", {{false, None}, {false, Experimental}}},
+        {u"CSSTextGroupAlignEnabled", {{false, None}, {false, Experimental}}},
+        {u"CSSTextJustifyEnabled", {{false, None}, {false, Experimental}}},
+        {u"CSSTextSpacingEnabled", {{false, None}, {false, Experimental}}},
+        {u"CSSTextUnderlinePositionLeftRightEnabled", {{false, None}, {false, Internal}}},
+        {u"CSSTextWrapNewValuesEnabled", {{false, None}, {false, Experimental}}},
+        {u"CSSTypedOMColorEnabled", {{false, None}, {false, Experimental}}},
+        {u"CSSTypedOMEnabled", {{false, None}, {true, Experimental}}},
+        {u"CSSWhiteSpaceLonghandsEnabled", {{false, None}, {false, Experimental}}},
+        {u"CSSWordBreakAutoEnabled", {{false, None}, {false, Experimental}}},
+        {u"CacheAPIEnabled", {true, Boolean}},
+        {u"CanvasColorSpaceEnabled", {false, Experimental}},
+        {u"CanvasFiltersEnabled", {{false, None}, {false, Internal}}},
+        {u"CanvasUsesAcceleratedDrawing", {true, Boolean}},
+        {u"CaretBrowsingEnabled", {false, Boolean}},
+        {u"ClearSiteDataHTTPHeaderEnabled", {{false, None}, {true, Experimental}}},
+        {u"ClientBadgeEnabled", {{false, None}, {false, Internal}}},
+        {u"ColorFilterEnabled", {false, Boolean}},
+        {u"CompositingBordersVisible", {{false, None}, {false, Internal}}},
+        {u"CompositingRepaintCountersVisible", {{false, None}, {false, Internal}}},
+        {u"CompressionStreamEnabled", {{false, None}, {true, Experimental}}},
+        {u"ConstantPropertiesEnabled", {true, Boolean}},
+        {u"ConstructableStylesheetsEnabled", {{false, None}, {true, Experimental}}},
+        {u"ContactPickerAPIEnabled", {false, Experimental}},
+        {u"ContentDispositionAttachmentSandboxEnabled", {false, Boolean}},
+        {u"CookieConsentAPIEnabled", {false, Internal}},
+        {u"CookieEnabled", {true, Boolean}},
+        {u"CookieStoreAPIEnabled", {{false, None}, {false, Experimental}}},
+        {u"CoreMathMLEnabled", {{false, Experimental}, {false, Internal}}},
+        {u"CrossOriginEmbedderPolicyEnabled", {true, Experimental}},
+        {u"CrossOriginOpenerPolicyEnabled", {true, Experimental}},
+        {u"CursiveFontFamily", {Preferences::StringValue{u"Comic Sans MS"}, None}},
+        {u"CustomPasteboardDataEnabled", {false, Boolean}},
+        {u"DNSPrefetchingEnabled", {false, Boolean}},
+        {u"DOMPasteAccessRequestsEnabled", {false, Internal}},
+        {u"DOMPasteAllowed", {false, Boolean}},
+        {u"DOMTestingAPIsEnabled", {{false, None}, {false, Internal}}},
+        {u"DOMTimersThrottlingEnabled", {true, Boolean}},
+        {u"DataTransferItemsEnabled", {false, Boolean}},
+        {u"DatabasesEnabled", {true, Boolean}},
+        {u"DeclarativeShadowDOMEnabled", {{false, None}, {true, Experimental}}},
+        {u"DeclarativeShadowDOMInDOMParserEnabled", {{false, None}, {false, Experimental}}},
+        {u"DefaultARIAForCustomElementsEnabled", {{false, None}, {true, Experimental}}},
+        {u"DefaultFixedFontSize", {double{13}, None}},
+        {u"DefaultFontSize", {double{16}, None}},
+        {u"DefaultTextEncodingName", {Preferences::StringValue{u"ISO-8859-1"}, None}},
+        {u"DeferredCSSParserEnabled", {false, Boolean}},
+        {u"DeprecateRSAESPKCSWebCryptoEnabled", {{false, None}, {true, Experimental}}},
+        {u"DeprecationReportingEnabled", {{false, None}, {false, Experimental}}},
+        {u"DeveloperExtrasEnabled", {false, Boolean}},
+        {u"DeviceHeight", {std::uint32_t{0}, None}},
+        {u"DeviceWidth", {std::uint32_t{0}, None}},
+        {u"DiagnosticLoggingEnabled", {false, Boolean}},
+        {u"DialogElementEnabled", {true, Experimental}},
+        {u"DirPseudoEnabled", {{false, None}, {true, Experimental}}},
+        {u"DirectoryUploadEnabled", {false, Boolean}},
+        {u"DisabledAdaptationsMetaTagEnabled", {false, Boolean}},
+        {u"DisallowSyncXHRDuringPageDismissalEnabled", {true, Experimental}},
+        {u"DisplayListDrawingEnabled", {{false, None}, {false, Internal}}},
+        {u"DoNotTrackEnabled", {false, None}},
+        {u"EditableLinkBehavior", {std::uint32_t{4}, None}},
+        {u"EmbedElementEnabled", {{false, None}, {true, Experimental}}},
+        {u"EnableInheritURIQueryComponent", {false, Boolean}},
+        {u"EncryptedMediaAPIEnabled", {{false, None}, {std::monostate{}, Unverified}}},
+        {u"EnterKeyHintEnabled", {false, Internal}},
+        {u"EnumeratingAllNetworkInterfacesEnabled", {{false, None}, {false, Internal}}},
+        {u"EnumeratingVisibleNetworkInterfacesEnabled", {{false, None}, {false, Internal}}},
+        {u"EventHandlerDrivenSmoothKeyboardScrollingEnabled", {false, Internal}},
+        {u"ExtendedAudioDescriptionsEnabled", {{false, None}, {false, Experimental}}},
+        {u"FTPDirectoryTemplatePath", {Preferences::StringValue{u""}, None}},
+        {u"FTPEnabled", {{false, Experimental}, {false, Boolean}}},
+        {u"FantasyFontFamily", {Preferences::StringValue{u"Impact"}, None}},
+        {u"FetchAPIEnabled", {{false, None}, {true, Experimental}}},
+        {u"FetchAPIKeepAliveEnabled", {true, Experimental}},
+        {u"FetchMetadataEnabled", {{false, None}, {true, Experimental}}},
+        {u"FetchPriorityEnabled", {{false, None}, {false, Experimental}}},
+        {u"FileReaderAPIEnabled", {{false, None}, {true, Boolean}}},
+        {u"FileSystemAccessEnabled", {false, Experimental}},
+        {u"FixedFontFamily", {Preferences::StringValue{u"Courier New"}, None}},
+        {u"FlexFormattingContextIntegrationEnabled", {{false, None}, {false, Internal}}},
+        {u"FocusVisibleEnabled", {true, Experimental}},
+        {u"ForceCompositingMode", {false, Boolean}},
+        {u"ForceFTPDirectoryListings", {false, Boolean}},
+        {u"ForceWebGLUsesLowPower", {false, Boolean}},
+        {u"FormAssociatedCustomElementsEnabled", {{false, None}, {true, Experimental}}},
+        {u"FrameFlatteningEnabled", {{false, Internal}, {false, Boolean}}},
+        {u"FullScreenEnabled", {{false, Internal}, {false, Boolean}}},
+        {u"FullscreenRequirementForScreenOrientationLockingEnabled", {{false, None}, {true, Boolean}}},
+        {u"GenericCueAPIEnabled", {true, Experimental}},
+        {u"GoogleAntiFlickerOptimizationQuirkEnabled", {true, Experimental}},
+        {u"HDRMediaCapabilitiesEnabled", {{true, Experimental}, {false, None}}},
+        {u"HTTPEquivEnabled", {{true, None}, {true, Experimental}}},
+        {u"HasPseudoClassEnabled", {true, Experimental}},
+        {u"HiddenPageCSSAnimationSuspensionEnabled", {false, Boolean}},
+        {u"HiddenPageDOMTimerThrottlingAutoIncreases", {false, Boolean}},
+        {u"HiddenPageDOMTimerThrottlingEnabled", {false, Boolean}},
+        {u"HighlightAPIEnabled", {false, Experimental}},
+        {u"HyperlinkAuditingEnabled", {true, Boolean}},
+        {u"ICECandidateFilteringEnabled", {true, Internal}},
+        {u"ImageBitmapEnabled", {{true, Experimental}, {false, None}}},
+        {u"ImperativeSlotAPIEnabled", {{false, None}, {true, Experimental}}},
+        {u"InProcessCookieCacheEnabled", {{true, Experimental}, {false, None}}},
+        {u"InactiveMediaCaptureSteamRepromptIntervalInMinutes", {double{10}, None}},
+        {u"IncompleteImageBorderEnabled", {false, Boolean}},
+        {u"IncrementalRenderingSuppressionTimeout", {double{5}, None}},
+        {u"IndexedDBAPIEnabled", {{false, None}, {true, Boolean}}},
+        {u"IndexedDBAPIExposeIndexedDBToWindowOrWorkerEnabled", {{false, None}, {false, Internal}}},
+        {u"InertAttributeEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"InlineFormattingContextIntegrationEnabled", {{false, None}, {true, Experimental}}},
+        {u"InlineMediaPlaybackRequiresPlaysInlineAttribute", {false, Boolean}},
+        {u"InlinePredictionsEnabled", {false, Boolean}},
+        {u"InputEventsEnabled", {{true, None}, {false, None}}},
+        {u"InspectorAdditionsEnabled", {false, Boolean}},
+        {u"InspectorAttachedHeight", {std::uint32_t{500}, None}},
+        {u"InspectorAttachedWidth", {std::uint32_t{750}, None}},
+        {u"InspectorAttachmentSide", {std::uint32_t{0}, None}},
+        {u"InspectorStartsAttached", {true, Boolean}},
+        {u"InspectorUsesWebKitUserInterface", {false, None}},
+        {u"InspectorWindowFrame", {Preferences::StringValue{u""}, None}},
+        {u"InteractionRegionInlinePadding", {{0.0, None}, {double{4}, None}}},
+        {u"InteractionRegionMinimumCornerRadius", {{0.0, None}, {double{8}, None}}},
+        {u"InteractiveFormValidationEnabled", {true, Boolean}},
+        {u"IntersectionObserverEnabled", {true, Experimental}},
+        {u"InvisibleAutoplayNotPermitted", {false, Boolean}},
+        {u"IsFirstPartyWebsiteDataRemovalDisabled", {{false, Experimental}, {false, Boolean}}},
+        {u"IsFirstPartyWebsiteDataRemovalLiveOnTestingEnabled", {{false, Internal}, {false, Boolean}}},
+        {u"IsFirstPartyWebsiteDataRemovalReproTestingEnabled", {{false, Internal}, {false, Boolean}}},
+        {u"IsITPDatabaseEnabled", {false, Boolean}},
+        {u"IsLoggedInAPIEnabled", {false, Experimental}},
+        {u"IsNSURLSessionWebSocketEnabled", {false, Boolean}},
+        {u"IsSameSiteStrictEnforcementEnabled", {{false, Experimental}, {false, Internal}}},
+        {u"IsThirdPartyCookieBlockingDisabled", {{false, Experimental}, {false, Boolean}}},
+        {u"ItpDebugModeEnabled", {false, Boolean}},
+        {u"JavaEnabled", {false, None}},
+        {u"JavaEnabledForLocalFiles", {false, None}},
+        {u"JavaScriptCanAccessClipboard", {false, Boolean}},
+        {u"JavaScriptCanOpenWindowsAutomatically", {true, Boolean}},
+        {u"JavaScriptEnabled", {{true, None}, {true, Experimental}}},
+        {u"JavaScriptMarkupEnabled", {true, Boolean}},
+        {u"JavaScriptRuntimeFlags", {std::uint32_t{0}, None}},
+        {u"KeygenElementEnabled", {{false, Internal}, {false, None}}},
+        {u"LargeImageAsyncDecodingEnabled", {true, Boolean}},
+        {u"LayoutFallbackWidth", {std::uint32_t{980}, None}},
+        {u"LayoutFormattingContextEnabled", {{false, None}, {false, Internal}}},
+        {u"LayoutViewportHeightExpansionFactor", {double{0}, None}},
+        {u"LazyIframeLoadingEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"LazyImageLoadingEnabled", {true, Experimental}},
+        {u"LegacyLineLayoutVisualCoverageEnabled", {{false, None}, {false, Internal}}},
+        {u"LineHeightUnitsEnabled", {{false, Internal}, {true, Experimental}}},
+        {u"LinkModulePreloadEnabled", {{false, None}, {true, Experimental}}},
+        {u"LinkPreconnect", {false, Boolean}},
+        {u"LinkPreconnectEarlyHintsEnabled", {{false, None}, {false, Experimental}}},
+        {u"LinkPrefetchEnabled", {false, Experimental}},
+        {u"LinkPreloadEnabled", {true, Boolean}},
+        {u"LinkPreloadResponsiveImagesEnabled", {false, Experimental}},
+        {u"LinkSanitizerEnabled", {{false, Experimental}, {false, Internal}}},
+        {u"LiveRangeSelectionEnabled", {{false, Internal}, {true, Experimental}}},
+        {u"LoadDeferringEnabled", {true, Boolean}},
+        {u"LoadsImagesAutomatically", {true, Boolean}},
+        {u"LoadsSiteIconsIgnoringImageLoadingPreference", {false, None}},
+        {u"LocalFileContentSniffingEnabled", {{false, None}, {false, Internal}}},
+        {u"LocalStorageEnabled", {{true, None}, {true, Experimental}}},
+        {u"LogsPageMessagesToSystemConsoleEnabled", {{false, None}, {false, Internal}}},
+        {u"LongRunningMediaCaptureStreamRepromptIntervalInHours", {double{24}, None}},
+        {u"LowPowerVideoAudioBufferSizeEnabled", {true, Boolean}},
+        {u"MainContentUserGestureOverrideEnabled", {false, Boolean}},
+        {u"ManagedMediaSourceEnabled", {{false, None}, {false, Experimental}}},
+        {u"ManagedMediaSourceHighThreshold", {{0.0, None}, {30.0, None}}},
+        {u"ManagedMediaSourceLowThreshold", {{0.0, None}, {10.0, None}}},
+        {u"MasonryEnabled", {{false, None}, {false, Experimental}}},
+        {u"MasonryTrackAlignmentEnabled", {{false, None}, {false, Experimental}}},
+        {u"MaxParseDuration", {double{-1}, None}},
+        {u"MediaAudioCodecIDsAllowedInLockdownMode", {Preferences::StringValue{u"aac ,zaac,qaac,caac,.mp3,mp4a"}, None}},
+        {u"MediaCapabilitiesEnabled", {true, Boolean}},
+        {u"MediaCapabilitiesExtensionsEnabled", {true, Experimental}},
+        {u"MediaCaptionFormatTypesAllowedInLockdownMode", {Preferences::StringValue{u"c608,wvtt"}, None}},
+        {u"MediaCodecTypesAllowedInLockdownMode", {Preferences::StringValue{u"mp4a.40,avc1"}, None}},
+        {u"MediaContainerTypesAllowedInLockdownMode", {Preferences::StringValue{u"video/mp4,audio/mp4,video/x-m4v,audio/x-m4a,audio/mp3,application/x-mpegURL,application/vnd.apple.mpegURL,video/mp2t,video/iso.segment,audio/aac,audio/mpeg,audio/ac3,audio/eac3,video/mpeg2,text/vtt"}, None}},
+        {u"MediaContentTypesRequiringHardwareSupport", {Preferences::StringValue{u""}, None}},
+        {u"MediaControlsScaleWithPageZoom", {true, Boolean}},
+        {u"MediaDataLoadsAutomatically", {true, Boolean}},
+        {u"MediaEnabled", {true, Boolean}},
+        {u"MediaPlayable", {true, Boolean}},
+        {u"MediaPreferredFullscreenWidth", {{0.0, None}, {double{960}, None}}},
+        {u"MediaPreloadingEnabled", {false, Boolean}},
+        {u"MediaSourceEnabled", {{false, None}, {std::monostate{}, Boolean}}},
+        {u"MediaUserGestureInheritsFromDocument", {false, Boolean}},
+        {u"MediaVideoCodecIDsAllowedInLockdownMode", {Preferences::StringValue{u"avc1,zavc,qavc,cavc"}, None}},
+        {u"MenuItemElementEnabled", {false, Boolean}},
+        {u"MinimumFontSize", {double{0}, None}},
+        {u"MinimumLogicalFontSize", {double{9}, None}},
+        {u"MockCaptureDevicesPromptEnabled", {true, Boolean}},
+        {u"MockScrollbarsControllerEnabled", {false, Boolean}},
+        {u"MockScrollbarsEnabled", {false, Boolean}},
+        {u"ModernMediaControlsEnabled", {true, Boolean}},
+        {u"MomentumScrollingAnimatorEnabled", {true, Internal}},
+        {u"NeedsAdobeFrameReloadingQuirk", {false, Boolean}},
+        {u"NeedsFrameNameFallbackToIdQuirk", {false, Boolean}},
+        {u"NeedsInAppBrowserPrivacyQuirks", {false, None}},
+        {u"NeedsKeyboardEventDisambiguationQuirks", {false, Boolean}},
+        {u"NeedsSiteSpecificQuirks", {true, Boolean}},
+        {u"NeedsStorageAccessFromFileURLsQuirk", {true, Boolean}},
+        {u"OfflineWebApplicationCacheEnabled", {true, Boolean}},
+        {u"OverflowClipEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"OverscrollBehaviorEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"PageAtRuleSupportEnabled", {{false, Experimental}, {false, Internal}}},
+        {u"PageVisibilityBasedProcessSuppressionEnabled", {{true, None}, {true, Internal}}},
+        {u"PaginateDuringLayoutEnabled", {false, None}},
+        {u"PaintTimingEnabled", {true, Experimental}},
+        {u"PassiveTouchListenersAsDefaultOnDocument", {true, Boolean}},
+        {u"PassiveWheelListenersAsDefaultOnDocument", {{true, Experimental}, {true, Boolean}}},
+        {u"PasswordEchoDuration", {double{2}, None}},
+        {u"PasswordEchoEnabled", {false, Boolean}},
+        {u"PerformanceNavigationTimingAPIEnabled", {true, Experimental}},
+        {u"PerformanceResourceTimingSensitivePropertiesEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"PermissionsAPIEnabled", {false, Experimental}},
+        {u"PictographFontFamily", {Preferences::StringValue{u"Times"}, None}},
+        {u"PitchCorrectionAlgorithm", {std::uint32_t{0}, None}},
+        {u"PlayStationMediaPlayerEnabled", {true, Boolean}},
+        {u"PluginsEnabled", {false, Boolean}},
+        {u"PopoverAttributeEnabled", {{false, None}, {false, Experimental}}},
+        {u"PreferPageRenderingUpdatesNear60FPSEnabled", {{true, Experimental}, {true, Boolean}}},
+        {u"PreferSandboxedMediaParsing", {{false, None}, {true, Internal}}},
+        {u"PrivateClickMeasurementDebugModeEnabled", {{false, Experimental}, {false, Boolean}}},
+        {u"PrivateClickMeasurementEnabled", {true, Boolean}},
+        {u"PrivateClickMeasurementFraudPreventionEnabled", {false, Experimental}},
+        {u"ProcessSwapOnCrossSiteNavigationEnabled", {false, Experimental}},
+        {u"ProcessSwapOnCrossSiteWindowOpenEnabled", {{false, None}, {false, Internal}}},
+        {u"PunchOutWhiteBackgroundsInDarkMode", {false, Boolean}},
+        {u"ReadableByteStreamAPIEnabled", {false, Experimental}},
+        {u"ReferrerPolicyAttributeEnabled", {true, Experimental}},
+        {u"ReportingEnabled", {{false, None}, {false, Experimental}}},
+        {u"RequestAnimationFrameEnabled", {{true, None}, {false, None}}},
+        {u"RequestIdleCallbackEnabled", {{false, Experimental}, {false, Internal}}},
+        {u"RequestSubmitEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"RequestVideoFrameCallbackEnabled", {false, Experimental}},
+        {u"RequiresPageVisibilityToPlayAudio", {false, Boolean}},
+        {u"RequiresUserGestureForAudioPlayback", {false, Boolean}},
+        {u"RequiresUserGestureForMediaPlayback", {false, Boolean}},
+        {u"RequiresUserGestureForVideoPlayback", {false, Boolean}},
+        {u"RequiresUserGestureToLoadVideo", {false, Boolean}},
+        {u"ResizeObserverEnabled", {true, Experimental}},
+        {u"ResolutionMediaFeatureEnabled", {{false, Experimental}, {false, None}}},
+        {u"ResourceLoadSchedulingEnabled", {true, Internal}},
+        {u"ResourceUsageOverlayVisible", {{false, None}, {false, Internal}}},
+        {u"RestrictedHTTPResponseAccess", {true, Internal}},
+        {u"SKAttributionEnabled", {{false, None}, {true, Boolean}}},
+        {u"SafeBrowsingEnabled", {true, Boolean}},
+        {u"SampledPageTopColorMaxDifference", {double{0}, None}},
+        {u"SampledPageTopColorMinHeight", {double{0}, None}},
+        {u"SansSerifFontFamily", {Preferences::StringValue{u"Helvetica"}, None}},
+        {u"ScreenOrientationAPIEnabled", {{false, None}, {false, Experimental}}},
+        {u"ScreenOrientationLockingAPIEnabled", {{false, None}, {false, Experimental}}},
+        {u"ScreenWakeLockAPIEnabled", {{false, None}, {true, Experimental}}},
+        {u"ScrollAnimatorEnabled", {false, Boolean}},
+        {u"ScrollToTextFragmentEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"ScrollToTextFragmentIndicatorEnabled", {{false, None}, {true, Boolean}}},
+        {u"ScrollingPerformanceTestingEnabled", {false, Internal}},
+        {u"SecureContextChecksEnabled", {true, Internal}},
+        {u"SelectTrailingWhitespaceEnabled", {false, Boolean}},
+        {u"SelectionAPIForShadowDOMEnabled", {{false, None}, {true, Experimental}}},
+        {u"SelectionAcrossShadowBoundariesEnabled", {{true, Internal}, {false, None}}},
+        {u"SelectionFlippingEnabled", {{true, Internal}, {true, Boolean}}},
+        {u"SelectionPaintingWithoutSelectionGapsEnabled", {false, Boolean}},
+        {u"SendMouseEventsToDisabledFormControlsEnabled", {{false, None}, {false, Experimental}}},
+        {u"SerifFontFamily", {Preferences::StringValue{u"Times"}, None}},
+        {u"ServerTimingEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"ServiceWorkerEntitlementDisabledForTesting", {false, None}},
+        {u"ShapeDetection", {{false, None}, {false, Experimental}}},
+        {u"SharedWorkerEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"ShouldAllowUserInstalledFonts", {true, Boolean}},
+        {u"ShouldConvertInvalidURLsToBlank", {true, Boolean}},
+        {u"ShouldConvertPositionStyleOnCopy", {false, Boolean}},
+        {u"ShouldDecidePolicyBeforeLoadingQuickLookPreview", {false, Boolean}},
+        {u"ShouldDeferAsynchronousScriptsUntilAfterDocumentLoadOrFirstPaint", {true, Experimental}},
+        {u"ShouldDisplayCaptions", {false, Boolean}},
+        {u"ShouldDisplaySubtitles", {false, Boolean}},
+        {u"ShouldDisplayTextDescriptions", {false, Boolean}},
+        {u"ShouldDropNearSuspendedAssertionAfterDelay", {{false, None}, {false, Internal}}},
+        {u"ShouldIgnoreMetaViewport", {false, Boolean}},
+        {u"ShouldPrintBackgrounds", {false, Boolean}},
+        {u"ShouldRespectImageOrientation", {false, Boolean}},
+        {u"ShouldRestrictBaseURLSchemes", {false, Boolean}},
+        {u"ShouldSuppressTextInputFromEditingDuringProvisionalNavigation", {false, Boolean}},
+        {u"ShouldTakeNearSuspendedAssertions", {{false, None}, {true, Internal}}},
+        {u"ShouldUseServiceWorkerShortTimeout", {false, Boolean}},
+        {u"ShowMediaStatsContextMenuItemEnabled", {false, Boolean}},
+        {u"ShowModalDialogEnabled", {false, Boolean}},
+        {u"ShowsToolTipOverTruncatedText", {false, Boolean}},
+        {u"ShowsURLsInToolTipsEnabled", {false, Boolean}},
+        {u"ShrinksStandaloneImagesToFit", {true, Boolean}},
+        {u"SimpleLineLayoutDebugBordersEnabled", {false, Boolean}},
+        {u"SimpleLineLayoutEnabled", {{true, Internal}, {true, Boolean}}},
+        {u"SiteIsolationEnabled", {{false, None}, {false, Internal}}},
+        {u"SmartInsertDeleteEnabled", {true, Boolean}},
+        {u"SourceBufferChangeTypeEnabled", {{false, None}, {std::monostate{}, Unverified}}},
+        {u"SpatialNavigationEnabled", {false, Boolean}},
+        {u"SpeechRecognitionEnabled", {false, Experimental}},
+        {u"SpeechSynthesisAPIEnabled", {{false, None}, {true, Boolean}}},
+        {u"SpringTimingFunctionEnabled", {{false, Experimental}, {false, Internal}}},
+        {u"Standalone", {false, Boolean}},
+        {u"StandardFontFamily", {Preferences::StringValue{u"Times"}, None}},
+        {u"StorageAPIEnabled", {false, Experimental}},
+        {u"StorageAPIEstimateEnabled", {{false, None}, {false, Experimental}}},
+        {u"StorageAccessAPIEnabled", {{true, None}, {true, Experimental}}},
+        {u"StorageBlockingPolicy", {std::uint32_t{1}, None}},
+        {u"StrictSecureDecodingForAllObjC", {{false, None}, {true, Internal}}},
+        {u"SubgridEnabled", {{false, None}, {true, Experimental}}},
+        {u"SubpixelAntialiasedLayerTextEnabled", {false, None}},
+        {u"SubresourceIntegrityEnabled", {{true, None}, {false, None}}},
+        {u"SuppressesIncrementalRendering", {false, Boolean}},
+        {u"SyntheticEditingCommandsEnabled", {true, Experimental}},
+        {u"SystemLayoutDirection", {std::uint32_t{0}, None}},
+        {u"TabsToLinks", {false, Boolean}},
+        {u"TelephoneNumberParsingEnabled", {false, Boolean}},
+        {u"TemporaryTileCohortRetentionEnabled", {true, Boolean}},
+        {u"TextAreasAreResizable", {true, Boolean}},
+        {u"TextInteractionEnabled", {true, Boolean}},
+        {u"ThirdPartyIframeRedirectBlockingEnabled", {true, Experimental}},
+        {u"ThreadedScrollingEnabled", {true, Boolean}},
+        {u"TiledScrollingIndicatorVisible", {{false, None}, {false, Internal}}},
+        {u"TrackConfigurationEnabled", {false, Experimental}},
+        {u"TransformStreamAPIEnabled", {true, Experimental}},
+        {u"TreatsAnyTextCSSLinkAsStylesheet", {false, Boolean}},
+        {u"UndoManagerAPIEnabled", {false, Internal}},
+        {u"UnprefixedFullscreenAPIEnabled", {{false, None}, {true, Experimental}}},
+        {u"UpgradeKnownHostsToHTTPSEnabled", {true, Internal}},
+        {u"UseGeneralDirectoryForStorage", {{false, None}, {true, Internal}}},
+        {u"UseGiantTiles", {false, Boolean}},
+        {u"UseImageDocumentForSubframePDF", {false, Boolean}},
+        {u"UseLegacyBackgroundSizeShorthandBehavior", {false, Boolean}},
+        {u"UseLegacyTextAlignPositionedElementBehavior", {false, Boolean}},
+        {u"UsePreHTML5ParserQuirks", {false, Boolean}},
+        {u"UserActivationAPIEnabled", {{false, None}, {true, Experimental}}},
+        {u"UserGesturePromisePropagationEnabled", {{true, Experimental}, {true, Internal}}},
+        {u"UserInterfaceDirectionPolicy", {std::uint32_t{0}, None}},
+        {u"UsesBackForwardCache", {true, Boolean}},
+        {u"UsesEncodingDetector", {false, Boolean}},
+        {u"VerifyWindowOpenUserGestureFromUIProcess", {{false, None}, {false, Experimental}}},
+        {u"VerticalFormControlsEnabled", {{false, None}, {false, Experimental}}},
+        {u"VideoPresentationModeAPIEnabled", {{false, None}, {true, Boolean}}},
+        {u"VideoQualityIncludesDisplayCompositingEnabled", {false, Boolean}},
+        {u"ViewGestureDebuggingEnabled", {false, Boolean}},
+        {u"ViewportFitEnabled", {{true, None}, {false, None}}},
+        {u"VisibleDebugOverlayRegions", {std::uint32_t{0}, None}},
+        {u"VisualViewportAPIEnabled", {true, Experimental}},
+        {u"VisualViewportEnabled", {true, Boolean}},
+        {u"WantsBalancedSetDefersLoadingBehavior", {false, Boolean}},
+        {u"WebAPIStatisticsEnabled", {false, Internal}},
+        {u"WebAPIsInShadowRealmEnabled", {{false, None}, {false, Internal}}},
+        {u"WebAnimationsCSSIntegrationEnabled", {{true, None}, {true, Experimental}}},
+        {u"WebAnimationsCompositeOperationsEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"WebAnimationsCustomEffectsEnabled", {false, Experimental}},
+        {u"WebAnimationsCustomFrameRateEnabled", {false, Experimental}},
+        {u"WebAnimationsEnabled", {{true, None}, {true, Experimental}}},
+        {u"WebAnimationsIterationCompositeEnabled", {{false, None}, {true, Experimental}}},
+        {u"WebAnimationsMutableTimelinesEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"WebAuthenticationLocalAuthenticatorEnabled", {false, Boolean}},
+        {u"WebCryptoSafeCurvesEnabled", {{false, None}, {false, Experimental}}},
+        {u"WebGLDraftExtensionsEnabled", {{false, None}, {false, Internal}}},
+        {u"WebGLEnabled", {{true, None}, {true, Experimental}}},
+        {u"WebGLTimerQueriesEnabled", {false, Boolean}},
+        {u"WebGPU", {false, None}},
+        {u"WebGPUEnabled", {{false, None}, {false, Internal}}},
+        {u"WebInspectorEngineeringSettingsAllowed", {{false, None}, {false, Internal}}},
+        {u"WebLocksAPIEnabled", {true, Experimental}},
+        {u"WebMParserEnabled", {{false, None}, {std::monostate{}, Unverified}}},
+        {u"WebMusicPlayerEnabled", {false, Boolean}},
+        {u"WebRTCAudioLatencyAdaptationEnabled", {{false, None}, {true, Internal}}},
+        {u"WebRTCLegacyAPIEnabled", {false, None}},
+        {u"WebRTCMDNSICECandidatesEnabled", {false, Boolean}},
+        {u"WebSecurityEnabled", {true, Boolean}},
+        {u"WebShareEnabled", {false, Boolean}},
+        {u"WebShareFileAPIEnabled", {false, Experimental}},
+        {u"WebSocketEnabled", {{false, None}, {true, Boolean}}},
+        {u"WheelEventGesturesBecomeNonBlocking", {true, Experimental}},
+        {u"WindowFocusRestricted", {true, Boolean}},
+        {u"WirelessPlaybackTargetAPIEnabled", {{false, None}, {true, Boolean}}},
+        {u"XSSAuditorEnabled", {false, None}},
     };
     return definitions;
+}
+
+bool IsFeatureOf(FeatureKind list, std::u16string_view key) {
+    const auto it = Definitions().find(key);
+    if (it == Definitions().end()) return false;
+    const auto feature = it->second.OfProgram().feature;
+    if (feature == FeatureKind::Unverified) throw std::runtime_error("WKPreferences: media feature availability is unknown");
+    return ProgramWebKitVersion() == WebKitVersion::V616 ? feature != FeatureKind::None : feature == list;
 }
 
 }
 
 Preferences::Preferences(StringValue identifier) : identifier(std::move(identifier)) {
     values.emplace(u"ShouldRestrictBaseURLSchemes", true);
+    if (ProgramWebKitVersion() != WebKitVersion::V616) {
+        overriddenDefaults.emplace(u"JavaEnabled", true);
+        overriddenDefaults.emplace(u"JavaEnabledForLocalFiles", true);
+    }
     overriddenDefaults.emplace(u"PluginsEnabled", true);
     overriddenDefaults.emplace(u"StorageBlockingPolicy", std::uint32_t{0});
 }
@@ -467,13 +519,14 @@ const Preferences::Value* Preferences::findValue(std::u16string_view key, std::s
     if (const auto it = overriddenDefaults.find(key); it != overriddenDefaults.end() && it->second.index() == type) return &it->second;
     const auto it = Definitions().find(key);
     if (it == Definitions().end()) return nullptr;
-    if (std::holds_alternative<std::monostate>(it->second.value))
+    const auto& value = it->second.OfProgram().value;
+    if (std::holds_alternative<std::monostate>(value))
         throw std::runtime_error("WKPreferences: proprietary PlayStation media-player build configuration is unknown");
-    return &it->second.value;
+    return &value;
 }
 
 bool Preferences::GetBool(std::u16string_view key) const {
-    const auto* value = findValue(key, 1);
+    const auto* value = findValue(key, 0);
     if (value) {
         if (const auto* result = std::get_if<bool>(value)) return *result;
     }
@@ -481,7 +534,7 @@ bool Preferences::GetBool(std::u16string_view key) const {
 }
 
 std::uint32_t Preferences::GetUInt32(std::u16string_view key) const {
-    const auto* value = findValue(key, 2);
+    const auto* value = findValue(key, 1);
     if (value) {
         if (const auto* result = std::get_if<std::uint32_t>(value)) return *result;
     }
@@ -489,7 +542,7 @@ std::uint32_t Preferences::GetUInt32(std::u16string_view key) const {
 }
 
 double Preferences::GetDouble(std::u16string_view key) const {
-    const auto* value = findValue(key, 3);
+    const auto* value = findValue(key, 2);
     if (value) {
         if (const auto* result = std::get_if<double>(value)) return *result;
     }
@@ -497,7 +550,7 @@ double Preferences::GetDouble(std::u16string_view key) const {
 }
 
 Preferences::StringValue Preferences::GetString(std::u16string_view key) const {
-    const auto* value = findValue(key, 4);
+    const auto* value = findValue(key, 3);
     if (value) {
         if (const auto* result = std::get_if<StringValue>(value)) return *result;
     }
@@ -514,8 +567,9 @@ void Preferences::Set(std::u16string_view key, Value value) {
     }
     if (!existing) {
         if (const auto it = Definitions().find(key); it != Definitions().end()) {
-            if (it->second.value.index() == value.index()) existing = &it->second.value;
-            else if (std::holds_alternative<std::monostate>(it->second.value)) {
+            const auto& start = it->second.OfProgram().value;
+            if (start.index() == value.index()) existing = &start;
+            else if (std::holds_alternative<std::monostate>(start)) {
                 values.insert_or_assign(std::u16string(key), std::move(value));
                 return;
             }
@@ -527,23 +581,23 @@ void Preferences::Set(std::u16string_view key, Value value) {
     values.insert_or_assign(std::u16string(key), std::move(value));
 }
 
-void Preferences::SetFeature(std::u16string_view key, bool value) {
-    const auto it = Definitions().find(key);
-    if (it == Definitions().end() || it->second.feature == FeatureKind::None) return;
-    if (it->second.feature == FeatureKind::Unverified)
-        throw std::runtime_error("WKPreferences: media feature availability is unknown");
-    Set(key, value);
+void Preferences::SetExperimentalFeature(std::u16string_view key, bool value) {
+    if (IsFeatureOf(FeatureKind::Experimental, key)) Set(key, value);
+}
+
+void Preferences::SetInternalDebugFeature(std::u16string_view key, bool value) {
+    if (IsFeatureOf(FeatureKind::Internal, key)) Set(key, value);
 }
 
 void Preferences::EnableAllExperimentalFeatures() {
     for (const auto& [key, definition] : Definitions()) {
-        if (definition.feature == FeatureKind::Testable) Set(key, true);
+        if (definition.OfProgram().feature == FeatureKind::Experimental) Set(key, true);
     }
 }
 
 void Preferences::ResetAllInternalDebugFeatures() {
     for (const auto& [key, definition] : Definitions()) {
-        if (definition.feature == FeatureKind::Internal) Set(key, definition.value);
+        if (definition.OfProgram().feature == FeatureKind::Internal) Set(key, definition.OfProgram().value);
     }
 }
 
@@ -553,6 +607,15 @@ namespace {
 
 NKWebKit::Preferences* PreferencesFromRef(const void* ref, const char* function) {
     return NKWebKit::Cast<NKWebKit::Preferences>(ref, function);
+}
+
+bool GetBefore(NKWebKit::WebKitVersion constantSince, const void* ref, const char* function, std::u16string_view key, bool constant) {
+    if (!ref || NKWebKit::ProgramWebKitVersion() >= constantSince) return constant;
+    return PreferencesFromRef(ref, function)->GetBool(key);
+}
+
+void SetBefore(NKWebKit::WebKitVersion constantSince, const void* ref, const char* function, std::u16string_view key, bool enabled) {
+    if (ref && NKWebKit::ProgramWebKitVersion() < constantSince) PreferencesFromRef(ref, function)->Set(key, enabled);
 }
 
 NKWebKit::Preferences::StringValue StringFromRef(const void* ref, const char* function) {
@@ -589,7 +652,7 @@ void APS5_VABI WKPreferencesEnableAllExperimentalFeatures(const void* preference
 void APS5_VABI WKPreferencesSetExperimentalFeatureForKey(const void* preferencesRef, bool value, const void* experimentalFeatureKey) {
     auto* preferences = PreferencesFromRef(preferencesRef, __func__);
     const auto key = StringFromRef(experimentalFeatureKey, __func__);
-    if (key) preferences->SetFeature(*key, value);
+    if (key) preferences->SetExperimentalFeature(*key, value);
 }
 
 void APS5_VABI WKPreferencesResetAllInternalDebugFeatures(const void* preferencesRef) {
@@ -599,7 +662,7 @@ void APS5_VABI WKPreferencesResetAllInternalDebugFeatures(const void* preference
 void APS5_VABI WKPreferencesSetInternalDebugFeatureForKey(const void* preferencesRef, bool value, const void* internalDebugFeatureKey) {
     auto* preferences = PreferencesFromRef(preferencesRef, __func__);
     const auto key = StringFromRef(internalDebugFeatureKey, __func__);
-    if (key) preferences->SetFeature(*key, value);
+    if (key) preferences->SetInternalDebugFeature(*key, value);
 }
 
 void APS5_VABI WKPreferencesResetTestRunnerOverrides(const void* preferencesRef) {
@@ -823,11 +886,12 @@ bool APS5_VABI WKPreferencesGetTextAreasAreResizable(const void* preferencesRef)
     return PreferencesFromRef(preferencesRef, __func__)->GetBool(u"TextAreasAreResizable");
 }
 
-void APS5_VABI WKPreferencesSetSubpixelAntialiasedLayerTextEnabled(const void*, bool) {
+void APS5_VABI WKPreferencesSetSubpixelAntialiasedLayerTextEnabled(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V616, preferencesRef, __func__, u"SubpixelAntialiasedLayerTextEnabled", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetSubpixelAntialiasedLayerTextEnabled(const void*) {
-    return false;
+bool APS5_VABI WKPreferencesGetSubpixelAntialiasedLayerTextEnabled(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V616, preferencesRef, __func__, u"SubpixelAntialiasedLayerTextEnabled", false);
 }
 
 void APS5_VABI WKPreferencesSetAcceleratedDrawingEnabled(const void* preferencesRef, bool flag) {
@@ -838,12 +902,11 @@ bool APS5_VABI WKPreferencesGetAcceleratedDrawingEnabled(const void* preferences
     return PreferencesFromRef(preferencesRef, __func__)->GetBool(u"AcceleratedDrawingEnabled");
 }
 
-void APS5_VABI WKPreferencesSetAccelerated2DCanvasEnabled(const void* preferencesRef, bool flag) {
-    PreferencesFromRef(preferencesRef, __func__)->Set(u"CanvasUsesAcceleratedDrawing", flag);
+void APS5_VABI WKPreferencesSetAccelerated2DCanvasEnabled(const void*, bool) {
 }
 
-bool APS5_VABI WKPreferencesGetAccelerated2DCanvasEnabled(const void* preferencesRef) {
-    return PreferencesFromRef(preferencesRef, __func__)->GetBool(u"CanvasUsesAcceleratedDrawing");
+bool APS5_VABI WKPreferencesGetAccelerated2DCanvasEnabled(const void*) {
+    return false;
 }
 
 void APS5_VABI WKPreferencesSetCanvasUsesAcceleratedDrawing(const void* preferencesRef, bool flag) {
@@ -894,12 +957,11 @@ bool APS5_VABI WKPreferencesGetWebGLEnabled(const void* preferencesRef) {
     return PreferencesFromRef(preferencesRef, __func__)->GetBool(u"WebGLEnabled");
 }
 
-void APS5_VABI WKPreferencesSetWebRTCLegacyAPIEnabled(const void* preferencesRef, bool flag) {
-    PreferencesFromRef(preferencesRef, __func__)->Set(u"WebRTCLegacyAPIEnabled", flag);
+void APS5_VABI WKPreferencesSetWebRTCLegacyAPIEnabled(const void*, bool) {
 }
 
-bool APS5_VABI WKPreferencesGetWebRTCLegacyAPIEnabled(const void* preferencesRef) {
-    return PreferencesFromRef(preferencesRef, __func__)->GetBool(u"WebRTCLegacyAPIEnabled");
+bool APS5_VABI WKPreferencesGetWebRTCLegacyAPIEnabled(const void*) {
+    return false;
 }
 
 void APS5_VABI WKPreferencesSetWebRTCMDNSICECandidatesEnabled(const void* preferencesRef, bool flag) {
@@ -1180,12 +1242,11 @@ bool APS5_VABI WKPreferencesGetInspectorAdditionsEnabled(const void* preferences
     return PreferencesFromRef(preferencesRef, __func__)->GetBool(u"InspectorAdditionsEnabled");
 }
 
-void APS5_VABI WKPreferencesSetInspectorUsesWebKitUserInterface(const void* preferencesRef, bool flag) {
-    PreferencesFromRef(preferencesRef, __func__)->Set(u"InspectorUsesWebKitUserInterface", flag);
+void APS5_VABI WKPreferencesSetInspectorUsesWebKitUserInterface(const void*, bool) {
 }
 
-bool APS5_VABI WKPreferencesGetInspectorUsesWebKitUserInterface(const void* preferencesRef) {
-    return PreferencesFromRef(preferencesRef, __func__)->GetBool(u"InspectorUsesWebKitUserInterface");
+bool APS5_VABI WKPreferencesGetInspectorUsesWebKitUserInterface(const void*) {
+    return false;
 }
 void APS5_VABI WKPreferencesSetBeaconAPIEnabled(const void* preferencesRef, bool flag) {
     PreferencesFromRef(preferencesRef, __func__)->Set(u"BeaconAPIEnabled", flag);
@@ -1347,11 +1408,12 @@ bool APS5_VABI WKPreferencesGetShouldRespectImageOrientation(const void* prefere
     return PreferencesFromRef(preferencesRef, __func__)->GetBool(u"ShouldRespectImageOrientation");
 }
 
-void APS5_VABI WKPreferencesSetRequestAnimationFrameEnabled(const void*, bool) {
+void APS5_VABI WKPreferencesSetRequestAnimationFrameEnabled(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V616, preferencesRef, __func__, u"RequestAnimationFrameEnabled", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetRequestAnimationFrameEnabled(const void*) {
-    return true;
+bool APS5_VABI WKPreferencesGetRequestAnimationFrameEnabled(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V616, preferencesRef, __func__, u"RequestAnimationFrameEnabled", true);
 }
 
 void APS5_VABI WKPreferencesSetStorageBlockingPolicy(const void* preferencesRef, WKStorageBlockingPolicy policy) {
@@ -2131,11 +2193,12 @@ void APS5_VABI WKPreferencesSetShouldUseServiceWorkerShortTimeout(const void* pr
     PreferencesFromRef(preferencesRef, __func__)->Set(u"ShouldUseServiceWorkerShortTimeout", enabled);
 }
 
-void APS5_VABI WKPreferencesSetAVFoundationNSURLSessionEnabled(const void*, bool) {
+void APS5_VABI WKPreferencesSetAVFoundationNSURLSessionEnabled(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V616, preferencesRef, __func__, u"AVFoundationNSURLSessionEnabled", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetAVFoundationNSURLSessionEnabled(const void*) {
-    return true;
+bool APS5_VABI WKPreferencesGetAVFoundationNSURLSessionEnabled(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V616, preferencesRef, __func__, u"AVFoundationNSURLSessionEnabled", true);
 }
 
 void APS5_VABI WKPreferencesSetPrivateBrowsingEnabled(const void*, bool) {
@@ -2152,11 +2215,12 @@ bool APS5_VABI WKPreferencesGetIgnoreViewportScalingConstraints(const void*) {
     return false;
 }
 
-void APS5_VABI WKPreferencesSetKeygenElementEnabled(const void*, bool) {
+void APS5_VABI WKPreferencesSetKeygenElementEnabled(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V616, preferencesRef, __func__, u"KeygenElementEnabled", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetKeygenElementEnabled(const void*) {
-    return false;
+bool APS5_VABI WKPreferencesGetKeygenElementEnabled(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V616, preferencesRef, __func__, u"KeygenElementEnabled", false);
 }
 
 void APS5_VABI WKPreferencesSetNewBlockInsideInlineModelEnabled(const void*, bool) {
@@ -2243,32 +2307,36 @@ bool APS5_VABI WKPreferencesGetXSSAuditorEnabled(const void*) {
     return false;
 }
 
-void APS5_VABI WKPreferencesSetJavaEnabled(const void*, bool) {
+void APS5_VABI WKPreferencesSetJavaEnabled(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V616, preferencesRef, __func__, u"JavaEnabled", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetJavaEnabled(const void*) {
-    return false;
+bool APS5_VABI WKPreferencesGetJavaEnabled(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V616, preferencesRef, __func__, u"JavaEnabled", false);
 }
 
-void APS5_VABI WKPreferencesSetJavaEnabledForLocalFiles(const void*, bool) {
+void APS5_VABI WKPreferencesSetJavaEnabledForLocalFiles(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V616, preferencesRef, __func__, u"JavaEnabledForLocalFiles", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetJavaEnabledForLocalFiles(const void*) {
-    return false;
+bool APS5_VABI WKPreferencesGetJavaEnabledForLocalFiles(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V616, preferencesRef, __func__, u"JavaEnabledForLocalFiles", false);
 }
 
-void APS5_VABI WKPreferencesSetPaginateDuringLayoutEnabled(const void*, bool) {
+void APS5_VABI WKPreferencesSetPaginateDuringLayoutEnabled(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V616, preferencesRef, __func__, u"PaginateDuringLayoutEnabled", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetPaginateDuringLayoutEnabled(const void*) {
-    return false;
+bool APS5_VABI WKPreferencesGetPaginateDuringLayoutEnabled(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V616, preferencesRef, __func__, u"PaginateDuringLayoutEnabled", false);
 }
 
-void APS5_VABI WKPreferencesSetLoadsSiteIconsIgnoringImageLoadingPreference(const void*, bool) {
+void APS5_VABI WKPreferencesSetLoadsSiteIconsIgnoringImageLoadingPreference(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V616, preferencesRef, __func__, u"LoadsSiteIconsIgnoringImageLoadingPreference", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetLoadsSiteIconsIgnoringImageLoadingPreference(const void*) {
-    return false;
+bool APS5_VABI WKPreferencesGetLoadsSiteIconsIgnoringImageLoadingPreference(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V616, preferencesRef, __func__, u"LoadsSiteIconsIgnoringImageLoadingPreference", false);
 }
 
 void APS5_VABI WKPreferencesSetMediaPlayable(const void* preferencesRef, bool enabled) {
@@ -2319,12 +2387,11 @@ void APS5_VABI WKPreferencesSetUseLegacyTextAlignPositionedElementBehavior(const
     PreferencesFromRef(preferencesRef, __func__)->Set(u"UseLegacyTextAlignPositionedElementBehavior", enabled);
 }
 
-void APS5_VABI WKPreferencesSetApplicationChromeModeEnabled(const void* preferencesRef, bool enabled) {
-    PreferencesFromRef(preferencesRef, __func__)->Set(u"ApplicationChromeModeEnabled", enabled);
+void APS5_VABI WKPreferencesSetApplicationChromeModeEnabled(const void*, bool) {
 }
 
-bool APS5_VABI WKPreferencesGetApplicationChromeModeEnabled(const void* preferencesRef) {
-    return PreferencesFromRef(preferencesRef, __func__)->GetBool(u"ApplicationChromeModeEnabled");
+bool APS5_VABI WKPreferencesGetApplicationChromeModeEnabled(const void*) {
+    return false;
 }
 
 }
