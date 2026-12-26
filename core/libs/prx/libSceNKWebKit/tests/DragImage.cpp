@@ -10,7 +10,16 @@
 #include <stdexcept>
 #include <vector>
 
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define APS5_ASAN 1
+#endif
+#endif
 #if defined(__SANITIZE_ADDRESS__)
+#define APS5_ASAN 1
+#endif
+
+#ifdef APS5_ASAN
 #include <sanitizer/asan_interface.h>
 #endif
 
@@ -592,7 +601,7 @@ static StoredColor* NewStoredColor(std::uint32_t refCount, float red) {
 }
 
 static bool ReleasedOnce(const void* address, std::size_t size) {
-#if defined(__SANITIZE_ADDRESS__)
+#ifdef APS5_ASAN
     (void)size;
     return __asan_address_is_poisoned(address) != 0;
 #else
