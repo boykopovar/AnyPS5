@@ -920,6 +920,12 @@ const GuestLocale::NumGetVtable g_charNumGetVtable{
     _ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix,
     CharNumGetPointer};
 
+void InitCharNumGetFacet(GuestLocale::Facet* self, std::size_t refs, const char* function) {
+    if (self == nullptr) GuestFault_nid_no_patch(function);
+    const GuestLocale::Facet value{&g_charNumGetVtable.facet, static_cast<std::uint32_t>(refs), static_cast<std::uint32_t>(static_cast<std::uint64_t>(refs) >> 32)};
+    if (!CopyOut(self, value)) GuestFault_nid_no_patch(function);
+}
+
 }
 
 extern "C" {
@@ -1151,6 +1157,24 @@ std::size_t APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcE
         }
     }
     return 4;
+}
+
+void APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC1Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs) {
+    InitCharNumGetFacet(self, refs, __func__);
+}
+
+void APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC2Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs) {
+    InitCharNumGetFacet(self, refs, __func__);
+}
+
+void APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC1ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs) {
+    if (info == nullptr) GuestFault_nid_no_patch(__func__);
+    InitCharNumGetFacet(self, refs, __func__);
+}
+
+void APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC2ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs) {
+    if (info == nullptr) GuestFault_nid_no_patch(__func__);
+    InitCharNumGetFacet(self, refs, __func__);
 }
 
 }

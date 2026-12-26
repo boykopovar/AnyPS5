@@ -1,3 +1,4 @@
+#include "prx/libSceLibcInternal/include/Api.hpp"
 #include "prx/libSceLibcInternal/include/InventoryExports.hpp"
 #include "prx/libSceLibcInternal/include/TimeGetFields.hpp"
 #include "prx/libc/include/Api.hpp"
@@ -300,9 +301,12 @@ void CheckB2AdditionalCtorsAndGetcat(bool hasLibrary) {
     _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE5_InitERKSt8_Locinfo_nid_postfix(&tmpPutChar.base, nullptr);
     Require(std::memcmp(&tmpPutChar.names, expectedTimes, sizeof(*expectedTimes)) == 0, "char time_put _Init reads the names without the _Locinfo");
     Require(Throws([] { _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEED0Ev_nid_postfix(nullptr); }), "char time_put D0 null throws");
-    Require(Throws([] { libSceLibcInternalInventory_197_nid_no_patch(); }), "unsupported wide time_put constructor remains throwing");
-    Require(Throws([] { libSceLibcInternalInventory_198_nid_no_patch(); }), "unsupported wide time_put constructor remains throwing");
-    Require(NotImplementedCalls_nid_no_patch() > before, "B2 error paths reported");
+    GuestLocale::Facet tmpPutWide{};
+    Require(FaultsAsGuest([&] { _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_postfix(nullptr, &info, 0); }), "wide time_put C1Locinfo null self faults");
+    Require(FaultsAsGuest([&] { _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_postfix(&tmpPutWide, nullptr, 0); }), "wide time_put C1Locinfo null locinfo faults");
+    Require(FaultsAsGuest([&] { _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_postfix(nullptr, &info, 0); }), "wide time_put C2Locinfo null self faults");
+    Require(FaultsAsGuest([&] { _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_postfix(&tmpPutWide, nullptr, 0); }), "wide time_put C2Locinfo null locinfo faults");
+    Require(NotImplementedCalls_nid_no_patch() == before, "B2 error paths fault or throw without NotImplemented");
 
     if (hasLibrary) {
         using GetcatFn = std::size_t (APS5_VABI*)(GuestLocale::Facet**, const GuestLocale::Implementation* const*);
