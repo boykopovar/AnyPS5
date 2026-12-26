@@ -1,6 +1,7 @@
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -19,6 +20,8 @@ using TimedWait::SleepNanos;
 
 thread_local std::latch* registered = nullptr;
 thread_local bool blocked = false;
+thread_local std::latch* holdWoken = nullptr;
+thread_local std::latch* releaseWoken = nullptr;
 
 struct Condition : TimedWait::Condition {
     template <class Predicate>
@@ -34,6 +37,16 @@ struct Condition : TimedWait::Condition {
     template <class Lock, class Predicate>
     void Wait(Lock& lock, Predicate ready) {
         TimedWait::Condition::Wait(lock, Observe(ready));
+        if (holdWoken) {
+            auto* woken = holdWoken;
+            auto* release = releaseWoken;
+            holdWoken = nullptr;
+            releaseWoken = nullptr;
+            lock.unlock();
+            woken->count_down();
+            release->wait();
+            lock.lock();
+        }
     }
 
     template <class Lock, class Predicate>
@@ -85,12 +98,60 @@ void CheckDrain(std::initializer_list<std::uint64_t> timeouts, Call call) {
     for (auto& waiter : waiters) waiter.join();
 }
 
+void CheckCancelWhileDraining() {
+    const int poll = sceRudpPollCreate(1);
+    Require(poll > 0, "sceRudpPollCreate failed");
+    std::latch waiterBlocked(1);
+    std::latch waiterDraining(1);
+    std::latch releaseDraining(1);
+    std::latch secondCancelObserved(1);
+    std::atomic<bool> secondCancelReturnedEarly{false};
+    std::atomic<bool> secondCancelBlocked{false};
+    std::thread waiter([poll, &waiterBlocked, &waiterDraining, &releaseDraining] {
+        ObservedWait::registered = &waiterBlocked;
+        ObservedWait::blocked = false;
+        ObservedWait::holdWoken = &waiterDraining;
+        ObservedWait::releaseWoken = &releaseDraining;
+        std::array<RudpPollEvent, 4> events{};
+        const int result = sceRudpPollWait(poll, events.data(), events.size(), Forever);
+        Require(result == Cancelled, "a cancelled poll waiter did not return 0x80770014");
+    });
+    waiterBlocked.wait();
+    std::thread firstCancel([poll] {
+        Require(sceRudpPollCancel(poll) == 0, "first sceRudpPollCancel failed");
+    });
+    waiterDraining.wait();
+    std::thread secondCancel([poll, &secondCancelObserved, &secondCancelReturnedEarly, &secondCancelBlocked] {
+        ObservedWait::registered = &secondCancelObserved;
+        ObservedWait::blocked = false;
+        Require(sceRudpPollCancel(poll) == 0, "second sceRudpPollCancel failed");
+        const bool blocked = ObservedWait::blocked;
+        secondCancelBlocked.store(blocked);
+        if (!blocked) {
+            secondCancelReturnedEarly.store(true);
+            secondCancelObserved.count_down();
+        }
+    });
+    secondCancelObserved.wait();
+    Require(!secondCancelReturnedEarly.load(), "sceRudpPollCancel returned while a waiter was draining");
+    releaseDraining.count_down();
+    waiter.join();
+    firstCancel.join();
+    secondCancel.join();
+    Require(secondCancelBlocked.load(), "sceRudpPollCancel did not wait for draining waiters");
+    std::array<RudpPollEvent, 4> events{};
+    Require(sceRudpPollWait(poll, events.data(), events.size(), 0) == 0,
+            "sceRudpPollCancel armed cancelPending while a waiter was draining");
+    Require(sceRudpPollDestroy(poll) == 0, "sceRudpPollDestroy failed");
+}
+
 }
 
 int main() {
     alignas(16) static std::array<unsigned char, 0x10000> pool{};
     Require(sceRudpInit_nid_postfix(pool.data(), static_cast<int>(pool.size())) == 0, "sceRudpInit failed");
 
+    CheckCancelWhileDraining();
     CheckDrain({Forever, 10000000}, [](int poll) {
         Require(sceRudpPollDestroy(poll) == 0, "sceRudpPollDestroy with waiters failed");
     });

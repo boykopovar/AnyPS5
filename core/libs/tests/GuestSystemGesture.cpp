@@ -33,6 +33,17 @@ static bool Throws(TCall call) {
     return false;
 }
 
+template <typename TCall>
+static bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 static void TestTouchRecognizerInformation(std::int32_t handle, int invalidArgument, int invalidHandle) {
     constexpr std::int32_t gestureType = 2;
     const SystemGestureRectangle area{10.0f, 20.0f, 300.0f, 400.0f, {}};
@@ -258,7 +269,9 @@ static void TestInputGuestMemory(std::int32_t handle, int invalidArgument, int i
     }
     Require(sceSystemGestureGetPrimitiveTouchEventsCount(handle) == 1);
     errno = EDOM;
-    Require(sceSystemGestureSetTouchAreaInformation(handle, memory + page) == invalidArgument && errno == EDOM);
+    Require(Faults([&] { sceSystemGestureSetTouchAreaInformation(handle, memory + page); }, "sceSystemGestureSetTouchAreaInformation") && errno == EDOM);
+    errno = EDOM;
+    Require(Faults([&] { sceSystemGestureSetTouchAreaInformation(handle, memory + page - 16); }, "sceSystemGestureSetTouchAreaInformation") && errno == EDOM);
     auto* exactArea = memory + page - 32;
     std::memset(exactArea, 0x5a, 32);
     errno = EDOM;

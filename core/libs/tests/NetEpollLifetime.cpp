@@ -162,6 +162,12 @@ static void CheckFairness() {
         NetEpollEvent event{};
         Require(sceNetEpollWait(epoll, &event, 1, 1000000) == 1);
     }
+    std::array<NetEpollEvent, 4> arrived{};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (sceNetEpollWait(epoll, arrived.data(), 4, 1000000) != 4) {
+        Require(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     std::sort(receivers.begin(), receivers.end());
     for (const int capacity : {1, 2, 3, 4}) {
         std::vector<int> reported;
