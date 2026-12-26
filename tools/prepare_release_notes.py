@@ -30,25 +30,37 @@ def release_body(notes, limit=BODY_LIMIT):
         return notes
     section = None
     fence = ""
+    comment = False
     for line in re.finditer(r"[^\r\n]*(?:\r\n|\r|\n|$)", notes):
         content = line.group().rstrip("\r\n")
         marker = re.match(r" {0,3}(`{3,}|~{3,})(.*)", content)
-        if marker:
-            run, info = marker.groups()
-            if fence:
+        if fence:
+            if marker:
+                run, info = marker.groups()
                 if run.startswith(fence) and not info.strip(" \t"):
                     fence = ""
-            elif run[0] == "~" or "`" not in info:
+            continue
+        if comment:
+            if "-->" in content:
+                comment = False
+            continue
+        if marker:
+            run, info = marker.groups()
+            if run[0] == "~" or "`" not in info:
                 fence = run
-        elif not fence:
-            heading = re.fullmatch(r" {0,3}(#{1,2})(?:[ \t]+(.*))?", content)
-            if section is None:
-                if heading and heading[1] == "##":
-                    title = re.sub(r"[ \t]+#+[ \t]*$", "", heading[2] or "").rstrip(" \t")
-                    if title == "What's Changed":
-                        section = line.start()
-            elif heading or re.match(r" {0,3}\*\*Full Changelog\*\*:", content):
-                return notes[:section] + notes[line.start():]
+            continue
+        comment_start = content.find("<!--")
+        if comment_start >= 0:
+            comment = "-->" not in content[comment_start + 4:]
+            continue
+        heading = re.fullmatch(r" {0,3}(#{1,2})(?:[ \t]+(.*))?", content)
+        if section is None:
+            if heading and heading[1] == "##":
+                title = re.sub(r"[ \t]+#+[ \t]*$", "", heading[2] or "").rstrip(" \t")
+                if title == "What's Changed":
+                    section = line.start()
+        elif heading or re.match(r" {0,3}\*\*Full Changelog\*\*:", content):
+            return notes[:section] + notes[line.start():]
     return notes[:section]
 
 
