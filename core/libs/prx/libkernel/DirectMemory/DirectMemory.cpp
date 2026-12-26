@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwctype>
+#include <functional>
 #include <memory>
 #include <new>
 #include <limits>
@@ -1545,14 +1546,18 @@ void RecordReservation(const void* addr, size_t len, std::uint64_t mappingSerial
     g_reservations.merge(replacement);
 }
 
-std::optional<std::pair<std::uintptr_t, ReservationRange>> FindReservation(std::uintptr_t addr) {
+std::optional<std::pair<std::uintptr_t, ReservationRange>> FindReservationRange(const ReservationRanges& ranges, std::uintptr_t addr) {
     std::lock_guard lock(g_reservationLock);
-    const auto next = g_reservations.upper_bound(addr);
-    if (next == g_reservations.begin()) return std::nullopt;
+    const auto next = ranges.upper_bound(addr);
+    if (next == ranges.begin()) return std::nullopt;
     const auto containing = std::prev(next);
     if (addr >= containing->second.end) return std::nullopt;
     return *containing;
 }
+
+auto FindReservation(std::uintptr_t addr) { return FindReservationRange(g_reservations, addr); }
+
+auto FindPoolCommit(std::uintptr_t addr) { return FindReservationRange(g_poolCommits, addr); }
 
 int ReportedProtection(int prot) {
     if ((prot & 0x2) != 0) prot |= 0x1;
@@ -1721,18 +1726,13 @@ std::optional<Placement> PlaceMap(GuestAllocations::Mutation& mutation, void* hi
     return placement;
 }
 
-int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment) {
-    ValidateOutput(addr);
-    ValidateAlignment(alignment);
-    if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
-    if (physStart < 0 || (static_cast<std::uint64_t>(physStart) & (PS5_PAGE_SIZE - 1)) != 0 || static_cast<std::uint64_t>(physStart) >= DIRECT_MEMORY_SIZE || len > DIRECT_MEMORY_SIZE - static_cast<std::uint64_t>(physStart)) {
-        return SCE_KERNEL_ERROR_EINVAL;
-    }
-    if ((prot & ~0x3F7) == 0 && (prot & GuestProtCpuExecute) != 0) return SCE_KERNEL_ERROR_EINVAL;
-    RequireFixedTarget(*addr, len, flags, alignment, prot);
-    const DirectMapHold hold(static_cast<std::uint64_t>(physStart), static_cast<std::uint64_t>(physStart) + len);
-    if (!hold) return SCE_KERNEL_ERROR_ENOMEM;
-    GuestAllocations::Mutation mutation;
+std::atomic<void (*)()> g_retypePause{nullptr};
+
+static void PauseBeforeRetype() {
+    if (const auto pause = g_retypePause.load(std::memory_order_acquire)) pause();
+}
+
+static int MapHeldDirect(GuestAllocations::Mutation& mutation, void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment) {
     const auto placement = PlaceMap(mutation, *addr, len, flags, alignment, physStart);
     if (!placement) return SCE_KERNEL_ERROR_ENOMEM;
     void* placed = placement->address;
@@ -1762,6 +1762,26 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
     RecordProtection(mapped, len, prot);
     SetSharedMapping(mapped, len, false);
     Trace("map direct %p+0x%zx phys=0x%llx prot=0x%x flags=0x%x align=0x%zx", mapped, len, static_cast<unsigned long long>(physStart), prot, flags, alignment);
+    return 0;
+}
+
+int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment, int memoryType) {
+    ValidateOutput(addr);
+    ValidateAlignment(alignment);
+    if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
+    if (physStart < 0 || (static_cast<std::uint64_t>(physStart) & (PS5_PAGE_SIZE - 1)) != 0 || static_cast<std::uint64_t>(physStart) >= DIRECT_MEMORY_SIZE || len > DIRECT_MEMORY_SIZE - static_cast<std::uint64_t>(physStart)) {
+        return SCE_KERNEL_ERROR_EINVAL;
+    }
+    if ((prot & ~0x3F7) == 0 && (prot & GuestProtCpuExecute) != 0) return SCE_KERNEL_ERROR_EINVAL;
+    RequireFixedTarget(*addr, len, flags, alignment, prot);
+    const DirectMapHold hold(static_cast<std::uint64_t>(physStart), static_cast<std::uint64_t>(physStart) + len);
+    if (!hold) return SCE_KERNEL_ERROR_ENOMEM;
+    auto spares = memoryType == KeepMemoryType ? DirectMemoryBlocks{} : DirectMemoryRetypeSpares();
+    GuestAllocations::Mutation mutation;
+    const int result = MapHeldDirect(mutation, addr, len, prot, flags, physStart, alignment);
+    if (result != 0 || memoryType == KeepMemoryType) return result;
+    PauseBeforeRetype();
+    DirectMemoryRetypeWithSpares(physStart, len, memoryType, spares);
     return 0;
 }
 
@@ -2099,7 +2119,37 @@ static int FindImagesOverlapping(dl_phdr_info* image, std::size_t, void* data) {
 }
 #endif
 
-int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart, PoolCommitment commitment) {
+static bool HoldsFlexiblePage(const GuestAllocations::Mutation& mutation, std::uintptr_t first, std::uintptr_t end) {
+    bool found = false;
+    mutation.ForRegistered(reinterpret_cast<const void*>(first), end - first, [&](const void* piece, std::size_t pieceBytes) {
+        auto cursor = reinterpret_cast<std::uintptr_t>(piece);
+        const auto pieceEnd = cursor + pieceBytes;
+        while (!found && cursor < pieceEnd) {
+            if (const auto reservation = FindReservation(cursor)) {
+                cursor = reservation->second.end;
+                continue;
+            }
+            if (const auto commit = FindPoolCommit(cursor)) {
+                cursor = commit->second.end;
+                continue;
+            }
+            {
+                std::lock_guard lock(g_directLock);
+                const auto next = g_directMappings.upper_bound(cursor);
+                if (next != g_directMappings.begin() && std::prev(next)->second.end > cursor) {
+                    cursor = std::prev(next)->second.end;
+                    continue;
+                }
+            }
+            const auto range = mutation.Lookup(cursor);
+            found = range->releasable;
+            cursor = range->address + range->bytes;
+        }
+    });
+    return found;
+}
+
+static int ProtectAndUpdate(const void* addr, size_t len, int prot, bool requireMappedStart, PoolCommitment commitment, bool refuseFlexible, const std::function<void()>& updateWhileRegistryHeld) {
     Trace("protect %p+0x%zx prot=0x%x", addr, len, prot);
     const auto address = reinterpret_cast<std::uintptr_t>(addr);
     constexpr auto pageMask = static_cast<std::uintptr_t>(PS5_PAGE_SIZE - 1);
@@ -2112,6 +2162,10 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart, 
 #endif
     auto bytes = static_cast<std::size_t>(end - first);
     const void* pointer = reinterpret_cast<const void*>(first);
+    if (refuseFlexible) {
+        const GuestAllocations::Mutation mutation;
+        if (HoldsFlexiblePage(mutation, first, address + len)) return SCE_KERNEL_ERROR_ENOTSUP;
+    }
     const auto nativeProtection = LinuxProtFromSce(prot);
     RequireProtectTarget(addr, len, prot);
     if (GuestThreadStackHostRangeOverlaps(address, address + len))
@@ -2184,6 +2238,7 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart, 
         pointer = reinterpret_cast<const void*>(first);
         bytes = static_cast<std::size_t>(end - first);
         spans.clear();
+        if (refuseFlexible && HoldsFlexiblePage(mutation, first, address + len)) return SCE_KERNEL_ERROR_ENOTSUP;
 #ifdef _WIN32
         for (auto cursor = first; cursor < end;) {
             MEMORY_BASIC_INFORMATION view{};
@@ -2226,14 +2281,16 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart, 
         RecordProtection(span, spanBytes, prot);
         MovePoolCommitment(span, spanBytes, commitment);
     }
+    if (updateWhileRegistryHeld) updateWhileRegistryHeld();
     return 0;
 }
 
-std::atomic<void (*)()> g_retypePause{nullptr};
+int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart, PoolCommitment commitment) {
+    return ProtectAndUpdate(addr, len, prot, requireMappedStart, commitment, false, {});
+}
 
-int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requireMappedStart, PoolCommitment commitment) {
-    const int result = DoMprotect(addr, len, prot, requireMappedStart, commitment);
-    if (result != 0) return result;
+static void RetypeMappedRange(const void* addr, size_t len, int type) {
+    PauseBeforeRetype();
     const auto address = reinterpret_cast<std::uintptr_t>(addr);
     constexpr auto pageMask = static_cast<std::uintptr_t>(PS5_PAGE_SIZE - 1);
     const auto first = address & ~pageMask;
@@ -2248,8 +2305,16 @@ int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requir
         const auto high = std::min(it->second.end, end);
         physical.emplace_back(it->second.phys + low - it->first, high - low);
     }
-    if (const auto pause = g_retypePause.load(std::memory_order_acquire)) pause();
     for (const auto& [phys, bytes] : physical) DirectMemoryRetypeLocked(pool, static_cast<int64_t>(phys), bytes, type);
+}
+
+int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requireMappedStart, PoolCommitment commitment, bool refuseFlexible) {
+    bool retyped = false;
+    const int result = ProtectAndUpdate(addr, len, prot, requireMappedStart, commitment, refuseFlexible, [&] {
+        RetypeMappedRange(addr, len, type);
+        retyped = true;
+    });
+    if (result == 0 && !retyped) RetypeMappedRange(addr, len, type);
     return result;
 }
 
@@ -2427,11 +2492,7 @@ bool GuestReservation(std::uintptr_t addr, std::uintptr_t* start, std::uintptr_t
     return true;
 }
 
-bool GuestPoolCommit(std::uintptr_t addr) {
-    std::lock_guard lock(g_reservationLock);
-    const auto next = g_poolCommits.upper_bound(addr);
-    return next != g_poolCommits.begin() && addr < std::prev(next)->second.end;
-}
+bool GuestPoolCommit(std::uintptr_t addr) { return FindPoolCommit(addr).has_value(); }
 
 std::size_t PoolCommittedBytes() {
     std::lock_guard lock(g_reservationLock);
