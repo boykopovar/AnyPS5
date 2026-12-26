@@ -10775,7 +10775,7 @@ public:
 
     std::uint64_t Address(std::size_t offset = 0) const { return reinterpret_cast<std::uint64_t>(base) + offset; }
 
-    void LeaveWatch() const { AgcDriver::GuestMemory::Unwatch(Address(), bytes); }
+    void LeaveWatch() const { AgcDriver::GuestMemory::UnwatchImportBookkeeping(Address(), bytes); }
 
     void ReturnToWatch() const {
 #ifdef _WIN32
