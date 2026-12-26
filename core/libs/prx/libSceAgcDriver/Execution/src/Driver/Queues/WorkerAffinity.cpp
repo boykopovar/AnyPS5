@@ -54,7 +54,7 @@ void NameDriverThread(const char* name) {
 #endif
 }
 
-#ifdef __linux__
+#if defined(_WIN32) || defined(__linux__)
 namespace {
 void NoteWorkerThread();
 }
@@ -62,7 +62,7 @@ void NoteWorkerThread();
 
 void PinWorkerThread(const char* role) {
     TracyZone::NameThread(role);
-#ifdef __linux__
+#if defined(_WIN32) || defined(__linux__)
     NoteWorkerThread();
 #endif
     const auto mask = WorkerAffinityMask();
@@ -88,6 +88,9 @@ struct Reservation {
     CpuTopology::CpuSet set;
     unsigned long thread = 0;
     std::vector<std::uint32_t> allowed;
+#ifdef _WIN32
+    HANDLE handle = nullptr;
+#endif
 };
 
 constexpr std::size_t CommitterSlot = 0;
@@ -95,10 +98,8 @@ constexpr std::size_t FinisherSlot = 1;
 
 std::mutex reservationMutex;
 std::array<std::optional<Reservation>, 2> reservations;
-#ifdef __linux__
 std::vector<unsigned long> workerThreads;
 std::vector<std::uint32_t> pipelineCpus;
-#endif
 
 const CoreSwitches& Switches() {
     static const CoreSwitches switches = [] {
@@ -137,12 +138,38 @@ std::vector<CpuTopology::CpuSet> SystemCpuSets() {
     return sets;
 }
 
-bool SelectCpuSets(HANDLE thread, const CpuTopology::CpuSet& set, const std::vector<std::uint32_t>& allowed) {
+bool SelectCpuSetIds(HANDLE thread, const std::vector<std::uint32_t>& cpus) {
     using SetCpuSets = BOOL(WINAPI*)(HANDLE, const ULONG*, ULONG);
     static const auto setSelected = ThreadName::Resolve<SetCpuSets>("SetThreadSelectedCpuSets");
-    if (setSelected == nullptr) return false;
-    const std::vector<ULONG> ids = allowed.empty() ? std::vector<ULONG>(1, set.id) : std::vector<ULONG>(allowed.begin(), allowed.end());
+    if (setSelected == nullptr || cpus.empty()) return false;
+    const std::vector<ULONG> ids(cpus.begin(), cpus.end());
     return setSelected(thread, ids.data(), static_cast<ULONG>(ids.size())) != 0;
+}
+
+bool SelectCpuSets(HANDLE thread, const CpuTopology::CpuSet& set, const std::vector<std::uint32_t>& allowed) {
+    if (allowed.empty()) return SelectCpuSetIds(thread, {set.id});
+    return SelectCpuSetIds(thread, allowed);
+}
+
+HANDLE OpenOwnThread(unsigned long tid) {
+    using GetProcessIdOfThread = DWORD(WINAPI*)(HANDLE);
+    static const auto ownerOf = ThreadName::Resolve<GetProcessIdOfThread>("GetProcessIdOfThread");
+    const HANDLE thread = OpenThread(THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
+    if (thread == nullptr || ownerOf == nullptr || ownerOf(thread) != GetCurrentProcessId()) {
+        if (thread != nullptr) CloseHandle(thread);
+        return nullptr;
+    }
+    return thread;
+}
+
+unsigned long CurrentThread() {
+    return GetCurrentThreadId();
+}
+
+void NoteWorkerThread() {
+    std::lock_guard lock(reservationMutex);
+    workerThreads.push_back(CurrentThread());
+    if (!pipelineCpus.empty()) static_cast<void>(SelectCpuSetIds(GetCurrentThread(), pipelineCpus));
 }
 #else
 std::vector<CpuTopology::CpuSet> SystemCpuSets() {
@@ -193,7 +220,9 @@ void Reserve(std::size_t slot, const char* role, std::optional<unsigned> logical
     auto& own = reservations[slot];
     if (own.has_value()) {
 #ifdef _WIN32
+        if (own->handle != nullptr) CloseHandle(own->handle);
         own->thread = GetCurrentThreadId();
+        own->handle = OpenOwnThread(own->thread);
         const bool selected = SelectCpuSets(GetCurrentThread(), own->set, own->allowed);
 #else
         own->thread = CurrentThread();
@@ -218,6 +247,7 @@ void Reserve(std::size_t slot, const char* role, std::optional<unsigned> logical
     std::size_t moved = 0;
 #ifdef _WIN32
     own = Reservation{reservation->chosen, GetCurrentThreadId(), slot == FinisherSlot ? CpuTopology::ReservedThreadCpus(sets, *reservation) : std::vector<std::uint32_t>{}};
+    own->handle = OpenOwnThread(own->thread);
     const std::vector<ULONG> others(reservation->others.begin(), reservation->others.end());
     const bool process = setDefault(GetCurrentProcess(), others.data(), static_cast<ULONG>(others.size())) != 0;
     const bool thread = SelectCpuSets(GetCurrentThread(), own->set, own->allowed);
@@ -231,9 +261,10 @@ void Reserve(std::size_t slot, const char* role, std::optional<unsigned> logical
             return false;
         });
         if (other->allowed.size() == before) continue;
-        if (const HANDLE holder = OpenThread(THREAD_SET_LIMITED_INFORMATION, FALSE, other->thread); holder != nullptr) {
+        const HANDLE holder = other->handle != nullptr ? other->handle : OpenOwnThread(other->thread);
+        if (holder != nullptr) {
             static_cast<void>(SelectCpuSets(holder, other->set, other->allowed));
-            CloseHandle(holder);
+            if (holder != other->handle) CloseHandle(holder);
         }
     }
     if (const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0); snapshot != INVALID_HANDLE_VALUE) {
@@ -242,7 +273,7 @@ void Reserve(std::size_t slot, const char* role, std::optional<unsigned> logical
         const DWORD processId = GetCurrentProcessId();
         for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry)) {
             if (entry.th32OwnerProcessID != processId || HoldsReservation(entry.th32ThreadID)) continue;
-            const HANDLE other = OpenThread(THREAD_SET_LIMITED_INFORMATION, FALSE, entry.th32ThreadID);
+            const HANDLE other = OpenOwnThread(entry.th32ThreadID);
             if (other == nullptr) continue;
             if (setSelected(other, others.data(), static_cast<ULONG>(others.size())) != 0) ++moved;
             CloseHandle(other);
@@ -274,23 +305,63 @@ void Reserve(std::size_t slot, const char* role, std::optional<unsigned> logical
         closedir(tasks);
     }
     const char* processState = "set for helper threads";
+    std::uint64_t unreserved = 0;
+    for (const auto cpu : reservation->others) unreserved |= std::uint64_t{1} << cpu;
+    CpuTopology::UnreservedMask().store(unreserved, std::memory_order_release);
+#endif
     std::vector<CpuTopology::CpuSet> held;
     for (const auto& reserved : reservations) {
         if (reserved.has_value()) held.push_back(reserved->set);
     }
-    std::uint64_t unreserved = 0;
-    for (const auto cpu : reservation->others) unreserved |= std::uint64_t{1} << cpu;
-    CpuTopology::UnreservedMask().store(unreserved, std::memory_order_release);
+#ifdef __linux__
     pipelineCpus = WorkerAffinityMask() != 0 ? std::vector<std::uint32_t>{} : CpuTopology::PipelineCacheSet(sets, held);
+#else
+    pipelineCpus.clear();
+#endif
+    static const bool workersOnCommitterCore = std::getenv("APS5_NO_WORKERS_ON_COMMITTER_CORE") == nullptr;
+    const char* workerPlace = "other CPUs of the reserved cores' last-level cache";
+    bool singleCache = false;
+    if (reservations[CommitterSlot].has_value()) {
+        const auto& committer = reservations[CommitterSlot]->set;
+        singleCache = !sets.empty();
+        for (const auto& set : sets) {
+            if (set.group != committer.group || set.lastLevelCache != committer.lastLevelCache) {
+                singleCache = false;
+                break;
+            }
+        }
+        if (pipelineCpus.empty() && WorkerAffinityMask() == 0 && workersOnCommitterCore && singleCache) {
+            const bool committerOneCpu =
+#ifdef _WIN32
+                true;
+#else
+                Switches().logical.has_value();
+#endif
+            workerPlace = committerOneCpu ? "unreserved CPUs and the sibling processor of the draw committer's core" : "unreserved CPUs and the draw committer's core";
+            pipelineCpus = reservation->others;
+            for (const auto& set : sets) {
+                if (set.group == committer.group && set.core == committer.core && (!committerOneCpu || set.id != committer.id)) pipelineCpus.push_back(set.id);
+            }
+        }
+    }
     if (!pipelineCpus.empty()) {
         std::size_t kept = 0;
+#ifdef _WIN32
         for (const auto worker : workerThreads) {
-            if (!OwnThread(worker)) continue;
+            if (HoldsReservation(worker)) continue;
+            if (const HANDLE handle = OpenOwnThread(worker); handle != nullptr) {
+                kept += SelectCpuSetIds(handle, pipelineCpus) ? 1u : 0u;
+                CloseHandle(handle);
+            }
+        }
+#else
+        for (const auto worker : workerThreads) {
+            if (!OwnThread(worker) || HoldsReservation(worker)) continue;
             kept += PinTo(static_cast<pid_t>(worker), pipelineCpus) ? 1u : 0u;
         }
-        std::fprintf(stderr, "[affinity] %zu queue workers kept on the %zu other CPUs of the reserved cores' last-level cache\n", kept, pipelineCpus.size());
-    }
 #endif
+        std::fprintf(stderr, "[affinity] %zu queue workers kept on the %zu %s\n", kept, pipelineCpus.size(), workerPlace);
+    }
     std::fprintf(stderr, "[affinity] %s tid=%lu -> core %u logical %u reserved (process default %s, thread %s, %zu running threads moved to the %zu other CPU sets)\n", role, CpuTopology::ThreadId(nullptr), static_cast<unsigned>(reservation->chosen.core), static_cast<unsigned>(reservation->chosen.logical), processState, thread ? "set" : "failed", moved, reservation->others.size());
 }
 
