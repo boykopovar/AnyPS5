@@ -1,4 +1,6 @@
 #include "AllocationCounter.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Execution/include/MeshWorkGroupLimits.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -11827,6 +11829,99 @@ void staticDiscardPipelineTests() {
     Require(mock.live == 0, "static discard pipeline tests leaked Vulkan objects");
 }
 
+}
+
+namespace AgcDriver::DriverDetail {
+
+struct DriverTestAccess {
+    static std::shared_ptr<const ShaderRecompiler::RecompileResult> PatchDataWords(const DispatchVariant& variant, const std::vector<std::uint32_t>& words) {
+        return Driver::patchDataWords(variant, words);
+    }
+};
+
+}
+
+namespace {
+
+void relocatedStageInputTests() {
+    using namespace AgcDriver::Graphics;
+    using ShaderRecompiler::ShaderStage;
+    const auto root = std::filesystem::temp_directory_path() / ("aps5-relocated-stage-inputs-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(root);
+    struct Cleanup {
+        std::filesystem::path directory;
+        ~Cleanup() {
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup{root};
+#ifdef _WIN32
+    _putenv_s("ANYPS5_NO_SHADER_CACHE", "0");
+    _wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", root.c_str());
+    _putenv_s("APS5_NO_PIPELINE_JOURNAL", "0");
+    _putenv_s("APS5_PIPELINE_JOURNAL_THREADS", "1");
+    _putenv_s("APS5_PIPELINE_INPUTS", "1");
+#else
+    setenv("ANYPS5_NO_SHADER_CACHE", "0", 1);
+    setenv("ANYPS5_SHADER_CACHE_DIR", root.string().c_str(), 1);
+    setenv("APS5_NO_PIPELINE_JOURNAL", "0", 1);
+    setenv("APS5_PIPELINE_JOURNAL_THREADS", "1", 1);
+    setenv("APS5_PIPELINE_INPUTS", "1", 1);
+#endif
+    Require(PipelineInputsEnabled(), "the input store is disabled for the relocated stage fixture");
+    std::filesystem::create_directories(PipelineInputsPath().parent_path());
+    const auto replay = StartPipelineJournalReplay({}, 0x5eed'0000'0000'0004ull, {});
+    Require(replay != nullptr, "the replay of the absent journal did not start");
+    replay->Wait();
+
+    const std::array code{0xbf810000u};
+    const std::array memory{ShaderRecompiler::MemoryRegion{0x3000, std::as_bytes(std::span(code))}};
+    ShaderRecompiler::RecompileRequest request{};
+    request.shader = {ShaderStage::Vertex, 0x3000, code, 0, {}};
+    request.context.waveSize = 32;
+    request.graphics.emplace();
+    auto compiled = std::make_shared<ShaderRecompiler::RecompileResult>();
+    compiled->runtimeAbiVersion = ShaderRecompiler::RuntimeAbi::Version;
+    compiled->spirv = std::vector<std::uint32_t>{0x07230203u, 0x00010300u, 0u, 1u, 0u};
+    compiled->bindings.emplace_back().guestDescriptor = std::vector<std::uint32_t>(8u, 1u);
+    const auto source = RecordGraphicsPipelineStageInput(request, memory, compiled, nullptr);
+    Require(source != nullptr && source != compiled, "the stage was not captured with its request");
+
+    AgcDriver::DriverDetail::DispatchVariant variant;
+    variant.compiled = source;
+    variant.flatBinding = 0;
+    variant.dataPositions = {1u};
+    variant.dataSlots = {3u};
+    const std::vector<std::uint32_t> words{10u, 11u};
+    const auto patched = AgcDriver::DriverDetail::DriverTestAccess::PatchDataWords(variant, words);
+    Require(patched->bindings.front().guestDescriptor == std::vector<std::uint32_t>{1u, 1u, 1u, 11u, 1u, 1u, 1u, 1u}, "a data hit did not take the current data words");
+    variant.descriptorPatches = {{0u, 5u, 77u}};
+    AgcDriver::DriverDetail::Driver::applyShaderDataPatches(variant, &words);
+    Require(!variant.PatchesPending() && variant.compiled != source && variant.compiled->bindings.front().guestDescriptor == std::vector<std::uint32_t>{1u, 1u, 1u, 11u, 1u, 77u, 1u, 1u},
+            "a relocated stage did not take its moved user words and the current data words together");
+    Require(source->bindings.front().guestDescriptor == std::vector<std::uint32_t>(8u, 1u), "patching a stage changed its source");
+
+    const std::shared_ptr<Pipeline> pipeline(std::make_shared<int>(), nullptr);
+    const auto record = [&](const ShaderRecompiler::RecompileResult& program, VkPrimitiveTopology topology) {
+        State state{};
+        state.topology = topology;
+        const std::array<CompiledShader, 1> shaders{{{ShaderStage::Vertex, &program, 0}}};
+        RecordGraphicsPipelineInputs({}, state, {}, PipelineSetLayouts{}, shaders, VK_IMAGE_LAYOUT_GENERAL, pipeline);
+    };
+    record(*patched, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    record(*variant.compiled, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+    FlushPipelineInputs();
+    const auto stored = ReadPipelineInputs(PipelineInputsPath());
+    Require(stored.headerValid && !stored.recordErrors && stored.requests.size() == 1 && stored.graphics.size() == 2, "the two draws did not record one request and two recipes");
+    for (const auto& graphics : stored.graphics) {
+        GraphicsPipelineRecipe recipe;
+        Require(DecodeGraphicsPipelineRecipe(graphics.recipe, recipe) && graphics.stages.size() == 1 && graphics.stages.front().request == stored.requests.front().id, "a patched stage lost the request of its source");
+        const bool relocated = recipe.state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        Require(graphics.stages.front().substitution == (relocated ? PipelineInputSubstitution::Copied : PipelineInputSubstitution::None),
+                relocated ? "a relocated stage was recorded as an exact match of its source's request" : "a data hit was recorded as a copied stage");
+    }
+}
+
 void pipelineLibraryNarrowKeyTests() {
     using namespace AgcDriver::Graphics;
     for (const bool wide : {false, true}) {
@@ -18294,6 +18389,25 @@ void pipelineJournalTests(bool longPath = false, bool extended = false, bool pri
                 const auto discarded = PipelineJournalTotals();
                 Require(discarded.loadedRecipes == 0 && discarded.loadedModules == 0, "a journal in previous format " + std::to_string(previousFormat) + " was loaded");
             }
+            {
+                std::ofstream file(journalFile, std::ios::binary | std::ios::trunc);
+                file.write(reinterpret_cast<const char*>(currentJournal.data()), static_cast<std::streamsize>(currentJournal.size()));
+                const std::array<char, 8> tornTail{};
+                file.write(tornTail.data(), tornTail.size());
+                file.close();
+                Require(file.good(), "cannot write the journal of another process with a torn tail");
+            }
+            auto shared = module(6);
+            shared.bindings.push_back(makeBinding(Role::GuestBuffers, 0, 1, std::vector<std::uint32_t>(4)));
+            const auto beforeShared = PipelineJournalTotals();
+            RecordComputePipeline(shared, false);
+            FlushPipelineJournal();
+            const auto afterShared = PipelineJournalTotals();
+            std::vector<std::byte> sharedJournal;
+            Require(ShaderRecompiler::ReadWholeFile(journalFile, sharedJournal), "cannot read the shared journal");
+            Require(afterShared.writeFailures == beforeShared.writeFailures && afterShared.recordedCompute == beforeShared.recordedCompute + 1, "the pipeline was not recorded into the journal another process started");
+            Require(sharedJournal.size() == currentJournal.size() + afterShared.writtenBytes - beforeShared.writtenBytes && std::ranges::equal(std::span(sharedJournal).first(currentJournal.size()), currentJournal),
+                    "the append replaced the journal another process started or kept its torn tail");
         }
         ClearCachedPipelines(context.device);
     }
@@ -19064,6 +19178,81 @@ void deferredRelinkAfterClearTests() {
     Require(mock.live == 0, "deferred relink after clear leaked Vulkan objects");
 }
 
+void setJournalEnvironment(const std::filesystem::path& directory) {
+#ifdef _WIN32
+    _putenv_s("ANYPS5_NO_SHADER_CACHE", "0");
+    _wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", directory.c_str());
+    _putenv_s("APS5_NO_PIPELINE_JOURNAL", "0");
+    _putenv_s("APS5_PIPELINE_JOURNAL_THREADS", "1");
+#else
+    setenv("ANYPS5_NO_SHADER_CACHE", "0", 1);
+    setenv("ANYPS5_SHADER_CACHE_DIR", directory.string().c_str(), 1);
+    setenv("APS5_NO_PIPELINE_JOURNAL", "0", 1);
+    setenv("APS5_PIPELINE_JOURNAL_THREADS", "1", 1);
+#endif
+}
+
+void startAbsentJournal() {
+    std::filesystem::create_directories(AgcDriver::Graphics::PipelineJournalPath().parent_path());
+    const auto replay = AgcDriver::Graphics::StartPipelineJournalReplay({}, 0x5eed'0000'0000'0003ull, {});
+    Require(replay != nullptr, "the replay of the absent journal did not start");
+    replay->Wait();
+    Require(!std::filesystem::exists(AgcDriver::Graphics::PipelineJournalPath()), "the journal exists before a process recorded a pipeline");
+}
+
+ShaderRecompiler::PipelineIdentity recordJournalModule(std::uint32_t salt) {
+    using namespace AgcDriver::Graphics;
+    ShaderRecompiler::RecompileResult result{};
+    result.runtimeAbiVersion = ShaderRecompiler::RuntimeAbi::Version;
+    result.spirv = {0x07230203u, 0x00010300u, salt, 1u, 0u};
+    const auto before = PipelineJournalTotals();
+    RecordComputePipeline(result, false);
+    FlushPipelineJournal();
+    const auto after = PipelineJournalTotals();
+    Require(after.recordedCompute == before.recordedCompute + 1 && after.writeFailures == before.writeFailures, "the compute pipeline was not recorded");
+    return DescribedPipelineIdentity(result);
+}
+
+void pipelineJournalSharedStartPeer() {
+    startAbsentJournal();
+    static_cast<void>(recordJournalModule(1u));
+}
+
+void pipelineJournalSharedStartTests(const std::string& program) {
+    using namespace AgcDriver::Graphics;
+    const auto root = std::filesystem::temp_directory_path() / ("aps5-pipeline-journal-shared-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(root);
+    struct Cleanup {
+        std::filesystem::path directory;
+        ~Cleanup() {
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup{root};
+    setJournalEnvironment(root);
+    startAbsentJournal();
+    const auto path = PipelineJournalPath();
+    Require(std::system(("\"" + program + "\" --pipeline-journal-shared-start-peer").c_str()) == 0, "the other process did not record its pipeline");
+    std::vector<std::byte> started;
+    Require(ShaderRecompiler::ReadWholeFile(path, started) && !started.empty(), "cannot read the journal the other process started");
+    {
+        std::ofstream file(path, std::ios::binary | std::ios::app);
+        const std::array<char, 8> tornTail{};
+        file.write(tornTail.data(), tornTail.size());
+        file.close();
+        Require(file.good(), "cannot append a torn tail to the journal of the other process");
+    }
+    const auto before = PipelineJournalTotals();
+    const auto identity = recordJournalModule(2u);
+    const auto written = PipelineJournalTotals().writtenBytes - before.writtenBytes;
+    std::vector<std::byte> shared;
+    Require(ShaderRecompiler::ReadWholeFile(path, shared) && shared.size() >= started.size() && std::ranges::equal(std::span(shared).first(started.size()), started),
+            "the append replaced the journal the other process started");
+    Require(shared.size() == started.size() + written, "the append kept the torn tail of the other process");
+    const auto recipes = ReadJournalPipelineRecipes(path);
+    Require(recipes && recipes->keys.size() == 2 && std::ranges::any_of(recipes->keys, [&](const auto& key) { return key.first == identity; }), "the shared journal does not hold the pipelines of both processes");
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     _putenv_s("APS5_PIN_WAIT_MS", "200");
@@ -19212,6 +19401,15 @@ int main(int argc, char** argv) {
             commandBatchFenceFailureTests();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-journal-shared-start-peer") {
+            pipelineJournalSharedStartPeer();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-journal-shared-start") {
+            pipelineJournalSharedStartTests(argv[0]);
+            std::puts("pipeline journal shared start tests passed");
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-journal-private-graphics") {
             pipelineJournalTests(false, false, true);
             return 0;
@@ -19219,6 +19417,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && (std::string_view(argv[1]) == "--pipeline-journal" || std::string_view(argv[1]) == "--pipeline-journal-long-paths" || std::string_view(argv[1]) == "--pipeline-journal-extended-paths")) {
             pipelineJournalTests(std::string_view(argv[1]) != "--pipeline-journal", std::string_view(argv[1]) == "--pipeline-journal-extended-paths");
             std::cout << "pipeline journal recipe, record and replay tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-inputs-relocated-stage") {
+            relocatedStageInputTests();
+            std::puts("relocated stage input tests passed");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-library-narrow-keys") {

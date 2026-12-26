@@ -28,7 +28,6 @@
 #include "ShaderDiskCache.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "VulkanTestDevice.hpp"
-#include "ControlFlow/RequestSerializer.hpp"
 #include "tests/TemporaryFile.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -180,7 +179,8 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block) {
 
 void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::span<const std::uint32_t> pixelCode,
           bool blended = false, bool recordInputs = false, std::uint32_t inputTag = 0, bool probeRecordingQueue = false,
-          bool retryStageInputs = false, bool expectDeferredInputs = false, bool probeChangedOutput = false, bool heap = false) {
+          bool retryStageInputs = false, bool expectDeferredInputs = false, bool probeChangedOutput = false, bool heap = false,
+          bool copiedStage = false) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -270,6 +270,10 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
         pixelResult = std::move(drawnPixel);
     }
     if (recordInputs) pixelResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(invocation.Request(), pixelMemory, pixelResult, capture.get());
+    if (copiedStage) {
+        auto copy = std::make_shared<const ShaderRecompiler::RecompileResult>(*pixelResult);
+        pixelResult = AgcDriver::Graphics::RecordCopiedGraphicsPipelineStage(*pixelResult, std::move(copy));
+    }
     if (expectDeferredInputs) {
         using namespace AgcDriver::Graphics;
         FlushPipelineInputs();
@@ -303,16 +307,16 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
         auto entered = std::make_shared<std::promise<void>>();
         auto started = entered->get_future();
         std::promise<void> release;
-        Require(RunOnPipelineJournalWriter([entered = std::move(entered), released = release.get_future().share()] {
+        Require(RunOnPipelineJournalWriter([entered = std::move(entered), released = release.get_future().share()](const SetPipelineInputGeneration&) {
             entered->set_value();
             released.wait();
         }, 0), "could not pause the journal writer");
         started.get();
         constexpr std::size_t queueBytes = std::size_t{64} << 20u;
         constexpr std::size_t reserve = std::size_t{1} << 20u;
-        Require(RunOnPipelineJournalWriter([] {}, queueBytes - reserve), "could not reserve the input queue");
+        Require(RunOnPipelineJournalWriter([](const SetPipelineInputGeneration&) {}, queueBytes - reserve), "could not reserve the input queue");
         device.Draw(state, draw, shaders);
-        const bool kept = RunOnPipelineJournalWriter([] {}, reserve);
+        const bool kept = RunOnPipelineJournalWriter([](const SetPipelineInputGeneration&) {}, reserve);
         release.set_value();
         FlushPipelineInputs();
         Require(kept, "a repeated draw queued a duplicate graphics recipe");
@@ -719,6 +723,7 @@ struct JournalRecordHeader {
 static_assert(sizeof(JournalRecordHeader) == 24);
 
 constexpr std::uint32_t JournalModuleRecord = 1u;
+constexpr std::uint32_t JournalGraphicsRecord = 2u;
 constexpr std::uint32_t JournalComputeRecord = 3u;
 constexpr std::uint32_t JournalHeaderBytes = 32u;
 
@@ -1264,7 +1269,7 @@ void ComputeInputIdentityTests() {
     device->WaitIdle();
     Inputs::FlushPipelineJournal();
     const auto journalPath = Inputs::PipelineJournalPath();
-    const auto journal = Inputs::ReadJournalComputeRecipes(journalPath);
+    const auto journal = Inputs::ReadJournalPipelineRecipes(journalPath);
     Require(journal && journal->keys.size() == 1, "the journal reader did not find the one recorded compute recipe");
     const auto [identity, pushConstants] = journal->keys.front();
     Require(identity == Inputs::DescribedPipelineIdentity(result), "the journal reader changed the compute pipeline identity");
@@ -1276,13 +1281,13 @@ void ComputeInputIdentityTests() {
     request.output = identity;
     request.id = Inputs::PipelineRequestInputId(request);
     Inputs::PipelineInputCompute recipe{Inputs::ComputePipelineInputId(request.id), request.id, pushConstants, identity};
-    const auto inputsPath = journalPath.parent_path() / "compute.inputs";
-    const auto writeStore = [&](bool includeRequest, bool duplicateRecipe = false) {
+    const auto inputsPath = Inputs::PipelineInputsPath();
+    const auto writeStore = [&](bool includeRequest, bool duplicateRecipe = false, std::uint64_t generation = 42u) {
         std::ofstream out(inputsPath, std::ios::binary | std::ios::trunc);
         const auto write = [&](const std::vector<std::byte>& bytes) {
             out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         };
-        write(Inputs::EncodePipelineInputsHeader());
+        write(Inputs::EncodePipelineInputsHeader(generation));
         if (includeRequest) write(Inputs::EncodePipelineInputRequest(request));
         write(Inputs::EncodePipelineInputCompute(recipe));
         if (duplicateRecipe) write(Inputs::EncodePipelineInputCompute(recipe));
@@ -1309,8 +1314,105 @@ void ComputeInputIdentityTests() {
     }
     const auto streamed = check();
     Require(streamed.readable && streamed.matched == 1, "unrelated decoded requests hid a matching compute input");
+    writeStore(true);
+    {
+        const std::array portableCode{0xbf810000u};
+        const std::vector<std::byte> portableMemory(64u * 1024u);
+        const std::array regions{ShaderRecompiler::MemoryRegion{0x70000, portableMemory}};
+        ShaderRecompiler::RecompileRequest portable{};
+        portable.shader = {ShaderRecompiler::ShaderStage::Compute, 0x3000, portableCode, 0, {}};
+        portable.context.waveSize = 64;
+        portable.context.compute.emplace();
+        portable.context.memory = regions;
+        Require(Inputs::AppendPortableComputeInput(inputsPath, Inputs::MakePortableComputeInput(portable, portable.shader, {}, false, false)),
+                "the portable record fixture could not be appended");
+    }
+    const auto withPortable = check();
+    Require(withPortable.readable && withPortable.matched == 1 && withPortable.portable == 1, "a portable record hid a matching compute input or was not reported");
+    Inputs::SetPipelineInputsReadLimitForTest(4096u);
+    const auto displacedPortable = check();
+    Inputs::SetPipelineInputsReadLimitForTest(std::size_t{512} << 20u);
+    Require(displacedPortable.readable && displacedPortable.matched == 1 && displacedPortable.portable == 1,
+            "a portable record above the read limit made the store unreadable or was not reported");
     writeStore(true, true);
     Require(check().matched == 1, "a repeated compute record hid its matching request");
+    auto marker = inputsPath;
+    marker += ".incomplete";
+    const auto writeMark = [&](const char* contents) {
+        std::ofstream out(marker, std::ios::binary | std::ios::trunc);
+        out << contents;
+        out.close();
+        Require(static_cast<bool>(out), "the input store marker fixture could not be written");
+    };
+    writeMark("shutdown timed out\ngeneration 000000000000002a\n");
+    Require(!check().readable, "a marker for this store generation was ignored");
+    writeMark("shutdown timed out\ngeneration 000000000000002b\n");
+    Require(check().matched == 1, "a stale marker hid the replacement store");
+    writeMark("shutdown timed out\nunknown generation\n");
+    Require(!check().readable, "a marker with an unresolved generation was ignored");
+    const std::array<std::uint64_t, 1> staleGeneration{43u};
+    Require(Inputs::MarkPipelineInputsIncomplete(inputsPath, 1u, staleGeneration), "could not merge the shutdown marker");
+    Require(!check().readable, "merging a stale generation erased unresolved input loss");
+    const auto hasIncompleteMark = [&] {
+        const auto contents = Inputs::ReadPipelineInputs(inputsPath);
+        return std::ranges::any_of(contents.skipped, [](const auto& entry) {
+            return entry.first.starts_with("incomplete: the input store's writer");
+        });
+    };
+    Require(std::filesystem::remove(inputsPath), "could not remove the input-store fixture");
+    Require(hasIncompleteMark(), "the shutdown marker was ignored when the store was absent");
+    {
+        std::ofstream partial(inputsPath, std::ios::binary);
+        const auto header = Inputs::EncodePipelineInputsHeader(43u);
+        partial.put(static_cast<char>(header.front()));
+        partial.close();
+        Require(static_cast<bool>(partial), "could not seed the partial header");
+    }
+    Require(hasIncompleteMark(), "the shutdown marker was ignored when the store header was incomplete");
+    writeStore(true);
+    writeMark("shutdown timed out\ngeneration incomplete\n");
+    Require(!check().readable, "an unreadable marker was accepted as complete");
+    Require(Inputs::MarkPipelineInputsIncomplete(inputsPath, 2u, staleGeneration), "could not replace the unreadable marker");
+    {
+        std::ifstream saved(marker);
+        std::string line;
+        Require(std::getline(saved, line) && line.starts_with("2 input writes"), "publication did not replace the unreadable marker");
+        Require(std::getline(saved, line) && line == "unknown generation", "the replacement lost the unresolved generation");
+    }
+    Require(std::filesystem::remove(marker), "the input store marker fixture could not be removed");
+    std::promise<void> release;
+    std::promise<void> active;
+    const auto wait = release.get_future().share();
+    std::array<std::uint64_t, JournalHeaderBytes / sizeof(std::uint64_t)> header{};
+    std::ifstream journalFile(journalPath, std::ios::binary);
+    journalFile.read(reinterpret_cast<char*>(header.data()), sizeof(header));
+    Require(static_cast<bool>(journalFile), "could not read the replay fixture's device fingerprint");
+    journalFile.close();
+    const bool submitted = Inputs::RunOnPipelineJournalWriter([wait, &active](const Inputs::SetPipelineInputGeneration& setTarget) {
+        setTarget(43u);
+        active.set_value();
+        wait.wait();
+    }, 1u);
+    const bool started = submitted && active.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    const bool queued = started && Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration&) {}, 1u);
+    auto replay = started ? Inputs::StartPipelineJournalReplay({}, header.back(), {}) : nullptr;
+    bool waitedForLock = false;
+    if (replay) {
+        const auto lockDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!(waitedForLock = replay->WaitedForJournalLock()) && !replay->Done() && std::chrono::steady_clock::now() < lockDeadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        replay->Cancel();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (!replay->Done() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const bool cancelled = replay && replay->Done();
+    if (queued) Inputs::FlushPipelineJournalAtShutdown(std::chrono::milliseconds(500));
+    release.set_value();
+    if (replay) replay->Wait();
+    Inputs::FlushPipelineJournal();
+    Require(waitedForLock, "journal replay finished or timed out before it waited for the stalled writer's journal lock");
+    Require(cancelled, "journal replay cancellation waited for a stalled writer");
+    Require(queued && !check().readable, "an unverified queued write inherited the active job's stale generation");
+    Require(std::filesystem::remove(marker), "the shutdown marker was not retained");
     recipe.pushConstants = !pushConstants;
     writeStore(true);
     const auto mismatchedPush = check();
@@ -1334,6 +1436,48 @@ void ComputeInputIdentityTests() {
         torn.put('x');
     }
     Require(!check().readable, "a torn input store was accepted as complete");
+    recipe.pushConstants = pushConstants;
+    writeStore(true);
+    Require(Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration& setTarget) {
+                setTarget(42u);
+                throw std::runtime_error("test input write refused");
+            }, 1u), "the failed-write fixture could not enqueue a write");
+    Inputs::FlushPipelineJournal();
+    writeStore(true, false, 43u);
+    Inputs::FlushPipelineJournalAtShutdown(std::chrono::seconds(10));
+    Require(check().matched == 1, "shutdown marked the replacement store incomplete");
+    writeStore(true);
+    Require(!check().readable && std::filesystem::exists(marker), "shutdown treated a failed input write as complete");
+    Require(std::filesystem::remove(marker), "the known-generation marker was not retained");
+    writeStore(true, false, 43u);
+    constexpr std::size_t queueBytes = std::size_t{64} << 20u;
+    std::promise<void> releaseQueue;
+    const auto waitQueue = releaseQueue.get_future().share();
+    const bool full = Inputs::RunOnPipelineJournalWriter([waitQueue](const Inputs::SetPipelineInputGeneration&) {
+        waitQueue.wait();
+    }, queueBytes);
+    const bool refused = full && !Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration&) {}, 1u);
+    releaseQueue.set_value();
+    Inputs::FlushPipelineJournal();
+    Require(full && refused, "a full input writer queue accepted another job");
+    Inputs::FlushPipelineJournalAtShutdown(std::chrono::seconds(10));
+    Require(!check().readable, "an input queue refusal was omitted from shutdown loss");
+    Require(std::filesystem::remove(marker), "the queue refusal marker was not retained");
+
+    std::promise<void> releaseMismatched;
+    auto activeMismatched = std::make_shared<std::promise<void>>();
+    auto startedMismatched = activeMismatched->get_future();
+    Require(Inputs::RunOnPipelineJournalWriter([active = std::move(activeMismatched), wait = releaseMismatched.get_future().share()](const Inputs::SetPipelineInputGeneration&) {
+        active->set_value();
+        wait.wait();
+    }, 1u), "could not pause the journal writer before mismatching the device");
+    startedMismatched.get();
+    const bool mismatched = !Inputs::StartPipelineJournalReplay({}, header.back() ^ 1u, {});
+    auto flush = std::async(std::launch::async, [] { Inputs::FlushPipelineJournal(); });
+    const bool completedWhilePaused = flush.wait_for(std::chrono::milliseconds(100)) == std::future_status::ready;
+    releaseMismatched.set_value();
+    flush.get();
+    Require(mismatched && !completedWhilePaused, "flushing skipped an accepted callback after a device mismatch");
 }
 
 std::uint64_t PeakResidentBytes() {
@@ -1793,6 +1937,10 @@ int main(int argc, char** argv) {
                 const auto refused = ReadPipelineInputs(PipelineInputsPath());
                 Require(refused.graphics.size() == extended.graphics.size() && refused.requests.size() == extended.requests.size(),
                         "the module cap admitted a second input for the blended pipeline");
+                FlushPipelineJournalAtShutdown(std::chrono::seconds(10));
+                auto marker = PipelineInputsPath();
+                marker += ".incomplete";
+                Require(std::filesystem::exists(marker), "the refused draw did not produce a shutdown marker");
                 return 0;
             }
             if (graphicsStoreChange) {
@@ -1852,10 +2000,12 @@ int main(int argc, char** argv) {
                         return request.id == changedStage.request && request.output == changedStage.output;
                     }), "the changed graphics record did not keep its exact stage output");
                 }
-                std::ifstream journal(PipelineJournalPath(), std::ios::binary);
-                std::array<std::uint32_t, 2> journalHeader{};
-                journal.read(reinterpret_cast<char*>(journalHeader.data()), sizeof(journalHeader));
-                Require(journal && graphics.recipeFormat == journalHeader[1], "the graphics recipe version differs from the journal codec");
+                {
+                    std::ifstream headerFile(PipelineJournalPath(), std::ios::binary);
+                    std::array<std::uint32_t, 2> journalHeader{};
+                    headerFile.read(reinterpret_cast<char*>(journalHeader.data()), sizeof(journalHeader));
+                    Require(headerFile && graphics.recipeFormat == journalHeader[1], "the graphics recipe version differs from the journal codec");
+                }
                 GraphicsPipelineRecipe recipe;
                 Require(graphics.stages.size() == 2 && DecodeGraphicsPipelineRecipe(graphics.recipe, recipe) && recipe.stages.size() == 2,
                         "the recorded graphics recipe did not decode with both stages");
@@ -1884,6 +2034,139 @@ int main(int argc, char** argv) {
                     Require(read.headerValid && read.requests.size() == contents.requests.size() && read.graphics.empty(),
                             "a graphics record whose stage disagrees with its recipe on being generated was accepted");
                 }
+                const auto journal = PipelineJournalPath();
+                const auto inputs = PipelineInputsPath();
+                const auto check = [&] { return AgcDriver::Tools::CheckPipelineInputs({inputs, journal}); };
+                const auto strict = check();
+                Require(strict.readable && strict.graphics == contents.graphics.size() && strict.graphicsMatched == contents.graphics.size() && strict.graphicsSubstituted == 0,
+                        "the recorded graphics pipeline was not verified");
+                {
+                    auto older = graphics;
+                    ++older.recipeFormat;
+                    std::ofstream out(inputs, std::ios::binary | std::ios::trunc);
+                    const auto write = [&](const std::vector<std::byte>& bytes) {
+                        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                    };
+                    write(EncodePipelineInputsHeader());
+                    for (const auto& request : contents.requests) write(EncodePipelineInputRequest(request));
+                    write(EncodePipelineInputGraphics(older));
+                    for (const auto& recorded : contents.graphics) write(EncodePipelineInputGraphics(recorded));
+                    out.close();
+                    Require(out.good(), "could not write the older recipe coverage fixture");
+                    const auto mixed = check();
+                    Require(mixed.readable && mixed.graphicsMatched == strict.graphicsMatched,
+                            "a graphics record with another recipe format made the store unusable for coverage");
+                }
+                {
+                    auto legacyRecipe = recipe;
+                    legacyRecipe.state.depth.emplace();
+                    legacyRecipe.state.depthBias = true;
+                    legacyRecipe.state.depthBiasClamp = 2.0f;
+                    auto barycentric = graphics;
+                    const std::array<ShaderStage, 2> generated{ShaderStage::TessellationControl, ShaderStage::TessellationEvaluation};
+                    for (std::size_t index = 0; index < generated.size(); ++index) {
+                        PipelineInputStage stage;
+                        stage.stage = generated[index];
+                        stage.output = {17u + index, 21u + index};
+                        stage.generator = PipelineInputGenerator::BarycentricTessellation;
+                        stage.parameters.resize(static_cast<std::size_t>(PipelineInputGeneratorParameter::Count));
+                        barycentric.stages.insert(barycentric.stages.begin() + 1 + index, stage);
+                        legacyRecipe.stages.insert(legacyRecipe.stages.begin() + 1 + index, {stage.stage, stage.output, 0, false});
+                    }
+                    const auto previous = directory / "legacy-pipelines.journal";
+                    std::vector<std::byte> file;
+                    {
+                        std::ifstream source(journal, std::ios::binary);
+                        const std::vector<char> bytes((std::istreambuf_iterator<char>(source)), std::istreambuf_iterator<char>());
+                        Require(bytes.size() >= JournalHeaderBytes, "could not read the journal for the coverage fixture");
+                        const auto* data = reinterpret_cast<const std::byte*>(bytes.data());
+                        file.assign(data, data + JournalHeaderBytes);
+                        for (std::size_t cursor = JournalHeaderBytes; bytes.size() - cursor >= sizeof(JournalRecordHeader);) {
+                            JournalRecordHeader record{};
+                            std::memcpy(&record, data + cursor, sizeof(record));
+                            const auto recordBytes = JournalRecordBytes(record.payloadBytes);
+                            Require(recordBytes <= bytes.size() - cursor, "the journal for the coverage fixture ends inside a record");
+                            if (record.kind == JournalModuleRecord) file.insert(file.end(), data + cursor, data + cursor + recordBytes);
+                            cursor += recordBytes;
+                        }
+                    }
+                    for (std::size_t index = 0; index < generated.size(); ++index) {
+                        std::vector<std::byte> module(32u);
+                        const std::array<std::uint64_t, 2> identity{17u + index, 21u + index};
+                        const std::array<std::uint32_t, 2> stageBytes{static_cast<std::uint32_t>(generated[index]), 8u};
+                        std::memcpy(module.data(), identity.data(), sizeof(identity));
+                        std::memcpy(module.data() + sizeof(identity), stageBytes.data(), sizeof(stageBytes));
+                        AppendJournalRecord(file, JournalModuleRecord, module);
+                    }
+                    const auto withoutGraphics = file;
+                    AppendJournalRecord(file, JournalGraphicsRecord, EncodeGraphicsPipelineRecipe(legacyRecipe));
+                    const auto writeJournal = [&](const std::vector<std::byte>& bytes) {
+                        std::ofstream out(previous, std::ios::binary | std::ios::trunc);
+                        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                        out.close();
+                        Require(out.good(), "could not write the legacy barycentric journal");
+                    };
+                    {
+                        auto missing = withoutGraphics;
+                        missing.resize(missing.size() - JournalRecordBytes(32u));
+                        AppendJournalRecord(missing, JournalGraphicsRecord, EncodeGraphicsPipelineRecipe(legacyRecipe));
+                        writeJournal(missing);
+                        Require(!ReadJournalPipelineRecipes(previous), "a graphics recipe without its stage modules was reported as journaled");
+                    }
+                    writeJournal(file);
+                    for (std::size_t index = 1; index <= generated.size(); ++index) legacyRecipe.stages[index].generated = true;
+                    legacyRecipe.state.depthBiasClamp = 1.0f;
+                    barycentric.recipe = EncodeGraphicsPipelineRecipe(legacyRecipe);
+                    for (auto& stage : legacyRecipe.stages) stage.identity = {};
+                    barycentric.id = GraphicsPipelineInputId(barycentric.stages, EncodeGraphicsPipelineRecipe(legacyRecipe));
+                    const auto capture = directory / "barycentric.inputs";
+                    std::ofstream store(capture, std::ios::binary);
+                    const auto write = [&](const std::vector<std::byte>& bytes) {
+                        store.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                    };
+                    write(EncodePipelineInputsHeader());
+                    for (const auto& request : contents.requests) write(EncodePipelineInputRequest(request));
+                    write(EncodePipelineInputGraphics(barycentric));
+                    store.close();
+                    Require(store.good(), "could not write the barycentric coverage fixture");
+                    const auto checked = AgcDriver::Tools::CheckPipelineInputs({capture, previous});
+                    Require(checked.readable && checked.graphics == 1 && checked.graphicsMatched == 1,
+                            "format-20 coverage missed equivalent depth clamps or a legacy barycentric pair");
+                }
+                auto substituted = graphics;
+                substituted.stages.front().substitution = PipelineInputSubstitution::StandIn;
+                for (auto& stage : recipe.stages) stage.identity = {};
+                substituted.id = GraphicsPipelineInputId(substituted.stages, EncodeGraphicsPipelineRecipe(recipe));
+                const auto writeStore = [&](std::size_t requests) {
+                    std::ofstream out(inputs, std::ios::binary | std::ios::trunc);
+                    const auto write = [&](const std::vector<std::byte>& bytes) {
+                        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                    };
+                    write(EncodePipelineInputsHeader());
+                    for (std::size_t index = 0; index < requests; ++index) write(EncodePipelineInputRequest(contents.requests[index]));
+                    write(EncodePipelineInputGraphics(substituted));
+                    out.close();
+                    Require(out.good(), "the graphics input fixture could not write the input store");
+                };
+                writeStore(contents.requests.size());
+                const auto standIn = check();
+                Require(standIn.readable && standIn.graphics == contents.graphics.size() && standIn.graphicsMatched == 0 && standIn.graphicsSubstituted == 1,
+                        "a substituted graphics input was mistaken for a matching capture");
+                writeStore(0);
+                const auto missing = check();
+                Require(missing.readable && missing.graphics == contents.graphics.size() && missing.graphicsMatched == 0 && missing.graphicsSubstituted == 0,
+                        "the checker accepted graphics stages with missing requests");
+                FlushPipelineInputs();
+                Require(std::filesystem::remove(inputs), "could not reset the input store before the copied-stage draw");
+                Draw(*device, DecodeTarget(target), Program(red), false, true, 0, false, false, false, false, false, true);
+                FlushPipelineInputs();
+                const auto copied = ReadPipelineInputs(inputs);
+                Require(copied.graphics.size() == 1 && std::ranges::any_of(copied.graphics.front().stages, [](const PipelineInputStage& stage) {
+                    return stage.stage == ShaderStage::Fragment && stage.substitution == PipelineInputSubstitution::Copied;
+                }), "a draw through a copied stage was not recorded as a copied stage");
+                const auto copiedCheck = check();
+                Require(copiedCheck.readable && copiedCheck.graphicsMatched == 0 && copiedCheck.graphicsSubstituted == 1,
+                        "a draw through a copied stage was not reported as substituted");
                 return 0;
             }
             if (computeInput) {
@@ -1924,12 +2207,15 @@ int main(int argc, char** argv) {
                 Require(recovered.headerValid && recovered.bytes == contents.bytes && recovered.bytes == recovered.validBytes &&
                         recovered.requests.size() == 1 && recovered.compute.size() == 1,
                         "an identical compute input did not repair the incomplete tail");
+                auto marker = path;
+                marker += ".incomplete";
+                Require(std::filesystem::exists(marker), "cutting the torn tail did not record the store's loss first");
                 {
                     auto foreign = input;
                     ++foreign.sourceVersion;
                     const auto writerStamp = std::filesystem::last_write_time(path);
                     std::ofstream rewritten(path, std::ios::binary | std::ios::trunc);
-                    for (const auto& bytes : {EncodePipelineInputsHeader(), EncodePipelineInputRequest(foreign), EncodePipelineInputCompute(contents.compute.front())}) {
+                    for (const auto& bytes : {EncodePipelineInputsHeader(recovered.generation), EncodePipelineInputRequest(foreign), EncodePipelineInputCompute(contents.compute.front())}) {
                         rewritten.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
                     }
                     rewritten.close();
@@ -1955,7 +2241,7 @@ int main(int argc, char** argv) {
                 auto active = std::make_shared<std::promise<void>>();
                 auto started = active->get_future();
                 auto finished = std::make_shared<std::atomic<bool>>(false);
-                Require(RunOnPipelineJournalWriter([active = std::move(active), wait = release.get_future().share(), finished] {
+                Require(RunOnPipelineJournalWriter([active = std::move(active), wait = release.get_future().share(), finished](const SetPipelineInputGeneration&) {
                     active->set_value();
                     wait.wait();
                     finished->store(true);
