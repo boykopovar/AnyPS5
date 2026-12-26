@@ -26,6 +26,7 @@ using ShaderRecompiler::ShaderStage;
 constexpr std::uint32_t Threads = 64;
 constexpr std::uint32_t Side = 4;
 constexpr std::uint32_t Format32Float = 22;
+constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type3D = 10;
 constexpr std::uint32_t Point = 0;
 constexpr std::uint32_t Linear = 1;
@@ -42,6 +43,7 @@ alignas(256) std::array<std::uint32_t, Threads * 4> Input{};
 alignas(256) std::array<float, Threads * 4> Output{};
 alignas(4096) std::array<std::uint8_t, 65536> Texels{};
 alignas(4096) std::array<std::uint8_t, 65536> MippedTexels{};
+alignas(4096) std::array<std::uint8_t, 4096> PlaneTexels{};
 alignas(256) std::array<std::uint32_t, 16> VolumeTable{};
 alignas(256) std::array<float, TargetWidth * TargetHeight * 4> Pixels{};
 
@@ -50,6 +52,9 @@ alignas(256) constexpr std::array<std::uint32_t, 12> LevelZero{
 };
 alignas(256) constexpr std::array<std::uint32_t, 12> LevelZeroOffset{
     0x34020084, 0xe0381000, 0x80000201, 0xbf8c3f70, 0xf0dc0110, 0x00820602, 0xbf8c3f70, 0xe0701000, 0x80010601, 0xbf810000, 0xbf810000, 0xbf810000,
+};
+alignas(256) constexpr std::array<std::uint32_t, 17> VolumeAndPlane{
+    0x34020084, 0xe0381000, 0x80000201, 0xbf8c3f70, 0x101006f6, 0x101208f6, 0xf09c0110, 0x00820603, 0xf09c0108, 0x00e50708, 0xbf8c3f70, 0xe0741000, 0x80010601, 0xbf810000, 0xbf810000, 0xbf810000, 0xbf810000,
 };
 alignas(256) constexpr std::array<std::uint32_t, 13> ExplicitLod{
     0x34020084, 0xe0381000, 0x80000201, 0xbf8c3f70, 0x7e0c0302, 0xf0900110, 0x00820603, 0xbf8c3f70, 0xe0701000, 0x80010601, 0xbf810000, 0xbf810000, 0xbf810000,
@@ -239,6 +244,65 @@ void Run(AgcDriver::VulkanDevice& device, const Case& test) {
     }
 }
 
+std::array<std::uint32_t, 8> PlaneDescriptor() {
+    auto descriptor = TextureDescriptor(1, 1, PlaneTexels.data());
+    descriptor[3] = 0xfacu | (Type2D << 28u);
+    return descriptor;
+}
+
+float PlaneTexel(std::uint32_t x, std::uint32_t y) {
+    return static_cast<float>(300u + x * 17u + y * 71u + x * y * 5u);
+}
+
+void RunVolumeAndPlane(AgcDriver::VulkanDevice& device, const Sampler& volumeSampler, const std::string& name) {
+    constexpr std::uint32_t Depth = 8;
+    constexpr std::array<std::uint32_t, 4> scaledAnisotropic{0x00008892u, 0x00fff000u, 0x05f00000u, 0u};
+    const Sampler planeSampler{Linear, Linear, 0, 2};
+    const Case test{VolumeAndPlane, volumeSampler, Depth, name};
+    FillTexels(Depth, 1);
+    FillInput(test);
+    Output.fill(-1.0f);
+    const auto geometry = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(PlaneDescriptor()));
+    Require(geometry.guestBytes <= PlaneTexels.size(), name + ": the plane does not fit the texel storage");
+    const auto& mip = geometry.mips.at(0);
+    for (std::uint32_t y = 0; y < Side; ++y) {
+        for (std::uint32_t x = 0; x < Side; ++x) {
+            const auto value = std::bit_cast<std::array<std::uint8_t, 4>>(PlaneTexel(x, y));
+            std::copy(value.begin(), value.end(), &PlaneTexels[mip.tiledOffset + static_cast<std::uint64_t>(y) * mip.pitchBytes + x * 4u]);
+        }
+    }
+    std::vector<std::uint32_t> userData;
+    const auto append = [&](const auto& words) { userData.insert(userData.end(), words.begin(), words.end()); };
+    append(BufferDescriptor(Input.data(), static_cast<std::uint32_t>(sizeof(Input))));
+    append(BufferDescriptor(Output.data(), static_cast<std::uint32_t>(sizeof(Output))));
+    append(TextureDescriptor(Depth, 1));
+    append(SamplerDescriptor(volumeSampler));
+    append(PlaneDescriptor());
+    append(scaledAnisotropic);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(VolumeAndPlane.data()), std::as_bytes(std::span(VolumeAndPlane))}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(VolumeAndPlane.data()), VolumeAndPlane, 0, {}},
+        {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    device.Dispatch(ShaderRecompiler::Recompile(request), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(VolumeAndPlane.data()));
+    device.WaitIdle();
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        const auto coordinate = [&](std::uint32_t axis) { return std::bit_cast<float>(Input[tid * 4u + 1u + axis]); };
+        const auto volume = Expected(coordinate(0), coordinate(1), coordinate(2), volumeSampler, Depth, true, 0u);
+        double plane = 0.0;
+        for (const auto& y : Taps(coordinate(1), Side, planeSampler.clamp, true, false, 0)) {
+            for (const auto& x : Taps(coordinate(0), Side, planeSampler.clamp, true, false, 0)) plane += PlaneTexel(x.index.value(), y.index.value()) * x.weight * y.weight;
+        }
+        const auto where = name + ": thread " + std::to_string(tid);
+        Require(std::fabs(Output[tid * 4u] - volume) <= 2e-3, where + " sampled " + std::to_string(Output[tid * 4u]) + " from the volume, expected " + std::to_string(volume));
+        Require(std::fabs(Output[tid * 4u + 1u] - plane) <= 2e-3, where + " sampled " + std::to_string(Output[tid * 4u + 1u]) + " from the plane, expected " + std::to_string(plane));
+    }
+}
+
 void FillVolumeTable(std::uint32_t depth) {
     FillTexels(depth, 2, SecondLevelTexel);
     MippedTexels = Texels;
@@ -398,6 +462,8 @@ int main() {
         check([&] { Run(*device, {LevelZero, {AnisoLinear, AnisoLinear, 1, 0, 0, 1u << 9u}, 8, "image_sample_lz, anisotropic texels, point slices"}); });
         check([&] { Run(*device, {LevelZero, {Point, Point, 2, 0, 0, Truncate}, 7, "image_sample_lz with TRUNC_COORD, point texels, linear slices"}); });
         check([&] { Run(*device, {LevelZero, {Linear, Linear, 1, 0, 0, Truncate}, 7, "image_sample_lz with TRUNC_COORD, bilinear texels, point slices"}); });
+        check([&] { RunVolumeAndPlane(*device, {Linear, Linear, 1}, "point slices beside an unnormalized anisotropic 2D sample"); });
+        check([&] { RunVolumeAndPlane(*device, {Point, Point, 2}, "linear slices beside an unnormalized anisotropic 2D sample"); });
         if (failures != 0u) throw std::runtime_error(std::to_string(failures) + " volume slice filter cases failed");
         std::puts("volume slice filter tests passed");
         return 0;

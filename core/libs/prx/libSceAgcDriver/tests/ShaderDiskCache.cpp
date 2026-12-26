@@ -2091,6 +2091,8 @@ void verifySpecializationConstantNames() {
     require(SpecializationConstantName(StorePages) == "store-pages", "the store-pages constant was traced as " + SpecializationConstantName(StorePages));
     require(SpecializationConstantName(GatherImageShapeBase + 1u) == "gather-image-shape[1]", "a gather image shape constant was not named");
     require(SpecializationConstantName(StorageReadBase + 1u) == "storage-read[1]", "a storage read constant was traced as " + SpecializationConstantName(StorageReadBase + 1u));
+    require(SpecializationConstantName(ScaleUnnormalizedBase + 1u) == "scale-unnormalized[1]", "a scaled unnormalized sampler constant was traced as " + SpecializationConstantName(ScaleUnnormalizedBase + 1u));
+    require(SpecializationConstantName(VolumeFilterBase + 1u) == "volume-filter[1]", "a volume filter constant was traced as " + SpecializationConstantName(VolumeFilterBase + 1u));
     require(SpecializationConstantName(NormalizedImageBase) == "normalized-image[0]", "a normalized image constant was not named");
     require(SpecializationConstantName(D16TowardZeroBase + 2u) == "d16-toward-zero[2]", "a D16 toward-zero constant was traced as " + SpecializationConstantName(D16TowardZeroBase + 2u));
     require(SpecializationConstantName(PackedStoreSwizzleModeBase) == "packed-store-swizzle-mode[0]", "a packed store swizzle mode constant was traced as " + SpecializationConstantName(PackedStoreSwizzleModeBase));
