@@ -438,9 +438,15 @@ void requireNanPropagateAndRegionBudget() {
 #endif
 }
 
-std::vector<std::uint32_t> emitWave64Workgroup(std::uint32_t threads, std::uint32_t hostSubgroup, bool spanned, std::uint32_t ldsDwords, std::uint32_t invocations, std::uint32_t sharedBytes) {
+struct WaveLdsHost {
+    std::uint32_t waveSize = 64u;
+    std::uint32_t reportedSubgroup = 0u;
+    bool memoryBarriers = false;
+};
+
+std::vector<std::uint32_t> emitWaveWorkgroup(std::uint32_t threads, std::uint32_t hostSubgroup, bool spanned, std::uint32_t ldsDwords, std::uint32_t invocations, std::uint32_t sharedBytes, const WaveLdsHost& host = {}) {
     IrProgram program;
-    program.SetWaveSize(64);
+    program.SetWaveSize(host.waveSize);
     program.Resources().stage = IrShaderStage::Compute;
     program.Resources().srtPlanComplete = true;
     program.Resources().resourceTrackingComplete = true;
@@ -468,8 +474,8 @@ std::vector<std::uint32_t> emitWave64Workgroup(std::uint32_t threads, std::uint3
     compute.threadsNum[0] = threads;
     compute.threadsNum[1] = 1;
     compute.threadsNum[2] = 1;
-    compute.hostSubgroupSize = hostSubgroup;
-    compute.waveSize = 64;
+    compute.hostSubgroupSize = host.reportedSubgroup != 0u ? host.reportedSubgroup : hostSubgroup;
+    compute.waveSize = host.waveSize;
     compute.ldsSizeDwords = ldsDwords;
     ShaderStageInputInfo inputs;
     inputs.compute = &compute;
@@ -482,6 +488,7 @@ std::vector<std::uint32_t> emitWave64Workgroup(std::uint32_t threads, std::uint3
     target.subgroupSize = hostSubgroup;
     target.supportedCapabilities = capabilities;
     target.spannedWaves = spanned;
+    target.waveLdsMemoryBarriers = host.memoryBarriers;
     target.maxWorkgroupSize = {invocations, invocations, 64u};
     target.maxWorkgroupInvocations = invocations;
     target.maxWorkgroupSharedMemoryBytes = sharedBytes;
@@ -489,7 +496,7 @@ std::vector<std::uint32_t> emitWave64Workgroup(std::uint32_t threads, std::uint3
 }
 
 std::uint32_t emittedSpannedLocalSize(std::uint32_t ldsDwords, std::uint32_t invocations, std::uint32_t sharedBytes) {
-    const auto words = emitWave64Workgroup(256u, 32u, true, ldsDwords, invocations, sharedBytes);
+    const auto words = emitWaveWorkgroup(256u, 32u, true, ldsDwords, invocations, sharedBytes);
     for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u; cursor += words[cursor] >> 16u) {
         if ((words[cursor] & 0xffffu) == spv::OpExecutionMode && (words[cursor] >> 16u) == 6u && words[cursor + 2u] == spv::ExecutionModeLocalSize) return words[cursor + 3u] * words[cursor + 4u] * words[cursor + 5u];
     }
@@ -501,12 +508,47 @@ void requireSpannedWorkgroupLimits() {
     require(emittedSpannedLocalSize(256u, 128u, 32768u) == 128u, "spanned workgroup limits: a 256-thread Wave64 workgroup spanned its waves on a device limited to 128 invocations");
     require(emittedSpannedLocalSize(3968u, 1024u, 16384u) == 128u, "spanned workgroup limits: a Wave64 workgroup spanned its waves although its LDS and wave exchange exceed the shared memory limit");
     require(emittedSpannedLocalSize(3968u, 1024u, 32768u) == 256u, "spanned workgroup limits: a Wave64 workgroup whose LDS and wave exchange fit the shared memory limit did not span its waves");
-    const auto narrow = emitWave64Workgroup(128u, 8u, false, 256u, 1024u, 32768u);
+    const auto narrow = emitWaveWorkgroup(128u, 8u, false, 256u, 1024u, 32768u);
     std::size_t barriers = 0;
     for (std::size_t cursor = 5; cursor < narrow.size() && (narrow[cursor] >> 16u) != 0u; cursor += narrow[cursor] >> 16u) {
         if ((narrow[cursor] & 0xffffu) == spv::OpControlBarrier) ++barriers;
     }
     require(barriers == 0u, "spanned workgroup limits: a two-wave workgroup on an 8-lane host that does not span its waves got a workgroup barrier for wave LDS ordering");
+}
+
+struct WaveLdsBarriers {
+    std::size_t subgroupControl = 0;
+    std::size_t workgroupControl = 0;
+    std::size_t subgroupMemory = 0;
+    bool operator==(const WaveLdsBarriers&) const = default;
+};
+
+WaveLdsBarriers waveLdsBarriers(std::uint32_t threads, std::uint32_t hostSubgroup, const WaveLdsHost& host) {
+    const auto words = emitWaveWorkgroup(threads, hostSubgroup, false, 256u, 1024u, 32768u, host);
+    std::unordered_map<std::uint32_t, std::uint32_t> constants;
+    WaveLdsBarriers result;
+    for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u; cursor += words[cursor] >> 16u) {
+        const auto opcode = words[cursor] & 0xffffu;
+        if (opcode == spv::OpConstant) constants[words[cursor + 2u]] = words[cursor + 3u];
+        if (opcode == spv::OpControlBarrier && constants.at(words[cursor + 1u]) == spv::ScopeSubgroup) ++result.subgroupControl;
+        if (opcode == spv::OpControlBarrier && constants.at(words[cursor + 1u]) == spv::ScopeWorkgroup) ++result.workgroupControl;
+        if (opcode == spv::OpMemoryBarrier && constants.at(words[cursor + 1u]) == spv::ScopeSubgroup) ++result.subgroupMemory;
+    }
+    return result;
+}
+
+void requireWaveLdsOrderOnWideHosts() {
+    constexpr WaveLdsBarriers none{};
+    constexpr WaveLdsBarriers subgroupControl{1u, 0u, 0u};
+    constexpr WaveLdsBarriers workgroupControl{0u, 1u, 0u};
+    constexpr WaveLdsBarriers subgroupMemory{0u, 0u, 1u};
+    require(waveLdsBarriers(128u, 64u, {}) == subgroupControl, "wave LDS order: a two-wave Wave64 workgroup on a 64-lane host has no subgroup barrier");
+    require(waveLdsBarriers(128u, 64u, {.memoryBarriers = true}) == subgroupMemory, "wave LDS order: a two-wave Wave64 workgroup on a 64-lane host that orders with memory barriers has no subgroup memory barrier");
+    require(waveLdsBarriers(64u, 64u, {.waveSize = 32u}) == subgroupMemory, "wave LDS order: two Wave32 waves in one 64-lane host subgroup are not ordered by a memory barrier alone");
+    require(waveLdsBarriers(256u, 128u, {}) == subgroupMemory, "wave LDS order: two Wave64 waves in one 128-lane host subgroup are not ordered by a memory barrier alone");
+    require(waveLdsBarriers(64u, 64u, {}) == workgroupControl, "wave LDS order: a one-wave Wave64 workgroup on a 64-lane host lost its workgroup barrier");
+    require(waveLdsBarriers(64u, 32u, {.waveSize = 32u}) == subgroupControl, "wave LDS order: a two-wave Wave32 workgroup on a 32-lane host lost its subgroup barrier");
+    require(waveLdsBarriers(128u, 32u, {.reportedSubgroup = 64u}) == none, "wave LDS order: a Wave64 program kept at one lane per invocation on a 32-lane host got a barrier that covers half its wave");
 }
 
 void requireVertexClassesInModuleKey() {
@@ -627,6 +669,7 @@ int main() {
         requireNanPropagateAndRegionBudget();
         requireRegionSourceFromEarlierRegion();
         requireSpannedWorkgroupLimits();
+        requireWaveLdsOrderOnWideHosts();
         requireVertexClassesInModuleKey();
         requirePixelLdsBufferDeclaresVariablesFirst();
         constexpr std::array<std::uint32_t, 2> zeroOffsetBranch{0xbf840000u, 0xbf810000u};
