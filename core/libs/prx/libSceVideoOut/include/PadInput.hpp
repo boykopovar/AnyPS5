@@ -25,6 +25,9 @@ class DisplayWindow;
 
 class PadInput {
 public:
+    static constexpr std::size_t HostOutputs = SDL_CONTROLLER_BUTTON_MAX + SDL_CONTROLLER_AXIS_MAX;
+    static_assert(HostOutputs <= 32);
+
     PadInput();
     ~PadInput();
     PadInput(const PadInput&) = delete;
@@ -41,6 +44,9 @@ private:
         SDL_GameController* controller = nullptr;
         SDL_JoystickID instanceId = -1;
         PadInputState state{};
+        std::array<bool, SDL_CONTROLLER_BUTTON_MAX> hostButtons{};
+        std::array<Sint16, SDL_CONTROLLER_AXIS_MAX> hostAxes{};
+        std::array<std::uint32_t, HostOutputs> readTogether{};
         std::uint32_t outputSequence = 0;
         PadOutputState outputState{};
         bool outputPending = false;
@@ -72,6 +78,9 @@ private:
     void openController(int deviceIndex);
     void closeController(int slot);
     PadInputState sampleController(int slot);
+    void readHost(int slot);
+    void readBindings(int slot);
+    void readPolled(int slot, std::uint32_t outputs);
     PadInputState handOff(int slot, PadInputState state);
     void applyOutput();
     void enableSensors(int slot);
