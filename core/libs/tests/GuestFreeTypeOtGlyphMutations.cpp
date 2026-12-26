@@ -1,10 +1,12 @@
 #include "FreeTypeFontFixture.hpp"
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestFreeType.hpp"
+#include "prx/libSceFreeTypeOt/include/Stroker.hpp"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_GLYPH_H
+#include FT_OUTLINE_H
 #include FT_STROKER_H
 
 #include <cstddef>
@@ -42,9 +44,12 @@ struct Exports {
     using LoadGlyph = decltype(&FT_Load_Glyph_nid_postfix);
     using GetGlyph = decltype(&FT_Get_Glyph_nid_postfix);
     using DoneGlyph = decltype(&FT_Done_Glyph_nid_postfix);
-    using StrokerNew = decltype(&FT_Stroker_New_nid_postfix);
-    using StrokerSet = decltype(&FT_Stroker_Set_nid_postfix);
-    using StrokerDone = decltype(&FT_Stroker_Done_nid_postfix);
+    using StrokerNew = decltype(&sceFreeTypeOtStrokerNew_nid_no_patch);
+    using StrokerSet = decltype(&sceFreeTypeOtStrokerSet_nid_no_patch);
+    using StrokerDone = decltype(&sceFreeTypeOtStrokerDone_nid_no_patch);
+    using StrokerParse = decltype(&sceFreeTypeOtStrokerParseOutline_nid_no_patch);
+    using StrokerCounts = decltype(&sceFreeTypeOtStrokerGetBorderCounts_nid_no_patch);
+    using StrokerExport = decltype(&sceFreeTypeOtStrokerExportBorder_nid_no_patch);
 
     InitFreeType initFreeType = nullptr;
     DoneFreeType doneFreeType = nullptr;
@@ -57,6 +62,9 @@ struct Exports {
     StrokerNew strokerNew = nullptr;
     StrokerSet strokerSet = nullptr;
     StrokerDone strokerDone = nullptr;
+    StrokerParse strokerParse = nullptr;
+    StrokerCounts strokerCounts = nullptr;
+    StrokerExport strokerExport = nullptr;
     ToBitmap toBitmap = nullptr;
     Transform transform = nullptr;
     Stroke stroke = nullptr;
@@ -178,6 +186,50 @@ struct StrokerPair {
     }
 };
 
+struct ExpectedStroke {
+    std::vector<GuestVector> points;
+    std::vector<unsigned char> tags;
+    std::vector<std::uint16_t> contours;
+    FreeType::GuestOutline outline{};
+
+    ExpectedStroke(const Exports& api, void* stroker, GuestGlyphRec* glyph, bool left, bool right) {
+        auto& source = reinterpret_cast<FreeType::GuestOutlineGlyphRec*>(glyph)->outline;
+        Require(api.strokerParse(stroker, &source, 0) == 0, "stroke the source outline");
+        std::uint32_t pointCount = 0;
+        std::uint32_t contourCount = 0;
+        for (const std::uint32_t border : {0u, 1u}) {
+            std::uint32_t borderPoints = 0;
+            std::uint32_t borderContours = 0;
+            if (!(border ? right : left)) continue;
+            Require(api.strokerCounts(stroker, border, &borderPoints, &borderContours) == 0 && borderPoints && borderContours, "count the border");
+            pointCount += borderPoints;
+            contourCount += borderContours;
+        }
+        points.resize(pointCount);
+        tags.resize(pointCount);
+        contours.resize(contourCount);
+        outline = {0, 0, points.data(), tags.data(), contours.data(), 0};
+        if (left) api.strokerExport(stroker, 0, &outline);
+        if (right) api.strokerExport(stroker, 1, &outline);
+    }
+
+    void Matches(const GuestGlyphRec* glyph, FT_Glyph native, const GuestLibrary* library) const {
+        Require(glyph && native && glyph->library == library && glyph->clazz && glyph->format == static_cast<std::uint32_t>(native->format) &&
+                    glyph->advance.x == native->advance.x && glyph->advance.y == native->advance.y,
+                "stroked glyph root matches FreeType");
+        const auto& actual = reinterpret_cast<const FreeType::GuestOutlineGlyphRec*>(glyph)->outline;
+        const auto& host = reinterpret_cast<FT_OutlineGlyph>(native)->outline;
+        Require(actual.n_points == points.size() && actual.n_contours == contours.size() && actual.flags == host.flags, "stroked glyph metadata");
+        for (std::size_t index = 0; index < points.size(); ++index) {
+            Require(actual.points[index].x == points[index].x && actual.points[index].y == points[index].y && actual.tags[index] == tags[index],
+                    "stroked glyph points follow the stroker");
+        }
+        for (std::size_t index = 0; index < contours.size(); ++index) {
+            Require(actual.contours[index] == contours[index], "stroked glyph contours follow the stroker");
+        }
+    }
+};
+
 void BitmapConversion(const Exports& ot, FT_Bool destroy) {
     Fixture fixture(ot);
     auto [guest, native] = fixture.Glyph();
@@ -249,8 +301,9 @@ void StrokeGlyph(const Exports& ot, FT_Bool destroy) {
     EditNativeOutline(native);
     auto* oldGuest = guest;
     const FT_Glyph oldNative = native;
+    const ExpectedStroke expected(ot, stroker.guest, guest, true, true);
     Require(ot.stroke(&guest, stroker.guest, destroy) == FT_Glyph_Stroke(&native, stroker.native, destroy), "stroke error matches FreeType");
-    Matches(guest, native, fixture.library, false);
+    expected.Matches(guest, native, fixture.library);
     if (!destroy) {
         Matches(oldGuest, oldNative, fixture.library, false);
         ot.doneGlyph(oldGuest);
@@ -268,9 +321,12 @@ void StrokeBorderGlyph(const Exports& ot, FT_Bool inside, FT_Bool destroy) {
     EditNativeOutline(native);
     auto* oldGuest = guest;
     const FT_Glyph oldNative = native;
+    const bool trueType = FT_Outline_Get_Orientation(&reinterpret_cast<FT_OutlineGlyph>(native)->outline) == FT_ORIENTATION_TRUETYPE;
+    const bool left = trueType != (inside != 0);
+    const ExpectedStroke expected(ot, stroker.guest, guest, left, !left);
     Require(ot.strokeBorder(&guest, stroker.guest, inside, destroy) == FT_Glyph_StrokeBorder(&native, stroker.native, inside, destroy),
             "border stroke error matches FreeType");
-    Matches(guest, native, fixture.library, false);
+    expected.Matches(guest, native, fixture.library);
     if (!destroy) {
         Matches(oldGuest, oldNative, fixture.library, false);
         ot.doneGlyph(oldGuest);
@@ -432,9 +488,12 @@ int main(int argc, char** argv) {
     Resolve(ot.loadGlyph, libraries.freeType, patched, "M156RuYoUbU", "FT_Load_Glyph_nid_postfix");
     Resolve(ot.getGlyph, libraries.freeType, patched, "eMKHL+Cj50k", "FT_Get_Glyph_nid_postfix");
     Resolve(ot.doneGlyph, libraries.freeType, patched, "RdrrejUMiJ0", "FT_Done_Glyph_nid_postfix");
-    Resolve(ot.strokerNew, libraries.freeType, patched, "eqGCaeizvWM", "FT_Stroker_New_nid_postfix");
-    Resolve(ot.strokerSet, libraries.freeType, patched, "B3uU5aDZn94", "FT_Stroker_Set_nid_postfix");
-    Resolve(ot.strokerDone, libraries.freeType, patched, "+RLa-6fbshA", "FT_Stroker_Done_nid_postfix");
+    Resolve(ot.strokerNew, libraries.ot, patched, "eqGCaeizvWM", "sceFreeTypeOtStrokerNew_nid_no_patch");
+    Resolve(ot.strokerSet, libraries.ot, patched, "B3uU5aDZn94", "sceFreeTypeOtStrokerSet_nid_no_patch");
+    Resolve(ot.strokerDone, libraries.ot, patched, "+RLa-6fbshA", "sceFreeTypeOtStrokerDone_nid_no_patch");
+    Resolve(ot.strokerParse, libraries.ot, patched, "RvFx7dv9ThU", "sceFreeTypeOtStrokerParseOutline_nid_no_patch");
+    Resolve(ot.strokerCounts, libraries.ot, patched, "LfyUi-LkdCk", "sceFreeTypeOtStrokerGetBorderCounts_nid_no_patch");
+    Resolve(ot.strokerExport, libraries.ot, patched, "7cIS2cFG3PE", "sceFreeTypeOtStrokerExportBorder_nid_no_patch");
     Resolve(ot.toBitmap, libraries.ot, patched, "c1nbr8oSWlg", "sceFreeTypeOtGlyphToBitmap_nid_no_patch");
     Resolve(ot.transform, libraries.ot, patched, "AVEEb57HhUw", "sceFreeTypeOtGlyphTransform_nid_no_patch");
     Resolve(ot.stroke, libraries.ot, patched, "0rKmI1ZbMAc", "FT_Glyph_Stroke_nid_postfix");

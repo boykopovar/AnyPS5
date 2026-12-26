@@ -142,7 +142,6 @@ int APS5_VABI FT_Stroker_GetBorderCounts_nid_postfix(void* stroker, std::int32_t
 int APS5_VABI FT_Stroker_ParseOutline_nid_postfix(void* stroker, const FreeType::GuestOutline* outline, std::uint8_t opened);
 void APS5_VABI FT_Stroker_ExportBorder_nid_postfix(void* stroker, std::int32_t border, FreeType::GuestOutline* outline);
 void APS5_VABI FT_Stroker_Export_nid_postfix(void* stroker, FreeType::GuestOutline* outline);
-void StrokerExport_nid_no_patch(void* stroker, FreeType::GuestOutline* outline);
 int APS5_VABI FT_Stroker_EndSubPath_nid_postfix(void* stroker);
 int APS5_VABI FT_Stroker_LineTo_nid_postfix(void* stroker, const FreeType::GuestVector* to);
 int APS5_VABI FT_Stroker_New_nid_postfix(FreeType::GuestLibrary* library, void** stroker);
@@ -207,10 +206,17 @@ void APS5_VABI FreeTypeAddDefaultModules_nid_no_patch(FreeType::GuestLibrary* li
 
 namespace FreeType {
 
+class GlyphStroke {
+public:
+    virtual int Parse(GuestOutline& outline, std::uint32_t& points, std::uint32_t& contours) = 0;
+    virtual void Export(GuestOutline& outline) = 0;
+
+protected:
+    ~GlyphStroke() = default;
+};
+
 extern "C" int FreeTypeGlyphMutationToBitmapHost_nid_no_patch(GuestGlyphRec** glyph, std::int32_t renderMode, const GuestVector* origin, std::uint8_t destroy, const char* function);
 extern "C" int FreeTypeGlyphMutationTransformHost_nid_no_patch(GuestGlyphRec* glyph, const GuestMatrix* matrix, const GuestVector* delta, const char* function);
-extern "C" int FreeTypeGlyphMutationStrokeHost_nid_no_patch(GuestGlyphRec** glyph, void* stroker, std::uint8_t destroy, const char* function);
-extern "C" int FreeTypeGlyphMutationStrokeBorderHost_nid_no_patch(GuestGlyphRec** glyph, void* stroker, std::uint8_t inside, std::uint8_t destroy, const char* function);
-extern "C" void* FreeTypeHostStroker_nid_no_patch(void* stroker);
+extern "C" int FreeTypeGlyphMutationStrokeHost_nid_no_patch(GuestGlyphRec** glyph, GlyphStroke& stroke, std::uint8_t destroy, const char* function);
 
 }

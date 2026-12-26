@@ -186,6 +186,15 @@ std::int64_t OtVectorLength(const GuestVector& vector, const char* function) {
     return shift > 0 ? (scaled + (std::int64_t{1} << (shift - 1))) >> shift : ShiftLeft(scaled, -shift);
 }
 
+GuestVector OtVectorFromPolar(std::int64_t length, std::int64_t angle, const char* function) {
+    return Rotated({length, 0}, angle, function);
+}
+
+std::int64_t OtAtan2(std::int64_t x, std::int64_t y, const char* function) {
+    if (x == 0 && y == 0) return 0;
+    return PseudoPolarize(Prenorm({x, y}, function).vector).y;
+}
+
 }
 
 extern "C" {
@@ -216,7 +225,7 @@ APS5_EXPORT("HMcNe70D9TI", sceFreeTypeOtVectorPolarize_nid_no_patch);
 
 void APS5_VABI sceFreeTypeOtVectorFromPolar_nid_no_patch(GuestVector* vector, std::int64_t length, std::int64_t angle) {
     if (!vector || !GuestWritable(vector, sizeof(*vector))) GuestFault_nid_no_patch(__func__);
-    const GuestVector rotated = Rotated({length, 0}, angle, __func__);
+    const GuestVector rotated = OtVectorFromPolar(length, angle, __func__);
     if (!GuestCopyOut_nid_no_patch(vector, &rotated, sizeof(rotated))) GuestFault_nid_no_patch(__func__);
 }
 APS5_EXPORT("2rmvbvOCyjY", sceFreeTypeOtVectorFromPolar_nid_no_patch);

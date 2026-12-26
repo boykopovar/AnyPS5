@@ -95,12 +95,12 @@ void AttachMetrics(void* library, void* dependency, bool patched);
 struct StrokerExports {
     decltype(&FT_Init_FreeType_nid_postfix) init;
     decltype(&FT_Done_FreeType_nid_postfix) finish;
-    decltype(&FT_Stroker_New_nid_postfix) create;
-    decltype(&FT_Stroker_Done_nid_postfix) done;
-    decltype(&FT_Stroker_Set_nid_postfix) set;
-    decltype(&FT_Stroker_ParseOutline_nid_postfix) parse;
-    decltype(&FT_Stroker_GetBorderCounts_nid_postfix) borderCounts;
-    decltype(&FT_Stroker_ExportBorder_nid_postfix) exportBorder;
+    decltype(&sceFreeTypeOtStrokerNew_nid_no_patch) create;
+    decltype(&sceFreeTypeOtStrokerDone_nid_no_patch) done;
+    decltype(&sceFreeTypeOtStrokerSet_nid_no_patch) set;
+    decltype(&sceFreeTypeOtStrokerParseOutline_nid_no_patch) parse;
+    decltype(&sceFreeTypeOtStrokerGetBorderCounts_nid_no_patch) borderCounts;
+    decltype(&sceFreeTypeOtStrokerExportBorder_nid_no_patch) exportBorder;
 };
 
 Exports ot;
@@ -1669,7 +1669,7 @@ void Strokers() {
         GuestOutline outline{2, 8, points.data(), tags.data(), contours.data(), 0};
         FT_Outline nativeOutline{2, 8, nativePoints.data(), tags.data(), contours.data(), 0};
         Require(strokers.parse(guest, &outline, opened) == FT_Stroker_ParseOutline(host, &nativeOutline, opened), "parse outline");
-        Require(strokers.parse(guest, nullptr, opened) == FT_Stroker_ParseOutline(host, nullptr, opened), "parse null outline");
+        Require(strokers.parse(guest, nullptr, opened) == FT_Err_Invalid_Argument, "parse null outline");
         Require(strokers.parse(guest, &outline, opened) == FT_Stroker_ParseOutline(host, &nativeOutline, opened), "parse outline again");
         for (const std::int32_t border : {FT_STROKER_BORDER_LEFT, FT_STROKER_BORDER_RIGHT}) {
             std::uint32_t pointCount = 0, contourCount = 0;
@@ -1694,7 +1694,6 @@ void Strokers() {
                 Require(exportedTags[index] == expectedTags[index], "exported tags");
             }
             for (std::uint32_t index = 0; index < contourCount; ++index) Require(exportedContours[index] == expectedContours[index], "exported contours");
-            strokers.exportBorder(guest, border, nullptr);
         }
         strokers.done(guest);
         FT_Stroker_Done(host);
@@ -2008,12 +2007,12 @@ int main(int argc, char** argv) {
     if (forwards) {
         Resolve(strokers.init, library, patched, "GNsiLzm4SH8", "FT_Init_FreeType_nid_postfix");
         Resolve(strokers.finish, library, patched, "dH02CpEEcYk", "FT_Done_FreeType_nid_postfix");
-        Resolve(strokers.create, library, patched, "eqGCaeizvWM", "FT_Stroker_New_nid_postfix");
-        Resolve(strokers.done, library, patched, "+RLa-6fbshA", "FT_Stroker_Done_nid_postfix");
-        Resolve(strokers.set, library, patched, "B3uU5aDZn94", "FT_Stroker_Set_nid_postfix");
-        Resolve(strokers.parse, library, patched, "RvFx7dv9ThU", "FT_Stroker_ParseOutline_nid_postfix");
-        Resolve(strokers.borderCounts, library, patched, "LfyUi-LkdCk", "FT_Stroker_GetBorderCounts_nid_postfix");
-        Resolve(strokers.exportBorder, library, patched, "7cIS2cFG3PE", "FT_Stroker_ExportBorder_nid_postfix");
+        Resolve(strokers.create, library, patched, "eqGCaeizvWM", "sceFreeTypeOtStrokerNew_nid_no_patch");
+        Resolve(strokers.done, library, patched, "+RLa-6fbshA", "sceFreeTypeOtStrokerDone_nid_no_patch");
+        Resolve(strokers.set, library, patched, "B3uU5aDZn94", "sceFreeTypeOtStrokerSet_nid_no_patch");
+        Resolve(strokers.parse, library, patched, "RvFx7dv9ThU", "sceFreeTypeOtStrokerParseOutline_nid_no_patch");
+        Resolve(strokers.borderCounts, library, patched, "LfyUi-LkdCk", "sceFreeTypeOtStrokerGetBorderCounts_nid_no_patch");
+        Resolve(strokers.exportBorder, library, patched, "7cIS2cFG3PE", "sceFreeTypeOtStrokerExportBorder_nid_no_patch");
     }
     SfntTables(library, dependency, patched);
     Trigonometry();

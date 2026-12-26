@@ -227,10 +227,6 @@ void ExportStroke(void* stroker, unsigned borders, GuestOutline* outline, const 
 
 }
 
-extern "C" void* FreeType::FreeTypeHostStroker_nid_no_patch(void* stroker) {
-    return ChangeStroke(stroker);
-}
-
 extern "C" {
 
 int APS5_VABI FT_Stroker_New_nid_postfix(GuestLibrary* library, void** stroker) {
@@ -347,12 +343,8 @@ void APS5_VABI FT_Stroker_ExportBorder_nid_postfix(void* stroker, std::int32_t b
     if (border == FT_STROKER_BORDER_LEFT || border == FT_STROKER_BORDER_RIGHT) ExportStroke(stroker, 1u << border, outline, __func__);
 }
 
-void StrokerExport_nid_no_patch(void* stroker, GuestOutline* outline) {
-    ExportStroke(stroker, 3, outline, "FT_Stroker_Export_nid_postfix");
-}
-
 void APS5_VABI FT_Stroker_Export_nid_postfix(void* stroker, GuestOutline* outline) {
-    StrokerExport_nid_no_patch(stroker, outline);
+    ExportStroke(stroker, 3, outline, __func__);
 }
 
 }

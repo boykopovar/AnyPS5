@@ -7,6 +7,8 @@
 namespace FreeType {
 
 std::int64_t OtVectorLength(const GuestVector& vector, const char* function);
+GuestVector OtVectorFromPolar(std::int64_t length, std::int64_t angle, const char* function);
+std::int64_t OtAtan2(std::int64_t x, std::int64_t y, const char* function);
 
 }
 
