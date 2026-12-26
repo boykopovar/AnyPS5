@@ -111,7 +111,7 @@ int main() {
                                    Audio3dInternal::kSurroundFold, 0.0f, Audio3dInternal::kSurroundFold, 0.0f};
     const float right_weights[8] = {0.0f, 1.0f, Audio3dInternal::kSurroundFold, 0.0f,
                                     0.0f, Audio3dInternal::kSurroundFold, 0.0f, Audio3dInternal::kSurroundFold};
-    const std::uint32_t surround_channel_counts[1] = {6};
+    const std::uint32_t surround_channel_counts[2] = {6, 8};
     for (std::uint32_t channels : surround_channel_counts) {
         for (std::uint32_t channel = 0; channel < channels; ++channel) {
             std::int16_t isolated[8] = {};
