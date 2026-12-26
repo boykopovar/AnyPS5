@@ -75,6 +75,7 @@ struct Port {
     bool defaultOpenDeferred = false;
     std::optional<std::uint64_t> recoveredMuteState = std::nullopt;
     std::optional<std::string> timedOutDefaultInput = std::nullopt;
+    bool followsDefaultInput = false;
 };
 
 bool isOpen(const Port& port) { return port.used && !port.opening; }
@@ -178,7 +179,7 @@ DeviceOpenResult openDevice(std::uint32_t freq, std::uint32_t samples, const For
 }
 
 void followDefaultInput(Port& port, std::unique_lock<std::mutex>& lock) {
-    if (port.defaultInput.empty() && !port.defaultOpenDeferred && !port.recoveredMuteState) return;
+    if (!port.followsDefaultInput && !port.defaultOpenDeferred && !port.recoveredMuteState) return;
     const auto now = Clock::now();
     const bool guardRecovery = port.device == 0 || port.recoveredMuteState.has_value();
     const auto muteState = guardRecovery ? HostAudioInMuteState_nid_no_patch() : 0;
@@ -316,7 +317,7 @@ int openPort(std::uint32_t len, std::uint32_t freq, std::uint32_t param) {
     const auto frameBytes = static_cast<std::uint32_t>(SDL_AUDIO_BITSIZE(format.format) / 8 * format.channels);
     const auto grain = std::chrono::duration_cast<Clock::duration>(std::chrono::microseconds(1000000ull * len / freq));
     g_ports[slot] = {true, false, len, frameBytes, opened.device, grain, {}, g_mode, false, freq, format,
-        std::move(opened.defaultInput), Clock::now() + DEFAULT_INPUT_CHECK, opened.device == 0, std::nullopt, std::move(opened.timedOutDefaultInput)};
+        std::move(opened.defaultInput), Clock::now() + DEFAULT_INPUT_CHECK, opened.device == 0, std::nullopt, std::move(opened.timedOutDefaultInput), !explicitDevice};
     return static_cast<int>(HANDLE_BASE + slot);
 }
 
