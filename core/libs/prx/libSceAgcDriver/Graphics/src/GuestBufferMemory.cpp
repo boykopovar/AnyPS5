@@ -2004,11 +2004,17 @@ bool writableProtection(std::uint32_t protection) {
     return protection == PAGE_READWRITE || protection == PAGE_EXECUTE_READWRITE || protection == PAGE_WRITECOPY || protection == PAGE_EXECUTE_WRITECOPY;
 }
 
+bool committedPages(std::uint64_t address, MEMORY_BASIC_INFORMATION& info) {
+    if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) == 0) return false;
+    if (info.State != MEM_COMMIT) static_cast<void>(GuestArena::GuestArenaQuerySettled_nid_no_patch(address, &info));
+    return info.State == MEM_COMMIT;
+}
+
 ImportPages importPages(std::uint64_t base, std::uint64_t bytes, bool opening = false) {
     ImportPages pages;
     for (std::uint64_t cursor = base; cursor < base + bytes;) {
         MEMORY_BASIC_INFORMATION info{};
-        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) == 0 || info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+        if (!committedPages(cursor, info) || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
             pages.committed = false;
             return pages;
         }
@@ -2896,7 +2902,7 @@ std::vector<ImportKind> importKinds(const GuestAllocations::Range& range, std::u
     const auto end = range.address + range.bytes;
     for (auto cursor = range.address; cursor < end;) {
         MEMORY_BASIC_INFORMATION info{};
-        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) == 0 || info.State != MEM_COMMIT) return {};
+        if (!committedPages(cursor, info)) return {};
         const auto next = std::min(end, reinterpret_cast<std::uint64_t>(info.BaseAddress) + info.RegionSize);
         const bool shared = info.Type == MEM_MAPPED;
         if (!kinds.empty() && kinds.back().shared == shared) {

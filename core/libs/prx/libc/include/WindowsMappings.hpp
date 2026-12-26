@@ -398,8 +398,19 @@ public:
     bool HandleRead(std::uintptr_t address) {
         std::lock_guard lock(mutex);
         if (!views.contains(address & ~(pageBytes - 1))) return false;
-        const auto memory = query(address);
-        return memory.State == MEM_COMMIT && (memory.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
+        return readable(query(address));
+    }
+
+    MEMORY_BASIC_INFORMATION QuerySettled(std::uintptr_t address) {
+        std::lock_guard lock(mutex);
+        return query(address);
+    }
+
+    bool ReadSettled(std::uintptr_t source, void* destination, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        if (!readable(query(source))) return false;
+        SIZE_T copied = 0;
+        return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(source), destination, bytes, &copied) != 0 && copied == bytes;
     }
 
     bool ResidentSpan(std::uintptr_t address, std::size_t bytes, std::uintptr_t* start, std::uintptr_t* end) {
@@ -2222,6 +2233,11 @@ private:
 
     static bool writable(DWORD protection) {
         return protection == PAGE_READWRITE || protection == PAGE_EXECUTE_READWRITE;
+    }
+    static bool readable(const MEMORY_BASIC_INFORMATION& memory) {
+        const auto protection = memory.Protect & 0xffu;
+        return memory.State == MEM_COMMIT && (memory.Protect & PAGE_GUARD) == 0 &&
+            (protection == PAGE_READONLY || protection == PAGE_READWRITE || protection == PAGE_WRITECOPY || protection == PAGE_EXECUTE_READ || protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY);
     }
     using AllocateFunction = PVOID (WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
     using MapFunction = PVOID (WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
