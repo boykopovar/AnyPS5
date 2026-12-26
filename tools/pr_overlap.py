@@ -1057,24 +1057,28 @@ def cell(items):
     return "<br>".join(code_span(item) for item in sorted(items or ()))
 
 
+def display_path(path):
+    escapes = str.maketrans({"\\": r"\\", "|": r"\|", "\r": r"\r", "\n": r"\n"})
+    return str(path).translate(escapes).encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+
+
+def path_cell(paths):
+    return "<br>".join(code_span(display_path(path), preserve_edge_spaces=True) for path in sorted(paths or ()))
+
+
 def conflict_path_cell(path_groups, budget):
     if any(len(group) > budget for group in path_groups):
         return None
-    escapes = str.maketrans({"\\": r"\\", "|": r"\|", "\r": r"\r", "\n": r"\n"})
     parts = {}
     for group in path_groups:
         for path in group:
             if path in parts:
                 continue
-            if parts:
-                budget -= len("<br>")
-            if len(path) + 2 > budget:
+            part = code_span(display_path(path), preserve_edge_spaces=True)
+            needed = len(part) + (len("<br>") if parts else 0)
+            if needed > budget:
                 return None
-            escaped = path.translate(escapes).encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
-            part = code_span(escaped, preserve_edge_spaces=True)
-            budget -= len(part)
-            if budget < 0:
-                return None
+            budget -= needed
             parts[path] = part
     return "<br>".join(parts[path] for path in sorted(parts))
 
@@ -1083,7 +1087,7 @@ def conflict_path_cell(path_groups, budget):
 
 def spans(conflicts, blob):
     return "<br>".join(
-        f"{code_span(path)} " + ", ".join(
+        f"{code_span(display_path(path), preserve_edge_spaces=True)} " + ", ".join(
             f"[L{s}-{e}]({blob}/{quote(path)}#L{s}-L{e})"
             if s != e else f"[L{s}]({blob}/{quote(path)}#L{s})"
             for s, e in ranges
@@ -1118,7 +1122,7 @@ def report(rows, blob, main_exports=None):
             "|---|---|---|---|",
         ])
         for number, found in sorted(confirmed.items()):
-            lines.append(f'| {pull(blob, number)} | {spans(found.get("conflicts"), blob)} | {cell(found.get("exports"))} | {cell(found["added"])} |')
+            lines.append(f'| {pull(blob, number)} | {spans(found.get("conflicts"), blob)} | {cell(found.get("exports"))} | {path_cell(found["added"])} |')
     if issues:
         if confirmed:
             lines.append("")
@@ -1151,7 +1155,7 @@ def report(rows, blob, main_exports=None):
         ])
         for number, found in sorted(uncompared.items()):
             shared = cell(found.get("uncompared_functions"))
-            lines.append(f"| {pull(blob, number)} | {cell(found['uncompared'])} | {shared} |")
+            lines.append(f"| {pull(blob, number)} | {path_cell(found['uncompared'])} | {shared} |")
     body = "\n".join(lines) + "\n"
     if len(body) > MAX_REPORT_CHARS:
         return truncated(lines)
