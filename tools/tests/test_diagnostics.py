@@ -316,6 +316,18 @@ class DiagnosticsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exceeds"):
             engine.digest.load_summary_lines(path, max_bytes=8)
 
+    def test_summary_must_match_recorded_presents(self):
+        path = self.folder / "aps5-summary.jsonl"
+        for row in (dict(SUMMARY, presents=4),
+                    dict(SUMMARY, window=dict(SUMMARY["window"], first_present=400, spec="frames 400:3", ms=80)),
+                    dict(SUMMARY, window=dict(SUMMARY["window"], ms=18))):
+            path.write_text(json.dumps(row), encoding="utf8")
+            with self.subTest(row=row):
+                item = self.cli("analyze", self.trace, code=7)["artifacts"][0]
+                self.assertIsNone(item["metadata"]["summary"])
+                self.assertEqual(item["frames"]["window_ms"], 30)
+                self.assertEqual(item["performance"]["frame_time_max_ms"], 20)
+
     def test_summary_byte_order_mark(self):
         path = self.folder / "aps5-summary.jsonl"
         path.write_text(json.dumps(SUMMARY) + "\n", encoding="utf-8-sig")

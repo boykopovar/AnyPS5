@@ -333,6 +333,16 @@ def trace_data(item, data, options, summary):
             summary["window"]["ms"] * 1000, trace.window_end, abs_tol=1):
         quality["warnings"].append("Summary duration disagrees with recorded window end")
         summary = None
+    if summary and trace.presents:
+        window = summary["window"]
+        if len(trace.presents) != summary["presents"] or any(
+                number is not None and number != window["first_present"] + index
+                for index, (_, number) in enumerate(trace.presents)):
+            quality["warnings"].append("Summary present range disagrees with trace")
+            summary = None
+        elif trace.presents[-1][0] > window["ms"] * 1000 + 1:
+            quality["warnings"].append("Summary ends before the last recorded present")
+            summary = None
     if trace.losses:
         quality["events_lost"] = sum(x[2] for x in trace.losses)
     if trace.losses or dropped:
