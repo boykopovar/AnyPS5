@@ -76,6 +76,10 @@ alignas(256) constexpr std::array<std::uint32_t, 3> ExportCode{0xf800180f, 0x040
 constexpr std::array<std::uint32_t, 6> AttributeReads{0xc8500000, 0xc8510001, 0xc8540100, 0xc8550101, 0x7e000314, 0x7e020315};
 constexpr std::array<std::uint32_t, 4> TwoPositionReads{0xc8500000, 0xc8510001, 0xc8540102, 0xc8550103};
 constexpr std::array<std::uint32_t, 3> SharedSlotReads{0xc8500000, 0xc8510001, 0xc8560400};
+constexpr std::array<std::uint32_t, 6> SharedHighHalfReads{0xc8500000, 0xc8510001, 0xd7420016, 0x00020101, 0xd75a0015, 0x045a0301};
+constexpr std::array<std::uint32_t, 4> SharedFlatReads{0xc8500000, 0xc8510001, 0xc8540400, 0xc8550401};
+constexpr std::uint32_t HighHalfOnly = 0x03080020;
+constexpr std::uint32_t FlatShade = 0x400;
 constexpr std::array<std::uint32_t, 3> TwoPositionExport{0xf800180f, 0x15141514, 0xbf810000};
 
 template<std::size_t Reads, std::size_t Rest>
@@ -91,6 +95,8 @@ alignas(256) constexpr auto AttributePixelStoreCode = ReadAttributes(AttributeRe
 alignas(256) constexpr auto AttributeExportCode = ReadAttributes(AttributeReads, ExportCode);
 alignas(256) constexpr auto TwoPositionExportCode = ReadAttributes(TwoPositionReads, TwoPositionExport);
 alignas(256) constexpr auto SharedSlotExportCode = ReadAttributes(SharedSlotReads, TwoPositionExport);
+alignas(256) constexpr auto SharedHighHalfExportCode = ReadAttributes(SharedHighHalfReads, TwoPositionExport);
+alignas(256) constexpr auto SharedFlatExportCode = ReadAttributes(SharedFlatReads, TwoPositionExport);
 
 struct Corner {
     float x;
@@ -126,6 +132,7 @@ struct Pass {
     bool customLocations = false;
     AgcDriver::Graphics::SampleOrder order{};
     std::uint32_t attributes = 0;
+    std::uint32_t secondControl = 0;
 };
 
 std::uint8_t CustomLocation(std::uint32_t pixel, std::uint32_t sample) {
@@ -156,7 +163,7 @@ AgcDriver::Graphics::State PassState(const Pass& pass) {
 }
 
 ShaderRecompiler::ShaderPixelStageInfo PassPixel(const Pass& pass, const AgcDriver::Graphics::State& state) {
-    const AgcDriver::Registers context{{0x1b3, pass.inputs}, {0x1b4, pass.inputs}, {0x191, 0u}, {0x192, 0u}, {0x1b6, pass.attributes}, {0x1b8, pass.barycentricControl}, {0x1c5, 0u}, {0x203, 0u}};
+    const AgcDriver::Registers context{{0x1b3, pass.inputs}, {0x1b4, pass.inputs}, {0x191, 0u}, {0x192, pass.secondControl}, {0x1b6, pass.attributes}, {0x1b8, pass.barycentricControl}, {0x1c5, 0u}, {0x203, 0u}};
     auto pixel = AgcDriver::Graphics::DecodePixelStageInfo(context, AgcDriver::Graphics::ExportMappings(state));
     pixel.quadPixelMask = AgcDriver::Graphics::QuadPixelMask(state);
     pixel.quadSampleMask = AgcDriver::Graphics::QuadSampleMasks(state, pass.order);
@@ -310,6 +317,7 @@ struct Module {
     std::vector<std::vector<std::array<float, 2>>> tables;
     bool variableOffset = false;
     bool perVertex = false;
+    bool defaultPosition = false;
     std::map<std::uint32_t, spv::BuiltIn> decorations;
     std::map<std::uint32_t, std::uint32_t> constants;
     std::map<std::uint32_t, std::pair<spv::Op, std::vector<std::uint32_t>>> instructions;
@@ -337,12 +345,16 @@ Module PixelModule(const Pass& pass, bool interpolationFunctions, std::span<cons
     const auto& words = result.spirv.Words();
     std::map<std::uint32_t, float> floats;
     std::map<std::uint32_t, std::array<float, 2>> vectors;
+    std::set<std::uint32_t> varyings;
+    std::set<std::uint32_t> uninterpolated;
     Module module;
     for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
         const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
         const auto count = static_cast<std::size_t>(words[at] >> 16u);
         if (op == spv::OpCapability) module.capabilities.push_back(static_cast<spv::Capability>(words[at + 1]));
         if (op == spv::OpDecorate && words[at + 2] == spv::DecorationPerVertexKHR) module.perVertex = true;
+        if (op == spv::OpDecorate && (words[at + 2] == spv::DecorationPerVertexKHR || words[at + 2] == spv::DecorationFlat)) uninterpolated.insert(words[at + 1]);
+        if (op == spv::OpDecorate && (words[at + 2] == spv::DecorationLocation || (words[at + 2] == spv::DecorationBuiltIn && (words[at + 3] == spv::BuiltInBaryCoordKHR || words[at + 3] == spv::BuiltInBaryCoordNoPerspKHR)))) varyings.insert(words[at + 1]);
         if (op == spv::OpDecorate && words[at + 2] == spv::DecorationBuiltIn) module.decorations[words[at + 1]] = static_cast<spv::BuiltIn>(words[at + 3]);
         if (op == spv::OpConstant && count == 4u) {
             floats[words[at + 2]] = std::bit_cast<float>(words[at + 3]);
@@ -381,6 +393,7 @@ Module PixelModule(const Pass& pass, bool interpolationFunctions, std::span<cons
         }
         if (op != spv::OpLoad && op != spv::OpAccessChain && op != spv::OpExtInst) continue;
         const auto pointer = op == spv::OpExtInst ? words[at + 5] : words[at + 3];
+        if (op != spv::OpExtInst && varyings.contains(pointer) && !uninterpolated.contains(pointer)) module.defaultPosition = true;
         const auto found = module.decorations.find(pointer);
         if (found != module.decorations.end() && std::ranges::find(module.builtins, found->second) == module.builtins.end()) module.builtins.push_back(found->second);
     }
@@ -490,9 +503,17 @@ void ExpectAttributeModules() {
     Require(!PixelModule(both, true, TwoPositionExportCode).perVertex, "a single-sample attribute read through two pairs is not interpolated by the host");
     Pass shared;
     shared.attributes = 2u;
-    for (const bool barycentrics : {true, false}) {
-        const auto module = PixelModule(shared, true, SharedSlotExportCode, barycentrics);
-        Require(!module.offsets.empty() && std::ranges::all_of(module.offsets, [&](const auto& offset) { return offset[0] == static_cast<float>(first[0]) && offset[1] == static_cast<float>(first[1]); }), std::string("an attribute whose slot is also read per vertex lost its position ") + (barycentrics ? "with" : "without") + " the barycentric extension");
+    struct SlotSharer {
+        const char* read;
+        std::uint32_t control;
+        std::span<const std::uint32_t> code;
+    };
+    for (const auto& sharer : {SlotSharer{"per vertex", 0u, SharedSlotExportCode}, SlotSharer{"per vertex for its high half", HighHalfOnly, SharedHighHalfExportCode}, SlotSharer{"flat", FlatShade, SharedFlatExportCode}}) {
+        shared.secondControl = sharer.control;
+        for (const bool barycentrics : {true, false}) {
+            const auto module = PixelModule(shared, true, sharer.code, barycentrics);
+            Require(allAt(module, first[0], first[1]) && !module.defaultPosition, std::string("an attribute whose slot is also read ") + sharer.read + " lost its position " + (barycentrics ? "with" : "without") + " the barycentric extension");
+        }
     }
     std::puts("attributes the host interpolates are read at the guest's position");
 }
