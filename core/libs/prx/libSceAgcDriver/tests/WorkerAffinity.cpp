@@ -139,6 +139,41 @@ int main(int argc, char** argv) {
         return 77;
     }
     const auto before = Allowed();
+    Require(before.size() >= 2, "the process may run on fewer than two processors");
+    const auto narrowSecond = CpuTopology::ChooseReservedCore(sets, {expected->chosen}, std::nullopt);
+    int keptCpu = -1;
+    for (const auto& set : sets) {
+        if (set.group == expected->chosen.group && set.core == expected->chosen.core) continue;
+        if (narrowSecond.has_value() && set.group == narrowSecond->chosen.group && set.core == narrowSecond->chosen.core) continue;
+        if (Contains(before, static_cast<int>(set.id))) {
+            keptCpu = static_cast<int>(set.id);
+            break;
+        }
+    }
+    Require(keptCpu >= 0, "the process may run on no processor outside the reserved cores");
+    const std::vector<int> narrowPin{static_cast<int>(expected->chosen.id), keptCpu};
+    std::promise<void> narrowPinned;
+    std::promise<void> narrowRelease;
+    std::vector<int> narrow;
+    std::thread narrowThread([&] {
+#ifdef _WIN32
+        using SetSelected = BOOL(WINAPI*)(HANDLE, const ULONG*, ULONG);
+        static const auto setSelected = Kernel32<SetSelected>("SetThreadSelectedCpuSets");
+        Require(setSelected != nullptr, "SetThreadSelectedCpuSets is unavailable");
+        std::vector<ULONG> ids;
+        for (const auto cpu : narrowPin) ids.push_back(static_cast<ULONG>(cpu));
+        Require(setSelected(GetCurrentThread(), ids.data(), static_cast<ULONG>(ids.size())) != 0, "SetThreadSelectedCpuSets of the narrow thread failed");
+#else
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for (const auto cpu : narrowPin) CPU_SET(cpu, &set);
+        Require(sched_setaffinity(0, sizeof(set), &set) == 0, "sched_setaffinity of the narrow thread failed");
+#endif
+        narrowPinned.set_value();
+        narrowRelease.get_future().wait();
+        narrow = ReservedThreadSelection();
+    });
+    narrowPinned.get_future().wait();
     std::vector<int> committer;
     std::vector<int> committerAfterFinisher;
     std::promise<void> reserved;
@@ -161,6 +196,14 @@ int main(int argc, char** argv) {
     const auto afterFinisher = Allowed();
     finisherReserved.set_value();
     thread.join();
+    narrowRelease.set_value();
+    narrowThread.join();
+    std::vector<int> narrowExpected;
+    for (const auto cpu : narrowPin) {
+        if (Contains(afterFinisher, cpu)) narrowExpected.push_back(cpu);
+    }
+    if (narrowExpected.empty()) narrowExpected = afterFinisher;
+    Require(narrow == narrowExpected, "a reservation widened a thread pinned to fewer processors instead of keeping its processors that stay unreserved");
 #ifdef _WIN32
     static_cast<void>(before);
     if (requested == nullptr && committer.empty() && !CpuTopology::ChooseReservedCore(Sets(), {}, std::nullopt).has_value()) {
