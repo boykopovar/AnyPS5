@@ -6599,10 +6599,18 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
         for (const auto& color : pass.targets) MaterializeMultisampleTargetClear(context, color);
         return;
     }
+    const auto requireSupportedKeys = [&](const ColorTarget& color, DccKeys keys) {
+        if (keys == DccKeys::Uncompressed) return;
+        if (keys == DccKeys::ClearSingle) {
+            Require(pass.mode == ColorMetadataPass::Mode::DccDecompress, "CB fast-clear eliminate over comp-to-single DCC keys (whether it expands them is not modeled)");
+        } else {
+            Require(IsDccClear(keys), std::string("CB metadata pass over DCC keys that are ") + DccKeysName(keys) + " (per-block metadata is not modeled)");
+            static_cast<void>(clearTexel(color, keys));
+        }
+        RequireDccKeysWritable(color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
+    };
     for (const auto& color : pass.targets) {
-        if (color.samples != 1u || color.dccAddress == 0) continue;
-        const auto keys = CurrentDccKeys(color.dccAddress, color.bytes);
-        if (IsDccClear(keys) || keys == DccKeys::ClearSingle) RequireDccKeysWritable(color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
+        if (color.samples == 1u && color.dccAddress != 0) requireSupportedKeys(color, CurrentDccKeys(color.dccAddress, color.bytes));
     }
     for (const auto& color : pass.targets) {
         if (color.samples != 1u) {
@@ -6617,14 +6625,12 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
         if (color.dccAddress == 0) continue;
         auto keys = CurrentDccKeys(color.dccAddress, color.bytes);
         if (keys == DccKeys::Uncompressed) continue;
+        requireSupportedKeys(color, keys);
         if (keys == DccKeys::ClearSingle) {
-            Require(pass.mode == ColorMetadataPass::Mode::DccDecompress, "CB fast-clear eliminate over comp-to-single DCC keys (whether it expands them is not modeled)");
             storeSingleTexels(context, color);
             if (const auto resident = metadataPassResident(context, color)) resident->Refresh();
             continue;
         }
-        Require(IsDccClear(keys), std::string("CB metadata pass over DCC keys that are ") + DccKeysName(keys) + " (per-block metadata is not modeled)");
-        RequireDccKeysWritable(color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
         const auto texel = clearTexel(color, keys);
         const auto resident = metadataPassResident(context, color);
         if (resident != nullptr) {
