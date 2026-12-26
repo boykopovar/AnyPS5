@@ -86,14 +86,15 @@ bool PipelineBuildStartLogging() {
 namespace {
 
 std::string buildStartStage(std::uint32_t stage, const ShaderRecompiler::RecompileResult& shader) {
+    const auto words = shader.spirv.Words();
     std::uint64_t fingerprint = 0xcbf29ce484222325ull;
-    for (const auto byte : std::as_bytes(std::span<const std::uint32_t>(shader.spirv.data(), shader.spirv.size()))) {
+    for (const auto byte : std::as_bytes(std::span<const std::uint32_t>(words))) {
         fingerprint ^= static_cast<std::uint8_t>(byte);
         fingerprint *= 0x100000001b3ull;
     }
     const auto identity = DescribedPipelineIdentity(shader);
     char text[160];
-    std::snprintf(text, sizeof(text), " stage %u module %016llx%016llx spirv %zu words fnv %016llx", static_cast<unsigned>(stage), static_cast<unsigned long long>(identity.high), static_cast<unsigned long long>(identity.low), static_cast<std::size_t>(shader.spirv.size()), static_cast<unsigned long long>(fingerprint));
+    std::snprintf(text, sizeof(text), " stage %u module %016llx%016llx spirv %zu words fnv %016llx", static_cast<unsigned>(stage), static_cast<unsigned long long>(identity.high), static_cast<unsigned long long>(identity.low), words.size(), static_cast<unsigned long long>(fingerprint));
     return text;
 }
 
@@ -608,8 +609,7 @@ std::pair<float, float> HostDepthBounds(const Context& context, const State& sta
     return {minBound, maxBound};
 }
 
-std::vector<std::uint32_t> QuantizeFragmentDepth16(const CompiledShader& shader) {
-    const auto words = shader.program->spirv.Words();
+std::vector<std::uint32_t> QuantizeFragmentDepth16(const CompiledShader& shader, std::span<const std::uint32_t> words) {
     Require(words.size() >= 5 && words[0] == spv::MagicNumber && words[3] != 0, "invalid fragment SPIR-V header");
     std::uint32_t glslStd450Id = 0;
     std::uint32_t entryPointId = 0;
@@ -1107,8 +1107,9 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         for (std::uint32_t i = 0; i < shaders.size(); ++i) {
             const auto& shader = *shaders[i].program;
             const bool fragment = shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment;
-            const auto patched = forwardsLayer && shaders[i].stage == ShaderRecompiler::ShaderStage::Vertex ? ShaderRecompiler::RelocateVertexLayerOutput(shader.spirv.Words()) : quantizeDepth16 && fragment ? QuantizeFragmentDepth16(shaders[i]) : maskAfterEarlyTests && fragment && !DeclaresEarlyFragmentTests(shader) ? WithEarlyFragmentTests(shader.spirv.Words()) : std::vector<std::uint32_t>{};
-            const auto words = patched.empty() ? shader.spirv.Words() : std::span<const std::uint32_t>(patched);
+            const auto leased = shader.spirv.Words();
+            const auto patched = forwardsLayer && shaders[i].stage == ShaderRecompiler::ShaderStage::Vertex ? ShaderRecompiler::RelocateVertexLayerOutput(leased) : quantizeDepth16 && fragment ? QuantizeFragmentDepth16(shaders[i], leased) : maskAfterEarlyTests && fragment && !DeclaresEarlyFragmentTests(shader) ? WithEarlyFragmentTests(leased) : std::vector<std::uint32_t>{};
+            const std::span<const std::uint32_t> words = patched.empty() ? std::span<const std::uint32_t>(leased) : std::span<const std::uint32_t>(patched);
             _modules[i] = CreateShaderModule(context, words.data(), words.size_bytes(), "vkCreateShaderModule graphics");
             (fragment ? shaderBytes.fragment : shaderBytes.preRasterization) += words.size_bytes();
             const auto stage = VulkanStage(shaders[i].stage);
@@ -1602,7 +1603,10 @@ void Pipeline::Continue(CommandState& recording, const State& state, const State
         setLibraryState(recording, state);
         return;
     }
-    if (depthBias) recording.SetDepthBias(context, HostDepthBiasConstant(context, state.depth->format, state.depthBiasConstant), state.depthBiasClamp, state.depthBiasSlope);
+    if (depthBias) {
+        const auto constant = HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.depthBiasConstant);
+        recording.SetDepthBias(context, constant.value, state.depthBiasClamp, state.depthBiasSlope, constant.representation);
+    }
     if (!depthBounds) return;
     const auto [minDepthBounds, maxDepthBounds] = HostDepthBounds(context, state);
     recording.SetDepthBounds(context, minDepthBounds, maxDepthBounds);
@@ -1613,7 +1617,8 @@ void Pipeline::setLibraryState(CommandState& recording, const State& state) cons
     const auto [minDepthBounds, maxDepthBounds] = depthBounds ? HostDepthBounds(context, state) : std::pair{0.0f, 1.0f};
     recording.SetCullMode(context, overrideNoCull ? VK_CULL_MODE_NONE : state.cullMode);
     recording.SetFrontFace(context, state.frontFace);
-    recording.SetDepthBias(context, depthBias ? HostDepthBiasConstant(context, state.depth->format, state.depthBiasConstant) : 0.0f, depthBias ? state.depthBiasClamp : 0.0f, depthBias ? state.depthBiasSlope : 0.0f);
+    const auto constant = depthBias ? HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.depthBiasConstant) : DepthBiasConstant{0.0f, VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT};
+    recording.SetDepthBias(context, constant.value, depthBias ? state.depthBiasClamp : 0.0f, depthBias ? state.depthBiasSlope : 0.0f, constant.representation);
     if (dynamicDepthBiasEnable) recording.SetDepthBiasEnable(context, depthBias);
     recording.SetDepthBounds(context, minDepthBounds, maxDepthBounds);
     recording.SetDepthTestEnable(context, depth && state.depthTest && !overrideNoDepthTest);
@@ -1676,7 +1681,8 @@ void Pipeline::ContinueBackFaces(CommandState& recording, const State& state, co
     recording.BindPipeline(context, backFaces, dynamicSlots);
     setColorWriteMasks(recording, state, masked, false);
     setViewports(recording, state);
-    recording.SetDepthBias(context, HostDepthBiasConstant(context, state.depth->format, state.backDepthBiasConstant), state.depthBiasClamp, state.backDepthBiasSlope);
+    const auto constant = HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.backDepthBiasConstant);
+    recording.SetDepthBias(context, constant.value, state.depthBiasClamp, state.backDepthBiasSlope, constant.representation);
     if (depthBounds) {
         const auto [minDepthBounds, maxDepthBounds] = HostDepthBounds(context, state);
         recording.SetDepthBounds(context, minDepthBounds, maxDepthBounds);
