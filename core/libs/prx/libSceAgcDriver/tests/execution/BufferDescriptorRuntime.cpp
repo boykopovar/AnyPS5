@@ -396,7 +396,7 @@ void DisabledDescriptors(AgcDriver::VulkanDevice& device) {
     dispatch(Code, stridedControl);
     Require(Output == input, "type 0 load through a V# with a nonzero stride did not read the buffer");
     std::array<std::uint32_t, Lanes> wordLanes{};
-    for (std::uint32_t lane = 0; lane < Lanes; ++lane) std::memcpy(&wordLanes[lane], Input.data() + (lane >> 2u) * 4u, sizeof(std::uint32_t));
+    for (std::uint32_t lane = 0; lane < Lanes; lane += 4u) std::memcpy(&wordLanes[lane], Input.data() + lane, sizeof(std::uint32_t));
     constexpr std::array<std::uint32_t, 6> tidLoad{0x34040082u, 0xe0000000u, 0x80000100u, 0xe0701000u, 0x80010102u, 0xbf810000u};
     auto indexedTid = indexed(Input.data(), InputBytes);
     indexedTid[3] = 0xf1814004u;
