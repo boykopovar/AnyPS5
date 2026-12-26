@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <set>
 #include <span>
 #include <spirv/unified1/spirv.hpp>
 #include <stdexcept>
@@ -38,19 +39,27 @@ struct Counts {
     std::size_t functions = 0;
     std::size_t notInlined = 0;
     std::size_t compareExchanges = 0;
+    std::size_t orderings = 0;
+    std::size_t lengthSelects = 0;
 };
 
 Counts Count(std::span<const std::uint32_t> words) {
     Check(words.size() >= 5 && words[0] == spv::MagicNumber, "formatted buffer once: missing SPIR-V module");
     Counts counts{words.size()};
+    std::set<std::uint32_t> lengths;
     for (std::size_t offset = 5; offset < words.size();) {
         const auto count = words[offset] >> spv::WordCountShift;
         Check(count != 0 && count <= words.size() - offset, "formatted buffer once: malformed SPIR-V instruction");
         const auto opcode = words[offset] & spv::OpCodeMask;
         if (opcode == spv::OpSwitch) ++counts.switches;
-        if (opcode == spv::OpArrayLength) ++counts.arrayLengths;
+        if (opcode == spv::OpArrayLength) {
+            ++counts.arrayLengths;
+            lengths.insert(words[offset + 2]);
+        }
+        if (opcode == spv::OpSelect && (lengths.contains(words[offset + 4]) || lengths.contains(words[offset + 5]))) ++counts.lengthSelects;
         if (opcode == spv::OpFunctionCall) ++counts.calls;
         if (opcode == spv::OpAtomicCompareExchange) ++counts.compareExchanges;
+        if (opcode >= spv::OpUGreaterThan && opcode <= spv::OpSLessThanEqual) ++counts.orderings;
         if (opcode == spv::OpFunction) {
             ++counts.functions;
             if (count > 3 && (words[offset + 3] & spv::FunctionControlDontInlineMask) != 0) ++counts.notInlined;
@@ -157,7 +166,7 @@ int main() {
 #else
         Check(scalarOne.arrayLengths == 1u && scalarThree.arrayLengths == 1u, "scalar buffer reads across generated labels emitted " + std::to_string(scalarThree.arrayLengths) + " OpArrayLength instructions for 3 reads (expected the first one to be reused)");
         Check(atomicThenLoad.arrayLengths > 1u, "a buffer query inside the 64-bit atomic path was reused after its merge (expected at least 2 OpArrayLength instructions, got " + std::to_string(atomicThenLoad.arrayLengths) + ")");
-        const auto compileStores = [](std::span<const std::uint32_t> code) {
+        const auto compileStores = [](std::span<const std::uint32_t> code, bool robust = false) {
             const std::array<std::uint32_t, 8> userData{0x10000000u, 0u, 4096u, 0x31016facu, 0x20000000u, 0u, 4096u, 0x31016facu};
             const auto address = reinterpret_cast<std::uintptr_t>(code.data());
             const std::array<MemoryRegion, 1> memory{{{address, std::as_bytes(code)}}};
@@ -169,7 +178,8 @@ int main() {
                 {0, 0, 0, 128}
             };
             request.useCache = false;
-            return Count(Recompile(request).spirv.Words()).arrayLengths;
+            request.target.robustBufferAccess2 = robust;
+            return Count(Recompile(request).spirv.Words());
         };
         constexpr std::array<std::uint32_t, 11> guardedStores{
             0x34040082u, 0x7d8800ffu, 32u, 0xbf8a0000u, 0xe0701000u, 0x80010002u, 0xbf860003u, 0xbf8a0000u, 0xe0701100u, 0x80010002u, 0xbf810000u,
@@ -177,10 +187,18 @@ int main() {
         constexpr std::array<std::uint32_t, 11> scalarSum{
             0x34020082u, 0xf4200200u, 0xfa000000u, 0xf4200240u, 0xfa000004u, 0xbf8cc07fu, 0x7e040208u, 0x4a040409u, 0xe0701000u, 0x80010201u, 0xbf810000u,
         };
-        const auto guarded = compileStores(guardedStores);
-        const auto scalar = compileStores(scalarSum);
+        const auto guarded = compileStores(guardedStores).arrayLengths;
+        const auto scalar = compileStores(scalarSum).arrayLengths;
         Check(guarded == 2u, "two stores across an ended-wave branch emitted " + std::to_string(guarded) + " OpArrayLength instructions (expected 2)");
         Check(scalar == 2u, "two scalar reads and a store of their sum emitted " + std::to_string(scalar) + " OpArrayLength instructions (expected 2)");
+        constexpr std::array<std::uint32_t, 6> oneRead{0xf4200200u, 0xfa000000u, 0x7e020208u, 0xe0701000u, 0x80010100u, 0xbf810000u};
+        constexpr std::array<std::uint32_t, 12> threeReads{
+            0xf4200200u, 0xfa000000u, 0xf4200240u, 0xfa000004u, 0xf4200280u, 0xfa000008u, 0x80080908u, 0x80080a08u, 0x7e020208u, 0xe0701000u, 0x80010100u, 0xbf810000u,
+        };
+        const auto reads = compileStores(threeReads, true);
+        const auto readOrderings = reads.orderings - compileStores(oneRead, true).orderings;
+        Check(readOrderings == 2u, "two more scalar reads of one buffer emitted " + std::to_string(readOrderings) + " comparisons (expected one for each)");
+        Check(reads.lengthSelects == 0u, "scalar reads emitted " + std::to_string(reads.lengthSelects) + " OpSelect on OpArrayLength, which NVIDIA's compute compiler does not survive");
 #endif
         const auto gpuThree = Compile(3, false, true);
         Check(gpuThree.functions == gpuOne.functions && gpuThree.calls > gpuOne.calls, "formatted buffer once: two more formatted loads from a GPU-selected descriptor emitted " + std::to_string(gpuThree.functions - gpuOne.functions) + " more functions, expected calls to the shared one");
