@@ -511,6 +511,7 @@ std::uint32_t ResultVector(SpirvValueEmitContext& ctx, const ImageEmitAccess& ac
             constantComponents = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageComponentBase + mem.resource, 0u);
         }
     }
+    const bool selectsDepthBits = access.image.depthBits && mem.imageByElements == 0u;
     std::uint32_t component[4] = {};
     for (std::uint32_t index = 0; index < 4u; index++) {
         if (dref) {
@@ -518,15 +519,15 @@ std::uint32_t ResultVector(SpirvValueEmitContext& ctx, const ImageEmitAccess& ac
             continue;
         }
         const auto scalar = state.module.AllocateId();
-        state.module.AddFunction(spv::OpCompositeExtract, ImageScalarType(state, valueClass), scalar, value, index);
+        state.module.AddFunction(spv::OpCompositeExtract, ImageScalarType(state, valueClass), scalar, value, selectsDepthBits && !gather ? 0u : index);
         if (access.image.depthUnorm16) {
             const auto scaled = Binary(state, spv::OpFMul, TypeF32(state), scalar, ConstantF32Value(state, 65535.0f));
             component[index] = Unary(state, spv::OpConvertFToU, TypeU32(state), Binary(state, spv::OpFAdd, TypeF32(state), scaled, ConstantF32Value(state, 0.5f)));
         } else {
             component[index] = SampledComponentBits(ctx, scalar, valueClass);
         }
-        if (access.image.depthBits && !gather && mem.imageByElements == 0u) {
-            const auto selector = RuntimeImageSwizzle(state, mem.resource, index);
+        if (selectsDepthBits) {
+            const auto selector = RuntimeImageSwizzle(state, mem.resource, gather ? ImageGatherComponent(EffectiveDmask(mem)) : index);
             const auto one = Binary(state, spv::OpLogicalOr, TypeBool(state), Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, 1u)), Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, 7u)));
             component[index] = Select(state, TypeU32(state), Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, 4u)), component[index], Select(state, TypeU32(state), one, ConstantU32(state, 1u), ConstantU32(state, 0u)));
         }
@@ -1218,6 +1219,14 @@ std::uint32_t PackedImageTexel(SpirvValueEmitContext& ctx, const ImageEmitAccess
     return result;
 }
 
+bool SelectsInShader(const ImageEmitAccess& access) {
+    return ImageConversionFormat(access.image).format != IrBufferFormat::Invalid || access.image.depthBits;
+}
+
+std::uint32_t GatheredViewComponent(const ImageEmitAccess& access) {
+    return SelectsInShader(access) ? 0u : ImageGatherComponent(EffectiveDmask(access.mem));
+}
+
 std::uint32_t UnpackImageGather(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t gathered) {
     auto& state = ctx.state;
     const auto info = ImageConversionFormat(access.image);
@@ -1272,7 +1281,7 @@ std::uint32_t EmitOneDimensionalGatherLz(SpirvValueEmitContext& ctx, const Image
     const auto sampled = MakeSampledImage(state, access.mem.resource, access.mem.sampler);
     const auto vectorType = ImageVectorType(state, numericClass, 4);
     const auto scalarType = ImageScalarType(state, numericClass);
-    const auto component = ImageConversionFormat(access.image).format == IrBufferFormat::Invalid ? ImageGatherComponent(EffectiveDmask(access.mem)) : 0u;
+    const auto component = GatheredViewComponent(access);
     std::uint32_t values[2] = {};
     for (std::uint32_t index = 0; index < 2u; index++) {
         auto sampleCoord = Binary(state, spv::OpFDiv, TypeF32(state), Binary(state, spv::OpFAdd, TypeF32(state), left, ConstantF32(state, index == 0u ? 0x3f000000u : 0x3fc00000u)), widthF32);
@@ -1439,7 +1448,7 @@ std::uint32_t EmitVolumeGatherLz(SpirvValueEmitContext& ctx, const ImageEmitAcce
     const auto slice = resolve({starts[2]}, 2u, modes[2])[0];
     const auto vectorType = ImageVectorType(state, numericClass, 4);
     const auto scalarType = ImageScalarType(state, numericClass);
-    const auto component = ImageConversionFormat(access.image).format == IrBufferFormat::Invalid ? ImageGatherComponent(EffectiveDmask(access.mem)) : 0u;
+    const auto component = GatheredViewComponent(access);
     std::uint32_t borderValue = 0u;
     if (numericClass == IrTextureNumericClass::Float) {
         const auto white = equal(border, VolumeGather::BorderOpaqueWhite);
@@ -1604,12 +1613,12 @@ std::uint32_t EmitTwoDimensionalGatherLod(SpirvValueEmitContext& ctx, const Imag
     }
     const auto vectorType = ImageVectorType(state, setup.numericClass, 4);
     const auto scalarType = ImageScalarType(state, setup.numericClass);
-    const auto component = ImageConversionFormat(access.image).format == IrBufferFormat::Invalid ? ImageGatherComponent(EffectiveDmask(access.mem)) : 0u;
+    const auto component = GatheredViewComponent(access);
     const bool integer = setup.numericClass == IrTextureNumericClass::Uint || setup.numericClass == IrTextureNumericClass::Sint;
     const auto constant = [&](std::uint32_t value) { return setup.numericClass == IrTextureNumericClass::Sint ? ConstantI32(state, static_cast<std::int32_t>(value)) : integer ? ConstantU32(state, value) : ConstantF32(state, std::bit_cast<std::uint32_t>(static_cast<float>(value))); };
     const auto borderColor = GatherBorderColor(state, access.mem.sampler);
     auto borderSet = Binary(state, spv::OpIEqual, boolean, borderColor, ConstantU32(state, 2u));
-    if (ImageConversionFormat(access.image).format == IrBufferFormat::Invalid) {
+    if (!SelectsInShader(access)) {
         const auto selector = RuntimeImageSwizzle(state, access.mem.resource, component);
         const auto selects = [&](std::uint32_t op, std::uint32_t value) { return Binary(state, op, boolean, selector, ConstantU32(state, value)); };
         const auto opaque = Binary(state, spv::OpINotEqual, boolean, borderColor, ConstantU32(state, 0u));
@@ -1617,7 +1626,8 @@ std::uint32_t EmitTwoDimensionalGatherLod(SpirvValueEmitContext& ctx, const Imag
         const auto alpha = Binary(state, spv::OpLogicalAnd, boolean, selects(spv::OpIEqual, 7u), opaque);
         borderSet = Binary(state, spv::OpLogicalOr, boolean, selects(spv::OpIEqual, 1u), Binary(state, spv::OpLogicalOr, boolean, white, alpha));
     }
-    const auto border = Select(state, scalarType, borderSet, constant(1u), constant(0u));
+    const auto one = !access.image.depthBits ? constant(1u) : ConstantF32(state, access.image.depthUnorm16 ? std::bit_cast<std::uint32_t>(1.0f / 65535.0f) : 1u);
+    const auto border = Select(state, scalarType, borderSet, one, constant(0u));
     const auto outside = [&](std::uint32_t mode, std::uint32_t texel, std::uint32_t texels) {
         const auto beyond = Binary(state, spv::OpLogicalOr, boolean, Binary(state, spv::OpSLessThan, boolean, texel, ConstantI32(state, 0)), Binary(state, spv::OpSGreaterThanEqual, boolean, texel, texels));
         return Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpIEqual, boolean, mode, ConstantU32(state, 6u)), beyond);
@@ -3074,11 +3084,7 @@ void EmitGatherOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         const auto drefValue = CompareReferenceF32(ctx, access, DrefValueF32(ctx, access, setup.layout));
         words = {spv::OpImageDrefGather, TypeF32Vector(state, 4), sample, sampled, setup.coord, drefValue};
     } else {
-        std::uint32_t component = 0;
-        if (ImageConversionFormat(access.image).format == IrBufferFormat::Invalid) {
-            component = ImageGatherComponent(EffectiveDmask(mem));
-        }
-        words = {spv::OpImageGather, ImageVectorType(state, setup.numericClass, 4), sample, sampled, setup.coord, ConstantU32(state, component)};
+        words = {spv::OpImageGather, ImageVectorType(state, setup.numericClass, 4), sample, sampled, setup.coord, ConstantU32(state, GatheredViewComponent(access))};
     }
     if (HasFlag(mem, RdnaImageSampleFlagGatherHorizontal)) {
         words.push_back(spv::ImageOperandsConstOffsetsMask);
