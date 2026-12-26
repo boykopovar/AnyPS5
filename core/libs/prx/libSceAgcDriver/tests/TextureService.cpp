@@ -522,6 +522,10 @@ public:
         return true;
     }
     std::uint64_t Collect(std::uint64_t address, std::size_t bytes) override {
+        const bool covers = watchedSurface != 0u && address <= watchedSurface && watchedSurface - address < bytes;
+        const bool merged = bytes > TextureService::PageBytes;
+        if (covers && onCollect && merged != hookOnRetry) std::exchange(onCollect, nullptr)();
+        if (covers && (uncollectable || (merged && hookOnRetry))) return 0u;
         std::lock_guard lock(mutex);
         if (delayedSurface != 0u && address <= delayedSurface && delayedSurface - address < bytes) {
             if (bytes > TextureService::PageBytes) {
@@ -533,6 +537,10 @@ public:
         }
         return generation;
     }
+    std::uint64_t watchedSurface = 0u;
+    std::function<void()> onCollect;
+    bool hookOnRetry = false;
+    bool uncollectable = false;
     std::uint64_t delayedSurface = 0u;
     bool rejectedServedCollection = false;
     bool CollectForPresent(std::uint64_t address, std::size_t bytes) override {
@@ -1600,6 +1608,76 @@ void pendingProducerTests(const Device& device) {
     Require(racedValue.fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, racedValue.slot), "a producer change during the first refusal's scan lost the retry range");
     Require(fixture.resolver->ownerlessPrepared != 0u && fixture.resolver->ownerlessUnprepared == 0u, "a producer scan of a refused entry's retry range lost the prepared descriptor its source compatibility check reads");
     recorder.Sync();
+}
+
+void producerDuringCollectionTests(const Device& device) {
+    for (const bool present : {false, true}) {
+        for (const bool retry : {false, true}) {
+            Fixture fixture(device);
+            Recorder recorder(fixture.context, device.Timeline());
+            recorder.Activate();
+            TextureService::Options options;
+            options.worker = false;
+            TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+            std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+            auto& memory = *fixture.memory;
+            auto& resolver = *fixture.resolver;
+            const auto surface = resolver.Surface(0u);
+            const auto key = fixture.Key(0u);
+            const auto neighborKey = fixture.Key(1u);
+            const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 2u))};
+            const auto examine = [&] {
+                if (present) service.Revalidate(recorder);
+                else service.Serve(served, recorder);
+                Require(!memory.onCollect, "the examined textures were not collected in the expected pass");
+            };
+            const auto find = [&] {
+                const auto value = service.Find(key);
+                Require(value.has_value(), "the examined entry left the key table");
+                return *value;
+            };
+            service.Serve(served, recorder);
+            const auto initial = find();
+            const auto neighbor = service.Find(neighborKey);
+            Require(initial.fault == 0u && initial.slot != 0u && neighbor.has_value(), "both entries must initially resolve");
+
+            memory.watchedSurface = surface;
+            memory.hookOnRetry = retry;
+            memory.onCollect = [&] { resolver.producer = surface; };
+            examine();
+            Require(find().fault != 0u, "a producer that appeared while the textures were collected left the stale entry visible");
+
+            resolver.producer.reset();
+            examine();
+            const auto cleared = find();
+            Require(cleared.fault == 0u && cleared.slot != 0u, "the refusal for a producer that appeared during collection was permanent");
+
+            resolver.producer = surface;
+            resolver.reused.insert(0u);
+            memory.onCollect = [&] {
+                resolver.producer.reset();
+                memory.Touch(surface, TextureService::PageBytes);
+            };
+            examine();
+            const auto settled = find();
+            Require(settled.fault == 0u && settled.slot != 0u && settled.slot != cleared.slot, "an entry kept its old image although its producer finished while the textures were collected");
+
+            memory.uncollectable = true;
+            resolver.reused.erase(0u);
+            examine();
+            const auto uncollected = find();
+            Require(uncollected.fault == 0u && uncollected.slot != 0u && uncollected.slot != settled.slot, "a texture that could not be collected was taken as unchanged");
+            resolver.producer = surface;
+            examine();
+            Require(find().fault != 0u, "a pending producer was missed for a texture that could not be collected");
+            resolver.producer.reset();
+            examine();
+            Require(find().fault == 0u && find().slot != 0u, "a texture that could not be collected stayed refused after its producer cleared");
+            Require(service.Find(neighborKey) == neighbor, "a texture without a producer that could be collected was resolved again");
+            recorder.Sync();
+        }
+    }
+    std::cout << "producers during collection: refused when they appear, resolved again when they finish, in the merged and the individual pass of a serve and a present\n";
 }
 
 void producerSettlesDuringServeTests(const Device& device) {
@@ -3422,6 +3500,7 @@ int main(int argc, char** argv) {
         }
         if (mode == "--pending-producer") {
             pendingProducerTests(*device);
+            producerDuringCollectionTests(*device);
             producerSettlesDuringServeTests(*device);
             tableSamplerProducerTests(*device);
             return 0;
