@@ -915,6 +915,21 @@ class MarkdownCellTests(unittest.TestCase):
             result,
         )
 
+    def test_report_escapes_all_filename_cells_and_keeps_original_links(self):
+        rows = {
+            1: {"added": {"new|file.cpp"}, "conflicts": {"conflict\nname.cpp": [(2, 4)]}, "exports": set()},
+            2: {"added": set(), "uncompared": {"odd`name.cpp"}, "uncompared_functions": set()},
+        }
+        report = pr_overlap.report(rows, "https://example.invalid/blob/base")
+        confirmed = [line for line in report.splitlines() if line.startswith("| [PR 1]")]
+        unverified = [line for line in report.splitlines() if line.startswith("| [PR 2]")]
+        self.assertEqual(len(confirmed), 1)
+        self.assertEqual(len(unverified), 1)
+        self.assertIn(r"`conflict\nname.cpp`", confirmed[0])
+        self.assertIn("conflict%0Aname.cpp#L2-L4", confirmed[0])
+        self.assertIn(r"`new\|file.cpp`", confirmed[0])
+        self.assertIn("`` odd`name.cpp ``", unverified[0])
+
 
 class ReportSizeCapTests(unittest.TestCase):
     CAP_UNDER_GITHUB_LIMIT = 60000
