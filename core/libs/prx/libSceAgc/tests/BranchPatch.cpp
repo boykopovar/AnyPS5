@@ -90,6 +90,24 @@ void testConsoleArguments() {
     expectBranch(1, 3, 0x0000001234567894ull, 0, 0, std::array{0xc00c3f00u, 0x301u, 0x34567890u, 0x12u});
 }
 
+void testConsoleTargets() {
+    struct Target { std::uint8_t cachePolicy; std::uint64_t address; std::uint32_t size; std::array<std::uint32_t, 3> words; };
+    struct Case { Target first; Target second; };
+    const std::array<Case, 2> cases{{
+        {{1, 0x22334455667full, 0x12345u, {0x4455667cu, 0x2233u, 0x10012345u}}, {2, 0x33445566778full, 0x23456u, {0x5566778cu, 0x3344u, 0x20023456u}}},
+        {{0xff, ~0ull, ~0u, {0xfffffffcu, 0xffffffffu, 0x300fffffu}}, {0xff, ~0ull, ~0u, {0xfffffffcu, 0xffffffffu, 0x300fffffu}}},
+    }};
+    for (const auto& item : cases) {
+        std::array<std::uint32_t, 16> words{};
+        CommandBuffer buffer{words.data(), words.data() + words.size(), words.data(), words.data() + words.size(), nullptr, nullptr, 0};
+        const auto* packet = sceAgcCbBranch(&buffer, 1, 3, compareAt(0x112233445560ull), 0xa1a2a3a4a5a6a7a8ull, 0xb1b2b3b4b5b6b7b8ull, item.first.cachePolicy, targetAt(item.first.address), item.first.size, item.second.cachePolicy, targetAt(item.second.address), item.second.size);
+        const std::array head{0xc00c3f00u, 0x301u, 0x33445560u, 0x1122u, 0xa5a6a7a8u, 0xa1a2a3a4u, 0xb5b6b7b8u, 0xb1b2b3b4u};
+        check(packet == words.data() && std::equal(head.begin(), head.end(), packet), "console branch target arguments changed the comparison");
+        check(std::equal(item.first.words.begin(), item.first.words.end(), packet + 8) && std::equal(item.second.words.begin(), item.second.words.end(), packet + 11), "console branch targets were not encoded as the console does");
+        check(buffer.cursor_up == packet + 14, "console branch target cursor advance mismatch");
+    }
+}
+
 void testLowAddressBits() {
     for (const std::uint32_t offset : {0u, 1u, 3u, 4u, 7u, 8u, 12u, 15u}) {
         const std::uint32_t low = offset < 8u ? 0x146c0u : 0x146c8u;
@@ -296,6 +314,7 @@ int main() {
         testWriter();
         testUnusedFields();
         testConsoleArguments();
+        testConsoleTargets();
         testLowAddressBits();
         testCompareAddress();
         testUnmappedCompareAddressPacket();
