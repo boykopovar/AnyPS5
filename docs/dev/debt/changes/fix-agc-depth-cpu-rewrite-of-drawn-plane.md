@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Unknown function info
+
+- [CPU rewrite of a drawn native multisampled depth plane](../../../core/libs/prx/libSceAgcDriver/Graphics/src/DepthSurface.cpp) (libSceAgcDriver) - not measured on a console. When the guest CPU stored to every 4 KiB page of the depth plane of a surface the host has drawn to, the next bind or 2D MSAA read writes the host's stencil samples back and the HTILE back as expanded, keeps the guest's depth bytes and imports a new surface from guest memory. In a page the guest only partly wrote, depth the host drew is lost: those bytes go back to what guest memory held before the draw, because a guest that stores the same bytes again looks the same. The surface's end is logged with the number of such bytes. A partly rewritten plane, a rewrite that also changed the stencil or HTILE plane, a rewrite the new surface cannot import, a page whose write watch cannot prove a CPU store, a clear still in flight, a colour target over a plane, a queued GPU write and a D16 target still throw, and so does a rewritten plane holding values other than +0 or a normal depth in (0, 1] on a device without the bit copy.

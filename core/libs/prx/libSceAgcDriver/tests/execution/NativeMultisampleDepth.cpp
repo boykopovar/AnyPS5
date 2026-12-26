@@ -4967,6 +4967,111 @@ void CheckExpandedHtilePlanes(Context context, std::uint32_t samples, bool withS
     std::printf("Native depth samples=%u stencil=%u: planes with expanded HTILE imported sample by sample, after a write-back and from guest memory; partly expanded HTILE refused\n", samples, withStencil);
 }
 
+enum class RewrittenDepthUse { Draw, StencilToo, HtileToo, RefusedImport, OverwritingDraw, Read, HeldTexture, SparseRead, PartialDraw, PartialRead, BlockRead };
+
+void CheckDrawnDepthRewrittenByCpu(Context context, VkExtent2D extent, std::uint32_t samples, bool withStencil, RewrittenDepthUse use) {
+    const auto depthBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, samples));
+    const auto stencilBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 1u, samples));
+    const auto metadataBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    TargetMemory memory(depthBytes, true), stencil(stencilBytes, true), metadata(std::max<std::size_t>(metadataBytes, 65536u), true);
+    DepthTarget target{memory.Address(), withStencil ? stencil.Address() : 0u, extent, withStencil ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT, 1.0f, 0u, metadata.Address(), false, samples};
+    target.depthSwizzle = 24u;
+    target.pipeBankXor = samples == 2u ? 0u : 0x8c00u;
+    target.iterate256 = target.htilePipeAligned = target.htileDepthOnly = true;
+    const MultisampleTextureLayout layout(TextureTileMode::kZ64KBX, 4u, samples, extent.width, extent.height, 1u, target.pipeBankXor);
+    const auto count = static_cast<std::size_t>(extent.width) * extent.height * samples;
+    std::memset(memory.Data(), 0xa5, depthBytes);
+    if (use == RewrittenDepthUse::SparseRead) std::fill_n(reinterpret_cast<std::uint32_t*>(memory.Data()), depthBytes / sizeof(std::uint32_t), std::bit_cast<std::uint32_t>(0.5f));
+    std::memset(stencil.Data(), 0, stencilBytes);
+    std::fill_n(reinterpret_cast<std::uint32_t*>(metadata.Data()), metadataBytes / sizeof(std::uint32_t), 0xfffffff0u);
+    Recorder recorder(context);
+    recorder.Activate();
+    std::unique_ptr<DepthRaster> raster;
+    struct Cleanup {
+        Recorder& recorder;
+        Context context;
+        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); }
+    } cleanup{recorder, context};
+    const auto words = DepthSampleWords(target);
+    const auto fetched = [&](const std::shared_ptr<Texture>& texture, bool floating) {
+        Require(texture != nullptr && texture->View() != VK_NULL_HANDLE, "a rewritten depth target was not sampled natively");
+        recorder.Sync();
+        Buffer output(context, (count + 2u) * 16u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        std::memset(output.Bytes().data(), 0xa5, output.Bytes().size());
+        const Fetch fetch(context, *texture, output, FetchShader(extent.width, extent.height, samples, false, floating));
+        CommandBatch batch(context);
+        fetch.Run(batch.Handle(), static_cast<std::uint32_t>(count));
+        RecordMemoryBarrier(context, batch.Handle(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+        batch.SubmitAndWait();
+        output.Invalidate();
+        std::vector<std::uint32_t> read(count);
+        for (std::size_t index = 0u; index < count; ++index) std::memcpy(&read[index], output.Bytes().data() + (index + 1u) * 16u, 4u);
+        return read;
+    };
+    const auto view = DepthSurfaceView(context, target);
+    raster = std::make_unique<DepthRaster>(context, target, view, withStencil ? std::optional<StencilUse>(StencilUse{VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, 0x20u}) : std::nullopt, false, withStencil);
+    NoteDepthSurfaceWrite(context, target);
+    raster->Run(recorder.Commands(), 0.25f);
+    const auto held = use == RewrittenDepthUse::HeldTexture ? CachedSampledTexture(context, words) : nullptr;
+    if (use == RewrittenDepthUse::PartialDraw || use == RewrittenDepthUse::PartialRead || use == RewrittenDepthUse::BlockRead) {
+        for (std::size_t offset = 0u; offset < (use == RewrittenDepthUse::BlockRead ? depthBytes : 1u); offset += 65536u) *reinterpret_cast<volatile std::byte*>(memory.Data() + offset) = std::byte{0x3e};
+        if (use == RewrittenDepthUse::PartialDraw) TargetRefuses([&] { DepthSurfaceView(context, target); }, guestDepthWriteRefusal);
+        else TargetRefuses([&] { CachedSampledTexture(context, words); }, guestDepthWriteRefusal);
+        return;
+    }
+    std::vector<float> linear(count);
+    for (std::size_t index = 0u; index < count; ++index) linear[index] = static_cast<float>(index + 1u) / static_cast<float>(count + 1u);
+    std::vector<std::byte> tiled(depthBytes, std::byte{0x11});
+    if (use == RewrittenDepthUse::SparseRead) {
+        std::fill_n(reinterpret_cast<std::uint32_t*>(tiled.data()), depthBytes / sizeof(std::uint32_t), std::bit_cast<std::uint32_t>(0.5f));
+        for (std::size_t offset = 2u; offset < depthBytes; offset += 4096u) {
+            tiled[offset] = std::byte{0x40};
+            *reinterpret_cast<volatile std::byte*>(memory.Data() + offset) = std::byte{0x40};
+        }
+        layout.Detile(tiled, std::as_writable_bytes(std::span(linear)));
+    } else {
+        layout.Tile(std::as_bytes(std::span(linear)), std::span(tiled));
+        std::memcpy(memory.Data(), tiled.data(), depthBytes);
+    }
+    if (use == RewrittenDepthUse::StencilToo || use == RewrittenDepthUse::HtileToo) {
+        auto* plane = reinterpret_cast<volatile std::byte*>(use == RewrittenDepthUse::StencilToo ? stencil.Data() : metadata.Data());
+        *plane = static_cast<std::byte>(~std::to_integer<unsigned>(*plane));
+        TargetRefuses([&] { DepthSurfaceView(context, target); }, guestDepthWriteRefusal);
+        TargetRefuses([&] { CachedSampledTexture(context, words); }, guestDepthWriteRefusal);
+        return;
+    }
+    if (use == RewrittenDepthUse::RefusedImport) {
+        auto other = target;
+        other.clearDepth = 0.5f;
+        for (std::uint32_t attempt = 0u; attempt < 2u; ++attempt) TargetRefuses([&] { DepthSurfaceView(context, other); }, "native multisample depth initial clear value is not implemented");
+        Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "a rewritten depth plane was not imported after a refused import");
+        const auto imported = fetched(CachedSampledTexture(context, words), true);
+        for (std::size_t index = 0u; index < count; ++index) Require(imported[index] == std::bit_cast<std::uint32_t>(linear[index]), "the depth the CPU wrote was lost after a refused import, sample " + std::to_string(index));
+        return;
+    }
+    const auto before = DepthSurfacesSerial();
+    if (use == RewrittenDepthUse::HeldTexture) Require(held != nullptr, "the drawn depth target gave no texture to hold");
+    if (use == RewrittenDepthUse::HeldTexture) Require(!DepthSurfaceHolds(context, DecodeTextureResource(words), held.get()), "a texture over a depth plane the CPU rewrote still counts as current");
+    if (use == RewrittenDepthUse::Draw) Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "a drawn depth target whose plane the CPU rewrote has no attachment view");
+    if (use == RewrittenDepthUse::OverwritingDraw) {
+        const auto renewed = DepthSurfaceView(context, target);
+        recorder.Sync();
+        raster = std::make_unique<DepthRaster>(context, target, renewed, withStencil ? std::optional<StencilUse>(StencilUse{VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, 0x20u}) : std::nullopt, false, withStencil);
+        NoteDepthSurfaceWrite(context, target);
+        raster->Run(recorder.Commands(), 0.375f);
+        for (std::size_t index = 0u; index < count; ++index) linear[index] = 0.375f + static_cast<float>(index % samples + 1u) / 16.0f;
+    }
+    const auto depth = fetched(CachedSampledTexture(context, words), true);
+    Require(DepthSurfacesSerial() == before + (use == RewrittenDepthUse::HeldTexture ? 1u : 2u), "a drawn depth target whose plane the CPU rewrote was not retired and imported once");
+    for (std::size_t index = 0u; index < count; ++index) Require(depth[index] == std::bit_cast<std::uint32_t>(linear[index]), (use == RewrittenDepthUse::OverwritingDraw ? "a draw over a depth plane the CPU rewrote lost sample " : "the depth the CPU wrote over a drawn target lost sample ") + std::to_string(index));
+    if (use != RewrittenDepthUse::OverwritingDraw) Require(std::equal(tiled.begin(), tiled.end(), memory.Data()), "ending a drawn depth target changed the depth plane the CPU wrote");
+    if (withStencil) {
+        const auto drawn = fetched(CachedSampledTexture(context, StencilSampleWords(target)), false);
+        for (std::size_t index = 0u; index < count; ++index) Require(drawn[index] == 0x20u + index % samples, "the stencil drawn beside a rewritten depth plane lost sample " + std::to_string(index));
+    }
+    std::printf("Native depth %ux%u samples=%u stencil=%u: drawn, its depth plane rewritten by the CPU, next used by %s: the guest's depth and the drawn stencil kept\n", extent.width, extent.height, samples, withStencil, use == RewrittenDepthUse::Draw ? "a draw" : use == RewrittenDepthUse::OverwritingDraw ? "a draw over every sample" : use == RewrittenDepthUse::Read ? "a multisample read" : use == RewrittenDepthUse::SparseRead ? "a multisample read after one stored byte per page" : "a held texture");
+}
+
 void CheckExpandedHtileUnderColorTargets(Context context, std::uint32_t samples, std::size_t colorTargets) {
     constexpr VkExtent2D extent{5u, 3u};
     constexpr float planeValue = 0.5f, colorValue = 0.25f;
@@ -7477,6 +7582,26 @@ int main(int argc, char** argv) {
                 }
             }
             std::printf("Native depth expanded-HTILE cases checked=%u unavailable=%u\n", checked, unavailable);
+            return checked != 0u ? 0 : VulkanTestSkipped;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--cpu-rewritten-depth") {
+            const Device sampleDevice(false, true);
+            auto importing = sampleDevice.GetContext();
+            std::unique_lock lock(AgcDriver::GuestMemory::GpuMutex());
+            TextureDetiler detiler(importing);
+            importing.detiler = &detiler;
+            std::uint32_t checked = 0u, unavailable = 0u;
+            for (const bool withStencil : {false, true}) {
+                const auto format = withStencil ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT;
+                for (const auto& [extent, samples] : {std::pair{VkExtent2D{129u, 67u}, 2u}, std::pair{VkExtent2D{129u, 67u}, 4u}, std::pair{VkExtent2D{129u, 67u}, 8u}, std::pair{VkExtent2D{512u, 512u}, 4u}, std::pair{VkExtent2D{1024u, 1024u}, 4u}}) {
+                    const auto imports = UnevenPlaneImports(importing, extent, samples);
+                    if (HostDepthFormat(importing, format) != format || !DepthSupported(importing, format, samples) || !imports.depth || (withStencil && (!imports.stencil || (importing.limits.framebufferStencilSampleCounts & importing.limits.sampledImageStencilSampleCounts & samples) == 0u))) { ++unavailable; continue; }
+                    if (withStencil) CheckDrawnDepthRewrittenByCpu(importing, extent, samples, withStencil, RewrittenDepthUse::StencilToo);
+                    for (const auto use : {RewrittenDepthUse::Draw, RewrittenDepthUse::HtileToo, RewrittenDepthUse::RefusedImport, RewrittenDepthUse::OverwritingDraw, RewrittenDepthUse::Read, RewrittenDepthUse::HeldTexture, RewrittenDepthUse::SparseRead, RewrittenDepthUse::PartialDraw, RewrittenDepthUse::PartialRead, RewrittenDepthUse::BlockRead}) CheckDrawnDepthRewrittenByCpu(importing, extent, samples, withStencil, use);
+                    ++checked;
+                }
+            }
+            std::printf("Native depth rewritten by the CPU cases checked=%u unavailable=%u\n", checked, unavailable);
             return checked != 0u ? 0 : VulkanTestSkipped;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--htile-plane-alias") {
