@@ -175,6 +175,7 @@ target_sources(libSceIcu PRIVATE FilteredNormalizerChecks.cpp)
 target_sources(libSceIcu PRIVATE Normalizer2Factories.cpp)
 target_sources(libSceIcu PRIVATE Normalizer2ImplSpans.cpp)
 target_sources(libSceIcu PRIVATE NormalizerObject.cpp)
+target_sources(libSceIcu PRIVATE NormalizationObjects.cpp)
 
 if(BUILD_TESTING)
     add_test_executable(guest_icu_utc_time_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/UtcTime.cpp)
@@ -1151,6 +1152,7 @@ endif()
 
 set(ICU_RECOVERED_SOURCES
     Calendar.cpp
+    CalendarBackend.cpp
     Collator.cpp
     DataMemoryClose.cpp
     DateFormat.cpp
@@ -1224,6 +1226,27 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_formatted_value_behavior PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_icu_formatted_value_behavior PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+    add_test_executable(guest_icu_calendar_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/CalendarBehavior.cpp)
+    target_include_directories(guest_icu_calendar_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_calendar_behavior_tests PRIVATE libSceIcu libc icu_common)
+    configure_windows_unwind(guest_icu_calendar_behavior_tests)
+    add_test(NAME guest_icu_calendar_behavior COMMAND guest_icu_calendar_behavior_tests
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata")
+    add_test(NAME guest_icu_calendar_late_data COMMAND guest_icu_calendar_behavior_tests
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata" late)
+    add_test(NAME guest_icu_calendar_host_zone COMMAND guest_icu_calendar_behavior_tests
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata" host-zone)
+    add_test(NAME guest_icu_calendar_bundled COMMAND guest_icu_calendar_behavior_tests
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata" bundled)
+    add_test(NAME guest_icu_calendar_no_zone_names COMMAND guest_icu_calendar_behavior_tests
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata" no-zone-names)
+    set_tests_properties(guest_icu_calendar_behavior guest_icu_calendar_late_data guest_icu_calendar_host_zone
+        guest_icu_calendar_bundled guest_icu_calendar_no_zone_names PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_calendar_behavior guest_icu_calendar_late_data guest_icu_calendar_host_zone
+        guest_icu_calendar_bundled guest_icu_calendar_no_zone_names PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
     add_test_executable(guest_icu_number_format_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/NumberFormatBehavior.cpp)
@@ -1801,6 +1824,16 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_converter_ccsid PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_icu_converter_ccsid PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+    add_test_executable(guest_icu_normalization_objects_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/NormalizationObjects.cpp)
+    target_include_directories(guest_icu_normalization_objects_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_normalization_objects_tests PRIVATE libSceIcu libc libkernel)
+    configure_windows_unwind(guest_icu_normalization_objects_tests)
+    add_test(NAME guest_icu_normalization_objects COMMAND guest_icu_normalization_objects_tests)
+    set_tests_properties(guest_icu_normalization_objects PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_normalization_objects PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()
