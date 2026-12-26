@@ -35,21 +35,22 @@ std::mutex& ChangeSleepersMutex() {
     return mutex;
 }
 
-std::atomic<std::uint64_t>& ChangeSleeperCount() {
-    static std::atomic<std::uint64_t> count{0};
-    return count;
+std::atomic<bool>& ChangeAwaited() {
+    static std::atomic<bool> awaited{false};
+    return awaited;
 }
 
 #ifdef _WIN32
-using ChangeWake = HANDLE;
-#else
-using ChangeWake = SingleWaiterCondition*;
-#endif
-
-std::vector<ChangeWake>& ChangeSleepers() {
-    static std::vector<ChangeWake> sleepers;
+std::vector<HANDLE>& ChangeSleepers() {
+    static std::vector<HANDLE> sleepers;
     return sleepers;
 }
+#else
+Condition& ChangeCondition() {
+    static Condition condition;
+    return condition;
+}
+#endif
 
 struct ThreadWaitState {
     std::atomic<int> own{0};
@@ -1126,14 +1127,15 @@ void SleepUntil(std::uint64_t deadlineNanos) {
 
 namespace {
 
+#ifdef _WIN32
 class ChangeSleeper {
 public:
-    explicit ChangeSleeper(ChangeWake wake) : wake(wake) {
+    explicit ChangeSleeper(HANDLE wake) : wake(wake) {
         {
             std::lock_guard lock(ChangeSleepersMutex());
             ChangeSleepers().push_back(wake);
         }
-        ChangeSleeperCount().fetch_add(1, std::memory_order_seq_cst);
+        ChangeAwaited().store(true, std::memory_order_seq_cst);
         exitCleanup.Register([](void* argument) { static_cast<ChangeSleeper*>(argument)->leave(); }, this);
     }
     ~ChangeSleeper() {
@@ -1147,20 +1149,30 @@ private:
     void leave() {
         if (left) return;
         left = true;
-        ChangeSleeperCount().fetch_sub(1, std::memory_order_seq_cst);
         std::lock_guard lock(ChangeSleepersMutex());
         auto& sleepers = ChangeSleepers();
         sleepers.erase(std::find(sleepers.begin(), sleepers.end(), wake));
     }
 
-    ChangeWake wake;
+    HANDLE wake;
     bool left = false;
     ThreadExitCleanup exitCleanup;
 };
+#else
+class ChangeLock {
+public:
+    void lock() {
+        deferral.emplace();
+        ChangeSleepersMutex().lock();
+    }
+    void unlock() {
+        ChangeSleepersMutex().unlock();
+        deferral.reset();
+        DeliverDeferred();
+    }
 
-#ifndef _WIN32
-struct DeliverAfterUnlock {
-    ~DeliverAfterUnlock() { DeliverDeferred(); }
+private:
+    std::optional<DeliveryDeferral> deferral;
 };
 #endif
 
@@ -1210,26 +1222,24 @@ bool SleepNanosUnlessChanged(std::uint64_t nanos, const std::atomic<std::uint64_
     DrainApcs();
     return changed;
 #else
-    DeliverAfterUnlock deliverAfterUnlock;
-    DeliveryDeferral deferral;
-    SingleWaiterCondition wake;
-    ChangeSleeper sleeper(&wake);
-    std::unique_lock lock(ChangeSleepersMutex());
-    return wake.WaitUntil(lock, deadlineNanos, [&] { return counter.load(std::memory_order_seq_cst) != observed; });
+    ChangeLock changes;
+    std::unique_lock lock(changes);
+    return ChangeCondition().WaitUntil(lock, deadlineNanos, [&] {
+        ChangeAwaited().store(true, std::memory_order_seq_cst);
+        return counter.load(std::memory_order_seq_cst) != observed;
+    });
 #endif
 }
 
 void WakeChangeSleepers() {
-    if (ChangeSleeperCount().load(std::memory_order_seq_cst) == 0) return;
-#ifndef _WIN32
-    DeliverAfterUnlock deliverAfterUnlock;
-    DeliveryDeferral deferral;
-#endif
-    std::lock_guard lock(ChangeSleepersMutex());
+    if (!ChangeAwaited().exchange(false, std::memory_order_seq_cst)) return;
 #ifdef _WIN32
-    for (const ChangeWake sleeper : ChangeSleepers()) SetEvent(sleeper);
+    std::lock_guard lock(ChangeSleepersMutex());
+    for (const HANDLE sleeper : ChangeSleepers()) SetEvent(sleeper);
 #else
-    for (const ChangeWake sleeper : ChangeSleepers()) sleeper->NotifyOne();
+    ChangeLock changes;
+    std::lock_guard lock(changes);
+    ChangeCondition().NotifyAll();
 #endif
 }
 

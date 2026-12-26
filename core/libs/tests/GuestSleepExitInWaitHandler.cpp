@@ -1,6 +1,7 @@
 #include "SceTypes.hpp"
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include "prx/libkernel/Pthread/include/ThreadLifecycle.hpp"
+#include "prx/libkernel/System/include/UserContext.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include <atomic>
@@ -30,19 +31,27 @@ static constexpr int ShortestRounds = 20;
 static constexpr std::size_t ReusedHandles = 64;
 #else
 static constexpr int ShortestRounds = 200;
-static constexpr int RaisedRounds = 40;
+static constexpr int RaisePhases = 40;
+static constexpr int RaisesDuringSleep = 10;
 static constexpr auto RaiseStep = std::chrono::microseconds(25);
-static constexpr auto DuringSleep = std::chrono::microseconds(900);
+static constexpr auto SleepUnderway = std::chrono::microseconds(100);
+static constexpr auto SleepAlmostOver = std::chrono::microseconds(900);
+static constexpr int LeftRounds = 40;
+static constexpr std::size_t LandingBytes = 256 * 1024;
+static constexpr unsigned char Reused = 0x5a;
 #endif
 
 static std::atomic<bool> started{false};
 static std::atomic<bool> slept{false};
 #ifndef _WIN32
 static std::atomic<bool> recording{false};
+static std::atomic<bool> leaving{false};
 static std::atomic<bool> handled{false};
 static std::atomic<bool> stopped{false};
 static std::atomic<std::chrono::steady_clock::time_point> sleepBegan{};
 static std::atomic<std::chrono::steady_clock::duration> handledAfter{};
+static unsigned char* landing = nullptr;
+static unsigned char* leftFrames = nullptr;
 #endif
 
 static void Check(bool value, const char* what) {
@@ -60,8 +69,34 @@ static void Await(const std::atomic<bool>& flag, const char* what) {
     }
 }
 
-static void APS5_VABI ExitingHandler(int, void*) {
+static void WakeSleepers() {
+    std::atomic<bool> woken{false};
+    std::thread waker([&] {
+        KernelWakeSleepers_nid_no_patch();
+        woken.store(true);
+    });
+    Await(woken, "waking the sleepers did not return after a sleeper had exited");
+    waker.join();
+}
+
 #ifndef _WIN32
+[[gnu::no_sanitize("address")]] static void APS5_VABI LandOutsideSleep() {
+    for (volatile unsigned char* byte = leftFrames; byte != landing; ++byte) *byte = Reused;
+    WakeSleepers();
+    for (const volatile unsigned char* byte = leftFrames; byte != landing; ++byte) Check(*byte == Reused, "waking the sleepers wrote to the stack of a sleep that a handler had left");
+    scePthreadExit(nullptr);
+}
+#endif
+
+static void APS5_VABI ExitingHandler(int, [[maybe_unused]] void* opaque) {
+#ifndef _WIN32
+    if (leaving.load()) {
+        auto& context = static_cast<UserUcontext*>(opaque)->mcontext;
+        leftFrames = reinterpret_cast<unsigned char*>(context.rsp);
+        context.rip = reinterpret_cast<std::uint64_t>(&LandOutsideSleep);
+        context.rsp = reinterpret_cast<std::uint64_t>(landing + LandingBytes) - sizeof(std::uint64_t);
+        return;
+    }
     if (recording.load()) {
         handledAfter.store(std::chrono::steady_clock::now() - sleepBegan.load());
         handled.store(true);
@@ -83,10 +118,10 @@ static void* APS5_VABI LaterSleeper(void*) {
     return nullptr;
 }
 
-static void ExitInSleep(KernelUseconds micros) {
+static void ExitInSleep(void* (APS5_VABI* sleeper)(void*), KernelUseconds micros) {
     Pthread thread = nullptr;
     started.store(false);
-    Check(scePthreadCreate(&thread, nullptr, Sleeper, &micros, "sleeper") == 0, "create");
+    Check(scePthreadCreate(&thread, nullptr, sleeper, &micros, "sleeper") == 0, "create");
     Await(started, "the sleeper did not start");
     Check(sceKernelRaiseException(thread, SigUsr1) == 0, "raise");
     Await(thread->_finished, "the sleeper did not exit from the handler");
@@ -110,29 +145,33 @@ static void RaiseInSleep() {
     Check(scePthreadCreate(&thread, nullptr, RaisedSleeper, nullptr, "raised") == 0, "create a raised sleeper");
     Await(started, "the raised sleeper did not start");
     int during = 0;
-    for (int round = 0; round < RaisedRounds; ++round) {
-        std::this_thread::sleep_for(round * RaiseStep);
+    const auto deadline = std::chrono::steady_clock::now() + Limit;
+    for (int round = 0; during < RaisesDuringSleep; ++round) {
+        Check(std::chrono::steady_clock::now() < deadline, "raises into a sleep were held back until the sleep had ended");
+        std::this_thread::sleep_for(round % RaisePhases * RaiseStep);
         handled.store(false);
         Check(sceKernelRaiseException(thread, SigUsr1) == 0, "raise into a sleep");
         Await(handled, "a raise into a sleep was not delivered");
-        if (handledAfter.load() < DuringSleep) ++during;
+        const auto after = handledAfter.load();
+        if (after > SleepUnderway && after < SleepAlmostOver) ++during;
     }
     stopped.store(true);
     Check(scePthreadJoin(thread, nullptr) == 0, "join the raised sleeper");
     recording.store(false);
-    Check(during >= RaisedRounds / 4, "raises into a sleep were held back until the sleep had ended");
+}
+
+static void* APS5_VABI LeftSleeper(void* micros) {
+    alignas(16) unsigned char stack[LandingBytes];
+    landing = stack;
+    return Sleeper(micros);
+}
+
+static void LeaveSleep() {
+    leaving.store(true);
+    for (int round = 0; round < LeftRounds; ++round) ExitInSleep(LeftSleeper, WakeableMicros);
+    leaving.store(false);
 }
 #endif
-
-static void WakeSleepers() {
-    std::atomic<bool> woken{false};
-    std::thread waker([&] {
-        KernelWakeSleepers_nid_no_patch();
-        woken.store(true);
-    });
-    Await(woken, "waking the sleepers did not return after a sleeper had exited");
-    waker.join();
-}
 
 static void SleepAgain() {
     Pthread thread = nullptr;
@@ -146,10 +185,11 @@ int main() {
     Check(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(&ExitingHandler)) == 0, "install the handler");
 #ifndef _WIN32
     RaiseInSleep();
+    LeaveSleep();
 #endif
     for (const auto& [micros, rounds] : {std::pair{WakeableMicros, Rounds}, std::pair{ShortestMicros, ShortestRounds}}) {
         for (int round = 0; round < rounds; ++round) {
-            ExitInSleep(micros);
+            ExitInSleep(Sleeper, micros);
 #ifdef _WIN32
             std::array<HANDLE, ReusedHandles> events{};
             for (auto& event : events) Check((event = CreateEventW(nullptr, TRUE, FALSE, nullptr)) != nullptr, "create an event");
