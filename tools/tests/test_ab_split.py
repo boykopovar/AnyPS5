@@ -813,6 +813,44 @@ class AbRotationTests(unittest.TestCase):
         rows = {row["metric"]: row for row in ab_split.split(lines)["metrics"]}
         self.assertEqual(rows["GPU busy ms/frame"]["noise"]["n"], 2)
 
+class SampleCountTests(unittest.TestCase):
+    def test_metric_counts_use_independent_means_and_paired_noise_samples(self):
+        lines = log()
+        lines = [line.replace("[ab] phase A 2 begins", "[ab] phase A 4 begins") for line in lines]
+        lines = [line.replace("[ab] phase A 2 settled", "[ab] phase A 4 settled") for line in lines]
+        lines = [line.replace("[ab] phase B 3 begins", "[ab] phase B 5 begins") for line in lines]
+        result = ab_split.split(lines, ["0x1000"], include_sample_counts=True)
+        row = next(row for row in result["metrics"] if row["metric"] == "0x1000 ms/present")
+        self.assertEqual(row["sample_counts"], {"baseline": 2, "candidate": 1, "paired_differences": 1})
+        self.assertIn("n A/B/paired", ab_split.text_report(result))
+
+        removed = []
+        in_a4 = False
+        for line in lines:
+            if line.startswith("[ab] phase A 4 begins"):
+                in_a4 = True
+            elif line.startswith("[ab] phase B 5 begins"):
+                in_a4 = False
+            removed.append(gputime(0.0, 0.0, 0.0, presents=0) + "\n" if in_a4 and line.startswith("[gputime]") else line)
+        result = ab_split.split(removed, ["0x1000"], include_sample_counts=True)
+        row = next(row for row in result["metrics"] if row["metric"] == "0x1000 ms/present")
+        self.assertEqual(row["sample_counts"]["baseline"], 1)
+
+    def test_sample_counts_are_opt_in_on_cli_json_and_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.log"
+            path.write_text("".join(log()), encoding="utf-8")
+            run = lambda *args: subprocess.run([sys.executable, str(Path(ab_split.__file__)), str(path), *args],
+                                               capture_output=True, text=True, encoding="utf-8", timeout=10)
+            default = json.loads(run("--program", "0x1000", "--json").stdout)
+            self.assertNotIn("sample_counts", default["metrics"][0])
+            data = json.loads(run("--program", "0x1000", "--sample-counts", "--json").stdout)
+            self.assertEqual(data["metrics"][0]["sample_counts"]["paired_differences"], 1)
+            text = run("--sample-counts")
+            self.assertEqual(text.returncode, 0, text.stderr)
+            self.assertIn("n A/B/paired", text.stdout)
+
+
 class ClosedOutputPipeTests(unittest.TestCase):
     def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
         with tempfile.TemporaryDirectory() as directory:
