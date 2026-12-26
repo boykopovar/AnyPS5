@@ -42,7 +42,8 @@ jobs:
           echo "$PR" > "$report/pr"
           body=$(python3 tools/progress.py --compare "$out/base/progress.json" "$out/head/progress.json")
           if [ -n "$body" ]; then
-            printf '### Progress report (%s → %s)\n\n%s\n' "$(git rev-parse --short HEAD^1)" "${HEAD_SHA::7}" "$body" > "$report/report.md"
+            printf '### Progress report (%s → %s; contributor head %s)\n\n%s\n' \
+              "$(git rev-parse --short HEAD^1)" "$(git rev-parse --short HEAD)" "${HEAD_SHA::7}" "$body" > "$report/report.md"
             cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@v7
