@@ -2685,6 +2685,14 @@ class ReleaseNotesEdgeCaseTests(unittest.TestCase):
 
 
 class ReleaseMainTests(unittest.TestCase):
+    def test_release_link_targets_names_missing_submodule_url_field(self):
+        commit = "a" * 40
+        tree = f"160000 commit {commit}\t3rdparty/example\0"
+        config = "submodule.example.path\n3rdparty/example\0"
+        with patch.object(package_release.subprocess, "check_output", side_effect=(tree, config)):
+            with self.assertRaisesRegex(ValueError, r"3rdparty/example: missing submodule\.example\.url in \.gitmodules"):
+                package_release.release_link_targets(commit)
+
     def test_main_with_docs_arguments(self):
         with tempfile.TemporaryDirectory() as tmp:
             docs = Path(tmp) / "docs"

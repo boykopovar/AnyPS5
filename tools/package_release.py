@@ -338,7 +338,11 @@ def release_link_targets(revision):
     links = {}
     for name, path in values.items():
         if name.startswith("submodule.") and name.endswith(".path") and path in commits:
-            url = values[name.removesuffix(".path") + ".url"].removesuffix(".git")
+            url_key = name.removesuffix(".path") + ".url"
+            url = values.get(url_key)
+            if not url:
+                raise ValueError(f"{path}: missing {url_key} in .gitmodules")
+            url = url.removesuffix(".git")
             links[path] = f"{url}/tree/{commits[path]}" if url.startswith("https://github.com/") else url
     return directories, links
 
