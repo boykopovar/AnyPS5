@@ -2,6 +2,7 @@
 #include "BdaAbi.hpp"
 #include "CacheKey.hpp"
 #include "Optimization/BindingAllocator.hpp"
+#include "PipelineSpecialization.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <array>
@@ -241,7 +242,17 @@ void CheckHeaps() {
     Reject([&] { allocate(image, RuntimeAbi::SampledHeapCapacity + 1u); }, "heap capacity exceeded");
     Require(BindingAllocator{}.FindBinding(allocate(image, 40u).layout, DescriptorBindingForImage(image)).resources.size() == 40u, "a sampled heap does not hold 40 images of one class");
     Require(BindingAllocator{}.FindBinding(allocate(image, RuntimeAbi::SampledHeapCapacity).layout, DescriptorBindingForImage(image)).resources.size() == RuntimeAbi::SampledHeapCapacity, "a sampled heap does not hold a full class of images");
-    Reject([&] { allocate(image, 1u, RuntimeAbi::SamplerHeapCapacity + 1u); }, "metadata capacity");
+    Require(BindingAllocator{}.FindBinding(allocate(image, 65u).layout, DescriptorBindingForImage(image)).resources.size() == 65u, "a sampled heap does not hold 65 images of one class");
+    Reject([&] { allocate(image, 1u, RuntimeAbi::SamplerHeapCapacity + 1u); }, "sampler pairs");
+    {
+        IrProgram program;
+        program.Metadata().shaderInfoComplete = true;
+        program.Resources().info.images.assign(1u, image);
+        program.Resources().info.samplers.resize(ShaderInfo::MaxSamplers);
+        for (std::uint32_t sampler = 0u; sampler + RuntimeAbi::SamplerHeapCapacity / 2u < ShaderInfo::MaxSamplers; ++sampler) program.Resources().info.samplers[sampler].table = 0u;
+        const auto tableSamplers = BindingAllocator{}.Allocate(program, {0u, 0u, 0u, 128u});
+        Require(BindingAllocator{}.FindBinding(tableSamplers.layout, DescriptorBindingKind::Samplers).resources.size() == RuntimeAbi::SamplerHeapCapacity && tableSamplers.layout.ShaderDataDwords() == single.layout.ShaderDataDwords(), "a shader with 32 direct samplers among 128 did not fill the sampler heap with the same runtime layout");
+    }
     image.resourceClass = ImageResourceClass::Storage;
     image.mipMode = ImageMipMode::DynamicStorage;
     image.mipCount = RuntimeAbi::StorageMipSlots;
@@ -253,7 +264,17 @@ void CheckHeaps() {
     const auto filled = allocate(image, capacity);
     Require(BindingAllocator{}.FindBinding(filled.layout, DescriptorBindingForImage(image)).resources.size() == RuntimeAbi::StorageHeapCapacity, "a full storage heap was not allocated");
     Reject([&] { allocate(image, capacity + 1u); }, "heap capacity exceeded");
+    Require(BindingAllocator{}.FindBinding(allocate(image, 5u).layout, DescriptorBindingForImage(image)).resources.size() == 5u * image.mipCount, "a storage heap does not hold five dynamic-mip images");
     Reject([&] { allocate(image, 0u, RuntimeAbi::SamplerHeapCapacity / 2u + 1u); }, "sampler pairs");
+    std::set<std::uint32_t> indices;
+    for (const auto dimension : {RdnaImageDimension::Dim2DArray, RdnaImageDimension::Dim3D}) {
+        image.dimension = dimension;
+        const auto layout = allocate(image, 9u).layout;
+        const auto& heap = BindingAllocator{}.FindBinding(layout, DescriptorBindingForImage(image));
+        for (std::uint32_t element = 0u; element < heap.resources.size(); ++element) {
+            Require(indices.insert(PipelineSpecialization::DescriptorIndex(static_cast<std::uint32_t>(heap.kind), element)).second, "two storage heap elements share a specialization constant");
+        }
+    }
     const std::array dimensions{RdnaImageDimension::Dim1D, RdnaImageDimension::Dim1DArray, RdnaImageDimension::Dim2D, RdnaImageDimension::Dim2DArray, RdnaImageDimension::Dim3D, RdnaImageDimension::Dim2DMsaa, RdnaImageDimension::Dim2DMsaaArray};
     std::set<std::uint32_t> classes;
     for (std::uint32_t group = 0u; group < 8u; ++group) {

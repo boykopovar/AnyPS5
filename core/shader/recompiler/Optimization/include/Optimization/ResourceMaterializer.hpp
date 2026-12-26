@@ -21,7 +21,7 @@ struct ImageTableElement {
     RdnaImageDimension dimension = RdnaImageDimension::Unknown;
     bool depthCompare = false;
     DescriptorBindingKind kind = DescriptorBindingKind::Buffers;
-    std::uint64_t samplers = 0;
+    SamplerMask samplers{};
     bool atomic = false;
     bool atomic64 = false;
 
@@ -104,7 +104,7 @@ public:
     static ImageModeList SharedRuntimeImageModes(const ImageResource& image);
     static RuntimeImageModeMatch TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool asBound = false);
     static std::uint32_t RuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes);
-    static bool DescriptorOnlyMsaaArray(const ImageResource& image);
+    static bool DescriptorOnlyQuery(const ImageResource& image);
     static std::uint32_t ShortCubeFaceLimit(const DescriptorValue& descriptor);
     static void PrepareImageModes(ShaderInfo& info);
     static std::uint32_t StorageReadImage(const ShaderInfo& info, std::uint32_t sampled);
@@ -114,6 +114,7 @@ public:
     static std::shared_ptr<const ResolvedImageTables> UnboundImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot);
     static std::uint32_t ImageTableCount(const ShaderInfo& info);
     static bool NullImageDescriptor(const ImageResource& image, const DescriptorValue& descriptor);
+    static bool IgnoresImageAtomics(const ImageResource& image, const DescriptorValue& descriptor);
     static ResolvedImageTables ResolveImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey = 0);
     static bool BindlessCandidate(const ImageResource& image, IrShaderStage stage);
     static bool BindlessImage(const ShaderInfo& info, IrShaderStage stage, std::uint32_t resource);

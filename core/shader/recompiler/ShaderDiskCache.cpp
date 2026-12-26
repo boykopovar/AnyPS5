@@ -4,6 +4,7 @@
 #include "RdnaDecoder/DiagnosticSink.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "CacheKey.hpp"
+#include "PipelineSpecialization.hpp"
 #include "ShaderCachePack.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "SpirvBackend/src/SpirvInstructionOperands.hpp"
@@ -21,7 +22,9 @@
 #include <mach-o/dyld.h>
 #endif
 #ifndef _WIN32
+#include <cerrno>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -36,6 +39,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <deque>
 #include <fstream>
 #include <limits>
@@ -96,7 +100,7 @@ namespace ShaderRecompiler::ShaderDiskCache {
 static_assert(sizeof(CompiledShaderArtifact) == 312, "CompiledShaderArtifact changed: update the artifact encoder");
 static_assert(sizeof(ShaderInvocation) == 264, "ShaderInvocation changed: update the invocation encoder");
 #if defined(__cpp_lib_atomic_shared_ptr)
-static_assert(sizeof(RecompileResult) == 632, "RecompileResult changed: update EncodeResult and DecodeResult");
+static_assert(sizeof(RecompileResult) == 648, "RecompileResult changed: update EncodeResult and DecodeResult");
 #endif
 static_assert(sizeof(DescriptorBinding) == 1128, "DescriptorBinding changed: update the binding encoder");
 static_assert(sizeof(VertexAttribute) == 32, "VertexAttribute changed: update the attribute encoder");
@@ -118,7 +122,7 @@ static_assert(sizeof(BindingLayout) == 16, "BindingLayout changed: update BuildK
 static_assert(sizeof(IrResourcePlan) == 792, "IrResourcePlan changed: update EncodePlan and DecodePlan");
 static_assert(sizeof(IrValue) == 144, "IrValue changed: update the plan value encoder");
 static_assert(sizeof(GuestRegister) == 8, "GuestRegister changed: update the plan value encoder");
-static_assert(sizeof(MemoryInfo) == 80, "MemoryInfo changed: update the plan encoder");
+static_assert(sizeof(MemoryInfo) == 84, "MemoryInfo changed: update the plan encoder");
 static_assert(sizeof(DescriptorSource) == 248, "DescriptorSource changed: update the plan encoder");
 static_assert(sizeof(TableColumn) == 144, "TableColumn changed: update the plan encoder");
 static_assert(sizeof(KeyDomain) == 16, "KeyDomain changed: update the plan encoder");
@@ -158,7 +162,7 @@ static_assert(fieldCount<StageInput>() == 5, "StageInput changed: update the inf
 static_assert(fieldCount<StageOutput>() == 4, "StageOutput changed: update the info encoder");
 static_assert(fieldCount<IrResourcePlan>() == 25, "IrResourcePlan changed: update EncodePlan and DecodePlan");
 static_assert(fieldCount<GuestRegister>() == 2, "GuestRegister changed: update the plan value encoder");
-static_assert(fieldCount<MemoryInfo>() == 32, "MemoryInfo changed: update the plan encoder");
+static_assert(fieldCount<MemoryInfo>() == 33, "MemoryInfo changed: update the plan encoder");
 static_assert(fieldCount<DescriptorSource>() == 4, "DescriptorSource changed: update the plan encoder");
 static_assert(fieldCount<TableColumn>() == 23, "TableColumn changed: update the plan encoder");
 static_assert(fieldCount<KeyDomain>() == 4, "KeyDomain changed: update the plan encoder");
@@ -807,7 +811,7 @@ void encodeInvocation(Writer& writer, const ShaderInvocation& invocation) {
         out.Value(table.base);
         out.Value(table.records);
         out.Value(table.stride);
-        out.List(table.uses, [](Writer& use, const BindlessImageAbi::TableUse& entry) {
+        out.List(table.uses.Values(), [](Writer& use, const BindlessImageAbi::TableUse& entry) {
             use.Value(entry.interfaceId);
             use.Value(entry.samplerClass);
             for (const auto word : entry.sampler) use.Value(word);
@@ -860,15 +864,18 @@ void decodeInvocation(Reader& reader, ShaderInvocation& invocation) {
     });
     reader.Value(invocation.imageTableShader);
     reader.Value(invocation.imageTableFaults);
-    reader.List(invocation.bindlessTables, 24, [](Reader& in, BindlessImageAbi::TableRegistration& table) {
+    std::set<BindlessImageAbi::TableUses> useLists;
+    reader.List(invocation.bindlessTables, 24, [&](Reader& in, BindlessImageAbi::TableRegistration& table) {
         in.Value(table.base);
         in.Value(table.records);
         in.Value(table.stride);
-        in.List(table.uses, 28, [](Reader& use, BindlessImageAbi::TableUse& entry) {
+        std::vector<BindlessImageAbi::TableUse> uses;
+        in.List(uses, 28, [](Reader& use, BindlessImageAbi::TableUse& entry) {
             use.Value(entry.interfaceId);
             use.Value(entry.samplerClass);
             for (auto& word : entry.sampler) use.Value(word);
         });
+        table.uses = *useLists.emplace(std::move(uses)).first;
         in.Value(table.dwords);
     });
 }
@@ -881,6 +888,7 @@ void encodeLayout(Writer& writer, const IrBindingLayout& layout) {
     writer.Value(layout.dispatchThreadLimit);
     writer.Value(layout.runtimeImageCount);
     writer.Value(layout.runtimeStateDwords);
+    writer.Value(layout.sampledImageStateCount);
     writer.Values(std::span<const std::uint32_t>(layout.userDataRegisters));
     writer.List(layout.descriptors, [](Writer& out, const IrDescriptorBinding& descriptor) {
         out.Value(descriptor.kind);
@@ -896,6 +904,7 @@ void decodeLayout(Reader& reader, IrBindingLayout& layout) {
     reader.Value(layout.dispatchThreadLimit);
     reader.Value(layout.runtimeImageCount);
     reader.Value(layout.runtimeStateDwords);
+    reader.Value(layout.sampledImageStateCount);
     reader.Values(layout.userDataRegisters);
     reader.List(layout.descriptors, 12, [](Reader& in, IrDescriptorBinding& descriptor) {
         in.Value(descriptor.kind);
@@ -1239,6 +1248,7 @@ void encodeMemoryInfo(Writer& out, const MemoryInfo& memory) {
     out.Value(memory.flushDenormals);
     out.Value(memory.flushDenormalResults);
     out.Value(memory.descriptorWebArm);
+    out.Value(memory.orderedConditionalExchange);
 }
 
 void decodeMemoryInfo(Reader& in, MemoryInfo& memory) {
@@ -1274,6 +1284,7 @@ void decodeMemoryInfo(Reader& in, MemoryInfo& memory) {
     in.Value(memory.flushDenormals);
     in.Value(memory.flushDenormalResults);
     in.Value(memory.descriptorWebArm);
+    in.Value(memory.orderedConditionalExchange);
 }
 
 bool encodePlan(Writer& writer, const IrResourcePlan& plan) {
@@ -1788,19 +1799,26 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_VERIFY_TABLE_RESOLUTION_REUSE",
 };
 
-const std::vector<std::byte>& switchKey() {
-    static const std::vector<std::byte> key = [] {
-        std::vector<std::byte> bytes;
-        Writer writer(bytes);
-        for (const auto name : Generated::RecompilerSwitches) {
-            if (std::find(std::begin(NeutralSwitches), std::end(NeutralSwitches), name) != std::end(NeutralSwitches)) continue;
-            const char* value = std::getenv(std::string(name).c_str());
-            if (value == nullptr) continue;
-            writer.Text(std::string(name));
-            writer.Text(value);
+std::vector<std::byte> switchKeyFor(const std::function<const char*(const char*)>& environment) {
+    std::vector<std::byte> bytes;
+    Writer writer(bytes);
+    for (const auto name : Generated::RecompilerSwitches) {
+        if (std::find(std::begin(NeutralSwitches), std::end(NeutralSwitches), name) != std::end(NeutralSwitches)) continue;
+        const std::string text(name);
+        const char* value = environment(text.c_str());
+        if (value == nullptr) continue;
+        if (name == PipelineSpecialization::RuntimeDescriptorFieldsSwitch) {
+            if (!PipelineSpecialization::SwitchValueOn(value)) continue;
+            value = "1";
         }
-        return bytes;
-    }();
+        writer.Text(text);
+        writer.Text(value);
+    }
+    return bytes;
+}
+
+const std::vector<std::byte>& switchKey() {
+    static const auto key = switchKeyFor([](const char* name) -> const char* { return std::getenv(name); });
     return key;
 }
 
@@ -1845,6 +1863,89 @@ LoadStatus unwrapEntry(std::span<const std::byte> file, std::span<const std::byt
 
 std::atomic<unsigned> runningWriters{0};
 
+class KeyFolderLock {
+public:
+    KeyFolderLock() = default;
+    KeyFolderLock(const std::filesystem::path& path, bool exclusive, bool wait) {
+        Acquire(path, exclusive, wait);
+    }
+    ~KeyFolderLock() { Release(); }
+    KeyFolderLock(const KeyFolderLock&) = delete;
+    KeyFolderLock& operator=(const KeyFolderLock&) = delete;
+
+    bool Acquire(const std::filesystem::path& path, bool exclusive, bool wait) {
+        Release();
+        busy = false;
+#ifdef _WIN32
+        handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) return false;
+        OVERLAPPED overlapped{};
+        const DWORD flags = (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0u) | (wait ? 0u : LOCKFILE_FAIL_IMMEDIATELY);
+        if (!LockFileEx(handle, flags, 0, 1, 0, &overlapped)) {
+            busy = GetLastError() == ERROR_LOCK_VIOLATION;
+            CloseHandle(handle);
+            handle = INVALID_HANDLE_VALUE;
+            return false;
+        }
+        return true;
+#else
+        descriptor = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (descriptor < 0) return false;
+        const int flags = (exclusive ? LOCK_EX : LOCK_SH) | (wait ? 0 : LOCK_NB);
+        int result = -1;
+        do {
+            result = ::flock(descriptor, flags);
+        } while (result != 0 && errno == EINTR);
+        if (result != 0) {
+            busy = errno == EWOULDBLOCK;
+            ::close(descriptor);
+            descriptor = -1;
+            return false;
+        }
+        return true;
+#endif
+    }
+
+    void Release() {
+#ifdef _WIN32
+        if (handle == INVALID_HANDLE_VALUE) return;
+        OVERLAPPED overlapped{};
+        UnlockFileEx(handle, 0, 1, 0, &overlapped);
+        CloseHandle(handle);
+        handle = INVALID_HANDLE_VALUE;
+#else
+        if (descriptor < 0) return;
+        ::flock(descriptor, LOCK_UN);
+        ::close(descriptor);
+        descriptor = -1;
+#endif
+    }
+
+    [[nodiscard]] bool Held() const {
+#ifdef _WIN32
+        return handle != INVALID_HANDLE_VALUE;
+#else
+        return descriptor >= 0;
+#endif
+    }
+
+    [[nodiscard]] bool Busy() const { return busy; }
+
+private:
+    bool busy = false;
+#ifdef _WIN32
+    HANDLE handle = INVALID_HANDLE_VALUE;
+#else
+    int descriptor = -1;
+#endif
+};
+
+std::filesystem::path KeyLockPath(const std::filesystem::path& folder) {
+    return folder.parent_path() / (folder.filename().native() + std::filesystem::path(".lock").native());
+}
+
 class DiskStore {
 public:
     explicit DiskStore(bool stopped) {
@@ -1855,6 +1956,7 @@ public:
         discoverPrebuilt();
         stopping = stopped;
         if (stopping) return;
+        acquireActiveLock();
         writer = Libc::StartHostThread([this] { run(); });
         runningWriters.fetch_add(1, std::memory_order_acq_rel);
     }
@@ -1958,9 +2060,13 @@ public:
             stopped = std::move(writer);
         }
         wake.notify_all();
-        if (!stopped.joinable()) return;
+        if (!stopped.joinable()) {
+            activeLock.Release();
+            return;
+        }
         if (stopped.get_id() == std::this_thread::get_id()) stopped.detach();
         else stopped.join();
+        activeLock.Release();
     }
 
     Counters Totals() const {
@@ -2290,6 +2396,19 @@ private:
         return bytes;
     }
 
+    void acquireActiveLock() {
+        std::error_code error;
+#ifdef _WIN32
+        const auto cacheRoot = NativeCachePath_nid_no_patch(root, error);
+        if (error) return;
+#else
+        const auto& cacheRoot = root;
+#endif
+        std::filesystem::create_directories(cacheRoot, error);
+        if (error) return;
+        activeLock.Acquire(KeyLockPath(cacheRoot / directory.filename()), false, true);
+    }
+
     void housekeeping() {
         std::error_code error;
 #ifdef _WIN32
@@ -2300,6 +2419,7 @@ private:
 #endif
         const auto active = cacheRoot / directory.filename();
         std::filesystem::create_directories(active, error);
+        if (!activeLock.Held()) activeLock.Acquire(KeyLockPath(active), false, true);
 #ifdef _WIN32
         const auto attributes = GetFileAttributesW(active.c_str());
         if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return;
@@ -2363,31 +2483,37 @@ private:
                     if (markers.empty() || now - file.written <= std::chrono::hours(24 * 14)) unseeded.push_back(file.path);
                 }
             }
-            const auto prune = [&](const std::filesystem::path& folder) {
+            const auto prune = [&](const OtherVersion& version, bool requireStale) {
+                KeyFolderLock guard(KeyLockPath(version.path), true, false);
+                if (!guard.Held()) return false;
+                const auto refreshed = lastWriteTime(version.path / "last-used");
+                if (refreshed && (!version.stamped || *refreshed > version.used)) return false;
+                if (requireStale && refreshed && now - *refreshed <= std::chrono::hours(24 * 14)) return false;
                 std::error_code entryError;
-                if (std::ranges::none_of(unseeded, [&](const auto& file) { return file.parent_path() == folder; })) {
-                    RemoveTree(folder, entryError);
-                    return;
+                if (std::ranges::none_of(unseeded, [&](const auto& file) { return file.parent_path() == version.path; })) {
+                    RemoveTree(version.path, entryError);
+                    return true;
                 }
                 std::vector<std::filesystem::path> removed;
-                File::ForEachDirectoryEntry(folder, entryError, [&](const std::filesystem::path& entry) {
+                File::ForEachDirectoryEntry(version.path, entryError, [&](const std::filesystem::path& entry) {
                     if (std::ranges::find(unseeded, entry) == unseeded.end()) removed.push_back(entry);
                 });
                 for (const auto& entry : removed) RemoveTree(entry, entryError);
+                return true;
             };
             std::ranges::sort(others, [](const OtherVersion& left, const OtherVersion& right) { return left.stamped != right.stamped ? left.stamped : left.used > right.used; });
             std::vector<OtherVersion> kept;
             for (const auto& version : others) {
-                if (kept.size() < KeptOtherVersions && !(version.onlyPipelineCaches && !version.stamped) && now - version.used <= std::chrono::hours(24 * 14)) kept.push_back(version);
-                else prune(version.path);
+                const bool fresh = now - version.used <= std::chrono::hours(24 * 14);
+                if (kept.size() < KeptOtherVersions && !(version.onlyPipelineCaches && !version.stamped) && fresh) kept.push_back(version);
+                else prune(version, !fresh);
             }
             if (const auto cap = CacheCapBytes(); cap != 0 && !kept.empty()) {
                 std::vector<std::uint64_t> sizes;
                 auto total = TreeBytes(active);
                 for (const auto& version : kept) total += sizes.emplace_back(TreeBytes(version.path));
                 for (std::size_t index = kept.size(); index-- > 0 && total > cap;) {
-                    prune(kept[index].path);
-                    total -= sizes[index];
+                    if (prune(kept[index], false)) total -= sizes[index];
                 }
             }
         }
@@ -2434,6 +2560,7 @@ private:
 
     std::filesystem::path root;
     std::filesystem::path directory;
+    KeyFolderLock activeLock;
     std::vector<std::unique_ptr<CachePack>> packs;
     std::vector<std::filesystem::path> looseDirectories;
     std::mutex mutex;
@@ -2484,6 +2611,16 @@ DiskStore& store() {
 
 std::uint64_t SourceVersion() {
     return SourceVersionFor(NanSpeculation(), ExactF32Arithmetic());
+}
+
+std::vector<std::byte> SwitchKey(const std::function<const char*(const char*)>& environment) {
+    return switchKeyFor(environment);
+}
+
+std::string PipelineJournalName() {
+    if (!PipelineSpecialization::RuntimeDescriptorFields(true)) return "pipelines.journal";
+    static const auto runtimeFields = HashBytes(switchKeyFor([](const char* name) -> const char* { return std::string_view(name) == PipelineSpecialization::RuntimeDescriptorFieldsSwitch ? "1" : nullptr; }));
+    return "pipelines-" + hex(runtimeFields) + ".journal";
 }
 
 std::uint64_t SourceVersionFor(const NanSpeculationConfig& speculation, bool exactF32) {

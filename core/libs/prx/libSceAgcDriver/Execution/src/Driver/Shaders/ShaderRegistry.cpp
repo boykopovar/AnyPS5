@@ -1776,7 +1776,7 @@ std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemor
     std::vector<std::exception_ptr> failures(memories.size());
     std::vector<char> sampled(memories.size(), 0);
     const bool pipelined = DrawPipeline::Active();
-    RunParallel(memories.size(), [&](std::size_t part) {
+    const auto compile = [&](std::size_t part) {
         DrawPipeline::Active() = pipelined;
         try {
             invocations[part] = SplitTableCallPartInvocation(parts, which[part], request);
@@ -1800,16 +1800,16 @@ std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemor
         } catch (...) {
             failures[part] = std::current_exception();
         }
-    });
+    };
+    {
+        const HostStall::Scope stall(memories.size() > 1);
+        RunParallel(memories.size(), compile);
+    }
     for (std::size_t part = 0; part < memories.size(); ++part) {
         if (failures[part] != nullptr) std::rethrow_exception(failures[part]);
         if (retry[part] != 0 || sampled[part] != 0) compiled[part] = CompileSplitTableCallPart(*memories[part], parts, which[part], request);
     }
     return compiled;
-}
-
-void ForEachSplitTableCallPart(std::size_t count, const std::function<void(std::size_t)>& work) {
-    RunParallel(count, work);
 }
 
 namespace {
@@ -2305,8 +2305,7 @@ void PrebuildStageLibrary(const std::shared_ptr<VulkanDevice>& device, const Gra
     SubmitLibraryPrebuild([device, stages, stage, result = std::move(result), pushOffset] {
         const std::array<Graphics::CompiledShader, 1> shaders{{{stage, result.get(), pushOffset}}};
         try {
-            const CompileMemory::Background admission(PipelineCompileMemory(), result->spirv.size() * sizeof(std::uint32_t));
-            if (admission.Admitted()) static_cast<void>(device->PrebuildGraphicsLibraries(stages, shaders));
+            static_cast<void>(device->PrebuildGraphicsLibrariesAhead(stages, shaders));
         } catch (const std::exception& error) {
             APS5_LOG_OUT("shader library prebuild skipped: %s", error.what());
         }
