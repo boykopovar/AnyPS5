@@ -2,6 +2,7 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfObjectDumpExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfPrintStreamExports.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 
 #include <array>
 #include <cmath>
@@ -79,6 +80,23 @@ void TestGregorianDateTime() {
     RequireDate(-std::numeric_limits<double>::infinity(), {true, -3600000}, {highest, 0, lowest + 1, lowest, 2, 0, 0, 0, -60, 1});
 }
 
+void TestWholeMilliseconds() {
+    ProgramSdk::Use(ProgramSdk::Sdk900);
+    RequireDate(951868799999.0, {false, -12600000}, {2000, 1, 29, 59, 2, 23, 59, 59, -210, 0});
+    RequireDate(-1, {false, 0}, {1969, 11, 31, 364, 3, 23, 59, 59, 0, 0});
+    RequireDate(-0.75, {false, 0}, {1970, 0, 1, 0, 4, 0, 0, 0, 0, 0});
+    RequireDate(-86400000.5, {false, 0}, {1969, 11, 31, 364, 3, 0, 0, 0, 0, 0});
+    RequireDate(1735689599999.5, {false, 0}, {2024, 11, 31, 365, 2, 23, 59, 59, 0, 0});
+    RequireDate(8.64e15, {false, 0}, {275760, 8, 13, 256, 6, 0, 0, 0, 0, 0});
+    RequireDate(-8.64e15, {false, 0}, {-271821, 3, 20, 109, 2, 0, 0, 0, 0, 0});
+    for (const double ms : {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()})
+        RequireDate(ms, {true, -3600000}, {0, 0, 0, 0, 0, 0, 0, 0, -60, 1});
+    ProgramSdk::Use(ProgramSdk::Sdk300);
+    RequireDate(-0.75, {false, 0}, {1969, 11, 31, 364, 3, 23, 59, 59, 0, 0});
+    ProgramSdk::Use(ProgramSdk::Sdk800);
+    RequireDate(-0.75, {false, 0}, {1969, 11, 31, 364, 3, 23, 59, 59, 0, 0});
+}
+
 void TestBitVectorDump() {
     Stream stream;
     WTF::BitVector vector{std::uintptr_t{1} << 63 | 0b1011};
@@ -128,7 +146,9 @@ void TestFixedWidth() {
 
 int main() {
     try {
+        ProgramSdk::Install();
         TestGregorianDateTime();
+        TestWholeMilliseconds();
         TestBitVectorDump();
         TestMetaAllocatorHandleDump();
         TestMediaTime();

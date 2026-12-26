@@ -153,7 +153,7 @@ void TestThreads() {
 void TestCache() {
     TextBreakIteratorCache* cache = _ZN3WTF22TextBreakIteratorCache9singletonEv();
     Require(cache == _ZN3WTF22TextBreakIteratorCache9singletonEv(), "one cache");
-    Require(sizeof(*cache) == 80 && cache->buffer == cache->inlineBuffer && cache->capacity == 2 && !cache->size, "an empty cache with room for two");
+    Require(sizeof(cache->inlineBuffer) == 2 * 48 && cache->buffer == cache->inlineBuffer && cache->capacity == 2 && !cache->size, "an empty cache with room for two entries of the largest form");
 }
 
 }

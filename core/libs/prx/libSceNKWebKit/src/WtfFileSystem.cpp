@@ -59,6 +59,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfSystemExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/GuestFilesystemPrimitives.hpp"
@@ -210,6 +211,7 @@ bool APS5_VABI _ZN3WTF14FileSystemImpl18hardLinkOrCopyFileERKNS_6StringES3_(cons
 }
 
 bool APS5_VABI _ZN3WTF14FileSystemImpl8hardLinkERKNS_6StringES3_(const String& targetPath, const String& linkPath) {
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610) return false;
     const auto target = FileSystemRepresentation(targetPath);
     const auto link = FileSystemRepresentation(linkPath);
     return Data(target) && Data(link) && link_nid_postfix(Data(target), Data(link)) == 0;

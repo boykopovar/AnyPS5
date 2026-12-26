@@ -78,6 +78,7 @@
 
 #include "prx/libSceNKWebKit/include/WtfPrintStreamExports.hpp"
 
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <cstdarg>
@@ -111,7 +112,39 @@ const char* NameOf(WTF::ClockType type) {
     GuestFault_nid_no_patch(__func__);
 }
 
+const char* NameOfFlags(TypedArrayMode mode) {
+    switch (static_cast<std::uint8_t>(mode)) {
+    case 0x10:
+        return "FastTypedArray";
+    case 0x30:
+        return "OversizeTypedArray";
+    case 0x58:
+        return "WastefulTypedArray";
+    case 0x5a:
+        return "GrowableSharedWastefulTypedArray";
+    case 0x5b:
+        return "GrowableSharedAutoLengthWastefulTypedArray";
+    case 0x5c:
+        return "ResizableNonSharedWastefulTypedArray";
+    case 0x5d:
+        return "ResizableNonSharedAutoLengthWastefulTypedArray";
+    case 0x88:
+        return "DataViewMode";
+    case 0x8a:
+        return "GrowableSharedDataViewMode";
+    case 0x8b:
+        return "GrowableSharedAutoLengthDataViewMode";
+    case 0x8c:
+        return "ResizableNonSharedDataViewMode";
+    case 0x8d:
+        return "ResizableNonSharedAutoLengthDataViewMode";
+    default:
+        GuestFault_nid_no_patch(__func__);
+    }
+}
+
 const char* NameOf(TypedArrayMode mode) {
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616) return NameOfFlags(mode);
     switch (mode) {
     case TypedArrayMode::FastTypedArray:
         return "FastTypedArray";

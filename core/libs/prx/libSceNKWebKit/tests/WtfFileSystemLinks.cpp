@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -142,6 +143,10 @@ int main() {
 
     const auto hardLink = &_ZN3WTF14FileSystemImpl8hardLinkERKNS_6StringES3_;
     const auto inRoot = [](const char* name) { return Make(GuestPath("/nkwebkit-hard-link-or-copy", name)); };
+    ProgramSdk::Install();
+    ProgramSdk::Use(ProgramSdk::Sdk300);
+    Require(!hardLink(inRoot("source.bin"), inRoot("second.bin")) && !std::filesystem::exists(rootPath / "second.bin"));
+    ProgramSdk::Use(ProgramSdk::Sdk900);
     Require(hardLink(inRoot("source.bin"), inRoot("second.bin")));
     Require(std::filesystem::equivalent(rootPath / "source.bin", rootPath / "second.bin"));
     Require(!hardLink(inRoot("source.bin"), inRoot("existing.bin")));

@@ -67,6 +67,7 @@
  */
 
 #include "prx/libSceNKWebKit/include/WtfObjectDumpExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -144,14 +145,19 @@ void SetDate(WTF::GregorianDateTime& result, int year, int yearDay) {
     result.m_monthDay = WrappingAdd(yearDay, 1 - firstDayOfMonth[month]);
 }
 
-WTF::GregorianDateTime Make(double ms, WTF::LocalTimeOffset localTime) {
-    WTF::GregorianDateTime result;
+void SetDateAndTime(WTF::GregorianDateTime& result, double ms) {
     result.m_second = FloorModulo(ms, MsPerSecond, 60);
     result.m_minute = FloorModulo(ms, MsPerMinute, 60);
     result.m_hour = FloorModulo(ms, MsPerHour, 24);
     result.m_weekDay = WeekDay(ToInt(std::floor(ms / static_cast<double>(MsPerDay))));
     const int year = MsToYear(ms);
     SetDate(result, year, DayInYear(ms, year));
+}
+
+WTF::GregorianDateTime Make(double ms, WTF::LocalTimeOffset localTime) {
+    WTF::GregorianDateTime result{};
+    if (NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V616) SetDateAndTime(result, ms);
+    else if (std::isfinite(ms)) SetDateAndTime(result, std::trunc(ms));
     result.m_isDST = localTime.isDST;
     result.m_utcOffsetInMinute = static_cast<int>(localTime.offset / MsPerMinute);
     return result;

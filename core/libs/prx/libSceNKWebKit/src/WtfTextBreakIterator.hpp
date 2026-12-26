@@ -32,7 +32,7 @@ struct TextBreakIteratorCache {
     void* buffer;
     unsigned capacity;
     unsigned size;
-    alignas(8) unsigned char inlineBuffer[2 * 32];
+    alignas(8) unsigned char inlineBuffer[2 * 48];
 };
 
 static_assert(sizeof(NonSharedCharacterBreakIterator) == 8);
@@ -43,7 +43,7 @@ static_assert(offsetof(GraphemeClusterIteratorImpl, iterator) == 16);
 static_assert(offsetof(GraphemeClusterIteratorImpl, index) == 32);
 static_assert(offsetof(GraphemeClusterIteratorImpl, indexEnd) == 36);
 static_assert(sizeof(GraphemeClusterIterator) == 8);
-static_assert(sizeof(TextBreakIteratorCache) == 80);
+static_assert(sizeof(TextBreakIteratorCache) == 112);
 static_assert(offsetof(TextBreakIteratorCache, capacity) == 8);
 static_assert(offsetof(TextBreakIteratorCache, size) == 12);
 static_assert(offsetof(TextBreakIteratorCache, inlineBuffer) == 16);

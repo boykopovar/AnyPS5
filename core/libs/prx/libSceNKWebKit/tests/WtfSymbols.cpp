@@ -1,12 +1,14 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfSymbolExports.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 
 #include <cstring>
 #include <exception>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -141,6 +143,20 @@ void TestRegistry(SymbolRegistryType type) {
     Require(symbols[7].impl->refCount == 2 && !static_cast<RegisteredSymbolImpl*>(symbols[7].impl)->symbolRegistry, "symbols outlive the registry");
 }
 
+void TestRegistryWithoutType() {
+    const String key = Latin1("key");
+    for (const auto& [sdkVersion, flags] : {std::pair{ProgramSdk::Sdk300, 2u}, {ProgramSdk::Sdk800, 6u}, {ProgramSdk::Sdk900, 6u}}) {
+        ProgramSdk::Use(sdkVersion);
+        SymbolRegistry registry{};
+        registry.symbolType = SymbolRegistryType::PrivateSymbol;
+        {
+            const String symbol = _ZN3WTF14SymbolRegistry12symbolForKeyERKNS_6StringE(&registry, &key);
+            Require(static_cast<const RegisteredSymbolImpl*>(symbol.impl)->flags == flags, "the oldest registry ends before the type");
+        }
+        _ZN3WTF14SymbolRegistryD1Ev(&registry);
+    }
+}
+
 struct FreeCall {
     ExternalStringImpl* string{nullptr};
     void* buffer{nullptr};
@@ -213,11 +229,13 @@ void TestAdopt() {
 
 int main() {
     try {
+        ProgramSdk::Install();
         TestLayouts();
         TestSymbols();
         TestSymbolOwnerRelease();
         TestRegistry(SymbolRegistryType::PublicSymbol);
         TestRegistry(SymbolRegistryType::PrivateSymbol);
+        TestRegistryWithoutType();
         TestExternalStrings();
         TestAdopt();
     } catch (const std::exception& error) {

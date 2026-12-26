@@ -55,6 +55,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfSymbolExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <new>
 #include <stdexcept>
@@ -95,6 +96,10 @@ StringImpl& Checked(StringImpl* rep) {
 SymbolRegistry& Checked(SymbolRegistry* registry) {
     if (!registry) throw std::invalid_argument("null WTF::SymbolRegistry");
     return *registry;
+}
+
+bool HoldsPrivateSymbols(const SymbolRegistry& registry) {
+    return NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610 && registry.symbolType == SymbolRegistryType::PrivateSymbol;
 }
 
 StringImpl* OwnerOf(StringImpl& rep) {
@@ -153,7 +158,7 @@ String APS5_VABI _ZN3WTF14SymbolRegistry12symbolForKeyERKNS_6StringE(SymbolRegis
         result.entry->impl->refCount += 2;
         return String(result.entry->impl);
     }
-    const unsigned privacy = registry.symbolType == SymbolRegistryType::PrivateSymbol ? SymbolIsPrivate : 0;
+    const unsigned privacy = HoldsPrivateSymbols(registry) ? SymbolIsPrivate : 0;
     auto* symbol = CreateSymbolFor<RegisteredSymbolImpl>(*rep->impl, SymbolIsRegistered | privacy);
     symbol->symbolRegistry = &registry;
     *result.entry = KeyFor(symbol);

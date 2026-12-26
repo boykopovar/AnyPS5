@@ -1,10 +1,13 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 #include "prx/libc/include/Api.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <string>
 
@@ -131,21 +134,22 @@ static void TestNames() {
     Require(Log(&_ZN3WTF13printInternalERNS_11PrintStreamENS_9ClockTypeE, WTF::ClockType::Wall) == "<A[B:%s:Wall]A>");
     Require(Log(&_ZN3WTF13printInternalERNS_11PrintStreamENS_9ClockTypeE, WTF::ClockType::Monotonic) == "<A[B:%s:Monotonic]A>");
     Require(Log(&_ZN3WTF13printInternalERNS_11PrintStreamENS_9ClockTypeE, WTF::ClockType::Approximate) == "<A[B:%s:Approximate]A>");
-    const struct {
-        unsigned value;
-        const char* name;
-    } modes[] = {
-        {0, "FastTypedArray"},
-        {1, "OversizeTypedArray"},
-        {2, "WastefulTypedArray"},
-        {3, "DataViewMode"},
-    };
+    Require(Faults([] { Log(&_ZN3WTF13printInternalERNS_11PrintStreamENS_9ClockTypeE, static_cast<WTF::ClockType>(3)); }));
+}
+
+struct ModeName {
+    unsigned value;
+    const char* name;
+};
+
+static void TestTypedArrayModes(std::uint32_t sdkVersion, unsigned valueMask, std::initializer_list<ModeName> modes) {
+    ProgramSdk::Use(sdkVersion);
     unsigned known = 0;
     for (unsigned value = 0; value < 512; ++value) {
         const auto mode = static_cast<TypedArrayMode>(value);
         const char* expected = nullptr;
         for (const auto& entry : modes) {
-            if (entry.value == value) expected = entry.name;
+            if (entry.value == (value & valueMask)) expected = entry.name;
         }
         if (expected) {
             ++known;
@@ -154,8 +158,7 @@ static void TestNames() {
             Require(Faults([&] { Log(&_ZN3WTF13printInternalERNS_11PrintStreamEN3JSC14TypedArrayModeE, mode); }));
         }
     }
-    Require(known == 4);
-    Require(Faults([] { Log(&_ZN3WTF13printInternalERNS_11PrintStreamENS_9ClockTypeE, static_cast<WTF::ClockType>(3)); }));
+    Require(known == modes.size() * (512 / (std::min(valueMask, 511u) + 1)));
 }
 
 template<typename TMember>
@@ -244,10 +247,32 @@ static void TestConversions() {
     _ZN3WTF17StringPrintStreamD0Ev(stream);
 }
 
+static void TestTypedArrayModes() {
+    const std::initializer_list<ModeName> numbers = {{0, "FastTypedArray"}, {1, "OversizeTypedArray"}, {2, "WastefulTypedArray"}, {3, "DataViewMode"}};
+    TestTypedArrayModes(ProgramSdk::Sdk300, ~0u, numbers);
+    TestTypedArrayModes(ProgramSdk::Sdk800, ~0u, numbers);
+    TestTypedArrayModes(ProgramSdk::Sdk900, 0xff, {
+        {0x10, "FastTypedArray"},
+        {0x30, "OversizeTypedArray"},
+        {0x58, "WastefulTypedArray"},
+        {0x5a, "GrowableSharedWastefulTypedArray"},
+        {0x5b, "GrowableSharedAutoLengthWastefulTypedArray"},
+        {0x5c, "ResizableNonSharedWastefulTypedArray"},
+        {0x5d, "ResizableNonSharedAutoLengthWastefulTypedArray"},
+        {0x88, "DataViewMode"},
+        {0x8a, "GrowableSharedDataViewMode"},
+        {0x8b, "GrowableSharedAutoLengthDataViewMode"},
+        {0x8c, "ResizableNonSharedDataViewMode"},
+        {0x8d, "ResizableNonSharedAutoLengthDataViewMode"},
+    });
+}
+
 int main() {
+    ProgramSdk::Install();
     TestPrintf();
     TestValues();
     TestNames();
+    TestTypedArrayModes();
     TestLayout();
     TestStringPrintStream();
     TestConversions();
