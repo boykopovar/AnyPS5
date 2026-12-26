@@ -3560,6 +3560,10 @@ void verifyPlanBudget() {
     static_cast<void>(invocation->Capture(drawnMemory.MakeRuntime(drawn.context.userData, drawn.shader.codeAddress)));
     const auto afterPrepared = ShaderDiskCache::Totals();
     require(afterPrepared.planHits == beforePrepared.planHits + 1u && afterPrepared.planMisses == beforePrepared.planMisses && afterPrepared.planWrites == beforePrepared.planWrites && afterPrepared.misses == beforePrepared.misses && afterPrepared.writes == beforePrepared.writes && ResourcePlanTotals().reloads == beforePreparedTrim.reloads + 1u, "plan budget: a prepared shader's evicted plan did not reload from its own disk cache entry");
+    SetResourcePlanBudget(1u);
+    require(invocation->PlanReleased(), "plan budget: the reloaded plan of a prepared shader was not evicted");
+    invocation->LoadPlan();
+    require(!invocation->PlanReleased(), "plan budget: loading a released plan over the budget evicted it again");
     SetResourcePlanBudget(0u);
 }
 

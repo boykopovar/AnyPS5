@@ -83,9 +83,18 @@ std::shared_ptr<const ShaderSnapshot> ReadRawShader(std::uint64_t address, const
     static std::mutex cacheMutex;
     static auto& cache = *new std::list<std::shared_ptr<const ShaderSnapshot>>;
     static std::size_t cacheBytes = 0;
+    const auto lockCache = [&] {
+        std::unique_lock lock(cacheMutex, std::defer_lock);
+        if (GuestMemory::RefusingWaits()) {
+            if (!lock.try_lock()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+        } else {
+            lock.lock();
+        }
+        return lock;
+    };
     std::shared_ptr<const ShaderSnapshot> cached = retained != nullptr && retained->codeAddress == address && retained->header.empty() && !retained->code.empty() ? retained : nullptr;
     if (cached == nullptr) {
-        std::lock_guard lock(cacheMutex);
+        auto lock = lockCache();
         const auto found = std::find_if(cache.begin(), cache.end(), [address](const auto& entry) { return entry->codeAddress == address; });
         if (found != cache.end()) cached = *found;
     }
@@ -94,7 +103,7 @@ std::shared_ptr<const ShaderSnapshot> ReadRawShader(std::uint64_t address, const
         DrainShaderWrites(address, code.size());
         GuestMemory::FlushGpuWrites(address, code.size());
         if (GuestMemory::CompareMapped(address, code) == GuestMemory::Compare::Equal) {
-            std::lock_guard lock(cacheMutex);
+            auto lock = lockCache();
             const auto found = std::find(cache.begin(), cache.end(), cached);
             if (found != cache.end()) cache.splice(cache.begin(), cache, found);
             return cached;
@@ -122,7 +131,7 @@ std::shared_ptr<const ShaderSnapshot> ReadRawShader(std::uint64_t address, const
             const auto& last = decoded.instructions.back();
             snapshot.code.resize(last.programCounter / sizeof(std::uint32_t) + last.wordCount);
             auto result = std::make_shared<const ShaderSnapshot>(std::move(snapshot));
-            std::lock_guard lock(cacheMutex);
+            auto lock = lockCache();
             const auto found = std::find_if(cache.begin(), cache.end(), [address](const auto& entry) { return entry->codeAddress == address; });
             if (found != cache.end()) {
                 if ((*found)->code == result->code) {
@@ -206,7 +215,16 @@ bool RawGraphicsDrawnIn(std::uint64_t begin, std::uint64_t end) {
 
 namespace {
 
+std::unique_lock<std::mutex> LockPreparation(std::mutex& mutex) {
+    std::unique_lock lock(mutex, std::defer_lock);
+    if (!GuestMemory::RefusingWaits()) lock.lock();
+    else if (!lock.try_lock()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    return lock;
+}
+
 void AwaitRegisteredPreparation(PreparedShaders& prepared, std::unique_lock<std::mutex>& lock) {
+    if (prepared.pending && GuestMemory::RefusingWaits()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    if (prepared.pending) GuestMemory::NoteWaitPoint();
     if (prepared.pending) PrioritizeRegistrationPreparation(prepared);
     const HostStall::Scope stall(prepared.pending);
     prepared.settled.wait(lock, [&] { return !prepared.pending; });
@@ -1287,7 +1305,7 @@ std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(con
     auto& prepared = *snapshot.prepared;
     std::vector<PreparedShaderState::UserDataLink> candidates;
     {
-        std::lock_guard lock(prepared.mutex);
+        auto lock = LockPreparation(prepared.mutex);
         std::copy_if(prepared.userDataLinks.begin(), prepared.userDataLinks.end(), std::back_inserter(candidates), sameProgram);
     }
     std::shared_ptr<const UserDataCallSites> sites;
@@ -1320,7 +1338,7 @@ std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(con
     const auto& tableCalls = sites->tableCalls;
     PreparedShaderState::UserDataLink link{codeOffset, swappc.userDataBaseRegister, swappc.userDataCount, swappc.waveSize, sites, {}, {}, nullptr};
     const auto remember = [&](const PreparedShaderState::UserDataLink& retained) {
-        std::lock_guard lock(prepared.mutex);
+        auto lock = LockPreparation(prepared.mutex);
         auto& links = prepared.userDataLinks;
         if (retained.linked == nullptr && std::any_of(links.begin(), links.end(), sameProgram)) return;
         if (std::count_if(links.begin(), links.end(), sameProgram) >= static_cast<std::ptrdiff_t>(UserDataLinksPerProgram)) links.erase(std::find_if(links.begin(), links.end(), sameProgram));
@@ -1333,6 +1351,8 @@ std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(con
         remember(link);
         return std::make_shared<const PreparedShaderState::UserDataLink>(std::move(link));
     }
+    if (GuestMemory::RefusingWaits()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Callees);
+    GuestMemory::NoteWaitPoint();
     std::vector<std::vector<std::uint32_t>> callees;
     for (const auto& call : calls) {
         const auto address = addressOf(call);
@@ -1425,7 +1445,7 @@ bool PreparedShaderState::UserDataLink::Overlaps(std::uint64_t address, std::siz
 
 bool StageLinksUserDataCallees(const ShaderSnapshot& snapshot, std::size_t codeOffset) {
     if (!snapshot.prepared) return false;
-    std::lock_guard lock(snapshot.prepared->mutex);
+    auto lock = LockPreparation(snapshot.prepared->mutex);
     return std::any_of(snapshot.prepared->userDataLinks.begin(), snapshot.prepared->userDataLinks.end(), [&](const auto& link) {
         return link.codeOffset == codeOffset && ((link.linked != nullptr && !link.linked->code.empty()) || !link.callees.empty() || (link.sites != nullptr && (!link.sites->calls.empty() || !link.sites->tableCalls.empty())));
     });
@@ -1513,7 +1533,7 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
     const std::array<std::uint64_t, 5> siteKey{request.shader.codeAddress, codeHash, code.size(), static_cast<std::uint64_t>(swappc.userDataBaseRegister) << 32u | swappc.userDataCount, swappc.waveSize};
     std::shared_ptr<const Site> site;
     {
-        std::lock_guard lock(sitesMutex);
+        auto lock = LockPreparation(sitesMutex);
         if (const auto found = sites.find(siteKey); found != sites.end()) site = found->second;
     }
     if (site == nullptr) {
@@ -1527,12 +1547,14 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
             std::string refusal;
             decoded->mergeable = decoded->calls.size() >= 2u && ShaderRecompiler::TableCallSitesMergeable(decoded->program, decoded->calls, refusal);
         }
-        std::lock_guard lock(sitesMutex);
+        auto lock = LockPreparation(sitesMutex);
         if (sites.size() >= 1024u) sites.clear();
         site = sites.emplace(siteKey, std::move(decoded)).first->second;
     }
     const bool multiple = site->mergeable;
     if (!site->call.has_value() && !multiple) return nullptr;
+    if (GuestMemory::RefusingWaits()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Callees);
+    GuestMemory::NoteWaitPoint();
     const auto& readCall = multiple ? site->calls.front() : *site->call;
 #ifdef __APPLE__
     if (readCall.constantPointer && DriverDetail::RetargetPs5DriverMemory(*readCall.constantPointer) != *readCall.constantPointer) return nullptr;
@@ -1959,8 +1981,9 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
         source.shader.code = linked.code;
         source.context.linkedCallFallbacks = linked.fallbacks;
     }
-    std::unique_lock lock(snapshot.prepared->mutex);
-    if (deferPreparation && snapshot.prepared->pending) {
+    auto lock = LockPreparation(snapshot.prepared->mutex);
+    if (deferPreparation && snapshot.prepared->pending && !GuestMemory::RefusingWaits()) {
+        GuestMemory::NoteWaitPoint();
         PrioritizeRegistrationPreparation(*snapshot.prepared);
         auto& prepared = *snapshot.prepared;
         lock.unlock();
@@ -1992,6 +2015,8 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
             return std::move(*invocation);
         }
     }
+    if (GuestMemory::RefusingWaits()) PrepareSpeculatively(snapshot, codeOffset, source);
+    GuestMemory::NoteWaitPoint();
     NoteOwnPreparation(preparedAtUse);
     ReportPreparedAtUse(snapshot, source);
     lock.unlock();
@@ -2013,21 +2038,24 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
 
 std::shared_ptr<const ShaderRecompiler::ResourceCapture> CaptureInvocation(ShaderMemory& memory, const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& request, ShaderRecompiler::PreparedShaderInvocation& invocation, std::shared_ptr<const PreparedShaderState::UserDataLink>* linking) {
     const auto record = [&](std::vector<std::size_t>& offsets) {
-        std::lock_guard lock(snapshot.prepared->mutex);
+        auto lock = LockPreparation(snapshot.prepared->mutex);
         if (std::ranges::find(offsets, codeOffset) == offsets.end()) offsets.push_back(codeOffset);
     };
     ShaderRecompiler::NanSpeculationRetryScope retry(request.shader.codeAddress, static_cast<std::uint32_t>(request.shader.stage));
     const auto abandon = [&] { retry.Abandoned(); };
     while (true) {
         try {
+            if (GuestMemory::RefusingWaits() && invocation.PlanReleased()) LoadPlanSpeculatively(invocation);
             auto capture = memory.Capture(invocation);
             retry.Succeeded();
             return capture;
         } catch (const ShaderRecompiler::ConvertedSampleRequired&) {
             if (invocation.Request().context.convertedSamples) { abandon(); throw; }
+            if (GuestMemory::RefusingWaits()) { abandon(); GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation); }
             record(snapshot.prepared->convertedSamples);
         } catch (const ShaderRecompiler::LayerRowSamplesRequired&) {
             if (invocation.Request().context.layerRowSamples) { abandon(); throw; }
+            if (GuestMemory::RefusingWaits()) { abandon(); GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation); }
             record(snapshot.prepared->layerRowSamples);
         } catch (const ShaderRecompiler::NanSpeculationRetry&) {
             retry.Retried();
@@ -2350,6 +2378,8 @@ std::vector<PreparedShaders::Entry> PrepareRegistered(const ShaderSnapshot& snap
 }
 
 PreparedAtUse PrepareDeferredAbis(const ShaderSnapshot& snapshot, std::unique_lock<std::mutex>& lock) {
+    if (GuestMemory::RefusingWaits()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    GuestMemory::NoteWaitPoint();
     auto& prepared = *snapshot.prepared;
     if (prepared.deferredPreparing) {
         const HostStall::Scope stall;
@@ -2405,6 +2435,8 @@ PreparedAtUse PrepareDeferredAbis(const ShaderSnapshot& snapshot, std::unique_lo
 }
 
 std::optional<std::vector<const ShaderRecompiler::SourceHandle*>> StartDeferredAbisInBackground(const ShaderSnapshot& snapshot, std::unique_lock<std::mutex>& lock) {
+    if (GuestMemory::RefusingWaits()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    GuestMemory::NoteWaitPoint();
     auto& prepared = *snapshot.prepared;
     if (prepared.deferredPreparing) {
         lock.unlock();
@@ -2630,7 +2662,7 @@ public:
             if (pool == nullptr) continue;
             std::unique_lock lock(pool->mutex, std::try_to_lock);
             if (!lock.owns_lock()) return std::nullopt;
-            pending += pool->tasks.size() + pool->background.size() + pool->running;
+            pending += pool->tasks.size() + pool->background.size() + pool->idleTasks.size() + pool->running;
         }
         return pending;
     }
@@ -2696,6 +2728,24 @@ public:
         task();
     }
 
+    bool TrySubmit(std::function<void()>& task, bool budgeted, std::uint64_t program) {
+        std::unique_lock lock(mutex, std::try_to_lock);
+        if (!lock.owns_lock() || threads == 0 || closed) return false;
+        const auto sequence = submitted + 1;
+        const auto entry = unfinished.insert(sequence);
+        try {
+            tasks.push_back({std::move(task), nullptr, sequence, budgeted, program});
+        } catch (...) {
+            unfinished.erase(entry.first);
+            throw;
+        }
+        submitted = sequence;
+        if (program != 0) waitingPrograms.fetch_add(1, std::memory_order_relaxed);
+        lock.unlock();
+        ready.notify_one();
+        return true;
+    }
+
     void SubmitBackground(std::function<void()> task) {
         {
             std::unique_lock lock(mutex);
@@ -2707,6 +2757,28 @@ public:
             }
         }
         task();
+    }
+
+    bool TakesIdle() const {
+        return threads >= budgetedLimit + 2u;
+    }
+
+    bool SubmitIdle(std::function<void()> task) {
+        {
+            std::unique_lock lock(mutex, std::defer_lock);
+            if (!GuestMemory::RefusingWaits()) lock.lock();
+            else if (!lock.try_lock()) return false;
+            if (closed || !TakesIdle()) return false;
+            idleTasks.push_back({std::move(task)});
+        }
+        ready.notify_one();
+        return true;
+    }
+
+    void DropIdle() {
+        std::deque<Task> dropped;
+        std::lock_guard lock(mutex);
+        dropped.swap(idleTasks);
     }
 
     void Prioritize(const PreparedShaders& prepared) {
@@ -2757,6 +2829,8 @@ public:
             }
             std::ranges::move(background, std::back_inserter(dropped));
             background.clear();
+            std::ranges::move(idleTasks, std::back_inserter(dropped));
+            idleTasks.clear();
             idle.wait(lock, [&] { return tasks.empty() && running == 0; });
             joined.swap(workers);
         }
@@ -2842,6 +2916,7 @@ private:
         PerformanceTrace::BindThread("shader prepare", TraceThread::DefaultCapacity / 8);
         for (;;) {
             Task task;
+            bool fromIdle = false;
             {
                 std::unique_lock lock(pool.mutex);
                 auto next = pool.tasks.end();
@@ -2849,12 +2924,19 @@ private:
                 pool.ready.wait(lock, [&] {
                     next = std::ranges::find_if(pool.tasks, [&](const Task& queued) { return !queued.budgeted || pool.budgetedRunning < pool.budgetedLimit; });
                     fromBackground = !pool.background.empty() && (next == pool.tasks.end() || pool.foregroundRun >= ForegroundBeforeBackground);
-                    return fromBackground || next != pool.tasks.end() || (pool.closed && pool.tasks.empty());
+                    fromIdle = !pool.idleTasks.empty() && !pool.idleRunning && pool.tasks.empty() && pool.background.empty() && pool.budgetedRunning == 0;
+                    return fromBackground || fromIdle || next != pool.tasks.end() || (pool.closed && pool.tasks.empty());
                 });
                 if (fromBackground) {
                     task = std::move(pool.background.front());
                     pool.background.pop_front();
                     pool.foregroundRun = 0;
+                } else if (fromIdle) {
+                    task = std::move(pool.idleTasks.front());
+                    pool.idleTasks.pop_front();
+                    pool.idleRunning = true;
+                    task.sequence = ++pool.submitted;
+                    pool.unfinished.insert(task.sequence);
                 } else if (next == pool.tasks.end()) {
                     liveWorkers.fetch_sub(1, std::memory_order_acq_rel);
                     return nullptr;
@@ -2877,9 +2959,10 @@ private:
                 std::lock_guard lock(pool.mutex);
                 --pool.running;
                 if (budgeted) --pool.budgetedRunning;
+                if (fromIdle) pool.idleRunning = false;
                 pool.unfinished.erase(sequence);
                 pool.disown(prepared, sequence);
-                drained = pool.tasks.empty() && pool.background.empty() && pool.running == 0;
+                drained = pool.tasks.empty() && pool.background.empty() && pool.idleTasks.empty() && pool.running == 0;
                 pool.idle.notify_all();
             }
             if (budgeted) pool.ready.notify_all();
@@ -2904,6 +2987,8 @@ private:
     std::deque<Task> tasks;
     std::atomic<std::size_t> waitingPrograms{0};
     std::deque<Task> background;
+    std::deque<Task> idleTasks;
+    bool idleRunning = false;
     unsigned foregroundRun = 0;
     std::vector<Worker> workers;
     unsigned threads = 0;
@@ -3048,6 +3133,114 @@ void PrioritizeLibraryPrebuilds(std::span<const std::uint64_t> programs) {
 
 void SubmitComputePrebuild(std::function<void()> task) {
     RegistrationPreparePool::Prebuild().Submit(std::move(task), nullptr, true);
+}
+
+bool SubmitIdleComputePrebuild(std::function<void()> task) {
+    return RegistrationPreparePool::Prebuild().SubmitIdle(std::move(task));
+}
+
+bool IdleComputePrebuildsPossible() {
+    const auto* pool = RegistrationPreparePool::ExistingPrebuild();
+    return pool == nullptr || pool->TakesIdle();
+}
+
+void DropIdleComputePrebuilds() {
+    if (auto* pool = RegistrationPreparePool::ExistingPrebuild()) pool->DropIdle();
+}
+
+bool TrySubmitComputePrebuild(std::function<void()> task) {
+    auto* pool = RegistrationPreparePool::ExistingPrebuild();
+    return pool != nullptr && pool->TrySubmit(task, true, 0);
+}
+
+void StartSkippedDispatchPrebuilds() {
+    if (SkippedDispatchPrebuildEnabled()) static_cast<void>(RegistrationPreparePool::Prebuild());
+}
+
+namespace {
+thread_local SpeculativePreparation* speculativePreparation = nullptr;
+}
+
+SpeculativePreparation::SpeculativePreparation(Admit admit, std::function<void()> started, std::shared_ptr<const void> owner) : admit(std::move(admit)), started(std::move(started)), owner(std::move(owner)), previous(std::exchange(speculativePreparation, this)) {}
+
+SpeculativePreparation::~SpeculativePreparation() {
+    speculativePreparation = previous;
+}
+
+namespace {
+
+std::size_t SpeculativeBytes(const ShaderRecompiler::RecompileRequest& source) {
+    std::size_t bytes = source.shader.code.size() * sizeof(std::uint32_t) + source.shader.header.size() + source.context.userData.size() * sizeof(std::uint32_t) + source.context.linkedCallFallbacks.size() * sizeof(std::uint32_t);
+    for (const auto& region : source.context.memory) bytes += region.bytes.size();
+    if (source.graphics) {
+        for (const auto& program : source.graphics->linkedPrograms) bytes += program.binary.code.size() * sizeof(std::uint32_t) + program.binary.header.size() + program.userData.size() * sizeof(std::uint32_t);
+    }
+    return bytes;
+}
+
+}
+
+void PrepareSpeculatively(const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& source) {
+    auto* speculative = speculativePreparation;
+    auto* pool = RegistrationPreparePool::ExistingPrebuild();
+    if (speculative == nullptr || pool == nullptr) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    auto& prepared = *snapshot.prepared;
+    if (std::ranges::find(prepared.speculating, codeOffset) != prepared.speculating.end() || std::ranges::find(prepared.speculationFailed, codeOffset) != prepared.speculationFailed.end()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    auto ticket = speculative->admit(SpeculativeBytes(source));
+    if (ticket == nullptr) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    std::shared_ptr<const OwnedRecompileRequest> owned = OwnRecompileRequest(source, source.context.memory);
+    std::function<void()> task = [prepared = snapshot.prepared, codeOffset, owned, ticket = std::move(ticket), started = speculative->started, owner = speculative->owner] {
+        std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
+        try {
+            if (started) started();
+            handle = PrepareShaderWithDiagnostics(owned->request);
+        } catch (...) {
+            handle = nullptr;
+        }
+        try {
+            std::lock_guard lock(prepared->mutex);
+            if (handle == nullptr) {
+                prepared->speculationFailed.push_back(codeOffset);
+            } else if (std::ranges::none_of(prepared->entries, [&](const auto& entry) { return entry.codeOffset == codeOffset && entry.handle->artifact == handle->artifact; })) {
+                prepared->entries.push_back({codeOffset, std::move(handle)});
+            }
+            std::erase(prepared->speculating, codeOffset);
+        } catch (...) {
+        }
+    };
+    prepared.speculating.push_back(codeOffset);
+    bool submitted = false;
+    try {
+        submitted = pool->TrySubmit(task, false, source.shader.codeAddress);
+    } catch (...) {
+        std::erase(prepared.speculating, codeOffset);
+        throw;
+    }
+    if (!submitted) {
+        std::erase(prepared.speculating, codeOffset);
+        GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    }
+    throw DrawCompilePending("the program is being prepared in the background for a speculative capture");
+}
+
+void LoadPlanSpeculatively(const ShaderRecompiler::PreparedShaderInvocation& invocation) {
+    auto* speculative = speculativePreparation;
+    auto* pool = RegistrationPreparePool::ExistingPrebuild();
+    if (speculative == nullptr || pool == nullptr) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    const auto& source = invocation.Request();
+    auto ticket = speculative->admit(SpeculativeBytes(source));
+    if (ticket == nullptr) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    std::shared_ptr<const OwnedRecompileRequest> owned = OwnRecompileRequest(source, source.context.memory);
+    std::function<void()> task = [owned, rebound = invocation.Rebound(owned->request), ticket = std::move(ticket), started = speculative->started, owner = speculative->owner] {
+        try {
+            if (started) started();
+            rebound.LoadPlan();
+        } catch (...) {
+            return;
+        }
+    };
+    if (!pool->TrySubmit(task, false, source.shader.codeAddress)) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    throw DrawCompilePending("the resource plan is being loaded in the background for a speculative capture");
 }
 
 void AwaitLibraryPrebuilds() {

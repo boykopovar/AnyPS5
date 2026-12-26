@@ -148,7 +148,9 @@ bool DrawFinisher::Overlap() {
 
 bool DrawFinisher::PendingOverlaps(std::uint64_t begin, std::uint64_t end) {
     if (!Busy() || !DrawThreadFlag(FinisherProducerBit)) return false;
-    std::lock_guard lock(mutex);
+    std::unique_lock lock(mutex, std::defer_lock);
+    if (!GuestMemory::RefusingWaits()) lock.lock();
+    else if (!lock.try_lock()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::PendingWrite);
     for (const auto& held : pending) {
         if (held.unknown) return true;
         for (const auto& [first, last] : held.writes) {
@@ -818,6 +820,8 @@ void DrawPipeline::countDrain(DrainReason reason, std::uint32_t opcode, std::chr
 void DrawPipeline::DrainWrites(std::span<const Range> ranges, DrainReason reason, std::uint32_t opcode, const char* site) {
     static const bool whole = std::getenv("APS5_PIPELINE_WHOLE_DRAINS") != nullptr;
     if (whole) return Drain(reason, opcode, site);
+    if (GuestMemory::RefusingWaits()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Drain);
+    GuestMemory::NoteWaitPoint();
     countDrainRequest(reason, opcode);
     const bool finisherBusy = DrawFinisher::Busy() && !DrawFinisher::OnFinisherThread();
     if ((finisherBusy || Busy()) && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw pipeline drain under the GPU lock (reason " + std::to_string(static_cast<unsigned>(reason)) + ", opcode " + std::to_string(opcode) + ")");
@@ -846,6 +850,8 @@ void DrawPipeline::DrainWrites(std::span<const Range> ranges, DrainReason reason
 }
 
 void DrawPipeline::Drain(DrainReason reason, std::uint32_t opcode, const char* site) {
+    if (GuestMemory::RefusingWaits()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Drain);
+    GuestMemory::NoteWaitPoint();
     countDrainRequest(reason, opcode);
     const bool finisherBusy = DrawFinisher::Busy() && !DrawFinisher::OnFinisherThread();
     if ((finisherBusy || Busy()) && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw pipeline drain under the GPU lock (reason " + std::to_string(static_cast<unsigned>(reason)) + ", opcode " + std::to_string(opcode) + ")");
@@ -1079,7 +1085,9 @@ bool DrawPipeline::OverlapsAny(std::span<const std::pair<std::uint64_t, std::uin
 bool DrawPipeline::Overlaps(std::uint64_t address, std::size_t bytes) {
     const auto end = address + bytes;
     if (DrawFinisher::Overlap() && DrawFinisher::Get().PendingOverlaps(address, end)) return true;
-    std::lock_guard lock(mutex);
+    std::unique_lock lock(mutex, std::defer_lock);
+    if (!GuestMemory::RefusingWaits()) lock.lock();
+    else if (!lock.try_lock()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::PendingWrite);
     for (const auto& [range, count] : queuedWrites) {
         if (address < range.second && range.first < end) return true;
     }

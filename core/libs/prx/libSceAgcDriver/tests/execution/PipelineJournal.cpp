@@ -472,6 +472,7 @@ void BackgroundCreateFallback(AgcDriver::VulkanDevice& device) {
     Require(inFlight.size() == 1, "the device listed " + std::to_string(inFlight.size()) + " compute pipeline builds in flight instead of the blocked one");
     Require(inFlight[0].words == shader.spirv.size() && inFlight[0].program == address && inFlight[0].ahead && inFlight[0].started <= std::chrono::steady_clock::now(),
             "the compute pipeline build in flight does not name the blocked build's SPIR-V size, program and origin");
+    Require(device.PrebuildComputePipeline(shader, address) == VulkanDevice::ComputePrebuildOutcome::Pending, "an in-progress build was reported as a resident pipeline");
     device.Dispatch(shader, 1, 1, 1, {}, address);
     device.WaitIdle();
     Require(prebuild.get(), "the background pipeline did not report the injected failure");

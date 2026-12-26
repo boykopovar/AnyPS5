@@ -3394,9 +3394,10 @@ void materializeCapture(ResourceCapture& capture, const SrtRuntime& runtime, boo
 
 static std::shared_ptr<ResourceCapture> captureResources(const RecompileRequest& request, const SrtRuntime& runtime);
 
-static std::shared_ptr<ResourceCapture> captureBindlessBorder(const RecompileRequest& request, const SrtRuntime& runtime, std::shared_ptr<ResourceCapture> capture) {
+static std::shared_ptr<ResourceCapture> captureBindlessBorder(const RecompileRequest& request, const SrtRuntime& runtime, std::shared_ptr<ResourceCapture> capture, bool readyOnly = false) {
     materializeCapture(*capture, runtime, BindlessLowering(request));
     if (!BindlessBorderFallback(request, *capture->plan, capture->snapshot)) return capture;
+    if (readyOnly) return nullptr;
     auto fallback = captureResources(WithoutBindlessImages(request), runtime);
     fallback->bindlessBorderSource = std::move(capture->source);
     return fallback;
@@ -3505,17 +3506,38 @@ std::optional<PreparedShaderInvocation> PreparedShaderInvocation::TryCreate(cons
     return PreparedShaderInvocation(request, handle);
 }
 
-std::shared_ptr<const ResourceCapture> PreparedShaderInvocation::Capture(const SrtRuntime& runtime) const {
+std::shared_ptr<const ResourceCapture> PreparedShaderInvocation::Capture(const SrtRuntime& runtime, bool readyOnly) const {
     const ScopedGcnGuestShadersOverride gcnOverride(handle->gcnGuestShaders);
     return retryWithoutNanSpeculation(request, [&] {
         throwInjectedNanFailure(request);
         auto capture = std::make_shared<ResourceCapture>();
         capture->runtimeBufferDescriptors = request.target.runtimeBufferDescriptors;
         capture->source = handle->source;
+        if (readyOnly) {
+            {
+                std::unique_lock lock(handle->source->mutex, std::try_to_lock);
+                if (!lock.owns_lock() || handle->source->plan == nullptr) return std::shared_ptr<ResourceCapture>{};
+                handle->source->runtimeCaptured = true;
+                handle->source->planUsed = resourcePlans().clock.fetch_add(1, std::memory_order_relaxed) + 1u;
+                capture->plan = handle->source->plan;
+            }
+            return captureBindlessBorder(request, runtime, std::move(capture), true);
+        }
         capture->plan = acquirePlan(request, handle->source, true, handle.get());
         trimResourcePlansOverBudget();
         return captureBindlessBorder(request, runtime, std::move(capture));
     });
+}
+
+bool PreparedShaderInvocation::PlanReleased() const {
+    std::unique_lock lock(handle->source->mutex, std::try_to_lock);
+    return lock.owns_lock() && handle->source->plan == nullptr;
+}
+
+void PreparedShaderInvocation::LoadPlan() const {
+    const ScopedGcnGuestShadersOverride gcnOverride(handle->gcnGuestShaders);
+    const auto plan = acquirePlan(request, handle->source, false, handle.get());
+    trimResourcePlansOverBudget();
 }
 
 std::shared_ptr<const RecompileResult> PreparedShaderInvocation::Materialize(const ResourceCapture& capture) const {

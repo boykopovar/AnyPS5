@@ -3857,10 +3857,10 @@ struct PipelineWaitClockPause {
 };
 }
 
-void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress, bool background) {
+VulkanDevice::ComputePrebuildOutcome VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress, ComputePrebuildOptions options) {
     std::optional<ComputePipelineKey> key;
     const auto settle = [&](bool failed) {
-        if (!background || !key || key->identity.Empty()) return;
+        if (!options.background || !options.settleAhead || !key || key->identity.Empty()) return;
         std::lock_guard pipelines(state->computePipelinesMutex);
         state->computePipelinesQueued.erase(*key);
         if (failed) state->computePipelinesFailed.insert(*key);
@@ -3871,21 +3871,27 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
         key = ComputePipelineKey::Of(shader, pushStages != 0);
         if (shader.spirv.size() < 5 || shader.spirv.Magic() != 0x07230203u) {
             settle(true);
-            return;
+            return ComputePrebuildOutcome::Failed;
         }
         ShaderRecompiler::RuntimeAbi::RequireVersion(shader.runtimeAbiVersion);
         const auto context = graphicsContext();
         if (context.descriptorCache == nullptr || (pushStages != 0 && state->properties.limits.maxPushConstantsSize < Graphics::ComputePushConstantBytes)) {
             settle(true);
-            return;
+            return ComputePrebuildOutcome::Failed;
         }
-        if (HasComputePipeline(shader)) {
+        const auto existing = [&]() -> std::optional<ComputePrebuildOutcome> {
+            std::lock_guard pipelines(state->computePipelinesMutex);
+            if (state->computePipelines.contains(*key)) return ComputePrebuildOutcome::Present;
+            if (options.background && state->computePipelinesBuilding.contains(*key)) return ComputePrebuildOutcome::Pending;
+            return std::nullopt;
+        };
+        if (const auto outcome = existing()) {
             settle(false);
-            return;
+            return *outcome;
         }
         std::optional<CompileBudget::Hold> hold;
         std::optional<CompileMemory::Background> admission;
-        if (background) {
+        if (options.background) {
             const auto stop = state->prebuildStop.get_token();
             hold.emplace(BackgroundCompileBudget(state->driverId), shader.spirv.size() * sizeof(std::uint32_t), stop);
             {
@@ -3903,26 +3909,32 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
                 } waiting{*state, *key};
                 admission.emplace(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t), stop, [&] { waiting.Blocked(); });
             }
-            if (stop.stop_requested() || HasComputePipeline(shader)) {
+            if (stop.stop_requested()) {
                 settle(false);
-                return;
+                return ComputePrebuildOutcome::Pending;
+            }
+            if (const auto outcome = existing()) {
+                settle(false);
+                return *outcome;
             }
             if (!admission->Admitted()) {
                 settle(true);
-                return;
+                return ComputePrebuildOutcome::Pending;
             }
         }
         const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
-        const auto previous = std::exchange(buildingAhead, background);
-        std::shared_ptr<ComputePipelineObjects> built;
+        const auto previous = std::exchange(buildingAhead, options.background);
+        auto outcome = ComputePrebuildOutcome::Failed;
         try {
-            built = computePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushStages, programAddress);
+            const auto built = computePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushStages, programAddress, options.background ? &outcome : nullptr);
+            if (!options.background && built != nullptr) outcome = ComputePrebuildOutcome::Built;
         } catch (...) {
             buildingAhead = previous;
             throw;
         }
         buildingAhead = previous;
-        settle(built == nullptr);
+        settle(outcome == ComputePrebuildOutcome::Failed);
+        return outcome;
     } catch (...) {
         settle(true);
         throw;
@@ -4000,6 +4012,7 @@ void VulkanDevice::PrepareForReplacement() {
         state->journalReplay->Wait();
         state->journalReplay.reset();
     }
+    DriverDetail::DropIdleComputePrebuilds();
     state->prebuildStop.request_stop();
     DriverDetail::AwaitLibraryPrebuilds();
     Graphics::FlushCachedTextures(state->device);
@@ -7818,7 +7831,7 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     return pipeline;
 }
 
-std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress) {
+std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress, ComputePrebuildOutcome* prebuild) {
     const auto pipelineKey = ComputePipelineKey::Of(shader, pushStages != 0);
     std::promise<std::shared_ptr<ComputePipelineObjects>> building;
     while (!pipelineKey.identity.Empty()) {
@@ -7837,8 +7850,10 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
             firstUse = ComputeFirstUse(state->computeFirstUses, state->probingFloatControls, pipelineKey, resident != nullptr ? "hit" : create ? "create" : "wait");
         }
         TraceComputeFirstUse(pipelineKey, firstUse);
+        if (prebuild != nullptr && !create) *prebuild = resident != nullptr ? ComputePrebuildOutcome::Present : ComputePrebuildOutcome::Pending;
         if (resident != nullptr) return resident;
         if (create) break;
+        if (prebuild != nullptr) return nullptr;
         computePipelinesJoined.fetch_add(1, std::memory_order_relaxed);
         const PipelineWaitClockPause pause;
         const CompileBudget::Idle slot;
@@ -7887,6 +7902,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
     } catch (...) {
         return finish(nullptr, std::current_exception());
     }
+    if (prebuild != nullptr && objects != nullptr) *prebuild = ComputePrebuildOutcome::Built;
     return finish(std::move(objects), nullptr);
 }
 
