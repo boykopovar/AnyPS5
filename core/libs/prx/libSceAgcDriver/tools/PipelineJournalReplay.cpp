@@ -70,6 +70,8 @@ const char* ReplayStatusName(AgcDriver::Graphics::ComputePipelineReplayStatus st
     switch (status) {
     case AgcDriver::Graphics::ComputePipelineReplayStatus::Built: return "built";
     case AgcDriver::Graphics::ComputePipelineReplayStatus::Present: return "present";
+    case AgcDriver::Graphics::ComputePipelineReplayStatus::Building: return "building";
+    case AgcDriver::Graphics::ComputePipelineReplayStatus::Empty: return "empty";
     case AgcDriver::Graphics::ComputePipelineReplayStatus::MemoryRefused: return "memory_refused";
     case AgcDriver::Graphics::ComputePipelineReplayStatus::Cancelled: return "cancelled";
     case AgcDriver::Graphics::ComputePipelineReplayStatus::Skipped: return "skipped";
