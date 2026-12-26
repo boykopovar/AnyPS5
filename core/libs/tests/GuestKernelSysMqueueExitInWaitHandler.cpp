@@ -5,6 +5,7 @@
 #include "prx/libkernel_sys/include/Api.hpp"
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -12,12 +13,13 @@
 #include <string_view>
 #include <thread>
 
+extern "C" std::size_t MqueueLiveQueuesForTest_nid_no_patch();
+
 static constexpr int SigUsr1 = 30;
 static constexpr int GuestORdwr = 0x0002;
 static constexpr int GuestOCreat = 0x0200;
 static constexpr int MessageCapacity = 16;
 static constexpr auto Limit = std::chrono::seconds(5);
-static constexpr auto Settle = std::chrono::milliseconds(150);
 
 static int queue = -1;
 static std::atomic<bool> handlerEntered{false};
@@ -38,12 +40,6 @@ static void Await(const std::atomic<bool>& flag, const char* what) {
     }
 }
 
-static GuestTimespec FromNow(std::chrono::milliseconds delay) {
-    const auto when = std::chrono::system_clock::now() + delay;
-    const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(when.time_since_epoch()).count();
-    return {nanoseconds / 1000000000, nanoseconds % 1000000000};
-}
-
 static void APS5_VABI ExitingHandler(int, void*) {
     handlerEntered.store(true);
     while (!handlerMayExit.load()) std::this_thread::yield();
@@ -55,27 +51,34 @@ struct Receiver {
     std::atomic<bool> started{false};
     std::atomic<std::int64_t> received{-2};
     char data = 0;
-    bool timed = false;
-    GuestTimespec deadline{};
 };
 
 static void* APS5_VABI Receive(void* opaque) {
     auto& receiver = *static_cast<Receiver*>(opaque);
     char buffer[MessageCapacity]{};
     receiver.started.store(true);
-    const GuestTimespec* deadline = receiver.timed ? &receiver.deadline : nullptr;
-    const auto length = kmq_timedreceive_nid_postfix(queue, buffer, sizeof(buffer), nullptr, deadline);
+    const auto length = kmq_timedreceive_nid_postfix(queue, buffer, sizeof(buffer), nullptr, nullptr);
     receiver.data = buffer[0];
     receiver.received.store(length);
     return nullptr;
 }
 
-static void StartReceiver(Receiver& receiver, bool timed) {
-    receiver.timed = timed;
-    if (timed) receiver.deadline = FromNow(std::chrono::milliseconds(2000));
+static void StartReceiver(Receiver& receiver) {
     Check(scePthreadCreate(&receiver.thread, nullptr, Receive, &receiver, "mqueue waiter") == 0, "create the receiver");
     Await(receiver.started, "the receiver did not start");
-    std::this_thread::sleep_for(Settle);
+    const auto deadline = std::chrono::steady_clock::now() + Limit;
+    while (receiver.thread->waitCount.load() == 0) {
+        Check(std::chrono::steady_clock::now() < deadline, "the receiver did not enter the wait");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+static void AwaitReceived(Receiver& receiver, const char* what) {
+    const auto deadline = std::chrono::steady_clock::now() + Limit;
+    while (receiver.received.load() == -2) {
+        Check(std::chrono::steady_clock::now() < deadline, what);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 }
 
 static void EnterHandler(Receiver& receiver) {
@@ -102,28 +105,29 @@ static void Join(Receiver& receiver) {
 static void Queued() {
     Receiver exiting;
     Receiver waiting;
-    StartReceiver(exiting, false);
-    StartReceiver(waiting, true);
+    StartReceiver(exiting);
+    StartReceiver(waiting);
     EnterHandler(exiting);
     ExitFromHandler(exiting);
     Check(kmq_timedsend_nid_postfix(queue, "Q", 1, 0, nullptr) == 0, "send");
-    Join(waiting);
+    AwaitReceived(waiting, "the next waiter did not get the message");
     Check(waiting.received.load() == 1 && waiting.data == 'Q', "the next waiter did not get the message");
+    Join(waiting);
     Join(exiting);
 }
 
 static void Signaled() {
     Receiver exiting;
     Receiver waiting;
-    StartReceiver(exiting, false);
-    StartReceiver(waiting, true);
+    StartReceiver(exiting);
+    StartReceiver(waiting);
     EnterHandler(exiting);
     Check(kmq_timedsend_nid_postfix(queue, "S", 1, 0, nullptr) == 0, "send");
-    std::this_thread::sleep_for(Settle);
     Check(exiting.received.load() == -2, "the exiting waiter returned from the wait before exit");
     ExitFromHandler(exiting);
-    Join(waiting);
+    AwaitReceived(waiting, "a message taken by an exiting waiter was lost");
     Check(waiting.received.load() == 1 && waiting.data == 'S', "a message taken by an exiting waiter was lost");
+    Join(waiting);
     Join(exiting);
 }
 
@@ -140,5 +144,6 @@ int main(int argc, char** argv) {
     else Check(false, "a known case name");
     Check(close_nid_postfix(queue) == 0, "close the queue");
     Check(kmq_unlink_nid_postfix(name.c_str()) == 0, "unlink the queue");
+    Check(MqueueLiveQueuesForTest_nid_no_patch() == 0, "the abandoned waiter kept its queue alive");
     return 0;
 }
