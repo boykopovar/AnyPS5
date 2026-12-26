@@ -92,7 +92,7 @@ bool SameColor(const Color& a, const Color& b, const char* function) {
     if (!IsColorOf610() && (a.m_colorAndFlags >> 48) != (b.m_colorAndFlags >> 48)) return false;
     const StoredColor610 first = ReadStored(a, function);
     const StoredColor610 second = ReadStored(b, function);
-    const bool isMissingEqual = !IsColorOf610();
+    const bool isMissingEqual = NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616;
     const auto same = [isMissingEqual](float x, float y) { return x == y || (isMissingEqual && std::isnan(x) && std::isnan(y)); };
     return first.colorSpace == second.colorSpace && std::equal(std::begin(first.components), std::end(first.components), std::begin(second.components), same);
 }
