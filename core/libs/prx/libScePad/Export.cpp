@@ -94,10 +94,14 @@ int VrHandleFor(int port, int type) {
     return PAD_VR_HANDLE + port * PAD_VR_PORT_TYPE_COUNT + (type - PAD_PORT_TYPE_VR_FIRST);
 }
 
-int VrSlotOf(int handle) {
+int VrSlotIndex(int handle) {
     if (handle < PAD_VR_HANDLE || handle >= PAD_VR_HANDLE + PAD_MAX_CONTROLLERS * PAD_VR_PORT_TYPE_COUNT) return -1;
-    const int slot = handle - PAD_VR_HANDLE;
-    return g_vrOpened[slot] ? slot : -1;
+    return handle - PAD_VR_HANDLE;
+}
+
+int VrSlotOf(int handle) {
+    const int slot = VrSlotIndex(handle);
+    return slot >= 0 && g_vrOpened[slot] ? slot : -1;
 }
 
 bool VrHandle(int handle) {
@@ -184,10 +188,7 @@ static_assert(sizeof(PadMotionSensorPosition) == 12);
 extern "C" {
 
 int APS5_VABI scePadClose_nid_postfix(int handle) {
- if (VrHandle(handle)) {
-  g_vrOpened[VrSlotOf(handle)] = false;
-  return PAD_OK;
- }
+ if (const int slot = VrSlotIndex(handle); slot >= 0 && g_vrOpened[slot].exchange(false)) return PAD_OK;
  if (RemoteHandle(handle)) {
   g_remoteOpened = false;
   return PAD_OK;
@@ -689,7 +690,7 @@ int APS5_VABI scePadVrControllerReadState(int handle, PadVrControllerData* state
  const bool copied = GuestCopyOut_nid_no_patch(state, &rest, sizeof(rest));
  errno = savedErrno;
  if (!copied) return PAD_ERROR_INVALID_ARG;
- return VrHandle(handle) ? PAD_OK : VrControllerHandleStatus();
+ return Pad::IsInitialized() && VrHandle(handle) ? PAD_OK : VrControllerHandleStatus();
 }
 
 int APS5_VABI scePadVrControllerSetTriggerEffect(std::int32_t handle, const PadVrTriggerEffect* effect) {

@@ -16,6 +16,7 @@ namespace {
 constexpr int kInvalidArg = static_cast<int>(0x80920001u);
 constexpr int kInvalidHandle = static_cast<int>(0x80920003u);
 constexpr int kAlreadyOpened = static_cast<int>(0x80920004u);
+constexpr int kNotInitialized = static_cast<int>(0x80920005u);
 constexpr int kNoHandle = static_cast<int>(0x80920008u);
 constexpr int kInvalidUserId = static_cast<int>(0x809b0001u);
 constexpr int kInvalidPortIndex = static_cast<int>(0x809b0003u);
@@ -54,6 +55,11 @@ void ClosedGate() {
 
 void OpenGate() {
     EnterTitle(kVillageAttribute3, "guest_pad_vr_ports_open_");
+    const int early = scePadOpen_nid_postfix(kUser, 3, 0, nullptr);
+    Require(early > 0);
+    PadVrControllerData earlyState;
+    Require(scePadVrControllerReadState(early, &earlyState) == kNotInitialized);
+    Require(scePadClose_nid_postfix(early) == PAD_OK);
     Require(scePadInit_nid_postfix() == PAD_OK);
     for (const int type : {3, 4}) {
         Require(scePadGetHandle(kUser, type, 0) == kNoHandle);
