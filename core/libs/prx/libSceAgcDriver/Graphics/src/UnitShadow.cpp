@@ -22,6 +22,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 
 namespace AgcDriver::Graphics {
@@ -713,6 +714,10 @@ std::uint64_t PublishedAddressBytes() {
     return Stats().publishedBytes[static_cast<std::size_t>(PublishReason::Address)].load(std::memory_order_relaxed);
 }
 
+std::uint64_t PublishedUnwatchedBytes() {
+    return Stats().publishedBytes[static_cast<std::size_t>(PublishReason::Unwatched)].load(std::memory_order_relaxed);
+}
+
 bool ShadowVerify() {
     static const bool verify = std::getenv("APS5_SHADOW_VERIFY") != nullptr;
     return verify;
@@ -1074,6 +1079,7 @@ void MarkShadowed(const HostImport& import, std::span<const ShadowedRange> range
         if (shadow == nullptr) return;
         const auto present = Recorder::Presents();
         bool changesLive = false;
+        std::set<std::uint64_t> handed;
         for (const auto& [begin, end, slab] : ranges) {
             if (end <= begin) continue;
             bytes += end - begin;
@@ -1088,19 +1094,21 @@ void MarkShadowed(const HostImport& import, std::span<const ShadowedRange> range
                 const auto from = static_cast<std::uint32_t>(std::max(begin, shadow->UnitBegin(unit)) - shadow->UnitBegin(unit));
                 const auto to = static_cast<std::uint32_t>(std::min(end, shadow->UnitBegin(unit + 1)) - shadow->UnitBegin(unit));
                 auto& produced = shadow->produced[unit];
-                const bool live = shadow->Live(unit);
-                if (!live) produced.clear();
+                if (watched || handed.insert(unit).second) {
+                    const bool live = shadow->Live(unit);
+                    if (!live) produced.clear();
+                    if (watched && !live) ++shadow->liveUnits;
+                    if (!watched && live) --shadow->liveUnits;
+                    changesLive = changesLive || live != watched;
+                }
                 AddProducedSpan(produced, from, to);
-                if (watched && !live) ++shadow->liveUnits;
-                if (!watched && live) --shadow->liveUnits;
-                changesLive = changesLive || live != watched;
-                if (!watched) appendProduced(*shadow, unit, copies, stored, storedBytes);
                 shadow->generation[unit] = generation;
                 shadow->published[unit] = 0;
                 shadow->DirtySlab(unit);
                 current->lastUse = present;
             }
         }
+        for (const auto unit : handed) appendProduced(*shadow, unit, copies, stored, storedBytes);
         if (changesLive) liveChanged();
     }
     if (!stored.empty()) {

@@ -171,6 +171,7 @@ std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uin
 void FilterShadowOverlayWrites(VkDevice device, std::span<const ShadowBdaOverlay> overlays, std::span<const std::pair<std::uint64_t, std::uint64_t>> writtenPages);
 void AdvanceShadowOverlayWrites(VkDevice device, std::span<const ShadowBdaOverlay> overlays, std::span<const std::pair<std::uint64_t, std::uint64_t>> writtenPages, std::uint64_t newGeneration);
 std::uint64_t PublishedAddressBytes();
+std::uint64_t PublishedUnwatchedBytes();
 // Teardown: every shadow of the context's device is published; DestroyShadows then drops them.
 void PublishAllShadows(const Context& context, PublishReason reason);
 void DestroyShadows(VkDevice device);

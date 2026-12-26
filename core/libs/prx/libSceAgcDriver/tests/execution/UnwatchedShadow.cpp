@@ -217,6 +217,32 @@ void StoresOlderPieces(const Fixture& fixture, const Graphics::HostImport& impor
     memory.RequireWords((unit + 1) * Unit, (unit + 2) * Unit, Older, "a watched unit beside a unit whose memory left the write watch");
 }
 
+void StoresPiecesInsideOlderResults(const Fixture& fixture, const Graphics::HostImport& import, const Mapping& memory) {
+    constexpr std::size_t unit = 14;
+    const auto begin = memory.Address(unit);
+    std::uint64_t published = 0;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        const auto older = fixture.FillSlab(import, begin, 5 * PieceBytes, Older);
+        Graphics::MarkShadowed(import, std::span(&older, 1), AgcDriver::GuestMemory::TrackerGeneration());
+        const std::array ranges{fixture.FillSlab(import, begin + 2 * PieceBytes, PieceBytes, Stored), fixture.FillSlab(import, begin + 4 * PieceBytes, PieceBytes, Stored)};
+        AgcDriver::GuestMemory::Unwatch(begin, Unit);
+        const auto before = Graphics::PublishedUnwatchedBytes();
+        Graphics::MarkShadowed(import, ranges, 0);
+        published = Graphics::PublishedUnwatchedBytes() - before;
+        Require(!Graphics::AnyShadowedOverlaps(begin, Unit), "unwatched shadow: a unit whose older results hold both newer pieces still waits in its slab");
+    }
+    fixture.Finish();
+    Require(published == 5 * PieceBytes, "unwatched shadow: a unit whose older results hold both newer pieces was copied in overlapping parts: " + std::to_string(published) + " bytes copied for " + std::to_string(5 * PieceBytes));
+    const auto piece = [&](std::size_t index, std::uint32_t expected, const std::string& what) { memory.RequireWords(unit * Unit + index * PieceBytes, unit * Unit + (index + 1) * PieceBytes, expected, what); };
+    piece(0, Older, "older results before two newer pieces inside them");
+    piece(1, Older, "older results right before the first newer piece");
+    piece(2, Stored, "the first newer piece inside older results");
+    piece(3, Older, "older results between two newer pieces inside them");
+    piece(4, Stored, "the second newer piece inside older results");
+    memory.RequireWords(unit * Unit + 5 * PieceBytes, (unit + 1) * Unit, Untouched, "memory after older results that hold two newer pieces");
+}
+
 void StoresImageMappedTwice(Fixture& fixture, const DirectMemory& direct, const Mapping& memory) {
     constexpr std::size_t unit = 8;
     const Mapping other(direct, 2 * Unit);
@@ -261,6 +287,7 @@ int Run() {
     };
     check([&] { StoresWholeUnit(fixture, import, memory); });
     check([&] { StoresOlderPieces(fixture, import, memory); });
+    check([&] { StoresPiecesInsideOlderResults(fixture, import, memory); });
     check([&] { StoresImageMappedTwice(fixture, direct, memory); });
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
