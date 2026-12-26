@@ -336,6 +336,25 @@ void ChargeFollowsRetainingBatches() {
     Expect(recorder.OpenKeptBytes() == 0 && recorder.InFlightKeptBytes() == 0, "completed uploads retained their byte charges");
 }
 
+void ChargeReachesSealedBatches() {
+    mock = MockDevice{};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(mockContext());
+    auto charged = std::make_shared<int>(0);
+    auto forgotten = std::make_shared<int>(1);
+    recorder.Keep(charged);
+    recorder.Keep(forgotten);
+    recorder.KeepBytes(forgotten.get(), 64);
+    recorder.Seal();
+    recorder.CountRetainedBytes(charged.get(), 128);
+    recorder.ForgetKeptBytes(forgotten.get());
+    Expect(recorder.InFlightKeptBytes() == 0, "a sealed batch counted its bytes in flight before it was queued");
+    recorder.QueueSealed();
+    Expect(recorder.InFlightKeptBytes() == 128, "a queued batch counts " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes, not those charged and forgotten while it was sealed");
+    recorder.Sync();
+    Expect(recorder.InFlightKeptBytes() == 0, "a finished batch retained the byte charges made while it was sealed");
+}
+
 template<typename Condition>
 bool EventuallyTrue(Condition&& condition) {
     for (int attempt = 0; attempt < 5000 && !condition(); ++attempt) {
@@ -531,6 +550,7 @@ int main() {
         SubmittedWorkRunningFollowsTheLastBatch();
         ForgottenOwnerLeavesTheBudget();
         ChargeFollowsRetainingBatches();
+        ChargeReachesSealedBatches();
         SeparateStoresOfOneRunAreOrdered();
         FailedSubmission(VK_ERROR_OUT_OF_HOST_MEMORY, VK_SUCCESS);
         FailedSubmission(VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_SUCCESS);
