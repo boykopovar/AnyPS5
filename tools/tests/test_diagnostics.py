@@ -188,6 +188,26 @@ class DiagnosticsTests(unittest.TestCase):
         self.trace.write_bytes(gzip.compress(plain.read_bytes()))
         self.assertIsNone(trace_item(SUMMARY)["metadata"]["summary"])
 
+    def test_case_insensitive_capture_extensions(self):
+        capture_dir = self.folder / "upper"
+        capture_dir.mkdir()
+        summary_row = dict(SUMMARY, trace="TRACE.JSON")
+        (capture_dir / "APS5-SUMMARY.JSONL").write_text(json.dumps(summary_row) + "\n", encoding="utf8")
+        (capture_dir / "TRACE.JSON.GZ").write_bytes(self.trace.read_bytes())
+        (capture_dir / "CAPTURE.JSON").write_text("{}", encoding="utf8")
+        report = self.cli("analyze", capture_dir)
+        self.assertEqual(report["status"], "complete")
+        self.assertEqual(report["errors"], [])
+        self.assertEqual([item["kind"] for item in report["artifacts"]], ["summary", "trace"])
+        self.assertEqual(report["artifacts"][1]["metadata"]["summary"], summary_row)
+
+        log_path = self.folder / "AUDIO.LOG"
+        log_path.write_text("[audioout] port 1 did not drain\n", encoding="utf8")
+        log_report = self.cli("analyze", log_path)
+        self.assertEqual(log_report["errors"], [])
+        self.assertEqual(log_report["artifacts"][0]["kind"], "log")
+        self.assertIn("did not drain", log_report["artifacts"][0]["audio"])
+
     def test_read_limit(self):
         import tracemalloc
         tracemalloc.start()

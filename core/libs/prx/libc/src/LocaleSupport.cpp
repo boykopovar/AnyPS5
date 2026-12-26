@@ -2261,25 +2261,25 @@ void SetSceV2Flags(GuestLocale::SceV2IosBase* stream, std::uint32_t flags) {
 }
 
 void APS5_VABI ResetSceV2Flags_nid_no_patch(GuestLocale::SceV2IosBase* stream, std::uint64_t mask) {
-    if (stream == nullptr) throw std::invalid_argument("resetiosflags: null stream");
+    if (stream == nullptr) GuestFault_nid_no_patch(__func__);
     SetSceV2Flags(stream, SceV2Flags(stream) & ~static_cast<std::uint32_t>(mask));
 }
 
 void APS5_VABI SetSceV2FlagBits_nid_no_patch(GuestLocale::SceV2IosBase* stream, std::uint64_t mask) {
-    if (stream == nullptr) throw std::invalid_argument("setiosflags: null stream");
+    if (stream == nullptr) GuestFault_nid_no_patch(__func__);
     const auto bits = static_cast<std::uint32_t>(mask);
     SetSceV2Flags(stream, (SceV2Flags(stream) & ~bits) | (bits & 0xffffu));
 }
 
 void APS5_VABI SetSceV2Base_nid_no_patch(GuestLocale::SceV2IosBase* stream, std::uint64_t base) {
-    if (stream == nullptr) throw std::invalid_argument("setbase: null stream");
+    if (stream == nullptr) GuestFault_nid_no_patch(__func__);
     const auto value = static_cast<std::int32_t>(base);
     const std::uint32_t field = value == 8 ? 0x400u : value == 10 ? 0x200u : value == 16 ? 0x800u : 0u;
     SetSceV2Flags(stream, (SceV2Flags(stream) & 0xfffff1ffu) | field);
 }
 
 void APS5_VABI SetSceV2Precision_nid_no_patch(GuestLocale::SceV2IosBase* stream, std::uint64_t precision) {
-    if (stream == nullptr) throw std::invalid_argument("setprecision: null stream");
+    if (stream == nullptr) GuestFault_nid_no_patch(__func__);
     std::memcpy(reinterpret_cast<unsigned char*>(stream) + SceV2PrecisionOffset, &precision, sizeof(precision));
 }
 
@@ -2319,12 +2319,12 @@ void APS5_VABI _ZNSt8__sce_v215_Facet_RegisterEPNS_11_Facet_baseE_nid_postfix(Gu
 }
 
 void APS5_VABI _ZNSt8__sce_v26locale7_Locimp12_Locimp_ctorEPS1_RKS1__nid_postfix(GuestLocale::Implementation* self, const GuestLocale::Implementation* source) {
-    if (self == nullptr || source == nullptr) throw std::invalid_argument("_Locimp_ctor: null object");
+    if (self == nullptr || source == nullptr) GuestFault_nid_no_patch(__func__);
     if (!CopySceV2Facets(self, source)) _ZNSt8__sce_v211_Xbad_allocEv_nid_postfix();
 }
 
 void APS5_VABI _ZNSt8__sce_v26locale7_Locimp12_Locimp_dtorEPS1__nid_postfix(GuestLocale::Implementation* self) {
-    if (self == nullptr) throw std::invalid_argument("_Locimp_dtor: null object");
+    if (self == nullptr) GuestFault_nid_no_patch(__func__);
     std::lock_guard lock(g_sceV2LocimpMutex);
     for (std::size_t index = self->facetCount; index-- != 0;) {
         if (GuestLocale::Facet* facet = self->facets[index]) ReleaseSceV2Facet(facet);
@@ -2333,7 +2333,7 @@ void APS5_VABI _ZNSt8__sce_v26locale7_Locimp12_Locimp_dtorEPS1__nid_postfix(Gues
 }
 
 GuestLocale::Implementation* APS5_VABI _ZNSt8__sce_v26locale7_Locimp11_New_LocimpERKS1__nid_postfix(const GuestLocale::Implementation* source) {
-    if (source == nullptr) throw std::invalid_argument("_Locimp constructor: null source");
+    if (source == nullptr) GuestFault_nid_no_patch(__func__);
     auto* self = static_cast<GuestLocale::Implementation*>(_Znwm_nid_postfix(sizeof(GuestLocale::Implementation)));
     *self = {{&g_sceV2LocimpVtable, 1, 0}, nullptr, source->facetCount, source->category, source->transparent, source->name};
     if (!CopySceV2Facets(self, source)) {
@@ -2344,7 +2344,7 @@ GuestLocale::Implementation* APS5_VABI _ZNSt8__sce_v26locale7_Locimp11_New_Locim
 }
 
 void APS5_VABI _ZNSt8__sce_v26locale7_Locimp14_Locimp_AddfacEPS1_PNS0_5facetEm_nid_postfix(GuestLocale::Implementation* self, GuestLocale::Facet* facet, std::size_t id) {
-    if (self == nullptr || facet == nullptr) throw std::invalid_argument("_Locimp_Addfac: null object");
+    if (self == nullptr || facet == nullptr) GuestFault_nid_no_patch(__func__);
     if (!AddSceV2Facet(self, facet, id)) _ZNSt8__sce_v211_Xbad_allocEv_nid_postfix();
 }
 
