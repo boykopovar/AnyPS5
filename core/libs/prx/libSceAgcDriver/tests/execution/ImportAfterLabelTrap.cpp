@@ -32,6 +32,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -391,6 +392,78 @@ bool MergeAfterLabel(AgcDriver::VulkanDevice& device) {
     return true;
 }
 
+bool RunLabelAfterRefusal(AgcDriver::VulkanDevice& device, bool unrelatedMap, bool refusedAgain) {
+    auto context = device.graphicsContext();
+    if (context.hostImportAlignment == 0) {
+        std::puts("skipped, host imports are unavailable");
+        return false;
+    }
+    GuestBlock block;
+    const auto address = block.Address();
+    if (HostImportFor(context, address, HalfBytes) == nullptr || !Memory::Watched(address, HalfBytes)) {
+        std::puts("skipped, host imports are unavailable: the test block is not imported and watched");
+        return false;
+    }
+    if (!ReadTrappableHostImportCovers(context, address, HalfBytes, 4096)) {
+        std::puts("skipped, read traps are unavailable: this driver keeps label read traps off host pointer imports");
+        return false;
+    }
+    Memory::CollectWritesUncached(address, HalfBytes);
+    TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    Recorder recorder(context);
+    recorder.Activate();
+    const auto resource = ImageResource(address + Unit, TextureTileMode::kStandard4KB);
+    const auto bytes = static_cast<std::size_t>(DescribeSurface(resource).guestBytes);
+    Require(bytes <= StorageTexture::SmallStoreBytes && bytes <= Unit, Text("the image is not a small storage image"));
+    std::shared_ptr<StorageTexture> image;
+    struct Cleanup {
+        Recorder& recorder;
+        std::shared_ptr<StorageTexture>& image;
+        ~Cleanup() {
+            std::lock_guard gpu(Memory::GpuMutex());
+            recorder.Sync();
+            if (image) image->Flush("import after label trap cleanup");
+            recorder.Sync();
+            image.reset();
+        }
+    } cleanup{recorder, image};
+    std::lock_guard gpu(Memory::GpuMutex());
+    image = StorageTexture::Create(context, detiler, resource, 0);
+    image->Refresh();
+    recorder.Sync();
+    const auto labelAt = address + RunsOffset;
+    std::uint32_t stamp = 0;
+    const auto label = [&] {
+        const auto value = ++stamp;
+        static_cast<void>(device.WriteLabelOnGpu(labelAt, std::as_bytes(std::span(&value, 1)), value, 0, false));
+    };
+    const auto trapped = [&] { return Trapped(resource.baseAddress, bytes); };
+    const auto joined = [&] { return HostImportJoinedFor(context, address + HalfBytes - Unit, 2 * Unit); };
+    const auto holds = [&](std::uint8_t value) {
+        const auto* first = block.Data() + (resource.baseAddress - address);
+        return static_cast<std::size_t>(std::count(first, first + bytes, value)) >= TexelBytes;
+    };
+
+    RecordClear(context, recorder, image, 0x21);
+    image->MarkDirty();
+    label();
+    Require(trapped(), Text("a label did not trap the reads of the pending image"));
+    block.AddUpper();
+    Require(joined() == nullptr, Text("an import over a trapped image was made"));
+    if (unrelatedMap) block.AddRun(RunsOffset + 2 * Unit);
+    if (refusedAgain) {
+        for (unsigned attempt = 0; attempt < 4; ++attempt) Require(joined() == nullptr, Text("an import over a trapped image was made"));
+    }
+    label();
+    Require(!trapped(), Text(unrelatedMap ? "the label after a refused import kept the trap that refused it, once memory away from the run was mapped" : "the label after a refused import kept the trap that refused it"));
+    recorder.Sync();
+    Require(holds(0x21), Text("the label after a refused import did not store the trapped image"));
+    const auto* import = joined();
+    Require(import != nullptr && import->base <= address && import->base + import->bytes >= address + BlockBytes, Text("the import was refused again after the label"));
+    return true;
+}
+
 bool Run(AgcDriver::VulkanDevice& device, bool mapTime) {
     auto context = device.graphicsContext();
     if (context.hostImportAlignment == 0) {
@@ -536,6 +609,11 @@ int main(int argc, char** argv) {
             return 0;
         }
 #endif
+        if (mode == "--label-after-refusal" || mode == "--label-after-unrelated-map" || mode == "--label-after-refused-tries") {
+            if (!RunLabelAfterRefusal(*device, mode == "--label-after-unrelated-map", mode == "--label-after-refused-tries")) return VulkanTestSkipped;
+            std::puts("import after label trap label tests passed");
+            return 0;
+        }
         if (mode == "--merge") {
             if (!MergeAfterLabel(*device)) return VulkanTestSkipped;
             std::puts("merge after label trap tests passed");

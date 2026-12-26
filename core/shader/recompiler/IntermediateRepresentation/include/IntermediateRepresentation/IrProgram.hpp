@@ -145,7 +145,7 @@ enum class RuntimeReadComparison { ByOperands, SameInstruction };
 bool EquivalentValue(const IrResourcePlan& program, const IrValue* left, const IrValue* right, RuntimeReadComparison reads = RuntimeReadComparison::ByOperands);
 IrValue* ResolveInvariantPhi(const IrResourcePlan& program, IrValue* value);
 bool IsAddressResourceKind(ResourceKind kind);
-PositionExportComponent DecodePositionExportComponent(std::uint32_t control, std::uint32_t positionIndex, std::uint32_t component);
+PositionExportComponent DecodePositionExportComponent(std::uint32_t control, std::uint32_t positionIndex, std::uint32_t component, bool gcn);
 std::uint32_t NativeBinding(IrShaderStage stage, DescriptorBindingKind kind);
 ImageResourceClass ImageBindingResourceClass(DescriptorBindingKind kind);
 std::uint32_t ImageBindingIndex(DescriptorBindingKind kind);
