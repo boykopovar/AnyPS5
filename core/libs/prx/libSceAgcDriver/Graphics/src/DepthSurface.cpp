@@ -6391,11 +6391,10 @@ HostDepthPlanes ReadHostDepthPlanes(const std::function<void(std::uint64_t addre
         const bool d16 = target.format == VK_FORMAT_D16_UNORM || target.format == VK_FORMAT_D16_UNORM_S8_UINT;
         constexpr std::uint64_t UnitBytes = 65536u;
         const auto bytes = static_cast<std::size_t>(DepthSliceBytes(target.extent, 2u));
-        if (!d16 || target.gcn || target.depthSwizzle != XorSwizzleMode(TextureTileMode::kZ64KBX) || surface.unstoredDepthMemory == 0u || !GuestMemory::Watched(target.address, bytes)) {
+        if (!d16 || target.gcn || target.depthSwizzle != XorSwizzleMode(TextureTileMode::kZ64KBX) || surface.unstoredDepthMemory == 0u || !GuestMemory::Watched(target.address, bytes) || GuestMemory::CollectWritesUncached(target.address, bytes) == 0u) {
             ++result.left;
             return;
         }
-        GuestMemory::CollectWrites(target.address, bytes);
         std::vector<bool> units((bytes + UnitBytes - 1u) / UnitBytes, true);
         bool unsure = false;
         for (std::size_t unit = 0; unit < units.size(); ++unit) {
@@ -6411,6 +6410,10 @@ HostDepthPlanes ReadHostDepthPlanes(const std::function<void(std::uint64_t addre
     const auto readStencil = [&](DepthSurface& surface) {
         const auto [begin, end] = staleStencilRange(surface);
         const auto bytes = static_cast<std::size_t>(end - begin);
+        if (GuestMemory::Watched(begin, bytes) && GuestMemory::CollectWritesUncached(begin, bytes) == 0u) {
+            ++result.left;
+            return;
+        }
         std::vector<bool> units{!unmappedSince(begin, end, surface.stencilMark) && !stencilWrittenSinceBaseline(surface, begin, bytes)};
         keepCommitted(begin, bytes, bytes, units);
         if (anyUnit(units)) read(surface, true, bytes, units);
