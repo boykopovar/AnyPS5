@@ -1,4 +1,6 @@
 #include "GuardedBuffer.hpp"
+#include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/LibcxxIstream.hpp"
 #include <array>
 #include <cerrno>
@@ -10,6 +12,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <typeinfo>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -416,19 +419,24 @@ void TestThrowingBuffers() {
     });
 }
 
+template <typename TAction>
+bool ThrowsFailure(TAction&& action) {
+    try {
+        action();
+    } catch (const std::runtime_error&) {
+        return __cxa_current_exception_type_nid_postfix() == reinterpret_cast<const std::type_info*>(&_ZTINSt3__18ios_base7failureE_nid_postfix);
+    }
+    return false;
+}
+
 void TestEnabledExceptions() {
     Fixture f;
     f.buffer.getCurrent = f.buffer.getEnd;
     f.buffer.refills = 0;
     f.stream.ios.exceptions = FailBit;
-    bool thrown = false;
-    try {
-        f.Get();
-    } catch (const std::runtime_error& error) {
-        thrown = std::string(error.what()).find("not implemented") != std::string::npos;
-    }
-    Require(thrown);
+    Require(ThrowsFailure([&] { f.Get(); }));
     f.Expect(FailBit | EofBit, 0);
+    Require(ThrowsFailure([&] { f.Get(); }));
 
     Fixture end;
     end.buffer.getCurrent = end.buffer.getEnd;
@@ -436,6 +444,11 @@ void TestEnabledExceptions() {
     end.stream.ios.exceptions = FailBit;
     Require(end.Peek() == -1);
     end.Expect(EofBit, 0);
+
+    Fixture start;
+    start.stream.ios.exceptions = BadBit;
+    Require(ThrowsFailure([&] { start.Unget(); }));
+    start.Expect(BadBit, 0);
 }
 
 void TestInaccessible() {
@@ -534,6 +547,7 @@ void TestInaccessible() {
 }
 
 int main() {
+    ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
     TestGet();
     TestPeek();
     TestRead();
