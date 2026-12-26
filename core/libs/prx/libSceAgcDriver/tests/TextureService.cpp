@@ -2032,7 +2032,7 @@ void allocationRepeatTests(const Device& device) {
     service.Serve(later, recorder);
     Require(fixture.resolver->failCommits == 0u, "the fixture did not fail the allocation at the floor");
     const auto floor = service.Totals();
-    Require(floor.evicted == failed.evicted, "a failed allocation at the floor dropped more entries before the batch that holds the dropped textures completed: " + std::to_string(floor.evicted - failed.evicted) + " more evicted");
+    Require(floor.evicted == failed.evicted, "a failed allocation at the floor dropped more entries while the GPU hold still kept the dropped textures: " + std::to_string(floor.evicted - failed.evicted) + " more evicted");
     service.Serve(newer, recorder);
     service.Serve(later, recorder);
     for (std::uint32_t record = 28u; record < 30u; ++record) {
@@ -2040,7 +2040,7 @@ void allocationRepeatTests(const Device& device) {
         Require(found && found->fault == 0u, "a texture was missing after its failed allocation was tried again");
     }
     recorder.Sync();
-    std::cout << "allocation failure, repeat: two failures in one serve dropped " << failed.evicted << " idle entries once, down to the floor of 16 surfaces, and a failure at the floor before their batch completed dropped none\n";
+    std::cout << "allocation failure, repeat: two failures in one serve dropped " << failed.evicted << " idle entries once, down to the floor of 16 surfaces, and a failure at the floor, while the GPU hold still kept the dropped textures, dropped none\n";
 }
 
 void allocationIdleTests(const Device& device) {
