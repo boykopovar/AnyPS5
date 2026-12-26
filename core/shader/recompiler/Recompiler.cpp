@@ -1288,7 +1288,8 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
 #endif
 
     const bool atomicLockTable = DeclaresAtomicLockTable(result.spirv.Words());
-    return {request.layout, {}, std::move(static_cast<CompiledBindingLayout&>(bindings)), std::move(result), atomicLockTable};
+    const bool sampleCounter = DeclaresSampleCounter(result.spirv.Words());
+    return {request.layout, {}, std::move(static_cast<CompiledBindingLayout&>(bindings)), std::move(result), atomicLockTable, sampleCounter};
 }
 
 struct InjectedNanFailures {
@@ -1401,9 +1402,9 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
                 cursor += count;
                 continue;
             }
-            if (PipelineSpecialization::IsAtomicLockTable(words[cursor + 3u])) {
-                if (supplied.contains(words[cursor + 3u])) throw std::runtime_error("the atomic lock table is supplied with the pipeline, not prepared");
-                if (!retained.insert(words[cursor + 1u]).second) throw std::runtime_error("duplicate atomic lock table specialization");
+            if (PipelineSpecialization::IsPipelineAddress(words[cursor + 3u])) {
+                if (supplied.contains(words[cursor + 3u])) throw std::runtime_error("the atomic lock table and the sample counter are supplied with the pipeline, not prepared");
+                if (!retained.insert(words[cursor + 1u]).second) throw std::runtime_error("duplicate pipeline address specialization");
                 cursor += count;
                 continue;
             }
@@ -1633,7 +1634,7 @@ SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, 
         if (op == spv::OpDecorate && count == 4u && materialized[cursor + 2u] == spv::DecorationDescriptorSet && (materialized[cursor + 3u] == PixelFunctionLdsDescriptorSet || materialized[cursor + 3u] == MeshWindowDescriptorSet || materialized[cursor + 3u] == BindlessImageAbi::HeapDescriptorSet || (compute && materialized[cursor + 3u] == WorkgroupMemoryDescriptorSet))) ldsBuffers.insert(materialized[cursor + 1u]);
         if (op == spv::OpDecorate && count == 4u && materialized[cursor + 2u] == spv::DecorationSpecId) {
             const auto id = materialized[cursor + 3u];
-            if (!PipelineSpecialization::IsDispatchSupplied(id) && !PipelineSpecialization::IsAtomicLockTable(id)) module->specialization.push_back({id, supplied.at(id)});
+            if (!PipelineSpecialization::IsDispatchSupplied(id) && !PipelineSpecialization::IsPipelineAddress(id)) module->specialization.push_back({id, supplied.at(id)});
         }
         if (op == spv::OpVariable && count >= 4u && !ldsBuffers.contains(materialized[cursor + 2u])) {
             if (const auto found = bindingNumbers.find(materialized[cursor + 2u]); found != bindingNumbers.end()) module->bindings.push_back(found->second);
@@ -2222,6 +2223,9 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     if (variant.atomicLockTable.value_or(false) || (!variant.atomicLockTable.has_value() && DeclaresAtomicLockTable(artifact.spirv.Words()))) {
         for (std::uint32_t word = 0; word < PipelineSpecialization::AtomicLockTableWords; ++word) result.specialization.push_back({PipelineSpecialization::AtomicLockTableBase + word, 0u});
     }
+    if (variant.sampleCounter.value_or(false) || (!variant.sampleCounter.has_value() && DeclaresSampleCounter(artifact.spirv.Words()))) {
+        for (std::uint32_t word = 0; word < PipelineSpecialization::SampleCounterWords; ++word) result.specialization.push_back({PipelineSpecialization::SampleCounterBase + word, 0u});
+    }
     if (!artifact.stencilReferences.empty()) {
         if (artifact.stencilReferenceDword * sizeof(std::uint32_t) != result.pushConstants.size() || result.pushConstants.size() + sizeof(std::uint32_t) > request.layout.pushConstantSizeBytes) throw std::runtime_error("stencil replay push constant lies outside the stage range");
         result.pushConstants.resize(result.pushConstants.size() + sizeof(std::uint32_t));
@@ -2263,15 +2267,23 @@ bool sameLayout(const BindingLayout& left, const BindingLayout& right) {
 
 }
 
-bool DeclaresAtomicLockTable(std::span<const std::uint32_t> words) {
+static bool declaresSpecialization(std::span<const std::uint32_t> words, bool (*selected)(std::uint32_t)) {
     for (std::size_t cursor = 5; cursor < words.size();) {
         const auto count = words[cursor] >> 16u;
         const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
         if (count == 0u || op == spv::OpFunction) break;
-        if (op == spv::OpDecorate && count == 4u && cursor + 3u < words.size() && words[cursor + 2u] == spv::DecorationSpecId && PipelineSpecialization::IsAtomicLockTable(words[cursor + 3u])) return true;
+        if (op == spv::OpDecorate && count == 4u && cursor + 3u < words.size() && words[cursor + 2u] == spv::DecorationSpecId && selected(words[cursor + 3u])) return true;
         cursor += count;
     }
     return false;
+}
+
+bool DeclaresAtomicLockTable(std::span<const std::uint32_t> words) {
+    return declaresSpecialization(words, PipelineSpecialization::IsAtomicLockTable);
+}
+
+bool DeclaresSampleCounter(std::span<const std::uint32_t> words) {
+    return declaresSpecialization(words, PipelineSpecialization::IsSampleCounter);
 }
 
 std::vector<std::uint64_t> SpecializedModuleKey(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants) {
