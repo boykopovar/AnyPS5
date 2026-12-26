@@ -72,6 +72,7 @@ std::vector<VkImage> createdImages;
 std::vector<std::tuple<VkImage, VkImage, VkImageAspectFlags>> imageCopies;
 VkImage lastImage = VK_NULL_HANDLE;
 std::vector<VkImage> clearedImages;
+VkClearDepthStencilValue lastClearValue{};
 VkImageUsageFlags lastImageUsage = 0;
 std::uint32_t imagesDestroyed = 0;
 std::uint32_t dispatches = 0;
@@ -195,8 +196,9 @@ VKAPI_ATTR void VKAPI_CALL destroyImage(VkDevice, VkImage image, const VkAllocat
 }
 VKAPI_ATTR void VKAPI_CALL freeMemory(VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {}
 VKAPI_ATTR void VKAPI_CALL cmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags, std::uint32_t, const VkMemoryBarrier*, std::uint32_t, const VkBufferMemoryBarrier*, std::uint32_t, const VkImageMemoryBarrier*) {}
-VKAPI_ATTR void VKAPI_CALL cmdClearDepthStencilImage(VkCommandBuffer, VkImage image, VkImageLayout, const VkClearDepthStencilValue*, std::uint32_t, const VkImageSubresourceRange*) {
+VKAPI_ATTR void VKAPI_CALL cmdClearDepthStencilImage(VkCommandBuffer, VkImage image, VkImageLayout, const VkClearDepthStencilValue* value, std::uint32_t, const VkImageSubresourceRange*) {
     clearedImages.push_back(image);
+    lastClearValue = *value;
 }
 VKAPI_ATTR void VKAPI_CALL cmdCopyImage(VkCommandBuffer, VkImage source, VkImageLayout, VkImage destination, VkImageLayout, std::uint32_t count, const VkImageCopy* regions) {
     for (std::uint32_t i = 0; i < count; ++i) imageCopies.emplace_back(source, destination, regions[i].dstSubresource.aspectMask);
@@ -994,6 +996,96 @@ void TestReplacedDeferredHtileClear(const Context& context) {
     Require(!clearedAtRebind(false, false), "a depth surface bound again with another HTILE was cleared without a recorded clear");
     Require(clearedAtRebind(true, false), "an HTILE clear recorded while no depth surface used that HTILE did not clear the surface bound with it");
     Require(!clearedAtRebind(true, true), "an HTILE clear recorded while no depth surface used that HTILE cleared the surface bound with it after a page of the HTILE was replaced");
+}
+
+void TestHtileClearFollowsBinding(const Context& context) {
+    constexpr VkExtent2D extent{1024, 512};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> words(2u * bytes / sizeof(std::uint32_t), 0xffffffffu);
+    DepthTarget first{0x34000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    first.htileAddress = reinterpret_cast<std::uintptr_t>(words.data());
+    auto second = first;
+    second.htileAddress += bytes;
+    auto none = first;
+    none.htileAddress = 0;
+    VkImage image = VK_NULL_HANDLE;
+    const auto start = [&](const DepthTarget& target) {
+        ClearDepthSurfaces(context.device);
+        std::fill(words.begin(), words.end(), 0xffffffffu);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto created = createdImages.size();
+        DepthSurfaceView(context, target);
+        Require(createdImages.size() > created, "a depth surface was not created");
+        image = createdImages[created];
+    };
+    const auto clears = [&](const DepthTarget& target) {
+        clearedImages.clear();
+        DepthSurfaceView(context, target);
+        return std::ranges::find(clearedImages, image) != clearedImages.end();
+    };
+
+    for (const bool shader : {true, false}) {
+        start(first);
+        Require(!clears(second), "a depth surface bound again with another HTILE was cleared without a clear");
+        if (shader) {
+            NoteHtileDepthClear(second.htileAddress, bytes);
+        } else {
+            std::fill(words.begin() + static_cast<std::ptrdiff_t>(words.size() / 2u), words.end(), 0u);
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            NoteDepthMetadataFill(second.htileAddress, bytes, 0u);
+        }
+        Require(!clears(first), shader ? "a shader clear of an HTILE cleared the surface when it was bound with another HTILE" : "a fill of an HTILE cleared the surface when it was bound with another HTILE");
+        Require(clears(second), shader ? "a shader clear of an HTILE was lost when the surface was bound with another HTILE in between" : "a fill of an HTILE was lost when the surface was bound with another HTILE in between");
+        Require(!clears(second), "a clear of an HTILE was applied twice");
+    }
+
+    start(none);
+    Require(!clears(first), "a depth surface bound with an HTILE was cleared without a clear");
+    Require(!clears(none), "a depth surface bound without an HTILE was cleared without a clear");
+    NoteHtileDepthClear(first.htileAddress, bytes);
+    Require(!clears(none), "a shader clear of an HTILE cleared a surface that is bound without one");
+    Require(clears(first), "a shader clear of an HTILE that no surface was bound with was lost");
+
+    start(first);
+    Require(!clears(second), "a depth surface bound again with another HTILE was cleared without a clear");
+    NoteHtileDepthClear(second.htileAddress, bytes);
+    RetireDepthSurfaces(context.device, first.address, static_cast<std::size_t>(DepthSliceBytes(extent, 4u)));
+    RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(second.htileAddress + bytes - 4096u), 4096u);
+    Require(!clears(second), "a clear of the HTILE a retired surface was last bound with was applied after a page of that HTILE was replaced");
+
+    start(first);
+    DepthSurfaceView(context, second);
+    Require(RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(first.htileAddress), 4096u).surfaces == 0, "replacing an HTILE a surface is no longer bound with retired the surface");
+    Require(RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(second.htileAddress), 4096u).surfaces == 1, "replacing the HTILE a surface is bound with did not retire the surface");
+    ClearDepthSurfaces(context.device);
+}
+
+void TestStencilClearHandedToDepthOnlyHtile(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 512};
+    constexpr std::uint8_t ownerClear = 0x22u;
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> words(2u * bytes / sizeof(std::uint32_t), 0xffffffffu);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthTarget owner{0x38000000, 0x3a000000, extent, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, ownerClear};
+    owner.htileAddress = reinterpret_cast<std::uintptr_t>(words.data());
+    owner.htileStencil = true;
+    auto next = owner;
+    next.address = 0x39000000;
+    next.htileAddress += bytes;
+    next.clearStencil = 0x33u;
+    DepthSurfaceView(context, next);
+    DepthSurfaceView(context, owner);
+    std::fill(words.begin(), words.begin() + static_cast<std::ptrdiff_t>(words.size() / 2u), 0u);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    NoteDepthMetadataFill(owner.htileAddress, bytes, 0u);
+    next.htileAddress = owner.htileAddress;
+    next.htileStencil = false;
+    clearedImages.clear();
+    DepthSurfaceView(context, next);
+    Require(!clearedImages.empty(), "a pending stencil clear was not handed to the next surface of the stencil plane");
+    Require(lastClearValue.stencil == ownerClear, "a stencil clear handed to a surface without stencil in its HTILE took the clear value of that surface");
+    ClearDepthSurfaces(context.device);
 }
 
 void TestUntrackedHtileDriverStore(const Context& context) {
@@ -1821,6 +1913,8 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     TestReplacedStencilPlane(context);
     TestDepthFootprintEnds(context);
     TestReplacedDeferredHtileClear(context);
+    TestHtileClearFollowsBinding(context);
+    TestStencilClearHandedToDepthOnlyHtile(context);
     TestRepeatedDepthViewAllocations(context);
     TestStencilWriteBeyondPlane(context);
     TestRetireStaleSurfaceWithoutWrittenUnits(context);
