@@ -141,33 +141,6 @@ bool IsSilent(int port) {
     return std::ranges::all_of(block, [](auto sample) { return sample == 0; });
 }
 
-void CheckMuteTransitionDuringDequeue(bool partialRead) {
-    defaultName = "Headset microphone";
-    haveSamples = true;
-    muteState = 0;
-    changeMuteDuringDequeue = true;
-    partialNextDequeue = partialRead;
-    queueClearCount = 0;
-    const int port = sceAudioInOpen(1, 0, 0, 256, 48000, 2);
-    Require(port > 0, "the capture port did not open for the dequeue mute test");
-    std::array<std::uint16_t, 514> guarded;
-    guarded.fill(0x7bad);
-    const auto output = guarded.data() + 1;
-    Require(sceAudioInInput(port, output) == 256 && queueClearCount == 1,
-            "a mute transition during dequeue did not clear the stale queue");
-    Require(guarded.front() == 0x7bad && guarded.back() == 0x7bad &&
-            std::ranges::all_of(guarded.begin() + 1, guarded.end() - 1, [](auto sample) { return sample == 0; }),
-            "a mute transition during dequeue exposed PCM or wrote outside the output block");
-    guarded.fill(0x7bad);
-    Require(sceAudioInInput(port, output) == 256 && queueClearCount == 2,
-            "the next capture did not clear the previous generation before reading fresh PCM");
-    Require(guarded.front() == 0x7bad && guarded.back() == 0x7bad &&
-            std::ranges::all_of(guarded.begin() + 1, guarded.end() - 1, [](auto sample) { return sample == 0x3535; }),
-            "the next capture did not deliver only fresh PCM within the output guards");
-    Require(sceAudioInClose(port) == 0, "the dequeue mute test port did not close");
-    haveSamples = false;
-}
-
 void CheckMicrophoneThatAppearsLater(bool firstOpenTimesOut) {
     defaultName = nullptr;
     haveSamples = true;
@@ -195,12 +168,37 @@ void CheckMicrophoneThatAppearsLater(bool firstOpenTimesOut) {
     Require(sceAudioInClose(port) == 0 && closed == 1, "the port did not close the microphone that appeared later");
     haveSamples = false;
 }
+
+void CheckMuteTransitionDuringDequeue(bool partialRead) {
+    defaultName = "Headset microphone";
+    haveSamples = true;
+    muteState = 0;
+    changeMuteDuringDequeue = true;
+    partialNextDequeue = partialRead;
+    queueClearCount = 0;
+    const int port = sceAudioInOpen(1, 0, 0, 256, 48000, 2);
+    Require(port > 0, "the capture port did not open for the dequeue mute test");
+    std::array<std::uint16_t, 514> guarded;
+    guarded.fill(0x7bad);
+    const auto output = guarded.data() + 1;
+    Require(sceAudioInInput(port, output) == 256 && queueClearCount == 1,
+            "a mute transition during dequeue did not clear the stale queue");
+    Require(guarded.front() == 0x7bad && guarded.back() == 0x7bad &&
+            std::ranges::all_of(guarded.begin() + 1, guarded.end() - 1, [](auto sample) { return sample == 0; }),
+            "a mute transition during dequeue exposed PCM or wrote outside the output block");
+    guarded.fill(0x7bad);
+    Require(sceAudioInInput(port, output) == 256 && queueClearCount == 2,
+            "the next capture did not clear the previous generation before reading fresh PCM");
+    Require(guarded.front() == 0x7bad && guarded.back() == 0x7bad &&
+            std::ranges::all_of(guarded.begin() + 1, guarded.end() - 1, [](auto sample) { return sample == 0x3535; }),
+            "the next capture did not deliver only fresh PCM within the output guards");
+    Require(sceAudioInClose(port) == 0, "the dequeue mute test port did not close");
+    haveSamples = false;
+}
 }
 
 int main() {
     try {
-        CheckMuteTransitionDuringDequeue(false);
-        CheckMuteTransitionDuringDequeue(true);
         CheckMicrophoneThatAppearsLater(false);
         CheckMicrophoneThatAppearsLater(true);
         defaultName = "Headset microphone";
@@ -282,6 +280,8 @@ int main() {
             std::ranges::all_of(block, [](auto sample) { return sample == 0x3535; }),
             "the recovered port did not start a fresh stream on the next focus return");
         Require(sceAudioInClose(deferredPort) == 0 && closed == 8, "the deferred port did not close its acquired microphone");
+        CheckMuteTransitionDuringDequeue(false);
+        CheckMuteTransitionDuringDequeue(true);
         std::puts("AudioIn default input tests passed");
         return 0;
     } catch (const std::exception& error) {
