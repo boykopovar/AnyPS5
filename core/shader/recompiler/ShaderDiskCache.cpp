@@ -463,7 +463,7 @@ std::shared_ptr<const MappedFile> MapFile(const std::filesystem::path& path, std
     }
 #endif
 }
-static_assert(sizeof(FileHeader) == 80 && std::is_trivially_copyable_v<FileHeader>);
+static_assert(sizeof(FileHeader) == EntryHeaderBytes && std::is_trivially_copyable_v<FileHeader>);
 
 class Writer {
 public:
