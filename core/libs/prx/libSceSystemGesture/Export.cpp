@@ -484,7 +484,7 @@ int APS5_VABI sceSystemGestureSetTouchAreaInformation(int32_t gestureHandle, con
     if (!context) return SCE_SYSTEM_GESTURE_ERROR_INVALID_HANDLE;
     std::array<std::uint8_t, TOUCH_AREA_SIZE> touchArea{};
     const bool readArea = GuestCopyIn_nid_no_patch(touchArea.data(), information, touchArea.size());
-    if (!readArea) return SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT;
+    if (!readArea) GuestFault_nid_no_patch(__func__);
     context->touchArea = touchArea;
     context->touchAreaConfigured = true;
     return 0;

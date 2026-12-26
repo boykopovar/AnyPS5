@@ -157,6 +157,8 @@ struct Audio3dPort {
     float downmix_spread_radius = 1.0f;
     std::map<std::uint32_t, Audio3dObject> objects;
     std::deque<Audio3dBed> beds;
+    std::vector<Audio3dInternal::Source> source_scratch;
+    std::vector<float> mix_scratch;
     std::list<std::vector<std::int16_t>> mixed;
     std::size_t flushing_mixed = 0;
     int audio_out_handle = 0;
@@ -451,7 +453,8 @@ int APS5_VABI sceAudio3dPortAdvance(uint32_t port_id) {
         if (!PortIsOpen(port_id)) return AUDIO3D_ERROR_INVALID_PORT;
         if (g_port.parameter_buffer_mode != AUDIO3D_BUFFER_ADVANCE_AND_PUSH) return AUDIO3D_ERROR_NOT_SUPPORTED;
         if (QueueLevel() >= g_port.queue_depth) return AUDIO3D_ERROR_NOT_READY;
-        std::vector<Audio3dInternal::Source> sources;
+        auto& sources = g_port.source_scratch;
+        sources.clear();
         if (!g_port.beds.empty()) {
             const Audio3dBed& bed = g_port.beds.front();
             sources.push_back(Audio3dInternal::Source{
@@ -484,7 +487,8 @@ int APS5_VABI sceAudio3dPortAdvance(uint32_t port_id) {
             });
         }
         std::vector<std::int16_t> frame;
-        Audio3dInternal::MixFrame(sources.empty() ? nullptr : sources.data(), sources.size(), g_port.frame_samples, frame);
+        Audio3dInternal::MixFrame(sources.empty() ? nullptr : sources.data(), sources.size(), g_port.frame_samples, frame,
+                                  &g_port.mix_scratch);
         g_port.mixed.push_back(std::move(frame));
         if (!g_port.beds.empty()) g_port.beds.pop_front();
         for (auto& [objId, obj] : g_port.objects) {
