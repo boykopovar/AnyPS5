@@ -155,14 +155,14 @@ void setPositions(IrProgram& program, const InputPositions& positions) {
 
 std::uint32_t withoutSharedSlots(std::uint32_t host, std::uint32_t used, const IrProgram& program, const ShaderPixelInputInfo& pixel) {
     const auto& metadata = program.Metadata();
-    const auto declared = [&](std::uint32_t input) { return input < pixel.inputNum && !pixel.InputIsDefault(input); };
-    const auto linear = [&](std::uint32_t input) { return pixel.InputIsLinear(input, metadata.pixelLinearInputs, metadata.pixelPerspectiveInputs); };
+    const auto declared = [&](std::uint32_t input) { return input < pixel.inputNum && !(pixel.InputIsDefault(input) && (!pixel.InputIsFp16(input) || pixel.InputHalfIsDefault(input, true))); };
+    const auto mode = [&](std::uint32_t input) { return pixel.InputIsFlat(input) ? 2u : pixel.InputIsLinear(input, metadata.pixelLinearInputs, metadata.pixelPerspectiveInputs) ? 1u : 0u; };
     std::uint32_t kept = host;
     for (std::uint32_t input = 0; input < 32u; ++input) {
         if ((host >> input & 1u) == 0u || !declared(input)) continue;
         for (std::uint32_t other = 0; other < 32u; ++other) {
             if ((used >> other & 1u) == 0u || !declared(other) || pixel.InputSlot(other) != pixel.InputSlot(input)) continue;
-            if ((host >> other & 1u) == 0u || linear(other) != linear(input)) kept &= ~(1u << input);
+            if ((host >> other & 1u) == 0u || mode(other) != mode(input)) kept &= ~(1u << input);
         }
     }
     return kept;
