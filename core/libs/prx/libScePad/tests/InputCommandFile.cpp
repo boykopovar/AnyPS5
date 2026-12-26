@@ -62,6 +62,43 @@ void CheckReadAllocationFailure(const std::filesystem::path& path) {
         throw std::runtime_error("command file descriptor leaked after buffering threw");
     Check(input.Buttons(100000) == 16384);
 }
+
+void CheckHapticAppendAllocationFailure() {
+    constexpr std::uint64_t capacity = PadAudioHapticQueue::MaxBlocksPerSource;
+    PadAudioHapticQueue queue;
+    for (std::uint64_t index = 0; index < capacity; ++index) {
+        queue.Queue(1, index, index + 1, static_cast<std::uint8_t>(index % 200 + 1), static_cast<std::uint8_t>(index % 180 + 10));
+    }
+    queue.Queue(2, capacity * 2, capacity * 2 + 1, 220, 230);
+
+    bool allocationFailed = false;
+    std::uint64_t accepted = 0;
+    for (std::uint64_t attempt = 0; attempt < capacity * 2; ++attempt) {
+        const std::array<std::uint8_t, 2> oldest{
+            static_cast<std::uint8_t>(accepted % 200 + 1),
+            static_cast<std::uint8_t>(accepted % 180 + 10)};
+        Check(queue.Read(accepted) == oldest);
+
+        failNextAllocation = true;
+        try {
+            queue.Queue(1, capacity + attempt, capacity + attempt + 1, 200, 201);
+        } catch (const std::bad_alloc&) {
+            allocationFailed = true;
+        }
+        failNextAllocation = false;
+        if (allocationFailed) {
+            Check(queue.Read(accepted) == oldest);
+            break;
+        }
+        ++accepted;
+    }
+    Check(allocationFailed);
+
+    queue.Queue(1, capacity + accepted, capacity + accepted + 1, 200, 201);
+    Check(queue.Read(accepted) == std::array<std::uint8_t, 2>{0, 0});
+    queue.Clear(1);
+    Check(queue.Read(capacity * 2) == std::array<std::uint8_t, 2>{220, 230});
+}
 #endif
 
 int main() {
@@ -267,6 +304,7 @@ int main() {
         }
 #ifndef _WIN32
         CheckReadAllocationFailure(path);
+        CheckHapticAppendAllocationFailure();
 #endif
         std::filesystem::remove(path);
         std::cout << "Controller timeline runtime cases passed\n";
