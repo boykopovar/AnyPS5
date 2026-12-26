@@ -42,6 +42,9 @@ jobs:
           if [ -f report.md ]; then
             printf '%s\n%s' "$marker" "$(cat report.md)" > body.md
             if [ -n "$id" ]; then
+              current=$(jq -r '.body // empty' <<< "$comment")
+              generated=$(cat body.md)
+              [ "$current" = "$generated" ] && exit 0
               gh api -X PATCH "repos/$GH_REPO/issues/comments/$id" -F body=@body.md > /dev/null
             else
               gh pr comment "$pr" --body-file body.md
