@@ -1,4 +1,6 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "tests/GuardedBuffer.hpp"
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -52,6 +54,187 @@ Icu::Converter* Open(const char* name) {
     ExpectInt(error, Success, name);
     Expect(converter != nullptr, name);
     return converter;
+}
+
+void TestCloneStorage() {
+    auto* source = Open("UTF-8");
+    std::int32_t needed = 0;
+    std::int32_t status = BufferOverflow;
+    Expect(!ucnv_safeClone_nid_postfix(source, nullptr, &needed, &status), "failure short circuit");
+    ExpectInt(status, BufferOverflow, "existing error");
+    ExpectInt(needed, 0, "preflight skipped");
+    Expect(!ucnv_safeClone_nid_postfix(source, nullptr, &needed, nullptr), "null status");
+    status = Success;
+    Expect(!ucnv_safeClone_nid_postfix(nullptr, nullptr, &needed, &status), "null converter");
+    ExpectInt(status, IllegalArgument, "null converter status");
+    status = Success;
+    Expect(!ucnv_safeClone_nid_postfix(source, nullptr, &needed, &status), "preflight");
+    ExpectInt(status, Success, "preflight status");
+
+    alignas(16) std::array<unsigned char, 4096> storage;
+    storage.fill(0x5a);
+    Expect(needed > 0 && needed + 32 < static_cast<std::int32_t>(storage.size()), "clone storage size");
+    auto size = -1;
+    Expect(!ucnv_safeClone_nid_postfix(source, storage.data(), &size, &status), "negative preflight");
+    ExpectInt(size, needed, "repeat preflight");
+    auto* local = ucnv_safeClone_nid_postfix(source, storage.data(), &size, &status);
+    Expect(local == reinterpret_cast<Icu::Converter*>(storage.data()), "exact caller buffer");
+    ExpectInt(status, Success, "exact status");
+    ExpectInt(storage[needed], 0x5a, "caller buffer guard");
+    ucnv_close_nid_postfix(local);
+
+    size = needed + 16;
+    storage.fill(0x5a);
+    local = ucnv_safeClone_nid_postfix(source, storage.data() + 1, &size, &status);
+    const auto address = reinterpret_cast<std::uintptr_t>(local);
+    Expect(address > reinterpret_cast<std::uintptr_t>(storage.data()) &&
+           address <= reinterpret_cast<std::uintptr_t>(storage.data() + 16), "aligned within buffer");
+    ExpectInt(storage.front(), 0x5a, "leading guard");
+    ExpectInt(storage[needed + 16], 0x5a, "trailing guard");
+    ExpectInt(status, Success, "unaligned status");
+    ucnv_close_nid_postfix(local);
+
+    storage.fill(0x5a);
+    size = needed - 1;
+    auto* allocated = ucnv_safeClone_nid_postfix(source, storage.data(), &size, &status);
+    Expect(allocated && allocated != source, "short buffer allocation");
+    ExpectInt(status, -126, "short buffer warning");
+    ExpectInt(size, needed, "short buffer size");
+    for (auto byte : storage) ExpectInt(byte, 0x5a, "short buffer left untouched");
+    ucnv_close_nid_postfix(allocated);
+    status = Success;
+    allocated = ucnv_safeClone_nid_postfix(source, nullptr, nullptr, &status);
+    Expect(allocated && allocated != source, "no size allocation");
+    ExpectInt(status, -126, "no size warning");
+    ucnv_close_nid_postfix(allocated);
+    ucnv_close_nid_postfix(source);
+}
+
+void TestCloneGuards() {
+    auto* source = Open("UTF-8");
+    std::int32_t needed = 0;
+    std::int32_t status = Success;
+    ucnv_safeClone_nid_postfix(source, nullptr, &needed, &status);
+    Expect(needed > 0 && status == Success, "guard preflight");
+    GuardedBuffer buffer;
+    auto* end = buffer.At(needed);
+    auto capacity = needed;
+    auto* copy = ucnv_safeClone_nid_postfix(source, end, &capacity, &status);
+    Expect(copy == reinterpret_cast<Icu::Converter*>(end) && status == Success, "last writable byte");
+    ucnv_close_nid_postfix(copy);
+    buffer.ReadOnly();
+    ExpectThrow<std::runtime_error>([&] { ucnv_safeClone_nid_postfix(source, end, &capacity, &status); },
+                                    "read-only destination");
+    GuardedBuffer control;
+    auto* size = control.At<std::int32_t>(2);
+    size[0] = 0;
+    size[1] = BufferOverflow;
+    control.ReadOnly();
+    ExpectThrow<std::runtime_error>([&] { ucnv_safeClone_nid_postfix(source, nullptr, size, &status); },
+                                    "read-only preflight output");
+    ExpectThrow<std::runtime_error>([&] { ucnv_safeClone_nid_postfix(source, nullptr, nullptr, size); },
+                                    "read-only warning output");
+    buffer.NoAccess();
+    auto* blocked = reinterpret_cast<std::int32_t*>(end);
+    Expect(!ucnv_safeClone_nid_postfix(source, end, blocked, size + 1), "failure ignores buffer and capacity");
+    capacity = 1;
+    status = Success;
+    copy = ucnv_safeClone_nid_postfix(source, end, &capacity, &status);
+    Expect(copy && status == -126 && capacity == needed, "short inaccessible storage is not used");
+    ucnv_close_nid_postfix(copy);
+    ucnv_close_nid_postfix(source);
+}
+
+void TestCloneState() {
+    auto* source = Open("UTF-8");
+    ucnv_setFallback_nid_postfix(source, 1);
+    std::int32_t status = Success;
+    const char prefix[] = "\xe2\x82";
+    const char* input = prefix;
+    char16_t result[4]{};
+    char16_t* out = result;
+    ucnv_toUnicode_nid_postfix(source, &out, result + 4, &input, prefix + 2, nullptr, 0, &status);
+    ExpectInt(status, Success, "pending UTF-8 prefix");
+    Expect(out == result, "incomplete character");
+    auto* clone = ucnv_safeClone_nid_postfix(source, nullptr, nullptr, &status);
+    Expect(clone != nullptr, "clone with pending input");
+    status = Success;
+    ucnv_reset_nid_postfix(source);
+    ucnv_setFallback_nid_postfix(source, 0);
+    ucnv_close_nid_postfix(source);
+    ExpectInt(ucnv_usesFallback_nid_postfix(clone), 1, "independent fallback flag");
+    ExpectInt(ucnv_toUCountPending_nid_postfix(clone, &status), 2, "independent prefix");
+    const char suffix[] = "\xac";
+    input = suffix;
+    ucnv_toUnicode_nid_postfix(clone, &out, result + 4, &input, suffix + 1, nullptr, 1, &status);
+    ExpectInt(status, Success, "finish cloned input");
+    ExpectInt(out - result, 1, "completed character count");
+    ExpectInt(result[0], 0x20ac, "completed character");
+    ucnv_close_nid_postfix(clone);
+}
+
+struct CloneEvents {
+    int from;
+    int to;
+    int closed;
+    const void* replacement;
+};
+
+void APS5_VABI TrackFromU(const void* context, Icu::ConverterFromUnicodeArgs*, const char16_t*, std::int32_t,
+                         std::int32_t, std::int32_t reason, std::int32_t*) {
+    auto* events = static_cast<CloneEvents*>(const_cast<void*>(context));
+    if (reason == 5) ++events->from;
+    if (reason == 4) ++events->closed;
+}
+
+void APS5_VABI TrackToU(const void* context, Icu::ConverterToUnicodeArgs* args, const char*, std::int32_t,
+                       std::int32_t reason, std::int32_t* error) {
+    auto* events = static_cast<CloneEvents*>(const_cast<void*>(context));
+    if (reason == 5) {
+        ++events->to;
+        if (events->replacement) {
+            UConverter* converter = nullptr;
+            std::memcpy(&converter, reinterpret_cast<const unsigned char*>(args) + 8, sizeof(converter));
+            ucnv_setToUCallBack(converter, TrackToU, events->replacement, nullptr, nullptr, error);
+            ExpectInt(*error, Success, "rebind cloned callback");
+        }
+    }
+    if (reason == 4) ++events->closed;
+}
+
+void TestCloneCallbacks() {
+    for (bool rebind : {false, true}) {
+        auto* source = Open("UTF-8");
+        auto* current = reinterpret_cast<UConverter*>(source);
+        CloneEvents initial{}, other{}, replacement{};
+        if (rebind) initial.replacement = &replacement;
+        std::int32_t status = Success;
+        ucnv_setToUCallBack(current, TrackToU, &initial, nullptr, nullptr, &status);
+        ucnv_setFromUCallBack(current, TrackFromU, &initial, nullptr, nullptr, &status);
+        ExpectInt(status, Success, "install callbacks");
+        auto* clone = ucnv_safeClone_nid_postfix(source, nullptr, nullptr, &status);
+        Expect(clone != nullptr, "clone callbacks");
+        ExpectInt(initial.to, 1, "to notification");
+        ExpectInt(initial.from, 1, "from notification");
+        status = Success;
+        ucnv_setToUCallBack(current, TrackToU, &other, nullptr, nullptr, &status);
+        ucnv_setFromUCallBack(current, TrackFromU, &other, nullptr, nullptr, &status);
+        ExpectInt(status, Success, "change source callbacks");
+        ucnv_close_nid_postfix(source);
+        ExpectInt(other.closed, 2, "source close notifications");
+        Icu::ConverterToUCallback to = nullptr;
+        Icu::ConverterFromUCallback from = nullptr;
+        const void* context = nullptr;
+        current = reinterpret_cast<UConverter*>(clone);
+        ucnv_getToUCallBack_nid_postfix(current, &to, &context);
+        Expect(to == TrackToU && context == (rebind ? &replacement : &initial), "cloned to callback");
+        ucnv_getFromUCallBack_nid_postfix(current, &from, &context);
+        Expect(from == TrackFromU && context == &initial, "cloned from callback");
+        ucnv_close_nid_postfix(clone);
+        ExpectInt(initial.closed, rebind ? 1 : 2, "cloned close notifications");
+        ExpectInt(replacement.closed, rebind ? 1 : 0, "replacement close notification");
+        ExpectInt(other.closed, 2, "no extra original notifications");
+    }
 }
 
 void TestOpen() {
@@ -406,6 +589,10 @@ void TestConvert() {
 }
 
 int main() {
+    TestCloneStorage();
+    TestCloneGuards();
+    TestCloneState();
+    TestCloneCallbacks();
     TestOpen();
     TestUnsupported();
     TestToUChars();

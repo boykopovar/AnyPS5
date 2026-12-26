@@ -14,7 +14,6 @@
 #include "unicode/ucnv_cb.h"
 #include "unicode/ucnv_err.h"
 #include "ucnv_bld.h"
-#include "ucnv_bld.h"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -22,6 +21,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 #undef ucnv_setFromUCallBack
@@ -150,6 +150,14 @@ void U_CALLCONV ForwardFromU(const void* context, UConverterFromUnicodeArgs* arg
     const auto* callBack = static_cast<const ConverterCallBack*>(context);
     if (!callBack) return;
     const GuestFromU guest = ReadFromU(callBack);
+    if (reason == UCNV_CLONE) {
+        auto* clone = arguments->converter;
+        if (clone->fromUCharErrorBehaviour == ForwardFromU && clone->fromUContext == context) {
+            auto& target = CallBackFor(clone, false);
+            WriteFromU(&target, guest.action, guest.context);
+            clone->fromUContext = &target;
+        }
+    }
     if (!guest.action) return;
     guest.action(guest.context, reinterpret_cast<Icu::ConverterFromUnicodeArgs*>(arguments),
                  reinterpret_cast<const char16_t*>(codeUnits), length, static_cast<std::int32_t>(codePoint),
@@ -161,6 +169,14 @@ void U_CALLCONV ForwardToU(const void* context, UConverterToUnicodeArgs* argumen
     const auto* callBack = static_cast<const ConverterCallBack*>(context);
     if (!callBack) return;
     const GuestToU guest = ReadToU(callBack);
+    if (reason == UCNV_CLONE) {
+        auto* clone = arguments->converter;
+        if (clone->fromCharErrorBehaviour == ForwardToU && clone->toUContext == context) {
+            auto& target = CallBackFor(clone, true);
+            WriteToU(&target, guest.action, guest.context);
+            clone->toUContext = &target;
+        }
+    }
     if (!guest.action) return;
     guest.action(guest.context, reinterpret_cast<Icu::ConverterToUnicodeArgs*>(arguments), codeUnits, length,
                  static_cast<std::int32_t>(reason), reinterpret_cast<std::int32_t*>(error));
@@ -255,6 +271,47 @@ void StoreCallback(void* action, const void* actionValue, std::size_t actionByte
 }
 
 extern "C" {
+
+Icu::Converter* APS5_VABI ucnv_safeClone_nid_postfix(const Icu::Converter* converter, void* buffer,
+                                                     std::int32_t* capacity, std::int32_t* error) {
+    RestoreCallbackErrno restore;
+    if (!error) return nullptr;
+    const auto incoming = ReadStatus(error, __func__);
+    if (incoming > 0) return nullptr;
+    if (!converter) {
+        WriteStatus(error, IllegalArgument, incoming, __func__);
+        return nullptr;
+    }
+    const auto* source = reinterpret_cast<const UConverter*>(converter);
+    auto status = static_cast<UErrorCode>(incoming);
+    const auto supplied = capacity ? ReadStatus(capacity, __func__) : 1;
+    auto size = supplied;
+    std::optional<GuestArena::HostWrite> guard;
+    if (supplied > 0) {
+        std::int32_t needed = 0;
+        ucnv_safeClone(source, nullptr, &needed, &status);
+        if (U_FAILURE(status)) {
+            WriteStatus(error, status, incoming, __func__);
+            return nullptr;
+        }
+        const auto address = reinterpret_cast<std::uintptr_t>(buffer);
+        const auto padding = -address % alignof(UConverter);
+        if (buffer && needed <= supplied && padding <= static_cast<std::uintptr_t>(supplied - needed)) {
+            if (address > UINTPTR_MAX - padding) GuestFault_nid_no_patch(__func__);
+            auto* start = reinterpret_cast<void*>(address + padding);
+            guard.emplace(start, needed);
+            if (!guard->Open() || !GuestWritable_nid_no_patch(start, needed)) GuestFault_nid_no_patch(__func__);
+        } else {
+            buffer = nullptr;
+            if (capacity) RequireWritable(capacity, sizeof(*capacity), __func__);
+            RequireWritable(error, sizeof(*error), __func__);
+        }
+    }
+    std::unique_ptr<UConverter, decltype(&ucnv_close)> copy(ucnv_safeClone(source, buffer, &size, &status), ucnv_close);
+    if (capacity && (supplied <= 0 || size != supplied)) WriteOutput(capacity, &size, sizeof(size), __func__);
+    WriteStatus(error, status, incoming, __func__);
+    return reinterpret_cast<Icu::Converter*>(copy.release());
+}
 
 void APS5_VABI ucnv_cbFromUWriteBytes(Icu::ConverterFromUnicodeArgs* arguments, const char* source,
                                      std::int32_t length, std::int32_t offsetIndex, std::int32_t* error) {
