@@ -17724,10 +17724,12 @@ void pipelineJournalDeletedFileTests() {
     _putenv_s("ANYPS5_NO_SHADER_CACHE", "0");
     _wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", root.c_str());
     _putenv_s("APS5_PIPELINE_JOURNAL_THREADS", "1");
+    _putenv_s("APS5_PIPELINE_JOURNAL_MAX_MIB", "1");
 #else
     setenv("ANYPS5_NO_SHADER_CACHE", "0", 1);
     setenv("ANYPS5_SHADER_CACHE_DIR", root.string().c_str(), 1);
     setenv("APS5_PIPELINE_JOURNAL_THREADS", "1", 1);
+    setenv("APS5_PIPELINE_JOURNAL_MAX_MIB", "1", 1);
 #endif
     Require(PipelineJournalEnabled(), "the journal is disabled with a shader cache directory set");
     mock = MockVulkan{};
@@ -17784,6 +17786,30 @@ void pipelineJournalDeletedFileTests() {
     }
     RecordComputePipeline(longer, true);
     replayed(9, 9, "after another process started the file over");
+
+    const auto generation = [&] {
+        constexpr std::size_t GenerationOffset = 12;
+        std::vector<std::byte> bytes;
+        Require(ShaderRecompiler::ReadWholeFile(journal, bytes) && bytes.size() >= GenerationOffset + sizeof(std::uint32_t), "cannot read the journal's header");
+        std::uint32_t value = 0;
+        std::memcpy(&value, bytes.data() + GenerationOffset, sizeof(value));
+        return value;
+    };
+    const auto kept = generation();
+    const auto evicted = PipelineJournalTotals().evictedRecords;
+    std::mt19937 random(1);
+    for (std::uint32_t workgroupDwords = 100; workgroupDwords < 124; ++workgroupDwords) {
+        auto large = module(workgroupDwords);
+        auto words = makeModule({});
+        for (std::uint32_t word = 0; word < 16384; ++word) words.push_back(random());
+        large.spirv = std::move(words);
+        RecordComputePipeline(large, false);
+        FlushPipelineJournal();
+        if (PipelineJournalTotals().evictedRecords != evicted) break;
+        Require(generation() == kept, "an append changed the journal's generation");
+    }
+    Require(PipelineJournalTotals().evictedRecords != evicted, "the journal was not rewritten at its size cap");
+    Require(generation() != kept, "a rewrite at the size cap kept the journal's generation, so another process would not notice it");
     Require(mock.live == 0, "the deleted journal test leaked Vulkan objects");
 }
 
@@ -19325,11 +19351,11 @@ int main(int argc, char** argv) {
             std::cout << "deferred optimized relink is skipped after pipeline libraries are cleared\n";
             return 0;
         }
-#if defined(_WIN32) || defined(__APPLE__)
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-journal-deleted-file") {
             pipelineJournalDeletedFileTests();
             return 0;
         }
+#if defined(_WIN32) || defined(__APPLE__)
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-journal-replay-priority") {
             pipelineJournalReplayPriorityTests();
             std::cout << "the pipeline journal replay builds at a lower thread priority\n";
