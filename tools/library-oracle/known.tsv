@@ -1,43 +1,43 @@
-agcbuild_AcbAtomicGds_a	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_AcbAtomicGds_b	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_AcbAtomicGds_c	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_AcbCopyData_a	diff	the recording passes six of the export's nine arguments; the console's item size and write confirm are not recorded
-agcbuild_AcbCopyData_b	diff	the recording passes six of the export's nine arguments; the console's item size and write confirm are not recorded
-agcbuild_AcbCopyData_c	diff	the recording passes six of the export's nine arguments; the console's item size and write confirm are not recorded
-agcbuild_AcbDmaData_a	diff	the recording passes six of the export's ten arguments; the console's source address and byte count are not recorded
-agcbuild_AcbDmaData_b	diff	the recording passes six of the export's ten arguments; the console's source address and byte count are not recorded
-agcbuild_AcbDmaData_c	diff	the recording passes six of the export's ten arguments; the console's source address and byte count are not recorded
+agcbuild_AcbAtomicGds_a	diff	more than six arguments; the console's stack arguments are not known	a0=11:001d09c011000000040100005555000000000000000000000000000000000000000000000000000000000000
+agcbuild_AcbAtomicGds_b	diff	more than six arguments; the console's stack arguments are not known	a0=11:001d09c001000000040100000500000000000000000000000000000000000000000000000000000000000000
+agcbuild_AcbAtomicGds_c	diff	more than six arguments; the console's stack arguments are not known	a0=11:001d09c022000500000000000000000000000000000000000000000000000000000000000000000000000000
+agcbuild_AcbCopyData_a	diff	the recording passes six of the export's nine arguments; the console's item size and write confirm are not recorded	a0=6:004004c00421000400000000000000003333333300000000
+agcbuild_AcbCopyData_b	diff	the recording passes six of the export's nine arguments; the console's item size and write confirm are not recorded	a0=6:004004c00421000400000000000000000300000000000000
+agcbuild_AcbCopyData_c	diff	the recording passes six of the export's nine arguments; the console's item size and write confirm are not recorded	a0=6:004004c00002000000000000000000000000000000000000
+agcbuild_AcbDmaData_a	diff	the recording passes six of the export's ten arguments; the console's source address and byte count are not recorded	a0=7:005005c0002010040000000000000000333333330000000000000004
+agcbuild_AcbDmaData_b	diff	the recording passes six of the export's ten arguments; the console's source address and byte count are not recorded	a0=7:005005c0002010040000000000000000030000000000000000000004
+agcbuild_AcbDmaData_c	diff	the recording passes six of the export's ten arguments; the console's source address and byte count are not recorded	a0=7:005005c0000020000000000000000000000000000000000000000000
 agcbuild_AcbInitializeDefaultHardwareState_a	throw	AnyPS5 throws for arguments the console encodes
 agcbuild_AcbInitializeDefaultHardwareState_b	throw	AnyPS5 throws for arguments the console encodes
 agcbuild_AcbInitializeDefaultHardwareState_c	throw	AnyPS5 throws for arguments the console encodes
 agcbuild_AcbResetQueue_b	throw	the console returns a packet for instance 2; only the two bundled compatibility-module context descriptors are modelled, and retail instance bounds and state are unknown
-agcbuild_CbBranch_a	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_CbBranch_b	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_CbBranch_c	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_CbCondWrite_a	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_CbCondWrite_b	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_CbCondWrite_c	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_CbReleaseMem_a	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_CbReleaseMem_b	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_CbReleaseMem_c	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_DcbAtomicGds_a	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_DcbAtomicGds_b	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_DcbAtomicGds_c	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_DcbAtomicMem_a	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_DcbAtomicMem_b	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_DcbAtomicMem_c	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_DcbCopyData_a	diff	the recording passes six of the export's nine arguments; the console's item size and write confirm are not recorded
-agcbuild_DcbCopyData_b	diff	the recording passes six of the export's nine arguments; the console's item size and write confirm are not recorded
-agcbuild_DcbCopyData_c	diff	the recording passes six of the export's nine arguments; the console's item size and write confirm are not recorded
-agcbuild_DcbDmaData_a	diff	the recording passes six of the export's twelve arguments; the console's source address and byte count are not recorded
-agcbuild_DcbDmaData_b	diff	the recording passes six of the export's twelve arguments; the console's source address and byte count are not recorded
-agcbuild_DcbDmaData_c	diff	the recording passes six of the export's twelve arguments; the console's source address and byte count are not recorded
-agcbuild_DcbGetLodStats_a	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_DcbGetLodStats_b	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_DcbGetLodStats_c	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_DcbResetQueue_b	diff	the packet differs from the console's; not yet analysed
+agcbuild_CbBranch_a	diff	more than six arguments; the console's stack arguments are not known	a0=14:003f0cc001020000303333330000000044444444000000005555555500000000000000000000000000000000000000000000000000000000
+agcbuild_CbBranch_b	diff	more than six arguments; the console's stack arguments are not known	a0=14:003f0cc001020000000000000000000004000000000000000500000000000000000000000000000000000000000000000000000000000000
+agcbuild_CbBranch_c	diff	more than six arguments; the console's stack arguments are not known	a0=14:003f0cc002040000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+agcbuild_CbCondWrite_a	diff	more than six arguments; the console's stack arguments are not known	a0=9:004507c01102000055555555000000000000000000000000333333330000000044444444
+agcbuild_CbCondWrite_b	diff	more than six arguments; the console's stack arguments are not known	a0=9:004507c01102000005000000000000000000000000000000030000000000000004000000
+agcbuild_CbCondWrite_c	diff	more than six arguments; the console's stack arguments are not known	a0=9:004507c01200000000000000000000000000000000000000000000000000000000000000
+agcbuild_CbReleaseMem_a	diff	more than six arguments; the console's stack arguments are not known	a0=8:004906c011252200000003005455555500000000000000000000000000000000
+agcbuild_CbReleaseMem_b	diff	more than six arguments; the console's stack arguments are not known	a0=8:004906c001250000000003000400000000000000000000000000000000000000
+agcbuild_CbReleaseMem_c	diff	more than six arguments; the console's stack arguments are not known	a0=8:004906c022454400000000000000000000000000000000000000000000000000
+agcbuild_DcbAtomicGds_a	diff	more than six arguments; the console's stack arguments are not known	a0=11:001d09c022000540150000000000000000000000000000000000000000000000000000000000000000000000
+agcbuild_DcbAtomicGds_b	diff	more than six arguments; the console's stack arguments are not known	a0=11:001d09c002000040050000000000000000000000000000000000000000000000000000000000000000000000
+agcbuild_DcbAtomicGds_c	diff	more than six arguments; the console's stack arguments are not known	a0=11:001d09c044001080000000000000000000000000000000000000000000000000000000000000000000000000
+agcbuild_DcbAtomicMem_a	diff	more than six arguments; the console's stack arguments are not known	a0=9:001e07c02203004055555555000000000000000000000000000000000000000000000000
+agcbuild_DcbAtomicMem_b	diff	more than six arguments; the console's stack arguments are not known	a0=9:001e07c00203004005000000000000000000000000000000000000000000000000000000
+agcbuild_DcbAtomicMem_c	diff	more than six arguments; the console's stack arguments are not known	a0=9:001e07c04400008000000000000000000000000000000000000000000000000000000000
+agcbuild_DcbCopyData_a	diff	the recording passes six of the export's nine arguments; the console's item size and write confirm are not recorded	a0=6:004004c00228000400000000000000003333333300000000
+agcbuild_DcbCopyData_b	diff	the recording passes six of the export's nine arguments; the console's item size and write confirm are not recorded	a0=6:004004c00220000400000000000000000300000000000000
+agcbuild_DcbCopyData_c	diff	the recording passes six of the export's nine arguments; the console's item size and write confirm are not recorded	a0=6:004004c00001000000000000000000000000000000000000
+agcbuild_DcbDmaData_a	diff	the recording passes six of the export's twelve arguments; the console's source address and byte count are not recorded	a0=7:005005c0010020260000000000000000444444440000000000000004
+agcbuild_DcbDmaData_b	diff	the recording passes six of the export's twelve arguments; the console's source address and byte count are not recorded	a0=7:005005c0010020260000000000000000040000000000000000000004
+agcbuild_DcbDmaData_c	diff	the recording passes six of the export's twelve arguments; the console's source address and byte count are not recorded	a0=7:005005c0000000000000000000000000000000000000000000000008
+agcbuild_DcbGetLodStats_a	diff	more than six arguments; the console's stack arguments are not known	a0=5:008e03c033333333002222220000000000100510
+agcbuild_DcbGetLodStats_b	diff	more than six arguments; the console's stack arguments are not known	a0=5:008e03c003000000000000000000000000100410
+agcbuild_DcbGetLodStats_c	diff	more than six arguments; the console's stack arguments are not known	a0=5:008e03c000000000404444443333333300000020
+agcbuild_DcbResetQueue_b	diff	the packet differs from the console's; not yet analysed	a0=2:001200c002000000
 agcbuild_DcbWaitRegMem_b	skip	the ninth argument, pollCycles, comes from the caller's stack, which neither the replay nor the measurement sets
-kx_attr_getstack_default	diff	a 1 MiB default stack on purpose, see docs/dev/debt/libkernel.md
-nh_ntop_v6	diff	the console leaves stale bytes after the string, which are not modelled
-nh_player_dialog_param_init	diff	returns void, so the console's return register is not a result
+kx_attr_getstack_default	diff	a 1 MiB default stack on purpose, see docs/dev/debt/libkernel.md	a1=0000100000000000
+nh_ntop_v6	diff	the console leaves stale bytes after the string, which are not modelled	a2=3a3a3100abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab
+nh_player_dialog_param_init	diff	returns void, so the console's return register is not a result	ret=*
 sceHttpUriUnescape	skip	reads the process parameters that only the title loader sets up

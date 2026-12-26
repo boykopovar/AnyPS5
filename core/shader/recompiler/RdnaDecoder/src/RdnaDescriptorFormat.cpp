@@ -179,6 +179,10 @@ bool IsConvertedUnormTextureFormat(IrBufferFormat format) {
     return format == IrBufferFormat::Format11_11_10UNorm || format == IrBufferFormat::Format10_11_11UNorm || format == IrBufferFormat::Format2_10_10_10UNorm;
 }
 
+bool IsConvertedSampleTextureFormat(IrBufferFormat format) {
+    return IsConvertedUnormTextureFormat(format) || format == IrBufferFormat::Format6E4Float;
+}
+
 bool IsConvertedSignedTextureFormat(IrBufferFormat format) {
     return format == IrBufferFormat::Format11_11_10SNorm || format == IrBufferFormat::Format11_11_10SInt || format == IrBufferFormat::Format10_11_11SNorm || format == IrBufferFormat::Format10_11_11SInt || format == IrBufferFormat::Format2_10_10_10SNorm || format == IrBufferFormat::Format2_10_10_10SInt;
 }
@@ -260,7 +264,10 @@ std::uint32_t GcnImageFormat(std::uint32_t dataFormat, std::uint32_t numberForma
 }
 
 std::array<std::uint32_t, 8> GcnImageWords(std::span<const std::uint32_t, 8> gcn) {
-    const auto format = GcnImageFormat((gcn[1] >> 20u) & 0x3fu, (gcn[1] >> 26u) & 0xfu);
+    constexpr std::uint32_t UnsupportedGcnFormats = 0x180u;
+    const auto dataFormat = (gcn[1] >> 20u) & 0x3fu;
+    const auto converted = GcnImageFormat(dataFormat, (gcn[1] >> 26u) & 0xfu);
+    const auto format = converted == 0u && dataFormat != 0u ? UnsupportedGcnFormats | dataFormat : converted;
     const auto width = gcn[2] & 0x3fffu;
     const auto height = (gcn[2] >> 14u) & 0x3fffu;
     const auto type = gcn[3] >> 28u;
@@ -273,6 +280,7 @@ std::array<std::uint32_t, 8> GcnImageWords(std::span<const std::uint32_t, 8> gcn
     words[3] = (gcn[3] & 0x000fffffu) | (type << 28u);
     words[4] = (layered ? (gcn[5] >> 13u) & 0x1fffu : gcn[4] & 0x1fffu) | ((gcn[5] & 0x1fffu) << 16u);
     words[5] = lastLevel << 4u;
+    words[6] = layered ? (gcn[4] & 0x1fffu) << 8u : 0u;
     words[7] = ((gcn[3] >> 20u) & 0x1fu) | (((gcn[3] >> 25u) & 1u) << 5u) | (((gcn[4] >> 13u) & 0x3fffu) << 6u);
     return words;
 }
@@ -280,7 +288,7 @@ std::array<std::uint32_t, 8> GcnImageWords(std::span<const std::uint32_t, 8> gcn
 std::uint32_t GcnBufferWord3(std::uint32_t word1, std::uint32_t word3) {
     const std::uint32_t format = GcnBufferFormats()[(word3 >> 12u) & 0x7fu];
     const std::uint32_t outOfBounds = ((word1 >> 16u) & 0x3fffu) != 0u ? 1u : 3u;
-    return (word3 & 0xc0e00fffu) | (format << 12u) | (outOfBounds << 28u);
+    return (word3 & 0xc0f80fffu) | (format << 12u) | (outOfBounds << 28u);
 }
 
 IrTextureNumericClass VertexInputNumericClass(IrBufferFormat format) {

@@ -89,16 +89,12 @@ bool IsTemporaryMountPoint(const AppContentMountPoint& mountPoint) {
     return std::strncmp(mountPoint.data, TEMPORARY_MOUNT_POINT, sizeof(mountPoint.data)) == 0;
 }
 
-std::atomic<std::uint64_t> download0QuotaMiB{0};
-std::once_flag download0QuotaOnce;
 std::atomic<std::uint64_t> download1QuotaBytes{0};
 std::atomic<std::uint64_t> download2QuotaBytes{0};
 
 std::atomic<std::uint64_t>& Download0QuotaMiB() {
-    std::call_once(download0QuotaOnce, [] {
-        download0QuotaMiB.store(GetAppDownloadDataSizeMiB_nid_postfix());
-    });
-    return download0QuotaMiB;
+    static std::atomic<std::uint64_t> quota{GetAppDownloadDataSizeMiB_nid_postfix()};
+    return quota;
 }
 
 int UpdateDownloadQuota(const char* mountPoint, std::atomic<std::uint64_t>& quota, std::uint64_t requested, bool expand) {
