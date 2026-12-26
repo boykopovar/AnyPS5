@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "../../tools/PipelineInputsCheck.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
@@ -58,6 +59,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -191,7 +193,8 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block) {
 }
 
 void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::span<const std::uint32_t> pixelCode,
-          bool blended = false, bool recordInputs = false, bool probeRecordingQueue = false, bool retryStageInputs = false, bool heap = false) {
+          bool blended = false, bool recordInputs = false, std::uint32_t inputTag = 0, bool probeRecordingQueue = false,
+          bool retryStageInputs = false, bool expectDeferredInputs = false, bool probeChangedOutput = false, bool heap = false) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -218,7 +221,12 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
         out.close();
         Require(static_cast<bool>(out), "could not seed an incompatible input store");
     }
-    if (recordInputs) vertexResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(vertex, vertexMemory, vertexResult, nullptr);
+    if (recordInputs) {
+        const auto source = vertexResult;
+        vertexResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(vertex, vertexMemory, source, nullptr);
+        Require(vertexResult != source && AgcDriver::Graphics::RecordGraphicsPipelineStageInput(vertex, vertexMemory, source, nullptr) == vertexResult,
+                "a stage result captured again with the same input did not reuse its captured copy");
+    }
     const auto vertexPush = static_cast<std::uint32_t>(vertexResult->pushConstants.size());
 
     AgcDriver::Graphics::State state{};
@@ -250,7 +258,11 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
 
     const auto codeAddress = reinterpret_cast<std::uintptr_t>(pixelCode.data());
     const AgcDriver::Registers context{{0x1b6, 0x8000}, {0x1b3, 0}, {0x1b4, 0}, {0x203, 0}, {0x1c5, Float32Export}};
-    const std::array<ShaderRecompiler::MemoryRegion, 1> pixelMemory{{{codeAddress, std::as_bytes(pixelCode)}}};
+    const std::array<ShaderRecompiler::MemoryRegion, 2> taggedMemory{{
+        {codeAddress, std::as_bytes(pixelCode)},
+        {reinterpret_cast<std::uintptr_t>(&inputTag), std::as_bytes(std::span(&inputTag, 1))},
+    }};
+    const auto pixelMemory = std::span(taggedMemory).first(recordInputs ? 2 : 1);
     ShaderRecompiler::RecompileRequest fragment{
         {ShaderStage::Fragment, codeAddress, pixelCode, 0, {}},
         {waveSize, 0, {}, std::nullopt, AgcDriver::Graphics::DecodePixelStageInfo(context, {}), std::nullopt, pixelMemory},
@@ -272,14 +284,18 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
         pixelResult = std::move(drawnPixel);
     }
     if (recordInputs) pixelResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(invocation.Request(), pixelMemory, pixelResult, capture.get());
-    if (retryStageInputs) {
+    if (expectDeferredInputs) {
         using namespace AgcDriver::Graphics;
         FlushPipelineInputs();
-        const auto seeded = ReadPipelineInputs(PipelineInputsPath());
-        Require(seeded.present && !seeded.headerValid && seeded.requests.empty() && seeded.graphics.empty(), "the first stage input write replaced or appended to the incompatible input store");
-        Require(std::filesystem::remove(PipelineInputsPath()), "could not remove the incompatible input store");
-        vertexResult = RecordGraphicsPipelineStageInput(vertex, vertexMemory, vertexResult, nullptr);
-        pixelResult = RecordGraphicsPipelineStageInput(invocation.Request(), pixelMemory, pixelResult, capture.get());
+        Require(!ReadPipelineInputs(PipelineInputsPath()).present, "a stage-only write used space before its graphics recipe");
+        std::vector<std::byte> pressure(std::size_t{9} << 20u);
+        const std::array<ShaderRecompiler::MemoryRegion, 2> extraMemory{{
+            vertexMemory.front(), {reinterpret_cast<std::uintptr_t>(pressure.data()), pressure}
+        }};
+        for (const auto marker : {std::byte{1}, std::byte{2}}) {
+            pressure.front() = marker;
+            static_cast<void>(RecordGraphicsPipelineStageInput(vertex, extraMemory, vertexResult, nullptr));
+        }
     }
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
         {ShaderStage::Vertex, vertexResult.get(), 0},
@@ -287,6 +303,14 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     }};
     const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(Triangle.size()), 0, 1, 0, false};
     device.Draw(state, draw, shaders);
+    if (retryStageInputs) {
+        using namespace AgcDriver::Graphics;
+        FlushPipelineInputs();
+        const auto seeded = ReadPipelineInputs(PipelineInputsPath());
+        Require(seeded.present && !seeded.headerValid && seeded.requests.empty() && seeded.graphics.empty(), "the first graphics input write replaced or appended to the incompatible input store");
+        Require(std::filesystem::remove(PipelineInputsPath()), "could not remove the incompatible input store");
+        device.Draw(state, draw, shaders);
+    }
     if (probeRecordingQueue) {
         using namespace AgcDriver::Graphics;
         FlushPipelineInputs();
@@ -304,7 +328,18 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
         device.Draw(state, draw, shaders);
         const bool kept = RunOnPipelineJournalWriter([] {}, reserve);
         release.set_value();
+        FlushPipelineInputs();
         Require(kept, "a repeated draw queued a duplicate graphics recipe");
+    }
+    if (probeChangedOutput) {
+        using namespace AgcDriver::Graphics;
+        auto alternate = std::make_shared<ShaderRecompiler::RecompileResult>(*pixelResult);
+        alternate->spirv[2] ^= 1u;
+        Require(alternate->Identity() != pixelResult->Identity(), "the alternate shader has the original output identity");
+        const auto recorded = RecordGraphicsPipelineStageInput(invocation.Request(), pixelMemory, alternate, capture.get());
+        auto differentShaders = shaders;
+        differentShaders.back().program = recorded.get();
+        device.Draw(state, draw, differentShaders);
     }
 }
 
@@ -771,7 +806,7 @@ int BindlessSwitchTests() {
         const std::array<AgcDriver::Graphics::CompiledShader, 1> unregisteredStages{{{ShaderRecompiler::ShaderStage::Compute, &unregistered, 0}}};
         AgcDriver::Graphics::RecordComputePipeline(unregistered, AgcDriver::Graphics::PushConstantStages(unregisteredStages) != 0u);
         std::memset(target.data, 0, target.bytes);
-        Draw(*device, DecodeTarget(target), Program(std::array<float, 4>{1.0f, 0.0f, 0.0f, 1.0f}), false, false, false, false, true);
+        Draw(*device, DecodeTarget(target), Program(std::array<float, 4>{1.0f, 0.0f, 0.0f, 1.0f}), false, false, 0, false, false, false, false, true);
         device->WaitIdle();
         AgcDriver::Graphics::FlushPipelineJournal();
         const auto recorded = Snapshot();
@@ -852,6 +887,56 @@ void ReplayRacesDispatchTests() {
     Require(!error, "cannot remove the raced pipelines' journal");
     std::filesystem::rename(aside, path, error);
     Require(!error, "cannot put the journal back after the raced pipelines");
+}
+
+void IdentityLogTests() {
+    using namespace NarrowConstantStoreFixture;
+    Block compute(BlockBytes);
+    const auto words = AddressWords(compute);
+    const auto skipped = ComputeCode(11);
+    const auto replayed = ComputeCode(12);
+    const auto dispatch = [&](AgcDriver::VulkanDevice& device, const std::vector<std::uint32_t>& code) {
+        const auto result = CompileCompute(device, code, words, 32);
+        device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device.WaitIdle();
+    };
+    {
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the device for the identity log recording could not be opened");
+        device->WaitForPipelineJournalReplay();
+        dispatch(*device, skipped);
+        dispatch(*device, replayed);
+        AgcDriver::Graphics::FlushPipelineJournal();
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[identity-log] replay\n");
+    SetEnvironment("APS5_PIPELINE_JOURNAL_ENTRIES", "0");
+    SetEnvironment("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", "1");
+    {
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the device for the identity log replay could not be opened");
+        device->WaitForPipelineJournalReplay();
+        const auto created = device->ComputePipelinesCreated();
+        dispatch(*device, replayed);
+        Require(device->ComputePipelinesCreated() == created, "the newest pipeline was not built by the replay");
+        dispatch(*device, skipped);
+        Require(device->ComputePipelinesCreated() == created + 1, "the capped pipeline was not built at its first use");
+        const auto aheadCode = ComputeCode(14);
+        const auto ahead = CompileCompute(*device, aheadCode, words, 32);
+        AgcDriver::ProfilePrint_nid_no_patch("[identity-log] ahead\n");
+        Require(device->ComputePipelineAhead(ahead) == AgcDriver::VulkanDevice::PipelineAhead::Start, "a new compute pipeline was not handed out for a build ahead");
+        device->PrebuildComputePipeline(ahead, reinterpret_cast<std::uintptr_t>(aheadCode.data()));
+        Require(device->AwaitComputePipelineAhead(ahead, std::chrono::steady_clock::now() + std::chrono::seconds(10)), "the build ahead did not settle");
+        dispatch(*device, aheadCode);
+        const auto stagedCode = ComputeCode(15);
+        const auto staged = CompileCompute(*device, stagedCode, words, 32);
+        AgcDriver::ProfilePrint_nid_no_patch("[identity-log] speculative\n");
+        Require(device->ComputePipelineAhead(staged, AgcDriver::VulkanDevice::AheadDemand::Speculative) == AgcDriver::VulkanDevice::PipelineAhead::Start, "a new compute pipeline was not handed out for a speculative build");
+        device->PrebuildComputePipeline(staged, reinterpret_cast<std::uintptr_t>(stagedCode.data()));
+        Require(device->AwaitComputePipelineAhead(staged, std::chrono::steady_clock::now() + std::chrono::seconds(10)), "the speculative build did not settle");
+        dispatch(*device, stagedCode);
+        AgcDriver::ProfilePrint_nid_no_patch("[identity-log] end\n");
+    }
+    AgcDriver::ProfileOutput_nid_no_patch().Flush();
 }
 
 void NewestEntriesTests() {
@@ -1726,12 +1811,15 @@ int main(int argc, char** argv) {
         const bool computeInput = recoverInputHeader || (argc == 2 && std::string_view(argv[1]) == "--compute-input");
         const bool stageRetry = argc == 2 && std::string_view(argv[1]) == "--graphics-input-stage-retry";
         const bool graphicsInput = stageRetry || (argc == 2 && std::string_view(argv[1]) == "--graphics-input");
-        if (computeInput || graphicsInput) {
+        const bool graphicsAdmission = argc == 2 && std::string_view(argv[1]) == "--graphics-input-admission";
+        const bool graphicsStoreChange = argc == 2 && std::string_view(argv[1]) == "--graphics-input-store-change";
+        if (computeInput || graphicsInput || graphicsAdmission || graphicsStoreChange) {
             SetEnvironment("APS5_PIPELINE_INPUTS", "1");
             SetEnvironment("APS5_PIPELINE_INPUTS_MAX_MIB", "4");
         }
         const bool cacheSwitches = argc >= 2 && std::string(argv[1]) == "--cache-switches";
         if (cacheSwitches) SetEnvironment("APS5_HEADLESS_PIPELINE_CACHE", "1");
+        if (graphicsAdmission) SetEnvironment("APS5_PIPELINE_INPUTS_PER_MODULE", "2");
         struct Cleanup {
             std::filesystem::path directory;
             ~Cleanup() {
@@ -1759,6 +1847,71 @@ int main(int argc, char** argv) {
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
+            if (graphicsAdmission) {
+                using namespace AgcDriver::Graphics;
+                Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
+                const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
+                const auto code = Program(red);
+                const auto color = DecodeTarget(target);
+                for (std::uint32_t input = 0; input < 3; ++input) {
+                    Draw(*device, color, code, false, true, input, input == 2, false, input == 0);
+                    FlushPipelineInputs();
+                }
+                const auto limited = ReadPipelineInputs(PipelineInputsPath());
+                Require(limited.graphics.size() == 2 && limited.requests.size() == 3,
+                        "the same pipeline did not stop at two distinct inputs");
+                Require(PipelineInputLostDraws() == 1, "the refused draw was not counted");
+                ExpectTexel(*device, target, 0x801f, "the capped draws of the graphics admission fixture");
+                std::memset(target.data, 0, target.bytes);
+                Draw(*device, color, code, true, true, 2);
+                ExpectTexel(*device, target, 0x801f, "the new pipeline of the graphics admission fixture");
+                FlushPipelineInputs();
+                const auto extended = ReadPipelineInputs(PipelineInputsPath());
+                Require(extended.graphics.size() == 3 && extended.requests.size() == 4,
+                        "the already capped module lost the first exact input of a new pipeline");
+                const auto thirdInput = std::ranges::find_if(extended.requests, [&](const PipelineInputRequest& request) {
+                    return std::ranges::none_of(limited.requests, [&](const PipelineInputRequest& earlier) { return earlier.id == request.id; });
+                });
+                const auto newPipeline = std::ranges::find_if(extended.graphics, [&](const PipelineInputGraphics& graphics) {
+                    return std::ranges::none_of(limited.graphics, [&](const PipelineInputGraphics& earlier) {
+                        return earlier.id == graphics.id && earlier.recipe == graphics.recipe;
+                    });
+                });
+                Require(thirdInput != extended.requests.end() && thirdInput->stage == ShaderStage::Fragment && newPipeline != extended.graphics.end() &&
+                        std::ranges::any_of(newPipeline->stages, [&](const PipelineInputStage& stage) {
+                            return stage.stage == ShaderStage::Fragment && stage.request == thirdInput->id;
+                        }), "the new pipeline does not use the third input variant");
+                Draw(*device, color, code, true, true, 3, true);
+                FlushPipelineInputs();
+                Require(PipelineInputLostDraws() == 2, "the module cap should refuse only the first draw of the new input");
+                const auto refused = ReadPipelineInputs(PipelineInputsPath());
+                Require(refused.graphics.size() == extended.graphics.size() && refused.requests.size() == extended.requests.size(),
+                        "the module cap admitted a second input for the blended pipeline");
+                return 0;
+            }
+            if (graphicsStoreChange) {
+                using namespace AgcDriver::Graphics;
+                Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
+                const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
+                const auto code = Program(red);
+                const auto color = DecodeTarget(target);
+                Draw(*device, color, code, false, true);
+                FlushPipelineInputs();
+                const auto first = PipelineInputDrawRecordsForTest();
+                Draw(*device, color, code, true, true);
+                FlushPipelineInputs();
+                const auto both = PipelineInputDrawRecordsForTest();
+                Require(first != 0 && both > first, "the two pipelines did not keep their draw records");
+                Require(std::filesystem::remove(PipelineInputsPath()), "could not remove the input store");
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                Draw(*device, color, code, true, true);
+                FlushPipelineInputs();
+                Require(PipelineInputDrawRecordsForTest() == both - first,
+                        "a pipeline that was not drawn again kept its stale draw records after the input store changed");
+                Require(ReadPipelineInputs(PipelineInputsPath()).graphics.size() == 1, "the redrawn pipeline did not record its inputs in the new store");
+                ExpectTexel(*device, target, 0x801f, "the store change fixture");
+                return 0;
+            }
             if (graphicsInput) {
                 using namespace AgcDriver::Graphics;
                 const ShaderRecompiler::RecompileResult synthetic{};
@@ -1777,12 +1930,22 @@ int main(int argc, char** argv) {
                         "the graphics recipe did not distinguish generated barycentric stages from guest stages");
                 Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
                 const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
-                Draw(*device, DecodeTarget(target), Program(red), false, true, !stageRetry, stageRetry);
+                Draw(*device, DecodeTarget(target), Program(red), false, true, 0, !stageRetry, stageRetry, false, !stageRetry);
                 ExpectTexel(*device, target, 0x801f, "the graphics input fixture");
                 FlushPipelineInputs();
                 const auto contents = ReadPipelineInputs(PipelineInputsPath());
-                Require(contents.headerValid && contents.requests.size() == 2 && contents.graphics.size() == 1, "the input store did not record both stages and their graphics recipe");
+                Require(contents.headerValid && contents.requests.size() == (stageRetry ? 2u : 3u) &&
+                        contents.graphics.size() == (stageRetry ? 1u : 2u), "the input store did not record every stage output");
                 const auto& graphics = contents.graphics.front();
+                if (!stageRetry) {
+                    const auto& changedStage = contents.graphics.back().stages.back();
+                    const auto& originalStage = graphics.stages.back();
+                    Require(contents.graphics.back().id == graphics.id && changedStage.request == originalStage.request &&
+                            changedStage.output != originalStage.output, "the changed output did not retain the original input identity");
+                    Require(std::ranges::any_of(contents.requests, [&](const auto& request) {
+                        return request.id == changedStage.request && request.output == changedStage.output;
+                    }), "the changed graphics record did not keep its exact stage output");
+                }
                 std::ifstream journal(PipelineJournalPath(), std::ios::binary);
                 std::array<std::uint32_t, 2> journalHeader{};
                 journal.read(reinterpret_cast<char*>(journalHeader.data()), sizeof(journalHeader));
@@ -1855,6 +2018,25 @@ int main(int argc, char** argv) {
                 Require(recovered.headerValid && recovered.bytes == contents.bytes && recovered.bytes == recovered.validBytes &&
                         recovered.requests.size() == 1 && recovered.compute.size() == 1,
                         "an identical compute input did not repair the incomplete tail");
+                {
+                    auto foreign = input;
+                    ++foreign.sourceVersion;
+                    const auto writerStamp = std::filesystem::last_write_time(path);
+                    std::ofstream rewritten(path, std::ios::binary | std::ios::trunc);
+                    for (const auto& bytes : {EncodePipelineInputsHeader(), EncodePipelineInputRequest(foreign), EncodePipelineInputCompute(contents.compute.front())}) {
+                        rewritten.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                    }
+                    rewritten.close();
+                    Require(rewritten.good(), "could not rewrite the input store with another source version's request");
+                    Require(std::filesystem::file_size(path) == recovered.bytes, "the rewritten input store does not keep the size the writer last saw");
+                    std::filesystem::last_write_time(path, writerStamp + std::chrono::seconds(1));
+                }
+                static_cast<void>(CompileCompute(*device, code, words, 32, nullptr, true));
+                FlushPipelineInputs();
+                const auto current = ReadPipelineInputs(path);
+                Require(current.headerValid && current.requests.size() == 2 && current.compute.size() == 1 &&
+                        std::ranges::count(current.requests, input.sourceVersion, &PipelineInputRequest::sourceVersion) == 1,
+                        "a compute pipeline already in the store did not record its current source version's request");
                 Require(!RunOnPipelineJournalWriter({}, 0), "the journal writer accepted an empty input callback");
                 device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
                 device->WaitIdle();
@@ -1890,6 +2072,11 @@ int main(int argc, char** argv) {
 #endif
         if (argc >= 2 && std::string(argv[1]) == "--benchmark") {
             Benchmark(argc >= 3 ? static_cast<std::uint32_t>(std::strtoul(argv[2], nullptr, 10)) : 24u);
+            return 0;
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--identity-log") {
+            IdentityLogTests();
+            std::puts("pipeline journal identity log passed");
             return 0;
         }
         if (argc >= 2 && std::string(argv[1]) == "--compile-only") return CompileOnlyReplayTests();
