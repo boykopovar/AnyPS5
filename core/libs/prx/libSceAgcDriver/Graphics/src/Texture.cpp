@@ -8581,7 +8581,22 @@ bool StorageTexture::clearByKeysFill(DccKeys keys, std::uint8_t key) {
     return true;
 }
 
-bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::uint32_t layer, const char*& refusal, bool allowRegisterClear) {
+std::vector<std::pair<std::uint64_t, std::uint64_t>> StorageTexture::bytesBetweenTexels(std::uint32_t layer) const {
+    constexpr std::uint64_t FillGranule = 16;
+    constexpr std::uint64_t JoinedDistance = 65536;
+    const auto first = layer == WholeImage ? std::uint64_t{0} : geometry.GuestLayerOffset(layer);
+    const std::pair<std::uint64_t, std::uint64_t> range{first, first + (layer == WholeImage ? guestBytes : geometry.layerBytes)};
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> joined;
+    for (const auto& [from, to] : uncoveredBytes(std::span(&range, 1))) {
+        const auto begin = descriptor.baseAddress + from / FillGranule * FillGranule;
+        const auto end = descriptor.baseAddress + std::min((to + FillGranule - 1) / FillGranule * FillGranule, range.second);
+        if (!joined.empty() && begin <= joined.back().second + JoinedDistance) joined.back().second = end;
+        else joined.emplace_back(begin, end);
+    }
+    return joined;
+}
+
+bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::uint32_t layer, const char*& refusal, bool allowRegisterClear, const FillBytes& fillBetweenTexels) {
     // Debug aid (APS5_TRACE_FILL_COVER=1): the first layer covers refused, with the surface, the
     // pattern and the generation the refusal was memoized at (ClassifyFill's layerRefusedGeneration).
     static const bool trace = std::getenv("APS5_TRACE_FILL_COVER") != nullptr;
@@ -8675,6 +8690,9 @@ bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::u
     // A neighbour's results shadowed in the range's edge units reach the import before the stamp
     // below makes those units stale (nothing for a 64 KiB-multiple surface).
     PublishShadow(begin, bytes, PublishScope::PartialUnits, PublishReason::FillClear);
+    if (fillBetweenTexels) {
+        for (const auto& [from, to] : bytesBetweenTexels(layer)) fillBetweenTexels(from, static_cast<std::size_t>(to - from));
+    }
     GuestMemory::MarkWritten(begin, bytes);
     const auto commands = recorder->Commands(PassBreak::Fill);
     const auto timing = recorder->BeginGpuTiming(Recorder::CommandClass::FillClear);
