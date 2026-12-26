@@ -2,7 +2,7 @@
 
 ## change [sceOpusCeltEncCtl, sceOpusCeltMultistreamEncCreate, sceOpusCeltMultistreamEncCtl and sceOpusCeltMultistreamEncCreateEx]
 
-- [sceOpusCeltMultistreamEncCreate, sceOpusCeltMultistreamEncCtl and sceOpusCeltMultistreamEncCreateEx](../../../core/libs/prx/libSceOpusCeltEnc/Export.cpp) answer only the checks firmware 13.42 makes before it uses the state, read from disassembly, not measured on a console, and throw through `NotImplemented_nid_no_patch` past them: `MultistreamEncCtl` dispatches requests 4000 to 4047 and -1 through a table that was not read, and the create calls need a multistream encoder, which this implementation does not create. The declarations carry only the arguments those checks read, and their names are mine.
+- [sceOpusCeltMultistreamEncCreate, sceOpusCeltMultistreamEncCtl and sceOpusCeltMultistreamEncCreateEx](../../../core/libs/prx/libSceOpusCeltEnc/Export.cpp) answer only the checks firmware 13.42 makes before it uses the state, read from disassembly, and throw through `NotImplemented_nid_no_patch` past them. On a PS5 (firmware 11.60, payload process, [one run](https://github.com/boykopovar/AnyPS5/pull/27400#issuecomment-7183542880)) all three returned `0x813F0001` for a null state (`CreateEx` with its context null too), as here; the other checks were not measured. `MultistreamEncCtl` dispatches requests 4000 to 4047 and -1 through a table that was not read, and the create calls need a multistream encoder, which this implementation does not create. The declarations carry only the arguments those checks read, and their names are mine.
 
 ## add Unknown function info
 
