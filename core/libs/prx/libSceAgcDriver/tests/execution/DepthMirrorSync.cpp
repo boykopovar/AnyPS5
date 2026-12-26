@@ -53,7 +53,7 @@ void Bind(const Context& context, const DepthTarget& target) {
     DepthSurfaceView(context, target);
 }
 
-void SyncFailureCase(AgcDriver::VulkanDevice& device, const Context& context, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane) {
+bool SyncFailureCase(AgcDriver::VulkanDevice& device, const Context& context, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane) {
 #ifdef APS5_AGC_ALLOCATION_COUNT
     const auto surface = MirroredSurface(plane);
     const auto target = TargetOf(surface);
@@ -78,12 +78,14 @@ void SyncFailureCase(AgcDriver::VulkanDevice& device, const Context& context, co
     }
     if (aborted == 0) failures.push_back("failed sync: no failed allocation left the bind");
     std::printf("failed sync: %zu binds aborted\n", aborted);
+    return true;
 #else
     static_cast<void>(device);
     static_cast<void>(context);
     static_cast<void>(shaders);
     static_cast<void>(plane);
-    std::puts("failed sync: not run, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds");
+    std::puts("failed sync: skipped, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds");
+    return false;
 #endif
 }
 
@@ -129,14 +131,20 @@ int main() {
         GuestAllocations::Mutation().Add(block, BlockBytes, true, true, true);
         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
         const auto shaders = DepthFastClearHarness::Compile(*device);
-        SyncFailureCase(*device, context, shaders, block);
-        StagingKeepCase(*device, context, block + PlaneBytes);
+        bool ran = SyncFailureCase(*device, context, shaders, block);
+        if (const auto* recorder = Recorder::Active(); recorder != nullptr && !recorder->HasTimeline()) {
+            std::puts("staging copy: skipped, the device has no timeline semaphores to hold a batch on the GPU");
+        } else {
+            StagingKeepCase(*device, context, block + PlaneBytes);
+            ran = true;
+        }
         device->WaitIdle();
         ClearDepthSurfaces(context.device);
         GuestAllocations::Mutation().Remove(block);
         ReleaseWatched(block, BlockBytes);
         for (const auto& failure : failures) std::cerr << failure << '\n';
-        return failures.empty() ? 0 : 1;
+        if (!failures.empty()) return 1;
+        return ran ? 0 : VulkanTestSkipped;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
