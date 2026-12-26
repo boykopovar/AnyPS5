@@ -957,6 +957,62 @@ static void CheckExp2Errno() {
     Require(std::fetestexcept(FE_OVERFLOW | FE_INEXACT) == (FE_OVERFLOW | FE_INEXACT));
 }
 
+static void CheckPowfEnvironment() {
+    constexpr struct {
+        std::uint32_t x;
+        std::uint32_t y;
+        unsigned mxcsr;
+        std::uint32_t result;
+        unsigned sseFlags;
+        unsigned x87Flags;
+        int error;
+    } cases[] = {
+        {0x73000000, 0x3f400000, 0x1f80, 0x661837f0, 0x20, 0x00, 37},
+        {0x73800000, 0x3f400000, 0x1f80, 0x66800000, 0x28, 0x00, 37},
+        {0x73800000, 0x3f000000, 0x1f80, 0x59800000, 0x00, 0x00, 37},
+        {0x77800000, 0xbfa00000, 0x1f80, 0x00000200, 0x2a, 0x00, 37},
+        {0x77800000, 0xbfa00000, 0x1fc0, 0x00000000, 0x28, 0x00, 37},
+        {0x77800000, 0xbfa00000, 0x9f80, 0x00000000, 0x3a, 0x00, 37},
+        {0x40400000, 0xc2b40000, 0x1f80, 0x00000052, 0x22, 0x30, 37},
+        {0x40000000, 0xc3150000, 0x1fc0, 0x00000000, 0x00, 0x00, 37},
+        {0x40000000, 0xc3150000, 0x1f80, 0x00000001, 0x02, 0x00, 37},
+        {0xc0000000, 0x3f000000, 0x1f80, 0xffc00000, 0x01, 0x01, EDOM},
+        {0xbf800000, 0x3f400000, 0x5f80, 0xffc00000, 0x01, 0x01, EDOM},
+        {0x40000000, 0x43000000, 0x3f80, 0x7f7fffff, 0x28, 0x28, ERANGE},
+        {0x40000000, 0xc3160000, 0x5f80, 0x00000001, 0x30, 0x30, ERANGE},
+        {0x40000000, 0x4d800000, 0x3f80, 0x7f7fffff, 0x28, 0x00, 37},
+        {0x40000000, 0xcd800000, 0x5f80, 0x00000001, 0x30, 0x00, 37},
+        {0x00000001, 0x7fc00034, 0x9f80, 0x7fc00034, 0x32, 0x00, 37},
+        {0x7f800123, 0x80000001, 0x1f80, 0x7fc00123, 0x03, 0x00, 37},
+        {0x7fc01234, 0x7f800001, 0x1f80, 0x7fc01234, 0x01, 0x00, 37},
+        {0x40400000, 0xc2bd0000, 0x3f80, 0x00000000, 0x20, 0x30, 37},
+    };
+    const auto saved = GuestCpu::X87Environment();
+    const auto savedMxcsr = GuestCpu::Mxcsr();
+    const int savedError = *__error_nid_postfix();
+    for (const auto& item : cases) {
+        for (unsigned sticky : {0u, 0x04u}) {
+            const auto control = static_cast<std::uint16_t>(0x037fu | ((item.mxcsr >> 3) & 0x0c00u));
+            GuestCpu::X87ClearExceptions();
+            GuestCpu::SetX87Control(control);
+            GuestCpu::SetX87Status(static_cast<std::uint16_t>(GuestCpu::X87Status() | sticky));
+            GuestCpu::SetMxcsr(item.mxcsr | sticky);
+            *__error_nid_postfix() = 37;
+            const float result = powf_nid_postfix(std::bit_cast<float>(item.x), std::bit_cast<float>(item.y));
+            const auto mxcsr = GuestCpu::Mxcsr();
+            const auto status = GuestCpu::X87Status();
+            Require(std::bit_cast<std::uint32_t>(result) == item.result);
+            Require(mxcsr == (item.mxcsr | sticky | item.sseFlags));
+            Require((status & 0x3fu) == (sticky | item.x87Flags));
+            Require(GuestCpu::X87Control() == control);
+            Require(*__error_nid_postfix() == item.error);
+        }
+    }
+    GuestCpu::SetX87Environment(saved);
+    GuestCpu::SetMxcsr(savedMxcsr);
+    *__error_nid_postfix() = savedError;
+}
+
 static void CheckPowfUnderflowFlag() {
     constexpr struct {
         float x;
@@ -6296,6 +6352,7 @@ int main() {
     Require(GuestFaults("div_nid_postfix", [] { static_cast<void>(div_nid_postfix(std::numeric_limits<int>::min(), -1)); }));
     CheckPowfSpecialValue();
     CheckPowfUnderflowFlag();
+    CheckPowfEnvironment();
     Require(abs_nid_postfix(0) == 0);
     CheckAcosfErrno();
     CheckAcosfMsun();
