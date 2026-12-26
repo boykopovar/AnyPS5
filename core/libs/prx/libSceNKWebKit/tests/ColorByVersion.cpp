@@ -455,6 +455,59 @@ void TestExtendedTextStops() {
     Destroy(color);
 }
 
+struct ExtendedCase {
+    std::uint8_t space;
+    float components[4];
+    std::uint64_t lightened;
+    std::uint64_t darkened;
+    double lightness;
+    double luminance;
+};
+
+constexpr float missing = std::numeric_limits<float>::quiet_NaN();
+
+constexpr ExtendedCase extendedCasesOf613[] = {
+    {0, {0.2f, 0.6f, 0.9f, 0.5f}, 0x1104000000A9FF80ULL, 0x1104000000639580ULL, 0.45647117495536804, 0.2723483145236969},
+    {1, {0.9f, 0.1f, 0.3f, 1.0f}, 0x11040000FF0049FFULL, 0x11040000A70030FFULL, 0.49161598086357117, 0.19303746521472931},
+    {2, {1.2f, -0.2f, 0.4f, 1.0f}, 0x11040000FF0069FFULL, 0x11040000AB0046FFULL, 0.49999997019767761, 0.4358406662940979},
+    {3, {0.1f, 0.8f, 0.2f, 0.25f}, 0x1104000000FF0040ULL, 0x11040000007C0040ULL, 0.4072800874710083, 0.42261043190956116},
+    {4, {0.5f, 0.05f, 1.4f, 1.0f}, 0x11040000BC3FFFFFULL, 0x110400007E2AABFFULL, 0.62390023469924927, 0.24314717948436737},
+    {5, {0.7f, -0.1f, 0.2f, 1.0f}, 0x11040000FF0045FFULL, 0x11040000AB002EFFULL, 0.49999997019767761, 0.1421353667974472},
+    {6, {-0.3f, 0.5f, 0.8f, 1.0f}, 0x1104000000ACFFFFULL, 0x11040000005984FFULL, 0.42440542578697205, 0.21404373645782471},
+    {7, {1.3f, 0.5f, -0.2f, 0.75f}, 0x11040000FF8000BFULL, 0x11040000AB5500BFULL, 0.5, 0.53838157653808594},
+    {8, {210.0f, 50.0f, 40.0f, 1.0f}, 0x110400004F9EEDFFULL, 0x11040000172E45FFULL, 0.40000000596046448, 0.12505926191806793},
+    {11, {50.0f, 60.0f, -40.0f, 1.0f}, 0x11040000FF5BFFFFULL, 0x11040000692569FFULL, 0.50240057706832886, 0.18497949838638306},
+    {13, {0.7f, 0.3f, 150.0f, 1.0f}, 0x11040000005A00FFULL, 0x11040000000000FFULL, 0.011999288573861122, 0.00034078315366059542},
+    {14, {0.6f, 0.1f, -0.1f, 1.0f}, 0x110400000F005FFFULL, 0x11040000000000FFULL, 0.022087596356868744, -0.00014469159941654652},
+    {15, {0.3f, 0.6f, 0.1f, 1.0f}, 0x1104000000FF00FFULL, 0x11040000006100FFULL, 0.35585278272628784, 0.31611672043800354},
+    {16, {0.9f, 0.8f, 0.05f, 1.0f}, 0x11040000FFD200FFULL, 0x11040000A78A00FFULL, 0.49255076050758362, 0.64712077379226685},
+    {17, {missing, 0.5f, 0.75f, missing}, 0x1104000000AAFF00ULL, 0x1104000000476B00ULL, 0.375, 0.19079756736755371},
+    {17, {1.5f, -0.5f, 0.5f, 1.0f}, 0x11040000FF0055FFULL, 0x11040000FF0063FFULL, 0.5, 0.22809113562107086},
+    {11, {missing, 20.0f, missing, missing}, 0x1104000076000400ULL, 0x1104000000000000ULL, 0.065498843789100647, -0.00014011649182066321},
+    {8, {420.0f, 50.0f, 40.0f, 1.0f}, 0x11040000ED4F4FFFULL, 0x11040000451717FFULL, 0.40000000596046448, 0.093800872564315796},
+    {9, {-60.0f, 50.0f, 40.0f, 1.0f}, 0x11040000ED9EEDFFULL, 0x11040000452E45FFULL, 0.5, 0.18575537204742432},
+};
+
+constexpr ExtendedCase extendedCasesOf616[] = {
+    {8, {420.0f, 50.0f, 40.0f, 1.0f}, 0x11040000EDED4FFFULL, 0x11040000454517FFULL, 0.40000000596046448, 0.29794007539749146},
+    {9, {-60.0f, 50.0f, 40.0f, 1.0f}, 0x11040000EDC6EDFFULL, 0x11040000453945FFULL, 0.55000001192092896, 0.24380762875080109},
+};
+
+template<std::size_t size>
+void TestExtendedResults(const ExtendedCase (&cases)[size]) {
+    Color result = InvalidColor();
+    for (const auto& expected : cases) {
+        Color color = NewColor(Space::SRGB, expected.components);
+        color.m_colorAndFlags = (color.m_colorAndFlags & 0xFFFFFFFFFFFFFFULL) | static_cast<std::uint64_t>(expected.space) << 56;
+        Require(_ZNK7WebCore5Color9lightenedEv(&result, &color)->m_colorAndFlags == expected.lightened);
+        Require(_ZNK7WebCore5Color8darkenedEv(&result, &color)->m_colorAndFlags == expected.darkened);
+        Require(IsNear(Number(_ZNK7WebCore5Color9lightnessEv, color), expected.lightness));
+        Require(IsNear(Number(_ZNK7WebCore5Color9luminanceEv, color), expected.luminance));
+        Require(Stored(color)->refCount == 1);
+        Destroy(color);
+    }
+}
+
 void TestSpaceNames() {
     if (program.hasOldColor) {
         Require(Dump(std::uint8_t{0}) == "sRGB" && Dump(std::uint8_t{1}) == "LinearRGB" && Dump(std::uint8_t{2}) == "DisplayP3" && Dump(std::uint8_t{3}).empty());
@@ -495,12 +548,14 @@ void TestProgram() {
     TestUnreadableColor();
     if (program.hasOldColor) TestOldExtendedResults();
     else TestExtendedTextStops();
+    if (program.sdkVersion == 0x08000000) TestExtendedResults(extendedCasesOf613);
+    if (program.sdkVersion == 0x09000000) TestExtendedResults(extendedCasesOf616);
 }
 
 }  // namespace
 
 int main() {
-    for (const Program& tested : {Program{0x05000000, true, false}, Program{0x08000000, false, true}, Program{0x09000000, false, true}}) {
+    for (const Program& tested : {Program{0x05000000, true, false}, Program{0x08000000, false, false}, Program{0x09000000, false, true}}) {
         program = tested;
         ProgramSdkVersion::Set(program.sdkVersion);
         try {
