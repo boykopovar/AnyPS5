@@ -188,6 +188,22 @@ class DiagnosticsTests(unittest.TestCase):
         self.trace.write_bytes(gzip.compress(plain.read_bytes()))
         self.assertIsNone(trace_item(SUMMARY)["metadata"]["summary"])
 
+    def test_trace_summary_sibling_case(self):
+        plain = self.trace.with_suffix("")
+        compressed = self.trace.read_bytes()
+        self.trace.unlink()
+        plain.write_bytes(gzip.decompress(compressed))
+        self.trace.with_suffix(".GZ").write_bytes(compressed)
+        (self.folder / "aps5-summary.jsonl").write_text(json.dumps(SUMMARY), encoding="utf8")
+
+        single = self.cli("analyze", plain)["artifacts"][0]
+        directory = self.cli("analyze", self.folder)["artifacts"]
+        scanned = next(item for item in directory if item["artifact"] == plain.name)
+        self.assertEqual(scanned["metadata"]["summary"], single["metadata"]["summary"])
+        self.assertEqual(scanned["performance"]["frames"], single["performance"]["frames"])
+        if self.trace.exists():
+            self.assertIsNone(scanned["metadata"]["summary"])
+
     def test_case_insensitive_capture_extensions(self):
         capture_dir = self.folder / "upper"
         capture_dir.mkdir()

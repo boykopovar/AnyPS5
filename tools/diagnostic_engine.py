@@ -486,7 +486,6 @@ def analyze_capture(path, options):
         files = [path]
     if not files:
         raise ValueError("no capture artifacts")
-    filenames = {file.name for file in files}
     items, summaries, errors = [], {}, []
     for file in sorted(files, key=lambda p: p.suffix.lower() != ".jsonl"):
         item = {"id": identifier(file.name), "artifact": file.name, "findings": [],
@@ -524,7 +523,7 @@ def analyze_capture(path, options):
                 mapping_data(item, file, options)
             else:
                 alternate = file.name[:-3] if file.name.lower().endswith(".gz") else file.name + ".gz"
-                if file.name not in summaries and alternate not in filenames and alternate in summaries:
+                if file.name not in summaries and alternate in summaries and not file.with_name(alternate).exists():
                     summaries[file.name] = summaries[alternate]
                 data = read_document(file)
                 if isinstance(data, dict) and data.get("format") == "anyps5-report":
