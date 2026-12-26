@@ -284,9 +284,9 @@ static void QueuePadGrain(AudioOut2Context& context) {
     const auto frameBytes = static_cast<std::uint32_t>(context.padLayout.channels * sizeof(float));
     const auto grainBytes = context.grain * frameBytes;
     const auto cushionBytes = CUSHION_MS * (AUDIO_OUT2_SAMPLE_RATE / 1000) * frameBytes;
-    const auto mainQueuedBytes = context.device != 0 ? UnplayedGrains(context) * grainBytes : cushionBytes + context.queueCapacity * grainBytes;
+    const std::uint64_t mainQueuedBytes = context.device != 0 ? std::uint64_t{UnplayedGrains(context)} * grainBytes : cushionBytes + std::uint64_t{context.queueCapacity} * grainBytes;
     const auto queuedBytes = SDL_GetQueuedAudioSize(context.padDevice);
-    if (queuedBytes > mainQueuedBytes + PAD_SLACK_GRAINS * grainBytes) return;
+    if (queuedBytes > mainQueuedBytes + std::uint64_t{PAD_SLACK_GRAINS} * grainBytes) return;
     if (queuedBytes == 0) {
         static const std::vector<float> silence(static_cast<std::size_t>(CUSHION_MS) * AUDIO_OUT2_SAMPLE_RATE / 1000 * AUDIO_OUT2_PAD_DEVICE_CHANNELS_MAX, 0.0f);
         SDL_QueueAudio(context.padDevice, silence.data(), cushionBytes);
@@ -532,7 +532,7 @@ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t block
     if (blocking) now = WaitForRoom(*context, lock);
     if (context->destroyed) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
     if (context->advancedMode && context->advancedGrains.empty()) {
-        if (!blocking) throw std::runtime_error("AudioOut2: a non-blocking push without a rendered grain is not implemented");
+        if (!blocking) return 0;
         if (!context->grainReady.wait(lock, LibcShutdownToken_nid_postfix(), [&] { return context->destroyed || !context->advancedGrains.empty(); })) throw ProcessShutdown{};
         if (context->destroyed) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
         now = Now(*context);
