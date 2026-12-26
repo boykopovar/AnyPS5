@@ -336,6 +336,19 @@ int main() {
                     && std::abs(left_mix[0] - right_mix[1]) <= 1
                     && std::abs(left_mix[1] - right_mix[0]) <= 1,
                     "mirrored positions exchange stereo output within one quantization unit");
+            if (spread == 1.0f) {
+                Require(std::abs(left_mix[0] - left_mix[1]) <= 1
+                        && std::abs(right_mix[0] - right_mix[1]) <= 1,
+                        "full spread centers mirrored objects");
+            }
+            if (height_aware && spread == 0.0f) {
+                float flat_gain = 0.0f;
+                float flat_pan = 0.0f;
+                Audio3dInternal::SpatializeObject(3.0f, 4.0f, -2.0f, 0.8f, spread, 1.0f,
+                                                  false, false, flat_gain, flat_pan);
+                Require(std::fabs(flat_gain - right_gain) < 1e-4f && std::fabs(flat_pan) > std::fabs(right_pan),
+                        "height awareness narrows pan without changing attenuation");
+            }
         }
     }
 
