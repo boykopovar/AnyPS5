@@ -109,7 +109,11 @@ inline std::uint32_t VertexBufferOutOfBoundsSelect(const ShaderRecompiler::Verte
     return (attribute.resource.fields[3] >> 28u) & 3u;
 }
 
-inline bool VertexFetchOutOfRange(const ShaderRecompiler::VertexAttribute& attribute) {
+inline bool ZeroStrideSelect1Fetch(const ShaderRecompiler::VertexAttribute& attribute) {
+    return !NullVertexDescriptor(attribute) && attribute.fetchIndex == 0 && ((attribute.resource.fields[1] >> 16u) & 0x3fffu) == 0 && VertexBufferOutOfBoundsSelect(attribute) == 1u && attribute.resource.fields[2] != 0;
+}
+
+inline bool VertexFetchOutOfRange(const ShaderRecompiler::VertexAttribute& attribute, std::uint32_t minIndex = 0u) {
     const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
     if (NullVertexDescriptor(attribute)) return false;
     const auto select = VertexBufferOutOfBoundsSelect(attribute);
@@ -117,12 +121,13 @@ inline bool VertexFetchOutOfRange(const ShaderRecompiler::VertexAttribute& attri
     if (stride != 0) return (select == 2u && records == 0) || (select == 3u && records < DecodeVertexFormat(attribute).bytes);
     if (select == 0u) return true;
     if (select == 3u) return records < DecodeVertexFormat(attribute).bytes;
+    if (select == 1u) return records == 0 || (ZeroStrideSelect1Fetch(attribute) && minIndex >= records);
     return records == 0;
 }
 
-inline bool VertexFetchUsesZeroBuffer(const ShaderRecompiler::VertexAttribute& attribute) {
+inline bool VertexFetchUsesZeroBuffer(const ShaderRecompiler::VertexAttribute& attribute, std::uint32_t minIndex = 0u) {
     const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
-    return VertexFetchOutOfRange(attribute) || (!NullVertexDescriptor(attribute) && stride != 0 && attribute.resource.fields[2] == 0 && VertexBufferOutOfBoundsSelect(attribute) == 0u);
+    return VertexFetchOutOfRange(attribute, minIndex) || (!NullVertexDescriptor(attribute) && stride != 0 && attribute.resource.fields[2] == 0 && VertexBufferOutOfBoundsSelect(attribute) == 0u);
 }
 
 inline bool VertexFetchNeedsResolvedIndex(const ShaderRecompiler::VertexAttribute& attribute) {
@@ -139,8 +144,12 @@ inline VertexFormat ZeroVertexFormat(const ShaderRecompiler::VertexAttribute& at
     return {format, 16u, 4u, decoded.scalar};
 }
 
-inline bool ZeroVertexChangesLayout(const ShaderRecompiler::VertexAttribute& attribute) {
-    return VertexFetchUsesZeroBuffer(attribute) && (((attribute.resource.fields[1] >> 16u) & 0x3fffu) != 0 || DecodeVertexFormat(attribute).format != ZeroVertexFormat(attribute).format);
+inline bool ZeroVertexChangesLayout(const ShaderRecompiler::VertexAttribute& attribute, std::uint32_t minIndex = 0u) {
+    return VertexFetchUsesZeroBuffer(attribute, minIndex) && (((attribute.resource.fields[1] >> 16u) & 0x3fffu) != 0 || DecodeVertexFormat(attribute).format != ZeroVertexFormat(attribute).format);
+}
+
+inline bool VertexInputNeedsPerDrawLayout(std::span<const ShaderRecompiler::VertexAttribute> attributes, std::uint32_t minIndex) {
+    return std::any_of(attributes.begin(), attributes.end(), [&](const auto& attribute) { return VertexFetchUsesZeroBuffer(attribute, minIndex) != VertexFetchUsesZeroBuffer(attribute); });
 }
 
 inline std::string VertexAttributeSignature(const ShaderRecompiler::VertexAttribute& attribute) {
@@ -202,14 +211,14 @@ private:
     std::array<std::atomic<std::uint8_t>, VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1> known{};
 };
 
-inline VertexInputLayout BuildVertexInputLayout(const Context& context, std::span<const ShaderRecompiler::VertexAttribute> attributes) {
+inline VertexInputLayout BuildVertexInputLayout(const Context& context, std::span<const ShaderRecompiler::VertexAttribute> attributes, std::uint32_t minIndex = 0u) {
     Require(attributes.size() <= context.limits.maxVertexInputBindings && attributes.size() <= context.limits.maxVertexInputAttributes, "vertex input count exceeds device limits");
     VertexInputLayout result;
     result.bindings.reserve(attributes.size());
     result.attributes.reserve(attributes.size());
     for (const auto& attribute : attributes) {
         const auto& fields = attribute.resource.fields;
-        const auto zero = VertexFetchUsesZeroBuffer(attribute);
+        const auto zero = VertexFetchUsesZeroBuffer(attribute, minIndex);
         const auto format = zero ? ZeroVertexFormat(attribute) : DecodeVertexFormat(attribute);
         const auto duplicate = std::any_of(result.attributes.begin(), result.attributes.end(), [&](const auto& described) { return described.location == attribute.location; });
         Require(attribute.location < context.limits.maxVertexInputAttributes && !duplicate, "invalid or duplicate vertex attribute location");
@@ -219,7 +228,7 @@ inline VertexInputLayout BuildVertexInputLayout(const Context& context, std::spa
         }
         const auto stride = (fields[1] >> 16u) & 0x3fffu;
         const auto address = fields[0] | (static_cast<std::uint64_t>(fields[1] & 0xffffu) << 32u);
-        Require(NullVertexDescriptor(attribute) || zero || (address != 0 && address % format.alignment == 0 && stride % format.alignment == 0), "unaligned vertex buffer");
+        Require(NullVertexDescriptor(attribute) || zero || ZeroStrideSelect1Fetch(attribute) || (address != 0 && address % format.alignment == 0 && stride % format.alignment == 0), "unaligned vertex buffer");
         Require(zero || stride <= context.limits.maxVertexInputBindingStride, "vertex stride exceeds device limits");
         Require(context.formatProperties != nullptr, "missing vertex format property query");
         const auto supported = [&](VkFormat candidate) {
@@ -235,14 +244,23 @@ inline VertexInputLayout BuildVertexInputLayout(const Context& context, std::spa
         const auto binding = static_cast<std::uint32_t>(result.bindings.size());
         result.bindings.push_back({binding, zero ? 0u : stride, attribute.fetchIndex == 0 ? VK_VERTEX_INPUT_RATE_VERTEX : VK_VERTEX_INPUT_RATE_INSTANCE});
         result.attributes.push_back({attribute.location, binding, host, 0});
-        if (ZeroVertexChangesLayout(attribute)) result.zeroLayoutLocations.push_back(attribute.location);
+        if (ZeroVertexChangesLayout(attribute, minIndex)) result.zeroLayoutLocations.push_back(attribute.location);
     }
     return result;
 }
 
 inline void ValidateVertexAddresses(std::span<const ShaderRecompiler::VertexAttribute> attributes) {
     for (const auto& attribute : attributes) {
-        if (NullVertexDescriptor(attribute) || VertexFetchUsesZeroBuffer(attribute)) continue;
+        if (NullVertexDescriptor(attribute) || VertexFetchUsesZeroBuffer(attribute) || ZeroStrideSelect1Fetch(attribute)) continue;
+        const auto& fields = attribute.resource.fields;
+        const auto address = fields[0] | (static_cast<std::uint64_t>(fields[1] & 0xffffu) << 32u);
+        if (address == 0 || address % DecodeVertexFormat(attribute).alignment != 0) Require(false, "unaligned vertex buffer");
+    }
+}
+
+inline void ValidateVertexAddressesAt(std::span<const ShaderRecompiler::VertexAttribute> attributes, std::uint32_t minIndex) {
+    for (const auto& attribute : attributes) {
+        if (NullVertexDescriptor(attribute) || VertexFetchUsesZeroBuffer(attribute, minIndex)) continue;
         const auto& fields = attribute.resource.fields;
         const auto address = fields[0] | (static_cast<std::uint64_t>(fields[1] & 0xffffu) << 32u);
         if (address == 0 || address % DecodeVertexFormat(attribute).alignment != 0) Require(false, "unaligned vertex buffer");
@@ -354,14 +372,14 @@ inline std::uint64_t VertexDescriptorEnd(const ShaderRecompiler::VertexAttribute
     return bytes <= std::numeric_limits<std::uint64_t>::max() - address ? address + bytes : 0;
 }
 
-inline std::size_t VertexBufferReadSize(const ShaderRecompiler::VertexAttribute& attribute, std::uint32_t maxIndex, std::uint32_t instances, std::uint32_t firstInstance = 0) {
+inline std::size_t VertexBufferReadSize(const ShaderRecompiler::VertexAttribute& attribute, std::uint32_t maxIndex, std::uint32_t instances, std::uint32_t firstInstance = 0, std::uint32_t minIndex = 0u) {
     Require(instances != 0, "vertex input requires nonzero instance count");
     Require(firstInstance <= std::numeric_limits<std::uint32_t>::max() - (instances - 1u), "vertex input instance range overflow");
     if (NullVertexDescriptor(attribute)) return DecodeVertexFormat(attribute).bytes;
     const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
     const auto records = attribute.resource.fields[2];
     Require(attribute.fetchIndex <= 1, "unsupported vertex fetch index");
-    if (VertexFetchOutOfRange(attribute)) return ZeroVertexFormat(attribute).bytes;
+    if (VertexFetchOutOfRange(attribute, minIndex)) return ZeroVertexFormat(attribute).bytes;
     const auto index = attribute.fetchIndex == 0 ? maxIndex : firstInstance + instances - 1u;
     const auto bytes = DecodeVertexFormat(attribute).bytes;
     const auto select = VertexBufferOutOfBoundsSelect(attribute);
@@ -444,14 +462,20 @@ inline VertexCopyPlan PlanVertexCopies(std::span<const VertexFetch> fetches) {
 }
 
 inline std::optional<std::uint32_t> ZeroFetchVertex(std::span<const ShaderRecompiler::VertexAttribute> attributes) {
-    std::uint32_t zeroFrom = 0;
+    std::optional<std::uint32_t> strided;
+    std::uint32_t constant = 0;
     for (const auto& attribute : attributes) {
+        if (NullVertexDescriptor(attribute) || attribute.fetchIndex != 0) continue;
         const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
-        if (NullVertexDescriptor(attribute) || attribute.fetchIndex != 0 || stride == 0) continue;
-        if (VertexBufferOutOfBoundsSelect(attribute) > 1u) return std::nullopt;
-        zeroFrom = std::max(zeroFrom, attribute.resource.fields[2]);
+        const auto select = VertexBufferOutOfBoundsSelect(attribute);
+        if (stride == 0) {
+            if (select == 1u) constant = std::max(constant, attribute.resource.fields[2]);
+            continue;
+        }
+        if (select > 1u) return std::nullopt;
+        strided = std::max(strided.value_or(0u), attribute.resource.fields[2]);
     }
-    return zeroFrom;
+    return strided.value_or(constant);
 }
 
 struct DrawIndexBounds {

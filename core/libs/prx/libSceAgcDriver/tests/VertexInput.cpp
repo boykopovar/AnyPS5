@@ -388,6 +388,46 @@ void run() {
         const std::vector<std::size_t> identicalBytes{96u, 96u};
         const std::vector<std::uint64_t> identicalEnds{0x3060u, 0x3060u};
         Require(SoloZeroPaddedFetchIndices(identical, identicalBytes, identicalEnds).empty(), "fully valid identical bindings were isolated unnecessarily");
+
+        std::array input{attribute()};
+        input[0].components = 3;
+        input[0].formatComponents = 3;
+        input[0].resource.fields[1] = 0;
+        input[0].resource.fields[3] = (74u << 12u) | (1u << 28u);
+        input[0].resource.fields[2] = 8;
+        Require(VertexBufferReadSize(input[0], 7, 1) == 12, "an in-range zero-stride fetch was not sized from its element");
+        Require(!VertexFetchOutOfRange(input[0]) && !VertexFetchOutOfRange(input[0], 7), "an in-range zero-stride fetch read zero");
+        fails([&] { VertexBufferReadSize(input[0], 8, 1, 0, 7); });
+        Require(VertexBufferReadSize(input[0], 8, 1, 0, 8) == 16, "a draw whose lowest index is NUM_RECORDS did not read zero");
+        Require(VertexBufferReadSize(input[0], 9, 1, 0, 8) == 16, "a draw whose every index is past NUM_RECORDS did not read zero");
+        Require(VertexBufferReadSize(input[0], 0xffffffffu, 1, 0, 0xffffffffu) == 16, "a far zero-stride index did not read zero");
+        Require(VertexFetchOutOfRange(input[0], 8) && !VertexFetchOutOfRange(input[0], 7), "the zero decision did not follow the draw's lowest index");
+        input[0].resource.fields[2] = 0;
+        Require(VertexBufferReadSize(input[0], 0xffffffffu, 1, 0, 0xffffffffu) == 16, "NUM_RECORDS 0 stopped reading zero");
+        input[0].resource.fields[2] = 8;
+        VertexInputCache cache(ctx);
+        const auto inRange = cache.TryGet(1903, input);
+        Require(inRange != nullptr && inRange->attributes[0].format == VK_FORMAT_R32G32B32_SFLOAT && inRange->bindings[0].stride == 0, "an in-range zero-stride fetch did not keep its element format");
+        Require(!VertexInputNeedsPerDrawLayout(std::span(input), 7) && VertexInputNeedsPerDrawLayout(std::span(input), 8), "the cached layout was not kept off an all-past draw");
+        const auto past = BuildVertexInputLayout(ctx, std::span(input), 8);
+        Require(past.attributes[0].format == VK_FORMAT_R32G32B32A32_SFLOAT && past.zeroLayoutLocations.size() == 1, "an all-past draw did not acquire the zero layout");
+        Require(cache.TryGet(1903, input) == inRange, "the all-past layout replaced the cached in-range layout");
+        Require(ZeroFetchVertex(std::span(input)) == 8u, "a stride-0 select-1 attribute did not set the clamp limit to its record count");
+        std::array mixed{attribute(), input[0]};
+        mixed[0].resource.fields[2] = 100;
+        mixed[1].resource.fields[2] = 0xffffffffu;
+        Require(ZeroFetchVertex(std::span(mixed)) == 100u, "a stride-0 select-1 attribute raised the clamp limit past a strided attribute's record count");
+        std::swap(mixed[0], mixed[1]);
+        Require(ZeroFetchVertex(std::span(mixed)) == 100u, "the clamp limit depended on the attribute order");
+        auto unaligned = input;
+        unaligned[0].resource.fields[0] = 1;
+        Require(cache.TryGet(1903, unaligned) == inRange, "an unaligned index-sensitive fetch was rejected before its bounds were known");
+        ValidateVertexAddressesAt(std::span(unaligned), 8);
+        fails([&] { ValidateVertexAddressesAt(std::span(unaligned), 7); });
+        const auto deferred = BuildVertexInputLayout(ctx, std::span(unaligned));
+        Require(deferred.attributes[0].format == VK_FORMAT_R32G32B32_SFLOAT && deferred.bindings[0].stride == 0, "an index-sensitive fetch did not defer its address check");
+        const auto deferredPast = BuildVertexInputLayout(ctx, std::span(unaligned), 8);
+        Require(deferredPast.attributes[0].format == VK_FORMAT_R32G32B32A32_SFLOAT && deferredPast.zeroLayoutLocations.size() == 1, "an unaligned all-past fetch did not build the zero layout");
     }
     {
         VertexInputCache thrashing(ctx, 2);
