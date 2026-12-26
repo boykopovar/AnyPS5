@@ -3,6 +3,7 @@ add_test_executable(agc_shader_memory_tests EXCLUDE_FROM_ALL
         Execution/src/ShaderMemory.cpp
         Execution/src/GuestMemory.cpp
         Execution/src/PushChannel.cpp
+        Execution/src/TablePushWatch.cpp
         Execution/src/PerformanceTraceThread.cpp
         Graphics/src/GuestTextureResource.cpp
         Graphics/src/TextureTiling.cpp

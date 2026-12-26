@@ -1,10 +1,13 @@
 #include "prx/libSceAgcDriver/Execution/include/PushChannel.hpp"
+#include "prx/libSceAgcDriver/Execution/include/TablePushWatch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -42,10 +45,13 @@ public:
         return true;
     }
     bool Armed(std::uint64_t address, std::size_t bytes) override {
-        return std::ranges::any_of(armed, [&](const auto& range) { return range.first <= address && address + bytes <= range.second; });
+        const bool covered = std::ranges::any_of(armed, [&](const auto& range) { return range.first <= address && address + bytes <= range.second; });
+        if (covered && afterArmed) std::exchange(afterArmed, nullptr)();
+        return covered;
     }
     bool armable = true;
     void (*duringArm)() = nullptr;
+    std::function<void()> afterArmed;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> armed;
 };
 
@@ -145,6 +151,27 @@ void coverageTests() {
     Require(subscription.Cover(pages, base, base) == PushCoverage::None, "an empty range was covered");
 }
 
+void tableWatchTests() {
+    const std::vector<std::byte> memory(2u * Block);
+    const auto address = (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(memory.data())) + Block - 1u) & ~(Block - 1u);
+    constexpr std::uint64_t bytes = 256u;
+    FakePages pages;
+    AgcDriver::TablePushWatch watch(pages);
+    const auto store = [&] {
+        if (pages.armed.empty()) return;
+        pages.armed.clear();
+        PushChannel::Notify(address + 64u, address + 68u, PushNotice::Store);
+    };
+    pages.afterArmed = store;
+    const auto raced = watch.Watch(address, bytes);
+    store();
+    Require(raced == 0u || !watch.Unchanged(address, bytes, raced), "a table whose pages were opened by a store while they were being watched was vouched for after a later store");
+    const auto token = watch.Watch(address, bytes);
+    Require(token != 0u && watch.Unchanged(address, bytes, token), "an armed table was not vouched for");
+    store();
+    Require(!watch.Unchanged(address, bytes, token), "a table was vouched for after a store into it");
+}
+
 void trackerNoticeTests() {
     PushSubscription subscription;
     constexpr std::uint32_t guestReadWrite = 0x04u;
@@ -209,6 +236,7 @@ int main() {
         fanOutTests();
         limitTests();
         coverageTests();
+        tableWatchTests();
         trackerNoticeTests();
         leaveRaceTests();
         std::cout << "push channel tests passed\n";

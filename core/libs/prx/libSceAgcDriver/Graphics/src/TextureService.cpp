@@ -1727,7 +1727,9 @@ TextureService::Binding TextureService::classify(const BindlessResolution& resol
 void TextureService::armFor(std::uint64_t address, std::uint64_t bytes) {
     if (notices == nullptr || bytes == 0u) return;
     const auto started = std::chrono::steady_clock::now();
+    const bool covered = notices->Cover(*memory, address, address + bytes) == PushCoverage::Trapped;
     const bool armed = notices->HoldAndArm(*memory, address, address + bytes);
+    if (armed && !covered) memory->CollectNow(address, static_cast<std::size_t>(bytes));
     const auto elapsed = Elapsed(started);
     std::lock_guard lock(mutex);
     if (armed) ++totals.armed;

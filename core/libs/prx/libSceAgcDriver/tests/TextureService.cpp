@@ -538,6 +538,20 @@ public:
         std::lock_guard lock(mutex);
         return generation;
     }
+    std::uint64_t CollectNow(std::uint64_t address, std::size_t bytes) override {
+        std::vector<std::uint64_t> found;
+        {
+            std::lock_guard lock(mutex);
+            for (auto page = address / TextureService::PageBytes; page <= (address + bytes - 1u) / TextureService::PageBytes; ++page) {
+                if (uncollected.erase(page) != 0u) found.push_back(page * TextureService::PageBytes);
+            }
+        }
+        for (const auto page : found) {
+            Touch(page, TextureService::PageBytes);
+            AgcDriver::PushChannel::Notify(page, page + TextureService::PageBytes, AgcDriver::PushNotice::Cpu);
+        }
+        return Collect(address, bytes);
+    }
     bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t since) override {
         std::lock_guard lock(mutex);
         if (since == 0) return false;
@@ -558,7 +572,13 @@ public:
     bool Arm(std::uint64_t address, std::size_t bytes) override {
         std::lock_guard lock(mutex);
         if (!armable || !mappedLocked(address, bytes)) return false;
-        for (auto page = address / TextureService::PageBytes; page <= (address + bytes - 1u) / TextureService::PageBytes; ++page) armed.insert(page);
+        for (auto page = address / TextureService::PageBytes; page <= (address + bytes - 1u) / TextureService::PageBytes; ++page) {
+            if (page == writeBeforeArm / TextureService::PageBytes && !armed.contains(page)) {
+                uncollected.insert(page);
+                writeBeforeArm = 0u;
+            }
+            armed.insert(page);
+        }
         ++arms;
         return true;
     }
@@ -584,6 +604,7 @@ public:
         return arms;
     }
     bool armable = true;
+    std::uint64_t writeBeforeArm = 0;
     void Write(std::uint64_t address, std::span<const std::uint32_t> words) {
         std::memcpy(reinterpret_cast<void*>(address), words.data(), words.size() * 4u);
         Touch(address, words.size() * 4u);
@@ -635,6 +656,7 @@ private:
     }
 
     std::set<std::uint64_t> armed;
+    std::set<std::uint64_t> uncollected;
     std::uint64_t arms = 0;
     std::mutex mutex;
     std::map<std::uint64_t, std::uint64_t> stamps;
@@ -3833,6 +3855,27 @@ void lateBindingTests(const Device& device) {
     std::cout << "late binding: entries armed before their resolve, a quiet serve checks only the per-use entries, a title write re-proves only its surface, a GPU write into the viewed image is followed, a stray notice is ignored, a burst over one block is coalesced, a store-back of the viewed image is followed\n";
 }
 
+void lateBindingEarlyWriteTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.lateBinding = true;
+    fixture.memory->writeBeforeArm = fixture.resolver->Surface(19u);
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration())};
+    service.Serve(served, recorder);
+    Require(fixture.memory->writeBeforeArm == 0u, "priming did not arm the surface that is written just before the arm");
+    service.Serve(served, recorder);
+    const auto settled = service.Totals().reproved;
+    Require(settled == Fixture::Records / DistinctImages, "a write between an entry's prepare and its arm did not re-prove exactly the entries over it: " + std::to_string(settled));
+    service.Serve(served, recorder);
+    Require(service.Totals().reproved == settled, "a write between an entry's prepare and its arm re-proved the entries again in a quiet serve");
+    std::cout << "late binding, early write: a write between the prepare and the arm re-proves the entries over it once\n";
+}
+
 void lateBindingConvertedTests(const Device& device) {
     Fixture fixture(device);
     Recorder recorder(fixture.context, device.Timeline());
@@ -4120,6 +4163,7 @@ int main(int argc, char** argv) {
         }
         if (mode == "--late-binding") {
             lateBindingTests(*device);
+            lateBindingEarlyWriteTests(*device);
             lateBindingConvertedTests(*device);
             lateBindingOldTests(*device);
             lateBindingHandOverTests(*device);
