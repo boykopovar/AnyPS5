@@ -115,6 +115,30 @@ class UnrelatedHistoryTests(unittest.TestCase):
             diff,
         )
 
+    def test_pull_file_data_rejects_duplicate_destinations_across_pages(self):
+        pages = "\n".join((
+            json.dumps([{"filename": "docs/example.md", "status": "modified", "patch": "@@ -1 +1 @@\n-old\n+one"}]),
+            json.dumps([{"filename": "docs/example.md", "status": "modified", "patch": "@@ -1 +1 @@\n-old\n+two"}]),
+        ))
+        with patch.object(pr_overlap, "merge_base", return_value=None), \
+                patch.object(pr_overlap, "REPO", "owner/project", create=True), patch.object(
+                pr_overlap, "gh", side_effect=[json.dumps({"changed_files": 2}), pages]):
+            with self.assertRaisesRegex(ValueError, r"pull request 7 returned duplicate file entry for docs/example\.md"):
+                pr_overlap.probe({"_number": 7, "ref": "refs/pr/7"})
+
+    def test_pull_file_data_allows_a_renamed_old_path_as_another_destination(self):
+        response = json.dumps([
+            {"filename": "docs/new.md", "previous_filename": "docs/old.md", "status": "renamed",
+             "patch": "@@ -1 +1 @@\n-old\n+new"},
+            {"filename": "docs/old.md", "status": "modified", "patch": "@@ -1 +1 @@\n-old\n+changed"},
+        ])
+        with patch.object(pr_overlap, "REPO", "owner/project", create=True), patch.object(
+                pr_overlap, "gh", side_effect=[json.dumps({"changed_files": 2}), response]):
+            files, added, existing, _ = pr_overlap.pull_file_data({"_number": 7})
+        self.assertEqual(files, {"docs/old.md", "docs/new.md"})
+        self.assertEqual(added, {"docs/new.md"})
+        self.assertEqual(existing, {"docs/old.md"})
+
     def test_pull_file_data_fails_closed_without_prx_cpp_patch(self):
         response = json.dumps([{
             "filename": "core/libs/prx/libSceExample/Export.cpp",

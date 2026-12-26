@@ -785,7 +785,7 @@ def pull_file_data(pr):
     pages = json_pages(gh("api", "--paginate", f"repos/{REPO}/pulls/{number}/files?per_page=100"))
     if "sha" in pr:
         verify_snapshot(json.loads(gh("api", f"repos/{REPO}/pulls/{number}")))
-    files, added, existing, patches = set(), set(), set(), []
+    files, destinations, added, existing, patches = set(), set(), set(), set(), []
     entries = 0
     for page_items in pages:
         for item in page_items:
@@ -794,6 +794,9 @@ def pull_file_data(pr):
             status = item.get("status")
             if not isinstance(path, str) or not path or not isinstance(status, str):
                 raise ValueError(f"pull request {number} returned an invalid file entry")
+            if path in destinations:
+                raise ValueError(f"pull request {number} returned duplicate file entry for {path}")
+            destinations.add(path)
             files.add(path)
             old_path = item.get("previous_filename")
             if status == "renamed":
