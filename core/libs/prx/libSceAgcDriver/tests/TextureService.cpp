@@ -2357,7 +2357,7 @@ void fixedBudgetAllocationTests(const Device& device) {
     TextureService::Options options;
     options.worker = false;
     options.idleSubmits = 1u;
-    options.budgetBytes = 64u * TextureService::PageBytes;
+    options.budgetBytes = 16u * TextureService::PageBytes;
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
     const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 28u))};
@@ -2376,7 +2376,7 @@ void fixedBudgetAllocationTests(const Device& device) {
         Require(found && found->fault == 0u, "an entry was missing after the failed allocation under a fixed budget was tried again");
     }
     recorder.Sync();
-    std::cout << "allocation failure, fixed budget: no idle entry dropped, the served table complete on its next serve\n";
+    std::cout << "allocation failure, fixed budget: 28 idle surfaces over a fixed budget of 16, no idle entry dropped, the served table complete on its next serve\n";
 }
 
 void sharedBudgetTests(const Device& device) {
