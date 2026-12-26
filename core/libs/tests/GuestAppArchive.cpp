@@ -238,6 +238,20 @@ void Present(const std::filesystem::path& root) {
     Require(rejected, "a directory was read as a file");
 }
 
+void Names(const std::filesystem::path& root) {
+    const std::string privateUse = "\xEF\x80\xBA";
+    const std::map<std::string, std::uint64_t> sizes{{"a" + privateUse + "b.txt", 1}, {"c:d.txt", 2}, {"both" + privateUse + ".txt", 3}, {"both:.txt", 4}, {"plain.txt", 5}};
+    std::map<std::string, std::vector<char>> contents;
+    for (const auto& [name, size] : sizes) contents["Odd:/" + name] = std::vector<char>(size, 'x');
+    AppArchiveFixture::WriteArchive(root / "app0.zar", contents);
+    AppArchiveNode node{};
+    for (const std::string name : {"a" + privateUse + "b.txt", std::string("c:d.txt"), "both" + privateUse + ".txt", std::string("plain.txt")})
+        Require(Lookup(("/app0/Odd:/" + name).c_str(), node) && node.Size == sizes.at(name), ("the archive member " + name + " was not found").c_str());
+    std::map<std::string, std::uint64_t> listed;
+    for (const auto& entry : AppArchiveListDirectory_nid_no_patch(ResolveArchivedPath_nid_no_patch("/app0/Odd:"))) listed[entry.Name] = entry.Size;
+    Require(listed == sizes, "listing an archive directory changed a member's name or size");
+}
+
 void Absent() {
     AppArchiveNode node{};
     Require(AppArchivePath_nid_no_patch().empty(), "an archive was reported without app0.zar");
@@ -722,12 +736,13 @@ void UnwindBounds() {
 
 int main(int argc, char** argv) {
     if (argc != 2) {
-        std::cerr << "usage: guest_app_archive_tests present|absent|damaged|invalid\n";
+        std::cerr << "usage: guest_app_archive_tests present|names|absent|damaged|invalid\n";
         return 2;
     }
     const std::string mode = argv[1];
     const auto root = AppArchiveFixture::EnterFreshRoot("anyps5-app-archive");
     if (mode == "present") Present(root);
+    else if (mode == "names") Names(root);
     else if (mode == "absent") Absent();
     else if (mode == "damaged") Damaged(root);
     else if (mode == "invalid") Invalid(root);

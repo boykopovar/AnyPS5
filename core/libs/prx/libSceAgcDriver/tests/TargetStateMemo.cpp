@@ -203,7 +203,7 @@ bool memoSwitchedOff() {
 }
 
 bool passMemoServes() {
-    static const bool serves = std::getenv("APS5_NO_PASS_ATTACHMENT_MEMO") == nullptr && std::getenv("APS5_VERIFY_PASS_ATTACHMENTS") == nullptr && ShaderResources::EpochProofs();
+    static const bool serves = std::getenv("APS5_NO_PASS_ATTACHMENT_MEMO") == nullptr && std::getenv("APS5_VERIFY_PASS_ATTACHMENTS") == nullptr && DrawPipelineEnabled() && ShaderResources::EpochProofs();
     return serves;
 }
 

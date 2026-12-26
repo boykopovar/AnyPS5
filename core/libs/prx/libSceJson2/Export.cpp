@@ -2981,7 +2981,6 @@ private:
         if (peek() >= 0 && peek() == '.') {
             integral = false;
             append(static_cast<char>(take()));
-            if (peek() < 0 || peek() < '0' || peek() > '9') return false;
             while (peek() >= 0 && peek() >= '0' && peek() <= '9') append(static_cast<char>(take()));
         }
         if (peek() >= 0 && (peek() == 'e' || peek() == 'E')) {

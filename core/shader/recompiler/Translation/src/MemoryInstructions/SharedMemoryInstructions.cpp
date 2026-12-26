@@ -295,7 +295,7 @@ bool TranslationContext::dsCondxchg32(const RdnaInstruction& inst) {
     memory.componentCount = 1u;
     memory.orderedConditionalExchange = true;
     const auto data = readU32Pair(inst.source1);
-    const IrU32 address = readU32(inst.source0);
+    const IrU32 address = dsAddress(inst);
     IrValue& active = ir.GetExec();
     std::array<IrValue*, 2> enabled{};
     std::array<IrValue*, 2> mask{};
