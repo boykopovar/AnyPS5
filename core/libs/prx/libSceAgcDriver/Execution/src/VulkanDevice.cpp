@@ -6301,7 +6301,7 @@ bool VulkanDevice::PrebuildGraphicsLibraries(const Graphics::ShaderStages& stage
 namespace {
 std::uint64_t GraphicsLibrariesKey(std::span<const Graphics::CompiledShader> shaders) {
     std::uint64_t key = 0xcbf29ce484222325ull;
-    for (const auto& shader : shaders) key = (key ^ (shader.program != nullptr ? shader.program->variantId : 0ull)) * 0x100000001b3ull;
+    for (const auto& shader : shaders) key = (key ^ (shader.program != nullptr ? shader.program->PipelineVariantId() : 0ull)) * 0x100000001b3ull;
     return key;
 }
 }

@@ -20,12 +20,16 @@ namespace {
 
 using AgcDriver::Graphics::Require;
 
-constexpr std::size_t Draws = 4;
+constexpr std::array<std::uint32_t, 3> ChannelOrders{0xfacu, 0xf2eu, 0xfa5u};
+constexpr std::size_t SourceDraws = 4;
+constexpr std::size_t Draws = SourceDraws + ChannelOrders.size();
+constexpr std::size_t Modules = 1 + ChannelOrders.size();
 
 alignas(256) constexpr std::array<std::uint32_t, 8> VertexCode{0x7e000208u, 0x7e020280u, 0x7e040280u, 0x7e0602f2u, 0xf80008cfu, 0x03020100u, 0xbf810000u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 8> LoadingVertexCode{0xe00c0000u, 0x80020000u, 0xbf8c3f70u, 0xf80008cfu, 0x03020100u, 0xbf810000u, 0xbf810000u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 8> PixelCode{0xf4000100u, 0xfa000000u, 0x7e000204u, 0x7e020280u, 0xf800180fu, 0x00010100u, 0xbf810000u, 0xbf810000u};
 alignas(256) std::array<std::byte, 1024> ColorMemory{};
-alignas(16) std::array<std::array<float, 4>, Draws> Sources{};
+alignas(16) std::array<std::array<float, 4>, SourceDraws> Sources{};
 
 struct Header {
     Shader shader{};
@@ -33,6 +37,7 @@ struct Header {
 };
 
 alignas(8) Header VertexHeader{};
+alignas(8) Header LoadingVertexHeader{};
 alignas(8) Header PixelHeader{};
 
 void Registered(Header& header, const std::uint32_t* code, std::size_t bytes, std::uint8_t type) {
@@ -90,6 +95,13 @@ std::vector<std::uint32_t> EveryDraw() {
         Append(commands, 0x76, {0x00d, static_cast<std::uint32_t>(address >> 32u)});
         Append(commands, 0x2d, {3, 2});
     }
+    const auto loading = reinterpret_cast<std::uintptr_t>(LoadingVertexCode.data());
+    const auto positions = reinterpret_cast<std::uintptr_t>(Sources.data());
+    Append(commands, 0x76, {0x0c8, static_cast<std::uint32_t>(loading >> 8u), static_cast<std::uint32_t>(loading >> 40u)});
+    for (const auto order : ChannelOrders) {
+        Append(commands, 0x76, {0x08b, 4u << 1u, static_cast<std::uint32_t>(positions), static_cast<std::uint32_t>(positions >> 32u) & 0xffffu, sizeof(Sources), 0x3104d000u | order});
+        Append(commands, 0x2d, {3, 2});
+    }
     return commands;
 }
 
@@ -101,8 +113,9 @@ void Pass(std::vector<std::uint32_t>& commands) {
 
 void NoGraphicsPipelineBuiltUnderTheGpuMutex(bool inlineDraws) {
     Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
+    Registered(LoadingVertexHeader, LoadingVertexCode.data(), sizeof(LoadingVertexCode), 2);
     Registered(PixelHeader, PixelCode.data(), sizeof(PixelCode), 1);
-    for (std::size_t i = 0; i < Sources.size(); ++i) Sources[i] = {static_cast<float>(i + 1) / static_cast<float>(Draws + 1), 0.0f, 0.0f, 1.0f};
+    for (std::size_t i = 0; i < Sources.size(); ++i) Sources[i] = {static_cast<float>(i + 1) / static_cast<float>(SourceDraws + 1), 0.0f, 0.0f, 1.0f};
     auto commands = EveryDraw();
     Pass(commands);
     const auto recorded = AgcDriver::Graphics::TakeVkDrawCounts();
@@ -116,7 +129,7 @@ void LibrariesQueuedAhead(bool ahead) {
     AgcDriver::DriverDetail::AwaitLibraryPrebuilds();
     const auto visits = AgcDriver::VulkanDevice::GraphicsLibraryVisitCounts();
     const auto counted = std::to_string(visits.queued) + " first visits queued from the worker, " + std::to_string(visits.builtAhead) + " built ahead and " + std::to_string(visits.takenOver) + " taken over by the draw-commit thread";
-    if (ahead) Require(visits.queued != 0 && visits.builtAhead + visits.takenOver == visits.queued, "pipelined first-visit draws: " + counted + "; the worker must queue each first visit, and each queued one must be built ahead or taken over");
+    if (ahead) Require(visits.queued == Modules && visits.builtAhead + visits.takenOver == visits.queued, "pipelined first-visit draws of " + std::to_string(Modules) + " specialized vertex modules: " + counted + "; the worker must queue each first visit, and each queued one must be built ahead or taken over");
     else Require(visits.queued == 0, "APS5_NO_LIBRARIES_AHEAD=1: " + counted + "; the worker must queue none");
     std::cout << counted << '\n';
 }
