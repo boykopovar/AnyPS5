@@ -61,7 +61,7 @@ def unique_release_object(pairs):
     return result
 
 
-def prepare_notes(source, body, full, check=False, *, marker=None):
+def prepare_notes(source, body, full, check=False, *, marker=None, diagnostics=None):
     paths = (source, body, full)
     for index, first in enumerate(paths):
         for second in paths[index + 1:]:
@@ -85,19 +85,35 @@ def prepare_notes(source, body, full, check=False, *, marker=None):
         raise ValueError(f"Release notes body exceeds {BODY_LIMIT} characters after removing What's Changed")
     outputs = ((body, body_text.encode("utf-8")), (full, notes.encode("utf-8")))
     if check:
-        try:
-            for destination, expected in outputs:
+        matched = True
+        for destination, expected in outputs:
+            try:
                 info = destination.stat()
-                if not stat.S_ISREG(info.st_mode):
-                    raise ValueError(f"{destination}: release note output must be a regular file")
-                if info.st_size != len(expected):
-                    return False
+            except FileNotFoundError:
+                matched = False
+                if diagnostics is not None:
+                    diagnostics.append((destination, "missing"))
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"{destination}: release note output must be a regular file")
+            if info.st_size != len(expected):
+                matched = False
+                if diagnostics is not None:
+                    diagnostics.append((destination, "size differs"))
+                continue
+            try:
                 with destination.open("rb") as output:
-                    if output.read(len(expected) + 1) != expected:
-                        return False
-            return True
-        except FileNotFoundError:
-            return False
+                    matches = output.read(len(expected) + 1) == expected
+            except FileNotFoundError:
+                matched = False
+                if diagnostics is not None:
+                    diagnostics.append((destination, "missing"))
+                continue
+            if not matches:
+                matched = False
+                if diagnostics is not None:
+                    diagnostics.append((destination, "content differs"))
+        return matched
     destinations = []
     for destination, expected in outputs:
         target = resolve_output_path(destination)
@@ -166,11 +182,19 @@ def main(argv=None):
     parser.add_argument("--full", type=Path, required=True)
     parser.add_argument("--marker", help="append a workflow marker within the release body limit")
     parser.add_argument("--check", action="store_true", help="fail with status 1 when outputs differ; never create or modify files")
+    parser.add_argument("--check-details", action="store_true", help="name each missing or stale output with --check")
     args = parser.parse_args(argv)
+    if args.check_details and not args.check:
+        parser.error("--check-details requires --check")
     try:
-        matched = prepare_notes(args.input, args.body, args.full, args.check, marker=args.marker)
+        diagnostics = [] if args.check_details else None
+        matched = prepare_notes(args.input, args.body, args.full, args.check, marker=args.marker, diagnostics=diagnostics)
         if args.check and not matched:
-            print("Release note outputs are missing or stale", file=sys.stderr)
+            if diagnostics:
+                for destination, reason in diagnostics:
+                    print(f"{destination}: {reason}", file=sys.stderr)
+            else:
+                print("Release note outputs are missing or stale", file=sys.stderr)
             return 1
     except (OSError, ValueError) as error:
         parser.error(str(error))
