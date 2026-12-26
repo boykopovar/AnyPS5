@@ -650,6 +650,7 @@ public:
         resolution.value = DeviceImageValue{0u, prepared.key[2] & 0xffu, 0u, 0u};
         resolution.owner = owners[image];
         resolution.backings[0] = {owners[image]->backing.get(), TextureService::PageBytes};
+        if (owners[image]->source != nullptr) resolution.backings[1] = {owners[image]->source.get(), TextureService::PageBytes};
         resolution.view = images.View(image);
         resolution.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         resolution.address = prepared.address;
@@ -688,6 +689,7 @@ public:
     std::uint64_t Surface(std::uint32_t image) const { return surfaces + static_cast<std::uint64_t>(image) * TextureService::PageBytes; }
 
     void ShareBacking(std::uint32_t image, std::uint32_t source) { owners[image]->backing = owners[source]->backing; }
+    void ShareSource(std::uint32_t image, std::uint32_t other) { owners[image]->source = owners[other]->source = std::make_shared<std::uint32_t>(image); }
     std::weak_ptr<void> FixtureBacking(std::uint32_t image) const { return owners.at(image)->backing; }
     void UnmapAfterPrepares(std::uint64_t count, std::uint64_t address, std::size_t bytes) {
         unmapAddress = address;
@@ -730,6 +732,7 @@ private:
     std::size_t unmapBytes = 0;
     struct TestTexture {
         std::shared_ptr<std::uint32_t> backing;
+        std::shared_ptr<std::uint32_t> source = nullptr;
     };
     std::vector<std::shared_ptr<TestTexture>> owners;
 };
@@ -1681,6 +1684,45 @@ void pendingProducerTests(const Device& device) {
     Require(racedValue.fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, racedValue.slot), "a producer change during the first refusal's scan lost the retry range");
     Require(fixture.resolver->ownerlessPrepared != 0u && fixture.resolver->ownerlessUnprepared == 0u, "a producer scan of a refused entry's retry range lost the prepared descriptor its source compatibility check reads");
     recorder.Sync();
+}
+
+void producerBackingTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    fixture.resolver->ShareSource(0u, 1u);
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 2u))};
+    const auto check = [&](const char* step, bool first, bool second, std::uint64_t pages) {
+        const auto sampleable = [&](std::uint32_t record) {
+            const auto value = service.Find(fixture.Key(record));
+            return value.has_value() && value->fault == 0u && value->slot != 0u;
+        };
+        Require(sampleable(0u) == first && sampleable(1u) == second, std::string(step) + ": the wrong entries were refused for a pending producer");
+        Require(service.Totals().pinnedBytes == pages * TextureService::PageBytes, std::string(step) + ": " + std::to_string(service.Totals().pinnedBytes / TextureService::PageBytes) + " pages charged instead of " + std::to_string(pages));
+    };
+    service.Serve(served, recorder);
+    check("two images with a shared source", true, true, 3u);
+    fixture.resolver->producer = fixture.resolver->Surface(0u) + TextureService::PageBytes - 1u;
+    service.Serve(served, recorder);
+    check("a producer over the end of the first image", false, true, 2u);
+    fixture.resolver->producer.reset();
+    fixture.resolver->producers = {fixture.resolver->Surface(0u), fixture.resolver->Surface(1u)};
+    service.Serve(served, recorder);
+    check("producers over both images", false, false, 0u);
+    service.Revalidate(recorder);
+    check("a present with both producers pending", false, false, 0u);
+    fixture.resolver->producers.erase(fixture.resolver->Surface(0u));
+    service.Serve(served, recorder);
+    check("the first producer cleared", true, false, 2u);
+    fixture.resolver->producers.clear();
+    service.Revalidate(recorder);
+    check("both producers cleared", true, true, 3u);
+    recorder.Sync();
+    std::cout << "pending producers and shared backings: refused images release their allocations, the shared source stays charged once, all charged again when the producers clear\n";
 }
 
 void producerSettlesDuringServeTests(const Device& device) {
@@ -3522,6 +3564,7 @@ int main(int argc, char** argv) {
         }
         if (mode == "--pending-producer") {
             pendingProducerTests(*device);
+            producerBackingTests(*device);
             producerSettlesDuringServeTests(*device);
             tableSamplerProducerTests(*device);
             return 0;
