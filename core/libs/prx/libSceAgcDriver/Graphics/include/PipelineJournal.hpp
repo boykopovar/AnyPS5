@@ -8,12 +8,14 @@
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "Recompiler.hpp"
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -55,6 +57,7 @@ struct GraphicsPipelineRecipe {
 [[nodiscard]] bool DecodeGraphicsPipelineRecipe(std::span<const std::byte> bytes, GraphicsPipelineRecipe& recipe);
 
 struct PipelineJournalCounters {
+    bool loadedHeaderValid = false;
     std::uint64_t loadedRecipes = 0;
     std::uint64_t loadedModules = 0;
     std::uint64_t loadedBytes = 0;
@@ -96,14 +99,18 @@ struct PipelineJournalReplayProgress {
 [[nodiscard]] PipelineJournalReplayProgress PipelineJournalReplayed();
 void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<const CompiledShader> shaders);
 void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
-[[nodiscard]] bool RunOnPipelineJournalWriter(std::function<void()> work, std::size_t bytes);
+using SetPipelineInputGeneration = std::function<void(std::uint64_t)>;
+[[nodiscard]] bool RunOnPipelineJournalWriter(std::function<void(const SetPipelineInputGeneration&)> work, std::size_t bytes);
+[[nodiscard]] bool BindPipelineJournal(std::uint64_t deviceFingerprint);
 void FlushPipelineJournal();
-struct JournalComputeRecipes {
+void FlushPipelineJournalAtShutdown(std::chrono::milliseconds timeout = std::chrono::seconds(60));
+struct JournalPipelineRecipes {
     std::uint64_t sourceVersion = 0;
     std::vector<std::pair<ShaderRecompiler::PipelineIdentity, bool>> keys;
+    std::set<std::vector<std::byte>> graphics;
 };
 
-[[nodiscard]] std::optional<JournalComputeRecipes> ReadJournalComputeRecipes(const std::filesystem::path& path);
+[[nodiscard]] std::optional<JournalPipelineRecipes> ReadJournalPipelineRecipes(const std::filesystem::path& path);
 
 struct JournalComputePipeline {
     ShaderRecompiler::PipelineIdentity identity;
@@ -126,6 +133,7 @@ public:
     virtual void Cancel() = 0;
     virtual void Wait() = 0;
     [[nodiscard]] virtual bool Done() const = 0;
+    [[nodiscard]] virtual bool WaitedForJournalLock() const = 0;
 };
 
 enum class ComputePipelineReplayStatus { Built, Present, Building, Empty, MemoryRefused, Cancelled, Skipped };
@@ -134,6 +142,24 @@ struct PipelineJournalHooks {
     std::function<ComputePipelineReplayStatus(const ShaderRecompiler::RecompileResult& shader, bool pushConstants, std::stop_token stop)> compute;
     bool computeOnly = false;
 };
+
+class PipelineJournalUse {
+public:
+    enum class Mode { Shared, Exclusive };
+    enum class Failure { Io, Contended };
+    [[nodiscard]] static std::unique_ptr<PipelineJournalUse> TryAcquire(const std::filesystem::path& directory, Mode mode, Failure* failure = nullptr);
+    ~PipelineJournalUse();
+    PipelineJournalUse(const PipelineJournalUse&) = delete;
+    PipelineJournalUse& operator=(const PipelineJournalUse&) = delete;
+
+private:
+    struct Lock;
+    explicit PipelineJournalUse(std::unique_ptr<Lock> lock);
+    std::unique_ptr<Lock> lock;
+};
+
+[[nodiscard]] std::filesystem::path PipelineJournalDirectory();
+[[nodiscard]] std::filesystem::path PipelineJournalFile(const std::filesystem::path& directory);
 
 using PipelineIdText = std::array<char, 40>;
 
