@@ -11,6 +11,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "Optimization/DescriptorBindingBuilder.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/SrtWalker.hpp"
@@ -21,6 +22,7 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -45,6 +47,18 @@ struct Prepared {
     bool opaqueWhite = false;
     std::array<std::uint32_t, Abi::SamplerWords> sampler{};
 };
+
+bool LeaseHoldsRegistered(const GuestAllocations::Lease& lease, std::uint64_t address, std::size_t bytes) {
+    const auto end = address + bytes;
+    for (auto at = address; at < end;) {
+        const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(at), true);
+        if (range == nullptr || range->address >= end) return true;
+        const auto held = std::lower_bound(lease.begin(), lease.end(), range->address, [](const auto& piece, std::uint64_t value) { return piece->address < value; });
+        if (held == lease.end() || *held != range) return false;
+        at = range->address + range->bytes;
+    }
+    return true;
+}
 
 std::string Hex(std::uint64_t value) {
     char text[24];
@@ -96,6 +110,9 @@ bool GuestBindlessMemory::Read(std::uint64_t address, std::span<std::uint32_t> w
     std::unique_lock gpu(GuestMemory::GpuMutex(), std::defer_lock);
     if (!GuestMemory::GpuMutex().HeldByThisThread() && !gpu.try_lock())
         throw std::runtime_error("bindless descriptor read deferred while the GPU lock is busy");
+    if (bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
+    const auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+    if (!LeaseHoldsRegistered(lease, address, bytes)) return false;
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) return false;
     GuestMemory::ReadCommittedUnsynced(address, std::as_writable_bytes(words));
     return true;
@@ -250,6 +267,10 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
         resolution.sampler = sampler->Handle();
         resolution.samplerOwner = std::move(sampler);
     }
+    resolution.backings[0] = {texture->AllocationIdentity(), static_cast<std::size_t>(texture->RetainedBytes())};
+    if (const auto& source = texture->SharedStorageSource(); source != nullptr) {
+        resolution.backings[1] = {source.get(), static_cast<std::size_t>(source->BudgetBytes())};
+    }
     resolution.owner = std::move(texture);
     return resolution;
 }
@@ -305,6 +326,13 @@ void DriverBindlessResolver::ScanProducers(std::span<BindlessProducerQuery> quer
 
 std::optional<std::uint64_t> DriverBindlessResolver::ProducerSerial() {
     return StorageTexture::PendingSerial() + DepthProducerSerial() + MultisampleGuardSerial();
+}
+
+std::shared_ptr<void> DriverBindlessResolver::CachedBacking(const BindlessResolution& resolution, const void* allocation) {
+    const auto* texture = static_cast<const Texture*>(resolution.owner.get());
+    if (texture == nullptr) return nullptr;
+    const auto& source = texture->SharedStorageSource();
+    return source != nullptr && source.get() == allocation && source->Cached() ? source : nullptr;
 }
 
 bool DriverBindlessResolver::Current(const BindlessResolution& resolution) {

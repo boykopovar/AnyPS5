@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ImageMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
@@ -466,9 +467,11 @@ void TestStencilUnormView(const Context& context) {
     DepthSurfaceView(context, {other, 0, {64, 64}, VK_FORMAT_D32_SFLOAT, 1.0f, 0});
     imageReads.clear();
     imageWrites.clear();
-    Require(lookup(context, {stencil, FormatR8Uint, 320, 180}) != nullptr && imageReads.empty() && imageWrites.empty(), "an R8_UINT view of a stencil plane must sample it without a copy");
+    const auto direct = lookup(context, {stencil, FormatR8Uint, 320, 180});
+    Require(direct != nullptr && imageReads.empty() && imageWrites.empty(), "an R8_UINT view of a stencil plane must sample it without a copy");
     const auto first = lookup(context, {stencil, FormatR8Unorm, 320, 180});
     Require(first != nullptr && lastImageFormat == VK_FORMAT_R8_UNORM, "an R8_UNORM view of a stencil plane must sample an R8_UNORM copy of it");
+    Require(first->RetainedBytes() == 65536u && first->AllocationIdentity() != first.get() && first->AllocationIdentity() != direct->AllocationIdentity(), "an R8_UNORM view of a stencil plane must report the allocation of its copy, not the depth surface's");
     const auto copy = createdImages.back();
     const std::vector<std::pair<VkImage, VkImageAspectFlags>> read{{surface, VK_IMAGE_ASPECT_STENCIL_BIT}};
     const std::vector<std::pair<VkImage, VkImageAspectFlags>> written{{copy, VK_IMAGE_ASPECT_COLOR_BIT}};
@@ -720,10 +723,14 @@ void TestMultisampleDepthOwnership(Context context) {
     context.imageFormatProperties = sampledDepthProperties;
     Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "a supported sampled MSAA format must retain attachment rendering without import eligibility");
     Require((lastImageUsage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0, "a native MSAA depth attachment must keep sampled usage off when the shadow path is available");
+    const auto released = ImageMemoryReleasedBytes();
     ClearDepthSurfaces(context.device);
+    Require(ImageMemoryReleasedBytes() - released == 65536u, "the native MSAA depth owner must carry and release the size of its allocation");
     const auto destroyed = imagesDestroyed;
     auto owner = std::make_shared<OwnedImage>(context, newHandle<VkImage>(), newHandle<VkDeviceMemory>());
+    owner->memoryBytes = 0x30000;
     auto texture = std::make_shared<Texture>(context, owner->image, VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, VkComponentMapping{}, VK_IMAGE_VIEW_TYPE_2D, 0, owner);
+    Require(texture->AllocationIdentity() == owner.get() && texture->RetainedBytes() == owner->memoryBytes, "a sampled view of a native depth image must report the allocation it retains");
     owner.reset();
     Require(imagesDestroyed == destroyed, "a depth image must stay alive while its sampled view is held");
     texture.reset();
@@ -795,6 +802,11 @@ void TestRetiredSurfaceRelease(const Context& context) {
     const auto sampledImage = lastImage;
     auto view = lookup(context, {sampled, FormatR32Float, 256, 256});
     Require(view != nullptr, "an R32F view of a D32 surface's own extent must sample its depth plane");
+    auto raw = lookup(context, {sampled, FormatR32Uint, 256, 256});
+    Require(raw != nullptr && raw != view, "a raw depth bits view of a D32 surface must be a second view of its depth plane");
+    Require(view->RetainedBytes() == 65536u && raw->RetainedBytes() == 65536u, "a sampled view of a single-sample depth surface must report the allocation it keeps alive");
+    Require(view->AllocationIdentity() == raw->AllocationIdentity() && view->AllocationIdentity() != view.get(), "two views of one single-sample depth surface must name its one allocation");
+    raw.reset();
     RetireDepthSurfaces(context.device, sampled, bytes);
     DepthSurfaceView(context, {sampled + 0x100000u, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0});
     Require(!destroyed(sampledImage), "a retired depth surface must keep its image while its sampled view is held");
@@ -808,6 +820,31 @@ void TestRetiredSurfaceRelease(const Context& context) {
     DepthSurfaceView(context, {kept + 0x100000u, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0});
     Require(!destroyed(keptImage), "a depth surface that was not retired must keep its image");
     ClearDepthSurfaces(context.device);
+}
+
+void TestLayeredSurfaceAllocation(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr std::uint64_t address = 0xa8000000;
+    constexpr VkExtent2D extent{256, 256};
+    constexpr std::uint32_t layers = 3;
+    const auto destroys = [](VkImage image) { return std::count(destroyedImages.begin(), destroyedImages.end(), image); };
+    DepthTarget target{address, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    target.layers = layers;
+    Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "a depth view of three slices must be an attachment");
+    const auto image = lastImage;
+    std::vector<std::shared_ptr<Texture>> views;
+    for (std::uint32_t layer = 0; layer < layers; ++layer) {
+        views.push_back(lookup(context, {address + layer * DepthSliceBytes(extent, 4u), FormatR32Float, 256, 256}));
+        Require(views.back() != nullptr && views.back()->RetainedBytes() == 65536u, "a sampled view of one layered depth slice must report the array allocation it keeps alive");
+        Require(views.back()->AllocationIdentity() == views.front()->AllocationIdentity() && views.back()->AllocationIdentity() != views.back().get(), "the sampled views of every layered depth slice must name one array allocation");
+    }
+    Require(views[0] != views[1] && views[1] != views[2], "each layered depth slice must have its own sampled view");
+    const auto released = ImageMemoryReleasedBytes();
+    ClearDepthSurfaces(context.device);
+    views.resize(1);
+    Require(destroys(image) == 0 && ImageMemoryReleasedBytes() == released, "a layered depth array must stay alive while one slice's sampled view is held");
+    views.clear();
+    Require(destroys(image) == 1 && ImageMemoryReleasedBytes() - released == 65536u, "the last view of a layered depth array must release its allocation once with its size");
 }
 
 void TestDisplacedSurfaceRelease(const Context& context) {
@@ -1919,6 +1956,7 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
         Require(clearsAfter(2u * sliceHtile) == std::vector<VkImage>{firstImage, secondImage}, "an HTILE clear over both slices must clear both");
     }
     TestRetiredSurfaceRelease(context);
+    TestLayeredSurfaceAllocation(context);
     TestDisplacedSurfaceRelease(context);
 
     ClearDepthSurfaces(context.device);

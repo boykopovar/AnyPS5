@@ -173,6 +173,9 @@ public:
     VkImageLayout Layout() const { return layout; }
     VkDeviceSize AllocationBytes() const { return allocationBytes; }
     std::optional<std::uint32_t> AllocationHeap() const { return owned ? owned->MemoryHeap() : std::nullopt; }
+    const void* AllocationIdentity() const { return owned != nullptr ? static_cast<const void*>(owned.get()) : retained.identity != nullptr ? retained.identity : this; }
+    VkDeviceSize RetainedBytes() const { return allocationBytes != 0u ? allocationBytes : owned != nullptr ? owned->memoryBytes : retained.bytes; }
+    void RetainAllocation(const void* identity, VkDeviceSize bytes) { retained = {identity, bytes}; }
     VkFormat ViewFormat() const { return viewFormat; }
     const VkComponentMapping& ViewComponents() const { return viewComponents; }
     // Whether this texture is a view of a storage image (no snapshot of its own).
@@ -231,6 +234,10 @@ private:
     mutable VkImageView arrayView = VK_NULL_HANDLE;
     VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkDeviceSize allocationBytes = 0;
+    struct RetainedAllocation {
+        const void* identity = nullptr;
+        VkDeviceSize bytes = 0;
+    } retained;
     VkFormat viewFormat = VK_FORMAT_UNDEFINED;
     VkComponentMapping viewComponents{};
     std::shared_ptr<ResidentColor> source;
