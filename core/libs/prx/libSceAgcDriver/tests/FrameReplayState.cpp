@@ -540,16 +540,17 @@ void testWatchedRestore(const std::filesystem::path& directory) {
 void testHostNeighbors(const std::filesystem::path& directory) {
 #if defined(__linux__) || defined(__APPLE__)
     const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    constexpr std::size_t ReservedPages = 256;
 #ifdef __APPLE__
     void* const hint = reinterpret_cast<void*>(0x400000000000ull);
 #else
     void* const hint = nullptr;
 #endif
-    void* mapped = mmap(hint, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* mapped = mmap(hint, ReservedPages * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     check(mapped != MAP_FAILED, "host allocation failed");
     auto* occupied = static_cast<std::byte*>(mapped);
     auto* available = occupied + page;
-    check(munmap(available, page) == 0, "host page release failed");
+    check(munmap(available, (ReservedPages - 1) * page) == 0, "host page release failed");
     std::uintptr_t base = 0;
     std::size_t arenaSize = 0;
     GuestArena::GuestArenaRange_nid_postfix(&base, &arenaSize);
@@ -1990,7 +1991,7 @@ public:
     WaitingOutput(Frames& frames, const std::uint32_t* label) : frames(frames), label(label) {}
     std::shared_ptr<AgcDriver::IFlipRequest> Reserve(const AgcDriver::FlipInfo&) override {
         const auto deadline = Clock::now() + std::chrono::seconds(2);
-        while (*static_cast<const volatile std::uint32_t*>(label) == 0) {
+        while (std::atomic_ref<std::uint32_t>(*const_cast<std::uint32_t*>(label)).load(std::memory_order_acquire) == 0) {
             check(Clock::now() < deadline, "a blocking driver call prevented the later memory update");
             std::this_thread::yield();
         }

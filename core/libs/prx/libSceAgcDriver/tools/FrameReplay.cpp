@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameDumpIo.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/NanSpeculationCounters.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
@@ -1244,10 +1245,15 @@ struct Replay {
         std::array<AgcDriver::AwaitedWait, 64> awaited{};
         const auto count = AgcDriverAwaitedWaits_nid_postfix(awaited.data(), awaited.size());
         std::vector<std::uint64_t> parked;
+        std::vector<std::uint64_t> polled;
         for (std::size_t slot = 0; slot < count; ++slot) {
             if (rewindWait(awaited[slot])) parked.push_back(awaited[slot].address);
+            else if (awaited[slot].address % 4 == 0) {
+                for (std::uint64_t word = 0; word < awaited[slot].bytes; word += 4) polled.push_back(awaited[slot].address + word);
+            }
         }
         std::ranges::sort(parked);
+        std::ranges::sort(polled);
         std::vector<std::pair<std::uint32_t*, std::uint32_t>> controls;
         std::vector<std::pair<std::uint32_t*, std::uint32_t>> releases;
         std::vector<std::size_t> candidates;
@@ -1265,9 +1271,11 @@ struct Replay {
                 candidates.push_back(first);
                 findRewindControls(bytes, first, candidates);
                 const auto scanned = candidates.size();
-                const auto pastChunk = std::ranges::lower_bound(parked, chunk->address + size - sizeof(std::uint32_t) + 1);
-                for (auto address = std::ranges::lower_bound(parked, chunk->address + first); address != pastChunk; ++address) {
-                    if ((*address - chunk->address - first) % sizeof(std::uint32_t) == 0) candidates.push_back(static_cast<std::size_t>(*address - chunk->address));
+                for (const auto* awaitedWords : {&parked, &polled}) {
+                    const auto pastChunk = std::ranges::lower_bound(*awaitedWords, chunk->address + size - sizeof(std::uint32_t) + 1);
+                    for (auto address = std::ranges::lower_bound(*awaitedWords, chunk->address + first); address != pastChunk; ++address) {
+                        if ((*address - chunk->address - first) % sizeof(std::uint32_t) == 0) candidates.push_back(static_cast<std::size_t>(*address - chunk->address));
+                    }
                 }
                 if (candidates.size() != scanned) {
                     std::ranges::sort(candidates);
@@ -1291,20 +1299,21 @@ struct Replay {
             }
             for (const auto& wait : held) {
                 const auto [from, to] = overlap(wait);
-                if (from < to) std::memcpy(bytes.data() + (from - chunk->address), target + (from - chunk->address), static_cast<std::size_t>(to - from));
+                if (from < to) AgcDriver::GuestMemory::CopyGuestBytes(bytes.data() + (from - chunk->address), target + (from - chunk->address), static_cast<std::size_t>(to - from));
             }
             std::size_t from = 0;
             for (const auto at : candidates) {
                 const auto address = chunk->address + at;
-                if (std::ranges::any_of(held, [&](const auto& wait) { return address < wait.address + wait.bytes && wait.address < address + sizeof(std::uint32_t); })) continue;
-                std::uint32_t value = 0;
-                std::memcpy(&value, bytes.data() + at, sizeof(value));
-                if (!again || (value & AgcDriver::Pm4::RewindValid) == 0) (std::ranges::binary_search(parked, address) ? releases : controls).emplace_back(reinterpret_cast<std::uint32_t*>(target + at), value);
-                std::memcpy(target + from, bytes.data() + from, at - from);
+                if (!std::ranges::any_of(held, [&](const auto& wait) { return address < wait.address + wait.bytes && wait.address < address + sizeof(std::uint32_t); })) {
+                    std::uint32_t value = 0;
+                    std::memcpy(&value, bytes.data() + at, sizeof(value));
+                    if (!again || (value & AgcDriver::Pm4::RewindValid) == 0 || std::ranges::binary_search(polled, address)) (std::ranges::binary_search(parked, address) ? releases : controls).emplace_back(reinterpret_cast<std::uint32_t*>(target + at), value);
+                    ++keptWords;
+                }
+                AgcDriver::GuestMemory::CopyToGuestBytes(target + from, bytes.data() + from, at - from);
                 from = at + sizeof(std::uint32_t);
-                ++keptWords;
             }
-            std::memcpy(target + from, bytes.data() + from, size - from);
+            AgcDriver::GuestMemory::CopyToGuestBytes(target + from, bytes.data() + from, size - from);
             deltaBytes += chunk->bytes;
         }
         for (const auto index : order) {
@@ -1340,7 +1349,7 @@ struct Replay {
 
     static std::uint64_t load(std::uint64_t address, std::size_t bytes) {
         std::uint64_t value = 0;
-        std::memcpy(&value, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), bytes);
+        AgcDriver::GuestMemory::CopyGuestBytes(&value, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), bytes);
         return value;
     }
 
@@ -1383,11 +1392,11 @@ struct Replay {
             const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(wait.bytes == 8 ? 8 : 4, chunk->address + chunk->bytes - address));
             const auto* const recorded = bytes.data() + (address - chunk->address);
             auto* const target = reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(address));
-            if (std::memcmp(target, recorded, length) == 0) return false;
+            if (AgcDriver::GuestMemory::GuestBytesEqual(target, recorded, length)) return false;
             std::uint64_t value = 0;
             std::memcpy(&value, recorded, length);
             if (wait.function != 0 && !satisfies(wait, value)) return false;
-            std::memcpy(target, recorded, length);
+            AgcDriver::GuestMemory::CopyToGuestBytes(target, recorded, length);
             return true;
         }
         return false;
@@ -1413,7 +1422,7 @@ struct Replay {
             }
             if (!released && options.synthesize) {
                 if (const auto value = satisfying(wait, load(wait.address, bytes))) {
-                    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(wait.address)), &*value, bytes);
+                    AgcDriver::GuestMemory::CopyToGuestBytes(reinterpret_cast<void*>(static_cast<std::uintptr_t>(wait.address)), &*value, bytes);
                     ++syntheticReleases;
                     released = true;
                 }
