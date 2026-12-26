@@ -9,7 +9,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
-#include <utility>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -26,6 +25,8 @@ static constexpr KernelUseconds WakeableMicros = 1000;
 static constexpr KernelUseconds ShortestMicros = 1;
 static constexpr int Rounds = 20;
 static constexpr int LaterSleeps = 5;
+static constexpr std::size_t LeftFrameBytes = 16 * 1024;
+static constexpr unsigned char Reused = 0x5a;
 #ifdef _WIN32
 static constexpr int ShortestRounds = 20;
 static constexpr std::size_t ReusedHandles = 64;
@@ -38,11 +39,14 @@ static constexpr auto SleepUnderway = std::chrono::microseconds(100);
 static constexpr auto SleepAlmostOver = std::chrono::microseconds(900);
 static constexpr int LeftRounds = 40;
 static constexpr std::size_t LandingBytes = 256 * 1024;
-static constexpr unsigned char Reused = 0x5a;
+static constexpr std::uint64_t RedZoneBytes = 128;
+static constexpr std::uint64_t StackAlignment = 16;
 #endif
 
 static std::atomic<bool> started{false};
 static std::atomic<bool> slept{false};
+static std::atomic<bool> jumping{false};
+static void* beforeSleep[5];
 #ifndef _WIN32
 static std::atomic<bool> recording{false};
 static std::atomic<bool> leaving{false};
@@ -88,8 +92,20 @@ static void WakeSleepers() {
 }
 #endif
 
+[[noreturn]] static void APS5_VABI JumpOutOfSleep() {
+    __builtin_longjmp(beforeSleep, 1);
+}
+
 static void APS5_VABI ExitingHandler(int, [[maybe_unused]] void* opaque) {
-#ifndef _WIN32
+#ifdef _WIN32
+    if (jumping.load()) JumpOutOfSleep();
+#else
+    if (jumping.load()) {
+        auto& context = static_cast<UserUcontext*>(opaque)->mcontext;
+        context.rip = reinterpret_cast<std::uint64_t>(&JumpOutOfSleep);
+        context.rsp = (context.rsp - RedZoneBytes) / StackAlignment * StackAlignment - sizeof(std::uint64_t);
+        return;
+    }
     if (leaving.load()) {
         auto& context = static_cast<UserUcontext*>(opaque)->mcontext;
         leftFrames = reinterpret_cast<unsigned char*>(context.rsp);
@@ -110,6 +126,19 @@ static void* APS5_VABI Sleeper(void* micros) {
     const auto sleep = *static_cast<const KernelUseconds*>(micros);
     started.store(true);
     for (;;) Check(sceKernelUsleep_nid_postfix(sleep) == 0, "sleep");
+}
+
+[[gnu::noinline, gnu::no_sanitize("address")]] static void ReuseLeftFrames() {
+    volatile unsigned char frames[LeftFrameBytes];
+    for (auto& byte : frames) byte = Reused;
+}
+
+template <bool Exits>
+static void* APS5_VABI JumpingSleeper(void* micros) {
+    if (__builtin_setjmp(beforeSleep) == 0) Sleeper(micros);
+    ReuseLeftFrames();
+    if (Exits) scePthreadExit(nullptr);
+    return nullptr;
 }
 
 static void* APS5_VABI LaterSleeper(void*) {
@@ -187,9 +216,21 @@ int main() {
     RaiseInSleep();
     LeaveSleep();
 #endif
-    for (const auto& [micros, rounds] : {std::pair{WakeableMicros, Rounds}, std::pair{ShortestMicros, ShortestRounds}}) {
+    const struct {
+        void* (APS5_VABI* sleeper)(void*);
+        KernelUseconds micros;
+        int rounds;
+        bool jumps;
+    } exits[] = {
+        {Sleeper, WakeableMicros, Rounds, false},
+        {Sleeper, ShortestMicros, ShortestRounds, false},
+        {JumpingSleeper<true>, WakeableMicros, Rounds, true},
+        {JumpingSleeper<false>, WakeableMicros, Rounds, true},
+    };
+    for (const auto& [sleeper, micros, rounds, jumps] : exits) {
+        jumping.store(jumps);
         for (int round = 0; round < rounds; ++round) {
-            ExitInSleep(Sleeper, micros);
+            ExitInSleep(sleeper, micros);
 #ifdef _WIN32
             std::array<HANDLE, ReusedHandles> events{};
             for (auto& event : events) Check((event = CreateEventW(nullptr, TRUE, FALSE, nullptr)) != nullptr, "create an event");
