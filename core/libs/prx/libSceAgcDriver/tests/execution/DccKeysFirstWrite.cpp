@@ -892,10 +892,7 @@ int RunRoundedExtentClearProof(AgcDriver::VulkanDevice& device, std::uint8_t* bl
     const auto keyCount = AgcDriver::Graphics::DccKeyCount(resource, SurfaceBytes);
     const auto context = device.graphicsContext();
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-    if (keyCount == KeyBytes) {
-        std::puts("rounded extent clear proof: the DCC extent is not rounded for this surface: skipped");
-        return VulkanTestSkipped;
-    }
+    Require(keyCount > KeyBytes, "rounded extent clear proof: the pipe-aligned DCC extent is not longer than one key per 256 guest bytes");
     Require(resource.dccPipeAligned && keyCount <= 4096 && KeysOffset + keyCount <= BlockBytes, "rounded extent clear proof: the pipe-aligned key extent is out of range");
     Require(AgcDriver::GuestMemory::Watched(AddressOf(keys), KeyBytes), "rounded extent clear proof: the keys are not write-watched");
     AgcDriver::GuestMemory::BumpCollectEpoch();
