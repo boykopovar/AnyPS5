@@ -32,8 +32,8 @@ int main(int argc, char** argv) {
     Require(SDL_Init(SDL_INIT_VIDEO) == 0, SDL_GetError());
     SDL_DisplayMode desktop{};
     Require(SDL_GetDesktopDisplayMode(0, &desktop) == 0, SDL_GetError());
-    if (desktop.refresh_rate < 120 && !requireDisplay) {
-        std::puts("skipped, current display does not provide 120 Hz");
+    if (desktop.refresh_rate < 119 && !requireDisplay) {
+        std::puts("skipped, current display does not provide 119.88 Hz");
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
         return 77;
     }
@@ -82,7 +82,7 @@ int main(int argc, char** argv) {
         Require(sceVideoOutConfigureOutput(handle, 15, nullptr, nullptr, 0) == Unavailable, "an output without 120 Hz accepted high-frame-rate output");
         Require(sceVideoOutClose(handle) == 0, "close failed");
         LibcRunShutdown_nid_postfix();
-        std::puts("skipped, current display does not provide 120 Hz");
+        std::puts("skipped, current display does not provide 119.88 Hz");
         return 77;
     }
     Require(supported == 1, "120 Hz output not reported as supported");

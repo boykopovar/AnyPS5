@@ -1,0 +1,5 @@
+# libSceVideoOut
+
+## change [sceVideoOutIsOutputSupported]
+
+- [sceVideoOutIsOutputSupported](../../../core/libs/prx/libSceVideoOut/src/Output.cpp) (libSceVideoOut) - mode 1 is supported, mode 15 (119.88 Hz) when the host display reports 119 Hz or above; otherwise it answers 0 and `sceVideoOutConfigureOutput(15)` returns `UNAVAILABLE_OUTPUT_MODE` (0x80290019), as [measured](https://github.com/mihawk-99/PS5_Vulkan/blob/f410e67a0241b3e8edcdbcd2a9b285dfc4a412ed/docs/HARDWARE_FINDINGS.md#L3793-L3835) on a base PS5. Not measured: the code for a title without the high-frame-rate declaration there, whether attribute3 bit 0x40 alone declares it (inferred from 0x80040), and what happens when a 120 Hz display is lost (here: back to mode 1 with the output-mode event, #7877). Choosing another host display mode and VRR are not implemented. Word 3 of the output options is ignored; its meaning is unknown. Mode 18 returns 0x8029001E, as two consoles did, a third answered 0x80290016; the name `VIDEO_OUT_ERROR_UNKNOWN_OUTPUT_MODE` is ours.
