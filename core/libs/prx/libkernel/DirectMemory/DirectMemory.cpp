@@ -2665,6 +2665,32 @@ bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes) {
     return false;
 }
 
+std::size_t DirectMemoryAliases(std::uintptr_t address, std::size_t bytes, DirectMemoryAlias* aliases, std::size_t capacity) {
+    const auto end = address + bytes;
+    std::size_t count = 0;
+    std::lock_guard lock(g_directLock);
+    auto it = g_directMappings.upper_bound(address);
+    if (it != g_directMappings.begin()) --it;
+    for (; it != g_directMappings.end() && it->first < end; ++it) {
+        if (it->second.end <= address) continue;
+        const auto low = std::max<std::uintptr_t>(address, it->first);
+        const auto high = std::min<std::uintptr_t>(end, it->second.end);
+        const auto phys = it->second.phys + (low - it->first);
+        const auto physEnd = phys + (high - low);
+        for (const auto base : MappingsSharingPhys(phys, physEnd)) {
+            if (base == it->first) continue;
+            const auto& other = g_directMappings.at(base);
+            if (other.backing != it->second.backing) continue;
+            const auto first = std::max<std::uint64_t>(phys, other.phys);
+            const auto last = std::min<std::uint64_t>(physEnd, other.phys + (other.end - base));
+            if (first >= last) continue;
+            if (count < capacity) aliases[count] = {low + (first - phys), base + (first - other.phys), static_cast<std::size_t>(last - first)};
+            ++count;
+        }
+    }
+    return count;
+}
+
 void UnmapDirectMemoryRange(int64_t start, size_t len) {
     const auto first = static_cast<std::uint64_t>(start);
     const auto released = PhysicalViews(first, len);

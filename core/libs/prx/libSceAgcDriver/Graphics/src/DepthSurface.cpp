@@ -1528,6 +1528,7 @@ public:
         if (stencilBaseline.size() != static_cast<std::size_t>(end - begin) || (written && !GuestMemory::EqualsCommittedUnsynced(begin, stencilBaseline))) TakeStencilBaseline();
         stencilStale = true;
         stencilMark = nextPlaneSerial();
+        if (written || stencilWrittenAt == 0) stencilWrittenAt = GuestMemory::TrackerGeneration();
         noteStalePlane(begin, end);
     }
 
@@ -1542,7 +1543,10 @@ public:
         ForgetClear(aspects);
         pendingClear |= aspects;
         if ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) NoteDepthWork();
-        if ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u) MarkStencilStale();
+        if ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u) {
+            stencilWrittenAt = GuestMemory::TrackerGeneration();
+            MarkStencilStale();
+        }
     }
 
     void NotePlaneFill(VkImageAspectFlagBits aspect, float depth, std::uint8_t stencil) {
@@ -2070,6 +2074,7 @@ public:
 
     void NoteDepthWork() {
         depthMark = nextPlaneSerial();
+        depthWrittenAt = GuestMemory::TrackerGeneration();
     }
 
     bool AllStale() const {
@@ -2345,6 +2350,8 @@ public:
     std::size_t staleCount = 0;
     std::uint64_t depthMark = 0;
     std::uint64_t stencilMark = 0;
+    std::uint64_t depthWrittenAt = 0;
+    std::uint64_t stencilWrittenAt = 0;
     std::vector<std::uint64_t> unitBacking;
     std::uint64_t backingGeneration = 0;
     std::vector<std::uint64_t> unitGeneration;
@@ -3775,10 +3782,12 @@ void takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
             if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
                 surface.depthFill = owner->depthFill;
                 surface.depthMark = std::max(surface.depthMark, owner->depthMark);
+                surface.depthWrittenAt = std::max(surface.depthWrittenAt, owner->depthWrittenAt);
             } else {
                 surface.stencilFill = owner->stencilFill;
                 if (surface.target.samples == 1u && surface.target.htileAddress != owner->target.htileAddress && !surface.stencilFill.has_value()) surface.stencilFill = owner->clearStencil;
                 surface.stencilMark = std::max(surface.stencilMark, owner->stencilMark);
+                surface.stencilWrittenAt = std::max(surface.stencilWrittenAt, owner->stencilWrittenAt);
             }
             if (!created || (aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? surface.depthFill.has_value() : surface.stencilFill.has_value())) surface.pendingClear |= aspect;
         } else {
@@ -4992,6 +5001,23 @@ bool unmappedSince(std::uint64_t begin, std::uint64_t end, std::uint64_t mark) {
     return std::any_of(unmapped.ranges.begin(), unmapped.ranges.end(), [&](const auto& range) { return range.serial > mark && range.begin < end && begin < range.end; });
 }
 
+std::vector<bool> aliasWrittenUnits(std::uint64_t plane, std::uint64_t planeBytes, std::uint64_t unitBytes, std::size_t count, std::uint64_t generation) {
+    std::vector<bool> units(count, false);
+    if (unitBytes == 0) return units;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    GuestMemory::AliasWrittenRanges(plane, static_cast<std::size_t>(planeBytes), generation, ranges);
+    for (const auto& [begin, end] : ranges) {
+        for (auto unit = (begin - plane) / unitBytes; unit <= (end - 1 - plane) / unitBytes && unit < count; ++unit) units[static_cast<std::size_t>(unit)] = true;
+    }
+    return units;
+}
+
+bool aliasWritten(std::uint64_t begin, std::size_t bytes, std::uint64_t generation) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    GuestMemory::AliasWrittenRanges(begin, bytes, generation, ranges);
+    return !ranges.empty();
+}
+
 std::vector<bool> unmappedUnits(std::uint64_t plane, std::uint64_t planeBytes, std::uint64_t unitBytes, std::size_t count, std::uint64_t mark) {
     std::vector<bool> units(count, false);
     if (unitBytes == 0) return units;
@@ -5098,7 +5124,7 @@ void storeStaleStencil(DepthSurface& surface) {
     const auto [begin, end] = staleStencilRange(surface);
     const auto bytes = static_cast<std::size_t>(end - begin);
     if (GuestMemory::CommittedRanges(begin, bytes).empty()) return;
-    if (unmappedSince(begin, end, surface.stencilMark) || stencilWrittenSinceBaseline(surface, begin, bytes)) {
+    if (unmappedSince(begin, end, surface.stencilMark) || stencilWrittenSinceBaseline(surface, begin, bytes) || aliasWritten(begin, bytes, surface.stencilWrittenAt)) {
         retireStencil(surface);
         return;
     }
@@ -5139,9 +5165,10 @@ void retireStoringStale(DepthSurface& surface) {
     const auto written = surface.WrittenUnits(resource, generation);
     const auto removed = unmappedUnits(surface.target.address, planeBytes, surface.unitBytes, surface.staleUnits.size(), surface.depthMark);
     const auto reused = surface.ChangedBackingUnits();
+    const auto aliased = aliasWrittenUnits(surface.target.address, planeBytes, surface.unitBytes, surface.staleUnits.size(), surface.depthWrittenAt);
     auto units = surface.staleUnits;
     for (std::size_t unit = 0; unit < units.size(); ++unit) {
-        if ((unit < written.size() && written[unit]) || removed[unit] || (unit < reused.size() && reused[unit])) units[unit] = false;
+        if ((unit < written.size() && written[unit]) || removed[unit] || aliased[unit] || (unit < reused.size() && reused[unit])) units[unit] = false;
     }
     if ((surface.pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 && anyUnit(written)) units.assign(units.size(), false);
     std::shared_ptr<StorageTexture> mirror;
@@ -6013,7 +6040,8 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
                     const auto stencilBytes = static_cast<std::size_t>(stencilEnd - stencilBegin);
                     if (GuestMemory::CommittedRanges(stencilBegin, stencilBytes).empty() ||
                         unmappedSince(stencilBegin, stencilEnd, surface->stencilMark) ||
-                        stencilWrittenSinceBaseline(*surface, stencilBegin, stencilBytes)) {
+                        stencilWrittenSinceBaseline(*surface, stencilBegin, stencilBytes) ||
+                        aliasWritten(stencilBegin, stencilBytes, surface->stencilWrittenAt)) {
                         surface->stencilStale = false;
                     } else {
                         auto mirror = surface->StoreStencilPlane(stencilResource(surface->target));
@@ -6047,6 +6075,10 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
                     if (!reported.exchange(true)) std::fprintf(stderr, "[gpu] depth plane 0x%llx+0x%llx was unmapped with GPU results pending; they are dropped\n", static_cast<unsigned long long>(plane), static_cast<unsigned long long>(planeBytes));
                     if (uncommitted) surface->ClearStale();
                     else surface->ClearStale(removed);
+                    if (!surface->AnyStale()) continue;
+                }
+                if (const auto aliased = aliasWrittenUnits(plane, planeBytes, surface->unitBytes, surface->staleUnits.size(), surface->depthWrittenAt); anyUnit(aliased)) {
+                    surface->ClearStale(aliased);
                     if (!surface->AnyStale()) continue;
                 }
                 const auto reused = surface->ChangedBackingUnits();

@@ -1473,6 +1473,8 @@ constexpr unsigned ImportHashThreads = 4;
 
 enum class StampKind : std::uint8_t { Cpu, Driver, ImportWindow, Fresh };
 
+thread_local bool savingImages = false;
+
 std::uint64_t HashPage(const std::byte* page) {
     constexpr std::uint64_t prime1 = 0x9E3779B185EBCA87ull;
     constexpr std::uint64_t prime2 = 0xC2B2AE3D27D4EB4Full;
@@ -1585,6 +1587,7 @@ struct WriteTracker {
     struct Leaf {
         std::array<std::uint64_t, LeafBlocks> blocks{};
         std::array<std::uint64_t, LeafBlocks> cpuBlocks{};
+        std::array<std::uint64_t, LeafBlocks> writtenBlocks{};
         std::array<std::uint64_t, LeafBlocks / CoarseBlocks> coarseBlocks{};
 #ifdef _WIN32
         std::array<std::uint64_t, LeafBlocks> hintBlocks{};
@@ -1990,6 +1993,11 @@ struct WriteTracker {
         return leaf != nullptr ? leaf->blocks[block % LeafBlocks] : 0;
     }
 
+    std::uint64_t writtenOf(std::uint64_t block) const {
+        const auto& leaf = leaves[block / LeafBlocks];
+        return leaf != nullptr ? leaf->writtenBlocks[block % LeafBlocks] : 0;
+    }
+
     static constexpr std::size_t UnstampedSlots = 1u << 16;
     std::vector<std::uint64_t> unstampedStores;
 
@@ -2185,6 +2193,7 @@ struct WriteTracker {
         auto& leaf = leafFor(block);
         if (stored) {
             leaf.blocks[block % LeafBlocks] = stampGeneration;
+            if (!savingImages) leaf.writtenBlocks[block % LeafBlocks] = stampGeneration;
             auto& coarse = leaf.coarseBlocks[(block % LeafBlocks) / CoarseBlocks];
             coarse = std::max(coarse, stampGeneration);
         }
@@ -4089,6 +4098,23 @@ bool WrittenSince(std::uint64_t address, std::size_t bytes, std::uint64_t genera
     }
     return false;
 }
+
+bool WrittenBesidesImageSavesSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    if (!tracker.watched || generation == 0 || bytes == 0 || !tracker.covers(address, bytes)) return false;
+    const auto first = tracker.blockOf(address);
+    const auto last = tracker.blockOf(address + bytes - 1);
+    for (auto block = first; block <= last; ++block) {
+        if (tracker.writtenOf(block) > generation) return true;
+    }
+    return false;
+}
+
+ImageSaveScope::ImageSaveScope() : previous(savingImages) { savingImages = true; }
+
+ImageSaveScope::~ImageSaveScope() { savingImages = previous; }
 
 bool ChangedBlocks(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> generations, std::span<std::uint8_t> changed, std::span<std::uint8_t> cpu, std::uint64_t* observedGeneration) {
     std::fill(changed.begin(), changed.end(), BlockWritten);

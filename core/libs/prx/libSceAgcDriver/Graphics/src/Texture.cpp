@@ -5753,12 +5753,13 @@ void StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
     const auto base = descriptor.baseAddress;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> guarded;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> aliased;
     std::vector<std::byte> now;
     std::uint64_t exact = 0, paged = 0;
     const auto guard = [&](std::uint64_t from, std::uint64_t to) {
         from = base + (from - base) / unit * unit;
         to = std::min(base + guestBytes, base + (to - base + unit - 1) / unit * unit);
-        if (!guarded.empty() && guarded.back().second >= from) guarded.back().second = std::max(guarded.back().second, to);
+        if (!guarded.empty() && guarded.back().first <= from && guarded.back().second >= from) guarded.back().second = std::max(guarded.back().second, to);
         else guarded.emplace_back(from, to);
     };
     const auto heldAt = [&](std::uint32_t layer) {
@@ -5783,6 +5784,12 @@ void StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
                 }
                 at = stop;
             }
+        }
+        aliased.clear();
+        GuestMemory::AliasWrittenRanges(span.begin, static_cast<std::size_t>(span.end - span.begin), span.since, aliased);
+        for (const auto& [begin, end] : aliased) {
+            guard(begin, end);
+            paged += end - begin;
         }
     });
     if (guarded.empty()) return;
@@ -9724,6 +9731,7 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
 }
 
 void StorageTexture::storeLayers(const std::vector<bool>& layers) {
+    const GuestMemory::ImageSaveScope saving;
     CaptureTrace::Log("writeback image=%llx generation=%llu reason=%s units=%zu", static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(generation), flushReason, static_cast<std::size_t>(std::count(layers.begin(), layers.end(), true)));
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     PhaseTimer timer;
