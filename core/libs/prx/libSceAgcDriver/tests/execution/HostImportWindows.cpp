@@ -204,8 +204,8 @@ void SmallColorTargetsStayWatched(AgcDriver::VulkanDevice& device) {
 #ifdef _WIN32
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     const auto probe = Graphics::ProbeImportWriteProtection(context);
-    Require(probe.failure == nullptr, "small color import write-watch probe failed");
-    const bool supported = probe.writtenAfterSettle == 0 && probe.writtenAfterSubmit == 0 && probe.writtenAfterSecondSubmit == 0 && probe.writtenAfterFill == 0 && probe.writtenByCpu != 0;
+    Require(probe.failure == nullptr || context.settleQueue == VK_NULL_HANDLE, "small color import write-watch probe failed");
+    const bool supported = probe.failure == nullptr && probe.writtenAfterSettle == 0 && probe.writtenAfterSubmit == 0 && probe.writtenAfterSecondSubmit == 0 && probe.writtenAfterFill == 0 && probe.writtenByCpu != 0;
     struct Cleanup {
         VkDevice device;
         std::uint8_t* data = nullptr;

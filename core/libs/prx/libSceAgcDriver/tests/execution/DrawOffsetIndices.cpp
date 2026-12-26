@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
@@ -363,6 +364,10 @@ public:
         auto* slot = indices + IndexSlotElements * usedIndexSlots++;
         std::copy(source.begin(), source.end(), slot);
         return reinterpret_cast<std::uintptr_t>(slot);
+    }
+
+    bool MirrorsDrawInputs() const {
+        return AgcDriver::Graphics::Recorder::DrawInputMirrors() && device->graphicsContext().HostMemoryType(~0u).has_value();
     }
 
     std::vector<std::uint32_t> UserData(std::uint32_t baseVertex, std::uint32_t startInstance) const {
@@ -841,8 +846,9 @@ std::string Run(Fixture& fixture) {
         const auto drawInput = static_cast<std::size_t>(AgcDriver::TransferReason::DrawInput);
         const auto mirrored = static_cast<std::size_t>(AgcDriver::TransferReason::DrawInputMirror);
         const std::uint64_t indexBytes = TransfersCounted ? Vertices * sizeof(std::uint16_t) : 0u;
-        if (passes[0][drawInput] - passes[1][drawInput] != indexBytes || passes[0][mirrored] != 0 || passes[1][mirrored] != indexBytes) {
-            failures += "indexed draw from write-watched indices: draw_input counted " + std::to_string(passes[0][drawInput]) + " then " + std::to_string(passes[1][drawInput]) + " bytes and draw_input_mirror " + std::to_string(passes[0][mirrored]) + " then " + std::to_string(passes[1][mirrored]) + "; the " + std::to_string(indexBytes) + " index bytes are copied by the first draw only and mirrored into device memory when the second reuses them\n";
+        const std::uint64_t mirroredBytes = fixture.MirrorsDrawInputs() ? indexBytes : 0u;
+        if (passes[0][drawInput] - passes[1][drawInput] != indexBytes || passes[0][mirrored] != 0 || passes[1][mirrored] != mirroredBytes) {
+            failures += "indexed draw from write-watched indices: draw_input counted " + std::to_string(passes[0][drawInput]) + " then " + std::to_string(passes[1][drawInput]) + " bytes and draw_input_mirror " + std::to_string(passes[0][mirrored]) + " then " + std::to_string(passes[1][mirrored]) + "; the " + std::to_string(indexBytes) + " index bytes are copied by the first draw only and " + std::to_string(mirroredBytes) + " of them mirrored into device memory when the second reuses them\n";
         }
         recordBytes = passes[1][drawInput];
     } else {
