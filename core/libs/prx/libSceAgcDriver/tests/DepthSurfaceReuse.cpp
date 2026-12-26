@@ -773,6 +773,40 @@ void TestRetiredSurfaceRelease(const Context& context) {
     ClearDepthSurfaces(context.device);
 }
 
+void TestLookupsFollowSurfaceLifetime(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{256, 256};
+    const auto depthBytes = DepthSliceBytes(extent, 2u);
+    const auto stencilBytes = DepthSliceBytes(extent, 1u);
+    const DepthTarget first{0xa0000000, 0xa0800000, extent, VK_FORMAT_D16_UNORM_S8_UINT, 1.0f, 0};
+    const DepthTarget second{0xa1000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    const auto expect = [&](bool firstLive, bool secondLive, const char* message) {
+        Require(DepthSurfaceAt(first.address) == firstLive && DepthSurfaceAt(first.stencilAddress) == firstLive, message);
+        Require(Depth16SurfaceAt(first.address) == firstLive && Depth16SurfaceAt(first.stencilAddress) == firstLive, message);
+        Require(DepthSurfaceOverlaps(context.device, first.address + depthBytes - 1u, 1u) == firstLive && DepthSurfaceOverlaps(context.device, first.stencilAddress + stencilBytes - 1u, 1u) == firstLive, message);
+        Require(!DepthSurfaceOverlaps(context.device, first.address + depthBytes, 1u) && !DepthSurfaceOverlaps(context.device, first.stencilAddress + stencilBytes, 1u), message);
+        Require(DepthSurfaceAt(second.address) == secondLive && !Depth16SurfaceAt(second.address) && DepthSurfaceOverlaps(context.device, second.address, 1u) == secondLive, message);
+    };
+    expect(false, false, "a lookup found a depth surface that was never created");
+    for (int pass = 0; pass < 3; ++pass) {
+        DepthSurfaceView(context, first);
+        expect(true, false, "a lookup missed a depth surface that was just bound");
+        DepthSurfaceView(context, second);
+        expect(true, true, "a lookup missed one of two bound depth surfaces");
+        RetireDepthSurfaces(context.device, first.address + depthBytes, 1u);
+        expect(true, true, "retiring memory behind a depth plane retired its surface");
+        RetireDepthSurfaces(context.device, pass == 0 ? first.address : first.stencilAddress, 1u);
+        expect(false, true, "a lookup found a retired depth surface");
+        DepthSurfaceView(context, first);
+        expect(true, true, "a lookup missed a depth surface bound again after it was retired");
+        RetireDepthSurfaces(context.device, first.address, second.address + 1u - first.address);
+        expect(false, false, "a lookup found a depth surface after a range over both was retired");
+    }
+    DepthSurfaceView(context, second);
+    ClearDepthSurfaces(context.device);
+    expect(false, false, "a lookup found a depth surface after its device was cleared");
+}
+
 void TestDisplacedSurfaceRelease(const Context& context) {
     ClearDepthSurfaces(context.device);
     const auto destroyed = [](VkImage image) { return std::find(destroyedImages.begin(), destroyedImages.end(), image) != destroyedImages.end(); };
@@ -1881,6 +1915,7 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
         Require(clearsAfter(2u * sliceHtile) == std::vector<VkImage>{firstImage, secondImage}, "an HTILE clear over both slices must clear both");
     }
     TestRetiredSurfaceRelease(context);
+    TestLookupsFollowSurfaceLifetime(context);
     TestDisplacedSurfaceRelease(context);
 
     ClearDepthSurfaces(context.device);

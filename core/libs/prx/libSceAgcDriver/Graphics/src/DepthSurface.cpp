@@ -1676,6 +1676,10 @@ public:
     std::uint64_t replacementDepthGeneration = 0;
     std::uint64_t replacementStencilGeneration = 0;
 
+    std::uint64_t DepthEnd() const { return target.address + depthBytes(); }
+
+    std::uint64_t StencilEnd() const { return target.stencilAddress != 0 ? target.stencilAddress + stencilBytes() : 0; }
+
     bool Overlaps(std::uint64_t address, std::uint64_t bytes) const {
         const auto end = address + bytes;
         if (address < target.address + depthBytes() && target.address < end) return true;
@@ -3736,6 +3740,59 @@ std::vector<std::unique_ptr<DepthSurface>>& surfaces() {
     return *list;
 }
 
+std::atomic<std::uint64_t> surfacesSerial{0};
+
+struct LivePlane {
+    std::uint64_t begin;
+    std::uint64_t end;
+    std::size_t order;
+    DepthSurface* surface;
+};
+
+class LivePlanes {
+public:
+    std::span<const LivePlane> At(std::uint64_t address) const {
+        const auto found = std::ranges::equal_range(planes_, address, {}, &LivePlane::begin);
+        return {found.begin(), found.end()};
+    }
+
+    template <typename Visit>
+    bool AnyOverlapping(std::uint64_t address, std::uint64_t end, Visit&& visit) const {
+        const auto first = std::ranges::lower_bound(planes_, address > longest_ ? address - longest_ : 0u, {}, &LivePlane::begin);
+        for (auto plane = first; plane != planes_.end() && plane->begin < end; ++plane) {
+            if (address < plane->end && visit(*plane)) return true;
+        }
+        return false;
+    }
+
+    void Refresh() {
+        const std::pair current{surfacesSerial.load(std::memory_order_acquire), surfaces().size()};
+        if (listed_ == current) return;
+        planes_.clear();
+        longest_ = 0;
+        for (const auto& surface : surfaces()) {
+            if (surface->retired) continue;
+            const auto order = planes_.size();
+            planes_.push_back({surface->target.address, surface->DepthEnd(), order, surface.get()});
+            planes_.push_back({surface->target.stencilAddress, surface->StencilEnd(), order, surface.get()});
+        }
+        for (const auto& plane : planes_) longest_ = std::max(longest_, plane.end - plane.begin);
+        std::ranges::sort(planes_, {}, [](const LivePlane& plane) { return std::pair{plane.begin, plane.order}; });
+        listed_ = current;
+    }
+
+private:
+    std::vector<LivePlane> planes_;
+    std::uint64_t longest_ = 0;
+    std::pair<std::uint64_t, std::size_t> listed_{};
+};
+
+const LivePlanes& livePlanes() {
+    static auto* planes = new LivePlanes();
+    planes->Refresh();
+    return *planes;
+}
+
 DepthSurface* drawnSurface(const Context& context, const DepthTarget& target) {
     DepthSurface* within = nullptr;
     for (const auto& candidate : surfaces()) {
@@ -3827,11 +3884,9 @@ DepthSurface* planeSurface(VkDevice device, std::uint64_t address) {
     const bool hasStencil = stencil != stencilOwners().end() && stencil->second.surface->active->load(std::memory_order_acquire);
     if (hasDepth && (!hasStencil || depth->second.serial > stencil->second.serial)) return depth->second.surface;
     if (hasStencil) return stencil->second.surface;
-    const auto& list = surfaces();
-    const auto found = std::find_if(list.rbegin(), list.rend(), [&](const auto& surface) {
-        return surface->active->load(std::memory_order_acquire) && surface->context.device == device && !surface->retired && (surface->target.address == address || (surface->target.stencilAddress != 0 && surface->target.stencilAddress == address));
-    });
-    return found == list.rend() ? nullptr : found->get();
+    const auto planes = livePlanes().At(address);
+    const auto found = std::find_if(planes.rbegin(), planes.rend(), [&](const auto& plane) { return plane.end != 0 && plane.surface->active->load(std::memory_order_acquire) && plane.surface->context.device == device; });
+    return found == planes.rend() ? nullptr : found->surface;
 }
 
 DepthSurface* depthSlice(VkDevice device, std::uint64_t address, const DepthTarget& base) {
@@ -3987,7 +4042,6 @@ std::atomic<std::uint64_t> expandsRun{0};
 std::atomic<std::uint64_t> expandsSkipped{0};
 std::atomic<std::uint64_t> expandsStored{0};
 
-std::atomic<std::uint64_t> surfacesSerial{0};
 std::atomic<std::uint64_t> surfacesReleased{0};
 std::atomic<std::uint64_t> storageScans{0};
 
@@ -7394,27 +7448,34 @@ bool DepthSurfaceStoreBack(const Context& context, const StorageTexture& storage
 
 bool DepthSurfaceAt(std::uint64_t address) {
     std::lock_guard lock(surfacesMutex());
-    return std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) { return surface->active->load(std::memory_order_acquire) && !surface->retired && (surface->target.address == address || surface->target.stencilAddress == address); });
+    return std::ranges::any_of(livePlanes().At(address), [](const auto& plane) { return plane.surface->active->load(std::memory_order_acquire); });
 }
 
 bool Depth16SurfaceAt(std::uint64_t address) {
     std::lock_guard lock(surfacesMutex());
-    return std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) {
-        const bool d16 = surface->target.format == VK_FORMAT_D16_UNORM || surface->target.format == VK_FORMAT_D16_UNORM_S8_UINT;
-        return d16 && surface->active->load(std::memory_order_acquire) && !surface->retired && (surface->target.address == address || surface->target.stencilAddress == address);
+    return std::ranges::any_of(livePlanes().At(address), [](const auto& plane) {
+        const auto format = plane.surface->target.format;
+        return (format == VK_FORMAT_D16_UNORM || format == VK_FORMAT_D16_UNORM_S8_UINT) && plane.surface->active->load(std::memory_order_acquire);
     });
 }
 
 bool DepthSurfaceOverlaps(VkDevice device, std::uint64_t address, std::uint64_t bytes) {
     std::lock_guard lock(surfacesMutex());
-    return std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) { return surface->active->load(std::memory_order_acquire) && !surface->retired && surface->context.device == device && surface->Overlaps(address, bytes); });
+    return livePlanes().AnyOverlapping(address, address + bytes, [&](const auto& plane) { return plane.surface->active->load(std::memory_order_acquire) && plane.surface->context.device == device; });
 }
 
 void RetireDepthSurfaces(VkDevice device, std::uint64_t address, std::uint64_t bytes) {
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
-    for (const auto& surface : surfaces()) {
-        if (surface->context.device != device || surface->retired || !surface->Overlaps(address, bytes)) continue;
+    std::vector<LivePlane> overlapping;
+    livePlanes().AnyOverlapping(address, address + bytes, [&](const auto& plane) {
+        if (plane.surface->context.device == device) overlapping.push_back(plane);
+        return false;
+    });
+    std::ranges::sort(overlapping, {}, &LivePlane::order);
+    for (const auto& plane : overlapping) {
+        auto* surface = plane.surface;
+        if (surface->retired) continue;
         const auto [stencilBegin, stencilEnd] = staleStencilRange(*surface);
         if (!(address <= stencilBegin && stencilEnd <= address + bytes)) storeStaleStencil(*surface);
         retire(*surface);
