@@ -3068,7 +3068,15 @@ void importReportGrowthTests(const Context& context) {
     Require(remaining == expected, "a host heap report with 7 GiB free left imports " + std::to_string(remaining >> 20u) + " MiB instead of " + std::to_string(expected >> 20u) + " MiB");
     SetHostImportBudget(GiB);
     Require(HostImportBudgetRemaining(importing) == GiB, "a host heap report raised a set import budget");
-    SetHostImportBudget(0);
+    auto physical = std::uintptr_t{0xf00000};
+    for (const auto set : {GiB / 1024, 64 * GiB}) {
+        importing.physical = reinterpret_cast<VkPhysicalDevice>(physical += 0x10);
+        SetHostImportBudget(set);
+        Require(HostImportBudgetRemaining(importing) == set, "a host heap report changed a set import budget");
+        SetHostImportBudget(0);
+        const auto restored = HostImportBudgetRemaining(importing);
+        Require(restored == expected, "a removed import budget of " + std::to_string(set >> 20u) + " MiB left imports " + std::to_string(restored >> 20u) + " MiB instead of " + std::to_string(expected >> 20u) + " MiB");
+    }
 }
 
 void importReportFloorTests(const Context& context, bool setBudget, VkResult failure) {
