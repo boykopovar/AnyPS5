@@ -342,6 +342,37 @@ void CheckHeaderBeforePayload(const std::vector<std::uint8_t>& png, const std::v
     }
 }
 
+std::int32_t APS5_VABI ReadBody(PngDecInputChunk* chunk, void* argument) {
+    auto* source = static_cast<Source*>(argument);
+    source->errorAt = -1;
+    return ReadChunk(chunk, source);
+}
+
+void CheckDecodeSource(const std::vector<std::uint8_t>& png, const std::vector<std::uint8_t>& expectedImage) {
+    TestDecoder decoder(IMAGE_WIDTH);
+    Source header{&png, 0, 1};
+    PngDecInputControlParam param{};
+    param.input = &ReadChunk;
+    param.input_argument = &header;
+    param.operation = 0x10;
+    PngDecImageInfo info{};
+    Require(scePngDecDecodeWithInputControl(decoder.handle, &param, &info) == 0);
+    const auto calls = header.calls;
+    header.errorAt = 0;
+
+    Source body{&png, header.offset, 5, 0};
+    std::vector<std::uint8_t> image(expectedImage.size());
+    param.operation = 0x20;
+    param.input = &ReadBody;
+    param.input_argument = &body;
+    param.image_mem_addr = image.data();
+    param.image_mem_size = static_cast<std::uint32_t>(image.size());
+    param.alpha_value = 0x77;
+    Require(scePngDecDecodeWithInputControl(decoder.handle, &param, &info) == (IMAGE_WIDTH << 16 | IMAGE_HEIGHT));
+    Require(header.calls == calls && body.offset == png.size());
+    Require(image == expectedImage);
+}
+
 void CheckIncompleteBoundary(const std::vector<std::uint8_t>& png, bool callbackError) {
     const std::vector<std::uint8_t> truncated(png.begin(), png.end() - 1);
     TestDecoder decoder(2);
@@ -702,6 +733,7 @@ int main() {
     Require(expectedInfo.color_space == 3 && expectedInfo.bit_depth == 8 && expectedInfo.image_flag == 0);
 
     CheckHeaderBeforePayload(png, expectedImage);
+    CheckDecodeSource(png, expectedImage);
     CheckGuestMemory(png, expectedImage);
     CheckShortIdat();
     CheckUnreadableChunk(png);
