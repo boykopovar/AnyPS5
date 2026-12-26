@@ -476,8 +476,11 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     if (pipelined && drawParameters.indirect) {
         const auto& indirect = *drawParameters.indirect;
         auto& pipeline = DrawPipeline::Queue0();
-        const bool overlaps = pipeline.Busy() && (pipeline.Overlaps(indirect.arguments, static_cast<std::size_t>(std::max<std::uint64_t>(indirect.RangeBytes(), indirect.recordBytes))) || (indirect.countIndirect && pipeline.Overlaps(indirect.countAddress, 4)));
-        if (!pipelinedIndirect || overlaps) pipeline.Drain(DrawPipeline::DrainReason::Indirect, 0x100, overlaps ? "arguments_queued" : "unpipelined");
+        const std::uint64_t argumentBytes = std::max<std::uint64_t>(indirect.RangeBytes(), indirect.recordBytes);
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> records{{{indirect.arguments, indirect.arguments + argumentBytes}, {indirect.countAddress, indirect.countAddress + (indirect.countIndirect ? sizeof(std::uint32_t) : 0u)}}};
+        const bool overlaps = pipeline.Busy() && (pipeline.Overlaps(indirect.arguments, static_cast<std::size_t>(argumentBytes)) || (indirect.countIndirect && pipeline.Overlaps(indirect.countAddress, 4)));
+        const bool underImage = !overlaps && (pipeline.Busy() || DrawFinisher::Busy()) && Graphics::StorageTexture::AnyPendingOverlaps(records);
+        if (!pipelinedIndirect || overlaps || underImage) pipeline.Drain(DrawPipeline::DrainReason::Indirect, 0x100, overlaps ? "arguments_queued" : underImage ? "arguments_under_image" : "unpipelined");
     }
     auto& traceIndirect = tail.traceIndirect;
     if (const auto verdict = precheckDraw(queue, submission, packetOffset, packet, drawParameters, rejected, traceIndirect)) {

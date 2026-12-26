@@ -428,6 +428,30 @@ void DrawRecordsOfEarlierImage(bool readsOnCpu, const char* what) {
     }
 }
 
+void DrawRecordsBesideHeldRecord(const char* what) {
+    const auto poolAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Pool));
+    ResetPool();
+    WriteIndirectRecords();
+    std::memcpy(Copied + VertexOffset, Vertices.data(), sizeof(Vertex) * Vertices.size());
+    std::fill_n(ColorMemory, ColorBytes, std::byte{0});
+    const auto record = PoolWord(RecordOffset);
+    GateOpen = false;
+    GateUntilQueued();
+    Submit(IndirectDraw(false), what);
+    RequireHeldRange(poolAddress + RecordOffset, sizeof(std::uint32_t) * 4, "indirect argument");
+    WriteImageBehindQueuedDraw(what);
+    Submit(DrawOfFirstTexel(true), what);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (PoolWord(RecordOffset) == record && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool kept = PoolWord(RecordOffset) == record;
+    if (!kept) WriteIndirectRecords();
+    GateOpen = true;
+    AgcDriverWaitIdle_nid_postfix();
+    Require(kept, std::string("queued indirect read: ") + what + ": the image's results landed over a record that a queued draw still reads");
+    RequireTriangle(what);
+    LandPool();
+}
+
 void RunCase(bool countIndirect, const char* what) {
     const auto poolAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Pool));
     ResetPool();
@@ -483,6 +507,7 @@ int main() {
         RunCase(true, "the count-indirect draw whose arguments and count word the image covers");
         DrawRecordsOfEarlierImage(false, "the indirect draw behind the image that wrote its record");
         DrawRecordsOfEarlierImage(true, "the indirect draw with a draw index behind the image that wrote its record");
+        DrawRecordsBesideHeldRecord("the record read on the CPU beside the record of a queued draw");
         std::puts("queued indirect read vs. deferred storage write-back tests passed");
         AgcDriverShutdown_nid_postfix();
         return 0;
