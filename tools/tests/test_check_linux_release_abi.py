@@ -64,8 +64,34 @@ Version needs section '.gnu.version_r' contains 2 entries:
                 return "No version information found in this file."
 
             with patch.object(check_linux_release_abi, "read_version_info", side_effect=read_elf):
-                self.assertEqual(check_linux_release_abi.check_archive(bundle, root / "runtime.elf"), (3, []))
+                count, issues, maxima = check_linux_release_abi.check_archive(bundle, root / "runtime.elf")
+            self.assertEqual((count, issues), (3, []))
+            self.assertEqual(maxima, {})
             self.assertEqual(selected, [b"guest runtime", b"allocator", b"tracy"])
+
+    def test_optional_report_uses_numeric_maximum_and_names_its_runtime_file(self):
+        listing = (
+            "Version definition section '.gnu.version_d' contains 1 entry:\n"
+            "  0x0010: Name: GLIBC_2.99\n"
+            "Version needs section '.gnu.version_r' contains 1 entry:\n"
+            "  000000: Version: 1 File: libold.so Cnt: 1\n"
+            "  0x0010: Name: GLIBC_2.9 Flags: none Version: 2\n"
+            "  000020: Version: 1 File: libnew.so Cnt: 1\n"
+            "  0x0030: Name: GLIBC_2.37 Flags: none Version: 3\n"
+            "  000040: Version: 1 File: libc.so.6 Cnt: 1\n"
+            "  0x0050: Name: GLIBC_ABI_DT_RELR Flags: none Version: 4\n")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bundle = root / "prx-linux.tar.gz"
+            make_archive(bundle, {"libs/libc.prx": b"guest runtime"})
+            output, errors = io.StringIO(), io.StringIO()
+            with patch.object(check_linux_release_abi, "read_version_info", return_value=listing), \
+                    patch.object(sys, "stdout", output), patch.object(sys, "stderr", errors):
+                self.assertEqual(check_linux_release_abi.main(["--report-maxima", str(bundle)]), 0)
+            self.assertIn(f"{bundle}: highest GLIBC requirement GLIBC_2.37 from libnew.so in libs/libc.prx", output.getvalue())
+            self.assertNotIn("GLIBC_2.9", output.getvalue())
+            self.assertNotIn("GLIBC_ABI_DT_RELR", output.getvalue())
+            self.assertEqual(errors.getvalue(), "")
 
     @unittest.skipUnless(
         sys.platform == "linux" and platform.machine() == "x86_64" and platform.libc_ver()[0] == "glibc" and
@@ -99,7 +125,9 @@ Version needs section '.gnu.version_r' contains 2 entries:
                 check_linux_release_abi.read_version_info(runtime))))
             bundle = root / "prx-linux.tar.gz"
             make_archive(bundle, {"libs/libpacked.prx": runtime.read_bytes()})
-            self.assertEqual(check_linux_release_abi.check_archive(bundle, root / "scratch.elf"), (1, []))
+            count, issues, maxima = check_linux_release_abi.check_archive(bundle, root / "scratch.elf")
+            self.assertEqual((count, issues), (1, []))
+            self.assertIsInstance(maxima, dict)
 
     def test_unicode_archive_path_is_written_to_an_ascii_stream(self):
         with tempfile.TemporaryDirectory() as directory:
