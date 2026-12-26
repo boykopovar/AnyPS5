@@ -1,5 +1,6 @@
 #define SDL_MAIN_HANDLED
 #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -11,6 +12,9 @@
 #include <thread>
 
 namespace {
+
+constexpr std::uint64_t VblankNanos = 16683333;
+constexpr std::chrono::milliseconds LateVblank(9);
 
 void Require(bool condition, const char* message) {
     if (!condition) {
@@ -81,9 +85,44 @@ void CheckFlipQueueWakeup(ReleaseAction action) {
     }
 }
 
+void CheckVblankTimesIgnoreALateThread() {
+    VideoOutConfig cfg;
+    const auto first = KernelGuestClockNanos_nid_no_patch();
+    KernelGuestInstant due;
+    KernelGuestInstantAt_nid_no_patch(first, &due);
+    std::this_thread::sleep_for(LateVblank);
+    CountVblank_nid_no_patch(cfg, first);
+    const auto one = cfg.vblankStatus;
+    Require(one.count == 1 && cfg.preVblankStatus.count == 1, "the vblank was not counted");
+    Require(one.processTime == due.processTime && one.processTimeCounter == due.processTimeCounter, "the vblank time is not the time the vblank was due");
+    Require(cfg.preVblankStatus.processTime == due.processTime, "the pre-vblank time is not the time the vblank was due");
+    CountVblank_nid_no_patch(cfg, first + VblankNanos);
+    const auto distance = cfg.vblankStatus.processTime - one.processTime;
+    Require(distance == VblankNanos / 1000 || distance == VblankNanos / 1000 + 1, "two vblank times are not one period apart");
+    Require(cfg.vblankStatus.reserved > one.reserved, "the vblank's time stamp counter did not advance");
+    CountVblank_nid_no_patch(cfg, first);
+    Require(cfg.vblankStatus.processTime == one.processTime + distance, "a vblank time went back");
+}
+
+void CheckFlipTakesTheTimeOfItsVblank() {
+    VideoOutConfig cfg;
+    const auto vblank = KernelGuestClockNanos_nid_no_patch();
+    CountVblank_nid_no_patch(cfg, vblank);
+    TakeVblankForFlip_nid_no_patch(cfg, vblank - 1000, vblank + 5000000);
+    Require(cfg.lastFlipVblank == 1, "the flip did not take the vblank it was released at");
+    Require(cfg.flipClockNanos == vblank, "a flip that was ready before its vblank does not carry the time of the vblank");
+    CountVblank_nid_no_patch(cfg, vblank + VblankNanos);
+    TakeVblankForFlip_nid_no_patch(cfg, vblank + VblankNanos + 2000000, vblank + VblankNanos + 3000000);
+    Require(cfg.flipClockNanos == vblank + VblankNanos + 3000000, "a flip that was ready after the vblank carries a time before it was ready");
+    TakeVblankForFlip_nid_no_patch(cfg, vblank + VblankNanos - 1000, vblank + VblankNanos + 4000000);
+    Require(cfg.flipClockNanos == vblank + VblankNanos + 4000000, "two flips carry the same time, or a flip time went back");
+}
+
 }
 
 int main() {
+    CheckVblankTimesIgnoreALateThread();
+    CheckFlipTakesTheTimeOfItsVblank();
     CheckFlipQueueWakeup(ReleaseAction::Destroy);
     CheckFlipQueueWakeup(ReleaseAction::Cancel);
     CheckFlipQueueWakeup(ReleaseAction::Fail);
