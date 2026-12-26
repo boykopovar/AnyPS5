@@ -1,0 +1,15 @@
+add_test_executable(agc_spirv_divergent_fences_tests EXCLUDE_FROM_ALL tests/DivergentFences.cpp)
+target_include_directories(agc_spirv_divergent_fences_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+target_link_libraries(agc_spirv_divergent_fences_tests PRIVATE shader_recompiler_agc_driver libc)
+set_target_properties(agc_spirv_divergent_fences_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_spirv_divergent_fences_tests)
+
+if(BUILD_TESTING)
+    set_target_properties(agc_spirv_divergent_fences_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
+    add_test(NAME agc_spirv_divergent_fences COMMAND agc_spirv_divergent_fences_tests)
+    set_tests_properties(agc_spirv_divergent_fences PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1")
+    if(WIN32)
+        set_tests_properties(agc_spirv_divergent_fences PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()

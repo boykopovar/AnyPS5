@@ -137,11 +137,15 @@ std::uint32_t EmitScratchPoolElementPointer(SpirvEmitterState& state, std::uint3
 void EmitReturnReleasingScratch(SpirvEmitterState& state) {
     if (ScratchPoolActive(state)) {
         const auto device = ConstantU32(state, spv::ScopeDevice);
-        if (state.ldsLockFences) state.module.AddFunction(spv::OpMemoryBarrier, device, ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsUniformMemoryMask));
+        const bool fencedAtomics = state.deviceAtomicWorkgroupMemoryBarriers;
+        const auto semantics = [&](std::uint32_t order) { return ConstantU32(state, fencedAtomics ? static_cast<std::uint32_t>(spv::MemorySemanticsMaskNone) : order | spv::MemorySemanticsUniformMemoryMask); };
+        const auto fence = [&] { EmitMemoryFence(state, spv::ScopeDevice, spv::MemorySemanticsUniformMemoryMask); };
+        if (state.ldsLockFences || fencedAtomics) fence();
         const auto previous = state.module.AllocateId();
-        state.module.AddFunction(spv::OpAtomicIDecrement, TypeU32(state), previous, PoolWord(state, EmitAddU32(state, state.scratchPoolSlotCount, state.scratchPoolSlot)), device, ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsUniformMemoryMask));
+        state.module.AddFunction(spv::OpAtomicIDecrement, TypeU32(state), previous, PoolWord(state, EmitAddU32(state, state.scratchPoolSlotCount, state.scratchPoolSlot)), device, semantics(spv::MemorySemanticsAcquireReleaseMask));
         EmitIfCondition(state, EmitCompareU32Constant(state, spv::OpIEqual, previous, 1u), [&] {
-            state.module.AddFunction(spv::OpAtomicStore, PoolWord(state, state.scratchPoolSlot), device, ConstantU32(state, spv::MemorySemanticsReleaseMask | spv::MemorySemanticsUniformMemoryMask), ConstantU32(state, 0u));
+            if (fencedAtomics) fence();
+            state.module.AddFunction(spv::OpAtomicStore, PoolWord(state, state.scratchPoolSlot), device, semantics(spv::MemorySemanticsReleaseMask), ConstantU32(state, 0u));
         });
         state.scratchPoolReturns++;
     }
