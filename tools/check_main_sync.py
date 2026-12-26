@@ -129,7 +129,7 @@ def merged_pull_requests(repo, mergebase, base, paths):
     return found
 
 
-def report(repo, base, head):
+def report(repo, base, head, base_name=None):
     repo = git(repo, "rev-parse", "--show-toplevel").stdout.removesuffix("\n")
     found = git(repo, "merge-base", base, head, check=False)
     if found.returncode == 1:
@@ -143,7 +143,7 @@ def report(repo, base, head):
     theirs = set(names(repo, "diff", "-z", "--name-only", "--no-renames", mergebase, base, "--"))
     shared = sorted(mine & theirs)
     return {
-        "base": base,
+        "base": base_name or base,
         "head": head,
         "mergebase": mergebase,
         "behind": behind,
@@ -215,11 +215,12 @@ def main(argv=None):
                 parser.error("--fetch needs a remote-tracking base such as upstream/main")
             git(args.repo, "fetch", "--quiet", "--no-recurse-submodules", "--refmap=", "--", remote,
                 f"+refs/heads/{branch}:refs/remotes/{ref}")
+            return f"refs/remotes/{ref}"
 
         fetched_base = None
         if args.fetch:
             if args.base:
-                fetch(args.base)
+                fetched_base = fetch(args.base)
             else:
                 remotes = set(lines(args.repo, "remote"))
                 target_remote = "upstream" if "upstream" in remotes else ("origin" if "origin" in remotes else None)
@@ -239,8 +240,8 @@ def main(argv=None):
                                 last_error = f"{args.repo}: git fetch --quiet failed: {result.stderr.strip()}"
                     if fetched_base is None:
                         raise RuntimeError(last_error or f"{args.repo}: cannot fetch default base branch from {target_remote}")
-        base = resolve_base(args.repo, args.base or fetched_base)
-        data = report(args.repo, base, args.head)
+        base = resolve_base(args.repo, fetched_base if args.fetch else (args.base or fetched_base))
+        data = report(args.repo, base, args.head, args.base or fetched_base)
     except (RuntimeError, OSError) as error:
         parser.error(str(error))
     write_stdout((json.dumps(data, ensure_ascii=True) if args.json else render(data)) + "\n")

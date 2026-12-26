@@ -453,6 +453,31 @@ class CheckMainSyncGitTests(CheckMainSyncFixture):
             self.assertIn("merge: clean", result.stdout)
 
 
+    def test_explicit_fetch_uses_its_destination_when_a_local_branch_shadows_it(self):
+        with tempfile.TemporaryDirectory() as other:
+            subprocess.run(["git", "clone", "-q", self.directory.name, other], check=True, capture_output=True)
+            (Path(other) / "upstream.txt").write_text("new upstream commit\n", encoding="utf-8")
+            subprocess.run(["git", "-C", other, "add", "upstream.txt"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", other, "commit", "-qm", "upstream change"], check=True,
+                           capture_output=True, env={**os.environ, **IDENTITY})
+            self.repo.git("remote", "add", "upstream", other)
+            self.repo.git("branch", "upstream/main", "main")
+
+            fetched = subprocess.run(
+                [sys.executable, str(TOOL), "--repo", self.directory.name, "--base", "upstream/main", "--fetch", "--strict"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(fetched.returncode, 1, fetched.stdout + fetched.stderr)
+            self.assertIn("0 ahead and 1 behind upstream/main", fetched.stdout)
+
+            local = subprocess.run(
+                [sys.executable, str(TOOL), "--repo", self.directory.name, "--base", "refs/heads/upstream/main", "--strict"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(local.returncode, 0, local.stdout + local.stderr)
+            self.assertIn("0 ahead and 0 behind refs/heads/upstream/main", local.stdout)
+
+
     def test_default_base_is_fetched_before_it_is_resolved(self):
         with tempfile.TemporaryDirectory() as other:
             subprocess.run(["git", "clone", "-q", self.directory.name, other], check=True, capture_output=True)
