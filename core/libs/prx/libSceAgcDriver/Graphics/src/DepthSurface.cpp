@@ -1542,7 +1542,10 @@ public:
     void NoteHtileClear(VkImageAspectFlags aspects) {
         ForgetClear(aspects);
         pendingClear |= aspects;
-        if ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) NoteDepthWork();
+        if ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) {
+            NoteDepthWork();
+            writtenSinceClear = false;
+        }
         if ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u) MarkStencilStale();
     }
 
@@ -2071,6 +2074,7 @@ public:
 
     void NoteDepthWork() {
         depthMark = nextPlaneSerial();
+        writtenSinceClear = true;
     }
 
     bool AllStale() const {
@@ -2345,6 +2349,7 @@ public:
     }
 
     VkImageAspectFlags unloadedPlanes = 0;
+    bool writtenSinceClear = false;
     bool stencilStale = false;
     std::uint64_t stencilGeneration = 0;
     std::vector<std::byte> stencilBaseline;
@@ -3794,7 +3799,10 @@ void takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
     const bool sameImage = owner != nullptr && owner->active->load(std::memory_order_acquire) && owner != &surface && owner->target.format == surface.target.format && owner->target.samples == surface.target.samples && owner->target.extent.width == surface.target.extent.width && owner->target.extent.height == surface.target.extent.height;
     const bool compatible = sameImage && samePlaneLayout(*owner, surface, aspect);
     if (sameImage && !compatible) {
-        if ((owner->pendingClear & aspect) == 0 && (aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? surface.depthFill.has_value() : surface.stencilFill.has_value())) {
+        const bool filled = aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? surface.depthFill.has_value() : surface.stencilFill.has_value();
+        const bool sharesHtile = surface.target.htileAddress != 0u && surface.target.htileAddress == owner->target.htileAddress;
+        const bool ownerStoresClear = sharesHtile && (aspect == VK_IMAGE_ASPECT_STENCIL_BIT || owner->writtenSinceClear);
+        if ((owner->pendingClear & aspect) == 0 && (surface.pendingClear & aspect) != 0 && (filled || ownerStoresClear)) {
             surface.ForgetClear(aspect);
             if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) retireStencil(surface);
         }
@@ -3807,6 +3815,7 @@ void takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
             if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
                 surface.depthFill = owner->depthFill;
                 surface.depthMark = std::max(surface.depthMark, owner->depthMark);
+                surface.writtenSinceClear = false;
             } else {
                 surface.stencilFill = owner->stencilFill;
                 if (surface.target.samples == 1u && surface.target.htileAddress != owner->target.htileAddress && !surface.stencilFill.has_value()) surface.stencilFill = owner->clearStencil;
@@ -3815,6 +3824,7 @@ void takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
             if (!created || (aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? surface.depthFill.has_value() : surface.stencilFill.has_value())) surface.pendingClear |= aspect;
         } else {
             surface.CopyAspectFrom(*owner, aspect);
+            if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) surface.writtenSinceClear = owner->writtenSinceClear;
         }
         if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT && surface.StencilMirrorable() && owner->StencilMirrorable()) {
             surface.stencilBaseline = owner->stencilBaseline;
