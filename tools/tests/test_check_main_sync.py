@@ -580,6 +580,15 @@ class RenderTests(unittest.TestCase):
         self.assertIn('  f.txt', text)
 
 
+    def test_render_quotes_paths_with_line_controls(self):
+        name = 'line\nbreak\t\u2028.txt'
+        data = self.data([name])
+        data['shared'] = [name]
+        text = check_main_sync.render(data)
+        self.assertIn('  "line\\nbreak\\t\\u2028.txt"', text)
+        self.assertEqual(text.count('\n'), 4)
+
+
 class GitListTests(unittest.TestCase):
     def make_repo(self, directory):
         import subprocess as sp
