@@ -946,6 +946,65 @@ void CheckBothFamilies(const std::filesystem::path& directory) {
     Require(AppendPortableComputeInput(current, large), "a portable record was refused below the size limit");
 }
 
+void CheckPortablePipelineBound(const std::filesystem::path& directory) {
+    using namespace ShaderRecompiler;
+    const std::array code{0xc2bcac0cu, 0xd31f0ab8u, 0x219b32eau, 0xa0eb3a81u, 0xbf810000u};
+    const std::string header = "registered-guest-header";
+    const ShaderBinary computeBinary{ShaderStage::Compute, 0x3000, code, 0x5000, std::as_bytes(std::span(header))};
+    const ShaderBinary vertexBinary{ShaderStage::Vertex, 0x3000, code, 0x5000, std::as_bytes(std::span(header))};
+    const auto abi = ShaderCodeSha256(std::array{43u});
+    const auto compute = [&](std::uint32_t variant, PipelineIdentity output) {
+        const std::array data{variant};
+        const std::array memory{MemoryRegion{0x70000, std::as_bytes(std::span(data))}};
+        RecompileRequest request{};
+        request.shader = computeBinary;
+        request.context.waveSize = 64;
+        request.context.compute.emplace();
+        request.context.memory = memory;
+        return MakePortableComputeInput(request, computeBinary, abi, true, false, output);
+    };
+    const auto stage = [&](std::uint32_t instances, PipelineIdentity output) {
+        RecompileRequest request{};
+        request.shader = vertexBinary;
+        request.context.waveSize = 32;
+        request.graphics.emplace();
+        request.graphics->draw.instanceCount = instances;
+        return MakePortableStageInput(request, {vertexBinary, PortableShaderSource::Registered, ShaderCodeSha256(code), abi}, {}, false, output);
+    };
+    const auto recipe = [](const PortableStageInput& input, VkPrimitiveTopology topology) {
+        GraphicsPipelineRecipe graphics{};
+        graphics.stages = {{ShaderStage::Vertex, {111, 222}, 0, false}};
+        graphics.state.topology = topology;
+        const std::array refs{PortableGraphicsStageRef{ShaderStage::Vertex, input.id, 0}};
+        return MakePortableGraphicsRecipe(graphics, refs);
+    };
+    constexpr PipelineIdentity output{5u, 7u};
+    std::size_t refused = 0;
+
+    const auto computePath = directory / "portable-compute-bound";
+    const std::array first{compute(1u, output), compute(2u, output), compute(3u, output)};
+    Require(AppendPortableInputs(computePath, first, {}, {}, &refused) == 2 && refused == 1, "one batch passed the per-pipeline limit");
+    const std::array later{compute(4u, output), compute(5u, {5u, 8u}), compute(6u, {}), compute(7u, {}), compute(8u, {})};
+    Require(AppendPortableInputs(computePath, later, {}, {}, &refused) == 4 && refused == 1,
+        "the per-pipeline limit missed a stored record or counted a record without an output");
+    Require(AppendPortableInputs(computePath, std::span(first).first(2), {}, {}, &refused) == 0 && refused == 0, "a duplicate was counted as refused");
+
+    const auto graphicsPath = directory / "portable-graphics-bound";
+    const std::array stages{stage(1u, output), stage(2u, output), stage(3u, output)};
+    const std::array recipes{recipe(stages[0], VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST), recipe(stages[1], VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST),
+        recipe(stages[2], VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)};
+    Require(AppendPortableInputs(graphicsPath, {}, stages, recipes, &refused) == 4 && refused == 2,
+        "a third stage tuple of one graphics pipeline was recorded");
+    const std::array other{recipe(stages[2], VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP)};
+    Require(AppendPortableInputs(graphicsPath, {}, std::span(stages).last(1), other, &refused) == 2 && refused == 0,
+        "the first recipe of another graphics pipeline lost its stage to the module limit");
+    const auto loaded = ReadPipelineInputs(graphicsPath);
+    Require(loaded.skipped.empty() && loaded.portableStages.size() == 3 && loaded.portableGraphics.size() == 3 &&
+        std::ranges::all_of(loaded.portableGraphics, [&](const auto& entry) {
+            return std::ranges::find(loaded.portableStages, entry.stages.front().stageInputId, &PortableStageInput::id) != loaded.portableStages.end();
+        }), "a stored graphics recipe refers to a refused stage");
+}
+
 void RehashRecordHeader(std::vector<std::byte>& record) {
     constexpr std::size_t hashedBytes = 2 * sizeof(std::uint32_t) + 2 * sizeof(std::uint64_t);
     const auto hash = ShaderRecompiler::HashBytes(std::span<const std::byte>(record.data(), hashedBytes));
@@ -1088,6 +1147,17 @@ int main() try {
     const auto graphicsFile = root / "graphics-inputs";
     GraphicsPipelineRecipe recipe{};
     recipe.stages.push_back({ShaderRecompiler::ShaderStage::Vertex, {17u, 19u}, 0, false});
+    auto clamped = recipe;
+    clamped.state.depth.emplace();
+    clamped.state.depthBias = true;
+    clamped.state.depthBiasClamp = 1.0f;
+    const auto clampKey = PipelineInputRecipeId(EncodeGraphicsPipelineRecipe(clamped));
+    clamped.state.depthBiasClamp = 2.0f;
+    Require(clampKey == PipelineInputRecipeId(EncodeGraphicsPipelineRecipe(clamped)),
+                 "equivalent nonzero depth bias clamps consumed separate input caps");
+    clamped.state.depthBiasClamp = 0.0f;
+    Require(clampKey != PipelineInputRecipeId(EncodeGraphicsPipelineRecipe(clamped)),
+                 "clamped and unclamped pipelines shared an input cap");
     PipelineInputGraphics graphics;
     graphics.recipeFormat = PipelineInputsRecipeVersion;
     graphics.recipe = EncodeGraphicsPipelineRecipe(recipe);
@@ -1184,6 +1254,7 @@ int main() try {
     CheckRecordedNanRepairTarget();
     CheckRecordedNativeUnaryTarget();
     CheckBothFamilies(root);
+    CheckPortablePipelineBound(root);
     {
         std::ofstream out(file, std::ios::binary | std::ios::trunc);
         const auto header = EncodePipelineInputsHeader();
