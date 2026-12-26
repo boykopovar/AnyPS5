@@ -172,6 +172,7 @@ TextureService::TextureService(BindlessTable& table, std::shared_ptr<BindlessRes
     mappingSerial = this->memory->MappingSerial();
     refusalMappingSerial = mappingSerial;
     budgetBytes = this->options.budgetBytes;
+    fallbackBytes = this->options.budgetBytes;
     if (options.worker) worker = std::thread([this] { workerLoop(); });
 }
 
@@ -405,6 +406,7 @@ void TextureService::workerLoop() {
             }
             if (auto* recorder = Recorder::Active(); recorder != nullptr) {
                 lock.lock();
+                retireNow(*recorder);
                 const auto prepared = [](const auto& item) { return item.second.state == TableState::Prepared; };
                 const auto split = tables.upper_bound(lastAttempted);
                 auto candidate = std::find_if(split, tables.end(), prepared);
@@ -644,6 +646,7 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
     }
     entry.mapped() = Entry{value, std::move(resolution), lastUsed, frame};
     entries.insert(std::move(entry));
+    retiring.erase(key);
     ++surfaceEpoch;
     if (!stagedPerUse.empty() && perUseKeys.insert(stagedPerUse.extract(stagedPerUse.begin())).inserted) ++perUseEpoch;
     if (!stagedTableSampler.empty()) tableSamplerKeys.insert(stagedTableSampler.extract(stagedTableSampler.begin()));
@@ -795,6 +798,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     auto old = std::move(found->second.resolution);
     const bool perUse = fresh.perUse;
     found->second = Entry{value, std::move(fresh), lastUsed, found->second.createdFrame, retryProducer};
+    retiring.erase(key);
     ++surfaceEpoch;
     if (perUse) {
         if (perUseKeys.insert(stagedPerUse.extract(stagedPerUse.begin())).inserted) ++perUseEpoch;
@@ -863,6 +867,22 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                 }
             }
             lock.lock();
+            const auto idleFrom = idleSerial(recorder);
+            if (again && refusal.empty() && options.deviceRoomSource && fallbackBytes != 0u && pinnedBytes > fallbackBytes && (idleFrom != dropScanIdle || frame != dropScanFrame || pinnedBytes > dropScanBytes)) {
+                const auto held = pinnedBytes;
+                const auto before = totals.evicted;
+                if (idleFrom > options.idleSubmits) evictIdle(recorder, 0u, idleFrom - options.idleSubmits, fallbackBytes, RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent), std::nullopt, fallbackBytes);
+                dropScanIdle = idleFrom;
+                dropScanFrame = frame;
+                dropScanBytes = pinnedBytes;
+                ++failedAllocationEvictions;
+                if (failedAllocationEvictions <= 5u || (failedAllocationEvictions & (failedAllocationEvictions - 1u)) == 0u) {
+                    const auto room = options.deviceRoomSource ? options.deviceRoomSource() : DeviceRoom{};
+                    char free[64] = "no memory budget report";
+                    if (room.budget != 0u) std::snprintf(free, sizeof(free), "%llu MiB of device memory free", static_cast<unsigned long long>(room.free >> 20u));
+                    std::fprintf(stderr, "[bindless] a texture allocation failed with %s: the table dropped %llu idle entries (%.1f of %.1f MiB of textures held) before the texture is tried again (%llu times)\n", free, static_cast<unsigned long long>(totals.evicted - before), static_cast<double>(held - std::min(held, pinnedBytes)) / static_cast<double>(1u << 20u), static_cast<double>(held) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(failedAllocationEvictions));
+                }
+            }
             bool retryProducer = false;
             if (!refusal.empty()) {
                 resolution = {};
@@ -1080,7 +1100,7 @@ void TextureService::reverify(Tracked& tracked, Recorder& recorder, Lock& lock) 
     std::set<DeviceImageKeys::Key> wanted;
     for (std::uint32_t record = 0; record < tracked.registration.records; ++record) {
         for (const auto& key : recordKeys(tracked, record)) {
-            if (!entries.contains(key)) wanted.insert(key);
+            if (!entries.contains(key) && !missPendingKeys.contains(key)) wanted.insert(key);
         }
     }
     if (wanted.empty()) {
@@ -1305,12 +1325,29 @@ void TextureService::refreshPerUse(std::span<const std::uint64_t> served, Record
 
 std::uint64_t TextureService::currentBudget() {
     if (options.budgetSource) {
-        if (const auto live = options.budgetSource(); live != 0) budgetBytes = live;
+        if (const auto live = options.budgetSource(); live != 0) fallbackBytes = live;
     }
+    budgetBytes = fallbackBytes;
+    if (!options.deviceRoomSource) return budgetBytes;
+    const auto room = options.deviceRoomSource();
+    if (room.budget == 0u) return budgetBytes;
+    const auto low = std::min(std::max(LowFreeFloor, room.budget / 10u), room.budget / 4u);
+    const auto high = std::min(std::max(HighFreeFloor, low + low / 2u), room.budget / 2u);
+    if (roomShort != (room.free < (roomShort ? high : low))) {
+        roomShort = !roomShort;
+        if (roomShort) ++roomShortStarts;
+        if (roomShortStarts <= 5u || (roomShortStarts & (roomShortStarts - 1u)) == 0u) {
+            if (roomShort)
+                std::fprintf(stderr, "[bindless] free device memory %llu MiB of a %llu MiB budget is below %llu MiB: the table keeps at most %.1f MiB of textures until more than %llu MiB is free (%.1f MiB held, %llu times)\n", static_cast<unsigned long long>(room.free >> 20u), static_cast<unsigned long long>(room.budget >> 20u), static_cast<unsigned long long>(low >> 20u), static_cast<double>(fallbackBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(high >> 20u), static_cast<double>(pinnedBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(roomShortStarts));
+            else
+                std::fprintf(stderr, "[bindless] free device memory %llu MiB is above %llu MiB: the table keeps idle entries past %.1f MiB of textures again (%.1f MiB held)\n", static_cast<unsigned long long>(room.free >> 20u), static_cast<unsigned long long>(high >> 20u), static_cast<double>(fallbackBytes) / static_cast<double>(1u << 20u), static_cast<double>(pinnedBytes) / static_cast<double>(1u << 20u));
+        }
+    }
+    if (!roomShort) budgetBytes = std::max(fallbackBytes, pinnedBytes + room.free - std::min(room.free, low));
     return budgetBytes;
 }
 
-bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> slots) {
+bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> slots, std::uint64_t floorBytes) {
     std::set<DeviceImageKeys::Key> protectedKeys;
     std::set<DeviceImageKeys::Key> protectedImages;
     std::set<BindlessUse> servedUses;
@@ -1374,10 +1411,11 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
         std::uint64_t projected = pinnedBytes;
         std::map<const void*, std::uint32_t> dropping;
         for (const auto& [reachable, used, key] : idle) {
-            if (projected <= targetBytes) break;
+            if (projected <= targetBytes || (floorBytes != 0u && reachable && !releasable.empty())) break;
             const auto* owner = entries.at(key).resolution.owner.get();
             const auto found = owners.find(owner);
             if (found == owners.end() || found->second.bytes == 0u || ++dropping[owner] != found->second.references) continue;
+            if (projected - std::min(projected, found->second.bytes) < floorBytes) continue;
             projected -= std::min(projected, found->second.bytes);
             releasable.insert(owner);
             wanted += found->second.references;
@@ -1523,6 +1561,7 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
     {
         Lock lock(mutex);
         checkRefusalMapping(recorder);
+        retireNow(recorder);
         const auto serial = recorder.OpenSerial();
         seenSerial = std::max(seenSerial, serial);
         for (const auto id : served) {
@@ -1574,6 +1613,7 @@ void TextureService::Publish(Recorder& recorder) {
     const auto started = std::chrono::steady_clock::now();
     {
         Lock lock(mutex);
+        retireNow(recorder);
         resolveMisses(recorder, lock);
         retireNow(recorder);
         ++totals.serves;

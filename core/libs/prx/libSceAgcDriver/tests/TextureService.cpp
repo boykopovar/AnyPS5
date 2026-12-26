@@ -2087,6 +2087,557 @@ void liveBudgetTests(const Device& device) {
     std::cout << "live budget: nothing evicted under 64 surfaces, " << counts.evicted << " idle entries evicted when it fell to 16\n";
 }
 
+void deviceRoomTests(const Device& device) {
+    Fixture fixture(device);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    const std::uint64_t page = TextureService::PageBytes;
+    TextureService::DeviceRoom room{8ull << 30u, 20ull << 30u};
+    TextureService::Options options;
+    options.worker = false;
+    options.budgetBytes = 32u * page;
+    options.budgetSource = [page] { return 32u * page; };
+    options.deviceRoomSource = [&room] { return room; };
+    options.idleSubmits = 1u;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 28u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.Registration(28u, 12u))};
+    service.Serve(newer, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    const auto check = [&](std::uint64_t free, std::uint64_t evicted, std::uint64_t pinned, const char* what) {
+        room.free = free;
+        service.Revalidate(recorder);
+        const auto counts = service.Totals();
+        Require(counts.evicted == evicted && counts.pinnedBytes == pinned * page, std::string(what) + ": " + std::to_string(counts.evicted) + " evicted, " + std::to_string(counts.pinnedBytes / page) + " surfaces pinned");
+    };
+    check(8ull << 30u, 0u, 40u, "idle entries over the fallback budget were dropped while the device had 8 GiB free");
+    check(1ull << 30u, 16u, 24u, "1 GiB free did not drop the oldest idle entries down to three quarters of the fallback budget");
+    check(1ull << 30u, 16u, 24u, "a second check with 1 GiB free dropped entries under the fallback budget");
+    check(3ull << 30u, 16u, 24u, "3 GiB free dropped entries under the fallback budget after free memory fell under 2 GiB");
+    check(4ull << 30u, 16u, 24u, "idle entries were dropped after more than 3.5 GiB was free again");
+    check(3ull << 30u, 16u, 24u, "idle entries were dropped with 3 GiB free before free memory fell under 2 GiB again");
+    for (std::uint32_t record = 28u; record < 40u; ++record) Require(service.Find(fixture.Key(record)).has_value(), "low device memory dropped a more recently served entry before the older ones");
+    recorder.Sync();
+    service.Publish(recorder);
+    recorder.Sync();
+    std::cout << "device room: nothing dropped with 8 GiB free, 16 idle entries dropped to the fallback budget at 1 GiB free and none at the next checks\n";
+}
+
+void deviceRoomFloorTests(const Device& device) {
+    Fixture fixture(device);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    const std::uint64_t page = TextureService::PageBytes;
+    const std::uint64_t fallback = 64u * page;
+    TextureService::DeviceRoom room{1ull << 30u, 20ull << 30u};
+    TextureService::Options options;
+    options.worker = false;
+    options.budgetBytes = fallback;
+    options.budgetSource = [fallback] { return fallback; };
+    options.deviceRoomSource = [&room] { return room; };
+    options.idleSubmits = 1u;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 28u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.Registration(28u, 12u))};
+    service.Serve(newer, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    const auto check = [&](std::uint64_t freeMib, std::uint64_t budgetMib, bool atFallback, const char* what) {
+        room.free = freeMib << 20u;
+        room.budget = budgetMib << 20u;
+        service.Revalidate(recorder);
+        const auto counts = service.Totals();
+        Require(counts.evicted == 0u && counts.pinnedBytes == 40u * page && (counts.budgetBytes == fallback) == atFallback, std::string(what) + ": " + std::to_string(counts.evicted) + " evicted, " + std::to_string(counts.pinnedBytes / page) + " surfaces pinned, budget " + std::to_string(counts.budgetBytes / page) + " surfaces");
+    };
+    for (int round = 0; round < 3; ++round) check(1024u, 20480u, true, "low device memory dropped idle entries of a table under the fallback budget");
+    check(4096u, 20480u, false, "4 GiB free of 20 GiB did not leave the low memory state");
+    check(600u, 2048u, false, "600 MiB free of a 2 GiB budget counted as low");
+    check(400u, 2048u, true, "400 MiB free of a 2 GiB budget did not count as low");
+    check(900u, 2048u, true, "900 MiB free of a 2 GiB budget left the low memory state before half the budget was free");
+    check(1100u, 2048u, false, "1100 MiB free of a 2 GiB budget did not leave the low memory state");
+    recorder.Sync();
+    service.Publish(recorder);
+    recorder.Sync();
+    std::cout << "device room floor: a table under the fallback budget kept at 1 GiB free; on a 2 GiB budget memory is low under 512 MiB free and again plenty over 1 GiB\n";
+}
+
+void allocationEvictionTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.idleSubmits = 1u;
+    options.budgetBytes = 16u * TextureService::PageBytes;
+    options.deviceRoomSource = [] { return TextureService::DeviceRoom{8ull << 30u, 20ull << 30u}; };
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 28u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    fixture.resolver->failImage = fixture.records[28].image;
+    fixture.resolver->failCommits = 1u;
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.Registration(28u, 12u))};
+    service.Serve(newer, recorder);
+    const auto failed = service.Totals();
+    Require(fixture.resolver->failCommits == 0u, "the fixture did not fail the allocation");
+    Require(failed.evicted != 0u && failed.pinnedBytes < 40u * TextureService::PageBytes, "a failed texture allocation did not drop idle entries: " + std::to_string(failed.evicted) + " evicted, " + std::to_string(failed.pinnedBytes / TextureService::PageBytes) + " surfaces pinned");
+    service.Serve(newer, recorder);
+    for (std::uint32_t record = 28u; record < 40u; ++record) {
+        const auto found = service.Find(fixture.Key(record));
+        Require(found && found->fault == 0u, "the served table was not complete after the failed allocation was tried again");
+    }
+    std::uint32_t keptOlder = 0;
+    for (std::uint32_t record = 0; record < 28u; ++record) keptOlder += service.Find(fixture.Key(record)).has_value() ? 1u : 0u;
+    Require(keptOlder + failed.evicted == 28u, "the failed allocation dropped entries other than the idle table's");
+    recorder.Sync();
+    std::cout << "allocation failure: " << failed.evicted << " idle entries dropped, the served table complete on its next serve\n";
+}
+
+void allocationRepeatTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    const std::uint64_t page = TextureService::PageBytes;
+    TextureService::Options options;
+    options.worker = false;
+    options.idleSubmits = 1u;
+    options.budgetBytes = 16u * page;
+    options.deviceRoomSource = [] { return TextureService::DeviceRoom{8ull << 30u, 20ull << 30u}; };
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 28u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    fixture.resolver->failImage = fixture.records[28].image;
+    fixture.resolver->failCommits = 2u;
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.Registration(28u, 1u))};
+    service.Serve(newer, recorder);
+    const auto failed = service.Totals();
+    Require(fixture.resolver->failCommits == 0u, "the fixture did not fail the allocation twice");
+    Require(failed.evicted == 12u && failed.pinnedBytes == 16u * page, "a texture that failed twice in one serve did not drop the oldest idle entries once, down to the floor of 16 surfaces: " + std::to_string(failed.evicted) + " evicted, " + std::to_string(failed.pinnedBytes / page) + " surfaces pinned");
+    Advance(recorder);
+    fixture.resolver->failImage = fixture.records[29].image;
+    fixture.resolver->failCommits = 1u;
+    const std::array<std::uint64_t, 1> later{service.Register(fixture.Registration(29u, 1u))};
+    service.Serve(later, recorder);
+    Require(fixture.resolver->failCommits == 0u, "the fixture did not fail the allocation at the floor");
+    const auto floor = service.Totals();
+    Require(floor.evicted == failed.evicted, "a failed allocation at the floor dropped more entries while the GPU hold still kept the dropped textures: " + std::to_string(floor.evicted - failed.evicted) + " more evicted");
+    service.Serve(newer, recorder);
+    service.Serve(later, recorder);
+    for (std::uint32_t record = 28u; record < 30u; ++record) {
+        const auto found = service.Find(fixture.Key(record));
+        Require(found && found->fault == 0u, "a texture was missing after its failed allocation was tried again");
+    }
+    recorder.Sync();
+    std::cout << "allocation failure, repeat: two failures in one serve dropped " << failed.evicted << " idle entries once, down to the floor of 16 surfaces, and a failure at the floor, while the GPU hold still kept the dropped textures, dropped none\n";
+}
+
+void allocationReachableTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    const std::uint64_t page = TextureService::PageBytes;
+    TextureService::Options options;
+    options.worker = false;
+    options.idleSubmits = 1u;
+    options.budgetBytes = 16u * page;
+    options.deviceRoomSource = [] { return TextureService::DeviceRoom{8ull << 30u, 20ull << 30u}; };
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 12u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    const auto drawn = service.Register(fixture.Registration(12u, 16u));
+    const std::array<std::uint64_t, 1> drawnOnly{drawn};
+    service.Serve(drawnOnly, recorder);
+    std::vector<Table::Key> derived;
+    for (std::uint32_t record = 12u; record < 28u; ++record) {
+        fixture.records[record].image = record + 28u;
+        fixture.write(record, false);
+        derived.push_back(fixture.Key(record));
+    }
+    sampleRecords(fixture, 12u, 16u);
+    fixture.Dispatch(recorder, 0xa00u);
+    Advance(recorder);
+    recorder.Sync();
+    service.Serve(drawnOnly, recorder);
+    const auto reached = [&] { return static_cast<std::uint32_t>(std::ranges::count_if(derived, [&](const Table::Key& key) { return service.Find(key).has_value(); })); };
+    Require(reached() == 16u && service.Totals().pinnedBytes == 44u * page, "the GPU misses of the served table did not make its 16 rewritten records resident: " + std::to_string(reached()) + " resident, " + std::to_string(service.Totals().pinnedBytes / page) + " surfaces pinned");
+    Advance(recorder);
+    Advance(recorder);
+    fixture.resolver->failImage = fixture.records[60].image;
+    fixture.resolver->failCommits = 1u;
+    const auto fresh = service.Register(fixture.Registration(60u, 1u));
+    const std::array<std::uint64_t, 2> withFresh{drawn, fresh};
+    service.Serve(withFresh, recorder);
+    Require(fixture.resolver->failCommits == 0u, "the fixture did not fail the allocation");
+    const auto failed = service.Totals();
+    Require(failed.evicted == 12u && reached() == 16u, "a failed allocation dropped textures the served table still reaches through misses after the unserved table's idle entries went: " + std::to_string(failed.evicted) + " evicted, " + std::to_string(reached()) + " of 16 reached through misses kept");
+    Advance(recorder);
+    fixture.resolver->failImage = fixture.records[61].image;
+    fixture.resolver->failCommits = 1u;
+    const auto later = service.Register(fixture.Registration(61u, 1u));
+    const std::array<std::uint64_t, 3> withLater{drawn, fresh, later};
+    service.Serve(withLater, recorder);
+    Require(fixture.resolver->failCommits == 0u, "the fixture did not fail the second allocation");
+    const auto last = service.Totals();
+    Require(last.evicted == failed.evicted + 1u && reached() == 15u, "a failed allocation with only textures reached through misses left idle did not drop exactly one of them: " + std::to_string(last.evicted - failed.evicted) + " evicted, " + std::to_string(reached()) + " of 16 kept");
+    service.Serve(withLater, recorder);
+    for (const auto record : {60u, 61u}) {
+        const auto found = service.Find(fixture.Key(record));
+        Require(found && found->fault == 0u, "a texture was missing after its failed allocation was tried again");
+    }
+    recorder.Sync();
+    std::cout << "allocation failure, reachable: " << failed.evicted << " idle entries of an unserved table dropped and the 16 textures the served table reaches through misses kept; with only those left, a failure dropped " << (last.evicted - failed.evicted) << "\n";
+}
+
+void allocationIdleTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.idleSubmits = 4u;
+    options.budgetBytes = 16u * TextureService::PageBytes;
+    options.deviceRoomSource = [] { return TextureService::DeviceRoom{8ull << 30u, 20ull << 30u}; };
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    for (int submit = 0; submit < 4; ++submit) Advance(recorder);
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 28u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    fixture.resolver->failImage = fixture.records[28].image;
+    fixture.resolver->failCommits = 1u;
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.Registration(28u, 12u))};
+    service.Serve(newer, recorder);
+    Require(fixture.resolver->failCommits == 0u, "the fixture did not fail the allocation");
+    Require(service.Totals().evicted == 0u, "a failed texture allocation dropped entries used within the idle interval: " + std::to_string(service.Totals().evicted) + " evicted");
+    for (int submit = 0; submit < 4; ++submit) Advance(recorder);
+    recorder.Sync();
+    fixture.resolver->failImage = fixture.records[40].image;
+    fixture.resolver->failCommits = 1u;
+    const std::array<std::uint64_t, 1> later{service.Register(fixture.Registration(40u, 1u))};
+    service.Serve(later, recorder);
+    Require(fixture.resolver->failCommits == 0u, "the fixture did not fail the second allocation");
+    const auto evicted = service.Totals().evicted;
+    Require(evicted != 0u, "a failed texture allocation dropped no entry idle for longer than the idle interval");
+    service.Serve(newer, recorder);
+    service.Serve(later, recorder);
+    for (std::uint32_t record = 28u; record < 41u; ++record) {
+        const auto found = service.Find(fixture.Key(record));
+        Require(found && found->fault == 0u, "a served table was not complete after its failed allocation was tried again");
+    }
+    recorder.Sync();
+    std::cout << "allocation failure, idle interval: nothing dropped 2 submits after the last use, " << evicted << " idle entries dropped after 6\n";
+}
+
+void allocationFloorTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    const std::uint64_t page = TextureService::PageBytes;
+    const std::uint64_t floor = 79u * page / 2u;
+    TextureService::Options options;
+    options.worker = false;
+    options.idleSubmits = 1u;
+    options.budgetBytes = floor;
+    options.budgetSource = [floor] { return floor; };
+    options.deviceRoomSource = [] { return TextureService::DeviceRoom{8ull << 30u, 20ull << 30u}; };
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 2> held{service.Register(fixture.Registration(0u, 28u)), service.Register(fixture.Registration(28u, 12u))};
+    service.Serve(held, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    fixture.resolver->failImage = fixture.records[40].image;
+    fixture.resolver->failCommits = 1u;
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.Registration(40u, 1u))};
+    service.Serve(newer, recorder);
+    Require(fixture.resolver->failCommits == 0u, "the fixture did not fail the allocation");
+    const auto counts = service.Totals();
+    Require(counts.evicted == 0u && counts.pinnedBytes >= 40u * page, "a failed texture allocation dropped a texture that took the table under half the sampled texture budget: " + std::to_string(counts.evicted) + " evicted, " + std::to_string(counts.pinnedBytes / page) + " surfaces pinned");
+    service.Serve(newer, recorder);
+    const auto found = service.Find(fixture.Key(40u));
+    Require(found && found->fault == 0u, "the texture was missing after the failed allocation was tried again");
+    recorder.Sync();
+    std::cout << "allocation failure, floor: 40 surfaces held over a floor of 39.5, no whole texture dropped under it\n";
+}
+
+void allocationServeTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.idleSubmits = 1u;
+    options.budgetBytes = 16u * TextureService::PageBytes;
+    options.deviceRoomSource = [] { return TextureService::DeviceRoom{8ull << 30u, 20ull << 30u}; };
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto older = service.Register(fixture.Registration(0u, 28u));
+    const std::array<std::uint64_t, 1> first{older};
+    service.Serve(first, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    fixture.resolver->onCommit = [&recorder] {
+        Advance(recorder);
+        Advance(recorder);
+    };
+    fixture.resolver->failImage = fixture.records[29].image;
+    fixture.resolver->failCommits = 1u;
+    const std::array<std::uint64_t, 2> both{older, service.Register(fixture.Registration(28u, 2u))};
+    service.Serve(both, recorder);
+    Require(fixture.resolver->onCommit == nullptr, "the fixture did not submit during the serve");
+    Require(fixture.resolver->failCommits == 0u, "the fixture did not fail the allocation");
+    const auto evicted = service.Totals().evicted;
+    Require(evicted == 0u, "a texture allocation that failed after two submits in its serve dropped entries of a table served in the same call: " + std::to_string(evicted) + " evicted");
+    for (std::uint32_t record = 0u; record < 30u; ++record) {
+        const auto found = service.Find(fixture.Key(record));
+        Require(found && found->fault == 0u, "a table served with a failed allocation was not complete after the serve");
+    }
+    recorder.Sync();
+    std::cout << "allocation failure, serve: two submits inside the serve, no entry of its tables dropped\n";
+}
+
+void allocationGrowthTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    const std::uint64_t page = TextureService::PageBytes;
+    const std::uint64_t floor = 79u * page / 2u;
+    TextureService::Options options;
+    options.worker = false;
+    options.idleSubmits = 1u;
+    options.budgetBytes = floor;
+    options.budgetSource = [floor] { return floor; };
+    options.deviceRoomSource = [] { return TextureService::DeviceRoom{8ull << 30u, 20ull << 30u}; };
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 2> held{service.Register(fixture.Registration(0u, 28u)), service.Register(fixture.Registration(28u, 12u))};
+    service.Serve(held, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    fixture.resolver->failImage = fixture.records[40].image;
+    fixture.resolver->failCommits = 2u;
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.Registration(40u, 2u))};
+    service.Serve(newer, recorder);
+    if (fixture.resolver->failCommits != 0u) service.Serve(newer, recorder);
+    Require(fixture.resolver->failCommits == 0u, "the fixture did not fail the allocation twice");
+    const auto counts = service.Totals();
+    Require(counts.evicted == 1u && counts.pinnedBytes >= floor, "a failed texture allocation that found nothing to drop over the floor kept the next failure from dropping the entry that another texture's commit had taken over the floor: " + std::to_string(counts.evicted) + " evicted, " + std::to_string(counts.pinnedBytes / page) + " surfaces pinned");
+    service.Serve(newer, recorder);
+    for (std::uint32_t record = 40u; record < 42u; ++record) {
+        const auto found = service.Find(fixture.Key(record));
+        Require(found && found->fault == 0u, "a texture was missing after its failed allocation was tried again");
+    }
+    recorder.Sync();
+    std::cout << "allocation failure, growth: a scan that found nothing over the floor, then the next failure dropped " << counts.evicted << " entry once a commit took the table over the floor\n";
+}
+
+void allocationRetryTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.idleSubmits = 1u;
+    options.budgetBytes = 16u * TextureService::PageBytes;
+    options.deviceRoomSource = [] { return TextureService::DeviceRoom{8ull << 30u, 20ull << 30u}; };
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 28u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    fixture.resolver->failImage = fixture.records[28].image;
+    fixture.resolver->failCommits = 1u;
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.Registration(28u, 1u))};
+    const auto before = fixture.resolver->prepares.load();
+    service.Serve(newer, recorder);
+    const auto prepares = fixture.resolver->prepares.load() - before;
+    Require(fixture.resolver->failCommits == 0u && service.Totals().evicted != 0u, "the fixture did not fail the allocation and drop idle entries");
+    const auto found = service.Find(fixture.Key(28u));
+    Require(found && found->fault == 0u && found == fixture.table->Find(fixture.Key(28u)), "the texture was missing from the service or the shader's table after its queued retry");
+    Require(prepares == 1u, "the served table prepared again a texture whose failed allocation already waited for its retry, after the drop: " + std::to_string(prepares) + " preparations for 1 texture");
+    recorder.Sync();
+    std::cout << "allocation failure, queued retry: the texture was prepared once and installed by its retry after the drop\n";
+}
+
+void workerRetirementTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.budgetBytes = 2u * TextureService::PageBytes;
+    options.idleSubmits = 1u;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 4u))};
+    Require(service.WaitPrimed(served[0], 60000u), "the service worker did not prime the table");
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    service.Serve(served, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    recorder.Sync();
+    Recorder::FailNextOpensForTest(1u);
+    bool failed = false;
+    try {
+        service.Revalidate(recorder);
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    Recorder::FailNextOpensForTest(0u);
+    Require(failed, "the fixture did not fail the budget eviction's retirement");
+    std::vector<std::uint32_t> present;
+    for (std::uint32_t record = 0; record < 4u; ++record) {
+        if (service.Find(fixture.Key(record)).has_value()) present.push_back(record);
+    }
+    Require(present.size() == 3u, "the failed retirement did not stop after taking one entry: " + std::to_string(4u - present.size()) + " taken");
+    const auto retired = service.Totals().retired;
+    const auto again = service.Register(fixture.Registration(present.front(), 1u));
+    gpu.unlock();
+    const bool primed = service.WaitPrimed(again, 60000u);
+    gpu.lock();
+    Require(primed, "the service worker did not commit the new table");
+    const auto finished = service.Totals().retired;
+    Require(finished > retired, "the service worker committed a table while a retirement was still pending: " + std::to_string(finished - retired) + " entries retired");
+    service.Serve(served, recorder);
+    for (std::uint32_t record = 0; record < 4u; ++record) {
+        const auto found = service.Find(fixture.Key(record));
+        Require(found.has_value() && found == fixture.table->Find(fixture.Key(record)), "a key of the served table was missing after the worker finished a failed retirement and the table was served");
+    }
+    recorder.Sync();
+    std::cout << "worker retirement: the service worker finished a failed retirement (" << finished - retired << " entries) before it committed a table\n";
+}
+
+void allocationCutoffTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.idleSubmits = 1u;
+    options.budgetBytes = 16u * TextureService::PageBytes;
+    options.deviceRoomSource = [] { return TextureService::DeviceRoom{8ull << 30u, 20ull << 30u}; };
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 28u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    fixture.resolver->onCommit = [&recorder] {
+        Advance(recorder);
+        Advance(recorder);
+    };
+    fixture.resolver->failImage = fixture.records[41].image;
+    fixture.resolver->failCommits = 64u;
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.Registration(40u, 2u))};
+    service.Serve(newer, recorder);
+    Require(fixture.resolver->onCommit == nullptr && fixture.resolver->failCommits < 64u, "the fixture did not submit and fail inside the serve");
+    Require(service.Totals().evicted == 0u, "a failed allocation dropped entries used in the submit before the serve: " + std::to_string(service.Totals().evicted) + " evicted");
+    const auto failures = fixture.resolver->failCommits;
+    service.Publish(recorder);
+    Require(fixture.resolver->failCommits < failures, "the fixture did not fail the allocation again after the serve");
+    const auto evicted = service.Totals().evicted;
+    Require(evicted != 0u, "a failed allocation after the serve dropped nothing: the scan that found nothing inside the serve, with the serve's idle cutoff, kept it from scanning with the later cutoff");
+    fixture.resolver->failCommits = 0u;
+    Advance(recorder);
+    recorder.Sync();
+    service.Serve(newer, recorder);
+    for (std::uint32_t record = 40u; record < 42u; ++record) {
+        const auto found = service.Find(fixture.Key(record));
+        Require(found && found->fault == 0u, "a texture was missing after its failed allocation was tried again");
+    }
+    recorder.Sync();
+    std::cout << "allocation failure, idle cutoff: nothing dropped inside the serve, " << evicted << " idle entries dropped by a failure after it\n";
+}
+
+void failedRetirementTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.budgetBytes = 2u * TextureService::PageBytes;
+    options.idleSubmits = 1u;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    auto* order = reinterpret_cast<std::uint32_t*>(fixture.indices->Bytes().data());
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 4u))};
+    service.Serve(served, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    recorder.Sync();
+    Recorder::FailNextOpensForTest(1u);
+    bool failed = false;
+    try {
+        service.Revalidate(recorder);
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    Recorder::FailNextOpensForTest(0u);
+    Require(failed, "the fixture did not fail the budget eviction's retirement");
+    std::vector<std::uint32_t> taken;
+    for (std::uint32_t record = 0; record < 4u; ++record) {
+        if (!service.Find(fixture.Key(record)).has_value()) taken.push_back(record);
+    }
+    Require(taken.size() == 1u, "the failed retirement did not stop after taking one entry: " + std::to_string(taken.size()) + " taken");
+    const auto key = fixture.Key(taken.front());
+    fixture.table->ForgetReportedMisses();
+    std::fill_n(order, Fixture::Records, taken.front());
+    fixture.table->Publish(recorder);
+    fixture.Dispatch(recorder, 0x850u);
+    recorder.Sync();
+    service.Serve(served, recorder);
+    const auto installed = service.Find(key);
+    Require(installed.has_value() && installed == fixture.table->Find(key), "a key installed again from its miss after a failed retirement was retired by the same serve");
+    for (std::uint32_t record = 0; record < 4u; ++record) {
+        const auto found = service.Find(fixture.Key(record));
+        Require(found.has_value() && found == fixture.table->Find(fixture.Key(record)), "a key of the served table that a failed retirement had left out of the shader's table was missing after the serve");
+    }
+    recorder.Sync();
+    std::cout << "failed retirement: the key installed again from its miss and the keys the retirement had not reached yet were all served after the next serve\n";
+}
+
+void fixedBudgetAllocationTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.idleSubmits = 1u;
+    options.budgetBytes = 16u * TextureService::PageBytes;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 28u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    fixture.resolver->failImage = fixture.records[28].image;
+    fixture.resolver->failCommits = 1u;
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.Registration(28u, 12u))};
+    service.Serve(newer, recorder);
+    Require(fixture.resolver->failCommits == 0u, "the fixture did not fail the allocation");
+    Require(service.Totals().evicted == 0u, "a failed texture allocation dropped idle entries under a fixed budget: " + std::to_string(service.Totals().evicted) + " evicted");
+    service.Serve(newer, recorder);
+    for (std::uint32_t record = 0; record < 40u; ++record) {
+        const auto found = service.Find(fixture.Key(record));
+        Require(found && found->fault == 0u, "an entry was missing after the failed allocation under a fixed budget was tried again");
+    }
+    recorder.Sync();
+    std::cout << "allocation failure, fixed budget: 28 idle surfaces over a fixed budget of 16, no idle entry dropped, the served table complete on its next serve\n";
+}
+
 void sharedBudgetTests(const Device& device) {
     Fixture fixture(device);
     fixture.records[7].image = 0u;
@@ -3342,6 +3893,20 @@ int main(int argc, char** argv) {
         descriptorReuseTests(*device);
         budgetTests(*device);
         liveBudgetTests(*device);
+        deviceRoomTests(*device);
+        deviceRoomFloorTests(*device);
+        allocationEvictionTests(*device);
+        allocationRepeatTests(*device);
+        allocationReachableTests(*device);
+        allocationIdleTests(*device);
+        allocationFloorTests(*device);
+        allocationServeTests(*device);
+        allocationGrowthTests(*device);
+        allocationRetryTests(*device);
+        workerRetirementTests(*device);
+        allocationCutoffTests(*device);
+        failedRetirementTests(*device);
+        fixedBudgetAllocationTests(*device);
         keepRecentTests(*device);
         sharedBudgetTests(*device);
         rejectionCapTests(*device);
