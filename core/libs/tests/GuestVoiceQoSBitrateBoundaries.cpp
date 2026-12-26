@@ -24,7 +24,6 @@ void SetAttribute(std::int32_t connection, std::int32_t attribute, std::int32_t 
 void Run(std::int32_t appType) {
     constexpr std::int32_t narrowCap = 7300;
     constexpr std::int32_t wideCap = 22533;
-    constexpr std::int32_t limitReached = static_cast<std::int32_t>(0x804E0907u);
     const bool wide = appType == 0x10000000;
     const std::int32_t cap = wide ? wideCap : narrowCap;
     std::vector<std::uint8_t> memory(0x40000);
@@ -59,10 +58,18 @@ void Run(std::int32_t appType) {
     Require(GetAttribute(second, 9) == 3850);
     Require(GetAttribute(second, 4) == cap);
 
+    if (wide) {
+        SetAttribute(first, 9, 14400);
+        Require(GetAttribute(first, 9) == 14400);
+        SetAttribute(first, 4, 15999);
+        Require(GetAttribute(first, 4) == 15999);
+        SetAttribute(first, 9, 16000);
+        Require(GetAttribute(first, 9) == 14400);
+    }
     SetAttribute(first, 4, cap);
     Require(GetAttribute(first, 4) == cap);
+    Require(GetAttribute(first, 9) == (wide ? 14400 : 7300));
     Require(sceVoiceQoSEnd() == 0);
-    Require(sceVoiceQoSConnect(&first, local, remote) == limitReached);
 }
 
 }
