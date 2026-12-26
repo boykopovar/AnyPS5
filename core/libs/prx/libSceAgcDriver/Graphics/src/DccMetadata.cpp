@@ -196,16 +196,16 @@ std::optional<DccKeys> MemoizedKeys(std::uint64_t begin, std::uint64_t end) {
     auto* recorder = MemoRecorder(memo);
     for (auto it = memo.entries.begin(); it != memo.entries.end(); ++it) {
         if (it->begin > begin || it->end < end) continue;
-        const auto bytes = static_cast<std::size_t>(it->end - it->begin);
+        const auto bytes = static_cast<std::size_t>(end - begin);
         bool pending = false;
         if (recorder != nullptr) {
             if (GuestMemory::GpuMutex().HeldByThisThread()) {
                 // The open batch is never signaled (also with APS5_NO_SYNC_THROUGH, where the info
                 // carries the open flag with the newest in-flight batch's fence state).
-                const auto info = recorder->DescribePendingWrite(it->begin, bytes);
+                const auto info = recorder->DescribePendingWrite(begin, bytes);
                 pending = info.has_value() && !info->signaled;
             } else {
-                pending = Recorder::SnapshotWriteOverlaps(it->begin, bytes);
+                pending = Recorder::SnapshotWriteOverlaps(begin, bytes);
             }
         }
         if (!pending) {
@@ -301,6 +301,20 @@ struct LandedKeys {
     bool unknown = false;
 };
 
+bool memoryShows(DccKeys keys, std::uint64_t begin, std::size_t count) {
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(begin);
+    return ByteKeys(bytes[0]) == keys && AllKeysEqual(bytes + 1, count - 1, bytes[0]);
+}
+
+bool memoryHolds(const Recorder::PendingWrite& write, std::uint64_t from, std::uint64_t to) {
+    const auto* keys = reinterpret_cast<const std::uint8_t*>(from);
+    if (write.value >= 0) return AllKeysEqual(keys, static_cast<std::size_t>(to - from), static_cast<std::uint8_t>(write.value));
+    for (auto byte = from; byte < to; ++byte) {
+        if (keys[byte - from] != ((static_cast<std::uint64_t>(write.word) >> (8u * ((byte - write.begin) % 4u))) & 0xffu)) return false;
+    }
+    return true;
+}
+
 LandedKeys KeysAfterPendingWrites(const Recorder& recorder, std::uint64_t begin, std::size_t count) {
     auto writes = recorder.PendingWritesOver(begin, count);
     std::sort(writes.begin(), writes.end(), [](const Recorder::PendingWrite& a, const Recorder::PendingWrite& b) { return a.note > b.note; });
@@ -314,13 +328,15 @@ LandedKeys KeysAfterPendingWrites(const Recorder& recorder, std::uint64_t begin,
         if (landed.mixed || unwritten.empty()) break;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> rest;
         bool covered = false;
+        bool known = write.value >= 0 || write.word >= 0;
         for (const auto& [from, to] : unwritten) {
             if (write.end <= from || to <= write.begin) {
                 rest.emplace_back(from, to);
                 continue;
             }
             covered = true;
-            if (write.value < 0 && write.word >= 0) {
+            if (known && write.finished) known = memoryHolds(write, std::max(from, write.begin), std::min(to, write.end));
+            if (known && write.value < 0) {
                 const auto first = std::max(from, write.begin);
                 const auto last = std::min(std::min(to, write.end), first + 4u);
                 for (auto byte = first; byte < last; ++byte) see(static_cast<int>((static_cast<std::uint64_t>(write.word) >> (8u * ((byte - write.begin) % 4u))) & 0xffu));
@@ -330,8 +346,8 @@ LandedKeys KeysAfterPendingWrites(const Recorder& recorder, std::uint64_t begin,
         }
         unwritten = std::move(rest);
         if (!covered) continue;
-        if (write.value >= 0) see(write.value);
-        else if (write.word < 0) landed.unknown = true;
+        if (!known) landed.unknown = true;
+        else if (write.value >= 0) see(write.value);
     }
     for (const auto& [from, to] : unwritten) {
         if (landed.mixed) break;
@@ -361,8 +377,10 @@ std::optional<DccKeys> PendingStoreKeys(Recorder& recorder, std::uint64_t begin,
         PublishShadow(begin, count, PublishScope::Whole, PublishReason::Keys);
         if (AnyShadowedOverlaps(begin, count)) return std::nullopt;
     }
-    if (note != 0 && recorder.NewestWriteNote(begin, count) == note) return keys;
+    const bool newest = note != 0 && recorder.NewestWriteNote(begin, count) == note;
+    if (newest && !recorder.FinishedWriteOverlaps(begin, count)) return keys;
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(begin), count)) return std::nullopt;
+    if (newest && memoryShows(keys, begin, count)) return keys;
     const auto landed = KeysAfterPendingWrites(recorder, begin, count);
     if (landed.mixed) return DccKeys::Mixed;
     if (landed.unknown || landed.value < 0) return std::nullopt;

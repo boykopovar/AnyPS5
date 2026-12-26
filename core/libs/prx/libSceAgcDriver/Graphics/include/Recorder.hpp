@@ -384,6 +384,7 @@ public:
         std::uint64_t note;
         int value;
         std::int64_t word = -1;
+        bool finished = false;
     };
     std::vector<PendingWrite> PendingWritesOver(std::uint64_t address, std::size_t bytes) const;
     void PendingWriteRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const;

@@ -5804,9 +5804,12 @@ std::vector<Recorder::PendingWrite> Recorder::PendingWritesOver(std::uint64_t ad
     if (bytes == 0) return found;
     const auto end = address + bytes;
     const auto scan = [&](const Batch& batch) {
+        const auto before = found.size();
         for (std::size_t i = 0; i < batch.writes.size(); ++i) {
             if (address < batch.writes[i].second && batch.writes[i].first < end) found.push_back({batch.writes[i].first, batch.writes[i].second, batch.writeNotes[i], batch.writeValues[i], batch.writeWords[i]});
         }
+        if (found.size() == before || !signaled(batch)) return;
+        for (auto index = before; index < found.size(); ++index) found[index].finished = true;
     };
     if (open != nullptr) scan(*open);
     for (const auto& batch : inFlight) scan(*batch);
