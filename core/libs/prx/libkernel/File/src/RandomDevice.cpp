@@ -1,4 +1,5 @@
 #include "prx/libkernel/File/include/RandomDevice.hpp"
+#include "prx/libkernel/File/include/NativeStat.hpp"
 #include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
 
@@ -39,6 +40,26 @@ namespace File {
 
 bool IsRandomDevicePath(std::string_view path) {
     return path == "/dev/random" || path == "/dev/urandom";
+}
+
+bool IsDevicePath(std::string_view path) {
+    return path == "/dev/null" || IsRandomDevicePath(path);
+}
+
+bool FillDeviceStat(FileStat* sb) {
+#ifdef _WIN32
+    const int fd = ::_open("NUL", _O_RDONLY | _O_BINARY);
+#else
+    const int fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+#endif
+    if (fd < 0) return false;
+    const bool filled = FillFileStatFromDescriptor(fd, sb);
+#ifdef _WIN32
+    ::_close(fd);
+#else
+    ::close(fd);
+#endif
+    return filled;
 }
 
 int OpenRandomDevice() {
