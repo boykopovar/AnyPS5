@@ -435,33 +435,6 @@ class MainTests(unittest.TestCase):
         self.assertEqual(calls, [("pr", "edit", "5", "-R", "o/r", "--remove-label", "review queue")])
         self.assertIn("changed #5: -review queue", out)
 
-    def test_failed_edit_is_not_acknowledged_and_does_not_update_issue_body(self):
-        calls = []
-        prs = [node(number=1), node(number=2), node(number=3, labels=["review queue"])]
-        failed = ("pr", "edit", "3", "-R", "o/r", "--remove-label", "review queue")
-        with patch.object(pr_ready, "QUEUE_SIZE", 2):
-            code, out, err = self.run_main(["--issue", "4"], prs, calls, fail_on={failed})
-        self.assertEqual(code, 1)
-        self.assertIn("changed #1: +review queue", out)
-        self.assertIn("changed #2: +review queue", out)
-        self.assertNotIn("changed #3", out)
-        self.assertIn("cannot remove review queue for pull request #3: rejected", err)
-        self.assertEqual(calls, [
-            ("pr", "edit", "1", "-R", "o/r", "--add-label", "review queue"),
-            ("pr", "edit", "2", "-R", "o/r", "--add-label", "review queue"),
-            failed,
-        ])
-
-    def test_rerun_after_failed_edit_plans_only_the_remaining_change(self):
-        calls = []
-        prs = [node(number=1, labels=["review queue"]), node(number=2, labels=["review queue"]),
-               node(number=3, labels=["review queue"])]
-        with patch.object(pr_ready, "QUEUE_SIZE", 2):
-            code, out, err = self.run_main([], prs, calls)
-        self.assertEqual((code, err), (0, ""))
-        self.assertEqual(calls, [("pr", "edit", "3", "-R", "o/r", "--remove-label", "review queue")])
-        self.assertIn("changed #3: -review queue", out)
-
     def test_explain_prints_the_blockers_and_writes_nothing(self):
         calls = []
         _, out, _ = self.run_main(["--explain", "7"], [node(number=7, draft=True)], calls)
@@ -658,7 +631,6 @@ class MainTests(unittest.TestCase):
             pr_ready.closed_with_label("o/r", "AnyKyty")
         self.assertIn("base=AnyKyty", seen[0])
 
-
 class AuthorFetchTests(unittest.TestCase):
     def test_repeated_pull_number_in_author_pages_is_rejected(self):
         matching = {"repository": {"nameWithOwner": "owner/repo"}, **node()}
@@ -755,6 +727,35 @@ class LabelApplyTests(unittest.TestCase):
         with mock.patch.object(pr_ready.pr_labels, 'gh') as gh, mock.patch.object(pr_ready.time, 'sleep'), contextlib.redirect_stdout(io.StringIO()):
             pr_ready.apply('owner/repo', prs, [{'number': 1}], False)
         gh.assert_called_once_with('pr', 'edit', '1', '-R', 'owner/repo', '--add-label', pr_ready.QUEUE_LABEL)
+
+
+class QueueEditAcknowledgementTests(unittest.TestCase):
+    def test_failed_edit_is_not_acknowledged_and_does_not_update_issue_body(self):
+        calls = []
+        prs = [node(number=1), node(number=2), node(number=3, labels=["review queue"])]
+        failed = ("pr", "edit", "3", "-R", "o/r", "--remove-label", "review queue")
+        with patch.object(pr_ready, "QUEUE_SIZE", 2):
+            code, out, err = MainTests().run_main(["--issue", "4"], prs, calls, fail_on={failed})
+        self.assertEqual(code, 1)
+        self.assertIn("changed #1: +review queue", out)
+        self.assertIn("changed #2: +review queue", out)
+        self.assertNotIn("changed #3", out)
+        self.assertIn("cannot remove review queue for pull request #3: rejected", err)
+        self.assertEqual(calls, [
+            ("pr", "edit", "1", "-R", "o/r", "--add-label", "review queue"),
+            ("pr", "edit", "2", "-R", "o/r", "--add-label", "review queue"),
+            failed,
+        ])
+
+    def test_rerun_after_failed_edit_plans_only_the_remaining_change(self):
+        calls = []
+        prs = [node(number=1, labels=["review queue"]), node(number=2, labels=["review queue"]),
+               node(number=3, labels=["review queue"])]
+        with patch.object(pr_ready, "QUEUE_SIZE", 2):
+            code, out, err = MainTests().run_main([], prs, calls)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(calls, [("pr", "edit", "3", "-R", "o/r", "--remove-label", "review queue")])
+        self.assertIn("changed #3: -review queue", out)
 
 
 if __name__ == "__main__":
