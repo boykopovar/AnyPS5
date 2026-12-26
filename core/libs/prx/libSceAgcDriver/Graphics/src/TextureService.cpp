@@ -553,7 +553,11 @@ void TextureService::discard(const BindlessResolution& resolution, Recorder& rec
     if (resolution.owner != nullptr) {
         recorder.Retain(resolution.owner);
         for (const auto& backing : resolution.backings) {
-            if (backings.contains(backing.allocation)) continue;
+            if (backing.allocation == nullptr || backings.contains(backing.allocation)) continue;
+            if (const auto cached = resolver->CachedBacking(resolution, backing.allocation); cached != nullptr) {
+                recorder.Retain(cached);
+                continue;
+            }
             if (outstanding) recorder.KeepBytesWithOutstanding(backing.allocation, backing.bytes);
             else recorder.KeepBytes(backing.allocation, backing.bytes);
         }
