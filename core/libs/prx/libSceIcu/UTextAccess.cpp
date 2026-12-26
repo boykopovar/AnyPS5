@@ -11,12 +11,19 @@
 
 #include "prx/libSceIcu/UTextAccess.hpp"
 #include "prx/libSceIcu/Configuration.hpp"
+#include "prx/libSceIcu/BreakText.hpp"
+#include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libSceIcu/TerminateBuffer.hpp"
+#include "prx/libc/include/General.hpp"
 #include "unicode/utf16.h"
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <new>
+
+#undef utext_close
 
 static_assert(sizeof(UText) == 144);
 static_assert(offsetof(UText, magic) == 0);
@@ -649,6 +656,77 @@ void APS5_VABI utext_copy_nid_postfix(UText* text, std::int64_t nativeStart, std
         return;
     }
     text->pFuncs->copy(text, nativeStart, nativeLimit, destinationIndex, move, status);
+}
+
+}
+
+namespace Icu::BreakText {
+namespace {
+
+UText* At(const void* input, std::int32_t offset) {
+    auto* text = static_cast<UText*>(const_cast<void*>(input));
+    if (text->chunkOffset != offset) text->chunkOffset = offset;
+    return text;
+}
+
+}
+
+Chunk View(const void* input) {
+    const auto* text = static_cast<const UText*>(input);
+    return {text->chunkContents, text->chunkNativeStart, text->chunkNativeLimit, text->chunkOffset,
+            text->chunkLength, text->nativeIndexingLimit, text->providerProperties};
+}
+
+void Close(const void* input) {
+    auto* text = static_cast<UText*>(const_cast<void*>(input));
+    if (text->pFuncs) {
+        text = utext_close(text);
+    } else if ((text->flags & ExtraHeapAllocated) && text->pExtra) {
+        ReleaseText(text->pExtra);
+    }
+    delete text;
+}
+
+void* Clone(const void* input, std::int32_t offset, std::int8_t deep, std::int32_t& status) {
+    const auto* source = At(input, offset);
+    if (!source->pFuncs || !source->pFuncs->clone) GuestFault_nid_no_patch(__func__);
+    std::unique_ptr<UText, decltype(&Close)> destination(new (std::nothrow) UText{}, Close);
+    if (!destination) {
+        status = MemoryAllocationError;
+        return nullptr;
+    }
+    destination->magic = Magic;
+    destination->sizeOfStruct = sizeof(UText);
+    auto* result = utext_clone_nid_postfix(destination.get(), source, deep, 1, &status);
+    if (status > 0) return nullptr;
+    if (result != destination.get() || !result->pFuncs) {
+        status = IllegalArgument;
+        return nullptr;
+    }
+    return destination.release();
+}
+
+std::int64_t Length(const void* input, std::int32_t offset) {
+    return utext_nativeLength_nid_postfix(At(input, offset));
+}
+
+std::int8_t Access(const void* input, std::int32_t offset, std::int64_t index, std::int8_t forward) {
+    auto* text = At(input, offset);
+    return text->pFuncs->access(text, index, forward);
+}
+
+std::int32_t Extract(const void* input, std::int32_t offset, std::int64_t start, std::int64_t limit,
+                     char16_t* output, std::int32_t capacity, std::int32_t& status) {
+    return utext_extract_nid_postfix(At(input, offset), start, limit, output, capacity, &status);
+}
+
+std::int64_t MapOffset(const void* input, std::int32_t offset) {
+    return utext_getNativeIndex_nid_postfix(At(input, offset));
+}
+
+std::int32_t MapIndex(const void* input, std::int32_t offset, std::int64_t index) {
+    auto* text = At(input, offset);
+    return text->pFuncs->mapNativeIndexToUTF16(text, index);
 }
 
 }
