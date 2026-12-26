@@ -18,6 +18,10 @@ WIRING = {".github/workflows/build.yml", "CMakeLists.txt", "core/relinker/CMakeL
               "guest_import_fixtures", "test_guest_deferred_dependencies", "test_guest_import_audit",
               "test_guest_intel_trampolines", "test_guest_module_directories", "test_guest_module_identity",
               "test_linux_guest_qualified_imports", "test_linux_load_alignment", "test_windows_import_modules"))}
+WORKFLOWS = {
+    "pull_request": ("build.yml", "Build", ""),
+    "workflow_dispatch": ("build-manual.yml", "Manual build", "build / "),
+}
 JOBS = {
     "linux": ("Linux", "linux"),
     "windows": ("Windows", "windows-latest"),
@@ -199,10 +203,13 @@ def current(pr, head, run):
 def report_imports(run, publish):
     repo = os.environ["GITHUB_REPOSITORY"]
     event = run["event"]
-    if (run["repository"]["full_name"] != repo or run["path"] != ".github/workflows/build.yml"
-            or run["name"] != "Build" or not run["head_repository"]
-            or run["status"] != "completed" or event not in ("pull_request", "workflow_dispatch")
-            or run["workflow_id"] != api("actions/workflows/build.yml")["id"]):
+    if event not in WORKFLOWS:
+        return
+    file, name, prefix = WORKFLOWS[event]
+    if (run["repository"]["full_name"] != repo or run["path"] != f".github/workflows/{file}"
+            or run["name"] != name or not run["head_repository"]
+            or run["status"] != "completed"
+            or run["workflow_id"] != api(f"actions/workflows/{file}")["id"]):
         return
     if event == "workflow_dispatch" and (run["head_branch"] != "main" or run["head_repository"]["full_name"] != repo):
         return
@@ -212,6 +219,11 @@ def report_imports(run, publish):
     if len(jobs) != listing["total_count"] or any(
             j["run_id"] != run_id or j["run_attempt"] != attempt or j["head_sha"] != run["head_sha"] for j in jobs):
         return
+    stray = [j["name"] for j in jobs if not j["name"].startswith(prefix)]
+    if stray:
+        print(f"No check: the job name {stray[0]!r} does not start with {prefix!r}.")
+        return
+    jobs = [j | {"name": j["name"].removeprefix(prefix)} for j in jobs]
     gates = [j for j in jobs if j["name"] == "eligibility" and j["conclusion"] == "success"]
     try:
         inputs = build_inputs(api(f"actions/jobs/{gates[0]['id']}/logs")) if len(gates) == 1 else None
