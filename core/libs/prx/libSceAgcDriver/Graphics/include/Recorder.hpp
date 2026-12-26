@@ -36,6 +36,7 @@ inline bool QueryBatchesNeedFence(VkDriverId driver) {
 
 class Buffer;
 class DeviceBuffer;
+class QueueSubmitter;
 
 class CommandState {
 public:
@@ -80,7 +81,7 @@ public:
     void SetViewport(const Context& context, const VkViewport& viewport);
     void SetScissor(const Context& context, const VkRect2D& scissor);
     void SetViewports(const Context& context, std::span<const VkViewport> viewports, std::span<const VkRect2D> scissors);
-    void SetDepthBias(const Context& context, float constant, float clamp, float slope);
+    void SetDepthBias(const Context& context, float constant, float clamp, float slope, VkDepthBiasRepresentationEXT representation = VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT);
     void SetDepthBounds(const Context& context, float minimum, float maximum);
     void SetCullMode(const Context& context, VkCullModeFlags mode);
     void SetFrontFace(const Context& context, VkFrontFace face);
@@ -108,6 +109,10 @@ private:
         std::uint32_t count;
         std::array<VkColorComponentFlags, 8> masks;
     };
+    struct DepthBiasFactors {
+        std::array<float, 3> factors;
+        VkDepthBiasRepresentationEXT representation;
+    };
     void wrote(std::uint32_t slots) { valid |= slots & trackable; overwritten |= slots; }
     template<typename TValue, typename TEqual, typename TEmit>
     void apply(Slot slot, TValue CommandState::*field, const TValue& value, TEqual equal, TEmit emit);
@@ -123,7 +128,7 @@ private:
     bool pipelineKnown = false;
     VkViewport viewport{};
     VkRect2D scissor{};
-    std::array<float, 3> depthBias{};
+    DepthBiasFactors depthBias{};
     std::array<float, 2> depthBounds{};
     VkCullModeFlags cullMode = 0;
     VkFrontFace frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
@@ -170,21 +175,23 @@ public:
     // so a dispatch, fill or copy whose leading barrier asks for a subset of them may skip it
     // (the [barriers] line counts the merges). The call clears the mask (whatever the caller
     // records is assumed uncovered until it marks); a new batch starts uncovered.
-    VkCommandBuffer Commands(VkAccessFlags* coveredAccess = nullptr) { return Commands(PassBreak::Command, coveredAccess); }
-    VkCommandBuffer Commands(PassBreak closedBy, VkAccessFlags* coveredAccess = nullptr);
-    // After a trailing barrier with ALL_COMMANDS as its destination stage: `access` is its
-    // destination access mask.
-    void MarkCovered(VkAccessFlags access);
+    VkCommandBuffer Commands(VkAccessFlags* coveredAccess = nullptr, VkPipelineStageFlags* coveredStages = nullptr) { return Commands(PassBreak::Command, coveredAccess, coveredStages); }
+    VkCommandBuffer Commands(PassBreak closedBy, VkAccessFlags* coveredAccess = nullptr, VkPipelineStageFlags* coveredStages = nullptr);
+    void MarkCovered(VkAccessFlags access, VkPipelineStageFlags stages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, bool hostReadOwed = false);
     void MarkShaderReadsCovered() { MarkCovered(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT); }
+    void NoteGraphicsWrites();
+    void ClearGraphicsWrites();
+    bool HasUncoveredGraphicsWrites() const;
     static bool DispatchOverlapEnabled();
     static void SetDispatchOrder(std::uint32_t queueKey, bool unordered);
     static std::uint32_t TakeDispatchOrder(bool& unordered);
     static constexpr std::uint64_t RunAccessWritten = 1, RunAccessImage = 2, RunAccessBuffer = 4;
     using RunAccess = std::array<std::uint64_t, 3>;
+    static constexpr RunAccess RunAccessAnyImageRead{0, ~std::uint64_t{0}, RunAccessImage};
     static std::uint32_t PeekUnorderedDispatch();
-    VkCommandBuffer OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped, PassBreak closedBy);
+    VkCommandBuffer OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped, PassBreak closedBy, VkPipelineStageFlags* coveredStages = nullptr);
     void DeferDispatchBarrier(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses);
-    VkCommandBuffer RunCommands(std::uint32_t queueKey, const void* owner, std::span<const RunAccess> accesses, bool& inRun, VkAccessFlags* coveredAccess, PassBreak closedBy);
+    VkCommandBuffer RunCommands(std::uint32_t queueKey, const void* owner, std::span<const RunAccess> accesses, bool& inRun, VkAccessFlags* coveredAccess, PassBreak closedBy, VkPipelineStageFlags* coveredStages = nullptr);
     void OpenBatch() { ensureOpen(); }
     bool RunOpen() const { return open != nullptr && open->deferredDispatchQueue != 0; }
     void AfterRun(std::function<void(Recorder&)> work);
@@ -331,6 +338,7 @@ public:
         std::uint32_t queue = 0;
         bool indirect = false;
     };
+    static std::uint64_t CurrentWriterProgram();
     class WriterProgramScope {
     public:
         WriterProgramScope(std::uint64_t program, bool indirect);
@@ -348,6 +356,7 @@ public:
     // overlapping in-flight batch's fence has signaled (its in-place GPU stores are final in host
     // memory; its completion stores are the caller's business, see VulkanDevice::CopyBuffer).
     bool PendingWriteSettled(std::uint64_t address, std::size_t bytes) const;
+    bool FinishedWriteOverlaps(std::uint64_t address, std::size_t bytes) const;
     std::uint64_t LastWriteNote(std::uint64_t address, std::size_t bytes) const;
     std::uint64_t WriteNoteCount() const { return writeNoteCount; }
     std::vector<std::uint64_t> StampedNotesSince(std::uint64_t note) const;
@@ -468,6 +477,7 @@ public:
     void CountSamples();
     bool CountingSamples() const { return countingSamples; }
     bool CountsSamplesInSegments() const { return segmentMode(); }
+    bool CountsDraw(bool enabled) const { return countingSamples && (enabled || !segmentMode()); }
     bool RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress record, VkDeviceAddress arguments, std::span<const std::uint32_t, 10> rules);
     bool RecordChangedCopy(VkCommandBuffer commands, VkDeviceAddress result, VkDeviceAddress snapshot, VkDeviceAddress target, std::uint32_t dwords, VkDeviceAddress counter = 0);
     struct BoundWords {
@@ -477,7 +487,7 @@ public:
     bool RecordBoundChangedCopy(VkCommandBuffer commands, BoundWords result, BoundWords snapshot, BoundWords target, std::uint32_t dwords, VkBuffer counter = VK_NULL_HANDLE);
     std::uint64_t SamplesTotal();
     bool DumpSamples(VkDeviceAddress target, std::uint64_t address = 0, std::uint32_t blocks = 0xffffu);
-    void NoteSampledDraw(VkCommandBuffer commands);
+    void NoteSampledDraw(VkCommandBuffer commands, bool counted = true);
     void NoteDrawTraceToken(std::uint64_t token) noexcept;
     void NoteFaultToken(AgcDriver::FaultToken token) noexcept;
     bool QueuesSampleDumps() const;
@@ -647,6 +657,7 @@ public:
     // when an access overlaps one of that thread's queued labels; it records them. Set once.
     static void SetQueuedLabelRecorder(void (*recorder)());
     static void FailNextSubmitsForTest(unsigned count);
+    static void FailNextOpensForTest(unsigned count);
     static void FailNextDiscardRegistrationsForTest(unsigned count);
     static void FailNextSecondaryRetentionsForTest(unsigned count);
     // Whether the lock-free pending-write snapshot (open, in-flight and finishing batches) overlaps
@@ -700,6 +711,8 @@ public:
     // write-back completions (OnComplete) of unfinished batches: a reaper retires them when every
     // worker sleeps, as for the labels above;
     static std::uint64_t PendingWriteBackCompletions();
+    static std::uint64_t ParkSleeps();
+    static void NoteParkSleep();
     // dispatches and draws recorded since the last submit (the driver counts them: CountRecordedWork),
     // so a batch is submitted after a bounded amount of work (APS5_BATCH_CAP).
     static std::uint64_t RecordedWorkSinceSubmit();
@@ -745,6 +758,7 @@ public:
     // sync observed the GPU's work; one that found the fence signaled already read the GPU's bytes
     // both times and observed nothing (Driver.cpp's dword evidence reads it before and after).
     static std::uint64_t ThreadHookWaits();
+    static std::uint64_t HookWaits();
     // Cumulative counts for the [labels] line (APS5_PROFILE_DRAW): stores recorded (RecordStore),
     // the runs they formed (one barrier pair each), stores joined to a pending contiguous one,
     // stores that replaced pending bytes, WAW barriers inside runs, joins refused because the
@@ -801,7 +815,7 @@ public:
     static bool MergeBarriers();
     static void CountMerged(CommandClass which);
     static bool BarrierBatch();
-    static bool ElideCovered(CommandClass which, const BarrierMask& wanted, VkAccessFlags covered);
+    static bool ElideCovered(CommandClass which, const BarrierMask& wanted, VkAccessFlags covered, VkPipelineStageFlags coveredStages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     // Hazard tracker, counting mode (APS5_BARRIER_VALIDATE=1): every command tells the tracker
     // what it reads and writes (guest ranges through host imports, images) with its stage before
     // it is recorded; the tracker simulates barriers emitted only on a hazard against the accesses
@@ -870,6 +884,8 @@ private:
         std::uint64_t sequence;
         bool overwritten = false;
         const Batch* batch = nullptr;
+        std::uint32_t queue = 0;
+        std::uint64_t stamp = 0;
     };
     struct SampleSegment {
         std::shared_ptr<void> pool;
@@ -882,6 +898,9 @@ private:
         std::uint64_t sampleBatch = 0;
         std::vector<SampleSegment> foldedSamples;
         VkCommandBuffer commands = VK_NULL_HANDLE;
+        QueueSubmitter* submitter = nullptr;
+        std::uint64_t submitPosition = 0;
+        VkResult submitResult = VK_SUCCESS;
         CommandState graphicsState;
         VkFence fence = VK_NULL_HANDLE;
         std::vector<std::shared_ptr<void>> kept;
@@ -958,6 +977,7 @@ private:
         std::uint32_t completionStoreCount = 0;
         // Write-back completions (OnComplete), likewise.
         std::uint32_t writeBackCompletionCount = 0;
+        std::shared_ptr<std::atomic<bool>> cpuWork;
         // The ranges of the completion labels also stored on the GPU, and whether each entered the
         // pending count (NoteWrittenBack counts one the first time a write-back overlaps it).
         struct CompletionLabel {
@@ -993,6 +1013,7 @@ private:
         } run;
         // See Commands(): the accesses the last recorded command's trailing barrier covers.
         VkAccessFlags coveredAccess = 0;
+        VkPipelineStageFlags coveredStages = 0;
         std::uint32_t deferredDispatchQueue = 0;
         std::vector<const void*> deferredRun;
         std::vector<RunAccess> runAccess;
@@ -1025,6 +1046,12 @@ private:
         } renderPass;
         PassHazards passHazards;
         // A pass ended in this batch: Submit records the host-read barrier its draws left out.
+        enum class GraphicsWrites {
+            Unchanged,
+            Pending,
+            Cleared
+        };
+        GraphicsWrites graphicsWrites = GraphicsWrites::Unchanged;
         bool hostReadOwed = false;
         // Queued DCC key stores (see QueueKeyStore).
         struct KeyStore {
@@ -1170,10 +1197,15 @@ private:
     bool signaled(const Batch& batch) const;
     // Rebuilds the lock-free snapshot of pending writes from open, inFlight and finishing.
     void publishPendingWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> additions = {}) const;
+    void publishSettleState() const;
+    void publishSubmitted(const Batch& batch) const;
+    void noteOpenWrite(std::uint64_t address, std::uint64_t end) const;
+    void noteOpenWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
+    static void markCpuWork(Batch& batch);
     // Appends one range to the open batch; returns whether the snapshot must be rebuilt for it.
     // `ownLabel`: the range is a label's own store (NoteLabel, AfterCompletions), which does not
     // overwrite the table entries it covers; any other range flags them (table mutex, briefly).
-    bool noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel = false, int value = -1, std::int64_t word = -1);
+    bool noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel = false, int value = -1, std::int64_t word = -1, bool openNote = true);
     void notePendingRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, int value);
     std::uint64_t newestNote(std::uint64_t address, std::size_t bytes, bool reach) const;
     // Appends one range to `batch` (open or in flight) and publishes the snapshot if needed.
@@ -1193,6 +1225,7 @@ private:
     std::optional<LabelHit> lookupLabel(std::uint64_t address, std::size_t bytes, std::uint64_t afterStamp, LabelRefusal* refusal) const;
     bool storedBytesLocked(std::uint64_t address, std::span<std::byte> bytes) const;
     OwnLabel unlandedOwnLabel(std::uint64_t address, std::size_t bytes, std::uint32_t queue) const;
+    std::optional<LabelEntry> wideLabelDword(std::uint64_t dword) const;
     // Whether the in-flight batch with that serial has not signaled its fence (false when it is
     // not in flight any more): what makes a wait for it a real GPU wait (ThreadHookWaits).
     bool unsignaled(std::uint64_t serial) const;
@@ -1241,6 +1274,7 @@ private:
         return static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(object) >> 4u) * 0x9e3779b97f4a7c15ull >> 32u);
     }
     std::uint64_t passGeneration = 0;
+    bool graphicsWritesPending = false;
     std::vector<std::shared_ptr<void>> holdKept;
     std::uint64_t holdKeptSerial = 0;
     std::deque<std::unique_ptr<Batch>> inFlight;

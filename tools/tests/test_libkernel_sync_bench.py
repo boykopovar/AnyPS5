@@ -72,6 +72,25 @@ class RunTests(unittest.TestCase):
             "spin_contended": {"wall_ns": 2000.0, "cpu_0": 1800.0, "late_us_p50": 7.0},
         })
 
+    def test_malformed_metric_names_executable_and_line(self):
+        stdout = MARKER + "\nmutex_mixed wall_ns=1\nmutex_mixed wall_ns=2 extra\n"
+        with mock.patch.object(bench.subprocess, "run", return_value=completed(stdout)):
+            with self.assertRaises(ValueError) as raised:
+                bench.run(Path("bench.exe"), "", 1, "")
+        message = str(raised.exception)
+        self.assertIn("bench.exe", message)
+        self.assertIn("line 3", message)
+
+    def test_nonfinite_metric_is_rejected(self):
+        stdout = MARKER + "\nmutex_mixed wall_ns=nan cpu_0=1\n"
+        with mock.patch.object(bench.subprocess, "run", return_value=completed(stdout)):
+            with self.assertRaises(ValueError) as raised:
+                bench.run(Path("bench.exe"), "", 1, "")
+        message = str(raised.exception)
+        self.assertIn("bench.exe", message)
+        self.assertIn("non-finite", message)
+        self.assertIn("line 2", message)
+
     def test_lines_that_are_not_metrics_are_skipped(self):
         stdout = "\n".join([
             MARKER,
@@ -192,6 +211,13 @@ class MainTests(unittest.TestCase):
         code, error = self.exit_main([self.rows(100.0, 90.0), self.rows(100.0, 90.0, name="spin_contended")])
         self.assertEqual(code, 2)
         self.assertIn("scenario or metric set differs", error)
+
+    def test_a_missing_cpu_metric_is_reported(self):
+        sample = {"mutex_mixed": {"wall_ns": 100.0}}
+        code, error = self.exit_main([sample, sample])
+        self.assertEqual(code, 2)
+        self.assertIn("cpu_* metric", error)
+        self.assertNotIn("Traceback", error)
 
     def test_a_different_metric_set_exits_with_code_two(self):
         code, error = self.exit_main([self.rows(100.0, 90.0), self.rows(100.0, 90.0, late=3.5)])
