@@ -12,11 +12,10 @@
 #include "prx/libSceIcu/UTextAccess.hpp"
 #include "prx/libSceIcu/Configuration.hpp"
 #include "prx/libSceIcu/Status.hpp"
-#include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/TerminateBuffer.hpp"
 #include "unicode/utf16.h"
+#include <string>
 #include <cstddef>
-#undef utext_close
 #include <cstdint>
 #include <cstring>
 
@@ -210,6 +209,7 @@ std::int32_t APS5_VABI IteratorExtract(UText* text, std::int64_t start, std::int
     if (pos < 0 || pos > text->a) APS5_INVALID_ARG_EX;
     const auto next = IteratorMember<Next>(prefix, 6);
     auto copied = pos;
+    std::u16string prefixUnits;
     std::int32_t needed = 0;
     while (pos < end) {
         const auto cp = next(iterator);
@@ -225,11 +225,14 @@ std::int32_t APS5_VABI IteratorExtract(UText* text, std::int64_t start, std::int
         char16_t units[2];
         std::int32_t count = 0;
         U16_APPEND_UNSAFE(units, count, cp);
-        if (!GuestCopyOut_nid_no_patch(out + needed, units, count * sizeof(*out))) APS5_INVALID_ARG_EX;
+        prefixUnits.append(units, count);
         needed += count;
         copied = pos;
     }
     IteratorAccess(text, copied, true);
+    if (!prefixUnits.empty() && !GuestCopyOut_nid_no_patch(out, prefixUnits.data(), prefixUnits.size() * sizeof(*out))) {
+        APS5_INVALID_ARG_EX;
+    }
     u_terminateUChars_nid_postfix(out, capacity, needed, status);
     return needed;
 }
@@ -240,6 +243,13 @@ UText* APS5_VABI IteratorClone(UText* destination, const UText* source, std::int
         *status = Icu::UnsupportedError;
         return nullptr;
     }
+    if (destination) {
+        if (!GuestWritable_nid_no_patch(destination, sizeof(*destination))) APS5_INVALID_ARG_EX;
+        if (destination->magic != Magic || destination->sizeOfStruct < static_cast<std::int32_t>(sizeof(UText))) {
+            *status = Icu::IllegalArgument;
+            return destination;
+        }
+    }
     using Clone = void* (APS5_VABI*)(const void*);
     auto* copy = IteratorMember<Clone>(ReadIterator(source->context), 8)(source->context);
     if (!copy) {
@@ -248,15 +258,22 @@ UText* APS5_VABI IteratorClone(UText* destination, const UText* source, std::int
     }
     UText* result = nullptr;
     try {
-        result = utext_openCharacterIterator_nid_postfix(destination, copy, status);
+        UText staged{};
+        alignas(std::max_align_t) char16_t chunks[2 * IteratorChunk]{};
+        staged.magic = Magic;
+        staged.sizeOfStruct = sizeof(staged);
+        staged.extraSize = sizeof(chunks);
+        staged.pExtra = reinterpret_cast<UText*>(chunks);
+        utext_openCharacterIterator_nid_postfix(&staged, copy, status);
         if (!Failed(status)) {
-            result->r = copy;
-            utext_setNativeIndex_nid_postfix(result, utext_getNativeIndex_nid_postfix(source));
-            return result;
+            const auto index = destination == source ? 0 : utext_getNativeIndex_nid_postfix(source);
+            utext_setNativeIndex_nid_postfix(&staged, index);
+            staged.r = copy;
+            result = ShallowClone(destination, &staged, status);
+            if (!Failed(status)) return result;
         }
     } catch (...) {
-        if (result && result->r == copy) utext_close(result);
-        else ReleaseIterator(copy);
+        ReleaseIterator(copy);
         throw;
     }
     ReleaseIterator(copy);
@@ -433,22 +450,28 @@ UText* APS5_VABI utext_setup_nid_postfix(UText* text, std::int32_t extraSpace, s
             *status = Icu::IllegalArgument;
             return text;
         }
-        if ((text->flags & Open) != 0 && text->pFuncs != nullptr && text->pFuncs->close != nullptr) {
-            text->pFuncs->close(text);
+        UText* replacement = nullptr;
+        if (extraSpace > text->extraSize) {
+            replacement = static_cast<UText*>(uprv_malloc_nid_postfix(static_cast<std::size_t>(extraSpace)));
+            if (!replacement) {
+                *status = MemoryAllocationError;
+                return text;
+            }
+        }
+        try {
+            if ((text->flags & Open) != 0 && text->pFuncs != nullptr && text->pFuncs->close != nullptr) {
+                text->pFuncs->close(text);
+            }
+        } catch (...) {
+            if (replacement) ReleaseText(replacement);
+            throw;
         }
         text->flags &= ~Open;
-        if (extraSpace > text->extraSize) {
-            if ((text->flags & ExtraHeapAllocated) != 0) {
-                ReleaseText(text->pExtra);
-                text->extraSize = 0;
-            }
-            text->pExtra = static_cast<UText*>(uprv_malloc_nid_postfix(static_cast<std::size_t>(extraSpace)));
-            if (text->pExtra == nullptr) {
-                *status = MemoryAllocationError;
-            } else {
-                text->extraSize = extraSpace;
-                text->flags |= ExtraHeapAllocated;
-            }
+        if (replacement) {
+            if ((text->flags & ExtraHeapAllocated) != 0) ReleaseText(text->pExtra);
+            text->pExtra = replacement;
+            text->extraSize = extraSpace;
+            text->flags |= ExtraHeapAllocated;
         }
     }
     if (!Failed(status)) {

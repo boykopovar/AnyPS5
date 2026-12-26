@@ -33,9 +33,19 @@ void RequireNothingExtracted(UText* text, std::int64_t start, std::int64_t limit
     }
 }
 
-void* APS5_VABI Allocate(const void*, std::size_t size) { return std::malloc(size); }
+bool denyAllocation = false;
+void* tracked = nullptr;
+bool released = false;
+
+void* APS5_VABI Allocate(const void*, std::size_t size) { return denyAllocation ? nullptr : std::malloc(size); }
 void* APS5_VABI Reallocate(const void*, void* memory, std::size_t size) { return std::realloc(memory, size); }
-void APS5_VABI Release(const void*, void* memory) { std::free(memory); }
+void APS5_VABI Release(const void*, void* memory) {
+    if (memory && memory == tracked) {
+        released = true;
+        tracked = nullptr;
+    }
+    std::free(memory);
+}
 
 UText* Prepare(std::uint8_t* storage) {
     std::memset(storage, 0, StructSize);
@@ -125,6 +135,7 @@ struct TestIterator {
     bool reject;
     bool throwAfterClone = false;
     bool failSeek = false;
+    int failPoint = -1;
 };
 
 void APS5_VABI Destroy(void* p) {
@@ -156,6 +167,7 @@ char16_t APS5_VABI Next(void* p) {
 
 std::int32_t APS5_VABI NextPoint(void* p) {
     auto* self = static_cast<TestIterator*>(p);
+    if (self->position == self->failPoint) throw std::runtime_error("next point refused");
     const auto lead = Next(p);
     if (lead < 0xd800 || lead >= 0xdc00 || self->position == self->end) return lead;
     const auto trail = self->data[self->position];
@@ -230,7 +242,43 @@ void IteratorText() {
         threw = true;
     }
     Require(threw && !clones, "release the iterator after a failed seek");
+    char16_t existing[] = u"old";
+    auto* destination = utext_openUChars_nid_postfix(nullptr, existing, 3, &status);
+    Require(destination && status == 0, "allocate a reusable handle");
+    tracked = destination;
+    released = false;
+    threw = false;
+    try {
+        utext_clone_nid_postfix(destination, text, 0, 0, &status);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    Require(threw && !clones && !released, "keep the supplied heap handle after a failed clone seek");
     it.throwAfterClone = false;
+    denyAllocation = true;
+    auto* unallocated = utext_clone_nid_postfix(destination, text, 0, 0, &status);
+    denyAllocation = false;
+    Require(unallocated == destination && status == 7 && !clones && !released, "keep the old handle if clone storage fails");
+    status = 0;
+    Require(utext_current32_nid_postfix(destination) == u'o', "failed clone preserves the previous view");
+    denyAllocation = true;
+    auto* refused = utext_openCharacterIterator_nid_postfix(destination, &it, &status);
+    denyAllocation = false;
+    Require(refused == destination && status == 7 && !released, "report allocation failure on reuse");
+    status = 0;
+    Require(utext_current32_nid_postfix(destination) == u'o', "failed replacement preserves the previous view");
+    Require(utext_close(destination) == nullptr && released, "failed replacement leaves the destination closeable");
+    it.failPoint = 2;
+    char16_t untouched[4]{0xa1, 0xb2, 0xc3, 0xd4};
+    threw = false;
+    try {
+        utext_extract_nid_postfix(text, 0, 3, untouched, 4, &status);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    it.failPoint = -1;
+    Require(threw && untouched[0] == 0xa1 && untouched[1] == 0xb2 && untouched[2] == 0xc3 && untouched[3] == 0xd4,
+            "do not publish a partial prefix on a guest exception");
     auto* copy = utext_clone_nid_postfix(Prepare(other), text, 0, 0, &status);
     Require(copy && clones == 1 && status == 0, "clone owns its iterator");
     Require(utext_getNativeIndex_nid_postfix(copy) == 18 && utext_next32From_nid_postfix(copy, 33) == units[33], "clone position");
