@@ -408,6 +408,9 @@ static void CheckCodes(const LibcException::CategoryObject* generic, const LibcE
     };
     REQUIRE(message({17, 0, generic}) == "File exists" && message({2, 0, system}) == "No such file or directory");
     REQUIRE(message({97, 0, generic}) == "unspecified generic_category error" && message({97, 0, system}) == "unspecified system_category error");
+    const void* customVtable[] {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, reinterpret_cast<const void*>(&CustomMessage)};
+    const LibcException::CategoryObject custom {customVtable};
+    REQUIRE(message({7, 0, &custom}) == "custom message number 7 for the test");
     bool rejected = false;
     const LibcException::LibcxxErrorCode empty {1, 0, nullptr};
     LibcxxString unused {};
