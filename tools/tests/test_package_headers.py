@@ -70,6 +70,27 @@ class PackageHeadersBasicArchiveTests(unittest.TestCase):
             package_headers.package(self.root, second_output, "v1.2.3")
             package_headers.package(self.root, self.output, "v1.2.3")
         self.assertEqual(first_zip_bytes, (second_output / "prx-headers-v1.2.3.zip").read_bytes())
+
+    def test_form_feed_and_vertical_tab_before_include_are_packaged(self):
+        (self.umbrella).write_bytes(b'\f#include "FormFeed.hpp"\n\v%:include "VerticalTab.hpp"\n')
+        form_feed = self.lib_dir / "FormFeed.hpp"
+        vertical_tab = self.lib_dir / "VerticalTab.hpp"
+        form_feed.write_bytes(b"struct FormFeed {};\n")
+        vertical_tab.write_bytes(b"struct VerticalTab {};\n")
+        package_headers.package(self.root, self.output, "v1")
+        members = {"include/anyps5/prx/libSample/FormFeed.hpp",
+                   "include/anyps5/prx/libSample/VerticalTab.hpp"}
+        with zipfile.ZipFile(self.output / "prx-headers-v1.zip") as archive:
+            self.assertTrue(members.issubset(archive.namelist()))
+        with tarfile.open(self.output / "prx-headers-v1.tar.gz") as archive:
+            self.assertTrue(members.issubset(archive.getnames()))
+        vertical_tab.unlink()
+        with self.assertRaisesRegex(RuntimeError, "Missing project or unsupported external include"):
+            package_headers.public_headers(self.root)
+
+    def test_include_keyword_on_next_line_is_not_a_directive(self):
+        text = "#\ninclude \"Missing.hpp\"\n"
+        self.assertEqual(package_headers._INCLUDE_DIRECTIVE.findall(text), [])
         self.assertEqual(first_zip_bytes, zip_path.read_bytes())
 
     def test_invalid_version_tag_raises_value_error(self):
