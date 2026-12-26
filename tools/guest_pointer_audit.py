@@ -65,6 +65,7 @@ _TEMPLATE_ARGUMENTS = re.compile(rf"\b[A-Za-z_]\w*\s*{CAST_TYPE.replace('[^<>]',
 _LOGICAL_AND = re.compile(r"&&(?!\s*(?:[,>]|\.\.\.))")
 _ADDRESS_OF = re.compile(r"(?:[(,?:]|\*\s*\))\s*&\s*(?:\w+\s*::\s*)*$")
 _HELPER_BODY = re.compile(r"\s*(?:const\s*)?(?:noexcept\s*)?(?:->\s*[\w:<>*&\s]+?)?\{")
+_PROTOTYPE_END = re.compile(r"\s*(?:noexcept\s*)?;")
 _NOT_HELPERS = frozenset(("if", "for", "while", "switch", "catch", "return", "constexpr", "requires", *SAFE, *UNEVALUATED, *RAW_CALLS))
 HELPER_KIND = "helper call"
 
@@ -520,6 +521,25 @@ def _iter_definitions(text):
         pos = index + 9
 
 
+def text_before(text, end):
+    while end > 0 and text[end - 1].isspace():
+        end -= 1
+    return text[max(0, end - 256):end]
+
+
+def parameter_shape(parts):
+    return tuple("*" in declared or "[" in declared for declared in (part.partition("=")[0] for part in parts))
+
+
+class Defaults:
+    def __init__(self, name, source, signature):
+        parts = [part for _, part in split_top_level(signature)]
+        self.name = name
+        self.source = source
+        self.shape = parameter_shape(parts)
+        self.required = sum("=" not in part for part in parts)
+
+
 class Helper:
     def __init__(self, name, source, internal, exported, signature, body):
         self.name = name
@@ -532,6 +552,7 @@ class Helper:
             parts.pop()
         self.pointers = [next(iter(pointer_parameters(part)), None) for part in parts]
         self.required = sum("=" not in part for part in parts)
+        self.shape = parameter_shape(parts)
         self.body = body
 
 
@@ -541,15 +562,17 @@ def helper_definitions(text, source=None, header=False):
         name = match.group(1)
         if name in _NOT_HELPERS or name[0].isdigit():
             continue
-        before = text[max(0, match.start() - 256):match.start()].rstrip()
+        before = text_before(text, match.start())
         if not before or not (before[-1].isalnum() or before[-1] in "_*&>:"):
             continue
         open_paren = match.end(2)
         close_paren = closing(text, open_paren)
+        signature = text[open_paren + 1:close_paren]
         body = _HELPER_BODY.match(text, close_paren + 1)
         if body is None:
+            if "=" in signature and _PROTOTYPE_END.match(text, close_paren + 1) is not None:
+                yield Defaults(name, None if header else source, signature)
             continue
-        signature = text[open_paren + 1:close_paren]
         if "*" not in signature and "[" not in signature:
             continue
         internal = internal_linkage(text, match.start(), spans)
@@ -561,14 +584,23 @@ def helper_definitions(text, source=None, header=False):
 class Helpers:
     def __init__(self, definitions):
         self.by_name = {}
+        self.defaults = {}
         self.steps = {}
         self.chains = {}
         for definition in definitions:
-            self.by_name.setdefault(definition.name, []).append(definition)
+            by_name = self.defaults if isinstance(definition, Defaults) else self.by_name
+            by_name.setdefault(definition.name, []).append(definition)
+
+    def accepts(self, helper, count, source):
+        if count > len(helper.pointers):
+            return helper.variadic
+        return helper.required <= count or any(
+            declared.required <= count and declared.shape == helper.shape and declared.source in (None, source)
+            for declared in self.defaults.get(helper.name, ()))
 
     def candidates(self, name, count, source, caller=None):
         found = [helper for helper in self.by_name.get(name, ())
-                 if helper is not caller and helper.required <= count and (helper.variadic or count <= len(helper.pointers)) and (not helper.internal or helper.source == source)]
+                 if helper is not caller and self.accepts(helper, count, source) and (not helper.internal or helper.source == source)]
         found = [helper for helper in found if helper.source == source] or found
         return [] if any(helper.exported for helper in found) else found
 
@@ -579,7 +611,7 @@ class Helpers:
             called = match.group(1)
             if called in _NOT_HELPERS or called not in self.by_name:
                 continue
-            before = body[max(0, match.start() - 256):match.start()].rstrip()
+            before = text_before(body, match.start())
             if before.endswith((".", "->", "std::")):
                 continue
             if unchecked[match.start()] != body[match.start()] and _ADDRESS_OF.search(before):
@@ -659,7 +691,7 @@ def passes_pointer(argument, name):
     if branches := conditional_branches(argument):
         return any(passes_pointer(branch, name) for branch in branches)
     match = re.match(rf"\(*\s*{re.escape(name)}\b[\s)]*", argument)
-    return match is not None and (match.end() == len(argument) or argument[match.end()] == "+")
+    return match is not None and (match.end() == len(argument) or argument[match.end()] == "+" or argument[match.end()] == "-" and argument[match.end() + 1:match.end() + 2] != ">")
 
 
 def audit_text(text, helpers=None, source=None):

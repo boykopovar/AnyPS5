@@ -456,6 +456,34 @@ class HelperTests(unittest.TestCase):
                   "int APS5_VABI sceExampleLoad(int* p) { int local = 0; return Example::Load(p, &local, true); }\n")
         self.assertEqual(self.helper_findings(source), [("sceExampleLoad", "p", ["helper call"], ["Load > Load"])])
 
+    def test_pointer_offsets_in_both_directions_count_as_passed(self):
+        helper = "void Store(int* q) { *q = 1; }\n"
+        for argument, reported in (("p - 1", True), ("p + -1", True), ("p--", True), ("p->next", False), ("p == nullptr", False)):
+            with self.subTest(argument=argument):
+                found = self.helper_findings(helper + f"int APS5_VABI sceExampleStore(int* p) {{ Store({argument}); return 0; }}\n")
+                self.assertEqual([entry[3] for entry in found if entry[3]], [["Store"]] if reported else [])
+
+    def test_a_member_call_after_any_amount_of_whitespace_is_not_followed(self):
+        for gap in (20, 256, 5000):
+            with self.subTest(gap=gap):
+                self.assertEqual(self.helper_findings(
+                    "int Find(int* p) { return *p; }\n"
+                    f"int APS5_VABI sceExampleFind(int* p) {{ return table.\n{' ' * gap}Find(p); }}\n"), [])
+
+    def test_default_arguments_of_a_prototype_apply_to_the_definition(self):
+        prototype = "int Load(int* p, int n = 0);\n"
+        definition = "int Load(int* p, int n) { return p[n]; }\n"
+        export = "int APS5_VABI sceExampleLoad(int* p) { return Load(p); }\n"
+        found = [("sceExampleLoad", "p", ["helper call"], ["Load"])]
+        self.assertEqual(self.helper_findings(definition + export), [])
+        self.assertEqual(self.helper_findings(prototype + definition + export), found)
+        self.assertEqual(self.helper_findings(prototype + export, definition), found)
+        self.assertEqual(self.helper_findings(export, definition + prototype), [])
+        self.assertEqual(self.helper_findings("int Load(int n, int* p = nullptr);\n" + definition + export), [])
+        header = list(guest_pointer_audit.helper_definitions(prototype, "Load.hpp", header=True))
+        helpers = guest_pointer_audit.Helpers([*header, *guest_pointer_audit.helper_definitions(definition, "Other.cpp")])
+        self.assertEqual([entry["helpers"] for entry in guest_pointer_audit.audit_text(export, helpers, "Export.cpp")], [["Load"]])
+
     def test_rvalue_references_in_template_arguments_do_not_split_a_call(self):
         store = "void Store(int flag, int* p) { *p = flag; }\n"
         for argument, reported in (("Example<int&&, int>{}", True), ("Example<int, int&&>{}", True), ("Example<Args&&..., int>{}", True),
