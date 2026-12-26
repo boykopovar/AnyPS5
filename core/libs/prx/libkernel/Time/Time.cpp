@@ -241,7 +241,9 @@ bool HoldSleepsForHostStalls() {
 static bool PauseEnabled() {
     static const bool enabled = [] {
         const auto* value = std::getenv("APS5_PAUSE_CLOCK_FOR_PIPELINES");
-        return value != nullptr && std::strcmp(value, "1") == 0;
+        if (value != nullptr && std::strcmp(value, "1") == 0) return true;
+        const auto* capture = std::getenv("APS5_FRAME_CAPTURE");
+        return capture != nullptr && *capture != 0;
     }();
     return enabled;
 }
