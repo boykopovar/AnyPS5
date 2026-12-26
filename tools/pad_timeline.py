@@ -31,15 +31,15 @@ def integer(value, field, minimum, maximum):
 
 def compile_timeline(document, sequence, repeat=1, gap_ms=200):
     integer(sequence, "sequence", 1, MAX_SEQUENCE)
-    integer(repeat, "repeat", 1, 4096)
+    integer(repeat, "repeat", 1, MAX_SEQUENCE)
     integer(gap_ms, "gap_ms", 0, 3600000)
     if not isinstance(document, dict) or set(document) != {"version", "events"}:
         raise ValueError("timeline must contain version and events")
     if type(document["version"]) is not int or document["version"] != 1:
         raise ValueError("unsupported timeline version")
     source = document["events"]
-    if not isinstance(source, list) or not 1 <= len(source) * repeat <= 4096:
-        raise ValueError("timeline must contain 1 to 4096 events after repetition")
+    if not isinstance(source, list) or not source:
+        raise ValueError("timeline must contain at least one event")
     events = []
     previous_end = 0
     previous_event = None
@@ -81,16 +81,29 @@ def compile_timeline(document, sequence, repeat=1, gap_ms=200):
         previous_end = end
         previous_event = (index, start, end)
     period = previous_end + gap_ms
-    if (repeat - 1) * period + previous_end > 3600000:
-        raise ValueError("repeated timeline exceeds one hour")
-    rows = [f"APS5_PAD_TIMELINE 1 {sequence} {len(events) * repeat}"]
-    for iteration in range(repeat):
-        rows.extend(f"{start + iteration * period} {duration} {buttons}{axes}" for start, duration, buttons, axes in events)
-    text = "\n".join(rows) + "\n"
-    size = len(text.encode("ascii"))
-    if size > COMMAND_FILE_BYTES:
-        raise ValueError(f"timeline command file is {size} bytes; the runtime reads at most {COMMAND_FILE_BYTES}")
-    return text
+
+    def render(repetitions):
+        rows = [f"APS5_PAD_TIMELINE 1 {sequence} {len(events) * repetitions}"]
+        for iteration in range(repetitions):
+            rows.extend(f"{start + iteration * period} {duration} {buttons}{axes}"
+                        for start, duration, buttons, axes in events)
+        return "\n".join(rows) + "\n"
+
+    max_repeat = min(4096 // len(events), (3600000 - previous_end) // period + 1)
+    if max_repeat > 0:
+        lowest, highest = 0, max_repeat + 1
+        while highest - lowest > 1:
+            candidate = (lowest + highest) // 2
+            if len(render(candidate).encode("ascii")) <= COMMAND_FILE_BYTES:
+                lowest = candidate
+            else:
+                highest = candidate
+        max_repeat = lowest
+    else:
+        max_repeat = 0
+    if repeat > max_repeat:
+        raise ValueError(f"repeat {repeat} exceeds timeline limits; largest legal repeat is {max_repeat} at gap_ms {gap_ms}")
+    return render(repeat)
 
 
 def queue_timeline(path, text):
