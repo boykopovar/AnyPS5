@@ -1,6 +1,7 @@
 #include "prx/libcairo/include/Surface.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -554,7 +555,55 @@ static void ThrowsForOutOfLineColor() {
     _ZN7WebCore9DragImageD2Ev(&movedOnto);
 }
 
+static void MovesTheColorInTheFormOfTheProgram(std::uint32_t sdkVersion, std::uint64_t first, std::uint64_t second, std::uint64_t invalid) {
+    ProgramSdkVersion::Set(sdkVersion);
+    DragImage source;
+    DragImage target;
+    Construct(&source);
+    Construct(&target);
+    auto& sourceColor = source.m_indicatorData.value.estimatedBackgroundColor.m_colorAndFlags;
+    auto& targetColor = target.m_indicatorData.value.estimatedBackgroundColor.m_colorAndFlags;
+    source.m_indicatorData.engaged = true;
+    sourceColor = first;
+    _ZN7WebCore9DragImageC1EOS0_(&target, &source);
+    Require(targetColor == first && sourceColor == invalid);
+    sourceColor = second;
+    _ZN7WebCore9DragImageaSEOS0_(&target, &source);
+    Require(targetColor == second && sourceColor == invalid);
+    _ZN7WebCore9DragImageaSEOS0_(&target, &source);
+    Require(targetColor == invalid && sourceColor == invalid);
+    _ZN7WebCore9DragImageD1Ev(&source);
+    _ZN7WebCore9DragImageD2Ev(&target);
+}
+
+static void ThrowsForTheOutOfLineColorOfTheProgram(std::uint32_t sdkVersion, std::uint64_t outOfLineFlag) {
+    ProgramSdkVersion::Set(sdkVersion);
+    alignas(8) unsigned char storedColor[24]{};
+    DragImage image;
+    DragImage other;
+    Construct(&image);
+    Construct(&other);
+    image.m_indicatorData.engaged = true;
+    auto& color = image.m_indicatorData.value.estimatedBackgroundColor.m_colorAndFlags;
+    const std::uint64_t outOfLine = reinterpret_cast<std::uintptr_t>(storedColor) | outOfLineFlag;
+    color = outOfLine;
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore9DragImageD1Ev(&image); }));
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore9DragImageaSEOS0_(&image, &other); }));
+    Require(color == outOfLine);
+    image.m_indicatorData.engaged = false;
+    _ZN7WebCore9DragImageD2Ev(&image);
+    _ZN7WebCore9DragImageD2Ev(&other);
+}
+
 int main() {
+    for (const std::uint32_t sdkVersion : {0x03000000u, 0x05ffffffu}) {
+        MovesTheColorInTheFormOfTheProgram(sdkVersion, 0x9abcdef000000003, 0x1122334400000007, 1);
+        ThrowsForTheOutOfLineColorOfTheProgram(sdkVersion, 0);
+    }
+    for (const std::uint32_t sdkVersion : {0x06000000u, 0x09000000u}) {
+        MovesTheColorInTheFormOfTheProgram(sdkVersion, 0x110400009abcdef0, 0x1105000011223344, 0);
+        ThrowsForTheOutOfLineColorOfTheProgram(sdkVersion, 1ULL << 51);
+    }
     DefaultConstructsEmpty();
     MovesEmptyState();
     MovesSurfaceBetweenImages();

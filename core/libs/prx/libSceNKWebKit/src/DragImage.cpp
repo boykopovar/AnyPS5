@@ -1,5 +1,6 @@
 #include "prx/libcairo/include/Surface.hpp"
 #include "prx/libSceNKWebKit/include/DragImageExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramColor.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <cstring>
@@ -25,22 +26,17 @@ DragImage& Source(DragImage* other, const char* operation) {
     return *other;
 }
 
-bool ColorIsOutOfLine(const WebCore::Color& color) {
-    constexpr std::uint64_t outOfLineFlag = 1ULL << 51;
-    return (color.m_colorAndFlags & outOfLineFlag) != 0;
-}
-
 void MoveAssignColor(WebCore::Color& to, WebCore::Color& from) {
     if (to.m_colorAndFlags == from.m_colorAndFlags) {
         return;
     }
     to.m_colorAndFlags = from.m_colorAndFlags;
-    from.m_colorAndFlags = 0;
+    from = WebCore::InvalidColor();
 }
 
 bool IndicatorDataDestructible(const TextIndicatorData& data) {
     return !data.contentImageWithHighlight.ptr && !data.contentImageWithoutSelection.ptr && !data.contentImage.ptr
-        && !ColorIsOutOfLine(data.estimatedBackgroundColor);
+        && !WebCore::IsOutOfLine(data.estimatedBackgroundColor);
 }
 
 bool PathDestructible(const Path& path) {
