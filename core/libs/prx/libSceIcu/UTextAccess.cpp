@@ -679,7 +679,11 @@ Chunk View(const void* input) {
 
 void Close(const void* input) {
     auto* text = static_cast<UText*>(const_cast<void*>(input));
-    if (text->pFuncs) text = utext_close(text);
+    if (text->pFuncs) {
+        text = utext_close(text);
+    } else if ((text->flags & ExtraHeapAllocated) && text->pExtra) {
+        ReleaseText(text->pExtra);
+    }
     delete text;
 }
 

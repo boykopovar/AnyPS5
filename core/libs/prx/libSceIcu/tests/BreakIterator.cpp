@@ -102,10 +102,34 @@ UText PrepareText(const char16_t* data, std::int64_t length) {
 
 int Clones;
 int Closes;
+int LiveBlocks;
+int Allocations;
+
+void* APS5_VABI CountAllocate(const void*, std::size_t size) {
+    auto* block = std::malloc(size);
+    if (block) {
+        ++Allocations;
+        ++LiveBlocks;
+    }
+    return block;
+}
+
+void* APS5_VABI CountReallocate(const void*, void* block, std::size_t size) {
+    return std::realloc(block, size);
+}
+
+void APS5_VABI CountFree(const void*, void* block) {
+    if (block) --LiveBlocks;
+    std::free(block);
+}
 
 UText* APS5_VABI TextClone(UText* destination, const UText* source, std::int8_t deep, std::int32_t* status) {
     Expect(!deep, "shallow clone");
     if (source->c) {
+        if (source->c == 2) {
+            destination = utext_setup_nid_postfix(destination, 64, status);
+            Expect(destination && destination->pExtra && !destination->pFuncs, "extra space before clone failure");
+        }
         *status = 16;
         return nullptr;
     }
@@ -137,6 +161,58 @@ std::int32_t APS5_VABI TextChunkOffset(const UText*, std::int64_t index) {
 std::int8_t APS5_VABI TextAccess(UText* text, std::int64_t index, std::int8_t forward) {
     text->chunkOffset = TextChunkOffset(text, std::clamp(index, std::int64_t{0}, text->chunkNativeLimit));
     return forward ? index >= 0 && index < text->chunkNativeLimit : index > 0 && index <= text->chunkNativeLimit;
+}
+
+std::int64_t APS5_VABI ChunkedLength(UText*) {
+    return 9;
+}
+
+std::int64_t APS5_VABI ChunkedIndex(const UText* text) {
+    if (text->chunkNativeStart == 0) return text->chunkOffset;
+    return std::min<std::int64_t>(9, 2 + 3 * text->chunkOffset);
+}
+
+std::int32_t APS5_VABI ChunkedOffset(const UText* text, std::int64_t index) {
+    if (text->chunkNativeStart == 0) return static_cast<std::int32_t>(index);
+    return index == 9 ? 3 : static_cast<std::int32_t>((index - 2) / 3);
+}
+
+std::int8_t APS5_VABI ChunkedAccess(UText* text, std::int64_t index, std::int8_t forward) {
+    const bool first = index < 2 || (index == 2 && !forward);
+    text->chunkNativeStart = first ? 0 : 2;
+    text->chunkNativeLimit = first ? 2 : 9;
+    text->chunkContents = static_cast<const char16_t*>(text->context) + text->chunkNativeStart;
+    text->chunkLength = first ? 2 : 3;
+    text->nativeIndexingLimit = first ? 2 : 0;
+    text->chunkOffset = ChunkedOffset(text, std::clamp(index, std::int64_t{0}, std::int64_t{9}));
+    return forward ? index >= 0 && index < 9 : index > 0 && index <= 9;
+}
+
+void ChunkedInput() {
+    Context = "two-chunk break input";
+    auto* iterator = Open(0);
+    auto text = PrepareText(u"ab\u4e00\u4e01c", 5);
+    UTextFuncs functions = *text.pFuncs;
+    functions.clone = TextClone;
+    functions.close = TextClose;
+    functions.access = ChunkedAccess;
+    functions.nativeLength = ChunkedLength;
+    functions.mapOffsetToNative = ChunkedIndex;
+    functions.mapNativeIndexToUTF16 = ChunkedOffset;
+    text.pFuncs = &functions;
+    ChunkedAccess(&text, 0, true);
+    std::int32_t status = 0;
+    ubrk_setUText(iterator, &text, &status);
+    Equal(status, 0, "set chunked input");
+    utext_close(&text);
+    for (const int index : {1, 2, 5, 8, 9, -1}) Equal(ubrk_next(iterator), index, "forward chunk boundary");
+    for (const int index : {8, 5, 2, 1, 0, -1}) Equal(ubrk_previous(iterator), index, "backward chunk boundary");
+    Equal(ubrk_following(iterator, 1), 2, "reach chunk end");
+    Equal(ubrk_following(iterator, 2), 5, "enter mapped chunk");
+    Equal(ubrk_following(iterator, 4), 5, "inside mapped character");
+    Equal(ubrk_previous(iterator), 2, "reverse to split");
+    Equal(ubrk_previous(iterator), 1, "return to direct mapping");
+    ubrk_close(iterator);
 }
 
 void UTextInput() {
@@ -209,6 +285,19 @@ void UTextInput() {
     Equal(status, 16, "clone refusal");
     Equal(Closes, 0, "preserve old provider on clone refusal");
     status = 0;
+    u_setMemoryFunctions_nid_postfix(nullptr, CountAllocate, CountReallocate, CountFree, &status);
+    Equal(status, 0, "track extra storage");
+    custom.c = 2;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        status = 0;
+        ubrk_refreshUText_nid_postfix(iterator, &custom, &status);
+        Equal(status, 16, "clone refusal after setup");
+        Equal(Allocations, attempt + 1, "allocated extra storage");
+        Equal(LiveBlocks, 0, "released failed clone storage");
+        Equal(Closes, 0, "preserve original provider");
+        Equal(ubrk_current(iterator), 6, "preserve position after setup failure");
+    }
+    status = 0;
     custom.c = 0;
     ubrk_refreshUText_nid_postfix(iterator, &custom, &status);
     Equal(status, 0, "custom refresh");
@@ -219,6 +308,7 @@ void UTextInput() {
     Equal(ubrk_previous(iterator), 3, "seek after caller close");
     ubrk_close(iterator);
     Equal(Closes, 3, "release caller and both clones");
+    u_cleanup_nid_postfix();
 }
 
 void Unicode(std::int32_t type) {
@@ -438,6 +528,7 @@ int main(int argc, char** argv) {
     if (argc == 2) Unicode(std::stoi(argv[1]));
     else {
         UTextInput();
+        ChunkedInput();
         SourceExamples();
         Api();
         GuestDefault();
