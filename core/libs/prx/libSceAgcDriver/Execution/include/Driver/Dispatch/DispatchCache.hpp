@@ -77,6 +77,7 @@ struct DispatchVariant {
     std::uint64_t relocatableWords = 0;
     std::uint64_t userWordsWalked = 0;
     std::uint64_t valueWords = 0;
+    std::uint64_t forwardedWords = 0;
     std::vector<std::array<std::uint32_t, 3>> valueSlots;
     std::vector<std::array<std::uint32_t, 3>> descriptorPatches;
     std::uint64_t calleeWords = 0;
@@ -93,6 +94,8 @@ struct DispatchVariant {
     std::atomic<std::uint64_t> generation{0};
     std::vector<std::shared_ptr<const CapturedChunk>> chunks;
     bool chunksUnpublished = false;
+
+    bool PatchesPending() const { return !shaderDataPatches.empty() || !descriptorPatches.empty(); }
 };
 
 std::size_t CapturedWordCount(const DispatchVariant& variant);
