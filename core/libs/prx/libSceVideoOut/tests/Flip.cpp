@@ -282,6 +282,10 @@ void testPs4InitialStatus() {
     const int handle = sceVideoOutOpen(255, 0, 0, nullptr);
     checkPs4FlipStatus(handle);
     checkPs4VblankStatus(handle);
+    for (const int rate : {0, 1, 2}) {
+        check(sceVideoOutSetFlipRate(handle, rate) == 0, "a PS4 flip rate within 0..2 was refused");
+    }
+    check(sceVideoOutSetFlipRate(handle, 3) == VIDEO_OUT_ERROR_INVALID_VALUE, "a PS4 flip rate outside 0..2 was accepted");
     check(sceVideoOutClose(handle) == 0, "closing the PS4 video out handle failed");
     LibcRunShutdown_nid_postfix();
 }
@@ -802,12 +806,12 @@ void testControls() {
     for (const std::pair<int, int> margins : {std::pair{-1, -1}, std::pair{4096, 0}, std::pair{0, 4096}, std::pair{65536, 0}, std::pair{0, 65536}, std::pair{100000, 0}, std::pair{0, 100000}}) {
         check(sceVideoOutSetWindowModeMargins(handle, margins.first, margins.second) == VIDEO_OUT_ERROR_INVALID_VALUE, "window mode margins outside the measured range were accepted");
     }
-    for (int rate = 0; rate <= 2; ++rate) {
+    for (int rate = 0; rate <= 3; ++rate) {
         check(sceVideoOutSetFlipRate(handle, rate) == 0 && cfg->flipRate == rate, "flip rate was not applied");
     }
-    for (const int rate : {3, 60, -1}) {
-        check(sceVideoOutSetFlipRate(handle, rate) == VIDEO_OUT_ERROR_INVALID_VALUE, "flip rate outside 0..2 was accepted");
-        check(cfg->flipRate == 2, "a rejected flip rate changed the stored rate");
+    for (const int rate : {30, 60, -1, std::numeric_limits<int>::max()}) {
+        check(sceVideoOutSetFlipRate(handle, rate) == VIDEO_OUT_ERROR_INVALID_VALUE, "flip rate outside 0..3 was accepted");
+        check(cfg->flipRate == 3, "a rejected flip rate changed the stored rate");
     }
     VideoOutColorSettings settings{};
     expectFailure([&] { sceVideoOutColorSettingsSetGamma(&settings, std::numeric_limits<float>::quiet_NaN()); });
