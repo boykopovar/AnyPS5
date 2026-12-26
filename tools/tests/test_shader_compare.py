@@ -53,6 +53,8 @@ for name in (argument for argument in sys.argv[2:] if not argument.startswith("-
         module += [1 << 16 | 1, 1 << 16 | 1]
     if side == "candidate" and kind == "operand":
         module[-1] = 2
+    if side == "candidate" and kind == "opcode":
+        module[-2] += 1
     module[2] = int.from_bytes(os.urandom(4), "little") if kind == "random" else int(number)
     print(f"  recompiled: {len(module)} SPIR-V words")
     if kind == "unwritten" and side == "candidate":
@@ -97,15 +99,15 @@ class ShaderCompareTests(unittest.TestCase):
         return code, output.getvalue(), {Path(result["request"]).name: result["status"] for result in self.written["requests"]}
 
     def test_each_kind_of_difference(self):
-        for kind in ("same", "operand", "grows", "fixed", "refused", "unreadable", "reworded"):
+        for kind in ("same", "operand", "opcode", "grows", "fixed", "refused", "unreadable", "reworded"):
             self.request(kind)
         code, output, statuses = self.run_tool()
         self.assertEqual(code, 0, output)
         self.assertEqual(statuses, {
-            "same_0.req": "identical", "operand_0.req": "changed, same operations", "grows_0.req": "changed, other operations",
-            "fixed_0.req": "newly translating", "refused_0.req": "failing in both, same message", "unreadable_0.req": "failing in both, same message",
+            "same_0.req": "identical", "operand_0.req": "changed, same operations", "opcode_0.req": "changed, other operations",
+            "grows_0.req": "changed, other operations", "fixed_0.req": "newly translating", "refused_0.req": "failing in both, same message", "unreadable_0.req": "failing in both, same message",
             "reworded_0.req": "failing in both, other message"})
-        self.assertIn("Changed modules: 14 -> 16 SPIR-V words, 1 larger, 0 smaller", output)
+        self.assertIn("Changed modules: 21 -> 23 SPIR-V words, 1 larger, 0 smaller", output)
         self.assertIn("+2 words (7 -> 9)", output)
         self.assertIn("1: no request", output)
         self.assertIn("1: baseline refuses opcode 0 -> candidate refuses opcode 0", output)
