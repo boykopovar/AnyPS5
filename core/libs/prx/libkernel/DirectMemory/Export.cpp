@@ -839,8 +839,10 @@ int APS5_VABI sceKernelGetPageTableStats(int* cpu_total, int* cpu_available, int
 
 int APS5_VABI sceKernelGetTraceMemoryStats(std::uint64_t* first, std::uint64_t* second) {
  constexpr std::uint64_t zero = 0;
- if (first != nullptr && !GuestCopyOut_nid_no_patch(first, &zero, sizeof(zero))) return SCE_KERNEL_ERROR_EFAULT;
- if (second != nullptr && !GuestCopyOut_nid_no_patch(second, &zero, sizeof(zero))) return SCE_KERNEL_ERROR_EFAULT;
+ const int savedErrno = errno;
+ const bool copied = (first == nullptr || GuestCopyOut_nid_no_patch(first, &zero, sizeof(zero))) && (second == nullptr || GuestCopyOut_nid_no_patch(second, &zero, sizeof(zero)));
+ errno = savedErrno;
+ if (!copied) GuestFault_nid_no_patch(__func__);
  return 0;
 }
 
