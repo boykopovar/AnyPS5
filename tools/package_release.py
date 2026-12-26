@@ -19,6 +19,8 @@ import package_headers
 ROOT = Path(__file__).resolve().parent.parent
 WEB_FILES = ("index.html", "app.css", "app.mjs", "archive.mjs", "batch.mjs", "failure-report.mjs", "i18n.mjs", "output-directory.mjs", "worker.mjs",
              "native/relinker_wasm.mjs", "native/relinker_wasm.wasm", "LICENSE")
+MAX_WEB_ARCHIVE_BYTES = 128 * 1024 * 1024
+MAX_WEB_EXPANDED_BYTES = 128 * 1024 * 1024
 
 
 def resolve_release_path(path):
@@ -503,6 +505,12 @@ def package_web(build, output, version, revision):
                 add_zip_file(archive, file, member, epoch)
             manifest = "web-release.json" if epoch is None else dated_zip_info("web-release.json", epoch)
             archive.writestr(manifest, json.dumps({"tag": version, "revision": revision}) + "\n")
+        if asset.stat().st_size > MAX_WEB_ARCHIVE_BYTES:
+            raise RuntimeError(f"Compressed web release exceeds {MAX_WEB_ARCHIVE_BYTES} bytes")
+        with zipfile.ZipFile(asset) as archive:
+            expanded_size = sum(entry.file_size for entry in archive.infolist())
+        if expanded_size > MAX_WEB_EXPANDED_BYTES:
+            raise RuntimeError(f"Expanded web release exceeds {MAX_WEB_EXPANDED_BYTES} bytes")
         asset.replace(destination)
 
 
