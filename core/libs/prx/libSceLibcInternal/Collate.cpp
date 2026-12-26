@@ -258,7 +258,7 @@ void APS5_VABI _ZNSt7collateIcEC2ERKSt8_Locinfom_nid_postfix(GuestLocale::Collat
 void APS5_VABI _ZNSt7collateIcED0Ev_nid_postfix(GuestLocale::CollateFacet* self) {
     if (self == nullptr || !Writable(self, sizeof(*self)))
         throw std::invalid_argument("collate<char>::~collate: invalid object");
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 int APS5_VABI sceLibcInternalCollateDoCompare_nid_no_patch(const GuestLocale::CollateFacet* self, const char* first1, const char* last1, const char* first2, const char* last2) {

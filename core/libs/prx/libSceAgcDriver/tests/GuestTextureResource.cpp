@@ -1243,6 +1243,40 @@ void RunGuestTextureResourceTests() {
         Require(oneDGeometry.layers == 4u && oneDGeometry.layers == twoDGeometry.layers && oneDGeometry.layerBytes == twoDGeometry.layerBytes && oneDGeometry.guestBytes == twoDGeometry.guestBytes && oneDGeometry.mips.size() == twoDGeometry.mips.size() && oneDGeometry.mips[0].tiledSize == twoDGeometry.mips[0].tiledSize && oneDGeometry.mips[0].pitchBytes == twoDGeometry.mips[0].pitchBytes, "a PS4 1D array was not laid out like the height-1 2D array the PS4 tile mode table describes");
     }
 
+    const auto gcnLayered = [](std::uint32_t type, std::uint32_t depth, std::uint32_t lastArray, bool pow2Pad, std::uint32_t lastLevel) {
+        const std::array<std::uint32_t, 8> words{0x00001000u, 0x00a00000u, 63u | (63u << 14u), 0x00d00facu | (lastLevel << 16u) | (pow2Pad ? 1u << 25u : 0u) | (type << 28u), depth | (63u << 13u), lastArray << 13u, 0u, 0u};
+        ShaderRecompiler::SetGcnGuestShaders(true);
+        const auto resource = DecodeTextureResource(ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(words)));
+        ShaderRecompiler::SetGcnGuestShaders(false);
+        return resource;
+    };
+    struct GcnLayeredCase {
+        const char* name;
+        std::uint32_t type;
+        std::uint32_t depth;
+        std::uint32_t lastArray;
+        bool pow2Pad;
+        std::uint32_t allocatedSlices;
+    };
+    std::string gcnLayeredFailures;
+    for (const auto& item : {
+             GcnLayeredCase{"2D array viewing 4 of 8 slices", 13u, 7u, 3u, false, 8u},
+             GcnLayeredCase{"2D array viewing 1 of 8 slices", 13u, 7u, 0u, false, 8u},
+             GcnLayeredCase{"cube viewing 1 of 2 cubes", 11u, 1u, 5u, false, 12u},
+             GcnLayeredCase{"2D array with DEPTH below LAST_ARRAY", 13u, 1u, 3u, false, 4u},
+             GcnLayeredCase{"padded 2D array viewing 3 of 5 slices", 13u, 4u, 2u, true, 8u}}) {
+        const auto geometry = DescribeSurface(gcnLayered(item.type, item.depth, item.lastArray, item.pow2Pad, 1u));
+        const auto check = [&](const char* what, std::uint64_t actual, std::uint64_t expected) {
+            if (actual != expected) gcnLayeredFailures += std::string("; ") + item.name + ": " + what + " is " + std::to_string(actual) + ", expected " + std::to_string(expected);
+        };
+        check("level 1 offset", geometry.mips[1].tiledOffset, item.allocatedSlices * 16384ull);
+        check("guest size", geometry.guestBytes, item.allocatedSlices * (16384ull + 4096ull));
+        check("layer count", geometry.layers, item.lastArray + 1u);
+    }
+    const auto gcnSingleLevel = DescribeSurface(gcnLayered(13u, 7u, 3u, false, 0u));
+    if (gcnSingleLevel.guestBytes != 4u * 16384u) gcnLayeredFailures += "; single-level 2D array viewing 4 of 8 slices: guest size is " + std::to_string(gcnSingleLevel.guestBytes) + ", expected 65536";
+    if (!SameSurfaceLayout(gcnLayered(9u, 0u, 0u, false, 1u), gcnLayered(13u, 0u, 0u, false, 1u))) gcnLayeredFailures += "; a two-level 2D T# and the same surface as a one-slice 2D array have different layouts";
+    Require(gcnLayeredFailures.empty(), "PS4 layered T# layout" + gcnLayeredFailures);
     RunRememberedRejectionTests();
     RunUnmappedArrayViewTests();
 }

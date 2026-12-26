@@ -55,6 +55,7 @@ struct DrawOptions {
     float maxDepth = 1.0f;
     bool depthBias = false;
     float depthBiasConstant = 0.0f;
+    AgcDriver::Graphics::DepthBiasUnits depthBiasUnits = AgcDriver::Graphics::DepthBiasUnits::Target;
     bool rasterizerDiscard = false;
     VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 };
@@ -137,6 +138,7 @@ inline std::uint32_t Draw(AgcDriver::VulkanDevice& device, const Shaders& compil
     state.stencilBack = options.stencil;
     state.depthBias = options.depthBias;
     state.depthBiasConstant = options.depthBiasConstant;
+    state.depthBiasUnits = options.depthBiasUnits;
     state.rasterizerDiscard = options.rasterizerDiscard;
     state.renderExtent = extent;
     state.topology = options.topology;

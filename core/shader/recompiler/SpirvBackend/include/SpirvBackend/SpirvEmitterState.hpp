@@ -117,6 +117,7 @@ struct SpirvBindlessProbe {
     std::uint32_t invalid = 0;
     std::uint32_t base = 0;
     std::uint32_t unreadable = 0;
+    std::uint32_t samplerUnreadable = 0;
 };
 
 struct SpirvInlineSite {
@@ -192,6 +193,7 @@ struct SpirvEmitterState {
     bool runtimeImageHeaps = false;
     bool fragmentDescriptorSet = false;
     bool float16DenormPreserve = false;
+    bool coupledF16F64Denorms = false;
     bool robustBufferAccess2 = false;
     bool exactRobustLoads = false;
     bool float32FlushToZero = false;
@@ -256,6 +258,9 @@ struct SpirvEmitterState {
     std::unordered_set<const IrBlock*> programBlocks;
     std::uint32_t bufferFormatTable = 0;
     std::uint32_t bdaPagetableVariable = 0;
+    std::uint32_t bdaTableCountFunction = 0;
+    std::uint32_t bdaTableStateVariable = 0;
+    std::uint32_t bdaTableCountVariable = 0;
     std::uint32_t faultBufferVariable = 0;
     std::uint32_t bdaPointerFunction = 0;
     // The lookup without fault recording that wide reads try first (see EmitBdaDwordReads); 0 when
@@ -270,6 +275,7 @@ struct SpirvEmitterState {
     std::uint32_t bdaFaultFunction = 0;
     bool nativeF16ModesEmitted = false;
     bool f16DenormPreserveEmitted = false;
+    bool f64DenormPreserveEmitted = false;
     std::uint32_t dot2F32F16Function = 0;
     std::array<std::uint32_t, 8> fmaScaleF32Functions{};
     std::array<std::uint32_t, 3> datapathTables {};
@@ -315,6 +321,7 @@ struct SpirvEmitterState {
     // Execution scope of the barriers that keep one guest wave's LDS accesses in program order across
     // host invocations (see WaveLdsScope); 0 when none are emitted.
     std::uint32_t waveLdsScope = 0;
+    bool waveStoreBarriers = false;
     bool insideLdsLock = false;
     // Debug aid (APS5_LOOP_GUARD=<exits>): after that many evaluated loop exits an invocation leaves its
     // loops, and the first loop that ran out is reported as a LoopLimit fault instead of hanging the GPU.

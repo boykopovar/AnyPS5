@@ -3184,6 +3184,80 @@ void spaceReadAcrossImportsTests(const Context& context, const BdaTestAccess& ac
     ::operator delete(block, std::align_val_t{window});
 }
 
+void spaceUpdateTests(const Context& context) {
+    constexpr std::size_t piece = 65536;
+    constexpr std::size_t pieces = 24;
+    constexpr std::size_t window = 4 * piece;
+    if (!AddressSpaceCounters().enabled) return;
+    const bool updates = std::getenv("APS5_NO_SPACE_UPDATE") == nullptr;
+    void* block = ::operator new(pieces * piece, std::align_val_t{window});
+    auto* guest = static_cast<std::uint8_t*>(block);
+    const auto first = reinterpret_cast<std::uintptr_t>(block);
+    std::memset(guest, 0x5a, pieces * piece);
+    auto importing = context;
+    importing.hostImportAlignment = piece;
+    SetHostImportWindow(window);
+    enum class Access { None, Read, Write, Cpu };
+    std::array<Access, pieces> model{};
+    const auto set = [&](std::size_t index, Access access) {
+        auto* range = guest + index * piece;
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (model[index] != Access::None) GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, range);
+        if (access != Access::None) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, range, piece, true, access == Access::Write, access != Access::Cpu);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+        model[index] = access;
+    };
+    const auto check = [&](const std::string& what) {
+        GuestBufferMemory leased(importing);
+        leased.AcquireRegistered();
+        leased.Upload(true);
+        auto ranges = leased.AddressRanges();
+        for (std::size_t index = 0; index < pieces; ++index) {
+            const auto begin = first + index * piece;
+            const bool covered = std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return range.begin <= begin && begin + piece <= range.end; });
+            const bool touched = std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return range.begin < begin + piece && begin < range.end; });
+            const bool mapped = model[index] == Access::Read || model[index] == Access::Write;
+            Require(covered == mapped && touched == mapped, what + ": piece " + std::to_string(index) + (mapped ? " is missing from" : " is still in") + " the address space");
+            if (mapped) Require(HostImportCovers(importing, begin, piece), what + ": piece " + std::to_string(index) + " is mapped without an import");
+        }
+        for (std::size_t index = 1; index < ranges.size(); ++index) Require(ranges[index - 1].end <= ranges[index].begin, what + ": two regions of the address space overlap");
+        leased.WriteBack();
+    };
+    for (std::size_t index = 0; index < pieces; ++index) set(index, index % 8 < 4 ? Access::Write : Access::Read);
+    check("the first build");
+    auto before = AddressSpaceCounters();
+    set(1, Access::None);
+    check("a build after one removal");
+    auto after = AddressSpaceCounters();
+    Require(after.updated == before.updated + (updates ? 1u : 0u), "a build after one removal did not take the address space from the change log");
+    Require(after.updateKeptRanges - before.updateKeptRanges == (updates ? pieces - 4 : 0), "a build after one removal kept " + std::to_string(after.updateKeptRanges - before.updateKeptRanges) + " ranges, expected the " + std::to_string(pieces - 4) + " outside its import window");
+    before = after;
+    set(1, Access::Write);
+    set(9, Access::Read);
+    check("a build after two changes");
+    after = AddressSpaceCounters();
+    Require(after.updated == before.updated + (updates ? 1u : 0u) && after.updateKeptRanges - before.updateKeptRanges == (updates ? pieces - 8 : 0), "a build after changes in two import windows kept " + std::to_string(after.updateKeptRanges - before.updateKeptRanges) + " ranges");
+    std::uint32_t random = 0x2f6e2b1u;
+    const auto next = [&](std::uint32_t limit) {
+        random ^= random << 13u;
+        random ^= random >> 17u;
+        random ^= random << 5u;
+        return random % limit;
+    };
+    before = after;
+    for (std::uint32_t step = 0; step < 200; ++step) {
+        const auto changes = next(3) + 1u;
+        for (std::uint32_t change = 0; change < changes; ++change) set(next(pieces), static_cast<Access>(next(4)));
+        check("step " + std::to_string(step));
+    }
+    after = AddressSpaceCounters();
+    Require(updates ? after.updated - before.updated > 100 : after.updated == before.updated, "only " + std::to_string(after.updated - before.updated) + " of 200 builds after a change took the address space from the change log");
+    std::cout << "address space update tests passed: " << after.updated - before.updated << " of 200 builds updated, " << after.updateKeptRanges - before.updateKeptRanges << " of " << after.updateRanges - before.updateRanges << " ranges kept\n";
+    for (std::size_t index = 0; index < pieces; ++index) set(index, Access::None);
+    SetHostImportWindow(0);
+    ::operator delete(block, std::align_val_t{window});
+}
+
 void spaceReadAcrossImportsWrittenTests(const Context& context) {
     constexpr std::size_t piece = 65536;
     constexpr std::size_t window = 2 * piece;
@@ -6680,6 +6754,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     spaceReadListTests(context);
     importWindowTests(context);
     spaceReadAcrossImportsTests(context, access);
+    spaceUpdateTests(context);
     spaceReadAcrossImportsWrittenTests(context);
     spaceReadsAcrossImportsMergedTests(context, access);
     spacePatchedAfterImportChangeTests(context);

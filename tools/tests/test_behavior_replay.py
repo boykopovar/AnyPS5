@@ -167,6 +167,30 @@ class BehaviorTests(unittest.TestCase):
         self.assertIn("sceAudioOutInit()", code)
         self.assertIn("sceAudioOutOutput(port2, nullptr)", code)
 
+    def test_generate_rejects_a_comparison_tolerance(self):
+        import contextlib
+        import io
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            reference = Path(directory) / "reference.jsonl"
+            calls = (
+                {"function": "sceAudioOutInit", "args": [], "result": 0},
+                {"function": "sceAudioOutOpen", "args": [0, 1, 1, 8, 0, 1], "result": {"$handle": 7}},
+                {"function": "sceAudioOutClose", "args": [{"$handle": 7}], "result": 0},
+            )
+            reference.write_text("\n".join(json.dumps(row) for row in calls) + "\n", encoding="utf-8")
+            output = Path(directory) / "case.cpp"
+            errors = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors), \
+                    patch.object(sys, "argv", ["behavior_replay.py", str(reference),
+                                               "--generate", str(output), "--atol", "0.5"]), \
+                    self.assertRaises(SystemExit) as raised:
+                subject.main()
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("--atol", errors.getvalue())
+            self.assertFalse(output.exists())
+
     def test_generator(self):
         handle = {"$handle": 6789}
         rows = [dict(function="sceAudioOutOpen", args=[1, 0, 0, 256, 48000, 1], result=handle),
