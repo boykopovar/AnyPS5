@@ -138,7 +138,7 @@ void ReleaseHeld() {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL mockAllocateCommandBuffers(VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer* commands) {
-    *commands = reinterpret_cast<VkCommandBuffer>(mock.next++);
+    *commands = reinterpret_cast<VkCommandBuffer>(mock.next++ << 4);
     ++mock.allocatedCommands;
     return VK_SUCCESS;
 }
@@ -1089,6 +1089,28 @@ bool FlushBlockedByTheMutex(Mode mode, int index, const std::string& what, std::
     return blocked;
 }
 
+void FlushOfRangeAlsoInASealedBatchTakesTheMutex(Mode mode) {
+    Begin(mode);
+    auto recorder = MakeActive(mode);
+    Flush sealed;
+    {
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        recorder->NotePendingWrite(Address(4), Length);
+        recorder->Seal();
+        recorder->NotePendingWrite(Address(4), Length);
+        recorder->Seal();
+        recorder->QueueSealed();
+        CompleteAll();
+        sealed = FlushOnThread(4);
+        Expect(mode, !Returns(sealed, std::chrono::milliseconds(200)), "a flush over a range a completed batch and a sealed batch write returned before the sealed batch was queued");
+        recorder->QueueSealed();
+    }
+    Expect(mode, DriveUntilReturned(sealed), "a flush over a sealed batch did not return after the batch was queued");
+    Expect(mode, recorder->Submissions() == 2, "the sealed batches were not queued once each");
+    Retire(recorder);
+    ExpectNoLeaks(mode);
+}
+
 void FlushOfBatchWithCompletionsAtSubmitTakesTheMutex(Mode mode) {
     const std::array<std::pair<const char*, std::function<void(Recorder&)>>, 4> works{{
         {"a write-back", [](Recorder& recorder) { recorder.OnComplete([] {}); }},
@@ -1536,6 +1558,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
             FlushWaitLeavesTheMutexFree(mode);
             FlushWithWriteBackTakesTheMutexAndStoresOnce(mode);
             FlushOfOpenBatchTakesTheMutex(mode);
+            FlushOfRangeAlsoInASealedBatchTakesTheMutex(mode);
             FlushOfBatchWithCompletionsAtSubmitTakesTheMutex(mode);
             FlushOfBatchGivenCompletionsAfterSubmitTakesTheMutex(mode);
             FlushOfGpuStoredLabelTakesTheMutex(mode);

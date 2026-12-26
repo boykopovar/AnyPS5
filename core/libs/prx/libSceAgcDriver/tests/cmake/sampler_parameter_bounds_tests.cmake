@@ -1,5 +1,5 @@
 if(BUILD_TESTING)
-    add_test_executable(sampler_parameter_bounds_tests ${LIBS_INCLUDE_DIR}/tests/SamplerParameterBounds.cpp Graphics/src/Sampler.cpp Graphics/src/GuestSamplerResource.cpp Graphics/src/TextureFormat.cpp)
+    add_test_executable(sampler_parameter_bounds_tests ${LIBS_INCLUDE_DIR}/tests/SamplerParameterBounds.cpp Graphics/src/Sampler.cpp Graphics/src/GuestSamplerResource.cpp Graphics/src/TextureFormat.cpp Graphics/src/CommandStream.cpp Graphics/src/SealedBatch.cpp Graphics/src/CommandThunks.cpp Graphics/src/RuntimeSwitches.cpp)
     target_include_directories(sampler_parameter_bounds_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/include
         ${LIBS_INCLUDE_DIR}

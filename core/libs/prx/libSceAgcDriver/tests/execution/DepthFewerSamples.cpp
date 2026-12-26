@@ -497,7 +497,7 @@ struct BarrierTrace {
         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
         functions = const_cast<AgcDriver::Graphics::DeviceFunctions*>(context.functions);
         Require(functions != nullptr, "the driver's device function table is unavailable");
-        NativeBarrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(context.deviceProc(context.device, "vkCmdPipelineBarrier"));
+        NativeBarrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(AgcDriver::Graphics::CommandThunk("vkCmdPipelineBarrier", context.deviceProc(context.device, "vkCmdPipelineBarrier"), context.device));
         Require(NativeBarrier != nullptr, "vkCmdPipelineBarrier is unavailable");
         replaced = functions->cmdPipelineBarrier;
         LocatedBarriers.clear();

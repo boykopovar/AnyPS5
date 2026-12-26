@@ -110,9 +110,9 @@ struct BindTrace {
         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
         functions = const_cast<AgcDriver::Graphics::DeviceFunctions*>(context.functions);
         Require(functions != nullptr, "native pipeline bind table is unavailable");
-        NativeBind = reinterpret_cast<PFN_vkCmdBindPipeline>(context.deviceProc(context.device, "vkCmdBindPipeline"));
-        NativeDraw = reinterpret_cast<PFN_vkCmdDraw>(context.deviceProc(context.device, "vkCmdDraw"));
-        NativeDrawIndexed = reinterpret_cast<PFN_vkCmdDrawIndexed>(context.deviceProc(context.device, "vkCmdDrawIndexed"));
+        NativeBind = reinterpret_cast<PFN_vkCmdBindPipeline>(AgcDriver::Graphics::CommandThunk("vkCmdBindPipeline", context.deviceProc(context.device, "vkCmdBindPipeline"), context.device));
+        NativeDraw = reinterpret_cast<PFN_vkCmdDraw>(AgcDriver::Graphics::CommandThunk("vkCmdDraw", context.deviceProc(context.device, "vkCmdDraw"), context.device));
+        NativeDrawIndexed = reinterpret_cast<PFN_vkCmdDrawIndexed>(AgcDriver::Graphics::CommandThunk("vkCmdDrawIndexed", context.deviceProc(context.device, "vkCmdDrawIndexed"), context.device));
         NativeBeginRendering = functions->cmdBeginRendering;
         NativeEndRendering = functions->cmdEndRendering;
         functions->cmdBindPipeline = CountBind;
@@ -358,6 +358,17 @@ int main(int argc, char** argv) {
                     std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
                     device->WaitIdle();
                 };
+                const auto refusesBatch = [&] {
+                    try {
+                        idle();
+                    } catch (const std::runtime_error& error) {
+                        if (std::string_view(error.what()).find("a draw threw while recording") == std::string_view::npos) throw;
+                        return true;
+                    }
+                    return false;
+                };
+                Draw(*device, alternating, exported, replace(), 3u, 1u, false, depthOnlyState);
+                idle();
                 auto begun = RenderingsBegun.load();
                 auto& recordingPool = AgcDriver::Graphics::DeviceRecordingPool(AgcDriver::VulkanDeviceTestAccess::ContextOf(*device));
                 recordingPool.FailNextRecordingsForTest(1);
@@ -370,7 +381,7 @@ int main(int argc, char** argv) {
                 }
                 recordingPool.FailNextRecordingsForTest(0);
                 Require(workerFailed, "the injected recording failure of a pooled draw did not surface");
-                idle();
+                Require(refusesBatch(), "a batch that a pooled draw unwound through was submitted");
                 Require(RenderingsBegun.load() == begun, "a pooled draw whose recording failed began rendering");
                 Require(RenderingsBegun.load() == RenderingsEnded.load(), "a pooled draw whose recording failed left rendering open");
                 begun = RenderingsBegun.load();
@@ -383,7 +394,7 @@ int main(int argc, char** argv) {
                 }
                 AgcDriver::Graphics::Recorder::FailNextSecondaryRetentionsForTest(0);
                 Require(refused, "the injected retention failure of a pooled draw did not surface");
-                idle();
+                Require(refusesBatch(), "a batch that a pooled draw unwound through was submitted");
                 Require(RenderingsBegun.load() > begun, "a pooled draw whose retention failed began no rendering");
                 Require(RenderingsBegun.load() == RenderingsEnded.load(), "a pooled draw whose retention failed left its rendering open");
             }

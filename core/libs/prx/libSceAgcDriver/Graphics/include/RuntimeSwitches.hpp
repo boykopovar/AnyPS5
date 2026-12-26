@@ -33,6 +33,8 @@ enum class RuntimeSwitch : std::size_t {
     NoStagePoolReuse,
     IndexInPlaceBehindWriter,
     WideLibraryKeys,
+    DirectBatches,
+    NoStreamedPushDescriptors,
     NoDispatchRelocation,
     NoMovedRecipes,
     NoFinisherPrepare,
@@ -65,6 +67,7 @@ namespace RuntimeSwitches {
 const char* Name(RuntimeSwitch id);
 bool Set(RuntimeSwitch id);
 void Assign(RuntimeSwitch id, bool set);
+std::uint64_t Generation();
 std::optional<RuntimeSwitch> Find(std::string_view name);
 void AssignFromProfile(RuntimeSwitch id);
 bool SetByProfile(RuntimeSwitch id);
