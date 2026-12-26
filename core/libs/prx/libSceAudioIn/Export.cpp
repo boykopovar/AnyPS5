@@ -333,9 +333,8 @@ std::size_t capture(SDL_AudioDeviceID device, std::uint8_t* dest, std::size_t by
     const std::size_t captured = SDL_DequeueAudio(device, dest, static_cast<Uint32>(bytes));
     const std::uint64_t finalMuteState = HostAudioInMuteState_nid_no_patch();
     const bool muted = (muteState & 1u) != 0 || (finalMuteState & 1u) != 0 || muteState != finalMuteState;
-    const std::size_t delivered = audioin::detail::filterCapturedSamples(dest, bytes, captured, muted);
     if (muted) SDL_ClearQueuedAudio(device);
-    return delivered;
+    return muted ? 0 : std::min(captured, bytes);
 }
 
 struct ErrnoGuard {
