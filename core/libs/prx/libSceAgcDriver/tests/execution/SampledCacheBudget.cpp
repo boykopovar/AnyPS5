@@ -1480,6 +1480,33 @@ void allocationLimitTests(const Context& context) {
     OverrideCacheBudgetForTest(0);
 }
 
+void viewAllocationLimitTests(const Context& context) {
+    if (context.hostImportAlignment == 0) {
+        std::puts("host imports unavailable: allocation-free views at the allocation limit not tested");
+        return;
+    }
+    ClearCachedTextures(context.device);
+    OverrideCacheBudgetForTest(64ull << 20u);
+    Block snapshots(context);
+    Block imported(context);
+    if (HostImportFor(context, imported.Surface(0), BlockBytes) == nullptr) {
+        std::puts("host import of the texture block refused: allocation-free views at the allocation limit not tested");
+        ClearCachedTextures(context.device);
+        OverrideCacheBudgetForTest(0);
+        return;
+    }
+    auto limited = context;
+    limited.limits.maxMemoryAllocationCount = 4;
+    auto view = Sampled(limited, imported.Surface(0));
+    Require(view->ViewsStorageImage(), "the host-imported surface did not enter the sampled cache as an allocation-free view");
+    const std::weak_ptr<Texture> heldView = view;
+    view.reset();
+    for (std::size_t surface = 0; surface < Surfaces; ++surface) Sampled(limited, snapshots.Surface(surface));
+    Require(!heldView.expired(), "count-only eviction erased an allocation-free view of a cached storage image");
+    ClearCachedTextures(context.device);
+    OverrideCacheBudgetForTest(0);
+}
+
 void allocationIdentityTests(const Context& context) {
     Block block(context);
     ClearCachedTextures(context.device);
@@ -2924,6 +2951,7 @@ int main(int argc, char** argv) {
             collidingKeyTests(context);
             allocationIdentityTests(context);
             allocationLimitTests(context);
+            viewAllocationLimitTests(context);
             spareAgeTests(context);
             digestEvictionTests(context);
             ClearCachedTextures(context.device);

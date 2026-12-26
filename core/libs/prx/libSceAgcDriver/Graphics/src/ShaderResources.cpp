@@ -451,6 +451,7 @@ bool admitTexture(TextureCache& cache, const TextureKey& key, std::uint32_t inco
     const bool scan = incoming != 0 && present != 0;
     const bool firstUse = scan && !cache.firstUses.contains(key);
     const auto ceiling = budget + budget / 4u;
+    std::size_t skippedViews = 0;
     while (!cache.entries.empty() && (cache.bytes + incoming > budget || allocationOver())) {
         const auto back = std::prev(cache.entries.end());
         const bool over = cache.bytes + incoming > ceiling;
@@ -462,7 +463,15 @@ bool admitTexture(TextureCache& cache, const TextureKey& key, std::uint32_t inco
             ++cache.counts.uncached;
             return false;
         }
-        const bool keep = back->accounted == 0 || (!hardOver && back->texture.use_count() > 1);
+        const bool freeView = back->accounted == 0;
+        const bool keep = freeView || (!hardOver && back->texture.use_count() > 1);
+        if (freeView && hardOver) {
+            if (skippedViews >= cache.entries.size()) break;
+            cache.entries.splice(cache.entries.begin(), cache.entries, back);
+            ++skippedViews;
+            ++cache.counts.passed;
+            continue;
+        }
         if (keep && cache.passed < cache.entries.size()) {
             cache.entries.splice(cache.entries.begin(), cache.entries, back);
             ++cache.passed;
@@ -473,6 +482,7 @@ bool admitTexture(TextureCache& cache, const TextureKey& key, std::uint32_t inco
             eraseTexture(cache, back);
             ++cache.counts.evicted;
         }
+        skippedViews = 0;
     }
     return true;
 }
