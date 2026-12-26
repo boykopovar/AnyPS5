@@ -235,6 +235,12 @@ enum class ViewportFit : std::uint8_t {
     Cover
 };
 
+enum class ViewportFit613 : std::int32_t {
+    Auto,
+    Contain,
+    Cover
+};
+
 struct ViewportAttributes {
     FloatSize layoutSize;
     float initialScale;
@@ -243,10 +249,11 @@ struct ViewportAttributes {
     float userScalable;
     float orientation;
     float shrinkToFit;
-    ViewportFit viewportFit;
+    ViewportFit613 viewportFit;
 };
 
-struct ViewportArguments {
+template<typename TViewportFit>
+struct ViewportArgumentsOf {
     enum Type : int {
         Implicit,
         ViewportMeta,
@@ -270,9 +277,12 @@ struct ViewportArguments {
     float userZoom{ValueAuto};
     float orientation{ValueAuto};
     float shrinkToFit{ValueAuto};
-    ViewportFit viewportFit{ViewportFit::Auto};
+    TViewportFit viewportFit{TViewportFit::Auto};
     bool widthWasExplicit{false};
 };
+
+using ViewportArguments = ViewportArgumentsOf<ViewportFit>;
+using ViewportArguments613 = ViewportArgumentsOf<ViewportFit613>;
 
 enum ViewportErrorCode : int {
     UnrecognizedViewportArgumentKeyError,
@@ -447,6 +457,10 @@ static_assert(sizeof(ViewportArguments) == 56);
 static_assert(offsetof(ViewportArguments, width) == 4);
 static_assert(offsetof(ViewportArguments, viewportFit) == 52);
 static_assert(offsetof(ViewportArguments, widthWasExplicit) == 53);
+static_assert(sizeof(ViewportArguments613) == 60);
+static_assert(offsetof(ViewportArguments613, width) == 4);
+static_assert(offsetof(ViewportArguments613, viewportFit) == 52);
+static_assert(offsetof(ViewportArguments613, widthWasExplicit) == 56);
 static_assert(sizeof(ViewportErrorCode) == 4);
 static_assert(offsetof(ViewportErrorCallableWrapperVtable, call) == 16);
 static_assert(sizeof(ViewportErrorHandler) == 8);
