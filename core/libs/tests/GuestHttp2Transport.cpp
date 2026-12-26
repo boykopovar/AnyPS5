@@ -2522,6 +2522,32 @@ void AsyncWithoutQueue(int ssl) {
     Require(server.Negotiated(), "queueless async h2 ALPN");
 }
 
+void AsyncUnregisteredEvent(int ssl) {
+    std::fprintf(stderr, "HTTP2 async unregistered event scenario\n");
+    Server server(Mode::Normal, "/another", 302, "localhost");
+    Client client(ssl);
+    Require(sceHttp2SslEnableOption(client.tmpl, 0x4) == 0, "verify unregistered event host name");
+    client.Create(server.Url("localhost"));
+    KernelEqueue eq = 0;
+    Require(sceKernelCreateEqueue(&eq, "http2-async") == 0, "unregistered event equeue");
+    int tag = 0;
+    Http2AsyncOption option{};
+    option.equeue = eq;
+    option.user_event_id = client.request;
+    option.user_data = &tag;
+    Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, &option, nullptr) == 0, "unregistered event send submission");
+    Http2AsyncResult result{};
+    Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0, "unregistered event send completion");
+    Require(result.req_id == client.request && result.result == 0 && result.event_type == 0, "unregistered event send result");
+    std::array<char, 64> buffer{};
+    Require(sceHttp2ReadDataAsync(client.request, buffer.data(), buffer.size(), &option, nullptr) == 0, "unregistered event read submission");
+    Http2AsyncResult readResult{};
+    Require(sceHttp2WaitAsync(client.request, &readResult, nullptr, nullptr) == 0, "unregistered event read completion");
+    Require(readResult.req_id == client.request && readResult.result == 13 && readResult.event_type == 1, "unregistered event read result");
+    server.Join();
+    Require(sceKernelDeleteEqueue(eq) == 0, "delete unregistered event equeue");
+}
+
 struct AsyncQueue {
     KernelEqueue eq = 0;
     int tag = 0;
@@ -2662,7 +2688,6 @@ void AsyncBlockingWait(int ssl) {
     Require(zeroTimeout == 0, "drained zero wait leaves the timeout at zero");
     Require(polled.req_id == -1, "drained zero wait leaves the result untouched");
     queue.ExpectEvent();
-    server.Join();
 }
 
 void AsyncOverallDeadline(int ssl) {
@@ -2686,7 +2711,6 @@ void AsyncOverallDeadline(int ssl) {
     Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0, "async overall deadline completion after the response");
     Require(result.req_id == client.request && result.result == 0 && result.event_type == 0, "async overall deadline result");
     queue.ExpectEvent();
-    server.Join();
     Require(server.Negotiated(), "async overall deadline h2 ALPN");
 }
 
@@ -3873,17 +3897,7 @@ int main(int argc, char** argv) {
         RelativeRedirects(ssl);
         Version3CrossProtocolRedirects(ssl);
         RedirectFailures(ssl);
-    } else {
-        Require(argc == 1, "test arguments");
-        for (const auto mode : {Mode::Normal, Mode::Large, Mode::NoLength, Mode::Head, Mode::NotFound, Mode::Redirect, Mode::Auth, Mode::Informational, Mode::Trailers}) Success(ssl, mode);
-        Gzip(ssl);
-        GzipSplit(ssl);
-        GzipLengthDeadline(ssl);
-        GzipLarge(ssl);
-        GzipFailure(ssl, Mode::GzipTruncated, "truncated gzip throws");
-        GzipFailure(ssl, Mode::GzipChecksum, "gzip checksum mismatch throws");
-        for (const auto mode : {Mode::Truncate, Mode::Auth}) Failure(ssl, mode);
-        Handshake(ssl, Mode::UnsupportedAlpn, static_cast<int>(0x8095f010));
+    } else if (argc == 2 && std::string_view(argv[1]) == "--peer-failures") {
         PeerFailure(ssl, Mode::Reset, static_cast<int>(0x817b1231));
         PeerFailure(ssl, Mode::CloseHeaders, static_cast<int>(0x817b1064));
         PeerFailure(ssl, Mode::GoAwayLast, static_cast<int>(0x817b120a));
@@ -3896,12 +3910,7 @@ int main(int argc, char** argv) {
         PeerReadFailure(ssl, Mode::ResetBody, static_cast<int>(0x817b1232));
         PeerReadFailure(ssl, Mode::CloseBody, static_cast<int>(0x80410136));
         UnboundedPhases(ssl);
-        CookieBox(ssl);
-        CookieBoxDelete(ssl);
-        Handshake(ssl, Mode::Normal, static_cast<int>(0x8095f00b), 0x4);
-        Handshake(ssl, Mode::CloseHandshake, static_cast<int>(0x8095170d));
-        Handshake(ssl, Mode::AlertHandshake, static_cast<int>(0x8095f010));
-        Handshake(ssl, Mode::Expired, static_cast<int>(0x8095f00d), 0x8);
+    } else if (argc == 2 && std::string_view(argv[1]) == "--deadlines") {
         for (const auto mode : {Mode::StallHandshake, Mode::StallHeaders, Mode::StallBody, Mode::StallUpload}) {
             Deadline(ssl, mode, false);
             Deadline(ssl, mode, true);
@@ -3909,13 +3918,12 @@ int main(int argc, char** argv) {
         }
         DeleteBetweenCheckLoads(ssl);
         ResolveTimeouts(ssl);
-        HostNotFound(ssl);
-        Refused(ssl);
-        Capacity(ssl);
         Retries(ssl);
+    } else if (argc == 2 && std::string_view(argv[1]) == "--async") {
         Async(ssl);
         AsyncWithoutQueue(ssl);
         AsyncOptionalArguments(ssl);
+        AsyncUnregisteredEvent(ssl);
         AsyncBlockingWait(ssl);
         AsyncOverallDeadline(ssl);
         AsyncDelete(ssl, false);
@@ -3927,6 +3935,26 @@ int main(int argc, char** argv) {
         AsyncFailure(ssl);
         AsyncDeletePublished(ssl, false);
         AsyncDeletePublished(ssl, true);
+    } else {
+        Require(argc == 1, "test arguments");
+        for (const auto mode : {Mode::Normal, Mode::Large, Mode::NoLength, Mode::Head, Mode::NotFound, Mode::Redirect, Mode::Auth, Mode::Informational, Mode::Trailers}) Success(ssl, mode);
+        Gzip(ssl);
+        GzipSplit(ssl);
+        GzipLengthDeadline(ssl);
+        GzipLarge(ssl);
+        GzipFailure(ssl, Mode::GzipTruncated, "truncated gzip throws");
+        GzipFailure(ssl, Mode::GzipChecksum, "gzip checksum mismatch throws");
+        for (const auto mode : {Mode::Truncate, Mode::Auth}) Failure(ssl, mode);
+        Handshake(ssl, Mode::UnsupportedAlpn, static_cast<int>(0x8095f010));
+        CookieBox(ssl);
+        CookieBoxDelete(ssl);
+        Handshake(ssl, Mode::Normal, static_cast<int>(0x8095f00b), 0x4);
+        Handshake(ssl, Mode::CloseHandshake, static_cast<int>(0x8095170d));
+        Handshake(ssl, Mode::AlertHandshake, static_cast<int>(0x8095f010));
+        Handshake(ssl, Mode::Expired, static_cast<int>(0x8095f00d), 0x8);
+        HostNotFound(ssl);
+        Refused(ssl);
+        Capacity(ssl);
         const int untrusted = sceSslInit_nid_postfix(8 * 1024 * 1024);
         Require(untrusted > 0, "untrusted SSL context");
         Handshake(untrusted, Mode::Normal, static_cast<int>(0x8095f00c));

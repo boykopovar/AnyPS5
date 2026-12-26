@@ -216,7 +216,11 @@ int AddStandardInputKnote(const KernelEqueueRef& queue, KernelEvent& change, std
 
 bool PollEdge(KernelEqueueEvent* e) {
     auto& watch = *static_cast<EdgeWatch::Watch*>(e->filter.data);
-    if (watch.TakeEdge()) {
+    const auto edge = watch.TakeEdge();
+    if (!edge) {
+        return false;
+    }
+    if (*edge) {
         watch.armed = true;
     }
     if (!watch.armed) {
@@ -246,14 +250,18 @@ void ResetEdge(KernelEqueueEvent* e) {
     e->triggered = false;
 }
 
-void WatchEdges(KernelEqueueEvent& event, bool socket) {
+bool WatchEdges(KernelEqueueEvent& event, bool socket) {
     const int descriptor = static_cast<int>(event.event.ident);
     auto watch = EdgeWatch::Watch::Open(socket ? GuestSockets::NativeDescriptor(descriptor) : descriptor, descriptor, event.event.filter == EVFILT_WRITE);
+    if (!watch) {
+        return false;
+    }
     event.filter.data = watch.get();
     event.filter.waitDescriptor = watch->Descriptor();
     event.filter.owner = std::move(watch);
     event.filter.pollFunc = PollEdge;
     event.filter.resetFunc = ResetEdge;
+    return true;
 }
 
 bool PollKqueue(KernelEqueueEvent* e) {
@@ -391,8 +399,8 @@ int AddDescriptorKnote(const KernelEqueueRef& queue, KernelEvent& change, std::u
     auto event = EqueueDescriptorEvent(descriptor, change.filter, flags, change.udata);
     event.lowWater = lowWater;
     event.lowWaterAlwaysMet = LowWaterAlwaysMet(change);
-    if ((flags & EV_CLEAR) != 0) {
-        WatchEdges(event, socket);
+    if ((flags & EV_CLEAR) != 0 && !WatchEdges(event, socket)) {
+        return GUEST_EBADF;
     }
     change.fflags = 0;
     change.data = 0;
@@ -615,6 +623,14 @@ int ModifyKnote(const KernelEqueueRef& queue, KernelEvent& change, bool setDefau
     }));
 }
 
+#ifdef _WIN32
+void DropReplacedWatch(const KernelEqueueRef& queue, const KernelEvent& change) {
+    queue->DeleteEvent(change.ident, change.filter, [](const KernelEqueueEvent& event) {
+        return event.filter.pollFunc == PollEdge && static_cast<const EdgeWatch::Watch*>(event.filter.data)->Replaced();
+    });
+}
+#endif
+
 int Register(const KernelEqueueRef& queue, int kqueueDescriptor, KernelEvent& change) {
     if ((change.flags & (EV_ENABLE | EV_DISABLE)) == (EV_ENABLE | EV_DISABLE)) {
         return GUEST_EINVAL;
@@ -662,6 +678,11 @@ int Register(const KernelEqueueRef& queue, int kqueueDescriptor, KernelEvent& ch
             return error;
         }
     }
+#ifdef _WIN32
+    if ((change.flags & EV_ADD) != 0 && (change.filter == EVFILT_READ || change.filter == EVFILT_WRITE)) {
+        DropReplacedWatch(queue, change);
+    }
+#endif
     const KernelEvent requested = change;
     while (!queue->HasEvent(change.ident, change.filter)) {
         if ((change.flags & EV_ADD) == 0) {

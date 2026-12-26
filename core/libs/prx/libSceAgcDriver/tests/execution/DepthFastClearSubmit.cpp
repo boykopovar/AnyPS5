@@ -10,6 +10,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "DepthFastClearHarness.hpp"
 #include "VulkanTestDevice.hpp"
@@ -51,16 +53,24 @@ constexpr auto HtileFillBytes = static_cast<std::uint32_t>(HtileBytes);
 
 class GuestBlock {
 public:
-    GuestBlock() {
+    explicit GuestBlock(bool watched = false) {
         constexpr std::size_t bytes = 65536;
 #ifdef _WIN32
-        block = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (watched) {
+            block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, bytes));
+            if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, bytes, PAGE_READWRITE, bytes);
+        } else {
+            block = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        }
 #else
         block = static_cast<std::uint8_t*>(std::aligned_alloc(bytes, bytes));
 #endif
         Require(block != nullptr, "depth fast clear submit: cannot allocate a guest block");
         std::memset(block, 0, bytes);
         GuestAllocations::Mutation().Add(block, bytes, true, true, true);
+#ifndef _WIN32
+        if (watched) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, bytes);
+#endif
     }
 
     GuestBlock(const GuestBlock&) = delete;
@@ -74,9 +84,9 @@ private:
     std::uint8_t* block = nullptr;
 };
 
-GuestBlock& NewBlock() {
+GuestBlock& NewBlock(bool watched = false) {
     static auto* blocks = new std::deque<GuestBlock>();
-    return blocks->emplace_back();
+    return blocks->emplace_back(watched);
 }
 
 std::uint32_t Low(std::uint64_t value) { return static_cast<std::uint32_t>(value); }
@@ -570,6 +580,94 @@ void DepthOnlyFillKeepsStencil(AgcDriver::VulkanDevice& device, const Shaders& s
     Require(Draw(device, shaders, surface, {.depthTest = false, .stencilTest = true, .stencil = equalZero}) == Covered, "a depth and stencil fast clear (SMem 0) did not clear the stencil to 0");
 }
 
+void DepthOnlyBindKeepsStencilClear(AgcDriver::VulkanDevice& device, const Shaders& shaders) {
+    if (!AgcDriver::GuestMemory::WriteWatched()) {
+        std::puts("stencil clear after a depth-only bind not run: guest memory is not write-watched");
+        return;
+    }
+    const VkStencilOpState writeFive{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS, 0xffu, 0xffu, 5u};
+    const VkStencilOpState equalFive{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL, 0xffu, 0u, 5u};
+    const VkStencilOpState equalZero{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL, 0xffu, 0u, 0u};
+    struct Case {
+        const char* name;
+        std::uint32_t word;
+        bool depthOnlyBind;
+        std::uint32_t afterDepthOnlyBind;
+        const VkStencilOpState& expected;
+        const char* failure;
+    };
+    const std::array<Case, 3> cases{{
+        {"stencil clear without a depth-only bind", 0xfffff00fu, false, 0u, equalZero, "the HTILE words with SMem 0 did not clear the stencil to 0"},
+        {"depth clear taken by a depth-only bind", 0xfffff3f0u, true, 0xfffc000fu, equalFive, "the expanded HTILE words the depth-only bind stored cleared the stencil"},
+        {"stencil clear after a depth-only bind", 0xfffff00fu, true, 0xfffff00fu, equalZero, "the HTILE words with SMem 0 did not clear the stencil to 0"},
+    }};
+    for (const auto& test : cases) {
+        const auto name = std::string(test.name) + ": ";
+        auto& htile = NewBlock(true);
+        Require(AgcDriver::GuestMemory::Watched(htile.Address(), HtileFillBytes), name + "the HTILE is not write-watched");
+        const Surface surface{NewBlock().Address(), NewBlock().Address(), htile.Address(), true, VK_FORMAT_D32_SFLOAT_S8_UINT};
+        Require(Draw(device, shaders, surface, {.depthWrite = true, .stencilTest = true, .stencil = writeFive}) == Covered, name + "the stencil write over a new depth-stencil surface did not cover the target");
+        auto* words = WordsAt(htile, 0);
+        std::fill(words, words + HtileFillBytes / 4u, test.word);
+        AgcDriver::GuestMemory::MarkWritten(htile.Address(), HtileFillBytes);
+        if (test.depthOnlyBind) {
+            const Surface depthOnly{surface.depth, 0, surface.htile, false, VK_FORMAT_D32_SFLOAT};
+            Require(Draw(device, shaders, depthOnly, {.depthCompare = VK_COMPARE_OP_ALWAYS}) == Covered, name + "the depth-only draw did not cover the target");
+            Require(AllWords(words, test.afterDepthOnlyBind), name + "the depth-only bind left unexpected HTILE words");
+        }
+        Require(Draw(device, shaders, surface, {.depthTest = false, .stencilTest = true, .stencil = test.expected}) == Covered, name + test.failure);
+    }
+}
+
+void DepthOnlyRebindKeepsStencil(AgcDriver::VulkanDevice& device, const Shaders& shaders) {
+    using namespace AgcDriver::Graphics;
+    if (!AgcDriver::GuestMemory::WriteWatched()) {
+        std::puts("stencil after repeated depth-only binds not run: guest memory is not write-watched");
+        return;
+    }
+    const VkStencilOpState writeFive{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS, 0xffu, 0xffu, 5u};
+    const VkStencilOpState equalFive{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL, 0xffu, 0u, 5u};
+    std::string failures;
+    struct Case {
+        std::string name;
+        int binds;
+        bool finish;
+        bool rewrite;
+    };
+    const std::array cases{
+        Case{"two depth-only binds in one batch: ", 2, true, false},
+        Case{"a depth-only bind after a write that kept the HTILE words: ", 1, true, true},
+        Case{"one depth-only bind in a batch: ", 1, true, false},
+        Case{"a stencil bind before the batch of the depth-only bind finished: ", 1, false, false},
+    };
+    for (const auto& [name, binds, finish, rewrite] : cases) {
+        auto& htile = NewBlock(true);
+        Require(AgcDriver::GuestMemory::Watched(htile.Address(), HtileFillBytes), name + "the HTILE is not write-watched");
+        const Surface surface{NewBlock().Address(), NewBlock().Address(), htile.Address(), true, VK_FORMAT_D32_SFLOAT_S8_UINT};
+        Require(Draw(device, shaders, surface, {.depthWrite = true, .stencilTest = true, .stencil = writeFive}) == Covered, name + "the stencil write over a new depth-stencil surface did not cover the target");
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            const std::array<std::uint32_t, 4> pattern{0xfffff3f0u, 0xfffff3f0u, 0xfffff3f0u, 0xfffff3f0u};
+            Require(device.FillBuffer(htile.Address(), HtileFillBytes, pattern), name + "the depth-only clear fill (SMem 3) over the HTILE was not recorded on the GPU");
+            const DepthTarget target{surface.depth, 0, {64, 32}, VK_FORMAT_D32_SFLOAT, 1.0f, 0, htile.Address(), false};
+            const auto waits = Recorder::ThreadHookWaits();
+            for (int bind = 0; bind < binds; ++bind) Require(DepthSurfaceViewWithStencilWriteIntent(device.graphicsContext(), target, false, false, false) != VK_NULL_HANDLE, name + "could not bind the depth surface");
+            Require(Recorder::ThreadHookWaits() == waits, name + "a depth-only bind waited for the GPU to run the fill recorded over its HTILE");
+        }
+        if (finish) {
+            device.WaitIdle();
+            Require(AllWords(WordsAt(htile, 0), 0xfffc000fu), name + "the depth-only bind did not store the HTILE back as expanded (0xfffc000f)");
+        }
+        if (rewrite) {
+            AgcDriver::GuestMemory::MarkWritten(htile.Address(), HtileFillBytes);
+            const Surface depthOnly{surface.depth, 0, surface.htile, false, VK_FORMAT_D32_SFLOAT};
+            Require(Draw(device, shaders, depthOnly, {.depthCompare = VK_COMPARE_OP_ALWAYS}) == Covered, name + "the depth-only draw did not cover the target");
+        }
+        if (Draw(device, shaders, surface, {.depthTest = false, .stencilTest = true, .stencil = equalFive}) != Covered) failures += (failures.empty() ? "" : "; ") + name + "the expanded HTILE words the driver stored cleared the drawn stencil";
+    }
+    Require(failures.empty(), failures);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -611,12 +709,14 @@ int main(int argc, char** argv) {
         const auto shaders = Compile(*device);
         DmaFillClearsDepth(*device, shaders);
         DepthOnlyFillKeepsStencil(*device, shaders);
+        DepthOnlyBindKeepsStencilClear(*device, shaders);
         DrawAfterFastClearExpandsHtile(*device, shaders);
         const bool computeRan = StoresFills(*device, NewBlock());
         ExpandedTileKeepsSlice(*device, shaders);
         UniformSliceDecodes(*device, shaders);
         MixedClearedSliceClears(*device, shaders);
         if (computeRan) {
+            DepthOnlyRebindKeepsStencil(*device, shaders);
             RecordedFillClearsWithoutWait(*device, shaders);
             RecordedMaskClearClearsWithoutWait(*device, shaders);
             RecordedMaskKeepingZMaskReadsBack(*device, shaders);

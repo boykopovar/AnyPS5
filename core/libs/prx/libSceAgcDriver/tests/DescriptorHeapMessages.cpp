@@ -36,6 +36,12 @@ VKAPI_ATTR VkResult VKAPI_CALL AllocateSets(VkDevice, const VkDescriptorSetAlloc
 
 VKAPI_ATTR void VKAPI_CALL UpdateSets(VkDevice, std::uint32_t, const VkWriteDescriptorSet*, std::uint32_t, const VkCopyDescriptorSet*) {}
 
+bool layoutSupported = true;
+
+VKAPI_ATTR void VKAPI_CALL LayoutSupport(VkDevice, const VkDescriptorSetLayoutCreateInfo* info, VkDescriptorSetLayoutSupport* support) {
+    support->supported = layoutSupported && info->flags == DescriptorHeap::LayoutFlags && info->pBindings[1].descriptorCount == 16u ? VK_TRUE : VK_FALSE;
+}
+
 VKAPI_ATTR void VKAPI_CALL DestroyPool(VkDevice, VkDescriptorPool, const VkAllocationCallbacks*) {}
 
 VKAPI_ATTR void VKAPI_CALL DestroySampler(VkDevice, VkSampler, const VkAllocationCallbacks*) {}
@@ -48,6 +54,7 @@ PFN_vkVoidFunction VKAPI_CALL Resolve(VkDevice, const char* name) {
     if (std::strcmp(name, "vkCreateDescriptorSetLayout") == 0) return reinterpret_cast<PFN_vkVoidFunction>(CreateLayout);
     if (std::strcmp(name, "vkAllocateDescriptorSets") == 0) return reinterpret_cast<PFN_vkVoidFunction>(AllocateSets);
     if (std::strcmp(name, "vkUpdateDescriptorSets") == 0) return reinterpret_cast<PFN_vkVoidFunction>(UpdateSets);
+    if (std::strcmp(name, "vkGetDescriptorSetLayoutSupport") == 0) return reinterpret_cast<PFN_vkVoidFunction>(LayoutSupport);
     if (std::strcmp(name, "vkDestroyDescriptorPool") == 0) return reinterpret_cast<PFN_vkVoidFunction>(DestroyPool);
     if (std::strcmp(name, "vkDestroySampler") == 0) return reinterpret_cast<PFN_vkVoidFunction>(DestroySampler);
     if (std::strcmp(name, "vkDestroyDescriptorSetLayout") == 0) return reinterpret_cast<PFN_vkVoidFunction>(DestroyLayout);
@@ -123,6 +130,12 @@ void CheckViewMessage(const Context& context) {
     Require(false, "a seventeenth descriptor heap view must be refused");
 }
 
+void CheckLayoutSupport(const Context& context) {
+    Require(DescriptorHeap::SupportsLayout(context, {8u, 16u, 8u}, VK_SHADER_STAGE_COMPUTE_BIT), "the heap layout the device supports was refused");
+    layoutSupported = false;
+    Require(!DescriptorHeap::SupportsLayout(context, {8u, 16u, 8u}, VK_SHADER_STAGE_COMPUTE_BIT), "a heap layout the device does not support was accepted");
+}
+
 }
 
 int main() {
@@ -132,6 +145,7 @@ int main() {
         CheckReleaseMessage(context);
         CheckGrowthMessage(context);
         CheckViewMessage(context);
+        CheckLayoutSupport(context);
     } catch (const std::exception& error) {
         Refuse(__LINE__, error.what());
         return 1;

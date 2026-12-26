@@ -38,6 +38,7 @@ unsigned long StreamRead(FT_Stream stream, unsigned long offset, unsigned char* 
     auto* bridge = static_cast<GuestStreamBridge*>(stream->descriptor.pointer);
     bridge->guest->pos = stream->pos;
     const auto read = bridge->guest->read(bridge->guest, offset, buffer, count);
+    if (!count) return read != 0;
     return static_cast<unsigned long>(std::min<std::uint64_t>(read, count));
 }
 

@@ -1137,7 +1137,18 @@ bool ignoresVop1SdwaOutputModifiers(RdnaOpcode opcode) {
         case RdnaOpcode::VBfrevB32:
         case RdnaOpcode::VFfbhU32:
         case RdnaOpcode::VFfblB32:
-        case RdnaOpcode::VFfbhI32: return true;
+        case RdnaOpcode::VFfbhI32:
+        case RdnaOpcode::VCvtU32F32:
+        case RdnaOpcode::VCvtI32F32:
+        case RdnaOpcode::VCvtFlrI32F32:
+        case RdnaOpcode::VCvtRpiI32F32:
+        case RdnaOpcode::VCvtU16F16:
+        case RdnaOpcode::VCvtI16F16:
+        case RdnaOpcode::VCvtNormI16F16:
+        case RdnaOpcode::VCvtNormU16F16:
+        case RdnaOpcode::VFrexpExpI16F16:
+        case RdnaOpcode::VFrexpExpI32F32:
+        case RdnaOpcode::VSatPkU8I16: return true;
         default: return false;
     }
 }
@@ -1214,7 +1225,7 @@ constexpr Vop1SdwaRule vop1SdwaRules[] = {
     {RdnaOpcode::VCosF16, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), true},
     {RdnaOpcode::VFrexpMantF16, sdwaSelWords() | sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelWords() | sdwaSelFull(), true},
     {RdnaOpcode::VFrexpExpI16F16, sdwaSelWords() | sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelWords() | sdwaSelFull(), true},
-    {RdnaOpcode::VSatPkU8I16, sdwaSelFull(), sdwaSelWords(), sdwaSelFull(), false},
+    {RdnaOpcode::VSatPkU8I16, sdwaSelAll(), sdwaSelWords(), sdwaSelFull(), false},
     {RdnaOpcode::VCvtU32F32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
     {RdnaOpcode::VCvtI32F32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
     {RdnaOpcode::VCvtRpiI32F32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},

@@ -128,14 +128,14 @@ std::uint32_t* WriteWait(CommandBuffer* buffer, bool compute, std::uint8_t size,
 
 std::uint32_t* ValidateWait(std::uint32_t* packet, const char* function) {
     CheckAddress(reinterpret_cast<std::uintptr_t>(packet), 4, function);
-    const auto tagFlags = packet[0] & 0xffu;
-    Require((tagFlags == 0 || tagFlags == 4u) && packet[0] == Header(0x79u, 4, tagFlags) && packet[1] == 0x342u, function, "invalid wait wrapper");
+    const auto tagFlags = packet[0] & 0xffu & ~PredicatedHeaderFlag;
+    Require((tagFlags == 0 || tagFlags == 4u) && (packet[0] & ~PredicatedHeaderFlag) == Header(0x79u, 4, tagFlags) && packet[1] == 0x342u, function, "invalid wait wrapper");
     const auto tag = packet[2] & 0xffff0000u;
     Require(tag == 0xc8010000u || tag == 0xc8020000u, function, "invalid wait tag");
     const auto size = tag == 0xc8010000u ? 7u : 9u;
     auto* wait = packet + 4;
     ValidatePacket(wait, size == 7 ? 0x3cu : 0x93u, size, function);
-    Require(wait[size] == Header(0x79u, 3, tagFlags) && wait[size + 1u] == 0x342u && wait[size + 2u] == 0xc8000000u, function, "invalid wait end tag");
+    Require((wait[size] & ~PredicatedHeaderFlag) == Header(0x79u, 3, tagFlags) && wait[size + 1u] == 0x342u && wait[size + 2u] == 0xc8000000u, function, "invalid wait end tag");
     return wait;
 }
 
