@@ -596,6 +596,7 @@ constexpr int ReasonInvalidX931Digest = 142;
 constexpr int ReasonInputNotInitialized = 111;
 constexpr int ReasonNoDefaultDigest = 158;
 constexpr int ReasonInvalidDigestType = 138;
+constexpr int ReasonEcBufferTooSmall = 100;
 constexpr int EcdsaWithSha1Type = 416;
 
 bool IsLibreSslOnlyPkeyMethod(int keyType);
@@ -1440,6 +1441,31 @@ int APS5_VABI EcContextCopy(LibreSsl3PkeyContext* destination, LibreSsl3PkeyCont
     return 1;
 }
 
+int APS5_VABI EcSign(LibreSsl3PkeyContext* context, unsigned char* signature, std::size_t* signatureLength,
+    const unsigned char* content, std::size_t contentLength) {
+    const auto* ecContext = static_cast<const EcKeyContext*>(context->data);
+    const int type = ecContext && ecContext->digest ? ecContext->digest->type : Sha1Type;
+    const auto* key = static_cast<const LibreSsl3EvpPkey*>(context->key);
+    auto* ecKey = key ? static_cast<EcKey*>(key->key) : nullptr;
+    if (!ecKey) NotImplemented_nid_no_patch("EVP_PKEY_CTX sign without a native EC key");
+    const auto maximum = static_cast<std::size_t>(ECDSA_size_nid_postfix(ecKey));
+    if (!signature) {
+        *signatureLength = maximum;
+        return 1;
+    }
+    if (*signatureLength < maximum) {
+        LibreSslPutError_nid_no_patch(EcLibrary, AnyFunction, ReasonEcBufferTooSmall);
+        return 0;
+    }
+    if (contentLength > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        Reject("EVP_PKEY_sign EC input length exceeds int range");
+    unsigned int length = 0;
+    const int result = ECDSA_sign_nid_postfix(type, content, static_cast<int>(contentLength), signature, &length, ecKey);
+    if (result <= 0) return result;
+    *signatureLength = length;
+    return 1;
+}
+
 int APS5_VABI EcVerify(LibreSsl3PkeyContext* context, const unsigned char* signature, std::size_t signatureLength,
     const unsigned char* content, std::size_t contentLength) {
     const auto* ecContext = static_cast<const EcKeyContext*>(context->data);
@@ -1581,7 +1607,7 @@ const LibreSsl3PkeyMethod EcMethod {
     nullptr,
     nullptr,
     nullptr,
-    nullptr,
+    &EcSign,
     nullptr,
     &EcVerify,
     nullptr,

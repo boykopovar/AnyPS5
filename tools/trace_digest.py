@@ -88,7 +88,7 @@ def allocation_text(record):
     return "Allocations / frees: " + ", ".join(f"{markdown_text(name)} {allocation_cell(pools[name])}" for name in allocation_pools([pools]))
 
 
-SUBMIT_CAUSES = ("label_deadline", "batch_cap", "guest_wait", "end_of_submission", "open_work", "other")
+SUBMIT_CAUSES = ("label_deadline", "batch_cap", "guest_wait", "end_of_submission", "open_work", "label_read", "other")
 
 
 def per_present_counts(record, field, required):
@@ -843,9 +843,10 @@ def validate_interval(record):
             raise ValueError(f"{field} must be an object")
         for name, value in values.items():
             interval_number(value, f"{field}.{name}")
-    counts = record.get("owned_draw_counts", {})
-    if not isinstance(counts, dict) or any(not isinstance(name, str) or type(value) is not int or value < 0 for name, value in counts.items()):
-        raise ValueError("owned_draw_counts must map names to non-negative integers")
+    for field in ("owned_draw_counts", "owned_storage_counts"):
+        counts = record.get(field, {})
+        if not isinstance(counts, dict) or any(not isinstance(name, str) or type(value) is not int or value < 0 for name, value in counts.items()):
+            raise ValueError(f"{field} must map names to non-negative integers")
     encoder = record.get("encoder", {})
     if not isinstance(encoder, dict):
         raise ValueError("encoder must be an object")
@@ -895,7 +896,8 @@ def digest_intervals(lines):
                "frame_ms": line["frame_ms"], "gpu_busy_ms_per_present": line["gpu_busy_ms_per_present"],
                "busiest_worker": {"thread": busiest[0], "pct": busiest[1]} if busiest else None,
                "top_phase": {"name": largest[0], "ms_per_frame": largest[1]} if largest else None,
-               "trace_dropped": line.get("trace_dropped", False), "owned_draw_counts": line.get("owned_draw_counts"), "encoder": line.get("encoder"),
+               "trace_dropped": line.get("trace_dropped", False), "owned_draw_counts": line.get("owned_draw_counts"),
+               "owned_storage_counts": line.get("owned_storage_counts"), "encoder": line.get("encoder"),
                "graphics_track": line.get("graphics_track"), "device_allocations": line.get("device_allocations"),
                "device_allocations_per_present": line.get("device_allocations_per_present"), "submits": line.get("submits"),
                "submits_per_present": submits_per_present(line), "gpu_write_waits": line.get("gpu_write_waits"),
@@ -936,11 +938,12 @@ def markdown_intervals(result):
         for index, row in enumerate(rows, 1):
             threads = row.get("thread_cpu_ms_per_present")
             lines.append(f"| {index} | " + " | ".join("-" if threads is None or name not in threads else f"{threads[name]:.1f}" for name in cpu_names) + " |")
-    count_names = sorted({name for row in rows for name in (row["owned_draw_counts"] or {})})
-    if count_names:
-        lines += ["", "| # | " + " | ".join(table_cell(name) for name in count_names) + " |", "|---|" + "---|" * len(count_names)]
-        for index, row in enumerate(rows, 1):
-            lines.append(f"| {index} | " + " | ".join(str(row["owned_draw_counts"].get(name, 0)) if row["owned_draw_counts"] is not None else "-" for name in count_names) + " |")
+    for field in ("owned_draw_counts", "owned_storage_counts"):
+        count_names = sorted({name for row in rows for name in (row[field] or {})})
+        if count_names:
+            lines += ["", "| # | " + " | ".join(table_cell(name) for name in count_names) + " |", "|---|" + "---|" * len(count_names)]
+            for index, row in enumerate(rows, 1):
+                lines.append(f"| {index} | " + " | ".join(str(row[field].get(name, 0)) if row[field] is not None else "-" for name in count_names) + " |")
     if any(row["encoder"] and any(row["encoder"].get(name) for name in ("posts", "commands", "waits", "wait_ms_per_frame")) for row in rows):
         lines += ["", "| # | encoder posts | commands | waits | wait ms/frame |", "|---|---|---|---|---|"]
         for index, row in enumerate(rows, 1):

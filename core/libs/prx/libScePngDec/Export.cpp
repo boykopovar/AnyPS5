@@ -776,23 +776,35 @@ int32_t APS5_VABI scePngDecCreate(const PngDecCreateParam* param, void* memoryAd
     if (memorySize < requiredMemory(localParam)) return SCE_PNG_DEC_ERROR_INVALID_SIZE;
     if (!handle) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
     const auto address = reinterpret_cast<std::uintptr_t>(memoryAddress);
+    if (address > UINTPTR_MAX - (HANDLE_ALIGNMENT - 1)) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
     const std::uintptr_t aligned = (address + HANDLE_ALIGNMENT - 1) & ~(HANDLE_ALIGNMENT - 1);
+    auto* context = reinterpret_cast<Context*>(aligned);
+    if (!GuestWritable_nid_no_patch(handle, sizeof(void*)) || !GuestWritable_nid_no_patch(context, sizeof(Context))) {
+        return SCE_PNG_DEC_ERROR_INVALID_ADDR;
+    }
+    Context prevContext{};
+    const bool hadPrevContext = CopyInPreservingErrno(&prevContext, context, sizeof(prevContext));
     Context localContext{};
-    localContext.self = reinterpret_cast<Context*>(aligned);
+    localContext.self = context;
     localContext.size = sizeof(PngDecCreateParam);
     localContext.attribute = localParam.attribute;
     localContext.maxImageWidth = (localParam.max_image_width + 7u) & ~7u;
     localContext.memorySize = requiredMemory(localParam) - 144u;
-    if (!CopyOutPreservingErrno(reinterpret_cast<void*>(aligned), &localContext, sizeof(localContext))) {
+    const auto rollbackContext = [context, hadPrevContext, &prevContext] {
+        const Context& restore = hadPrevContext ? prevContext : Context{};
+        if (!CopyOutPreservingErrno(context, &restore, sizeof(restore)) || !hadPrevContext) {
+            forgetStream(context);
+        }
+    };
+    if (!CopyOutPreservingErrno(context, &localContext, sizeof(localContext))) {
+        rollbackContext();
         return SCE_PNG_DEC_ERROR_INVALID_ADDR;
     }
-    auto* context = reinterpret_cast<Context*>(aligned);
-    forgetStream(context);
     if (!CopyOutPreservingErrno(handle, &context, sizeof(context))) {
-        Context cleared{};
-        CopyOutPreservingErrno(reinterpret_cast<void*>(aligned), &cleared, sizeof(cleared));
+        rollbackContext();
         return SCE_PNG_DEC_ERROR_INVALID_ADDR;
     }
+    forgetStream(context);
     return 0;
 }
 

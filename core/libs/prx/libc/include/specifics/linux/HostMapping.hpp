@@ -248,6 +248,79 @@ inline std::optional<Protection> FindProtection(std::uint64_t address, const cha
     return Protection{query.vma_end, (query.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) != 0};
 }
 
+inline bool WritableNoThrow(std::uint64_t address) noexcept {
+    if (QueryAvailable()) {
+        const int fd = MapsFd();
+        if (fd < 0) return false;
+        procmap_query query{};
+        query.size = sizeof(query);
+        query.query_addr = address;
+        if (ioctl(fd, PROCMAP_QUERY, &query) != 0) return false;
+        return (query.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) != 0;
+    }
+    const int fd = MapsFd();
+    if (fd < 0) return false;
+    char buffer[2048];
+    char line[1024];
+    std::size_t length = 0;
+    bool overflow = false;
+    const auto matches = [&]() noexcept -> bool {
+        if (length == 0) return false;
+        const auto digit = [](char value) noexcept -> int {
+            if (value >= '0' && value <= '9') return value - '0';
+            if (value >= 'a' && value <= 'f') return value - 'a' + 10;
+            if (value >= 'A' && value <= 'F') return value - 'A' + 10;
+            return -1;
+        };
+        std::size_t pos = 0;
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        bool any = false;
+        while (pos < length && line[pos] != '-') {
+            const int value = digit(line[pos++]);
+            if (value < 0) return false;
+            begin = (begin << 4) | static_cast<std::uint64_t>(value);
+            any = true;
+        }
+        if (!any || pos >= length || line[pos] != '-') return false;
+        ++pos;
+        any = false;
+        while (pos < length && line[pos] != ' ') {
+            const int value = digit(line[pos++]);
+            if (value < 0) return false;
+            end = (end << 4) | static_cast<std::uint64_t>(value);
+            any = true;
+        }
+        if (!any || pos >= length || line[pos] != ' ') return false;
+        ++pos;
+        if (pos + 2 >= length) return false;
+        if (address < begin || address >= end) return false;
+        return line[pos + 1] == 'w';
+    };
+    for (off_t offset = 0;;) {
+        const ssize_t got = ::pread(fd, buffer, sizeof(buffer), offset);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (got == 0) break;
+        offset += got;
+        for (ssize_t index = 0; index < got; ++index) {
+            const char value = buffer[index];
+            if (value == '\n') {
+                if (!overflow && matches()) return true;
+                length = 0;
+                overflow = false;
+            } else if (length < sizeof(line) - 1) {
+                line[length++] = value;
+            } else {
+                overflow = true;
+            }
+        }
+    }
+    return !overflow && matches();
+}
+
 template <typename Visit>
 void Walk(std::uint64_t begin, std::uint64_t end, const char* caller, Visit&& visit) {
     if (begin >= end) return;

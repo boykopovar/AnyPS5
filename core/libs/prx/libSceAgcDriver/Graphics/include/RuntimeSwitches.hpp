@@ -29,6 +29,7 @@ enum class RuntimeSwitch : std::size_t {
     NoAliasViews,
     NoTargetMemo,
     NoTargetMemoOverlapCache,
+    NoOwnedDrawSnapshots,
     ArmBlocks,
     NoStagePoolReuse,
     IndexInPlaceBehindWriter,
@@ -60,6 +61,7 @@ enum class RuntimeSwitch : std::size_t {
     NoHtileHiZAfterState,
     NoParallelTableCompare,
     NoTableCompareSkip,
+    NoJoinRetiresDirectImports,
     Count,
 };
 
