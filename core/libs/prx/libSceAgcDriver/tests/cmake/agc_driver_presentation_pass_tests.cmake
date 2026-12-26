@@ -37,8 +37,10 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME agc_driver_presentation_stretch COMMAND agc_driver_presentation_pass_tests --stretch)
     set_tests_properties(agc_driver_presentation_stretch PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;ANYPS5_ASPECT=stretch" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    add_test(NAME agc_driver_presentation_native COMMAND agc_driver_presentation_pass_tests --native)
+    set_tests_properties(agc_driver_presentation_native PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;ANYPS5_ASPECT=native" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     if(WIN32)
-        set_tests_properties(agc_driver_presentation_stretch PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_driver_presentation_stretch agc_driver_presentation_native PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()

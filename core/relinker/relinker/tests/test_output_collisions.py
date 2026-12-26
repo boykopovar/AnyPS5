@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -50,15 +51,28 @@ def case_sensitive(directory):
     return sensitive
 
 
-def metadata_case(case, windows):
+def param_sfo(title):
+    keys = b"TITLE\0TITLE_ID\0\0"
+    name = title.encode() + b"\0"
+    data = name + b"CUSA00000\0"
+    header = struct.pack("<4s4I", b"\0PSF", 0x101, 52, 52 + len(keys), 2)
+    entries = struct.pack("<2H3I", 0, 0x204, len(name), len(name), 0)
+    entries += struct.pack("<2H3I", 6, 0x204, 10, 10, len(name))
+    return header + entries + keys + data
+
+
+def metadata_case(case, windows, param_name="param.json"):
     command, outputs, inputs = prepare(case, windows)
     metadata = case / "sce_sys"
     metadata.mkdir(exist_ok=True)
     icon = metadata / "icon0.png"
-    param = metadata / "param.json"
+    param = metadata / param_name
     icon.write_bytes(png(1, 1))
-    param.write_text(json.dumps({"titleId": "PPSA00000", "defaultLanguage": "en-US",
-                                "localizedParameters": {"en-US": {"titleName": "Sample Title"}}}), encoding="utf-8")
+    if param_name == "param.sfo":
+        param.write_bytes(param_sfo("Sample Title"))
+    else:
+        param.write_text(json.dumps({"titleId": "PPSA00000", "defaultLanguage": "en-US",
+                                    "localizedParameters": {"en-US": {"titleName": "Sample Title"}}}), encoding="utf-8")
     for path in outputs.values():
         path.write_bytes(b"previous output")
     inputs.update({icon: icon.read_bytes(), param: param.read_bytes()})
@@ -83,9 +97,10 @@ def metadata_inputs(relinker, work):
         assert tree_snapshot(case) == before, case
 
     for windows in (False, True):
-        for name in (("icon0.png",) if windows else ("icon0.png", "param.json")):
+        for name in (("icon0.png",) if windows else ("icon0.png", "param.json", "param.sfo")):
+            param_name = "param.sfo" if name == "param.sfo" else "param.json"
             case = work / f"metadata-direct-{windows}-{name}"
-            command, _, _ = metadata_case(case, windows)
+            command, _, _ = metadata_case(case, windows, param_name)
             rejected(case, [*command[:-1], str(case / "sce_sys" / name)])
             checked += 1
             outputs = ("executable", "module", "registry", "module-registry", "needed", "module-needed")
@@ -93,7 +108,7 @@ def metadata_inputs(relinker, work):
             for alias in ("hardlink", "symlink"):
                 for output in outputs:
                     case = work / f"metadata-{windows}-{name}-{alias}-{output}"
-                    command, paths, _ = metadata_case(case, windows)
+                    command, paths, _ = metadata_case(case, windows, param_name)
                     destination = paths[output]
                     destination.unlink()
                     metadata = case / "sce_sys" / name

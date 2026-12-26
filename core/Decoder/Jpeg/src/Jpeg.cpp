@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <stdexcept>
 
 #define STB_IMAGE_STATIC
@@ -89,17 +90,9 @@ void toTurboFormat(PixelFormat format, int& pixelFormat, std::size_t& bytesPerPi
     throw std::invalid_argument("Jpeg: invalid pixel format");
 }
 
-bool decodeStbiInto(std::span<const std::uint8_t> jpeg, PixelFormat format, std::span<std::uint8_t> output,
-                    std::uint32_t pitch, std::uint32_t& outWidth, std::uint32_t& outHeight,
-                    std::uint32_t& outSourceChannels) {
-    int width = 0;
-    int height = 0;
-    int channels = 0;
-    const std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> decoded(
-        stbi_load_from_memory(jpeg.data(), static_cast<int>(jpeg.size()), &width, &height, &channels, 0),
-        stbi_image_free);
-    if (!decoded || width <= 0 || height <= 0 || (channels != 1 && channels != 3 && channels != 4)) return false;
-
+bool convertInto(const std::uint8_t* src, int width, int height, int channels, PixelFormat format,
+                 std::span<std::uint8_t> output, std::uint32_t pitch, std::uint32_t& outWidth, std::uint32_t& outHeight,
+                 std::uint32_t& outSourceChannels) {
     int unusedTjFormat = 0;
     std::size_t dstBpp = 0;
     toTurboFormat(format, unusedTjFormat, dstBpp);
@@ -107,7 +100,6 @@ bool decodeStbiInto(std::span<const std::uint8_t> jpeg, PixelFormat format, std:
     const std::size_t effectivePitch = pitch == 0 ? rowBytes : pitch;
     if (effectivePitch < rowBytes || output.size() < effectivePitch * static_cast<std::size_t>(height)) return false;
 
-    const std::uint8_t* src = decoded.get();
     for (int y = 0; y < height; ++y) {
         const std::uint8_t* srcRow = src + static_cast<std::size_t>(y) * static_cast<std::size_t>(width) * channels;
         std::uint8_t* dstRow = output.data() + static_cast<std::size_t>(y) * effectivePitch;
@@ -152,6 +144,19 @@ bool decodeStbiInto(std::span<const std::uint8_t> jpeg, PixelFormat format, std:
     return true;
 }
 
+bool decodeStbiInto(std::span<const std::uint8_t> jpeg, PixelFormat format, std::span<std::uint8_t> output,
+                    std::uint32_t pitch, std::uint32_t& outWidth, std::uint32_t& outHeight,
+                    std::uint32_t& outSourceChannels) {
+    int width = 0;
+    int height = 0;
+    int channels = 0;
+    const std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> decoded(
+        stbi_load_from_memory(jpeg.data(), static_cast<int>(jpeg.size()), &width, &height, &channels, 0),
+        stbi_image_free);
+    if (!decoded || width <= 0 || height <= 0 || (channels != 1 && channels != 3 && channels != 4)) return false;
+    return convertInto(decoded.get(), width, height, channels, format, output, pitch, outWidth, outHeight, outSourceChannels);
+}
+
 bool readTurboHeader(Handle& handle, std::span<const std::uint8_t> jpeg, const char* context, int& colorspace, int& width,
                      int& height) {
     if (tj3Set(handle, TJPARAM_STOPONWARNING, 1) < 0) {
@@ -162,6 +167,25 @@ bool readTurboHeader(Handle& handle, std::span<const std::uint8_t> jpeg, const c
     width = tj3Get(handle, TJPARAM_JPEGWIDTH);
     height = tj3Get(handle, TJPARAM_JPEGHEIGHT);
     return true;
+}
+
+std::optional<Image> decodeHalfWidthChroma(std::span<const std::uint8_t> jpeg) {
+    try {
+        Handle handle(TJINIT_DECOMPRESS);
+        int colorspace = 0;
+        int width = 0;
+        int height = 0;
+        if (!readTurboHeader(handle, jpeg, "Jpeg::Decode", colorspace, width, height) || colorspace != TJCS_YCbCr ||
+            tj3Get(handle, TJPARAM_SUBSAMP) != TJSAMP_422) {
+            return std::nullopt;
+        }
+        if (width <= 0 || height <= 0 || static_cast<std::int64_t>(width) * height > INT_MAX / 3) return std::nullopt;
+        return DecodeScaled(jpeg, 1);
+    } catch (const std::bad_alloc&) {
+        return std::nullopt;
+    } catch (const std::runtime_error&) {
+        return std::nullopt;
+    }
 }
 
 }  // namespace
@@ -229,7 +253,13 @@ bool DecodeInto(std::span<const std::uint8_t> jpeg, std::uint32_t denominator, P
         throw std::invalid_argument("Jpeg::DecodeScaled: the scale must be 1/1, 1/2, 1/4 or 1/8");
     }
     if (jpeg.empty() || jpeg.size() > INT_MAX) return false;
-    if (denominator == 1) return decodeStbiInto(jpeg, format, output, pitch, outWidth, outHeight, outSourceChannels);
+    if (denominator == 1) {
+        if (const auto image = decodeHalfWidthChroma(jpeg)) {
+            return convertInto(image->pixels.data(), static_cast<int>(image->width), static_cast<int>(image->height),
+                               static_cast<int>(image->channels), format, output, pitch, outWidth, outHeight, outSourceChannels);
+        }
+        return decodeStbiInto(jpeg, format, output, pitch, outWidth, outHeight, outSourceChannels);
+    }
 
     Handle handle(TJINIT_DECOMPRESS);
     int colorspace = 0;
@@ -331,6 +361,7 @@ std::optional<Header> ParseHeader(std::span<const std::uint8_t> jpeg) {
 
 std::optional<Image> Decode(std::span<const std::uint8_t> jpeg) {
     if (jpeg.empty() || jpeg.size() > INT_MAX) return std::nullopt;
+    if (auto image = decodeHalfWidthChroma(jpeg)) return image;
 
     int width = 0;
     int height = 0;

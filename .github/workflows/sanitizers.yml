@@ -61,13 +61,13 @@ jobs:
       - name: Install the build and test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ninja-build libx11-dev libxext-dev libxrandr-dev libasound2-dev libpulse-dev mesa-vulkan-drivers
+          sudo apt-get install -y --no-install-recommends ninja-build libx11-dev libxext-dev libxrandr-dev libudev-dev libasound2-dev libpulse-dev mesa-vulkan-drivers
       - name: Free disk space for the sanitizer build
         run: |
           df -h /
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
-      - uses: hendrikmuhs/ccache-action@v1.2.27
+      - uses: hendrikmuhs/ccache-action@v1.2.28
         with:
           key: sanitizers
           max-size: 2G

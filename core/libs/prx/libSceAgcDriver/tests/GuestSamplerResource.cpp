@@ -1,6 +1,7 @@
 #include "GraphicsTests.hpp"
 #include "AllocationCounter.hpp"
 #include "Optimization/DescriptorBindingBuilder.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestSamplerResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
 #include <array>
@@ -656,7 +657,7 @@ void RunGuestSamplerResourceTests() {
     result = DecodeSamplerResource(pack(nearest));
     Require(result.magFilter == VK_FILTER_NEAREST && result.minFilter == VK_FILTER_NEAREST, "filter 0 must decode to nearest");
     Require(result.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST, "mip filter 0 must decode to nearest mipmap mode");
-    Require(result.minLod == 0.0f && result.maxLod == 1.0f / 256.0f, "disabled mip filtering must hold the level at the base while its LOD range still reaches minification");
+    Require(result.minLod == 0.0f && result.maxLod == 0.25f, "disabled mip filtering must hold the level at the base while its LOD range still reaches minification");
     Fields nearestHeld = nearest;
     nearestHeld.maxLodRaw = 0;
     result = DecodeSamplerResource(pack(nearestHeld));
@@ -665,12 +666,12 @@ void RunGuestSamplerResourceTests() {
     nearestMinified.xyMinFilter = 1;
     nearestMinified.minLodRaw = 0x200;
     result = DecodeSamplerResource(pack(nearestMinified));
-    Require(result.magFilter == VK_FILTER_NEAREST && result.minFilter == VK_FILTER_LINEAR && result.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST && result.minLod == 1.0f / 256.0f && result.maxLod == 1.0f / 256.0f, "disabled mip filtering with a MIN_LOD above 0 must stay minified at the base level");
+    Require(result.magFilter == VK_FILTER_NEAREST && result.minFilter == VK_FILTER_LINEAR && result.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST && result.minLod == 0.25f && result.maxLod == 0.25f, "disabled mip filtering with a MIN_LOD above 0 must stay minified at the base level");
     Fields nearestInverted = nearest;
     nearestInverted.minLodRaw = 0x200;
     nearestInverted.maxLodRaw = 0x100;
     result = DecodeSamplerResource(pack(nearestInverted));
-    Require(result.minLod == 1.0f / 256.0f && result.maxLod == 1.0f / 256.0f, "disabled mip filtering with MIN_LOD past MAX_LOD must stay minified at the base level");
+    Require(result.minLod == 0.25f && result.maxLod == 0.25f, "disabled mip filtering with MIN_LOD past MAX_LOD must stay minified at the base level");
 
     Fields addressModes = base;
     addressModes.clampX = 0;
@@ -926,6 +927,12 @@ void RunGuestSamplerResourceTests() {
     anisoOverride.xyMinFilter = 3;
     const auto linearPlain = DecodeSamplerResource(*SingleLevelSamplerWords(pack(anisoOverride), true, false));
     Require(!linearPlain.anisotropyEnable && linearPlain.magFilter == VK_FILTER_LINEAR && linearPlain.minFilter == VK_FILTER_LINEAR, "ANISO_OVERRIDE did not keep linear filtering");
+    {
+        const ShaderRecompiler::ScopedGcnGuestShadersOverride gcn(true);
+        Require(!SingleLevelSamplerWords(pack(anisoOverride), true, false).has_value(), "DISABLE_LSB_CEIL of a GCN S# removed anisotropy as ANISO_OVERRIDE");
+        Require(!SingleLevelSamplerWords(pack(anisoOverride), true, true).has_value(), "DISABLE_LSB_CEIL of a GCN S# changed a sampler of single-level and mipmapped images");
+    }
+    Require(SingleLevelSamplerWords(pack(anisoOverride), true, false).has_value(), "the GCN S# case left ANISO_OVERRIDE disabled for RDNA2 samplers");
 
     Fields badBlendZero = base;
     badBlendZero.blendZeroPrt = true;

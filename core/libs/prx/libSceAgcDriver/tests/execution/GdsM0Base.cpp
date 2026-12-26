@@ -60,6 +60,25 @@ alignas(256) auto Add64Code = std::to_array<std::uint32_t>({
     0xbf810000,
 });
 
+constexpr std::uint32_t Exchanged = 5000;
+constexpr std::uint32_t Disabled = 6000;
+
+constexpr auto CondxchgCode(std::uint32_t base) {
+    return std::to_array<std::uint32_t>({
+        0x7e020280,
+        0x7e0402ff, 0x80000000u | Exchanged,
+        0x7e0602ff, Disabled,
+        0xbefc03ff, (base << 16u) | Size,
+        0xd9fa0008, 0x04000201,
+        0xbf8cc07f,
+        0xe0702000, 0x80000400,
+        0xbf810000,
+    });
+}
+
+alignas(256) auto CondxchgZeroCode = CondxchgCode(0);
+alignas(256) auto CondxchgBaseCode = CondxchgCode(Base);
+
 struct Workgroup {
     std::uint32_t threads;
     std::uint32_t waveSize;
@@ -153,6 +172,23 @@ void CheckAdd64(AgcDriver::QueueState& queue, const Workgroup& workgroup) {
     Require(atZero == Canaries, what + ": GDS at address 0 + offset holds " + Words4(atZero) + ", expected the untouched " + Words4(Canaries));
 }
 
+void CheckCondxchg(AgcDriver::QueueState& queue, const Workgroup& workgroup, std::uint32_t base) {
+    const auto what = workgroup.Name() + " ds_condxchg32_rtn_b64 gds with M0 base " + std::to_string(base);
+    auto atBase = Starts;
+    auto atZero = Canaries;
+    auto& target = base == 0 ? atZero : atBase;
+    const auto start = target[2];
+    target[2] = Exchanged;
+    const auto baseWords = ReadWords(queue, Base);
+    Require(baseWords == atBase, what + ": GDS at " + std::to_string(Base) + " holds " + Words4(baseWords) + ", expected " + Words4(atBase));
+    const auto zeroWords = ReadWords(queue, 0);
+    Require(zeroWords == atZero, what + ": GDS at 0 holds " + Words4(zeroWords) + ", expected " + Words4(atZero));
+    const auto lanes = std::span(Output).first(workgroup.threads);
+    const auto first = std::count(lanes.begin(), lanes.end(), start);
+    const auto later = std::count(lanes.begin(), lanes.end(), Exchanged);
+    Require(first == 1 && later == static_cast<std::ptrdiff_t>(workgroup.threads) - 1, what + ": " + std::to_string(first) + " lanes returned " + std::to_string(start) + " and " + std::to_string(later) + " returned " + std::to_string(Exchanged) + ", expected 1 and " + std::to_string(workgroup.threads - 1));
+}
+
 void CheckRead(const Workgroup& workgroup) {
     const auto what = workgroup.Name() + " ds_read_b32 gds with M0 base " + std::to_string(Base);
     for (std::uint32_t lane = 0; lane < workgroup.threads; ++lane) {
@@ -183,6 +219,14 @@ int main() {
             SetWords(queue, 0, Canaries);
             Run(*device, workgroup, ReadCode);
             CheckRead(workgroup);
+            SetWords(queue, Base, Starts);
+            SetWords(queue, 0, Canaries);
+            Run(*device, workgroup, CondxchgZeroCode);
+            CheckCondxchg(queue, workgroup, 0);
+            SetWords(queue, Base, Starts);
+            SetWords(queue, 0, Canaries);
+            Run(*device, workgroup, CondxchgBaseCode);
+            CheckCondxchg(queue, workgroup, Base);
             if (!int64Atomics) continue;
             SetWords(queue, Base, Starts);
             SetWords(queue, 0, Canaries);

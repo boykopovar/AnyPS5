@@ -192,6 +192,14 @@ function progressPhase({ phaseKey, phase, stage, appCount, appIndex }) {
   return appCount > 1 ? translate(locale, "appProgress", { index: appIndex + 1, count: appCount, phase: text }) : text;
 }
 
+function clearProgress() {
+  progressState = null;
+  $("phase").textContent = "";
+  $("current-file").textContent = "";
+  $("percent").textContent = "";
+  $("progress").removeAttribute("value");
+}
+
 function renderProgress() {
   if (!progressState) return;
   const { fileKey, fileValues } = progressState;
@@ -247,7 +255,7 @@ function renderError() {
   errorState.renderedLocale = locale;
 }
 
-async function fail(value, { keepInspection = false, patchError = false } = {}) {
+async function fail(value, { keepInspection = false, patchError = false, input } = {}) {
   if (failing) return;
   failing = true;
   errorState = {
@@ -257,13 +265,13 @@ async function fail(value, { keepInspection = false, patchError = false } = {}) 
     progress: progressState,
     context: {
       phase: $("phase").textContent,
-      input: $("current-file").textContent,
+      input: input ?? $("current-file").textContent,
       target: document.querySelector('input[name="target"]:checked').value,
       release,
-      log: logs
+      log: logs.slice()
     }
   };
-  progressState = null;
+  clearProgress();
   if (keepInspection) {
     $("status").hidden = true;
     $("error").hidden = false;
@@ -281,7 +289,10 @@ async function fail(value, { keepInspection = false, patchError = false } = {}) 
   working = true;
   selectedInputs = [];
   summaries = [];
+  inspectionWarnings = [];
   inspectionComplete = false;
+  logs = [];
+  $("log").textContent = "";
   $("patch").value = "";
   patchRead = undefined;
   const transaction = outputTransaction;
@@ -298,9 +309,10 @@ async function fail(value, { keepInspection = false, patchError = false } = {}) 
   const activeSink = sink;
   sink = null;
   errorState.appended = await abortAndDiscardOutput(transaction, activeSink, locale);
-  progressState = null;
+  clearProgress();
   $("error").hidden = false;
   $("status").hidden = true;
+  delete $("status").dataset.inspectionComplete;
   const restoreFocus = document.activeElement === $("cancel");
   $("cancel").hidden = true;
   $("drop").hidden = false;
@@ -340,7 +352,7 @@ async function onMessage({ data }, currentWorker) {
       summaries[data.index] = data.summary;
     } else if (data.type === "inspection-complete") {
       const restoreFocus = document.activeElement === $("cancel");
-      progressState = null;
+      clearProgress();
       inspectionComplete = true;
       working = false;
       $("selection").hidden = false;
@@ -422,6 +434,9 @@ async function onMessage({ data }, currentWorker) {
       selectedInputs = [];
       summaries = [];
       inspectionComplete = false;
+      clearProgress();
+      logs = [];
+      $("log").textContent = "";
       $("patch").value = "";
       patchRead = undefined;
       worker.terminate();
@@ -459,7 +474,7 @@ function renderResult() {
 async function selectInputs(inputs) {
   if (working || !supported || !inputs.length) return;
   if (inputs.some(input => !input.files && !input.name.toLowerCase().endsWith(".zip")) || (inputs.length > 1 && inputs.some(input => input.files))) {
-    await fail(() => translate(locale, "batchZipOnly"));
+    await fail(() => translate(locale, "batchZipOnly"), { input: inputs.map(item => item.name).filter(Boolean).join(", ") });
     return;
   }
   worker?.terminate();
@@ -490,7 +505,10 @@ async function selectInputs(inputs) {
     worker = currentWorker;
     currentWorker.onmessage = event => onMessage(event, currentWorker);
     currentWorker.onerror = event => {
-      if (currentWorker === worker) return fail(event.message || (() => translate(locale, "workerStopped")));
+      if (currentWorker === worker) return fail(event?.message || (() => translate(locale, "workerStopped")));
+    };
+    currentWorker.onmessageerror = () => {
+      if (currentWorker === worker) return fail(() => translate(locale, "workerStopped"));
     };
     currentWorker.postMessage({ type: "inspect", inputs, locale });
     loadReleaseInfo();
@@ -510,8 +528,16 @@ $("change").onclick = () => {
   if (downloadUrl) { URL.revokeObjectURL(downloadUrl); downloadUrl = null; }
   selectedInputs = [];
   summaries = [];
+  inspectionWarnings = [];
   inspectionComplete = false;
+  completedResult = undefined;
+  errorState = null;
+  releaseFailure = undefined;
+  clearProgress();
+  logs = [];
+  $("log").textContent = "";
   $("status").hidden = true;
+  delete $("status").dataset.inspectionComplete;
   $("file").value = "";
   $("folder").value = "";
   $("patch").value = "";
@@ -629,12 +655,12 @@ $("convert").onclick = async () => {
   if ($("convert").disabled) return;
   const selectedPatch = selectedInputs.length === 1 ? $("patch").files?.[0] : undefined;
   if (selectedPatch && selectedPatch.size > PATCH_LIMIT) {
-    await fail(() => translate(locale, "patchTooLarge"), { keepInspection: true, patchError: true });
+    await fail(() => translate(locale, "patchTooLarge"), { keepInspection: true, patchError: true, input: selectedPatch.name });
     return;
   }
   const patchFile = patchRead?.source === selectedPatch ? patchRead?.file : undefined;
   if (selectedPatch && !patchFile) {
-    await fail(() => translate(locale, "patchReadError"), { keepInspection: true, patchError: true });
+    await fail(() => translate(locale, "patchReadError"), { keepInspection: true, patchError: true, input: selectedPatch.name });
     return;
   }
   const currentWorker = worker;
@@ -757,5 +783,9 @@ function loadReleaseInfo() {
     update();
   }).finally(() => { if (version === releaseVersion) releaseRequest = null; });
 }
+
+window.addEventListener?.("beforeunload", event => {
+  if (working) event.preventDefault();
+});
 
 if (supported) loadReleaseInfo();

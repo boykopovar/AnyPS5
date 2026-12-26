@@ -65,6 +65,20 @@ alignas(256) constexpr std::array<std::uint32_t, 12> VertexGatherRed{
     0x80010601, 0xf80008cf, 0x09080706, 0xbf810000,
 };
 alignas(256) constexpr std::array<std::uint32_t, 5> PixelCode{0x7e0002f2u, 0x7e020280u, 0xf800180fu, 0x00010100u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 10> OffsetGatherRed{
+    0x34020084, 0xe0381000, 0x80000201, 0xbf8c3f70, 0xf15c0110, 0x00820602, 0xbf8c3f70, 0xe0781000,
+    0x80010601, 0xbf810000,
+};
+alignas(256) constexpr std::array<std::uint32_t, 10> OffsetGatherAlpha{
+    0x34020084, 0xe0381000, 0x80000201, 0xbf8c3f70, 0xf15c0810, 0x00820602, 0xbf8c3f70, 0xe0781000,
+    0x80010601, 0xbf810000,
+};
+alignas(256) constexpr std::array<std::uint32_t, 12> OffsetVertexGatherRed{
+    0x34020a84, 0xe0381000, 0x80000201, 0xbf8c3f70, 0xf15c0110, 0x00820602, 0xbf8c3f70, 0xe0781000,
+    0x80010601, 0xf80008cf, 0x09080706, 0xbf810000,
+};
+constexpr std::array<int, 11> Offsets{0, 1, -1, 10, -32, 31, -7, 9, 3, -3, -17};
+constexpr std::uint32_t OffsetUnusedBits = 0xffc0c0c0u;
 constexpr std::uint32_t TargetExtent = 64u;
 alignas(256) std::array<std::byte, TargetExtent * TargetExtent * 4u> Pixels{};
 
@@ -101,6 +115,7 @@ struct Variant {
     bool vertex = false;
     bool null = false;
     SamplerState other{Same(2)};
+    bool offset = false;
 };
 
 std::array<std::uint32_t, 8> TextureDescriptor(const Volume& volume) {
@@ -153,16 +168,27 @@ void FillTexels(const Volume& volume) {
     }
 }
 
+std::array<int, 3> TexelOffset(std::uint32_t tid) {
+    return {Offsets[tid % Offsets.size()], Offsets[(tid * 3u + 4u) % Offsets.size()], Offsets[(tid * 5u + 7u) % Offsets.size()]};
+}
+
+std::uint32_t OffsetWord(std::uint32_t tid) {
+    std::uint32_t word = (tid & 1u) != 0u ? OffsetUnusedBits : 0u;
+    const auto offset = TexelOffset(tid);
+    for (std::uint32_t axis = 0; axis < 3u; ++axis) word |= (static_cast<std::uint32_t>(offset[axis]) & 0x3fu) << (axis * 8u);
+    return word;
+}
+
 float Position(std::uint32_t index, std::uint32_t extent) {
     return Positions[index] + static_cast<float>(PositionExtents[index] * static_cast<int>(extent));
 }
 
-void FillInput(const Volume& volume, Inputs inputs) {
+void FillInput(const Volume& volume, Inputs inputs, bool offset) {
     const auto width = std::max(volume.width >> volume.baseLevel, 1u);
     const auto height = std::max(volume.height >> volume.baseLevel, 1u);
     const auto depth = std::max(volume.depth >> volume.baseLevel, 1u);
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
-        Input[tid * 4u + 0u] = 0u;
+        Input[tid * 4u + 0u] = offset ? OffsetWord(tid) : 0u;
         Input[tid * 4u + 1u] = std::bit_cast<std::uint32_t>(Position(tid % 20u, width) / static_cast<float>(width));
         Input[tid * 4u + 2u] = std::bit_cast<std::uint32_t>(Position((tid * 7u + 3u) % 20u, height) / static_cast<float>(height));
         Input[tid * 4u + 3u] = std::bit_cast<std::uint32_t>((Position((tid * 11u + 5u) % 20u, depth) + 0.5f) / static_cast<float>(depth));
@@ -201,7 +227,7 @@ std::array<std::optional<int>, 2> Footprint(int first, int extent, std::uint32_t
     const int pinned = std::clamp(low, -1, extent - 1);
     std::array<std::optional<int>, 2> result;
     for (std::size_t index = 0; index < 2u; ++index) {
-        const int effective = pinned + sources[index] - low;
+        const int effective = pinned == low ? sources[index] : pinned + static_cast<int>(index);
         if (effective >= 0 && effective < extent) result[index] = effective;
     }
     return result;
@@ -209,10 +235,10 @@ std::array<std::optional<int>, 2> Footprint(int first, int extent, std::uint32_t
 
 float Reduced(float coordinate, std::uint32_t clamp) {
     if (std::isnan(coordinate)) return 0.0f;
-    if (std::isinf(coordinate)) coordinate = coordinate < 0.0f ? -4.0f : 4.0f;
+    if (std::isinf(coordinate)) coordinate = coordinate < 0.0f ? -64.0f : 64.0f;
     if (clamp == 0u) return coordinate - std::floor(coordinate);
     if (clamp == 1u) return coordinate - 2.0f * std::floor(coordinate * 0.5f);
-    return std::clamp(coordinate, -4.0f, 4.0f);
+    return std::clamp(coordinate, -64.0f, 64.0f);
 }
 
 int Snapped(float coordinate, int extent, int offset, std::uint32_t clamp) {
@@ -240,9 +266,10 @@ std::array<std::uint32_t, 4> Expected(std::uint32_t tid, const Variant& variant)
     const float v = std::bit_cast<float>(Input[tid * 4u + 2u]);
     const float r = std::bit_cast<float>(Input[tid * 4u + 3u]);
     const auto& clamp = variant.sampler.clamp;
-    const auto columns = Footprint(Snapped(u, width, 128, clamp[0]), width, clamp[0]);
-    const auto rows = Footprint(Snapped(v, height, 128, clamp[1]), height, clamp[1]);
-    const auto slice = Single(Snapped(r, depth, 0, clamp[2]), depth, (clamp[2] & 6u) == 4u ? (clamp[2] & 1u) | 2u : clamp[2]);
+    const auto offset = variant.offset ? TexelOffset(tid) : std::array<int, 3>{};
+    const auto columns = Footprint(Snapped(u, width, 128, clamp[0]) + offset[0], width, clamp[0]);
+    const auto rows = Footprint(Snapped(v, height, 128, clamp[1]) + offset[1], height, clamp[1]);
+    const auto slice = Single(Snapped(r, depth, 0, clamp[2]) + offset[2], depth, (clamp[2] & 6u) == 4u ? (clamp[2] & 1u) | 2u : clamp[2]);
     const auto value = [&](std::size_t column, std::size_t row) {
         if (!columns[column] || !rows[row] || !slice) return BorderValue(variant);
         return Channel(variant, Texel(volume, level, static_cast<std::uint32_t>(*columns[column]), static_cast<std::uint32_t>(*rows[row]), static_cast<std::uint32_t>(*slice)));
@@ -336,7 +363,7 @@ void RequireNoSignedRemainder(std::span<const std::uint32_t> words, const std::s
 
 void Dispatch(AgcDriver::VulkanDevice& device, const Variant& variant) {
     FillTexels(variant.volume);
-    FillInput(variant.volume, variant.inputs);
+    FillInput(variant.volume, variant.inputs, variant.offset);
     Output.fill(-1.0f);
     if (variant.vertex) {
         Draw(device, variant);
@@ -391,7 +418,7 @@ void RequireNoDivisionByImageSize(std::span<const std::uint32_t> words, const st
 void RunNull(AgcDriver::VulkanDevice& device, Variant variant) {
     variant.null = true;
     if (!variant.vertex) {
-        FillInput(variant.volume, variant.inputs);
+        FillInput(variant.volume, variant.inputs, variant.offset);
         const auto result = Compile(device, variant);
         RequireNoDivisionByImageSize(result.spirv.Words(), variant.name);
     }
@@ -437,6 +464,24 @@ int main() {
         Run(*device, {GatherRed, 0, {8, 4, 4, 1, 1}, {Same(0)}, "3D gather of red reads the base level"});
         Run(*device, {GatherRed, 0, {WideWidth, 2, 2}, {Same(2)}, "3D gather of red from a 241 texel wide volume at 1/256 texel boundaries"});
         Run(*device, {GatherRed, 0, {8, 4, 4, 0, 0, BlueGreenRedAlpha}, {Same(1)}, "3D gather of red through a blue-green-red-alpha swizzle"});
+        const auto offsetVariant = [&](std::span<const std::uint32_t> code, std::uint32_t channel, const Volume& volume, const SamplerState& sampler, const std::string& name, bool vertex = false) {
+            return Variant{code, channel, volume, sampler, name, Inputs::Positions, vertex, false, {Same(2)}, true};
+        };
+        const std::array<Volume, 5> offsetVolumes{cube, odd, Volume{1, 1, 1}, Volume{2, 2, 2}, Volume{3, 1, 5}};
+        for (std::uint32_t clamp = 0; clamp < 8u; ++clamp) {
+            for (const auto& volume : offsetVolumes) {
+                const auto suffix = std::to_string(volume.width) + "x" + std::to_string(volume.height) + "x" + std::to_string(volume.depth) + " volume, " + clampNames[clamp];
+                Run(*device, offsetVariant(OffsetGatherRed, 0, volume, {Same(clamp), 2}, "3D offset gather of red from a " + suffix));
+            }
+            Run(*device, offsetVariant(OffsetGatherAlpha, 3, odd, {Same(clamp), 1}, std::string("3D offset gather of alpha, ") + clampNames[clamp]));
+        }
+        for (const auto& clamps : mixed) {
+            const auto suffix = std::string(clampNames[clamps[0]]) + " / " + clampNames[clamps[1]] + " / " + clampNames[clamps[2]];
+            Run(*device, offsetVariant(OffsetGatherRed, 0, odd, {clamps, 2}, "3D offset gather of red with per-axis modes " + suffix));
+            Run(*device, offsetVariant(OffsetVertexGatherRed, 0, odd, {clamps, 2}, "vertex shader 3D offset gather of red with per-axis modes " + suffix, true));
+        }
+        Run(*device, offsetVariant(OffsetGatherRed, 0, {8, 4, 4, 1, 1}, {Same(0)}, "3D offset gather of red steps in texels of the base level"));
+        RunNull(*device, offsetVariant(OffsetGatherRed, 0, cube, {Same(0)}, "3D offset gather of red from a null image descriptor"));
         RunNull(*device, {GatherRed, 0, cube, {Same(0)}, "3D gather of red from a null image descriptor, wrap"});
         RunNull(*device, {VertexGatherRed, 0, cube, {Same(1)}, "vertex shader 3D gather of red from a null image descriptor, mirror", Inputs::Positions, true});
         std::puts("image 3D gather tests passed");

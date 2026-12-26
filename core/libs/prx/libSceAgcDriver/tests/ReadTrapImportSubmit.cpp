@@ -1,4 +1,4 @@
-#include "prx/libSceAgcDriver/Execution/include/ReadTrapsOverHostPointerImports.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MemoryPolicy.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -436,7 +436,7 @@ int main() {
     try {
         Gpu gpu;
         int ran = 0;
-        if (!gpu.hostPointer || !AgcDriver::ReadTrapsOverHostPointerImportsUsable(gpu.driver)) {
+        if (!gpu.hostPointer || !AgcDriver::Graphics::ChooseMemoryPolicy({.driver = gpu.driver, .hostPointerImport = true}).readTrapsOverHostPointerImports) {
             std::printf("host pointer import: not run, this driver keeps label read traps off host pointer imports\n");
         } else if (HostPointerImport(gpu)) {
             ++ran;

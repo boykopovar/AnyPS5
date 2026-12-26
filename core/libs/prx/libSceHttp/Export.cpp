@@ -91,7 +91,10 @@ public:
         const auto now = std::chrono::steady_clock::now();
         if (deadline <= now) return;
         const auto milliseconds = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
-        if (!SleepConditionVariableSRW(&native, &lock.mutex()->native, static_cast<DWORD>(milliseconds), 0) &&
+        const DWORD waitMs = milliseconds >= static_cast<decltype(milliseconds)>(INFINITE - 1)
+            ? INFINITE - 1
+            : static_cast<DWORD>(milliseconds);
+        if (!SleepConditionVariableSRW(&native, &lock.mutex()->native, waitMs, 0) &&
             GetLastError() != ERROR_TIMEOUT)
             throw std::runtime_error("libSceHttp: native condition wait failed");
 #else

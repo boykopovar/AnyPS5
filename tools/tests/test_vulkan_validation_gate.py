@@ -424,6 +424,76 @@ class IntegrationTests(FixtureTests):
             self.assertTrue((self.root / "evidence" / side / "iteration-1.xml").is_file())
 
 
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        baseline = self.source("base-pipe")
+        candidate = self.source("head-pipe")
+        output = self.root / "evidence"
+        arguments = ["--baseline", str(baseline[0]), baseline[1], "--candidate", str(candidate[0]), candidate[1],
+                     "--output", str(output), "--target", "fixture", "--tests", ".*", "--gpu", "fixture"]
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        stream = os.fdopen(write_fd, "w", encoding="utf-8")
+        errors = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(errors):
+                code = gate.main(arguments)
+            stream.close()
+            self.assertEqual(code, 0, errors.getvalue())
+            self.assertNotIn("Traceback", errors.getvalue())
+        finally:
+            if not stream.closed:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = gate.sys.stdout
+        try:
+            gate.sys.stdout = None
+            gate.write_stdout("output")
+        finally:
+            gate.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = gate.sys.stdout
+        try:
+            broken = BrokenPipe()
+            gate.sys.stdout = broken
+            with unittest.mock.patch.object(gate.os, "open", side_effect=OSError(24, "too many open files")):
+                gate.write_stdout("output")
+            self.assertIsNot(gate.sys.stdout, broken)
+            gate.sys.stdout.flush()
+        finally:
+            gate.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = gate.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            gate.sys.stdout = broken
+            with unittest.mock.patch.object(gate.os, "open", return_value=devnull), \
+                    unittest.mock.patch.object(gate.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                gate.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(gate.sys.stdout, broken)
+            gate.sys.stdout.flush()
+        finally:
+            gate.sys.stdout = original
+
+
 class ValidationTests(FixtureTests):
     def test_ctest_success_with_validation_errors_is_a_gate_failure(self):
         code, report = self.execute(self.source("base"), self.source("head", "Validation Error: [ VUID-Fixture-00001 ] synthetic"), "--repeat", "1")

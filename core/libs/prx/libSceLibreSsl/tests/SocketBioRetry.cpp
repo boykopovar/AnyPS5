@@ -27,6 +27,36 @@ int Receive(LibreSsl::Bio* bio, char* output) {
     }
 }
 
+void SslSocketBio(int descriptor) {
+    LibreSslCtx* context = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+    LibreSslSsl* ssl = SSL_new_nid_postfix(context);
+    Require(ssl != nullptr && SSL_set_fd_nid_postfix(ssl, descriptor) == 1, "SSL_set_fd takes the socket");
+    auto* bio = static_cast<LibreSsl::Bio*>(SSL_get_rbio_nid_postfix(ssl));
+    char output = 0;
+    Require(bio->method->read(bio, &output, 1) == -1 && bio->flags == 0x9, "an empty SSL_set_fd socket advertises retry-read");
+    Require(BIO_write_nid_postfix(bio, "w", 1) == 1 && bio->flags == 0, "BIO_write sends through the SSL_set_fd socket");
+    Require(Receive(bio, &output) == 1 && output == 'w', "the SSL_set_fd socket receives the written byte");
+    Require(BIO_puts_nid_postfix(bio, "p") == 1, "BIO_puts sends through the SSL_set_fd socket");
+    Require(Receive(bio, &output) == 1 && output == 'p', "the SSL_set_fd socket receives the string");
+    SSL_free_nid_postfix(ssl);
+
+    ssl = SSL_new_nid_postfix(context);
+    Require(ssl != nullptr && SSL_set_fd_nid_postfix(ssl, descriptor) == 1, "SSL_free leaves the socket open");
+    bio = static_cast<LibreSsl::Bio*>(SSL_get_rbio_nid_postfix(ssl));
+    Require(BIO_write_nid_postfix(bio, "o", 1) == 1 && Receive(bio, &output) == 1 && output == 'o', "the socket still works after SSL_free");
+    SSL_free_nid_postfix(ssl);
+
+    const int owned = sceNetSocket("ssl-owned", 2, 2, 0);
+    Require(owned >= 0, "create the owned socket");
+    ssl = SSL_new_nid_postfix(context);
+    Require(ssl != nullptr && SSL_set_fd_nid_postfix(ssl, owned) == 1, "SSL_set_fd takes the owned socket");
+    bio = static_cast<LibreSsl::Bio*>(SSL_get_rbio_nid_postfix(ssl));
+    Require(BIO_ctrl_nid_postfix(bio, 9, 1, nullptr) == 1, "set the close flag");
+    SSL_free_nid_postfix(ssl);
+    Require(sceNetSocketClose(owned) != 0, "SSL_free closed the socket its BIO owned");
+    SSL_CTX_free_nid_postfix(context);
+}
+
 } // namespace
 
 int main() {
@@ -54,6 +84,7 @@ int main() {
     *sceNetErrnoLoc() = 35;
     bio->flags |= 0xa;
     Require(Receive(bio, &output) == 0 && bio->flags == 0x4000, "zero-byte receive ignores stale EAGAIN");
+    SslSocketBio(descriptor);
     Require(sceNetSocketClose(descriptor) == 0, "close underlying descriptor");
     bio->flags |= 0x9;
     Require(bio->method->write(bio, "x", 1) == -1 && bio->flags == 0x4000, "terminal write failure clears retry");

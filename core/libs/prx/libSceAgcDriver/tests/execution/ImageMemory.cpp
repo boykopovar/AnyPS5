@@ -572,7 +572,7 @@ bool CachePressure(Context context, Hooks& native) {
         Require(smallPressure.released == blockBytes, "image memory: cache reclamation reported image bytes instead of one whole reclaimable block");
         Require(std::all_of(evicted.begin(), evicted.end(), [](const auto& image) { return image.expired(); }), "image memory: releasing a shared block left one of its cache-only textures alive");
         const auto recoveredMemory = native.BindingOf(native.ImageOf(made->View())).memory;
-        const auto deviceBudget = BufferPool::DeviceBudget(context.memory, nullptr, context.integratedGpu);
+        const auto deviceBudget = BufferPool::DeviceBudget(context.memory, nullptr, context.memoryPolicy.stagingPoolInSystemMemory);
         const auto imageBudget = BufferPool::ImageBudget(deviceBudget);
         if (blockBytes <= std::min(deviceBudget, imageBudget)) {
             Require(recoveredMemory == reclaimMemory, "image memory: a recovered small image did not reuse the cache's returned block");

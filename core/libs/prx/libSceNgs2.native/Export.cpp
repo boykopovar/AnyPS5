@@ -495,6 +495,7 @@ int APS5_VABI sceNgs2ModuleArrayEnumItems(const void* array, void* out, std::uin
             std::memcpy(&baseSkip, header.data() + 0x10, sizeof(baseSkip));
             offset += static_cast<std::size_t>(baseSkip) * itemSize;
         }
+        if (toCopy > std::vector<std::uint8_t>().max_size() / itemSize) return static_cast<int>(count);
         std::vector<std::uint8_t> buffer(static_cast<std::size_t>(toCopy) * itemSize);
         if (ReadGuestBytes(buffer.data(), static_cast<const std::uint8_t*>(array) + offset, buffer.size())) {
             WriteGuestBytes(out, buffer.data(), buffer.size());
@@ -513,6 +514,7 @@ int APS5_VABI sceNgs2ModuleQueueEnumItems(const void* queue, void* out, std::uin
     const auto queueAddress = reinterpret_cast<std::uintptr_t>(queue);
     if (queueAddress > UINTPTR_MAX - LockOffset) return 0;
     auto* lockAddress = reinterpret_cast<std::uint32_t*>(queueAddress + LockOffset);
+    if (!GuestWritable_nid_no_patch(lockAddress, sizeof(std::uint32_t))) return 0;
     std::atomic_ref<std::uint32_t> queueLock(*lockAddress);
     std::uint32_t retries = 0;
     for (;;) {

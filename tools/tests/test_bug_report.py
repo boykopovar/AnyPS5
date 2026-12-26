@@ -1,5 +1,6 @@
 import codecs
 import contextlib
+import ctypes
 import io
 import json
 import os
@@ -46,6 +47,25 @@ class RedactTests(unittest.TestCase):
             r"opened //FILEHOST/Share\Example/games/title.elf",
             home="\\\\FileHost\\Share\\Example\\", user="", host="")
         self.assertEqual(out, "opened ~/games/title.elf")
+
+    def test_windows_short_home_is_redacted(self):
+        with patch.object(bug_report, "short_path", return_value=r"C:\Users\ANAMAR~1.NOV", create=True):
+            out = bug_report.redact(
+                r"C:\Users\ANAMAR~1.NOV\AppData\Local\Temp\run.log and C:\Users\anamaria.novak\run.log",
+                home=r"C:\Users\anamaria.novak", user="anamaria.novak", host="")
+        self.assertEqual(out, r"~\AppData\Local\Temp\run.log and ~\run.log")
+
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows short path names")
+    def test_short_name_of_an_existing_windows_home_is_redacted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve() / "anamaria.novak"
+            home.mkdir()
+            buffer = ctypes.create_unicode_buffer(32768)
+            self.assertTrue(ctypes.windll.kernel32.GetShortPathNameW(str(home), buffer, len(buffer)))
+            if buffer.value == str(home):
+                self.skipTest("the volume has no short path names")
+            out = bug_report.redact(buffer.value + r"\run.log", home=str(home), user="anamaria.novak", host="")
+        self.assertEqual(out, r"~\run.log")
 
     def test_posix_home_is_not_replaced_inside_a_sibling_directory(self):
         out = bug_report.redact(

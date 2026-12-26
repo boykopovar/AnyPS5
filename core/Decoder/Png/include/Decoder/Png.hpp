@@ -51,6 +51,7 @@ struct EncodeOptions {
     std::uint8_t filters = FILTER_ALL;
     std::uint8_t bitDepth = 8;
     bool whiteBackground = false;
+    bool bt2100Pq = false;
 };
 
 std::vector<std::uint8_t> Encode(std::span<const std::uint8_t> pixels, std::uint32_t width, std::uint32_t height,

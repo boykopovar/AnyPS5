@@ -14,18 +14,56 @@ Recording links use batch IDs. Timestamps alone never establish ownership.
 """
 
 import argparse
+import errno
+import io
 import json
 import math
+import os
 import re
+import sys
 from collections import defaultdict
 from pathlib import Path
+import zlib
 
+from performance_compare import unique_json_object
 from trace_digest import load_trace
+
+MAX_JSON_BYTES = 32 * 1024 * 1024
+
+
+def _reject_constant(value):
+    raise ValueError(f"non-finite JSON constant: {value}")
+
+
+def _load_json_array(path, label):
+    with path.open("rb") as source:
+        raw = source.read(MAX_JSON_BYTES + 1)
+    if len(raw) > MAX_JSON_BYTES:
+        raise ValueError(f"{path}: {label} exceeds {MAX_JSON_BYTES}-byte limit")
+    try:
+        data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_json_object,
+                          parse_constant=_reject_constant)
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from error
+    if not isinstance(data, list):
+        raise ValueError(f"{path}: expected a JSON array for {label}")
+    return data
+
+
+def _batch_key(batch):
+    return isinstance(batch, str), batch
 
 
 def wait_cycles(snapshot):
+    if not isinstance(snapshot, list):
+        raise ValueError("expected a list of wait entries")
     waiting = {}
     for row in snapshot:
+        if not isinstance(row, dict):
+            raise ValueError("expected wait object")
+        for key in ("thread", "resource", "kind", "owner", "ms", "timed"):
+            if key not in row:
+                raise ValueError(f"missing wait field: {key}")
         thread = row["thread"]
         if not all(isinstance(row[k], str) and row[k] for k in ("thread", "resource", "kind")):
             raise ValueError("expected string identifiers")
@@ -38,11 +76,13 @@ def wait_cycles(snapshot):
         waiting[thread] = row
     done = set()
     cycles = []
-    for thread in waiting:
+    for thread in sorted(waiting):
         path = {}
         while thread in waiting and thread not in done:
             if thread in path:
                 loop = [waiting[key] for key in list(path)[path[thread]:]]
+                pivot = min(range(len(loop)), key=lambda i: loop[i]["thread"])
+                loop = loop[pivot:] + loop[:pivot]
                 certain = all(r["kind"] in ("mutex", "recursive", "join", "rwlock") for r in loop)
                 timed = any(r["timed"] for r in loop)
                 cycles.append(dict(waits=loop, ownership=certain, timed=timed,
@@ -54,6 +94,7 @@ def wait_cycles(snapshot):
                 break
             thread = row["owner"]
         done.update(path)
+    cycles.sort(key=lambda cycle: [row["thread"] for row in cycle["waits"]])
     return cycles
 
 
@@ -68,25 +109,34 @@ def dependency_graph(trace):
             recorded[batch].append(dict(thread=tid, name=name, start_us=start, end_us=start + duration))
     links = []
     ambiguous = []
-    for batch, spans in executed.items():
+    for batch in sorted(executed, key=_batch_key):
+        spans = executed[batch]
         if len(spans) != 1:
             ambiguous.append(batch)
             continue
         tid, start, duration = spans[0]
-        sources = recorded.get(batch, [])
+        sources = sorted(recorded.get(batch, []),
+                         key=lambda s: (s["start_us"], s["end_us"], s["thread"], s["name"]))
         latest = max((s["end_us"] for s in sources), default=None)
         links.append(dict(batch=batch, gpu=tid, start_us=start, finish_us=start + duration, recording=sources,
                           gap_us=None if latest is None else start - latest))
-    return dict(batches=links, ambiguous=ambiguous, without_gpu=[b for b in recorded if b not in executed],
-                losses=trace.losses, last_present=trace.presents[-1] if trace.presents else None)
+    links.sort(key=lambda item: (item["start_us"], item["finish_us"], _batch_key(item["batch"]), item["gpu"]))
+    return dict(batches=links, ambiguous=ambiguous,
+                without_gpu=sorted((b for b in recorded if b not in executed), key=_batch_key),
+                losses=sorted(trace.losses, key=lambda entry: (entry[1], entry[0], entry[2])),
+                last_present=trace.presents[-1] if trace.presents else None)
 
 
 def linked_operations(rows):
+    if not isinstance(rows, list):
+        raise ValueError("expected a list of operations")
     producers = {}
     for index, row in enumerate(rows):
-        if not all(isinstance(row[k], str) and row[k] for k in ("lane", "name")):
+        if not isinstance(row, dict):
+            raise ValueError("expected operation object")
+        if not all(isinstance(row.get(k), str) and row[k] for k in ("lane", "name")):
             raise ValueError("invalid operation label")
-        if not all(type(row[k]) in (int, float) and math.isfinite(row[k]) for k in ("start_us", "end_us")):
+        if not all(type(row.get(k)) in (int, float) and math.isfinite(row[k]) for k in ("start_us", "end_us")):
             raise ValueError("invalid operation time")
         if row["end_us"] <= row["start_us"]:
             raise ValueError("expected positive operation duration")
@@ -102,10 +152,10 @@ def linked_operations(rows):
     previous = {}
     links = []
     external = []
-    for index in sorted(range(len(rows)), key=lambda i: rows[i]["start_us"]):
+    for index in sorted(range(len(rows)), key=lambda i: (rows[i]["start_us"], i)):
         row = rows[index]
         costs[index] = row["end_us"] - row["start_us"]
-        for token in row.get("waits", []):
+        for token in dict.fromkeys(row.get("waits", [])):
             if token not in producers:
                 external.append(dict(waiter=index, token=token))
                 continue
@@ -120,7 +170,7 @@ def linked_operations(rows):
             costs[index] += costs[previous[index]]
     path = []
     if costs:
-        current = max(costs, key=costs.get)
+        current = max(costs, key=lambda i: (costs[i], -i))
         while current is not None:
             path.append(current)
             current = previous.get(current)
@@ -163,6 +213,32 @@ def hotspots(lines):
     return sorted(rows, key=lambda row: -row["max_ms"])
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path)
@@ -170,11 +246,15 @@ def main():
         parser.add_argument("--" + name, type=Path)
     args = parser.parse_args()
     try:
-        result = dependency_graph(load_trace(args.trace))
-        snapshot = json.loads(args.snapshot.read_text(encoding="utf-8")) if args.snapshot else []
+        try:
+            trace = load_trace(args.trace)
+        except (EOFError, zlib.error) as error:
+            raise ValueError(f"{args.trace}: invalid gzip data: {error}") from error
+        result = dependency_graph(trace)
+        snapshot = _load_json_array(args.snapshot, "snapshot") if args.snapshot else []
         result.update(snapshot=snapshot, cycles=wait_cycles(snapshot))
         if args.operations:
-            operations = json.loads(args.operations.read_text(encoding="utf-8"))
+            operations = _load_json_array(args.operations, "operations")
             result["synchronization"] = linked_operations(operations)
         if args.wait_log:
             with args.wait_log.open(encoding="utf-8", errors="replace") as source:
@@ -182,7 +262,7 @@ def main():
         if args.dot:
             with args.dot.open("x", encoding="utf-8") as output:
                 output.write(dot(result))
-        print(json.dumps(result, indent=2))
+        write_stdout(json.dumps(result, indent=2) + "\n")
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
         parser.error(str(error))
 

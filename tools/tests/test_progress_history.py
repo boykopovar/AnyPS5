@@ -18,6 +18,7 @@ import progress
 import progress_history
 
 OPCODES = Path("core/shader/recompiler/RdnaDecoder/include/RdnaDecoder/RdnaOpcode.hpp")
+PROGRESS_HISTORY_TEST_SHARDS = 6
 
 
 def commit(root, day, message, body, time="12:00:00Z"):
@@ -171,6 +172,21 @@ class HistoryCsvTests(unittest.TestCase):
 
 
 class HistoryReportOutputTests(unittest.TestCase):
+    def test_file_output_is_rejected_before_history_collection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "reports"
+            output.write_bytes(b"preserve original")
+            stderr = io.StringIO()
+            with patch.object(progress_history, "collect", side_effect=AssertionError("history was collected")) as collect, \
+                    contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+                progress_history.main([str(output), "--cache", str(root / "counts.json")])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(str(output), stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+            self.assertFalse(collect.called)
+            self.assertEqual(output.read_bytes(), b"preserve original")
+
     def test_report_output_errors_are_usage_errors_and_allow_retry(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1111,5 +1127,125 @@ class ShaderCountsTests(unittest.TestCase):
         self.assertEqual(err.errors, "backslashreplace")
 
 
+class ClosedPipeTests(unittest.TestCase):
+    def points(self):
+        metric = {"done": 1, "total": 2, "percent": 50}
+        return [{"date": "2026-01-01", "commit": "a" * 40, "libraries": metric, "shaders": metric}]
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            stream = os.fdopen(write_fd, "w", encoding="utf-8")
+            errors = io.StringIO()
+            try:
+                with patch.object(progress_history, "collect", return_value=self.points()), \
+                        patch.object(sys, "stdout", stream), patch.object(sys, "stderr", errors):
+                    code = progress_history.main([str(Path(directory) / "reports")])
+                stream.close()
+                self.assertIsNone(code)
+                self.assertEqual(errors.getvalue(), "")
+            finally:
+                if not stream.closed:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = progress_history.sys.stdout
+        try:
+            progress_history.sys.stdout = None
+            progress_history.write_stdout("output")
+        finally:
+            progress_history.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = progress_history.sys.stdout
+        try:
+            broken = BrokenPipe()
+            progress_history.sys.stdout = broken
+            with patch.object(progress_history.os, "open", side_effect=OSError(24, "too many open files")):
+                progress_history.write_stdout("output")
+            self.assertIsNot(progress_history.sys.stdout, broken)
+            progress_history.sys.stdout.flush()
+        finally:
+            progress_history.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = progress_history.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            progress_history.sys.stdout = broken
+            with patch.object(progress_history.os, "open", return_value=devnull), \
+                    patch.object(progress_history.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                progress_history.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(progress_history.sys.stdout, broken)
+            progress_history.sys.stdout.flush()
+        finally:
+            progress_history.sys.stdout = original
+
+
+def iter_test_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from iter_test_cases(test)
+        else:
+            yield test
+
+
+def progress_history_test_cases():
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(ProgressHistoryTests)
+    return sorted(iter_test_cases(suite), key=lambda test: test.id())
+
+
+def progress_history_test_shard(shard, shard_count=PROGRESS_HISTORY_TEST_SHARDS):
+    if shard_count <= 0 or shard < 0 or shard >= shard_count:
+        raise ValueError("shard index must be within the shard count")
+    tests = progress_history_test_cases()
+    return unittest.TestSuite(test for index, test in enumerate(tests) if index % shard_count == shard)
+
+
+class ProgressHistoryShardTests(unittest.TestCase):
+    def test_shards_discover_each_case_once(self):
+        discovered = [test.id() for test in progress_history_test_cases()]
+        sharded = [test.id() for shard in range(PROGRESS_HISTORY_TEST_SHARDS)
+                   for test in iter_test_cases(progress_history_test_shard(shard))]
+        self.assertEqual(sorted(sharded), sorted(discovered))
+        self.assertEqual(len(sharded), len(set(sharded)))
+        self.assertTrue(all(len(list(iter_test_cases(progress_history_test_shard(shard)))) > 0
+                            for shard in range(PROGRESS_HISTORY_TEST_SHARDS)))
+
+    def test_invalid_shard_is_rejected(self):
+        for shard, count in ((0, 0), (-1, 2), (2, 2)):
+            with self.subTest(shard=shard, count=count), self.assertRaises(ValueError):
+                progress_history_test_shard(shard, count)
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--shard":
+        if len(sys.argv) != 3 or "/" not in sys.argv[2]:
+            print("usage: test_progress_history.py --shard INDEX/COUNT", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            shard_index, shard_count = (int(part) for part in sys.argv[2].split("/", 1))
+            suite = progress_history_test_shard(shard_index, shard_count)
+        except ValueError as error:
+            print(f"invalid shard: {error}", file=sys.stderr)
+            raise SystemExit(2)
+        result = unittest.TextTestRunner().run(suite)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
     unittest.main()
