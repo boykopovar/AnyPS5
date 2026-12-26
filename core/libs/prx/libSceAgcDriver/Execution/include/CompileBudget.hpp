@@ -353,7 +353,7 @@ public:
     public:
         Background(CompileMemory& memory, std::uint64_t spirvBytes, std::function<void()> blocked) : Background(memory, spirvBytes, std::stop_token{}, std::move(blocked)) {}
 
-        Background(CompileMemory& memory, std::uint64_t spirvBytes, std::stop_token stop = {}, std::function<void()> blocked = {}) : memory(memory), bytes(EstimateHostBytes(spirvBytes)), outer(current) {
+        Background(CompileMemory& memory, std::uint64_t spirvBytes, std::stop_token stop = {}, std::function<void()> blocked = {}, bool awaited = false) : memory(memory), bytes(EstimateHostBytes(spirvBytes)), outer(current) {
             std::unique_lock lock(memory.mutex);
             bool fits = false;
             const auto decided = [&] {
@@ -369,6 +369,8 @@ public:
                 fits = (!available || *available >= memory.reserve) && needed <= usable;
                 if (fits) return true;
                 if (memory.background != 0 || memory.foreground != 0) return false;
+                fits = awaited && (!available || bytes <= *available) && (!job || bytes <= *job);
+                if (fits) return true;
                 if (++memory.skipped <= ReportedSkips) std::fprintf(stderr, "[pipeline-compile] background compile skipped: it needs about %llu MiB of host memory and room for a %llu MiB compile at use, and %llu MiB are usable after reserve and job limits\n", static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(firstUse >> 20u), static_cast<unsigned long long>(usable >> 20u));
                 return true;
             };

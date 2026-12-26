@@ -3777,7 +3777,7 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
                         state.computePipelinesAdmitting.erase(key);
                     }
                 } waiting{*state, *key};
-                admission.emplace(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t), stop, [&] { waiting.Blocked(); });
+                admission.emplace(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t), stop, [&] { waiting.Blocked(); }, true);
             }
             if (stop.stop_requested() || HasComputePipeline(shader)) {
                 settle(false);
