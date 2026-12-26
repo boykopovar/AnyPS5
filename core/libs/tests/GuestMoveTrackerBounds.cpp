@@ -9,6 +9,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <source_location>
+#include <stdexcept>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -28,6 +29,17 @@ void Require(bool condition, std::source_location location = std::source_locatio
         std::fprintf(stderr, "MoveTracker bounds check failed at line %u\n", location.line());
         std::abort();
     }
+}
+
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 std::size_t PageSize() {
@@ -135,28 +147,29 @@ int main() {
     Require(sceMoveTrackerGetWorkingMemorySize(&total, nullptr) == kErrInvalidArg && errno == 71);
     Require(total == 0x12345678u);
 
+    constexpr const char* kSizeFunction = "sceMoveTrackerGetWorkingMemorySize";
     auto* roU32 = reinterpret_cast<std::uint32_t*>(roPage.base);
     for (std::size_t avail = 0; avail < sizeof(std::uint32_t); ++avail) {
         processing = 0x87654321u;
         errno = 71;
-        Require(sceMoveTrackerGetWorkingMemorySize(reinterpret_cast<std::uint32_t*>(span.Guard() - avail), &processing) == kErrInvalidArg);
+        Require(Faults([&] { sceMoveTrackerGetWorkingMemorySize(reinterpret_cast<std::uint32_t*>(span.Guard() - avail), &processing); }, kSizeFunction));
         Require(errno == 71 && processing == 0x87654321u);
     }
     processing = 0x87654321u;
     errno = 71;
-    Require(sceMoveTrackerGetWorkingMemorySize(roU32, &processing) == kErrInvalidArg && errno == 71);
+    Require(Faults([&] { sceMoveTrackerGetWorkingMemorySize(roU32, &processing); }, kSizeFunction) && errno == 71);
     Require(processing == 0x87654321u && roPage.IsIntact(sizeof(std::uint32_t)));
 
     for (std::size_t avail = 0; avail < sizeof(std::uint32_t); ++avail) {
         total = 0x12345678u;
         errno = 71;
-        Require(sceMoveTrackerGetWorkingMemorySize(&total, reinterpret_cast<std::uint32_t*>(span.Guard() - avail)) == kErrInvalidArg);
-        Require(errno == 71 && total == 0x12345678u);
+        Require(Faults([&] { sceMoveTrackerGetWorkingMemorySize(&total, reinterpret_cast<std::uint32_t*>(span.Guard() - avail)); }, kSizeFunction));
+        Require(errno == 71 && total == 0xa00000u);
     }
     total = 0x12345678u;
     errno = 71;
-    Require(sceMoveTrackerGetWorkingMemorySize(&total, roU32) == kErrInvalidArg && errno == 71);
-    Require(total == 0x12345678u && roPage.IsIntact(sizeof(std::uint32_t)));
+    Require(Faults([&] { sceMoveTrackerGetWorkingMemorySize(&total, roU32); }, kSizeFunction) && errno == 71);
+    Require(total == 0xa00000u && roPage.IsIntact(sizeof(std::uint32_t)));
 
     auto* exactTotal = reinterpret_cast<std::uint32_t*>(span.Guard() - 8);
     auto* exactProcessing = reinterpret_cast<std::uint32_t*>(span.Guard() - 4);
