@@ -4129,7 +4129,7 @@ HostLookup resolve_host_delivering(std::string hostname, int family) {
     const auto task = std::make_shared<std::packaged_task<HostLookup()>>([hostname = std::move(hostname), family] { return resolve_host(hostname, family); });
     auto found = task->get_future();
     try {
-        std::thread([task] { (*task)(); }).detach();
+        Libc::StartDetachedHostThread([task] { (*task)(); });
     } catch (const std::system_error&) {
         (*task)();
     }
