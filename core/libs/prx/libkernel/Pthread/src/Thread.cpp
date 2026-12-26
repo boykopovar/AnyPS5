@@ -157,6 +157,7 @@ static std::atomic<std::uintptr_t> guestMainStackHigh{0};
 
 #if defined(__linux__)
 static constexpr std::size_t GUEST_STACK_GUARD = PS5_PAGE_SIZE;
+static constexpr std::size_t GUEST_STACK_TOP_MARGIN = 0x10000;
 
 struct RetiredStack {
     void* address;
@@ -277,16 +278,17 @@ extern "C" [[noreturn]] void APS5_VABI EnterGuestMainStack_nid_no_patch(void* ar
     GuestArena::GuestArenaRange_nid_postfix(&arenaBase, &arenaBytes);
     const std::uintptr_t top = GuestArena::GuestAddressOffset + GUEST_MAIN_STACK_TOP;
     const std::size_t bytes = GuestMainStackBytes() + GUEST_STACK_GUARD;
-    if (top - bytes < arenaBase || top > arenaBase + arenaBytes)
+    const std::size_t mappedBytes = bytes + GUEST_STACK_TOP_MARGIN;
+    if (top - bytes < arenaBase || top > arenaBase + arenaBytes || arenaBase + arenaBytes - top < GUEST_STACK_TOP_MARGIN)
         throw std::runtime_error("EnterGuestMainStack: the guest arena does not cover the console's main stack range");
     void* mapping = reinterpret_cast<void*>(top - bytes);
-    const int mapped = DoMapAnon(&mapping, bytes, 3, GUEST_MAP_FIXED, PS5_PAGE_SIZE, true);
+    const int mapped = DoMapAnon(&mapping, mappedBytes, 3, GUEST_MAP_FIXED, PS5_PAGE_SIZE, true);
     if (mapped == SCE_KERNEL_ERROR_ENOMEM) {
         char message[160];
-        std::snprintf(message, sizeof(message), "EnterGuestMainStack: the guest main stack [%#zx, %#zx) overlaps a guest mapping", static_cast<std::size_t>(top - bytes), static_cast<std::size_t>(top));
+        std::snprintf(message, sizeof(message), "EnterGuestMainStack: the guest main stack [%#zx, %#zx) overlaps a guest mapping", static_cast<std::size_t>(top - bytes), static_cast<std::size_t>(top + GUEST_STACK_TOP_MARGIN));
         throw std::runtime_error(message);
     }
-    if (mapped != 0 || reinterpret_cast<std::uintptr_t>(mapping) + bytes != top)
+    if (mapped != 0 || reinterpret_cast<std::uintptr_t>(mapping) != top - bytes)
         throw std::runtime_error("EnterGuestMainStack: cannot map the guest main stack");
     if (DoMprotect(mapping, GUEST_STACK_GUARD, 0) != 0) throw std::runtime_error("EnterGuestMainStack: cannot protect the guest main stack guard");
     guestMainStackHigh.store(top, std::memory_order_release);
@@ -301,7 +303,7 @@ extern "C" [[noreturn]] void APS5_VABI EnterGuestMainStack_nid_no_patch(void* ar
 }
 
 static void AllocateGuestStack(PthreadPrivate* thread, std::size_t usableBytes) {
-    const std::size_t bytes = (usableBytes + PS5_PAGE_SIZE - 1) / PS5_PAGE_SIZE * PS5_PAGE_SIZE + GUEST_STACK_GUARD;
+    const std::size_t bytes = (usableBytes + PS5_PAGE_SIZE - 1) / PS5_PAGE_SIZE * PS5_PAGE_SIZE + GUEST_STACK_GUARD + GUEST_STACK_TOP_MARGIN;
     FinishedStack spare{};
     if (TakeSpareStack(bytes, &spare)) {
         if (DoMprotect(spare.address, spare.bytes, 3) == 0 && DoMprotect(spare.address, GUEST_STACK_GUARD, 0) == 0) {
@@ -1744,7 +1746,7 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
         throw std::system_error(result, std::generic_category(), "Creating guest thread");
     }
 #if defined(__linux__)
-    int created = pthread_attr_setstack(&nativeAttr, static_cast<char*>(p->guestStack) + GUEST_STACK_GUARD, p->guestStackBytes - GUEST_STACK_GUARD);
+    int created = pthread_attr_setstack(&nativeAttr, static_cast<char*>(p->guestStack) + GUEST_STACK_GUARD, p->guestStackBytes - GUEST_STACK_GUARD - GUEST_STACK_TOP_MARGIN);
 #else
     int created = pthread_attr_setstacksize(&nativeAttr, nativeStack);
 #endif
