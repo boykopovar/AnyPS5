@@ -1936,6 +1936,10 @@ class ReleasePackageTests(unittest.TestCase):
                     os.utime(path, (timestamp, timestamp))
                 package_release.package_web(self.build, output, "v1", revision)
                 archives.append((output / "web-v1.zip").read_bytes())
+            changed_revision = "b" * 40
+            changed_output = self.output / "changed-revision"
+            package_release.package_web(self.build, changed_output, "v1", changed_revision)
+            changed_archive = (changed_output / "web-v1.zip").read_bytes()
         self.assertEqual(archives[0], archives[1])
         with zipfile.ZipFile(io.BytesIO(archives[0])) as archive:
             self.assertEqual(archive.namelist(), [*package_release.WEB_FILES, "web-release.json"])
@@ -1946,6 +1950,12 @@ class ReleasePackageTests(unittest.TestCase):
                     self.assertEqual(archive.read(entry), b"project license")
                 elif entry.filename != "web-release.json":
                     self.assertEqual(archive.read(entry), entry.filename.encode())
+        with zipfile.ZipFile(io.BytesIO(archives[0])) as original, zipfile.ZipFile(io.BytesIO(changed_archive)) as changed:
+            self.assertEqual(original.namelist(), changed.namelist())
+            for name in package_release.WEB_FILES:
+                self.assertEqual(original.read(name), changed.read(name))
+            self.assertEqual(json.loads(changed.read("web-release.json")), {"tag": "v1", "revision": changed_revision})
+            self.assertNotEqual(original.read("web-release.json"), changed.read("web-release.json"))
 
     def test_invalid_reproducible_epoch_leaves_existing_assets_alone(self):
         self.output.mkdir()
