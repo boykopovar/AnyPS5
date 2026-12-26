@@ -643,6 +643,7 @@ struct PhysicalSpan {
 struct ProtectedRange {
     std::uintptr_t end;
     int prot;
+    bool nativeUnknown = false;
 };
 
 struct ReservationRange {
@@ -1210,20 +1211,42 @@ bool InMapperWindow(const void* addr, size_t len) {
     return base != 0 && start >= base && len <= bytes && start - base <= bytes - len;
 }
 
-#if defined(__linux__)
 bool HasContiguousNativeProtection(std::uintptr_t start, std::uintptr_t end, int nativeProtection) {
     auto it = g_protections.upper_bound(start);
     if (it == g_protections.begin()) return false;
     --it;
     std::uintptr_t cursor = start;
     while (cursor < end && it != g_protections.end() && it->first <= cursor) {
-        if (it->second.end <= cursor || LinuxProtFromSce(it->second.prot) != nativeProtection) return false;
+        if (it->second.end <= cursor || it->second.nativeUnknown || LinuxProtFromSce(it->second.prot) != nativeProtection) return false;
         cursor = std::min(end, it->second.end);
         ++it;
     }
     return cursor == end;
 }
-#endif
+
+bool KeepsHostRights(const GuestAllocations::Mutation& mutation, const void* addr, size_t len, int prot) {
+    if (!mutation.KeepsRights(addr, len, (prot & 3) != 0, (prot & 2) != 0, (prot & GuestProtGpuReadWrite) != 0, (prot & GuestProtGpuWrite) != 0)) return false;
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    std::lock_guard lock(g_protectionLock);
+    return HasContiguousNativeProtection(start, start + len, LinuxProtFromSce(prot));
+}
+
+void ForgetNativeProtection(const void* addr, size_t len) {
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    const auto end = start + len;
+    std::lock_guard lock(g_protectionLock);
+    auto it = g_protections.upper_bound(start);
+    if (it != g_protections.begin() && std::prev(it)->second.end > start) --it;
+    for (; it != g_protections.end() && it->first < end; ++it) it->second.nativeUnknown = true;
+}
+
+void NoteKeptRights(const void* addr, size_t len, int prot) {
+    static std::atomic<std::uint64_t> changes{0};
+    static std::atomic<std::uint64_t> changedBytes{0};
+    const auto bytes = changedBytes.fetch_add(len, std::memory_order_relaxed) + len;
+    const auto count = changes.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((count & (count - 1)) == 0) std::fprintf(stderr, "[memory] protection 0x%x of %p+0x%zx leaves the host's rights as they are, so its imports stay (#%llu, %.1f MiB so far)\n", prot, addr, len, static_cast<unsigned long long>(count), static_cast<double>(bytes) / 1048576.0);
+}
 
 bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t len, int prot, int flags, int64_t physStart = -1, bool zero = false) {
     if (addr == nullptr || (flags & GuestMapFixedFlag) == 0 || (flags & GuestMapNoOverwrite) != 0 || !mutation.Covers(addr, len)) return false;
@@ -1457,8 +1480,8 @@ void EraseProtections(std::uintptr_t start, std::uintptr_t end, std::map<std::ui
         const auto rangeStart = it->first;
         const auto range = it->second;
         it = protections.erase(it);
-        if (rangeStart < start) protections.emplace(rangeStart, ProtectedRange{start, range.prot});
-        if (range.end > end) it = protections.emplace(end, ProtectedRange{range.end, range.prot}).first;
+        if (rangeStart < start) protections.emplace(rangeStart, ProtectedRange{start, range.prot, range.nativeUnknown});
+        if (range.end > end) it = protections.emplace(end, ProtectedRange{range.end, range.prot, range.nativeUnknown}).first;
     }
 }
 
@@ -2235,8 +2258,10 @@ static int ProtectRegisteredRanges(GuestAllocations::Mutation& mutation, const s
     const auto deadline = GuestAllocations::GuestAllocationsPinDeadline_nid_postfix();
     GuestAllocations::Spans spans;
     std::size_t registeredSpans = 0;
+    GuestAllocations::Spans unchanged;
     do {
         spans.clear();
+        unchanged.clear();
         for (std::size_t index = 0; index < ranges.size(); ++index) {
             const auto [address, rangeEnd] = ranges[index];
             std::uintptr_t first = 0;
@@ -2271,9 +2296,13 @@ static int ProtectRegisteredRanges(GuestAllocations::Mutation& mutation, const s
             }
             mutation.TrimToRegistered(PS5_PAGE_SIZE, pointer, bytes);
 #endif
-            const auto before = spans.size();
-            mutation.ForRegistered(pointer, bytes, [&](const void* span, std::size_t spanBytes) { spans.emplace_back(reinterpret_cast<std::uintptr_t>(span), spanBytes); });
-            if (requireMappedStart && index == 0 && (spans.size() == before || spans[before].first != reinterpret_cast<std::uintptr_t>(pointer))) return SCE_KERNEL_ERROR_EINVAL;
+            bool startMapped = false;
+            mutation.ForRegistered(pointer, bytes, [&](const void* span, std::size_t spanBytes) {
+                startMapped = startMapped || span == pointer;
+                const bool kept = commitment == PoolCommitment::None && KeepsHostRights(mutation, span, spanBytes, prot);
+                (kept ? unchanged : spans).emplace_back(reinterpret_cast<std::uintptr_t>(span), spanBytes);
+            });
+            if (requireMappedStart && index == 0 && !startMapped) return SCE_KERNEL_ERROR_EINVAL;
         }
         registeredSpans = spans.size();
         spans.insert(spans.end(), unreadableStacks.begin(), unreadableStacks.end());
@@ -2283,14 +2312,20 @@ static int ProtectRegisteredRanges(GuestAllocations::Mutation& mutation, const s
         const auto* span = reinterpret_cast<const void*>(spanAddress);
         mutation.Protect(span, spanBytes, (prot & 3) != 0, (prot & 2) != 0, (prot & GuestProtGpuReadWrite) != 0, (prot & GuestProtGpuWrite) != 0, [&] {
 #if defined(__APPLE__) || defined(__linux__)
-            if (const int error = GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(const_cast<void*>(span), spanBytes, nativeProtection); error != 0)
-                throw std::system_error(error, std::generic_category(), "mprotect failed");
+            const int error = GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(const_cast<void*>(span), spanBytes, nativeProtection);
 #else
-            if (mprotect(const_cast<void*>(span), spanBytes, nativeProtection) != 0) throw std::system_error(errno, std::generic_category(), "mprotect failed");
+            const int error = mprotect(const_cast<void*>(span), spanBytes, nativeProtection) != 0 ? errno : 0;
 #endif
+            if (error == 0) return;
+            ForgetNativeProtection(span, spanBytes);
+            throw std::system_error(error, std::generic_category(), "mprotect failed");
         });
         RecordProtection(span, spanBytes, prot);
         MovePoolCommitment(span, spanBytes, commitment);
+    }
+    for (const auto& [spanAddress, spanBytes] : unchanged) {
+        RecordProtection(reinterpret_cast<const void*>(spanAddress), spanBytes, prot);
+        NoteKeptRights(reinterpret_cast<const void*>(spanAddress), spanBytes, prot);
     }
     if (updateWhileRegistryHeld && !ranges.empty()) updateWhileRegistryHeld();
     return 0;
