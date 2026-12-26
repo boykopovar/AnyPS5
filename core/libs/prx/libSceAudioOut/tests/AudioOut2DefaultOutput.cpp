@@ -362,9 +362,6 @@ int main() {
         unsetenv("ANYPS5_AUDIO_DEVICE");
 #endif
         Require(sceAudioOut2Initialize() == 0, "AudioOut2 did not initialize");
-        CheckPadQueueFailure(0);
-        CheckPadQueueFailure(1);
-        CheckPadQueueFailure(2);
         CheckOutputThatAppearsLater();
         AudioOut2ContextParam params{};
         Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
@@ -408,6 +405,9 @@ int main() {
         CheckRequestedOutputRetriesItsFirstOpen();
         CheckLongQueueFillsToItsDepth(false);
         CheckLongQueueFillsToItsDepth(true);
+        CheckPadQueueFailure(0);
+        CheckPadQueueFailure(1);
+        CheckPadQueueFailure(2);
         std::puts("AudioOut2 default output tests passed");
         return 0;
     } catch (const std::exception& error) {
