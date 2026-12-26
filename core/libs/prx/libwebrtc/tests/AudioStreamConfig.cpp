@@ -432,6 +432,11 @@ void TestSendConfigInvalid() {
     config.rtp.extensions.begin[1].uri.capacity = 7;
     Require(ThrowsInvalid([&] { _ZN6webrtc15AudioSendStream6ConfigD1Ev_nid_postfix(&config); }));
     config.rtp.extensions.begin[1].uri.capacity = WebRtcGuestStringInlineCapacity;
+    const WebRtcRtpExtensionVector savedExtensions = config.rtp.extensions;
+    auto* const readOnlyExtensions = static_cast<WebRtcRtpExtension*>(readOnly.address);
+    config.rtp.extensions = {readOnlyExtensions, readOnlyExtensions + 1, readOnlyExtensions + 1};
+    Require(ThrowsInvalid([&] { _ZN6webrtc15AudioSendStream6ConfigD1Ev_nid_postfix(&config); }));
+    config.rtp.extensions = savedExtensions;
     config.sendCodecSpec.engaged = true;
     Require(ThrowsInvalid([&] { _ZN6webrtc15AudioSendStream6ConfigD1Ev_nid_postfix(&config); }));
     config.sendCodecSpec.engaged = false;
