@@ -131,6 +131,40 @@ Version needs section '.gnu.version_r' contains 2 entries:
             self.assertIn(str(archive), str(raised.exception))
             self.assertIn("not a gzip file", str(raised.exception))
 
+    def test_bad_gzip_trailers_fail_without_success_lines(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            valid = root / "valid.tar.gz"
+            make_archive(valid, {"libs/libc.prx": b"guest runtime"})
+            original = valid.read_bytes()
+            truncated = root / "truncated.tar.gz"
+            truncated.write_bytes(original[:-4])
+            corrupt_crc = root / "corrupt-crc.tar.gz"
+            damaged = bytearray(original)
+            damaged[-8] ^= 0xFF
+            corrupt_crc.write_bytes(damaged)
+            listing = "No version information found in this file."
+            for archive in (truncated, corrupt_crc):
+                with self.subTest(archive=archive):
+                    output, errors = io.StringIO(), io.StringIO()
+                    with patch.object(check_linux_release_abi, "read_version_info", return_value=listing), \
+                            patch.object(sys, "stdout", output), patch.object(sys, "stderr", errors):
+                        with self.assertRaises(SystemExit) as raised:
+                            check_linux_release_abi.main([str(archive)])
+                    self.assertEqual(raised.exception.code, 2)
+                    self.assertIn(str(archive), errors.getvalue())
+                    self.assertNotIn(f"{archive}: checked", output.getvalue())
+
+            output, errors = io.StringIO(), io.StringIO()
+            with patch.object(check_linux_release_abi, "read_version_info", return_value=listing), \
+                    patch.object(sys, "stdout", output), patch.object(sys, "stderr", errors):
+                with self.assertRaises(SystemExit) as raised:
+                    check_linux_release_abi.main([str(valid), str(corrupt_crc)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(f"{valid}: checked 1 runtime libraries", output.getvalue())
+            self.assertNotIn(f"{corrupt_crc}: checked", output.getvalue())
+            self.assertIn(str(corrupt_crc), errors.getvalue())
+
     def test_no_runtime_libraries_is_an_error(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
