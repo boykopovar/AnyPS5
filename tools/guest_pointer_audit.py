@@ -61,6 +61,8 @@ _PRE_TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
 _STRING_PREFIXES = frozenset(("u8", "u", "U", "L"))
 _RAW_PREFIXES = frozenset(("R", "u8R", "uR", "UR", "LR"))
 _HELPER_NAME = re.compile(rf"\b(\w+)(?=(\s*(?:{CAST_TYPE.replace('[^<>]', '[^<>;{}]')}\s*)?)\()")
+_TEMPLATE_ARGUMENTS = re.compile(rf"\b[A-Za-z_]\w*\s*{CAST_TYPE.replace('[^<>]', '[^<>;{}()|]')}(?=\s*(?:[({{]|::))")
+_ADDRESS_OF = re.compile(r"(?:[(,?:]|\*\s*\))\s*&\s*(?:\w+\s*::\s*)*$")
 _HELPER_BODY = re.compile(r"\s*(?:const\s*)?(?:noexcept\s*)?(?:->\s*[\w:<>*&\s]+?)?\{")
 _NOT_HELPERS = frozenset(("if", "for", "while", "switch", "catch", "return", "constexpr", "requires", *SAFE, *UNEVALUATED, *RAW_CALLS))
 HELPER_KIND = "helper call"
@@ -524,6 +526,9 @@ class Helper:
         self.internal = internal
         self.exported = exported
         parts = [part for _, part in split_top_level(signature)] if signature.strip() else []
+        self.variadic = bool(parts) and "..." in parts[-1]
+        if self.variadic:
+            parts.pop()
         self.pointers = [next(iter(pointer_parameters(part)), None) for part in parts]
         self.required = sum("=" not in part for part in parts)
         self.body = body
@@ -535,7 +540,7 @@ def helper_definitions(text, source=None, header=False):
         name = match.group(1)
         if name in _NOT_HELPERS or name[0].isdigit():
             continue
-        before = text[:match.start()][-256:].rstrip()
+        before = text[max(0, match.start() - 256):match.start()].rstrip()
         if not before or not (before[-1].isalnum() or before[-1] in "_*&>:"):
             continue
         open_paren = match.end(2)
@@ -562,23 +567,28 @@ class Helpers:
 
     def candidates(self, name, count, source, caller=None):
         found = [helper for helper in self.by_name.get(name, ())
-                 if helper is not caller and helper.required <= count <= len(helper.pointers) and (not helper.internal or helper.source == source)]
+                 if helper is not caller and helper.required <= count and (helper.variadic or count <= len(helper.pointers)) and (not helper.internal or helper.source == source)]
         found = [helper for helper in found if helper.source == source] or found
         return [] if any(helper.exported for helper in found) else found
 
-    def passed(self, body, names, source, caller=None):
+    def passed(self, original, names, source, caller=None):
+        body = quiet(original, safe=False)
+        unchecked = quiet(original)
         for match in _HELPER_NAME.finditer(body):
             called = match.group(1)
             if called in _NOT_HELPERS or called not in self.by_name:
                 continue
-            if body[:match.start()][-8:].rstrip().endswith((".", "->", "std::")):
+            before = body[max(0, match.start() - 256):match.start()].rstrip()
+            if before.endswith((".", "->", "std::")):
+                continue
+            if unchecked[match.start()] != body[match.start()] and _ADDRESS_OF.search(before):
                 continue
             open_paren = match.end(2)
             inside = body[open_paren + 1:closing(body, open_paren)]
-            arguments = split_top_level(inside, angles=False) if inside.strip() else []
-            qualified = body[:match.start()].rstrip().endswith("::")
+            arguments = split_arguments(inside) if inside.strip() else []
+            qualified = before.endswith("::")
             for helper in self.candidates(called, len(arguments), source, caller if qualified else None):
-                for position, (offset, argument) in enumerate(arguments):
+                for position, (offset, argument) in enumerate(arguments[:len(helper.pointers)]):
                     if helper.pointers[position] is not None:
                         for name in names:
                             if name in argument and passes_pointer(argument, name):
@@ -597,7 +607,7 @@ class Helpers:
             name = helper.pointers[position]
             body = quiet(helper.body)
             direct = _all_accesses(body, {name})[name] or _all_checked_argument_accesses(quiet(helper.body, safe=False), {name})[name]
-            onward = [] if direct else [(target, place) for _, _, target, place in self.passed(body, {name}, helper.source, helper)]
+            onward = [] if direct else [(target, place) for _, _, target, place in self.passed(helper.body, {name}, helper.source, helper)]
             self.steps[key] = bool(direct), onward
         return self.steps[key]
 
@@ -619,15 +629,36 @@ class Helpers:
         return self.chains[start]
 
 
+def split_arguments(text):
+    masked = _TEMPLATE_ARGUMENTS.sub(lambda match: match.group() if "&&" in match.group() else match.group().replace(",", " "), text)
+    return [(offset, text[offset:offset + len(part)]) for offset, part in split_top_level(masked, angles=False)]
+
+
+def conditional_branches(expression):
+    depth = nested = 0
+    question = level = None
+    for index, character in enumerate(expression):
+        if character in "([{":
+            depth += 1
+        elif character in ")]}":
+            depth -= 1
+        elif character == "?" and question is None and depth <= 0:
+            question, level = index, depth
+        elif character == "?" and depth == level:
+            nested += 1
+        elif character == ":" and depth == level and "::" not in (expression[index - 1:index + 1], expression[index:index + 2]):
+            if nested == 0:
+                return expression[question + 1:index], expression[index + 1:]
+            nested -= 1
+    return ()
+
+
 def passes_pointer(argument, name):
-    condition, question, branches = argument.partition("?")
-    if question:
-        return any(passes_pointer(branch, name) for branch in re.split(r"(?<!:):(?!:)", branches, maxsplit=1))
-    match = re.match(rf"\(*\s*{re.escape(name)}\b[\s)]*", _strip_leading_casts(condition))
-    if match is None:
-        return False
-    rest = _strip_leading_casts(condition)[match.end():]
-    return rest == "" or rest.startswith("+")
+    argument = _strip_leading_casts(argument)
+    if branches := conditional_branches(argument):
+        return any(passes_pointer(branch, name) for branch in branches)
+    match = re.match(rf"\(*\s*{re.escape(name)}\b[\s)]*", argument)
+    return match is not None and (match.end() == len(argument) or argument[match.end()] == "+")
 
 
 def audit_text(text, helpers=None, source=None):
@@ -658,7 +689,7 @@ def audit_text(text, helpers=None, source=None):
             checked = None
         line_base += text.count("\n", line_pos, body_start)
         line_pos = body_start
-        through = helpers.calls(body, active_set, source) if helpers is not None else {}
+        through = helpers.calls(original_body, active_set, source) if helpers is not None else {}
         for parameter in active:
             hits = by_param[parameter]
             passed = sorted(through.get(parameter, ()))

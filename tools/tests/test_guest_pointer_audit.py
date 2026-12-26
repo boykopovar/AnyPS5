@@ -401,6 +401,50 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(self.helper_findings(source), [("sceExampleLoad", "p", ["helper call"], ["Load"]),
                                                         ("sceExampleCompare", "p", ["helper call"], ["Load"])])
 
+    def test_a_variadic_helper_takes_any_number_of_further_arguments(self):
+        source = "void Sink(const int* p, ...) { Use(*p); }\n"
+        for arguments in ("p", "p, 1", "p, 1, 2"):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(self.helper_findings(source + f"void APS5_VABI sceExampleSink(const int* p) {{ Sink({arguments}); }}\n"),
+                                 [("sceExampleSink", "p", ["helper call"], ["Sink"])])
+        self.assertEqual(self.helper_findings(source + "void APS5_VABI sceExampleSink(const int* p) { int local = 0; Sink(&local, p); }\n"), [])
+
+    def test_a_member_call_on_the_next_line_is_not_a_helper(self):
+        self.assertEqual(self.helper_findings(
+            "int Find(int* p) { return *p; }\n"
+            "int APS5_VABI sceExampleFind(int* p) { return table.\n                    Find(p); }\n"), [])
+
+    def test_template_commas_do_not_separate_arguments(self):
+        source = "void Store(int* p, std::pair<int, int> value) { *p = value.first; }\n"
+        for value in ("std::pair<int, int>{}", "std::pair<int, std::pair<int, int>>(value)", "Traits<int, 2>::Value"):
+            with self.subTest(value=value):
+                self.assertEqual(self.helper_findings(source + f"void APS5_VABI sceExampleStore(int* p) {{ Store(p, {value}); }}\n"),
+                                 [("sceExampleStore", "p", ["helper call"], ["Store"])])
+        self.assertEqual(self.helper_findings(
+            "void Store(bool low, bool high, int* p) { *p = low + high; }\n"
+            "void APS5_VABI sceExampleStore(int* p, int a, int b) { Store(a < b, b > a, p); }\n"),
+            [("sceExampleStore", "p", ["helper call"], ["Store"])])
+
+    def test_a_helper_call_in_a_checked_copy_is_followed_unless_only_its_address_is_taken(self):
+        source = ("int Load(const int* p) { return *p; }\n"
+                  "View& Checked(View* p) { if (!p) throw 1; return *p; }\n")
+        self.assertEqual(self.helper_findings(source + "int APS5_VABI sceExampleWrite(int* out, const int* p) { return WriteGuest(out, Load(p)); }\n"),
+                         [("sceExampleWrite", "p", ["helper call"], ["Load"])])
+        self.assertEqual(self.helper_findings(source + "int Forward(int* out, const int* p) { return WriteGuest(out, Load(p)); }\n"
+                                              "int APS5_VABI sceExampleForward(int* out, const int* p) { return Forward(out, p); }\n"),
+                         [("sceExampleForward", "p", ["helper call"], ["Forward > Load"])])
+        self.assertEqual(self.helper_findings(source + "int APS5_VABI sceExampleRead(View* p) { View view; return GuestCopyIn_nid_no_patch(&view, &Checked(p), sizeof(view)); }\n"), [])
+
+    def test_a_conditional_counts_only_at_the_level_of_the_argument(self):
+        source = "void Store(int* q) { *q = 1; }\n"
+        for argument, reported in (("Lookup(ready ? p : nullptr)", False), ("static_cast<int*>(Lookup(ready ? p : nullptr))", False),
+                                   ("ready ? p : nullptr", True), ("static_cast<int*>(ready ? nullptr : p)", True),
+                                   ("(ready && Test(1)) ? p : nullptr", True), ("ready ? Lookup(ready ? 1 : 2) : p", True),
+                                   ("ready ? Example::Null : p", True)):
+            with self.subTest(argument=argument):
+                self.assertEqual(self.helper_findings(source + f"void APS5_VABI sceExampleStore(int* p, bool ready) {{ Store({argument}); }}\n"),
+                                 [("sceExampleStore", "p", ["helper call"], ["Store"])] if reported else [])
+
     def test_a_qualified_call_of_the_same_name_leaves_the_file(self):
         source = ("namespace {\nint Load(int& total, int* p) { return Example::Load(total, p); }\n}\n"
                   "int APS5_VABI sceExampleLoad(int* p) { int total = 0; return Load(total, p); }\n")
