@@ -401,7 +401,7 @@ void TestMeasuredMainPortSamplingFrequencies() {
         params.sampling_freq = samplingFreq;
         AudioOut2PortHandle port = 0;
         Require(static_cast<std::uint32_t>(sceAudioOut2PortCreate(context, &params, &port)) == 0x8026800A);
-        Require(port != 0);
+        Require(port == static_cast<AudioOut2PortHandle>(-1));
     }
     Require(sceAudioOut2ContextDestroy(context) == 0);
 }
