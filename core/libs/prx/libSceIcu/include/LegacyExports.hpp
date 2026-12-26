@@ -390,7 +390,8 @@ int APS5_VABI _ZN6icu_6813UnicodeStringC2EPDsii_nid_postfix();
 int APS5_VABI _ZNK6icu_6816ReorderingBuffer7isEmptyEv_nid_postfix();
 int APS5_VABI _ZN6icu_6813UnicodeStringC2EPKcS2__nid_postfix();
 int APS5_VABI _ZN6icu_685Edits8Iterator10readLengthEi_nid_postfix();
-int APS5_VABI ucnv_io_getConverterName_nid_postfix();
+const char* APS5_VABI ucnv_io_getConverterName_nid_postfix(const char* alias, std::int8_t* containsOption,
+                                                           std::int32_t* error);
 int APS5_VABI _ZN6icu_6813UnicodeString7replaceEiii_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_CncgR7C_minus_UUY_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_CoyVOlkpxY4_nid_no_patch();
@@ -710,7 +711,7 @@ int APS5_VABI _ZNK6icu_6810UCharsTrie8Iterator9getStringEv_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_Q9b2pE80yXA_nid_no_patch();
 int APS5_VABI _ZN6icu_687UVector14ensureCapacityEiR10UErrorCode_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_QFMXoOFv2wQ_nid_no_patch();
-int APS5_VABI ucnv_io_countKnownConverters_nid_postfix();
+std::uint16_t APS5_VABI ucnv_io_countKnownConverters_nid_postfix(std::int32_t* error);
 int APS5_VABI _ZNK6icu_6816ICULocaleService3getERKNS_6LocaleEPS1_R10UErrorCode_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_QJwd1wxTk4o_nid_no_patch();
 int APS5_VABI _ZN6icu_6815ServiceListener16getStaticClassIDEv_nid_postfix();
