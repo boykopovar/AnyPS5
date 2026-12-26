@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -41,6 +42,17 @@ constexpr int UserServiceAlreadyInitialized = static_cast<int>(0x80960003);
 constexpr std::int32_t InitialUser = 0x10000000;
 
 void Require(bool value) { if (!value) std::abort(); }
+
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
 
 void TestWithoutCache() {
     Require(sceHttpCacheTerm(1) == NotFound);
@@ -448,6 +460,24 @@ void TestRevalidation() {
     Require(sceHttpCacheTerm(exchange.cache) == 0);
 }
 
+void TestReplacementReadsFromStart() {
+    Exchange exchange{sceHttpCacheInit(0)};
+    Cached(exchange, "http://replace/a", {{"Cache-Control", "max-age=60, stale-while-revalidate=600"}, {"ETag", "old"}}, "stale body");
+    Advance(120);
+    Require(exchange.Retrieve("http://replace/a") == 0 && exchange.result == 2);
+    Require(ReadAll(exchange.request) == "stale body");
+    Require(exchange.Revalidate(200, {{"Cache-Control", "max-age=60"}, {"ETag", "new"}}) == 0 && exchange.result == 0);
+    Require(sceHttpCacheSetData(exchange.request, "new", 3) == 0);
+    Require(sceHttpCacheCompleteRequest(exchange.request) == 0);
+    Require(exchange.Revalidate(304, {{"Cache-Control", "max-age=60"}}) == 0 && exchange.result == 1);
+    Require(exchange.response.contentLength == 3);
+    char buffer[8]{};
+    Require(sceHttpCacheReadData(exchange.request, sizeof(buffer), buffer) == 3 && std::string_view(buffer, 3) == "new");
+    Require(sceHttpCacheReadData(exchange.request, sizeof(buffer), buffer) == 0);
+    exchange.Done();
+    Require(sceHttpCacheTerm(exchange.cache) == 0);
+}
+
 void TestRevalidationPrefixExclusions() {
     Exchange exchange{sceHttpCacheInit(0)};
     Cached(exchange,
@@ -819,6 +849,7 @@ int main() {
     TestStoreAndHit();
     TestLifetimeOrder();
     TestRevalidation();
+    TestReplacementReadsFromStart();
     TestRevalidationPrefixExclusions();
     TestSystemLifecycle();
     TestSystemPathMemory();
@@ -843,6 +874,13 @@ int main() {
         badUrlRequest.url = reinterpret_cast<const char*>(static_cast<std::uintptr_t>(0x10));
         errno = 71;
         Require(sceHttpCacheRetrieve(request, &badUrlRequest, &response, &next, &result) == InvalidValue && errno == 71);
+        Request nullUrlRequest{};
+        nullUrlRequest.method = 0;
+        result = 7;
+        errno = 71;
+        Require(Faults([&] { sceHttpCacheRetrieve(request, &nullUrlRequest, &response, &next, &result); }, "sceHttpCacheRetrieve"));
+        Require(errno == 71 && result == 7);
+        result = 0;
         Request goodRequest{};
         goodRequest.method = 0;
         goodRequest.url = "https://example.com/item";
