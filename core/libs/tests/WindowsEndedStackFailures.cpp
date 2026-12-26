@@ -17,7 +17,8 @@ static constexpr std::size_t STACK_BYTES = 1u << 20;
 static constexpr std::size_t LARGE_STACK_BYTES = 48u << 20;
 static constexpr int KEPT_THREADS = 64;
 static constexpr int THREADS = KEPT_THREADS + 16;
-static constexpr int EVICTION_MS = 1000;
+static constexpr ULONGLONG LIMIT_MS = 10000;
+static constexpr ULONGLONG OVERLAP_MS = 500;
 
 struct EndedStack {
     std::uintptr_t* marker = nullptr;
@@ -30,9 +31,16 @@ static std::atomic<int> refusedExitStacks{0};
 static std::atomic<int> refusedThreads{0};
 static std::atomic<bool> holdEviction{false};
 static std::atomic<bool> evicting{false};
+static std::atomic<bool> creationRefused{false};
 static std::atomic<bool> createdDuringEviction{false};
+static std::atomic<LPVOID> refusedRelease{nullptr};
 
 #define Require(value) do { if (!(value)) { std::fprintf(stderr, "WindowsEndedStackFailures failed at line %d\n", __LINE__); std::_Exit(1); } } while (false)
+
+static bool Await(const std::atomic<bool>& flag, ULONGLONG milliseconds) {
+    for (const auto end = GetTickCount64() + milliseconds; !flag.load() && GetTickCount64() < end;) Sleep(1);
+    return flag.load();
+}
 
 static void AllowHeap() {
     DWORD current = GetCurrentThreadId();
@@ -58,9 +66,15 @@ static LPVOID WINAPI AllocatePages(LPVOID address, SIZE_T bytes, DWORD type, DWO
 }
 
 static BOOL WINAPI FreePages(LPVOID address, SIZE_T bytes, DWORD type) {
+    if (LPVOID refused = address; type == MEM_RELEASE && address != nullptr && refusedRelease.compare_exchange_strong(refused, nullptr)) {
+        SetLastError(ERROR_INVALID_ADDRESS);
+        return FALSE;
+    }
     if (type != MEM_RELEASE || !holdEviction.exchange(false)) return VirtualFree(address, bytes, type);
+    creationRefused.store(false);
     evicting.store(true);
-    for (int i = 0; i < EVICTION_MS && !createdDuringEviction.load(); ++i) Sleep(1);
+    Require(Await(creationRefused, LIMIT_MS));
+    Await(createdDuringEviction, OVERLAP_MS);
     const BOOL freed = VirtualFree(address, bytes, type);
     evicting.store(false);
     return freed;
@@ -70,6 +84,7 @@ static std::uintptr_t CreateHostThread(void* security, unsigned stackBytes, _beg
     if (refusedThreads.load() != 0) {
         refusedThreads.fetch_sub(1);
         threadWithoutHeap.store(GetCurrentThreadId());
+        creationRefused.store(true);
         errno = EAGAIN;
         return 0;
     }
@@ -163,11 +178,23 @@ static void RefusedThreadWaitsForEviction() {
     Require(StillReadable(evicted));
     holdEviction.store(true);
     Require(scePthreadDetach(Start(evictor, LARGE_STACK_BYTES)) == SCE_OK);
-    while (!evicting.load()) Sleep(1);
+    Require(Await(evicting, LIMIT_MS));
     refusedThreads.store(1);
     Finish(last, STACK_BYTES);
     Require(refusedThreads.load() == 0 && !createdDuringEviction.load());
     Require(!StillReadable(evicted) && !StillReadable(evictor) && StillReadable(last));
+}
+
+static void RefusedReleaseKeepsEvicting() {
+    static EndedStack lost, evicted, last;
+    Finish(lost, LARGE_STACK_BYTES);
+    MEMORY_BASIC_INFORMATION memory{};
+    Require(VirtualQuery(lost.marker, &memory, sizeof(memory)) == sizeof(memory));
+    refusedRelease.store(memory.AllocationBase);
+    Finish(evicted, LARGE_STACK_BYTES);
+    Require(refusedRelease.load() == nullptr && StillReadable(lost) && StillReadable(evicted));
+    Finish(last, LARGE_STACK_BYTES);
+    Require(!StillReadable(evicted) && StillReadable(last));
 }
 
 int main() {
@@ -181,4 +208,5 @@ int main() {
     RefusedThreadFreesStacksWithoutHeap(ended);
     RefusedExitStackFreesOlderStacks();
     RefusedThreadWaitsForEviction();
+    RefusedReleaseKeepsEvicting();
 }
