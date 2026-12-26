@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <optional>
 #include <stdexcept>
 
 namespace ShaderRecompiler {
@@ -171,6 +172,31 @@ std::uint32_t embeddedFetchDstSize(const RdnaInstruction& inst) {
     switch (inst.op) {
     case RdnaOpcode::VMadU64U32:
     case RdnaOpcode::VMadI64I32:
+    case RdnaOpcode::VFmaF64:
+    case RdnaOpcode::VAddF64:
+    case RdnaOpcode::VMulF64:
+    case RdnaOpcode::VMinF64:
+    case RdnaOpcode::VMaxF64:
+    case RdnaOpcode::VLdexpF64:
+    case RdnaOpcode::VCvtF64I32:
+    case RdnaOpcode::VCvtF64F32:
+    case RdnaOpcode::VCvtF64U32:
+    case RdnaOpcode::VTruncF64:
+    case RdnaOpcode::VCeilF64:
+    case RdnaOpcode::VRndneF64:
+    case RdnaOpcode::VFloorF64:
+    case RdnaOpcode::VFrexpMantF64:
+    case RdnaOpcode::VFractF64:
+    case RdnaOpcode::VRcpF64:
+    case RdnaOpcode::VRsqF64:
+    case RdnaOpcode::VSqrtF64:
+    case RdnaOpcode::VTrigPreopF64:
+    case RdnaOpcode::VDivScaleF64:
+    case RdnaOpcode::VDivFmasF64:
+    case RdnaOpcode::VDivFixupF64:
+    case RdnaOpcode::VLshlrevB64:
+    case RdnaOpcode::VLshrrevB64:
+    case RdnaOpcode::VAshrrevI64:
     case RdnaOpcode::VQsadPkU16U8:
     case RdnaOpcode::VMqsadPkU16U8:
         return 2u;
@@ -178,6 +204,180 @@ std::uint32_t embeddedFetchDstSize(const RdnaInstruction& inst) {
         return 4u;
     default:
         return decodedDstSize(inst);
+    }
+}
+
+std::uint32_t scalarWriteDwords(const RdnaInstruction& inst, std::uint32_t waveSize) {
+    switch (inst.family) {
+    case RdnaInstructionFamily::SMEM:
+        return inst.op == RdnaOpcode::SMemtime || inst.op == RdnaOpcode::SMemrealtime ? 2u : decodedDstSize(inst);
+    case RdnaInstructionFamily::VOP1:
+    case RdnaInstructionFamily::VOP2:
+    case RdnaInstructionFamily::VOP3:
+    case RdnaInstructionFamily::VOP3P:
+    case RdnaInstructionFamily::VOPC:
+        return inst.op == RdnaOpcode::VReadlaneB32 || inst.op == RdnaOpcode::VReadfirstlaneB32 || waveSize == 32u ? 1u : 2u;
+    default:
+        return decodedDstSize(inst);
+    }
+}
+
+void applyScalarState(ScalarBank& sgprs, const RdnaInstruction& inst, std::uint32_t waveSize, bool trackVectorLanes, VectorLaneMap& vectorLanes) {
+    switch (inst.op) {
+    case RdnaOpcode::VWritelaneB32: {
+        std::uint32_t lane = 0u;
+        if (trackVectorLanes && isVectorOperand(inst.destination) && isScalarOperand(inst.source0) && scalarSlot(inst.source0) < sgprs.size() && tryConstantOperand(sgprs, inst.source1, lane)) {
+            vectorLanes[vectorLaneKey(inst.destination.reg, normalizeLane(lane, waveSize))] = sgprs[scalarSlot(inst.source0)];
+        } else if (isVectorOperand(inst.destination)) {
+            clearVectorLanes(vectorLanes, inst.destination.reg);
+        }
+        break;
+    }
+    case RdnaOpcode::VReadlaneB32: {
+        std::uint32_t lane = 0u;
+        if (trackVectorLanes && isScalarOperand(inst.destination) && scalarSlot(inst.destination) < sgprs.size() && isVectorOperand(inst.source0) && tryConstantOperand(sgprs, inst.source1, lane)) {
+            const auto found = vectorLanes.find(vectorLaneKey(inst.source0.reg, normalizeLane(lane, waveSize)));
+            sgprs[scalarSlot(inst.destination)] = found != vectorLanes.end() ? found->second : SgprValue{};
+        } else if (isScalarOperand(inst.destination)) {
+            clearScalarRange(sgprs, inst.destination, 1u);
+        }
+        break;
+    }
+    case RdnaOpcode::SMovB32:
+        if (isScalarOperand(inst.destination) && isScalarOperand(inst.source0) && scalarSlot(inst.source0) < sgprs.size()) {
+            sgprs[scalarSlot(inst.destination)] = sgprs[scalarSlot(inst.source0)];
+        } else if (isScalarOperand(inst.destination)) {
+            std::uint32_t value = 0u;
+            if (tryConstantOperand(sgprs, inst.source0, value)) {
+                auto& dst = sgprs[scalarSlot(inst.destination)];
+                dst = SgprValue{};
+                dst.kind = SgprValueKind::Constant;
+                dst.constant = value;
+            } else {
+                clearScalarRange(sgprs, inst.destination, 1u);
+            }
+        }
+        break;
+    case RdnaOpcode::SMovreldB32:
+    case RdnaOpcode::SMovreldB64:
+    case RdnaOpcode::SMovrelsd2B32:
+        sgprs.fill(SgprValue{});
+        break;
+    case RdnaOpcode::SMovrelsB32:
+    case RdnaOpcode::SMovrelsB64:
+        if (isScalarOperand(inst.destination)) {
+            clearScalarRange(sgprs, inst.destination, decodedDstSize(inst));
+        }
+        break;
+    case RdnaOpcode::SMovkI32:
+        if (isScalarOperand(inst.destination)) {
+            auto& dst = sgprs[scalarSlot(inst.destination)];
+            dst = SgprValue{};
+            dst.kind = SgprValueKind::Constant;
+            dst.constant = inst.source0.value;
+        }
+        break;
+    case RdnaOpcode::SGetregB32:
+    case RdnaOpcode::SCmovkI32:
+        if (isScalarOperand(inst.destination)) {
+            clearScalarRange(sgprs, inst.destination, 1u);
+        }
+        break;
+    default:
+        if (isScalarLoad(inst.op)) {
+            if (isScalarOperand(inst.source0) && scalarSlot(inst.source0) < sgprs.size() && sgprs[scalarSlot(inst.source0)].kind == SgprValueKind::AttributeTable) {
+                std::uint32_t rawOffset = 0u;
+                if (trySmemOffset(sgprs, inst, rawOffset)) {
+                    const auto slot = scalarSlot(inst.destination);
+                    const std::int32_t index = static_cast<std::int32_t>(rawOffset / 4u);
+                    for (std::uint32_t i = 0u; i < decodedDstSize(inst) && slot + i < sgprs.size(); i++) {
+                        auto& dst = sgprs[slot + i];
+                        dst = SgprValue{};
+                        dst.kind = SgprValueKind::Attribute;
+                        dst.attributeId = index + static_cast<std::int32_t>(i);
+                        dst.loadPcs.push_back(inst.programCounter);
+                    }
+                } else {
+                    clearScalarRange(sgprs, inst.destination, decodedDstSize(inst));
+                }
+            } else if (isScalarOperand(inst.source0) && scalarSlot(inst.source0) < sgprs.size() && sgprs[scalarSlot(inst.source0)].kind == SgprValueKind::BufferTable) {
+                const auto slot = scalarSlot(inst.destination);
+                std::uint32_t rawOffset = 0u;
+                if (trySmemOffset(sgprs, inst, rawOffset)) {
+                    for (std::uint32_t i = 0u; i < decodedDstSize(inst) && slot + i < sgprs.size(); i++) {
+                        auto& dst = sgprs[slot + i];
+                        dst = SgprValue{};
+                        dst.kind = SgprValueKind::Buffer;
+                        dst.attributeId = bufferAttributeFromOffset(rawOffset, i);
+                        dst.dword = i;
+                        dst.loadPcs.push_back(inst.programCounter);
+                    }
+                } else if (isScalarOperand(inst.source1) && scalarSlot(inst.source1) < sgprs.size() && sgprs[scalarSlot(inst.source1)].kind == SgprValueKind::Attribute && (inst.memoryOffset & 0x3u) == 0u) {
+                    const auto attribute = sgprs[scalarSlot(inst.source1)];
+                    for (std::uint32_t i = 0u; i < decodedDstSize(inst) && slot + i < sgprs.size(); i++) {
+                        auto& dst = sgprs[slot + i];
+                        dst = SgprValue{};
+                        dst.kind = SgprValueKind::Buffer;
+                        dst.attributeId = attribute.attributeId;
+                        dst.dword = i;
+                        dst.loadPcs = attribute.loadPcs;
+                        dst.loadPcs.push_back(inst.programCounter);
+                    }
+                } else {
+                    clearScalarRange(sgprs, inst.destination, decodedDstSize(inst));
+                }
+            } else {
+                clearScalarRange(sgprs, inst.destination, decodedDstSize(inst));
+            }
+        } else if (isAttributePropagationAlu(inst.op)) {
+            if (isScalarOperand(inst.destination) && isScalarOperand(inst.source0) && scalarSlot(inst.source0) < sgprs.size() && sgprs[scalarSlot(inst.source0)].kind == SgprValueKind::Attribute) {
+                sgprs[scalarSlot(inst.destination)] = sgprs[scalarSlot(inst.source0)];
+            } else if (isScalarOperand(inst.destination)) {
+                std::uint32_t src0 = 0u;
+                std::uint32_t src1 = 0u;
+                if (tryConstantOperand(sgprs, inst.source0, src0) && tryConstantOperand(sgprs, inst.source1, src1)) {
+                    auto& dst = sgprs[scalarSlot(inst.destination)];
+                    dst = SgprValue{};
+                    dst.kind = SgprValueKind::Constant;
+                    switch (inst.op) {
+                    case RdnaOpcode::SAndB32:
+                        dst.constant = src0 & src1;
+                        break;
+                    case RdnaOpcode::SLshlB32:
+                        dst.constant = src0 << (src1 & 31u);
+                        break;
+                    case RdnaOpcode::SBfeU32:
+                        dst.constant = scalarBfeU32(src0, src1);
+                        break;
+                    default:
+                        dst.constant = src0 + src1;
+                        break;
+                    }
+                } else {
+                    clearScalarRange(sgprs, inst.destination, 1u);
+                }
+            }
+        } else if (inst.op != RdnaOpcode::VCndmaskB32 && !isFormattedBufferLoad(inst.op)) {
+            if (isScalarOperand(inst.destination)) {
+                clearScalarRange(sgprs, inst.destination, scalarWriteDwords(inst, waveSize));
+            }
+            if (isScalarOperand(inst.destination2)) {
+                clearScalarRange(sgprs, inst.destination2, scalarWriteDwords(inst, waveSize));
+            }
+        }
+        break;
+    }
+    if (!vectorLanes.empty()) {
+        if (inst.op == RdnaOpcode::VMovreldB32 || inst.op == RdnaOpcode::VMovrelsdB32 || inst.op == RdnaOpcode::VMovrelsd2B32 || inst.op == RdnaOpcode::VSwaprelB32) {
+            vectorLanes.clear();
+        } else if (inst.op == RdnaOpcode::VSwapB32) {
+            clearVectorLanes(vectorLanes, inst.destination.reg);
+            clearVectorLanes(vectorLanes, inst.source0.reg);
+        } else if (inst.op != RdnaOpcode::VWritelaneB32 && isVectorOperand(inst.destination)) {
+            for (std::uint32_t i = 0u; i < embeddedFetchDstSize(inst) && inst.destination.reg + i < kVectorSlotCount; i++) {
+                clearVectorLanes(vectorLanes, inst.destination.reg + i);
+            }
+        }
     }
 }
 
@@ -355,7 +555,7 @@ bool mayReachVgpr(const RdnaInstruction& inst, std::uint32_t reg) {
         const auto width = inst.op == RdnaOpcode::VMqsadU32U8 && i == 2u ? 4u : 2u;
         if (isVectorOperand(*sources[i]) && reg >= sources[i]->reg && reg < sources[i]->reg + width) return true;
     }
-    return isVectorOperand(inst.destination) && reg >= inst.destination.reg && reg < inst.destination.reg + std::max(embeddedFetchDstSize(inst), 2u);
+    return isVectorOperand(inst.destination) && reg >= inst.destination.reg && reg < inst.destination.reg + embeddedFetchDstSize(inst);
 }
 
 bool writesExec(const RdnaInstruction& inst) {
@@ -394,10 +594,26 @@ bool writesExec(const RdnaInstruction& inst) {
     }
 }
 
-bool setsExecAllOnes(const RdnaInstruction& inst) {
+bool setsEntryLaneMask(const RdnaInstruction& inst, std::uint32_t waveSize) {
+    if (inst.destination.kind != RdnaOperandKind::ExecLo) return false;
     const bool allOnes = inst.source0.kind == RdnaOperandKind::IntegerInlineConstant && inst.source0.signedVal == -1;
-    if (!allOnes || inst.destination.kind != RdnaOperandKind::ExecLo) return false;
-    return inst.op == RdnaOpcode::SMovB64;
+    const bool zero = inst.source1.kind == RdnaOperandKind::IntegerInlineConstant && inst.source1.signedVal == 0;
+    switch (inst.op) {
+    case RdnaOpcode::SMovB64:
+        return allOnes;
+    case RdnaOpcode::SMovB32:
+        return waveSize == 32u && allOnes;
+    case RdnaOpcode::SLshrB64:
+        return allOnes && isScalarOperand(inst.source1);
+    case RdnaOpcode::SBfmB64:
+        return isScalarOperand(inst.source0) && zero;
+    case RdnaOpcode::SLshrB32:
+        return waveSize == 32u && allOnes && isScalarOperand(inst.source1);
+    case RdnaOpcode::SBfmB32:
+        return waveSize == 32u && isScalarOperand(inst.source0) && zero;
+    default:
+        return false;
+    }
 }
 
 bool writesSgprMask(const RdnaInstruction& inst, std::uint32_t sgpr, std::uint32_t waveSize) {
@@ -447,6 +663,218 @@ bool carryObserved(const RdnaProgram& program, std::size_t addIndex, std::uint32
     return false;
 }
 
+struct EmbeddedIndexOrigin {
+    bool vertex = false;
+    bool instance = false;
+    std::int32_t vertexOffset = -1;
+    std::int32_t instanceOffset = -1;
+};
+
+struct EmbeddedProvenanceState {
+    std::array<bool, kScalarSlotCount> initialUserData{};
+    std::array<EmbeddedIndexOrigin, kVectorSlotCount> origins{};
+    ScalarBank scalars{};
+    VectorLaneMap lanes;
+    bool entryLaneMaskOpen = true;
+};
+
+bool sameEmbeddedIndexOrigin(const EmbeddedIndexOrigin& a, const EmbeddedIndexOrigin& b) {
+    return a.vertex == b.vertex && a.instance == b.instance && a.vertexOffset == b.vertexOffset && a.instanceOffset == b.instanceOffset;
+}
+
+bool sameSgprValue(const SgprValue& a, const SgprValue& b) {
+    return a.kind == b.kind && a.attributeId == b.attributeId && a.constant == b.constant && a.dword == b.dword && a.loadPcs == b.loadPcs;
+}
+
+EmbeddedProvenanceState mergeProvenanceState(const EmbeddedProvenanceState& a, const EmbeddedProvenanceState& b) {
+    EmbeddedProvenanceState merged;
+    for (std::uint32_t i = 0u; i < kScalarSlotCount; i++) {
+        merged.initialUserData[i] = a.initialUserData[i] && b.initialUserData[i];
+        if (sameSgprValue(a.scalars[i], b.scalars[i])) merged.scalars[i] = a.scalars[i];
+    }
+    for (std::uint32_t i = 0u; i < kVectorSlotCount; i++) {
+        if (sameEmbeddedIndexOrigin(a.origins[i], b.origins[i])) merged.origins[i] = a.origins[i];
+    }
+    for (const auto& lane : a.lanes) {
+        const auto found = b.lanes.find(lane.first);
+        if (found != b.lanes.end() && sameSgprValue(lane.second, found->second)) merged.lanes.emplace(lane.first, lane.second);
+    }
+    merged.entryLaneMaskOpen = a.entryLaneMaskOpen && b.entryLaneMaskOpen;
+    return merged;
+}
+
+void poisonProvenanceState(EmbeddedProvenanceState& state) {
+    state.initialUserData.fill(false);
+    state.origins.fill(EmbeddedIndexOrigin{});
+    state.scalars.fill(SgprValue{});
+    state.lanes.clear();
+    state.entryLaneMaskOpen = false;
+}
+
+bool hasInitialEmbeddedIndices(const RdnaProgram& program, EmbeddedFetchPlan& plan, std::uint32_t attribSlot, std::uint32_t bufferSlot, std::uint32_t userDataBaseRegister, std::uint32_t userDataCount, std::uint32_t waveSize, bool trackVectorLanes, const std::vector<std::uint32_t>& vertexAddPcs, const std::vector<std::uint32_t>& instanceAddPcs) {
+    if (plan.loads.empty()) return true;
+    if (plan.vertexOffsetConflict || plan.instanceOffsetConflict) return false;
+    const auto lastLoad = std::max_element(plan.loads.begin(), plan.loads.end(), [](const auto& a, const auto& b) { return a.programCounter < b.programCounter; })->programCounter;
+    std::map<std::uint32_t, std::size_t> instructionByPc;
+    for (std::size_t i = 0u; i < program.instructions.size(); i++) instructionByPc.emplace(program.instructions[i].programCounter, i);
+    for (const auto& inst : program.instructions) {
+        if (inst.op == RdnaOpcode::SSetpcB64 || inst.op == RdnaOpcode::SSwappcB64 || inst.op == RdnaOpcode::SCallB64 || inst.op == RdnaOpcode::SRfeB64 || inst.op == RdnaOpcode::Unknown || inst.op == RdnaOpcode::Invalid) return false;
+        if (IsDirectBranchOpcode(inst.op) && inst.branchTarget <= lastLoad && (inst.branchTarget <= inst.programCounter || instructionByPc.find(inst.branchTarget) == instructionByPc.end())) return false;
+    }
+    std::map<std::uint32_t, std::size_t> loadByPc;
+    for (std::size_t i = 0u; i < plan.loads.size(); i++) loadByPc.emplace(plan.loads[i].programCounter, i);
+    EmbeddedProvenanceState initial;
+    for (std::uint32_t reg = userDataBaseRegister; reg < initial.initialUserData.size() && reg - userDataBaseRegister < userDataCount; reg++) initial.initialUserData[reg] = true;
+    initial.origins[kVertexIndexVgpr].vertex = true;
+    initial.origins[kInstanceIndexVgpr].instance = true;
+    initial.scalars[attribSlot].kind = SgprValueKind::AttributeTable;
+    initial.scalars[attribSlot + 1u].kind = SgprValueKind::AttributeTable;
+    initial.scalars[bufferSlot].kind = SgprValueKind::BufferTable;
+    initial.scalars[bufferSlot + 1u].kind = SgprValueKind::BufferTable;
+    initial.entryLaneMaskOpen = true;
+    std::vector<bool> proven(plan.loads.size(), false);
+    std::map<std::uint32_t, EmbeddedProvenanceState> branchStates;
+    if (!program.instructions.empty()) branchStates.emplace(program.instructions.front().programCounter, initial);
+    std::optional<EmbeddedProvenanceState> fallthrough;
+    std::uint32_t fallthroughPc = 0u;
+    const auto propagate = [&](std::uint32_t targetPc, const EmbeddedProvenanceState& state) {
+        if (targetPc > lastLoad) return;
+        const auto found = branchStates.find(targetPc);
+        if (found == branchStates.end()) {
+            branchStates.emplace(targetPc, state);
+        } else {
+            found->second = mergeProvenanceState(found->second, state);
+        }
+    };
+    const auto unmodified = [](const RdnaOperand& operand) {
+        return !operand.clamp && !operand.negate && !operand.negateHi && !operand.absolute && !operand.opSel && !operand.opSelHi && !operand.dpp && !operand.dpp8 && !operand.explicitSdwaDst && !operand.sdwaSext && operand.sdwaSel == 6u && operand.omod == 0u;
+    };
+    const auto originTracked = [](const EmbeddedIndexOrigin& origin) {
+        return origin.vertex || origin.instance || origin.vertexOffset >= 0 || origin.instanceOffset >= 0;
+    };
+    const auto operandTouchesOrigin = [&](const EmbeddedProvenanceState& state, const RdnaOperand& operand, std::uint32_t width) {
+        if (!isVectorOperand(operand)) return false;
+        for (std::uint32_t i = 0u; i < width && operand.reg + i < state.origins.size(); i++) {
+            if (originTracked(state.origins[operand.reg + i])) return true;
+        }
+        return false;
+    };
+    const auto instructionTouchesOrigin = [&](const EmbeddedProvenanceState& state, const RdnaInstruction& inst) {
+        if (operandTouchesOrigin(state, inst.destination, embeddedFetchDstSize(inst)) || operandTouchesOrigin(state, inst.destination2, 2u)) return true;
+        if (operandTouchesOrigin(state, inst.source0, 2u) || operandTouchesOrigin(state, inst.source1, 2u) || operandTouchesOrigin(state, inst.source3, 2u)) return true;
+        return operandTouchesOrigin(state, inst.source2, inst.op == RdnaOpcode::VMqsadU32U8 ? 4u : 2u);
+    };
+    for (const auto& inst : program.instructions) {
+        if (inst.programCounter > lastLoad) break;
+        std::optional<EmbeddedProvenanceState> incoming;
+        const auto branch = branchStates.find(inst.programCounter);
+        if (branch != branchStates.end()) {
+            incoming.emplace(std::move(branch->second));
+            branchStates.erase(branch);
+        }
+        if (fallthrough.has_value() && fallthroughPc == inst.programCounter) {
+            if (incoming.has_value()) {
+                incoming = mergeProvenanceState(*incoming, *fallthrough);
+            } else {
+                incoming = std::move(*fallthrough);
+            }
+        }
+        fallthrough.reset();
+        if (!incoming.has_value()) continue;
+        auto state = std::move(*incoming);
+        const std::uint32_t nextPc = inst.programCounter + inst.wordCount * 4u;
+        if (inst.op == RdnaOpcode::SEndpgm || inst.op == RdnaOpcode::SCodeEnd) continue;
+        if (IsDirectBranchOpcode(inst.op)) {
+            if (inst.op == RdnaOpcode::SSubvectorLoopBegin || inst.op == RdnaOpcode::SSubvectorLoopEnd) {
+                poisonProvenanceState(state);
+                fallthrough = std::move(state);
+                fallthroughPc = nextPc;
+                continue;
+            }
+            propagate(inst.branchTarget, state);
+            if (inst.op != RdnaOpcode::SBranch) {
+                fallthrough = std::move(state);
+                fallthroughPc = nextPc;
+            }
+            continue;
+        }
+        if (leavesStraightLine(inst)) {
+            poisonProvenanceState(state);
+            fallthrough = std::move(state);
+            fallthroughPc = nextPc;
+            continue;
+        }
+        const bool vertexAdd = std::find(vertexAddPcs.begin(), vertexAddPcs.end(), inst.programCounter) != vertexAddPcs.end();
+        const bool instanceAdd = std::find(instanceAddPcs.begin(), instanceAddPcs.end(), inst.programCounter) != instanceAddPcs.end();
+        const auto load = loadByPc.find(inst.programCounter);
+        const bool plannedLoad = load != loadByPc.end();
+        if (writesExec(inst) && !(state.entryLaneMaskOpen && setsEntryLaneMask(inst, waveSize))) poisonProvenanceState(state);
+        if (vertexAdd || instanceAdd || plannedLoad || instructionTouchesOrigin(state, inst)) state.entryLaneMaskOpen = false;
+        if ((inst.family == RdnaInstructionFamily::MIMG && (inst.rawWords[0] & 0x00030000u) != 0u) || ((inst.family == RdnaInstructionFamily::MUBUF || inst.family == RdnaInstructionFamily::MTBUF) && (inst.rawWords[1] & 0x00800000u) != 0u)) poisonProvenanceState(state);
+        if (plannedLoad) {
+            bool matches = isVectorOperand(inst.source0) && inst.source0.reg < state.origins.size();
+            if (matches) {
+                const auto& origin = state.origins[inst.source0.reg];
+                matches = origin.vertex && origin.instance && origin.vertexOffset == plan.vertexOffsetSgpr && origin.instanceOffset == plan.instanceOffsetSgpr;
+            }
+            if (matches) {
+                const auto& expected = plan.loads[load->second];
+                if (!isScalarOperand(inst.source1)) {
+                    matches = false;
+                } else {
+                    const auto slot = scalarSlot(inst.source1);
+                    matches = slot < state.scalars.size() && holdsLoadedDescriptor(state.scalars, slot) && state.scalars[slot].attributeId == expected.attributeId && state.scalars[slot].loadPcs == expected.prologLoads;
+                }
+            }
+            if (matches) proven[load->second] = true;
+        }
+        std::uint32_t sadZero = 0u;
+        const bool sadZeroConstant = inst.op != RdnaOpcode::VSadU32 || (tryConstantOperand(state.scalars, inst.source1, sadZero) && sadZero == 0u);
+        EmbeddedIndexOrigin next;
+        if ((vertexAdd || instanceAdd) && sadZeroConstant && isVectorOperand(inst.destination) && inst.destination.reg < state.origins.size() && isScalarOperand(inst.source0) && scalarSlot(inst.source0) < state.initialUserData.size() && state.initialUserData[scalarSlot(inst.source0)] && !inst.clampResult && unmodified(inst.destination) && unmodified(inst.source0) && unmodified(inst.source1) && unmodified(inst.source2)) {
+            const auto& previous = state.origins[inst.destination.reg];
+            if (vertexAdd && inst.destination.reg == kVertexIndexVgpr && previous.vertex && !previous.instance && previous.vertexOffset == -1) {
+                next = previous;
+                next.vertexOffset = static_cast<std::int32_t>(scalarSlot(inst.source0));
+            }
+            if (instanceAdd && inst.destination.reg == kInstanceIndexVgpr && previous.instance && !previous.vertex && previous.instanceOffset == -1) {
+                next = previous;
+                next.instanceOffset = static_cast<std::int32_t>(scalarSlot(inst.source0));
+            }
+        } else if (inst.op == RdnaOpcode::VCndmaskB32 && isVectorOperand(inst.source0) && inst.source0.reg == kInstanceIndexVgpr && isVectorOperand(inst.source1) && inst.source1.reg == kVertexIndexVgpr && !inst.clampResult && unmodified(inst.destination) && unmodified(inst.source0) && unmodified(inst.source1)) {
+            const auto& vertex = state.origins[kVertexIndexVgpr];
+            const auto& instance = state.origins[kInstanceIndexVgpr];
+            if (vertex.vertex && !vertex.instance && instance.instance && !instance.vertex) next = EmbeddedIndexOrigin{true, true, vertex.vertexOffset, instance.instanceOffset};
+        }
+        if (inst.op == RdnaOpcode::SMovreldB32 || inst.op == RdnaOpcode::SMovreldB64 || inst.op == RdnaOpcode::SMovrelsd2B32) state.initialUserData.fill(false);
+        const auto invalidateScalar = [&](const RdnaOperand& destination, std::uint32_t width) {
+            if (!isScalarOperand(destination)) return;
+            const auto first = scalarSlot(destination);
+            for (std::uint32_t i = 0u; i < width && first + i < state.initialUserData.size(); i++) state.initialUserData[first + i] = false;
+        };
+        invalidateScalar(inst.destination, scalarWriteDwords(inst, waveSize));
+        invalidateScalar(inst.destination2, scalarWriteDwords(inst, waveSize));
+        const auto invalidateVector = [&](const RdnaOperand& destination, std::uint32_t width) {
+            if (!isVectorOperand(destination)) return;
+            for (std::uint32_t i = 0u; i < width && destination.reg + i < state.origins.size(); i++) state.origins[destination.reg + i] = EmbeddedIndexOrigin{};
+        };
+        if (inst.op == RdnaOpcode::VMovreldB32 || inst.op == RdnaOpcode::VMovrelsdB32 || inst.op == RdnaOpcode::VMovrelsd2B32 || inst.op == RdnaOpcode::VSwaprelB32) state.origins.fill(EmbeddedIndexOrigin{});
+        invalidateVector(inst.destination, embeddedFetchDstSize(inst));
+        invalidateVector(inst.destination2, 2u);
+        if (inst.op == RdnaOpcode::VSwapB32) invalidateVector(inst.source0, 1u);
+        if (isVectorOperand(inst.destination) && inst.destination.reg < state.origins.size()) state.origins[inst.destination.reg] = next;
+        applyScalarState(state.scalars, inst, waveSize, trackVectorLanes, state.lanes);
+        fallthrough = std::move(state);
+        fallthroughPc = nextPc;
+    }
+    std::vector<EmbeddedFetchLoad> keptLoads;
+    for (std::size_t i = 0u; i < plan.loads.size(); i++) {
+        if (proven[i]) keptLoads.push_back(plan.loads[i]);
+    }
+    if (keptLoads.empty()) return false;
+    plan.loads = std::move(keptLoads);
+    return true;
+}
 }
 
 EmbeddedFetchPlan EmbeddedVertexFetchAnalyzer::Analyze(const RdnaProgram& program, std::uint32_t attributeTableRegister, std::uint32_t bufferTableRegister, std::uint32_t userDataBaseRegister, std::uint32_t userDataCount, std::uint32_t waveSize) const {
@@ -504,180 +932,29 @@ EmbeddedFetchPlan EmbeddedVertexFetchAnalyzer::Analyze(const RdnaProgram& progra
                 (vertexIndexAccumulator ? vertexAddPcs : instanceAddPcs).push_back(inst.programCounter);
             }
         }
-        switch (inst.op) {
-        case RdnaOpcode::VWritelaneB32: {
-            std::uint32_t lane = 0u;
-            if (isVectorOperand(inst.destination) && inst.destination.reg < vgprIsIndex.size()) {
-                vgprIsIndex[inst.destination.reg] = false;
-            }
-            if (trackVectorLanes && isVectorOperand(inst.destination) && isScalarOperand(inst.source0) && scalarSlot(inst.source0) < sgprs.size() && tryConstantOperand(sgprs, inst.source1, lane)) {
-                vectorLanes[vectorLaneKey(inst.destination.reg, normalizeLane(lane, waveSize))] = sgprs[scalarSlot(inst.source0)];
-            } else if (isVectorOperand(inst.destination)) {
-                clearVectorLanes(vectorLanes, inst.destination.reg);
-            }
-            break;
+        if (inst.op == RdnaOpcode::VWritelaneB32 && isVectorOperand(inst.destination) && inst.destination.reg < vgprIsIndex.size()) {
+            vgprIsIndex[inst.destination.reg] = false;
         }
-        case RdnaOpcode::VReadlaneB32: {
-            std::uint32_t lane = 0u;
-            if (trackVectorLanes && isScalarOperand(inst.destination) && scalarSlot(inst.destination) < sgprs.size() && isVectorOperand(inst.source0) && tryConstantOperand(sgprs, inst.source1, lane)) {
-                const auto found = vectorLanes.find(vectorLaneKey(inst.source0.reg, normalizeLane(lane, waveSize)));
-                sgprs[scalarSlot(inst.destination)] = found != vectorLanes.end() ? found->second : SgprValue{};
-            } else if (isScalarOperand(inst.destination)) {
-                clearScalarRange(sgprs, inst.destination, 1u);
-            }
-            break;
+        if (inst.op == RdnaOpcode::VCndmaskB32 && isVectorOperand(inst.destination) && inst.destination.reg < vgprIsIndex.size() && isVectorOperand(inst.source0) && inst.source0.reg == kInstanceIndexVgpr && isVectorOperand(inst.source1) && inst.source1.reg == kVertexIndexVgpr) {
+            vgprIsIndex[inst.destination.reg] = true;
         }
-        case RdnaOpcode::SMovB32:
-            if (isScalarOperand(inst.destination) && isScalarOperand(inst.source0) && scalarSlot(inst.source0) < sgprs.size()) {
-                sgprs[scalarSlot(inst.destination)] = sgprs[scalarSlot(inst.source0)];
-            } else if (isScalarOperand(inst.destination)) {
-                std::uint32_t value = 0u;
-                if (tryConstantOperand(sgprs, inst.source0, value)) {
-                    auto& dst = sgprs[scalarSlot(inst.destination)];
-                    dst = SgprValue{};
-                    dst.kind = SgprValueKind::Constant;
-                    dst.constant = value;
-                } else {
-                    clearScalarRange(sgprs, inst.destination, 1u);
+        if (isFormattedBufferLoad(inst.op) && isVectorOperand(inst.source0) && inst.source0.reg < vgprIsIndex.size() && vgprIsIndex[inst.source0.reg] && isScalarOperand(inst.source1) && holdsLoadedDescriptor(sgprs, scalarSlot(inst.source1))) {
+            const auto& buffer = sgprs[scalarSlot(inst.source1)];
+            if (plan.loads.empty()) {
+                if (!vertexOffsetConflict) {
+                    plan.vertexOffsetSgpr = vertexOffsetCandidate;
+                }
+                if (!instanceOffsetConflict) {
+                    plan.instanceOffsetSgpr = instanceOffsetCandidate;
                 }
             }
-            break;
-        case RdnaOpcode::SMovreldB32:
-        case RdnaOpcode::SMovreldB64:
-        case RdnaOpcode::SMovrelsd2B32:
-            sgprs.fill(SgprValue{});
-            break;
-        case RdnaOpcode::SMovrelsB32:
-        case RdnaOpcode::SMovrelsB64:
-            if (isScalarOperand(inst.destination)) {
-                clearScalarRange(sgprs, inst.destination, decodedDstSize(inst));
-            }
-            break;
-        case RdnaOpcode::SMovkI32:
-            if (isScalarOperand(inst.destination)) {
-                auto& dst = sgprs[scalarSlot(inst.destination)];
-                dst = SgprValue{};
-                dst.kind = SgprValueKind::Constant;
-                dst.constant = inst.source0.value;
-            }
-            break;
-        case RdnaOpcode::SGetregB32:
-        case RdnaOpcode::SCmovkI32:
-            if (isScalarOperand(inst.destination)) {
-                clearScalarRange(sgprs, inst.destination, 1u);
-            }
-            break;
-        default:
-            if (isScalarLoad(inst.op)) {
-                if (isScalarOperand(inst.source0) && scalarSlot(inst.source0) < sgprs.size() && sgprs[scalarSlot(inst.source0)].kind == SgprValueKind::AttributeTable) {
-                    std::uint32_t rawOffset = 0u;
-                    if (trySmemOffset(sgprs, inst, rawOffset)) {
-                        const auto slot = scalarSlot(inst.destination);
-                        const std::int32_t index = static_cast<std::int32_t>(rawOffset / 4u);
-                        for (std::uint32_t i = 0u; i < decodedDstSize(inst) && slot + i < sgprs.size(); i++) {
-                            auto& dst = sgprs[slot + i];
-                            dst = SgprValue{};
-                            dst.kind = SgprValueKind::Attribute;
-                            dst.attributeId = index + static_cast<std::int32_t>(i);
-                            dst.loadPcs.push_back(inst.programCounter);
-                        }
-                    } else {
-                        clearScalarRange(sgprs, inst.destination, decodedDstSize(inst));
-                    }
-                } else if (isScalarOperand(inst.source0) && scalarSlot(inst.source0) < sgprs.size() && sgprs[scalarSlot(inst.source0)].kind == SgprValueKind::BufferTable) {
-                    const auto slot = scalarSlot(inst.destination);
-                    std::uint32_t rawOffset = 0u;
-                    if (trySmemOffset(sgprs, inst, rawOffset)) {
-                        for (std::uint32_t i = 0u; i < decodedDstSize(inst) && slot + i < sgprs.size(); i++) {
-                            auto& dst = sgprs[slot + i];
-                            dst = SgprValue{};
-                            dst.kind = SgprValueKind::Buffer;
-                            dst.attributeId = bufferAttributeFromOffset(rawOffset, i);
-                            dst.dword = i;
-                            dst.loadPcs.push_back(inst.programCounter);
-                        }
-                    } else if (isScalarOperand(inst.source1) && scalarSlot(inst.source1) < sgprs.size() && sgprs[scalarSlot(inst.source1)].kind == SgprValueKind::Attribute && (inst.memoryOffset & 0x3u) == 0u) {
-                        const auto attribute = sgprs[scalarSlot(inst.source1)];
-                        for (std::uint32_t i = 0u; i < decodedDstSize(inst) && slot + i < sgprs.size(); i++) {
-                            auto& dst = sgprs[slot + i];
-                            dst = SgprValue{};
-                            dst.kind = SgprValueKind::Buffer;
-                            dst.attributeId = attribute.attributeId;
-                            dst.dword = i;
-                            dst.loadPcs = attribute.loadPcs;
-                            dst.loadPcs.push_back(inst.programCounter);
-                        }
-                    } else {
-                        clearScalarRange(sgprs, inst.destination, decodedDstSize(inst));
-                    }
-                } else {
-                    clearScalarRange(sgprs, inst.destination, decodedDstSize(inst));
-                }
-            } else if (inst.op == RdnaOpcode::VCndmaskB32) {
-                if (isVectorOperand(inst.destination) && inst.destination.reg < vgprIsIndex.size()) {
-                    clearVectorLanes(vectorLanes, inst.destination.reg);
-                }
-                if (isVectorOperand(inst.destination) && inst.destination.reg < vgprIsIndex.size() && isVectorOperand(inst.source0) && inst.source0.reg == kInstanceIndexVgpr && isVectorOperand(inst.source1) && inst.source1.reg == kVertexIndexVgpr) {
-                    vgprIsIndex[inst.destination.reg] = true;
-                }
-            } else if (isAttributePropagationAlu(inst.op)) {
-                if (isScalarOperand(inst.destination) && isScalarOperand(inst.source0) && scalarSlot(inst.source0) < sgprs.size() && sgprs[scalarSlot(inst.source0)].kind == SgprValueKind::Attribute) {
-                    sgprs[scalarSlot(inst.destination)] = sgprs[scalarSlot(inst.source0)];
-                } else if (isScalarOperand(inst.destination)) {
-                    std::uint32_t src0 = 0u;
-                    std::uint32_t src1 = 0u;
-                    if (tryConstantOperand(sgprs, inst.source0, src0) && tryConstantOperand(sgprs, inst.source1, src1)) {
-                        auto& dst = sgprs[scalarSlot(inst.destination)];
-                        dst = SgprValue{};
-                        dst.kind = SgprValueKind::Constant;
-                        switch (inst.op) {
-                        case RdnaOpcode::SAndB32:
-                            dst.constant = src0 & src1;
-                            break;
-                        case RdnaOpcode::SLshlB32:
-                            dst.constant = src0 << (src1 & 31u);
-                            break;
-                        case RdnaOpcode::SBfeU32:
-                            dst.constant = scalarBfeU32(src0, src1);
-                            break;
-                        default:
-                            dst.constant = src0 + src1;
-                            break;
-                        }
-                    } else {
-                        clearScalarRange(sgprs, inst.destination, 1u);
-                    }
-                }
-            } else if (isFormattedBufferLoad(inst.op)) {
-                if (isVectorOperand(inst.source0) && inst.source0.reg < vgprIsIndex.size() && vgprIsIndex[inst.source0.reg] && isScalarOperand(inst.source1) && holdsLoadedDescriptor(sgprs, scalarSlot(inst.source1))) {
-                    const auto& buffer = sgprs[scalarSlot(inst.source1)];
-                    if (plan.loads.empty()) {
-                        if (!vertexOffsetConflict) {
-                            plan.vertexOffsetSgpr = vertexOffsetCandidate;
-                        }
-                        if (!instanceOffsetConflict) {
-                            plan.instanceOffsetSgpr = instanceOffsetCandidate;
-                        }
-                    }
-                    auto& load = plan.loads.emplace_back();
-                    load.programCounter = inst.programCounter;
-                    load.attributeId = buffer.attributeId;
-                    load.componentCount = decodedDstSize(inst);
-                    load.prologLoads = buffer.loadPcs;
-                }
-            }
-            break;
+            auto& load = plan.loads.emplace_back();
+            load.programCounter = inst.programCounter;
+            load.attributeId = buffer.attributeId;
+            load.componentCount = decodedDstSize(inst);
+            load.prologLoads = buffer.loadPcs;
         }
-        if (inst.op == RdnaOpcode::VMovreldB32 || inst.op == RdnaOpcode::VMovrelsdB32 || inst.op == RdnaOpcode::VMovrelsd2B32 || inst.op == RdnaOpcode::VSwaprelB32) {
-            vectorLanes.clear();
-        } else if (inst.op == RdnaOpcode::VSwapB32) {
-            clearVectorLanes(vectorLanes, inst.destination.reg);
-            clearVectorLanes(vectorLanes, inst.source0.reg);
-        } else if (inst.op != RdnaOpcode::VWritelaneB32 && isVectorOperand(inst.destination)) {
-            for (std::uint32_t i = 0u; i < embeddedFetchDstSize(inst) && inst.destination.reg + i < vgprIsIndex.size(); i++) {
-                clearVectorLanes(vectorLanes, inst.destination.reg + i);
-            }
-        }
+        applyScalarState(sgprs, inst, waveSize, trackVectorLanes, vectorLanes);
     }
 
     if (unsafeOffsetAdd && !plan.loads.empty()) return EmbeddedFetchPlan{};
@@ -735,12 +1012,13 @@ EmbeddedFetchPlan EmbeddedVertexFetchAnalyzer::Analyze(const RdnaProgram& progra
         if (add == program.instructions.end() || add->destination.reg != indexVgpr || add->destination.clamp || add->clampResult) return true;
         if (std::any_of(program.instructions.begin(), program.instructions.end(), [&](const RdnaInstruction& inst) { return inst.programCounter != add->programCounter && writesSgprMask(inst, static_cast<std::uint32_t>(sgpr), waveSize); })) return true;
         const auto reg = add->destination.reg;
-        if (std::any_of(program.instructions.begin(), add, [&](const RdnaInstruction& inst) { return (writesExec(inst) && !setsExecAllOnes(inst)) || mayReachVgpr(inst, reg); })) return true;
+        if (std::any_of(program.instructions.begin(), add, [&](const RdnaInstruction& inst) { return (writesExec(inst) && !setsEntryLaneMask(inst, waveSize)) || mayReachVgpr(inst, reg); })) return true;
         return carryObserved(program, static_cast<std::size_t>(add - program.instructions.begin()), waveSize);
     };
     plan.vertexIndexObserved = observed(plan.vertexOffsetSgpr, vertexAddPcs, kVertexIndexVgpr);
     plan.instanceIndexObserved = observed(plan.instanceOffsetSgpr, instanceAddPcs, kInstanceIndexVgpr);
 
+    if (!hasInitialEmbeddedIndices(program, plan, attribSlot, bufferSlot, userDataBaseRegister, userDataCount, waveSize, trackVectorLanes, vertexAddPcs, instanceAddPcs)) return {};
     return plan;
 }
 

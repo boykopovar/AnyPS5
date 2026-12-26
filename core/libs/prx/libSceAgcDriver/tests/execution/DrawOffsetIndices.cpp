@@ -246,6 +246,18 @@ alignas(256) constexpr std::array<std::uint32_t, 30> SadCode{
     0xbf810000,
 };
 
+alignas(256) constexpr auto StaleSadCode = [] {
+    std::array<std::uint32_t, 33> code{};
+    code[0] = PostAddCode[0];
+    code[1] = PostAddCode[1];
+    code[2] = 0xbe940380;
+    code[3] = 0x89141481;
+    code[4] = 0xd55d0005;
+    code[5] = 0x04142810;
+    std::copy(PostAddCode.begin() + 4, PostAddCode.end(), code.begin() + 6);
+    return code;
+}();
+
 alignas(256) constexpr std::array<std::uint32_t, 30> ExecAllCode{
     0xbefe04c1, 0x7e040280,
     0xd70f7d05, 0x00020a10,
@@ -264,6 +276,35 @@ alignas(256) constexpr std::array<std::uint32_t, 30> ExecAllCode{
     0xf80008cf, 0x11101010,
     0xbf810000,
 };
+
+alignas(256) constexpr auto PartialExecCode = [] {
+    auto code = ExecCode;
+    code[0] = 0x87fe027eu;
+    return code;
+}();
+
+alignas(256) constexpr auto EntryLaneShiftCode = [] {
+    auto code = ExecCode;
+    code[0] = 0x907e02c1u;
+    return code;
+}();
+
+alignas(256) constexpr auto EntryLaneBitfieldCode = [] {
+    auto code = ExecCode;
+    code[0] = 0x927e8002u;
+    return code;
+}();
+
+alignas(256) constexpr auto WidenedMaskCode = [] {
+    std::array<std::uint32_t, 34> code{};
+    code[0] = 0xbe9403ffu;
+    code[1] = 31u;
+    code[2] = 0x907e02c1u;
+    std::copy(PostAddCode.begin(), PostAddCode.begin() + 6, code.begin() + 3);
+    code[9] = 0xbefe04c1u;
+    std::copy(PostAddCode.begin() + 6, PostAddCode.end(), code.begin() + 10);
+    return code;
+}();
 
 alignas(256) constexpr std::array<std::uint32_t, 34> ReloadCode{
     0x7e020280, 0x7e040280,
@@ -377,7 +418,7 @@ public:
         return userData;
     }
 
-    ShaderRecompiler::RecompileResult Vertex(std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, bool runtimeFetch = false, bool folded = true) const {
+    ShaderRecompiler::RecompileResult Vertex(std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, bool runtimeFetch = false, bool folded = true, bool verifyPlan = true) const {
         ShaderRecompiler::ShaderVertexStageInfo info{};
         info.resourcesNum = 2;
         info.resources[0].fields = {BufferTable[0], BufferTable[1], BufferTable[2], BufferTable[3]};
@@ -399,7 +440,13 @@ public:
         };
         request.useCache = false;
         auto result = ShaderRecompiler::Recompile(request);
-        if (!runtimeFetch) Require(result.vertexOffsetSgpr == (folded ? static_cast<std::int32_t>(BaseVertexSgpr) : -1) && result.instanceOffsetSgpr == (folded ? static_cast<std::int32_t>(StartInstanceSgpr) : -1) && (folded || (result.vertexInputs.empty() && result.vertexAttributes.empty())), "the fetch adds of s16 and s17 were not folded into the draw as expected (vertex " + std::to_string(result.vertexOffsetSgpr) + ", instance " + std::to_string(result.instanceOffsetSgpr) + ")");
+        if (verifyPlan && !runtimeFetch) {
+            if (folded) {
+                Require(result.vertexOffsetSgpr == static_cast<std::int32_t>(BaseVertexSgpr) && result.instanceOffsetSgpr == static_cast<std::int32_t>(StartInstanceSgpr), "the fetch adds of s16 and s17 were not folded into the draw (vertex " + std::to_string(result.vertexOffsetSgpr) + ", instance " + std::to_string(result.instanceOffsetSgpr) + ")");
+            } else {
+                Require(result.vertexOffsetSgpr == -1 && result.instanceOffsetSgpr == -1 && result.vertexInputs.empty() && result.vertexAttributes.empty(), "the unsupported fetch pattern did not retain runtime fetching");
+            }
+        }
         return result;
     }
 
@@ -519,6 +566,52 @@ std::string Classified(Fixture& fixture, const std::string& what, const ShaderRe
     return what + ": classified to " + PathName(path) + ", expected " + PathName(expectedPath) + (expectedPath ? "" : expectedRule == Rule::InPlace ? " with both dimensions in place" : " with both dimensions constant") + "\n";
 }
 
+std::vector<std::uint32_t> FetchOriginCode(char test) {
+    std::vector<std::uint32_t> code(NoCarryCode.begin(), NoCarryCode.begin() + 2);
+    if (test == 'A') code.push_back(0xbe900382u);
+    const auto snapshot = [&] {
+        code.push_back(0xbeea03c1u);
+        code.push_back(0x02060b08u);
+    };
+    if (test == 'B') snapshot();
+    code.insert(code.end(), NoCarryCode.begin() + 2, NoCarryCode.begin() + 10);
+    if (test != 'B') snapshot();
+    code.insert(code.end(), NoCarryCode.begin() + 11, NoCarryCode.end());
+    return code;
+}
+
+std::string RunFetchOrigin(Fixture& fixture, char test, bool verifyPlan = true) {
+    constexpr std::uint32_t entryOffset = 16;
+    const auto arithmeticOffset = test == 'A' ? 2u : entryOffset;
+    const auto fetchOffset = test == 'B' ? 0u : arithmeticOffset;
+    const auto poisonOffset = fetchOffset == entryOffset ? 0u : entryOffset;
+    const std::array<std::uint32_t, Vertices> raw{Indices[0], Indices[1], Indices[2]};
+    VertexSlots.fill(3u);
+    InstanceSlots.fill(0u);
+    for (std::uint32_t ordinal = 0; ordinal < Vertices; ++ordinal) {
+        VertexSlots[fetchOffset + raw[ordinal]] = ordinal;
+        VertexSlots[poisonOffset + raw[ordinal]] = Vertices + ordinal;
+    }
+    const auto code = FetchOriginCode(test);
+    const auto userData = fixture.UserData(entryOffset, 0u);
+    const auto vertex = fixture.Vertex(code, userData, false, test == 'C', verifyPlan);
+    const auto draw = FoldedDraw(vertex, userData, {reinterpret_cast<std::uintptr_t>(Indices.data()), Vertices, 2u, 1u, 0u, true, 0u, 0u});
+    std::cout << "fetch-origin case=" << test << " entry_s16=" << entryOffset << " arithmetic_offset=" << arithmeticOffset << " expected_fetch_offset=" << fetchOffset << " poison_fetch_offset=" << poisonOffset << " vertex_fold=" << vertex.vertexOffsetSgpr << " instance_fold=" << vertex.instanceOffsetSgpr << " attributes=" << vertex.vertexAttributes.size() << " draw_first_vertex=" << draw.firstVertex << '\n';
+    fixture.Draw(vertex, draw);
+    std::string failures;
+    for (std::uint32_t slot = 0; slot < Slots; ++slot) {
+        const std::array<std::uint32_t, 4> expected = slot < Vertices ? std::array<std::uint32_t, 4>{0u, 0u, raw[slot] + arithmeticOffset, 0u} : std::array<std::uint32_t, 4>{Unwritten, Unwritten, Unwritten, Unwritten};
+        const auto* actual = Output.data() + slot * 4u;
+        const bool same = std::equal(expected.begin(), expected.end(), actual);
+        char line[384];
+        std::snprintf(line, sizeof(line), "fetch-origin case=%c slot=%u actual=%08x,%08x,%08x,%08x expected=%08x,%08x,%08x,%08x match=%u\n", test, slot, actual[0], actual[1], actual[2], actual[3], expected[0], expected[1], expected[2], expected[3], same ? 1u : 0u);
+        std::cout << line;
+        if (!same) failures += line;
+    }
+    if (test == 'C' && (vertex.vertexOffsetSgpr != static_cast<std::int32_t>(BaseVertexSgpr) || vertex.vertexAttributes.empty())) failures += "the valid post-add snapshot lost its vertex lift\n";
+    return failures;
+}
+
 std::string Analysis(Fixture& fixture) {
     struct Case {
         const char* what;
@@ -527,16 +620,21 @@ std::string Analysis(Fixture& fixture) {
         bool instance;
         bool folded = true;
     };
-    const std::array<Case, 12> cases{{
+    const std::array<Case, 17> cases{{
         {"a program that copies v5 and v8 before its fetch adds", VertexCode, true, true},
         {"a program whose fetch adds are the only readers of v5, v8, s16 and s17", PostAddCode, false, false},
         {"a program that reads the instance add's carry", CarryCode, false, true},
-        {"a program whose vertex add is a clamped v_sad_u32", ClampCode, true, false},
-        {"a program that adds s16 twice", TwiceCode, true, false},
-        {"a program that writes EXEC before its fetch adds", ExecCode, true, true},
+        {"a program whose vertex add is a clamped v_sad_u32", ClampCode, false, false, false},
+        {"a program that adds s16 twice", TwiceCode, false, false, false},
+        {"a program that sets its wave32 entry lane mask with s_mov_b32 exec_lo before its fetch adds", ExecCode, false, false},
+        {"a program that masks EXEC with s_and_b64 before its fetch adds", PartialExecCode, false, false, false},
+        {"a program that sets its wave32 entry lane count with s_lshr_b32 exec_lo before its fetch adds", EntryLaneShiftCode, false, false},
+        {"a program that sets its wave32 entry lane count with s_bfm_b32 exec_lo before its fetch adds", EntryLaneBitfieldCode, false, false},
+        {"a program that widens EXEC after its wave32 fetch adds", WidenedMaskCode, false, false, false},
         {"a program that writes another add's carry to s17 before its fetch adds, so nothing is lifted or folded", CarryWriteCode, false, false, false},
-        {"a program whose s16 add writes v0, not v5", OtherVgprCode, true, false},
+        {"a program whose s16 add writes v0, not v5", OtherVgprCode, false, false, false},
         {"a program whose vertex add is an unclamped v_sad_u32", SadCode, false, false},
+        {"a program whose vertex add is a v_sad_u32 with a zero register invalidated by an unmodelled scalar write", StaleSadCode, false, false, false},
         {"a program that sets every EXEC bit with s_mov_b64 before its fetch adds", ExecAllCode, false, false},
         {"a program that reloads s16 and s17 with s_load_dwordx2 from s[14:15] after its fetch adds and reads them", ReloadCode, false, false},
         {"a program that reads s16 and s17 after a branch that can skip the write of s16", SkippedReloadCode, true, true},
@@ -994,6 +1092,7 @@ std::string Run(Fixture& fixture) {
             failures += Classified(fixture, what, vertex, staleUserData, draw, std::nullopt, Rule::Constant, true);
         }
     }
+    for (const auto test : {'A', 'B', 'C'}) failures += RunFetchOrigin(fixture, test);
     return failures;
 }
 
@@ -1005,9 +1104,11 @@ int main(int argc, char** argv) {
         if (!device) return VulkanTestSkipped;
         Fixture fixture(device);
         std::string failures;
+        const bool originProbe = argc == 2 && (argv[1][0] == 'A' || argv[1][0] == 'B' || argv[1][0] == 'C') && argv[1][1] == '\0';
         if (argc == 1) failures = Run(fixture);
+        else if (originProbe) failures = RunFetchOrigin(fixture, argv[1][0], false);
         else {
-            Require(argc == 3 || argc == 4, "expected runtime-fetch INDEX [compact-restart]");
+            Require(argc == 3 || argc == 4, "expected runtime-fetch INDEX [compact-restart] or one fetch-origin case: A, B or C");
             Require(std::string(argv[1]) == "runtime-fetch", "unknown case");
             const auto index = std::stoul(argv[2]);
             Require(index < VertexSlots.size(), "index exceeds the runtime input buffer");
@@ -1019,7 +1120,8 @@ int main(int argc, char** argv) {
             std::cerr << "vertex and instance indices differ from the guest's:\n" << failures;
             return 1;
         }
-        std::cout << "draw offset index tests passed\n";
+        if (originProbe) std::cout << "fetch-origin case " << argv[1][0] << " GPU readback passed\n";
+        else std::cout << "draw offset index tests passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

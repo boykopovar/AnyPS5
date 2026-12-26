@@ -1,0 +1,6 @@
+# shader
+
+## add Functional
+
+- [Embedded vertex-fetch lifting](../../../core/shader/recompiler/Translation/src/EmbeddedVertexFetch.cpp) proves copy/phi and lane-sensitive provenance through acyclic forward branches only, intersecting scalar and origin state at branch targets and dropping individual loads whose provenance fails. Backward branches, indirect control flow, relative writes, EXEC writes beyond the entry lane-count setup and MIMG `tfe`/`lwe` or MUBUF/MTBUF status flags use ordinary translation. Valid forms outside this proof may lose fixed-function fetches or GPU indirect eligibility; performance and gfx1013 results are unmeasured. Closes when: broader reaching-definition proofs have positive and fallback regression coverage.
+- [Buffer status results](../../../core/shader/recompiler/RdnaDecoder/src/RdnaMemoryOpDecoder.cpp) are not represented as extra destinations, and buffer translation does not write the trailing status VGPR. The embedded-fetch analyzer rejects prefixes with the MUBUF/MTBUF status bit set; this restriction does not implement runtime status writes. Supported encodings and PS5 status behavior remain unverified. Closes when: status encodings, decoded write extents and runtime results have hardware validation.
