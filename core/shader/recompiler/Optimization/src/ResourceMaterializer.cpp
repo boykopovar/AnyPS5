@@ -2346,7 +2346,7 @@ void mixImageFields(Mix& mix, const ImageResource& image) {
     mix(static_cast<std::uint64_t>(image.emulatedCompare) | static_cast<std::uint64_t>(image.table) << 32u);
     std::uint64_t flags = static_cast<std::uint64_t>(image.tableOperation);
     std::uint32_t bit = 8u;
-    for (const bool value : {image.read, image.written, image.atomic, image.atomic64, image.depthCompare, image.cube, image.r128, image.srgbDecode, image.srgbDecodeCompatible, image.depthBits, image.depthUnorm16, image.packed, image.fmaskCompatible, image.depthBitsCompatible, image.constantSwizzle, image.constantSwizzleCompatible, image.cubeFaceCompatible, image.flatVolumeCompatible, image.singleMipPlaneBiasCompatible, image.volumeArraySampleCompatible, image.adjustedSample, image.flatLineCompatible, image.flatVolumeLineCompatible, image.dimensionQueryOnly, image.sampledOnly, image.foldTexelOffsetsOnly, image.cubeTexelOffsetsOnly, image.convertedSamples, image.remappedDepth1D, image.gathered, image.layerRowsCompatible, image.layerRows, image.optionalDescriptor, image.volumeGather, image.targetMerge, image.narrowAtomicCompatible, image.nestedTable}) flags |= static_cast<std::uint64_t>(value) << bit++;
+    for (const bool value : {image.read, image.written, image.atomic, image.atomic64, image.depthCompare, image.cube, image.r128, image.srgbDecode, image.srgbDecodeCompatible, image.depthBits, image.depthUnorm16, image.packed, image.fmaskCompatible, image.depthBitsCompatible, image.constantSwizzle, image.constantSwizzleCompatible, image.cubeFaceCompatible, image.flatVolumeCompatible, image.singleMipPlaneBiasCompatible, image.volumeArraySampleCompatible, image.adjustedSample, image.flatLineCompatible, image.flatVolumeLineCompatible, image.dimensionQueryOnly, image.sampledOnly, image.foldTexelOffsetsOnly, image.cubeTexelOffsetsOnly, image.convertedSamples, image.remappedDepth1D, image.gathered, image.layerRowsCompatible, image.layerRows, image.optionalDescriptor, image.volumeGather, image.targetMerge, image.narrowAtomicCompatible, image.nestedTable, image.cubeViewCompatible}) flags |= static_cast<std::uint64_t>(value) << bit++;
     mix(flags);
 }
 
@@ -3201,7 +3201,7 @@ constexpr std::size_t bindlessFieldCount() {
     else return Count;
 }
 
-static_assert(bindlessFieldCount<ImageResource>() == 57, "ImageResource changed: update mixBindlessInterface");
+static_assert(bindlessFieldCount<ImageResource>() == 58, "ImageResource changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwrite>() == 4, "ImageOverwrite changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteAxis>() == 6, "ImageOverwriteAxis changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteRange>() == 5, "ImageOverwriteRange changed: update mixBindlessInterface");
@@ -3234,7 +3234,7 @@ std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& imag
     mix((image.adjustedSample ? 1u : 0u) | (image.dimensionQueryOnly ? 2u : 0u) | (image.sampledOnly ? 4u : 0u) | (image.convertedSamples ? 8u : 0u) | (image.remappedDepth1D ? 16u : 0u) | (image.gathered ? 32u : 0u) | (image.layerRowsCompatible ? 64u : 0u) | (image.layerRows ? 128u : 0u) | (image.cubeTexelOffsetsOnly ? 256u : 0u));
     mix((image.optionalDescriptor ? 1u : 0u) | (image.volumeGather ? 2u : 0u) | (image.nestedTable ? 4u : 0u) | (image.targetMerge ? 8u : 0u) | (image.overwrite.proved ? 16u : 0u));
     mix(image.narrowAtomicCompatible ? 1u : 0u);
-    mix(image.shortCubeCompatible ? 1u : 0u);
+    mix((image.shortCubeCompatible ? 1u : 0u) | (image.cubeViewCompatible ? 2u : 0u));
     mix(image.srgbDecodeFormats);
     mix(image.maxArrayLayers);
     mix(image.byElements);
@@ -3998,7 +3998,7 @@ struct ImageModeKeyHash {
             mix(value);
         }
         std::uint64_t flags = 0;
-        for (const bool flag : {image.read, image.written, image.atomic, image.atomic64, image.narrowAtomicCompatible, image.depthCompare, image.cube, image.r128, image.srgbDecode, image.srgbDecodeCompatible, image.depthBits, image.depthUnorm16, image.packed, image.fmaskCompatible, image.depthBitsCompatible, image.constantSwizzle, image.constantSwizzleCompatible, image.cubeFaceCompatible, image.flatVolumeCompatible, image.singleMipPlaneBiasCompatible, image.volumeArraySampleCompatible, image.adjustedSample, image.flatLineCompatible, image.flatVolumeLineCompatible, image.dimensionQueryOnly, image.sampledOnly, image.foldTexelOffsetsOnly, image.convertedSamples, image.remappedDepth1D, image.gathered, image.layerRowsCompatible, image.layerRows, image.optionalDescriptor, image.volumeGather, image.nestedTable, image.targetMerge, image.overwrite.proved}) {
+        for (const bool flag : {image.read, image.written, image.atomic, image.atomic64, image.narrowAtomicCompatible, image.depthCompare, image.cube, image.r128, image.srgbDecode, image.srgbDecodeCompatible, image.depthBits, image.depthUnorm16, image.packed, image.fmaskCompatible, image.depthBitsCompatible, image.constantSwizzle, image.constantSwizzleCompatible, image.cubeFaceCompatible, image.flatVolumeCompatible, image.singleMipPlaneBiasCompatible, image.volumeArraySampleCompatible, image.adjustedSample, image.flatLineCompatible, image.flatVolumeLineCompatible, image.dimensionQueryOnly, image.sampledOnly, image.foldTexelOffsetsOnly, image.convertedSamples, image.remappedDepth1D, image.gathered, image.layerRowsCompatible, image.layerRows, image.optionalDescriptor, image.volumeGather, image.nestedTable, image.targetMerge, image.overwrite.proved, image.cubeViewCompatible}) {
             flags = flags << 1u | (flag ? 1u : 0u);
         }
         mix(flags);

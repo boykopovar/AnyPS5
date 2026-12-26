@@ -210,8 +210,6 @@ DescriptorImageShape ImageShapeForResource(const ImageResource& image) {
         return DescriptorImageShape::Image3D;
     }
     if (info.spirvDimension == spv::Dim2D) {
-        // Cube images are declared and addressed as 2D arrays of faces (the backend converts
-        // cube coordinates to face layers), so they bind as 2D arrays.
         if (image.cube && info.arrayed == 0u) {
             fail("DescriptorBindingBuilder::Populate cube image resource is not arrayed");
         }
@@ -694,9 +692,6 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
         const auto bias = unnormalized.samplers[index] ? 0.0f : static_cast<float>(static_cast<std::int32_t>((snapshot.samplers.at(index).dwords[2] & 0x3fffu) ^ 0x2000u) - 0x2000) / 256.0f;
         const bool beyondThreshold = bias < -PipelineSpecialization::SamplerLodBiasShaderThreshold || bias > PipelineSpecialization::SamplerLodBiasShaderThreshold;
         if (beyondThreshold && (!AppliesLodBiasInShader(info.samplers[index]) || (info.samplers[index].uses & (SamplerUseQueryLod | SamplerUseAdjust)) != 0u)) fail("a guest sampler LOD bias beyond the sampler limit reaches a shader use that cannot apply it, which is not implemented");
-        for (const auto& pair : info.sampledPairs) {
-            if (beyondThreshold && pair.sampler == index && info.images.at(pair.image).cube) fail("a guest sampler LOD bias beyond the sampler limit on a cube image is not implemented");
-        }
         if (AppliesLodBiasInShader(info.samplers[index])) plan.specialization.push_back({PipelineSpecialization::SamplerLodBiasBase + index, std::bit_cast<std::uint32_t>(bias)});
         if ((info.samplers[index].uses & SamplerUseGatherLod) != 0u && info.samplers[index].table == NoTable) {
             const auto& words = snapshot.samplers.at(index).dwords;

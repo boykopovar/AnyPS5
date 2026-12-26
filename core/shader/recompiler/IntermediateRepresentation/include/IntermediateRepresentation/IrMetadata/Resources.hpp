@@ -115,6 +115,7 @@ struct ImageResource {
     bool constantSwizzleCompatible = true;
     bool cubeFaceCompatible = true;
     bool shortCubeCompatible = true;
+    bool cubeViewCompatible = true;
     bool flatVolumeCompatible = true;
     bool singleMipPlaneBiasCompatible = false;
     bool volumeArraySampleCompatible = false;
@@ -146,6 +147,10 @@ struct ImageResource {
 
     bool operator==(const ImageResource& other) const = default;
 };
+
+[[nodiscard]] inline bool SamplesCubeView(const ImageResource& image) {
+    return image.cube && image.cubeViewCompatible && image.table == NoTable && image.numericClass == IrTextureNumericClass::Float && image.conversionFormat == IrBufferFormat::Invalid && !image.depthCompare && !image.depthBits && !image.depthUnorm16;
+}
 
 [[nodiscard]] inline std::uint32_t NarrowImageAtomicBits(const ImageResource& image) {
     if (!image.atomic || image.atomic64 || image.resourceClass != ImageResourceClass::Storage) return 0u;

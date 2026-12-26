@@ -602,6 +602,9 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     if (inputInfo.compute != nullptr) ProveImageOverwrites(program, {inputInfo.compute->threadsNum[0], inputInfo.compute->threadsNum[1], inputInfo.compute->threadsNum[2]});
     program.Resources().srgbDecodeFormats = request.target.srgbDecodeFormats;
     program.Resources().maxImageArrayLayers = request.target.maxImageArrayLayers;
+    if (!supports(spv::CapabilitySampledCubeArray)) {
+        for (auto& image : program.Resources().info.images) image.cubeViewCompatible = false;
+    }
     if (request.context.convertedSamples) {
         for (auto& image : program.Resources().info.images) image.convertedSamples = true;
     }

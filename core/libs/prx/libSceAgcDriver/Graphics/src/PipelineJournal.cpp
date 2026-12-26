@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "ShaderCacheDirectory.hpp"
+#include "CacheKey.hpp"
 #include "ShaderDiskCache.hpp"
 #include <algorithm>
 #include <array>
@@ -2046,8 +2047,9 @@ void TracePipelineId(const char* site, const char* id, const char* outcome, cons
     }
 }
 
-std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties) {
-    const std::array<std::uint32_t, 3> words{properties.vendorID, properties.deviceID, properties.driverVersion};
+std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties, const ShaderRecompiler::SpirvTarget& target) {
+    const auto features = ShaderRecompiler::RecompileCacheKey::FeatureDigest(target);
+    const std::array<std::uint32_t, 7> words{properties.vendorID, properties.deviceID, properties.driverVersion, static_cast<std::uint32_t>(features[0]), static_cast<std::uint32_t>(features[0] >> 32u), static_cast<std::uint32_t>(features[1]), static_cast<std::uint32_t>(features[1] >> 32u)};
     return ShaderRecompiler::HashSpirvWords(words, 0x6a6f75726e616c01ull);
 }
 

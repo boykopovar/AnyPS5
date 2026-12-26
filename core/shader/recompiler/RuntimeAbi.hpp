@@ -9,13 +9,14 @@
 
 namespace ShaderRecompiler::RuntimeAbi {
 
-inline constexpr std::uint32_t Version = 14u;
+inline constexpr std::uint32_t Version = 15u;
 inline constexpr std::uint32_t DescriptorSet = 0u;
 inline constexpr std::uint32_t FragmentDescriptorSet = 1u;
 inline constexpr std::uint32_t StageCount = 4u;
 inline constexpr std::uint32_t PushConstantDwords = 32u;
 inline constexpr std::uint32_t FirstImageBinding = 1u;
 inline constexpr std::uint32_t FirstComparisonImageBinding = 22u;
+inline constexpr std::uint32_t CubeImageBinding = FirstComparisonImageBinding + 4u;
 inline constexpr std::uint32_t FirstStorageImageBinding = 29u;
 inline constexpr std::uint32_t ImageBindingCount = 56u;
 

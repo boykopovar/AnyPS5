@@ -293,6 +293,38 @@ std::uint32_t CoordF32(SpirvValueEmitContext& ctx, const ImageEmitAccess& access
     return result;
 }
 
+std::uint32_t CubeDirectionCoord(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t first) {
+    if (first == NoImageComponent || access.mem.imageAddressComponents < first + 3u) {
+        ctx.Fail(access.inst, "has an image address with too few coordinate components");
+    }
+    auto& state = ctx.state;
+    const auto f32 = TypeF32(state);
+    const auto i32 = TypeI32(state);
+    const auto boolean = TypeBool(state);
+    constexpr auto insideFace = std::bit_cast<float>(0x3f7fffffu);
+    const auto axis = [&](std::uint32_t component) {
+        const auto centred = Binary(state, spv::OpFSub, f32, Binary(state, spv::OpFMul, f32, AddressF32(ctx, access, first + component), ConstantF32Value(state, 2.0f)), ConstantF32Value(state, 3.0f));
+        return EmitGlsl<GLSLstd450NClamp, IrType::F32>(state, centred, ConstantF32Value(state, -insideFace), ConstantF32Value(state, insideFace));
+    };
+    const auto s = axis(0u);
+    const auto t = axis(1u);
+    const auto slice = Unary(state, spv::OpConvertFToS, i32, AddressF32(ctx, access, first + 2u));
+    const auto face = state.module.AllocateId();
+    state.module.AddFunction(spv::OpExtInst, i32, face, GlslStd450(state), GLSLstd450SMin, Binary(state, spv::OpBitwiseAnd, i32, slice, ConstantI32(state, 7)), ConstantI32(state, 5));
+    const auto negative = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, i32, face, ConstantI32(state, 1)), ConstantI32(state, 0));
+    const auto sign = Select(state, f32, negative, ConstantF32Value(state, -1.0f), ConstantF32Value(state, 1.0f));
+    const auto onX = Binary(state, spv::OpSLessThan, boolean, face, ConstantI32(state, 2));
+    const auto onZ = Binary(state, spv::OpSGreaterThan, boolean, face, ConstantI32(state, 3));
+    const auto signedS = Binary(state, spv::OpFMul, f32, sign, s);
+    const auto x = Select(state, f32, onX, sign, Select(state, f32, onZ, signedS, s));
+    const auto y = Select(state, f32, Binary(state, spv::OpLogicalOr, boolean, onX, onZ), Unary(state, spv::OpFNegate, f32, t), sign);
+    const auto z = Select(state, f32, onX, Unary(state, spv::OpFNegate, f32, signedS), Select(state, f32, onZ, sign, Binary(state, spv::OpFMul, f32, sign, t)));
+    const auto element = Unary(state, spv::OpConvertSToF, f32, Binary(state, spv::OpShiftRightArithmetic, i32, slice, ConstantI32(state, 3)));
+    const auto result = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 4), result, x, y, z, element);
+    return result;
+}
+
 std::uint32_t LayerRowsCoord(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t coord) {
     auto& state = ctx.state;
     const auto f32 = TypeF32(state);
@@ -2896,7 +2928,7 @@ SampleSetup MakeSampleSetup(SpirvValueEmitContext& ctx, const ImageEmitAccess& a
     if (ImageConversionFormat(access.image).type == SpirvFormatComponentType::Float && !(filtered && IsConvertedSampleTextureFormat(access.image.conversionFormat))) {
         ctx.Fail(access.inst, "samples or gathers a converted float image, which needs filtering in the shader and is not implemented");
     }
-    auto coord = CoordF32(ctx, access, layout.coord, dimensionInfo.coordinateComponents, AddressDimension(access).coordinateComponents);
+    auto coord = SamplesCubeView(access.image) ? CubeDirectionCoord(ctx, access, layout.coord) : CoordF32(ctx, access, layout.coord, dimensionInfo.coordinateComponents, AddressDimension(access).coordinateComponents);
     if (access.image.layerRows) {
         if (dref || access.inst.Opcode() != IrOpcode::ImageSampleRaw || (access.mem.imageSampleFlags != RdnaImageSampleFlagLevelZero && access.mem.imageSampleFlags != RdnaImageSampleFlagLod)) ctx.Fail(access.inst, "reads a 1D array laid out as rows of a 2D image other than by image_sample_lz or image_sample_l");
         coord = LayerRowsCoord(ctx, access, coord);
@@ -3491,10 +3523,12 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
                 biased.erase(biased.begin());
                 gradMask &= ~static_cast<std::uint32_t>(spv::ImageOperandsBiasMask);
             }
-            const auto components = setup.dimensionInfo.spatialComponents;
+            const bool cubeView = SamplesCubeView(access.image);
+            const auto components = cubeView ? 3u : setup.dimensionInfo.spatialComponents;
             const auto gradientType = components == 1u ? f32 : TypeF32Vector(state, components);
             if ((mask & spv::ImageOperandsGradMask) == 0u) {
-                const auto spatial = CoordF32(ctx, access, setup.layout.coord, components, AddressDimension(access).spatialComponents);
+                const auto spatial = cubeView ? state.module.AllocateId() : CoordF32(ctx, access, setup.layout.coord, components, AddressDimension(access).spatialComponents);
+                if (cubeView) state.module.AddFunction(spv::OpVectorShuffle, gradientType, spatial, coord, coord, 0u, 1u, 2u);
                 biased.insert(biased.begin(), {Unary(state, spv::OpDPdx, gradientType, spatial), Unary(state, spv::OpDPdy, gradientType, spatial)});
                 gradMask |= spv::ImageOperandsGradMask;
             }

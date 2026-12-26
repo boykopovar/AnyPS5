@@ -406,6 +406,7 @@ CompiledVariant sampleVariant() {
     image.flatVolumeLineCompatible = false;
     image.dimensionQueryOnly = false;
     image.sampledOnly = false;
+    image.cubeViewCompatible = false;
     image.foldTexelOffsetsOnly = true;
     image.cubeTexelOffsetsOnly = true;
     image.remappedDepth1D = true;

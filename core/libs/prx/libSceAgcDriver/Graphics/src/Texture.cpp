@@ -423,7 +423,6 @@ VkImageViewType ViewTypeFor(TextureDimension dimension, [[maybe_unused]] std::ui
         case TextureDimension::k1D: return VK_IMAGE_VIEW_TYPE_1D;
         case TextureDimension::k2D: return VK_IMAGE_VIEW_TYPE_2D;
         case TextureDimension::k2DArray: return VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-        // Shaders address cube maps as 2D arrays of faces.
         case TextureDimension::kCube: return VK_IMAGE_VIEW_TYPE_2D_ARRAY;
         case TextureDimension::k3D: return VK_IMAGE_VIEW_TYPE_3D;
         case TextureDimension::k1DArray: return VK_IMAGE_VIEW_TYPE_1D_ARRAY;
@@ -1648,6 +1647,7 @@ Texture::Texture(const Context& context, VkImage depthImage, VkFormat depthForma
     Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &viewInfo, nullptr, &view), "vkCreateImageView depth plane");
     viewRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount};
     if (viewType != VK_IMAGE_VIEW_TYPE_2D_ARRAY) return;
+    prepareCubeView(viewInfo);
     viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
     viewInfo.subresourceRange.layerCount = 1;
     Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &viewInfo, nullptr, &firstLayerView), "vkCreateImageView depth plane first layer");
@@ -1658,7 +1658,18 @@ Texture::~Texture() {
     release();
 }
 
+void Texture::prepareCubeView(VkImageViewCreateInfo viewInfo) {
+    auto& layers = viewInfo.subresourceRange.layerCount;
+    if (viewInfo.viewType != VK_IMAGE_VIEW_TYPE_2D_ARRAY || layers == VK_REMAINING_ARRAY_LAYERS || layers < CubeFaces) return;
+    cubeMinLod = ChainedMinLod(viewInfo);
+    viewInfo.pNext = nullptr;
+    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+    layers -= layers % CubeFaces;
+    cubeInfo = viewInfo;
+}
+
 void Texture::createFirstLayerView(const GuestTextureResource& descriptor, VkImageViewCreateInfo viewInfo) {
+    if (descriptor.dimension == TextureDimension::kCube) prepareCubeView(viewInfo);
     if (descriptor.dimension == TextureDimension::k2D && viewInfo.viewType == VK_IMAGE_VIEW_TYPE_2D && viewInfo.subresourceRange.layerCount == 1u) {
         arrayMinLod = ChainedMinLod(viewInfo);
         auto info = viewInfo;
@@ -1694,10 +1705,10 @@ void Texture::prepareSrgbView(VkImageViewCreateInfo viewInfo) {
     srgbInfo = viewInfo;
 }
 
-VkImageView Texture::SrgbView(bool firstLayer, bool baseLevel) const {
+VkImageView Texture::SrgbView(bool firstLayer, bool baseLevel, bool cube) const {
     Require(srgbInfo.has_value(), "AGC graphics: a texture of view format " + std::to_string(viewFormat) + " has no sRGB view for a sampler that forces sRGB decoding");
     std::lock_guard lock(srgbMutex);
-    auto& slot = srgbViews[baseLevel ? 2u : firstLayer ? 1u : 0u];
+    auto& slot = srgbViews[cube ? 3u : baseLevel ? 2u : firstLayer ? 1u : 0u];
     if (slot != VK_NULL_HANDLE) return slot;
     VkImageViewCreateInfo info = *srgbInfo;
     VkImageViewUsageCreateInfo usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
@@ -1713,6 +1724,11 @@ VkImageView Texture::SrgbView(bool firstLayer, bool baseLevel) const {
             info.viewType = info.viewType == VK_IMAGE_VIEW_TYPE_1D_ARRAY ? VK_IMAGE_VIEW_TYPE_1D : VK_IMAGE_VIEW_TYPE_2D;
             info.subresourceRange.layerCount = 1;
         }
+        if (cube) {
+            Require(cubeInfo.has_value(), "a cube view of a texture needs a cube texture of at least six layers");
+            info.viewType = cubeInfo->viewType;
+            info.subresourceRange.layerCount = cubeInfo->subresourceRange.layerCount;
+        }
         if (srgbMinLod != 0.0f) {
             minLod.minLod = srgbMinLod;
             minLod.pNext = info.pNext;
@@ -1723,23 +1739,30 @@ VkImageView Texture::SrgbView(bool firstLayer, bool baseLevel) const {
     return slot;
 }
 
+VkImageView Texture::alternateView(VkImageViewCreateInfo info, float minimumLod, VkImageView& slot) const {
+    std::lock_guard lock(arrayMutex);
+    if (slot != VK_NULL_HANDLE) return slot;
+    VkImageViewUsageCreateInfo usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+    usage.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    info.pNext = &usage;
+    VkImageViewMinLodCreateInfoEXT minLod{VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT};
+    if (minimumLod != 0.0f) {
+        minLod.minLod = minimumLod;
+        minLod.pNext = info.pNext;
+        info.pNext = &minLod;
+    }
+    Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &info, nullptr, &slot), "vkCreateImageView 2D or cube array");
+    return slot;
+}
+
 VkImageView Texture::ArrayView() const {
     Require(arrayInfo.has_value(), "a 2D array view of a texture needs a single-layer 2D texture");
-    std::lock_guard lock(arrayMutex);
-    if (arrayView == VK_NULL_HANDLE) {
-        auto info = *arrayInfo;
-        VkImageViewUsageCreateInfo usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
-        usage.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
-        info.pNext = &usage;
-        VkImageViewMinLodCreateInfoEXT minLod{VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT};
-        if (arrayMinLod != 0.0f) {
-            minLod.minLod = arrayMinLod;
-            minLod.pNext = info.pNext;
-            info.pNext = &minLod;
-        }
-        Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &info, nullptr, &arrayView), "vkCreateImageView 2D array");
-    }
-    return arrayView;
+    return alternateView(*arrayInfo, arrayMinLod, arrayView);
+}
+
+VkImageView Texture::CubeView() const {
+    Require(cubeInfo.has_value(), "a cube view of a texture needs a cube texture of at least six layers");
+    return alternateView(*cubeInfo, cubeMinLod, cubeView);
 }
 
 VkImageView Texture::BaseLevelView() const {
@@ -1765,6 +1788,8 @@ void Texture::release() noexcept {
     baseLevelView = VK_NULL_HANDLE;
     if (arrayView) context.Function<PFN_vkDestroyImageView>("vkDestroyImageView")(context.device, arrayView, nullptr);
     arrayView = VK_NULL_HANDLE;
+    if (cubeView) context.Function<PFN_vkDestroyImageView>("vkDestroyImageView")(context.device, cubeView, nullptr);
+    cubeView = VK_NULL_HANDLE;
     for (auto& srgbView : srgbViews) {
         if (srgbView) context.Function<PFN_vkDestroyImageView>("vkDestroyImageView")(context.device, srgbView, nullptr);
         srgbView = VK_NULL_HANDLE;

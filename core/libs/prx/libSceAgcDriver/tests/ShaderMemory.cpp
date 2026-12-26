@@ -17043,6 +17043,186 @@ void verifyShortCubeMode() {
     expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, ResourceMaterializer::RuntimeImageModes(image))); }, "fewer than six slices is not implemented for BY2 and BY4 accesses", "a stored cube with three slices selected through an image table was accepted");
 }
 
+void verifyCubeViewShaderBias(bool explicitLod) {
+    using namespace ShaderRecompiler;
+    IrProgram program;
+    IrBuilder builder{program};
+    program.SetWaveSize(32u);
+    program.Resources().stage = IrShaderStage::Pixel;
+    program.Resources().srtPlanComplete = true;
+    program.Resources().resourceTrackingComplete = true;
+    program.Metadata().shaderInfoComplete = true;
+    program.Metadata().bindingLayoutComplete = true;
+    auto& entry = program.CreateBlock();
+    program.SetEntryBlock(entry);
+    program.BlockOrder().push_back(&entry);
+    program.Metadata().blockInfo.emplace_back();
+    builder.SetInsertionPoint(entry);
+    auto& zero = builder.Constant(0u);
+    auto& imageHandle = builder.Emit(IrOpcode::GetImageResource, IrType::ImageResource, {&zero, &zero, &zero, &zero, &zero, &zero, &zero, &zero});
+    auto& samplerHandle = builder.Emit(IrOpcode::GetSamplerResource, IrType::SamplerResource, {&zero, &zero, &zero, &zero});
+    auto& address = builder.Emit(IrOpcode::MakeImageAddress, IrType::ImageAddress, {&zero, &zero, &zero, &zero, &zero, &zero, &zero, &zero, &zero, &zero, &zero, &zero, &zero});
+    static_cast<void>(builder.CompositeExtract(builder.Emit(IrOpcode::ImageSampleRaw, IrType::U32x4, {&imageHandle, &samplerHandle, &address, &builder.ConstantBool(true)}), 0u));
+    MemoryInfo memory{};
+    memory.kind = ResourceKind::Image;
+    memory.imageDimension = RdnaImageDimension::Dim2DArray;
+    memory.imageAddressComponents = explicitLod ? 4u : 3u;
+    memory.imageSampleFlags = explicitLod ? RdnaImageSampleFlagLod : 0u;
+    memory.dmask = 0xfu;
+    memory.dataDwords = 4u;
+    memory.componentCount = 4u;
+    program.Resources().memoryInfo.push_back(memory);
+    ImageResource image{};
+    image.resourceClass = ImageResourceClass::Sampled;
+    image.numericClass = IrTextureNumericClass::Float;
+    image.dimension = RdnaImageDimension::Dim2DArray;
+    image.cube = true;
+    image.read = true;
+    image.dimensionQueryOnly = false;
+    image.srgbDecodeCompatible = false;
+    image.fmaskCompatible = false;
+    image.depthBitsCompatible = false;
+    image.constantSwizzleCompatible = false;
+    image.cubeFaceCompatible = false;
+    image.shortCubeCompatible = false;
+    image.flatVolumeCompatible = false;
+    image.flatLineCompatible = false;
+    image.flatVolumeLineCompatible = false;
+    image.layerRowsCompatible = false;
+    require(SamplesCubeView(image), "cube view shader bias: the test image is not read through a cube view");
+    program.Info().images.push_back(image);
+    program.Info().samplers.emplace_back().uses = explicitLod ? SamplerUseExplicitLod : SamplerUseImplicitLod;
+    require(AppliesLodBiasInShader(program.Info().samplers.back()), "cube view shader bias: the test sampler does not take its LOD bias in the shader");
+    auto& layout = program.Metadata().bindings;
+    layout.userDataRegisters = {0u};
+    layout.memoryOffsetDword = 1u;
+    layout.pushDataStartDword = 0u;
+    layout.descriptors = {{DescriptorBindingKind::Samplers, {0u}}};
+    for (const auto& mode : ResourceMaterializer::RuntimeImageModes(image)) {
+        const auto kind = DescriptorBindingForImage(mode);
+        if (std::ranges::none_of(layout.descriptors, [&](const auto& descriptor) { return descriptor.kind == kind; })) layout.descriptors.push_back({kind, {0u}});
+    }
+    static constexpr std::array<std::uint32_t, 2> capabilities{spv::CapabilityShader, spv::CapabilitySampledCubeArray};
+    ShaderPixelInputInfo pixel{};
+    ShaderStageInputInfo inputs{};
+    inputs.pixel = &pixel;
+    CompiledBindingLayout bindings{};
+    bindings.layout = layout;
+    bindings.pushConstantSizeBytes = 4u;
+    SpirvTargetOptions target{};
+    target.vulkanVersion = 0x00401000u;
+    target.spirvVersion = 0x00010300u;
+    target.subgroupSize = 32u;
+    target.supportedCapabilities = capabilities;
+    const auto words = SpirvEmitter().Emit(program, inputs, bindings, target);
+    std::set<std::uint32_t> cubeTypes;
+    std::map<std::uint32_t, std::uint32_t> sampledTypes;
+    std::set<std::uint32_t> directions;
+    std::set<std::uint32_t> derivatives;
+    std::size_t cubeSamples = 0;
+    std::size_t biasedSamples = 0;
+    std::set<std::uint32_t> lods;
+    for (std::size_t cursor = 5, count = 0; cursor < words.size(); cursor += count) {
+        count = words[cursor] >> 16u;
+        require(count != 0u && cursor + count <= words.size(), "cube view shader bias: truncated SPIR-V instruction");
+        const auto op = words[cursor] & 0xffffu;
+        if (op == spv::OpTypeImage && words[cursor + 3] == spv::DimCube) cubeTypes.insert(words[cursor + 1]);
+        if (op == spv::OpTypeSampledImage && cubeTypes.contains(words[cursor + 2])) cubeTypes.insert(words[cursor + 1]);
+        if (op == spv::OpSampledImage) sampledTypes[words[cursor + 2]] = words[cursor + 1];
+        if (op == spv::OpTypeVector && words[cursor + 3] == 3u) directions.insert(words[cursor + 1]);
+        if (op == spv::OpVectorTimesScalar && directions.contains(words[cursor + 1])) derivatives.insert(words[cursor + 2]);
+        if (op != spv::OpImageSampleImplicitLod && op != spv::OpImageSampleExplicitLod) continue;
+        const auto sampled = sampledTypes.find(words[cursor + 3]);
+        if (sampled == sampledTypes.end() || !cubeTypes.contains(sampled->second)) continue;
+        ++cubeSamples;
+        if (count <= 6u) continue;
+        const auto operands = words[cursor + 5];
+        if ((operands & spv::ImageOperandsLodMask) != 0u) lods.insert(words[cursor + 6]);
+        if ((operands & spv::ImageOperandsGradMask) == 0u) continue;
+        require(count > 7u && derivatives.contains(words[cursor + 6]) && derivatives.contains(words[cursor + 7]), "cube view shader bias: the gradients of a cube view sample are not scaled direction derivatives");
+        ++biasedSamples;
+    }
+    require(cubeSamples != 0u, "cube view shader bias: the sample was not emitted through a cube view");
+    require(explicitLod ? biasedSamples == 0u && lods.size() == 2u : biasedSamples == 1u, "cube view shader bias: a LOD bias past the sampler limit does not reach the cube view sample");
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+    static_cast<void>(ValidateAndOptimizeSpirv(words, target.vulkanVersion, target.spirvVersion));
+#endif
+}
+
+void verifyCubeViews() {
+    using namespace ShaderRecompiler;
+    constexpr std::uint32_t Format8888UNorm = 56;
+    constexpr std::uint32_t TypeCube = 11;
+    constexpr std::uint32_t Type2DArray = 13;
+    constexpr std::uint32_t SampleLzCube = 0xf09c0f18u;
+    constexpr std::uint32_t GatherLzCube = 0xf11c0118u;
+    constexpr std::uint32_t SampleLzPlane = 0xf09c0f08u;
+    constexpr std::uint32_t SampleLzCompareCube = 0xf0bc0118u;
+    constexpr std::uint32_t LoadCube = 0xf0001f18u;
+    struct alignas(256) Texture { std::array<std::uint8_t, 4096> bytes{}; };
+    static Texture texture;
+    static std::array<std::uint32_t, 64> output{};
+    const auto textureBase = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(texture.bytes.data()));
+    const auto outputBase = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(output.data()));
+    struct Result {
+        bool cubeSampled;
+        std::vector<bool> cubeViews;
+    };
+    std::uint64_t address = 0x5000000u;
+    const auto compile = [&](std::initializer_list<std::uint32_t> accesses, std::uint32_t type, bool cubeArrays) {
+        std::vector<std::uint32_t> code{0x7e020280u, 0x7e040280u, 0x7e060280u, 0x7e080280u};
+        for (const auto access : accesses) code.insert(code.end(), {access, 0x00400801u, 0xe0780000u, 0x80030800u});
+        code.push_back(0xbf810000u);
+        const std::array<std::uint32_t, 16> data{
+            static_cast<std::uint32_t>(textureBase >> 8u), static_cast<std::uint32_t>((textureBase >> 40u) & 0xffu) | (Format8888UNorm << 20u) | (3u << 30u), 3u << 14u, 0xfacu | (type << 28u), 5u, 0u, 0u, 0u,
+            0x00000092u, 0x00fff000u, 0x05500000u, 0u,
+            static_cast<std::uint32_t>(outputBase), static_cast<std::uint32_t>((outputBase >> 32u) & 0xffffu), 64u, 0xfacu};
+        std::vector<std::uint32_t> capabilities{spv::CapabilityShader, spv::CapabilityImageGatherExtended, spv::CapabilityMinLod};
+        if (cubeArrays) capabilities.push_back(spv::CapabilitySampledCubeArray);
+        RecompileRequest request{};
+        request.shader = {ShaderStage::Compute, address += 0x1000u, code, 0, {}};
+        request.context.waveSize = 32;
+        request.context.userDataBaseRegister = 0;
+        request.context.userData = data;
+        request.context.compute = ShaderComputeStageInfo{{16u, 2u, 1u}, 0u, {false, false, false}, false, 1u};
+        request.target.vulkanVersion = 0x00401000u;
+        request.target.spirvVersion = 0x00010300u;
+        request.target.subgroupSize = 32;
+        request.target.supportedCapabilities = capabilities;
+        request.layout.pushConstantSizeBytes = 128;
+        AgcDriver::ShaderMemory memory({});
+        static_cast<void>(memory.Capture(request));
+        const auto memoryRegions = memory.Regions();
+        request.context.memory = memoryRegions;
+        const auto recompiled = Recompile(request);
+        Result result{};
+        const auto words = recompiled.spirv.Words();
+        std::set<std::uint32_t> cubes;
+        for (std::size_t cursor = 5; cursor < words.size(); cursor += words[cursor] >> 16u) {
+            require((words[cursor] >> 16u) != 0u, "cube views: truncated SPIR-V instruction");
+            const auto op = words[cursor] & 0xffffu;
+            if (op == spv::OpTypeImage && words[cursor + 3] == spv::DimCube && words[cursor + 5] == 1u) cubes.insert(words[cursor + 1]);
+            if (op == spv::OpTypeSampledImage && cubes.contains(words[cursor + 2])) result.cubeSampled = true;
+        }
+        for (const auto& binding : recompiled.bindings) {
+            if (binding.role != DescriptorRole::GuestImages || std::ranges::none_of(binding.guestDescriptor, [](std::uint32_t word) { return word != 0u; })) continue;
+            result.cubeViews.push_back(binding.binding % static_cast<std::uint32_t>(RuntimeAbi::Binding::Count) == RuntimeAbi::CubeImageBinding);
+        }
+        return result;
+    };
+    const auto expect = [&](std::initializer_list<std::uint32_t> accesses, std::uint32_t type, bool cubeArrays, bool sampled, bool bound, const char* what) {
+        const auto result = compile(accesses, type, cubeArrays);
+        require(result.cubeSampled == sampled && result.cubeViews == std::vector<bool>{bound}, what);
+    };
+    expect({SampleLzCube}, TypeCube, true, true, true, "cube views: a cube T# that is only sampled is not sampled through a cube view");
+    expect({SampleLzCube, GatherLzCube}, TypeCube, true, true, true, "cube views: a cube T# that is sampled and gathered is not sampled through a cube view");
+    expect({SampleLzCube}, Type2DArray, true, true, false, "cube views: a 2D-array T# read by a cube sample was bound through a cube view");
+    expect({SampleLzCube}, TypeCube, false, false, false, "cube views: a device without cube arrays was given a cube view");
+    expect({SampleLzCube, LoadCube}, TypeCube, true, false, false, "cube views: a cube T# that is also loaded was sampled through a cube view");
+    expect({SampleLzPlane}, TypeCube, true, false, false, "cube views: a cube T# read by a 2D sample was bound through a cube view");
+    expect({SampleLzCompareCube}, TypeCube, true, false, false, "cube views: a depth-compare sample of a cube T# was bound through a cube view");
+}
+
 void verifyShortCubeQueryMode() {
     using namespace ShaderRecompiler;
     ImageResource image{};
@@ -18259,6 +18439,9 @@ int main(int argc, char** argv) {
         verifyFmaskImageMode();
         verifyCubeDepthCompareMode();
         verifyShortCubeMode();
+        verifyCubeViews();
+        verifyCubeViewShaderBias(false);
+        verifyCubeViewShaderBias(true);
         verifyShortCubeQueryMode();
         verifyVolumeArrayLoadMode();
         verifyArrayVolumeStoreMode();

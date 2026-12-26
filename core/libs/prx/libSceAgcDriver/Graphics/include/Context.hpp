@@ -397,6 +397,7 @@ struct Context {
     bool wideLines = false;
     bool maintenance5 = false;
     bool storageImageMultisample = false;
+    bool imageCubeArray = false;
     bool storageImageWriteWithoutFormat = false;
     bool imageFormatList = false;
     bool shaderClipDistance = false;

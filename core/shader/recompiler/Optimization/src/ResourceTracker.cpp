@@ -3491,6 +3491,10 @@ private:
         image.cubeFaceCompatible = image.cubeFaceCompatible && (cubeFaceLoad || cubeFaceSample || cubeFaceStore || cubeFaceGather) && !memory.imagePacked && memory.imageByElements == 0u;
         const bool gcnShortCubeAccess = (cubeFaceLoad || op == IrOpcode::ImageQueryDimensions || ImageOpcodeInfoOf(op).needsSampler) && !memory.imagePacked;
         image.shortCubeCompatible = image.shortCubeCompatible && memory.imageByElements == 0u && (gcnShortCubeAccess || !GcnGuestShaders());
+        constexpr auto cubeViewGatherFlags = RdnaImageSampleFlagLevelZero | RdnaImageSampleFlagOffset | RdnaImageSampleFlagA16;
+        const bool cubeViewSample = op == IrOpcode::ImageSampleRaw && (memory.imageSampleFlags & ~(cubeViewGatherFlags | RdnaImageSampleFlagLod | RdnaImageSampleFlagBias)) == 0u;
+        const bool cubeViewGather = op == IrOpcode::ImageGatherRaw && (memory.imageSampleFlags & ~cubeViewGatherFlags) == 0u;
+        image.cubeViewCompatible = image.cubeViewCompatible && image.dimension == RdnaImageDimension::Dim2DArray && (cubeViewSample || cubeViewGather) && !memory.imageR128 && !memory.imagePacked && memory.imageByElements == 0u;
         image.volumeArraySampleCompatible = image.volumeArraySampleCompatible && cubeFaceSample && !memory.imageR128 && !memory.imagePacked && memory.imageByElements == 0u;
         const bool flatVolumeLoad = op == IrOpcode::ImageRead && memory.imageSampleFlags == 0u;
         const bool flatVolumeSample = op == IrOpcode::ImageSampleRaw && (memory.imageSampleFlags & ~(RdnaImageSampleFlagLevelZero | RdnaImageSampleFlagLod | RdnaImageSampleFlagBias | RdnaImageSampleFlagOffset)) == 0u;

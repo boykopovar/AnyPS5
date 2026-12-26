@@ -760,6 +760,7 @@ private:
     void release() noexcept;
     bool prepareAddressBindings(std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, bool cachedOnly = false);
     VkDescriptorBufferInfo descriptor(Allocation& allocation);
+    VkImageView directView(std::size_t index) const;
     VkDescriptorBufferInfo wholeDwordRange(VkDescriptorBufferInfo info, bool written) const;
     void noteReusable();
     std::optional<BorderColor> readBorderColor(std::span<const std::uint32_t> words);
@@ -927,6 +928,7 @@ private:
     std::vector<std::shared_ptr<Texture>> textures;
     std::vector<bool> textureFirstLayer;
     std::unordered_set<std::size_t> arrayViewTextures;
+    std::unordered_set<std::size_t> cubeViewTextures;
     std::vector<bool> textureBaseLevel;
     std::vector<bool> textureSrgb;
     std::vector<std::shared_ptr<StorageTexture>> storageTextures;

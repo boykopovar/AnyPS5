@@ -30,6 +30,7 @@
 #include "VulkanTestDevice.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "tests/TemporaryFile.hpp"
+#include <spirv/unified1/spirv.hpp>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -525,21 +526,28 @@ void DeviceFingerprintTests() {
     properties.driverVersion = 0x12345678u;
     properties.pipelineCacheUUID[0] = 0x12u;
     properties.pipelineCacheUUID[VK_UUID_SIZE - 1u] = 0x9cu;
-    const auto fingerprint = AgcDriver::Graphics::PipelineJournalDeviceFingerprint(properties);
+    static constexpr std::array<std::uint32_t, 1> baseCapabilities{spv::CapabilityShader};
+    static constexpr std::array<std::uint32_t, 2> cubeArrayCapabilities{spv::CapabilityShader, spv::CapabilitySampledCubeArray};
+    ShaderRecompiler::SpirvTarget target{};
+    target.supportedCapabilities = baseCapabilities;
+    const auto fingerprint = AgcDriver::Graphics::PipelineJournalDeviceFingerprint(properties, target);
     for (std::uint32_t byte = 0; byte < VK_UUID_SIZE; ++byte) {
         auto otherUuid = properties;
         otherUuid.pipelineCacheUUID[byte] ^= 0xffu;
-        Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherUuid) == fingerprint, "the journal fingerprint changed with the pipeline cache UUID");
+        Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherUuid, target) == fingerprint, "the journal fingerprint changed with the pipeline cache UUID");
     }
     auto otherVendor = properties;
     otherVendor.vendorID ^= 1u;
-    Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherVendor) != fingerprint, "the journal fingerprint did not change with the vendor ID");
+    Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherVendor, target) != fingerprint, "the journal fingerprint did not change with the vendor ID");
     auto otherDevice = properties;
     otherDevice.deviceID ^= 1u;
-    Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherDevice) != fingerprint, "the journal fingerprint did not change with the device ID");
+    Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherDevice, target) != fingerprint, "the journal fingerprint did not change with the device ID");
     auto otherDriver = properties;
     otherDriver.driverVersion ^= 1u;
-    Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherDriver) != fingerprint, "the journal fingerprint did not change with the driver version");
+    Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherDriver, target) != fingerprint, "the journal fingerprint did not change with the driver version");
+    auto cubeArrays = target;
+    cubeArrays.supportedCapabilities = cubeArrayCapabilities;
+    Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(properties, cubeArrays) != fingerprint, "the journal fingerprint did not change with the enabled SPIR-V capabilities");
 }
 
 void JournalTests() {

@@ -242,7 +242,7 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
         const bool forcedSrgb = ForcesDegammaOn(state->resource.format, 1u, paired);
         if (forcedSrgb) {
             if (!texture->HasSrgbView()) throw BindlessKeyRefusal("a direct bindless sampler that forces sRGB decoding needs an sRGB texture view");
-            resolution.view = texture->SrgbView(state->firstLayer, false);
+            resolution.view = texture->SrgbView(state->firstLayer, false, false);
         }
         const auto format = forcedSrgb ? SrgbTwinFormat(context, texture->ViewFormat()) : texture->ViewFormat();
         RequireFilterMinmax(context, format, 1u, paired);

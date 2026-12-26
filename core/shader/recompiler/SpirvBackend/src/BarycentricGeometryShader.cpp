@@ -1,5 +1,6 @@
 #include "Recompiler.hpp"
 #include "SpirvBackend/SpirvClipDistances.hpp"
+#include "SpirvBackend/SpirvCullDistances.hpp"
 #include "SpirvBackend/SpirvModule.hpp"
 #include "SpirvBackend/SpirvVertexLayer.hpp"
 #if ANYPS5_ENABLE_SPIRV_TOOLS
@@ -32,8 +33,8 @@ EmulatedInterface CollectEmulatedInterface(const RecompileResult& vertex, const 
     return DescribeEmulatedInterface(fragment.fragmentParameters, fragment.barycentricEmulation);
 }
 
-std::uint32_t InputLocationExtent(const EmulatedInterface& emulated, const std::optional<VertexLayerOutput>& layer) {
-    std::uint32_t extent = layer ? layer->location + 1u : 0u;
+std::uint32_t InputLocationExtent(const EmulatedInterface& emulated, const std::optional<VertexLayerOutput>& layer, const VertexCullDistances& cullDistances) {
+    std::uint32_t extent = std::max(layer ? layer->location + 1u : 0u, cullDistances.LocationEnd());
     for (const auto location : emulated.passed) extent = std::max(extent, location + 1u);
     for (const auto& parameter : emulated.perVertex) extent = std::max(extent, parameter.sourceLocation + 1u);
     return extent;
@@ -41,7 +42,7 @@ std::uint32_t InputLocationExtent(const EmulatedInterface& emulated, const std::
 
 class BarycentricGeometryEmitter {
 public:
-    BarycentricGeometryEmitter(std::uint32_t version, std::uint32_t clipDistances) : builder(version), clipDistances(clipDistances) {
+    BarycentricGeometryEmitter(std::uint32_t version, std::uint32_t clipDistances, const VertexCullDistances& cullDistances) : builder(version), clipDistances(clipDistances), cullDistances(cullDistances) {
         builder.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
         voidType = builder.Type(spv::OpTypeVoid);
         uintType = builder.Type(spv::OpTypeInt, 32u, 0u);
@@ -63,6 +64,7 @@ public:
         builder.AddExecutionMode(main, spv::ExecutionModeInvocations, 1u);
         builder.AddExecutionMode(main, spv::ExecutionModeOutputTriangleStrip);
         builder.AddExecutionMode(main, spv::ExecutionModeOutputVertices, 3u);
+        PrimitiveCullDistances cullDistance(builder, cullDistances, interfaces);
 
         const auto glIn = addInterface(spv::StorageClassInput, builder.Type(spv::OpTypeArray, perVertexType, constant(uintType, 3u)));
         std::set<std::uint32_t> sources(passed.begin(), passed.end());
@@ -111,6 +113,16 @@ public:
         const auto ptrOutputVec4 = builder.Type(spv::OpTypePointer, spv::StorageClassOutput, vec4FloatType);
         const auto zero = constant(floatType, 0u);
         const auto one = constant(floatType, std::bit_cast<std::uint32_t>(1.0f));
+        if (cullDistance.Present()) {
+            const auto discarded = builder.AllocateId();
+            const auto kept = builder.AllocateId();
+            const auto condition = cullDistance.EmitDiscarded();
+            builder.AddFunction(spv::OpSelectionMerge, kept, spv::SelectionControlMaskNone);
+            builder.AddFunction(spv::OpBranchConditional, condition, discarded, kept);
+            builder.AddFunction(spv::OpLabel, discarded);
+            builder.AddFunction(spv::OpReturn);
+            builder.AddFunction(spv::OpLabel, kept);
+        }
         std::array<std::array<std::uint32_t, 3>, ParameterLocations> values {};
         for (const auto location : sources) {
             for (std::uint32_t vertex = 0; vertex < 3u; ++vertex) values[location][vertex] = load(vec4FloatType, result(spv::OpAccessChain, ptrInputVec4, inputs[location], constant(intType, vertex)));
@@ -143,6 +155,7 @@ public:
 private:
     SpirvModule builder;
     std::uint32_t clipDistances;
+    VertexCullDistances cullDistances;
     std::vector<std::uint32_t> interfaces;
     std::uint32_t main = 0;
     std::uint32_t voidType = 0;
@@ -179,7 +192,7 @@ private:
 
 class BarycentricTessellationEmitter {
 public:
-    BarycentricTessellationEmitter(std::uint32_t version, std::uint32_t clipDistances, std::optional<std::uint32_t> layerLocation) : builder(version), clipDistances(clipDistances), layerLocation(layerLocation) {
+    BarycentricTessellationEmitter(std::uint32_t version, std::uint32_t clipDistances, const VertexCullDistances& cullDistances, std::optional<std::uint32_t> layerLocation) : builder(version), clipDistances(clipDistances), cullDistances(cullDistances), layerLocation(layerLocation) {
         builder.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
         voidType = builder.Type(spv::OpTypeVoid);
         boolType = builder.Type(spv::OpTypeBool);
@@ -216,6 +229,7 @@ public:
         begin();
         builder.AddExecutionMode(main, spv::ExecutionModeOutputVertices, 3u);
         addDomain();
+        PrimitiveCullDistances cullDistance(builder, cullDistances, interfaces);
         const auto invocationId = addInterface(spv::StorageClassInput, intType);
         decorate(invocationId, spv::DecorationBuiltIn, spv::BuiltInInvocationId);
         const auto glIn = addInterface(spv::StorageClassInput, perVertexArrayType);
@@ -260,8 +274,9 @@ public:
         builder.AddFunction(spv::OpLabel, writeLevels);
         const auto ptrOutputFloat = builder.Type(spv::OpTypePointer, spv::StorageClassOutput, floatType);
         const auto one = constant(floatType, std::bit_cast<std::uint32_t>(1.0f));
-        for (std::uint32_t i = 0; i < 4u; ++i) store(result(spv::OpAccessChain, ptrOutputFloat, outer, constant(intType, i)), one);
-        for (std::uint32_t i = 0; i < 2u; ++i) store(result(spv::OpAccessChain, ptrOutputFloat, inner, constant(intType, i)), one);
+        const auto level = cullDistance.Present() ? result(spv::OpSelect, floatType, cullDistance.EmitDiscarded(), constant(floatType, 0u), one) : one;
+        for (std::uint32_t i = 0; i < 4u; ++i) store(result(spv::OpAccessChain, ptrOutputFloat, outer, constant(intType, i)), level);
+        for (std::uint32_t i = 0; i < 2u; ++i) store(result(spv::OpAccessChain, ptrOutputFloat, inner, constant(intType, i)), level);
         builder.AddFunction(spv::OpBranch, afterLevels);
         builder.AddFunction(spv::OpLabel, afterLevels);
         store(result(spv::OpAccessChain, ptrOutputVec4, glOut, invocation, constant(intType, 0u)), load(vec4FloatType, result(spv::OpAccessChain, ptrInputVec4, glIn, invocation, constant(intType, 0u))));
@@ -354,6 +369,7 @@ public:
 private:
     SpirvModule builder;
     std::uint32_t clipDistances;
+    VertexCullDistances cullDistances;
     std::optional<std::uint32_t> layerLocation;
     std::uint32_t layerArrayType = 0;
     std::uint32_t ptrInputUint = 0;
@@ -481,12 +497,13 @@ RecompileResult BuildBarycentricGeometryShader(const RecompileResult& vertex, co
     const auto passed = static_cast<std::uint32_t>(emulated.passed.size());
     const auto perVertex = static_cast<std::uint32_t>(emulated.perVertex.size());
     const auto clipDistances = VertexClipDistanceCount(vertex.spirv.Words());
+    const auto cullDistances = FindVertexCullDistances(vertex.spirv.Words());
     require(clipDistances == 0u || std::find(target.supportedCapabilities.begin(), target.supportedCapabilities.end(), spv::CapabilityClipDistance) != target.supportedCapabilities.end(), "the vertex clip distances need shaderClipDistance");
     const auto outputComponents = 4u + clipDistances + 4u * passed + 3u * (emulated.barycentrics + (emulated.layout.reciprocalWLocation != BarycentricEmulationLayout::NoLocation ? 1u : 0u)) + 12u * perVertex;
-    const auto inputComponents = 4u + clipDistances + 4u * emulated.sources;
+    const auto inputComponents = 4u + clipDistances + 4u * cullDistances.count + 4u * emulated.sources;
     const auto fragmentComponents = 4u * (passed + emulated.barycentrics + 3u * perVertex + (emulated.layout.reciprocalWLocation != BarycentricEmulationLayout::NoLocation ? 1u : 0u));
-    require(limits->maxGeometryOutputVertices >= 3u && outputComponents <= limits->maxGeometryOutputComponents && 3u * outputComponents <= limits->maxGeometryTotalOutputComponents && inputComponents <= limits->maxGeometryInputComponents && 4u * InputLocationExtent(emulated, std::nullopt) <= limits->maxGeometryInputComponents && fragmentComponents <= limits->maxFragmentInputComponents, "the emulated barycentric interface exceeds device limits");
-    BarycentricGeometryEmitter emitter(target.spirvVersion, clipDistances);
+    require(limits->maxGeometryOutputVertices >= 3u && outputComponents <= limits->maxGeometryOutputComponents && 3u * outputComponents <= limits->maxGeometryTotalOutputComponents && inputComponents <= limits->maxGeometryInputComponents && 4u * InputLocationExtent(emulated, std::nullopt, cullDistances) <= limits->maxGeometryInputComponents && fragmentComponents <= limits->maxFragmentInputComponents, "the emulated barycentric interface exceeds device limits");
+    BarycentricGeometryEmitter emitter(target.spirvVersion, clipDistances, cullDistances);
     RecompileResult result;
     result.spirv = emitter.Emit(emulated.passed, emulated.perVertex, emulated.layout);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
@@ -505,6 +522,7 @@ BarycentricTessellationShaders BuildBarycentricTessellationShaders(const Recompi
     const auto passed = static_cast<std::uint32_t>(emulated.passed.size());
     const auto perVertex = static_cast<std::uint32_t>(emulated.perVertex.size());
     const auto clipDistances = VertexClipDistanceCount(vertex.spirv.Words());
+    const auto cullDistances = FindVertexCullDistances(vertex.spirv.Words());
     require(clipDistances == 0u || std::find(target.supportedCapabilities.begin(), target.supportedCapabilities.end(), spv::CapabilityClipDistance) != target.supportedCapabilities.end(), "the vertex clip distances need shaderClipDistance");
     const auto layer = FindVertexLayerOutput(vertex.spirv.Words());
     require(!layer || std::find(target.supportedCapabilities.begin(), target.supportedCapabilities.end(), spv::CapabilityShaderViewportIndexLayerEXT) != target.supportedCapabilities.end(), "forwarding the vertex gl_Layer needs VK_EXT_shader_viewport_index_layer");
@@ -513,13 +531,13 @@ BarycentricTessellationShaders BuildBarycentricTessellationShaders(const Recompi
     const auto evaluationOutputComponents = 4u + clipDistances + (layer ? 1u : 0u) + 4u * passed + 3u * (emulated.barycentrics + (emulated.layout.reciprocalWLocation != BarycentricEmulationLayout::NoLocation ? 1u : 0u)) + 12u * perVertex;
     const auto fragmentComponents = 4u * (passed + emulated.barycentrics + 3u * perVertex + (emulated.layout.reciprocalWLocation != BarycentricEmulationLayout::NoLocation ? 1u : 0u));
     const auto& limits = *target.tessellation;
-    require(limits.maxPatchSize >= 3u && controlComponents <= limits.maxControlPerVertexInputComponents && controlComponents <= limits.maxControlPerVertexOutputComponents && 3u * controlComponents + 4u <= limits.maxControlTotalOutputComponents && limits.maxControlPerPatchOutputComponents >= 4u && controlComponents <= limits.maxEvaluationInputComponents && 4u * InputLocationExtent(emulated, layer) <= std::min({limits.maxControlPerVertexInputComponents, limits.maxControlPerVertexOutputComponents, limits.maxEvaluationInputComponents}) && evaluationOutputComponents <= limits.maxEvaluationOutputComponents && fragmentComponents <= maxFragmentInputComponents, "the emulated barycentric interface exceeds device limits");
+    require(limits.maxPatchSize >= 3u && controlComponents + 4u * cullDistances.count <= limits.maxControlPerVertexInputComponents && controlComponents <= limits.maxControlPerVertexOutputComponents && 3u * controlComponents + 4u <= limits.maxControlTotalOutputComponents && limits.maxControlPerPatchOutputComponents >= 4u && controlComponents <= limits.maxEvaluationInputComponents && 4u * InputLocationExtent(emulated, layer, cullDistances) <= limits.maxControlPerVertexInputComponents && 4u * InputLocationExtent(emulated, layer, {}) <= std::min(limits.maxControlPerVertexOutputComponents, limits.maxEvaluationInputComponents) && evaluationOutputComponents <= limits.maxEvaluationOutputComponents && fragmentComponents <= maxFragmentInputComponents, "the emulated barycentric interface exceeds device limits");
     std::set<std::uint32_t> sourceSet(emulated.passed.begin(), emulated.passed.end());
     for (const auto& parameter : emulated.perVertex) sourceSet.insert(parameter.sourceLocation);
     const std::vector<std::uint32_t> sources(sourceSet.begin(), sourceSet.end());
     BarycentricTessellationShaders shaders;
-    shaders.control.spirv = BarycentricTessellationEmitter(target.spirvVersion, clipDistances, layerLocation).EmitControl(sources);
-    shaders.evaluation.spirv = BarycentricTessellationEmitter(target.spirvVersion, clipDistances, layerLocation).EmitEvaluation(sources, emulated.passed, emulated.passedFlat, emulated.perVertex, emulated.layout, provokingVertex);
+    shaders.control.spirv = BarycentricTessellationEmitter(target.spirvVersion, clipDistances, cullDistances, layerLocation).EmitControl(sources);
+    shaders.evaluation.spirv = BarycentricTessellationEmitter(target.spirvVersion, clipDistances, cullDistances, layerLocation).EmitEvaluation(sources, emulated.passed, emulated.passedFlat, emulated.perVertex, emulated.layout, provokingVertex);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
     shaders.control.spirv = ValidateAndOptimizeSpirv(shaders.control.spirv.Words(), target.vulkanVersion, target.spirvVersion);
     shaders.evaluation.spirv = ValidateAndOptimizeSpirv(shaders.evaluation.spirv.Words(), target.vulkanVersion, target.spirvVersion);

@@ -84,6 +84,8 @@ enum class TextureDimension {
     k2DMsaa
 };
 
+inline constexpr std::uint32_t CubeFaces = 6u;
+
 struct GuestTextureResource {
     std::uint64_t baseAddress;
     std::uint32_t width;

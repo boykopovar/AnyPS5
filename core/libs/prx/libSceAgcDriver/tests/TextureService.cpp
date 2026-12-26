@@ -2419,7 +2419,7 @@ void driverTests(const Device& device) {
         const auto srgb = resolve(forceDegamma);
         const auto texture = std::static_pointer_cast<AgcDriver::Graphics::Texture>(srgb.owner);
         Require(texture != nullptr && texture->HasSrgbView(), "the test image has no sRGB view");
-        Require(linear.view != srgb.view && srgb.view == texture->SrgbView(false, false),
+        Require(linear.view != srgb.view && srgb.view == texture->SrgbView(false, false, false),
             "the force-degamma sampler did not resolve to the texture's sRGB view");
     }
     {
