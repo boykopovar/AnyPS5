@@ -153,6 +153,10 @@ void CheckTrapped() {
     Require(count() == 2 * Page, "the trapped range was not reported");
     Require(region.ReadFromThread(Page) == Stored, "a read of a trapped page did not see the resolver's store");
     Require(count() == 0, "a resolved range was still reported as trapped");
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(4), Page) && GuestWriteWatchTrapReads_nid_postfix(region.Address(3), Page) && GuestWriteWatchTrapReads_nid_postfix(region.Address(6), Page), "three pages were not trapped");
+    GuestWriteWatchReadTraps_nid_postfix(region.Address(3), 3 * Page + 1, +[](void* context, std::uintptr_t begin, std::uintptr_t end) { static_cast<std::vector<std::pair<std::uintptr_t, std::uintptr_t>>*>(context)->emplace_back(begin, end); }, &runs);
+    Require(runs.size() == 2 && runs[0] == std::pair{region.Address(3), region.Address(5)} && runs[1] == std::pair{region.Address(6), region.Address(7)}, "adjacent traps were not reported as one run beside a separate one");
 }
 
 void CheckGeneration() {
@@ -164,7 +168,14 @@ void CheckGeneration() {
     GuestWriteWatchReleaseReads_nid_postfix(region.Address(3), Page);
     const auto released = GuestWriteWatchReadTrapGeneration_nid_postfix();
     Require(released != held, "releasing a trap kept the generation");
+    const auto changes = GuestWriteWatchReadTrapChanges_nid_postfix();
+    Require(changes != 0, "the change counter cannot tell that nothing was asked yet");
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(3), Page), "a released page was not trapped again");
+    GuestWriteWatchReleaseReads_nid_postfix(region.Address(3), Page);
+    const auto reopened = GuestWriteWatchReadTrapChanges_nid_postfix();
+    Require(reopened != changes, "releasing a trap kept the change counter");
     Require(region.ReadFromThread(Page) == Stored, "a read of a trapped page did not see the resolver's store");
+    Require(GuestWriteWatchReadTrapChanges_nid_postfix() != reopened, "resolving a trap kept the change counter");
     Require(GuestWriteWatchReadTrapGeneration_nid_postfix() != released, "resolving a trap kept the generation");
 }
 
@@ -269,6 +280,7 @@ void CheckBypassOnly() {
     Region region(Block);
     Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), 2 * Page), "a read-write range was not trapped");
     std::uint8_t seen = 0;
+    const auto changes = GuestWriteWatchReadTrapChanges_nid_postfix();
     std::thread reader([&] {
         bypassing = true;
         seen = static_cast<volatile std::uint8_t*>(region.base)[3];
@@ -277,6 +289,7 @@ void CheckBypassOnly() {
     Require(seen == 0x11, "a read by a bypassing thread did not see the bytes under the trap");
     Require(resolved.load() == 0, "a read by a bypassing thread ran the resolver");
     Require(Protection(region.base) == PAGE_READWRITE, "a read by a bypassing thread did not open its page");
+    Require(GuestWriteWatchReadTrapChanges_nid_postfix() != changes, "opening a page for a bypassing thread kept the change counter");
     Require(Protection(region.base + Page) == PAGE_NOACCESS, "a read by a bypassing thread opened a trapped page it did not read");
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> trapped;
     GuestWriteWatchReadTraps_nid_postfix(region.Address(), region.bytes, +[](void* context, std::uintptr_t begin, std::uintptr_t end) { static_cast<std::vector<std::pair<std::uintptr_t, std::uintptr_t>>*>(context)->emplace_back(begin, end); }, &trapped);

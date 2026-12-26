@@ -6451,6 +6451,7 @@ bool& GpuOrderedSkipped() {
 bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, const StorageTexture* except, const char* reason, PublishScope scope, bool* published, bool waited, VkDevice device) {
     if (!FlushDepthPlanes(address, bytes, DepthPlaneScope::Overlapped, scope).empty()) waitForIdlePublish(reason);
     if (published != nullptr) *published = false;
+    const bool landed = LandResidentShadows(address, bytes, ResidentLand::Access, false, device);
     const auto nothingToStore = [&] {
         auto& pending = Pending();
         if (const auto hook = flushingCheckHookForTest.load(std::memory_order_acquire)) hook(address, bytes);
@@ -6464,10 +6465,10 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         }
         return scope == PublishScope::None || !AnyShadowedOverlaps(address, bytes);
     };
-    if (nothingToStore()) return false;
+    if (nothingToStore()) return landed;
     if (AgcDriver::DriverDetail::DrawPipeline::HeldReads(address, bytes)) {
         queuedReadHeld.fetch_add(1, std::memory_order_relaxed);
-        return false;
+        return landed;
     }
     auto& pending = Pending();
     std::unique_lock<GuestMemory::GpuMutexType> selectionHold;
@@ -6573,7 +6574,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         // shadow, or an earlier flush's) still reach the import as the scope asks.
         const bool units = PublishShadowsOnly(address, bytes, scope, reason, waited || stored);
         if (published != nullptr) *published = units;
-        return stored;
+        return stored || landed;
     }
     if (const auto hook = flushSelectedHookForTest.load(std::memory_order_acquire)) hook();
     if (const auto hook = flushingRangeHookForTest.load(std::memory_order_acquire)) hook(address, bytes);
@@ -7241,7 +7242,7 @@ bool StorageTexture::trapReadsAtLabel(const StorageTexture* texture) {
     const auto span = static_cast<std::size_t>(((texture->descriptor.baseAddress + texture->guestBytes + page - 1) & ~(page - 1)) - first);
     const auto shares = [&](const StorageTexture* other) { return other != texture && other->overlaps(first, span); };
     const auto sharesStored = [&](const StorageTexture* other) { return shares(other) && SharesTrapBlocks(other); };
-    if (std::any_of(pending.textures.begin(), pending.textures.end(), sharesStored) || std::any_of(pending.flushing.begin(), pending.flushing.end(), shares)) return false;
+    if (std::any_of(pending.textures.begin(), pending.textures.end(), sharesStored) || std::any_of(pending.flushing.begin(), pending.flushing.end(), shares) || ResidentTrapsShareBlocks(first, span)) return false;
     const auto address = static_cast<std::uintptr_t>(texture->descriptor.baseAddress);
     const auto bytes = static_cast<std::size_t>(texture->guestBytes);
     if (!texture->readTrapped.load(std::memory_order_acquire) && DirectMemoryAliased_nid_postfix(address, bytes)) return false;
@@ -7251,7 +7252,31 @@ bool StorageTexture::trapReadsAtLabel(const StorageTexture* texture) {
 }
 #endif
 
+bool StorageTexture::trapResidentReads(std::uint64_t address, std::size_t bytes) {
+#ifdef _WIN32
+    const auto first = address & ~(TrapShareBytes - 1);
+    const auto span = static_cast<std::size_t>(((address + bytes + TrapShareBytes - 1) & ~(TrapShareBytes - 1)) - first);
+    {
+        auto& pending = Pending();
+        std::lock_guard lock(pending.mutex);
+        const auto shares = [&](const StorageTexture* texture) { return texture->overlaps(first, span); };
+        if (std::any_of(pending.textures.begin(), pending.textures.end(), shares) || std::any_of(pending.flushing.begin(), pending.flushing.end(), shares)) return false;
+    }
+    if (DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), bytes)) return false;
+    return TrapTextureReads(address, bytes);
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    return false;
+#endif
+}
+
 void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice device, bool completionLabel) {
+#ifdef _WIN32
+    SettleResidentShadowsAtLabel(LabelTrapsEnabled() ? &StorageTexture::trapResidentReads : nullptr, device);
+#else
+    SettleResidentShadowsAtLabel(nullptr, device);
+#endif
     static const bool disabled = std::getenv("APS5_NO_LABEL_READBACK_STORE") != nullptr;
     if (disabled) return;
     static const bool gpuOrdered = std::getenv("APS5_NO_FLUSH_GPU_ORDERED") == nullptr;
@@ -7344,7 +7369,7 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
                 const bool trapped = texture->readTrapped.load(std::memory_order_acquire);
                 const bool blocks = blocksImport(texture);
                 if (trapped && !blocks && pending.labelSettled && texture->readTrapGeneration == generation) continue;
-                if (!blocks && !sharesPage(texture) && (trapped || (storesOverImport(texture) && !DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes)))) && TrapTextureReads(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes))) {
+                if (!blocks && !sharesPage(texture) && !ResidentTrapsShareBlocks(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)) && (trapped || (storesOverImport(texture) && !DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes)))) && TrapTextureReads(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes))) {
                     texture->readTrapped.store(true, std::memory_order_release);
                     texture->readTrapGeneration = generation;
                     continue;

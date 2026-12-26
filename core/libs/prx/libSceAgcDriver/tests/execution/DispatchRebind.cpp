@@ -151,6 +151,7 @@ void Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResul
     Require(elements == 2, "dispatch rebind: the program does not bind an input and an output");
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(Code.data()));
     device.WaitIdle();
+    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(output), Bytes);
 }
 
 void Expect(const std::uint32_t* input, const std::uint32_t* output, const std::string& what) {

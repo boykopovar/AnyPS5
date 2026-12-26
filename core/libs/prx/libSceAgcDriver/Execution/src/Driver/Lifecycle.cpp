@@ -33,6 +33,7 @@
 #include <condition_variable>
 #include <exception>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <system_error>
@@ -387,6 +388,7 @@ void Driver::waitVulkanIdle() {
         if (const auto localDevice = device.Load()) {
             try {
                 localDevice->WaitIdle();
+                static_cast<void>(Graphics::LandResidentShadows(0, std::numeric_limits<std::size_t>::max(), Graphics::ResidentLand::Access, true));
             } catch (...) {
                 waitFailure = std::current_exception();
             }
