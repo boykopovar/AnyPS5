@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileSettings.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
@@ -685,11 +686,16 @@ bool BufferPool::evictOldestImage(std::vector<BufferAllocation>& evicted) {
     return true;
 }
 
+VkDeviceSize ReleaseRetainedImageMemory(const Context& context, VkDeviceSize bytes) {
+    return context.bufferPool != nullptr ? context.bufferPool->ReleaseRetainedImages(bytes) : 0;
+}
+
 VkDeviceSize BufferPool::RetainedFloor() {
 #ifdef _WIN32
     static const VkDeviceSize floor = [] {
         const char* value = std::getenv("APS5_POOL_RETAINED_FLOOR_MIB");
-        return static_cast<VkDeviceSize>(value != nullptr ? std::strtoull(value, nullptr, 10) : 128) << 20u;
+        const auto mib = value != nullptr ? std::clamp<long long>(std::strtoll(value, nullptr, 10), 0, 1LL << 30) : 128;
+        return static_cast<VkDeviceSize>(mib) << 20u;
     }();
     return floor;
 #else
@@ -716,7 +722,7 @@ bool BufferPool::holdOverBudget(Tier& tier, VkDeviceSize bytes, std::uint32_t me
     if (tier.retainedBytes + bytes > limit) return false;
     const auto oldest = std::min_element(tier.free.begin(), tier.free.end(), [](const auto& left, const auto& right) { return left.second.front().lastUse < right.second.front().lastUse; });
     if (now - oldest->second.front().released >= hysteresis) return false;
-    return !heapOverBudget(memoryType);
+    return !heapOverBudget(memoryType) && heapOver == 0;
 }
 
 VkDeviceSize BufferPool::ReclaimIdleDevice(VkDeviceSize bytes, std::chrono::steady_clock::time_point now) {
@@ -783,15 +789,15 @@ VkDeviceSize BufferPool::reclaimIdleDevice(std::uint32_t heap, VkDeviceSize byte
     const auto byteLimit = includeSmall ? bytes + std::min(maxOvershoot, std::numeric_limits<VkDeviceSize>::max() - bytes) : std::numeric_limits<VkDeviceSize>::max();
     const auto releaseLimit = includeSmall ? std::size_t{64} : maxSlots;
     const auto floor = RetainedFloor();
-    std::array<VkDeviceSize, 2> idle{};
-    for (std::size_t index = 0; floor != 0 && index < tiers.size(); ++index) {
-        for (const auto& entry : tiers[index]->free) {
-            for (const auto& slot : entry.second) {
-                if (idleDeviceAllocationOnHeap(slot.allocation, heap)) idle[index] += slot.allocation.allocationBytes;
+    for (std::size_t releases = 0; releases < releaseLimit && released < bytes; ++releases) {
+        std::array<VkDeviceSize, 2> idle{};
+        for (std::size_t index = 0; floor != 0 && index < tiers.size(); ++index) {
+            for (const auto& entry : tiers[index]->free) {
+                for (const auto& slot : entry.second) {
+                    if (idleDeviceAllocationOnHeap(slot.allocation, heap)) idle[index] += slot.allocation.allocationBytes;
+                }
             }
         }
-    }
-    for (std::size_t releases = 0; releases < releaseLimit && released < bytes; ++releases) {
         Tier* selectedTier = nullptr;
         bool skippedOversized = false;
         decltype(deviceTier.free)::iterator selectedList;
@@ -820,8 +826,6 @@ VkDeviceSize BufferPool::reclaimIdleDevice(std::uint32_t heap, VkDeviceSize byte
             break;
         }
         const auto allocation = selectedSlot->allocation;
-        auto& tierIdle = idle[selectedTier == &deviceTier ? 0 : 1];
-        tierIdle -= std::min(tierIdle, allocation.allocationBytes);
         selectedTier->retainedBytes -= allocation.allocationBytes;
         selectedList->second.erase(selectedSlot);
         if (selectedList->second.empty()) selectedTier->free.erase(selectedList);
@@ -1112,7 +1116,7 @@ ImageAllocation BufferPool::AllocateImage(const Context& context, VkImage image,
     Require(pool.get() == this, "an image allocation must use its context's buffer pool");
     const bool separate = dedicated.requiresDedicatedAllocation != VK_FALSE || dedicated.prefersDedicatedAllocation != VK_FALSE;
     static const bool disabled = [] {
-        const char* requested = std::getenv("APS5_IMAGE_SLABS");
+        const char* requested = ProfileOr("APS5_IMAGE_SLABS", std::getenv("APS5_IMAGE_SLABS"));
         return requested == nullptr || *requested == '\0' || std::strcmp(requested, "0") == 0 || std::getenv("APS5_NO_IMAGE_SLABS") != nullptr;
     }();
     const bool eligible = !disabled && !separate && imageInfo.tiling == VK_IMAGE_TILING_OPTIMAL && imageInfo.pNext == nullptr && needed.size <= (VkDeviceSize{1} << 20u) && needed.alignment < imageBlockBytes;

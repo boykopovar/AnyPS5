@@ -16,7 +16,7 @@ static_assert(std::is_same_v<decltype(&udatpg_close_nid_postfix), void (APS5_VAB
 
 namespace {
 
-void CheckNonNullThrows() {
+void CheckForeignHandleThrows() {
     alignas(8) std::array<std::uint8_t, 16> storage{};
     storage.fill(0xa5);
     bool threw = false;
@@ -26,12 +26,12 @@ void CheckNonNullThrows() {
         threw = true;
     }
     if (!threw) {
-        std::fputs("non-null UDateTimePatternGenerator close did not throw\n", stderr);
+        std::fputs("foreign UDateTimePatternGenerator close did not throw\n", stderr);
         std::abort();
     }
     for (const auto byte : storage) {
         if (byte != 0xa5) {
-            std::fputs("non-null UDateTimePatternGenerator close modified storage\n", stderr);
+            std::fputs("foreign UDateTimePatternGenerator close modified storage\n", stderr);
             std::abort();
         }
     }
@@ -42,7 +42,7 @@ void CheckNonNullThrows() {
 void Run() {
     udatpg_close_nid_postfix(nullptr);
     udatpg_close_nid_postfix(nullptr);
-    CheckNonNullThrows();
+    CheckForeignHandleThrows();
 }
 
 } // namespace UdatpgClose
