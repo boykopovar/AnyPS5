@@ -26,6 +26,14 @@ namespace Heap = ShaderRecompiler::BindlessImageAbi;
 
 std::atomic<std::uint64_t> oldPathNanoseconds{0};
 
+struct DropRelease {
+    explicit DropRelease(std::shared_ptr<std::atomic<std::uint32_t>> releases) : count(std::move(releases)) { count->fetch_add(1u); }
+    ~DropRelease() { count->fetch_sub(1u); }
+    DropRelease(const DropRelease&) = delete;
+    DropRelease& operator=(const DropRelease&) = delete;
+    std::shared_ptr<std::atomic<std::uint32_t>> count;
+};
+
 std::uint64_t Elapsed(std::chrono::steady_clock::time_point started) {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
 }
@@ -813,13 +821,6 @@ bool TextureService::serveLargestOnDemand(const char* reason) {
     return true;
 }
 
-void TextureService::noteDropRelease(Recorder& recorder) {
-    if (!allocationDropPending || recorder.CompletedThrough() < allocationDropSerial) return;
-    const auto hold = GuestMemory::GpuHoldSerial();
-    if (allocationDropHold == 0u) allocationDropHold = hold;
-    else if (hold != allocationDropHold) allocationDropPending = false;
-}
-
 void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock, bool missed, const Tracked* primed) {
     std::size_t index = 0;
     std::size_t deferred = 0;
@@ -854,17 +855,19 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                 }
             }
             lock.lock();
-            if (again) noteDropRelease(recorder);
             const auto idleFrom = idleSerial(recorder);
-            if (again && refusal.empty() && options.deviceRoomSource && pinnedBytes > fallbackBytes && !allocationDropPending && (idleFrom != emptyDropIdle || frame != emptyDropFrame || pinnedBytes > emptyDropBytes)) {
+            if (again && refusal.empty() && options.deviceRoomSource && pinnedBytes > fallbackBytes && !dropRetiring && dropReleases->load() == 0u && (idleFrom != emptyDropIdle || frame != emptyDropFrame || pinnedBytes > emptyDropBytes)) {
                 const auto held = pinnedBytes;
                 const auto before = totals.evicted;
-                allocationDropSerial = recorder.OpenSerial();
-                allocationDropHold = 0u;
-                allocationDropPending = true;
-                if (idleFrom > options.idleSubmits) evictIdle(recorder, 0u, idleFrom - options.idleSubmits, std::max(fallbackBytes, pinnedBytes / 4u * 3u), RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent), std::nullopt, fallbackBytes);
+                dropRetiring = true;
+                try {
+                    if (idleFrom > options.idleSubmits) evictIdle(recorder, 0u, idleFrom - options.idleSubmits, std::max(fallbackBytes, pinnedBytes / 4u * 3u), RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent), std::nullopt, fallbackBytes);
+                } catch (...) {
+                    dropRetiring = !retiring.empty();
+                    throw;
+                }
+                dropRetiring = false;
                 if (totals.evicted == before) {
-                    allocationDropPending = false;
                     emptyDropIdle = idleFrom;
                     emptyDropFrame = frame;
                     emptyDropBytes = held;
@@ -1430,6 +1433,8 @@ void TextureService::retireNow(Recorder& recorder) {
         releaseResolution(take(key), recorder);
         ++totals.retired;
     }
+    if (dropRetiring) recorder.Keep(std::make_shared<DropRelease>(dropReleases));
+    dropRetiring = false;
     retiring.clear();
     ++evictionEpoch;
 }
@@ -1492,7 +1497,6 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
         Lock lock(mutex);
         checkRefusalMapping(recorder);
         retireNow(recorder);
-        noteDropRelease(recorder);
         const auto serial = recorder.OpenSerial();
         seenSerial = std::max(seenSerial, serial);
         for (const auto id : served) {
