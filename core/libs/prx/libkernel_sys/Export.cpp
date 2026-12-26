@@ -28,6 +28,7 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
+#include "prx/libc/include/GuestFileName.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
@@ -321,7 +322,7 @@ std::int64_t ReadNativeLink(const std::filesystem::path& requested, char* buffer
         std::string target;
         if (!File::WindowsSymbolicLink::Read(resolved, target, "readlink") && !File::WindowsSymbolicLink::ReadJunction(resolved, target, "readlink"))
             return Fail(GuestEinval);
-        return CopyLinkTarget(target, buffer, size);
+        return CopyLinkTarget(GuestFileName::FromHost(target), buffer, size);
     }
 #endif
     std::error_code error;
@@ -353,7 +354,7 @@ bool HasLongComponent(std::string_view path) {
 
 bool HostFollowsGuestTarget(const char* created, const char* target, const std::filesystem::path& native) {
     auto directory = native.parent_path();
-    for (const auto& part : std::filesystem::path(target)) {
+    for (const auto& part : std::filesystem::path(GuestFileName::ToHost(target))) {
         if (part.empty() || part == ".") continue;
         if (part != "..") {
             directory /= part;
@@ -966,11 +967,11 @@ static int CreateSymlinkAt(const char* target, int dirfd, const char* created) {
     std::string targetCopy, createdCopy;
     if (const int error = CopyPath(target, targetCopy)) return static_cast<int>(Fail(error));
     if (const int error = CopyPath(created, createdCopy)) return static_cast<int>(Fail(error));
-    const std::filesystem::path contents(target);
-    if (contents.has_root_name() || contents.has_root_directory()) {
+    if (const std::filesystem::path guestTarget(target); guestTarget.has_root_name() || guestTarget.has_root_directory()) {
         NotImplemented_nid_no_patch("symlink: absolute targets");
         return -1;
     }
+    const std::filesystem::path contents(GuestFileName::ToHost(targetCopy));
     std::filesystem::path native;
     if (std::strlen(created) >= GuestPathMax || HasLongComponent(created)) return static_cast<int>(Fail(GuestEnametoolong));
     if (dirfd == GuestAtFdcwd || *created == '/') {

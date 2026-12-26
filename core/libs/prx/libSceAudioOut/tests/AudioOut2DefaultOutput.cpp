@@ -203,6 +203,42 @@ void CheckRequestedOutputRetriesItsFirstOpen() {
     Require(opened == openedBefore + 1 && openedName == outputs[1], "the context did not retry the requested output after its first open failed");
     Require(sceAudioOut2ContextDestroy(context) == 0, "the context for a busy requested output was not destroyed");
 }
+
+void CheckLongQueueFillsToItsDepth(bool advanced) {
+    SetRequestedOutput("");
+    defaultName = outputs[0];
+    unplugged = false;
+    failNextOpens = 0;
+    AudioOut2ContextParam params{};
+    Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
+    params.num_grains = 1024;
+    params.queue_depth = 16;
+    AudioOut2ContextHandle context = 0;
+    Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &context) == 0, "the context with a long queue was not created");
+    int accepted = 0;
+    int result = 0;
+    while (accepted < 40) {
+        if (advanced) Require(sceAudioOut2ContextAdvance(context) == 0, "an advance of the long queue failed");
+        result = sceAudioOut2ContextPush(context, 0);
+        if (result != 0) break;
+        ++accepted;
+    }
+    std::uint32_t level = 0;
+    std::uint32_t available = 0;
+    Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0, "the level of the long queue was not read");
+    auto& state = *reinterpret_cast<AudioOut2Context*>(context);
+    std::uint64_t dropped = 0;
+    {
+        std::lock_guard lock(state.lock);
+        dropped = state.dropped;
+    }
+    std::printf("long queue, advanced %d: accepted %d, result 0x%08x, level %u, available %u, dropped %llu\n", advanced ? 1 : 0, accepted,
+        static_cast<unsigned>(result), level, available, static_cast<unsigned long long>(dropped));
+    std::fflush(stdout);
+    Require(dropped == 0, "a queue longer than 250 ms dropped grains it had accepted");
+    Require(result == SCE_AUDIO_OUT2_ERROR_QUEUE_FULL && level == 16 && available == 0, "a queue longer than 250 ms did not fill to its depth");
+    Require(sceAudioOut2ContextDestroy(context) == 0, "the context with a long queue was not destroyed");
+}
 }
 
 int InitializeSdlAudio_nid_no_patch() { return 0; }
@@ -297,6 +333,8 @@ int main() {
         CheckRequestedOutput("USB headset", "USB headset", "USB headset");
         CheckRequestedOutput("Not connected", "Main speakers", "TV");
         CheckRequestedOutputRetriesItsFirstOpen();
+        CheckLongQueueFillsToItsDepth(false);
+        CheckLongQueueFillsToItsDepth(true);
         std::puts("AudioOut2 default output tests passed");
         return 0;
     } catch (const std::exception& error) {

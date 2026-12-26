@@ -1,6 +1,7 @@
 #include "prx/libSceNgs2.native/tests/Ngs2Test.hpp"
 #include "Ngs2Test.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cerrno>
 #include <cmath>
@@ -1477,6 +1478,51 @@ static void TestCustomSubmixerFilter() {
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
 }
 
+static std::vector<float> RenderFilterAcrossRateChange(bool filterFirst, std::uint32_t type) {
+    const auto system = CreateSystem();
+    const auto master = Mastering(system, 2);
+    const auto userFx2 = Module(Gain);
+    auto option = BuiltInRackOption(userFx2, SCE_NGS2_CUSTOM_MODULE_ID_FILTER, nullptr, 0);
+    option.custom_rack_option.num_buffers = 2;
+    option.max_inputs = 2;
+    option.custom_rack_option.module[0].source_buffer_id = 1;
+    option.custom_rack_option.module[0].dest_buffer_id = 0;
+    const auto rack = CustomRack(system, option);
+    const auto custom = Voice(rack);
+    Control(custom, SCE_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP, Ngs2CustomSubmixerVoiceSetupParam{{}, 2, 2, 0, 0});
+    Patch(custom, master);
+    Event(custom, SCE_NGS2_VOICE_EVENT_PLAY);
+
+    Ngs2CustomVoiceFilterParam filter{};
+    filter.type = type;
+    filter.param.fcq.frequency = 12000.0f;
+    filter.param.fcq.q = 1.0f;
+    filter.param.fcq.level = 1.0f;
+    if (!filterFirst) Require(sceNgs2SystemSetSampleRate(system, 96000) == SCE_NGS2_OK);
+    Control(custom, SCE_NGS2_CUSTOM_VOICE_PARAM_FILTER | 0, filter);
+    Render(system);
+    if (filterFirst) Require(sceNgs2SystemSetSampleRate(system, 96000) == SCE_NGS2_OK);
+
+    std::vector<std::int16_t> pcm(Grain * 2 * 8);
+    for (std::size_t i = 0; i < pcm.size(); i++) pcm[i] = (i / 8) % 2 == 0 ? 16384 : -16384;
+    const auto sampler = Sampler(system, pcm);
+    Control(sampler, SCE_NGS2_VOICE_PARAM_PATCH, Ngs2VoicePatchParam{{}, 0, 1, custom});
+    Event(sampler, SCE_NGS2_VOICE_EVENT_PLAY);
+    auto out = Render(system);
+    const auto next = Render(system);
+    out.insert(out.end(), next.begin(), next.end());
+    Require(std::any_of(out.begin(), out.end(), [](float sample) { return sample != 0.0f; }));
+    Require(sceNgs2RackDestroy(rack, nullptr) == SCE_NGS2_OK);
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+    return out;
+}
+
+static void TestCustomFilterRateChange() {
+    for (const std::uint32_t type : {1u, 9u, 10u}) {
+        Require(RenderFilterAcrossRateChange(true, type) == RenderFilterAcrossRateChange(false, type));
+    }
+}
+
 template <typename TException>
 static bool ModuleInfoThrows(uintptr_t rack, std::uint32_t moduleIndex, std::size_t infoSize) {
     Ngs2CustomModuleInfo info;
@@ -2408,6 +2454,7 @@ int main() {
     TestBufferedUserFx(3, {2, 0, 0, 2});
     TestBufferedUserFx(3, {2, 0, 2, 0});
     TestCustomSubmixerFilter();
+    TestCustomFilterRateChange();
 #endif
     TestCustomModuleInfo();
 #ifndef APS5_NGS2_PS4_LIBRARY

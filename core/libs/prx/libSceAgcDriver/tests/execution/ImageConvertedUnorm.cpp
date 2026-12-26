@@ -1203,13 +1203,7 @@ int CheckPackedStorageFallback(AgcDriver::VulkanDevice& device, PackedStorageCas
     return 0;
 }
 
-bool SameDepth24(std::uint32_t bits, std::uint32_t depth) {
-    const auto actual = StoreField(bits, 0xffffffu);
-    return actual + 1u >= depth && actual <= depth + 1u;
-}
-
 void CheckDepth24(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
-    const bool usesFloatFallback = AgcDriver::Graphics::SampledTextureFormat(device.graphicsContext(), 141u) == VK_FORMAT_R32_SFLOAT;
     const auto depthTexel = [](std::uint32_t index) {
         constexpr auto firstPower = LoadWidth / 2u;
         return index >= firstPower && index < firstPower + 24u ? 1u << (index - firstPower) : LoadTexel(index);
@@ -1218,22 +1212,18 @@ void CheckDepth24(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
         const auto texel = depthTexel(index);
         std::memcpy(texels + index * 4u, &texel, 4u);
     }
-    Run(device, LoadXyzw, TextureDescriptor(texels, 141u, SwizzleXYZW, LoadWidth), {}, LoadGroups);
-    for (std::uint32_t index = 0; index < LoadWidth; ++index) {
-        const auto depth = depthTexel(index) & 0xffffffu;
-        if (usesFloatFallback) {
-            const auto expected = static_cast<float>(static_cast<double>(depth) / 16777215.0);
-            Require(Output[index * 4u] == std::bit_cast<std::uint32_t>(expected), "R32_SFLOAT fallback rounded depth incorrectly for " + Hex(depth));
+    const auto check = [&](std::uint32_t index, std::uint32_t texel, const std::string& what) {
+        const auto depth = std::bit_cast<std::uint32_t>(static_cast<float>(static_cast<double>(texel & 0xffffffu) / 16777215.0));
+        const auto stencil = std::bit_cast<std::uint32_t>(static_cast<float>(static_cast<double>(texel >> 24u) / 255.0));
+        for (std::uint32_t component = 0; component < 4u; ++component) {
+            const auto expected = (component & 1u) != 0u ? stencil : depth;
+            Require(Output[index * 4u + component] == expected, what + " of 8_24_UNORM: component " + std::to_string(component) + " is " + Hex(Output[index * 4u + component]) + " for texel " + Hex(texel) + ", expected " + Hex(expected));
         }
-        Require(SameDepth24(Output[index * 4u], depth), "image_load of 8_24_UNORM reads the wrong depth for format 141: " + Hex(Output[index * 4u]) + " for texel " + Hex(depthTexel(index)));
-        Require(Output[index * 4u + 1u] == 0u && Output[index * 4u + 2u] == 0u && Output[index * 4u + 3u] == 0x3f800000u, "image_load of 8_24_UNORM must give G=0 B=0 A=1 for format 141");
-    }
+    };
+    Run(device, LoadXyzw, TextureDescriptor(texels, 141u, SwizzleXYZW, LoadWidth), {}, LoadGroups);
+    for (std::uint32_t index = 0; index < LoadWidth; ++index) check(index, depthTexel(index), "image_load");
     Run(device, SampleLz, TextureDescriptor(texels, 141u, SwizzleXYZW, LoadWidth), PointSampler, 1);
-    const auto depth = depthTexel(0) & 0xffffffu;
-    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
-        Require(SameDepth24(Output[tid * 4u], depth), "image_sample_lz of 8_24_UNORM reads the wrong depth for format 141");
-        Require(Output[tid * 4u + 1u] == 0u && Output[tid * 4u + 2u] == 0u && Output[tid * 4u + 3u] == 0x3f800000u, "image_sample_lz of 8_24_UNORM must give G=0 B=0 A=1 for format 141");
-    }
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) check(tid, depthTexel(0u), "image_sample_lz");
 }
 
 void CheckDepth32(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {

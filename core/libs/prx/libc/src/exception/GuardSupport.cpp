@@ -1,4 +1,5 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/exceptions/Runtime.hpp"
 #include <atomic>
 #include <cstddef>
@@ -152,6 +153,7 @@ int APS5_VABI __cxa_guard_acquire_nid_postfix(std::uint64_t* guardObject) {
         unsigned char expected = 0;
         if (lock.compare_exchange_weak(expected, 1, std::memory_order_acquire)) break;
         if (initialized.load(std::memory_order_acquire)) return 0;
+        ReapRaisedDeliveries_nid_no_patch();
         std::this_thread::yield();
     }
     if (initialized.load(std::memory_order_acquire)) { lock.store(0, std::memory_order_release); return 0; }
