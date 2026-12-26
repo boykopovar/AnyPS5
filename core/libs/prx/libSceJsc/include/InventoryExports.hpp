@@ -228,12 +228,6 @@ int APS5_VABI _ZNK3JSC8JSObject43anyObjectInChainMayInterceptIndexedAccessesERNS
 int APS5_VABI _ZNK3JSC8Profiler8Database4toJSEPNS_14JSGlobalObjectE();
 int APS5_VABI _ZNK3JSC9ClassInfo35hasStaticSetterOrReadonlyPropertiesEv();
 int APS5_VABI _ZNK3WTF10StackTrace4dumpERNS_11PrintStreamEPKc();
-int APS5_VABI _ZNK3WTF10StringImpl10tryGetUtf8ENS_14ConversionModeE();
-int APS5_VABI _ZNK3WTF10StringImpl18tryGetUtf8ForRangeEjjNS_14ConversionModeE();
-int APS5_VABI _ZNK3WTF10StringView10tryGetUtf8ENS_14ConversionModeE();
-int APS5_VABI _ZNK3WTF6String10tryGetUtf8ENS_14ConversionModeE();
-int APS5_VABI _ZNK3WTF6String10tryGetUtf8Ev();
-int APS5_VABI _ZNK3WTF6String4utf8Ev();
 int APS5_VABI _ZNK9Inspector15RemoteInspector18clientCapabilitiesEv();
 int APS5_VABI _ZNK9Inspector18InjectedScriptBase27callFunctionWithEvalEnabledERN10Deprecated18ScriptFunctionCallE();
 
