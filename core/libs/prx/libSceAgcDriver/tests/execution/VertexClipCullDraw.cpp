@@ -252,17 +252,21 @@ int main(int argc, char** argv) {
         const auto pixelCode = corners ? std::span<const std::uint32_t>(CornerPixelCode) : std::span<const std::uint32_t>(PixelCode);
         PositionExportLayoutTests();
         bool cullDistance = false;
+        bool tessellation = false;
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
             cullDistance = TargetHasCapability(device->Target(), spv::CapabilityCullDistance);
+            tessellation = device->Target().tessellation.has_value() && TargetHasCapability(device->Target(), spv::CapabilityTessellation);
         }
         if (!cullDistance) std::puts("cull distance steps skipped, the device has no shaderCullDistance");
+        if (!tessellation) std::puts("rectangle steps skipped, the device has no tessellation");
         ColorMemory = AllocateWatched(2 * Block);
         Register(VertexShader, VertexCode.data(), sizeof(VertexCode), 2);
         Register(PixelShader, pixelCode.data(), static_cast<std::uint32_t>(pixelCode.size_bytes()), 1);
         for (const auto& step : Steps) {
             if (!cullDistance && (step.control & CullDistanceEnables) != 0u) continue;
+            if (!tessellation && step.primitive == RectangleList) continue;
             std::array<Vertex, 3> vertices{};
             for (std::size_t i = 0; i < vertices.size(); ++i) {
                 const bool rectangle = step.primitive == RectangleList;
