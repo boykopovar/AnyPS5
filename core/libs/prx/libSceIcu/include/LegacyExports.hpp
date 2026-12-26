@@ -398,7 +398,6 @@ int APS5_VABI ures_getNextString_nid_postfix();
 int APS5_VABI _ZN6icu_6818UStringEnumerationC1ERKS0__nid_postfix();
 void APS5_VABI ulocimp_minimizeSubtags_nid_postfix(const char*, Icu::LocaleByteSink*, std::int32_t*);
 int APS5_VABI sceIcuLegacyUnknown_D_minus_Gb6nw3uTc_nid_no_patch();
-int APS5_VABI ucnv_createConverter_nid_postfix();
 int APS5_VABI _ZN6icu_6813LocaleUtility18initLocaleFromNameERKNS_13UnicodeStringERNS_6LocaleE_nid_postfix();
 int APS5_VABI _ZNK6icu_689UVector3211containsAllERKS0__nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_DArdMok4CAM_nid_no_patch();
