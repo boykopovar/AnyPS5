@@ -1037,8 +1037,13 @@ def camel(name):
 
 
 def opcode_enumerators(source):
-    code = "".join(token.group() if token.group("code") is not None else "".join(
-        "\n" if char == "\n" else " " for char in token.group()) for token in tokenizer.CPP_TOKEN.finditer(source))
+    code = list(source)
+    for token in tokenizer.CPP_TOKEN.finditer(source):
+        if token.group("code") is None:
+            for index in range(token.start(), token.end()):
+                if code[index] != "\n":
+                    code[index] = " "
+    code = "".join(code)
     enum = re.search(r"\benum\s+class\s+RdnaOpcode\b[^{};]*\{", code)
     if not enum:
         raise ValueError("has no enum class RdnaOpcode")
@@ -1064,11 +1069,11 @@ def opcode_enumerators(source):
         elif char in ")]}" and nesting and nesting[-1] == pairs[char]:
             nesting.pop()
         elif char == "," and not nesting:
-            match = re.match(r"\s*([A-Za-z_]\w*)", body[item_start:index])
+            match = re.match(r"\s*([A-Z]\w*)", body[item_start:index])
             if match:
                 names.append(match.group(1))
             item_start = index + 1
-    match = re.match(r"\s*([A-Za-z_]\w*)", body[item_start:])
+    match = re.match(r"\s*([A-Z]\w*)", body[item_start:])
     if match:
         names.append(match.group(1))
     return names
@@ -1088,6 +1093,7 @@ def collect_shaders():
         opcodes = opcode_enumerators(OPCODES.read_text(encoding="utf-8", errors="ignore"))
     except ValueError as error:
         raise ValueError(f"{OPCODES} {error}") from error
+    opcodes = [opcode for opcode in opcodes if opcode not in OPCODE_SENTINELS]
     supported, extra = set(), []
     for opcode in opcodes:
         variants = [name for name in OPCODE_VARIANTS.get(opcode, ()) if name in isa]
