@@ -2650,6 +2650,28 @@ bool DirectMemoryUse(const std::uintptr_t* bounds, std::size_t count, std::uint6
     return true;
 }
 
+bool DirectMemoryTypeTotals(int* types, std::uint64_t* bytes, std::size_t capacity, std::size_t* count) {
+    std::vector<std::pair<int, std::uint64_t>> totals;
+    std::int64_t offset = 0;
+    std::int64_t start = 0;
+    std::int64_t end = 0;
+    int type = 0;
+    while (offset < static_cast<std::int64_t>(DIRECT_MEMORY_SIZE) && DirectMemoryFind(offset, true, &start, &end, &type)) {
+        const auto found = std::find_if(totals.begin(), totals.end(), [type](const auto& total) { return total.first == type; });
+        if (found != totals.end()) found->second += static_cast<std::uint64_t>(end - start);
+        else totals.emplace_back(type, static_cast<std::uint64_t>(end - start));
+        offset = end;
+    }
+    std::sort(totals.begin(), totals.end());
+    *count = totals.size();
+    if (totals.size() > capacity) return false;
+    for (std::size_t index = 0; index < totals.size(); ++index) {
+        types[index] = totals[index].first;
+        bytes[index] = totals[index].second;
+    }
+    return true;
+}
+
 bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes) {
     const auto end = address + bytes;
     std::lock_guard lock(g_directLock);

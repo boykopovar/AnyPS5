@@ -39,6 +39,7 @@ bool QueryNextDirectMapping(std::uintptr_t address, std::uintptr_t limit, std::u
 bool QuerySharedMapping(std::uintptr_t start, std::uintptr_t end);
 bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes);
 bool DirectMemoryUse(const std::uintptr_t* bounds, std::size_t count, std::uint64_t* direct, std::uint64_t* mapped);
+bool DirectMemoryTypeTotals(int* types, std::uint64_t* bytes, std::size_t capacity, std::size_t* count);
 void ForgetDirectMemory(int64_t start, size_t len);
 
 void UnmapDirectMemoryRange(int64_t start, size_t len);
