@@ -10,7 +10,8 @@ from pad_timeline import compile_timeline, load_timeline
 
 
 def preview(document, repeat=1, gap_ms=200, start_delay_ms=0, poll_interval_ms=None, button_names=False,
-            byte_budget=False):
+            byte_budget=False, at_ms=None):
+    query_at_ms = at_ms
     if poll_interval_ms is not None and (type(poll_interval_ms) is not int or poll_interval_ms <= 0):
         raise ValueError("poll_interval_ms must be a positive integer")
     compiled = compile_timeline(document, MAX_SEQUENCE, repeat, gap_ms, start_delay_ms)
@@ -30,6 +31,17 @@ def preview(document, repeat=1, gap_ms=200, start_delay_ms=0, poll_interval_ms=N
         previous_end = at_ms + hold_ms
     result = {"preview": True, "event_count": len(events), "duration_ms": events[-1]["at_ms"] + events[-1]["hold_ms"],
               "idle_intervals": idle_intervals, "events": events}
+    if query_at_ms is not None:
+        if type(query_at_ms) is not int or query_at_ms < 0:
+            raise ValueError("at_ms must be a non-negative integer")
+        state = {"at_ms": query_at_ms, "state": "idle"}
+        for index, event in enumerate(events):
+            if event["at_ms"] <= query_at_ms < event["at_ms"] + event["hold_ms"]:
+                state = {"at_ms": query_at_ms, "state": "event", "event_index": index,
+                         "buttons": event["buttons"], "left_stick": event.get("left_stick", [128, 128]),
+                         "right_stick": event.get("right_stick", [128, 128])}
+                break
+        result["timeline_state"] = state
     if byte_budget:
         encoded_bytes = len(compiled.encode("ascii"))
         result["byte_budget"] = {"encoded_bytes": encoded_bytes, "remaining_bytes": COMMAND_FILE_BYTES - encoded_bytes,
@@ -62,11 +74,12 @@ def main(argv=None):
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--button-names", action="store_true", help="include decoded button names alongside numeric masks")
     parser.add_argument("--byte-budget", action="store_true", help="report encoded command bytes and remaining capacity")
+    parser.add_argument("--at-ms", type=int, help="show the compiled timeline state at this timestamp")
     args = parser.parse_args(argv)
     try:
         document = load_timeline(args.timeline)
         result = preview(document, args.repeat, args.gap_ms, args.start_delay_ms, args.poll_interval_ms,
-                         args.button_names, args.byte_budget)
+                         args.button_names, args.byte_budget, args.at_ms)
     except OSError as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
     except (ValueError, RecursionError) as error:
@@ -97,6 +110,14 @@ def main(argv=None):
             budget = result["byte_budget"]
             lines.append(f"Command bytes: {budget['encoded_bytes']} used, {budget['remaining_bytes']} remaining "
                          f"of {budget['capacity_bytes']} (sequence width: {budget['sequence_width']} digits).")
+        if args.at_ms is not None:
+            state = result["timeline_state"]
+            if state["state"] == "idle":
+                lines.append(f"State at {args.at_ms} ms: idle (no scheduled event).")
+            else:
+                axes = f" left {state['left_stick']} right {state['right_stick']}"
+                lines.append(f"State at {args.at_ms} ms: event {state['event_index']} "
+                             f"0x{state['buttons']:x}{axes}.")
         output = "\n".join(lines) + "\n"
     try:
         sys.stdout.write(output)
