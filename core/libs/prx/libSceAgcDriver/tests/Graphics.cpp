@@ -18018,6 +18018,148 @@ void pipelineIdentityReplayWaitTests() {
     Require(mock.live == 0, "pipeline identity replay wait tests leaked Vulkan objects");
 }
 
+void pipelineIdentityHandoverTests() {
+    using namespace AgcDriver::Graphics;
+    const auto root = std::filesystem::temp_directory_path() / ("aps5-pipeline-identity-handover-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(root);
+    struct Cleanup {
+        std::filesystem::path directory;
+        ~Cleanup() {
+            ShaderRecompiler::ShaderDiskCache::Shutdown();
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup{root};
+#ifdef _WIN32
+    _putenv_s("ANYPS5_NO_SHADER_CACHE", "0");
+    _wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", root.c_str());
+    _putenv_s("APS5_NO_PIPELINE_JOURNAL", "");
+#else
+    setenv("ANYPS5_NO_SHADER_CACHE", "0", 1);
+    setenv("ANYPS5_SHADER_CACHE_DIR", root.string().c_str(), 1);
+    unsetenv("APS5_NO_PIPELINE_JOURNAL");
+#endif
+    Require(PipelineJournalEnabled(), "the journal is disabled with a shader cache directory set");
+    Require(PipelineIdsTraced(), "pipeline IDs are not traced");
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.depthBiasClamp = true;
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 441;
+    fragment.variantId = 442;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    auto cache = std::make_unique<DescriptorCache>(context);
+    context.descriptorCache = cache.get();
+    const auto layouts = DescribeSetLayouts(context, shaders);
+    const auto resources = layouts.View();
+    {
+        auto absent = StartPipelineJournalReplay(context, 0x5eed'0000'0000'0004ull, {});
+        Require(absent != nullptr, "the replay of an absent journal did not start");
+        absent->Wait();
+    }
+    State requested{};
+    requested.depth = DepthTarget{0, 0, {64, 64}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    requested.depthTest = true;
+    requested.depthCompare = VK_COMPARE_OP_LESS;
+    requested.depthBias = true;
+    requested.depthBiasConstant = 4.0f;
+    requested.depthBiasClamp = 0.5f;
+    auto drawn = requested;
+    drawn.depthBiasClamp = 1.0f;
+    const auto input = [](std::uint32_t stride) {
+        VertexInputLayout layout;
+        layout.bindings.push_back({0, stride, VK_VERTEX_INPUT_RATE_VERTEX});
+        return layout;
+    };
+    const auto idOf = [&](const State& state, std::uint32_t stride) { return GraphicsPipelineId(MakeGraphicsPipelineRecipe(state, input(stride), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)); };
+    std::function<void()> task;
+    const auto request = [&](std::uint32_t stride) {
+        Require(RequestCachedPipeline(context, requested, input(stride), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, [&](std::function<void()> work) {
+            task = std::move(work);
+            return true;
+        }) && task, "a request of a new configuration was not queued");
+    };
+    const auto draw = [&](const State& state, std::uint32_t stride) { return CachedPipeline(context, state, input(stride), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL); };
+    const auto recorded = [] {
+        FlushPipelineJournal();
+        return PipelineJournalTotals().recordedGraphics;
+    };
+    const auto section = [&](const char* name, std::uint32_t stride) { AgcDriver::ProfilePrint_nid_no_patch("[identity-handover] %s requested %s drawn %s\n", name, idOf(requested, stride).data(), idOf(drawn, stride).data()); };
+    const auto used = [] { AgcDriver::ProfilePrint_nid_no_patch("[identity-handover] used\n"); };
+
+    section("hit", 16);
+    auto before = recorded();
+    const auto start = HandoverPipelineTotals();
+    request(16);
+    std::exchange(task, {})();
+    Require(HandoverPipelineTotals().prebuilt == start.prebuilt + 1, "the pool did not build the request");
+    Require(recorded() == before, "a hand-over build was recorded in the journal before a draw used it");
+    used();
+    auto hit = draw(drawn, 16);
+    Require(recorded() == before + 1, "the first draw that found a hand-over build did not record it in the journal once");
+    Require(draw(requested, 16) == hit && recorded() == before + 1, "a later draw recorded a hand-over build again");
+
+    section("create", 32);
+    before = recorded();
+    request(32);
+    used();
+    auto takenOver = draw(drawn, 32);
+    Require(HandoverPipelineTotals().takenOver == start.takenOver + 1, "the draw did not take over the queued request");
+    Require(recorded() == before + 1, "a draw that took over a request did not record its pipeline in the journal once");
+    std::exchange(task, {})();
+    Require(draw(requested, 32) == takenOver && recorded() == before + 1, "a request that was taken over was recorded again");
+
+    section("wait", 48);
+    before = recorded();
+    request(48);
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = true;
+        libraryCreateEntered = false;
+        releaseLibraryCreate = false;
+    }
+    std::thread worker([work = std::exchange(task, {})] { work(); });
+    {
+        std::unique_lock lock(pipelineCreateMutex);
+        pipelineCreateCondition.wait(lock, [] { return libraryCreateEntered; });
+    }
+    used();
+    std::shared_ptr<Pipeline> joined;
+    std::thread joining([&] { joined = draw(drawn, 48); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (HandoverPipelineTotals().joined == start.joined && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const auto joins = HandoverPipelineTotals().joined - start.joined;
+    const auto recordedInBuild = recorded();
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = false;
+        releaseLibraryCreate = true;
+    }
+    pipelineCreateCondition.notify_all();
+    joining.join();
+    worker.join();
+    Require(joins == 1, "a draw did not join the hand-over build that was being compiled");
+    Require(recordedInBuild == before && recorded() == before + 1, "a draw that joined a hand-over build did not record it in the journal once");
+    Require(joined != nullptr && draw(requested, 48) == joined && recorded() == before + 1, "a joined hand-over build was recorded again");
+    Require(HandoverPipelineTotals().prebuilt == start.prebuilt + 2 && HandoverPipelineTotals().constructed == start.constructed + 3, "a requested pipeline was built more than once");
+
+    AgcDriver::ProfilePrint_nid_no_patch("[identity-handover] end\n");
+    AgcDriver::ProfileOutput_nid_no_patch().Flush();
+    hit.reset();
+    takenOver.reset();
+    joined.reset();
+    ClearCachedPipelines(context.device);
+    context.descriptorCache = nullptr;
+    cache.reset();
+    Require(mock.live == 0, "pipeline identity hand-over tests leaked Vulkan objects");
+}
+
 // A journal longer than the store's starting bound: 1032 recorded pipelines replayed into an empty
 // store all stay resident (the replay grows the bound instead of dropping what does not fit).
 void pipelineStoreReplayGrowthTests() {
@@ -19785,6 +19927,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-identity-deferred-clamp") {
             pipelineIdentityDeferredClampTests();
             std::cout << "pipeline identity clamp test passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-identity-handover") {
+            pipelineIdentityHandoverTests();
+            std::cout << "pipeline identity hand-over test passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-identity-replay-wait") {
