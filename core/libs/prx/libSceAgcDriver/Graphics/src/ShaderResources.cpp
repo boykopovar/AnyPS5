@@ -3422,6 +3422,7 @@ struct ReusedTable {
     VkDevice device = VK_NULL_HANDLE;
     TableState state;
     std::uint64_t pendingSerial = 0;
+    std::uint64_t collector = 0;
     std::uint64_t collectEpoch = 0;
     std::uint64_t collectSince = 0;
     std::uint64_t releasedSerial = 0;
@@ -3483,6 +3484,14 @@ ReusedTableCache& ReusedTables() {
     return cache;
 }
 
+std::uint64_t TableCollector() {
+    struct CollectorSlot {};
+    static std::atomic<std::uint64_t> next{1};
+    auto& collector = HostThreadLocal<std::uint64_t, CollectorSlot>();
+    if (collector == 0) collector = next.fetch_add(1, std::memory_order_relaxed);
+    return collector;
+}
+
 bool SameTable(const ReusedTable& table, VkDevice device, const ShaderRecompiler::DescriptorBinding& binding) {
     return table.device == device && table.words == binding.guestDescriptor && table.shapes == binding.imageShapes && table.depthCompare == binding.imageDepthCompare;
 }
@@ -3516,8 +3525,12 @@ bool RebaseTable(ReusedTable& table, const TableState& state) {
     if (table.mappingRanges.empty() || table.state.depthSurfaces != state.depthSurfaces || table.state.claims != state.claims || table.state.links != state.links) return false;
     std::vector<TableRange> changes;
     auto rebased = table.state;
-    if (rebased.unwatched != state.unwatched && !GuestMemory::UnwatchChangesSince(rebased.unwatched, changes, rebased.unwatched)) return false;
-    if (!GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(rebased.allocations, changes, rebased.allocations)) return false;
+    try {
+        if (rebased.unwatched != state.unwatched && !GuestMemory::UnwatchChangesSince(rebased.unwatched, changes, rebased.unwatched)) return false;
+        if (!GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(rebased.allocations, changes, rebased.allocations)) return false;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
     if (rebased != CurrentTableState() || ChangedTableRange(table.mappingRanges, changes)) return false;
     table.state = rebased;
     table.collectEpoch = 0;
@@ -3526,13 +3539,14 @@ bool RebaseTable(ReusedTable& table, const TableState& state) {
 
 std::unique_ptr<ReusedTable> TakeReusedTable(VkDevice device, const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t epoch) {
     if (!TableReuseEnabled() || epoch == 0) return nullptr;
+    const auto collector = TableCollector();
     auto& cache = ReusedTables();
     const std::lock_guard lock(cache.mutex);
     if (GuestAllocations::GuestAllocationsRetiring_nid_no_patch()) return nullptr;
     const auto state = CurrentTableState();
     std::erase_if(cache.tables, [&](const auto& table) { return !RebaseTable(*table, state); });
     const auto found = std::find_if(cache.tables.begin(), cache.tables.end(), [&](const auto& table) {
-        return (table->collectEpoch == epoch || table->shareable) && SameTable(*table, device, binding);
+        return (table->shareable || (table->collector == collector && table->collectEpoch == epoch)) && SameTable(*table, device, binding);
     });
     if (found == cache.tables.end()) return nullptr;
     auto table = std::move(*found);
@@ -3541,13 +3555,16 @@ std::unique_ptr<ReusedTable> TakeReusedTable(VkDevice device, const ShaderRecomp
 }
 
 bool TableCurrent(ReusedTable& table) {
+    const auto collector = TableCollector();
     const auto epoch = GuestMemory::ThreadCollectEpoch();
     const auto since = GuestMemory::CollectSince();
-    const bool collect = epoch != table.collectEpoch || since > table.collectSince;
+    const bool transferred = collector != table.collector;
+    const bool collect = transferred || epoch != table.collectEpoch || since > table.collectSince;
     if (collect) {
+        const auto collectWrites = transferred ? GuestMemory::CollectWritesUncached : GuestMemory::CollectWrites;
         for (const auto& query : table.queries) {
             if (!HostOnlySampleRanges(query.address, query.bytes).empty() || !FlushDepthPlanes(query.address, query.bytes).empty()) return false;
-            if (GuestMemory::CollectWrites(query.address, query.bytes) == 0) return false;
+            if (collectWrites(query.address, query.bytes) == 0) return false;
         }
     }
     const auto serial = StorageTexture::PendingSerial();
@@ -3556,6 +3573,7 @@ bool TableCurrent(ReusedTable& table) {
         table.pendingSerial = serial;
     }
     if (!GuestMemory::UnchangedSinceAll(table.queries) || table.state != CurrentTableState() || GuestAllocations::GuestAllocationsRetiring_nid_no_patch()) return false;
+    table.collector = collector;
     table.collectEpoch = epoch;
     table.collectSince = since;
     return true;
@@ -9204,6 +9222,7 @@ void ShaderResources::resolveImageTables() {
                 fresh.device = context.device;
                 fresh.state = state;
                 fresh.pendingSerial = serial;
+                fresh.collector = TableCollector();
                 fresh.collectEpoch = buildEpoch;
                 fresh.collectSince = buildSince;
                 fresh.shareable &= !mixedExtents && !fresh.queries.empty() && std::none_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) {
