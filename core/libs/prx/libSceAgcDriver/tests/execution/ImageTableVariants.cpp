@@ -27,11 +27,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
 #include <vector>
+#include <spirv/unified1/spirv.hpp>
 
 namespace {
 
@@ -76,14 +78,32 @@ alignas(256) constexpr std::array<std::uint32_t, 23> FetchCode{
     0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 23> FetchPairCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0x8f108202u, 0xf4200444u,
+    0x20000000u, 0x9312b011u, 0xf42c0902u, 0x24000010u, 0x360200bfu, 0x7e040280u, 0xf1080308u, 0x00090401u,
+    0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 23> SizeCode{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0x8f108202u, 0xf4200444u,
     0x20000000u, 0x9312b011u, 0xf42c0802u, 0x24000000u, 0x360200bfu, 0x7e040280u, 0xf0388308u, 0x00090402u,
     0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 23> MipSizeCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0x8f108202u, 0xf4200444u,
+    0x20000000u, 0x9312b011u, 0xf42c0902u, 0x24000010u, 0x360200bfu, 0x7e040281u, 0xf0380308u, 0x00090402u,
+    0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 7> StoreCode{
     0x7e020d00u, 0x082802f7u, 0x7e3c0300u, 0x7e3e0280u, 0xf0201108u, 0x0001141eu, 0xbf810000u,
+};
+
+constexpr std::uint32_t StoredPairBias = 0x200u;
+
+alignas(256) constexpr std::array<std::uint32_t, 7> StorePairCode{
+    0x4a2800ffu, StoredPairBias, 0x7e3c0300u, 0x7e3e0280u, 0xf0201108u, 0x0001141eu, 0xbf810000u,
 };
 
 constexpr std::array<std::uint32_t, 4> PointClamp{0x92u, (4u * 256u) << 12u, 0u, 0u};
@@ -210,11 +230,10 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const
     return result;
 }
 
-void Store(AgcDriver::VulkanDevice& device, const float* texels, std::uint32_t width) {
+void Store(AgcDriver::VulkanDevice& device, const float* texels, std::uint32_t width, std::span<const std::uint32_t> code = StoreCode, std::uint32_t format = Format32Float) {
     std::vector<std::uint32_t> userData(16, 0u);
-    const auto image = Image(texels, width);
+    const auto image = Image(texels, width, format);
     std::copy(image.begin(), image.end(), userData.begin() + 4);
-    const std::span<const std::uint32_t> code(StoreCode);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{AddressOf(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Lanes, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -229,13 +248,13 @@ void Store(AgcDriver::VulkanDevice& device, const float* texels, std::uint32_t w
     device.WaitIdle();
 }
 
-std::vector<std::uint32_t> Dispatch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t record, const void* code = TableCode.data()) {
+std::vector<std::uint32_t> Dispatch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t record, const void* code = TableCode.data(), std::uint32_t dword = 0u) {
     Keys[0] = record;
     std::fill(Output.begin(), Output.end(), 0xdeadbeefu);
     device.Dispatch(result, 1, 1, 1, {}, AddressOf(code));
     device.WaitIdle();
     std::vector<std::uint32_t> red(Lanes);
-    for (std::uint32_t lane = 0; lane < Lanes; ++lane) red[lane] = Output[lane * 4u];
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) red[lane] = Output[lane * 4u + dword];
     return red;
 }
 
@@ -357,16 +376,67 @@ void RunWritten(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     Expect(before, 1, 2, 0, "two dispatches of two variants, the narrow one written last");
 }
 
+std::pair<std::size_t, std::size_t> FetchesAndReplacedColumns(std::span<const std::uint32_t> module) {
+    constexpr std::size_t headerWords = 5;
+    struct Definition {
+        std::uint32_t opcode;
+        std::uint32_t firstOperand;
+    };
+    std::map<std::uint32_t, Definition> definitions;
+    std::size_t fetches = 0;
+    std::size_t replaced = 0;
+    for (std::size_t at = headerWords; at < module.size(); at += module[at] >> 16u) {
+        const auto opcode = module[at] & 0xffffu;
+        if (opcode == spv::OpSelect || opcode == spv::OpCompositeConstruct) definitions[module[at + 2u]] = {opcode, module[at + 3u]};
+        if (opcode != spv::OpImageFetch) continue;
+        ++fetches;
+        const auto coordinate = definitions.find(module[at + 4u]);
+        if (coordinate == definitions.end() || coordinate->second.opcode != spv::OpCompositeConstruct) continue;
+        const auto column = definitions.find(coordinate->second.firstOperand);
+        if (column != definitions.end() && column->second.opcode == spv::OpSelect) ++replaced;
+    }
+    return {fetches, replaced};
+}
+
 void RunFetch(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     Prepare(block);
+    Fill(block.Texels(Sized), 6000.25f);
     SetRecord(block, 0, block.Texels(Sized), Wide);
     SetRecord(block, 1, block.Texels(Sized), Narrow);
     const auto result = Compile(device, block, FetchCode);
+    const auto module = result.spirv.Copy();
+    const auto [fetches, replaced] = FetchesAndReplacedColumns(module);
+    Require(fetches != 0 && replaced == 0, "image table variants: a fetch past a borrowing entry's own extent is issued at another column instead of being left out");
     AgcDriver::GuestMemory::BumpCollectEpoch();
     std::vector<std::uint32_t> texels(Lanes);
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) texels[lane] = std::bit_cast<std::uint32_t>(block.Texels(Sized)[lane]);
     Require(Dispatch(device, result, 0, FetchCode.data()) == texels, "image table variants: a texel fetch from the largest variant read the wrong texels");
-    Require(Dispatch(device, result, 1, FetchCode.data()) == texels, "image table variants: a texel fetch from a borrowing entry did not read the texels of the texture it borrows, past its own width");
+    std::fill(texels.begin() + Narrow, texels.end(), 0u);
+    Require(Dispatch(device, result, 1, FetchCode.data()) == texels, "image table variants: a texel fetch from a borrowing entry did not read the texels inside its own width and zero past it");
+}
+
+void RunFetchPair(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    constexpr std::uint32_t format16Uint = 11u;
+    constexpr std::uint32_t storedBias = 0x100u;
+    Prepare(block);
+    for (std::uint32_t record = 0; record < Records; ++record) SetRecord(block, record, block.Texels(record), Wide, format16Uint);
+    SetRecord(block, 0, block.Texels(Sized), Wide, format16Uint);
+    SetRecord(block, 1, block.Texels(Sized), Narrow, format16Uint);
+    const std::span stored(reinterpret_cast<std::uint16_t*>(block.Texels(Sized)), Wide);
+    for (std::uint32_t texel = 0; texel < Wide; ++texel) stored[texel] = static_cast<std::uint16_t>(storedBias + texel);
+    const auto result = Compile(device, block, FetchPairCode);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto expectPairs = [&](std::uint32_t record, std::uint32_t width, std::uint32_t bias, const std::string& what) {
+        for (std::uint32_t element = 0; element < 2u; ++element) {
+            std::vector<std::uint32_t> texels(Lanes);
+            for (std::uint32_t lane = 0; lane + 2u <= width; ++lane) texels[lane] = bias + (lane & ~1u) + element;
+            Require(Dispatch(device, result, record, FetchPairCode.data(), element) == texels, "image table variants: element " + std::to_string(element) + " of a two-element fetch " + what);
+        }
+    };
+    for (const auto [record, width] : {std::array{0u, Wide}, std::array{1u, Narrow}}) expectPairs(record, width, storedBias, "from the variant " + std::to_string(width) + " texels wide did not stop at its own width");
+    Store(device, block.Texels(Sized), Narrow, StorePairCode, format16Uint);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    expectPairs(0u, Narrow, StoredPairBias, "from a wide entry that borrows the narrow one written last did not stop at the texture's width");
 }
 
 void RunSize(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
@@ -377,7 +447,38 @@ void RunSize(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     AgcDriver::GuestMemory::BumpCollectEpoch();
     Require(Dispatch(device, result, 5, SizeCode.data()) == std::vector<std::uint32_t>(Lanes, Wide), "image table variants: an entry outside the family did not report its own width");
     Require(Dispatch(device, result, 0, SizeCode.data()) == std::vector<std::uint32_t>(Lanes, Wide), "image table variants: the largest variant did not report its own width");
-    Require(Dispatch(device, result, 1, SizeCode.data()) == std::vector<std::uint32_t>(Lanes, Wide), "image table variants: a borrowing entry did not report the width of the texture it borrows");
+    Require(Dispatch(device, result, 1, SizeCode.data()) == std::vector<std::uint32_t>(Lanes, Narrow), "image table variants: a borrowing entry did not report the width in its own T#");
+    const auto reused = AgcDriver::Graphics::ImageTableReuses().reused;
+    Require(Dispatch(device, result, 1, SizeCode.data()) == std::vector<std::uint32_t>(Lanes, Narrow), "image table variants: a borrowing entry of a reused table did not report the width in its own T#");
+    Require(AgcDriver::Graphics::ImageTableReuses().reused != reused, "image table variants: a table whose entries are only asked for their size was resolved again instead of reused");
+    Store(device, block.Texels(Sized), Narrow);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(Dispatch(device, result, 0, SizeCode.data()) == std::vector<std::uint32_t>(Lanes, Wide), "image table variants: a wide entry that borrows the narrow one written last did not report the width in its own T#");
+}
+
+void SetMipmappedRecord(const GuestBlock& table, std::uint32_t record, std::uint32_t width, std::uint32_t height) {
+    SetRecord(table, record, table.Texels(0), Wide);
+    auto* image = table.Table() + record * (Stride / 4u) + 4u;
+    constexpr std::uint32_t format8Unorm = 1u;
+    constexpr std::uint32_t standard64KB = 9u;
+    constexpr std::uint32_t lastLevel = 8u;
+    image[1] = (image[1] & 0xffu) | (format8Unorm << 20u) | (((width - 1u) & 3u) << 30u);
+    image[2] = ((width - 1u) >> 2u) | ((height - 1u) << 14u) | (1u << 31u);
+    image[3] = 0xfacu | (lastLevel << 16u) | (standard64KB << 20u) | (Type2D << 28u);
+    image[5] = lastLevel << 4u;
+}
+
+void RunMipSize(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    Prepare(block);
+    SetMipmappedRecord(block, 0, 256u, 256u);
+    SetMipmappedRecord(block, 1, 256u, 128u);
+    SetMipmappedRecord(block, 2, 64u, 256u);
+    const auto result = Compile(device, block, MipSizeCode);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    for (const auto [record, width, height] : {std::array{0u, 128u, 128u}, std::array{1u, 128u, 64u}, std::array{2u, 32u, 128u}}) {
+        static_cast<void>(Dispatch(device, result, record, MipSizeCode.data()));
+        Require(Output[0] == width && Output[1] == height, "image table variants: mip 1 of variant " + std::to_string(record) + " reported " + std::to_string(Output[0]) + "x" + std::to_string(Output[1]) + ", its own T# holds " + std::to_string(width) + "x" + std::to_string(height));
+    }
 }
 
 void RunDepth(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
@@ -509,7 +610,9 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     RunWritten(device, block);
     RunReusedWritten(device, block);
     RunFetch(device, block);
+    RunFetchPair(device, block);
     RunSize(device, block);
+    RunMipSize(device, block);
     RunDepth(device, block);
     RunRejected(device, block);
     RunThreadDimensions(device, block);

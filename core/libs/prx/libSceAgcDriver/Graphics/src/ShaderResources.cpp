@@ -8756,16 +8756,18 @@ void ShaderResources::resolveImageTables() {
             return {};
         };
         const auto bindSubstitute = [&](std::uint32_t element, std::uint32_t representative) {
+            const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
             const auto representativeWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(representative) * 8u, 8u);
             const auto index = table.elementTextures[representative];
             const auto source = representativeSources.find(representative);
             const auto message = index == std::numeric_limits<std::size_t>::max() || source == representativeSources.end() ? std::string("the dynamic-resolution variant this entry borrows from was rejected") : refusal(element, representativeWords, textures[index], source->second);
             if (!message.empty()) {
-                const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
                 table.map[faults + element] = rejectTableElement(table, words, message);
                 counters.variantRejected.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
+            const auto own = DecodeTextureResource(words);
+            table.map[faults + element] = ShaderRecompiler::ImageTableAbi::OwnExtentCode(std::max(own.width >> own.baseLevel, 1u), std::max(own.height >> own.baseLevel, 1u));
             if (forcesSrgb(element, source->second) != textureSrgb[index]) {
                 place(element, textures[index], source->second, SurfaceGuestBytes(source->second), textureFirstLayer[index]);
             } else {

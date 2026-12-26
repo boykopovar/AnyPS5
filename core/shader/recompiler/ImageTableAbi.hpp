@@ -7,7 +7,7 @@
 
 namespace ShaderRecompiler::ImageTableAbi {
 
-inline constexpr std::uint32_t Version = 5;
+inline constexpr std::uint32_t Version = 6;
 
 inline constexpr std::uint32_t HeaderVersion = 0;
 inline constexpr std::uint32_t HeaderElementBase = 1;
@@ -48,6 +48,9 @@ constexpr bool SamplerClampsToBorder(std::uint32_t dword0) {
 
 inline constexpr std::uint32_t NullCode = 0;
 inline constexpr std::uint32_t PoisonFlag = 0x80000000u;
+inline constexpr std::uint32_t OwnExtentFlag = 0x40000000u;
+inline constexpr std::uint32_t OwnExtentBits = 14;
+inline constexpr std::uint32_t OwnExtentMask = (1u << OwnExtentBits) - 1u;
 inline constexpr std::uint32_t ModeShift = 1;
 inline constexpr std::uint32_t ModeMask = 0xffu;
 
@@ -122,6 +125,10 @@ constexpr std::string_view PoisonReasonName(PoisonReason reason) {
 
 constexpr std::uint32_t PoisonCode(std::uint32_t poison) {
     return PoisonFlag | poison;
+}
+
+constexpr std::uint32_t OwnExtentCode(std::uint32_t width, std::uint32_t height) {
+    return OwnExtentFlag | ((width - 1u) & OwnExtentMask) | (((height - 1u) & OwnExtentMask) << OwnExtentBits);
 }
 
 constexpr std::uint32_t TableHeader(std::uint32_t table) {
