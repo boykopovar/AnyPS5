@@ -251,6 +251,7 @@ endif()
 include(prx/libSceFreeType/PostScriptPrivate.cmake)
 
 target_link_libraries(libSceUsbStorageDialog PRIVATE libSceUserService)
+target_link_libraries(libSceSigninDialog PRIVATE libSceUserService)
 
 add_subdirectory(${CMAKE_SOURCE_DIR}/3rdparty/libfvad ${CMAKE_CURRENT_BINARY_DIR}/webrtc-fvad EXCLUDE_FROM_ALL)
 set_target_properties(fvad PROPERTIES C_VISIBILITY_PRESET hidden)
@@ -1485,7 +1486,7 @@ if(BUILD_TESTING)
 
     add_test_executable(guest_signin_dialog_tests tests/GuestSigninDialog.cpp)
     target_include_directories(guest_signin_dialog_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(guest_signin_dialog_tests PRIVATE libSceSigninDialog libc)
+    target_link_libraries(guest_signin_dialog_tests PRIVATE libSceSigninDialog libSceUserService libc)
     configure_windows_unwind(guest_signin_dialog_tests)
     add_test(NAME guest_signin_dialog COMMAND guest_signin_dialog_tests)
     if(WIN32)
