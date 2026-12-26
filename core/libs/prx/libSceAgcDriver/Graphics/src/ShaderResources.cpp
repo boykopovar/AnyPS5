@@ -10162,7 +10162,8 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
     }
     if (result == nullptr && !rebound && faultRecord == nullptr) return {};
     if (result == nullptr) result = std::make_shared<DrawBindings>();
-    thread_local std::vector<std::size_t> selected;
+    thread_local std::vector<std::size_t>* selectedSlot = nullptr;
+    auto& selected = ShaderRecompiler::ThreadOwned(selectedSlot);
     selected.clear();
     if (dynamicBuffers) {
         for (const auto& snapshot : result->snapshots) selected.push_back(snapshot.allocation);
@@ -10424,7 +10425,8 @@ bool ShaderResources::ThinEligible(const ThinDrawWords& words, int* reason) cons
 std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::ThinBindings(Recorder& recorder, std::span<const std::span<const std::uint32_t>> words) const {
     if (words.size() != thinDataSlots.size() || context.descriptorCache == nullptr) return {};
     auto result = std::make_shared<DrawBindings>();
-    thread_local std::vector<std::size_t> selected;
+    thread_local std::vector<std::size_t>* selectedSlot = nullptr;
+    auto& selected = ShaderRecompiler::ThreadOwned(selectedSlot);
     selected.clear();
     result->snapshots.reserve(thinDataSlots.size());
     for (std::size_t slot = 0; slot < thinDataSlots.size(); ++slot) {
@@ -10679,7 +10681,8 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     } else if (drawBindings != nullptr && !drawBindings->snapshots.empty() && !guestMemory.HoldsLease()) {
         recorder.NotePendingReads(readsLeftInPlace(*drawBindings), kind);
     } else {
-        thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>> inPlace;
+        thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>>* inPlaceSlot = nullptr;
+        auto& inPlace = ShaderRecompiler::ThreadOwned(inPlaceSlot);
         guestMemory.InPlaceReads(inPlace);
         recorder.NotePendingReads(inPlace, kind);
     }

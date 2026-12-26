@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "ThreadOwned.hpp"
 #include <algorithm>
 #include <cstring>
 #include <functional>
@@ -160,7 +161,8 @@ std::uint64_t ThinShapeKey(std::uint64_t stateShape, std::uint64_t shaderSet, st
 
 std::shared_ptr<const ThinShape> ThinShapeFor(std::uint64_t key) {
     auto& registry = Registry();
-    thread_local ThinLookupCache<std::shared_ptr<const ThinShape>> cache;
+    thread_local ThinLookupCache<std::shared_ptr<const ThinShape>>* cacheSlot = nullptr;
+    auto& cache = ShaderRecompiler::ThreadOwned(cacheSlot);
     const auto version = registry.version.load(std::memory_order_acquire);
     if (cache.version != version) {
         cache.found.clear();
@@ -187,7 +189,8 @@ void RegisterThinShape(std::uint64_t key, std::shared_ptr<const ThinShape> shape
 
 std::shared_ptr<ThinDrawEntry> ThinEntryFor(std::uint64_t key) {
     auto& registry = Registry();
-    thread_local ThinLookupCache<std::shared_ptr<ThinDrawEntry>> cache;
+    thread_local ThinLookupCache<std::shared_ptr<ThinDrawEntry>>* cacheSlot = nullptr;
+    auto& cache = ShaderRecompiler::ThreadOwned(cacheSlot);
     const auto version = registry.version.load(std::memory_order_acquire);
     if (cache.version != version) {
         cache.found.clear();
@@ -224,7 +227,8 @@ std::uint64_t& ThinPendingKey() {
 }
 
 std::shared_ptr<const ThinDrawWordsJob>& ThinPendingJob() {
-    thread_local std::shared_ptr<const ThinDrawWordsJob> job;
+    thread_local std::shared_ptr<const ThinDrawWordsJob>* jobSlot = nullptr;
+    auto& job = ShaderRecompiler::ThreadOwned(jobSlot);
     return job;
 }
 
@@ -283,7 +287,8 @@ std::uint64_t ThinImageWordsHash(const ShaderRecompiler::IrResourcePlan& plan, c
 
 void ThinShadowStage(const ShaderRecompiler::IrResourcePlan& plan, std::span<const std::uint32_t> userData, std::uint64_t shaderBase, std::span<const std::uint32_t> capturedFlat, std::size_t stage, std::size_t stages, std::uint64_t drawShapeKey) {
     static std::atomic<std::uint64_t> stages_{0}, ran{0}, matched{0}, differed{0}, refused{0}, nanoseconds{0};
-    thread_local ThinStageWords words;
+    thread_local ThinStageWords* wordsSlot = nullptr;
+    auto& words = ShaderRecompiler::ThreadOwned(wordsSlot);
     const auto start = std::chrono::steady_clock::now();
     const bool ok = ThinStage(plan, userData, shaderBase, words);
     nanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
@@ -495,7 +500,8 @@ std::shared_ptr<ThinTask> Driver::thinPrepare(QueueState& queue, const Submissio
         for (std::size_t index = 0; index < stages; ++index) {
             const auto& stage = task->shape->stages[index];
             if (stage.program.binary.stage == ShaderRecompiler::ShaderStage::Fragment || stage.program.binary.header.empty()) continue;
-            thread_local std::vector<Graphics::DecodeRead> decodeReads;
+            thread_local std::vector<Graphics::DecodeRead>* decodeReadsSlot = nullptr;
+            auto& decodeReads = ShaderRecompiler::ThreadOwned(decodeReadsSlot);
             decodeReads.clear();
             try {
                 task->infos[index] = DecodeOrderedVertexStageInfo(stage.program.binary.header, stage.program.binary.headerAddress, job->userData[index], decodeReads, 8u - stage.program.firstUserSgpr);
@@ -518,8 +524,10 @@ ThinResult ThinRun(const ThinTask& task, bool ordered) {
     const auto& job = task.job;
     const auto& draw = task.draw;
     const auto stages = shape->stages.size();
-    thread_local ThinStageWords words;
-    thread_local ShaderRecompiler::SrtReadTrace trace;
+    thread_local ThinStageWords* wordsSlot = nullptr;
+    auto& words = ShaderRecompiler::ThreadOwned(wordsSlot);
+    thread_local ShaderRecompiler::SrtReadTrace* traceSlot = nullptr;
+    auto& trace = ShaderRecompiler::ThreadOwned(traceSlot);
     trace.leaves.clear();
     trace.otherReads.clear();
     auto key = 0xcbf29ce484222325ull ^ task.thinShape;
@@ -534,7 +542,8 @@ ThinResult ThinRun(const ThinTask& task, bool ordered) {
         key = ThinImageWordsHash(*stage.plan, words, key);
         workerTick(1);
         if (stage.program.binary.stage != ShaderRecompiler::ShaderStage::Fragment && !stage.program.binary.header.empty()) {
-            thread_local std::vector<Graphics::DecodeRead> decodeReads;
+            thread_local std::vector<Graphics::DecodeRead>* decodeReadsSlot = nullptr;
+            auto& decodeReads = ShaderRecompiler::ThreadOwned(decodeReadsSlot);
             decodeReads.clear();
             std::optional<ShaderRecompiler::ShaderVertexStageInfo> info;
             if (task.decoded) info = task.infos[index];
@@ -573,7 +582,8 @@ ThinResult ThinRun(const ThinTask& task, bool ordered) {
             for (const auto word : user) inputs = (inputs ^ word) * 0x100000001b3ull;
             inputs = (inputs ^ 0xffu) * 0x100000001b3ull;
         }
-        thread_local std::unordered_map<std::uint64_t, std::uint64_t> seenInputs;
+        thread_local std::unordered_map<std::uint64_t, std::uint64_t>* seenInputsSlot = nullptr;
+        auto& seenInputs = ShaderRecompiler::ThreadOwned(seenInputsSlot);
         thread_local std::uint64_t seenCount = 0, repeated = 0, sameResult = 0;
         ++seenCount;
         if (const auto found = seenInputs.find(inputs); found != seenInputs.end()) {

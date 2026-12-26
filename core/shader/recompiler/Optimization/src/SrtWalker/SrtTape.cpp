@@ -6,6 +6,7 @@
 #include "Optimization/SrtWalker/SrtInstructionPredicates.hpp"
 #include "IntermediateRepresentation/IrBuilder.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "ThreadOwned.hpp"
 
 #include <atomic>
 #include <array>
@@ -818,10 +819,13 @@ bool SrtTape::RunFlat(const IrResourcePlan& plan, std::span<const std::uint32_t>
     const auto imageBase = plan.descriptorSources.size();
     auto& active = activeSources;
     active.assign(imageBase + plan.info.images.size(), 1u);
-    thread_local std::vector<std::uint8_t> activeFlat;
+    thread_local std::vector<std::uint8_t>* activeFlatSlot = nullptr;
+    auto& activeFlat = ShaderRecompiler::ThreadOwned(activeFlatSlot);
     activeFlat.assign(plan.srtReads.size(), 1u);
-    thread_local std::vector<std::uint8_t> visited;
-    thread_local std::vector<std::uint32_t> pending;
+    thread_local std::vector<std::uint8_t>* visitedSlot = nullptr;
+    auto& visited = ShaderRecompiler::ThreadOwned(visitedSlot);
+    thread_local std::vector<std::uint32_t>* pendingSlot = nullptr;
+    auto& pending = ShaderRecompiler::ThreadOwned(pendingSlot);
     if (!plan.controlFlow.empty()) {
         for (const auto& block : plan.controlFlow) {
             for (const auto source : block.sources) {

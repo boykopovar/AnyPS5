@@ -6419,7 +6419,8 @@ std::shared_ptr<Pipeline> PrebuildDrawPipeline(const Context& context, const Sta
 
 namespace {
 std::vector<std::pair<std::uint64_t, std::uint32_t>>& shadowPreBlocks() {
-    thread_local std::vector<std::pair<std::uint64_t, std::uint32_t>> blocks;
+    thread_local std::vector<std::pair<std::uint64_t, std::uint32_t>>* blocksSlot = nullptr;
+    auto& blocks = ShaderRecompiler::ThreadOwned(blocksSlot);
     return blocks;
 }
 }
