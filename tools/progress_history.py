@@ -84,16 +84,22 @@ def measure(sha, require_shaders=True):
     ]
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        archive = tarfile.open(fileobj=io.BytesIO(git("archive", sha, "--", *paths)))
-        if hasattr(tarfile, "data_filter"):
-            archive.extractall(root, filter="data")
-        else:
-            archive.extractall(root)
+        try:
+            archive = tarfile.open(fileobj=io.BytesIO(git("archive", sha, "--", *paths)))
+            if hasattr(tarfile, "data_filter"):
+                archive.extractall(root, filter="data")
+            else:
+                archive.extractall(root)
+        except OSError as error:
+            raise ValueError(f"{sha}: could not extract source archive: {error}") from error
         saved = progress.PRX, progress.OPCODES
         progress.PRX, progress.OPCODES = root / paths[0], root / candidate_paths[1]
         legacy = None
         try:
-            libraries = progress.collect_libraries()
+            try:
+                libraries = progress.collect_libraries()
+            except OSError as error:
+                raise ValueError(f"{sha}: could not scan library sources: {error}") from error
             try:
                 shader_source = progress.collect_shader_source(root)
             except (OSError, AttributeError, progress.shader_scan.ScanError):
