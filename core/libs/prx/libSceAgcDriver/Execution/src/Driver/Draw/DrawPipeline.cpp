@@ -485,6 +485,10 @@ std::size_t DrawPipeline::QueuedItems() {
     return pipeline.items.size();
 }
 
+bool DrawPipeline::ReadsBehindQueue() {
+    return Active() || DrawFinisher::OnFinisherThread();
+}
+
 DrawPipeline::ActiveFlag::operator bool() const {
     return DrawThreadFlag(ActiveBit);
 }
