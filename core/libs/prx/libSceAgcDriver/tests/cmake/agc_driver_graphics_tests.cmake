@@ -52,8 +52,6 @@ target_link_libraries(agc_driver_graphics_tests PRIVATE
 )
 
 if(BUILD_TESTING AND MINGW)
-    target_sources(libSceAgcDriver PRIVATE tests/AllocationCounter.cpp)
-    target_link_options(libSceAgcDriver PRIVATE LINKER:--wrap=_Znwy LINKER:--exclude-symbols=__wrap__Znwy)
     target_compile_definitions(agc_driver_graphics_tests PRIVATE APS5_AGC_ALLOCATION_COUNT=1)
 elseif(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
     target_sources(libSceAgcDriver PRIVATE tests/AllocationCounter.cpp)

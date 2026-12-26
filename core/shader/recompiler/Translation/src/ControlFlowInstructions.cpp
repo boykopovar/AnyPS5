@@ -241,8 +241,8 @@ void TranslationContext::emitControlNop() {
     (void)ir.Emit(IrOpcode::ControlNop, IrType::Void, {});
 }
 
-void TranslationContext::emitWaitcnt() {
-    (void)ir.Emit(IrOpcode::Waitcnt, IrType::Void, {});
+void TranslationContext::emitWaitcnt(bool stores) {
+    (void)ir.Emit(IrOpcode::Waitcnt, IrType::Void, {}, WaitcntFlags{stores});
 }
 
 void TranslationContext::sBarrier() {
