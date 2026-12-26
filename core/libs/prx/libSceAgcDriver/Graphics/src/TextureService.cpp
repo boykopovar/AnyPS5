@@ -26,24 +26,6 @@ namespace Heap = ShaderRecompiler::BindlessImageAbi;
 
 std::atomic<std::uint64_t> oldPathNanoseconds{0};
 
-struct DropRelease {
-    explicit DropRelease(std::shared_ptr<std::atomic<std::uint32_t>> releases) : count(std::move(releases)) {}
-    ~DropRelease() {
-        owners.clear();
-        if (armed) count->fetch_sub(1u);
-    }
-    DropRelease(const DropRelease&) = delete;
-    DropRelease& operator=(const DropRelease&) = delete;
-    void Arm() {
-        if (armed) return;
-        count->fetch_add(1u);
-        armed = true;
-    }
-    std::shared_ptr<std::atomic<std::uint32_t>> count;
-    std::vector<std::shared_ptr<void>> owners;
-    bool armed = false;
-};
-
 std::uint64_t Elapsed(std::chrono::steady_clock::time_point started) {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
 }
@@ -562,7 +544,7 @@ void TextureService::discard(const BindlessResolution& resolution, Recorder& rec
     if (resolution.samplerOwner != nullptr) recorder.Keep(resolution.samplerOwner);
 }
 
-void TextureService::releaseResolution(const BindlessResolution& resolution, Recorder& recorder, bool imageFresh, bool samplerFresh, bool keep) {
+void TextureService::releaseResolution(const BindlessResolution& resolution, Recorder& recorder, bool imageFresh, bool samplerFresh) {
     const auto serial = recorder.OpenSerial();
     const auto free = [&](DescriptorHeap::Array array, std::uint32_t slot, bool fresh) {
         if (fresh) table.Heap().Rollback(array, slot);
@@ -590,9 +572,9 @@ void TextureService::releaseResolution(const BindlessResolution& resolution, Rec
             pinnedBytes -= std::min(pinnedBytes, found->second.bytes);
             owners.erase(found);
         }
-        if (keep) recorder.Keep(resolution.owner);
+        recorder.Keep(resolution.owner);
     }
-    if (keep && resolution.samplerOwner != nullptr) recorder.Keep(resolution.samplerOwner);
+    if (resolution.samplerOwner != nullptr) recorder.Keep(resolution.samplerOwner);
 }
 
 namespace {
@@ -867,22 +849,13 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             }
             lock.lock();
             const auto idleFrom = idleSerial(recorder);
-            if (again && refusal.empty() && options.deviceRoomSource && pinnedBytes > fallbackBytes && !dropRetiring && dropReleases->load() == 0u && (idleFrom != emptyDropIdle || frame != emptyDropFrame || pinnedBytes > emptyDropBytes)) {
+            if (again && refusal.empty() && options.deviceRoomSource && fallbackBytes != 0u && pinnedBytes > fallbackBytes && (idleFrom != dropScanIdle || frame != dropScanFrame || pinnedBytes > dropScanBytes)) {
                 const auto held = pinnedBytes;
                 const auto before = totals.evicted;
-                dropRetiring = true;
-                try {
-                    if (idleFrom > options.idleSubmits) evictIdle(recorder, 0u, idleFrom - options.idleSubmits, std::max(fallbackBytes, pinnedBytes / 4u * 3u), RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent), std::nullopt, fallbackBytes);
-                } catch (...) {
-                    dropRetiring = !retiring.empty();
-                    throw;
-                }
-                dropRetiring = false;
-                if (totals.evicted == before) {
-                    emptyDropIdle = idleFrom;
-                    emptyDropFrame = frame;
-                    emptyDropBytes = held;
-                }
+                if (idleFrom > options.idleSubmits) evictIdle(recorder, 0u, idleFrom - options.idleSubmits, fallbackBytes, RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent), std::nullopt, fallbackBytes);
+                dropScanIdle = idleFrom;
+                dropScanFrame = frame;
+                dropScanBytes = pinnedBytes;
                 ++failedAllocationEvictions;
                 if (failedAllocationEvictions <= 5u || (failedAllocationEvictions & (failedAllocationEvictions - 1u)) == 0u) {
                     const auto room = options.deviceRoomSource ? options.deviceRoomSource() : DeviceRoom{};
@@ -1427,42 +1400,23 @@ void TextureService::commitEviction(std::set<DeviceImageKeys::Key>& staged, Reco
 }
 
 void TextureService::retireNow(Recorder& recorder) {
-    if (retiring.empty()) {
-        dropRetiring = false;
-        return;
-    }
-    std::shared_ptr<DropRelease> drop;
-    if (dropRetiring) {
-        drop = std::make_shared<DropRelease>(dropReleases);
-        drop->owners.reserve(retiring.size() * 2u);
-    }
+    if (retiring.empty()) return;
     for (const auto& key : retiring) {
         const auto found = entries.find(key);
         if (found == entries.end()) continue;
         const auto& resolution = found->second.resolution;
-        if (drop != nullptr) {
-            if (resolution.owner != nullptr) drop->owners.push_back(resolution.owner);
-            if (resolution.samplerOwner != nullptr) drop->owners.push_back(resolution.samplerOwner);
-            continue;
-        }
         if (resolution.owner != nullptr)
             Require(recorder.KeepWithOutstanding(resolution.owner), "could not retain an outstanding bindless image");
         if (resolution.samplerOwner != nullptr)
             Require(recorder.KeepWithOutstanding(resolution.samplerOwner), "could not retain an outstanding bindless sampler");
     }
-    if (drop != nullptr) {
-        recorder.Keep(drop);
-        Require(recorder.KeepWithOutstanding(drop), "could not retain the textures of a bindless drop");
-    }
     const auto dropped = table.Retire([&](const DeviceImageKeys::Key& key, const DeviceImageValue&) { return retiring.contains(key); });
     static_cast<void>(dropped);
     for (const auto& key : retiring) {
         if (!entries.contains(key)) continue;
-        if (drop != nullptr) drop->Arm();
-        releaseResolution(take(key), recorder, false, false, drop == nullptr);
+        releaseResolution(take(key), recorder);
         ++totals.retired;
     }
-    dropRetiring = false;
     retiring.clear();
     ++evictionEpoch;
 }

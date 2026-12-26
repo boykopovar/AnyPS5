@@ -283,7 +283,7 @@ private:
     std::uint64_t idleSerial(const Recorder& recorder) const;
     bool freshImageSlot(VkImageView view) const;
     bool freshSamplerSlot(VkSampler sampler) const;
-    void releaseResolution(const BindlessResolution& resolution, Recorder& recorder, bool imageFresh = false, bool samplerFresh = false, bool keep = true);
+    void releaseResolution(const BindlessResolution& resolution, Recorder& recorder, bool imageFresh = false, bool samplerFresh = false);
     static void discard(const BindlessResolution& resolution, Recorder& recorder);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
     bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> slots = std::nullopt, std::uint64_t floorBytes = 0);
@@ -343,11 +343,9 @@ private:
     bool roomShort = false;
     std::uint64_t roomShortStarts = 0;
     std::uint64_t failedAllocationEvictions = 0;
-    std::shared_ptr<std::atomic<std::uint32_t>> dropReleases = std::make_shared<std::atomic<std::uint32_t>>(0u);
-    bool dropRetiring = false;
-    std::uint64_t emptyDropIdle = 0;
-    std::uint64_t emptyDropFrame = 0;
-    std::uint64_t emptyDropBytes = 0;
+    std::uint64_t dropScanIdle = 0;
+    std::uint64_t dropScanFrame = 0;
+    std::uint64_t dropScanBytes = 0;
     std::uint64_t lastRings = 0;
     std::uint64_t lastDropped = 0;
     std::uint64_t lastRecords = 0;

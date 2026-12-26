@@ -7,8 +7,6 @@ configure_windows_unwind(agc_driver_texture_service_tests)
 
 if(BUILD_TESTING AND MINGW)
     target_compile_definitions(agc_driver_texture_service_tests PRIVATE APS5_AGC_ALLOCATION_COUNT=1)
-elseif(BUILD_TESTING)
-    target_sources(agc_driver_texture_service_tests PRIVATE tests/AllocationFailure.cpp)
 endif()
 
 if(BUILD_TESTING)
@@ -20,16 +18,14 @@ if(BUILD_TESTING)
     add_test(NAME agc_driver_texture_service_per_use_gain COMMAND agc_driver_texture_service_tests --per-use-gain)
     add_test(NAME agc_driver_texture_service_one_dimensional_array COMMAND agc_driver_texture_service_tests --one-dimensional-array)
     add_test(NAME agc_driver_texture_service_full_key_table COMMAND agc_driver_texture_service_tests --full-key-table)
-    add_test(NAME agc_driver_texture_service_release_queue_bound COMMAND agc_driver_texture_service_tests --release-queue-bound)
     set_tests_properties(agc_driver_texture_service agc_driver_texture_service_driver agc_driver_texture_service_flag_off agc_driver_texture_service_per_use_gain agc_driver_texture_service_one_dimensional_array agc_driver_texture_service_full_key_table PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     set_tests_properties(agc_driver_texture_service_flag_on PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_BINDLESS_IMAGES=1;APS5_BINDLESS_STATS=1" SKIP_RETURN_CODE 77 TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-    set_tests_properties(agc_driver_texture_service_release_queue_bound PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_RELEASE_QUEUE_MAX=1" SKIP_RETURN_CODE 77 TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     if(WIN32)
-        set_tests_properties(agc_driver_texture_service agc_driver_texture_service_driver agc_driver_texture_service_flag_off agc_driver_texture_service_per_use_gain agc_driver_texture_service_one_dimensional_array agc_driver_texture_service_full_key_table agc_driver_texture_service_release_queue_bound PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_driver_texture_service agc_driver_texture_service_driver agc_driver_texture_service_flag_off agc_driver_texture_service_per_use_gain agc_driver_texture_service_one_dimensional_array agc_driver_texture_service_full_key_table PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;APS5_BINDLESS_IMAGES=unset:")
         set_tests_properties(agc_driver_texture_service_flag_on PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     else()
-        set_tests_properties(agc_driver_texture_service agc_driver_texture_service_driver agc_driver_texture_service_flag_off agc_driver_texture_service_per_use_gain agc_driver_texture_service_one_dimensional_array agc_driver_texture_service_full_key_table agc_driver_texture_service_release_queue_bound PROPERTIES ENVIRONMENT_MODIFICATION "APS5_BINDLESS_IMAGES=unset:")
+        set_tests_properties(agc_driver_texture_service agc_driver_texture_service_driver agc_driver_texture_service_flag_off agc_driver_texture_service_per_use_gain agc_driver_texture_service_one_dimensional_array agc_driver_texture_service_full_key_table PROPERTIES ENVIRONMENT_MODIFICATION "APS5_BINDLESS_IMAGES=unset:")
     endif()
 endif()
