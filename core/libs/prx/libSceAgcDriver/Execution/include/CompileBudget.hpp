@@ -15,6 +15,7 @@
 #include <list>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stop_token>
 #include <string>
 #include <system_error>
@@ -453,10 +454,11 @@ public:
         const auto inBatch = batched;
         {
             std::lock_guard lock(mutex);
+            if (inBatch) batchActive.insert(bytes);
             ++foreground;
             foregroundBytes += bytes;
             if (inBatch) batchBytes += bytes;
-            largest = std::max(largest, foregroundBytes - batchBytes + (inBatch ? bytes : 0));
+            largest = std::max(largest, foregroundBytes - batchBytes + (batchActive.empty() ? 0 : *batchActive.rbegin()));
         }
         struct Leave {
             CompileMemory& memory;
@@ -467,7 +469,10 @@ public:
                 {
                     std::lock_guard lock(memory.mutex);
                     if (retrying) --memory.retrying;
-                    if (inBatch) memory.batchBytes -= bytes;
+                    if (inBatch) {
+                        memory.batchBytes -= bytes;
+                        memory.batchActive.erase(memory.batchActive.find(bytes));
+                    }
                     --memory.foreground;
                     memory.foregroundBytes -= bytes;
                 }
@@ -547,6 +552,7 @@ private:
     std::uint64_t foreground = 0;
     std::uint64_t foregroundBytes = 0;
     std::uint64_t batchBytes = 0;
+    std::multiset<std::uint64_t> batchActive;
     std::uint64_t retrying = 0;
     std::uint64_t retries = 0;
     std::uint64_t drainedRetries = 0;
