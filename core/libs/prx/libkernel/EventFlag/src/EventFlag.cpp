@@ -8,6 +8,7 @@
 #include "prx/libc/include/SyncTrace.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/PrimedSharedMutex.hpp"
+#include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <chrono>
@@ -54,6 +55,7 @@ struct WaiterNode {
 
     uint64_t bitPattern = 0;
     uint32_t waitMode = 0;
+    int priority = 0;
     uint64_t resultPattern = 0;
     uint64_t generation = 0;
     Outcome outcome = Outcome::Pending;
@@ -68,6 +70,7 @@ struct KernelEventFlagPrivate {
     std::string _name;
     uint64_t _pattern = 0;
     bool _multipleWaiters = false;
+    bool _priorityOrder = false;
     bool _shared = false;
     bool _deleted = false;
     uint64_t _generation = 0;
@@ -76,14 +79,12 @@ struct KernelEventFlagPrivate {
     WaiterNode* _waiterTail = nullptr;
 
     void pushWaiter(WaiterNode* node) {
-        node->prev = _waiterTail;
-        node->next = nullptr;
-        if (_waiterTail) {
-            _waiterTail->next = node;
-        } else {
-            _waiterHead = node;
-        }
-        _waiterTail = node;
+        WaiterNode* previous = _waiterTail;
+        while (_priorityOrder && previous && previous->priority > node->priority) previous = previous->prev;
+        node->prev = previous;
+        node->next = previous ? previous->next : _waiterHead;
+        (node->prev ? node->prev->next : _waiterHead) = node;
+        (node->next ? node->next->prev : _waiterTail) = node;
     }
 
     void removeWaiter(WaiterNode* node) {
@@ -267,6 +268,7 @@ int APS5_VABI sceKernelCreateEventFlag(KernelEventFlag* ef, const char* name, ui
         flag->_name = nameCopy;
         flag->_pattern = init_pattern;
         flag->_multipleWaiters = (attr & EVF_ATTR_MULTI) != 0;
+        flag->_priorityOrder = (attr & EVF_ATTR_TH_PRIO) != 0;
         flag->_shared = (attr & EVF_ATTR_SHARED) != 0;
         auto entry = std::make_shared<EventFlagHandle>(EventFlagHandle{flag, false});
         std::unique_lock lock(eventFlagRegistryMutex);
@@ -420,10 +422,11 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
     }
     if (!WritableForWait(timeout, sizeof(*timeout)) ||
         !WritableForWait(result_pat, sizeof(*result_pat))) return SCE_KERNEL_ERROR_EFAULT;
-    ++flag->_waiters;
     WaiterNode waiter;
     waiter.bitPattern = bit_pattern;
     waiter.waitMode = wait_mode;
+    if (flag->_priorityOrder) waiter.priority = scePthreadSelf()->priority.load(std::memory_order_relaxed);
+    ++flag->_waiters;
     flag->pushWaiter(&waiter);
     bool cleanedUp = false;
     struct WaiterGuard {
