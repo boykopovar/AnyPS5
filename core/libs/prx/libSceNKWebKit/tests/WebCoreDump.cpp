@@ -12,6 +12,7 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 #include "../src/WtfTextAbi.hpp"
@@ -21,6 +22,17 @@ namespace {
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringBuilder;
 using NKWebKit::WtfAbi::TextStream;
+
+std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
 
 constexpr unsigned SVGStyleRect = 1;
 constexpr unsigned NumberRespectingIntegers = 2;
@@ -45,7 +57,7 @@ template<typename T> void Throws(T action, std::source_location location = std::
 
 class GuardPage {
 public:
-    GuardPage() {
+    GuardPage() : pageSize(HostPageSize()) {
 #ifdef _WIN32
         memory = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2 * pageSize, MEM_RESERVE, PAGE_NOACCESS));
         Check(memory != nullptr);
@@ -68,7 +80,7 @@ public:
 
     std::uint8_t* readableEnd() { return memory + pageSize; }
 
-    static constexpr std::size_t pageSize = 4096;
+    std::size_t pageSize;
 
 private:
     std::uint8_t* memory;

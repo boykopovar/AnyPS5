@@ -47,17 +47,21 @@ public:
         if (frameNum == 1) fpsStart = now;
         lastFlip = now;
         fpsFrames++;
-        if (!ShouldPush(frameNum, closeFpsWindow(now))) return false;
+        fpsUpdated = ShouldPush(frameNum, closeFpsWindow(now));
+        if (!fpsUpdated) return false;
         lastPush = now;
         return true;
     }
 
     bool Refresh(Clock::time_point now) {
+        fpsUpdated = false;
         if (now - lastFlip < RefreshInterval || now - lastPush < RefreshInterval) return false;
-        closeFpsWindow(now);
+        fpsUpdated = closeFpsWindow(now);
         lastPush = now;
         return true;
     }
+
+    bool FpsUpdated() const { return fpsUpdated; }
 
     double Fps() const {
         return fps;
@@ -77,6 +81,7 @@ private:
     Clock::time_point lastPush;
     std::uint64_t fpsFrames = 0;
     double fps = 0.0;
+    bool fpsUpdated = false;
 };
 
 #endif
