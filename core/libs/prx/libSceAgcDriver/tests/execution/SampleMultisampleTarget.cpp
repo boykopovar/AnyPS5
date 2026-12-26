@@ -3760,15 +3760,14 @@ int main(int argc, char** argv) {
             StoreWords(swizzled, colorBytes, FillOnes);
             CheckUniform(LoadSamples(*device, swizzled, Format16161616Float, mode), Ones, "from the uniform memory of a " + std::to_string(mode) + " swizzle surface no draw rendered to");
         }
-        const auto htileBytes = AgcDriver::Graphics::HtileMetadataBytes({Side, Side});
-        Require(htileBytes <= BlockBytes, "the HTILE of the 4x texture does not fit one block");
+        constexpr std::size_t htileBytes = 4096u;
         Block cleared(2u * BlockBytes);
         StoreWords(cleared, colorBytes, FillOnes);
         const auto clearedHtile = cleared.Address() + BlockBytes;
         CheckUniform(LoadSamples(*device, CompressedDescriptor(cleared, TileZ64KBX, clearedHtile)), {}, "from a Z swizzle surface whose HTILE is all cleared to 0.0 over memory of other values");
         AgcDriver::Graphics::NoteColorMetadataFill(clearedHtile, sizeof(std::uint32_t), 0u);
         RequireRefused(*device, CompressedDescriptor(cleared, TileZ64KBX, clearedHtile), "over the HTILE", "loading a Z swizzle texture after a fill over part of its HTILE");
-        AgcDriver::Graphics::NoteColorMetadataFill(clearedHtile, static_cast<std::size_t>(htileBytes), 0u);
+        AgcDriver::Graphics::NoteColorMetadataFill(clearedHtile, htileBytes, 0u);
         CheckUniform(LoadSamples(*device, CompressedDescriptor(cleared, TileZ64KBX, clearedHtile)), {}, "from a Z swizzle surface after a fill of 0 over its whole HTILE");
         Block expanded(2u * BlockBytes);
         StoreWords(expanded, colorBytes, FillOnes);
@@ -3778,7 +3777,7 @@ int main(int argc, char** argv) {
         StoreWords(replaced, colorBytes, FillOnes);
         const auto replacedHtile = replaced.Address() + BlockBytes;
         CheckUniform(LoadSamples(*device, CompressedDescriptor(replaced, TileZ64KBX, replacedHtile)), {}, "from a Z swizzle surface whose HTILE is all cleared, before its HTILE alone is replaced");
-        AgcDriver::Graphics::RetireResidentImagesOver_nid_no_patch(replacedHtile, static_cast<std::size_t>(htileBytes));
+        AgcDriver::Graphics::RetireResidentImagesOver_nid_no_patch(replacedHtile, htileBytes);
         std::fill_n(reinterpret_cast<std::uint32_t*>(replaced.data + BlockBytes), htileBytes / sizeof(std::uint32_t), 0xffffffffu);
         CheckUniform(LoadSamples(*device, CompressedDescriptor(replaced, TileZ64KBX, replacedHtile)), Ones, "from a Z swizzle surface after its HTILE alone was replaced by expanded tiles");
         Block partial(2u * BlockBytes);

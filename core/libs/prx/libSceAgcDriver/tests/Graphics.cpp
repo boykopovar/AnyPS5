@@ -3097,10 +3097,21 @@ void DepthStencilTests() {
     for (const auto read : log) Require(AgcDriver::Graphics::DrawKeyCovers(read), "DrawKeyRegisters lacks an HTILE register the decoder reads: " + std::to_string(read.offset));
     Require(state.depth->htileAddress == (0x30000ull | (1ull << 40u)), "the HTILE address was not decoded from DB_HTILE_DATA_BASE and its high byte");
     {
-        const auto view = queue.context[0x002];
+        const std::uint32_t view = queue.context[0x002];
         queue.context[0x002] = 2u | (2u << 13u);
         const auto slice = AgcDriver::Graphics::DecodeState(queue);
         Require(slice.depth->htileAddress == (0x30000ull | (1ull << 40u)) + 2u * AgcDriver::Graphics::HtileMetadataBytes(slice.depth->extent), "slice 2 of a depth array must use the third slice of its HTILE");
+        const std::uint32_t info = queue.context[0x010];
+        const std::uint32_t size = queue.context[0x007];
+        queue.context[0x010] = info | (1u << 2u);
+        queue.context[0x007] = 1919u | (1079u << 16u);
+        for (const auto& [pipeAligned, sliceBytes] : {std::pair{0u, 163840u}, std::pair{1u, 196608u}}) {
+            queue.context[0x2af] = pipeAligned << 18u;
+            Require(AgcDriver::Graphics::DecodeState(queue).depth->htileAddress == (0x30000ull | (1ull << 40u)) + 2u * sliceBytes, "slice 2 of a multisampled 1920x1080 depth array must use the HTILE slice size of its pipe alignment");
+        }
+        queue.context.erase(0x2af);
+        queue.context[0x010] = info;
+        queue.context[0x007] = size;
         queue.context[0x002] = view;
     }
     queue.context[0x010] &= ~0x20000000u;
