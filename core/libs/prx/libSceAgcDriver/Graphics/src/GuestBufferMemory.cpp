@@ -9699,9 +9699,27 @@ void flushStorageOverViews(std::uint64_t begin, std::uint64_t end, const char* r
     for (const auto& [from, to] : topology.views) StorageTexture::FlushPending(from, static_cast<std::size_t>(to - from), nullptr, reason);
 }
 
+GuestViews partsBeside(const GuestViews& views, std::uint64_t begin, std::uint64_t end) {
+    GuestViews parts;
+    for (const auto& [from, to] : views) {
+        if (from < begin) parts.emplace_back(from, std::min(to, begin));
+        if (to > end) parts.emplace_back(std::max(from, end), to);
+    }
+    return parts;
+}
+
+std::optional<std::uint64_t> collectEveryView(std::uint64_t begin, std::uint64_t end) {
+    const auto topology = guestTopology(begin, end);
+    if (topology.listing != ViewListing::Listed) return std::nullopt;
+    auto views = partsBeside(topology.views, begin, end);
+    if (views.empty()) return std::nullopt;
+    views.emplace_back(begin, end);
+    for (const auto& [from, to] : views) static_cast<void>(GuestMemory::CollectWrites(from, static_cast<std::size_t>(to - from)));
+    return GuestMemory::TrackerGeneration();
+}
+
 bool otherViewsUnchanged(const GuestTopology& topology, std::uint64_t begin, std::uint64_t end, std::uint64_t generation) {
-    for (const auto& [from, to] : topology.views) {
-        if (from == begin && to == end) continue;
+    for (const auto& [from, to] : partsBeside(topology.views, begin, end)) {
         const auto bytes = static_cast<std::size_t>(to - from);
         static_cast<void>(GuestMemory::CollectWrites(from, bytes));
         if (!GuestMemory::UnchangedSince(from, bytes, generation)) return false;
@@ -9716,11 +9734,8 @@ std::uint64_t newestViewNote(const Recorder& recorder, const GuestViews& views) 
 }
 
 bool writesOtherView(const GuestViews& views, std::uint64_t begin, std::uint64_t end, std::span<const std::pair<std::uint64_t, std::uint64_t>> written) {
-    for (const auto& [from, to] : views) {
-        for (const auto& [low, high] : {std::pair{from, std::min(to, begin)}, std::pair{std::max(from, end), to}}) {
-            if (low >= high) continue;
-            if (std::any_of(written.begin(), written.end(), [&](const auto& range) { return range.first < high && low < range.second; })) return true;
-        }
+    for (const auto& [from, to] : partsBeside(views, begin, end)) {
+        if (std::ranges::any_of(written, [&](const auto& range) { return range.first < to && from < range.second; })) return true;
     }
     return false;
 }
@@ -10342,8 +10357,11 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
             continue;
         }
         CarriedShadow carried;
-        if (region->deviceLocal && inputSnapshot == nullptr && !region->sparse && region->mirror == nullptr && region->bufferEnd == 0 && !region->resident) carried = takeCarriedShadow(context, *recorder, region->begin, region->end);
-        region->carriedAliasGeneration = carried.buffer != nullptr ? std::optional{carried.aliasGeneration} : std::nullopt;
+        region->carriedAliasGeneration.reset();
+        if (region->deviceLocal && inputSnapshot == nullptr && !region->sparse && region->mirror == nullptr && region->bufferEnd == 0 && !region->resident) {
+            carried = takeCarriedShadow(context, *recorder, region->begin, region->end);
+            region->carriedAliasGeneration = carried.buffer != nullptr ? carried.aliasGeneration : collectEveryView(region->begin, region->end);
+        }
         if (carried.buffer != nullptr) {
             carriedShadowCopies.fetch_add(1, std::memory_order_relaxed);
             if (carried.buffer->Handle() == region->buffer->Handle()) {

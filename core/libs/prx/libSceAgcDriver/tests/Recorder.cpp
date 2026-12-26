@@ -6318,6 +6318,16 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
     Require(GuestBufferMemory::CarriedShadowCopies() == first + 1, "a staged region nobody wrote since its last use was not copied in from that use's device shadow");
     recorder.Sync();
     Require(std::all_of(static_cast<const std::byte*>(block), static_cast<const std::byte*>(block) + bytes, [](std::byte value) { return value == std::byte{0x11}; }), "a carried copy-in changed the guest bytes");
+    if (const auto touched = address + 2 * elementBytes; GuestWriteWatch::GuestWriteWatchAlias_nid_postfix(reinterpret_cast<void*>(touched), reinterpret_cast<void*>(touched + elementBytes), elementBytes)) {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        useAt(recorder, touched, {});
+        useAt(recorder, touched, {});
+        const auto beside = GuestBufferMemory::CarriedShadowCopies();
+        useAt(recorder, touched, {});
+        Require(GuestBufferMemory::CarriedShadowCopies() == beside + 1, "a staged region whose second guest view lies directly behind it was not copied in from its last use's device shadow");
+        recorder.Sync();
+        kept.clear();
+    }
     use(recorder);
     std::memset(reinterpret_cast<void*>(element + 8192), 0x22, 4096);
     AgcDriver::GuestMemory::BumpCollectEpoch();
@@ -6658,6 +6668,16 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
             const auto shared = GuestBufferMemory::CarriedShadowCopies();
             useAt(recorder, firstElement, {});
             Require(GuestBufferMemory::CarriedShadowCopies() == shared + 1, "a staged region with a second shared guest view was not copied in from its last use's device shadow");
+            for (auto* view : {first, second}) {
+                std::memset(view + 65536 + 8192, view == first ? 0x22 : 0x33, 4096);
+                AgcDriver::GuestMemory::BumpCollectEpoch();
+                const auto beforeStore = GuestBufferMemory::CarriedShadowCopies();
+                useAt(recorder, firstElement, {});
+                Require(GuestBufferMemory::CarriedShadowCopies() == beforeStore, "a staged region the CPU wrote through one of its shared guest views was copied in from its last use's device shadow");
+                AgcDriver::GuestMemory::BumpCollectEpoch();
+                useAt(recorder, firstElement, {});
+                Require(GuestBufferMemory::CarriedShadowCopies() == beforeStore + 1, "a CPU store the last copy-in already read made a staged region with a second shared guest view be copied in again");
+            }
             const auto* secondImport = HostImportFor(context, secondElement, elementBytes);
             Require(secondImport != nullptr, "the second shared guest view lost its import");
             const auto commands = recorder.Commands();
