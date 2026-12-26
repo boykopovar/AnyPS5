@@ -1087,19 +1087,23 @@ private:
     std::jthread watcher;
 };
 
-void CheckDepthPublication(Context context, std::uint32_t samples, PublicationWrite write, bool depthOnly, PublicationUnmap unmap = PublicationUnmap::None, PublicationClear clear = PublicationClear::None, std::unique_lock<AgcDriver::GuestMemory::GpuMutexType>* gpuLock = nullptr, PublicationClearTiming timing = PublicationClearTiming::Eager) {
+constexpr std::size_t HtileBlockBytes(bool pipeAligned) {
+    return pipeAligned ? 32768u : 4096u;
+}
+
+void CheckDepthPublication(Context context, std::uint32_t samples, PublicationWrite write, bool depthOnly, PublicationUnmap unmap = PublicationUnmap::None, PublicationClear clear = PublicationClear::None, std::unique_lock<AgcDriver::GuestMemory::GpuMutexType>* gpuLock = nullptr, PublicationClearTiming timing = PublicationClearTiming::Eager, bool pipeAligned = true) {
     constexpr VkExtent2D extent{129u, 3u};
     const auto depthBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, samples));
     const auto stencilBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 1u, samples));
-    const auto metadataBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    const auto metadataBytes = HtileBlockBytes(pipeAligned);
     TargetMemory memory(depthBytes, true), stencil(stencilBytes, true), metadata(65536u, true);
     std::memset(stencil.Data(), 0x5a, stencilBytes);
-    std::memset(metadata.Data(), 0, metadataBytes);
+    std::memset(metadata.Data(), 0, 65536u);
     DepthTarget target{memory.Address(), stencil.Address(), extent, VK_FORMAT_D32_SFLOAT_S8_UINT, 0.0f, 0x5au, metadata.Address(), !depthOnly, samples};
     target.depthSwizzle = 24u;
     target.pipeBankXor = samples == 2u ? 0u : 0x8c00u;
     target.iterate256 = samples != 8u;
-    target.htilePipeAligned = true;
+    target.htilePipeAligned = pipeAligned;
     target.htileDepthOnly = depthOnly;
     const MultisampleTextureLayout depthLayout(TextureTileMode::kZ64KBX, 4u, samples, extent.width, extent.height, 1u, target.pipeBankXor);
     const MultisampleTextureLayout stencilLayout(TextureTileMode::kZ64KBX, 1u, samples, extent.width, extent.height, 1u, target.pipeBankXor);
@@ -1585,6 +1589,7 @@ void CheckDepthPublication(Context context, std::uint32_t samples, PublicationWr
             Require(std::equal(excluded[index].begin(), excluded[index].end(), reinterpret_cast<const std::byte*>(addresses[index] + begin)), "native D32S8 publication wrote an unmapped or remapped hole");
         }
     }
+    Require(std::all_of(metadata.Data() + metadataBytes, metadata.Data() + 65536u, [](auto value) { return value == std::byte{0}; }), "native D32S8 publication wrote behind the HTILE");
     std::printf("Native D32S8 publication samples=%u write=%u depthOnly=%u unmap=%u clear=%u clearTiming=%u checked\n", samples, static_cast<std::uint32_t>(write), depthOnly, static_cast<std::uint32_t>(unmap), static_cast<std::uint32_t>(clear), static_cast<std::uint32_t>(timing));
 }
 
@@ -2540,27 +2545,28 @@ void CheckHtileRouting(Context context, VkFormat format, std::uint32_t fragments
     std::printf("Native depth format=%u samples=%u: binds over the owner's HTILE left its words alone\n", static_cast<std::uint32_t>(format), fragments);
 }
 
-enum class StencilFault { None, DepthWord, StencilWord, PartialStencil, MixedDepth, UnwatchedStencil, StencilWrite, StencilQueued, FillPartial, FillDepthWord, FillStencilWord, FillPartialStore, FillCpuWrite, FillStencilWrite, FillOverlap, MaskClear };
+enum class StencilFault { None, DepthWord, StencilWord, PartialStencil, MixedDepth, UnwatchedStencil, StencilWrite, StencilQueued, FillPartial, FillDepthWord, FillStencilWord, FillPartialStore, FillCpuWrite, FillStencilWrite, FillOverlap, MaskClear, HtileWord, HtileNeighbour };
 
-void CheckStencilTarget(Context context, std::uint32_t fragments, bool one, bool filling, StencilFault fault = StencilFault::None) {
+void CheckStencilTarget(Context context, std::uint32_t fragments, bool one, bool filling, StencilFault fault = StencilFault::None, bool pipeAligned = true) {
     const VkExtent2D extent{5u, 3u};
     const auto bytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, fragments));
     const auto stencilBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 1u, fragments));
     TargetMemory memory(bytes), stencil(stencilBytes), metadata(65536u);
-    const auto metadataBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    const auto metadataBytes = HtileBlockBytes(pipeAligned);
     const auto clearWord = [](bool value) { return value ? 0xfffc00f0u : 0u; };
     const auto setWord = [&](std::size_t offset, std::uint32_t word) { std::memcpy(metadata.Data() + offset, &word, 4u); };
     const auto setWords = [&](std::uint32_t word, std::size_t count) { for (std::size_t offset = 0u; offset + 4u <= count; offset += 4u) setWord(offset, word); };
-    setWords(clearWord(one), metadataBytes);
+    setWords(clearWord(one), fault == StencilFault::HtileNeighbour ? metadataBytes : 65536u);
     if (fault == StencilFault::DepthWord) setWord(0u, clearWord(one) | 0xfu);
     if (fault == StencilFault::StencilWord) setWord(0u, clearWord(one) | 0x300u);
     if (fault == StencilFault::PartialStencil) setWord(metadataBytes - 4u, clearWord(one) | 0x100u);
     if (fault == StencilFault::MixedDepth) setWord(metadataBytes - 4u, clearWord(!one));
+    if (fault == StencilFault::HtileWord) setWord(metadataBytes - 4u, clearWord(one) ^ 0x10u);
     if (fault == StencilFault::UnwatchedStencil) AgcDriver::GuestMemory::Unwatch(stencil.Address(), stencilBytes);
     DepthTarget target{memory.Address(), stencil.Address(), extent, VK_FORMAT_D32_SFLOAT_S8_UINT, one ? 1.0f : 0.0f, 0x5au, metadata.Address(), true, fragments};
     target.depthSwizzle = 24u;
     target.pipeBankXor = one ? 0x8c00u : 0u;
-    target.iterate256 = target.htilePipeAligned = true;
+    target.iterate256 = target.htilePipeAligned = pipeAligned;
     Recorder recorder(context);
     recorder.Activate();
     struct Cleanup {
@@ -2654,7 +2660,7 @@ void CheckSeparateStencilTarget(Context context, std::uint32_t fragments, bool o
     const auto bytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, fragments));
     const auto stencilBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 1u, fragments));
     TargetMemory memory(bytes), stencil(stencilBytes), metadata(65536u);
-    const auto metadataBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    const auto metadataBytes = HtileBlockBytes(pipeAligned);
     const std::uint32_t clearWord = one ? 0xfffffff0u : 0u;
     const auto setWords = [&] { for (std::size_t offset = 0u; offset + 4u <= metadataBytes; offset += 4u) std::memcpy(metadata.Data() + offset, &clearWord, 4u); };
     setWords();
@@ -2839,7 +2845,7 @@ void CheckStencilFillKeepsRenderedLocations(Context context, std::uint32_t fragm
     const auto bytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, fragments));
     const auto stencilBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 1u, fragments));
     TargetMemory memory(bytes), stencil(stencilBytes), metadata(65536u);
-    const auto metadataBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    const auto metadataBytes = HtileBlockBytes(false);
     const std::uint32_t clearWord = 0xfffffff0u;
     for (std::size_t offset = 0u; offset + 4u <= metadataBytes; offset += 4u) std::memcpy(metadata.Data() + offset, &clearWord, 4u);
     std::memset(stencil.Data(), 0x5a, stencilBytes);
@@ -2888,7 +2894,7 @@ void CheckGhostSequence(Context context, std::uint32_t fragments, GhostFill path
     const auto bytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, fragments));
     const auto stencilBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 1u, fragments));
     TargetMemory memory(bytes), stencil(stencilBytes), metadata(65536u);
-    const auto metadataBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    const auto metadataBytes = HtileBlockBytes(false);
     std::memset(memory.Data(), 0x5c, bytes);
     std::memset(metadata.Data(), 0, metadataBytes);
     if (fault == GhostFault::CreationRefused) metadata.Data()[metadataBytes - 4u] = std::byte{0x10};
@@ -3482,7 +3488,7 @@ void CheckEligibility(Context context) {
             case 3u: invalid.pipeBankXor = 0x10u; reason = "XOR"; break;
             case 4u: invalid.htileAddress = 0u; reason = "HTILE"; break;
             case 5u: invalid.htileAddress += 16u; reason = "HTILE"; break;
-            case 6u: invalid.htilePipeAligned = false; reason = "HTILE"; break;
+            case 6u: invalid.htilePipeAligned = false; metadata.Data()[0] = std::byte{0x10}; reason = "holds more than one word"; break;
             case 7u: invalid.htileVrsEncoding = 2u; reason = "VRS"; break;
             case 8u: invalid.clearDepth = 0.5f; reason = "clear value"; break;
             case 9u: invalid.htileAddress = invalid.address; reason = "overlap"; break;
@@ -7208,6 +7214,7 @@ int main(int argc, char** argv) {
                 for (const auto write : {PublicationWrite::None, PublicationWrite::Pages, PublicationWrite::Queued, PublicationWrite::PaddingSameValue}) CheckDepthPublication(publishing, samples, write, samples != 4u);
                 CheckDepthPublication(publishing, samples, PublicationWrite::None, samples != 4u, PublicationUnmap::Middle);
                 for (const bool depthOnly : {false, true}) {
+                    CheckDepthPublication(publishing, samples, PublicationWrite::None, depthOnly, PublicationUnmap::None, PublicationClear::None, nullptr, PublicationClearTiming::Eager, false);
                     for (const auto clear : {PublicationClear::Clear, PublicationClear::Redraw}) CheckDepthPublication(publishing, samples, PublicationWrite::Pages, depthOnly, PublicationUnmap::None, clear);
                     for (const auto clear : {PublicationClear::Clear, PublicationClear::Redraw, PublicationClear::Different}) CheckDepthPublication(publishing, samples, PublicationWrite::None, depthOnly, PublicationUnmap::None, clear);
                     for (const auto timing : {PublicationClearTiming::Deferred, PublicationClearTiming::DeferredQueued}) {
@@ -7545,9 +7552,11 @@ int main(int argc, char** argv) {
             Require(supported(4u), "the native depth-stencil regression requires sampled D32S8 with four samples");
             std::uint32_t checked = 0u, unavailable = 0u;
             for (const auto samples : {2u, 4u, 8u}) {
-                if (!supported(samples)) { unavailable += 4u; continue; }
+                if (!supported(samples)) { unavailable += 8u; continue; }
                 for (const bool one : {false, true}) {
-                    for (const bool filling : {false, true}) { CheckStencilTarget(context, samples, one, filling); ++checked; }
+                    for (const bool filling : {false, true}) {
+                        for (const bool pipeAligned : {true, false}) { CheckStencilTarget(context, samples, one, filling, StencilFault::None, pipeAligned); ++checked; }
+                    }
                 }
             }
             for (const auto& [fault, filling, expected] : std::array{
@@ -7568,6 +7577,9 @@ int main(int argc, char** argv) {
                 TargetRefuses([&] { CheckStencilTarget(context, 4u, false, filling, fault); }, expected);
                 std::printf("Native depth-stencil fault=%u refused: %s\n", static_cast<std::uint32_t>(fault), expected);
             }
+            TargetRefuses([&] { CheckStencilTarget(context, 4u, false, false, StencilFault::HtileWord, false); }, "native multisample depth HTILE that is not pipe-aligned holds more than one word");
+            CheckStencilTarget(context, 4u, false, true, StencilFault::HtileWord);
+            CheckStencilTarget(context, 4u, false, true, StencilFault::HtileNeighbour, false);
             CheckStencilTarget(context, 4u, false, true, StencilFault::FillOverlap);
             std::puts("Native depth-stencil superseding repeated HTILE fill was accepted");
             std::printf("Native depth-stencil cases checked=%u unavailable=%u\n", checked, unavailable);
