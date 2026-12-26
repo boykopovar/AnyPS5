@@ -89,6 +89,7 @@ def is_ancestor(root, ancestor, descendant):
 def dependency_order(pull_requests, root, base_sha, repo):
     dependencies = {number: set(pr["depends"]) for number, pr in pull_requests.items()}
     excluded = {}
+    closed_dependencies = {}
     for number, required in dependencies.items():
         pr = pull_requests[number]
         if pr.get("unavailable"):
@@ -99,8 +100,12 @@ def dependency_order(pull_requests, root, base_sha, repo):
             continue
         missing = required - pull_requests.keys()
         for dependency in sorted(missing):
-            merge_sha = closed_dependency_status(repo, dependency)
-            if not merge_sha or not is_ancestor(root, merge_sha, base_sha):
+            if dependency not in closed_dependencies:
+                merge_sha = closed_dependency_status(repo, dependency)
+                closed_dependencies[dependency] = bool(
+                    merge_sha and is_ancestor(root, merge_sha, base_sha)
+                )
+            if not closed_dependencies[dependency]:
                 excluded[number] = "unresolved_dependency"
                 break
             dependencies[number].discard(dependency)
