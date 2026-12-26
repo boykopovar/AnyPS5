@@ -15,7 +15,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RenderOverride.hpp"
-#include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DescriptorHeap.hpp"
 #include "BindlessImageAbi.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "SpirvBackend/SpirvVertexLayer.hpp"
@@ -411,6 +411,10 @@ void ValidateLineWidth(const Context& context, float width) {
     Require(granularity > 0.0f ? std::abs(steps - std::round(steps)) <= 1.0e-3f : width == low, "a line polygon mode needs a width the device supports: " + describe() + " is not a whole number of granularity steps from the range's low end");
 }
 
+bool CountsSamplesInShader(const State& state, std::span<const CompiledShader> shaders) {
+    return state.countsSamples && ShadersCountSamples(shaders);
+}
+
 float LinePrimitiveWidth(const Context& context, float width) {
     if (width == 1.0f || !context.wideLines) return 1.0f;
     const auto low = context.limits.lineWidthRange[0];
@@ -549,7 +553,7 @@ ColorWriteMasks channelWriteMasks(const State& state, std::span<const VkPipeline
         masks[index] = mask;
     }
     for (const auto& merged : state.colors) {
-        if (merged.partialWriteMask != UnclampedBlendMask) continue;
+        if (!merged.UnclampedBlend()) continue;
         Require(merged.exportIndex < state.blends.size(), "color export without a blend attachment");
         masks[merged.exportIndex] = 0;
     }
@@ -900,7 +904,7 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
     constexpr auto heapSets = ((1u << (ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet + 1u)) - 1u) & ~3u;
     const auto heapStages = BindlessHeapStages(shaders);
     const auto heapKey = [&](std::vector<std::byte>& key) {
-        const auto& heap = context.bindlessTable->Heap();
+        const auto& heap = *context.descriptorHeap;
         appendKey(key, heapStages);
         appendKey(key, heap.Capacity(DescriptorHeap::Array::Samplers));
         appendKey(key, heap.Capacity(DescriptorHeap::Array::SampledImages));
@@ -998,6 +1002,7 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
     }
     appendKey(keys.fragmentShader, QuantizesDepth16(context, state));
     appendKey(keys.fragmentShader, SampleMaskAfterEarlyTests(context, state, shaders));
+    appendKey(keys.fragmentShader, CountsSamplesInShader(state, shaders));
     sampleKey(HostSampleMask(state));
     for (auto* key : {&keys.fragmentShader, &keys.fragmentOutput}) {
         appendKey(*key, context.sampleLocationSampleCounts);
@@ -1042,6 +1047,8 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
     overrideNoCull = renderOverride.disableCull;
     overrideNoDepthTest = renderOverride.disableDepthTest;
     overrideDepthWrite = renderOverride.forceDepthWrite;
+    const bool alternateAlpha = SplitsAlternateAlpha(state);
+    Require(!alternateAlpha || !CountsSamplesInShader(state, shaders), "shader sample counting with a split second color channel is not implemented");
     PerformanceTimer timing("Vulkan.GraphicsPipeline");
     for (const auto& color : state.colors) boundAttachments.push_back(color.partialWriteMask == 0u);
     if (state.depth) boundAttachments.push_back(true);
@@ -1099,6 +1106,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         const bool quantizeDepth16 = QuantizesDepth16(context, state);
         const bool maskAfterEarlyTests = SampleMaskAfterEarlyTests(context, state, shaders);
         Require(!quantizeDepth16 || !maskAfterEarlyTests, "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is not implemented on a 16-bit depth target with stencil that the device stores in another depth format");
+        const auto sampleCounter = context.shaderSampleCounter != nullptr && CountsSamplesInShader(state, shaders) ? context.shaderSampleCounter->DeviceAddress() : VkDeviceAddress{0};
         for (std::uint32_t i = 0; i < shaders.size(); ++i) {
             const auto& shader = *shaders[i].program;
             const bool fragment = shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment;
@@ -1114,7 +1122,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             stages[i].pName = "main";
             if (shaders[i].stage == ShaderRecompiler::ShaderStage::Mesh && context.meshWave32 && shader.hostSubgroupSize == 32u) stages[i].pNext = &meshSubgroup;
             if (shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment && context.pixelWave32 && shader.hostSubgroupSize == 32u) stages[i].pNext = &PixelWave32Subgroup;
-            specializations.emplace_back(shader, context.atomicLockTable, state.meshLayerBase, state.meshLayerCount);
+            specializations.emplace_back(shader, context.atomicLockTable, sampleCounter, state.meshLayerBase, state.meshLayerCount);
             stages[i].pSpecializationInfo = specializations.back().Info();
         }
         if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && !shader.program->stencilReferences.empty(); })) {
@@ -1136,8 +1144,8 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         layoutInfo.setLayoutCount = meshWindow ? 4u : pixelLds ? 3u : resources.split ? 2u : 1u;
         heapStages = BindlessHeapStages(shaders);
         if (heapStages != 0u) {
-            Require(context.bindlessTable != nullptr, "a bindless image draw needs the device's descriptor heap (APS5_BINDLESS_IMAGES=1 on a device that supports it)");
-            auto& heap = context.bindlessTable->Heap();
+            Require(context.descriptorHeap != nullptr, "a bindless image draw needs the device's descriptor heap (APS5_BINDLESS_IMAGES=1 on a device that supports it)");
+            auto& heap = *context.descriptorHeap;
             for (std::uint32_t set = 0; set < ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet; ++set) {
                 if (setLayouts[set] == VK_NULL_HANDLE || set >= layoutInfo.setLayoutCount) setLayouts[set] = heap.EmptyLayout();
             }
@@ -1318,11 +1326,10 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         const VkSampleMask sampleMask = HostSampleMask(state);
         if (PartialSampleMask(state) && UniformSampleMask(state) && !SampleMaskInShader(state, sampleOrder, context.staticSampleMaskStopsShading)) samples.pSampleMask = &sampleMask;
         VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-        const bool alternateAlpha = SplitsAlternateAlpha(state);
         std::vector<VkPipelineColorBlendAttachmentState> firstChannels(state.blends.begin(), state.blends.end());
         std::vector<VkPipelineColorBlendAttachmentState> secondChannels(state.blends.begin(), state.blends.end());
         for (const auto& merged : state.colors) {
-            if (merged.partialWriteMask != UnclampedBlendMask) continue;
+            if (!merged.UnclampedBlend()) continue;
             for (auto* channels : {&firstChannels, &secondChannels}) channels->at(merged.exportIndex) = {};
         }
         if (alternateAlpha) {
@@ -1859,6 +1866,7 @@ std::size_t pipelineKey(std::vector<std::byte>& storage, const Context& context,
     }
     append(key, HostSampleMask(state));
     append(key, SampleMaskAfterEarlyTests(context, state, shaders));
+    append(key, CountsSamplesInShader(state, shaders));
     append(key, context.sampleLocationSampleCounts);
     append(key, context.sampleLocationGridSampleCounts);
     append(key, context.storageImageMultisample);
@@ -2245,7 +2253,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         if (storeHash != nullptr && store.index.contains(hash)) *storeHash = hash;
     }
     if (created != nullptr) *created = true;
-    if (PipelineJournalEnabled() && !PipelineJournalReplaying() && state.tessellationCapture == nullptr) RecordGraphicsPipeline(MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout), shaders);
+    if (context.persistPipelineJournal && PipelineJournalEnabled() && !PipelineJournalReplaying() && state.tessellationCapture == nullptr) RecordGraphicsPipeline(MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout), shaders);
     report(PipelineStoreDisposition::Created);
     return pipeline;
 }

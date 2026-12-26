@@ -183,6 +183,7 @@ int run(int argc, TChar** argv) {
                   << ",\"loaded_recipes\":" << totals.loadedRecipes << ",\"loaded_modules\":" << totals.loadedModules
                   << ",\"graphics\":" << totals.replayedGraphics << ",\"compute\":" << totals.replayedCompute
                   << ",\"present\":" << totals.replayPresent << ",\"skipped\":" << totals.replaySkipped
+                  << ",\"memory_refused\":" << totals.replayMemoryRefused
                   << ",\"rejected\":" << totals.replayRejected << ",\"failed\":" << totals.replayFailed
                   << ",\"dropped\":" << totals.droppedRecords << ",\"load_ms\":" << totals.loadMs
                   << ",\"replay_ms\":" << totals.replayMs << ",\"device_and_replay_ms\":" << wall << "}\n";

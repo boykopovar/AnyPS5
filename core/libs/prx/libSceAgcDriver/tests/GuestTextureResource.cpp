@@ -1277,6 +1277,57 @@ void RunGuestTextureResourceTests() {
     if (gcnSingleLevel.guestBytes != 4u * 16384u) gcnLayeredFailures += "; single-level 2D array viewing 4 of 8 slices: guest size is " + std::to_string(gcnSingleLevel.guestBytes) + ", expected 65536";
     if (!SameSurfaceLayout(gcnLayered(9u, 0u, 0u, false, 1u), gcnLayered(13u, 0u, 0u, false, 1u))) gcnLayeredFailures += "; a two-level 2D T# and the same surface as a one-slice 2D array have different layouts";
     Require(gcnLayeredFailures.empty(), "PS4 layered T# layout" + gcnLayeredFailures);
+    GuestTextureResource keyed{};
+    keyed.baseAddress = 0x12340000u;
+    keyed.width = 2560u;
+    keyed.height = 1440u;
+    keyed.mipCount = 1u;
+    keyed.tileMode = TextureTileMode::kR64KBX;
+    keyed.dimension = TextureDimension::k2D;
+    keyed.format = 11u;
+    keyed.dstSelX = 4u;
+    keyed.dstSelY = 5u;
+    keyed.dstSelZ = 6u;
+    keyed.dstSelW = 7u;
+    for (const auto& [alphaOnMsb, pipeAligned] : {std::pair{true, true}, std::pair{false, false}}) {
+        keyed.dccAddress = 0xfb6d000000ull + (alphaOnMsb ? 0x1200u : 0x3400u);
+        keyed.dccAlphaOnMsb = alphaOnMsb;
+        keyed.dccPipeAligned = pipeAligned;
+        const auto words = EncodeTextureResource(keyed);
+        const auto decoded = DecodeTextureResource(words);
+        Require(decoded.dccAddress == keyed.dccAddress && decoded.dccAlphaOnMsb == alphaOnMsb && decoded.dccPipeAligned == pipeAligned && decoded.fmaskCmaskAddress == 0u && decoded.baseAddress == keyed.baseAddress && decoded.width == keyed.width && decoded.height == keyed.height && decoded.format == keyed.format && decoded.tileMode == keyed.tileMode && decoded.dimension == keyed.dimension, "an encoded texture descriptor with DCC keys did not decode to the same keys and surface");
+    }
+    keyed.dccAddress = 0x12345680u;
+    reject([&] { static_cast<void>(EncodeTextureResource(keyed)); }, "DCC key address has no texture descriptor encoding");
+    keyed.dccAddress = 0x123400u;
+    keyed.dimension = TextureDimension::k2DMsaa;
+    keyed.samples = 2u;
+    reject([&] { static_cast<void>(EncodeTextureResource(keyed)); }, "single-level multisampled surfaces without metadata");
+    keyed.samples = 1u;
+    keyed.dimension = TextureDimension::k2DArray;
+    keyed.depthOrLastArray = 5u;
+    keyed.baseArray = 2u;
+    keyed.dccAddress = 0xfb6d005600ull;
+    keyed.dccAlphaOnMsb = false;
+    keyed.dccPipeAligned = true;
+    const auto keyedArray = DecodeTextureResource(EncodeTextureResource(keyed));
+    Require(keyedArray.dimension == TextureDimension::k2DArray && keyedArray.depthOrLastArray == 5u && keyedArray.baseArray == 2u && keyedArray.dccAddress == keyed.dccAddress && !keyedArray.dccAlphaOnMsb && keyedArray.dccPipeAligned && keyedArray.baseAddress == keyed.baseAddress, "an encoded 2D array texture descriptor with DCC keys did not decode to the same slices and keys");
+    keyed.dimension = TextureDimension::k2D;
+    keyed.depthOrLastArray = 0u;
+    keyed.baseArray = 0u;
+    keyed.mipCount = 4u;
+    keyed.baseLevel = 2u;
+    keyed.lastLevel = 2u;
+    const auto keyedMip = DecodeTextureResource(EncodeTextureResource(keyed));
+    Require(keyedMip.mipCount == 4u && keyedMip.baseLevel == 2u && keyedMip.lastLevel == 2u && keyedMip.dccAddress == keyed.dccAddress && keyedMip.width == keyed.width && keyedMip.height == keyed.height && keyedMip.baseAddress == keyed.baseAddress, "an encoded texture descriptor of one mip of a chain with DCC keys did not decode to the same levels and keys");
+    keyed.mipCount = 1u;
+    keyed.baseLevel = 0u;
+    keyed.lastLevel = 0u;
+    keyed.dccAddress = 0xfedcba987600ull;
+    Require(DecodeTextureResource(EncodeTextureResource(keyed)).dccAddress == keyed.dccAddress, "an encoded texture descriptor with DCC keys above 2^40 did not decode to the same key address");
+    keyed.dccAddress = 0x1000000000000ull;
+    reject([&] { static_cast<void>(EncodeTextureResource(keyed)); }, "DCC key address has no texture descriptor encoding");
+
     RunRememberedRejectionTests();
     RunUnmappedArrayViewTests();
 }

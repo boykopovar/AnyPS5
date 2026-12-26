@@ -173,6 +173,7 @@ struct DescribedSetLayouts {
     PipelineSetLayouts View() const { return {layouts.main, layouts.fragment, layouts.split, mainKey, fragmentKey}; }
 };
 DescribedSetLayouts DescribeSetLayouts(const Context& context, std::span<const CompiledShader> shaders);
+std::string AttachmentSetLayoutRefusal(const Context& context, std::span<const CompiledShader> shaders, std::uint32_t colorAttachments);
 ShaderRecompiler::PipelineIdentity DescribedPipelineIdentity(const ShaderRecompiler::RecompileResult& shader);
 bool SplitsSets(const Context& context, std::span<const CompiledShader> shaders);
 // Destroys the cached pipelines of a device; to be called before the device goes away. Without it,
@@ -186,6 +187,7 @@ void ValidateDepthBounds(const Context& context, const State& state);
 void ValidateMeshLimits(const Context& context, const ShaderRecompiler::MeshConfiguration& mesh, std::uint32_t invocations);
 void ValidateLineWidth(const Context& context, float width);
 float LinePrimitiveWidth(const Context& context, float width);
+bool CountsSamplesInShader(const State& state, std::span<const CompiledShader> shaders);
 void ValidateProvokingVertex(const Context& context, const State& state, std::span<const CompiledShader> shaders = {});
 bool BarycentricPatches(const State& state, std::span<const CompiledShader> shaders);
 bool ForwardsVertexLayer(const State& state, std::span<const CompiledShader> shaders);
