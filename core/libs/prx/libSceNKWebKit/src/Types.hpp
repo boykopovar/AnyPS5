@@ -434,6 +434,7 @@ public:
     bool isFront = false;
     bool isProfilingPage = false;
     bool isVisible = false;
+    Object* page = nullptr;
 };
 
 class Connection final : public ObjectOf<ObjectType::Connection> {
@@ -513,7 +514,6 @@ class Frame final : public ObjectOf<ObjectType::Frame> {
 public:
     bool isDisplayingMarkupDocument = false;
     bool isDisplayingStandaloneImageDocument = false;
-    bool isMainFrame = false;
     bool isFrameSet = false;
     std::uint64_t frameID = 0;
     std::uint32_t loadState = 2;
@@ -522,10 +522,29 @@ public:
     Retained<String> mimeType;
     Retained<URL> provisionalURL;
     Retained<URL> unreachableURL;
-    Retained<Object> page;
+    Object* page = nullptr;
     Retained<Data> mainResourceData;
     Retained<Data> webArchive;
     bool isStopped = false;
+    bool hasWebPage = false;
+};
+
+class Navigation final : public ObjectOf<ObjectType::Navigation> {
+public:
+    explicit Navigation(std::uint64_t navigationID) : navigationID(navigationID) {}
+
+    std::uint64_t navigationID;
+};
+
+class Error final : public ObjectOf<ObjectType::Error> {
+public:
+    Error(std::u16string domain, std::int32_t code, std::u16string description, std::string failingURL)
+        : domain(std::move(domain)), code(code), description(std::move(description)), failingURL(std::move(failingURL)) {}
+
+    std::u16string domain;
+    std::int32_t code;
+    std::u16string description;
+    std::string failingURL;
 };
 
 class NavigationAction final : public ObjectOf<ObjectType::NavigationAction> {
@@ -597,6 +616,11 @@ public:
 
 class View final : public ObjectOf<ObjectType::View> {
 public:
+    View() = default;
+    explicit View(Retained<Object> page) : page(std::move(page)) {}
+    ~View() override;
+
+    Retained<Object> page;
     double pageScaleFactor = 1.0;
     double viewScaleFactor = 1.0;
     bool drawsBackground = true;
@@ -630,9 +654,16 @@ public:
 class FramePolicyListener final : public ObjectOf<ObjectType::FramePolicyListener> {
 public:
     enum class Decision { None, Use, UseInNewProcess, Download, Ignore };
+    using CompletionHandler = std::function<void(FramePolicyListener&)>;
+
+    void Answer(Decision answer) {
+        decision = answer;
+        if (const auto handler = std::exchange(completionHandler, nullptr)) handler(*this);
+    }
 
     Decision decision = Decision::None;
     Retained<Object> policies;
+    CompletionHandler completionHandler;
 };
 
 class FormSubmissionListener final : public ObjectOf<ObjectType::FormSubmissionListener> {

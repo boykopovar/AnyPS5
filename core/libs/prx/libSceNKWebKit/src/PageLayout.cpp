@@ -1,5 +1,6 @@
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
+#include "prx/libSceNKWebKit/src/PageLoader.hpp"
 
 namespace {
 
@@ -24,11 +25,13 @@ void APS5_VABI WKPageSetSuppressScrollbarAnimations(const void* pageRef, bool su
 
 bool APS5_VABI WKPageHasHorizontalScrollbar(const void* pageRef) {
     const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
+    if (page->loader) page->loader->RequireNoDocument(__func__);
     return page->hasHorizontalScrollbar;
 }
 
 bool APS5_VABI WKPageHasVerticalScrollbar(const void* pageRef) {
     const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
+    if (page->loader) page->loader->RequireNoDocument(__func__);
     return page->hasVerticalScrollbar;
 }
 

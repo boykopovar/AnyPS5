@@ -75,7 +75,7 @@ void APS5_VABI WKBundleAddUserStyleSheet(
     sheet->forMainFrameOnly = injectedFramesRef == 1;
     sheet->scriptWorld = NKWebKit::Retained<NKWebKit::BundleScriptWorld>::Share(
         NKWebKit::CastOrNull<NKWebKit::BundleScriptWorld>(scriptWorldRef, __func__));
-    pageGroup->userStyleSheets.push_back(std::move(sheet));
+    pageGroup->userContentController->userStyleSheets.push_back(std::move(sheet));
 }
 
 void APS5_VABI WKBundleRemoveUserScript(
@@ -141,9 +141,9 @@ void APS5_VABI WKBundleRemoveUserStyleSheet(
         const auto* urlObj = NKWebKit::Cast<NKWebKit::URL>(urlRef, __func__);
         targetUrl = urlObj->text;
     }
-    auto& sheets = pageGroup->userStyleSheets;
+    auto& sheets = pageGroup->userContentController->userStyleSheets;
     for (auto it = sheets.begin(); it != sheets.end(); ) {
-        const auto* sheet = NKWebKit::Cast<NKWebKit::UserStyleSheet>(it->Get(), __func__);
+        const auto* sheet = it->Get();
         bool isNormal = (world == NKWebKit::BundleScriptWorld::NormalWorld());
         bool worldMatches = (sheet->scriptWorld.Get() == world) ||
                             (isNormal && sheet->scriptWorld.Get() == nullptr);
@@ -164,9 +164,9 @@ void APS5_VABI WKBundleRemoveUserStyleSheets(
     if (!world || world == NKWebKit::BundleScriptWorld::NormalWorld()) {
         world = NKWebKit::BundleScriptWorld::NormalWorld();
     }
-    auto& sheets = pageGroup->userStyleSheets;
+    auto& sheets = pageGroup->userContentController->userStyleSheets;
     for (auto it = sheets.begin(); it != sheets.end(); ) {
-        const auto* sheet = NKWebKit::Cast<NKWebKit::UserStyleSheet>(it->Get(), __func__);
+        const auto* sheet = it->Get();
         bool isNormal = (world == NKWebKit::BundleScriptWorld::NormalWorld());
         bool worldMatches = (sheet->scriptWorld.Get() == world) ||
                             (isNormal && sheet->scriptWorld.Get() == nullptr);
@@ -183,7 +183,7 @@ void APS5_VABI WKBundleRemoveAllUserContent(
     NKWebKit::Cast<NKWebKit::Bundle>(bundleRef, __func__);
     auto* pageGroup = NKWebKit::Cast<NKWebKit::PageGroup>(pageGroupRef, __func__);
     pageGroup->userContentController->userScripts.clear();
-    pageGroup->userStyleSheets.clear();
+    pageGroup->userContentController->userStyleSheets.clear();
 }
 
 void APS5_VABI WKBundleSetUserStyleSheetLocation(
