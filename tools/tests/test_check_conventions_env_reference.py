@@ -129,6 +129,13 @@ class EnvReferenceDiffTests(unittest.TestCase):
         head = {DOC: "| `APS5_DOCUMENTED` | presence |\n| `APS5_GONE` | presence | see `APS5_DOCUMENTED` |\n"}
         self.assertEqual(self.run_case(base, head), [])
 
+    def test_a_tool_read_is_checked_and_a_tool_fixture_is_not(self):
+        read = "import os\nvalue = os.environ.get('%s')\n"
+        findings = self.run_case({DOC: DOC_TEXT}, {"tools/reader.py": read % "ANYPS5_TOOL",
+                                                   "tools/tests/test_reader.py": read % "ANYPS5_FIXTURE"})
+        self.assertEqual([finding for finding in findings if "ANYPS5_FIXTURE" in str(finding)], [])
+        self.assertEqual(len([finding for finding in findings if "ANYPS5_TOOL" in str(finding)]), 1)
+
     def test_a_new_spaced_read_is_reported_at_its_line(self):
         base = {DOC: DOC_TEXT, SAMPLE: "int unrelated;\n"}
         head = {SAMPLE: base[SAMPLE] + 'auto value = !std::getenv \t("APS5_NEW_READ");\n'}

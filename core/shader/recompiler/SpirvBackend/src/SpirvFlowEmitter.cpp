@@ -225,6 +225,7 @@ bool EmitsSpannedBarrierInstruction(const SpirvEmitterState& state, const IrValu
         return true;
     }
     if (SharedAccessOf(op) != SharedAccess::None) return true;
+    if (state.waveStoreBarriers && op == IrOpcode::Waitcnt && inst.Flags<WaitcntFlags>().stores) return true;
     if (state.waveLdsScope == spv::ScopeWorkgroup && AddressOpcodeInfoOf(op).access != AddressAccess::None) return true;
     return false;
 }
@@ -1732,8 +1733,11 @@ void EmitControlNop(SpirvValueEmitContext& context) {
     EmitVoid(context);
 }
 
-void EmitWaitcnt(SpirvValueEmitContext& context) {
-    EmitVoid(context);
+void EmitWaitcnt(SpirvValueEmitContext& ctx, const IrValue& inst) {
+    auto& state = ctx.state;
+    if (!state.waveStoreBarriers || !inst.Flags<WaitcntFlags>().stores) return;
+    const auto semantics = spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsUniformMemoryMask | spv::MemorySemanticsImageMemoryMask;
+    state.module.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, semantics));
 }
 
 void EmitSendmsg(SpirvValueEmitContext& context) {

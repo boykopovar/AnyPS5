@@ -36,6 +36,7 @@ inline bool QueryBatchesNeedFence(VkDriverId driver) {
 
 class Buffer;
 class DeviceBuffer;
+class QueueSubmitter;
 
 class CommandState {
 public:
@@ -80,7 +81,7 @@ public:
     void SetViewport(const Context& context, const VkViewport& viewport);
     void SetScissor(const Context& context, const VkRect2D& scissor);
     void SetViewports(const Context& context, std::span<const VkViewport> viewports, std::span<const VkRect2D> scissors);
-    void SetDepthBias(const Context& context, float constant, float clamp, float slope);
+    void SetDepthBias(const Context& context, float constant, float clamp, float slope, VkDepthBiasRepresentationEXT representation = VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT);
     void SetDepthBounds(const Context& context, float minimum, float maximum);
     void SetCullMode(const Context& context, VkCullModeFlags mode);
     void SetFrontFace(const Context& context, VkFrontFace face);
@@ -108,6 +109,10 @@ private:
         std::uint32_t count;
         std::array<VkColorComponentFlags, 8> masks;
     };
+    struct DepthBiasFactors {
+        std::array<float, 3> factors;
+        VkDepthBiasRepresentationEXT representation;
+    };
     void wrote(std::uint32_t slots) { valid |= slots & trackable; overwritten |= slots; }
     template<typename TValue, typename TEqual, typename TEmit>
     void apply(Slot slot, TValue CommandState::*field, const TValue& value, TEqual equal, TEmit emit);
@@ -123,7 +128,7 @@ private:
     bool pipelineKnown = false;
     VkViewport viewport{};
     VkRect2D scissor{};
-    std::array<float, 3> depthBias{};
+    DepthBiasFactors depthBias{};
     std::array<float, 2> depthBounds{};
     VkCullModeFlags cullMode = 0;
     VkFrontFace frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
@@ -333,6 +338,7 @@ public:
         std::uint32_t queue = 0;
         bool indirect = false;
     };
+    static std::uint64_t CurrentWriterProgram();
     class WriterProgramScope {
     public:
         WriterProgramScope(std::uint64_t program, bool indirect);
@@ -471,6 +477,7 @@ public:
     void CountSamples();
     bool CountingSamples() const { return countingSamples; }
     bool CountsSamplesInSegments() const { return segmentMode(); }
+    bool CountsDraw(bool enabled) const { return countingSamples && (enabled || !segmentMode()); }
     bool RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress record, VkDeviceAddress arguments, std::span<const std::uint32_t, 10> rules);
     bool RecordChangedCopy(VkCommandBuffer commands, VkDeviceAddress result, VkDeviceAddress snapshot, VkDeviceAddress target, std::uint32_t dwords, VkDeviceAddress counter = 0);
     struct BoundWords {
@@ -480,7 +487,7 @@ public:
     bool RecordBoundChangedCopy(VkCommandBuffer commands, BoundWords result, BoundWords snapshot, BoundWords target, std::uint32_t dwords, VkBuffer counter = VK_NULL_HANDLE);
     std::uint64_t SamplesTotal();
     bool DumpSamples(VkDeviceAddress target, std::uint64_t address = 0, std::uint32_t blocks = 0xffffu);
-    void NoteSampledDraw(VkCommandBuffer commands);
+    void NoteSampledDraw(VkCommandBuffer commands, bool counted = true);
     void NoteDrawTraceToken(std::uint64_t token) noexcept;
     void NoteFaultToken(AgcDriver::FaultToken token) noexcept;
     bool QueuesSampleDumps() const;
@@ -877,6 +884,8 @@ private:
         std::uint64_t sequence;
         bool overwritten = false;
         const Batch* batch = nullptr;
+        std::uint32_t queue = 0;
+        std::uint64_t stamp = 0;
     };
     struct SampleSegment {
         std::shared_ptr<void> pool;
@@ -889,6 +898,9 @@ private:
         std::uint64_t sampleBatch = 0;
         std::vector<SampleSegment> foldedSamples;
         VkCommandBuffer commands = VK_NULL_HANDLE;
+        QueueSubmitter* submitter = nullptr;
+        std::uint64_t submitPosition = 0;
+        VkResult submitResult = VK_SUCCESS;
         CommandState graphicsState;
         VkFence fence = VK_NULL_HANDLE;
         std::vector<std::shared_ptr<void>> kept;
@@ -965,6 +977,7 @@ private:
         std::uint32_t completionStoreCount = 0;
         // Write-back completions (OnComplete), likewise.
         std::uint32_t writeBackCompletionCount = 0;
+        std::shared_ptr<std::atomic<bool>> cpuWork;
         // The ranges of the completion labels also stored on the GPU, and whether each entered the
         // pending count (NoteWrittenBack counts one the first time a write-back overlaps it).
         struct CompletionLabel {
@@ -1184,10 +1197,15 @@ private:
     bool signaled(const Batch& batch) const;
     // Rebuilds the lock-free snapshot of pending writes from open, inFlight and finishing.
     void publishPendingWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> additions = {}) const;
+    void publishSettleState() const;
+    void publishSubmitted(const Batch& batch) const;
+    void noteOpenWrite(std::uint64_t address, std::uint64_t end) const;
+    void noteOpenWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
+    static void markCpuWork(Batch& batch);
     // Appends one range to the open batch; returns whether the snapshot must be rebuilt for it.
     // `ownLabel`: the range is a label's own store (NoteLabel, AfterCompletions), which does not
     // overwrite the table entries it covers; any other range flags them (table mutex, briefly).
-    bool noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel = false, int value = -1, std::int64_t word = -1);
+    bool noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel = false, int value = -1, std::int64_t word = -1, bool openNote = true);
     void notePendingRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, int value);
     std::uint64_t newestNote(std::uint64_t address, std::size_t bytes, bool reach) const;
     // Appends one range to `batch` (open or in flight) and publishes the snapshot if needed.
@@ -1207,6 +1225,7 @@ private:
     std::optional<LabelHit> lookupLabel(std::uint64_t address, std::size_t bytes, std::uint64_t afterStamp, LabelRefusal* refusal) const;
     bool storedBytesLocked(std::uint64_t address, std::span<std::byte> bytes) const;
     OwnLabel unlandedOwnLabel(std::uint64_t address, std::size_t bytes, std::uint32_t queue) const;
+    std::optional<LabelEntry> wideLabelDword(std::uint64_t dword) const;
     // Whether the in-flight batch with that serial has not signaled its fence (false when it is
     // not in flight any more): what makes a wait for it a real GPU wait (ThreadHookWaits).
     bool unsignaled(std::uint64_t serial) const;

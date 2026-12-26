@@ -175,6 +175,7 @@ target_sources(libSceIcu PRIVATE FilteredNormalizerChecks.cpp)
 target_sources(libSceIcu PRIVATE Normalizer2Factories.cpp)
 target_sources(libSceIcu PRIVATE Normalizer2ImplSpans.cpp)
 target_sources(libSceIcu PRIVATE NormalizerObject.cpp)
+target_sources(libSceIcu PRIVATE NormalizationObjects.cpp)
 
 if(BUILD_TESTING)
     add_test_executable(guest_icu_utc_time_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/UtcTime.cpp)
@@ -1156,10 +1157,12 @@ set(ICU_RECOVERED_SOURCES
     DateFormat.cpp
     DateIntervalFormat.cpp
     DateTimePatternGenerator.cpp
+    DateTimePatternGeneratorBackend.cpp
     FieldPositionIterator.cpp
     FormattedValue.cpp
     FormattedValueBackend.cpp
     Idna.cpp
+    IdnaBackend.cpp
     ListFormatter.cpp
     ListFormatterBackend.cpp
     LocaleDisplayNames.cpp
@@ -1244,6 +1247,20 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_plural_rules_behavior PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_icu_plural_rules_behavior PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+    add_test_executable(guest_icu_date_time_pattern_generator_behavior_tests
+                        ${CMAKE_CURRENT_SOURCE_DIR}/tests/DateTimePatternGeneratorBehavior.cpp)
+    target_include_directories(guest_icu_date_time_pattern_generator_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_date_time_pattern_generator_behavior_tests PRIVATE libSceIcu icu_common)
+    configure_windows_unwind(guest_icu_date_time_pattern_generator_behavior_tests)
+    add_test(NAME guest_icu_date_time_pattern_generator_behavior COMMAND guest_icu_date_time_pattern_generator_behavior_tests)
+    add_test(NAME guest_icu_date_time_pattern_generator_behavior_data COMMAND guest_icu_date_time_pattern_generator_behavior_tests
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata"
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/currdata/src/main/resources/com/ibm/icu/impl/data/icudata/curr")
+    set_tests_properties(guest_icu_date_time_pattern_generator_behavior guest_icu_date_time_pattern_generator_behavior_data PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_date_time_pattern_generator_behavior guest_icu_date_time_pattern_generator_behavior_data PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
     add_test_executable(guest_icu_relative_date_time_formatter_behavior_tests
@@ -1785,6 +1802,16 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_converter_ccsid PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_icu_converter_ccsid PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+    add_test_executable(guest_icu_normalization_objects_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/NormalizationObjects.cpp)
+    target_include_directories(guest_icu_normalization_objects_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_normalization_objects_tests PRIVATE libSceIcu libc libkernel)
+    configure_windows_unwind(guest_icu_normalization_objects_tests)
+    add_test(NAME guest_icu_normalization_objects COMMAND guest_icu_normalization_objects_tests)
+    set_tests_properties(guest_icu_normalization_objects PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_normalization_objects PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()

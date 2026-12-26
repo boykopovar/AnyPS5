@@ -261,6 +261,7 @@ void gcnBufferFormatTests() {
     const std::uint32_t word3 = 0x00000facu | (7u << 12u) | (14u << 15u) | (7u << 27u);
     Require(ShaderRecompiler::GcnBufferWord3(16u << 16u, word3) == (0x00000facu | (77u << 12u) | (1u << 28u)), "a strided GCN V# must check its index range");
     Require(ShaderRecompiler::GcnBufferWord3(0u, word3) == (0x00000facu | (77u << 12u) | (3u << 28u)), "a GCN V# without a stride must check its byte range");
+    Require(ShaderRecompiler::GcnBufferWord3(16u << 16u, word3 | (3u << 19u)) == (0x00000facu | (77u << 12u) | (3u << 19u) | (1u << 28u)), "a GCN V# must keep its swizzle element size");
 }
 
 void convertedDccClearTests() {
@@ -1120,6 +1121,8 @@ void RunTextureFormatTests() {
 
     Require(ResolveTextureFormat(141) == VK_FORMAT_D24_UNORM_S8_UINT, "format 141 must resolve to D24_UNORM_S8_UINT");
     Require(BytesPerElement(141) == 4u, "format 141 must be four bytes wide");
+    Require(SampledTextureFormat(Context{}, 141) == VK_FORMAT_R32G32_SFLOAT, "format 141 must sample as its depth and stencil in two float channels");
+    Require(TextureComponentChannel(141, VK_COMPONENT_SWIZZLE_R) == VK_COMPONENT_SWIZZLE_R && TextureComponentChannel(141, VK_COMPONENT_SWIZZLE_G) == VK_COMPONENT_SWIZZLE_G && TextureComponentChannel(141, VK_COMPONENT_SWIZZLE_B) == VK_COMPONENT_SWIZZLE_R && TextureComponentChannel(141, VK_COMPONENT_SWIZZLE_A) == VK_COMPONENT_SWIZZLE_G, "format 141 must repeat its two channels in z and w");
     Require(FindGuestTextureFormat(VK_FORMAT_D24_UNORM_S8_UINT, 4) == 141u, "format 141 must look up from D24_UNORM_S8_UINT");
     Require(ShaderRecompiler::SampledTextureNumericClass(ShaderRecompiler::IrBufferFormat::Format8_24UNorm) == ShaderRecompiler::IrTextureNumericClass::Float, "format 141 must sample as float");
 

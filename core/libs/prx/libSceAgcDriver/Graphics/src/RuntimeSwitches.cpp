@@ -19,6 +19,7 @@ constexpr std::size_t SwitchCount = static_cast<std::size_t>(RuntimeSwitch::Coun
 
 constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_BARRIER_BATCH",
+    "APS5_NO_EPOCH_PROOFS",
     "APS5_NO_GUARD_SPANS",
     "APS5_ARM_RESIDENT",
     "APS5_NO_OWNED_DRAW_INPUTS",
@@ -51,6 +52,7 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_PENDING_WRITE_BLOCKS",
     "APS5_VERIFY_PENDING_WRITE_BLOCKS",
     "APS5_NO_SNAPSHOT_DIGEST",
+    "APS5_ASYNC_SUBMIT",
     "APS5_NO_DIGEST_ALIAS_MEMO",
     "APS5_NO_RESIDENT_RANGES",
     "APS5_NO_HASHED_RECORD_INDICES",
@@ -61,13 +63,16 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_KEEP_INPUT_MIRRORS",
     "APS5_NO_HTILE_HIZ_AFTER_STATE",
     "APS5_NO_PARALLEL_TABLE_COMPARE",
+    "APS5_NO_TABLE_COMPARE_SKIP",
 };
 
 struct SwitchValues {
     std::array<std::atomic<bool>, SwitchCount> set{};
+    std::array<std::atomic<bool>, SwitchCount> profile{};
     SwitchValues() {
         const std::array<bool, SwitchCount> environment{
             std::getenv("APS5_NO_BARRIER_BATCH") != nullptr,
+            std::getenv("APS5_NO_EPOCH_PROOFS") != nullptr,
             std::getenv("APS5_NO_GUARD_SPANS") != nullptr,
             std::getenv("APS5_ARM_RESIDENT") != nullptr,
             std::getenv("APS5_NO_OWNED_DRAW_INPUTS") != nullptr,
@@ -100,6 +105,7 @@ struct SwitchValues {
             std::getenv("APS5_NO_PENDING_WRITE_BLOCKS") != nullptr,
             std::getenv("APS5_VERIFY_PENDING_WRITE_BLOCKS") != nullptr,
             std::getenv("APS5_NO_SNAPSHOT_DIGEST") != nullptr,
+            std::getenv("APS5_ASYNC_SUBMIT") != nullptr,
             std::getenv("APS5_NO_DIGEST_ALIAS_MEMO") != nullptr,
             std::getenv("APS5_NO_RESIDENT_RANGES") != nullptr,
             std::getenv("APS5_NO_HASHED_RECORD_INDICES") != nullptr,
@@ -110,6 +116,7 @@ struct SwitchValues {
             std::getenv("APS5_KEEP_INPUT_MIRRORS") != nullptr,
             std::getenv("APS5_NO_HTILE_HIZ_AFTER_STATE") != nullptr,
             std::getenv("APS5_NO_PARALLEL_TABLE_COMPARE") != nullptr,
+            std::getenv("APS5_NO_TABLE_COMPARE_SKIP") != nullptr,
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }
@@ -196,6 +203,15 @@ bool Set(RuntimeSwitch id) {
 
 void Assign(RuntimeSwitch id, bool set) {
     Values().set.at(static_cast<std::size_t>(id)).store(set, std::memory_order_relaxed);
+}
+
+void AssignFromProfile(RuntimeSwitch id) {
+    Values().profile.at(static_cast<std::size_t>(id)).store(true, std::memory_order_relaxed);
+    Assign(id, true);
+}
+
+bool SetByProfile(RuntimeSwitch id) {
+    return Values().profile.at(static_cast<std::size_t>(id)).load(std::memory_order_relaxed);
 }
 
 std::optional<RuntimeSwitch> Find(std::string_view name) {
@@ -300,18 +316,31 @@ AbState& Ab() {
         const bool rotate = std::getenv("APS5_AB_ROTATE") != nullptr;
         if (ab != nullptr) {
             created->schedule.emplace(AbSchedule::Parse(ab, start != nullptr ? start : "", settle != nullptr ? settle : "", rotate));
-            for (std::size_t index = 0; index < SwitchCount; ++index) created->environment[index] = RuntimeSwitches::Set(static_cast<RuntimeSwitch>(index));
+            for (std::size_t index = 0; index < SwitchCount; ++index) created->environment[index] = std::getenv(SwitchNames[index]) != nullptr;
         }
         return created;
     }();
     return *state;
 }
 
+bool Baseline(const AbState& state, RuntimeSwitch id) {
+    return state.environment[static_cast<std::size_t>(id)] || RuntimeSwitches::SetByProfile(id);
+}
+
+std::string ProfileBaseline(const AbState& state) {
+    std::string text;
+    for (const auto id : state.schedule->Settings().switches) {
+        if (state.environment[static_cast<std::size_t>(id)] || !RuntimeSwitches::SetByProfile(id)) continue;
+        text += std::string(text.empty() ? "" : ", ") + RuntimeSwitches::Name(id) + " set";
+    }
+    return text;
+}
+
 std::string SwitchSettings(const AbState& state, std::size_t arm) {
     const auto& config = state.schedule->Settings();
     std::string text;
     for (const auto id : config.switches) {
-        const bool set = state.environment[static_cast<std::size_t>(id)] != InArm(config.arms[arm], id);
+        const bool set = Baseline(state, id) != InArm(config.arms[arm], id);
         text += std::string(text.empty() ? "" : ", ") + RuntimeSwitches::Name(id) + (set ? " set" : " unset");
     }
     return text;
@@ -342,9 +371,10 @@ std::vector<std::string> AbAtPresent(std::uint64_t present, double seconds) {
             std::string header = text;
             if (config.rotate) header += ", the arm order rotates by one at every cycle of " + std::to_string(config.arms.size()) + " phases";
             for (std::size_t index = 0; index < config.arms.size(); ++index) header += "; " + config.arms[index].name + ": " + SwitchSettings(state, index);
+            if (const auto profiled = ProfileBaseline(state); !profiled.empty()) header += "; set by a profile in arm A: " + profiled;
             lines.emplace_back(header + "\n");
         }
-        for (const auto id : config.switches) RuntimeSwitches::Assign(id, state.environment[static_cast<std::size_t>(id)] != InArm(config.arms[step.arm], id));
+        for (const auto id : config.switches) RuntimeSwitches::Assign(id, Baseline(state, id) != InArm(config.arms[step.arm], id));
         std::snprintf(text, sizeof(text), "[ab] phase %s %llu begins at present %llu (t %.3f s): %s\n", config.arms[step.arm].name.c_str(), static_cast<unsigned long long>(step.phase), static_cast<unsigned long long>(present), seconds, SwitchSettings(state, step.arm).c_str());
     } else {
         std::snprintf(text, sizeof(text), "[ab] phase %s %llu settled at present %llu (t %.3f s)\n", config.arms[step.arm].name.c_str(), static_cast<unsigned long long>(step.phase), static_cast<unsigned long long>(present), seconds);
