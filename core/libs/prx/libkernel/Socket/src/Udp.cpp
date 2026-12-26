@@ -177,6 +177,7 @@ struct Socket : KernelSocketPoll::NativeOwner {
     std::deque<Passage> passages;
     std::uint64_t sentUnits = 0;
     std::uint64_t receivedUnits = 0;
+    mutable std::mutex receiveOrder;
     mutable ArrivalCount arrivals;
     mutable std::atomic<std::uint64_t> unsizedReceives{0};
     mutable std::atomic<std::uint64_t> refusedSends{0};
@@ -227,12 +228,30 @@ struct Socket : KernelSocketPoll::NativeOwner {
     }
 #endif
 };
+#ifdef _WIN32
+bool StreamIdle(const Socket& socket) {
+    WSAPOLLFD entry{};
+    entry.fd = socket.value;
+    entry.events = POLLRDNORM;
+    sockaddr_storage peer{};
+    socklen_t size = sizeof(peer);
+    return WSAPoll(&entry, 1, 0) == 0 && ::getpeername(socket.value, reinterpret_cast<sockaddr*>(&peer), &size) == 0;
+}
+template <typename TReceive>
+auto ReceiveInOrder(const Socket& socket, TReceive receive) {
+    if (socket.type != 1) return receive();
+    const std::lock_guard order(socket.receiveOrder);
+    if (!StreamIdle(socket)) return receive();
+    WSASetLastError(WSAEWOULDBLOCK);
+    return decltype(receive()){-1};
+}
+#endif
 template <typename TReceive>
 auto CountReceive(const Socket& socket, int flags, TReceive receive) {
 #ifdef _WIN32
     if ((flags & GuestPeek) != 0) return receive();
     ArrivalCount::Transfer transfer(socket.arrivals);
-    const auto result = receive();
+    const auto result = ReceiveInOrder(socket, receive);
     EdgeWatch::RunRaceHook();
     if (result > 0) transfer.Took(static_cast<std::uint64_t>(result));
     else if (socket.type != 1 && (result == 0 || WSAGetLastError() == WSAEMSGSIZE)) socket.unsizedReceives.fetch_add(1);
@@ -1591,13 +1610,12 @@ bool StreamQueued(const Socket& socket) {
     unsigned long queued = 0;
     return ioctlsocket(socket.value, FIONREAD, &queued) == 0 && queued != 0;
 }
+bool NeverWaits(Socket& socket, int flags) {
+    std::lock_guard lock(socket.modeMutex);
+    return socket.options.nonblocking || (flags & GuestDontWait) != 0;
+}
 int AwaitLedgerData(Socket& socket, int flags, int receiver, bool remainder) {
-    bool nonblocking;
-    {
-        std::lock_guard lock(socket.modeMutex);
-        nonblocking = socket.options.nonblocking;
-    }
-    if (!remainder && (nonblocking || (flags & GuestDontWait) != 0)) return 35;
+    if (!remainder && NeverWaits(socket, flags)) return 35;
     if (const int waited = WaitForTransfer(socket, false, flags, receiver, remainder)) return waited;
     if (!ReadableNow(socket) && !ReceiveEnded(socket)) {
         NativePollDescriptor entry{};
@@ -1784,16 +1802,46 @@ bool ReceivesRest(const Socket& socket, int flags) {
 int FirstReceiveFlags(const Socket& socket, int flags) {
     return NativeReceiveFlags(ReceivesRest(socket, flags) ? flags & ~GuestWaitAll : flags, socket.type);
 }
+template <typename TReceive>
+std::int64_t ReceiveFirst(Socket& socket, int flags, int receiver, TReceive receive) {
+    std::int64_t received = CountReceive(socket, flags, receive);
+#ifdef _WIN32
+    while (received < 0 && WSAGetLastError() == WSAEWOULDBLOCK && !NeverWaits(socket, flags)) {
+        if (WaitForTransfer(socket, false, flags, receiver)) {
+            WSASetLastError(WSAEWOULDBLOCK);
+            break;
+        }
+        received = ReceiveEnded(socket) ? 0 : CountReceive(socket, flags, receive);
+    }
+#else
+    static_cast<void>(receiver);
+#endif
+    return received;
+}
+bool HungUp(const Socket& socket) {
+    NativePollDescriptor entry{};
+    entry.fd = socket.value;
+    entry.events = NativePollIn;
+#ifdef _WIN32
+    const int ready = WSAPoll(&entry, 1, 0);
+#else
+    const int ready = ::poll(&entry, 1, 0);
+#endif
+    return ready > 0 && (entry.revents & (POLLERR | POLLHUP)) != 0;
+}
 std::int64_t ReceiveRest(Socket& socket, char* buffer, std::int64_t received, std::uint64_t limit, int flags, int receiver) {
     if (received <= 0 || !ReceivesRest(socket, flags)) return received;
+    const int hostFlags = NativeReceiveFlags((flags & ~GuestWaitAll) | GuestDontWait, socket.type);
     while (static_cast<std::uint64_t>(received) < limit) {
+        if (WaitForTransfer(socket, false, flags, receiver, true) || ReceiveEnded(socket)) break;
+        const bool hungUp = HungUp(socket);
         int queued = 0;
-        if (WaitForTransfer(socket, false, flags, receiver, true) || ReceiveEnded(socket) || QueuedBytes(socket, queued) || queued == 0) break;
-        const auto more = CountReceive(socket, flags, [&] {
-            return ::recv(socket.value, buffer + received, static_cast<int>(limit - static_cast<std::uint64_t>(received)), FirstReceiveFlags(socket, flags));
+        if (QueuedBytes(socket, queued) || (hungUp && queued == 0)) break;
+        const std::int64_t more = CountReceive(socket, flags, [&] {
+            return ::recv(socket.value, buffer + received, static_cast<int>(limit - static_cast<std::uint64_t>(received)), hostFlags);
         });
-        if (more <= 0) break;
-        received += more;
+        if (more == 0 || (more < 0 && NativeError() != 35)) break;
+        if (more > 0) received += more;
     }
     return received;
 }
@@ -2937,7 +2985,7 @@ std::int64_t APS5_VABI recv_nid_postfix(int descriptor, void* buffer, std::uint6
         return received < 0 ? Fail(error) : received;
     }
 #endif
-    const auto first = CountReceive(*socket, flags, [&] {
+    const auto first = ReceiveFirst(*socket, flags, descriptor, [&] {
         return ::recv(socket->value, static_cast<char*>(buffer), static_cast<int>(limit), FirstReceiveFlags(*socket, flags));
     });
     const auto result = ReceiveRest(*socket, static_cast<char*>(buffer), first, limit, flags, descriptor);
@@ -3282,7 +3330,7 @@ std::int64_t APS5_VABI recvfrom_nid_postfix(int descriptor, void* buffer, std::u
         result = LedgerReceive(*socket, static_cast<char*>(buffer), limit, flags, descriptor, nullptr, false, error);
         if (result < 0) return Fail(error);
     } else {
-        result = CountReceive(*socket, flags, [&] {
+        result = ReceiveFirst(*socket, flags, descriptor, [&] {
             return ::recvfrom(socket->value, static_cast<char*>(buffer), static_cast<int>(limit),
                 FirstReceiveFlags(*socket, flags), reinterpret_cast<sockaddr*>(&native), &size);
         });
@@ -3787,7 +3835,7 @@ std::int64_t APS5_VABI recvmsg_nid_postfix(int descriptor, GuestMsghdr* message,
         } else
 #endif
         if (!shut) {
-            received = CountReceive(*socket, flags, [&] {
+            received = ReceiveFirst(*socket, flags, descriptor, [&] {
                 return ::recvfrom(socket->value, buffer.data(), static_cast<int>(buffer.size()),
                     FirstReceiveFlags(*socket, flags), reinterpret_cast<sockaddr*>(&native), &size);
             });

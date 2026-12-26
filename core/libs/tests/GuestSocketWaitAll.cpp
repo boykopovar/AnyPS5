@@ -1,6 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "SceTypes.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -37,11 +38,16 @@ constexpr std::chrono::milliseconds SplitDelay{60};
 constexpr std::chrono::milliseconds Prompt{1000};
 constexpr std::chrono::milliseconds RescueDelay{2000};
 constexpr std::chrono::milliseconds AmpleTimeout{15000};
+constexpr std::chrono::milliseconds SharedTimeout{500};
+constexpr std::size_t Readers = 8;
+constexpr std::size_t LargeRequest = 4096;
+constexpr std::size_t SharedStreams = 6;
+constexpr int SharedRounds = 3;
 constexpr std::chrono::seconds Limit{45};
 
 using Clock = std::chrono::steady_clock;
 
-static int failures = 0;
+static std::atomic<int> failures{0};
 
 static void Check(bool value, int line) {
     if (value) return;
@@ -297,6 +303,89 @@ static void DuplicateShutsAfterTheClose(int family) {
     Require(close_nid_postfix(copy) == 0);
 }
 
+struct Reader {
+    std::array<char, LargeRequest> buffer{};
+    std::int64_t result = 0;
+    int error = 0;
+    std::atomic<bool> done{false};
+    std::thread thread;
+
+    void Start(int descriptor, std::size_t size) {
+        thread = std::thread([this, descriptor, size] {
+            result = recv_nid_postfix(descriptor, buffer.data(), size, WaitAll);
+            error = *__error_nid_postfix();
+            done.store(true);
+        });
+    }
+    bool Began() { return done.load() || std::atomic_ref<char>(buffer[0]).load() != 0; }
+};
+
+static bool Await(const auto& reached) {
+    for (const auto deadline = Clock::now() + RescueDelay; !reached();) {
+        if (Clock::now() >= deadline) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+static int Queued(int descriptor) {
+    int queued = 0;
+    Require(ioctl_nid_postfix(descriptor, QueuedRequest, &queued) == 0);
+    return queued;
+}
+
+static bool AllDone(const std::array<Reader, Readers>& readers) {
+    return Await([&] { return std::ranges::all_of(readers, [](const Reader& reader) { return reader.done.load(); }); });
+}
+
+static void ReadersShareTheData(int family) {
+    Pair pair;
+    Connect(pair, family);
+    SetTimeout(pair.receiver, AmpleTimeout);
+    std::array<Reader, Readers> readers;
+    for (auto& reader : readers) reader.Start(pair.receiver, RequestSize);
+    for (std::size_t sent = 0; sent < Readers * RequestSize && Await([&] { return Queued(pair.receiver) == 0; }); ++sent) Send(pair.sender, "x", 1);
+    if (!AllDone(readers)) Require(shutdown_nid_postfix(pair.sender, ShutWrite) == 0);
+    for (auto& reader : readers) {
+        reader.thread.join();
+        *__error_nid_postfix() = reader.error;
+        Expect(reader.result, std::string(RequestSize, 'x'), reader.buffer.data(), "readers that take each other's bytes");
+    }
+}
+
+static void AReaderTakesTheLastByte(int family) {
+    Pair pair;
+    Connect(pair, family);
+    SetTimeout(pair.receiver, SharedTimeout);
+    std::array<Reader, Readers> readers;
+    for (auto& reader : readers) reader.Start(pair.receiver, LargeRequest);
+    std::int64_t sent = 0;
+    const auto send = [&] {
+        Send(pair.sender, "x", 1);
+        ++sent;
+    };
+    while (!std::ranges::all_of(readers, [](Reader& reader) { return reader.Began(); })) {
+        send();
+        static_cast<void>(Await([&] { return Queued(pair.receiver) == 0 || std::ranges::all_of(readers, [](Reader& reader) { return reader.Began(); }); }));
+    }
+    std::this_thread::sleep_for(SplitDelay);
+    send();
+    if (!AllDone(readers)) {
+        ++failures;
+        std::fprintf(stderr, "wait-all: a receive outlasted its timeout after another one took the byte it waited for\n");
+        Require(shutdown_nid_postfix(pair.sender, ShutWrite) == 0);
+    }
+    std::int64_t received = 0;
+    for (auto& reader : readers) {
+        reader.thread.join();
+        received += std::max<std::int64_t>(reader.result, 0);
+    }
+    const int left = Queued(pair.receiver);
+    if (received + left == sent) return;
+    ++failures;
+    std::fprintf(stderr, "wait-all: the readers got %lld of %lld bytes and left %d\n", static_cast<long long>(received), static_cast<long long>(sent), left);
+}
+
 static std::atomic<int> handled{0};
 
 static void APS5_VABI Handle(int, void*) {
@@ -357,6 +446,12 @@ int main() {
         DuplicateShutsAfterTheClose(family);
         SignalArrives(family, std::chrono::milliseconds(0));
         SignalArrives(family, AmpleTimeout);
+        ReadersShareTheData(family);
+        for (int round = 0; round < SharedRounds; ++round) {
+            std::array<std::thread, SharedStreams> streams;
+            for (auto& stream : streams) stream = std::thread(AReaderTakesTheLastByte, family);
+            for (auto& stream : streams) stream.join();
+        }
     }
     PeerResets();
     return failures == 0 ? 0 : 1;
