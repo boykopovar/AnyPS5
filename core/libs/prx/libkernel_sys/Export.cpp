@@ -427,6 +427,7 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
         if (!relative.empty() && *relative.begin() != "..") return GuestEinval;
     }
 #ifdef _WIN32
+    if (destinationExists && IsOtherHardLink_nid_no_patch(source, destination)) return 0;
     if (destinationExists && !sameFile && destinationIsDirectory) {
         error.clear();
         if (!fs::is_empty(destination, error)) {

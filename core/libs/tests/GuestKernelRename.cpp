@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <set>
 #include <string>
 #ifdef _WIN32
 #include <windows.h>
@@ -202,6 +203,21 @@ int main() {
     Require(rename_nid_postfix(renamed.string().c_str(), nullptr) == -1 && *__error_nid_postfix() == 14);
     Require(rename_nid_postfix("", renamed.string().c_str()) == -1 && *__error_nid_postfix() == 2);
     Require(rename_nid_postfix(renamed.string().c_str(), "") == -1 && *__error_nid_postfix() == 2);
+    const auto links = root / "links";
+    const auto firstLink = links / "first.txt";
+    const auto secondLink = links / "second.txt";
+    Require(std::filesystem::create_directory(links));
+    { std::ofstream stream(firstLink); stream << "linked"; }
+    std::filesystem::create_hard_link(firstLink, secondLink);
+#ifdef _WIN32
+    Require(rename_nid_postfix(firstLink.string().c_str(), (links / "FIRST.txt").string().c_str()) == 0);
+    std::set<std::string> linkNames;
+    for (const auto& entry : std::filesystem::directory_iterator(links)) linkNames.insert(entry.path().filename().string());
+    Require((linkNames == std::set<std::string>{"FIRST.txt", "second.txt"}));
+#endif
+    Require(rename_nid_postfix(firstLink.string().c_str(), secondLink.string().c_str()) == 0);
+    Require(std::filesystem::exists(firstLink) && std::filesystem::exists(secondLink));
+    Require(std::filesystem::hard_link_count(firstLink) == 2 && std::filesystem::equivalent(firstLink, secondLink));
     const auto dir = root / "dir";
     const auto file2 = root / "file2.txt";
     Require(std::filesystem::create_directory(dir));
