@@ -48,6 +48,24 @@ class PrepareInputTests(ReleaseNotesCase):
                 self.write_source(payload)
                 self.assertRejectedWithoutOutputs(f"duplicate JSON key.*{key}")
 
+    def test_nonstandard_json_numeric_constants_are_rejected_before_output_changes(self):
+        self.body.write_bytes(b"previous body")
+        self.full.write_bytes(b"previous full")
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            for check in (False, True):
+                with self.subTest(constant=constant, check=check):
+                    self.write_source(f'{{"body":"notes","nested":{{"value":{constant}}}}}')
+                    with self.assertRaisesRegex(ValueError, f"invalid JSON constant {constant}"):
+                        prepare_release_notes.prepare_notes(self.source, self.body, self.full, check=check)
+                    self.assertEqual(self.body.read_bytes(), b"previous body")
+                    self.assertEqual(self.full.read_bytes(), b"previous full")
+
+    def test_numeric_constant_spellings_in_text_and_finite_numbers_remain_valid(self):
+        self.write_source('{"body":"NaN Infinity -Infinity","nested":{"value":1.25}}')
+        prepare_release_notes.prepare_notes(self.source, self.body, self.full)
+        self.assertEqual(self.body.read_text(encoding="utf-8"), "NaN Infinity -Infinity")
+        self.assertEqual(self.full.read_text(encoding="utf-8"), "NaN Infinity -Infinity")
+
     def test_payload_must_be_an_object_with_a_body_field(self):
         for payload in ("[1]", '"notes"', '{"notes": "text"}'):
             with self.subTest(payload=payload):
@@ -437,6 +455,16 @@ class MainTests(ReleaseNotesCase):
         self.assertIn("distinct files", stderr)
         self.assertNotIn("Traceback", stderr)
         self.assertFalse(self.body.exists())
+
+    def test_nonstandard_json_numbers_exit_two_and_keep_existing_outputs(self):
+        self.body.write_bytes(b"previous body")
+        self.full.write_bytes(b"previous full")
+        self.write_source('{"body":"notes","metadata":{"count":NaN}}')
+        code, stdout, stderr = self.run_main(self.arguments("--check"))
+        self.assertEqual((code, stdout), (2, ""))
+        self.assertIn("invalid JSON constant NaN", stderr)
+        self.assertEqual(self.body.read_bytes(), b"previous body")
+        self.assertEqual(self.full.read_bytes(), b"previous full")
 
     def test_missing_required_option_is_a_usage_error(self):
         code, _, stderr = self.run_main(["--input", str(self.source)])
