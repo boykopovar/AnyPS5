@@ -982,6 +982,25 @@ void CheckRecordedNanRepairTarget() {
             "a malformed inline NaN repair field was accepted");
 }
 
+void CheckTargetRecordedBeforeFusedFma() {
+    using ShaderRecompiler::SpirvTarget;
+    bool gcnGuestShaders = false;
+    const auto without = [](PipelineInputTarget fields, std::string_view name) {
+        Require(std::erase_if(fields, [&](const auto& entry) { return entry.first == name; }) == 1u, "a target field was not recorded: " + std::string(name));
+        return fields;
+    };
+    const auto fields = PipelineInputTargetFields(SpirvTarget{});
+    SpirvTarget applyTo{};
+    applyTo.float16FusedFma = true;
+    const auto older = ApplyPipelineInputTarget(without(fields, "float16FusedFma"), applyTo, gcnGuestShaders);
+    Require(older.empty() && !applyTo.float16FusedFma, "a record made before the fused f16 FMA field was refused or kept the field: '" + older + "'");
+    Require(ApplyPipelineInputTarget(without(fields, "float16HostNans"), applyTo, gcnGuestShaders) == "incompatible: input missing: target float16HostNans",
+            "a record without the host NaN field was accepted");
+    auto malformed = fields;
+    std::ranges::find_if(malformed, [](const auto& entry) { return entry.first == "float16FusedFma"; })->second = 2u;
+    Require(ApplyPipelineInputTarget(malformed, applyTo, gcnGuestShaders) == "unreadable: malformed target float16FusedFma", "a malformed fused f16 FMA field was accepted");
+}
+
 int main() try {
     const auto root = std::filesystem::temp_directory_path() / ("anyps5-input-codec-" + std::to_string(std::random_device{}()));
     Require(std::filesystem::create_directory(root), "could not create the input store fixture");
@@ -1165,6 +1184,7 @@ int main() try {
     CheckReservedKindsRejected(root / "reserved-kinds");
     CheckPortableBatchAndBudget(root);
     CheckRecordedNanRepairTarget();
+    CheckTargetRecordedBeforeFusedFma();
     CheckBothFamilies(root);
     {
         std::ofstream out(file, std::ios::binary | std::ios::trunc);

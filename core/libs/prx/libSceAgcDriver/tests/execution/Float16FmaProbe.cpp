@@ -223,6 +223,10 @@ int main(int argc, char** argv) {
             narrow.maxWorkgroupSize[0] = AgcDriver::Float16FmaProbeThreads / 2u;
             for (const auto& small : {fewInvocations, narrow}) Require(AgcDriver::ProbeFloat16FusedFma(*device, small).compared == 0u, "f16 fma probe: it dispatched a workgroup above the device limits");
         }
+        if (target.maxWorkgroupInvocations < Threads || target.maxWorkgroupSize[0] < Threads) {
+            std::printf("f16 fma probe: skipped the execution comparison, the device runs no workgroup of %u invocations\n", Threads);
+            return VulkanTestSkipped;
+        }
         auto emulatedTarget = target;
         emulatedTarget.float16FusedFma = false;
         std::vector<std::uint32_t> withoutFma;
