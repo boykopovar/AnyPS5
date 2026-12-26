@@ -55,6 +55,7 @@ constexpr int ErrorThumbnailType = static_cast<int>(0x809D3019u);
 constexpr int ErrorDataCallback = static_cast<int>(0x809D301Bu);
 enum class SessionState { Idle, Ended };
 std::atomic<bool> g_initialized{false};
+std::atomic<bool> g_everInitialized{false};
 std::mutex g_sessionMutex;
 std::map<std::int32_t, SessionState> g_sessions;
 std::array<std::uint64_t, MaxExecution> g_sessionStarts{};
@@ -400,11 +401,13 @@ int APS5_VABI sceContentExportInit2(const ContentExportInitParam2* init_param) {
     if (localParam.reserved0 != 0 || localParam.reserved1 != 0) throw std::invalid_argument(std::string(__func__) + ": reserved fields are not zero");
     bool expected = false;
     if (!g_initialized.compare_exchange_strong(expected, true)) throw std::logic_error(std::string(__func__) + ": already initialized");
+    g_everInitialized.store(true);
     return 0;
 }
 
 int APS5_VABI sceContentExportFinish(std::int32_t expId) {
     std::lock_guard lock(g_sessionMutex);
+    if (!g_initialized.load() && !g_everInitialized.load()) return ErrorNotInitialized;
     RequireSession(__func__, expId);
     g_sessions.erase(expId);
     return 0;
@@ -525,6 +528,7 @@ int APS5_VABI sceContentExportInit(const ContentExportInitParam* param) {
     if (localParam.mallocFunc == nullptr || localParam.freeFunc == nullptr) throw std::invalid_argument(std::string(__func__) + ": missing allocator functions");
     bool expected = false;
     if (!g_initialized.compare_exchange_strong(expected, true)) throw std::logic_error(std::string(__func__) + ": already initialized");
+    g_everInitialized.store(true);
     return 0;
 }
 
@@ -575,6 +579,7 @@ int APS5_VABI sceContentExportGetProgress(std::int32_t expId) {
 
 int APS5_VABI sceContentExportCancel(std::int32_t expId) {
     std::lock_guard lock(g_sessionMutex);
+    if (!g_initialized.load() && !g_everInitialized.load()) return ErrorNotInitialized;
     RequireSession(__func__, expId);
     return ErrorInvalidState;
 }
