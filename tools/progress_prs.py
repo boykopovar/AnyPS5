@@ -178,6 +178,7 @@ def dependencies_blocked(pr, excluded):
 
 
 def measure(root, commit):
+    previous_prx = progress.PRX
     with tempfile.TemporaryDirectory(prefix="anyps5-open-pr-progress-") as directory:
         tree = Path(directory) / "tree"
         git(root, "worktree", "add", "--detach", str(tree), commit)
@@ -185,6 +186,7 @@ def measure(root, commit):
             progress.PRX = tree / "core" / "libs" / "prx"
             libraries = progress.collect_libraries()
         finally:
+            progress.PRX = previous_prx
             git(root, "worktree", "remove", "--force", str(tree), check=False)
     return {key: libraries[key] for key in ("done", "total", "percent")}
 
