@@ -451,24 +451,36 @@ bool admitTexture(TextureCache& cache, const TextureKey& key, std::uint32_t inco
     const bool scan = incoming != 0 && present != 0;
     const bool firstUse = scan && !cache.firstUses.contains(key);
     const auto ceiling = budget + budget / 4u;
-    std::size_t skippedViews = 0;
+    std::size_t skipped = 0;
     while (!cache.entries.empty() && (cache.bytes + incoming > budget || allocationOver())) {
         const auto back = std::prev(cache.entries.end());
         const bool over = cache.bytes + incoming > ceiling;
         const bool countOver = allocationOver();
         const bool hardOver = over || countOver;
-        const bool inFrame = firstUse ? back->present + 1u >= present : back->present == present;
+        const bool inFrame = present != 0 && (firstUse ? back->present + 1u >= present : back->present == present);
         if (scan && !hardOver && inFrame && (recent.count() == 0 || now - back->used < recent)) {
             cache.firstUses.insert(key);
             ++cache.counts.uncached;
             return false;
         }
         const bool freeView = back->accounted == 0;
-        const bool keep = freeView || (!hardOver && back->texture.use_count() > 1);
-        if (freeView && hardOver) {
-            if (skippedViews >= cache.entries.size()) break;
+        const bool held = back->texture.use_count() > 1;
+        if (countOver && !over && (inFrame || held)) {
+            if (skipped >= cache.entries.size()) return false;
             cache.entries.splice(cache.entries.begin(), cache.entries, back);
-            ++skippedViews;
+            ++skipped;
+            ++cache.passed;
+            ++cache.counts.passed;
+            continue;
+        }
+        const bool keep = freeView || (!hardOver && held);
+        if (freeView && hardOver) {
+            if (skipped >= cache.entries.size()) {
+                if (countOver) return false;
+                break;
+            }
+            cache.entries.splice(cache.entries.begin(), cache.entries, back);
+            ++skipped;
             ++cache.counts.passed;
             continue;
         }
@@ -482,7 +494,7 @@ bool admitTexture(TextureCache& cache, const TextureKey& key, std::uint32_t inco
             eraseTexture(cache, back);
             ++cache.counts.evicted;
         }
-        skippedViews = 0;
+        skipped = 0;
     }
     return true;
 }
@@ -1803,7 +1815,8 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         if (entry.bytes.size() > SnapshotCompareBytes && (entry.generation != 0 || entry.untracked[0] != 0)) parkSnapshot(cache, entry.bytes);
         counters.snapshots.fetch_add(1, std::memory_order_relaxed);
     }
-    entry.allocations = entry.texture->AllocationBytes() != 0 ? 1u : 0u;
+    const auto* owner = entry.texture->Owner();
+    entry.allocations = owner != nullptr && (owner->allocation ? !owner->allocation.Slab() : owner->memory != VK_NULL_HANDLE) ? 1u : 0u;
     const auto budget = sampledBudget(context, cache);
     auto texture = entry.texture;
     const auto madeRecord = [&] {
