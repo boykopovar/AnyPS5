@@ -2260,7 +2260,6 @@ public:
             static_cast<void>(mirrorPlane.storage->Refresh());
         }
         unitGeneration.assign(unitGeneration.size(), generation);
-        unloadedPlanes &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
         const auto mirror = mirrorPlane.storage;
         static const bool fromAlias = std::getenv("APS5_NO_DEPTH_FROM_ALIAS") == nullptr;
         if (fromAlias && StoresUnits(*mirror)) {
@@ -2279,6 +2278,7 @@ public:
                     const auto rects = writer->UnitRects(units);
                     copyPlane(mirrorPlane, writer, false, false, true, &rects);
                 }
+                unloadedPlanes &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
                 written = ++depthWrites;
                 return;
             }
@@ -2291,6 +2291,7 @@ public:
             copyPlane(mirrorPlane, mirror, false, false, true);
         }
         commitGuestSnapshot(changed, observed);
+        unloadedPlanes &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
         written = ++depthWrites;
     }
 
@@ -3807,6 +3808,7 @@ PlaneOwners& stencilOwners() {
 bool mirrorable(const DepthTarget& target);
 GuestTextureResource mirrorResource(const DepthTarget& target);
 GuestTextureResource stencilResource(const DepthTarget& target);
+std::uint32_t planeSliceXor(const GuestTextureResource& resource, std::uint32_t slice);
 void storePlane(DepthSurface& surface, VkImageAspectFlagBits aspect);
 
 bool samePlaneLayout(const DepthSurface& owner, const DepthSurface& surface, VkImageAspectFlagBits aspect) {
@@ -3912,6 +3914,13 @@ DepthSurface* stencilSlice(VkDevice device, std::uint64_t address, const DepthTa
     const auto& target = owner->target;
     if (target.samples != 1u || target.stencilAddress == 0 || target.stencilAddress != address || target.extent.width != base.extent.width || target.extent.height != base.extent.height || !HasStencil(owner->hostFormat)) return nullptr;
     return owner;
+}
+
+bool readsPlaneLayout(const DepthSurface& surface, const GuestTextureResource& resource, std::uint32_t layer, VkImageAspectFlagBits aspect) {
+    const bool stencil = aspect == VK_IMAGE_ASPECT_STENCIL_BIT;
+    if (stencil ? !surface.StencilMirrorable() : !mirrorable(surface.target)) return true;
+    const auto plane = stencil ? stencilResource(surface.target) : mirrorResource(surface.target);
+    return plane.pipeBankXor == (resource.pipeBankXor ^ planeSliceXor(plane, layer));
 }
 
 void settlePendingHtileClear(const Context& context, std::uint64_t address) {
@@ -6993,6 +7002,8 @@ std::shared_ptr<Texture> DepthSurfaceTexture(const Context& context, std::span<c
     if (found == nullptr) return nullptr;
     const auto& base = found->target;
     const bool stencil = base.stencilAddress != 0 && resource.baseAddress == base.stencilAddress;
+    const auto aspect = stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (!readsPlaneLayout(*found, resource, 0, aspect)) return nullptr;
     if (base.samples != 1u && resource.dimension != TextureDimension::k2DMsaa && found->samplingActive && !depthCopySourceActive) {
         found->PublishForGuestRead();
         return nullptr;
@@ -7062,6 +7073,7 @@ std::shared_ptr<Texture> DepthSurfaceTexture(const Context& context, std::span<c
         const auto address = viewedAddress + geometry.GuestLayerOffset(layer);
         auto* slice = stencil ? stencilSlice(context.device, address, base) : depthSlice(context.device, address, base);
         if (slice != nullptr) {
+            if (!readsPlaneLayout(*slice, viewed, layer, aspect)) return nullptr;
             if (stencil && slice != found && slice->StencilMirrorable()) slice->SyncStencilFromMemory(stencilResource(slice->target));
             slice->ApplyFastClear();
             slices.push_back({slice->image, slice->layer, drawn(slice) ? 0u : slice->written, slice->hostFormat, !stencil && fallbackDepthFormat(base.format, slice->hostFormat)});
@@ -7391,7 +7403,12 @@ std::shared_ptr<StorageTexture> layeredDepthStorage(const Context& context, Dept
     const bool d16 = target.format == VK_FORMAT_D16_UNORM || target.format == VK_FORMAT_D16_UNORM_S8_UINT;
     const auto bytesPerTexel = d16 ? 2u : 4u;
     surface.RequireStorable(resource);
-    Require(!DescribeSurface(resource).levelMajor, "depth planes of a PS4 layered surface with several mip levels (stored level by level) are not implemented");
+    const auto geometry = DescribeSurface(resource);
+    Require(!geometry.levelMajor, "depth planes of a PS4 layered surface with several mip levels (stored level by level) are not implemented");
+    for (auto layer = resource.baseArray; layer < layers; ++layer) {
+        const auto* slice = depthSlice(context.device, resource.baseAddress + geometry.GuestLayerOffset(layer), target);
+        if (slice != nullptr && !readsPlaneLayout(*slice, resource, layer, VK_IMAGE_ASPECT_DEPTH_BIT)) return nullptr;
+    }
     const std::tuple key{context.device, resource.baseAddress, resource.width, resource.height, layers, resource.format, static_cast<int>(resource.tileMode), static_cast<int>(resource.dimension), resource.baseArray, resource.pipeBankXor, target.format};
     auto found = layeredStorages().find(key);
     if (found == layeredStorages().end()) found = layeredStorages().emplace(key, std::make_unique<LayeredDepthStorage>(context, resource, target, bytesPerTexel, resource.baseArray, layers)).first;
@@ -7419,6 +7436,7 @@ std::shared_ptr<StorageTexture> DepthSurfaceStorage(const Context& context, std:
     }
     auto& surface = *found;
     const bool stencil = surface.target.stencilAddress != 0 && surface.target.stencilAddress == resource.baseAddress;
+    if (!readsPlaneLayout(surface, resource, 0, stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT)) return nullptr;
     if (stencil || resource.dimension != TextureDimension::k2DArray || (resource.baseArray == 0 && resource.depthOrLastArray == 0)) return surface.Storage(words, resource, mip);
     if (!surface.StorageViewMatches(words, resource)) return nullptr;
     return layeredDepthStorage(context, surface, ViewedArrayWindow(resource, true), mip);
