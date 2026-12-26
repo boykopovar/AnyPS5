@@ -65,6 +65,8 @@ struct FrameRangeAccess {
 };
 
 struct FrameMemoryChunk {
+    static constexpr std::uint32_t NoAccess = 0x01;
+
     FrameMemoryKind kind = FrameMemoryKind::Range;
     FrameRangeKind rangeKind = FrameRangeKind::Watched;
     std::uint32_t protection = 0;
@@ -77,7 +79,6 @@ struct FrameMemoryChunk {
     std::uint64_t offset = 0;
 
     bool UnreadAtStart() const {
-        constexpr std::uint32_t NoAccess = 0x01;
         constexpr std::uint32_t ExecuteOnly = 0x10;
         constexpr std::uint32_t Guarded = 0x100;
         const auto page = protection & 0xffu;

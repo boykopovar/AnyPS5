@@ -2756,6 +2756,8 @@ bool testReadTrappedPages(const std::filesystem::path& directory, bool deferred)
             const auto last = lastRecorded(reader, at);
             if (last) throw std::runtime_error("a read-trapped byte whose store was deferred is " + describeRecorded(last) + ", not left unreadable");
         }
+        const auto contents = unreadContents(reader, {});
+        if (contents.unread != Size) throw std::runtime_error("a replay counts " + std::to_string(contents.unread) + " bytes that could not be read at the start, not the " + std::to_string(Size) + " whose store was deferred");
         if (reader.Header().find("\"unreadable_bytes\":" + std::to_string(Size)) == std::string::npos) throw std::runtime_error("the capture header does not count the read-trapped pages whose store was deferred as unreadable: " + reader.Header());
         return true;
     }
