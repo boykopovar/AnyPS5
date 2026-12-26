@@ -777,6 +777,45 @@ void testIndirectDraw() {
     expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x280, 0x280, 0x280 | (1u << 30u), 5, low(&countValue), 0x10000, 20, 0}), 0); }, "invalid indirect draw count address");
 }
 
+void testMultiDrawStartIndex() {
+    alignas(4) std::array<std::uint16_t, 8> indices{};
+    alignas(16) std::array<std::uint32_t, 15> records{3, 1, 4, 11, 12, 3, 1, 1, 13, 14, 3, 1, 5, 15, 16};
+    AgcDriver::QueueState state;
+    state.indexBase = reinterpret_cast<std::uintptr_t>(indices.data());
+    state.indexBufferSize = static_cast<std::uint32_t>(indices.size());
+    state.indexType = 0;
+    state.drawIndirectBase = reinterpret_cast<std::uintptr_t>(records.data());
+    const auto build = [&](std::uint64_t modifier) {
+        std::array<std::uint32_t, 16> words{};
+        CommandBuffer buffer{};
+        buffer.bottom = buffer.cursor_up = words.data();
+        buffer.top = buffer.cursor_down = words.data() + words.size();
+        sceAgcDcbDrawIndexIndirectMulti(&buffer, 0, 0, 3, nullptr, 20, modifier);
+        return std::vector<std::uint32_t>(words.begin() + 3, words.begin() + 13);
+    };
+    const auto packet = build(2);
+    const auto message = validationMessage(packet, 0);
+    if (!message.empty()) throw std::runtime_error("a built indexed multi draw that names a start-index register was refused: " + message);
+    const auto draw = AgcDriver::Pm4::ResolveDraw(packet, state);
+    check(draw.indirect->startIndexEnabled && draw.indirect->startIndexLocation == 0x8cu, "an indexed multi draw did not decode its start-index register");
+    check(draw.indirect->baseVertexLocation == 0x280u && draw.indirect->startInstanceLocation == 0x280u && draw.indirect->drawIndexLocation == 0x280u && !draw.indirect->drawIndexEnabled && !draw.indirect->countIndirect && draw.indirect->count == 3, "a start-index register changed the other fields of an indexed multi draw");
+    for (std::uint32_t record = 0; record < 3; ++record) check(AgcDriver::Pm4::ReadDrawArguments(*draw.indirect, record).firstVertexOrIndex == records[record * 5 + 2], "an indexed multi draw read the wrong start index");
+    const auto plain = AgcDriver::Pm4::ResolveDraw(build(0), state);
+    check(!plain.indirect->startIndexEnabled && plain.indirect->startIndexLocation == 0x280u, "an indexed multi draw without modifier bit 1 decoded a start-index write");
+    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x00210280u, 0x280, 0x10000280u, 3, 0, 0, 20, 0}), 0); }, "register location");
+    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x008c0280u, 0x10000280u, 0x280, 3, 0, 0, 20, 0}), 0); }, "start-index location");
+    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x008c0280u, 0x280, 0x20000280u, 3, 0, 0, 20, 0}), 0); }, "control bits");
+    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x2c, {0, 0x008c0280u, 0x280, 0x280, 3, 0, 0, 16, 2}), 0); }, "start-index location");
+    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x2c, {0, 0x280, 0x280, 0x10000280u, 3, 0, 0, 16, 2}), 0); }, "control bits");
+    ShaderRecompiler::SetGcnGuestShaders(true);
+    struct Restore {
+        ~Restore() { ShaderRecompiler::SetGcnGuestShaders(false); }
+    } restore;
+    AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x4c, 0x280, 0x280, 3, 0, 0, 20, 0}), 0);
+    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x008c0280u, 0x280, 0x280, 3, 0, 0, 20, 0}), 0); }, "start-index location");
+    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x280, 0x280, 0x10000280u, 3, 0, 0, 20, 0}), 0); }, "control bits");
+}
+
 void testMultiDrawUnusedFields() {
     alignas(4) std::array<std::uint32_t, 1> indices{};
     AgcDriver::QueueState state;
@@ -4202,6 +4241,7 @@ int main(int argc, char** argv) {
         testAutoDraw();
         testIndirectDrawRange();
         testIndirectDraw();
+        testMultiDrawStartIndex();
         testMultiDrawUnusedFields();
         testEmptyRegisterRange();
         testIndexAttributesIndirect();
