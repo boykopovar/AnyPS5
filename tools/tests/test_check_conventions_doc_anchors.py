@@ -128,6 +128,18 @@ class FragmentLinkTests(unittest.TestCase):
                          [("guide.md#setup", "docs/guide.md", "setup"),
                           ("guide.md?v=1#setup", "docs/guide.md", "setup")])
 
+    def test_reference_definitions_are_checked_for_files_and_fragments(self):
+        text = '[build]: <guides/build.md#linux> "Build guide"'
+        self.assertEqual(feature("links")("docs/x.md", text),
+                         [("guides/build.md#linux", "docs/guides/build.md")])
+        self.assertEqual(feature("fragment_links")("docs/x.md", text),
+                         [("guides/build.md#linux", "docs/guides/build.md", "linux")])
+
+    def test_reference_definitions_ignore_external_targets(self):
+        text = "[build]: https://example.test/guide#linux"
+        self.assertEqual(feature("links")("docs/x.md", text), [])
+        self.assertEqual(feature("fragment_links")("docs/x.md", text), [])
+
 
 class DocAnchorCommandTests(unittest.TestCase):
     def run_checker(self, root):
@@ -152,6 +164,46 @@ class DocAnchorCommandTests(unittest.TestCase):
     def test_fragments_that_match_headings_pass(self):
         base = {"README.md": "Readme\n", "docs/guide.md": "# Guide\n\n## Setup\n"}
         head = {"README.md": "Readme [ok](docs/guide.md#setup) [top](docs/guide.md#guide) [here](#readme)\n\n## Readme\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository(root, base, head)
+            result = self.run_checker(root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_reference_definition_to_an_existing_heading_passes(self):
+        base = {"README.md": "Readme\n", "docs/guide.md": "# Guide\n\n## Linux\n"}
+        head = {"README.md": "[Build][build]\n\n[build]: docs/guide.md#linux\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository(root, base, head)
+            result = self.run_checker(root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_deleted_heading_linked_by_an_unchanged_reference_definition_fails(self):
+        base = {"README.md": "[Build][build]\n\n[build]: docs/guide.md#linux\n",
+                "docs/guide.md": "# Guide\n\n## Linux\n"}
+        head = {"docs/guide.md": "# Guide\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository(root, base, head)
+            result = self.run_checker(root)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("docs/guide.md#linux", result.stdout + result.stderr)
+
+    def test_deleted_file_linked_by_a_reference_definition_is_reported_once(self):
+        base = {"README.md": "[Build][build]\n\n[build]: docs/guide.md\n", "docs/guide.md": "# Guide\n"}
+        head = {"README.md": "[Build][build]\n\n[build]: docs/guide.md\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository(root, base, head)
+            result = self.run_checker(root)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, output)
+        self.assertEqual(sum("[doc-link]" in line for line in output.splitlines()), 1, output)
+
+    def test_reference_definition_inside_fence_is_ignored(self):
+        base = {"README.md": "Readme\n", "docs/guide.md": "# Guide\n\n## Linux\n"}
+        head = {"README.md": "```markdown\n[build]: docs/guide.md#missing\n```\n"}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repository(root, base, head)
