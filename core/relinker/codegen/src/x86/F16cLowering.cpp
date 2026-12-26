@@ -17,11 +17,18 @@ constexpr std::uint8_t kPopFlags = 0x9D;
 constexpr std::array<std::uint8_t, 7> kSavedGprs{0, 1, 2, 6, 7, 8, 9};
 constexpr std::int32_t kGprBaseSlot = 8;
 constexpr std::int32_t kMxcsrSlot = 64;
+constexpr std::int32_t kFlagsSlot = 68;
 constexpr std::int32_t kInputSlot = 80;
 constexpr std::int32_t kOutputSlot = 112;
 constexpr std::int32_t kYmmSlot = 144;
 constexpr std::int32_t kSpillBytes = 176;
 constexpr std::int32_t kDefaultFrame = 128 + kSpillBytes;
+
+constexpr std::uint8_t kFlagInvalid = 0x01;
+constexpr std::uint8_t kFlagDenormal = 0x02;
+constexpr std::uint8_t kFlagOverflow = 0x08;
+constexpr std::uint8_t kFlagUnderflow = 0x10;
+constexpr std::uint8_t kFlagPrecision = 0x20;
 
 constexpr Form kLoad64{Map0F, PrefixF3, false, false, 0x7E};
 constexpr Form kStore64{Map0F, Prefix66, false, false, 0xD6};
@@ -85,6 +92,39 @@ public:
 
     void Raw(std::initializer_list<std::uint8_t> bytes) {
         _bytes.insert(_bytes.end(), bytes);
+    }
+
+    void StMxcsr(const std::int32_t slot) {
+        Raw({0x0F, 0xAE, 0x5C, 0x24, static_cast<std::uint8_t>(slot)});
+    }
+
+    void LdMxcsr(const std::int32_t slot) {
+        Raw({0x0F, 0xAE, 0x54, 0x24, static_cast<std::uint8_t>(slot)});
+    }
+
+    void OrStackImm8(const std::int32_t slot, const std::uint8_t imm) {
+        Raw({0x83, 0x4C, 0x24, static_cast<std::uint8_t>(slot), imm});
+    }
+
+    void MovStack32Imm(const std::int32_t slot, const std::uint32_t imm) {
+        Raw({0xC7, 0x44, 0x24, static_cast<std::uint8_t>(slot)});
+        Append32(_bytes, static_cast<std::int32_t>(imm));
+    }
+
+    void MovStack32ToReg(const std::uint8_t dst, const std::int32_t slot) {
+        _rex(dst, 0);
+        _bytes.push_back(0x8B);
+        _bytes.push_back(static_cast<std::uint8_t>(0x44 | ((dst & 7) << 3)));
+        _bytes.push_back(0x24);
+        _bytes.push_back(static_cast<std::uint8_t>(slot));
+    }
+
+    void OrStack32Reg(const std::int32_t slot, const std::uint8_t src) {
+        _rex(src, 0);
+        _bytes.push_back(0x09);
+        _bytes.push_back(static_cast<std::uint8_t>(0x44 | ((src & 7) << 3)));
+        _bytes.push_back(0x24);
+        _bytes.push_back(static_cast<std::uint8_t>(slot));
     }
 
     void EmitReg32(const std::uint8_t opcode, const std::uint8_t reg, const std::uint8_t rm) {
@@ -225,6 +265,17 @@ void _restoreGprs(StubBodyBuilder& body) {
         StackSlot(body, 0x8B, true, kSavedGprs[index], kGprBaseSlot + static_cast<std::int32_t>(index * 8));
 }
 
+void _emitCommitFlags(CodeBuffer& code) {
+    const auto done = code.NewLabel();
+    code.MovStack32ToReg(kRegEax, kFlagsSlot);
+    code.Test32(kRegEax, kRegEax);
+    code.Jcc(kCcE, done);
+    code.StMxcsr(kMxcsrSlot);
+    code.OrStack32Reg(kMxcsrSlot, kRegEax);
+    code.LdMxcsr(kMxcsrSlot);
+    code.Bind(done);
+}
+
 void _emitPh2PsLoop(StubBodyBuilder& body, const std::uint32_t count) {
     CodeBuffer code;
     const auto loopTop = code.NewLabel();
@@ -232,9 +283,11 @@ void _emitPh2PsLoop(StubBodyBuilder& body, const std::uint32_t count) {
     const auto isZero = code.NewLabel();
     const auto infOrNan = code.NewLabel();
     const auto isInf = code.NewLabel();
+    const auto quietNan = code.NewLabel();
     const auto store = code.NewLabel();
 
     code.Xor32(kRegEdi, kRegEdi);
+    code.MovStack32Imm(kFlagsSlot, 0);
     code.Bind(loopTop);
     code.Raw({0x0F, 0xB7, 0x44, 0x7C, static_cast<std::uint8_t>(kInputSlot)});
     code.Mov32(kRegEdx, kRegEax);
@@ -279,6 +332,10 @@ void _emitPh2PsLoop(StubBodyBuilder& body, const std::uint32_t count) {
     code.Bind(infOrNan);
     code.Test32(kRegEsi, kRegEsi);
     code.Jcc(kCcE, isInf);
+    code.TestImm32(kRegEsi, 0x200u);
+    code.Jcc(kCcNe, quietNan);
+    code.OrStackImm8(kFlagsSlot, kFlagInvalid);
+    code.Bind(quietNan);
     code.ShlImm32(kRegEsi, 13);
     code.MovImm32(kRegEax, 0x7FC00000u);
     code.Or32(kRegEax, kRegEdx);
@@ -294,6 +351,7 @@ void _emitPh2PsLoop(StubBodyBuilder& body, const std::uint32_t count) {
     code.Inc32(kRegEdi);
     code.CmpImm32(kRegEdi, count);
     code.Jcc(kCcB, loopTop);
+    _emitCommitFlags(code);
 
     body.Raw(code.Finish());
 }
@@ -313,8 +371,17 @@ void _emitPs2PhLoop(StubBodyBuilder& body, const std::uint32_t count, const std:
     const auto roundRne = code.NewLabel();
     const auto roundUp = code.NewLabel();
     const auto attachSign = code.NewLabel();
+    const auto attachSignStore = code.NewLabel();
+    const auto quietNan = code.NewLabel();
+    const auto inexactRound = code.NewLabel();
+    const auto exactRound = code.NewLabel();
+    const auto noStrictHalf = code.NewLabel();
+    const auto noInexact = code.NewLabel();
+    const auto underflowPossible = code.NewLabel();
+    const auto noOverflow = code.NewLabel();
 
-    code.Raw({0x0F, 0xAE, 0x5C, 0x24, static_cast<std::uint8_t>(kMxcsrSlot)});
+    code.StMxcsr(kMxcsrSlot);
+    code.MovStack32Imm(kFlagsSlot, 0);
     if ((immediate & 4u) != 0) {
         code.Raw({0x44, 0x8B, 0x44, 0x24, static_cast<std::uint8_t>(kMxcsrSlot)});
         code.ShrImm32(kRegR8, 13);
@@ -328,6 +395,7 @@ void _emitPs2PhLoop(StubBodyBuilder& body, const std::uint32_t count, const std:
 
     code.Xor32(kRegEdi, kRegEdi);
     code.Bind(loopTop);
+    code.Xor32(kRegR9, kRegR9);
     code.Raw({0x8B, 0x44, 0xBC, static_cast<std::uint8_t>(kInputSlot)});
     code.Mov32(kRegEdx, kRegEax);
     code.ShrImm32(kRegEdx, 31);
@@ -353,6 +421,10 @@ void _emitPs2PhLoop(StubBodyBuilder& body, const std::uint32_t count, const std:
     code.Or32(kRegEax, kRegEcx);
     code.Mov32(kRegEcx, kRegEsi);
     code.AndImm32(kRegEcx, 0xFFFu);
+    code.Mov32(kRegR9, kRegEcx);
+    code.ShrImm32(kRegR9, 11);
+    code.AndImm32(kRegR9, 1u);
+    code.ShlImm32(kRegR9, 2);
     code.ShrImm32(kRegEsi, 12);
     code.AndImm32(kRegEsi, 1u);
     code.Jmp(doRound);
@@ -370,16 +442,24 @@ void _emitPs2PhLoop(StubBodyBuilder& body, const std::uint32_t count, const std:
     code.ShlCl32(kRegR9);
     code.Dec32(kRegR9);
     code.And32(kRegR9, kRegEsi);
+    code.Dec32(kRegEcx);
     code.ShrCl32(kRegEsi);
-    code.AndImm32(kRegEsi, 1u);
     code.Mov32(kRegEcx, kRegR9);
+    code.Mov32(kRegR9, kRegEsi);
+    code.AndImm32(kRegR9, 1u);
+    code.ShlImm32(kRegR9, 2);
+    code.OrImm32(kRegR9, 1u);
+    code.ShrImm32(kRegEsi, 1);
+    code.AndImm32(kRegEsi, 1u);
     code.Jmp(doRound);
 
     code.Bind(isTiny);
+    code.MovImm32(kRegR9, 1u);
     code.Test32(kRegEcx, kRegEcx);
     code.Jcc(kCcNe, tinyNonZero);
     code.Raw({0xF7, 0x44, 0x24, static_cast<std::uint8_t>(kMxcsrSlot), 0x40, 0x00, 0x00, 0x00});
     code.Jcc(kCcNe, isZero);
+    code.OrStackImm8(kFlagsSlot, kFlagDenormal);
     code.Bind(tinyNonZero);
     code.Xor32(kRegEax, kRegEax);
     code.Xor32(kRegEsi, kRegEsi);
@@ -387,6 +467,7 @@ void _emitPs2PhLoop(StubBodyBuilder& body, const std::uint32_t count, const std:
     code.Jmp(doRound);
 
     code.Bind(isOverflow);
+    code.OrStackImm8(kFlagsSlot, static_cast<std::uint8_t>(kFlagOverflow | kFlagPrecision));
     code.MovImm32(kRegEax, 0x7BFFu);
     code.CmpImm32(kRegR8, 0u);
     code.Jcc(kCcE, overflowInf);
@@ -406,15 +487,32 @@ void _emitPs2PhLoop(StubBodyBuilder& body, const std::uint32_t count, const std:
 
     code.Bind(isInf);
     code.MovImm32(kRegEax, 0x7C00u);
-    code.Jmp(attachSign);
+    code.Jmp(attachSignStore);
 
     code.Bind(isNan);
+    code.TestImm32(kRegEax, 0x00400000u);
+    code.Jcc(kCcNe, quietNan);
+    code.OrStackImm8(kFlagsSlot, kFlagInvalid);
+    code.Bind(quietNan);
     code.AndImm32(kRegEax, 0x7FFFFFu);
     code.ShrImm32(kRegEax, 13);
     code.OrImm32(kRegEax, 0x7E00u);
     code.Jmp(attachSign);
 
     code.Bind(doRound);
+    code.Test32(kRegEsi, kRegEsi);
+    code.Jcc(kCcE, noStrictHalf);
+    code.Test32(kRegEcx, kRegEcx);
+    code.Jcc(kCcE, noStrictHalf);
+    code.OrImm32(kRegR9, 8u);
+    code.Bind(noStrictHalf);
+    code.Test32(kRegEsi, kRegEsi);
+    code.Jcc(kCcNe, inexactRound);
+    code.Test32(kRegEcx, kRegEcx);
+    code.Jcc(kCcE, exactRound);
+    code.Bind(inexactRound);
+    code.OrImm32(kRegR9, 2u);
+    code.Bind(exactRound);
     code.CmpImm32(kRegR8, 0u);
     code.Jcc(kCcE, roundRne);
     code.CmpImm32(kRegR8, 3u);
@@ -439,12 +537,36 @@ void _emitPs2PhLoop(StubBodyBuilder& body, const std::uint32_t count, const std:
     code.Inc32(kRegEax);
 
     code.Bind(attachSign);
+    code.TestImm32(kRegR9, 2u);
+    code.Jcc(kCcE, noInexact);
+    code.OrStackImm8(kFlagsSlot, kFlagPrecision);
+    code.TestImm32(kRegR9, 8u);
+    code.Jcc(kCcE, underflowPossible);
+    code.Mov32(kRegEcx, kRegEax);
+    code.AndImm32(kRegEcx, 0x7C00u);
+    code.CmpImm32(kRegEcx, 0x0400u);
+    code.Jcc(kCcNe, underflowPossible);
+    code.Test32(kRegR8, kRegR8);
+    code.Jcc(kCcNe, noInexact);
+    code.TestImm32(kRegR9, 4u);
+    code.Jcc(kCcNe, noInexact);
+    code.Bind(underflowPossible);
+    code.TestImm32(kRegR9, 1u);
+    code.Jcc(kCcE, noInexact);
+    code.OrStackImm8(kFlagsSlot, kFlagUnderflow);
+    code.Bind(noInexact);
+    code.CmpImm32(kRegEax, 0x7C00u);
+    code.Jcc(kCcNe, noOverflow);
+    code.OrStackImm8(kFlagsSlot, kFlagOverflow);
+    code.Bind(noOverflow);
+    code.Bind(attachSignStore);
     code.ShlImm32(kRegEdx, 15);
     code.Or32(kRegEax, kRegEdx);
     code.Raw({0x66, 0x89, 0x44, 0x7C, static_cast<std::uint8_t>(kOutputSlot)});
     code.Inc32(kRegEdi);
     code.CmpImm32(kRegEdi, count);
     code.Jcc(kCcB, loopTop);
+    _emitCommitFlags(code);
 
     body.Raw(code.Finish());
 }
