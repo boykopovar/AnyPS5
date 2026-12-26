@@ -1036,6 +1036,44 @@ def camel(name):
     return "".join(part.capitalize() for part in name.split("_"))
 
 
+def opcode_enumerators(source):
+    code = "".join(token.group() if token.group("code") is not None else "".join(
+        "\n" if char == "\n" else " " for char in token.group()) for token in tokenizer.CPP_TOKEN.finditer(source))
+    enum = re.search(r"\benum\s+class\s+RdnaOpcode\b[^{};]*\{", code)
+    if not enum:
+        raise ValueError("has no enum class RdnaOpcode")
+    start = enum.end()
+    depth = 1
+    end = start
+    while end < len(code) and depth:
+        if code[end] == "{":
+            depth += 1
+        elif code[end] == "}":
+            depth -= 1
+        end += 1
+    if depth:
+        raise ValueError("enum class RdnaOpcode has an unclosed body")
+    body = code[start:end - 1]
+    names = []
+    item_start = 0
+    nesting = []
+    pairs = {")": "(", "]": "[", "}": "{"}
+    for index, char in enumerate(body):
+        if char in "([{":
+            nesting.append(char)
+        elif char in ")]}" and nesting and nesting[-1] == pairs[char]:
+            nesting.pop()
+        elif char == "," and not nesting:
+            match = re.match(r"\s*([A-Za-z_]\w*)", body[item_start:index])
+            if match:
+                names.append(match.group(1))
+            item_start = index + 1
+    match = re.match(r"\s*([A-Za-z_]\w*)", body[item_start:])
+    if match:
+        names.append(match.group(1))
+    return names
+
+
 def collect_shaders():
     isa = {}
     for line in ISA.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -1046,11 +1084,10 @@ def collect_shaders():
             name, encoding = parts
             isa[name] = encoding
     by_camel = {camel(name): name for name in isa}
-    enum = re.search(r"enum class RdnaOpcode[^{]*\{(.*?)\};", OPCODES.read_text(encoding="utf-8", errors="ignore"), re.S)
-    if not enum:
-        raise ValueError(f"{OPCODES} has no enum class RdnaOpcode")
-    enum = enum.group(1)
-    opcodes = [o for o in re.findall(r"^\s*([A-Z]\w*)\s*[,=]", enum, re.M) if o not in OPCODE_SENTINELS]
+    try:
+        opcodes = opcode_enumerators(OPCODES.read_text(encoding="utf-8", errors="ignore"))
+    except ValueError as error:
+        raise ValueError(f"{OPCODES} {error}") from error
     supported, extra = set(), []
     for opcode in opcodes:
         variants = [name for name in OPCODE_VARIANTS.get(opcode, ()) if name in isa]
