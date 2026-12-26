@@ -8,6 +8,7 @@
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <span>
@@ -65,6 +66,7 @@ public:
     ~ShaderMemory();
     static constexpr std::size_t KeepBytes = 256;
     bool KeepTable(std::uint64_t address);
+    void LimitPages(std::function<bool(std::size_t bytes)> reserve);
     static std::uint64_t TablesKept();
     ShaderMemory(const ShaderMemory&) = delete;
     ShaderMemory& operator=(const ShaderMemory&) = delete;
@@ -181,6 +183,7 @@ private:
     PendingWriteObserver observe = nullptr;
     HookWaitCounter hookWaits = nullptr;
     PendingWriteQuery pendingSpan = nullptr;
+    std::function<bool(std::size_t bytes)> reservePage;
     bool queuedWritesRecorded = false;
     bool spanQuery = false;
     const bool traceTableRepeats;
