@@ -7665,7 +7665,7 @@ bool GuestBufferMemory::takeSpace(std::shared_ptr<const AddressSpace> current) {
     space = std::move(current);
     StoreDepthExpandWrites(context);
     completeSpaceWrites();
-    for (const auto& [begin, end] : reads) StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "imported buffer region");
+    for (const auto& [begin, end] : reads) StorageTexture::FlushPendingForGpuAccess(begin, static_cast<std::size_t>(end - begin), "imported buffer region");
     if (!space->base.empty()) {
         const auto begin = space->base.front().begin;
         StorageTexture::PublishShadowsOnly(begin, static_cast<std::size_t>(space->base.back().end - begin), PublishScope::Whole, "address-based heaps");
@@ -8870,9 +8870,9 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     }
     for (const auto& region : regions) static_cast<void>(FlushDepthPlanes(region.begin, static_cast<std::size_t>(region.end - region.begin)));
     for (const auto& [begin, end] : writes) RequireNoResidentDepthRead_nid_no_patch(begin, static_cast<std::size_t>(end - begin), htileClear);
-    for (const auto& [begin, end] : writes) StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "written buffer range");
+    for (const auto& [begin, end] : writes) StorageTexture::FlushPendingForGpuAccess(begin, static_cast<std::size_t>(end - begin), "written buffer range");
     if (addressable) {
-        for (const auto& [begin, end] : reads) StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "imported buffer region");
+        for (const auto& [begin, end] : reads) StorageTexture::FlushPendingForGpuAccess(begin, static_cast<std::size_t>(end - begin), "imported buffer region");
     }
     if (context.hostImportAlignment != 0) {
         auto& state = Imports();
@@ -9048,7 +9048,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
             // do not read texture memory through pointers); APS5_BDA_FLUSH=1 flushes for them too.
             static const bool bdaFlush = std::getenv("APS5_BDA_FLUSH") != nullptr;
             if (!(addressable && region.hostBacked) || bdaFlush) {
-                StorageTexture::FlushPending(region.begin, static_cast<std::size_t>(bytes), nullptr, "imported buffer region");
+                StorageTexture::FlushPendingForGpuAccess(region.begin, static_cast<std::size_t>(bytes), "imported buffer region");
             } else {
                 heapsBegin = std::min(heapsBegin, region.begin);
                 heapsEnd = std::max(heapsEnd, region.end);
