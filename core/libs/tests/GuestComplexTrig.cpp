@@ -214,5 +214,21 @@ int main() {
     Require(__real__ expInfinities == 0 && __imag__ expInfinities == 0);
     const __complex__ double sinhInfinities = csinh_nid_postfix(Make(infinity, infinity));
     Require(std::isinf(__real__ sinhInfinities) && std::isnan(__imag__ sinhInfinities));
+    const double maximum = std::numeric_limits<double>::max();
+    const __complex__ double rootLarge = csqrt_nid_postfix(Make(-maximum, -maximum));
+    Require(Close(__real__ rootLarge, 0x1.d203138f6c828p+510) && Close(__imag__ rootLarge, -0x1.19435caffa9f8p+512));
+    const double smallest = std::numeric_limits<double>::denorm_min();
+    const __complex__ double rootSmall = csqrt_nid_postfix(Make(0.0, -smallest));
+    Require(Close(__real__ rootSmall, 0x1.6a09e667f3bcdp-538) && Close(__imag__ rootSmall, -0x1.6a09e667f3bcdp-538));
+    const __complex__ double rootNearCut = csqrt_nid_postfix(Make(-std::numeric_limits<double>::min(), smallest));
+    Require(Close(__real__ rootNearCut, 0x1p-564) && Close(__imag__ rootNearCut, 0x1p-511));
+    const __complex__ double rootZero = csqrt_nid_postfix(Make(-0.0, -0.0));
+    Require(__real__ rootZero == 0 && !std::signbit(__real__ rootZero) && __imag__ rootZero == 0 && std::signbit(__imag__ rootZero));
+    const __complex__ double rootInfinite = csqrt_nid_postfix(Make(nan, -infinity));
+    Require(__real__ rootInfinite == infinity && __imag__ rootInfinite == -infinity);
+    const __complex__ double rootNegativeInfinite = csqrt_nid_postfix(Make(-infinity, -1.0));
+    Require(__real__ rootNegativeInfinite == 0 && __imag__ rootNegativeInfinite == -infinity);
+    const __complex__ double rootNan = csqrt_nid_postfix(Make(1.0, nan));
+    Require(std::isnan(__real__ rootNan) && std::isnan(__imag__ rootNan));
     return 0;
 }
