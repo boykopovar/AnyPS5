@@ -93,6 +93,9 @@ void TestPackets() {
     Require(ExpectFailure([&] { MergeEngines(truncated, {}); }).find("truncated") != std::string::npos, "a truncated type-3 packet did not throw");
     const std::vector<std::uint32_t> rewind{Type3(OpNop, 1), 0u, Type3(OpRewind, 1), 0u, Type3(OpNop, 1), 0u};
     Require(ExpectFailure([&] { MergeEngines(rewind, {}); }).find("a REWIND packet in a submitted draw command buffer") != std::string::npos, "a REWIND packet in a submitted draw command buffer did not throw");
+    const std::vector<std::uint32_t> released{Type3(OpNop, 1), 0x11111111u, Type3(OpRewind, 1), 0x80000000u, Type3(OpNop, 1), 0x22222222u};
+    const std::vector<std::uint32_t> afterRewind{Type3(OpNop, 1), 0x11111111u, Type3(OpNop, 1), 0x22222222u};
+    Require(MergeEngines(released, {}) == afterRewind, "a set-bit REWIND did not let the packets after it run");
     const auto push = [](std::uint32_t* cmd, std::uint32_t size, const char* marker) { return sceGnmInsertPushMarker(cmd, size, marker); };
     const auto set = [](std::uint32_t* cmd, std::uint32_t size, const char* marker) { return sceGnmInsertSetMarker(cmd, size, marker); };
     const auto pushColor = [](std::uint32_t* cmd, std::uint32_t size, const char* marker) { return sceGnmInsertPushColorMarker(cmd, size, marker, 0x11223344u); };
@@ -138,6 +141,11 @@ void TestAddEqEvent() {
     for (std::uint64_t id = 0; id < 7u; ++id)
         Require(sceGnmDeleteEqEvent(eq, id) == 0, "compute pipe event " + std::to_string(id) + " was not deleted");
     Require(sceGnmDeleteEqEvent(eq, 0x40) == 0, "the graphics end-of-pipe event was not deleted");
+    for (const std::uint64_t id : {0x00ull, 0x06ull, 0x07ull, 0x08ull, 0x40ull, 0x59ull, 0x84ull, 0xffull, 0x1000ull, 0x100000000ull, 0xffffffffffffffffull})
+        Require(sceGnmDeleteEqEvent(eq, id) == static_cast<int>(0x80020002u), "deleting unregistered event id " + std::to_string(id) + " did not return 0x80020002");
+    Require(sceGnmAddEqEvent(eq, 3, &tags[3]) == 0, "compute pipe event 3 was not registered again");
+    Require(sceGnmDeleteEqEvent(eq, 3) == 0, "compute pipe event 3 was not deleted again");
+    Require(sceGnmDeleteEqEvent(eq, 3) == static_cast<int>(0x80020002u), "deleting compute pipe event 3 twice did not return 0x80020002");
     Require(deleteEqueue(eq) == 0, "event queue deletion failed");
 }
 
@@ -333,6 +341,18 @@ void EnableSubmitWaitIdle() {
 #endif
 }
 
+void TestTopLevelRewind() {
+    GuestBlock block;
+    auto& labels = block.Data();
+    std::vector<std::uint32_t> draw;
+    WriteData(draw, &labels.first, 1);
+    draw.insert(draw.end(), {Type3(OpRewind, 1), 0x80000000u});
+    WriteData(draw, &labels.second, 2);
+    Require(Submit(draw) == 0, "the submission with a top-level REWIND failed");
+    AgcDriverWaitIdle_nid_postfix();
+    Require(labels.first == 1 && labels.second == 2, "the packets after a set-bit top-level REWIND did not run");
+}
+
 void TestCalledRewind() {
     GuestBlock block;
     auto& labels = block.Data();
@@ -369,6 +389,7 @@ int main(int argc, char** argv) {
         if (!device) return VulkanTestSkipped;
         device.reset();
         EnableSubmitWaitIdle();
+        TestTopLevelRewind();
         TestCalledRewind();
         TestFrameBoundaryWait();
         TestWorkloadSubmit();

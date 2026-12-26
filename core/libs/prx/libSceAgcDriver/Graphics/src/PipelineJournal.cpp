@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -24,6 +25,7 @@
 #include <set>
 #include <span>
 #include <stop_token>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <type_traits>
@@ -49,7 +51,7 @@ static_assert(sizeof(VkStencilOpState) == 28, "VkStencilOpState changed: update 
 static_assert(sizeof(VkVertexInputBindingDescription) == 12, "VkVertexInputBindingDescription changed: update the recipe codec");
 static_assert(sizeof(VkVertexInputAttributeDescription) == 16, "VkVertexInputAttributeDescription changed: update the recipe codec");
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
-static_assert(sizeof(State) == 1072, "State changed: update CanonicalPipelineState and the recipe codec");
+static_assert(sizeof(State) == 1080, "State changed: update CanonicalPipelineState and the recipe codec");
 static_assert(sizeof(ShaderStages) == 172, "ShaderStages changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfiguration changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update the recipe codec");
@@ -58,7 +60,6 @@ static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "Tessel
 constexpr std::uint32_t FileMagic = 0x4c4a5041u;
 // Bumped when the recipe codec, CanonicalPipelineState or the store key change in a way the
 // layout guards above do not catch (a field renumbered or reinterpreted at the same size).
-constexpr std::uint32_t FileFormat = 23u;
 constexpr std::uint32_t ModuleRecord = 1u;
 constexpr std::uint32_t GraphicsRecord = 2u;
 constexpr std::uint32_t ComputeRecord = 3u;
@@ -592,6 +593,10 @@ struct LoadedJournal {
     bool headerValid = false;
 };
 
+PipelineIdText entryId(const LoadedEntry& entry) noexcept {
+    return entry.kind == ComputeRecord ? ComputePipelineId(entry.compute.high, entry.compute.low, entry.pushConstants) : GraphicsPipelineId(entry.graphics);
+}
+
 struct RecordSpan {
     std::uint64_t offset = 0;
     std::uint64_t bytes = 0;
@@ -690,7 +695,7 @@ bool scanSpans(const std::filesystem::path& path, std::uint64_t device, SpanScan
     FileHeader header{};
     file.read(reinterpret_cast<char*>(&header), sizeof(header));
     if (file.gcount() != sizeof(header)) return false;
-    if (header.magic != FileMagic || header.format != FileFormat || header.runtimeAbi != ShaderRecompiler::RuntimeAbi::Version ||
+    if (header.magic != FileMagic || header.format != PipelineJournalFileFormat || header.runtimeAbi != ShaderRecompiler::RuntimeAbi::Version ||
         header.sourceVersion != ShaderRecompiler::ShaderDiskCache::SourceVersion() || header.device != device) return false;
     scan.headerValid = true;
     auto cursor = padded(sizeof(FileHeader));
@@ -854,7 +859,7 @@ public:
     }
 
     bool Run(std::function<void()> work, std::size_t bytes) {
-        if (path.empty()) return false;
+        if (!work || path.empty()) return false;
         {
             std::lock_guard lock(mutex);
             if (mismatched.load(std::memory_order_relaxed)) return false;
@@ -934,8 +939,8 @@ private:
         if (error) throw std::filesystem::filesystem_error("cannot resolve the pipeline journal directory", directory, error);
         directory = native;
 #endif
-        path = directory / "pipelines.journal";
-        lockPath = directory / "pipelines.journal.lock";
+        path = directory / ShaderRecompiler::ShaderDiskCache::PipelineJournalName();
+        lockPath = directory / (ShaderRecompiler::ShaderDiskCache::PipelineJournalName() + ".lock");
         maxBytes = configured("APS5_PIPELINE_JOURNAL_MAX_MIB", 1024u, std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
         Libc::StartHostThread([this] { run(); }).detach();
     }
@@ -951,7 +956,7 @@ private:
         if (size >= sizeof(FileHeader)) {
             FileHeader fileHeader;
             if (!file.ReadValue(0, fileHeader)) return false;
-            header = fileHeader.magic == FileMagic && fileHeader.format == FileFormat && fileHeader.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && fileHeader.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion() && fileHeader.device == device.load(std::memory_order_relaxed);
+            header = fileHeader.magic == FileMagic && fileHeader.format == PipelineJournalFileFormat && fileHeader.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && fileHeader.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion() && fileHeader.device == device.load(std::memory_order_relaxed);
         }
         if (header) {
             valid = padded(sizeof(FileHeader));
@@ -1279,6 +1284,11 @@ private:
             }
             overCap = !fresh && validBytes + batchSize > maxBytes;
         }
+        if (fresh && std::filesystem::exists(path, error)) {
+            if (!indexLocked()) throw std::runtime_error("the journal could not be read");
+            std::lock_guard lock(mutex);
+            if (headerValid) return false;
+        }
         if (overCap) {
             std::uint64_t needed = batchSize;
             std::vector<ShaderRecompiler::PipelineIdentity> held;
@@ -1321,7 +1331,7 @@ private:
         }
         std::vector<std::byte> prefix;
         if (fresh) {
-            const FileHeader header{FileMagic, FileFormat, ShaderRecompiler::RuntimeAbi::Version, 0u, ShaderRecompiler::ShaderDiskCache::SourceVersion(), device.load(std::memory_order_relaxed)};
+            const FileHeader header{FileMagic, PipelineJournalFileFormat, ShaderRecompiler::RuntimeAbi::Version, 0u, ShaderRecompiler::ShaderDiskCache::SourceVersion(), device.load(std::memory_order_relaxed)};
             Writer writer(prefix);
             writer.Raw(header);
             prefix.resize(static_cast<std::size_t>(padded(prefix.size())));
@@ -1428,6 +1438,7 @@ public:
     void Cancel() override { stop.request_stop(); }
 
     void Wait() override {
+        std::lock_guard lock(waiting);
         for (auto& worker : workers) {
             if (worker.joinable()) worker.join();
         }
@@ -1446,6 +1457,13 @@ private:
         std::call_once(loadOnce, [&] {
             try {
                 auto journal = Journal::Instance().Load();
+                const bool traced = PipelineIdsTraced();
+                if (traced && journal.dropped != 0) {
+                    char detail[96];
+                    std::snprintf(detail, sizeof(detail), "(%llu records or the file's tail)", static_cast<unsigned long long>(journal.dropped));
+                    TracePipelineId("load", "unknown", "unreadable", detail);
+                }
+                if (traced && journal.bytes != 0 && !journal.headerValid) TracePipelineId("load", "unknown", "discarded", "(the file was written by another build or device)");
                 const auto graphicsLimit = configured("APS5_PIPELINE_JOURNAL_ENTRIES", 4096u);
                 const auto computeLimit = configured("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", 1024u);
                 const auto compute = static_cast<std::uint64_t>(std::ranges::count_if(journal.entries, [](const LoadedEntry& entry) { return entry.kind == ComputeRecord; }));
@@ -1460,17 +1478,25 @@ private:
                         auto& left = entry.kind == ComputeRecord ? computeLeft : graphicsLeft;
                         if (left != 0) {
                             --left;
+                            if (traced && !stop.stop_requested()) TracePipelineId("load", entryId(entry).data(), "skipped", "(replay cap)");
                             continue;
                         }
                         kept.push_back(std::move(entry));
                     }
                     journal.entries = std::move(kept);
                 }
+                if (traced) {
+                    for (const auto& entry : journal.entries) {
+                        if (stop.stop_requested()) break;
+                        TracePipelineId("load", entryId(entry).data(), "pending");
+                    }
+                }
                 loaded = std::move(journal);
                 loadedEntries = loaded.entries.size();
                 replayCounters().total.fetch_add(loadedEntries, std::memory_order_relaxed);
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "[pipeline-journal] cannot load %s: %s\n", Journal::Instance().Path().string().c_str(), error.what());
+                if (PipelineIdsTraced()) TracePipelineId("load", "unknown", "failed", error.what());
             }
         });
         for (;;) {
@@ -1483,11 +1509,17 @@ private:
                 replayCounters().failed.fetch_add(1, std::memory_order_relaxed);
                 static std::atomic<std::uint64_t> reported{0};
                 if (reported.fetch_add(1) < 8) std::fprintf(stderr, "[pipeline-journal] replay failed: %s\n", error.what());
+                if (PipelineIdsTraced()) TracePipelineId("load", entryId(loaded.entries[index]).data(), "failed", error.what());
             }
             processed.fetch_add(1, std::memory_order_relaxed);
             replayCounters().done.fetch_add(1, std::memory_order_relaxed);
         }
         if (active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            if (const auto claimed = std::min(cursor.load(std::memory_order_relaxed), loaded.entries.size()); PipelineIdsTraced() && claimed < loaded.entries.size()) {
+                char detail[96];
+                std::snprintf(detail, sizeof(detail), "(%llu entries not replayed)", static_cast<unsigned long long>(loaded.entries.size() - claimed));
+                TracePipelineId("load", "unknown", "cancelled", detail);
+            }
             loaded = LoadedJournal{};
             const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
             replayCounters().ms.store(ms, std::memory_order_relaxed);
@@ -1531,24 +1563,58 @@ private:
             ~Replaying() { replayingHere = false; }
         } replaying;
         auto& counters = replayCounters();
+        const bool traced = PipelineIdsTraced();
+        const auto id = traced ? entryId(entry) : PipelineIdText{};
+        const auto outcome = [&](const char* what, const char* detail = "") {
+            if (traced) TracePipelineId("load", id.data(), what, detail);
+        };
         if (entry.kind == ComputeRecord) {
             const auto module = loaded.modules.find(entry.compute);
             if (module == loaded.modules.end() || module->second.stage != ShaderRecompiler::ShaderStage::Compute || !hooks.compute) {
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
+                outcome("rejected", "(module missing)");
                 return;
             }
             const Held held(module->second.moduleBytes);
             const auto result = readModule(module->first, module->second);
             if (result == nullptr || !servesHeap(*result)) {
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
+                outcome("rejected", result == nullptr ? "(module unreadable)" : "(no bindless heap)");
                 return;
             }
             switch (hooks.compute(*result, entry.pushConstants, stop.get_token())) {
-            case ComputePipelineReplayStatus::Cancelled: break;
-            case ComputePipelineReplayStatus::Built: counters.compute.fetch_add(1, std::memory_order_relaxed); break;
-            case ComputePipelineReplayStatus::Present: counters.present.fetch_add(1, std::memory_order_relaxed); break;
-            case ComputePipelineReplayStatus::MemoryRefused: counters.memoryRefused.fetch_add(1, std::memory_order_relaxed); break;
+                case ComputePipelineReplayStatus::Built:
+                    counters.compute.fetch_add(1, std::memory_order_relaxed);
+                    outcome("built");
+                    break;
+                case ComputePipelineReplayStatus::Present:
+                    counters.present.fetch_add(1, std::memory_order_relaxed);
+                    outcome("present");
+                    break;
+                case ComputePipelineReplayStatus::Building:
+                    counters.present.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                case ComputePipelineReplayStatus::Empty:
+                    counters.rejected.fetch_add(1, std::memory_order_relaxed);
+                    outcome("empty");
+                    break;
+                case ComputePipelineReplayStatus::MemoryRefused:
+                    counters.memoryRefused.fetch_add(1, std::memory_order_relaxed);
+                    outcome("refused", "(host memory)");
+                    break;
+                case ComputePipelineReplayStatus::Cancelled:
+                    outcome("cancelled");
+                    break;
+                case ComputePipelineReplayStatus::Skipped:
+                    counters.skipped.fetch_add(1, std::memory_order_relaxed);
+                    outcome("skipped", "(compile-only replay)");
+                    break;
             }
+            return;
+        }
+        if (hooks.computeOnly) {
+            counters.skipped.fetch_add(1, std::memory_order_relaxed);
+            outcome("skipped", "(compute-only replay)");
             return;
         }
         std::vector<const std::pair<const ShaderRecompiler::PipelineIdentity, LoadedModule>*> modules;
@@ -1557,6 +1623,7 @@ private:
             const auto module = loaded.modules.find(stage.identity);
             if (module == loaded.modules.end() || module->second.stage != stage.stage) {
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
+                outcome("rejected", "(module missing)");
                 return;
             }
             modules.push_back(&*module);
@@ -1564,11 +1631,13 @@ private:
         }
         if (modules.empty() || context.descriptorCache == nullptr) {
             counters.rejected.fetch_add(1, std::memory_order_relaxed);
+            outcome("rejected", modules.empty() ? "(no stages)" : "(no descriptor cache)");
             return;
         }
         const auto store = PipelineStoreTotals();
         if (store.cached >= store.bound && !PipelineStoreCanGrow()) {
             counters.skipped.fetch_add(1, std::memory_order_relaxed);
+            outcome("skipped", "(cache full)");
             return;
         }
         const Held held(bytes);
@@ -1578,6 +1647,7 @@ private:
             auto result = readModule(modules[index]->first, modules[index]->second);
             if (result == nullptr || !servesHeap(*result)) {
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
+                outcome("rejected", result == nullptr ? "(module unreadable)" : "(no bindless heap)");
                 return;
             }
             shaders.push_back({entry.graphics.stages[index].stage, result.get(), entry.graphics.stages[index].pushConstantOffset});
@@ -1586,25 +1656,51 @@ private:
         const auto layouts = DescribeSetLayouts(context, shaders);
         if (!std::ranges::equal(layouts.mainKey, entry.graphics.mainLayoutKey) || !std::ranges::equal(layouts.fragmentKey, entry.graphics.fragmentLayoutKey) || layouts.layouts.split != entry.graphics.splitSets) {
             counters.rejected.fetch_add(1, std::memory_order_relaxed);
+            outcome("rejected", "(set layouts)");
             return;
         }
         std::uint64_t spirvBytes = 0;
         for (const auto& result : results) spirvBytes += result->spirv.size() * sizeof(std::uint32_t);
         const CompileBudget::Hold hold(BackgroundCompileBudget(context.driverId), spirvBytes, stop.get_token());
-        if (!hold.Admitted()) return;
-        const CompileMemory::Background admission(PipelineCompileMemory(context.compileMemory), spirvBytes, stop.get_token());
-        if (stop.stop_requested()) return;
-        if (!admission.Admitted()) {
-            counters.memoryRefused.fetch_add(1, std::memory_order_relaxed);
+        if (!hold.Admitted()) {
+            outcome("cancelled");
             return;
         }
-        bool created = false;
-        static_cast<void>(CachedPipeline(context, entry.graphics.state, entry.graphics.vertexInput, layouts.View(), shaders, entry.graphics.attachmentLayout, &created));
-        (created ? counters.graphics : counters.present).fetch_add(1, std::memory_order_relaxed);
+        const CompileMemory::Background admission(PipelineCompileMemory(context.compileMemory), spirvBytes, stop.get_token());
+        if (stop.stop_requested()) {
+            outcome("cancelled");
+            return;
+        }
+        if (!admission.Admitted()) {
+            counters.memoryRefused.fetch_add(1, std::memory_order_relaxed);
+            outcome("refused", "(host memory)");
+            return;
+        }
+        auto disposition = PipelineStoreDisposition::Private;
+        static_cast<void>(CachedPipeline(context, entry.graphics.state, entry.graphics.vertexInput, layouts.View(), shaders, entry.graphics.attachmentLayout, nullptr, nullptr, &disposition));
+        switch (disposition) {
+            case PipelineStoreDisposition::Created:
+                counters.graphics.fetch_add(1, std::memory_order_relaxed);
+                outcome("built");
+                break;
+            case PipelineStoreDisposition::Resident:
+                counters.present.fetch_add(1, std::memory_order_relaxed);
+                outcome("present");
+                break;
+            case PipelineStoreDisposition::Full:
+                counters.skipped.fetch_add(1, std::memory_order_relaxed);
+                outcome("skipped", "(cache full)");
+                break;
+            case PipelineStoreDisposition::Private:
+                counters.rejected.fetch_add(1, std::memory_order_relaxed);
+                outcome("rejected", "(built privately, not stored)");
+                break;
+        }
     }
 
     Context context;
     PipelineJournalHooks hooks;
+    std::mutex waiting;
     std::vector<std::thread> workers;
     std::once_flag loadOnce;
     LoadedJournal loaded;
@@ -1693,9 +1789,11 @@ State CanonicalPipelineState(const State& state) {
     return canonical;
 }
 
-bool GeneratedPipelineStage(const State& state, ShaderRecompiler::ShaderStage stage) {
+bool GeneratedPipelineStage(const State& state, std::span<const CompiledShader> shaders, ShaderRecompiler::ShaderStage stage) {
     using Stage = ShaderRecompiler::ShaderStage;
-    return (state.rectList && (stage == Stage::TessellationControl || stage == Stage::TessellationEvaluation)) || stage == Stage::Geometry;
+    if (stage == Stage::Geometry) return true;
+    const bool tessellation = stage == Stage::TessellationControl || stage == Stage::TessellationEvaluation;
+    return tessellation && (state.rectList || BarycentricPatches(state, shaders));
 }
 
 GraphicsPipelineRecipe MakeGraphicsPipelineRecipe(const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) {
@@ -1703,7 +1801,7 @@ GraphicsPipelineRecipe MakeGraphicsPipelineRecipe(const State& state, const Vert
     recipe.attachmentLayout = attachmentLayout;
     for (const auto& shader : shaders) {
         Require(shader.program != nullptr, "missing compiled shader");
-        recipe.stages.push_back({shader.stage, shader.program->Identity(), shader.pushConstantOffset, GeneratedPipelineStage(state, shader.stage)});
+        recipe.stages.push_back({shader.stage, shader.program->Identity(), shader.pushConstantOffset, GeneratedPipelineStage(state, shaders, shader.stage)});
     }
     recipe.vertexInput = vertexInput;
     recipe.mainLayoutKey.assign(resources.mainKey.begin(), resources.mainKey.end());
@@ -1796,7 +1894,7 @@ ComputeJournalScan readComputeJournal(const std::filesystem::path& path, bool sa
     FileHeader header{};
     file.read(reinterpret_cast<char*>(&header), sizeof(header));
     Require(file.gcount() == sizeof(header) && header.magic == FileMagic, "not a pipeline journal");
-    Require(header.format == FileFormat && header.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && (!sameSourceVersion || header.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion()), "the pipeline journal was written by another build");
+    Require(header.format == PipelineJournalFileFormat && header.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && (!sameSourceVersion || header.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion()), "the pipeline journal was written by another build");
     std::map<ShaderRecompiler::PipelineIdentity, JournalComputePipeline> modules;
     std::set<std::pair<ShaderRecompiler::PipelineIdentity, bool>> finished;
     auto cursor = padded(sizeof(FileHeader));
@@ -1903,13 +2001,49 @@ void FlushPipelineJournal() {
     if (journal != nullptr && !journal->Path().empty()) journal->Flush();
 }
 
-void ReportPipelineJournal() {
-    if (!profiling() || !Journal::Instance().Enabled()) return;
-    const auto totals = PipelineJournalTotals();
-    AgcDriver::ProfilePrint_nid_no_patch("[pipeline-journal] loaded %llu pipelines, %llu modules (%.1f MiB, %.0f ms); replay on %u threads: %llu graphics and %llu compute built, %llu present, %llu skipped (store full), %llu refused (host memory), %llu rejected, %llu failed in %.0f ms, holding at most %.1f MiB of modules; recorded this run: %llu graphics, %llu compute, %llu modules (%.1f MiB), %llu write failures, %llu records evicted (%.1f MiB)\n",
-                                         static_cast<unsigned long long>(totals.loadedRecipes), static_cast<unsigned long long>(totals.loadedModules), static_cast<double>(totals.loadedBytes) / (1024.0 * 1024.0), totals.loadMs, totals.replayThreads,
-                                         static_cast<unsigned long long>(totals.replayedGraphics), static_cast<unsigned long long>(totals.replayedCompute), static_cast<unsigned long long>(totals.replayPresent), static_cast<unsigned long long>(totals.replaySkipped), static_cast<unsigned long long>(totals.replayMemoryRefused), static_cast<unsigned long long>(totals.replayRejected), static_cast<unsigned long long>(totals.replayFailed), totals.replayMs, static_cast<double>(totals.replayHeldPeakBytes) / (1024.0 * 1024.0),
-                                         static_cast<unsigned long long>(totals.recordedGraphics), static_cast<unsigned long long>(totals.recordedCompute), static_cast<unsigned long long>(totals.recordedModules), static_cast<double>(totals.writtenBytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(totals.writeFailures), static_cast<unsigned long long>(totals.evictedRecords), static_cast<double>(totals.evictedBytes) / (1024.0 * 1024.0));
+void ReportPipelineJournal() noexcept {
+    try {
+        if (!profiling() || !Journal::Instance().Enabled()) return;
+        const auto totals = PipelineJournalTotals();
+        AgcDriver::ProfilePrint_nid_no_patch("[pipeline-journal] loaded %llu pipelines, %llu modules (%.1f MiB, %.0f ms); replay on %u threads: %llu graphics and %llu compute built, %llu present, %llu skipped (store full), %llu refused (host memory), %llu rejected, %llu failed in %.0f ms, holding at most %.1f MiB of modules; recorded this run: %llu graphics, %llu compute, %llu modules (%.1f MiB), %llu write failures, %llu records evicted (%.1f MiB)\n",
+                                             static_cast<unsigned long long>(totals.loadedRecipes), static_cast<unsigned long long>(totals.loadedModules), static_cast<double>(totals.loadedBytes) / (1024.0 * 1024.0), totals.loadMs, totals.replayThreads,
+                                             static_cast<unsigned long long>(totals.replayedGraphics), static_cast<unsigned long long>(totals.replayedCompute), static_cast<unsigned long long>(totals.replayPresent), static_cast<unsigned long long>(totals.replaySkipped), static_cast<unsigned long long>(totals.replayMemoryRefused), static_cast<unsigned long long>(totals.replayRejected), static_cast<unsigned long long>(totals.replayFailed), totals.replayMs, static_cast<double>(totals.replayHeldPeakBytes) / (1024.0 * 1024.0),
+                                             static_cast<unsigned long long>(totals.recordedGraphics), static_cast<unsigned long long>(totals.recordedCompute), static_cast<unsigned long long>(totals.recordedModules), static_cast<double>(totals.writtenBytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(totals.writeFailures), static_cast<unsigned long long>(totals.evictedRecords), static_cast<double>(totals.evictedBytes) / (1024.0 * 1024.0));
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[pipeline-journal] report not written: %s\n", error.what());
+    } catch (...) {
+        std::fprintf(stderr, "[pipeline-journal] report not written\n");
+    }
+}
+
+bool PipelineIdsTraced() noexcept {
+    return profiling();
+}
+
+PipelineIdText ComputePipelineId(std::uint64_t high, std::uint64_t low, bool pushConstants) noexcept {
+    PipelineIdText text{};
+    std::snprintf(text.data(), text.size(), "c%016llx%016llxp%u", static_cast<unsigned long long>(high), static_cast<unsigned long long>(low), pushConstants ? 1u : 0u);
+    return text;
+}
+
+PipelineIdText GraphicsPipelineId(const GraphicsPipelineRecipe& recipe) noexcept {
+    PipelineIdText text{};
+    try {
+        const auto bytes = EncodeGraphicsPipelineRecipe(recipe);
+        PayloadHash hash(bytes.size());
+        hash.Update(bytes);
+        std::snprintf(text.data(), text.size(), "g%016llx", static_cast<unsigned long long>(hash.Finish()));
+    } catch (...) {
+        std::snprintf(text.data(), text.size(), "unknown");
+    }
+    return text;
+}
+
+void TracePipelineId(const char* site, const char* id, const char* outcome, const char* detail) noexcept {
+    try {
+        AgcDriver::ProfilePrint_nid_no_patch("[pipeline-id] %s %s %s%s%s\n", site, id, outcome, detail[0] == '\0' ? "" : " ", detail);
+    } catch (...) {
+    }
 }
 
 std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties) {

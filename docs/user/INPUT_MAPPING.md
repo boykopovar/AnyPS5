@@ -2,7 +2,7 @@
 
 AnyPS5 accepts SDL-mapped game controllers as well as its built-in keyboard and mouse bindings. Up to 4 controllers are supported simultaneously. By default, controllers fill Players 1 through 4 in discovery order (matching `libSceUserService` users). Only the controller in the Player 1 slot is combined with keyboard and mouse input. See [stable player assignment](#stable-player-assignment) to reserve slots by serial. Xbox-style controllers and PlayStation controllers recognized by SDL use the standard PS button layout; sticks and analog triggers are passed through, and controllers can be connected or disconnected dynamically while the app is running. AnyPS5 uses its built-in input bindings when no configuration file is present. To change input bindings, create `anyps5-input.ini` beside the generated app executable. Set `ANYPS5_INPUT_CONFIG` to use a file at another path. Both the app directory and that path may contain any characters, such as `ü` or `日本`. With `ANYPS5_PAD_PORT0_STATE=controller`, keyboard and mouse input reaches the app only while a controller is bound to Player 1; see [Controller connection and user 0](USAGE.md#controller-connection-and-user-0).
 
-For an Xbox-layout controller, A/B/X/Y map to Cross/Circle/Square/Triangle, LB/RB map to L1/R1, and LT/RT map to analog L2/R2. Start maps to Options. D-pad and stick-click buttons are supported. On a PlayStation controller, touchpad clicks and the positions of up to two fingers on the touchpad are forwarded. On other controllers, View (Back) presses the touchpad at its center.
+For an Xbox-layout controller, A/B/X/Y map to Cross/Circle/Square/Triangle, LB/RB map to L1/R1, and LT/RT map to analog L2/R2. Start maps to Options. D-pad and stick-click buttons are supported. On a PlayStation controller, touchpad clicks and the positions of up to two fingers on the touchpad are forwarded. On other controllers, View (Back) presses the touchpad at its center; Create or Share does the same on a PlayStation controller whose touchpad button SDL does not report, such as one that Linux drives without access to its `/dev/hidraw` device.
 
 Keyboard, mouse, wheel and hotkey bindings use the form `Action = Type:Value`. Action names are case-insensitive. A `#` or `;` starts a comment. The first line for an action replaces its built-in bindings; later lines for the same action add alternate inputs. Duplicate entries for the same action are ignored. Actions omitted from the file keep their built-in bindings. UTF-8 files with or without a byte-order mark are supported.
 
@@ -52,7 +52,7 @@ SDLButton:b = Cross
 SDLButton:back = None
 ```
 
-Each SDL button can appear once per file. An omitted button keeps its default or its shared-file assignment. These overrides apply to all controller slots. SDL button names are case-insensitive and include `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` through `paddle4`, and `touchpad`, depending on the device. The destination accepts the same button names as `PAD:` chords or `None`. Mapping a button to `L2` or `R2` produces a full trigger press. `PAD:` hotkeys follow the resulting PlayStation button assignments.
+Each SDL button can appear once per scope per file. An omitted button keeps its default or its shared-file assignment. Overrides without a player prefix apply to all controller slots. SDL button names are case-insensitive and include `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` through `paddle4`, and `touchpad`, depending on the device. The destination accepts the same button names as `PAD:` chords or `None`. Mapping a button to `L2` or `R2` produces a full trigger press. `PAD:` hotkeys follow the resulting PlayStation button assignments.
 
 ### Controller stick and trigger remapping
 
@@ -69,7 +69,17 @@ SDLAxis:righttrigger = L2
 | `leftx`, `lefty`, `rightx`, `righty` | `LeftStickX`, `LeftStickY`, `RightStickX`, `RightStickY`, or `None`. A leading `-` inverts the stick axis. |
 | `lefttrigger`, `righttrigger` | The same button names as `SDLButton:`, or `None`. `L2` and `R2` keep the analog value. Other buttons are pressed from half travel. |
 
-To swap the sticks, assign all four stick axes. When several SDL axes share a destination, the one with the largest deflection wins. `LeftStickDeadzone` and `RightStickDeadzone` apply to the resulting PlayStation sticks. Each SDL axis can appear once per file. An omitted axis keeps its default or its shared-file assignment. These overrides apply to all controller slots, and names are case-insensitive.
+To swap the sticks, assign all four stick axes. When several SDL axes share a destination, the one with the largest deflection wins. `LeftStickDeadzone` and `RightStickDeadzone` apply to the resulting PlayStation sticks. Each SDL axis can appear once per scope per file. An omitted axis keeps its default or its shared-file assignment. Overrides without a player prefix apply to all controller slots, and names are case-insensitive.
+
+Use `P1` through `P4` after the first colon to customize one controller slot. These settings follow the assigned player slot, including [serial reservations](#stable-player-assignment). A slot-specific assignment takes priority over an assignment for all slots. A title profile can replace a shared-file assignment in the same scope.
+
+Older builds reject these player-scoped entries. Before rolling back, restore compatible copies of the shared INI and any active per-app profiles, or remove the player-scoped button and axis entries from those files.
+
+```ini
+SDLButton:a = Cross
+SDLButton:P2:a = Circle
+SDLAxis:P2:righty = -RightStickY
+```
 
 ### Reloading the mapping
 
@@ -133,6 +143,7 @@ The same file also accepts these settings, each at most once, in the form `Setti
 | Setting | Value | Default |
 |---------|-------|---------|
 | `LeftStickDeadzone`, `RightStickDeadzone` | Whole percentage from 0 to 90 of the controller stick's travel that reads as centered. Outside it the travel is rescaled, so the stick still reaches its full range. Keyboard and mouse stick bindings are not affected. | `0` |
+| `LeftStickSaturation`, `RightStickSaturation` | Percentage from 50 to 100 of the controller stick's range beyond its deadzone needed for full deflection. For example, 80 lets a stick reach full deflection after 80% of that range. Applies after controller axis remapping. | `100` |
 | `MouseSensitivity` | Number greater than 0 and at most 10. At 1, moving the mouse 3000 counts per second tilts the stick fully, about 5 cm per second at 1600 DPI; a larger number needs less movement. | `1` |
 | `MouseStickTarget` | `Left` or `Right`. Selects which analog stick is controlled by mouse movement when `ToggleMouse` is enabled. | `Right` |
 | `MouseVerticalScale` | Number from 0.1 to 10 that multiplies vertical mouse speed, for games that pitch slower or faster than they turn. | `1` |
@@ -290,6 +301,8 @@ On the Configuration page, enter the app's exact title ID to download a [per-app
 
 On the Configuration page, open **Controller buttons** to assign an SDL button to a PlayStation button. Choose `None` to disable it or **No override** to omit its `SDLButton:` line and keep the inherited mapping. Open **Controller sticks and triggers** to do the same for `SDLAxis:` lines. These assignments apply to all connected controllers.
 
+If you reload the same tab with unsaved edits, the input mapper offers to restore or discard its session draft. The draft stays in the browser tab and depends on session storage being available. Copy or download the INI to keep your configuration outside that tab.
+
 Use Native settings to edit values such as `MouseSensitivity` or `ToggleActions`. Leave a setting blank to inherit its value. The configurator validates settings and controller assignments and includes them in the preview, clipboard and downloaded file. Invalid or duplicate entries are reported with their line number.
 
 From the repository root, with Node.js 22 or later:
@@ -306,7 +319,7 @@ npm --prefix tools/input-mapper test
 
 Controls, Configuration and Help are separate views; switching views preserves bindings. Search covers all control groups. The group selector supports arrow keys, Home and End. Input and language menus support search, arrow keys and Enter; Escape cancels selection. Menus open beside their fields on larger screens and as bottom sheets on phones. The interface uses system fonts and respects reduced-motion preferences.
 
-The translation button selects one of 24 interface and FAQ languages. First visits use English; a saved language choice takes priority. Egyptian Arabic appears first in the language list. Arabic, Urdu and Persian use right-to-left layouts. Only the language preference is persisted; copy or download input changes before reloading.
+The translation button selects one of 24 interface and FAQ languages. First visits use English; a saved language choice takes priority. Egyptian Arabic appears first in the language list. Arabic, Urdu and Persian use right-to-left layouts. The language preference is saved across visits. For unsaved input edits, see the same-tab draft recovery described above.
 
 Keyboard capture converts physical browser key codes to SDL scancode names. Escape cancels capture; select Escape manually to assign it. Composition, ambiguous keys and some browser or system shortcuts require manual selection. Names containing `#` or `;` cannot be exported because those characters start INI comments. The key catalogue follows SDL commit `74be4c2836da0940f0144d0d97852606f9ab11e9`, the commit `3rdparty/SDL2` is pinned to. The source-contract tests compare actions, restrictions and defaults with the current native input code.
 

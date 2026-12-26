@@ -82,12 +82,14 @@ std::uint64_t descriptorBaseAddress(std::span<const std::uint32_t> words) {
     return base << 8u;
 }
 
-std::uint64_t normalizedDescriptorBaseAddress(std::uint64_t baseAddress, TextureTileMode tileMode, std::uint32_t* pipeBankXor) {
+std::uint64_t normalizedDescriptorBaseAddress(std::uint64_t baseAddress, TextureTileMode tileMode, std::uint32_t format, bool multisampled, std::uint32_t* pipeBankXor) {
     auto xorBytes = 0u;
     if (XorSwizzleMode(tileMode) != 0) {
         xorBytes = static_cast<std::uint32_t>(baseAddress & (tileMode == TextureTileMode::kS4KBX || tileMode == TextureTileMode::kD4KBX ? 0xfffu : 0xffffu));
-        baseAddress -= xorBytes;
+    } else if (baseAddress % 32768u != 0 && !multisampled && IsGcnMacroTiled(tileMode) && !IsGcnDepthTiled(tileMode)) {
+        xorBytes = GcnBaseSwizzle(GcnTiling(tileMode, BytesPerElement(format)), baseAddress);
     }
+    baseAddress -= xorBytes;
     if (pipeBankXor != nullptr) *pipeBankXor = xorBytes;
     return baseAddress;
 }
@@ -186,15 +188,15 @@ std::optional<std::uint64_t> TextureResourceAllocationAddress(std::span<const st
     const auto baseAddress = descriptorBaseAddress(words);
     if (baseAddress == 0) return std::nullopt;
     const bool gcn = ShaderRecompiler::GcnGuestShaders();
-    TextureTileMode tileMode;
+    const auto type = static_cast<ShaderRecompiler::ImageType>((words[3] >> 28u) & 0xfu);
+    const bool multisampled = (type == ShaderRecompiler::ImageType::Color2DMsaa || type == ShaderRecompiler::ImageType::Color2DMsaaArray) && ((words[3] >> 16u) & 0xfu) != 0u;
     try {
-        tileMode = resolveDescriptorTileMode(words, gcn);
+        const auto normalized = normalizedDescriptorBaseAddress(baseAddress, resolveDescriptorTileMode(words, gcn), (words[1] >> 20u) & 0x1ffu, multisampled, nullptr);
+        if (normalized == 0) return std::nullopt;
+        return normalized;
     } catch (const std::runtime_error&) {
         return std::nullopt;
     }
-    const auto normalized = normalizedDescriptorBaseAddress(baseAddress, tileMode, nullptr);
-    if (normalized == 0) return std::nullopt;
-    return normalized;
 }
 
 std::array<std::uint32_t, 8> R128TextureWords(std::span<const std::uint32_t> words) {
@@ -234,6 +236,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     const bool gcn = ShaderRecompiler::GcnGuestShaders();
     std::array<std::uint32_t, 8> local{};
     std::copy(descriptor.begin(), descriptor.end(), local.begin());
+    const auto gcnArrayDepth = gcn ? ShaderRecompiler::GcnImageArrayDepth(local[6]) : 0u;
     const auto gcnTiling = gcn ? local[7] : 0u;
     if (gcn) local[6] = local[7] = 0u;
     ClearIgnoredTextureFields(local);
@@ -345,7 +348,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     // hardware never addresses them, so the view ends at the surface's last level.
     if (baseLevel <= maxMip) lastLevel = std::min(lastLevel, maxMip);
     std::uint32_t pipeBankXor = 0;
-    baseAddress = normalizedDescriptorBaseAddress(baseAddress, tileMode, &pipeBankXor);
+    baseAddress = normalizedDescriptorBaseAddress(baseAddress, tileMode, format, samples > 1u, &pipeBankXor);
     Require(baseAddress != 0, "guest texture descriptor has a null base address");
 
     std::uint32_t linearPitch = 0;
@@ -419,6 +422,9 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
         result.gcnPitch = ShaderRecompiler::GcnImagePitch(gcnTiling);
         result.gcnPow2Pad = ShaderRecompiler::GcnImagePow2Pad(gcnTiling);
         result.gcnLinearGeneral = ShaderRecompiler::GcnImageTilingIndex(gcnTiling) == 31u;
+        if (dimension == TextureDimension::k1DArray || dimension == TextureDimension::k2DArray) result.gcnAllocatedSlices = std::max(gcnArrayDepth, depth + 1u);
+        if (dimension == TextureDimension::kCube) result.gcnAllocatedSlices = std::max(gcnArrayDepth * 6u, depth + 1u);
+        if (result.gcnAllocatedSlices == 1u) result.gcnAllocatedSlices = 0u;
         requireDescribed(result.gcnPitch >= width, "PS4 texture descriptor has a pitch below its width");
     }
     result.linearPitch = linearPitch;

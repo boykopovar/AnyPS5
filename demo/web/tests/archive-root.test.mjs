@@ -405,6 +405,48 @@ for (const [entries, message] of [
   finally { await archive.close(); }
 }
 
+function selfFile(magic, encrypted = false) {
+  const bytes = new Uint8Array(0x400);
+  bytes.set(magic);
+  bytes[0x18] = 2;
+  bytes[0x20] = 4;
+  bytes[0x40] = encrypted ? 6 : 4;
+  return bytes;
+}
+const plainSelf = selfFile([0x4f, 0x15, 0x3d, 0x1d]);
+const kernelSelf = selfFile([0x54, 0x14, 0xf5, 0xee]);
+const encryptedSelf = selfFile([0x54, 0x14, 0xf5, 0xee], true);
+for (const [files, chosen] of [
+  [{ "eboot.bin": plainSelf, "helper.elf": header }, "eboot.bin"],
+  [{ "eboot.bin": kernelSelf, "helper.elf": header, "updater.elf": header }, "eboot.bin"],
+  [{ "EBOOT.BIN": plainSelf, "helper.elf": plainSelf }, "EBOOT.BIN"],
+  [{ "eboot.bin": header, "helper.elf": header }, "eboot.bin"],
+  [{ "eboot.bin": plainSelf, "eboot.elf": header, "helper.elf": header }, "eboot.elf"],
+  [{ "eboot.bin": encryptedSelf, "eboot.bin.esbak": header }, "eboot.bin.esbak"],
+  [{ "eboot.bin": header, "eboot.bin.esbak": header }, "eboot.bin"],
+  [{ "eboot.bin": encryptedSelf, "game.elf": header }, "game.elf"],
+  [{ "eboot.bin": encryptedSelf }, "eboot.bin"],
+  [{ "eboot.bin": encryptedSelf, "game.elf": header, "other.elf": header }, null],
+  [{ "eboot.elf": header, "eboot.dec.elf": header }, null],
+  [{ "game.self": plainSelf, "other.self": plainSelf }, null]
+]) {
+  for (const [root, refusal] of [["title/", /Found 2 executables next to sce_sys/], ["prx/", /This doesn't look like a PS5 app/]]) {
+    const entries = [...Object.entries(files).map(([name, bytes]) => [root + name, false, bytes]), [root + "sce_sys/param.json", false, new TextEncoder().encode("{}")]];
+    for (const selection of [await zipped(entries), entries.map(([name, , bytes]) => ({ path: name, file: new Blob([bytes]) }))]) {
+      const archive = new Archive(selection);
+      try {
+        if (chosen === null) await assert.rejects(archive.inspect(() => {}), refusal);
+        else {
+          const summary = await archive.inspect(() => {});
+          assert.equal(summary.name, chosen);
+          assert.equal(summary.root, root);
+          assert.equal(summary.files, entries.length);
+        }
+      } finally { await archive.close(); }
+    }
+  }
+}
+
 for (const cleanupRejects of [false, true]) {
   const failure = new Error("input read failed");
   let aborted = false;

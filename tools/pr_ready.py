@@ -14,12 +14,14 @@ QUEUE_SIZE = 30
 BLOCKING_LABELS = {"needs rebase", "perf numbers missing", "open PR limit"}
 CONVENTIONS_CHECK = "conventions"
 BOT_CHECKS = {"intake", "labels", "eligibility", "report", "pr"}
+IMPORT_CHECK = "Import resolution evidence"
 BUILD_CHECKS = {"linux", "windows", "relinker", "relinker-asan", "register-context", "write-watch", "pipe-write", "edge-watch"}
 FAILED = {"failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale", "error"}
 PASSED = {"success", "neutral"}
 MARKER = "<!-- pr-review-queue -->"
 WRITE_PAUSE = 1.0
 PAGE_SIZE = 25
+HEAD_CHANGED = "GitHub lists the checks of another head commit"
 
 PULL_FIELDS = """
 fragment Readiness on PullRequest {
@@ -110,10 +112,6 @@ def check_of(node):
             "conclusion": str(node.get("conclusion") or "").lower() or None}
 
 
-class HeadChanged(ValueError):
-    pass
-
-
 def pull(node):
     if not isinstance(node, dict) or type(node.get("number")) is not int or node["number"] < 1:
         raise ValueError("expected a positive pull request number")
@@ -121,9 +119,8 @@ def pull(node):
         raise ValueError(f"#{node['number']}: draft flag must be a boolean")
     commits = listed(node.get("commits"))
     commit = commits[0]["commit"] if commits else {}
-    if commits and "headRefOid" in node and commit.get("oid") != node["headRefOid"]:
-        raise HeadChanged(f"#{node['number']}: head commit changed while reading checks")
-    rollup = commit.get("statusCheckRollup")
+    head_changed = bool(commits) and "headRefOid" in node and commit.get("oid") != node["headRefOid"]
+    rollup = None if head_changed else commit.get("statusCheckRollup")
     contexts = (rollup or {}).get("contexts") or {}
     author = (node.get("author") or {}).get("login") or "ghost"
     labels = listed(node.get("labels"))
@@ -144,6 +141,7 @@ def pull(node):
         "labels": {item["name"] for item in labels},
         "changes": sorted({login for login in reviews if login.casefold() not in requested}),
         "checks": [check_of(item) for item in listed(contexts)] if contexts else [],
+        "head_changed": head_changed,
         "checks_incomplete": bool((contexts.get("pageInfo") or {}).get("hasNextPage")),
         "incomplete_metadata": incomplete,
     }
@@ -155,7 +153,8 @@ def latest_checks(checks):
         key = check["name"], check["source"]
         if key not in latest or check["id"] > latest[key]["id"]:
             latest[key] = check
-    return [check for check in latest.values() if check["name"] not in BOT_CHECKS]
+    return [check for check in latest.values() if check["name"] not in BOT_CHECKS
+            and (check["name"], check["conclusion"]) != (IMPORT_CHECK, "action_required")]
 
 
 def blockers(pr, base="main"):
@@ -171,7 +170,9 @@ def blockers(pr, base="main"):
         reasons.append("too many checks to read")
     if pr["incomplete_metadata"]:
         reasons.append("incomplete " + ", ".join(pr["incomplete_metadata"]))
-    if not conventions:
+    if pr["head_changed"]:
+        reasons.append(HEAD_CHANGED)
+    elif not conventions:
         reasons.append("conventions has not run")
     elif all(check["done"] and check["conclusion"] not in FAILED | {"success"} for check in conventions):
         reasons.append("conventions did not pass")
@@ -241,19 +242,15 @@ def fetch(repo, base="main"):
                 "-f", f"base={base}", "-F", f"size={PAGE_SIZE}"]
         if after:
             args += ["-f", f"after={after}"]
-        for attempt in range(3):
+        for _ in range(3):
             page = json.loads(pr_labels.gh(*args))
             if page.get("errors"):
                 raise ValueError(str(page["errors"])[:300])
             connection = page["data"]["repository"]["pullRequests"]
-            try:
-                entries = [pull(node) for node in listed(connection)]
-            except HeadChanged:
-                if attempt == 2:
-                    raise
-            else:
-                prs.extend(entries)
+            entries = [pull(node) for node in listed(connection)]
+            if not any(pr["head_changed"] for pr in entries):
                 break
+        prs.extend(entries)
         if not connection["pageInfo"]["hasNextPage"]:
             return unique_pulls(prs)
         after = pagination_cursor(connection, seen, "open pull request")
@@ -378,6 +375,9 @@ def main(argv=None):
         if not mine:
             print(f"{args.author} has no open pull request to {args.base}")
         return 0
+    for pr in prs:
+        if pr["head_changed"]:
+            print(f"not queued #{pr['number']}: {HEAD_CHANGED}")
     ready = ranked(prs, args.base)
     queue = ready[:QUEUE_SIZE]
     try:
