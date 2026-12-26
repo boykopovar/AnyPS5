@@ -918,6 +918,21 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/EcCurves.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_libressl3_ec_curves_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/EcCurves.cpp)
+    target_include_directories(guest_libressl3_ec_curves_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl3_ec_curves_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
+    configure_windows_unwind(guest_libressl3_ec_curves_tests)
+    add_test(NAME guest_libressl3_ec_curves COMMAND guest_libressl3_ec_curves_tests)
+    set_tests_properties(guest_libressl3_ec_curves PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_ec_curves PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/EcAsn1.cpp)
 if(BUILD_TESTING)
     add_test_executable(guest_libressl3_ec_public_key_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/EcPublicKey.cpp)
