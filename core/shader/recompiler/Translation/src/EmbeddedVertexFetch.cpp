@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <optional>
 #include <stdexcept>
 
 namespace ShaderRecompiler {
@@ -22,7 +23,8 @@ enum class SgprValueKind {
     AttributeTable,
     Attribute,
     BufferTable,
-    Buffer
+    Buffer,
+    FormatWord
 };
 
 struct SgprValue {
@@ -150,6 +152,54 @@ bool isAttributePropagationAlu(RdnaOpcode opcode) {
     }
 }
 
+bool isWord3VFormatSelect(const ScalarBank& sgprs, const RdnaInstruction& inst);
+
+bool overwritesScalarProvenance(const ScalarBank& sgprs, const RdnaInstruction& inst) {
+    if (inst.op == RdnaOpcode::SCselectB32) {
+        return !isWord3VFormatSelect(sgprs, inst);
+    }
+    switch (inst.op) {
+    case RdnaOpcode::SMovB32:
+    case RdnaOpcode::SMovkI32:
+    case RdnaOpcode::SMovreldB32:
+    case RdnaOpcode::SMovreldB64:
+    case RdnaOpcode::SMovrelsd2B32:
+    case RdnaOpcode::SMovrelsB32:
+    case RdnaOpcode::SMovrelsB64:
+    case RdnaOpcode::SGetregB32:
+    case RdnaOpcode::SCmovkI32:
+    case RdnaOpcode::VReadlaneB32:
+    case RdnaOpcode::SBfeU32:
+    case RdnaOpcode::SAndB32:
+    case RdnaOpcode::SAddI32:
+    case RdnaOpcode::SAddU32:
+    case RdnaOpcode::SLshlB32:
+        return false;
+    default:
+        break;
+    }
+    switch (inst.family) {
+    case RdnaInstructionFamily::SOP1:
+    case RdnaInstructionFamily::SOP2:
+        return isScalarOperand(inst.destination);
+    case RdnaInstructionFamily::SOPK:
+        return isScalarOperand(inst.destination);
+    case RdnaInstructionFamily::SMEM:
+        if (inst.op >= RdnaOpcode::SAtomicAdd && inst.op <= RdnaOpcode::SStoreDwordx4) {
+            return inst.glc && isScalarOperand(inst.destination);
+        }
+        return isScalarOperand(inst.destination) && !isScalarLoad(inst.op);
+    case RdnaInstructionFamily::VOP1:
+    case RdnaInstructionFamily::VOP2:
+    case RdnaInstructionFamily::VOP3:
+    case RdnaInstructionFamily::VOP3P:
+    case RdnaInstructionFamily::VOPC:
+        return isScalarOperand(inst.destination) || isScalarOperand(inst.destination2);
+    default:
+        return false;
+    }
+}
+
 std::uint32_t scalarBfeU32(std::uint32_t source, std::uint32_t field) {
     const std::uint32_t count = std::min((field >> 16u) & 0x7fu, 32u);
     if (count == 0u) {
@@ -165,6 +215,17 @@ std::int32_t bufferAttributeFromOffset(std::uint32_t rawOffset, std::uint32_t dw
 
 std::uint32_t decodedDstSize(const RdnaInstruction& inst) {
     return std::max<std::uint32_t>(inst.dataDwordCount, 1u);
+}
+
+std::uint32_t overwrittenScalarDwords(const RdnaInstruction& inst, std::uint32_t waveSize) {
+    if (inst.op == RdnaOpcode::SMemtime || inst.op == RdnaOpcode::SMemrealtime) return 2u;
+    if (inst.op == RdnaOpcode::VReadfirstlaneB32 || inst.op == RdnaOpcode::VReadlaneB32) return 1u;
+    if (inst.family == RdnaInstructionFamily::VOP1 || inst.family == RdnaInstructionFamily::VOP2 ||
+        inst.family == RdnaInstructionFamily::VOP3 || inst.family == RdnaInstructionFamily::VOP3P ||
+        inst.family == RdnaInstructionFamily::VOPC) {
+        return waveSize == 64u ? 2u : 1u;
+    }
+    return decodedDstSize(inst);
 }
 
 std::uint32_t embeddedFetchDstSize(const RdnaInstruction& inst) {
@@ -428,6 +489,103 @@ bool holdsLoadedDescriptor(const ScalarBank& sgprs, std::uint32_t slot) {
     return true;
 }
 
+bool isProvenancePrefix(const std::vector<std::uint32_t>& prefix, const std::vector<std::uint32_t>& longer) {
+    return prefix.size() <= longer.size() && std::equal(prefix.begin(), prefix.end(), longer.begin());
+}
+
+std::optional<SgprValue> formatWord(const ScalarBank& sgprs, const RdnaInstruction& inst) {
+    switch (inst.op) {
+    case RdnaOpcode::SAndB32:
+    case RdnaOpcode::SOrB32:
+    case RdnaOpcode::SLshlB32:
+    case RdnaOpcode::SBfeU32:
+    case RdnaOpcode::SLshl4AddU32:
+    case RdnaOpcode::SBfeU64:
+        break;
+    default:
+        return std::nullopt;
+    }
+    std::optional<SgprValue> result;
+    const auto absorb = [&](const SgprValue& value, bool attributeWord) {
+        if (value.attributeId < 0 || value.loadPcs.empty()) return false;
+        if (!result) {
+            result = SgprValue{};
+            result->kind = SgprValueKind::FormatWord;
+            result->attributeId = value.attributeId;
+            result->dword = attributeWord ? 1u : 0u;
+            result->loadPcs = value.loadPcs;
+            return true;
+        }
+        if (result->attributeId != value.attributeId) return false;
+        if (isProvenancePrefix(result->loadPcs, value.loadPcs)) {
+            result->loadPcs = value.loadPcs;
+        } else if (!isProvenancePrefix(value.loadPcs, result->loadPcs)) {
+            return false;
+        }
+        if (attributeWord) result->dword = 1u;
+        return true;
+    };
+    const auto absorbSlot = [&](std::uint32_t slot) {
+        if (slot >= sgprs.size()) return false;
+        const auto& value = sgprs[slot];
+        switch (value.kind) {
+        case SgprValueKind::Constant:
+            return true;
+        case SgprValueKind::Attribute:
+            return absorb(value, true);
+        case SgprValueKind::Buffer:
+            return value.dword == 3u && absorb(value, false);
+        case SgprValueKind::FormatWord:
+            return absorb(value, value.dword != 0u);
+        default:
+            return false;
+        }
+    };
+    const auto absorbOperand = [&](const RdnaOperand& operand) {
+        std::uint32_t constant = 0u;
+        if (tryConstantOperand(sgprs, operand, constant)) return true;
+        return isScalarOperand(operand) && absorbSlot(scalarSlot(operand));
+    };
+    const std::array<const RdnaOperand*, 2> sources{&inst.source0, &inst.source1};
+    for (std::size_t i = 0u; i < sources.size(); i++) {
+        const auto& source = *sources[i];
+        if (inst.op == RdnaOpcode::SBfeU64 && i == 0u && isScalarOperand(source)) {
+            const auto slot = scalarSlot(source);
+            if (!absorbSlot(slot) || !absorbSlot(slot + 1u)) return std::nullopt;
+            continue;
+        }
+        if (!absorbOperand(source)) return std::nullopt;
+    }
+    return result;
+}
+
+bool isWord3VFormatSelect(const ScalarBank& sgprs, const RdnaInstruction& inst) {
+    if (inst.op != RdnaOpcode::SCselectB32 || inst.destination.kind != RdnaOperandKind::ScalarRegister) return false;
+    const auto dst = inst.destination.reg;
+    if (dst < 3u || dst >= sgprs.size()) return false;
+    const auto base = dst - 3u;
+    if (!holdsLoadedDescriptor(sgprs, base) || sgprs[base].dword != 0u) return false;
+    const auto& loaded = sgprs[dst];
+    const std::array<const RdnaOperand*, 2> sources{&inst.source0, &inst.source1};
+    bool hasLoadedWord = false;
+    bool hasAttributeDerivation = false;
+    for (const auto* source : sources) {
+        if (!isScalarOperand(*source)) continue;
+        const auto slot = scalarSlot(*source);
+        if (slot >= sgprs.size()) continue;
+        const auto& value = sgprs[slot];
+        if (value.kind == SgprValueKind::Buffer && value.attributeId == loaded.attributeId &&
+            value.dword == 3u && value.loadPcs == loaded.loadPcs) {
+            hasLoadedWord = true;
+        } else if (value.attributeId == loaded.attributeId &&
+                   (value.kind == SgprValueKind::Attribute || (value.kind == SgprValueKind::FormatWord && value.dword != 0u)) &&
+                   isProvenancePrefix(value.loadPcs, loaded.loadPcs)) {
+            hasAttributeDerivation = true;
+        }
+    }
+    return hasLoadedWord && hasAttributeDerivation;
+}
+
 bool carryObserved(const RdnaProgram& program, std::size_t addIndex, std::uint32_t waveSize) {
     const auto& add = program.instructions[addIndex];
     if (add.op == RdnaOpcode::VAddNcU32) return false;
@@ -504,6 +662,7 @@ EmbeddedFetchPlan EmbeddedVertexFetchAnalyzer::Analyze(const RdnaProgram& progra
                 (vertexIndexAccumulator ? vertexAddPcs : instanceAddPcs).push_back(inst.programCounter);
             }
         }
+        const auto format = formatWord(sgprs, inst);
         switch (inst.op) {
         case RdnaOpcode::VWritelaneB32: {
             std::uint32_t lane = 0u;
@@ -667,6 +826,14 @@ EmbeddedFetchPlan EmbeddedVertexFetchAnalyzer::Analyze(const RdnaProgram& progra
                 }
             }
             break;
+        }
+        if (overwritesScalarProvenance(sgprs, inst)) {
+            clearScalarRange(sgprs, inst.destination, overwrittenScalarDwords(inst, waveSize));
+            clearScalarRange(sgprs, inst.destination2, overwrittenScalarDwords(inst, waveSize));
+        }
+        if (format && isScalarOperand(inst.destination) && scalarSlot(inst.destination) < sgprs.size() &&
+            sgprs[scalarSlot(inst.destination)].kind != SgprValueKind::Attribute) {
+            sgprs[scalarSlot(inst.destination)] = *format;
         }
         if (inst.op == RdnaOpcode::VMovreldB32 || inst.op == RdnaOpcode::VMovrelsdB32 || inst.op == RdnaOpcode::VMovrelsd2B32 || inst.op == RdnaOpcode::VSwaprelB32) {
             vectorLanes.clear();
