@@ -654,7 +654,7 @@ public:
         resolution.dcc = dcc.contains(image);
         resolution.perUse = resolution.dcc;
 #ifdef APS5_AGC_ALLOCATION_COUNT
-        if (failAllocation >= 0) SetAllocationFailureCountdown_nid_no_patch(std::exchange(failAllocation, -1));
+        if (failAllocation >= 0) FailAllocationsAfter_nid_no_patch(static_cast<std::size_t>(std::exchange(failAllocation, -1)));
 #endif
         return resolution;
     }
@@ -2741,7 +2741,7 @@ void stateConsistencyTests(const Device& device) {
             } catch (const std::bad_alloc&) {
                 ++failed;
             }
-            SetAllocationFailureCountdown_nid_no_patch(-1);
+            StopAllocationFailures_nid_no_patch();
             Require(service.Find(key) == fixture.table->Find(key), "a failed bindless placement split host and shader keys");
             service.Serve(served, recorder);
             const auto retried = service.Find(key);
@@ -2776,7 +2776,7 @@ void stateConsistencyTests(const Device& device) {
             } catch (const std::bad_alloc&) {
                 ++failed;
             }
-            SetAllocationFailureCountdown_nid_no_patch(-1);
+            StopAllocationFailures_nid_no_patch();
             fixture.resolver->failAllocation = -1;
             fixture.table->ForgetReportedMisses();
             std::fill_n(order, Fixture::Records, first);
