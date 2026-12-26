@@ -1,0 +1,5 @@
+# libSceCommonDialog
+
+## change [`sce::CommonDialogUtil::Client` getAppId, getClientState, launchCmnDialog, updateState, getFinishData, closeModule, getResult, isInitializedStatus, isFinish and isCloseReq]
+
+- [`sce::CommonDialogUtil::Client` getAppId, getClientState, launchCmnDialog, updateState, getFinishData, closeModule, getResult, isInitializedStatus, isFinish and isCloseReq](../../../core/libs/prx/libSceCommonDialog/InventoryExports.cpp) (libSceCommonDialog) - only the answer for a client without an implementation is implemented. In firmware 13.42 each first loads the 64-bit pointer at offset 8 of the client; while it is null, getAppId, getClientState and launchCmnDialog return -1, updateState, getFinishData, closeModule and getResult return `0x80B8000E`, and isInitializedStatus, isFinish and isCloseReq return 0. A non-null pointer leads into the implementation, which is not modelled, and throws. A null or unreadable client calls `GuestFault_nid_no_patch`; the module loads the pointer at offset 8 from it. The parameters beyond the client are from the mangled names. Read from disassembly, not measured on a console.
