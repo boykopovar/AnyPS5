@@ -10274,7 +10274,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
         const auto begin = layerBegin(layer);
         const auto held = std::span(original).subspan(static_cast<std::size_t>(begin - descriptor.baseAddress), static_cast<std::size_t>(layerBytes(layer)));
         const std::vector<std::byte> before(again ? held.begin() : held.end(), held.end());
-        GuestMemory::ReadCommittedUnsynced(begin, held);
+        if (again || !layerOriginal[layer]) GuestMemory::ReadCommittedUnsynced(begin, held);
         if (holdsKeyClear) return;
         GuestMemory::CollectWrittenBlocks(begin, held.size(), decidedAt, guestWritten);
         for (const auto& [from, to] : guestWritten) {
@@ -10289,7 +10289,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
         }
     };
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
-        if (layers[layer] && !layerOriginal[layer]) readGuest(layer, false);
+        if (layers[layer]) readGuest(layer, false);
     }
     if (const auto hook = storeSnapshotHookForTest.load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     {
