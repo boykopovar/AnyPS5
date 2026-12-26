@@ -690,6 +690,41 @@ std::int8_t APS5_VABI ContainsQ(const void*, std::int32_t c) {
 
 using Matches = std::int32_t (APS5_VABI*)(void*, const void*, std::int32_t*, std::int32_t, std::int8_t);
 
+void Replaceable() {
+    using Destroy = void (APS5_VABI*)(void*);
+    using Id = const void* (APS5_VABI*)(const void*);
+    using Metadata = std::int8_t (APS5_VABI*)(const void*);
+    using CloneText = void* (APS5_VABI*)(const void*);
+    std::array<Slot, 11> table{};
+    table[9] = reinterpret_cast<Slot>(&TextCharAt);
+    table[10] = reinterpret_cast<Slot>(&TextChar32At);
+    const std::u16string content{u'q', 0xd83d, 0xde00, 0, 0xd900};
+    const TextObject text{table.data(), &content};
+    for (std::int32_t i = -1; i <= 5; ++i) {
+        ExpectInt(_ZNK6icu_6811Replaceable6charAtEi_nid_postfix(&text, i), TextCharAt(&text, i), "Replaceable forwards the unit index");
+        ExpectInt(_ZNK6icu_6811Replaceable8char32AtEi_nid_postfix(&text, i), TextChar32At(&text, i), "Replaceable forwards the point index");
+    }
+    ExpectInt(_ZNK6icu_6811Replaceable8char32AtEi_nid_postfix(&text, 2), 0x1f600, "trail sees the full character");
+    table[10] = nullptr;
+    Expect(Rejects([&] { _ZNK6icu_6811Replaceable8char32AtEi_nid_postfix(&text, 0); }), "missing Replaceable reader");
+    Expect(Rejects([] { _ZNK6icu_6811Replaceable6charAtEi_nid_postfix(nullptr, 0); }), "missing Replaceable");
+    alignas(8) unsigned char storage[16]{};
+    storage[8] = 0xa5;
+    _ZN6icu_6811ReplaceableC2ERKS0__nid_postfix(storage, &text);
+    Expect(storage[8] == 0xa5 && Vtable(storage) != table.data(), "the base copy writes only its own vptr");
+    Expect(SlotAt<Id>(storage, 2)(storage) == nullptr, "Replaceable inherits the base class ID");
+    ExpectInt(SlotAt<Metadata>(storage, 6)(storage), 1, "Replaceable has metadata by default");
+    Expect(SlotAt<CloneText>(storage, 7)(storage) == nullptr, "Replaceable has no default clone");
+    SlotAt<Destroy>(storage, 0)(storage);
+    Expect(storage[8] == 0xa5, "the base destructor leaves derived storage alone");
+    const auto before = liveAllocations;
+    auto* heap = uprv_malloc_nid_postfix(sizeof(void*));
+    _ZN6icu_6811ReplaceableC2ERKS0__nid_postfix(heap, &text);
+    ExpectInt(liveAllocations, before + 1, "Replaceable allocated through guest hooks");
+    SlotAt<Destroy>(heap, 1)(heap);
+    ExpectInt(liveAllocations, before, "Replaceable released once through guest hooks");
+}
+
 void Matching() {
     std::array<Slot, 11> textTable{};
     textTable[9] = reinterpret_cast<Slot>(&TextCharAt);
@@ -895,6 +930,7 @@ int main() {
     Iteration();
     BaseClasses();
     SetsFromTheCInterface();
+    Replaceable();
     Matching();
     ListOperations();
     Filtering();
