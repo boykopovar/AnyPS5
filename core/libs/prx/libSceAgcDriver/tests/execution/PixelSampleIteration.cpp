@@ -481,7 +481,10 @@ void ExpectAttributeModules() {
     both.attributes = 1u;
     both.iterated = true;
     both.inputs = PerspectiveSample | PerspectiveCenter;
-    Require(PixelModule(both, true, TwoPositionExportCode).perVertex, "an attribute read at the sample and at the pixel center got one host position");
+    const auto fallback = PixelModule(both, true, TwoPositionExportCode);
+    Require(fallback.perVertex, "an attribute read at the sample and at the pixel center got one host position");
+    const auto atCenter = [](const auto& offset) { return offset[0] == 0.0f && offset[1] == 0.0f; };
+    Require(!fallback.offsets.empty() && std::ranges::all_of(fallback.offsets, atCenter) && fallback.variableOffset && Has(fallback, spv::BuiltInSampleId), "an attribute read at the sample and at the pixel center lost one of the two positions");
     both.iterated = false;
     both.samples = 1;
     Require(!PixelModule(both, true, TwoPositionExportCode).perVertex, "a single-sample attribute read through two pairs is not interpolated by the host");
@@ -717,8 +720,8 @@ int main() {
         Pass single;
         single.samples = 1;
         ran += Run(*device, single, "1x PERSP_SAMPLE, POS and ANCILLARY") ? 1u : 0u;
-        if (ran == 0u && GeometrySkips > 0u) {
-            std::puts("skipped, every draw needs the barycentric geometry shader and the device lacks geometryShader");
+        if (GeometrySkips > 0u) {
+            std::printf("skipped, %u draws need the barycentric geometry shader and the device lacks geometryShader; the other %u passed\n", GeometrySkips, ran);
             return VulkanTestSkipped;
         }
         Require(ran >= 11u, "fewer than eleven draws ran");
