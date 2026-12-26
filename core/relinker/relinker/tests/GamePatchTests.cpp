@@ -10,6 +10,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -811,6 +812,11 @@ void relocationOverlap() {
     rejects([&] { CheckOverlaps("t", before, {.RelaPltData = table}); }, "RelaPltData");
     CheckOverlaps("t", adjacent, {.RelaData = table, .RelaPltData = table});
     CheckOverlaps("t", {{0x1010, 2, 0x200c}}, {.RelaData = table});
+    for (const auto& [type, extent] : {std::pair<std::uint64_t, std::uint64_t>{2, 4}, {10, 4}, {1, 8}, {8, 8}, {36, 16}}) {
+        Io::WriteU64(table, 8, type);
+        rejects([&] { CheckOverlaps("t", {{0x1010, 1, 0x2010 + extent - 1}}, {.RelaData = table}); }, "relocation target at va=0x2010");
+        CheckOverlaps("t", {{0x1010, 1, 0x2010 + extent}}, {.RelaData = table});
+    }
 }
 
 void manifestConfig() {
