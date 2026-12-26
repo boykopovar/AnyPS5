@@ -873,6 +873,27 @@ class ProgressTests(unittest.TestCase):
             self.assertNotIn("<td>0</td>", html)
 
 
+    def test_member_calls_do_not_reach_same_named_free_stubs_through_helpers(self):
+        source = """struct Reader { void Read(); };
+static void Read() { NotImplemented_nid_no_patch(__func__); }
+static void ForwardPointer(Reader* reader) { reader->Read(); }
+static void ForwardObject(Reader reader) { reader.Read(); }
+static void ForwardGlobal() { ::Read(); }
+static void ForwardAgain() { ForwardGlobal(); }
+int APS5_VABI DirectPointer(Reader* reader) { reader->Read(); return 0; }
+int APS5_VABI DirectObject(Reader reader) { reader.Read(); return 0; }
+int APS5_VABI ViaPointer(Reader* reader) { ForwardPointer(reader); return 0; }
+int APS5_VABI ViaObject(Reader reader) { ForwardObject(reader); return 0; }
+int APS5_VABI GlobalCall() { ForwardAgain(); return 0; }
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            library = Path(directory) / "libSceExample"
+            library.mkdir()
+            (library / "Export.cpp").write_text(source, encoding="utf-8")
+            group = progress.scan_library(library)
+        self.assertEqual(group["done_names"], ["DirectObject", "DirectPointer", "ViaObject", "ViaPointer"])
+        self.assertEqual(group["todo_names"], ["GlobalCall"])
+
     def test_qualified_calls_match_only_the_global_wrapper(self):
         wrapper = "static void Fail() { NotImplemented_nid_no_patch(__func__); }\n"
         cases = {"obj->Fail();": "done", "obj.Fail();": "done", "X::Fail();": "done",
