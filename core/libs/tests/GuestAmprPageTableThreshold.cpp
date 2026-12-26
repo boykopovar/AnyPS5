@@ -14,7 +14,7 @@ static void Require(bool value, std::source_location location = std::source_loca
     std::abort();
 }
 
-static void Check(int (*set)(int)) {
+static void Check(int (APS5_VABI* set)(int)) {
     for (const int threshold : {0, 1, 80, 1000, 9826, 9827}) {
         *__error_nid_postfix() = 0;
         Require(set(threshold) == 0);
