@@ -644,6 +644,11 @@ struct ProtectedRange {
     int prot;
 };
 
+struct ProtectionLimit {
+    std::uint64_t end;
+    int prot;
+};
+
 struct ReservationRange {
     std::uintptr_t end;
     std::uint64_t mappingSerial;
@@ -662,6 +667,7 @@ struct DirectMemoryState {
     std::map<std::uint64_t, PhysicalPage> physPages;
     std::map<std::uintptr_t, DirectMapping> directMappings;
     std::map<std::uint64_t, std::uint64_t> releaseClaims;
+    std::map<std::uint64_t, ProtectionLimit> protectionLimits;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> mapHolds;
 #ifdef _WIN32
     std::condition_variable mapHoldEnded;
@@ -688,6 +694,7 @@ auto& g_physBlocks = MemoryState().physBlocks;
 auto& g_physPages = MemoryState().physPages;
 auto& g_directMappings = MemoryState().directMappings;
 auto& g_releaseClaims = MemoryState().releaseClaims;
+auto& g_protectionLimits = MemoryState().protectionLimits;
 auto& g_mapHolds = MemoryState().mapHolds;
 auto& g_physicalSpans = MemoryState().physicalSpans;
 auto& g_protectionLock = MemoryState().protectionLock;
@@ -695,6 +702,21 @@ auto& g_protections = MemoryState().protections;
 auto& g_reservationLock = MemoryState().reservationLock;
 auto& g_reservations = MemoryState().reservations;
 auto& g_poolCommits = MemoryState().poolCommits;
+
+void SplitProtectionLimit(std::uint64_t at) {
+    auto limit = g_protectionLimits.upper_bound(at);
+    if (limit == g_protectionLimits.begin()) return;
+    --limit;
+    if (limit->first == at || limit->second.end <= at) return;
+    g_protectionLimits.emplace_hint(std::next(limit), at, ProtectionLimit{limit->second.end, limit->second.prot});
+    limit->second.end = at;
+}
+
+void EraseProtectionLimits(std::uint64_t first, std::uint64_t last) {
+    SplitProtectionLimit(first);
+    SplitProtectionLimit(last);
+    g_protectionLimits.erase(g_protectionLimits.lower_bound(first), g_protectionLimits.lower_bound(last));
+}
 
 void SplitPhysicalSpan(std::uint64_t at) {
     auto span = g_physicalSpans.upper_bound(at);
@@ -1773,6 +1795,7 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
         return SCE_KERNEL_ERROR_EINVAL;
     }
     if ((prot & ~0x3F7) == 0 && (prot & GuestProtCpuExecute) != 0) return SCE_KERNEL_ERROR_EINVAL;
+    if (!DirectMemoryProtectionAllowed(physStart, len, prot)) return SCE_KERNEL_ERROR_EACCES;
     RequireFixedTarget(*addr, len, flags, alignment, prot);
     const DirectMapHold hold(static_cast<std::uint64_t>(physStart), static_cast<std::uint64_t>(physStart) + len);
     if (!hold) return SCE_KERNEL_ERROR_ENOMEM;
@@ -2480,8 +2503,28 @@ void ForgetDirectMemory(int64_t start, size_t len) {
     SplitPhysicalBlock(first + len);
     g_physBlocks.erase(g_physBlocks.lower_bound(first), g_physBlocks.lower_bound(first + len));
     g_physPages.erase(g_physPages.lower_bound(first), g_physPages.lower_bound(first + len));
+    EraseProtectionLimits(first, first + len);
     ErasePhysMappings(first, first + len);
     Trace("release physical 0x%llx+0x%zx", static_cast<unsigned long long>(first), len);
+}
+
+void LimitDirectMemoryProtection(int64_t start, size_t len, int prot) {
+    const auto first = static_cast<std::uint64_t>(start);
+    std::lock_guard lock(g_directLock);
+    EraseProtectionLimits(first, first + len);
+    g_protectionLimits.emplace(first, ProtectionLimit{first + len, prot});
+}
+
+bool DirectMemoryProtectionAllowed(int64_t start, size_t len, int prot) {
+    const auto first = static_cast<std::uint64_t>(start);
+    const auto last = first + len;
+    std::lock_guard lock(g_directLock);
+    auto limit = g_protectionLimits.upper_bound(first);
+    if (limit != g_protectionLimits.begin() && std::prev(limit)->second.end > first) --limit;
+    for (; limit != g_protectionLimits.end() && limit->first < last; ++limit) {
+        if ((prot & ~limit->second.prot) != 0) return false;
+    }
+    return true;
 }
 
 bool GuestReservation(std::uintptr_t addr, std::uintptr_t* start, std::uintptr_t* end) {
