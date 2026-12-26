@@ -651,6 +651,30 @@ static void CheckNanSign() {
     Require(buffer == std::u16string(u"[nan   ][  -nan][-NAN][-inf][+NAN]"), "NaN flags");
 }
 
+static void CheckNullBuffer() {
+    const auto returns = [](int result, int expected, int error) {
+        const bool matches = result == expected && errno == error;
+        errno = 77;
+        return matches;
+    };
+    char16_t buffer[8] = {};
+    errno = 77;
+    for (const std::size_t size : {0u, 1u}) {
+        Require(returns(swprintf_nid_postfix(nullptr, size, u"abc"), -1, 77), "swprintf null buffer without room for text");
+        Require(returns(FormatList(vswprintf_nid_postfix, nullptr, size, u"abc"), -1, 77), "vswprintf null buffer without room for text");
+    }
+    for (const std::size_t size : {1u, 8u}) {
+        Require(returns(swprintf_nid_postfix(nullptr, size, u""), 0, 77), "swprintf null buffer with an empty result");
+        Require(returns(FormatList(vswprintf_nid_postfix, nullptr, size, u""), 0, 77), "vswprintf null buffer with an empty result");
+    }
+    Require(returns(swprintf_nid_postfix(nullptr, 8, u"abc"), -1, 22), "swprintf null buffer with room for text");
+    Require(returns(swprintf_nid_postfix(nullptr, 8, u"%d", 7), -1, 22), "swprintf null buffer with room for a number");
+    Require(returns(FormatList(vswprintf_nid_postfix, nullptr, 8, u"abc"), -1, 22), "vswprintf null buffer with room for text");
+    Require(returns(swprintf_nid_postfix(buffer, 8, nullptr), -1, 22), "swprintf null format");
+    Require(returns(swprintf_nid_postfix(buffer, 3, u"abc"), -1, 77) && buffer == std::u16string(u"ab"), "swprintf truncation keeps errno");
+    Require(returns(FormatList(vswprintf_nid_postfix, buffer, 3, u"abc"), -1, 77) && buffer == std::u16string(u"ab"), "vswprintf truncation keeps errno");
+}
+
 static void CheckUnwritableBuffer() {
     auto* unmapped = reinterpret_cast<char16_t*>(std::uintptr_t{0x10});
     errno = 0;
@@ -700,6 +724,7 @@ int main() {
     CheckPointer();
     CheckCount();
     CheckSwprintf();
+    CheckNullBuffer();
     CheckUnwritableBuffer();
     CheckFloat();
     CheckSecureWideBoundary();
