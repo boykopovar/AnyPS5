@@ -4829,7 +4829,10 @@ void uint8x4TargetTests() {
         Require(AgcDriver::Graphics::DecodeState(queue).color.format == VK_FORMAT_R8G8B8A8_UINT, "a reversed 8_8_8_8 UINT color target was rejected");
     }
     queue.context[0x31c] = (queue.context[0x31c] & ~0x1800u) | (1u << 11u);
-    expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "unsupported color format 10 number type 4 component swap 1");
+    const auto alternate = AgcDriver::Graphics::DecodeState(queue);
+    Require(alternate.color.format == VK_FORMAT_R8G8B8A8_UINT && alternate.color.componentMapping == 0xc6u && alternate.color.uintExport, "an 8_8_8_8 UINT SWAP_ALT color target was rejected");
+    queue.context[0x8e] = 1u;
+    Require(AgcDriver::Graphics::DecodeState(queue).blends.at(0).colorWriteMask == VK_COLOR_COMPONENT_B_BIT, "the red export of an 8_8_8_8 UINT SWAP_ALT color target is not written to its third channel");
 }
 
 void uint16ExportTests() {
@@ -5628,6 +5631,14 @@ void multisampleTests() {
     for (const auto offset : {0x31cu, 0x32bu}) uintSource.context[offset] = (uintSource.context[offset] & ~0x700u) | (4u << 8u);
     const auto uintPass = DecodeColorMetadataPass(uintSource);
     Require(uintPass.has_value() && uintPass->mode == ColorMetadataPass::Mode::Resolve && uintPass->source.has_value() && uintPass->source->packing == ShaderRecompiler::ColorExportPacking::Uint && uintPass->targets.size() == 1, "a CB resolve of an unsigned integer target was refused");
+    for (const auto offset : {0x31cu, 0x32bu}) {
+        auto reordered = uintSource;
+        reordered.context[offset] = (reordered.context[offset] & ~0x1800u) | (1u << 11u);
+        expectFailure([&] { DecodeColorMetadataPass(reordered); }, "8_8_8_8 UINT color targets of different component orders");
+    }
+    for (const auto offset : {0x31cu, 0x32bu}) uintSource.context[offset] = (uintSource.context[offset] & ~0x1800u) | (1u << 11u);
+    const auto alternatePass = DecodeColorMetadataPass(uintSource);
+    Require(alternatePass.has_value() && alternatePass->source.has_value() && alternatePass->source->componentMapping == 0xc6u && alternatePass->targets.size() == 1 && alternatePass->targets[0].componentMapping == 0xc6u, "a CB resolve between two SWAP_ALT unsigned integer targets was refused");
     queue = rasterizedResolve;
     queue.context[0x31c] |= 0x10000000u;
     queue.context[0x325] = 0;
