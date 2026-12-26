@@ -13,14 +13,19 @@
 
 static constexpr int SigUsr1 = 30;
 static constexpr int Raises = 3;
+static constexpr int RaisesBesideTheLock = 1000;
 static constexpr auto Limit = std::chrono::seconds(5);
+static constexpr auto LifetimeLimit = std::chrono::seconds(20);
 static constexpr auto Settle = std::chrono::milliseconds(100);
 static constexpr std::uint8_t CompareEqual = 0;
 static constexpr std::uint64_t Written = 7;
 
 static std::uint64_t label = 0;
+static std::uint64_t writtenLabel = Written;
 static std::uint32_t submission = 0;
+static std::uint32_t finishedSubmission = 0;
 static std::atomic<int> deliveries{0};
+static std::atomic<bool> stop{false};
 static std::atomic<bool> started{false};
 static std::atomic<bool> returned{false};
 
@@ -36,11 +41,21 @@ static void Await(TPredicate predicate, const char* what) {
     const auto deadline = std::chrono::steady_clock::now() + Limit;
     while (!predicate()) {
         Check(std::chrono::steady_clock::now() < deadline, what);
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::yield();
     }
 }
 
-static void APS5_VABI Handler(int, void*) { deliveries.fetch_add(1); }
+static void ExitAfterLifetimeLimit() {
+    std::thread([] {
+        std::this_thread::sleep_for(LifetimeLimit);
+        Check(false, "the test did not end within its time limit");
+    }).detach();
+}
+
+static void APS5_VABI Handler(int, void*) {
+    Check(sceKernelAprWaitCommandBuffer(finishedSubmission) == 0, "wait for a finished command buffer in the handler");
+    deliveries.fetch_add(1);
+}
 
 static void* APS5_VABI Waiter(void*) {
     started.store(true);
@@ -49,18 +64,46 @@ static void* APS5_VABI Waiter(void*) {
     return nullptr;
 }
 
-int main() {
-    Check(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(&Handler)) == 0, "install the handler");
+static void* APS5_VABI Repeater(void*) {
+    started.store(true);
+    while (!stop.load()) Check(sceKernelAprWaitCommandBuffer(finishedSubmission) == 0, "wait for a finished command buffer");
+    return nullptr;
+}
+
+static std::uint32_t SubmitWaitOn(const std::uint64_t& address) {
     Apr::WaitCommand command{};
     command.header = {Apr::Opcode::WaitOnAddress, sizeof(command)};
-    command.address = reinterpret_cast<std::uint64_t>(&label);
+    command.address = reinterpret_cast<std::uint64_t>(&address);
     command.reference = Written;
     command.mask = ~std::uint64_t{0};
     command.compare = CompareEqual;
     alignas(std::uint64_t) std::uint8_t memory[sizeof(command)]{};
     std::memcpy(memory, &command, sizeof(command));
     const Apr::CommandBufferObject buffer{Apr::BufferType::Apr, Apr::HostEncoded, sizeof(command), 1, sizeof(command), memory};
-    Check(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &submission) == 0, "submit the command buffer");
+    std::uint32_t id = 0;
+    Check(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &id) == 0, "submit the command buffer");
+    return id;
+}
+
+static void RaiseWhileTheWaitLocksAndUnlocks() {
+    deliveries.store(0);
+    started.store(false);
+    Pthread thread = nullptr;
+    Check(scePthreadCreate(&thread, nullptr, Repeater, nullptr, "repeater") == 0, "create the repeater");
+    Await([] { return started.load(); }, "the repeater did not start");
+    for (int raise = 1; raise <= RaisesBesideTheLock; ++raise) {
+        Check(sceKernelRaiseException(thread, SigUsr1) == 0, "raise into the repeater");
+        Await([&] { return deliveries.load() == raise; }, "a handler that waits for a command buffer did not return");
+    }
+    stop.store(true);
+    Check(scePthreadJoin(thread, nullptr) == 0, "join the repeater");
+}
+
+int main() {
+    ExitAfterLifetimeLimit();
+    Check(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(&Handler)) == 0, "install the handler");
+    finishedSubmission = SubmitWaitOn(writtenLabel);
+    submission = SubmitWaitOn(label);
     Pthread thread = nullptr;
     Check(scePthreadCreate(&thread, nullptr, Waiter, nullptr, "waiter") == 0, "create");
     Await([] { return started.load(); }, "the waiter did not start");
@@ -73,5 +116,6 @@ int main() {
     std::atomic_ref<std::uint64_t>(label).store(Written);
     Await([] { return returned.load(); }, "the wait did not end after the command buffer had finished");
     Check(scePthreadJoin(thread, nullptr) == 0, "join");
+    RaiseWhileTheWaitLocksAndUnlocks();
     return 0;
 }

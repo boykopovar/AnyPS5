@@ -2188,6 +2188,31 @@ struct AprCompletion {
     std::uint32_t issued = 0;
 };
 
+class CompletionLock {
+public:
+    explicit CompletionLock(AprCompletion& completion) : mutex(completion.mutex) { lock(); }
+    ~CompletionLock() {
+        if (deferral) unlock();
+    }
+    CompletionLock(const CompletionLock&) = delete;
+    CompletionLock& operator=(const CompletionLock&) = delete;
+
+    void lock() {
+        deferral.emplace();
+        mutex.lock();
+    }
+
+    void unlock() {
+        mutex.unlock();
+        deferral.reset();
+        TimedWait::DeliverDeferred();
+    }
+
+private:
+    std::mutex& mutex;
+    std::optional<TimedWait::DeliveryDeferral> deferral;
+};
+
 constexpr std::size_t MaxRecordedFailures = 4096;
 
 AprCompletion& _completion(bool amm) {
@@ -2198,7 +2223,7 @@ AprCompletion& _completion(bool amm) {
 void _complete(bool amm, std::uint32_t id, int status) {
     auto& completion = _completion(amm);
     {
-        std::lock_guard lock(completion.mutex);
+        CompletionLock lock(completion);
         completion.outstanding.erase(id);
         if (status != 0) {
             completion.failures[id] = status;
@@ -2258,7 +2283,7 @@ std::optional<std::uint32_t> _submit(const std::uint8_t* base, std::uint32_t byt
     std::lock_guard submitLock(queue.submit);
     std::uint32_t id;
     {
-        std::lock_guard lock(completion.mutex);
+        CompletionLock lock(completion);
         id = ++completion.issued;
         completion.outstanding.insert(id);
     }
@@ -2294,7 +2319,7 @@ std::optional<std::uint32_t> _submit(const std::uint8_t* base, std::uint32_t byt
 
 int _submissionStatus(std::uint32_t id, bool amm, bool wait) {
     auto& completion = _completion(amm);
-    std::unique_lock lock(completion.mutex);
+    CompletionLock lock(completion);
     if (wait) completion.done.Wait(lock, [&] { return id > completion.issued || !completion.outstanding.contains(id); });
     const auto failure = completion.failures.find(id);
     return failure == completion.failures.end() ? 0 : failure->second;
@@ -2312,7 +2337,7 @@ bool AmmSubmitted_nid_no_patch(std::uint32_t id) {
     if (id == 0) return false;
     {
         auto& completion = _completion(true);
-        std::lock_guard lock(completion.mutex);
+        CompletionLock lock(completion);
         if (id > completion.issued) return false;
     }
     _waitSubmitted(id, true);
