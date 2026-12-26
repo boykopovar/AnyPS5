@@ -222,6 +222,29 @@ void CheckGuestPointers() {
     RequireRejected([&] { uloc_getKeywordValue("de@x=y", "x", output.data(), 1, readOnlyStatus); });
     assert(status == 0 && *readOnlyStatus == 0);
 
+    output.fill('Q');
+    assert(uloc_getBaseName("en_US", output.data(), 16, readOnlyStatus) == 5 && *readOnlyStatus == 0);
+    assert(std::string_view(output.data()) == "en_US");
+    output.fill('Q');
+    assert(uloc_canonicalize("en_US", output.data(), 16, readOnlyStatus) == 5 && *readOnlyStatus == 0);
+    assert(std::string_view(output.data()) == "en_US");
+    RequireRejected([&] { uloc_getBaseName(unmapped, output.data(), 16, &status); });
+    RequireRejected([&] { uloc_getBaseName("en_US", output.data(), 16, unmappedStatus); });
+    RequireRejected([&] { uloc_getBaseName("en_US", output.data(), 1, readOnlyStatus); });
+    RequireRejected([&] { uloc_canonicalize(unmapped, output.data(), 16, &status); });
+    RequireRejected([&] { uloc_canonicalize("en_US", output.data(), 16, unmappedStatus); });
+    RequireRejected([&] { uloc_canonicalize("en_US", output.data(), 1, readOnlyStatus); });
+    assert(status == 0 && *readOnlyStatus == 0);
+
+    RequireRejected([&] { uloc_getBaseName("en_US", guard.ReadOnlyPage(), 16, &status); });
+    RequireRejected([&] { uloc_canonicalize("en@a=", guard.ReadOnlyPage(), 16, &status); });
+    assert(status == 0 && *readOnlyStatus == 0);
+
+    status = 15;
+    assert(uloc_getBaseName(unmapped, guard.Unmapped(), 16, &status) == 0 && status == 15);
+    assert(uloc_canonicalize(unmapped, guard.Unmapped(), 16, &status) == 0 && status == 15);
+    status = 0;
+
     status = 15;
     assert(uloc_getParent(unmapped, guard.Unmapped(), 16, &status) == 0 && status == 15);
     assert(uloc_getKeywordValue(unmapped, unmapped, guard.Unmapped(), 16, &status) == 0 && status == 15);
