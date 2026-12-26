@@ -15,6 +15,7 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 using Jsc::WtfAbi::StringImpl;
@@ -24,6 +25,17 @@ namespace {
 
 constexpr std::size_t NotFound = static_cast<std::size_t>(-1);
 constexpr unsigned MaxLength = 0x7FFFFFFFu;
+
+std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
 
 void Check(bool value, int line) {
     if (!value) {
@@ -339,16 +351,17 @@ void TestDefaultWritingDirection() {
 }
 
 unsigned char* MapGuardedPages() {
+    const std::size_t pageSize = HostPageSize();
 #ifdef _WIN32
-    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, 2 * 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, 2 * pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     Check(pages != nullptr, __LINE__);
     DWORD previous = 0;
-    Check(VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &previous) != 0, __LINE__);
+    Check(VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0, __LINE__);
 #else
-    void* mapped = mmap(nullptr, 2 * 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    void* mapped = mmap(nullptr, 2 * pageSize, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     Check(mapped != MAP_FAILED, __LINE__);
     auto* pages = static_cast<unsigned char*>(mapped);
-    Check(mprotect(pages + 4096, 4096, PROT_NONE) == 0, __LINE__);
+    Check(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0, __LINE__);
 #endif
     return pages;
 }
@@ -357,7 +370,7 @@ void UnmapGuardedPages(unsigned char* pages) {
 #ifdef _WIN32
     Check(VirtualFree(pages, 0, MEM_RELEASE) != 0, __LINE__);
 #else
-    Check(munmap(pages, 2 * 4096) == 0, __LINE__);
+    Check(munmap(pages, 2 * HostPageSize()) == 0, __LINE__);
 #endif
 }
 
@@ -374,7 +387,7 @@ void TestProtocolIsGuestPointers() {
     Check(!_ZN3WTF10protocolIsENS_10StringViewEPKc(StringView{unmapped, 0, true}, unmapped), __LINE__);
 
     unsigned char* pages = MapGuardedPages();
-    char* end = reinterpret_cast<char*>(pages + 4096);
+    char* end = reinterpret_cast<char*>(pages + HostPageSize());
     std::memcpy(end - 5, "http", 5);
     Check(_ZN3WTF10protocolIsENS_10StringViewEPKc(View("HTTP://a"), end - 5), __LINE__);
     std::memcpy(end - 2, "ht", 2);

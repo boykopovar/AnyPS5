@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "ThreadOwned.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
@@ -25,6 +26,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include <algorithm>
@@ -1209,7 +1211,7 @@ std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
         cache.sampledReclaimCharge = initialReserved;
     }
     const auto retentionHeadroom = (previousCredit != 0 || reclaimed != 0) ? context.bufferPool->IdleDeviceRetentionHeadroom(*heap) : 0;
-    cache.hostAdmissionBudget = limit(initialBudget, addBudgetBytes(initialReserved, std::min(previousCredit, retentionHeadroom)));
+    cache.hostAdmissionBudget = granted == 0 ? budget : limit(initialBudget, addBudgetBytes(initialReserved, std::min(previousCredit, retentionHeadroom)));
     const auto reducedCharge = initialReserved - std::min(initialReserved, reserved);
     const auto increasedGrant = granted - std::min(granted, initialBudget);
     const auto credit = reclaimed == 0 ? 0 : std::max(reclaimed, addBudgetBytes(reducedCharge, increasedGrant));
@@ -1240,6 +1242,11 @@ std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
     cache.budgetRead = now;
     cache.budget = budget;
     return budget;
+}
+
+bool hostAdmissionApplies(const Context& context, const TextureCache& cache, std::uint64_t budget) {
+    return budget > cache.hostAdmissionBudget && forcedCacheBudget() == 0 && context.memoryProperties2 != nullptr &&
+        context.device == cache.budgetDevice && context.physical == cache.budgetPhysical && largestDeviceLocalHeap(context.BudgetMemory()) == cache.budgetHeap;
 }
 
 // A snapshot over memory outside the write watch is compared with guest memory again only when this
@@ -1802,7 +1809,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         return record;
     };
     auto admissionBudget = budget;
-    if (budget > cache.hostAdmissionBudget && forcedCacheBudget() == 0 &&
+    if (hostAdmissionApplies(context, cache, budget) &&
         (!entry.bytes.empty() || (entry.accounted != 0 && (texture->AllocationHeap() != cache.budgetHeap || (source != nullptr && !source->Cached()))))) {
         admissionBudget = cache.hostAdmissionBudget;
     }
@@ -2623,6 +2630,13 @@ std::uint64_t SampledTextureCacheBudget(const Context& context) {
     return sampledBudget(context, cache);
 }
 
+std::uint64_t HostBackedAdmissionBudgetForTest(const Context& context) {
+    auto& cache = Textures();
+    std::lock_guard lock(cache.mutex);
+    const auto budget = sampledBudget(context, cache);
+    return hostAdmissionApplies(context, cache, budget) ? cache.hostAdmissionBudget : budget;
+}
+
 GuestTextureResource UnmappedArrayViewSlice(const GuestTextureResource& resource) {
     static const bool disabled = std::getenv("APS5_NO_UNMAPPED_VIEW_CLAMP") != nullptr;
     if (disabled || resource.depthOrLastArray <= resource.baseArray || resource.fmaskCmaskAddress != 0u) return resource;
@@ -2677,6 +2691,10 @@ std::shared_ptr<Texture> CachedTableTexture(const Context& context, std::span<co
     CompletePendingCpuWrites(context, resource.baseAddress, static_cast<std::size_t>(guestBytes));
     if (resource.dccAddress != 0) CompletePendingCpuWrites(context, resource.dccAddress, DccKeyBytes(guestBytes));
     return cachedTableTexture(context, words, resource, ViewComponents(resource), guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D);
+}
+
+bool PendingSourceServesSample(const Context& context, const StorageTexture& source, const GuestTextureResource& resource, std::uint64_t guestBytes, bool depthCompare) {
+    return pendingLookupSource(context, resource, guestBytes, depthCompare).source.get() == &source;
 }
 
 bool SampledTexturesShareEntry(std::span<const std::uint32_t> first, std::span<const std::uint32_t> second) {
@@ -9877,6 +9895,13 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
         const auto begin = address - item.adjustment;
         const auto bytes = static_cast<std::size_t>(GuestBufferMemory::ViewBytes(size, item.adjustment));
         if (override == moved.end() && (bytes > maxSnapshotBytes || totalSnapshotBytes + bytes > maxSnapshotBytes)) continue;
+        const bool owned = !usesBda && override == moved.end() && bytes > uploadLimit && !RuntimeSwitches::Set(RuntimeSwitch::NoOwnedDrawSnapshots) && GuestArena::GuestArenaWriteWatched_nid_postfix() && !GuestMemory::Watched(begin, bytes);
+        if (owned) {
+            if (guestMemory.WritesOverlap(begin, bytes)) continue;
+            GuestMemory::FlushGpuWrites(begin, bytes);
+            stamped = false;
+            if (recorder.PendingWriteOverlaps(begin, bytes)) continue;
+        }
         const auto registryGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
         const auto forgetSerial = GuestMemory::ForgetSerial();
         if (!stamped) {
@@ -9884,9 +9909,9 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
             stamped = true;
         }
         VkDeviceSize offset = 0;
-        auto buffer = recorder.UnwrittenDrawSnapshot(begin, bytes, stamp, &offset);
+        auto buffer = owned ? recorder.ReusableOwnedDrawInput(begin, bytes, Recorder::SnapshotUse::Storage, nullptr) : recorder.UnwrittenDrawSnapshot(begin, bytes, stamp, &offset);
         static const bool verifySnapshots = std::getenv("APS5_VERIFY_DRAW_SNAPSHOTS") != nullptr;
-        if (verifySnapshots && buffer != nullptr) {
+        if (verifySnapshots && !owned && buffer != nullptr) {
             static std::atomic<std::uint64_t> checked{0}, differing{0};
             const auto fast = buffer->Bytes().subspan(static_cast<std::size_t>(offset), bytes);
             VkDeviceSize slowOffset = 0;
@@ -9912,13 +9937,15 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
                 const auto generation = GuestMemory::CollectWrites(begin, bytes);
                 buffer = recorder.ReusableDrawSnapshot(begin, bytes, Recorder::SnapshotUse::Storage, nullptr, generation, &offset);
                 if (buffer == nullptr) {
+                    const auto proof = owned && generation == 0 ? recorder.ArmOwnedDrawInput(begin, bytes, Recorder::SnapshotUse::Storage) : Recorder::OwnedDrawInputProof{};
                     buffer = std::make_shared<Buffer>(context, whole, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
                     fill(buffer->Bytes().data());
-                    recorder.KeepDrawSnapshot(begin, bytes, generation, forgetSerial, buffer);
+                    if (owned && generation == 0) recorder.KeepOwnedDrawInput(begin, bytes, proof, buffer, Recorder::SnapshotUse::Storage, 0);
+                    else recorder.KeepDrawSnapshot(begin, bytes, generation, forgetSerial, buffer);
                 }
             }
             if (GuestMemory::TrackerGeneration() != stamp[0]) stamped = false;
-            else if (!uploaded || stamp[1] != 0) recorder.NoteUnwrittenDrawSnapshot(begin, bytes, stamp, buffer, offset);
+            else if (!owned && (!uploaded || stamp[1] != 0)) recorder.NoteUnwrittenDrawSnapshot(begin, bytes, stamp, buffer, offset);
         }
         keep({index, begin, std::move(buffer), offset, bytes});
         totalSnapshotBytes += bytes;
@@ -9932,6 +9959,18 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
         if (snapshot.buffer != nullptr) recorder.KeepBytes(snapshot.buffer.get(), snapshot.buffer->Bytes().size());
     }
     return result;
+}
+
+void ShaderResources::RetainDrawBindings(Recorder& recorder, const std::shared_ptr<DrawBindings>& bindings, const DrawUse* use) const {
+    const auto serial = recorder.Device() == context.device ? recorder.OpenSerial() : std::numeric_limits<std::uint64_t>::max();
+    if (bda != nullptr) bda->NoteUse(serial);
+    if (use != nullptr && use->record != nullptr) use->record->NoteUse(serial);
+    if (bindings == nullptr) return;
+    recorder.Keep(bindings);
+    for (const auto& snapshot : bindings->snapshots) {
+        if (snapshot.buffer != nullptr) recorder.KeepBytes(snapshot.buffer.get(), snapshot.buffer->Bytes().size());
+        else if (snapshot.handle != VK_NULL_HANDLE) recorder.NotePendingRead(snapshot.address, snapshot.bytes, Recorder::ReadKind::DispatchElement);
+    }
 }
 
 namespace {
