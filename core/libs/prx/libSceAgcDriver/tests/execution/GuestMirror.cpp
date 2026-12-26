@@ -11,26 +11,32 @@
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
+#include "tests/TemporaryFile.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <io.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <iostream>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -51,6 +57,44 @@ constexpr int Attempts = 8;
 alignas(256) constexpr std::array<std::uint32_t, 7> CopyCode{0x34060082, 0xe0301000, 0x80000403, 0xbf8c3f70, 0xe0701000, 0x80010403, 0xbf810000};
 alignas(256) constexpr std::array<std::uint32_t, 7> LoadCode{0x34020082, 0xdc308000, 0x03000001, 0xbf8c3f70, 0xe0701000, 0x80010301, 0xbf810000};
 alignas(256) constexpr std::array<std::uint32_t, 6> StoreCode{0x34020082, 0x380402ff, 0x5a000000, 0xdc708000, 0x00000201, 0xbf810000};
+
+alignas(256) constexpr std::array<std::uint32_t, 7> ViewToAddressCode{0x34060082, 0xe0301000, 0x80000403, 0xbf8c3f70, 0xdc708000, 0x00040403, 0xbf810000};
+
+class StderrCapture {
+public:
+    StderrCapture() {
+        std::fflush(stderr);
+        file = TemporaryFile::Open();
+        Require(file != nullptr, "guest mirror: cannot capture the fault report");
+#ifdef _WIN32
+        saved = _dup(_fileno(stderr));
+        _dup2(_fileno(file), _fileno(stderr));
+#else
+        saved = dup(fileno(stderr));
+        dup2(fileno(file), fileno(stderr));
+#endif
+    }
+    std::string Finish() {
+        std::fflush(stderr);
+#ifdef _WIN32
+        _dup2(saved, _fileno(stderr));
+        _close(saved);
+#else
+        dup2(saved, fileno(stderr));
+        close(saved);
+#endif
+        std::rewind(file);
+        std::string text;
+        std::array<char, 4096> buffer{};
+        for (std::size_t read = 0; (read = std::fread(buffer.data(), 1, buffer.size(), file)) != 0;) text.append(buffer.data(), read);
+        std::fclose(file);
+        std::fwrite(text.data(), 1, text.size(), stderr);
+        return text;
+    }
+private:
+    std::FILE* file = nullptr;
+    int saved = -1;
+};
 
 class OutputBlock {
 public:
@@ -77,6 +121,7 @@ public:
     OutputBlock& operator=(const OutputBlock&) = delete;
 
     std::uint32_t* Data() const { return block; }
+    std::uint64_t Address() const { return reinterpret_cast<std::uintptr_t>(block); }
 
 private:
     std::uint32_t* block = nullptr;
@@ -96,11 +141,12 @@ public:
         base = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(raw) + Block - 1) / Block * Block);
 #endif
         GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(base, HeapBytes);
-        GuestAllocations::Mutation().Add(base, HeapBytes, true, writable, true);
+        this->writable = writable;
+        Register();
     }
 
     ~GuestHeap() {
-        GuestAllocations::Mutation().Remove(base);
+        if (registered) Unregister();
         GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(base, HeapBytes);
 #ifdef _WIN32
         GuestArena::GuestArenaReset_nid_postfix(raw, HeapBytes);
@@ -115,6 +161,16 @@ public:
 
     std::uint64_t Address() const { return reinterpret_cast<std::uintptr_t>(base); }
     std::uint64_t At(std::uint64_t block) const { return Address() + block * Block + ViewOffset; }
+
+    void Register() {
+        GuestAllocations::Mutation().Add(base, HeapBytes, true, writable, true);
+        registered = true;
+    }
+
+    void Unregister() {
+        GuestAllocations::Mutation().Remove(base);
+        registered = false;
+    }
 
     void Fill(std::uint64_t block, std::uint32_t seed) const {
         for (std::uint32_t thread = 0; thread < Threads; ++thread) Store(block * Block + ViewOffset + thread * sizeof(std::uint32_t), seed + thread);
@@ -131,7 +187,64 @@ public:
 private:
     void* raw = nullptr;
     std::uint8_t* base = nullptr;
+    bool writable = false;
+    bool registered = false;
 };
+
+#ifdef _WIN32
+class SharedViews {
+public:
+    static constexpr std::size_t Bytes = 4 * Block;
+
+    SharedViews() {
+        section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, static_cast<DWORD>(Bytes), nullptr);
+        Require(section != nullptr, "guest mirror: cannot create the section behind two guest views");
+        read = map();
+        GuestAllocations::Mutation().Add(read, Bytes, true, false, true);
+    }
+
+    ~SharedViews() {
+        for (auto* view : {read, written}) {
+            if (view == nullptr) continue;
+            GuestAllocations::Mutation().Remove(view);
+            GuestArena::GuestArenaReset_nid_postfix(view, Bytes);
+            GuestArena::GuestArenaRelease_nid_postfix(view, Bytes);
+        }
+        GuestArena::GuestArenaForgetSection_nid_postfix(section);
+        CloseHandle(section);
+    }
+
+    SharedViews(const SharedViews&) = delete;
+    SharedViews& operator=(const SharedViews&) = delete;
+
+    void MapWritten() {
+        written = map();
+        GuestAllocations::Mutation().Add(written, Bytes, true, true, true);
+    }
+
+    std::uint64_t Read() const { return reinterpret_cast<std::uintptr_t>(read) + ViewOffset; }
+    std::uint64_t Written() const { return reinterpret_cast<std::uintptr_t>(written) + ViewOffset; }
+
+    void Fill(std::uint32_t seed) const {
+        for (std::uint32_t thread = 0; thread < Threads; ++thread) {
+            const auto value = seed + thread;
+            std::memcpy(read + ViewOffset + thread * sizeof(value), &value, sizeof(value));
+        }
+    }
+
+private:
+    std::uint8_t* map() const {
+        auto* view = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(Bytes, Block));
+        Require(view != nullptr, "guest mirror: cannot allocate a guest view");
+        GuestArena::GuestArenaMap_nid_postfix(view, Bytes, section, 0, PAGE_READWRITE);
+        return view;
+    }
+
+    HANDLE section = nullptr;
+    std::uint8_t* read = nullptr;
+    std::uint8_t* written = nullptr;
+};
+#endif
 
 std::array<std::uint32_t, 4> BufferDescriptor(std::uint64_t address, std::uint32_t bytes) {
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
@@ -203,6 +316,15 @@ void CopyView(AgcDriver::VulkanDevice& device, std::uint64_t source, const Outpu
     std::vector<std::uint32_t> userData(8, 0u);
     const auto in = BufferDescriptor(source, static_cast<std::uint32_t>(Threads * sizeof(std::uint32_t)));
     const auto out = BufferDescriptor(reinterpret_cast<std::uintptr_t>(output.Data()), static_cast<std::uint32_t>(Threads * sizeof(std::uint32_t)));
+    std::copy(in.begin(), in.end(), userData.begin());
+    std::copy(out.begin(), out.end(), userData.begin() + 4);
+    Run(device, CopyCode, userData);
+}
+
+void CopyBetween(AgcDriver::VulkanDevice& device, std::uint64_t source, std::uint64_t target) {
+    std::vector<std::uint32_t> userData(8, 0u);
+    const auto in = BufferDescriptor(source, static_cast<std::uint32_t>(Threads * sizeof(std::uint32_t)));
+    const auto out = BufferDescriptor(target, static_cast<std::uint32_t>(Threads * sizeof(std::uint32_t)));
     std::copy(in.begin(), in.end(), userData.begin());
     std::copy(out.begin(), out.end(), userData.begin() + 4);
     Run(device, CopyCode, userData);
@@ -453,6 +575,279 @@ void MissFallbackTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, c
     std::cout << "a miss and a block the GPU wrote both take the range table and read the guest's bytes\n";
 }
 
+void RequireRefused(const Mirror& mirror, std::uint64_t address, const std::string& what) {
+    Require(mirror.Get()->AnyRefused(address, address + 1u) && mirror.StateOf(address) != State::Resident, "guest mirror: " + what + " is " + StateName(mirror.StateOf(address)) + ", not refused");
+}
+
+void WindowLimitTests(AgcDriver::VulkanDevice& device) {
+    constexpr std::uint64_t Limit = 8 * Block;
+    auto context = device.graphicsContext();
+    context.maxBufferSize = Limit;
+    const std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    const auto mirror = GuestMirror::For(context);
+    Require(mirror != nullptr, "guest mirror: no mirror was made for a device whose buffers hold at most " + std::to_string(Limit) + " bytes");
+    const auto bytes = mirror->Bytes();
+    AgcDriver::Graphics::ClearGuestMirror(context.device);
+    Require(bytes == Limit, "guest mirror: the window is a buffer of " + std::to_string(bytes) + " bytes on a device whose buffers hold at most " + std::to_string(Limit));
+    Require(AgcDriver::Graphics::ResidentBuffer::Create(context, 16 * Limit, 2 * Limit, {}) == nullptr, "guest mirror: a heap mirror's sparse buffer was made past the device's largest buffer");
+    std::cout << "the mirror's window and a heap mirror's sparse buffer stay within the device's largest buffer\n";
+}
+
+void GpuWriteTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const GuestHeap& written, const OutputBlock& output) {
+    const Mirror mirror(device);
+    const auto target = written.At(6);
+    written.Fill(6, 0xc0000000u);
+    UntilResident(mirror, target, [&] { CopyView(device, target, output); }, "a V# read of writable memory no GPU work wrote yet");
+    RequireRead(output, 0xc0000000u, "a V# read of writable memory no GPU work wrote yet");
+    heap.Fill(16, 0xc1000000u);
+    CopyBetween(device, heap.At(16), target);
+    CopyView(device, target, output);
+    RequireRead(output, 0xc1000000u, "a V# read of a resident block after a GPU write into it");
+    RequireRefused(mirror, target, "a resident block the GPU wrote");
+    std::cout << "a GPU write into a resident block refuses it, and the next read sees the written bytes\n";
+}
+
+void MakeResident(AgcDriver::VulkanDevice& device, const GuestHeap& heap, std::uint64_t block, std::uint32_t seed, const OutputBlock& output) {
+    const Mirror mirror(device);
+    heap.Fill(block, seed);
+    UntilResident(mirror, heap.At(block), [&] { CopyView(device, heap.At(block), output); }, "a V# read of block " + std::to_string(block));
+}
+
+void ReclaimBeforeRecordTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
+    MakeResident(device, heap, 17, 0xc2000000u, output);
+    GuestMirror::SetBeforeRecordForTests([&] { static_cast<void>(GuestMirror::ReclaimForHeap(Slots * Block)); });
+    CopyView(device, heap.At(17), output);
+    RequireRead(output, 0xc2000000u, "a V# read whose block a heap mirror asked for between its build and its commands");
+    std::cout << "a block a heap mirror asks for between a build and its commands is still bound when they read it\n";
+}
+
+void RefusalBeforeRecordTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
+    const Mirror mirror(device);
+    MakeResident(device, heap, 18, 0xc3000000u, output);
+    GuestMirror::SetBeforeRecordForTests([&] {
+        heap.Fill(18, 0xc4000000u);
+        mirror.Get()->NoteGpuWrite(heap.At(18), heap.At(18) + sizeof(std::uint32_t));
+    });
+    CopyView(device, heap.At(18), output);
+    RequireRead(output, 0xc4000000u, "a V# read whose block was refused between its build and its commands");
+    RequireRefused(mirror, heap.At(18), "a block refused between a build and its commands");
+    CopyView(device, heap.At(18), output);
+    RequireRead(output, 0xc4000000u, "a V# read of a block refused under an earlier build");
+    std::cout << "a block refused between a build and its commands is current when they read it\n";
+}
+
+void FillBeforeRecordTests(AgcDriver::VulkanDevice& device, const GuestHeap& written, const OutputBlock& output) {
+    const auto target = written.At(7);
+    MakeResident(device, written, 7, 0xc5000000u, output);
+    bool filled = false;
+    GuestMirror::SetBeforeRecordForTests([&] {
+        const std::array<std::uint32_t, 4> pattern{0xc6000000u, 0xc6000001u, 0xc6000002u, 0xc6000003u};
+        filled = device.FillBuffer(target, Threads * sizeof(std::uint32_t), pattern);
+    });
+    CopyView(device, target, output);
+    Require(filled, "guest mirror: the fill between a build and its commands was not recorded on the GPU");
+    for (std::uint32_t thread = 0; thread < Threads; ++thread) {
+        Require(output.Data()[thread] == 0xc6000000u + thread % 4u, "guest mirror: a V# read behind a GPU fill recorded after its build read " + Hex(output.Data()[thread]) + " for thread " + std::to_string(thread));
+    }
+    std::cout << "a GPU fill recorded between a build and its commands is what they read\n";
+}
+
+#ifdef _WIN32
+void AliasTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
+    const Mirror mirror(device);
+    SharedViews views;
+    if (!mirror.Get()->Contains(views.Read(), views.Read() + Block)) {
+        std::puts("skipped the second view of a resident block: the views lie outside the mirror's window");
+        return;
+    }
+    views.Fill(0xc7000000u);
+    UntilResident(mirror, views.Read(), [&] { CopyView(device, views.Read(), output); }, "a V# read of shared memory with one view");
+    RequireRead(output, 0xc7000000u, "a V# read of shared memory with one view");
+    views.MapWritten();
+    for (const std::uint32_t seed : {0xc8000000u, 0xc9000000u}) {
+        heap.Fill(16, seed);
+        CopyBetween(device, heap.At(16), views.Written());
+        CopyView(device, views.Read(), output);
+        RequireRead(output, seed, "a V# read of a block the GPU wrote through a second view");
+        LoadAddress(device, views.Read(), output);
+        RequireRead(output, seed, "an address read of a block the GPU wrote through a second view");
+        mirror.Settle();
+    }
+    RequireRefused(mirror, views.Read(), "a block with a second guest view");
+    std::cout << "a block that gets a second guest view leaves the mirror, and its reads see GPU writes through that view\n";
+}
+#endif
+
+void UnmapTests(AgcDriver::VulkanDevice& device, const OutputBlock& output) {
+    const Mirror mirror(device);
+    GuestHeap heap(false);
+    if (!mirror.Get()->Contains(heap.Address(), heap.Address() + HeapBytes)) {
+        std::puts("skipped the unmapped resident block: the heap lies outside the mirror's window");
+        return;
+    }
+    const auto source = heap.At(3);
+    heap.Fill(3, 0xca000000u);
+    UntilResident(mirror, source, [&] { LoadAddress(device, source, output); }, "an address read before its memory was unmapped");
+    RequireRead(output, 0xca000000u, "an address read before its memory was unmapped");
+    heap.Unregister();
+    std::string failure;
+    StderrCapture log;
+    try {
+        LoadAddress(device, source, output);
+    } catch (const std::exception& error) {
+        failure = error.what();
+    }
+    failure += log.Finish();
+    Require(failure.find("BDA access failed") != std::string::npos, "guest mirror: an address read of unmapped memory reported no fault (" + (failure.empty() ? std::string("it read ") + Hex(output.Data()[0]) : failure) + ")");
+    Require(mirror.StateOf(source) != State::Resident, "guest mirror: an unmapped block stayed resident");
+    heap.Fill(3, 0xcb000000u);
+    heap.Register();
+    UntilResident(mirror, source, [&] {
+        LoadAddress(device, source, output);
+        RequireRead(output, 0xcb000000u, "an address read of memory mapped again");
+    }, "an address read of memory mapped again");
+    std::cout << "an address read of an unmapped block faults although it was resident, and the block returns with its memory\n";
+}
+
+void HeapGrowthTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, GuestHeap& written, const OutputBlock& output) {
+    const Mirror mirror(device);
+    written.Unregister();
+    const GuestHeap grown(true);
+    AgcDriver::Graphics::SetHostImportBudget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    std::vector<std::uint32_t> userData(8, 0u);
+    const auto store = [&](std::uint64_t block) {
+        userData[0] = static_cast<std::uint32_t>(grown.At(block));
+        userData[1] = static_cast<std::uint32_t>(grown.At(block) >> 32u);
+        Run(device, StoreCode, userData);
+        mirror.Settle();
+    };
+    const auto held = [&] { return AgcDriver::Graphics::HeapMirrorsWithin(grown.Address(), grown.Address() + HeapBytes).bytes; };
+    for (std::uint64_t attempt = 0; attempt < Attempts && held() == 0; ++attempt) store(1);
+    Require(held() != 0, "guest mirror: the growing heap got no heap mirror");
+    for (std::uint64_t block = 3; held() < (Slots - 1) * Block && block < HeapBlocks; block += 2) store(block);
+    Require(held() == (Slots - 1) * Block, "guest mirror: the growing heap mirror holds " + std::to_string(held()) + " bytes before the read");
+    heap.Fill(19, 0xcc000000u);
+    UntilResident(mirror, heap.At(19), [&] { CopyView(device, heap.At(19), output); }, "a V# read beside a growing heap mirror");
+    const auto in = BufferDescriptor(heap.At(19), static_cast<std::uint32_t>(Threads * sizeof(std::uint32_t)));
+    std::copy(in.begin(), in.end(), userData.begin());
+    userData[4] = static_cast<std::uint32_t>(grown.At(30));
+    userData[5] = static_cast<std::uint32_t>(grown.At(30) >> 32u);
+    Run(device, ViewToAddressCode, userData);
+    AgcDriver::Graphics::SetHostImportBudget(0);
+    for (std::uint32_t thread = 0; thread < Threads; ++thread) {
+        const auto value = grown.Load(30 * Block + ViewOffset + thread * sizeof(std::uint32_t));
+        Require(value == 0xcc000000u + thread, "guest mirror: a dispatch that reads the mirror and grows a heap mirror past the budget wrote " + Hex(value) + " for thread " + std::to_string(thread));
+    }
+    Require(held() == Slots * Block, "guest mirror: the heap mirror did not grow for the dispatch that wrote it (" + std::to_string(held()) + " bytes)");
+    for (int attempt = 0; attempt < Attempts && AgcDriver::Graphics::MirrorCounters().heapBytes + AgcDriver::Graphics::GuestMirrorHeldBytes() > Slots * Block; ++attempt) {
+        CopyView(device, output.Address(), output);
+        mirror.Settle();
+    }
+    Require(AgcDriver::Graphics::MirrorCounters().heapBytes + AgcDriver::Graphics::GuestMirrorHeldBytes() <= Slots * Block, "guest mirror: the heap and guest mirrors stayed past their budget after the dispatch that needed both");
+    written.Register();
+    std::cout << "a dispatch whose write grows a heap mirror past the budget keeps the mirror block it reads until its commands are recorded\n";
+}
+
+void DeviceReplacementTests(std::unique_ptr<AgcDriver::VulkanDevice>& device, const GuestHeap& heap, const OutputBlock& output) {
+    auto kept = Mirror(*device).Get();
+    {
+        const std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        device.reset();
+    }
+    const bool alive = kept->Handle() != VK_NULL_HANDLE;
+    const auto held = AgcDriver::Graphics::GuestMirrorHeldBytes();
+    Require(!alive && held == 0, "guest mirror: a mirror something still holds kept its sparse buffer and " + std::to_string(held) + " bytes after its device was destroyed");
+    {
+        const std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        device = OpenVulkanTestDevice();
+    }
+    Require(device != nullptr, "guest mirror: the device was not made again");
+    heap.Fill(21, 0xcd000000u);
+    UntilResident(Mirror(*device), heap.At(21), [&] {
+        CopyView(*device, heap.At(21), output);
+        RequireRead(output, 0xcd000000u, "a V# read on the device that replaced the first");
+    }, "a V# read on the device that replaced the first");
+    kept.reset();
+    CopyView(*device, heap.At(21), output);
+    RequireRead(output, 0xcd000000u, "a V# read after the first device's mirror was dropped");
+    std::cout << "a mirror gives its device objects and bytes up with its device, and the next device makes its own\n";
+}
+
+void DropMirror(AgcDriver::VulkanDevice& device) {
+    AgcDriver::Graphics::FailResidentBindsForTests(0u, false);
+    device.WaitIdle();
+    const std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    AgcDriver::Graphics::ClearGuestMirror(device.graphicsContext().device);
+}
+
+void RequireReturned(AgcDriver::VulkanDevice& device, const GuestHeap& heap, std::uint64_t block, std::uint32_t seed, const OutputBlock& output, const std::string& what) {
+    const Mirror mirror(device);
+    for (int attempt = 0; attempt < 40 && AgcDriver::Graphics::GuestMirrorHeldBytes() != 0; ++attempt) {
+        CopyView(device, heap.At(block), output);
+        RequireRead(output, seed, what);
+        mirror.Settle();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    Require(AgcDriver::Graphics::GuestMirrorHeldBytes() == 0, "guest mirror: after " + what + " its block is " + StateName(mirror.StateOf(heap.At(block))) + " and the mirror still holds " + std::to_string(AgcDriver::Graphics::GuestMirrorHeldBytes()) + " bytes");
+}
+
+void UnbindFailureTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output, bool afterSubmit) {
+    const std::string what = afterSubmit ? "an unbind whose completion is unknown" : "an unbind that failed";
+    DropMirror(device);
+    MakeResident(device, heap, 0, 0xd0000000u, output);
+    RequireRead(output, 0xd0000000u, "a V# read before " + what);
+    AgcDriver::Graphics::FailResidentBindsForTests(1u, afterSubmit);
+    Mirror(device).Get()->NoteGpuWrite(heap.At(0), heap.At(0) + sizeof(std::uint32_t));
+    RequireReturned(device, heap, 0, 0xd0000000u, output, what);
+    std::cout << "the memory of " << what << " is given back by a later unbind\n";
+}
+
+void BindFailureTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
+    const Mirror mirror(device);
+    DropMirror(device);
+    heap.Fill(1, 0xd1000000u);
+    AgcDriver::Graphics::FailResidentBindsForTests(1u, true);
+    CopyView(device, heap.At(1), output);
+    RequireRead(output, 0xd1000000u, "a V# read during a failed bind");
+    mirror.Settle();
+    Require(AgcDriver::Graphics::GuestMirrorHeldBytes() == Block, "guest mirror: the memory of a bind whose completion is unknown was given back while it may be bound (" + std::to_string(AgcDriver::Graphics::GuestMirrorHeldBytes()) + " bytes held)");
+    RequireReturned(device, heap, 1, 0xd1000000u, output, "a bind whose completion is unknown");
+    std::cout << "a bind whose completion is unknown is unbound before its memory is reused\n";
+}
+
+void HeapMirrorBindFailureTests(AgcDriver::VulkanDevice& device, const GuestHeap& written) {
+    using AgcDriver::Graphics::ResidentBuffer;
+    const std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    const auto context = device.graphicsContext();
+    const auto make = [&] { return ResidentBuffer::Create(context, written.Address(), 4 * Block, {}); };
+    const AgcDriver::Graphics::GuestRuns run{{written.Address(), written.Address() + Block}};
+    const auto keeper = make();
+    if (keeper == nullptr) {
+        std::puts("skipped the heap mirror bind whose completion is unknown: the device has no aliased sparse buffers");
+        return;
+    }
+    keeper->Bind(run);
+    auto probe = make();
+    probe->Bind(run);
+    const auto* next = probe->Block(written.Address());
+    probe.reset();
+    const auto unknown = make();
+    AgcDriver::Graphics::FailResidentBindsForTests(1u, true);
+    bool failed = false;
+    try {
+        unknown->Bind(run);
+    } catch (const std::exception&) {
+        failed = true;
+    }
+    Require(failed, "guest mirror: a heap mirror bind whose completion is unknown reported no failure");
+    const auto other = make();
+    other->Bind(run);
+    Require(other->Block(written.Address()) != next, "guest mirror: a heap mirror's memory went to another buffer while an earlier bind may still hold it");
+    unknown->Bind(run);
+    Require(unknown->Block(written.Address()) != nullptr && unknown->Block(written.Address()) != next && unknown->Block(written.Address()) != other->Block(written.Address()), "guest mirror: a heap mirror bound again after a bind whose completion is unknown reused that bind's memory");
+    std::cout << "a heap mirror keeps the memory of a bind whose completion is unknown until its buffer is gone\n";
+}
+
 void BinderThreadTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
     const Mirror mirror(device);
     heap.Fill(0, 0x80000000u);
@@ -548,6 +943,10 @@ void DiscardedPagesTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap,
     std::cout << "a discarded batch's dirty pages are uploaded again\n";
 }
 
+void ArmBlocks() {
+    GuestArena::GuestArenaSetArmGate_nid_no_patch([] { return AgcDriver::Graphics::RuntimeSwitches::Set(AgcDriver::Graphics::RuntimeSwitch::ArmBlocks); });
+}
+
 void UnarmableBlockTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
     const Mirror mirror(device);
     GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
@@ -566,6 +965,7 @@ void UnarmableBlockTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap,
     const auto after = mirror.Counters();
     Require(mirror.StateOf(heap.At(30)) == State::Refused && mirror.StateOf(heap.At(31)) == State::Refused, "guest mirror: blocks that cannot be armed are " + StateName(mirror.StateOf(heap.At(30))) + " and " + StateName(mirror.StateOf(heap.At(31))) + ", not refused");
     Require(after.orderedBinds == before.orderedBinds && after.threadBinds == before.threadBinds && after.served == before.served, "guest mirror: a block that cannot be armed was given device memory");
+    ArmBlocks();
     std::cout << "a block that cannot be armed is refused before it gets device memory, and its reads see every title write\n";
 }
 
@@ -577,18 +977,21 @@ int main(int argc, char** argv) {
         const bool unarmed = argc > 1 && std::string_view(argv[1]) == "--unarmed";
         const bool discardedFirst = argc > 1 && std::string_view(argv[1]) == "--discarded-first-batch";
         const bool graphicsQueue = argc > 1 && std::string_view(argv[1]) == "--graphics-queue-binds";
-        GuestMirror::SetGraphicsQueueBindsForTests(graphicsQueue || binderThread);
+        const bool bindFailure = argc > 1 && std::string_view(argv[1]) == "--bind-failure";
+        GuestMirror::SetGraphicsQueueBindsForTests(graphicsQueue || binderThread || bindFailure);
         if (!GuestMirror::Enabled()) {
             std::puts("skipped, the guest mirror is off: APS5_NO_GUEST_MIRROR is set or the system cannot arm guest pages");
             return VulkanTestSkipped;
         }
         AgcDriver::Graphics::SetHeapMirrorBudget(Slots * Block);
         std::unique_lock setup(AgcDriver::GuestMemory::GpuMutex());
-        const auto device = OpenVulkanTestDevice();
+        auto device = OpenVulkanTestDevice();
         setup.unlock();
         if (!device) return VulkanTestSkipped;
-        const auto context = device->graphicsContext();
-        if (!context.sparseBinding || !context.sparseResidencyBuffer || !context.bufferDeviceAddress) {
+        bool sparseQueue = false;
+        if (const auto context = device->graphicsContext(); context.sparseBinding && context.sparseResidencyBuffer && context.bufferDeviceAddress) {
+            sparseQueue = context.sparseQueue != VK_NULL_HANDLE;
+        } else {
             std::puts("skipped, the device has no sparse residency buffers or buffer device addresses: the guest mirror is not made");
             return VulkanTestSkipped;
         }
@@ -601,9 +1004,9 @@ int main(int argc, char** argv) {
             std::puts("skipped, no guest write watch: the guest mirror arms write traps");
             return VulkanTestSkipped;
         }
-        GuestArena::GuestArenaSetArmGate_nid_no_patch([] { return AgcDriver::Graphics::RuntimeSwitches::Set(AgcDriver::Graphics::RuntimeSwitch::ArmBlocks); });
+        ArmBlocks();
         const GuestHeap heap(false);
-        const GuestHeap written(true);
+        GuestHeap written(true);
         const OutputBlock output;
         if (binderThread) {
             BinderThreadTests(*device, heap, output);
@@ -620,23 +1023,48 @@ int main(int argc, char** argv) {
             std::puts("guest mirror discarded first batch tests passed");
             return 0;
         }
+        if (bindFailure) {
+            UnbindFailureTests(*device, heap, output, false);
+            UnbindFailureTests(*device, heap, output, true);
+            BindFailureTests(*device, heap, output);
+            HeapMirrorBindFailureTests(*device, written);
+            std::puts("guest mirror bind failure tests passed");
+            return 0;
+        }
+        WindowLimitTests(*device);
         ViewAfterTitleWriteTests(*device, heap, output);
+        auto window = Mirror(*device).Get();
+        const bool writtenInside = window->Contains(written.Address(), written.Address() + HeapBytes);
+        if (writtenInside) {
+            GpuWriteTests(*device, heap, written, output);
+            FillBeforeRecordTests(*device, written, output);
+        } else {
+            std::puts("skipped the GPU writes into resident blocks: the writable heap lies outside the mirror's window");
+        }
+        ReclaimBeforeRecordTests(*device, heap, output);
+        RefusalBeforeRecordTests(*device, heap, output);
         DiscardedPagesTests(*device, heap, output);
-        const auto window = Mirror(*device).Get();
+#ifdef _WIN32
+        AliasTests(*device, heap, output);
+#endif
         Require(window->Contains(heap.Address(), heap.Address() + HeapBytes), "guest mirror: the mirror's window " + Hex(window->Base()) + "+" + Hex(window->Bytes()) + " does not hold the test heap at " + Hex(heap.Address()));
         AddressReadTests(*device, heap, output);
+        UnmapTests(*device, output);
         EvictionTests(*device, heap, output);
         AgeTests(*device, heap, output);
         HeapRefusalTests(*device, heap, output);
-        if (window->Contains(written.Address(), written.Address() + HeapBytes)) MissFallbackTests(*device, heap, written, output);
+        HeapGrowthTests(*device, heap, written, output);
+        if (writtenInside) MissFallbackTests(*device, heap, written, output);
         else std::puts("skipped the GPU-written block: the writable heap lies outside the mirror's window");
 #ifdef _WIN32
         UnarmableBlockTests(*device, heap, output);
 #endif
         const auto counts = Mirror(*device).Counters();
-        const bool ownQueue = context.sparseQueue != VK_NULL_HANDLE && !graphicsQueue;
+        const bool ownQueue = sparseQueue && !graphicsQueue;
         std::printf("guest mirror binds: %llu on the sparse queue, %llu on the graphics queue under the device lock\n", static_cast<unsigned long long>(counts.sparseQueueSubmits), static_cast<unsigned long long>(counts.graphicsQueueSubmits));
         Require(ownQueue ? counts.sparseQueueSubmits != 0 && counts.graphicsQueueSubmits == 0 : counts.graphicsQueueSubmits != 0 && counts.sparseQueueSubmits == 0, std::string("guest mirror: binds did not all go to the ") + (ownQueue ? "sparse queue" : "graphics queue"));
+        window.reset();
+        DeviceReplacementTests(device, heap, output);
         std::puts("guest mirror tests passed");
         return 0;
     } catch (const std::exception& error) {

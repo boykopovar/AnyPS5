@@ -199,10 +199,10 @@ std::uint32_t DefineBdaResident(SpirvEmitterState& state) {
     const auto mirrorBlocks = Unary(state, spv::OpUConvert, u64, LoadFaultWord(state, BdaAbi::MirrorBlocksWord));
     const auto relative = binary(spv::OpISub, u64, address, mirrorBase);
     const auto block = binary(spv::OpShiftRightLogical, u64, relative, BdaConstant(state, BdaAbi::MirrorBlockShift));
-    const auto within = binary(spv::OpIAdd, u32, Unary(state, spv::OpUConvert, u32, binary(spv::OpBitwiseAnd, u64, relative, BdaConstant(state, BdaAbi::MirrorBlockBytes - 1u))), bytes);
+    const auto room = binary(spv::OpISub, u32, constant(BdaAbi::MirrorBlockBytes), Unary(state, spv::OpUConvert, u32, binary(spv::OpBitwiseAnd, u64, relative, BdaConstant(state, BdaAbi::MirrorBlockBytes - 1u))));
     auto inWindow = binary(spv::OpLogicalAnd, boolean, binary(spv::OpINotEqual, boolean, table, none), binary(spv::OpUGreaterThanEqual, boolean, address, mirrorBase));
     inWindow = binary(spv::OpLogicalAnd, boolean, inWindow, binary(spv::OpULessThan, boolean, block, mirrorBlocks));
-    inWindow = binary(spv::OpLogicalAnd, boolean, inWindow, binary(spv::OpULessThanEqual, boolean, within, constant(BdaAbi::MirrorBlockBytes)));
+    inWindow = binary(spv::OpLogicalAnd, boolean, inWindow, binary(spv::OpULessThanEqual, boolean, bytes, room));
     const auto lookup = state.module.AllocateId();
     const auto done = state.module.AllocateId();
     state.module.AddFunction(spv::OpSelectionMerge, done, spv::SelectionControlMaskNone);

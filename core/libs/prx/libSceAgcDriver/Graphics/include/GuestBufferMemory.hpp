@@ -22,6 +22,7 @@
 namespace AgcDriver::Graphics {
 
 std::uint64_t GuestAliasSerial();
+bool GuestHasOneView(std::uint64_t begin, std::uint64_t end);
 
 void ShutdownGuestBufferWorkers();
 
@@ -475,6 +476,7 @@ public:
     void AllowAdjustedRegions() { adjustedRegions = true; }
     const std::shared_ptr<GuestMirror>& ServicedMirror() const { return guestMirror; }
     bool ServeMirrorRegions(Recorder& recorder) const;
+    bool SettleMirrorRegions(Recorder& recorder) const;
     std::vector<const ImageMirror*> HeldMirrors() const;
     bool EvictMirror(const std::shared_ptr<ImageMirror>& mirror);
     bool WasEvicted(std::uint64_t address) const;

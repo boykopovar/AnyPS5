@@ -469,6 +469,60 @@ void reject(TAction action, const char* expected) {
     throw std::runtime_error(std::string("missing contract rejection: ") + expected);
 }
 
+bool ResidentLookupTaken(const std::vector<std::uint32_t>& spirv, std::uint64_t address, std::uint32_t bytes, const std::unordered_map<std::uint32_t, std::uint32_t>& faultWords) {
+    const auto operands = [&](std::size_t at) { return std::span(spirv).subspan(at + 1u, (spirv[at] >> 16u) - 1u); };
+    std::unordered_map<std::uint32_t, std::uint64_t> values;
+    std::unordered_map<std::uint32_t, std::uint32_t> widths;
+    std::unordered_map<std::uint32_t, std::uint32_t> wordOf;
+    std::uint32_t target = 0;
+    bool inside = false;
+    std::uint32_t parameters = 0;
+    for (std::size_t at = 5; at < spirv.size() && (spirv[at] >> 16u) != 0u; at += spirv[at] >> 16u) {
+        const auto opcode = spirv[at] & 0xffffu;
+        const auto words = operands(at);
+        if (opcode == spv::OpName && std::strcmp(reinterpret_cast<const char*>(&spirv[at + 2u]), "bda_resident_pointer") == 0) target = words[0];
+        if (opcode == spv::OpTypeInt) widths[words[0]] = words[1];
+        if (opcode == spv::OpConstant && widths.contains(words[0])) values[words[1]] = words.size() > 3u ? words[2] | (static_cast<std::uint64_t>(words[3]) << 32u) : words[2];
+        if (opcode == spv::OpFunction) inside = target != 0u && words[1] == target;
+        if (!inside) continue;
+        const auto value = [&](std::uint32_t id) {
+            const auto found = values.find(id);
+            AgcDriver::Graphics::Require(found != values.end(), "bda_resident_pointer uses a value its entry block does not define");
+            return found->second;
+        };
+        const auto put = [&](std::uint64_t result) { values[words[1]] = widths.contains(words[0]) && widths.at(words[0]) == 32u ? result & 0xffffffffu : result; };
+        switch (opcode) {
+            case spv::OpFunction:
+            case spv::OpLabel:
+            case spv::OpSelectionMerge: break;
+            case spv::OpFunctionParameter: put(parameters++ == 0u ? address : bytes); break;
+            case spv::OpInBoundsAccessChain:
+            case spv::OpAccessChain: wordOf[words[1]] = static_cast<std::uint32_t>(value(words.back())); break;
+            case spv::OpLoad: {
+                const auto found = faultWords.find(wordOf.at(words[2]));
+                put(found == faultWords.end() ? 0u : found->second);
+                break;
+            }
+            case spv::OpUConvert: put(value(words[2])); break;
+            case spv::OpIAdd: put(value(words[2]) + value(words[3])); break;
+            case spv::OpISub: put(value(words[2]) - value(words[3])); break;
+            case spv::OpShiftLeftLogical: put(value(words[2]) << value(words[3])); break;
+            case spv::OpShiftRightLogical: put(value(words[2]) >> value(words[3])); break;
+            case spv::OpBitwiseAnd: put(value(words[2]) & value(words[3])); break;
+            case spv::OpBitwiseOr: put(value(words[2]) | value(words[3])); break;
+            case spv::OpINotEqual: put(value(words[2]) != value(words[3])); break;
+            case spv::OpUGreaterThanEqual: put(value(words[2]) >= value(words[3])); break;
+            case spv::OpULessThan: put(value(words[2]) < value(words[3])); break;
+            case spv::OpULessThanEqual: put(value(words[2]) <= value(words[3])); break;
+            case spv::OpLogicalAnd: put(value(words[2]) & value(words[3])); break;
+            case spv::OpBranchConditional: return value(words[0]) != 0u;
+            default: AgcDriver::Graphics::Require(false, "bda_resident_pointer has opcode " + std::to_string(opcode) + " in its entry block");
+        }
+    }
+    AgcDriver::Graphics::Require(false, "the shader has no bda_resident_pointer with a window check");
+    return false;
+}
+
 std::uint32_t CallSites(const std::vector<std::uint32_t>& spirv, const char* name) {
     std::uint32_t function = 0;
     std::uint32_t calls = 0;
@@ -711,6 +765,17 @@ void RunBdaContractTests() {
             }
         }
         AgcDriver::Graphics::Require(lookupFunctions >= 2u, "the BDA read and write test shaders define fewer than two lookup functions");
+    }
+    {
+        const auto shader = MakeBdaDwordReadTestShader(0x1000, 4, false, false);
+        constexpr std::uint64_t Base = 0x200000000ull;
+        constexpr std::uint32_t Blocks = 4;
+        const std::unordered_map<std::uint32_t, std::uint32_t> faultWords{{BdaAbi::MirrorTableWord, 0x10000u}, {BdaAbi::MirrorBaseWord, static_cast<std::uint32_t>(Base)}, {BdaAbi::MirrorBaseWord + 1u, static_cast<std::uint32_t>(Base >> 32u)}, {BdaAbi::MirrorBlocksWord, Blocks}};
+        const auto taken = [&](std::uint64_t offset, std::uint32_t bytes) { return ResidentLookupTaken(shader, Base + offset, bytes, faultWords); };
+        constexpr std::uint32_t BlockBytes = BdaAbi::MirrorBlockBytes;
+        AgcDriver::Graphics::Require(taken(0, 4) && taken(0, BlockBytes) && taken(BlockBytes - 4u, 4) && taken(Blocks * std::uint64_t{BlockBytes} - 1u, 1), "the residency table is not read for bytes inside one block of the window");
+        AgcDriver::Graphics::Require(!taken(0, BlockBytes + 1u) && !taken(BlockBytes - 4u, 5) && !taken(Blocks * std::uint64_t{BlockBytes}, 4) && !ResidentLookupTaken(shader, Base - 4u, 4, faultWords), "the residency table serves bytes past one block or outside the window");
+        AgcDriver::Graphics::Require(!taken(0x100, 0xffffff00u) && !taken(BlockBytes - 1u, 0xffffffffu), "the residency table serves a read of nearly 4 GiB as if it ended inside its first block");
     }
     const std::array<std::uint32_t, 4> dwordValues{0x11223344u, 0x55667788u, 0x99aabbccu, 0xddeeff00u};
     for (const std::uint32_t dwords : {2u, 3u, 4u}) {

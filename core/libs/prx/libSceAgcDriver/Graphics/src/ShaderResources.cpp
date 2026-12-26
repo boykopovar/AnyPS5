@@ -10224,11 +10224,12 @@ void ShaderResources::requireGuestBuffers(std::span<const MovedBuffer> moved) co
     }
 }
 
-void ShaderResources::ServiceGuestMirror() const {
+bool ShaderResources::SettleGuestMirror() const {
+    GuestMirror::RunBeforeRecordForTests();
     auto* recorder = Recorder::Active();
-    if (recorder == nullptr || !GuestMirror::Existing(context.device)) return;
+    if (recorder == nullptr || recorder->Device() != context.device || !GuestMirror::Existing(context.device)) return false;
     const std::lock_guard lock(GuestMemory::GpuMutex());
-    GuestMirror::ServiceActive(*recorder);
+    return guestMemory.SettleMirrorRegions(*recorder);
 }
 
 void ShaderResources::Bind(VkCommandBuffer commands, VkPipelineBindPoint bindPoint, VkPipelineLayout layout) const {

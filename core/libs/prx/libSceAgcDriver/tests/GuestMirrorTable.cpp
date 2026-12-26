@@ -3,6 +3,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -127,6 +128,56 @@ void refusalTests() {
     std::cout << "refusal: blocks the GPU writes leave the table and are never requested again\n";
 }
 
+void pinTests() {
+    GuestMirrorTable table(Base, 16 * Block, 4);
+    for (std::uint64_t block = 0; block < 3; ++block) makeResident(table, block, block + 1);
+    table.Pin(0);
+    table.Pin(0);
+    Require(table.Pinned(0) && !table.Pinned(1), "a pinned block was not reported as pinned");
+    Require(table.Oldest(100) == 1u, "a pinned block was offered for eviction");
+    Require(table.Retire(0, 5) && table.Entry(0) == GuestMirrorTable::NotResident, "a pinned block could not leave the table");
+    Require(table.TakeRetired(100).empty() && table.Freeing() == 1, "a pinned block was released while a build still held its descriptor");
+    table.Unpin(0, 7);
+    Require(table.TakeRetired(100).empty(), "a block pinned twice was released after one unpin");
+    table.Unpin(0, 9);
+    Require(table.TakeRetired(8).empty(), "a block was released before the work recorded under its pin completed");
+    const auto retired = table.TakeRetired(9);
+    Require(retired.size() == 1 && retired.front().block == 0, "an unpinned block was not released once its work completed");
+    table.Pin(1);
+    table.Unpin(1, 12);
+    Require(table.Oldest(100) == 1u && table.StateOf(1) == State::Resident, "a block unpinned while resident could not be evicted");
+    std::cout << "pins: a block a build holds is neither evicted nor released until the work recorded under it completed\n";
+}
+
+void failedBindTests() {
+    GuestMirrorTable table(Base, 16 * Block, 2);
+    Require(table.Request(0) && table.Bind(0).has_value(), "block 0 was not bound");
+    table.BindFailed(0);
+    Require(table.StateOf(0) == State::Absent && table.FreeSlots() == 2 && table.Request(0), "a failed bind kept its slot");
+    Require(table.Bind(0).has_value(), "block 0 was not bound again");
+    table.BindUnconfirmed(0);
+    Require(table.StateOf(0) == State::Retiring && table.FreeSlots() == 1 && table.Entry(0) == GuestMirrorTable::NotResident && table.BoundBlocks().empty(), "a bind whose completion is unknown gave its slot back or was filled");
+    Require(table.TakeRetired(0).size() == 1 && table.Freeing() == 1, "a bind whose completion is unknown was not offered for an unbind");
+    table.UnbindFailed(0);
+    Require(table.StateOf(0) == State::Retiring && table.FreeSlots() == 1 && table.Freeing() == 1, "a failed unbind gave its slot back");
+    Require(table.TakeRetired(0).size() == 1, "a failed unbind was not offered again");
+    table.Unbound(0);
+    Require(table.StateOf(0) == State::Absent && table.FreeSlots() == 2 && table.Freeing() == 0, "an unbind that succeeded at the second attempt kept its slot");
+    std::cout << "failures: a slot returns only when its bind surely never happened or its unbind completed\n";
+}
+
+void coverageTests() {
+    GuestMirrorTable table(Base, 16 * Block, 8);
+    for (const std::uint64_t block : {0, 1, 2, 5, 9, 15}) makeResident(table, block, 1);
+    using Runs = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    using Blocks = std::vector<std::uint64_t>;
+    Require(table.ResidentOutside(Runs{{Base - Block, Base + 17 * Block}}).empty(), "a block inside one covering range was reported outside");
+    Require(table.ResidentOutside(Runs{{Base, Base + 2 * Block}, {Base + 2 * Block, Base + 16 * Block}}).empty(), "a seam between two ranges was reported as a gap");
+    Require(table.ResidentOutside(Runs{}) == Blocks({0, 1, 2, 5, 9, 15}), "blocks with no covering range were not all reported");
+    Require(table.ResidentOutside(Runs{{Base, Base + Block}, {Base + Block + 4096, Base + 9 * Block + 8192}, {Base + 9 * Block + 12288, Base + 16 * Block - 1}}) == Blocks({1, 9, 15}), "blocks with a partial gap were not reported once each");
+    std::cout << "coverage: every resident block that lost a byte of its readable memory is found\n";
+}
+
 }
 
 int main() {
@@ -135,6 +186,9 @@ int main() {
         budgetTests();
         evictionThenResidencyTests();
         refusalTests();
+        pinTests();
+        failedBindTests();
+        coverageTests();
         std::cout << "guest mirror table tests passed\n";
         return 0;
     } catch (const std::exception& error) {

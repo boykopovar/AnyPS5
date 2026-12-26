@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -83,6 +84,12 @@ public:
     bool Retire(std::uint64_t block, std::uint64_t serial);
     std::vector<Retired> TakeRetired(std::uint64_t completedThrough);
     void Unbound(std::uint64_t block);
+    void UnbindFailed(std::uint64_t block);
+    void BindUnconfirmed(std::uint64_t block);
+    void Pin(std::uint64_t block);
+    void Unpin(std::uint64_t block, std::uint64_t serial);
+    bool Pinned(std::uint64_t block) const { return pins.contains(block); }
+    std::vector<std::uint64_t> ResidentOutside(std::span<const std::pair<std::uint64_t, std::uint64_t>> covered) const;
     std::vector<std::uint64_t> Refuse(std::uint64_t firstBlock, std::uint64_t lastBlock);
     std::optional<std::uint64_t> Oldest(std::uint64_t before) const;
     Counts Totals() const { return counts; }
@@ -109,6 +116,7 @@ private:
     std::set<std::uint64_t> resident;
     std::set<std::uint64_t> bound;
     std::set<std::uint64_t> retiring;
+    std::unordered_map<std::uint64_t, std::uint32_t> pins;
     std::deque<std::uint64_t> requests;
     std::size_t unbinding = 0;
     Counts counts;
@@ -145,6 +153,8 @@ public:
     static void SetSpanForTests(std::uint64_t bytes);
     static void SetEnabledForTests(std::optional<bool> enabled);
     static void SetGraphicsQueueBindsForTests(bool enabled);
+    static void SetBeforeRecordForTests(std::function<void()> action);
+    static void RunBeforeRecordForTests();
     static bool Possible(const Context& context);
     static bool Armable(std::uint64_t address);
 
@@ -167,6 +177,9 @@ public:
     void NoteGpuWrite(std::uint64_t begin, std::uint64_t end);
 
     void Service(Recorder& recorder);
+    bool Settle(std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, Recorder& recorder);
+    void Unpin(std::span<const std::uint64_t> blocks);
+    void Close();
     bool Serve(std::uint64_t begin, std::uint64_t end, Recorder& recorder);
     bool ServeReused(std::uint64_t begin, std::uint64_t end, Recorder& recorder);
     bool EnsureCurrent(Recorder& recorder, std::uint64_t address, std::uint64_t bytes);
@@ -199,6 +212,12 @@ private:
     void refuseRuns(std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, Recorder& recorder);
     bool arm(std::uint64_t begin, std::uint64_t end);
     void uploadPages(Work& work, Recorder& recorder);
+    void dropUnreadable(Recorder& recorder);
+    void dropAliased(Recorder& recorder);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> lostRuns(std::span<const std::pair<std::uint64_t, std::uint64_t>> runs) const;
+    void copyLost(std::span<const std::pair<std::uint64_t, std::uint64_t>> lost, Recorder& recorder);
+    bool pin(std::uint64_t firstBlock, std::uint64_t lastBlock);
+    void unbindsFailed(std::span<const std::pair<std::uint64_t, std::uint32_t>> unbinds);
     void schedule(Recorder& recorder);
     void bindOrdered(Recorder& recorder, std::vector<std::pair<std::uint64_t, std::uint32_t>>& binds);
     std::uint64_t reclaim(std::uint64_t bytes, Recorder& recorder);
@@ -239,6 +258,10 @@ private:
     std::condition_variable idle;
     std::atomic<bool> stopping{false};
     bool bindFailed = false;
+    bool closed = false;
+    std::uint64_t mappingGeneration = 0;
+    std::uint64_t aliasSerial = 0;
+    std::chrono::steady_clock::time_point unbindPausedUntil{};
     std::chrono::steady_clock::time_point bindPausedUntil{};
     Statistics statistics;
     std::uint64_t reportedAt = 0;
@@ -249,6 +272,21 @@ private:
     std::uint64_t hitStamp = 0;
     bool queueReported = false;
     std::thread worker;
+};
+
+class GuestMirrorUse {
+public:
+    GuestMirrorUse();
+    ~GuestMirrorUse();
+    GuestMirrorUse(const GuestMirrorUse&) = delete;
+    GuestMirrorUse& operator=(const GuestMirrorUse&) = delete;
+
+    static GuestMirrorUse* Current();
+    std::vector<std::uint64_t>& Blocks(const std::shared_ptr<GuestMirror>& mirror);
+
+private:
+    GuestMirrorUse* outer = nullptr;
+    std::vector<std::pair<std::shared_ptr<GuestMirror>, std::vector<std::uint64_t>>> held;
 };
 
 void ClearGuestMirror(VkDevice device);

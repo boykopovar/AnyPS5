@@ -36,6 +36,10 @@ constexpr VkAccessFlags MirrorReads = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIF
 std::atomic<std::uint64_t> spanForTests{0};
 std::atomic<int> enabledForTests{-1};
 std::atomic<bool> graphicsQueueBindsForTests{false};
+thread_local GuestMirrorUse* currentUse = nullptr;
+constexpr std::chrono::milliseconds UnbindRetryPause{250};
+std::atomic<bool> beforeRecordSet{false};
+std::function<void()> beforeRecordForTests;
 
 std::uint64_t settingOr(const char* value, std::uint64_t fallback) {
     if (value == nullptr || *value == '\0') return fallback;
@@ -250,7 +254,7 @@ std::vector<GuestMirrorTable::Retired> GuestMirrorTable::TakeRetired(std::uint64
     std::vector<Retired> taken;
     for (auto it = retiring.begin(); it != retiring.end();) {
         auto* info = find(*it);
-        if (info->serial > completedThrough) {
+        if (info->serial > completedThrough || pins.contains(*it)) {
             ++it;
             continue;
         }
@@ -269,6 +273,58 @@ void GuestMirrorTable::Unbound(std::uint64_t block) {
     free.push_back(info->slot);
     infos.erase(block);
     ++counts.unbound;
+}
+
+void GuestMirrorTable::UnbindFailed(std::uint64_t block) {
+    auto* info = find(block);
+    Require(info != nullptr && info->state == State::Unbinding, "a guest mirror unbind failed for a block that was not unbinding");
+    --unbinding;
+    info->state = State::Retiring;
+    info->serial = 0;
+    retiring.insert(block);
+}
+
+void GuestMirrorTable::BindUnconfirmed(std::uint64_t block) {
+    auto* info = find(block);
+    Require(info != nullptr && info->state == State::Binding, "a guest mirror bind was left unconfirmed for a block that was not binding");
+    info->state = State::Retiring;
+    info->serial = 0;
+    retiring.insert(block);
+    ++counts.retired;
+}
+
+void GuestMirrorTable::Pin(std::uint64_t block) {
+    const auto* info = find(block);
+    Require(info != nullptr && info->state == State::Resident, "a guest mirror block was pinned before it was resident");
+    ++pins[block];
+}
+
+void GuestMirrorTable::Unpin(std::uint64_t block, std::uint64_t serial) {
+    const auto pinned = pins.find(block);
+    Require(pinned != pins.end(), "a guest mirror block was unpinned more often than it was pinned");
+    if (--pinned->second == 0u) pins.erase(pinned);
+    if (auto* info = find(block); info != nullptr && info->state == State::Retiring) info->serial = std::max(info->serial, serial);
+}
+
+std::vector<std::uint64_t> GuestMirrorTable::ResidentOutside(std::span<const std::pair<std::uint64_t, std::uint64_t>> covered) const {
+    std::vector<std::uint64_t> outside;
+    const auto last = base + blocks * BlockBytes;
+    const auto gap = [&](std::uint64_t begin, std::uint64_t end) {
+        begin = std::max(begin, base);
+        end = std::min(end, last);
+        if (begin >= end) return;
+        for (auto it = resident.lower_bound((begin - base) / BlockBytes); it != resident.end() && base + *it * BlockBytes < end; ++it) {
+            if (outside.empty() || outside.back() != *it) outside.push_back(*it);
+        }
+    };
+    auto cursor = base;
+    for (const auto& [begin, end] : covered) {
+        if (cursor >= last) break;
+        if (begin > cursor) gap(cursor, begin);
+        cursor = std::max(cursor, end);
+    }
+    gap(cursor, last);
+    return outside;
 }
 
 void GuestMirrorTable::setRefused(std::uint64_t firstBlock, std::uint64_t lastBlock) {
@@ -307,8 +363,11 @@ std::uint64_t GuestMirrorTable::Stamp(std::uint64_t block) const {
 }
 
 std::optional<std::uint64_t> GuestMirrorTable::Oldest(std::uint64_t before) const {
-    if (byAge.empty() || byAge.begin()->first >= before) return std::nullopt;
-    return byAge.begin()->second;
+    for (const auto& [stamp, block] : byAge) {
+        if (stamp >= before) break;
+        if (!pins.contains(block)) return block;
+    }
+    return std::nullopt;
 }
 
 struct GuestMirror::Work {
@@ -333,6 +392,17 @@ void GuestMirror::SetSpanForTests(std::uint64_t bytes) {
 
 void GuestMirror::SetGraphicsQueueBindsForTests(bool enabled) {
     graphicsQueueBindsForTests.store(enabled, std::memory_order_relaxed);
+}
+
+void GuestMirror::SetBeforeRecordForTests(std::function<void()> action) {
+    beforeRecordForTests = std::move(action);
+    beforeRecordSet.store(beforeRecordForTests != nullptr, std::memory_order_release);
+}
+
+void GuestMirror::RunBeforeRecordForTests() {
+    if (!beforeRecordSet.exchange(false, std::memory_order_acq_rel)) return;
+    const auto action = std::exchange(beforeRecordForTests, nullptr);
+    action();
 }
 
 bool GuestMirror::Possible(const Context& context) {
@@ -372,7 +442,12 @@ std::shared_ptr<GuestMirror> GuestMirror::For(const Context& context) {
     const auto lowest = lowestGpuAllocation(floor, ceiling);
     if (lowest == 0) return nullptr;
     const auto start = lowest / Block * Block;
-    const auto span = std::max<std::uint64_t>(spanBytes() / Block * Block, Block);
+    if (context.maxBufferSize != 0 && context.maxBufferSize < Block) {
+        held.refused.insert(context.device);
+        return nullptr;
+    }
+    const auto largest = context.maxBufferSize != 0 ? context.maxBufferSize / Block * Block : std::numeric_limits<std::uint64_t>::max();
+    const auto span = std::min(std::max<std::uint64_t>(spanBytes() / Block * Block, Block), largest);
     const auto end = ceiling - start < span ? ceiling / Block * Block : start + span;
     if (end <= start) {
         held.refused.insert(context.device);
@@ -418,7 +493,25 @@ void ClearGuestMirror(VkDevice device) {
         held.mirrors.erase(found);
         liveMirrors.fetch_sub(1u, std::memory_order_acq_rel);
     }
-    dropped.reset();
+    dropped->Close();
+}
+
+GuestMirrorUse::GuestMirrorUse() : outer(std::exchange(currentUse, this)) {}
+
+GuestMirrorUse::~GuestMirrorUse() {
+    currentUse = outer;
+    for (const auto& [mirror, blocks] : held) mirror->Unpin(blocks);
+}
+
+GuestMirrorUse* GuestMirrorUse::Current() {
+    return currentUse;
+}
+
+std::vector<std::uint64_t>& GuestMirrorUse::Blocks(const std::shared_ptr<GuestMirror>& mirror) {
+    for (auto& [owner, blocks] : held) {
+        if (owner == mirror) return blocks;
+    }
+    return held.emplace_back(mirror, std::vector<std::uint64_t>{}).second;
 }
 
 std::uint64_t GuestMirror::ReclaimForHeap(std::uint64_t bytes) {
@@ -432,6 +525,7 @@ std::uint64_t GuestMirror::ReclaimForHeap(std::uint64_t bytes) {
 std::uint64_t GuestMirror::reclaim(std::uint64_t wanted, Recorder& recorder) {
     {
         std::lock_guard lock(mutex);
+        if (closed) return 0;
         auto blocks = (wanted + Block - 1u) / Block;
         for (; blocks != 0; --blocks) {
             const auto oldest = state.Oldest(std::numeric_limits<std::uint64_t>::max());
@@ -457,8 +551,9 @@ std::uint64_t GuestMirror::reclaim(std::uint64_t wanted, Recorder& recorder) {
     try {
         noteQueue(SubmitResidentBinds(context, buffer, unbinds, {nullptr, VK_NULL_HANDLE, 0, graphicsQueueBindsForTests.load(std::memory_order_relaxed)}));
     } catch (const std::exception& error) {
-        for (const auto& [block, slot] : retired) jobs.push_back({{}, {{block, slot}}});
-        wake.notify_one();
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> kept;
+        for (const auto& [block, slot] : retired) kept.emplace_back(block, slot);
+        unbindsFailed(kept);
         std::fprintf(stderr, "[gpu] guest mirror: %s; its blocks are released later\n", error.what());
         return 0;
     }
@@ -516,13 +611,43 @@ GuestMirror::GuestMirror(const Context& context, std::uint64_t base, std::uint64
 }
 
 GuestMirror::~GuestMirror() {
+    Close();
+}
+
+void GuestMirror::Close() {
     {
         std::lock_guard lock(mutex);
+        if (closed) return;
+        closed = true;
         stopping.store(true, std::memory_order_release);
     }
     wake.notify_all();
     if (worker.joinable()) worker.join();
+    std::lock_guard lock(mutex);
+    jobs.clear();
     release();
+    idle.notify_all();
+}
+
+void GuestMirror::Unpin(std::span<const std::uint64_t> pinned) {
+    if (pinned.empty()) return;
+    const std::lock_guard gpuLock(GuestMemory::GpuMutex());
+    const auto* recorder = Recorder::Active();
+    const auto serial = recorder != nullptr && recorder->Device() == context.device ? recorder->OpenSerial() : 0u;
+    std::lock_guard lock(mutex);
+    if (closed) return;
+    for (const auto block : pinned) state.Unpin(block, serial);
+}
+
+bool GuestMirror::pin(std::uint64_t firstBlock, std::uint64_t lastBlock) {
+    auto* use = GuestMirrorUse::Current();
+    if (use == nullptr) return false;
+    auto& pinned = use->Blocks(shared_from_this());
+    for (auto block = firstBlock; block <= lastBlock; ++block) {
+        pinned.push_back(block);
+        state.Pin(block);
+    }
+    return true;
 }
 
 void GuestMirror::release() noexcept {
@@ -539,6 +664,7 @@ void GuestMirror::release() noexcept {
     ReturnGuestMirrorBytes(std::exchange(reservedBytes, 0));
     table.reset();
     if (reserved != 0) ReleaseResidentAddressSpace(context, std::exchange(reserved, 0));
+    context.bufferPool.reset();
 }
 
 VkDeviceAddress GuestMirror::TableAddress() const {
@@ -571,11 +697,13 @@ bool GuestMirror::AnyRefused(std::uint64_t begin, std::uint64_t end) const {
 void GuestMirror::Request(std::uint64_t begin, std::uint64_t end) {
     if (!Contains(begin, end) || end - begin > state.Slots() * Block / 4u) return;
     std::lock_guard lock(mutex);
+    if (closed) return;
     for (auto block = (begin - base) / Block; block <= (end - 1u - base) / Block; ++block) static_cast<void>(state.Request(block));
 }
 
 void GuestMirror::NoteMisses(std::span<const std::uint32_t> blocks, std::uint32_t total) {
     std::lock_guard lock(mutex);
+    if (closed) return;
     statistics.shaderMisses += total;
     for (const auto block : blocks) static_cast<void>(state.Request(block));
 }
@@ -635,6 +763,7 @@ void GuestMirror::refuseRuns(std::span<const std::pair<std::uint64_t, std::uint6
 void GuestMirror::Refuse(std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, Recorder& recorder) {
     GuestMemory::AssertGpuLockHeld("guest mirror refusal");
     std::lock_guard lock(mutex);
+    if (closed) return;
     refuseRuns(runs, recorder);
 }
 
@@ -652,7 +781,7 @@ bool GuestMirror::arm(std::uint64_t begin, std::uint64_t end) {
     }
     if (!subscription->Live()) return false;
     static_cast<void>(subscription->HoldAndArm(pages, begin, end));
-    return subscription->Cover(pages, begin, end) == PushCoverage::Trapped;
+    return subscription->Cover(pages, begin, end) == PushCoverage::Trapped && GuestHasOneView(begin, end);
 }
 
 void GuestMirror::noteUnrecorded(const Unrecorded& lost) {
@@ -730,8 +859,14 @@ void GuestMirror::noteBindFailure(const std::exception& error) {
         bindPausedUntil = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         return;
     }
-    bindFailed = true;
+    if (std::exchange(bindFailed, true)) return;
     if (!stopping.load(std::memory_order_acquire)) std::fprintf(stderr, "[gpu] guest mirror: %s; no more blocks are made resident\n", error.what());
+}
+
+void GuestMirror::unbindsFailed(std::span<const std::pair<std::uint64_t, std::uint32_t>> unbinds) {
+    if (unbinds.empty()) return;
+    for (const auto& [block, slot] : unbinds) state.UnbindFailed(block);
+    unbindPausedUntil = std::chrono::steady_clock::now() + UnbindRetryPause;
 }
 
 void GuestMirror::noteQueue(bool sparseQueue) {
@@ -782,7 +917,9 @@ void GuestMirror::schedule(Recorder& recorder) {
         if (context.Function<PFN_vkCreateSemaphore>("vkCreateSemaphore")(context.device, &info, nullptr, &timeline) != VK_SUCCESS) timeline = VK_NULL_HANDLE;
     }
     Job job;
-    for (const auto& retired : state.TakeRetired(recorder.CompletedThrough())) job.unbinds.emplace_back(retired.block, retired.slot);
+    if (std::chrono::steady_clock::now() >= unbindPausedUntil) {
+        for (const auto& retired : state.TakeRetired(recorder.CompletedThrough())) job.unbinds.emplace_back(retired.block, retired.slot);
+    }
     std::vector<std::pair<std::uint64_t, std::uint32_t>> binds;
     std::size_t unserved = 0;
     const bool paused = bindFailed || std::chrono::steady_clock::now() < bindPausedUntil;
@@ -931,6 +1068,7 @@ void GuestMirror::Service(Recorder& recorder) {
     GuestMemory::AssertGpuLockHeld("guest mirror service");
     {
         std::lock_guard lock(mutex);
+        if (closed) return;
         hitStamp = recorder.OpenSerial();
     }
     std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
@@ -948,14 +1086,102 @@ void GuestMirror::Service(Recorder& recorder) {
         refuseRuns(produced, recorder);
     }
     redoUnrecorded(work);
+    dropUnreadable(recorder);
+    dropAliased(recorder);
     recordAll(work, recorder, true);
     if (profiled()) report();
+}
+
+void GuestMirror::dropUnreadable(Recorder& recorder) {
+    const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    if (std::exchange(mappingGeneration, generation) == generation || state.ResidentBlocks() == 0) return;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> covered;
+    const auto lease = GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix();
+    covered.reserve(lease.size());
+    for (const auto& range : lease) {
+        if (range != nullptr && range->HostReadable()) covered.emplace_back(range->address, range->address + range->bytes);
+    }
+    for (const auto block : state.ResidentOutside(covered)) retire(block, recorder);
+}
+
+void GuestMirror::dropAliased([[maybe_unused]] Recorder& recorder) {
+#ifndef _WIN32
+    const auto serial = GuestAliasSerial();
+    if (std::exchange(aliasSerial, serial) == serial) return;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> aliased;
+    for (const auto block : state.ResidentOutside({})) {
+        const auto begin = base + block * Block;
+        if (!GuestHasOneView(begin, begin + Block)) aliased.emplace_back(begin, begin + Block);
+    }
+    refuseRuns(aliased, recorder);
+#endif
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> GuestMirror::lostRuns(std::span<const std::pair<std::uint64_t, std::uint64_t>> runs) const {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> pages;
+    std::lock_guard lock(mutex);
+    if (closed) return pages;
+    for (const auto& [begin, end] : runs) {
+        if (!Contains(begin, end)) continue;
+        for (auto block = (begin - base) / Block; block <= (end - 1u - base) / Block; ++block) {
+            if (state.StateOf(block) == GuestMirrorTable::State::Resident) continue;
+            const auto blockAddress = base + block * Block;
+            const auto from = std::max(begin, blockAddress) / Page * Page;
+            const auto to = (std::min(end, blockAddress + Block) + Page - 1u) / Page * Page;
+            pages.emplace_back(from, to);
+        }
+    }
+    std::sort(pages.begin(), pages.end());
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> lost;
+    for (const auto& run : pages) {
+        if (!lost.empty() && run.first <= lost.back().second) lost.back().second = std::max(lost.back().second, run.second);
+        else lost.push_back(run);
+    }
+    return lost;
+}
+
+void GuestMirror::copyLost(std::span<const std::pair<std::uint64_t, std::uint64_t>> lost, Recorder& recorder) {
+    std::vector<std::byte> staged;
+    std::vector<VkBufferCopy> copies;
+    for (const auto& [begin, end] : lost) {
+        for (auto at = begin; at < end; at += Page) {
+            const auto offset = staged.size();
+            staged.resize(offset + static_cast<std::size_t>(Page));
+            if (GuestMemory::CopyMapped(at, std::span<std::byte>(staged.data() + offset, static_cast<std::size_t>(Page))) != GuestMemory::Compare::Equal) {
+                staged.resize(offset);
+                continue;
+            }
+            if (!copies.empty() && copies.back().dstOffset + copies.back().size == at - base) copies.back().size += Page;
+            else copies.push_back({offset, at - base, Page});
+        }
+    }
+    if (copies.empty()) return;
+    auto staging = ResidentStaging(context, staged.size());
+    std::memcpy(staging->Bytes().data(), staged.data(), staged.size());
+    const auto commands = recorder.Commands();
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    CopyBuffer(context, commands, staging->Handle(), buffer, copies);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, MirrorReads);
+    recorder.Keep(std::move(staging));
+}
+
+bool GuestMirror::Settle(std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, Recorder& recorder) {
+    for (bool waited = false;; waited = true) {
+        Service(recorder);
+        const auto lost = lostRuns(runs);
+        if (std::ranges::any_of(lost, [&](const auto& run) { return recorder.PendingWriteOverlaps(run.first, static_cast<std::size_t>(run.second - run.first)); })) {
+            recorder.Sync();
+            continue;
+        }
+        if (!lost.empty()) copyLost(lost, recorder);
+        return waited;
+    }
 }
 
 bool GuestMirror::Serve(std::uint64_t begin, std::uint64_t end, Recorder& recorder) {
     if (!Contains(begin, end) || anyUnrecorded.load(std::memory_order_acquire)) return false;
     std::lock_guard lock(mutex);
-    if (end - begin > state.Slots() * Block / 4u) return false;
+    if (closed || GuestMirrorUse::Current() == nullptr || end - begin > state.Slots() * Block / 4u) return false;
     const auto first = (begin - base) / Block;
     const auto last = (end - 1u - base) / Block;
     const auto missing = [&] {
@@ -980,6 +1206,7 @@ bool GuestMirror::Serve(std::uint64_t begin, std::uint64_t end, Recorder& record
         }
         ++statistics.firstUses;
     }
+    if (!pin(first, last)) return false;
     const auto stamp = recorder.OpenSerial();
     for (auto block = first; block <= last; ++block) state.Touch(block, stamp);
     ++statistics.served;
@@ -989,7 +1216,7 @@ bool GuestMirror::Serve(std::uint64_t begin, std::uint64_t end, Recorder& record
 bool GuestMirror::ServeReused(std::uint64_t begin, std::uint64_t end, Recorder& recorder) {
     if (!Contains(begin, end) || anyUnrecorded.load(std::memory_order_acquire)) return false;
     std::lock_guard lock(mutex);
-    if (!state.ResidentRange(begin, end)) return false;
+    if (closed || !state.ResidentRange(begin, end) || !pin((begin - base) / Block, (end - 1u - base) / Block)) return false;
     const auto stamp = recorder.OpenSerial();
     for (auto block = (begin - base) / Block; block <= (end - 1u - base) / Block; ++block) state.Touch(block, stamp);
     ++statistics.reused;
@@ -1004,6 +1231,7 @@ bool GuestMirror::EnsureCurrent(Recorder& recorder, std::uint64_t address, std::
 
 void GuestMirror::NoteHits(std::span<const std::uint32_t> hits) {
     std::lock_guard lock(mutex);
+    if (closed) return;
     statistics.shaderHits += hits.size();
     for (const auto block : hits) {
         if (block < state.Blocks()) state.Touch(block, hitStamp);
@@ -1022,6 +1250,8 @@ bool GuestMirror::submit(const Job& job) {
             binds.push_back({block * Block, Block, blocks[slot].memory, blocks[slot].offset, 0});
         }
         return SubmitResidentBinds(context, buffer, binds, {&stopping, VK_NULL_HANDLE, 0, graphicsQueueBindsForTests.load(std::memory_order_relaxed)});
+    } catch (const SparseBindUnconfirmed&) {
+        throw;
     } catch (...) {
         for (const auto slot : taken) {
             PutResidentBlock(*memory, blocks[slot]);
@@ -1044,10 +1274,12 @@ void GuestMirror::binder() {
         }
         bool done = true;
         bool own = false;
+        bool unconfirmed = false;
         try {
             own = submit(job);
         } catch (const std::exception& error) {
             done = false;
+            unconfirmed = dynamic_cast<const SparseBindUnconfirmed*>(&error) != nullptr;
             const std::lock_guard lock(mutex);
             noteBindFailure(error);
         }
@@ -1056,6 +1288,10 @@ void GuestMirror::binder() {
         for (const auto& [block, slot] : job.binds) {
             if (done) {
                 state.Bound(block);
+                continue;
+            }
+            if (unconfirmed) {
+                state.BindUnconfirmed(block);
                 continue;
             }
             state.BindFailed(block);
@@ -1071,10 +1307,7 @@ void GuestMirror::binder() {
                 reservedBytes -= Block;
             }
         }
-        if (!done && !bindFailed && !job.unbinds.empty()) {
-            job.binds.clear();
-            jobs.push_front(std::move(job));
-        }
+        if (!done) unbindsFailed(job.unbinds);
         --jobsRunning;
         idle.notify_all();
     }

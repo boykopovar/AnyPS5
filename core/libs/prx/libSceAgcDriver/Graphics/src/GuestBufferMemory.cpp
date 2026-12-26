@@ -4336,8 +4336,14 @@ void growResident(ImageMirror& mirror, const GuestRuns& runs) {
                 break;
             }
             const bool guestOnly = state.heapBytes + need <= allowed;
-            if (attempt > 1 || (attempt != 0 && !guestOnly)) {
-                if (guestOnly) state.guestDemand += need;
+            if (attempt > 1 && guestOnly) {
+                state.guestDemand += need;
+                state.heapBytes += need;
+                mirror.accounted += need;
+                counted = true;
+                break;
+            }
+            if (attempt != 0 && !guestOnly) {
                 throw std::runtime_error(heapMirrorError(mirror.base, mirror.reserved, state.heapBytes + state.guestBytes, "past the budget"));
             }
         }
@@ -4930,6 +4936,7 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
             state.entries.clear();
             state.failed.clear();
             state.heapBytes = 0;
+            state.guestDemand = 0;
             state.device = context.device;
             ++state.version;
         }
@@ -5680,6 +5687,7 @@ void ClearImageMirrors(VkDevice device) {
         for (auto& [base, entry] : entries) entry->listed = false;
         state.failed.clear();
         state.heapBytes = 0;
+        state.guestDemand = 0;
         state.device = VK_NULL_HANDLE;
     }
 }
@@ -10155,6 +10163,10 @@ void addOwedRange(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, 
 
 }
 
+bool GuestHasOneView(std::uint64_t begin, std::uint64_t end) {
+    return singleGuestView(listGuestViews(begin, end), begin, end);
+}
+
 std::uint64_t GuestBufferMemory::CarriedShadowCopies() {
     return carriedShadowCopies.load(std::memory_order_relaxed);
 }
@@ -11570,6 +11582,18 @@ bool GuestBufferMemory::ServeMirrorRegions(Recorder& recorder) const {
         if (region.mirrorCandidate && !region.guestMirror && guestMirror->ResidentNow(region.begin, region.end)) return false;
     }
     return true;
+}
+
+bool GuestBufferMemory::SettleMirrorRegions(Recorder& recorder) const {
+    if (guestMirror == nullptr) {
+        GuestMirror::ServiceActive(recorder);
+        return false;
+    }
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> served;
+    for (const auto& region : regions) {
+        if (region.guestMirror) served.emplace_back(region.begin, region.end);
+    }
+    return guestMirror->Settle(served, recorder);
 }
 
 std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> GuestBufferMemory::DirectRegions() const {

@@ -48,6 +48,7 @@ struct SparseBindOptions {
     bool graphicsQueue = false;
 };
 bool SubmitResidentBinds(const Context& context, VkBuffer buffer, std::span<const VkSparseMemoryBind> binds, const SparseBindOptions& options = {});
+void FailResidentBindsForTests(std::uint32_t binds, bool afterSubmit);
 void SetHeapMirrorBudget(std::uint64_t bytes);
 void SetDeviceHeapFullForTests(bool full);
 void SetHeapMirrorSlabReserveForTests(std::uint64_t bytes);
@@ -58,6 +59,11 @@ void HoldHeapMirrorStagingForTests(std::uint64_t bytes);
 std::shared_ptr<void> HoldHeapMirror(std::uint64_t address);
 
 class HeapMirrorSlabRefused : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+class SparseBindUnconfirmed : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
@@ -122,6 +128,7 @@ private:
     std::uint64_t size = 0;
     std::uint64_t bound = 0;
     std::vector<Slot> slots;
+    std::vector<Slot> abandoned;
     std::vector<std::uint64_t> uploads;
     std::uint64_t uploadCounter = 0;
     std::mutex changedMutex;

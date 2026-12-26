@@ -60,6 +60,8 @@ constexpr std::uint64_t ZeroBytes = SlabBytes;
 
 std::atomic<bool> deviceHeapFullForTests{false};
 std::atomic<std::uint64_t> slabReserveForTests{0};
+std::atomic<std::uint32_t> failBindsForTests{0};
+std::atomic<bool> failBindsAfterSubmit{false};
 thread_local bool slabRefusalWaived = false;
 constexpr VkAccessFlags TransferredAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
 
@@ -538,6 +540,7 @@ std::shared_ptr<ResidentBuffer> ResidentBuffer::Create(const Context& context, s
     if (!context.sparseBinding || !context.sparseResidencyBuffer || !context.sparseResidencyAliased) return nullptr;
     const auto first = base / BlockSize * BlockSize;
     const auto size = (base - first + bytes + BlockSize - 1) / BlockSize * BlockSize;
+    if (context.maxBufferSize != 0 && size > context.maxBufferSize) return nullptr;
     if (!ReserveResidentAddressSpace(context, size)) return nullptr;
     return std::shared_ptr<ResidentBuffer>(new ResidentBuffer(context, base, bytes, backed));
 }
@@ -596,6 +599,11 @@ ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::
         if (address == 0) fail("vkGetBufferDeviceAddressKHR of a resident heap mirror", VK_ERROR_UNKNOWN);
         Slabs().buffers.fetch_add(1, std::memory_order_relaxed);
         Slabs().boundBlocks.fetch_add(bound, std::memory_order_relaxed);
+    } catch (const SparseBindUnconfirmed&) {
+        buffer = VK_NULL_HANDLE;
+        slots.clear();
+        release();
+        throw;
     } catch (...) {
         release();
         throw;
@@ -618,6 +626,8 @@ void ResidentBuffer::release() noexcept {
         if (slot.host != nullptr) memory->Put(static_cast<ResidentMemory::Slab*>(slot.slab), slot.index);
         slot = {};
     }
+    for (const auto& slot : abandoned) memory->Put(static_cast<ResidentMemory::Slab*>(slot.slab), slot.index);
+    abandoned.clear();
     auto& devices = Devices();
     std::lock_guard lock(devices.mutex);
     if (const auto found = devices.addressSpace.find(context.device); found != devices.addressSpace.end()) found->second -= std::min(found->second, size);
@@ -664,6 +674,9 @@ void ResidentBuffer::Bind(const GuestRuns& runs) {
         if (binds.empty()) return;
         if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->Sync();
         submit(binds);
+    } catch (const SparseBindUnconfirmed&) {
+        for (const auto index : made) abandoned.push_back(std::exchange(slots[index], {}));
+        throw;
     } catch (...) {
         for (const auto index : made) {
             memory->Put(static_cast<ResidentMemory::Slab*>(slots[index].slab), slots[index].index);
@@ -874,7 +887,15 @@ void ResidentBuffer::submit(const std::vector<VkSparseMemoryBind>& binds) {
     SubmitResidentBinds(context, buffer, binds);
 }
 
+void FailResidentBindsForTests(std::uint32_t binds, bool afterSubmit) {
+    failBindsAfterSubmit.store(afterSubmit, std::memory_order_relaxed);
+    failBindsForTests.store(binds, std::memory_order_release);
+}
+
 bool SubmitResidentBinds(const Context& context, VkBuffer buffer, std::span<const VkSparseMemoryBind> binds, const SparseBindOptions& options) {
+    bool injected = false;
+    for (auto left = failBindsForTests.load(std::memory_order_acquire); left != 0u && !injected;) injected = failBindsForTests.compare_exchange_weak(left, left - 1u);
+    if (injected && !failBindsAfterSubmit.load(std::memory_order_relaxed)) throw std::runtime_error("vkQueueBindSparse of a resident heap mirror failed (injected failure)");
     const bool ownQueue = !options.graphicsQueue && context.sparseQueue != VK_NULL_HANDLE && context.sparseQueueMutex != nullptr;
     const VkSparseBufferMemoryBindInfo bufferBinds{buffer, static_cast<std::uint32_t>(binds.size()), binds.data()};
     VkBindSparseInfo bind{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
@@ -921,9 +942,13 @@ bool SubmitResidentBinds(const Context& context, VkBuffer buffer, std::span<cons
         if (submitted == VK_SUCCESS && !signals && options.abandon == nullptr) waited = context.Function<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &fence, VK_TRUE, UINT64_MAX);
     }
     if (submitted == VK_SUCCESS && !signals && options.abandon != nullptr) waited = context.Function<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &fence, VK_TRUE, UINT64_MAX);
-    destroyFence();
+    if (submitted != VK_SUCCESS || waited == VK_SUCCESS) destroyFence();
+    if (injected && submitted == VK_SUCCESS) waited = VK_ERROR_OUT_OF_HOST_MEMORY;
     if (submitted != VK_SUCCESS) fail("vkQueueBindSparse of a resident heap mirror", submitted);
-    if (waited != VK_SUCCESS) fail("vkWaitForFences of a resident heap mirror bind", waited);
+    if (waited != VK_SUCCESS) {
+        if (waited == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
+        throw SparseBindUnconfirmed("vkWaitForFences of a resident heap mirror bind failed (" + std::to_string(static_cast<int>(waited)) + ")");
+    }
     return ownQueue;
 }
 
