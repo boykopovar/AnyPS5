@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -42,6 +43,8 @@ constexpr std::size_t OverlapBytes = 16;
 constexpr std::size_t PageBytes = 4096;
 constexpr std::size_t ControlOffset = 64;
 constexpr unsigned DefaultRounds = 200;
+constexpr unsigned RefusedUppers = 3;
+constexpr std::size_t RefusedBudget = FilledBytes + 2 * Unit;
 
 std::string Text(const std::string& what) {
     return "join under gpu fill: " + what;
@@ -173,6 +176,50 @@ struct Count {
     std::uint64_t firstLostDownward = 0;
 };
 
+struct RestoreBudget {
+    RestoreBudget() = default;
+    RestoreBudget(const RestoreBudget&) = delete;
+    RestoreBudget& operator=(const RestoreBudget&) = delete;
+    ~RestoreBudget() { SetHostImportBudget(0); }
+};
+
+void RefusedJoin(AgcDriver::VulkanDevice& device, const Context& context) {
+    GuestBlock block(0);
+    const auto address = block.Address();
+    std::size_t joinedBytes = 0;
+    for (unsigned index = 0; index < RefusedUppers; ++index) joinedBytes = block.AddUpper();
+    const RestoreBudget restore;
+    SetHostImportBudget(RefusedBudget);
+    const auto joins = static_cast<std::size_t>(ImportRequester::Join);
+    std::lock_guard gpu(Memory::GpuMutex());
+    for (unsigned request = 0; request < 2; ++request) {
+        const auto word = 0x01010101u * (request + 1u);
+        const std::array<std::uint32_t, 4> pattern{word, word, word, word};
+        Require(device.FillBuffer(address, FilledBytes, pattern), Text("the lower range cannot be filled under the small import budget"));
+        const auto* own = ExistingHostImportFor(context, address, FilledBytes);
+        Require(own != nullptr && own->base + own->bytes <= address + FilledBytes, Text("the lower range is not imported on its own under the small import budget"));
+        auto* recorder = Recorder::Active();
+        Require(recorder != nullptr && recorder->PendingWriteOverlaps(address, FilledBytes), Text("the fill of the lower range is not pending before the join"));
+        const auto before = HostImportCounters().requesters[joins];
+        const auto* joined = HostImportJoinedFor(context, address, joinedBytes);
+        const auto after = HostImportCounters().requesters[joins];
+        Require(joined == nullptr, Text("a join larger than the import budget was made"));
+        Require(after.refused == before.refused + 1, Text("the join larger than the import budget was not refused once"));
+        const bool pending = recorder->PendingWriteOverlaps(address, FilledBytes);
+        if (request == 0) {
+#ifdef _WIN32
+            Require(!pending, Text("the first request for the join did not wait for the GPU work that writes into its pages"));
+#endif
+            continue;
+        }
+        Require(after.remembered == before.remembered + 1, Text("the second request in the same frame was not refused from the remembered refusal"));
+        Require(pending, Text("the second request in the same frame waited for the GPU work that writes into its pages although the join was already refused"));
+    }
+    device.SubmitRecorded();
+    device.WaitIdle();
+    std::puts("join under gpu fill: a second request in the same frame for a join refused for the import budget was refused from the remembered refusal while the GPU work that writes into its pages stayed pending");
+}
+
 void Round(AgcDriver::VulkanDevice& device, const Context& context, std::uint8_t previous, std::uint8_t value, bool downward, bool waitFirst, Count& count) {
     GuestBlock block(previous);
     const auto address = block.Address();
@@ -247,6 +294,7 @@ int main(int argc, char** argv) {
             std::puts("skipped, the device does not import guest memory");
             return VulkanTestSkipped;
         }
+        RefusedJoin(*device, context);
         Count count;
         std::uint8_t previous = 0;
         for (unsigned round = 0; round < rounds; ++round) {
