@@ -12514,6 +12514,17 @@ void barycentricEmulationTests() {
         narrow.tessellation = TessellationTargetLimits{32u, 16u, 128u, 120u, 4096u, 128u, 128u};
         expectFailure([&] { static_cast<void>(BuildBarycentricTessellationShaders(sparseVertex, sparse, narrow, 128u, 0u)); }, "exceeds device limits");
     }
+    {
+        constexpr std::uint32_t CullDistances = 3u;
+        constexpr std::uint32_t Passed = 8u;
+        auto culled = vertex;
+        culled.spirv = makeModule({.parameterOutput = true, .cullDistanceLength = CullDistances});
+        auto narrow = tessellationTarget;
+        narrow.tessellation = TessellationTargetLimits{32u, Passed + 4u * CullDistances, Passed, 120u, 4096u, Passed, 128u};
+        static_cast<void>(BuildBarycentricTessellationShaders(culled, fragment, narrow, 128u, 0u));
+        --narrow.tessellation->maxControlPerVertexInputComponents;
+        expectFailure([&] { static_cast<void>(BuildBarycentricTessellationShaders(culled, fragment, narrow, 128u, 0u)); }, "exceeds device limits");
+    }
     vertex.parameterExports.clear();
     expectFailure([&] { static_cast<void>(BuildBarycentricTessellationShaders(vertex, fragment, tessellationTarget, 128u, 0u)); }, "not exported by the vertex shader");
     expectFailure([&] { static_cast<void>(BuildBarycentricGeometryShader(vertex, fragment, target, limits)); }, "not exported by the vertex shader");
@@ -13012,6 +13023,33 @@ void rectListTests() {
             const auto layerLocations = entry.layer ? 1u : 0u;
             Require(LocatedVariables(rect.evaluation, spv::StorageClassOutput) == entry.kept && LocatedVariables(rect.evaluation, spv::StorageClassInput) == entry.kept + layerLocations && LocatedVariables(rect.control, spv::StorageClassOutput) == entry.kept + layerLocations, "the rect-list stages do not keep every parameter that fits the per-vertex components next to the position, the clip distances and a one-component layer");
         }
+    }
+    {
+        struct CullCase {
+            std::uint32_t cullDistances;
+            bool oneSource;
+            std::uint32_t parameters;
+            std::size_t kept;
+        };
+        RecompileResult culled;
+        for (const auto& entry : {CullCase{1, true, 31, 31}, CullCase{1, false, 30, 30}, CullCase{1, false, 31, 30}, CullCase{4, false, 28, 27}}) {
+            culled.spirv = makeModule({.parameterOutput = true, .cullDistanceLength = entry.cullDistances});
+            RecompileResult pixel;
+            pixel.spirv = makeModule({.fragment = true});
+            culled.parameterExports.clear();
+            for (std::uint32_t location = 0; location < entry.parameters; ++location) {
+                const std::uint32_t source = location == 0u || entry.oneSource ? 0u : location + entry.cullDistances;
+                culled.parameterExports.push_back(source);
+                pixel.fragmentParameters.push_back({location, source, false, false});
+            }
+            const auto rect = BuildRectListShaders(culled, pixel, target);
+            Require(LocatedVariables(rect.control, spv::StorageClassOutput) == entry.kept && LocatedVariables(rect.evaluation, spv::StorageClassInput) == entry.kept && LocatedVariables(rect.evaluation, spv::StorageClassOutput) == entry.kept, "the rect-list stages do not keep every parameter that fits, with the vertex cull distances counted as input locations of the control stage only");
+        }
+        auto narrow = target;
+        narrow.tessellation->maxControlPerVertexInputComponents = 4u * 5u;
+        static_cast<void>(BuildRectListShaders(culled, fragment, narrow));
+        --narrow.tessellation->maxControlPerVertexInputComponents;
+        expectFailure([&] { static_cast<void>(BuildRectListShaders(culled, fragment, narrow)); }, "device limits");
     }
     vertex.spirv = makeModule({.parameterOutput = true});
     fragment.spirv = makeModule({.fragment = true, .rectParameters = true});
