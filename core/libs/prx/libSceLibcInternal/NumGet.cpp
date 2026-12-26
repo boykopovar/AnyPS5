@@ -185,9 +185,9 @@ bool InputEnded(InputIteratorState<TChar>& first, InputIteratorState<TChar>& las
 const GuestLocale::Facet* FindFacet(const GuestLocale::IosBase* stream, std::uint64_t& id, GuestLocale::GlobalLocaleHold& hold) {
     std::atomic_ref<std::uint64_t> slot(id);
     if (slot.load() == 0) {
-        _Locksyslock_nid_postfix();
+        _Locksyslock_nid_no_patch();
         if (slot.load() == 0) slot.store(static_cast<std::uint64_t>(++_ZNSt6locale2id7_Id_cntE_nid_postfix));
-        _Unlocksyslock_nid_postfix();
+        _Unlocksyslock_nid_no_patch();
     }
     const std::uint64_t index = slot.load();
     const GuestLocale::Implementation* locale = *stream->locale;
@@ -572,7 +572,7 @@ ParseResult ParseFloatField(char* ac, int maxSigDig, InputIteratorState<TChar>& 
 
     if (parseHex && seenDigit && significant == 0) *ptr++ = '0';
 
-    const char cDecimalPoint = localeconv_nid_postfix()->decimal_point[0];
+    const char cDecimalPoint = localeconv_nid_no_patch()->decimal_point[0];
     if (!InputEnded(first, last) && PeekChar(first) == punct.decimalPoint) {
         *ptr++ = cDecimalPoint;
         AdvanceChar(first);
@@ -742,7 +742,7 @@ void APS5_VABI DestroyNumGetFacet(GuestLocale::Facet*) {}
 
 void APS5_VABI DeleteNumGetFacet(GuestLocale::Facet* self) {
     if (self == nullptr) throw std::invalid_argument("num_get delete: null facet");
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 void APS5_VABI RetainNumGetFacet(GuestLocale::Facet* self) {
@@ -1137,12 +1137,12 @@ std::size_t APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcE
                 ~FacetGuard() noexcept {
                     if (ptr != nullptr) {
                         try {
-                            _ZdlPv_nid_postfix(ptr);
+                            _ZdlPv_nid_no_patch(ptr);
                         } catch (...) {
                         }
                     }
                 }
-            } guard{_Znwm_nid_postfix(sizeof(GuestLocale::Facet))};
+            } guard{_Znwm_nid_no_patch(sizeof(GuestLocale::Facet))};
             const GuestLocale::Facet value{&g_charNumGetVtable.facet, 0, 0};
             if (!CopyOut(guard.ptr, value)) throw std::invalid_argument("num_get<char>::_Getcat: unwritable facet object");
             auto* object = static_cast<GuestLocale::Facet*>(guard.ptr);

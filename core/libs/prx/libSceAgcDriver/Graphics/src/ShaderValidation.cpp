@@ -199,7 +199,8 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
         Require(binding.role == ShaderRecompiler::DescriptorRole::FaultBuffer && binding.kind == ShaderRecompiler::DescriptorKind::StorageBuffer && binding.descriptorSet == 0 && binding.count == 1 && binding.guestDescriptor.empty() && !binding.readOnly, "invalid rect-list fault buffer contract");
     }
     const auto model = mesh ? spv::ExecutionModelMeshEXT : control ? spv::ExecutionModelTessellationControl : evaluation ? spv::ExecutionModelTessellationEvaluation : geometry ? spv::ExecutionModelGeometry : vertex ? spv::ExecutionModelVertex : spv::ExecutionModelFragment;
-    const std::span<const std::uint32_t> words = overrideWords.empty() ? shader.spirv.Words() : overrideWords;
+    const auto leased = overrideWords.empty() ? shader.spirv.Words() : ShaderRecompiler::SharedSpirv::Lease{};
+    const std::span<const std::uint32_t> words = overrideWords.empty() ? std::span<const std::uint32_t>(leased) : overrideWords;
 
     if (words.size() < 5) Require(false, "SPIR-V header is truncated: " + std::to_string(words.size()) + " words");
     if (words[0] != spv::MagicNumber) Require(false, "invalid SPIR-V magic number: " + std::to_string(words[0]));
