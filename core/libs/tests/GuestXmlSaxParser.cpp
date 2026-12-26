@@ -1,5 +1,6 @@
 #include "prx/libSceXml/include/Api.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +23,7 @@ struct TestAllocator {
     std::string log;
     std::size_t allocations = 0;
     std::size_t failAt = 0;
+    std::size_t throwAt = 0;
     std::size_t first = 0;
 };
 
@@ -30,6 +32,7 @@ void* APS5_VABI TestAllocate(XmlMemAllocator* self, std::size_t size, void* user
     Require(userData == reinterpret_cast<void*>(0x1234), "allocate receives the user data");
     ++allocator->allocations;
     allocator->log += "a" + std::to_string(size) + " ";
+    if (allocator->allocations == allocator->throwAt) throw std::runtime_error("allocator stopped");
     if (allocator->allocations == allocator->failAt) return nullptr;
     void* block = std::malloc(size);
     allocator->blocks.push_back(block);
@@ -73,6 +76,7 @@ struct Handler {
     int failOn = 0;
     int calls = 0;
     bool lookupNames = false;
+    bool throwOnElement = false;
 };
 
 std::string Text(const XmlString* string) {
@@ -91,6 +95,7 @@ int APS5_VABI OnStartDocument(Handler* h, void* u) {
 }
 
 int APS5_VABI OnStartElement(Handler* h, void* u, const XmlString* name, const XmlHandle* attributes) {
+    if (h->throwOnElement) throw std::runtime_error("handler stopped");
     std::string event = "SE:" + Text(name);
     const int count = _ZNK3sce3Xml13AttributeList9getLengthEv(attributes);
     for (int i = 0; i < count; ++i) {
@@ -153,9 +158,7 @@ struct Fixture {
     ~Fixture() {
         _ZN3sce3Xml3Sax6ParserD1Ev(&parser);
         _ZN3sce3Xml11Initializer9terminateEv(&initializer);
-        for (void* block : allocator.blocks) {
-            if (block != nullptr) std::free(block);
-        }
+        for (void* block : allocator.blocks) Require(block == nullptr, "all allocator blocks were released");
     }
 
     void Mark() {
@@ -234,14 +237,55 @@ void TestAllocationFailure() {
     Fixture f;
     f.allocator.failAt = f.allocator.allocations + 1;
     Require(_ZN3sce3Xml3Sax6Parser10initializeEPKNS0_11InitializerE(&f.parser, &f.initializer) == static_cast<int>(0x80850001) && f.parser.impl == nullptr, "the first allocation fails");
-    f.allocator.failAt = f.allocator.allocations + 2;
+    for (std::size_t failure : {2, 3}) {
+        for (bool throwing : {false, true}) {
+            f.Mark();
+            const auto attempt = f.allocator.allocations + failure;
+            if (throwing) f.allocator.throwAt = attempt;
+            else f.allocator.failAt = attempt;
+            bool threw = false;
+            try {
+                _ZN3sce3Xml3Sax6Parser10initializeEPKNS0_11InitializerE(&f.parser, &f.initializer);
+            } catch (const std::logic_error&) {
+                threw = !throwing;
+            } catch (const std::runtime_error& error) {
+                threw = throwing && std::string(error.what()) == "allocator stopped";
+            }
+            Require(threw && f.parser.impl == nullptr, "a failed initialize leaves the parser empty");
+            Require(f.allocator.log == (failure == 2 ? "a16 a32 f0 " : "a16 a32 a360 f1 f0 "), "initialize rolls back acquired blocks");
+        }
+    }
+    f.Start();
+    Require(f.Parse("<a/>", true) == 0, "initialize can be retried");
+}
+
+void TestHandlerFailures() {
+    Fixture f;
+    f.Start();
+    f.Mark();
+    f.handler.throwOnElement = true;
     bool threw = false;
     try {
-        _ZN3sce3Xml3Sax6Parser10initializeEPKNS0_11InitializerE(&f.parser, &f.initializer);
+        f.Parse("<a x='1'/>", true);
+    } catch (const std::runtime_error& error) {
+        threw = std::string(error.what()) == "handler stopped";
+    }
+    Require(threw && f.allocator.log == "a72 f0 ", "a throwing element handler releases the temporary attribute list");
+    f.handler.throwOnElement = false;
+    f.Take();
+    f.allocator.failAt = f.allocator.allocations + 1;
+    Handler replacement{&g_handlerVtable};
+    threw = false;
+    try {
+        _ZN3sce3Xml3Sax6Parser18setDocumentHandlerEPNS1_15DocumentHandlerE(&f.parser, &replacement);
     } catch (const std::logic_error&) {
         threw = true;
     }
-    Require(threw, "a later allocation failure is not measured");
+    Require(threw, "failed adapter allocation throws");
+    Require(f.Parse("<a/>", true) == static_cast<int>(0x80850016), "the released adapter is no longer installed");
+    Require(f.Take().empty() && replacement.events.empty(), "neither handler runs after failed replacement");
+    Require(_ZN3sce3Xml3Sax6Parser18setDocumentHandlerEPNS1_15DocumentHandlerE(&f.parser, &replacement) == 0, "retry handler installation");
+    Require(f.Parse("<b/>", true) == 0 && replacement.events == "SD|SE:b|EE:b|ED|", "the replacement handles the next document");
 }
 
 void TestDocument() {
@@ -280,6 +324,27 @@ void TestStreaming() {
     Require(f.Take() == "SE:b|EE:b|EE:a|ED|", "the rest of the document");
     Require(f.Parse("<a/>", false) == 0x00850001, "a complete document that is not marked last");
     Require(f.Take() == "SD|SE:a|EE:a|", "no end of document yet");
+}
+
+void TestUnreadableInput() {
+    Fixture f;
+    f.Start();
+    Require(f.Parse("<a><b x='", false) == 0x00850001, "start a split attribute");
+    Require(f.Take() == "SD|SE:a|", "only the complete tag is delivered");
+    const XmlString huge{reinterpret_cast<const char*>(0x10), std::size_t{1} << 40};
+    for (const XmlString* text : {reinterpret_cast<const XmlString*>(0x10), &huge}) {
+        bool threw = false;
+        errno = 71;
+        try {
+            _ZN3sce3Xml3Sax6Parser5parseEPKNS0_6StringEb(&f.parser, text, true);
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        Require(threw && errno == 71 && f.Take().empty(), "an unreadable SAX chunk throws without delivering events or changing errno");
+    }
+    const std::string value(70000, 'v');
+    Require(f.Parse((value + "'/></a>").c_str(), true) == 0, "resume the split attribute with a large chunk");
+    Require(f.Take() == "SE:b,0=" + value + "|EE:b|EE:a|ED|", "the split attribute is delivered exactly once");
 }
 
 void TestErrors() {
@@ -378,9 +443,11 @@ void TestTagErrors() {
 int main() {
     TestLifecycle();
     TestAllocationFailure();
+    TestHandlerFailures();
     TestDocument();
     TestAttributeLookup();
     TestStreaming();
+    TestUnreadableInput();
     TestErrors();
     TestDoctypeEntitiesAndBoundaries();
     TestTagErrors();

@@ -86,12 +86,13 @@ void WriteGuestInvalid(XmlNodeId* result, const char* function) {
     WriteGuestNodeId(result, XmlNodeId{nullptr, nullptr, 0}, function);
 }
 
+XmlNodeId MakeWritableNode(const Generation* generation, const DomNode* node) {
+    if (node == nullptr) return {};
+    return XmlNodeId{const_cast<Generation*>(generation), reinterpret_cast<void*>(node->id), 0};
+}
+
 void WriteGuestWritableNode(XmlNodeId* result, const Generation* generation, const DomNode* node, const char* function) {
-    if (node == nullptr) {
-        WriteGuestInvalid(result, function);
-        return;
-    }
-    WriteGuestNodeId(result, XmlNodeId{const_cast<Generation*>(generation), const_cast<DomNode*>(node), 0}, function);
+    WriteGuestNodeId(result, MakeWritableNode(generation, node), function);
 }
 
 enum class GuestStringState { Null, Empty, Value };
@@ -102,27 +103,14 @@ struct GuestStringRead {
 };
 
 GuestStringRead ReadGuestString(const XmlString* guest, const char* function) {
-    if (guest == nullptr) return {GuestStringState::Null, {}};
-    XmlString local{};
-    if (!CopyInGuest(local, guest)) {
-        throw std::logic_error(std::string(function) + ": reading an unreadable string descriptor");
-    }
+    const XmlString local = ReadGuestStringDescriptor(guest, function);
     if (local.buffer == nullptr) {
         if (local.size != 0) throw std::invalid_argument(std::string(function) + ": null string buffer with non-zero size");
         return {GuestStringState::Null, {}};
     }
     if (local.size == 0) return {GuestStringState::Empty, {}};
-    constexpr std::size_t Chunk = 64 * 1024;
     std::string out;
-    for (std::size_t done = 0; done < local.size;) {
-        const std::size_t step = std::min(Chunk, local.size - done);
-        out.resize(done + step);
-        const int savedErrno = errno;
-        const bool ok = GuestCopyIn_nid_no_patch(out.data() + done, local.buffer + done, step);
-        errno = savedErrno;
-        if (!ok) throw std::logic_error(std::string(function) + ": reading an unreadable string buffer");
-        done += step;
-    }
+    if (!AppendGuestBuffer(out, local)) throw std::logic_error(std::string(function) + ": reading an unreadable string buffer");
     return {GuestStringState::Value, std::move(out)};
 }
 
@@ -170,27 +158,9 @@ void SetNode(XmlNodeId* result, const Generation* generation, std::uint64_t offs
     result->flag = 0;
 }
 
-void SetWritableNode(XmlNodeId* result, const Generation* generation, const DomNode* node) {
-    if (node == nullptr) {
-        result->first = nullptr;
-        result->second = nullptr;
-        result->flag = 0;
-        return;
-    }
-    result->first = const_cast<Generation*>(generation);
-    result->second = const_cast<DomNode*>(node);
-    result->flag = 0;
-}
-
 XmlNodeId MakeNode(const Generation* generation, std::uint64_t offset) {
     XmlNodeId id{};
     SetNode(&id, generation, offset);
-    return id;
-}
-
-XmlNodeId MakeWritableNode(const Generation* generation, const DomNode* node) {
-    XmlNodeId id{};
-    SetWritableNode(&id, generation, node);
     return id;
 }
 
@@ -207,7 +177,7 @@ std::uint64_t OffsetOf(XmlNodeId node) {
 DomNode* ResolveWritable(const Generation& generation, XmlNodeId node) {
     if (!generation.writable || generation.tree == nullptr) return nullptr;
     if (node.first != &generation || node.flag != 0) return nullptr;
-    return generation.tree->Resolve(node.second);
+    return generation.tree->Resolve(OffsetOf(node));
 }
 
 int SetAttributeImpl(XmlHandle* document, XmlNodeId node, const XmlString* name, const XmlString* value, bool create, const char* function) {
@@ -253,6 +223,36 @@ const std::vector<Attribute>* ReadOptionalAttributeList(const XmlHandle* attrs, 
     return ContainerAttributes(&local);
 }
 
+}
+
+XmlString ReadGuestStringDescriptor(const XmlString* guest, const char* function) {
+    XmlString local{};
+    if (guest != nullptr && !CopyInGuest(local, guest)) {
+        throw std::logic_error(std::string(function) + ": reading an unreadable string descriptor");
+    }
+    return local;
+}
+
+bool AppendGuestBuffer(std::string& destination, XmlString source) {
+    constexpr std::size_t Chunk = 64 * 1024;
+    const std::size_t start = destination.size();
+    const auto address = reinterpret_cast<std::uintptr_t>(source.buffer);
+    if (source.size > UINTPTR_MAX - address || source.size > destination.max_size() - start) return false;
+    try {
+        for (std::size_t done = 0; done < source.size;) {
+            const std::size_t step = std::min(Chunk, source.size - done);
+            destination.resize(start + done + step);
+            if (!CopyInGuest(destination[start + done], reinterpret_cast<const char*>(address + done), step)) {
+                destination.resize(start);
+                return false;
+            }
+            done += step;
+        }
+    } catch (...) {
+        destination.resize(start);
+        throw;
+    }
+    return true;
 }
 
 XmlString* WriteResultString(XmlString* result, const char* text, std::size_t size, const char* function) {
@@ -977,20 +977,15 @@ int DocumentAttributes(const XmlHandle* document, XmlNodeId node, XmlHandle* lis
     return GenerationAttributes(*RefOf(document)->generation, node, list);
 }
 
-int DocumentElementsByTagName(const XmlHandle* document, XmlNodeId node, const XmlString* name, XmlHandle* list) {
+int DocumentElementsByTagName(const XmlHandle* document, XmlNodeId node, const XmlString* name, XmlHandle* list, const char* function) {
     if (document == nullptr || list == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
     if (document->impl == nullptr || list->impl == nullptr) return ListNotInitialized;
-    if (name == nullptr || name->buffer == nullptr || name->size == 0) return NodeListReplace(list, {});
+    const XmlString local = ReadGuestStringDescriptor(name, function);
+    if (local.buffer == nullptr || local.size == 0) return NodeListReplace(list, {});
     Live(document);
     Generation& generation = *RefOf(document)->generation;
-    constexpr std::size_t Chunk = 64 * 1024;
     std::string wanted;
-    for (std::size_t done = 0; done < name->size;) {
-        const std::size_t step = std::min(Chunk, name->size - done);
-        wanted.resize(done + step);
-        if (!GuestCopyIn_nid_no_patch(wanted.data() + done, name->buffer + done, step)) throw std::logic_error("sce::Xml::Dom::Document: getElementsByTagName reading a name where it is not readable faults in 13.42");
-        done += step;
-    }
+    if (!AppendGuestBuffer(wanted, local)) GuestFault_nid_no_patch(function);
     std::vector<XmlNodeId> items;
     if (generation.writable && generation.tree != nullptr) {
         const WritableTree& tree = *generation.tree;

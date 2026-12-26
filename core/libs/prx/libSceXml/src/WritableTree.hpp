@@ -26,6 +26,7 @@ constexpr std::uint32_t InvalidEntityTypeValue = 0x8085020eu;
 constexpr std::size_t MaxElementAttributes = 128;
 
 struct DomNode {
+    std::uintptr_t id = 0;
     std::uint32_t type = 0;
     std::string name;
     std::string value;
@@ -44,7 +45,7 @@ public:
 
     DomNode* DocRoot() const;
     DomNode* Root() const;
-    DomNode* Resolve(const void* pointer) const;
+    DomNode* Resolve(std::uintptr_t id) const;
 
     DomNode* CreateNode(std::uint32_t type);
     DomNode* CreateElement(std::string name, const std::vector<XmlDom::Attribute>* attributes, const std::string* text, int& status);
@@ -88,13 +89,12 @@ private:
     void EraseAttributes(DomNode* node);
 
     struct FlatNodeOwnerTable {
-        DomNode* Find(const DomNode* key) const noexcept;
+        DomNode* Find(std::uintptr_t key) const noexcept;
         void Insert(std::unique_ptr<DomNode> node);
-        bool Erase(const DomNode* key) noexcept;
+        bool Erase(std::uintptr_t key) noexcept;
 
     private:
-        static std::size_t Hash(const DomNode* key) noexcept {
-            std::uintptr_t x = reinterpret_cast<std::uintptr_t>(key);
+        static std::size_t Hash(std::uintptr_t x) noexcept {
             x ^= x >> 33;
             x *= 0xff51afd7ed558ccduLL;
             x ^= x >> 33;
@@ -108,6 +108,7 @@ private:
     };
 
     DomNode* docRoot = nullptr;
+    std::uintptr_t nextId = 1;
     FlatNodeOwnerTable owned;
 };
 

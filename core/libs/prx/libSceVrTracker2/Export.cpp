@@ -135,6 +135,18 @@ private:
     bool ledDetectorStarted = false;
 };
 
+bool ClearWorkMemory(void* workMemory, std::size_t size) {
+    const auto address = reinterpret_cast<std::uintptr_t>(workMemory);
+    if (address == 0 || size > UINTPTR_MAX - address) return false;
+    const std::array<std::byte, 0x10000> zeros{};
+    for (std::size_t done = 0; done < size;) {
+        const std::size_t step = std::min(zeros.size(), size - done);
+        if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(address + done), zeros.data(), step)) return false;
+        done += step;
+    }
+    return true;
+}
+
 std::int32_t ClearThenReportNotInitialized(void* output, std::size_t size) {
     if (output == nullptr) return VR_TRACKER2_ERROR_INVALID_ARGUMENT;
     const std::array<std::byte, 24> cleared{};
@@ -258,7 +270,8 @@ std::int32_t APS5_VABI sceVrTracker2Initialize(const VrTracker2InitializeParamet
     std::uint32_t expected = 0;
     if (!state.compare_exchange_strong(expected, 1)) return VR_TRACKER2_ERROR_ALREADY_INITIALIZED;
     InitializeSession session;
-    if (mode == TrackerMode) std::memset(localParam.workMemory, 0, WorkMemorySize(mode));
+    if (mode == TrackerMode && !ClearWorkMemory(localParam.workMemory, WorkMemorySize(mode)))
+        return session.Abort(VR_TRACKER2_ERROR_INVALID_ARGUMENT);
     if (mode != SystemClientMode) {
         if (!OptionModeAllowed(localParam.optionMode)) return session.Abort(VR_TRACKER2_ERROR_INVALID_ARGUMENT);
         if (const std::int32_t result = session.OpenTracking(); result != SCE_OK) return session.Abort(result);

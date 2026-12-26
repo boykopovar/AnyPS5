@@ -447,6 +447,14 @@ void TestReprojection() {
     initParam.workMemory = work;
     Require(sceHmd2ReprojectionInitialize(&initParam, nullptr) == Hmd2::ParameterNull, "initialization without a display memory");
     initParam.displayMemory = display;
+    initParam.workMemory = reinterpret_cast<void*>(std::uintptr_t{0x10});
+    errno = 71;
+    Require(sceHmd2ReprojectionInitialize(&initParam, nullptr) == Hmd2::ParameterNull && errno == 71,
+            "initialization with an unwritable work memory did not report a null parameter");
+    std::array<std::uint8_t, 0x68> statusAfterFailedInit{};
+    Require(sceHmd2ReprojectionGetStatus(reinterpret_cast<Hmd2::ReprojectionStatus*>(statusAfterFailedInit.data())) == Hmd2::ReprojectionNotInitialized,
+            "an unwritable work memory left a reprojection session initialized");
+    initParam.workMemory = work;
     initParam.timingInterval = 0;
     Require(sceHmd2ReprojectionInitialize(&initParam, nullptr) == 0, "initialization did not succeed");
     const auto* state = reinterpret_cast<const Hmd2::ReprojectionState*>(work);

@@ -20,6 +20,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -84,8 +85,8 @@ int XmlEngineAcquire() {
 
 void XmlEngineRelease() {
     if (g_xmlEngineUsers.fetch_sub(1) != 1) return;
-    if (g_xmlEngineState != nullptr) XmlDeallocate(g_xmlEngineAllocator, g_xmlEngineState, g_xmlEngineUserData);
-    g_xmlEngineState = nullptr;
+    void* engine = std::exchange(g_xmlEngineState, nullptr);
+    if (engine != nullptr) XmlDeallocate(g_xmlEngineAllocator, engine, g_xmlEngineUserData);
 }
 
 struct XmlWrapperOwner {
@@ -219,10 +220,6 @@ void XmlTerminate(XmlHandle* self) {
 void APS5_VABI XmlMemAllocatorDestroy_nid_no_patch(XmlMemAllocator*) {
 }
 
-void APS5_VABI XmlMemAllocatorDelete_nid_no_patch(XmlMemAllocator*) {
-    throw std::logic_error("sce::Xml::MemAllocator: deleting destructor of the abstract base");
-}
-
 void* APS5_VABI XmlMemAllocatorPureAllocate_nid_no_patch(XmlMemAllocator*, std::size_t, void*) {
     __cxa_pure_virtual_nid_postfix();
 }
@@ -231,7 +228,7 @@ void APS5_VABI XmlMemAllocatorPureDeallocate_nid_no_patch(XmlMemAllocator*, void
     __cxa_pure_virtual_nid_postfix();
 }
 
-const XmlMemAllocatorVtable g_xmlMemAllocatorVtable{XmlMemAllocatorDestroy_nid_no_patch, XmlMemAllocatorDelete_nid_no_patch, XmlMemAllocatorPureAllocate_nid_no_patch, XmlMemAllocatorPureDeallocate_nid_no_patch};
+const XmlMemAllocatorVtable g_xmlMemAllocatorVtable{XmlMemAllocatorDestroy_nid_no_patch, _ZN3sce3Xml12MemAllocatorD0Ev, XmlMemAllocatorPureAllocate_nid_no_patch, XmlMemAllocatorPureDeallocate_nid_no_patch};
 
 void SetNodeId(XmlNodeId* self, void* first, void* second, std::uint8_t flag) {
     if (self == nullptr) return;
@@ -299,7 +296,14 @@ int APS5_VABI _ZN3sce3Xml11Initializer10initializeEPKNS0_13InitParameterE(XmlHan
         XmlDeallocate(localParam.allocator, impl, localParam.userData);
         return XmlErrorInvalidParameter;
     }
-    auto* wrapper = static_cast<XmlAllocatorWrapper*>(XmlAllocate(localParam.allocator, XmlAllocatorWrapperSize, localParam.userData));
+    XmlAllocatorWrapper* wrapper;
+    try {
+        wrapper = static_cast<XmlAllocatorWrapper*>(XmlAllocate(localParam.allocator, XmlAllocatorWrapperSize, localParam.userData));
+    } catch (...) {
+        ClearHandle(self);
+        XmlDeallocate(localParam.allocator, impl, localParam.userData);
+        throw;
+    }
     if (wrapper == nullptr) {
         gate.release();
         XmlTerminate(self);
@@ -314,7 +318,14 @@ int APS5_VABI _ZN3sce3Xml11Initializer10initializeEPKNS0_13InitParameterE(XmlHan
     g_xmlAllocatorWrapper = wrapper;
     g_xmlEngineAllocator = localParam.allocator;
     g_xmlEngineUserData = localParam.userData;
-    const int result = XmlEngineAcquire();
+    int result;
+    try {
+        result = XmlEngineAcquire();
+    } catch (...) {
+        gate.release();
+        XmlTerminate(self);
+        throw;
+    }
     if (result < 0) return result;
     gate.release();
     return result;
@@ -354,7 +365,7 @@ void APS5_VABI _ZN3sce3Xml12MemAllocatorC2Ev(XmlMemAllocator* self) {
 }
 
 void APS5_VABI _ZN3sce3Xml12MemAllocatorD0Ev(XmlMemAllocator*) {
-    throw std::logic_error("sce::Xml::MemAllocator: deleting destructor of the abstract base");
+    GuestFault_nid_no_patch(__func__);
 }
 
 void APS5_VABI _ZN3sce3Xml12MemAllocatorD1Ev(void*) {
@@ -368,7 +379,7 @@ int APS5_VABI _ZN3sce3Xml13AttributeList10initializeEPKNS0_11InitializerE(XmlHan
 }
 
 int APS5_VABI _ZN3sce3Xml13AttributeList12addAttributeEPKNS0_6StringES4_(XmlHandle* self, const XmlString* name, const XmlString* value) {
-    return XmlDom::ContainerAddAttribute(self, name, value);
+    return XmlDom::ContainerAddAttribute(self, name, value, __func__);
 }
 
 int APS5_VABI _ZN3sce3Xml13AttributeList5clearEv(XmlHandle* self) {
@@ -416,7 +427,7 @@ void APS5_VABI _ZN3sce3Xml18SerializeParameterC2Ev(XmlSerializeParameter* self) 
 }
 
 int APS5_VABI _ZN3sce3Xml3Dom15DocumentBuilder10initializeEPKNS0_11InitializerE(XmlHandle* self, const XmlHandle* initializer) {
-    return XmlDom::BuilderInitialize(self, initializer);
+    return XmlDom::BuilderInitialize(self, initializer, __func__);
 }
 
 XmlHandle* APS5_VABI _ZN3sce3Xml3Dom15DocumentBuilder11getDocumentEv(XmlHandle* result, XmlHandle* self) {
@@ -622,10 +633,10 @@ int APS5_VABI _ZN3sce3Xml3Dom8Document9serializeEPKNS0_18SerializeParameterEPNS0
     if (!XmlDom::DocumentIsAvailable(self)) return XmlErrorNotInitialized;
     if (result == nullptr) return XmlErrorInvalidParameter;
     std::uint8_t flags = 0;
-    if (parameter != nullptr && !CopyInGuest(flags, reinterpret_cast<const std::uint8_t*>(parameter))) throw std::logic_error("sce::Xml::Dom::Document::serialize: reading a parameter that is not readable faults in 13.40");
+    if (parameter != nullptr && !CopyInGuest(flags, reinterpret_cast<const std::uint8_t*>(parameter))) GuestFault_nid_no_patch(__func__);
     const std::string& text = XmlDom::DocumentSerialize(self, (flags & 1) != 0);
     const XmlString value{text.c_str(), text.size()};
-    if (!CopyOutGuest(result, value)) throw std::logic_error("sce::Xml::Dom::Document::serialize: writing a result that is not writable faults in 13.40");
+    if (!CopyOutGuest(result, value)) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -762,11 +773,11 @@ int APS5_VABI _ZN3sce3Xml4Attr10initializeEPKNS0_11InitializerE(XmlHandle* self,
 }
 
 int APS5_VABI _ZN3sce3Xml4Attr7setNameEPKNS0_6StringE(XmlHandle* self, const XmlString* name) {
-    return XmlDom::ContainerSetName(self, name);
+    return XmlDom::ContainerSetName(self, name, __func__);
 }
 
 int APS5_VABI _ZN3sce3Xml4Attr8setValueEPKNS0_6StringE(XmlHandle* self, const XmlString* value) {
-    return XmlDom::ContainerSetValue(self, value);
+    return XmlDom::ContainerSetValue(self, value, __func__);
 }
 
 int APS5_VABI _ZN3sce3Xml4Attr9terminateEv(XmlHandle* self) {
@@ -936,7 +947,7 @@ bool APS5_VABI _ZNK3sce3Xml13AttributeList11isAvailableEv(const XmlHandle* self)
 }
 
 XmlString* APS5_VABI _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(XmlString* result, const XmlHandle* self, const XmlString* name) {
-    return XmlDom::ContainerGetAttributeByName(result, self, name);
+    return XmlDom::ContainerGetAttributeByName(result, self, name, __func__);
 }
 
 XmlString* APS5_VABI _ZNK3sce3Xml13AttributeList12getAttributeEj(XmlString* result, const XmlHandle* self, std::uint32_t index) {
@@ -1110,7 +1121,7 @@ int APS5_VABI _ZNK3sce3Xml3Dom8Document13getChildNodesENS1_6NodeIdEPNS1_8NodeLis
 }
 
 int APS5_VABI _ZNK3sce3Xml3Dom8Document20getElementsByTagNameENS1_6NodeIdEPKNS0_6StringEPNS1_8NodeListE(const XmlHandle* self, XmlNodeId node, const XmlString* name, XmlHandle* list) {
-    return XmlDom::DocumentElementsByTagName(self, node, name, list);
+    return XmlDom::DocumentElementsByTagName(self, node, name, list, __func__);
 }
 
 XmlString* APS5_VABI _ZNK3sce3Xml4Attr7getNameEv(XmlString* result, const XmlHandle* self) {

@@ -913,6 +913,75 @@ void TestRingBufGuestPointers() {
     Require(errno == 71, "refusing unmapped guest memory keeps errno");
 }
 
+struct RingBufferAllocator {
+    std::size_t allocations = 0;
+    std::size_t releases = 0;
+    std::vector<void*> live;
+};
+
+void* APS5_VABI RingBufferAllocate(std::size_t size, void* context) {
+    auto* state = static_cast<RingBufferAllocator*>(context);
+    ++state->allocations;
+    void* block = std::malloc(size == 0 ? 1 : size);
+    if (block != nullptr) state->live.push_back(block);
+    return block;
+}
+
+void* APS5_VABI RingBufferReallocate(void* pointer, std::size_t size, void* context) {
+    auto* state = static_cast<RingBufferAllocator*>(context);
+    const auto found = std::find(state->live.begin(), state->live.end(), pointer);
+    if (found != state->live.end()) state->live.erase(found);
+    void* block = std::realloc(pointer, size == 0 ? 1 : size);
+    if (block != nullptr) state->live.push_back(block);
+    return block;
+}
+
+void APS5_VABI RingBufferRelease(void* block, void* context) {
+    auto* state = static_cast<RingBufferAllocator*>(context);
+    ++state->releases;
+    const auto found = std::find(state->live.begin(), state->live.end(), block);
+    if (found != state->live.end()) state->live.erase(found);
+    std::free(block);
+}
+
+void TestRingBufInitCleanup() {
+    RingBufferAllocator tracker;
+    NpAllocatorEx allocator {{RingBufferAllocate, RingBufferReallocate, RingBufferRelease, &tracker}, 0x1234};
+    NpRingBufMemory memory {};
+    _ZN3sce2np13RingBufMemoryC1EP16SceNpAllocatorEx(&memory, &allocator);
+    bool refused = false;
+    try {
+        _ZN3sce2np13RingBufMemory6ExpandEm(&memory, 4);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    Require(refused && tracker.allocations == 0 && tracker.releases == 0 && memory.ringBuf.buf == nullptr,
+        "expanding an uninitialized memory ring buffer is refused without touching the allocator");
+    Require(_ZN3sce2np13RingBufMemory4InitEm(&memory, 4) == 0 && tracker.live.size() == 1
+            && tracker.live.front() == memory.ringBuf.buf,
+        "a memory ring buffer records its allocated storage");
+    try {
+        _ZN3sce2np13RingBufMemory4InitEm(&memory, 8);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    Require(refused && tracker.allocations == 2 && tracker.releases == 1 && tracker.live.size() == 1
+            && tracker.live.front() == memory.ringBuf.buf,
+        "a refused reinitialization releases the block it allocated");
+    refused = false;
+    try {
+        _ZN3sce2np13RingBufMemory4InitEm(&memory, 0);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    Require(refused && tracker.allocations == 3 && tracker.releases == 2 && tracker.live.size() == 1
+            && tracker.live.front() == memory.ringBuf.buf,
+        "an empty reinitialization releases the block it allocated");
+    _ZN3sce2np13RingBufMemory7DestroyEv(&memory);
+    Require(tracker.releases == 3 && tracker.live.empty() && memory.ringBuf.buf == nullptr,
+        "destroying the memory ring buffer releases its original storage");
+}
+
 void TestRingBufBounds() {
     constexpr int NoSpace = static_cast<int>(0x80559E0A);
     std::uint8_t storage[8];
@@ -1818,6 +1887,13 @@ void TestJsonParser() {
     Require(code(true, 404, R"({"error":{"code":8}})") == static_cast<int>(0x82000008), "the multi form takes error.code");
     Require(code(false, 503, R"({"error":{"code":-1}})") == static_cast<int>(0x82F001F7), "a negative code falls back to the status");
     Require(sceNpServerErrorJsonGetErrorCode(404, nullptr, 5) == static_cast<int>(0x82F00194), "no body falls back to the status");
+    errno = 71;
+    Require(sceNpServerErrorJsonGetErrorCode(404, reinterpret_cast<const char*>(std::uintptr_t{0x10}), 5) == static_cast<int>(0x82F00194)
+            && errno == 71,
+        "an unreadable body falls back to the status and keeps errno");
+    Require(sceNpServerErrorJsonMultiGetErrorCode(404, reinterpret_cast<const char*>(std::uintptr_t{0x10}), 5)
+            == static_cast<int>(0x82F00194) && errno == 71,
+        "an unreadable multi body falls back to the status and keeps errno");
     alignas(16) unsigned char serverContext[0x760] = {};
     NpServerErrorJsonResult result{};
     Require(sceNpServerErrorJsonParseInit(serverContext, nullptr) == NpUtilInvalid, "the server error parser needs a result");
@@ -2040,6 +2116,24 @@ void TestNumbers() {
     Require(sceNpStrToInt64("12", reinterpret_cast<std::int64_t*>(0x10), 10, nullptr) == NpInvalidArgument, "an unwritable 64-bit value is refused");
     Require(sceNpStrToUInt32("12", reinterpret_cast<std::uint32_t*>(0x10), 10, nullptr) == NpInvalidArgument, "an unwritable unsigned 32-bit value is refused");
     Require(sceNpStrToUInt64("12", reinterpret_cast<std::uint64_t*>(0x10), 10, nullptr) == NpInvalidArgument, "an unwritable unsigned 64-bit value is refused");
+    const auto* const unreadableText = reinterpret_cast<const char*>(std::uintptr_t{0x10});
+    errno = 71;
+    parsed = 99;
+    value32 = 0;
+    Require(sceNpStrToInt32(unreadableText, &value32, 10, &parsed) == NpInvalidArgument && value32 == 0 && parsed == 99 && errno == 71,
+        "an unreadable 32-bit source is refused and leaves its outputs and errno unchanged");
+    Require(sceNpStrToInt32(nullptr, &value32, 10, &parsed) == NpInvalidArgument && value32 == 0 && parsed == 99 && errno == 71,
+        "a null 32-bit source is refused and leaves its outputs and errno unchanged");
+    value64 = 0;
+    parsed = 99;
+    Require(sceNpStrToInt64(unreadableText, &value64, 10, &parsed) == NpInvalidArgument && value64 == 0 && parsed == 99 && errno == 71,
+        "an unreadable 64-bit source is refused and leaves its outputs and errno unchanged");
+    unsigned32 = 0;
+    Require(sceNpStrToUInt32(unreadableText, &unsigned32, 10, &parsed) == NpInvalidArgument && unsigned32 == 0 && parsed == 99 && errno == 71,
+        "an unreadable unsigned 32-bit source is refused and leaves its outputs and errno unchanged");
+    unsigned64 = 0;
+    Require(sceNpStrToUInt64(unreadableText, &unsigned64, 10, &parsed) == NpInvalidArgument && unsigned64 == 0 && parsed == 99 && errno == 71,
+        "an unreadable unsigned 64-bit source is refused and leaves its outputs and errno unchanged");
 }
 
 class GuardedPage {
@@ -2918,6 +3012,7 @@ int main(int argc, char** argv) {
     TestAllocatorExRecorded();
     TestRingBuf();
     TestRingBufBounds();
+    TestRingBufInitCleanup();
     TestRingBufGuestPointers();
     TestMemoryStreams();
     TestTitleIdObjects();

@@ -25,6 +25,7 @@
 static constexpr int INVALID_ARGUMENT = static_cast<int>(0x80550003);
 static constexpr int NP_UTIL_INVALID_ARGUMENT = static_cast<int>(0x80550601);
 static constexpr int NP_UTIL_INVALID_CHARACTER = static_cast<int>(0x80550608);
+static constexpr int NP_INVALID_ARGUMENT = static_cast<int>(0x80558009);
 static constexpr int INVALID_PLATFORM_TYPE = static_cast<int>(0x80550004);
 static constexpr int NOT_MATCH = static_cast<int>(0x80550609);
 static constexpr int INVALID_NP_ID = static_cast<int>(0x80550605);
@@ -505,6 +506,55 @@ int testUtf8() {
     ok &= expect(sceNpUtilNumChars("\xE0\x80\x80") == 1, "the firmware scheme did not count an overlong encoding");
     ok &= expect(sceNpUtilNumChars("\xED\xA0\x80") == 1, "the firmware scheme did not count a surrogate encoding");
     ok &= expect(sceNpUtilNumChars("\xF5\x80\x80\x80") == 1, "the firmware scheme did not count an F5 lead");
+    errno = 71;
+    ok &= expect(sceNpUtilNumChars(unreadable) == NP_UTIL_INVALID_ARGUMENT && errno == 71, "an unreadable string was counted or changed errno");
+    if (edge.Ready()) {
+        std::memcpy(edge.End() - 3, "ab\0", 3);
+        ok &= expect(sceNpUtilNumChars(edge.End() - 3) == 2, "a text ending at a page edge was not counted");
+        std::memcpy(edge.End() - 3, "abc", 3);
+        errno = 71;
+        ok &= expect(sceNpUtilNumChars(edge.End() - 3) == NP_UTIL_INVALID_ARGUMENT && errno == 71,
+            "a text running into an unreadable page was counted or changed errno");
+    }
+
+    const std::uint8_t payload[] = {1, 2, 3};
+    char encoded[16] = {};
+    ok &= expect(sceNpBase64Encoder(payload, encoded, sizeof(payload)) == 4 && std::memcmp(encoded, "AQID", 4) == 0,
+        "base64 encoding changed");
+    ok &= expect(sceNpBase64Encoder(nullptr, nullptr, 0) == 0, "empty base64 encoding reads or writes memory");
+    errno = 71;
+    ok &= expect(sceNpBase64GetDecodeSize(unreadable, 8) == NP_INVALID_ARGUMENT && errno == 71,
+        "an unreadable base64 size source was accepted or changed errno");
+    ok &= expect(sceNpBase64Decoder(unreadable, 4, encoded, sizeof(encoded)) == NP_INVALID_ARGUMENT && errno == 71,
+        "an unreadable base64 source was accepted or changed errno");
+    ok &= expect(sceNpBase64Decoder("AQID", 4, reinterpret_cast<void*>(std::uintptr_t{0x10}), 3) == NP_INVALID_ARGUMENT && errno == 71,
+        "an unwritable base64 destination was accepted or changed errno");
+    ok &= expect(sceNpBase64Encoder(payload, reinterpret_cast<char*>(std::uintptr_t{0x10}), sizeof(payload)) == NP_INVALID_ARGUMENT
+            && errno == 71,
+        "an unwritable base64 encoding destination was accepted or changed errno");
+    ok &= expect(sceNpBase64Encoder(unreadable, encoded, sizeof(payload)) == NP_INVALID_ARGUMENT && errno == 71,
+        "an unreadable base64 encoding source was accepted or changed errno");
+    ok &= expect(sceNpBase64UrlGetDecodeSize(unreadable, 4) == NP_INVALID_ARGUMENT && errno == 71,
+        "an unreadable base64url size source was accepted or changed errno");
+    ok &= expect(sceNpBase64UrlDecoder(unreadable, 4, encoded, sizeof(encoded)) == NP_INVALID_ARGUMENT && errno == 71,
+        "an unreadable base64url source was accepted or changed errno");
+    ok &= expect(sceNpBase64UrlDecoder("AQID", 4, reinterpret_cast<void*>(std::uintptr_t{0x10}), 3) == NP_INVALID_ARGUMENT
+            && errno == 71,
+        "an unwritable base64url destination was accepted or changed errno");
+    ok &= expect(sceNpBase64UrlEncoder(payload, reinterpret_cast<char*>(std::uintptr_t{0x10}), sizeof(payload)) == NP_INVALID_ARGUMENT
+            && errno == 71,
+        "an unwritable base64url encoding destination was accepted or changed errno");
+    ok &= expect(sceNpBase64UrlEncoder(unreadable, encoded, sizeof(payload)) == NP_INVALID_ARGUMENT && errno == 71,
+        "an unreadable base64url encoding source was accepted or changed errno");
+    if (edge.Ready()) {
+        std::memcpy(edge.End() - 4, "AQID", 4);
+        errno = 71;
+        ok &= expect(sceNpBase64GetDecodeSize(edge.End() - 4, 4) == 3 && errno == 71,
+            "base64 text ending at a page edge was not measured");
+        std::memcpy(edge.End() - 4, "AQID", 4);
+        ok &= expect(sceNpBase64Decoder(edge.End() - 4, 4, encoded, sizeof(encoded)) == 3 && std::memcmp(encoded, payload, 3) == 0,
+            "base64 text ending at a page edge was not decoded");
+    }
     return ok ? 0 : 1;
 }
 
@@ -892,6 +942,10 @@ static int testXml() {
     ok &= expect(cleared, "the parser state was not cleared");
     ok &= expect(*reinterpret_cast<void**>(context.data() + 0x250) == &arg3, "the third argument was not stored at offset 0x250");
     ok &= expect(*reinterpret_cast<void**>(context.data() + 0x258) == &arg4, "the fourth argument was not stored at offset 0x258");
+    errno = 71;
+    ok &= expect(sceNpXmlParseInit(reinterpret_cast<void*>(std::uintptr_t{0x10}), &arg2, &arg3, &arg4) == NP_UTIL_INVALID_ARGUMENT
+            && errno == 71,
+        "an unwritable XML parser context was accepted or changed errno");
     ok &= testJson() == 0;
     return ok ? 0 : 1;
 }

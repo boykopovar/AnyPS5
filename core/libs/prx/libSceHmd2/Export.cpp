@@ -95,6 +95,13 @@ std::int32_t BeforeInitialize(std::int32_t answer, const char* name) {
     return answer;
 }
 
+bool CopyGuestIn(void* dst, const void* src, std::size_t size) {
+    const auto preserved = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(dst, src, size);
+    errno = preserved;
+    return ok;
+}
+
 bool CopyGuestOut(void* dst, const void* src, std::size_t size) {
     const auto preserved = errno;
     bool ok = false;
@@ -132,10 +139,12 @@ int APS5_VABI sceHmd2ReprojectionGetStatus(Hmd2::ReprojectionStatus* status) {
     std::lock_guard lock(reprojectionMutex);
     if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
     if (status == nullptr) return Hmd2::ParameterNull;
+    Hmd2::ReprojectionState localState{};
+    if (!CopyGuestIn(&localState, reprojectionState, sizeof(localState))) return Hmd2::ParameterNull;
     std::array<std::byte, 0x68> localBytes{};
     auto* bytes = localBytes.data();
     const std::uint64_t now = sceKernelGetProcessTime();
-    const std::uint64_t step = reprojectionState->timingUs != 0 ? reprojectionState->timingUs : Hmd2::ReprojectionTimingDefault;
+    const std::uint64_t step = localState.timingUs != 0 ? localState.timingUs : Hmd2::ReprojectionTimingDefault;
     for (std::size_t index = 0; index < 4; ++index) {
         const std::uint64_t timestamp = now + index * step;
         std::memcpy(bytes + 0x28 + index * 8, &timestamp, sizeof(timestamp));
@@ -320,12 +329,10 @@ int APS5_VABI sceHmd2ReprojectionInitialize(const Hmd2::ReprojectionInitializePa
     if (localParam.auxiliaryMemory != nullptr) {
         throw std::runtime_error("sceHmd2ReprojectionInitialize: auxiliary memory not supported");
     }
-    auto* state = static_cast<Hmd2::ReprojectionState*>(localParam.workMemory);
-    state->outputMode = 0;
-    state->timingUs = localParam.timingInterval != 0
-                          ? localParam.timingInterval
-                          : Hmd2::ReprojectionTimingDefault;
-    reprojectionState = state;
+    const Hmd2::ReprojectionState initialState{0,
+        localParam.timingInterval != 0 ? localParam.timingInterval : Hmd2::ReprojectionTimingDefault};
+    if (!CopyGuestOut(localParam.workMemory, &initialState, sizeof(initialState))) return Hmd2::ParameterNull;
+    reprojectionState = static_cast<Hmd2::ReprojectionState*>(localParam.workMemory);
     return 0;
 }
 
@@ -395,8 +402,11 @@ int APS5_VABI sceHmd2ReprojectionSetTiming(std::int32_t timing) {
         return Hmd2::ParameterInvalid;
     }
     const auto rounded = static_cast<std::uint32_t>((timing + 99) / 100 * 100);
-    if (rounded == reprojectionState->timingUs) return 0;
-    reprojectionState->timingUs = rounded;
+    Hmd2::ReprojectionState localState{};
+    if (!CopyGuestIn(&localState, reprojectionState, sizeof(localState))) return Hmd2::ParameterNull;
+    if (rounded == localState.timingUs) return 0;
+    localState.timingUs = rounded;
+    if (!CopyGuestOut(reprojectionState, &localState, sizeof(localState))) return Hmd2::ParameterNull;
     return 0;
 }
 

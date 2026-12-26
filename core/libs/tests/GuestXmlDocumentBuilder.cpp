@@ -1,10 +1,12 @@
 #include "prx/libSceXml/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -21,6 +23,7 @@ struct TestAllocator {
     std::size_t first = 0;
     std::string log;
     std::size_t failAt = 0;
+    std::size_t throwAt = 0;
     std::size_t allocations = 0;
 };
 
@@ -29,6 +32,7 @@ void* APS5_VABI TestAllocate(XmlMemAllocator* self, std::size_t size, void* user
     Require(userData == reinterpret_cast<void*>(0x1234), "allocate receives the user data");
     ++allocator->allocations;
     allocator->log += "a" + std::to_string(size) + " ";
+    if (allocator->allocations == allocator->throwAt) throw std::runtime_error("allocator stopped");
     if (allocator->allocations == allocator->failAt) return nullptr;
     void* block = std::malloc(size);
     allocator->blocks.push_back(block);
@@ -66,9 +70,7 @@ struct Fixture {
 
     ~Fixture() {
         _ZN3sce3Xml11Initializer9terminateEv(&initializer);
-        for (void* block : allocator.blocks) {
-            if (block != nullptr) std::free(block);
-        }
+        for (void* block : allocator.blocks) Require(block == nullptr, "all builder allocations were released");
     }
 
     void Mark(std::size_t failAt = 0) {
@@ -194,6 +196,30 @@ void TestAllocationFailures() {
     f.Mark(1);
     Require(Initialize(&builder, &f.initializer) == static_cast<int>(0x80850001) && builder.impl == nullptr, "the first allocation fails");
     Require(f.allocator.log == "a80 ", "nothing else is allocated");
+    const auto missing = NotImplementedCalls_nid_no_patch();
+    for (std::size_t failure = 2; failure <= 9; ++failure) {
+        f.Mark(failure);
+        bool faulted = false;
+        bool unsupported = false;
+        try {
+            Initialize(&builder, &f.initializer);
+        } catch (const GuestFaultError& error) {
+            faulted = std::string_view(error.what()).starts_with("_ZN3sce3Xml3Dom15DocumentBuilder10initializeEPKNS0_11InitializerE ");
+        } catch (const std::logic_error&) {
+            unsupported = true;
+        }
+        Require((failure == 2 || failure == 9) ? faulted : unsupported, "only the second and ninth failures fault in 13.42");
+        Require(builder.impl == nullptr, "a partial engine is never published");
+        for (std::size_t i = f.allocator.first; i < f.allocator.blocks.size(); ++i) {
+            Require(f.allocator.blocks[i] == nullptr, "a failed initialize frees every acquired block");
+        }
+    }
+    Require(NotImplementedCalls_nid_no_patch() == missing, "builder allocation faults are not missing exports");
+    for (std::size_t failure : {10, 11, 13, 14}) {
+        f.Mark(failure);
+        Require(Initialize(&builder, &f.initializer) == static_cast<int>(0x80850001) && builder.impl != nullptr, "a late failure leaves a terminable builder");
+        Require(Terminate(&builder) == 0 && builder.impl == nullptr, "terminate after a late failure");
+    }
     f.Mark(12);
     Require(Initialize(&builder, &f.initializer) == static_cast<int>(0x80850001) && builder.impl != nullptr, "allocation 12 fails");
     Require(f.allocator.log == "a80 a440 a84 a84 a84 a104 a200 a72 a1240 a96 a2088 a5304 f10 ", "13.42 frees the 2088-byte block after allocation 12 fails");
@@ -206,6 +232,28 @@ void TestAllocationFailures() {
     Require(Terminate(&builder) == 0, "terminate after the failure");
 }
 
+void TestThrowingAllocator() {
+    Fixture f;
+    XmlHandle builder{};
+    for (std::size_t failure = 1; failure <= 15; ++failure) {
+        f.Mark();
+        f.allocator.throwAt = f.allocator.allocations + failure;
+        bool threw = false;
+        try {
+            Initialize(&builder, &f.initializer);
+        } catch (const std::runtime_error& error) {
+            threw = std::string_view(error.what()) == "allocator stopped";
+        }
+        Require(threw && builder.impl == nullptr, "a throwing allocator leaves the builder empty");
+        for (std::size_t i = f.allocator.first; i < f.allocator.blocks.size(); ++i) {
+            Require(f.allocator.blocks[i] == nullptr, "rollback after an allocator exception");
+        }
+    }
+    Require(Initialize(&builder, &f.initializer) == 0, "initialize after allocator exceptions");
+    Require(Parse(&builder, "<r/>", true) == 0, "parse after retry");
+    Require(Terminate(&builder) == 0, "terminate after retry");
+}
+
 }
 
 int main() {
@@ -213,6 +261,7 @@ int main() {
     TestStreaming();
     TestSkipIgnorableWhiteSpaceDefault();
     TestAllocationFailures();
+    TestThrowingAllocator();
     std::puts("guest_xml_document_builder: all checks passed");
     return 0;
 }

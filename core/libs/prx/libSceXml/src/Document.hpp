@@ -24,6 +24,8 @@ struct Generation : std::enable_shared_from_this<Generation> {
 };
 
 std::shared_ptr<Generation> NewGeneration();
+XmlString ReadGuestStringDescriptor(const XmlString* guest, const char* function);
+bool AppendGuestBuffer(std::string& destination, XmlString source);
 int DocumentInitialize(XmlHandle* document, const XmlHandle* initializer);
 void DocumentCreate(XmlHandle* document, XmlMemAllocator* allocator, void* userData, std::shared_ptr<Generation> generation);
 void DocumentCopy(XmlHandle* document, const XmlHandle* other);
@@ -66,7 +68,7 @@ int DocumentChildNodes(const XmlHandle* document, XmlNodeId node, XmlHandle* lis
 int DocumentAttributes(const XmlHandle* document, XmlNodeId node, XmlHandle* list);
 XmlNodeId NodeListFindByName(const XmlHandle* list, const std::string& name);
 const std::string& DocumentSerialize(const XmlHandle* document, bool declaration);
-int DocumentElementsByTagName(const XmlHandle* document, XmlNodeId node, const XmlString* name, XmlHandle* list);
+int DocumentElementsByTagName(const XmlHandle* document, XmlNodeId node, const XmlString* name, XmlHandle* list, const char* function);
 
 std::uint32_t GenerationNodeType(const Generation& generation, XmlNodeId id);
 bool GenerationHasChildNodes(const Generation& generation, XmlNodeId id);

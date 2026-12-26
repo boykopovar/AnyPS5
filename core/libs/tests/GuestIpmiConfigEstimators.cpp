@@ -1,9 +1,21 @@
 #include "prx/libSceIpmi/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -11,6 +23,16 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "libSceIpmi config estimator: %s\n", message);
     std::abort();
+}
+
+template <typename TAction>
+bool Faults(TAction&& action) {
+    try {
+        action();
+    } catch (const GuestFaultError&) {
+        return true;
+    }
+    return false;
 }
 
 }
@@ -26,6 +48,45 @@ int main() {
     Require(_ZNK4IPMI6Server6Config29estimateTempWorkingMemorySizeEv(first) == 0x400, "Server::Config takes the larger first value");
     const std::uint64_t second[] = {0x500, 0x100};
     Require(_ZNK4IPMI6Server6Config29estimateTempWorkingMemorySizeEv(second) == 0x600, "Server::Config takes the larger second value");
+    errno = 71;
+    Require(_ZNK4IPMI6Server6Config29estimateTempWorkingMemorySizeEv(first) == 0x400 && errno == 71, "Server::Config changed errno on a readable record");
+    errno = 71;
+    Require(Faults([] { _ZNK4IPMI6Server6Config29estimateTempWorkingMemorySizeEv(nullptr); }) && errno == 71,
+            "Server::Config accepted a null record");
+    errno = 71;
+    Require(Faults([] { _ZNK4IPMI6Server6Config29estimateTempWorkingMemorySizeEv(reinterpret_cast<const void*>(0x10)); }) && errno == 71,
+            "Server::Config accepted an unreadable record");
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t page = info.dwPageSize;
+    auto* memory = static_cast<unsigned char*>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(memory != nullptr, "could not map a guarded record");
+    DWORD previous = 0;
+    Require(VirtualProtect(memory + page, page, PAGE_NOACCESS, &previous) != 0, "could not guard the record page");
+#else
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    Require(pageSize > 0, "could not query the page size");
+    const auto page = static_cast<std::size_t>(pageSize);
+    void* mapping = mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapping != MAP_FAILED, "could not map a guarded record");
+    auto* memory = static_cast<unsigned char*>(mapping);
+    Require(mprotect(memory + page, page, PROT_NONE) == 0, "could not guard the record page");
+#endif
+    auto* exact = reinterpret_cast<std::uint64_t*>(memory + page - sizeof(std::uint64_t) * 2);
+    exact[0] = 0x500;
+    exact[1] = 0x100;
+    errno = 71;
+    Require(_ZNK4IPMI6Server6Config29estimateTempWorkingMemorySizeEv(exact) == 0x600 && errno == 71,
+            "Server::Config rejected a record ending at a guard page");
+    errno = 71;
+    Require(Faults([&] { _ZNK4IPMI6Server6Config29estimateTempWorkingMemorySizeEv(memory + page - sizeof(std::uint64_t)); }) && errno == 71,
+            "Server::Config accepted a record crossing a guard page");
+#ifdef _WIN32
+    Require(VirtualFree(memory, 0, MEM_RELEASE) != 0, "could not release the guarded record");
+#else
+    Require(munmap(memory, page * 2) == 0, "could not release the guarded record");
+#endif
 
     alignas(8) unsigned char object[0x40];
     std::memset(object, 0x5a, sizeof(object));

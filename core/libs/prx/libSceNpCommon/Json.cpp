@@ -1,11 +1,15 @@
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <string>
 #include <strings.h>
 #include <type_traits>
 #include "prx/libSceNpCommon/include/Api.hpp"
 #include "SceTypes.hpp"
+#include "prx/libc/include/General.hpp"
 
 namespace {
 
@@ -956,10 +960,21 @@ int HttpStatusError(std::int32_t httpStatus) {
 int ServerErrorCode(std::int32_t httpStatus, const char* json, std::size_t length, const NpJsonRuleSet* rules,
     NpJsonCallback callback) {
     if (json == nullptr || length == 0) return HttpStatusError(httpStatus);
+    if (length > static_cast<std::size_t>(std::numeric_limits<int>::max())) return HttpStatusError(httpStatus);
+    std::string body;
+    try {
+        body.resize(length);
+    } catch (...) {
+        return HttpStatusError(httpStatus);
+    }
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(body.data(), json, length);
+    errno = savedErrno;
+    if (!copied) return HttpStatusError(httpStatus);
     NpJsonParseContext context{};
     NpServerErrorJsonResult result{0, NP_SERVER_ERROR_NO_CODE};
     if (InitServerError(&context, &result, rules, callback) < 0) return HttpStatusError(httpStatus);
-    const int parsed = JsonParser<NpJsonParseContext>(&context).Parse(json, static_cast<int>(length));
+    const int parsed = JsonParser<NpJsonParseContext>(&context).Parse(body.data(), static_cast<int>(length));
     if (parsed < 0) return HttpStatusError(httpStatus);
     if (result.found == 0 || result.code == NP_SERVER_ERROR_NO_CODE) return HttpStatusError(httpStatus);
     if (static_cast<std::uint32_t>(result.code) < NP_SERVER_ERROR_CODE_LIMIT) return NP_SERVER_ERROR_BASE | result.code;

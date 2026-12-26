@@ -18,7 +18,9 @@
 #include <cstring>
 #include <limits>
 #ifndef _WIN32
+#include <sys/mman.h>
 #include <sys/resource.h>
+#include <unistd.h>
 #endif
 #include <stdexcept>
 
@@ -1356,6 +1358,76 @@ void TestMeasuredRenderExpanded() {
         Require(setAttr12(rig, 37, 3, 1, identity) == AudioPropagation::ErrorInvalidArgument, "expanded attr12 rejects oversized outer count");
         destroyRig(rig);
     }
+}
+
+class SystemStatePage {
+public:
+    SystemStatePage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr, "system state page allocation");
+#else
+        const long page = sysconf(_SC_PAGESIZE);
+        Require(page > 0, "system state page size");
+        pageSize = static_cast<std::size_t>(page);
+        void* mapping = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapping != MAP_FAILED, "system state page mapping");
+        base = static_cast<std::uint8_t*>(mapping);
+#endif
+    }
+
+    ~SystemStatePage() {
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize);
+#endif
+    }
+
+    void SetProtection(bool writable, bool readable) {
+#ifdef _WIN32
+        const DWORD protection = !readable ? PAGE_NOACCESS : writable ? PAGE_READWRITE : PAGE_READONLY;
+        DWORD previous = 0;
+        Require(VirtualProtect(base, pageSize, protection, &previous) != 0, "system state page protection");
+#else
+        const int protection = !readable ? PROT_NONE : writable ? (PROT_READ | PROT_WRITE) : PROT_READ;
+        Require(mprotect(base, pageSize, protection) == 0, "system state page protection");
+#endif
+    }
+
+    std::uint8_t* base = nullptr;
+
+private:
+    std::size_t pageSize = 0;
+};
+
+void TestSystemStateMemory() {
+    using namespace AudioPropagation;
+    const SystemOptions options{{SystemOptionsId, SystemOptionsSize}, 1, 1, 6, 1, 256, 343.0f, 343.0f, 0, {}};
+    auto memory = Memory();
+    Require(sceAudioPropagationSystemQueryMemory(&options, &memory) == 0, "guarded system query memory failed");
+    SystemStatePage page;
+    memory.p_cpu_mem = page.base;
+    AudioPropagationHandle system = 0;
+    Require(sceAudioPropagationSystemCreate(&options, &memory, &system) == 0, "guarded system create failed");
+    SystemInfo info{};
+    Require(sceAudioPropagationSystemQueryInfo(system, &info, sizeof(info)) == 0 && info.index == 0 && info.frameSamples == 256,
+            "guarded system query info failed");
+    page.SetProtection(false, true);
+    errno = 71;
+    Require(sceAudioPropagationSystemDestroy(system) == ErrorNullPointer && errno == 71, "read-only system state was cleared on destroy");
+    Require(sceAudioPropagationSystemQueryInfo(system, &info, sizeof(info)) == 0 && errno == 71, "read-only system state was not readable");
+    page.SetProtection(false, false);
+    errno = 71;
+    Require(sceAudioPropagationSystemQueryInfo(system, &info, sizeof(info)) == ErrorInvalidHandle && errno == 71,
+            "unreadable system state was queried");
+    errno = 71;
+    Require(sceAudioPropagationSystemDestroy(system) == ErrorInvalidHandle && errno == 71, "unreadable system state was destroyed");
+    page.SetProtection(true, true);
+    Require(sceAudioPropagationSystemDestroy(system) == 0, "guarded system destroy failed");
 }
 
 }
@@ -3030,6 +3102,7 @@ int main() {
     TestMeasuredGpuContracts();
     TestMeasuredRenderContracts();
     TestMeasuredRenderExpanded();
+    TestSystemStateMemory();
 
     std::puts("AudioPropagation tests passed");
     return 0;

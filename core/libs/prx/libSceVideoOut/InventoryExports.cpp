@@ -105,13 +105,14 @@ int APS5_VABI sceVideoOutConfigureOutputMode_(int handle, std::uint32_t reserved
     if (mode == nullptr || reserved != 0 || size != 0x10) return VIDEO_OUT_ERROR_INVALID_VALUE;
     if (!VideoOutDriver::Get().HasConfig(handle) || !VideoOutDriver::Get().IsOpen(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     if (VideoOutDriver::Get().GetConfig(handle)->busType != VIDEO_OUT_BUS_TYPE_MAIN) NotImplemented_nid_no_patch(__func__);
+    std::array<std::uint8_t, 0x20> bytes{};
+    if (!GuestBytes(mode).CopyIn(bytes.data(), bytes.size())) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     std::uint32_t recordSize;
     std::uint64_t field8;
     std::uint64_t field10;
-    const auto* bytes = static_cast<const std::uint8_t*>(mode);
-    std::memcpy(&recordSize, bytes, sizeof(recordSize));
-    std::memcpy(&field8, bytes + 8, sizeof(field8));
-    std::memcpy(&field10, bytes + 0x10, sizeof(field10));
+    std::memcpy(&recordSize, bytes.data(), sizeof(recordSize));
+    std::memcpy(&field8, bytes.data() + 8, sizeof(field8));
+    std::memcpy(&field10, bytes.data() + 0x10, sizeof(field10));
     if (field10 == 0xffffffff21ffffffull && (field8 == 13 || field8 == 16 || field8 == 18)) NotImplemented_nid_no_patch(__func__);
     if (recordSize != 0x20) return VIDEO_OUT_ERROR_UNSUPPORTED_OUTPUT_MODE;
     bool anyMode = forwarded == 0;
