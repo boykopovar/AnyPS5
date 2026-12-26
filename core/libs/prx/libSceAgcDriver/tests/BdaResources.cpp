@@ -69,6 +69,37 @@ void addressTableKeyTests() {
     Require(AddressTableKey(written, {}, true) != AddressTableKey(written, {}), "BDA table keys of builds that differ only in storing through addresses are equal");
 }
 
+void addressTableInputTests() {
+    using ShaderRecompiler::BdaAbi::Range;
+    using Pieces = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    constexpr auto Read = ShaderRecompiler::BdaAbi::Read;
+    constexpr auto ReadWrite = Read | ShaderRecompiler::BdaAbi::Write;
+    const std::array<Range, 4> space{{
+        {0x1000, 0x2000, 0x10001000, ReadWrite, 0},
+        {0x2000, 0x3000, 0x20002000, ReadWrite, 0},
+        {0x3000, 0x4000, 0x30003000, Read, 0},
+        {0x6000, 0x7000, 0x60006000, ReadWrite, 0},
+    }};
+    const AddressTableRegion inside{{0x1800, 0x2800, 0x70000000, ReadWrite, 0}, false};
+    const AddressTableRegion overlay{{0x1800, 0x2800, 0x70000000, ReadWrite, 0}, true};
+    const AddressTableRegion outside{{0x9000, 0x9100, 0x71000000, Read, 0}, false};
+    const AddressTableRegion crossing{{0x3f00, 0x4100, 0x72000000, Read, 0}, false};
+    const auto check = [&](const Pieces& writes, const std::vector<AddressTableRegion>& regions, const Pieces& expectedWrites, const std::vector<AddressTableRegion>& expectedRegions, const char* what) {
+        const auto inputs = AddressTableInputsOver(space, writes, regions);
+        const bool sameRegions = std::equal(inputs.regions.begin(), inputs.regions.end(), expectedRegions.begin(), expectedRegions.end(), [](const Range& range, const AddressTableRegion& region) { return std::memcmp(&range, &region.range, sizeof(range)) == 0; });
+        Require(inputs.writes == expectedWrites && sameRegions, std::string("the inputs of a BDA table are wrong: ") + what);
+    };
+    check({}, {}, {}, {}, "an empty build has some");
+    check({{0x1100, 0x1200}, {0x1f00, 0x2100}, {0x6000, 0x7000}}, {}, {}, {}, "a write inside writable ranges counts");
+    check({{0x2f00, 0x3100}}, {}, {{0x2f00, 0x3100}}, {}, "a write that reaches a read-only range does not count");
+    check({{0x4000, 0x6000}, {0x8000, 0x8100}}, {}, {}, {}, "a write outside every range counts");
+    check({{0x1900, 0x1a00}}, {inside}, {}, {}, "a region the space covers counts");
+    check({}, {inside, overlay, outside, crossing}, {}, {overlay, outside, crossing}, "an overlay or a region the space does not cover is missing");
+    check({{0x1100, 0x1200}}, {outside}, {}, {outside}, "a write beside the build's own region counts");
+    check({{0x1100, 0x1200}, {0x9000, 0x9010}}, {inside, outside}, {{0x9000, 0x9010}}, {inside, outside}, "a write in an uncovered region does not count, or loses the build's regions");
+    check({{0x2700, 0x2900}}, {overlay}, {{0x2700, 0x2900}}, {overlay}, "a write that reaches an overlay does not count");
+}
+
 void snapshotTableTests(const Context& context, const BdaTestAccess& access) {
     constexpr std::size_t piece = 65536;
     void* block = ::operator new(piece, std::align_val_t{piece});
@@ -6744,6 +6775,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
 #endif
     fixedReadOnlyRangeMirrorTests(context, access);
     addressTableKeyTests();
+    addressTableInputTests();
     snapshotTableTests(context, access);
     importSpanTests(context);
     importRunGrowthTests(context);

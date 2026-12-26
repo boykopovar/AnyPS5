@@ -387,6 +387,15 @@ struct HeapMirrorHold {
 };
 HeapMirrorHold HeapMirrorsWithin(std::uint64_t begin, std::uint64_t end);
 void ClearSnapshotCopies(VkDevice device);
+struct AddressTableRegion {
+    ShaderRecompiler::BdaAbi::Range range;
+    bool overlay = false;
+};
+struct AddressTableInputs {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
+    std::vector<ShaderRecompiler::BdaAbi::Range> regions;
+};
+AddressTableInputs AddressTableInputsOver(std::span<const ShaderRecompiler::BdaAbi::Range> space, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const AddressTableRegion> regions);
 std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own, bool addressStores = false);
 void ClearImageMirrors(VkDevice device);
 void ClearHostImports(VkDevice device, bool retiringDevice = false);
