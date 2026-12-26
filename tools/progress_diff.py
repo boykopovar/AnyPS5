@@ -23,14 +23,6 @@ def comparison_owners(groups):
     return {name: owner for name, owner in terminal.items() if owner in groups}
 
 
-def symbol_states(section, owners):
-    result = {}
-    for state in ("done", "todo", "inert"):
-        for owner, symbol in progress.names(section, state, owners):
-            result[owner, symbol] = state
-    return result
-
-
 def compare(base, head, include_transitions=False):
     result = {}
     states = ("done", "todo", "inert")
@@ -61,6 +53,14 @@ def compare(base, head, include_transitions=False):
                 for owner, symbol in sorted(old_states.keys() & new_states.keys())
                 if old_states[owner, symbol] != new_states[owner, symbol]
             ]
+    return result
+
+
+def symbol_states(section, owners):
+    result = {}
+    for state in ("done", "todo", "inert"):
+        for owner, symbol in progress.names(section, state, owners):
+            result[owner, symbol] = state
     return result
 
 
