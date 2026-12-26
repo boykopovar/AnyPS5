@@ -17,6 +17,39 @@ DOCUMENT = {"version": 1, "events": [{"at_ms": 10, "hold_ms": 25, "buttons": ["c
 
 
 class TimelinePreviewTests(unittest.TestCase):
+    def test_timing_summary_totals_scheduled_intervals_and_neighboring_gap(self):
+        document = {"version": 1, "events": [
+            {"at_ms": 10, "hold_ms": 5, "buttons": ["cross"]},
+            {"at_ms": 35, "hold_ms": 10, "buttons": ["release"]},
+        ]}
+        result = preview_pad_timeline.preview(document, timing_summary=True)
+        self.assertEqual(result["duration_ms"], 45)
+        self.assertEqual(result["timing_summary"], {
+            "initial_delay_ms": 10, "scheduled_hold_ms": 15, "between_event_idle_ms": 20,
+            "longest_gap": {"start_ms": 15, "end_ms": 35, "duration_ms": 20,
+                            "previous_event_index": 0, "next_event_index": 1}})
+        repeated = preview_pad_timeline.preview(document, repeat=2, gap_ms=7, timing_summary=True)
+        self.assertEqual(repeated["timing_summary"]["between_event_idle_ms"], 57)
+        self.assertEqual(repeated["timing_summary"]["longest_gap"]["duration_ms"], 20)
+        self.assertNotIn("timing_summary", preview_pad_timeline.preview(document))
+
+    def test_timing_summary_cli_supports_json_and_text(self):
+        document = {"version": 1, "events": [
+            {"at_ms": 10, "hold_ms": 5, "buttons": ["cross"]},
+            {"at_ms": 35, "hold_ms": 10, "buttons": ["release"]},
+        ]}
+        with tempfile.TemporaryDirectory() as directory:
+            timeline = Path(directory) / "timeline.json"
+            timeline.write_text(json.dumps(document), encoding="utf-8")
+            result = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), "--json", "--timing-summary"],
+                                    capture_output=True, text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["timing_summary"]["scheduled_hold_ms"], 15)
+            text = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), "--timing-summary"],
+                                  capture_output=True, text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(text.returncode, 0, text.stderr)
+            self.assertIn("20 ms between events", text.stdout)
+
     def test_annotated_repeats_identify_iteration_and_source_row(self):
         document = {"version": 1, "events": [
             {"at_ms": 5, "hold_ms": 10, "buttons": ["cross"]},
