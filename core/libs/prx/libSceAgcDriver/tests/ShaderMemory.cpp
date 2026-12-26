@@ -8963,6 +8963,22 @@ void verifyPointerChainImageTable() {
     const auto& aliasedBindlessSnapshot = aliasedBindless.capture->snapshot.tables.tables.at(0);
     require(aliasedBindless.capture->snapshot.tables.layoutOnly == layoutOnlyEnabled && aliasedBindlessSnapshot.layoutOnly == layoutOnlyEnabled && aliasedBindlessSnapshot.addresses == aliasedSnapshot.addresses, "pointer chain image table: the bindless layout-only column lost the address of an aliased pointer record");
     store(records.data() + 2u * 4u + 2u, address(links[2].data()));
+    if (layoutOnlyEnabled) {
+        static std::uint64_t pendingFirst = 0;
+        static std::uint64_t pendingBytes = 0;
+        pendingFirst = address(descriptors[0].data() + 8u);
+        pendingBytes = 32u;
+        const auto pending = +[](std::uint64_t at, std::size_t bytes, std::span<std::byte>) -> AgcDriver::ShaderMemory::PendingWrite {
+            using Pending = AgcDriver::ShaderMemory::PendingWrite;
+            return at < pendingFirst + pendingBytes && pendingFirst < at + bytes ? Pending::Sync : Pending::None;
+        };
+        AgcDriver::ShaderMemory memory({}, pending);
+        const auto pendingCapture = memory.Capture(bindlessRequest);
+        const auto pendingRegions = memory.Regions();
+        const auto& pendingSnapshot = pendingCapture->snapshot.tables.tables.at(0);
+        require(pendingCapture->snapshot.tables.layoutOnly && pendingSnapshot.layoutOnly && pendingSnapshot.addresses == bindlessSnapshot.addresses, "pointer chain image table: an indirect layout-only column with a pending descriptor write changed its layout");
+        require(TableCovered(pendingRegions, descriptors[0].data() + 8u, 32u), "pointer chain image table: an indirect layout-only column did not wait for a pending descriptor write");
+    }
 
     auto phiCode = code;
     phiCode.erase(phiCode.begin() + 15, phiCode.begin() + 17);
@@ -9109,6 +9125,23 @@ void verifyBindlessLazyTableColumns() {
     require(!disabled.capture->snapshot.tables.layoutOnly && !disabled.capture->snapshot.tables.tables.at(0).layoutOnly && !disabled.capture->snapshot.tables.tables.at(1).layoutOnly, "bindless lazy tables: a request without the bindless heap kept a layout-only column");
     require(disabledAfter.wordsRead > disabledBefore.wordsRead, "bindless lazy tables: a request without the bindless heap did not read its descriptor words");
     if (layoutOnlyEnabled && lazy) {
+        static std::uint64_t pendingFirst = 0;
+        static std::uint64_t pendingBytes = 0;
+        pendingFirst = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(samplers.data()));
+        pendingBytes = samplers.size() * 16u;
+        const auto pending = +[](std::uint64_t at, std::size_t bytes, std::span<std::byte>) -> AgcDriver::ShaderMemory::PendingWrite {
+            using Pending = AgcDriver::ShaderMemory::PendingWrite;
+            return at < pendingFirst + pendingBytes && pendingFirst < at + bytes ? Pending::Sync : Pending::None;
+        };
+        AgcDriver::ShaderMemory memory({}, pending);
+        const auto pendingBefore = ResourceMaterializer::TableReuse();
+        const auto pendingCapture = memory.Capture(request);
+        const auto pendingAfter = ResourceMaterializer::TableReuse();
+        const auto pendingRegions = memory.Regions();
+        const auto& pendingSampler = pendingCapture->snapshot.tables.tables.at(samplerTable);
+        require(!pendingSampler.layoutOnly && !pendingSampler.lazyLinear, "bindless lazy tables: a sampler column with a pending descriptor write kept only its layout");
+        require(pendingAfter.wordsRead > pendingBefore.wordsRead, "bindless lazy tables: a sampler column with a pending descriptor write did not read its descriptor words");
+        require(TableCovered(pendingRegions, samplers[0].data(), 16u), "bindless lazy tables: a sampler column with a pending descriptor write read no words");
         auto fallbackCode = code;
         fallbackCode[13] = 0x24000024u;
         auto fallbackRequest = TableRequest(fallbackCode, userData);
