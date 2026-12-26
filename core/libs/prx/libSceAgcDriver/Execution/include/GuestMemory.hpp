@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -109,7 +110,7 @@ void SetCompareMappedHook(void (*hook)(std::uint64_t address, std::size_t bytes)
 void NoteCompareMapped(std::uint64_t address, std::size_t bytes);
 Compare CopyMapped(std::uint64_t address, std::span<std::byte> out);
 void WriteChangedCommitted(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original);
-void Write(std::uint64_t address, std::span<const std::byte> source, std::size_t alignment = 1);
+void Write(std::uint64_t address, std::span<const std::byte> source, std::size_t alignment = 1, const std::function<void()>& stored = {});
 // Stores the parts of `current` that differ from `original` (the guest bytes the GPU started from), so
 // guest writes made meanwhile to untouched bytes survive. Compares in 256-byte blocks.
 void WriteChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original);
@@ -128,7 +129,10 @@ void WriteChangedKeepingGuest(std::uint64_t address, std::span<const std::byte> 
 // UnchangedSince is always false, so callers fall back to comparing bytes.
 bool WriteWatched();
 void Unwatch(std::uint64_t address, std::size_t bytes);
+void UnwatchImportBookkeeping(std::uint64_t address, std::size_t bytes);
+bool RewatchSupported();
 void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+void RewatchSettled(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
 bool ImportWatched(std::uint64_t address, std::size_t bytes, const std::function<bool()>& import, bool staysWatched = true, bool importMayWriteGuest = true);
 void SetUnwatchHook(void (*hook)(std::uint64_t address, std::size_t bytes));
 bool UnwatchWritesProven();
@@ -193,17 +197,22 @@ void MaterializeKnownZero(std::uint64_t address, std::size_t bytes);
 void MaterializeCommitted_nid_no_patch(std::uint64_t address, std::size_t bytes);
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std::function<void()>& store);
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std::function<void(std::span<std::byte>)>& store);
-std::uint64_t StoreOwnBytes(std::uint64_t address, std::span<const std::byte> source);
+std::uint64_t StoreOwnBytes(std::uint64_t address, std::span<const std::byte> source, const std::function<void()>& stored = {});
 void SetOwnStoreCompare(bool compare);
 void SetStoreGuard(void (*guard)(std::uint64_t address, std::size_t bytes));
 void SetLeftWatchCompare(bool compare);
 void SeedComparedPages(std::uint64_t address, std::span<const std::byte> bytes);
 void UpdateComparedPages(std::uint64_t address, std::span<const std::byte> bytes);
+void ForgetComparedPages(std::uint64_t address, std::size_t bytes);
 void ChangedComparedPages(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& changed);
 void SetComparedDecisionHookForTest(void (*hook)());
 bool StoredOver(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool DriverStoredOver(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool StoredAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
+// The byte ranges the driver stored over [address, address + bytes) after `generation`, merged and in
+// address order; nullopt when they are not known exactly (a CPU store, a dropped or possible piece,
+// a page written beside the pieces, an unwatched part).
+std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> DriverStoredRanges_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool OverwrittenAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 // Collect epoch: within one epoch a range already collected is not walked again, CollectWrites
 // returns the current generation instead. A guest write landing between two collects of the same
@@ -237,10 +246,40 @@ std::uint64_t CollectSince();
 std::uint64_t SteadyNanoseconds();
 void AdoptLatestCollectEpoch();
 std::uint64_t ProofSerial();
+enum class StoreSite : std::uint8_t { Driver, NonDraw, CopiedWriters, CompletionLabel, WriteBack, OwnStore, Written, GuestWriteBack, HeldWriteBack, LateCompletionLabel, GpuMutex, Count };
+const char* StoreSiteName(StoreSite site);
+inline constexpr std::size_t StoreSiteCount = static_cast<std::size_t>(StoreSite::Count);
+struct ProofBreakCounts {
+    std::array<std::uint64_t, StoreSiteCount> sites{};
+    std::uint64_t emptyWriteBacks = 0;
+    std::uint64_t unchangedWriteBacks = 0;
+};
+bool ProofBreaksCounted();
+void HoldProofBreaksForTest(bool held);
+ProofBreakCounts TakeProofBreakCounts();
 std::uint64_t OwnProofBreaks();
-enum class StoreSite : std::uint8_t { Driver, NonDraw, CopiedWriters, CompletionLabel, WriteBack, Count };
 void BreakProofs(StoreSite site = StoreSite::Driver);
 void BreakProofs(std::uint64_t address, std::size_t bytes, StoreSite site = StoreSite::Driver);
+struct ProofBreak {
+    StoreSite site = StoreSite::Driver;
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+};
+class ProofBreakTrace {
+public:
+    ProofBreakTrace();
+    ~ProofBreakTrace();
+    ProofBreakTrace(const ProofBreakTrace&) = delete;
+    ProofBreakTrace& operator=(const ProofBreakTrace&) = delete;
+    void Note(const ProofBreak& entry);
+    const std::vector<ProofBreak>& Breaks() const { return breaks; }
+    std::uint64_t Count() const { return count; }
+
+private:
+    std::vector<ProofBreak> breaks;
+    std::uint64_t count = 0;
+    ProofBreakTrace* previous = nullptr;
+};
 void MarkProofThread();
 std::uint64_t CollectEpoch();
 std::uint64_t CollectEpochBumps();
@@ -327,6 +366,7 @@ private:
     std::uint32_t depth = 0;
 };
 GpuMutexType& GpuMutex();
+void SetGpuMutexBlockHookForTest(void (*hook)());
 std::function<bool()> YieldToGpuMutexWaiters(std::function<bool()> stop);
 // Called on the thread that just gave up its outermost hold, right after the mutex was released:
 // work the hold deferred to run without it (the recorder's release of the objects completed batches

@@ -88,7 +88,7 @@ def allocation_text(record):
     return "Allocations / frees: " + ", ".join(f"{markdown_text(name)} {allocation_cell(pools[name])}" for name in allocation_pools([pools]))
 
 
-SUBMIT_CAUSES = ("label_deadline", "batch_cap", "guest_wait", "end_of_submission", "open_work", "other")
+SUBMIT_CAUSES = ("label_deadline", "batch_cap", "guest_wait", "end_of_submission", "open_work", "label_read", "other")
 
 
 def per_present_counts(record, field, required):
@@ -400,7 +400,7 @@ def _iter_summary_records(path, label=None, max_bytes=None):
                     remaining -= len(raw)
                     if remaining < 0:
                         raise ValueError(f"{display}: summary exceeds {max_bytes} bytes")
-                line = raw if remaining is None else raw.decode("utf-8-sig" if number == 1 else "utf-8")
+                line = raw if remaining is None else raw.decode("utf-8-sig" if number == 0 else "utf-8")
                 for line in StringIO(line, newline=None) if "\r" in line else (line,):
                     number += 1
                     if not line.strip():
