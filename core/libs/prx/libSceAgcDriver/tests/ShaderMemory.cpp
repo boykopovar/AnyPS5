@@ -7078,6 +7078,23 @@ void verifyImageTables() {
         const auto bindlessAgainAfter = ResourceMaterializer::TableReuse();
         require(layoutOnly == (bindlessAgainAfter.layoutShared > bindlessAfter.layoutShared) && layoutOnly == (bindlessAgainAfter.wordsRead == bindlessAfter.wordsRead), "image tables: a narrowed linear buffer-backed bindless capture reused or read descriptor words unexpectedly");
         require(bindlessAgain.result->imageTableRanges == bindless.result->imageTableRanges && bindlessAgain.result->bindlessTables.size() == bindless.result->bindlessTables.size(), "image tables: the narrowed linear bindless layout changed its ranges or registrations");
+        {
+            static std::uint64_t pendingFirst = 0;
+            static std::uint64_t pendingBytes = 0;
+            pendingFirst = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(guest.heap.data()));
+            pendingBytes = 4u * 32u;
+            const auto pending = +[](std::uint64_t address, std::size_t bytes, std::span<std::byte>) -> AgcDriver::ShaderMemory::PendingWrite {
+                using Pending = AgcDriver::ShaderMemory::PendingWrite;
+                return address < pendingFirst + pendingBytes && pendingFirst < address + bytes ? Pending::Sync : Pending::None;
+            };
+            AgcDriver::ShaderMemory memory({}, pending);
+            const auto pendingBefore = ResourceMaterializer::TableReuse();
+            const auto pendingCapture = memory.Capture(bindlessRequest);
+            const auto pendingAfter = ResourceMaterializer::TableReuse();
+            require(!pendingCapture->snapshot.tables.layoutOnly && pendingAfter.wordsRead > pendingBefore.wordsRead, "image tables: a linear bindless table with a pending descriptor write kept only its layout");
+            const auto& pendingColumn = pendingCapture->snapshot.tables.tables.at(0);
+            require(pendingColumn.words.at(pendingColumn.codes.at(0)).dwords == heap[0] && pendingColumn.words.at(pendingColumn.codes.at(1)).dwords == heap[1], "image tables: the linear bindless table with a pending descriptor write read stale words");
+        }
     }
 
     const auto split = CompileTable(TableRequest(TableMaterialCode, userData, 64u));
@@ -8425,6 +8442,23 @@ void verifyPointerImageTable() {
         const auto boundedAgainAfter = ResourceMaterializer::TableReuse();
         require(boundedAgainAfter.layoutShared > boundedAfter.layoutShared && boundedAgainAfter.wordsRead == boundedAfter.wordsRead && boundedAgain.capture->snapshot.tables.layoutOnly, "pointer image table: a repeated bounded bindless capture did not reuse its layout");
         require(boundedAgain.result->bindlessTables.size() == boundedLayout.result->bindlessTables.size() && boundedAgain.result->bindlessTables[0].base == boundedLayout.result->bindlessTables[0].base && boundedAgain.result->bindlessTables[0].records == boundedLayout.result->bindlessTables[0].records && boundedAgain.result->bindlessTables[0].stride == boundedLayout.result->bindlessTables[0].stride, "pointer image table: the reused bounded bindless layout changed the registration");
+        {
+            static std::uint64_t pendingFirst = 0;
+            static std::uint64_t pendingBytes = 0;
+            pendingFirst = base + Palette;
+            pendingBytes = Entries * 32u;
+            const auto pending = +[](std::uint64_t address, std::size_t bytes, std::span<std::byte>) -> AgcDriver::ShaderMemory::PendingWrite {
+                using Pending = AgcDriver::ShaderMemory::PendingWrite;
+                return address < pendingFirst + pendingBytes && pendingFirst < address + bytes ? Pending::Sync : Pending::None;
+            };
+            AgcDriver::ShaderMemory memory({}, pending);
+            const auto pendingBefore = ResourceMaterializer::TableReuse();
+            const auto pendingCapture = memory.Capture(boundedBindless);
+            const auto pendingAfter = ResourceMaterializer::TableReuse();
+            require(!pendingCapture->snapshot.tables.layoutOnly && pendingAfter.wordsRead > pendingBefore.wordsRead, "pointer image table: a bounded bindless table with a pending descriptor write kept only its layout");
+            const auto& pendingColumn = pendingCapture->snapshot.tables.tables.at(0);
+            require(pendingColumn.words.at(pendingColumn.codes.at(2)).dwords[0] == root[(Palette + 2u * 32u) / 4u], "pointer image table: the bounded bindless table with a pending descriptor write read stale words");
+        }
     }
 
     auto narrowCode = maskedCode;

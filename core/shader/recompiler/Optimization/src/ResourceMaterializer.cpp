@@ -1367,6 +1367,19 @@ private:
         return used && std::ranges::none_of(plan.info.samplers, [&](const SamplerResource& sampler) { return sampler.source == source; });
     }
 
+    bool ColumnWritePending(const TableColumn& column, const ColumnRecords& records) const {
+        if (runtime.pendingWrite == nullptr || records.keys == 0u || column.dwordCount == 0u) return false;
+        const std::uint64_t span = static_cast<std::uint64_t>(records.keys - 1u) * column.stride + (column.dwordCount - 1u) * 4u + 4u;
+        if (column.address) {
+            const auto first = ImageTableAbi::ScalarAddressDword(records.base, column.addend, column.offset);
+            if (!first.has_value() || *first > std::numeric_limits<std::uint64_t>::max() - span) return false;
+            return runtime.pendingWrite(runtime.userContext, *first, span);
+        }
+        const auto first = ImageTableAbi::ScalarBufferDword(column.addend, column.offset, records.size);
+        if (!first.has_value() || *first >= records.size) return false;
+        return runtime.pendingWrite(runtime.userContext, records.base + *first, std::min<std::uint64_t>(span, records.size - *first));
+    }
+
     void ReadColumn(const TableColumn& column, ColumnRecords& records, std::uint32_t limit, bool layoutOnly) {
         stamp = {};
         comparedRuns.clear();
@@ -1477,12 +1490,12 @@ private:
             if (column.pointerKeyed && column.pointerChaseDepth != 0u) ChaseClosure(column, records, limit, readEntry);
             return;
         }
-        if (layoutOnly) {
+        if (layoutOnly && !ColumnWritePending(column, records)) {
             ReadLayout(column, records);
             return;
         }
         const bool memoized = TableSnapshotReuse() && !records.narrowed && records.keys != 0u;
-        const auto key = KeyOf(column, records);
+        const auto key = memoized ? KeyOf(column, records) : ColumnKey{};
         if (memoized && Reuse(key, column, records, false)) return;
         if (memoized && !column.address && records.size != 0u && runtime.stampWrites != nullptr) {
             const auto span = std::min<std::uint64_t>(records.size, static_cast<std::uint64_t>(column.addend) + column.offset + static_cast<std::uint64_t>(records.keys) * column.stride + column.dwordCount * 4u);
@@ -1664,9 +1677,9 @@ private:
         }
         records.words.assign(records.keys, 0u);
         const bool memoized = TableSnapshotReuse() && records.keys != 0u;
-        const auto key = KeyOf(column, records);
+        const auto key = memoized ? KeyOf(column, records) : ColumnKey{};
         std::vector<std::uint64_t> outside;
-        if (records.narrowed) {
+        if (memoized && records.narrowed) {
             outside.assign((records.keys + 63u) / 64u, 0u);
             for (std::uint32_t record = 0; record < records.keys; ++record) {
                 if (records.states[record] == RecordState::OutsideDomain) outside[record / 64u] |= std::uint64_t{1} << (record % 64u);
