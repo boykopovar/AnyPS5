@@ -494,6 +494,21 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+target_sources(libSceIcu PRIVATE EditsObject.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_edits_object_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/EditsObject.cpp)
+    target_include_directories(guest_icu_edits_object_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_edits_object_tests PRIVATE libSceIcu libc icu_common)
+    configure_windows_unwind(guest_icu_edits_object_tests)
+    add_test(NAME guest_icu_edits_object COMMAND guest_icu_edits_object_tests)
+    set_tests_properties(guest_icu_edits_object PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_edits_object PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
+
 target_sources(libSceIcu PRIVATE HashtableObject.cpp)
 
 if(BUILD_TESTING)
