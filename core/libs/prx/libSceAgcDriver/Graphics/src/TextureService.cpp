@@ -28,10 +28,14 @@ std::atomic<std::uint64_t> oldPathNanoseconds{0};
 
 struct DropRelease {
     explicit DropRelease(std::shared_ptr<std::atomic<std::uint32_t>> releases) : count(std::move(releases)) { count->fetch_add(1u); }
-    ~DropRelease() { count->fetch_sub(1u); }
+    ~DropRelease() {
+        owners.clear();
+        count->fetch_sub(1u);
+    }
     DropRelease(const DropRelease&) = delete;
     DropRelease& operator=(const DropRelease&) = delete;
     std::shared_ptr<std::atomic<std::uint32_t>> count;
+    std::vector<std::shared_ptr<void>> owners;
 };
 
 std::uint64_t Elapsed(std::chrono::steady_clock::time_point started) {
@@ -414,6 +418,7 @@ void TextureService::workerLoop() {
             }
             if (auto* recorder = Recorder::Active(); recorder != nullptr) {
                 lock.lock();
+                retireNow(*recorder);
                 const auto prepared = [](const auto& item) { return item.second.state == TableState::Prepared; };
                 const auto split = tables.upper_bound(lastAttempted);
                 auto candidate = std::find_if(split, tables.end(), prepared);
@@ -551,7 +556,7 @@ void TextureService::discard(const BindlessResolution& resolution, Recorder& rec
     if (resolution.samplerOwner != nullptr) recorder.Keep(resolution.samplerOwner);
 }
 
-void TextureService::releaseResolution(const BindlessResolution& resolution, Recorder& recorder, bool imageFresh, bool samplerFresh) {
+void TextureService::releaseResolution(const BindlessResolution& resolution, Recorder& recorder, bool imageFresh, bool samplerFresh, bool keep) {
     const auto serial = recorder.OpenSerial();
     const auto free = [&](DescriptorHeap::Array array, std::uint32_t slot, bool fresh) {
         if (fresh) table.Heap().Rollback(array, slot);
@@ -579,9 +584,9 @@ void TextureService::releaseResolution(const BindlessResolution& resolution, Rec
             pinnedBytes -= std::min(pinnedBytes, found->second.bytes);
             owners.erase(found);
         }
-        recorder.Keep(resolution.owner);
+        if (keep) recorder.Keep(resolution.owner);
     }
-    if (resolution.samplerOwner != nullptr) recorder.Keep(resolution.samplerOwner);
+    if (keep && resolution.samplerOwner != nullptr) recorder.Keep(resolution.samplerOwner);
 }
 
 namespace {
@@ -1416,24 +1421,41 @@ void TextureService::commitEviction(std::set<DeviceImageKeys::Key>& staged, Reco
 }
 
 void TextureService::retireNow(Recorder& recorder) {
-    if (retiring.empty()) return;
+    if (retiring.empty()) {
+        if (dropRetiring) recorder.Keep(std::make_shared<DropRelease>(dropReleases));
+        dropRetiring = false;
+        return;
+    }
+    std::shared_ptr<DropRelease> drop;
+    if (dropRetiring) {
+        drop = std::make_shared<DropRelease>(dropReleases);
+        drop->owners.reserve(retiring.size() * 2u);
+    }
     for (const auto& key : retiring) {
         const auto found = entries.find(key);
         if (found == entries.end()) continue;
         const auto& resolution = found->second.resolution;
+        if (drop != nullptr) {
+            if (resolution.owner != nullptr) drop->owners.push_back(resolution.owner);
+            if (resolution.samplerOwner != nullptr) drop->owners.push_back(resolution.samplerOwner);
+            continue;
+        }
         if (resolution.owner != nullptr)
             Require(recorder.KeepWithOutstanding(resolution.owner), "could not retain an outstanding bindless image");
         if (resolution.samplerOwner != nullptr)
             Require(recorder.KeepWithOutstanding(resolution.samplerOwner), "could not retain an outstanding bindless sampler");
     }
+    if (drop != nullptr) {
+        recorder.Keep(drop);
+        Require(recorder.KeepWithOutstanding(drop), "could not retain the textures of a bindless drop");
+    }
     const auto dropped = table.Retire([&](const DeviceImageKeys::Key& key, const DeviceImageValue&) { return retiring.contains(key); });
     static_cast<void>(dropped);
     for (const auto& key : retiring) {
         if (!entries.contains(key)) continue;
-        releaseResolution(take(key), recorder);
+        releaseResolution(take(key), recorder, false, false, drop == nullptr);
         ++totals.retired;
     }
-    if (dropRetiring) recorder.Keep(std::make_shared<DropRelease>(dropReleases));
     dropRetiring = false;
     retiring.clear();
     ++evictionEpoch;
