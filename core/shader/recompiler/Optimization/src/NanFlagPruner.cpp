@@ -1,5 +1,6 @@
 #include "Optimization/NanFlagPruner.hpp"
 #include "IntermediateRepresentation/IrBuilder.hpp"
+#include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -12,6 +13,7 @@ constexpr std::uint8_t Low = NanCheckLowHalf;
 constexpr std::uint8_t High = NanCheckHighHalf;
 constexpr std::uint8_t Word = NanCheckWord;
 constexpr std::size_t SearchLimit = 256u;
+constexpr std::size_t DenseIdLimit = 8192u;
 
 bool Immediate(const IrValue& value, std::uint32_t& result) {
     const IrValue* resolved = value.Resolve();
@@ -111,33 +113,171 @@ std::uint8_t Propagate(const IrValue& user, std::size_t argument, std::uint8_t l
     }
 }
 
-bool Reaches(IrValue& start, std::uint8_t lane, const std::unordered_map<const IrValue*, std::uint8_t>& kept, const std::unordered_set<const IrValue*>& laneWrites) {
-    std::vector<std::pair<IrValue*, std::uint8_t>> pending{{&start, lane}};
-    std::unordered_map<const IrValue*, std::uint8_t> seen;
-    std::size_t steps = 0;
-    while (!pending.empty() && steps++ < SearchLimit) {
-        const auto [value, lanes] = pending.back();
-        pending.pop_back();
-        auto& visited = seen[value];
-        if ((visited & lanes) == lanes) continue;
-        visited |= lanes;
-        if (const auto found = kept.find(value); found != kept.end() && (found->second & lanes) != 0u) return true;
-        for (IrValue* user : value->Uses()) {
-            if (user == nullptr || user->Parent() == nullptr) continue;
-            if (user->IsIdentity()) {
-                pending.emplace_back(user, lanes);
-                continue;
-            }
-            for (std::size_t argument = 0; argument < user->ArgumentCount(); ++argument) {
-                if (user->Argument(argument) != value) continue;
-                const bool laneWrite = argument == 1u && user->ArgumentCount() == 3u && laneWrites.contains(user);
-                const std::uint8_t next = laneWrite ? lanes : Propagate(*user, argument, lanes);
-                if (next != 0u) pending.emplace_back(user, next);
+struct KeptEntry {
+    const IrValue* key = nullptr;
+    std::uint8_t lanes = 0;
+};
+
+struct SeenEntry {
+    const IrValue* key = nullptr;
+    std::uint32_t stamp = 0;
+    std::uint8_t lanes = 0;
+};
+
+class PruneContext {
+public:
+    PruneContext(std::size_t checkDenseSize, std::size_t seenDenseSize, const std::vector<IrValue*>& writes)
+        : keptDense(checkDenseSize), seenDense(seenDenseSize) {
+        keptTouched.reserve(32u);
+        pending.reserve(64u);
+        if (writes.empty()) return;
+        std::uint32_t maxWriteId = 0;
+        for (const IrValue* w : writes) {
+            if (w != nullptr && w->Id() < DenseIdLimit) {
+                maxWriteId = std::max(maxWriteId, w->Id());
+                hasLaneWrites = true;
+            } else if (w != nullptr) {
+                hasLaneWrites = true;
             }
         }
+        if (!hasLaneWrites) return;
+        laneWriteDense.assign(static_cast<std::size_t>(maxWriteId) + 1u, nullptr);
+        for (const IrValue* w : writes) {
+            if (w == nullptr) continue;
+            const std::uint32_t id = w->Id();
+            if (id < laneWriteDense.size()) {
+                if (laneWriteDense[id] == nullptr || laneWriteDense[id] == w) {
+                    laneWriteDense[id] = w;
+                    continue;
+                }
+            }
+            laneWriteOverflow.insert(w);
+        }
     }
-    return false;
-}
+
+    [[nodiscard]] bool HasKept() const {
+        return hasKept;
+    }
+
+    void ClearKept() {
+        for (const std::uint32_t idx : keptTouched) {
+            keptDense[idx] = {};
+        }
+        keptTouched.clear();
+        if (!keptOverflow.empty()) keptOverflow.clear();
+        hasKept = false;
+    }
+
+    void AddKept(const IrValue* value, std::uint8_t lanes) {
+        hasKept = true;
+        const std::uint32_t id = value->Id();
+        if (id < keptDense.size()) {
+            auto& entry = keptDense[id];
+            if (entry.key == nullptr) {
+                entry.key = value;
+                entry.lanes = lanes;
+                keptTouched.push_back(id);
+                return;
+            }
+            if (entry.key == value) {
+                entry.lanes |= lanes;
+                return;
+            }
+        }
+        keptOverflow[value] |= lanes;
+    }
+
+    [[nodiscard]] std::uint8_t LookupKept(const IrValue* value) const {
+        const std::uint32_t id = value->Id();
+        if (id < keptDense.size() && keptDense[id].key == value) {
+            return keptDense[id].lanes;
+        }
+        if (!keptOverflow.empty()) {
+            if (const auto found = keptOverflow.find(value); found != keptOverflow.end()) {
+                return found->second;
+            }
+        }
+        return 0u;
+    }
+
+    [[nodiscard]] bool ContainsLaneWrite(const IrValue* user) const {
+        const std::uint32_t id = user->Id();
+        if (id < laneWriteDense.size() && laneWriteDense[id] == user) {
+            return true;
+        }
+        return !laneWriteOverflow.empty() && laneWriteOverflow.contains(user);
+    }
+
+    bool Reaches(IrValue& start, std::uint8_t lane) {
+        if (++currentStamp == 0u) {
+            for (auto& entry : seenDense) {
+                entry.stamp = 0u;
+            }
+            currentStamp = 1u;
+        }
+        if (!seenOverflow.empty()) seenOverflow.clear();
+        pending.clear();
+        pending.emplace_back(&start, lane);
+        std::size_t steps = 0;
+        while (!pending.empty() && steps++ < SearchLimit) {
+            const auto [value, lanes] = pending.back();
+            pending.pop_back();
+            if (MarkVisited(value, lanes)) continue;
+            if ((LookupKept(value) & lanes) != 0u) return true;
+            for (IrValue* user : value->Uses()) {
+                if (user == nullptr || user->Parent() == nullptr) continue;
+                if (user->IsIdentity()) {
+                    pending.emplace_back(user, lanes);
+                    continue;
+                }
+                const std::size_t argCount = user->ArgumentCount();
+                const bool canBeLaneWrite = hasLaneWrites && argCount == 3u;
+                for (std::size_t argument = 0; argument < argCount; ++argument) {
+                    if (user->Argument(argument) != value) continue;
+                    const bool laneWrite = argument == 1u && canBeLaneWrite && ContainsLaneWrite(user);
+                    const std::uint8_t next = laneWrite ? lanes : Propagate(*user, argument, lanes);
+                    if (next != 0u) pending.emplace_back(user, next);
+                }
+            }
+        }
+        return false;
+    }
+
+private:
+    bool MarkVisited(const IrValue* value, std::uint8_t lanes) {
+        const std::uint32_t id = value->Id();
+        if (id < seenDense.size()) {
+            auto& entry = seenDense[id];
+            if (entry.stamp != currentStamp) {
+                entry.stamp = currentStamp;
+                entry.key = value;
+                entry.lanes = lanes;
+                return false;
+            }
+            if (entry.key == value) {
+                if ((entry.lanes & lanes) == lanes) return true;
+                entry.lanes |= lanes;
+                return false;
+            }
+        }
+        auto& visited = seenOverflow[value];
+        if ((visited & lanes) == lanes) return true;
+        visited |= lanes;
+        return false;
+    }
+
+    std::vector<KeptEntry> keptDense;
+    std::vector<std::uint32_t> keptTouched;
+    std::unordered_map<const IrValue*, std::uint8_t> keptOverflow;
+    std::vector<SeenEntry> seenDense;
+    std::unordered_map<const IrValue*, std::uint8_t> seenOverflow;
+    std::vector<const IrValue*> laneWriteDense;
+    std::unordered_set<const IrValue*> laneWriteOverflow;
+    std::vector<std::pair<IrValue*, std::uint8_t>> pending;
+    std::uint32_t currentStamp = 0;
+    bool hasKept = false;
+    bool hasLaneWrites = false;
+};
 
 }
 
@@ -148,26 +288,51 @@ NanFlagPruneStats NanFlagPruner::Prune(IrProgram& program) const {
         program.Metadata().nanSpeculationLaneWrites.clear();
         return stats;
     }
+    bool needsPrune = false;
+    std::uint32_t maxCheckId = 0;
+    std::uint32_t prevRegion = checks.front().region;
+    std::uint32_t prevEpoch = checks.front().execEpoch;
+    for (std::size_t i = 0; i < checks.size(); ++i) {
+        const auto& c = checks[i];
+        if ((c.lanes & (Low | High | Word)) == 0u || (i > 0u && c.region == prevRegion && c.execEpoch == prevEpoch)) {
+            needsPrune = true;
+        }
+        prevRegion = c.region;
+        prevEpoch = c.execEpoch;
+        if (c.value != nullptr) {
+            const std::uint32_t id = c.value->Resolve()->Id();
+            if (id < DenseIdLimit) maxCheckId = std::max(maxCheckId, id);
+        }
+    }
+    if (!needsPrune) {
+        checks.clear();
+        program.Metadata().nanSpeculationLaneWrites.clear();
+        return stats;
+    }
     IrBuilder builder(program);
-    const auto& writes = program.Metadata().nanSpeculationLaneWrites;
-    const std::unordered_set<const IrValue*> laneWrites(writes.begin(), writes.end());
-    std::unordered_map<const IrValue*, std::uint8_t> kept;
+    const std::size_t checkDenseSize = static_cast<std::size_t>(maxCheckId) + 1u;
+    const std::size_t seenDenseSize = std::min<std::size_t>(DenseIdLimit, std::max<std::size_t>(512u, checkDenseSize * 2u + 256u));
+    PruneContext context(checkDenseSize, seenDenseSize, program.Metadata().nanSpeculationLaneWrites);
     std::uint32_t region = checks.back().region;
     std::uint32_t epoch = checks.back().execEpoch;
     for (auto check = checks.rbegin(); check != checks.rend(); ++check) {
         if (check->region != region || check->execEpoch != epoch) {
-            kept.clear();
+            context.ClearKept();
             region = check->region;
             epoch = check->execEpoch;
         }
         IrValue* value = check->value->Resolve();
         IrValue* condition = check->condition;
         if (condition == nullptr || condition->Parent() == nullptr || !condition->HasUses()) continue;
-        bool covered = true;
-        for (const std::uint8_t lane : {Low, High, Word}) {
-            if ((check->lanes & lane) != 0u && !Reaches(*value, lane, kept, laneWrites)) {
-                covered = false;
-                break;
+        const std::uint8_t activeLanes = check->lanes & (Low | High | Word);
+        bool covered = activeLanes == 0u;
+        if (!covered && context.HasKept()) {
+            covered = true;
+            for (const std::uint8_t lane : {Low, High, Word}) {
+                if ((activeLanes & lane) != 0u && !context.Reaches(*value, lane)) {
+                    covered = false;
+                    break;
+                }
             }
         }
         if (covered) {
@@ -175,7 +340,7 @@ NanFlagPruneStats NanFlagPruner::Prune(IrProgram& program) const {
             ++stats.removedChecks;
             continue;
         }
-        kept[value] |= check->lanes;
+        context.AddKept(value, check->lanes);
     }
     checks.clear();
     program.Metadata().nanSpeculationLaneWrites.clear();
