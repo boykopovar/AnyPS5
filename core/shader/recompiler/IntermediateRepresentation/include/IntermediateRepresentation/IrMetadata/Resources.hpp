@@ -115,6 +115,7 @@ struct ImageResource {
     bool constantSwizzleCompatible = true;
     bool cubeFaceCompatible = true;
     bool shortCubeCompatible = true;
+    bool multisamplePlaneCompatible = true;
     bool flatVolumeCompatible = true;
     bool singleMipPlaneBiasCompatible = false;
     bool volumeArraySampleCompatible = false;
