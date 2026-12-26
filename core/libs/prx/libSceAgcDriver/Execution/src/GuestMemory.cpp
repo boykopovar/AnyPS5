@@ -5524,6 +5524,27 @@ static bool writeChanged(std::uint64_t address, std::span<const std::byte> curre
                 noteStored(address + index, address + index + 1);
                 if (index < image.size()) image[index] = current[index];
             };
+            const auto noteExchangedWord = [&](std::size_t index, std::uint64_t wanted, std::uint64_t changed) {
+                const auto flags = (((changed & 0x7f7f7f7f7f7f7f7full) + 0x7f7f7f7f7f7f7f7full) | changed) & 0x8080808080808080ull;
+                const auto mask = (flags >> 7) * 0xffu;
+                if (index + 8 <= image.size()) {
+                    std::uint64_t word;
+                    std::memcpy(&word, image.data() + index, 8);
+                    word = (word & ~mask) | (wanted & mask);
+                    std::memcpy(image.data() + index, &word, 8);
+                }
+                const auto begin = address + index;
+                if (stored == nullptr && begin < blockEnd && blockRuns > WriteTracker::DriverPieceSlots) {
+                    noted.back().second = begin + 8 - static_cast<std::uint32_t>(std::countl_zero(mask)) / 8;
+                    return;
+                }
+                for (auto left = mask; left != 0;) {
+                    const auto first = static_cast<std::uint32_t>(std::countr_zero(left));
+                    const auto last = first + static_cast<std::uint32_t>(std::countr_one(left >> first));
+                    noteStored(begin + first / 8, begin + last / 8);
+                    left = last == 64 ? 0 : left >> last << last;
+                }
+            };
             const auto exchange = [&](std::size_t index) {
                 if (current[index] == original[index]) return;
                 auto expected = std::to_integer<std::uint8_t>(original[index]);
@@ -5533,6 +5554,10 @@ static bool writeChanged(std::uint64_t address, std::span<const std::byte> curre
             std::size_t next = 0;
             for (; next < size && ((address + next) & 7u) != 0u; ++next) exchange(next);
             for (; next + 8 <= size; next += 8) {
+                if ((address + next) % 64 == 0 && next + 64 <= size && std::memcmp(current.data() + next, original.data() + next, 64) == 0) {
+                    next += 56;
+                    continue;
+                }
                 std::uint64_t wanted, held;
                 std::memcpy(&wanted, current.data() + next, 8);
                 std::memcpy(&held, original.data() + next, 8);
@@ -5541,9 +5566,7 @@ static bool writeChanged(std::uint64_t address, std::span<const std::byte> curre
                     for (std::size_t index = next; index < next + 8; ++index) exchange(index);
                     continue;
                 }
-                for (std::size_t index = next; index < next + 8; ++index) {
-                    if (current[index] != original[index]) noteExchanged(index);
-                }
+                noteExchangedWord(next, wanted, wanted ^ held);
             }
             for (; next < size; ++next) exchange(next);
             if (const auto hook = conditionalStoreHook.load(std::memory_order_acquire)) hook(address, size, true);
@@ -5603,6 +5626,13 @@ void WriteChangedKeepingGuest(std::uint64_t address, std::span<const std::byte> 
 
 bool WriteChangedCommittedIfCpuUnchanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, std::uint64_t generation) {
     require(current.size() == original.size(), "write-back snapshot sizes differ");
+    if (std::memcmp(current.data(), original.data(), current.size()) == 0) {
+        if (const auto hook = conditionalStoreHook.load(std::memory_order_acquire)) {
+            hook(address, current.size(), false);
+            hook(address, current.size(), true);
+        }
+        return true;
+    }
     if (Accessible(reinterpret_cast<const void*>(address), current.size(), true)) return writeChanged(address, current, original, ChangedByteStoreLimit(), false, nullptr, generation);
     bool stored = true;
     for (const auto& [begin, end] : CommittedRanges(address, current.size(), true)) {
