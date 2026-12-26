@@ -38,6 +38,7 @@ constexpr std::uint32_t InputBytes = Lanes * 4u;
 constexpr std::uint32_t Fill = 0xdeadbeefu;
 constexpr std::uint32_t FormatWord3 = 0x31014fa8u;
 constexpr std::uint32_t SelectX = 4u;
+constexpr std::uint32_t SelectY = 5u;
 constexpr std::uint32_t Format32UInt = 20u;
 constexpr std::uint32_t Format32SInt = 21u;
 constexpr std::uint32_t Format11_11_10UInt = 34u;
@@ -371,7 +372,7 @@ int main(int argc, char** argv) {
         std::string log;
         try {
             for (const auto select : {SelectX, 0u, 0u}) Dispatch(*device, select);
-            Dispatch(*device, SelectX, true);
+            Dispatch(*device, SelectY, true);
             Dispatch(*device, 1u);
             DispatchImage(*device, Type2D, Format32UInt, SelectXyzw);
             DispatchImage(*device, Type2D, Format32SInt, SelectXyzw);
@@ -414,8 +415,8 @@ int main(int argc, char** argv) {
         Require(images.size() == 3u && allPipelines.size() == 6u, "pipeline variant trace line: four modules of the image program printed " + std::to_string(images.size()) + " pipeline lines, expected 3");
         const auto boundInput = [](std::uint32_t select) { return BufferDescriptor(Input.data(), InputBytes, FormatWord3 | select); };
         RequirePipelineLine(pipelines[0], 2u, FormatWord3 | SelectX, FormatWord3);
-        RequirePipelineLine(pipelines[1], 3u, FormatWord3, 0u, RawChange("buffer[0]", boundInput(0u), false, NullInput(SelectX), true));
-        RequirePipelineLine(pipelines[2], 4u, 0u, FormatWord3 | 1u, RawChange("buffer[0]", NullInput(SelectX), true, boundInput(1u), false));
+        RequirePipelineLine(pipelines[1], 3u, FormatWord3, FormatWord3 | SelectY, RawChange("buffer[0]", boundInput(0u), false, NullInput(SelectY), true));
+        RequirePipelineLine(pipelines[2], 4u, FormatWord3 | SelectY, FormatWord3 | 1u, RawChange("buffer[0]", NullInput(SelectY), true, boundInput(1u), false));
         RequireImageLine(images[0], 2u, "uint 2d", "sint 2d");
         RequireImageLine(images[1], 3u, "sint 2d", "float 2d", RawChange("image[0]", TextureDescriptor(Type2D, Format32SInt, SelectXyzw), false, TextureDescriptor(TypeNull, Format32UInt, SelectXyzw), true));
         RequireImageLine(images[2], 4u, "float 2d", "uint 2d conversion=34", RawChange("image[0]", TextureDescriptor(TypeNull, Format32UInt, SelectXyzw), true, TextureDescriptor(Type2D, Format11_11_10UInt, SelectXyzw), false));
