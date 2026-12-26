@@ -257,7 +257,19 @@ def pull(data):
 def commented(repo, number):
     out = gh("api", "--paginate", f"repos/{repo}/issues/{number}/comments",
              "--jq", f'[.[] | select(.body | contains("{MARKER}"))] | length')
-    return sum(int(count) for count in out.split())
+    counts = out.split()
+    if not counts:
+        raise ValueError("marker-count response is empty")
+    total = 0
+    for count in counts:
+        try:
+            value = int(count)
+        except ValueError as error:
+            raise ValueError(f"invalid marker count: {count!r}") from error
+        if value < 0:
+            raise ValueError(f"marker count must be nonnegative: {count!r}")
+        total += value
+    return total
 
 
 def process(repo, pr, dry_run, comment=True):
@@ -339,10 +351,11 @@ def main(argv=None):
     for pr in prs:
         try:
             add, remove, post = process(repo, pr, args.dry_run, comment=args.pr is not None)
-        except subprocess.CalledProcessError as error:
+        except (subprocess.CalledProcessError, ValueError) as error:
             failed.append(pr["number"])
-            plans.append({"number": pr["number"], "error": (error.stderr or str(error)).strip()})
-            print(f"cannot label #{pr['number']}: {(error.stderr or '').strip()}", file=sys.stderr)
+            detail = (error.stderr or str(error)).strip() if isinstance(error, subprocess.CalledProcessError) else str(error)
+            plans.append({"number": pr["number"], "error": detail})
+            print(f"cannot label #{pr['number']}: {detail}", file=sys.stderr)
             continue
         plans.append({"number": pr["number"], "add": sorted(add), "remove": sorted(remove),
                       "comment_marker": MARKER if post else None})
