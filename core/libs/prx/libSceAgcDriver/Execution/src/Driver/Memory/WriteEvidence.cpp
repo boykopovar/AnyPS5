@@ -103,7 +103,7 @@ bool Driver::validateSkipVerify() {
 }
 
 std::uint32_t Driver::writeEvidenceAfter() {
-    static const std::uint32_t value = [] { const char* text = std::getenv("APS5_WRITE_EVIDENCE_AFTER"); return text ? static_cast<std::uint32_t>(std::atoi(text)) : 4u; }();
+    static const std::uint32_t value = [] { const char* text = std::getenv("APS5_WRITE_EVIDENCE_AFTER"); return text ? static_cast<std::uint32_t>(std::atoi(text)) : 0u; }();
     return value;
 }
 
@@ -125,6 +125,7 @@ bool Driver::traceCapSync() {
 void Driver::observeDword(std::uint64_t address, bool unchanged) {
     if (!writeEvidenceEnabled()) return;
     (unchanged ? observedUnchanged : observedChanged).fetch_add(1, std::memory_order_relaxed);
+    if (writeEvidenceAfter() == 0) return;
     std::lock_guard lock(writtenBuffersMutex);
     if (dwordEvidence.size() >= DwordEvidenceEntries && !dwordEvidence.contains(address)) dwordEvidence.clear();
     auto& evidence = dwordEvidence[address];
@@ -201,6 +202,10 @@ ShaderMemory::PendingWrite Driver::classifyPendingWrite(std::uint64_t address, s
             knownValueReads.fetch_add(1, std::memory_order_relaxed);
         }
         return knownValueVerify() ? Policy::VerifyKnownValue : Policy::KnownValue;
+    }
+    if (writeEvidenceAfter() == 0) {
+        reason = &ValidateCounters::syncedEvidence;
+        return Policy::Sync;
     }
     {
         std::lock_guard lock(writtenBuffersMutex);
