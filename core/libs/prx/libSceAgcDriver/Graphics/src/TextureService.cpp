@@ -813,7 +813,6 @@ bool TextureService::serveLargestOnDemand(const char* reason) {
 
 void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock, bool missed, const Tracked* primed) {
     std::size_t index = 0;
-    bool evictedForAllocation = false;
     std::size_t deferred = 0;
     std::list<std::vector<BindlessPrepared>> retried;
     const auto keepRetried = [&] {
@@ -846,11 +845,12 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                 }
             }
             lock.lock();
-            if (again && refusal.empty() && !evictedForAllocation && options.deviceRoomSource && pinnedBytes > fallbackBytes) {
-                evictedForAllocation = true;
+            if (again && refusal.empty() && options.deviceRoomSource && pinnedBytes > fallbackBytes && recorder.CompletedThrough() >= allocationDropSerial) {
+                const auto open = recorder.OpenSerial();
+                allocationDropSerial = open;
                 const auto held = pinnedBytes;
                 const auto before = totals.evicted;
-                evictIdle(recorder, 0u, idleSerial(recorder), std::max(fallbackBytes, pinnedBytes / 4u * 3u), false);
+                if (open > options.idleSubmits) evictIdle(recorder, 0u, open - options.idleSubmits, std::max(fallbackBytes, pinnedBytes / 4u * 3u), RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent), std::nullopt, fallbackBytes);
                 ++failedAllocationEvictions;
                 if (failedAllocationEvictions <= 5u || (failedAllocationEvictions & (failedAllocationEvictions - 1u)) == 0u) {
                     const auto room = options.deviceRoomSource ? options.deviceRoomSource() : DeviceRoom{};
@@ -1261,7 +1261,7 @@ std::uint64_t TextureService::currentBudget() {
     return budgetBytes;
 }
 
-bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> slots) {
+bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> slots, std::uint64_t floorBytes) {
     std::set<DeviceImageKeys::Key> protectedKeys;
     std::set<DeviceImageKeys::Key> protectedImages;
     std::set<BindlessUse> servedUses;
@@ -1329,6 +1329,7 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
             const auto* owner = entries.at(key).resolution.owner.get();
             const auto found = owners.find(owner);
             if (found == owners.end() || found->second.bytes == 0u || ++dropping[owner] != found->second.references) continue;
+            if (projected - std::min(projected, found->second.bytes) < floorBytes) continue;
             projected -= std::min(projected, found->second.bytes);
             releasable.insert(owner);
             wanted += found->second.references;

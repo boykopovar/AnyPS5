@@ -286,7 +286,7 @@ private:
     void releaseResolution(const BindlessResolution& resolution, Recorder& recorder, bool imageFresh = false, bool samplerFresh = false);
     static void discard(const BindlessResolution& resolution, Recorder& recorder);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
-    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> slots = std::nullopt);
+    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> slots = std::nullopt, std::uint64_t floorBytes = 0);
     bool evictUnserved(Recorder& recorder, std::size_t wanted);
     std::uint64_t currentBudget();
     void redecode(Tracked& table, Lock& lock);
@@ -343,6 +343,7 @@ private:
     bool roomShort = false;
     std::uint64_t roomShortStarts = 0;
     std::uint64_t failedAllocationEvictions = 0;
+    std::uint64_t allocationDropSerial = 0;
     std::uint64_t lastRings = 0;
     std::uint64_t lastDropped = 0;
     std::uint64_t lastRecords = 0;
