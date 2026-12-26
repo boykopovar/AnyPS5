@@ -2589,7 +2589,6 @@ void PublishFlushingChange(PendingWrites& pending) {
     pending.textures.FlushingChanged();
     ++pending.flushingChanges;
     pending.flushingCount.store(pending.flushing.size(), std::memory_order_release);
-    StorageTexture::BumpPendingSerial();
 }
 
 DrawnPending drawnPending() {
@@ -2608,6 +2607,22 @@ DrawnPending drawnPending() {
 
 // See StorageTexture::PendingSerial: bumped after every mutation of the registry above.
 std::atomic<std::uint64_t> pendingSerial{0};
+
+struct PendingMoveLog {
+    static constexpr std::uint64_t Capacity = 4096;
+    struct Entry {
+        std::uint64_t serial = 0;
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+    };
+    std::mutex mutex;
+    std::array<Entry, Capacity> entries{};
+};
+
+PendingMoveLog& PendingMoves() {
+    static PendingMoveLog log;
+    return log;
+}
 
 // The texel layout a clear value is built from (FillClearColor): channels in memory order with
 // their bit offset and width inside the element and the clear component they feed (R, G, B, A).
@@ -5966,11 +5981,11 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count,
     if (const auto format = ResolveTextureFormat(descriptor.format); format == VK_FORMAT_R8_UINT || format == VK_FORMAT_R8_UNORM) eightBitWrites().fetch_add(1, std::memory_order_release);
     const bool wasLent = std::exchange(lent, false);
     if (dirty) {
-        if (wasLent || newUnits) BumpPendingSerial();
+        if (wasLent || newUnits) bumpPendingOwn();
         return;
     }
     listPending();
-    BumpPendingSerial();
+    bumpPendingOwn();
 }
 
 void StorageTexture::reconcilePending() {
@@ -5989,7 +6004,7 @@ void StorageTexture::reconcilePending() {
         dirty = false;
         pending.textures.remove(this);
     }
-    BumpPendingSerial();
+    bumpPendingOwn();
 }
 
 void StorageTexture::returnSlot() {
@@ -6275,6 +6290,7 @@ void StorageTexture::Flush(const char* reason) {
         dirty = false;
         pending.textures.remove(this);
         PublishFlushingChange(pending);
+        bumpPendingOwn();
     }
     struct Unregister {
         StorageTexture* texture;
@@ -6284,6 +6300,7 @@ void StorageTexture::Flush(const char* reason) {
             texture->returnSlot();
             LeaveFlushing(pending, texture);
             PublishFlushingChange(pending);
+            texture->bumpPendingOwn();
         }
     } unregister{this};
     if (const auto hook = flushingRangeHookForTest.load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
@@ -6478,6 +6495,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
                 LeaveFlushing(pending, texture.get());
             }
             PublishFlushingChange(pending);
+            for (const auto& texture : flush) texture->bumpPendingOwn();
         }
     } unregister{flush};
     {
@@ -6533,7 +6551,10 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
             }
         }
 #endif
-        if (!flush.empty()) PublishFlushingChange(pending);
+        if (!flush.empty()) {
+            PublishFlushingChange(pending);
+            for (const auto& texture : flush) texture->bumpPendingOwn();
+        }
         for (const auto& texture : flush) {
             if (texture->drawnListed) ownNotes.insert(ownNotes.end(), texture->storeNotes.begin(), texture->storeNotes.end());
             ownNotes.insert(ownNotes.end(), texture->flushNotes.begin(), texture->flushNotes.end());
@@ -8194,8 +8215,38 @@ StorageTexture::DrawnStoreCounts StorageTexture::TakeDrawnStoreCounts() {
 }
 
 void StorageTexture::BumpPendingSerial() {
-    pendingSerial.fetch_add(1, std::memory_order_release);
+    BumpPendingSerial(0, std::numeric_limits<std::uint64_t>::max());
+}
+
+void StorageTexture::BumpPendingSerial(std::uint64_t address, std::uint64_t bytes) {
+    const auto end = address + std::min(std::max<std::uint64_t>(bytes, 1u), std::numeric_limits<std::uint64_t>::max() - address);
+    {
+        auto& log = PendingMoves();
+        std::lock_guard lock(log.mutex);
+        const auto serial = pendingSerial.load(std::memory_order_relaxed) + 1;
+        log.entries[serial % PendingMoveLog::Capacity] = {serial, address, end};
+        pendingSerial.store(serial, std::memory_order_release);
+    }
     HostThreadSlot<std::uint64_t, OwnPendingMovesSlot>::Set(OwnPendingMoves() + 1);
+}
+
+bool StorageTexture::PendingUnchangedOver(std::uint64_t since, std::uint64_t address, std::uint64_t bytes) {
+    if (pendingSerial.load(std::memory_order_acquire) == since) return true;
+    auto& log = PendingMoves();
+    std::lock_guard lock(log.mutex);
+    const auto now = pendingSerial.load(std::memory_order_relaxed);
+    if (now < since || now - since >= PendingMoveLog::Capacity) return false;
+    const auto end = address + std::max<std::uint64_t>(bytes, 1u);
+    for (std::uint64_t serial = since + 1; serial <= now; ++serial) {
+        const auto& entry = log.entries[serial % PendingMoveLog::Capacity];
+        if (entry.serial != serial || (entry.begin < end && entry.end > address)) return false;
+    }
+    return true;
+}
+
+void StorageTexture::bumpPendingOwn() const {
+    BumpPendingSerial(descriptor.baseAddress, guestBytes);
+    if (descriptor.dccAddress != 0) BumpPendingSerial(descriptor.dccAddress, DccKeyBytes(guestBytes));
 }
 
 bool StorageTexture::ScanPending(std::span<PendingQuery> queries) {
@@ -8305,7 +8356,11 @@ std::size_t StorageTexture::DiscardPendingCovered(std::span<const std::pair<std:
         }
         ++it;
     }
-    if (discarded != 0) BumpPendingSerial();
+    if (discarded != 0) {
+        for (const auto& [begin, end] : ranges) {
+            if (end > begin) BumpPendingSerial(begin, end - begin);
+        }
+    }
     return discarded;
 }
 
@@ -8354,7 +8409,7 @@ std::size_t StorageTexture::DiscardPendingInside(std::uint64_t address, std::siz
             ++it;
         }
     }
-    if (discarded != 0) BumpPendingSerial();
+    if (discarded != 0) BumpPendingSerial(address, bytes);
     return discarded;
 }
 
@@ -8536,7 +8591,7 @@ bool StorageTexture::clearByKeysFill(DccKeys keys, std::uint8_t key) {
         if (dirty) {
             dirty = false;
             pending.textures.remove(this);
-            BumpPendingSerial();
+            bumpPendingOwn();
         }
     }
     const auto commands = recorder->Commands(PassBreak::Metadata);
@@ -10298,7 +10353,7 @@ StorageTexture::~StorageTexture() {
         if (dirty) {
             dirty = false;
             pending.textures.remove(this);
-            BumpPendingSerial();
+            bumpPendingOwn();
             static std::atomic<int> reports{0};
             if (reports.fetch_add(1) < 4) std::fprintf(stderr, "[gpu] storage image 0x%llx destroyed with GPU results pending\n", static_cast<unsigned long long>(descriptor.baseAddress));
         }
