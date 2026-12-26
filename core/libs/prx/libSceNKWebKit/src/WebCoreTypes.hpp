@@ -249,7 +249,7 @@ struct ViewportAttributes {
     float userScalable;
     float orientation;
     float shrinkToFit;
-    ViewportFit viewportFit;
+    ViewportFit613 viewportFit;
 };
 
 template<typename TViewportFit>

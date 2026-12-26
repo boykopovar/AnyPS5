@@ -221,7 +221,7 @@ ViewportAttributes Resolve(const ViewportArguments& args, const FloatSize& initi
     result.userScalable = args.userZoom;
     result.orientation = args.orientation;
     result.shrinkToFit = args.shrinkToFit;
-    result.viewportFit = args.viewportFit;
+    result.viewportFit = static_cast<ViewportFit613>(args.viewportFit);
 
     return result;
 }

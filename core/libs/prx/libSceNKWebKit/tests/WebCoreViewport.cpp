@@ -47,7 +47,7 @@ static void TestImplicit() {
     Require(r.userScalable == -1.0f);
     Require(r.orientation == -1.0f);
     Require(r.shrinkToFit == -1.0f);
-    Require(r.viewportFit == WebCore::ViewportFit::Auto);
+    Require(r.viewportFit == WebCore::ViewportFit613::Auto);
 
     WebCore::ViewportArguments wide = Args(WebCore::ViewportArguments::Implicit);
     wide.width = 20000.0f;
@@ -352,7 +352,7 @@ static void TestPassThrough() {
     Require(r.userScalable == 0.0f);
     Require(r.orientation == 2.0f);
     Require(r.shrinkToFit == 3.0f);
-    Require(r.viewportFit == WebCore::ViewportFit::Cover);
+    Require(r.viewportFit == WebCore::ViewportFit613::Cover);
 }
 
 static void TestRestrictMinimumScale() {
