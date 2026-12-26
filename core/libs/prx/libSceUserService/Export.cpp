@@ -514,8 +514,9 @@ int APS5_VABI sceUserServiceGetUserName(int user_id, char* name, size_t size) {
  if (size > (1ULL << 47)) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
  }
+ const std::string_view configured = index == 0 ? UserServiceUserName(__func__) : std::string_view(USER_SERVICE_USER_NAMES[index]);
  std::array<char, 256> chunk{};
- std::strncpy(chunk.data(), USER_SERVICE_USER_NAMES[index], std::min(size, chunk.size()));
+ std::memcpy(chunk.data(), configured.data(), configured.size());
  const int savedErrno = errno;
  std::size_t offset = 0;
  while (offset < size) {
@@ -673,9 +674,7 @@ int APS5_VABI sceUserServiceGetUserColor(int user_id, int* color) {
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(color, &userColor, sizeof(userColor));
  errno = savedErrno;
- if (!copied) {
-  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
- }
+ if (!copied) GuestFault_nid_no_patch(__func__);
  return USER_SERVICE_OK;
 }
 

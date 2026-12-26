@@ -1,4 +1,6 @@
 import argparse
+import errno
+import io
 import os
 import re
 import shutil
@@ -129,6 +131,32 @@ def find_objdump(value):
     return found
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="fail when a module imports the GCC emulated TLS helper")
     parser.add_argument("directory", nargs="?", type=Path, default=Path("build/core/libs/libs"))
@@ -137,26 +165,24 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         objdump = find_objdump(args.objdump)
-        importers = {module.name: dll for module in pe_modules(args.directory) if (dll := module_imports(module, objdump))}
+        modules = pe_modules(args.directory)
+        importers = {module.name: dll for module in modules if (dll := module_imports(module, objdump))}
     except (OSError, RuntimeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     if args.print_allowed:
-        print("ALLOWED = {")
-        for name in sorted(importers):
-            print(f'    "{name}",')
-        print("}")
+        write_stdout("ALLOWED = {\n" + "".join(f'    "{name}",\n' for name in sorted(importers)) + "}\n")
         return 0
     new = sorted(set(importers) - ALLOWED)
-    stale = sorted(ALLOWED - set(importers))
+    stale = sorted(ALLOWED & {module.name for module in modules} - set(importers))
     for name in new:
         print(f"{name} imports {SYMBOL} from {importers[name]}", file=sys.stderr)
     if stale:
-        print(f"note: allow-listed modules that no longer import {SYMBOL}: {', '.join(stale)}")
+        write_stdout(f"note: allow-listed modules that no longer import {SYMBOL}: {', '.join(stale)}\n")
     if new:
         print(f"error: {len(new)} module(s) import {SYMBOL} and are not allow-listed", file=sys.stderr)
         return 1
-    print(f"{len(importers)} module(s) import {SYMBOL}; all are allow-listed")
+    write_stdout(f"{len(importers)} module(s) import {SYMBOL}; all are allow-listed\n")
     return 0
 
 

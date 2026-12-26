@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
+#include <array>
 #include <cstdlib>
 #include <cstring>
 
@@ -102,7 +103,7 @@ bool Driver::validateSkipVerify() {
 }
 
 std::uint32_t Driver::writeEvidenceAfter() {
-    static const std::uint32_t value = [] { const char* text = std::getenv("APS5_WRITE_EVIDENCE_AFTER"); return text ? static_cast<std::uint32_t>(std::atoi(text)) : 4u; }();
+    static const std::uint32_t value = [] { const char* text = std::getenv("APS5_WRITE_EVIDENCE_AFTER"); return text ? static_cast<std::uint32_t>(std::atoi(text)) : 0u; }();
     return value;
 }
 
@@ -124,6 +125,7 @@ bool Driver::traceCapSync() {
 void Driver::observeDword(std::uint64_t address, bool unchanged) {
     if (!writeEvidenceEnabled()) return;
     (unchanged ? observedUnchanged : observedChanged).fetch_add(1, std::memory_order_relaxed);
+    if (writeEvidenceAfter() == 0) return;
     std::lock_guard lock(writtenBuffersMutex);
     if (dwordEvidence.size() >= DwordEvidenceEntries && !dwordEvidence.contains(address)) dwordEvidence.clear();
     auto& evidence = dwordEvidence[address];
@@ -201,6 +203,10 @@ ShaderMemory::PendingWrite Driver::classifyPendingWrite(std::uint64_t address, s
         }
         return knownValueVerify() ? Policy::VerifyKnownValue : Policy::KnownValue;
     }
+    if (writeEvidenceAfter() == 0) {
+        reason = &ValidateCounters::syncedEvidence;
+        return Policy::Sync;
+    }
     {
         std::lock_guard lock(writtenBuffersMutex);
         for (std::uint64_t dword = first; dword < limit; dword += 4) {
@@ -222,18 +228,10 @@ ShaderMemory::PendingWrite Driver::classifyPendingWrite(std::uint64_t address, s
     return validateSkipVerify() ? Policy::VerifyRaw : Policy::Raw;
 }
 
-namespace {
-
-bool checksQueuedWrites() {
-    return DrawPipeline::Active() || DrawFinisher::OnFinisherThread();
-}
-
-}
-
 ShaderMemory::PendingWrite Driver::queryPendingWrite(std::uint64_t address, std::size_t bytes, std::span<std::byte> known) {
     using Policy = ShaderMemory::PendingWrite;
     auto queued = DrawPipeline::QueuedWrite::None;
-    if (checksQueuedWrites()) {
+    if (DrawPipeline::ReadsBehindQueue()) {
         auto& pipeline = DrawPipeline::Queue0();
         if (pipeline.Busy()) queued = pipeline.StoredBytes(address, bytes, known.size() == bytes ? known : std::span<std::byte>{});
         if (queued == DrawPipeline::QueuedWrite::Stored && known.size() == bytes) {
@@ -241,7 +239,10 @@ ShaderMemory::PendingWrite Driver::queryPendingWrite(std::uint64_t address, std:
             pipeline.Drain(DrawPipeline::DrainReason::Capture, 0x100, "known_value_verify");
             return Policy::VerifyKnownValue;
         }
-        if (queued == DrawPipeline::QueuedWrite::Unknown) pipeline.Drain(DrawPipeline::DrainReason::Capture, 0x100, "unknown_write");
+        if (queued == DrawPipeline::QueuedWrite::Unknown) {
+            const std::array<DrawPipeline::Range, 1> range{{{address, address + bytes}}};
+            pipeline.DrainWrites(range, DrawPipeline::DrainReason::Capture, 0x100, "unknown_write");
+        }
     }
     std::uint64_t ValidateCounters::*reason = nullptr;
     PendingView pending;
@@ -256,7 +257,7 @@ ShaderMemory::PendingWrite Driver::queryPendingWrite(std::uint64_t address, std:
 }
 
 ShaderMemory::PendingWrite Driver::QueryPendingSpan(std::uint64_t address, std::size_t bytes, std::span<std::byte> known) {
-    if (checksQueuedWrites()) {
+    if (DrawPipeline::ReadsBehindQueue()) {
         auto& pipeline = DrawPipeline::Queue0();
         if (pipeline.Busy() && pipeline.Overlaps(address, bytes)) return ShaderMemory::PendingWrite::Sync;
     }

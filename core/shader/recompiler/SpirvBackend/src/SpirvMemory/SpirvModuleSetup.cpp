@@ -426,6 +426,12 @@ void DefineModule(SpirvEmitterState& state) {
         state.module.EmitCapability(spv::CapabilityInt64);
         state.module.EmitCapability(spv::CapabilityInt64Atomics);
     }
+    if (state.requirements.ldsSharedInt64Atomics) {
+        state.module.EmitCapability(spv::CapabilityInt64);
+        state.module.EmitCapability(spv::CapabilityInt64Atomics);
+        state.module.EmitCapability(spv::CapabilityWorkgroupMemoryExplicitLayoutKHR);
+        state.module.EmitExtension("SPV_KHR_workgroup_memory_explicit_layout");
+    }
     if (state.requirements.narrowImageAtomicLocks) {
         for (const auto capability : {spv::CapabilityStorageImageReadWithoutFormat, spv::CapabilityStorageImageWriteWithoutFormat}) {
             if (std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(capability)) == state.supportedCapabilities.end()) {
@@ -527,10 +533,7 @@ void DefineModule(SpirvEmitterState& state) {
         }
         state.module.EmitCapability(spv::CapabilityFloat64);
         state.module.AddExecutionMode(state.mainFunc, spv::ExecutionModeSignedZeroInfNanPreserve, 64u);
-        if (state.float64DenormPreserve) {
-            state.module.EmitCapability(spv::CapabilityDenormPreserve);
-            state.module.AddExecutionMode(state.mainFunc, spv::ExecutionModeDenormPreserve, 64u);
-        }
+        if (state.float64DenormPreserve) EmitF64DenormPreserve(state);
     }
     if (const auto* workgroup = ShaderWorkgroupInput(state)) {
         const auto local = WorkgroupLocalSize(state, *workgroup);

@@ -8,7 +8,7 @@ Werkzeug zur automatischen Portierung ausführbarer Dateien auf Linux und Window
 
 Enthält einen [Relinker](../../../core/relinker), der die ausführbare Datei in das native Format des Zielsystems umwandelt, sowie Implementierungen der [System-prx-Bibliotheken](../../../core/libs/prx), die sich für dynamisches Linken eignen. Keine Emulation und kein separater Laufzeitprozess.
 
-[**Discord**](https://discord.gg/x9naWVzC6A), [Verwendung](../../user/USAGE.md), [Build-Anleitung](../../dev/BUILD.md), [Architektur](../../dev/ARCHITECTURE.md), [Technische Schulden des Projekts](../../dev/TechnicalDebt.md), [Code-Stil-Konventionen](../../dev/CONVENTIONS.md), [Mitwirken](../../../CONTRIBUTING.md)
+[**Discord**](https://discord.gg/x9naWVzC6A), [Verwendung](USAGE.md), [Build-Anleitung](../../dev/BUILD.md), [Architektur](../../dev/ARCHITECTURE.md), [Technische Schulden des Projekts](../../dev/TechnicalDebt.md), [Code-Stil-Konventionen](../../dev/CONVENTIONS.md), [Mitwirken](../../../CONTRIBUTING.md)
 
 [**Entwicklungsschwerpunkte**](../../dev/ProjectDirection.md) - [Vergleich der Grafik-Backends](https://github.com/boykopovar/AnyPS5/discussions/32098), Tests
 
@@ -46,7 +46,7 @@ Das Beispiel zeigt einen Abbruch vor dem ersten Bild. Starte `python tools/diagn
 
 ## Eingabezuordnung
 
-Von SDL zugeordnete Gamecontroller werden unterstützt, einschließlich Analogsticks und Trigger. Tastatur- und Maussteuerung lassen sich über eine Datei `anyps5-input.ini` konfigurieren. Die unterstützten Geräte und das Konfigurationsformat sind unter [Eingabezuordnung](../../user/INPUT_MAPPING.md) beschrieben.
+Von SDL zugeordnete Gamecontroller werden unterstützt, einschließlich Analogsticks und Trigger. Tastatur- und Maussteuerung lassen sich über eine Datei `anyps5-input.ini` konfigurieren. Die unterstützten Geräte und das Konfigurationsformat sind unter [Eingabezuordnung](INPUT_MAPPING.md) beschrieben.
 
 ## Haftungsausschluss
 

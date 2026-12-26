@@ -165,7 +165,7 @@ def package(platform, build, output, version):
         raise RuntimeError(f"Missing patched libraries: {', '.join(sorted(missing))}")
     executable = "relinker.exe" if platform == "windows" else "relinker"
     files = [library for library in libraries if library.name in expected]
-    licenses = []
+    licenses = [(ROOT / "LICENSE", "libs/LICENSE")]
     if "libSceJemspace.prx" in expected:
         licenses.append((ROOT / "3rdparty/jemalloc/COPYING", "libs/licenses/jemalloc.txt"))
     if "libSceAgcDriver.prx" in expected:

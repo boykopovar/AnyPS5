@@ -10,6 +10,7 @@
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <stop_token>
 #include <syncstream>
 
 namespace {
@@ -22,7 +23,8 @@ static_assert(sizeof(Header) == 32);
 constexpr std::streamoff MaxJournalBytes = 1024ll * 1024 * 1024;
 
 void StageJournal(std::istream& input, const Header& header, std::streamoff size, const std::filesystem::path& directory) {
-    const auto staging = directory / "pipelines.journal.tmp";
+    const auto name = ShaderRecompiler::ShaderDiskCache::PipelineJournalName();
+    const auto staging = directory / (name + ".tmp");
     try {
         std::ofstream output(staging, std::ios::binary);
         if (!output.write(reinterpret_cast<const char*>(&header), sizeof(header))) throw std::runtime_error("could not write staged journal");
@@ -36,7 +38,7 @@ void StageJournal(std::istream& input, const Header& header, std::streamoff size
         if (input.peek() != std::char_traits<char>::eof() || !input.eof() || input.bad()) throw std::runtime_error("journal size changed or read failed");
         output.close();
         if (!output) throw std::runtime_error("could not write staged journal");
-        std::filesystem::rename(staging, directory / "pipelines.journal");
+        std::filesystem::rename(staging, directory / name);
     } catch (...) {
         std::error_code error;
         std::filesystem::remove(staging, error);
@@ -69,6 +71,8 @@ const char* ReplayStatusName(AgcDriver::Graphics::ComputePipelineReplayStatus st
     case AgcDriver::Graphics::ComputePipelineReplayStatus::Built: return "built";
     case AgcDriver::Graphics::ComputePipelineReplayStatus::Present: return "present";
     case AgcDriver::Graphics::ComputePipelineReplayStatus::MemoryRefused: return "memory_refused";
+    case AgcDriver::Graphics::ComputePipelineReplayStatus::Cancelled: return "cancelled";
+    case AgcDriver::Graphics::ComputePipelineReplayStatus::Skipped: return "skipped";
     }
     return "unknown";
 }
@@ -142,7 +146,7 @@ int run(int argc, TChar** argv) {
         discardUnstagedCache = false;
         {
             auto replay = AgcDriver::Graphics::StartPipelineJournalReplay(device->graphicsContext(), header.device,
-                {[&](const ShaderRecompiler::RecompileResult& shader, bool push) {
+                {[&](const ShaderRecompiler::RecompileResult& shader, bool push, std::stop_token stop) {
                     const auto hash = shader.spirv.ContentHash();
                     const auto identity = shader.Identity();
                     const auto write = [&](const char* event, double elapsed, const char* status) {
@@ -158,7 +162,7 @@ int run(int argc, TChar** argv) {
                     const auto started = std::chrono::steady_clock::now();
                     write("compute_begin", 0, "started");
                     try {
-                        const auto status = device->ReplayComputePipeline(shader, push);
+                        const auto status = device->ReplayComputePipeline(shader, push, stop);
                         write("compute_end", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), ReplayStatusName(status));
                         return status;
                     } catch (...) {

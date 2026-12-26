@@ -261,7 +261,7 @@ int validateCommonOptParam(const void* optParam) {
     if ((reinterpret_cast<std::uintptr_t>(optParam) & 7u) != 0) return ULT_ERROR_ALIGNMENT;
     UltCommonOptParam value;
     if (!GuestCopyIn_nid_no_patch(&value, optParam, sizeof(value))) return ULT_ERROR_NULL;
-    if (value.header[0] != 0x6C696275 || value.header[1] != 0x6C746D61 || value.header[2] != 0x67696300) return ULT_ERROR_INVALID;
+    if (!std::equal(UltOptParamHeader.begin(), UltOptParamHeader.end(), value.header)) return ULT_ERROR_INVALID;
     if (std::any_of(std::begin(value.reserved), std::end(value.reserved), [](std::uint8_t byte) { return byte != 0; })) return ULT_ERROR_INVALID;
     return ULT_OK;
 }
@@ -597,23 +597,19 @@ int APS5_VABI sceUltMutexOptParamInitialize(UltMutexOptParam* optParam, std::uin
 }
 
 int APS5_VABI sceUltSemaphoreOptParamInitialize(UltOptParam* optParam, std::uint32_t buildVersion) {
-    (void)buildVersion;
-    return InitializeOptParam(optParam);
+    return InitializeCommonOptParam(optParam, buildVersion);
 }
 
 int APS5_VABI sceUltQueueOptParamInitialize(UltOptParam* optParam, std::uint32_t buildVersion) {
-    (void)buildVersion;
-    return InitializeOptParam(optParam);
+    return InitializeCommonOptParam(optParam, buildVersion);
 }
 
 int APS5_VABI sceUltQueueDataResourcePoolOptParamInitialize(UltOptParam* optParam, std::uint32_t buildVersion) {
-    (void)buildVersion;
-    return InitializeOptParam(optParam);
+    return InitializeCommonOptParam(optParam, buildVersion);
 }
 
 int APS5_VABI sceUltWaitingQueueResourcePoolOptParamInitialize(UltOptParam* optParam, std::uint32_t buildVersion) {
-    (void)buildVersion;
-    return InitializeOptParam(optParam);
+    return InitializeCommonOptParam(optParam, buildVersion);
 }
 
 int APS5_VABI sceUltUlthreadOptParamInitialize(UltOptParam* optParam, std::uint32_t buildVersion) {
@@ -995,8 +991,14 @@ int APS5_VABI sceUltQueueDataResourcePoolCreate(void* pool, const char* name, st
     state->_waitingPool = waitingQueueResourcePool;
     state->_workArea = workArea;
     if (!CopyUltName(state->_name, name)) return ULT_ERROR_NULL;
-    state->_data.resize(numData * dataSize);
-    state->_next.resize(numData);
+    try {
+        state->_data.resize(numData * dataSize);
+        state->_next.resize(numData);
+    } catch (const std::length_error&) {
+        return ULT_ERROR_RANGE;
+    } catch (const std::bad_alloc&) {
+        return ULT_ERROR_RANGE;
+    }
     for (std::uint32_t slot = 0; slot < numData; ++slot) {
         state->_next[slot] = slot + 1u < numData ? slot + 1u : UINT32_MAX;
     }

@@ -282,6 +282,7 @@ void TestErrorQueue() {
     RequireQueue(Conf(83, "ASN1:OID:bogus"), {0x0dfff0b7, 0x22fff074});
     RequireQueue(Conf(83, "ASN1:OBJECT:undefined"), {0x0dfff0b7, 0x22fff074});
     RequireQueue(Conf(83, "ASN1:  OID:UNDEF"), {0x0dfff0b7, 0x22fff074});
+    RequireQueue(Conf(748, "bogus"), {0x22fff064});
     RequireQueue(Conf(126, "undefined"), {0x22fff06e});
     RequireQueue(Conf(126, "serverAuth,UNDEF"), {0x22fff06e});
     RequireQueue(Conf(126, "serverAuth:undefined"), {0x22fff06e});
@@ -412,6 +413,19 @@ void TestPlain() {
     CheckValue(Conf(126, "serverAuth, L"), 126, 0,
         {0x30, 0x0f, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01, 0x06, 0x03, 0x55, 0x04, 0x07});
     CheckValue(Conf(71, " client "), 71, 0, {0x03, 0x02, 0x07, 0x80});
+    const char* const ia5 = "example.test";
+    std::vector<unsigned char> ia5Expected{0x16, 12};
+    ia5Expected.insert(ia5Expected.end(), ia5, ia5 + 12);
+    for (const int nid : {72, 73, 74, 75, 76, 77, 78})
+        CheckValue(Conf(nid, ia5), nid, 0, ia5Expected);
+    CheckValue(Conf(72, "critical,example"), 72, 1, {0x16, 0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e'});
+    CheckValue(Conf(82, "0102"), 82, 0, {0x04, 0x02, 0x01, 0x02});
+    CheckValue(Conf(82, "01:02:ff"), 82, 0, {0x04, 0x03, 0x01, 0x02, 0xff});
+    CheckValue(Conf(82, "critical,00"), 82, 1, {0x04, 0x01, 0x00});
+    CheckValue(Conf(748, "3"), 748, 0, {0x02, 0x01, 0x03});
+    CheckValue(Conf(748, "-5"), 748, 0, {0x02, 0x01, 0xfb});
+    CheckValue(Conf(748, "0x10"), 748, 0, {0x02, 0x01, 0x10});
+    CheckValue(Conf(748, "0"), 748, 0, {0x02, 0x01, 0x00});
 }
 
 void TestPlainLineBreaks() {
@@ -440,7 +454,10 @@ void TestPlainFailures() {
     Require(Conf(83, "@section") == nullptr);
     RequireNotImplemented([] { Conf(83, "@section", reinterpret_cast<void*>(1)); });
     RequireNotImplemented([] { Conf(87, "CA:TRUE"); });
-    RequireNotImplemented([] { Conf(82, "0102"); });
+    Require(Conf(82, "0") == nullptr);
+    Require(Conf(82, "0G") == nullptr);
+    RequireNotImplemented([] { Conf(82, "hash"); });
+    RequireNotImplemented([] { Conf(82, "critical,hash"); });
     Require(allocations.empty());
 }
 

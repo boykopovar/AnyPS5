@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
@@ -10,15 +11,20 @@
 #endif
 #include <windows.h>
 #endif
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -55,7 +61,7 @@ constexpr std::size_t ShiftedCalleeOffset = 0x1f800;
 constexpr std::uint32_t FirstTargets = 40;
 constexpr std::uint32_t DisjointTargets = 60;
 
-enum class Mode { Loop, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TableSequence, TargetsAt, TargetsOver, WrittenBefore };
+enum class Mode { Loop, TwoSites, TwoSitesFar, TwoSitesScc, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TableSequence, TargetsAt, TargetsOver, WrittenBefore };
 
 struct Callee {
     std::vector<std::uint32_t> code;
@@ -79,6 +85,22 @@ std::vector<std::uint32_t> LoopCaller(bool loops) {
     if (!loops) code.push_back(0xbf8a0000u);
     code.push_back(0xbf810000u);
     return code;
+}
+
+std::vector<std::uint32_t> TwoSiteCaller() {
+    return {0x8f15860eu, 0x4a060015u, 0x34040682u, 0xe0301000u, 0x80000102u, 0xbf8c3f70u, 0xbeaa047eu, 0xbe960380u, 0x8f148416u, 0xf4080406u, 0xfa000270u, 0xbf8cc07fu, 0xf4280208u, 0x28000000u, 0xbf8cc07fu, 0xbe8e0308u, 0xbe8f0309u, 0xbe8e210eu, 0x80168116u, 0x8f148416u, 0xf4080406u, 0xfa000270u, 0xbf8cc07fu, 0xf4280208u, 0x28000000u, 0xbf8cc07fu, 0xbe8e0308u, 0xbe8f0309u, 0xbe8e210eu, 0xbefe042au, 0xe0701000u, 0x80010102u, 0xbf810000u};
+}
+
+std::vector<std::uint32_t> TwoSiteFarCaller() {
+    auto caller = TwoSiteCaller();
+    caller.insert(std::find(caller.begin(), caller.end(), 0xbefe042au), 33000u, 0xbf800000u);
+    return caller;
+}
+
+std::vector<std::uint32_t> TwoSiteSccCaller() {
+    auto caller = TwoSiteCaller();
+    caller.insert(std::find(caller.begin(), caller.end(), 0xbe8e210eu) + 1, 0xbf850000u);
+    return caller;
 }
 
 std::uint32_t Served(std::uint32_t value, std::uint32_t callee) {
@@ -171,6 +193,9 @@ std::vector<std::vector<std::uint64_t>> TableStages(Mode mode, const std::array<
     };
     switch (mode) {
         case Mode::Loop:
+        case Mode::TwoSites:
+        case Mode::TwoSitesFar:
+        case Mode::TwoSitesScc:
             for (std::uint32_t entry = 0; entry < Lanes; ++entry) entries.push_back(targets[entry % 3u]);
             break;
         case Mode::Wide:
@@ -230,15 +255,45 @@ std::vector<std::vector<std::uint64_t>> TableStages(Mode mode, const std::array<
 void WriteGuest(std::uint64_t address, std::span<const std::byte> bytes) {
     AgcDriver::GuestMemory::Write(address, bytes);
 }
+
+class HeldBackgroundSlot {
+public:
+    explicit HeldBackgroundSlot(VkDriverId driver) {
+        std::jthread holder([this, driver](std::stop_token stop) {
+            const AgcDriver::CompileBudget::Hold hold(AgcDriver::BackgroundCompileBudget(driver), 1);
+            active.store(true);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+            while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            expired.store(!stop.stop_requested());
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!active.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Require(active.load(), "the test did not take the background compile slot");
+        worker = std::move(holder);
+    }
+
+    bool Expired() const { return expired.load(); }
+
+private:
+    std::atomic<bool> active{false};
+    std::atomic<bool> expired{false};
+    std::jthread worker;
+};
+
 }
 
 int main(int argc, char** argv) {
     try {
         Mode mode = Mode::Loop;
         bool cpuRounds = false;
+        bool holdBackground = false;
         for (int index = 1; index < argc; ++index) {
             const std::string_view argument(argv[index]);
             if (argument == "--cpu-rounds") cpuRounds = true;
+            else if (argument == "--held-background") holdBackground = true;
+            else if (argument == "--two-sites") mode = Mode::TwoSites;
+            else if (argument == "--two-sites-far") mode = Mode::TwoSitesFar;
+            else if (argument == "--two-sites-scc") mode = Mode::TwoSitesScc;
             else if (argument == "--wide-table") mode = Mode::Wide;
             else if (argument == "--straight-over") mode = Mode::StraightOver;
             else if (argument == "--straight-at") mode = Mode::StraightAt;
@@ -248,15 +303,22 @@ int main(int argc, char** argv) {
             else if (argument == "--targets-at") mode = Mode::TargetsAt;
             else if (argument == "--targets-over") mode = Mode::TargetsOver;
             else if (argument == "--written-before") mode = Mode::WrittenBefore;
-            else throw std::runtime_error("usage: [--cpu-rounds] [--wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --targets-at | --targets-over | --written-before]");
+            else throw std::runtime_error("usage: [--cpu-rounds] [--two-sites | --two-sites-far | --two-sites-scc | --wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --targets-at | --targets-over | --written-before]");
         }
         const bool loops = mode != Mode::StraightOver && mode != Mode::StraightAt;
         setenv("APS5_SPLIT_TABLE_CALLS", "1", 1);
         if (cpuRounds) setenv("APS5_SPLIT_CPU_ROUNDS", "1", 1);
-        if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
+        VkDriverId driver = VK_DRIVER_ID_MAX_ENUM;
+        {
+            const auto probe = OpenVulkanTestDevice();
+            if (!probe) return VulkanTestSkipped;
+            driver = probe->DriverId();
+        }
         auto* block = NewBlock();
-        const auto caller = LoopCaller(loops);
-        std::memcpy(block + CallerOffset, caller.data(), caller.size() * sizeof(std::uint32_t));
+        const auto caller = mode == Mode::TwoSites ? TwoSiteCaller() : mode == Mode::TwoSitesFar ? TwoSiteFarCaller() : mode == Mode::TwoSitesScc ? TwoSiteSccCaller() : LoopCaller(loops);
+        const auto callerBytes = caller.size() * sizeof(std::uint32_t);
+        auto* callerBlock = callerBytes > WriterOffset ? NewBlock((callerBytes + BlockBytes - 1u) / BlockBytes * BlockBytes) : block + CallerOffset;
+        std::memcpy(callerBlock, caller.data(), callerBytes);
         std::array<std::uint64_t, 3> targets{};
         for (std::size_t index = 0; index < Callees().size(); ++index) {
             const auto offset = CalleeOffset + index * 0x100u;
@@ -288,6 +350,8 @@ int main(int argc, char** argv) {
         const auto userBlock = Address(block + UserBlockOffset);
         userData[12] = static_cast<std::uint32_t>(userBlock);
         userData[13] = static_cast<std::uint32_t>(userBlock >> 32u);
+        std::optional<HeldBackgroundSlot> held;
+        if (holdBackground) held.emplace(driver);
         for (std::size_t stage = 0; stage < stages.size(); ++stage) {
             const auto& entries = stages[stage];
             Require(entries.size() * 16u <= BlockBytes, "split table call driver: the call table does not fit its block");
@@ -317,8 +381,9 @@ int main(int argc, char** argv) {
                 AppendDispatch(packet, Address(block + WriterOffset), writerData);
                 AppendWrite(packet, Address(table + (entries.size() - 1u) * 2u), targets[0]);
             }
-            AppendDispatch(packet, Address(block + CallerOffset), userData);
+            AppendDispatch(packet, Address(callerBlock), userData);
             Submit(packet);
+            Require(!held || !held->Expired(), "the active split dispatch waited for a background compile slot");
             AgcDriver::GuestMemory::Read(Address(output), std::as_writable_bytes(std::span(output, Lanes * Groups)));
             if (mode == Mode::WrittenBefore) {
                 AgcDriver::GuestMemory::Read(Address(writerOutput), std::as_writable_bytes(std::span(writerOutput, Lanes * Groups)));
@@ -331,9 +396,10 @@ int main(int argc, char** argv) {
                 }
             }
             for (std::uint32_t index = 0; index < Lanes * Groups; ++index) {
-                if (output[index] != Expected(input[index], index, loops)) {
+                const auto wanted = mode == Mode::TwoSites || mode == Mode::TwoSitesFar || mode == Mode::TwoSitesScc ? Served(Served(input[index], 0u), 1u) : Expected(input[index], index, loops);
+                if (output[index] != wanted) {
                     char text[192];
-                    std::snprintf(text, sizeof(text), "split table call driver: table %zu of %zu: invocation %u holds 0x%08x, expected 0x%08x", stage + 1u, stages.size(), index, output[index], Expected(input[index], index, loops));
+                    std::snprintf(text, sizeof(text), "split table call driver: table %zu of %zu: invocation %u holds 0x%08x, expected 0x%08x", stage + 1u, stages.size(), index, output[index], wanted);
                     throw std::runtime_error(text);
                 }
             }

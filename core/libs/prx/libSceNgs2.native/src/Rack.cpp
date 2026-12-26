@@ -336,6 +336,7 @@ int APS5_VABI sceNgs2RackCreateWithAllocator(uintptr_t system_handle, uint32_t r
     bufferInfo.user_data = localAllocator.user_data;
     if (localAllocator.free_handler == nullptr) APS5_INVALID_ARG_EX;
     const int result = localAllocator.alloc_handler(&bufferInfo);
+    if (result < 0) return result;
     if (result != SCE_NGS2_OK) throw std::runtime_error("NGS2: the allocator handler failed with " + std::to_string(result));
     int created;
     try {

@@ -501,23 +501,8 @@ static bool WriteWideBytes(const std::string& bytes, std::FILE* native) {
 }
 
 int APS5_VABI wprintf_nid_postfix(const char16_t* format, ...) {
-    const FileStreamOperation_nid_no_patch operation(__stdoutp_nid_postfix);
-    if (!operation.Open()) { errno = 9; return -1; }
-    _Stdout_nid_postfix.Orientation(1);
-    if (!__stdoutp_nid_postfix->SwitchToWriting()) return -1;
     APS5_VA_BEGIN(format);
-    int result = -1;
-    try {
-        const std::u16string text = FormatWide(format, reinterpret_cast<VaList*>(args));
-        const std::string bytes = ToUtf8(text);
-        if (WriteWideBytes(bytes, GetNativeStream(__stdoutp_nid_postfix))) result = static_cast<int>(text.size());
-    } catch (const WideEncodingError& error) {
-        if (error.invalidSequence) errno = 86;
-    } catch (const GuestFaultError&) {
-        throw;
-    } catch (const std::exception&) {
-        errno = 22;
-    }
+    const int result = vfwprintf_nid_postfix(__stdoutp_nid_postfix, format, reinterpret_cast<VaList*>(args));
     APS5_VA_END();
     return result;
 }

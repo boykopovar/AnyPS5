@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import re
 import sys
 import unittest
@@ -381,6 +382,71 @@ class CommentTextTests(unittest.TestCase):
         self.assertIn('Nothing is closed automatically', text)
         anykyty = pr_unchanged.comment(base, "AnyKyty")
         self.assertIn("not change `AnyKyty`", anykyty)
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        api = Api([node()])
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        stream = os.fdopen(write_fd, "w", encoding="utf-8")
+        errors = io.StringIO()
+        try:
+            with patch.object(pr_unchanged.pr_labels, "gh", api), \
+                    patch.object(pr_unchanged.pr_labels, "repository", return_value="o/r"), \
+                    patch.object(pr_unchanged.time, "sleep"), \
+                    patch.object(sys, "stdout", stream), patch.object(sys, "stderr", errors):
+                code = pr_unchanged.main(["--dry-run"])
+            self.assertEqual(code, 0)
+            self.assertEqual(errors.getvalue(), "")
+        finally:
+            stream.close()
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = pr_unchanged.sys.stdout
+        try:
+            pr_unchanged.sys.stdout = None
+            pr_unchanged.write_stdout("output")
+        finally:
+            pr_unchanged.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = pr_unchanged.sys.stdout
+        try:
+            broken = BrokenPipe()
+            pr_unchanged.sys.stdout = broken
+            with patch.object(pr_unchanged.os, "open", side_effect=OSError(24, "too many open files")):
+                pr_unchanged.write_stdout("output")
+            self.assertIsNot(pr_unchanged.sys.stdout, broken)
+            pr_unchanged.sys.stdout.flush()
+        finally:
+            pr_unchanged.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = pr_unchanged.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            pr_unchanged.sys.stdout = broken
+            with patch.object(pr_unchanged.os, "open", return_value=devnull), \
+                    patch.object(pr_unchanged.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                pr_unchanged.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(pr_unchanged.sys.stdout, broken)
+            pr_unchanged.sys.stdout.flush()
+        finally:
+            pr_unchanged.sys.stdout = original
 
 
 if __name__ == "__main__":
