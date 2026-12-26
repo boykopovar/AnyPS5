@@ -36,8 +36,14 @@ def latest_ninja_outputs(log, paths, build_directory):
                         raise ValueError
                 except ValueError:
                     raise ValueError(f"{log}:{line_number}: invalid Ninja build log record") from None
-                outputs[key(output)] = {
-                    "output": output, "duration_ms": end - start,
+                normalized = key(output)
+                current = outputs.get(normalized)
+                duration = end - start
+                outputs[normalized] = {
+                    "output": output,
+                    "duration_ms": duration,
+                    "observations": 1 if current is None else current["observations"] + 1,
+                    "cumulative_duration_ms": duration if current is None else current["cumulative_duration_ms"] + duration,
                 }
     except UnicodeDecodeError as error:
         raise ValueError(f"{log}: {error}") from error
@@ -66,12 +72,15 @@ def add_ninja_timings(units, log, build_directory):
             compile_outputs.add(key)
             if key in outputs:
                 record["ninja_duration_ms"] = outputs[key]["duration_ms"]
+                record["ninja_observations"] = outputs[key]["observations"]
+                record["ninja_cumulative_duration_ms"] = outputs[key]["cumulative_duration_ms"]
     matched = compile_outputs & outputs.keys()
     return {
         "compile_outputs": len(compile_outputs),
         "matched_compile_outputs": len(matched),
         "entries_without_output": entries_without_output,
         "summed_compile_duration_ms": sum(outputs[key]["duration_ms"] for key in matched),
+        "summed_compile_cumulative_duration_ms": sum(outputs[key]["cumulative_duration_ms"] for key in matched),
         "other_outputs": [outputs[key] for key in sorted(outputs.keys() - compile_outputs)],
     }
 
