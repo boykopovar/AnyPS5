@@ -5,11 +5,12 @@ import os
 import sys
 from pathlib import Path
 
-from pad_input import BUTTONS, MAX_SEQUENCE
+from pad_input import BUTTONS, COMMAND_FILE_BYTES, MAX_SEQUENCE
 from pad_timeline import compile_timeline, load_timeline
 
 
-def preview(document, repeat=1, gap_ms=200, start_delay_ms=0, poll_interval_ms=None, button_names=False):
+def preview(document, repeat=1, gap_ms=200, start_delay_ms=0, poll_interval_ms=None, button_names=False,
+            byte_budget=False):
     if poll_interval_ms is not None and (type(poll_interval_ms) is not int or poll_interval_ms <= 0):
         raise ValueError("poll_interval_ms must be a positive integer")
     compiled = compile_timeline(document, MAX_SEQUENCE, repeat, gap_ms, start_delay_ms)
@@ -29,6 +30,10 @@ def preview(document, repeat=1, gap_ms=200, start_delay_ms=0, poll_interval_ms=N
         previous_end = at_ms + hold_ms
     result = {"preview": True, "event_count": len(events), "duration_ms": events[-1]["at_ms"] + events[-1]["hold_ms"],
               "idle_intervals": idle_intervals, "events": events}
+    if byte_budget:
+        encoded_bytes = len(compiled.encode("ascii"))
+        result["byte_budget"] = {"encoded_bytes": encoded_bytes, "remaining_bytes": COMMAND_FILE_BYTES - encoded_bytes,
+                                 "capacity_bytes": COMMAND_FILE_BYTES, "sequence_width": len(str(MAX_SEQUENCE))}
     if poll_interval_ms is not None:
         warnings = [
             {"kind": "hold", "event_index": index, "start_ms": event["at_ms"], "duration_ms": event["hold_ms"]}
@@ -56,10 +61,12 @@ def main(argv=None):
     parser.add_argument("--poll-interval-ms", type=int)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--button-names", action="store_true", help="include decoded button names alongside numeric masks")
+    parser.add_argument("--byte-budget", action="store_true", help="report encoded command bytes and remaining capacity")
     args = parser.parse_args(argv)
     try:
         document = load_timeline(args.timeline)
-        result = preview(document, args.repeat, args.gap_ms, args.start_delay_ms, args.poll_interval_ms, args.button_names)
+        result = preview(document, args.repeat, args.gap_ms, args.start_delay_ms, args.poll_interval_ms,
+                         args.button_names, args.byte_budget)
     except OSError as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
     except (ValueError, RecursionError) as error:
@@ -86,6 +93,10 @@ def main(argv=None):
                         lines.append(f"idle [{warning['start_ms']}, {end}) ms: {warning['duration_ms']} ms")
             else:
                 lines.append("No holds or idle intervals are shorter than the poll interval.")
+        if args.byte_budget:
+            budget = result["byte_budget"]
+            lines.append(f"Command bytes: {budget['encoded_bytes']} used, {budget['remaining_bytes']} remaining "
+                         f"of {budget['capacity_bytes']} (sequence width: {budget['sequence_width']} digits).")
         output = "\n".join(lines) + "\n"
     try:
         sys.stdout.write(output)
