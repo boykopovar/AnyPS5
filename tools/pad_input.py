@@ -134,6 +134,16 @@ def replace_command(temporary, path):
             raise
 
 
+def format_pulse(sequence, mask, hold_ms, sticks=None, touch=None):
+    fields = [sequence, mask, hold_ms]
+    if sticks is not None:
+        fields.extend(sticks)
+    line = " ".join(map(str, fields))
+    if touch is not None:
+        line += " touch(" + ",".join(map(str, touch)) + ")"
+    return line
+
+
 def button_mask(value):
     names = value.split("+")
     if any(name not in BUTTONS for name in names) or ("release" in names and len(names) > 1) or len(set(names)) != len(names):
@@ -202,11 +212,15 @@ def main(argv=None):
         parser.error(f"directory does not exist: {args.path.parent}")
     if not 1 <= args.hold_ms <= 5000:
         parser.error("--hold-ms must be between 1 and 5000")
-    touch = ""
+    touch = None
+    touch_summary = ""
     if args.touch is not None:
         if any(not 0 <= value <= limit for value, limit in zip(args.touch, (1919, 1079, 127, 1))):
             parser.error("--touch requires X 0..1919, Y 0..1079, ID 0..127, ACTIVE 0 or 1")
-        touch = " touch(" + ",".join(str(value) for value in args.touch) + ")"
+        touch = args.touch
+        x, y, contact_id, active = args.touch
+        touch_summary = f" with touch contact {contact_id} at ({x}, {y}) {'active' if active else 'lifted'}"
+    axes = None
     sticks = ""
     if args.left_stick is not None or args.right_stick is not None:
         axes = (args.left_stick or [128, 128]) + (args.right_stick or [128, 128])
@@ -231,12 +245,12 @@ def main(argv=None):
                 if os.geteuid() == 0:
                     os.fchown(output.fileno(), metadata.st_uid, metadata.st_gid)
                 os.fchmod(output.fileno(), stat.S_IMODE(metadata.st_mode))
-            output.write(f"{sequence} {mask} {args.hold_ms}{sticks}{touch}\n")
+            output.write(format_pulse(sequence, mask, args.hold_ms, axes, touch) + "\n")
         replace_command(temporary, args.path)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
-    write_stdout(f"Queued {args.button}{' with sticks' + sticks if sticks else ''} for {args.hold_ms} ms in {args.path}\n")
+    write_stdout(f"Queued {args.button}{' with sticks' + sticks if sticks else ''} for {args.hold_ms} ms{touch_summary} in {args.path}\n")
     return 0
 
 
