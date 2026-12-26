@@ -1735,6 +1735,181 @@ void testUntypedResultsAtTheBoundAreRejected() {
     check(!normalizedOrEmpty(module, "an OpTypeVoid at bound - 1 was not normalized").empty(), "an OpTypeVoid at bound - 1 was rejected");
 }
 
+enum class CoherentLoadCase { NoStore, DeadStore, LiveStore, DeadIndexStore, LiveIndexStore, PhysicalStore, LoopLoad, NestedLoopLoad };
+
+std::vector<std::uint32_t> coherentLoadModule(CoherentLoadCase shape, std::uint32_t& plain, std::uint32_t& coherent) {
+    SpirvModule module;
+    module.EmitCapability(spv::CapabilityShader);
+    module.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
+    const auto voidType = module.Type(spv::OpTypeVoid);
+    const auto boolType = module.Type(spv::OpTypeBool);
+    const auto wordType = module.Type(spv::OpTypeInt, 32u, 0u);
+    const auto longType = module.Type(spv::OpTypeInt, 64u, 0u);
+    const auto runtimeArray = module.Type(spv::OpTypeRuntimeArray, wordType);
+    const auto block = module.Type(spv::OpTypeStruct, runtimeArray);
+    module.AddAnnotation(spv::OpDecorate, block, spv::DecorationBlock);
+    module.AddAnnotation(spv::OpMemberDecorate, block, 0u, spv::DecorationOffset, 0u);
+    const auto two = module.Constant(spv::OpConstant, wordType, 2u);
+    const auto blocks = module.Type(spv::OpTypeArray, block, two);
+    const auto blocksPointer = module.Type(spv::OpTypePointer, spv::StorageClassStorageBuffer, blocks);
+    const auto blockPointer = module.Type(spv::OpTypePointer, spv::StorageClassStorageBuffer, block);
+    const auto wordPointer = module.Type(spv::OpTypePointer, spv::StorageClassStorageBuffer, wordType);
+    const auto physicalPointer = module.Type(spv::OpTypePointer, spv::StorageClassPhysicalStorageBuffer, wordType);
+    const auto privateWord = module.Type(spv::OpTypePointer, spv::StorageClassPrivate, wordType);
+    const auto privateBool = module.Type(spv::OpTypePointer, spv::StorageClassPrivate, boolType);
+    plain = module.DefineGlobalVariable(blocksPointer, spv::StorageClassStorageBuffer);
+    coherent = module.DefineGlobalVariable(blocksPointer, spv::StorageClassStorageBuffer);
+    for (const auto variable : {plain, coherent}) {
+        module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationDescriptorSet, 1u);
+        module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationBinding, 65u);
+        module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationAliased);
+    }
+    module.AddAnnotation(spv::OpDecorate, coherent, spv::DecorationCoherent);
+    const auto output = module.DefineGlobalVariable(privateWord, spv::StorageClassPrivate);
+    const auto flag = module.DefineGlobalVariable(privateBool, spv::StorageClassPrivate);
+    const auto zero = module.Constant(spv::OpConstant, wordType, 0u);
+    const auto one = module.Constant(spv::OpConstant, wordType, 1u);
+    const auto outside = module.Constant(spv::OpConstant, wordType, 0xffffffffu);
+    const auto falseValue = module.Constant(spv::OpConstantFalse, boolType);
+    const auto address = module.Constant(spv::OpConstant, longType, 0x10000u, 0u);
+    const auto mainId = module.AllocateId();
+    module.EmitEntryPoint(spv::ExecutionModelGLCompute, mainId, "main", {});
+    module.AddExecutionMode(mainId, spv::ExecutionModeLocalSize, 1u, 1u, 1u);
+    module.AddFunction(spv::OpFunction, voidType, mainId, spv::FunctionControlMaskNone, module.Type(spv::OpTypeFunction, voidType));
+    module.AddFunction(spv::OpLabel, module.AllocateId());
+    const auto unknown = module.AllocateId();
+    module.AddFunction(spv::OpLoad, boolType, unknown, flag);
+    const auto element = [&](std::uint32_t slot, std::uint32_t index) {
+        const auto chain = module.AllocateId();
+        module.AddFunction(spv::OpAccessChain, blockPointer, chain, coherent, slot);
+        const auto word = module.AllocateId();
+        module.AddFunction(spv::OpAccessChain, wordPointer, word, chain, zero, index);
+        return word;
+    };
+    const auto load = [&] {
+        const auto value = module.AllocateId();
+        module.AddFunction(spv::OpLoad, wordType, value, element(zero, zero), spv::MemoryAccessVolatileMask);
+        module.AddFunction(spv::OpStore, output, value);
+    };
+    if (shape == CoherentLoadCase::LoopLoad) {
+        const auto header = module.AllocateId();
+        const auto body = module.AllocateId();
+        const auto next = module.AllocateId();
+        const auto merge = module.AllocateId();
+        module.AddFunction(spv::OpBranch, header);
+        module.AddFunction(spv::OpLabel, header);
+        module.AddFunction(spv::OpLoopMerge, merge, next, spv::LoopControlMaskNone);
+        module.AddFunction(spv::OpBranch, body);
+        module.AddFunction(spv::OpLabel, body);
+        load();
+        module.AddFunction(spv::OpBranch, next);
+        module.AddFunction(spv::OpLabel, next);
+        module.AddFunction(spv::OpBranchConditional, unknown, header, merge);
+        module.AddFunction(spv::OpLabel, merge);
+    } else if (shape == CoherentLoadCase::NestedLoopLoad) {
+        const auto innerHeader = module.AllocateId();
+        const auto innerNext = module.AllocateId();
+        const auto innerMerge = module.AllocateId();
+        const auto outerHeader = module.AllocateId();
+        const auto outerNext = module.AllocateId();
+        const auto outerMerge = module.AllocateId();
+        module.AddFunction(spv::OpBranch, outerHeader);
+        module.AddFunction(spv::OpLabel, outerHeader);
+        module.AddFunction(spv::OpLoopMerge, outerMerge, outerNext, spv::LoopControlMaskNone);
+        module.AddFunction(spv::OpBranch, innerHeader);
+        module.AddFunction(spv::OpLabel, innerHeader);
+        module.AddFunction(spv::OpLoopMerge, innerMerge, innerNext, spv::LoopControlMaskNone);
+        module.AddFunction(spv::OpBranch, innerNext);
+        module.AddFunction(spv::OpLabel, innerNext);
+        module.AddFunction(spv::OpBranchConditional, unknown, innerHeader, innerMerge);
+        module.AddFunction(spv::OpLabel, innerMerge);
+        load();
+        module.AddFunction(spv::OpBranch, outerNext);
+        module.AddFunction(spv::OpLabel, outerNext);
+        module.AddFunction(spv::OpBranchConditional, unknown, outerHeader, outerMerge);
+        module.AddFunction(spv::OpLabel, outerMerge);
+    } else {
+        load();
+    }
+    if (shape == CoherentLoadCase::DeadStore || shape == CoherentLoadCase::LiveStore) {
+        auto guard = unknown;
+        if (shape == CoherentLoadCase::DeadStore) {
+            guard = module.AllocateId();
+            module.AddFunction(spv::OpLogicalAnd, boolType, guard, unknown, falseValue);
+        }
+        const auto store = module.AllocateId();
+        const auto merge = module.AllocateId();
+        module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+        module.AddFunction(spv::OpBranchConditional, guard, store, merge);
+        module.AddFunction(spv::OpLabel, store);
+        module.AddFunction(spv::OpStore, element(one, zero), one, spv::MemoryAccessVolatileMask);
+        module.AddFunction(spv::OpBranch, merge);
+        module.AddFunction(spv::OpLabel, merge);
+    }
+    if (shape == CoherentLoadCase::DeadIndexStore || shape == CoherentLoadCase::LiveIndexStore) {
+        auto guard = unknown;
+        if (shape == CoherentLoadCase::DeadIndexStore) {
+            guard = module.AllocateId();
+            module.AddFunction(spv::OpLogicalAnd, boolType, guard, unknown, falseValue);
+        }
+        const auto index = module.AllocateId();
+        module.AddFunction(spv::OpSelect, wordType, index, guard, zero, outside);
+        module.AddFunction(spv::OpStore, element(one, index), one, spv::MemoryAccessVolatileMask);
+    }
+    if (shape == CoherentLoadCase::PhysicalStore) {
+        const auto pointer = module.AllocateId();
+        module.AddFunction(spv::OpConvertUToPtr, physicalPointer, pointer, address);
+        module.AddFunction(spv::OpStore, pointer, one, spv::MemoryAccessAlignedMask, 4u);
+    }
+    module.AddFunction(spv::OpReturn);
+    module.AddFunction(spv::OpFunctionEnd);
+    return module.Finalize();
+}
+
+void testIncoherentReadOnlyLoads() {
+    struct Shape {
+        CoherentLoadCase shape;
+        bool incoherent;
+        const char* what;
+    };
+    const std::array shapes{
+        Shape{CoherentLoadCase::NoStore, true, "a coherent load in a program without stores stayed coherent"},
+        Shape{CoherentLoadCase::DeadStore, true, "a coherent load stayed coherent although the only store is behind a false guard"},
+        Shape{CoherentLoadCase::LiveStore, false, "a coherent load became incoherent in a program that stores to a buffer"},
+        Shape{CoherentLoadCase::DeadIndexStore, true, "a coherent load stayed coherent although a false guard puts the only store at the index past every buffer"},
+        Shape{CoherentLoadCase::LiveIndexStore, false, "a coherent load became incoherent in a program whose store index has a live guard"},
+        Shape{CoherentLoadCase::PhysicalStore, false, "a coherent load became incoherent in a program that stores through a buffer address"},
+        Shape{CoherentLoadCase::LoopLoad, false, "a coherent load inside a loop became incoherent"},
+        Shape{CoherentLoadCase::NestedLoopLoad, false, "a coherent load after an inner loop whose header has the lower id became incoherent inside the outer loop"}};
+    for (const auto& shape : shapes) {
+        std::uint32_t plain = 0;
+        std::uint32_t coherent = 0;
+        const auto words = coherentLoadModule(shape.shape, plain, coherent);
+        const auto rewritten = UseIncoherentReadOnlyLoads(words);
+        if (!shape.incoherent) {
+            check(rewritten == words, shape.what);
+            continue;
+        }
+        bool coherentChain = false;
+        bool volatileLoad = false;
+        bool plainChain = false;
+        std::set<std::uint32_t> loadPointers;
+        std::map<std::uint32_t, std::uint32_t> chainBase;
+        for (std::size_t cursor = 5; cursor < rewritten.size(); cursor += rewritten[cursor] >> 16u) {
+            const auto op = rewritten[cursor] & 0xffffu;
+            if (op == spv::OpAccessChain) {
+                const auto base = chainBase.contains(rewritten[cursor + 3u]) ? chainBase.at(rewritten[cursor + 3u]) : rewritten[cursor + 3u];
+                chainBase[rewritten[cursor + 2u]] = base;
+                coherentChain = coherentChain || base == coherent;
+                plainChain = plainChain || base == plain;
+            }
+            if (op == spv::OpLoad && (rewritten[cursor] >> 16u) > 4u && chainBase.contains(rewritten[cursor + 3u])) volatileLoad = volatileLoad || (rewritten[cursor + 4u] & spv::MemoryAccessVolatileMask) != 0u;
+        }
+        check(plainChain && !coherentChain && !volatileLoad, shape.what);
+        check(rewritten.size() == words.size(), "making coherent loads incoherent changed the module size");
+    }
+}
+
 int main() {
     testNormalizedConstantsIgnoreDeadValuesAndDeclarationOrder();
     testNormalizedConstantsDeclineIncompleteSwitchCases();
@@ -1787,6 +1962,7 @@ int main() {
     testInternedSpirvReleasesUnusedWords();
     testInstructionLengthBounds();
     testDeferredPhiValidation();
+    testIncoherentReadOnlyLoads();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;
