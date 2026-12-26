@@ -3,6 +3,7 @@
 
 #include <codegen/CodegenException.hpp>
 #include <domain/IProgress.hpp>
+#include <relinker/analysis/SdkSyscallRoutes.hpp>
 #include <relinker/domain/ISyscallScanner.hpp>
 #include <relinker/domain/RelinkResult.hpp>
 #include <functional>
@@ -16,13 +17,15 @@ namespace Relinker {
 struct ReferencedTail {
     std::vector<RelinkPatch> Patches;
     std::optional<std::vector<VirtualAddress>> Continuations;
-    bool Routed = false;
+    std::vector<VirtualAddress> RouteSlots;
 };
+
+using RouteSlotLookup = std::function<std::optional<VirtualAddress>(const SdkSyscallRoute& route, VirtualAddress rip)>;
 
 std::string DescribeFailure(const RelinkerException& error);
 std::string TailWarning(std::string_view input, const std::string& failure);
 
-ReferencedTail ScanReferencedTail(ISyscallScanner& scanner, Domain::IProgress& progress, const std::vector<std::uint8_t>& bytes, const std::vector<ProgramHeader>& headers, std::string_view input, std::optional<VirtualAddress> pathconfSlot);
+ReferencedTail ScanReferencedTail(ISyscallScanner& scanner, Domain::IProgress& progress, const std::vector<std::uint8_t>& bytes, const std::vector<ProgramHeader>& headers, std::string_view input, const RouteSlotLookup& findRouteSlot);
 
 template <typename Write>
 std::vector<std::uint8_t> WriteWithReferencedTail(Domain::SysVDynamicSection& dynamic, const std::string_view input, const std::function<void(std::string_view)>& message, const Write& write) {

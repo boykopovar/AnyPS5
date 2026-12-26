@@ -1276,18 +1276,19 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     const bool embedded = !result.vertexInputs.empty() && inputInfo.vertex != nullptr && inputInfo.vertex->fetchEmbedded;
     if (embedded) PrepareVertexInputSpecialization(result);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
-    result.spirv = ValidateAndOptimizeSpirv(result.spirv, request.target.vulkanVersion, request.target.spirvVersion, request.target.nonConstantImageOffsets, !embedded);
+    result.spirv = ValidateAndOptimizeSpirv(result.spirv.Words(), request.target.vulkanVersion, request.target.spirvVersion, request.target.nonConstantImageOffsets, !embedded);
     if (embedded) {
         std::array<std::uint32_t, ShaderVertexStageInfo::MaxResources> classes{};
         for (std::uint32_t kind = 1u; kind < 3u; ++kind) {
             classes.fill(kind);
             const auto specialized = SpecializeVertexInputTypes(result, classes);
-            static_cast<void>(ValidateAndOptimizeSpirv(specialized, request.target.vulkanVersion, request.target.spirvVersion, request.target.nonConstantImageOffsets, false));
+            static_cast<void>(ValidateAndOptimizeSpirv(specialized.Words(), request.target.vulkanVersion, request.target.spirvVersion, request.target.nonConstantImageOffsets, false));
         }
     }
 #endif
 
-    return {request.layout, {}, std::move(static_cast<CompiledBindingLayout&>(bindings)), std::move(result)};
+    const bool atomicLockTable = DeclaresAtomicLockTable(result.spirv.Words());
+    return {request.layout, {}, std::move(static_cast<CompiledBindingLayout&>(bindings)), std::move(result), atomicLockTable};
 }
 
 struct InjectedNanFailures {
@@ -1322,6 +1323,7 @@ CompiledVariant compileVariant(const RecompileRequest& request, IrProgram progra
 struct SpecializedModule {
     std::uint64_t specializationId = 0;
     std::vector<PipelineSpecializationConstant> specialization;
+    std::shared_ptr<const std::vector<PipelineSpecializationConstant>> preparedConstants;
     std::vector<std::uint32_t> bindings;
     bool pushData = false;
     SpirvContentHash hash;
@@ -1609,9 +1611,15 @@ void keepSpecializedWords(const SharedSpirv& spirv) {
     }
 }
 
+bool traceSpecializationVariants() {
+    static const bool trace = std::getenv("APS5_TRACE_SPECIALIZATION_VARIANTS") != nullptr;
+    return trace;
+}
+
 SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
     auto materialized = cachedSpecializeWords(artifact, classes, constants, target);
     auto module = std::make_shared<SpecializedModule>();
+    if (traceSpecializationVariants()) module->preparedConstants = std::make_shared<const std::vector<PipelineSpecializationConstant>>(constants.begin(), constants.end());
     std::map<std::uint32_t, std::uint32_t> supplied;
     for (const auto& constant : constants) supplied.emplace(constant.id, constant.value);
     std::map<std::uint32_t, std::uint32_t> bindingNumbers;
@@ -1841,8 +1849,9 @@ std::string SpecializationConstantName(std::uint32_t id) {
         {UnnormalizedBaseLevelBase, "unnormalized-base-level", false}, {MinLodBase, "min-lod", false}, {GatherLodBase, "gather-lod", false}, {GatherImageMinLodBase, "gather-image-min-lod", false},
         {FmaskFormatBase, "fmask-format", false}, {VolumeGatherBase, "volume-gather", false}, {GatherImageShapeBase, "gather-image-shape", false}, {StorageReadBase, "storage-read", false}, {GatherBorderBase, "gather-border", false},
         {FoldOffsetBase, "fold-offset", false}, {MirrorUnnormalizedBase, "mirror-unnormalized", false}, {SamplerLodBiasBase, "sampler-lod-bias", false}, {GatherLodBiasBase, "gather-lod-bias", false},
-        {ImageComponentBase, "image-component", false}, {NormalizedImageBase, "normalized-image", false}, {D16TowardZeroBase, "d16-toward-zero", false}};
-    static_assert(std::ranges::is_sorted(ranges, {}, &Range::first));
+        {HalfBorderUnnormalizedBase, "half-border-unnormalized", false}, {PackedStoreSwizzleModeBase, "packed-store-swizzle-mode", false}, {ImageComponentBase, "image-component", false}, {NormalizedImageBase, "normalized-image", false}, {D16TowardZeroBase, "d16-toward-zero", false},
+        {CompareReferenceFormatBase, "compare-reference-format", false}};
+    static_assert(std::ranges::is_sorted(ranges, {}, &Range::first), "SpecializationConstantName's ranges must stay in numeric order");
     static constexpr const char* bufferWords[] = {"word1", "word3", "tail", "misalignment"};
     static constexpr const char* imageWords[] = {"mode", "x", "y", "z", "w"};
     auto range = std::ranges::begin(ranges);
@@ -1900,7 +1909,7 @@ void fillSpecializedModuleKey(std::vector<std::uint64_t>& key, const CompiledSha
 }
 
 SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
-    static const bool trace = std::getenv("APS5_TRACE_SPECIALIZATION_VARIANTS") != nullptr;
+    const bool trace = traceSpecializationVariants();
     struct ModuleKeyStorage {};
     auto& key = HostThreadLocal<std::vector<std::uint64_t>, ModuleKeyStorage>();
     fillSpecializedModuleKey(key, artifact, classes, constants);
@@ -1988,11 +1997,12 @@ void recordMemoPatch(MemoPatch& patch, const DescriptorBindingPlan& plan, const 
 
 void dumpFinalSpirv(const RecompileRequest& request, const RecompileResult& result) {
     static const std::string list = [] { const char* text = std::getenv("APS5_DUMP_SPIRV"); return text ? std::string(text) : std::string(); }();
-    const auto words = result.spirv.Words();
-    if (list.empty() || words.empty()) return;
+    if (list.empty() || result.spirv.empty()) return;
     char address[32];
     std::snprintf(address, sizeof(address), "%llx", static_cast<unsigned long long>(request.shader.codeAddress));
     if (list != "all" && list.find(address) == std::string::npos) return;
+    const auto words = result.spirv.Words();
+    if (words.empty()) return;
     char path[128];
     std::snprintf(path, sizeof(path), "spirv-%d-%s.spv", static_cast<int>(request.shader.stage), address);
     static std::mutex mutex;
@@ -2003,17 +2013,6 @@ void dumpFinalSpirv(const RecompileRequest& request, const RecompileResult& resu
     const auto closed = std::fclose(file);
     if (written != words.size() || closed != 0) throw std::runtime_error("cannot write SPIR-V dump " + std::string(path));
     std::fprintf(stderr, "==== SPIR-V 0x%s written to %s\n", address, path);
-}
-
-bool declaresAtomicLockTable(std::span<const std::uint32_t> words) {
-    for (std::size_t cursor = 5; cursor < words.size();) {
-        const auto count = SpirvInstructions::InstructionWordCount(words, cursor);
-        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
-        if (op == spv::OpFunction) break;
-        if (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationSpecId && PipelineSpecialization::IsAtomicLockTable(words[cursor + 3u])) return true;
-        cursor += count;
-    }
-    return false;
 }
 
 RecompileResult materializeResult(const CompiledVariant& variant, const RecompileRequest& request, const ResourceSnapshot& captured, bool registrationDefaults = false, MemoPatch* patch = nullptr) {
@@ -2184,6 +2183,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         result.specializationId = module->specializationId;
         result.spirv = std::move(built);
         result.specialization = module->specialization;
+        result.preparedConstants = module->preparedConstants;
         bindingPlan = &entry->bindings;
     } else {
         result.spirv = artifact.spirv;
@@ -2219,7 +2219,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         for (std::uint32_t component = 0; component < PipelineSpecialization::WorkgroupOffsetWords; ++component) result.specialization.push_back({PipelineSpecialization::WorkgroupOffsetBase + component, 0u});
         result.specialization.push_back({PipelineSpecialization::StorePages, 0u});
     }
-    if (declaresAtomicLockTable(artifact.spirv.Words())) {
+    if (variant.atomicLockTable.value_or(false) || (!variant.atomicLockTable.has_value() && DeclaresAtomicLockTable(artifact.spirv.Words()))) {
         for (std::uint32_t word = 0; word < PipelineSpecialization::AtomicLockTableWords; ++word) result.specialization.push_back({PipelineSpecialization::AtomicLockTableBase + word, 0u});
     }
     if (!artifact.stencilReferences.empty()) {
@@ -2261,6 +2261,17 @@ bool sameLayout(const BindingLayout& left, const BindingLayout& right) {
     return left.descriptorSet == right.descriptorSet && left.firstBinding == right.firstBinding && left.pushConstantOffsetBytes == right.pushConstantOffsetBytes && left.pushConstantSizeBytes == right.pushConstantSizeBytes;
 }
 
+}
+
+bool DeclaresAtomicLockTable(std::span<const std::uint32_t> words) {
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if (count == 0u || op == spv::OpFunction) break;
+        if (op == spv::OpDecorate && count == 4u && cursor + 3u < words.size() && words[cursor + 2u] == spv::DecorationSpecId && PipelineSpecialization::IsAtomicLockTable(words[cursor + 3u])) return true;
+        cursor += count;
+    }
+    return false;
 }
 
 std::vector<std::uint64_t> SpecializedModuleKey(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants) {
@@ -2669,7 +2680,7 @@ std::uint64_t vectorBytes(const ElementFlags& values) {
 }
 
 std::uint64_t descriptorBindingBytes(const DescriptorBinding& binding) {
-    return vectorBytes(binding.guestDescriptor) + vectorBytes(binding.imageShapes) + vectorBytes(binding.imageSamplers) + vectorBytes(binding.bufferExtent) + vectorBytes(binding.bufferReadBound) + vectorBytes(binding.bufferReadExtent) + vectorBytes(binding.samplerDepthCompare) + vectorBytes(binding.imageWritten) + vectorBytes(binding.imageDepthCompare) + vectorBytes(binding.imageAtomic) + vectorBytes(binding.imageAtomic64) + vectorBytes(binding.imageUintStorage) + vectorBytes(binding.bufferAtomic) + vectorBytes(binding.bufferWritten) + vectorBytes(binding.samplerUnnormalized) + vectorBytes(binding.samplerScaledUnnormalized) + vectorBytes(binding.samplerIntegerBorder) + vectorBytes(binding.samplerCoordinatesIgnored) + vectorBytes(binding.imageUnnormalized) + vectorBytes(binding.imageUnnormalizedBaseLevel) + vectorBytes(binding.imageUnnormalizedScaled) + vectorBytes(binding.bufferRead) + vectorBytes(binding.imageOverwrites) + vectorBytes(binding.imageMips);
+    return vectorBytes(binding.guestDescriptor) + vectorBytes(binding.imageShapes) + vectorBytes(binding.imageSamplers) + vectorBytes(binding.bufferExtent) + vectorBytes(binding.bufferReadBound) + vectorBytes(binding.bufferReadExtent) + vectorBytes(binding.samplerDepthCompare) + vectorBytes(binding.imageWritten) + vectorBytes(binding.imageDepthCompare) + vectorBytes(binding.imageAtomic) + vectorBytes(binding.imageAtomic64) + vectorBytes(binding.imageUintStorage) + vectorBytes(binding.bufferAtomic) + vectorBytes(binding.bufferWritten) + vectorBytes(binding.samplerUnnormalized) + vectorBytes(binding.samplerScaledUnnormalized) + vectorBytes(binding.samplerIntegerBorder) + vectorBytes(binding.samplerCoordinatesIgnored) + vectorBytes(binding.samplerAnisotropyScaled) + vectorBytes(binding.imageUnnormalized) + vectorBytes(binding.imageUnnormalizedBaseLevel) + vectorBytes(binding.imageUnnormalizedScaled) + vectorBytes(binding.bufferRead) + vectorBytes(binding.imageOverwrites) + vectorBytes(binding.imageMips);
 }
 
 std::uint64_t resultBytes(const RecompileResult& result) {

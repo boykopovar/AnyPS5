@@ -38,8 +38,10 @@ void Require(bool condition, std::source_location location = std::source_locatio
 std::unordered_map<void*, std::size_t> live;
 int allocations = 0;
 int failAt = -1;
+int throwAt = -1;
 
 bool Refuse() {
+    if (allocations == throwAt) throw std::runtime_error("allocation interrupted");
     return allocations++ == failAt;
 }
 
@@ -106,7 +108,14 @@ struct Extension {
     Asn1String* value;
 };
 
+struct Buffer {
+    std::size_t length;
+    unsigned char* data;
+    std::size_t capacity;
+};
+
 static_assert(sizeof(Asn1Type) == 16 && sizeof(Algorithm) == 16 && sizeof(CertId) == 32 && sizeof(Extension) == 24);
+static_assert(sizeof(Buffer) == 24);
 
 constexpr unsigned char GoodEc[] {
     0x30, 0x82, 0x01, 0x23, 0x0a, 0x01, 0x00, 0xa0, 0x82, 0x01, 0x1c, 0x30, 0x82, 0x01, 0x18, 0x06,
@@ -315,6 +324,10 @@ Bytes BasicOf(const unsigned char* der, std::size_t size) {
 
 constexpr std::uint64_t Asn1(int reason) {
     return (std::uint64_t{13} << 24) | (std::uint64_t{0xfff} << 12) | static_cast<std::uint64_t>(reason);
+}
+
+constexpr std::uint64_t Buf(int reason) {
+    return (std::uint64_t{7} << 24) | (std::uint64_t{0xfff} << 12) | static_cast<std::uint64_t>(reason);
 }
 
 constexpr std::uint64_t Ocsp(int reason) {
@@ -658,6 +671,229 @@ void TestAllocationFailures() {
     RequireAllocationFailure(bits, 2, {65, 65, 58, 58, 110});
 }
 
+Bytes Attribute(unsigned char type, const Bytes& value) {
+    return Tlv(0x30, {{0x06, 0x03, 0x55, 0x04, type}, value});
+}
+
+Bytes Text(const char* value) {
+    return Bytes(value, value + std::strlen(value));
+}
+
+Bytes NamedBasic(const Bytes& name) {
+    return Basic(Tlv(0xa1, {name}), GoodSingle);
+}
+
+const Bytes PlainName = Tlv(0x30, {Tlv(0x31, {Attribute(6, Tlv(0x13, {Text("US")}))}), Tlv(0x31, {Attribute(3, Tlv(0x0c, {Text("Responder")}))})});
+
+void RequireName(const Bytes& der, const std::vector<int>& sets, const Bytes& canonical, std::source_location location = std::source_location::current()) {
+    ERR_clear_error_nid_postfix();
+    auto* response = Decode(Response(NamedBasic(der)));
+    const std::size_t before = live.size();
+    auto* basic = OCSP_response_get1_basic_nid_postfix(response);
+    Require(basic != nullptr, location);
+    RequireErrors({}, location);
+    const auto* responderId = basic->tbsResponseData->responderId;
+    Require(responderId->type == 0, location);
+    const auto* name = static_cast<const LibreSslX509Name*>(responderId->value.byName);
+    Require(name && name->modified == 0, location);
+    Require(sk_num_nid_postfix(name->entries) == static_cast<int>(sets.size()), location);
+    for (std::size_t index = 0; index < sets.size(); ++index) {
+        const auto* entry = static_cast<const LibreSslX509NameEntry*>(sk_value_nid_postfix(name->entries, static_cast<int>(index)));
+        Require(entry->object && entry->value && entry->set == sets[index] && entry->size == 0, location);
+    }
+    const auto* bytes = static_cast<const Buffer*>(name->bytes);
+    const std::size_t capacity = (der.size() + 3) / 3 * 4;
+    Require(bytes && bytes->length == der.size() && bytes->capacity == capacity && live.at(bytes->data) == capacity, location);
+    Require(std::memcmp(bytes->data, der.data(), der.size()) == 0, location);
+    for (std::size_t index = der.size(); index < capacity; ++index) Require(bytes->data[index] == 0, location);
+    Require(name->canonEnclen == static_cast<int>(canonical.size()) && (name->canonEnc != nullptr) == !canonical.empty(), location);
+    if (!canonical.empty()) Require(std::memcmp(name->canonEnc, canonical.data(), canonical.size()) == 0, location);
+    OCSP_BASICRESP_free_nid_postfix(basic);
+    Require(live.size() == before, location);
+    OCSP_RESPONSE_free_nid_postfix(response);
+    Require(live.empty(), location);
+}
+
+void RequireCanonicalValue(const Bytes& value, const Bytes& canonical, std::source_location location = std::source_location::current()) {
+    RequireName(Tlv(0x30, {Tlv(0x31, {Attribute(3, value)})}), {0}, Tlv(0x31, {Attribute(3, canonical)}), location);
+}
+
+void RequireThrowReleases(LibreSslOcspResponse* response, std::source_location location = std::source_location::current()) {
+    const std::size_t before = live.size();
+    bool thrown = false;
+    try { OCSP_response_get1_basic_nid_postfix(response); } catch (const std::runtime_error&) { thrown = true; }
+    throwAt = -1;
+    Require(thrown && live.size() == before, location);
+}
+
+void RequireInterruptedAllocationsRelease(const Bytes& basic, std::source_location location = std::source_location::current()) {
+    ERR_clear_error_nid_postfix();
+    auto* response = Decode(Response(basic));
+    const std::size_t before = live.size();
+    allocations = 0;
+    auto* decoded = OCSP_response_get1_basic_nid_postfix(response);
+    const int total = allocations;
+    Require(decoded && total > 20, location);
+    OCSP_BASICRESP_free_nid_postfix(decoded);
+    for (int index = 0; index < total; ++index) {
+        ERR_clear_error_nid_postfix();
+        allocations = 0;
+        failAt = index;
+        Require(OCSP_response_get1_basic_nid_postfix(response) == nullptr, location);
+        failAt = -1;
+        Require(live.size() == before, location);
+        allocations = 0;
+        throwAt = index;
+        RequireThrowReleases(response, location);
+    }
+    OCSP_RESPONSE_free_nid_postfix(response);
+    Require(live.empty(), location);
+}
+
+void TestInterruptedAllocations() {
+    const Bytes values[] {
+        {0x01, 0x01, 0xff}, {0x02, 0x01, 0x01}, {0x02, 0x01, 0x80}, {0x22, 0x03, 0x04, 0x01, 0x01}, {0x03, 0x01, 0x00}, {0x03, 0x02, 0x00, 0xaa},
+        {0x04, 0x01, 0xaa}, {0x24, 0x80, 0x04, 0x01, 0xaa, 0x00, 0x00}, {0x05, 0x00}, {0x06, 0x01, 0x2a}, {0x0a, 0x01, 0x01},
+        {0x0c, 0x01, 'A'}, {0x2c, 0x03, 0x0c, 0x01, 'A'}, {0x13, 0x01, 'A'}, {0x33, 0x03, 0x13, 0x01, 'A'}, {0x1e, 0x02, 0x00, 'A'},
+        {0x1c, 0x04, 0x00, 0x00, 0x00, 'A'}, {0x30, 0x00}, {0x30, 0x80, 0x00, 0x00}, {0x31, 0x00}, {0x80, 0x01, 0xaa},
+    };
+    for (const auto& responder : {KeyId, Tlv(0xa1, {PlainName})})
+        for (const auto& value : values)
+            RequireInterruptedAllocationsRelease(Tlv(0x30, {Tlv(0x30, {responder, Time, Tlv(0x30, {GoodSingle})}), Tlv(0x30, {EcdsaSha256, value}), {0x03, 0x02, 0x00, 0xaa}}));
+    for (const auto& value : {Bytes {0x03, 0x02, 0x00, 0xaa}, Bytes {0x0a, 0x01, 0xfe}, Bytes {0x2c, 0x03, 0x0c, 0x01, 'A'},
+             Bytes {0x33, 0x03, 0x13, 0x01, 'A'}, Bytes {0x1e, 0x02, 0x00, 'A'}, Bytes {0x1c, 0x04, 0x00, 0x00, 0x00, 'A'}, Bytes {0x30, 0x00}})
+        RequireInterruptedAllocationsRelease(NamedBasic(Tlv(0x30, {Tlv(0x31, {Attribute(3, value)})})));
+    for (const auto& der : {Raw(GoodEc, sizeof(GoodEc)), Raw(RevokedRsa, sizeof(RevokedRsa)), Raw(UnknownEc, sizeof(UnknownEc))})
+        RequireInterruptedAllocationsRelease(BasicOf(der.data(), der.size()));
+    RequireInterruptedAllocationsRelease(Basic(KeyId, Join({GoodSingle, GoodSingle, GoodSingle, GoodSingle, GoodSingle})));
+}
+
+void TestUnimplementedContents() {
+    const Bytes certificates = Tlv(0xa0, {Tlv(0x30, {{0x30, 0x00}})});
+    const Bytes bits {0x03, 0x02, 0x20, 0xaa};
+    const Bytes nameWithBits = Tlv(0x30, {Tlv(0x31, {Attribute(6, Tlv(0x13, {Text("US")})), Attribute(3, bits)})});
+    for (const auto& basic : {Basic(Tlv(0xa1, {PlainName}), GoodSingle, certificates), Basic(KeyId, GoodSingle, certificates), NamedBasic(nameWithBits)}) {
+        ERR_clear_error_nid_postfix();
+        auto* response = Decode(Response(basic));
+        RequireThrowReleases(response);
+        OCSP_RESPONSE_free_nid_postfix(response);
+        Require(live.empty());
+    }
+}
+
+void TestResponderName() {
+    RequireName(PlainName, {0, 1}, Join({Tlv(0x31, {Attribute(6, Tlv(0x0c, {Text("us")}))}), Tlv(0x31, {Attribute(3, Tlv(0x0c, {Text("responder")}))})}));
+    RequireName({0x30, 0x00}, {}, {});
+    RequireName({0x30, 0x02, 0x31, 0x00}, {}, {});
+
+    const Bytes longer = Tlv(0x0c, {Text("AB")});
+    const Bytes shorter = Tlv(0x0c, {Text("z")});
+    RequireName(Tlv(0x30, {Tlv(0x31, {Attribute(10, longer), Attribute(3, longer), Attribute(3, shorter)}), {0x31, 0x00}, Tlv(0x31, {Attribute(6, shorter)})}), {0, 0, 0, 2},
+        Join({Tlv(0x31, {Attribute(3, shorter), Attribute(3, Tlv(0x0c, {Text("ab")})), Attribute(10, Tlv(0x0c, {Text("ab")}))}), Tlv(0x31, {Attribute(6, shorter)})}));
+    RequireName(Join({{0x30, 0x80, 0x31, 0x80}, Attribute(3, {0x33, 0x80, 0x13, 0x01, 'A', 0x13, 0x01, 'B', 0x00, 0x00}), Eoc, Eoc}), {0},
+        Tlv(0x31, {Attribute(3, Tlv(0x0c, {Text("ab")}))}));
+
+    RequireCanonicalValue(Tlv(0x13, {Text(" \t A  \r\n\v\fB c  ")}), Tlv(0x0c, {Text("a b c")}));
+    RequireCanonicalValue(Tlv(0x0c, {Text("   ")}), {0x0c, 0x00});
+    RequireCanonicalValue({0x0c, 0x00}, {0x0c, 0x00});
+    RequireCanonicalValue(Tlv(0x0c, {{0xc3, 0x84, ' ', ' ', 0xc3, 0x84}}), Tlv(0x0c, {{0xc3, 0x84, ' ', 0xc3, 0x84}}));
+    RequireCanonicalValue(Tlv(0x14, {{0xc4, 'X'}}), Tlv(0x0c, {{0xc3, 0x84, 'x'}}));
+    RequireCanonicalValue(Tlv(0x16, {Text("A@B")}), Tlv(0x0c, {Text("a@b")}));
+    RequireCanonicalValue(Tlv(0x1e, {{0x00, 'Q', 0x20, 0xac}}), Tlv(0x0c, {{'q', 0xe2, 0x82, 0xac}}));
+    RequireCanonicalValue(Tlv(0x1c, {{0x00, 0x01, 0xf6, 0x00, 0x00, 0x00, 0x00, 'Q'}}), Tlv(0x0c, {{0xf0, 0x9f, 0x98, 0x80, 'q'}}));
+    RequireCanonicalValue(Tlv(0x13, {Bytes(300, 'A')}), Tlv(0x0c, {Bytes(300, 'a')}));
+    RequireCanonicalValue(Tlv(0x12, {Text(" 1  2 ")}), Tlv(0x12, {Text(" 1  2 ")}));
+    RequireCanonicalValue({0x03, 0x03, 0x03, 0xab, 0xff}, {0x03, 0x03, 0x03, 0xab, 0xf8});
+    RequireCanonicalValue({0x03, 0x01, 0x00}, {0x03, 0x01, 0x00});
+    RequireCanonicalValue({0x0a, 0x01, 0x05}, {0x0a, 0x01, 0x05});
+    RequireCanonicalValue({0x0a, 0x02, 0x00, 0x80}, {0x0a, 0x02, 0x00, 0x80});
+    RequireCanonicalValue({0x0a, 0x01, 0xfe}, {0x1f, 0x82, 0x0a, 0x01, 0x02});
+    RequireCanonicalValue({0x30, 0x80, 0x0c, 0x01, 'A', 0x00, 0x00}, {0x30, 0x80, 0x0c, 0x01, 'A', 0x00, 0x00});
+
+    ERR_clear_error_nid_postfix();
+    auto* response = Decode(Response(NamedBasic(PlainName)));
+    auto* basic = OCSP_response_get1_basic_nid_postfix(response);
+    Require(basic != nullptr);
+    char text[64] {};
+    Require(X509_NAME_oneline_nid_postfix(static_cast<LibreSslX509Name*>(basic->tbsResponseData->responderId->value.byName), text, sizeof(text)) == text);
+    Require(std::strcmp(text, "/C=US/CN=Responder") == 0);
+    Require(OCSP_basic_verify_nid_postfix(basic, nullptr, nullptr, 0) == 0);
+    Require(Errors() == std::vector<std::uint64_t>{Ocsp(118)});
+    OCSP_BASICRESP_free_nid_postfix(basic);
+    OCSP_RESPONSE_free_nid_postfix(response);
+    Require(live.empty());
+}
+
+void TestMalformedResponderName() {
+    RequireFailure(NamedBasic({0x05, 0x00}), {168, 58, 58, 58, 58, 58, 58, 110});
+    RequireFailure(NamedBasic({}), {123, 102, 58, 58, 58, 58, 58, 58, 110});
+    RequireFailure(NamedBasic(Join({PlainName, {0x05, 0x00}})), {119, 58, 58, 58, 110});
+    RequireFailure(Basic(Tlv(0x81, {PlainName}), GoodSingle), {120, 58, 58, 58, 110});
+    RequireFailure(NamedBasic({0x30, 0x02, 0x30, 0x00}), {168, 58, 58, 58, 58, 58, 58, 58, 110});
+    const auto withValue = [](const Bytes& value) { return NamedBasic(Tlv(0x30, {Tlv(0x31, {Attribute(3, value)})})); };
+    RequireFailure(withValue({0x01, 0x01, 0xff}), {140, 58, 58, 58, 58, 58, 58, 58, 58, 110});
+    RequireFailure(withValue({}), {121, 58, 58, 58, 58, 58, 58, 58, 110});
+    RequireFailure(withValue({0x0c, 0x01, 0xff}), {134, 58, 58, 58, 58, 58, 58, 110});
+    RequireFailure(withValue({0x1e, 0x02, 0xd8, 0x00}), {124, 58, 58, 58, 58, 58, 58, 110});
+    RequireFailure(withValue({0x1c, 0x04, 0x00, 0x11, 0x00, 0x00}), {124, 58, 58, 58, 58, 58, 58, 110});
+
+    for (std::size_t size = 0; size < PlainName.size(); ++size) {
+        ERR_clear_error_nid_postfix();
+        auto* response = Decode(Response(NamedBasic(Bytes(PlainName.begin(), PlainName.begin() + static_cast<std::ptrdiff_t>(size)))));
+        const std::size_t before = live.size();
+        Require(OCSP_response_get1_basic_nid_postfix(response) == nullptr && live.size() == before);
+        const auto errors = Errors();
+        Require(errors.size() == 9 && errors[1] == Asn1(102) && errors.back() == Asn1(110));
+        OCSP_RESPONSE_free_nid_postfix(response);
+        Require(live.empty());
+    }
+}
+
+void RequireResponderNameAllocationFailures(const Bytes& name, int unreported) {
+    auto* response = Decode(Response(NamedBasic(name)));
+    const std::size_t before = live.size();
+    allocations = 0;
+    auto* basic = OCSP_response_get1_basic_nid_postfix(response);
+    const int total = allocations;
+    Require(basic && total > 20);
+    OCSP_BASICRESP_free_nid_postfix(basic);
+    const std::vector<std::uint64_t> outer {Asn1(58), Asn1(58), Asn1(58), Asn1(58), Asn1(58), Asn1(58), Asn1(110)};
+    std::vector<std::uint64_t> bufferNew {Buf(65), Asn1(65)};
+    bufferNew.insert(bufferNew.end(), outer.begin(), outer.end());
+    std::vector<std::uint64_t> bufferGrow {Buf(65)};
+    bufferGrow.insert(bufferGrow.end(), outer.begin(), outer.end());
+    int bufferNews = 0;
+    int bufferGrows = 0;
+    int withoutReason = 0;
+    for (int index = 0; index < total; ++index) {
+        ERR_clear_error_nid_postfix();
+        allocations = 0;
+        failAt = index;
+        Require(OCSP_response_get1_basic_nid_postfix(response) == nullptr);
+        failAt = -1;
+        Require(live.size() == before);
+        const auto errors = Errors();
+        if (errors == bufferNew) ++bufferNews;
+        else if (errors == bufferGrow) ++bufferGrows;
+        else if (errors == outer) ++withoutReason;
+        else Require(errors.size() >= 2 && errors.front() == Asn1(65) && errors.back() == Asn1(110));
+    }
+    Require(bufferNews == 1 && bufferGrows == 1 && withoutReason == unreported);
+    for (int index = 0; index < total; ++index) {
+        allocations = 0;
+        throwAt = index;
+        RequireThrowReleases(response);
+    }
+    OCSP_RESPONSE_free_nid_postfix(response);
+    Require(live.empty());
+}
+
+void TestResponderNameAllocationFailures() {
+    RequireResponderNameAllocationFailures(PlainName, 1);
+    const Bytes attribute = Attribute(3, Tlv(0x0c, {Text("A")}));
+    RequireResponderNameAllocationFailures(Tlv(0x30, {Tlv(0x31, {attribute, attribute, attribute, attribute, attribute})}), 2);
+}
+
 template<typename TAction> void RequireRejected(TAction action, std::source_location location = std::source_location::current()) {
     errno = 71;
     bool rejected = false;
@@ -771,6 +1007,11 @@ int main() {
     TestSynthetic();
     TestMalformed();
     TestAllocationFailures();
+    TestResponderName();
+    TestMalformedResponderName();
+    TestResponderNameAllocationFailures();
+    TestInterruptedAllocations();
+    TestUnimplementedContents();
     TestUnreadablePointers();
     OCSP_BASICRESP_free_nid_postfix(nullptr);
     std::puts("libSceLibreSsl OCSP basic response decode tests passed");

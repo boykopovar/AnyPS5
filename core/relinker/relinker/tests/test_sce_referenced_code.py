@@ -266,14 +266,14 @@ def null_symbol(root, indexed, stale, body=TLS, shifted=False):
     return image
 
 
-def routed_tail(imported=True):
-    stub = bytes.fromhex("48 c7 c0 bf 00 00 00 49 89 ca 0f 05 c3")
+def routed_tail(imported=True, number=191, name=b"pathconf"):
+    stub = b"\x48\xc7\xc0" + struct.pack("<I", number) + bytes.fromhex("49 89 ca 0f 05 c3")
     image = fixture("entry", b"\xe8" + struct.pack("<i", 0x1050 - 0x1035) + TLS)
     image[0x450:0x450 + len(stub)] = stub
     if imported:
-        strings = b"\0libkernel.prx\0pathconf\0"
+        strings = b"\0libkernel.prx\0" + name + b"\0"
         image[0xA00:0xA00 + len(strings)] = strings
-        struct.pack_into("<IBBHQQ", image, 0xA38, strings.index(b"pathconf"), 0x12, 0, 0, 0, 0)
+        struct.pack_into("<IBBHQQ", image, 0xA38, strings.index(b"\0" + name + b"\0") + 1, 0x12, 0, 0, 0, 0)
         struct.pack_into("<QQq", image, 0xA80, 0x2200, (1 << 32) | 6, 0)
         tags = [(1, 1), (0x61000035, 0), (0x61000037, len(strings)),
                 (0x61000039, 0x20), (0x6100003B, 24), (0x6100003F, 48),
@@ -444,10 +444,11 @@ def main():
                 image = routed_tail()
                 image[0x450:0x45F] = bytes.fromhex("48 b8 48 c7 c0 bf 00 00 00 49 89 ca 0f 05 c3")
                 image[0x45F] = 0xC3
-                for trap in (False, True):
-                    convert(relinker, work, f"{system}-{module}-route-immediate-{trap}", image, system,
-                            warning="Syscall route starts inside an instruction", module=module,
-                            flags=("--trap-sdk-syscall-stubs",) if trap else ())
+                convert(relinker, work, f"{system}-{module}-route-immediate-False", image, system,
+                        warning="Forbidden syscall instruction at code offset 0x105c", module=module)
+                converted = convert(relinker, work, f"{system}-{module}-route-immediate-True", image, system, module=module,
+                                    flags=("--trap-sdk-syscall-stubs",))
+                assert output_bytes(converted.read_bytes(), system, 0x1050, 15) == bytes(image[0x450:0x45C]) + b"\x0f\x0b\xc3", (system, module)
                 name = f"{system}-{module}-routed-tail"
                 converted = convert(relinker, work, name, routed_tail(), system, module=module)
                 patch = output_bytes(converted.read_bytes(), system, 0x1050, 13)
@@ -460,6 +461,16 @@ def main():
                 converted = convert(relinker, work, name + "-trapped", routed_tail(False), system,
                                     module=module, flags=("--trap-sdk-syscall-stubs",))
                 assert output_bytes(converted.read_bytes(), system, 0x105A, 2) == b"\x0f\x0b", name
+                for number, export in ((9, "link"), (57, "symlink"), (58, "readlink")):
+                    label = f"{name}-{export}"
+                    converted = convert(relinker, work, label, routed_tail(number=number, name=export.encode()), system, module=module)
+                    patch = output_bytes(converted.read_bytes(), system, 0x1050, 13)
+                    assert patch[:2] == b"\xff\x25" and patch[6:] == b"\x90" * 7, (label, patch.hex())
+                    assert 0x1056 + struct.unpack_from("<i", patch, 2)[0] == 0x2200, (label, patch.hex())
+                    convert(relinker, work, label + "-unimported", routed_tail(False, number), system,
+                            warning=f"missing libkernel {export} import", module=module)
+                convert(relinker, work, name + "-other-import", routed_tail(number=9), system,
+                        warning="missing libkernel link import", module=module)
             converted = convert(relinker, work, system + "-lea-observer-data", lea_observer(False), system)
             assert output_bytes(converted.read_bytes(), system, 0x1054, 1) == b"\x25"
             if os.name == "nt" and system == "windows":
