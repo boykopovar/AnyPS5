@@ -1225,7 +1225,7 @@ int APS5_VABI unlinkat_nid_postfix(int fd, const char* path, int flag) {
     native = HostLongPath(native);
     std::error_code statusError;
     const auto symlinkStatus = std::filesystem::symlink_status(native, statusError);
-    if (IsDotOrDotDot(copy.c_str())) return static_cast<int>(Fail(GuestEinval));
+    if (IsDotOrDotDot(copy.c_str())) return static_cast<int>(Fail((flag & GuestAtRemovedir) ? GuestEinval : GuestEperm));
     if (flag & GuestAtRemovedir) {
         if (std::filesystem::is_symlink(symlinkStatus)) return static_cast<int>(Fail(GuestEnotdir));
 #ifdef _WIN32
