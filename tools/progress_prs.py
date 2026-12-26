@@ -72,11 +72,21 @@ def closed_dependency_status(repo, number):
         data = json.loads(out.stdout)
     except json.JSONDecodeError:
         raise RuntimeError(f"GitHub returned invalid data for dependency pull request #{number}")
-    if not data.get("merged_at"):
+    if not isinstance(data, dict):
+        raise RuntimeError(f"GitHub returned an invalid response for dependency pull request #{number}")
+    if "merged_at" not in data:
+        raise RuntimeError(f"GitHub omitted the merge status for dependency pull request #{number}")
+    merged_at = data["merged_at"]
+    if merged_at is None:
         return None
-    if not data.get("merge_commit_sha"):
+    if not isinstance(merged_at, str) or not merged_at.strip():
+        raise RuntimeError(f"GitHub returned an invalid merge status for dependency pull request #{number}")
+    merge_sha = data.get("merge_commit_sha")
+    if merge_sha is None:
         raise RuntimeError(f"GitHub omitted the merge commit for dependency pull request #{number}")
-    return data["merge_commit_sha"]
+    if not isinstance(merge_sha, str) or not merge_sha.strip():
+        raise RuntimeError(f"GitHub returned an invalid merge commit for dependency pull request #{number}")
+    return merge_sha.strip()
 
 
 def is_ancestor(root, ancestor, descendant):
