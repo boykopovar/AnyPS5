@@ -1730,6 +1730,8 @@ def validate_snapshot(snapshot):
                 raise ValueError(f"gfx1013.{field} must contain non-negative integer counts")
             if any(counts[key] > counts["total"] for key in keys[1:]):
                 raise ValueError(f"gfx1013.{field} count exceeds its total")
+            if field == "instructions" and counts["translated"] > counts["decoded"]:
+                raise ValueError("gfx1013.instructions.translated must not exceed decoded")
     for section in ("libraries", "shaders"):
         data = snapshot.get(section)
         if not isinstance(data, dict):
