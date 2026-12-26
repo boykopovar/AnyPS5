@@ -2218,7 +2218,12 @@ public:
         Syncing guard{syncing};
         std::uint64_t generation = 0;
         std::vector<std::byte> observed;
-        const auto changed = WrittenUnits(resource, generation, &observed);
+        auto changed = WrittenUnits(resource, generation, &observed);
+        if ((unloadedPlanes & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) {
+            changed.assign(unitGeneration.size(), true);
+            observed.resize(static_cast<std::size_t>(planeBytes));
+            GuestMemory::ReadCommittedCheckedUnsynced(resource.baseAddress, observed);
+        }
         // The registry generation moves on every mapping mutation, so an unchanged value means every recorded backing is still current. Read it before the lookups: a mutation racing them leaves the stored value old and the next sync refreshes again.
         if (const auto registryGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix(); registryGeneration != backingGeneration) {
             for (std::size_t unit = 0; unit < unitBacking.size(); ++unit) unitBacking[unit] = RegisteredBacking(target.address + unit * unitBytes);
@@ -2228,6 +2233,7 @@ public:
         if (depthCleared || (clearing && !storing) || !anyUnit(changed)) {
             if (!observed.empty()) commitGuestSnapshot(changed, observed);
             unitGeneration.assign(unitGeneration.size(), generation);
+            unloadedPlanes &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
             return;
         }
         StorageTexture::NoteRefreshWork();
@@ -2243,6 +2249,7 @@ public:
             static_cast<void>(mirrorPlane.storage->Refresh());
         }
         unitGeneration.assign(unitGeneration.size(), generation);
+        unloadedPlanes &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
         const auto mirror = mirrorPlane.storage;
         static const bool fromAlias = std::getenv("APS5_NO_DEPTH_FROM_ALIAS") == nullptr;
         if (fromAlias && StoresUnits(*mirror)) {
@@ -2288,9 +2295,11 @@ public:
         const auto bytes = static_cast<std::size_t>(StencilMirrorBytes());
         GuestMemory::CollectWrites(resource.baseAddress, bytes);
         const auto generation = GuestMemory::TrackerGeneration();
-        const bool changed = GuestMemory::Watched(resource.baseAddress, bytes) ?
+        const auto previouslyUnloaded = unloadedPlanes;
+        const bool changed = (unloadedPlanes & VK_IMAGE_ASPECT_STENCIL_BIT) != 0 || (GuestMemory::Watched(resource.baseAddress, bytes) ?
             stencilGeneration != 0u && GuestMemory::WrittenSince(resource.baseAddress, bytes, stencilGeneration) :
-            stencilBaseline.size() == bytes && !GuestMemory::EqualsCommittedUnsynced(resource.baseAddress, stencilBaseline);
+            stencilBaseline.size() == bytes && !GuestMemory::EqualsCommittedUnsynced(resource.baseAddress, stencilBaseline));
+        unloadedPlanes &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
         const auto previousGeneration = stencilGeneration;
         stencilGeneration = generation;
         if (!changed || (pendingClear & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) return;
@@ -2315,6 +2324,7 @@ public:
             stencilBaseline = std::move(previousBaseline);
             stencilGeneration = previousGeneration;
             stencilStale = previousStale;
+            unloadedPlanes = previouslyUnloaded;
             throw;
         }
         written = ++depthWrites;
@@ -2334,6 +2344,7 @@ public:
         if (StencilMirrorable()) TakeStencilBaseline();
     }
 
+    VkImageAspectFlags unloadedPlanes = 0;
     bool stencilStale = false;
     std::uint64_t stencilGeneration = 0;
     std::vector<std::byte> stencilBaseline;
@@ -3766,10 +3777,30 @@ PlaneOwners& stencilOwners() {
     return *owners;
 }
 
+bool mirrorable(const DepthTarget& target);
+GuestTextureResource mirrorResource(const DepthTarget& target);
+GuestTextureResource stencilResource(const DepthTarget& target);
+void storePlane(DepthSurface& surface, VkImageAspectFlagBits aspect);
+
+bool samePlaneLayout(const DepthSurface& owner, const DepthSurface& surface, VkImageAspectFlagBits aspect) {
+    if (owner.target.firstSlice == surface.target.firstSlice) return true;
+    if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) return !surface.StencilMirrorable() || !owner.StencilMirrorable() || stencilResource(owner.target).pipeBankXor == stencilResource(surface.target).pipeBankXor;
+    return !mirrorable(surface.target) || !mirrorable(owner.target) || mirrorResource(owner.target).pipeBankXor == mirrorResource(surface.target).pipeBankXor;
+}
+
 void takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address, VkImageAspectFlagBits aspect, bool created, VkImageAspectFlags clearAspects) {
     auto& entry = owners[{surface.context.device, address}];
     auto* owner = entry.surface;
-    const bool compatible = owner != nullptr && owner->active->load(std::memory_order_acquire) && owner != &surface && owner->target.format == surface.target.format && owner->target.samples == surface.target.samples && owner->target.extent.width == surface.target.extent.width && owner->target.extent.height == surface.target.extent.height;
+    const bool sameImage = owner != nullptr && owner->active->load(std::memory_order_acquire) && owner != &surface && owner->target.format == surface.target.format && owner->target.samples == surface.target.samples && owner->target.extent.width == surface.target.extent.width && owner->target.extent.height == surface.target.extent.height;
+    const bool compatible = sameImage && samePlaneLayout(*owner, surface, aspect);
+    if (sameImage && !compatible) {
+        if ((owner->pendingClear & aspect) == 0 && (aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? surface.depthFill.has_value() : surface.stencilFill.has_value())) {
+            surface.ForgetClear(aspect);
+            if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) retireStencil(surface);
+        }
+        storePlane(*owner, aspect);
+        if (created && (clearAspects & aspect) == 0) surface.unloadedPlanes |= aspect;
+    }
     if (compatible && aspect == VK_IMAGE_ASPECT_DEPTH_BIT) surface.TakeGuestSnapshotFrom(*owner);
     if (compatible && (!created || (clearAspects & aspect) == 0)) {
         if ((owner->pendingClear & aspect) != 0) {
@@ -5116,12 +5147,7 @@ void storeStaleStencil(DepthSurface& surface) {
     surface.NoteStencilStored(GuestMemory::TrackerGeneration());
 }
 
-void retire(DepthSurface& surface) {
-    surface.retired = true;
-    for (auto* owners : {&depthOwners(), &stencilOwners()}) {
-        std::erase_if(*owners, [&](const auto& entry) { return entry.second.surface == &surface; });
-    }
-    retireStencil(surface);
+void retireDepth(DepthSurface& surface) {
     if (!surface.AnyStale()) return;
     surface.ClearStale();
     const auto plane = stalePlaneRange(surface);
@@ -5132,10 +5158,18 @@ void retire(DepthSurface& surface) {
     publishStaleHull(planes);
 }
 
-void retireStoringStale(DepthSurface& surface) {
-    if (!surface.StencilWrittenInMemory()) storeStaleStencil(surface);
+void retire(DepthSurface& surface) {
+    surface.retired = true;
+    for (auto* owners : {&depthOwners(), &stencilOwners()}) {
+        std::erase_if(*owners, [&](const auto& entry) { return entry.second.surface == &surface; });
+    }
+    retireStencil(surface);
+    retireDepth(surface);
+}
+
+void storeStaleDepth(DepthSurface& surface, void (*release)(DepthSurface&)) {
     if (!surface.AnyStale() || !mirrorable(surface.target)) {
-        retire(surface);
+        release(surface);
         return;
     }
     const auto resource = mirrorResource(surface.target);
@@ -5152,10 +5186,24 @@ void retireStoringStale(DepthSurface& surface) {
     if ((surface.pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 && anyUnit(written)) units.assign(units.size(), false);
     std::shared_ptr<StorageTexture> mirror;
     if (anyUnit(units) && (!anyUnit(written) || surface.StoresUnits(*surface.Mirror(resource)))) mirror = surface.StoreDepthPlane(resource, units);
-    retire(surface);
+    release(surface);
     if (mirror == nullptr) return;
     const auto [begin, end] = surface.UnitHull(units, planeBytes);
     if (StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "depth plane store")) surface.NoteStored(units, GuestMemory::TrackerGeneration());
+}
+
+void storePlane(DepthSurface& surface, VkImageAspectFlagBits aspect) {
+    if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
+        storeStaleDepth(surface, retireDepth);
+        return;
+    }
+    if (!surface.StencilWrittenInMemory()) storeStaleStencil(surface);
+    retireStencil(surface);
+}
+
+void retireStoringStale(DepthSurface& surface) {
+    if (!surface.StencilWrittenInMemory()) storeStaleStencil(surface);
+    storeStaleDepth(surface, retire);
 }
 }
 
