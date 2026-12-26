@@ -1100,7 +1100,7 @@ constexpr std::size_t LinkedTableCallees = 64u;
 
 std::uint64_t HashWords(std::uint64_t hash, std::span<const std::uint32_t> words);
 
-std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::TableCall& call, std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>>& dependencies, bool split = false, std::vector<std::uint64_t>* codeHashes = nullptr) {
+std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::TableCall& call, std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>>& dependencies, bool split = false, std::vector<std::uint64_t>* codeHashes = nullptr, bool record = true) {
     constexpr std::uint64_t limitBytes = 64u << 20u;
     constexpr std::size_t limitCallees = LinkedTableCallees;
     const auto slot = call.userDataRegister - request.context.userDataBaseRegister;
@@ -1112,12 +1112,12 @@ std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompil
         std::memcpy(descriptor.fields.data(), words, sizeof(words));
     } else {
         const auto pointer = call.constantPointer ? *call.constantPointer : static_cast<std::uint64_t>(request.context.userData[slot]) | static_cast<std::uint64_t>(request.context.userData[slot + 1u]) << 32u;
-        const auto words = ReadGuestBytes(pointer + call.descriptorOffset, 16u, "call table descriptor", dependencies, !split);
+        const auto words = ReadGuestBytes(pointer + call.descriptorOffset, 16u, "call table descriptor", dependencies, !split && record);
         std::memcpy(descriptor.fields.data(), words.data(), words.size());
     }
     if (call.nestedDescriptorOffset) {
         if (*call.nestedDescriptorOffset + 16ull > descriptor.GetSize()) throw std::runtime_error("the buffer holding its call table descriptor has " + std::to_string(descriptor.GetSize()) + " bytes, too few for offset " + hexText(*call.nestedDescriptorOffset));
-        const auto nested = ReadGuestBytes(descriptor.Base48() + *call.nestedDescriptorOffset, 16u, "nested call table descriptor", dependencies, !split);
+        const auto nested = ReadGuestBytes(descriptor.Base48() + *call.nestedDescriptorOffset, 16u, "nested call table descriptor", dependencies, !split && record);
         std::memcpy(descriptor.fields.data(), nested.data(), nested.size());
     }
     const auto bytes = descriptor.GetSize();
@@ -1181,13 +1181,13 @@ std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompil
             dependency->words.resize(offset + count);
             std::memcpy(dependency->words.data() + offset, table.data() + address - descriptor.Base48(), count * sizeof(std::uint32_t));
         }
-        RecordLinkDependency(std::move(dependency), dependencies);
+        if (record) RecordLinkDependency(std::move(dependency), dependencies);
     }
     if (!split && targets.size() > limitCallees) throw std::runtime_error("its call table holds " + std::to_string(targets.size()) + " distinct targets; at most " + std::to_string(limitCallees) + " are linked");
     std::vector<ShaderRecompiler::TableCallee> callees;
     std::uint64_t calleeBytes = 0;
     for (const auto target : targets) {
-        callees.push_back({target, ReadUserDataCallee(target, call.linkRegister, dependencies, true, !split)});
+        callees.push_back({target, ReadUserDataCallee(target, call.linkRegister, dependencies, true, !split && record)});
         calleeBytes += callees.back().code.size() * sizeof(std::uint32_t);
         if (split && calleeBytes > SplitTableCallMaxCalleeBytes) {
             throw std::runtime_error("its call table's " + std::to_string(targets.size()) + " distinct targets hold more than " + std::to_string(SplitTableCallMaxCalleeBytes) + " bytes of callee code; at most " + std::to_string(SplitTableCallMaxCalleeBytes) + " are split");
@@ -1258,7 +1258,7 @@ std::optional<std::vector<std::uint32_t>> RetargetDriverBlockPointers(std::span<
 }
 #endif
 
-std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(const ShaderRecompiler::RecompileRequest& request, const ShaderSnapshot& snapshot, std::size_t codeOffset) {
+std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(const ShaderRecompiler::RecompileRequest& request, const ShaderSnapshot& snapshot, std::size_t codeOffset, bool record) {
     const bool gcnVertex = ShaderRecompiler::GcnGuestShaders() && request.shader.stage == ShaderRecompiler::ShaderStage::Vertex;
     if (request.shader.stage != ShaderRecompiler::ShaderStage::Compute && !gcnVertex) return nullptr;
     const auto code = request.shader.code;
@@ -1295,7 +1295,29 @@ std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(con
         sites = candidate->sites;
         if (candidate->linked != nullptr && unchanged(*candidate)) {
             auto reused = std::make_shared<PreparedShaderState::UserDataLink>(*candidate);
-            for (std::size_t index = 0; index < reused->callees.size(); ++index) RecordLinkDependency(reused->callees[index], std::as_bytes(std::span(reused->code[index])), reused->dependencies);
+            if (!record) {
+                reused->keptDependencies.clear();
+                return reused;
+            }
+            for (const auto& kept : std::exchange(reused->keptDependencies, {})) {
+                if (auto block = kept.lock()) reused->dependencies.push_back(std::move(block));
+            }
+            auto rebuilt = false;
+            for (std::size_t index = 0; index < reused->callees.size(); ++index) {
+                const auto address = reused->callees[index];
+                const auto& words = reused->code[index];
+                const auto live = std::any_of(reused->dependencies.begin(), reused->dependencies.end(), [&](const auto& block) {
+                    return block->runs.size() == 1u && block->runs.front().first == address && block->runs.front().second == words.size() && block->words == words;
+                });
+                if (live) continue;
+                RecordLinkDependency(address, std::as_bytes(std::span(words)), reused->dependencies);
+                rebuilt = true;
+            }
+            if (rebuilt) {
+                std::lock_guard lock(prepared.mutex);
+                const auto memo = std::find_if(prepared.userDataLinks.begin(), prepared.userDataLinks.end(), [&](const auto& kept) { return sameProgram(kept) && kept.linked == reused->linked; });
+                if (memo != prepared.userDataLinks.end()) memo->keptDependencies.assign(reused->dependencies.begin(), reused->dependencies.end());
+            }
             return reused;
         }
     }
@@ -1325,6 +1347,7 @@ std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(con
         if (retained.linked == nullptr && std::any_of(links.begin(), links.end(), sameProgram)) return;
         if (std::count_if(links.begin(), links.end(), sameProgram) >= static_cast<std::ptrdiff_t>(UserDataLinksPerProgram)) links.erase(std::find_if(links.begin(), links.end(), sameProgram));
         auto memo = retained;
+        memo.keptDependencies.assign(memo.dependencies.begin(), memo.dependencies.end());
         memo.dependencies = decltype(memo.dependencies){};
         links.push_back(std::move(memo));
     };
@@ -1337,7 +1360,7 @@ std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(con
     for (const auto& call : calls) {
         const auto address = addressOf(call);
         try {
-            callees.push_back(ReadUserDataCallee(address, call.linkRegister, link.dependencies));
+            callees.push_back(ReadUserDataCallee(address, call.linkRegister, link.dependencies, false, record));
         } catch (const std::exception& error) {
             throw std::runtime_error("AGC driver: compute shader " + hexText(request.shader.codeAddress) + " calls user data s[" + std::to_string(call.userDataRegister) + ":" +
                 std::to_string(call.userDataRegister + 1u) + "] at program counter " + hexText(call.programCounter) + ", but " + error.what());
@@ -1346,7 +1369,7 @@ std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(con
     std::vector<std::vector<ShaderRecompiler::TableCallee>> tableCallees;
     for (const auto& call : tableCalls) {
         try {
-            tableCallees.push_back(ReadTableCallees(request, call, link.dependencies));
+            tableCallees.push_back(ReadTableCallees(request, call, link.dependencies, false, nullptr, record));
         } catch (const std::exception& error) {
             throw std::runtime_error("AGC driver: compute shader " + hexText(request.shader.codeAddress) + " calls a target loaded from a table at program counter " + hexText(call.programCounter) + ", but " + error.what());
         }
@@ -1948,7 +1971,7 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
     require(codeOffset < snapshot.code.size(), "prepared shader code offset is outside the snapshot");
     const auto code = std::span(snapshot.code).subspan(codeOffset);
     require(request.shader.code.data() == code.data() && request.shader.code.size() == code.size(), "prepared invocation does not refer to registered code");
-    const auto link = LinkUserDataCallees(request, snapshot, codeOffset);
+    const auto link = LinkUserDataCallees(request, snapshot, codeOffset, linking != nullptr);
     if (linking != nullptr) *linking = link != nullptr && !link->dependencies.empty() ? link : nullptr;
     const auto shared = link != nullptr ? link->linked : nullptr;
     ShaderRecompiler::LinkedCalls tail;
