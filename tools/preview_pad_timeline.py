@@ -10,7 +10,7 @@ from pad_timeline import compile_timeline, load_timeline
 
 
 def preview(document, repeat=1, gap_ms=200, start_delay_ms=0, poll_interval_ms=None, button_names=False,
-            byte_budget=False, at_ms=None, button_holds=False, annotate_events=False):
+            byte_budget=False, at_ms=None, button_holds=False, annotate_events=False, timing_summary=False):
     query_at_ms = at_ms
     if poll_interval_ms is not None and (type(poll_interval_ms) is not int or poll_interval_ms <= 0):
         raise ValueError("poll_interval_ms must be a positive integer")
@@ -31,6 +31,17 @@ def preview(document, repeat=1, gap_ms=200, start_delay_ms=0, poll_interval_ms=N
         previous_end = at_ms + hold_ms
     result = {"preview": True, "event_count": len(events), "duration_ms": events[-1]["at_ms"] + events[-1]["hold_ms"],
               "idle_intervals": idle_intervals, "events": events}
+    if timing_summary:
+        gaps = [{"start_ms": event["at_ms"] + event["hold_ms"], "end_ms": following["at_ms"],
+                 "duration_ms": following["at_ms"] - event["at_ms"] - event["hold_ms"],
+                 "previous_event_index": index, "next_event_index": index + 1}
+                for index, (event, following) in enumerate(zip(events, events[1:]))
+                if event["at_ms"] + event["hold_ms"] < following["at_ms"]]
+        longest_gap = max(gaps, key=lambda gap: gap["duration_ms"]) if gaps else None
+        result["timing_summary"] = {"initial_delay_ms": events[0]["at_ms"],
+                                    "scheduled_hold_ms": sum(event["hold_ms"] for event in events),
+                                    "between_event_idle_ms": sum(gap["duration_ms"] for gap in gaps),
+                                    "longest_gap": longest_gap}
     if annotate_events:
         source_count = len(document["events"])
         for index, event in enumerate(events):
@@ -101,11 +112,13 @@ def main(argv=None):
     parser.add_argument("--at-ms", type=int, help="show the compiled timeline state at this timestamp")
     parser.add_argument("--button-holds", action="store_true", help="summarize the longest contiguous hold for each button")
     parser.add_argument("--annotate-events", action="store_true", help="include repetition and source-row attribution")
+    parser.add_argument("--timing-summary", action="store_true", help="summarize scheduled holds and idle gaps")
     args = parser.parse_args(argv)
     try:
         document = load_timeline(args.timeline)
         result = preview(document, args.repeat, args.gap_ms, args.start_delay_ms, args.poll_interval_ms,
-                         args.button_names, args.byte_budget, args.at_ms, args.button_holds, args.annotate_events)
+                         args.button_names, args.byte_budget, args.at_ms, args.button_holds, args.annotate_events,
+                         args.timing_summary)
     except OSError as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
     except (ValueError, RecursionError) as error:
@@ -122,6 +135,18 @@ def main(argv=None):
             names = f" [{', '.join(event['button_names'])}]" if args.button_names else ""
             attribution = f" iteration {event['iteration']} source {event['source_index']}" if args.annotate_events else ""
             lines.append(f"{event['at_ms']} {event['hold_ms']} 0x{event['buttons']:x}{names}{sticks}{attribution}")
+        if args.timing_summary:
+            summary = result["timing_summary"]
+            lines.append(f"Timing summary: {summary['initial_delay_ms']} ms initial delay, "
+                         f"{summary['scheduled_hold_ms']} ms scheduled holds, "
+                         f"{summary['between_event_idle_ms']} ms between events.")
+            gap = summary["longest_gap"]
+            if gap:
+                lines.append(f"Longest between-event gap: {gap['duration_ms']} ms between events "
+                             f"{gap['previous_event_index']} and {gap['next_event_index']} "
+                             f"([{gap['start_ms']}, {gap['end_ms']}) ms).")
+            else:
+                lines.append("Longest between-event gap: none.")
         if args.poll_interval_ms is not None:
             lines.append(f"State-only polling every {args.poll_interval_ms} ms may miss these short intervals:")
             if result["sampling_warnings"]:
