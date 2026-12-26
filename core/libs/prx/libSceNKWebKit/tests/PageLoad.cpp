@@ -147,7 +147,7 @@ void RunUntilIdle() {
 constexpr const char* kStateNames[] = {"wLoad", "dLoad", "wTitle", "dTitle", "wAct", "dAct", "wSec", "dSec", "wProg", "dProg", "wBack", "dBack", "wFwd", "dFwd",
     "wNet", "dNet", "wCert", "dCert", "wResp", "dResp", "swap"};
 
-enum StateEvent { LoadingChanged = 1, TitleChanged = 3, SecurityChanged = 7, ProgressChanged = 9, CertificateChanged = 17, ProcessesSwapped = 20 };
+enum StateEvent { LoadingChanged = 1, TitleChanging = 2, TitleChanged = 3, SecurityChanged = 7, ProgressChanged = 9, CertificateChanged = 17, ProcessesSwapped = 20 };
 
 enum Event { Start, Commit, Parsed, Finish, Fail, FrameStart, FrameCommit, FrameFinish, FrameFail, Policy, Terminated };
 constexpr const char* kEventNames[] = {"start", "commit", "parsed", "finish", "fail", "frame start", "frame commit", "frame finish", "frame fail", "policy", "terminated"};
@@ -1259,7 +1259,11 @@ returned active - prov - comm - pend - title '' prog 0.00 | no frame)");
         scene.Turn();
         WKPageTerminate(scene.page);
         WKPageSetPaginationMode(scene.page, 0);
-        Require(Stopped([&] { WKPageGetPageCount(scene.page); }) == "WKPageGetPageCount not implemented");
+        const auto stops = [&] { return Stopped([&] { WKPageGetPageCount(scene.page); }) == "WKPageGetPageCount not implemented"; };
+        Require(stops());
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        Require(scene.TakeEvents().ends_with(kLoad) && stops());
     }
     {
         Scene scene("inspector made after terminating");
@@ -1663,6 +1667,18 @@ inside active 'H/a' prov - comm 'H/a' pend - title 'x' prog 1.00 | frame finishe
 . wLoad wAct wProg dProg dAct dLoad)" + std::string(kLoadAfterPage));
     }
     {
+        Scene scene("load when the title is about to change");
+        changeAt(scene, TitleChanging, false);
+        RequireEvents(scene, R"(
+. wNet dNet
+parsed
+. wProg dProg wLoad dLoad
+finish
+. wTitle
+inside active 'H/a' prov - comm 'H/a' pend - title '' prog 1.00 | frame finished url 'H/a' prov - title 'x' type 'text/html'
+. dTitle)" + std::string(kLoadAfterPage));
+    }
+    {
         Scene scene("terminate when the title changes");
         changeAt(scene, TitleChanged, true);
         RequireEvents(scene, R"(
@@ -2048,6 +2064,16 @@ void TestProgramOfWebKit610() {
         RequireEvents(scene, noTexts);
         scene.Turn();
         RequireEvents(scene, "");
+
+        other.Load("<title>x</title>");
+        other.Turn();
+        other.TakeEvents();
+        scene.hooks[Terminated] = [&other](Scene&) { other.Load("<title>x</title>", "https://example.test/2"); };
+        other.hooks[Terminated] = [](Scene& at) { Require(PageText(at.page).starts_with("active 'H/2' prov - comm 'H/a' pend 'H/2'")); };
+        WKPageTerminate(scene.page);
+        other.Turn();
+        Require(other.hooks[Terminated] == nullptr && PageText(other.page) == "active - prov - comm - pend - title '' prog 0.00 | no frame");
+        RequireEvents(other, "\n. wLoad wAct wProg dProg dAct dLoad\nterminated\n. wTitle wLoad wAct wSec wProg dProg dSec dAct dLoad dTitle");
     }
     {
         Scene scene("close with open questions in a program of WebKit 610");
