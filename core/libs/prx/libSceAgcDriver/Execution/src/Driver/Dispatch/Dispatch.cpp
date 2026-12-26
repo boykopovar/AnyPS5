@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/BufferCopy.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DwordPatternFill.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/OffsetLift.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/OffsetTwins.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
@@ -407,6 +408,78 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
     }
 }
 
+namespace {
+
+bool LiftOffsetTwins() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_LIFT_OFFSET_TWINS");
+        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+struct OffsetLiftState {
+    std::filesystem::path path = OffsetLiftRecordPath();
+    OffsetLiftPlanner planner{path.empty() ? OffsetLiftRecord{} : LoadOffsetLiftRecord(path)};
+    std::mutex mutex;
+};
+
+OffsetLiftState& offsetLift() {
+    static OffsetLiftState state;
+    return state;
+}
+
+thread_local bool offsetLiftLiteralRetry = false;
+
+struct OffsetLiftLiteralRetry {
+    bool previous = std::exchange(offsetLiftLiteralRetry, true);
+    OffsetLiftLiteralRetry() = default;
+    OffsetLiftLiteralRetry(const OffsetLiftLiteralRetry&) = delete;
+    OffsetLiftLiteralRetry& operator=(const OffsetLiftLiteralRetry&) = delete;
+    ~OffsetLiftLiteralRetry() { offsetLiftLiteralRetry = previous; }
+};
+
+void saveOffsetLiftRecord(OffsetLiftState& state) noexcept {
+    try {
+        if (state.path.empty() || !state.planner.Registry().TakeChanged()) return;
+        std::lock_guard lock(state.mutex);
+        if (!SaveOffsetLiftRecord(state.path, state.planner.Registry().Record())) std::fprintf(stderr, "[offset-lift] could not write the family record %s\n", state.path.string().c_str());
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[offset-lift] could not write the family record (%s)\n", error.what());
+    }
+}
+
+std::vector<std::uint32_t> offsetLiftPlan(const std::shared_ptr<const ShaderSnapshot>& snapshot, std::size_t codeOffset, std::uint64_t address) {
+    if (!LiftOffsetTwins() || snapshot->type != 0 || offsetLiftLiteralRetry) return {};
+    try {
+        auto& state = offsetLift();
+        auto result = state.planner.Plan(address, snapshot, codeOffset, std::span(snapshot->code).subspan(codeOffset));
+        saveOffsetLiftRecord(state);
+        if (result.failure) std::fprintf(stderr, "[offset-lift] 0x%llx: planning failed (%s); building it literal\n", static_cast<unsigned long long>(address), result.failure->c_str());
+        if (result.announce) {
+            const auto totals = state.planner.Registry().Totals();
+            std::fprintf(stderr, "[offset-lift] 0x%llx: lifting %zu load offsets (families seen: %zu, from the record: %zu, widened: %zu)\n", static_cast<unsigned long long>(address), result.plan.size(), totals.families, totals.fromRecord, totals.widenings);
+        }
+        return std::move(result.plan);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[offset-lift] 0x%llx: planning failed (%s); building it literal\n", static_cast<unsigned long long>(address), error.what());
+        return {};
+    }
+}
+
+void refuseOffsetLift(const std::shared_ptr<const ShaderSnapshot>& snapshot, std::size_t codeOffset, std::uint64_t address, const std::exception& failure) noexcept {
+    try {
+        auto& state = offsetLift();
+        state.planner.Refuse(address, std::span(snapshot->code).subspan(codeOffset), IsLiftedOffsetFailure(failure));
+        saveOffsetLiftRecord(state);
+        std::fprintf(stderr, "[offset-lift] 0x%llx: the lifted build failed (%s); building its family literal\n", static_cast<unsigned long long>(address), failure.what());
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[offset-lift] 0x%llx: could not refuse its family (%s)\n", static_cast<unsigned long long>(address), error.what());
+    }
+}
+
+}
+
 void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::uint64_t indirectArguments) {
     const bool behindWait = unsatisfiedWaitPending();
     PerformanceTimer timing("Driver.Dispatch");
@@ -577,6 +650,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             return;
         }
     }
+    const auto liftPlan = offsetLiftPlan(registeredShader, codeOffset, address);
+    request.context.liftedOffsets = liftPlan;
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     static std::atomic<double> captureMs{0}, keyMs{0}, recompileMs{0}, deviceMs{0};
     static std::atomic<std::uint64_t> cacheHits{0};
@@ -630,6 +705,10 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     for (const auto word : userData) mixUser(word);
     if (request.target.windowSelects) mix(0x57534c43u);
     if (request.target.splitWaveGroups) mix(0x53504c49u);
+    if (!request.context.liftedOffsets.empty()) {
+        mix(0x4c494654u);
+        for (const auto programCounter : request.context.liftedOffsets) mix(programCounter);
+    }
 
     static const bool keyHygiene = std::getenv("APS5_NO_DISPATCH_KEY_HYGIENE") == nullptr;
     if (keyHygiene) {
@@ -855,6 +934,13 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             if (!resolving) NoteDispatchDropped(address);
             return;
         } catch (const std::exception& error) {
+            if (!request.context.liftedOffsets.empty()) {
+                refuseOffsetLift(registeredShader, codeOffset, address, error);
+                if (resolving) throw;
+                const OffsetLiftLiteralRetry literalRetry;
+                dispatch(queue, packet, submission, indirectArguments);
+                return;
+            }
             if (resolving) throw;
             if (lateItem && pendingAtStart) {
                 DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "item_refused");

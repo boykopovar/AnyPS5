@@ -569,6 +569,48 @@ void verifyElementFlags() {
     require(flags.empty() && flags == ElementFlags{}, "cleared element flags are not empty");
 }
 
+CompiledVariant liftedOffsetVariant(std::uint32_t count) {
+    auto variant = sampleVariant();
+    variant.info.bindings.liftedOffsetCount = count;
+    variant.bindings.layout.liftedOffsetCount = count;
+    variant.artifact.liftedOffsetValues.clear();
+    for (std::uint32_t slot = 0; slot < count; ++slot) variant.artifact.liftedOffsetValues.push_back(0x40u + slot * 4u);
+    return variant;
+}
+
+ShaderDiskCache::LoadStatus decodeWithoutThrow(std::span<const std::byte> file, std::span<const std::byte> key, CompiledVariant& variant, const std::string& what) {
+    try {
+        return ShaderDiskCache::DecodeEntry(file, key, variant);
+    } catch (const std::exception& error) {
+        throw std::runtime_error(what + " throws instead of being rejected: " + error.what());
+    }
+}
+
+void verifyLiftedOffsetCapacity() {
+    SampleRequest sample;
+    const auto key = sample.Key();
+    const auto atCapacity = liftedOffsetVariant(LiftedOffsetCapacity);
+    CompiledVariant decoded;
+    require(decodeWithoutThrow(ShaderDiskCache::EncodeEntry(key, atCapacity), key, decoded, "an entry at the lifted-offset capacity") == ShaderDiskCache::LoadStatus::Loaded, "an entry with " + std::to_string(LiftedOffsetCapacity) + " lifted offsets does not decode");
+    requireSameVariant(atCapacity, decoded, "lifted offsets at capacity");
+    require(decoded.artifact.liftedOffsetValues == atCapacity.artifact.liftedOffsetValues, "lifted offset values do not round trip");
+    for (const bool allocation : {false, true}) {
+        auto oversized = atCapacity;
+        (allocation ? oversized.bindings.layout : oversized.info.bindings).liftedOffsetCount = LiftedOffsetCapacity + 1u;
+        const std::string what = std::string("an entry whose ") + (allocation ? "allocation" : "info") + " layout claims " + std::to_string(LiftedOffsetCapacity + 1u) + " lifted offsets";
+        CompiledVariant rejected;
+        require(decodeWithoutThrow(ShaderDiskCache::EncodeEntry(key, oversized), key, rejected, what) == ShaderDiskCache::LoadStatus::Rejected, what + " is not rejected");
+        require(rejected.info.bindings.liftedOffsetCount == 0 && rejected.bindings.layout.liftedOffsetCount == 0 && rejected.artifact.liftedOffsetValues.empty(), what + " changed the variant it was rejected into");
+    }
+    for (const std::size_t values : {std::size_t{0}, std::size_t{LiftedOffsetCapacity - 1u}, std::size_t{LiftedOffsetCapacity + 1u}}) {
+        auto mismatched = atCapacity;
+        mismatched.artifact.liftedOffsetValues.resize(values, 0x7cu);
+        const std::string what = "an entry with " + std::to_string(values) + " lifted offset values for " + std::to_string(LiftedOffsetCapacity) + " lifted words";
+        CompiledVariant rejected;
+        require(decodeWithoutThrow(ShaderDiskCache::EncodeEntry(key, mismatched), key, rejected, what) == ShaderDiskCache::LoadStatus::Rejected, what + " is not rejected");
+    }
+}
+
 void verifyEntryRoundTrip() {
     SampleRequest sample;
     const auto key = sample.Key();
@@ -620,6 +662,7 @@ void verifyEntryRoundTrip() {
     unknownStage.info.stage = static_cast<IrShaderStage>(static_cast<unsigned>(IrShaderStage::TessellationEvaluation) + 1u);
     require(ShaderDiskCache::DecodeEntry(ShaderDiskCache::EncodeEntry(key, unknownStage), key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "an entry with an unknown shader stage loads");
     requireSameVariant(variant, decoded, "a rejected entry changed the decoded variant");
+    verifyLiftedOffsetCapacity();
 }
 
 struct ScopedZstdEnabled {
@@ -1653,6 +1696,35 @@ void verifyStore() {
     ShaderDiskCache::Store(key, variant);
     ShaderDiskCache::Flush();
     require(ShaderDiskCache::Load(key, loaded), "a rewritten entry does not load");
+}
+
+void verifyOversizedLiftedOffsetsMiss() {
+    require(ShaderDiskCache::Enabled(), "the disk cache is not enabled");
+    for (const auto count : {LiftedOffsetCapacity + 1u, LiftedOffsetCapacity}) {
+        SampleRequest sample;
+        sample.code[3] = 0x1f7e0000u + count;
+        const auto key = sample.Key();
+        const auto variant = liftedOffsetVariant(count);
+        const auto path = ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key);
+        require(WriteFileAtomically(path, ShaderDiskCache::EncodeEntry(key, variant)), "cannot write the entry with " + std::to_string(count) + " lifted offsets");
+        const auto before = ShaderDiskCache::Totals();
+        CompiledVariant loaded;
+        bool hit = false;
+        try {
+            hit = ShaderDiskCache::Load(key, loaded);
+        } catch (const std::exception& error) {
+            throw std::runtime_error("loading a cache entry with " + std::to_string(count) + " lifted offsets throws: " + error.what());
+        }
+        const auto after = ShaderDiskCache::Totals();
+        if (count > LiftedOffsetCapacity) {
+            require(!hit, "a cache entry with " + std::to_string(count) + " lifted offsets loads");
+            require(after.loadFailures == before.loadFailures + 1 && after.hits == before.hits && after.misses == before.misses, "a cache entry with " + std::to_string(count) + " lifted offsets is not counted as one rejected entry");
+        } else {
+            require(hit, "a cache entry with " + std::to_string(count) + " lifted offsets does not load");
+            require(after.hits == before.hits + 1 && after.loadFailures == before.loadFailures, "a cache entry with " + std::to_string(count) + " lifted offsets is not counted as a hit");
+            require(loaded.artifact.liftedOffsetValues == variant.artifact.liftedOffsetValues && loaded.bindings.layout.liftedOffsetCount == count, "a cache entry with " + std::to_string(count) + " lifted offsets loads other values");
+        }
+    }
 }
 
 void verifyOversizedStore() {
@@ -4062,6 +4134,7 @@ int main(int argc, char** argv) {
         verifyPlanKey();
         verifySharedPlans();
         verifyStore();
+        verifyOversizedLiftedOffsetsMiss();
         verifyOversizedStore();
         verifySpecializedStore();
         verifySpecializedSwitch(argv[0]);

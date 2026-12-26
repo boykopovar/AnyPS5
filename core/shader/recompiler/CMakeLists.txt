@@ -341,6 +341,7 @@ function(add_shader_recompiler target runtimeTarget)
             MaterializeShader
             RegistrationResult
             ResolveSource
+            RethrowWithText
             ResourceMaterializer::EvaluateNanoseconds
             ResourceMaterializer::FindBindlessInterface
             ResourceMaterializer::MaterializeNanoseconds
