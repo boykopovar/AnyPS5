@@ -17702,7 +17702,13 @@ void verifyBaseFormattedReadExtent() {
             program.Resources().memoryInfo.push_back(info);
             if (op == IrOpcode::ReadConstBuffer) (void)builder.Emit(op, IrOpcodeType(op), {&descriptor, &zero}, MemoryFlags{index, 0u});
             else if (BufferAccessOf(op) == BufferAccess::Write || BufferAccessOf(op) == BufferAccess::Atomic) (void)builder.Emit(op, IrOpcodeType(op), {&descriptor, &zero, &zero, &zero, &zero, &active}, MemoryFlags{index, 0u});
-            else (void)builder.Emit(op, IrOpcodeType(op), {&descriptor, &zero, unknownOffset ? &unknown : &zero, soffset, &active}, MemoryFlags{index, 0u});
+            else {
+                IrValue* previous = &zero;
+                if (op == IrOpcode::LoadBufferU32x2) previous = &builder.Emit(IrOpcode::CompositeConstructU32x2, IrType::U32x2, {&zero, &zero});
+                else if (op == IrOpcode::LoadBufferU32x3) previous = &builder.Emit(IrOpcode::CompositeConstructU32x3, IrType::U32x3, {&zero, &zero, &zero});
+                else if (op == IrOpcode::LoadBufferU32x4) previous = &builder.Emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {&zero, &zero, &zero, &zero});
+                (void)builder.Emit(op, IrOpcodeType(op), {&descriptor, &zero, unknownOffset ? &unknown : &zero, soffset, previous, &active}, MemoryFlags{index, 0u});
+            }
         };
         emit(memory, opcode);
         if (mixed) {

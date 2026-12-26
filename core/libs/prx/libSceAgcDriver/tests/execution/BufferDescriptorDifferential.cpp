@@ -80,7 +80,7 @@ private:
     std::uint8_t* block = nullptr;
 };
 
-constexpr std::array<std::uint32_t, 8> Prologue{0x2c020082u, 0x36040083u, 0x34040482u, 0x34060084u, 0x7e080280u, 0x7e0a0280u, 0x7e0c0280u, 0x7e0e0280u};
+constexpr std::array<std::uint32_t, 8> Prologue{0x2c020082u, 0x36040083u, 0x34040482u, 0x34060084u, 0x7e080281u, 0x7e0a0282u, 0x7e0c0283u, 0x7e0e0284u};
 
 constexpr std::array<std::uint32_t, 14> LoadProgram(std::uint32_t opcode) {
     std::array<std::uint32_t, 14> code{};
@@ -210,7 +210,7 @@ enum SideKind : std::size_t { Specialized, Runtime, SideCount };
 
 constexpr std::array<const char*, SideCount> SideNames{"specialized", "run-time"};
 
-enum class Expect { Equal, EqualInsideBinding, BaselineRefuses, RuntimeStops };
+enum class Expect { Equal, EqualInsideBinding, BaselineRefuses, RuntimeStops, Preserved };
 
 struct Side {
     std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
@@ -271,9 +271,25 @@ public:
             return;
         }
         if (expect == Expect::RuntimeStops) {
-            const bool zero = std::all_of(expected.bytes.begin(), expected.bytes.end(), [](std::uint8_t byte) { return byte == 0u; });
+            const bool d16 = current->code.data() == LoadFormatD16Xyzw.data();
+            bool zero = true;
+            for (std::size_t word = 0; word < expected.bytes.size() / 4u; ++word) {
+                const auto component = static_cast<std::uint32_t>(word % 4u);
+                zero = zero && WordAt(expected.bytes, word) == (d16 && component >= 2u ? component + 1u : 0u);
+            }
             if (!zero || !untouched(runtime)) note(label + ": expected " + SideNames[Specialized] + " to load zero and the run-time side to stop before its store");
             else ++stops;
+            return;
+        }
+        if (expect == Expect::Preserved) {
+            for (std::size_t word = 0; word < expected.bytes.size() / 4u; ++word) {
+                const auto previous = static_cast<std::uint32_t>(word % 4u) + 1u;
+                const auto left = WordAt(expected.bytes, word);
+                const auto right = WordAt(runtime.bytes, word);
+                if (left == previous && right == previous) continue;
+                note(label + ": lane " + std::to_string(word / 4u) + " component " + std::to_string(word % 4u) + " is " + Hex(left) + " and " + Hex(right) + ", expected the previous register value " + Hex(previous));
+                break;
+            }
             return;
         }
         bool clamped = false;
@@ -511,7 +527,7 @@ void TypeMatrix(Differential& differential, const GuestBlock& guest) {
             descriptor.records = 64u;
             descriptor.format = program.formatted ? Formats : RawFormat;
             descriptor.type = type;
-            differential.Run("TYPE " + std::to_string(type), descriptor, 0u, program.store && type != 1u ? Expect::Equal : Expect::BaselineRefuses);
+            differential.Run("TYPE " + std::to_string(type), descriptor, 0u, type == 1u || (type == 3u && !program.store) ? Expect::BaselineRefuses : program.store ? Expect::Equal : Expect::Preserved);
         }
     }
 }

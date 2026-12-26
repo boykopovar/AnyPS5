@@ -116,7 +116,7 @@ std::vector<std::uint32_t> emitLoad(const LoadCase& test, bool active, std::uint
             byteOffset = &emit(IrOpcode::IMul32, IrType::U32, {&global, &constant(4u)});
         }
         if (test.store || test.atomic) emit(test.opcode, test.type, {&handle, &zero, byteOffset, &zero, &constant(0x12345678u), &enabled});
-        else emit(test.opcode, test.type, {&handle, &zero, byteOffset, &zero, &enabled});
+        else emit(test.opcode, test.type, {&handle, &zero, byteOffset, &zero, &zero, &enabled});
     } else {
         if (test.kind == ResourceKind::Gds) program.Metadata().bindings.descriptors.push_back({DescriptorBindingKind::Gds, {0}});
         emit(test.opcode, test.type, {&address, &enabled});

@@ -3392,13 +3392,14 @@ private:
         const auto access = BufferAccessOf(op);
         const bool atomic = access == BufferAccess::Atomic;
         const bool write = access == BufferAccess::Write || atomic;
-        resource.baseFormattedReads = resource.baseFormattedReads && memory.kind == ResourceKind::Buffer && access == BufferAccess::Read && memory.formatted && !memory.typed && memory.dataBits == 32u && memory.offset == 0u && inst.ArgumentCount() == 5u && ZeroReadOffset(resource, inst.Argument(2u)) && ZeroReadOffset(resource, inst.Argument(3u));
+        resource.baseFormattedReads = resource.baseFormattedReads && memory.kind == ResourceKind::Buffer && access == BufferAccess::Read && memory.formatted && !memory.typed && memory.dataBits == 32u && memory.offset == 0u && inst.ArgumentCount() == 6u && ZeroReadOffset(resource, inst.Argument(2u)) && ZeroReadOffset(resource, inst.Argument(3u));
         if (!resource.baseFormattedReads) resource.baseReadZeroMasks.clear();
         resource.firstUsePc = std::min(resource.firstUsePc, pc);
         resource.maxByteExtent = std::max(resource.maxByteExtent, byteExtent(memory));
         resource.read = resource.read || !write || atomic;
         resource.written = resource.written || write;
         resource.atomic = resource.atomic || atomic;
+        resource.lds = resource.lds || memory.lds;
         resource.formatted = resource.formatted || memory.formatted;
         resource.descriptorFormatted = resource.descriptorFormatted || (memory.formatted && !memory.typed);
         if (memory.formatted && memory.typed) {
