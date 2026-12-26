@@ -666,11 +666,13 @@ void Driver::submitDueAfterCommit(VulkanDevice* localDevice) {
     const auto age = pending.has_value() ? now - *pending : std::chrono::steady_clock::duration::zero();
     const bool due = pendingLabelDue(now, labelIdleDeadline()) && (pendingLabelDue(now, labelFlushBusyDeadline()) || !localDevice->SubmittedWorkRunning());
     const bool capped = batchCap() != 0 && Graphics::Recorder::RecordedWorkSinceSubmit() >= batchCap();
-    const bool idle = !due && !capped && Graphics::Recorder::IdleProbeDue(batchIdleCap()) && !localDevice->SubmittedWorkRunning();
-    if (!due && !capped && !idle) return;
+    if (!due && !capped) {
+        if (submitsToIdleGpu(*localDevice)) submitToIdleGpu(*localDevice, true);
+        return;
+    }
     static const bool holdWhileQueued = std::getenv("APS5_LABEL_HOLD_WHILE_QUEUED") != nullptr;
-    if (holdWhileQueued && !capped && !idle && age < labelFlushBusyDeadline() && DrawPipeline::DueCheckQueuedBehindCommit()) return;
-    const PerformanceTrace::SubmitCauseScope cause(due ? SubmitCause::LabelDeadline : idle ? SubmitCause::GpuIdle : SubmitCause::BatchCap);
+    if (holdWhileQueued && !capped && age < labelFlushBusyDeadline() && DrawPipeline::DueCheckQueuedBehindCommit()) return;
+    const PerformanceTrace::SubmitCauseScope cause(due ? SubmitCause::LabelDeadline : SubmitCause::BatchCap);
     localDevice->SubmitRecorded(true);
 }
 

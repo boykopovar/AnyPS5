@@ -1782,16 +1782,17 @@ bool Recorder::OpenGuestWorkForTest() const {
     return open != nullptr && open->guestWork;
 }
 
-void Recorder::CountRecordedWork() {
-    workSinceSubmit.fetch_add(1, std::memory_order_relaxed);
+void Recorder::CountRecordedWork(std::uint64_t count) {
+    workSinceSubmit.fetch_add(count, std::memory_order_relaxed);
 }
 
-bool Recorder::IdleProbeDue(std::uint64_t step) {
-    if (step == 0) return false;
-    const auto work = workSinceSubmit.load(std::memory_order_relaxed);
-    if (work < workAtIdleProbe.load(std::memory_order_relaxed) + step) return false;
+bool Recorder::IdleProbeDue(std::uint64_t work, std::uint64_t step) {
+    return step != 0 && work >= workAtIdleProbe.load(std::memory_order_relaxed) + step;
+}
+
+void Recorder::NoteIdleProbe(std::uint64_t work) {
+    GuestMemory::AssertGpuLockHeld("Recorder::NoteIdleProbe");
     workAtIdleProbe.store(work, std::memory_order_relaxed);
-    return true;
 }
 
 namespace {

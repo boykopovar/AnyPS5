@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/LabelDemand.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
@@ -134,6 +135,21 @@ std::uint64_t Driver::batchCap() {
         return text ? std::strtoull(text, nullptr, 10) : 128ull;
     }();
     return value;
+}
+
+bool Driver::submitsToIdleGpu(VulkanDevice& localDevice) {
+    const auto counted = Graphics::Recorder::RecordedWorkSinceSubmit();
+    if (!Graphics::Recorder::IdleProbeDue(counted, batchIdleCap())) return false;
+    const auto recorded = counted - std::min(counted, DrawPipeline::QueuedWork());
+    if (!Graphics::Recorder::IdleProbeDue(recorded, batchIdleCap())) return false;
+    Graphics::Recorder::NoteIdleProbe(recorded);
+    return !localDevice.SubmittedWorkRunning();
+}
+
+void Driver::submitToIdleGpu(VulkanDevice& localDevice, bool draws) {
+    const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GpuIdle);
+    localDevice.SubmitRecorded(draws);
+    Graphics::Recorder::CountRecordedWork(DrawPipeline::QueuedWork());
 }
 
 std::uint64_t Driver::batchIdleCap() {

@@ -50,7 +50,7 @@ void Driver::flushBetweenPackets(std::uint32_t queue, std::uint32_t header, bool
     const auto work = Graphics::Recorder::RecordedWorkSinceSubmit();
     const bool capped = !submit && !record && batchCap() != 0 && work >= batchCap();
     const bool reap = !submit && !record && !capped && reapDue && (reapEachPacket() || now - LastReapTry::Get() >= ReapInterval);
-    const bool probe = !submit && !record && !recordAtLock && !capped && !reap && batchIdleCap() != 0 && !(DrawPipeline::Active() && DrawPipeline::Queue0().Busy()) && Graphics::Recorder::IdleProbeDue(batchIdleCap());
+    const bool probe = !submit && !record && !recordAtLock && !capped && !reap && batchIdleCap() != 0 && !(DrawPipeline::Active() && DrawPipeline::Queue0().Busy()) && Graphics::Recorder::IdleProbeDue(work, batchIdleCap());
     if (!submit && !record && !capped && !reap && !probe) {
         if (recordAtLock) ++recordTriesSkipped;
         return;
@@ -97,11 +97,12 @@ void Driver::flushBetweenPackets(std::uint32_t queue, std::uint32_t header, bool
         const bool currentDeadline = currentPending.has_value() && pendingLabelDue(std::chrono::steady_clock::now(), labelFlushDeadline());
         const bool currentPacket = currentPending.has_value() && !labelPacket && packetFlush;
         const bool labelDeadline = currentDeadline || (currentPending.has_value() && deferredDue);
-        const bool idle = probe && !currentCap && !currentPacket && !labelDeadline && Graphics::Recorder::RecordedWorkSinceSubmit() >= batchIdleCap() && !localDevice->SubmittedWorkRunning();
+        const bool idle = probe && !currentCap && !currentPacket && !labelDeadline && submitsToIdleGpu(*localDevice);
         if (!currentCap && !currentPacket && !labelDeadline && !idle) return;
-        const auto submitCause = currentPacket ? SubmitCause::Other : labelDeadline ? SubmitCause::LabelDeadline : idle ? SubmitCause::GpuIdle : SubmitCause::BatchCap;
-        {
-            const PerformanceTrace::SubmitCauseScope cause(submitCause);
+        if (idle) {
+            submitToIdleGpu(*localDevice, queue == 0);
+        } else {
+            const PerformanceTrace::SubmitCauseScope cause(currentPacket ? SubmitCause::Other : labelDeadline ? SubmitCause::LabelDeadline : SubmitCause::BatchCap);
             localDevice->SubmitRecorded(queue == 0);
         }
         if (currentPacket) ++packetFlushes;

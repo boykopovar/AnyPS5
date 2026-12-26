@@ -1,7 +1,9 @@
 #include "VulkanTestDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -12,6 +14,7 @@
 #include <windows.h>
 #endif
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -23,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver::DriverDetail {
@@ -33,6 +37,7 @@ struct DriverTestAccess {
     static std::uint64_t BatchCap() { return Driver::batchCap(); }
     static std::uint64_t BatchIdleCap() { return Driver::batchIdleCap(); }
     static void SubmitDueAfterCommit(VulkanDevice& device) { Driver::Get().submitDueAfterCommit(&device); }
+    static void SubmitOpenWork() { Driver::Get().submitOpenWork(nullptr, SubmitCause::EndOfSubmission); }
     static void FlushBetweenPackets() { Driver::Get().flushBetweenPackets(0, 0xc0001000u, false); }
 };
 
@@ -40,6 +45,7 @@ struct DriverTestAccess {
 
 namespace {
 
+using AgcDriver::DriverDetail::DrawPipeline;
 using AgcDriver::DriverDetail::DriverTestAccess;
 using AgcDriver::Graphics::Recorder;
 using AgcDriver::Graphics::Require;
@@ -50,6 +56,7 @@ constexpr std::uint32_t SpinIterations = 1u << 8u;
 constexpr std::uint32_t FirstBusyIterations = 1u << 22u;
 constexpr std::uint32_t LastBusyIterations = 1u << 28u;
 constexpr std::uint32_t WaveSize = 32u;
+constexpr std::uint64_t QueuedCommits = 40;
 constexpr std::chrono::seconds WaitLimit{10};
 
 alignas(256) std::array<std::uint32_t, 15> SpinCode{0xf4080200u, 0xfa000000u, 0xbe840381u, 0x9304ff04u, 0x0019660du, 0x8004ff04u, 0x3c6ef35fu, 0x80828102u, 0xbf078002u, 0xbf85fff9u, 0xbf8cc07fu, 0x7e000204u, 0xe0700000u, 0x80020000u, 0xbf810000u};
@@ -221,6 +228,40 @@ bool GpuStillBusy(AgcDriver::VulkanDevice& device) {
     return device.SubmittedWorkRunning();
 }
 
+void CheckIdleGpuBehindQueue(AgcDriver::VulkanDevice& device, const GuestBlock& block, std::uint64_t idleCap, DrawPipeline::CommitKind kind) {
+    device.WaitIdle();
+    Require(Recorder::Active()->OpenBatchSerial() == 0 && Recorder::RecordedWorkSinceSubmit() == 0, "batch cap: work is open before the queued commits");
+    auto& pipeline = DrawPipeline::Queue0();
+    std::atomic<bool> queued{false};
+    std::vector<std::uint64_t> batches;
+    std::uint64_t open = 0;
+    std::string failure;
+    const auto commit = [&](std::uint64_t index) {
+        while (!queued.load(std::memory_order_acquire)) std::this_thread::yield();
+        const std::array<std::uint32_t, 4> zero{};
+        if (!device.FillBuffer(block.Address() + index * 16, 16, zero)) failure = "a queued commit was not recorded";
+        ++open;
+        const auto epoch = device.SubmittedEpoch();
+        Fire(device, false);
+        if (device.SubmittedEpoch() == epoch) return;
+        batches.push_back(std::exchange(open, 0));
+        while (GpuStillBusy(device)) std::this_thread::yield();
+    };
+    for (std::uint64_t index = 0; index < QueuedCommits; ++index) {
+        pipeline.Enqueue(kind, [&, index] { commit(index); }, {});
+        Recorder::CountRecordedWork();
+    }
+    queued.store(true, std::memory_order_release);
+    pipeline.Drain(DrawPipeline::DrainReason::Submission);
+    Require(failure.empty(), "batch cap: " + failure);
+    Require(batches == std::vector<std::uint64_t>(QueuedCommits / idleCap, idleCap), "batch cap: an idle GPU did not get a batch at every " + std::to_string(idleCap) + " of " + std::to_string(QueuedCommits) + " queued commits; batches " + std::to_string(batches.size()) + ", the first of " + std::to_string(batches.empty() ? 0 : batches.front()));
+    Require(open == QueuedCommits % idleCap && Recorder::Active()->OpenBatchSerial() != 0, "batch cap: the last queued commits are not in the open batch");
+    DriverTestAccess::SubmitOpenWork();
+    Require(Recorder::Active()->OpenBatchSerial() == 0, "batch cap: the end of a submission left its last " + std::to_string(open) + " queued commits open after a submit to an idle GPU");
+    device.WaitIdle();
+    std::cout << "batch cap: " << QueuedCommits << " queued commits reached an idle GPU in batches of " << idleCap << "\n";
+}
+
 void SubmitOpenBatch(AgcDriver::VulkanDevice& device) {
     std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
     device.SubmitRecorded(false);
@@ -273,6 +314,8 @@ int RunIdle(std::uint64_t expected) {
             for (int batch = 0; batch < 2; ++batch) CheckIdleGpu(*device, block, expected, packets);
             CheckBusyGpu(*device, block, cap, packets);
         }
+        Require(DrawPipeline::Depth() > QueuedCommits, "batch cap: the draw pipeline does not hold " + std::to_string(QueuedCommits) + " commits");
+        for (const auto kind : {DrawPipeline::CommitKind::Draw, DrawPipeline::CommitKind::Dispatch, DrawPipeline::CommitKind::BufferFill}) CheckIdleGpuBehindQueue(*device, block, expected, kind);
     }
     device.reset();
     DriverTestAccess::Stop();
