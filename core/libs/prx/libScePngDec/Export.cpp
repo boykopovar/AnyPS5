@@ -243,6 +243,12 @@ struct ChunkScan {
     std::span<const std::uint8_t> shortIdat;
 };
 
+bool validPalette(std::uint32_t length, std::uint8_t colorType) {
+    return length != 0 && length % 3 == 0 && length <= MAX_PALETTE_SIZE
+        && colorType != static_cast<std::uint8_t>(Decoder::Png::ColorType::Grayscale)
+        && colorType != static_cast<std::uint8_t>(Decoder::Png::ColorType::GrayscaleAlpha);
+}
+
 bool validTransparency(const Chunk& chunk, std::uint8_t colorType, bool hasPalette, std::uint32_t paletteEntries) {
     switch (static_cast<Decoder::Png::ColorType>(colorType)) {
     case Decoder::Png::ColorType::Grayscale:
@@ -338,10 +344,7 @@ ChunkScan scanChunks(std::span<const std::uint8_t> png, bool padPalette = true) 
                 return scan;
             }
         } else if (chunk->is("PLTE")) {
-            const bool validLength = chunk->length != 0 && chunk->length % 3 == 0 && chunk->length <= MAX_PALETTE_SIZE;
-            const bool grayscale = *colorType == static_cast<std::uint8_t>(Decoder::Png::ColorType::Grayscale)
-                || *colorType == static_cast<std::uint8_t>(Decoder::Png::ColorType::GrayscaleAlpha);
-            if (paletteSeen || !validLength || grayscale) {
+            if (paletteSeen || !validPalette(chunk->length, *colorType)) {
                 scan.headerResult = SCE_PNG_DEC_ERROR_INVALID_DATA;
                 return scan;
             }
@@ -525,12 +528,7 @@ bool headerAvailable(InputStream& stream) {
         }
         if (chunk.is("IDAT")) return true;
         if (chunk.is("IEND") || (chunk.critical() && !chunk.is("PLTE"))) return true;
-        if (chunk.is("PLTE")) {
-            const bool validLength = chunk.length % 3 == 0 && chunk.length <= MAX_PALETTE_SIZE;
-            if (state.paletteSeen || (*state.colorType == static_cast<std::uint8_t>(Decoder::Png::ColorType::Palette) && !validLength)) {
-                return true;
-            }
-        }
+        if (chunk.is("PLTE") && (state.paletteSeen || !validPalette(chunk.length, *state.colorType))) return true;
         if (!chunk.complete) return false;
         if (chunk.critical() && !chunk.crcValid) return true;
         if (chunk.is("PLTE")) state.paletteSeen = true;
@@ -900,8 +898,14 @@ int32_t APS5_VABI scePngDecDecodeWithInputControl(void* handle, const PngDecInpu
     const std::shared_ptr<InputStream> stream = findStream(context);
     if (!stream) throw std::runtime_error("scePngDecDecodeWithInputControl: decoding without a parsed header is not implemented");
     const StreamUse use(stream);
-    pullImage(*use);
     if ((*use).status < 0) return (*use).status;
+    (*use).input = localParam.input;
+    (*use).argument = localParam.input_argument;
+    pullImage(*use);
+    if ((*use).status < 0) {
+        if ((*use).chunkSize == 0) return std::exchange((*use).status, 0);
+        return (*use).status;
+    }
     if ((*use).data.empty()) return SCE_PNG_DEC_ERROR_INVALID_SIZE;
     PngDecDecodeParam decode{};
     decode.image_mem_addr = localParam.image_mem_addr;
