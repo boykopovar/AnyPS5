@@ -152,13 +152,14 @@ enum class ColorExportPacking : std::uint8_t {
     UnormTruncated16,
     UnormTruncated10_10_10_2,
     UnormTruncated5_6_5,
-    UnormTruncated5_5_5_1
+    UnormTruncated5_5_5_1,
+    Unorm10_10_10_2
 };
 
-inline constexpr auto LastColorExportPacking = ColorExportPacking::UnormTruncated5_5_5_1;
+inline constexpr auto LastColorExportPacking = ColorExportPacking::Unorm10_10_10_2;
 
 constexpr bool TruncatesUnorm(ColorExportPacking packing) {
-    return packing >= ColorExportPacking::UnormTruncated8 && packing <= LastColorExportPacking;
+    return packing >= ColorExportPacking::UnormTruncated8 && packing <= ColorExportPacking::UnormTruncated5_5_5_1;
 }
 
 enum class RasterPrimitive : std::uint8_t {
