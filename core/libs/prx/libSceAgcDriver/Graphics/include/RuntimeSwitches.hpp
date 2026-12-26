@@ -12,7 +12,9 @@ namespace AgcDriver::Graphics {
 
 enum class RuntimeSwitch : std::size_t {
     NoBarrierBatch,
+    NoEpochProofs,
     NoGuardSpans,
+    ArmResident,
     NoOwnedDrawInputs,
     NoPassAttachmentMemo,
     NoImportSegmentMemo,
@@ -27,19 +29,34 @@ enum class RuntimeSwitch : std::size_t {
     NoAliasViews,
     NoTargetMemo,
     NoTargetMemoOverlapCache,
+    ArmBlocks,
     NoStagePoolReuse,
     IndexInPlaceBehindWriter,
     WideLibraryKeys,
+    NoDispatchRelocation,
+    NoMovedRecipes,
     NoFinisherPrepare,
     NoWideTableCopyHle,
     NoSampledLookupMemo,
     NoDccMipFastClear,
     NoTableEntryMemo,
+    NoCaptureKnownLabels,
     PassStaging,
     NoPendingWriteBlocks,
     VerifyPendingWriteBlocks,
     NoSnapshotDigest,
+    AsyncSubmit,
+    NoDigestAliasMemo,
+    NoResidentRanges,
+    NoHashedRecordIndices,
     WindowSelects,
+    BindlessKeepRecent,
+    SplitWaveGroups,
+    NoShadowOverlayCache,
+    KeepInputMirrors,
+    NoHtileHiZAfterState,
+    NoParallelTableCompare,
+    NoTableCompareSkip,
     Count,
 };
 
@@ -49,6 +66,8 @@ const char* Name(RuntimeSwitch id);
 bool Set(RuntimeSwitch id);
 void Assign(RuntimeSwitch id, bool set);
 std::optional<RuntimeSwitch> Find(std::string_view name);
+void AssignFromProfile(RuntimeSwitch id);
+bool SetByProfile(RuntimeSwitch id);
 
 }
 

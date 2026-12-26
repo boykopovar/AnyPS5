@@ -1,3 +1,28 @@
+// Derived from icu4c/source/common/uiter.cpp@84e1f26ea77152936e70d53178a816dbfbf69989 (ICU 68.2):
+// https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/uiter.cpp
+// Derived from icu4c/source/common/unicode/utf8.h@84e1f26ea77152936e70d53178a816dbfbf69989 (ICU 68.2):
+// https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/unicode/utf8.h
+// Derived from icu4c/source/common/utf_impl.cpp@84e1f26ea77152936e70d53178a816dbfbf69989 (ICU 68.2):
+// https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/utf_impl.cpp
+//
+// uiter.cpp's notice, verbatim:
+//   © 2016 and later: Unicode, Inc. and others.
+//   License & terms of use: http://www.unicode.org/copyright.html
+//   Copyright (C) 2002-2012, International Business Machines
+//   Corporation and others.  All Rights Reserved.
+//
+// utf8.h's notice, verbatim:
+//   © 2016 and later: Unicode, Inc. and others.
+//   License & terms of use: http://www.unicode.org/copyright.html
+//   Copyright (C) 1999-2015, International Business Machines
+//   Corporation and others.  All Rights Reserved.
+//
+// utf_impl.cpp's notice, verbatim:
+//   © 2016 and later: Unicode, Inc. and others.
+//   License & terms of use: http://www.unicode.org/copyright.html
+//   Copyright (C) 1999-2012, International Business Machines
+//   Corporation and others.  All Rights Reserved.
+
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>

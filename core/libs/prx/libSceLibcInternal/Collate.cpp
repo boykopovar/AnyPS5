@@ -128,7 +128,7 @@ bool IsExecutableAddress(const void* address) {
         "collate::IsExecutableAddress");
     return mapping && mapping->executable;
 #else
-    NotImplemented_nid_no_patch("collate::IsExecutableAddress");
+    return false;
 #endif
 }
 

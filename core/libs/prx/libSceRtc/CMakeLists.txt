@@ -37,4 +37,15 @@ if(BUILD_TESTING)
         set_tests_properties(guest_rtc_parse_extents PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceRtc>")
     endif()
+
+    add_test_executable(guest_rtc_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestRtcBounds.cpp)
+    target_include_directories(guest_rtc_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_rtc_bounds_tests PRIVATE libSceRtc libkernel libc)
+    configure_windows_unwind(guest_rtc_bounds_tests)
+    add_test(NAME guest_rtc_bounds COMMAND guest_rtc_bounds_tests)
+    set_tests_properties(guest_rtc_bounds PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_rtc_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceRtc>")
+    endif()
 endif()

@@ -216,6 +216,13 @@ void Player::checkEndOfFile() {
         previous = state;
         state = State::EndOfFile;
     }
+    const auto closed = controllerClosed;
+    deliver({EventWarningId, SCE_AVPLAYER_ERROR_WAR_LOOPING_BACK, false, false});
+    if (*closed) return;
+    {
+        std::lock_guard lock(mutex);
+        if (!source || state != State::EndOfFile) return;
+    }
     deliver({EventStateStop, 0, false, false});
 }
 
@@ -232,7 +239,7 @@ int Player::AddSource(std::string_view path, std::uint32_t sourceType) {
     if (sourceType == SourceTypeHls) NotImplemented_nid_no_patch("sceAvPlayerAddSource (HLS)");
     std::lock_guard lock(mutex);
     if (source) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
-    auto opened = OpenSource({memory, file, videoBuffers}, std::string(path), *this);
+    auto opened = OpenSource({memory, file, videoBuffers, ps4Process}, std::string(path), *this);
     if (!opened) {
         previous = state;
         state = State::Error;

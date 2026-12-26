@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
@@ -29,6 +30,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -219,6 +221,7 @@ struct Pass {
     std::uint32_t zFormat = 0;
     std::uint32_t aaMask = 0xffffffffu;
     std::uint32_t colorWidth = Width;
+    std::uint32_t countControl = 0;
 };
 
 void Submit(const Pass& pass, const char* what) {
@@ -244,7 +247,7 @@ void Submit(const Pass& pass, const char* what) {
         {0x111, std::bit_cast<std::uint32_t>(-(Height / 2.0f))}, {0x112, std::bit_cast<std::uint32_t>(Height / 2.0f)},
         {0x113, std::bit_cast<std::uint32_t>(1.0f)}, {0x114, 0}, {0xb4, 0}, {0xb5, std::bit_cast<std::uint32_t>(1.0f)},
         {0x2fe, 0}, {0x302, 0}, {0x306, 0}, {0x30a, 0},
-        {0x000, pass.renderControl}, {0x002, 0}, {0x007, ((Height - 1u) << 16u) | (Width - 1u)},
+        {0x000, pass.renderControl}, {0x001, pass.countControl}, {0x002, 0}, {0x007, ((Height - 1u) << 16u) | (Width - 1u)},
         {0x008, 0}, {0x009, std::bit_cast<std::uint32_t>(1.0f)}, {0x00a, 0}, {0x00b, 0},
         {0x010, 3}, {0x011, 0},
         {0x012, static_cast<std::uint32_t>(depth >> 8u)}, {0x014, static_cast<std::uint32_t>(depth >> 8u)},
@@ -356,6 +359,7 @@ void RunRefusedBeforeDepth(const ColorTargetLayout& layout, Refusal refusal) {
     if (maskExport) refusedPass.zFormat = 9u;
     if (refusal == Refusal::QuadMask) refusedPass.aaMask = 0x0000ffffu;
     if (refusal == Refusal::CountingQuery) {
+        refusedPass.countControl = 0x11000100u;
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         auto* recorder = AgcDriver::Graphics::Recorder::Active();
         Require(recorder != nullptr, what + ": the driver has no command recorder to count samples");
@@ -417,6 +421,44 @@ void RunEqualDepth(const ColorTargetLayout& layout) {
         refused = true;
     }
     Require(refused, what + " under LESS was split, so its EQUAL merge pass blended fragments LESS rejects");
+}
+
+std::uint64_t CensusDraws() {
+    for (int attempt = 0; attempt < 1000; ++attempt) {
+        const auto threads = AgcDriver::PerformanceTrace::ThreadTotals();
+        if (!threads) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+        std::uint64_t draws = 0;
+        for (const auto& thread : *threads) {
+            for (const auto& entry : thread.totals) {
+                if (std::string_view(entry.scope).starts_with("Graphics.DirectCensus.")) draws += entry.count;
+            }
+        }
+        return draws;
+    }
+    throw std::runtime_error("the trace totals stayed locked");
+}
+
+void RunDirectCensus(const ColorTargetLayout& layout) {
+    Require(!AgcDriver::PerformanceTrace::Configured(), "the direct census check runs with APS5_TRACE_* set");
+    const std::array<float, 4> splitColor{0.5f, 0.25f, 0.125f, 0.5f};
+    const auto* killing = PixelProgram(0, splitColor, true);
+    const auto* plain = PixelProgram(1, {0.0f, 0.0f, 0.0f, 1.0f}, false);
+    FillColor(layout);
+    AgcDriver::PerformanceTrace::SetOverlayTotals(true);
+    struct Off {
+        ~Off() { AgcDriver::PerformanceTrace::SetOverlayTotals(false); }
+    } off;
+    const std::string what = "the direct census";
+    const auto start = CensusDraws();
+    Submit({Middle, plain, DepthTest | DepthWrite | Always, 0u, 0u, 0u}, (what + ", the background depth").c_str());
+    const auto background = CensusDraws();
+    Require(background - start == 1, what + " counted the unsplit background draw " + std::to_string(background - start) + " times, not once");
+    Submit({Middle, killing, DepthTest | DepthWrite | LessEqual, LateKill, 0xfu, PremultipliedOver}, (what + ", the split draw").c_str());
+    const auto split = CensusDraws();
+    Require(split - background == 1, what + " counted a late-test merge split " + std::to_string(split - background) + " times, not once for its depth and merge passes");
 }
 
 void RunNarrowMerge() {
@@ -619,6 +661,12 @@ int main(int argc, char** argv) {
             RunEqualDepth(layout);
             try { AgcDriverShutdown_nid_postfix(); } catch (const std::exception&) {}
             std::puts("a late-test merge at the stored depth blended once under LEQUAL and was refused before either pass under LESS");
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--direct-census") {
+            RunDirectCensus(layout);
+            try { AgcDriverShutdown_nid_postfix(); } catch (const std::exception&) {}
+            std::puts("a late-test merge split was counted once by the direct census across its depth and merge passes");
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--narrow-merge") {

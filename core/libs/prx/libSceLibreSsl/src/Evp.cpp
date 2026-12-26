@@ -310,7 +310,7 @@ int Fail(int reason) {
 }
 
 template<class TContext> TContext& RequireContext(TContext* context, const char* function) {
-    if (!context) throw std::invalid_argument(std::string(function) + ": null context");
+    if (!context) GuestFault_nid_no_patch(function);
     return *context;
 }
 

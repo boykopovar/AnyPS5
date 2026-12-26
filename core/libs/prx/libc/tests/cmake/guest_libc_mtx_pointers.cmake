@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+add_test_executable(guest_libc_mtx_pointers_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibcMtxPointers.cpp)
+target_include_directories(guest_libc_mtx_pointers_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(guest_libc_mtx_pointers_tests PRIVATE libc libkernel)
+configure_windows_unwind(guest_libc_mtx_pointers_tests)
+add_test(NAME guest_libc_mtx_pointers COMMAND guest_libc_mtx_pointers_tests)
+set_tests_properties(guest_libc_mtx_pointers PROPERTIES TIMEOUT 20)
+if(WIN32)
+    set_tests_properties(guest_libc_mtx_pointers PROPERTIES ENVIRONMENT_MODIFICATION
+        "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+endif()
+endif()

@@ -1,6 +1,6 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
-#include <stdexcept>
+#include <cerrno>
 
 namespace {
 struct PkeyHeader {
@@ -9,6 +9,11 @@ struct PkeyHeader {
 }
 
 extern "C" int APS5_VABI EVP_PKEY_id_nid_postfix(const void* value) {
-    if (!value) throw std::invalid_argument("EVP_PKEY_id: null key");
-    return static_cast<const PkeyHeader*>(value)->type;
+    if (!value) GuestFault_nid_no_patch(__func__);
+    PkeyHeader header{};
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(&header, value, sizeof(header));
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(__func__);
+    return header.type;
 }

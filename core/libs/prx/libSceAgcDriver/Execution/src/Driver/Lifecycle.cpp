@@ -6,19 +6,25 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestArenaDriverMemory.hpp"
 #include "ShaderDiskCache.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -26,6 +32,7 @@
 #include <cerrno>
 #include <condition_variable>
 #include <exception>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <system_error>
@@ -68,8 +75,8 @@ constexpr std::uint64_t DriverMemoryAddress = MacOsDriverMemoryBase;
 constexpr std::size_t DriverMemoryBytes = DriverMemorySpan;
 constexpr std::uint64_t FsTableAddress = RetargetPs5DriverMemory(0xfe0040000ull);
 #else
-constexpr std::uint64_t DriverMemoryAddress = 0xfe0000000ull + GuestArena::GuestAddressOffset;
-constexpr std::size_t DriverMemoryBytes = 2u << 20u;
+constexpr std::uint64_t DriverMemoryAddress = GuestArena::AgcDriverMemoryAddress;
+constexpr std::size_t DriverMemoryBytes = GuestArena::AgcDriverMemoryBytes;
 constexpr std::uint64_t FsTableAddress = DriverMemoryAddress + 0x40000ull;
 #endif
 constexpr std::uint64_t FsTableSlotBytes = 16u;
@@ -163,12 +170,14 @@ Driver& Driver::Get() {
 
 Driver::~Driver() {
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
     GuestAllocations::GuestAllocationsSetGpuMapObserver_nid_postfix(nullptr);
     stop();
 }
 
 void Driver::Shutdown() {
     stop();
+    raiseIndirectFault();
     std::lock_guard lock(mutex);
     rethrowFailure();
 }
@@ -233,12 +242,15 @@ void Driver::stop() {
     require(!onWorkerThread(), "worker cannot stop itself");
     std::lock_guard shutdownLock(shutdownMutex);
     if (stopped) return;
+    stopQueueCensus();
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
     if (!GuestMemory::StopHostWrites(1000)) std::fprintf(stderr, "[driver] a host write was still inside the driver's hook 1 s into the shutdown; stopping without waiting for it\n");
     LibcRequestShutdown_nid_postfix();
     {
         std::lock_guard lock(mutex);
         stopping = true;
+        MarkPreparationClosed();
         eopFlips.clear();
         for (auto& [queue, worker] : workers) {
             worker.pending.clear();
@@ -295,12 +307,14 @@ Driver::Driver() {
         throw;
     }
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&GuestMemory::PrepareHostWrite);
+    GuestArena::GuestArenaSetArmGate_nid_no_patch([] { return Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::ArmBlocks); });
     GuestAllocations::GuestAllocationsSetGpuMapObserver_nid_postfix([](const GuestAllocations::Mapped& ranges, std::uint64_t generation) {
         const auto import = [&] {
             try {
                 const auto current = Driver::Get().device.Load();
                 if (current == nullptr || current->ImportGuestMemory(ranges, generation, false)) return;
-                std::lock_guard lock(GuestMemory::GpuMutex());
+                std::unique_lock lock(GuestMemory::GpuMutex(), std::try_to_lock);
+                if (!lock.owns_lock()) return;
                 if (Driver::Get().device.Load() == current) current->ImportGuestMemory(ranges, generation, true);
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "[gpu] import of GPU memory at its mapping failed: %s\n", error.what());
@@ -334,6 +348,39 @@ void Driver::WaitIdle() {
         rethrowFailure();
         checkStopping();
     }
+    waitVulkanIdle();
+}
+
+void Driver::WaitForVideoOutReopen(std::uint32_t handle, std::uint64_t address, std::size_t bytes) {
+    require(!onWorkerThread(), "worker cannot wait for itself");
+    {
+        std::unique_lock lock(mutex);
+        const auto target = accepted;
+        ++idleWaiters;
+        changed.wait(lock, [&] {
+            if (failure != nullptr || stopping || completed >= target) return true;
+            const auto finished = std::distance(completedOutOfOrder.begin(), completedOutOfOrder.upper_bound(target));
+            auto pending = target - completed - static_cast<std::uint64_t>(finished);
+            for (const auto& [serial, exemption] : reopenExemptions) {
+                if (serial > target) break;
+                if (exemption.flipHandle == handle) continue;
+                if (exemption.bytes != 0) {
+                    const auto other = exemption.address;
+                    const bool overlaps = other < address ? address - other < exemption.bytes : other - address < bytes;
+                    if (overlaps) continue;
+                }
+                --pending;
+            }
+            return pending == 0;
+        });
+        --idleWaiters;
+        rethrowFailure();
+        checkStopping();
+    }
+    waitVulkanIdle();
+}
+
+void Driver::waitVulkanIdle() {
     std::exception_ptr waitFailure;
     {
         std::lock_guard gpuLock(GuestMemory::GpuMutex());
@@ -349,6 +396,9 @@ void Driver::WaitIdle() {
         ReportFailure(waitFailure);
         std::rethrow_exception(waitFailure);
     }
+    raiseIndirectFault();
+    std::lock_guard lock(mutex);
+    rethrowFailure();
 }
 
 void Driver::WaitDeviceIdle() {
@@ -388,12 +438,20 @@ bool Driver::WaitIdleUnlessTitleWaitsFor(std::chrono::milliseconds timeout) {
 }
 
 bool Driver::WaitSubmissionPacedFor(std::chrono::milliseconds timeout) {
+    return WaitSubmissionPacedFor(timeout, false);
+}
+
+bool Driver::WaitSubmissionPacedFor(std::chrono::milliseconds timeout, bool allowGraphicsLabelWait) {
     require(!onWorkerThread(), "worker cannot wait for itself");
     std::unique_lock lock(mutex);
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     const auto paced = [&] {
         if (failure != nullptr || stopping) return true;
-        return submissionPaced();
+        if (submissionPaced()) return true;
+        if (!allowGraphicsLabelWait) return false;
+        const auto& graphicsWait = awaitedSlots[0];
+        const auto fields = blockedOn(graphicsWait, 0);
+        return fields && (fields->shape >> 32u) == 4 && parkedOnTitle() && awaitedUnchanged(graphicsWait, *fields);
     };
     ++idleWaiters;
     bool done = paced();
@@ -453,6 +511,45 @@ bool Driver::Settled() {
     return failure != nullptr || stopping || completed >= accepted || parkedOnTitle();
 }
 
+AgcDriver::UnsettledState Driver::Unsettled() {
+    AgcDriver::UnsettledState state;
+    {
+        std::lock_guard lock(mutex);
+        state.uncommittedQueue0 = queue0Uncommitted.size();
+        state.runningWorkers = runningWorkers.load(std::memory_order_acquire);
+        state.orderHolders = orderHolders.load(std::memory_order_acquire);
+        state.drawPipelineBusy = DrawPipeline::Queue0().Busy();
+        state.drawFinisherBusy = DrawFinisher::Busy();
+        state.queuedLabelsPending = Graphics::Recorder::QueuedLabelsPending();
+        state.completionsPending = completionsPending();
+        for (const auto& [queue, worker] : workers) {
+            if (awaitedSlots[queue == 0 ? 0 : queue - 0x20 + 1].address.load(std::memory_order_acquire) != 0) continue;
+            if (!worker.executing && worker.pending.empty()) continue;
+            if (state.runningCount == state.running.size()) break;
+            auto& running = state.running[state.runningCount++];
+            running.queue = queue;
+            running.pending = worker.pending.size();
+            const auto packet = worker.executing ? worker.executingPacket.load(std::memory_order_acquire) : 0;
+            if (packet == 0) continue;
+            running.executing = true;
+            running.dword = (packet >> 8u) - 1u;
+            running.opcode = static_cast<std::uint32_t>(packet & 0xffu);
+            const auto name = Pm4::KnownName((3u << 30u) | (running.opcode << 8u));
+            const auto length = std::min(name.size(), running.packet.size() - 1);
+            std::copy_n(name.data(), length, running.packet.data());
+        }
+    }
+    if (const auto localDevice = device.Load()) {
+        const auto now = std::chrono::steady_clock::now();
+        for (const auto& build : localDevice->ComputeBuildsInFlight()) {
+            if (state.buildCount == state.builds.size()) break;
+            const auto elapsed = build.started == std::chrono::steady_clock::time_point{} ? 0 : std::chrono::duration_cast<std::chrono::milliseconds>(now - build.started).count();
+            state.builds[state.buildCount++] = {build.program, build.words, static_cast<std::uint64_t>(std::max<std::int64_t>(elapsed, 0)), build.ahead};
+        }
+    }
+    return state;
+}
+
 void Driver::ReleaseSettled() {
     if (!captureHold.load(std::memory_order_relaxed)) return;
     {
@@ -488,9 +585,23 @@ void Driver::WaitForPipelineJournal() {
     localDevice->WaitForPipelineJournalReplay();
 }
 
+void Driver::ResetReplayQueueState() {
+    std::lock_guard lock(mutex);
+    require(completed == accepted, "cannot reset replay queue state with submissions in flight");
+    queues.clear();
+    resetGraphics = false;
+}
+
 std::pair<std::uint64_t, std::uint64_t> Driver::SerialProgress() {
     std::lock_guard lock(mutex);
     return {accepted, completed};
+}
+
+void Driver::raiseIndirectFault() {
+    const auto fault = Graphics::Recorder::IndirectFault();
+    if (fault.empty()) return;
+    ReportFailure(std::make_exception_ptr(std::runtime_error(fault)));
+    static_cast<void>(Graphics::Recorder::TakeIndirectFault());
 }
 
 std::pair<std::uint64_t, std::uint64_t> Driver::WorkProgress() {
@@ -499,6 +610,7 @@ std::pair<std::uint64_t, std::uint64_t> Driver::WorkProgress() {
 }
 
 void Driver::CheckFailure() {
+    raiseIndirectFault();
     if (failed.load(std::memory_order_acquire)) {
         std::lock_guard lock(mutex);
         rethrowFailure();
@@ -530,6 +642,11 @@ void Driver::ReportFailure(std::exception_ptr error) {
         if (first) PrintFailure(error);
     }
     changed.notify_all();
+    if (first) FrameRecorder::ReportCaptureFailure(error);
+}
+
+bool Driver::Failed() const {
+    return failed.load(std::memory_order_acquire);
 }
 
 void Driver::rethrowFailure() const {

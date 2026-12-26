@@ -1,5 +1,5 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 #include <sys/resource.h>
 #endif
 #include <cerrno>
@@ -14,10 +14,14 @@
 namespace {
 
 long PeakKilobytes() {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     rusage usage{};
     getrusage(RUSAGE_SELF, &usage);
+#ifdef __APPLE__
+    return usage.ru_maxrss / 1024;
+#else
     return usage.ru_maxrss;
+#endif
 #else
     return 0;
 #endif
@@ -124,20 +128,21 @@ int main() {
 
     Require(AES_wrap_key_nid_postfix(&key, nullptr, wrapped, plain, 8) == -1);
     Require(AES_wrap_key_nid_postfix(&key, nullptr, wrapped, plain, 20) == -1);
+    for (const std::uint32_t length : {0u, 8u, 20u}) Require(AES_wrap_key_nid_postfix(nullptr, nullptr, nullptr, nullptr, length) == -1);
 
     bool threw = false;
     try {
         AES_wrap_key_nid_postfix(&key, nullptr, nullptr, plain, sizeof(plain));
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        threw = std::string(error.what()).find("faults on") != std::string::npos;
     }
     Require(threw);
     const auto* const unreadable = reinterpret_cast<const unsigned char*>(0x10);
     const auto wrapThrows = [](auto call) {
         try {
             call();
-        } catch (const std::invalid_argument&) {
-            return true;
+        } catch (const std::runtime_error& error) {
+            return std::string(error.what()).find("faults on") != std::string::npos;
         }
         return false;
     };

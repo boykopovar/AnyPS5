@@ -1,11 +1,14 @@
 import argparse
+import errno
 import heapq
 import html
+import io
 import math
+import os
 import re
 import sys
 import zlib
-from itertools import chain
+from itertools import chain, islice
 from pathlib import Path
 
 import trace_digest
@@ -33,9 +36,21 @@ def iter_window_slices(trace, start_us, end_us, threads=None):
         name = trace.name(tid)
         if threads and name not in threads:
             continue
+        if slices and slices[-1][0] >= end_us:
+            lower, upper = 0, len(slices)
+            while lower < upper:
+                middle = (lower + upper) // 2
+                if slices[middle][0] < end_us:
+                    lower = middle + 1
+                else:
+                    upper = middle
+            slices = islice(slices, lower)
         for ts, dur, slice_name, depth, _ in slices:
+            finish = ts + dur
+            if finish <= start_us:
+                continue
             begin = max(ts, start_us)
-            end = min(ts + dur, end_us)
+            end = min(finish, end_us)
             if end > begin:
                 yield {"thread": name, "tid": tid, "ts": begin, "dur": end - begin,
                        "name": slice_name, "depth": depth}
@@ -137,6 +152,32 @@ def pixel_width(value):
     return number
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(arguments=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -150,17 +191,19 @@ def main(arguments=None):
     parser.add_argument("--max-slices", type=positive_integer, default=5000, help="bars to draw, longest first (default 5000)")
     parser.add_argument("--width", type=pixel_width, default=1000, help="width of the time axis in pixels (default 1000)")
     options = parser.parse_args(arguments)
-    trace = trace_digest.load_trace(options.trace)
-    end_of_trace = max(chain(
-        (ts + dur for slices in trace.slices.values() for ts, dur, _, _, _ in slices),
-        (ts for ts, _ in trace.presents),
-        (ts for counters in trace.folded.values() for ts, _ in counters),
-        (ts for _, ts, _ in trace.losses),
-    ), default=0.0)
+    trace = trace_digest.load_trace(options.trace, include_batches=False)
+    start_us = options.from_ms * 1000.0
+    if options.to_ms is None:
+        end_us = max(chain(
+            (ts + dur for slices in trace.slices.values() for ts, dur, _, _, _ in slices),
+            trace.frame_boundaries(),
+            (ts for counters in trace.folded.values() for ts, _ in counters),
+            (ts for _, ts, _ in trace.losses),
+        ), default=0.0)
+    else:
+        end_us = options.to_ms * 1000.0
     if options.thread:
         trace.select_threads(options.thread)
-    start_us = options.from_ms * 1000.0
-    end_us = end_of_trace if options.to_ms is None else options.to_ms * 1000.0
     if end_us < start_us:
         raise ValueError("window end must be at or after its start")
     slices = iter_window_slices(trace, start_us, end_us, options.thread)
@@ -180,7 +223,7 @@ def main(arguments=None):
     if output.absolute() == options.trace.absolute() or (output.exists() and output.samefile(options.trace)):
         raise ValueError("output must not overwrite the input trace")
     output.write_text(page(svg(laid), options.trace.name, notes), encoding="utf-8", errors="backslashreplace")
-    print(f"wrote {output}")
+    write_stdout(f"wrote {output}\n")
     return 0
 
 

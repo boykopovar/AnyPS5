@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -29,6 +31,8 @@ using namespace SceVideodec2;
 
 using namespace H264Fixture;
 using namespace HevcFixture;
+
+std::uint32_t expectedPitch = 256;
 
 constexpr std::uint32_t CodecAvc = 1;
 constexpr std::uint32_t CodecHevc = 974921;
@@ -156,6 +160,22 @@ AvcPictureInfo queryAvc(const OutputInfo& output) {
     return typed.info;
 }
 
+void checkShortAvc(const OutputInfo& output, const AvcPictureInfo& full) {
+    constexpr std::uint64_t Size = 0x68;
+    alignas(8) std::array<std::uint8_t, sizeof(AvcPictureInfo)> expected;
+    expected.fill(0x5a);
+    std::memcpy(expected.data(), &full, Size);
+    std::memcpy(expected.data(), &Size, sizeof(Size));
+    for (const bool generic : {false, true}) {
+        alignas(8) std::array<std::uint8_t, sizeof(AvcPictureInfo)> bytes;
+        bytes.fill(0x5a);
+        std::memcpy(bytes.data(), &Size, sizeof(Size));
+        auto* info = reinterpret_cast<AvcPictureInfo*>(bytes.data());
+        const int result = generic ? sceVideodec2GetPictureInfo_nid_postfix(&output, info, nullptr) : sceVideodec2GetAvcPictureInfo_nid_postfix(&output, info, nullptr);
+        check(result == 0 && bytes == expected, "the 104-byte AVC picture info isn't the start of the 120-byte one");
+    }
+}
+
 void checkUnprojected(const OutputInfo& output, std::uint64_t size) {
     alignas(8) std::array<std::uint8_t, 0xc8> initial;
     initial.fill(0x5a);
@@ -269,7 +289,7 @@ void testClip(std::uint32_t codec, std::uint32_t profile, const std::vector<std:
         check(output.isValid == frame.isAccepted, "frame buffer acceptance disagrees with the output");
         if (!output.isValid) return false;
         check(pictures < hashes.size(), "more pictures than access units");
-        check(output.codecType == codec && !output.isErrorFrame && output.frameWidth == Width && output.frameHeight == Height && output.framePitch == 256 && output.frameBuffer == buffer.data(), "unexpected picture geometry");
+        check(output.codecType == codec && !output.isErrorFrame && output.frameWidth == Width && output.frameHeight == Height && output.framePitch == expectedPitch && output.frameBuffer == buffer.data(), "unexpected picture geometry");
         AvcPictureInfo info{0x38};
         check(sceVideodec2GetPictureInfo_nid_postfix(&output, &info, nullptr) == static_cast<int>(0x811D0101u) && !info.isValid, "partial AVC destination size was accepted");
         Vp9PictureInfo vp9{sizeof(Vp9PictureInfo)};
@@ -462,7 +482,7 @@ void testDecode(bool lengthPrefixed, bool separateParameters = false) {
         check(output.isValid == frame.isAccepted, "frame buffer acceptance disagrees with the output");
         if (!output.isValid) return false;
         check(pictures < PictureHashes.size(), "more pictures than access units");
-        check(!output.isErrorFrame && output.frameWidth == Width && output.frameHeight == CodedHeight && output.framePitch == 256 && output.frameBuffer == buffer.data(), "unexpected picture geometry");
+        check(!output.isErrorFrame && output.frameWidth == Width && output.frameHeight == CodedHeight && output.framePitch == expectedPitch && output.frameBuffer == buffer.data(), "unexpected picture geometry");
         auto expected = streamRecord(DisplayOrderUnits[pictures]);
         if (separateParameters && expected.idrPictureFlag) {
             expected.sequenceParameterSetPresentFlag = 0;
@@ -470,7 +490,8 @@ void testDecode(bool lengthPrefixed, bool separateParameters = false) {
             expected.auDelimiterPresentFlag = 0;
         }
         check(avcFields(queryAvc(output)) == avcFields(expected), "AVC picture info of picture " + std::to_string(pictures) + " differs");
-        for (const std::uint64_t size : {0x58u, 0x68u}) checkUnprojected(output, size);
+        checkUnprojected(output, 0x58);
+        checkShortAvc(output, queryAvc(output));
         check(hashNv12(buffer.data(), output.framePitch, output.frameHeight) == PictureHashes[pictures], "picture " + std::to_string(pictures) + " differs from the reference");
         ++pictures;
         return true;
@@ -577,6 +598,14 @@ void testLengthPrefixLooksLikeStartCode() {
     mixed[1].insert(mixed[1].begin(), mixedFiller.begin(), mixedFiller.end());
     check(mixed[0][2] == 0 && mixed[0][3] == 1 && mixed[1][0] == 0 && mixed[1][1] == 0 && mixed[1][2] == 1, "the length-prefixed unit does not follow an Annex-B unit with a four-byte start code");
     decodeInOrder(mixed);
+
+    auto switched = accessUnits(true);
+    switched.front() = accessUnits(false).front();
+    switched.front().erase(switched.front().begin());
+    check(switched.front()[2] == 1 && !readsAsOneLengthPrefix(switched.front()), "the first unit needs an unambiguous short start code");
+    check(switched[1][2] != 1 && (switched[1][2] != 0 || switched[1][3] != 1), "the second unit needs an unambiguous length prefix");
+    switched[2].insert(switched[2].begin(), mixedFiller.begin(), mixedFiller.end());
+    decodeInOrder(switched);
 }
 
 void testStartCodeLooksLikeLengthPrefix() {
@@ -1314,8 +1343,35 @@ void testComputeQueues() {
     check(sceVideodec2AllocateComputeQueue_nid_postfix(&config, &memory, &second) == 0 && second != 0 && second != first, "a second compute queue repeats the first");
 }
 
-int main() {
+void writePs4ParamSfo() {
+    std::filesystem::create_directories("app0/sce_sys");
+    struct Entry { std::uint16_t key, format; std::uint32_t length, maximum, offset; };
+    const std::uint32_t header[5] = {0x46535000, 0x0101, 52, 72, 2};
+    const Entry entries[2] = {{0, 0x0204, 8, 8, 0}, {6, 0x0204, 10, 12, 8}};
+    std::ofstream file("app0/sce_sys/param.sfo", std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(header), sizeof(header));
+    file.write(reinterpret_cast<const char*>(entries), sizeof(entries));
+    file << std::string("TITLE\0TITLE_ID\0\0\0\0\0\0", 20) << std::string("Example\0", 8) << "CUSA00000" << std::string("\0\0\0", 3);
+    check(static_cast<bool>(file), "cannot write the PS4 param.sfo");
+}
+
+void testPs4Pitch() {
+    const DecoderConfigInfo config{sizeof(DecoderConfigInfo), 0, CodecAvc, 100, 0, 1920, 1088, 4, 1};
+    DecoderMemoryInfo memory{sizeof(DecoderMemoryInfo)};
+    check(sceVideodec2QueryDecoderMemoryInfo_nid_postfix(&config, &memory) == 0 && memory.maxFrameBufferSize == 1920ull * 1088 * 3 / 2, "a PS4 process pads 1920 pixel rows");
+    expectedPitch = (Width + 63) / 64 * 64;
+    testDecode(false);
+    testClip(CodecHevc, 1, hevcUnits(HevcStream.data(), HevcStream.size()), HevcHashes);
+}
+
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::strcmp(argv[1], "--ps4-process") == 0) {
+            writePs4ParamSfo();
+            testPs4Pitch();
+            std::puts("Videodec2 PS4 process tests passed");
+            return 0;
+        }
         testComputeQueues();
         testFailures();
         testDecode(false);

@@ -1,7 +1,9 @@
 #include "prx/libSceNpCppWebApi/include/Api.hpp"
+#include "prx/libSceNpCppWebApi/include/Internal.hpp"
 #include <atomic>
 #include <array>
 #include <cerrno>
+#include <condition_variable>
 #include <limits>
 #include <cstdint>
 #include <cstddef>
@@ -15,8 +17,11 @@
 #include <string>
 #include <unordered_set>
 #include <unordered_map>
+#include <vector>
 #include "SceTypes.hpp"
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libkernel/include/Api.hpp"
 
 template <typename T>
 static int SetSessionScalar(void* self, std::size_t offset, const T* value, const char* function) {
@@ -45,6 +50,56 @@ static constexpr std::size_t ReferenceCountOffset = 0;
 static constexpr std::size_t VectorReferenceCountOffset = 0x30;
 static constexpr std::uint64_t VectorBodyMagic = 0x434e507056656342ULL;
 static constexpr int TransactionNotStarted = static_cast<int>(0x80553508);
+
+static constexpr int TransactionInvalidArgument = static_cast<int>(0x80553503);
+static constexpr int TransactionCallbackAlreadySet = static_cast<int>(0x80553507);
+static constexpr std::size_t TransactionBodyCallbackOffset = 0x98;
+static constexpr std::size_t TransactionBodyCallbackWithArgumentOffset = 0xa0;
+static constexpr std::size_t TransactionBodyCallbackArgumentOffset = 0xa8;
+static constexpr std::size_t TransactionBodyOptionOffset = 0x78;
+
+struct TransactionBaseObject {
+    void* libContext;
+    unsigned char* body;
+};
+
+static int SetTransactionCallback(void* rawSelf, void* handler, void* handlerWithArgument, void* argument) {
+    auto* self = static_cast<TransactionBaseObject*>(rawSelf);
+    if (self->libContext == nullptr || self->body == nullptr) return TransactionNotStarted;
+    if (handler == nullptr || handlerWithArgument == nullptr) return TransactionInvalidArgument;
+    auto* callbacks = reinterpret_cast<void**>(self->body + TransactionBodyCallbackOffset);
+    if (callbacks[0] != nullptr && callbacks[1] != nullptr) return TransactionCallbackAlreadySet;
+    callbacks[0] = handler;
+    callbacks[1] = handlerWithArgument;
+    *reinterpret_cast<void**>(self->body + TransactionBodyCallbackArgumentOffset) = argument;
+    return 0;
+}
+
+static int SetResponseInformationOption(void* rawSelf, void* option) {
+    auto* self = static_cast<TransactionBaseObject*>(rawSelf);
+    if (self->libContext == nullptr || self->body == nullptr) return TransactionNotStarted;
+    *reinterpret_cast<void**>(self->body + TransactionBodyOptionOffset) = option;
+    return 0;
+}
+
+static void* GetResponseInformationOption(const void* rawSelf) {
+    const auto* self = static_cast<const TransactionBaseObject*>(rawSelf);
+    if (self->body == nullptr) return nullptr;
+    return *reinterpret_cast<void* const*>(self->body + TransactionBodyOptionOffset);
+}
+
+static int GetResponseHeaders(const void* rawSelf, void* headers) {
+    (void)headers;
+    const auto* self = static_cast<const TransactionBaseObject*>(rawSelf);
+    if (self->libContext == nullptr || self->body == nullptr) return TransactionNotStarted;
+    return TransactionNotStarted;
+}
+
+static constexpr int LibContextInvalidArgument = static_cast<int>(0x80553503);
+static constexpr int LibContextOutOfMemory = static_cast<int>(0x80553504);
+static constexpr int LibContextNotInitialized = static_cast<int>(0x80553502);
+static constexpr int LibContextAlreadyInitialized = static_cast<int>(0x80553511);
+static constexpr int LibContextUnsupported = static_cast<int>(0x80553519);
 
 // Offline PSN: request entry points (API calls, transaction start/readData, factories) fail with
 // SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN, the constant shadPS4/fpPS4 document for this code; parameter
@@ -263,7 +318,8 @@ static void* HostVectorEnd(void* out, const void* self, const std::int32_t eleme
 static void* HostIteratorAdvance(void* self, const std::size_t elementSize);
 static bool HostIteratorNotEqual(const void* self, const void* other);
 static std::uint64_t HostVectorSize(const void* self, const std::size_t elementSize, const char* function);
-static void ReleaseIntrusivePtr(IntrusivePtr* self, const std::size_t referenceCountOffset, const char* function);
+using IntrusivePtrDestroy = void (APS5_VABI*)(void*);
+static void ReleaseIntrusivePtr(IntrusivePtr* self, const std::size_t referenceCountOffset, const char* function, IntrusivePtrDestroy destroy = nullptr);
 static void* CopyMemberIntrusivePtr(void* out, const void* self, const std::size_t memberOffset, const std::size_t referenceCountOffset);
 static void* CopyOnlineId(void* out, const void* self, const std::size_t memberOffset);
 
@@ -378,18 +434,6 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_1
     (void)self;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_10Activities2V114UserActivities26GetUsersActivitiesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS9_PvEPFvliSD_ESD_(void* self, void* onFinished, void* onFinishedArgument, void* onError, void* onErrorArgument) {
-    (void)onFinished;
-    (void)onFinishedArgument;
-    (void)onError;
-    (void)onErrorArgument;
-    if (*reinterpret_cast<const void* const*>(static_cast<const std::uint8_t*>(self) + 0x8) == nullptr ||
-        *static_cast<const void* const*>(self) == nullptr) {
-        return TransactionNotStarted;
-    }
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
-}
-
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_10Activities2V114UserActivities26GetUsersActivitiesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE5startEPNS2_10LibContextE(void* self, void* context) {
     (void)self;
     if (context == nullptr) return ParameterInvalidArgument;
@@ -400,24 +444,6 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_10Activities2V114UserActivities26GetUsersActivitiesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE6finishEv(void* self) {
     (void)self;
     return TransactionNotStarted;
-}
-
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_10Activities2V114UserActivities26GetUsersActivitiesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSB_(const void* self, void* headers) {
-    (void)headers;
-    if (*reinterpret_cast<const void* const*>(static_cast<const std::uint8_t*>(self) + 0x8) == nullptr ||
-        *static_cast<const void* const*>(self) == nullptr) {
-        return TransactionNotStarted;
-    }
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
-}
-
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_10Activities2V114UserActivities26GetUsersActivitiesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
-    (void)option;
-    if (*reinterpret_cast<const void* const*>(static_cast<const std::uint8_t*>(self) + 0x8) == nullptr ||
-        *static_cast<const void* const*>(self) == nullptr) {
-        return TransactionNotStarted;
-    }
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
 }
 
 void* APS5_VABI _ZN3sce2Np9CppWebApi12Leaderboards2V122GetRankingResponseBody10getEntriesEv(void* out, void* self) {
@@ -1146,6 +1172,480 @@ int APS5_VABI _ZN3sce2Np9CppWebApi17TitleCloudStorage2V17DataApi23ParameterToDow
     return 0;
 }
 
+// The module keeps the mspace behind a LibContext, which is a single pointer to a
+// per-context arena. Objects allocated by the library are released through that arena.
+struct LibContextState {
+    std::uint64_t magic;
+    void* mspace;
+    void* mapping;
+    std::uint64_t mappingSize;
+    void* context;
+    std::uint32_t operations;
+    std::uint64_t generation;
+    bool terminated;
+    bool released;
+    bool destroyed;
+};
+
+static constexpr std::uint64_t LibContextMagic = 0x4e50434c49424354ULL;
+static std::mutex g_libContextGuard;
+static std::condition_variable_any g_libContextDestroyed;
+static std::vector<LibContextState*> g_libContextStates;
+static std::vector<std::unique_ptr<LibContextState>> g_libContextOwned;
+
+struct ArenaVectorBodyRecord {
+    LibContextState* state;
+    std::int32_t elementKind;
+};
+
+static std::unordered_map<const void*, ArenaVectorBodyRecord> g_arenaVectorBodies;
+static std::uint64_t g_nextArenaGeneration = 1;
+static std::size_t g_pendingArenaUnmaps = 0;
+
+struct ReleasedArenaRange {
+    std::uintptr_t base;
+    std::size_t size;
+    std::uint64_t generation;
+    void* context;
+};
+
+static std::vector<ReleasedArenaRange> g_releasedArenaRanges;
+
+static bool ArenaAddressInside(const std::uintptr_t address, const void* base, const std::size_t size) {
+    if (base == nullptr || size == 0) return false;
+    const std::uintptr_t start = reinterpret_cast<std::uintptr_t>(base);
+    if (start > std::numeric_limits<std::uintptr_t>::max() - size) return false;
+    return address >= start && address - start < size;
+}
+
+static bool ArenaRangeOverlaps(const ReleasedArenaRange& range, const void* mapping, const std::size_t size) {
+    if (mapping == nullptr || size == 0) return false;
+    const std::uintptr_t start = reinterpret_cast<std::uintptr_t>(mapping);
+    if (start > std::numeric_limits<std::uintptr_t>::max() - size) return false;
+    const std::uintptr_t end = start + size;
+    return start < range.base + range.size && range.base < end;
+}
+
+static void RecordReleasedArenaLocked(void* mapping, const std::uint64_t size,
+                                      const std::uint64_t generation, void* context) {
+    if (mapping == nullptr || size == 0) return;
+    const std::size_t length = static_cast<std::size_t>(size);
+    for (auto it = g_releasedArenaRanges.begin(); it != g_releasedArenaRanges.end();) {
+        if (it->context == context && ArenaRangeOverlaps(*it, mapping, length)) it = g_releasedArenaRanges.erase(it);
+        else ++it;
+    }
+    try {
+        g_releasedArenaRanges.push_back(ReleasedArenaRange{
+            reinterpret_cast<std::uintptr_t>(mapping), length, generation, context});
+    } catch (...) {
+    }
+}
+
+static bool ReleasedArenaForContextLocked(void* context, const void* object) {
+    if (context == nullptr || object == nullptr) return false;
+    const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(object);
+    for (const ReleasedArenaRange& range : g_releasedArenaRanges) {
+        if (range.context != context) continue;
+        if (ArenaAddressInside(address, reinterpret_cast<const void*>(range.base), range.size)) return true;
+    }
+    return false;
+}
+
+static bool ReleasedArenaAddressLocked(const void* object) {
+    if (object == nullptr) return false;
+    const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(object);
+    for (const ReleasedArenaRange& range : g_releasedArenaRanges) {
+        if (ArenaAddressInside(address, reinterpret_cast<const void*>(range.base), range.size)) return true;
+    }
+    return false;
+}
+
+static bool PendingArenaUnmapLocked(const void* object) {
+    const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(object);
+    for (const std::unique_ptr<LibContextState>& owned : g_libContextOwned) {
+        const LibContextState* state = owned.get();
+        if (state->magic != LibContextMagic || !state->destroyed || state->mapping == nullptr) continue;
+        if (ArenaAddressInside(address, state->mapping, state->mappingSize)) return true;
+    }
+    return false;
+}
+
+static bool ReleasedArenaDeadLocked(const void* object) {
+    if (object == nullptr) return false;
+    if (g_pendingArenaUnmaps != 0 && PendingArenaUnmapLocked(object)) return true;
+    if (!ReleasedArenaAddressLocked(object)) return false;
+    VirtualQueryInfo info{};
+    return sceKernelVirtualQuery(object, 0, &info, sizeof(info)) != 0;
+}
+
+static bool RetiredArenaBodyAddressReusedLocked(const void* object) {
+    if (object == nullptr) return false;
+    if (PendingArenaUnmapLocked(object)) return false;
+    VirtualQueryInfo info{};
+    return sceKernelVirtualQuery(object, 0, &info, sizeof(info)) == 0;
+}
+
+static LibContextState* ArenaOwnerLocked(const void* object) {
+    if (object == nullptr) return nullptr;
+    const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(object);
+    LibContextState* owner = nullptr;
+    for (LibContextState* state : g_libContextStates) {
+        if (state->magic != LibContextMagic || state->destroyed || state->mapping == nullptr) continue;
+        if (!ArenaAddressInside(address, state->mapping, state->mappingSize)) continue;
+        if (owner == nullptr || state->generation > owner->generation) owner = state;
+    }
+    return owner;
+}
+
+static void ReleaseLibContextArena(LibContextState* state) {
+    if (state == nullptr) return;
+    if (state->mspace != nullptr) {
+        void* mspace = state->mspace;
+        state->mspace = nullptr;
+        sceLibcMspaceDestroy_nid_postfix(mspace);
+    }
+    if (state->mapping != nullptr && state->mappingSize != 0) {
+        void* const mapping = state->mapping;
+        const std::uint64_t mappingSize = state->mappingSize;
+        const int result = sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping),
+                                           static_cast<std::size_t>(mappingSize));
+        if (result == 0) {
+            state->mapping = nullptr;
+            state->mappingSize = 0;
+            RecordReleasedArenaLocked(mapping, mappingSize, state->generation, state->context);
+        }
+    }
+}
+
+static LibContextState* FindLibContextLocked(void* libContext) {
+    if (libContext == nullptr) return nullptr;
+    void* stored = nullptr;
+    std::memcpy(&stored, libContext, sizeof(stored));
+    for (LibContextState* state : g_libContextStates) {
+        if (state->magic != LibContextMagic || state->context != libContext) continue;
+        if (state->terminated || state == stored) return state;
+    }
+    return nullptr;
+}
+
+static LibContextState* FindLiveLibContextLocked(void* libContext) {
+    if (libContext == nullptr) return nullptr;
+    for (LibContextState* state : g_libContextStates) {
+        if (state->magic != LibContextMagic || state->context != libContext) continue;
+        if (!state->terminated && !state->destroyed) return state;
+    }
+    return nullptr;
+}
+
+static LibContextState* AcquireLibContextLocked(void* libContext) {
+    LibContextState* state = FindLibContextLocked(libContext);
+    if (state != nullptr) ++state->operations;
+    return state;
+}
+
+static LibContextState* AcquireLibContext(void* libContext) {
+    std::lock_guard<std::mutex> lock(g_libContextGuard);
+    return AcquireLibContextLocked(libContext);
+}
+
+static LibContextState* AcquireWritableLibContext(void* libContext) {
+    std::lock_guard<std::mutex> lock(g_libContextGuard);
+    LibContextState* state = FindLibContextLocked(libContext);
+    if (state == nullptr || state->terminated || state->destroyed) return nullptr;
+    ++state->operations;
+    return state;
+}
+
+static void DetachLibContextLocked(LibContextState* state) {
+    for (auto it = g_libContextStates.begin(); it != g_libContextStates.end(); ++it) {
+        if (*it == state) {
+            g_libContextStates.erase(it);
+            return;
+        }
+    }
+}
+
+static std::unique_ptr<LibContextState> TakeLibContextOwnedLocked(LibContextState* state) {
+    for (auto it = g_libContextOwned.begin(); it != g_libContextOwned.end(); ++it) {
+        if (it->get() != state) continue;
+        std::unique_ptr<LibContextState> owned = std::move(*it);
+        g_libContextOwned.erase(it);
+        return owned;
+    }
+    return nullptr;
+}
+
+static LibContextState* FindStateByGenerationLocked(const std::uint64_t generation) {
+    if (generation == 0) return nullptr;
+    for (LibContextState* state : g_libContextStates) {
+        if (state->magic != LibContextMagic || state->destroyed) continue;
+        if (state->generation == generation) return state;
+    }
+    return nullptr;
+}
+
+static bool StateContainsObjectLocked(const LibContextState* state, const void* object) {
+    if (state == nullptr || object == nullptr) return false;
+    return ArenaAddressInside(reinterpret_cast<std::uintptr_t>(object), state->mapping, state->mappingSize);
+}
+
+static bool LibContextDrainPendingLocked(void* libContext) {
+    for (LibContextState* state : g_libContextStates) {
+        if (state->magic != LibContextMagic || state->context != libContext) continue;
+        if (state->terminated && !state->destroyed) return true;
+    }
+    return false;
+}
+
+struct ArenaVectorContents {
+    std::vector<IntrusivePtr> pointers;
+    std::vector<CommonString> strings;
+    LibContextState* pending = nullptr;
+};
+
+static bool SnapshotArenaVectorBodiesLocked(LibContextState* state, ArenaVectorContents* contents);
+static void ReleaseDeferredArena(LibContextState* state);
+static void ResetString(CommonString* self);
+
+static void ReleaseArenaVectorContents(ArenaVectorContents& contents) {
+    for (IntrusivePtr& element : contents.pointers) ReleaseIntrusivePtr(&element, 0x00, nullptr);
+    for (CommonString& element : contents.strings) ResetString(&element);
+    if (contents.pending != nullptr) ReleaseDeferredArena(contents.pending);
+    contents.pending = nullptr;
+}
+
+static void DestroyLibContextLocked(LibContextState* state, ArenaVectorContents* contents) {
+    state->destroyed = true;
+    DetachLibContextLocked(state);
+    g_libContextDestroyed.notify_all();
+    if (contents != nullptr && !SnapshotArenaVectorBodiesLocked(state, contents)) {
+        ++g_pendingArenaUnmaps;
+        contents->pending = state;
+        return;
+    }
+    std::unique_ptr<LibContextState> owned = TakeLibContextOwnedLocked(state);
+    ReleaseLibContextArena(state);
+}
+
+static void ReleaseLibContext(LibContextState* state) {
+    ArenaVectorContents contents;
+    {
+        std::lock_guard<std::mutex> lock(g_libContextGuard);
+        --state->operations;
+        if (state->operations == 0 && state->released && !state->destroyed) DestroyLibContextLocked(state, &contents);
+    }
+    ReleaseArenaVectorContents(contents);
+}
+
+struct LibContextOperation {
+    LibContextState* state = nullptr;
+    LibContextOperation() = default;
+    LibContextOperation(const LibContextOperation&) = delete;
+    LibContextOperation& operator=(const LibContextOperation&) = delete;
+    ~LibContextOperation() { Reset(); }
+
+    void Reset() {
+        if (state == nullptr) return;
+        LibContextState* held = state;
+        state = nullptr;
+        ReleaseLibContext(held);
+    }
+
+    void Hold(void* libContext, const char* message) {
+        if (state != nullptr || libContext == nullptr) return;
+        state = AcquireWritableLibContext(libContext);
+        if (state == nullptr) throw std::runtime_error(message);
+    }
+
+    bool HoldArenaBody(const void* body, std::int32_t* elementKind, const char* message) {
+        if (body == nullptr) return false;
+        std::lock_guard<std::mutex> lock(g_libContextGuard);
+        const auto found = g_arenaVectorBodies.find(body);
+        if (found == g_arenaVectorBodies.end()) return false;
+        *elementKind = found->second.elementKind;
+        LibContextState* held = found->second.state;
+        if (held == nullptr && RetiredArenaBodyAddressReusedLocked(body)) {
+            g_arenaVectorBodies.erase(found);
+            return false;
+        }
+        if (held == nullptr || held->magic != LibContextMagic || held->terminated || held->destroyed)
+            throw std::runtime_error(message);
+        if (state == nullptr) {
+            ++held->operations;
+            state = held;
+        }
+        return true;
+    }
+};
+
+struct LibContextArenaReferences {
+    std::vector<LibContextState*> states;
+
+    LibContextArenaReferences() = default;
+    LibContextArenaReferences(const LibContextArenaReferences&) = delete;
+    LibContextArenaReferences& operator=(const LibContextArenaReferences&) = delete;
+    ~LibContextArenaReferences() { Reset(); }
+
+    void Reset() {
+        std::vector<LibContextState*> held = std::move(states);
+        states.clear();
+        for (LibContextState* state : held) ReleaseLibContext(state);
+    }
+
+    bool Contains(const LibContextState* state) const {
+        for (const LibContextState* held : states) {
+            if (held == state) return true;
+        }
+        return false;
+    }
+
+    void AddAcquired(LibContextState* state) {
+        if (state == nullptr) return;
+        if (Contains(state)) {
+            ReleaseLibContext(state);
+            return;
+        }
+        try {
+            states.push_back(state);
+        } catch (...) {
+            ReleaseLibContext(state);
+            throw;
+        }
+    }
+
+    void TryHold(void* libContext, const void* data) { TryHoldDistinct(nullptr, libContext, data); }
+
+    bool HoldArenaBody(const void* body, std::int32_t* elementKind, const char* message) {
+        if (body == nullptr) return false;
+        states.reserve(states.size() + 1);
+        std::lock_guard<std::mutex> lock(g_libContextGuard);
+        const auto found = g_arenaVectorBodies.find(body);
+        if (found == g_arenaVectorBodies.end()) return false;
+        *elementKind = found->second.elementKind;
+        LibContextState* held = found->second.state;
+        if (held == nullptr && RetiredArenaBodyAddressReusedLocked(body)) {
+            g_arenaVectorBodies.erase(found);
+            return false;
+        }
+        if (held == nullptr || held->magic != LibContextMagic || held->destroyed) throw std::runtime_error(message);
+        if (Contains(held)) return true;
+        ++held->operations;
+        states.push_back(held);
+        return true;
+    }
+
+    void TryHoldDistinct(const LibContextOperation* primary, void* libContext, const void* data) {
+        if (libContext == nullptr) return;
+        LibContextState* state = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(g_libContextGuard);
+            state = FindLibContextLocked(libContext);
+            if (state == nullptr) {
+                if (ReleasedArenaForContextLocked(libContext, data))
+                    throw std::runtime_error("libSceNpCppWebApi reads from a released LibContext arena");
+                return;
+            }
+            if ((primary != nullptr && primary->state == state) || Contains(state)) return;
+            ++state->operations;
+        }
+        AddAcquired(state);
+    }
+
+    void DropDuplicate(const LibContextState* state) {
+        if (state == nullptr) return;
+        for (auto it = states.begin(); it != states.end(); ++it) {
+            if (*it != state) continue;
+            states.erase(it);
+            ReleaseLibContext(const_cast<LibContextState*>(state));
+            return;
+        }
+    }
+};
+
+static void* LibContextAllocate(void* libContext, const std::size_t size) {
+    if (libContext == nullptr) return std::malloc(size);
+    LibContextOperation operation;
+    operation.Hold(libContext, "libSceNpCppWebApi allocates through an uninitialized or terminated LibContext");
+    return sceLibcMspaceMalloc_nid_postfix(operation.state->mspace, size);
+}
+
+static void* LibContextAllocatePinned(void* libContext, const std::size_t size, LibContextOperation& operation) {
+    if (libContext == nullptr) return std::malloc(size);
+    operation.Hold(libContext, "libSceNpCppWebApi allocates through an uninitialized or terminated LibContext");
+    return sceLibcMspaceMalloc_nid_postfix(operation.state->mspace, size);
+}
+
+static void* LibContextReallocatePinned(void* libContext, void* object, const std::size_t size, LibContextOperation& operation) {
+    if (libContext == nullptr) return std::realloc(object, size);
+    operation.Hold(libContext, "libSceNpCppWebApi reallocates through an uninitialized or terminated LibContext");
+    return sceLibcMspaceRealloc_nid_postfix(operation.state->mspace, object, size);
+}
+
+static void LibContextDeallocate(void* libContext, void* object) {
+    if (object == nullptr) return;
+    if (libContext == nullptr) {
+        std::free(object);
+        return;
+    }
+    LibContextState* state = AcquireLibContext(libContext);
+    if (state == nullptr) return;
+    sceLibcMspaceFree_nid_postfix(state->mspace, object);
+    ReleaseLibContext(state);
+}
+
+static void* AllocateContextOrHost(void* libContext, const std::size_t size, LibContextOperation& operation) {
+    return LibContextAllocatePinned(libContext, size, operation);
+}
+
+static void* ReallocateContextOrHost(void* libContext, void* object, const std::size_t size, LibContextOperation& operation) {
+    return LibContextReallocatePinned(libContext, object, size, operation);
+}
+
+static void DeallocateContextOrHost(void* libContext, void* object) {
+    LibContextDeallocate(libContext, object);
+}
+
+static bool LibContextMspace(void* libContext, void** mspace) {
+    std::lock_guard<std::mutex> lock(g_libContextGuard);
+    LibContextState* state = FindLibContextLocked(libContext);
+    if (state == nullptr) return false;
+    *mspace = state->mspace;
+    return true;
+}
+
+void* NpCppWebApiContextAllocate(void* libContext, std::size_t size) {
+    return LibContextAllocate(libContext, size);
+}
+
+void NpCppWebApiContextDeallocate(void* libContext, void* object) {
+    LibContextDeallocate(libContext, object);
+}
+
+void* NpCppWebApiContextMspace(void* libContext) {
+    void* mspace = nullptr;
+    return LibContextMspace(libContext, &mspace) ? mspace : nullptr;
+}
+
+void* NpCppWebApiContextReference(void* libContext) {
+    return AcquireLibContext(libContext);
+}
+
+void NpCppWebApiContextDereference(void* reference) {
+    if (reference != nullptr) ReleaseLibContext(static_cast<LibContextState*>(reference));
+}
+
+static std::atomic<void (*)()> g_stringCopyStartForTests{nullptr};
+
+extern "C" void NpCppWebApiSetStringCopyStartForTests_nid_no_patch(void (*hook)()) noexcept {
+    g_stringCopyStartForTests.store(hook, std::memory_order_release);
+}
+
+static std::atomic<void (*)()> g_intrusivePtrReleasePauseForTests{nullptr};
+
+extern "C" void NpCppWebApiSetIntrusivePtrReleasePauseForTests_nid_no_patch(void (*hook)()) noexcept {
+    g_intrusivePtrReleasePauseForTests.store(hook, std::memory_order_release);
+}
+
 int APS5_VABI _ZN3sce2Np9CppWebApi17TitleCloudStorage2V129SetDataInfoRequestBodyFactory6createEPNS1_6Common10LibContextEPvmPNS5_12IntrusivePtrINS3_22SetDataInfoRequestBodyEEE(void* self) {
     (void)self;
     return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
@@ -1316,7 +1816,14 @@ bool APS5_VABI _ZNK3sce2Np9CppWebApi17TitleCloudStorage2V17DataApi25UploadDataRe
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common10InitParamsC1Ev(void* self) {
-    (void)self;
+    auto* bytes = static_cast<std::uint8_t*>(self);
+    std::memset(bytes, 0, 0x10);
+    const std::int32_t value = 0x2bc;
+    std::memcpy(bytes + 0x10, &value, sizeof(value));
+    const std::uint64_t storage = 0x8000;
+    std::memcpy(bytes + 0x18, &storage, sizeof(storage));
+    const std::int32_t arenaSize = 0x80000;
+    std::memcpy(bytes + 0x20, &arenaSize, sizeof(arenaSize));
     return 0;
 }
 
@@ -1330,15 +1837,59 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(uint64_t* self) {
     return 0;
 }
 
-// Initialization succeeds as on an offline console (see libSceJson2); individual requests fail.
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(const void* params, uint64_t* context) {
-    (void)params;
-    if (context) *context = 1;
+    if (context == nullptr) return LibContextInvalidArgument;
+    std::unique_lock<std::mutex> lock(g_libContextGuard);
+    LibContextState* existing = FindLibContextLocked(context);
+    if (existing != nullptr && !existing->terminated) return LibContextAlreadyInitialized;
+    if (params == nullptr) return LibContextInvalidArgument;
+    if (existing != nullptr) {
+        g_libContextDestroyed.wait(lock, [context] { return !LibContextDrainPendingLocked(context); });
+        if (FindLiveLibContextLocked(context) != nullptr) return LibContextAlreadyInitialized;
+    }
+
+    std::uint64_t mode = 0;
+    std::int32_t arenaSize = 0x80000;
+    std::memcpy(&mode, params, sizeof(mode));
+    std::memcpy(&arenaSize, static_cast<const std::uint8_t*>(params) + 0x20, sizeof(arenaSize));
+    if (mode > 1) return LibContextUnsupported;
+    if (arenaSize <= 0) return LibContextOutOfMemory;
+
+    auto owned = std::make_unique<LibContextState>();
+    owned->magic = LibContextMagic;
+    owned->generation = g_nextArenaGeneration++;
+    constexpr const char* Name = "SceNpCppCallbackWorker";
+    void* mapping = nullptr;
+    const int mapResult = sceKernelMapNamedFlexibleMemory(
+        &mapping, static_cast<std::size_t>(arenaSize), 2, 0, Name);
+    if (mapResult < 0) return mapResult;
+
+    void* mspace = sceLibcMspaceCreate_nid_postfix(Name, mapping, static_cast<std::size_t>(arenaSize), 0);
+    if (mspace == nullptr) {
+        sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), static_cast<std::size_t>(arenaSize));
+        return LibContextOutOfMemory;
+    }
+
+    LibContextState* state = owned.get();
+    state->mspace = mspace;
+    state->mapping = mapping;
+    state->mappingSize = static_cast<std::uint64_t>(arenaSize);
+    state->context = context;
+    try {
+        g_libContextOwned.push_back(std::move(owned));
+        g_libContextStates.push_back(state);
+    } catch (...) {
+        state->destroyed = true;
+        ReleaseLibContextArena(state);
+        TakeLibContextOwnedLocked(state);
+        throw;
+    }
+    *context = reinterpret_cast<std::uint64_t>(state);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_12Leaderboards2V122GetRankingResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -1348,7 +1899,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_12
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_12Leaderboards2V123RecordScoreResponseBodyEEENS4_INS6_9RecordApi26RecordScoreResponseHeadersEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -1358,7 +1909,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_12
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_12Leaderboards2V130GetBoardDefinitionResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -1369,6 +1920,9 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_12
 
 static_assert(sizeof(IntrusivePtr) == 0x18);
 
+
+static void APS5_VABI DestroyString(void* object);
+static void APS5_VABI DestroyVectorBody(void* object);
 static std::atomic_ref<std::int32_t> ReferenceCount(void* object, const std::size_t offset) {
     return std::atomic_ref<std::int32_t>(*reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(object) + offset));
 }
@@ -1376,6 +1930,8 @@ static std::atomic_ref<std::int32_t> ReferenceCount(void* object, const std::siz
 struct VectorHandleRegistration {
     IntrusivePtr value;
     bool hostBody;
+    void* allocationContext;
+    std::uint64_t generation;
 };
 
 static std::mutex VectorHandlesMutex;
@@ -1409,23 +1965,52 @@ static void ForgetVectorHandle(const void* self) {
     ForgetVectorHandleLocked(self);
 }
 
-static void ForgetVectorObject(const void* object) {
+static void ForgetVectorObject(const void* object, const std::uint64_t generation) {
     std::lock_guard lock(VectorHandlesMutex);
     const auto owners = VectorHandleOwners.find(object);
     if (owners == VectorHandleOwners.end()) return;
-    for (const void* handle : owners->second) VectorHandles.erase(handle);
-    VectorHandleOwners.erase(owners);
+    for (auto handle = owners->second.begin(); handle != owners->second.end();) {
+        const auto found = VectorHandles.find(*handle);
+        if (found != VectorHandles.end() && found->second.generation != generation) {
+            ++handle;
+            continue;
+        }
+        if (found != VectorHandles.end()) VectorHandles.erase(found);
+        handle = owners->second.erase(handle);
+    }
+    if (owners->second.empty()) VectorHandleOwners.erase(owners);
 }
 
 static bool SameVectorHandle(const IntrusivePtr& left, const IntrusivePtr& right) {
     return left.object == right.object && left.deleter == right.deleter && left.libContext == right.libContext;
 }
 
+static std::uint64_t ResolveHandleGeneration(const void* object, void* allocationContext) {
+    if (object == nullptr) return 0;
+    std::lock_guard<std::mutex> lock(g_libContextGuard);
+    if (allocationContext != nullptr) {
+        LibContextState* preferred = FindLiveLibContextLocked(allocationContext);
+        if (preferred != nullptr && StateContainsObjectLocked(preferred, object)) return preferred->generation;
+    }
+    for (LibContextState* state : g_libContextStates) {
+        if (state->magic != LibContextMagic || state->destroyed) continue;
+        if (StateContainsObjectLocked(state, object)) return state->generation;
+    }
+    return 0;
+}
+
 static void RememberVectorHandle(const IntrusivePtr* self) {
     const bool tagged = TaggedVectorObject(self->object);
+    void* allocationContext = self->libContext;
+    if (tagged) {
+        std::memcpy(&allocationContext, static_cast<const std::uint8_t*>(self->object) + 0x08, sizeof(allocationContext));
+    }
+    const std::uint64_t generation = ResolveHandleGeneration(self->object, allocationContext);
     std::lock_guard lock(VectorHandlesMutex);
     const auto found = VectorHandles.find(self);
-    if (found != VectorHandles.end() && SameVectorHandle(found->second.value, *self) && found->second.hostBody == tagged) return;
+    if (found != VectorHandles.end() && SameVectorHandle(found->second.value, *self) &&
+        found->second.hostBody == tagged && found->second.allocationContext == allocationContext &&
+        found->second.generation == generation) return;
     ForgetVectorHandleLocked(self);
     if (self->object == nullptr) return;
     auto owners = VectorHandleOwners.end();
@@ -1433,7 +2018,7 @@ static void RememberVectorHandle(const IntrusivePtr* self) {
         owners = VectorHandleOwners.try_emplace(self->object).first;
         owners->second.insert(self);
         try {
-            VectorHandles.emplace(self, VectorHandleRegistration{*self, tagged});
+            VectorHandles.emplace(self, VectorHandleRegistration{*self, tagged, allocationContext, generation});
         } catch (...) {
             owners->second.erase(self);
             throw;
@@ -1444,29 +2029,91 @@ static void RememberVectorHandle(const IntrusivePtr* self) {
     }
 }
 
+static bool TakeVectorHandleGeneration(const IntrusivePtr* self, std::uint64_t* generation) {
+    std::lock_guard lock(VectorHandlesMutex);
+    const auto found = VectorHandles.find(self);
+    if (found == VectorHandles.end()) return false;
+    const bool match = SameVectorHandle(found->second.value, *self);
+    *generation = match ? found->second.generation : 0;
+    ForgetVectorHandleLocked(self);
+    return match;
+}
+
 static std::size_t IntrusiveReferenceOffset(const IntrusivePtr* self, const std::size_t requested) {
     return VectorReferenceOffset(requested) && TaggedVectorObject(self->object) ? VectorReferenceCountOffset : requested;
 }
 
-static void CopyIntrusivePtr(IntrusivePtr* self, const IntrusivePtr* source, const std::size_t referenceCountOffset) {
+static void CopyIntrusivePtr(IntrusivePtr* self, const IntrusivePtr* source, const std::size_t referenceCountOffset,
+                             const bool track = true) {
     *self = *source;
-    if (VectorReferenceOffset(referenceCountOffset)) RememberVectorHandle(self);
+    if (track) {
+        try {
+            RememberVectorHandle(self);
+        } catch (const std::bad_alloc&) {
+        }
+    }
     if (self->object) ReferenceCount(self->object, IntrusiveReferenceOffset(self, referenceCountOffset)).fetch_add(1);
 }
 
-static void ReleaseIntrusivePtr(IntrusivePtr* self, const std::size_t referenceCountOffset, const char* function) {
-    if (VectorReferenceOffset(referenceCountOffset)) ForgetVectorHandle(self);
-    if (!self->object) return;
+static void ReleaseHeldIntrusivePtr(IntrusivePtr* self, const std::size_t referenceCountOffset,
+                                    IntrusivePtrDestroy destroy, LibContextState* held) {
     if (ReferenceCount(self->object, IntrusiveReferenceOffset(self, referenceCountOffset)).fetch_sub(1) != 1) return;
-    if (!self->deleter) NotImplemented_nid_no_patch(function);
-    self->deleter(self->object);
+    if (self->deleter != nullptr) {
+        self->deleter(self->object);
+    } else if (TaggedVectorObject(self->object)) {
+        DestroyVectorBody(self->object);
+    } else {
+        LibContextState* state = held;
+        if (state == nullptr) state = AcquireLibContext(self->libContext);
+        if (state != nullptr) {
+            if (destroy != nullptr) destroy(self->object);
+            sceLibcMspaceFree_nid_postfix(state->mspace, self->object);
+            if (state != held) ReleaseLibContext(state);
+        }
+    }
     self->object = nullptr;
     self->deleter = nullptr;
 }
 
-static void AssignIntrusivePtr(IntrusivePtr* self, const IntrusivePtr* source, const std::size_t referenceCountOffset, const char* function) {
+static void ReleaseIntrusivePtr(IntrusivePtr* self, const std::size_t referenceCountOffset,
+                                const char* function, IntrusivePtrDestroy destroy) {
+    (void)function;
+    std::uint64_t generation = 0;
+    const bool registered = TakeVectorHandleGeneration(self, &generation);
+    if (!self->object) return;
+    LibContextState* held = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_libContextGuard);
+        if (registered) {
+            if (generation != 0) {
+                held = FindStateByGenerationLocked(generation);
+                if (held == nullptr) {
+                    self->object = nullptr;
+                    self->deleter = nullptr;
+                    return;
+                }
+                ++held->operations;
+            }
+        } else {
+            held = ArenaOwnerLocked(self->object);
+            if (held != nullptr) {
+                ++held->operations;
+            } else if (ReleasedArenaDeadLocked(self->object)) {
+                self->object = nullptr;
+                self->deleter = nullptr;
+                return;
+            }
+        }
+    }
+    if (const auto hook = g_intrusivePtrReleasePauseForTests.load(std::memory_order_acquire)) hook();
+    ReleaseHeldIntrusivePtr(self, referenceCountOffset, destroy, held);
+    if (held != nullptr) ReleaseLibContext(held);
+}
+
+static void AssignIntrusivePtr(IntrusivePtr* self, const IntrusivePtr* source, const std::size_t referenceCountOffset,
+                               const char* function, IntrusivePtrDestroy destroy = nullptr) {
     if (self->object == source->object) return;
-    ReleaseIntrusivePtr(self, referenceCountOffset, function);
+    ReleaseIntrusivePtr(self, referenceCountOffset, function, destroy);
     CopyIntrusivePtr(self, source, referenceCountOffset);
 }
 
@@ -1636,7 +2283,132 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common21DownStreamTransactionINS2_12Intrusive
 static_assert(sizeof(CommonString) == 0x20 && offsetof(CommonString, buffer) == 0x08);
 static_assert(offsetof(CommonString, bufferSize) == 0x10 && offsetof(CommonString, libContext) == 0x18);
 
+static constexpr int StringInvalidArgument = static_cast<int>(0x80553503);
+static constexpr int StringOutOfMemory = static_cast<int>(0x80553504);
 
+static void ResetString(CommonString* self) {
+    DeallocateContextOrHost(self->libContext, self->buffer);
+    self->buffer = nullptr;
+    self->bufferSize = 0;
+}
+
+static void APS5_VABI DestroyString(void* object) {
+    ResetString(static_cast<CommonString*>(object));
+}
+
+
+static int AssignString(CommonString* self, const char* text) {
+    if (text == nullptr) return StringInvalidArgument;
+    const std::size_t length = std::strlen(text) + 1;
+    LibContextOperation operation;
+    char* buffer = static_cast<char*>(LibContextAllocatePinned(self->libContext, length, operation));
+    if (buffer == nullptr) return StringOutOfMemory;
+    if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
+    std::memcpy(buffer, text, length);
+    LibContextDeallocate(self->libContext, self->buffer);
+    self->buffer = buffer;
+    self->bufferSize = length;
+    return 0;
+}
+
+void APS5_VABI _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(CommonString* self, void* libContext) {
+    self->referenceCount = 0;
+    self->buffer = nullptr;
+    self->bufferSize = 0;
+    self->libContext = libContext;
+}
+
+void APS5_VABI _ZN3sce2Np9CppWebApi6Common6StringC1Ev(CommonString* self) {
+    _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(self, nullptr);
+}
+
+void APS5_VABI _ZN3sce2Np9CppWebApi6Common6StringD1Ev(CommonString* self) {
+    ResetString(self);
+}
+
+void APS5_VABI _ZN3sce2Np9CppWebApi6Common6StringD2Ev(CommonString* self) {
+    ResetString(self);
+}
+
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String8copyFromEPKc(CommonString* self, const char* text) {
+    return AssignString(self, text);
+}
+
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String8copyFromERKS3_(CommonString* self, const CommonString* source) {
+    void* const previousContext = self->libContext;
+    void* const sourceContext = source->libContext;
+    LibContextArenaReferences references;
+    references.TryHold(sourceContext, source->buffer);
+    void* const allocationContext = previousContext != nullptr ? previousContext : sourceContext;
+    if (source->bufferSize == 0) {
+        ResetString(self);
+        self->libContext = allocationContext;
+        return 0;
+    }
+    if (source->buffer == nullptr) return StringInvalidArgument;
+    LibContextOperation operation;
+    char* buffer = static_cast<char*>(LibContextAllocatePinned(allocationContext, source->bufferSize, operation));
+    references.DropDuplicate(operation.state);
+    if (buffer == nullptr) return StringOutOfMemory;
+    if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
+    std::memcpy(buffer, source->buffer, source->bufferSize);
+    LibContextDeallocate(previousContext, self->buffer);
+    self->buffer = buffer;
+    self->bufferSize = source->bufferSize;
+    self->libContext = allocationContext;
+    return 0;
+}
+
+void APS5_VABI _ZN3sce2Np9CppWebApi6Common6String5clearEv(CommonString* self) {
+    ResetString(self);
+}
+
+std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common6String4sizeEv(const CommonString* self) {
+    return self->buffer != nullptr ? static_cast<std::uint64_t>(std::strlen(self->buffer)) : 0;
+}
+
+std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common6String6lengthEv(const CommonString* self) {
+    return self->buffer != nullptr ? static_cast<std::uint64_t>(std::strlen(self->buffer)) : 0;
+}
+
+bool APS5_VABI _ZN3sce2Np9CppWebApi6Common6StringeqERKS3_(const CommonString* self, const CommonString* other) {
+    const char* left = self->buffer != nullptr ? self->buffer : "";
+    const char* right = other->buffer != nullptr ? other->buffer : "";
+    return std::strncmp(left, right, std::strlen(left) + 1) == 0;
+}
+
+void APS5_VABI _ZN3sce2Np9CppWebApi6Common6String10setContextEPNS2_10LibContextE(CommonString* self, void* libContext) {
+    if (self->buffer == nullptr || self->libContext == libContext) {
+        self->libContext = libContext;
+        return;
+    }
+    void* const sourceContext = self->libContext;
+    LibContextArenaReferences references;
+    references.TryHold(sourceContext, self->buffer);
+    if (self->bufferSize == 0) {
+        LibContextDeallocate(self->libContext, self->buffer);
+        self->buffer = nullptr;
+        self->libContext = libContext;
+        return;
+    }
+    LibContextOperation operation;
+    char* migrated = static_cast<char*>(LibContextAllocatePinned(libContext, self->bufferSize, operation));
+    references.DropDuplicate(operation.state);
+    if (migrated == nullptr) throw std::bad_alloc();
+    if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
+    std::memcpy(migrated, self->buffer, self->bufferSize);
+    LibContextDeallocate(self->libContext, self->buffer);
+    self->buffer = migrated;
+    self->libContext = libContext;
+}
+
+std::int32_t APS5_VABI _ZN3sce2Np9CppWebApi6Common6String21intrusive_ptr_add_refEPS3_(CommonString* self) {
+    return std::atomic_ref<std::int32_t>(self->referenceCount).fetch_add(1) + 1;
+}
+
+std::int32_t APS5_VABI _ZN3sce2Np9CppWebApi6Common6String21intrusive_ptr_sub_refEPS3_(CommonString* self) {
+    return std::atomic_ref<std::int32_t>(self->referenceCount).fetch_sub(1);
+}
 
 void* APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_12Leaderboards2V15EntryEEEE3endEv(void* out, void* self) {
     return HostVectorEnd(out, self, 1, sizeof(IntrusivePtr), __func__);
@@ -1651,7 +2423,18 @@ void* APS5_VABI _ZN3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_12Le
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(uint64_t* context) {
-    *context = 0;
+    if (context == nullptr) return LibContextNotInitialized;
+    ArenaVectorContents contents;
+    {
+        std::lock_guard<std::mutex> lock(g_libContextGuard);
+        LibContextState* state = FindLibContextLocked(context);
+        if (state == nullptr || state->terminated) return LibContextNotInitialized;
+        state->terminated = true;
+        state->released = true;
+        *context = 0;
+        if (state->operations == 0) DestroyLibContextLocked(state, &contents);
+    }
+    ReleaseArenaVectorContents(contents);
     return 0;
 }
 
@@ -1844,8 +2627,8 @@ void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_
     return self->object;
 }
 
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_12Leaderboards2V123RecordScoreResponseBodyEEENS4_INS6_9RecordApi26RecordScoreResponseHeadersEEEE18getResponseHeadersERSB_() {
- return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_12Leaderboards2V123RecordScoreResponseBodyEEENS4_INS6_9RecordApi26RecordScoreResponseHeadersEEEE18getResponseHeadersERSB_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
 }
 
 static constexpr int BinaryInvalidArgument = static_cast<int>(0x80553503);
@@ -1965,8 +2748,99 @@ static_assert(sizeof(VectorBody) == 0x50 && offsetof(VectorBody, referenceCount)
 
 static const VectorBody* HostVectorBody(const void* self, std::int32_t elementKind, const char* function);
 
+static void ForgetArenaVectorBody(const void* body) {
+    std::lock_guard<std::mutex> lock(g_libContextGuard);
+    g_arenaVectorBodies.erase(body);
+}
+
+static bool SnapshotArenaVectorBodiesLocked(LibContextState* state, ArenaVectorContents* contents) {
+    std::size_t pointerCount = 0;
+    std::size_t stringCount = 0;
+    for (const auto& entry : g_arenaVectorBodies) {
+        if (entry.second.state != state) continue;
+        const auto* body = static_cast<const VectorBody*>(entry.first);
+        if (body->elements == nullptr) continue;
+        if (entry.second.elementKind == 1) pointerCount += static_cast<std::size_t>(body->size);
+        else if (entry.second.elementKind == 2) stringCount += static_cast<std::size_t>(body->size);
+    }
+    try {
+        contents->pointers.reserve(pointerCount);
+        contents->strings.reserve(stringCount);
+        for (const auto& entry : g_arenaVectorBodies) {
+            if (entry.second.state != state) continue;
+            const auto* body = static_cast<const VectorBody*>(entry.first);
+            if (body->elements == nullptr) continue;
+            if (entry.second.elementKind == 1) {
+                const auto* elements = static_cast<const IntrusivePtr*>(body->elements);
+                for (std::uint64_t index = 0; index < body->size; ++index) {
+                    if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
+                    contents->pointers.push_back(elements[index]);
+                }
+            } else if (entry.second.elementKind == 2) {
+                const auto* elements = static_cast<const CommonString*>(body->elements);
+                for (std::uint64_t index = 0; index < body->size; ++index) {
+                    if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
+                    contents->strings.push_back(elements[index]);
+                }
+            }
+        }
+    } catch (...) {
+        contents->pointers.clear();
+        contents->strings.clear();
+        return false;
+    }
+    for (auto& entry : g_arenaVectorBodies) {
+        if (entry.second.state == state) entry.second.state = nullptr;
+    }
+    return true;
+}
+
+static void ReleaseDeferredArena(LibContextState* state) {
+    for (;;) {
+        const void* bodyAddress = nullptr;
+        std::int32_t elementKind = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_libContextGuard);
+            for (auto it = g_arenaVectorBodies.begin(); it != g_arenaVectorBodies.end(); ++it) {
+                if (it->second.state != state) continue;
+                bodyAddress = it->first;
+                elementKind = it->second.elementKind;
+                it->second.state = nullptr;
+                break;
+            }
+        }
+        if (bodyAddress == nullptr) break;
+        const auto* body = static_cast<const VectorBody*>(bodyAddress);
+        if (body->elements == nullptr) continue;
+        if (elementKind == 1) {
+            const auto* elements = static_cast<const IntrusivePtr*>(body->elements);
+            for (std::uint64_t index = 0; index < body->size; ++index) {
+                IntrusivePtr element = elements[index];
+                if (element.object == nullptr) continue;
+                if (ArenaAddressInside(reinterpret_cast<std::uintptr_t>(element.object), state->mapping, state->mappingSize)) continue;
+                ReleaseIntrusivePtr(&element, 0x00, nullptr);
+            }
+        } else if (elementKind == 2) {
+            const auto* elements = static_cast<const CommonString*>(body->elements);
+            for (std::uint64_t index = 0; index < body->size; ++index) {
+                CommonString element = elements[index];
+                ResetString(&element);
+            }
+        }
+    }
+    std::unique_ptr<LibContextState> owned;
+    {
+        std::lock_guard<std::mutex> lock(g_libContextGuard);
+        owned = TakeLibContextOwnedLocked(state);
+        ReleaseLibContextArena(state);
+        if (g_pendingArenaUnmaps != 0) --g_pendingArenaUnmaps;
+    }
+    owned.reset();
+}
+
 static void APS5_VABI DestroyVectorBody(void* object) {
     auto* body = static_cast<VectorBody*>(object);
+    const std::uint64_t generation = ResolveHandleGeneration(body, body->libContext);
     if (body->elementKind == 1) {
         auto* elements = static_cast<IntrusivePtr*>(body->elements);
         for (std::uint64_t index = 0; index < body->size; ++index) {
@@ -1975,33 +2849,50 @@ static void APS5_VABI DestroyVectorBody(void* object) {
     } else if (body->elementKind == 2) {
         auto* elements = static_cast<CommonString*>(body->elements);
         for (std::uint64_t index = 0; index < body->size; ++index) {
-            std::free(elements[index].buffer);
+            ResetString(&elements[index]);
         }
     }
-    std::free(body->elements);
-    ForgetVectorObject(body);
-    std::free(body);
+    ForgetArenaVectorBody(body);
+    LibContextDeallocate(body->libContext, body->elements);
+    ForgetVectorObject(body, generation);
+    LibContextDeallocate(body->libContext, body);
 }
 
-static VectorBody* VectorBodyFor(IntrusivePtr* self, const std::int32_t elementKind, const char* function) {
+static VectorBody* VectorBodyFor(IntrusivePtr* self, const std::int32_t elementKind, const char* function,
+                                 LibContextOperation& operation) {
     auto* direct = static_cast<VectorBody*>(static_cast<void*>(self));
-    if (direct != nullptr && direct->magic == VectorBodyMagic) {
-        if (direct->elementKind != elementKind) {
+    std::int32_t registeredKind = 0;
+    if (operation.HoldArenaBody(self, &registeredKind,
+                                "libSceNpCppWebApi accesses a vector body through an uninitialized or terminated LibContext")) {
+        if (registeredKind != elementKind) {
             NotImplemented_nid_no_patch(function);
             return nullptr;
         }
         return direct;
     }
+    if (direct != nullptr && direct->magic == VectorBodyMagic) {
+        if (direct->elementKind != elementKind) {
+            NotImplemented_nid_no_patch(function);
+            return nullptr;
+        }
+        operation.Hold(direct->libContext,
+                       "libSceNpCppWebApi accesses a vector body through an uninitialized or terminated LibContext");
+        return direct;
+    }
     auto* body = static_cast<VectorBody*>(self->object);
     if (body == nullptr) {
-        std::unique_ptr<VectorBody, decltype(&std::free)> allocation(
-            static_cast<VectorBody*>(std::calloc(1, sizeof(VectorBody))), &std::free);
-        if (allocation == nullptr) return nullptr;
-        body = allocation.get();
+        operation.Hold(self->libContext, "libSceNpCppWebApi allocates through an uninitialized or terminated LibContext");
+        const bool live = self->libContext != nullptr;
+        body = live
+            ? static_cast<VectorBody*>(LibContextAllocatePinned(self->libContext, sizeof(VectorBody), operation))
+            : static_cast<VectorBody*>(std::calloc(1, sizeof(VectorBody)));
+        if (body == nullptr) return nullptr;
+        if (!live) ForgetArenaVectorBody(body);
+        std::memset(body, 0, sizeof(VectorBody));
         body->magic = VectorBodyMagic;
+        body->libContext = live ? self->libContext : nullptr;
         body->referenceCount = 1;
         body->elementKind = elementKind;
-        body->libContext = self->libContext;
         self->object = body;
         self->deleter = &DestroyVectorBody;
         try {
@@ -2009,15 +2900,44 @@ static VectorBody* VectorBodyFor(IntrusivePtr* self, const std::int32_t elementK
         } catch (const std::bad_alloc&) {
             self->object = nullptr;
             self->deleter = nullptr;
+            LibContextDeallocate(body->libContext, body);
             return nullptr;
         } catch (...) {
             self->object = nullptr;
             self->deleter = nullptr;
+            LibContextDeallocate(body->libContext, body);
             throw;
         }
-        allocation.release();
+        if (operation.state != nullptr) {
+            bool registered = true;
+            {
+                std::lock_guard<std::mutex> lock(g_libContextGuard);
+                try {
+                    g_arenaVectorBodies.insert_or_assign(body, ArenaVectorBodyRecord{operation.state, elementKind});
+                } catch (...) {
+                    registered = false;
+                }
+            }
+            if (!registered) {
+                self->object = nullptr;
+                self->deleter = nullptr;
+                ForgetVectorHandle(self);
+                LibContextDeallocate(body->libContext, body);
+                return nullptr;
+            }
+        }
         return body;
     }
+    void* bodyContext = self->libContext;
+    {
+        std::lock_guard lock(VectorHandlesMutex);
+        const auto found = VectorHandles.find(self);
+        if (found != VectorHandles.end() && SameVectorHandle(found->second.value, *self)) {
+            bodyContext = found->second.allocationContext;
+        }
+    }
+    operation.Hold(bodyContext,
+                   "libSceNpCppWebApi accesses a vector body through an uninitialized or terminated LibContext");
     if (self->deleter == &DestroyVectorBody) {
         if (!TaggedVectorObject(body) || body->elementKind != elementKind) NotImplemented_nid_no_patch(function);
     } else {
@@ -2032,21 +2952,15 @@ static VectorBody* VectorBodyFor(IntrusivePtr* self, const std::int32_t elementK
     return body;
 }
 
-static bool VectorGrow(VectorBody* body, const std::size_t elementSize) {
+static bool VectorGrow(VectorBody* body, const std::size_t elementSize, LibContextOperation& operation) {
     if (body->size < body->capacity) return true;
     const std::uint64_t capacity = body->capacity != 0 ? body->capacity * 2 : 4;
-    void* elements = std::realloc(body->elements, static_cast<std::size_t>(capacity) * elementSize);
+    void* elements = ReallocateContextOrHost(body->libContext, body->elements,
+                                             static_cast<std::size_t>(capacity) * elementSize, operation);
     if (elements == nullptr) return false;
     body->elements = elements;
     body->capacity = capacity;
     return true;
-}
-
-static const VectorBody* ResolveVectorBody(const void* self) {
-    const auto* direct = static_cast<const VectorBody*>(self);
-    if (direct == nullptr) return nullptr;
-    if (direct->magic == VectorBodyMagic) return direct;
-    return static_cast<const VectorBody*>(static_cast<const IntrusivePtr*>(self)->object);
 }
 
 
@@ -2071,11 +2985,15 @@ static IntrusivePtr* HostVectorElement(void* self, const std::uint64_t index, co
 }
 
 static int VectorPushBackIntrusivePtr(IntrusivePtr* self, const IntrusivePtr* element) {
-    VectorBody* body = VectorBodyFor(self, 1, __func__);
-    if (body == nullptr) return -1;
+    LibContextOperation operation;
+    VectorBody* body = VectorBodyFor(self, 1, __func__, operation);
+    if (body == nullptr) return StringOutOfMemory;
+    LibContextArenaReferences references;
+    references.TryHoldDistinct(&operation, element->libContext, element->object);
     const IntrusivePtr copy = *element;
-    if (!VectorGrow(body, sizeof(IntrusivePtr))) return -1;
+    if (!VectorGrow(body, sizeof(IntrusivePtr), operation)) return StringOutOfMemory;
     auto* elements = static_cast<IntrusivePtr*>(body->elements);
+    if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
     elements[body->size] = copy;
     if (copy.object != nullptr) ReferenceCount(copy.object, ReferenceCountOffset).fetch_add(1);
     body->size += 1;
@@ -2083,23 +3001,29 @@ static int VectorPushBackIntrusivePtr(IntrusivePtr* self, const IntrusivePtr* el
 }
 
 static int VectorPushBackString(IntrusivePtr* self, const CommonString* element) {
-    VectorBody* body = VectorBodyFor(self, 2, __func__);
-    if (body == nullptr) return -1;
+    LibContextOperation operation;
+    VectorBody* body = VectorBodyFor(self, 2, __func__, operation);
+    if (body == nullptr) return StringOutOfMemory;
+    LibContextArenaReferences references;
+    references.TryHoldDistinct(&operation, element->libContext, element->buffer);
     CommonString copy = *element;
     copy.referenceCount = 0;
     copy.buffer = nullptr;
     copy.bufferSize = 0;
+    copy.libContext = body->libContext;
     if (element->buffer != nullptr) {
         const std::size_t length = std::strlen(element->buffer) + 1;
-        copy.buffer = static_cast<char*>(std::malloc(length));
-        if (copy.buffer == nullptr) return -1;
+        copy.buffer = static_cast<char*>(AllocateContextOrHost(body->libContext, length, operation));
+        if (copy.buffer == nullptr) return StringOutOfMemory;
+        if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
         std::memcpy(copy.buffer, element->buffer, length);
         copy.bufferSize = length;
     }
-    if (!VectorGrow(body, sizeof(CommonString))) {
-        std::free(copy.buffer);
-        return -1;
+    if (!VectorGrow(body, sizeof(CommonString), operation)) {
+        DeallocateContextOrHost(body->libContext, copy.buffer);
+        return StringOutOfMemory;
     }
+    if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
     static_cast<CommonString*>(body->elements)[body->size] = copy;
     body->size += 1;
     return 0;
@@ -2111,14 +3035,6 @@ static void* VectorIteratorElement(const void* self, std::int32_t elementKind, s
 
 static IntrusivePtr* IntrusiveVectorElements(const IntrusivePtr* self, const bool end, const char* function) {
     return static_cast<IntrusivePtr*>(VectorIteratorElement(self, 1, sizeof(IntrusivePtr), end, function));
-}
-
-static CommonString* StringVectorElements(const IntrusivePtr* self, const bool end, const char* function) {
-    const auto* body = static_cast<const VectorBody*>(self->object);
-    if (body == nullptr) return nullptr;
-    if (body->magic != VectorBodyMagic || body->elementKind != 2) NotImplemented_nid_no_patch(function);
-    auto* elements = static_cast<CommonString*>(body->elements);
-    return end && body->size != 0 ? elements + body->size : elements;
 }
 
 static const VectorBody* HostVectorBody(const void* self, const std::int32_t elementKind, const char* function) {
@@ -2193,11 +3109,12 @@ static bool HostIteratorNotEqual(const void* self, const void* other) {
     return static_cast<const CommonIterator*>(self)->element != static_cast<const CommonIterator*>(other)->element;
 }
 
-static bool VectorReserve(VectorBody* body, const std::size_t elementSize, const std::uint64_t count) {
+static bool VectorReserve(VectorBody* body, const std::size_t elementSize, const std::uint64_t count, LibContextOperation& operation) {
     if (body->capacity >= count) return true;
     std::uint64_t capacity = body->capacity != 0 ? body->capacity : 4;
     while (capacity < count) capacity *= 2;
-    void* elements = std::realloc(body->elements, static_cast<std::size_t>(capacity) * elementSize);
+    void* elements = ReallocateContextOrHost(body->libContext, body->elements,
+                                             static_cast<std::size_t>(capacity) * elementSize, operation);
     if (elements == nullptr) return false;
     body->elements = elements;
     body->capacity = capacity;
@@ -2205,15 +3122,26 @@ static bool VectorReserve(VectorBody* body, const std::size_t elementSize, const
 }
 
 static int HostVectorCopyFrom(IntrusivePtr* self, const IntrusivePtr* source, const char* function) {
-    VectorBody* body = VectorBodyFor(self, 1, function);
+    LibContextOperation operation;
+    VectorBody* body = VectorBodyFor(self, 1, function, operation);
     if (body == nullptr) return ParameterOutOfMemory;
+    LibContextArenaReferences references;
     const auto* sourceDirect = static_cast<const VectorBody*>(static_cast<const void*>(source));
-    const bool sourceIsBody = sourceDirect != nullptr && sourceDirect->magic == VectorBodyMagic;
+    std::int32_t sourceKind = 0;
+    bool sourceIsBody = references.HoldArenaBody(sourceDirect, &sourceKind,
+                                                 "libSceNpCppWebApi reads a vector body through an uninitialized or terminated LibContext");
+    if (!sourceIsBody) sourceIsBody = sourceDirect != nullptr && sourceDirect->magic == VectorBodyMagic;
     const auto* sourceBody = sourceIsBody ? sourceDirect : static_cast<const VectorBody*>(source->object);
-    void** const selfContext = body == static_cast<VectorBody*>(static_cast<void*>(self)) ? &body->libContext : &self->libContext;
     void* const sourceContext = sourceIsBody ? sourceDirect->libContext : source->libContext;
-    if (*selfContext == nullptr) *selfContext = sourceContext;
-    if (body->libContext == nullptr) body->libContext = *selfContext;
+    if (sourceBody != nullptr) references.TryHoldDistinct(&operation, sourceContext, sourceBody);
+    if (body != static_cast<VectorBody*>(static_cast<void*>(self)) && self->libContext == nullptr) {
+        self->libContext = sourceContext;
+        try {
+            RememberVectorHandle(self);
+        } catch (const std::bad_alloc&) {
+            return ParameterOutOfMemory;
+        }
+    }
     if (sourceBody != nullptr && (sourceBody->magic != VectorBodyMagic || sourceBody->elementKind != 1)) {
         NotImplemented_nid_no_patch(function);
         return ParameterOutOfMemory;
@@ -2226,12 +3154,14 @@ static int HostVectorCopyFrom(IntrusivePtr* self, const IntrusivePtr* source, co
     body->size = 0;
     const std::uint64_t count = sourceBody != nullptr ? sourceBody->size : 0;
     if (count == 0) return 0;
-    if (!VectorReserve(body, sizeof(IntrusivePtr), count)) return ParameterOutOfMemory;
+    if (!VectorReserve(body, sizeof(IntrusivePtr), count, operation)) return ParameterOutOfMemory;
     elements = static_cast<IntrusivePtr*>(body->elements);
     const auto* sourceElements = static_cast<const IntrusivePtr*>(sourceBody->elements);
+    if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
     for (std::uint64_t index = 0; index < count; ++index) {
         elements[index] = {};
-        CopyIntrusivePtr(&elements[index], &sourceElements[index], ReferenceCountOffset);
+        references.TryHoldDistinct(&operation, sourceElements[index].libContext, sourceElements[index].object);
+        CopyIntrusivePtr(&elements[index], &sourceElements[index], ReferenceCountOffset, false);
     }
     body->size = count;
     return 0;
@@ -2264,37 +3194,50 @@ static void DestroyHostString(void* field) {
 }
 
 static int HostVectorCopyFromStrings(IntrusivePtr* self, const IntrusivePtr* source, const char* function) {
-    VectorBody* body = VectorBodyFor(self, 2, function);
+    LibContextOperation operation;
+    VectorBody* body = VectorBodyFor(self, 2, function, operation);
     if (body == nullptr) return ParameterOutOfMemory;
+    LibContextArenaReferences references;
     const auto* sourceDirect = static_cast<const VectorBody*>(static_cast<const void*>(source));
-    const bool sourceIsBody = sourceDirect != nullptr && sourceDirect->magic == VectorBodyMagic;
+    std::int32_t sourceKind = 0;
+    bool sourceIsBody = references.HoldArenaBody(sourceDirect, &sourceKind,
+                                                 "libSceNpCppWebApi reads a vector body through an uninitialized or terminated LibContext");
+    if (!sourceIsBody) sourceIsBody = sourceDirect != nullptr && sourceDirect->magic == VectorBodyMagic;
     const auto* sourceBody = sourceIsBody ? sourceDirect : static_cast<const VectorBody*>(source->object);
-    void** const selfContext = body == static_cast<VectorBody*>(static_cast<void*>(self)) ? &body->libContext : &self->libContext;
     void* const sourceContext = sourceIsBody ? sourceDirect->libContext : source->libContext;
-    if (*selfContext == nullptr) *selfContext = sourceContext;
-    if (body->libContext == nullptr) body->libContext = *selfContext;
+    if (sourceBody != nullptr) references.TryHoldDistinct(&operation, sourceContext, sourceBody);
+    if (body != static_cast<VectorBody*>(static_cast<void*>(self)) && self->libContext == nullptr) {
+        self->libContext = sourceContext;
+        try {
+            RememberVectorHandle(self);
+        } catch (const std::bad_alloc&) {
+            return ParameterOutOfMemory;
+        }
+    }
     if (sourceBody != nullptr && (sourceBody->magic != VectorBodyMagic || sourceBody->elementKind != 2)) {
         NotImplemented_nid_no_patch(function);
         return ParameterOutOfMemory;
     }
     if (sourceBody != nullptr && body == sourceBody) return 0;
     auto* elements = static_cast<CommonString*>(body->elements);
-    for (std::uint64_t index = 0; index < body->size; ++index) DestroyHostString(&elements[index]);
+    for (std::uint64_t index = 0; index < body->size; ++index) ResetString(&elements[index]);
     body->size = 0;
     const std::uint64_t count = sourceBody != nullptr ? sourceBody->size : 0;
     if (count == 0) return 0;
-    if (!VectorReserve(body, sizeof(CommonString), count)) return ParameterOutOfMemory;
+    if (!VectorReserve(body, sizeof(CommonString), count, operation)) return ParameterOutOfMemory;
     elements = static_cast<CommonString*>(body->elements);
     const auto* sourceElements = static_cast<const CommonString*>(sourceBody->elements);
+    if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
     for (std::uint64_t index = 0; index < count; ++index) {
+        references.TryHoldDistinct(&operation, sourceElements[index].libContext, sourceElements[index].buffer);
         CommonString copy = sourceElements[index];
         copy.referenceCount = 0;
         copy.buffer = nullptr;
         copy.bufferSize = 0;
-        if (copy.libContext == nullptr) copy.libContext = sourceElements[index].libContext;
+        copy.libContext = body->libContext;
         if (sourceElements[index].buffer != nullptr) {
             const std::size_t length = std::strlen(sourceElements[index].buffer) + 1;
-            copy.buffer = static_cast<char*>(std::malloc(length));
+            copy.buffer = static_cast<char*>(AllocateContextOrHost(body->libContext, length, operation));
             if (copy.buffer == nullptr) {
                 body->size = index;
                 return ParameterOutOfMemory;
@@ -2437,7 +3380,7 @@ void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_15DefaultResponseENS2_12IntrusivePtrINS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -2450,7 +3393,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V154GetUsersAccountIdPlayerSessionsInvitationsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -2462,6 +3405,38 @@ int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V117PlayerSessionsApi25joinPl
     return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
 }
 
+static int AppendString(CommonString* self, const char* text, const std::size_t textLength,
+                        LibContextArenaReferences& references) {
+    const std::size_t oldLength = self->buffer != nullptr && self->bufferSize != 0
+        ? static_cast<std::size_t>(self->bufferSize - 1) : 0;
+    const std::size_t newSize = oldLength + textLength + 1;
+    LibContextOperation operation;
+    char* buffer = static_cast<char*>(LibContextAllocatePinned(self->libContext, newSize, operation));
+    references.DropDuplicate(operation.state);
+    if (buffer == nullptr) return StringOutOfMemory;
+    if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
+    if (oldLength != 0) std::memcpy(buffer, self->buffer, oldLength);
+    std::memcpy(buffer + oldLength, text, textLength + 1);
+    LibContextDeallocate(self->libContext, self->buffer);
+    self->buffer = buffer;
+    self->bufferSize = newSize;
+    return 0;
+}
+
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String6appendEPKc(CommonString* self, const char* text) {
+    if (text == nullptr) return StringInvalidArgument;
+    if (*text == '\0') return 0;
+    LibContextArenaReferences references;
+    return AppendString(self, text, std::strlen(text), references);
+}
+
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String6appendERKS3_(CommonString* self, const CommonString* source) {
+    LibContextArenaReferences references;
+    references.TryHold(source->libContext, source->buffer);
+    const char* text = source->buffer != nullptr ? source->buffer : "";
+    if (*text == '\0') return 0;
+    return AppendString(self, text, std::strlen(text), references);
+}
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V132RequestCreatePlayerSessionPlayerEEEE8pushBackERKS8_(IntrusivePtr* self, const void* element) {
     return VectorPushBackIntrusivePtr(self, static_cast<const IntrusivePtr*>(element));
@@ -2489,7 +3464,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V130PostPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -2583,7 +3558,7 @@ void* APS5_VABI _ZN3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_14Se
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V152PostPlayerSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -2674,6 +3649,14 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15DefaultResponseD1Ev(void* self) {
     return 0;
 }
 
+void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS2_6StringEEEEC1EPS6_PNS2_10LibContextE(IntrusivePtr* self, void* body, void* libContext) {
+    self->object = body;
+    self->deleter = nullptr;
+    self->libContext = libContext;
+    RememberVectorHandle(self);
+    if (body) ReferenceCount(body, IntrusiveReferenceOffset(self, StringVectorReferenceCountOffset)).fetch_add(1);
+}
+
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V120RequestPlayerSessionEEEEC1EPNS2_10LibContextE(IntrusivePtr* self, void* libContext) {
     self->object = nullptr;
     self->deleter = nullptr;
@@ -2744,6 +3727,14 @@ void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V154GetUsersAccountIdPlayerSessionsInvitationsResponseBodyEED1Ev(IntrusivePtr* self) {
     ReleaseIntrusivePtr(self, 0x00, __func__);
+}
+
+void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS2_6StringEEEED1Ev(IntrusivePtr* self) {
+    ReleaseIntrusivePtr(self, StringVectorReferenceCountOffset, __func__, &DestroyString);
+}
+
+void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS2_6StringEEEED2Ev(IntrusivePtr* self) {
+    ReleaseIntrusivePtr(self, StringVectorReferenceCountOffset, __func__, &DestroyString);
 }
 
 void* APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V154GetUsersAccountIdPlayerSessionsInvitationsResponseBody14getInvitationsEv(void* out, const void* self) {
@@ -3017,135 +4008,6 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_17TitleCloudStorage2V132GetMultiDataStatusesResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE5startEPNS2_10LibContextE(void* self, void* context) {
     (void)self;
     (void)context;
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
-}
-
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_17TitleCloudStorage2V132GetMultiDataStatusesResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
-    (void)headers;
-    if (*reinterpret_cast<const void* const*>(static_cast<const std::uint8_t*>(self) + 0x8) == nullptr ||
-        *static_cast<const void* const*>(self) == nullptr) {
-        return TransactionNotStarted;
-    }
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
-}
-
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_17TitleCloudStorage2V132GetMultiDataStatusesResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
-    (void)option;
-    if (*reinterpret_cast<const void* const*>(static_cast<const std::uint8_t*>(self) + 0x8) == nullptr ||
-        *static_cast<const void* const*>(self) == nullptr) {
-        return TransactionNotStarted;
-    }
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
-}
-
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_17TitleCloudStorage2V132GetMultiDataStatusesResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_(void* self, void* onFinished, void* onFinishedArgument, void* onError, void* onErrorArgument) {
-    (void)onFinished;
-    (void)onFinishedArgument;
-    (void)onError;
-    (void)onErrorArgument;
-    if (*reinterpret_cast<const void* const*>(static_cast<const std::uint8_t*>(self) + 0x8) == nullptr ||
-        *static_cast<const void* const*>(self) == nullptr) {
-        return TransactionNotStarted;
-    }
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
-}
-
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_15DefaultResponseENS2_12IntrusivePtrINS1_17TitleCloudStorage2V17DataApi26SetDataInfoResponseHeadersEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
-    (void)headers;
-    if (*reinterpret_cast<const void* const*>(static_cast<const std::uint8_t*>(self) + 0x8) == nullptr ||
-        *static_cast<const void* const*>(self) == nullptr) {
-        return TransactionNotStarted;
-    }
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
-}
-
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_15DefaultResponseENS2_12IntrusivePtrINS1_17TitleCloudStorage2V17DataApi26SetDataInfoResponseHeadersEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
-    (void)option;
-    if (*reinterpret_cast<const void* const*>(static_cast<const std::uint8_t*>(self) + 0x8) == nullptr ||
-        *static_cast<const void* const*>(self) == nullptr) {
-        return TransactionNotStarted;
-    }
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
-}
-
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_15DefaultResponseENS2_12IntrusivePtrINS1_17TitleCloudStorage2V17DataApi26SetDataInfoResponseHeadersEEEE21setOnFinishedCallbackEPFvliS4_PvEPFvliSC_ESC_(void* self, void* onFinished, void* onFinishedArgument, void* onError, void* onErrorArgument) {
-    (void)onFinished;
-    (void)onFinishedArgument;
-    (void)onError;
-    (void)onErrorArgument;
-    if (*reinterpret_cast<const void* const*>(static_cast<const std::uint8_t*>(self) + 0x8) == nullptr ||
-        *static_cast<const void* const*>(self) == nullptr) {
-        return TransactionNotStarted;
-    }
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
-}
-
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS2_6BinaryEEENS4_INS1_17TitleCloudStorage2V17DataApi27DownloadDataResponseHeadersEEEE18getResponseHeadersERSB_(const void* self, void* headers) {
-    (void)headers;
-    if (*reinterpret_cast<const void* const*>(static_cast<const std::uint8_t*>(self) + 0x8) == nullptr ||
-        *static_cast<const void* const*>(self) == nullptr) {
-        return TransactionNotStarted;
-    }
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
-}
-
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS2_6BinaryEEENS4_INS1_17TitleCloudStorage2V17DataApi27DownloadDataResponseHeadersEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
-    (void)option;
-    if (*reinterpret_cast<const void* const*>(static_cast<const std::uint8_t*>(self) + 0x8) == nullptr ||
-        *static_cast<const void* const*>(self) == nullptr) {
-        return TransactionNotStarted;
-    }
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
-}
-
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS2_6BinaryEEENS4_INS1_17TitleCloudStorage2V17DataApi27DownloadDataResponseHeadersEEEE21setOnFinishedCallbackEPFvliS6_PvEPFvliSD_ESD_(void* self, void* onFinished, void* onFinishedArgument, void* onError, void* onErrorArgument) {
-    (void)onFinished;
-    (void)onFinishedArgument;
-    (void)onError;
-    (void)onErrorArgument;
-    if (*reinterpret_cast<const void* const*>(static_cast<const std::uint8_t*>(self) + 0x8) == nullptr ||
-        *static_cast<const void* const*>(self) == nullptr) {
-        return TransactionNotStarted;
-    }
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
-}
-
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_17TitleCloudStorage2V122UploadDataResponseBodyEEENS4_INS6_7DataApi25UploadDataResponseHeadersEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSD_ESD_(void* self, void* onFinished, void* onFinishedArgument, void* onError, void* onErrorArgument) {
-    (void)onFinished;
-    (void)onFinishedArgument;
-    (void)onError;
-    (void)onErrorArgument;
-    if (*reinterpret_cast<const void* const*>(static_cast<const std::uint8_t*>(self) + 0x8) == nullptr ||
-        *static_cast<const void* const*>(self) == nullptr) {
-        return TransactionNotStarted;
-    }
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
-}
-
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_17TitleCloudStorage2V122UploadDataResponseBodyEEENS4_INS6_7DataApi25UploadDataResponseHeadersEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
-    (void)option;
-    if (*reinterpret_cast<const void* const*>(static_cast<const std::uint8_t*>(self) + 0x8) == nullptr ||
-        *static_cast<const void* const*>(self) == nullptr) {
-        return TransactionNotStarted;
-    }
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
-}
-
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS2_6VectorINS4_INS1_13InGameCatalog2V59ContainerEEEEEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSD_(const void* self, void* headers) {
-    (void)headers;
-    if (*reinterpret_cast<const void* const*>(static_cast<const std::uint8_t*>(self) + 0x8) == nullptr ||
-        *static_cast<const void* const*>(self) == nullptr) {
-        return TransactionNotStarted;
-    }
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
-}
-
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS2_6VectorINS4_INS1_13InGameCatalog2V59ContainerEEEEEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
-    (void)option;
-    if (*reinterpret_cast<const void* const*>(static_cast<const std::uint8_t*>(self) + 0x8) == nullptr ||
-        *static_cast<const void* const*>(self) == nullptr) {
-        return TransactionNotStarted;
-    }
     return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
 }
 
@@ -3658,7 +4520,7 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2V1
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V129GetPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -3716,12 +4578,12 @@ int APS5_VABI _ZN3sce2Np9CppWebApi30CommunicationRestrictionStatus2V333Communica
     return 0;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11UserProfile2V118GetFriendsResponseEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_() {
- return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11UserProfile2V118GetFriendsResponseEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11UserProfile2V118GetFriendsResponseEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -3730,12 +4592,12 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11
     return 0;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11UserProfile2V124GetBlockingUsersResponseEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_() {
- return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11UserProfile2V124GetBlockingUsersResponseEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11UserProfile2V124GetBlockingUsersResponseEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -3744,12 +4606,12 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11
     return 0;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11UserProfile2V125GetBasicPresencesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_() {
- return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11UserProfile2V125GetBasicPresencesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11UserProfile2V125GetBasicPresencesResponseEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -3758,12 +4620,12 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11
     return 0;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_15ProfanityFilter2V223FilterProfanityResponseEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_() {
- return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_15ProfanityFilter2V223FilterProfanityResponseEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_15ProfanityFilter2V223FilterProfanityResponseEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -3772,12 +4634,12 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_15
     return 0;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_30CommunicationRestrictionStatus2V338CommunicationRestrictionStatusResponseEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_() {
- return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_30CommunicationRestrictionStatus2V338CommunicationRestrictionStatusResponseEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_30CommunicationRestrictionStatus2V338CommunicationRestrictionStatusResponseEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -3811,7 +4673,11 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6StringEEC1Ev(Intru
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6StringEED1Ev(IntrusivePtr* self) {
-    ReleaseIntrusivePtr(self, ReferenceCountOffset, __func__);
+    ReleaseIntrusivePtr(self, ReferenceCountOffset, __func__, &DestroyString);
+}
+
+void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6StringEED2Ev(IntrusivePtr* self) {
+    ReleaseIntrusivePtr(self, ReferenceCountOffset, __func__, &DestroyString);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_11UserProfile2V113BasicPresenceEEEEEED1Ev(IntrusivePtr* self) {
@@ -4021,12 +4887,12 @@ void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V161PostPlayerSessionsSessionIdJoinableSpecifiedUsersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V118GetFriendsResponseEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption() {
- return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V118GetFriendsResponseEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V118GetFriendsResponseEEENS4_INS2_18ResponseHeaderBaseEEEE5startEPNS2_10LibContextE() {
@@ -4037,8 +4903,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS
     return TransactionNotStarted;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V124GetBlockingUsersResponseEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption() {
- return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V124GetBlockingUsersResponseEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V124GetBlockingUsersResponseEEENS4_INS2_18ResponseHeaderBaseEEEE5startEPNS2_10LibContextE() {
@@ -4049,8 +4915,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS
     return TransactionNotStarted;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V125GetBasicPresencesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption() {
- return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V125GetBasicPresencesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V125GetBasicPresencesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE5startEPNS2_10LibContextE() {
@@ -4061,8 +4927,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS
     return TransactionNotStarted;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_15ProfanityFilter2V223FilterProfanityResponseEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption() {
- return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_15ProfanityFilter2V223FilterProfanityResponseEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_15ProfanityFilter2V223FilterProfanityResponseEEENS4_INS2_18ResponseHeaderBaseEEEE5startEPNS2_10LibContextE() {
@@ -4073,8 +4939,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS
     return TransactionNotStarted;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_30CommunicationRestrictionStatus2V338CommunicationRestrictionStatusResponseEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption() {
- return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_30CommunicationRestrictionStatus2V338CommunicationRestrictionStatusResponseEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_30CommunicationRestrictionStatus2V338CommunicationRestrictionStatusResponseEEENS4_INS2_18ResponseHeaderBaseEEEE5startEPNS2_10LibContextE() {
@@ -4161,6 +5027,10 @@ void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_15ProfanityFilter
     return self->object;
 }
 
+bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_15ProfanityFilter2V223FilterProfanityResponseEEcvbEv(const IntrusivePtr* self) {
+    return self->object != nullptr;
+}
+
 void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_30CommunicationRestrictionStatus2V338CommunicationRestrictionStatusResponseEEptEv(const IntrusivePtr* self) {
     return self->object;
 }
@@ -4216,24 +5086,24 @@ void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorImEEEptEv(
     return self->object;
 }
 
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V118GetFriendsResponseEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_() {
- return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V118GetFriendsResponseEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
 }
 
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V124GetBlockingUsersResponseEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_() {
- return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V124GetBlockingUsersResponseEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
 }
 
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V125GetBasicPresencesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_() {
- return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V125GetBasicPresencesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
 }
 
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_15ProfanityFilter2V223FilterProfanityResponseEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_() {
- return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_15ProfanityFilter2V223FilterProfanityResponseEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
 }
 
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_30CommunicationRestrictionStatus2V338CommunicationRestrictionStatusResponseEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_() {
- return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_30CommunicationRestrictionStatus2V338CommunicationRestrictionStatusResponseEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
 }
 
 
@@ -4262,7 +5132,7 @@ void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS1_14SessionManager2
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V150PostPlayerSessionsSessionIdInvitationsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -4571,8 +5441,7 @@ static int InitializeMatchesParameter(void* self, const std::uint64_t* context, 
         return ParameterBodyMissing;
     }
     auto* destination = reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(implementation) + bodyOffset);
-    *destination = *body;
-    ReferenceCount(destination->object, ReferenceCountOffset).fetch_add(1);
+    CopyIntrusivePtr(destination, body, ReferenceCountOffset);
     parameter->implementation = implementation;
     return 0;
 }
@@ -4730,9 +5599,10 @@ static int MatchesFactoryCreate(const void* context, IntrusivePtr* out, const st
     return 0;
 }
 
-static int CopyMatchesVector(IntrusivePtr* member, const IntrusivePtr* source) {
+static int CopyMatchesVector(IntrusivePtr* member, const IntrusivePtr* source, void* libContext) {
     if (source == nullptr) return ParameterInvalidArgument;
     if (source->object == nullptr) return 0;
+    if (member->libContext == nullptr) member->libContext = libContext;
     const IntrusivePtr* begin;
     const IntrusivePtr* end;
     const auto* body = static_cast<const VectorBody*>(source->object);
@@ -4968,7 +5838,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V122RequestMatchStatistics19setPlayer
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V123JoinMatchRequestFactory6createEPNS1_6Common10LibContextERKNS5_6VectorINS5_12IntrusivePtrINS3_11AddedPlayerEEEEEPNS9_INS3_16JoinMatchRequestEEE(void* self, const IntrusivePtr* players, IntrusivePtr* out) {
     const int created = MatchesFactoryCreate(self, out, 0x30, &DestroyMatchesModelVector24);
     if (created != 0) return created;
-    return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(out->object) + 24), players);
+    return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(out->object) + 24), players, out->libContext);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V123RequestMatchTeamFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_16RequestMatchTeamEEE(void* self, const char* name, IntrusivePtr* out) {
@@ -4982,7 +5852,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V123RequestMatchTeamFactory6createEPN
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V124LeaveMatchRequestFactory6createEPNS1_6Common10LibContextERKNS5_6VectorINS5_12IntrusivePtrINS3_13RemovedPlayerEEEEEPNS9_INS3_17LeaveMatchRequestEEE(void* self, const IntrusivePtr* players, IntrusivePtr* out) {
     const int created = MatchesFactoryCreate(self, out, 0x30, &DestroyMatchesModelVector24);
     if (created != 0) return created;
-    return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(out->object) + 24), players);
+    return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(out->object) + 24), players, out->libContext);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V124RequestCompetitiveResult14setTeamResultsERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_18RequestTeamResultsEEEEE(void* self, const IntrusivePtr* value) {
@@ -5124,7 +5994,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V129RequestPlayerStatisticFactory6cre
     ConstructMatchesString(MatchesStringAt(out->object, 16), out->libContext);
     const int assigned = AssignMatchesString(MatchesStringAt(out->object, 16), name);
     if (assigned < 0) return assigned;
-    return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(out->object) + 48), statistics);
+    return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(out->object) + 48), statistics, out->libContext);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V130RequestTeamMemberResultFactory6createEPNS1_6Common10LibContextEPKcdPNS5_12IntrusivePtrINS3_23RequestTeamMemberResultEEE(void* self, const char* name, double score, IntrusivePtr* out) {
@@ -5161,7 +6031,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V133RequestTeamMemberStatisticFactory
     ConstructMatchesString(MatchesStringAt(out->object, 16), out->libContext);
     const int assigned = AssignMatchesString(MatchesStringAt(out->object, 16), name);
     if (assigned < 0) return assigned;
-    return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(out->object) + 48), statistics);
+    return CopyMatchesVector(reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(out->object) + 48), statistics, out->libContext);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V18MatchApi10leaveMatchEiRKNS4_21ParameterToLeaveMatchERNS1_6Common11TransactionINS8_15DefaultResponseENS8_12IntrusivePtrINS8_18ResponseHeaderBaseEEEEE(void* self) {
@@ -5936,7 +6806,7 @@ void* APS5_VABI _ZN3sce2Np9CppWebApi11UserProfile2V113BasicPresenceD1Ev(void* se
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11UserProfile2V125GetPublicProfilesResponseEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -6221,12 +7091,12 @@ int APS5_VABI _ZN3sce2Np9CppWebApi14SessionManager2V156PostGameSessionsSessionId
     return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11Matchmaking2V120GetOfferResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11Matchmaking2V120GetOfferResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11Matchmaking2V120GetOfferResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -6235,12 +7105,12 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11
     return 0;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11Matchmaking2V124SubmitTicketResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11Matchmaking2V124SubmitTicketResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11Matchmaking2V124SubmitTicketResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -6249,24 +7119,24 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11
     return 0;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11UserProfile2V125GetPublicProfilesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11UserProfile2V125GetPublicProfilesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_12Leaderboards2V122GetRankingResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_12Leaderboards2V122GetRankingResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_12Leaderboards2V123RecordScoreResponseBodyEEENS4_INS6_9RecordApi26RecordScoreResponseHeadersEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSD_ESD_() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_12Leaderboards2V123RecordScoreResponseBodyEEENS4_INS6_9RecordApi26RecordScoreResponseHeadersEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSD_ESD_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V127GetGameSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V127GetGameSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V127GetGameSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -6275,12 +7145,12 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14
     return 0;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V128PostGameSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V128PostGameSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V128PostGameSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -6289,20 +7159,20 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14
     return 0;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V129GetPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V129GetPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V130PostPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V130PostPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V150PostGameSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V150PostGameSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V150PostGameSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -6311,20 +7181,20 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14
     return 0;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V150PostPlayerSessionsSessionIdInvitationsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V150PostPlayerSessionsSessionIdInvitationsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V152PostPlayerSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V152PostPlayerSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_7Matches2V119CreateMatchResponseEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_7Matches2V119CreateMatchResponseEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_7Matches2V119CreateMatchResponseEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -6360,12 +7230,12 @@ int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_7
     return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS2_6VectorINS4_INS1_13InGameCatalog2V59ContainerEEEEEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliSB_PvEPFvliSF_ESF_() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS2_6VectorINS4_INS1_13InGameCatalog2V59ContainerEEEEEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliSB_PvEPFvliSF_ESF_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_15DefaultResponseENS2_12IntrusivePtrINS1_17TitleCloudStorage2V17DataApi26SetDataInfoResponseHeadersEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -6374,8 +7244,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_15DefaultResponseENS2
     return 0;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_15DefaultResponseENS2_12IntrusivePtrINS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS4_PvEPFvliS9_ES9_() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_15DefaultResponseENS2_12IntrusivePtrINS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS4_PvEPFvliS9_ES9_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
 }
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS1_11Matchmaking2V121PlayerForTicketCreateEEC1Ev(IntrusivePtr* self) {
@@ -6782,8 +7652,8 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_14
     ReleaseIntrusivePtr(self, 0x30, __func__);
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11Matchmaking2V120GetOfferResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11Matchmaking2V120GetOfferResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11Matchmaking2V120GetOfferResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE5startEPNS2_10LibContextE() {
@@ -6794,8 +7664,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS
     return TransactionNotStarted;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11Matchmaking2V124SubmitTicketResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11Matchmaking2V124SubmitTicketResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11Matchmaking2V124SubmitTicketResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE5startEPNS2_10LibContextE() {
@@ -6807,16 +7677,16 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS
 }
 
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_12Leaderboards2V122GetRankingResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_12Leaderboards2V122GetRankingResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_12Leaderboards2V123RecordScoreResponseBodyEEENS4_INS6_9RecordApi26RecordScoreResponseHeadersEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_12Leaderboards2V123RecordScoreResponseBodyEEENS4_INS6_9RecordApi26RecordScoreResponseHeadersEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V127GetGameSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V127GetGameSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V127GetGameSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE5startEPNS2_10LibContextE() {
@@ -6827,8 +7697,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS
     return TransactionNotStarted;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V128PostGameSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V128PostGameSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V128PostGameSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE5startEPNS2_10LibContextE() {
@@ -6839,16 +7709,16 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS
     return TransactionNotStarted;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V129GetPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V129GetPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V130PostPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V130PostPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V150PostGameSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V150PostGameSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V150PostGameSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE5startEPNS2_10LibContextE() {
@@ -6859,12 +7729,12 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS
     return TransactionNotStarted;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V150PostPlayerSessionsSessionIdInvitationsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V150PostPlayerSessionsSessionIdInvitationsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V152PostPlayerSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V152PostPlayerSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_17TitleCloudStorage2V122UploadDataResponseBodyEEENS4_INS6_7DataApi25UploadDataResponseHeadersEEEE6finishEv() {
@@ -6895,8 +7765,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_15DefaultResponse
     return TransactionNotStarted;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_15DefaultResponseENS2_12IntrusivePtrINS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_15DefaultResponseENS2_12IntrusivePtrINS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common19UpStreamTransactionINS2_12IntrusivePtrINS1_17TitleCloudStorage2V122UploadDataResponseBodyEEENS4_INS6_7DataApi25UploadDataResponseHeadersEEEE5startEPNS2_10LibContextEm() {
@@ -7184,10 +8054,11 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matche
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE7reserveEi(IntrusivePtr* self, const std::int32_t count) {
     if (count < 0) return 0;
-    auto* body = VectorBodyFor(self, 2, __func__);
+    LibContextOperation operation;
+    auto* body = VectorBodyFor(self, 2, __func__, operation);
     if (body == nullptr) return VectorOutOfMemory;
     if (body->size > static_cast<std::uint64_t>(count)) return 0;
-    if (!VectorReserve(body, sizeof(CommonString), static_cast<std::uint64_t>(count))) return VectorOutOfMemory;
+    if (!VectorReserve(body, sizeof(CommonString), static_cast<std::uint64_t>(count), operation)) return VectorOutOfMemory;
     return 0;
 }
 
@@ -7655,7 +8526,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_12Leader
         const auto size = static_cast<std::size_t>(vector->end - vector->begin);
         if (!ReserveRankingUsers(vector, size ? 2 * size : 8)) return ParameterOutOfMemory;
     }
-    CopyIntrusivePtr(vector->end++, &value, ReferenceCountOffset);
+    CopyIntrusivePtr(vector->end++, &value, ReferenceCountOffset, false);
     return 0;
 }
 
@@ -7676,7 +8547,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi12Leaderboards2V121GetRankingRequestBody8setUs
         return ParameterOutOfMemory;
     }
     for (auto* item = source->begin; item != source->end; ++item)
-        CopyIntrusivePtr(copy->end++, item, ReferenceCountOffset);
+        CopyIntrusivePtr(copy->end++, item, ReferenceCountOffset, false);
     copy->references = 1;
     auto* member = reinterpret_cast<IntrusivePtr*>(data + 0x60);
     IntrusivePtr previous = *member;
@@ -7736,56 +8607,56 @@ void* APS5_VABI _ZNK3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS3_INS1_
     return self->object;
 }
 
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11Matchmaking2V120GetOfferResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_() {
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11Matchmaking2V120GetOfferResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
 }
 
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11Matchmaking2V124SubmitTicketResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_() {
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11Matchmaking2V124SubmitTicketResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
 }
 
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V125GetPublicProfilesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_() {
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V125GetPublicProfilesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
 }
 
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_12Leaderboards2V122GetRankingResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_() {
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_12Leaderboards2V122GetRankingResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
 }
 
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V127GetGameSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_() {
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V127GetGameSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
 }
 
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V128PostGameSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_() {
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V128PostGameSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
 }
 
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V129GetPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_() {
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V129GetPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
 }
 
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V130PostPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_() {
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V130PostPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
 }
 
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V150PostGameSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_() {
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V150PostGameSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
 }
 
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V150PostPlayerSessionsSessionIdInvitationsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_() {
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V150PostPlayerSessionsSessionIdInvitationsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
 }
 
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V152PostPlayerSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_() {
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V152PostPlayerSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
 }
 
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_17TitleCloudStorage2V122UploadDataResponseBodyEEENS4_INS6_7DataApi25UploadDataResponseHeadersEEEE18getResponseHeadersERSB_() {
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_17TitleCloudStorage2V122UploadDataResponseBodyEEENS4_INS6_7DataApi25UploadDataResponseHeadersEEEE18getResponseHeadersERSB_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
 }
 
-int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_15DefaultResponseENS2_12IntrusivePtrINS2_18ResponseHeaderBaseEEEE18getResponseHeadersERS7_() {
-    return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_15DefaultResponseENS2_12IntrusivePtrINS2_18ResponseHeaderBaseEEEE18getResponseHeadersERS7_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
 }
 
 
@@ -7822,116 +8693,24 @@ std::size_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1
 }
 
 
-static constexpr int StringInvalidArgument = static_cast<int>(0x80553503);
-static constexpr int StringOutOfMemory = static_cast<int>(0x80553504);
 
-static void ResetString(CommonString* self) {
-    std::free(self->buffer);
-    self->buffer = nullptr;
-    self->bufferSize = 0;
-}
 
-static int AssignString(CommonString* self, const char* text) {
-    if (text == nullptr) return StringInvalidArgument;
-    const std::size_t length = std::strlen(text) + 1;
-    char* buffer = static_cast<char*>(std::malloc(length));
-    if (buffer == nullptr) return StringOutOfMemory;
-    std::memcpy(buffer, text, length);
-    std::free(self->buffer);
-    self->buffer = buffer;
-    self->bufferSize = length;
-    return 0;
-}
 
-void APS5_VABI _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(CommonString* self, void* libContext) {
-    self->referenceCount = 0;
-    self->buffer = nullptr;
-    self->bufferSize = 0;
-    self->libContext = libContext;
-}
 
-void APS5_VABI _ZN3sce2Np9CppWebApi6Common6StringC1Ev(CommonString* self) {
-    _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(self, nullptr);
-}
 
-void APS5_VABI _ZN3sce2Np9CppWebApi6Common6StringD1Ev(CommonString* self) {
-    ResetString(self);
-}
 
-void APS5_VABI _ZN3sce2Np9CppWebApi6Common6StringD2Ev(CommonString* self) {
-    ResetString(self);
-}
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String8copyFromEPKc(CommonString* self, const char* text) {
-    return AssignString(self, text);
-}
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String8copyFromERKS3_(CommonString* self, const CommonString* source) {
-    const bool hadContext = self->libContext != nullptr;
-    if (!hadContext) self->libContext = source->libContext;
-    if (source->bufferSize == 0) {
-        ResetString(self);
-        return 0;
-    }
-    const int result = AssignString(self, source->buffer != nullptr ? source->buffer : "");
-    if (!hadContext && result != 0) self->libContext = nullptr;
-    return result;
-}
 
-void APS5_VABI _ZN3sce2Np9CppWebApi6Common6String5clearEv(CommonString* self) {
-    ResetString(self);
-}
 
-std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common6String4sizeEv(const CommonString* self) {
-    return self->buffer != nullptr ? static_cast<std::uint64_t>(std::strlen(self->buffer)) : 0;
-}
 
-std::uint64_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common6String6lengthEv(const CommonString* self) {
-    return self->buffer != nullptr ? static_cast<std::uint64_t>(std::strlen(self->buffer)) : 0;
-}
 
-bool APS5_VABI _ZN3sce2Np9CppWebApi6Common6StringeqERKS3_(const CommonString* self, const CommonString* other) {
-    const char* left = self->buffer != nullptr ? self->buffer : "";
-    const char* right = other->buffer != nullptr ? other->buffer : "";
-    return std::strncmp(left, right, std::strlen(left) + 1) == 0;
-}
-
-void APS5_VABI _ZN3sce2Np9CppWebApi6Common6String10setContextEPNS2_10LibContextE(CommonString* self, void* libContext) {
-    self->libContext = libContext;
-}
-
-std::int32_t APS5_VABI _ZN3sce2Np9CppWebApi6Common6String21intrusive_ptr_add_refEPS3_(CommonString* self) {
-    return std::atomic_ref<std::int32_t>(self->referenceCount).fetch_add(1) + 1;
-}
-
-std::int32_t APS5_VABI _ZN3sce2Np9CppWebApi6Common6String21intrusive_ptr_sub_refEPS3_(CommonString* self) {
-    return std::atomic_ref<std::int32_t>(self->referenceCount).fetch_sub(1);
-}
 
 const char* APS5_VABI _ZNK3sce2Np9CppWebApi6Common6String5c_strEv(const CommonString* self) {
     return self->buffer != nullptr ? self->buffer : "";
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String6appendEPKc(CommonString* self, const char* text) {
-    if (text == nullptr) return StringInvalidArgument;
-    if (*text == '\0') return 0;
-    const std::size_t oldLength = self->buffer != nullptr && self->bufferSize != 0
-        ? static_cast<std::size_t>(self->bufferSize - 1) : 0;
-    const std::size_t textLength = std::strlen(text);
-    const std::size_t newSize = oldLength + textLength + 1;
-    char* buffer = static_cast<char*>(std::malloc(newSize));
-    if (buffer == nullptr) return StringOutOfMemory;
-    if (oldLength != 0) std::memcpy(buffer, self->buffer, oldLength);
-    std::memcpy(buffer + oldLength, text, textLength + 1);
-    std::free(self->buffer);
-    self->buffer = buffer;
-    self->bufferSize = newSize;
-    return 0;
-}
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String6appendERKS3_(CommonString* self, const CommonString* source) {
-    return _ZN3sce2Np9CppWebApi6Common6String6appendEPKc(self, source->buffer != nullptr ? source->buffer : "");
-}
 
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEEEED1Ev(IntrusivePtr* self) {
     ReleaseIntrusivePtr(self, 0x30, __func__);
@@ -7959,9 +8738,6 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14Sessi
     self->libContext = libContext;
 }
 
-void APS5_VABI _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS2_6StringEEEED1Ev(IntrusivePtr* self) {
-    ReleaseIntrusivePtr(self, StringVectorReferenceCountOffset, __func__);
-}
 
 std::size_t APS5_VABI _ZNK3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_11UserProfile2V113BasicPresenceEEEE4sizeEv(const void* self) {
     return HostVectorSize(self, 24, __func__);
@@ -8000,7 +8776,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi11UserProfile2V115BasicProfileApi27ParameterTo
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11UserProfile2V124GetPublicProfileResponseEEENS4_INS2_18ResponseHeaderBaseEEEEC1Ev(void* self) {
-    (void)self;
+    std::memset(self, 0, 0x10);
     return 0;
 }
 
@@ -8125,8 +8901,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS
     return SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN;
 }
 
-int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V125GetPublicProfilesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption() {
-    return 0;
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V125GetPublicProfilesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
 }
 
 int APS5_VABI _ZNK3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_11UserProfile2V124GetPublicProfileResponseEEENS4_INS2_18ResponseHeaderBaseEEEE11getResponseERS8_() {
@@ -8314,6 +9090,190 @@ bool APS5_VABI _ZNK3sce2Np9CppWebApi6Common13ConstIteratorINS2_12IntrusivePtrINS
     return static_cast<const CommonConstIterator*>(self)->element !=
            static_cast<const CommonConstIterator*>(other)->element;
 }
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_10Activities2V114UserActivities26GetUsersActivitiesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS9_PvEPFvliSD_ESD_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
+}
+
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V143GetUsersAccountIdPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
+}
+
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_14SessionManager2V161PostPlayerSessionsSessionIdJoinableSpecifiedUsersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
+}
+
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_17TitleCloudStorage2V122UploadDataResponseBodyEEENS4_INS6_7DataApi25UploadDataResponseHeadersEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSD_ESD_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
+}
+
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_17TitleCloudStorage2V132GetMultiDataStatusesResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE21setOnFinishedCallbackEPFvliS8_PvEPFvliSC_ESC_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
+}
+
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS2_6BinaryEEENS4_INS1_17TitleCloudStorage2V17DataApi27DownloadDataResponseHeadersEEEE21setOnFinishedCallbackEPFvliS6_PvEPFvliSD_ESD_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
+}
+
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_15DefaultResponseENS2_12IntrusivePtrINS1_17TitleCloudStorage2V17DataApi26SetDataInfoResponseHeadersEEEE21setOnFinishedCallbackEPFvliS4_PvEPFvliSC_ESC_(void* self, void* handler, void* handlerWithArgument, void* argument) {
+    return SetTransactionCallback(self, handler, handlerWithArgument, argument);
+}
+
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_10Activities2V114UserActivities26GetUsersActivitiesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
+}
+
+void* APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11Matchmaking2V120GetOfferResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28getResponseInformationOptionEv(const void* self) {
+    return GetResponseInformationOption(self);
+}
+
+void* APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11Matchmaking2V121GetTicketResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28getResponseInformationOptionEv(const void* self) {
+    return GetResponseInformationOption(self);
+}
+
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11Matchmaking2V121GetTicketResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
+}
+
+void* APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11Matchmaking2V124SubmitTicketResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28getResponseInformationOptionEv(const void* self) {
+    return GetResponseInformationOption(self);
+}
+
+void* APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V118GetFriendsResponseEEENS4_INS2_18ResponseHeaderBaseEEEE28getResponseInformationOptionEv(const void* self) {
+    return GetResponseInformationOption(self);
+}
+
+void* APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V124GetBlockingUsersResponseEEENS4_INS2_18ResponseHeaderBaseEEEE28getResponseInformationOptionEv(const void* self) {
+    return GetResponseInformationOption(self);
+}
+
+void* APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V125GetBasicPresencesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE28getResponseInformationOptionEv(const void* self) {
+    return GetResponseInformationOption(self);
+}
+
+void* APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11UserProfile2V125GetPublicProfilesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE28getResponseInformationOptionEv(const void* self) {
+    return GetResponseInformationOption(self);
+}
+
+void* APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_12Leaderboards2V122GetRankingResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28getResponseInformationOptionEv(const void* self) {
+    return GetResponseInformationOption(self);
+}
+
+void* APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_12Leaderboards2V123RecordScoreResponseBodyEEENS4_INS6_9RecordApi26RecordScoreResponseHeadersEEEE28getResponseInformationOptionEv(const void* self) {
+    return GetResponseInformationOption(self);
+}
+
+void* APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_12Leaderboards2V130GetBoardDefinitionResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28getResponseInformationOptionEv(const void* self) {
+    return GetResponseInformationOption(self);
+}
+
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_12Leaderboards2V130GetBoardDefinitionResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
+}
+
+void* APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V127GetGameSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28getResponseInformationOptionEv(const void* self) {
+    return GetResponseInformationOption(self);
+}
+
+void* APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V128PostGameSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28getResponseInformationOptionEv(const void* self) {
+    return GetResponseInformationOption(self);
+}
+
+void* APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V129GetPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28getResponseInformationOptionEv(const void* self) {
+    return GetResponseInformationOption(self);
+}
+
+void* APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V130PostPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28getResponseInformationOptionEv(const void* self) {
+    return GetResponseInformationOption(self);
+}
+
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V143GetUsersAccountIdPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
+}
+
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V154GetUsersAccountIdPlayerSessionsInvitationsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
+}
+
+void* APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V150PostGameSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28getResponseInformationOptionEv(const void* self) {
+    return GetResponseInformationOption(self);
+}
+
+void* APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V150PostPlayerSessionsSessionIdInvitationsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28getResponseInformationOptionEv(const void* self) {
+    return GetResponseInformationOption(self);
+}
+
+void* APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V152PostPlayerSessionsSessionIdMemberPlayersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28getResponseInformationOptionEv(const void* self) {
+    return GetResponseInformationOption(self);
+}
+
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V161PostPlayerSessionsSessionIdJoinableSpecifiedUsersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
+}
+
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_17TitleCloudStorage2V122UploadDataResponseBodyEEENS4_INS6_7DataApi25UploadDataResponseHeadersEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
+}
+
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_17TitleCloudStorage2V132GetMultiDataStatusesResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
+}
+
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS2_6BinaryEEENS4_INS1_17TitleCloudStorage2V17DataApi27DownloadDataResponseHeadersEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
+}
+
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS2_6VectorINS4_INS1_13InGameCatalog2V59ContainerEEEEEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
+}
+
+int APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_15DefaultResponseENS2_12IntrusivePtrINS1_17TitleCloudStorage2V17DataApi26SetDataInfoResponseHeadersEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(void* self, void* option) {
+    return SetResponseInformationOption(self, option);
+}
+
+void* APS5_VABI _ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_15DefaultResponseENS2_12IntrusivePtrINS2_18ResponseHeaderBaseEEEE28getResponseInformationOptionEv(const void* self) {
+    return GetResponseInformationOption(self);
+}
+
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_10Activities2V114UserActivities26GetUsersActivitiesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSB_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
+}
+
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11Matchmaking2V121GetTicketResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
+}
+
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_12Leaderboards2V130GetBoardDefinitionResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
+}
+
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V143GetUsersAccountIdPlayerSessionsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
+}
+
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V161PostPlayerSessionsSessionIdJoinableSpecifiedUsersResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
+}
+
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_17TitleCloudStorage2V132GetMultiDataStatusesResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
+}
+
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_7Matches2V119CreateMatchResponseEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
+}
+
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS2_6BinaryEEENS4_INS1_17TitleCloudStorage2V17DataApi27DownloadDataResponseHeadersEEEE18getResponseHeadersERSB_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
+}
+
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS2_6VectorINS4_INS1_13InGameCatalog2V59ContainerEEEEEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSD_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
+}
+
+int APS5_VABI _ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_15DefaultResponseENS2_12IntrusivePtrINS1_17TitleCloudStorage2V17DataApi26SetDataInfoResponseHeadersEEEE18getResponseHeadersERSA_(const void* self, void* headers) {
+    return GetResponseHeaders(self, headers);
+}
+
 void APS5_VABI _ZN3sce2Np9CppWebApi6Common11TransactionINS2_12IntrusivePtrINS1_17TitleCloudStorage2V122UploadDataResponseBodyEEENS4_INS6_7DataApi25UploadDataResponseHeadersEEEEC1Ev(void* self) {
     std::memset(self, 0, 0x10);
 }

@@ -14,6 +14,7 @@
 #include <sched.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
@@ -22,7 +23,6 @@
 #endif
 #if defined(__linux__) && defined(__x86_64__)
 #include <asm/prctl.h>
-#include <sys/syscall.h>
 #endif
 
 #ifdef _WIN32
@@ -92,6 +92,9 @@ constexpr int errnoNotDir = 20;
 constexpr int freebsdGroupsMax = 1023;
 std::mutex supplementaryGroupsMutex;
 std::vector<std::uint32_t> supplementaryGroups{0};
+constexpr int cpumodeForGameMode0 = 1;
+constexpr int cpumodeForGameMode1 = 5;
+std::atomic<int> gameCpumode{1};
 std::mutex processPropertiesMutex;
 std::map<std::array<char, 32>, std::array<std::int64_t, 4>> processProperties;
 constexpr unsigned freebsdWaitOptions = 0x8000003Fu;
@@ -535,9 +538,10 @@ bool ExecWindowsImage(const std::filesystem::path& target) {
         block.push_back(0);
     }
     block.push_back(0);
+    const auto directory = HostExecutable::LaunchDirectory("exec");
     PROCESS_INFORMATION process{};
     if (!CreateProcessW(target.c_str(), command.data(), nullptr, nullptr, TRUE,
-                        CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, block.data(), nullptr,
+                        CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, block.data(), directory.c_str(),
                         &startup.StartupInfo, &process))
         throw std::system_error(GetLastError(), std::system_category(), "exec: creating the converted executable");
     const std::unique_ptr<void, void (*)(HANDLE)> child(process.hProcess, ExecCloseHandle);
@@ -798,13 +802,51 @@ int WaitProcess_nid_no_patch(int pid, int* status, int options, GuestResourceUsa
     if ((static_cast<unsigned>(options) & 4u) != 0) hostOptions |= static_cast<unsigned>(WCONTINUED);
     int encoded = 0;
     struct rusage native{};
-    const int result = ::wait4(pid, &encoded, static_cast<int>(hostOptions), usage == nullptr ? nullptr : &native);
+    bool continued = false;
+    int result;
+    if ((static_cast<unsigned>(options) & 8u) != 0) {
+        if (pid == std::numeric_limits<int>::min()) {
+#ifdef __APPLE__
+            *__error_nid_postfix() = errnoInvalidArgument;
+#else
+            *__error_nid_postfix() = errnoNoSuchProcess;
+#endif
+            return -1;
+        }
+        int waitOptions = WEXITED | WNOWAIT;
+        if ((static_cast<unsigned>(options) & 1u) != 0) waitOptions |= WNOHANG;
+        if ((static_cast<unsigned>(options) & 2u) != 0) waitOptions |= WSTOPPED;
+        if ((static_cast<unsigned>(options) & 4u) != 0) waitOptions |= WCONTINUED;
+        const idtype_t type = pid > 0 ? P_PID : pid == -1 ? P_ALL : P_PGID;
+        const id_t id = pid > 0 ? static_cast<id_t>(pid) : pid == -1 ? 0 : static_cast<id_t>(pid == 0 ? ::getpgrp() : -pid);
+        siginfo_t info{};
+#ifdef __linux__
+        result = ::syscall(SYS_waitid, type, id, &info, waitOptions, usage == nullptr ? nullptr : &native) < 0 ? -1 : info.si_pid;
+#else
+        result = ::waitid(type, id, &info, waitOptions) < 0 ? -1 : info.si_pid;
+        if (result > 0 && usage != nullptr) {
+            NotImplemented_nid_no_patch("wait4: WNOWAIT with a resource usage pointer, which the host waitid does not report");
+            return -1;
+        }
+#endif
+        if (result > 0) {
+            switch (info.si_code) {
+            case CLD_EXITED: encoded = (info.si_status & 0xff) << 8; break;
+            case CLD_KILLED: encoded = info.si_status & 0x7f; break;
+            case CLD_DUMPED: encoded = (info.si_status & 0x7f) | 0x80; break;
+            case CLD_CONTINUED: continued = true; break;
+            default: encoded = ((info.si_status & 0xff) << 8) | 0x7f; break;
+            }
+        }
+    } else {
+        result = ::wait4(pid, &encoded, static_cast<int>(hostOptions), usage == nullptr ? nullptr : &native);
+    }
     if (result < 0) {
         *__error_nid_postfix() = errno;
         return -1;
     }
     if (result == 0) return 0;
-    if (WIFCONTINUED(encoded)) {
+    if (continued || WIFCONTINUED(encoded)) {
         encoded = 0x13;
     } else if (WIFSIGNALED(encoded) || WIFSTOPPED(encoded)) {
         const int hostSignal = WIFSIGNALED(encoded) ? WTERMSIG(encoded) : WSTOPSIG(encoded);
@@ -814,17 +856,15 @@ int WaitProcess_nid_no_patch(int pid, int* status, int options, GuestResourceUsa
         case 7: guestSignal = 10; break;
         case 10: guestSignal = 30; break;
         case 12: guestSignal = 31; break;
+        case 16: guestSignal = 10; break;
         case 17: guestSignal = 20; break;
         case 18: guestSignal = 19; break;
         case 19: guestSignal = 17; break;
         case 20: guestSignal = 18; break;
         case 23: guestSignal = 16; break;
         case 29: guestSignal = 23; break;
+        case 30: guestSignal = 65; break;
         case 31: guestSignal = 12; break;
-        case 16:
-        case 30:
-            NotImplemented_nid_no_patch("waitpid: a child stopped or died with a signal without a guest equivalent");
-            return -1;
         default: break;
         }
 #endif
@@ -880,10 +920,12 @@ int APS5_VABI setrlimit_nid_postfix(int resource, const GuestResourceLimit* limi
         guestProcessResourceLimit = requested;
         return 0;
     }
-    if (resource == guestRlimitCore && requested.rlim_max == current.rlim_max) {
+    if (resource == guestRlimitCore) {
         std::lock_guard lock(coreLimitMutex);
-        guestCoreLimit.rlim_cur = requested.rlim_cur;
-        return 0;
+        if (requested.rlim_max <= guestCoreLimit.rlim_max) {
+            guestCoreLimit = requested;
+            return 0;
+        }
     }
     if ((resource == guestRlimitData || resource == guestRlimitStack) && requested.rlim_cur == current.rlim_cur && requested.rlim_max > current.rlim_max)
         return 0;
@@ -1087,7 +1129,15 @@ int APS5_VABI sceKernelGetMainSocId(void) {
 }
 
 int APS5_VABI sceKernelGetCpumode(void) {
-    return 0;
+    return gameCpumode.load(std::memory_order_relaxed) == 0 ? cpumodeForGameMode0 : cpumodeForGameMode1;
+}
+
+int KernelGetCpumodeGame_nid_no_patch() {
+    return gameCpumode.load(std::memory_order_relaxed);
+}
+
+void KernelSetCpumodeGame_nid_no_patch(int mode) {
+    gameCpumode.store(mode, std::memory_order_relaxed);
 }
 
 std::uint64_t APS5_VABI sceKernelGetGPI(void) {
@@ -1159,7 +1209,7 @@ int APS5_VABI sceKernelCreateUuidV4(std::uint8_t* uuid) {
     HostEntropy_nid_no_patch(value.data(), value.size());
     value[6] = static_cast<std::uint8_t>((value[6] & 0x0fu) | 0x40u);
     value[8] = static_cast<std::uint8_t>((value[8] & 0x3fu) | 0x80u);
-    if (!GuestCopyOut_nid_no_patch(uuid, value.data(), value.size())) return SCE_KERNEL_ERROR_EFAULT;
+    if (!GuestCopyOut_nid_no_patch(uuid, value.data(), value.size())) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 

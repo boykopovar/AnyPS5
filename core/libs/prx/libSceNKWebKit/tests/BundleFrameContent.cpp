@@ -2,11 +2,18 @@
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 namespace {
 
@@ -34,6 +41,29 @@ std::string ToString(const void* ref) {
     }
     const auto* str = static_cast<const NKWebKit::String*>(ref);
     return str->Utf8();
+}
+
+unsigned char* MapReadOnlyPage() {
+#ifdef _WIN32
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr);
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+#else
+    void* mapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* page = static_cast<unsigned char*>(mapped);
+    Require(mprotect(page, 4096, PROT_READ) == 0);
+#endif
+    return page;
+}
+
+void UnmapPage(unsigned char* page) {
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(page, 4096) == 0);
+#endif
 }
 
 }
@@ -114,6 +144,16 @@ int main() {
     RequireInvalidArgument([&] { WKBundleFrameCopySuggestedFilenameForResourceWithURL(dummy.Get(), urlRef); });
     RequireInvalidArgument([&] { WKBundleFrameCopySuggestedFilenameForResourceWithURL(frameRef, dummy.Get()); });
     RequireInvalidArgument([&] { WKBundleFrameGetDocumentBackgroundColor(dummy.Get(), &r, &g, &b, &a); });
+
+    unsigned char* page = MapReadOnlyPage();
+    r = -1.0;
+    g = -2.0;
+    b = -3.0;
+    RequireInvalidArgument([&] {
+        WKBundleFrameGetDocumentBackgroundColor(frameRef, &r, &g, &b, reinterpret_cast<double*>(page));
+    });
+    Require(r == -1.0 && g == -2.0 && b == -3.0);
+    UnmapPage(page);
 
     return 0;
 }

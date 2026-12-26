@@ -2,11 +2,13 @@ import contextlib
 import errno
 import io
 import os
+import random
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -1417,6 +1419,23 @@ class UnwrapTest(unittest.TestCase):
         payloads = {0x800: first, offset: pattern(9, plain_size)}
         return self.convert(build_container(segments, records, payloads))
 
+    def convert_code_and_data(self, code):
+        data = zlib.compress(random.Random(1).randbytes(0x40000), 9)
+        offset = 0x800 + len(code)
+        segments = [(PT_LOAD, 5, 0x1234, 0x0, len(code), PAGE), (PT_LOAD, 6, 0x1500, 0x40000, len(data), PAGE)]
+        records = [(0x2804, 0x800, len(code)), (0x102804, offset, len(data))]
+        return self.convert(build_container(segments, records, {0x800: code, offset: data}))
+
+    def test_a_compressed_data_load_beside_small_plain_code_is_accepted(self):
+        result, output = self.convert_code_and_data(bytes([1, 2, 3, 4]) * 0x800)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(output.exists())
+
+    def test_a_compressed_data_load_beside_small_high_entropy_code_is_refused(self):
+        result, output = self.convert_code_and_data(random.Random(2).randbytes(0x2000))
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(output.exists())
+
     def test_a_load_of_exactly_the_large_size_that_looks_encrypted_is_refused(self):
         result, output = self.convert_pair(bytes(range(256)) * 0x10)
         self.assertEqual(result.returncode, 2)
@@ -2060,6 +2079,75 @@ class RecordReadTests(unittest.TestCase):
         self.assertEqual(zero_filled, b"")
         self.assertEqual([(header["source"], header["size"]) for header in headers],
                          [(0x800, 0x100), (0xA00, 0x80), (0xA40, 0x10)])
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        container = build_container(default_segments(), default_records(), default_payloads())
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "input.self"
+            source.write_bytes(container)
+            for options in ([], ["--verbose"]):
+                with self.subTest(options=options):
+                    output = Path(directory) / ("verbose.elf" if options else "plain.elf")
+                    if output.exists():
+                        output.unlink()
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    try:
+                        result = subprocess.run([sys.executable, str(Path(unwrap_self.__file__)),
+                                                 str(source), str(output), *options],
+                                                stdout=write_fd, stderr=subprocess.PIPE)
+                    finally:
+                        os.close(write_fd)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = unwrap_self.sys.stdout
+        try:
+            unwrap_self.sys.stdout = None
+            unwrap_self.write_stdout("output")
+        finally:
+            unwrap_self.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = unwrap_self.sys.stdout
+        try:
+            broken = BrokenPipe()
+            unwrap_self.sys.stdout = broken
+            with mock.patch.object(unwrap_self.os, "open", side_effect=OSError(24, "too many open files")):
+                unwrap_self.write_stdout("output")
+            self.assertIsNot(unwrap_self.sys.stdout, broken)
+            unwrap_self.sys.stdout.flush()
+        finally:
+            unwrap_self.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = unwrap_self.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            unwrap_self.sys.stdout = broken
+            with mock.patch.object(unwrap_self.os, "open", return_value=devnull), \
+                    mock.patch.object(unwrap_self.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                unwrap_self.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(unwrap_self.sys.stdout, broken)
+            unwrap_self.sys.stdout.flush()
+        finally:
+            unwrap_self.sys.stdout = original
 
 
 if __name__ == "__main__":

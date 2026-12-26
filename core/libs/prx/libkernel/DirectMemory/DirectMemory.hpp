@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <map>
 #include <mutex>
 #include <vector>
 
@@ -34,14 +35,11 @@ void DirectMemoryAbandonRelease(int64_t start, size_t len) noexcept;
 void DirectMemoryWakeReleaseClaims();
 void CreateDirectMemoryBacking(int64_t start, size_t len);
 bool QueryDirectMapping(std::uintptr_t address, std::uintptr_t* start, std::uintptr_t* end, std::uint64_t* offset, int* memoryType);
+bool QueryNextDirectMapping(std::uintptr_t address, std::uintptr_t limit, std::uintptr_t* start, std::uintptr_t* end, std::uint64_t* offset);
+bool QuerySharedMapping(std::uintptr_t start, std::uintptr_t end);
 bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes);
 bool DirectMemoryUse(const std::uintptr_t* bounds, std::size_t count, std::uint64_t* direct, std::uint64_t* mapped);
 void ForgetDirectMemory(int64_t start, size_t len);
-
-struct DirectMemoryView {
-    std::uintptr_t address;
-    std::size_t bytes;
-};
 
 void UnmapDirectMemoryRange(int64_t start, size_t len);
 bool DirectMemoryReleaseClaimed(std::uint64_t first, std::uint64_t last, std::uint64_t* claimEnd);
@@ -50,6 +48,13 @@ bool DirectMemoryMapHeld(std::uint64_t first, std::uint64_t last);
 void DirectMemoryRemoveReleaseClaim(std::uint64_t first);
 bool DirectMemoryFind(int64_t offset, bool findNext, int64_t* start, int64_t* end, int* memoryType);
 void DirectMemoryRetype(int64_t start, size_t len, int memoryType);
+struct DirectMemoryBlock {
+    uint64_t end;
+    int type;
+};
+using DirectMemoryBlocks = std::map<uint64_t, DirectMemoryBlock>;
+DirectMemoryBlocks DirectMemoryRetypeSpares();
+void DirectMemoryRetypeWithSpares(int64_t start, size_t len, int memoryType, DirectMemoryBlocks& spares);
 std::unique_lock<std::mutex> DirectMemoryPoolLock();
 void DirectMemoryRetypeLocked(const std::unique_lock<std::mutex>& pool, int64_t start, size_t len, int memoryType);
 void DirectMemoryPauseBeforeRetypeForTest(void (*pause)());
@@ -58,17 +63,22 @@ size_t DirectMemoryFreeRun(uint64_t offset, uint64_t limit);
 void RequireFixedTarget(void* addr, size_t len, int flags, size_t alignment, int prot);
 bool FixedReserveValid(const void* addr, size_t len, size_t alignment);
 void RequireProtectTarget(const void* addr, size_t len, int prot);
-int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment);
+constexpr int KeepMemoryType = -1;
+int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment, int memoryType = KeepMemoryType);
 int DoMapAnon(void** addr, size_t len, int prot, int flags, size_t alignment = PS5_PAGE_SIZE, bool exclusive = false, bool allowStackReplacement = false);
 int DoMapFlexibleAnon(void** addr, size_t len, int prot, int flags);
 int DoMapZero(void** addr, size_t len, int prot, int flags);
 int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, int descriptor, std::uint64_t offset, size_t alignment);
 void ReleaseFlexibleMappingRange(std::uintptr_t address, size_t len);
+void DropRangeNames(std::uintptr_t address, size_t len);
 int DoMapShared(void** addr, size_t len, int prot, HostSharedMemory object);
-int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart = true);
-int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requireMappedStart = true);
+enum class PoolCommitment { None, Commit, Decommit };
+int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart = true, PoolCommitment commitment = PoolCommitment::None);
+int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requireMappedStart = true, PoolCommitment commitment = PoolCommitment::None, bool refuseFlexible = false);
 int DoMunmap(void* addr, size_t len);
-int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment);
+int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment, bool* refinedReservation = nullptr);
+bool GuestPoolCommit(std::uintptr_t addr);
+std::size_t PoolCommittedBytes();
 bool GuestProtection(uintptr_t addr, int* prot);
 bool GuestReservation(std::uintptr_t addr, std::uintptr_t* start, std::uintptr_t* end);
 bool GuestRangeMapped(std::uintptr_t start, std::uintptr_t end);
@@ -76,5 +86,9 @@ void ForgetJitSharedMemory(int descriptor);
 void DuplicateJitSharedMemory(int from, int to);
 bool IsJitSharedMemory(int descriptor);
 void GuestPageTableUsage(std::uint64_t granularity, std::uint64_t* cpu_entries, std::uint64_t* gpu_entries);
+#ifdef _WIN32
+void MarkFileMappingPastEnd(void* addr, size_t len);
+bool FileMappingPastEnd(std::uintptr_t address);
+#endif
 
 #endif

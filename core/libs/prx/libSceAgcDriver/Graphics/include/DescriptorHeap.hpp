@@ -4,13 +4,18 @@
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include <array>
 #include <cstdint>
-#include <deque>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace AgcDriver::Graphics {
+
+class DescriptorHeapExhausted : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 class DescriptorHeap {
 public:
@@ -26,6 +31,12 @@ public:
         std::uint64_t sampledImages;
         std::uint64_t storageImages;
     };
+    struct LayoutBinding {
+        VkDescriptorSetLayoutBinding binding;
+        VkDescriptorBindingFlags flags;
+    };
+    using LayoutBindings = std::array<LayoutBinding, static_cast<std::size_t>(Array::Count) + 1u>;
+    static constexpr VkDescriptorSetLayoutCreateFlags LayoutFlags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
 
     DescriptorHeap(const Context& context, Capacities capacities);
     ~DescriptorHeap();
@@ -35,6 +46,8 @@ public:
     static Capacities DeviceCapacities(const Context& context);
     static StageReservation PerDrawReservation(const Context& context);
     static std::optional<std::string> Unfit(const Capacities& capacities);
+    static bool SupportsLayout(const Context& context, const Capacities& capacities, VkShaderStageFlags stages);
+    static LayoutBindings Bindings(const Capacities& capacities, VkShaderStageFlags stages);
     VkDescriptorSetLayout Layout(VkShaderStageFlags stages);
     VkDescriptorSetLayout EmptyLayout();
     void SetHeader(VkBuffer buffer, VkDeviceSize bytes);
@@ -43,10 +56,12 @@ public:
     std::uint32_t AllocateSampler(VkSampler sampler);
     std::uint32_t AllocateImage(Array array, VkImageView view, VkImageLayout layout);
     void Release(Array array, std::uint32_t slot, std::uint64_t retireSerial);
+    void Rollback(Array array, std::uint32_t slot);
     std::uint32_t Collect(std::uint64_t completedSerial);
     bool Live(Array array, std::uint32_t slot) const;
     std::uint32_t LiveSlots(Array array) const;
     std::uint32_t PendingReleases() const;
+    bool HasFreeSlot(Array array) const;
     void Bind(VkCommandBuffer commands, VkPipelineBindPoint bindPoint, VkPipelineLayout pipelineLayout, VkShaderStageFlags stages);
 
 private:
@@ -66,12 +81,13 @@ private:
         std::vector<std::uint32_t> generations;
         std::vector<bool> live;
         std::vector<std::uint32_t> free;
-        std::deque<Retired> retired;
+        std::vector<Retired> retired;
     };
     const View& view(VkShaderStageFlags stages);
     std::uint32_t allocate(Array array, const VkDescriptorImageInfo& entry);
     void write(const View& target, Array array, std::uint32_t first, std::uint32_t count);
     void writeHeader(const View& target);
+    void recycle(Array array, std::uint32_t slot);
     void release() noexcept;
 
     Context context;
@@ -81,7 +97,7 @@ private:
     VkDescriptorSetLayout emptyLayout = VK_NULL_HANDLE;
     VkDescriptorBufferInfo header{VK_NULL_HANDLE, 0, 0};
     mutable std::mutex mutex;
-    std::deque<View> views;
+    std::vector<View> views;
     std::array<Slots, static_cast<std::size_t>(Array::Count)> arrays;
 };
 

@@ -44,23 +44,37 @@ std::optional<VirtualAddress> FindSceCodeEnd(std::span<const std::uint8_t> segme
     };
     const std::size_t lastFunctionEnd = codeEnd - segmentVAddr;
     const auto find = [&](const auto& isPlt, const ByteCount pltSize) -> std::optional<VirtualAddress> {
-        for (std::size_t at = lastFunctionEnd; segment.size() >= 16 && at <= segment.size() - 16; ++at) {
-            if (!isPlt(at))
-                continue;
-            if (pltSize > segment.size() - at)
-                throw RelinkerException("PLT exceeds executable segment", segmentVAddr + at);
-            return segmentVAddr + at + pltSize;
+        if (segment.size() >= 16 && lastFunctionEnd <= segment.size() - 16) {
+            const std::size_t tailLimit = segment.size() - 16;
+            for (std::size_t at = lastFunctionEnd; at <= tailLimit;) {
+                const auto* hit = static_cast<const std::uint8_t*>(std::memchr(segment.data() + at, 0xff, tailLimit - at + 1));
+                if (hit == nullptr) break;
+                at = static_cast<std::size_t>(hit - segment.data());
+                if (isPlt(at)) {
+                    if (pltSize > segment.size() - at)
+                        throw RelinkerException("PLT exceeds executable segment", segmentVAddr + at);
+                    return segmentVAddr + at + pltSize;
+                }
+                ++at;
+            }
         }
-        for (std::size_t at = 0; at < lastFunctionEnd && at + 12 <= segment.size(); ++at) {
-            if (!isPlt(at))
-                continue;
-            if (pltSize > segment.size() - at)
-                throw RelinkerException("PLT exceeds executable segment", segmentVAddr + at);
-            const VirtualAddress pltBegin = segmentVAddr + at;
-            for (const auto& function : functions)
-                if (function.Begin < pltBegin + pltSize && pltBegin < function.End)
-                    throw RelinkerException("PLT overlaps an unwind function", pltBegin);
-            return codeEnd;
+        if (lastFunctionEnd > 0 && segment.size() >= 12) {
+            const std::size_t headLimit = std::min(lastFunctionEnd, segment.size() - 11);
+            for (std::size_t at = 0; at < headLimit;) {
+                const auto* hit = static_cast<const std::uint8_t*>(std::memchr(segment.data() + at, 0xff, headLimit - at));
+                if (hit == nullptr) break;
+                at = static_cast<std::size_t>(hit - segment.data());
+                if (isPlt(at)) {
+                    if (pltSize > segment.size() - at)
+                        throw RelinkerException("PLT exceeds executable segment", segmentVAddr + at);
+                    const VirtualAddress pltBegin = segmentVAddr + at;
+                    for (const auto& function : functions)
+                        if (function.Begin < pltBegin + pltSize && pltBegin < function.End)
+                            throw RelinkerException("PLT overlaps an unwind function", pltBegin);
+                    return codeEnd;
+                }
+                ++at;
+            }
         }
         return std::nullopt;
     };
@@ -101,7 +115,7 @@ std::optional<VirtualAddress> SceRoutineEnd(std::span<const std::uint8_t> code, 
             end = std::max(end, position);
             using enum Codegen::ControlFlowKind;
             const auto target = static_cast<std::int64_t>(position) + info.BranchDisp;
-            const bool local = info.HasBranchTarget && target >= static_cast<std::int64_t>(root - base) && target < static_cast<std::int64_t>(code.size());
+            const bool local = info.HasBranchTarget && !info.HasRipRelativeDisp && target >= static_cast<std::int64_t>(root - base) && target < static_cast<std::int64_t>(code.size());
             if (info.FlowKind == ConditionalBranch) {
                 if (local) pending.push_back(static_cast<std::size_t>(target));
                 continue;

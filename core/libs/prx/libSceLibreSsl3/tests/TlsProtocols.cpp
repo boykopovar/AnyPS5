@@ -173,6 +173,10 @@ void Boundaries() {
     Check(longList.c_str(), 0, 16);
     longList += ",bad";
     Check(longList.c_str(), -1, 0);
+    std::string hugeList;
+    while (hugeList.size() <= (std::size_t{1} << 21)) hugeList += "tlsv1.0,!tlsv1.0,";
+    hugeList += "!tlsv1.2";
+    Check(hugeList.c_str(), 0, 16);
     const std::array<char, 10> embedded{'a','l','l','\0',',','b','a','d','\0','x'};
     Check(embedded.data(), 0, 24);
     std::array<std::uint32_t, 8> alias{};

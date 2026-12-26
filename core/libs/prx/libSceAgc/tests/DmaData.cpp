@@ -107,6 +107,42 @@ void testConsoleArguments() {
     }
 }
 
+struct ConsoleBits {
+    std::uint32_t numBytes;
+    std::uint8_t waitForPrevious;
+    std::uint8_t writeConfirm;
+    std::uint8_t blockEngine;
+    std::uint32_t acbControl;
+    std::uint32_t command;
+    std::uint32_t dcbControl;
+};
+
+void testStackArgumentsKeepConsoleBits() {
+    constexpr std::uint64_t destination = 0x1111222233334444ull;
+    constexpr std::uint64_t source = 0x5555666677778888ull;
+    const std::array<ConsoleBits, 9> cases{{
+        {0x4000000u, 1, 1, 1, 0x24302000u, 0xc4000000u, 0xa4302001u},
+        {0x8000000u, 1, 1, 1, 0x24302000u, 0xc4000000u, 0xa4302001u},
+        {0xffffffffu, 1, 1, 1, 0x24302000u, 0xc7ffffffu, 0xa4302001u},
+        {0x12345u, 2, 1, 1, 0x24302000u, 0x84012345u, 0xa4302001u},
+        {0x12345u, 0xff, 1, 1, 0x24302000u, 0xc4012345u, 0xa4302001u},
+        {0x12345u, 1, 2, 1, 0x24302000u, 0x44012345u, 0xa4302001u},
+        {0x12345u, 1, 0xff, 1, 0x24302000u, 0xc4012345u, 0xa4302001u},
+        {0x12345u, 1, 1, 2, 0x24302000u, 0xc4012345u, 0x24302001u},
+        {0x12345u, 1, 1, 0xff, 0x24302000u, 0xc4012345u, 0xa4302001u},
+    }};
+    for (const auto& item : cases) {
+        {
+            Storage storage;
+            expectPacket(sceAgcAcbDmaData(&storage.buffer, 3, 2, destination, 5, 1, source, item.numBytes, item.waitForPrevious, item.writeConfirm), storage, {item.acbControl, 0x77778888u, 0x55556666u, 0x33334444u, 0x11112222u, item.command});
+        }
+        {
+            Storage storage;
+            expectPacket(sceAgcDcbDmaData(&storage.buffer, 1, 3, 2, destination, 5, 1, source, item.numBytes, item.waitForPrevious, item.writeConfirm, item.blockEngine), storage, {item.dcbControl, 0x77778888u, 0x55556666u, 0x33334444u, 0x11112222u, item.command});
+        }
+    }
+}
+
 void testPatches() {
     constexpr std::uint64_t PatchedDestination = 0x0000aabbccddeeffull;
     constexpr std::uint64_t PatchedSource = 0x0000102030405060ull;
@@ -124,6 +160,14 @@ void testPatches() {
         check(storage.words == expected, "the source patch did not replace only words 2 and 3");
         check(sceAgcDmaDataPatchSetSrcAddressOrOffsetOrImmediate(packet, 0xfedcba9876543210ull) == 0 && packet[2] == 0x76543210u && packet[3] == 0xfedcba98u, "the source patch did not keep a 64-bit immediate whole");
     }
+    const auto unmapped = reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10});
+    expectFailure([&] { sceAgcDmaDataPatchSetDstAddressOrOffset(unmapped, PatchedDestination); });
+    expectFailure([&] { sceAgcDmaDataPatchSetSrcAddressOrOffsetOrImmediate(unmapped, PatchedSource); });
+    static const std::uint32_t readOnly[7] = {0xc0055000u, 0, 0, 0, 0, 0, 0};
+    auto* readOnlyPacket = const_cast<std::uint32_t*>(readOnly);
+    expectFailure([&] { sceAgcDmaDataPatchSetDstAddressOrOffset(readOnlyPacket, PatchedDestination); });
+    expectFailure([&] { sceAgcDmaDataPatchSetSrcAddressOrOffsetOrImmediate(readOnlyPacket, PatchedSource); });
+    check(readOnly[2] == 0 && readOnly[3] == 0 && readOnly[4] == 0 && readOnly[5] == 0, "a patch of a read-only packet changed it");
 
 }
 
@@ -135,6 +179,7 @@ int main() {
         testCommand(writeDraw, sceAgcDcbDmaDataGetSize, 0xc4102001u);
         check(sceAgcAcbDmaDataGetSize() == sceAgcDcbDmaDataGetSize(), "compute and draw DMA sizes differ");
         testConsoleArguments();
+        testStackArgumentsKeepConsoleBits();
         testPatches();
         std::puts("AGC DMA data tests passed");
         return 0;

@@ -3,12 +3,14 @@
 #include "prx/libc/include/ChildProcesses.hpp"
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #ifdef _WIN32
@@ -20,6 +22,7 @@
 #endif
 #include <windows.h>
 #else
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -97,6 +100,18 @@ static void ReapBurningChild() {
 #endif
 }
 
+static bool Faults(PosixForWebKitTms* output) {
+    errno = E2BIG;
+    bool faulted = false;
+    try {
+        times_nid_postfix(output);
+    } catch (const std::runtime_error& error) {
+        const std::string_view message = error.what();
+        faulted = message.starts_with("times_nid_postfix") && message.find("faults on") != std::string_view::npos;
+    }
+    return faulted && errno == E2BIG;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "burn") == 0) return Burn();
 
@@ -143,13 +158,22 @@ int main(int argc, char** argv) {
     const auto twiceExpected = ChildTicks();
     Require(twice.tms_cutime == twiceExpected.tms_cutime && twice.tms_cstime == twiceExpected.tms_cstime);
 
-    try {
-        times_nid_postfix(nullptr);
-        std::abort();
-    } catch (const std::invalid_argument&) { Require(errno == E2BIG); }
+    Require(Faults(nullptr));
+    Require(Faults(reinterpret_cast<PosixForWebKitTms*>(0x1000)));
 
-    try {
-        times_nid_postfix(reinterpret_cast<PosixForWebKitTms*>(0x1000));
-        std::abort();
-    } catch (const std::invalid_argument&) { Require(errno == E2BIG); }
+#ifdef _WIN32
+    void* page = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+    Require(page != nullptr);
+#else
+    void* page = mmap(nullptr, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(page != MAP_FAILED);
+#endif
+    Require(Faults(static_cast<PosixForWebKitTms*>(page)));
+    const auto* bytes = static_cast<const unsigned char*>(page);
+    for (std::size_t i = 0; i < sizeof(PosixForWebKitTms); ++i) Require(bytes[i] == 0);
+#ifdef _WIN32
+    VirtualFree(page, 0, MEM_RELEASE);
+#else
+    munmap(page, 4096);
+#endif
 }

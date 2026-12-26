@@ -46,11 +46,7 @@ std::array<AbsoluteSample, MOUSE_MAX_DATA_NUM> absoluteHistory{};
 int absoluteHead = 0;
 int absoluteCount = 0;
 std::uint32_t screenSize = 1;
-std::int64_t absoluteX = 0;
-std::int64_t absoluteY = 0;
 std::uint8_t highPrecision = 0;
-float fractionX = 0.0f;
-float fractionY = 0.0f;
 
 float curve(float speed) {
     std::size_t segment = 1;
@@ -73,6 +69,9 @@ struct AbsoluteCursor {
     float fractionX;
     float fractionY;
 };
+
+AbsoluteCursor absoluteCursor{};
+AbsoluteCursor absoluteQueueStart{};
 
 struct ErrnoGuard {
     int saved = errno;
@@ -145,6 +144,8 @@ bool copyAbsoluteRecords(MouseAbsoluteData* destination, const MouseAbsoluteData
 
 void enqueueAbsolute(const AbsoluteSample& sample) {
     if (absoluteCount == MOUSE_MAX_DATA_NUM) {
+        const auto& evicted = absoluteHistory[absoluteHead];
+        if (evicted.connected) moveAbsolute(absoluteQueueStart, evicted.x, evicted.y);
         absoluteHead = (absoluteHead + 1) % MOUSE_MAX_DATA_NUM;
         --absoluteCount;
     }
@@ -214,13 +215,11 @@ int Open(int userId, std::int32_t type, std::int32_t index, const MouseOpenParam
     head = 0;
     count = 0;
     screenSize = 1;
-    absoluteX = 0;
-    absoluteY = 0;
+    absoluteCursor = {};
+    absoluteQueueStart = {};
     highPrecision = 0;
     handType = 0;
     pointerSpeed = 0;
-    fractionX = 0.0f;
-    fractionY = 0.0f;
     MouseData initial{};
     initial.timestamp = sceKernelGetProcessTime();
     initial.connected = connected;
@@ -348,8 +347,12 @@ int SetAbsoluteVirtualScreenSize(std::int32_t handle, std::int32_t size) {
     const auto next = static_cast<std::uint32_t>(size);
     if (next >= SCREEN_WIDTHS.size()) return MOUSE_ERROR_INVALID_ARG;
     if (handle != MOUSE_HANDLE || !opened) return MOUSE_ERROR_INVALID_HANDLE;
-    absoluteX = absoluteX * SCREEN_WIDTHS[next] / SCREEN_WIDTHS[screenSize];
-    absoluteY = absoluteY * SCREEN_HEIGHTS[next] / SCREEN_HEIGHTS[screenSize];
+    const auto rescale = [&](AbsoluteCursor& cursor) {
+        cursor.x = cursor.x * SCREEN_WIDTHS[next] / SCREEN_WIDTHS[screenSize];
+        cursor.y = cursor.y * SCREEN_HEIGHTS[next] / SCREEN_HEIGHTS[screenSize];
+    };
+    rescale(absoluteCursor);
+    rescale(absoluteQueueStart);
     screenSize = next;
     return MOUSE_OK;
 }
@@ -390,7 +393,7 @@ int ReadAbsolutePosition(std::int32_t handle, MouseAbsoluteData* data, std::int3
         if (endsRecord[first]) ++kept;
         while (first > 0 && !endsRecord[first - 1]) --first;
     }
-    AbsoluteCursor cursor{absoluteX, absoluteY, fractionX, fractionY};
+    AbsoluteCursor cursor = absoluteQueueStart;
     for (int i = 0; i < first; ++i) {
         if (samples[i].connected) moveAbsolute(cursor, samples[i].x, samples[i].y);
     }
@@ -419,10 +422,8 @@ int ReadAbsolutePosition(std::int32_t handle, MouseAbsoluteData* data, std::int3
     if (!copyAbsoluteRecords(data, records.data(), static_cast<std::size_t>(written))) {
         return MOUSE_ERROR_INVALID_ARG;
     }
-    absoluteX = cursor.x;
-    absoluteY = cursor.y;
-    fractionX = cursor.fractionX;
-    fractionY = cursor.fractionY;
+    absoluteCursor = cursor;
+    absoluteQueueStart = cursor;
     absoluteHead = 0;
     absoluteCount = 0;
     return written;
@@ -433,8 +434,9 @@ int ResetAbsolutePosition(std::int32_t handle, std::uint16_t x, std::uint16_t y)
     if (!initialized) return MOUSE_ERROR_NOT_INITIALIZED;
     if (handle != MOUSE_HANDLE || !opened) return MOUSE_ERROR_INVALID_HANDLE;
     if (x >= SCREEN_WIDTHS[screenSize] || y >= SCREEN_HEIGHTS[screenSize]) return MOUSE_ERROR_INVALID_ARG;
-    absoluteX = x;
-    absoluteY = y;
+    absoluteCursor.x = x;
+    absoluteCursor.y = y;
+    absoluteQueueStart = absoluteCursor;
     return MOUSE_OK;
 }
 
@@ -461,6 +463,7 @@ void Publish(const MouseInputEvent& event) {
             buttons = 0;
             absoluteHead = 0;
             absoluteCount = 0;
+            absoluteQueueStart = absoluteCursor;
         }
     } else if (!connected) {
         return;

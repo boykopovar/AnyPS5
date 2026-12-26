@@ -57,7 +57,7 @@ void CheckReport(const std::string& message, bool boundary) {
     const pid_t child = fork();
     Require(child >= 0, "fork");
     if (child == 0) {
-        const rlimit noCore{0, 0};
+        const rlimit noCore{1, 1};
         setrlimit(RLIMIT_CORE, &noCore);
         close(output[0]);
         Require(dup2(output[1], 1) == 1 && dup2(output[1], 2) == 2, "redirect streams");

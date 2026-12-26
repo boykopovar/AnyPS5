@@ -3,6 +3,7 @@
 
 #include "RdnaDecoder/RdnaProgram.hpp"
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -25,6 +26,18 @@ RdnaInstruction DecodeRdnaEncodedInstruction(std::uint32_t programCounter, std::
 RdnaInstruction DecodeGcnInstruction(std::uint32_t programCounter, std::span<const std::uint32_t> code, std::uint32_t wordIndex);
 void SetGcnGuestShaders(bool enabled);
 bool GcnGuestShaders();
+std::optional<bool> ExchangeThreadGcnGuestShadersOverride(std::optional<bool> value);
+
+class ScopedGcnGuestShadersOverride {
+public:
+    explicit ScopedGcnGuestShadersOverride(bool enabled) : previous(ExchangeThreadGcnGuestShadersOverride(enabled)) {}
+    ~ScopedGcnGuestShadersOverride() { ExchangeThreadGcnGuestShadersOverride(previous); }
+    ScopedGcnGuestShadersOverride(const ScopedGcnGuestShadersOverride&) = delete;
+    ScopedGcnGuestShadersOverride& operator=(const ScopedGcnGuestShadersOverride&) = delete;
+
+private:
+    std::optional<bool> previous;
+};
 RdnaProgram DecodeRdnaFrontProgram(std::span<const std::uint32_t> front);
 void DecodeRdnaProgram(std::span<const std::uint32_t> code, RdnaProgram& program);
 RdnaOperand DecodeRdnaScalarSource(std::uint32_t code, std::uint32_t programCounter);

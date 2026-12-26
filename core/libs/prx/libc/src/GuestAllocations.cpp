@@ -46,13 +46,21 @@
 namespace GuestAllocations {
 namespace {
 
+struct ListedBlock {
+    std::uint64_t firstKey = 0;
+    std::shared_ptr<const RangeList::Block> ranges;
+};
+
+constexpr std::size_t ListedBlockRanges = 64;
+
 struct Registry {
     std::mutex mutex;
     std::map<std::uint64_t, std::shared_ptr<const Range>> ranges;
     bool mainImageRegistered = false;
     std::map<std::uintptr_t, std::uintptr_t> registeredImages;
-    std::shared_ptr<const Lease::Ranges> readableLease;
-    std::shared_ptr<const Lease::Ranges> allLease;
+    std::shared_ptr<const RangeList> readableLease;
+    std::shared_ptr<const RangeList> allLease;
+    std::vector<ListedBlock> listed;
     std::uint64_t backingSerials = 0;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> retiring;
 };
@@ -66,16 +74,58 @@ std::uint64_t freshBacking() {
     return ++registry().backingSerials;
 }
 
+void mergeSpans(std::vector<std::pair<std::uintptr_t, std::size_t>>& spans) {
+    std::sort(spans.begin(), spans.end());
+    std::size_t count = 0;
+    for (std::size_t index = 0; index < spans.size(); ++index) {
+        const auto [address, bytes] = spans[index];
+        if (count != 0) {
+            auto& last = spans[count - 1];
+            const auto lastEnd = last.first + last.second;
+            if (address < lastEnd || (address == lastEnd && bytes != 0)) {
+                last.second = std::max(lastEnd, address + bytes) - last.first;
+                continue;
+            }
+        }
+        spans[count++] = {address, bytes};
+    }
+    spans.resize(count);
+}
+
+auto listedAfter(std::uint64_t key) {
+    auto& listed = registry().listed;
+    return std::upper_bound(listed.begin(), listed.end(), key, [](std::uint64_t value, const ListedBlock& block) { return value < block.firstKey; });
+}
+
+void dropListed(std::uint64_t key) {
+    const auto next = listedAfter(key);
+    if (next != registry().listed.begin()) std::prev(next)->ranges.reset();
+}
+
+void dropListedOverlapping(std::uint64_t address, std::size_t bytes) {
+    auto& listed = registry().listed;
+    if (listed.empty()) return;
+    const auto& ranges = registry().ranges;
+    const auto following = ranges.upper_bound(address);
+    const auto from = following != ranges.begin() ? std::prev(following)->first : address;
+    auto block = listedAfter(from);
+    if (block != listed.begin()) --block;
+    for (; block != listed.end() && block->firstKey <= address + bytes; ++block) block->ranges.reset();
+}
+
 void renewBacking(std::uintptr_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& extents) {
+    dropListedOverlapping(address, bytes);
     auto& ranges = registry().ranges;
     auto it = ranges.upper_bound(address);
     if (it != ranges.begin()) --it;
     for (; it != ranges.end() && it->first < address + bytes; ++it) {
         if (it->first + it->second->bytes <= address) continue;
+        extents.emplace_back(it->first, it->first + it->second->bytes);
+        if (it->second.use_count() != 1) continue;
         auto renewed = *it->second;
         renewed.backingSerial = freshBacking();
-        extents.emplace_back(it->first, it->first + it->second->bytes);
         it->second = std::make_shared<const Range>(renewed);
+        dropListed(it->first);
     }
 }
 
@@ -101,9 +151,92 @@ bool isRetiring(const Range& range) {
     return false;
 }
 
+bool continuesRun(const Range& before, const Range& after) {
+    return before.address + before.bytes == after.address && before.readable == after.readable && before.writable == after.writable && before.gpu == after.gpu && before.HostWritable() == after.HostWritable();
+}
+
+bool listable(const Range& range) {
+    return range.HostReadable() && range.bytes != 0 && !isRetiring(range);
+}
+
+std::shared_ptr<const RangeList> walkReadable() {
+    RangeList::Block ranges;
+    ranges.reserve(registry().ranges.size());
+    for (const auto& [address, range] : registry().ranges) {
+        if (listable(*range)) ranges.push_back(range);
+    }
+    return std::make_shared<const RangeList>(std::move(ranges));
+}
+
+std::shared_ptr<const RangeList> assembleReadable() {
+    auto& listed = registry().listed;
+    const auto& ranges = registry().ranges;
+    if (listed.empty()) listed.emplace_back();
+    std::vector<ListedBlock> assembled;
+    assembled.reserve(listed.size() + 1);
+    std::size_t total = 0;
+    for (std::size_t index = 0; index < listed.size(); ++index) {
+        if (listed[index].ranges != nullptr) {
+            total += listed[index].ranges->size();
+            assembled.push_back(std::move(listed[index]));
+            continue;
+        }
+        auto key = listed[index].firstKey;
+        auto it = ranges.lower_bound(key);
+        while (index + 1 < listed.size() && listed[index + 1].ranges == nullptr) ++index;
+        const bool tail = index + 1 == listed.size();
+        const auto limit = tail ? 0 : listed[index + 1].firstKey;
+        RangeList::Block block;
+        const auto close = [&] {
+            total += block.size();
+            assembled.push_back({key, std::make_shared<const RangeList::Block>(std::move(block))});
+            block = {};
+        };
+        for (; it != ranges.end() && (tail || it->first < limit); ++it) {
+            if (!listable(*it->second)) continue;
+            if (block.size() == ListedBlockRanges) {
+                close();
+                key = it->first;
+            }
+            if (block.empty()) block.reserve(ListedBlockRanges);
+            block.push_back(it->second);
+        }
+        if (!block.empty()) close();
+    }
+    if (!assembled.empty()) assembled.front().firstKey = 0;
+    listed = std::move(assembled);
+    std::vector<std::shared_ptr<const RangeList::Block>> parts;
+    parts.reserve(listed.size());
+    for (const auto& block : listed) parts.push_back(block.ranges);
+    if (listed.size() > 16 + total / (ListedBlockRanges / 4)) listed.clear();
+    return std::make_shared<const RangeList>(std::move(parts));
+}
+
+void verifyListed(const RangeList& list) {
+    static std::uint64_t matched = 0;
+    auto at = list.begin();
+    for (const auto& [address, range] : registry().ranges) {
+        if (!listable(*range)) continue;
+        if (at == list.end() || *at != range) throw std::runtime_error("the readable range blocks differ from the registry");
+        ++at;
+    }
+    if (at != list.end()) throw std::runtime_error("the readable range blocks hold more than the registry");
+    if (matched++ % 1000 == 0) std::fprintf(stderr, "[leases] %llu block lists matched the registry, %zu ranges in %zu blocks\n", static_cast<unsigned long long>(matched), list.size(), registry().listed.size());
+}
+
+std::shared_ptr<const RangeList> listReadable() {
+    static const bool blocks = std::getenv("APS5_NO_LEASE_BLOCKS") == nullptr;
+    static const bool verify = std::getenv("APS5_VERIFY_LEASE_BLOCKS") != nullptr;
+    if (!blocks) return walkReadable();
+    auto list = assembleReadable();
+    if (verify) verifyListed(*list);
+    return list;
+}
+
 std::atomic<std::uint64_t> generation{1};
 std::atomic<std::uint64_t> mapGeneration{1};
 std::atomic<std::size_t> retiringRanges{0};
+std::atomic<std::uint64_t> retiringLapses{0};
 
 struct ChangeEntry {
     std::uint64_t generation;
@@ -116,6 +249,7 @@ constexpr std::size_t ChangeLogEntries = 16384;
 struct ChangeLog {
     std::mutex mutex;
     std::deque<ChangeEntry> entries;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> retiring;
     std::uint64_t incompleteThrough = 1;
 };
 
@@ -146,6 +280,25 @@ std::uint64_t logChanges(std::span<const std::pair<std::uint64_t, std::uint64_t>
     return ended;
 }
 
+void logRetiring(std::uint64_t begin, std::uint64_t end) {
+    auto& log = changeLog();
+    std::lock_guard lock(log.mutex);
+    log.retiring.emplace_back(begin, end);
+}
+
+void logRetired(std::uint64_t begin, std::uint64_t end) noexcept {
+    auto& log = changeLog();
+    std::lock_guard lock(log.mutex);
+    const auto found = std::find(log.retiring.begin(), log.retiring.end(), std::pair{begin, end});
+    if (found != log.retiring.end()) log.retiring.erase(found);
+    const auto ending = generation.load(std::memory_order_acquire) + 1;
+    try {
+        if (begin < end) log.entries.push_back({ending, begin, end});
+    } catch (...) {
+        log.incompleteThrough = ending;
+    }
+}
+
 std::atomic<void (*)(std::uintptr_t, std::size_t)> invalidator{nullptr};
 std::atomic<bool (*)(std::uintptr_t, std::size_t)> pinWaiter{nullptr};
 std::atomic<void (*)(const Mapped&, std::uint64_t)> gpuMapObserver{nullptr};
@@ -172,15 +325,31 @@ struct MutationState {
     std::vector<std::pair<std::uintptr_t, std::size_t>> changed;
     std::vector<std::pair<std::uintptr_t, std::size_t>> gpuMapped;
     std::vector<std::pair<std::uintptr_t, std::size_t>> unpinned;
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> retired;
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> waiting;
+    int syncedRounds = 0;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> retiring;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> replaced;
     std::vector<std::pair<std::uintptr_t, std::size_t>> untrapped;
     bool untracked = false;
     bool mapChanged = false;
 };
 
-void resolveTrapsUnlocked(MutationState* state, std::uintptr_t address, std::size_t bytes) {
+void announceRetired(MutationState* state) {
+    for (const auto& [begin, end] : state->retired) {
+        const std::pair<std::uint64_t, std::uint64_t> span{begin, end};
+        if (std::find(state->retiring.begin(), state->retiring.end(), span) != state->retiring.end()) continue;
+        state->retiring.push_back(span);
+        logRetiring(begin, end);
+    }
+}
+
+bool resolveTrapsUnlocked(MutationState* state, std::uintptr_t address, std::size_t bytes) {
 #ifdef _WIN32
-    if (state == nullptr || bytes == 0 || !state->lock.owns_lock()) return;
+    if (state == nullptr || bytes == 0 || !state->lock.owns_lock()) return false;
+    for (const auto& [covered, coveredBytes] : state->untrapped) {
+        if (covered <= address && address + bytes <= covered + coveredBytes) return false;
+    }
     auto begin = address;
     auto end = address + bytes;
     std::uintptr_t start = 0;
@@ -191,7 +360,10 @@ void resolveTrapsUnlocked(MutationState* state, std::uintptr_t address, std::siz
     }
     const auto pointer = reinterpret_cast<const void*>(begin);
     const auto span = static_cast<std::size_t>(end - begin);
+    bool released = false;
     if (!GuestWriteWatch::GuestWriteWatchBeginUntrappedAccess_nid_postfix(pointer, span)) {
+        announceRetired(state);
+        released = true;
         state->lock.unlock();
         try {
             GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, span);
@@ -202,11 +374,54 @@ void resolveTrapsUnlocked(MutationState* state, std::uintptr_t address, std::siz
         state->lock.lock();
     }
     state->untrapped.emplace_back(begin, span);
+    return released;
 #else
     static_cast<void>(state);
     static_cast<void>(address);
     static_cast<void>(bytes);
+    return false;
 #endif
+}
+
+void retire(MutationState* state, std::span<const std::pair<std::uintptr_t, std::size_t>> spans, bool waiting) {
+    auto& retiring = registry().retiring;
+    retiring.reserve(retiring.size() + spans.size());
+    state->retired.reserve(state->retired.size() + spans.size());
+    if (waiting) state->waiting.reserve(state->waiting.size() + spans.size());
+    for (const auto& [address, bytes] : spans) {
+        const std::pair<std::uintptr_t, std::uintptr_t> span{address, address + bytes};
+        if (bytes == 0 || std::find(state->retired.begin(), state->retired.end(), span) != state->retired.end()) continue;
+        retiring.push_back(span);
+        state->retired.push_back(span);
+        if (waiting) state->waiting.push_back(span);
+        retiringRanges.fetch_add(1, std::memory_order_release);
+    }
+}
+
+void unretire(std::pair<std::uintptr_t, std::uintptr_t> span) noexcept {
+    auto& retiring = registry().retiring;
+    retiring.erase(std::find(retiring.begin(), retiring.end(), span));
+    if (retiringRanges.fetch_sub(1, std::memory_order_release) == 1) retiringLapses.fetch_add(1, std::memory_order_relaxed);
+    dropListedOverlapping(span.first, span.second - span.first);
+}
+
+void releaseWaiting(MutationState* state, std::span<const std::pair<std::uintptr_t, std::size_t>> kept) noexcept {
+    const auto released = std::partition(state->waiting.begin(), state->waiting.end(), [&](const auto& span) {
+        return std::any_of(kept.begin(), kept.end(), [&](const auto& keep) { return keep.second != 0 && keep.first == span.first && keep.first + keep.second == span.second; });
+    });
+    if (released == state->waiting.end()) return;
+    for (auto it = released; it != state->waiting.end(); ++it) {
+        unretire(*it);
+        const auto announced = std::find(state->retiring.begin(), state->retiring.end(), std::pair<std::uint64_t, std::uint64_t>{it->first, it->second});
+        if (announced != state->retiring.end()) {
+            state->retiring.erase(announced);
+            logRetired(it->first, it->second);
+        }
+        state->retired.erase(std::find(state->retired.begin(), state->retired.end(), *it));
+    }
+    state->waiting.erase(released, state->waiting.end());
+    registry().readableLease.reset();
+    registry().allLease.reset();
 }
 
 void endUntrapped(MutationState* state) noexcept {
@@ -290,16 +505,23 @@ void GuestAllocationsEnd_nid_postfix(void* mutation) noexcept {
     auto* state = static_cast<MutationState*>(mutation);
     auto& spans = state->replaced;
     bool complete = !state->untracked;
+    registry().readableLease.reset();
+    registry().allLease.reset();
     try {
+        mergeSpans(state->unpinned);
         for (const auto& [address, bytes] : state->unpinned) renewBacking(address, bytes, spans);
         for (const auto& [address, bytes] : state->changed) spans.emplace_back(address, address + bytes);
     } catch (...) {
         complete = false;
     }
     if (state->mapChanged) mapGeneration.fetch_add(1, std::memory_order_release);
+    for (const auto& [begin, end] : state->retiring) logRetired(begin, end);
     const auto ended = logChanges(spans, complete);
     if (const auto callback = invalidator.load(std::memory_order_acquire)) {
         for (const auto& [address, bytes] : state->changed) callback(address, bytes);
+        for (const auto& range : state->unpinned) {
+            if (std::find(state->changed.begin(), state->changed.end(), range) == state->changed.end()) callback(range.first, range.second);
+        }
     }
     if (!state->gpuMapped.empty()) gpuMapObserverCalls.fetch_add(1);
     const auto observer = state->gpuMapped.empty() ? nullptr : gpuMapObserver.load();
@@ -322,6 +544,7 @@ void GuestAllocationsEnd_nid_postfix(void* mutation) noexcept {
     const bool noted = !state->gpuMapped.empty();
     registry().readableLease.reset();
     registry().allLease.reset();
+    for (const auto& span : state->retired) unretire(span);
     endUntrapped(state);
     delete state;
     if (!weak.empty()) observer(weak, ended);
@@ -347,11 +570,12 @@ void GuestAllocationsInvalidate_nid_postfix(std::uintptr_t address, std::size_t 
     if (const auto callback = invalidator.load(std::memory_order_acquire)) callback(address, bytes);
 }
 
-bool GuestAllocationsChangesSince_nid_no_patch(std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, std::uint64_t& current) {
+bool GuestAllocationsChangesSince_nid_no_patch(std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, std::uint64_t& current, std::vector<std::pair<std::uint64_t, std::uint64_t>>* retiring) {
     auto& log = changeLog();
     std::lock_guard lock(log.mutex);
     current = generation.load(std::memory_order_acquire);
-    if (since < log.incompleteThrough || since > current || retiringRanges.load(std::memory_order_acquire) != 0) return false;
+    if (since < log.incompleteThrough || since > current || (retiring == nullptr && retiringRanges.load(std::memory_order_acquire) != 0)) return false;
+    if (retiring != nullptr) retiring->insert(retiring->end(), log.retiring.begin(), log.retiring.end());
     const auto first = std::upper_bound(log.entries.begin(), log.entries.end(), since, [](std::uint64_t value, const ChangeEntry& entry) { return value < entry.generation; });
     for (auto it = first; it != log.entries.end(); ++it) spans.emplace_back(it->begin, it->end);
     return true;
@@ -372,9 +596,9 @@ void GuestAllocationsSetPinWaiter_nid_postfix(bool (*callback)(std::uintptr_t, s
 
 #ifdef _WIN32
 namespace {
-void registerImage(const void* image) {
+std::size_t registerImage(const void* image) {
     auto& state = registry();
-    if (state.registeredImages.contains(reinterpret_cast<std::uintptr_t>(image))) return;
+    if (state.registeredImages.contains(reinterpret_cast<std::uintptr_t>(image))) return 0;
     auto replacement = state.ranges;
     auto cursor = reinterpret_cast<std::uintptr_t>(image);
     bool registered = false;
@@ -403,7 +627,9 @@ void registerImage(const void* image) {
     }
     require(registered, "guest image has no committed pages");
     state.ranges.swap(replacement);
+    state.listed.clear();
     state.registeredImages.emplace(reinterpret_cast<std::uintptr_t>(image), cursor);
+    return cursor - reinterpret_cast<std::uintptr_t>(image);
 }
 }
 
@@ -413,10 +639,10 @@ void GuestAllocationsRegisterMainImage_nid_postfix(void* mutation) {
     if (state.mainImageRegistered) return;
     const auto image = GetModuleHandleW(nullptr);
     require(image != nullptr, "cannot locate the main guest image");
-    const bool registered = state.registeredImages.contains(reinterpret_cast<std::uintptr_t>(image));
-    registerImage(image);
+    const auto bytes = registerImage(image);
+    recordChange(mutation, image, bytes);
     state.mainImageRegistered = true;
-    if (!registered) noteMapChange(mutation);
+    if (bytes != 0) noteMapChange(mutation);
 }
 
 void GuestAllocationsRegisterImage_nid_postfix(void* mutation, const void* image) {
@@ -424,7 +650,7 @@ void GuestAllocationsRegisterImage_nid_postfix(void* mutation, const void* image
     require(image != nullptr, "cannot register a guest image without a base");
     auto& state = registry();
     if (state.registeredImages.contains(reinterpret_cast<std::uintptr_t>(image))) return;
-    registerImage(image);
+    recordChange(mutation, image, registerImage(image));
     noteMapChange(mutation);
 }
 
@@ -513,6 +739,7 @@ std::uintptr_t registerImagePages(const ImagePages& collected) {
         page = std::next(last);
     }
     state.ranges.swap(replacement);
+    state.listed.clear();
     return static_cast<std::uintptr_t>(std::prev(pages.end())->first + pageSize);
 }
 }
@@ -528,7 +755,8 @@ void GuestAllocationsRegisterMainImage_nid_postfix(void* mutation) {
     dl_iterate_phdr(collectImagePages, &collected);
 #endif
     require(!collected.pages.empty(), "main guest image has no loadable segments");
-    registerImagePages(collected);
+    const auto begin = collected.pages.begin()->first;
+    recordChange(mutation, reinterpret_cast<const void*>(begin), registerImagePages(collected) - begin);
     state.mainImageRegistered = true;
     noteMapChange(mutation);
 }
@@ -548,7 +776,9 @@ void GuestAllocationsRegisterImage_nid_postfix(void* mutation, const void* image
     require(collected.found, "cannot locate a guest image");
     require(!collected.pages.empty(), "guest image has no loadable segments");
     require(collected.pages.begin()->first == base, "guest image does not start at its base");
-    state.registeredImages.emplace(base, registerImagePages(collected));
+    const auto end = registerImagePages(collected);
+    state.registeredImages.emplace(base, end);
+    recordChange(mutation, image, end - base);
     noteMapChange(mutation);
 }
 #endif
@@ -561,6 +791,7 @@ void GuestAllocationsUnregisterImage_nid_postfix(void* mutation, const void* ima
     GuestAllocationsRequireUnpinned_nid_postfix(mutation, image, end - begin);
     recordChange(mutation, image, end - begin);
     std::erase_if(state.ranges, [&](const auto& entry) { return !entry.second->releasable && entry.second->allocationAddress >= begin && entry.second->allocationAddress < end; });
+    state.listed.clear();
     state.registeredImages.erase(found);
     noteMapChange(mutation);
 }
@@ -579,6 +810,7 @@ void GuestAllocationsAddGpu_nid_no_patch(void* mutation, void* pointer, std::siz
         require(previous.address + previous.bytes <= address, "overlapping guest allocation");
     }
     ranges.emplace(address, std::make_shared<const Range>(Range{address, bytes, readable, writable, address, bytes, true, gpu, freshBacking(), gpuWritable}));
+    dropListed(address);
     noteMapChange(mutation);
 }
 
@@ -592,10 +824,25 @@ void GuestAllocationsAdd_nid_postfix(void* mutation, void* pointer, std::size_t 
     throw std::runtime_error(message);
 }
 
+std::chrono::steady_clock::time_point GuestAllocationsPinDeadline_nid_postfix() {
+    return std::chrono::steady_clock::now() + pinWait();
+}
+
 void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* pointer, std::size_t bytes) {
-    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
-    require(bytes <= std::numeric_limits<std::uint64_t>::max() - address, "guest allocation range overflow");
-    const auto end = address + bytes;
+    const std::pair<std::uintptr_t, std::size_t> span{reinterpret_cast<std::uintptr_t>(pointer), bytes};
+    const auto deadline = GuestAllocationsPinDeadline_nid_postfix();
+    while (GuestAllocationsWaitedForPins_nid_postfix(mutation, &span, 1, deadline)) continue;
+}
+
+bool GuestAllocationsWaitedForPins_nid_postfix(void* mutation, const std::pair<std::uintptr_t, std::size_t>* requested, std::size_t requestedCount, std::chrono::steady_clock::time_point deadline) {
+    for (std::size_t index = 0; index < requestedCount; ++index) require(requested[index].second <= std::numeric_limits<std::uint64_t>::max() - requested[index].first, "guest allocation range overflow");
+    std::vector<std::pair<std::uintptr_t, std::size_t>> merged;
+    std::span<const std::pair<std::uintptr_t, std::size_t>> spans{requested, requestedCount};
+    if (requestedCount > 1) {
+        merged.assign(requested, requested + requestedCount);
+        mergeSpans(merged);
+        spans = merged;
+    }
     auto& ranges = registry().ranges;
     // GPU work leases allocations (a lease copies the shared_ptr) until the work completed, so wait
     // for it rather than failing the guest. The wait releases the registry lock: the driver's waiter
@@ -604,72 +851,64 @@ void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* poi
     // lock is retaken, since another mutation may have run meanwhile. Without a waiter the lease is
     // dropped by another thread (a synchronous draw or dispatch), so yielding suffices. A waiter
     auto* state = static_cast<MutationState*>(mutation);
-    resolveTrapsUnlocked(state, address, bytes);
-    const auto deadline = std::chrono::steady_clock::now() + pinWait();
-    int syncedRounds = 0;
-    bool marked = false;
-    const auto unmark = [&] {
-        if (!marked) return;
-        if (!state->lock.owns_lock()) state->lock.lock();
-        auto& retiring = registry().retiring;
-        retiring.erase(std::find(retiring.begin(), retiring.end(), std::pair<std::uintptr_t, std::uintptr_t>{address, end}));
-        retiringRanges.fetch_sub(1, std::memory_order_release);
-        registry().readableLease.reset();
-        registry().allLease.reset();
-        marked = false;
-    };
-    struct Unmark {
-        const decltype(unmark)& release;
-        ~Unmark() { release(); }
-    } unmarkOnExit{unmark};
-    for (;;) {
-        registry().readableLease.reset();
-        registry().allLease.reset();
-        bool pinned = false;
+    bool resolved = false;
+    for (const auto& [spanAddress, spanBytes] : spans) resolved |= resolveTrapsUnlocked(state, spanAddress, spanBytes);
+    if (resolved) return true;
+    registry().readableLease.reset();
+    registry().allLease.reset();
+    for (const auto& [spanAddress, spanBytes] : spans) dropListedOverlapping(spanAddress, spanBytes);
+    const auto pinned = std::find_if(spans.begin(), spans.end(), [&](const auto& span) {
+        const auto [address, bytes] = span;
+        const auto end = address + bytes;
         auto it = ranges.upper_bound(address);
         if (it != ranges.begin()) --it;
         for (; it != ranges.end(); ++it) {
             const auto& [base, range] = *it;
             if (base >= end && base != address) break;
-            if (((address < base + range->bytes && base < end) || base == address) && range.use_count() != 1) {
-                pinned = true;
-                break;
+            if (((address < base + range->bytes && base < end) || base == address) && range.use_count() != 1) return true;
+        }
+        return false;
+    });
+    if (pinned == spans.end()) {
+        if (state != nullptr) {
+            state->syncedRounds = 0;
+            for (const auto& span : spans) {
+                if (span.second != 0) state->unpinned.push_back(span);
+            }
+            if (state->lock.owns_lock()) {
+                retire(state, spans, false);
+                releaseWaiting(state, spans);
+                state->waiting.clear();
             }
         }
-        if (!pinned) {
-            unmark();
-            if (state != nullptr && bytes != 0) state->unpinned.emplace_back(address, bytes);
-            return;
-        }
-        if (!marked && state != nullptr && state->lock.owns_lock()) {
-            registry().retiring.emplace_back(address, end);
-            retiringRanges.fetch_add(1, std::memory_order_release);
-            marked = true;
-        }
-        if (std::chrono::steady_clock::now() >= deadline) PinnedFailure(address, bytes, ("waited " + std::to_string(pinWait().count()) + " ms for the lease (APS5_PIN_WAIT_MS)").c_str());
-        const auto waiter = pinWaiter.load(std::memory_order_acquire);
-        bool progressed = false;
-        if (state != nullptr && state->lock.owns_lock()) {
-            state->lock.unlock();
-            try {
-                if (waiter != nullptr) progressed = waiter(address, bytes);
-                else std::this_thread::yield();
-            } catch (...) {
-                state->lock.lock();
-                throw;
-            }
-            state->lock.lock();
-        } else {
-            std::this_thread::yield();
-        }
-        if (progressed) {
-            // The lease's work finished, yet the range is pinned again: between the waiter's return
-            // and the re-lock a driver worker took a new lease (every address-based build pins every
-            // registered range). Rare per round, but each round is a GPU wait, so a repeat is reported.
-            if (++syncedRounds == 8) std::fprintf(stderr, "[gpu] leased allocation 0x%llx+0x%llx still pinned after %d recorder syncs\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), syncedRounds);
-            continue;
-        }
+        return false;
     }
+    const auto [address, bytes] = *pinned;
+    if (std::chrono::steady_clock::now() >= deadline) {
+        if (state != nullptr && state->lock.owns_lock()) releaseWaiting(state, {});
+        PinnedFailure(address, bytes, ("waited " + std::to_string(pinWait().count()) + " ms for the lease (APS5_PIN_WAIT_MS)").c_str());
+    }
+    if (state == nullptr || !state->lock.owns_lock()) {
+        std::this_thread::yield();
+        return true;
+    }
+    retire(state, spans, true);
+    releaseWaiting(state, spans);
+    announceRetired(state);
+    const auto waiter = pinWaiter.load(std::memory_order_acquire);
+    bool progressed = false;
+    state->lock.unlock();
+    try {
+        if (waiter != nullptr) progressed = waiter(address, bytes);
+        else std::this_thread::yield();
+    } catch (...) {
+        state->lock.lock();
+        releaseWaiting(state, {});
+        throw;
+    }
+    state->lock.lock();
+    if (progressed && ++state->syncedRounds == 8) std::fprintf(stderr, "[gpu] leased allocation 0x%llx+0x%llx still pinned after %d recorder syncs\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), state->syncedRounds);
+    return true;
 }
 
 decltype(registry().ranges)::iterator firstRangeTouching(std::uintptr_t address) {
@@ -800,18 +1039,22 @@ bool GuestAllocationsCovers_nid_postfix(void*, const void* pointer, std::size_t 
     return false;
 }
 
+std::shared_ptr<const Range> GuestAllocationsMutationLookup_nid_no_patch(void*, std::uintptr_t address) {
+    return lookupLocked(address, false);
+}
+
 Range GuestAllocationsFind_nid_postfix(void*, const void* pointer) {
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
     const auto exact = registry().ranges.find(address);
     if (exact != registry().ranges.end() && exact->second->allocationAddress == address && exact->second->allocationBytes == exact->second->bytes) {
         const auto& range = *exact->second;
         require(range.releasable, "guest image memory is not a releasable allocation");
-        return {address, range.allocationBytes, range.readable, range.writable, address, range.allocationBytes, range.releasable, range.gpu, range.backingSerial, range.gpuWritable};
+        return {address, range.allocationBytes, range.readable, range.writable, address, range.allocationBytes, range.releasable, range.gpu, range.backingSerial, range.gpuWritable, range.mappingSerial};
     }
     for (const auto& [base, range] : registry().ranges) {
         if (range->allocationAddress == address) {
             require(range->releasable, "guest image memory is not a releasable allocation");
-            return {address, range->allocationBytes, range->readable, range->writable, address, range->allocationBytes, range->releasable, range->gpu, range->backingSerial, range->gpuWritable};
+            return {address, range->allocationBytes, range->readable, range->writable, address, range->allocationBytes, range->releasable, range->gpu, range->backingSerial, range->gpuWritable, range->mappingSerial};
         }
     }
     throw std::runtime_error("guest allocation is not registered");
@@ -829,9 +1072,11 @@ void GuestAllocationsRemove_nid_postfix(void* mutation, const void* pointer) {
     auto& ranges = registry().ranges;
     const auto exact = ranges.find(range.address);
     if (exact != ranges.end() && exact->second->allocationBytes == exact->second->bytes) {
+        dropListed(exact->first);
         ranges.erase(exact);
     } else {
         std::erase_if(ranges, [&](const auto& entry) { return entry.second->allocationAddress == range.address; });
+        registry().listed.clear();
     }
     noteMapChange(mutation);
     if (const auto observer = unmapObserver.load(std::memory_order_acquire)) observer(range.address, range.bytes);
@@ -865,12 +1110,24 @@ RangePatch replaceRange(const void* pointer, std::size_t bytes, bool remove, boo
         require(base <= cursor, "guest protection or unmap range has a hole");
         patch.erased.push_back(base);
         patch.extents.emplace_back(base, finish);
-        const auto insert = [&](std::uint64_t first, std::uint64_t last, bool canRead, bool canWrite, bool gpuMapped, bool canGpuWrite, std::uint64_t backing) {
-            if (first < last) patch.inserted.emplace_back(first, std::make_shared<const Range>(Range{first, static_cast<std::size_t>(last - first), canRead, canWrite, range.allocationAddress, range.allocationBytes, range.releasable, gpuMapped, backing, canGpuWrite}));
+        const auto insert = [&](std::uint64_t first, std::uint64_t last, Range slice) {
+            if (first >= last) return;
+            slice.address = first;
+            slice.bytes = static_cast<std::size_t>(last - first);
+            patch.inserted.emplace_back(first, std::make_shared<const Range>(slice));
         };
-        insert(base, std::max<std::uint64_t>(base, address), range.readable, range.writable, range.gpu, range.gpuWritable, range.backingSerial);
-        if (!remove) insert(std::max<std::uint64_t>(base, address), std::min<std::uint64_t>(finish, end), readable, writable, gpu, gpuWritable, freshBacking());
-        insert(std::min<std::uint64_t>(finish, end), finish, range.readable, range.writable, range.gpu, range.gpuWritable, range.backingSerial);
+        insert(base, std::max<std::uint64_t>(base, address), range);
+        if (!remove) {
+            auto updated = range;
+            updated.readable = readable;
+            updated.writable = writable;
+            updated.gpu = gpu;
+            updated.gpuWritable = gpuWritable;
+            updated.backingSerial = freshBacking();
+            updated.mappingSerial = updated.backingSerial;
+            insert(std::max<std::uint64_t>(base, address), std::min<std::uint64_t>(finish, end), updated);
+        }
+        insert(std::min<std::uint64_t>(finish, end), finish, range);
         cursor = std::min<std::uint64_t>(finish, end);
     }
     require(cursor == end, "guest protection or unmap range is not registered");
@@ -886,7 +1143,11 @@ struct StagedPatch {
     }
     void apply() noexcept {
         auto& ranges = registry().ranges;
-        for (const auto key : patch.erased) ranges.erase(key);
+        for (const auto key : patch.erased) {
+            dropListed(key);
+            ranges.erase(key);
+        }
+        for (const auto& [key, range] : patch.inserted) dropListed(key);
         ranges.merge(staged);
     }
 };
@@ -968,11 +1229,7 @@ bool GuestAllocationsUnmapObservedForTest_nid_postfix() {
 Lease GuestAllocationsAcquire_nid_postfix() {
     std::lock_guard lock(registry().mutex);
     if (auto shared = registry().readableLease) return Lease(std::move(shared));
-    auto ranges = std::make_shared<Lease::Ranges>();
-    ranges->reserve(registry().ranges.size());
-    for (const auto& [address, range] : registry().ranges) {
-        if (range->HostReadable() && range->bytes != 0 && !isRetiring(*range)) ranges->push_back(range);
-    }
+    auto ranges = listReadable();
     if (registry().retiring.empty()) registry().readableLease = ranges;
     return Lease(std::move(ranges));
 }
@@ -989,41 +1246,58 @@ Lease GuestAllocationsAcquireMapped_nid_no_patch(const Mapped& mapped) {
         if (found != registered.end() && found->second == range) targets.push_back(found);
     }
     std::sort(targets.begin(), targets.end(), [](const auto& a, const auto& b) { return a->first < b->first; });
-    auto ranges = std::make_shared<Lease::Ranges>();
-    const auto continues = [](const Range& before, const Range& after) {
-        return before.address + before.bytes == after.address && before.readable == after.readable && before.writable == after.writable && before.gpu == after.gpu && before.HostWritable() == after.HostWritable();
-    };
+    Lease::Ranges ranges;
     for (const auto target : targets) {
-        if (!ranges->empty() && target->first < ranges->back()->address + ranges->back()->bytes) continue;
+        if (!ranges.empty() && target->first < ranges.back()->address + ranges.back()->bytes) continue;
         auto first = target;
         while (first != registered.begin()) {
             auto previous = std::prev(first);
             while (previous != registered.begin() && previous->second->bytes == 0) --previous;
-            if (previous->second->bytes == 0 || !continues(*previous->second, *first->second)) break;
+            if (previous->second->bytes == 0 || !continuesRun(*previous->second, *first->second)) break;
             first = previous;
         }
         for (auto current = first;;) {
-            ranges->push_back(current->second);
+            ranges.push_back(current->second);
             auto next = std::next(current);
             while (next != registered.end() && next->second->bytes == 0) ++next;
-            if (next == registered.end() || !continues(*current->second, *next->second)) break;
+            if (next == registered.end() || !continuesRun(*current->second, *next->second)) break;
             current = next;
         }
     }
-    return Lease(std::move(ranges));
+    return Lease(std::make_shared<const RangeList>(std::move(ranges)));
 }
 
 Lease GuestAllocationsAcquireRegistered_nid_postfix() {
     std::lock_guard lock(registry().mutex);
     if (registry().retiring.empty()) {
         if (auto shared = registry().readableLease) return Lease(std::move(shared));
+        auto ranges = listReadable();
+        registry().readableLease = ranges;
+        return Lease(std::move(ranges));
     }
-    auto ranges = std::make_shared<Lease::Ranges>();
+    Lease::Ranges ranges;
     for (const auto& [address, range] : registry().ranges) {
-        if (range->HostReadable() && range->bytes != 0) ranges->push_back(range);
+        if (range->HostReadable() && range->bytes != 0) ranges.push_back(range);
     }
-    if (registry().retiring.empty()) registry().readableLease = ranges;
-    return Lease(std::move(ranges));
+    return Lease(std::make_shared<const RangeList>(std::move(ranges)));
+}
+
+std::uint64_t GuestAllocationsRegisteredReadableEnd_nid_postfix(std::uint64_t address, std::uint64_t bytes, std::vector<Range>* pieces) {
+    if (pieces != nullptr) pieces->clear();
+    if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return 0;
+    std::lock_guard lock(registry().mutex);
+    const auto& ranges = registry().ranges;
+    const auto end = address + bytes;
+    auto at = address;
+    while (at < end) {
+        const auto next = ranges.upper_bound(at);
+        if (next == ranges.begin()) return 0;
+        const auto& range = *std::prev(next)->second;
+        if (range.bytes == 0 || !range.HostReadable() || at >= range.address + range.bytes) return 0;
+        if (pieces != nullptr) pieces->push_back(range);
+        at = range.address + range.bytes;
+    }
+    return at;
 }
 
 void GuestAllocationsLookupEach_nid_postfix(const std::uintptr_t* addresses, std::size_t count, std::shared_ptr<const Range>* ranges) {
@@ -1036,14 +1310,44 @@ std::shared_ptr<const Range> GuestAllocationsLookup_nid_postfix(std::uintptr_t a
     return lookupLocked(address, next);
 }
 
+std::uint64_t GuestAllocationsRegisteredReadableRunEnd_nid_postfix(std::uint64_t address, std::uint64_t bytes) {
+    if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return 0;
+    std::lock_guard lock(registry().mutex);
+    auto range = lookupLocked(address, false);
+    if (range == nullptr || !range->HostReadable()) return 0;
+    while (range->address + range->bytes < address + bytes) {
+        auto next = lookupLocked(range->address + range->bytes, false);
+        if (next == nullptr || !continuesRun(*range, *next)) break;
+        range = std::move(next);
+    }
+    return range->address + range->bytes;
+}
+
+std::shared_ptr<const Range> GuestAllocationsPinReadable_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    if (bytes == 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - address) return nullptr;
+    std::lock_guard lock(registry().mutex);
+    auto range = lookupLocked(address, false);
+    if (range == nullptr || !range->HostReadable() || bytes > range->bytes - (address - range->address) || isRetiring(*range)) return nullptr;
+    return range;
+}
+
+bool GuestAllocationsRetiring_nid_no_patch() {
+    return retiringRanges.load(std::memory_order_acquire) != 0;
+}
+
+std::uint64_t GuestAllocationsRetiringLapsesForTest_nid_no_patch() {
+    return retiringLapses.load(std::memory_order_relaxed);
+}
+
 Lease GuestAllocationsAcquireAll_nid_postfix() {
     std::lock_guard lock(registry().mutex);
     if (auto shared = registry().allLease) return Lease(std::move(shared));
-    auto ranges = std::make_shared<Lease::Ranges>();
-    ranges->reserve(registry().ranges.size());
+    Lease::Ranges every;
+    every.reserve(registry().ranges.size());
     for (const auto& [address, range] : registry().ranges) {
-        if (range->bytes != 0 && !isRetiring(*range)) ranges->push_back(range);
+        if (range->bytes != 0 && !isRetiring(*range)) every.push_back(range);
     }
+    auto ranges = std::make_shared<const RangeList>(std::move(every));
     if (registry().retiring.empty()) registry().allLease = ranges;
     return Lease(std::move(ranges));
 }
