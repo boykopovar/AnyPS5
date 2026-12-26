@@ -192,6 +192,19 @@ def built(pr):
                if str(check["name"]).split(" (")[0] in BUILD_CHECKS)
 
 
+def readiness_report(repo, base, prs):
+    entries = []
+    for pr in sorted(prs, key=lambda item: item["number"]):
+        reasons = blockers(pr, base)
+        entries.append({
+            "number": pr["number"],
+            "ready": not reasons,
+            "build_passed": built(pr),
+            "blockers": reasons,
+        })
+    return {"schema_version": 1, "repository": repo, "target": base, "pull_requests": entries}
+
+
 def ranked(prs, base="main"):
     ready = [pr for pr in prs if not blockers(pr, base)]
     return sorted(ready, key=lambda pr: (UNBLOCKS_LABEL not in pr["labels"], pr["created"], pr["number"]))
@@ -346,6 +359,7 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true", help="print the planned changes and write nothing")
     parser.add_argument("--explain", type=int, metavar="PR", help="print what blocks one pull request and write nothing")
     parser.add_argument("--author", metavar="LOGIN", help="print what blocks each open pull request of one author and write nothing")
+    parser.add_argument("--json", action="store_true", help="output structured results for --explain or --author")
     parser.add_argument("--issue", type=int, help="issue whose body lists the queue")
     parser.add_argument("--base", default="main", help="target base branch to query (default: main)")
     args = parser.parse_args(argv)
@@ -353,13 +367,20 @@ def main(argv=None):
         parser.error("--issue must be positive")
     if args.explain is not None and args.author is not None:
         parser.error("--explain and --author cannot be combined")
+    if args.json and args.explain is None and args.author is None:
+        parser.error("--json requires --explain or --author")
+    if args.json and args.issue is not None:
+        parser.error("--json cannot be combined with --issue")
     try:
         repo = pr_labels.repository()
         if args.explain is not None:
             pr = fetch_one(repo, args.explain, args.base)
             if pr is None:
                 parser.error(f"#{args.explain} is not an open pull request to {args.base}")
-            print("\n".join(blockers(pr, args.base)) or "nothing blocks it")
+            if args.json:
+                print(json.dumps(readiness_report(repo, args.base, [pr]), sort_keys=True))
+            else:
+                print("\n".join(blockers(pr, args.base)) or "nothing blocks it")
             return 0
         prs = (fetch(repo) if args.base == "main" else fetch(repo, args.base)) if args.author is None else (
             fetch_author(repo, args.author) if args.base == "main" else fetch_author(repo, args.author, args.base))
@@ -370,6 +391,9 @@ def main(argv=None):
         parser.error(f"cannot read pull requests: {error}")
     if args.author is not None:
         mine = sorted((pr for pr in prs if pr["author"].casefold() == args.author.casefold()), key=lambda pr: pr["number"])
+        if args.json:
+            print(json.dumps(readiness_report(repo, args.base, mine), sort_keys=True))
+            return 0
         for pr in mine:
             print(f"#{pr['number']}: {'; '.join(blockers(pr, args.base)) or 'nothing blocks it'}")
         if not mine:
