@@ -4921,6 +4921,18 @@ void msaaEnableClearDepthTests() {
     Require(state.colors.size() == 1 && state.colors[0].samples == 4, "PPSA18216's draw B lost its 4x color target");
     Require(state.stencilTest && !state.depthTest && state.depth && state.depth->format == VK_FORMAT_D32_SFLOAT_S8_UINT && state.stencilFront.compareOp == VK_COMPARE_OP_ALWAYS, "PPSA18216's draw B (DB_DEPTH_CONTROL 0x711) lost its 4x stencil plane");
     Require(state.stencilFront.passOp == VK_STENCIL_OP_REPLACE && state.stencilFront.failOp == VK_STENCIL_OP_REPLACE && state.stencilFront.depthFailOp == VK_STENCIL_OP_REPLACE && state.stencilFront.writeMask == 0xffu && state.stencilFront.reference == 0u, "PPSA18216's draw B did not decode as a stencil clear to 0");
+    {
+        auto sliced = queue;
+        sliced.context[0x007] = (511u << 16u) | 511u;
+        const auto first = DecodeState(sliced);
+        sliced.context[0x002] = (1u << 13u) | 1u;
+        const auto second = DecodeState(sliced);
+        Require(first.depth && second.depth && first.depth->samples == 4u && second.depth->samples == 4u && first.depth->firstSlice == 0u && second.depth->firstSlice == 1u && second.depth->layers == 1u, "a view of slice 1 of a 4-sample depth array did not decode with its samples and slice");
+        const auto depthStep = second.depth->address - first.depth->address;
+        const auto stencilStep = second.depth->stencilAddress - first.depth->stencilAddress;
+        Require(depthStep == 0x400000u, "slice 1 of a 4-sample 512x512 D32 depth array starts " + std::to_string(depthStep) + " bytes after slice 0, expected 4194304");
+        Require(stencilStep == 0x100000u, "slice 1 of a 4-sample 512x512 stencil array starts " + std::to_string(stencilStep) + " bytes after slice 0, expected 1048576");
+    }
     requireCentered(state, "a 4x depth and stencil target rasterized without MSAA_ENABLE (PPSA18216's draw B)");
     Require(AgcDriver::Graphics::DrawRejection(queue, false).empty(), "the precheck refused PPSA18216's draw B");
     queue.context[0x200] = 0x710;
@@ -12071,6 +12083,28 @@ void framebufferOwnerTests() {
         fragment.spirv = makeModule({.fragment = true});
         const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
         Pipeline pipeline(context, state, VertexInputLayout{}, PipelineSetLayouts{}, shaders);
+        {
+            Context rectContext = context;
+            rectContext.tessellationShader = true;
+            rectContext.limits.maxTessellationPatchSize = 4u;
+            State rectState = state;
+            rectState.rectList = true;
+            const auto rawVertex = makeModule({});
+            static std::atomic<unsigned> materializeCount{0u};
+            materializeCount.store(0u, std::memory_order_relaxed);
+            const auto compressedWords = std::make_shared<std::vector<std::uint32_t>>(rawVertex);
+            const auto countingMaterialize = +[](std::span<const std::byte> bytes, std::size_t wordCount, ShaderRecompiler::SpirvContentHash, std::array<std::uint32_t, 2>, bool) -> std::shared_ptr<const ShaderRecompiler::SharedSpirv::Buffer> {
+                materializeCount.fetch_add(1u, std::memory_order_relaxed);
+                auto copy = std::make_unique_for_overwrite<std::uint32_t[]>(wordCount);
+                std::memcpy(copy.get(), bytes.data(), wordCount * sizeof(std::uint32_t));
+                return std::make_shared<const ShaderRecompiler::SharedSpirv::Buffer>(ShaderRecompiler::SharedSpirv::Buffer{std::move(copy), wordCount});
+            };
+            ShaderRecompiler::RecompileResult compressedVertex;
+            compressedVertex.spirv = ShaderRecompiler::SharedSpirv(compressedWords, std::as_bytes(std::span<const std::uint32_t>(*compressedWords)), compressedWords->size(), ShaderRecompiler::HashSpirvContent(*compressedWords), {(*compressedWords)[0], (*compressedWords)[1]}, false, countingMaterialize);
+            const std::array<CompiledShader, 2> rectShaders{{{ShaderRecompiler::ShaderStage::Vertex, &compressedVertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+            Pipeline rectPipeline(rectContext, rectState, VertexInputLayout{}, PipelineSetLayouts{}, rectShaders);
+            Require(materializeCount.load(std::memory_order_relaxed) == 1u, "Pipeline::Pipeline decompressed a compressed vertex shader more than once when DemoteVertexLayerOutput returned no patch");
+        }
         const std::array<VkImageView, 1> views{makeHandle<VkImageView>()};
         std::array<std::shared_ptr<void>, 1> owners{std::make_shared<int>(1)};
         const std::weak_ptr<void> firstOwner = owners[0];
@@ -15411,7 +15445,7 @@ void float11_11_10TargetTests() {
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &packed, 0}}};
     Require(AgcDriver::Graphics::ValidateShaders(shaders, state, subgroup, false) == std::set<std::uint32_t>{0u}, "the packed float export did not reach attachment 0");
     auto invalid = request;
-    invalid.context.pixel->targetExportPacking[0] = static_cast<ColorExportPacking>(static_cast<std::uint8_t>(ColorExportPacking::Unorm4_4_4_4Truncated) + 1u);
+    invalid.context.pixel->targetExportPacking[0] = static_cast<ColorExportPacking>(static_cast<std::uint8_t>(ShaderRecompiler::LastColorExportPacking) + 1u);
     expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(invalid)); }, "invalid prepared fragment export packing");
 }
 
@@ -15765,10 +15799,11 @@ void validationTests() {
         pixel.spirv = ShaderRecompiler::SpecializeSpirv(makeModule({.fragment = true, .terminateInvocation = true}));
         std::size_t terminates = 0;
         std::size_t declarations = 0;
-        for (std::size_t at = 5; at < pixel.spirv.size(); at += pixel.spirv[at] >> 16u) {
-            const auto op = pixel.spirv[at] & 0xffffu;
+        const auto words = pixel.spirv.Words();
+        for (std::size_t at = 5; at < words.size(); at += words[at] >> 16u) {
+            const auto op = words[at] & 0xffffu;
             if (op == spv::OpTerminateInvocation) ++terminates;
-            if (op == spv::OpExtension && std::string_view(reinterpret_cast<const char*>(&pixel.spirv[at + 1])) == "SPV_KHR_terminate_invocation") ++declarations;
+            if (op == spv::OpExtension && std::string_view(reinterpret_cast<const char*>(&words[at + 1])) == "SPV_KHR_terminate_invocation") ++declarations;
         }
         Require(terminates == 1u && declarations == 1u, "specialization dropped OpTerminateInvocation or its extension declaration");
         validateTerminate(true);
@@ -16751,7 +16786,7 @@ void ResourceContentKeyTests(bool benchmark) {
         images.count = count;
         images.guestDescriptor.resize(static_cast<std::size_t>(count) * 8u);
         for (std::size_t i = 0; i < images.guestDescriptor.size(); ++i) images.guestDescriptor[i] = static_cast<std::uint32_t>(i * 1664525u + 1013904223u);
-        for (auto* bits : {&images.imageWritten, &images.samplerDepthCompare, &images.imageDepthCompare, &images.imageAtomic, &images.samplerUnnormalized, &images.samplerScaledUnnormalized, &images.samplerIntegerBorder, &images.imageUnnormalized, &images.imageUnnormalizedBaseLevel, &images.imageUnnormalizedScaled, &images.bufferWritten}) {
+        for (auto* bits : {&images.imageWritten, &images.samplerDepthCompare, &images.imageDepthCompare, &images.imageAtomic, &images.samplerUnnormalized, &images.samplerScaledUnnormalized, &images.samplerAnisotropyScaled, &images.samplerIntegerBorder, &images.imageUnnormalized, &images.imageUnnormalizedBaseLevel, &images.imageUnnormalizedScaled, &images.bufferWritten}) {
             bits->resize(count);
             for (std::size_t i = 0; i < bits->size(); ++i) (*bits)[i] = i % 3u == 0;
         }
@@ -16784,7 +16819,7 @@ void ResourceContentKeyTests(bool benchmark) {
             Require(ShaderResources::ContentKey(shader, dataWords, movable) != original, "content key ignored the written-buffer mask");
             program.bindings[2].bufferWritten[0] = false;
             if (count != 0) {
-                for (auto* bits : {&program.bindings[0].imageWritten, &program.bindings[0].samplerDepthCompare, &program.bindings[0].imageDepthCompare, &program.bindings[0].imageAtomic, &program.bindings[0].samplerUnnormalized, &program.bindings[0].samplerScaledUnnormalized, &program.bindings[0].samplerIntegerBorder, &program.bindings[0].imageUnnormalized, &program.bindings[0].imageUnnormalizedBaseLevel, &program.bindings[0].imageUnnormalizedScaled}) {
+                for (auto* bits : {&program.bindings[0].imageWritten, &program.bindings[0].samplerDepthCompare, &program.bindings[0].imageDepthCompare, &program.bindings[0].imageAtomic, &program.bindings[0].samplerUnnormalized, &program.bindings[0].samplerScaledUnnormalized, &program.bindings[0].samplerAnisotropyScaled, &program.bindings[0].samplerIntegerBorder, &program.bindings[0].imageUnnormalized, &program.bindings[0].imageUnnormalizedBaseLevel, &program.bindings[0].imageUnnormalizedScaled}) {
                     bits->back().flip();
                     Require(ShaderResources::ContentKey(shader, dataWords, movable) != original, "content key ignored the last packed flag");
                     bits->back().flip();
@@ -17460,9 +17495,9 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         const auto& constFirst = first;
         auto copy = first;
         const auto& constCopy = copy;
-        Require(!constFirst.Identity().Empty() && constFirst.Identity() == constCopy.Identity() && constFirst.spirv.data() == constCopy.spirv.data(), "a copied result did not share its module and identity");
+        Require(!constFirst.Identity().Empty() && constFirst.Identity() == constCopy.Identity() && constFirst.spirv.Words().data() == constCopy.spirv.Words().data(), "a copied result did not share its module and identity");
         copy.spirv[8] = 99;
-        Require(!(constCopy.Identity() == constFirst.Identity()) && constCopy.spirv.data() != constFirst.spirv.data() && constFirst.Identity() == module(1).Identity(), "writing a copied module did not give it an identity of its own");
+        Require(!(constCopy.Identity() == constFirst.Identity()) && constCopy.spirv.Words().data() != constFirst.spirv.Words().data() && constFirst.Identity() == module(1).Identity(), "writing a copied module did not give it an identity of its own");
         auto specialized = module(1);
         specialized.specialization.push_back({3, 4});
         Require(!(specialized.Identity() == constFirst.Identity()), "specialization constants did not enter the identity");
