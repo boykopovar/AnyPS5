@@ -1,6 +1,7 @@
 #include <relinker/pipeline/RelinkerPipeline.hpp>
 #include <elfpatcher/general/ElfConstants.hpp>
 #include <relinker/analysis/PathconfImport.hpp>
+#include <relinker/analysis/ReferencedTail.hpp>
 #include <relinker/analysis/UnusedNidFilter/PltCompactor.hpp>
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
 #include <relinker/analysis/SceCodeExtent.hpp>
@@ -872,6 +873,23 @@ RelinkResult RelinkerPipeline::Relink() {
         }
     }
 
+    const auto* tailPathconf = FindPathconfImport(nidRefs);
+    const auto pathconfSlot = tailPathconf != nullptr ? std::optional(tailPathconf->RelocationAddress) : std::nullopt;
+    auto referencedTail = ScanReferencedTail(*syscallScanner, progress, raw, programHeaders, {}, pathconfSlot);
+    for (const auto& patch : referencedTail.Patches) {
+        if (textSection.empty()) break;
+        const auto textOffset = std::get<2>(executableSegments.front());
+        if (patch.Offset < textOffset || patch.Offset - textOffset > textSection.size() || patch.Bytes.size() > textSection.size() - (patch.Offset - textOffset)) continue;
+        std::copy(patch.Bytes.begin(), patch.Bytes.end(), textSection.begin() + static_cast<std::ptrdiff_t>(patch.Offset - textOffset));
+    }
+    syscallPatches.insert(syscallPatches.end(), std::make_move_iterator(referencedTail.Patches.begin()), std::make_move_iterator(referencedTail.Patches.end()));
+    const auto keepTailRoute = [&](std::vector<NidReference> filtered, const std::vector<NidReference>& candidates) {
+        if (!referencedTail.Routed) return filtered;
+        for (const auto& candidate : candidates)
+            if (candidate.RelocationAddress == *pathconfSlot && std::none_of(filtered.begin(), filtered.end(), [&](const auto& kept) { return kept.RelocationTableOffset == candidate.RelocationTableOffset; }))
+                filtered.push_back(candidate);
+        return filtered;
+    };
 
     std::vector<std::pair<ByteCount, std::string>> exportedSymbols;
     std::vector<VirtualAddress> exportedFunctions;
@@ -960,7 +978,7 @@ RelinkResult RelinkerPipeline::Relink() {
     if (unusedFilterLevel == 2) {
         if (executableSegments.size() > 1)
             throw RelinkerException("Strict NID filtering does not support multiple executable segments");
-        nidRefs = unusedNidFilter->Filter(nidRefs, raw, textSection, textVAddr, {}, localPointers);
+        nidRefs = keepTailRoute(unusedNidFilter->Filter(nidRefs, raw, textSection, textVAddr, {}, localPointers), nidRefs);
         if (nidRefs.size() > originalNidCount) throw RelinkerException("Strict NID filter increased the reference count");
         { std::ostringstream message; message << "Strict filtering total: " << originalNidCount << " -> " << nidRefs.size() << "; filtered=" << originalNidCount - nidRefs.size() << "\n"; progress.Message(message.str()); }
     } else if (unusedFilterLevel == 1) {
@@ -979,7 +997,7 @@ RelinkResult RelinkerPipeline::Relink() {
             { std::ostringstream message; message << "CFG/GOT filtering skipped: multiple executable segments are not modeled; "
                       << nonPltCount << " -> " << nonPltCount << "; filtered=0\n"; progress.Message(message.str()); }
         } else {
-            nonPltRefs = unusedNidFilter->Filter(nonPltRefs, raw, textSection, textVAddr, exportedFunctions, localPointers);
+            nonPltRefs = keepTailRoute(unusedNidFilter->Filter(nonPltRefs, raw, textSection, textVAddr, exportedFunctions, localPointers), nonPltRefs);
             if (nonPltRefs.size() > nonPltCount) throw RelinkerException("Unused NID filter increased the reference count");
             { std::ostringstream message; message << "CFG/GOT filtering: " << nonPltCount << " -> " << nonPltRefs.size() << "; filtered=" << nonPltCount - nonPltRefs.size() << "\n"; progress.Message(message.str()); }
         }
@@ -1211,6 +1229,7 @@ RelinkResult RelinkerPipeline::Relink() {
         }
     }
 
+    dynSection.TailEntries = std::move(referencedTail.Continuations);
     patches.insert(patches.end(), std::make_move_iterator(syscallPatches.begin()), std::make_move_iterator(syscallPatches.end()));
     progress.Report({Domain::ProgressStage::Imports, {}, 1, 1});
     return RelinkResult{std::move(entries), std::move(programHeaders), std::move(dynSection), gotVAddr, std::move(patches)};

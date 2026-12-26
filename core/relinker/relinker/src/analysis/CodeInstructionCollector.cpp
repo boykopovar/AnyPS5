@@ -236,7 +236,7 @@ private:
 
 }
 
-std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::function<void(std::uint64_t, std::uint64_t)>& progress, std::set<Domain::VirtualAddress>* entryRoots, const std::function<void(std::string_view)>& message, const bool functionSymbolRoots) const {
+std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::function<void(std::uint64_t, std::uint64_t)>& progress, std::set<Domain::VirtualAddress>* entryRoots, const std::function<void(std::string_view)>& message, const bool functionSymbolRoots, const std::optional<std::vector<Domain::VirtualAddress>>& tailEntries, std::vector<Domain::CodeRange>* tailRanges) const {
     std::uint64_t lastProgress = 0;
     const auto report = [&](std::uint64_t completed) {
         if (completed <= lastProgress) return;
@@ -305,6 +305,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         return offset;
     };
     std::vector<Domain::CodeRange> sceFunctions;
+    std::vector<Domain::ProgramHeader> tailHeaders;
     const auto trimToCode = [&](Domain::ProgramHeader& header, std::uint64_t end, bool interpreterAnywhere) {
         const std::span<const std::uint8_t> segment(bytes.data() + header.Offset, header.FileSize);
         auto begin = header.MappedAddress;
@@ -326,7 +327,15 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
             if (header.Type != 1 || (header.Flags & 1) == 0) continue;
             range(header.Offset, header.FileSize);
             const std::span<const std::uint8_t> segment(bytes.data() + header.Offset, header.FileSize);
-            trimToCode(header, FindSceCodeEnd(segment, header.MappedAddress, unwindFunctions, value(3, 0x61000027).value_or(0), value(2, 0x6100002d).value_or(0)).value_or(header.MappedAddress + header.FileSize), true);
+            const auto end = FindSceCodeEnd(segment, header.MappedAddress, unwindFunctions, value(3, 0x61000027).value_or(0), value(2, 0x6100002d).value_or(0)).value_or(header.MappedAddress + header.FileSize);
+            if (tailEntries && end - header.MappedAddress < header.FileSize) {
+                auto tail = header;
+                tail.Offset += end - header.MappedAddress;
+                tail.FileSize -= end - header.MappedAddress;
+                tail.MappedAddress = end;
+                tailHeaders.push_back(tail);
+            }
+            trimToCode(header, end, true);
         }
     } else {
         for (auto& header : codeHeaders) {
@@ -334,6 +343,15 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
             trimToCode(header, header.MappedAddress + header.FileSize, false);
         }
     }
+    const auto inTail = [&](std::uint64_t address) {
+        return std::any_of(tailHeaders.begin(), tailHeaders.end(), [&](const auto& header) { return address >= header.MappedAddress && address - header.MappedAddress < header.FileSize; });
+    };
+    std::set<std::uint64_t> tailRoots;
+    std::set<std::uint64_t> tailReferences;
+    std::set<std::uint64_t> tailAnchors;
+    const auto addTailRoot = [&](std::uint64_t address) { if (inTail(address)) tailRoots.insert(address); };
+    if (tailEntries)
+        for (const auto entry : *tailEntries) addTailRoot(entry);
     std::set<std::uint64_t> roots;
     std::set<std::uint64_t> rangeOnlyRoots;
     std::set<std::uint64_t> functionEntries;
@@ -401,6 +419,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
     };
     std::set<std::uint64_t> dataTargets;
     const auto addPointerRoot = [&](std::uint64_t address) {
+        if (inTail(address)) tailReferences.insert(address);
         if (sceFunctions.empty() || !isCode(address) || insideSceFunction(address)) {
             addRoot(address);
             return;
@@ -431,7 +450,16 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         return false;
     };
     const auto addAddressTakenRoot = [&](std::uint64_t address, const std::uint8_t* code, const Codegen::DecodedInstructionInfo& info) {
-        if (!info.HasRipRelativeDisp || code[info.OpcodeOffset] != 0x8d || !(info.RexPrefix & 8)) return;
+        if (!info.HasRipRelativeDisp || code[info.OpcodeOffset] != 0x8d) return;
+        if (!(info.RexPrefix & 8)) {
+            if (tailHeaders.empty()) return;
+            const auto full = address + info.Length + static_cast<std::uint64_t>(static_cast<std::int64_t>(std::bit_cast<std::int32_t>(Io::ReadU32(bytes, fileOffset(address, info.Length) + info.RipRelativeDispOffset))));
+            const bool operandSize16 = std::find(code, code + info.OpcodeOffset, std::uint8_t{0x66}) != code + info.OpcodeOffset;
+            const auto computed = operandSize16 ? static_cast<std::uint16_t>(full) : static_cast<std::uint32_t>(full);
+            for (const auto target : {full, static_cast<std::uint64_t>(computed)})
+                if (inTail(target)) tailReferences.insert(target);
+            return;
+        }
         const auto displacement = std::bit_cast<std::int32_t>(Io::ReadU32(bytes, fileOffset(address, info.Length) + info.RipRelativeDispOffset));
         auto target = address + info.Length + static_cast<std::int64_t>(displacement);
         if (info.AddressSize32) target = static_cast<std::uint32_t>(target);
@@ -469,9 +497,13 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         if (roots.insert(begin).second) rangeOnlyRoots.insert(begin);
     };
     range(0, 64);
-    if (const auto entry = Io::ReadU64(bytes, 24); entry != 0) addRoot(entry);
-    if (const auto init = value(12, 0x6000000c)) addRoot(*init);
-    if (const auto fini = value(13, 0x6000000d)) addRoot(*fini);
+    const auto addEntry = [&](std::uint64_t address) {
+        addRoot(address);
+        addTailRoot(address);
+    };
+    if (const auto entry = Io::ReadU64(bytes, 24); entry != 0) addEntry(entry);
+    if (const auto init = value(12, 0x6000000c)) addEntry(*init);
+    if (const auto fini = value(13, 0x6000000d)) addEntry(*fini);
     const auto symbolBytes = value(0x6100003f, 0xffffffffffffffffull);
     std::uint64_t symbolCount = 0;
     if (symbolBytes) {
@@ -547,8 +579,14 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         for (std::uint64_t index = 0; index < symbolCount; ++index) {
             const auto offset = symbols + index * 24;
             const auto section = Io::ReadU16(bytes, offset + 6);
+            if (tailRanges && section != 0 && section < Elfpatcher::SHN_LORESERVE && (bytes[offset + 4] & 15) != Elfpatcher::STT_TLS && inTail(Io::ReadU64(bytes, offset + 8)))
+                tailAnchors.insert(Io::ReadU64(bytes, offset + 8));
             if ((bytes[offset + 4] & 15) == 2 && section != 0 && section != Elfpatcher::SHN_ABS) {
                 const auto address = Io::ReadU64(bytes, offset + 8);
+                if (inTail(address)) {
+                    tailRoots.insert(address);
+                    continue;
+                }
                 if (functionSymbolRoots && !isCode(address))
                     throw Domain::RelinkerException("Code analysis: function entry is not executable and file-backed", address);
                 if (functionSymbolRoots) functionEntries.insert(address);
@@ -604,6 +642,10 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
             } else if (type == 1 || type == 6 || type == 7) {
                 if (index != 0 && index >= symbolCount) throw Domain::RelinkerException("Code analysis: invalid relocation symbol", slot);
                 const auto symbol = symbols + index * 24;
+                if (type == 1 && inTail(addend) && (index == 0 || std::all_of(bytes.begin() + static_cast<std::ptrdiff_t>(symbol), bytes.begin() + static_cast<std::ptrdiff_t>(symbol + 24), [](std::uint8_t byte) { return byte == 0; }))) {
+                    pointers.Values.emplace(slot, addend);
+                    tailReferences.insert(addend);
+                }
                 if (index == 0 || Io::ReadU16(bytes, symbol + 6) == 0) importSlots.insert(slot);
                 else {
                     const auto target = Io::ReadU64(bytes, symbol + 8) + addend;
@@ -634,6 +676,10 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
             const auto relocated = pointers.TargetOfSlot(*address + index);
             const auto target = relocated ? *relocated : Io::ReadU64(bytes, offset + index);
             if (target == 0 || target == std::numeric_limits<std::uint64_t>::max()) continue;
+            if (inTail(target)) {
+                tailRoots.insert(target);
+                continue;
+            }
             if (!isCode(target)) throw Domain::RelinkerException("Code analysis: initializer lies outside code", target);
             roots.insert(target);
         }
@@ -641,7 +687,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
     for (const auto& function : UnusedNidFilter::ReadExceptionFunctions(bytes, headers, pointers.Values, importSlots)) {
         if (function.End <= function.Begin) throw Domain::RelinkerException("Code analysis: invalid unwind function range", function.Begin);
         addFunction(function.Begin, function.End - function.Begin, false);
-        for (const auto target : function.ExtraTargets) addRoot(target);
+        for (const auto target : function.ExtraTargets) addEntry(target);
     }
     if (sceSegment != nullptr || !functions.empty()) {
         const std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges(functions.begin(), functions.end());
@@ -658,11 +704,25 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
             if (inTable(address)) throw Domain::RelinkerException("Code analysis: function entry lies in a jump table", address);
         std::erase_if(roots, inTable);
     }
-    if (roots.empty()) throw Domain::RelinkerException("Code analysis: no code entry points");
+    if (roots.empty() && tailRoots.empty()) throw Domain::RelinkerException("Code analysis: no code entry points");
     for (const auto& header : headers)
         if (header.Type == 1 && (header.Flags & 1) != 0 && header.FileSize != 0) range(header.Offset, header.FileSize);
     InstructionStarts instructionStarts(headers);
     const Codegen::X64InstructionDecoder decoder;
+    const auto pointerTransfer = [&](std::uint64_t address, const Codegen::DecodedInstructionInfo& info) -> std::optional<std::uint64_t> {
+        if (!info.HasRipRelativeDisp || info.SegmentPrefix != 0 || (info.FlowKind != Codegen::ControlFlowKind::Call && info.FlowKind != Codegen::ControlFlowKind::UnconditionalJump)) return std::nullopt;
+        const auto displacement = std::bit_cast<std::int32_t>(Io::ReadU32(bytes, fileOffset(address, info.Length) + info.RipRelativeDispOffset));
+        auto slot = address + info.Length + static_cast<std::uint64_t>(static_cast<std::int64_t>(displacement));
+        if (info.AddressSize32) slot = static_cast<std::uint32_t>(slot);
+        return pointers.TargetOfSlot(slot);
+    };
+    const auto addTailTransfers = [&](std::uint64_t address, const Codegen::DecodedInstructionInfo& info) {
+        if (tailHeaders.empty()) return;
+        const auto next = address + info.Length;
+        if (info.HasBranchTarget && !info.HasRipRelativeDisp) addTailRoot(next + static_cast<std::uint64_t>(info.BranchDisp));
+        else if (const auto target = pointerTransfer(address, info)) addTailRoot(*target);
+        if (info.FlowKind == Codegen::ControlFlowKind::Sequential || info.FlowKind == Codegen::ControlFlowKind::ConditionalBranch) addTailRoot(next);
+    };
     std::vector<std::pair<std::uint64_t, std::uint64_t>> skipped;
     std::vector<std::uint64_t> staticTargets;
     std::uint64_t functionBytes = 0;
@@ -817,10 +877,13 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         }
     }
     std::size_t previousRoots = 0;
+    std::size_t previousTailRoots = 0;
+    std::vector<std::vector<std::uint8_t>> tailReachable(tailHeaders.size());
     std::vector<std::vector<bool>> decodedInstructions(codeHeaders.size());
     std::vector<std::vector<std::uint8_t>> sectionReachable(codeHeaders.size());
     do {
         previousRoots = roots.size();
+        previousTailRoots = tailRoots.size();
         for (std::size_t i = 0; i < codeHeaders.size(); ++i) {
             const auto& header = codeHeaders[i];
             if (header.Type != 1 || (header.Flags & 1) == 0 || header.FileSize == 0) continue;
@@ -841,6 +904,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
                 instructionStarts.Add(address);
                 const auto info = decoder.DecodeInstruction(text.data() + offset, text.size() - offset);
                 addAddressTakenRoot(address, text.data() + offset, info);
+                addTailTransfers(address, info);
                 if (info.HasBranchTarget && !info.HasRipRelativeDisp) {
                     const auto target = address + info.Length + static_cast<std::uint64_t>(info.BranchDisp);
                     if (functionSymbolRoots && (!isCode(target) || inTable(target)))
@@ -865,7 +929,33 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
                 }
             }
         }
-    } while (roots.size() != previousRoots);
+        for (std::size_t i = 0; i < tailHeaders.size(); ++i) {
+            const auto& header = tailHeaders[i];
+            const std::vector<std::uint64_t> entries(tailRoots.lower_bound(header.MappedAddress), tailRoots.lower_bound(header.MappedAddress + header.FileSize));
+            if (entries.empty()) continue;
+            const std::span<const std::uint8_t> text(bytes.data() + header.Offset, header.FileSize);
+            auto& reached = tailReachable[i];
+            if (reached.empty()) reached.resize(header.FileSize);
+            for (const auto address : UnusedNidFilter::ExtendControlFlowGraph(text, header.MappedAddress, entries.front(), entries, pointers, false, reached)) {
+                const auto offset = address - header.MappedAddress;
+                instructionStarts.Add(address);
+                const auto info = decoder.DecodeInstruction(text.data() + offset, text.size() - offset);
+                addAddressTakenRoot(address, text.data() + offset, info);
+                const auto follow = [&](std::uint64_t target, const char* reason) {
+                    if ((!isCode(target) && !inTail(target)) || inTable(target)) throw Domain::RelinkerException(reason, target);
+                    addEntry(target);
+                };
+                const auto next = address + info.Length;
+                if (info.HasBranchTarget && !info.HasRipRelativeDisp) follow(next + static_cast<std::uint64_t>(info.BranchDisp), "Code analysis: branch target is not executable and file-backed");
+                else if (const auto target = pointerTransfer(address, info)) follow(*target, "Code analysis: branch target is not executable and file-backed");
+                if (offset + info.Length < header.FileSize) continue;
+                if (info.FlowKind == Codegen::ControlFlowKind::Sequential || info.FlowKind == Codegen::ControlFlowKind::ConditionalBranch)
+                    follow(next, "Code analysis: fall-through is not executable and file-backed");
+                else if ((info.FlowKind == Codegen::ControlFlowKind::Call || info.FlowKind == Codegen::ControlFlowKind::IndirectCall) && (isCode(next) || inTail(next)) && !inTable(next))
+                    addEntry(next);
+            }
+        }
+    } while (roots.size() != previousRoots || tailRoots.size() != previousTailRoots);
     report(8500);
     auto instructionList = instructionStarts.Sorted();
     const auto& instructions = instructionList;
@@ -887,6 +977,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         if (progress && checked % 4096 == 0) report(8500 + 1499 * checked / instructions.size());
         ++checked;
         if (address < previousEnd) {
+            if (inTail(address)) throw Domain::RelinkerException("Code analysis: overlapping instruction boundaries", address);
             std::uint64_t spanEnd = previousEnd;
             try {
                 if (const auto* header = findCodeHeader(address)) {
@@ -925,6 +1016,9 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         if (const auto* header = findCodeHeader(address)) {
             const auto offset = address - header->MappedAddress;
             previousEnd = address + decoder.DecodeInstruction(bytes.data() + header->Offset + offset, header->FileSize - offset).Length;
+            if (inTail(address))
+                if (const auto reference = tailReferences.upper_bound(address); reference != tailReferences.end() && *reference < previousEnd)
+                    throw Domain::RelinkerException("Code analysis: reference enters an analyzed instruction", *reference);
         }
     }
     report(10000);
@@ -937,6 +1031,19 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
     if (entryRoots) {
         *entryRoots = std::move(roots);
         entryRoots->insert(dataTargets.begin(), dataTargets.end());
+        entryRoots->insert(tailRoots.begin(), tailRoots.end());
+        entryRoots->insert(tailReferences.begin(), tailReferences.end());
+        entryRoots->insert(tailAnchors.begin(), tailAnchors.end());
+    }
+    if (tailRanges) {
+        tailRanges->clear();
+        for (const auto address : instructions) {
+            if (!inTail(address)) continue;
+            const auto offset = fileOffset(address, 1);
+            const auto end = address + decoder.DecodeInstruction(bytes.data() + offset, bytes.size() - offset).Length;
+            if (!tailRanges->empty() && tailRanges->back().End == address) tailRanges->back().End = end;
+            else tailRanges->push_back({address, end});
+        }
     }
     return instructionList;
 }

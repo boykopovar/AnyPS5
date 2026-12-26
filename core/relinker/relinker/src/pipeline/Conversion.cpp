@@ -15,6 +15,7 @@
 #include <relinker/analysis/ValidationPolicy.hpp>
 #include <relinker/analysis/SyscallScanner.hpp>
 #include <relinker/analysis/CallSiteResolver.hpp>
+#include <relinker/analysis/ReferencedTail.hpp>
 #include <relinker/analysis/UnusedNidFilter.hpp>
 #include <relinker/output/SysVDynamicSectionBuilder.hpp>
 #include <relinker/output/CallRegistryWriter.hpp>
@@ -182,10 +183,11 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     if (!windows && !macos && options.LazyBinding)
         inputProgress.Message("Warning: with --lazy-binding the Linux executable stays position independent and is not placed at 0x400000; a title whose own sceLibcMspaceCreate checks the 40-bit address window stops at start-up\n");
     std::shared_ptr<Elfpatcher::IElfPatcher> patcher;
+    std::function<void(std::string_view)> patcherMessage;
     if (macos) {
-        patcher = std::make_shared<Elfpatcher::MacOs::MacOsMachOPatcher>(options.MacosFixedBase.value_or(Elfpatcher::MacOs::DefaultFixedBase), [&](std::string_view text) { inputProgress.Message(text); }, options.TraceImports, options.FunctionSymbolRoots, Io::Utf8Path(input.OutputPath.filename()));
+        patcher = std::make_shared<Elfpatcher::MacOs::MacOsMachOPatcher>(options.MacosFixedBase.value_or(Elfpatcher::MacOs::DefaultFixedBase), [&](std::string_view text) { patcherMessage(text); }, options.TraceImports, options.FunctionSymbolRoots, Io::Utf8Path(input.OutputPath.filename()));
     } else if (windows) {
-        patcher = std::make_shared<Elfpatcher::Windows::WindowsPePatcher>(options.WindowsGui, std::move(input.Icon), input.InputPath.parent_path() / "sce_sys" / "icon0.png", [&](auto completed, auto total) { inputProgress.Report({Domain::ProgressStage::Image, {}, completed, total}); }, options.WindowsFixedBase, options.TraceImports, [&](std::string_view text) { inputProgress.Message(text); }, Io::Utf8Path(input.OutputPath.filename()), options.FunctionSymbolRoots);
+        patcher = std::make_shared<Elfpatcher::Windows::WindowsPePatcher>(options.WindowsGui, std::move(input.Icon), input.InputPath.parent_path() / "sce_sys" / "icon0.png", [&](auto completed, auto total) { inputProgress.Report({Domain::ProgressStage::Image, {}, completed, total}); }, options.WindowsFixedBase, options.TraceImports, [&](std::string_view text) { patcherMessage(text); }, Io::Utf8Path(input.OutputPath.filename()), options.FunctionSymbolRoots);
     } else {
         std::vector<std::uint64_t> jumpSlotOffsets;
         const auto& relaPlt = result.DynamicSection.RelaPltData;
@@ -223,7 +225,14 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
             for (auto& patch : appliedPatches)
                 if (patch.Target == options.TargetName) patch.OutputRva = image.GetRva(patch.VirtualAddress);
         }
-        executableBytes = patcher->Patch(std::move(sourceBytes), result.OriginalHeaders, result.DynamicSection, result.OriginalPltGotVaddr, options.RunPath, options.LazyBinding, options.WindowsDiagnostics, trampolines);
+        const auto patch = [&](std::vector<std::uint8_t> bytes) { return patcher->Patch(std::move(bytes), result.OriginalHeaders, result.DynamicSection, result.OriginalPltGotVaddr, options.RunPath, options.LazyBinding, options.WindowsDiagnostics, trampolines); };
+        if (windows || macos)
+            executableBytes = WriteWithReferencedTail(result.DynamicSection, {}, [&](std::string_view text) { inputProgress.Message(text); }, [&](const std::function<void(std::string_view)>& message) {
+                patcherMessage = message;
+                return patch(result.DynamicSection.TailEntries ? sourceBytes : std::move(sourceBytes));
+            });
+        else
+            executableBytes = patch(std::move(sourceBytes));
     } catch (Domain::RelinkerException& error) {
         if (error.InputPath.empty()) error.InputPath = Io::Utf8Path(input.InputPath);
         throw;

@@ -121,6 +121,7 @@ struct SysVDynamicSection {
     std::optional<ExecutablePreinitArray> PreinitArray;
     std::vector<std::string> NeededLibraries;
     std::set<std::string> ModulesOnExecutable;
+    std::optional<std::vector<VirtualAddress>> TailEntries;
 };
 
 struct CallRegistryEntry {

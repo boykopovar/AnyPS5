@@ -27,6 +27,8 @@ public:
         std::vector<RoutedSyscallStub>* routedStubs = nullptr) = 0;
 
     virtual bool TrapsSdkStubs() const { return false; }
+
+    virtual bool Scans() const { return true; }
 };
 
 }
