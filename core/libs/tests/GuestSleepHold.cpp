@@ -303,6 +303,46 @@ static void PauseGuestClockFor(milliseconds length) {
     KernelResumeGuestClock_nid_no_patch();
 }
 
+static void DeadlineBeforeTheDelayedPauseIsNotCredited() {
+    for (int tries = 0; tries < 3; ++tries) {
+        const auto start = Clock::now();
+        Sleeper sleeper(Usleep500);
+        std::this_thread::sleep_for(milliseconds(430));
+        Require(KernelPauseGuestClockForPipeline_nid_no_patch());
+        const bool armedInTime = Since(start) < milliseconds(480);
+        std::this_thread::sleep_for(milliseconds(400));
+        const bool returned = sleeper.done.load();
+        KernelResumeGuestClock_nid_no_patch();
+        Require(WaitFor(sleeper.done, milliseconds(5000)));
+        if (!armedInTime) continue;
+        Require(returned);
+        Require(LastHeldSleepPausedCreditForTesting() == 0);
+        return;
+    }
+    std::abort();
+}
+
+static void ImmediatePauseBeforeTheDeadlineIsCredited() {
+    for (int tries = 0; tries < 3; ++tries) {
+        const auto start = Clock::now();
+        Sleeper sleeper(Usleep500);
+        std::this_thread::sleep_for(milliseconds(430));
+        Require(KernelPauseGuestClockForPipeline_nid_no_patch());
+        KernelPauseGuestClock_nid_no_patch();
+        const bool pausedInTime = Since(start) < milliseconds(480);
+        std::this_thread::sleep_for(milliseconds(300));
+        const bool returned = sleeper.done.load();
+        KernelResumeGuestClock_nid_no_patch();
+        KernelResumeGuestClock_nid_no_patch();
+        Require(WaitFor(sleeper.done, milliseconds(5000)));
+        if (!pausedInTime) continue;
+        Require(!returned);
+        Require(LastHeldSleepPausedCreditForTesting() >= 290000000ULL);
+        return;
+    }
+    std::abort();
+}
+
 static void ReleaseLateSleeper() {
     lateSleepPhase.store(3);
     KernelSetGuestSleepObserverForTests_nid_no_patch(nullptr);
@@ -533,7 +573,12 @@ int main(int argc, char** argv) {
         LongSleepReturnsDuringAStallByDefault();
         return 0;
     }
-    Require(KernelGuestClockPauseEnabled_nid_no_patch() == (mode == "paused"));
+    Require(KernelGuestClockPauseEnabled_nid_no_patch() == (mode == "paused" || mode == "delayed"));
+    if (mode == "delayed") {
+        DeadlineBeforeTheDelayedPauseIsNotCredited();
+        ImmediatePauseBeforeTheDeadlineIsCredited();
+        return 0;
+    }
     if (mode == "paused") {
         RequireHeld([] { return PausedSleepHoldsAStallBeforeItsGuestDeadline(Usleep500, milliseconds(500)); });
         RequireHeld([] { return PausedSleepHoldsAStallBeforeItsGuestDeadline(Nanosleep600, milliseconds(600)); });

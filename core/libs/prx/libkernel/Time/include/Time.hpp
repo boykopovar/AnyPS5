@@ -50,6 +50,7 @@ extern "C" {
 
     bool KernelGuestClockPauseEnabled_nid_no_patch();
     void KernelPauseGuestClock_nid_no_patch();
+    bool KernelPauseGuestClockForPipeline_nid_no_patch();
     void KernelResumeGuestClock_nid_no_patch();
     std::uint64_t KernelGuestClockNanos_nid_no_patch();
     std::uint64_t KernelGuestClockPausedNanos_nid_no_patch();
