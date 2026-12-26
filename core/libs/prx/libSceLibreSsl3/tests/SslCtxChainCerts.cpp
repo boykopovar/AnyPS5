@@ -441,6 +441,37 @@ void TestArmedWatchedPages() {
     Require(activeAllocations == baseline);
 }
 
+LibreSsl3X509* NewCertificate(std::int32_t references) {
+    auto* const certificate = static_cast<LibreSsl3X509*>(Callocate_nid_no_patch(1, sizeof(LibreSsl3X509)));
+    Require(certificate != nullptr);
+    certificate->valid = 1;
+    certificate->references = references;
+    return certificate;
+}
+
+void TestContextFreeReleasesChain() {
+    LibreSslCtx* const first = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+    SSL_free_nid_postfix(SSL_new_nid_postfix(first));
+    SSL_CTX_free_nid_postfix(first);
+    const auto baseline = activeAllocations;
+    for (const bool throughConnection : {false, true}) {
+        LibreSslCtx* const context = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+        Require(context != nullptr);
+        auto* const shared = NewCertificate(2);
+        Require(SSL_CTX_add0_chain_cert_nid_postfix(context, NewCertificate(1)) == 1);
+        Require(SSL_CTX_add0_chain_cert_nid_postfix(context, shared) == 1);
+        LibreSslSsl* const ssl = throughConnection ? SSL_new_nid_postfix(context) : nullptr;
+        SSL_CTX_free_nid_postfix(context);
+        if (throughConnection) {
+            Require(ssl != nullptr && shared->references == 2);
+            SSL_free_nid_postfix(ssl);
+        }
+        Require(shared->references == 1);
+        FreeCertificate_nid_no_patch(shared);
+        Require(activeAllocations == baseline);
+    }
+}
+
 }
 
 int main() {
@@ -465,6 +496,7 @@ int main() {
     TestClearDetachesBeforeRelease();
     TestArmedWatchedPages();
     TestAllocationTracking();
+    TestContextFreeReleasesChain();
 
     std::puts("libSceLibreSsl3 SSL_CTX chain certs tests passed");
     return 0;
