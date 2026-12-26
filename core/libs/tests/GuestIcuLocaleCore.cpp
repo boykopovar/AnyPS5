@@ -236,6 +236,10 @@ void CheckGuestPointers() {
     RequireRejected([&] { uloc_canonicalize("en_US", output.data(), 1, readOnlyStatus); });
     assert(status == 0 && *readOnlyStatus == 0);
 
+    RequireRejected([&] { uloc_getBaseName("en_US", guard.ReadOnlyPage(), 16, &status); });
+    RequireRejected([&] { uloc_canonicalize("en@a=", guard.ReadOnlyPage(), 16, &status); });
+    assert(status == 0 && *readOnlyStatus == 0);
+
     status = 15;
     assert(uloc_getBaseName(unmapped, guard.Unmapped(), 16, &status) == 0 && status == 15);
     assert(uloc_canonicalize(unmapped, guard.Unmapped(), 16, &status) == 0 && status == 15);
