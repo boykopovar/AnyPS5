@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libc/include/HostThread.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameDumpIo.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
@@ -7320,7 +7321,13 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     const auto overlapQueue = Graphics::Recorder::TakeDispatchOrder(unordered);
     const auto* groupLimit = state->properties.limits.maxComputeWorkGroupCount;
     const bool overlapCapable = !split && overlapQueue != 0 && Graphics::Recorder::DispatchOverlapEnabled() && arguments == 0 && argumentImport == nullptr && record.threadGroup == std::array<std::uint32_t, 3>{} && record.shader->program->workgroupMemoryDwords == 0 && state->checkpointMarker == nullptr && state->bufferMarker == nullptr && record.x <= groupLimit[0] && record.y <= groupLimit[1] && record.z <= groupLimit[2] && !resources.HasHostGpuCopies();
-    std::vector<Graphics::Recorder::RunAccess> runAccesses;
+    struct RunAccessesStorage {};
+    struct RunAccessesLoan {
+        std::vector<Graphics::Recorder::RunAccess>& kept;
+        std::vector<Graphics::Recorder::RunAccess> taken = std::move(kept);
+        ~RunAccessesLoan() { kept = std::move(taken); }
+    } runAccessesLoan{HostThreadLocal<std::vector<Graphics::Recorder::RunAccess>, RunAccessesStorage>()};
+    auto& runAccesses = runAccessesLoan.taken;
     if (overlapCapable) resources.RunAccesses(runAccesses, record.dataRefresh != RecordedDispatch::DataRefresh::None, record.shader->program->bindlessHeap);
     if (overlapCapable && record.bindings != nullptr) resources.MovedRunAccesses(*record.bindings, runAccesses);
     VkAccessFlags covered = 0;

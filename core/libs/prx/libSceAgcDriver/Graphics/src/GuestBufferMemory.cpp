@@ -10301,7 +10301,9 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
     VkAccessFlags covered = 0;
     VkPipelineStageFlags coveredStages = 0;
     bool inRun = false;
-    std::vector<Recorder::RunAccess> runAccesses;
+    struct RunAccessesStorage {};
+    auto& runAccesses = HostThreadLocal<std::vector<Recorder::RunAccess>, RunAccessesStorage>();
+    runAccesses.clear();
     const bool canShareStaging = passStaging && !addressable && RuntimeSwitches::Set(RuntimeSwitch::PassStaging);
     const auto runKey = !canShareStaging && Recorder::DispatchOverlapEnabled() && recorder->RunOpen() ? Recorder::PeekUnorderedDispatch() : 0u;
     if (runKey != 0) RunAccesses(runAccesses);
