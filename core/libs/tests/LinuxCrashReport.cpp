@@ -24,6 +24,7 @@
 
 namespace {
 
+constexpr int Skipped = 77;
 int failures = 0;
 const char* library = nullptr;
 volatile sig_atomic_t failStackInstall = 0;
@@ -62,9 +63,12 @@ void Load() {
 
 void StartReadTraps() {
     using SetResolver = bool (*)(void (*)(std::uintptr_t, std::uintptr_t));
-    const auto setResolver = reinterpret_cast<SetResolver>(dlsym(dlopen(library, RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL), "GuestWriteWatchSetReadTrapResolver_nid_postfix"));
-    Check(setResolver != nullptr, "cannot find the read trap resolver\n");
-    if (!setResolver(+[](std::uintptr_t, std::uintptr_t) {})) Text("read traps unavailable\n");
+    void* handle = dlopen(library, RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL);
+    const auto available = reinterpret_cast<bool (*)()>(dlsym(handle, "GuestWriteWatchAvailable_nid_postfix"));
+    const auto setResolver = reinterpret_cast<SetResolver>(dlsym(handle, "GuestWriteWatchSetReadTrapResolver_nid_postfix"));
+    Check(available != nullptr && setResolver != nullptr, "cannot find the read trap resolver\n");
+    if (!available()) _exit(Skipped);
+    Check(setResolver(+[](std::uintptr_t, std::uintptr_t) {}), "the read traps did not start\n");
 }
 
 [[gnu::noinline]] void WriteNearNull() {
@@ -295,7 +299,7 @@ void Scenario(const std::string& name) {
     }
     if (name == "divide") DivideByZero();
     if (name == "sent") kill(getpid(), SIGSEGV);
-    if (name == "overflow-read-traps") StartReadTraps();
+    if (name == "read-traps" || name == "overflow-read-traps") StartReadTraps();
     if (name == "overflow" || name == "overflow-read-traps") {
         rlimit limit{256 * 1024, 256 * 1024};
         Check(setrlimit(RLIMIT_STACK, &limit) == 0, "cannot bound fixture stack\n");
@@ -490,7 +494,6 @@ int main(int argc, char** argv) {
         Expect(Has(run("bus", SIGBUS), "[libc] fatal SIGBUS"), "bus report missing");
         Expect(Has(run("sent", SIGSEGV), "[libc] fatal SIGSEGV (code 0)"), "sent signal report missing");
         Expect(Has(run("overflow", SIGSEGV), "[libc] fatal SIGSEGV"), "alternate-stack overflow report missing");
-        Expect(Has(run("overflow-read-traps", SIGSEGV), "[libc] fatal SIGSEGV"), "alternate-stack overflow report missing after the read traps started");
         Expect(Has(run("mappings", SIGILL), "mappings truncated after 4096 entries"), "mapping truncation missing");
         const auto lateExecutable = run("mappings-late-executable", SIGILL);
         Expect(Has(lateExecutable, "mappings truncated after 4096 entries"), "late executable mapping did not exceed capacity");
@@ -545,6 +548,13 @@ int main(int argc, char** argv) {
         const auto ignored = run("hang-not-a-number", 0);
         Expect(Has(ignored, "[libc] APS5_HANG_DUMP_SECS: ignoring invalid value"), "invalid dump time warning missing");
         Expect(Has(ignored, "no dump was made") && !Has(ignored, "timed dump"), "invalid dump time started the watchdog");
+    } else if (group == "read-traps") {
+        if (RunChild("read-traps", {}).exit == Skipped) {
+            std::filesystem::remove_all(root);
+            std::puts("the userfaultfd write watch is not available");
+            return Skipped;
+        }
+        Expect(Has(run("overflow-read-traps", SIGSEGV), "[libc] fatal SIGSEGV"), "alternate-stack overflow report missing after the read traps started");
     } else return 2;
     std::filesystem::remove_all(root);
     if (failures != 0) return 1;

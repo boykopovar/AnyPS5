@@ -750,20 +750,15 @@ public:
             awaitResolver(page, self);
             return true;
         }
-        Await await{this, page, self, &interrupted->uc_sigmask};
         const auto stack = static_cast<std::uintptr_t>(interrupted->uc_mcontext.gregs[REG_RSP]);
         stack_t alternate{};
         ::sigaltstack(nullptr, &alternate);
         const auto alternateBegin = reinterpret_cast<std::uintptr_t>(alternate.ss_sp);
-        if ((alternate.ss_flags & SS_ONSTACK) == 0 || (stack > alternateBegin && stack <= alternateBegin + alternate.ss_size)) {
-            awaitOpenToSignals(&await);
-        } else {
-            callOnStack(keepRegistersBelow(stack - RedZoneBytes, *interrupted), [](void* argument) {
-                const stack_t none{nullptr, SS_DISABLE, 0};
-                ::sigaltstack(&none, nullptr);
-                awaitOpenToSignals(argument);
-            }, &await);
-        }
+        if ((alternate.ss_flags & SS_ONSTACK) != 0 && (stack <= alternateBegin || stack > alternateBegin + alternate.ss_size)) awaitOnStack(stack - RedZoneBytes, page, self, *interrupted, keep.saved);
+        sigset_t handling;
+        ::pthread_sigmask(SIG_SETMASK, &interrupted->uc_sigmask, &handling);
+        awaitResolver(page, self);
+        ::pthread_sigmask(SIG_SETMASK, &handling, nullptr);
         return true;
     }
 
@@ -856,40 +851,44 @@ private:
     static constexpr unsigned PageRetries = 1024;
     static constexpr std::uintptr_t RedZoneBytes = 128;
     static constexpr int KernelSignals = 64;
+    static constexpr std::size_t KernelContextBytes = offsetof(ucontext_t, uc_sigmask) + KernelSignals / 8;
+    static constexpr std::uintptr_t FloatStateAlignment = 64;
 
-    struct Await {
+    struct alignas(16) MovedFrame {
+        ucontext_t context;
         ReadTraps* traps;
         std::uintptr_t page;
         pid_t thread;
-        const sigset_t* mask;
+        int savedErrno;
     };
 
-    struct InterruptedRegisters {
-        gregset_t general;
-        _libc_fpstate vectors;
-    };
-
-    static std::uintptr_t keepRegistersBelow(std::uintptr_t stack, const ucontext_t& interrupted) {
-        const auto kept = (stack - sizeof(InterruptedRegisters)) & ~std::uintptr_t{15};
-        auto* registers = reinterpret_cast<InterruptedRegisters*>(kept);
-        std::memcpy(&registers->general, &interrupted.uc_mcontext.gregs, sizeof(registers->general));
-        if (interrupted.uc_mcontext.fpregs != nullptr) std::memcpy(&registers->vectors, interrupted.uc_mcontext.fpregs, sizeof(registers->vectors));
-        return kept;
+    static std::size_t floatStateBytes(const _libc_fpstate* state) {
+        _fpx_sw_bytes extension;
+        std::memcpy(&extension, reinterpret_cast<const std::uint8_t*>(state + 1) - sizeof(extension), sizeof(extension));
+        return extension.magic1 == FP_XSTATE_MAGIC1 ? extension.extended_size : sizeof(*state);
     }
 
-    static void awaitOpenToSignals(void* argument) {
-        const auto& await = *static_cast<const Await*>(argument);
-        sigset_t handling;
-        ::pthread_sigmask(SIG_SETMASK, await.mask, &handling);
-        await.traps->awaitResolver(await.page, await.thread);
-        ::pthread_sigmask(SIG_SETMASK, &handling, nullptr);
+    [[noreturn]] void awaitOnStack(std::uintptr_t stack, std::uintptr_t page, pid_t thread, const ucontext_t& interrupted, int savedErrno) {
+        const auto floatBytes = floatStateBytes(interrupted.uc_mcontext.fpregs);
+        auto* floats = reinterpret_cast<_libc_fpstate*>((stack - floatBytes) & ~(FloatStateAlignment - 1));
+        std::memcpy(floats, interrupted.uc_mcontext.fpregs, floatBytes);
+        auto* frame = reinterpret_cast<MovedFrame*>(floats) - 1;
+        std::memcpy(&frame->context, &interrupted, KernelContextBytes);
+        frame->context.uc_mcontext.fpregs = floats;
+        frame->traps = this;
+        frame->page = page;
+        frame->thread = thread;
+        frame->savedErrno = savedErrno;
+        __asm__ __volatile__("movq %[frame], %%rsp\n\tcallq *%[run]" : : [frame] "D"(frame), [run] "r"(&ReadTraps::awaitInFrame) : "memory");
+        __builtin_unreachable();
     }
 
-    [[gnu::noinline]] static void callOnStack(std::uintptr_t stack, void (*run)(void*), void* argument) {
-        __asm__ __volatile__("movq %%rsp, %%rbx\n\tmovq %[stack], %%rsp\n\tcallq *%[run]\n\tmovq %%rbx, %%rsp"
-            : [stack] "+r"(stack), [run] "+r"(run), "+D"(argument)
-            :
-            : "rax", "rbx", "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "cc", "memory");
+    [[noreturn]] static void awaitInFrame(MovedFrame* frame) {
+        ::pthread_sigmask(SIG_SETMASK, &frame->context.uc_sigmask, nullptr);
+        frame->traps->awaitResolver(frame->page, frame->thread);
+        errno = frame->savedErrno;
+        __asm__ __volatile__("movq %[context], %%rsp\n\tsyscall" : : [context] "r"(&frame->context), "a"(SYS_rt_sigreturn) : "memory");
+        __builtin_unreachable();
     }
 
     enum SlotState : unsigned { Free, Claimed, Queued, Running, Done };
@@ -1038,6 +1037,9 @@ private:
         action.sa_flags = SA_SIGINFO | SA_RESTART | (previous.sa_flags & SA_ONSTACK);
         sigfillset(&action.sa_mask);
         for (const int fault : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT}) sigdelset(&action.sa_mask, fault);
+        if (sigaction(signal, &action, &previous) != 0) return false;
+        if (((action.sa_flags ^ previous.sa_flags) & SA_ONSTACK) == 0) return true;
+        action.sa_flags ^= SA_ONSTACK;
         return sigaction(signal, &action, nullptr) == 0;
     }
 
