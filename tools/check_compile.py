@@ -37,7 +37,7 @@ WITH_VALUE = ("-I", "-L", "-F", "-B", "-D", "-U", "-x", "-include", "--include",
               "-arch", "-std", "-T", "-u", "-e", "--param", "-Xclang", "-Xpreprocessor", "-Xassembler", "-Xlinker",
               "-fdebug-compilation-dir", "-fcoverage-compilation-dir", "-resource-dir", "-working-directory",
               "-include-pch", "-mllvm", "-fprofile-list", "-fprofile-remapping-file", "-fcrash-diagnostics-dir",
-              "-fpass-plugin", "-fplugin", "-load", "-fprofile-use", "-fprofile-sample-use", "-fprofile-instr-use")
+              "-fpass-plugin", "-fplugin", "-load", "-fprofile-sample-use", "-fprofile-instr-use")
 WITHOUT_VALUE = (*DROP, *PREPROCESSING, "-S", "-fsyntax-only", "-Werror", "-Wall", "-Wextra",
                  "-pedantic", "-pedantic-errors", "-pthread", "-pipe", "-v")
 JOINED_OPTIONS = ("-I", "-L", "-F", "-B", "-D", "-U", "-O", "-g", "-W")
