@@ -1,4 +1,5 @@
 #include "prx/libSceLibcInternal/include/Api.hpp"
+#include "prx/libSceLibcInternal/include/PendingExports.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/GuestStringStorage.hpp"
@@ -220,6 +221,14 @@ void ReserveForInsert(String* string, std::size_t size) {
 }
 
 extern "C" {
+
+void LibcInternalStringAssign_nid_no_patch(String* self, const char* source, std::size_t count) {
+    Assign(self, source, count);
+}
+
+void LibcInternalWideStringAssign_nid_no_patch(String* self, const std::uint16_t* source, std::size_t count) {
+    AssignWide(self, reinterpret_cast<const char*>(source), count);
+}
 
 [[noreturn]] void APS5_VABI _ZNKSs5_XranEv_nid_postfix(const String*) {
     _ZSt14_Xout_of_rangePKc_nid_postfix("invalid string position");

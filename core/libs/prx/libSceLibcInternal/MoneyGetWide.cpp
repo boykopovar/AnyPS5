@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <type_traits>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -34,6 +35,7 @@
 #endif
 
 extern "C" {
+extern std::uint64_t _ZNSt5ctypeIcE2idE_nid_postfix;
 extern std::uint64_t _ZNSt5ctypeIwE2idE_nid_postfix;
 }
 
@@ -49,7 +51,12 @@ constexpr short MoneySpaceMask = 0x44;
 constexpr char MoneyAtoms[] = "0123456789-";
 constexpr std::size_t MoneyAtomCount = sizeof(MoneyAtoms) - 1;
 constexpr std::size_t MoneyMinusAtom = 10;
-constexpr std::size_t WideElementSize = sizeof(std::uint16_t);
+
+template<typename TChar>
+using Text = std::basic_string<TChar>;
+
+template<typename TChar>
+constexpr std::size_t InlineCapacity = sizeof(GuestLocale::String::buffer) / sizeof(TChar) - 1;
 
 struct ErrnoGuard {
     int saved = errno;
@@ -86,12 +93,12 @@ bool CopyBytesOut(void* destination, const void* source, std::size_t bytes) {
     return scope.ok && GuestCopyOut_nid_no_patch(destination, source, bytes);
 }
 
-bool ReadWideString(const GuestLocale::String* source, std::basic_string<std::uint16_t>& text) {
-    constexpr std::size_t wideInlineCapacity = 7;
+template<typename TChar>
+bool ReadText(const GuestLocale::String* source, Text<TChar>& text) {
     GuestLocale::String copy{};
-    if (!CopyIn(source, copy) || copy.size > SIZE_MAX / WideElementSize) return false;
-    const void* data = copy.capacity > wideInlineCapacity ? static_cast<const void*>(copy.pointer) : static_cast<const void*>(source->buffer);
-    const std::size_t bytes = copy.size * WideElementSize;
+    if (!CopyIn(source, copy) || copy.size > SIZE_MAX / sizeof(TChar)) return false;
+    const void* data = copy.capacity > InlineCapacity<TChar> ? static_cast<const void*>(copy.pointer) : static_cast<const void*>(source->buffer);
+    const std::size_t bytes = copy.size * sizeof(TChar);
     if (bytes == 0) {
         text.clear();
         return true;
@@ -158,22 +165,27 @@ struct InputStreambufVtable {
 static_assert(offsetof(InputStreambufVtable, underflow) == 0x38);
 static_assert(offsetof(InputStreambufVtable, uflow) == 0x40);
 
-struct WideInputIteratorState {
+template<typename TChar>
+struct InputIteratorState {
     GuestLocale::Streambuf* buffer;
     bool got;
-    std::uint16_t value;
+    TChar value;
 };
 
-static_assert(sizeof(WideInputIteratorState) == sizeof(GuestLocale::InputIterator));
-static_assert(offsetof(WideInputIteratorState, value) == 0xa);
+static_assert(sizeof(InputIteratorState<char>) == sizeof(GuestLocale::InputIterator));
+static_assert(sizeof(InputIteratorState<std::uint16_t>) == sizeof(GuestLocale::InputIterator));
+static_assert(offsetof(InputIteratorState<char>, value) == 0x9);
+static_assert(offsetof(InputIteratorState<std::uint16_t>, value) == 0xa);
 
-WideInputIteratorState FromGuestIterator(GuestLocale::InputIterator iterator) {
-    WideInputIteratorState state{};
+template<typename TChar>
+InputIteratorState<TChar> FromGuestIterator(GuestLocale::InputIterator iterator) {
+    InputIteratorState<TChar> state{};
     std::memcpy(&state, &iterator, sizeof(state));
     return state;
 }
 
-GuestLocale::InputIterator ToGuestIterator(WideInputIteratorState state) {
+template<typename TChar>
+GuestLocale::InputIterator ToGuestIterator(InputIteratorState<TChar> state) {
     GuestLocale::InputIterator iterator{};
     std::memcpy(&iterator, &state, sizeof(iterator));
     return iterator;
@@ -187,7 +199,7 @@ InputStreambufVtable ReadStreambufVtable(const GuestLocale::Streambuf* buffer, c
     return vtable;
 }
 
-bool TryGetBufferedWideSlots(GuestLocale::Streambuf* buffer, char**& nextSlot, char*& nextPtr, const char* caller) {
+bool TryGetBufferedSlots(GuestLocale::Streambuf* buffer, std::size_t elementSize, char**& nextSlot, char*& nextPtr, const char* caller) {
     GuestLocale::Streambuf sbCopy{};
     if (!CopyIn(buffer, sbCopy)) GuestFault_nid_no_patch(caller);
     nextSlot = static_cast<char**>(const_cast<void*>(sbCopy.reserved[6]));
@@ -198,18 +210,19 @@ bool TryGetBufferedWideSlots(GuestLocale::Streambuf* buffer, char**& nextSlot, c
     if (!CopyIn(nextSlot, next) || !CopyIn(endSlot, end)) GuestFault_nid_no_patch(caller);
     if (next == nullptr || end == nullptr) return false;
     const auto available = static_cast<std::intptr_t>(reinterpret_cast<std::uintptr_t>(end) - reinterpret_cast<std::uintptr_t>(next));
-    if (available < static_cast<std::intptr_t>(WideElementSize)) return false;
+    if (available < static_cast<std::intptr_t>(elementSize)) return false;
     nextPtr = next;
     return true;
 }
 
-std::uint16_t PeekWide(WideInputIteratorState& in, const char* caller) {
+template<typename TChar>
+TChar Peek(InputIteratorState<TChar>& in, const char* caller) {
     if (in.got) return in.value;
     if (in.buffer != nullptr) {
         char** nextSlot = nullptr;
         char* nextPtr = nullptr;
-        if (TryGetBufferedWideSlots(in.buffer, nextSlot, nextPtr, caller)) {
-            std::uint16_t element = 0;
+        if (TryGetBufferedSlots(in.buffer, sizeof(TChar), nextSlot, nextPtr, caller)) {
+            TChar element = 0;
             if (!CopyIn(nextPtr, element)) GuestFault_nid_no_patch(caller);
             in.value = element;
         } else {
@@ -219,19 +232,20 @@ std::uint16_t PeekWide(WideInputIteratorState& in, const char* caller) {
             }
             const int ch = vtable.underflow(in.buffer);
             if (ch == -1) in.buffer = nullptr;
-            else in.value = static_cast<std::uint16_t>(ch);
+            else in.value = static_cast<TChar>(ch);
         }
     }
     in.got = true;
     return in.value;
 }
 
-void AdvanceWide(WideInputIteratorState& in, const char* caller) {
+template<typename TChar>
+void Advance(InputIteratorState<TChar>& in, const char* caller) {
     if (in.buffer != nullptr) {
         char** nextSlot = nullptr;
         char* nextPtr = nullptr;
-        if (TryGetBufferedWideSlots(in.buffer, nextSlot, nextPtr, caller)) {
-            char* advanced = nextPtr + WideElementSize;
+        if (TryGetBufferedSlots(in.buffer, sizeof(TChar), nextSlot, nextPtr, caller)) {
+            char* advanced = nextPtr + sizeof(TChar);
             if (!CopyOut(nextSlot, advanced)) GuestFault_nid_no_patch(caller);
             in.got = false;
             return;
@@ -249,14 +263,14 @@ void AdvanceWide(WideInputIteratorState& in, const char* caller) {
     in.got = true;
 }
 
-bool AtEnd(WideInputIteratorState& first, WideInputIteratorState& last, const char* caller) {
-    if (!first.got) PeekWide(first, caller);
-    if (!last.got) PeekWide(last, caller);
+template<typename TChar>
+bool AtEnd(InputIteratorState<TChar>& first, InputIteratorState<TChar>& last, const char* caller) {
+    if (!first.got) Peek(first, caller);
+    if (!last.got) Peek(last, caller);
     return (first.buffer == nullptr) == (last.buffer == nullptr);
 }
 
-const GuestLocale::Facet* FindWideCtypeFacet(const GuestLocale::IosBase& streamCopy, GuestLocale::GlobalLocaleHold& hold, const char* caller) {
-    const std::uint64_t id = _ZNSt5ctypeIwE2idE_nid_postfix;
+const GuestLocale::Facet* FindCtypeFacet(std::uint64_t id, const GuestLocale::IosBase& streamCopy, GuestLocale::GlobalLocaleHold& hold, const char* caller) {
     if (id == 0 || streamCopy.locale == nullptr) return nullptr;
     GuestLocale::Implementation* localePtr = nullptr;
     if (!CopyIn(streamCopy.locale, localePtr)) GuestFault_nid_no_patch(caller);
@@ -272,62 +286,119 @@ const GuestLocale::Facet* FindWideCtypeFacet(const GuestLocale::IosBase& streamC
     return nullptr;
 }
 
-GuestLocale::WideCtypeVtable ReadWideCtypeVtable(const GuestLocale::Facet* ctype, const char* caller) {
+template<typename TVtable>
+TVtable ReadCtypeVtable(const GuestLocale::Facet* ctype, const char* caller) {
     GuestLocale::Facet facetCopy{};
     if (!CopyIn(ctype, facetCopy) || facetCopy.vtable == nullptr) GuestFault_nid_no_patch(caller);
-    GuestLocale::WideCtypeVtable vtable{};
+    TVtable vtable{};
     if (!CopyIn(facetCopy.vtable, vtable)) GuestFault_nid_no_patch(caller);
     return vtable;
 }
 
-bool IsWideMoneySpace(const GuestLocale::Facet* ctype, const GuestLocale::WideCtypeVtable* ctypeVtable, std::uint16_t character, const char* caller) {
-    if (ctype != nullptr && ctypeVtable != nullptr && ctypeVtable->classificationMethods[0] != nullptr) {
-        using DoIs = bool (APS5_VABI*)(const GuestLocale::Facet*, short, std::uint16_t);
-        DoIs doIs{};
-        std::memcpy(&doIs, &ctypeVtable->classificationMethods[0], sizeof(doIs));
-        if (!IsExecutableAddress(reinterpret_cast<const void*>(doIs))) GuestFault_nid_no_patch(caller);
-        return doIs(ctype, MoneySpaceMask, character);
-    }
-    const int narrowed = _Wctob_nid_postfix(character);
-    return narrowed != -1 && (_Getpctype_nid_postfix()[static_cast<unsigned char>(narrowed)] & MoneySpaceMask) != 0;
+template<typename TFunction>
+TFunction CtypeSlot(const void* slot, const char* caller) {
+    TFunction function{};
+    std::memcpy(&function, &slot, sizeof(function));
+    if (!IsExecutableAddress(reinterpret_cast<const void*>(function))) GuestFault_nid_no_patch(caller);
+    return function;
 }
 
-void WidenWideText(const GuestLocale::Facet* ctype, const GuestLocale::WideCtypeVtable* ctypeVtable, const char* text, std::size_t count, std::uint16_t* units, const char* caller) {
-    if (ctype != nullptr && ctypeVtable != nullptr) {
-        if (ctypeVtable->widenMethods[1] != nullptr) {
+template<typename TChar>
+struct Ctype;
+
+template<>
+struct Ctype<char> {
+    const GuestLocale::Facet* facet = nullptr;
+    GuestLocale::CtypeVtable vtable{};
+
+    Ctype(const GuestLocale::IosBase& streamCopy, GuestLocale::GlobalLocaleHold& hold, const char* caller)
+        : facet(FindCtypeFacet(_ZNSt5ctypeIcE2idE_nid_postfix, streamCopy, hold, caller)) {
+        if (facet != nullptr) vtable = ReadCtypeVtable<GuestLocale::CtypeVtable>(facet, caller);
+    }
+
+    bool IsSpace(char character, const char* caller) const {
+        const std::int16_t* table = nullptr;
+        if (facet != nullptr) {
+            GuestLocale::CtypeFacet facetCopy{};
+            if (!CopyIn(facet, facetCopy)) GuestFault_nid_no_patch(caller);
+            table = facetCopy.classification;
+        }
+        if (table == nullptr) table = _Getpctype_nid_postfix();
+        std::int16_t mask = 0;
+        if (!CopyIn(table + static_cast<unsigned char>(character), mask)) GuestFault_nid_no_patch(caller);
+        return (mask & MoneySpaceMask) != 0;
+    }
+
+    void Widen(const char* text, std::size_t count, char* units, bool single, const char* caller) const {
+        if (!single && vtable.widenRange != nullptr) {
+            CtypeSlot<decltype(vtable.widenRange)>(reinterpret_cast<const void*>(vtable.widenRange), caller)(facet, text, text + count, units);
+            return;
+        }
+        if (vtable.widen != nullptr) {
+            const auto widen = CtypeSlot<decltype(vtable.widen)>(reinterpret_cast<const void*>(vtable.widen), caller);
+            for (std::size_t index = 0; index < count; ++index) units[index] = widen(facet, text[index]);
+            return;
+        }
+        if (vtable.widenRange != nullptr) {
+            CtypeSlot<decltype(vtable.widenRange)>(reinterpret_cast<const void*>(vtable.widenRange), caller)(facet, text, text + count, units);
+            return;
+        }
+        std::memcpy(units, text, count);
+    }
+};
+
+template<>
+struct Ctype<std::uint16_t> {
+    const GuestLocale::Facet* facet = nullptr;
+    GuestLocale::WideCtypeVtable vtable{};
+
+    Ctype(const GuestLocale::IosBase& streamCopy, GuestLocale::GlobalLocaleHold& hold, const char* caller)
+        : facet(FindCtypeFacet(_ZNSt5ctypeIwE2idE_nid_postfix, streamCopy, hold, caller)) {
+        if (facet != nullptr) vtable = ReadCtypeVtable<GuestLocale::WideCtypeVtable>(facet, caller);
+    }
+
+    bool IsSpace(std::uint16_t character, const char* caller) const {
+        if (facet != nullptr && vtable.classificationMethods[0] != nullptr) {
+            using DoIs = bool (APS5_VABI*)(const GuestLocale::Facet*, short, std::uint16_t);
+            return CtypeSlot<DoIs>(vtable.classificationMethods[0], caller)(facet, MoneySpaceMask, character);
+        }
+        const int narrowed = _Wctob_nid_postfix(character);
+        return narrowed != -1 && (_Getpctype_nid_postfix()[static_cast<unsigned char>(narrowed)] & MoneySpaceMask) != 0;
+    }
+
+    void Widen(const char* text, std::size_t count, std::uint16_t* units, bool single, const char* caller) const {
+        const bool hasSingle = vtable.widenMethods[0] != nullptr;
+        if (vtable.widenMethods[1] != nullptr && !(single && hasSingle)) {
             using DoWidenRange = const char* (APS5_VABI*)(const GuestLocale::Facet*, const char*, const char*, std::uint16_t*);
-            DoWidenRange widenRange{};
-            std::memcpy(&widenRange, &ctypeVtable->widenMethods[1], sizeof(widenRange));
-            if (!IsExecutableAddress(reinterpret_cast<const void*>(widenRange))) GuestFault_nid_no_patch(caller);
-            widenRange(ctype, text, text + count, units);
+            CtypeSlot<DoWidenRange>(vtable.widenMethods[1], caller)(facet, text, text + count, units);
             return;
         }
-        if (ctypeVtable->widenMethods[0] != nullptr) {
+        if (hasSingle) {
             using DoWiden = std::uint16_t (APS5_VABI*)(const GuestLocale::Facet*, char);
-            DoWiden widen{};
-            std::memcpy(&widen, &ctypeVtable->widenMethods[0], sizeof(widen));
-            if (!IsExecutableAddress(reinterpret_cast<const void*>(widen))) GuestFault_nid_no_patch(caller);
-            for (std::size_t index = 0; index < count; ++index) units[index] = widen(ctype, text[index]);
+            const auto widen = CtypeSlot<DoWiden>(vtable.widenMethods[0], caller);
+            for (std::size_t index = 0; index < count; ++index) units[index] = widen(facet, text[index]);
             return;
         }
+        for (std::size_t index = 0; index < count; ++index) {
+            units[index] = static_cast<std::uint16_t>(static_cast<unsigned char>(text[index]));
+        }
     }
-    for (std::size_t index = 0; index < count; ++index) {
-        units[index] = static_cast<std::uint16_t>(static_cast<unsigned char>(text[index]));
-    }
-}
+};
 
-std::size_t FindWideMoneyDigit(const std::uint16_t* units, std::uint16_t character) {
+template<typename TChar>
+std::size_t FindDigit(const TChar* units, TChar character) {
     for (std::size_t index = 0; index < 10; ++index) {
         if (units[index] == character) return index;
     }
     return 10;
 }
 
-std::basic_string<std::uint16_t> WidenAscii(const char* text) {
-    std::basic_string<std::uint16_t> result;
+template<typename TChar>
+Text<TChar> WidenAscii(const char* text) {
+    Text<TChar> result;
     if (text == nullptr) return result;
     for (const char* p = text; *p != '\0'; ++p) {
-        result.push_back(static_cast<std::uint16_t>(static_cast<unsigned char>(*p)));
+        result.push_back(static_cast<TChar>(static_cast<unsigned char>(*p)));
     }
     return result;
 }
@@ -348,30 +419,25 @@ GuestLocale::MoneyPattern MakeMoneyPattern(bool international, unsigned sepBySpa
     return pattern;
 }
 
-std::string ParseWideMoneyField(WideInputIteratorState& first, WideInputIteratorState& last, bool international, const GuestLocale::IosBase& streamCopy, std::uint16_t (&units)[MoneyAtomCount], const char* caller) {
+template<typename TChar>
+std::string ParseMoneyField(InputIteratorState<TChar>& first, InputIteratorState<TChar>& last, bool international, const GuestLocale::IosBase& streamCopy, TChar (&units)[MoneyAtomCount], const char* caller) {
     GuestLocale::GlobalLocaleHold hold;
-    const GuestLocale::Facet* ctype = FindWideCtypeFacet(streamCopy, hold, caller);
-    GuestLocale::WideCtypeVtable ctypeVtable{};
-    const GuestLocale::WideCtypeVtable* ctypeVtablePtr = nullptr;
-    if (ctype != nullptr) {
-        ctypeVtable = ReadWideCtypeVtable(ctype, caller);
-        ctypeVtablePtr = &ctypeVtable;
-    }
-    WidenWideText(ctype, ctypeVtablePtr, MoneyAtoms, MoneyAtomCount, units, caller);
+    const Ctype<TChar> ctype(streamCopy, hold, caller);
+    ctype.Widen(MoneyAtoms, MoneyAtomCount, units, false, caller);
 
     const SonyLconv* conventions = localeconv_nid_postfix();
     const auto* chars = reinterpret_cast<const unsigned char*>(conventions->chars);
     const std::string grouping = conventions->monetary[3] != nullptr ? conventions->monetary[3] : "";
-    const std::basic_string<std::uint16_t> currency = WidenAscii(conventions->monetary[international ? 1 : 0]);
-    const std::basic_string<std::uint16_t> posSign = 4 < chars[6] ? std::basic_string<std::uint16_t>{} : WidenAscii(conventions->monetary[6]);
-    const std::basic_string<std::uint16_t> negSign = 4 < chars[3] ? WidenAscii("-") : WidenAscii(conventions->monetary[5]);
-    const std::uint16_t decimalPoint = conventions->monetary[2] != nullptr ? static_cast<std::uint16_t>(static_cast<unsigned char>(conventions->monetary[2][0])) : 0;
-    const std::uint16_t thousandsSep = conventions->monetary[4] != nullptr ? static_cast<std::uint16_t>(static_cast<unsigned char>(conventions->monetary[4][0])) : 0;
+    const Text<TChar> currency = WidenAscii<TChar>(conventions->monetary[international ? 1 : 0]);
+    const Text<TChar> posSign = 4 < chars[6] ? Text<TChar>{} : WidenAscii<TChar>(conventions->monetary[6]);
+    const Text<TChar> negSign = 4 < chars[3] ? WidenAscii<TChar>("-") : WidenAscii<TChar>(conventions->monetary[5]);
+    const TChar decimalPoint = conventions->monetary[2] != nullptr ? static_cast<TChar>(static_cast<unsigned char>(conventions->monetary[2][0])) : 0;
+    const TChar thousandsSep = conventions->monetary[4] != nullptr ? static_cast<TChar>(static_cast<unsigned char>(conventions->monetary[4][0])) : 0;
     const unsigned char rawFrac = chars[international ? 7 : 0];
     const int fractionDigits = rawFrac < CHAR_MAX ? static_cast<int>(rawFrac) : 0;
     const GuestLocale::MoneyPattern pattern = MakeMoneyPattern(international, chars[2], chars[1], chars[3]);
 
-    std::basic_string<std::uint16_t> sign;
+    Text<TChar> sign;
     bool negative = false;
     std::string value;
     bool bad = false;
@@ -379,29 +445,29 @@ std::string ParseWideMoneyField(WideInputIteratorState& first, WideInputIterator
     for (std::size_t index = 0; !bad && index < 4; ++index) {
         switch (pattern.field[index]) {
             case '$': {
-                std::basic_string<std::uint16_t> symbol = currency;
+                Text<TChar> symbol = currency;
                 if (!symbol.empty()) {
-                    if (((streamCopy.flags & IosShowBase) == 0 && !AtEnd(first, last, caller) && PeekWide(first, caller) != symbol[0])
-                        || (index == 3 && sign.size() <= 1 && (AtEnd(first, last, caller) || PeekWide(first, caller) != symbol[0]))) {
+                    if (((streamCopy.flags & IosShowBase) == 0 && !AtEnd(first, last, caller) && Peek(first, caller) != symbol[0])
+                        || (index == 3 && sign.size() <= 1 && (AtEnd(first, last, caller) || Peek(first, caller) != symbol[0]))) {
                         symbol.clear();
                     }
                 }
                 std::size_t matched = 0;
-                while (!AtEnd(first, last, caller) && matched != symbol.size() && PeekWide(first, caller) == symbol[matched]) {
+                while (!AtEnd(first, last, caller) && matched != symbol.size() && Peek(first, caller) == symbol[matched]) {
                     ++matched;
-                    AdvanceWide(first, caller);
+                    Advance(first, caller);
                 }
                 bad = matched != symbol.size();
                 break;
             }
             case '+': {
                 if (AtEnd(first, last, caller)) break;
-                const std::uint16_t ch = PeekWide(first, caller);
+                const TChar ch = Peek(first, caller);
                 if (!posSign.empty() && posSign[0] == ch) {
-                    AdvanceWide(first, caller);
+                    Advance(first, caller);
                     sign = posSign;
                 } else if (!negSign.empty() && negSign[0] == ch) {
-                    AdvanceWide(first, caller);
+                    Advance(first, caller);
                     sign = negSign;
                     negative = true;
                 } else if (!posSign.empty() && negSign.empty()) {
@@ -410,20 +476,20 @@ std::string ParseWideMoneyField(WideInputIteratorState& first, WideInputIterator
                 break;
             }
             case 'v': {
-                const std::uint16_t separator = grouping.empty() ? 0 : thousandsSep;
+                const TChar separator = grouping.empty() ? 0 : thousandsSep;
                 if (separator == 0 || static_cast<unsigned char>(grouping[0]) >= CHAR_MAX) {
                     while (!AtEnd(first, last, caller)) {
-                        const std::size_t digit = FindWideMoneyDigit(units, PeekWide(first, caller));
+                        const std::size_t digit = FindDigit(units, Peek(first, caller));
                         if (digit >= 10) break;
                         value += MoneyAtoms[digit];
-                        AdvanceWide(first, caller);
+                        Advance(first, caller);
                     }
                 } else {
                     std::string groups(1, '\0');
                     std::size_t group = 0;
                     while (!AtEnd(first, last, caller)) {
-                        const std::uint16_t ch = PeekWide(first, caller);
-                        const std::size_t digit = FindWideMoneyDigit(units, ch);
+                        const TChar ch = Peek(first, caller);
+                        const std::size_t digit = FindDigit(units, ch);
                         if (digit < 10) {
                             value += MoneyAtoms[digit];
                             if (groups[group] != CHAR_MAX) ++groups[group];
@@ -433,7 +499,7 @@ std::string ParseWideMoneyField(WideInputIteratorState& first, WideInputIterator
                             groups.push_back('\0');
                             ++group;
                         }
-                        AdvanceWide(first, caller);
+                        Advance(first, caller);
                     }
                     if (group != 0) {
                         if (static_cast<signed char>(groups[group]) > 0) ++group;
@@ -451,11 +517,11 @@ std::string ParseWideMoneyField(WideInputIteratorState& first, WideInputIterator
                     if (bad) break;
                 }
                 int seen = 0;
-                if (decimalPoint != 0 && !AtEnd(first, last, caller) && PeekWide(first, caller) == decimalPoint) {
+                if (decimalPoint != 0 && !AtEnd(first, last, caller) && Peek(first, caller) == decimalPoint) {
                     for (;;) {
-                        AdvanceWide(first, caller);
+                        Advance(first, caller);
                         if (AtEnd(first, last, caller) || seen >= fractionDigits) break;
-                        const std::size_t digit = FindWideMoneyDigit(units, PeekWide(first, caller));
+                        const std::size_t digit = FindDigit(units, Peek(first, caller));
                         if (digit >= 10) break;
                         value += MoneyAtoms[digit];
                         ++seen;
@@ -472,8 +538,8 @@ std::string ParseWideMoneyField(WideInputIteratorState& first, WideInputIterator
             case 'x': {
                 if (index == 3) break;
                 bool seen = false;
-                while (!AtEnd(first, last, caller) && IsWideMoneySpace(ctype, ctypeVtablePtr, PeekWide(first, caller), caller)) {
-                    AdvanceWide(first, caller);
+                while (!AtEnd(first, last, caller) && ctype.IsSpace(Peek(first, caller), caller)) {
+                    Advance(first, caller);
                     seen = true;
                 }
                 if (pattern.field[index] == ' ' && !seen) bad = true;
@@ -486,8 +552,8 @@ std::string ParseWideMoneyField(WideInputIteratorState& first, WideInputIterator
 
     if (!bad && sign.size() > 1) {
         std::size_t matched = 1;
-        while (!AtEnd(first, last, caller) && PeekWide(first, caller) == sign[matched]) {
-            AdvanceWide(first, caller);
+        while (!AtEnd(first, last, caller) && Peek(first, caller) == sign[matched]) {
+            Advance(first, caller);
             if (++matched == sign.size()) break;
         }
         bad = matched != sign.size();
@@ -498,18 +564,12 @@ std::string ParseWideMoneyField(WideInputIteratorState& first, WideInputIterator
     return value;
 }
 
-std::basic_string<std::uint16_t> WidenStreamText(const GuestLocale::IosBase& streamCopy, const char* text, std::size_t count, bool single, const char* caller) {
+template<typename TChar>
+Text<TChar> WidenStreamText(const GuestLocale::IosBase& streamCopy, const char* text, std::size_t count, bool single, const char* caller) {
     GuestLocale::GlobalLocaleHold hold;
-    const GuestLocale::Facet* ctype = FindWideCtypeFacet(streamCopy, hold, caller);
-    GuestLocale::WideCtypeVtable ctypeVtable{};
-    const GuestLocale::WideCtypeVtable* ctypeVtablePtr = nullptr;
-    if (ctype != nullptr) {
-        ctypeVtable = ReadWideCtypeVtable(ctype, caller);
-        if (single && ctypeVtable.widenMethods[0] != nullptr) ctypeVtable.widenMethods[1] = nullptr;
-        ctypeVtablePtr = &ctypeVtable;
-    }
-    std::basic_string<std::uint16_t> units(count, 0);
-    WidenWideText(ctype, ctypeVtablePtr, text, count, units.data(), caller);
+    const Ctype<TChar> ctype(streamCopy, hold, caller);
+    Text<TChar> units(count, 0);
+    ctype.Widen(text, count, units.data(), single, caller);
     return units;
 }
 
@@ -521,7 +581,8 @@ GuestLocale::IosBase ReadOutputStream(GuestLocale::IosBase* stream, const char* 
     return streamCopy;
 }
 
-void PutWide(GuestLocale::OutputIterator& out, std::uint16_t element, const char* caller) {
+template<typename TChar>
+void Put(GuestLocale::OutputIterator& out, TChar element, const char* caller) {
     if (out.buffer == nullptr) {
         out.failed = true;
         return;
@@ -533,8 +594,8 @@ void PutWide(GuestLocale::OutputIterator& out, std::uint16_t element, const char
         char* end = nullptr;
         if (!CopyIn(sbCopy.putNext, next) || !CopyIn(sbCopy.putEnd, end)) GuestFault_nid_no_patch(caller);
         const auto available = static_cast<std::intptr_t>(reinterpret_cast<std::uintptr_t>(end) - reinterpret_cast<std::uintptr_t>(next));
-        if (next != nullptr && end != nullptr && available >= static_cast<std::intptr_t>(WideElementSize)) {
-            if (!CopyOut(next, element) || !CopyOut(sbCopy.putNext, next + WideElementSize)) GuestFault_nid_no_patch(caller);
+        if (next != nullptr && end != nullptr && available >= static_cast<std::intptr_t>(sizeof(TChar))) {
+            if (!CopyOut(next, element) || !CopyOut(sbCopy.putNext, next + sizeof(TChar))) GuestFault_nid_no_patch(caller);
             return;
         }
     }
@@ -543,34 +604,37 @@ void PutWide(GuestLocale::OutputIterator& out, std::uint16_t element, const char
     if (vtable.overflow == nullptr || !IsExecutableAddress(reinterpret_cast<const void*>(vtable.overflow))) {
         GuestFault_nid_no_patch(caller);
     }
-    if (vtable.overflow(out.buffer, element) == -1) out.failed = true;
+    if (vtable.overflow(out.buffer, static_cast<std::make_unsigned_t<TChar>>(element)) == -1) out.failed = true;
 }
 
-void PutWideText(GuestLocale::OutputIterator& out, const std::uint16_t* text, std::size_t count, const char* caller) {
-    for (std::size_t index = 0; index < count; ++index) PutWide(out, text[index], caller);
+template<typename TChar>
+void PutText(GuestLocale::OutputIterator& out, const TChar* text, std::size_t count, const char* caller) {
+    for (std::size_t index = 0; index < count; ++index) Put(out, text[index], caller);
 }
 
-void RepeatWide(GuestLocale::OutputIterator& out, std::uint16_t element, std::size_t count, const char* caller) {
-    for (; count != 0; --count) PutWide(out, element, caller);
+template<typename TChar>
+void Repeat(GuestLocale::OutputIterator& out, TChar element, std::size_t count, const char* caller) {
+    for (; count != 0; --count) Put(out, element, caller);
 }
 
-GuestLocale::OutputIterator PutWideMoneyField(GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, const GuestLocale::IosBase& streamCopy, std::uint16_t fill, bool negative, std::basic_string<std::uint16_t> value, std::uint16_t zero, const char* caller) {
+template<typename TChar>
+GuestLocale::OutputIterator PutMoneyField(GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, const GuestLocale::IosBase& streamCopy, TChar fill, bool negative, Text<TChar> value, TChar zero, const char* caller) {
     const SonyLconv* conventions = localeconv_nid_postfix();
     const auto* chars = reinterpret_cast<const unsigned char*>(conventions->chars);
     const std::string grouping = conventions->monetary[3] != nullptr ? conventions->monetary[3] : "";
-    const std::uint16_t decimalPoint = conventions->monetary[2] != nullptr ? static_cast<std::uint16_t>(static_cast<unsigned char>(conventions->monetary[2][0])) : 0;
-    const std::uint16_t thousandsSep = conventions->monetary[4] != nullptr ? static_cast<std::uint16_t>(static_cast<unsigned char>(conventions->monetary[4][0])) : 0;
+    const TChar decimalPoint = conventions->monetary[2] != nullptr ? static_cast<TChar>(static_cast<unsigned char>(conventions->monetary[2][0])) : 0;
+    const TChar thousandsSep = conventions->monetary[4] != nullptr ? static_cast<TChar>(static_cast<unsigned char>(conventions->monetary[4][0])) : 0;
     const unsigned char rawFrac = chars[international ? 7 : 0];
     const std::size_t fractionDigits = rawFrac < CHAR_MAX ? rawFrac : 0;
     const GuestLocale::MoneyPattern pattern = negative
         ? MakeMoneyPattern(international, chars[2], chars[1], chars[3])
         : MakeMoneyPattern(international, chars[5], chars[4], chars[6]);
-    const std::basic_string<std::uint16_t> sign = negative
-        ? WidenAscii(4 < chars[3] ? "-" : conventions->monetary[5])
-        : WidenAscii(4 < chars[6] ? "" : conventions->monetary[6]);
-    const std::basic_string<std::uint16_t> symbol = (streamCopy.flags & IosShowBase) != 0
-        ? WidenAscii(conventions->monetary[international ? 1 : 0])
-        : std::basic_string<std::uint16_t>{};
+    const Text<TChar> sign = negative
+        ? WidenAscii<TChar>(4 < chars[3] ? "-" : conventions->monetary[5])
+        : WidenAscii<TChar>(4 < chars[6] ? "" : conventions->monetary[6]);
+    const Text<TChar> symbol = (streamCopy.flags & IosShowBase) != 0
+        ? WidenAscii<TChar>(conventions->monetary[international ? 1 : 0])
+        : Text<TChar>{};
 
     if (value.size() <= fractionDigits) {
         value.insert(0, fractionDigits - value.size() + 1, zero);
@@ -599,94 +663,100 @@ GuestLocale::OutputIterator PutWideMoneyField(GuestLocale::OutputIterator out, b
     std::size_t fillCount = width <= 0 || static_cast<std::size_t>(width) <= length ? 0 : static_cast<std::size_t>(width) - length;
     const std::int32_t adjust = streamCopy.flags & IosAdjustField;
     if (adjust != IosLeft && (adjust != IosInternal || !internalFill)) {
-        RepeatWide(out, fill, fillCount, caller);
+        Repeat(out, fill, fillCount, caller);
         fillCount = 0;
     }
     for (std::size_t index = 0; index < 4; ++index) {
         switch (pattern.field[index]) {
-            case '$': PutWideText(out, symbol.data(), symbol.size(), caller); break;
-            case '+': if (!sign.empty()) PutWide(out, sign[0], caller); break;
+            case '$': PutText(out, symbol.data(), symbol.size(), caller); break;
+            case '+': if (!sign.empty()) Put(out, sign[0], caller); break;
             case 'v':
-                PutWideText(out, value.data(), value.size() - fractionDigits, caller);
+                PutText(out, value.data(), value.size() - fractionDigits, caller);
                 if (fractionDigits > 0) {
-                    PutWide(out, decimalPoint, caller);
-                    PutWideText(out, value.data() + value.size() - fractionDigits, fractionDigits, caller);
+                    Put(out, decimalPoint, caller);
+                    PutText(out, value.data() + value.size() - fractionDigits, fractionDigits, caller);
                 }
                 break;
-            case ' ': PutWide(out, fill, caller); [[fallthrough]];
+            case ' ': Put(out, fill, caller); [[fallthrough]];
             case 'x':
                 if (adjust == IosInternal) {
-                    RepeatWide(out, fill, fillCount, caller);
+                    Repeat(out, fill, fillCount, caller);
                     fillCount = 0;
                 }
                 break;
             default: break;
         }
     }
-    if (sign.size() > 1) PutWideText(out, sign.data() + 1, sign.size() - 1, caller);
+    if (sign.size() > 1) PutText(out, sign.data() + 1, sign.size() - 1, caller);
     if (!CopyOut(&stream->width, std::int32_t{0})) GuestFault_nid_no_patch(caller);
-    RepeatWide(out, fill, fillCount, caller);
+    Repeat(out, fill, fillCount, caller);
     return out;
 }
 
-} // namespace
+void Assign(GuestLocale::String* value, const char* text, std::size_t count) {
+    LibcInternalStringAssign_nid_no_patch(value, text, count);
+}
 
-extern "C" {
+void Assign(GuestLocale::String* value, const std::uint16_t* text, std::size_t count) {
+    LibcInternalWideStringAssign_nid_no_patch(value, text, count);
+}
 
-GuestLocale::String* APS5_VABI _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE8_GetmfldERS3_S5_bRSt8ios_basePw_nid_postfix(GuestLocale::String* result, const GuestLocale::Facet*, GuestLocale::InputIterator* first, GuestLocale::InputIterator* last, bool international, GuestLocale::IosBase* stream, std::uint16_t* units) {
+template<typename TChar>
+GuestLocale::String* DoGetmfld(GuestLocale::String* result, GuestLocale::InputIterator* first, GuestLocale::InputIterator* last, bool international, GuestLocale::IosBase* stream, TChar* units, const char* caller) {
     const ErrnoGuard savedErrno;
     GuestLocale::InputIterator firstIn{};
     GuestLocale::InputIterator lastIn{};
     GuestLocale::IosBase streamCopy{};
     if (!CopyIn(first, firstIn) || !CopyIn(last, lastIn) || !CopyIn(stream, streamCopy)) {
-        GuestFault_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(caller);
     }
     {
         const GuestWriteScope resultWrite(result, sizeof(GuestLocale::String));
         const GuestWriteScope firstWrite(first, sizeof(GuestLocale::InputIterator));
         const GuestWriteScope lastWrite(last, sizeof(GuestLocale::InputIterator));
-        const GuestWriteScope unitsWrite(units, MoneyAtomCount * WideElementSize);
+        const GuestWriteScope unitsWrite(units, MoneyAtomCount * sizeof(TChar));
         if (!resultWrite.ok || !firstWrite.ok || !lastWrite.ok || !unitsWrite.ok) {
-            GuestFault_nid_no_patch(__func__);
+            GuestFault_nid_no_patch(caller);
         }
     }
-    WideInputIteratorState firstState = FromGuestIterator(firstIn);
-    WideInputIteratorState lastState = FromGuestIterator(lastIn);
-    std::uint16_t atoms[MoneyAtomCount]{};
-    const std::string digits = ParseWideMoneyField(firstState, lastState, international, streamCopy, atoms, __func__);
+    InputIteratorState<TChar> firstState = FromGuestIterator<TChar>(firstIn);
+    InputIteratorState<TChar> lastState = FromGuestIterator<TChar>(lastIn);
+    TChar atoms[MoneyAtomCount]{};
+    const std::string digits = ParseMoneyField(firstState, lastState, international, streamCopy, atoms, caller);
     if (!CopyBytesOut(units, atoms, sizeof(atoms)) ||
         !CopyOut(first, ToGuestIterator(firstState)) ||
         !CopyOut(last, ToGuestIterator(lastState))) {
-        GuestFault_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(caller);
     }
     const GuestWriteScope resultWrite(result, sizeof(GuestLocale::String));
-    if (!resultWrite.ok) GuestFault_nid_no_patch(__func__);
+    if (!resultWrite.ok) GuestFault_nid_no_patch(caller);
     return LibcAssignCString_nid_no_patch(result, digits.c_str());
 }
 
-GuestLocale::InputIterator APS5_VABI _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, bool international, GuestLocale::IosBase* stream, std::int32_t* state, long double* value) {
+template<typename TChar>
+GuestLocale::InputIterator DoGetLongDouble(GuestLocale::InputIterator first, GuestLocale::InputIterator last, bool international, GuestLocale::IosBase* stream, std::int32_t* state, long double* value, const char* caller) {
     const ErrnoGuard savedErrno;
     GuestLocale::IosBase streamCopy{};
     std::int32_t stateValue = 0;
     if (!CopyIn(stream, streamCopy) || !CopyIn(state, stateValue)) {
-        GuestFault_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(caller);
     }
     {
         const GuestWriteScope stateWrite(state, sizeof(std::int32_t));
         const GuestWriteScope valueWrite(value, sizeof(long double));
-        if (!stateWrite.ok || !valueWrite.ok) GuestFault_nid_no_patch(__func__);
+        if (!stateWrite.ok || !valueWrite.ok) GuestFault_nid_no_patch(caller);
     }
-    WideInputIteratorState firstState = FromGuestIterator(first);
-    WideInputIteratorState lastState = FromGuestIterator(last);
-    std::uint16_t atoms[MoneyAtomCount]{};
-    const std::string digits = ParseWideMoneyField(firstState, lastState, international, streamCopy, atoms, __func__);
+    InputIteratorState<TChar> firstState = FromGuestIterator<TChar>(first);
+    InputIteratorState<TChar> lastState = FromGuestIterator<TChar>(last);
+    TChar atoms[MoneyAtomCount]{};
+    const std::string digits = ParseMoneyField(firstState, lastState, international, streamCopy, atoms, caller);
     std::int32_t addedState = 0;
-    if (AtEnd(firstState, lastState, __func__)) addedState |= IosEofBit;
+    if (AtEnd(firstState, lastState, caller)) addedState |= IosEofBit;
     if (digits.empty()) {
         addedState |= IosFailBit;
         std::int32_t currentState = 0;
         if (!CopyIn(state, currentState) || !CopyOut(state, currentState | addedState)) {
-            GuestFault_nid_no_patch(__func__);
+            GuestFault_nid_no_patch(caller);
         }
         return ToGuestIterator(firstState);
     }
@@ -696,77 +766,79 @@ GuestLocale::InputIterator APS5_VABI _ZNKSt9money_getIwSt19istreambuf_iteratorIw
     if (end == digits.c_str() || error != 0) {
         addedState |= IosFailBit;
     } else if (!CopyOut(value, parsed)) {
-        GuestFault_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(caller);
     }
     std::int32_t currentState = 0;
     if (!CopyIn(state, currentState) || !CopyOut(state, currentState | addedState)) {
-        GuestFault_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(caller);
     }
     return ToGuestIterator(firstState);
 }
 
-GuestLocale::InputIterator APS5_VABI _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERSbIwS2_SaIwEE_nid_postfix(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, bool international, GuestLocale::IosBase* stream, std::int32_t* state, GuestLocale::String* value) {
+template<typename TChar>
+GuestLocale::InputIterator DoGetString(GuestLocale::InputIterator first, GuestLocale::InputIterator last, bool international, GuestLocale::IosBase* stream, std::int32_t* state, GuestLocale::String* value, const char* caller) {
     const ErrnoGuard savedErrno;
     GuestLocale::IosBase streamCopy{};
     std::int32_t stateValue = 0;
     GuestLocale::String valueCopy{};
     if (!CopyIn(stream, streamCopy) || !CopyIn(state, stateValue) || !CopyIn(value, valueCopy)) {
-        GuestFault_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(caller);
     }
     {
         const GuestWriteScope stateWrite(state, sizeof(std::int32_t));
         const GuestWriteScope valueWrite(value, sizeof(GuestLocale::String));
-        if (!stateWrite.ok || !valueWrite.ok) GuestFault_nid_no_patch(__func__);
+        if (!stateWrite.ok || !valueWrite.ok) GuestFault_nid_no_patch(caller);
     }
-    WideInputIteratorState firstState = FromGuestIterator(first);
-    WideInputIteratorState lastState = FromGuestIterator(last);
-    std::uint16_t atoms[MoneyAtomCount]{};
-    const std::string digits = ParseWideMoneyField(firstState, lastState, international, streamCopy, atoms, __func__);
+    InputIteratorState<TChar> firstState = FromGuestIterator<TChar>(first);
+    InputIteratorState<TChar> lastState = FromGuestIterator<TChar>(last);
+    TChar atoms[MoneyAtomCount]{};
+    const std::string digits = ParseMoneyField(firstState, lastState, international, streamCopy, atoms, caller);
     std::int32_t addedState = 0;
-    if (AtEnd(firstState, lastState, __func__)) addedState |= IosEofBit;
+    if (AtEnd(firstState, lastState, caller)) addedState |= IosEofBit;
     if (digits.empty()) {
         addedState |= IosFailBit;
         std::int32_t currentState = 0;
         if (!CopyIn(state, currentState) || !CopyOut(state, currentState | addedState)) {
-            GuestFault_nid_no_patch(__func__);
+            GuestFault_nid_no_patch(caller);
         }
         return ToGuestIterator(firstState);
     }
-    std::vector<std::uint16_t> mapped(digits.size(), 0);
+    std::vector<TChar> mapped(digits.size(), 0);
     std::size_t index = 0;
     if (digits[0] == '-') mapped[index++] = atoms[MoneyMinusAtom];
     for (; index < digits.size(); ++index) mapped[index] = atoms[static_cast<std::size_t>(digits[index] - '0')];
     {
         GuestLocale::String currentValue{};
         const GuestWriteScope valueWrite(value, sizeof(GuestLocale::String));
-        if (!CopyIn(value, currentValue) || !valueWrite.ok) GuestFault_nid_no_patch(__func__);
-        constexpr std::size_t wideInlineCapacity = 7;
-        if (currentValue.capacity > wideInlineCapacity && mapped.size() <= currentValue.capacity) {
-            const GuestWriteScope dataWrite(currentValue.pointer, (mapped.size() + 1) * WideElementSize);
-            if (!dataWrite.ok) GuestFault_nid_no_patch(__func__);
-            _ZNSbIwSt11char_traitsIwESaIwEE6assignEPKwm_nid_postfix(value, mapped.data(), mapped.size());
+        if (!CopyIn(value, currentValue) || !valueWrite.ok) GuestFault_nid_no_patch(caller);
+        if (currentValue.capacity > InlineCapacity<TChar> && mapped.size() <= currentValue.capacity) {
+            const GuestWriteScope dataWrite(currentValue.pointer, (mapped.size() + 1) * sizeof(TChar));
+            if (!dataWrite.ok) GuestFault_nid_no_patch(caller);
+            Assign(value, mapped.data(), mapped.size());
         } else {
-            _ZNSbIwSt11char_traitsIwESaIwEE6assignEPKwm_nid_postfix(value, mapped.data(), mapped.size());
+            Assign(value, mapped.data(), mapped.size());
         }
     }
     std::int32_t currentState = 0;
     if (!CopyIn(state, currentState) || !CopyOut(state, currentState | addedState)) {
-        GuestFault_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(caller);
     }
     return ToGuestIterator(firstState);
 }
 
-GuestLocale::OutputIterator APS5_VABI _ZNKSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE8_PutmfldES3_bRSt8ios_basewbSbIwS2_SaIwEEw_nid_postfix(const GuestLocale::Facet*, GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, std::uint16_t fill, bool negative, const GuestLocale::String* value, std::uint16_t zero) {
+template<typename TChar>
+GuestLocale::OutputIterator DoPutMoneyFieldEntry(GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, TChar fill, bool negative, const GuestLocale::String* value, TChar zero, const char* caller) {
     const ErrnoGuard savedErrno;
-    const GuestLocale::IosBase streamCopy = ReadOutputStream(stream, __func__);
-    std::basic_string<std::uint16_t> digits;
-    if (!ReadWideString(value, digits)) GuestFault_nid_no_patch(__func__);
-    return PutWideMoneyField(out, international, stream, streamCopy, fill, negative, std::move(digits), zero, __func__);
+    const GuestLocale::IosBase streamCopy = ReadOutputStream(stream, caller);
+    Text<TChar> digits;
+    if (!ReadText(value, digits)) GuestFault_nid_no_patch(caller);
+    return PutMoneyField(out, international, stream, streamCopy, fill, negative, std::move(digits), zero, caller);
 }
 
-GuestLocale::OutputIterator APS5_VABI _ZNKSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_bRSt8ios_basewe_nid_postfix(const GuestLocale::Facet*, GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, std::uint16_t fill, long double value) {
+template<typename TChar>
+GuestLocale::OutputIterator DoPutLongDouble(GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, TChar fill, long double value, const char* caller) {
     const ErrnoGuard savedErrno;
-    const GuestLocale::IosBase streamCopy = ReadOutputStream(stream, __func__);
+    const GuestLocale::IosBase streamCopy = ReadOutputStream(stream, caller);
     bool negative = false;
     if (value < 0) {
         negative = true;
@@ -777,25 +849,108 @@ GuestLocale::OutputIterator APS5_VABI _ZNKSt9money_putIwSt19ostreambuf_iteratorI
     char buffer[40];
     const int count = sprintf_s_nid_postfix(buffer, sizeof(buffer), "%.0Lf", value);
     if (count < 0) return out;
-    const std::uint16_t zero = WidenStreamText(streamCopy, MoneyAtoms, 1, true, __func__)[0];
-    std::basic_string<std::uint16_t> digits = WidenStreamText(streamCopy, buffer, static_cast<std::size_t>(count), false, __func__);
+    const TChar zero = WidenStreamText<TChar>(streamCopy, MoneyAtoms, 1, true, caller)[0];
+    Text<TChar> digits = WidenStreamText<TChar>(streamCopy, buffer, static_cast<std::size_t>(count), false, caller);
     digits.append(exponent, zero);
-    return PutWideMoneyField(out, international, stream, streamCopy, fill, negative, std::move(digits), zero, __func__);
+    return PutMoneyField(out, international, stream, streamCopy, fill, negative, std::move(digits), zero, caller);
 }
 
-GuestLocale::OutputIterator APS5_VABI _ZNKSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_bRSt8ios_basewRKSbIwS2_SaIwEE_nid_postfix(const GuestLocale::Facet*, GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, std::uint16_t fill, const GuestLocale::String* value) {
+template<typename TChar>
+GuestLocale::OutputIterator DoPutString(GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, TChar fill, const GuestLocale::String* value, const char* caller) {
     const ErrnoGuard savedErrno;
-    const GuestLocale::IosBase streamCopy = ReadOutputStream(stream, __func__);
-    std::basic_string<std::uint16_t> text;
-    if (!ReadWideString(value, text)) GuestFault_nid_no_patch(__func__);
-    const std::basic_string<std::uint16_t> atoms = WidenStreamText(streamCopy, MoneyAtoms, MoneyAtomCount, false, __func__);
+    const GuestLocale::IosBase streamCopy = ReadOutputStream(stream, caller);
+    Text<TChar> text;
+    if (!ReadText(value, text)) GuestFault_nid_no_patch(caller);
+    const Text<TChar> atoms = WidenStreamText<TChar>(streamCopy, MoneyAtoms, MoneyAtomCount, false, caller);
     const bool negative = !text.empty() && text[0] == atoms[MoneyMinusAtom];
     const std::size_t first = negative ? 1 : 0;
     std::size_t last = first;
-    while (last < text.size() && FindWideMoneyDigit(atoms.data(), text[last]) < 10) ++last;
-    std::basic_string<std::uint16_t> digits = text.substr(first, last - first);
+    while (last < text.size() && FindDigit(atoms.data(), text[last]) < 10) ++last;
+    Text<TChar> digits = text.substr(first, last - first);
     if (digits.empty()) digits.push_back(atoms[0]);
-    return PutWideMoneyField(out, international, stream, streamCopy, fill, negative, std::move(digits), atoms[0], __func__);
+    return PutMoneyField(out, international, stream, streamCopy, fill, negative, std::move(digits), atoms[0], caller);
 }
 
+} // namespace
+
+extern "C" {
+
+GuestLocale::String* APS5_VABI _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE8_GetmfldERS3_S5_bRSt8ios_basePw_nid_postfix(GuestLocale::String* result, const GuestLocale::Facet*, GuestLocale::InputIterator* first, GuestLocale::InputIterator* last, bool international, GuestLocale::IosBase* stream, std::uint16_t* units) {
+    return DoGetmfld<std::uint16_t>(result, first, last, international, stream, units, __func__);
+}
+
+GuestLocale::String* APS5_VABI _ZNKSt9money_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE8_GetmfldERS3_S5_bRSt8ios_basePc_nid_postfix(GuestLocale::String* result, const GuestLocale::Facet*, GuestLocale::InputIterator* first, GuestLocale::InputIterator* last, bool international, GuestLocale::IosBase* stream, char* units) {
+    return DoGetmfld<char>(result, first, last, international, stream, units, __func__);
+}
+
+GuestLocale::InputIterator APS5_VABI _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, bool international, GuestLocale::IosBase* stream, std::int32_t* state, long double* value) {
+    return DoGetLongDouble<std::uint16_t>(first, last, international, stream, state, value, __func__);
+}
+
+GuestLocale::InputIterator APS5_VABI _ZNKSt9money_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, bool international, GuestLocale::IosBase* stream, std::int32_t* state, long double* value) {
+    return DoGetLongDouble<char>(first, last, international, stream, state, value, __func__);
+}
+
+GuestLocale::InputIterator APS5_VABI _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERSbIwS2_SaIwEE_nid_postfix(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, bool international, GuestLocale::IosBase* stream, std::int32_t* state, GuestLocale::String* value) {
+    return DoGetString<std::uint16_t>(first, last, international, stream, state, value, __func__);
+}
+
+GuestLocale::InputIterator APS5_VABI _ZNKSt9money_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERSs_nid_postfix(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, bool international, GuestLocale::IosBase* stream, std::int32_t* state, GuestLocale::String* value) {
+    return DoGetString<char>(first, last, international, stream, state, value, __func__);
+}
+
+GuestLocale::OutputIterator APS5_VABI _ZNKSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE8_PutmfldES3_bRSt8ios_basewbSbIwS2_SaIwEEw_nid_postfix(const GuestLocale::Facet*, GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, std::uint16_t fill, bool negative, const GuestLocale::String* value, std::uint16_t zero) {
+    return DoPutMoneyFieldEntry<std::uint16_t>(out, international, stream, fill, negative, value, zero, __func__);
+}
+
+GuestLocale::OutputIterator APS5_VABI _ZNKSt9money_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE8_PutmfldES3_bRSt8ios_basecbSsc_nid_postfix(const GuestLocale::Facet*, GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, char fill, bool negative, const GuestLocale::String* value, char zero) {
+    return DoPutMoneyFieldEntry<char>(out, international, stream, fill, negative, value, zero, __func__);
+}
+
+GuestLocale::OutputIterator APS5_VABI _ZNKSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_bRSt8ios_basewe_nid_postfix(const GuestLocale::Facet*, GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, std::uint16_t fill, long double value) {
+    return DoPutLongDouble<std::uint16_t>(out, international, stream, fill, value, __func__);
+}
+
+GuestLocale::OutputIterator APS5_VABI _ZNKSt9money_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE6do_putES3_bRSt8ios_basece_nid_postfix(const GuestLocale::Facet*, GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, char fill, long double value) {
+    return DoPutLongDouble<char>(out, international, stream, fill, value, __func__);
+}
+
+GuestLocale::OutputIterator APS5_VABI _ZNKSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_bRSt8ios_basewRKSbIwS2_SaIwEE_nid_postfix(const GuestLocale::Facet*, GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, std::uint16_t fill, const GuestLocale::String* value) {
+    return DoPutString<std::uint16_t>(out, international, stream, fill, value, __func__);
+}
+
+GuestLocale::OutputIterator APS5_VABI _ZNKSt9money_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE6do_putES3_bRSt8ios_basecRKSs_nid_postfix(const GuestLocale::Facet*, GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, char fill, const GuestLocale::String* value) {
+    return DoPutString<char>(out, international, stream, fill, value, __func__);
+}
+
+GuestLocale::OutputIterator APS5_VABI _ZNSt9money_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE4_PutES3_St22_String_const_iteratorISt11_String_valISt13_Simple_typesIcEEEm_nid_postfix(GuestLocale::OutputIterator out, const char* source, std::size_t count) {
+    for (std::size_t index = 0; index < count && !out.failed; ++index) {
+        char element = 0;
+        if (!CopyIn(source + index, element)) GuestFault_nid_no_patch(__func__);
+        Put(out, element, __func__);
+    }
+    return out;
+}
+
+GuestLocale::OutputIterator APS5_VABI _ZNSt9money_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE4_RepES3_cm_nid_postfix(GuestLocale::OutputIterator out, char element, std::size_t count) {
+    for (std::size_t index = 0; index < count && !out.failed; ++index) Put(out, element, __func__);
+    return out;
+}
+
+
+GuestLocale::InputIterator APS5_VABI LibcInternalCharMoneyGetLongDouble_nid_no_patch(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, bool international, GuestLocale::IosBase* stream, std::int32_t* state, long double* value) {
+    return DoGetLongDouble<char>(first, last, international, stream, state, value, __func__);
+}
+
+GuestLocale::InputIterator APS5_VABI LibcInternalCharMoneyGetString_nid_no_patch(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, bool international, GuestLocale::IosBase* stream, std::int32_t* state, GuestLocale::String* value) {
+    return DoGetString<char>(first, last, international, stream, state, value, __func__);
+}
+
+GuestLocale::OutputIterator APS5_VABI LibcInternalCharMoneyPutLongDouble_nid_no_patch(const GuestLocale::Facet*, GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, char fill, long double value) {
+    return DoPutLongDouble<char>(out, international, stream, fill, value, __func__);
+}
+
+GuestLocale::OutputIterator APS5_VABI LibcInternalCharMoneyPutString_nid_no_patch(const GuestLocale::Facet*, GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, char fill, const GuestLocale::String* value) {
+    return DoPutString<char>(out, international, stream, fill, value, __func__);
+}
 }
