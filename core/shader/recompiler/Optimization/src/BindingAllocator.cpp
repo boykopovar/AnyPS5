@@ -71,7 +71,7 @@ bool usesGds(const IrProgram& program) {
 
 }
 
-BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const BindingLayout& layout, bool registrationModules, bool stencilReplay, bool runtimeDescriptorHeaps) const {
+BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const BindingLayout& layout, bool registrationModules, bool stencilReplay, bool runtimeDescriptorHeaps, bool bindlessTables) const {
     IrProgramMetadata& metadata = program.Metadata();
     if (!metadata.shaderInfoComplete || metadata.bindingLayoutComplete) {
         fail(metadata.shaderInfoComplete ? "shader binding layout failed: binding layout already allocated"
@@ -190,8 +190,8 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
     if (!program.Resources().srtReads.empty()) {
         addBinding(next, DescriptorBindingKind::FlattenedSrt);
     }
-    const bool imageTables = std::ranges::any_of(info.images, [](const ImageResource& image) { return image.table != NoTable; });
-    const bool samplerTables = std::ranges::any_of(info.samplers, [](const SamplerResource& sampler) { return sampler.table != NoTable; });
+    const bool imageTables = !bindlessTables && std::ranges::any_of(info.images, [](const ImageResource& image) { return image.table != NoTable; });
+    const bool samplerTables = !bindlessTables && std::ranges::any_of(info.samplers, [](const SamplerResource& sampler) { return sampler.table != NoTable; });
     if (samplerTables) {
         addBinding(next, DescriptorBindingKind::SamplerTable);
     }
@@ -201,7 +201,7 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
     if (imageTables) {
         addBinding(next, DescriptorBindingKind::ImageTable);
     }
-    if (std::ranges::any_of(info.images, [](const ImageResource& image) { return image.table != NoTable && image.resourceClass == ImageResourceClass::Storage && image.tableOperation == TableOperation::Supported; })) {
+    if (!bindlessTables && std::ranges::any_of(info.images, [](const ImageResource& image) { return image.table != NoTable && image.resourceClass == ImageResourceClass::Storage && image.tableOperation == TableOperation::Supported; })) {
         addBinding(next, DescriptorBindingKind::ImageStorageTable);
     }
 
