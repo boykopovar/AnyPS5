@@ -8931,6 +8931,7 @@ void verifyPointerChainImageTable() {
 #endif
     store(links[1].data() + 4u, address(descriptors[1].data()));
 
+    const bool layoutOnlyEnabled = std::getenv("APS5_NO_BINDLESS_UNREAD_TABLES") == nullptr;
     const auto bindlessBefore = ResourceMaterializer::TableReuse();
     auto bindlessRequest = request;
     bindlessRequest.target.bindlessImages = true;
@@ -8938,14 +8939,14 @@ void verifyPointerChainImageTable() {
     const auto bindlessAfter = ResourceMaterializer::TableReuse();
     const auto& bindlessTables = bindless.capture->snapshot.tables;
     const auto& bindlessSnapshot = bindlessTables.tables.at(0);
-    require(bindless.result && bindless.result->bindlessHeap && bindlessTables.layoutOnly && bindlessSnapshot.layoutOnly && !bindlessSnapshot.lazyLinear, "pointer chain image table: the bindless layout-only column is wrong");
-    require(bindlessAfter.wordsRead == bindlessBefore.wordsRead, "pointer chain image table: the bindless layout-only column read descriptor words");
+    require(bindless.result && bindless.result->bindlessHeap && bindlessTables.layoutOnly == layoutOnlyEnabled && bindlessSnapshot.layoutOnly == layoutOnlyEnabled && !bindlessSnapshot.lazyLinear, "pointer chain image table: the bindless layout-only column is wrong");
+    require(!layoutOnlyEnabled || bindlessAfter.wordsRead == bindlessBefore.wordsRead, "pointer chain image table: the bindless layout-only column read descriptor words");
     require(bindlessSnapshot.keys == snapshot.keys && bindlessSnapshot.records == snapshot.records && bindlessSnapshot.addresses == snapshot.addresses, "pointer chain image table: the bindless layout-only column changed the record addresses");
     require(std::all_of(bindlessSnapshot.codes.begin(), bindlessSnapshot.codes.begin() + 3, [](std::uint32_t code) { return (code & Abi::PoisonFlag) == 0u; }) && bindlessSnapshot.codes[3] == snapshot.codes[3] && bindlessSnapshot.codes[4] == snapshot.codes[4] && bindlessSnapshot.codes[255] == snapshot.codes[255], "pointer chain image table: the bindless layout-only column changed the poison codes");
     require(bindlessTables.ranges == tables.ranges && bindless.result->imageTableRanges == compiled.result->imageTableRanges, "pointer chain image table: the bindless layout-only column changed the table ranges");
     for (std::uint32_t record = 0; record < 3u; record++) {
         require(TableCovered(bindless.regions, links[record].data() + 4u, 8u), "pointer chain image table: the bindless layout-only capture misses a link of the chain");
-        require(!TableCovered(bindless.regions, descriptors[record].data() + 8u, 32u), "pointer chain image table: the bindless layout-only column captured descriptor words");
+        require(!layoutOnlyEnabled || !TableCovered(bindless.regions, descriptors[record].data() + 8u, 32u), "pointer chain image table: the bindless layout-only column captured descriptor words");
     }
     require(bindless.result->bindlessTables.size() == 3u, "pointer chain image table: the bindless layout-only column did not register one table per descriptor");
     for (std::uint32_t record = 0; record < 3u; record++) {
@@ -8960,7 +8961,7 @@ void verifyPointerChainImageTable() {
     aliasedBindlessRequest.target.bindlessImages = true;
     const auto aliasedBindless = CompileTable(aliasedBindlessRequest);
     const auto& aliasedBindlessSnapshot = aliasedBindless.capture->snapshot.tables.tables.at(0);
-    require(aliasedBindless.capture->snapshot.tables.layoutOnly && aliasedBindlessSnapshot.layoutOnly && aliasedBindlessSnapshot.addresses == aliasedSnapshot.addresses, "pointer chain image table: the bindless layout-only column lost the address of an aliased pointer record");
+    require(aliasedBindless.capture->snapshot.tables.layoutOnly == layoutOnlyEnabled && aliasedBindlessSnapshot.layoutOnly == layoutOnlyEnabled && aliasedBindlessSnapshot.addresses == aliasedSnapshot.addresses, "pointer chain image table: the bindless layout-only column lost the address of an aliased pointer record");
     store(records.data() + 2u * 4u + 2u, address(links[2].data()));
 
     auto phiCode = code;
@@ -9121,6 +9122,65 @@ void verifyBindlessLazyTableColumns() {
         require(std::all_of(fallbackImage.codes.begin(), fallbackImage.codes.begin() + 3, [](std::uint32_t code) { return (code & Abi::PoisonFlag) == 0u; }) && fallbackImage.codes[3] != fallbackImage.codes[0] && (fallbackImage.words.at(fallbackImage.codes[3]).availableDwordMask & 0xfu) != 0xfu, "bindless lazy tables: the fallback layout walk did not keep the partial descriptor");
         require(fallbackCompiled.result->bindlessTables.size() == 1u && fallbackCompiled.result->bindlessTables[0].base == static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(table.data())) + 36u && fallbackCompiled.result->bindlessTables[0].records == 3u && fallbackCompiled.result->bindlessTables[0].stride == 48u && fallbackCompiled.result->bindlessTables[0].dwords == 4u, "bindless lazy tables: the fallback layout walk produced the wrong bindless registration");
     }
+}
+
+void verifyBindlessLazyLayoutFallbacks() {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    if (std::getenv("APS5_NO_BINDLESS_UNREAD_TABLES") != nullptr) return;
+    static TableTexture textures[2];
+    alignas(4096) static TableGuest guest;
+    auto& heap = guest.heap;
+    std::fill(heap.begin(), heap.end(), std::array<std::uint32_t, 8>{});
+    heap[0] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    heap[1] = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+    heap[2] = heap[1];
+    heap[3] = heap[0];
+    guest.materials = {{{0u, 1u, 0u, 0u}, {0u, 0u, 0u, 0u}, {0u, 3u, 0u, 0u}}};
+    FillTableSrt(guest, heap.data(), 32u, 4u);
+    const auto userData = TableUserData(guest);
+    auto request = TableRequest(TableMaterialCode, userData);
+    request.target.bindlessImages = true;
+    const auto compiled = CompileTable(request);
+    const auto& tables = compiled.capture->snapshot.tables;
+    const auto& snapshot = tables.tables.at(0);
+    const auto outside = Abi::PoisonCode(static_cast<std::uint32_t>(Abi::PoisonReason::OutsideDomain));
+    require(compiled.result && compiled.result->bindlessHeap && tables.layoutOnly && snapshot.layoutOnly && !snapshot.lazyLinear, "bindless lazy layouts: a narrowed table did not fall back to the generic layout walk");
+    require(snapshot.keys == 4u && snapshot.codes.size() == 4u && snapshot.codes[2] == outside && (snapshot.codes[0] & Abi::PoisonFlag) == 0u && (snapshot.codes[1] & Abi::PoisonFlag) == 0u && (snapshot.codes[3] & Abi::PoisonFlag) == 0u, "bindless lazy layouts: the narrowed fallback lost an OutsideDomain poison code");
+    require(compiled.result->bindlessTables.size() == 2u && compiled.result->bindlessTables[0].base == static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(heap.data())) && compiled.result->bindlessTables[0].records == 2u && compiled.result->bindlessTables[0].stride == 32u && compiled.result->bindlessTables[1].base == static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(heap.data() + 3u)) && compiled.result->bindlessTables[1].records == 1u && compiled.result->bindlessTables[1].stride == 32u, "bindless lazy layouts: the narrowed fallback produced the wrong bindless registration runs");
+    struct alignas(4096) SplitPageTable {
+        std::array<std::byte, 0xFC0> head{};
+        std::array<std::array<std::uint32_t, 8>, 4> table{};
+    };
+    static SplitPageTable split;
+    alignas(4096) static TableGuest splitGuest;
+    for (std::uint32_t record = 0; record < split.table.size(); ++record) {
+        const auto image = TableT(textures[record & 1u].bytes.data(), record & 1u ? TableFormat32UInt : TableFormat8888UNorm, TableType2D);
+        std::copy(image.begin(), image.end(), split.table[record].begin());
+    }
+    FillTableSrt(splitGuest, split.table.data(), 32u, 4u);
+    const auto tableAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(split.table.data()));
+    const auto splitUserData = TableUserData(splitGuest);
+    const std::array<MemoryRegion, 4> regions{{
+        {reinterpret_cast<std::uintptr_t>(splitGuest.srt.data()), std::as_bytes(std::span(splitGuest.srt))},
+        {reinterpret_cast<std::uintptr_t>(splitGuest.materials.data()), std::as_bytes(std::span(splitGuest.materials))},
+        {reinterpret_cast<std::uintptr_t>(splitGuest.output.data()), std::as_bytes(std::span(splitGuest.output))},
+        {tableAddress, std::as_bytes(std::span(split.table.data(), 2u))},
+    }};
+    auto splitRequest = TableRequest(TableWholeCode, splitUserData);
+    splitRequest.target.bindlessImages = true;
+    splitRequest.context.memory = regions;
+    RequestMemoryView view(regions);
+    const auto firstCapture = CaptureResources(splitRequest, view.MakeRuntime(splitUserData, splitRequest.shader.codeAddress));
+    const auto& firstColumn = firstCapture->snapshot.tables.tables.at(0);
+    const auto unmapped = Abi::PoisonCode(static_cast<std::uint32_t>(Abi::PoisonReason::Unmapped));
+    require(firstCapture->snapshot.tables.layoutOnly && firstColumn.layoutOnly && !firstColumn.lazyLinear && firstColumn.keys == 4u && firstColumn.codes[0] != unmapped && firstColumn.codes[1] != unmapped && firstColumn.codes[2] == unmapped && firstColumn.codes[3] == unmapped, "bindless lazy layouts: a span crossing an inaccessible page did not fall back to the generic layout walk");
+    const auto first = Recompile(splitRequest, *firstCapture);
+    const auto secondCapture = CaptureResources(splitRequest, view.MakeRuntime(splitUserData, splitRequest.shader.codeAddress));
+    const auto& secondColumn = secondCapture->snapshot.tables.tables.at(0);
+    const auto second = Recompile(splitRequest, *secondCapture);
+    require(secondCapture->snapshot.tables.layoutOnly && secondColumn.layoutOnly && !secondColumn.lazyLinear && secondColumn.codes == firstColumn.codes, "bindless lazy layouts: a repeated span crossing an inaccessible page reused a generic layout memo as a lazy linear one");
+    require(second->bindlessTables.size() == 1u && second->bindlessTables[0].base == tableAddress && second->bindlessTables[0].records == 2u && second->bindlessTables[0].stride == 32u && second->bindlessTables[0].dwords == 8u, "bindless lazy layouts: the repeated inaccessible span registered unmapped records");
 }
 
 void verifyPointerHopRuntimeHeap() {
@@ -18373,11 +18433,13 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--bindless-lazy") {
             verifyBindlessLazyTableColumns();
             verifyBindlessSharedPageAccess();
+            verifyBindlessLazyLayoutFallbacks();
             std::cout << "Bindless lazy table columns passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--bindless") {
             verifyBindlessLazyTableColumns();
+            verifyBindlessLazyLayoutFallbacks();
             verifyImageTableKeys();
             verifyImageTables();
             verifyImageTableKeyWrittenAtRunTime();

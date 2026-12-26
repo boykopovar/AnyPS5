@@ -714,6 +714,7 @@ struct LayoutMemo {
     ColumnContents contents;
     std::uint64_t low = 0;
     std::uint64_t high = 0;
+    bool lazyLinear = false;
 
     std::size_t Footprint() const {
         return (pages.size() + words.size() + outside.size()) * 3u + contents.codes.size() + contents.words.size() * 9u + contents.readRanges.size() * 4u;
@@ -1749,6 +1750,7 @@ private:
     bool LazyLinearColumn(const TableColumn& column, const ColumnRecords& records) const {
         if (!BindlessLazy() || !BindlessLayoutOnly() || column.address || column.indirect || column.selected || column.buffer || column.dynamic || column.pointerKeyed) return false;
         if (!column.pointerHops.empty() || !column.pointerChases.empty() || column.foldedCarry != 0u || records.nested) return false;
+        if (records.narrowed && std::any_of(records.states.begin(), records.states.end(), [](RecordState state) { return state != RecordState::Read; })) return false;
         if (column.stride == 0u || (column.stride & 3u) != 0u || (column.addend & 3u) != 0u || (column.offset & 3u) != 0u) return false;
         if (column.dwordCount == 0u || column.dwordCount > 8u || column.stride < column.dwordCount * 4u) return false;
         if (records.keys == 0u || records.size == 0u || records.records < records.keys) return false;
@@ -1763,7 +1765,7 @@ private:
         const bool memoized = TableSnapshotReuse();
         const auto key = KeyOf(column, records);
         const std::vector<std::uint64_t> outside;
-        if (memoized && ReuseLayout(key, records, outside)) return true;
+        if (memoized && ReuseLayout(key, records, outside, true)) return true;
         const auto firstOffset = static_cast<std::uint64_t>(column.addend) + column.offset;
         const auto lastOffset = firstOffset + static_cast<std::uint64_t>(records.keys - 1u) * column.stride + static_cast<std::uint64_t>(column.dwordCount) * sizeof(std::uint32_t);
         const auto first = records.base + firstOffset;
@@ -1784,7 +1786,7 @@ private:
         value.availableDwordMask = static_cast<std::uint8_t>((1u << column.dwordCount) - 1u);
         records.contents.words = SharedValues<DescriptorValue>(std::vector<DescriptorValue>{value});
         records.sealed = true;
-        if (memoized) RememberLayout(key, records, std::move(checks), std::vector<std::uint64_t>{}, 0u, 0u);
+        if (memoized) RememberLayout(key, records, true, std::move(checks), std::vector<std::uint64_t>{}, 0u, 0u);
         return true;
     }
 
@@ -1813,7 +1815,7 @@ private:
                 if (records.states[record] == RecordState::OutsideDomain) outside[record / 64u] |= std::uint64_t{1} << (record % 64u);
             }
         }
-        if (memoized && ReuseLayout(key, records, outside)) return;
+        if (memoized && ReuseLayout(key, records, outside, false)) return;
         LayoutChecks checks;
         const auto walk = WalkColumn(column, records, &checks);
         IndexRecords(column, records, walk, nullptr);
@@ -1821,7 +1823,7 @@ private:
         if (ranged) tables.ranges.emplace_back(walk.low, walk.high - walk.low);
         MergeReadRanges(records);
         Seal(records);
-        if (memoized) RememberLayout(key, records, std::move(checks), std::move(outside), ranged ? walk.low : 0u, ranged ? walk.high : 0u);
+        if (memoized) RememberLayout(key, records, false, std::move(checks), std::move(outside), ranged ? walk.low : 0u, ranged ? walk.high : 0u);
     }
 
     bool LayoutHolds(const LayoutMemo& memo) {
@@ -1842,11 +1844,12 @@ private:
         return true;
     }
 
-    bool ReuseLayout(const ColumnKey& key, ColumnRecords& records, const std::vector<std::uint64_t>& outside) {
+    bool ReuseLayout(const ColumnKey& key, ColumnRecords& records, const std::vector<std::uint64_t>& outside, bool lazyLinear) {
         auto& memos = LayoutMemos();
-        const auto found = std::find_if(memos.begin(), memos.end(), [&](const LayoutMemo& entry) { return entry.key == key && entry.outside == outside; });
+        const auto found = std::find_if(memos.begin(), memos.end(), [&](const LayoutMemo& entry) { return entry.key == key && entry.outside == outside && entry.lazyLinear == lazyLinear; });
         if (found == memos.end() || !LayoutHolds(*found)) return false;
         records.contents = found->contents;
+        records.lazyLinear = found->lazyLinear;
         records.sealed = true;
         if (found->low < found->high) tables.ranges.emplace_back(found->low, found->high - found->low);
         tableCounters().layoutReused.fetch_add(1, std::memory_order_relaxed);
@@ -1855,9 +1858,9 @@ private:
         return true;
     }
 
-    void RememberLayout(const ColumnKey& key, const ColumnRecords& records, LayoutChecks&& checks, std::vector<std::uint64_t>&& outside, std::uint64_t low, std::uint64_t high) {
+    void RememberLayout(const ColumnKey& key, const ColumnRecords& records, bool lazyLinear, LayoutChecks&& checks, std::vector<std::uint64_t>&& outside, std::uint64_t low, std::uint64_t high) {
         auto& memos = LayoutMemos();
-        auto found = std::find_if(memos.begin(), memos.end(), [&](const LayoutMemo& entry) { return entry.key == key && entry.outside == outside; });
+        auto found = std::find_if(memos.begin(), memos.end(), [&](const LayoutMemo& entry) { return entry.key == key && entry.outside == outside && entry.lazyLinear == lazyLinear; });
         if (found == memos.end()) found = memos.emplace(memos.end());
         std::sort(checks.pages.begin(), checks.pages.end());
         checks.pages.erase(std::unique(checks.pages.begin(), checks.pages.end()), checks.pages.end());
@@ -1870,6 +1873,7 @@ private:
         found->contents = records.contents;
         found->low = low;
         found->high = high;
+        found->lazyLinear = lazyLinear;
         if (found->Footprint() > ColumnMemoWords) {
             memos.erase(found);
             return;
