@@ -39,6 +39,45 @@ static int SetOption(int socket, int level, int option, const void* value, std::
     return result;
 }
 
+static void CheckIgnoredOptions(int stream, int datagram) {
+    struct Case {
+        int option;
+        int value;
+        int error;
+    };
+    constexpr int level = 0xffff;
+    constexpr int fault = 14;
+    constexpr int invalid = 22;
+    constexpr std::array cases{Case{0x20000, 1, 0}, Case{0x20000, -1, 0}, Case{0x20000, 0, 0}, Case{0x20000, 4, 0}, Case{0x20000, 0x100, 0},
+        Case{0x1108, 1, 0}, Case{0x1108, -1, 0}, Case{0x1108, 0, 0}, Case{0x1108, 4, 0}, Case{0x1108, 0x100, 0},
+        Case{0x1201, 1, 0}, Case{0x1201, -1, 0}, Case{0x1201, 0, 0}, Case{0x1201, 4, 0}, Case{0x1201, 0x100, invalid},
+        Case{0x1202, 1, 0}, Case{0x1202, -1, 0}, Case{0x1202, 0, 0}, Case{0x1202, 4, 0}, Case{0x1202, 0x100, 0},
+        Case{0x1203, 1, 0}, Case{0x1203, 4, 0}, Case{0x1203, -1, invalid}, Case{0x1203, 0, invalid}, Case{0x1203, 0x100, invalid},
+        Case{0x1017, 1, 0}};
+    for (const auto& item : cases) {
+        const int result = SetOption(stream, level, item.option, &item.value, sizeof(item.value));
+        if (item.error == 0) Require(result == 0);
+        else RequireError(result, item.error);
+    }
+    const std::array<int, 2> pair{1, 0};
+    for (const int option : {0x20000, 0x1108, 0x1201, 0x1202, 0x1203}) {
+        Require(SetOption(stream, level, option, pair.data(), sizeof(pair)) == 0);
+        RequireError(SetOption(stream, level, option, nullptr, sizeof(int)), fault);
+        RequireError(SetOption(stream, level, option, pair.data(), 0), invalid);
+        RequireError(SetOption(stream, level, option, nullptr, 0), invalid);
+        for (const std::uint32_t length : {1u, 2u, 3u}) {
+            const int result = SetOption(stream, level, option, pair.data(), length);
+            if (option == 0x1202) Require(result == 0);
+            else RequireError(result, invalid);
+        }
+    }
+    for (const int option : {0x1017, 0x1202}) {
+        Require(SetOption(datagram, level, option, pair.data(), sizeof(int)) == 0);
+        RequireError(SetOption(datagram, level, option, pair.data(), 0), invalid);
+        RequireError(SetOption(datagram, level, option, nullptr, 0), invalid);
+    }
+}
+
 int main() {
     constexpr int socketLevel = 0xffff;
     constexpr int fault = 14;
@@ -201,6 +240,7 @@ int main() {
         const std::array<int, 2> value{one, 0};
         Require(SetOption(stream, socketLevel, option, value.data(), sizeof(value)) == 0);
     }
+    CheckIgnoredOptions(stream, datagram);
     RequireError(SetOption(stream, socketLevel, 4, unmapped, sizeof(one)), fault);
     RequireError(SetOption(stream, socketLevel, 4, unmapped, 0), invalid);
     RequireError(SetOption(stream, socketLevel, 0x7777, unmapped, sizeof(one)), noOption);

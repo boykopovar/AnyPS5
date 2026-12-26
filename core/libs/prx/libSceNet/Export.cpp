@@ -229,6 +229,11 @@ constexpr int NET_SO_BROADCAST = 0x20;
 constexpr int NET_SO_LINGER = 0x80;
 constexpr int NET_SO_ONESBCAST = 0x10000;
 constexpr int NET_SO_USECRYPTO = 0x20000;
+constexpr int NET_SO_OPTION_1017 = 0x1017;
+constexpr int NET_SO_OPTION_1108 = 0x1108;
+constexpr int NET_SO_POLICY = 0x1201;
+constexpr int NET_SO_OPTION_1202 = 0x1202;
+constexpr int NET_SO_OPTION_1203 = 0x1203;
 constexpr int NET_SO_USESIGNATURE = 0x40000;
 constexpr int NET_SO_OOBINLINE = 0x100;
 constexpr int NET_SO_SNDBUF = 0x1001;
@@ -254,6 +259,22 @@ bool KeptSocketOption(int option) {
 }
 
 bool WriteOnlySocketOption(int option) { return option == 0x4000 || option == 0x8000; }
+
+int IgnoredSocketOptionError(int family, int type, int option, int value) {
+    if (family != NET_AF_INET || (type != NET_SOCK_STREAM && type != NET_SOCK_DGRAM)) return NET_EOPNOTSUPP;
+    if (option == NET_SO_OPTION_1017) return value == 1 ? 0 : NET_EOPNOTSUPP;
+    if (type == NET_SOCK_DGRAM) return NET_EOPNOTSUPP;
+    switch (option) {
+        case NET_SO_USECRYPTO: case NET_SO_OPTION_1108: return 0;
+        case NET_SO_POLICY:
+            if (value == 0x100) return NET_EINVAL;
+            return value == -1 || value == 0 || value == 1 || value == 4 ? 0 : NET_EOPNOTSUPP;
+        case NET_SO_OPTION_1203:
+            if (value == -1 || value == 0 || value == 0x100) return NET_EINVAL;
+            return value == 1 || value == 4 ? 0 : NET_EOPNOTSUPP;
+        default: return NET_EOPNOTSUPP;
+    }
+}
 
 bool RawProtocolEntry(int family, int protocol) {
     if (family == NET_AF_INET6) {
@@ -2972,6 +2993,15 @@ int APS5_VABI sceNetSetsockopt(int s, int level, int optname, const void* optval
             socket.family, socket.type, optname, optval, optlen);
         return error == 0 ? 0 : fail(error);
     }
+    if (optname == NET_SO_OPTION_1202) {
+        const bool stream = socket.family == NET_AF_INET && socket.guestType == NET_SOCK_STREAM;
+        const bool datagram = socket.family == NET_AF_INET && socket.guestType == NET_SOCK_DGRAM;
+        const std::size_t shortest = stream ? 1 : sizeof(int);
+        int ignored = 0;
+        if (optlen < shortest) return fail(NET_EINVAL);
+        if (!GuestCopyIn_nid_no_patch(&ignored, optval, shortest)) return fail(NET_EFAULT);
+        return stream || datagram ? 0 : fail(NET_EOPNOTSUPP);
+    }
     optname = timeout_option(optname);
     if (!optval || optlen < sizeof(int)) return fail(NET_EINVAL);
     if (optname == NET_SO_LINGER) {
@@ -3036,7 +3066,8 @@ int APS5_VABI sceNetSetsockopt(int s, int level, int optname, const void* optval
     } else if (optname == NET_SO_ONESBCAST) {
     } else if ((optname == NET_SO_USECRYPTO || optname == NET_SO_USESIGNATURE) && IsPeerSocket(socket)) {
     } else {
-        return fail(NET_EOPNOTSUPP);
+        const int error = IgnoredSocketOptionError(socket.family, socket.guestType, optname, value);
+        return error == 0 ? 0 : fail(error);
     }
     std::lock_guard lk(g_mutex);
     auto it = g_socks.find(s);
