@@ -108,7 +108,7 @@ jobs:
         run: >-
           python3 tools/sanitizer_report.py build/ctest.xml --title "ASan and UBSan"
           --known .github/sanitizer-known-failures.txt --sanitizer address --sanitizer undefined
-          --summary "$GITHUB_STEP_SUMMARY"
+          --summary "$GITHUB_STEP_SUMMARY" --json > build/sanitizer-report.json
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
@@ -116,4 +116,5 @@ jobs:
           path: |
             build/ctest.log
             build/ctest.xml
+            build/sanitizer-report.json
           if-no-files-found: ignore
