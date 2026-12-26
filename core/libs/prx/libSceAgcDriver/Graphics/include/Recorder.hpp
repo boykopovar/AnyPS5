@@ -477,6 +477,7 @@ public:
     void CountSamples();
     bool CountingSamples() const { return countingSamples; }
     bool CountsSamplesInSegments() const { return segmentMode(); }
+    bool CountsDraw(bool enabled) const { return countingSamples && (enabled || !segmentMode()); }
     bool RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress record, VkDeviceAddress arguments, std::span<const std::uint32_t, 10> rules);
     bool RecordChangedCopy(VkCommandBuffer commands, VkDeviceAddress result, VkDeviceAddress snapshot, VkDeviceAddress target, std::uint32_t dwords, VkDeviceAddress counter = 0);
     struct BoundWords {
@@ -486,7 +487,7 @@ public:
     bool RecordBoundChangedCopy(VkCommandBuffer commands, BoundWords result, BoundWords snapshot, BoundWords target, std::uint32_t dwords, VkBuffer counter = VK_NULL_HANDLE);
     std::uint64_t SamplesTotal();
     bool DumpSamples(VkDeviceAddress target, std::uint64_t address = 0, std::uint32_t blocks = 0xffffu);
-    void NoteSampledDraw(VkCommandBuffer commands);
+    void NoteSampledDraw(VkCommandBuffer commands, bool counted = true);
     void NoteDrawTraceToken(std::uint64_t token) noexcept;
     void NoteFaultToken(AgcDriver::FaultToken token) noexcept;
     bool QueuesSampleDumps() const;

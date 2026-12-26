@@ -136,7 +136,7 @@ void EquivalentSpecializationsSharePipeline(AgcDriver::VulkanDevice& device) {
                   : "the two dispatches did not specialize the same compiled variant with different inputs");
     const auto created = device.ComputePipelinesCreated() - before;
     Require(created == 1u, "equivalent specializations created " + std::to_string(created) + " native compute pipelines, expected one");
-    Require(first->spirv.data() == second->spirv.data() && first->Identity() == second->Identity(),
+    Require(first->spirv.Words().data() == second->spirv.Words().data() && first->Identity() == second->Identity(),
             "equivalent specializations produced different modules or pipeline identities");
     std::printf("both dispatches wrote the expected data and created one native compute pipeline (dword 3 %s): %s\n", word3 ? "at run time" : "a constant",
                 word3 ? "one specialization" : "two equivalent specializations");
