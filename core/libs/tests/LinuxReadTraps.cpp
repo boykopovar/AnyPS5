@@ -1,5 +1,6 @@
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include <atomic>
+#include <chrono>
 #include <csetjmp>
 #include <csignal>
 #include <cstdint>
@@ -327,6 +328,48 @@ void CheckRaised() {
     Require(vectorOnStack != 0, "a signal raised while a thread waits for a trapped page does not find the thread's vector registers on its stack");
 }
 
+void LeaveWaitAtOnce(int) {
+    raiseHandled.store(true, std::memory_order_release);
+    siglongjmp(beforeRead, 1);
+}
+
+constexpr auto ResolverDeadline = std::chrono::seconds(10);
+
+bool LeavesWait(const Region& region, std::size_t page) {
+    resolving.store(false, std::memory_order_release);
+    raiseHandled.store(false, std::memory_order_release);
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(page), region.page), "a read-write page was not trapped");
+    const auto reader = pthread_self();
+    std::thread raiser([reader] {
+        const auto deadline = std::chrono::steady_clock::now() + ResolverDeadline;
+        while (!resolving.load(std::memory_order_acquire)) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                std::fputs("a read of a trapped page never reached the resolver after signal handlers had left earlier waits\n", stderr);
+                std::_Exit(1);
+            }
+            std::this_thread::yield();
+        }
+        pthread_kill(reader, SIGUSR1);
+    });
+    const bool left = sigsetjmp(beforeRead, 1) != 0;
+    if (!left) static_cast<void>(static_cast<volatile std::uint8_t*>(region.base)[page * region.page]);
+    raiser.join();
+    while (resolved.load(std::memory_order_acquire) <= page) std::this_thread::yield();
+    return left;
+}
+
+void CheckLeftRepeatedly() {
+    constexpr std::size_t LeftWaits = 64;
+    struct sigaction leave{};
+    leave.sa_handler = LeaveWaitAtOnce;
+    Require(sigaction(SIGUSR1, &leave, nullptr) == 0, "cannot install the raise handler");
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&ResolveAfterRaise), "cannot set the read trap resolver");
+    Region region(LeftWaits + 1);
+    for (std::size_t page = 0; page < LeftWaits; ++page) Require(LeavesWait(region, page), "the raise handler did not leave the wait for a trapped page");
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(LeftWaits), region.page), "a read-write page was not trapped");
+    Require(region.ReadFromThread(LeftWaits * region.page) == Stored, "a read of a trapped page did not wait for the resolver");
+}
+
 void CheckTrapped() {
     Region region(4);
     std::size_t trapped = 0;
@@ -455,7 +498,7 @@ extern "C" int sigaction(int signal, const struct sigaction* action, struct siga
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected trap, release, protect, host, unknown, unregister, threads, holder, replaced, installed, raised, left, trapped, generation, untrapped or remap");
+        Require(argc == 2, "expected trap, release, protect, host, unknown, unregister, threads, holder, replaced, installed, raised, left, left_repeatedly, trapped, generation, untrapped or remap");
         if (!GuestWriteWatchAvailable_nid_postfix()) {
             std::puts("the userfaultfd write watch is not available");
             return Skipped;
@@ -476,6 +519,10 @@ int main(int argc, char** argv) {
         if (mode == "raised" || mode == "left") {
             leaveWait = mode == "left";
             CheckRaised();
+            return 0;
+        }
+        if (mode == "left_repeatedly") {
+            CheckLeftRepeatedly();
             return 0;
         }
         Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&Resolve), "cannot set the read trap resolver");

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <shared_mutex>
@@ -20,6 +21,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <linux/fs.h>
+#include <linux/futex.h>
 #include <linux/userfaultfd.h>
 #include <pthread.h>
 #include <sched.h>
@@ -746,41 +748,21 @@ public:
                 return ::mprotect(reinterpret_cast<void*>(page), PageBytes, PROT_READ | PROT_WRITE) == 0;
             }
         }
+        const auto request = requestResolver(page, self);
         if (interrupted == nullptr) {
-            awaitResolver(page, self);
+            awaitResolver(request);
             return true;
         }
         const auto stack = static_cast<std::uintptr_t>(interrupted->uc_mcontext.gregs[REG_RSP]);
         stack_t alternate{};
         ::sigaltstack(nullptr, &alternate);
         const auto alternateBegin = reinterpret_cast<std::uintptr_t>(alternate.ss_sp);
-        if ((alternate.ss_flags & SS_ONSTACK) != 0 && (stack <= alternateBegin || stack > alternateBegin + alternate.ss_size)) awaitOnStack(stack - RedZoneBytes, page, self, *interrupted, keep.saved);
+        if ((alternate.ss_flags & SS_ONSTACK) != 0 && (stack <= alternateBegin || stack > alternateBegin + alternate.ss_size)) awaitOnStack(stack - RedZoneBytes, request, *interrupted, keep.saved);
         sigset_t handling;
         ::pthread_sigmask(SIG_SETMASK, &interrupted->uc_sigmask, &handling);
-        awaitResolver(page, self);
+        awaitResolver(request);
         ::pthread_sigmask(SIG_SETMASK, &handling, nullptr);
         return true;
-    }
-
-    void awaitResolver(std::uintptr_t page, pid_t self) {
-        Slot* slot = nullptr;
-        while (slot == nullptr) {
-            for (auto& candidate : _slots) {
-                unsigned expected = Free;
-                if (candidate.state.compare_exchange_strong(expected, Claimed, std::memory_order_acq_rel)) {
-                    slot = &candidate;
-                    break;
-                }
-            }
-            if (slot == nullptr) sched_yield();
-        }
-        slot->page = page;
-        slot->thread.store(self, std::memory_order_release);
-        slot->state.store(Queued, std::memory_order_release);
-        sem_post(&_wake);
-        while (sem_wait(&slot->done) != 0) {}
-        slot->thread.store(0, std::memory_order_release);
-        slot->state.store(Free, std::memory_order_release);
     }
 
     bool Awaits(pid_t thread) const {
@@ -854,11 +836,51 @@ private:
     static constexpr std::size_t KernelContextBytes = offsetof(ucontext_t, uc_sigmask) + KernelSignals / 8;
     static constexpr std::uintptr_t FloatStateAlignment = 64;
 
+    enum SlotState : unsigned { Free, Claimed, Queued, Running };
+
+    struct Slot {
+        std::atomic<unsigned> state{Free};
+        std::atomic<pid_t> thread{0};
+        std::uintptr_t page = 0;
+        std::atomic<std::uint32_t> resolutions{0};
+    };
+
+    struct Request {
+        Slot* slot;
+        std::uint32_t resolutions;
+    };
+
+    Request requestResolver(std::uintptr_t page, pid_t thread) {
+        for (;;) {
+            for (auto& slot : _slots) {
+                unsigned expected = Free;
+                if (!slot.state.compare_exchange_strong(expected, Claimed, std::memory_order_acq_rel)) continue;
+                const Request request{&slot, slot.resolutions.load(std::memory_order_relaxed)};
+                slot.page = page;
+                slot.thread.store(thread, std::memory_order_release);
+                slot.state.store(Queued, std::memory_order_release);
+                sem_post(&_wake);
+                return request;
+            }
+            sched_yield();
+        }
+    }
+
+    static void awaitResolver(const Request& request) {
+        auto& resolutions = request.slot->resolutions;
+        while (resolutions.load(std::memory_order_acquire) == request.resolutions) ::syscall(SYS_futex, &resolutions, FUTEX_WAIT_PRIVATE, request.resolutions, nullptr, nullptr, 0);
+    }
+
+    static void finishRequest(Slot& slot) {
+        slot.thread.store(0, std::memory_order_release);
+        slot.resolutions.fetch_add(1, std::memory_order_release);
+        ::syscall(SYS_futex, &slot.resolutions, FUTEX_WAKE_PRIVATE, std::numeric_limits<int>::max(), nullptr, nullptr, 0);
+        slot.state.store(Free, std::memory_order_release);
+    }
+
     struct alignas(16) MovedFrame {
         ucontext_t context;
-        ReadTraps* traps;
-        std::uintptr_t page;
-        pid_t thread;
+        Request request;
         int savedErrno;
     };
 
@@ -868,16 +890,14 @@ private:
         return extension.magic1 == FP_XSTATE_MAGIC1 ? extension.extended_size : sizeof(*state);
     }
 
-    [[noreturn]] void awaitOnStack(std::uintptr_t stack, std::uintptr_t page, pid_t thread, const ucontext_t& interrupted, int savedErrno) {
+    [[noreturn]] static void awaitOnStack(std::uintptr_t stack, const Request& request, const ucontext_t& interrupted, int savedErrno) {
         const auto floatBytes = floatStateBytes(interrupted.uc_mcontext.fpregs);
         auto* floats = reinterpret_cast<_libc_fpstate*>((stack - floatBytes) & ~(FloatStateAlignment - 1));
         std::memcpy(floats, interrupted.uc_mcontext.fpregs, floatBytes);
         auto* frame = reinterpret_cast<MovedFrame*>(floats) - 1;
         std::memcpy(&frame->context, &interrupted, KernelContextBytes);
         frame->context.uc_mcontext.fpregs = floats;
-        frame->traps = this;
-        frame->page = page;
-        frame->thread = thread;
+        frame->request = request;
         frame->savedErrno = savedErrno;
         __asm__ __volatile__("movq %[frame], %%rsp\n\tcallq *%[run]" : : [frame] "D"(frame), [run] "r"(&ReadTraps::awaitInFrame) : "memory");
         __builtin_unreachable();
@@ -885,20 +905,11 @@ private:
 
     [[noreturn]] static void awaitInFrame(MovedFrame* frame) {
         ::pthread_sigmask(SIG_SETMASK, &frame->context.uc_sigmask, nullptr);
-        frame->traps->awaitResolver(frame->page, frame->thread);
+        awaitResolver(frame->request);
         errno = frame->savedErrno;
         __asm__ __volatile__("movq %[context], %%rsp\n\tsyscall" : : [context] "r"(&frame->context), "a"(SYS_rt_sigreturn) : "memory");
         __builtin_unreachable();
     }
-
-    enum SlotState : unsigned { Free, Claimed, Queued, Running, Done };
-
-    struct Slot {
-        std::atomic<unsigned> state{Free};
-        std::atomic<pid_t> thread{0};
-        std::uintptr_t page = 0;
-        sem_t done{};
-    };
 
     struct Trap {
         std::uintptr_t begin;
@@ -1013,8 +1024,6 @@ private:
 
     void start() {
         if (sem_init(&_wake, 0, 0) != 0) return;
-        for (auto& slot : _slots)
-            if (sem_init(&slot.done, 0, 0) != 0) return;
         pthread_t thread{};
         pthread_attr_t attributes;
         pthread_attr_init(&attributes);
@@ -1076,8 +1085,7 @@ private:
                 const auto page = slot.page;
                 waitForResolving(page, page + PageBytes);
                 resolve(page, page + PageBytes);
-                slot.state.store(Done, std::memory_order_release);
-                sem_post(&slot.done);
+                finishRequest(slot);
             }
         }
     }
