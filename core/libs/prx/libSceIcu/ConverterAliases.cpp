@@ -1,6 +1,7 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libc/include/General.hpp"
 #include "unicode/ucnv.h"
+#include "ucnv_io.h"
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -73,6 +74,35 @@ bool BeginStatus(std::int32_t* error, std::int32_t& initial, const char* caller)
     return true;
 }
 
+}
+
+extern "C" std::uint16_t APS5_VABI ucnv_io_countKnownConverters_nid_postfix(std::int32_t* error) {
+    std::int32_t initial = 0;
+    if (!BeginStatus(error, initial, __func__)) return 0;
+    UErrorCode status = U_ZERO_ERROR;
+    const auto count = ucnv_io_countKnownConverters(&status);
+    WriteStatus(error, status, initial, __func__);
+    return count;
+}
+
+extern "C" const char* APS5_VABI ucnv_io_getConverterName_nid_postfix(const char* alias, std::int8_t* containsOption,
+                                                                    std::int32_t* error) {
+    std::int32_t initial = 0;
+    if (!BeginStatus(error, initial, __func__)) return nullptr;
+    UErrorCode status = U_ZERO_ERROR;
+    ucnv_io_countKnownConverters(&status);
+    if (U_FAILURE(status)) {
+        WriteStatus(error, status, initial, __func__);
+        return nullptr;
+    }
+    std::string aliasCopy;
+    if (alias) aliasCopy = ReadAlias(alias, __func__);
+    UBool option = 0;
+    const auto* name = ucnv_io_getConverterName(alias ? aliasCopy.c_str() : nullptr, &option, &status);
+    WriteStatus(error, status, initial, __func__);
+    if (name && containsOption && !GuestCopyOut_nid_no_patch(containsOption, &option, sizeof(option)))
+        GuestFault_nid_no_patch(__func__);
+    return name;
 }
 
 extern "C" std::int32_t APS5_VABI ucnv_countAvailable_nid_postfix() {
