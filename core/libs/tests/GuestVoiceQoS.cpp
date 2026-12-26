@@ -257,6 +257,22 @@ int main(int argc, char** argv) {
     }
     std::int32_t exhaustedConnection = 123;
     Require(sceVoiceQoSConnect(&exhaustedConnection, local, remote) == limitReached && exhaustedConnection == -1);
+    const std::int32_t highSlot = connectionLimit - 1;
+    constexpr std::int32_t lowSlot = 2;
+    Require(sceVoiceQoSDisconnect(highSlot) == 0);
+    Require(sceVoiceQoSDisconnect(lowSlot) == 0);
+    std::int32_t reusedLow = -1;
+    std::int32_t reusedHigh = -1;
+    Require(sceVoiceQoSConnect(&reusedLow, local, remote) == 0 && reusedLow == lowSlot);
+    Require(sceVoiceQoSConnect(&reusedHigh, local, remote) == 0 && reusedHigh == highSlot);
+    for (const std::int32_t id : connectionIds) {
+        std::int32_t existingLocal = -1;
+        std::int32_t existingRemote = -1;
+        Require(sceVoiceQoSGetLocalEndpoint(id, &existingLocal) == 0 && existingLocal == local);
+        Require(sceVoiceQoSGetRemoteEndpoint(id, &existingRemote) == 0 && existingRemote == remote);
+    }
+    exhaustedConnection = 123;
+    Require(sceVoiceQoSConnect(&exhaustedConnection, local, remote) == limitReached && exhaustedConnection == -1);
 
     std::int32_t otherLocal = 12;
     Require(sceVoiceQoSCreateLocalEndpoint(&otherLocal, 1, 0, 0) == limitReached && otherLocal == -1);
