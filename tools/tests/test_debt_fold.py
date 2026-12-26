@@ -255,6 +255,25 @@ class FoldTests(unittest.TestCase):
                 self.assertIn(expected, error)
                 self.assertEqual(self.debt(), BASE)
 
+
+    def test_refuses_unconsumed_add_and_remove_text_without_changing_files(self):
+        cases = (
+            ("## remove [sceExampleA]\n\nstray prose\n", "changes/a.md:5: unconsumed text in 'remove' body"),
+            (f"## add Silent stubs\n\n- [sceExampleD]({LINK}) (libSceExample) - returns 0\nstray prose\n",
+             "changes/a.md:6: unconsumed text in 'add' body"),
+        )
+        for operation, expected in cases:
+            with self.subTest(operation=operation.splitlines()[0]):
+                self.fragment("a", f"# libSceExample\n\n{operation}")
+                fragment = self.root / "docs/dev/debt/changes/a.md"
+                before_fragment = fragment.read_bytes()
+                for options in (("--check",), ()):
+                    code, _, error = self.run_fold(*options)
+                    self.assertEqual(code, 1)
+                    self.assertIn(expected, error)
+                    self.assertEqual(self.debt(), BASE)
+                    self.assertEqual(fragment.read_bytes(), before_fragment)
+
     def test_refuses_the_same_entry_twice_in_one_fragment(self):
         changed = f"- [sceExampleA]({LINK}) (libSceExample) - returns 0, as the module does\n"
         self.fragment("a", f"# libSceExample\n\n## change [sceExampleA]\n\n{changed}\n"
