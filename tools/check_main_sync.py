@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -154,16 +155,26 @@ def report(repo, base, head):
     }
 
 
+def display_path(path):
+    if not any(unicodedata.category(char) in {"Cc", "Zl", "Zp"} for char in path):
+        return path
+    quoted = json.dumps(path, ensure_ascii=False)
+    for char in path:
+        if unicodedata.category(char) in {"Cc", "Zl", "Zp"}:
+            quoted = quoted.replace(char, f"\\u{ord(char):04x}")
+    return quoted
+
+
 def render(data):
     out = [f"{data['head']} is {data['ahead']} ahead and {data['behind']} behind {data['base']} (merge base {data['mergebase'][:9]})"]
     if data["conflicts"]:
         out.append(f"merge: CONFLICT in {len(data['conflicts'])} file(s)")
-        out += [f"  {name}" for name in data["conflicts"]]
+        out += [f"  {display_path(name)}" for name in data["conflicts"]]
     else:
         out.append("merge: clean")
     if data["shared"]:
         out.append(f"{len(data['shared'])} file(s) changed on both sides since the merge base:")
-        out += [f"  {name}" for name in data["shared"]]
+        out += [f"  {display_path(name)}" for name in data["shared"]]
         if data["pulls"]:
             out.append("merged pull requests that touched them: " + ", ".join(f"#{number}" for number in sorted(data["pulls"])))
     return "\n".join(out)
