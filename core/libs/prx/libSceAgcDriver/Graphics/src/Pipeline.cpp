@@ -410,6 +410,10 @@ void ValidateLineWidth(const Context& context, float width) {
     Require(granularity > 0.0f ? std::abs(steps - std::round(steps)) <= 1.0e-3f : width == low, "a line polygon mode needs a width the device supports: " + describe() + " is not a whole number of granularity steps from the range's low end");
 }
 
+bool CountsSamplesInShader(const State& state, std::span<const CompiledShader> shaders) {
+    return state.countsSamples && ShadersCountSamples(shaders);
+}
+
 float LinePrimitiveWidth(const Context& context, float width) {
     if (width == 1.0f || !context.wideLines) return 1.0f;
     const auto low = context.limits.lineWidthRange[0];
@@ -997,6 +1001,7 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
     }
     appendKey(keys.fragmentShader, QuantizesDepth16(context, state));
     appendKey(keys.fragmentShader, SampleMaskAfterEarlyTests(context, state, shaders));
+    appendKey(keys.fragmentShader, CountsSamplesInShader(state, shaders));
     sampleKey(HostSampleMask(state));
     for (auto* key : {&keys.fragmentShader, &keys.fragmentOutput}) {
         appendKey(*key, context.sampleLocationSampleCounts);
@@ -1042,7 +1047,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
     overrideNoDepthTest = renderOverride.disableDepthTest;
     overrideDepthWrite = renderOverride.forceDepthWrite;
     const bool alternateAlpha = SplitsAlternateAlpha(state);
-    Require(!alternateAlpha || !ShadersCountSamples(shaders), "shader sample counting with a split second color channel is not implemented");
+    Require(!alternateAlpha || !CountsSamplesInShader(state, shaders), "shader sample counting with a split second color channel is not implemented");
     PerformanceTimer timing("Vulkan.GraphicsPipeline");
     for (const auto& color : state.colors) boundAttachments.push_back(color.partialWriteMask == 0u);
     if (state.depth) boundAttachments.push_back(true);
@@ -1100,6 +1105,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         const bool quantizeDepth16 = QuantizesDepth16(context, state);
         const bool maskAfterEarlyTests = SampleMaskAfterEarlyTests(context, state, shaders);
         Require(!quantizeDepth16 || !maskAfterEarlyTests, "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is not implemented on a 16-bit depth target with stencil that the device stores in another depth format");
+        const auto sampleCounter = context.shaderSampleCounter != nullptr && CountsSamplesInShader(state, shaders) ? context.shaderSampleCounter->DeviceAddress() : VkDeviceAddress{0};
         for (std::uint32_t i = 0; i < shaders.size(); ++i) {
             const auto& shader = *shaders[i].program;
             const bool fragment = shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment;
@@ -1115,7 +1121,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             stages[i].pName = "main";
             if (shaders[i].stage == ShaderRecompiler::ShaderStage::Mesh && context.meshWave32 && shader.hostSubgroupSize == 32u) stages[i].pNext = &meshSubgroup;
             if (shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment && context.pixelWave32 && shader.hostSubgroupSize == 32u) stages[i].pNext = &PixelWave32Subgroup;
-            specializations.emplace_back(shader, context.atomicLockTable, context.shaderSampleCounter != nullptr ? context.shaderSampleCounter->DeviceAddress() : 0u, state.meshLayerBase, state.meshLayerCount);
+            specializations.emplace_back(shader, context.atomicLockTable, sampleCounter, state.meshLayerBase, state.meshLayerCount);
             stages[i].pSpecializationInfo = specializations.back().Info();
         }
         if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && !shader.program->stencilReferences.empty(); })) {
@@ -1859,6 +1865,7 @@ std::size_t pipelineKey(std::vector<std::byte>& storage, const Context& context,
     }
     append(key, HostSampleMask(state));
     append(key, SampleMaskAfterEarlyTests(context, state, shaders));
+    append(key, CountsSamplesInShader(state, shaders));
     append(key, context.sampleLocationSampleCounts);
     append(key, context.sampleLocationGridSampleCounts);
     append(key, context.storageImageMultisample);

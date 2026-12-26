@@ -814,6 +814,7 @@ struct DescriptorBinding {
     ElementFlags samplerScaledUnnormalized;
     ElementFlags samplerIntegerBorder;
     ElementFlags samplerCoordinatesIgnored;
+    ElementFlags samplerAnisotropyScaled;
     ElementFlags imageUnnormalized;
     ElementFlags imageUnnormalizedBaseLevel;
     ElementFlags imageUnnormalizedScaled;
