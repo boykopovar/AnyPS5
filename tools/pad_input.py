@@ -240,5 +240,16 @@ def main(argv=None):
     return 0
 
 
+def cli(argv=None):
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    try:
+        return main(arguments)
+    except OSError as error:
+        path = error.filename2 or error.filename or (arguments[0] if arguments else "<command file>")
+        detail = error.strerror or str(error)
+        print(f"pad_input.py: failed to read or replace controller pulse file {path}: {detail}", file=sys.stderr)
+        return 2
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(cli())
