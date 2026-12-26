@@ -1,9 +1,11 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
+#include "prx/libkernel/Equeue/include/VnodeSetattr.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/File/include/RandomDevice.hpp"
+#include "prx/libkernel/File/include/SharedMemory.hpp"
 #include "prx/libkernel/Semaphore/include/Ksem.hpp"
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
 
@@ -12,6 +14,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -36,6 +40,7 @@
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -156,6 +161,12 @@ void VnodeWatch::Deliver(std::uint32_t hint) {
     }
     VnodeHint message{this, hint};
     owner->TriggerEvent(ident, EVFILT_VNODE, &message);
+}
+
+[[maybe_unused]] void DeliverAll(VnodeWatch& watch, const std::vector<std::uint32_t>& hints) {
+    for (const auto hint : hints) {
+        watch.Deliver(hint);
+    }
 }
 
 #ifdef _WIN32
@@ -287,6 +298,7 @@ struct HostWatch {
     HANDLE entries = INVALID_HANDLE_VALUE;
     HANDLE subdirectories = INVALID_HANDLE_VALUE;
     bool directory = false;
+    bool moved = false;
     Snapshot last;
 };
 
@@ -311,9 +323,24 @@ bool Signaled(HANDLE handle) {
     return handle != INVALID_HANDLE_VALUE && ::WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
 }
 
-void RunHostWatch(std::shared_ptr<VnodeWatch> watch, HostWatch host) {
+std::vector<std::uint32_t> CollectHints(HostWatch& host) {
+    Snapshot current = host.last;
+    if (!TakeSnapshot(host.target, current)) {
+        return {};
+    }
+    auto hints = SnapshotHints(host.last, current, host.directory);
+    host.moved = host.moved || current.path != host.last.path;
+    host.last = std::move(current);
+    return hints;
+}
+
+void ExpectLength(HostWatch& host, std::int64_t length) {
+    host.last.size = static_cast<std::uint64_t>(length);
+}
+
+void RunHostWatch(VnodeWatch& watch, HostWatch& host, std::mutex& mutex) {
     for (;;) {
-        std::vector<HANDLE> handles{watch->StopEvent()};
+        std::vector<HANDLE> handles{watch.StopEvent()};
         for (const HANDLE handle : {host.parent, host.entries, host.subdirectories}) {
             if (handle != INVALID_HANDLE_VALUE) {
                 handles.push_back(handle);
@@ -324,9 +351,9 @@ void RunHostWatch(std::shared_ptr<VnodeWatch> watch, HostWatch host) {
             break;
         }
         if (result == WAIT_FAILED) {
-            CloseHostWatch(host);
             throw std::runtime_error("EVFILT_VNODE: WaitForMultipleObjects failed, error=" + std::to_string(::GetLastError()));
         }
+        const std::scoped_lock lock(mutex);
         std::vector<std::uint32_t> hints;
         if (Signaled(host.entries)) {
             hints.push_back(NOTE_WRITE);
@@ -339,24 +366,49 @@ void RunHostWatch(std::shared_ptr<VnodeWatch> watch, HostWatch host) {
         if (Signaled(host.parent)) {
             ::FindNextChangeNotification(host.parent);
         }
-        Snapshot current = host.last;
-        if (TakeSnapshot(host.target, current)) {
-            for (const auto hint : SnapshotHints(host.last, current, host.directory)) {
-                hints.push_back(hint);
+        const auto changed = CollectHints(host);
+        hints.insert(hints.end(), changed.begin(), changed.end());
+        if (std::exchange(host.moved, false)) {
+            CloseChange(host.parent);
+            if (!IsDeleted(host.last)) {
+                host.parent = WatchParent(host.last.path);
             }
-            if (current.path != host.last.path) {
-                CloseChange(host.parent);
-                if (!IsDeleted(current)) {
-                    host.parent = WatchParent(current.path);
-                }
-            }
-            host.last = std::move(current);
         }
-        for (const auto hint : hints) {
-            watch->Deliver(hint);
-        }
+        DeliverAll(watch, hints);
     }
-    CloseHostWatch(host);
+}
+
+using FileId = std::pair<std::uint64_t, std::uint64_t>;
+
+std::optional<FileId> IdentifyHandle(HANDLE handle) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (handle == INVALID_HANDLE_VALUE || !::GetFileInformationByHandle(handle, &info)) {
+        return std::nullopt;
+    }
+    return FileId{info.dwVolumeSerialNumber, (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow};
+}
+
+std::optional<FileId> Identify(const HostWatch& host) {
+    return IdentifyHandle(host.target);
+}
+
+std::optional<FileId> Identify(const std::filesystem::path& path) {
+    std::error_code error;
+    const auto verbatim = NativeVerbatimPath_nid_no_patch(path, error);
+    const HANDLE handle = ::CreateFileW((error ? path : verbatim).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    const auto id = IdentifyHandle(handle);
+    if (handle != INVALID_HANDLE_VALUE) {
+        ::CloseHandle(handle);
+    }
+    return id;
+}
+
+std::optional<FileId> Identify(int descriptor) {
+    if (const auto directory = File::DirectoryDescriptorPath(descriptor)) {
+        return Identify(std::filesystem::path(*directory));
+    }
+    return IdentifyHandle(reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor)));
 }
 
 int OpenHostWatch(int descriptor, std::uint32_t notes, HostWatch& host) {
@@ -512,6 +564,7 @@ struct HostWatch {
     int target = -1;
     int entries = -1;
     bool directory = false;
+    bool ignored = false;
     struct stat last {};
 };
 
@@ -540,6 +593,9 @@ std::uint32_t AttributeHint(HostWatch& host) {
     } else if (current.st_nlink < host.last.st_nlink) {
         hint = host.directory && current.st_nlink != 0 ? NOTE_LINK : NOTE_DELETE;
     }
+    if (!host.directory) {
+        current.st_size = host.last.st_size;
+    }
     host.last = current;
     return hint;
 }
@@ -555,13 +611,20 @@ std::uint32_t ModifyHint(HostWatch& host) {
     } else if (current.st_size < host.last.st_size) {
         hint = NOTE_ATTRIB;
     }
+    if (!host.directory) {
+        current.st_nlink = host.last.st_nlink;
+    }
     host.last = current;
     return hint;
 }
 
 int ReadHostEvents(const HostWatch& host, std::vector<HostEvent>& events) {
+    int queued = 0;
+    if (::ioctl(host.notify, FIONREAD, &queued) != 0) {
+        return errno;
+    }
     alignas(inotify_event) char buffer[16384];
-    for (;;) {
+    while (queued > 0) {
         const auto length = ::read(host.notify, buffer, sizeof(buffer));
         if (length < 0) {
             if (errno == EINTR) {
@@ -572,12 +635,14 @@ int ReadHostEvents(const HostWatch& host, std::vector<HostEvent>& events) {
         if (length == 0) {
             return 0;
         }
+        queued -= static_cast<int>(length);
         for (char* cursor = buffer; cursor < buffer + length;) {
             const auto* event = reinterpret_cast<const inotify_event*>(cursor);
             events.push_back({event->mask, event->cookie});
             cursor += sizeof(inotify_event) + event->len;
         }
     }
+    return 0;
 }
 
 std::unordered_map<std::uint32_t, int> CountMoves(const std::vector<HostEvent>& events) {
@@ -624,56 +689,84 @@ int ReadSettledHostEvents(const HostWatch& host, std::vector<HostEvent>& events)
     return 0;
 }
 
-void RunHostWatch(std::shared_ptr<VnodeWatch> watch, HostWatch host) {
-    pollfd waits[2] = {{host.notify, POLLIN, 0}, {watch->StopEvent(), POLLIN, 0}};
+std::vector<std::uint32_t> CollectHints(HostWatch& host) {
+    std::vector<HostEvent> events;
+    if (const int error = ReadSettledHostEvents(host, events)) {
+        throw std::runtime_error("EVFILT_VNODE: reading inotify failed, errno=" + std::to_string(error));
+    }
+    const auto moves = CountMoves(events);
+    std::vector<std::uint32_t> hints;
+    for (const auto& event : events) {
+        const std::uint32_t link = (event.mask & IN_ISDIR) != 0 ? NOTE_LINK : 0;
+        if ((event.mask & IN_MODIFY) != 0) {
+            hints.push_back(ModifyHint(host));
+        }
+        if ((event.mask & IN_ATTRIB) != 0) {
+            hints.push_back(AttributeHint(host));
+        }
+        if ((event.mask & (IN_CREATE | IN_DELETE)) != 0) {
+            hints.push_back(NOTE_WRITE | link);
+        }
+        if ((event.mask & (IN_MOVED_FROM | IN_MOVED_TO)) != 0) {
+            hints.push_back(moves.at(event.cookie) > 1 ? NOTE_WRITE : NOTE_WRITE | NOTE_EXTEND | link);
+        }
+        if ((event.mask & IN_MOVE_SELF) != 0) {
+            hints.push_back(NOTE_RENAME);
+        }
+        if ((event.mask & IN_DELETE_SELF) != 0) {
+            hints.push_back(NOTE_DELETE);
+        }
+        if ((event.mask & IN_IGNORED) != 0) {
+            host.ignored = true;
+        }
+    }
+    return hints;
+}
+
+void ExpectLength(HostWatch& host, std::int64_t length) {
+    host.last.st_size = static_cast<off_t>(length);
+}
+
+void RunHostWatch(VnodeWatch& watch, HostWatch& host, std::mutex& mutex) {
+    pollfd waits[2] = {{host.notify, POLLIN, 0}, {watch.StopEvent(), POLLIN, 0}};
     bool watching = true;
     while (watching) {
         if (::poll(waits, 2, -1) < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            CloseHostWatch(host);
             throw std::runtime_error("EVFILT_VNODE: poll failed, errno=" + std::to_string(errno));
         }
         if (waits[1].revents != 0) {
             break;
         }
-        std::vector<HostEvent> events;
-        if (const int error = ReadSettledHostEvents(host, events)) {
-            CloseHostWatch(host);
-            throw std::runtime_error("EVFILT_VNODE: reading inotify failed, errno=" + std::to_string(error));
-        }
-        const auto moves = CountMoves(events);
-        std::vector<std::uint32_t> hints;
-        for (const auto& event : events) {
-            const std::uint32_t link = (event.mask & IN_ISDIR) != 0 ? NOTE_LINK : 0;
-            if ((event.mask & IN_MODIFY) != 0) {
-                hints.push_back(ModifyHint(host));
-            }
-            if ((event.mask & IN_ATTRIB) != 0) {
-                hints.push_back(AttributeHint(host));
-            }
-            if ((event.mask & (IN_CREATE | IN_DELETE)) != 0) {
-                hints.push_back(NOTE_WRITE | link);
-            }
-            if ((event.mask & (IN_MOVED_FROM | IN_MOVED_TO)) != 0) {
-                hints.push_back(moves.at(event.cookie) > 1 ? NOTE_WRITE : NOTE_WRITE | NOTE_EXTEND | link);
-            }
-            if ((event.mask & IN_MOVE_SELF) != 0) {
-                hints.push_back(NOTE_RENAME);
-            }
-            if ((event.mask & IN_DELETE_SELF) != 0) {
-                hints.push_back(NOTE_DELETE);
-            }
-            if ((event.mask & IN_IGNORED) != 0) {
-                watching = false;
-            }
-        }
-        for (const auto hint : hints) {
-            watch->Deliver(hint);
-        }
+        const std::scoped_lock lock(mutex);
+        DeliverAll(watch, CollectHints(host));
+        watching = !host.ignored;
     }
-    CloseHostWatch(host);
+}
+
+using FileId = std::pair<std::uint64_t, std::uint64_t>;
+
+std::optional<FileId> IdentifyStatus(int result, const struct stat& status) {
+    if (result != 0) {
+        return std::nullopt;
+    }
+    return FileId{status.st_dev, status.st_ino};
+}
+
+std::optional<FileId> Identify(int descriptor) {
+    struct stat status {};
+    return IdentifyStatus(::fstat(descriptor, &status), status);
+}
+
+std::optional<FileId> Identify(const std::filesystem::path& path) {
+    struct stat status {};
+    return IdentifyStatus(::stat(path.c_str(), &status), status);
+}
+
+std::optional<FileId> Identify(const HostWatch& host) {
+    return Identify(host.target);
 }
 
 int OpenHostWatch(int descriptor, std::uint32_t, HostWatch& host) {
@@ -718,6 +811,119 @@ int OpenHostWatch(int descriptor, std::uint32_t, HostWatch& host) {
 
 #endif
 
+#if defined(__APPLE__) || defined(__EMSCRIPTEN__)
+
+auto PrepareHostWatch(std::shared_ptr<VnodeWatch> watch, HostWatch host) {
+    return [watch = std::move(watch), host = std::move(host)]() mutable { RunHostWatch(watch, std::move(host)); };
+}
+
+template <typename Target>
+int ChangeAttributes(const Target&, std::optional<std::int64_t>, const std::function<int()>& change, bool) {
+    return change();
+}
+
+#else
+
+struct LiveWatch {
+    LiveWatch(std::shared_ptr<VnodeWatch> watched, HostWatch opened) : watch(std::move(watched)), host(std::move(opened)), file(Identify(host)) {}
+    ~LiveWatch() { CloseHostWatch(host); }
+    LiveWatch(const LiveWatch&) = delete;
+    LiveWatch& operator=(const LiveWatch&) = delete;
+
+    std::shared_ptr<VnodeWatch> watch;
+    HostWatch host;
+    std::optional<FileId> file;
+    std::mutex mutex;
+};
+
+std::mutex liveMutex;
+std::vector<std::weak_ptr<LiveWatch>> liveWatches;
+
+auto PrepareHostWatch(std::shared_ptr<VnodeWatch> watch, HostWatch host) {
+    auto live = std::make_shared<LiveWatch>(std::move(watch), std::move(host));
+    const std::scoped_lock lock(liveMutex);
+    std::erase_if(liveWatches, [](const auto& entry) { return entry.expired(); });
+    liveWatches.push_back(live);
+    return [live = std::move(live)] { RunHostWatch(*live->watch, live->host, live->mutex); };
+}
+
+template <typename Target>
+std::vector<std::shared_ptr<LiveWatch>> WatchesOf(const Target& target) {
+    std::vector<std::shared_ptr<LiveWatch>> watches;
+    {
+        const std::scoped_lock lock(liveMutex);
+        if (liveWatches.empty()) {
+            return watches;
+        }
+    }
+    const auto file = Identify(target);
+    if (!file) {
+        return watches;
+    }
+    const std::scoped_lock lock(liveMutex);
+    for (const auto& entry : liveWatches) {
+        if (auto live = entry.lock(); live && live->file == file) {
+            watches.push_back(std::move(live));
+        }
+    }
+    return watches;
+}
+
+void DeliverSetattr(LiveWatch& live, std::optional<std::int64_t> length, [[maybe_unused]] bool keepsWriteTime) {
+    if (length) {
+        ExpectLength(live.host, *length);
+    }
+    auto hints = CollectHints(live.host);
+#ifdef _WIN32
+    const bool ownWrites = !live.host.directory && !keepsWriteTime;
+#else
+    const bool ownWrites = !live.host.directory && length.has_value();
+#endif
+    if (ownWrites) {
+        std::erase(hints, NOTE_WRITE);
+    }
+    std::erase(hints, NOTE_ATTRIB);
+    hints.push_back(NOTE_ATTRIB);
+    DeliverAll(*live.watch, hints);
+}
+
+#ifndef _WIN32
+struct IgnoredWatchStopper {
+    const std::vector<std::shared_ptr<LiveWatch>>& watches;
+    ~IgnoredWatchStopper() {
+        for (const auto& live : watches) {
+            if (live->host.ignored) {
+                live->watch->Stop();
+            }
+        }
+    }
+};
+#endif
+
+template <typename Target>
+int ChangeAttributes(const Target& target, std::optional<std::int64_t> length, const std::function<int()>& change, bool keepsWriteTime) {
+    const auto watches = WatchesOf(target);
+    std::vector<std::unique_lock<std::mutex>> locks;
+    for (const auto& live : watches) {
+        locks.emplace_back(live->mutex);
+    }
+#ifndef _WIN32
+    const IgnoredWatchStopper stopper{watches};
+#endif
+    for (const auto& live : watches) {
+        DeliverAll(*live->watch, CollectHints(live->host));
+    }
+    const int result = change();
+    if (result == 0) {
+        for (const auto& live : watches) {
+            DeliverSetattr(*live, length, keepsWriteTime);
+        }
+    }
+    return result;
+}
+
+#endif
+
 void TriggerVnode(KernelEqueueEvent* event, void* data) {
     const auto* message = static_cast<const VnodeHint*>(data);
     if (event->filter.data != message->watch) {
@@ -749,6 +955,17 @@ int VnodeDescriptorError(int descriptor) {
     return IsKqueueDescriptor_nid_no_patch(descriptor) ? GUEST_EINVAL : 0;
 }
 
+}
+
+int ChangeWatchedAttributes(int descriptor, std::optional<std::int64_t> length, const std::function<int()>& change, bool keepsWriteTime) {
+    if (!DescriptorIsOpen_nid_no_patch(descriptor) || File::IsSharedMemoryDescriptor_nid_no_patch(descriptor)) {
+        return change();
+    }
+    return ChangeAttributes(descriptor, length, change, keepsWriteTime);
+}
+
+int ChangeWatchedAttributes(const std::filesystem::path& path, std::optional<std::int64_t> length, const std::function<int()>& change, bool keepsWriteTime) {
+    return ChangeAttributes(path, length, change, keepsWriteTime);
 }
 
 void RequireVnodeNotes(std::uint32_t fflags) {
@@ -798,9 +1015,9 @@ int AddVnodeEvent(const KernelEqueueRef& queue, int descriptor, std::uint32_t ff
         CloseHostWatch(host);
         return result == EQUEUE_OK ? 0 : result & 0xffff;
     }
-    Libc::StartHostThread([watch, host = std::move(host)]() mutable {
+    Libc::StartHostThread([run = PrepareHostWatch(watch, std::move(host))]() mutable {
         try {
-            RunHostWatch(watch, std::move(host));
+            run();
         } catch (const std::exception& error) {
             std::fprintf(stderr, "%s\n", error.what());
             std::fflush(stderr);
