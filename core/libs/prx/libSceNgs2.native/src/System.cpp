@@ -517,6 +517,13 @@ int APS5_VABI sceNgs2SystemSetSampleRate(uintptr_t system_handle, uint32_t sampl
             }
         }
     }
+    if (sample_rate != system->option.sample_rate) {
+        for (auto* rack : system->racks) {
+            for (auto& voice : rack->voices) {
+                for (auto& filter : voice.customFilter) filter.pending = filter.enabled;
+            }
+        }
+    }
     system->option.sample_rate = sample_rate;
     return SCE_NGS2_OK;
 }
