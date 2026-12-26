@@ -185,7 +185,7 @@ void CheckNumpunctDestructors() {
         Destructor destroy;
         const char* name;
     };
-    for (const DestructorCase item : {DestructorCase{libSceLibcInternalInventory_167_nid_no_patch, "libSceLibcInternalInventory_167_nid_no_patch"}, DestructorCase{_ZNSt8numpunctIcED2Ev_nid_postfix, "_ZNSt8numpunctIcED2Ev_nid_postfix"}}) {
+    for (const DestructorCase item : {DestructorCase{_ZNSt8numpunctIcED1Ev_nid_no_patch, "_ZNSt8numpunctIcED1Ev_nid_no_patch"}, DestructorCase{_ZNSt8numpunctIcED2Ev_nid_postfix, "_ZNSt8numpunctIcED2Ev_nid_postfix"}}) {
         const Destructor destroy = item.destroy;
         GuestLocale::NumpunctFacet facet{};
         NumpunctConstruct_nid_no_patch(&facet, 0);

@@ -88,9 +88,9 @@ int main() {
     ApplicationHeapRegister_nid_no_patch(api.data());
 
     const std::array<Kind, 11> kinds{{
-        {"std::type_info", 16, &libSceLibcInternalInventory_234_nid_no_patch,
-         &libSceLibcInternalInventory_233_nid_no_patch,
-         &libSceLibcInternalInventory_232_nid_no_patch},
+        {"std::type_info", 16, &_ZNSt9type_infoD2Ev_nid_no_patch,
+         &_ZNSt9type_infoD1Ev_nid_no_patch,
+         &_ZNSt9type_infoD0Ev_nid_no_patch},
         {"__fundamental_type_info", 16, &sceLibcInternalFundamentalTypeInfoBaseDestructor_nid_no_patch,
          &sceLibcInternalFundamentalTypeInfoCompleteDestructor_nid_no_patch,
          &sceLibcInternalFundamentalTypeInfoDeletingDestructor_nid_no_patch},

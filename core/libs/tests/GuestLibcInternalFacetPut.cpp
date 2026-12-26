@@ -700,18 +700,18 @@ void CheckWideNumPutConstruction() {
     Require(threwObject && threwInfo, "num_put<wchar_t> constructor rejects null object or _Locinfo");
 
     GuestLocale::Facet complete{&g_testFacet, 9, 7};
-    libSceLibcInternalInventory_133_nid_no_patch(&complete, &info, 0x500000003);
+    _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_no_patch(&complete, &info, 0x500000003);
     Require(complete.vtable == facet.vtable && complete.references == 3 && complete.reserved == 5,
         "num_put<wchar_t> C1 installs the C2 vtable and the whole reference count");
     bool completeThrewObject = false;
     try {
-        libSceLibcInternalInventory_133_nid_no_patch(nullptr, &info, 0);
+        _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_no_patch(nullptr, &info, 0);
     } catch (const std::invalid_argument&) {
         completeThrewObject = true;
     }
     bool completeThrewInfo = false;
     try {
-        libSceLibcInternalInventory_133_nid_no_patch(&complete, nullptr, 0);
+        _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_no_patch(&complete, nullptr, 0);
     } catch (const std::invalid_argument&) {
         completeThrewInfo = true;
     }
