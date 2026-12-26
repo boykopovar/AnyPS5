@@ -51,6 +51,74 @@ void InstallEmptyFunctions(UText* text) {
     std::memcpy(reinterpret_cast<std::uint8_t*>(text) + 56, &pointer, sizeof(pointer));
 }
 
+void CheckUtf8() {
+    alignas(16) std::uint8_t storage[StructSize];
+    UText* text = Prepare(storage);
+    std::int32_t status = 7;
+    Require(!utext_openUTF8_nid_postfix(text, nullptr, 1, &status) && status == 7, "failed UTF-8 open changed status");
+    status = 0;
+    Require(!utext_openUTF8_nid_postfix(text, nullptr, -1, &status) && status == IllegalArgument, "null terminated UTF-8 input");
+    status = 0;
+    Require(!utext_openUTF8_nid_postfix(text, "", -2, &status) && status == IllegalArgument, "negative UTF-8 length");
+    status = 0;
+    Require(!utext_openUTF8_nid_postfix(text, "", INT64_C(2147483648), &status) && status == IllegalArgument, "oversize UTF-8 input");
+    status = 0;
+    Require(utext_openUTF8_nid_postfix(text, nullptr, 0, &status) == text && status == 0, "empty UTF-8 input");
+    Require(utext_next32_nid_postfix(text) == -1 && utext_previous32_nid_postfix(text) == -1, "empty UTF-8 bounds");
+
+    char bytes[] = "A\xf0\x9f\x98\x80\xc3\xa9Z";
+    status = -128;
+    Require(utext_openUTF8_nid_postfix(text, bytes, -1, &status) == text && status == -128, "UTF-8 open lost warning");
+    Require(utext_isLengthExpensive_nid_postfix(text) && !utext_isWritable_nid_postfix(text), "UTF-8 provider flags");
+    Require(utext_nativeLength_nid_postfix(text) == 8 && !utext_isLengthExpensive_nid_postfix(text), "UTF-8 byte length");
+    Require(utext_next32_nid_postfix(text) == 'A' && utext_next32_nid_postfix(text) == 0x1f600, "UTF-8 forward");
+    status = 0;
+    Require(utext_extract_nid_postfix(text, 7, 1, nullptr, 0, &status) == 0 && status == 8, "UTF-8 reversed range");
+    status = 0;
+    Require(utext_getNativeIndex_nid_postfix(text) == 5 && utext_getPreviousNativeIndex_nid_postfix(text) == 1, "UTF-8 offsets");
+    Require(utext_char32At_nid_postfix(text, 3) == 0x1f600 && utext_getNativeIndex_nid_postfix(text) == 1, "UTF-8 continuation");
+    Require(utext_next32From_nid_postfix(text, 6) == 0xe9 && utext_getNativeIndex_nid_postfix(text) == 7, "UTF-8 next from");
+    Require(utext_previous32From_nid_postfix(text, 7) == 0xe9 && utext_getNativeIndex_nid_postfix(text) == 5, "UTF-8 previous from");
+    status = 0;
+    UText* shared = utext_clone_nid_postfix(nullptr, text, 0, 1, &status);
+    UText* owned = utext_clone_nid_postfix(nullptr, text, 1, 0, &status);
+    Require(shared && owned && status == 0, "UTF-8 clones");
+    Require(utext_equals_nid_postfix(shared, text) && !utext_equals_nid_postfix(owned, text), "UTF-8 clone identity");
+    Require(utext_next32_nid_postfix(shared) == 0xe9 && utext_getNativeIndex_nid_postfix(text) == 5, "shared clone moved source");
+    Require(utext_previous32_nid_postfix(owned) == 0x1f600, "deep clone lost cursor");
+    Require(!utext_close(shared), "shared UTF-8 clone close");
+    status = 0;
+    Require(utext_extract_nid_postfix(text, 1, 7, nullptr, 0, &status) == 3 && status == 15, "UTF-8 extract preflight");
+    char16_t result[5] = {0, 0, 0, SentinelUnit, SentinelUnit};
+    status = 0;
+    Require(utext_extract_nid_postfix(text, 1, 7, result, 3, &status) == 3 && status == NotTerminated, "UTF-8 exact fit");
+    Require(result[0] == 0xd83d && result[1] == 0xde00 && result[2] == 0xe9 && result[3] == SentinelUnit, "UTF-8 extract contents");
+    status = 0;
+    Require(utext_replace_nid_postfix(text, 0, 1, u"B", 1, &status) == 0 && status == NoWritePermission, "UTF-8 replace");
+    status = 0;
+    Require(utext_openUChars_nid_postfix(text, u"K", 1, &status) == text && utext_next32_nid_postfix(text) == 'K', "UTF-8 provider reuse");
+    bytes[0] = 'B';
+    Require(utext_char32At_nid_postfix(owned, 0) == 'A' && !utext_close(owned), "UTF-8 clone lifetime");
+
+    const char malformed[] = {'a', 0, char(0xe2), char(0x82), 'b', char(0xff)};
+    Require(utext_openUTF8_nid_postfix(text, malformed, sizeof(malformed), &status) == text && status == 0, "bounded UTF-8");
+    for (const int code : {97, 0, 0xfffd, 98, 0xfffd, -1}) Require(utext_next32_nid_postfix(text) == code, "malformed UTF-8 sequence");
+    Require(utext_getNativeIndex_nid_postfix(text) == 6, "bounded UTF-8 read outside input");
+
+    std::string mixed;
+    for (int i = 0; i < 80; ++i) mixed += "a\xf0\x9f\x98\x80";
+    Require(utext_openUTF8_nid_postfix(text, mixed.data(), mixed.size(), &status) == text && status == 0, "long UTF-8");
+    for (int i = 0; i < 80; ++i) {
+        Require(utext_getNativeIndex_nid_postfix(text) == 5 * i, "UTF-8 forward chunk index");
+        Require(utext_next32_nid_postfix(text) == 'a' && utext_next32_nid_postfix(text) == 0x1f600, "UTF-8 forward chunk");
+    }
+    for (int i = 79; i >= 0; --i) {
+        Require(utext_previous32_nid_postfix(text) == 0x1f600 && utext_previous32_nid_postfix(text) == 'a', "UTF-8 backward chunk");
+        Require(utext_getNativeIndex_nid_postfix(text) == 5 * i, "UTF-8 backward chunk index");
+    }
+    Require(utext_close(text) == text, "stack UTF-8 close");
+}
+
 void CheckSetup() {
     alignas(16) std::uint8_t storage[StructSize];
     UText* prepared = Prepare(storage);
@@ -121,6 +189,7 @@ int main() {
     u_setMemoryFunctions_nid_postfix(nullptr, Allocate, Reallocate, Release, &memoryStatus);
     Require(memoryStatus == ZeroError, "u_setMemoryFunctions failed");
     CheckSetup();
+    CheckUtf8();
     const char16_t text[] = {0x0041, 0xd83d, 0xde00, 0x0042, 0};
     alignas(16) std::uint8_t storage[StructSize];
     alignas(16) std::uint8_t cloneStorage[StructSize];
