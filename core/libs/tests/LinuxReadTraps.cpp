@@ -14,6 +14,7 @@
 #include <thread>
 #include <vector>
 #include <dlfcn.h>
+#include <semaphore.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -328,6 +329,28 @@ void CheckRaised() {
     Require(vectorOnStack != 0, "a signal raised while a thread waits for a trapped page does not find the thread's vector registers on its stack");
 }
 
+thread_local bool requestsResolver = false;
+thread_local bool leftRequest = false;
+
+void LeaveRequest(int) {
+    leftRequest = true;
+    siglongjmp(beforeRead, 1);
+}
+
+void CheckLeftRequest() {
+    struct sigaction leave{};
+    leave.sa_handler = LeaveRequest;
+    Require(sigaction(SIGABRT, &leave, nullptr) == 0, "cannot install the raise handler");
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&Resolve), "cannot set the read trap resolver");
+    Region region(1);
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), region.page), "a read-write page was not trapped");
+    requestsResolver = true;
+    if (sigsetjmp(beforeRead, 1) == 0) static_cast<void>(static_cast<volatile std::uint8_t*>(region.base)[0]);
+    Require(leftRequest, "the raise handler did not run during a read of a trapped page");
+    Require(!requestsResolver, "a signal handler left a read of a trapped page while it asked for the resolver");
+    Require(static_cast<volatile std::uint8_t*>(region.base)[0] == Stored, "a read of a trapped page did not see the resolver's store");
+}
+
 void LeaveWaitAtOnce(int) {
     raiseHandled.store(true, std::memory_order_release);
     siglongjmp(beforeRead, 1);
@@ -496,9 +519,18 @@ extern "C" int sigaction(int signal, const struct sigaction* action, struct siga
     return result;
 }
 
+extern "C" int sem_post(sem_t* semaphore) noexcept {
+    static const auto next = reinterpret_cast<decltype(&sem_post)>(dlsym(RTLD_NEXT, "sem_post"));
+    if (requestsResolver) {
+        pthread_kill(pthread_self(), SIGABRT);
+        requestsResolver = false;
+    }
+    return next(semaphore);
+}
+
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected trap, release, protect, host, unknown, unregister, threads, holder, replaced, installed, raised, left, left_repeatedly, trapped, generation, untrapped or remap");
+        Require(argc == 2, "expected trap, release, protect, host, unknown, unregister, threads, holder, replaced, installed, raised, left, left_repeatedly, left_request, trapped, generation, untrapped or remap");
         if (!GuestWriteWatchAvailable_nid_postfix()) {
             std::puts("the userfaultfd write watch is not available");
             return Skipped;
@@ -519,6 +551,10 @@ int main(int argc, char** argv) {
         if (mode == "raised" || mode == "left") {
             leaveWait = mode == "left";
             CheckRaised();
+            return 0;
+        }
+        if (mode == "left_request") {
+            CheckLeftRequest();
             return 0;
         }
         if (mode == "left_repeatedly") {

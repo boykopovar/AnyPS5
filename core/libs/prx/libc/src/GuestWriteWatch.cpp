@@ -851,6 +851,16 @@ private:
     };
 
     Request requestResolver(std::uintptr_t page, pid_t thread) {
+        sigset_t blocked;
+        sigset_t handling;
+        sigfillset(&blocked);
+        ::pthread_sigmask(SIG_SETMASK, &blocked, &handling);
+        const auto request = queueRequest(page, thread);
+        ::pthread_sigmask(SIG_SETMASK, &handling, nullptr);
+        return request;
+    }
+
+    Request queueRequest(std::uintptr_t page, pid_t thread) {
         for (;;) {
             for (auto& slot : _slots) {
                 unsigned expected = Free;
