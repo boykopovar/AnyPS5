@@ -43,6 +43,7 @@
 #include "prx/libSceAgcDriver/Graphics/shaders/DispatchArguments_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/StorePageGather_spv.h"
 #include "BdaAbi.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1576,6 +1577,7 @@ Recorder::~Recorder() {
     } catch (const std::exception& error) {
         std::fprintf(stderr, "[gpu] recorder teardown: %s\n", error.what());
     }
+    if (auto* submitter = QueueSubmitter::Existing(context.queue)) submitter->Drain();
     setWriteOnlyHazards(false);
     if (open != nullptr) discard(std::move(open));
     if (context.bufferPool) context.bufferPool->DetachRecorder(id);
@@ -1828,9 +1830,18 @@ void CommandState::ExecuteCommands(const Context& context, std::uint32_t count, 
     Invalidate();
 }
 
-void CommandState::SetDepthBias(const Context& context, float constant, float clamp, float slope) {
-    const std::array<float, 3> bias{constant, clamp, slope};
-    apply(DepthBias, &CommandState::depthBias, bias, [](const auto& left, const auto& right) { return sameBits(left, right); }, [&] { context.tracked(&DeviceFunctions::cmdSetDepthBias, "vkCmdSetDepthBias")(commands, constant, clamp, slope); });
+void CommandState::SetDepthBias(const Context& context, float constant, float clamp, float slope, VkDepthBiasRepresentationEXT representation) {
+    const DepthBiasFactors bias{{constant, clamp, slope}, representation};
+    apply(DepthBias, &CommandState::depthBias, bias, [](const auto& left, const auto& right) { return sameBits(left.factors, right.factors) && left.representation == right.representation; }, [&] {
+        if (!context.depthBiasControl) {
+            Require(representation == VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT, "a depth bias representation other than the depth format's needs VK_EXT_depth_bias_control");
+            context.tracked(&DeviceFunctions::cmdSetDepthBias, "vkCmdSetDepthBias")(commands, constant, clamp, slope);
+            return;
+        }
+        const VkDepthBiasRepresentationInfoEXT exact{VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT, nullptr, representation, context.depthBiasExact ? VK_TRUE : VK_FALSE};
+        const VkDepthBiasInfoEXT info{VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT, &exact, constant, clamp, slope};
+        context.tracked(&DeviceFunctions::cmdSetDepthBias2, "vkCmdSetDepthBias2EXT")(commands, &info);
+    });
 }
 
 void CommandState::SetDepthBounds(const Context& context, float minimum, float maximum) {
@@ -5149,6 +5160,7 @@ bool Recorder::SubmittedWorkRunning() const {
 }
 
 bool Recorder::gpuDone(const Batch& batch) const {
+    if (batch.submitter != nullptr && !batch.submitter->Returned(batch.submitPosition)) return false;
     if (!fenceless) {
         if (fenceStatus(batch.fence) != VK_SUCCESS) return false;
         if (batch.serial != 0) faultBatchProgress.NoteReached(batch.serial);
@@ -5687,7 +5699,7 @@ void Recorder::NoteWrittenBack(std::uint64_t address, std::size_t bytes) {
             label.counted = true;
             ++batch.completionLabelCount;
             completionLabels.fetch_add(1, std::memory_order_acq_rel);
-        GuestMemory::BreakProofs(GuestMemory::StoreSite::CompletionLabel);
+        GuestMemory::BreakProofs(GuestMemory::StoreSite::LateCompletionLabel);
             completionLabelsCountedLate.fetch_add(1, std::memory_order_relaxed);
             ++batch.completionStoreCount;
             completionStores.fetch_add(1, std::memory_order_acq_rel);
@@ -5788,6 +5800,7 @@ void Recorder::Submit() {
         Recorder& recorder;
         std::unique_ptr<Batch>& batch;
         ~DiscardUnsubmitted() {
+            if (batch != nullptr && batch->submitter != nullptr) batch->submitter->WaitSubmitReturned(batch->submitPosition);
             if (batch != nullptr && !batch->submitted) recorder.discard(std::move(batch));
         }
     } discardUnsubmitted{*this, batch};
@@ -5840,14 +5853,32 @@ void Recorder::Submit() {
     const auto submitStart = std::chrono::steady_clock::now();
     batch->submitStarted.store(true, std::memory_order_release);
     faultBatchProgress.NoteAttempted(serial);
-    const auto result = function(queueSubmit, "vkQueueSubmit")(context.queue, 1, &submission, batch->fence);
-    const auto submitEnd = batchTrace != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    if (result == VK_ERROR_DEVICE_LOST) {
-        const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
-        if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
-    }
+    auto submitEnd = std::chrono::steady_clock::time_point{};
     try {
-        Check(result, "vkQueueSubmit recorder");
+        if (QueueSubmitter::Enabled()) {
+            auto& submitter = QueueSubmitter::For(context.device, context.queue, function(queueSubmit, "vkQueueSubmit"));
+            batch->submitResult = VK_SUCCESS;
+            batch->submitPosition = submitter.Enqueue({batch->commands, batch->fence, hold, holdValue, timeline, serial, &batch->submitResult});
+            batch->submitter = &submitter;
+            if (batchTrace != nullptr) submitEnd = std::chrono::steady_clock::now();
+        } else {
+            batch->submitter = nullptr;
+            VkResult result;
+            {
+                const QueueAccess access(context.queue);
+                result = function(queueSubmit, "vkQueueSubmit")(context.queue, 1, &submission, batch->fence);
+            }
+            if (batchTrace != nullptr) submitEnd = std::chrono::steady_clock::now();
+            if (result == VK_ERROR_DEVICE_LOST) {
+                VkResult idle;
+                {
+                    const QueueAccess access(context.queue);
+                    idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
+                }
+                if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
+            }
+            Check(result, "vkQueueSubmit recorder");
+        }
     } catch (...) {
         faultBatchProgress.NoteAttempted(0);
         throw;
@@ -5929,15 +5960,19 @@ VkResult WaitTimeline(VkDevice device, VkSemaphore timeline, PFN_vkWaitSemaphore
     wait.semaphoreCount = 1;
     wait.pSemaphores = &timeline;
     wait.pValues = &serial;
-    auto result = waitSemaphores(device, &wait, 5'000'000'000ull);
-    for (int waited = 5; result == VK_TIMEOUT; waited += 5) {
+    auto result = waitSemaphores(device, &wait, 100'000'000ull);
+    for (int slices = 1; result == VK_TIMEOUT; ++slices) {
+        if (QueueSubmitter::FailedThrough(device, serial)) return VK_ERROR_UNKNOWN;
         // As for the fence wait in finish(): a hung batch is reported every 5 s.
-        std::uint64_t completed = 0;
-        const bool counted = counterValue != nullptr && counterValue(device, timeline, &completed) == VK_SUCCESS;
-        faultBatchProgress.NoteTimeout(serial, counted ? completed + 1 : 0);
-        std::fprintf(stderr, "[gpu] recorded batch %llu still running on the GPU after %d s (timeline wait)\n", static_cast<unsigned long long>(serial), waited);
-        result = waitSemaphores(device, &wait, 5'000'000'000ull);
+        if (slices % 50 == 0) {
+            std::uint64_t completed = 0;
+            const bool counted = counterValue != nullptr && counterValue(device, timeline, &completed) == VK_SUCCESS;
+            faultBatchProgress.NoteTimeout(serial, counted ? completed + 1 : 0);
+            std::fprintf(stderr, "[gpu] recorded batch %llu still running on the GPU after %d s (timeline wait)\n", static_cast<unsigned long long>(serial), slices / 10);
+        }
+        result = waitSemaphores(device, &wait, 100'000'000ull);
     }
+    if (result == VK_SUCCESS && QueueSubmitter::FailedThrough(device, serial)) return VK_ERROR_UNKNOWN;
     if (result == VK_SUCCESS) faultBatchProgress.NoteReached(serial);
     return result;
 }
@@ -5966,8 +6001,9 @@ bool Recorder::WaitSerialFor(std::uint64_t serial, std::uint64_t timeoutNanos) {
     wait.semaphoreCount = 1;
     wait.pSemaphores = &timeline;
     wait.pValues = &serial;
-    const auto result = context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR")(context.device, &wait, timeoutNanos);
+    auto result = context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR")(context.device, &wait, timeoutNanos);
     if (result == VK_TIMEOUT) return false;
+    if (result == VK_SUCCESS && QueueSubmitter::FailedThrough(context.device, serial)) result = VK_ERROR_UNKNOWN;
     Check(result, "vkWaitSemaphoresKHR submission progress");
     faultBatchProgress.NoteReached(serial);
     return true;
@@ -6368,6 +6404,7 @@ bool Recorder::Reap() {
     bool draining = validationFailure != nullptr;
     while (!inFlight.empty()) {
         const auto& front = *inFlight.front();
+        if (front.submitter != nullptr && !front.submitter->Returned(front.submitPosition)) break;
         if (fenceless && front.serial > reachedSerial) break;
         if (front.fence != VK_NULL_HANDLE && fenceStatus(front.fence) != VK_SUCCESS) break;
         auto batch = std::move(inFlight.front());
@@ -6394,8 +6431,9 @@ bool Recorder::Reap() {
 
 std::exception_ptr Recorder::ReapForSubmission() {
     Reap();
-    if (!GuestMemory::GpuMutex().HeldByThisThread() || Active() != this || !storageReclaimRequested) return nullptr;
+    if (!GuestMemory::GpuMutex().HeldByThisThread() || Active() != this) return nullptr;
     try {
+        if (!storageReclaimRequested && !StorageCacheOverCap(context)) return nullptr;
         storageReclaimRequested = ReclaimCompletedStorageImage(context, *this);
     } catch (...) {
         return std::current_exception();
@@ -6432,6 +6470,23 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
         }
     } finishingScope{*this, batch.get()};
     finishing.push_back(batch.get());
+    if (batch->submitter != nullptr) {
+        batch->submitter->WaitSubmitReturned(batch->submitPosition);
+        const auto submitted = batch->submitResult;
+        if (submitted != VK_SUCCESS) {
+            if (submitted == VK_ERROR_DEVICE_LOST) {
+                VkResult idle;
+                {
+                    const QueueAccess access(context.queue);
+                    idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
+                }
+                if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
+            }
+            removeLabels(*batch);
+            release(*batch);
+            Check(submitted, "vkQueueSubmit recorder");
+        }
+    }
     if (wait) {
         // APS5_PROFILE_DRAW: how long the CPU waits for recorded GPU work, reported every 10 s.
         static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
@@ -6493,7 +6548,11 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
         if (batchTrace != nullptr) batchTrace->AddBatchDetail("Recorder.Batch.wait", "locked", batchWaitStart, std::chrono::steady_clock::now(), batch->traceId);
         if (result == VK_SUCCESS && !fenceless) faultBatchProgress.NoteReached(batch->serial);
         if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
-            const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
+            VkResult idle;
+            {
+                const QueueAccess access(context.queue);
+                idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
+            }
             Check(idle, "vkDeviceWaitIdle after recorder fence failure");
         }
         if (result != VK_SUCCESS) {

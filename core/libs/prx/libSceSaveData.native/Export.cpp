@@ -3079,11 +3079,11 @@ int APS5_VABI sceSaveDataUpload(void) {
 }
 
 int APS5_VABI sceSaveDataCheckPremiumMember() {
-    NotImplemented_nid_no_patch(__func__);
+    return SAVE_DATA_ERROR_NOT_SIGNED_IN;
 }
 
 int APS5_VABI sceSaveDataCheckSyncStatus() {
-    NotImplemented_nid_no_patch(__func__);
+    return SAVE_DATA_ERROR_NOT_SIGNED_IN;
 }
 
 int APS5_VABI sceSaveDataGetAllSizeProspero() {
@@ -3091,7 +3091,7 @@ int APS5_VABI sceSaveDataGetAllSizeProspero() {
 }
 
 int APS5_VABI sceSaveDataGetAutoSyncInfo() {
-    NotImplemented_nid_no_patch(__func__);
+    return SAVE_DATA_ERROR_NOT_SIGNED_IN;
 }
 
 int APS5_VABI sceSaveDataGetCloudInfo() {
