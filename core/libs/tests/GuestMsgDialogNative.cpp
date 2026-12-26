@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <chrono>
 #include <cstring>
+#include <stdexcept>
 #include <thread>
 
 extern "C" {
@@ -20,6 +21,17 @@ extern int SceMsgDialogNativeModuleLoaded_nid_no_patch;
 namespace {
 
 void Require(bool value) { if (!value) std::abort(); }
+
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
 
 void ClobberErrno(std::uintptr_t, std::size_t) {
     errno = 99;
@@ -86,7 +98,8 @@ void CancelAndFallbacks() {
     errno = 71;
     Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == kButtonIdOk && errno == 71);
     errno = 71;
-    Require(sceMsgDialogGetResult(reinterpret_cast<MsgDialogResult*>(0x10)) == kErrArgNull && errno == 71);
+    Require(Faults([] { sceMsgDialogGetResult(reinterpret_cast<MsgDialogResult*>(0x10)); }, "sceMsgDialogGetResult") && errno == 71);
+    Require(sceMsgDialogGetResult(nullptr) == kErrArgNull);
 
     ModalDialogSetPresenter_nid_postfix(false);
     UserMessage focusNo{MsgDialog::ButtonTypeYesNoFocusNo, 0, "Delete?"};

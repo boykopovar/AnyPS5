@@ -1096,7 +1096,7 @@ class InputProtectionTests(unittest.TestCase):
             original = build_module()
             module.write_bytes(original)
             result = subprocess.run([sys.executable, annotate_module.__file__, str(module), "--out", str(root / "report"), "--no-names"],
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("separate from the input", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
@@ -1114,7 +1114,7 @@ class InputProtectionTests(unittest.TestCase):
             invalid = build_module(tags=(GNU_HASH, 5, 6, 10, 11, 23, 2, 20), kind="gnu", bloom_count=3)
             module.write_bytes(invalid)
             result = subprocess.run([sys.executable, annotate_module.__file__, str(module), "--out", str(root / "out"), "--no-names"],
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("GNU hash Bloom filter count 3 is not a power of two", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
@@ -1288,7 +1288,7 @@ class OutputProtectionTests(unittest.TestCase):
             exports = root / "report.exports.txt"
             os.link(imports, exports)
             result = subprocess.run([sys.executable, annotate_module.__file__, str(module), "--out", str(root / "report"), "--no-names"],
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("outputs must name different files", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
@@ -1340,7 +1340,7 @@ class PathResolutionTests(unittest.TestCase):
                     self.skipTest("Windows symbolic-link privileges unavailable")
                 raise
             result = subprocess.run([sys.executable, annotate_module.__file__, str(module), "--out", str(root / "report"), "--no-names"],
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(str(loop), result.stderr)
             self.assertNotIn("Traceback", result.stderr)
@@ -1412,6 +1412,12 @@ class ArgumentAndPathTests(unittest.TestCase):
     def test_parse_arguments_refuses_an_offline_mode_with_out(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             annotate_module.parse_arguments(["lib.prx", "--symbols-json", "--out", "x"])
+
+    def test_parse_arguments_refuses_no_names_with_db(self):
+        with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as raised:
+            annotate_module.parse_arguments(["lib.prx", "--no-names", "--db", "db.csv"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--no-names cannot be combined with --db", errors.getvalue())
 
     def test_resolved_path_follows_a_link_and_accepts_a_missing_file(self):
         with tempfile.TemporaryDirectory() as directory:
