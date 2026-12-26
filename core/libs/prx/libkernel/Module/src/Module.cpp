@@ -319,7 +319,7 @@ int APS5_VABI sceKernelGetModuleInfoForUnwind(uint64_t addr, int flags, ModuleIn
 #else
   const ErrnoGuard restoreErrno;
   if (flags != 1 && flags != 2) {
-    if (!info) throw std::invalid_argument("sceKernelGetModuleInfoForUnwind: a null output with flags other than 1 or 2, which the console clears without checking");
+    if (!info) GuestFault_nid_no_patch(__func__);
     constexpr ModuleInfoForUnwind empty{};
     if (!StoreUnwindInfo(info, empty)) return SCE_KERNEL_ERROR_EFAULT;
     return SCE_KERNEL_ERROR_EINVAL;
