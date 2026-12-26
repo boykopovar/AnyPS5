@@ -171,10 +171,11 @@ std::uint32_t WordAt(const std::vector<std::uint8_t>& bytes, std::size_t word) {
 
 std::uint64_t ComponentByte(const Descriptor& descriptor, std::uint32_t soffset, std::uint32_t lane, std::uint32_t component) {
     const auto index = lane >> 2u;
-    const auto offset = (lane & 3u) * 4u + component * 4u;
+    const auto offset = (lane & 3u) * 4u;
+    const auto tail = component * 4u;
     const auto indices = 8u << descriptor.indexStride;
     const std::uint64_t byte = descriptor.swizzle && descriptor.stride != 0u ? std::uint64_t{(index / indices) * descriptor.stride + (offset & ~3u)} * indices + (index % indices) * 4u + (offset & 3u) : std::uint64_t{index} * descriptor.stride + offset;
-    return byte + soffset;
+    return byte + tail + soffset;
 }
 
 std::vector<std::uint32_t> StoreLaneGroups(const Descriptor& descriptor, std::uint32_t soffset) {
@@ -413,15 +414,16 @@ std::vector<std::uint32_t> RecordEdges(const Addressing& addressing, std::uint32
     std::set<std::uint32_t> edges;
     for (std::uint32_t index = 0; index <= 9u; ++index) edges.insert(index);
     const auto indices = 8u << addressing.indexStride;
-    std::array<std::uint32_t, 3> lowest{~0u, ~0u, ~0u};
-    std::array<std::uint32_t, 3> highest{};
+    std::array<std::uint32_t, 4> lowest{~0u, ~0u, ~0u, ~0u};
+    std::array<std::uint32_t, 4> highest{};
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
         const auto index = lane >> 2u;
         for (std::uint32_t component = 0; component < 4u; ++component) {
             const auto offset = (lane & 3u) * 4u + component * 4u;
             const auto linear = index * addressing.stride + offset;
             const auto swizzled = ((index / indices) * addressing.stride + (offset & ~3u)) * indices + (index % indices) * 4u + (offset & 3u);
-            const std::array<std::uint32_t, 3> ends{offset + 4u, linear + 4u, swizzled + 4u};
+            const auto contiguous = ((index / indices) * addressing.stride + (lane & 3u) * 4u) * indices + (index % indices) * 4u + component * 4u;
+            const std::array<std::uint32_t, 4> ends{offset + 4u, linear + 4u, swizzled + 4u, contiguous + 4u};
             for (std::size_t kind = 0; kind < ends.size(); ++kind) {
                 lowest[kind] = std::min(lowest[kind], ends[kind]);
                 highest[kind] = std::max(highest[kind], ends[kind]);
