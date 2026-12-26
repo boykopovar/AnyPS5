@@ -56,6 +56,7 @@ constexpr std::uint32_t DescriptorA = 8u;
 constexpr std::uint32_t DescriptorB = 16u;
 constexpr std::uint32_t Slots = 4u;
 constexpr std::uint32_t HalfLanes = 16u;
+constexpr std::uint32_t Idxen = 0x2000u;
 
 enum class Slot { Initial, A, B, AInHalf };
 
@@ -438,6 +439,47 @@ void RunCase(AgcDriver::VulkanDevice& device, GuestBlock& guest, const Case& tes
     }
 }
 
+std::uint32_t PixelFaultCalls(GuestBlock& guest, std::span<const std::uint32_t> code, ShaderRecompiler::SpirvTarget target, bool fragmentSubgroups, bool dedup) {
+    const auto table = guest.Address() + TableBase;
+    const auto output = guest.Address() + OutputBase;
+    const std::vector<std::uint32_t> userData{
+        0u, 0u, 0u, 0u,
+        static_cast<std::uint32_t>(table), static_cast<std::uint32_t>((table >> 32u) & 0xffffu), 1024u, Format | Raw,
+        0u, 0u, 0u, 0u,
+        static_cast<std::uint32_t>(output), static_cast<std::uint32_t>((output >> 32u) & 0xffffu), Threads * OutputStride, Format | Raw,
+    };
+    const std::array<ShaderRecompiler::MemoryRegion, 1> regions{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+    target.bindlessFragmentSubgroups = fragmentSubgroups;
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Fragment, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+        {32, 0, userData, std::nullopt, std::nullopt, std::nullopt, regions},
+        target,
+        {0, 0, 0, 128}
+    };
+    request.context.pixel = ShaderRecompiler::ShaderPixelStageInfo{};
+    request.useCache = false;
+    SetDedup(dedup);
+    const auto shader = ShaderRecompiler::Recompile(request);
+    SetDedup(true);
+    return CountFaultCalls(shader.spirv.Words());
+}
+
+void VerifyPixelAddTidIndex(AgcDriver::VulkanDevice& device, GuestBlock& guest) {
+    Program program;
+    program.Begin();
+    program.VectorLoad(DescriptorA, 0);
+    program.code.at(program.loadPcs.back() / 4u) |= Idxen;
+    program.VectorLoad(DescriptorA, 1);
+    program.End();
+    const auto code = Store(program);
+    for (const bool fragmentSubgroups : {false, true}) {
+        const auto off = PixelFaultCalls(guest, code, device.Target(), fragmentSubgroups, false);
+        const auto on = PixelFaultCalls(guest, code, device.Target(), fragmentSubgroups, true);
+        const auto expected = fragmentSubgroups ? 1u : 0u;
+        Require(off >= on && off - on == expected, std::string("fault check dedup, pixel IDXEN load before a load without IDXEN, ") + (fragmentSubgroups ? "with" : "without") + " fragment subgroups: the default removed " + std::to_string(off - on) + " record_bda_fault calls, expected " + std::to_string(expected));
+    }
+}
+
 }
 
 int main() {
@@ -446,6 +488,7 @@ int main() {
         if (!device) return VulkanTestSkipped;
         GuestBlock guest;
         for (const auto& test : Cases()) RunCase(*device, guest, test);
+        VerifyPixelAddTidIndex(*device, guest);
         std::puts("fault check dedup tests passed");
         return 0;
     } catch (const std::exception& error) {

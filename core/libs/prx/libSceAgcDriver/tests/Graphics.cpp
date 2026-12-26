@@ -14043,13 +14043,35 @@ void aliasedBufferViewTests() {
     ShaderRecompiler::RecompileResult vertex;
     vertex.spirv = makeModule({});
     const VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
-    for (const auto& [words, views] : cases) {
+    const auto requestFor = [&](std::span<const std::uint32_t> words) {
         auto request = orderedPixelRequest(0x20600u, capabilities, words);
         request.target.supportedExtensions = extensions;
         request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
         request.context.userDataBaseRegister = 0;
         request.context.userData = userData;
-        auto pixel = ShaderRecompiler::Recompile(request);
+        request.target.bindlessFragmentSubgroups = false;
+        return request;
+    };
+    std::vector<std::uint32_t> indexed{0x7e100280u};
+    indexed.insert(indexed.end(), cases[0].first.begin(), cases[0].first.end());
+    for (const auto at : {1u, 4u}) {
+        indexed[at] |= 0x2000u;
+        indexed[at + 1u] |= 8u;
+    }
+    const auto indexedPixel = ShaderRecompiler::Recompile(requestFor(indexed));
+    const std::array<AgcDriver::Graphics::CompiledShader, 2> indexedShaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &indexedPixel, 0}}};
+    AgcDriver::Graphics::ValidateShaders(indexedShaders, state, subgroup, false, false, false, false, false, true);
+    std::cout << "A pixel shader with only IDXEN buffer accesses needed no fragment subgroups\n";
+    auto addTidData = userData;
+    addTidData[7] |= 0x00800000u;
+    auto addTid = requestFor(cases[0].first);
+    addTid.context.userData = addTidData;
+    expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(addTid)); }, "buffer ADD_TID in a pixel shader needs fragment-stage subgroups");
+    auto indexedAddTid = requestFor(indexed);
+    indexedAddTid.context.userData = addTidData;
+    static_cast<void>(ShaderRecompiler::Recompile(indexedAddTid));
+    for (const auto& [words, views] : cases) {
+        auto pixel = ShaderRecompiler::Recompile(requestFor(words));
         const auto declared = bufferViews(pixel.spirv.Words());
         std::string names;
         for (const auto& name : declared) names += " " + name;
