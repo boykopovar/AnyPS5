@@ -17756,6 +17756,14 @@ bool shadowedKeyStoreTests(const Device& device, Recorder& recorder) {
     Require(!WaitForKeyWriters(resource, surfaceBytes).has_value() && recorder.PendingWriteOverlaps(address, keyCount), "the key writers over a stale unit shadow were waited for");
     recorder.Sync();
     Require(keys[0] == 0x40 && keys[unit - 1] == 0x40, "a stale unit's slab bytes were published");
+    shadow(0x22);
+    MarkDccUncompressed(context, address, surfaceBytes, keyCount);
+    Require(recorder.PendingWriteOverlaps(address, keyCount) && !AnyShadowedOverlaps(address, unit), "a key store over part of a shadowed unit was not recorded behind the unit's publish");
+    recorder.Submit();
+    device.WaitQueue();
+    recorder.Sync();
+    Require(keys[keyCount] == 0x22 && keys[unit - 1] == 0x22, "the publish before a key store did not land beside the keys");
+    Require(std::all_of(keys, keys + keyCount, [](std::uint8_t key) { return key == 0xff; }), "a key store behind a shadow publish kept the published bytes as keys");
     return true;
 }
 

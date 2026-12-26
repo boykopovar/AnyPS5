@@ -2578,7 +2578,7 @@ void Recorder::QueueKeyStore(VkBuffer buffer, VkDeviceSize first, VkDeviceSize l
     std::vector<PendingWrite> pendingFills;
     if (eligible && !PendingWriteSettled(begin, static_cast<std::size_t>(end - begin))) {
         auto pending = PendingWritesOver(begin, static_cast<std::size_t>(end - begin));
-        eligible = std::all_of(pending.begin(), pending.end(), [](const PendingWrite& write) { return write.value >= 0 || write.value == ShadowPublishWrite; });
+        eligible = std::all_of(pending.begin(), pending.end(), [](const PendingWrite& write) { return write.value >= 0; });
         static const bool trace = std::getenv("APS5_TRACE_KEY_GUARD") != nullptr;
         static std::atomic<int> traced{0};
         if (!eligible && trace && traced.fetch_add(1, std::memory_order_relaxed) < 40) {
@@ -2591,7 +2591,6 @@ void Recorder::QueueKeyStore(VkBuffer buffer, VkDeviceSize first, VkDeviceSize l
             std::fprintf(stderr, "[key-guard] unguarded 0x%llx+0x%zx: pending%s\n", static_cast<unsigned long long>(begin), static_cast<std::size_t>(end - begin), text.c_str());
         }
         if (eligible) {
-            std::erase_if(pending, [](const PendingWrite& write) { return write.value < 0; });
             std::sort(pending.begin(), pending.end(), [](const PendingWrite& a, const PendingWrite& b) { return a.note < b.note; });
             pendingFills = std::move(pending);
         }
@@ -5157,9 +5156,9 @@ void Recorder::notePendingRanges(std::span<const std::pair<std::uint64_t, std::u
     std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
-void Recorder::NoteStampedWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, int value) {
+void Recorder::NoteStampedWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     const auto first = writeNoteCount + 1;
-    notePendingRanges(ranges, value);
+    NotePendingWrites(ranges);
     if (open == nullptr) return;
     for (auto note = first; note <= writeNoteCount; ++note) open->stampedNotes.push_back(note);
 }
