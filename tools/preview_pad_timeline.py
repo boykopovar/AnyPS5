@@ -9,8 +9,8 @@ from pad_input import MAX_SEQUENCE
 from pad_timeline import compile_timeline, load_timeline
 
 
-def preview(document, repeat=1, gap_ms=200):
-    compiled = compile_timeline(document, MAX_SEQUENCE, repeat, gap_ms)
+def preview(document, repeat=1, gap_ms=200, start_delay_ms=0):
+    compiled = compile_timeline(document, MAX_SEQUENCE, repeat, gap_ms, start_delay_ms)
     events = []
     for line in compiled.splitlines()[1:]:
         at_ms, hold_ms, buttons, *axes = map(int, line.split())
@@ -30,11 +30,12 @@ def main(argv=None):
     parser.add_argument("timeline", type=Path)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--gap-ms", type=int, default=200)
+    parser.add_argument("--start-delay-ms", type=int, default=0)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:
         document = load_timeline(args.timeline)
-        result = preview(document, args.repeat, args.gap_ms)
+        result = preview(document, args.repeat, args.gap_ms, args.start_delay_ms)
     except OSError as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
     except (ValueError, RecursionError) as error:

@@ -29,10 +29,11 @@ def integer(value, field, minimum, maximum):
     return value
 
 
-def compile_timeline(document, sequence, repeat=1, gap_ms=200):
+def compile_timeline(document, sequence, repeat=1, gap_ms=200, start_delay_ms=0):
     integer(sequence, "sequence", 1, MAX_SEQUENCE)
     integer(repeat, "repeat", 1, MAX_SEQUENCE)
     integer(gap_ms, "gap_ms", 0, 3600000)
+    integer(start_delay_ms, "start_delay_ms", 0, 3600000)
     if not isinstance(document, dict) or set(document) != {"version", "events"}:
         raise ValueError("timeline must contain version and events")
     if type(document["version"]) is not int or document["version"] != 1:
@@ -85,11 +86,11 @@ def compile_timeline(document, sequence, repeat=1, gap_ms=200):
     def render(repetitions):
         rows = [f"APS5_PAD_TIMELINE 1 {sequence} {len(events) * repetitions}"]
         for iteration in range(repetitions):
-            rows.extend(f"{start + iteration * period} {duration} {buttons}{axes}"
+            rows.extend(f"{start + start_delay_ms + iteration * period} {duration} {buttons}{axes}"
                         for start, duration, buttons, axes in events)
         return "\n".join(rows) + "\n"
 
-    max_repeat = min(4096 // len(events), (3600000 - previous_end) // period + 1)
+    max_repeat = min(4096 // len(events), (3600000 - start_delay_ms - previous_end) // period + 1)
     if max_repeat > 0:
         lowest, highest = 0, max_repeat + 1
         while highest - lowest > 1:
@@ -163,6 +164,7 @@ def main(argv=None):
     parser.add_argument("path", type=Path)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--gap-ms", type=int, default=200)
+    parser.add_argument("--start-delay-ms", type=int, default=0)
     args = parser.parse_args(argv)
     try:
         path = args.path
@@ -180,7 +182,7 @@ def main(argv=None):
         if not path.parent.is_dir():
             raise ValueError(f"directory does not exist: {path.parent}")
         document = load_timeline(args.timeline)
-        text = compile_timeline(document, next_sequence(path), args.repeat, args.gap_ms)
+        text = compile_timeline(document, next_sequence(path), args.repeat, args.gap_ms, args.start_delay_ms)
         queue_timeline(path, text)
     except (OSError, ValueError, RecursionError) as error:
         parser.exit(2, f"pad_timeline: {error}\n")
