@@ -1440,6 +1440,20 @@ private:
         return runtime.pendingWrite(runtime.userContext, records.base + *first, std::min<std::uint64_t>(span, records.size - *first));
     }
 
+    void WaitColumnWrite(std::uint64_t address, std::uint64_t bytes) const {
+        if (runtime.pendingWrite == nullptr || bytes == 0u || !runtime.pendingWrite(runtime.userContext, address, bytes)) return;
+        if (runtime.readWords != nullptr) {
+            std::array<std::uint32_t, 8> words{};
+            for (std::uint64_t offset = 0; offset < bytes; offset += words.size() * sizeof(std::uint32_t)) {
+                const auto count = static_cast<std::uint32_t>(std::min<std::uint64_t>(bytes - offset, words.size() * sizeof(std::uint32_t)) / sizeof(std::uint32_t));
+                if (count == 0u) break;
+                if (!runtime.readWords(runtime.userContext, address + offset, words.data(), count)) throw std::runtime_error("image table: failed to read guest memory at 0x" + hexText(address + offset));
+            }
+            return;
+        }
+        for (std::uint64_t offset = 0; offset < bytes; offset += sizeof(std::uint32_t)) static_cast<void>(Read(address + offset));
+    }
+
     void ReadColumn(const TableColumn& column, ColumnRecords& records, std::uint32_t limit, bool layoutOnly) {
         stamp = {};
         comparedRuns.clear();
@@ -1505,6 +1519,7 @@ private:
                                 return;
                             }
                         }
+                        WaitColumnWrite(addresses[0], static_cast<std::uint64_t>(column.dwordCount) * sizeof(std::uint32_t));
                         first = addresses[0];
                         past = addresses[0] + column.dwordCount * sizeof(std::uint32_t);
                     } else {
@@ -1515,6 +1530,7 @@ private:
                                 records.states[entry] = RecordState::Unmapped;
                                 return;
                             }
+                            WaitColumnWrite(*address, sizeof(std::uint32_t));
                             first = std::min(first, *address);
                             past = std::max(past, *address + sizeof(std::uint32_t));
                         }
