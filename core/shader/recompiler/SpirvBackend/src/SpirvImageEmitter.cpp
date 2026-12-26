@@ -847,8 +847,9 @@ std::uint32_t QueriedLod(SpirvValueEmitContext& ctx, const ImageEmitAccess& acce
     const auto f32 = TypeF32(state);
     state.module.EmitCapability(spv::CapabilityImageQuery);
     const auto sampled = MakeSampledImage(state, access.mem.resource, access.mem.sampler);
+    const auto coord = CoordF32(ctx, access, setup.layout.coord, setup.dimensionInfo.spatialComponents, AddressDimension(access).spatialComponents);
     const auto lods = state.module.AllocateId();
-    state.module.AddFunction(spv::OpImageQueryLod, TypeF32Vector(state, 2), lods, sampled, setup.coord);
+    state.module.AddFunction(spv::OpImageQueryLod, TypeF32Vector(state, 2), lods, sampled, coord);
     if (bias == 0u) return ComponentOf(state, f32, lods, 2u, 0u);
     return Binary(state, spv::OpFAdd, f32, ComponentOf(state, f32, lods, 2u, 1u), bias);
 }

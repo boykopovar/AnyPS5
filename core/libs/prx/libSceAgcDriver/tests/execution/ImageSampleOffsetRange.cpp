@@ -101,9 +101,9 @@ std::vector<std::uint32_t> ComputeCode() {
     return code.words;
 }
 
-std::vector<std::uint32_t> PixelCode(Opcode opcode, const std::optional<Offset>& offset, float bias, bool array) {
+std::vector<std::uint32_t> PixelCode(Opcode opcode, const std::optional<Offset>& offset, float bias, bool array, float shift) {
     Assembler code;
-    code.words.insert(code.words.end(), {0x100a0010u, 0x100c0210u});
+    code.words.insert(code.words.end(), {0x100a0010u, 0x100c0210u, 0x060a0affu, std::bit_cast<std::uint32_t>(shift)});
     if (offset) code.Move(4u, Packed(*offset));
     else code.words.insert(code.words.end(), {0x7e081100u, 0x36080881u, 0x4a080887u});
     if (opcode == SampleBO) {
@@ -343,6 +343,7 @@ struct PixelCase {
     bool computed = false;
     std::uint32_t maxLod = 0xfffu;
     bool array = false;
+    float shift = 0.0f;
 };
 
 void RunCases(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::uint32_t clamp, const std::string& label, const std::vector<PixelCase>& cases);
@@ -358,6 +359,7 @@ void RunBiasClamp(AgcDriver::VulkanDevice& device, ShaderRecompiler::SpirvTarget
         {SampleBO, "image_sample_b_o bias -20 sampler bias 17", 1.0f / Size, -20.0f, 1u, 17.0f},
         {SampleLO, "image_sample_l_o NaN LOD sampler bias 16 max LOD 1", 2.0f / Size, std::numeric_limits<float>::quiet_NaN(), 1u, 16.0f, false, 0x100u},
         {SampleO, "image_sample_o computed below a texel edge", 2.0f / Size * (1.0f - 1.0f / 65536.0f), 0.0f, 0u, 0.0f, true, 0u},
+        {SampleO, "image_sample_o point rounded two texels apart", 1.25f / Size, 0.0f, 0u, 0.0f, false, 0xfffu, false, 0.125f / Size},
         {SampleO, "image_sample_o 2d array", 2.0f / Size, 0.0f, 1u, 0.0f, false, 0xfffu, true},
         {SampleO, "image_sample_o computed 2d array", 2.0f / Size, 0.0f, 1u, 0.0f, true, 0xfffu, true},
     });
@@ -389,19 +391,20 @@ void RunPixel(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarg
 void RunCases(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::uint32_t clamp, const std::string& label, const std::vector<PixelCase>& cases) {
     for (const auto& test : cases) {
         for (const auto& constant : {Offsets[0], Offsets[3], Offsets[6]}) {
-            const auto words = PixelCode(test.opcode, test.computed ? std::nullopt : std::optional(constant), test.bias, test.array);
+            const auto words = PixelCode(test.opcode, test.computed ? std::nullopt : std::optional(constant), test.bias, test.array, test.shift);
             alignas(256) std::array<std::uint32_t, 64> code{};
             Require(words.size() <= code.size(), "image sample offset range: the pixel program does not fit");
             std::copy(words.begin(), words.end(), code.begin());
             Draw(device, target, std::span<const std::uint32_t>(code).first(words.size()), test.scale, clamp, test.samplerBias, test.maxLod, test.array);
             const auto texels = test.scale * static_cast<float>(Size >> test.level);
+            const auto shift = test.shift * static_cast<float>(Size >> test.level);
             for (std::uint32_t pixel = 0; pixel < Width * Size; ++pixel) {
                 const auto x = pixel % Width;
                 const auto y = pixel / Width;
                 const auto offset = test.computed ? Offset{7 + static_cast<std::int32_t>(x & 1u), 0} : constant;
                 std::array<std::uint32_t, 4> read{};
                 for (std::uint32_t component = 0; component < 4u; ++component) read[component] = std::to_integer<std::uint32_t>(Pixels[pixel * 4u + component]);
-                const auto texelX = static_cast<std::int32_t>((static_cast<float>(x) + 0.5f) * texels + 1.0f / 512.0f);
+                const auto texelX = static_cast<std::int32_t>((static_cast<float>(x) + 0.5f) * texels + shift + 1.0f / 512.0f);
                 const auto texelY = static_cast<std::int32_t>((static_cast<float>(y) + 0.5f) * texels + 1.0f / 512.0f);
                 RequireTexel(label + " " + test.name + " (" + std::to_string(offset[0]) + ", " + std::to_string(offset[1]) + ") level " + std::to_string(test.level) + " pixel " + std::to_string(x) + "," + std::to_string(y), read, Texel(test.level, texelX, texelY, offset, clamp));
             }
