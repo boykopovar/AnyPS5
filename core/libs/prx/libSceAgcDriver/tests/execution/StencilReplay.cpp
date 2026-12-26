@@ -9,6 +9,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
+#include "RecordingTableHook.hpp"
 #include "StencilReplay.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
@@ -28,6 +29,7 @@
 #include <iostream>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -47,16 +49,16 @@ namespace {
 using AgcDriver::Graphics::Require;
 using ShaderRecompiler::ShaderStage;
 
-PFN_vkCmdBindPipeline NativeBind = nullptr;
+std::array<PFN_vkCmdBindPipeline, 2> NativeBind{};
 std::atomic<std::uint64_t> GraphicsBinds{0u};
 
-PFN_vkCmdBeginRenderingKHR NativeBeginRendering = nullptr;
-PFN_vkCmdEndRenderingKHR NativeEndRendering = nullptr;
+std::array<PFN_vkCmdBeginRenderingKHR, 2> NativeBeginRendering{};
+std::array<PFN_vkCmdEndRenderingKHR, 2> NativeEndRendering{};
 std::atomic<std::uint64_t> RenderingsBegun{0u};
 std::atomic<std::uint64_t> RenderingsEnded{0u};
 
-PFN_vkCmdDraw NativeDraw = nullptr;
-PFN_vkCmdDrawIndexed NativeDrawIndexed = nullptr;
+std::array<PFN_vkCmdDraw, 2> NativeDraw{};
+std::array<PFN_vkCmdDrawIndexed, 2> NativeDrawIndexed{};
 std::atomic<std::uint64_t> GraphicsDraws{0u};
 
 struct RecordedDraw {
@@ -71,64 +73,58 @@ std::mutex TraceLock;
 std::vector<RecordedDraw> DrawTrace;
 std::vector<RecordedDraw> LastTrace;
 
+template<std::size_t Table>
 VKAPI_ATTR void VKAPI_CALL CountBind(VkCommandBuffer commands, VkPipelineBindPoint point, VkPipeline pipeline) {
     if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) ++GraphicsBinds;
-    NativeBind(commands, point, pipeline);
+    NativeBind[Table](commands, point, pipeline);
 }
 
+template<std::size_t Table>
 VKAPI_ATTR void VKAPI_CALL CountBeginRendering(VkCommandBuffer commands, const VkRenderingInfo* rendering) {
     ++RenderingsBegun;
-    NativeBeginRendering(commands, rendering);
+    NativeBeginRendering[Table](commands, rendering);
 }
 
+template<std::size_t Table>
 VKAPI_ATTR void VKAPI_CALL CountEndRendering(VkCommandBuffer commands) {
     ++RenderingsEnded;
-    NativeEndRendering(commands);
+    NativeEndRendering[Table](commands);
 }
 
+template<std::size_t Table>
 VKAPI_ATTR void VKAPI_CALL CountDraw(VkCommandBuffer commands, std::uint32_t vertices, std::uint32_t instances, std::uint32_t firstVertex, std::uint32_t firstInstance) {
     ++GraphicsDraws;
     {
         const std::lock_guard lock(TraceLock);
         DrawTrace.push_back({false, vertices, instances, firstVertex, 0, firstInstance});
     }
-    NativeDraw(commands, vertices, instances, firstVertex, firstInstance);
+    NativeDraw[Table](commands, vertices, instances, firstVertex, firstInstance);
 }
 
+template<std::size_t Table>
 VKAPI_ATTR void VKAPI_CALL CountDrawIndexed(VkCommandBuffer commands, std::uint32_t indices, std::uint32_t instances, std::uint32_t firstIndex, std::int32_t vertexOffset, std::uint32_t firstInstance) {
     ++GraphicsDraws;
     {
         const std::lock_guard lock(TraceLock);
         DrawTrace.push_back({true, indices, instances, firstIndex, vertexOffset, firstInstance});
     }
-    NativeDrawIndexed(commands, indices, instances, firstIndex, vertexOffset, firstInstance);
+    NativeDrawIndexed[Table](commands, indices, instances, firstIndex, vertexOffset, firstInstance);
 }
 
 struct BindTrace {
-    AgcDriver::Graphics::DeviceFunctions* functions;
-    explicit BindTrace(const AgcDriver::VulkanDevice& device) {
-        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
-        functions = const_cast<AgcDriver::Graphics::DeviceFunctions*>(context.functions);
-        Require(functions != nullptr, "native pipeline bind table is unavailable");
-        NativeBind = reinterpret_cast<PFN_vkCmdBindPipeline>(context.deviceProc(context.device, "vkCmdBindPipeline"));
-        NativeDraw = reinterpret_cast<PFN_vkCmdDraw>(context.deviceProc(context.device, "vkCmdDraw"));
-        NativeDrawIndexed = reinterpret_cast<PFN_vkCmdDrawIndexed>(context.deviceProc(context.device, "vkCmdDrawIndexed"));
-        NativeBeginRendering = functions->cmdBeginRendering;
-        NativeEndRendering = functions->cmdEndRendering;
-        functions->cmdBindPipeline = CountBind;
-        functions->cmdDraw = CountDraw;
-        functions->cmdDrawIndexed = CountDrawIndexed;
-        if (NativeBeginRendering != nullptr && NativeEndRendering != nullptr) {
-            functions->cmdBeginRendering = CountBeginRendering;
-            functions->cmdEndRendering = CountEndRendering;
-        }
-    }
-    ~BindTrace() {
-        functions->cmdBindPipeline = NativeBind;
-        functions->cmdDraw = NativeDraw;
-        functions->cmdDrawIndexed = NativeDrawIndexed;
-        functions->cmdBeginRendering = NativeBeginRendering;
-        functions->cmdEndRendering = NativeEndRendering;
+    RecordingTableHook<AgcDriver::Graphics::TrackedFunction<PFN_vkCmdBindPipeline>> bind;
+    RecordingTableHook<PFN_vkCmdDraw> draw;
+    RecordingTableHook<PFN_vkCmdDrawIndexed> drawIndexed;
+    std::optional<RecordingTableHook<PFN_vkCmdBeginRenderingKHR>> beginRendering;
+    std::optional<RecordingTableHook<PFN_vkCmdEndRenderingKHR>> endRendering;
+    explicit BindTrace(const AgcDriver::VulkanDevice& device) : BindTrace(AgcDriver::VulkanDeviceTestAccess::ContextOf(device)) {}
+    explicit BindTrace(const AgcDriver::Graphics::Context& context)
+        : bind(context, &AgcDriver::Graphics::DeviceFunctions::cmdBindPipeline, "vkCmdBindPipeline", NativeBind, {&CountBind<0>, &CountBind<1>}),
+          draw(context, &AgcDriver::Graphics::DeviceFunctions::cmdDraw, "vkCmdDraw", NativeDraw, {&CountDraw<0>, &CountDraw<1>}),
+          drawIndexed(context, &AgcDriver::Graphics::DeviceFunctions::cmdDrawIndexed, "vkCmdDrawIndexed", NativeDrawIndexed, {&CountDrawIndexed<0>, &CountDrawIndexed<1>}) {
+        if (context.functions->cmdBeginRendering == nullptr || context.functions->cmdEndRendering == nullptr) return;
+        beginRendering.emplace(context, &AgcDriver::Graphics::DeviceFunctions::cmdBeginRendering, "vkCmdBeginRenderingKHR", NativeBeginRendering, std::array<PFN_vkCmdBeginRenderingKHR, 2>{&CountBeginRendering<0>, &CountBeginRendering<1>});
+        endRendering.emplace(context, &AgcDriver::Graphics::DeviceFunctions::cmdEndRendering, "vkCmdEndRenderingKHR", NativeEndRendering, std::array<PFN_vkCmdEndRenderingKHR, 2>{&CountEndRendering<0>, &CountEndRendering<1>});
     }
 };
 
@@ -353,7 +349,7 @@ int main(int argc, char** argv) {
                 state.blends.clear();
             };
             if (mode == "--pooled-fault") {
-                Require(AgcDriver::VulkanDeviceTestAccess::ContextOf(*device).functions->cmdBeginRendering == CountBeginRendering, "dynamic rendering is not counted");
+                Require(binds.beginRendering.has_value() && binds.endRendering.has_value(), "dynamic rendering is not counted");
                 const auto idle = [&] {
                     std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
                     device->WaitIdle();
