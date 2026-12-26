@@ -538,7 +538,9 @@ static bool EventsTellState(const std::vector<HostBinding>& bindings, const char
 void PadInput::readBindings(int slot) {
     auto& host = slots[slot];
     const std::unique_ptr<char, decltype(&SDL_free)> text(SDL_GameControllerMapping(host.controller), SDL_free);
-    const auto bindings = HostBindings(text != nullptr ? text.get() : "");
+    std::string mapping(text != nullptr ? text.get() : "");
+    std::erase(mapping, ' ');
+    const auto bindings = HostBindings(mapping);
     for (std::size_t index = 0; index < host.polledButtons.size(); ++index) host.polledButtons[index] = !EventsTellState(bindings, SDL_GameControllerGetStringForButton(static_cast<SDL_GameControllerButton>(index)), false);
     for (std::size_t index = 0; index < host.polledAxes.size(); ++index) host.polledAxes[index] = !EventsTellState(bindings, SDL_GameControllerGetStringForAxis(static_cast<SDL_GameControllerAxis>(index)), index < SDL_CONTROLLER_AXIS_TRIGGERLEFT);
 }
@@ -668,12 +670,13 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
                     readBindings(slot);
                 } else if (event.type == SDL_CONTROLLERAXISMOTION) {
                     const auto axis = static_cast<SDL_GameControllerAxis>(event.caxis.axis);
-                    if (axis < SDL_CONTROLLER_AXIS_MAX && !slots[slot].polledAxes[axis]) slots[slot].hostAxes[axis] = event.caxis.value;
+                    if (axis < SDL_CONTROLLER_AXIS_MAX && slots[slot].polledAxes[axis]) readPolled(slot);
+                    else if (axis < SDL_CONTROLLER_AXIS_MAX) slots[slot].hostAxes[axis] = event.caxis.value;
                 } else if (event.cbutton.button < SDL_CONTROLLER_BUTTON_MAX) {
                     const auto button = static_cast<SDL_GameControllerButton>(event.cbutton.button);
-                    if (!slots[slot].polledButtons[button]) slots[slot].hostButtons[button] = event.type == SDL_CONTROLLERBUTTONDOWN;
+                    if (slots[slot].polledButtons[button]) readPolled(slot);
+                    else slots[slot].hostButtons[button] = event.type == SDL_CONTROLLERBUTTONDOWN;
                 }
-                readPolled(slot);
                 slots[slot].state = sampleController(slot);
                 const bool trigger = event.type == SDL_CONTROLLERAXISMOTION &&
                     (event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT);

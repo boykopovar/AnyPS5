@@ -739,6 +739,17 @@ void MappingsOutsideTheUsual(PadInput& padInput, DisplayWindow& window) {
     Require(!released.empty());
     for (const auto& sample : released) Require(sample.left_stick_y == Centre);
 
+    button(PressInput, true);
+    button(PressInput, false);
+    Require(SDL_JoystickSetVirtualAxis(joystick, 0, SDL_JOYSTICK_AXIS_MIN) == 0);
+    SDL_GameControllerUpdate();
+    HandleQueuedEvents(padInput, window);
+    const auto tappedThenMoved = ReadQueued();
+    Require(tappedThenMoved.size() == 3);
+    Require(tappedThenMoved[0].buttons == Cross && tappedThenMoved[0].left_stick_x == 255 && tappedThenMoved[0].right_stick_x == 255);
+    Require(tappedThenMoved[1].buttons == 0 && tappedThenMoved[1].left_stick_x == 255 && tappedThenMoved[1].right_stick_x == 255);
+    Require(tappedThenMoved[2].buttons == 0 && tappedThenMoved[2].left_stick_x == 0 && tappedThenMoved[2].right_stick_x == 0);
+
     button(TriggerInput, true);
     button(TriggerInput, false);
     HandleQueuedEvents(padInput, window);
@@ -754,9 +765,10 @@ void MappingsOutsideTheUsual(PadInput& padInput, DisplayWindow& window) {
 
 void OutputsWithTwoBindings(PadInput& padInput, DisplayWindow& window) {
     constexpr std::uint32_t Cross = 0x4000;
+    constexpr std::uint32_t Circle = 0x2000;
     constexpr std::uint32_t L2 = 0x0100;
-    constexpr std::array<int, 2> firstInputs{0, 2};
-    constexpr std::array<int, 2> secondInputs{1, 3};
+    constexpr std::array<int, 3> firstInputs{0, 2, 4};
+    constexpr std::array<int, 3> secondInputs{1, 3, 5};
     SDL_VirtualJoystickDesc desc{};
     desc.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
     desc.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
@@ -769,7 +781,7 @@ void OutputsWithTwoBindings(PadInput& padInput, DisplayWindow& window) {
     Require(device >= 0);
     std::array<char, 33> guid{};
     SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(device), guid.data(), static_cast<int>(guid.size()));
-    Require(SDL_GameControllerAddMapping((std::string(guid.data()) + "," + desc.name + ",a:b0,a:b1,lefttrigger:b2,lefttrigger:b3,").c_str()) >= 0);
+    Require(SDL_GameControllerAddMapping((std::string(guid.data()) + "," + desc.name + ",a:b0,a:b1,lefttrigger:b2,lefttrigger:b3,b:b4, b :b5,").c_str()) >= 0);
 
     SDL_Event event{};
     event.type = SDL_CONTROLLERDEVICEADDED;
@@ -778,17 +790,17 @@ void OutputsWithTwoBindings(PadInput& padInput, DisplayWindow& window) {
     Require(padInput.SlotOccupied(0));
     SDL_Joystick* joystick = SDL_JoystickFromInstanceID(SDL_JoystickGetDeviceInstanceID(device));
     Require(joystick != nullptr);
-    const auto press = [&](const std::array<int, 2>& inputs, bool down) {
+    const auto press = [&](const std::array<int, 3>& inputs, bool down) {
         for (const int input : inputs) Require(SDL_JoystickSetVirtualButton(joystick, input, down ? 1 : 0) == 0);
         SDL_GameControllerUpdate();
         HandleQueuedEvents(padInput, window);
     };
     press(firstInputs, true);
     press(secondInputs, true);
-    Require(Pad::ReadState(0).buttons == (Cross | L2) && Pad::ReadState(0).analog_buttons_l2 == 255);
+    Require(Pad::ReadState(0).buttons == (Cross | Circle | L2) && Pad::ReadState(0).analog_buttons_l2 == 255);
     ReadQueued();
     press(firstInputs, false);
-    for (const auto& sample : ReadQueued()) Require(sample.buttons == (Cross | L2) && sample.analog_buttons_l2 == 255);
+    for (const auto& sample : ReadQueued()) Require(sample.buttons == (Cross | Circle | L2) && sample.analog_buttons_l2 == 255);
     press(secondInputs, false);
     Require(Pad::ReadState(0).buttons == 0 && Pad::ReadState(0).analog_buttons_l2 == 0);
 
