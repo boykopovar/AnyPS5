@@ -123,7 +123,7 @@ class ConfirmTests(unittest.TestCase):
                 return json.dumps(data)
             return real(*args)
 
-        code, out, err = self.run_main(fake)
+        code, out, err = MainTests().run_main(fake)
         self.assertEqual(code, "1 pull requests not checked: #7")
         self.assertEqual(out, "")
         self.assertIn("cannot read #7: cannot compare b tree entries", err)
@@ -341,7 +341,7 @@ class MainTests(unittest.TestCase):
                 self.assertEqual(api.pages, [])
             return api(*args)
 
-        code, out, err = self.run_main(fake)
+        code, out, err = MainTests().run_main(fake)
         self.assertEqual(code, 0)
         self.assertEqual(queries, [None, "after=next", None, "after=next"])
         self.assertEqual([call[2] for call in api.calls if call[:2] == ("pr", "edit")], ["9", "10"])
