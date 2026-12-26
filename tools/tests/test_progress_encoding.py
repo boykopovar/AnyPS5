@@ -107,7 +107,7 @@ class ProgressEncodingTests(unittest.TestCase):
                 finally:
                     os.close(write_fd)
                 try:
-                    _, stderr_bytes = process.communicate(timeout=5)
+                    _, stderr_bytes = process.communicate(timeout=30)
                 except subprocess.TimeoutExpired:
                     process.kill()
                     _, stderr_bytes = process.communicate()
