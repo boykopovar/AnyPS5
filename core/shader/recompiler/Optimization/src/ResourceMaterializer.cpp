@@ -33,6 +33,7 @@
 #include <unordered_set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -615,6 +616,8 @@ struct ColumnRecords {
     bool outside = false;
     bool nested = false;
     bool sealed = false;
+    bool layoutOnly = false;
+    bool lazyLinear = false;
     std::vector<RecordState> states;
     std::vector<std::uint32_t> words;
     std::vector<std::uint64_t> pointers;
@@ -664,6 +667,8 @@ struct ColumnKey {
     std::uint32_t foldedCarry = 0;
     bool address = false;
     bool sampler = false;
+    bool narrowed = false;
+    std::uint64_t domainHash = 0;
 
     bool operator==(const ColumnKey& other) const = default;
 };
@@ -693,16 +698,26 @@ bool BindlessLayoutOnly() {
     return enabled;
 }
 
+bool BindlessLazy() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_BINDLESS_LAZY");
+        return text != nullptr && std::string_view(text) == "1";
+    }();
+    return enabled;
+}
+
 struct LayoutMemo {
     ColumnKey key;
     std::vector<std::pair<std::uint64_t, bool>> pages;
     std::vector<std::pair<std::uint64_t, bool>> words;
+    std::vector<std::uint64_t> outside;
     ColumnContents contents;
     std::uint64_t low = 0;
     std::uint64_t high = 0;
+    bool lazyLinear = false;
 
     std::size_t Footprint() const {
-        return (pages.size() + words.size()) * 3u + contents.codes.size() + contents.words.size() * 9u + contents.readRanges.size() * 4u;
+        return (pages.size() + words.size() + outside.size()) * 3u + contents.codes.size() + contents.words.size() * 9u + contents.readRanges.size() * 4u;
     }
 };
 
@@ -956,15 +971,33 @@ private:
         return runtime.accessible == nullptr || runtime.accessible(runtime.userContext, address, bytes);
     }
 
+    struct PageRangeKey {
+        std::uint64_t page = 0;
+        std::uint64_t first = 0;
+        std::uint64_t last = 0;
+
+        bool operator==(const PageRangeKey& other) const = default;
+    };
+
+    struct PageRangeKeyHash {
+        std::size_t operator()(const PageRangeKey& key) const {
+            std::uint64_t hash = key.page;
+            hash ^= key.first + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u);
+            hash ^= key.last + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u);
+            return static_cast<std::size_t>(hash);
+        }
+    };
+
     bool PageAccessible(std::uint64_t address, std::uint64_t begin, std::uint64_t end) {
         indirectDword = 0u;
         accessibleChecks = 0u;
         const auto page = address & ~(PageBytes - 1u);
-        if (const auto found = pages.find(page); found != pages.end()) return found->second;
         const auto first = std::max(page, begin);
         const auto last = std::min(page + PageBytes, end);
+        const PageRangeKey key{page, first, last};
+        if (const auto found = pages.find(key); found != pages.end()) return found->second;
         const bool accessible = first < last && Accessible(first, last - first);
-        pages.emplace(page, accessible);
+        pages.emplace(key, accessible);
         return accessible;
     }
 
@@ -1334,14 +1367,61 @@ private:
     }
 
     bool LayoutOnlyColumn(const TableColumn& column, std::uint32_t source) const {
-        if (!runtime.bindlessImages || !BindlessLayoutOnly() || !column.address || column.buffer || column.sampler || column.indirect) return false;
+        if (!runtime.bindlessImages || !BindlessLayoutOnly() || column.buffer || column.dynamic || column.selected) return false;
+        if (column.sampler) {
+            if (!BindlessLazy()) return false;
+            bool paired = false;
+            for (std::uint32_t resource = 0; resource < plan.info.images.size(); ++resource) {
+                if (plan.info.images[resource].source == source) return false;
+            }
+            for (std::uint32_t index = 0; index < plan.info.samplers.size(); ++index) {
+                const auto& sampler = plan.info.samplers[index];
+                if (sampler.source != source) continue;
+                if (sampler.table == NoTable || sampler.nestedTable) return false;
+                for (const auto& pair : plan.info.sampledPairs) {
+                    if (pair.sampler != index) continue;
+                    if (pair.image >= plan.info.images.size() || plan.info.images[pair.image].table == NoTable || !ResourceMaterializer::BindlessImage(plan.info, plan.stage, pair.image)) return false;
+                    paired = true;
+                }
+            }
+            return paired;
+        }
         bool used = false;
         for (std::uint32_t resource = 0; resource < plan.info.images.size(); ++resource) {
             if (plan.info.images[resource].source != source) continue;
-            if (!ResourceMaterializer::BindlessImage(plan.info, plan.stage, resource)) return false;
+            const auto& image = plan.info.images[resource];
+            if (image.table == NoTable || !ResourceMaterializer::BindlessImage(plan.info, plan.stage, resource)) return false;
+            if (runtime.normalizeImageView != nullptr && registeredSampledArrayCandidate(image)) return false;
             used = true;
         }
         return used && std::ranges::none_of(plan.info.samplers, [&](const SamplerResource& sampler) { return sampler.source == source; });
+    }
+
+    bool ColumnWritePending(const TableColumn& column, const ColumnRecords& records) const {
+        if (runtime.pendingWrite == nullptr || records.keys == 0u || column.dwordCount == 0u) return false;
+        const std::uint64_t span = static_cast<std::uint64_t>(records.keys - 1u) * column.stride + (column.dwordCount - 1u) * 4u + 4u;
+        if (column.address) {
+            const auto first = ImageTableAbi::ScalarAddressDword(records.base, column.addend, column.offset);
+            if (!first.has_value() || *first > std::numeric_limits<std::uint64_t>::max() - span) return false;
+            return runtime.pendingWrite(runtime.userContext, *first, span);
+        }
+        const auto first = ImageTableAbi::ScalarBufferDword(column.addend, column.offset, records.size);
+        if (!first.has_value() || *first >= records.size) return false;
+        return runtime.pendingWrite(runtime.userContext, records.base + *first, std::min<std::uint64_t>(span, records.size - *first));
+    }
+
+    void WaitColumnWrite(std::uint64_t address, std::uint64_t bytes) const {
+        if (runtime.pendingWrite == nullptr || bytes == 0u || !runtime.pendingWrite(runtime.userContext, address, bytes)) return;
+        if (runtime.readWords != nullptr) {
+            std::array<std::uint32_t, 8> words{};
+            for (std::uint64_t offset = 0; offset < bytes; offset += words.size() * sizeof(std::uint32_t)) {
+                const auto count = static_cast<std::uint32_t>(std::min<std::uint64_t>(bytes - offset, words.size() * sizeof(std::uint32_t)) / sizeof(std::uint32_t));
+                if (count == 0u) break;
+                if (!runtime.readWords(runtime.userContext, address + offset, words.data(), count)) throw std::runtime_error("image table: failed to read guest memory at 0x" + hexText(address + offset));
+            }
+            return;
+        }
+        for (std::uint64_t offset = 0; offset < bytes; offset += sizeof(std::uint32_t)) static_cast<void>(Read(address + offset));
     }
 
     void ReadColumn(const TableColumn& column, ColumnRecords& records, std::uint32_t limit, bool layoutOnly) {
@@ -1362,6 +1442,15 @@ private:
         const auto end = records.base + records.size;
         if (column.indirect) {
             unread();
+            if (layoutOnly) {
+                tableCounters().layoutOnly.fetch_add(1, std::memory_order_relaxed);
+                tables.layoutOnly = true;
+                records.layoutOnly = true;
+                DescriptorValue value;
+                value.dwordCount = column.sampler || column.buffer ? 4u : 8u;
+                value.availableDwordMask = static_cast<std::uint8_t>((1u << column.dwordCount) - 1u);
+                records.distinct.push_back(value);
+            }
             if (column.buffer || column.pointerKeyed) records.pointers.assign(records.keys, ImageTableAbi::UncapturedPointer);
             std::size_t slotCount = 16u;
             while (slotCount < static_cast<std::size_t>(records.keys) * 2u) slotCount *= 2u;
@@ -1379,6 +1468,50 @@ private:
                     tables.ranges.emplace_back(*low, 2u * sizeof(std::uint32_t));
                 }
                 if (column.buffer) records.pointers[entry] = pointer;
+                if (layoutOnly) {
+                    if (column.dwordCount == 0u) {
+                        records.states[entry] = RecordState::Unmapped;
+                        return;
+                    }
+                    std::uint64_t first = std::numeric_limits<std::uint64_t>::max();
+                    std::uint64_t past = 0;
+                    std::array<std::uint64_t, 8> addresses{};
+                    bool contiguous = column.dwordCount > 1u && column.dwordCount <= addresses.size();
+                    for (std::uint32_t dword = 0; contiguous && dword < column.dwordCount; dword++) {
+                        const auto address = ImageTableAbi::ScalarAddressDword(pointer, column.indirectOffset, column.indirectImmediate + dword * 4u);
+                        contiguous = address.has_value() && (*address & 3u) == 0u && (dword == 0u || *address == addresses[0] + dword * 4u);
+                        if (contiguous) addresses[dword] = *address;
+                    }
+                    if (contiguous) {
+                        for (std::uint32_t dword = 0; dword < column.dwordCount; dword++) {
+                            if (!AddressAccessible(addresses[dword])) {
+                                records.states[entry] = RecordState::Unmapped;
+                                return;
+                            }
+                        }
+                        WaitColumnWrite(addresses[0], static_cast<std::uint64_t>(column.dwordCount) * sizeof(std::uint32_t));
+                        first = addresses[0];
+                        past = addresses[0] + column.dwordCount * sizeof(std::uint32_t);
+                    } else {
+                        for (std::uint32_t dword = 0; dword < column.dwordCount; dword++) {
+                            auto address = ImageTableAbi::ScalarAddressDword(pointer, column.indirectOffset, column.indirectImmediate + dword * 4u);
+                            if (address.has_value() && (*address & 3u) != 0u) address.reset();
+                            if (!address.has_value() || !AddressAccessible(*address)) {
+                                records.states[entry] = RecordState::Unmapped;
+                                return;
+                            }
+                            WaitColumnWrite(*address, sizeof(std::uint32_t));
+                            first = std::min(first, *address);
+                            past = std::max(past, *address + sizeof(std::uint32_t));
+                        }
+                    }
+                    if (records.states[entry] != RecordState::Read) return;
+                    records.words[entry] = 0u;
+                    records.addresses[entry] = first;
+                    tables.ranges.emplace_back(first, past - first);
+                    if (column.buffer) records.readRanges.emplace_back(first, past - first);
+                    return;
+                }
                 DescriptorValue value;
                 value.dwordCount = column.sampler || column.buffer ? 4u : 8u;
                 std::uint64_t first = std::numeric_limits<std::uint64_t>::max();
@@ -1444,6 +1577,7 @@ private:
                 if (const auto seen = pointerSlots[slot].second; seen != NoRecord) {
                     records.states[record] = records.states[seen];
                     records.words[record] = records.words[seen];
+                    records.addresses[record] = records.addresses[seen];
                     if (column.buffer || column.pointerKeyed) records.pointers[record] = records.pointers[seen];
                     continue;
                 }
@@ -1454,12 +1588,12 @@ private:
             if (column.pointerKeyed && column.pointerChaseDepth != 0u) ChaseClosure(column, records, limit, readEntry);
             return;
         }
-        if (layoutOnly && !records.narrowed && records.outside) {
+        if (layoutOnly && !ColumnWritePending(column, records)) {
             ReadLayout(column, records);
             return;
         }
         const bool memoized = TableSnapshotReuse() && !records.narrowed && records.keys != 0u;
-        const auto key = KeyOf(column, records);
+        const auto key = memoized ? KeyOf(column, records) : ColumnKey{};
         if (memoized && Reuse(key, column, records, false)) return;
         if (memoized && !column.address && records.size != 0u && runtime.stampWrites != nullptr) {
             const auto span = std::min<std::uint64_t>(records.size, static_cast<std::uint64_t>(column.addend) + column.offset + static_cast<std::uint64_t>(records.keys) * column.stride + column.dwordCount * 4u);
@@ -1504,7 +1638,12 @@ private:
     };
 
     static ColumnKey KeyOf(const TableColumn& column, const ColumnRecords& records) {
-        return {records.base, records.size, records.records, records.keys, column.stride, column.addend, column.offset, column.dwordCount, column.maxKey, column.foldedAddend, column.foldedCarry, column.address, column.sampler};
+        std::uint64_t domainHash = 0;
+        if (records.narrowed) {
+            domainHash = 0xcbf29ce484222325ull;
+            for (const auto state : records.states) domainHash = (domainHash ^ static_cast<std::uint8_t>(state)) * 0x100000001b3ull;
+        }
+        return {records.base, records.size, records.records, records.keys, column.stride, column.addend, column.offset, column.dwordCount, column.maxKey, column.foldedAddend, column.foldedCarry, column.address, column.sampler, records.narrowed, domainHash};
     }
 
     ColumnWalk WalkColumn(const TableColumn& column, ColumnRecords& records, LayoutChecks* checks) {
@@ -1515,9 +1654,11 @@ private:
         bool checkedAccessible = false;
         const auto accessible = [&](std::uint64_t address) {
             if (column.address) return checks != nullptr ? CheckedAddressAccessible(address, *checks) : AddressAccessible(address);
-            if ((address & ~(PageBytes - 1u)) != checkedPage) {
-                checkedPage = address & ~(PageBytes - 1u);
+            const auto page = address & ~(PageBytes - 1u);
+            if (page != checkedPage) {
+                checkedPage = page;
                 checkedAccessible = PageAccessible(address, records.base, end);
+                if (checks != nullptr) checks->pages.emplace_back(page, checkedAccessible);
             }
             return checkedAccessible;
         };
@@ -1622,27 +1763,96 @@ private:
         records.readRanges.resize(ranges);
     }
 
+    bool LazyLinearColumn(const TableColumn& column, const ColumnRecords& records) const {
+        if (!BindlessLazy() || !BindlessLayoutOnly() || column.address || column.indirect || column.selected || column.buffer || column.dynamic || column.pointerKeyed) return false;
+        if (!column.pointerHops.empty() || !column.pointerChases.empty() || column.foldedCarry != 0u || records.nested) return false;
+        if (records.narrowed && std::any_of(records.states.begin(), records.states.end(), [](RecordState state) { return state != RecordState::Read; })) return false;
+        if (column.stride == 0u || (column.stride & 3u) != 0u || (column.addend & 3u) != 0u || (column.offset & 3u) != 0u) return false;
+        if (column.dwordCount == 0u || column.dwordCount > 8u || column.stride < column.dwordCount * 4u) return false;
+        if (records.keys == 0u || records.size == 0u || records.records < records.keys) return false;
+        if (records.base > std::numeric_limits<std::uint64_t>::max() - records.size) return false;
+        const auto lastOffset = static_cast<std::uint64_t>(column.addend) + column.offset + static_cast<std::uint64_t>(records.keys - 1u) * column.stride;
+        const auto bytes = static_cast<std::uint64_t>(column.dwordCount) * sizeof(std::uint32_t);
+        return lastOffset <= 0xffffffffull && lastOffset <= std::numeric_limits<std::uint64_t>::max() - bytes && lastOffset + bytes <= 0x100000000ull && lastOffset + bytes <= records.size;
+    }
+
+    bool ReadLayoutLinear(const TableColumn& column, ColumnRecords& records) {
+        if (!LazyLinearColumn(column, records)) return false;
+        const bool memoized = TableSnapshotReuse();
+        const auto key = KeyOf(column, records);
+        const std::vector<std::uint64_t> outside;
+        if (memoized && ReuseLayout(key, records, outside, true)) return true;
+        const auto firstOffset = static_cast<std::uint64_t>(column.addend) + column.offset;
+        const auto lastOffset = firstOffset + static_cast<std::uint64_t>(records.keys - 1u) * column.stride + static_cast<std::uint64_t>(column.dwordCount) * sizeof(std::uint32_t);
+        const auto first = records.base + firstOffset;
+        const auto last = records.base + lastOffset;
+        if (first > last) return false;
+        LayoutChecks checks;
+        for (auto page = first & ~(PageBytes - 1u); page < last;) {
+            const bool accessible = PageAccessible(page, records.base, records.base + records.size);
+            checks.pages.emplace_back(page, accessible);
+            if (!accessible) return false;
+            if (page > std::numeric_limits<std::uint64_t>::max() - PageBytes) break;
+            page += PageBytes;
+        }
+        records.contents = {};
+        records.contents.codes = SharedValues<std::uint32_t>(std::vector<std::uint32_t>(records.keys, 0u));
+        DescriptorValue value;
+        value.dwordCount = column.sampler || column.buffer ? 4u : 8u;
+        value.availableDwordMask = static_cast<std::uint8_t>((1u << column.dwordCount) - 1u);
+        records.contents.words = SharedValues<DescriptorValue>(std::vector<DescriptorValue>{value});
+        records.sealed = true;
+        if (memoized) RememberLayout(key, records, true, std::move(checks), std::vector<std::uint64_t>{}, 0u, 0u);
+        return true;
+    }
+
     void ReadLayout(const TableColumn& column, ColumnRecords& records) {
         tableCounters().layoutOnly.fetch_add(1, std::memory_order_relaxed);
         tables.layoutOnly = true;
-        records.states.assign(records.keys, RecordState::Read);
+        records.layoutOnly = true;
+        if (ReadLayoutLinear(column, records)) {
+            records.lazyLinear = true;
+            return;
+        }
+        if (!records.narrowed) {
+            records.states.assign(records.keys, RecordState::Read);
+        } else {
+            for (auto& state : records.states) {
+                if (state != RecordState::OutsideDomain) state = RecordState::Read;
+            }
+        }
         records.words.assign(records.keys, 0u);
         const bool memoized = TableSnapshotReuse() && records.keys != 0u;
-        const auto key = KeyOf(column, records);
-        if (memoized && ReuseLayout(key, records)) return;
+        const auto key = memoized ? KeyOf(column, records) : ColumnKey{};
+        std::vector<std::uint64_t> outside;
+        if (memoized && records.narrowed) {
+            outside.assign((records.keys + 63u) / 64u, 0u);
+            for (std::uint32_t record = 0; record < records.keys; ++record) {
+                if (records.states[record] == RecordState::OutsideDomain) outside[record / 64u] |= std::uint64_t{1} << (record % 64u);
+            }
+        }
+        if (memoized && ReuseLayout(key, records, outside, false)) return;
         LayoutChecks checks;
         const auto walk = WalkColumn(column, records, &checks);
         IndexRecords(column, records, walk, nullptr);
-        const bool ranged = walk.low < walk.high;
+        const bool ranged = column.address && walk.low < walk.high;
         if (ranged) tables.ranges.emplace_back(walk.low, walk.high - walk.low);
         MergeReadRanges(records);
         Seal(records);
-        if (memoized) RememberLayout(key, records, std::move(checks), ranged ? walk.low : 0u, ranged ? walk.high : 0u);
+        if (memoized) RememberLayout(key, records, false, std::move(checks), std::move(outside), ranged ? walk.low : 0u, ranged ? walk.high : 0u);
     }
 
     bool LayoutHolds(const LayoutMemo& memo) {
         for (const auto& [page, accessible] : memo.pages) {
-            if (WholePageAccessible(page) != accessible) return false;
+            bool current = false;
+            if (memo.key.address) {
+                current = WholePageAccessible(page);
+            } else {
+                const auto first = std::max(page, memo.key.base);
+                const auto last = std::min(page + PageBytes, memo.key.base + memo.key.size);
+                current = first < last && Accessible(first, last - first);
+            }
+            if (current != accessible) return false;
         }
         for (const auto& [address, accessible] : memo.words) {
             if (Accessible(address, sizeof(std::uint32_t)) != accessible) return false;
@@ -1650,11 +1860,12 @@ private:
         return true;
     }
 
-    bool ReuseLayout(const ColumnKey& key, ColumnRecords& records) {
+    bool ReuseLayout(const ColumnKey& key, ColumnRecords& records, const std::vector<std::uint64_t>& outside, bool lazyLinear) {
         auto& memos = LayoutMemos();
-        const auto found = std::find_if(memos.begin(), memos.end(), [&](const LayoutMemo& entry) { return entry.key == key; });
+        const auto found = std::find_if(memos.begin(), memos.end(), [&](const LayoutMemo& entry) { return entry.key == key && entry.outside == outside && entry.lazyLinear == lazyLinear; });
         if (found == memos.end() || !LayoutHolds(*found)) return false;
         records.contents = found->contents;
+        records.lazyLinear = found->lazyLinear;
         records.sealed = true;
         if (found->low < found->high) tables.ranges.emplace_back(found->low, found->high - found->low);
         tableCounters().layoutReused.fetch_add(1, std::memory_order_relaxed);
@@ -1663,9 +1874,9 @@ private:
         return true;
     }
 
-    void RememberLayout(const ColumnKey& key, const ColumnRecords& records, LayoutChecks&& checks, std::uint64_t low, std::uint64_t high) {
+    void RememberLayout(const ColumnKey& key, const ColumnRecords& records, bool lazyLinear, LayoutChecks&& checks, std::vector<std::uint64_t>&& outside, std::uint64_t low, std::uint64_t high) {
         auto& memos = LayoutMemos();
-        auto found = std::find_if(memos.begin(), memos.end(), [&](const LayoutMemo& entry) { return entry.key == key; });
+        auto found = std::find_if(memos.begin(), memos.end(), [&](const LayoutMemo& entry) { return entry.key == key && entry.outside == outside && entry.lazyLinear == lazyLinear; });
         if (found == memos.end()) found = memos.emplace(memos.end());
         std::sort(checks.pages.begin(), checks.pages.end());
         checks.pages.erase(std::unique(checks.pages.begin(), checks.pages.end()), checks.pages.end());
@@ -1674,9 +1885,11 @@ private:
         found->key = key;
         found->pages = std::move(checks.pages);
         found->words = std::move(checks.words);
+        found->outside = std::move(outside);
         found->contents = records.contents;
         found->low = low;
         found->high = high;
+        found->lazyLinear = lazyLinear;
         if (found->Footprint() > ColumnMemoWords) {
             memos.erase(found);
             return;
@@ -1828,6 +2041,8 @@ private:
         out.fault = records.fault;
         out.outside = records.outside;
         out.nested = records.nested;
+        out.layoutOnly = records.layoutOnly;
+        out.lazyLinear = records.lazyLinear;
         if (!records.pointers.empty()) out.pointers = SharedValues<std::uint64_t>(records.pointers);
         out.codes = records.contents.codes;
         out.words = records.contents.words;
@@ -1994,7 +2209,7 @@ private:
     std::vector<ParentScan> parentScans;
     std::map<std::uint32_t, ColumnRecords> columns;
     HashScratchIndex wordsIndex{threadScratch<HashSlot, WordsIndexTag>()};
-    std::unordered_map<std::uint64_t, bool> pages;
+    std::unordered_map<PageRangeKey, bool, PageRangeKeyHash> pages;
     std::unordered_map<std::uint64_t, bool> wholePages;
     SrtWriteStamp stamp;
     std::vector<std::pair<std::uint64_t, std::uint32_t>> comparedRuns;
@@ -3295,6 +3510,21 @@ bool ResourceMaterializer::UsesBindlessImages(const ShaderInfo& info, IrShaderSt
     return false;
 }
 
+bool ResourceMaterializer::AllBindlessImageTables(const ShaderInfo& info, IrShaderStage stage) {
+    bool tables = false;
+    for (std::uint32_t resource = 0; resource < info.images.size(); ++resource) {
+        if (info.images[resource].table == NoTable) continue;
+        if (!BindlessImage(info, stage, resource)) return false;
+        tables = true;
+    }
+    for (const auto& pair : info.sampledPairs) {
+        if (pair.sampler >= info.samplers.size() || info.samplers[pair.sampler].table == NoTable) continue;
+        if (!BindlessImage(info, stage, pair.image)) return false;
+        tables = true;
+    }
+    return tables;
+}
+
 bool ResourceMaterializer::RequiresPointSampler(const ImageResource& mode) {
     return requiresPointSampler(mode);
 }
@@ -3388,6 +3618,10 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
             }
             if (sampler.table >= columns.size() || columns[sampler.table].fault != 0u) continue;
             const auto& samplerColumn = columns[sampler.table];
+            if (samplerColumn.layoutOnly) {
+                tableUses.insert(Bindless::TableUse{id, Bindless::TableSamplerClass, {}});
+                continue;
+            }
             for (std::uint32_t key = 0; key < samplerColumn.codes.size(); ++key) {
                 const auto* words = readable(samplerColumn, key, Bindless::Table::SamplerWords);
                 if (words == nullptr) continue;
@@ -3410,15 +3644,21 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
         const Bindless::TableUses shared(std::vector<Bindless::TableUse>(tableUses.begin(), tableUses.end()));
         std::uint64_t first = 0;
         std::uint32_t count = 0;
-        const auto flush = [&] {
-            if (count != 0u) {
-                const auto [run, inserted] = runs.try_emplace({first, count, stride, dwords}, shared);
-                if (!inserted && run->second != shared) {
-                    std::vector<Bindless::TableUse> combined;
-                    std::ranges::set_union(run->second.Values(), shared.Values(), std::back_inserter(combined));
-                    run->second = Bindless::TableUses(std::move(combined));
-                }
+        const auto addRun = [&](std::uint64_t runFirst, std::uint32_t runCount) {
+            if (runCount == 0u) return;
+            const auto [run, inserted] = runs.try_emplace({runFirst, runCount, stride, dwords}, shared);
+            if (!inserted && run->second != shared) {
+                std::vector<Bindless::TableUse> combined;
+                std::ranges::set_union(run->second.Values(), shared.Values(), std::back_inserter(combined));
+                run->second = Bindless::TableUses(std::move(combined));
             }
+        };
+        if (column.lazyLinear && linear && column.keys != 0u) {
+            addRun(column.base + column.addend + column.offset, column.keys);
+            continue;
+        }
+        const auto flush = [&] {
+            addRun(first, count);
             count = 0;
         };
         for (std::uint32_t key = 0; key < column.codes.size(); ++key) {
