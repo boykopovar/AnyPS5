@@ -23,7 +23,15 @@ def comparison_owners(groups):
     return {name: owner for name, owner in terminal.items() if owner in groups}
 
 
-def compare(base, head):
+def symbol_states(section, owners):
+    result = {}
+    for state in ("done", "todo", "inert"):
+        for owner, symbol in progress.names(section, state, owners):
+            result[owner, symbol] = state
+    return result
+
+
+def compare(base, head, include_transitions=False):
     result = {}
     states = ("done", "todo", "inert")
     for section in ("libraries", "shaders"):
@@ -45,6 +53,14 @@ def compare(base, head):
         result[section] = {"baseline_percent": base[section]["percent"], "candidate_percent": head[section]["percent"],
                            "change_percentage_points": round(head[section]["percent"] - base[section]["percent"], 2),
                            "groups": list(groups.values())}
+        if include_transitions:
+            old_states = symbol_states(base[section], owners)
+            new_states = symbol_states(head[section], owners)
+            result[section]["transitions"] = [
+                {"owner": owner, "symbol": symbol, "from": old_states[owner, symbol], "to": new_states[owner, symbol]}
+                for owner, symbol in sorted(old_states.keys() & new_states.keys())
+                if old_states[owner, symbol] != new_states[owner, symbol]
+            ]
     return result
 
 
@@ -73,10 +89,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Compare progress snapshot symbol sets as JSON; coverage is not game compatibility")
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument("--transitions", action="store_true", help="include sorted symbol state transitions")
     args = parser.parse_args(argv)
     try:
         snapshots = [read_snapshot(path) for path in (args.baseline, args.candidate)]
-        text = json.dumps(compare(*snapshots), ensure_ascii=False, allow_nan=False, indent=2)
+        text = json.dumps(compare(*snapshots, include_transitions=args.transitions), ensure_ascii=False,
+                          allow_nan=False, indent=2)
     except (OSError, ValueError, RecursionError) as error:
         parser.error(str(error))
     with progress.closed_stdout_ignored():
