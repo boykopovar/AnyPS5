@@ -21,6 +21,7 @@
 #include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/SampleZeroColor.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/LabelDemand.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
@@ -170,7 +171,7 @@ TextureProfile& Profile() {
 
 void keepStorageTexture(Recorder& recorder, std::shared_ptr<StorageTexture> texture) {
     if (texture == nullptr) return;
-    if (!texture->Cached()) recorder.KeepBytes(texture.get(), static_cast<std::size_t>(texture->BudgetBytes()));
+    if (!texture->Cached()) recorder.KeepBytes(texture.get(), static_cast<std::size_t>(texture->HeldBytes()));
     recorder.Keep(std::move(texture));
 }
 
@@ -356,14 +357,21 @@ struct LiveImages {
     std::map<VkDevice, std::array<std::uint64_t, VK_MAX_MEMORY_HEAPS>> heapBytes;
 };
 
-void countLiveHeapBytes(LiveImages& live, const StorageTexture& texture, bool added) {
-    const auto heap = texture.MemoryHeap();
+void countLiveHeapBytes(LiveImages& live, VkDevice device, std::optional<std::uint32_t> heap, std::uint64_t bytes, bool added) {
     if (!heap) return;
-    const auto device = texture.Device();
     auto& heaps = live.heapBytes[device];
-    if (added) heaps[*heap] += texture.BudgetBytes();
-    else heaps[*heap] -= std::min(heaps[*heap], texture.BudgetBytes());
+    if (added) heaps[*heap] += bytes;
+    else heaps[*heap] -= std::min(heaps[*heap], bytes);
     if (std::all_of(heaps.begin(), heaps.end(), [](auto bytes) { return bytes == 0; })) live.heapBytes.erase(device);
+}
+
+std::optional<std::uint32_t> allocationHeap(const Context& context, const ImageAllocation& allocation) {
+    if (!allocation) return std::nullopt;
+    const auto type = allocation.MemoryType();
+    if (type >= std::min<std::uint32_t>(context.memory.memoryTypeCount, VK_MAX_MEMORY_TYPES)) return std::nullopt;
+    const auto heap = context.memory.memoryTypes[type].heapIndex;
+    if (heap >= std::min<std::uint32_t>(context.memory.memoryHeapCount, VK_MAX_MEMORY_HEAPS)) return std::nullopt;
+    return heap;
 }
 
 std::atomic<void (*)()> publishHookForTest{nullptr};
@@ -2302,7 +2310,7 @@ std::shared_ptr<StorageTexture> StorageTexture::CreateWithStorageFormat(const Co
         std::lock_guard lock(live.mutex);
         live.textures.push_back(texture.get());
         live.budgetBytes.fetch_add(texture->BudgetBytes(), std::memory_order_relaxed);
-        countLiveHeapBytes(live, *texture, true);
+        countLiveHeapBytes(live, texture->Device(), texture->MemoryHeap(), texture->BudgetBytes(), true);
     }
     if (profile) {
         auto& totals = Profile();
@@ -2989,6 +2997,26 @@ VkImageView StorageTexture::AttachmentView(VkFormat format, std::uint32_t mip, s
     Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &viewInfo, nullptr, &created), "vkCreateImageView attachment");
     attachmentViews.emplace(std::tuple{format, mip, depthSlice, layers, layer}, created);
     return created;
+}
+
+std::shared_ptr<SampleZeroColor> StorageTexture::SampleZeroAttachment(VkFormat format, std::uint32_t mip, std::uint32_t layer, std::uint32_t samples) {
+    const auto key = std::tuple{format, mip, layer, samples};
+    if (const auto found = sampleZeroColors.find(key); found != sampleZeroColors.end()) return found->second;
+    const auto elementFormat = TextureDetiler::ImageElementFormat(BytesPerElement(descriptor.format));
+    const bool planar = descriptor.dimension == TextureDimension::k2D || descriptor.dimension == TextureDimension::k2DArray;
+    if (!(attachable && planar && mip < descriptor.mipCount && elementFormat != VK_FORMAT_UNDEFINED && AllowsViewFormat(format) && AllowsViewFormat(elementFormat) && StorageFormatOrUndefined(context, elementFormat) == elementFormat)) RefuseSampleZeroColor("the copy needs a 2D image with a storage view of its elements");
+    const VkExtent2D extent{std::max(descriptor.width >> mip, 1u), std::max(descriptor.height >> mip, 1u)};
+    const auto copy = std::make_shared<SampleZeroColor>(context, format, elementFormat, extent, samples, elementLayerView(mip, layer));
+    {
+        auto& live = Live();
+        std::lock_guard lock(live.mutex);
+        sampleZeroColors.emplace(key, copy);
+        live.budgetBytes.fetch_add(copy->Memory().Size(), std::memory_order_relaxed);
+        countLiveHeapBytes(live, context.device, allocationHeap(context, copy->Memory()), copy->Memory().Size(), true);
+    }
+    RechargeCachedStorageImage(*this);
+    if (auto* recorder = Recorder::Active(); recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread()) recorder->RequestStorageReclaim();
+    return copy;
 }
 
 VkImageView StorageTexture::AttachmentProxyView() {
@@ -8894,7 +8922,13 @@ std::pair<VkDeviceSize, VkDeviceSize> StorageTexture::CachedMemoryOnHeap(VkDevic
     std::lock_guard lock(live.mutex);
     std::pair<VkDeviceSize, VkDeviceSize> total{};
     for (const auto* texture : live.textures) {
-        if (texture->context.device != device || !texture->Cached() || texture->MemoryHeap() != heap) continue;
+        if (texture->context.device != device || !texture->Cached()) continue;
+        for (const auto& [key, copy] : texture->sampleZeroColors) {
+            if (allocationHeap(texture->context, copy->Memory()) != heap) continue;
+            total.first += copy->Memory().Size();
+            total.second += copy->Memory().Size();
+        }
+        if (texture->MemoryHeap() != heap) continue;
         total.first += texture->AllocationBytes();
         total.second += texture->BudgetBytes();
     }
@@ -8971,12 +9005,13 @@ std::uint64_t StorageTexture::LiveBudgetBytes(VkDevice device, std::uint32_t hea
 }
 
 std::optional<std::uint32_t> StorageTexture::MemoryHeap() const {
-    if (!imageAllocation) return std::nullopt;
-    const auto type = imageAllocation.MemoryType();
-    if (type >= std::min<std::uint32_t>(context.memory.memoryTypeCount, VK_MAX_MEMORY_TYPES)) return std::nullopt;
-    const auto heap = context.memory.memoryTypes[type].heapIndex;
-    if (heap >= std::min<std::uint32_t>(context.memory.memoryHeapCount, VK_MAX_MEMORY_HEAPS)) return std::nullopt;
-    return heap;
+    return allocationHeap(context, imageAllocation);
+}
+
+bool StorageTexture::HoldsMemoryOn(std::uint32_t heap) const {
+    if (MemoryHeap() == heap) return true;
+    std::lock_guard lock(Live().mutex);
+    return std::ranges::any_of(sampleZeroColors, [&](const auto& entry) { return allocationHeap(context, entry.second->Memory()) == heap; });
 }
 
 std::pair<std::size_t, std::uint64_t> StorageTexture::LiveUncached(VkDevice device) {
@@ -10315,7 +10350,11 @@ StorageTexture::~StorageTexture() {
         std::lock_guard lock(live.mutex);
         if (std::erase(live.textures, this) != 0) {
             live.budgetBytes.fetch_sub(BudgetBytes(), std::memory_order_relaxed);
-            countLiveHeapBytes(live, *this, false);
+            countLiveHeapBytes(live, context.device, MemoryHeap(), BudgetBytes(), false);
+            for (const auto& [key, copy] : sampleZeroColors) {
+                live.budgetBytes.fetch_sub(copy->Memory().Size(), std::memory_order_relaxed);
+                countLiveHeapBytes(live, context.device, allocationHeap(context, copy->Memory()), copy->Memory().Size(), false);
+            }
         }
     }
     // Cache eviction flushes first; anything still pending here is being torn down with the device.
@@ -10353,6 +10392,7 @@ void StorageTexture::release() noexcept {
     elementLayerViews.clear();
     for (const auto& [format, attachment] : attachmentViews) context.Function<PFN_vkDestroyImageView>("vkDestroyImageView")(context.device, attachment, nullptr);
     attachmentViews.clear();
+    sampleZeroColors.clear();
     if (proxyView) context.Function<PFN_vkDestroyImageView>("vkDestroyImageView")(context.device, proxyView, nullptr);
     if (proxyImage) context.Function<PFN_vkDestroyImage>("vkDestroyImage")(context.device, proxyImage, nullptr);
     proxyAllocation.Reset();
@@ -10367,6 +10407,13 @@ std::uint64_t StorageTexture::GuestBytes() const {
 
 std::uint64_t StorageTexture::BudgetBytes() const {
     return std::max<std::uint64_t>(AllocationBytes(), GuestBytes());
+}
+
+std::uint64_t StorageTexture::SampleZeroBytes() const {
+    std::lock_guard lock(Live().mutex);
+    std::uint64_t bytes = 0;
+    for (const auto& [key, copy] : sampleZeroColors) bytes += copy->Memory().Size();
+    return bytes;
 }
 
 VkImageView StorageTexture::View() const {
