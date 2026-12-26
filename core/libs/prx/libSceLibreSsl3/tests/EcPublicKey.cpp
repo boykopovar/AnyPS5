@@ -18,6 +18,9 @@ constexpr int Secp256r1 = 415;
 constexpr int Secp384r1 = 715;
 constexpr std::uint64_t PassedNullParameter = 0x10fff043;
 constexpr std::uint64_t EcLibraryFailure = 0x10fff010;
+constexpr std::uint64_t InvalidEncoding = 0x10fff066;
+constexpr std::uint64_t PointIsNotOnCurve = 0x10fff06b;
+constexpr std::uint64_t InvalidCompressedPoint = 0x10fff06e;
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (condition) return;
@@ -166,6 +169,7 @@ void RejectsACompressedPointThatIsNotOnTheCurve() {
     const unsigned char* cursor = compressed.data();
     ERR_clear_error_nid_postfix();
     Require(o2i_ECPublicKey_nid_postfix(&key, &cursor, 29) == nullptr);
+    Require(ERR_get_error_nid_postfix() == InvalidCompressedPoint);
     Require(ERR_get_error_nid_postfix() == EcLibraryFailure);
     Require(ERR_get_error_nid_postfix() == 0);
     Require(key->publicKey == nullptr && cursor == compressed.data());
@@ -191,12 +195,13 @@ void RejectsAMissingKeyOrGroup() {
     EC_KEY_free_nid_postfix(key);
 }
 
-void Rejects(EcKey* key, const std::vector<unsigned char>& input, std::int64_t length, const std::vector<unsigned char>& point) {
+void Rejects(EcKey* key, const std::vector<unsigned char>& input, std::int64_t length, const std::vector<unsigned char>& point, std::uint64_t reason = 0) {
     ERR_clear_error_nid_postfix();
     const unsigned char* cursor = input.data();
     Require(o2i_ECPublicKey_nid_postfix(&key, &cursor, length) == nullptr);
     Require(cursor == input.data());
     Require(key->conversionForm == 2);
+    if (reason != 0) Require(ERR_get_error_nid_postfix() == reason);
     Require(ERR_get_error_nid_postfix() == EcLibraryFailure);
     Require(ERR_get_error_nid_postfix() == 0);
     Require(Encoded(key) == point);
@@ -215,29 +220,29 @@ void RejectsBadEncodings() {
     std::vector<unsigned char> xAboveField = P256Uncompressed;
     std::memset(xAboveField.data() + 1, 0xff, 32);
     const std::vector<unsigned char> compressedOffCurve = Hex("0260fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb7");
-    Rejects(key, badForm, 65, P256Uncompressed);
-    Rejects(key, hybridParity, 65, P256Uncompressed);
-    Rejects(key, xAboveField, 65, P256Uncompressed);
-    Rejects(key, compressedOffCurve, 33, P256Uncompressed);
-    Rejects(key, P256Uncompressed, 64, P256Uncompressed);
+    Rejects(key, badForm, 65, P256Uncompressed, InvalidEncoding);
+    Rejects(key, hybridParity, 65, P256Uncompressed, InvalidEncoding);
+    Rejects(key, xAboveField, 65, P256Uncompressed, InvalidEncoding);
+    Rejects(key, compressedOffCurve, 33, P256Uncompressed, InvalidCompressedPoint);
+    Rejects(key, P256Uncompressed, 64, P256Uncompressed, InvalidEncoding);
     for (const std::int64_t length : {std::int64_t{66}, std::int64_t{200}, std::int64_t{4096}}) {
         std::vector<unsigned char> padded = P256Uncompressed;
         padded.resize(4096, 0);
-        Rejects(key, padded, length, P256Uncompressed);
+        Rejects(key, padded, length, P256Uncompressed, InvalidEncoding);
     }
     Rejects(key, P256Uncompressed, 0, P256Uncompressed);
     Rejects(key, P256Uncompressed, -1, P256Uncompressed);
     Rejects(key, std::vector<unsigned char>(5000, 0x04), 4097, P256Uncompressed);
     Rejects(key, P256Uncompressed, std::int64_t{std::numeric_limits<std::int32_t>::max()} + 1, P256Uncompressed);
     Rejects(key, P256Uncompressed, std::numeric_limits<std::int64_t>::max(), P256Uncompressed);
-    Rejects(key, P384Uncompressed, static_cast<std::int64_t>(P384Uncompressed.size()), P256Uncompressed);
+    Rejects(key, P384Uncompressed, static_cast<std::int64_t>(P384Uncompressed.size()), P256Uncompressed, InvalidEncoding);
     std::vector<unsigned char> offCurve = P256Uncompressed;
     offCurve.back() ^= 1;
-    Rejects(key, offCurve, 65, P256Uncompressed);
+    Rejects(key, offCurve, 65, P256Uncompressed, PointIsNotOnCurve);
     std::vector<unsigned char> hybridOffCurve = P256Uncompressed;
     hybridOffCurve[0] = 0x07;
     hybridOffCurve.back() ^= 2;
-    Rejects(key, hybridOffCurve, 65, P256Uncompressed);
+    Rejects(key, hybridOffCurve, 65, P256Uncompressed, PointIsNotOnCurve);
     Require(key->publicKey == point);
     EC_KEY_free_nid_postfix(key);
     key = EC_KEY_new_by_curve_name_nid_postfix(Secp256r1);

@@ -20,6 +20,7 @@ struct Queued {
 };
 
 constexpr int P256 = 415;
+constexpr int P224 = 713;
 constexpr int P384 = 715;
 constexpr int Compressed = 2;
 constexpr int Uncompressed = 4;
@@ -33,9 +34,11 @@ constexpr int ReasonEcLibrary = 16;
 constexpr int MallocFailure = 65;
 constexpr int PassedNullParameter = 67;
 constexpr int EcBufferTooSmall = 100;
+constexpr int EcInvalidEncoding = 102;
 constexpr int EcInvalidForm = 104;
 constexpr int EcPointAtInfinity = 106;
 constexpr int EcPointIsNotOnCurve = 107;
+constexpr int EcInvalidCompressedPoint = 110;
 constexpr int EcInvalidPrivateKey = 123;
 constexpr int EcUnknownGroup = 129;
 constexpr int EcdsaBadSignature = 100;
@@ -213,6 +216,56 @@ static void TestPointEncoding() {
     EC_GROUP_free_nid_postfix(group);
 }
 
+static void TestDecoding() {
+    EcGroup* group = EC_GROUP_new_by_curve_name_nid_postfix(P256);
+    EcPoint* point = EC_POINT_new_nid_postfix(group);
+    Require(group != nullptr && point != nullptr);
+    const auto decode = [&](const Bytes& encoded) {
+        return EC_POINT_oct2point_nid_postfix(group, point, encoded.data(), encoded.size(), nullptr);
+    };
+    const Bytes generator = Hex(Generator);
+    const auto withFirst = [&](unsigned char first) {
+        Bytes encoded = generator;
+        encoded[0] = first;
+        return encoded;
+    };
+    Expect(EC_POINT_oct2point_nid_postfix(group, point, generator.data(), 0, nullptr), 0, {{LibraryEc, EcBufferTooSmall}});
+    Expect(decode(Bytes(generator.begin() + 1, generator.end())), 0, {{LibraryEc, EcInvalidEncoding}});
+    Expect(decode(Bytes(generator.begin(), generator.end() - 1)), 0, {{LibraryEc, EcInvalidEncoding}});
+    for (const unsigned char first : {0x00, 0x01, 0x05, 0x06, 0x08}) Expect(decode(withFirst(first)), 0, {{LibraryEc, EcInvalidEncoding}});
+    for (const std::size_t coordinate : {std::size_t{1}, std::size_t{33}}) {
+        Bytes aboveField = generator;
+        std::memset(aboveField.data() + coordinate, 0xff, 32);
+        Expect(decode(aboveField), 0, {{LibraryEc, EcInvalidEncoding}});
+    }
+    Bytes offCurve = generator;
+    offCurve.back() ^= 1;
+    Expect(decode(offCurve), 0, {{LibraryEc, EcPointIsNotOnCurve}});
+    const Bytes noRoot = Hex("0260fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb7");
+    Expect(decode(noRoot), 0, {{LibraryEc, EcInvalidCompressedPoint}});
+    QueueEarlier();
+    Expect(decode(offCurve), 0, {Earlier, {LibraryEc, EcPointIsNotOnCurve}});
+    QueueEarlier();
+    Expect(decode(noRoot), 0, {{LibraryEc, EcInvalidCompressedPoint}});
+    Bytes compressed(generator.begin(), generator.begin() + 33);
+    compressed[0] = 0x03;
+    Expect(decode(compressed), 1, {});
+    Expect(decode(generator), 1, {});
+    EC_POINT_free_nid_postfix(point);
+    EC_GROUP_free_nid_postfix(group);
+
+    group = EC_GROUP_new_by_curve_name_nid_postfix(P224);
+    point = EC_POINT_new_nid_postfix(group);
+    Require(group != nullptr && point != nullptr);
+    ERR_clear_error_nid_postfix();
+    Bytes smallX(29);
+    smallX[0] = 0x02;
+    smallX[28] = 0x01;
+    Expect(decode(smallX), 0, {{LibraryEc, EcInvalidCompressedPoint}});
+    EC_POINT_free_nid_postfix(point);
+    EC_GROUP_free_nid_postfix(group);
+}
+
 static void TestKeys() {
     EcGroup* group = EC_GROUP_new_by_curve_name_nid_postfix(P256);
     EcPoint* point = EC_POINT_new_nid_postfix(group);
@@ -377,6 +430,7 @@ int main() {
     ERR_clear_error_nid_postfix();
     TestCurveNames();
     TestPointEncoding();
+    TestDecoding();
     TestKeys();
     TestSignatures();
     TestSharedSecrets();
