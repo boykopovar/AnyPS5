@@ -53,13 +53,8 @@ jobs:
             if [ -f "$bundle" ]; then echo "SSL_CERT_FILE=$bundle" >> "$GITHUB_ENV"; exit 0; fi
           done
           echo "::error::No CA bundle found in Git for Windows"; exit 1
-      - id: toolchain
+      - name: Download WinLibs and check its digest
         if: matrix.platform == 'windows'
-        uses: actions/cache@v6
-        with:
-          path: C:\winlibs
-          key: ${{ env.WINLIBS_ZIP }}
-      - if: matrix.platform == 'windows' && steps.toolchain.outputs.cache-hit != 'true'
         run: |
           curl -sSfL -o "$RUNNER_TEMP/winlibs.zip" "https://github.com/brechtsanders/winlibs_mingw/releases/download/$WINLIBS_RELEASE/$WINLIBS_ZIP"
           echo "$WINLIBS_SHA256  $RUNNER_TEMP/winlibs.zip" | sha256sum -c -
