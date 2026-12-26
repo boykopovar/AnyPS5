@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <new>
 #include <span>
 #include <string>
 #include <tuple>
@@ -431,7 +432,7 @@ void LdsRuntimeType2Faults(AgcDriver::VulkanDevice& device) {
 void RuntimeDiscardedLoads(AgcDriver::VulkanDevice& device) {
     constexpr std::array<std::uint32_t, 8> formattedCode{0x7e0202ffu, 0x12345678u, 0x34040082u, 0xe0000000u, 0x80000100u, 0xe0701000u, 0x80010102u, 0xbf810000u};
     constexpr std::size_t BlockBytes = 65536;
-    auto* block = static_cast<std::uint8_t*>(std::aligned_alloc(BlockBytes, BlockBytes));
+    auto* block = static_cast<std::uint8_t*>(::operator new(BlockBytes, std::align_val_t{BlockBytes}));
     Require(block != nullptr, "runtime discarded load: cannot allocate the guest block");
     std::memset(block, 0, BlockBytes);
     std::memcpy(block, Input.data(), InputBytes);
@@ -472,7 +473,7 @@ void RuntimeDiscardedLoads(AgcDriver::VulkanDevice& device) {
         Require(outputPtr[lane] == 0x12345678u, "runtime formatted load through a type-2 V# returned " + Hex(outputPtr[lane]) + " at lane " + std::to_string(lane) + ", expected the destination value 0x12345678");
     }
     GuestAllocations::Mutation().Remove(block);
-    std::free(block);
+    ::operator delete(block, std::align_val_t{BlockBytes});
 }
 
 void DisabledDescriptors(AgcDriver::VulkanDevice& device) {
