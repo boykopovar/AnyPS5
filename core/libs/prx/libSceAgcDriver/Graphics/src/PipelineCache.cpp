@@ -21,6 +21,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -30,8 +31,13 @@
 #else
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
+#ifdef __APPLE__
+#include <pthread.h>
+#include <sys/qos.h>
 #endif
 
 namespace AgcDriver::Graphics {
@@ -184,7 +190,7 @@ PipelineCache::~PipelineCache() {
         }
         wake.notify_all();
         saver.join();
-        save(true, true);
+        save(true, true, false);
     }
     context.Function<PFN_vkDestroyPipelineCache>("vkDestroyPipelineCache")(context.device, cache, nullptr);
 }
@@ -481,7 +487,7 @@ void PipelineCache::load(std::vector<std::byte>& initialData) {
     std::fprintf(stderr, "[pipeline-cache] loaded %.1f KiB from %s\n", static_cast<double>(initialData.size()) / 1024.0, path.string().c_str());
 }
 
-void PipelineCache::save(bool final, bool waitForPipelines) try {
+void PipelineCache::save(bool final, bool waitForPipelines, bool periodic) try {
     if (path.empty() || readOnly || !saving) return;
     copiedBytes.store(0, std::memory_order_relaxed);
     const bool retried = skippedSave.exchange(false, std::memory_order_acq_rel);
@@ -489,6 +495,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         if (waitForPipelines) return;
         {
             std::lock_guard guard(mutex);
+            skippedExplicitSave = skippedExplicitSave || !periodic;
             skippedSave.store(true, std::memory_order_release);
         }
         wake.notify_all();
@@ -504,6 +511,19 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
             return;
         }
         if (getData(context.device, cache, &liveBytes, nullptr) != VK_SUCCESS || liveBytes == 0) return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (liveBytes != sampledBytes) {
+        sampledBytes = liveBytes;
+        sampledAt = now;
+    }
+    const bool quiescent = std::chrono::duration_cast<std::chrono::seconds>(now - sampledAt).count() >= SaveDebounceSeconds;
+    constexpr auto intervalName = "APS5_PIPELINE_CACHE_SAVE_INTERVAL_S";
+    const bool explicitInterval = setting(intervalName, std::getenv(intervalName), 0u, 4u).has_value();
+    const bool capped = unsavedSince.has_value() && std::chrono::duration_cast<std::chrono::seconds>(now - *unsavedSince).count() >= PeriodicSaveCapSeconds;
+    if (periodic && !explicitInterval && !PeriodicSaveWarranted(liveBytes, settledBytes, quiescent, capped)) {
+        if (!unsavedSince) unsavedSince = now;
+        return;
     }
 
     auto lockPath = path;
@@ -534,13 +554,17 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         return;
     }
     const auto onDisk = readHeader();
-    if (pendingSeed.empty() && liveBytes == settledBytes && onDisk == settledFile) return;
+    if (pendingSeed.empty() && liveBytes == settledBytes && onDisk == settledFile) {
+        unsavedSince.reset();
+        return;
+    }
     const bool fileUnchanged = holdsFile && settledFile.has_value() && onDisk == settledFile;
     if (!fileUnchanged) holdsFile = false;
     const auto started = std::chrono::steady_clock::now();
     const auto settle = [&](const std::optional<FileHeader>& file) {
         settledBytes = liveBytes;
         settledFile = file;
+        unsavedSince.reset();
     };
     const auto markPersistedSeed = [&] {
         if (!pendingSeed.empty() && markSeeded(pendingSeed)) pendingSeed.clear();
@@ -735,11 +759,11 @@ bool PipelineCache::AffordsSave(std::uint64_t available, std::uint64_t held, std
 }
 
 void PipelineCache::SaveNow() {
-    save(false, true);
+    save(false, true, false);
 }
 
 void PipelineCache::SaveUnlessBusy() {
-    save(false, false);
+    save(false, false, false);
 }
 
 std::chrono::seconds PipelineCache::SaveInterval(std::uint64_t lastSaveBytes) {
@@ -749,12 +773,31 @@ std::chrono::seconds PipelineCache::SaveInterval(std::uint64_t lastSaveBytes) {
     return std::chrono::seconds(std::clamp<std::uint64_t>(lastSaveBytes / PeriodicSaveBytesPerSecond, SaveIntervalSeconds, LongestSaveIntervalSeconds));
 }
 
+bool PipelineCache::PeriodicSaveWarranted(std::uint64_t liveBytes, std::uint64_t settledBytes, bool quiescent, bool capped) {
+    const std::uint64_t growth = liveBytes > settledBytes ? liveBytes - settledBytes : 0;
+    return quiescent || growth >= MinimumPeriodicSaveGrowthBytes || capped;
+}
+
+std::chrono::milliseconds PipelineCache::SkippedSaveBackoff() {
+    constexpr auto name = "APS5_PIPELINE_CACHE_SAVE_RETRY_MS";
+    if (const auto value = setting(name, std::getenv(name), 0u, 5u); value.has_value() && *value != 0) return std::chrono::milliseconds(std::min<std::uint64_t>(*value, 600000));
+    return std::chrono::milliseconds(SkippedSaveBackoffMilliseconds);
+}
+
 void PipelineCache::run() {
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__APPLE__)
+    if (const int error = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0); error != 0) std::fprintf(stderr, "[pipeline-cache] saver thread priority not lowered (error %d)\n", error);
+#else
+    setpriority(PRIO_PROCESS, 0, 10);
+#endif
     std::unique_lock lock(mutex);
     const auto woken = [&] { return stopping || skippedSave.load(std::memory_order_acquire); };
     for (;;) {
-        if (skippedSave.load(std::memory_order_acquire)) {
-            static_cast<void>(wake.wait_for(lock, std::chrono::milliseconds(SkippedSaveRetryMilliseconds), [&] { return stopping; }));
+        const bool retry = skippedSave.load(std::memory_order_acquire);
+        if (retry) {
+            static_cast<void>(wake.wait_for(lock, SkippedSaveBackoff(), [&] { return stopping; }));
         } else {
             const auto interval = SaveInterval(copiedBytes.load(std::memory_order_relaxed));
             bool interrupted = true;
@@ -763,8 +806,9 @@ void PipelineCache::run() {
             if (interrupted && !stopping) continue;
         }
         if (stopping) break;
+        const bool retryExplicit = std::exchange(skippedExplicitSave, false);
         lock.unlock();
-        save(false, false);
+        save(false, false, !retryExplicit);
         lock.lock();
     }
 }
