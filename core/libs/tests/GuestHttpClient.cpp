@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -123,6 +124,19 @@ void CheckRangeUnits(const std::string& base) {
         std::printf("Content-Range unit open, size and range read passed: %s\n", unit);
     }
     Check(opened, "case-insensitive Content-Range unit rejected");
+}
+
+void CheckOverriddenHost(const std::string& base) {
+#ifdef _WIN32
+    Check(_putenv_s("ANYPS5_DNS_OVERRIDE", "media.override.invalid=127.0.0.1") == 0, "DNS override environment failed");
+#else
+    Check(setenv("ANYPS5_DNS_OVERRIDE", "media.override.invalid=127.0.0.1", 1) == 0, "DNS override environment failed");
+#endif
+    const auto port = base.substr(base.rfind(':'));
+    auto client = Create();
+    Check(Aps5HttpClient_Open_nid_postfix(client.get(), ("http://media.override.invalid" + port + "/range/payload.bin").c_str()) == 1, "overridden name did not open");
+    Read(client.get(), 0, 100000);
+    End(client.get());
 }
 
 void CheckBodies(const std::string& base) {
@@ -561,16 +575,43 @@ void CheckStatusAndFraming(const std::string& base) {
     Check(accepted == 3 && refused == 11 && lateRefused, "HTTP status line and framing checks failed");
 }
 
+void CheckFoldedFields(const std::string& base) {
+    int accepted = 0;
+    for (const char* name : {"fold-space", "fold-tab", "fold-mixed", "fold-split", "fold-content-range", "fold-trailer"}) {
+        auto client = Create();
+        const auto url = base + "/framing-status/" + name + "/payload.bin";
+        if (Aps5HttpClient_Open_nid_postfix(client.get(), url.c_str()) != 1) {
+            std::fprintf(stderr, "HTTP response refused: %s\n", name);
+            continue;
+        }
+        Check(Aps5HttpClient_GetSize_nid_postfix(client.get()) == 100000, "folded HTTP field size differs");
+        Read(client.get(), 0, 64);
+        Check(Aps5HttpClient_Seek_nid_postfix(client.get(), 90000, 0) == 90000, "folded HTTP field seek failed");
+        Read(client.get(), 90000, 64);
+        ++accepted;
+    }
+    auto leading = Create();
+    const bool refused = Aps5HttpClient_Open_nid_postfix(leading.get(), (base + "/framing-status/fold-leading/payload.bin").c_str()) == 0;
+    std::printf("HTTP folded fields: %d/6; leading continuation refused: %d/1\n", accepted, refused);
+    Check(accepted == 6 && refused, "folded HTTP field checks failed");
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
-        Check(argc == 2 || (argc == 3 && std::string(argv[2]) == "--transformed"), "invalid server arguments");
+        const std::string mode = argc == 3 ? argv[2] : "";
+        Check(argc == 2 || mode == "--transformed" || mode == "--dns-override", "invalid server arguments");
         std::filesystem::create_directories("app0");
         Write("payload.bin", 100000);
         Write("alternate.bin", 777, true);
         Write("empty.bin", 0);
         const std::string base = argv[1];
+        if (mode == "--dns-override") {
+            CheckOverriddenHost(base);
+            std::puts("HTTP client DNS override tests passed");
+            return 0;
+        }
         if (argc == 3) {
             CheckRepresentations(base + "/transformed");
             std::puts("HTTP 203 representation tests passed");
@@ -589,6 +630,7 @@ int main(int argc, char** argv) {
         CheckRangeUnits(base);
         CheckContentLengths(base);
         CheckStatusAndFraming(base);
+        CheckFoldedFields(base);
         std::puts("Reusable HTTP client body, framing, range, cache, reopen, isolation and cancellation tests passed");
         return 0;
     } catch (const std::exception& error) {
