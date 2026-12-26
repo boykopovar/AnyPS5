@@ -259,6 +259,44 @@ std::vector<std::uint8_t> Version63Bytes(std::vector<std::uint8_t> bytes) {
     return bytes;
 }
 
+void VerifyTexelOffsetLimits() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    for (const auto gcn : {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+        for (const bool heap : {false, true}) {
+            ShaderRecompiler::RecompileRequest request{};
+            request.gcnGuestShaders = gcn;
+            request.target.bindlessImages = heap;
+            request.target.bindlessFragmentSubgroups = !heap;
+            request.target.texelOffsetLimits = {-8, 7, -16, 15};
+            request.target.sharedInt64Atomics = heap;
+            request.target.coupledF16F64Denorms = gcn.has_value();
+            if (heap && ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true)) request.target.descriptorLimits.emplace().stageResources = 7u;
+            const auto encoded = serializer.Serialize(request);
+            Require(ShaderRecompiler::RequestSerializer::Version(encoded) == ShaderRecompiler::TexelOffsetLimitsRequestVersion);
+            const auto replay = serializer.Deserialize(encoded);
+            Require(replay.request.target.texelOffsetLimits == request.target.texelOffsetLimits);
+            Require(replay.request.gcnGuestShaders == gcn);
+            Require(replay.request.target.descriptorLimits.has_value() == request.target.descriptorLimits.has_value());
+            Require(replay.request.target.sharedInt64Atomics == heap && replay.request.target.coupledF16F64Denorms == gcn.has_value());
+            Require(replay.request.target.bindlessImages == heap && replay.request.target.bindlessFragmentSubgroups == !heap);
+            Require(serializer.Serialize(replay.request) == encoded);
+        }
+    }
+    for (const auto& limits : {ShaderRecompiler::TexelOffsetLimits{7, -8, -8, 7}, ShaderRecompiler::TexelOffsetLimits{-8, 7, 7, -8}, ShaderRecompiler::TexelOffsetLimits{-8, 7, -8, 7, -1.0f},
+            ShaderRecompiler::TexelOffsetLimits{-33, 7, -8, 7}, ShaderRecompiler::TexelOffsetLimits{-8, 32, -8, 7}, ShaderRecompiler::TexelOffsetLimits{-8, 7, -33, 7}, ShaderRecompiler::TexelOffsetLimits{-8, 7, -8, 32}}) {
+        ShaderRecompiler::RecompileRequest request{};
+        request.target.texelOffsetLimits = limits;
+        const auto encoded = serializer.Serialize(request);
+        bool rejected = false;
+        try {
+            static_cast<void>(serializer.Deserialize(encoded));
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        Require(rejected);
+    }
+}
+
 void VerifySampleContexts() {
     const ShaderRecompiler::RequestSerializer serializer;
     for (const unsigned graphics : {0u, 1u, 2u}) {
@@ -1783,6 +1821,7 @@ int main() {
     VerifyBindlessTargetFlags();
     VerifyGcnGuestShadersOption();
     VerifySplitState();
+    VerifyTexelOffsetLimits();
     VerifySampleContexts();
     VerifyReplayOptions();
     VerifySingleSampleVersion63();
