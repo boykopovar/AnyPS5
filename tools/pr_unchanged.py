@@ -137,8 +137,8 @@ def unchanged_since(repo, base, main, paths):
         tree = data[f"{prefix}{folders.index(folder)}"]
         if tree is None:
             return None
-        if not isinstance(tree.get("entries"), list):
-            return "not a folder"
+        if not isinstance(tree, dict) or not isinstance(tree.get("entries"), list):
+            raise ValueError(f"cannot compare {prefix} tree entries for {path!r}")
         return next(((item["mode"], item["type"], item["oid"]) for item in tree["entries"] if item["name"] == leaf), None)
 
     return all(entry("b", path) == entry("m", path) for path in paths)
