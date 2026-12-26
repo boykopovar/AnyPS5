@@ -38,6 +38,7 @@ PR_PAGE_SIZE = 100
 MAX_PR_PAGES = 1000
 PR_PAGE_JOBS = 8
 BASE_REF = "refs/pr/base"
+LOCAL_AUTHOR = object()
 PROGRESS_EVERY = 100
 PAIR_PROGRESS_EVERY = 1000
 MAX_REPORT_CHARS = 60000
@@ -352,12 +353,16 @@ def open_prs(base):
             progress(f"pull request pagination changed ({error}); retrying once")
     prs = {}
     for number, pr in rows.items():
+        user = pr.get("user")
+        author = user.get("login") if isinstance(user, dict) else None
+        if not isinstance(author, str) or not author:
+            author = None
         prs[number] = {
             "ref": f"refs/pr/{number}",
             "sha": pr["head"]["sha"],
             "branch": pr["head"]["ref"],
             **({"head_repo": head_repo["full_name"]} if (head_repo := pr["head"].get("repo")) else {}),
-            "author": pr["user"]["login"],
+            "author": author,
             "title": pr.get("title") or "",
             "depends": depends_on(pr["body"]),
             "fixes": fixes(pr["body"]),
@@ -988,6 +993,16 @@ def dependencies(prs, number):
     return found
 
 
+def different_authors(first, second):
+    return not (isinstance(first, str) and isinstance(second, str) and first == second)
+
+
+def author_label(author):
+    if author is LOCAL_AUTHOR:
+        return "local branch"
+    return author if isinstance(author, str) and author else "unknown author"
+
+
 def overlaps(prs, a, b):
     pa, pb = prs[a], prs[b]
     da, db = dependencies(prs, a), dependencies(prs, b)
@@ -995,7 +1010,7 @@ def overlaps(prs, a, b):
         return None
     shared = [prs[n] for n in da & db]
     found = {"added": (pa["added"] & pb["added"]).difference(*(pr["added"] for pr in shared))}
-    if pa["author"] != pb["author"]:
+    if different_authors(pa["author"], pb["author"]):
         found["conflicts"] = conflicts(pa, pb)
         same_exports = (pa.get("exports", set()) & pb.get("exports", set())).difference(*(pr.get("exports", set()) for pr in shared))
         shared_keys = set().union(*(pr.get("added_exports", {}) for pr in shared))
@@ -1028,7 +1043,7 @@ def compare_all(prs, pairs, jobs):
         try:
             merging = {}
             for a, b in pairs:
-                if prs[a].get("author") != prs[b].get("author") and prs[a].get("files", set()) & prs[b].get("files", set()):
+                if different_authors(prs[a].get("author"), prs[b].get("author")) and prs[a].get("files", set()) & prs[b].get("files", set()):
                     merging[a, b] = executor.submit(overlaps, prs, a, b)
                 elif found := overlaps(prs, a, b):
                     rows[a][b] = rows[b][a] = found
@@ -1376,7 +1391,7 @@ def lookup_report(names, found, status, prs, blob):
             lines.append("  main: no matching PS5 export")
         numbers = sorted(found.get(name, ()))
         if numbers:
-            lines.extend(f"  open: {pull(blob, number)} by {prs[number]['author']}: {prs[number].get('title', '')}" for number in numbers)
+            lines.extend(f"  open: {pull(blob, number)} by {author_label(prs[number].get('author'))}: {prs[number].get('title', '')}" for number in numbers)
         else:
             lines.append("  open: no matching PS5 export changes")
     return "\n".join(lines) + "\n"
@@ -1420,7 +1435,7 @@ def check_branches(args, heads, prs, blob):
     for name, sha in heads.items():
         identity = (name, args.head_repo) if args.head_repo else push_head(name)
         selected = without_own_pull_request(own(prs, sha), *identity)
-        selected[0] = {"ref": sha, "author": None, "depends": set()}
+        selected[0] = {"ref": sha, "author": LOCAL_AUTHOR, "depends": set()}
         branches.append(selected)
     progress(f"checking {len(heads)} branches against {BASE_REF} and the fetched pull request snapshot")
     options = {"use_cache": False} if args.no_cache else {}
