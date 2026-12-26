@@ -176,6 +176,8 @@ void stateDecodeMessageFreeTests() {
     for (std::uint32_t i = 0; i < 4; ++i) packed.context[0x105 + i] = 0;
     packed.context[0x1e0] = 0x40050504u;
     noExtra("blended 10_11_11 unorm", packed);
+    packed.context[0x31c] = (packed.context.at(0x31c) & ~0x7cu) | (19u << 2u);
+    noExtra("blended 4_4_4_4 unorm", packed);
     auto unclamped = makeState();
     unclamped.context[0x31c] = 0x0000000cu;
     for (std::uint32_t i = 0; i < 4; ++i) unclamped.context[0x105 + i] = 0;

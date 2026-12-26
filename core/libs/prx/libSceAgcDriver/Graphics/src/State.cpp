@@ -2288,7 +2288,8 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         for (std::uint32_t component = 0; component < 4; ++component) {
             if (((exportedMask >> ((mapping >> (2u * component)) & 3u)) & 1u) != 0) state.colorWriteMask |= 1u << component;
         }
-        state.blendEnable = ((blend >> 30u) & 1u) != 0 && (read(cx, 0x31c + slot * 0xfu) & 0x10000u) == 0;
+        const auto info = read(cx, 0x31c + slot * 0xfu);
+        state.blendEnable = ((blend >> 30u) & 1u) != 0 && (info & 0x10000u) == 0;
         if (color.packing == ShaderRecompiler::ColorExportPacking::Sint) state.blendEnable = VK_FALSE;
         Require(!state.blendEnable || !color.uintExport, "blending into an unsigned integer target is unsupported");
         const bool nibbles = NibblePacked(color.packing);
@@ -2307,14 +2308,15 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             if (((exportedMask & 7u) == 0u || replaces(blend, colorFactorWithOpaqueDestination)) &&
                 ((exportedMask & 8u) == 0u || replaces(alpha, alphaFactorWithOpaqueDestination))) state.blendEnable = VK_FALSE;
         }
+        const auto where = [&] {
+            char detail[80];
+            std::snprintf(detail, sizeof(detail), " (CB_COLOR_INFO 0x%08x, CB_BLEND%u_CONTROL 0x%08x)", info, slot, blend);
+            return std::string(detail);
+        };
         if (state.blendEnable && nibbles) {
             namespace Packing = ShaderRecompiler::Packed4444Blend;
-            const auto info = read(cx, 0x31c + slot * 0xfu);
-            char detail[96];
-            std::snprintf(detail, sizeof(detail), " (CB_COLOR_INFO 0x%08x, CB_BLEND%u_CONTROL 0x%08x)", info, slot, blend);
-            const std::string where = detail;
-            Require((info & 0x8000u) != 0, "blending unclamped color into a 4_4_4_4 unorm target is not implemented" + where);
-            Require(color.samples == 1u && LogicOpFromRop(result.colorRop) == VK_LOGIC_OP_COPY, "blending into a multisampled 4_4_4_4 unorm target or under a color logic operation is not implemented" + where);
+            if ((info & 0x8000u) == 0) Require(false, "blending unclamped color into a 4_4_4_4 unorm target is not implemented" + where());
+            if (color.samples != 1u || LogicOpFromRop(result.colorRop) != VK_LOGIC_OP_COPY) Require(false, "blending into a multisampled 4_4_4_4 unorm target or under a color logic operation is not implemented" + where());
             const auto equation = [&](std::uint32_t control, bool writes, auto opaqueFactor) {
                 if (!writes) return 1u;
                 const auto operation = blendOp((control >> 5u) & 7u);
@@ -2324,7 +2326,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                     source = opaqueFactor(source);
                     destination = opaqueFactor(destination);
                 }
-                Require(Packing::SupportsFactor(source) && Packing::SupportsFactor(destination), "blending into a 4_4_4_4 unorm target with a constant or dual-source factor is not implemented" + where);
+                if (!Packing::SupportsFactor(source) || !Packing::SupportsFactor(destination)) Require(false, "blending into a 4_4_4_4 unorm target with a constant or dual-source factor is not implemented" + where());
                 return Packing::EncodeEquation(source, destination, operation);
             };
             const auto rgbEquation = equation(blend, (exportedMask & 7u) != 0u, colorFactorWithOpaqueDestination);
@@ -2402,7 +2404,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             if (!nibbles && state.srcColorBlendFactor == VK_BLEND_FACTOR_ONE && state.dstColorBlendFactor == VK_BLEND_FACTOR_ZERO && state.colorBlendOp == VK_BLEND_OP_ADD) state.blendEnable = VK_FALSE;
             const bool wide = color.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || color.packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11;
             if (wide && state.blendEnable) {
-                Require(color.packing != ShaderRecompiler::ColorExportPacking::Unorm10_11_11 || (read(cx, 0x31c + slot * 0xfu) & 0x8000u) != 0, "blending unclamped normalized color into a 10_11_11 unorm color target is not implemented");
+                Require(color.packing != ShaderRecompiler::ColorExportPacking::Unorm10_11_11 || (info & 0x8000u) != 0, "blending unclamped normalized color into a 10_11_11 unorm color target is not implemented");
                 color.mergeBlend = PackedBlendControl(color.packing, blend);
                 state.blendEnable = VK_FALSE;
             }
@@ -2449,7 +2451,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             Require(supported(state.colorBlendOp, state.srcColorBlendFactor, state.dstColorBlendFactor) && supported(state.alphaBlendOp, state.srcAlphaBlendFactor, state.dstAlphaBlendFactor), "dual-source blending with a MIN or MAX operation whose factors are not ONE is unsupported");
             result.dualSourceBlend = true;
         }
-        if (const auto info = read(cx, 0x31c + slot * 0xfu); state.blendEnable && (info & 0x8000u) == 0 && ((info >> 8u) & 7u) <= 1u) {
+        if (state.blendEnable && (info & 0x8000u) == 0 && ((info >> 8u) & 7u) <= 1u) {
             const auto where = [&] {
                 char detail[80];
                 std::snprintf(detail, sizeof(detail), " (CB_COLOR_INFO 0x%08x, CB_BLEND%u_CONTROL 0x%08x)", info, slot, blend);
