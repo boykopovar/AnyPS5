@@ -1210,9 +1210,6 @@ public:
 
     bool unchangedAllMapped(std::span<const GuestMemory::UnchangedQuery> planes) const {
         for (const auto& plane : planes) {
-            if (collectMappedWrites(plane) == 0u) return false;
-        }
-        for (const auto& plane : planes) {
             if (!unchangedMapped(plane, plane.generation)) return false;
         }
         return true;
@@ -1249,7 +1246,9 @@ public:
                 RecorderFor(context)->SyncThrough(range.address, range.bytes);
                 Require(!GuestMemory::WrittenSince(range.address, range.bytes, settled), "external GPU writes over native multisample depth are not implemented");
             }
-            GuestMemory::CollectWritesForGpuUse(range, samplingObservations[index]);
+            const auto parts = mappedParts(range);
+            if (parts.size() == 1u && parts.front().address == range.address && parts.front().bytes == range.bytes) GuestMemory::CollectWritesForGpuUse(range, samplingObservations[index]);
+            else static_cast<void>(collectMappedWrites(range));
             const auto alias = MultisampleColorTargetOver(range.address, range.bytes);
             if (!alias || (index == 2u && sampling.unprovenStencil && stencilClearGeneration == 0u)) continue;
             if (index == 0u && sampling.depthAlias && sameDepthAlias(*sampling.depthAlias, range)) continue;
