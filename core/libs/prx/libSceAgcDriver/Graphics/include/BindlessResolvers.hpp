@@ -20,6 +20,9 @@ public:
     bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) override;
     std::uint64_t MappingSerial() override;
     bool Mapped(std::uint64_t address, std::size_t bytes) override;
+    std::optional<std::array<std::uint64_t, 4>> CommittedLayout() override;
+    std::uint64_t CollectCommitted(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) override;
+    bool UnchangedCommitted(std::uint64_t address, std::size_t bytes, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint64_t generation) override;
 };
 
 class DriverBindlessResolver final : public BindlessResolver {

@@ -46,6 +46,14 @@ enum class BindlessRefusalKind : std::uint32_t { Storage, Multisample, ColorComp
 
 BindlessRefusalKind ClassifyBindlessRefusal(std::string_view reason);
 
+enum class BindlessStaleReason : std::uint32_t { Changed, Untracked, LayoutMoved, CommittedChanged, NotCurrent, Count };
+
+struct BindlessCommitted {
+    std::uint64_t generation = 0;
+    std::array<std::uint64_t, 4> layout{};
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+};
+
 struct BindlessPrepared {
     DeviceImageKeys::Key key{};
     std::optional<DeviceImageValue> settled;
@@ -55,6 +63,7 @@ struct BindlessPrepared {
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
     std::uint64_t generation = 0;
+    BindlessCommitted committed;
     std::shared_ptr<void> state;
 };
 
@@ -68,6 +77,7 @@ struct BindlessResolution {
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
     std::uint64_t generation = 0;
+    BindlessCommitted committed;
     bool perUse = false;
     bool dcc = false;
     std::shared_ptr<void> state;
@@ -102,6 +112,12 @@ public:
     virtual bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) = 0;
     virtual std::uint64_t MappingSerial() = 0;
     virtual bool Mapped(std::uint64_t address, std::size_t bytes) = 0;
+    virtual std::optional<std::array<std::uint64_t, 4>> CommittedLayout() { return std::array<std::uint64_t, 4>{}; }
+    virtual std::uint64_t CollectCommitted(std::uint64_t, std::size_t, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+        ranges.clear();
+        return 0;
+    }
+    virtual bool UnchangedCommitted(std::uint64_t, std::size_t, std::span<const std::pair<std::uint64_t, std::uint64_t>>, std::uint64_t) { return false; }
 };
 
 class TextureService {
@@ -140,8 +156,11 @@ public:
         std::uint64_t recordsChanged = 0;
         std::uint64_t revalidated = 0;
         std::uint64_t stale = 0;
+        std::array<std::uint64_t, static_cast<std::size_t>(BindlessStaleReason::Count)> staleReasons{};
+        std::uint64_t provable = 0;
         std::uint64_t servedChecked = 0;
         std::uint64_t servedStale = 0;
+        std::array<std::uint64_t, static_cast<std::size_t>(BindlessStaleReason::Count)> servedStaleReasons{};
         std::uint64_t refreshed = 0;
         std::uint64_t dccRefreshed = 0;
         std::uint64_t retired = 0;
@@ -281,6 +300,9 @@ private:
     void scanProducers(std::span<const DeviceImageKeys::Key> keys);
     bool pendingNow(const DeviceImageKeys::Key& key, bool pending);
     BindlessResolution settle(const BindlessPrepared& prepared);
+    void collectCommitted(BindlessPrepared& prepared);
+    std::optional<BindlessStaleReason> memoryChange(std::uint64_t address, std::uint64_t bytes, std::uint64_t generation, const BindlessCommitted& committed);
+    std::optional<BindlessStaleReason> staleReason(const BindlessResolution& resolution);
     std::uint32_t refuse(const DeviceImageKeys::Key& key, const std::string& reason, bool permanent);
     std::uint32_t acquireImage(VkImageView view, VkImageLayout layout, Recorder& recorder, Lock& lock);
     std::uint32_t acquireSampler(VkSampler sampler, Recorder& recorder, Lock& lock);
