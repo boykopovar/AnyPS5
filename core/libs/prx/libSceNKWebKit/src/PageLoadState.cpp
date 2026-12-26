@@ -116,7 +116,9 @@ bool PageLoadState::isLoading(const Data& data) {
 
 void PageLoadState::Reset() {
     auto& data = uncommittedChanges();
-    data = {.certificateInfo = std::move(data.certificateInfo)};
+    Data afterReset;
+    afterReset.certificateInfo = std::move(data.certificateInfo);
+    data = std::move(afterReset);
 }
 
 void PageLoadState::SetPendingAPIRequest(PendingAPIRequest request) {
