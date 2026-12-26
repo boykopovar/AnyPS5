@@ -656,10 +656,20 @@ int main() {
             Require(sceVoiceConnectIPortToOPort(reusePorts[input], reusePorts[output]) == 0);
         }
     }
+
+    Require(sceVoiceDeletePort(reusePorts[64]) == 0);
+    VoicePortParam replacementParam{};
+    replacementParam.port_type = 3;
+    replacementParam.pcmaudio.buffer_size = 1024;
+    replacementParam.pcmaudio.sample_rate = 16000;
+    std::uint32_t replacement = 255;
+    Require(sceVoiceCreatePort(&replacement, &replacementParam) == 0 && replacement == 64);
     for (std::uint32_t input = 0; input < 2; ++input) {
-        for (const std::uint32_t output : {63u, 64u, 127u}) {
-            Require(sceVoiceDisconnectIPortFromOPort(reusePorts[input], reusePorts[output]) == 0);
-        }
+        Require(sceVoiceDisconnectIPortFromOPort(reusePorts[input], replacement) == portNotFound);
+        Require(sceVoiceDisconnectIPortFromOPort(reusePorts[input], reusePorts[63]) == 0);
+        Require(sceVoiceDisconnectIPortFromOPort(reusePorts[input], reusePorts[127]) == 0);
     }
+    Require(sceVoiceConnectIPortToOPort(reusePorts[0], replacement) == 0);
+    Require(sceVoiceDisconnectIPortFromOPort(reusePorts[0], replacement) == 0);
     Require(sceVoiceEnd_nid_postfix() == 0);
 }
