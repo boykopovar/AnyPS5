@@ -2744,7 +2744,7 @@ std::uint32_t GuestFormatFor(VkFormat format, std::uint32_t elementBytes) {
 }
 
 VkFormat ColorTargetDccClearFormat(const ColorTarget& color) {
-    return color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 ? VK_FORMAT_R4G4B4A4_UNORM_PACK16 : color.format;
+    return NibblePacked(color.packing) ? VK_FORMAT_R4G4B4A4_UNORM_PACK16 : color.format;
 }
 
 GuestTextureResource SurfaceForTarget(const ColorTarget& color) {

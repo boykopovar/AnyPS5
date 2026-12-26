@@ -15423,6 +15423,17 @@ void unorm4_4_4_4TargetTests() {
         const auto expectedSurface = AgcDriver::Graphics::TargetMergeSurface(blendedState.color);
         Require(blendedSurface.dccAddress == 0x123400u && blendedSurface.dccAlphaOnMsb == alphaOnMsb && blendedSurface.dccPipeAligned == expectedSurface.dccPipeAligned && blendedSurface.baseAddress == expectedSurface.baseAddress && blendedSurface.format == expectedSurface.format && blendedSurface.tileMode == expectedSurface.tileMode && blendedSurface.width == expectedSurface.width && blendedSurface.height == expectedSurface.height, "the merge descriptor of a blended DCC 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " lost the target's DCC keys");
     }
+    for (const auto& [swap, alphaOnMsb] : {std::pair{0u, true}, std::pair{1u, true}, std::pair{2u, false}, std::pair{3u, false}}) {
+        changed = queue;
+        changed.context[0x31c] = (changed.context[0x31c] & ~(3u << 11u)) | (swap << 11u) | 0x10000000u | 0x40000u;
+        changed.context[0x325] = 0x1234;
+        const auto keyed = AgcDriver::Graphics::DecodeState(changed);
+        Require(keyed.color.format == VK_FORMAT_R16_UINT && keyed.color.packing == ColorExportPacking::Unorm4_4_4_4Truncated && keyed.color.dccAddress == 0x123400u && keyed.color.dccAlphaOnMsb == alphaOnMsb, "a DCC 4_4_4_4 unorm target with ROUND_MODE set and component swap " + std::to_string(swap) + " lost its keys or the side its alpha nibble is on");
+        Require(AgcDriver::Graphics::ColorTargetDccClearFormat(keyed.color) == VK_FORMAT_R4G4B4A4_UNORM_PACK16, "a DCC 4_4_4_4 unorm target with ROUND_MODE set does not expand its clear codes over four nibbles");
+        std::array<std::uint16_t, 8> words{};
+        words.fill(0x5a5au);
+        Require(AgcDriver::Graphics::FillDccClear(AgcDriver::Graphics::ColorTargetDccClearFormat(keyed.color), AgcDriver::Graphics::DccKeys::Clear0001, keyed.color.dccAlphaOnMsb, std::as_writable_bytes(std::span(words))) && std::ranges::all_of(words, [&](std::uint16_t word) { return word == (alphaOnMsb ? 0xf000u : 0x000fu); }), "a 0001 clear of a DCC 4_4_4_4 unorm target with ROUND_MODE set and component swap " + std::to_string(swap) + " did not fill its nibbles");
+    }
     {
         constexpr std::uint32_t mipSide = 128;
         constexpr std::size_t mipBlockAlignment = 65536;
