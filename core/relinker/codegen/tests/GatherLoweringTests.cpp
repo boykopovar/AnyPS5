@@ -1,10 +1,14 @@
 #include "GprVectorExecution.hpp"
 #include <codegen/x86/GatherLowering.hpp>
 #include <codegen/x86/IAmd64OnlyInstructionMatcher.hpp>
+#include <codegen/x86/StubBodyBuilder.hpp>
+#include <codegen/IAmd64OnlyConverter.hpp>
 #include <codegen/CodegenException.hpp>
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -244,10 +248,117 @@ void maskedOffPages() {
     LoweringExecution::FreePages(area, pageSize * 2);
 }
 
+void jump(Bytes& code, std::size_t at, std::size_t target) {
+    const auto displacement = static_cast<std::int32_t>(static_cast<std::int64_t>(target) - static_cast<std::int64_t>(at + 5));
+    code[at] = 0xE9;
+    std::memcpy(code.data() + at + 1, &displacement, sizeof(displacement));
+}
+
+struct ConvertedSite {
+    Bytes Code;
+    std::size_t StubLength;
+};
+
+ConvertedSite converted(const Bytes& text, const Vector& data) {
+    constexpr std::size_t kFileOffset = 0x200;
+    constexpr std::uint64_t kAddress = 0x1000;
+    Bytes file(kFileOffset, 0xCC);
+    file.insert(file.end(), text.begin(), text.end());
+    const auto result = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Avx)->Convert(file, {{1, 5, kFileOffset, kAddress, 0, text.size(), text.size(), 16}});
+    require(result.Trampolines.size() == 1, "a short instruction and the AVX2 instruction after it did not share one stub");
+    const auto& site = result.Trampolines[0];
+    require(site.Offset == kFileOffset && site.Address == kAddress, "the shared stub does not start at the short instruction");
+    Bytes code(16, 0xCC);
+    const auto stub = code.size();
+    code.insert(code.end(), site.Body.begin(), site.Body.end());
+    const auto table = code.size();
+    code.resize(table + sizeof(data));
+    std::memcpy(code.data() + table, data.data(), sizeof(data));
+    const auto start = code.size();
+    code.insert(code.end(), result.Bytes.begin() + static_cast<std::ptrdiff_t>(kFileOffset), result.Bytes.end());
+    Codegen::ApplyStubRelocations(std::span<std::uint8_t>(code.data() + stub, site.ReturnBranchOffset), site.Relocations, start, stub, site.Offset);
+    jump(code, 0, start);
+    std::fill_n(code.begin() + static_cast<std::ptrdiff_t>(start), site.Length, std::uint8_t{0xCC});
+    jump(code, start, stub);
+    jump(code, stub + site.ReturnBranchOffset, start + site.Length);
+    return {code, site.Length};
+}
+
+void shortNeighbour() {
+    alignas(64) static std::array<std::uint8_t, 1024> table{};
+    for (std::size_t i = 0; i < table.size(); ++i) table[i] = static_cast<std::uint8_t>(i * 37 + 11);
+    const auto matcher = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::Avx);
+    const Vector counts{0x0000000500000001ull, 0x000000200000001Full, 0x0000000000000011ull, 0xFFFFFFFF00000008ull};
+    constexpr std::uint64_t kControl = 0x0810;
+    const auto same = [](const Machine& end, const Machine& wanted, const std::string& describe) {
+        for (std::size_t reg = 0; reg < 16; ++reg) require(end.Ymm[reg] == wanted.Ymm[reg], describe + ": ymm" + std::to_string(reg) + " is wrong");
+        require(end.Gpr == wanted.Gpr && (end.Flags & 0xFFF) == (wanted.Flags & 0xFFF), describe + " changed a general register or RFLAGS");
+        require(end.RedZone == wanted.RedZone, describe + " overwrote the red zone");
+    };
+    for (const bool insert : {false, true}) {
+        const Bytes first{static_cast<std::uint8_t>(insert ? 0xF2 : 0x66), 0x0F, 0x79, 0xCA};
+        const std::string name = insert ? "INSERTQ before " : "EXTRQ before ";
+        const auto match = matcher->Match(first.data(), first.size());
+        require(match && match->RelocatableWindow, name + "an AVX2 instruction is not lowered through a movable stub");
+        auto stub = match->StubBody;
+        jump(stub, match->ReturnBranchOffset, stub.size());
+        const Runner alone(stub);
+        const auto begin = [&](std::uint64_t seed) {
+            auto machine = GprVectorExecution::Initial(seed, LoweringExecution::kBaseFlags | 0x8D5u);
+            machine.Ymm[2][insert ? 1 : 0] = kControl;
+            return machine;
+        };
+        const auto afterFirst = [&](const Machine& start) {
+            auto machine = start;
+            alone.Run(machine);
+            const auto low = start.Ymm[1][0];
+            const auto wanted = insert ? (low & ~std::uint64_t{0xFFFF00}) | ((start.Ymm[2][0] & 0xFFFF) << 8) : (low >> 8) & 0xFFFF;
+            require(machine.Ymm[1][0] == wanted, name + "nothing computed a wrong result");
+            return machine;
+        };
+        const auto withNext = [&](const Bytes& next) {
+            auto text = first;
+            text.insert(text.end(), next.begin(), next.end());
+            text.push_back(0x90);
+            const auto site = converted(text, counts);
+            require(site.StubLength == first.size() + next.size(), name + "an AVX2 instruction did not move both into its stub");
+            return site.Code;
+        };
+        for (const auto& form : kForms) {
+            for (const bool vector256 : {false, true}) {
+                const Site site{1, 6, 5, 3, 2, 16};
+                const Runner runner(withNext(encode(form, vector256, site)));
+                for (unsigned round = 0; round < 4; ++round) {
+                    auto machine = begin(0x9E3779B97F4A7C15ull + round);
+                    prepare(machine, form, site, reinterpret_cast<std::uint64_t>(table.data() + 512), round);
+                    auto wanted = afterFirst(machine);
+                    wanted.Ymm[site.Destination] = gathered(form, vector256, site, wanted);
+                    wanted.Ymm[site.Mask] = {};
+                    runner.Run(machine);
+                    same(machine, wanted, name + form.Name + (vector256 ? " ymm" : " xmm") + " round " + std::to_string(round));
+                }
+            }
+        }
+        const Bytes opcode{0xC4, 0xE2, 0x75, 0x47, 0x1D};
+        Bytes shift = opcode;
+        const auto displacement = -static_cast<std::int32_t>(sizeof(counts) + first.size() + opcode.size() + sizeof(std::int32_t));
+        for (unsigned bits = 0; bits < 32; bits += 8) shift.push_back(static_cast<std::uint8_t>(static_cast<std::uint32_t>(displacement) >> bits));
+        auto machine = begin(0x243F6A8885A308D3ull);
+        auto wanted = afterFirst(machine);
+        for (unsigned i = 0; i < 8; ++i) {
+            const auto count = element(counts, 4, i);
+            setElement(wanted.Ymm[3], 4, i, count > 31 ? 0 : element(wanted.Ymm[1], 4, i) << count);
+        }
+        Runner(withNext(shift)).Run(machine);
+        same(machine, wanted, name + "VPSLLVD with a RIP-relative count");
+    }
+}
+
 #else
 
 void execution() { std::cout << "gather execution checks require an x86-64 Linux, macOS or Windows build\n"; }
 void maskedOffPages() {}
+void shortNeighbour() {}
 
 #endif
 
@@ -259,6 +370,7 @@ int main() {
         matching();
         execution();
         maskedOffPages();
+        shortNeighbour();
         std::cout << "gather lowering checks passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

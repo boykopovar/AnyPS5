@@ -42,6 +42,7 @@ public:
         for (std::uint8_t reg = 0; reg < 16; ++reg)
             if (reg != 4 && reg != 7) gpr(0x8B, reg, kGpr + reg * 8);
         gpr(0x8B, 7, kGpr + 7 * 8);
+        code.resize((code.size() + 15) / 16 * 16, 0x90);
         code.insert(code.end(), body.begin(), body.end());
         code.insert(code.end(), {0x48, 0x87, 0x3C, 0x24});
         for (std::uint8_t reg = 0; reg < 16; ++reg)
