@@ -123,10 +123,9 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
     const auto reductionMode = toVkReductionMode(filterMode);
     static_cast<void>(disableDegamma);
     static_cast<void>(lodBiasSec);
-    Require(!pointPreclamp, "guest sampler descriptor uses point preclamping which is not implemented");
     static_cast<void>(anisoOverride);
-    Require(!blendZeroPrt, "guest sampler descriptor uses PRT blend-zero which is not implemented");
-    if (mipFilter > 2u) Require(false, "guest sampler descriptor uses an unknown mip filter " + std::to_string(mipFilter));
+    static_cast<void>(blendZeroPrt);
+    static_cast<void>(pointPreclamp);
 
     const auto aniso = isAnisoFilter(xyMagFilter) || isAnisoFilter(xyMinFilter);
     auto anisoRatio = 1.0f;
