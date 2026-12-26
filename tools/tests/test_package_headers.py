@@ -307,7 +307,7 @@ class StripCommentsAndRawTests(unittest.TestCase):
 
 class PackageHeadersPublicAndResolvedTests(unittest.TestCase):
     def test_portable_header_name_validation_rejects_case_collisions_only(self):
-        with self.assertRaisesRegex(RuntimeError, r"Type\.hpp and type\.hpp"):
+        with self.assertRaisesRegex(RuntimeError, r"prx/lib/Type\.hpp and prx/lib/type\.hpp"):
             package_headers.validate_portable_header_names(("prx/lib/Type.hpp", "prx/lib/type.hpp"))
         package_headers.validate_portable_header_names(("prx/a/Type.hpp", "prx/b/type.hpp"))
         package_headers.validate_portable_header_names(("prx/lib/Type.hpp", "prx/lib/Type.hpp"))
