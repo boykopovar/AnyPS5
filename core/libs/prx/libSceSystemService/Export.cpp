@@ -326,6 +326,19 @@ int ListRunningBigApp(const std::string& caller, std::int32_t* appIds, std::uint
     return SYSTEM_SERVICE_OK;
 }
 
+constexpr std::uint32_t LocalProcessListCapacityLimit = 16;
+
+int ListLocalProcesses(LncLocalProcessStatus* statuses, std::uint32_t capacity, std::uint32_t* count) {
+    if (statuses == nullptr || count == nullptr) return LNC_UTIL_ERROR_INVALID_ARGUMENT;
+    if (capacity > LocalProcessListCapacityLimit) return LNC_UTIL_ERROR_INVALID_ARGUMENT;
+    if (!LncUtilReady()) return LNC_UTIL_ERROR_NOT_INITIALIZED;
+    const int savedErrno = errno;
+    const std::uint32_t none = 0;
+    const bool copied = GuestCopyOut_nid_no_patch(count, &none, sizeof(none));
+    errno = savedErrno;
+    return copied ? SYSTEM_SERVICE_OK : LNC_UTIL_ERROR_INVALID_ARGUMENT;
+}
+
 constexpr std::uint32_t GpuLoadEmulationModeOff = 0;
 constexpr std::uint32_t GpuLoadEmulationModeNormal = 1;
 
@@ -851,6 +864,14 @@ int APS5_VABI sceLncUtilGetAppIdListOfBigApp(std::int32_t* appIds, std::uint32_t
 
 int APS5_VABI sceSystemServiceGetAppIdListOfBigApp(std::int32_t* appIds, std::uint32_t capacity, std::uint32_t* count) {
  return sceLncUtilGetAppIdListOfBigApp(appIds, capacity, count);
+}
+
+int APS5_VABI sceLncUtilGetLocalProcessStatusList(LncLocalProcessStatus* statuses, std::uint32_t capacity, std::uint32_t* count) {
+    return ListLocalProcesses(statuses, capacity, count);
+}
+
+int APS5_VABI sceSystemServiceGetLocalProcessStatusList(SystemServiceLocalProcessStatus* statuses, std::uint32_t capacity, std::uint32_t* count) {
+    return sceLncUtilGetLocalProcessStatusList(reinterpret_cast<LncLocalProcessStatus*>(statuses), capacity, count);
 }
 
 int APS5_VABI sceLncUtilGetAppCategoryType(std::int32_t appId, std::uint32_t* categoryType) {
