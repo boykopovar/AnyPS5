@@ -3433,10 +3433,14 @@ std::uint64_t Recorder::SamplesTotal() {
     return total;
 }
 
-void Recorder::NoteSampledDraw(VkCommandBuffer commands) {
+void Recorder::NoteSampledDraw(VkCommandBuffer commands, bool counted) {
     GuestMemory::AssertGpuLockHeld("Recorder::NoteSampledDraw");
     if (open == nullptr) return;
     if (segmentMode()) {
+        if (!counted) {
+            if (commands == open->commands && open->segmentActive) endSegment(*open);
+            return;
+        }
         if (countingSamples && !sampledDrawsHeld && commands == open->commands && !open->segmentActive) beginSegment(*open);
         return;
     }
@@ -5699,7 +5703,7 @@ void Recorder::NoteWrittenBack(std::uint64_t address, std::size_t bytes) {
             label.counted = true;
             ++batch.completionLabelCount;
             completionLabels.fetch_add(1, std::memory_order_acq_rel);
-        GuestMemory::BreakProofs(GuestMemory::StoreSite::CompletionLabel);
+        GuestMemory::BreakProofs(GuestMemory::StoreSite::LateCompletionLabel);
             completionLabelsCountedLate.fetch_add(1, std::memory_order_relaxed);
             ++batch.completionStoreCount;
             completionStores.fetch_add(1, std::memory_order_acq_rel);
@@ -6431,8 +6435,9 @@ bool Recorder::Reap() {
 
 std::exception_ptr Recorder::ReapForSubmission() {
     Reap();
-    if (!GuestMemory::GpuMutex().HeldByThisThread() || Active() != this || !storageReclaimRequested) return nullptr;
+    if (!GuestMemory::GpuMutex().HeldByThisThread() || Active() != this) return nullptr;
     try {
+        if (!storageReclaimRequested && !StorageCacheOverCap(context)) return nullptr;
         storageReclaimRequested = ReclaimCompletedStorageImage(context, *this);
     } catch (...) {
         return std::current_exception();
