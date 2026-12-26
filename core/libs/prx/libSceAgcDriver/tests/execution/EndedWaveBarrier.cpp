@@ -34,7 +34,8 @@ std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t by
 }
 
 bool KeepsEndedWaves(const ShaderRecompiler::SharedSpirv& spirv) {
-    const std::string_view text(reinterpret_cast<const char*>(spirv.data()), spirv.size() * sizeof(std::uint32_t));
+    const auto words = spirv.Words();
+    const std::string_view text(reinterpret_cast<const char*>(words.data()), words.size_bytes());
     return text.find("ended_wave") != std::string_view::npos;
 }
 
