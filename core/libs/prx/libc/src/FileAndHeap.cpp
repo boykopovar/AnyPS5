@@ -754,7 +754,7 @@ static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path
 }
 
 FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) {
-    if (!mode) throw std::runtime_error(std::string(__func__) + ": " + FOPEN_MSG_NULL_ARG);
+    if (!mode) GuestFault_nid_no_patch(__func__);
     [[maybe_unused]] const int callerErrno = errno;
     std::string modeText;
     if (const int error = CopyGuestMode_nid_no_patch(mode, modeText)) { errno = error; return nullptr; }
@@ -1323,15 +1323,16 @@ static std::size_t TransferStream(FileStream* stream, std::FILE* native, std::si
 size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, FileStream* stream) {
     if (size == 0 || count == 0) return 0;
     if (count > std::numeric_limits<std::size_t>::max() / size) { errno = EINVAL; return 0; }
+    if (!stream) GuestFault_nid_no_patch(__func__);
     const FileStreamOperation_nid_no_patch operation(stream);
-    if (stream && !operation.Open()) { errno = 9; return 0; }
+    if (!operation.Open()) { errno = 9; return 0; }
     auto* handle = GetStreamHandle(stream);
     stream->Orientation(-1);
-    if (!buffer) throw std::runtime_error("fread: null buffer");
+    if (!buffer) GuestFault_nid_no_patch(__func__);
     const auto bytes = size * count;
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(buffer)) throw std::overflow_error("fread: buffer address overflow");
     const GuestArena::HostWrite destination(buffer, bytes);
-    if (!destination.Open()) throw std::runtime_error("fread: buffer is not writable");
+    if (!destination.Open()) GuestFault_nid_no_patch(__func__);
     if (stream->IsRandomDevice()) {
         HostEntropy_nid_no_patch(buffer, bytes);
         stream->SyncStatus();
@@ -1357,11 +1358,12 @@ size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, File
 
 size_t APS5_VABI fwrite_nid_postfix(const void* buffer, size_t size, size_t count, FileStream* stream) {
     if (size * count == 0) return 0;
+    if (!stream) GuestFault_nid_no_patch(__func__);
     const FileStreamOperation_nid_no_patch operation(stream);
-    if (stream && !operation.Open()) { errno = 9; return 0; }
+    if (!operation.Open()) { errno = 9; return 0; }
     auto* handle = GetStreamHandle(stream);
     stream->Orientation(-1);
-    if (!buffer) throw std::runtime_error("fwrite: null buffer");
+    if (!buffer) GuestFault_nid_no_patch(__func__);
     if (count > std::numeric_limits<std::size_t>::max() / size) return 0;
     const auto bytes = size * count;
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(buffer)) throw std::overflow_error("fwrite: buffer address overflow");

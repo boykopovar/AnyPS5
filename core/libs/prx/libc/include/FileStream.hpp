@@ -128,7 +128,6 @@ static_assert(std::is_standard_layout_v<FileStreamHostProbeLayout>);
 static_assert(offsetof(FileStreamHostProbeLayout, handle) == 256);
 
 static constexpr const char* FOPEN_EXT_VERT = ".vert";
-static constexpr const char* FOPEN_MSG_NULL_ARG = "null argument";
 static constexpr const char* FOPEN_MSG_NOT_FOUND = "file not found";
 static constexpr const char* FOPEN_MSG_OPEN_FAILED = "open failed";
 
