@@ -6017,7 +6017,7 @@ VkResult WaitTimeline(VkDevice device, VkSemaphore timeline, PFN_vkWaitSemaphore
     wait.pValues = &serial;
     auto result = waitSemaphores(device, &wait, 100'000'000ull);
     for (int slices = 1; result == VK_TIMEOUT; ++slices) {
-        if (QueueSubmitter::FailedThrough(device, serial)) return VK_ERROR_UNKNOWN;
+        if (const auto failure = QueueSubmitter::FailureThrough(device, serial); failure != VK_SUCCESS) return failure;
         // As for the fence wait in finish(): a hung batch is reported every 5 s.
         if (slices % 50 == 0) {
             std::uint64_t completed = 0;
@@ -6027,7 +6027,7 @@ VkResult WaitTimeline(VkDevice device, VkSemaphore timeline, PFN_vkWaitSemaphore
         }
         result = waitSemaphores(device, &wait, 100'000'000ull);
     }
-    if (result == VK_SUCCESS && QueueSubmitter::FailedThrough(device, serial)) return VK_ERROR_UNKNOWN;
+    if (result == VK_SUCCESS) result = QueueSubmitter::FailureThrough(device, serial);
     if (result == VK_SUCCESS) faultBatchProgress.NoteReached(serial);
     return result;
 }
@@ -6057,8 +6057,11 @@ bool Recorder::WaitSerialFor(std::uint64_t serial, std::uint64_t timeoutNanos) {
     wait.pSemaphores = &timeline;
     wait.pValues = &serial;
     auto result = context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR")(context.device, &wait, timeoutNanos);
+    if (result == VK_SUCCESS || result == VK_TIMEOUT) {
+        const auto failure = QueueSubmitter::FailureThrough(context.device, serial);
+        if (failure != VK_SUCCESS) result = failure;
+    }
     if (result == VK_TIMEOUT) return false;
-    if (result == VK_SUCCESS && QueueSubmitter::FailedThrough(context.device, serial)) result = VK_ERROR_UNKNOWN;
     Check(noteLoss(result), "vkWaitSemaphoresKHR submission progress");
     faultBatchProgress.NoteReached(serial);
     return true;

@@ -97,14 +97,14 @@ std::uint64_t QueueSubmitter::FailedSubmits(VkDevice device) {
     return count;
 }
 
-bool QueueSubmitter::FailedThrough(VkDevice device, std::uint64_t serial) {
-    if (anyFailure.load(std::memory_order_acquire) == 0 || liveSubmitters.load(std::memory_order_acquire) == 0) return false;
+VkResult QueueSubmitter::FailureThrough(VkDevice device, std::uint64_t serial) {
+    if (anyFailure.load(std::memory_order_acquire) == 0 || liveSubmitters.load(std::memory_order_acquire) == 0) return VK_SUCCESS;
     auto& all = AllSubmitters();
     std::lock_guard lock(all.mutex);
     for (const auto& entry : all.byQueue) {
-        if (entry.second->device == device && entry.second->firstFailedSerial.load(std::memory_order_acquire) <= serial) return true;
+        if (entry.second->device == device && entry.second->firstFailedSerial.load(std::memory_order_acquire) <= serial) return entry.second->stoppedWith;
     }
-    return false;
+    return VK_SUCCESS;
 }
 
 QueueSubmitter::~QueueSubmitter() {

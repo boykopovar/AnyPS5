@@ -29,7 +29,7 @@ public:
     static QueueSubmitter* Existing(VkQueue queue);
     static void RetireDevice(VkDevice device);
     static std::uint64_t FailedSubmits(VkDevice device);
-    static bool FailedThrough(VkDevice device, std::uint64_t serial);
+    static VkResult FailureThrough(VkDevice device, std::uint64_t serial);
 
     ~QueueSubmitter();
 

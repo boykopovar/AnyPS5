@@ -712,6 +712,35 @@ void QueuedSubmitFailure(Mode mode, VkResult result, bool sync) {
     ExpectNoLeaks(mode);
 }
 
+void QueuedSubmitFailureSeenByWait(Mode mode, VkResult result, bool timed) {
+    if (mode == Mode::NoTimeline) return;
+    const std::string what = std::string(timed ? "a timed wait" : "a wait") + " for a batch whose queued submission " + (result == VK_ERROR_DEVICE_LOST ? "lost the device" : "failed");
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    unsigned completed = 0;
+    unsigned discarded = 0;
+    {
+        const QueuedSubmits queued;
+        const auto recorder = Make(mode);
+        mock.submitResult = result;
+        recorder->OnComplete([&completed] { ++completed; });
+        recorder->OnDiscard([&discarded] { ++discarded; });
+        Batch(*recorder, 0);
+        QueuedSubmits::Drain();
+        bool threw = false;
+        try {
+            if (timed) static_cast<void>(recorder->WaitSerialFor(1, 0));
+            else recorder->WaitSerial(1);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        Expect(mode, threw, what + " did not report the failure");
+        Expect(mode, AgcDriver::Graphics::RecorderTestAccess::DeviceLost(*recorder) == (result == VK_ERROR_DEVICE_LOST), what + ": the recorder's device loss does not match the failure");
+    }
+    Expect(mode, completed == 0 && discarded == 1, what + ": the batch completed " + Count(completed) + " times and was discarded " + Count(discarded) + " times");
+    ExpectNoLeaks(mode);
+}
+
 void QueuedSubmitAllocationFailures(Mode mode) {
 #ifdef APS5_AGC_ALLOCATION_COUNT
     const std::string what = "a queued submission whose allocations failed";
@@ -1520,6 +1549,8 @@ int main() {
             for (const auto result : {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_DEVICE_LOST}) {
                 QueuedSubmitFailure(mode, result, true);
                 QueuedSubmitFailure(mode, result, false);
+                QueuedSubmitFailureSeenByWait(mode, result, true);
+                QueuedSubmitFailureSeenByWait(mode, result, false);
             }
             QueuedSubmitAllocationFailures(mode);
             SubmitDrainFailure(mode);
