@@ -22,6 +22,8 @@ static_assert(sizeof(SceKernelSystemSwVersion) == 0x28);
 static void Require(bool value) { if (!value) std::abort(); }
 static void CheckProcessorCountSysctl() {
     const int mib[] = {6, 3};
+    Require(sysconf_nid_postfix(57) == 16);
+    Require(sysconf_nid_postfix(58) == 16);
     const int processors = static_cast<int>(sysconf_nid_postfix(58));
     *__error_nid_postfix() = 13;
     std::size_t length = 0;
@@ -1489,8 +1491,8 @@ int main() {
     Require(sysconf_nid_postfix(47) == 0x4000);
     Require(sysconf_nid_postfix(56) == 1024);
     Require(getpagesize_nid_postfix() == sysconf_nid_postfix(47));
-    Require(sysconf_nid_postfix(57) > 0);
-    Require(sysconf_nid_postfix(58) > 0);
+    Require(sysconf_nid_postfix(57) == 16);
+    Require(sysconf_nid_postfix(58) == 16);
     Require(sysconf_nid_postfix(121) > 0);
     Require(*__error_nid_postfix() == 13);
     Require(sysconf_nid_postfix(-1) == -1); // verifies full-width signed return

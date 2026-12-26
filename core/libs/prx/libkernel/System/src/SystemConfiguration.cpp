@@ -367,11 +367,7 @@ std::int64_t APS5_VABI sysconf_nid_postfix(int name) {
             break;
         case 57: // _SC_NPROCESSORS_CONF
         case 58: // _SC_NPROCESSORS_ONLN
-#ifdef _WIN32
-            result = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-#else
-            result = ::sysconf(name == 57 ? _SC_NPROCESSORS_CONF : _SC_NPROCESSORS_ONLN);
-#endif
+            result = 16;
             break;
         case 72:
             result = 255;
