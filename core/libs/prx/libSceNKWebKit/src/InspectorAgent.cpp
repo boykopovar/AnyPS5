@@ -91,15 +91,18 @@ double ElapsedTime(const InspectorEnvironment& environment) {
 namespace {
 
 using NKWebKit::InspectorAbi::AgentAt;
+using NKWebKit::InspectorAbi::AgentBaseVtable;
 using NKWebKit::InspectorAbi::AgentContext;
 using NKWebKit::InspectorAbi::AgentDestructors;
-using NKWebKit::InspectorAbi::AgentVtable;
 using NKWebKit::InspectorAbi::BackendDispatcher;
 using NKWebKit::InspectorAbi::DisconnectReason;
 using NKWebKit::InspectorAbi::FrontendRouter;
 using NKWebKit::InspectorAbi::HandlerOffset;
+using NKWebKit::InspectorAbi::IgnoreAgentEvent;
 using NKWebKit::InspectorAbi::InspectorAgent;
 using NKWebKit::InspectorAbi::InspectorAgentCommands;
+using NKWebKit::InspectorAbi::InspectorAgentCommands610;
+using NKWebKit::InspectorAbi::MakeAgentVtable;
 using NKWebKit::JsonAbi::Object;
 using NKWebKit::JsonAbi::RefPtr;
 using NKWebKit::JsonAbi::Vector;
@@ -164,13 +167,15 @@ ExpectedVoidString APS5_VABI Initialized(void* self) {
 template<std::ptrdiff_t TOffset>
 constexpr InspectorAgentCommands CommandsAt = {&Enable<TOffset>, &Disable<TOffset>, &Initialized<TOffset>};
 
-const AgentVtable<InspectorAgentCommands> InspectorAgentVtable = {
-    0, nullptr,
-    {&Destructors::DestroyAt<0>, &Destructors::DeleteAt<0>, &IgnoreFrontendAndBackend, &WillDestroyFrontendAndBackend, NKWebKit::InspectorAbi::IgnoreAgentEvent, NKWebKit::InspectorAbi::IgnoreAgentEvent},
-    CommandsAt<0>,
-    -HandlerOffset, nullptr,
-    CommandsAt<HandlerOffset>,
-    &Destructors::DestroyAt<HandlerOffset>, &Destructors::DeleteAt<HandlerOffset>};
+template<std::ptrdiff_t TOffset>
+constexpr InspectorAgentCommands610 CommandsAt610 = {
+    [](void* self, String&) APS5_VABI { Enable<TOffset>(self); },
+    [](void* self, String&) APS5_VABI { Disable<TOffset>(self); },
+    [](void* self, String&) APS5_VABI { Initialized<TOffset>(self); }};
+
+constexpr AgentBaseVtable BaseVtable = {&Destructors::DestroyAt<0>, &Destructors::DeleteAt<0>, &IgnoreFrontendAndBackend, &WillDestroyFrontendAndBackend, IgnoreAgentEvent, IgnoreAgentEvent};
+constexpr auto InspectorAgentVtable = MakeAgentVtable<Destructors>(BaseVtable, CommandsAt<0>, CommandsAt<HandlerOffset>);
+constexpr auto InspectorAgentVtable610 = MakeAgentVtable<Destructors>(BaseVtable, CommandsAt610<0>, CommandsAt610<HandlerOffset>);
 
 }  // namespace
 
@@ -178,7 +183,7 @@ extern "C" {
 
 void APS5_VABI _ZN9Inspector14InspectorAgentC2ERNS_12AgentContextE(InspectorAgent* self, AgentContext& context) {
     InspectorAgent& agent = AgentAt<InspectorAgent>(self);
-    ConstructAgentBase(agent, "Inspector", InspectorAgentVtable);
+    ConstructAgentBase(agent, "Inspector", InspectorAgentVtable610, InspectorAgentVtable);
     agent.environment = context.environment;
     agent.frontendDispatcher = NKWebKit::InspectorAbi::MakeFrontendDispatcher(*context.frontendRouter);
     agent.backendDispatcher = _ZN9Inspector26InspectorBackendDispatcher6createERNS_17BackendDispatcherEPNS_33InspectorBackendDispatcherHandlerE(*context.backendDispatcher, &agent.handler).Leak();

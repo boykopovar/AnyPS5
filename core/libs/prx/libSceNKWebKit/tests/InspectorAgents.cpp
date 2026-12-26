@@ -1,4 +1,5 @@
 #include "InspectorAgentTestSupport.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include "prx/libSceNKWebKit/include/InspectorAgentExports.hpp"
 
@@ -13,11 +14,13 @@ using NKWebKit::InspectorAbi::AgentContext;
 using NKWebKit::InspectorAbi::DisconnectReason;
 using NKWebKit::InspectorAbi::InspectorAgent;
 using NKWebKit::InspectorAbi::InspectorAgentCommands;
+using NKWebKit::InspectorAbi::InspectorAgentCommands610;
 using NKWebKit::InspectorAbi::InspectorTarget;
 using NKWebKit::InspectorAbi::InspectorTargetAgent;
 using NKWebKit::InspectorAbi::InspectorTargetType;
 using NKWebKit::InspectorAbi::InspectorTargetVtable;
 using NKWebKit::InspectorAbi::TargetAgentCommands;
+using NKWebKit::InspectorAbi::TargetAgentCommands610;
 
 std::string TestEvent(const std::string& script) {
     return "{\"method\":\"Inspector.evaluateForTestInFrontend\",\"params\":{\"script\":\"" + script + "\"}}\n";
@@ -114,6 +117,40 @@ void TestInspectorAgentCommands() {
     RequireText(Send(session, "Inspector.enable"), Success);
     _ZN9Inspector14InspectorAgentD0Ev(agent);
     RequireThrows<std::invalid_argument>([] { _ZN9Inspector14InspectorAgentD0Ev(nullptr); });
+}
+
+template<typename TCommand, typename... TArguments>
+std::string ErrorOf(TCommand command, void* self, const TArguments&... arguments) {
+    String error = Make("untouched");
+    command(self, error, arguments...);
+    return Read(error.impl);
+}
+
+void TestInspectorAgentWebKit610() {
+    for (const std::uint32_t version : {0x03000000U, 0x04500000U, 0x05500000U}) {
+        for (const bool isHandler : {false, true}) {
+            context = "Inspector commands of WebKit 610, " + std::to_string(version) + (isHandler ? " handler" : "");
+            ProgramSdkVersion::Set(version);
+            InspectorSession session;
+            InspectorAgent* agent = session.agent;
+            const auto& table = VtableOf<InspectorAgentCommands610>(*agent);
+            const InspectorAgentCommands610& commands = isHandler ? table.handlerCommands : table.commands;
+            void* self = isHandler ? static_cast<void*>(&agent->handler) : agent;
+            session.EvaluateForTest(Make("later"));
+            RequireText(ErrorOf(commands.initialized, self), "untouched");
+            Require(session.environment.initializedCount == 1 && !agent->isEnabled && session.channel.messages.empty());
+            RequireText(ErrorOf(commands.enable, self), "untouched");
+            Require(agent->isEnabled);
+            RequireText(TakeAll(session), TestEvent("later"));
+            session.EvaluateForTest(Make("now"));
+            RequireText(TakeAll(session), TestEvent("now"));
+            RequireText(ErrorOf(commands.disable, self), "untouched");
+            Require(!agent->isEnabled && session.environment.initializedCount == 1);
+            table.base.willDestroyFrontendAndBackend(agent, DisconnectReason::InspectorDestroyed);
+            table.handlerDeletingDestructor(&agent->handler);
+        }
+    }
+    ProgramSdkVersion::Set(0);
 }
 
 struct Target {
@@ -279,6 +316,45 @@ void TestTargetSession() {
     _ZN9Inspector20InspectorTargetAgentD0Ev(agent);
 }
 
+void TestTargetAgentWebKit610() {
+    for (const std::uint32_t version : {0x03000000U, 0x04500000U, 0x05500000U}) {
+        for (const bool isHandler : {false, true}) {
+            context = "Target commands of WebKit 610, " + std::to_string(version) + (isHandler ? " handler" : "");
+            ProgramSdkVersion::Set(version);
+            TargetSession session(true, isHandler);
+            InspectorTargetAgent* agent = session.agent;
+            const auto& table = VtableOf<TargetAgentCommands610>(*agent);
+            const TargetAgentCommands610& commands = isHandler ? table.handlerCommands : table.commands;
+            void* self = isHandler ? static_cast<void*>(&agent->handler) : agent;
+            Target first = session.MakeTarget("first"), paused = session.MakeTarget("paused");
+            table.base.didCreateFrontendAndBackend(agent, session.router, session.backend);
+            session.Create(first);
+            RequireText(ErrorOf(commands.setPauseOnStart, self, true), "untouched");
+            Require(agent->shouldPauseOnStart && !first.base.isPaused);
+            session.Create(paused);
+            RequireText(session.TakeLog(), "first connect local\npaused connect local paused\n");
+            RequireText(TakeAll(session), CreatedEvent("first", "page") + CreatedEvent("paused", "page", ",\"isPaused\":true"));
+            RequireText(ErrorOf(commands.setPauseOnStart, self, false), "untouched");
+            Require(!agent->shouldPauseOnStart);
+
+            const String firstName = Make("first"), pausedName = Make("paused"), missingName = Make("none"), message = Make("hello");
+            RequireText(ErrorOf(commands.resume, self, missingName), "Missing target for given targetId");
+            RequireText(ErrorOf(commands.resume, self, firstName), "Target for given targetId is not paused");
+            RequireText(ErrorOf(commands.resume, self, pausedName), "untouched");
+            Require(!paused.base.isPaused);
+            RequireText(ErrorOf(commands.resume, self, pausedName), "Target for given targetId is not paused");
+            RequireText(ErrorOf(commands.sendMessageToTarget, self, firstName, message), "untouched");
+            RequireText(ErrorOf(commands.sendMessageToTarget, self, missingName, message), "Missing target for given targetId");
+            RequireText(ErrorOf(commands.sendMessageToTarget, self, Make(""), message), "Missing target for given targetId");
+            RequireText(session.TakeLog(), "first message hello\n");
+            Require(session.channel.messages.empty());
+            table.base.willDestroyFrontendAndBackend(agent, DisconnectReason::InspectorDestroyed);
+            table.handlerDeletingDestructor(&agent->handler);
+        }
+    }
+    ProgramSdkVersion::Set(0);
+}
+
 void TestTargetChurn() {
     context = "Target churn";
     TargetSession session;
@@ -313,15 +389,30 @@ void TestTargetConnectionType() {
     RequireThrows<std::invalid_argument>([] { _ZN9Inspector20InspectorTargetAgent21disconnectFromTargetsEv(nullptr); });
 }
 
+void TestLaterVersions() {
+    for (const std::uint32_t version : {0x06000000U, 0x08000000U, 0x09000000U}) {
+        ProgramSdkVersion::Set(version);
+        TestInspectorAgentLifetime();
+        TestInspectorAgentCommands();
+        TestTargetAgentLifetime();
+        TestTargetSession();
+    }
+    ProgramSdkVersion::Set(0);
+}
+
 }  // namespace
 
 int main() {
+    ProgramSdkVersion::Set(0);
     RunTests({
         &TestInspectorAgentLifetime,
         &TestInspectorAgentCommands,
+        &TestInspectorAgentWebKit610,
         &TestTargetAgentLifetime,
         &TestTargetSession,
         &TestTargetConnectionType,
+        &TestTargetAgentWebKit610,
         &TestTargetChurn,
+        &TestLaterVersions,
     });
 }

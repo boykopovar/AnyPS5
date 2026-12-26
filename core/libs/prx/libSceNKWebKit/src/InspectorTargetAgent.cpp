@@ -44,17 +44,21 @@
 namespace {
 
 using NKWebKit::InspectorAbi::AgentAt;
+using NKWebKit::InspectorAbi::AgentBaseVtable;
 using NKWebKit::InspectorAbi::AgentDestructors;
-using NKWebKit::InspectorAbi::AgentVtable;
 using NKWebKit::InspectorAbi::BackendDispatcher;
 using NKWebKit::InspectorAbi::ConnectionType;
 using NKWebKit::InspectorAbi::DisconnectReason;
 using NKWebKit::InspectorAbi::FrontendRouter;
 using NKWebKit::InspectorAbi::HandlerOffset;
+using NKWebKit::InspectorAbi::IgnoreAgentEvent;
 using NKWebKit::InspectorAbi::InspectorTarget;
 using NKWebKit::InspectorAbi::InspectorTargetAgent;
 using NKWebKit::InspectorAbi::InspectorTargetType;
+using NKWebKit::InspectorAbi::MakeAgentVtable;
+using NKWebKit::InspectorAbi::StoreError;
 using NKWebKit::InspectorAbi::TargetAgentCommands;
+using NKWebKit::InspectorAbi::TargetAgentCommands610;
 using NKWebKit::InspectorAbi::TargetEntry;
 using NKWebKit::JsonAbi::MakeString;
 using NKWebKit::JsonAbi::Object;
@@ -156,13 +160,15 @@ ExpectedVoidString APS5_VABI SendMessageToTarget(void* self, const String& targe
 template<std::ptrdiff_t TOffset>
 constexpr TargetAgentCommands CommandsAt = {&SetPauseOnStart<TOffset>, &Resume<TOffset>, &SendMessageToTarget<TOffset>};
 
-const AgentVtable<TargetAgentCommands> TargetAgentVtable = {
-    0, nullptr,
-    {&Destructors::DestroyAt<0>, &Destructors::DeleteAt<0>, &DidCreateFrontendAndBackend, &WillDestroyFrontendAndBackend, NKWebKit::InspectorAbi::IgnoreAgentEvent, NKWebKit::InspectorAbi::IgnoreAgentEvent},
-    CommandsAt<0>,
-    -HandlerOffset, nullptr,
-    CommandsAt<HandlerOffset>,
-    &Destructors::DestroyAt<HandlerOffset>, &Destructors::DeleteAt<HandlerOffset>};
+template<std::ptrdiff_t TOffset>
+constexpr TargetAgentCommands610 CommandsAt610 = {
+    [](void* self, String&, bool pauseOnStart) APS5_VABI { SetPauseOnStart<TOffset>(self, pauseOnStart); },
+    [](void* self, String& error, const String& targetId) APS5_VABI { StoreError(error, Resume<TOffset>(self, targetId)); },
+    [](void* self, String& error, const String& targetId, const String& message) APS5_VABI { StoreError(error, SendMessageToTarget<TOffset>(self, targetId, message)); }};
+
+constexpr AgentBaseVtable BaseVtable = {&Destructors::DestroyAt<0>, &Destructors::DeleteAt<0>, &DidCreateFrontendAndBackend, &WillDestroyFrontendAndBackend, IgnoreAgentEvent, IgnoreAgentEvent};
+constexpr auto TargetAgentVtable = MakeAgentVtable<Destructors>(BaseVtable, CommandsAt<0>, CommandsAt<HandlerOffset>);
+constexpr auto TargetAgentVtable610 = MakeAgentVtable<Destructors>(BaseVtable, CommandsAt610<0>, CommandsAt610<HandlerOffset>);
 
 }  // namespace
 
@@ -170,7 +176,7 @@ extern "C" {
 
 void APS5_VABI _ZN9Inspector20InspectorTargetAgentC2ERNS_14FrontendRouterERNS_17BackendDispatcherE(InspectorTargetAgent* self, FrontendRouter& frontendRouter, BackendDispatcher& backendDispatcher) {
     InspectorTargetAgent& agent = AgentAt<InspectorTargetAgent>(self);
-    ConstructAgentBase(agent, "Target", TargetAgentVtable);
+    ConstructAgentBase(agent, "Target", TargetAgentVtable610, TargetAgentVtable);
     agent.router = &frontendRouter;
     agent.frontendDispatcher = NKWebKit::InspectorAbi::MakeFrontendDispatcher(frontendRouter);
     agent.backendDispatcher = _ZN9Inspector23TargetBackendDispatcher6createERNS_17BackendDispatcherEPNS_30TargetBackendDispatcherHandlerE(backendDispatcher, &agent.handler).Leak();

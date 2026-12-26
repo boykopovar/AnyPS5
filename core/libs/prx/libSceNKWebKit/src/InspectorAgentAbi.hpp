@@ -113,6 +113,7 @@
 #include "prx/libSceNKWebKit/src/InspectorFrontendEvents.hpp"
 #include "prx/libSceNKWebKit/src/InspectorProtocol.hpp"
 #include "prx/libSceNKWebKit/src/InspectorTargetAbi.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/WtfExpectedAbi.hpp"
 #include "prx/libSceNKWebKit/src/WtfJsonAccess.hpp"
 
@@ -121,6 +122,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 namespace NKWebKit::InspectorAbi {
 
@@ -203,6 +205,12 @@ struct InspectorAgentCommands {
     WtfAbi::ExpectedVoidString (APS5_VABI *initialized)(void* self);
 };
 
+struct InspectorAgentCommands610 {
+    void (APS5_VABI *enable)(void* self, WtfAbi::String& error);
+    void (APS5_VABI *disable)(void* self, WtfAbi::String& error);
+    void (APS5_VABI *initialized)(void* self, WtfAbi::String& error);
+};
+
 struct TargetEntry {
     WtfAbi::String identifier;
     InspectorTarget* target;
@@ -226,6 +234,12 @@ struct TargetAgentCommands {
     WtfAbi::ExpectedVoidString (APS5_VABI *sendMessageToTarget)(void* self, const WtfAbi::String& targetId, const WtfAbi::String& message);
 };
 
+struct TargetAgentCommands610 {
+    void (APS5_VABI *setPauseOnStart)(void* self, WtfAbi::String& error, bool pauseOnStart);
+    void (APS5_VABI *resume)(void* self, WtfAbi::String& error, const WtfAbi::String& targetId);
+    void (APS5_VABI *sendMessageToTarget)(void* self, WtfAbi::String& error, const WtfAbi::String& targetId, const WtfAbi::String& message);
+};
+
 FrontendDispatcher* MakeFrontendDispatcher(FrontendRouter& router);
 void ReleaseDispatchers(FrontendDispatcher* frontendDispatcher, DomainBackendDispatcher* backendDispatcher);
 double ElapsedTime(const InspectorEnvironment& environment);
@@ -240,10 +254,20 @@ TAgent& AgentAt(TSelf* self, std::ptrdiff_t offset = 0) {
 }
 
 template<typename TAgent, typename TCommands>
-void ConstructAgentBase(TAgent& agent, std::string_view name, const AgentVtable<TCommands>& vtable) {
+void SetAgentVtable(TAgent& agent, const AgentVtable<TCommands>& vtable) {
     agent.vtable = reinterpret_cast<void* const*>(&vtable.base);
-    new (&agent.name) WtfAbi::String(JsonAbi::MakeString({name}));
     agent.handler.vtable = reinterpret_cast<const void* const*>(&vtable.handlerCommands);
+}
+
+template<typename TAgent, typename TCommands610, typename TCommands>
+void ConstructAgentBase(TAgent& agent, std::string_view name, const AgentVtable<TCommands610>& vtable610, const AgentVtable<TCommands>& vtable) {
+    if (ProgramWebKitVersion() == WebKitVersion::V610) SetAgentVtable(agent, vtable610);
+    else SetAgentVtable(agent, vtable);
+    new (&agent.name) WtfAbi::String(JsonAbi::MakeString({name}));
+}
+
+inline void StoreError(WtfAbi::String& error, WtfAbi::ExpectedVoidString&& result) {
+    if (!result.hasValue) error = WtfAbi::String(std::exchange(result.error, nullptr));
 }
 
 template<typename TAgent, void (*TDestroy)(TAgent&)>
@@ -261,6 +285,11 @@ struct AgentDestructors {
     }
 };
 
+template<typename TDestructors, typename TCommands>
+constexpr AgentVtable<TCommands> MakeAgentVtable(const AgentBaseVtable& base, const TCommands& commands, const TCommands& handlerCommands) {
+    return {0, nullptr, base, commands, -HandlerOffset, nullptr, handlerCommands, &TDestructors::template DestroyAt<HandlerOffset>, &TDestructors::template DeleteAt<HandlerOffset>};
+}
+
 static_assert(sizeof(Stopwatch) == 24);
 static_assert(offsetof(Stopwatch, elapsedTime) == 8);
 static_assert(offsetof(Stopwatch, lastStartTime) == 16);
@@ -276,6 +305,7 @@ static_assert(offsetof(InspectorAgent, pendingEvaluateTestCommands) == 48);
 static_assert(offsetof(InspectorAgent, pendingInspectData) == 64);
 static_assert(offsetof(InspectorAgent, isEnabled) == 80);
 static_assert(sizeof(AgentVtable<InspectorAgentCommands>) == 144);
+static_assert(sizeof(AgentVtable<InspectorAgentCommands610>) == 144);
 static_assert(offsetof(AgentVtable<InspectorAgentCommands>, handlerCommands) == 104);
 static_assert(sizeof(TargetEntry) == 16);
 static_assert(sizeof(InspectorTargetAgent) == 64);
@@ -287,5 +317,6 @@ static_assert(offsetof(InspectorTargetAgent, targets) == 48);
 static_assert(offsetof(InspectorTargetAgent, isConnected) == 56);
 static_assert(offsetof(InspectorTargetAgent, shouldPauseOnStart) == 57);
 static_assert(sizeof(AgentVtable<TargetAgentCommands>) == 144);
+static_assert(sizeof(AgentVtable<TargetAgentCommands610>) == 144);
 
 }  // namespace NKWebKit::InspectorAbi
