@@ -188,6 +188,51 @@ def filesystem_aliases(relinker, work):
             assert not list(case.rglob(".anyps5-output-identity-*"))
 
 
+def check_dangling_output_links(relinker, work):
+    for layout in ("direct", "chain", "directory", "distinct"):
+        case = work / f"dangling-{layout}"
+        command, paths, _ = prepare(case, True)
+        output = paths["executable"]
+        registry = paths["registry"]
+        paths["diagnostics"].write_bytes(b"previous diagnostics")
+        try:
+            if layout == "direct":
+                output.symlink_to(registry.name)
+            elif layout == "directory":
+                module = paths["module"]
+                module.parent.rmdir()
+                module.parent.parent.rmdir()
+                (case / "modules").symlink_to(module.parent.relative_to(case), target_is_directory=True)
+                output.symlink_to(Path("modules") / module.name)
+            else:
+                links = case / "links"
+                links.mkdir()
+                output.symlink_to("links/next")
+                (links / "next").symlink_to("../shared" if layout == "chain" else "shared")
+                registry.symlink_to(case / "shared")
+        except OSError as error:
+            if os.name != "nt" or error.winerror != 1314:
+                raise
+            print("Windows symlink privilege unavailable")
+            return
+        before = tree_snapshot(case)
+        for options in (["--dry-run"], ["--dry-run-json"], []):
+            result = subprocess.run([str(relinker), *options, *command], cwd=case,
+                                    capture_output=True, text=True, encoding="utf-8", timeout=20)
+            if layout != "distinct":
+                assert result.returncode == 2 and "Output paths collide" in result.stderr, (layout, options, result)
+                if options == ["--dry-run-json"]:
+                    assert not result.stdout, result.stdout
+            else:
+                assert result.returncode == 0, (result.stdout, result.stderr)
+            if options or layout != "distinct":
+                assert tree_snapshot(case) == before, (layout, options)
+        if layout == "distinct":
+            assert output.is_symlink() and output.read_bytes().startswith(b"MZ")
+            assert registry.is_symlink()
+            json.loads(registry.read_text())
+
+
 def directory_outputs(relinker, work):
     labels = {"module": "Guest module", "registry": "Registry", "module-registry": "Registry",
               "needed": "Needed libraries", "module-needed": "Needed libraries", "diagnostics": "Windows import diagnostics",
@@ -221,6 +266,7 @@ def main():
         work = Path(directory)
         metadata_checked = metadata_inputs(relinker, work)
         filesystem_aliases(relinker, work)
+        check_dangling_output_links(relinker, work)
         directory_outputs(relinker, work)
         for windows, dry_run in itertools.product((False, True), repeat=2):
             case = work / f"directory-collision-{windows}-{dry_run}"

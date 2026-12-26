@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <locale>
 #include <map>
+#include <set>
 #include <iostream>
 #include <iterator>
 #include <random>
@@ -224,6 +225,24 @@ private:
 
 bool SameOutputFile(const std::filesystem::path& first, const std::filesystem::path& second) {
     return Io::SameFile(first, second);
+}
+
+std::filesystem::path OutputDestinationPath(const std::filesystem::path& path) {
+    auto destination = path;
+    std::filesystem::path suffix;
+    std::set<std::filesystem::path> links;
+    while (destination.has_relative_path() && !std::filesystem::exists(destination)) {
+        if (!std::filesystem::is_symlink(destination)) {
+            suffix = suffix.empty() ? destination.filename() : destination.filename() / suffix;
+            destination = destination.parent_path();
+            continue;
+        }
+        const auto parent = Io::CanonicalPath(destination.parent_path());
+        if (!links.insert(parent / destination.filename()).second)
+            throw Domain::RelinkerException("Output symlink loop: " + Io::Utf8Path(path));
+        destination = parent / std::filesystem::read_symlink(destination);
+    }
+    return Io::WeaklyCanonicalPath(suffix.empty() ? destination : destination / suffix);
 }
 
 bool SameOutputDestination(const std::filesystem::path& first, const std::filesystem::path& second,
@@ -556,7 +575,7 @@ int Run(const int argc, char* argv[]) {
         for (std::size_t index = 0; index < outputPaths.size(); ++index) {
             if (!args.dryRun && std::filesystem::is_fifo(outputPaths[index]))
                 throw Domain::RelinkerException("Output is a FIFO: " + Io::Utf8Path(outputPaths[index]));
-            if (outputPaths.size() > 1) canonicalOutputPaths[index] = Io::WeaklyCanonicalPath(outputPaths[index]);
+            if (outputPaths.size() > 1) canonicalOutputPaths[index] = OutputDestinationPath(outputPaths[index]);
             for (std::size_t previous = 0; previous < index; ++previous) {
                 const auto& first = outputPaths[index];
                 const auto& second = outputPaths[previous];
