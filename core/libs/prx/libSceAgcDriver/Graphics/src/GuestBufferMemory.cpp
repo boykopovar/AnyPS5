@@ -3029,9 +3029,32 @@ void releaseRetiredForWaitingJoins() {
     if ((count & (count - 1)) == 0 || (leaving != 0 && (leaving & (leaving - 1)) == 0)) std::fprintf(stderr, "[gpu] join of 0x%llx+0x%llx (%llu MiB) drained the recorder (%zu batches, %.1f ms) in a later GPU hold than the one that retired its %zu direct imports: %zu still alive (after attempt %llu, #%llu)\n", static_cast<unsigned long long>(joinBase), static_cast<unsigned long long>(joinBytes), static_cast<unsigned long long>(joinBytes >> 20u), batches, ms, held, left, static_cast<unsigned long long>(attempts), static_cast<unsigned long long>(count));
 }
 
+bool finishCardWritesBeforeJoin(std::unique_lock<ImportsMutex>& lock, std::uint64_t base, std::uint64_t bytes) {
+    if (!GuestMemory::GpuMutex().HeldByThisThread() || Recorder::InCompletion()) return false;
+    auto* recorder = Recorder::Active();
+    const auto size = static_cast<std::size_t>(bytes);
+    if (recorder == nullptr || !recorder->PendingWriteOverlaps(base, size)) return false;
+    const auto started = std::chrono::steady_clock::now();
+    lock.unlock();
+    Recorder::CountSync(4);
+    recorder->SyncThrough(base, size);
+    lock.lock();
+    static std::atomic<std::uint64_t> waits{0};
+    const auto count = waits.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] join of 0x%llx+0x%llx waited %.2f ms for recorded work that writes into its pages (#%llu)\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), static_cast<unsigned long long>(count));
+    return true;
+}
+
+bool joinRefusalRemembered(const Context& context, HostImports& state, const ImportRun& run) {
+    if (state.mirrorsYield) return false;
+    const auto remembered = state.evictingRefusals.find({run.base, run.bytes});
+    return remembered != state.evictingRefusals.end() && remembered->second.joined && evictingRefusalCurrent(state, remembered->second, effectiveBudget(context, state)) && sameRun(remembered->second, run);
+}
 #endif
 
-const HostImport* importJoined(const Context& context, HostImports& state, std::uint64_t begin, std::uint64_t end, const GuestAllocations::Lease& lease, bool straddling = false) {
+const HostImport* importJoined(const Context& context, HostImports& state, std::uint64_t begin, std::uint64_t end, const GuestAllocations::Lease& lease, bool straddling = false, std::unique_lock<ImportsMutex>* lock = nullptr) {
+    const auto requestedBegin = begin;
+    const auto requestedEnd = end;
     if (const auto* low = peekImport(state, begin, begin + 1); low != nullptr && low->joined) begin = low->base;
     if (const auto* high = peekImport(state, end - 1, end); high != nullptr && high->joined) end = high->base + high->bytes;
     auto run = joinedRun(lease, begin, end, straddling);
@@ -3040,9 +3063,14 @@ const HostImport* importJoined(const Context& context, HostImports& state, std::
     const auto existing = state.imports.find(run.base);
     const bool existed = existing != state.imports.end() && sameRun(existing->second, run);
 #ifdef _WIN32
+    if (!existed && lock != nullptr && !joinRefusalRemembered(context, state, run) && finishCardWritesBeforeJoin(*lock, run.base, run.bytes)) return importJoined(context, state, requestedBegin, requestedEnd, lease, straddling);
     const auto runBase = run.base;
     const auto runBytes = run.bytes;
     if (const auto waiting = state.waitingJoins.find(runBase); waiting != state.waitingJoins.end()) waiting->second.waitingNow = false;
+#else
+    static_cast<void>(lock);
+    static_cast<void>(requestedBegin);
+    static_cast<void>(requestedEnd);
 #endif
     const auto* entry = importRunAt(context, state, std::move(run), true, begin, lease, end, true, ImportRequester::Join);
     if (entry != nullptr && !existed) ++state.epoch;
@@ -6320,7 +6348,7 @@ const HostImport* HostImportJoinedFor(const Context& context, std::uint64_t addr
     releaseRetiredForWaitingJoins();
 #endif
     auto& state = Imports();
-    std::lock_guard lock(state.mutex);
+    std::unique_lock lock(state.mutex);
 #ifdef _WIN32
     settleUnwatchedImports(context, state);
 #endif
@@ -6332,7 +6360,7 @@ const HostImport* HostImportJoinedFor(const Context& context, std::uint64_t addr
     refreshImports(context, state, lease);
     if (const auto* entry = importAccess(context, state, address, end, lease, ImportRequester::Access)) return entry;
     if (!joinedCovers(lease, address, end)) return nullptr;
-    const auto* entry = importJoined(context, state, address, end, lease, true);
+    const auto* entry = importJoined(context, state, address, end, lease, true, &lock);
     return entry != nullptr && entry->base <= address && entry->base + entry->bytes >= end ? entry : nullptr;
 }
 
@@ -9087,14 +9115,14 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
         releaseRetiredForWaitingJoins();
 #endif
         auto& state = Imports();
-        std::lock_guard lock(state.mutex);
+        std::unique_lock lock(state.mutex);
         if (importsStale(context, state)) refreshImports(context, state, importRanges());
         importsRefreshed = true;
         const bool straddleJoins = joinStraddleEnabled();
         for (const auto& region : regions) {
             if (!region.pending || region.mirror != nullptr || region.direct != nullptr || sparseHeapCandidate(region)) continue;
             if (findImport(state, region.begin, region.end) != nullptr || runCovers(importRanges(), region.begin, region.end)) continue;
-            static_cast<void>(importJoined(context, state, region.begin, region.end, importRanges(), straddleJoins && !region.sparse && (region.hostBacked || region.writable)));
+            static_cast<void>(importJoined(context, state, region.begin, region.end, importRanges(), straddleJoins && !region.sparse && (region.hostBacked || region.writable), &lock));
         }
     }
     if (space != nullptr && context.hostImportAlignment != 0) {
