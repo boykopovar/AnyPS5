@@ -1136,15 +1136,26 @@ const bool g_opened = (Watch::Get(), true);
 class TrapLock {
 public:
     void lock() {
-        while (_held.test_and_set(std::memory_order_acquire)) sched_yield();
+        sigset_t blocked;
+        sigset_t open;
+        sigfillset(&blocked);
+        for (;; sched_yield()) {
+            ::pthread_sigmask(SIG_SETMASK, &blocked, &open);
+            if (!_held.test_and_set(std::memory_order_acquire)) break;
+            ::pthread_sigmask(SIG_SETMASK, &open, nullptr);
+        }
+        _open = open;
     }
 
     void unlock() {
+        const auto open = _open;
         _held.clear(std::memory_order_release);
+        ::pthread_sigmask(SIG_SETMASK, &open, nullptr);
     }
 
 private:
     std::atomic_flag _held = ATOMIC_FLAG_INIT;
+    sigset_t _open{};
 };
 
 class ReadTraps {
@@ -1286,19 +1297,18 @@ public:
                 return ::mprotect(reinterpret_cast<void*>(page), PageBytes, PROT_READ | PROT_WRITE) == 0;
             }
         }
-        const auto request = requestResolver(page, self);
         if (interrupted == nullptr) {
-            awaitResolver(request);
+            awaitResolver(requestResolver(page));
             return true;
         }
         const auto stack = static_cast<std::uintptr_t>(interrupted->uc_mcontext.gregs[REG_RSP]);
         stack_t alternate{};
         ::sigaltstack(nullptr, &alternate);
         const auto alternateBegin = reinterpret_cast<std::uintptr_t>(alternate.ss_sp);
-        if ((alternate.ss_flags & SS_ONSTACK) != 0 && (stack <= alternateBegin || stack > alternateBegin + alternate.ss_size)) awaitOnStack(stack - RedZoneBytes, request, *interrupted, keep.saved);
+        if ((alternate.ss_flags & SS_ONSTACK) != 0 && (stack <= alternateBegin || stack > alternateBegin + alternate.ss_size)) awaitOnStack(stack - RedZoneBytes, page, *interrupted, keep.saved);
         sigset_t handling;
         ::pthread_sigmask(SIG_SETMASK, &interrupted->uc_sigmask, &handling);
-        awaitResolver(request);
+        awaitResolver(requestResolver(page));
         ::pthread_sigmask(SIG_SETMASK, &handling, nullptr);
         return true;
     }
@@ -1397,30 +1407,30 @@ private:
         std::uint32_t resolutions;
     };
 
-    Request requestResolver(std::uintptr_t page, pid_t thread) {
+    Request requestResolver(std::uintptr_t page) {
         sigset_t blocked;
-        sigset_t handling;
+        sigset_t open;
         sigfillset(&blocked);
-        ::pthread_sigmask(SIG_SETMASK, &blocked, &handling);
-        const auto request = queueRequest(page, thread);
-        ::pthread_sigmask(SIG_SETMASK, &handling, nullptr);
-        return request;
+        for (;; sched_yield()) {
+            ::pthread_sigmask(SIG_SETMASK, &blocked, &open);
+            const auto request = queueRequest(page);
+            ::pthread_sigmask(SIG_SETMASK, &open, nullptr);
+            if (request.slot != nullptr) return request;
+        }
     }
 
-    Request queueRequest(std::uintptr_t page, pid_t thread) {
-        for (;;) {
-            for (auto& slot : _slots) {
-                unsigned expected = Free;
-                if (!slot.state.compare_exchange_strong(expected, Claimed, std::memory_order_acq_rel)) continue;
-                const Request request{&slot, slot.resolutions.load(std::memory_order_relaxed)};
-                slot.page = page;
-                slot.thread.store(thread, std::memory_order_release);
-                slot.state.store(Queued, std::memory_order_release);
-                sem_post(&_wake);
-                return request;
-            }
-            sched_yield();
+    Request queueRequest(std::uintptr_t page) {
+        for (auto& slot : _slots) {
+            unsigned expected = Free;
+            if (!slot.state.compare_exchange_strong(expected, Claimed, std::memory_order_acq_rel)) continue;
+            const Request request{&slot, slot.resolutions.load(std::memory_order_relaxed)};
+            slot.page = page;
+            slot.thread.store(CurrentThread(), std::memory_order_release);
+            slot.state.store(Queued, std::memory_order_release);
+            sem_post(&_wake);
+            return request;
         }
+        return {nullptr, 0};
     }
 
     static void awaitResolver(const Request& request) {
@@ -1437,7 +1447,7 @@ private:
 
     struct alignas(16) MovedFrame {
         ucontext_t context;
-        Request request;
+        std::uintptr_t page;
         int savedErrno;
     };
 
@@ -1447,14 +1457,14 @@ private:
         return extension.magic1 == FP_XSTATE_MAGIC1 ? extension.extended_size : sizeof(*state);
     }
 
-    [[noreturn]] static void awaitOnStack(std::uintptr_t stack, const Request& request, const ucontext_t& interrupted, int savedErrno) {
+    [[noreturn]] static void awaitOnStack(std::uintptr_t stack, std::uintptr_t page, const ucontext_t& interrupted, int savedErrno) {
         const auto floatBytes = floatStateBytes(interrupted.uc_mcontext.fpregs);
         auto* floats = reinterpret_cast<_libc_fpstate*>((stack - floatBytes) & ~(FloatStateAlignment - 1));
         std::memcpy(floats, interrupted.uc_mcontext.fpregs, floatBytes);
         auto* frame = reinterpret_cast<MovedFrame*>(floats) - 1;
         std::memcpy(&frame->context, &interrupted, KernelContextBytes);
         frame->context.uc_mcontext.fpregs = floats;
-        frame->request = request;
+        frame->page = page;
         frame->savedErrno = savedErrno;
         __asm__ __volatile__("movq %[frame], %%rsp\n\tcallq *%[run]" : : [frame] "D"(frame), [run] "r"(&ReadTraps::awaitInFrame) : "memory");
         __builtin_unreachable();
@@ -1462,7 +1472,7 @@ private:
 
     [[noreturn]] static void awaitInFrame(MovedFrame* frame) {
         ::pthread_sigmask(SIG_SETMASK, &frame->context.uc_sigmask, nullptr);
-        awaitResolver(frame->request);
+        awaitResolver(Get().requestResolver(frame->page));
         errno = frame->savedErrno;
         __asm__ __volatile__("movq %[context], %%rsp\n\tsyscall" : : [context] "r"(&frame->context), "a"(SYS_rt_sigreturn) : "memory");
         __builtin_unreachable();

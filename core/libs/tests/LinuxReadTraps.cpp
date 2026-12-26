@@ -14,6 +14,7 @@
 #include <thread>
 #include <vector>
 #include <dlfcn.h>
+#include <sched.h>
 #include <semaphore.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -394,6 +395,57 @@ void CheckLeftRepeatedly() {
     Require(region.ReadFromThread(LeftWaits * region.page) == Stored, "a read of a trapped page did not wait for the resolver");
 }
 
+std::atomic<std::size_t> requests{0};
+std::atomic<bool> looksForSlot{false};
+thread_local bool readsLast = false;
+
+void CheckLeftWithoutSlot() {
+    constexpr std::size_t Slots = 32;
+    struct sigaction leave{};
+    leave.sa_handler = LeaveWaitAtOnce;
+    Require(sigaction(SIGUSR1, &leave, nullptr) == 0, "cannot install the raise handler");
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&ResolveHeld), "cannot set the read trap resolver");
+    Region region(Slots + 1);
+    for (std::size_t page = 0; page <= Slots; ++page) Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(page), region.page), "a read-write page was not trapped");
+    const auto read = [&region](std::size_t page) { static_cast<void>(static_cast<volatile std::uint8_t*>(region.base)[page * region.page]); };
+    std::unique_lock gate(holderLock);
+    std::vector<std::thread> readers;
+    for (std::size_t page = 0; page < Slots; ++page) readers.emplace_back(read, page);
+    while (requests.load(std::memory_order_acquire) < Slots) std::this_thread::yield();
+    std::thread last([&read] {
+        readsLast = true;
+        if (sigsetjmp(beforeRead, 1) == 0) read(Slots);
+    });
+    while (!looksForSlot.load(std::memory_order_acquire)) std::this_thread::yield();
+    pthread_kill(last.native_handle(), SIGUSR1);
+    for (const auto deadline = std::chrono::steady_clock::now() + ResolverDeadline; !raiseHandled.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline;) std::this_thread::yield();
+    const bool left = raiseHandled.load(std::memory_order_acquire);
+    gate.unlock();
+    for (auto& reader : readers) reader.join();
+    last.join();
+    Require(left, "a signal raised while a read of a trapped page looked for a free slot was held back until one was free");
+    Require(region.ReadFromThread(Slots * region.page) == Stored, "a read of a trapped page did not see the resolver's store");
+}
+
+std::atomic<bool> raisesInLock{false};
+std::atomic<bool> inLock{false};
+std::atomic<bool> handledInLock{false};
+
+void CheckRaisedInLock() {
+    struct sigaction record{};
+    record.sa_handler = [](int) {
+        handledInLock.store(inLock.load());
+        raiseHandled.store(true);
+    };
+    Require(sigaction(SIGUSR1, &record, nullptr) == 0, "cannot install the raise handler");
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&Resolve), "cannot set the read trap resolver");
+    Region region(1);
+    raisesInLock.store(true);
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), region.page), "a read-write page was not trapped");
+    Require(raiseHandled.load() && !handledInLock.load(), "a signal handler ran while its thread held the lock of the read traps");
+    Require(region.ReadFromThread(0) == Stored, "a read of a trapped page did not see the resolver's store");
+}
+
 void CheckTrapped() {
     Region region(4);
     std::size_t trapped = 0;
@@ -553,12 +605,29 @@ extern "C" int sem_post(sem_t* semaphore) noexcept {
         pthread_kill(pthread_self(), SIGABRT);
         requestsResolver = false;
     }
+    requests.fetch_add(1, std::memory_order_release);
     return next(semaphore);
+}
+
+extern "C" int mprotect(void* address, std::size_t bytes, int protection) noexcept {
+    static const auto next = reinterpret_cast<decltype(&mprotect)>(dlsym(RTLD_NEXT, "mprotect"));
+    if (raisesInLock.exchange(false)) {
+        inLock.store(true);
+        pthread_kill(pthread_self(), SIGUSR1);
+        inLock.store(false);
+    }
+    return next(address, bytes, protection);
+}
+
+extern "C" int sched_yield() noexcept {
+    static const auto next = reinterpret_cast<decltype(&sched_yield)>(dlsym(RTLD_NEXT, "sched_yield"));
+    if (readsLast) looksForSlot.store(true, std::memory_order_release);
+    return next();
 }
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected trap, release, protect, host, unknown, unregister, threads, holder, replaced, installed, raised, left, left_repeatedly, left_request, trapped, generation, untrapped, fault-fallback, publication-invalidator or remap");
+        Require(argc == 2, "expected trap, release, protect, host, unknown, unregister, threads, holder, replaced, installed, raised, left, left_repeatedly, left_request, left_without_slot, raised_in_lock, trapped, generation, untrapped, fault-fallback, publication-invalidator or remap");
         if (!GuestWriteWatchAvailable_nid_postfix()) {
             std::puts("the userfaultfd write watch is not available");
             return Skipped;
@@ -583,6 +652,14 @@ int main(int argc, char** argv) {
         }
         if (mode == "left_request") {
             CheckLeftRequest();
+            return 0;
+        }
+        if (mode == "left_without_slot") {
+            CheckLeftWithoutSlot();
+            return 0;
+        }
+        if (mode == "raised_in_lock") {
+            CheckRaisedInLock();
             return 0;
         }
         if (mode == "left_repeatedly") {
