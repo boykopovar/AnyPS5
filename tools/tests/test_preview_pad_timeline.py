@@ -17,6 +17,30 @@ DOCUMENT = {"version": 1, "events": [{"at_ms": 10, "hold_ms": 25, "buttons": ["c
 
 
 class TimelinePreviewTests(unittest.TestCase):
+    def test_byte_budget_reports_exact_encoded_size_with_maximum_sequence_width(self):
+        document = {"version": 1, "events": [{"at_ms": 0, "hold_ms": 1, "buttons": [], "left_stick": [255, 128]}]}
+        result = preview_pad_timeline.preview(document, repeat=3, gap_ms=20, byte_budget=True)
+        compiled = pad_timeline.compile_timeline(document, pad_timeline.MAX_SEQUENCE, repeat=3, gap_ms=20)
+        budget = result["byte_budget"]
+        self.assertEqual(budget["encoded_bytes"], len(compiled.encode("ascii")))
+        self.assertEqual(budget["remaining_bytes"], 65536 - len(compiled.encode("ascii")))
+        self.assertEqual(budget["encoded_bytes"] + budget["remaining_bytes"], 65536)
+        self.assertEqual(budget["sequence_width"], 20)
+
+    def test_byte_budget_cli_is_opt_in_and_reports_capacity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            timeline = Path(directory) / "timeline.json"
+            timeline.write_text(json.dumps(DOCUMENT), encoding="utf-8")
+            default = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline)], capture_output=True,
+                                     text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(default.returncode, 0, default.stderr)
+            self.assertFalse(any("Command bytes:" in line for line in default.stdout.splitlines()))
+            result = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), "--json", "--byte-budget"],
+                                    capture_output=True, text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            budget = json.loads(result.stdout)["byte_budget"]
+            self.assertEqual(budget["encoded_bytes"] + budget["remaining_bytes"], 65536)
+
     def test_button_names_are_optional_and_follow_button_order(self):
         document = {"version": 1, "events": [
             {"at_ms": 0, "hold_ms": 10, "buttons": ["cross", "r1"]},
