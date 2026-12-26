@@ -1,9 +1,11 @@
 #include "Translation/TranslationContext.hpp"
 #include "RdnaDecoder/RdnaImageOpDecoder.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <stdexcept>
+#include <utility>
 
 namespace ShaderRecompiler {
 
@@ -62,7 +64,24 @@ bool TranslationContext::floatAtomicFlush(IrOpcode opcode) const {
     }
 }
 
+TranslationContext::AddressOperands TranslationContext::readBufferAddr64(const RdnaInstruction& inst) {
+    constexpr std::uint32_t BaseHighMask = 0xfffu;
+    const auto add = [&](IrValue& low, IrValue& high, IrValue& addendLow, IrValue& addendHigh) {
+        IrValue& sum = ir.Emit(IrOpcode::IAddCarry32, IrType::U32x2, {&low, &addendLow});
+        return std::pair<IrValue*, IrValue*>{&ir.CompositeExtract(sum, 0u), &ir.IAdd(ir.IAdd(high, addendHigh), ir.CompositeExtract(sum, 1u))};
+    };
+    const IrU32 baseLow = readU32(inst.source1);
+    const IrU32 baseHigh = readU32(offsetOperand(inst.source1, 1u));
+    const IrU32 offsetLow = readU32(inst.source0);
+    const IrU32 offsetHigh = readU32(offsetOperand(inst.source0, 1u));
+    const IrU32 soffset = readU32(inst.source2);
+    const auto [vectorLow, vectorHigh] = add(baseLow.Value(), ir.BitwiseAnd(baseHigh.Value(), ir.Constant(BaseHighMask)), offsetLow.Value(), offsetHigh.Value());
+    const auto [low, high] = add(*vectorLow, *vectorHigh, soffset.Value(), ir.Constant(0u));
+    return AddressOperands{getAddressResource(low, high), low, high};
+}
+
 TranslationContext::AddressOperands TranslationContext::readAddressOperands(const RdnaInstruction& inst, std::uint32_t firstSource) {
+    if (inst.addr64) return readBufferAddr64(inst);
     const ResourceKind kind = flatSegmentResourceKind(inst);
     const IrU32 low = readU32(sourceAt(inst, firstSource));
     const RdnaOperand& highOrBase = sourceAt(inst, firstSource + 1u);
@@ -127,12 +146,15 @@ IrValue* TranslationContext::makeImageAddress(const RdnaInstruction& inst, const
     std::array<IrValue*, 13> components{};
     IrValue& zero = ir.Constant(0u);
     components.fill(&zero);
-    const std::uint32_t count = GetRdnaImageAddressDwordCount(inst.imageSampleFlags, inst.imageAddressComponents);
+    std::uint32_t count = GetRdnaImageAddressDwordCount(inst.imageSampleFlags, inst.imageAddressComponents);
     if (count > components.size()) {
         throw std::runtime_error("image address component count exceeds the maximum supported");
     }
     const std::uint32_t nsaComponents = std::min(inst.imageNsaDwordCount * 4u, MaxRdnaImageNsaAddressComponents);
     const RdnaOperand plainBase = plainOperand(base);
+    if (GcnGuestShaders() && nsaComponents == 0u && plainBase.kind == RdnaOperandKind::VectorRegister) {
+        count = std::min({count + 3u, static_cast<std::uint32_t>(components.size()), 256u - plainBase.reg});
+    }
     for (std::uint32_t index = 0; index < count; ++index) {
         if (index != 0u && index - 1u < nsaComponents) {
             vectorsRead.set(inst.imageNsaVectorRegisters[index - 1u] & 0xffu);

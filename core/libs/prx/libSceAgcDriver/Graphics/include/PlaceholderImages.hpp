@@ -52,11 +52,28 @@ constexpr PlaceholderImageShape PlaceholderImageShapeOf(std::uint32_t heap) {
             samples[dimension]};
 }
 
-constexpr std::optional<PlaceholderImageShape> PlaceholderImageShapeForDevice(std::uint32_t heap, bool storageImageMultisample) {
-    const auto shape = PlaceholderImageShapeOf(heap);
+constexpr std::optional<PlaceholderImageShape> PlaceholderImageShapeForDevice(std::uint32_t heap, bool storageImageMultisample, bool imageInt64Atomics) {
+    auto shape = PlaceholderImageShapeOf(heap);
     if (!storageImageMultisample && (shape.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 && shape.samples != VK_SAMPLE_COUNT_1_BIT) return std::nullopt;
+    if (!imageInt64Atomics && shape.format == VK_FORMAT_R64_UINT) {
+        shape.format = VK_FORMAT_R32G32_UINT;
+        shape.features = static_cast<VkFormatFeatureFlags>(VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT);
+    }
     return shape;
 }
+
+template<typename TSupported>
+std::uint64_t MissingPlaceholderHeaps(bool nullDescriptors, bool storageImageMultisample, bool imageInt64Atomics, TSupported&& supported) {
+    std::uint64_t missing = 0;
+    if (nullDescriptors) return missing;
+    for (std::uint32_t index = 0; index < ShaderRecompiler::RuntimeAbi::ImageBindingCount; ++index) {
+        const auto shape = PlaceholderImageShapeForDevice(ShaderRecompiler::RuntimeAbi::FirstImageBinding + index, storageImageMultisample, imageInt64Atomics);
+        if (!shape || !supported(*shape)) missing |= std::uint64_t{1} << index;
+    }
+    return missing;
+}
+
+bool PlaceholderImageSupported(const Context& context, const PlaceholderImageShape& shape);
 
 class PlaceholderImages {
 public:

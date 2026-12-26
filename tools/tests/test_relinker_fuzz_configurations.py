@@ -1,8 +1,11 @@
+import io
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import relinker_fuzz_seeds
@@ -20,7 +23,7 @@ class RelinkerFuzzConfigurationsTests(unittest.TestCase):
                 output = root / ("all" if all_configurations else "default")
                 command = [sys.executable, str(Path(relinker_fuzz_seeds.__file__)), str(output)]
                 result = subprocess.run(command + (["--all-configurations"] if all_configurations else []),
-                                        capture_output=True, text=True, timeout=20)
+                                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 count = 18 if all_configurations else 4
                 self.assertEqual(len(list(output.iterdir())), len(images) * count)
@@ -47,11 +50,74 @@ class RelinkerFuzzConfigurationsTests(unittest.TestCase):
             for output in (existing, existing / "child"):
                 with self.subTest(output=output):
                     result = subprocess.run([sys.executable, relinker_fuzz_seeds.__file__, str(output), "--all-configurations"],
-                                            capture_output=True, text=True, timeout=5)
+                                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
                     self.assertEqual(result.returncode, 2, result.stderr)
                     self.assertEqual(result.stdout, "")
                     self.assertNotIn("Traceback", result.stderr)
                     self.assertEqual(existing.read_bytes(), b"preserve output")
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "corpus"
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                result = subprocess.run([sys.executable, str(Path(relinker_fuzz_seeds.__file__)), str(output)],
+                                        stdout=write_fd, stderr=subprocess.PIPE, timeout=60)
+            finally:
+                os.close(write_fd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn(b"Traceback", result.stderr)
+            self.assertNotIn(b"Exception ignored", result.stderr)
+            self.assertTrue(any(output.iterdir()))
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = relinker_fuzz_seeds.sys.stdout
+        try:
+            relinker_fuzz_seeds.sys.stdout = None
+            relinker_fuzz_seeds.write_stdout("output")
+        finally:
+            relinker_fuzz_seeds.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = relinker_fuzz_seeds.sys.stdout
+        try:
+            broken = BrokenPipe()
+            relinker_fuzz_seeds.sys.stdout = broken
+            with patch.object(relinker_fuzz_seeds.os, "open", side_effect=OSError(24, "too many open files")):
+                relinker_fuzz_seeds.write_stdout("output")
+            self.assertIsNot(relinker_fuzz_seeds.sys.stdout, broken)
+            relinker_fuzz_seeds.sys.stdout.flush()
+        finally:
+            relinker_fuzz_seeds.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = relinker_fuzz_seeds.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            relinker_fuzz_seeds.sys.stdout = broken
+            with patch.object(relinker_fuzz_seeds.os, "open", return_value=devnull), \
+                    patch.object(relinker_fuzz_seeds.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                relinker_fuzz_seeds.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(relinker_fuzz_seeds.sys.stdout, broken)
+            relinker_fuzz_seeds.sys.stdout.flush()
+        finally:
+            relinker_fuzz_seeds.sys.stdout = original
 
 
 if __name__ == "__main__":

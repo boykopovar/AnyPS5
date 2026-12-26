@@ -1,9 +1,12 @@
 #include "../tools/ComputePipelineFixture.hpp"
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <stdexcept>
 #include <string_view>
+#include <system_error>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -42,8 +45,16 @@ void RejectWithMessage(TAction action, const char* expected) {
 class Directory {
 public:
     Directory() {
-        path = std::filesystem::temp_directory_path() / ("anyps5-compute-capture-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        Require(std::filesystem::create_directory(path), "could not create test directory");
+        static std::atomic<std::uint64_t> next{0};
+        const auto base = std::filesystem::temp_directory_path();
+        for (;;) {
+            const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+            const auto suffix = std::to_string(stamp) + "-" + std::to_string(next.fetch_add(1, std::memory_order_relaxed));
+            path = base / ("anyps5-compute-capture-" + suffix);
+            std::error_code error;
+            if (std::filesystem::create_directory(path, error)) return;
+            Require(!error || error == std::errc::file_exists, "could not create test directory");
+        }
     }
     ~Directory() {
         std::error_code error;
@@ -99,6 +110,9 @@ void CheckRoundTrip() {
     changed.stageFlags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     Require(AgcDriver::ComputePipelineCapture::Decode(changed.Encode()).stageFlags == changed.stageFlags, "full subgroups were lost in the capture");
     Require(changed.Identity() != capture.Identity(), "full subgroups did not affect capture identity");
+    changed.stageFlags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT | VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT;
+    changed.requiredSubgroupSize = 0;
+    Require(AgcDriver::ComputePipelineCapture::Decode(changed.Encode()).stageFlags == changed.stageFlags, "full subgroups of any size were lost in the capture");
     Directory directory;
     const auto file = capture.Write(directory.path);
     Require(AgcDriver::ComputePipelineCapture::Read(file).Encode() == encoded, "capture file changed pipeline inputs");
@@ -146,6 +160,9 @@ void CheckBindingFlags() {
     Reject([&] { changed.Encode(); }, "non-highest variable descriptor binding accepted");
     changed = capture;
     changed.sets[0].bindings[0].flags |= VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
+    Require(AgcDriver::ComputePipelineCapture::Decode(changed.Encode()).Encode() == changed.Encode(), "update-unused-while-pending binding flag changed");
+    changed = capture;
+    changed.sets[0].bindings[0].flags |= VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT << 1u;
     Reject([&] { changed.Encode(); }, "unsupported binding flags accepted");
     capture.sets[0].flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
     capture.sets[0].bindings[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -185,6 +202,10 @@ void CheckMalformedRecords() {
     invalid([](auto& copy) {
         copy.stageFlags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
         copy.requiredSubgroupSize = 0;
+    });
+    invalid([](auto& copy) {
+        copy.stageFlags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT | VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT;
+        copy.requiredSubgroupSize = 32;
     });
     invalid([](auto& copy) { copy.requiredSubgroupSize = 3; });
     invalid([](auto& copy) { copy.specialization.push_back(copy.specialization[0]); });

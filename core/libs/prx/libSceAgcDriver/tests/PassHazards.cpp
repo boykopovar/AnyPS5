@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include <random>
 #include <utility>
 #include <vector>
 
@@ -31,7 +32,7 @@ struct Use {
     Ranges reads;
     Ranges writes;
     Images images;
-    Images attachments;
+    std::vector<PassAttachment> attachments;
     bool anyReads = false;
     bool anyWrites = false;
     Ranges writeOnly;
@@ -188,9 +189,11 @@ void testAttachments() {
 void testWriteOnly() {
     PassHazards hazards;
     hazards.BeginPass();
+    Expect(!hazards.HasWriteOnly(), "new pass has no write-only stores");
     Use feedback;
     feedback.writeOnly = {{0x1000, 0x8f80}};
     hazards.Add(feedback.View());
+    Expect(hazards.HasWriteOnly(), "write-only stores need a seal");
     Expect(hazards.Check(feedback.View(), true) == PassHazard::None, "draws only storing to the same buffer continue the pass");
     Use reader;
     reader.reads = {{0x2000, 0x2100}};
@@ -239,13 +242,16 @@ void testWriteOnly() {
     hazards.BeginPass();
     hazards.Add(feedback.View());
     hazards.SealWriteOnly();
+    Expect(!hazards.HasWriteOnly(), "sealed stores no longer need a seal");
     Expect(hazards.Check(feedback.View(), true) == PassHazard::WriteAfterWrite, "write-only stores over stores sealed by a flush");
     Use afterSeal;
     afterSeal.writeOnly = {{0x9000, 0xa000}};
     Expect(hazards.Check(afterSeal.View(), true) == PassHazard::None, "write-only stores elsewhere after a seal");
     hazards.Add(afterSeal.View());
+    Expect(hazards.HasWriteOnly(), "new write-only stores need another seal");
     Expect(hazards.Check(afterSeal.View(), true) == PassHazard::None, "write-only stores after a seal continue the pass among themselves");
     hazards.Clear();
+    Expect(!hazards.HasWriteOnly(), "cleared stores no longer need a seal");
     Expect(hazards.Check(feedback.View(), true) == PassHazard::None, "a cleared seal");
     hazards.Clear();
     hazards.Add(feedback.View());
@@ -254,13 +260,123 @@ void testWriteOnly() {
     Expect(hazards.Empty(), "cleared write-only stores");
 }
 
+void testAttachmentSlices() {
+    PassHazards hazards;
+    hazards.BeginPass();
+    Use slice0;
+    slice0.attachments = {{image(9), true, 0u, 0u, 8u}};
+    hazards.Add(slice0.View());
+    Use slice8;
+    slice8.attachments = {{image(9), true, 0u, 8u, 8u}};
+    Expect(hazards.Check(slice8.View(), false) == PassHazard::None, "disjoint slice range of the same attachment across passes");
+    Use mip1;
+    mip1.attachments = {{image(9), true, 1u, 0u, 8u}};
+    Expect(hazards.Check(mip1.View(), false) == PassHazard::None, "different mip of the same attachment across passes");
+    Use overlap;
+    overlap.attachments = {{image(9), true, 0u, 4u, 8u}};
+    Expect(hazards.Check(overlap.View(), false) == PassHazard::Image, "overlapping slice range of the same attachment across passes");
+    Use whole;
+    whole.attachments = {{image(9), true, 0u, 0u, 0u}};
+    Expect(hazards.Check(whole.View(), false) == PassHazard::Image, "whole-image attachment overlaps a slice write across passes");
+}
+
+struct LinearImages {
+    struct Seen {
+        VkImage image;
+        bool written;
+        std::uint64_t pass;
+        std::uint32_t mip;
+        std::uint32_t firstSlice;
+        std::uint32_t sliceCount;
+    };
+    std::vector<std::pair<VkImage, bool>> images;
+    std::vector<Seen> attachments;
+    std::uint64_t pass = 0;
+
+    PassHazard Check(const Use& use, bool samePass) const {
+        for (const auto& [handle, written] : use.images) {
+            if (handle == VK_NULL_HANDLE) continue;
+            for (const auto& seen : images)
+                if (seen.first == handle && (seen.second || written)) return PassHazard::Image;
+            for (const auto& seen : attachments)
+                if (seen.image == handle && (seen.written || written)) return PassHazard::Image;
+        }
+        for (const auto& incoming : use.attachments) {
+            if (incoming.image == VK_NULL_HANDLE) continue;
+            for (const auto& seen : images)
+                if (seen.first == incoming.image && (seen.second || incoming.written)) return PassHazard::Image;
+            for (const auto& seen : attachments) {
+                const bool overlap = seen.image == incoming.image && (seen.sliceCount == 0 || incoming.sliceCount == 0 || (seen.mip == incoming.mip && seen.firstSlice < incoming.firstSlice + incoming.sliceCount && incoming.firstSlice < seen.firstSlice + seen.sliceCount));
+                if (overlap && !(samePass && seen.pass == pass) && (seen.written || incoming.written)) return PassHazard::Image;
+            }
+        }
+        return PassHazard::None;
+    }
+
+    void Add(const Use& use) {
+        for (const auto& [handle, written] : use.images) {
+            if (handle == VK_NULL_HANDLE) continue;
+            bool found = false;
+            for (auto& seen : images)
+                if (seen.first == handle) {
+                    seen.second = seen.second || written;
+                    found = true;
+                }
+            if (!found) images.emplace_back(handle, written);
+        }
+        for (const auto& incoming : use.attachments) {
+            if (incoming.image == VK_NULL_HANDLE) continue;
+            bool found = false;
+            for (auto& seen : attachments)
+                if (seen.image == incoming.image && seen.pass == pass && seen.mip == incoming.mip && seen.firstSlice == incoming.firstSlice && seen.sliceCount == incoming.sliceCount) {
+                    seen.written = seen.written || incoming.written;
+                    found = true;
+                }
+            if (!found) attachments.push_back({incoming.image, incoming.written, pass, incoming.mip, incoming.firstSlice, incoming.sliceCount});
+        }
+    }
+};
+
+void testIndexMatchesLinearScan() {
+    std::mt19937_64 random(0x5eed);
+    const auto pick = [&](std::uint32_t count) { return static_cast<std::uint32_t>(random() % count); };
+    for (int round = 0; round < 200; ++round) {
+        PassHazards hazards;
+        LinearImages linear;
+        for (int step = 0; step < 64; ++step) {
+            if (pick(8) == 0) {
+                hazards.BeginPass();
+                ++linear.pass;
+            }
+            if (pick(32) == 0) {
+                hazards.Clear();
+                linear.images.clear();
+                linear.attachments.clear();
+            }
+            Use use;
+            for (std::uint32_t n = pick(4); n != 0; --n) use.images.emplace_back(image(pick(7)), pick(3) == 0);
+            for (std::uint32_t n = pick(3); n != 0; --n) use.attachments.push_back({image(pick(7)), pick(2) == 0, pick(2), pick(4), pick(4)});
+            const bool samePass = pick(2) == 0;
+            if (hazards.Check(use.View(), samePass) != linear.Check(use, samePass)) {
+                Expect(false, "the indexed check matches the linear scan");
+                return;
+            }
+            hazards.Add(use.View());
+            linear.Add(use);
+            Expect(hazards.Empty() == (linear.images.empty() && linear.attachments.empty()), "emptiness matches the linear scan");
+        }
+    }
+}
+
 int main() {
     testRangeSet();
     testRanges();
     testUnknown();
     testImages();
     testAttachments();
+    testAttachmentSlices();
     testWriteOnly();
+    testIndexMatchesLinearScan();
     if (failures != 0) {
         std::fprintf(stderr, "%d pass hazard checks failed\n", failures);
         return 1;

@@ -11,6 +11,9 @@
 #include <thread>
 #include <barrier>
 #include <source_location>
+#include <cerrno>
+#include <stdexcept>
+#include <string_view>
 #include "prx/libSceUserService/Export.cpp"
 
 namespace {
@@ -20,6 +23,16 @@ void Require(bool value, std::source_location location = std::source_location::c
         std::fprintf(stderr, "UserService lifecycle failure at line %u\n", location.line());
         std::abort();
     }
+}
+
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
 }
 
 template <typename Predicate>
@@ -231,15 +244,52 @@ void RequireNotInitialized() {
 }
 
 void RequireLoginOnce() {
+    const auto calls = NotImplementedCalls_nid_no_patch();
+    bool threw = false;
+    try {
+        sceUserServiceGetEvent(reinterpret_cast<SceUserServiceEvent*>(0x10));
+    } catch (const std::runtime_error& error) {
+        threw = std::strcmp(error.what(), "sceUserServiceGetEvent not implemented") == 0;
+    }
+    Require(threw);
+    Require(NotImplementedCalls_nid_no_patch() == calls + 1);
     SceUserServiceEvent event{};
+    errno = EDOM;
     Require(sceUserServiceGetEvent(&event) == USER_SERVICE_OK);
+    Require(errno == EDOM);
     Require(event.event_type == 0 && event.user_id == USER_SERVICE_INITIAL_USER_ID);
     Require(sceUserServiceGetEvent(&event) == USER_SERVICE_ERROR_NO_EVENT);
+    Require(sceUserServiceGetEvent(reinterpret_cast<SceUserServiceEvent*>(0x10)) == USER_SERVICE_ERROR_NO_EVENT);
 }
 
 int InitializeWithPriority(int priority) {
     const UserServiceInitParam param{priority};
     return sceUserServiceInitialize(&param);
+}
+
+void TestEventVshForwarder() {
+    SceUserServiceEvent event{};
+    std::memset(&event, 0xAA, sizeof(event));
+    Require(sceUserServiceGetEventVsh(&event) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(event.user_id == static_cast<int>(0xAAAAAAAAu));
+    Require(InitializeWithPriority(0x100) == USER_SERVICE_OK);
+    Require(sceUserServiceGetEventVsh(&event) == USER_SERVICE_OK);
+    Require(event.event_type == 0 && event.user_id == USER_SERVICE_INITIAL_USER_ID);
+    UserServiceSetUserConnected_nid_postfix(3, true);
+    const auto calls = NotImplementedCalls_nid_no_patch();
+    bool threw = false;
+    try {
+        sceUserServiceGetEventVsh(reinterpret_cast<SceUserServiceEvent*>(0x10));
+    } catch (const std::runtime_error& error) {
+        threw = std::strcmp(error.what(), "sceUserServiceGetEvent not implemented") == 0;
+    }
+    Require(threw);
+    Require(NotImplementedCalls_nid_no_patch() == calls + 1);
+    Require(sceUserServiceGetEventVsh(&event) == USER_SERVICE_OK);
+    Require(event.event_type == 0 && event.user_id == USER_SERVICE_INITIAL_USER_ID + 3);
+    Require(sceUserServiceGetEventVsh(&event) == USER_SERVICE_ERROR_NO_EVENT);
+    UserServiceSetUserConnected_nid_postfix(3, false);
+    Require(sceUserServiceTerminate() == USER_SERVICE_OK);
 }
 
 void TestInitialUserLogout() {
@@ -281,6 +331,8 @@ void TestInitialUserLogout() {
 }
 
 void TestThreadPriority() {
+    Require(Faults([] { sceUserServiceInitialize(reinterpret_cast<const UserServiceInitParam*>(0x10)); }));
+    RequireNotInitialized();
     for (int priority : {0, 0xFF, 0x300, -1}) {
         Require(InitializeWithPriority(priority) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
         Require(sceUserServiceInitialize2(priority, 1) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
@@ -315,9 +367,9 @@ void TestUnwritablePointers() {
     Require(errno == 71);
     Require(sceUserServiceGetUserNumber(USER_SERVICE_INITIAL_USER_ID, reinterpret_cast<int32_t*>(0x10)) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     Require(errno == 71);
-    Require(sceUserServiceGetUserColor(USER_SERVICE_INITIAL_USER_ID, reinterpret_cast<int*>(0x10)) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+    Require(Faults([] { sceUserServiceGetUserColor(USER_SERVICE_INITIAL_USER_ID, reinterpret_cast<int*>(0x10)); }));
     Require(errno == 71);
-    Require(sceUserServiceGetAgeLevel(USER_SERVICE_INITIAL_USER_ID, reinterpret_cast<uint32_t*>(0x10)) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+    Require(Faults([] { sceUserServiceGetAgeLevel(USER_SERVICE_INITIAL_USER_ID, reinterpret_cast<uint32_t*>(0x10)); }));
     Require(errno == 71);
     Require(sceUserServiceGetPlatformPrivacyWs1(USER_SERVICE_INITIAL_USER_ID, reinterpret_cast<int32_t*>(0x10)) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     Require(errno == 71);
@@ -330,9 +382,33 @@ void TestUnwritablePointers() {
     Require(sceUserServiceTerminate() == USER_SERVICE_OK);
 }
 
+void TestInitialEventPublication() {
+    RequireNotInitialized();
+    UserServiceSetUserConnected_nid_postfix(0, true);
+    std::unique_lock gate(userMutex);
+    int result = USER_SERVICE_ERROR_NOT_INITIALIZED;
+    std::thread starter([&] { result = sceUserServiceInitialize(nullptr); });
+    WaitUntil([&] {
+        if (!eventCallbacksMutex.try_lock_shared()) return true;
+        eventCallbacksMutex.unlock_shared();
+        return false;
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    while (!initialized.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    const bool publishedEarly = initialized.load();
+    gate.unlock();
+    starter.join();
+    Require(!publishedEarly);
+    Require(result == USER_SERVICE_OK);
+    RequireLoginOnce();
+    Require(sceUserServiceTerminate() == USER_SERVICE_OK);
+    RequireNotInitialized();
+}
+
 }
 
 int main() {
+    TestInitialEventPublication();
     RequireNotInitialized();
     Require(sceUserServiceTerminate() == USER_SERVICE_ERROR_NOT_INITIALIZED);
 
@@ -403,4 +479,5 @@ int main() {
 
     TestThreadPriority();
     TestUnwritablePointers();
+    TestEventVshForwarder();
 }

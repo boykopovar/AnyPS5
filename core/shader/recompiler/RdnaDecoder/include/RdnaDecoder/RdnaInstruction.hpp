@@ -144,6 +144,7 @@ struct RdnaInstruction {
     std::uint32_t imageDmask = 0;
     RdnaImageDimension imageDimension = RdnaImageDimension::Unknown;
     bool imageR128 = false;
+    bool imageSampler = false;
     bool imageGlc = false;
     bool imageSlc = false;
     bool imageA16 = false;
@@ -157,6 +158,7 @@ struct RdnaInstruction {
     RdnaOperand destination2{};
     std::uint32_t sourceCount = 0;
     std::uint32_t secondaryOffset = 0;
+    bool offsetFromAddress = false;
     std::uint32_t dataComponents = 0;
     std::uint32_t dataBits = 32;
     std::uint32_t dataFormat = 0;
@@ -173,6 +175,8 @@ struct RdnaInstruction {
     bool slc = false;
     bool idxen = false;
     bool offen = false;
+    bool addr64 = false;
+    bool lds = false;
     std::uint32_t branchTarget = 0;
     bool exportValidMask = false;
     std::string_view unsupportedReason{};

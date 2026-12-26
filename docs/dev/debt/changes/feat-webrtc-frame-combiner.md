@@ -1,0 +1,5 @@
+# libwebrtc
+
+## add Public source implementations
+
+- [webrtc::FrameCombiner constructor, destructor and Combine](../../../core/libs/prx/libwebrtc/src/FrameCombiner.cpp) (libwebrtc) - unverified on the console. Its 17504 bytes hold `Limiter` and mixing buffer inline ([ff2bf4b](https://webrtc.googlesource.com/src/+/ff2bf4b195c96f708325ead8db5dad9e246f6c19)); `ApmDataDumper` uses guest `operator new`, gain histograms stay null. Nonempty mixes copy `RtpPacketInfo` entries and CSRCs in mix order via the unmeasured `WebRtcRtpPacketInfosData`/`Entry` ABI (32/104 bytes, 72 opaque bytes) and guest `operator new`/`delete`, replacing prior metadata. Empty mixes retain it. Remixing past two channels (`ChannelMixer`), mixing into a listed frame, malformed vector spans, unreadable input entries and a nonpositive old reference count and `RTC_CHECK` failures throw. Adapted from M134 [frame_combiner.cc](https://webrtc.googlesource.com/src/+/8d78f5de6c27b2c793039989ea381f1428fb0100/modules/audio_mixer/frame_combiner.cc).

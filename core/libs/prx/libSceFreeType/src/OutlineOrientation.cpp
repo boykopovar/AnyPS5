@@ -1,5 +1,24 @@
+// Ported from FreeType 2.13.3 src/base/ftoutln.c (FT_Outline_Get_Orientation).
+/****************************************************************************
+ *
+ * ftoutln.c
+ *
+ *   FreeType outline management (body).
+ *
+ * Copyright (C) 1996-2024 by
+ * David Turner, Robert Wilhelm, and Werner Lemberg.
+ *
+ * This file is part of the FreeType project, and may only be used,
+ * modified, and distributed under the terms of the FreeType project
+ * license, LICENSE.TXT.  By continuing to use, modify, or distribute
+ * this file you indicate that you have read the license and
+ * understand and accept it fully.
+ *
+ */
+
 #include "prx/libSceFreeType/include/Api.hpp"
-#include "prx/libSceFreeType/include/GuestFreeType.hpp"
+#include "prx/libSceFreeType/include/GuestObjects.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <ft2build.h>
@@ -7,19 +26,46 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
-#include <cstring>
+#include <vector>
 
 using namespace FreeType;
+
+namespace {
+
+struct OutlineArrays {
+    std::vector<GuestVector> points;
+    std::vector<std::uint16_t> contours;
+};
+
+OutlineArrays ReadOutlineArrays(const GuestOutline& outline, const char* function) {
+    const std::size_t pointBytes = std::size_t{outline.n_points} * sizeof(GuestVector);
+    const std::size_t contourBytes = std::size_t{outline.n_contours} * sizeof(std::uint16_t);
+    if (!GuestReadable_nid_no_patch(outline.points, pointBytes) || !GuestReadable_nid_no_patch(outline.contours, contourBytes)) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    OutlineArrays arrays{std::vector<GuestVector>(outline.n_points), std::vector<std::uint16_t>(outline.n_contours)};
+    if (!GuestCopyIn_nid_no_patch(arrays.points.data(), outline.points, pointBytes)) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if (!GuestCopyIn_nid_no_patch(arrays.contours.data(), outline.contours, contourBytes)) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    for (const std::uint16_t last : arrays.contours) {
+        if (last >= outline.n_points) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
+    return arrays;
+}
+
+}
 
 extern "C" {
 
 int APS5_VABI FT_Outline_Get_Orientation_nid_postfix(GuestOutline* outline) {
-    if (!outline || outline->n_points == 0) return FT_ORIENTATION_TRUETYPE;
-    const auto initial = outline->points[0];
+    if (!outline) return FT_ORIENTATION_TRUETYPE;
+    GuestOutline header{};
+    if (!GuestCopyIn_nid_no_patch(&header, outline, sizeof(header))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (header.n_points == 0) return FT_ORIENTATION_TRUETYPE;
+    const OutlineArrays arrays = ReadOutlineArrays(header, __func__);
+    const auto initial = arrays.points[0];
     GuestBBox bounds{initial.x, initial.y, initial.x, initial.y};
-    for (unsigned index = 1; index < outline->n_points; ++index) {
-        const auto point = outline->points[index];
+    for (unsigned index = 1; index < header.n_points; ++index) {
+        const auto point = arrays.points[index];
         bounds.xMin = std::min(bounds.xMin, point.x);
         bounds.yMin = std::min(bounds.yMin, point.y);
         bounds.xMax = std::max(bounds.xMax, point.x);
@@ -34,13 +80,12 @@ int APS5_VABI FT_Outline_Get_Orientation_nid_postfix(GuestOutline* outline) {
     const int yShift = std::max(0, static_cast<int>(std::bit_width(static_cast<std::uint32_t>(bounds.yMax - bounds.yMin))) - 15);
     std::int64_t area = 0;
     unsigned first = 0;
-    for (unsigned contour = 0; contour < outline->n_contours; ++contour) {
-        const unsigned last = outline->contours[contour];
-        auto previousX = outline->points[last].x >> xShift;
-        auto previousY = outline->points[last].y >> yShift;
+    for (const unsigned last : arrays.contours) {
+        auto previousX = arrays.points[last].x >> xShift;
+        auto previousY = arrays.points[last].y >> yShift;
         for (unsigned index = first; index <= last; ++index) {
-            const auto x = outline->points[index].x >> xShift;
-            const auto y = outline->points[index].y >> yShift;
+            const auto x = arrays.points[index].x >> xShift;
+            const auto y = arrays.points[index].y >> yShift;
             area += (y - previousY) * (x + previousX);
             previousX = x;
             previousY = y;
@@ -48,19 +93,6 @@ int APS5_VABI FT_Outline_Get_Orientation_nid_postfix(GuestOutline* outline) {
         first = last + 1;
     }
     return area > 0 ? FT_ORIENTATION_POSTSCRIPT : area < 0 ? FT_ORIENTATION_TRUETYPE : FT_ORIENTATION_NONE;
-}
-
-int APS5_VABI FT_Outline_Copy_nid_postfix(const GuestOutline* source, GuestOutline* target) {
-    if (!source || !target) return FT_Err_Invalid_Outline;
-    if (source->n_points != target->n_points || source->n_contours != target->n_contours) return FT_Err_Invalid_Argument;
-    if (source == target) return FT_Err_Ok;
-    if (source->n_points) {
-        std::memmove(target->points, source->points, source->n_points * sizeof(GuestVector));
-        std::memmove(target->tags, source->tags, source->n_points * sizeof(unsigned char));
-    }
-    if (source->n_contours) std::memmove(target->contours, source->contours, source->n_contours * sizeof(std::uint16_t));
-    target->flags = (source->flags & ~FT_OUTLINE_OWNER) | (target->flags & FT_OUTLINE_OWNER);
-    return FT_Err_Ok;
 }
 
 }

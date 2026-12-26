@@ -106,7 +106,34 @@ void TestUnsupported() {
     Require(space[0] == UINT64_MAX && space[1] == UINT64_MAX && space[2] == UINT64_MAX && space[3] == 4, "_Statvfs reports unknown space in three fields");
     Require(_ZNSt10filesystem13_Current_set2EPKc_nid_postfix("/") == 0, "_Current_set2 keeps the root");
     Require(_ZNSt10filesystem13_Current_set2EPKc_nid_postfix("d") == NotSupported, "_Current_set2 refuses any other directory");
+    const auto workingDirectory = std::filesystem::current_path();
+    Require(_ZNSt10filesystem12_Current_setEPKc_nid_postfix("/"), "_Current_set reports success for the root");
+    Require(!_ZNSt10filesystem12_Current_setEPKc_nid_postfix("d"), "_Current_set reports failure for another directory");
+    Require(!_ZNSt10filesystem12_Current_setEPKc_nid_postfix(nullptr), "_Current_set reports failure for a null path");
+    Require(std::filesystem::current_path() == workingDirectory, "_Current_set preserves the host working directory");
 }
+
+#ifdef _WIN32
+void TestVersionedStatVerbatim() {
+    Write("trail", 4, 5);
+    int perms = 0x1234;
+    int error = -1;
+    Require(_ZNSt8__sce_v210filesystem5_StatEPKcPNS0_5permsEPi_nid_postfix("trail.", &perms, &error) == TypeNotFound && error == NoSuchFile && perms == 0x1234, "absent trailing-dot name is not aliased by _Stat");
+    error = -1;
+    Require(_ZNSt8__sce_v210filesystem5_StatEPKcPNS0_5permsEPi_nid_postfix("NUL", &perms, &error) == TypeNotFound && error == NoSuchFile && perms == 0x1234, "absent DOS device name is not resolved as device by _Stat");
+    const int fd = open_nid_postfix("trail.", 0x202, 0644);
+    Require(fd >= 0, "create verbatim trailing-dot file");
+    Require(close_nid_postfix(fd) == 0, "close verbatim trailing-dot file");
+    FileStat status{};
+    Require(stat_nid_postfix("trail.", &status) == 0, "stat verbatim trailing-dot file");
+    perms = -1;
+    error = -1;
+    Require(_ZNSt8__sce_v210filesystem5_StatEPKcPNS0_5permsEPi_nid_postfix("trail.", &perms, &error) == TypeRegular && error == 0 && perms == (status.st_mode & 07777), "_Stat of verbatim trailing-dot file matches stat");
+    Require(unlink_nid_postfix("trail.") == 0, "unlink verbatim trailing-dot file");
+    std::error_code ignored;
+    std::filesystem::remove("trail", ignored);
+}
+#endif
 
 } // namespace
 
@@ -119,6 +146,9 @@ int main() {
     TestSizeAndTime();
     TestEntries();
     TestUnsupported();
+#ifdef _WIN32
+    TestVersionedStatVerbatim();
+#endif
     std::filesystem::current_path(std::filesystem::temp_directory_path(), ignored);
     std::filesystem::remove_all(directory, ignored);
     return 0;

@@ -1,8 +1,10 @@
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
+#include "prx/libkernel/Pthread/include/WindowsThreadLocal.hpp"
 
 #include <atomic>
 #include <cstdlib>
+#include <utility>
 
 namespace SleepWake {
 
@@ -11,10 +13,19 @@ namespace {
 struct ThreadState {
     unsigned earlyWakes = 0;
     std::uint64_t lastSleepEndNanos = 0;
+    std::uint64_t seenCompletions = 0;
+    bool submitted = false;
     bool sleeping = false;
 };
 
-thread_local ThreadState state;
+ThreadState& State() {
+#ifdef _WIN32
+    return WindowsThreadLocal<ThreadState>::Get();
+#else
+    static thread_local ThreadState state;
+    return state;
+#endif
+}
 
 std::atomic<std::uint64_t> completions{0};
 
@@ -26,12 +37,20 @@ bool Enabled() {
 }
 
 void Sleep(std::uint64_t nanos) {
+    Sleep(nanos, nanos);
+}
+
+void Sleep(std::uint64_t nanos, std::uint64_t requestedNanos) {
+    ThreadState& state = State();
     bool woken = false;
-    if (nanos != 0 && nanos <= MAX_WAKEABLE_NANOS && !state.sleeping && Enabled()) {
-        if (TimedWait::NowNanos() - state.lastSleepEndNanos >= nanos) state.earlyWakes = 0;
+    if (nanos != 0 && requestedNanos <= MAX_WAKEABLE_NANOS && !state.sleeping && Enabled()) {
+        const bool run = TimedWait::NowNanos() - state.lastSleepEndNanos < nanos;
+        if (!run) state.earlyWakes = 0;
+        const bool submitted = std::exchange(state.submitted, false);
+        const std::uint64_t observed = run || submitted ? state.seenCompletions : completions.load(std::memory_order_seq_cst);
         if (state.earlyWakes < EARLY_WAKES_PER_RUN) {
             state.sleeping = true;
-            const bool early = TimedWait::SleepNanosUnlessChanged(nanos, completions, completions.load(std::memory_order_seq_cst));
+            const bool early = TimedWait::SleepNanosUnlessChanged(nanos, completions, observed);
             state.sleeping = false;
             if (early) ++state.earlyWakes;
             woken = true;
@@ -39,6 +58,7 @@ void Sleep(std::uint64_t nanos) {
     }
     if (!woken) TimedWait::SleepNanos(nanos);
     state.lastSleepEndNanos = TimedWait::NowNanos();
+    state.seenCompletions = completions.load(std::memory_order_seq_cst);
 }
 
 }
@@ -51,7 +71,10 @@ void KernelWakeSleepers_nid_no_patch() {
 }
 
 void KernelNoteGpuSubmit_nid_no_patch() {
-    SleepWake::state.earlyWakes = 0;
+    auto& state = SleepWake::State();
+    state.earlyWakes = 0;
+    state.seenCompletions = SleepWake::completions.load(std::memory_order_seq_cst);
+    state.submitted = true;
 }
 
 }

@@ -89,6 +89,8 @@ constexpr bool AllOf(std::string_view text, bool (*predicate)(char)) {
 
 constexpr bool IsAlphanumeric(char c) { return IsAlpha(c) || IsDigit(c); }
 
+constexpr bool IsExtlang(std::string_view subtag) { return subtag.size() == 3 && AllOf(subtag, IsAlpha); }
+
 constexpr bool EqualsIgnoringCase(std::string_view left, std::string_view right) {
     if (left.size() != right.size()) return false;
     for (std::size_t i = 0; i < left.size(); ++i) {
@@ -118,6 +120,8 @@ inline constexpr Row IberianRows[] = {
     {"es", "", "MX", SpanishLatinAmerica},
     {"es", "", "AR", SpanishLatinAmerica},
     {"es", "", "BO", SpanishLatinAmerica},
+    {"es", "", "BR", SpanishLatinAmerica},
+    {"es", "", "BZ", SpanishLatinAmerica},
     {"es", "", "CL", SpanishLatinAmerica},
     {"es", "", "CO", SpanishLatinAmerica},
     {"es", "", "CR", SpanishLatinAmerica},
@@ -154,8 +158,11 @@ inline constexpr Row ChineseRows[] = {
     {"zh", "", "HK", ChineseTraditional},
     {"zh", "", "MO", ChineseTraditional},
     {"cmn", "", "", ChineseSimplified},
+    {"cmn", "Hans", "", ChineseSimplified},
     {"cmn", "Hant", "", ChineseTraditional},
     {"cmn", "", "TW", ChineseTraditional},
+    {"cmn", "", "HK", ChineseTraditional},
+    {"cmn", "", "MO", ChineseTraditional},
     {"yue", "", "", ChineseTraditional},
     {"yue", "Hans", "", ChineseSimplified},
 };
@@ -217,6 +224,11 @@ inline bool ParseTag(std::string_view text, Tag& tag) {
         } else if (!tail) {
             if (subtag.size() == 1) {
                 tail = true;
+            } else if (index == 1 && Detail::IsExtlang(subtag)) {
+                if (parsed.language == "zh" && (Detail::EqualsIgnoringCase(subtag, "cmn") || Detail::EqualsIgnoringCase(subtag, "yue"))) {
+                    parsed.language.clear();
+                    for (char c : subtag) parsed.language += Detail::Lower(c);
+                }
             } else if (!seenScript && !seenRegion && subtag.size() == 4 && Detail::AllOf(subtag, Detail::IsAlpha)) {
                 seenScript = true;
                 parsed.script += Detail::Upper(subtag[0]);
@@ -250,10 +262,15 @@ inline std::string NormalizePosixLocale(std::string_view text) {
     if (Detail::EqualsIgnoringCase(modifier, "latin")) script = "Latn";
     if (Detail::EqualsIgnoringCase(modifier, "cyrillic")) script = "Cyrl";
     if (!script.empty()) {
-        const std::size_t dash = name.find('-');
-        const std::string_view second = dash == std::string::npos ? std::string_view{} : std::string_view(name).substr(dash + 1, 4);
-        const bool hasScript = second.size() == 4 && Detail::AllOf(second, Detail::IsAlpha) && (dash + 5 == name.size() || name[dash + 5] == '-');
-        if (!hasScript) name.insert(dash == std::string::npos ? name.size() : dash, std::string("-") + std::string(script));
+        Tag tag;
+        if (ParseTag(name, tag) && !tag.script.empty()) return name;
+        std::size_t position = name.find('-');
+        if (position != std::string::npos) {
+            const std::size_t end = name.find('-', position + 1);
+            const std::string_view subtag = std::string_view(name).substr(position + 1, end == std::string::npos ? std::string::npos : end - position - 1);
+            if (Detail::IsExtlang(subtag)) position = end;
+        }
+        name.insert(position == std::string::npos ? name.size() : position, std::string("-") + std::string(script));
     }
     return name;
 }
@@ -311,7 +328,10 @@ inline std::vector<std::string> PosixHostLocales(const Environment& environment)
         while (!preferred.empty()) {
             const std::size_t colon = preferred.find(':');
             const std::string_view entry = preferred.substr(0, colon);
-            if (!entry.empty()) locales.emplace_back(entry);
+            if (!entry.empty()) {
+                locales.emplace_back(entry);
+                if (entry == "C" || entry == "POSIX" || entry.starts_with("C.")) return locales;
+            }
             preferred = colon == std::string_view::npos ? std::string_view{} : preferred.substr(colon + 1);
         }
     }
@@ -319,17 +339,44 @@ inline std::vector<std::string> PosixHostLocales(const Environment& environment)
     return locales;
 }
 
+inline std::string WindowsLocaleName(std::wstring_view name) {
+    std::string locale;
+    for (const wchar_t letter : name) {
+        if (letter <= 0 || letter > 127) return {};
+        locale += static_cast<char>(letter);
+    }
+    return locale;
+}
+
+inline std::vector<std::string> WindowsLocaleNames(std::wstring_view preferred, std::wstring_view regional) {
+    std::vector<std::string> locales;
+    while (!preferred.empty() && preferred.front() != L'\0') {
+        const auto end = preferred.find(L'\0');
+        if (end == std::wstring_view::npos) break;
+        if (auto name = WindowsLocaleName(preferred.substr(0, end)); !name.empty()) locales.push_back(std::move(name));
+        preferred.remove_prefix(end + 1);
+    }
+    if (auto name = WindowsLocaleName(regional); !name.empty()) locales.push_back(std::move(name));
+    return locales;
+}
+
 #if defined(_WIN32)
+inline std::wstring WindowsUserPreferredLanguages() {
+    ULONG count = 0;
+    ULONG length = 0;
+    if (!GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, nullptr, &length) || length < 2) return {};
+    std::wstring names(length, L'\0');
+    if (!GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, names.data(), &length) || length > names.size()) return {};
+    names.resize(length);
+    return names;
+}
+
 inline std::vector<std::string> WindowsHostLocales() {
+    const auto preferred = WindowsUserPreferredLanguages();
     wchar_t name[LOCALE_NAME_MAX_LENGTH];
     const int length = GetUserDefaultLocaleName(name, LOCALE_NAME_MAX_LENGTH);
-    if (length <= 1) return {};
-    std::string locale;
-    for (int i = 0; i < length - 1; ++i) {
-        if (name[i] <= 0 || name[i] > 127) return {};
-        locale += static_cast<char>(name[i]);
-    }
-    return {locale};
+    const auto regional = length > 1 ? std::wstring_view(name, static_cast<std::size_t>(length - 1)) : std::wstring_view{};
+    return WindowsLocaleNames(preferred, regional);
 }
 #endif
 
@@ -362,13 +409,34 @@ inline std::vector<std::string> HostLocales() {
 using HostLocaleSource = std::function<std::vector<std::string>()>;
 using HostLocaleNotice = std::function<void(const std::string&)>;
 
+inline std::string EscapeLocaleText(std::string_view text) {
+    constexpr char Hex[] = "0123456789abcdef";
+    std::string escaped;
+    escaped.reserve(text.size());
+    for (const unsigned char ch : text) {
+        if (ch == '\n') escaped += "\\n";
+        else if (ch == '\r') escaped += "\\r";
+        else if (ch == '\t') escaped += "\\t";
+        else if (ch == '\\') escaped += "\\\\";
+        else if (ch == '"') escaped += "\\\"";
+        else if (ch < 0x20 || ch == 0x7f) {
+            escaped += "\\x";
+            escaped += Hex[ch >> 4];
+            escaped += Hex[ch & 0x0f];
+        } else {
+            escaped += static_cast<char>(ch);
+        }
+    }
+    return escaped;
+}
+
 inline int ResolveHostLanguage(const HostLocaleSource& source, const HostLocaleNotice& notice) {
     const std::vector<std::string> locales = source();
     for (const std::string& locale : locales) {
         const Match match = MatchLocale(locale);
         if (match.recognised) return match.id;
     }
-    const std::string detected = locales.empty() ? "the host reports no locale" : "the host locale \"" + locales.front() + "\" has no console language";
+    const std::string detected = locales.empty() ? "the host reports no locale" : "the host locale \"" + EscapeLocaleText(locales.front()) + "\" has no console language";
     notice("ANYPS5_LANGUAGE=auto: " + detected + ", using English (United States), language number " + std::to_string(EnglishUs));
     return EnglishUs;
 }

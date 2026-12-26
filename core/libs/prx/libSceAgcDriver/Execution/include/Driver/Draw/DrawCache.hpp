@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <list>
 #include <memory>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -79,6 +80,7 @@ struct DrawEntry {
     std::uint64_t touched = 0;
     std::list<std::uint64_t>::iterator order;
     std::uint64_t shape = 0;
+    std::optional<std::uint64_t> chargedRecipeBytes;
     std::shared_ptr<DrawEntry> donor;
 };
 
@@ -94,12 +96,14 @@ enum class DrawMiss : std::size_t { FrontDiffering, FragmentDiffering, OtherDiff
 struct DrawEntryCounters {
     std::uint64_t lookups = 0, absent = 0, hits = 0, stageValidations = 0, stageEqual = 0, variantsCompared = 0, inserts = 0, shapeUpdates = 0, variantsInserted = 0, variantsEvicted = 0, present = 0, unstable = 0, touches = 0, verifyHits = 0, verifyMismatches = 0;
     std::array<std::uint64_t, static_cast<std::size_t>(DrawMiss::Count)> misses{};
+    std::array<std::uint64_t, static_cast<std::size_t>(EntryOutcome::Count)> validationMisses{};
     std::array<std::uint64_t, MaxDispatchVariants> variantHitsByRank{};
     double validateUs = 0;
 
-    std::uint64_t registerKeyLookups = 0, registerKeyHits = 0, decodeSkipped = 0, decodePartial = 0, facadeMismatches = 0, verifyDecodes = 0, verifyDecodeMismatches = 0;
+    std::uint64_t registerKeyLookups = 0, registerKeyHits = 0, decodeSkipped = 0, decodePartial = 0, facadeMismatches = 0, verifyDecodes = 0, verifyDecodeMismatches = 0, restartPatchSkipped = 0, deferredLookups = 0;
     double keyUs = 0;
     std::uint64_t absentNewRegisters = 0, absentUserWords = 0, absentEvicted = 0, absentNeverInserted = 0, evictions = 0, byteEvictions = 0;
+    std::uint64_t oversized = 0, oversizedBytes = 0;
     std::array<std::uint64_t, 6> registerKeyMissChanges{};
     std::uint64_t differingSameRuns = 0, differingWords = 0, differingRunsChanged = 0;
     std::uint64_t dataHits = 0, dataStagesReused = 0, dataStagesCompiled = 0, dataVerified = 0;
@@ -121,7 +125,13 @@ private:
     std::size_t bucketMask = 0;
 };
 
-enum class DrawVerdict { Drawn, Nothing, Rejected };
+enum class DrawVerdict { Drawn, Nothing, Rejected, Split };
+
+struct DrawSplit {
+    std::uint32_t targets = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+};
 
 struct StageCapture {
     std::shared_ptr<const ShaderRecompiler::RecompileResult> compiled;
@@ -133,7 +143,10 @@ struct StageCapture {
     std::uint32_t pushOffset = 0;
     ShaderRecompiler::SrtUserDataUse userDataUse;
     std::uint64_t userDataMask = ~std::uint64_t{0};
+    std::uint64_t forwardedWords = 0;
 };
+
+std::uint64_t ForwardedUserWords(const ShaderRecompiler::RecompileResult& compiled, std::uint64_t interpreted);
 
 struct RelocatableUserWord {
     std::uint32_t reg;
@@ -154,6 +167,7 @@ struct DrawUserPatch {
 
 struct DrawRelocationPending {
     std::uint64_t key = 0, alias = 0, identity = 0;
+    std::weak_ptr<const DrawEntry> donor;
 };
 
 struct DrawRelocationTrial {
@@ -164,6 +178,24 @@ struct DrawRelocationTrial {
 
 struct DrawRelocationCounters {
     std::uint64_t lookups = 0, donors = 0, refused = 0, hits = 0, evicted = 0;
+};
+
+struct DispatchDonor {
+    std::uint64_t key = 0;
+    std::vector<std::uint32_t> userData;
+};
+
+struct DispatchUserMove {
+    std::uint32_t index, from, to;
+    bool descriptor = false;
+};
+
+struct DispatchDescriptorMove {
+    std::array<std::uint32_t, 4> from, to;
+};
+
+struct DispatchRelocationCounters {
+    std::uint64_t lookups = 0, relocated = 0, noDonor = 0, donors = 0, refused = 0, contentChanged = 0, descriptorChanged = 0, descriptorSplit = 0, descriptorChained = 0, unreadable = 0, movedDescriptors = 0, recipesDropped = 0, learned = 0, evicted = 0;
 };
 
 bool DecodeProgramsCurrent(const DrawDecode& decode, const ShaderRegistry& registry);

@@ -9,10 +9,6 @@
 static constexpr int GuestSchedFifo = 1;
 static constexpr int GuestSchedRr = 3;
 
-static bool Valid(const PthreadAttr* attr) {
-    return attr && *attr;
-}
-
 static int LoadAttribute(const PthreadAttr* attr, PthreadAttr& handle) {
     if (!attr) return PosixThread::GUEST_EINVAL;
     if (!GuestCopyIn_nid_no_patch(&handle, attr, sizeof(handle))) return PosixThread::GUEST_EFAULT;
@@ -25,18 +21,29 @@ static int StoreOutput(Value* destination, const Value& value) {
     return GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)) ? 0 : PosixThread::GUEST_EFAULT;
 }
 
+template <typename Value>
+static int StoreOrFault(Value* destination, const Value& value, const char* function) {
+    const int error = StoreOutput(destination, value);
+    if (error == PosixThread::GUEST_EFAULT) GuestFault_nid_no_patch(function);
+    return error;
+}
+
 extern "C" {
 
 int APS5_VABI pthread_attr_destroy_nid_postfix(PthreadAttr* attr) {
-    if (!Valid(attr)) return PosixThread::GUEST_EINVAL;
+    PthreadAttr handle = nullptr;
+    if (const int error = LoadAttribute(attr, handle)) return error;
     return PosixThread::ToErrno(scePthreadAttrDestroy(attr));
 }
 
 int APS5_VABI pthread_attr_get_np_nid_postfix(Pthread thread, PthreadAttr* attr) {
-    if (!thread || !Valid(attr)) return PosixThread::GUEST_EINVAL;
+    if (!thread || !attr) return PosixThread::GUEST_EINVAL;
+    PthreadAttr handle = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&handle, attr, sizeof(handle))) return PosixThread::GUEST_EFAULT;
+    if (!handle) return PosixThread::GUEST_EINVAL;
     const auto live = LockLiveGuestThread(thread);
     if (!live) return PosixThread::GUEST_ESRCH;
-    auto* p = *attr;
+    auto* p = handle;
     p->_stacksize = thread->stackSize;
     p->stackAddress = thread->stackAddress;
     p->_detachstate = thread->_detached ? 1 : 0;
@@ -47,64 +54,66 @@ int APS5_VABI pthread_attr_get_np_nid_postfix(Pthread thread, PthreadAttr* attr)
     p->_affinity = thread->affinity.load(std::memory_order_relaxed);
     p->_affinityExplicit = true;
     p->_scope = thread->scope;
+    p->_guardsize = thread->guardSize;
     return 0;
 }
 
 int APS5_VABI pthread_attr_getdetachstate_nid_postfix(const PthreadAttr* attr, int* state) {
     PthreadAttr handle = nullptr;
     if (const int error = LoadAttribute(attr, handle)) return error;
-    return StoreOutput<int>(state, handle->_detachstate);
+    return StoreOrFault<int>(state, handle->_detachstate, __func__);
 }
 
 int APS5_VABI pthread_attr_getguardsize_nid_postfix(const PthreadAttr* attr, size_t* guard_size) {
     PthreadAttr handle = nullptr;
     if (const int error = LoadAttribute(attr, handle)) return error;
-    return StoreOutput<size_t>(guard_size, handle->_guardsize);
+    return StoreOrFault<size_t>(guard_size, handle->_guardsize, __func__);
 }
 
 int APS5_VABI pthread_attr_getinheritsched_nid_postfix(const PthreadAttr* attr, int* inherit_sched) {
     PthreadAttr handle = nullptr;
     if (const int error = LoadAttribute(attr, handle)) return error;
-    return StoreOutput<int>(inherit_sched, handle->_inheritsched);
+    return StoreOrFault<int>(inherit_sched, handle->_inheritsched, __func__);
 }
 
 int APS5_VABI pthread_attr_getschedparam_nid_postfix(const PthreadAttr* attr, KernelSchedParam* param) {
     PthreadAttr handle = nullptr;
     if (const int error = LoadAttribute(attr, handle)) return error;
     if (!param) return PosixThread::GUEST_EINVAL;
-    const int priority = handle->_schedpriority;
-    return StoreOutput<int>(&param->sched_priority, priority);
+    const KernelSchedParam current{handle->_schedpriority};
+    return StoreOrFault<KernelSchedParam>(param, current, __func__);
 }
 
 int APS5_VABI pthread_attr_getschedpolicy_nid_postfix(const PthreadAttr* attr, int* policy) {
     PthreadAttr handle = nullptr;
     if (const int error = LoadAttribute(attr, handle)) return error;
-    return StoreOutput<int>(policy, handle->_schedpolicy);
+    return StoreOrFault<int>(policy, handle->_schedpolicy, __func__);
 }
 
 int APS5_VABI pthread_attr_getscope_nid_postfix(const PthreadAttr* attr, int* scope) {
     PthreadAttr handle = nullptr;
     if (const int error = LoadAttribute(attr, handle)) return error;
-    return StoreOutput<int>(scope, handle->_scope);
+    return StoreOrFault<int>(scope, handle->_scope, __func__);
 }
 
 int APS5_VABI pthread_attr_getstack_nid_postfix(const PthreadAttr* __restrict attr, void** __restrict stack_addr, size_t* __restrict stack_size) {
-    if (!Valid(attr) || !stack_addr || !stack_size) return PosixThread::GUEST_EINVAL;
-    *stack_addr = (*attr)->stackAddress;
-    *stack_size = (*attr)->_stacksize;
-    return 0;
+    PthreadAttr handle = nullptr;
+    if (const int error = LoadAttribute(attr, handle)) return error;
+    if (!stack_addr || !stack_size) return PosixThread::GUEST_EINVAL;
+    if (const int error = StoreOutput<void*>(stack_addr, handle->stackAddress)) return error;
+    return StoreOutput<size_t>(stack_size, handle->_stacksize);
 }
 
 int APS5_VABI pthread_attr_getstackaddr_nid_postfix(const PthreadAttr* __restrict attr, void** __restrict stack_addr) {
-    if (!Valid(attr) || !stack_addr) return PosixThread::GUEST_EINVAL;
-    *stack_addr = (*attr)->stackAddress;
-    return 0;
+    PthreadAttr handle = nullptr;
+    if (const int error = LoadAttribute(attr, handle)) return error;
+    return StoreOutput<void*>(stack_addr, handle->stackAddress);
 }
 
 int APS5_VABI pthread_attr_getstacksize_nid_postfix(const PthreadAttr* attr, size_t* stack_size) {
     PthreadAttr handle = nullptr;
     if (const int error = LoadAttribute(attr, handle)) return error;
-    return StoreOutput<size_t>(stack_size, handle->_stacksize);
+    return StoreOrFault<size_t>(stack_size, handle->_stacksize, __func__);
 }
 
 int APS5_VABI pthread_attr_init_nid_postfix(PthreadAttr* attr) {
@@ -140,7 +149,7 @@ int APS5_VABI pthread_attr_setschedparam_nid_postfix(PthreadAttr* attr, const Ke
     if (const int error = LoadAttribute(attr, handle)) return error;
     if (!param) return PosixThread::GUEST_ENOTSUP;
     KernelSchedParam requested{};
-    if (!GuestCopyIn_nid_no_patch(&requested, param, sizeof(requested))) return PosixThread::GUEST_EFAULT;
+    if (!GuestCopyIn_nid_no_patch(&requested, param, sizeof(requested))) GuestFault_nid_no_patch(__func__);
     const int policy = handle->_schedpolicy;
     if ((policy == GuestSchedFifo || policy == GuestSchedRr) &&
         (requested.sched_priority < sched_get_priority_min_nid_postfix(policy) || requested.sched_priority > sched_get_priority_max_nid_postfix(policy)))
@@ -172,12 +181,13 @@ int APS5_VABI pthread_attr_setstacksize_nid_postfix(PthreadAttr* attr, size_t st
 }
 
 int APS5_VABI pthread_attr_setstack_nid_postfix(PthreadAttr* attr, void* stack_addr, size_t stack_size) {
-    if (!Valid(attr) || !stack_addr || stack_size < 16384) return PosixThread::GUEST_EINVAL;
+    PthreadAttr handle = nullptr;
+    if (const int error = LoadAttribute(attr, handle)) return error;
+    if (!stack_addr || stack_size < 16384) return PosixThread::GUEST_EINVAL;
     return PosixThread::ToErrno(scePthreadAttrSetstack(attr, stack_addr, stack_size));
 }
 
 int APS5_VABI pthread_attr_setsolosched_np_nid_postfix(PthreadAttr* attr, int solosched) {
-    if (!Valid(attr)) return PosixThread::GUEST_EINVAL;
     return PosixThread::ToErrno(scePthreadAttrSetsolosched(attr, solosched));
 }
 

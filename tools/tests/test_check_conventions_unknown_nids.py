@@ -6,10 +6,45 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import check_conventions
 from nid_names import compute_nid
 
 CHECKER = Path(__file__).resolve().parents[1] / "check_conventions.py"
 HELPER_NID = compute_nid("Helper")
+
+
+UNKNOWN_NIDS_TEST_SHARDS = 4
+
+
+def iter_test_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from iter_test_cases(test)
+        else:
+            yield test
+
+
+def discovered_test_cases():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    return sorted(iter_test_cases(suite), key=lambda test: test.id())
+
+
+def unknown_nids_test_shard(shard, shard_count=UNKNOWN_NIDS_TEST_SHARDS):
+    if shard_count <= 0 or shard < 0 or shard >= shard_count:
+        raise ValueError("shard index must be within the shard count")
+    tests = discovered_test_cases()
+    return unittest.TestSuite(test for index, test in enumerate(tests) if index % shard_count == shard)
+
+
+class TestShardTests(unittest.TestCase):
+    def test_shards_discover_each_case_once(self):
+        discovered = [test.id() for test in discovered_test_cases()]
+        sharded = [test.id() for shard in range(UNKNOWN_NIDS_TEST_SHARDS)
+                   for test in iter_test_cases(unknown_nids_test_shard(shard))]
+        self.assertEqual(sorted(sharded), sorted(discovered))
+        self.assertEqual(len(sharded), len(set(sharded)))
+        self.assertTrue(all(len(list(iter_test_cases(unknown_nids_test_shard(shard)))) > 0
+                            for shard in range(UNKNOWN_NIDS_TEST_SHARDS)))
 
 
 def unknown_export(nid):
@@ -56,6 +91,17 @@ class UnknownNidTests(unittest.TestCase):
     def assertPasses(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("[unknown-nid]", result.stdout)
+
+    def test_a_binary_file_that_holds_the_export_macro_does_not_stop_the_check(self):
+        export = "int APS5_VABI sceFooBar(int a) {\n    return a + 1;\n}\n"
+        blob = "\x00\x01APS5_VABI\x00\n"
+        for base in ({"README.md": "base\n"}, {"core/libs/prx/libSceFoo/blob.bin": blob}):
+            with self.subTest(base=sorted(base)):
+                result = self.check(base, {"core/libs/prx/libSceFoo/a.cpp": export, "core/libs/prx/libSceFoo/blob.bin": blob})
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertNotIn("[unknown-nid]", result.stdout)
+                self.assertEqual("[binary]" in result.stdout, "README.md" in base, result.stdout + result.stderr)
+                self.assertEqual(result.returncode, 1 if "README.md" in base else 0, result.stdout + result.stderr)
 
     def test_unknown_export_with_the_nid_of_a_helper_in_another_library_fails(self):
         result = self.check(
@@ -125,5 +171,36 @@ class UnknownNidTests(unittest.TestCase):
         ))
 
 
+class AsmExportTests(unittest.TestCase):
+    def test_asm_exports_keys_valid_names_by_line(self):
+        text = 'int x;\nAPS5_ASM_FUNCTION("sceFoo")\nAPS5_SIGNAL_ASM_FUNCTION("sceBar")\n'
+        self.assertEqual(dict(check_conventions.asm_exports(text)), {2: ["sceFoo"], 3: ["sceBar"]})
+
+    def test_asm_exports_skips_invalid_names_and_comments(self):
+        self.assertEqual(dict(check_conventions.asm_exports('APS5_ASM_FUNCTION("bad name")\n')), {})
+        self.assertEqual(dict(check_conventions.asm_exports('// APS5_ASM_FUNCTION("sceNo")\n')), {})
+
+
+class NidSymbolTests(unittest.TestCase):
+    def test_nid_symbols_lists_exported_names_and_skips_comments(self):
+        text = "int APS5_VABI sceFoo(int a) {}\n// APS5_VABI sceNo(\nAPS5_VABI sceBar(void)\n"
+        self.assertEqual(check_conventions.nid_symbols(text), ["sceFoo", "sceBar"])
+
+    def test_nid_symbols_ignores_a_name_that_is_not_an_identifier(self):
+        self.assertEqual(check_conventions.nid_symbols("APS5_VABI 1bad(\n"), [])
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--shard":
+        if len(sys.argv) != 3 or "/" not in sys.argv[2]:
+            print("usage: test_check_conventions_unknown_nids.py --shard INDEX/COUNT", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            shard_index, shard_count = (int(part) for part in sys.argv[2].split("/", 1))
+            suite = unknown_nids_test_shard(shard_index, shard_count)
+        except ValueError as error:
+            print(f"invalid shard: {error}", file=sys.stderr)
+            raise SystemExit(2)
+        result = unittest.TextTestRunner().run(suite)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
     unittest.main()

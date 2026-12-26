@@ -4,11 +4,13 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -395,6 +397,7 @@ void detailComposeTests() {
     auto details = fullDetails();
     details.vram.reset();
     details.ram.reset();
+    details.cpuCelsius.reset();
     details.display = {};
     const auto partial = AgcDriver::ComposeOverlay(statistics, false, false, details);
     require(partial.below.size() == 3 && partial.below.back().rfind("SHADERS", 0) == 0, "a line is shown without its data: the last line is '" + partial.below.back() + "'");
@@ -406,6 +409,13 @@ void detailComposeTests() {
     details.display = {12345, 12345};
     details.window = {12345, 12345};
     require(AgcDriver::ComposeOverlay(uncounted, false, false, details).below.back() == "RAM: 3.2 GB", "a RES line wider than the panel is shown");
+    details = fullDetails();
+    details.cpuCelsius = 54;
+    const auto hot = AgcDriver::ComposeOverlay(uncounted, false, false, details);
+    require(std::find(hot.below.begin(), hot.below.end(), std::string("CPU: 54 C")) != hot.below.end(), "the CPU temperature is not shown");
+    details.cpuCelsius.reset();
+    const auto cold = AgcDriver::ComposeOverlay(uncounted, false, false, details);
+    require(std::none_of(cold.below.begin(), cold.below.end(), [](const std::string& line) { return line.rfind("CPU", 0) == 0; }), "a CPU line is shown without a reading");
     details = fullDetails();
     details.window = {};
     require(AgcDriver::ComposeOverlay(uncounted, false, false, details).below.back() == "RAM: 3.2 GB", "RES is shown without a window size");
@@ -573,6 +583,26 @@ void requireDrawable(const OverlayContent& content, const std::string& what) {
     }
 }
 
+void overlayScaleRequestTests() {
+    AgcDriver::OverlayContent content;
+    content.below = {"FPS: 60.0"};
+    content.graph = false;
+    const VkExtent2D big{3840, 2160};
+    const VkExtent2D small{320, 240};
+    require(AgcDriver::OverlayScale(big, content, 0) == AgcDriver::OverlayScale(big, content), "a request of 0 is not the automatic scale");
+    require(AgcDriver::OverlayScale(big, content, 2) == 2, "a request of 2 on 3840x2160 is not scale 2");
+    require(AgcDriver::OverlayScale(big, content, 8) == 8, "a request of 8 on 3840x2160 with one line is not scale 8");
+    require(AgcDriver::OverlayScale(small, content, 3) == 1, "a request of 3 on 320x240 is not shrunk to scale 1");
+}
+
+void overlayScaleParseTests() {
+    require(AgcDriver::OverlayScaleRequest(nullptr) == 0, "an unset ANYPS5_OVERLAY_SCALE is not automatic");
+    require(AgcDriver::OverlayScaleRequest("") == 0, "an empty ANYPS5_OVERLAY_SCALE is not automatic");
+    require(AgcDriver::OverlayScaleRequest("1") == 1 && AgcDriver::OverlayScaleRequest("8") == 8, "1 and 8 are not accepted");
+    require(AgcDriver::OverlayScaleRequest("0") == 0 && AgcDriver::OverlayScaleRequest("9") == 0, "a value outside 1 to 8 is accepted");
+    require(AgcDriver::OverlayScaleRequest("3x") == 0 && AgcDriver::OverlayScaleRequest("big") == 0, "a value with other text is accepted");
+}
+
 void pageTwoComposeTests() {
     const auto full = AgcDriver::ComposeOverlayDetails(fullDetailSample());
     require(full.columns == OverlayMetrics::DetailColumns && !full.graph && full.above.empty() && full.frameTimes.empty(), "page 2 is not a 46-column panel without a graph");
@@ -588,7 +618,7 @@ void pageTwoComposeTests() {
         phase("DRIVER.DRAW.CAPTURE_RESOURCES", " 0.9 MS/FRAME"),
         "Q0 WAIT MS/FRAME: MEM 0.4 LOCK 0.2 GPU 1.3",
         "RENDER PASSES/FRAME: 12.0",
-        "PIPELINES: COMPILING 3  NEW/S 12",
+        "PIPELINES: COMPILING 3  NEW/S 12  LEFT 0.25 S",
         "HIT %: DRAW CACHE 97.1  PIPELINES 99.9",
         "FLIPS/S: 60.0  PRESENTS/S: 59.9",
         "DROPPED/S: 1  REPEATED/S: 2",
@@ -653,7 +683,7 @@ void pageTwoLayoutTests() {
         }
     }
     auto stretched = content;
-    while (stretched.below.size() < 60) stretched.below.push_back("PIPELINES: COMPILING 3  NEW/S 12");
+    while (stretched.below.size() < 60) stretched.below.push_back("PIPELINES: COMPILING 3  NEW/S 12  LEFT 0.25 S");
     require(AgcDriver::OverlayScale({3840, 2160}, stretched) == 3, "a 60-line page 2 at 3840x2160 is not shrunk to scale 3");
 }
 
@@ -687,6 +717,57 @@ constexpr const char* FenceStage = "fence_wait";
 
 AgcDriver::TraceThread::Total total(const char* scope, const char* stage, std::chrono::milliseconds length, std::uint64_t count) {
     return AgcDriver::TraceThread::Total{scope, stage, std::chrono::duration_cast<Clock::duration>(length), count};
+}
+
+void cpuTemperatureTests() {
+    struct Sensor {
+        std::atomic<int> reads{0};
+        std::atomic<int> finished{0};
+        std::promise<void> release;
+        std::shared_future<void> released{release.get_future()};
+    };
+    const auto sensor = std::make_shared<Sensor>();
+    auto temperature = std::make_unique<AgcDriver::OverlayCpuTemperature>([sensor]() -> std::optional<int> {
+        ++sensor->reads;
+        sensor->released.wait();
+        ++sensor->finished;
+        return 47;
+    });
+    const auto reached = [](const auto& condition) {
+        const auto deadline = Clock::now() + 10s;
+        while (!condition() && Clock::now() < deadline) std::this_thread::sleep_for(1ms);
+        return condition();
+    };
+
+    auto frame = std::async(std::launch::async, [&] {
+        bool empty = true;
+        for (int sample = 0; sample < 3; ++sample) empty = !temperature->Sample() && empty;
+        return empty;
+    });
+    const bool returned = frame.wait_for(10s) == std::future_status::ready;
+    const bool started = reached([&] { return sensor->reads == 1; });
+    const bool empty = returned && !temperature->Sample();
+    const int blockedReads = sensor->reads;
+    sensor->release.set_value();
+    require(returned, "a frame waits for a blocked temperature sensor");
+    require(frame.get() && empty, "a temperature is shown before the first reading");
+    require(started && blockedReads == 1, "a blocked sensor is read " + std::to_string(blockedReads) + " times at once");
+    require(reached([&] { return temperature->Sample() == 47; }), "a finished reading is not shown");
+
+    const auto late = std::make_shared<Sensor>();
+    temperature = std::make_unique<AgcDriver::OverlayCpuTemperature>([late]() -> std::optional<int> {
+        ++late->reads;
+        late->released.wait();
+        ++late->finished;
+        return 48;
+    });
+    static_cast<void>(temperature->Sample());
+    const bool lateStarted = reached([&] { return late->reads == 1; });
+    temperature.reset();
+    const bool stillBlocked = late->finished == 0;
+    late->release.set_value();
+    require(lateStarted && stillBlocked, "the overlay waits for a blocked sensor when it is destroyed");
+    require(reached([&] { return late->finished == 1; }), "a reading does not finish after the overlay is destroyed");
 }
 
 void traceDeltaTests() {
@@ -839,6 +920,43 @@ void driverSourceTests() {
     require(AgcDriver::DriverDetail::RegistrationPreparationsPending() == std::optional<std::size_t>{0}, "a process that prepared no shaders has a compile backlog");
 }
 
+void configuredTraceCountTests() {
+    using AgcDriver::PerformanceTrace;
+    constexpr const char* NativeScope = "Graphics.TraceCount.native";
+    constexpr const char* AmountScope = "Graphics.TraceCount.amount";
+    require(PerformanceTrace::Configured() && !PerformanceTrace::OverlayTotals(), "the configured count test needs normal trace configuration without overlay totals");
+    PerformanceTrace::BindThread("configured trace count");
+    auto* thread = PerformanceTrace::Thread();
+    require(thread != nullptr, "a configured trace thread was not bound");
+    PerformanceTrace::Present(0, 0, nullptr);
+    require(PerformanceTrace::Recording() && !PerformanceTrace::OverlayTotals(), "normal trace recording enabled the overlay binder");
+    AgcDriverTraceCount_nid_postfix(NativeScope);
+    PerformanceTrace::Count(NativeScope);
+    PerformanceTrace::Amount(AmountScope, 7);
+    std::string failure;
+    std::thread([&] {
+        if (PerformanceTrace::Thread() != nullptr) {
+            failure = "an unnamed thread was already bound";
+            return;
+        }
+        AgcDriverTraceCount_nid_postfix(NativeScope);
+        PerformanceTrace::Count(NativeScope);
+        PerformanceTrace::Amount(AmountScope, 3);
+        if (PerformanceTrace::Thread() != nullptr) failure = "counting bound an unnamed thread";
+    }).join();
+    require(failure.empty(), failure);
+    const auto snapshot = thread->Collect();
+    std::uint64_t native = 0, amount = 0;
+    for (const auto& total : snapshot.totals) {
+        if (total.stage != nullptr) continue;
+        if (std::string_view(total.scope) == NativeScope) native += total.count;
+        if (std::string_view(total.scope) == AmountScope) amount += total.count;
+    }
+    require(native == 2 && amount == 7, "configured trace counts are " + std::to_string(native) + " native and " + std::to_string(amount) + " amount, expected 2 and 7");
+    require(!snapshot.dropped && snapshot.slices.empty(), "summary counts buffered or dropped trace events");
+    PerformanceTrace::StopOutput();
+}
+
 void traceSwitchTests() {
     using AgcDriver::PerformanceOverlay;
     using AgcDriver::PerformanceTrace;
@@ -944,8 +1062,13 @@ void constrainedCommitTests() {
 }
 #endif
 
-int main() {
+int main(int argc, char* argv[]) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "configured-trace-count") {
+            configuredTraceCountTests();
+            std::cout << "configured trace count tests passed\n";
+            return 0;
+        }
         fpsWindowTests();
         frameRingTests();
         counterTests();
@@ -962,8 +1085,11 @@ int main() {
         fullPanelLayoutTests();
         fontTests();
         widePanelTests();
+        cpuTemperatureTests();
         pageCycleTests();
         pageTwoComposeTests();
+        overlayScaleRequestTests();
+        overlayScaleParseTests();
         pageTwoLayoutTests();
         sampleTests();
         traceDeltaTests();

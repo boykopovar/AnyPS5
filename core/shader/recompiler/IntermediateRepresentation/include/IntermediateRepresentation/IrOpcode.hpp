@@ -76,6 +76,7 @@ enum class IrOpcode : std::uint16_t {
     UnlinkedCall,
     WindowLaneGuard,
     DescriptorFault,
+    SplitStateGuard,
     GetUserData,
     GetShaderBase,
     ShaderClock,
@@ -99,6 +100,8 @@ enum class IrOpcode : std::uint16_t {
     SetVectorRegister,
     LoadVectorWindow,
     StoreVectorWindow,
+    LoadSplitState,
+    StoreSplitState,
     GetGotoVariable,
     SetGotoVariable,
     GetScc,
@@ -150,6 +153,17 @@ enum class IrOpcode : std::uint16_t {
     FPAdd16x2,
     FPMul16x2,
     FPFma16x2,
+    SplatLowU16x2,
+    IAdd16x2,
+    ISub16x2,
+    IMul16x2,
+    ShiftLeftLogical16x2,
+    ShiftRightLogical16x2,
+    ShiftRightArithmetic16x2,
+    SMin16x2,
+    SMax16x2,
+    UMin16x2,
+    UMax16x2,
     FPAbs32,
     FPNeg32,
     FPSaturate32,
@@ -254,8 +268,12 @@ enum class IrOpcode : std::uint16_t {
     FPFract32,
     FPAdd64,
     FPMul64,
+    FPAddRound64,
+    FPMulRound64,
     FPFma64,
+    FPFmaRound64,
     FPFmaScale64,
+    FPFmaScaleRound64,
     FPFmaScale32,
     FPMin64,
     FPMax64,
@@ -473,6 +491,8 @@ enum class IrOpcode : std::uint16_t {
     ImageAtomicAnd64,
     ImageAtomicOr64,
     ImageAtomicXor64,
+    ImageAtomicInc64,
+    ImageAtomicDec64,
     ImageAtomicCmpSwap64,
     GetAttribute,
     GetInterpolationParameter,
@@ -487,6 +507,9 @@ enum class IrOpcode : std::uint16_t {
     InstPrefetch,
     SelectU32,
     ImageBvhIntersectRay,
+    NanPropagateF32,
+    ResolveWave32VccLane,
+    ResolveWave32VccZero,
     Count
 };
 
@@ -523,6 +546,10 @@ struct PermlaneFlags {
     bool boundControl = false;
 };
 
+struct WaitcntFlags {
+    bool stores = false;
+};
+
 struct FloatConvertFlags {
     bool nanPayloadUnused = false;
 };
@@ -536,6 +563,10 @@ struct ExportFlags {
     std::uint32_t index = 0;
     std::uint32_t pc = 0;
 };
+
+[[nodiscard]] constexpr bool IsUndefinedOpcode(IrOpcode opcode) {
+    return opcode == IrOpcode::UndefU1 || opcode == IrOpcode::UndefU8 || opcode == IrOpcode::UndefU16 || opcode == IrOpcode::UndefU32 || opcode == IrOpcode::UndefU64;
+}
 
 [[nodiscard]] std::size_t IrOpcodeOperandCount(IrOpcode opcode);
 

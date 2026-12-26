@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -21,6 +22,7 @@ constexpr int InvalidArg = static_cast<int>(0x80df0001u);
 constexpr int InvalidHandle = static_cast<int>(0x80df0003u);
 constexpr int NotInitialized = static_cast<int>(0x80df0005u);
 constexpr int NoHandle = static_cast<int>(0x80df0008u);
+constexpr int ErrorVirtualDeviceParameter = static_cast<int>(0x803b0001u);
 
 using GetHandleFn = int (APS5_VABI*)(int, std::int32_t, std::int32_t);
 using DeviceInfoFn = int (APS5_VABI*)(std::int32_t, void*);
@@ -36,6 +38,16 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "Mouse queries: %s\n", message);
     std::abort();
+}
+
+template <typename TFunction>
+bool Throws(TFunction function, const char* message) {
+    try {
+        function();
+    } catch (const std::exception& error) {
+        return std::strstr(error.what(), message) != nullptr;
+    }
+    return false;
 }
 
 class ProtectedPosition {
@@ -119,8 +131,37 @@ int main() {
     Require(setConfig(1, config.data()) == NotInitialized, "ExtensionSetConfig answered before sceMouseInit");
     Require(setCursor(1, 0) == NotInitialized && getCursor(1, buffer.data()) == NotInitialized, "the cursor calls answered before sceMouseInit");
     Require(scale(&position, 1920) == NotInitialized && position == 100, "ExtensionScalePosition scaled before sceMouseInit");
+    Require(sceMouseDisconnectAll() == NotInitialized, "DisconnectAll answered before sceMouseInit");
+    Require(sceMouseVirtualDeviceAddDevice(nullptr, nullptr) == NotInitialized, "VirtualDeviceAddDevice answered before sceMouseInit");
+    Require(sceMouseVirtualDeviceDeleteDevice(0) == NotInitialized, "VirtualDeviceDeleteDevice answered before sceMouseInit");
+    Require(sceMouseVirtualDeviceGetCursor(0, nullptr) == NotInitialized, "VirtualDeviceGetCursor answered before sceMouseInit");
 
     Require(sceMouseInit() == Ok, "sceMouseInit failed");
+    std::array<std::uint8_t, 8> virtualParam{};
+    std::array<std::uint8_t, 0x10> virtualOut{};
+    Require(sceMouseVirtualDeviceAddDevice(nullptr, virtualOut.data()) == InvalidArg, "VirtualDeviceAddDevice took a null param");
+    Require(sceMouseVirtualDeviceAddDevice(virtualParam.data(), nullptr) == InvalidArg, "VirtualDeviceAddDevice took a null output");
+    virtualParam[4] = 1;
+    Require(sceMouseVirtualDeviceAddDevice(virtualParam.data(), virtualOut.data()) == ErrorVirtualDeviceParameter,
+            "VirtualDeviceAddDevice took a non-zero byte 4");
+    virtualParam[4] = 0;
+    errno = 71;
+    Require(Throws([&] { sceMouseVirtualDeviceAddDevice(virtualParam.data(), virtualOut.data()); }, "not implemented"),
+            "VirtualDeviceAddDevice didn't stop at the driver call");
+    Require(errno == 71, "VirtualDeviceAddDevice changed errno before the driver call");
+    errno = 71;
+    Require(Throws([] { sceMouseDisconnectAll(); }, "not implemented"), "DisconnectAll didn't stop at the driver call");
+    Require(errno == 71, "DisconnectAll changed errno before the driver call");
+    Require(Throws([] { sceMouseVirtualDeviceDeleteDevice(0); }, "not implemented"),
+            "VirtualDeviceDeleteDevice didn't stop at the driver call");
+    Require(sceMouseVirtualDeviceGetCursor(0, nullptr) == InvalidArg, "VirtualDeviceGetCursor took a null output");
+    Require(Throws([] { sceMouseVirtualDeviceGetCursor(0, reinterpret_cast<void*>(0x10)); }, "not implemented"),
+            "VirtualDeviceGetCursor didn't stop at the driver call");
+    errno = 71;
+    Require(Throws([] { sceMouseVirtualDeviceAddDevice(reinterpret_cast<const void*>(0x10), reinterpret_cast<void*>(0x10)); },
+                   "called with an input the console module faults on"),
+            "VirtualDeviceAddDevice didn't fault on an unreadable param");
+    Require(errno == 71, "VirtualDeviceAddDevice changed errno on an unreadable param");
     Require(getHandle(1, 0, 0) == NoHandle, "GetHandle found a handle before sceMouseOpen");
     const int handle = sceMouseOpen(1, 0, 0, nullptr);
     Require(handle > 0, "sceMouseOpen failed");
@@ -158,6 +199,9 @@ int main() {
     protectedPosition.CheckPrefix();
 
     Require(setConfig(handle, nullptr) == InvalidArg, "ExtensionSetConfig took a null config");
+    errno = 71;
+    Require(setConfig(handle, reinterpret_cast<const void*>(0x10)) == InvalidArg, "ExtensionSetConfig touched an unmapped guest config");
+    Require(errno == 71, "ExtensionSetConfig changed errno for an unmapped guest config");
     config[5] = 1;
     Require(setConfig(handle, config.data()) == InvalidArg, "ExtensionSetConfig took a non-zero byte 5");
     config[5] = 0;
@@ -171,6 +215,10 @@ int main() {
 
     Require(setHandType(handle, 2) == InvalidArg, "SetHandType took a type above 1");
     Require(setPointerSpeed(handle, 9) == InvalidArg, "SetPointerSpeed took a speed above 8");
+    Require(setHandType(handle + 1, 0) == InvalidHandle, "SetHandType took an unopened handle");
+    Require(setPointerSpeed(handle + 1, 0) == InvalidHandle, "SetPointerSpeed took an unopened handle");
+    Require(setHandType(handle, 0) == Ok && setHandType(handle, 1) == Ok, "SetHandType refused a valid type");
+    Require(setPointerSpeed(handle, 0) == Ok && setPointerSpeed(handle, 8) == Ok, "SetPointerSpeed refused a valid speed");
     Require(getDeviceInfo(0, nullptr) == InvalidArg, "GetDeviceInfo took a null output");
 
     Require(extensionRead(handle, buffer.data(), 0x20, 1) == InvalidArg, "ExtensionRead took a record size other than 0x30");
@@ -180,13 +228,27 @@ int main() {
     std::memset(buffer.data(), 0xaa, buffer.size());
     Require(extensionReadState(handle + 1, buffer.data(), 0x40) == InvalidHandle, "ExtensionReadState took an unopened handle");
     for (const auto byte : buffer) Require(byte == 0, "ExtensionReadState didn't clear the state before the handle check");
+    errno = 73;
+    Require(extensionReadState(handle, reinterpret_cast<void*>(0x10), 0x40) == InvalidArg, "ExtensionReadState touched an unmapped guest state");
+    Require(errno == 73, "ExtensionReadState changed errno for an unmapped guest state");
 
     Require(setCursor(handle + 1, 0) == InvalidHandle, "ExtensionSetCursor took an unopened handle");
     Require(getCursor(handle, nullptr) == InvalidArg && getCursor(handle + 1, nullptr) == InvalidArg, "ExtensionGetCursor didn't check its output before the handle");
     Require(getCursor(handle + 1, buffer.data()) == InvalidHandle, "ExtensionGetCursor took an unopened handle");
+    std::int32_t cursor = 0x5a5a5a5a;
+    Require(setCursor(handle, 7) == Ok, "ExtensionSetCursor refused a valid cursor");
+    Require(getCursor(handle, &cursor) == Ok && cursor == 7, "ExtensionGetCursor didn't return the stored cursor");
+    Require(setCursor(handle, -3) == Ok, "ExtensionSetCursor refused a negative cursor");
+    Require(getCursor(handle, &cursor) == Ok && cursor == -3, "ExtensionGetCursor didn't replace the stored cursor");
+    errno = 71;
+    Require(getCursor(handle, reinterpret_cast<void*>(0x10)) == InvalidArg, "ExtensionGetCursor wrote to an unmapped guest cursor");
+    Require(errno == 71, "ExtensionGetCursor changed errno for an unmapped guest cursor");
+    Require(getCursor(handle, &cursor) == Ok && cursor == -3, "ExtensionGetCursor changed the cursor after a rejected write");
 
     Require(sceMouseClose(handle) == Ok, "sceMouseClose failed");
     Require(getHandle(1, 0, 0) == NoHandle, "GetHandle returned a closed handle");
+    Require(setHandType(handle, 0) == InvalidHandle && setPointerSpeed(handle, 0) == InvalidHandle,
+            "SetHandType or SetPointerSpeed answered after close");
     std::puts("Mouse query tests passed");
     return 0;
 }

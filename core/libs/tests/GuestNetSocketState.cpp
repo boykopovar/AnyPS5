@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "prx/libSceNet/libSceNet.hpp"
+#include "prx/libkernel/libkernel.hpp"
 
 
 static void Require(bool condition) {
@@ -35,6 +36,7 @@ static void CheckStateErrors(int family) {
     Require(sceNetSocketClose(closed) == 0);
     for (const int how : {-1, 3}) RequireError(sceNetShutdown(stream, how), 22);
     RequireError(sceNetShutdown(closed, 1), 9);
+    for (const int how : {-1, 3}) RequireError(sceNetShutdown(closed, how), 9);
     RequireError(sceNetListen(closed, 1), 9);
     RequireError(sceNetListen(datagram, 1), 45);
     RequireError(sceNetAccept(closed, nullptr, nullptr), 9);
@@ -77,6 +79,15 @@ int main() {
         std::uint32_t size = addressSize;
         Require(sceNetGetsockname(listener, address.data(), &size) == 0);
         Require(sceNetConnect(client, address.data(), size) == 0);
+        for (const std::uint32_t capacity : {0u, 1u, 4u, 28u}) {
+            std::array<std::uint8_t, 28> peer;
+            peer.fill(0xa5);
+            auto length = capacity;
+            Require(getpeername_nid_postfix(client, peer.data(), &length) == 0);
+            Require(length == std::min(capacity, addressSize));
+            Require(std::equal(peer.begin(), peer.begin() + length, address.begin()));
+            Require(std::all_of(peer.begin() + length, peer.end(), [](auto byte) { return byte == 0xa5; }));
+        }
         const int accepted = sceNetAccept(listener, nullptr, nullptr);
         Require(accepted >= 0);
         CheckOption(listener, 2, 2);
@@ -87,10 +98,9 @@ int main() {
         int value = 0;
         size = sizeof(value);
         for (const int option : {2, 0x1008}) {
-            Require(sceNetGetsockopt(listener, 0xffff, option, nullptr, &size) == static_cast<int>(0x80410116u));
-            Require(*sceNetErrnoLoc() == 22);
-            Require(sceNetGetsockopt(listener, 0xffff, option, &value, nullptr) == static_cast<int>(0x80410116u));
-            Require(*sceNetErrnoLoc() == 22);
+            Require(sceNetGetsockopt(listener, 0xffff, option, nullptr, &size) == 0 && size == 0);
+            Require(sceNetGetsockopt(listener, 0xffff, option, &value, nullptr) == static_cast<int>(0x8041010eu));
+            Require(*sceNetErrnoLoc() == 14);
         }
         for (const int socket : {accepted, client, listener, datagram}) Require(sceNetSocketClose(socket) == 0);
         for (const int option : {2, 0x1008}) {

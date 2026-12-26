@@ -2,16 +2,18 @@
 #include "prx/libSceVideodec2/include/PictureMetadata.hpp"
 #include "prx/libSceVdecsw/include/Api.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <deque>
 #include <limits>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 #include "SceTypes.hpp"
@@ -35,6 +37,40 @@ static_assert(sizeof(OutputInfo) == 0x38 && offsetof(OutputInfo, isLastFrame) ==
 static_assert(sizeof(AvcPictureInfo) == 0x78 && offsetof(AvcPictureInfo, picWidthInMbsMinus1) == 0x2c && offsetof(AvcPictureInfo, frameCropBottomOffset) == 0x44);
 static_assert(sizeof(HevcPictureInfo) == 0xb8 && offsetof(HevcPictureInfo, picWidthInLumaSamples) == 0x28 && offsetof(HevcPictureInfo, sarWidth) == 0x42 && offsetof(HevcPictureInfo, picStruct) == 0x50 && offsetof(HevcPictureInfo, conformanceWindowFlag) == 0x5c && offsetof(HevcPictureInfo, idrPictureFlag) == 0x93 && offsetof(HevcPictureInfo, generalProfileIdc) == 0x97 && offsetof(HevcPictureInfo, generalLevelIdc) == 0x9b && offsetof(HevcPictureInfo, frameCroppingFlag) == 0xa5 && offsetof(HevcPictureInfo, frameCropBottomOffset) == 0xb4);
 
+bool copyIn(void* dst, const void* src, std::size_t size) {
+    const int saved = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(dst, src, size);
+    errno = saved;
+    return ok;
+}
+
+bool copyOut(void* dst, const void* src, std::size_t size) {
+    const int saved = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(dst, src, size);
+    errno = saved;
+    return ok;
+}
+
+std::uint64_t readSize(const void* info, const char* message) {
+    std::uint64_t size = 0;
+    if (!copyIn(&size, info, sizeof(size))) throw std::runtime_error(message);
+    return size;
+}
+
+OutputInfo readOutputInfo(const OutputInfo* output, const char* message) {
+    OutputInfo local{};
+    if (!copyIn(&local, output, offsetof(OutputInfo, frameBufferSize))) throw std::runtime_error(message);
+    return local;
+}
+
+void writeInfo(void* info, std::uint64_t size, const void* source, std::size_t sourceSize, const char* message) {
+    const auto bytes = std::min<std::uint64_t>(size, sourceSize) - sizeof(std::uint64_t);
+    if (bytes == 0) return;
+    if (!copyOut(static_cast<std::uint8_t*>(info) + sizeof(std::uint64_t), static_cast<const std::uint8_t*>(source) + sizeof(std::uint64_t), bytes)) {
+        throw std::runtime_error(message);
+    }
+}
+
 struct PendingInput {
     SceVideodec2::InputData input;
     std::vector<std::uint8_t> data;
@@ -45,6 +81,9 @@ struct ConsumedInput {
     std::uint32_t frames;
 };
 
+static_assert(sizeof(AvcPictureInfo) == sizeof(SceVideodec2::AvcPictureInfo) && offsetof(AvcPictureInfo, vui) == offsetof(SceVideodec2::AvcPictureInfo, aspectRatioInfoPresentFlag));
+static_assert(sizeof(HevcPictureInfo) == sizeof(SceVideodec2::HevcPictureInfo) && offsetof(HevcPictureInfo, presentFlags) == offsetof(SceVideodec2::HevcPictureInfo, vpsPresent));
+
 using PictureInfo = std::variant<AvcPictureInfo, HevcPictureInfo>;
 
 struct Picture {
@@ -53,6 +92,23 @@ struct Picture {
     PictureInfo info;
 };
 
+template <typename K, typename V>
+V* findEntry(std::vector<std::pair<K, V>>& entries, const std::type_identity_t<K>& key) {
+    for (auto& entry : entries) {
+        if (entry.first == key) return &entry.second;
+    }
+    return nullptr;
+}
+
+template <typename K, typename V, typename U>
+void upsertEntry(std::vector<std::pair<K, V>>& entries, const std::type_identity_t<K>& key, U&& value) {
+    if (V* existing = findEntry(entries, key)) {
+        *existing = std::forward<U>(value);
+        return;
+    }
+    entries.emplace_back(key, std::forward<U>(value));
+}
+
 struct Decoder {
     std::mutex mutex;
     std::uint64_t frameBytes = 0;
@@ -60,31 +116,63 @@ struct Decoder {
     std::deque<ConsumedInput> consumed;
     std::deque<FrameBuffer> outputs;
     std::deque<Picture> pictures;
-    std::map<const void*, PictureInfo> delivered;
+    std::vector<std::vector<std::uint8_t>> freePixelBuffers;
+    std::vector<std::pair<const void*, PictureInfo>> delivered;
     bool finalized = false;
     bool drained = false;
-    std::map<const void*, SceVideodec2::Vp9PictureInfo> deliveredVp9;
+    std::vector<std::pair<const void*, SceVideodec2::Vp9PictureInfo>> deliveredVp9;
 };
 
 std::mutex decodersMutex;
-std::map<std::uint64_t, std::shared_ptr<Decoder>> decoders;
-std::map<const void*, std::uint64_t> frameOwners;
+std::vector<std::pair<std::uint64_t, std::shared_ptr<Decoder>>> decoders;
+std::vector<std::pair<const void*, std::uint64_t>> frameOwners;
+
+std::vector<std::uint8_t> takePixelBuffer(Decoder& decoder) {
+    if (!decoder.freePixelBuffers.empty()) {
+        auto buffer = std::move(decoder.freePixelBuffers.back());
+        decoder.freePixelBuffers.pop_back();
+        if (buffer.size() != decoder.frameBytes) {
+            buffer.assign(decoder.frameBytes, 0);
+        }
+        return buffer;
+    }
+    return std::vector<std::uint8_t>(decoder.frameBytes);
+}
+
+void recyclePixelBuffer(Decoder& decoder, std::vector<std::uint8_t>&& buffer, bool dirty) {
+    if (buffer.size() != decoder.frameBytes || decoder.freePixelBuffers.size() >= MaxQueuedPictures + 1) {
+        return;
+    }
+    if (dirty && !buffer.empty()) {
+        std::memset(buffer.data(), 0, buffer.size());
+    }
+    decoder.freePixelBuffers.push_back(std::move(buffer));
+}
 
 std::shared_ptr<Decoder> findDecoder(std::uint64_t handle) {
     std::lock_guard lock(decodersMutex);
-    const auto found = decoders.find(handle);
-    if (found == decoders.end()) throw std::runtime_error("Vdecsw: invalid decoder handle");
-    return found->second;
+    auto* found = findEntry(decoders, handle);
+    if (!found) throw std::runtime_error("Vdecsw: invalid decoder handle");
+    return *found;
 }
 
 std::shared_ptr<Decoder> frameOwner(const void* frameBuffer) {
     std::lock_guard lock(decodersMutex);
-    const auto owner = frameOwners.find(frameBuffer);
-    if (owner == frameOwners.end()) return nullptr;
-    return decoders.at(owner->second);
+    const auto* owner = findEntry(frameOwners, frameBuffer);
+    if (!owner) return nullptr;
+    auto* decoder = findEntry(decoders, *owner);
+    return decoder ? *decoder : nullptr;
 }
 
 PictureInfo pictureInfo(std::uint64_t handle, const SceVideodec2::OutputInfo& output) {
+    PictureInfo parsed;
+    if (output.codecType == CodecHevc) parsed.emplace<HevcPictureInfo>();
+    else if (output.codecType != CodecAvc) throw std::runtime_error("Vdecsw: picture info is only implemented for H.264 and HEVC");
+    const bool complete = std::visit([&](auto& info) {
+        return Videodec2CopyParsedPictureInfo_nid_no_patch(handle, output.frameBuffer, &info, sizeof(info));
+    }, parsed);
+    if (complete) return parsed;
+
     SceVideodec2::Internal::PictureHeader header{};
     Videodec2PictureHeader_nid_no_patch(handle, output.frameBuffer, &header);
     const auto& crop = header.crop;
@@ -101,10 +189,10 @@ PictureInfo pictureInfo(std::uint64_t handle, const SceVideodec2::OutputInfo& ou
         info.bitDepthLumaMinus8 = header.bitDepthMinus8;
         info.bitDepthChromaMinus8 = header.bitDepthMinus8;
         info.conformanceWindowFlag = cropped;
-        info.confWinLeftOffset = crop.left / 2u;
-        info.confWinRightOffset = crop.right / 2u;
-        info.confWinTopOffset = crop.top / 2u;
-        info.confWinBottomOffset = crop.bottom / 2u;
+        info.confWinLeftOffset = crop.left >> crop.log2ChromaWidth;
+        info.confWinRightOffset = crop.right >> crop.log2ChromaWidth;
+        info.confWinTopOffset = crop.top >> crop.log2ChromaHeight;
+        info.confWinBottomOffset = crop.bottom >> crop.log2ChromaHeight;
         info.idrPictureFlag = header.hevcIdr;
         info.irapPictureFlag = header.keyFrame;
         info.generalProfileIdc = static_cast<std::uint8_t>(header.profile);
@@ -116,7 +204,6 @@ PictureInfo pictureInfo(std::uint64_t handle, const SceVideodec2::OutputInfo& ou
         info.frameCropBottomOffset = info.confWinBottomOffset;
         return info;
     }
-    if (output.codecType != CodecAvc) throw std::runtime_error("Vdecsw: picture info is only implemented for H.264 and HEVC");
     const auto widthInMbs = (output.frameWidth + 15u) / 16u;
     const auto heightInMbs = (output.frameHeight + 15u) / 16u;
     AvcPictureInfo info{};
@@ -125,7 +212,7 @@ PictureInfo pictureInfo(std::uint64_t handle, const SceVideodec2::OutputInfo& ou
     info.ptsData = header.pts;
     info.dtsData = header.dts;
     info.attachedData = header.attached;
-    info.idrPictureFlag = header.keyFrame;
+    info.idrPictureFlag = header.avcIdr;
     info.profileIdc = static_cast<std::uint8_t>(header.profile);
     info.levelIdc = static_cast<std::uint8_t>(header.level);
     info.picWidthInMbsMinus1 = widthInMbs - 1u;
@@ -147,17 +234,19 @@ SceVideodec2::Vp9PictureInfo vp9PictureInfo(std::uint64_t handle, const SceVideo
 
 template <typename TInfo>
 int deliveredPictureInfo(const OutputInfo* output, TInfo* info) {
-    if (output == nullptr || info == nullptr || info->thisSize < sizeof(std::uint64_t)) throw std::runtime_error("Vdecsw: invalid argument pointer");
-    if (output->pictureCount > 1) throw std::runtime_error("Vdecsw: second field picture info is not implemented");
-    if (output->pictureCount == 0) return 0;
-    if (const auto decoder = frameOwner(output->frameBuffer)) {
+    if (output == nullptr || info == nullptr) throw std::runtime_error("Vdecsw: invalid argument pointer");
+    const auto size = readSize(info, "Vdecsw: invalid argument pointer");
+    if (size < sizeof(std::uint64_t)) throw std::runtime_error("Vdecsw: invalid argument pointer");
+    const auto localOutput = readOutputInfo(output, "Vdecsw: invalid argument pointer");
+    if (localOutput.pictureCount > 1) throw std::runtime_error("Vdecsw: second field picture info is not implemented");
+    if (localOutput.pictureCount == 0) return 0;
+    if (const auto decoder = frameOwner(localOutput.frameBuffer)) {
         std::lock_guard lock(decoder->mutex);
-        const auto found = decoder->delivered.find(output->frameBuffer);
-        if (found == decoder->delivered.end()) throw std::runtime_error("Vdecsw: picture info requested for a frame buffer no decoder returned");
-        const auto* source = std::get_if<TInfo>(&found->second);
+        const auto* found = findEntry(decoder->delivered, localOutput.frameBuffer);
+        if (!found) throw std::runtime_error("Vdecsw: picture info requested for a frame buffer no decoder returned");
+        const auto* source = std::get_if<TInfo>(found);
         if (source == nullptr) throw std::runtime_error("Vdecsw: picture info requested for another codec");
-        const auto bytes = std::min<std::uint64_t>(info->thisSize, sizeof(TInfo)) - sizeof(std::uint64_t);
-        std::memcpy(reinterpret_cast<std::uint8_t*>(info) + sizeof(std::uint64_t), reinterpret_cast<const std::uint8_t*>(source) + sizeof(std::uint64_t), bytes);
+        writeInfo(info, size, source, sizeof(TInfo), "Vdecsw: invalid argument pointer");
         return 0;
     }
     throw std::runtime_error("Vdecsw: picture info requested for a frame buffer no decoder returned");
@@ -165,7 +254,7 @@ int deliveredPictureInfo(const OutputInfo* output, TInfo* info) {
 
 void advance(std::uint64_t handle, Decoder& decoder) {
     while (decoder.pictures.size() < MaxQueuedPictures) {
-        std::vector<std::uint8_t> pixels(decoder.frameBytes);
+        std::vector<std::uint8_t> pixels = takePixelBuffer(decoder);
         SceVideodec2::FrameBuffer frame{sizeof(SceVideodec2::FrameBuffer), pixels.data(), pixels.size(), false};
         SceVideodec2::OutputInfo output{sizeof(SceVideodec2::OutputInfo)};
         if (!decoder.inputs.empty()) {
@@ -175,6 +264,7 @@ void advance(std::uint64_t handle, Decoder& decoder) {
             try {
                 sceVideodec2Decode_nid_postfix(handle, &input, &frame, &output);
             } catch (...) {
+                recyclePixelBuffer(decoder, std::move(pixels), true);
                 decoder.inputs.pop_front();
                 decoder.consumed.push_back({au, 0u});
                 throw;
@@ -183,15 +273,23 @@ void advance(std::uint64_t handle, Decoder& decoder) {
             decoder.inputs.pop_front();
             decoder.consumed.push_back({au, output.isValid ? 1u : 0u});
         } else if (decoder.finalized && !decoder.drained) {
-            sceVideodec2Flush_nid_postfix(handle, &frame, &output);
+            try {
+                sceVideodec2Flush_nid_postfix(handle, &frame, &output);
+            } catch (...) {
+                recyclePixelBuffer(decoder, std::move(pixels), true);
+                throw;
+            }
 
             decoder.drained = !output.isValid;
         } else {
+            recyclePixelBuffer(decoder, std::move(pixels), false);
             return;
         }
         if (output.isValid) {
             const auto info = output.codecType == CodecVp9 ? PictureInfo{} : pictureInfo(handle, output);
             decoder.pictures.push_back({std::move(pixels), output, info});
+        } else {
+            recyclePixelBuffer(decoder, std::move(pixels), false);
         }
     }
 }
@@ -217,48 +315,71 @@ int APS5_VABI sceVdecswQueryDecoderMemoryInfo(const void* config, SceVideodec2::
 }
 
 int APS5_VABI sceVdecswCreateDecoder(const void* config, const SceVideodec2::DecoderMemoryInfo* memory, std::uint64_t* handle) {
-    if (handle == nullptr || memory == nullptr || memory->thisSize < sizeof(SceVideodec2::DecoderMemoryInfo) || memory->maxFrameBufferSize == 0) throw std::runtime_error("Vdecsw: invalid decoder creation arguments");
-    const auto result = sceVideodec2CreateDecoder_nid_postfix(static_cast<const SceVideodec2::DecoderConfigInfo*>(config), memory, handle);
+    SceVideodec2::DecoderMemoryInfo localMemory{};
+    if (handle == nullptr || memory == nullptr || !copyIn(&localMemory, memory, sizeof(localMemory)) ||
+        localMemory.thisSize < sizeof(SceVideodec2::DecoderMemoryInfo) || localMemory.maxFrameBufferSize == 0) {
+        throw std::runtime_error("Vdecsw: invalid decoder creation arguments");
+    }
+    std::uint64_t localHandle = 0;
+    const auto result = sceVideodec2CreateDecoder_nid_postfix(static_cast<const SceVideodec2::DecoderConfigInfo*>(config), &localMemory, &localHandle);
     if (result != 0) return result;
+    if (!copyOut(handle, &localHandle, sizeof(localHandle))) {
+        sceVideodec2DeleteDecoder_nid_postfix(localHandle);
+        throw std::runtime_error("Vdecsw: invalid decoder creation arguments");
+    }
     auto decoder = std::make_shared<Decoder>();
-    decoder->frameBytes = memory->maxFrameBufferSize;
+    decoder->frameBytes = localMemory.maxFrameBufferSize;
     std::lock_guard lock(decodersMutex);
-    decoders.emplace(*handle, std::move(decoder));
+    upsertEntry(decoders, localHandle, std::move(decoder));
     return 0;
 }
 
 int APS5_VABI sceVdecswDeleteDecoder(std::uint64_t handle) {
     {
         std::lock_guard lock(decodersMutex);
-        if (decoders.erase(handle) == 0) throw std::runtime_error("Vdecsw: invalid decoder handle");
+        bool erased = false;
+        for (std::size_t i = 0; i < decoders.size(); ++i) {
+            if (decoders[i].first == handle) {
+                if (i + 1 < decoders.size()) decoders[i] = std::move(decoders.back());
+                decoders.pop_back();
+                erased = true;
+                break;
+            }
+        }
+        if (!erased) throw std::runtime_error("Vdecsw: invalid decoder handle");
         std::erase_if(frameOwners, [handle](const auto& owner) { return owner.second == handle; });
     }
     return sceVideodec2DeleteDecoder_nid_postfix(handle);
 }
 
 int APS5_VABI sceVdecswSetDecodeInput(std::uint64_t handle, const SceVideodec2::InputData* input) {
-    if (input == nullptr || input->thisSize < sizeof(SceVideodec2::InputData)) throw std::runtime_error("Vdecsw: invalid decode input");
+    SceVideodec2::InputData localInput{};
+    if (input == nullptr || !copyIn(&localInput, input, sizeof(localInput)) || localInput.thisSize < sizeof(SceVideodec2::InputData)) throw std::runtime_error("Vdecsw: invalid decode input");
     const auto decoder = findDecoder(handle);
     std::lock_guard lock(decoder->mutex);
     if (decoder->finalized) throw std::runtime_error("Vdecsw: decode input after the sequence was finalized");
-    if (input->auData == nullptr || input->auSize == 0) throw std::runtime_error("Vdecsw: empty access unit");
-    if (input->auSize > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) throw std::runtime_error("Vdecsw: access unit too large");
-    decoder->inputs.push_back({*input, std::vector<std::uint8_t>(input->auData, input->auData + input->auSize)});
+    if (localInput.auData == nullptr || localInput.auSize == 0) throw std::runtime_error("Vdecsw: empty access unit");
+    if (localInput.auSize > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) throw std::runtime_error("Vdecsw: access unit too large");
+    std::vector<std::uint8_t> auData(localInput.auSize);
+    if (!copyIn(auData.data(), localInput.auData, auData.size())) throw std::runtime_error("Vdecsw: invalid decode input");
+    decoder->inputs.push_back({localInput, std::move(auData)});
     advance(handle, *decoder);
     return 0;
 }
 
 int APS5_VABI sceVdecswTrySyncDecodeInput(std::uint64_t handle, InputResult* result) {
-    if (result == nullptr || result->thisSize < sizeof(InputResult)) throw std::runtime_error("Vdecsw: invalid decode input result");
+    if (result == nullptr) throw std::runtime_error("Vdecsw: invalid decode input result");
+    InputResult local{readSize(result, "Vdecsw: invalid decode input result"), nullptr, 0, 0};
+    if (local.thisSize < sizeof(InputResult)) throw std::runtime_error("Vdecsw: invalid decode input result");
     const auto decoder = findDecoder(handle);
     std::lock_guard lock(decoder->mutex);
     advance(handle, *decoder);
-    result->decodedAu = nullptr;
-    result->outputFrameCount = 0;
-    result->reserved = 0;
     if (!decoder->consumed.empty()) {
-        result->decodedAu = decoder->consumed.front().au;
-        result->outputFrameCount = decoder->consumed.front().frames;
+        local.decodedAu = decoder->consumed.front().au;
+        local.outputFrameCount = decoder->consumed.front().frames;
+    }
+    if (!copyOut(result, &local, sizeof(local))) throw std::runtime_error("Vdecsw: invalid decode input result");
+    if (!decoder->consumed.empty()) {
         decoder->consumed.pop_front();
         return 0;
     }
@@ -274,15 +395,19 @@ int APS5_VABI sceVdecswSyncDecodeInput(std::uint64_t handle, InputResult* result
 }
 
 int APS5_VABI sceVdecswSetDecodeOutput(std::uint64_t handle, const FrameBuffer* frame) {
-    if (frame == nullptr || frame->thisSize < sizeof(FrameBuffer) || frame->frameBuffer == nullptr) throw std::runtime_error("Vdecsw: invalid decode output");
+    FrameBuffer localFrame{};
+    if (frame == nullptr || !copyIn(&localFrame, frame, sizeof(localFrame)) || localFrame.thisSize < sizeof(FrameBuffer) || localFrame.frameBuffer == nullptr) throw std::runtime_error("Vdecsw: invalid decode output");
     const auto decoder = findDecoder(handle);
     std::lock_guard lock(decoder->mutex);
-    decoder->outputs.push_back(*frame);
+    decoder->outputs.push_back(localFrame);
     return 0;
 }
 
 int APS5_VABI sceVdecswTrySyncDecodeOutput(std::uint64_t handle, OutputInfo* output) {
-    if (output == nullptr || output->thisSize < sizeof(OutputInfo)) throw std::runtime_error("Vdecsw: invalid decode output info");
+    if (output == nullptr) throw std::runtime_error("Vdecsw: invalid decode output info");
+    OutputInfo local{};
+    local.thisSize = readSize(output, "Vdecsw: invalid decode output info");
+    if (local.thisSize < sizeof(OutputInfo)) throw std::runtime_error("Vdecsw: invalid decode output info");
     const auto decoder = findDecoder(handle);
     std::lock_guard lock(decoder->mutex);
     advance(handle, *decoder);
@@ -290,34 +415,37 @@ int APS5_VABI sceVdecswTrySyncDecodeOutput(std::uint64_t handle, OutputInfo* out
     const bool ended = decoder->finalized && decoder->drained;
     if (decoder->pictures.size() < (ended ? 1u : 2u)) {
         if (!ended) return VdecswErrorOutputPending;
-        std::memset(reinterpret_cast<std::uint8_t*>(output) + sizeof(output->thisSize), 0, sizeof(OutputInfo) - sizeof(output->thisSize));
-        output->isLastFrame = true;
+        local.isLastFrame = true;
+        if (!copyOut(output, &local, sizeof(local))) throw std::runtime_error("Vdecsw: invalid decode output info");
         decoder->outputs.pop_front();
         return 0;
     }
     const auto target = decoder->outputs.front();
+    const auto& queued = decoder->pictures.front();
+    if (target.frameBufferSize < queued.output.frameBufferSize) throw std::runtime_error("Vdecsw: output buffer is smaller than the decoded picture");
+    if (!copyOut(target.frameBuffer, queued.pixels.data(), queued.output.frameBufferSize)) throw std::runtime_error("Vdecsw: invalid decode output");
+    local.isValid = true;
+    local.isLastFrame = ended && decoder->pictures.size() == 1;
+    local.isErrorFrame = queued.output.isErrorFrame;
+    local.pictureCount = queued.output.pictureCount;
+    local.codecType = queued.output.codecType;
+    local.frameWidth = queued.output.frameWidth;
+    local.framePitch = queued.output.framePitch;
+    local.frameHeight = queued.output.frameHeight;
+    local.isDiscardedFrame = false;
+    local.frameBuffer = target.frameBuffer;
+    local.frameBufferSize = queued.output.frameBufferSize;
+    local.frameFormat = queued.output.frameFormat;
+    local.framePitchInBytes = queued.output.framePitchInBytes;
+    if (!copyOut(output, &local, sizeof(local))) throw std::runtime_error("Vdecsw: invalid decode output info");
     auto picture = std::move(decoder->pictures.front());
     decoder->pictures.pop_front();
-    if (target.frameBufferSize < picture.output.frameBufferSize) throw std::runtime_error("Vdecsw: output buffer is smaller than the decoded picture");
-    std::memcpy(target.frameBuffer, picture.pixels.data(), picture.output.frameBufferSize);
     decoder->outputs.pop_front();
-    output->isValid = true;
-    output->isLastFrame = ended && decoder->pictures.empty();
-    output->isErrorFrame = picture.output.isErrorFrame;
-    output->pictureCount = picture.output.pictureCount;
-    output->codecType = picture.output.codecType;
-    output->frameWidth = picture.output.frameWidth;
-    output->framePitch = picture.output.framePitch;
-    output->frameHeight = picture.output.frameHeight;
-    output->isDiscardedFrame = false;
-    output->frameBuffer = target.frameBuffer;
-    output->frameBufferSize = picture.output.frameBufferSize;
-    output->frameFormat = picture.output.frameFormat;
-    output->framePitchInBytes = picture.output.framePitchInBytes;
-    if (picture.output.codecType == CodecVp9) decoder->deliveredVp9[target.frameBuffer] = vp9PictureInfo(handle, picture.output);
-    else decoder->delivered[target.frameBuffer] = picture.info;
+    recyclePixelBuffer(*decoder, std::move(picture.pixels), true);
+    if (picture.output.codecType == CodecVp9) upsertEntry(decoder->deliveredVp9, static_cast<const void*>(target.frameBuffer), vp9PictureInfo(handle, picture.output));
+    else upsertEntry(decoder->delivered, static_cast<const void*>(target.frameBuffer), picture.info);
     std::lock_guard owners(decodersMutex);
-    if (decoders.contains(handle)) frameOwners[target.frameBuffer] = handle;
+    if (findEntry(decoders, handle)) upsertEntry(frameOwners, static_cast<const void*>(target.frameBuffer), handle);
     return 0;
 }
 
@@ -331,25 +459,25 @@ int APS5_VABI sceVdecswSyncDecodeOutput(std::uint64_t handle, OutputInfo* output
 
 int APS5_VABI sceVdecswGetPictureInfo(const OutputInfo* output, void* first, void* second) {
     static_cast<void>(second);
-    if (output == nullptr || (output->thisSize | 8u) != sizeof(OutputInfo)) throw std::runtime_error("Vdecsw: invalid output info");
-    if (output->pictureCount == 0) return 0;
-    if (output->pictureCount > 1) throw std::runtime_error("Vdecsw: second field picture info is not implemented");
+    if (output == nullptr) throw std::runtime_error("Vdecsw: invalid output info");
+    const auto localOutput = readOutputInfo(output, "Vdecsw: invalid output info");
+    if ((localOutput.thisSize | 8u) != sizeof(OutputInfo)) throw std::runtime_error("Vdecsw: invalid output info");
+    if (localOutput.pictureCount == 0) return 0;
+    if (localOutput.pictureCount > 1) throw std::runtime_error("Vdecsw: second field picture info is not implemented");
     if (first == nullptr) return 0;
-    std::uint64_t size;
-    std::memcpy(&size, first, sizeof(size));
+    const auto size = readSize(first, "Vdecsw: invalid picture info");
     if (size < sizeof(size)) throw std::runtime_error("Vdecsw: picture info is smaller than its size field");
     const auto copy = [first, size](const auto& source) {
-        const auto bytes = std::min<std::uint64_t>(size, sizeof(source)) - sizeof(size);
-        std::memcpy(static_cast<std::uint8_t*>(first) + sizeof(size), reinterpret_cast<const std::uint8_t*>(&source) + sizeof(size), bytes);
+        writeInfo(first, size, &source, sizeof(source), "Vdecsw: invalid picture info");
     };
-    if (const auto decoder = frameOwner(output->frameBuffer)) {
+    if (const auto decoder = frameOwner(localOutput.frameBuffer)) {
         std::lock_guard lock(decoder->mutex);
-        if (const auto found = decoder->delivered.find(output->frameBuffer); found != decoder->delivered.end()) {
-            std::visit(copy, found->second);
+        if (const auto* found = findEntry(decoder->delivered, localOutput.frameBuffer)) {
+            std::visit(copy, *found);
             return 0;
         }
-        if (const auto found = decoder->deliveredVp9.find(output->frameBuffer); found != decoder->deliveredVp9.end()) {
-            copy(found->second);
+        if (const auto* found = findEntry(decoder->deliveredVp9, localOutput.frameBuffer)) {
+            copy(*found);
             return 0;
         }
     }
@@ -366,15 +494,17 @@ int APS5_VABI sceVdecswGetHevcPictureInfo(const OutputInfo* output, HevcPictureI
 }
 
 int APS5_VABI sceVdecswGetVp9PictureInfo(const OutputInfo* output, SceVideodec2::Vp9PictureInfo* picture) {
-    if (output == nullptr || picture == nullptr || picture->thisSize < sizeof(std::uint64_t)) throw std::runtime_error("Vdecsw: invalid argument pointer");
-    if (output->pictureCount > 1) throw std::runtime_error("Vdecsw: more than one VP9 picture info is not implemented");
-    if (output->pictureCount == 0) return 0;
-    if (const auto decoder = frameOwner(output->frameBuffer)) {
+    if (output == nullptr || picture == nullptr) throw std::runtime_error("Vdecsw: invalid argument pointer");
+    const auto size = readSize(picture, "Vdecsw: invalid argument pointer");
+    if (size < sizeof(std::uint64_t)) throw std::runtime_error("Vdecsw: invalid argument pointer");
+    const auto localOutput = readOutputInfo(output, "Vdecsw: invalid argument pointer");
+    if (localOutput.pictureCount > 1) throw std::runtime_error("Vdecsw: more than one VP9 picture info is not implemented");
+    if (localOutput.pictureCount == 0) return 0;
+    if (const auto decoder = frameOwner(localOutput.frameBuffer)) {
         std::lock_guard lock(decoder->mutex);
-        const auto found = decoder->deliveredVp9.find(output->frameBuffer);
-        if (found == decoder->deliveredVp9.end()) throw std::runtime_error("Vdecsw: VP9 picture info requested for a frame buffer no decoder returned");
-        const auto bytes = std::min<std::uint64_t>(picture->thisSize, sizeof(SceVideodec2::Vp9PictureInfo)) - sizeof(std::uint64_t);
-        std::memcpy(reinterpret_cast<std::uint8_t*>(picture) + sizeof(std::uint64_t), reinterpret_cast<const std::uint8_t*>(&found->second) + sizeof(std::uint64_t), bytes);
+        const auto* found = findEntry(decoder->deliveredVp9, localOutput.frameBuffer);
+        if (!found) throw std::runtime_error("Vdecsw: VP9 picture info requested for a frame buffer no decoder returned");
+        writeInfo(picture, size, found, sizeof(*found), "Vdecsw: invalid argument pointer");
         return 0;
     }
     throw std::runtime_error("Vdecsw: VP9 picture info requested for a frame buffer no decoder returned");
@@ -391,6 +521,9 @@ int APS5_VABI sceVdecswFinalizeDecodeSequence(std::uint64_t handle) {
 int APS5_VABI sceVdecswResetDecoder(std::uint64_t handle) {
     const auto decoder = findDecoder(handle);
     std::lock_guard lock(decoder->mutex);
+    for (auto& picture : decoder->pictures) {
+        recyclePixelBuffer(*decoder, std::move(picture.pixels), true);
+    }
     decoder->inputs.clear();
     decoder->consumed.clear();
     decoder->outputs.clear();

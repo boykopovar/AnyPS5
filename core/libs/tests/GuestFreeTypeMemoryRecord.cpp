@@ -1,4 +1,5 @@
 #include "prx/libSceFreeType/include/MemoryRecord.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -25,7 +26,7 @@ int main(int count, char** arguments) {
     const char* const newSymbol = patched ? "tCMhTh7h8D4" : "FT_New_Memory_nid_postfix";
     const char* const doneSymbol = patched ? "UTumVjeIQtg" : "FT_Done_Memory_nid_postfix";
 #ifdef _WIN32
-    const auto module = LoadLibraryW(std::filesystem::path(arguments[1]).c_str());
+    const auto module = LoadLibraryW(ArgumentPath(arguments, 1).c_str());
     Check(module != nullptr);
     const auto newAddress = GetProcAddress(module, newSymbol);
     const auto doneAddress = GetProcAddress(module, doneSymbol);
@@ -57,6 +58,18 @@ int main(int count, char** arguments) {
     Check(block != nullptr);
     for (int index = 0; index < 64; ++index) Check(block[index] == static_cast<unsigned char>(index));
     memory->free(memory, block);
+
+    unsigned char* odd = static_cast<unsigned char*>(memory->realloc(memory, 0, 37, nullptr));
+    Check(odd != nullptr);
+    for (int index = 0; index < 37; ++index) odd[index] = static_cast<unsigned char>(index + 1);
+    odd = static_cast<unsigned char*>(memory->realloc(memory, 37, 91, odd));
+    Check(odd != nullptr);
+    for (int index = 0; index < 37; ++index) Check(odd[index] == static_cast<unsigned char>(index + 1));
+    for (int index = 37; index < 91; ++index) odd[index] = static_cast<unsigned char>(index + 1);
+    odd = static_cast<unsigned char*>(memory->realloc(memory, 91, 23, odd));
+    Check(odd != nullptr);
+    for (int index = 0; index < 23; ++index) Check(odd[index] == static_cast<unsigned char>(index + 1));
+    memory->free(memory, odd);
 
     destroy(memory);
     destroy(nullptr);

@@ -2,12 +2,17 @@
 #include "prx/libSceAgc/Command/include/Packet.hpp"
 
 #include <algorithm>
+#include <array>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace Agc::Command {
@@ -39,7 +44,178 @@ std::uint32_t Header(std::uint32_t opcode, std::uint32_t count, std::uint32_t fl
 
 namespace {
 
-std::uint32_t available(const CommandBuffer& buffer, const char* function) {
+template <typename T, std::size_t N>
+class SmallSnapshot {
+public:
+    explicit SmallSnapshot(std::size_t expected = 0) {
+        if (expected > N) {
+            heap_.reserve(expected);
+            spilled_ = true;
+        }
+    }
+
+    void push(const T& value) {
+        if (!spilled_ && size_ < N) {
+            local_[size_++] = value;
+            return;
+        }
+        if (!spilled_) {
+            heap_.assign(local_.begin(), local_.begin() + size_);
+            spilled_ = true;
+        }
+        heap_.push_back(value);
+        size_ = heap_.size();
+    }
+
+    void assign(const T* source, std::size_t count) {
+        if (count > N) {
+            heap_.resize(count);
+            spilled_ = true;
+            size_ = count;
+            std::memcpy(heap_.data(), source, count * sizeof(T));
+            return;
+        }
+        size_ = count;
+        std::memcpy(local_.data(), source, count * sizeof(T));
+    }
+
+    const T* data() const { return spilled_ ? heap_.data() : local_.data(); }
+    const T& operator[](std::size_t index) const { return data()[index]; }
+    std::size_t size() const { return size_; }
+
+private:
+    std::array<T, N> local_;
+    std::vector<T> heap_;
+    std::size_t size_ = 0;
+    bool spilled_ = false;
+};
+
+std::uint32_t* StoreRegisterRange(CommandBuffer* buffer, std::uint32_t opcode, std::uint32_t offset, const std::uint32_t* values, std::uint32_t count, const char* function) {
+    auto* packet = Allocate(buffer, count + 2u, function);
+    packet[0] = Header(opcode, count + 2u);
+    packet[1] = offset;
+    if (values != nullptr) std::copy(values, values + count, packet + 2);
+    return packet;
+}
+
+struct Allocating {
+    const CommandBuffer* buffer;
+    std::thread::id thread;
+    std::uint32_t depth;
+};
+
+struct AllocationStripe {
+    std::mutex mutex;
+    std::condition_variable available;
+    std::vector<Allocating> allocating;
+
+    std::vector<Allocating>::iterator find(const CommandBuffer* buffer) {
+        return std::find_if(allocating.begin(), allocating.end(), [buffer](const Allocating& entry) { return entry.buffer == buffer; });
+    }
+
+    void wait(std::unique_lock<std::mutex>& lock, const CommandBuffer* buffer) {
+        available.wait(lock, [&] {
+            const auto entry = find(buffer);
+            return entry == allocating.end() || entry->thread == std::this_thread::get_id();
+        });
+    }
+
+    void enter(const CommandBuffer* buffer) {
+        if (const auto entry = find(buffer); entry != allocating.end()) {
+            ++entry->depth;
+        } else {
+            allocating.push_back({buffer, std::this_thread::get_id(), 1});
+        }
+    }
+
+    void leave(const CommandBuffer* buffer) {
+        const auto entry = find(buffer);
+        if (--entry->depth == 0) {
+            allocating.erase(entry);
+            available.notify_all();
+        }
+    }
+};
+
+AllocationStripe& allocationStripe(const CommandBuffer* buffer) {
+    static std::array<AllocationStripe, 64> stripes;
+    return stripes[(reinterpret_cast<std::uintptr_t>(buffer) >> 4u) % stripes.size()];
+}
+
+class GrowScope {
+public:
+    GrowScope(AllocationStripe& stripe, std::unique_lock<std::mutex>& lock, const CommandBuffer* buffer) : stripe(stripe), lock(lock), buffer(buffer) {
+        stripe.enter(buffer);
+        lock.unlock();
+    }
+
+    ~GrowScope() {
+        lock.lock();
+        stripe.leave(buffer);
+    }
+
+    GrowScope(const GrowScope&) = delete;
+    GrowScope& operator=(const GrowScope&) = delete;
+
+private:
+    AllocationStripe& stripe;
+    std::unique_lock<std::mutex>& lock;
+    const CommandBuffer* buffer;
+};
+
+const char* reserveWords(CommandBuffer* buffer, std::uint32_t count, const char* function,
+                         AllocationStripe& stripe, std::unique_lock<std::mutex>& lock) {
+    if (AvailableWords(*buffer, function) >= count) return nullptr;
+    if (buffer->callback == nullptr) return "command buffer exhausted";
+    if (count > std::numeric_limits<std::uint32_t>::max() - buffer->reserved_dw) return "command buffer allocation overflow";
+    bool grew;
+    {
+        const GrowScope growing(stripe, lock, buffer);
+        grew = buffer->callback(buffer, count + buffer->reserved_dw, buffer->user_data);
+    }
+    if (!grew) return "command buffer allocation callback failed";
+    if (AvailableWords(*buffer, function) < count) return "command buffer allocation callback returned insufficient space";
+    return nullptr;
+}
+
+std::uint32_t* advanceCommandCursor(CommandBuffer* buffer, std::uint32_t count) {
+    auto* result = buffer->cursor_up;
+    AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(result), static_cast<std::size_t>(count) * sizeof(std::uint32_t));
+    buffer->cursor_up += count;
+    return result;
+}
+
+std::uint32_t* allocatePacket(CommandBuffer* buffer, std::uint32_t count, const char* function, bool allowFailure) {
+    Require(buffer != nullptr && count != 0, function, "null command buffer or empty allocation");
+    auto& stripe = allocationStripe(buffer);
+    std::unique_lock serialized(stripe.mutex);
+    stripe.wait(serialized, buffer);
+    if (const auto* failure = reserveWords(buffer, count, function, stripe, serialized)) {
+        Require(allowFailure, function, failure);
+        return nullptr;
+    }
+    auto* result = buffer->cursor_up;
+    AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(result), static_cast<std::size_t>(count) * sizeof(std::uint32_t));
+    buffer->cursor_up += count;
+    return result;
+}
+
+}
+
+CommandBufferAllocationScope::CommandBufferAllocationScope(const CommandBuffer* buffer) : buffer(buffer) {
+    auto& stripe = allocationStripe(buffer);
+    std::unique_lock lock(stripe.mutex);
+    stripe.wait(lock, buffer);
+    stripe.enter(buffer);
+}
+
+CommandBufferAllocationScope::~CommandBufferAllocationScope() {
+    auto& stripe = allocationStripe(buffer);
+    std::lock_guard lock(stripe.mutex);
+    stripe.leave(buffer);
+}
+
+std::uint32_t AvailableWords(const CommandBuffer& buffer, const char* function) {
     const auto bottom = reinterpret_cast<std::uintptr_t>(buffer.bottom);
     const auto top = reinterpret_cast<std::uintptr_t>(buffer.top);
     const auto up = reinterpret_cast<std::uintptr_t>(buffer.cursor_up);
@@ -53,24 +229,39 @@ std::uint32_t available(const CommandBuffer& buffer, const char* function) {
     return static_cast<std::uint32_t>(count - buffer.reserved_dw);
 }
 
-}
-
 void Reserve(CommandBuffer* buffer, std::uint32_t count, const char* function) {
     Require(buffer != nullptr && count != 0, function, "null command buffer or empty allocation");
-    if (available(*buffer, function) < count) {
-        Require(buffer->callback != nullptr, function, "command buffer exhausted");
-        Require(count <= std::numeric_limits<std::uint32_t>::max() - buffer->reserved_dw, function, "command buffer allocation overflow");
-        Require(buffer->callback(buffer, count + buffer->reserved_dw, buffer->user_data), function, "command buffer allocation callback failed");
-        Require(available(*buffer, function) >= count, function, "command buffer allocation callback returned insufficient space");
-    }
+    auto& stripe = allocationStripe(buffer);
+    std::unique_lock serialized(stripe.mutex);
+    stripe.wait(serialized, buffer);
+    const auto* failure = reserveWords(buffer, count, function, stripe, serialized);
+    Require(failure == nullptr, function, failure);
 }
 
 std::uint32_t* Allocate(CommandBuffer* buffer, std::uint32_t count, const char* function) {
-    Reserve(buffer, count, function);
-    auto* result = buffer->cursor_up;
-    AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(result), static_cast<std::size_t>(count) * sizeof(std::uint32_t));
-    buffer->cursor_up += count;
-    return result;
+    return allocatePacket(buffer, count, function, false);
+}
+
+std::uint32_t* TryAllocate(CommandBuffer* buffer, std::uint32_t count, const char* function) {
+    return allocatePacket(buffer, count, function, true);
+}
+
+std::uint32_t* TryAllocateQueuePacket(CommandBuffer* buffer, std::uint32_t required, std::uint32_t count, const char* function) {
+    Require(buffer != nullptr && count != 0, function, "null command buffer or empty allocation");
+    Require(required >= count, function, "packet exceeds its required capacity");
+    auto& stripe = allocationStripe(buffer);
+    std::unique_lock serialized(stripe.mutex);
+    stripe.wait(serialized, buffer);
+    if (AvailableWords(*buffer, function) < required) {
+        Require(buffer->callback != nullptr, function, "command buffer exhausted");
+        if (required > std::numeric_limits<std::uint32_t>::max() - buffer->reserved_dw) return nullptr;
+        {
+            const GrowScope growing(stripe, serialized, buffer);
+            buffer->callback(buffer, required + buffer->reserved_dw, buffer->user_data);
+        }
+        if (AvailableWords(*buffer, function) < required) return nullptr;
+    }
+    return advanceCommandCursor(buffer, count);
 }
 
 std::uint32_t* Emit(CommandBuffer* buffer, std::uint32_t opcode, std::initializer_list<std::uint32_t> payload, const char* function) {
@@ -85,7 +276,7 @@ std::uint32_t* Emit(CommandBuffer* buffer, std::uint32_t opcode, std::initialize
 
 void ValidatePacket(const std::uint32_t* packet, std::uint32_t opcode, std::uint32_t count, const char* function) {
     CheckAddress(reinterpret_cast<std::uintptr_t>(packet), 4, function);
-    Require(packet[0] == Header(opcode, count), function, "unexpected packet type, size or flags");
+    Require((packet[0] & ~PredicatedHeaderFlag) == Header(opcode, count), function, "unexpected packet type, size or flags");
 }
 
 std::uint32_t* WriteNop(CommandBuffer* buffer, std::uint32_t count, const char* function) {
@@ -98,16 +289,11 @@ std::uint32_t* WriteNop(CommandBuffer* buffer, std::uint32_t count, const char* 
 
 std::uint32_t* WriteRegisterRange(CommandBuffer* buffer, std::uint32_t opcode, std::uint32_t offset, const std::uint32_t* values, std::uint32_t count, const char* function) {
     Require(count != 0 && count <= 0x3fffu && offset <= 0xffffu && count <= 0x10000u - offset, function, "invalid register range");
-    std::vector<std::uint32_t> snapshot;
+    SmallSnapshot<std::uint32_t, 64> snapshot;
     if (values != nullptr) {
-        snapshot.resize(count);
-        std::memcpy(snapshot.data(), values, static_cast<std::size_t>(count) * sizeof(std::uint32_t));
+        snapshot.assign(values, count);
     }
-    auto* packet = Allocate(buffer, count + 2u, function);
-    packet[0] = Header(opcode, count + 2u);
-    packet[1] = offset;
-    std::copy(snapshot.begin(), snapshot.end(), packet + 2);
-    return packet;
+    return StoreRegisterRange(buffer, opcode, offset, values != nullptr ? snapshot.data() : nullptr, count, function);
 }
 
 std::uint32_t* WriteRegisters(CommandBuffer* buffer, std::uint32_t opcode, const volatile ShaderRegister* registers, std::uint32_t count, bool snapshotAll, const char* function) {
@@ -122,27 +308,26 @@ std::uint32_t* WriteRegisters(CommandBuffer* buffer, std::uint32_t opcode, const
         std::memcpy(&entry, bytes + static_cast<std::size_t>(index) * sizeof(ShaderRegister), sizeof(entry));
         return entry;
     };
-    std::vector<ShaderRegister> snapshot;
+    SmallSnapshot<ShaderRegister, 32> snapshot(snapshotAll ? count : 0u);
     if (snapshotAll) {
-        snapshot.reserve(count);
         for (std::uint32_t i = 0; i < count; ++i) {
-            snapshot.push_back(entryAt(i));
-            CheckBits(snapshot.back().offset, 0xffffu, function);
+            snapshot.push(entryAt(i));
         }
     }
-    const auto offsetAt = [&](std::uint32_t index) { return snapshotAll ? snapshot[index].offset : entryAt(index).offset; };
+    const auto offsetAt = [&](std::uint32_t index) { return (snapshotAll ? snapshot[index].offset : entryAt(index).offset) & 0xffffu; };
     const auto valueAt = [&](std::uint32_t index) { return snapshotAll ? snapshot[index].value : entryAt(index).value; };
     std::uint32_t* first = nullptr;
     std::uint32_t index = 0;
     while (index < count) {
         const auto offset = offsetAt(index);
-        CheckBits(offset, 0xffffu, function);
-        std::vector<std::uint32_t> values{valueAt(index++)};
+        SmallSnapshot<std::uint32_t, 64> values;
+        values.push(valueAt(index++));
         while (index < count && offsetAt(index) == offset + values.size() && values.size() < 0x3fffu) {
-            CheckBits(offsetAt(index), 0xffffu, function);
-            values.push_back(valueAt(index++));
+            values.push(valueAt(index++));
         }
-        auto* packet = WriteRegisterRange(buffer, opcode, offset, values.data(), static_cast<std::uint32_t>(values.size()), function);
+        const auto runLength = static_cast<std::uint32_t>(values.size());
+        Require(offset <= 0xffffu && runLength <= 0x10000u - offset, function, "invalid register range");
+        auto* packet = StoreRegisterRange(buffer, opcode, offset, values.data(), runLength, function);
         if (first == nullptr) {
             first = packet;
         }
@@ -152,9 +337,8 @@ std::uint32_t* WriteRegisters(CommandBuffer* buffer, std::uint32_t opcode, const
 
 std::uint32_t* WriteIndirectRegisters(CommandBuffer* buffer, std::uint32_t opcode, const volatile ShaderRegister* registers, std::uint32_t count, const char* function) {
     const auto address = reinterpret_cast<std::uintptr_t>(registers);
-    if (address != 0 || count != 0) CheckAddress(address, 4, function);
-    CheckBits(count, 0x3fffu, function);
-    return Emit(buffer, opcode, {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 0x80000000u, count}, function);
+    Require(address != 0 || count == 0, function, "null register list with a count");
+    return Emit(buffer, opcode, {static_cast<std::uint32_t>(address) & ~3u, static_cast<std::uint32_t>(address >> 32u), 0x80000000u, count & 0x3fffu}, function);
 }
 
 void PatchIndirectAddress(std::uint32_t* packet, std::uint32_t opcode, const volatile ShaderRegister* registers, const char* function) {

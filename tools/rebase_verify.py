@@ -1,17 +1,22 @@
 import argparse
+import codecs
 import collections
+import functools
+import re
 import subprocess
 import sys
 from pathlib import Path
 
-CANDIDATES = ("upstream/main", "origin/main", "main")
+CANDIDATES = ("refs/remotes/upstream/main", "refs/remotes/origin/main", "refs/heads/main")
+NO_NEWLINE = "\\ No newline at end of file"
 
 
-def git(root, *arguments):
+def git(root, *arguments, raw=False):
     result = subprocess.run(["git", "-C", str(root), "-c", "core.quotePath=false", *arguments],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace")
+                            capture_output=True, encoding=None if raw else "utf-8", errors=None if raw else "replace")
     if result.returncode:
-        raise RuntimeError(f"git {' '.join(arguments[:2])} failed: {result.stderr.strip()}")
+        stderr = result.stderr.decode("utf-8", "replace") if raw else result.stderr
+        raise RuntimeError(f"git {' '.join(arguments[:2])} failed: {stderr.strip()}")
     return result.stdout
 
 
@@ -19,63 +24,218 @@ def default_onto(root, name=None):
     if name:
         return name
     for candidate in CANDIDATES:
-        if subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}"],
-                          capture_output=True).returncode == 0:
+        found = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{candidate}^0"],
+                               capture_output=True, encoding="utf-8", errors="replace")
+        if found.returncode == 0:
             return candidate
+        if found.returncode != 1:
+            detail = found.stderr.strip() or f"exit status {found.returncode}"
+            raise ValueError(f"{root}: Git could not resolve the base branch: {detail}")
     raise ValueError(f"no base branch found ({', '.join(CANDIDATES)}); fetch the upstream remote or pass --onto")
 
 
 def people(root, base, tip):
-    lines = git(root, "log", "--format=%an <%ae>%x1f%s", f"{base}..{tip}").splitlines()
-    return collections.Counter(line for line in lines if line)
+    lines = git(root, "log", "--no-merges", "--no-show-signature", "--format=%an <%ae>%x1f%s", f"{base}..{tip}", "--", raw=True).split(b"\n")
+    return collections.Counter(line.decode("utf-8", "surrogateescape") for line in lines if line)
 
 
-def commits(root, base, tip):
-    return len(git(root, "rev-list", f"{base}..{tip}").split())
+def patch_path(header, prefix):
+    path = header[4:].removesuffix("\t")
+    if path.startswith('"') and path.endswith('"'):
+        path = codecs.escape_decode(path[1:-1].encode("utf-8", "surrogateescape"))[0].decode("utf-8", "surrogateescape")
+    return path[len(prefix):] if path.startswith(prefix) else None
 
 
-def added(root, base, tip):
-    found = collections.defaultdict(collections.Counter)
-    path, header = None, False
-    for line in git(root, "diff", "-U0", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
-                    "--src-prefix=a/", "--dst-prefix=b/", base, tip).splitlines():
+def diff_lines(root, base, tip):
+    added = collections.defaultdict(collections.Counter)
+    deleted = collections.defaultdict(collections.Counter)
+    positions = collections.defaultdict(lambda: collections.defaultdict(list))
+    old_path, new_path, in_hunk = None, None, False
+    old_line = 0
+    diff = git(root, "diff", "-U0", "--no-renames", "--no-relative", "--no-color", "--no-ext-diff", "--no-textconv",
+               "--ignore-submodules=none", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/",
+               "--output-indicator-new=+", "--output-indicator-old=-", "--output-indicator-context= ",
+               base, tip, "--", raw=True)
+    lines = diff.decode("utf-8", "surrogateescape").split("\n")
+    for index, line in enumerate(lines):
         if line.startswith("diff --git "):
-            path, header = None, True
-        elif header and line.startswith("+++ "):
-            path = line[6:] if line.startswith("+++ b/") else None
-            header = False
+            old_path, new_path, in_hunk = None, None, False
+        elif not in_hunk and line.startswith("--- "):
+            old_path = patch_path(line, "a/")
+        elif not in_hunk and line.startswith("+++ "):
+            new_path = patch_path(line, "b/")
         elif line.startswith("@@"):
-            header = False
-        elif line.startswith("+") and path is not None:
-            found[path][line[1:]] += 1
-    return found
+            in_hunk = True
+            header = re.match(r"@@ -(\d+)(?:,\d+)? ", line)
+            old_line = int(header.group(1)) if header else 0
+        elif in_hunk and line.startswith("+") and new_path is not None:
+            text = line[1:]
+            if lines[index + 1:index + 2] == [NO_NEWLINE]:
+                text += "\n" + NO_NEWLINE
+            added[new_path][text] += 1
+        elif in_hunk and line.startswith(" ") and old_path is not None:
+            old_line += 1
+        elif in_hunk and line.startswith("-") and old_path is not None:
+            text = line[1:]
+            deleted[old_path][text] += 1
+            if old_line:
+                positions[old_path][text].append(old_line)
+            old_line += 1
+    return added, deleted, positions
 
 
-def differences(old, new):
+def changed_lines(root, base, tip):
+    added, deleted, _ = diff_lines(root, base, tip)
+    return added, deleted
+
+
+def differences(old, new, deleted=False):
     problems = []
     for path in sorted(set(old) | set(new)):
         before, after = old.get(path, collections.Counter()), new.get(path, collections.Counter())
         for text, count in sorted((before - after).items()):
-            problems.append(f"{path}: an added line is missing ({count}x): {text[:100]}")
+            description = "a deleted line is missing" if deleted else "an added line is missing"
+            problems.append(f"{path}: {description} ({count}x): {shown(text)}")
         for text, count in sorted((after - before).items()):
-            problems.append(f"{path}: a line is added that the branch did not add ({count}x): {text[:100]}")
+            description = "a line is deleted that the branch did not delete" if deleted else "a line is added that the branch did not add"
+            problems.append(f"{path}: {description} ({count}x): {shown(text)}")
     return problems
 
 
-def verify(root, old, new, onto):
-    old_base = git(root, "merge-base", old, onto).strip()
+def text_only(lines):
+    return collections.Counter(text.partition("\n")[0] for text in lines.elements())
+
+
+def shown(text):
+    text, unterminated, _ = text.partition("\n")
+    return text[:100].replace("\r", "\\r") + (" (no newline at end of file)" if unterminated else "")
+
+
+Change = collections.namedtuple("Change", "old_mode new_mode old_blob new_blob binary")
+
+
+def changed_files(root, base, tip):
+    fields = iter(git(root, "diff", "--raw", "--numstat", "-z", "--no-abbrev", "--no-renames", "--no-relative",
+                      "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--submodule=short",
+                      base, tip, "--", raw=True).split(b"\0"))
+    files = {}
+    for field in fields:
+        if field.startswith(b":"):
+            old_mode, new_mode, old_blob, new_blob = field[1:].split()[:4]
+            files[next(fields)] = Change(old_mode.decode("ascii"), new_mode.decode("ascii"), old_blob, new_blob, False)
+        elif field:
+            added, deleted, path = field.split(b"\t", 2)
+            if added == deleted == b"-":
+                files[path] = files[path]._replace(binary=True)
+    return files
+
+
+def changed_modes(files):
+    return {path: (change.old_mode, change.new_mode) for path, change in files.items() if change.old_mode != change.new_mode}
+
+
+def mode_differences(files, old_base, old, new_base, new):
+    old_modes = changed_modes(files(old_base, old))
+    new_modes = changed_modes(files(new_base, new))
+    upstream_modes = changed_modes(files(old_base, new_base)) if old_modes and old_base != new_base else {}
     problems = []
-    if people(root, old_base, old) != people(root, onto, new):
+    for path in sorted(old_modes.keys() | new_modes.keys()):
+        if path in old_modes:
+            before, expected = old_modes[path]
+            base_mode = upstream_modes.get(path, (before, before))[1]
+            actual = new_modes.get(path, (base_mode, base_mode))[1]
+        else:
+            expected, actual = new_modes[path]
+        if expected != actual:
+            name = path.decode("utf-8", "backslashreplace")
+            problems.append(f"{name}: file mode {actual}, expected {expected}")
+    return problems
+
+
+def changed_blobs(files):
+    return {path: (change.old_blob, change.new_blob) for path, change in files.items()}
+
+
+def binary_differences(files, old_base, old, new_base, new):
+    paths = {path for base, tip in ((old_base, old), (new_base, new)) for path, change in files(base, tip).items() if change.binary}
+    if not paths:
+        return []
+    original = changed_blobs(files(old_base, old))
+    rebased = changed_blobs(files(new_base, new))
+    upstream = changed_blobs(files(old_base, new_base)) if old_base != new_base else {}
+    problems = []
+    for path in sorted(paths):
+        name = path.decode("utf-8", "backslashreplace")
+        if path not in original:
+            problems.append(f"{name}: new binary change requires manual review")
+            continue
+        before, expected = original[path]
+        new_base_blob = upstream[path][1] if path in upstream else before
+        actual = rebased[path][1] if path in rebased else new_base_blob
+        if actual != expected:
+            problems.append(f"{name}: binary content differs; manual review required")
+    return problems
+
+
+def unchanged_base_content_differences(files, old_base, old, new_base, new):
+    original = changed_blobs(files(old_base, old))
+    rebased = changed_blobs(files(new_base, new))
+    problems = []
+    for path in sorted(original.keys() & rebased.keys()):
+        before, expected = original[path]
+        after, actual = rebased[path]
+        if before == after and expected != actual:
+            name = path.decode("utf-8", "backslashreplace")
+            problems.append(f"{name}: rebased content differs although the base content is unchanged")
+    return problems
+
+
+def expected_deletions(deleted, positions, upstream_added, upstream_deleted, upstream_positions):
+    expected = {}
+    for path, lines in deleted.items():
+        upstream = upstream_deleted.get(path, collections.Counter()) - text_only(upstream_added.get(path, collections.Counter()))
+        branch_positions = positions.get(path, {})
+        credited_positions = upstream_positions.get(path, {})
+        remaining = collections.Counter()
+        for text, count in lines.items():
+            credits = min(count, upstream.get(text, 0),
+                          len(set(branch_positions.get(text, ())) & set(credited_positions.get(text, ()))))
+            if count > credits:
+                remaining[text] = count - credits
+        expected[path] = remaining
+    return expected
+
+
+def verify(root, old, new, onto):
+    old, new, onto_commit = (git(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^0").strip()
+                             for ref in (old, new, onto))
+    old_base = git(root, "merge-base", old, onto_commit).strip()
+    new_base = git(root, "merge-base", new, onto_commit).strip()
+    problems = []
+    old_people, new_people = people(root, old_base, old), people(root, new_base, new)
+    if old_people != new_people:
         problems.append("authors or subjects differ between the old and the new commits")
-    count_old, count_new = commits(root, old_base, old), commits(root, onto, new)
+    count_old, count_new = sum(old_people.values()), sum(new_people.values())
     if count_old != count_new:
         problems.append(f"the branch has {count_new} commits on {onto}, and had {count_old} on its old base")
-    problems += differences(added(root, old_base, old), added(root, onto, new))
+    old_added, old_deleted, old_positions = diff_lines(root, old_base, old)
+    new_added, new_deleted, _ = diff_lines(root, new_base, new)
+    problems += differences(old_added, new_added)
+    upstream_added, upstream_deleted, upstream_positions = diff_lines(root, old_base, new_base) if old_deleted else ({}, {}, {})
+    problems += differences(expected_deletions(old_deleted, old_positions, upstream_added, upstream_deleted, upstream_positions), new_deleted, deleted=True)
+    files = functools.cache(functools.partial(changed_files, root))
+    problems += mode_differences(files, old_base, old, new_base, new)
+    problems += binary_differences(files, old_base, old, new_base, new)
+    if not problems:
+        problems += unchanged_base_content_differences(files, old_base, old, new_base, new)
     return old_base, count_old, count_new, problems
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="check that a rebased branch kept every added line, its authors and its commits")
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    parser = argparse.ArgumentParser(description="check that a rebased branch kept its added and deleted lines, Git-classified binary contents, file modes, authors and commits")
     parser.add_argument("old", help="the branch or commit before the rebase")
     parser.add_argument("new", help="the branch or commit after the rebase")
     parser.add_argument("--onto", help="the branch the new commits sit on (default: upstream/main, then origin/main, then main)")
@@ -84,15 +244,15 @@ def main(argv=None):
     try:
         onto = default_onto(args.repo, args.onto)
         old_base, count_old, count_new, problems = verify(args.repo, args.old, args.new, onto)
-    except (RuntimeError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError) as error:
         parser.error(str(error))
     print(f"{args.new} rebases {args.old} onto {onto} (old base {old_base[:10]}): {count_old} commits before, {count_new} after")
     for problem in problems:
         print(f"error: {problem}")
     if problems:
-        print(f"{len(problems)} difference(s): the rebase changed something other than conflict resolution")
+        print(f"{len(problems)} difference(s) require review")
         return 1
-    print("all added lines, authors and commits are kept")
+    print("all added and deleted lines, Git-classified binary contents, file modes, authors and commits are kept")
     return 0
 
 

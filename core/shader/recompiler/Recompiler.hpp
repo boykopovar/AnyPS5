@@ -2,7 +2,9 @@
 #define CORE_SHADER_RECOMPILIER_INCLUDE_SHADER_RECOMPILIER_RECOMPILER_HPP
 
 #include "RuntimeAbi.hpp"
+#include "BindlessImageAbi.hpp"
 #include "PipelineSpecialization.hpp"
+#include "ImageOverwrite.hpp"
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
 #include <algorithm>
 #include <array>
@@ -12,13 +14,16 @@
 #include <cstdint>
 #include <initializer_list>
 #include <iterator>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <ranges>
 #include <stdexcept>
 #include <functional>
 #include <utility>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -136,8 +141,25 @@ enum class ColorExportPacking : std::uint8_t {
     Unorm4_4_4_4,
     Uint,
     UintClamp8,
-    UintClamp16
+    UintClamp16,
+    UintMask8,
+    UintMask16,
+    UintClamp10_10_10_2,
+    UintMask10_10_10_2,
+    Sint,
+    Unorm4_4_4_4Truncated,
+    UnormTruncated8,
+    UnormTruncated16,
+    UnormTruncated10_10_10_2,
+    UnormTruncated5_6_5,
+    UnormTruncated5_5_5_1
 };
+
+inline constexpr auto LastColorExportPacking = ColorExportPacking::UnormTruncated5_5_5_1;
+
+constexpr bool TruncatesUnorm(ColorExportPacking packing) {
+    return packing >= ColorExportPacking::UnormTruncated8 && packing <= LastColorExportPacking;
+}
 
 enum class RasterPrimitive : std::uint8_t {
     Point,
@@ -205,6 +227,12 @@ struct TargetMerge {
     bool operator==(const TargetMerge&) const = default;
 };
 
+enum class SingleSampleDither : std::uint8_t {
+    None,
+    E701,
+    Rounded18701
+};
+
 struct ShaderPixelStageInfo {
     std::uint32_t interpolatorCount;
     std::array<std::uint32_t, 32> interpolatorSettings;
@@ -242,6 +270,7 @@ struct ShaderPixelStageInfo {
     bool layerExported = false;
     bool ditheredAlphaToCoverage = false;
     std::uint8_t ditheredAlphaSamples = 8;
+    SingleSampleDither singleSampleDither = SingleSampleDither::None;
     std::uint8_t quadPixelMask = 0xf;
     std::array<std::uint16_t, 4> quadSampleMask{0xffffu, 0xffffu, 0xffffu, 0xffffu};
     std::uint32_t reversedBlend = 0;
@@ -288,10 +317,13 @@ struct ShaderFloatMode {
     bool operator==(const ShaderFloatMode&) const = default;
 };
 
+inline constexpr std::uint32_t InterpolationFlushResult32 = 0x80u;
+inline constexpr std::uint32_t InterpolationFlushResult16 = 0x100u;
 inline constexpr std::uint32_t InterpolationQuiet = 1u;
 inline constexpr std::uint32_t InterpolationFlush32 = 2u;
 inline constexpr std::uint32_t InterpolationFlush16 = 4u;
 inline constexpr std::uint32_t InterpolationRound16Shift = 3u;
+inline constexpr std::uint32_t InterpolationRound32Shift = 5u;
 
 struct GuestContext {
     std::uint32_t waveSize;
@@ -303,6 +335,7 @@ struct GuestContext {
     MemoryRegionView memory;
     std::optional<ShaderFloatMode> floatMode;
     std::span<const std::uint32_t> linkedCallFallbacks;
+    std::span<const std::uint32_t> splitState;
     bool convertedSamples = false;
     bool layerRowSamples = false;
 };
@@ -336,6 +369,36 @@ struct TessellationTargetLimits {
     std::uint32_t maxEvaluationOutputComponents;
 };
 
+struct DescriptorTargetLimits {
+    std::uint32_t stageResources = 0;
+    std::uint32_t stageStorageBuffers = 0;
+    std::uint32_t stageSampledImages = 0;
+    std::uint32_t stageStorageImages = 0;
+    std::uint32_t stageSamplers = 0;
+    std::uint32_t setStorageBuffers = 0;
+    std::uint32_t setSampledImages = 0;
+    std::uint32_t setStorageImages = 0;
+    std::uint32_t setSamplers = 0;
+    std::uint32_t imageTable = 0;
+    std::uint32_t storageTable = 0;
+    std::uint32_t samplerTable = 0;
+    std::uint32_t heapSamplers = 0;
+    std::uint32_t heapSampledImages = 0;
+    std::uint32_t heapStorageImages = 0;
+    std::uint32_t afterBindStageResources = 0;
+    std::uint32_t afterBindStageStorageBuffers = 0;
+    std::uint32_t afterBindStageSampledImages = 0;
+    std::uint32_t afterBindStageStorageImages = 0;
+    std::uint32_t afterBindStageSamplers = 0;
+    std::uint32_t afterBindSetStorageBuffers = 0;
+    std::uint32_t afterBindSetSampledImages = 0;
+    std::uint32_t afterBindSetStorageImages = 0;
+    std::uint32_t afterBindSetSamplers = 0;
+    std::uint64_t missingPlaceholderHeaps = 0;
+
+    bool operator==(const DescriptorTargetLimits& other) const = default;
+};
+
 struct SpirvTarget {
     std::uint32_t vulkanVersion;
     std::uint32_t spirvVersion;
@@ -354,6 +417,7 @@ struct SpirvTarget {
     bool featureDigestSealed = false;
     bool nonConstantImageOffsets = false;
     std::uint32_t srgbDecodeFormats = 0;
+    std::array<std::uint64_t, 2> storageReadFormats{};
     std::uint32_t maxImageArrayLayers = 0;
     bool narrowSubgroupClock = false;
     bool fixedPushSlots = false;
@@ -362,8 +426,13 @@ struct SpirvTarget {
     std::uint32_t registrationWordLimit = 200000u;
     bool vertexSubgroups = true;
     bool tessellationEvaluationSubgroups = true;
+    bool pixelWave32Subgroups = false;
     bool float16DenormPreserve = false;
+    bool coupledF16F64Denorms = false;
     bool spannedWaves = false;
+    bool spannedAnySubgroup = false;
+    bool windowSelects = false;
+    bool splitWaveGroups = false;
     bool robustBufferAccess2 = false;
     bool exactRobustLoads = false;
     bool depthRangeRemap = false;
@@ -375,19 +444,35 @@ struct SpirvTarget {
     std::uint32_t pixelFunctionStorageDwords = 4096u;
     bool deviceScopeLdsMemoryBarriers = false;
     bool ldsLockFences = false;
+    bool deviceAtomicWorkgroupMemoryBarriers = false;
     bool fragmentBarycentricBuiltins = false;
+    bool barycentricBuiltinsReadFragCoord = false;
     bool meshWindowBuffer = false;
     bool hostInterpolationFirst = false;
     bool shaderImageMinLod = false;
+    bool nullDescriptor = false;
     bool float16WidenNans = false;
     bool float16NarrowNans = false;
+    bool float16HostNans = false;
+    bool meshInlineFunctions = false;
+    bool spannedShuffleThroughMemory = false;
+    bool spannedUnreachableStays = false;
+    bool spannedUnreachableVerify = false;
+    bool bindlessImages = false;
+    bool bindlessFragmentSubgroups = true;
+    bool twoLaneSpanReadInline = false;
+    std::optional<DescriptorTargetLimits> descriptorLimits;
+    bool runtimeBufferDescriptors = false;
+    bool allowBdaLookupUnroll = false;
+    bool inlineNanRepairs = false;
+    bool sharedInt64Atomics = false;
 };
 
 struct BindingLayout {
-    std::uint32_t descriptorSet;
-    std::uint32_t firstBinding;
-    std::uint32_t pushConstantOffsetBytes;
-    std::uint32_t pushConstantSizeBytes;
+    std::uint32_t descriptorSet = 0u;
+    std::uint32_t firstBinding = 0u;
+    std::uint32_t pushConstantOffsetBytes = 0u;
+    std::uint32_t pushConstantSizeBytes = 0u;
 };
 
 enum class ProgramRole {
@@ -418,6 +503,7 @@ struct MeshConfiguration {
     std::uint32_t provokingVertex;
     std::uint32_t esgsItemSize = 0;
     std::uint32_t outputPrimitiveSize = 3;
+    std::uint32_t verticesPerPrimitive = 0;
 };
 
 struct TessellationConfiguration {
@@ -498,6 +584,7 @@ struct GraphicsCompileContext {
     std::optional<TessellationConfiguration> tessellation;
     GraphicsDrawParameters draw;
     std::optional<MeshBarycentricLayout> meshBarycentrics;
+    bool emulateBarycentrics = false;
 };
 
 struct RecompileRequest {
@@ -507,6 +594,7 @@ struct RecompileRequest {
     BindingLayout layout;
     std::optional<GraphicsCompileContext> graphics;
     bool useCache = true;
+    std::optional<bool> gcnGuestShaders;
 };
 
 inline std::uint32_t TessellationInstancePatches(const RecompileRequest& request) {
@@ -596,11 +684,15 @@ public:
     };
 
     ElementFlags() = default;
+    explicit ElementFlags(std::size_t size) : count(size), spill(size > InlineFlags ? size : 0u, false) {}
     ElementFlags(std::initializer_list<bool> flags) {
         for (const bool flag : flags) push_back(flag);
     }
     std::size_t size() const { return count; }
     bool empty() const { return count == 0; }
+    void reserve(std::size_t size) {
+        if (size > InlineFlags) spill.reserve(size);
+    }
     bool operator[](std::size_t index) const { return count <= InlineFlags ? ((bits >> index) & 1u) != 0 : spill[index]; }
     reference operator[](std::size_t index) { return {*this, index}; }
     bool back() const { return (*this)[count - 1]; }
@@ -643,10 +735,7 @@ public:
     const_iterator end() const { return {this, count}; }
     bool operator==(const ElementFlags& other) const {
         if (count != other.count) return false;
-        for (std::size_t index = 0; index < count; ++index) {
-            if ((*this)[index] != other[index]) return false;
-        }
-        return true;
+        return count <= InlineFlags ? bits == other.bits : spill == other.spill;
     }
     bool operator==(const std::vector<bool>& other) const {
         if (count != other.size()) return false;
@@ -695,6 +784,7 @@ struct DescriptorBinding {
     ElementFlags imageDepthCompare;
     ElementFlags imageAtomic;
     ElementFlags imageAtomic64;
+    ElementFlags imageUintStorage;
     std::vector<DescriptorImageShape> imageShapes;
     // Guest buffer elements the shader updates atomically (one entry per element of a GuestBuffers
     // binding, empty otherwise). An atomic on a host-imported range is a serialized PCIe round trip
@@ -707,13 +797,20 @@ struct DescriptorBinding {
     // (a producer that does not fill it) must be treated as written.
     ElementFlags bufferWritten;
     ElementFlags samplerUnnormalized;
+    ElementFlags samplerScaledUnnormalized;
     ElementFlags samplerIntegerBorder;
     ElementFlags samplerCoordinatesIgnored;
+    ElementFlags samplerAnisotropyScaled;
     ElementFlags imageUnnormalized;
     ElementFlags imageUnnormalizedBaseLevel;
+    ElementFlags imageUnnormalizedScaled;
     std::vector<std::uint64_t> imageSamplers;
     ElementFlags bufferRead;
     std::vector<std::uint32_t> bufferExtent;
+    std::vector<std::uint32_t> bufferReadBound;
+    std::vector<std::uint32_t> bufferReadExtent;
+    std::vector<ImageOverwrite> imageOverwrites;
+    std::vector<std::uint32_t> imageMips;
 };
 
 struct ImageTableEntryPoison {
@@ -787,6 +884,33 @@ inline std::uint64_t HashSpirvWords(std::span<const std::uint32_t> words, std::u
     return hash;
 }
 
+inline SpirvContentHash HashSpirvContent(std::span<const std::uint32_t> words) {
+    constexpr std::uint64_t multiplier = 0x9e3779b97f4a7c15ull;
+    const std::uint64_t lengthMix = static_cast<std::uint64_t>(words.size()) * multiplier;
+    std::uint64_t low = 0x5eed5a1d00000001ull ^ lengthMix;
+    std::uint64_t high = 0x5eed5a1d00000002ull ^ lengthMix;
+    const auto mix = [&](std::uint64_t chunk) {
+        chunk *= 0xff51afd7ed558ccdull;
+        chunk ^= chunk >> 32u;
+        low = (low ^ chunk) * multiplier;
+        low = (low << 27u) | (low >> 37u);
+        high = (high ^ chunk) * multiplier;
+        high = (high << 27u) | (high >> 37u);
+    };
+    std::size_t index = 0;
+    for (; index + 2 <= words.size(); index += 2) mix(words[index] | (static_cast<std::uint64_t>(words[index + 1]) << 32u));
+    if (index < words.size()) mix(words[index] ^ 0x8000000000000000ull);
+    const auto finish = [](std::uint64_t hash) {
+        hash ^= hash >> 33u;
+        hash *= 0xff51afd7ed558ccdull;
+        hash ^= hash >> 33u;
+        hash *= 0xc4ceb9fe1a85ec53ull;
+        hash ^= hash >> 33u;
+        return hash;
+    };
+    return {finish(low), finish(high)};
+}
+
 // Compiled SPIR-V shared between a cached variant and every result materialized from it: results
 // are copied per dispatch and draw, so the words are reference counted and only duplicated when a
 // holder writes to them (tests and tools patch modules in place). Reads look like a vector.
@@ -798,40 +922,86 @@ class SharedSpirv {
     struct Holder;
 
 public:
+    struct Buffer {
+        std::unique_ptr<std::uint32_t[]> words;
+        std::size_t count = 0;
+        [[nodiscard]] std::span<const std::uint32_t> Span() const { return {words.get(), count}; }
+    };
+
+    using Materialize = std::shared_ptr<const Buffer> (*)(std::span<const std::byte>, std::size_t, SpirvContentHash, std::array<std::uint32_t, 2>, bool);
+    using Touch = void (*)(const std::shared_ptr<const Buffer>&);
+
+    class Lease {
+    public:
+        using iterator = std::span<const std::uint32_t>::iterator;
+
+        Lease() = default;
+        Lease(std::span<const std::uint32_t> words, std::shared_ptr<const void> owner = nullptr) : words(words), owner(std::move(owner)) {}
+        [[nodiscard]] const std::uint32_t* data() const { return words.data(); }
+        [[nodiscard]] std::size_t size() const { return words.size(); }
+        [[nodiscard]] std::size_t size_bytes() const { return words.size_bytes(); }
+        [[nodiscard]] bool empty() const { return words.empty(); }
+        [[nodiscard]] const std::uint32_t& front() const { return words.front(); }
+        [[nodiscard]] const std::uint32_t& back() const { return words.back(); }
+        [[nodiscard]] const std::uint32_t& operator[](std::size_t index) const { return words[index]; }
+        [[nodiscard]] iterator begin() const { return words.begin(); }
+        [[nodiscard]] iterator end() const { return words.end(); }
+        [[nodiscard]] operator std::span<const std::uint32_t>() const { return words; }
+        friend bool operator==(const Lease& left, const Lease& right) { return std::ranges::equal(left.words, right.words); }
+
+    private:
+        std::span<const std::uint32_t> words;
+        std::shared_ptr<const void> owner;
+    };
+
     SharedSpirv() = default;
     SharedSpirv(std::vector<std::uint32_t> words) : holder(std::make_shared<Holder>(std::move(words), nullptr, std::span<const std::uint32_t>{})) {}
     SharedSpirv(std::shared_ptr<const void> owner, std::span<const std::uint32_t> view) : holder(std::make_shared<Holder>(std::vector<std::uint32_t>{}, std::move(owner), view)) {}
+    SharedSpirv(std::shared_ptr<const void> owner, std::span<const std::byte> bytes, std::size_t wordCount, SpirvContentHash hash, std::array<std::uint32_t, 2> header, bool mapped, Materialize materialize, Touch touch = nullptr) : holder(std::make_shared<Holder>(std::move(owner), bytes, wordCount, hash, header, mapped, std::move(materialize), touch)) {}
     SharedSpirv& operator=(std::vector<std::uint32_t> other) {
         holder = std::make_shared<Holder>(std::move(other), nullptr, std::span<const std::uint32_t>{});
         return *this;
     }
 
-    [[nodiscard]] std::span<const std::uint32_t> Words() const { return holder ? holder->Words() : std::span<const std::uint32_t>{}; }
+    [[nodiscard]] Lease Words() const { return holder ? holder->Words(holder) : Lease{}; }
+    [[nodiscard]] bool Mapped() const { return holder != nullptr && holder->mapped; }
+    [[nodiscard]] bool Compressed() const { return holder != nullptr && holder->compressed; }
+    [[nodiscard]] bool Materialized() const { return holder != nullptr && holder->Materialized(); }
+    [[nodiscard]] std::span<const std::byte> MappedBytes() const { return holder ? holder->MappedBytes() : std::span<const std::byte>{}; }
     [[nodiscard]] SpirvContentHash ContentHash() const {
         if (holder == nullptr) return {};
         if (holder->hashed.load(std::memory_order_acquire)) return {holder->hashLow.load(std::memory_order_relaxed), holder->hashHigh.load(std::memory_order_relaxed)};
-        const auto words = holder->Words();
+        const auto words = holder->Words(holder);
         if (words.empty()) return {};
-        const SpirvContentHash hash{HashSpirvWords(words, 0x5eed5a1d00000001ull), HashSpirvWords(words, 0x5eed5a1d00000002ull)};
+        const auto hash = HashSpirvContent(words);
         holder->hashLow.store(hash.low, std::memory_order_relaxed);
         holder->hashHigh.store(hash.high, std::memory_order_relaxed);
         holder->hashed.store(true, std::memory_order_release);
         return hash;
     }
-    [[nodiscard]] std::vector<std::uint32_t> Copy() const { return {Words().begin(), Words().end()}; }
-    [[nodiscard]] std::size_t size() const { return Words().size(); }
-    [[nodiscard]] bool empty() const { return Words().empty(); }
-    [[nodiscard]] const std::uint32_t* data() const { return Words().data(); }
+    [[nodiscard]] std::vector<std::uint32_t> Copy() const {
+        const auto words = Words();
+        return {words.begin(), words.end()};
+    }
+    [[nodiscard]] std::size_t size() const { return holder ? holder->Size() : 0u; }
+    [[nodiscard]] bool empty() const { return size() == 0u; }
+    [[nodiscard]] std::uint32_t Magic() const { return holder ? holder->HeaderWord(0u) : 0u; }
+    [[nodiscard]] std::uint32_t Version() const { return holder ? holder->HeaderWord(1u) : 0u; }
     [[nodiscard]] std::uint32_t* data() { return Mutable().data(); }
-    [[nodiscard]] const std::uint32_t& operator[](std::size_t index) const { return Words()[index]; }
     [[nodiscard]] std::uint32_t& operator[](std::size_t index) { return Mutable()[index]; }
-    [[nodiscard]] std::span<const std::uint32_t>::iterator begin() const { return Words().begin(); }
-    [[nodiscard]] std::span<const std::uint32_t>::iterator end() const { return Words().end(); }
     [[nodiscard]] std::vector<std::uint32_t>::iterator begin() { return Mutable().begin(); }
     [[nodiscard]] std::vector<std::uint32_t>::iterator end() { return Mutable().end(); }
     void resize(std::size_t count) { Mutable().resize(count); }
     std::vector<std::uint32_t>::iterator insert(std::vector<std::uint32_t>::const_iterator where, std::initializer_list<std::uint32_t> values) { return Mutable().insert(where, values); }
-    friend bool operator==(const SharedSpirv& left, const SharedSpirv& right) { return std::ranges::equal(left.Words(), right.Words()); }
+    friend bool operator==(const SharedSpirv& left, const SharedSpirv& right) {
+        if (left.holder == right.holder) return true;
+        if (left.size() != right.size()) return false;
+        const auto leftWords = left.Words();
+        const auto rightWords = right.Words();
+        return std::ranges::equal(leftWords, rightWords);
+    }
+    friend bool operator==(const SharedSpirv& left, const Lease& right) { return left.Words() == right; }
+    friend bool operator==(const Lease& left, const SharedSpirv& right) { return left == right.Words(); }
 
     class Weak {
     public:
@@ -854,18 +1024,61 @@ public:
 
 private:
     struct Holder {
-        Holder(std::vector<std::uint32_t> words, std::shared_ptr<const void> owner, std::span<const std::uint32_t> view) : words(std::move(words)), owner(std::move(owner)), view(view) {}
-        [[nodiscard]] std::span<const std::uint32_t> Words() const { return owner ? view : std::span<const std::uint32_t>(words); }
+        Holder(std::vector<std::uint32_t> words, std::shared_ptr<const void> owner, std::span<const std::uint32_t> view) : words(std::move(words)), owner(std::move(owner)), view(view), mapped(this->owner != nullptr) {}
+        Holder(std::shared_ptr<const void> owner, std::span<const std::byte> bytes, std::size_t wordCount, SpirvContentHash hash, std::array<std::uint32_t, 2> header, bool mapped, Materialize materialize, Touch touch) : owner(std::move(owner)), mapped(mapped), compressed(true), compressedBytes(bytes), wordCount(wordCount), header(header), materialize(std::move(materialize)), touch(touch) {
+            hashLow.store(hash.low, std::memory_order_relaxed);
+            hashHigh.store(hash.high, std::memory_order_relaxed);
+            hashed.store(true, std::memory_order_release);
+        }
+        [[nodiscard]] Lease Words(const std::shared_ptr<Holder>& self) const {
+            if (!compressed) return owner ? Lease(view, self) : Lease(words, self);
+            std::lock_guard lock(mutex);
+            auto current = materialized.lock();
+            if (current == nullptr) {
+                current = materialize(compressedBytes, wordCount, {hashLow.load(std::memory_order_relaxed), hashHigh.load(std::memory_order_relaxed)}, header, !verified);
+                verified = true;
+                materialized = current;
+            } else if (touch != nullptr) {
+                touch(current);
+            }
+            const auto span = current->Span();
+            return Lease(span, std::move(current));
+        }
+        [[nodiscard]] bool Materialized() const {
+            if (!compressed) return false;
+            std::lock_guard lock(mutex);
+            return !materialized.expired();
+        }
+        [[nodiscard]] std::size_t Size() const { return compressed ? wordCount : owner ? view.size() : words.size(); }
+        [[nodiscard]] std::uint32_t HeaderWord(std::size_t index) const {
+            if (index >= Size()) return 0u;
+            if (compressed) return header[index];
+            return owner ? view[index] : words[index];
+        }
+        [[nodiscard]] std::span<const std::byte> MappedBytes() const {
+            if (!mapped) return {};
+            return compressed ? compressedBytes : std::as_bytes(view);
+        }
         std::vector<std::uint32_t> words;
         std::shared_ptr<const void> owner;
         std::span<const std::uint32_t> view;
+        bool mapped = false;
+        bool compressed = false;
+        std::span<const std::byte> compressedBytes;
+        std::size_t wordCount = 0;
+        std::array<std::uint32_t, 2> header{0u, 0u};
+        Materialize materialize;
+        Touch touch = nullptr;
+        mutable std::mutex mutex;
+        mutable std::weak_ptr<const Buffer> materialized;
+        mutable bool verified = false;
         mutable std::atomic<std::uint64_t> hashLow{0};
         mutable std::atomic<std::uint64_t> hashHigh{0};
         mutable std::atomic<bool> hashed{false};
     };
 
     std::vector<std::uint32_t>& Mutable() {
-        if (holder == nullptr || holder.use_count() != 1 || holder->owner != nullptr) {
+        if (holder == nullptr || holder.use_count() != 1 || holder->owner != nullptr || holder->compressed) {
             holder = std::make_shared<Holder>(Copy(), nullptr, std::span<const std::uint32_t>{});
         } else {
             holder->hashed.store(false, std::memory_order_relaxed);
@@ -917,9 +1130,14 @@ struct CompiledShaderArtifact {
     bool instanceOffsetConflict = false;
     std::uint32_t hostSubgroupSize = 0;
     bool fullSubgroups = false;
+    bool windowSelects = false;
+    std::uint32_t groupMultiplier = 1;
     bool functionLdsBuffer = false;
     bool meshWindowBuffer = false;
+    bool dispatchThreadLimit = false;
+    std::uint32_t splitStateLanes = 0;
     std::uint32_t scratchPoolSlotDwords = 0;
+    std::uint32_t geometryItemDwords = 0;
     std::vector<std::uint32_t> parameterExports;
     std::vector<FragmentParameter> fragmentParameters;
     BarycentricEmulation barycentricEmulation;
@@ -929,7 +1147,28 @@ struct CompiledShaderArtifact {
     bool bdaWrites = false;
     bool layerReplaySafe = false;
     std::uint32_t stencilReferenceDword = 0xffffffffu;
+    bool bindlessHeap = false;
     std::uint64_t variantId = 0;
+};
+
+struct ImageTableRecordLayout {
+    std::uint64_t start = 0;
+    std::uint32_t stride = 0;
+    std::uint32_t bytes = 0;
+
+    bool operator==(const ImageTableRecordLayout& other) const = default;
+
+    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> KeysOverlapping(std::uint64_t address, std::uint64_t length, std::uint64_t keys) const {
+        constexpr auto top = std::numeric_limits<std::uint64_t>::max();
+        if (length == 0u || bytes == 0u || stride == 0u || keys == 0u) return {0u, 0u};
+        const auto last = address + std::min<std::uint64_t>(length - 1u, top - address);
+        if (last < start) return {0u, 0u};
+        const auto firstLast = start + std::min<std::uint64_t>(bytes - 1u, top - start);
+        const auto lastKey = (last - start) / stride;
+        const auto past = lastKey >= keys ? keys : lastKey + 1u;
+        const auto missed = address <= firstLast ? 0u : (address - firstLast - 1u) / stride + 1u;
+        return {std::min(missed, past), past};
+    }
 };
 
 struct ShaderInvocation {
@@ -944,8 +1183,10 @@ struct ShaderInvocation {
     std::vector<ImageTableEntryPoison> imageTablePoison;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> imageTableRanges;
     std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> imageTableReadRanges;
+    std::vector<ImageTableRecordLayout> imageTableRecords;
     std::uint64_t imageTableShader = 0;
     std::uint32_t imageTableFaults = 0;
+    std::vector<BindlessImageAbi::TableRegistration> bindlessTables;
 };
 
 // What a Vulkan pipeline built from a result depends on besides the fixed-function state and the
@@ -964,10 +1205,12 @@ struct PipelineIdentity {
 
 struct ResultKeyMemo {
     mutable AtomicSharedPtr<const std::vector<std::uint32_t>> words;
+    mutable std::atomic<const std::vector<std::uint32_t>*> raw{nullptr};
     ResultKeyMemo() = default;
     ResultKeyMemo(const ResultKeyMemo&) {}
     ResultKeyMemo& operator=(const ResultKeyMemo&) {
         words.store(nullptr, std::memory_order_relaxed);
+        raw.store(nullptr, std::memory_order_relaxed);
         return *this;
     }
 };
@@ -977,6 +1220,7 @@ struct RecompileResult : CompiledShaderArtifact, ShaderInvocation {
     bool cacheHit = false;
     std::uint32_t workgroupMemoryDwords = 0;
     std::vector<std::uint32_t> shaderDataUserWords;
+    std::shared_ptr<const std::vector<PipelineSpecializationConstant>> preparedConstants;
     [[nodiscard]] std::uint64_t PipelineVariantId() const { return specializationId != 0 ? specializationId : variantId; }
     [[nodiscard]] PipelineIdentity Identity() const {
         const auto hash = spirv.ContentHash();
@@ -990,13 +1234,15 @@ struct RecompileResult : CompiledShaderArtifact, ShaderInvocation {
         };
         mix(specialization.size());
         for (const auto& constant : specialization) mix(constant.id | (static_cast<std::uint64_t>(constant.value) << 32u));
-        mix(hostSubgroupSize | (fullSubgroups ? 0x10000u : 0u) | (functionLdsBuffer ? 0x20000u : 0u) | (meshWindowBuffer ? 0x40000u : 0u) | (static_cast<std::uint64_t>(workgroupMemoryDwords) << 32u));
+        mix(hostSubgroupSize | (fullSubgroups ? 0x10000u : 0u) | (functionLdsBuffer ? 0x20000u : 0u) | (meshWindowBuffer ? 0x40000u : 0u) | (splitStateLanes != 0u ? 0x80000u : 0u) | (static_cast<std::uint64_t>(workgroupMemoryDwords) << 32u));
         mix(bindings.size());
         for (const auto& binding : bindings) mix(binding.descriptorSet | (static_cast<std::uint64_t>(binding.binding) << 16u) | (static_cast<std::uint64_t>(binding.kind) << 40u) | (static_cast<std::uint64_t>(binding.count) << 48u));
         if (identity.Empty()) identity.low = 1;
         return identity;
     }
 };
+
+[[nodiscard]] std::uint64_t MetadataBytes(const RecompileResult& result);
 
 [[nodiscard]] std::optional<MeshBarycentricLayout> MeshBarycentricLayoutOf(const RecompileResult& fragment);
 
@@ -1019,12 +1265,41 @@ struct MeshOutputBudget {
 [[nodiscard]] MeshOutputBudget MeshBarycentricOutputBudget(const MeshConfiguration& mesh, const MeshTargetLimits& limits, const MeshOutputUse& use);
 
 [[nodiscard]] RecompileResult Recompile(const RecompileRequest& request);
+[[nodiscard]] std::string SpecializationConstantName(std::uint32_t id);
+[[nodiscard]] std::vector<std::uint64_t> SpecializedModuleKey(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants);
 
 struct ResourceCapture;
 [[nodiscard]] std::shared_ptr<const RecompileResult> Recompile(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit = nullptr);
 void SetResultMemoBudget(std::uint64_t bytes);
 [[nodiscard]] std::uint64_t ResultMemoBytes();
+[[nodiscard]] std::uint64_t ResultMemoTableBytes();
+[[nodiscard]] std::uint64_t ResultMemoBudget();
+void SetResultMemoGrowth(bool enabled);
+void SetResultMemoGrowthCap(std::uint64_t bytes);
 void SetResultMemoTrimHook(std::function<void()> hook);
+struct ResourcePlanCounters {
+    std::uint64_t heldBytes = 0;
+    std::uint64_t heldPlans = 0;
+    std::uint64_t evictions = 0;
+    std::uint64_t reloads = 0;
+};
+void SetResourcePlanBudget(std::uint64_t bytes);
+[[nodiscard]] ResourcePlanCounters ResourcePlanTotals();
+struct ResourcePlanInterval {
+    std::uint64_t reloads = 0;
+    std::uint64_t evictions = 0;
+};
+[[nodiscard]] ResourcePlanInterval TakeResourcePlanInterval();
+struct SpecializedWordsCounters {
+    std::uint64_t rebuilt = 0;
+    std::uint64_t reloaded = 0;
+    std::uint64_t reloadedBytes = 0;
+    std::uint64_t reloadedPending = 0;
+    std::uint64_t diskMisses = 0;
+    std::uint64_t mismatches = 0;
+};
+[[nodiscard]] SpecializedWordsCounters SpecializedWordsTotals();
+void SetResourcePlanReportHook(std::function<void()> hook);
 
 // Debug aid (see DebugProbe in Translation/TranslationContext.hpp): the APS5_PROBE register probe is
 // only applied while a driver has it active, so it can be limited to one dispatch; the recompile
@@ -1034,6 +1309,60 @@ void SetDebugProbeActive(bool active);
 [[nodiscard]] bool RayTracingStrict();
 [[nodiscard]] bool RayTracingMiss();
 [[nodiscard]] bool ExactF32Arithmetic();
+struct NanSpeculationConfig {
+    bool enabled = false;
+    std::uint32_t stageMask = 0x7u;
+    std::uint32_t minimumVectorInstructions = 8u;
+    std::uint32_t maximumVectorInstructions = 256u;
+    std::array<std::uint32_t, 9> stageMinimum{32u, 8u, 8u, 32u, 32u, 32u, 32u, 32u, 32u};
+    std::uint32_t minimumFastOps = 32u;
+    std::uint32_t minimumDensityPercent = 0u;
+};
+[[nodiscard]] const NanSpeculationConfig& NanSpeculation();
+[[nodiscard]] bool NanSpeculationSuppressed(std::uint64_t address);
+bool SuppressNanSpeculation(std::uint64_t address);
+void RestoreNanSpeculation(std::uint64_t address);
+void MarkNanSpeculationApplied(std::uint64_t address);
+[[nodiscard]] bool NanSpeculationApplied(std::uint64_t address);
+[[nodiscard]] std::uint32_t NanSpeculationFallbacks();
+constexpr std::uint32_t NanSpeculationStageCount = 8u;
+struct NanSpeculationStageStats {
+    std::uint32_t programs = 0;
+    std::uint32_t speculated = 0;
+    std::uint32_t declined = 0;
+    std::uint32_t fellBack = 0;
+};
+void NoteNanSpeculationProgram(std::uint32_t stage, bool speculated, bool declined);
+void NoteNanSpeculationFallback(std::uint32_t stage);
+void InjectNanSpeculationFailures(std::uint32_t count, bool includingExact);
+void InjectSpecializedModuleFault();
+
+class NanSpeculationRetryScope {
+public:
+    NanSpeculationRetryScope(std::uint64_t address, std::uint32_t stage) : address(address), stage(stage) {}
+    NanSpeculationRetryScope(const NanSpeculationRetryScope&) = delete;
+    NanSpeculationRetryScope& operator=(const NanSpeculationRetryScope&) = delete;
+    void Retried() { retried = true; }
+    void Succeeded() {
+        if (retried) NoteNanSpeculationFallback(stage);
+        retried = false;
+    }
+    void Abandoned() {
+        if (retried) RestoreNanSpeculation(address);
+        retried = false;
+    }
+
+private:
+    std::uint64_t address = 0;
+    std::uint32_t stage = 0;
+    bool retried = false;
+};
+[[nodiscard]] NanSpeculationStageStats NanSpeculationStats(std::uint32_t stage);
+
+class NanSpeculationRetry : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 struct RectListShaders {
     RecompileResult control;

@@ -1,5 +1,8 @@
 import argparse
 import difflib
+import errno
+import io
+import os
 import posixpath
 import re
 import subprocess
@@ -10,22 +13,24 @@ from check_conventions import DEBT as INDEX, debt_name
 
 DEBT_DIR = "docs/dev/debt"
 HEADING = re.compile(r"^(#{1,6}) (.+?)\s*$")
-LINK = re.compile(r"\]\((?:<((?:[^<>\n\\]|\\.)*)>|([^)\s<][^)\s]*))\)")
+LINK = re.compile(r"\]\((?:<((?:[^<>\n\\]|\\.)*)>|([^)\s<][^)\s]*))(\s+(?:\"(?:[^\"\n\\]|\\.)*\"|'(?:[^'\n\\]|\\.)*'|\((?:[^)\n\\]|\\.)*\))\s*)?\)")
 
 
 def parse(text):
     items = []
     section = None
     current = None
+    block = None
     blanks = []
     for line in text.splitlines():
         heading = HEADING.match(line)
         if heading:
             section = heading[2] if len(heading[1]) == 3 else section
-            current = None
+            current = block = None
             items.append(["heading", section, [line]])
         elif line.startswith("- "):
             current = ["entry", section, [line]]
+            block = None
             items.append(current)
             blanks = []
         elif current and (line.startswith(" ") or line.startswith("\t")):
@@ -33,8 +38,12 @@ def parse(text):
             blanks = []
         elif line.strip():
             current = None
-            items.append(["text", section, [line]])
+            if block is None:
+                block = ["text", section, []]
+                items.append(block)
+            block[2].append(line)
         else:
+            block = None
             blanks.append(line)
     return [(kind, section, "\n".join(lines)) for kind, section, lines in items]
 
@@ -53,7 +62,8 @@ def relink_unfenced(text, source, destination):
         path, _, anchor = target.partition("#")
         resolved = posixpath.normpath(posixpath.join(posixpath.dirname(source), path)) if path else source
         moved = posixpath.relpath(resolved, posixpath.dirname(destination)) + ("#" + anchor if anchor else "")
-        return "](<" + moved + ">)" if angled else "](" + moved + ")"
+        title = match.group(3) or ""
+        return "](<" + moved + ">" + title + ")" if angled else "](" + moved + title + ")"
 
     runs = list(re.finditer(r"`+", text))
     result = []
@@ -138,13 +148,29 @@ def debt_file(name):
     return f"{DEBT_DIR}/{name}.md"
 
 
+def separated(items):
+    out = []
+    for item in items:
+        if out and not (out[-1].startswith("- ") and item.startswith("- ")):
+            out.append("")
+        out.append(item)
+    return out
+
+
 def render(title, sections, order, preamble=()):
     out = [title, ""]
-    for text in preamble:
-        out += [text, ""]
+    if preamble:
+        out += separated(list(preamble)) + [""]
     for section in sorted(sections, key=lambda section: order.index(section) if section in order else len(order)):
-        out += [f"### {section}", ""] + sections[section] + [""]
+        out += [f"### {section}", ""] + separated(sections[section]) + [""]
     return "\n".join(out)
+
+
+def read_text(path, encoding="utf-8-sig"):
+    try:
+        return path.read_text(encoding=encoding)
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{path}: {error}") from error
 
 
 def read_debt(root, name):
@@ -152,7 +178,7 @@ def read_debt(root, name):
     sections = {}
     if path.exists():
         section = None
-        for kind, item_section, text in parse(path.read_text(encoding="utf-8-sig")):
+        for kind, item_section, text in parse(read_text(path)):
             if kind == "heading" and item_section and text.startswith("### "):
                 section = item_section
                 sections.setdefault(section, [])
@@ -165,7 +191,7 @@ def read_preamble(root, name):
     path = root / debt_file(name)
     lines = []
     if path.exists():
-        for kind, item_section, text in parse(path.read_text(encoding="utf-8-sig")):
+        for kind, item_section, text in parse(read_text(path)):
             if item_section is not None:
                 break
             if kind == "heading" and text.startswith("# ") and not text.startswith("## "):
@@ -223,7 +249,7 @@ def index_note():
 
 
 def command_split(root):
-    text = (root / INDEX).read_text(encoding="utf-8-sig")
+    text = read_text(root / INDEX)
     index, files, order = split(text)
     if not files:
         sys.exit(f"{INDEX} has no entries to move")
@@ -238,7 +264,7 @@ def command_split(root):
     if index_note() not in index:
         index.insert(1, index_note())
     write_lf(root / INDEX, render_index(index))
-    print("\n".join(sorted(debt_file(name) for name in files)))
+    write_stdout("\n".join(sorted(debt_file(name) for name in files)) + "\n")
 
 
 def git(root, *args, check=True):
@@ -347,7 +373,33 @@ def command_resolve(root):
         sys.exit(str(error))
     write_lf(root / INDEX, ours)
     git(root, "add", "--", INDEX, *touched)
-    print("\n".join(touched))
+    write_stdout("\n".join(touched) + "\n")
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def main(argv=None):
@@ -359,10 +411,17 @@ def main(argv=None):
                         help=f"split: move the entries of {INDEX} into {DEBT_DIR}/; resolve: during a rebase stopped on {INDEX}, apply the stopped commit's entry changes to {DEBT_DIR}/ and stage them")
     args = parser.parse_args(argv)
     try:
-        root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").strip())
+        root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").removesuffix("\n"))
+        if os.name == "nt" and not root.is_dir():
+            root = (Path.cwd() / git(Path.cwd(), "rev-parse", "--show-cdup").strip()).resolve()
     except subprocess.CalledProcessError as error:
         parser.error(f"not a git repository: {error}")
-    command_split(root) if args.command == "split" else command_resolve(root)
+    except OSError as error:
+        parser.error(f"cannot run git: {error}")
+    try:
+        command_split(root) if args.command == "split" else command_resolve(root)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
 
 
 if __name__ == "__main__":

@@ -1,11 +1,15 @@
 #include "prx/libSceVdecsw/libSceVdecsw.hpp"
+#include "prx/libSceVideodec2/include/InventoryExports.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -224,9 +228,8 @@ void testPictureInfoOfReusedFrameBuffer() {
     check(throws([&] { sceVdecswGetAvcPictureInfo(&output, &typed, nullptr); }), "picture info of a reused frame buffer outlived the reset of its last decoder");
 }
 
-void testDecode() {
+void testDecode(const std::vector<std::vector<std::uint8_t>>& units) {
     Session session;
-    const auto units = accessUnits(false);
     check(units.size() == PictureHashes.size(), "unexpected access unit count");
     std::array<std::vector<std::uint8_t>, 2> buffers{std::vector<std::uint8_t>(session.memory.maxFrameBufferSize), std::vector<std::uint8_t>(session.memory.maxFrameBufferSize)};
     InputResult result{sizeof(InputResult)};
@@ -258,7 +261,13 @@ void testDecode() {
             check(sceVdecswGetAvcPictureInfo(&output, &info, nullptr) == 0 && info.isValid, "picture info missing");
             checkGenericPictureInfo(output, info);
             const auto unit = DisplayOrderUnits[pictures];
-            check(info.ptsData == 1000 + unit && info.dtsData == unit && info.attachedData == 0xa0 + unit && info.idrPictureFlag == (pictures == 0 ? 1 : 0) && info.profileIdc == 100, "pictures out of display order");
+            check(info.ptsData == 1000 + unit && info.dtsData == unit && info.attachedData == 0xa0 + unit && info.profileIdc == 100, "pictures out of display order");
+            const auto avc = std::bit_cast<SceVideodec2::AvcPictureInfo>(info);
+            check(avc.levelIdc == 10, "AVC level differs from the SPS");
+            check(avc.aspectRatioInfoPresentFlag == 1 && avc.aspectRatioIdc == 1 && avc.sarWidth == 1 && avc.sarHeight == 1, "AVC sample aspect ratio differs");
+            check(avc.timingInfoPresentFlag == 1 && avc.numUnitsInTick == 1 && avc.timeScale == 60, "AVC timing differs");
+            check(avc.auDelimiterPresentFlag == 1 && avc.sequenceParameterSetPresentFlag == (unit == 0) && avc.pictureParameterSetPresentFlag == (unit == 0), "AVC NAL presence differs");
+            check(info.idrPictureFlag == (unit == 0 ? 1 : 0), "picture " + std::to_string(pictures) + " IDR flag differs from its nal_unit_type");
             check(info.picWidthInMbsMinus1 == Width / 16 - 1 && info.picHeightInMapUnitsMinus1 == CodedHeight / 16 - 1 && info.frameMbsOnlyFlag == 1 && info.frameCroppingFlag == 1 && info.frameCropLeftOffset == 0 && info.frameCropRightOffset == 0 && info.frameCropTopOffset == 0 && info.frameCropBottomOffset == (CodedHeight - Height) / 2, "picture geometry in the picture info is wrong");
             check(hashNv12(static_cast<const std::uint8_t*>(output.frameBuffer), output.framePitch, output.frameHeight) == PictureHashes[pictures], "picture " + std::to_string(pictures) + " differs from the reference");
             ++pictures;
@@ -279,6 +288,18 @@ void testDecode() {
     check(pictures == PictureHashes.size(), "missing pictures after finalizing the sequence");
     check(produced <= PictureHashes.size(), "more pictures counted than decoded");
     check(sceVdecswTrySyncDecodeInput(session.decoder, &result) == InputQueueEmpty, "a finalized decoder did not report an empty input queue");
+}
+
+void testDecode() {
+    testDecode(accessUnits(false));
+}
+
+void testDecodeRecoveryPoint() {
+    auto units = accessUnits(false);
+    constexpr std::array<std::uint8_t, 9> RecoveryPoint{0x00, 0x00, 0x00, 0x01, 0x06, 0x06, 0x01, 0x84, 0x80};
+    check((units[1][4] & 0x1fu) == 9 && (units[1][9] & 0x1fu) == 1, "the second access unit is not a delimited non-IDR picture");
+    units[1].insert(units[1].begin() + 6, RecoveryPoint.begin(), RecoveryPoint.end());
+    testDecode(units);
 }
 
 void testHevc() {
@@ -306,6 +327,9 @@ void testHevc() {
             checkGenericPictureInfo(output, info);
             const auto unit = HevcDisplayOrderUnits[pictures];
             check(info.ptsData == 1000 + unit && info.dtsData == unit && info.attachedData == 0xa0 + unit, "HEVC pictures out of display order");
+            check(info.aspectRatioInfoPresentFlag == 1 && info.aspectRatioIdc == 1 && info.sarWidth == 1 && info.sarHeight == 1, "HEVC sample aspect ratio differs");
+            check(info.timingInfoPresentFlag == 1 && info.numUnitsInTick == 1 && info.timeScale == 30, "HEVC timing differs");
+            check(info.presentFlags[0] == (unit == 0) && info.presentFlags[1] == (unit == 0) && info.presentFlags[2] == (unit == 0), "HEVC VPS/SPS/PPS presence differs");
             check(info.idrPictureFlag == (pictures == 0 ? 1 : 0) && info.irapPictureFlag == (pictures == 0 ? 1 : 0), "HEVC random access flags differ");
             check(info.generalProfileIdc == 1 && info.generalLevelIdc == 30 && info.bitDepthLumaMinus8 == 0 && info.bitDepthChromaMinus8 == 0, "HEVC profile, level or bit depth differs");
             check(info.picWidthInLumaSamples == Width && info.picHeightInLumaSamples == Height && info.conformanceWindowFlag == 0 && info.frameCroppingFlag == 0, "HEVC picture geometry in the picture info is wrong");
@@ -334,12 +358,12 @@ void testHevc() {
     check(pictures == HevcHashes.size(), "missing HEVC pictures after finalizing the sequence");
 }
 
-void testHevcCrop() {
+void testHevcCrop(std::span<const std::uint8_t> stream, std::array<std::uint32_t, 4> offsets) {
     Session session(CodecHevc, 1, 30);
     std::vector<std::uint8_t> buffer(session.memory.maxFrameBufferSize);
     const FrameBuffer frame{sizeof(FrameBuffer), buffer.data(), buffer.size()};
     check(sceVdecswSetDecodeOutput(session.decoder, &frame) == 0, "cropped HEVC output buffer was rejected");
-    const SceVideodec2::InputData input{sizeof(SceVideodec2::InputData), HevcCroppedStream.data(), HevcCroppedStream.size(), 1000, 0, 0xa0};
+    const SceVideodec2::InputData input{sizeof(SceVideodec2::InputData), stream.data(), stream.size(), 1000, 0, 0xa0};
     check(sceVdecswSetDecodeInput(session.decoder, &input) == 0, "cropped HEVC decode input was rejected");
     InputResult consumed{sizeof(InputResult)};
     check(sceVdecswSyncDecodeInput(session.decoder, &consumed) == 0, "the cropped HEVC access unit was not consumed");
@@ -350,8 +374,8 @@ void testHevcCrop() {
     check(sceVdecswGetHevcPictureInfo(&output, &info) == 0 && info.isValid, "cropped HEVC picture info missing");
     checkGenericPictureInfo(output, info);
     check(info.picWidthInLumaSamples == 64 && info.picHeightInLumaSamples == 40, "cropped HEVC coded size differs");
-    check(info.conformanceWindowFlag == 1 && info.confWinLeftOffset == 0 && info.confWinRightOffset == 0 && info.confWinTopOffset == 0 && info.confWinBottomOffset == 2, "HEVC conformance window differs");
-    check(info.frameCroppingFlag == 1 && info.frameCropLeftOffset == 0 && info.frameCropRightOffset == 0 && info.frameCropTopOffset == 0 && info.frameCropBottomOffset == 2, "HEVC frame cropping differs");
+    check(info.conformanceWindowFlag == 1 && std::array{info.confWinLeftOffset, info.confWinRightOffset, info.confWinTopOffset, info.confWinBottomOffset} == offsets, "HEVC conformance window differs");
+    check(info.frameCroppingFlag == 1 && std::array{info.frameCropLeftOffset, info.frameCropRightOffset, info.frameCropTopOffset, info.frameCropBottomOffset} == offsets, "HEVC frame cropping differs");
 }
 
 void testWithoutOutput() {
@@ -370,6 +394,59 @@ void testWithoutOutput() {
     check(sceVdecswTrySyncDecodeOutput(session.decoder, &output) == 0 && output.isValid && output.isLastFrame, "the only picture of a finalized sequence is not marked last");
     check(sceVdecswResetDecoder(session.decoder) == 0, "reset failed");
     check(sceVdecswTrySyncDecodeInput(session.decoder, &result) == InputQueueEmpty, "a reset decoder kept its inputs");
+}
+
+template <typename T>
+T* unmapped() {
+    return reinterpret_cast<T*>(static_cast<std::uintptr_t>(0x10));
+}
+
+void testUnmappedSyncAndPictureInfo() {
+    Session session;
+    const auto units = accessUnits(false);
+    const SceVideodec2::InputData input{sizeof(SceVideodec2::InputData), units[0].data(), units[0].size(), 1000, 0, 0xa0};
+    check(sceVdecswSetDecodeInput(session.decoder, &input) == 0, "decode input was rejected");
+    errno = 71;
+    check(throws([&] { sceVdecswTrySyncDecodeInput(session.decoder, unmapped<InputResult>()); }) && errno == 71, "an unmapped input result did not throw without changing errno");
+    InputResult result{sizeof(InputResult)};
+    check(sceVdecswTrySyncDecodeInput(session.decoder, &result) == 0 && result.decodedAu == units[0].data(), "an unmapped input result lost the consumed access unit");
+    std::vector<std::uint8_t> buffer(session.memory.maxFrameBufferSize);
+    const FrameBuffer frame{sizeof(FrameBuffer), buffer.data(), buffer.size()};
+    check(sceVdecswSetDecodeOutput(session.decoder, &frame) == 0, "output buffer was rejected");
+    check(sceVdecswFinalizeDecodeSequence(session.decoder) == 0, "finalize failed");
+    errno = 71;
+    check(throws([&] { sceVdecswTrySyncDecodeOutput(session.decoder, unmapped<OutputInfo>()); }) && errno == 71, "an unmapped output info did not throw without changing errno");
+    OutputInfo output{sizeof(OutputInfo)};
+    check(sceVdecswTrySyncDecodeOutput(session.decoder, &output) == 0 && output.isValid && output.isLastFrame, "an unmapped output info lost the decoded picture");
+
+    AvcPictureInfo avc{sizeof(AvcPictureInfo)};
+    std::array<std::uint64_t, 16> generic{};
+    generic[0] = sizeof(generic);
+    SceVideodec2::Vp9PictureInfo vp9{sizeof(SceVideodec2::Vp9PictureInfo)};
+    errno = 71;
+    check(throws([&] { sceVdecswGetAvcPictureInfo(unmapped<const OutputInfo>(), &avc, nullptr); }), "AVC picture info accepted an unmapped output descriptor");
+    check(throws([&] { sceVdecswGetAvcPictureInfo(&output, unmapped<AvcPictureInfo>(), nullptr); }), "AVC picture info accepted an unmapped info pointer");
+    check(throws([&] { sceVdecswGetHevcPictureInfo(&output, unmapped<HevcPictureInfo>()); }), "HEVC picture info accepted an unmapped info pointer");
+    check(throws([&] { sceVdecswGetPictureInfo(unmapped<const OutputInfo>(), generic.data(), nullptr); }), "generic picture info accepted an unmapped output descriptor");
+    check(throws([&] { sceVdecswGetPictureInfo(&output, unmapped<void>(), nullptr); }), "generic picture info accepted an unmapped info pointer");
+    check(throws([&] { sceVdecswGetVp9PictureInfo(unmapped<const OutputInfo>(), &vp9); }), "VP9 picture info accepted an unmapped output descriptor");
+    check(throws([&] { sceVdecswGetVp9PictureInfo(&output, unmapped<SceVideodec2::Vp9PictureInfo>()); }), "VP9 picture info accepted an unmapped info pointer");
+    check(errno == 71, "unmapped picture info pointers changed errno");
+    check(sceVdecswGetAvcPictureInfo(&output, &avc, nullptr) == 0 && avc.isValid, "picture info was lost after the unmapped queries");
+}
+
+void testUnwritableFrameBuffer() {
+    Session session;
+    const auto units = accessUnits(false);
+    const SceVideodec2::InputData input{sizeof(SceVideodec2::InputData), units[0].data(), units[0].size(), 1000, 0, 0xa0};
+    check(sceVdecswSetDecodeInput(session.decoder, &input) == 0, "decode input was rejected");
+    const FrameBuffer frame{sizeof(FrameBuffer), unmapped<void>(), session.memory.maxFrameBufferSize};
+    check(sceVdecswSetDecodeOutput(session.decoder, &frame) == 0, "an unmapped output buffer was rejected when queued");
+    check(sceVdecswFinalizeDecodeSequence(session.decoder) == 0, "finalize failed");
+    OutputInfo output{sizeof(OutputInfo)};
+    errno = 71;
+    check(throws([&] { sceVdecswTrySyncDecodeOutput(session.decoder, &output); }) && errno == 71, "an unmapped frame buffer did not throw without changing errno");
+    check(!output.isValid, "an unmapped frame buffer reported a valid picture");
 }
 
 void testRejectedUnitDoesNotBlockQueue() {
@@ -603,6 +680,159 @@ void testHevcMain10() {
     check(info.generalProfileIdc == 2 && info.bitDepthLumaMinus8 == 2 && info.bitDepthChromaMinus8 == 2, "Main 10 HEVC profile or bit depth differs");
 }
 
+
+struct SliceInputTest {
+    std::uint64_t thisSize;
+    const std::uint8_t* auData;
+    std::uint64_t auSize;
+    std::uint64_t ptsData;
+    std::uint64_t dtsData;
+    std::uint64_t attachedData;
+    std::uint32_t field30;
+    std::uint32_t field34;
+    std::uint8_t field38;
+    std::uint8_t reserved39;
+    std::uint8_t reserved3a;
+    std::uint8_t reserved3b;
+    std::uint32_t reserved3c;
+};
+
+static_assert(sizeof(SliceInputTest) == 0x40);
+
+struct SliceSyncResultTest {
+    std::uint64_t thisSize;
+    std::uint32_t field08;
+    std::uint32_t field0c;
+    void* field10;
+};
+
+static_assert(sizeof(SliceSyncResultTest) == 0x18);
+
+void testVideodec2SliceValidation() {
+    constexpr int ErrStructureSize = static_cast<int>(0x811D0101u);
+    constexpr int ErrArgumentPointer = static_cast<int>(0x811D0102u);
+    constexpr int ErrDecoderHandle = static_cast<int>(0x811D0103u);
+    constexpr int ErrFrameBufferSize = static_cast<int>(0x811D0106u);
+    constexpr int ErrFrameBufferPointer = static_cast<int>(0x811D0107u);
+    constexpr int ErrFrameBufferAlignment = static_cast<int>(0x811D0108u);
+    constexpr int ErrSliceInput = static_cast<int>(0x811D01E0u);
+
+    const auto* unmapped = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x10));
+
+    errno = 71;
+    check(sceVideodec2DecodeFirstSlice(0, nullptr, nullptr) == ErrDecoderHandle && errno == 71, "DecodeFirstSlice accepted zero decoder");
+    check(sceVideodec2DecodeFirstSlice(999999ull, nullptr, nullptr) == ErrDecoderHandle && errno == 71, "DecodeFirstSlice accepted unknown decoder");
+    check(sceVideodec2DecodeNextSlice(0, nullptr) == ErrDecoderHandle && errno == 71, "DecodeNextSlice accepted zero decoder");
+    check(sceVideodec2DecodeNextSlice(999999ull, nullptr) == ErrDecoderHandle && errno == 71, "DecodeNextSlice accepted unknown decoder");
+    check(sceVideodec2SyncAllSlice(0, nullptr, nullptr) == ErrDecoderHandle && errno == 71, "SyncAllSlice accepted zero decoder");
+    check(sceVideodec2SyncAllSlice(999999ull, nullptr, nullptr) == ErrDecoderHandle && errno == 71, "SyncAllSlice accepted unknown decoder");
+
+    SceVideodec2::DecoderConfigInfo config{sizeof(SceVideodec2::DecoderConfigInfo), 0, 1, 100, 0, static_cast<std::int32_t>(Width), static_cast<std::int32_t>(Height), 4, 1};
+    SceVideodec2::DecoderMemoryInfo memory{sizeof(SceVideodec2::DecoderMemoryInfo)};
+    check(sceVideodec2QueryDecoderMemoryInfo_nid_postfix(&config, &memory) == 0, "Videodec2 memory query failed");
+    std::uint64_t decoderHandle = 0;
+    check(sceVideodec2CreateDecoder_nid_postfix(&config, &memory, &decoderHandle) == 0 && decoderHandle != 0, "Videodec2CreateDecoder failed");
+
+    alignas(256) std::array<std::uint8_t, 512> alignedStorage{};
+    const std::array<std::uint8_t, 4> dummyAu{0, 0, 0, 1};
+    const SliceInputTest validInput{sizeof(SliceInputTest), dummyAu.data(), dummyAu.size(), 1, 2, 3, 1, 16, 1, 0, 0, 0, 0};
+    SceVideodec2::FrameBuffer validFrame{sizeof(SceVideodec2::FrameBuffer), alignedStorage.data(), alignedStorage.size(), false};
+
+    errno = 71;
+    check(sceVideodec2DecodeFirstSlice(decoderHandle, nullptr, &validFrame) == ErrArgumentPointer && errno == 71, "DecodeFirstSlice accepted null input");
+    check(sceVideodec2DecodeFirstSlice(decoderHandle, unmapped, &validFrame) == ErrArgumentPointer && errno == 71, "DecodeFirstSlice accepted unmapped input");
+    check(sceVideodec2DecodeFirstSlice(decoderHandle, &validInput, nullptr) == ErrArgumentPointer, "DecodeFirstSlice accepted null frameBuffer");
+    check(sceVideodec2DecodeFirstSlice(decoderHandle, &validInput, reinterpret_cast<SceVideodec2::FrameBuffer*>(static_cast<std::uintptr_t>(0x10))) == ErrArgumentPointer && errno == 71, "DecodeFirstSlice accepted unmapped frameBuffer");
+
+    auto badSizeInput = validInput;
+    badSizeInput.thisSize = sizeof(SliceInputTest) - 8;
+    check(sceVideodec2DecodeFirstSlice(decoderHandle, &badSizeInput, &validFrame) == ErrStructureSize, "DecodeFirstSlice accepted invalid input size");
+    auto badSizeFrame = validFrame;
+    badSizeFrame.thisSize = sizeof(SceVideodec2::FrameBuffer) - 8;
+    check(sceVideodec2DecodeFirstSlice(decoderHandle, &validInput, &badSizeFrame) == ErrStructureSize, "DecodeFirstSlice accepted invalid frameBuffer size");
+
+    auto badInput = validInput;
+    badInput.auData = nullptr;
+    check(sceVideodec2DecodeFirstSlice(decoderHandle, &badInput, &validFrame) == ErrSliceInput, "DecodeFirstSlice accepted null auData");
+    badInput = validInput;
+    badInput.auSize = 0;
+    check(sceVideodec2DecodeFirstSlice(decoderHandle, &badInput, &validFrame) == ErrSliceInput, "DecodeFirstSlice accepted zero auSize");
+    badInput = validInput;
+    badInput.field30 = 0;
+    check(sceVideodec2DecodeFirstSlice(decoderHandle, &badInput, &validFrame) == ErrSliceInput, "DecodeFirstSlice accepted zero field30");
+    badInput = validInput;
+    badInput.field34 = 0;
+    check(sceVideodec2DecodeFirstSlice(decoderHandle, &badInput, &validFrame) == ErrSliceInput, "DecodeFirstSlice accepted zero field34");
+    badInput = validInput;
+    badInput.reserved39 = 1;
+    check(sceVideodec2DecodeFirstSlice(decoderHandle, &badInput, &validFrame) == ErrSliceInput, "DecodeFirstSlice accepted non-zero reserved39");
+    badInput = validInput;
+    badInput.reserved3c = 1;
+    check(sceVideodec2DecodeFirstSlice(decoderHandle, &badInput, &validFrame) == ErrSliceInput, "DecodeFirstSlice accepted non-zero reserved3c");
+
+    auto badFrame = validFrame;
+    badFrame.frameBuffer = nullptr;
+    check(sceVideodec2DecodeFirstSlice(decoderHandle, &validInput, &badFrame) == ErrFrameBufferPointer, "DecodeFirstSlice accepted null frameBuffer pointer");
+    badFrame.frameBuffer = alignedStorage.data() + 1;
+    check(sceVideodec2DecodeFirstSlice(decoderHandle, &validInput, &badFrame) == ErrFrameBufferAlignment, "DecodeFirstSlice accepted unaligned frameBuffer pointer");
+    badFrame = validFrame;
+    badFrame.frameBufferSize = 0;
+    check(sceVideodec2DecodeFirstSlice(decoderHandle, &validInput, &badFrame) == ErrFrameBufferSize, "DecodeFirstSlice accepted zero frameBufferSize");
+    check(throws([&] { sceVideodec2DecodeFirstSlice(decoderHandle, &validInput, &validFrame); }), "DecodeFirstSlice did not reach NotImplemented");
+
+    errno = 71;
+    check(sceVideodec2DecodeNextSlice(decoderHandle, nullptr) == ErrArgumentPointer && errno == 71, "DecodeNextSlice accepted null input");
+    check(sceVideodec2DecodeNextSlice(decoderHandle, unmapped) == ErrArgumentPointer && errno == 71, "DecodeNextSlice accepted unmapped input");
+    check(sceVideodec2DecodeNextSlice(decoderHandle, &badSizeInput) == ErrStructureSize, "DecodeNextSlice accepted invalid input size");
+    badInput = validInput;
+    badInput.auData = nullptr;
+    check(sceVideodec2DecodeNextSlice(decoderHandle, &badInput) == ErrSliceInput, "DecodeNextSlice accepted null auData");
+    badInput = validInput;
+    badInput.auSize = 0;
+    check(sceVideodec2DecodeNextSlice(decoderHandle, &badInput) == ErrSliceInput, "DecodeNextSlice accepted zero auSize");
+    badInput = validInput;
+    badInput.field30 = 0;
+    check(sceVideodec2DecodeNextSlice(decoderHandle, &badInput) == ErrSliceInput, "DecodeNextSlice accepted zero field30");
+    badInput = validInput;
+    badInput.reserved3a = 1;
+    check(sceVideodec2DecodeNextSlice(decoderHandle, &badInput) == ErrSliceInput, "DecodeNextSlice accepted non-zero reserved3a");
+    check(throws([&] { sceVideodec2DecodeNextSlice(decoderHandle, &validInput); }), "DecodeNextSlice did not reach NotImplemented");
+
+    SceVideodec2::OutputInfo output;
+    const auto rawByteAt = [&](std::size_t offset) {
+        std::uint8_t value = 0;
+        std::memcpy(&value, reinterpret_cast<const std::uint8_t*>(&output) + offset, sizeof(value));
+        return value;
+    };
+    std::memset(&output, 0xa5, sizeof(output));
+    errno = 71;
+    check(sceVideodec2SyncAllSlice(decoderHandle, nullptr, nullptr) == ErrArgumentPointer && errno == 71, "SyncAllSlice accepted null output");
+    check(sceVideodec2SyncAllSlice(decoderHandle, reinterpret_cast<SceVideodec2::OutputInfo*>(static_cast<std::uintptr_t>(0x10)), nullptr) == ErrArgumentPointer && errno == 71, "SyncAllSlice accepted unmapped output");
+    output.thisSize = sizeof(SceVideodec2::OutputInfo) - 8;
+    check(sceVideodec2SyncAllSlice(decoderHandle, &output, nullptr) == ErrStructureSize, "SyncAllSlice accepted invalid output size");
+    check(rawByteAt(offsetof(SceVideodec2::OutputInfo, isValid)) == 0xa5, "SyncAllSlice cleared isValid when output size was invalid");
+
+    std::memset(&output, 0xa5, sizeof(output));
+    output.thisSize = sizeof(SceVideodec2::OutputInfo);
+    check(sceVideodec2SyncAllSlice(decoderHandle, &output, nullptr) == ErrArgumentPointer, "SyncAllSlice accepted null syncResult");
+    check(rawByteAt(offsetof(SceVideodec2::OutputInfo, isValid)) == 0 && rawByteAt(offsetof(SceVideodec2::OutputInfo, isErrorFrame)) == 0xa5 && static_cast<std::uint8_t>(output.pictureCount) == 0xa5, "SyncAllSlice did not clear only isValid before rejecting null syncResult");
+
+    std::memset(&output, 0xa5, sizeof(output));
+    output.thisSize = sizeof(SceVideodec2::OutputInfo);
+    SliceSyncResultTest badSync{0x10, 0, 0, nullptr};
+    check(sceVideodec2SyncAllSlice(decoderHandle, &output, &badSync) == ErrStructureSize, "SyncAllSlice accepted invalid syncResult size");
+    check(rawByteAt(offsetof(SceVideodec2::OutputInfo, isValid)) == 0, "SyncAllSlice did not clear isValid before rejecting syncResult size");
+
+    SliceSyncResultTest validSync{sizeof(SliceSyncResultTest), 0, 0, nullptr};
+    output.thisSize = sizeof(SceVideodec2::OutputInfo);
+    check(throws([&] { sceVideodec2SyncAllSlice(decoderHandle, &output, &validSync); }), "SyncAllSlice did not reach NotImplemented");
+
+    check(sceVideodec2DeleteDecoder_nid_postfix(decoderHandle) == 0, "Videodec2DeleteDecoder failed");
+    check(sceVideodec2DecodeFirstSlice(decoderHandle, &validInput, &validFrame) == ErrDecoderHandle, "DecodeFirstSlice accepted deleted decoder");
+    check(sceVideodec2DecodeNextSlice(decoderHandle, &validInput) == ErrDecoderHandle, "DecodeNextSlice accepted deleted decoder");
+    check(sceVideodec2SyncAllSlice(decoderHandle, &output, &validSync) == ErrDecoderHandle, "SyncAllSlice accepted deleted decoder");
+}
+
 int main() {
     try {
         testGenericPictureInfoValidation();
@@ -610,15 +840,44 @@ int main() {
         testGenericPictureInfoLifetime();
         testPictureInfoOfReusedFrameBuffer();
         testDecode();
+        testDecodeRecoveryPoint();
         testHevc();
-        testHevcCrop();
+        testHevcCrop(HevcCroppedStream, {0, 0, 0, 2});
+        testHevcCrop(HevcCropped422Stream, {1, 2, 6, 8});
+        testHevcCrop(HevcCropped444Stream, {2, 4, 6, 8});
         testHevcMain10();
         testWithoutOutput();
+        testUnmappedSyncAndPictureInfo();
+        testUnwritableFrameBuffer();
         testRejectedUnitDoesNotBlockQueue();
         testOversizedUnitIsRejectedBeforeCopy();
         testSyncWrappers();
         testVp9PictureInfo();
         testVp9PictureInfoOfAvcPicture();
+        testVideodec2SliceValidation();
+        {
+            Session session;
+            errno = 71;
+            check(throws([&] {
+                      std::uint64_t handle = 0;
+                      sceVdecswCreateDecoder(nullptr, reinterpret_cast<const SceVideodec2::DecoderMemoryInfo*>(static_cast<std::uintptr_t>(0x10)), &handle);
+                  }) && errno == 71,
+                  "unreadable memory info must throw without changing errno");
+            errno = 71;
+            check(throws([&] {
+                      sceVdecswSetDecodeInput(session.decoder, reinterpret_cast<const SceVideodec2::InputData*>(static_cast<std::uintptr_t>(0x10)));
+                  }) && errno == 71,
+                  "unreadable decode input must throw without changing errno");
+            const SceVideodec2::InputData badAu{sizeof(SceVideodec2::InputData), reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(0x10)), 16, 0, 0, 0};
+            errno = 71;
+            check(throws([&] { sceVdecswSetDecodeInput(session.decoder, &badAu); }) && errno == 71,
+                  "unreadable AU data must throw without changing errno");
+            errno = 71;
+            check(throws([&] {
+                      sceVdecswSetDecodeOutput(session.decoder, reinterpret_cast<const FrameBuffer*>(static_cast<std::uintptr_t>(0x10)));
+                  }) && errno == 71,
+                  "unreadable decode output must throw without changing errno");
+        }
         std::puts("Vdecsw tests passed");
         return 0;
     } catch (const std::exception& error) {

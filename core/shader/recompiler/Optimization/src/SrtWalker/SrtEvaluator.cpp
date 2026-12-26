@@ -1,5 +1,6 @@
 #include "Optimization/SrtWalker/SrtEvaluator.hpp"
 #include "Optimization/SrtWalker/SrtAddressArithmetic.hpp"
+#include "Optimization/SrtWalker/SrtFloatArithmetic.hpp"
 #include "Optimization/SrtWalker/SrtInstructionPredicates.hpp"
 #include "IntermediateRepresentation/IrBuilder.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
@@ -50,7 +51,7 @@ DenseValues::DenseValues(std::size_t values) : _size(values) {
     }
     if (_array->size() < values) _array->resize(values);
     _slots = _array->data();
-    pool.stamp += 2u;
+    pool.stamp += 3u;
     _stamp = pool.stamp;
 }
 
@@ -61,6 +62,8 @@ DenseValues::~DenseValues() {
 
 template<typename TNode>
 bool BasicEvaluator<TNode>::Evaluate(TNode value, std::uint32_t& result) {
+    ++_walk;
+    if (_cleanEvaluator != nullptr) ++_cleanEvaluator->_walk;
     std::uint64_t wide = 0;
     if (!EvaluateWide(value, wide)) {
         return false;
@@ -71,6 +74,9 @@ bool BasicEvaluator<TNode>::Evaluate(TNode value, std::uint32_t& result) {
 
 template<typename TNode>
 bool BasicEvaluator<TNode>::EvaluateWide(TNode value, std::uint64_t& result) {
+    if (!value.Valid()) {
+        return false;
+    }
     if (value.HasImmediate()) {
         const auto bits = value.ImmediateBits();
         switch (value.Type()) {
@@ -87,11 +93,11 @@ bool BasicEvaluator<TNode>::EvaluateWide(TNode value, std::uint64_t& result) {
         return false;
     }
     const TNode& inst = value;
-    if (_masked && inst.Type() == IrType::Bool && ActiveMaskImplies(_activeMask, inst)) {
+    if (_masked && inst.Type() == IrType::Bool && ActiveMaskImplies(_program, _activeMask, inst)) {
         result = 1u;
         return true;
     }
-    if (_masked && IsRuntimeSelect(inst.Opcode()) && inst.ArgumentCount() == 3 && ActiveMaskImplies(_activeMask, inst.Argument(0))) {
+    if (_masked && IsRuntimeSelect(inst.Opcode()) && inst.ArgumentCount() == 3 && ActiveMaskImplies(_program, _activeMask, inst.Argument(0))) {
         return EvaluateWide(inst.Argument(1), result);
     }
     if (inst.Id() < _dense.Size()) {
@@ -101,12 +107,20 @@ bool BasicEvaluator<TNode>::EvaluateWide(TNode value, std::uint64_t& result) {
             return true;
         }
         if (slot.stamp == _dense.Visiting()) {
+            ++_failed.cycles;
+            return false;
+        }
+        if (slot.stamp == _dense.Failed() && FailsAgain(slot.value)) {
             return false;
         }
         slot.stamp = _dense.Visiting();
+        const auto failedBefore = _failed;
+        const auto nullRootsBefore = _nullRoots != nullptr ? *_nullRoots : 0u;
         std::uint64_t out = 0;
         if (!EvaluateInst(inst, out)) {
-            slot.stamp = 0;
+            const bool repeatable = _failed.cycles == failedBefore.cycles && (_nullRoots == nullptr || *_nullRoots == nullRootsBefore);
+            if (repeatable) slot = {_dense.Failed(), RecordFailure(failedBefore)};
+            else slot.stamp = 0;
             static const bool debug = std::getenv("APS5_SRT_DEBUG") != nullptr;
             if (debug) std::fprintf(stderr, "[srt] cannot evaluate %s (%zu arguments)\n", std::string(IrOpcodeName(inst.Opcode())).c_str(), inst.ArgumentCount());
             return false;
@@ -115,13 +129,13 @@ bool BasicEvaluator<TNode>::EvaluateWide(TNode value, std::uint64_t& result) {
         result = out;
         return true;
     }
-    if (_cache.Find(inst.Value(), result)) {
+    if (_cache.Find(inst.Identity(), result)) {
         return true;
     }
-    if (std::find(_visiting.begin(), _visiting.end(), inst.Value()) != _visiting.end()) {
+    if (std::find(_visiting.begin(), _visiting.end(), inst.Identity()) != _visiting.end()) {
         return false;
     }
-    _visiting.push_back(inst.Value());
+    _visiting.push_back(inst.Identity());
     std::uint64_t out = 0;
     const bool evaluated = EvaluateInst(inst, out);
     _visiting.pop_back();
@@ -130,9 +144,38 @@ bool BasicEvaluator<TNode>::EvaluateWide(TNode value, std::uint64_t& result) {
         if (debug) std::fprintf(stderr, "[srt] cannot evaluate %s (%zu arguments)\n", std::string(IrOpcodeName(inst.Opcode())).c_str(), inst.ArgumentCount());
         return false;
     }
-    _cache.Insert(inst.Value(), out);
+    _cache.Insert(inst.Identity(), out);
     result = out;
     return true;
+}
+
+template<typename TNode>
+std::uint64_t BasicEvaluator<TNode>::RecordFailure(const FailedReads& before) {
+    Failure failure;
+    if (_failed.refused != before.refused) failure.refusedWalk = _walk;
+    if (_failed.inaccessible != before.inaccessible) failure.inaccessible = *_inaccessible;
+    if (!failure.refusedWalk && !failure.inaccessible.active) return 0;
+    _failures.push_back(failure);
+    return _failures.size();
+}
+
+template<typename TNode>
+bool BasicEvaluator<TNode>::FailsAgain(std::uint64_t recorded) {
+    if (recorded == 0u) return true;
+    const auto& failure = _failures[recorded - 1u];
+    if (failure.refusedWalk && *failure.refusedWalk != _walk) return false;
+    if (failure.inaccessible.active) {
+        if (_inaccessible == nullptr) return false;
+        NoteInaccessible(failure.inaccessible);
+    }
+    if (failure.refusedWalk) ++_failed.refused;
+    return true;
+}
+
+template<typename TNode>
+void BasicEvaluator<TNode>::NoteInaccessible(const InaccessibleRead& read) {
+    *_inaccessible = read;
+    ++_failed.inaccessible;
 }
 
 template<typename TNode>
@@ -146,8 +189,8 @@ bool BasicEvaluator<TNode>::Arg(const TNode& inst, std::size_t index, std::uint6
 
 template<typename TNode>
 bool BasicEvaluator<TNode>::EvaluatePhi(const TNode& inst, std::uint64_t& result) {
-    IrValue* value = ResolveInvariantPhi(_program, inst.Value());
-    return value != nullptr && EvaluateWide(TNode::From(_program, value), result);
+    TNode value;
+    return ResolveInvariantPhiNode(_program, inst, value) && EvaluateWide(value, result);
 }
 
 template<typename TNode>
@@ -223,7 +266,7 @@ bool BasicEvaluator<TNode>::EvaluateRawRead(const TNode& inst, std::uint64_t& re
     if (!argsEvaluated) {
         return false;
     }
-    const auto base = ((high << 32u) | static_cast<std::uint32_t>(low)) & AddressMask;
+    const auto base = inst.Opcode() == IrOpcode::ReadConstBuffer ? ConstBufferBase(low, high) : ((high << 32u) | static_cast<std::uint32_t>(low)) & AddressMask;
     const auto immediate = static_cast<std::int64_t>(static_cast<std::int32_t>(mem.offset));
     std::uint64_t address = 0;
     if (inst.Opcode() == IrOpcode::ReadConstBuffer) {
@@ -250,24 +293,24 @@ bool BasicEvaluator<TNode>::EvaluateRawRead(const TNode& inst, std::uint64_t& re
     } else {
         const auto relative = (immediate & ~std::int64_t {3}) + static_cast<std::int64_t>(static_cast<std::uint32_t>(offset) & ~3u);
         if (!AddSignedAddress(base & ~std::uint64_t {3}, relative, address)) {
-            if (_inaccessible != nullptr && _runtime.accessible != nullptr && LoadedFromMemory(*handle.Value())) {
-                *_inaccessible = {inst.Value(), ((base & ~std::uint64_t {3}) + static_cast<std::uint64_t>(relative)) & AddressMask};
+            if (_inaccessible != nullptr && _runtime.accessible != nullptr && LoadedFromMemoryNode(handle)) {
+                NoteInaccessible({true, inst.template Flags<MemoryFlags>().pc, ((base & ~std::uint64_t {3}) + static_cast<std::uint64_t>(relative)) & AddressMask});
             }
             return false;
         }
     }
-    if (_nullRoots != nullptr && base == 0 && !LoadedFromMemory(*handle.Value())) {
+    if (_nullRoots != nullptr && base == 0 && !LoadedFromMemoryNode(handle)) {
         ++*_nullRoots;
         result = 0;
         return true;
     }
     if (_runtime.userDataUse != nullptr) _runtime.userDataUse->reads.emplace_back(address, origin);
-    if (_inaccessible != nullptr && _runtime.accessible != nullptr && !_runtime.accessible(_runtime.userContext, address, sizeof(std::uint32_t)) && LoadedFromMemory(*handle.Value())) {
-        *_inaccessible = {inst.Value(), address};
+    if (_inaccessible != nullptr && _runtime.accessible != nullptr && !_runtime.accessible(_runtime.userContext, address, sizeof(std::uint32_t)) && LoadedFromMemoryNode(handle)) {
+        NoteInaccessible({true, inst.template Flags<MemoryFlags>().pc, address});
         return false;
     }
     if (auto* trace = _runtime.readTrace; trace != nullptr) {
-        if (inst.Value() == trace->leaf) trace->leaves.emplace_back(trace->leafSlot, address);
+        if (inst.Identity() == trace->leaf) trace->leaves.emplace_back(trace->leafSlot, address);
         else trace->otherReads.push_back(address);
     }
     std::uint32_t word = 0;
@@ -277,6 +320,7 @@ bool BasicEvaluator<TNode>::EvaluateRawRead(const TNode& inst, std::uint64_t& re
         const bool ok = _runtime.readMemory(_runtime.userContext, address, &word);
         if (scoped) static_cast<void>(_runtime.descriptorScope(_runtime.userContext, 0u));
         if (!ok) {
+            ++_failed.refused;
             return false;
         }
     } else {
@@ -294,6 +338,7 @@ std::optional<std::size_t> evaluatedArguments(IrOpcode opcode) {
         case IrOpcode::BitCastF32U32:
         case IrOpcode::ConvertF32U32:
         case IrOpcode::ConvertU32F32:
+        case IrOpcode::ConvertS32F32:
         case IrOpcode::FPTrunc32:
         case IrOpcode::FPIsNan32:
         case IrOpcode::BitwiseNot32:
@@ -340,6 +385,7 @@ std::optional<std::size_t> evaluatedArguments(IrOpcode opcode) {
         case IrOpcode::SelectU1:
         case IrOpcode::SelectF32: return 3u;
         case IrOpcode::BitFieldInsert: return 4u;
+        case IrOpcode::NanPropagateF32: return 6u;
         default: return std::nullopt;
     }
 }
@@ -374,6 +420,7 @@ std::optional<bool> evaluableAlone(const IrResourcePlan& program, const IrValue&
             if (source == nullptr || source->Opcode() != IrOpcode::CompositeConstructU32x4 || source->ArgumentCount() != 4u || index == nullptr || !index->HasImmediate() || index->Type() != IrType::U32 || index->ImmediateU32() >= 4u) return false;
             return std::nullopt;
         }
+        case IrOpcode::NanPropagateF32: return value.ArgumentCount() < 6u ? std::optional(false) : std::nullopt;
         case IrOpcode::CompositeExtractU64:
         case IrOpcode::CompositeExtractU32x2: {
             if (value.ArgumentCount() < 2) return true;
@@ -405,8 +452,8 @@ bool BasicEvaluator<TNode>::MayEvaluate(const IrResourcePlan& program, IrValue* 
     std::array<std::byte, 2048> scratch;
     std::pmr::monotonic_buffer_resource arena(scratch.data(), scratch.size());
     std::pmr::unordered_map<const IrValue*, bool> known(&arena);
-    const auto takesActiveArm = [activeMask](const IrValue* current) {
-        return activeMask != nullptr && IsRuntimeSelect(current->Opcode()) && current->ArgumentCount() == 3 && ActiveMaskImplies(activeMask, current->Argument(0));
+    const auto takesActiveArm = [activeMask, &program](const IrValue* current) {
+        return activeMask != nullptr && IsRuntimeSelect(current->Opcode()) && current->ArgumentCount() == 3 && ActiveMaskImplies(program, activeMask, current->Argument(0));
     };
     std::pmr::vector<IrValue*> required(&arena);
     const auto requirements = [&program, &takesActiveArm, &required](IrValue* current) {
@@ -455,7 +502,7 @@ bool BasicEvaluator<TNode>::MayEvaluate(const IrResourcePlan& program, IrValue* 
         const auto [current, expanded] = pending.back();
         pending.pop_back();
         if (known.contains(current)) continue;
-        if (activeMask != nullptr && current->Type() == IrType::Bool && ActiveMaskImplies(activeMask, current)) {
+        if (activeMask != nullptr && current->Type() == IrType::Bool && ActiveMaskImplies(program, activeMask, current)) {
             known.emplace(current, true);
             continue;
         }
@@ -502,10 +549,15 @@ bool BasicEvaluator<TNode>::MayDecide(const IrResourcePlan& program, IrValue* va
     if (value == nullptr) return false;
     value = value->Resolve();
     if (const auto found = decided.find(value); found != decided.end()) return found->second;
+    decided.emplace(value, false);
     const auto decides = [&program, &decided, value](std::size_t index) { return value->Argument(index) != nullptr && MayDecide(program, value->Argument(index), decided); };
     const auto decidable = [&] {
         if (MayEvaluate(program, value)) return true;
         switch (value->Opcode()) {
+            case IrOpcode::Phi: {
+                IrValue* resolved = ResolveInvariantPhi(program, value);
+                return resolved != nullptr && MayDecide(program, resolved, decided);
+            }
             case IrOpcode::LogicalNot: return value->ArgumentCount() == 1u && decides(0);
             case IrOpcode::LogicalAnd:
             case IrOpcode::LogicalOr: return value->ArgumentCount() == 2u && (decides(0) || decides(1));
@@ -514,7 +566,7 @@ bool BasicEvaluator<TNode>::MayDecide(const IrResourcePlan& program, IrValue* va
             default: return false;
         }
     }();
-    decided.emplace(value, decidable);
+    decided[value] = decidable;
     return decidable;
 }
 
@@ -547,8 +599,36 @@ EvaluatorReads BasicEvaluator<TNode>::Reads(const IrResourcePlan& program, const
 }
 
 template<typename TNode>
+EvaluatorReads BasicEvaluator<TNode>::Reads(const IrResourcePlan& program, const TNode& value) {
+    if (value.IsIdentity()) {
+        return EvaluatorReads::Arguments;
+    }
+    if (value.HasImmediate()) {
+        return EvaluatorReads::Nothing;
+    }
+    switch (value.Opcode()) {
+        case IrOpcode::LoadAddressU32:
+        case IrOpcode::ReadConstBuffer: return IsRawRead(program, value.Opcode(), value.template Flags<MemoryFlags>().index) ? EvaluatorReads::Closure : EvaluatorReads::Nothing;
+        case IrOpcode::CompositeConstructU32x4:
+        case IrOpcode::CompositeConstructU32x2:
+        case IrOpcode::IAddCarry32:
+        case IrOpcode::GetUserData:
+        case IrOpcode::GetShaderBase:
+        case IrOpcode::Phi:
+        case IrOpcode::ReadFirstLane:
+        case IrOpcode::BitCastU32F32:
+        case IrOpcode::BitCastF32U32:
+        case IrOpcode::CompositeExtractU64:
+        case IrOpcode::CompositeExtractU32x4:
+        case IrOpcode::CompositeExtractU32x2:
+        case IrOpcode::ReadConst: return EvaluatorReads::Arguments;
+        default: return evaluatedArguments(value.Opcode()) ? EvaluatorReads::Arguments : EvaluatorReads::Nothing;
+    }
+}
+
+template<typename TNode>
 bool BasicEvaluator<TNode>::EvaluateInst(const TNode& inst, std::uint64_t& result) {
-    if (Reads(_program, *inst.Value()) == EvaluatorReads::Nothing) {
+    if (Reads(_program, inst) == EvaluatorReads::Nothing) {
         return false;
     }
     std::uint64_t a = 0;
@@ -570,17 +650,19 @@ bool BasicEvaluator<TNode>::EvaluateInst(const TNode& inst, std::uint64_t& resul
         case IrOpcode::Phi: return EvaluatePhi(inst, result);
         case IrOpcode::ReadFirstLane: {
             for (const auto* outer = this; outer != nullptr; outer = outer->_outer) {
-                if (outer->_firstLane == inst.Value()) return false;
+                if (outer->_firstLane == inst.Identity()) return false;
             }
             const TNode mask = inst.Argument(1);
             BasicEvaluator active(_program, _runtime, _cleanFlatSlots, _cleanEvaluator, &mask);
             active._outer = this;
-            active._firstLane = inst.Value();
+            active._firstLane = inst.Identity();
             active._addressDepth = _addressDepth;
             active._descriptorBytes = _descriptorBytes;
             active.ReportInaccessibleReads(_inaccessible);
             active.ReportNullRootReads(_nullRoots);
-            return active.EvaluateWide(inst.Argument(0), result);
+            const bool evaluated = active.EvaluateWide(inst.Argument(0), result);
+            _failed.Add(active._failed, {});
+            return evaluated;
         }
         case IrOpcode::BitCastU32F32:
         case IrOpcode::BitCastF32U32: return Arg(inst, 0, result);
@@ -604,7 +686,9 @@ bool BasicEvaluator<TNode>::EvaluateInst(const TNode& inst, std::uint64_t& resul
                 const auto savedBytes = _cleanEvaluator->_descriptorBytes;
                 _cleanEvaluator->_addressDepth = _addressDepth;
                 _cleanEvaluator->_descriptorBytes = _descriptorBytes;
+                const auto failedBefore = _cleanEvaluator->_failed;
                 const bool ok = _cleanEvaluator->EvaluateWide(TNode::SrtRead(_program, slot), result);
+                _failed.Add(_cleanEvaluator->_failed, failedBefore);
                 _cleanEvaluator->_addressDepth = savedDepth;
                 _cleanEvaluator->_descriptorBytes = savedBytes;
                 return ok;
@@ -681,12 +765,31 @@ bool BasicEvaluator<TNode>::EvaluateInst(const TNode& inst, std::uint64_t& resul
                 return true;
             }
             return false;
+        case IrOpcode::ConvertS32F32:
+            if (Arg(inst, 0, a)) {
+                const auto value = Float32(a);
+                if (!std::isfinite(value) || value < -2147483648.0f || value > 2147483520.0f) {
+                    return false;
+                }
+                result = static_cast<std::uint32_t>(static_cast<std::int32_t>(value));
+                return true;
+            }
+            return false;
         case IrOpcode::FPMul32:
             if (binary()) {
                 result = Float32Bits(Float32(a) * Float32(b));
                 return true;
             }
             return false;
+        case IrOpcode::NanPropagateF32: {
+            std::array<std::uint64_t, 6> values{};
+            if (inst.ArgumentCount() < values.size()) return false;
+            for (std::size_t index = 0; index < values.size(); ++index) {
+                if (!Arg(inst, index, values[index])) return false;
+            }
+            result = PropagateNanF32(values);
+            return true;
+        }
         case IrOpcode::FPTrunc32:
             if (Arg(inst, 0, a)) {
                 result = Float32Bits(std::trunc(Float32(a)));

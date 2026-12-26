@@ -4,8 +4,9 @@
 #include <windows.h>
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
-        std::fprintf(stderr, "usage: %s <libc.prx>\n", argv[0]);
+    const bool inPage = argc == 3 && std::strcmp(argv[2], "in-page") == 0;
+    if (argc != 2 && !inPage) {
+        std::fprintf(stderr, "usage: %s <libc.prx> [in-page]\n", argv[0]);
         return 2;
     }
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
@@ -15,6 +16,12 @@ int main(int argc, char** argv) {
     });
     if (LoadLibraryExA(argv[1], nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) == nullptr) {
         std::fprintf(stderr, "%s: LoadLibraryEx failed with error %lu\n", argv[1], GetLastError());
+        return 1;
+    }
+    if (inPage) {
+        const ULONG_PTR information[] = {0, 0x10000, 0xc000007f};
+        RaiseException(EXCEPTION_IN_PAGE_ERROR, EXCEPTION_NONCONTINUABLE, 3, information);
+        std::fputs("in-page exception returned\n", stderr);
         return 1;
     }
     static const char narrow[] = "allocation failed in the heap";

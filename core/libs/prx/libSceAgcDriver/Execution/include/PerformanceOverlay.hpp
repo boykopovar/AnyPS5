@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -44,9 +45,21 @@ public:
     static void AddGpuNanoseconds(std::uint64_t nanoseconds);
     static void AddDriverNanoseconds(std::uint64_t nanoseconds);
     static void CountPipeline();
+    static void AddPacketNanoseconds(bool draw, std::uint64_t nanoseconds);
+    static std::uint64_t DrawPacketNanoseconds();
+    static std::uint64_t DispatchPacketNanoseconds();
     static std::uint64_t GpuNanoseconds();
     static std::uint64_t DriverNanoseconds();
     static std::uint64_t Pipelines();
+    static std::uint64_t PipelinesBuilding();
+
+    class PipelineBuild {
+    public:
+        PipelineBuild();
+        ~PipelineBuild();
+        PipelineBuild(const PipelineBuild&) = delete;
+        PipelineBuild& operator=(const PipelineBuild&) = delete;
+    };
     static bool GpuEnabled();
     static bool DriverEnabled();
 };
@@ -159,6 +172,7 @@ struct OverlayMemory {
 struct OverlayDetails {
     std::optional<OverlayMemory> vram;
     std::optional<std::uint64_t> ram;
+    std::optional<int> cpuCelsius;
     VkExtent2D display{};
     VkExtent2D window{};
 };
@@ -260,9 +274,28 @@ std::optional<OverlayMemory> ParseCommitCharge(std::string_view meminfo);
 std::optional<OverlayMemory> ReadCommitCharge();
 std::optional<std::uint64_t> ReadPageFaults();
 std::optional<std::uint64_t> ReadPhysicalMemoryBytes();
-std::int32_t OverlayScale(VkExtent2D extent, const OverlayContent& content);
+std::int32_t OverlayScale(VkExtent2D extent, const OverlayContent& content, std::int32_t requested = 0);
+std::int32_t OverlayScaleRequest(const char* value);
 OverlayLayout LayOutOverlay(const OverlayContent& content, VkExtent2D extent, OverlayCorner corner);
 std::array<std::array<float, 4>, OverlayColorCount> OverlayPalette(VkFormat format, VkColorSpaceKHR colorSpace);
+std::array<std::array<float, 4>, OverlayColorCount> ColorblindOverlayPalette(std::array<std::array<float, 4>, OverlayColorCount> palette);
+
+class OverlayCpuTemperature {
+public:
+    using Source = std::function<std::optional<int>()>;
+
+    explicit OverlayCpuTemperature(Source source);
+    std::optional<int> Sample();
+
+private:
+    struct State {
+        Source source;
+        std::atomic<int> celsius{-1};
+        std::atomic<bool> reading{false};
+    };
+
+    std::shared_ptr<State> state;
+};
 
 class PerformanceOverlay {
 public:
@@ -334,6 +367,7 @@ private:
     OverlayDetailSample detailSample;
     DetailState detail;
     std::optional<OverlayStatistics::Clock::time_point> sampledAt;
+    OverlayCpuTemperature cpuTemperature;
     std::uint64_t toggles = 0;
     std::uint32_t page = 0;
 };

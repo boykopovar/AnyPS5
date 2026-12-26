@@ -4,7 +4,10 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "SceTypes.hpp"
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
+#include <stdexcept>
+#include <string>
 #include <thread>
 
 namespace {
@@ -13,6 +16,17 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "libc internal mtx: %s\n", message);
     std::abort();
+}
+
+template<typename TCall>
+bool Faults(const char* name, TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strncmp(message, name, std::strlen(name)) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 template<typename TCall>
@@ -34,10 +48,25 @@ int LockAndUnlock(PthreadMutex* mutex) {
     return _Mtxunlock_nid_postfix(mutex);
 }
 
+bool OverrideThrows(const char* name) {
+    void* handle = nullptr;
+    try {
+        _ZNSt8__sce_v236_Mtx_init_with_default_name_overrideEPP13pthread_mutexiPKc_nid_postfix(&handle, 1, name);
+    } catch (...) {
+        return true;
+    }
+    _ZNSt8__sce_v212_Mtx_destroyEPP13pthread_mutex_nid_postfix(&handle);
+    return false;
+}
+
 }
 
 int main() {
     PthreadMutex mutex = nullptr;
+    Require(Faults("scePthreadMutexInit", [] { _Mtxinit_nid_postfix(nullptr, nullptr); }), "a null handle pointer faults in _Mtxinit");
+    Require(Faults("pthread_mutex_lock_nid_postfix", [] { _Mtxlock_nid_postfix(nullptr); }), "a null handle pointer faults in _Mtxlock");
+    Require(Faults("pthread_mutex_unlock_nid_postfix", [] { _Mtxunlock_nid_postfix(nullptr); }), "a null handle pointer faults in _Mtxunlock");
+    Require(Faults("pthread_mutex_destroy_nid_postfix", [] { _Mtxdst_nid_postfix(nullptr); }), "a null handle pointer faults in _Mtxdst");
     Require(_Mtxinit_nid_postfix(&mutex, "File") == 0, "init with a name succeeds");
     Require(mutex != nullptr, "init stores a mutex");
     Require(_Mtxlock_nid_postfix(&mutex) == 0, "first lock succeeds");
@@ -61,6 +90,10 @@ int main() {
     PthreadMutex longName = nullptr;
     Require(_Mtxinit_nid_postfix(&longName, "ANameLongerThanTheThirtyTwoByteLabel") == 0, "a long name is truncated");
     Require(_Mtxdst_nid_postfix(&longName) == 0, "a mutex with a long name is destroyed");
+
+    PthreadMutex unreadable = nullptr;
+    Require(_Mtxinit_nid_postfix(&unreadable, reinterpret_cast<const char*>(0x10)) == 1 && unreadable == nullptr,
+        "an unreadable name is refused before the mutex is made");
 
     PthreadMutex zeroed = nullptr;
     Require(_Mtxunlock_nid_postfix(&zeroed) == 1, "unlocking a zeroed mutex fails");
@@ -89,5 +122,11 @@ int main() {
     Require(_ZNSt8__sce_v29_Mtx_lockEPP13pthread_mutex_nid_postfix(reinterpret_cast<void**>(&plainOverride)) == Busy, "a plain override mutex refuses a second lock");
     Require(_ZNSt8__sce_v211_Mtx_unlockEPP13pthread_mutex_nid_postfix(reinterpret_cast<void**>(&plainOverride)) == 0, "the plain override mutex unlocks");
     Require(_ZNSt8__sce_v212_Mtx_destroyEPP13pthread_mutex_nid_postfix(reinterpret_cast<void**>(&plainOverride)) == 0, "the plain override mutex is destroyed");
+    Require(!OverrideThrows(nullptr), "an override init with a null name does not throw");
+    Require(!OverrideThrows(""), "an override init with an empty name does not throw");
+    Require(!OverrideThrows(std::string(31, 'n').c_str()), "an override init with a 31-character name does not throw");
+    Require(OverrideThrows(std::string(32, 'n').c_str()), "an override init with a 32-character name throws");
+    Require(OverrideThrows(std::string(33, 'n').c_str()), "an override init with a 33-character name throws");
+    Require(OverrideThrows(std::string(40, 'n').c_str()), "an override init with a 40-character name throws");
     return 0;
 }

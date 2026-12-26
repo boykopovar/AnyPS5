@@ -175,6 +175,37 @@ class DebtSplitTests(unittest.TestCase):
             expected,
         )
 
+    def test_relink_keeps_link_titles(self):
+        source = "docs/dev/TechnicalDebt.md"
+        destination = "docs/dev/debt/example.md"
+
+        for title in ('"t"', "'t'", "(t)"):
+            with self.subTest(title=title):
+                self.assertEqual(
+                    debt_split.relink(f"[a](../../core/x.cpp {title})", source, destination),
+                    f"[a](../../../core/x.cpp {title})",
+                )
+
+
+    def test_relink_keeps_link_titles_with_escaped_delimiters(self):
+        source = "docs/dev/TechnicalDebt.md"
+        destination = "docs/dev/debt/example.md"
+        for title in (r'"a \"quote\""', r"'it\'s'", r"(a \(b\))"):
+            with self.subTest(title=title):
+                self.assertEqual(
+                    debt_split.relink(f"[a](../../core/x.cpp {title})", source, destination),
+                    f"[a](../../../core/x.cpp {title})",
+                )
+
+    def test_relink_keeps_whitespace_after_link_titles(self):
+        source = "docs/dev/TechnicalDebt.md"
+        destination = "docs/dev/debt/example.md"
+        for link in ('../../core/x.cpp "t" ', "<../../core/x.cpp> 't'	", "../../core/x.cpp (t)  "):
+            with self.subTest(link=link):
+                self.assertEqual(
+                    debt_split.relink(f"[a]({link})", source, destination),
+                    f"[a]({link.replace('../../', '../../../')})",
+                )
 
     def test_split_preserves_root_relative_links(self):
         targets = ("/AnyPS5/guide.html#usage", "/images/example.png", "/")
@@ -213,7 +244,8 @@ class DebtSplitTests(unittest.TestCase):
         return (self.root / path).read_text(encoding="utf-8")
 
     def tool(self, command):
-        return subprocess.run([sys.executable, str(TOOL), command], cwd=self.root, capture_output=True, text=True, timeout=20)
+        return subprocess.run([sys.executable, str(TOOL), command], cwd=self.root, capture_output=True, text=True,
+                              encoding="utf-8", timeout=20)
 
     def split(self):
         directory, streams = os.getcwd(), (sys.stdout, sys.stderr)
@@ -229,6 +261,25 @@ class DebtSplitTests(unittest.TestCase):
     def commit(self, message):
         self.git("add", "-A")
         self.git("commit", "-qm", message)
+
+    def test_non_utf8_inputs_name_the_file(self):
+        (self.root / INDEX).write_bytes(b"\xff\xfe")
+        result = self.tool("split")
+        self.assertEqual(result.returncode, 2)
+        expected = str((self.root / INDEX).resolve()).replace("\\", "/").casefold()
+        self.assertIn(expected, result.stderr.replace("\\", "/").casefold())
+        self.assertIn("utf-8", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.write(INDEX, ORIGINAL)
+        debt = self.root / debt_split.debt_file("libSceA")
+        debt.parent.mkdir(parents=True, exist_ok=True)
+        debt.write_bytes(b"\xff\xfe")
+        result = self.tool("split")
+        self.assertEqual(result.returncode, 2)
+        expected = str(debt.resolve()).replace("\\", "/").casefold()
+        self.assertIn(expected, result.stderr.replace("\\", "/").casefold())
+        self.assertIn("utf-8", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_split_preserves_external_urls_and_rewrites_local_links(self):
         links = ["HTTPS://example.test/guide#intro", "//example.test/guide#intro",
@@ -284,6 +335,17 @@ class DebtSplitTests(unittest.TestCase):
         stub = A_STUB.replace("../../", "../../../")
         self.assertEqual(self.read("docs/dev/debt/libSceA.md"), moved.replace(stub, stub + "\n" + extra.replace("../../", "../../../")))
         self.assertEqual(self.read(INDEX).count("[debt](debt/)"), 1)
+
+    @unittest.skipIf(os.name == "nt", "Windows paths cannot end in a space")
+    def test_split_runs_in_a_checkout_whose_path_ends_in_a_space(self):
+        self.root = Path(self.directory.name) / "checkout "
+        self.root.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.write(INDEX, ORIGINAL)
+        result = self.tool("split")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("docs/dev/debt/libSceA.md", result.stdout.split())
+        self.assertNotIn(A_STUB.split(" - ")[0], self.read(INDEX))
 
     def rebase(self, stubs, functional):
         self.commit("docs: record technical debt")
@@ -510,12 +572,21 @@ class DebtSplitTests(unittest.TestCase):
 
     def test_main_reports_non_git_repository(self):
         with tempfile.TemporaryDirectory() as empty_dir:
-            with patch("pathlib.Path.cwd", return_value=Path(empty_dir)):
-                with patch("sys.stderr", new_callable=io.StringIO) as stderr:
-                    with self.assertRaises(SystemExit) as cm:
-                        debt_split.main(["split"])
-                    self.assertEqual(cm.exception.code, 2)
-                    self.assertIn("not a git repository", stderr.getvalue())
+            with patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(Path(empty_dir).parent)}):
+                with patch("pathlib.Path.cwd", return_value=Path(empty_dir)):
+                    with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                        with self.assertRaises(SystemExit) as cm:
+                            debt_split.main(["split"])
+                        self.assertEqual(cm.exception.code, 2)
+                        self.assertIn("not a git repository", stderr.getvalue())
+
+    def test_main_reports_missing_git_executable(self):
+        with patch.object(debt_split.subprocess, "run", side_effect=FileNotFoundError(2, "No such file or directory", "git")):
+            with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                with self.assertRaises(SystemExit) as cm:
+                    debt_split.main(["split"])
+                self.assertEqual(cm.exception.code, 2)
+                self.assertIn("cannot run git", stderr.getvalue())
 
 
     def test_split_keeps_the_note_and_sub_headings_of_an_existing_debt_file(self):
@@ -531,6 +602,18 @@ class DebtSplitTests(unittest.TestCase):
         self.assertEqual(text.count(A_STUB), 1)
         self.assertLess(text.index("A hand-written note"), text.index("### Silent stubs"))
 
+    def test_split_keeps_the_paragraphs_and_tables_of_an_existing_debt_file_apart(self):
+        existing = ("# libSceA technical debt\n\nA note above the sections\nthat spans two lines.\n\n### Silent stubs\n\n"
+                    "- [libSceA](../../../core/libs/prx/libSceA/Export.cpp) - `sceAOne` returns 0\n\n"
+                    "A paragraph after the entry.\n\n| Name | NID |\n| --- | --- |\n| `sceAOne` | `abc` |\n\n"
+                    "- [libSceA](../../../core/libs/prx/libSceA/Two.cpp) - `sceATwo` ignores its flags\n")
+        self.write("docs/dev/debt/libSceA.md", existing)
+        extra = "- [libSceA](../../core/libs/prx/libSceA/Export.cpp) - `sceAExtra` returns 1"
+        self.write(INDEX, "# Project technical debt\n\n### Silent stubs\n\n" + extra + "\n")
+        self.split()
+        self.assertEqual(self.read("docs/dev/debt/libSceA.md"),
+                         existing + "- [libSceA](../../../core/libs/prx/libSceA/Export.cpp) - `sceAExtra` returns 1\n")
+
     def test_a_debt_file_with_only_a_note_is_written_and_not_deleted(self):
         debt_split.write_debt(self.root, "libSceA", {}, [], ["A note that belongs to no section."])
         self.assertIn("A note that belongs to no section.", self.read("docs/dev/debt/libSceA.md"))
@@ -543,6 +626,151 @@ class DebtSplitTests(unittest.TestCase):
         self.assertIn("above the first ### section", result.stderr)
         self.assertFalse((self.root / "docs/dev/debt").exists())
         self.assertNotEqual(before, "")
+
+
+    def test_parse_groups_headings_entries_and_text(self):
+        text = "# libX\n\n### change\n\n- [a](../../../core/libs/prx/libX/a.cpp) (libX) gap\n  continued\n\nplain text\n"
+        items = debt_split.parse(text)
+        kinds = [kind for kind, _, _ in items]
+        self.assertEqual(kinds, ["heading", "heading", "entry", "text"])
+        self.assertEqual(items[2][1], "change")
+        self.assertIn("continued", items[2][2])
+        self.assertEqual(items[3][2], "plain text")
+
+
+    def test_key_is_set_for_entries_only(self):
+        entry = "- [a](../../../core/libs/prx/libX/a.cpp) (libX) gap"
+        self.assertIsNone(debt_split.key("heading", "## change"))
+        self.assertIsNone(debt_split.key("text", "plain text"))
+        self.assertEqual(debt_split.key("entry", entry), debt_split.debt_name(entry))
+
+
+    def test_debt_file_is_under_debt_dir(self):
+        self.assertEqual(debt_split.debt_file("libc"), "docs/dev/debt/libc.md")
+
+
+    def test_separated_puts_a_blank_between_entries_and_text(self):
+        self.assertEqual(debt_split.separated(["- a", "- b", "text"]), ["- a", "- b", "", "text"])
+class RelinkUnfencedTests(unittest.TestCase):
+    def test_relink_unfenced_rewrites_relative_links_and_keeps_urls(self):
+        text = "see [x](../img/x.png) and [y](https://example.com/a) and [z](#anchor)"
+        moved = debt_split.relink_unfenced(text, "docs/dev/a.md", "docs/dev/debt/b.md")
+        self.assertIn("[x](../../img/x.png)", moved)
+        self.assertIn("[y](https://example.com/a)", moved)
+        self.assertIn("[z](../a.md#anchor)", moved)
+
+
+    def test_render_index_separates_headings_and_text_and_ends_with_one_newline(self):
+        index = [("heading", "# T"), ("text", "note"), ("heading", "### S"), ("entry", "- a"), ("entry", "- b")]
+        self.assertEqual(debt_split.render_index(index), "# T\n\nnote\n\n### S\n\n- a\n- b\n")
+        self.assertEqual(debt_split.render_index([("entry", "- a"), ("entry", "- b")]), "- a\n- b\n")
+
+
+class SectionsOfTests(unittest.TestCase):
+    def test_lists_third_level_headings_in_order(self):
+        text = "# Title\n\n### Alpha\n- a\n\n### Beta\n- b\n"
+        self.assertEqual(debt_split.sections_of(text), ["Alpha", "Beta"])
+
+    def test_text_without_sections_has_none(self):
+        self.assertEqual(debt_split.sections_of("# Title\n- a\nbody\n"), [])
+        self.assertEqual(debt_split.sections_of(""), [])
+
+
+class ReadPreambleTests(unittest.TestCase):
+    def write(self, root, text):
+        path = root / debt_split.debt_file("lib")
+        path.parent.mkdir(parents=True)
+        path.write_text(text, encoding="utf-8")
+
+    def test_returns_text_before_the_first_section_without_the_title(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            self.write(root, "# Lib\n\nIntro text.\n\n### Sec\n- a\n")
+            self.assertEqual(debt_split.read_preamble(root, "lib"), ["Intro text."])
+
+    def test_second_level_headings_are_kept(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            self.write(root, "# Lib\n## Notes\nbody\n### Sec\n- a\n")
+            self.assertEqual(debt_split.read_preamble(root, "lib"), ["## Notes", "body"])
+
+    def test_missing_file_has_no_preamble(self):
+        with tempfile.TemporaryDirectory() as name:
+            self.assertEqual(debt_split.read_preamble(Path(name), "lib"), [])
+
+
+class RenderTests(unittest.TestCase):
+    def test_render_orders_sections_and_separates_entries(self):
+        out = debt_split.render("# T", {"B": ["- b"], "A": ["- a"]}, ["A", "B"])
+        self.assertEqual(out, "# T\n\n### A\n\n- a\n\n### B\n\n- b\n")
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        subprocess.run(["git", "-C", str(self.root), "init", "-q", "-b", "main"], check=True, capture_output=True)
+        index = self.root / INDEX
+        index.parent.mkdir(parents=True, exist_ok=True)
+        index.write_text(ORIGINAL, encoding="utf-8")
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            result = subprocess.run([sys.executable, str(TOOL), "split"], cwd=self.root,
+                                    stdout=write_fd, stderr=subprocess.PIPE, timeout=20)
+        finally:
+            os.close(write_fd)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = debt_split.sys.stdout
+        try:
+            debt_split.sys.stdout = None
+            debt_split.write_stdout("output")
+        finally:
+            debt_split.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = debt_split.sys.stdout
+        try:
+            broken = BrokenPipe()
+            debt_split.sys.stdout = broken
+            with patch.object(debt_split.os, "open", side_effect=OSError(24, "too many open files")):
+                debt_split.write_stdout("output")
+            self.assertIsNot(debt_split.sys.stdout, broken)
+            debt_split.sys.stdout.flush()
+        finally:
+            debt_split.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = debt_split.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            debt_split.sys.stdout = broken
+            with patch.object(debt_split.os, "open", return_value=devnull), \
+                    patch.object(debt_split.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                debt_split.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(debt_split.sys.stdout, broken)
+            debt_split.sys.stdout.flush()
+        finally:
+            debt_split.sys.stdout = original
 
 
 if __name__ == "__main__":

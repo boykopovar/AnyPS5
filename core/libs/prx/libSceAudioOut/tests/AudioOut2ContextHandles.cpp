@@ -1,9 +1,11 @@
 #include "prx/libSceAudioOut/libSceAudioOut.hpp"
 #include "SceTypes.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <random>
 #include <string>
@@ -16,7 +18,18 @@
 #include <unistd.h>
 #endif
 
-constexpr std::size_t testPageSize = 4096;
+std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
+
+const std::size_t testPageSize = HostPageSize();
 
 void* AllocatePage(bool readable) {
 #ifdef _WIN32
@@ -35,6 +48,28 @@ void FreePage(void* page) {
 #endif
 }
 
+
+void* AllocateGuardedPages() {
+#ifdef _WIN32
+    void* pages = VirtualAlloc(nullptr, testPageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    DWORD previous = 0;
+    if (pages != nullptr && VirtualProtect(static_cast<char*>(pages) + testPageSize, testPageSize, PAGE_NOACCESS, &previous) == 0) return nullptr;
+    return pages;
+#else
+    void* pages = mmap(nullptr, testPageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pages == MAP_FAILED) return nullptr;
+    if (mprotect(static_cast<char*>(pages) + testPageSize, testPageSize, PROT_NONE) != 0) return nullptr;
+    return pages;
+#endif
+}
+
+void FreeGuardedPages(void* pages) {
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, testPageSize * 2);
+#endif
+}
 
 static void Require(bool value, const char* message) {
     if (value) return;
@@ -89,6 +124,13 @@ void RequireInvalidContext(AudioOut2ContextHandle context) {
     Require(sceAudioOut2LoContextDestroy(context) == errorInvalidHandle, "a context that does not exist was destroyed through the low-latency call");
 }
 
+void ContextAttributesNullList() {
+    const auto context = CreateContext();
+    Require(sceAudioOut2ContextSetAttributes(context, nullptr, 0) == static_cast<int>(0x80268001), "an empty null attribute list was not refused with the console code");
+    Require(sceAudioOut2ContextSetAttributes(context, nullptr, 1) == static_cast<int>(0x80268001), "a null attribute list with a count was not refused with the console code");
+    Require(sceAudioOut2ContextDestroy(context) == 0, "a live context was not destroyed");
+}
+
 void DestroyedContextIsInvalid() {
     const auto context = CreateContext();
     AudioOut2PortHandle port = 0;
@@ -107,6 +149,74 @@ void UncreatedContextIsInvalid() {
     std::uint32_t available = 99;
     Require(sceAudioOut2ContextGetQueueLevel(live, &level, &available) == 0 && level + available == 1, "a live context lost its queue level");
     Require(sceAudioOut2ContextDestroy(live) == 0, "a live context was not destroyed");
+}
+
+void QueueLevelRejectsUnwritableOutputs() {
+    const auto context = CreateContext();
+    auto* const invalidOutput = reinterpret_cast<std::uint32_t*>(0x10);
+    std::uint32_t level = 77;
+    std::uint32_t available = 78;
+    errno = 73;
+    Require(sceAudioOut2ContextGetQueueLevel(context, invalidOutput, &available) == static_cast<int>(0x80260502), "an unwritable queue-level output was accepted");
+    Require(available == 78 && errno == 73, "a failed queue-level copy changed the other output or errno");
+    Require(sceAudioOut2ContextGetQueueLevel(context, &level, invalidOutput) == static_cast<int>(0x80260502), "an unwritable available-queue output was accepted");
+    Require(level <= 1 && errno == 73, "a failed available-queue copy lost the first output or changed errno");
+    Require(sceAudioOut2LoContextGetQueueLevel(context, invalidOutput, nullptr) == static_cast<int>(0x80260502), "the low-latency wrapper accepted an unwritable queue-level output");
+    Require(errno == 73, "the low-latency wrapper changed errno");
+    Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0 && level + available == 1, "a valid queue query failed after rejected outputs");
+    Require(sceAudioOut2ContextDestroy(context) == 0, "the queue-query context was not destroyed");
+}
+
+void ContextMemoryNullSize() {
+    AudioOut2ContextParam params{};
+    Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters did not reset");
+    Require(sceAudioOut2ContextQueryMemory(&params, nullptr) == static_cast<int>(0x80268001), "a null size pointer was not refused with the console code");
+}
+
+void ContextMemoryQuery() {
+    constexpr std::size_t consoleSizes[3] = {64108, 84492, 107788};
+    constexpr std::uint32_t ports[3] = {1, 8, 16};
+    for (int i = 0; i < 3; ++i) {
+        AudioOut2ContextParam params{};
+        Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters did not reset");
+        params.max_ports = ports[i];
+        std::size_t size = 0;
+        Require(sceAudioOut2ContextQueryMemory(&params, &size) == 0 && size == consoleSizes[i], "the context memory is not the size the console asks for");
+        params.queue_depth = 8;
+        params.num_grains = 1024;
+        size = 0;
+        Require(sceAudioOut2ContextQueryMemory(&params, &size) == 0 && size == consoleSizes[i], "the queue depth or the grain count changed the context memory");
+    }
+}
+
+void ContextMemoryRejectsUnreadableParams(int only) {
+    const auto selected = [only](int number) { return only == 0 || only == number; };
+    constexpr int errorInvalidArgument = static_cast<int>(0x80260502);
+    constexpr std::size_t sentinel = 0x5A5A5A5A;
+    void* const unreadable = AllocatePage(false);
+    Require(unreadable != nullptr, "an unreadable page was not mapped");
+    std::size_t size = sentinel;
+    if (selected(1)) {
+        errno = 61;
+        Require(sceAudioOut2ContextQueryMemory(static_cast<const AudioOut2ContextParam*>(unreadable), &size) == errorInvalidArgument, "unreadable query parameters were not refused");
+        Require(size == sentinel && errno == 61, "a refused query changed the size or errno");
+    }
+    if (selected(2)) Require(sceAudioOut2ContextQueryMemory(static_cast<const AudioOut2ContextParam*>(unreadable), nullptr) == static_cast<int>(0x80268001), "a null size pointer lost its console code for unreadable parameters");
+    FreePage(unreadable);
+
+    char* const pages = static_cast<char*>(AllocateGuardedPages());
+    Require(pages != nullptr, "the guarded pages were not mapped");
+    if (selected(3)) {
+        size = sentinel;
+        Require(sceAudioOut2ContextQueryMemory(reinterpret_cast<const AudioOut2ContextParam*>(pages + testPageSize - 2), &size) == errorInvalidArgument, "a port count that runs into an unreadable page was accepted");
+        Require(size == sentinel, "a refused query wrote the size");
+    }
+    if (selected(4)) {
+        const std::uint32_t ports = 8;
+        std::memcpy(pages + testPageSize - sizeof(ports), &ports, sizeof(ports));
+        Require(sceAudioOut2ContextQueryMemory(reinterpret_cast<const AudioOut2ContextParam*>(pages + testPageSize - sizeof(ports)), &size) == 0 && size == 84492, "the port count alone was not enough to answer the query");
+    }
+    FreeGuardedPages(pages);
 }
 
 void FirmwareExSignatures() {
@@ -190,6 +300,26 @@ void FirmwareExSignatures() {
     getVolume.value = readBack;
     getVolume.value_size = sizeof(readBack);
     Require(sceAudioOut2LoPortGetAttributes(exPort, &getVolume, 1) == 0 && readBack[0] == 0.5f && readBack[1] == 0.25f, "the volume attribute did not round trip");
+    auto* unreadableAttributes = reinterpret_cast<AudioOut2Attribute*>(0x10);
+    errno = 73;
+    Require(sceAudioOut2LoPortGetAttributes(exPort, unreadableAttributes, 1) == errorInvalidParam, "an unreadable port attribute record was accepted");
+    Require(errno == 73, "an unreadable port attribute record changed host errno");
+    Require(sceAudioOut2LoPortGetAttributes(portSentinel, unreadableAttributes, 1) == errorInvalidHandle, "an unreadable port attribute record hid an invalid handle");
+    Require(sceAudioOut2LoPortGetAttributes(exPort, unreadableAttributes, 0) == 0, "an empty port attribute read touched its pointer");
+    Require(sceAudioOut2LoPortGetAttributes(exPort, nullptr, 1) == errorInvalidParam, "a null port attribute record was accepted");
+    void* readOnlyValue = AllocatePage(true);
+    Require(readOnlyValue != nullptr, "a read-only port attribute output page was not mapped");
+    getVolume.value = readOnlyValue;
+    errno = 73;
+    Require(sceAudioOut2LoPortGetAttributes(exPort, &getVolume, 1) == errorInvalidParam, "an unwritable port attribute value was accepted");
+    Require(errno == 73, "an unwritable port attribute value changed host errno");
+    FreePage(readOnlyValue);
+    getVolume.value = readBack;
+    volume[0] = 0.75f;
+    volume[1] = 0.125f;
+    Require(sceAudioOut2PortSetAttributesEx(exPort, &setVolume, 1) == 0, "the attribute set through sceAudioOut2PortSetAttributesEx was refused");
+    Require(sceAudioOut2LoPortGetAttributes(exPort, &getVolume, 1) == 0 && readBack[0] == 0.75f && readBack[1] == 0.125f, "the volume set through sceAudioOut2PortSetAttributesEx did not round trip");
+    Require(sceAudioOut2PortSetAttributesEx(portSentinel, &setVolume, 1) == errorInvalidHandle, "sceAudioOut2PortSetAttributesEx accepted a dead port");
     AudioOut2Attribute badAttribute{};
     badAttribute.attribute_id = 5;
     badAttribute.value = readBack;
@@ -200,6 +330,10 @@ void FirmwareExSignatures() {
 
     Require(sceAudioOut2LoContextGetAttributes(context, &badAttribute, 0) == 0, "an empty context attribute read was refused");
     Require(sceAudioOut2LoContextGetAttributes(context, &badAttribute, 1) == errorInvalidParam, "an unknown context attribute was accepted");
+    errno = EBUSY;
+    Require(sceAudioOut2LoContextGetAttributes(context, reinterpret_cast<AudioOut2Attribute*>(std::uintptr_t{0x10}), 1) == errorInvalidParam,
+            "an unreadable context attribute list was accepted");
+    Require(errno == EBUSY, "an unreadable context attribute list preserves errno");
     badAttribute.attribute_id = 0x1e;
     Require(sceAudioOut2LoContextGetAttributes(context + 8, &badAttribute, 1) == errorInvalidParam, "a context attribute read on a dead context was not refused");
 
@@ -249,15 +383,54 @@ void OversizedGrainIsRefused() {
     Require(sceAudioOut2ContextDestroy(context) == 0, "a context at the queue cap was not destroyed");
 }
 
-int main() {
+void PortCreateGuestPointers() {
+    constexpr int errorInvalidArgument = static_cast<int>(0x80260502);
+    constexpr AudioOut2PortHandle portSentinel = 0x6B6B;
+    constexpr std::uint32_t formatStereoFloat = 2u << 8;
+    const auto context = CreateContext();
+    AudioOut2PortParam params{};
+    params.data_format = formatStereoFloat;
+    params.sampling_freq = 48000;
+    AudioOut2PortHandle port = portSentinel;
+    errno = EBUSY;
+    Require(sceAudioOut2PortCreate(context, reinterpret_cast<const AudioOut2PortParam*>(std::uintptr_t{0x10}), &port) == errorInvalidArgument,
+            "unreadable port parameters were accepted");
+    Require(port == portSentinel && errno == EBUSY, "unreadable port parameters wrote a handle or changed errno");
+    errno = EBUSY;
+    Require(sceAudioOut2PortCreate(context, &params, reinterpret_cast<AudioOut2PortHandle*>(std::uintptr_t{0x10})) == errorInvalidArgument,
+            "an unwritable port handle slot was accepted");
+    Require(errno == EBUSY, "an unwritable port handle slot changed errno");
+    AudioOut2PortHandle created = 0;
+    Require(sceAudioOut2PortCreate(context, &params, &created) == 0 && created != 0, "a port created after the refusals was refused");
+    Require(sceAudioOut2PortDestroy(created) == 0, "the port created after the refusals was not destroyed");
+    Require(sceAudioOut2ContextDestroy(context) == 0, "the context created for the refusals was not destroyed");
+}
+
+int main(int argc, char** argv) {
     const auto path = std::filesystem::temp_directory_path() / ("anyps5_audio_out2_context_handles-" + std::to_string(std::random_device{}()) + ".raw");
     std::filesystem::remove(path);
     SetEnvironment("SDL_AUDIODRIVER", "disk");
     SetEnvironment("SDL_DISKAUDIOFILE", path.string());
+    if (argc > 1) {
+        char* end = nullptr;
+        const long selector = std::strtol(argv[1], &end, 10);
+        if (end == argv[1] || *end != 0 || selector < 0 || selector > 4) {
+            std::fprintf(stderr, "audio out2 context handles: the case selector must be 0 to 4\n");
+            return 2;
+        }
+        ContextMemoryRejectsUnreadableParams(static_cast<int>(selector));
+        return 0;
+    }
     FirmwareExSignatures();
+    ContextMemoryNullSize();
+    ContextMemoryQuery();
+    ContextMemoryRejectsUnreadableParams(0);
+    PortCreateGuestPointers();
     OversizedGrainIsRefused();
     BadGuestPointersAreRefused();
     UncreatedContextIsInvalid();
+    ContextAttributesNullList();
+    QueueLevelRejectsUnwritableOutputs();
     DestroyedContextIsInvalid();
     std::filesystem::remove(path);
     std::puts("audio out2 context handles: PASS");

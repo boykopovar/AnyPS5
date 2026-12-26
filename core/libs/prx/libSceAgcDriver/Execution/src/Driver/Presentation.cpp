@@ -1,12 +1,20 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelLedger.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/NanSpeculationCounters.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include <algorithm>
 #include "prx/libSceAgcDriver/Execution/include/TracyZone.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RenderOverride.hpp"
+#include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <shared_mutex>
+#include <stdexcept>
 
 namespace AgcDriver::DriverDetail {
 
@@ -33,7 +41,11 @@ std::uint32_t Driver::reserveEopFlip(const FlipInfo& info, std::uint32_t token) 
         throw EopFlipAlreadyReserved{};
     }
     auto request = output->second->TryReserve(info);
-    if (!request) return 0;
+    if (!request) {
+        if (LabelLedgerEnabled()) LedgerFlip("eop flip refused by the video output (no room) handle %u index %d", info.handle, info.index);
+        return 0;
+    }
+    if (LabelLedgerEnabled()) LedgerFlip("eop flip reserved token 0x%x handle %u index %d mode %u", token, info.handle, info.index, info.mode);
     eopFlips.emplace(token, EopFlip{info, std::move(request)});
     nextEopToken = std::max(nextEopToken, token + 1);
     return token;
@@ -62,6 +74,11 @@ void Driver::UnregisterVideoOutput(std::uint32_t handle, const std::shared_ptr<I
     outputs.erase(it);
 }
 
+bool Driver::VideoOutputRegistered(std::uint32_t handle) {
+    std::lock_guard lock(mutex);
+    return outputs.contains(handle);
+}
+
 void Driver::AttachWindow(const PresentationWindow& window) {
     CheckFailure();
     std::unique_lock replacing(deviceReplacement);
@@ -84,13 +101,13 @@ void Driver::TracePresent(std::uint32_t width, std::uint32_t height) {
 }
 
 void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buffer, const DisplayBuffer* plane, bool opaque, void (*gpuReady)(void*), void* context) {
-    if (PerformanceTrace::Configured()) PerformanceTrace::Present(window.width, window.height, device.Load().get());
     PerformanceContext timingContext(window.timing.get());
     PerformanceTimer timing("Driver.Present");
     static thread_local bool pinned = false;
     if (!pinned) {
         pinned = true;
         PinWorkerThread("presenter");
+        NameDriverThread("presenter");
         GuestMemory::MarkPresenterThread();
     }
     CheckFailure();
@@ -101,8 +118,17 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
     static const std::size_t inFlight = VulkanDevice::FlipInFlight();
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     std::shared_ptr<VulkanDevice> presenting;
+    std::uint32_t traceWidth = 0;
+    std::uint32_t traceHeight = 0;
+    std::uint64_t traceSerial = 0;
     timing.Mark("validate");
     try {
+        std::shared_lock use(deviceReplacement);
+        if (PerformanceTrace::TraceFailed()) throw std::runtime_error("a trace session failed earlier in this run; its measurements are incomplete");
+        if (const auto bindless = device.Load(); bindless != nullptr && bindless->Window() == window.context && bindless->TextureServiceRunning()) {
+            bindless->BindlessPresentWait();
+            timing.Mark("bindless_wait");
+        }
         bool submitted = false;
         bool presentable = false;
         bool trailing = false;
@@ -114,6 +140,8 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
             timing.Mark("gpu_mutex_wait");
             require(device != nullptr && device->Window() == window.context, "presentation window is not attached to the device");
             presenting = device;
+            presenting->TakePresentTrace(traceWidth, traceHeight, traceSerial);
+            checkShaderHotReload();
             timing.Mark("device_setup");
             std::uint32_t drawableWidth = 0;
             std::uint32_t drawableHeight = 0;
@@ -124,6 +152,7 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
             presentable = presenting->Presentable();
             if (buffer != nullptr) require(buffer->width == window.width && buffer->height == window.height, "display buffer extent differs from output");
         }
+        use.unlock();
 
         if (presentable && !syncFlip) {
             if (inFlight != 0) {
@@ -188,6 +217,13 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
         }
         gpuReady(context);
         timing.Mark("release_and_callback");
+        if (PerformanceTrace::Configured() && presenting->TakePresentTrace(traceWidth, traceHeight, traceSerial)) {
+            try {
+                PerformanceTrace::Present(traceWidth, traceHeight, presenting.get(), traceSerial);
+            } catch (...) {
+                if (!PerformanceTrace::SessionStarted()) throw;
+            }
+        }
         TracyZone::MarkFrame();
         if (profile) reportPresents(waitedMs, inFlight);
         CheckFailure();
@@ -200,7 +236,7 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
 }
 
 void Driver::reportPresents(double waitedMs, std::size_t inFlight) {
-    static std::vector<double> waits;
+    static auto& waits = *new std::vector<double>;
     static VulkanDevice::PresentStatistics previous{};
     static std::uint64_t previousFlips = 0, windowSerial = 0, previousUnsignaled = 0;
     static auto lastReport = std::chrono::steady_clock::now();
@@ -209,6 +245,7 @@ void Driver::reportPresents(double waitedMs, std::size_t inFlight) {
     const auto now = std::chrono::steady_clock::now();
     if (now - lastReport < std::chrono::seconds(10)) return;
     lastReport = now;
+    ReportNanSpeculationCounters("boot");
     std::sort(waits.begin(), waits.end());
     const auto percentile = [&](double fraction) { return waits.empty() ? 0.0 : waits[std::min(waits.size() - 1, static_cast<std::size_t>(fraction * static_cast<double>(waits.size())))]; };
     const auto counts = VulkanDevice::PresentCounts();
@@ -229,6 +266,28 @@ void Driver::reportPresents(double waitedMs, std::size_t inFlight) {
 void Driver::ReleaseWindow(void* window) {
     std::lock_guard lock(GuestMemory::GpuMutex());
     if (device && device->Window() == window) device.Reset();
+}
+
+void Driver::checkShaderHotReload() {
+    if (!Graphics::RenderOverrideEnabled()) return;
+    static std::uint32_t frameCounter = 0;
+    if (++frameCounter % 30 != 0) return;
+    const std::filesystem::path trigger("hotreload/reload_shaders");
+    std::error_code error;
+    bool shouldReload = Graphics::ConsumeShaderReload();
+    if (std::filesystem::exists(trigger, error)) {
+        std::filesystem::remove(trigger, error);
+        shouldReload = true;
+    }
+    if (Graphics::PollRenderOverride() || shouldReload) HotReloadShaders();
+}
+
+void Driver::HotReloadShaders() {
+    const std::shared_ptr<VulkanDevice> currentDevice = device.Load();
+    if (currentDevice != nullptr) {
+        currentDevice->DropGraphicsPipelines();
+    }
+    std::fprintf(stderr, "[HOT-RELOAD] Pipeline cache cleared.\n");
 }
 
 }

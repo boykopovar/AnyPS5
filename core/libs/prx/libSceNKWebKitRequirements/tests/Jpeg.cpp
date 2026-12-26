@@ -1,6 +1,7 @@
 #include "prx/libSceNKWebKitRequirements/libSceNKWebKitRequirements.hpp"
 
 #include <cstddef>
+#include <csetjmp>
 #include <cstdint>
 #include <stdexcept>
 #include <cstdio>
@@ -67,13 +68,16 @@ void GenerateJpeg(std::vector<uint8_t>& outJpeg, int width, int height, int comp
     std::free(memBuf);
 }
 
-std::vector<uint8_t> DecompressHost(const std::vector<uint8_t>& jpegData, int& outWidth, int& outHeight, int& outComps) {
+std::vector<uint8_t> DecompressHost(const std::vector<uint8_t>& jpegData, int& outWidth, int& outHeight, int& outComps,
+    int inputColorSpace = -1, int outputColorSpace = -1) {
     jpeg_decompress_struct cinfo{};
     jpeg_error_mgr jerr{};
     cinfo.err = jpeg_std_error(&jerr);
     jpeg_create_decompress(&cinfo);
     jpeg_mem_src(&cinfo, jpegData.data(), jpegData.size());
     jpeg_read_header(&cinfo, TRUE);
+    if (inputColorSpace >= 0) cinfo.jpeg_color_space = static_cast<J_COLOR_SPACE>(inputColorSpace);
+    if (outputColorSpace >= 0) cinfo.out_color_space = static_cast<J_COLOR_SPACE>(outputColorSpace);
     jpeg_start_decompress(&cinfo);
 
     outWidth = cinfo.output_width;
@@ -120,11 +124,123 @@ static void APS5_VABI GuestTermSource(NKWebKit::GuestDecompressPtr cinfo) {
     (void)cinfo;
 }
 
-void TestDecode(const std::vector<uint8_t>& jpegData, const uint8_t* expectedMarkerData, size_t expectedMarkerLen) {
+struct Diagnostic {
+    int code;
+    int64_t warnings;
+    bool operator==(const Diagnostic&) const = default;
+};
+
+void HostDiagnostic(j_common_ptr cinfo) {
+    auto& messages = *static_cast<std::vector<Diagnostic>*>(cinfo->client_data);
+    messages.push_back({cinfo->err->msg_code, cinfo->err->num_warnings});
+}
+
+void APS5_VABI GuestDiagnostic(NKWebKit::GuestCommonPtr cinfo) {
+    auto& messages = *static_cast<std::vector<Diagnostic>*>(cinfo->client_data);
+    messages.push_back({cinfo->err->msg_code, cinfo->err->num_warnings});
+}
+
+void HostPromotingDiagnostic(j_common_ptr cinfo) {
+    HostDiagnostic(cinfo);
+    if (cinfo->err->msg_code == JWRN_EXTRANEOUS_DATA) cinfo->err->trace_level = 3;
+}
+
+void APS5_VABI GuestPromotingDiagnostic(NKWebKit::GuestCommonPtr cinfo) {
+    GuestDiagnostic(cinfo);
+    if (cinfo->err->msg_code == JWRN_EXTRANEOUS_DATA) cinfo->err->trace_level = 3;
+}
+
+void TestDiagnosticDispatch() {
+    bool matched = true;
+    for (const int traceLevel : {-1, 0, 1, 2, 3, 6}) {
+        std::vector<Diagnostic> hostMessages;
+        std::vector<Diagnostic> guestMessages;
+        jpeg_error_mgr hostError{};
+        jpeg_std_error(&hostError);
+        hostError.output_message = HostDiagnostic;
+        hostError.trace_level = traceLevel;
+        jpeg_common_struct host{};
+        host.err = &hostError;
+        host.client_data = &hostMessages;
+        NKWebKit::GuestJpegErrorMgr guestError{};
+        jpeg_std_error_nid_postfix(&guestError);
+        guestError.output_message = GuestDiagnostic;
+        guestError.trace_level = traceLevel;
+        NKWebKit::GuestJpegCommon guest{};
+        guest.err = &guestError;
+        guest.client_data = &guestMessages;
+        for (const int messageLevel : {-2, -1, 0, 1, 2, 3, 7, -1, -2, 0}) {
+            hostError.msg_code = guestError.msg_code = messageLevel < 0 ? JWRN_EXTRANEOUS_DATA : JTRC_SOI;
+            hostError.emit_message(&host, messageLevel);
+            guestError.emit_message(&guest, messageLevel);
+            AssertTrue(guestError.num_warnings == hostError.num_warnings, "diagnostic warning counts differ from libjpeg");
+        }
+        if (guestMessages != hostMessages) {
+            std::fprintf(stderr, "JPEG trace level %d: expected %zu messages, observed %zu\n", traceLevel, hostMessages.size(), guestMessages.size());
+            matched = false;
+        }
+        hostError.reset_error_mgr(&host);
+        guestError.reset_error_mgr(&guest);
+        AssertTrue(guestError.num_warnings == hostError.num_warnings && guestError.msg_code == hostError.msg_code,
+            "diagnostic reset differs from libjpeg");
+        AssertTrue(guestError.trace_level == hostError.trace_level, "diagnostic reset changed the trace level");
+    }
+    AssertTrue(matched, "JPEG warning and trace dispatch differs from libjpeg");
+}
+
+void TestHeaderDiagnostics(int traceLevel, bool defaultOutput, bool promote = false) {
+    std::vector<uint8_t> jpeg;
+    GenerateJpeg(jpeg, 16, 16, 3, JCS_RGB, false, 0, nullptr, 0);
+    jpeg.insert(jpeg.begin() + 2, 0x42);
+    std::vector<Diagnostic> hostMessages;
+    jpeg_error_mgr hostError{};
+    jpeg_decompress_struct host{};
+    host.err = jpeg_std_error(&hostError);
+    jpeg_create_decompress(&host);
+    host.client_data = &hostMessages;
+    hostError.output_message = promote ? HostPromotingDiagnostic : HostDiagnostic;
+    hostError.trace_level = traceLevel;
+    jpeg_mem_src(&host, jpeg.data(), jpeg.size());
+    AssertTrue(jpeg_read_header(&host, TRUE) == JPEG_HEADER_OK, "host warning fixture header failed");
+
+    std::vector<Diagnostic> guestMessages;
+    NKWebKit::GuestJpegErrorMgr guestError{};
+    jpeg_std_error_nid_postfix(&guestError);
+    NKWebKit::GuestJpegDecompress guest{};
+    guest.err = &guestError;
+    jpeg_CreateDecompress_nid_postfix(&guest, 62, sizeof(guest));
+    guest.client_data = &guestMessages;
+    guestError.trace_level = traceLevel;
+    if (!defaultOutput) guestError.output_message = promote ? GuestPromotingDiagnostic : GuestDiagnostic;
+    NKWebKit::GuestJpegSourceMgr source{};
+    source.next_input_byte = jpeg.data();
+    source.bytes_in_buffer = jpeg.size();
+    source.init_source = GuestInitSource;
+    source.fill_input_buffer = GuestFillInputBuffer;
+    source.skip_input_data = GuestSkipInputData;
+    source.resync_to_restart = GuestResyncToRestart;
+    source.term_source = GuestTermSource;
+    guest.src = &source;
+    AssertTrue(jpeg_read_header_nid_postfix(&guest, 1) == JPEG_HEADER_OK, "guest warning fixture header failed");
+    AssertTrue(guest.image_width == host.image_width && guest.image_height == host.image_height,
+        "warning fixture dimensions differ from libjpeg");
+    AssertTrue(hostError.num_warnings == 1 && guestError.num_warnings == hostError.num_warnings,
+        "warning fixture did not count its extraneous header byte");
+    AssertTrue(guestError.trace_level == hostError.trace_level, "header diagnostic callback trace levels differ");
+    if (!defaultOutput && guestMessages != hostMessages) {
+        std::fprintf(stderr, "JPEG header trace level %d: expected %zu messages, observed %zu\n", traceLevel, hostMessages.size(), guestMessages.size());
+        AssertTrue(false, "header diagnostics differ from libjpeg");
+    }
+    jpeg_destroy_decompress_nid_postfix(&guest);
+    jpeg_destroy_decompress(&host);
+}
+
+void TestDecode(const std::vector<uint8_t>& jpegData, const uint8_t* expectedMarkerData, size_t expectedMarkerLen,
+    int inputColorSpace = -1, int outputColorSpace = -1) {
     int hostWidth = 0;
     int hostHeight = 0;
     int hostComps = 0;
-    std::vector<uint8_t> hostPixels = DecompressHost(jpegData, hostWidth, hostHeight, hostComps);
+    std::vector<uint8_t> hostPixels = DecompressHost(jpegData, hostWidth, hostHeight, hostComps, inputColorSpace, outputColorSpace);
 
     NKWebKit::GuestJpegErrorMgr jerr{};
     auto* errRet = jpeg_std_error_nid_postfix(&jerr);
@@ -150,6 +266,8 @@ void TestDecode(const std::vector<uint8_t>& jpegData, const uint8_t* expectedMar
 
     int headerRet = jpeg_read_header_nid_postfix(&guest_cinfo, 1);
     AssertTrue(headerRet == 1, "jpeg_read_header failed");
+    if (inputColorSpace >= 0) guest_cinfo.jpeg_color_space = inputColorSpace;
+    if (outputColorSpace >= 0) guest_cinfo.out_color_space = outputColorSpace;
 
     jpeg_calc_output_dimensions_nid_postfix(&guest_cinfo);
     AssertTrue(guest_cinfo.output_width == static_cast<uint32_t>(hostWidth), "width mismatch");
@@ -180,6 +298,7 @@ void TestDecode(const std::vector<uint8_t>& jpegData, const uint8_t* expectedMar
 
     AssertTrue(jerr.num_warnings == 0, "the decode should not warn about corrupt data");
     AssertTrue(guestPixels == hostPixels, "decoded pixels differ from host libjpeg output");
+    if (inputColorSpace >= 0) std::printf("JPEG input/output color spaces %d/%d match native pixels.\n", inputColorSpace, outputColorSpace);
 }
 
 void TestProgressiveBuffered(const std::vector<uint8_t>& jpegData) {
@@ -209,12 +328,20 @@ void TestProgressiveBuffered(const std::vector<uint8_t>& jpegData) {
 
     AssertTrue(jpeg_has_multiple_scans_nid_postfix(&cinfo) == 1, "expected progressive multiple scans");
 
+    std::vector<uint8_t> buf(cinfo.output_width * cinfo.output_components);
+    uint8_t* rowPtr = buf.data();
+    AssertTrue(jpeg_start_output_nid_postfix(&cinfo, 2) == 1, "start second scan output");
+    AssertTrue(cinfo.input_scan_number == 1 && cinfo.comps_in_scan == 3, "expected interleaved first input scan");
+    while (cinfo.output_scanline < cinfo.output_height) {
+        AssertTrue(jpeg_read_scanlines_nid_postfix(&cinfo, &rowPtr, 1) == 1, "second scan output row");
+        AssertTrue(cinfo.input_scan_number == 2 && cinfo.comps_in_scan == 1 && cinfo.blocks_in_MCU == 1,
+                   "scanline read must publish the single-component input scan geometry");
+    }
+    AssertTrue(jpeg_finish_output_nid_postfix(&cinfo) == 1, "finish second scan output");
+
     while (jpeg_input_complete_nid_postfix(&cinfo) == 0) {
         jpeg_consume_input_nid_postfix(&cinfo);
     }
-
-    std::vector<uint8_t> buf(cinfo.output_width * cinfo.output_components);
-    uint8_t* rowPtr = buf.data();
 
     ret = jpeg_start_output_nid_postfix(&cinfo, cinfo.input_scan_number);
     AssertTrue(ret == 1, "start output failed");
@@ -326,6 +453,112 @@ void APS5_VABI RecordingErrorExit(NKWebKit::GuestCommonPtr cinfo) {
     g_errorExitParms[1] = cinfo->err->msg_parm.i[1];
 }
 
+struct SamplingResult {
+    bool aligned;
+    int rows;
+    int started;
+    int errors;
+    int code;
+    bool operator==(const SamplingResult&) const = default;
+};
+
+struct SamplingJump {
+    std::jmp_buf jump;
+    SamplingResult* result;
+};
+
+void NativeSamplingError(j_common_ptr info) {
+    auto* context = static_cast<SamplingJump*>(info->client_data);
+    ++context->result->errors;
+    context->result->code = info->err->msg_code;
+    std::longjmp(context->jump, 1);
+}
+
+int StartNativeSampling(j_decompress_ptr info, SamplingResult* result) {
+    SamplingJump context{};
+    context.result = result;
+    info->client_data = &context;
+    info->err->error_exit = NativeSamplingError;
+    if (setjmp(context.jump)) {
+        info->client_data = nullptr;
+        return 0;
+    }
+    const int started = jpeg_start_decompress(info);
+    info->client_data = nullptr;
+    return started;
+}
+
+SamplingResult NativeSampling(const std::vector<uint8_t>& image, int aligned, bool raw, bool fancy) {
+    jpeg_decompress_struct info{};
+    jpeg_error_mgr error{};
+    info.err = jpeg_std_error(&error);
+    jpeg_create_decompress(&info);
+    jpeg_mem_src(&info, image.data(), image.size());
+    AssertTrue(jpeg_read_header(&info, TRUE) == JPEG_HEADER_OK, "native sampling header failed");
+    info.CCIR601_sampling = aligned;
+    info.raw_data_out = raw;
+    info.do_fancy_upsampling = fancy;
+    jpeg_calc_output_dimensions(&info);
+    SamplingResult result{info.CCIR601_sampling != 0, info.rec_outbuf_height, 0, 0, 0};
+    result.started = StartNativeSampling(&info, &result);
+    jpeg_destroy_decompress(&info);
+    return result;
+}
+
+SamplingResult GuestSampling(const std::vector<uint8_t>& image, int aligned, bool raw, bool fancy) {
+    NKWebKit::GuestJpegDecompress info{};
+    NKWebKit::GuestJpegErrorMgr error{};
+    info.err = jpeg_std_error_nid_postfix(&error);
+    error.error_exit = RecordingErrorExit;
+    jpeg_CreateDecompress_nid_postfix(&info, 62, sizeof(info));
+    NKWebKit::GuestJpegSourceMgr source{};
+    source.next_input_byte = image.data();
+    source.bytes_in_buffer = image.size();
+    source.init_source = GuestInitSource;
+    source.fill_input_buffer = GuestFillInputBuffer;
+    source.skip_input_data = GuestSkipInputData;
+    source.resync_to_restart = GuestResyncToRestart;
+    source.term_source = GuestTermSource;
+    info.src = &source;
+    AssertTrue(jpeg_read_header_nid_postfix(&info, 1) == JPEG_HEADER_OK, "guest sampling header failed");
+    info.CCIR601_sampling = aligned;
+    info.raw_data_out = raw;
+    info.do_fancy_upsampling = fancy;
+    jpeg_calc_output_dimensions_nid_postfix(&info);
+    SamplingResult result{info.CCIR601_sampling != 0, info.rec_outbuf_height, 0, 0, 0};
+    g_errorExitCalls = 0;
+    g_errorExitCode = 0;
+    result.started = jpeg_start_decompress_nid_postfix(&info);
+    result.errors = g_errorExitCalls;
+    result.code = g_errorExitCode;
+    jpeg_destroy_decompress_nid_postfix(&info);
+    return result;
+}
+
+void TestSamplingAlignment() {
+    int passed = 0;
+    for (const bool progressive : {false, true}) {
+        for (const bool color : {false, true}) {
+            std::vector<uint8_t> image;
+            GenerateJpeg(image, 32, 32, color ? 3 : 1, color ? JCS_RGB : JCS_GRAYSCALE, progressive, 0, nullptr, 0);
+            for (const bool raw : {false, true}) {
+                for (const bool fancy : {false, true}) {
+                    for (const int aligned : {0, 1, 2, -1}) {
+                        const auto native = NativeSampling(image, aligned, raw, fancy);
+                        const auto guest = GuestSampling(image, aligned, raw, fancy);
+                        AssertTrue(native.errors == (aligned != 0 && !raw), "native sampling refusal control failed");
+                        AssertTrue(!native.errors || native.code == JERR_CCIR601_NOTIMPL, "native sampling error differs");
+                        if (native == guest) ++passed;
+                        else std::fprintf(stderr, "Sampling mismatch: progressive=%d color=%d raw=%d fancy=%d aligned=%d native_rows=%d guest_rows=%d native_error=%d guest_error=%d\n", progressive, color, raw, fancy, aligned, native.rows, guest.rows, native.code, guest.code);
+                    }
+                }
+            }
+        }
+    }
+    std::fprintf(stderr, "JPEG sampling alignment: %d/64 native comparisons passed\n", passed);
+    AssertTrue(passed == 64, "sampling alignment differs from native libjpeg");
+}
+
 void TestBadStructSize() {
     NKWebKit::GuestJpegErrorMgr jerr{};
     jpeg_std_error_nid_postfix(&jerr);
@@ -348,6 +581,36 @@ void TestBadStructSize() {
     AssertTrue(rejected, "an object whose creation failed should not be usable");
     jpeg_destroy_decompress_nid_postfix(&guest_cinfo);
     g_errorExitCalls = 0;
+}
+
+void TestCreateClearsObject() {
+    NKWebKit::GuestJpegErrorMgr jerr{};
+    jpeg_std_error_nid_postfix(&jerr);
+    const uint8_t previousInput[4]{};
+    NKWebKit::GuestJpegSourceMgr previousSource{};
+    previousSource.next_input_byte = previousInput;
+    previousSource.bytes_in_buffer = sizeof(previousInput);
+    int clientData = 0;
+
+    NKWebKit::GuestJpegDecompress cinfo;
+    std::memset(static_cast<void*>(&cinfo), 0xA5, sizeof(cinfo));
+    cinfo.err = &jerr;
+    cinfo.client_data = &clientData;
+    cinfo.src = &previousSource;
+    jpeg_CreateDecompress_nid_postfix(&cinfo, 62, sizeof(cinfo));
+
+    AssertTrue(previousSource.next_input_byte == previousInput && previousSource.bytes_in_buffer == sizeof(previousInput),
+        "jpeg_CreateDecompress should not write through the src left in the object's storage");
+    AssertTrue(cinfo.src == nullptr, "jpeg_CreateDecompress should clear src");
+    AssertTrue(cinfo.progress == nullptr, "jpeg_CreateDecompress should clear progress");
+    AssertTrue(cinfo.marker_list == nullptr, "jpeg_CreateDecompress should clear marker_list");
+    AssertTrue(cinfo.comp_info == nullptr, "jpeg_CreateDecompress should clear comp_info");
+    for (const void* table : cinfo.quant_tbl_ptrs) {
+        AssertTrue(table == nullptr, "jpeg_CreateDecompress should clear the quantization tables");
+    }
+    AssertTrue(cinfo.err == &jerr, "jpeg_CreateDecompress should keep err");
+    AssertTrue(cinfo.client_data == &clientData, "jpeg_CreateDecompress should keep client_data");
+    jpeg_destroy_decompress_nid_postfix(&cinfo);
 }
 
 void TestGuestErrorExit() {
@@ -406,12 +669,96 @@ void TestDefaultErrorExitThrows() {
     jpeg_destroy_decompress_nid_postfix(&guest_cinfo);
 }
 
+void TestSuccessiveImageMarkerReuse() {
+    const uint8_t markerA[] = "FIRST_IMAGE_MARKER_12345";
+    const uint8_t markerB[] = "SECOND_IMAGE_MARKER_WITH_DIFFERENT_LENGTH";
+    const uint8_t markerD[] = "FOURTH_IMG_MARKER_123456";
+    static_assert(sizeof(markerA) == sizeof(markerD));
+
+    std::vector<uint8_t> jpegA;
+    std::vector<uint8_t> jpegB;
+    std::vector<uint8_t> jpegC;
+    std::vector<uint8_t> jpegD;
+    GenerateJpeg(jpegA, 16, 16, 3, JCS_RGB, false, 0, markerA, sizeof(markerA));
+    GenerateJpeg(jpegB, 16, 16, 3, JCS_RGB, false, 0, markerB, sizeof(markerB));
+    GenerateJpeg(jpegC, 16, 16, 3, JCS_RGB, false, 0, nullptr, 0);
+    GenerateJpeg(jpegD, 16, 16, 3, JCS_RGB, false, 0, markerD, sizeof(markerD));
+
+    NKWebKit::GuestJpegErrorMgr jerr{};
+    jpeg_std_error_nid_postfix(&jerr);
+    NKWebKit::GuestJpegDecompress guest_cinfo{};
+    guest_cinfo.err = &jerr;
+    jpeg_CreateDecompress_nid_postfix(&guest_cinfo, 62, sizeof(NKWebKit::GuestJpegDecompress));
+    jpeg_save_markers_nid_postfix(&guest_cinfo, JPEG_APP0 + 1, 1024);
+
+    NKWebKit::GuestJpegSourceMgr srcMgr{};
+    srcMgr.init_source = GuestInitSource;
+    srcMgr.fill_input_buffer = GuestFillInputBuffer;
+    srcMgr.skip_input_data = GuestSkipInputData;
+    srcMgr.resync_to_restart = GuestResyncToRestart;
+    srcMgr.term_source = GuestTermSource;
+    guest_cinfo.src = &srcMgr;
+
+    const auto decodeAndCheck = [&](const std::vector<uint8_t>& data, const uint8_t* expectedMarker, size_t expectedLen) {
+        int hostW = 0;
+        int hostH = 0;
+        int hostC = 0;
+        const std::vector<uint8_t> hostPixels = DecompressHost(data, hostW, hostH, hostC);
+
+        srcMgr.next_input_byte = data.data();
+        srcMgr.bytes_in_buffer = data.size();
+
+        AssertTrue(jpeg_read_header_nid_postfix(&guest_cinfo, 1) == JPEG_HEADER_OK, "reused decompressor read_header failed");
+        if (expectedMarker != nullptr) {
+            AssertTrue(guest_cinfo.marker_list != nullptr, "expected marker missing on reused decompressor");
+            AssertTrue(guest_cinfo.marker_list->marker == JPEG_APP0 + 1, "unexpected marker code on reused decompressor");
+            AssertTrue(guest_cinfo.marker_list->data_length == expectedLen, "unexpected marker length on reused decompressor");
+            AssertTrue(std::memcmp(guest_cinfo.marker_list->data, expectedMarker, expectedLen) == 0,
+                "stale marker payload observed on reused decompressor");
+        } else {
+            AssertTrue(guest_cinfo.marker_list == nullptr, "stale marker persisted onto markerless image");
+        }
+
+        AssertTrue(jpeg_start_decompress_nid_postfix(&guest_cinfo) == 1, "reused decompressor start_decompress failed");
+        std::vector<uint8_t> guestPixels(guest_cinfo.output_width * guest_cinfo.output_height * guest_cinfo.output_components);
+        while (guest_cinfo.output_scanline < guest_cinfo.output_height) {
+            uint8_t* rowPtr = guestPixels.data() + guest_cinfo.output_scanline * guest_cinfo.output_width * guest_cinfo.output_components;
+            AssertTrue(jpeg_read_scanlines_nid_postfix(&guest_cinfo, &rowPtr, 1) == 1, "reused decompressor read_scanlines failed");
+        }
+        AssertTrue(guestPixels == hostPixels, "reused decompressor pixels differ from host");
+        AssertTrue(jpeg_finish_decompress_nid_postfix(&guest_cinfo) == 1, "reused decompressor finish_decompress failed");
+        AssertTrue(guest_cinfo.marker_list == nullptr, "marker_list not cleared after finish_decompress");
+    };
+
+    decodeAndCheck(jpegA, markerA, sizeof(markerA));
+    decodeAndCheck(jpegB, markerB, sizeof(markerB));
+    decodeAndCheck(jpegC, nullptr, 0);
+    decodeAndCheck(jpegD, markerD, sizeof(markerD));
+
+    jpeg_destroy_decompress_nid_postfix(&guest_cinfo);
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--diagnostic-output") == 0) {
+        TestHeaderDiagnostics(0, true);
+        std::puts("JPEG diagnostic output path passed");
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--create-object") == 0) {
+        TestCreateClearsObject();
+        std::puts("JPEG object creation passed");
+        return 0;
+    }
+    TestDiagnosticDispatch();
+    for (const int traceLevel : {0, 1, 3}) TestHeaderDiagnostics(traceLevel, false);
+    TestHeaderDiagnostics(0, false, true);
     TestBadStructSize();
+    TestSamplingAlignment();
     TestGuestErrorExit();
     TestDefaultErrorExitThrows();
+    TestSuccessiveImageMarkerReuse();
     if (!TestColormaps()) return 1;
     std::vector<uint8_t> baselineJpeg;
     const uint8_t app1Data[] = "EXIF_TEST_MARKER_PAYLOAD";
@@ -437,6 +784,17 @@ int main() {
     GenerateJpeg(progJpeg, 32, 32, 3, JCS_RGB, true, 0, nullptr, 0);
     TestDecode(progJpeg, nullptr, 0);
     TestProgressiveBuffered(progJpeg);
+
+    TestDecode(baselineJpeg, nullptr, 0, JCS_RGB, JCS_RGB);
+    TestDecode(baselineJpeg, nullptr, 0, JCS_YCbCr, JCS_RGB);
+    TestDecode(baselineJpeg, nullptr, 0, JCS_UNKNOWN, JCS_UNKNOWN);
+    TestDecode(grayJpeg, nullptr, 0, JCS_UNKNOWN, JCS_UNKNOWN);
+    TestDecode(progJpeg, nullptr, 0, JCS_RGB, JCS_RGB);
+    std::vector<uint8_t> cmykJpeg;
+    GenerateJpeg(cmykJpeg, 17, 13, 4, JCS_CMYK, false, 0, nullptr, 0);
+    TestDecode(cmykJpeg, nullptr, 0);
+    TestDecode(cmykJpeg, nullptr, 0, JCS_YCCK, JCS_CMYK);
+    TestDecode(cmykJpeg, nullptr, 0, JCS_UNKNOWN, JCS_UNKNOWN);
 
     std::printf("Jpeg tests passed.\n");
     return 0;

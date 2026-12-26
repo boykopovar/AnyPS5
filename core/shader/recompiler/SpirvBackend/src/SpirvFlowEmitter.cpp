@@ -1,9 +1,12 @@
+#include "SpirvBackend/SpirvImageEmitter.hpp"
 #include "SpirvBackend/SpirvFlowEmitter.hpp"
 #include "PipelineSpecialization.hpp"
 #include "SpirvBackend/SpirvBda.hpp"
+#include "SpirvBackend/SpirvEmitterHelpers.hpp"
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
 #include "SpirvBackend/SpirvRuntimeBuffer.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvSubgroup.hpp"
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -12,6 +15,13 @@
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
+#include <algorithm>
+#include <map>
+#include <unordered_map>
+#include <unordered_set>
+#include <bit>
+#include <optional>
+#include <span>
 
 namespace ShaderRecompiler {
 namespace {
@@ -101,13 +111,22 @@ void EmitReturnTerminator(SpirvValueEmitContext& ctx) {
         const auto value = state.module.AllocateId();
         state.module.AddFunction(spv::OpLoad, TypeI32(state), value, state.stencilRefVariable);
         const auto reference = Unary(state, spv::OpBitcast, TypeU32(state), value);
-        const auto masked = Binary(state, spv::OpBitwiseAnd, TypeU32(state), reference, ConstantU32(state, 0xffu));
         const auto offset = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::StencilReferenceOffset, state.program.Metadata().bindings.stencilReferenceDword);
         const auto pointer = state.module.AllocateId();
         state.module.AddFunction(spv::OpAccessChain, TypePushConstantElementPointer(state), pointer, state.pushConstantVariable, ConstantU32(state, 0u), offset);
         const auto expected = state.module.AllocateId();
         state.module.AddFunction(spv::OpLoad, TypeU32(state), expected, pointer);
-        EmitKillIfBoolFalse(state, Binary(state, spv::OpIEqual, TypeBool(state), masked, expected));
+        if (state.stencilReplayLateStore) {
+            EmitIfCondition(state, Binary(state, spv::OpUGreaterThan, TypeBool(state), expected, ConstantU32(state, 0xffffu)), [&] {
+                const auto address = state.module.AllocateId();
+                state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), address, Unary(state, spv::OpUConvert, TypeScalarU64(state), ConstantU32(state, 0u)));
+                state.module.AddFunction(spv::OpStore, address, ConstantU32(state, 0u), spv::MemoryAccessAlignedMask, 4u);
+            });
+        }
+        const auto ignored = Binary(state, spv::OpShiftRightLogical, TypeU32(state), expected, ConstantU32(state, 8u));
+        const auto checked = Binary(state, spv::OpBitwiseAnd, TypeU32(state), Unary(state, spv::OpNot, TypeU32(state), ignored), ConstantU32(state, 0xffu));
+        const auto differs = Binary(state, spv::OpBitwiseAnd, TypeU32(state), Binary(state, spv::OpBitwiseXor, TypeU32(state), reference, expected), checked);
+        EmitKillIfBoolFalse(state, Binary(state, spv::OpIEqual, TypeBool(state), differs, ConstantU32(state, 0u)));
     }
     EmitReturnReleasingScratch(state);
 }
@@ -172,13 +191,56 @@ std::uint32_t EmitWaveMaskBranchCondition(SpirvValueEmitContext& ctx, const Bloc
     return result;
 }
 
+std::uint32_t EmitSpannedUniformBool(SpirvEmitterState& state, std::uint32_t predicate) {
+    const auto ballot = state.module.AllocateId();
+    EmitSubgroupBallot(state, ballot, predicate);
+    const auto wave = EmitWaveBallot(state, ballot);
+    const auto low = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), low, wave, 0u);
+    return Binary(state, spv::OpINotEqual, TypeBool(state), EmitBinaryU32(state, spv::OpBitwiseAnd, low, ConstantU32(state, 1u)), ConstantU32(state, 0u));
+}
+
+bool SpannedConditionNeedsBroadcast(const IrValue* value, int depth = 0) {
+    if (value == nullptr || depth > 16) return true;
+    value = value->Resolve();
+    if (value->HasImmediate()) return false;
+    const auto op = value->Opcode();
+    if (op == IrOpcode::Phi || op == IrOpcode::ReadConst || op == IrOpcode::LoadVectorWindow || op == IrOpcode::LoadSplitState || op == IrOpcode::GetUserData ||
+        BufferAccessOf(op) != BufferAccess::None || SharedAccessOf(op) != SharedAccess::None ||
+        AddressOpcodeInfoOf(op).access != AddressAccess::None || ImageOpcodeInfoOf(op).access != ImageAccess::None) {
+        return true;
+    }
+    for (std::size_t index = 0; index < value->ArgumentCount(); ++index) {
+        if (SpannedConditionNeedsBroadcast(value->Argument(index), depth + 1)) return true;
+    }
+    return false;
+}
+
+bool EmitsSpannedBarrierInstruction(const SpirvEmitterState& state, const IrValue& inst) {
+    const auto op = inst.Opcode();
+    if (op == IrOpcode::Barrier || op == IrOpcode::Ballot || op == IrOpcode::ReadFirstLane || op == IrOpcode::ReadLane ||
+        op == IrOpcode::WriteLane || op == IrOpcode::Permlane16U32 || op == IrOpcode::BpermuteU32 || op == IrOpcode::PermuteU32 ||
+        op == IrOpcode::SwizzleU32 || op == IrOpcode::DppMoveU32 || op == IrOpcode::DppUpdateU32 || op == IrOpcode::WqmU64 ||
+        op == IrOpcode::ResolveWave32VccLane || op == IrOpcode::ResolveWave32VccZero) {
+        return true;
+    }
+    if (SharedAccessOf(op) != SharedAccess::None) return true;
+    if (state.waveStoreBarriers && op == IrOpcode::Waitcnt && inst.Flags<WaitcntFlags>().stores) return true;
+    if (state.waveLdsScope == spv::ScopeWorkgroup && AddressOpcodeInfoOf(op).access != AddressAccess::None) return true;
+    return false;
+}
+
 std::uint32_t EmitBranchCondition(SpirvValueEmitContext& ctx, const BlockInfo& info) {
     const auto condition = info.terminator.condition;
     if (ctx.otherHalf == nullptr && IsWaveMaskBranch(condition)) {
         return EmitWaveMaskBranchCondition(ctx, info);
     }
     if (ctx.otherHalf == nullptr || condition == BranchCondition::ScalarInstruction || condition == BranchCondition::GotoVariable || condition == BranchCondition::IndirectTarget) {
-        return ctx.Def(info.condition);
+        auto result = ctx.Def(info.condition);
+        if (ctx.otherHalf == nullptr && ctx.state.spannedBroadcastBlocks.contains(info.id)) {
+            result = EmitSpannedUniformBool(ctx.state, result);
+        }
+        return result;
     }
     auto& state = ctx.state;
     const auto own = ctx.Def(info.condition);
@@ -188,6 +250,66 @@ std::uint32_t EmitBranchCondition(SpirvValueEmitContext& ctx, const BlockInfo& i
         return Unary(state, spv::OpLogicalNot, TypeBool(state), EmitWaveAny(state, clear));
     }
     return EmitWaveAny(state, Binary(state, spv::OpLogicalOr, TypeBool(state), own, other));
+}
+
+bool WritesGuestState(IrOpcode opcode);
+
+bool EndsProgram(const IrProgram& program, std::uint32_t id) {
+    const IrBlock* block = TargetBlock(program, id);
+    if (BlockInfoFor(program, block)->terminator.kind != TerminatorKind::Return) return false;
+    for (const IrValue* instruction : block->Instructions()) {
+        if (instruction->Opcode() == IrOpcode::Barrier || WritesGuestState(instruction->Opcode())) return false;
+    }
+    return true;
+}
+
+bool LeavesAvoiding(const IrProgram& program, std::uint32_t start, std::uint32_t stop, std::uint32_t avoid) {
+    std::vector<std::uint32_t> pending{start};
+    std::unordered_set<std::uint32_t> visited;
+    while (!pending.empty()) {
+        const auto id = pending.back();
+        pending.pop_back();
+        if (id == avoid || !visited.insert(id).second) continue;
+        if (id == stop || id == InvalidControlFlowId) return true;
+        const Terminator& term = BlockInfoFor(program, TargetBlock(program, id))->terminator;
+        if (term.kind != TerminatorKind::Branch && term.kind != TerminatorKind::ConditionalBranch && term.indirectTargets.empty()) return true;
+        if (term.kind == TerminatorKind::Branch || term.kind == TerminatorKind::ConditionalBranch) pending.push_back(term.trueBlock);
+        if (term.kind == TerminatorKind::ConditionalBranch) pending.push_back(term.falseBlock);
+        pending.insert(pending.end(), term.indirectTargets.begin(), term.indirectTargets.end());
+    }
+    return false;
+}
+
+bool EveryPathMeetsBarriersBefore(const IrProgram& program, std::uint32_t start, std::uint32_t stop) {
+    std::vector<std::uint32_t> pending{start};
+    std::unordered_set<std::uint32_t> visited;
+    std::vector<std::uint32_t> barriers;
+    while (!pending.empty()) {
+        const auto id = pending.back();
+        pending.pop_back();
+        if (id == stop || id == InvalidControlFlowId || !visited.insert(id).second) continue;
+        const IrBlock* block = TargetBlock(program, id);
+        const Terminator& term = BlockInfoFor(program, block)->terminator;
+        if (term.loopHeader) return false;
+        for (const IrValue* instruction : block->Instructions()) {
+            if (instruction->Opcode() == IrOpcode::Barrier) {
+                barriers.push_back(id);
+                break;
+            }
+        }
+        if (term.kind == TerminatorKind::Branch || term.kind == TerminatorKind::ConditionalBranch) pending.push_back(term.trueBlock);
+        if (term.kind == TerminatorKind::ConditionalBranch) pending.push_back(term.falseBlock);
+        pending.insert(pending.end(), term.indirectTargets.begin(), term.indirectTargets.end());
+    }
+    if (barriers.empty()) return false;
+    return std::none_of(barriers.begin(), barriers.end(), [&](std::uint32_t barrier) { return LeavesAvoiding(program, start, stop, barrier); });
+}
+
+bool KeepsEndedWave(const IrProgram& program, const Terminator& term) {
+    if (term.kind != TerminatorKind::ConditionalBranch || term.loopHeader || term.mergeBlock == InvalidControlFlowId || term.trueBlock == term.falseBlock) return false;
+    const bool trueEnds = term.trueBlock == term.mergeBlock;
+    if (trueEnds == (term.falseBlock == term.mergeBlock) || !EndsProgram(program, term.mergeBlock)) return false;
+    return EveryPathMeetsBarriersBefore(program, trueEnds ? term.falseBlock : term.trueBlock, term.mergeBlock);
 }
 
 void EmitStructuredTerminator(SpirvValueEmitContext& ctx, const IrProgram& program, const BlockInfo& info) {
@@ -224,7 +346,7 @@ void EmitStructuredTerminator(SpirvValueEmitContext& ctx, const IrProgram& progr
                 EmitReturnTerminator(ctx);
                 return;
             }
-            if (const IrValue* resolved = info.condition->Resolve(); !resolved->HasImmediate() && !ctx.definitions.contains(resolved)) {
+            if (const IrValue* resolved = info.condition->Resolve(); !resolved->HasImmediate() && !ctx.definitions.Contains(resolved)) {
                 const std::string where = resolved->Parent() == nullptr ? std::string("no block") : "block " + std::to_string(resolved->Parent()->Id());
                 const std::string message = "branch condition " + std::string(IrOpcodeName(resolved->Opcode())) + " of block " + std::to_string(info.id) + " (defined in " + where + ") was not emitted before the branch";
                 ctx.Fail(message.c_str());
@@ -241,6 +363,16 @@ void EmitStructuredTerminator(SpirvValueEmitContext& ctx, const IrProgram& progr
             }
             static const bool debug = std::getenv("APS5_SRT_DEBUG") != nullptr;
             if (debug) std::fprintf(stderr, "[spirv] block %u branches on %%%u = %s (kind %d)\n", static_cast<unsigned>(info.id), condition, std::string(IrOpcodeName(info.condition->Resolve()->Opcode())).c_str(), static_cast<int>(info.terminator.condition));
+            if (state.endedWavesStay && KeepsEndedWave(program, term)) {
+                const bool trueEnds = term.trueBlock == term.mergeBlock;
+                const auto leaves = trueEnds ? condition : Unary(state, spv::OpLogicalNot, TypeBool(state), condition);
+                const auto ended = state.module.AllocateId();
+                state.module.AddFunction(spv::OpLoad, TypeBool(state), ended, state.endedWaveVariable);
+                state.module.AddFunction(spv::OpStore, state.endedWaveVariable, Binary(state, spv::OpLogicalOr, TypeBool(state), ended, leaves));
+                emitMerge();
+                state.module.AddFunction(spv::OpBranchConditional, ConstantBool(state, true), ctx.Label(trueEnds ? falseBlock : trueBlock), ctx.Label(trueEnds ? trueBlock : falseBlock));
+                return;
+            }
             emitMerge();
             state.module.AddFunction(spv::OpBranchConditional, condition, ctx.Label(trueBlock), ctx.Label(falseBlock));
             return;
@@ -290,6 +422,18 @@ void Invoke(TReturn (*emit)(TContext&, TArguments...), SpirvValueEmitContext& ct
     }(std::index_sequence_for<TArguments...>{});
 }
 
+std::uint32_t EmitDirectSelectU32(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t condition, std::uint32_t yes, std::uint32_t no) {
+    auto& state = ctx.state;
+    const auto* fallback = inst.Argument(2)->Resolve();
+    if (state.f32NanSourceLabel == state.currentLabel && fallback->HasImmediate() && fallback->ImmediateU32() == 0xffc00000u) {
+        const auto source = state.f32NanSources.find(yes);
+        if (source != state.f32NanSources.end() && source->second.nan == condition) {
+            return EmitF32NanDefaultPayload(state, source->second);
+        }
+    }
+    return EmitSelectU32(state, condition, yes, no);
+}
+
 void EmitDirectInstruction(SpirvValueEmitContext& ctx, const IrValue& inst) {
     switch (inst.Opcode()) {
         case IrOpcode::Identity: return Invoke(EmitIdentity, ctx, inst);
@@ -308,6 +452,7 @@ void EmitDirectInstruction(SpirvValueEmitContext& ctx, const IrValue& inst) {
         case IrOpcode::UnlinkedCall: return Invoke(EmitUnlinkedCall, ctx, inst);
         case IrOpcode::WindowLaneGuard: return Invoke(EmitWindowLaneGuard, ctx, inst);
         case IrOpcode::DescriptorFault: return Invoke(EmitDescriptorFault, ctx, inst);
+        case IrOpcode::SplitStateGuard: return Invoke(EmitSplitStateGuard, ctx, inst);
         case IrOpcode::GetUserData: return Invoke(EmitGetUserData, ctx, inst);
         case IrOpcode::GetShaderBase: return Invoke(EmitGetShaderBase, ctx, inst);
         case IrOpcode::ShaderClock: return Invoke(EmitShaderClock, ctx, inst);
@@ -331,6 +476,8 @@ void EmitDirectInstruction(SpirvValueEmitContext& ctx, const IrValue& inst) {
         case IrOpcode::SetVectorRegister: return Invoke(EmitSetVectorRegister, ctx, inst);
         case IrOpcode::LoadVectorWindow: return Invoke(EmitLoadVectorWindow, ctx, inst);
         case IrOpcode::StoreVectorWindow: return Invoke(EmitStoreVectorWindow, ctx, inst);
+        case IrOpcode::LoadSplitState: return Invoke(EmitLoadSplitState, ctx, inst);
+        case IrOpcode::StoreSplitState: return Invoke(EmitStoreSplitState, ctx, inst);
         case IrOpcode::GetGotoVariable: return Invoke(EmitGetGotoVariable, ctx, inst);
         case IrOpcode::SetGotoVariable: return Invoke(EmitSetGotoVariable, ctx, inst);
         case IrOpcode::GetScc: return Invoke(EmitGetScc, ctx, inst);
@@ -354,14 +501,30 @@ void EmitDirectInstruction(SpirvValueEmitContext& ctx, const IrValue& inst) {
         case IrOpcode::UndefU16: return Invoke(EmitUndefU16, ctx, inst);
         case IrOpcode::UndefU32: return Invoke(EmitUndefU32, ctx, inst);
         case IrOpcode::UndefU64: return Invoke(EmitUndefU64, ctx, inst);
-        case IrOpcode::BitCastU16F16: return Invoke(EmitBitCastU16F16, ctx, inst);
-        case IrOpcode::BitCastF16U16: return Invoke(EmitBitCastF16U16, ctx, inst);
+        case IrOpcode::BitCastU16F16:
+        case IrOpcode::BitCastF16U16:
+        case IrOpcode::ConvertU32U16:
+        case IrOpcode::ConvertU32U8:
+            ctx.Define(inst, ctx.Arg(inst, 0));
+            return;
         case IrOpcode::BitCastU32F32: return Invoke(EmitBitCastU32F32, ctx, inst);
         case IrOpcode::BitCastF32U32: return Invoke(EmitBitCastF32U32, ctx, inst);
-        case IrOpcode::ConvertU16U32: return Invoke(EmitConvertU16U32, ctx, inst);
-        case IrOpcode::ConvertU32U16: return Invoke(EmitConvertU32U16, ctx, inst);
-        case IrOpcode::ConvertU8U32: return Invoke(EmitConvertU8U32, ctx, inst);
-        case IrOpcode::ConvertU32U8: return Invoke(EmitConvertU32U8, ctx, inst);
+        case IrOpcode::ConvertU16U32: {
+            const IrValue* src = inst.Argument(0)->Resolve();
+            if (src->Opcode() == IrOpcode::BitFieldUExtract && src->ArgumentCount() >= 3u && src->Argument(2)->Resolve()->HasImmediate() && src->Argument(2)->Resolve()->ImmediateU32() <= 16u) {
+                ctx.Define(inst, ctx.Arg(inst, 0));
+                return;
+            }
+            return Invoke(EmitConvertU16U32, ctx, inst);
+        }
+        case IrOpcode::ConvertU8U32: {
+            const IrValue* src = inst.Argument(0)->Resolve();
+            if (src->Opcode() == IrOpcode::BitFieldUExtract && src->ArgumentCount() >= 3u && src->Argument(2)->Resolve()->HasImmediate() && src->Argument(2)->Resolve()->ImmediateU32() <= 8u) {
+                ctx.Define(inst, ctx.Arg(inst, 0));
+                return;
+            }
+            return Invoke(EmitConvertU8U32, ctx, inst);
+        }
         case IrOpcode::ConvertF32F16: return Invoke(EmitConvertF32F16, ctx, inst);
         case IrOpcode::ConvertF16F32: return Invoke(EmitConvertF16F32, ctx, inst);
         case IrOpcode::ConvertS32F32: return Invoke(EmitConvertS32F32, ctx, inst);
@@ -382,6 +545,17 @@ void EmitDirectInstruction(SpirvValueEmitContext& ctx, const IrValue& inst) {
         case IrOpcode::FPAdd16x2: return Invoke(EmitFPAdd16x2, ctx, inst);
         case IrOpcode::FPMul16x2: return Invoke(EmitFPMul16x2, ctx, inst);
         case IrOpcode::FPFma16x2: return Invoke(EmitFPFma16x2, ctx, inst);
+        case IrOpcode::SplatLowU16x2: return Invoke(EmitSplatLowU16x2, ctx, inst);
+        case IrOpcode::IAdd16x2: return Invoke(EmitIAdd16x2, ctx, inst);
+        case IrOpcode::ISub16x2: return Invoke(EmitISub16x2, ctx, inst);
+        case IrOpcode::IMul16x2: return Invoke(EmitIMul16x2, ctx, inst);
+        case IrOpcode::ShiftLeftLogical16x2: return Invoke(EmitShiftLeftLogical16x2, ctx, inst);
+        case IrOpcode::ShiftRightLogical16x2: return Invoke(EmitShiftRightLogical16x2, ctx, inst);
+        case IrOpcode::ShiftRightArithmetic16x2: return Invoke(EmitShiftRightArithmetic16x2, ctx, inst);
+        case IrOpcode::SMin16x2: return Invoke(EmitSMin16x2, ctx, inst);
+        case IrOpcode::SMax16x2: return Invoke(EmitSMax16x2, ctx, inst);
+        case IrOpcode::UMin16x2: return Invoke(EmitUMin16x2, ctx, inst);
+        case IrOpcode::UMax16x2: return Invoke(EmitUMax16x2, ctx, inst);
         case IrOpcode::FPAbs32: return Invoke(EmitFPAbs32, ctx, inst);
         case IrOpcode::FPNeg32: return Invoke(EmitFPNeg32, ctx, inst);
         case IrOpcode::FPSaturate32: return Invoke(EmitFPSaturate32, ctx, inst);
@@ -437,7 +611,7 @@ void EmitDirectInstruction(SpirvValueEmitContext& ctx, const IrValue& inst) {
         case IrOpcode::SLessThanEqual32: return Invoke(EmitSLessThanEqual32, ctx, inst);
         case IrOpcode::ULessThanEqual32: return Invoke(EmitULessThanEqual32, ctx, inst);
         case IrOpcode::SGreaterThan32: return Invoke(EmitSGreaterThan32, ctx, inst);
-        case IrOpcode::UGreaterThan32: return Invoke(EmitUGreaterThan32, ctx, inst);
+        case IrOpcode::UGreaterThan32: return Invoke(EmitSampleNanQuery, ctx, inst);
         case IrOpcode::UGreaterThan64: return Invoke(EmitUGreaterThan64, ctx, inst);
         case IrOpcode::INotEqual32: return Invoke(EmitINotEqual32, ctx, inst);
         case IrOpcode::INotEqual64: return Invoke(EmitINotEqual64, ctx, inst);
@@ -459,7 +633,7 @@ void EmitDirectInstruction(SpirvValueEmitContext& ctx, const IrValue& inst) {
         case IrOpcode::FPUnordLessThanEqual32: return Invoke(EmitFPUnordLessThanEqual32, ctx, inst);
         case IrOpcode::FPOrdGreaterThanEqual32: return Invoke(EmitFPOrdGreaterThanEqual32, ctx, inst);
         case IrOpcode::FPUnordGreaterThanEqual32: return Invoke(EmitFPUnordGreaterThanEqual32, ctx, inst);
-        case IrOpcode::FPIsNan32: return Invoke(EmitFPIsNan32, ctx, inst);
+        case IrOpcode::FPIsNan32: return Invoke(EmitSampleNanQuery, ctx, inst);
         case IrOpcode::FPCmpClass32: return Invoke(EmitFPCmpClass32, ctx, inst);
         case IrOpcode::FPAdd32: return Invoke(EmitFPAdd32, ctx, inst);
         case IrOpcode::FPSub32: return Invoke(EmitFPSub32, ctx, inst);
@@ -486,7 +660,11 @@ void EmitDirectInstruction(SpirvValueEmitContext& ctx, const IrValue& inst) {
         case IrOpcode::FPFract32: return Invoke(EmitFPFract32, ctx, inst);
         case IrOpcode::FPAdd64: return Invoke(EmitFPAdd64, ctx, inst);
         case IrOpcode::FPMul64: return Invoke(EmitFPMul64, ctx, inst);
+        case IrOpcode::FPAddRound64: return Invoke(EmitFPAddRound64, ctx, inst);
+        case IrOpcode::FPMulRound64: return Invoke(EmitFPMulRound64, ctx, inst);
         case IrOpcode::FPFma64: return Invoke(EmitFPFma64, ctx, inst);
+        case IrOpcode::FPFmaRound64: return Invoke(EmitFPFmaRound64, ctx, inst);
+        case IrOpcode::FPFmaScaleRound64: return Invoke(EmitFPFmaScaleRound64, ctx, inst);
         case IrOpcode::FPFmaScale64: return Invoke(EmitFPFmaScale64, ctx, inst);
         case IrOpcode::FPFmaScale32: return Invoke(EmitFPFmaScale32, ctx, inst);
         case IrOpcode::FPMin64: return Invoke(EmitFPMin64, ctx, inst);
@@ -677,6 +855,7 @@ void EmitDirectInstruction(SpirvValueEmitContext& ctx, const IrValue& inst) {
         case IrOpcode::ImageQueryLod: return Invoke(EmitImageQueryLod, ctx, inst);
         case IrOpcode::ImageRead: return Invoke(EmitImageRead, ctx, inst);
         case IrOpcode::ImageBvhIntersectRay: return Invoke(EmitImageBvhIntersectRay, ctx, inst);
+        case IrOpcode::NanPropagateF32: return Invoke(EmitNanPropagateF32, ctx, inst);
         case IrOpcode::ImageWrite: return Invoke(EmitImageWrite, ctx, inst);
         case IrOpcode::ImageSampleRaw: return Invoke(EmitImageSampleRaw, ctx, inst);
         case IrOpcode::ImageGatherRaw: return Invoke(EmitImageGatherRaw, ctx, inst);
@@ -706,6 +885,8 @@ void EmitDirectInstruction(SpirvValueEmitContext& ctx, const IrValue& inst) {
         case IrOpcode::ImageAtomicAnd64: return Invoke(EmitImageAtomicAnd64, ctx, inst);
         case IrOpcode::ImageAtomicOr64: return Invoke(EmitImageAtomicOr64, ctx, inst);
         case IrOpcode::ImageAtomicXor64: return Invoke(EmitImageAtomicXor64, ctx, inst);
+        case IrOpcode::ImageAtomicInc64: return Invoke(EmitImageAtomicInc64, ctx, inst);
+        case IrOpcode::ImageAtomicDec64: return Invoke(EmitImageAtomicDec64, ctx, inst);
         case IrOpcode::ImageAtomicCmpSwap64: return Invoke(EmitImageAtomicCmpSwap64, ctx, inst);
         case IrOpcode::GetAttribute: return Invoke(EmitGetAttribute, ctx, inst);
         case IrOpcode::GetInterpolationParameter: return Invoke(EmitGetInterpolationParameter, ctx, inst);
@@ -716,7 +897,7 @@ void EmitDirectInstruction(SpirvValueEmitContext& ctx, const IrValue& inst) {
         case IrOpcode::Sendmsg: return Invoke(EmitSendmsg, ctx, inst);
         case IrOpcode::TtraceData: return Invoke(EmitTtraceData, ctx, inst);
         case IrOpcode::InstPrefetch: return Invoke(EmitInstPrefetch, ctx, inst);
-        case IrOpcode::SelectU32: return Invoke(EmitSelectU32, ctx, inst);
+        case IrOpcode::SelectU32: return Invoke(EmitDirectSelectU32, ctx, inst);
         default: ctx.Fail(inst, "has no direct SPIR-V emitter");
     }
 }
@@ -739,16 +920,553 @@ void EmitStructuredInstruction(SpirvValueEmitContext& ctx, StructuredFunctionSta
     EmitDirectInstruction(ctx, inst);
 }
 
+bool WritesGuestState(IrOpcode opcode) {
+    if (opcode == IrOpcode::SetAttribute || opcode == IrOpcode::SetTessellationAttribute || opcode == IrOpcode::EmitVertex) return true;
+    const auto shared = SharedAccessOf(opcode);
+    const auto buffer = BufferAccessOf(opcode);
+    const auto address = AddressOpcodeInfoOf(opcode).access;
+    const auto image = ImageOpcodeInfoOf(opcode).access;
+    return (shared != SharedAccess::None && shared != SharedAccess::Read) || buffer == BufferAccess::Write || buffer == BufferAccess::Atomic || address == AddressAccess::Write || address == AddressAccess::Atomic || image == ImageAccess::Write || image == ImageAccess::Atomic;
+}
+
+void EmitUnlessInvocationFaulted(SpirvValueEmitContext& ctx, StructuredFunctionState& functionState, const IrValue& inst) {
+    auto& state = ctx.state;
+    const bool returnsValue = inst.Type() != IrType::Void;
+    const auto result = returnsValue ? ctx.Result(inst) : 0u;
+    ctx.definitions.Erase(&inst);
+    auto faulted = state.bdaFaultMasksWrites ? BdaInvocationFaulted(state) : 0u;
+    if (state.endedWavesStay) {
+        const auto ended = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, TypeBool(state), ended, state.endedWaveVariable);
+        faulted = faulted == 0u ? ended : Binary(state, spv::OpLogicalOr, TypeBool(state), faulted, ended);
+    }
+    const auto body = state.module.AllocateId();
+    const auto skip = state.module.AllocateId();
+    const auto merge = state.module.AllocateId();
+    state.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+    state.module.AddFunction(spv::OpBranchConditional, faulted, skip, body);
+    EmitLabel(state, body);
+    {
+        const NestedRegionGuard nested(state);
+        EmitStructuredInstruction(ctx, functionState, inst);
+    }
+    const auto value = returnsValue ? ctx.Def(&inst) : 0u;
+    const auto exit = state.currentLabel;
+    state.module.AddFunction(spv::OpBranch, merge);
+    EmitLabel(state, skip);
+    state.module.AddFunction(spv::OpBranch, merge);
+    EmitLabel(state, merge);
+    if (!returnsValue) return;
+    ctx.definitions.Erase(&inst);
+    const auto type = TypeId(state, inst.Type());
+    state.module.AddFunction(spv::OpPhi, type, result, value, exit, state.module.Constant(spv::OpConstantNull, type), skip);
+    ctx.definitions.Emplace(&inst, result);
+}
+
+const IrValue* NanTestSource(const IrValue* test) {
+    if (test->Flags<std::uint64_t>() != 0u || test->Opcode() != IrOpcode::UGreaterThan32) return nullptr;
+    const auto* limit = test->Argument(1)->Resolve();
+    if (!limit->HasImmediate() || limit->ImmediateU32() != 0x7f800000u) return nullptr;
+    const auto* magnitude = test->Argument(0)->Resolve();
+    if (magnitude->Opcode() != IrOpcode::BitwiseAnd32 || magnitude->Flags<std::uint64_t>() != 0u) return nullptr;
+    for (std::size_t index = 0u; index < 2u; ++index) {
+        const auto* mask = magnitude->Argument(index)->Resolve();
+        if (mask->HasImmediate() && mask->ImmediateU32() == 0x7fffffffu) return magnitude->Argument(1u - index)->Resolve();
+    }
+    return nullptr;
+}
+
+const IrValue* RegionNanCondition(const IrValue* test) {
+    test = test->Resolve();
+    if (test->Opcode() != IrOpcode::LogicalAnd) return NanTestSource(test);
+    std::vector<const IrValue*> pending{test};
+    std::unordered_set<const IrValue*> visited;
+    while (!pending.empty()) {
+        test = pending.back()->Resolve();
+        pending.pop_back();
+        if (!visited.insert(test).second) continue;
+        if (test->Opcode() == IrOpcode::LogicalAnd && test->Flags<std::uint64_t>() == 0u) {
+            for (std::size_t index = test->ArgumentCount(); index > 0u; --index) pending.push_back(test->Argument(index - 1u));
+            continue;
+        }
+        if (const auto* source = NanTestSource(test)) return source;
+    }
+    return nullptr;
+}
+
+const IrValue* RegionNanSource(const IrValue* select) {
+    if (select->Opcode() != IrOpcode::SelectU32 && select->Opcode() != IrOpcode::SelectF32) return nullptr;
+    return select->Flags<std::uint64_t>() == 0u ? RegionNanCondition(select->Argument(0)) : nullptr;
+}
+
+bool RegionArithmetic(const IrValue* inst) {
+    if (inst->Flags<std::uint64_t>() != 0u) return false;
+    switch (inst->Opcode()) {
+        case IrOpcode::BitCastU32F32:
+        case IrOpcode::BitCastF32U32:
+        case IrOpcode::BitwiseAnd32:
+        case IrOpcode::BitwiseOr32:
+        case IrOpcode::BitwiseXor32:
+        case IrOpcode::IEqual32:
+        case IrOpcode::INotEqual32:
+        case IrOpcode::ULessThan32:
+        case IrOpcode::UGreaterThan32:
+        case IrOpcode::LogicalNot:
+        case IrOpcode::LogicalAnd:
+        case IrOpcode::LogicalOr:
+        case IrOpcode::SelectU32:
+        case IrOpcode::SelectF32:
+        case IrOpcode::SelectU1:
+        case IrOpcode::IAdd32:
+        case IrOpcode::ISub32:
+        case IrOpcode::FPMul32:
+        case IrOpcode::FPAdd32:
+        case IrOpcode::FPSub32:
+        case IrOpcode::FPFma32:
+        case IrOpcode::FPMad32:
+        case IrOpcode::FPAbs32:
+        case IrOpcode::FPNeg32:
+        case IrOpcode::FPOrdLessThan32:
+        case IrOpcode::FPOrdLessThanEqual32:
+        case IrOpcode::FPOrdGreaterThan32:
+        case IrOpcode::FPOrdGreaterThanEqual32:
+        case IrOpcode::FPSin:
+        case IrOpcode::FPCos:
+        case IrOpcode::FPFract32:
+        case IrOpcode::FPFloor32:
+        case IrOpcode::FPRoundEven32:
+        case IrOpcode::FPSaturate32:
+            return true;
+        default: return false;
+    }
+}
+
+class RegionEntryBounds {
+public:
+    RegionEntryBounds(const std::unordered_set<const IrValue*>& members, int exponent) : members(members), inputExponent(exponent) {}
+
+    std::optional<int> Bound(const IrValue* value) {
+        value = value->Resolve();
+        if (const auto found = known.find(value); found != known.end()) return found->second;
+        known.emplace(value, std::nullopt);
+        const auto result = Compute(value);
+        known[value] = result;
+        return result;
+    }
+
+    bool KnownFalse(const IrValue* value) {
+        return False(value, [&](const IrValue* source) {
+            const auto found = known.find(source->Resolve());
+            return found != known.end() && found->second.has_value();
+        });
+    }
+
+    std::vector<const IrValue*> inputs;
+
+private:
+    std::optional<int> Join(std::optional<int> first, std::optional<int> second, bool product, bool add) {
+        if (!first || !second) return std::nullopt;
+        const int exponent = (product ? *first + *second : std::max(*first, *second) + (add ? 1 : 0)) + (product || add ? 1 : 0);
+        return exponent <= 126 ? std::optional(std::max(exponent, -149)) : std::nullopt;
+    }
+
+    template<typename TFinite>
+    bool False(const IrValue* value, const TFinite& finite) {
+        value = value->Resolve();
+        if (value->Flags<std::uint64_t>() != 0u) return false;
+        if (value->Opcode() == IrOpcode::LogicalAnd) return False(value->Argument(0), finite) || False(value->Argument(1), finite);
+        if (value->Opcode() == IrOpcode::LogicalOr) return False(value->Argument(0), finite) && False(value->Argument(1), finite);
+        if (const auto* source = RegionNanCondition(value)) return finite(source);
+        if (value->Opcode() != IrOpcode::IEqual32) return false;
+        for (unsigned index = 0u; index < 2u; ++index) {
+            const auto* constant = value->Argument(index)->Resolve();
+            const auto* magnitude = value->Argument(1u-index)->Resolve();
+            if (!constant->HasImmediate() || constant->ImmediateU32() != 0x7f800000u || magnitude->Opcode() != IrOpcode::BitwiseAnd32 || magnitude->Flags<std::uint64_t>() != 0u) continue;
+            for (unsigned part = 0u; part < 2u; ++part) {
+                const auto* mask = magnitude->Argument(part)->Resolve();
+                if (mask->HasImmediate() && mask->ImmediateU32() == 0x7fffffffu) return finite(magnitude->Argument(1u-part));
+            }
+        }
+        return false;
+    }
+
+    std::optional<int> Compute(const IrValue* value) {
+        if (value->HasImmediate()) {
+            if (value->Type() != IrType::U32 && value->Type() != IrType::F32) return std::nullopt;
+            const auto bits = value->ImmediateU32() & 0x7fffffffu;
+            if (bits >= 0x7f800000u) return std::nullopt;
+            const int exponent = bits == 0u ? -149 : bits < 0x00800000u ? static_cast<int>(std::bit_width(bits)) - 150 + (std::has_single_bit(bits) ? 0 : 1) : static_cast<int>(bits >> 23u) - 127 + ((bits & 0x007fffffu) != 0u ? 1 : 0);
+            return exponent <= 126 ? std::optional(exponent) : std::nullopt;
+        }
+        if (value->Flags<std::uint64_t>() == 0u) {
+            switch (value->Opcode()) {
+                case IrOpcode::BitCastU32F32:
+                case IrOpcode::BitCastF32U32: return Bound(value->Argument(0));
+                case IrOpcode::FPSaturate32: return 0;
+                case IrOpcode::BitwiseAnd32:
+                case IrOpcode::BitwiseXor32:
+                    for (unsigned part = 0u; part < 2u; ++part) {
+                        const auto* mask = value->Argument(part)->Resolve();
+                        if (!mask->HasImmediate()) continue;
+                        if (value->Opcode() == IrOpcode::BitwiseAnd32 && mask->ImmediateU32() == 0x80000000u) return -149;
+                        const auto accepted = value->Opcode() == IrOpcode::BitwiseAnd32 ? 0x7fffffffu : 0x80000000u;
+                        if (mask->ImmediateU32() == accepted) return Bound(value->Argument(1u-part));
+                    }
+                    break;
+                default: break;
+            }
+        }
+        if (!members.contains(value)) {
+            if (value->Type() != IrType::U32 && value->Type() != IrType::F32) return std::nullopt;
+            if (uniqueInputs.insert(value).second) inputs.push_back(value);
+            return inputExponent;
+        }
+        if (value->Flags<std::uint64_t>() != 0u) return std::nullopt;
+        switch (value->Opcode()) {
+            case IrOpcode::FPAbs32:
+            case IrOpcode::FPNeg32: return Bound(value->Argument(0));
+            case IrOpcode::FPMul32: return Join(Bound(value->Argument(0)), Bound(value->Argument(1)), true, false);
+            case IrOpcode::FPAdd32:
+            case IrOpcode::FPSub32: return Join(Bound(value->Argument(0)), Bound(value->Argument(1)), false, true);
+            case IrOpcode::FPFma32:
+            case IrOpcode::FPMad32: return Join(Join(Bound(value->Argument(0)), Bound(value->Argument(1)), true, false), Bound(value->Argument(2)), false, true);
+            case IrOpcode::SelectU32:
+            case IrOpcode::SelectF32:
+                if (RegionNanSource(value) != nullptr || False(value->Argument(0), [&](const IrValue* source) { return Bound(source).has_value(); })) return Bound(value->Argument(2));
+                return Join(Bound(value->Argument(1)), Bound(value->Argument(2)), false, false);
+            case IrOpcode::FPSin:
+            case IrOpcode::FPCos:
+            case IrOpcode::FPFract32:
+                return Bound(value->Argument(0)) ? std::optional(2) : std::nullopt;
+            case IrOpcode::FPFloor32:
+            case IrOpcode::FPRoundEven32: {
+                const auto source = Bound(value->Argument(0));
+                if (!source) return std::nullopt;
+                const int exponent = std::max(*source, 0) + 1;
+                return exponent <= 126 ? std::optional(exponent) : std::nullopt;
+            }
+            default: return std::nullopt;
+        }
+    }
+
+    const std::unordered_set<const IrValue*>& members;
+    int inputExponent;
+    std::unordered_map<const IrValue*, std::optional<int>> known;
+    std::unordered_set<const IrValue*> uniqueInputs;
+};
+
+bool EmitNanRegion(SpirvValueEmitContext& ctx, const std::vector<const IrValue*>& region) {
+    if (ctx.state.nanRegionBudget == 0u) return false;
+    std::unordered_set<const IrValue*> members(region.begin(), region.end());
+    std::unordered_set<const IrValue*> uniqueSources;
+    std::vector<const IrValue*> sources;
+    std::unordered_set<const IrValue*> bypassed;
+    for (const auto* value : region) {
+        if (const auto* source = RegionNanSource(value)) {
+            bypassed.insert(value);
+            if (uniqueSources.insert(source).second) sources.push_back(source);
+        }
+    }
+    if (bypassed.size() < 2u) return false;
+    int low = -149, high = 126, accepted = -150;
+    std::vector<const IrValue*> entryInputs;
+    while (low <= high) {
+        const int exponent = low + (high - low) / 2;
+        RegionEntryBounds proof(members, exponent);
+        bool valid = true;
+        for (const auto* source : sources) if (!proof.Bound(source)) { valid = false; break; }
+        if (valid) {
+            accepted = exponent;
+            entryInputs = std::move(proof.inputs);
+            low = exponent + 1;
+        } else high = exponent - 1;
+    }
+    const bool entryGuard = accepted >= -149 && entryInputs.size() < sources.size();
+    if (entryGuard) {
+        RegionEntryBounds certificate(members, accepted);
+        for (const auto* source : sources) certificate.Bound(source);
+        for (const auto* value : region) {
+            if ((value->Opcode() == IrOpcode::SelectU32 || value->Opcode() == IrOpcode::SelectF32 || value->Opcode() == IrOpcode::SelectU1) && certificate.KnownFalse(value->Argument(0))) bypassed.insert(value);
+        }
+    }
+
+    std::size_t first = 0u;
+    while (!bypassed.contains(region[first])) {
+        EmitDirectInstruction(ctx, *region[first]);
+        members.erase(region[first++]);
+    }
+    const auto suffix = std::span(region).subspan(first);
+    std::vector<const IrValue*> fastDefined;
+    ctx.definitions.RecordAdded(&fastDefined);
+    auto& state = ctx.state;
+    const auto exceptional = state.module.AllocateId();
+    const auto merge = state.module.AllocateId();
+    auto magnitude = ConstantU32(state, 0u);
+    const auto accumulate = [&](const IrValue* value) {
+        const auto native = ctx.Def(value);
+        const auto bits = EmitF32NanSource(state, native, value->Type() == IrType::F32).magnitude;
+        magnitude = EmitMinMaxU32Value(state, magnitude, bits, true);
+    };
+    if (entryGuard) {
+        for (const auto* input : entryInputs) accumulate(input);
+        const std::uint32_t limit = accepted >= -126 ? static_cast<std::uint32_t>(accepted + 127) << 23u : 1u << static_cast<unsigned>(accepted + 149);
+        const auto special = Binary(state, spv::OpUGreaterThan, TypeBool(state), magnitude, ConstantU32(state, limit));
+        const auto fast = state.module.AllocateId();
+        state.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlDontFlattenMask);
+        state.module.AddFunction(spv::OpBranchConditional, special, exceptional, fast);
+        EmitLabel(state, fast);
+    } else for (const auto* value : sources) if (!members.contains(value)) accumulate(value);
+    for (const auto* value : suffix) {
+        if (bypassed.contains(value)) ctx.Define(*value, ctx.Def(value->Argument(2)));
+        else EmitDirectInstruction(ctx, *value);
+        if (!entryGuard && uniqueSources.contains(value)) accumulate(value);
+    }
+    const auto fastLabel = state.currentLabel;
+    if (entryGuard) state.module.AddFunction(spv::OpBranch, merge);
+    else {
+        const auto special = Binary(state, spv::OpUGreaterThan, TypeBool(state), magnitude, ConstantU32(state, 0x7f800000u));
+        state.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlDontFlattenMask);
+        state.module.AddFunction(spv::OpBranchConditional, special, exceptional, merge);
+    }
+    EmitLabel(state, exceptional);
+    ctx.definitions.RecordAdded(nullptr);
+    std::vector<std::pair<const IrValue*, std::uint32_t>> fastIds;
+    fastIds.reserve(fastDefined.size());
+    for (const auto* value : fastDefined) {
+        fastIds.emplace_back(value, *ctx.definitions.Find(value));
+        ctx.definitions.Erase(value);
+    }
+    std::vector<const IrValue*> exactDefined;
+    ctx.definitions.RecordAdded(&exactDefined);
+    for (const auto* value : suffix) EmitDirectInstruction(ctx, *value);
+    std::vector<std::uint32_t> exactIds;
+    exactIds.reserve(suffix.size());
+    for (const auto* output : suffix) exactIds.push_back(ctx.Def(output));
+    ctx.definitions.RecordAdded(nullptr);
+    for (const auto* value : exactDefined) ctx.definitions.Erase(value);
+    for (const auto& [value, id] : fastIds) ctx.definitions.Emplace(value, id);
+    const auto exactLabel = state.currentLabel;
+    state.module.AddFunction(spv::OpBranch, merge);
+    EmitLabel(state, merge);
+    for (std::size_t index = 0; index < suffix.size(); ++index) {
+        const auto* output = suffix[index];
+        const auto result = state.module.AllocateId();
+        state.module.AddFunction(spv::OpPhi, TypeId(state, output->Type()), result, ctx.Def(output), fastLabel, exactIds[index], exactLabel);
+        ctx.definitions.Erase(output);
+        ctx.definitions.Emplace(output, result);
+    }
+    --state.nanRegionBudget;
+    return true;
+}
+
+bool SelectArmArithmetic(IrOpcode opcode) {
+    switch (opcode) {
+    case IrOpcode::BitCastF32U32: case IrOpcode::BitCastU32F32:
+    case IrOpcode::BitwiseAnd32: case IrOpcode::BitwiseOr32: case IrOpcode::BitwiseXor32:
+    case IrOpcode::IAdd32: case IrOpcode::ISub32: case IrOpcode::IMul32:
+    case IrOpcode::IEqual32: case IrOpcode::INotEqual32:
+    case IrOpcode::UGreaterThan32: case IrOpcode::ULessThan32:
+    case IrOpcode::LogicalAnd: case IrOpcode::LogicalOr: case IrOpcode::LogicalNot:
+    case IrOpcode::FPIsNan32: case IrOpcode::FPOrdLessThan32: case IrOpcode::FPUnordGreaterThanEqual32:
+    case IrOpcode::SelectU32: case IrOpcode::SelectF32: case IrOpcode::NanPropagateF32:
+    case IrOpcode::FPMul32: case IrOpcode::FPMad32: case IrOpcode::FPFma32:
+    case IrOpcode::FPAdd32: case IrOpcode::FPSub32: case IrOpcode::FPMin32: case IrOpcode::FPMinTri32:
+    case IrOpcode::FPFract32: case IrOpcode::FPFloor32: case IrOpcode::FPSaturate32:
+    case IrOpcode::FPSin: case IrOpcode::FPCos: case IrOpcode::FPSqrt:
+    case IrOpcode::CompositeExtractU32x4:
+        return true;
+    default: return false;
+    }
+}
+
+bool SelectConditionOperation(IrOpcode opcode) {
+    switch (opcode) {
+    case IrOpcode::GetUserData: case IrOpcode::GetShaderBase: case IrOpcode::GetSrtResource:
+    case IrOpcode::GetBufferResource: case IrOpcode::ReadConst: case IrOpcode::ReadConstBuffer:
+    case IrOpcode::BitCastF32U32: case IrOpcode::BitCastU32F32:
+    case IrOpcode::BitwiseAnd32: case IrOpcode::BitwiseOr32: case IrOpcode::BitwiseXor32:
+    case IrOpcode::IEqual32: case IrOpcode::INotEqual32:
+    case IrOpcode::UGreaterThan32: case IrOpcode::ULessThan32:
+    case IrOpcode::LogicalAnd: case IrOpcode::LogicalOr: case IrOpcode::LogicalNot:
+    case IrOpcode::FPIsNan32: case IrOpcode::FPOrdLessThan32: case IrOpcode::FPUnordGreaterThanEqual32:
+        return true;
+    default: return false;
+    }
+}
+
+bool SelectEntryOperation(SpirvValueEmitContext& ctx, const IrValue& inst) {
+    if (SelectArmArithmetic(inst.Opcode()) || SelectConditionOperation(inst.Opcode())) return true;
+    switch (inst.Opcode()) {
+    case IrOpcode::InstPrefetch: case IrOpcode::Waitcnt:
+    case IrOpcode::GetInterpolationParameter:
+    case IrOpcode::GetAttribute: case IrOpcode::GetBuiltin: case IrOpcode::GetAddressResource:
+    case IrOpcode::GetImageResource: case IrOpcode::GetSamplerResource: case IrOpcode::MakeImageAddress:
+    case IrOpcode::ImageSampleRaw:
+        return true;
+    case IrOpcode::LoadAddressU32:
+        return ctx.Memory(inst).planningOnly;
+    default: return false;
+    }
+}
+
+struct UniformSelectRegion {
+    const IrValue* condition = nullptr;
+    std::size_t arm = 1u;
+    std::vector<const IrValue*> outputs;
+    std::vector<const IrValue*> body;
+    std::unordered_set<const IrValue*> deferred;
+};
+
+UniformSelectRegion FindUniformSelectRegion(SpirvValueEmitContext& ctx, const IrBlock* block) {
+    auto& state = ctx.state;
+    UniformSelectRegion best;
+    if (state.laneCount != 1u || !state.requirements.readOnlyStorage || state.requirements.coherentBuffers || state.faultBufferVariable != 0u) return best;
+    const auto& info = state.program.Info();
+    if (std::ranges::any_of(info.images, [](const ImageResource& image) { return image.table != NoTable; }) ||
+        std::ranges::any_of(info.samplers, [](const SamplerResource& sampler) { return sampler.table != NoTable; })) return best;
+    std::vector<const IrBlock*> prefix;
+    for (auto* at = block;;) {
+        prefix.push_back(at);
+        if (at == state.program.BlockOrder().front()) {
+            if (!at->Predecessors().empty()) return best;
+            break;
+        }
+        if (at->Predecessors().size() != 1u || at->Predecessors().front()->Successors().size() != 1u || std::ranges::find(prefix, at->Predecessors().front()) != prefix.end()) return best;
+        at = at->Predecessors().front();
+    }
+    std::ranges::reverse(prefix);
+    std::unordered_set<const IrValue*> uniform;
+    std::map<std::uint32_t, std::vector<const IrValue*>> groups;
+    std::unordered_map<const IrValue*, std::size_t> positions;
+    std::vector<const IrValue*> order;
+    for (const auto* prior : prefix) {
+        for (const auto* inst : prior->Instructions()) {
+            if (!SelectEntryOperation(ctx, *inst)) {
+                if (prior != block) return best;
+                break;
+            }
+            if (inst->Opcode() == IrOpcode::GetUserData || (SelectConditionOperation(inst->Opcode()) && std::ranges::all_of(inst->Arguments(), [&](const IrValue* value) { value = value->Resolve(); return value->HasImmediate() || uniform.contains(value); }))) uniform.insert(inst);
+            if (prior != block) continue;
+            positions.emplace(inst, order.size());
+            order.push_back(inst);
+            if (inst->Opcode() == IrOpcode::SelectU32 && uniform.contains(inst->Argument(0)->Resolve())) groups[inst->Argument(0)->Resolve()->Id()].push_back(inst);
+        }
+    }
+    for (const auto& [id, outputs] : groups) {
+        const auto* condition = outputs.front()->Argument(0)->Resolve();
+        const auto insertion = positions.at(outputs.front());
+        for (const auto arm : {1u, 2u}) {
+            std::unordered_set<const IrValue*> members;
+            std::vector<const IrValue*> pending;
+            for (const auto* output : outputs) pending.push_back(output->Argument(arm)->Resolve());
+            while (!pending.empty()) {
+                const auto* value = pending.back();
+                pending.pop_back();
+                if (value->HasImmediate() || !positions.contains(value) || members.contains(value)) continue;
+                if (!SelectArmArithmetic(value->Opcode()) && value->Opcode() != IrOpcode::ImageSampleRaw && value->Opcode() != IrOpcode::MakeImageAddress) continue;
+                members.insert(value);
+                for (const auto* argument : value->Arguments()) pending.push_back(argument->Resolve());
+            }
+            for (const auto* output : outputs) members.erase(output);
+            for (bool changed = true; changed;) {
+                changed = false;
+                for (auto it = members.begin(); it != members.end();) {
+                    const auto* value = *it;
+                    const bool escapes = std::ranges::any_of(value->Uses(), [&](const IrValue* user) {
+                        if (members.contains(user)) return false;
+                        return std::ranges::find(outputs, user) == outputs.end() || user->Argument(0)->Resolve() == value || user->Argument(3u - arm)->Resolve() == value;
+                    }) || std::ranges::any_of(state.program.Metadata().blockInfo, [&](const BlockInfo& blockInfo) { return blockInfo.condition != nullptr && blockInfo.condition->Resolve() == value; });
+                    if (escapes) { it = members.erase(it); changed = true; }
+                    else ++it;
+                }
+            }
+            if (members.size() <= best.body.size() || std::ranges::none_of(members, [](const IrValue* value) { return value->Opcode() == IrOpcode::ImageSampleRaw; })) continue;
+            const auto available = [&](const IrValue* value) { value = value->Resolve(); return value->HasImmediate() || members.contains(value) || value->Parent() != block || (positions.contains(value) && positions.at(value) < insertion); };
+            if (std::ranges::any_of(members, [&](const IrValue* value) { return !std::ranges::all_of(value->Arguments(), available); }) ||
+                std::ranges::any_of(outputs, [&](const IrValue* value) { return !std::ranges::all_of(value->Arguments(), available); })) continue;
+            best = {condition, arm, outputs, {}, std::move(members)};
+            for (const auto* value : order) if (best.deferred.contains(value)) best.body.push_back(value);
+        }
+    }
+    return best;
+}
+
+void EmitUniformSelectRegion(SpirvValueEmitContext& ctx, const UniformSelectRegion& region) {
+    auto& state = ctx.state;
+    const auto outside = state.currentLabel;
+    const auto body = state.module.AllocateId();
+    const auto merge = state.module.AllocateId();
+    state.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlDontFlattenMask);
+    state.module.AddFunction(spv::OpBranchConditional, ctx.Def(region.condition), region.arm == 1u ? body : merge, region.arm == 1u ? merge : body);
+    EmitLabel(state, body);
+    for (const auto* value : region.body) EmitDirectInstruction(ctx, *value);
+    const auto inside = state.currentLabel;
+    state.module.AddFunction(spv::OpBranch, merge);
+    EmitLabel(state, merge);
+    for (const auto* output : region.outputs) {
+        const auto result = state.module.AllocateId();
+        state.module.AddFunction(spv::OpPhi, TypeU32(state), result, ctx.Def(output->Argument(region.arm)), inside, ctx.Def(output->Argument(3u - region.arm)), outside);
+        ctx.Define(*output, result);
+    }
+}
+
+struct NestedRegion {
+    explicit NestedRegion(SpirvEmitterState& state) : state(state) { ++state.nestedRegionDepth; }
+    ~NestedRegion() { --state.nestedRegionDepth; }
+    NestedRegion(const NestedRegion&) = delete;
+    NestedRegion& operator=(const NestedRegion&) = delete;
+    SpirvEmitterState& state;
+};
+
 void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& functionState, const IrBlock* block) {
     auto& state = ctx.state;
     state.currentBlock = block;
     EmitLabel(state, ctx.Label(block));
+    const auto selected = FindUniformSelectRegion(ctx, block);
+    std::unordered_map<const IrValue*, std::vector<const IrValue*>> regions;
+    std::unordered_set<const IrValue*> grouped;
+    const auto* info = BlockInfoFor(state.program, block);
+    if (state.laneCount == 1u && !state.inlineNanRepairs && !state.continueTarget && info != nullptr && !info->terminator.loopHeader) {
+        std::vector<const IrValue*> region;
+        const auto finish = [&] {
+            if (region.size() > 1u) {
+                std::size_t queries = 0u;
+                for (const auto* value : region) queries += RegionNanSource(value) != nullptr;
+                if (queries > 1u) {
+                    regions.emplace(region.front(), region);
+                    grouped.insert(region.begin(), region.end());
+                }
+            }
+            region.clear();
+        };
+        for (const auto* value : block->Instructions()) {
+            if (selected.deferred.contains(value) || std::ranges::find(selected.outputs, value) != selected.outputs.end()) finish();
+            else if (RegionArithmetic(value)) region.push_back(value);
+            else finish();
+        }
+        finish();
+    }
     bool emittedNonPhi = false;
     // Wave LDS ordering (see WaveLdsScope): a barrier separates an LDS write from the next LDS access
     // and a read from the next write. The block may be entered right after a write.
     bool ldsWritten = true;
     bool ldsRead = false;
     for (const IrValue* inst : block->Instructions()) {
+        if (selected.deferred.contains(inst)) continue;
+        if (!selected.outputs.empty() && inst == selected.outputs.front()) {
+            const NestedRegion nested(state);
+            EmitUniformSelectRegion(ctx, selected);
+        }
+        if (std::ranges::find(selected.outputs, inst) != selected.outputs.end()) continue;
+        if (const auto found = regions.find(inst); found != regions.end()) {
+            bool emitted = false;
+            {
+                const NestedRegion nested(state);
+                emitted = EmitNanRegion(ctx, found->second);
+            }
+            if (!emitted) for (const auto* value : found->second) EmitDirectInstruction(ctx, *value);
+        }
+        if (grouped.contains(inst)) { emittedNonPhi = true; continue; }
         if (inst->Opcode() == IrOpcode::Phi) {
             if (emittedNonPhi) {
                 ctx.Fail(*inst, "appears after a non-Phi instruction");
@@ -757,7 +1475,13 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
             emittedNonPhi = true;
         }
         if (state.waveLdsScope != 0) {
-            const auto access = SharedAccessOf(inst->Opcode());
+            auto access = SharedAccessOf(inst->Opcode());
+            if (access == SharedAccess::None) {
+                const auto address = AddressOpcodeInfoOf(inst->Opcode()).access;
+                const auto index = inst->Flags<MemoryFlags>().index;
+                const auto& memory = state.program.Resources().memoryInfo;
+                if (address != AddressAccess::None && index < memory.size() && RoutesApertures(state, memory[index])) access = address == AddressAccess::Read ? SharedAccess::Read : address == AddressAccess::Write ? SharedAccess::Write : SharedAccess::Atomic;
+            }
             if (inst->Opcode() == IrOpcode::Barrier) {
                 ldsWritten = false;
                 ldsRead = false;
@@ -780,19 +1504,25 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
                 ctx.Fail(*inst, "requires a second lane context");
             }
             if (half != 0 && shared) {
-                if (const auto found = ctx.definitions.find(inst); found != ctx.definitions.end()) {
-                    ctx.otherHalf->Define(*inst, found->second);
+                if (const auto* found = ctx.definitions.Find(inst)) {
+                    ctx.otherHalf->Define(*inst, *found);
                     continue;
                 }
             }
             SpirvValueEmitContext& lane = half == 0 ? ctx : *ctx.otherHalf;
             state.laneHalf = half;
+            state.laneValueShared = shared;
             if (half == 0 || (inst->Opcode() != IrOpcode::Barrier && inst->Opcode() != IrOpcode::MeshAllocate)) {
-                EmitStructuredInstruction(lane, functionState, *inst);
+                const bool appendCollective = inst->Opcode() == IrOpcode::DataAppend || inst->Opcode() == IrOpcode::DataConsume || inst->Opcode() == IrOpcode::DataOrderedCount || inst->Opcode() == IrOpcode::DataOrderedSwap;
+                if (!IsOrderedConditionalExchange(state, *inst) && (state.bdaFaultMasksWrites || state.endedWavesStay) && WritesGuestState(inst->Opcode()) && !appendCollective) EmitUnlessInvocationFaulted(lane, functionState, *inst);
+                else EmitStructuredInstruction(lane, functionState, *inst);
             }
         }
         state.laneHalf = 0;
+        state.laneValueShared = false;
+        if (WritesGuestState(inst->Opcode()) || inst->Opcode() == IrOpcode::Barrier) state.bindlessBlockProbes.clear();
     }
+    EmitBindlessEntryProbes(ctx);
 }
 
 void PatchStructuredPhis(SpirvValueEmitContext& ctx, StructuredFunctionState& functionState) {
@@ -837,6 +1567,13 @@ bool PrecedesEveryMemoryAccess(const IrProgram& program, const IrValue& barrier)
 
 }
 
+bool EndedWavesMayStay(const IrProgram& program) {
+    for (const BlockInfo& info : program.Metadata().blockInfo) {
+        if (KeepsEndedWave(program, info.terminator)) return true;
+    }
+    return false;
+}
+
 void EmitControlFlow(SpirvValueEmitContext& context, StructuredFunctionState& functionState, const IrProgram& program) {
     auto& state = context.state;
     const std::vector<IrBlock*>& blocks = program.BlockOrder();
@@ -850,6 +1587,8 @@ void EmitControlFlow(SpirvValueEmitContext& context, StructuredFunctionState& fu
         state.module.AddFunction(spv::OpStore, state.loopGuardVisits, ConstantU32(state, 0u));
         state.module.AddFunction(spv::OpStore, state.loopGuardPc, ConstantU32(state, 0u));
     }
+    state.bufferLengths.clear();
+    state.flattenedSrtLoads.clear();
     PlanFaultCheckDominators(state, program);
     state.module.AddFunction(spv::OpBranch, context.Label(blocks.front()));
     static const bool debug = std::getenv("APS5_SRT_DEBUG") != nullptr;
@@ -866,7 +1605,7 @@ void EmitControlFlow(SpirvValueEmitContext& context, StructuredFunctionState& fu
         if (block == nullptr) {
             context.Fail("structured control flow contains a null block");
         }
-        state.bufferLengths.clear();
+        std::erase_if(state.bufferLengths, [](const auto& entry) { return !entry.topLevel; });
         const BlockInfo* info = BlockInfoFor(program, block);
         if (info == nullptr) {
             context.Fail("structured control flow block has no terminator metadata");
@@ -931,18 +1670,74 @@ void EmitWindowLaneGuard(SpirvValueEmitContext& ctx, const IrValue& inst, std::u
     EmitIfCondition(state, Binary(state, spv::OpLogicalAnd, boolean, ownLane, overwritten), [&] { RecordBdaFaultWords(state, slot, lane, value, ConstantU32(state, 0u), BdaAbi::FaultReason::WindowLaneSpill); });
 }
 
+std::uint32_t EmitNanPropagateF32(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t result, std::uint32_t, std::uint32_t invalid, std::uint32_t source0, std::uint32_t source1, std::uint32_t source2) {
+    auto& state = ctx.state;
+    const auto flags = inst.Argument(1)->Resolve()->ImmediateU32();
+    const bool quiet = (flags & 1u) != 0u;
+    const auto count = flags >> 1u;
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto isNan = [&](std::uint32_t bits) { return Binary(state, spv::OpUGreaterThan, boolean, Binary(state, spv::OpBitwiseAnd, u32, bits, ConstantU32(state, 0x7fffffffu)), ConstantU32(state, 0x7f800000u)); };
+    const std::array<std::uint32_t, 3> sources{source0, source1, source2};
+    const auto mayBeNan = [&](std::uint32_t index) {
+        const IrValue* source = inst.Argument(3u + index)->Resolve();
+        return !source->HasImmediate() || (source->ImmediateU32() & 0x7fffffffu) > 0x7f800000u;
+    };
+    bool anySource = false;
+    for (std::uint32_t index = 0; index < count; ++index) anySource = anySource || mayBeNan(index);
+    const auto bits = Unary(state, spv::OpBitcast, u32, result);
+    const auto resultNan = state.inlineNanRepairs ? EmitFPIsNan32(state, result) : isNan(bits);
+    const auto defaultNan = ConstantU32(state, 0xffc00000u);
+    if (!anySource) return Unary(state, spv::OpBitcast, TypeF32(state), Select(state, u32, resultNan, defaultNan, bits));
+    const auto classifySource = [&](std::uint32_t index) -> F32NanSource& {
+        const auto* source = inst.Argument(3u + index)->Resolve();
+        if (source->HasImmediate()) return EmitF32NanSource(state, ConstantU32(state, source->ImmediateU32()), false);
+        const bool hasBits = source->Opcode() == IrOpcode::BitCastF32U32;
+        const auto value = hasBits ? ctx.Def(source->Argument(0)) : sources[index];
+        return EmitF32NanSource(state, value, !hasBits);
+    };
+    auto propagated = defaultNan;
+    const bool guardedAddend = count == 3u && !(inst.Argument(2)->Resolve()->HasImmediate() && !inst.Argument(2)->Resolve()->ImmediateBool());
+    const auto repeatsEarlier = [&](std::uint32_t index) {
+        for (std::uint32_t earlier = 0; earlier < index; ++earlier) {
+            if (sources[earlier] == sources[index]) return true;
+        }
+        return false;
+    };
+    for (auto index = count; index-- > 0u;) {
+        if (!mayBeNan(index) || repeatsEarlier(index)) continue;
+        auto& source = classifySource(index);
+        if (state.inlineNanRepairs && source.nan == 0u && !inst.Argument(3u + index)->Resolve()->HasImmediate()) source.nan = EmitFPIsNan32(state, sources[index]);
+        auto selected = EmitF32NanPredicate(state, source);
+        if (guardedAddend && index == 2u) selected = Binary(state, spv::OpLogicalAnd, boolean, selected, Unary(state, spv::OpLogicalNot, boolean, invalid));
+        propagated = selected == source.nan && propagated == defaultNan ? EmitF32NanDefaultPayload(state, source)
+                                                                         : Select(state, u32, selected, source.bits, propagated);
+    }
+    if (quiet) propagated = Binary(state, spv::OpBitwiseOr, u32, propagated, ConstantU32(state, 0x00400000u));
+    return Unary(state, spv::OpBitcast, TypeF32(state), Select(state, u32, resultNan, propagated, bits));
+}
+
 void EmitDescriptorFault(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t condition, std::uint32_t low, std::uint32_t high, std::uint32_t programCounter) {
     auto& state = ctx.state;
     if (state.faultBufferVariable == 0) ctx.Fail(inst, "reports an invalid descriptor without a fault buffer");
     EmitIfCondition(state, condition, [&] { RecordBdaFaultWords(state, low, high, ConstantU32(state, 0u), programCounter, BdaAbi::FaultReason::InvalidDescriptor); });
 }
 
+void EmitSplitStateGuard(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t condition, std::uint32_t saved, std::uint32_t current, std::uint32_t reg) {
+    auto& state = ctx.state;
+    if (state.faultBufferVariable == 0) ctx.Fail(inst, "checks an assumed split state register without a fault buffer");
+    EmitIfCondition(state, condition, [&] { RecordBdaFaultWords(state, saved, current, reg, ConstantU32(state, 0u), BdaAbi::FaultReason::SplitState); });
+}
+
 void EmitControlNop(SpirvValueEmitContext& context) {
     EmitVoid(context);
 }
 
-void EmitWaitcnt(SpirvValueEmitContext& context) {
-    EmitVoid(context);
+void EmitWaitcnt(SpirvValueEmitContext& ctx, const IrValue& inst) {
+    auto& state = ctx.state;
+    if (!state.waveStoreBarriers || !inst.Flags<WaitcntFlags>().stores) return;
+    const auto semantics = spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsUniformMemoryMask | spv::MemorySemanticsImageMemoryMask;
+    state.module.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, semantics));
 }
 
 void EmitSendmsg(SpirvValueEmitContext& context) {
@@ -959,6 +1754,265 @@ void EmitInstPrefetch(SpirvValueEmitContext& context) {
 
 void EmitPhi(SpirvValueEmitContext& ctx, const IrValue& inst) {
     EmitUnreachable(ctx, inst);
+}
+
+void PlanSpannedUniformBranches(SpirvEmitterState& state) {
+    state.spannedBroadcastBlocks.clear();
+    if (!state.spannedWave || !state.spannedUniformScalarBranches) return;
+    const auto& blocks = state.program.BlockOrder();
+    const auto& blockInfo = state.program.Metadata().blockInfo;
+    const std::size_t count = blocks.size();
+    if (count == 0u || blockInfo.size() != count) return;
+
+    std::unordered_map<std::uint32_t, std::size_t> idToIndex;
+    std::unordered_map<const IrBlock*, std::size_t> blockToIndex;
+    idToIndex.reserve(count);
+    blockToIndex.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        idToIndex.emplace(blockInfo[index].id, index);
+        blockToIndex.emplace(blocks[index], index);
+    }
+
+    constexpr std::size_t InvalidIdx = static_cast<std::size_t>(-1);
+    const auto indexOfId = [&](std::uint32_t id) -> std::size_t {
+        if (id == InvalidControlFlowId) return InvalidIdx;
+        const auto found = idToIndex.find(id);
+        return found == idToIndex.end() ? InvalidIdx : found->second;
+    };
+
+    std::vector<std::vector<std::size_t>> successors(count);
+    std::vector<std::vector<std::size_t>> predecessors(count);
+    std::vector<std::uint8_t> hasBarrier(count, 0u);
+    std::vector<std::uint8_t> needsUniformMerge(count, 0u);
+    std::vector<std::uint8_t> canBroadcast(count, 0u);
+    std::vector<std::uint8_t> needsBroadcast(count, 0u);
+    std::vector<std::size_t> windowStoreBlocks;
+    std::vector<std::size_t> splitStateStoreBlocks;
+
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto& info = blockInfo[index];
+        const auto& term = info.terminator;
+        const auto addSucc = [&](std::uint32_t id) {
+            const auto target = indexOfId(id);
+            if (target != InvalidIdx) {
+                successors[index].push_back(target);
+                predecessors[target].push_back(index);
+            }
+        };
+        if (term.kind == TerminatorKind::Branch) {
+            addSucc(term.trueBlock);
+        } else if (term.kind == TerminatorKind::ConditionalBranch) {
+            addSucc(term.trueBlock);
+            if (term.falseBlock != term.trueBlock) addSucc(term.falseBlock);
+            if (IsWaveMaskBranch(term.condition)) {
+                hasBarrier[index] = 1u;
+            } else if (info.condition != nullptr && term.trueBlock != term.falseBlock && SpannedConditionNeedsBroadcast(info.condition)) {
+                canBroadcast[index] = 1u;
+            }
+        } else if (term.kind == TerminatorKind::IndirectBranch) {
+            for (const auto target : term.indirectTargets) addSucc(target);
+        }
+        for (const IrValue* inst : blocks[index]->Instructions()) {
+            if (EmitsSpannedBarrierInstruction(state, *inst)) hasBarrier[index] = 1u;
+            if (inst->Opcode() == IrOpcode::StoreVectorWindow) windowStoreBlocks.push_back(index);
+            if (inst->Opcode() == IrOpcode::StoreSplitState) splitStateStoreBlocks.push_back(index);
+        }
+    }
+
+    std::vector<std::size_t> order;
+    order.reserve(count);
+    std::vector<std::uint8_t> seen(count, 0u);
+    std::vector<std::pair<std::size_t, std::size_t>> dfsStack{{0u, 0u}};
+    seen[0u] = 1u;
+    while (!dfsStack.empty()) {
+        auto& [node, next] = dfsStack.back();
+        if (next == successors[node].size()) {
+            order.push_back(node);
+            dfsStack.pop_back();
+            continue;
+        }
+        const auto succ = successors[node][next++];
+        if (!seen[succ]) {
+            seen[succ] = 1u;
+            dfsStack.emplace_back(succ, 0u);
+        }
+    }
+    std::reverse(order.begin(), order.end());
+    std::vector<std::size_t> rpoPos(count, InvalidIdx);
+    for (std::size_t pos = 0; pos < order.size(); ++pos) rpoPos[order[pos]] = pos;
+
+    std::vector<std::size_t> idom(count, InvalidIdx);
+    idom[order.front()] = order.front();
+    const auto intersect = [&](std::size_t left, std::size_t right) {
+        while (left != right) {
+            while (rpoPos[left] > rpoPos[right]) left = idom[left];
+            while (rpoPos[right] > rpoPos[left]) right = idom[right];
+        }
+        return left;
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (std::size_t pos = 1u; pos < order.size(); ++pos) {
+            const auto node = order[pos];
+            std::size_t dom = InvalidIdx;
+            for (const auto pred : predecessors[node]) {
+                if (idom[pred] == InvalidIdx) continue;
+                dom = dom == InvalidIdx ? pred : intersect(pred, dom);
+            }
+            if (dom != InvalidIdx && idom[node] != dom) {
+                idom[node] = dom;
+                changed = true;
+            }
+        }
+    }
+    std::vector<std::vector<std::size_t>> domChildren(count);
+    for (const auto node : order) {
+        if (node != order.front() && idom[node] != InvalidIdx) domChildren[idom[node]].push_back(node);
+    }
+
+    const auto collectConstruct = [&](std::size_t header, std::size_t merge, std::vector<std::size_t>& out) {
+        out.clear();
+        std::vector<std::size_t> pending = domChildren[header];
+        while (!pending.empty()) {
+            const auto node = pending.back();
+            pending.pop_back();
+            if (node == merge) continue;
+            out.push_back(node);
+            pending.insert(pending.end(), domChildren[node].begin(), domChildren[node].end());
+        }
+    };
+
+    std::vector<std::uint32_t> reachStamp(count, 0u);
+    std::uint32_t stamp = 0u;
+    const auto reachableHasBarrier = [&](std::size_t start) {
+        if (start == InvalidIdx) return false;
+        ++stamp;
+        std::vector<std::size_t> pending{start};
+        reachStamp[start] = stamp;
+        while (!pending.empty()) {
+            const auto node = pending.back();
+            pending.pop_back();
+            if (hasBarrier[node]) return true;
+            for (const auto succ : successors[node]) {
+                if (reachStamp[succ] != stamp) {
+                    reachStamp[succ] = stamp;
+                    pending.push_back(succ);
+                }
+            }
+        }
+        return false;
+    };
+
+    const auto domSubtreeHasBarrier = [&](std::size_t root) {
+        if (root == InvalidIdx) return false;
+        std::vector<std::size_t> pending{root};
+        while (!pending.empty()) {
+            const auto node = pending.back();
+            pending.pop_back();
+            if (hasBarrier[node]) return true;
+            pending.insert(pending.end(), domChildren[node].begin(), domChildren[node].end());
+        }
+        return false;
+    };
+
+    std::unordered_set<const IrValue*> tracedValues;
+    bool tracedWindow = false;
+    bool tracedSplitState = false;
+    std::vector<std::size_t> construct;
+    std::vector<std::uint32_t> insideStamp(count, 0u);
+    std::uint32_t insideGen = 0u;
+
+    const auto markBroadcast = [&](std::size_t idx, bool& changed) {
+        if (!canBroadcast[idx] || needsBroadcast[idx]) return;
+        needsBroadcast[idx] = 1u;
+        hasBarrier[idx] = 1u;
+        changed = true;
+        std::vector<const IrValue*> stack{blockInfo[idx].condition};
+        while (!stack.empty()) {
+            const IrValue* value = stack.back();
+            stack.pop_back();
+            if (value == nullptr) continue;
+            value = value->Resolve();
+            if (value->HasImmediate() || !tracedValues.insert(value).second) continue;
+            const auto op = value->Opcode();
+            if (op == IrOpcode::Phi) {
+                if (const auto found = blockToIndex.find(value->Parent()); found != blockToIndex.end()) {
+                    if (!hasBarrier[found->second] || !needsUniformMerge[found->second]) {
+                        hasBarrier[found->second] = 1u;
+                        needsUniformMerge[found->second] = 1u;
+                        changed = true;
+                    }
+                }
+            } else if (op == IrOpcode::LoadVectorWindow && !tracedWindow) {
+                tracedWindow = true;
+                for (const auto b : windowStoreBlocks) {
+                    if (!hasBarrier[b]) {
+                        hasBarrier[b] = 1u;
+                        changed = true;
+                    }
+                }
+            } else if (op == IrOpcode::LoadSplitState && !tracedSplitState) {
+                tracedSplitState = true;
+                for (const auto b : splitStateStoreBlocks) {
+                    if (!hasBarrier[b]) {
+                        hasBarrier[b] = 1u;
+                        changed = true;
+                    }
+                }
+            }
+            for (std::size_t arg = 0; arg < value->ArgumentCount(); ++arg) stack.push_back(value->Argument(arg));
+        }
+    };
+
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (auto pos = order.size(); pos-- > 0u;) {
+            const auto header = order[pos];
+            const auto& term = blockInfo[header].terminator;
+            if (!term.loopHeader && term.kind != TerminatorKind::ConditionalBranch) continue;
+            const auto merge = indexOfId(term.mergeBlock);
+            if (merge == InvalidIdx) continue;
+            collectConstruct(header, merge, construct);
+            ++insideGen;
+            bool affectsBarrier = needsUniformMerge[merge] != 0u || (term.loopHeader && hasBarrier[header] != 0u);
+            bool exits = false;
+            for (const auto node : construct) {
+                insideStamp[node] = insideGen;
+                if (hasBarrier[node]) affectsBarrier = true;
+                if (blockInfo[node].terminator.kind == TerminatorKind::Return) exits = true;
+            }
+            if (!affectsBarrier && exits && reachableHasBarrier(merge)) affectsBarrier = true;
+            if (!affectsBarrier) {
+                bool escapes = false;
+                for (const auto node : construct) {
+                    for (const auto succ : successors[node]) {
+                        if (succ != merge && succ != header && insideStamp[succ] != insideGen) {
+                            escapes = true;
+                            break;
+                        }
+                    }
+                    if (escapes) break;
+                }
+                if (escapes && domSubtreeHasBarrier(merge)) affectsBarrier = true;
+            }
+            if (!affectsBarrier) continue;
+            markBroadcast(header, changed);
+            const auto cont = term.loopHeader ? indexOfId(term.continueBlock) : InvalidIdx;
+            for (const auto node : construct) {
+                if (!canBroadcast[node] || needsBroadcast[node]) continue;
+                for (const auto succ : successors[node]) {
+                    if (succ == merge || (cont != InvalidIdx && succ == cont)) {
+                        markBroadcast(node, changed);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    for (std::size_t index = 0; index < count; ++index) {
+        if (needsBroadcast[index]) state.spannedBroadcastBlocks.insert(blockInfo[index].id);
+    }
 }
 
 }

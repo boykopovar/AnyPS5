@@ -12,8 +12,12 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <utility>
 #include <vector>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
 
 namespace AgcDriver::Graphics {
 
@@ -101,6 +105,44 @@ inline VertexFormat DecodeVertexFormat(const ShaderRecompiler::VertexAttribute& 
     }
 }
 
+inline std::uint32_t VertexBufferOutOfBoundsSelect(const ShaderRecompiler::VertexAttribute& attribute) {
+    return (attribute.resource.fields[3] >> 28u) & 3u;
+}
+
+inline bool VertexFetchOutOfRange(const ShaderRecompiler::VertexAttribute& attribute) {
+    const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
+    if (NullVertexDescriptor(attribute)) return false;
+    const auto select = VertexBufferOutOfBoundsSelect(attribute);
+    const auto records = attribute.resource.fields[2];
+    if (stride != 0) return (select == 2u && records == 0) || (select == 3u && records < DecodeVertexFormat(attribute).bytes);
+    if (select == 0u) return true;
+    if (select == 3u) return records < DecodeVertexFormat(attribute).bytes;
+    return records == 0;
+}
+
+inline bool VertexFetchUsesZeroBuffer(const ShaderRecompiler::VertexAttribute& attribute) {
+    const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
+    return VertexFetchOutOfRange(attribute) || (!NullVertexDescriptor(attribute) && stride != 0 && attribute.resource.fields[2] == 0 && VertexBufferOutOfBoundsSelect(attribute) == 0u);
+}
+
+inline bool VertexFetchNeedsResolvedIndex(const ShaderRecompiler::VertexAttribute& attribute) {
+    const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
+    if (NullVertexDescriptor(attribute) || stride == 0) return false;
+    const auto select = VertexBufferOutOfBoundsSelect(attribute);
+    if (select == 1u) return attribute.resource.fields[2] == 0;
+    return select >= 2u && !VertexFetchOutOfRange(attribute);
+}
+
+inline VertexFormat ZeroVertexFormat(const ShaderRecompiler::VertexAttribute& attribute) {
+    const auto decoded = DecodeVertexFormat(attribute);
+    const auto format = std::strcmp(decoded.scalar, "u32") == 0 ? VK_FORMAT_R32G32B32A32_UINT : std::strcmp(decoded.scalar, "i32") == 0 ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_SFLOAT;
+    return {format, 16u, 4u, decoded.scalar};
+}
+
+inline bool ZeroVertexChangesLayout(const ShaderRecompiler::VertexAttribute& attribute) {
+    return VertexFetchUsesZeroBuffer(attribute) && (((attribute.resource.fields[1] >> 16u) & 0x3fffu) != 0 || DecodeVertexFormat(attribute).format != ZeroVertexFormat(attribute).format);
+}
+
 inline std::string VertexAttributeSignature(const ShaderRecompiler::VertexAttribute& attribute) {
     const auto format = DecodeVertexFormat(attribute);
     return std::string(format.scalar) + (attribute.components == 1 ? "" : "x" + std::to_string(attribute.components));
@@ -117,7 +159,17 @@ inline std::uint32_t VertexReadBytes(const ShaderRecompiler::VertexAttribute& at
 struct VertexInputLayout {
     std::vector<VkVertexInputBindingDescription> bindings;
     std::vector<VkVertexInputAttributeDescription> attributes;
+    std::vector<std::uint32_t> zeroLayoutLocations;
 };
+
+inline bool ZeroVertexLayoutMatches(const VertexInputLayout& layout, std::span<const ShaderRecompiler::VertexAttribute> attributes) {
+    std::size_t index = 0;
+    for (const auto& attribute : attributes) {
+        if (!ZeroVertexChangesLayout(attribute)) continue;
+        if (index == layout.zeroLayoutLocations.size() || layout.zeroLayoutLocations[index++] != attribute.location) return false;
+    }
+    return index == layout.zeroLayoutLocations.size();
+}
 
 inline std::array<char, 160> VertexDescriptorFlagsMessage(const ShaderRecompiler::VertexAttribute& attribute) {
     std::array<char, 160> message{};
@@ -157,7 +209,8 @@ inline VertexInputLayout BuildVertexInputLayout(const Context& context, std::spa
     result.attributes.reserve(attributes.size());
     for (const auto& attribute : attributes) {
         const auto& fields = attribute.resource.fields;
-        const auto format = DecodeVertexFormat(attribute);
+        const auto zero = VertexFetchUsesZeroBuffer(attribute);
+        const auto format = zero ? ZeroVertexFormat(attribute) : DecodeVertexFormat(attribute);
         const auto duplicate = std::any_of(result.attributes.begin(), result.attributes.end(), [&](const auto& described) { return described.location == attribute.location; });
         Require(attribute.location < context.limits.maxVertexInputAttributes && !duplicate, "invalid or duplicate vertex attribute location");
         Require(attribute.fetchIndex <= 1, "unsupported vertex fetch index");
@@ -166,29 +219,30 @@ inline VertexInputLayout BuildVertexInputLayout(const Context& context, std::spa
         }
         const auto stride = (fields[1] >> 16u) & 0x3fffu;
         const auto address = fields[0] | (static_cast<std::uint64_t>(fields[1] & 0xffffu) << 32u);
-        Require(NullVertexDescriptor(attribute) || (address != 0 && address % format.alignment == 0 && stride % format.alignment == 0), "unaligned vertex buffer");
-        Require(stride <= context.limits.maxVertexInputBindingStride, "vertex stride exceeds device limits");
+        Require(NullVertexDescriptor(attribute) || zero || (address != 0 && address % format.alignment == 0 && stride % format.alignment == 0), "unaligned vertex buffer");
+        Require(zero || stride <= context.limits.maxVertexInputBindingStride, "vertex stride exceeds device limits");
         Require(context.formatProperties != nullptr, "missing vertex format property query");
         const auto supported = [&](VkFormat candidate) {
             return context.vertexFormats != nullptr ? context.vertexFormats->Supported(context, candidate) : QueryVertexBufferFormat(context, candidate);
         };
         auto host = format.format;
         auto hostSupported = supported(host);
-        for (auto components = 1u; !hostSupported && components <= 4u; ++components) {
+        for (auto components = 1u; !zero && !hostSupported && components <= 4u; ++components) {
             host = DecodeVertexFormat(attribute, components).format;
             hostSupported = supported(host);
         }
         if (!hostSupported) Require(false, "device does not support vertex format " + std::to_string(format.format));
         const auto binding = static_cast<std::uint32_t>(result.bindings.size());
-        result.bindings.push_back({binding, stride, attribute.fetchIndex == 0 ? VK_VERTEX_INPUT_RATE_VERTEX : VK_VERTEX_INPUT_RATE_INSTANCE});
+        result.bindings.push_back({binding, zero ? 0u : stride, attribute.fetchIndex == 0 ? VK_VERTEX_INPUT_RATE_VERTEX : VK_VERTEX_INPUT_RATE_INSTANCE});
         result.attributes.push_back({attribute.location, binding, host, 0});
+        if (ZeroVertexChangesLayout(attribute)) result.zeroLayoutLocations.push_back(attribute.location);
     }
     return result;
 }
 
 inline void ValidateVertexAddresses(std::span<const ShaderRecompiler::VertexAttribute> attributes) {
     for (const auto& attribute : attributes) {
-        if (NullVertexDescriptor(attribute)) continue;
+        if (NullVertexDescriptor(attribute) || VertexFetchUsesZeroBuffer(attribute)) continue;
         const auto& fields = attribute.resource.fields;
         const auto address = fields[0] | (static_cast<std::uint64_t>(fields[1] & 0xffffu) << 32u);
         if (address == 0 || address % DecodeVertexFormat(attribute).alignment != 0) Require(false, "unaligned vertex buffer");
@@ -247,7 +301,7 @@ private:
     static bool sameShape(std::span<const ShaderRecompiler::VertexAttribute> a, std::span<const ShaderRecompiler::VertexAttribute> b) {
         return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const auto& x, const auto& y) {
             return x.location == y.location && x.components == y.components && x.formatComponents == y.formatComponents && x.fetchIndex == y.fetchIndex &&
-                (x.resource.fields[1] & 0xffff0000u) == (y.resource.fields[1] & 0xffff0000u) && x.resource.fields[3] == y.resource.fields[3] && NullVertexDescriptor(x) == NullVertexDescriptor(y);
+                (x.resource.fields[1] & 0xffff0000u) == (y.resource.fields[1] & 0xffff0000u) && x.resource.fields[3] == y.resource.fields[3] && NullVertexDescriptor(x) == NullVertexDescriptor(y) && ZeroVertexChangesLayout(x) == ZeroVertexChangesLayout(y);
         });
     }
     static std::size_t bypassIndex(std::uint64_t variant) {
@@ -274,20 +328,6 @@ private:
     std::unordered_map<std::uint64_t, Entry> entries;
 };
 
-inline std::uint32_t VertexBufferOutOfBoundsSelect(const ShaderRecompiler::VertexAttribute& attribute) {
-    return (attribute.resource.fields[3] >> 28u) & 3u;
-}
-
-inline bool VertexFetchOutOfRange(const ShaderRecompiler::VertexAttribute& attribute) {
-    const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
-    if (stride != 0 || NullVertexDescriptor(attribute)) return false;
-    const auto select = VertexBufferOutOfBoundsSelect(attribute);
-    const auto records = attribute.resource.fields[2];
-    if (select == 0u) return true;
-    if (select == 3u) return records < DecodeVertexFormat(attribute).bytes;
-    return records == 0;
-}
-
 inline std::uint64_t ZeroStrideAvailableBytes(const ShaderRecompiler::VertexAttribute& attribute) {
     return VertexFetchOutOfRange(attribute) ? 0u : DecodeVertexFormat(attribute).bytes;
 }
@@ -297,11 +337,21 @@ inline std::size_t VertexBufferExtent(const ShaderRecompiler::VertexAttribute& a
     const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
     const auto records = attribute.resource.fields[2];
     Require(attribute.fetchIndex <= 1, "unsupported vertex fetch index");
+    if (VertexFetchOutOfRange(attribute)) return ZeroVertexFormat(attribute).bytes;
     const auto bytes = stride == 0 ? ZeroStrideAvailableBytes(attribute) : records == 0 ? 0 : static_cast<std::uint64_t>(records - 1u) * stride + DecodeVertexFormat(attribute).bytes;
     Require(bytes != 0 && bytes <= std::numeric_limits<std::size_t>::max(), "empty or oversized vertex buffer descriptor");
     const auto address = attribute.resource.fields[0] | (static_cast<std::uint64_t>(attribute.resource.fields[1] & 0xffffu) << 32u);
     Require(address != 0 && bytes <= std::numeric_limits<std::uint64_t>::max() - address, "invalid vertex buffer address range");
     return static_cast<std::size_t>(bytes);
+}
+
+inline std::uint64_t VertexDescriptorEnd(const ShaderRecompiler::VertexAttribute& attribute, std::size_t widened) {
+    const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
+    const auto records = attribute.resource.fields[2];
+    if (stride == 0 || records == 0 || NullVertexDescriptor(attribute)) return 0;
+    const auto address = attribute.resource.fields[0] | (static_cast<std::uint64_t>(attribute.resource.fields[1] & 0xffffu) << 32u);
+    const auto bytes = static_cast<std::uint64_t>(records - 1u) * stride + DecodeVertexFormat(attribute).bytes + widened;
+    return bytes <= std::numeric_limits<std::uint64_t>::max() - address ? address + bytes : 0;
 }
 
 inline std::size_t VertexBufferReadSize(const ShaderRecompiler::VertexAttribute& attribute, std::uint32_t maxIndex, std::uint32_t instances, std::uint32_t firstInstance = 0) {
@@ -311,11 +361,14 @@ inline std::size_t VertexBufferReadSize(const ShaderRecompiler::VertexAttribute&
     const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
     const auto records = attribute.resource.fields[2];
     Require(attribute.fetchIndex <= 1, "unsupported vertex fetch index");
+    if (VertexFetchOutOfRange(attribute)) return ZeroVertexFormat(attribute).bytes;
     const auto index = attribute.fetchIndex == 0 ? maxIndex : firstInstance + instances - 1u;
     const auto bytes = DecodeVertexFormat(attribute).bytes;
     const auto select = VertexBufferOutOfBoundsSelect(attribute);
-    const auto recordsUnchecked = stride == 0 ? select != 1u : select <= 1u;
-    Require(recordsUnchecked || index < records, "vertex fetch exceeds descriptor record count");
+    const auto indexChecked = stride == 0 && select == 1u;
+    if (indexChecked && index >= records) {
+        Require(false, "vertex fetch exceeds descriptor record count: OOB_SELECT " + std::to_string(select) + ", stride " + std::to_string(stride) + ", NUM_RECORDS " + std::to_string(records) + (attribute.fetchIndex == 0 ? ", vertex index " : ", instance index ") + std::to_string(index));
+    }
     const auto required = static_cast<std::uint64_t>(stride) * index + bytes;
     Require(stride != 0 || required <= ZeroStrideAvailableBytes(attribute), "vertex fetch exceeds descriptor byte range");
     Require(required <= std::numeric_limits<std::size_t>::max(), "vertex fetch exceeds addressable byte range");
@@ -345,6 +398,18 @@ struct VertexCopyPlan {
     std::vector<std::uint64_t> offsets;
     std::vector<std::uint32_t> alignments;
 };
+
+inline std::vector<std::size_t> VertexCopyStarts(const VertexCopyPlan& plan, std::span<const VertexFetch> fetches, std::uint32_t minIndex, std::uint32_t firstInstance) {
+    Require(plan.copyOf.size() == fetches.size(), "vertex copy plan does not match its fetches");
+    std::vector<std::size_t> starts(plan.copies.size(), 0);
+    for (std::size_t i = 0; i < fetches.size(); ++i) {
+        const auto& fetch = fetches[i];
+        Require(fetch.fetchIndex <= 1, "unsupported vertex fetch index");
+        starts[plan.copyOf[i]] = static_cast<std::size_t>(static_cast<std::uint64_t>(fetch.stride) * (fetch.fetchIndex == 0 ? minIndex : firstInstance));
+    }
+    for (std::size_t range = 0; range < starts.size(); ++range) Require(starts[range] < plan.copies[range].second - plan.copies[range].first, "vertex copy starts past its range");
+    return starts;
+}
 
 inline VertexCopyPlan PlanVertexCopies(std::span<const VertexFetch> fetches) {
     VertexCopyPlan plan;
@@ -389,10 +454,15 @@ inline std::optional<std::uint32_t> ZeroFetchVertex(std::span<const ShaderRecomp
     return zeroFrom;
 }
 
-inline std::optional<std::uint32_t> ClampDrawIndices(std::span<std::byte> indices, std::uint32_t indexSize, bool skipRestart, std::uint32_t limit) {
+struct DrawIndexBounds {
+    std::uint32_t lowest;
+    std::uint32_t highest;
+};
+
+inline std::optional<DrawIndexBounds> ClampDrawIndices(std::span<std::byte> indices, std::uint32_t indexSize, bool skipRestart, std::uint32_t limit) {
     Require(indexSize == 2 || indexSize == 4, "unsupported index size");
     const auto restartIndex = indexSize == 2 ? 0xffffu : 0xffffffffu;
-    std::optional<std::uint32_t> highest;
+    std::optional<DrawIndexBounds> bounds;
     for (std::size_t offset = 0; offset + indexSize <= indices.size(); offset += indexSize) {
         std::uint32_t index = 0;
         if (indexSize == 2) {
@@ -412,41 +482,313 @@ inline std::optional<std::uint32_t> ClampDrawIndices(std::span<std::byte> indice
                 std::memcpy(indices.data() + offset, &index, sizeof(index));
             }
         }
-        highest = std::max(highest.value_or(0u), index);
+        bounds = bounds ? DrawIndexBounds{std::min(bounds->lowest, index), std::max(bounds->highest, index)} : DrawIndexBounds{index, index};
     }
-    return highest;
+    return bounds;
 }
 
 template <typename TIndex>
-std::optional<std::uint32_t> HighestDrawIndexOf(std::span<const std::byte> indices, bool skipRestart) {
+std::optional<DrawIndexBounds> DrawIndexBoundsScalar(std::span<const std::byte> indices, bool skipRestart) {
     constexpr auto restartIndex = std::numeric_limits<TIndex>::max();
     const auto count = indices.size() / sizeof(TIndex);
     const auto* data = indices.data();
+    TIndex lowest = restartIndex;
     TIndex highest = 0;
     if (!skipRestart) {
         for (std::size_t i = 0; i < count; ++i) {
             TIndex index;
             std::memcpy(&index, data + i * sizeof(TIndex), sizeof(TIndex));
+            lowest = std::min(lowest, index);
             highest = std::max(highest, index);
         }
         if (count == 0) return std::nullopt;
-        return highest;
+        return DrawIndexBounds{lowest, highest};
     }
     TIndex kept = 0;
     for (std::size_t i = 0; i < count; ++i) {
         TIndex index;
         std::memcpy(&index, data + i * sizeof(TIndex), sizeof(TIndex));
         const TIndex valid = index == restartIndex ? TIndex{0} : TIndex(~TIndex{0});
+        lowest = std::min(lowest, index);
         highest = std::max(highest, static_cast<TIndex>(index & valid));
         kept |= valid;
     }
     if (kept == 0) return std::nullopt;
-    return highest;
+    return DrawIndexBounds{lowest, highest};
 }
 
-inline std::optional<std::uint32_t> HighestDrawIndex(std::span<const std::byte> indices, std::uint32_t indexSize, bool skipRestart) {
+#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)) && (defined(__GNUC__) || defined(__clang__))
+
+inline bool HasAvx2() {
+    static const bool supported = [] {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx2") != 0;
+    }();
+    return supported;
+}
+
+inline bool HasSse41() {
+    static const bool supported = [] {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("sse4.1") != 0;
+    }();
+    return supported;
+}
+
+[[gnu::target("avx2")]] inline std::optional<DrawIndexBounds> DrawIndexBoundsAvx2_16(std::span<const std::byte> indices, bool skipRestart) {
+    const auto count = indices.size() / sizeof(std::uint16_t);
+    if (count == 0) return std::nullopt;
+    const auto* data = indices.data();
+    const auto chunks = count / 16;
+    std::uint16_t lowest = 0xffff;
+    std::uint16_t highest = 0;
+    bool anyKept = !skipRestart;
+    if (chunks > 0) {
+        __m256i lowestVec = _mm256_set1_epi16(static_cast<short>(0xffff));
+        __m256i highestVec = _mm256_setzero_si256();
+        __m256i keptVec = _mm256_setzero_si256();
+        const __m256i restart = _mm256_set1_epi16(static_cast<short>(0xffff));
+        for (std::size_t c = 0; c < chunks; ++c) {
+            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + c * 32));
+            if (!skipRestart) {
+                lowestVec = _mm256_min_epu16(lowestVec, v);
+                highestVec = _mm256_max_epu16(highestVec, v);
+            } else {
+                const __m256i isRestart = _mm256_cmpeq_epi16(v, restart);
+                const __m256i valid = _mm256_andnot_si256(isRestart, restart);
+                keptVec = _mm256_or_si256(keptVec, valid);
+                lowestVec = _mm256_min_epu16(lowestVec, v);
+                const __m256i vValid = _mm256_and_si256(v, valid);
+                highestVec = _mm256_max_epu16(highestVec, vValid);
+            }
+        }
+        __m128i lo = _mm256_castsi256_si128(lowestVec);
+        __m128i hi = _mm256_extracti128_si256(lowestVec, 1);
+        __m128i min128 = _mm_min_epu16(lo, hi);
+        min128 = _mm_min_epu16(min128, _mm_srli_si128(min128, 8));
+        min128 = _mm_min_epu16(min128, _mm_srli_si128(min128, 4));
+        min128 = _mm_min_epu16(min128, _mm_srli_si128(min128, 2));
+        lowest = static_cast<std::uint16_t>(_mm_extract_epi16(min128, 0));
+
+        lo = _mm256_castsi256_si128(highestVec);
+        hi = _mm256_extracti128_si256(highestVec, 1);
+        __m128i max128 = _mm_max_epu16(lo, hi);
+        max128 = _mm_max_epu16(max128, _mm_srli_si128(max128, 8));
+        max128 = _mm_max_epu16(max128, _mm_srli_si128(max128, 4));
+        max128 = _mm_max_epu16(max128, _mm_srli_si128(max128, 2));
+        highest = static_cast<std::uint16_t>(_mm_extract_epi16(max128, 0));
+
+        if (skipRestart && _mm256_testz_si256(keptVec, keptVec) == 0) anyKept = true;
+    }
+    for (std::size_t i = chunks * 16; i < count; ++i) {
+        std::uint16_t index;
+        std::memcpy(&index, data + i * sizeof(std::uint16_t), sizeof(std::uint16_t));
+        if (!skipRestart) {
+            lowest = std::min(lowest, index);
+            highest = std::max(highest, index);
+        } else if (index != 0xffff) {
+            lowest = std::min(lowest, index);
+            highest = std::max(highest, index);
+            anyKept = true;
+        }
+    }
+    if (!anyKept) return std::nullopt;
+    return DrawIndexBounds{lowest, highest};
+}
+
+[[gnu::target("sse4.1")]] inline std::optional<DrawIndexBounds> DrawIndexBoundsSse41_16(std::span<const std::byte> indices, bool skipRestart) {
+    const auto count = indices.size() / sizeof(std::uint16_t);
+    if (count == 0) return std::nullopt;
+    const auto* data = indices.data();
+    const auto chunks = count / 8;
+    std::uint16_t lowest = 0xffff;
+    std::uint16_t highest = 0;
+    bool anyKept = !skipRestart;
+    if (chunks > 0) {
+        __m128i lowestVec = _mm_set1_epi16(static_cast<short>(0xffff));
+        __m128i highestVec = _mm_setzero_si128();
+        __m128i keptVec = _mm_setzero_si128();
+        const __m128i restart = _mm_set1_epi16(static_cast<short>(0xffff));
+        for (std::size_t c = 0; c < chunks; ++c) {
+            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + c * 16));
+            if (!skipRestart) {
+                lowestVec = _mm_min_epu16(lowestVec, v);
+                highestVec = _mm_max_epu16(highestVec, v);
+            } else {
+                const __m128i isRestart = _mm_cmpeq_epi16(v, restart);
+                const __m128i valid = _mm_andnot_si128(isRestart, restart);
+                keptVec = _mm_or_si128(keptVec, valid);
+                lowestVec = _mm_min_epu16(lowestVec, v);
+                const __m128i vValid = _mm_and_si128(v, valid);
+                highestVec = _mm_max_epu16(highestVec, vValid);
+            }
+        }
+        __m128i min128 = lowestVec;
+        min128 = _mm_min_epu16(min128, _mm_srli_si128(min128, 8));
+        min128 = _mm_min_epu16(min128, _mm_srli_si128(min128, 4));
+        min128 = _mm_min_epu16(min128, _mm_srli_si128(min128, 2));
+        lowest = static_cast<std::uint16_t>(_mm_extract_epi16(min128, 0));
+
+        __m128i max128 = highestVec;
+        max128 = _mm_max_epu16(max128, _mm_srli_si128(max128, 8));
+        max128 = _mm_max_epu16(max128, _mm_srli_si128(max128, 4));
+        max128 = _mm_max_epu16(max128, _mm_srli_si128(max128, 2));
+        highest = static_cast<std::uint16_t>(_mm_extract_epi16(max128, 0));
+
+        if (skipRestart && _mm_testz_si128(keptVec, keptVec) == 0) anyKept = true;
+    }
+    for (std::size_t i = chunks * 8; i < count; ++i) {
+        std::uint16_t index;
+        std::memcpy(&index, data + i * sizeof(std::uint16_t), sizeof(std::uint16_t));
+        if (!skipRestart) {
+            lowest = std::min(lowest, index);
+            highest = std::max(highest, index);
+        } else if (index != 0xffff) {
+            lowest = std::min(lowest, index);
+            highest = std::max(highest, index);
+            anyKept = true;
+        }
+    }
+    if (!anyKept) return std::nullopt;
+    return DrawIndexBounds{lowest, highest};
+}
+
+[[gnu::target("avx2")]] inline std::optional<DrawIndexBounds> DrawIndexBoundsAvx2_32(std::span<const std::byte> indices, bool skipRestart) {
+    const auto count = indices.size() / sizeof(std::uint32_t);
+    if (count == 0) return std::nullopt;
+    const auto* data = indices.data();
+    const auto chunks = count / 8;
+    std::uint32_t lowest = 0xffffffffu;
+    std::uint32_t highest = 0;
+    bool anyKept = !skipRestart;
+    if (chunks > 0) {
+        __m256i lowestVec = _mm256_set1_epi32(static_cast<int>(0xffffffffu));
+        __m256i highestVec = _mm256_setzero_si256();
+        __m256i keptVec = _mm256_setzero_si256();
+        const __m256i restart = _mm256_set1_epi32(static_cast<int>(0xffffffffu));
+        for (std::size_t c = 0; c < chunks; ++c) {
+            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + c * 32));
+            if (!skipRestart) {
+                lowestVec = _mm256_min_epu32(lowestVec, v);
+                highestVec = _mm256_max_epu32(highestVec, v);
+            } else {
+                const __m256i isRestart = _mm256_cmpeq_epi32(v, restart);
+                const __m256i valid = _mm256_andnot_si256(isRestart, restart);
+                keptVec = _mm256_or_si256(keptVec, valid);
+                lowestVec = _mm256_min_epu32(lowestVec, v);
+                const __m256i vValid = _mm256_and_si256(v, valid);
+                highestVec = _mm256_max_epu32(highestVec, vValid);
+            }
+        }
+        __m128i lo = _mm256_castsi256_si128(lowestVec);
+        __m128i hi = _mm256_extracti128_si256(lowestVec, 1);
+        __m128i min128 = _mm_min_epu32(lo, hi);
+        min128 = _mm_min_epu32(min128, _mm_srli_si128(min128, 8));
+        min128 = _mm_min_epu32(min128, _mm_srli_si128(min128, 4));
+        lowest = static_cast<std::uint32_t>(_mm_cvtsi128_si32(min128));
+
+        lo = _mm256_castsi256_si128(highestVec);
+        hi = _mm256_extracti128_si256(highestVec, 1);
+        __m128i max128 = _mm_max_epu32(lo, hi);
+        max128 = _mm_max_epu32(max128, _mm_srli_si128(max128, 8));
+        max128 = _mm_max_epu32(max128, _mm_srli_si128(max128, 4));
+        highest = static_cast<std::uint32_t>(_mm_cvtsi128_si32(max128));
+
+        if (skipRestart && _mm256_testz_si256(keptVec, keptVec) == 0) anyKept = true;
+    }
+    for (std::size_t i = chunks * 8; i < count; ++i) {
+        std::uint32_t index;
+        std::memcpy(&index, data + i * sizeof(std::uint32_t), sizeof(std::uint32_t));
+        if (!skipRestart) {
+            lowest = std::min(lowest, index);
+            highest = std::max(highest, index);
+        } else if (index != 0xffffffffu) {
+            lowest = std::min(lowest, index);
+            highest = std::max(highest, index);
+            anyKept = true;
+        }
+    }
+    if (!anyKept) return std::nullopt;
+    return DrawIndexBounds{lowest, highest};
+}
+
+[[gnu::target("sse4.1")]] inline std::optional<DrawIndexBounds> DrawIndexBoundsSse41_32(std::span<const std::byte> indices, bool skipRestart) {
+    const auto count = indices.size() / sizeof(std::uint32_t);
+    if (count == 0) return std::nullopt;
+    const auto* data = indices.data();
+    const auto chunks = count / 4;
+    std::uint32_t lowest = 0xffffffffu;
+    std::uint32_t highest = 0;
+    bool anyKept = !skipRestart;
+    if (chunks > 0) {
+        __m128i lowestVec = _mm_set1_epi32(static_cast<int>(0xffffffffu));
+        __m128i highestVec = _mm_setzero_si128();
+        __m128i keptVec = _mm_setzero_si128();
+        const __m128i restart = _mm_set1_epi32(static_cast<int>(0xffffffffu));
+        for (std::size_t c = 0; c < chunks; ++c) {
+            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + c * 16));
+            if (!skipRestart) {
+                lowestVec = _mm_min_epu32(lowestVec, v);
+                highestVec = _mm_max_epu32(highestVec, v);
+            } else {
+                const __m128i isRestart = _mm_cmpeq_epi32(v, restart);
+                const __m128i valid = _mm_andnot_si128(isRestart, restart);
+                keptVec = _mm_or_si128(keptVec, valid);
+                lowestVec = _mm_min_epu32(lowestVec, v);
+                const __m128i vValid = _mm_and_si128(v, valid);
+                highestVec = _mm_max_epu32(highestVec, vValid);
+            }
+        }
+        __m128i min128 = lowestVec;
+        min128 = _mm_min_epu32(min128, _mm_srli_si128(min128, 8));
+        min128 = _mm_min_epu32(min128, _mm_srli_si128(min128, 4));
+        lowest = static_cast<std::uint32_t>(_mm_cvtsi128_si32(min128));
+
+        __m128i max128 = highestVec;
+        max128 = _mm_max_epu32(max128, _mm_srli_si128(max128, 8));
+        max128 = _mm_max_epu32(max128, _mm_srli_si128(max128, 4));
+        highest = static_cast<std::uint32_t>(_mm_cvtsi128_si32(max128));
+
+        if (skipRestart && _mm_testz_si128(keptVec, keptVec) == 0) anyKept = true;
+    }
+    for (std::size_t i = chunks * 4; i < count; ++i) {
+        std::uint32_t index;
+        std::memcpy(&index, data + i * sizeof(std::uint32_t), sizeof(std::uint32_t));
+        if (!skipRestart) {
+            lowest = std::min(lowest, index);
+            highest = std::max(highest, index);
+        } else if (index != 0xffffffffu) {
+            lowest = std::min(lowest, index);
+            highest = std::max(highest, index);
+            anyKept = true;
+        }
+    }
+    if (!anyKept) return std::nullopt;
+    return DrawIndexBounds{lowest, highest};
+}
+
+#endif
+
+template <typename TIndex>
+std::optional<DrawIndexBounds> DrawIndexBoundsOf(std::span<const std::byte> indices, bool skipRestart) {
+#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)) && (defined(__GNUC__) || defined(__clang__))
+    constexpr std::size_t minimumSimdBytes = 256;
+    if (indices.size() >= minimumSimdBytes) {
+        if constexpr (std::is_same_v<TIndex, std::uint16_t>) {
+            if (HasAvx2()) return DrawIndexBoundsAvx2_16(indices, skipRestart);
+            if (HasSse41()) return DrawIndexBoundsSse41_16(indices, skipRestart);
+        } else if constexpr (std::is_same_v<TIndex, std::uint32_t>) {
+            if (HasAvx2()) return DrawIndexBoundsAvx2_32(indices, skipRestart);
+            if (HasSse41()) return DrawIndexBoundsSse41_32(indices, skipRestart);
+        }
+    }
+#endif
+    return DrawIndexBoundsScalar<TIndex>(indices, skipRestart);
+}
+
+inline std::optional<DrawIndexBounds> DrawIndexRange(std::span<const std::byte> indices, std::uint32_t indexSize, bool skipRestart) {
     Require(indexSize == 2 || indexSize == 4, "unsupported index size");
-    return indexSize == 2 ? HighestDrawIndexOf<std::uint16_t>(indices, skipRestart) : HighestDrawIndexOf<std::uint32_t>(indices, skipRestart);
+    return indexSize == 2 ? DrawIndexBoundsOf<std::uint16_t>(indices, skipRestart) : DrawIndexBoundsOf<std::uint32_t>(indices, skipRestart);
 }
 
 inline std::uint32_t CompactListRestart(std::span<std::byte> indices, std::uint32_t indexSize, std::uint32_t primitiveSize) {
@@ -500,11 +842,17 @@ inline std::vector<std::uint32_t> MeshRestartTable(std::span<const std::byte> in
     return starts;
 }
 
-inline std::vector<std::size_t> SoloZeroPaddedFetchIndices(const std::vector<VertexFetch>& fetches, const std::vector<std::size_t>& fetchValid) {
-    Require(fetchValid.size() == fetches.size(), "fetch validity does not match the fetch count");
+inline std::vector<std::size_t> SoloZeroPaddedFetchIndices(const std::vector<VertexFetch>& fetches, const std::vector<std::size_t>& fetchValid, const std::vector<std::uint64_t>& fetchBindingEnd) {
+    Require(fetchValid.size() == fetches.size() && fetchBindingEnd.size() == fetches.size(), "fetch validity and binding ends must match the fetch count");
+    const auto plan = PlanVertexCopies(fetches);
     std::vector<std::size_t> solo;
     for (std::size_t i = 0; i < fetches.size(); ++i) {
-        if (fetchValid[i] < fetches[i].end - fetches[i].begin) solo.push_back(i);
+        const auto& fetch = fetches[i];
+        const auto bindingEnd = fetchBindingEnd[i];
+        Require(bindingEnd >= fetch.end, "a vertex binding ends before its fetch extent");
+        const auto fetchBytes = static_cast<std::size_t>(fetch.end - fetch.begin);
+        const auto mergedEnd = plan.copies[plan.copyOf[i]].second;
+        if (fetchValid[i] < fetchBytes || mergedEnd > bindingEnd) solo.push_back(i);
     }
     return solo;
 }

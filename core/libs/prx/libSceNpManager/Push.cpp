@@ -30,6 +30,11 @@ bool AnyPush2Context() {
 
 }
 
+bool NpPushInitialized_nid_no_patch() {
+    std::lock_guard lock(pushMutex);
+    return pushInitialized;
+}
+
 extern "C" {
 
 int APS5_VABI sceNpPushInit(void) {
@@ -104,7 +109,8 @@ int APS5_VABI sceNpPushIntGetConnectionState(void* state) {
     if (state == nullptr) return PUSH_ERROR_INVALID_ARGUMENT;
     std::lock_guard lock(pushMutex);
     if (!pushInitialized) return PUSH_ERROR_NOT_INITIALIZED;
-    *static_cast<std::int32_t*>(state) = 0;
+    const std::int32_t offline = 0;
+    if (!GuestCopyOut_nid_no_patch(state, &offline, sizeof(offline))) return PUSH_ERROR_INVALID_ARGUMENT;
     return 0;
 }
 

@@ -1,6 +1,8 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/FileStream.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -8,6 +10,13 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 extern "C" {
 
@@ -59,6 +68,64 @@ std::basic_string<std::uint16_t> Wide(const char* text) {
     while (*text) wide.push_back(static_cast<unsigned char>(*text++));
     return wide;
 }
+
+class Pages {
+    unsigned char* allocation = nullptr;
+    std::size_t size = 0;
+
+public:
+    Pages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        allocation = static_cast<unsigned char*>(VirtualAlloc(nullptr, size * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(allocation != nullptr, "allocate guard pages");
+        DWORD previous = 0;
+        Require(VirtualProtect(allocation + size, size, PAGE_NOACCESS, &previous) != 0, "protect guard page");
+#else
+        const long page = sysconf(_SC_PAGESIZE);
+        Require(page > 0, "page size");
+        size = static_cast<std::size_t>(page);
+        allocation = static_cast<unsigned char*>(mmap(nullptr, size * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        Require(allocation != MAP_FAILED, "allocate guard pages");
+        Require(mprotect(allocation + size, size, PROT_NONE) == 0, "protect guard page");
+#endif
+        std::memset(allocation, 0xa5, size);
+        char value = 0;
+        Require(!GuestCopyIn_nid_no_patch(&value, allocation + size, 1), "qualify unreadable page");
+        Require(!GuestCopyOut_nid_no_patch(allocation + size, &value, 1), "qualify unwritable page");
+    }
+
+    ~Pages() {
+#ifdef _WIN32
+        Require(VirtualFree(allocation, 0, MEM_RELEASE) != 0, "release guard pages");
+#else
+        Require(munmap(allocation, size * 2) == 0, "release guard pages");
+#endif
+    }
+
+    unsigned char* Begin() { return allocation; }
+    unsigned char* End() { return allocation + size; }
+
+    void ProtectReadOnly() {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(allocation, size, PAGE_READONLY, &previous) != 0, "protect read-only page");
+#else
+        Require(mprotect(allocation, size, PROT_READ) == 0, "protect read-only page");
+#endif
+    }
+
+    void ProtectReadWrite() {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(allocation, size, PAGE_READWRITE, &previous) != 0, "protect read-write page");
+#else
+        Require(mprotect(allocation, size, PROT_READ | PROT_WRITE) == 0, "protect read-write page");
+#endif
+    }
+};
 
 void CheckBsearch() {
     const int values[] = {1, 3, 3, 3, 5, 7, 9};
@@ -141,6 +208,122 @@ void CheckWcstok() {
     remaining = 4;
     Require(wcstok_s_nid_postfix(nullptr, &remaining, delimiters.c_str(), &context) == nullptr, "wcstok_s accepted a null context string");
     RequireViolation(before, "wcstok_s: bad argument", 22);
+
+    Pages pages;
+    auto checkBadPointer = [&](auto&& fn, const char* msg) {
+        const int prevCalls = constraintCalls;
+        errno = 73;
+        *__error_nid_postfix() = 73;
+        Require(fn() == nullptr, msg);
+        RequireViolation(prevCalls, "wcstok_s: bad argument", 22);
+        Require(errno == 73 && *__error_nid_postfix() == 73, msg);
+    };
+
+    auto writableText = Wide("ab,c");
+    std::size_t writableRemaining = writableText.size() + 1;
+    std::uint16_t* writableContext = writableText.data();
+    auto* const guardSize = reinterpret_cast<std::size_t*>(pages.End());
+    auto* const guardContext = reinterpret_cast<std::uint16_t**>(pages.End());
+    auto* const guardChars = reinterpret_cast<std::uint16_t*>(pages.End());
+
+    checkBadPointer([&] {
+        return wcstok_s_nid_postfix(writableText.data(), guardSize, delimiters.c_str(), &writableContext);
+    }, "wcstok_s accepted a guard remaining pointer");
+    checkBadPointer([&] {
+        return wcstok_s_nid_postfix(writableText.data(), reinterpret_cast<std::size_t*>(0x10), delimiters.c_str(), &writableContext);
+    }, "wcstok_s accepted an unmapped remaining pointer");
+    checkBadPointer([&] {
+        writableRemaining = writableText.size() + 1;
+        return wcstok_s_nid_postfix(nullptr, &writableRemaining, delimiters.c_str(), guardContext);
+    }, "wcstok_s accepted an unreadable context pointer");
+    checkBadPointer([&] {
+        writableRemaining = writableText.size() + 1;
+        return wcstok_s_nid_postfix(writableText.data(), &writableRemaining, guardChars, &writableContext);
+    }, "wcstok_s accepted a guard delimiters pointer");
+    checkBadPointer([&] {
+        writableRemaining = writableText.size() + 1;
+        return wcstok_s_nid_postfix(guardChars, &writableRemaining, delimiters.c_str(), &writableContext);
+    }, "wcstok_s accepted a guard string pointer");
+
+    auto* const partialDelim = reinterpret_cast<std::uint16_t*>(pages.End() - sizeof(std::uint16_t));
+    partialDelim[0] = ',';
+    checkBadPointer([&] {
+        writableRemaining = writableText.size() + 1;
+        return wcstok_s_nid_postfix(writableText.data(), &writableRemaining, partialDelim, &writableContext);
+    }, "wcstok_s read delimiters past a page boundary");
+
+    auto* const partialStr = reinterpret_cast<std::uint16_t*>(pages.End() - 2 * sizeof(std::uint16_t));
+    partialStr[0] = 'a';
+    partialStr[1] = 'b';
+    checkBadPointer([&] {
+        writableRemaining = 8;
+        return wcstok_s_nid_postfix(partialStr, &writableRemaining, delimiters.c_str(), &writableContext);
+    }, "wcstok_s read string past a page boundary");
+
+    auto* const roStr = reinterpret_cast<std::uint16_t*>(pages.Begin());
+    const auto withDelim = Wide("ab,c");
+    std::memcpy(roStr, withDelim.c_str(), (withDelim.size() + 1) * sizeof(std::uint16_t));
+    pages.ProtectReadOnly();
+    writableRemaining = withDelim.size() + 1;
+    writableContext = nullptr;
+    checkBadPointer([&] {
+        return wcstok_s_nid_postfix(roStr, &writableRemaining, delimiters.c_str(), &writableContext);
+    }, "wcstok_s accepted a read-only string containing a delimiter");
+    Require(writableRemaining == withDelim.size() + 1 && writableContext == nullptr, "wcstok_s mutated outputs on read-only string failure");
+
+    pages.ProtectReadWrite();
+    const auto noDelim = Wide("ab");
+    std::memcpy(roStr, noDelim.c_str(), (noDelim.size() + 1) * sizeof(std::uint16_t));
+    pages.ProtectReadOnly();
+    writableRemaining = noDelim.size() + 1;
+    writableContext = nullptr;
+    before = constraintCalls;
+    errno = 73;
+    *__error_nid_postfix() = 73;
+    Require(wcstok_s_nid_postfix(roStr, &writableRemaining, delimiters.c_str(), &writableContext) == roStr &&
+                writableRemaining == 1 && writableContext == roStr + 2 && constraintCalls == before &&
+                errno == 73 && *__error_nid_postfix() == 73,
+        "wcstok_s failed on a read-only string without a delimiter");
+
+    pages.ProtectReadWrite();
+    auto* const roRemaining = reinterpret_cast<std::size_t*>(pages.Begin());
+    *roRemaining = writableText.size() + 1;
+    pages.ProtectReadOnly();
+    writableText = Wide("ab,c");
+    writableContext = nullptr;
+    checkBadPointer([&] {
+        return wcstok_s_nid_postfix(writableText.data(), roRemaining, delimiters.c_str(), &writableContext);
+    }, "wcstok_s accepted a read-only remaining pointer");
+    Require(writableText[2] == ',' && writableContext == nullptr, "wcstok_s modified string or context on read-only remaining failure");
+
+    pages.ProtectReadWrite();
+    auto** const roContext = reinterpret_cast<std::uint16_t**>(pages.Begin());
+    *roContext = writableText.data();
+    pages.ProtectReadOnly();
+    writableText = Wide("ab,c");
+    writableRemaining = writableText.size() + 1;
+    checkBadPointer([&] {
+        return wcstok_s_nid_postfix(writableText.data(), &writableRemaining, delimiters.c_str(), roContext);
+    }, "wcstok_s accepted a read-only context pointer");
+    Require(writableText[2] == ',' && writableRemaining == writableText.size() + 1, "wcstok_s modified string or remaining on read-only context failure");
+
+    pages.ProtectReadWrite();
+    *roRemaining = 2;
+    pages.ProtectReadOnly();
+    auto missingDelimText = Wide("abcd");
+    writableContext = nullptr;
+    checkBadPointer([&] {
+        return wcstok_s_nid_postfix(missingDelimText.data(), roRemaining, delimiters.c_str(), &writableContext);
+    }, "wcstok_s accepted a read-only remaining pointer on missing delimiter");
+    Require(writableContext == nullptr && *roRemaining == 2, "wcstok_s mutated state on read-only missing-delimiter failure");
+
+    auto duplicateText = Wide("ab,c;d");
+    const auto repeatedDelims = Wide((std::string(200, ',') + std::string(100, ';')).c_str());
+    writableRemaining = duplicateText.size() + 1;
+    writableContext = nullptr;
+    token = wcstok_s_nid_postfix(duplicateText.data(), &writableRemaining, repeatedDelims.c_str(), &writableContext);
+    Require(token == duplicateText.data() && token[0] == 'a' && token[1] == 'b' && token[2] == 0 && writableRemaining == 4 && writableContext == duplicateText.data() + 3,
+        "wcstok_s failed with repeated duplicate delimiters");
 }
 
 void CheckMemset() {
@@ -241,6 +424,13 @@ void CheckWideToMultibyte() {
     before = constraintCalls;
     Require(wctomb_s_nid_postfix(nullptr, bytes, sizeof(bytes), 'A') == 22, "wctomb_s accepted a null status");
     RequireViolation(before, "wctomb_s: bad argument", 22);
+    before = constraintCalls;
+    Require(wctomb_s_nid_postfix(reinterpret_cast<int*>(0x10), bytes, sizeof(bytes), 'A') == 22, "wctomb_s accepted an unwritable status");
+    RequireViolation(before, "wctomb_s: bad argument", 22);
+    status = 7;
+    before = constraintCalls;
+    Require(wctomb_s_nid_postfix(&status, reinterpret_cast<char*>(0x10), sizeof(bytes), 'A') == 22 && status == 7, "wctomb_s accepted an unwritable buffer");
+    RequireViolation(before, "wctomb_s: bad argument", 22);
 
     unsigned char state[128]{};
     std::size_t result = 7;
@@ -256,6 +446,13 @@ void CheckWideToMultibyte() {
     before = constraintCalls;
     bytes[0] = 'x';
     Require(wcrtomb_s_nid_postfix(&result, bytes, sizeof(bytes), 'B', nullptr) == 22 && result == failed && bytes[0] == 0, "wcrtomb_s accepted a null state");
+    RequireViolation(before, "wcrtomb_s: bad argument", 22);
+    before = constraintCalls;
+    Require(wcrtomb_s_nid_postfix(reinterpret_cast<std::size_t*>(0x10), bytes, sizeof(bytes), 'B', state) == 22, "wcrtomb_s accepted an unwritable result");
+    RequireViolation(before, "wcrtomb_s: bad argument", 22);
+    result = 7;
+    before = constraintCalls;
+    Require(wcrtomb_s_nid_postfix(&result, reinterpret_cast<char*>(0x10), sizeof(bytes), 'B', state) == 22 && result == failed, "wcrtomb_s accepted an unwritable buffer");
     RequireViolation(before, "wcrtomb_s: bad argument", 22);
     before = constraintCalls;
     bytes[0] = 'x';
@@ -277,10 +474,24 @@ void CheckMultibyteToWide() {
     wide[0] = 'x';
     Require(mbstowcs_s_nid_postfix(&result, wide, 5, "hello", 8) == 34 && result == failed && wide[0] == 0, "mbstowcs_s overflowed the buffer");
     RequireViolation(before, "mbstowcs_s: buffer overflow", 34);
+    Require(wide[1] == 'e' && wide[4] == 'o', "mbstowcs_s did not keep the converted characters after an overflow");
     before = constraintCalls;
     wide[0] = 'x';
     Require(mbstowcs_s_nid_postfix(&result, wide, 8, nullptr, 8) == 22 && result == failed && wide[0] == 0, "mbstowcs_s accepted a null source");
     RequireViolation(before, "mbstowcs_s: bad argument", 22);
+    before = constraintCalls;
+    Require(mbstowcs_s_nid_postfix(reinterpret_cast<std::size_t*>(0x10), wide, 8, "hello", 8) == 22, "mbstowcs_s accepted an unwritable result");
+    RequireViolation(before, "mbstowcs_s: bad argument", 22);
+    result = 7;
+    before = constraintCalls;
+    Require(mbstowcs_s_nid_postfix(&result, reinterpret_cast<std::uint16_t*>(0x10), 8, "hello", 8) == 22 && result == failed, "mbstowcs_s accepted an unwritable buffer");
+    RequireViolation(before, "mbstowcs_s: bad argument", 22);
+    std::uint16_t longWide[400];
+    std::memset(longWide, 0x5a, sizeof(longWide));
+    const std::string longText(300, 'x');
+    Require(mbstowcs_s_nid_postfix(&result, longWide, 400, longText.c_str(), 399) == 0 && result == 300 && longWide[0] == 'x' && longWide[299] == 'x' &&
+                longWide[300] == 0 && longWide[301] == 0x5a5a,
+        "mbstowcs_s did not convert a long string");
 
     unsigned char state[128]{};
     const char* source = "world";
@@ -297,6 +508,12 @@ void CheckMultibyteToWide() {
     Require(mbsrtowcs_s_nid_postfix(&result, wide, 3, &source, 8, state) == 34 && result == failed && wide[0] == 0 && source == text + 3,
         "mbsrtowcs_s overflowed the buffer");
     RequireViolation(before, "mbsrtowcs_s: buffer too small", 34);
+    Require(wide[1] == 'o' && wide[2] == 'r', "mbsrtowcs_s did not keep the converted characters after an overflow");
+    const char* longSource = longText.c_str();
+    std::memset(longWide, 0x5a, sizeof(longWide));
+    Require(mbsrtowcs_s_nid_postfix(&result, longWide, 400, &longSource, 399, state) == 0 && result == 300 && longSource == nullptr && longWide[299] == 'x' &&
+                longWide[300] == 0 && longWide[301] == 0x5a5a,
+        "mbsrtowcs_s did not convert a long string");
     before = constraintCalls;
     source = nullptr;
     Require(mbsrtowcs_s_nid_postfix(&result, wide, 8, &source, 8, state) == 22 && result == failed, "mbsrtowcs_s accepted a null source string");
@@ -305,12 +522,51 @@ void CheckMultibyteToWide() {
     source = text;
     Require(mbsrtowcs_s_nid_postfix(&result, wide, tooLarge, &source, 8, state) == 22 && result == failed, "mbsrtowcs_s accepted an oversized buffer");
     RequireViolation(before, "mbsrtowcs_s: bad argument", 22);
+    result = 7;
+    before = constraintCalls;
+    Require(mbsrtowcs_s_nid_postfix(&result, wide, 8, reinterpret_cast<const char**>(0x10), 8, state) == 22 && result == failed, "mbsrtowcs_s accepted an unreadable source pointer");
+    RequireViolation(before, "mbsrtowcs_s: bad argument", 22);
+    result = 7;
+    before = constraintCalls;
+    source = text;
+    Require(mbsrtowcs_s_nid_postfix(&result, reinterpret_cast<std::uint16_t*>(0x10), 8, &source, 8, state) == 22 && result == failed, "mbsrtowcs_s accepted an unwritable buffer");
+    RequireViolation(before, "mbsrtowcs_s: bad argument", 22);
+    before = constraintCalls;
+    source = text;
+    Require(mbsrtowcs_s_nid_postfix(reinterpret_cast<std::size_t*>(0x10), wide, 8, &source, 8, state) == 22, "mbsrtowcs_s accepted an unwritable result");
+    RequireViolation(before, "mbsrtowcs_s: bad argument", 22);
+    const char multibyteText[] = "\xC3\xA9x";
+    const char* multibyte = multibyteText;
+    Require(mbstowcs_s_nid_postfix(&result, nullptr, 0, multibyte, 0) == 0 && result == 2, "mbstowcs_s did not count a multibyte string");
+    std::memset(wide, 0x5a, sizeof(wide));
+    Require(mbstowcs_s_nid_postfix(&result, wide, 8, multibyte, 8) == 0 && result == 2 && wide[0] == 0xe9 && wide[1] == 'x' && wide[2] == 0 &&
+                wide[3] == 0x5a5a,
+        "mbstowcs_s did not convert a multibyte string");
+    wide[0] = 'x';
+    Require(mbstowcs_s_nid_postfix(&result, wide, 8, "\xff", 8) == 86 && result == failed && wide[0] == 0, "mbstowcs_s accepted invalid UTF-8");
+    Require(mbsrtowcs_s_nid_postfix(&result, nullptr, 0, &multibyte, 0, state) == 0 && result == 2 && multibyte == multibyteText,
+        "mbsrtowcs_s did not count a multibyte string");
+    multibyte = multibyteText;
+    std::memset(wide, 0x5a, sizeof(wide));
+    Require(mbsrtowcs_s_nid_postfix(&result, wide, 8, &multibyte, 8, state) == 0 && result == 2 && wide[0] == 0xe9 && wide[1] == 'x' && wide[2] == 0 &&
+                multibyte == nullptr,
+        "mbsrtowcs_s did not convert a multibyte string");
+    const char invalidText[] = "\xff";
+    const char* invalid = invalidText;
+    wide[0] = 'x';
+    Require(mbsrtowcs_s_nid_postfix(&result, wide, 8, &invalid, 8, state) == 86 && result == failed && wide[0] == 0 && invalid == invalidText,
+        "mbsrtowcs_s accepted invalid UTF-8");
+    invalid = invalidText;
+    Require(mbsrtowcs_s_nid_postfix(&result, nullptr, 0, &invalid, 0, state) == 86 && result == failed && invalid == invalidText,
+        "mbsrtowcs_s did not reject invalid UTF-8 while counting");
+    Require(mbstowcs_s_nid_postfix(&result, nullptr, 0, invalidText, 0) == 86 && result == failed,
+        "mbstowcs_s did not reject invalid UTF-8 while counting");
 }
 
 void CheckGets(const char* path) {
     {
         std::ofstream input(path, std::ios::binary | std::ios::trunc);
-        input << "short\nexactly8\nrest";
+        input << "short\nfits\nunmapped\nx\nexactly8\nrest";
         Require(input.good(), "could not write the gets_s input");
     }
     FileStream* const saved = __stdinp_nid_postfix;
@@ -320,11 +576,24 @@ void CheckGets(const char* path) {
     char buffer[8];
     Require(gets_s_nid_postfix(buffer, sizeof(buffer)) == buffer && std::strcmp(buffer, "short") == 0, "gets_s did not read a line");
     int before = constraintCalls;
+    Require(gets_s_nid_postfix(reinterpret_cast<char*>(0x10), sizeof(buffer)) == nullptr, "gets_s accepted an unwritable buffer for a line that fits");
+    RequireViolation(before, "gets_s: bad argument", 22);
+    before = constraintCalls;
+    Require(gets_s_nid_postfix(reinterpret_cast<char*>(0x10), sizeof(buffer)) == nullptr, "gets_s accepted an unwritable buffer");
+    RequireViolation(before, "gets_s: bad argument", 22);
+    before = constraintCalls;
+    Require(gets_s_nid_postfix(reinterpret_cast<char*>(0x10), 1) == nullptr, "gets_s accepted an unwritable one-byte buffer");
+    RequireViolation(before, "gets_s: bad argument", 22);
+    before = constraintCalls;
     Require(gets_s_nid_postfix(buffer, sizeof(buffer)) == nullptr && buffer[0] == 0, "gets_s accepted a line longer than the buffer");
     RequireViolation(before, "gets_s: short buffer", 34);
+    Require(std::memcmp(buffer + 1, "xactly", 6) == 0, "gets_s did not keep the read characters behind the cleared first byte");
     Require(gets_s_nid_postfix(buffer, sizeof(buffer)) == buffer && std::strcmp(buffer, "rest") == 0, "gets_s did not discard the rest of a long line");
     buffer[0] = 'x';
     Require(gets_s_nid_postfix(buffer, sizeof(buffer)) == nullptr && buffer[0] == 0, "gets_s did not report end of file");
+    before = constraintCalls;
+    Require(gets_s_nid_postfix(reinterpret_cast<char*>(0x10), sizeof(buffer)) == nullptr, "gets_s accepted an unwritable buffer at end of file");
+    RequireViolation(before, "gets_s: bad argument", 22);
     before = constraintCalls;
     Require(gets_s_nid_postfix(buffer, 0) == nullptr, "gets_s accepted a zero size");
     RequireViolation(before, "gets_s: zero buffer size", 22);

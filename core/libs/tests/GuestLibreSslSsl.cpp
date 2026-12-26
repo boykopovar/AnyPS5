@@ -6,6 +6,8 @@
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
+#include <cerrno>
+#include "prx/libSceLibreSsl/include/Error.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -15,6 +17,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string>
 
 struct TestSslInternal {
     unsigned char beforeRwstate[156];
@@ -32,18 +35,32 @@ struct TestSsl {
     void* rbio;
     void* wbio;
     void* bbio;
-    unsigned char beforeSession[88];
+    int server;
+    void* s3;
+    void* d1;
+    void* param;
+    void* cipherList;
+    void* cert;
+    unsigned int sidCtxLength;
+    unsigned char sidCtx[32];
     void* session;
-    unsigned char beforeCtx[16];
+    int verifyMode;
+    int error;
+    int errorCode;
+    int beforeCtx;
     void* ctx;
     std::int64_t verifyResult;
-    unsigned char beforeInternal[56];
+    unsigned char beforeHostname[16];
+    const char* tlsextHostname;
+    unsigned char beforeInternal[32];
     TestSslInternal* internal;
 };
 
 static_assert(sizeof(TestSslInternal) == 432 && offsetof(TestSslInternal, rwstate) == 156 && offsetof(TestSslInternal, shutdown) == 168);
 static_assert(offsetof(TestSslInternal, exData) == 272);
-static_assert(sizeof(TestSsl) == 232 && offsetof(TestSsl, session) == 128 && offsetof(TestSsl, ctx) == 152);
+static_assert(sizeof(TestSsl) == 232 && offsetof(TestSsl, cert) == 80 && offsetof(TestSsl, session) == 128 && offsetof(TestSsl, error) == 140 && offsetof(TestSsl, errorCode) == 144 && offsetof(TestSsl, ctx) == 152);
+static_assert(offsetof(TestSsl, param) == 64);
+static_assert(offsetof(TestSsl, tlsextHostname) == 184);
 static_assert(offsetof(TestSsl, verifyResult) == 160 && offsetof(TestSsl, internal) == 224);
 
 static LibreSslSsl* Ssl(TestSsl* ssl) {
@@ -61,11 +78,47 @@ template<typename TAction> static void RequireThrows(TAction action, std::source
     Require(false, location);
 }
 
+template<typename TAction> static void RequireFault(TAction action, const char* function, std::source_location location = std::source_location::current()) {
+    try { action(); } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        Require(message.starts_with(function) && message.find("faults on") != std::string::npos, location);
+        return;
+    }
+    Require(false, location);
+}
+
+static void TestCheckPrivateKey() {
+    constexpr std::uint64_t firstCode = (8ULL << 24) | (0xfffULL << 12) | 101;
+    constexpr std::uint64_t nullSslCode = (20ULL << 24) | (0xfffULL << 12) | 67;
+    ERR_clear_error_nid_postfix();
+    LibreSslPutError_nid_no_patch(8, 0xfff, 101);
+    Require(SSL_check_private_key_nid_postfix(nullptr) == 0);
+    Require(ERR_peek_error_nid_postfix() == firstCode);
+    Require(ERR_get_error_nid_postfix() == firstCode);
+    Require(ERR_get_error_nid_postfix() == nullSslCode);
+    Require(ERR_get_error_nid_postfix() == 0);
+
+    RequireThrows([] { SSL_check_private_key_nid_postfix(reinterpret_cast<const LibreSslSsl*>(std::uintptr_t{1})); });
+    Require(ERR_peek_error_nid_postfix() == 0);
+
+    TestSsl ssl;
+    std::memset(&ssl, 0xa5, sizeof(ssl));
+    ssl.cert = reinterpret_cast<void*>(std::uintptr_t{1});
+    ssl.error = 0x12345678;
+    ssl.errorCode = 0x23456789;
+    unsigned char before[sizeof(ssl)];
+    std::memcpy(before, &ssl, sizeof(ssl));
+    ERR_clear_error_nid_postfix();
+    RequireThrows([&] { SSL_check_private_key_nid_postfix(Ssl(&ssl)); });
+    Require(ERR_peek_error_nid_postfix() == 0);
+    Require(std::memcmp(before, &ssl, sizeof(ssl)) == 0);
+}
+
 static void TestGetSslCtx() {
     int context = 0;
     int session = 0;
     TestSsl ssl {};
-    RequireThrows([] { SSL_get_SSL_CTX_nid_postfix(nullptr); });
+    RequireFault([] { SSL_get_SSL_CTX_nid_postfix(nullptr); }, "SSL_get_SSL_CTX_nid_postfix");
     Require(SSL_get_SSL_CTX_nid_postfix(Ssl(&ssl)) == nullptr);
     ssl.ctx = &context;
     ssl.session = &session;
@@ -98,7 +151,7 @@ static void TestGetRbio() {
     int read = 0;
     int write = 0;
     TestSsl ssl {};
-    RequireThrows([] { SSL_get_rbio_nid_postfix(nullptr); });
+    RequireFault([] { SSL_get_rbio_nid_postfix(nullptr); }, "SSL_get_rbio_nid_postfix");
     Require(SSL_get_rbio_nid_postfix(Ssl(&ssl)) == nullptr);
     ssl.rbio = &read;
     ssl.wbio = &write;
@@ -110,7 +163,7 @@ static void TestGetWbio() {
     int write = 0;
     int buffer = 0;
     TestSsl ssl {};
-    RequireThrows([] { SSL_get_wbio_nid_postfix(nullptr); });
+    RequireFault([] { SSL_get_wbio_nid_postfix(nullptr); }, "SSL_get_wbio_nid_postfix");
     Require(SSL_get_wbio_nid_postfix(Ssl(&ssl)) == nullptr);
     ssl.rbio = &read;
     ssl.wbio = &write;
@@ -120,7 +173,7 @@ static void TestGetWbio() {
 
 static void TestVersion() {
     TestSsl ssl {};
-    RequireThrows([] { SSL_version_nid_postfix(nullptr); });
+    RequireFault([] { SSL_version_nid_postfix(nullptr); }, "SSL_version_nid_postfix");
     Require(SSL_version_nid_postfix(Ssl(&ssl)) == 0);
     ssl.version = 0x0303;
     Require(SSL_version_nid_postfix(Ssl(&ssl)) == 0x0303);
@@ -130,7 +183,7 @@ static void TestVersion() {
 
 static void TestVerifyResult() {
     TestSsl ssl {};
-    RequireThrows([] { SSL_get_verify_result_nid_postfix(nullptr); });
+    RequireFault([] { SSL_get_verify_result_nid_postfix(nullptr); }, "SSL_get_verify_result_nid_postfix");
     Require(SSL_get_verify_result_nid_postfix(Ssl(&ssl)) == 0);
     ssl.verifyResult = 20;
     Require(SSL_get_verify_result_nid_postfix(Ssl(&ssl)) == 20);
@@ -138,6 +191,9 @@ static void TestVerifyResult() {
     Require(SSL_get_verify_result_nid_postfix(Ssl(&ssl)) == INT64_C(0x100000002));
     ssl.verifyResult = -1;
     Require(SSL_get_verify_result_nid_postfix(Ssl(&ssl)) == -1);
+    errno = 71;
+    RequireThrows([&] { SSL_get_verify_result_nid_postfix(reinterpret_cast<const LibreSslSsl*>(std::uintptr_t{0x10})); });
+    Require(errno == 71);
 }
 
 static void TestGetPeerCertificateNullPaths() {
@@ -158,8 +214,8 @@ static void TestGetPeerCertificateNullPaths() {
 static void TestGetShutdown() {
     TestSslInternal internal {};
     TestSsl ssl {};
-    RequireThrows([] { SSL_get_shutdown_nid_postfix(nullptr); });
-    RequireThrows([&] { SSL_get_shutdown_nid_postfix(Ssl(&ssl)); });
+    RequireFault([] { SSL_get_shutdown_nid_postfix(nullptr); }, "SSL_get_shutdown_nid_postfix");
+    RequireFault([&] { SSL_get_shutdown_nid_postfix(Ssl(&ssl)); }, "SSL_get_shutdown_nid_postfix");
     ssl.internal = &internal;
     Require(SSL_get_shutdown_nid_postfix(Ssl(&ssl)) == 0);
     internal.rwstate = 3;
@@ -172,8 +228,8 @@ static void TestGetShutdown() {
 static void TestWant() {
     TestSslInternal internal {};
     TestSsl ssl {};
-    RequireThrows([] { SSL_want_nid_postfix(nullptr); });
-    RequireThrows([&] { SSL_want_nid_postfix(Ssl(&ssl)); });
+    RequireFault([] { SSL_want_nid_postfix(nullptr); }, "SSL_want_nid_postfix");
+    RequireFault([&] { SSL_want_nid_postfix(Ssl(&ssl)); }, "SSL_want_nid_postfix");
     ssl.internal = &internal;
     Require(SSL_want_nid_postfix(Ssl(&ssl)) == 0);
     internal.rwstate = 1;
@@ -198,8 +254,8 @@ static void TestSetExData() {
     TestSsl ssl {};
     int first = 1;
     int replacement = 2;
-    RequireThrows([] { SSL_set_ex_data_nid_postfix(nullptr, 0, nullptr); });
-    RequireThrows([&] { SSL_set_ex_data_nid_postfix(Ssl(&ssl), 0, nullptr); });
+    RequireFault([] { SSL_set_ex_data_nid_postfix(nullptr, 0, nullptr); }, "SSL_set_ex_data_nid_postfix");
+    RequireFault([&] { SSL_set_ex_data_nid_postfix(Ssl(&ssl), 0, nullptr); }, "SSL_set_ex_data_nid_postfix");
     ssl.internal = &internal;
     Require(SSL_set_ex_data_nid_postfix(Ssl(&ssl), -1, &first) == 1);
     auto* stack = static_cast<LibreSslStack*>(internal.exData.stack);
@@ -267,10 +323,56 @@ static void TestGetPeerCertChain() {
     Require(ERR_get_error_nid_postfix() == 0);
 }
 
+static void TestGet0Param() {
+    int param = 0;
+    int context = 0;
+    TestSsl ssl {};
+    RequireFault([] { SSL_get0_param_nid_postfix(nullptr); }, "SSL_get0_param_nid_postfix");
+    Require(SSL_get0_param_nid_postfix(Ssl(&ssl)) == nullptr);
+    ssl.param = &param;
+    ssl.ctx = &context;
+    Require(SSL_get0_param_nid_postfix(Ssl(&ssl)) == &param);
+}
+
+static void TestGetServername() {
+    const char* connectionName = "connection.example";
+    const char* sessionName = "session.example";
+    unsigned char session[232] {};
+    std::memcpy(session + 192, &sessionName, sizeof(sessionName));
+    TestSsl ssl {};
+    Require(SSL_get_servername_nid_postfix(Ssl(&ssl), 0) == nullptr);
+    ssl.tlsextHostname = connectionName;
+    Require(SSL_get_servername_nid_postfix(Ssl(&ssl), 0) == connectionName);
+    ssl.session = session;
+    Require(SSL_get_servername_nid_postfix(Ssl(&ssl), 0) == connectionName);
+    ssl.tlsextHostname = nullptr;
+    Require(SSL_get_servername_nid_postfix(Ssl(&ssl), 0) == sessionName);
+    Require(SSL_get_servername_nid_postfix(Ssl(&ssl), 1) == nullptr);
+    Require(SSL_get_servername_nid_postfix(Ssl(&ssl), -1) == nullptr);
+    Require(SSL_get_servername_nid_postfix(nullptr, 1) == nullptr);
+    RequireFault([] { SSL_get_servername_nid_postfix(nullptr, 0); }, "SSL_get_servername_nid_postfix");
+}
+
+static void TestNullConnectionFaults() {
+    TestSsl ssl {};
+    const unsigned char* selected = nullptr;
+    unsigned int selectedLength = 0;
+    RequireFault([] { SSL_set_verify_nid_postfix(nullptr, 1, nullptr); }, "SSL_set_verify_nid_postfix");
+    RequireFault([&] { SSL_set_verify_nid_postfix(Ssl(&ssl), 1, reinterpret_cast<void*>(std::uintptr_t{8})); }, "SSL_set_verify_nid_postfix");
+    RequireFault([&] { SSL_get0_alpn_selected_nid_postfix(nullptr, &selected, &selectedLength); }, "SSL_get0_alpn_selected_nid_postfix");
+    RequireFault([] { SSL_set_connect_state_nid_postfix(nullptr); }, "SSL_set_connect_state_nid_postfix");
+    RequireFault([&] { SSL_set_connect_state_nid_postfix(Ssl(&ssl)); }, "SSL_set_connect_state_nid_postfix");
+    RequireFault([] { SSL_ctrl_nid_postfix(nullptr, 40, 0, nullptr); }, "SSL_ctrl_nid_postfix");
+    RequireFault([&] { SSL_ctrl_nid_postfix(Ssl(&ssl), 40, 0, nullptr); }, "SSL_ctrl_nid_postfix");
+    RequireFault([] { SSL_get_ex_data_nid_postfix(nullptr, 0); }, "SSL_get_ex_data_nid_postfix");
+    RequireFault([&] { SSL_get_ex_data_nid_postfix(Ssl(&ssl), 0); }, "SSL_get_ex_data_nid_postfix");
+}
+
 int main() {
     void* heap[10] {};
     ApplicationHeapRegister_nid_no_patch(heap);
     TestGet1Session();
+    TestCheckPrivateKey();
     TestGetSslCtx();
     TestGetRbio();
     TestGetWbio();
@@ -282,5 +384,8 @@ int main() {
     TestSetExData();
     TestSetExDataPrefilledStack();
     TestGetPeerCertChain();
+    TestGet0Param();
+    TestGetServername();
+    TestNullConnectionFaults();
     return 0;
 }

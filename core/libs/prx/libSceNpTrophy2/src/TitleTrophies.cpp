@@ -1,8 +1,11 @@
 #include "prx/libSceNpTrophy2/include/TitleTrophies.hpp"
+#include "prx/libSceNpTrophy2/include/NpTrophy2Constants.hpp"
 #include "prx/libSceSystemService/SystemService.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <algorithm>
+#include <charconv>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -50,17 +53,17 @@ std::optional<TParsed> loadTitleFile(const std::string& guestPath, const char* w
     try {
         bytes = readTitleFile(guestPath);
     } catch (const std::runtime_error& error) {
-        std::fprintf(stderr, "[trophy] %s is not used, so %s: %s\n", guestPath.c_str(), without, error.what());
+        WriteLogLine(stderr, "[trophy] %s is not used, so %s: %s\n", guestPath.c_str(), without, error.what());
         return std::nullopt;
     }
     if (!bytes) {
-        if (tracing()) std::fprintf(stderr, "[uds] %s does not exist, so %s\n", guestPath.c_str(), without);
+        if (tracing()) WriteLogLine(stderr, "[uds] %s does not exist, so %s\n", guestPath.c_str(), without);
         return std::nullopt;
     }
     try {
         return parse(*bytes);
     } catch (const std::runtime_error& error) {
-        std::fprintf(stderr, "[trophy] %s is malformed, so %s: %s\n", guestPath.c_str(), without, error.what());
+        WriteLogLine(stderr, "[trophy] %s is malformed, so %s: %s\n", guestPath.c_str(), without, error.what());
         return std::nullopt;
     }
 }
@@ -92,18 +95,18 @@ TitleTrophies LoadTitleTrophies(std::uint32_t serviceLabel, std::string_view lan
     title.package = loadTitleFile<TrophyPackage>(packagePath, "trophy queries report placeholders and stats unlock no trophies",
                                                  [language](std::string_view bytes) { return ParseTrophyPackage(bytes, language); });
     if (title.package) {
-        std::fprintf(stderr, "[trophy] %s: %s, %s, texts in %s\n", packagePath.c_str(), counted(title.package->trophies.size(), "trophy", "trophies").c_str(),
+        WriteLogLine(stderr, "[trophy] %s: %s, %s, texts in %s\n", packagePath.c_str(), counted(title.package->trophies.size(), "trophy", "trophies").c_str(),
                      counted(title.package->groups.size(), "group", "groups").c_str(), title.package->language.c_str());
-        for (const auto& skipped : title.package->skipped) std::fprintf(stderr, "[trophy] %s: %s\n", packagePath.c_str(), skipped.c_str());
+        for (const auto& skipped : title.package->skipped) WriteLogLine(stderr, "[trophy] %s: %s\n", packagePath.c_str(), skipped.c_str());
     }
     const auto rulesPath = StatRulesPath(serviceLabel);
     title.rules = loadTitleFile<StatRules>(rulesPath, "posted events update no stats", [](std::string_view bytes) { return ParseStatRules(bytes); });
     if (title.rules) {
         std::size_t count = 0;
         for (const auto& [name, rules] : title.rules->events) count += rules.size();
-        std::fprintf(stderr, "[trophy] %s: %s, %s for %s\n", rulesPath.c_str(), counted(title.rules->stats.size(), "stat", "stats").c_str(), counted(count, "rule", "rules").c_str(),
+        WriteLogLine(stderr, "[trophy] %s: %s, %s for %s\n", rulesPath.c_str(), counted(title.rules->stats.size(), "stat", "stats").c_str(), counted(count, "rule", "rules").c_str(),
                      counted(title.rules->events.size(), "event", "events").c_str());
-        for (const auto& skipped : title.rules->skipped) std::fprintf(stderr, "[trophy] %s: %s\n", rulesPath.c_str(), skipped.c_str());
+        for (const auto& skipped : title.rules->skipped) WriteLogLine(stderr, "[trophy] %s: %s\n", rulesPath.c_str(), skipped.c_str());
     }
     return title;
 }
@@ -130,8 +133,63 @@ void CopyText(char* destination, std::size_t size, std::string_view text) {
     destination[length] = '\0';
 }
 
+int CopyIcon(int context, IconKind kind, std::int32_t id, void* buffer, std::size_t* size, const char* caller) {
+    const auto owner = FindContext(context);
+    const auto* package = owner ? Package(owner->serviceLabel) : nullptr;
+    const std::string* icon = nullptr;
+    if (package != nullptr) {
+        const std::map<std::int32_t, std::string>* icons = nullptr;
+        if (kind == IconKind::Game && package->gameIcon) icon = &*package->gameIcon;
+        if (kind == IconKind::Group) icons = &package->groupIcons;
+        if (kind == IconKind::Trophy) icons = &package->trophyIcons;
+        if (kind == IconKind::Reward) icons = &package->rewardIcons;
+        if (icons != nullptr) {
+            if (const auto found = icons->find(id); found != icons->end()) icon = &found->second;
+        }
+    }
+    const auto writeSize = [size, caller](std::size_t value) {
+        if (!GuestCopyOut_nid_no_patch(size, &value, sizeof(value))) throw std::invalid_argument(std::string(caller) + ": invalid argument");
+    };
+    if (icon == nullptr) {
+        if (size != nullptr) writeSize(NP_TROPHY2_ICON_SIZE_NONE);
+        return SCE_NP_TROPHY2_ERROR_ICON_FILE_NOT_FOUND;
+    }
+    if (size == nullptr) throw std::invalid_argument(std::string(caller) + ": invalid argument");
+    if (kind == IconKind::Trophy || kind == IconKind::Reward) {
+        const auto trophy = package->trophies.find(id);
+        if (trophy != package->trophies.end() && trophy->second.hidden && !UnlockedBy(owner->userId, owner->serviceLabel)(id)) {
+            throw std::runtime_error(std::string(caller) + ": trophy " + std::to_string(id) + " is hidden and locked, and whether the console gives out its icon is not known");
+        }
+    }
+    if (buffer == nullptr) {
+        writeSize(icon->size());
+        return SCE_NP_TROPHY2_OK;
+    }
+    std::size_t capacity = 0;
+    if (!GuestCopyIn_nid_no_patch(&capacity, size, sizeof(capacity))) throw std::invalid_argument(std::string(caller) + ": invalid argument");
+    if (capacity < icon->size()) {
+        throw std::runtime_error(std::string(caller) + ": the buffer holds " + std::to_string(capacity) + " bytes and the icon " + std::to_string(icon->size()) + ", and the console's answer to that is not known");
+    }
+    if (!GuestCopyOut_nid_no_patch(buffer, icon->data(), icon->size())) throw std::invalid_argument(std::string(caller) + ": invalid argument");
+    writeSize(icon->size());
+    return SCE_NP_TROPHY2_OK;
+}
+
 UnlockedQuery UnlockedBy(std::int32_t userId, std::uint32_t serviceLabel) {
     return [userId, serviceLabel](std::int32_t trophyId) { return TitleStore().UnlockTick(userId, serviceLabel, trophyId).has_value(); };
+}
+
+namespace {
+
+bool Passes(const StatFilter& filter, const NpTrophy2EventProperty& property) {
+    if (!filter.greaterThan) return property.value == filter.value;
+    if (property.value) return *property.value > static_cast<std::uint64_t>(INT64_MAX) || static_cast<std::int64_t>(*property.value) > *filter.greaterThan;
+    std::int64_t value = 0;
+    const auto* end = property.text.data() + property.text.size();
+    const auto [stop, error] = std::from_chars(property.text.data(), end, value);
+    return error == std::errc{} && stop == end && value > *filter.greaterThan;
+}
+
 }
 
 StatChanges ApplyStatRules(const StatRules& rules, const NpTrophy2Event& event, StatStore& stats, std::int32_t userId, std::uint32_t serviceLabel) {
@@ -141,13 +199,58 @@ StatChanges ApplyStatRules(const StatRules& rules, const NpTrophy2Event& event, 
     for (const auto& rule : matching->second) {
         if (rule.filter) {
             const auto filtered = std::find_if(event.properties.begin(), event.properties.end(), [&rule](const NpTrophy2EventProperty& candidate) { return candidate.path == rule.filter->path; });
-            if (filtered == event.properties.end() || filtered->value != rule.filter->value) continue;
+            if (filtered == event.properties.end() || !Passes(*rule.filter, *filtered)) continue;
         }
         const auto& definition = rules.stats.at(rule.statId);
         const auto property = std::find_if(event.properties.begin(), event.properties.end(), [&rule](const NpTrophy2EventProperty& candidate) { return candidate.path == rule.input; });
         const auto where = event.name + " $." + rule.input + " for stat " + std::to_string(rule.statId);
-        if (property == event.properties.end()) {
+        if (definition.enumScalar || definition.enumSet || definition.statusSet) {
+            if (property == event.properties.end()) continue;
+            const auto& scalarText = property->raw.empty() ? property->text : property->raw;
+            const auto values = property->scalar ? std::vector<std::string>{scalarText} : property->items;
+            if (values.empty() && (definition.enumScalar || definition.aggregation != StatAggregation::Latest)) continue;
+            std::uint64_t mask = 0;
+            std::uint64_t first = 0;
+            bool firstSet = false;
+            bool failed = false;
+            for (const auto& value : values) {
+                std::optional<std::uint64_t> id;
+                const auto named = definition.enumValues->find(value);
+                if (named != definition.enumValues->end()) id = named->second;
+                else {
+                    std::uint64_t number = 0;
+                    const auto [stop, error] = std::from_chars(value.data(), value.data() + value.size(), number);
+                    if (error == std::errc{} && stop == value.data() + value.size()) id = number;
+                }
+                if (!id || *id >= 64) {
+                    changes.problems.push_back({where, value + " is not an enum value of this statistic"});
+                    failed = true;
+                    break;
+                }
+                if (!firstSet) { first = *id; firstSet = true; }
+                mask |= std::uint64_t{1} << *id;
+            }
+            if (failed) continue;
+            if (definition.enumScalar) {
+                stats.Set(userId, serviceLabel, rule.statId, first);
+                changes.updates.push_back({rule.statId, first, rule.input});
+                continue;
+            }
+            const auto current = stats.Value(userId, serviceLabel, rule.statId).value_or(definition.initial);
+            std::uint64_t next = mask;
+            if (definition.aggregation == StatAggregation::Collection) next = rule.convert == StatConvert::Reverse ? current & ~mask : current | mask;
+            else if (definition.aggregation == StatAggregation::EachLatest) next = rule.convert == StatConvert::Reverse ? current & ~mask : current | mask;
+            stats.Set(userId, serviceLabel, rule.statId, next);
+            changes.updates.push_back({rule.statId, next, rule.input});
+            continue;
+        }
+        if (definition.aggregation == StatAggregation::Count && (rule.input.empty() || (property != event.properties.end() && property->scalar))) {
+            const auto value = stats.Increment(userId, serviceLabel, rule.statId, definition.initial, definition.maximum);
+            changes.updates.push_back({rule.statId, value, rule.input});
+        } else if (property == event.properties.end()) {
             changes.problems.push_back({where, "the event has no such property"});
+        } else if (definition.aggregation == StatAggregation::Count) {
+            changes.problems.push_back({where, property->text + " is not a scalar property"});
         } else if (!property->value) {
             changes.problems.push_back({where, property->text + " is not an unsigned integer"});
         } else if (*property->value < definition.minimum || *property->value > definition.maximum) {
@@ -231,11 +334,11 @@ extern "C" void NpTrophy2ApplyEvent_nid_no_patch(std::int32_t userId, std::uint3
     if (!title.rules) return;
     const auto changes = NpTrophy2::ApplyStatRules(*title.rules, event, NpTrophy2::TitleStats(), userId, serviceLabel);
     for (const auto& problem : changes.problems) {
-        if (NpTrophy2::firstProblem(problem.rule)) std::fprintf(stderr, "[trophy] ignored %s: %s\n", problem.rule.c_str(), problem.reason.c_str());
+        if (NpTrophy2::firstProblem(problem.rule)) WriteLogLine(stderr, "[trophy] ignored %s: %s\n", problem.rule.c_str(), problem.reason.c_str());
     }
     if (NpTrophy2::tracing()) {
         for (const auto& update : changes.updates) {
-            std::fprintf(stderr, "[uds] stat %llu of user %d is %llu (%s $.%s)\n", static_cast<unsigned long long>(update.statId), userId,
+            WriteLogLine(stderr, "[uds] stat %llu of user %d is %llu (%s $.%s)\n", static_cast<unsigned long long>(update.statId), userId,
                          static_cast<unsigned long long>(update.value), event.name.c_str(), update.input.c_str());
         }
     }

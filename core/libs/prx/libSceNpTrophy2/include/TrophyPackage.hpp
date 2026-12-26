@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -40,6 +41,7 @@ public:
     const Json* Find(std::string_view key) const;
     bool IsTrue() const;
     std::optional<std::uint64_t> Unsigned() const;
+    std::optional<std::int64_t> Signed() const;
     std::optional<std::int32_t> Id() const;
 };
 
@@ -92,13 +94,19 @@ struct TrophyPackage {
     std::map<std::int32_t, TrophyDefinition> trophies;
     std::map<std::int32_t, std::string> groups;
     std::vector<std::string> skipped;
+    std::optional<std::string> gameIcon;
+    std::map<std::int32_t, std::string> groupIcons;
+    std::map<std::int32_t, std::string> trophyIcons;
+    std::map<std::int32_t, std::string> rewardIcons;
 };
 
 TrophyPackage ParseTrophyPackage(std::string_view ucp, std::string_view language);
 
 enum class StatType { UInt32, UInt64, Int32 };
 
-enum class StatAggregation { Latest, Max };
+enum class StatAggregation { Latest, Max, Count, Collection, EachLatest };
+
+enum class StatConvert { None, Default, Reverse };
 
 struct StatDefinition {
     StatType type = StatType::UInt64;
@@ -106,17 +114,23 @@ struct StatDefinition {
     std::uint64_t minimum = 0;
     std::uint64_t maximum = UINT64_MAX;
     std::uint64_t initial = 0;
+    bool enumScalar = false;
+    bool enumSet = false;
+    bool statusSet = false;
+    std::shared_ptr<const std::map<std::string, std::uint64_t>> enumValues;
 };
 
 struct StatFilter {
     std::string path;
     std::uint64_t value = 0;
+    std::optional<std::int64_t> greaterThan;
 };
 
 struct StatRule {
     std::string input;
     std::uint64_t statId = 0;
     std::optional<StatFilter> filter;
+    StatConvert convert = StatConvert::None;
 };
 
 struct StatRules {

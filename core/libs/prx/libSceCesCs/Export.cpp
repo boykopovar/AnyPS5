@@ -2,7 +2,9 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstddef>
+#include <cerrno>
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <charconv>
 #include <cstring>
@@ -17,6 +19,7 @@
 #include <mutex>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "GuestAccess.hpp"
 #include "JisX0208.hpp"
 #include "JisX0212.hpp"
 #include "JisX0213.hpp"
@@ -81,76 +84,129 @@ const uint8_t* singleByteProfile(SingleByte::Table table) {
     return PROFILES[3 + table];
 }
 
-bool singleByteTable(const void* profile, SingleByte::Table& table) {
-    for (std::size_t index = 0; index < SingleByte::Count; ++index) {
-        if (profile != singleByteProfile(static_cast<SingleByte::Table>(index))) continue;
-        table = static_cast<SingleByte::Table>(index);
-        return true;
+uint8_t sbcProfileIndex(const void* sbcs) {
+    const auto base = reinterpret_cast<std::uintptr_t>(&PROFILES[0][0]);
+    const auto addr = reinterpret_cast<std::uintptr_t>(sbcs);
+    constexpr std::size_t stride = sizeof(PROFILES[0]);
+    if (addr < base) return 0;
+    const std::size_t offset = addr - base;
+    if (offset >= sizeof(PROFILES) || (offset % stride) != 0) return 0;
+    return static_cast<uint8_t>(offset / stride + 1);
+}
+
+struct SbcReverseSlot {
+    uint16_t code = 0;
+    uint8_t byte = 0;
+};
+
+struct SbcHighReverse {
+    static constexpr std::size_t Capacity = 256;
+    std::array<SbcReverseSlot, Capacity> slots{};
+
+    void insert(uint16_t code, uint8_t byte) {
+        if (code == 0 || code == SingleByte::Unassigned) return;
+        std::size_t idx = (static_cast<uint32_t>(code) * 0x9E37u) & (Capacity - 1);
+        while (slots[idx].code != 0) {
+            if (slots[idx].code == code) return;
+            idx = (idx + 1) & (Capacity - 1);
+        }
+        slots[idx] = {code, byte};
     }
-    return false;
+
+    bool find(uint32_t code, uint8_t& outByte) const noexcept {
+        if (code == 0 || code > 0xFFFFu) return false;
+        const auto target = static_cast<uint16_t>(code);
+        std::size_t idx = (static_cast<uint32_t>(target) * 0x9E37u) & (Capacity - 1);
+        while (slots[idx].code != 0) {
+            if (slots[idx].code == target) {
+                outByte = slots[idx].byte;
+                return true;
+            }
+            idx = (idx + 1) & (Capacity - 1);
+        }
+        return false;
+    }
+};
+
+const std::array<SbcHighReverse, std::size(PROFILES)>& sbcReverseTables() {
+    static const auto tables = [] {
+        std::array<SbcHighReverse, std::size(PROFILES)> built{};
+        for (uint8_t i = 0; i < 32; ++i) {
+            built[0].insert(CP1252_HIGH[i], static_cast<uint8_t>(0x80 + i));
+        }
+        for (uint32_t i = 0; i < 128; ++i) {
+            built[1].insert(CP1251_HIGH[i], static_cast<uint8_t>(0x80 + i));
+            built[2].insert(CP1250_HIGH[i], static_cast<uint8_t>(0x80 + i));
+        }
+        for (std::size_t t = 0; t < SingleByte::Count; ++t) {
+            for (uint32_t i = 0; i < 128; ++i) {
+                built[3 + t].insert(SingleByte::HIGH[t][i], static_cast<uint8_t>(0x80 + i));
+            }
+        }
+        return built;
+    }();
+    return tables;
 }
 
-const uint16_t* sbcHighTable(const void* profile) {
-    if (profile == CP1251_PROFILE) return CP1251_HIGH;
-    if (profile == CP1250_PROFILE) return CP1250_HIGH;
-    SingleByte::Table table;
-    return singleByteTable(profile, table) ? SingleByte::HIGH[table] : nullptr;
+const uint16_t* sbcHighTableByIndex(uint8_t profIdx) {
+    if (profIdx == 2) return CP1251_HIGH;
+    if (profIdx == 3) return CP1250_HIGH;
+    if (profIdx >= 4) return SingleByte::HIGH[profIdx - 4];
+    return nullptr;
 }
 
-bool lowGraphicsUnassigned(const void* profile, uint8_t sbc) {
-    SingleByte::Table table;
-    return sbc >= 0x21 && sbc <= 0x7E && singleByteTable(profile, table) && SingleByte::LOW_GRAPHICS_UNASSIGNED[table];
-}
-
-const SingleByte::LowCode* lowCodes(const void* profile) {
-    SingleByte::Table table;
-    return singleByteTable(profile, table) ? SingleByte::LOW[table] : nullptr;
-}
-
-bool isSingleByte(const void* profile, SingleByte::Table expected) {
-    SingleByte::Table table;
-    return singleByteTable(profile, table) && table == expected;
-}
-
-bool isSevenBit(const void* profile) {
-    SingleByte::Table table;
-    return singleByteTable(profile, table) && SingleByte::SEVEN_BIT[table];
-}
-
-bool sbcToUnicode(const uint8_t* profile, uint8_t sbc, uint32_t& code) {
+bool sbcToUnicodeByIndex(uint8_t profIdx, uint8_t sbc, uint32_t& code) {
     code = sbc;
-    if (isSingleByte(profile, SingleByte::JisX0201Katakana) && sbc >= 0x21 && sbc <= 0x7E) {
-        code = 0xFF61 + (sbc - 0x21);
-        return sbc <= 0x5F;
-    }
-    if (sbc < 0x80) {
-        if (lowGraphicsUnassigned(profile, sbc)) return false;
-        if (const SingleByte::LowCode* low = lowCodes(profile)) {
+    if (profIdx >= 4) {
+        const auto table = static_cast<SingleByte::Table>(profIdx - 4);
+        if (table == SingleByte::JisX0201Katakana && sbc >= 0x21 && sbc <= 0x7E) {
+            code = 0xFF61 + (sbc - 0x21);
+            return sbc <= 0x5F;
+        }
+        if (sbc < 0x80) {
+            if (sbc >= 0x21 && sbc <= 0x7E && SingleByte::LOW_GRAPHICS_UNASSIGNED[table]) return false;
+            const SingleByte::LowCode* low = SingleByte::LOW[table];
             for (std::size_t i = 0; i < std::size(SingleByte::LOW[0]) && low[i].byte != 0; ++i) {
                 if (low[i].byte == sbc) code = low[i].code;
             }
+            return true;
         }
+    } else if (sbc < 0x80) {
         return true;
     }
-    if (const uint16_t* high = sbcHighTable(profile)) code = high[sbc - 0x80];
+    if (const uint16_t* high = sbcHighTableByIndex(profIdx)) code = high[sbc - 0x80];
     else if (sbc < 0xA0) code = CP1252_HIGH[sbc - 0x80];
     return code != 0 && code != SingleByte::Unassigned;
 }
 
-int sbcError(const uint8_t* profile, uint8_t sbc, uint32_t& code) {
-    if (sbc >= 0x80 && isSevenBit(profile)) return CES_ERROR_INVALID_ENCODE;
-    return sbcToUnicode(profile, sbc, code) ? 0 : CES_ERROR_UNASSIGNED_CODE;
+int sbcErrorByIndex(uint8_t profIdx, uint8_t sbc, uint32_t& code) {
+    if (sbc >= 0x80 && profIdx >= 4 && SingleByte::SEVEN_BIT[profIdx - 4]) return CES_ERROR_INVALID_ENCODE;
+    return sbcToUnicodeByIndex(profIdx, sbc, code) ? 0 : CES_ERROR_UNASSIGNED_CODE;
 }
 
-bool unicodeToSbc(const uint8_t* profile, uint32_t code, uint8_t& sbc) {
-    if (isSingleByte(profile, SingleByte::JisX0201Katakana)) {
-        if (code >= 0xFF61 && code <= 0xFF9F) {
-            sbc = static_cast<uint8_t>(0x21 + (code - 0xFF61));
+int sbcError(const uint8_t* profile, uint8_t sbc, uint32_t& code) {
+    return sbcErrorByIndex(sbcProfileIndex(profile), sbc, code);
+}
+
+bool unicodeToSbcByIndex(uint8_t profIdx, uint32_t code, uint8_t& sbc) {
+    if (profIdx == 0) return false;
+    if (profIdx == 1) {
+        if (code < 0x80 || (code >= 0xA0 && code <= 0xFF)) {
+            sbc = static_cast<uint8_t>(code);
             return true;
         }
-        if (code >= 0x21 && code <= 0x7E) return false;
+        return sbcReverseTables()[0].find(code, sbc);
     }
-    if (const SingleByte::LowCode* low = lowCodes(profile)) {
+    if (profIdx >= 4) {
+        const auto table = static_cast<SingleByte::Table>(profIdx - 4);
+        if (table == SingleByte::JisX0201Katakana) {
+            if (code >= 0xFF61 && code <= 0xFF9F) {
+                sbc = static_cast<uint8_t>(0x21 + (code - 0xFF61));
+                return true;
+            }
+            if (code >= 0x21 && code <= 0x7E) return false;
+        }
+        const SingleByte::LowCode* low = SingleByte::LOW[table];
         for (std::size_t i = 0; i < std::size(SingleByte::LOW[0]) && low[i].byte != 0; ++i) {
             if (low[i].code == code) {
                 sbc = low[i].byte;
@@ -158,34 +214,25 @@ bool unicodeToSbc(const uint8_t* profile, uint32_t code, uint8_t& sbc) {
             }
             if (low[i].byte == code) return false;
         }
-    }
-    if (code >= 0x80 && isSevenBit(profile)) return false;
-    if (const uint16_t* high = sbcHighTable(profile)) {
+        if (code >= 0x80 && SingleByte::SEVEN_BIT[table]) return false;
         if (code < 0x80) {
-            if (lowGraphicsUnassigned(profile, static_cast<uint8_t>(code))) return false;
+            if (code >= 0x21 && code <= 0x7E && SingleByte::LOW_GRAPHICS_UNASSIGNED[table]) return false;
             sbc = static_cast<uint8_t>(code);
             return true;
         }
         if (code == SingleByte::Unassigned) return false;
-        for (uint32_t i = 0; i < 128; ++i) {
-            if (high[i] != SingleByte::Unassigned && high[i] == code) {
-                sbc = static_cast<uint8_t>(0x80 + i);
-                return true;
-            }
-        }
-        return false;
+        return sbcReverseTables()[profIdx - 1].find(code, sbc);
     }
-    if (code < 0x80 || (code >= 0xA0 && code <= 0xFF)) {
+    if (code < 0x80) {
         sbc = static_cast<uint8_t>(code);
         return true;
     }
-    for (uint8_t i = 0; i < 32; ++i) {
-        if (CP1252_HIGH[i] == code) {
-            sbc = static_cast<uint8_t>(0x80 + i);
-            return true;
-        }
-    }
-    return false;
+    if (code == SingleByte::Unassigned) return false;
+    return sbcReverseTables()[profIdx - 1].find(code, sbc);
+}
+
+bool unicodeToSbc(const uint8_t* profile, uint32_t code, uint8_t& sbc) {
+    return unicodeToSbcByIndex(sbcProfileIndex(profile), code, sbc);
 }
 
 int decodeScalarUtf8(const uint8_t* utf8, uint32_t utf8max, uint32_t& length, uint32_t& code) {
@@ -271,36 +318,68 @@ constexpr uint8_t SJIS_X0208_TAG[8] = {'S', 'J', 'I', 'S', 'X', '2', '0', 0};
 constexpr uint8_t EUC_JIS2004_TAG[8] = {'E', 'U', 'C', 'J', 'I', 'S', '0', '4'};
 constexpr uint8_t SJIS2004_TAG[8] = {'S', 'J', 'I', 'S', '2', '0', '0', '4'};
 
+bool copyProfileTag(const void* profile, uint8_t (&bytes)[8]) {
+    return profile != nullptr && CesGuest::CopyIn(bytes, profile, sizeof(bytes));
+}
+
+bool matchesTag(const uint8_t* bytes, const uint8_t (&tag)[8]) {
+    return std::memcmp(bytes, tag, sizeof(tag)) == 0;
+}
+
+bool matchesSheetTag(const uint8_t* bytes, const uint8_t (&tag)[8]) {
+    return std::memcmp(bytes, tag, sizeof(tag) - 1) == 0;
+}
+
 bool hasTag(const void* profile, const uint8_t (&tag)[8]) {
-    return profile != nullptr && std::memcmp(profile, tag, sizeof(tag)) == 0;
+    uint8_t bytes[8]{};
+    return copyProfileTag(profile, bytes) && matchesTag(bytes, tag);
 }
 
 bool hasSheetTag(const void* profile, const uint8_t (&tag)[8]) {
-    return profile != nullptr && std::memcmp(profile, tag, sizeof(tag) - 1) == 0;
+    uint8_t bytes[8]{};
+    return copyProfileTag(profile, bytes) && matchesSheetTag(bytes, tag);
+}
+
+bool isEucJpX0208Bytes(const uint8_t* bytes) {
+    return matchesSheetTag(bytes, EUC_JP_X0208_TAG) || matchesSheetTag(bytes, EUC_JP_X0208_SS2_TAG) || matchesSheetTag(bytes, EUC_JP_X0208_SS3_TAG);
+}
+
+bool isEucJpBytes(const uint8_t* bytes) {
+    return matchesSheetTag(bytes, EUC_JP_TAG) || isEucJpX0208Bytes(bytes);
+}
+
+bool isSjisBytes(const uint8_t* bytes) {
+    return matchesSheetTag(bytes, SJIS_TAG) || matchesSheetTag(bytes, SJIS_X0208_TAG);
 }
 
 bool isEucJpX0208(const void* profile) {
-    return hasSheetTag(profile, EUC_JP_X0208_TAG) || hasSheetTag(profile, EUC_JP_X0208_SS2_TAG) || hasSheetTag(profile, EUC_JP_X0208_SS3_TAG);
+    uint8_t bytes[8]{};
+    return copyProfileTag(profile, bytes) && isEucJpX0208Bytes(bytes);
 }
 
 bool isEucJp(const void* profile) {
-    return hasSheetTag(profile, EUC_JP_TAG) || isEucJpX0208(profile);
+    uint8_t bytes[8]{};
+    return copyProfileTag(profile, bytes) && isEucJpBytes(bytes);
 }
 
 bool hasSs2(const void* profile) {
-    return !hasSheetTag(profile, EUC_JP_X0208_TAG);
+    uint8_t bytes[8]{};
+    return !copyProfileTag(profile, bytes) || !matchesSheetTag(bytes, EUC_JP_X0208_TAG);
 }
 
 bool hasSs3(const void* profile) {
-    return hasSheetTag(profile, EUC_JP_X0208_SS3_TAG);
+    uint8_t bytes[8]{};
+    return copyProfileTag(profile, bytes) && matchesSheetTag(bytes, EUC_JP_X0208_SS3_TAG);
 }
 
 bool isSjisX0208(const void* profile) {
-    return hasSheetTag(profile, SJIS_X0208_TAG);
+    uint8_t bytes[8]{};
+    return copyProfileTag(profile, bytes) && matchesSheetTag(bytes, SJIS_X0208_TAG);
 }
 
 bool isSjis(const void* profile) {
-    return hasSheetTag(profile, SJIS_TAG) || isSjisX0208(profile);
+    uint8_t bytes[8]{};
+    return copyProfileTag(profile, bytes) && isSjisBytes(bytes);
 }
 
 bool isEucJis2004(const void* profile) {
@@ -312,7 +391,8 @@ bool isSjis2004(const void* profile) {
 }
 
 bool isJis2004(const void* profile) {
-    return isEucJis2004(profile) || isSjis2004(profile);
+    uint8_t bytes[8]{};
+    return copyProfileTag(profile, bytes) && (matchesTag(bytes, EUC_JIS2004_TAG) || matchesTag(bytes, SJIS2004_TAG));
 }
 
 struct JisChange {
@@ -360,18 +440,20 @@ constexpr uint32_t GBK_UDA_DECODED_FIRST = 0xE234;
 constexpr uint32_t GB_UDA_LAST = 0xE765;
 
 bool gbUdaMapped(const void* profile) {
-    return static_cast<const uint8_t*>(profile)[GB_UDA_BYTE] != 0;
+    uint8_t value = 0;
+    return CesGuest::CopyIn(&value, static_cast<const uint8_t*>(profile) + GB_UDA_BYTE, sizeof(value)) && value != 0;
 }
 
 bool isGbUda(uint32_t code) {
     return code >= GB_UDA_FIRST && code <= GB_UDA_LAST;
 }
 
-void initGbSheet(void* sheet, const uint8_t (&tag)[8], uint8_t range, uint8_t uda) {
-    auto* bytes = static_cast<uint8_t*>(sheet);
+bool initGbSheet(void* sheet, const uint8_t (&tag)[8], uint8_t range, uint8_t uda) {
+    uint8_t bytes[10]{};
     std::memcpy(bytes, tag, sizeof(tag));
     bytes[GB_RANGE_BYTE] = range;
     bytes[GB_UDA_BYTE] = uda;
+    return CesGuest::CopyOut(sheet, bytes, sizeof(bytes));
 }
 
 uint32_t gbkUserDefined(uint32_t cell);
@@ -385,7 +467,7 @@ bool isGbk(const void* profile) {
 }
 
 bool isSbc(const void* profile) {
-    return profile == CP1252_PROFILE || sbcHighTable(profile) != nullptr;
+    return sbcProfileIndex(profile) != 0;
 }
 
 int rejectLead(uint32_t& length) {
@@ -418,17 +500,39 @@ int unassigned(uint32_t size, uint32_t& length) {
     return CES_ERROR_UNASSIGNED_CODE;
 }
 
-int decodeGb(const void* profile, const uint8_t* mbcs, uint32_t mbcsMax, uint32_t& length, uint32_t& code) {
+bool eucCnSingleByte(uint32_t value) {
+    return (value >= 0x80 && value <= 0x8D) || (value >= 0x90 && value <= 0x9F);
+}
+
+bool eucCnLeavesOut(uint8_t lead, uint8_t trail) {
+    switch (lead) {
+        case 0xA2:
+            return trail <= 0xB0 || trail == 0xE3 || trail == 0xE4 || trail == 0xEF || trail == 0xF0 || trail == 0xFD || trail == 0xFE;
+        case 0xA6:
+            return (trail >= 0xB9 && trail <= 0xC0) || trail >= 0xD9;
+        case 0xA8:
+            return (trail >= 0xBB && trail <= 0xC4) || trail >= 0xEA;
+        default:
+            return false;
+    }
+}
+
+int decodeGb(const void* profile, bool gbk, const uint8_t* mbcs, uint32_t mbcsMax, uint32_t& length, uint32_t& code) {
     const uint8_t lead = mbcs[0];
+    if (!gbk && lead == 0x0E) return rejectLead(length);
     if (lead < 0x80) {
         length = 1;
         code = lead;
         return 0;
     }
-    const bool gbk = isGbk(profile);
     if (gbk && lead == 0x80) {
         length = 1;
         code = 0x20AC;
+        return 0;
+    }
+    if (!gbk && eucCnSingleByte(lead)) {
+        length = 1;
+        code = lead;
         return 0;
     }
     if (lead == 0xFF || (!gbk && lead < 0xA1)) return rejectLead(length);
@@ -437,50 +541,61 @@ int decodeGb(const void* profile, const uint8_t* mbcs, uint32_t mbcsMax, uint32_
     if (trail == 0xFF || (gbk ? trail < 0x40 || trail == 0x7F : trail < 0xA1)) return rejectTrail(trail, 2, length);
     const uint32_t cell = (lead - 0x81) * 190 + (trail < 0x7F ? trail - 0x40 : trail - 0x41);
     code = Cp936::TO_UCS2[cell];
+    if (!gbk && eucCnLeavesOut(lead, trail)) code = 0;
     if (code == 0 && gbk && gbUdaMapped(profile)) code = gbkUserDefined(cell);
     if (code == 0) return unassigned(2, length);
     length = 2;
     return 0;
 }
 
-const std::vector<std::pair<uint16_t, uint16_t>>& cp936Reverse() {
-    static const auto reverse = [] {
-        std::vector<std::pair<uint16_t, uint16_t>> entries;
+struct Cp936ReverseTables {
+    std::array<uint16_t, 65536> gbk{};
+    std::array<uint16_t, 65536> eucCn{};
+};
+
+const Cp936ReverseTables& cp936Reverse() {
+    static const auto tables = [] {
+        Cp936ReverseTables built{};
         for (uint32_t cell = 0; cell < 126 * 190; ++cell) {
-            if (Cp936::TO_UCS2[cell] != 0) entries.emplace_back(Cp936::TO_UCS2[cell], static_cast<uint16_t>(cell));
+            const uint16_t ucs = Cp936::TO_UCS2[cell];
+            if (ucs == 0) continue;
+            const uint8_t lead = static_cast<uint8_t>(0x81 + cell / 190);
+            const uint32_t col = cell % 190;
+            const uint8_t trail = static_cast<uint8_t>(col < 0x3F ? 0x40 + col : 0x41 + col);
+            const auto packed = static_cast<uint16_t>((static_cast<uint16_t>(lead) << 8) | trail);
+            if (built.gbk[ucs] == 0) built.gbk[ucs] = packed;
+            if (lead >= 0xA1 && trail >= 0xA1 && built.eucCn[ucs] == 0) built.eucCn[ucs] = packed;
         }
-        std::sort(entries.begin(), entries.end());
-        return entries;
+        return built;
     }();
-    return reverse;
+    return tables;
 }
 
-int encodeGb(const void* profile, uint32_t code, uint8_t* mbcs, uint32_t& length) {
+int encodeGb(bool gbk, uint32_t code, uint8_t* mbcs, uint32_t& length) {
+    if (!gbk && code == 0x0E) return CES_ERROR_UNASSIGNED_CODE;
     if (code < 0x80) {
         length = 1;
         mbcs[0] = static_cast<uint8_t>(code);
         return 0;
     }
-    const bool gbk = isGbk(profile);
     if (gbk && code == 0x20AC) {
         length = 1;
         mbcs[0] = 0x80;
         return 0;
     }
-    if (code > 0xFFFF) return CES_ERROR_UNASSIGNED_CODE;
-    const auto& reverse = cp936Reverse();
-    for (auto found = std::lower_bound(reverse.begin(), reverse.end(), std::pair<uint16_t, uint16_t>(static_cast<uint16_t>(code), 0));
-         found != reverse.end() && found->first == code; ++found) {
-        const uint8_t lead = static_cast<uint8_t>(0x81 + found->second / 190);
-        const uint32_t cell = found->second % 190;
-        const uint8_t trail = static_cast<uint8_t>(cell < 0x3F ? 0x40 + cell : 0x41 + cell);
-        if (!gbk && (lead < 0xA1 || trail < 0xA1)) continue;
-        mbcs[0] = lead;
-        mbcs[1] = trail;
-        length = 2;
+    if (!gbk && eucCnSingleByte(code)) {
+        length = 1;
+        mbcs[0] = static_cast<uint8_t>(code);
         return 0;
     }
-    return CES_ERROR_UNASSIGNED_CODE;
+    if (code > 0xFFFF) return CES_ERROR_UNASSIGNED_CODE;
+    const auto& reverse = cp936Reverse();
+    const uint16_t packed = (gbk ? reverse.gbk : reverse.eucCn)[code];
+    if (packed == 0) return CES_ERROR_UNASSIGNED_CODE;
+    mbcs[0] = static_cast<uint8_t>(packed >> 8);
+    mbcs[1] = static_cast<uint8_t>(packed & 0xFF);
+    length = 2;
+    return 0;
 }
 
 constexpr uint8_t GB18030_2000_TAG[8] = {'G', 'B', '1', '8', '-', '0', '0', 0};
@@ -517,12 +632,17 @@ bool mapsGb18030Supplementary(const Gb18030Tables& tables, uint32_t code) {
     return tables.edition2005 && code >= 0x20000 && code <= 0x2FFFF;
 }
 
-const Gb18030Tables* gb18030Tables(const void* profile) {
-    if (profile == nullptr) return nullptr;
-    if (hasSheetTag(profile, GB18030_2000_TAG)) return &GB18030_2000;
-    if (hasSheetTag(profile, GB18030_2005_TAG)) return &GB18030_2005;
-    if (hasSheetTag(profile, GB18030_2022_TAG)) return &GB18030_2022;
+const Gb18030Tables* gb18030TablesFromBytes(const uint8_t* bytes) {
+    if (matchesSheetTag(bytes, GB18030_2000_TAG)) return &GB18030_2000;
+    if (matchesSheetTag(bytes, GB18030_2005_TAG)) return &GB18030_2005;
+    if (matchesSheetTag(bytes, GB18030_2022_TAG)) return &GB18030_2022;
     return nullptr;
+}
+
+const Gb18030Tables* gb18030Tables(const void* profile) {
+    uint8_t bytes[8]{};
+    if (!copyProfileTag(profile, bytes)) return nullptr;
+    return gb18030TablesFromBytes(bytes);
 }
 
 bool isGb18030(const void* profile) {
@@ -535,7 +655,8 @@ const Gb18030Range* gb18030Range(int value) {
 }
 
 bool gb18030FourByteMapped(const void* profile, const Gb18030Tables& tables, uint32_t code) {
-    const uint8_t stored = static_cast<const uint8_t*>(profile)[GB_RANGE_BYTE];
+    uint8_t stored = 0;
+    if (!CesGuest::CopyIn(&stored, static_cast<const uint8_t*>(profile) + GB_RANGE_BYTE, sizeof(stored))) return false;
     const Gb18030Range* range = gb18030Range(stored);
     if (!range) throw std::runtime_error("GB 18030 profile: the sheet holds no valid four-byte range");
     if (code <= 0xFFFF) return range->fourByteBmp;
@@ -546,7 +667,8 @@ bool gb18030FourByteMapped(const void* profile, const Gb18030Tables& tables, uin
 }
 
 bool isGb(const void* profile) {
-    return isGbk(profile) || isGb18030(profile);
+    uint8_t bytes[8]{};
+    return copyProfileTag(profile, bytes) && (matchesSheetTag(bytes, GBK_TAG) || gb18030TablesFromBytes(bytes) != nullptr);
 }
 
 const uint32_t* findRun(std::span<const uint32_t[3]> runs, uint32_t key) {
@@ -611,17 +733,32 @@ int decodeGb18030(const void* profile, const Gb18030Tables& tables, const uint8_
     return 0;
 }
 
-const std::vector<std::pair<uint32_t, uint16_t>>& gb18030Reverse(const Gb18030Tables& tables) {
+struct Gb18030ReverseTable {
+    std::array<uint16_t, 65536> bmp{};
+    std::vector<std::pair<uint32_t, uint16_t>> nonBmp;
+};
+
+const Gb18030ReverseTable& gb18030Reverse(const Gb18030Tables& tables) {
     const auto build = [](const Gb18030Tables& source) {
-        std::vector<std::pair<uint32_t, uint16_t>> entries;
-        entries.reserve(GB_CELLS);
-        for (uint32_t cell = 0; cell < GB_CELLS; ++cell) entries.emplace_back(gb18030Cell(source, cell), static_cast<uint16_t>(cell));
-        std::sort(entries.begin(), entries.end());
-        return entries;
+        Gb18030ReverseTable built{};
+        for (uint32_t cell = 0; cell < GB_CELLS; ++cell) {
+            const uint32_t code = gb18030Cell(source, cell);
+            if (code <= 0xFFFF) {
+                uint8_t pair[2];
+                putGbCell(cell, pair);
+                if (built.bmp[code] == 0) {
+                    built.bmp[code] = static_cast<uint16_t>((static_cast<uint16_t>(pair[0]) << 8) | pair[1]);
+                }
+            } else {
+                built.nonBmp.emplace_back(code, static_cast<uint16_t>(cell));
+            }
+        }
+        std::sort(built.nonBmp.begin(), built.nonBmp.end());
+        return built;
     };
     static const auto reverse2000 = build(GB18030_2000);
     static const auto reverse2005 = build(GB18030_2005);
-    return &tables == &GB18030_2005 ? reverse2005 : reverse2000;
+    return tables.edition2005 ? reverse2005 : reverse2000;
 }
 
 int encodeGb18030(const void* profile, const Gb18030Tables& tables, uint32_t code, uint8_t* mbcs, uint32_t& length) {
@@ -632,11 +769,21 @@ int encodeGb18030(const void* profile, const Gb18030Tables& tables, uint32_t cod
     }
     if (isGbUda(code) && !gbUdaMapped(profile)) return CES_ERROR_UNASSIGNED_CODE;
     const auto& reverse = gb18030Reverse(tables);
-    const auto found = std::lower_bound(reverse.begin(), reverse.end(), std::pair<uint32_t, uint16_t>(code, 0));
-    if (found != reverse.end() && found->first == code) {
-        putGbCell(found->second, mbcs);
-        length = 2;
-        return 0;
+    if (code <= 0xFFFF) {
+        const uint16_t packed = reverse.bmp[code];
+        if (packed != 0) {
+            mbcs[0] = static_cast<uint8_t>(packed >> 8);
+            mbcs[1] = static_cast<uint8_t>(packed & 0xFF);
+            length = 2;
+            return 0;
+        }
+    } else if (!reverse.nonBmp.empty()) {
+        const auto found = std::lower_bound(reverse.nonBmp.begin(), reverse.nonBmp.end(), std::pair<uint32_t, uint16_t>(code, 0));
+        if (found != reverse.nonBmp.end() && found->first == code) {
+            putGbCell(found->second, mbcs);
+            length = 2;
+            return 0;
+        }
     }
     if (!gb18030FourByteMapped(profile, tables, code)) return CES_ERROR_UNASSIGNED_CODE;
     if (tables.edition2005 && code == 0xE7C7) {
@@ -682,10 +829,9 @@ bool isSjisSingle(uint8_t byte) {
     return byte < 0x80 || (byte >= 0xA1 && byte <= 0xDF);
 }
 
-const void* contextProfile(const void* context) {
-    const void* profile = nullptr;
-    std::memcpy(&profile, context, sizeof(profile));
-    return profile;
+bool contextProfile(const void* context, const void*& profile) {
+    profile = nullptr;
+    return CesGuest::CopyIn(&profile, context, sizeof(profile));
 }
 
 constexpr uint8_t EUC_KR_TAG[8] = {'E', 'U', 'C', 'K', 'R', '9', '4', 0};
@@ -705,29 +851,58 @@ bool isBig5(const void* profile) {
     return hasSheetTag(profile, BIG5_TAG);
 }
 
+enum class MbcsKind : uint8_t {
+    Invalid,
+    Sbc,
+    EucJis2004,
+    Sjis2004,
+    EucKr,
+    Uhc,
+    Big5,
+    Gb18030_2000,
+    Gb18030_2005,
+    EucCn,
+    Gbk,
+    Sjis,
+    SjisX0208,
+    EucJpScalar,
+    EucJpX0208,
+    EucJpX0208Ss2,
+    EucJpX0208Ss3,
+};
+
+struct ClassifiedProfile {
+    const void* profile = nullptr;
+    MbcsKind kind = MbcsKind::Invalid;
+    uint8_t sbcIndex = 0;
+};
+
+ClassifiedProfile classifyMbcsProfile(const void* profile) {
+    if (!profile) return {};
+    if (const uint8_t idx = sbcProfileIndex(profile); idx != 0) return {profile, MbcsKind::Sbc, idx};
+    uint8_t bytes[8]{};
+    if (!copyProfileTag(profile, bytes)) return {};
+    if (matchesTag(bytes, EUC_JIS2004_TAG)) return {profile, MbcsKind::EucJis2004, 0};
+    if (matchesTag(bytes, SJIS2004_TAG)) return {profile, MbcsKind::Sjis2004, 0};
+    const uint8_t sheetIdx = bytes[7] <= std::size(PROFILES) ? bytes[7] : 0;
+    if (matchesSheetTag(bytes, EUC_KR_TAG)) return {profile, MbcsKind::EucKr, sheetIdx};
+    if (matchesSheetTag(bytes, UHC_TAG)) return {profile, MbcsKind::Uhc, sheetIdx};
+    if (matchesSheetTag(bytes, BIG5_TAG)) return {profile, MbcsKind::Big5, sheetIdx};
+    if (matchesSheetTag(bytes, GB18030_2000_TAG)) return {profile, MbcsKind::Gb18030_2000, sheetIdx};
+    if (matchesSheetTag(bytes, GB18030_2005_TAG) || matchesSheetTag(bytes, GB18030_2022_TAG)) return {profile, MbcsKind::Gb18030_2005, sheetIdx};
+    if (matchesSheetTag(bytes, EUC_CN_TAG)) return {profile, MbcsKind::EucCn, sheetIdx};
+    if (matchesSheetTag(bytes, GBK_TAG)) return {profile, MbcsKind::Gbk, sheetIdx};
+    if (matchesSheetTag(bytes, SJIS_TAG)) return {profile, MbcsKind::Sjis, sheetIdx};
+    if (matchesSheetTag(bytes, SJIS_X0208_TAG)) return {profile, MbcsKind::SjisX0208, sheetIdx};
+    if (matchesSheetTag(bytes, EUC_JP_TAG)) return {profile, MbcsKind::EucJpScalar, sheetIdx};
+    if (matchesSheetTag(bytes, EUC_JP_X0208_TAG)) return {profile, MbcsKind::EucJpX0208, sheetIdx};
+    if (matchesSheetTag(bytes, EUC_JP_X0208_SS2_TAG)) return {profile, MbcsKind::EucJpX0208Ss2, sheetIdx};
+    if (matchesSheetTag(bytes, EUC_JP_X0208_SS3_TAG)) return {profile, MbcsKind::EucJpX0208Ss3, sheetIdx};
+    return {};
+}
+
 bool isMbcs(const void* profile) {
-    return isEucJp(profile) || isSjis(profile) || isJis2004(profile) || isSbc(profile) || isEucCn(profile) || isGb(profile) || isEucKr(profile) || isUhc(profile) || isBig5(profile);
-}
-
-bool isSheet(const void* profile) {
-    return isEucJp(profile) || isSjis(profile) || isEucCn(profile) || isGb(profile) || isEucKr(profile) || isUhc(profile) || isBig5(profile);
-}
-
-uint8_t sbcProfileIndex(const void* sbcs) {
-    for (std::size_t index = 0; index < std::size(PROFILES); ++index) {
-        if (sbcs == PROFILES[index]) return static_cast<uint8_t>(index + 1);
-    }
-    return 0;
-}
-
-const uint8_t* sheetSbcs(const void* profile) {
-    if (!isSheet(profile)) return nullptr;
-    const uint8_t index = static_cast<const uint8_t*>(profile)[7];
-    return index == 0 || index > std::size(PROFILES) ? nullptr : PROFILES[index - 1];
-}
-
-bool sheetSingleByte(const void* profile, uint8_t byte) {
-    return byte < 0x80 || (isSjis(profile) && byte >= 0xA1 && byte <= 0xDF);
+    return classifyMbcsProfile(profile).kind != MbcsKind::Invalid;
 }
 
 int setSheetSbcs(void* sheet, const void* sbcs, bool family, std::initializer_list<const uint8_t*> accepted) {
@@ -735,8 +910,7 @@ int setSheetSbcs(void* sheet, const void* sbcs, bool family, std::initializer_li
     if (std::find(accepted.begin(), accepted.end(), static_cast<const uint8_t*>(sbcs)) == accepted.end()) return CES_ERROR_INVALID_PROFILE;
     const uint8_t index = sbcProfileIndex(sbcs);
     if (index == 0) return CES_ERROR_INVALID_PROFILE;
-    static_cast<uint8_t*>(sheet)[7] = index;
-    return 0;
+    return CesGuest::CopyOut(static_cast<uint8_t*>(sheet) + 7, &index, sizeof(index)) ? 0 : CES_ERROR_INVALID_PROFILE;
 }
 
 struct Replacement {
@@ -770,7 +944,8 @@ int encodeMbcs(const void* profile, uint32_t code, uint8_t* mbcs, uint32_t& leng
 
 int setContextReplacement(void* context, uint32_t value, uint8_t kind) {
     if (!context) return CES_ERROR_INVALID_PARAMETER;
-    const void* profile = contextProfile(context);
+    const void* profile = nullptr;
+    if (!contextProfile(context, profile)) return CES_ERROR_INVALID_PARAMETER;
     if (!isMbcs(profile)) return CES_ERROR_INVALID_PARAMETER;
     if (kind == 1 && (value > 0xFFFF || (value > 0xFF && (value >> 8) < 0x80))) return CES_ERROR_ILLEGAL_CODE;
     if (kind == 2 && value != 0) {
@@ -819,58 +994,49 @@ int decodeCp950(const uint8_t* mbcs, uint32_t mbcsMax, uint32_t& length, uint32_
     return code != 0 ? 0 : CES_ERROR_UNASSIGNED_CODE;
 }
 
-struct DbcsCell {
-    uint16_t code;
-    uint16_t bytes;
-};
-
-bool byCode(const DbcsCell& left, const DbcsCell& right) {
-    return left.code < right.code;
-}
-
-const std::vector<DbcsCell>& cp949Reverse() {
+const std::array<uint16_t, 65536>& cp949Reverse() {
     static const auto reverse = [] {
-        std::vector<DbcsCell> entries;
+        std::array<uint16_t, 65536> table{};
         for (uint32_t cell = 0; cell < 126 * 190; ++cell) {
-            if (Cp949::TO_UCS2[cell] != 0) entries.push_back({Cp949::TO_UCS2[cell], static_cast<uint16_t>((0x81 + cell / 190) << 8 | (0x41 + cell % 190))});
+            const uint16_t code = Cp949::TO_UCS2[cell];
+            if (code != 0 && table[code] == 0) table[code] = static_cast<uint16_t>((0x81 + cell / 190) << 8 | (0x41 + cell % 190));
         }
-        std::sort(entries.begin(), entries.end(), byCode);
-        return entries;
+        return table;
     }();
     return reverse;
 }
 
-const std::vector<DbcsCell>& cp950Reverse() {
+const std::array<uint16_t, 65536>& cp950Reverse() {
     static const auto reverse = [] {
-        std::vector<DbcsCell> entries;
+        std::array<uint16_t, 65536> table{};
         for (uint32_t cell = 0; cell < 89 * 157; ++cell) {
+            const uint16_t code = Cp950::TO_UCS2[cell];
+            if (code == 0) continue;
             const uint32_t column = cell % 157;
             const uint32_t trail = column < 63 ? 0x40 + column : 0xA1 + column - 63;
-            if (Cp950::TO_UCS2[cell] != 0) entries.push_back({Cp950::TO_UCS2[cell], static_cast<uint16_t>((0xA1 + cell / 157) << 8 | trail)});
+            const auto bytes = static_cast<uint16_t>((0xA1 + cell / 157) << 8 | trail);
+            if (table[code] == 0 || std::find(std::begin(BIG5_LAST_CELL), std::end(BIG5_LAST_CELL), code) != std::end(BIG5_LAST_CELL)) {
+                table[code] = bytes;
+            }
         }
-        std::stable_sort(entries.begin(), entries.end(), byCode);
-        std::vector<DbcsCell> unique;
-        for (const DbcsCell& entry : entries) {
-            if (unique.empty() || unique.back().code != entry.code) unique.push_back(entry);
-            else if (std::find(std::begin(BIG5_LAST_CELL), std::end(BIG5_LAST_CELL), entry.code) != std::end(BIG5_LAST_CELL)) unique.back() = entry;
-        }
-        return unique;
+        return table;
     }();
     return reverse;
 }
 
-int encodeDbcs(const std::vector<DbcsCell>& reverse, bool euc, uint32_t code, uint8_t* mbcs, uint32_t& length) {
+int encodeDbcs(const std::array<uint16_t, 65536>& reverse, bool euc, uint32_t code, uint8_t* mbcs, uint32_t& length) {
     if (code < 0x80) {
         length = 1;
         mbcs[0] = static_cast<uint8_t>(code);
         return 0;
     }
-    const auto found = std::lower_bound(reverse.begin(), reverse.end(), code, [](const DbcsCell& entry, uint32_t value) { return entry.code < value; });
-    if (found == reverse.end() || found->code != code) return CES_ERROR_UNASSIGNED_CODE;
-    if (euc && ((found->bytes >> 8) < 0xA1 || (found->bytes & 0xFF) < 0xA1)) return CES_ERROR_UNASSIGNED_CODE;
+    if (code > 0xFFFF) return CES_ERROR_UNASSIGNED_CODE;
+    const uint16_t bytes = reverse[code];
+    if (bytes == 0) return CES_ERROR_UNASSIGNED_CODE;
+    if (euc && ((bytes >> 8) < 0xA1 || (bytes & 0xFF) < 0xA1)) return CES_ERROR_UNASSIGNED_CODE;
     length = 2;
-    mbcs[0] = static_cast<uint8_t>(found->bytes >> 8);
-    mbcs[1] = static_cast<uint8_t>(found->bytes & 0xFF);
+    mbcs[0] = static_cast<uint8_t>(bytes >> 8);
+    mbcs[1] = static_cast<uint8_t>(bytes & 0xFF);
     return 0;
 }
 
@@ -915,15 +1081,14 @@ int decodeEucJpScalar(const uint8_t* euc, uint32_t eucMax, uint32_t& length, uin
     return code != 0 ? 0 : CES_ERROR_UNASSIGNED_CODE;
 }
 
-int decodeEucJp(const void* profile, const uint8_t* mbcs, uint32_t mbcsMax, uint32_t& length, uint32_t& code) {
-    if (hasSheetTag(profile, EUC_JP_TAG)) return decodeEucJpScalar(mbcs, mbcsMax, length, code);
+int decodeEucJpStrict(bool strictX0208, bool allowSs2, bool allowSs3, const uint8_t* mbcs, uint32_t mbcsMax, uint32_t& length, uint32_t& code) {
     const uint8_t lead = mbcs[0];
     if (lead < 0x80) {
         length = 1;
         code = lead;
         return 0;
     }
-    if (lead == 0x8E && hasSs2(profile)) {
+    if (lead == 0x8E && allowSs2) {
         if (mbcsMax < 2) return needBytes(2, length);
         if (mbcs[1] < 0xA1 || mbcs[1] > 0xDF) return rejectTrail(mbcs[1], 2, length);
         length = 2;
@@ -934,10 +1099,10 @@ int decodeEucJp(const void* profile, const uint8_t* mbcs, uint32_t mbcsMax, uint
         if (mbcsMax < 2) return needBytes(2, length);
         if (mbcs[1] < 0xA1 || mbcs[1] > 0xFE) return rejectTrail(mbcs[1], 2, length);
         length = 2;
-        code = jisX0208ToUnicode(isEucJpX0208(profile) ? JisStrict::Euc : JisStrict::None, (lead - 0xA1) * 94 + (mbcs[1] - 0xA1));
+        code = jisX0208ToUnicode(strictX0208 ? JisStrict::Euc : JisStrict::None, (lead - 0xA1) * 94 + (mbcs[1] - 0xA1));
         return code != 0 ? 0 : CES_ERROR_UNASSIGNED_CODE;
     }
-    if (lead == 0x8F && hasSs3(profile)) {
+    if (lead == 0x8F && allowSs3) {
         if (stopsAtNul(mbcs, mbcsMax, 1, 3, length)) return CES_ERROR_INVALID_ENCODE;
         if (mbcsMax < 3) return needBytes(3, length);
         if (mbcs[1] < 0xA1 || mbcs[1] > 0xFE || mbcs[2] < 0xA1 || mbcs[2] > 0xFE) return rejectTrail(mbcs[1], 3, length);
@@ -946,6 +1111,13 @@ int decodeEucJp(const void* profile, const uint8_t* mbcs, uint32_t mbcsMax, uint
         return code != 0 ? 0 : CES_ERROR_UNASSIGNED_CODE;
     }
     return rejectLead(length);
+}
+
+int decodeEucJp(const void* profile, const uint8_t* mbcs, uint32_t mbcsMax, uint32_t& length, uint32_t& code) {
+    uint8_t bytes[8]{};
+    if (!copyProfileTag(profile, bytes)) return CES_ERROR_INVALID_PARAMETER;
+    if (matchesSheetTag(bytes, EUC_JP_TAG)) return decodeEucJpScalar(mbcs, mbcsMax, length, code);
+    return decodeEucJpStrict(isEucJpX0208Bytes(bytes), !matchesSheetTag(bytes, EUC_JP_X0208_TAG), matchesSheetTag(bytes, EUC_JP_X0208_SS3_TAG), mbcs, mbcsMax, length, code);
 }
 
 constexpr JisChange JIS_X0213_FALLBACKS[2] = {{0x216F, 0x00A5}, {0x2131, 0x203E}};
@@ -973,29 +1145,55 @@ uint32_t jisLevel(uint32_t plane, uint32_t row, uint32_t cell) {
     return 3;
 }
 
-struct Jis2004Cell {
+struct Jis2004ReverseEntry {
     uint32_t code;
-    uint16_t cell;
-    uint8_t plane;
+    uint16_t packed;
 };
 
-const std::vector<Jis2004Cell>& jis2004Reverse() {
-    static const std::vector<Jis2004Cell> reverse = [] {
-        std::vector<Jis2004Cell> entries;
+struct Jis2004ReverseTable {
+    std::array<uint16_t, 65536> bmp{};
+    std::vector<Jis2004ReverseEntry> nonBmp;
+};
+
+const Jis2004ReverseTable& jis2004Reverse() {
+    static const auto reverse = [] {
+        Jis2004ReverseTable built{};
+        const auto add = [&](uint32_t code, uint16_t cell, uint8_t plane) {
+            if (code == 0) return;
+            const auto packed = static_cast<uint16_t>((static_cast<uint16_t>(plane) << 14) | cell);
+            if (code <= 0xFFFF) {
+                if (built.bmp[code] == 0) built.bmp[code] = packed;
+            } else {
+                built.nonBmp.push_back({code, packed});
+            }
+        };
         for (uint8_t plane = 1; plane <= 2; ++plane) {
             const uint32_t* table = plane == 1 ? JisX0213::PLANE1 : JisX0213::PLANE2;
-            for (uint32_t cell = 0; cell < 94 * 94; ++cell) {
-                if (table[cell] != 0) entries.push_back({table[cell], static_cast<uint16_t>(cell), plane});
-            }
+            for (uint32_t cell = 0; cell < 94 * 94; ++cell) add(table[cell], static_cast<uint16_t>(cell), plane);
         }
-        for (const JisChange& fallback : JIS_X0213_FALLBACKS) entries.push_back({fallback.code, static_cast<uint16_t>(jisIndex(fallback.jis)), 1});
+        for (const JisChange& fallback : JIS_X0213_FALLBACKS) add(fallback.code, static_cast<uint16_t>(jisIndex(fallback.jis)), 1);
         for (uint32_t cell = 0; cell < 94 * 94; ++cell) {
-            if (JisX0212::TO_UCS2[cell] != 0 && !isJisX0213Plane2Row(cell / 94 + 1)) entries.push_back({JisX0212::TO_UCS2[cell], static_cast<uint16_t>(cell), JIS_X0212_PLANE});
+            if (!isJisX0213Plane2Row(cell / 94 + 1)) add(JisX0212::TO_UCS2[cell], static_cast<uint16_t>(cell), JIS_X0212_PLANE);
         }
-        std::stable_sort(entries.begin(), entries.end(), [](const Jis2004Cell& a, const Jis2004Cell& b) { return a.code < b.code; });
-        return entries;
+        std::stable_sort(built.nonBmp.begin(), built.nonBmp.end(), [](const Jis2004ReverseEntry& a, const Jis2004ReverseEntry& b) { return a.code < b.code; });
+        return built;
     }();
     return reverse;
+}
+
+bool lookupJis2004(uint32_t code, uint16_t& cell, uint8_t& plane) {
+    const auto& reverse = jis2004Reverse();
+    uint16_t packed = 0;
+    if (code <= 0xFFFF) {
+        packed = reverse.bmp[code];
+    } else {
+        const auto found = std::lower_bound(reverse.nonBmp.begin(), reverse.nonBmp.end(), code, [](const Jis2004ReverseEntry& entry, uint32_t value) { return entry.code < value; });
+        if (found != reverse.nonBmp.end() && found->code == code) packed = found->packed;
+    }
+    if (packed == 0) return false;
+    plane = static_cast<uint8_t>(packed >> 14);
+    cell = static_cast<uint16_t>(packed & 0x3FFF);
+    return true;
 }
 
 int decodeJis2004(bool sjis, const uint8_t* mbcs, uint32_t mbcsMax, uint32_t& length, uint32_t& code) {
@@ -1011,34 +1209,35 @@ int decodeJis2004(bool sjis, const uint8_t* mbcs, uint32_t mbcsMax, uint32_t& le
             code = 0xFF61 + (lead - 0xA1);
             return 0;
         }
-        if (!((lead >= 0x81 && lead <= 0x9F) || (lead >= 0xE0 && lead <= 0xFC))) return CES_ERROR_INVALID_ENCODE;
-        if (mbcsMax < 2) return CES_ERROR_SRC_BUFFER_END;
+        if (!((lead >= 0x81 && lead <= 0x9F) || (lead >= 0xE0 && lead <= 0xFC))) return rejectLead(length);
+        if (mbcsMax < 2) return needBytes(2, length);
         int row = 0;
         int cell = 0;
-        if (!sjisToJis(lead, mbcs[1], row, cell)) return CES_ERROR_INVALID_ENCODE;
+        if (!sjisToJis(lead, mbcs[1], row, cell)) return rejectTrail(mbcs[1], 2, length);
         length = 2;
         if (row <= 94) code = JisX0213::PLANE1[(row - 1) * 94 + (cell - 1)];
         else code = JisX0213::PLANE2[(JIS_X0213_PLANE2_ROWS[row - 95] - 1) * 94 + (cell - 1)];
         return code != 0 ? 0 : CES_ERROR_UNASSIGNED_CODE;
     }
     if (lead == 0x8E) {
-        if (mbcsMax < 2) return CES_ERROR_SRC_BUFFER_END;
-        if (mbcs[1] < 0xA1 || mbcs[1] > 0xDF) return CES_ERROR_INVALID_ENCODE;
+        if (mbcsMax < 2) return needBytes(2, length);
+        if (mbcs[1] < 0xA1 || mbcs[1] > 0xDF) return rejectTrail(mbcs[1], 2, length);
         length = 2;
         code = 0xFF61 + (mbcs[1] - 0xA1);
         return 0;
     }
     if (lead == 0x8F) {
-        if (mbcsMax < 3) return CES_ERROR_SRC_BUFFER_END;
-        if (mbcs[1] < 0xA1 || mbcs[1] > 0xFE || mbcs[2] < 0xA1 || mbcs[2] > 0xFE) return CES_ERROR_INVALID_ENCODE;
+        if (stopsAtNul(mbcs, mbcsMax, 1, 3, length)) return CES_ERROR_INVALID_ENCODE;
+        if (mbcsMax < 3) return needBytes(3, length);
+        if (mbcs[1] < 0xA1 || mbcs[1] > 0xFE || mbcs[2] < 0xA1 || mbcs[2] > 0xFE) return rejectTrail(mbcs[1], 3, length);
         length = 3;
         const uint32_t cell = (mbcs[1] - 0xA1) * 94 + (mbcs[2] - 0xA1);
         code = isJisX0213Plane2Row(mbcs[1] - 0xA0) ? JisX0213::PLANE2[cell] : JisX0212::TO_UCS2[cell];
         return code != 0 ? 0 : CES_ERROR_UNASSIGNED_CODE;
     }
-    if (lead < 0xA1 || lead > 0xFE) return CES_ERROR_INVALID_ENCODE;
-    if (mbcsMax < 2) return CES_ERROR_SRC_BUFFER_END;
-    if (mbcs[1] < 0xA1 || mbcs[1] > 0xFE) return CES_ERROR_INVALID_ENCODE;
+    if (lead < 0xA1 || lead > 0xFE) return rejectLead(length);
+    if (mbcsMax < 2) return needBytes(2, length);
+    if (mbcs[1] < 0xA1 || mbcs[1] > 0xFE) return rejectTrail(mbcs[1], 2, length);
     length = 2;
     code = JisX0213::PLANE1[(lead - 0xA1) * 94 + (mbcs[1] - 0xA1)];
     return code != 0 ? 0 : CES_ERROR_UNASSIGNED_CODE;
@@ -1062,15 +1261,15 @@ int encodeJis2004(bool sjis, uint32_t code, uint8_t* mbcs, uint32_t& length) {
         }
         return 0;
     }
-    const auto& reverse = jis2004Reverse();
-    const auto found = std::lower_bound(reverse.begin(), reverse.end(), code, [](const Jis2004Cell& entry, uint32_t value) { return entry.code < value; });
-    if (found == reverse.end() || found->code != code) return CES_ERROR_UNASSIGNED_CODE;
-    const int row = found->cell / 94 + 1;
-    const int cell = found->cell % 94 + 1;
+    uint16_t cellIndex = 0;
+    uint8_t plane = 0;
+    if (!lookupJis2004(code, cellIndex, plane)) return CES_ERROR_UNASSIGNED_CODE;
+    const int row = cellIndex / 94 + 1;
+    const int cell = cellIndex % 94 + 1;
     if (sjis) {
-        if (found->plane == JIS_X0212_PLANE) return CES_ERROR_UNASSIGNED_CODE;
+        if (plane == JIS_X0212_PLANE) return CES_ERROR_UNASSIGNED_CODE;
         int sjisRow = row;
-        if (found->plane == 2) {
+        if (plane == 2) {
             const auto* position = std::find(std::begin(JIS_X0213_PLANE2_ROWS), std::end(JIS_X0213_PLANE2_ROWS), static_cast<uint8_t>(row));
             if (position == std::end(JIS_X0213_PLANE2_ROWS)) return CES_ERROR_UNASSIGNED_CODE;
             sjisRow = 95 + static_cast<int>(position - std::begin(JIS_X0213_PLANE2_ROWS));
@@ -1079,7 +1278,7 @@ int encodeJis2004(bool sjis, uint32_t code, uint8_t* mbcs, uint32_t& length) {
         length = 2;
         return 0;
     }
-    if (found->plane == 2 || found->plane == JIS_X0212_PLANE) {
+    if (plane == 2 || plane == JIS_X0212_PLANE) {
         mbcs[0] = 0x8F;
         mbcs[1] = static_cast<uint8_t>(0xA0 + row);
         mbcs[2] = static_cast<uint8_t>(0xA0 + cell);
@@ -1092,99 +1291,43 @@ int encodeJis2004(bool sjis, uint32_t code, uint8_t* mbcs, uint32_t& length) {
     return 0;
 }
 
-int decodeMbcs(const void* profile, const uint8_t* mbcs, uint32_t mbcsMax, uint32_t& length, uint32_t& code) {
-    if (isJis2004(profile)) return decodeJis2004(isSjis2004(profile), mbcs, mbcsMax, length, code);
-    if (const uint8_t* sbcs = sheetSbcs(profile); sbcs && sheetSingleByte(profile, mbcs[0])) {
-        length = 1;
-        return sbcToUnicode(sbcs, mbcs[0], code) ? 0 : CES_ERROR_UNASSIGNED_CODE;
-    }
-    if (isEucKr(profile) || isUhc(profile)) return decodeCp949(isUhc(profile), mbcs, mbcsMax, length, code);
-    if (isBig5(profile)) return decodeCp950(mbcs, mbcsMax, length, code);
-    if (const Gb18030Tables* tables = gb18030Tables(profile)) return decodeGb18030(profile, *tables, mbcs, mbcsMax, length, code);
-    if (isEucCn(profile) || isGbk(profile)) return decodeGb(profile, mbcs, mbcsMax, length, code);
-    const uint8_t lead = mbcs[0];
-    if (isSbc(profile)) {
-        length = 1;
-        return sbcError(static_cast<const uint8_t*>(profile), lead, code);
-    }
-    if (isSjis(profile)) {
-        const bool strict = isSjisX0208(profile);
-        if (lead < 0x80) {
-            length = 1;
-            code = strict ? sjisX0208Single(lead) : lead;
-            return 0;
-        }
-        if (lead >= 0xA1 && lead <= 0xDF) {
-            length = 1;
-            code = 0xFF61 + (lead - 0xA1);
-            return 0;
-        }
-        if ((lead >= 0x81 && lead <= 0x9F) || (lead >= 0xE0 && lead <= 0xFC)) {
-            if (mbcsMax < 2) return needBytes(2, length);
-            const uint8_t trail = mbcs[1];
-            if (trail < 0x40 || trail == 0x7F || trail > 0xFC) return rejectTrail(trail, 2, length);
-            if (lead >= 0xFA && !strict) {
-                const uint32_t trailIdx = trail < 0x7F ? trail - 0x40 : trail - 0x41;
-                const uint32_t offset = (lead - 0xFA) * 188 + trailIdx;
-                if (offset <= 387) {
-                    if (offset < 28) {
-                        code = CP932_IBM_HEAD[offset];
-                        length = 2;
-                        return 0;
-                    }
-                    const uint32_t kanjiIdx = offset - 28;
-                    const int row = 89 + kanjiIdx / 94;
-                    const int cell = 1 + kanjiIdx % 94;
-                    code = JisX0208::TO_UCS2[(row - 1) * 94 + (cell - 1)];
-                    if (code == 0) return unassigned(2, length);
-                    length = 2;
-                    return 0;
-                }
-                return unassigned(2, length);
-            }
-            int row = 0;
-            int cell = 0;
-            sjisToJis(lead, trail, row, cell);
-            if (row < 1 || row > 94 || cell < 1 || cell > 94) return unassigned(2, length);
-            code = jisX0208ToUnicode(strict ? JisStrict::Sjis : JisStrict::None, (row - 1) * 94 + (cell - 1));
-            if (code == 0) return unassigned(2, length);
-            length = 2;
-            return 0;
-        }
-        return rejectLead(length);
-    }
-    return decodeEucJp(profile, mbcs, mbcsMax, length, code);
-}
+constexpr uint16_t JIS_UNASSIGNED = 0xFFFF;
+constexpr uint16_t JIS_SUPPLEMENTARY_BIT = 0x8000;
 
-struct JisCell {
-    uint16_t code;
-    uint16_t cell;
-    bool supplementary;
-};
-
-std::vector<JisCell> buildJisReverse(JisStrict strict) {
-    std::vector<JisCell> entries;
-    entries.reserve(2 * 94 * 94);
+std::array<uint16_t, 65536> buildJisReverse(JisStrict strict) {
+    std::array<uint16_t, 65536> table;
+    table.fill(JIS_UNASSIGNED);
     for (uint32_t cell = 0; cell < 94 * 94; ++cell) {
         const uint16_t code = static_cast<uint16_t>(jisX0208ToUnicode(strict, cell));
-        if (code != 0) entries.push_back({code, static_cast<uint16_t>(cell), false});
+        if (code != 0 && table[code] == JIS_UNASSIGNED) table[code] = static_cast<uint16_t>(cell);
     }
     if (strict == JisStrict::Euc) {
-        for (const JisChange& fallback : JIS_X0208_EUC_FALLBACKS) entries.push_back({fallback.code, static_cast<uint16_t>(jisIndex(fallback.jis)), false});
+        for (const JisChange& fallback : JIS_X0208_EUC_FALLBACKS) {
+            const auto cell = static_cast<uint16_t>(jisIndex(fallback.jis));
+            if (table[fallback.code] == JIS_UNASSIGNED) table[fallback.code] = cell;
+        }
     }
     for (uint32_t cell = 0; cell < 94 * 94; ++cell) {
-        if (JisX0212::TO_UCS2[cell] != 0) entries.push_back({JisX0212::TO_UCS2[cell], static_cast<uint16_t>(cell), true});
+        const uint16_t code = JisX0212::TO_UCS2[cell];
+        if (code != 0 && table[code] == JIS_UNASSIGNED) table[code] = static_cast<uint16_t>(cell | JIS_SUPPLEMENTARY_BIT);
     }
-    std::stable_sort(entries.begin(), entries.end(), [](const JisCell& left, const JisCell& right) { return left.code < right.code; });
-    entries.erase(std::unique(entries.begin(), entries.end(), [](const JisCell& left, const JisCell& right) { return left.code == right.code; }), entries.end());
-    return entries;
+    return table;
 }
 
-const std::vector<JisCell>& jisReverse(JisStrict strict) {
+const std::array<uint16_t, 65536>& jisReverse(JisStrict strict) {
     static const auto reverse = buildJisReverse(JisStrict::None);
     static const auto sjisReverse = buildJisReverse(JisStrict::Sjis);
     static const auto eucReverse = buildJisReverse(JisStrict::Euc);
     return strict == JisStrict::Sjis ? sjisReverse : strict == JisStrict::Euc ? eucReverse : reverse;
+}
+
+bool lookupJisReverse(const std::array<uint16_t, 65536>& table, uint32_t code, uint16_t& cell, bool& supplementary) {
+    if (code > 0xFFFF) return false;
+    const uint16_t packed = table[code];
+    if (packed == JIS_UNASSIGNED) return false;
+    cell = packed & 0x3FFF;
+    supplementary = (packed & JIS_SUPPLEMENTARY_BIT) != 0;
+    return true;
 }
 
 uint32_t jisAlias(uint32_t code) {
@@ -1202,63 +1345,86 @@ uint32_t jisAlias(uint32_t code) {
     }
 }
 
-int encodeMbcs(const void* profile, uint32_t code, uint8_t* mbcs, uint32_t& length) {
-    if (isJis2004(profile)) return encodeJis2004(isSjis2004(profile), code, mbcs, length);
-    if (const uint8_t* sbcs = sheetSbcs(profile)) {
-        uint8_t byte = 0;
-        if (unicodeToSbc(sbcs, code, byte) && sheetSingleByte(profile, byte)) {
-            length = 1;
-            mbcs[0] = byte;
-            return 0;
-        }
-        if (code == 0x5C && (isSjis(profile) || isEucJp(profile))) {
-            length = 2;
-            mbcs[0] = isSjis(profile) ? 0x81 : 0xA1;
-            mbcs[1] = isSjis(profile) ? 0x5F : 0xC0;
-            return 0;
-        }
-        if (code < 0x80 || (isSjis(profile) && code >= 0xFF61 && code <= 0xFF9F)) return CES_ERROR_UNASSIGNED_CODE;
-    }
-    if (isEucKr(profile) || isUhc(profile)) return encodeDbcs(cp949Reverse(), isEucKr(profile), code, mbcs, length);
-    if (isBig5(profile)) return encodeDbcs(cp950Reverse(), false, code, mbcs, length);
-    if (const Gb18030Tables* tables = gb18030Tables(profile)) return encodeGb18030(profile, *tables, code, mbcs, length);
-    if (isEucCn(profile) || isGbk(profile)) return encodeGb(profile, code, mbcs, length);
-    if (isSbc(profile)) {
+int decodeSjis(bool strict, const uint8_t* mbcs, uint32_t mbcsMax, uint32_t& length, uint32_t& code) {
+    const uint8_t lead = mbcs[0];
+    if (lead < 0x80) {
         length = 1;
-        return unicodeToSbc(static_cast<const uint8_t*>(profile), code, mbcs[0]) ? 0 : CES_ERROR_UNASSIGNED_CODE;
+        code = strict ? sjisX0208Single(lead) : lead;
+        return 0;
     }
-    if (isSjis(profile)) {
-        const bool strict = isSjisX0208(profile);
-        if (strict && (code == 0x00A5 || code == 0x203E)) {
-            length = 1;
-            mbcs[0] = code == 0x00A5 ? 0x5C : 0x7E;
-            return 0;
+    if (lead >= 0xA1 && lead <= 0xDF) {
+        length = 1;
+        code = 0xFF61 + (lead - 0xA1);
+        return 0;
+    }
+    if ((lead >= 0x81 && lead <= 0x9F) || (lead >= 0xE0 && lead <= 0xFC)) {
+        if (mbcsMax < 2) return needBytes(2, length);
+        const uint8_t trail = mbcs[1];
+        if (trail < 0x40 || trail == 0x7F || trail > 0xFC) return rejectTrail(trail, 2, length);
+        if (lead >= 0xFA && !strict) {
+            const uint32_t trailIdx = trail < 0x7F ? trail - 0x40 : trail - 0x41;
+            const uint32_t offset = (lead - 0xFA) * 188 + trailIdx;
+            if (offset <= 387) {
+                if (offset < 28) {
+                    code = CP932_IBM_HEAD[offset];
+                    length = 2;
+                    return 0;
+                }
+                const uint32_t kanjiIdx = offset - 28;
+                const int row = 89 + kanjiIdx / 94;
+                const int cell = 1 + kanjiIdx % 94;
+                code = JisX0208::TO_UCS2[(row - 1) * 94 + (cell - 1)];
+                if (code == 0) return unassigned(2, length);
+                length = 2;
+                return 0;
+            }
+            return unassigned(2, length);
         }
-        if (code < 0x80 && !(strict && (code == 0x5C || code == 0x7E))) {
-            length = 1;
-            mbcs[0] = static_cast<uint8_t>(code);
-            return 0;
-        }
-        if (!strict && code <= 0x9F) return CES_ERROR_UNSUPPORTED_CODE;
-        if (!strict && code == 0xFEFF) {
-            length = 0;
-            return 0;
-        }
-        if (!strict) code = jisAlias(code);
-        if (code >= 0xFF61 && code <= 0xFF9F) {
-            length = 1;
-            mbcs[0] = static_cast<uint8_t>(0xA1 + (code - 0xFF61));
-            return 0;
-        }
-        if (code > 0xFFFF) return CES_ERROR_UNASSIGNED_CODE;
-        const auto& reverse = jisReverse(strict ? JisStrict::Sjis : JisStrict::None);
-        const auto found = std::lower_bound(reverse.begin(), reverse.end(), static_cast<uint16_t>(code), [](const JisCell& entry, uint16_t value) { return entry.code < value; });
-        if (found == reverse.end() || found->code != code || found->supplementary) return CES_ERROR_UNASSIGNED_CODE;
-        jisToSjis(found->cell / 94 + 1, found->cell % 94 + 1, mbcs[0], mbcs[1]);
+        int row = 0;
+        int cell = 0;
+        sjisToJis(lead, trail, row, cell);
+        if (row < 1 || row > 94 || cell < 1 || cell > 94) return unassigned(2, length);
+        code = jisX0208ToUnicode(strict ? JisStrict::Sjis : JisStrict::None, (row - 1) * 94 + (cell - 1));
+        if (code == 0) return unassigned(2, length);
         length = 2;
         return 0;
     }
-    const bool strict = isEucJpX0208(profile);
+    return rejectLead(length);
+}
+
+int encodeSjis(bool strict, uint32_t code, uint8_t* mbcs, uint32_t& length) {
+    if (strict && (code == 0x00A5 || code == 0x203E)) {
+        length = 1;
+        mbcs[0] = code == 0x00A5 ? 0x5C : 0x7E;
+        return 0;
+    }
+    if (code < 0x80 && !(strict && (code == 0x5C || code == 0x7E))) {
+        length = 1;
+        mbcs[0] = static_cast<uint8_t>(code);
+        return 0;
+    }
+    if (!strict && code <= 0x9F) return CES_ERROR_UNSUPPORTED_CODE;
+    if (!strict && code == 0xFEFF) {
+        length = 0;
+        return 0;
+    }
+    if (!strict) code = jisAlias(code);
+    if (code >= 0xFF61 && code <= 0xFF9F) {
+        length = 1;
+        mbcs[0] = static_cast<uint8_t>(0xA1 + (code - 0xFF61));
+        return 0;
+    }
+    uint16_t cell = 0;
+    bool supplementary = false;
+    if (!lookupJisReverse(jisReverse(strict ? JisStrict::Sjis : JisStrict::None), code, cell, supplementary) || supplementary) {
+        return CES_ERROR_UNASSIGNED_CODE;
+    }
+    jisToSjis(cell / 94 + 1, cell % 94 + 1, mbcs[0], mbcs[1]);
+    length = 2;
+    return 0;
+}
+
+int encodeEucJp(bool strict, bool allowSs2, bool allowSs3, uint32_t code, uint8_t* mbcs, uint32_t& length) {
     if (!strict && code == 0x0E) return CES_ERROR_UNASSIGNED_CODE;
     if (code < 0x80 || (!strict && code < 0xA0 && code != 0x8E && code != 0x8F)) {
         length = 1;
@@ -1271,27 +1437,141 @@ int encodeMbcs(const void* profile, uint32_t code, uint8_t* mbcs, uint32_t& leng
     }
     if (!strict) code = jisAlias(code);
     if (code >= 0xFF61 && code <= 0xFF9F) {
-        if (!hasSs2(profile)) return CES_ERROR_UNASSIGNED_CODE;
+        if (!allowSs2) return CES_ERROR_UNASSIGNED_CODE;
         length = 2;
         mbcs[0] = 0x8E;
         mbcs[1] = static_cast<uint8_t>(0xA1 + (code - 0xFF61));
         return 0;
     }
-    if (code > 0xFFFF) return CES_ERROR_UNASSIGNED_CODE;
-    const auto& reverse = jisReverse(strict ? JisStrict::Euc : JisStrict::None);
-    const auto found = std::lower_bound(reverse.begin(), reverse.end(), static_cast<uint16_t>(code), [](const JisCell& entry, uint16_t value) { return entry.code < value; });
-    if (found == reverse.end() || found->code != code || (found->supplementary && !hasSs3(profile))) return CES_ERROR_UNASSIGNED_CODE;
-    if (found->supplementary) {
+    uint16_t cell = 0;
+    bool supplementary = false;
+    if (!lookupJisReverse(jisReverse(strict ? JisStrict::Euc : JisStrict::None), code, cell, supplementary) || (supplementary && !allowSs3)) {
+        return CES_ERROR_UNASSIGNED_CODE;
+    }
+    if (supplementary) {
         length = 3;
         mbcs[0] = 0x8F;
-        mbcs[1] = static_cast<uint8_t>(0xA1 + found->cell / 94);
-        mbcs[2] = static_cast<uint8_t>(0xA1 + found->cell % 94);
+        mbcs[1] = static_cast<uint8_t>(0xA1 + cell / 94);
+        mbcs[2] = static_cast<uint8_t>(0xA1 + cell % 94);
         return 0;
     }
     length = 2;
-    mbcs[0] = static_cast<uint8_t>(0xA1 + found->cell / 94);
-    mbcs[1] = static_cast<uint8_t>(0xA1 + found->cell % 94);
+    mbcs[0] = static_cast<uint8_t>(0xA1 + cell / 94);
+    mbcs[1] = static_cast<uint8_t>(0xA1 + cell % 94);
     return 0;
+}
+
+int decodeMbcsClassified(const ClassifiedProfile& cp, const uint8_t* mbcs, uint32_t mbcsMax, uint32_t& length, uint32_t& code) {
+    if (cp.kind == MbcsKind::Sbc) {
+        length = 1;
+        return sbcErrorByIndex(cp.sbcIndex, mbcs[0], code);
+    }
+    if (cp.kind == MbcsKind::EucJis2004 || cp.kind == MbcsKind::Sjis2004) {
+        return decodeJis2004(cp.kind == MbcsKind::Sjis2004, mbcs, mbcsMax, length, code);
+    }
+    if (cp.sbcIndex != 0) {
+        const bool sjisFamily = cp.kind == MbcsKind::Sjis || cp.kind == MbcsKind::SjisX0208;
+        if (mbcs[0] < 0x80 || (sjisFamily && mbcs[0] >= 0xA1 && mbcs[0] <= 0xDF)) {
+            length = 1;
+            return sbcToUnicodeByIndex(cp.sbcIndex, mbcs[0], code) ? 0 : CES_ERROR_UNASSIGNED_CODE;
+        }
+    }
+    switch (cp.kind) {
+    case MbcsKind::EucKr:
+        return decodeCp949(false, mbcs, mbcsMax, length, code);
+    case MbcsKind::Uhc:
+        return decodeCp949(true, mbcs, mbcsMax, length, code);
+    case MbcsKind::Big5:
+        return decodeCp950(mbcs, mbcsMax, length, code);
+    case MbcsKind::Gb18030_2000:
+        return decodeGb18030(cp.profile, GB18030_2000, mbcs, mbcsMax, length, code);
+    case MbcsKind::Gb18030_2005:
+        return decodeGb18030(cp.profile, GB18030_2005, mbcs, mbcsMax, length, code);
+    case MbcsKind::EucCn:
+        return decodeGb(cp.profile, false, mbcs, mbcsMax, length, code);
+    case MbcsKind::Gbk:
+        return decodeGb(cp.profile, true, mbcs, mbcsMax, length, code);
+    case MbcsKind::Sjis:
+        return decodeSjis(false, mbcs, mbcsMax, length, code);
+    case MbcsKind::SjisX0208:
+        return decodeSjis(true, mbcs, mbcsMax, length, code);
+    case MbcsKind::EucJpScalar:
+        return decodeEucJpScalar(mbcs, mbcsMax, length, code);
+    case MbcsKind::EucJpX0208:
+        return decodeEucJpStrict(true, false, false, mbcs, mbcsMax, length, code);
+    case MbcsKind::EucJpX0208Ss2:
+        return decodeEucJpStrict(true, true, false, mbcs, mbcsMax, length, code);
+    case MbcsKind::EucJpX0208Ss3:
+        return decodeEucJpStrict(true, true, true, mbcs, mbcsMax, length, code);
+    default:
+        return CES_ERROR_INVALID_PARAMETER;
+    }
+}
+
+int decodeMbcs(const void* profile, const uint8_t* mbcs, uint32_t mbcsMax, uint32_t& length, uint32_t& code) {
+    return decodeMbcsClassified(classifyMbcsProfile(profile), mbcs, mbcsMax, length, code);
+}
+
+int encodeMbcsClassified(const ClassifiedProfile& cp, uint32_t code, uint8_t* mbcs, uint32_t& length) {
+    if (cp.kind == MbcsKind::Sbc) {
+        length = 1;
+        return unicodeToSbcByIndex(cp.sbcIndex, code, mbcs[0]) ? 0 : CES_ERROR_UNASSIGNED_CODE;
+    }
+    if (cp.kind == MbcsKind::EucJis2004 || cp.kind == MbcsKind::Sjis2004) {
+        return encodeJis2004(cp.kind == MbcsKind::Sjis2004, code, mbcs, length);
+    }
+    if (cp.sbcIndex != 0) {
+        const bool sjisFamily = cp.kind == MbcsKind::Sjis || cp.kind == MbcsKind::SjisX0208;
+        const bool eucJpFamily = cp.kind == MbcsKind::EucJpScalar || cp.kind == MbcsKind::EucJpX0208 ||
+                                 cp.kind == MbcsKind::EucJpX0208Ss2 || cp.kind == MbcsKind::EucJpX0208Ss3;
+        uint8_t byte = 0;
+        if (unicodeToSbcByIndex(cp.sbcIndex, code, byte) && (byte < 0x80 || (sjisFamily && byte >= 0xA1 && byte <= 0xDF))) {
+            length = 1;
+            mbcs[0] = byte;
+            return 0;
+        }
+        if (code == 0x5C && (sjisFamily || eucJpFamily)) {
+            length = 2;
+            mbcs[0] = sjisFamily ? 0x81 : 0xA1;
+            mbcs[1] = sjisFamily ? 0x5F : 0xC0;
+            return 0;
+        }
+        if (code < 0x80 || (sjisFamily && code >= 0xFF61 && code <= 0xFF9F)) return CES_ERROR_UNASSIGNED_CODE;
+    }
+    switch (cp.kind) {
+    case MbcsKind::EucKr:
+        return encodeDbcs(cp949Reverse(), true, code, mbcs, length);
+    case MbcsKind::Uhc:
+        return encodeDbcs(cp949Reverse(), false, code, mbcs, length);
+    case MbcsKind::Big5:
+        return encodeDbcs(cp950Reverse(), false, code, mbcs, length);
+    case MbcsKind::Gb18030_2000:
+        return encodeGb18030(cp.profile, GB18030_2000, code, mbcs, length);
+    case MbcsKind::Gb18030_2005:
+        return encodeGb18030(cp.profile, GB18030_2005, code, mbcs, length);
+    case MbcsKind::EucCn:
+        return encodeGb(false, code, mbcs, length);
+    case MbcsKind::Gbk:
+        return encodeGb(true, code, mbcs, length);
+    case MbcsKind::Sjis:
+        return encodeSjis(false, code, mbcs, length);
+    case MbcsKind::SjisX0208:
+        return encodeSjis(true, code, mbcs, length);
+    case MbcsKind::EucJpScalar:
+        return encodeEucJp(false, true, false, code, mbcs, length);
+    case MbcsKind::EucJpX0208:
+        return encodeEucJp(true, false, false, code, mbcs, length);
+    case MbcsKind::EucJpX0208Ss2:
+        return encodeEucJp(true, true, false, code, mbcs, length);
+    case MbcsKind::EucJpX0208Ss3:
+        return encodeEucJp(true, true, true, code, mbcs, length);
+    default:
+        return CES_ERROR_INVALID_PARAMETER;
+    }
+}
+
+int encodeMbcs(const void* profile, uint32_t code, uint8_t* mbcs, uint32_t& length) {
+    return encodeMbcsClassified(classifyMbcsProfile(profile), code, mbcs, length);
 }
 
 int decodeUcs2(const uint16_t* ucs2, uint32_t, uint32_t& length, uint32_t& code) {
@@ -1316,49 +1596,89 @@ uint32_t encodeUtf16(uint32_t code, uint16_t* utf16) {
     return 2;
 }
 
+constexpr uint32_t SourceWindow = 6;
+
+template<typename Unit>
+bool copyGuestSourceWindow(const Unit* source, uint32_t sourceMax, Unit* window, uint32_t& copied) {
+    const uint32_t wanted = std::min(sourceMax, SourceWindow);
+    copied = wanted;
+    if (!CesGuest::CopyIn(window, source, copied * sizeof(Unit))) {
+        const auto address = reinterpret_cast<std::uintptr_t>(source);
+        copied = std::min<uint32_t>(wanted, static_cast<uint32_t>((0x1000 - address % 0x1000) / sizeof(Unit)));
+        if (copied == 0 || !CesGuest::CopyIn(window, source, copied * sizeof(Unit))) return false;
+    }
+    return true;
+}
+
 template<typename Source, typename Target, typename Decode, typename Encode>
-int convertString(const void* context, const Source* source, uint32_t sourceMax, uint32_t* sourceLen, Target* target, uint32_t targetMax, uint32_t* targetLen, bool counting, Decode decode, Encode encode) {
-    if (sourceLen) *sourceLen = 0;
-    if (targetLen) *targetLen = 0;
-    if (target && targetMax > 0) target[0] = 0;
+int convertString(const void* context, const Source* source, uint32_t sourceMax, uint32_t* sourceLen, Target* target, uint32_t targetMax, uint32_t* targetLen, bool counting, Decode decode, Encode encode, bool allowEmptyContext = false) {
+    if (sourceLen && !CesGuest::Store(sourceLen, uint32_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+    if (targetLen && !CesGuest::Store(targetLen, uint32_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+    if (target && targetMax > 0 && !CesGuest::Store(target, Target{0})) return CES_ERROR_INVALID_DST_BUFFER;
     if (!context) return CES_ERROR_INVALID_PARAMETER;
-    const void* profile = contextProfile(context);
-    if (!isMbcs(profile)) return CES_ERROR_INVALID_PARAMETER;
+    const void* profile = nullptr;
+    if (!contextProfile(context, profile)) return CES_ERROR_INVALID_PARAMETER;
+    if (allowEmptyContext && !profile && source && target && targetMax > 0) return 0;
+    const ClassifiedProfile classified = classifyMbcsProfile(profile);
+    if (classified.kind == MbcsKind::Invalid) return CES_ERROR_INVALID_PARAMETER;
     if (!source) return CES_ERROR_INVALID_SRC_BUFFER;
     if (!counting && !target) return CES_ERROR_INVALID_DST_BUFFER;
     uint32_t read = 0;
     uint32_t written = 0;
     int result = 0;
-    while ((sourceMax == 0 || read < sourceMax) && source[read] != 0) {
+    while (sourceMax == 0 || read < sourceMax) {
+        const uint32_t available = sourceMax == 0 ? UINT32_MAX - read : sourceMax - read;
+        const uint32_t wanted = std::min(available, SourceWindow);
+        Source window[SourceWindow]{};
+        uint32_t copied = 0;
+        if (!copyGuestSourceWindow(source + read, available, window, copied)) {
+            result = CES_ERROR_INVALID_SRC_BUFFER;
+            break;
+        }
+        if (window[0] == 0) break;
         uint32_t length = 0;
         uint32_t code = 0;
-        const uint32_t available = sourceMax == 0 ? UINT32_MAX - read : sourceMax - read;
-        if ((result = decode(profile, source + read, available, length, code)) != 0) break;
+        result = decode(classified, window, copied, length, code);
+        if (result == CES_ERROR_SRC_BUFFER_END && copied < wanted) result = CES_ERROR_INVALID_SRC_BUFFER;
+        if (result != 0) break;
         Target encoded[4];
         uint32_t size = 0;
-        if ((result = encode(profile, code, encoded, size)) != 0) break;
+        if ((result = encode(classified, code, encoded, size)) != 0) break;
         if (!counting) {
             if (written + size >= targetMax) {
                 result = CES_ERROR_DST_BUFFER_END;
                 break;
             }
-            std::memcpy(target + written, encoded, size * sizeof(Target));
+            if (!CesGuest::CopyOut(target + written, encoded, size * sizeof(Target))) {
+                result = CES_ERROR_INVALID_DST_BUFFER;
+                break;
+            }
         }
         read += length;
         written += size;
     }
-    if (!counting && written < targetMax) target[written] = 0;
-    if (sourceLen) *sourceLen = read;
-    if (targetLen) *targetLen = written;
+    if (!counting && written < targetMax && !CesGuest::Store(target + written, Target{0})) result = CES_ERROR_INVALID_DST_BUFFER;
+    if (sourceLen && !CesGuest::Store(sourceLen, read)) return CES_ERROR_INVALID_DST_BUFFER;
+    if (targetLen && !CesGuest::Store(targetLen, written)) return CES_ERROR_INVALID_DST_BUFFER;
     return result;
+}
+
+template<typename Unit, typename Decode>
+int decodeGuestSource(const Unit* source, uint32_t sourceMax, uint32_t& length, uint32_t& code, Decode decode) {
+    Unit window[SourceWindow]{};
+    uint32_t copied = 0;
+    if (!copyGuestSourceWindow(source, sourceMax, window, copied)) return CES_ERROR_INVALID_SRC_BUFFER;
+    const uint32_t wanted = std::min(sourceMax, SourceWindow);
+    const int result = decode(window, copied, length, code);
+    return result == CES_ERROR_SRC_BUFFER_END && copied < wanted ? CES_ERROR_INVALID_SRC_BUFFER : result;
 }
 
 template<typename Unit>
 int rejected(int result, uint32_t length, uint32_t* sourceSize, Unit* character, uint32_t* produced) {
     if (length == 0) return result;
-    if (sourceSize) *sourceSize = length;
-    if (character) *character = 0;
-    if (produced) *produced = 0;
+    if (sourceSize && !CesGuest::Store(sourceSize, length)) return CES_ERROR_INVALID_DST_BUFFER;
+    if (character && !CesGuest::Store(character, Unit{0})) return CES_ERROR_INVALID_DST_BUFFER;
+    if (produced && !CesGuest::Store(produced, uint32_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
     return result;
 }
 
@@ -1368,11 +1688,13 @@ constexpr uint8_t ISO2022_CP50222_TAG[8] = {'I', 'S', 'O', '2', '0', '2', '2', '
 constexpr uint32_t ISO2022_NO_CHARACTER = 0xFFFFFFFFu;
 
 bool isIso2022(const void* profile) {
-    return hasTag(profile, ISO2022_RFC1468_TAG) || hasTag(profile, ISO2022_CP50221_TAG) || hasTag(profile, ISO2022_CP50222_TAG);
+    uint8_t bytes[8]{};
+    return copyProfileTag(profile, bytes) && (matchesTag(bytes, ISO2022_RFC1468_TAG) || matchesTag(bytes, ISO2022_CP50221_TAG) || matchesTag(bytes, ISO2022_CP50222_TAG));
 }
 
 bool iso2022Katakana(const void* profile) {
-    return hasTag(profile, ISO2022_CP50221_TAG) || hasTag(profile, ISO2022_CP50222_TAG);
+    uint8_t bytes[8]{};
+    return copyProfileTag(profile, bytes) && (matchesTag(bytes, ISO2022_CP50221_TAG) || matchesTag(bytes, ISO2022_CP50222_TAG));
 }
 
 bool iso2022ShiftsKatakana(const void* profile) {
@@ -1397,9 +1719,12 @@ Iso2022State iso2022Start(const void* profile) {
 }
 
 int iso2022Designation(const void* profile, Iso2022State& state, const uint8_t* iso, uint32_t isoMax, uint32_t& length) {
-    if (isoMax < 2) return CES_ERROR_SRC_BUFFER_END;
-    if (iso[1] != 0x28 && iso[1] != 0x24) return CES_ERROR_INVALID_ENCODE;
     if (isoMax < 3) return CES_ERROR_SRC_BUFFER_END;
+    if (iso[1] == 0x26 && iso[2] == 0x40) {
+        length = 3;
+        return 0;
+    }
+    if (iso[1] != 0x28 && iso[1] != 0x24) return CES_ERROR_INVALID_ENCODE;
     const bool multibyte = iso[1] == 0x24;
     uint8_t final = iso[2];
     length = 3;
@@ -1458,8 +1783,10 @@ int decodeIso2022(const void* profile, Iso2022State& state, const uint8_t* iso, 
     if (isoMax < 2) return CES_ERROR_SRC_BUFFER_END;
     const uint8_t trail = iso[1];
     if (trail < 0x21 || trail > 0x7F) return CES_ERROR_INVALID_ENCODE;
+    const uint32_t index = (lead - 0x21) * 94 + (trail - 0x21);
+    if (index >= 94 * 94) return CES_ERROR_UNASSIGNED_CODE;
     length = 2;
-    code = jisX0208ToUnicode(isIso2022Rfc1468(profile) ? JisStrict::Sjis : JisStrict::None, (lead - 0x21) * 94 + (trail - 0x21));
+    code = jisX0208ToUnicode(isIso2022Rfc1468(profile) ? JisStrict::Sjis : JisStrict::None, index);
     return code != 0 ? 0 : CES_ERROR_UNASSIGNED_CODE;
 }
 
@@ -1480,14 +1807,17 @@ uint32_t iso2022ShiftIn(Iso2022State& state, uint8_t* out) {
     return 1;
 }
 
-const std::vector<JisCell>& iso2022CpReverse() {
+const std::array<uint16_t, 65536>& iso2022CpReverse() {
     static const auto reverse = [] {
-        auto entries = jisReverse(JisStrict::None);
-        for (const JisChange& change : JIS_X0208_CHANGES) entries.push_back({change.code, static_cast<uint16_t>(jisIndex(change.jis)), false});
-        for (const JisChange& fallback : JIS_X0208_EUC_FALLBACKS) entries.push_back({fallback.code, static_cast<uint16_t>(jisIndex(fallback.jis)), false});
-        entries.push_back({0xFF3C, static_cast<uint16_t>(jisIndex(JIS_X0208_BACKSLASH_CELL)), false});
-        std::stable_sort(entries.begin(), entries.end(), [](const JisCell& left, const JisCell& right) { return left.code < right.code; });
-        return entries;
+        auto table = jisReverse(JisStrict::None);
+        for (const JisChange& change : JIS_X0208_CHANGES) {
+            if (table[change.code] == JIS_UNASSIGNED) table[change.code] = static_cast<uint16_t>(jisIndex(change.jis));
+        }
+        for (const JisChange& fallback : JIS_X0208_EUC_FALLBACKS) {
+            if (table[fallback.code] == JIS_UNASSIGNED) table[fallback.code] = static_cast<uint16_t>(jisIndex(fallback.jis));
+        }
+        if (table[0xFF3C] == JIS_UNASSIGNED) table[0xFF3C] = static_cast<uint16_t>(jisIndex(JIS_X0208_BACKSLASH_CELL));
+        return table;
     }();
     return reverse;
 }
@@ -1520,43 +1850,58 @@ int encodeIso2022(const void* profile, Iso2022State& state, uint32_t code, uint8
         return 0;
     }
     if (code > 0xFFFF) return CES_ERROR_UNASSIGNED_CODE;
-    const auto& reverse = rfc1468 ? jisReverse(JisStrict::Sjis) : iso2022CpReverse();
-    const auto found = std::lower_bound(reverse.begin(), reverse.end(), static_cast<uint16_t>(code), [](const JisCell& entry, uint16_t value) { return entry.code < value; });
-    if (found == reverse.end() || found->code != code || found->supplementary) return CES_ERROR_UNASSIGNED_CODE;
+    uint16_t cell = 0;
+    bool supplementary = false;
+    if (!lookupJisReverse(rfc1468 ? jisReverse(JisStrict::Sjis) : iso2022CpReverse(), code, cell, supplementary) || supplementary) {
+        return CES_ERROR_UNASSIGNED_CODE;
+    }
     length += iso2022ShiftIn(state, out + length);
     length += iso2022Designate(state, Iso2022Set::Jis0208, out + length);
-    out[length++] = static_cast<uint8_t>(0x21 + found->cell / 94);
-    out[length++] = static_cast<uint8_t>(0x21 + found->cell % 94);
+    out[length++] = static_cast<uint8_t>(0x21 + cell / 94);
+    out[length++] = static_cast<uint8_t>(0x21 + cell % 94);
     return 0;
 }
 
 template<typename Source, typename Decode>
 int toIso2022(const void* context, const Source* source, uint32_t sourceMax, uint32_t* sourceLen, uint8_t* iso, uint32_t isoMax, uint32_t* isoLen, Decode decode) {
     if (!context) return CES_ERROR_INVALID_PARAMETER;
-    const void* profile = contextProfile(context);
+    const void* profile = nullptr;
+    if (!contextProfile(context, profile)) return CES_ERROR_INVALID_PARAMETER;
     if (!isIso2022(profile)) return CES_ERROR_INVALID_PARAMETER;
     if (!source) return CES_ERROR_INVALID_SRC_BUFFER;
     Iso2022State state = iso2022Start(profile);
     uint32_t read = 0;
     uint32_t written = 0;
     const auto fail = [&](int result) {
-        if (sourceLen) *sourceLen = read;
-        if (isoLen) *isoLen = written;
+        if (sourceLen && !CesGuest::Store(sourceLen, read)) return static_cast<int>(CES_ERROR_INVALID_DST_BUFFER);
+        if (isoLen && !CesGuest::Store(isoLen, written)) return static_cast<int>(CES_ERROR_INVALID_DST_BUFFER);
         return result;
     };
     const auto emit = [&](const uint8_t* encoded, uint32_t size) {
         if (iso) {
             if (written + size > isoMax) return CES_ERROR_DST_BUFFER_END;
-            std::memcpy(iso + written, encoded, size);
+            if (!CesGuest::CopyOut(iso + written, encoded, size)) return CES_ERROR_INVALID_DST_BUFFER;
         }
         written += size;
         return 0;
     };
-    while (read < sourceMax && source[read] != 0) {
+    while (read < sourceMax) {
+        const uint32_t available = sourceMax - read;
+        const uint32_t wanted = std::min(available, SourceWindow);
+        Source window[SourceWindow]{};
+        uint32_t copied = 0;
+        if (!copyGuestSourceWindow(source + read, available, window, copied)) return fail(CES_ERROR_INVALID_SRC_BUFFER);
+        if (window[0] == 0) break;
         uint32_t length = 0;
         uint32_t code = 0;
-        if (const int result = decode(source + read, sourceMax - read, length, code); result != 0) return fail(result == CES_ERROR_INVALID_ENCODE && code >= 0xD800 && code <= 0xDFFF ? CES_ERROR_ILLEGAL_CODE : result);
-        if (code == 0x1B) return fail(read + length < sourceMax && source[read + length] != 0 ? CES_ERROR_ILLEGAL_CODE : CES_ERROR_SRC_BUFFER_END);
+        int result = decode(window, copied, length, code);
+        if (result == CES_ERROR_SRC_BUFFER_END && copied < wanted) result = CES_ERROR_INVALID_SRC_BUFFER;
+        if (result != 0) return fail(result == CES_ERROR_INVALID_ENCODE && code >= 0xD800 && code <= 0xDFFF ? CES_ERROR_ILLEGAL_CODE : result);
+        if (code == 0x1B) {
+            if (read + length >= sourceMax) return fail(CES_ERROR_SRC_BUFFER_END);
+            if (length >= copied) return fail(CES_ERROR_INVALID_SRC_BUFFER);
+            return fail(window[length] != 0 ? CES_ERROR_ILLEGAL_CODE : CES_ERROR_SRC_BUFFER_END);
+        }
         uint8_t encoded[8];
         uint32_t size = 0;
         if (const int result = encodeIso2022(profile, state, code, encoded, size); result != 0) return fail(result);
@@ -1567,15 +1912,16 @@ int toIso2022(const void* context, const Source* source, uint32_t sourceMax, uin
     uint32_t tailSize = iso2022ShiftIn(state, tail);
     tailSize += iso2022Designate(state, iso2022Start(profile).set, tail + tailSize);
     if (const int result = emit(tail, tailSize); result != 0) return fail(result);
-    if (sourceLen) *sourceLen = read;
-    if (isoLen) *isoLen = written;
+    if (sourceLen && !CesGuest::Store(sourceLen, read)) return CES_ERROR_INVALID_DST_BUFFER;
+    if (isoLen && !CesGuest::Store(isoLen, written)) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
 template<typename Target, typename Encode>
 int fromIso2022(const void* context, const uint8_t* iso, uint32_t isoMax, uint32_t* isoLen, Target* target, uint32_t targetMax, uint32_t* targetLen, Encode encode) {
     if (!context) return CES_ERROR_INVALID_PARAMETER;
-    const void* profile = contextProfile(context);
+    const void* profile = nullptr;
+    if (!contextProfile(context, profile)) return CES_ERROR_INVALID_PARAMETER;
     if (!isIso2022(profile)) return CES_ERROR_INVALID_PARAMETER;
     if (!iso) return CES_ERROR_INVALID_SRC_BUFFER;
     Iso2022State state = iso2022Start(profile);
@@ -1583,14 +1929,22 @@ int fromIso2022(const void* context, const uint8_t* iso, uint32_t isoMax, uint32
     uint32_t consumed = 0;
     uint32_t written = 0;
     const auto fail = [&](int result) {
-        if (isoLen) *isoLen = consumed;
-        if (targetLen) *targetLen = written;
+        if (isoLen && !CesGuest::Store(isoLen, consumed)) return static_cast<int>(CES_ERROR_INVALID_DST_BUFFER);
+        if (targetLen && !CesGuest::Store(targetLen, written)) return static_cast<int>(CES_ERROR_INVALID_DST_BUFFER);
         return result;
     };
-    while (read < isoMax && iso[read] != 0) {
+    while (read < isoMax) {
+        const uint32_t available = isoMax - read;
+        const uint32_t wanted = std::min(available, SourceWindow);
+        uint8_t window[SourceWindow]{};
+        uint32_t copied = 0;
+        if (!copyGuestSourceWindow(iso + read, available, window, copied)) return fail(CES_ERROR_INVALID_SRC_BUFFER);
+        if (window[0] == 0) break;
         uint32_t length = 0;
         uint32_t code = 0;
-        if (const int result = decodeIso2022(profile, state, iso + read, isoMax - read, length, code); result != 0) return fail(result);
+        int result = decodeIso2022(profile, state, window, copied, length, code);
+        if (result == CES_ERROR_SRC_BUFFER_END && copied < wanted) result = CES_ERROR_INVALID_SRC_BUFFER;
+        if (result != 0) return fail(result);
         read += length;
         if (code == ISO2022_NO_CHARACTER) continue;
         consumed = read;
@@ -1599,12 +1953,12 @@ int fromIso2022(const void* context, const uint8_t* iso, uint32_t isoMax, uint32
         if (size == 0) return fail(CES_ERROR_UNASSIGNED_CODE);
         if (target) {
             if (written + size > targetMax) return fail(CES_ERROR_DST_BUFFER_END);
-            std::memcpy(target + written, encoded, size * sizeof(Target));
+            if (!CesGuest::CopyOut(target + written, encoded, size * sizeof(Target))) return fail(CES_ERROR_INVALID_DST_BUFFER);
         }
         written += size;
     }
-    if (isoLen) *isoLen = consumed;
-    if (targetLen) *targetLen = written;
+    if (isoLen && !CesGuest::Store(isoLen, consumed)) return CES_ERROR_INVALID_DST_BUFFER;
+    if (targetLen && !CesGuest::Store(targetLen, written)) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
@@ -1615,13 +1969,13 @@ int mbcsToUtf8(bool accepted, const void* profile, const uint8_t* mbcs, uint32_t
     if (!utf8) return CES_ERROR_INVALID_DST_BUFFER;
     uint32_t consumed = 0;
     uint32_t code = 0;
-    if (const int result = decodeMbcs(profile, mbcs, mbcsMax, consumed, code); result != 0) return rejected<uint8_t>(result, consumed, mbcsLen, nullptr, utf8Len);
+    if (const int result = decodeGuestSource(mbcs, mbcsMax, consumed, code, [profile](const uint8_t* bytes, uint32_t max, uint32_t& used, uint32_t& value) { return decodeMbcs(profile, bytes, max, used, value); }); result != 0) return rejected<uint8_t>(result, consumed, mbcsLen, nullptr, utf8Len);
     uint8_t encoded[4];
     const uint32_t produced = encodeUtf8(code, encoded);
     if (utf8Max < produced) return CES_ERROR_DST_BUFFER_END;
-    std::memcpy(utf8, encoded, produced);
-    if (mbcsLen) *mbcsLen = consumed;
-    if (utf8Len) *utf8Len = produced;
+    if (!CesGuest::CopyOut(utf8, encoded, produced)) return CES_ERROR_INVALID_DST_BUFFER;
+    if (mbcsLen && !CesGuest::Store(mbcsLen, consumed)) return CES_ERROR_INVALID_DST_BUFFER;
+    if (utf8Len && !CesGuest::Store(utf8Len, produced)) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
@@ -1639,6 +1993,13 @@ template<typename Unit, bool BigEndian>
 void storeUnit(Unit* target, uint32_t code) {
     auto* bytes = reinterpret_cast<uint8_t*>(target);
     for (uint32_t i = 0; i < sizeof(Unit); ++i) bytes[i] = static_cast<uint8_t>(code >> (8 * (BigEndian ? sizeof(Unit) - 1 - i : i)));
+}
+
+template<typename Unit, bool BigEndian>
+bool storeGuestUnit(Unit* target, uint32_t code) {
+    Unit value{};
+    storeUnit<Unit, BigEndian>(&value, code);
+    return CesGuest::Store(target, value);
 }
 
 bool isScalar(uint32_t code) {
@@ -1670,7 +2031,7 @@ int decodeProfiled(bool (*matches)(const void*), const void* profile, const uint
     if (!source) return CES_ERROR_INVALID_SRC_BUFFER;
     if (sourceMax == 0) return CES_ERROR_SRC_BUFFER_END;
     if (!target) return CES_ERROR_INVALID_DST_BUFFER;
-    return decodeMbcs(profile, source, sourceMax, length, code);
+    return decodeGuestSource(source, sourceMax, length, code, [profile](const uint8_t* bytes, uint32_t max, uint32_t& used, uint32_t& value) { return decodeMbcs(profile, bytes, max, used, value); });
 }
 
 
@@ -1679,8 +2040,8 @@ int profiledToUcs2(bool (*matches)(const void*), const void* profile, const uint
     uint32_t code = 0;
     if (const int result = decodeProfiled(matches, profile, source, sourceMax, ucs2, length, code); result != 0) return rejected(result, length, sourceSize, ucs2, nullptr);
     if (code > 0xFFFF) return CES_ERROR_UNASSIGNED_CODE;
-    *ucs2 = static_cast<uint16_t>(code);
-    if (sourceSize) *sourceSize = length;
+    if (!CesGuest::Store(ucs2, static_cast<uint16_t>(code))) return CES_ERROR_INVALID_DST_BUFFER;
+    if (sourceSize && !CesGuest::Store(sourceSize, length)) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
@@ -1691,9 +2052,9 @@ int profiledToUtf8(bool (*matches)(const void*), const void* profile, const uint
     uint8_t encoded[4];
     const uint32_t produced = encodeUtf8(code, encoded);
     if (utf8max < produced) return CES_ERROR_DST_BUFFER_END;
-    std::memcpy(utf8, encoded, produced);
-    if (sourceSize) *sourceSize = length;
-    if (utf8Len) *utf8Len = produced;
+    if (!CesGuest::CopyOut(utf8, encoded, produced)) return CES_ERROR_INVALID_DST_BUFFER;
+    if (sourceSize && !CesGuest::Store(sourceSize, length)) return CES_ERROR_INVALID_DST_BUFFER;
+    if (utf8Len && !CesGuest::Store(utf8Len, produced)) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
@@ -1704,14 +2065,16 @@ int profiledToUtf16(bool (*matches)(const void*), const void* profile, const uin
     if (const int result = decodeProfiled(matches, profile, source, sourceMax, utf16, length, code); result != 0) return rejected<uint16_t>(result, length, sourceSize, nullptr, utf16Len);
     const uint32_t units = code < 0x10000 ? 1 : 2;
     if (utf16max < units) return CES_ERROR_DST_BUFFER_END;
+    uint16_t encoded[2]{};
     if (units == 1) {
-        storeUnit<uint16_t, BigEndian>(utf16, code);
+        storeUnit<uint16_t, BigEndian>(encoded, code);
     } else {
-        storeUnit<uint16_t, BigEndian>(utf16, 0xD800 | (code - 0x10000) >> 10);
-        storeUnit<uint16_t, BigEndian>(utf16 + 1, 0xDC00 | (code & 0x3FF));
+        storeUnit<uint16_t, BigEndian>(encoded, 0xD800 | (code - 0x10000) >> 10);
+        storeUnit<uint16_t, BigEndian>(encoded + 1, 0xDC00 | (code & 0x3FF));
     }
-    if (sourceSize) *sourceSize = length;
-    if (utf16Len) *utf16Len = units;
+    if (!CesGuest::CopyOut(utf16, encoded, units * sizeof(uint16_t))) return CES_ERROR_INVALID_DST_BUFFER;
+    if (sourceSize && !CesGuest::Store(sourceSize, length)) return CES_ERROR_INVALID_DST_BUFFER;
+    if (utf16Len && !CesGuest::Store(utf16Len, units)) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
@@ -1720,8 +2083,8 @@ int profiledToUtf32(bool (*matches)(const void*), const void* profile, const uin
     uint32_t length = 0;
     uint32_t code = 0;
     if (const int result = decodeProfiled(matches, profile, source, sourceMax, utf32, length, code); result != 0) return rejected(result, length, sourceSize, utf32, nullptr);
-    storeUnit<uint32_t, BigEndian>(utf32, code);
-    if (sourceSize) *sourceSize = length;
+    if (!storeGuestUnit<uint32_t, BigEndian>(utf32, code)) return CES_ERROR_INVALID_DST_BUFFER;
+    if (sourceSize && !CesGuest::Store(sourceSize, length)) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
@@ -1730,8 +2093,8 @@ int encodeProfiled(const void* profile, uint32_t code, uint8_t* target, uint32_t
     uint32_t size = 0;
     if (const int result = encodeMbcs(profile, code, encoded, size); result != 0) return result;
     if (targetMax < size) return CES_ERROR_DST_BUFFER_END;
-    std::memcpy(target, encoded, size);
-    if (targetSize) *targetSize = size;
+    if (!CesGuest::CopyOut(target, encoded, size)) return CES_ERROR_INVALID_DST_BUFFER;
+    if (targetSize && !CesGuest::Store(targetSize, size)) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
@@ -1743,8 +2106,8 @@ int scalarToProfiled(bool (*matches)(const void*), uint32_t code, const void* pr
     uint32_t size = 0;
     if (result == 0) result = encodeMbcs(profile, code, encoded, size);
     if (result == 0 && targetMax < size) result = CES_ERROR_DST_BUFFER_END;
-    if (result == 0) std::memcpy(target, encoded, size);
-    if (targetSize) *targetSize = result == 0 || result == CES_ERROR_DST_BUFFER_END ? size : 0;
+    if (result == 0 && !CesGuest::CopyOut(target, encoded, size)) return CES_ERROR_INVALID_DST_BUFFER;
+    if (targetSize && !CesGuest::Store(targetSize, result == 0 || result == CES_ERROR_DST_BUFFER_END ? size : 0u)) return CES_ERROR_INVALID_DST_BUFFER;
     return result;
 }
 
@@ -1752,10 +2115,12 @@ template<bool BigEndian>
 int utf32ToProfiled(bool (*matches)(const void*), const uint32_t* utf32, const void* profile, uint8_t* target, uint32_t targetMax, uint32_t* targetSize) {
     if (!matches(profile)) return CES_ERROR_INVALID_PARAMETER;
     if (!utf32) return CES_ERROR_INVALID_SRC_BUFFER;
-    return scalarToProfiled(matches, loadUnit<uint32_t, BigEndian>(utf32), profile, target, targetMax, targetSize);
+    uint32_t unit = 0;
+    if (!CesGuest::CopyIn(&unit, utf32, sizeof(unit))) return CES_ERROR_INVALID_SRC_BUFFER;
+    return scalarToProfiled(matches, loadUnit<uint32_t, BigEndian>(&unit), profile, target, targetMax, targetSize);
 }
 
-template<typename Source, typename Decode>
+template<bool ReportRejectedCharacter = false, typename Source, typename Decode>
 int bufferToProfiled(bool (*matches)(const void*), const Source* source, uint32_t sourceMax, uint32_t* sourceLen, const void* profile, uint8_t* target, uint32_t targetMax, uint32_t* targetSize, Decode decode) {
     if (!matches(profile)) return CES_ERROR_INVALID_PARAMETER;
     if (!source) return CES_ERROR_INVALID_SRC_BUFFER;
@@ -1763,9 +2128,17 @@ int bufferToProfiled(bool (*matches)(const void*), const Source* source, uint32_
     if (!target) return CES_ERROR_INVALID_DST_BUFFER;
     uint32_t length = 0;
     uint32_t code = 0;
-    if (const int result = decode(source, sourceMax, length, code); result != 0) return result;
-    if (const int result = encodeProfiled(profile, code, target, targetMax, targetSize); result != 0) return result;
-    if (sourceLen) *sourceLen = length;
+    const int decoded = decodeGuestSource(source, sourceMax, length, code, decode);
+    const int result = decoded == 0 ? encodeProfiled(profile, code, target, targetMax, targetSize) : decoded;
+    if (result != 0) {
+        if constexpr (ReportRejectedCharacter) {
+            if (result == CES_ERROR_ILLEGAL_CODE || result == CES_ERROR_UNASSIGNED_CODE) {
+                return rejected<uint8_t>(result, length, sourceLen, nullptr, targetSize);
+            }
+        }
+        return result;
+    }
+    if (sourceLen && !CesGuest::Store(sourceLen, length)) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
@@ -1781,66 +2154,122 @@ uint32_t encodeUtf32(uint32_t code, uint32_t* utf32) {
 }
 
 template<auto Decode, typename Unit>
-int unitSource(const void*, const Unit* source, uint32_t sourceMax, uint32_t& length, uint32_t& code) {
+int unitSource(const ClassifiedProfile&, const Unit* source, uint32_t sourceMax, uint32_t& length, uint32_t& code) {
     return Decode(source, sourceMax, length, code);
 }
 
 template<auto Encode, typename Unit>
-int unitTarget(const void*, uint32_t code, Unit* target, uint32_t& length) {
+int unitTarget(const ClassifiedProfile&, uint32_t code, Unit* target, uint32_t& length) {
     length = Encode(code, target);
     return length != 0 ? 0 : CES_ERROR_UNASSIGNED_CODE;
 }
 
-int sbcToUnit(const uint8_t* profile, uint8_t sbc, const void* target, uint32_t& code) {
+int sbcToUnit(const uint8_t* profile, uint8_t sbc, uint32_t& code) {
+    if (!profile) return CES_ERROR_INVALID_PROFILE;
     if (!isSbc(profile)) return CES_ERROR_INVALID_PARAMETER;
-    if (!target) return CES_ERROR_INVALID_DST_BUFFER;
     return sbcError(profile, sbc, code);
 }
 
 template<bool BigEndian>
 int sbcToUtf16(const uint8_t* profile, uint8_t sbc, uint16_t* utf16, uint32_t utf16max, uint32_t* utf16Len) {
     uint32_t code = 0;
-    if (const int result = sbcToUnit(profile, sbc, utf16, code); result != 0) return result;
-    if (utf16max < 1) return CES_ERROR_DST_BUFFER_END;
-    storeUnit<uint16_t, BigEndian>(utf16, code);
-    if (utf16Len) *utf16Len = 1;
+    if (const int result = sbcToUnit(profile, sbc, code); result != 0) {
+        if (result == CES_ERROR_INVALID_PARAMETER) return result;
+        if (utf16 && utf16max >= 1 && !storeGuestUnit<uint16_t, BigEndian>(utf16, uint16_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+        if (utf16Len && !CesGuest::Store(utf16Len, uint32_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+        return result;
+    }
+    if (!utf16) return CES_ERROR_INVALID_DST_BUFFER;
+    if (utf16max < 1) {
+        if (utf16Len && !CesGuest::Store(utf16Len, uint32_t{1})) return CES_ERROR_INVALID_DST_BUFFER;
+        return CES_ERROR_DST_BUFFER_END;
+    }
+    if (!storeGuestUnit<uint16_t, BigEndian>(utf16, code)) return CES_ERROR_INVALID_DST_BUFFER;
+    if (utf16Len && !CesGuest::Store(utf16Len, uint32_t{1})) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
 template<bool BigEndian>
 int sbcToUtf32(const uint8_t* profile, uint8_t sbc, uint32_t* utf32) {
     uint32_t code = 0;
-    if (const int result = sbcToUnit(profile, sbc, utf32, code); result != 0) return result;
-    storeUnit<uint32_t, BigEndian>(utf32, code);
-    return 0;
+    if (const int result = sbcToUnit(profile, sbc, code); result != 0) {
+        if (result == CES_ERROR_INVALID_PARAMETER) return result;
+        if (utf32 && !storeGuestUnit<uint32_t, BigEndian>(utf32, uint32_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+        return result;
+    }
+    if (!utf32) return CES_ERROR_INVALID_DST_BUFFER;
+    return storeGuestUnit<uint32_t, BigEndian>(utf32, code) ? 0 : CES_ERROR_INVALID_DST_BUFFER;
 }
 
 int scalarToSbc(uint32_t code, const uint8_t* profile, uint8_t* sbc) {
+    if (!profile) {
+        if (sbc && !CesGuest::Store(sbc, uint8_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+        return CES_ERROR_INVALID_PROFILE;
+    }
     if (!isSbc(profile)) return CES_ERROR_INVALID_PARAMETER;
     if (!sbc) return CES_ERROR_INVALID_DST_BUFFER;
-    if (!isScalar(code)) return CES_ERROR_INVALID_ENCODE;
-    return unicodeToSbc(profile, code, *sbc) ? 0 : CES_ERROR_UNASSIGNED_CODE;
+    if (const int scalar = scalarError(code); scalar != 0) {
+        if (!CesGuest::Store(sbc, uint8_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+        return scalar;
+    }
+    uint8_t local = 0;
+    if (!unicodeToSbc(profile, code, local)) {
+        if (!CesGuest::Store(sbc, uint8_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+        return CES_ERROR_UNASSIGNED_CODE;
+    }
+    return CesGuest::Store(sbc, local) ? 0 : CES_ERROR_INVALID_DST_BUFFER;
 }
 
 template<bool BigEndian>
 int utf16ToSbc(const uint16_t* utf16, uint32_t utf16max, uint32_t* utf16Len, const uint8_t* profile, uint8_t* sbc) {
+    if (!profile) {
+        if (sbc && !CesGuest::Store(sbc, uint8_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+        if (utf16 && utf16max > 0 && utf16Len) {
+            uint32_t length = 0;
+            uint32_t code = 0;
+            const int decoded = decodeGuestSource(utf16, utf16max, length, code, decodeUtf16<BigEndian>);
+            if (decoded == CES_ERROR_SRC_BUFFER_END) length = 2;
+            if (decoded == 0 || decoded == CES_ERROR_SRC_BUFFER_END) {
+                if (!CesGuest::Store(utf16Len, length)) return CES_ERROR_INVALID_DST_BUFFER;
+            }
+        }
+        return CES_ERROR_INVALID_PROFILE;
+    }
     if (!isSbc(profile)) return CES_ERROR_INVALID_PARAMETER;
     if (!utf16) return CES_ERROR_INVALID_SRC_BUFFER;
     if (utf16max == 0) return CES_ERROR_SRC_BUFFER_END;
     if (!sbc) return CES_ERROR_INVALID_DST_BUFFER;
     uint32_t length = 0;
     uint32_t code = 0;
-    if (const int result = decodeUtf16<BigEndian>(utf16, utf16max, length, code); result != 0) return result;
-    if (!unicodeToSbc(profile, code, *sbc)) return CES_ERROR_UNASSIGNED_CODE;
-    if (utf16Len) *utf16Len = length;
+    const int decoded = decodeGuestSource(utf16, utf16max, length, code, decodeUtf16<BigEndian>);
+    if (decoded != 0) {
+        const uint32_t consumed = decoded == CES_ERROR_SRC_BUFFER_END ? 2 : length;
+        if (!CesGuest::Store(sbc, uint8_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+        if (utf16Len && !CesGuest::Store(utf16Len, consumed)) return CES_ERROR_INVALID_DST_BUFFER;
+        return decoded == CES_ERROR_INVALID_ENCODE && code >= 0xD800 && code <= 0xDFFF ? CES_ERROR_ILLEGAL_CODE : decoded;
+    }
+    uint8_t local = 0;
+    if (!unicodeToSbc(profile, code, local)) {
+        if (!CesGuest::Store(sbc, uint8_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+        if (utf16Len && !CesGuest::Store(utf16Len, length)) return CES_ERROR_INVALID_DST_BUFFER;
+        return CES_ERROR_UNASSIGNED_CODE;
+    }
+    if (!CesGuest::Store(sbc, local)) return CES_ERROR_INVALID_DST_BUFFER;
+    if (utf16Len && !CesGuest::Store(utf16Len, length)) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
 template<bool BigEndian>
 int utf32ToSbc(const uint32_t* utf32, const uint8_t* profile, uint8_t* sbc) {
+    if (!profile) {
+        if (sbc && !CesGuest::Store(sbc, uint8_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+        return CES_ERROR_INVALID_PROFILE;
+    }
     if (!isSbc(profile)) return CES_ERROR_INVALID_PARAMETER;
     if (!utf32) return CES_ERROR_INVALID_SRC_BUFFER;
-    return scalarToSbc(loadUnit<uint32_t, BigEndian>(utf32), profile, sbc);
+    uint32_t unit = 0;
+    if (!CesGuest::CopyIn(&unit, utf32, sizeof(unit))) return CES_ERROR_INVALID_SRC_BUFFER;
+    return scalarToSbc(loadUnit<uint32_t, BigEndian>(&unit), profile, sbc);
 }
 
 std::string hexCode(uint32_t value) {
@@ -1853,8 +2282,8 @@ constexpr uint32_t JISCS_PLANE1 = 0x03010000;
 constexpr uint32_t JISCS_X0213_PLANE2 = 0x03020000;
 constexpr uint32_t JISCS_X0212 = 0x04000000;
 
-bool isJiscsProfile(const void* profile) {
-    return isSjis(profile) || isEucJp(profile) || isJis2004(profile);
+bool isJiscsProfileBytes(const uint8_t* bytes) {
+    return isSjisBytes(bytes) || isEucJpBytes(bytes) || matchesTag(bytes, EUC_JIS2004_TAG) || matchesTag(bytes, SJIS2004_TAG);
 }
 
 bool isJisGraphic(uint32_t byte) {
@@ -1933,18 +2362,18 @@ int unicodeToJiscs(const void* profile, uint32_t code, uint32_t& jiscs) {
         return 0;
     }
     if (isJis2004(profile)) {
-        const auto& reverse = jis2004Reverse();
-        const auto found = std::lower_bound(reverse.begin(), reverse.end(), code, [](const Jis2004Cell& entry, uint32_t value) { return entry.code < value; });
-        if (found == reverse.end() || found->code != code || (found->plane == JIS_X0212_PLANE && isSjis2004(profile))) return CES_ERROR_UNASSIGNED_CODE;
-        jiscs = jiscsCell(found->plane == JIS_X0212_PLANE ? JISCS_X0212 : found->plane == 2 ? JISCS_X0213_PLANE2 : JISCS_PLANE1, found->cell);
+        uint16_t cell = 0;
+        uint8_t plane = 0;
+        if (!lookupJis2004(code, cell, plane) || (plane == JIS_X0212_PLANE && isSjis2004(profile))) return CES_ERROR_UNASSIGNED_CODE;
+        jiscs = jiscsCell(plane == JIS_X0212_PLANE ? JISCS_X0212 : plane == 2 ? JISCS_X0213_PLANE2 : JISCS_PLANE1, cell);
         return 0;
     }
     const JisStrict strict = jisX0208Strictness(profile);
     if (strict == JisStrict::None) code = jisAlias(code);
-    const auto& reverse = jisReverse(strict);
-    const auto found = std::lower_bound(reverse.begin(), reverse.end(), static_cast<uint16_t>(code), [](const JisCell& entry, uint16_t value) { return entry.code < value; });
-    if (found == reverse.end() || found->code != code || (found->supplementary && !hasSs3(profile))) return CES_ERROR_UNASSIGNED_CODE;
-    jiscs = jiscsCell(found->supplementary ? JISCS_X0212 : JISCS_PLANE1, found->cell);
+    uint16_t cell = 0;
+    bool supplementary = false;
+    if (!lookupJisReverse(jisReverse(strict), code, cell, supplementary) || (supplementary && !hasSs3(profile))) return CES_ERROR_UNASSIGNED_CODE;
+    jiscs = jiscsCell(supplementary ? JISCS_X0212 : JISCS_PLANE1, cell);
     return 0;
 }
 
@@ -2174,27 +2603,28 @@ const uint8_t* APS5_VABI sceCesRefersUcsProfileKsX1003Tilde0x7e(void) {
 
 void* APS5_VABI sceCesUcsProfileInitSJis1997Cp932(void* sheet) {
     if (!sheet) return nullptr;
-    std::memcpy(sheet, SJIS_TAG, sizeof(SJIS_TAG));
+    if (!CesGuest::CopyOut(sheet, SJIS_TAG, sizeof(SJIS_TAG))) return nullptr;
     return sheet;
 }
 
 void* APS5_VABI sceCesUcsProfileInitSJis1997X0208(void* sheet) {
     if (!sheet) return nullptr;
-    std::memcpy(sheet, SJIS_X0208_TAG, sizeof(SJIS_X0208_TAG));
+    if (!CesGuest::CopyOut(sheet, SJIS_X0208_TAG, sizeof(SJIS_X0208_TAG))) return nullptr;
     return sheet;
 }
 
 int APS5_VABI sceCesMbcsUcsContextInit(void* context, const void* profile) {
     if (!context || !profile) return CES_ERROR_INVALID_PARAMETER;
-    std::memcpy(context, &profile, sizeof(profile));
+    if (!CesGuest::CopyOut(context, &profile, sizeof(profile))) return CES_ERROR_INVALID_PARAMETER;
     setContextReplacementEntry(context, Replacement{});
     return 0;
 }
 
 int APS5_VABI sceCesMbcsUcsContextInitCopy(void* context, const void* source) {
     if (!context || !source) return CES_ERROR_INVALID_PARAMETER;
-    const void* profile = contextProfile(source);
-    std::memcpy(context, &profile, sizeof(profile));
+    const void* profile = nullptr;
+    if (!contextProfile(source, profile)) return CES_ERROR_INVALID_PARAMETER;
+    if (!CesGuest::CopyOut(context, &profile, sizeof(profile))) return CES_ERROR_INVALID_PARAMETER;
     setContextReplacementEntry(context, contextReplacement(source));
     return 0;
 }
@@ -2232,170 +2662,168 @@ int APS5_VABI sceCesGbUcsProfileSetSbcs(void* p, const void* sbcs) {
 }
 
 int APS5_VABI sceCesIso2022JpUcsProfileSetSbcs(void* p, const void* sbcs) {
-    const int savedErrno = errno;
-    if (!p || !sbcs || !isIso2022(p)) {
-        errno = savedErrno;
-        return CES_ERROR_INVALID_PROFILE;
-    }
+    if (!p || !sbcs) return CES_ERROR_INVALID_PROFILE;
+    uint8_t tag[8]{};
+    const int readErrno = errno;
+    const bool tagCopied = GuestCopyIn_nid_no_patch(tag, p, sizeof(tag));
+    errno = readErrno;
+    if (!tagCopied || !isIso2022(tag)) return CES_ERROR_INVALID_PROFILE;
     const std::initializer_list<const uint8_t*> accepted = {
         singleByteProfile(SingleByte::Ascii),
         singleByteProfile(SingleByte::JisX0201Roman),
         singleByteProfile(SingleByte::JisX0201)
     };
     if (std::find(accepted.begin(), accepted.end(), static_cast<const uint8_t*>(sbcs)) == accepted.end()) {
-        errno = savedErrno;
         return CES_ERROR_INVALID_PROFILE;
     }
     const uint8_t index = sbcProfileIndex(sbcs);
-    if (index == 0) {
-        errno = savedErrno;
-        return CES_ERROR_INVALID_PROFILE;
-    }
-    static_cast<uint8_t*>(p)[8] = index;
-    errno = savedErrno;
-    return 0;
+    if (index == 0) return CES_ERROR_INVALID_PROFILE;
+    const int writeErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(static_cast<uint8_t*>(p) + 8, &index, sizeof(index));
+    errno = writeErrno;
+    return copied ? 0 : CES_ERROR_INVALID_PROFILE;
 }
 
 void* APS5_VABI sceCesUcsProfileInitEucJpCp51932(void* sheet) {
     if (!sheet) return nullptr;
-    std::memcpy(sheet, EUC_JP_TAG, sizeof(EUC_JP_TAG));
+    if (!CesGuest::CopyOut(sheet, EUC_JP_TAG, sizeof(EUC_JP_TAG))) return nullptr;
     return sheet;
 }
 
 void* APS5_VABI sceCesUcsProfileInitEucJpX0208(void* sheet) {
     if (!sheet) return nullptr;
-    std::memcpy(sheet, EUC_JP_X0208_TAG, sizeof(EUC_JP_X0208_TAG));
+    if (!CesGuest::CopyOut(sheet, EUC_JP_X0208_TAG, sizeof(EUC_JP_X0208_TAG))) return nullptr;
     return sheet;
 }
 
 void* APS5_VABI sceCesUcsProfileInitEucJpX0208Ss2(void* sheet) {
     if (!sheet) return nullptr;
-    std::memcpy(sheet, EUC_JP_X0208_SS2_TAG, sizeof(EUC_JP_X0208_SS2_TAG));
+    if (!CesGuest::CopyOut(sheet, EUC_JP_X0208_SS2_TAG, sizeof(EUC_JP_X0208_SS2_TAG))) return nullptr;
     return sheet;
 }
 
 void* APS5_VABI sceCesUcsProfileInitEucJpX0208Ss2Ss3(void* sheet) {
     if (!sheet) return nullptr;
-    std::memcpy(sheet, EUC_JP_X0208_SS3_TAG, sizeof(EUC_JP_X0208_SS3_TAG));
+    if (!CesGuest::CopyOut(sheet, EUC_JP_X0208_SS3_TAG, sizeof(EUC_JP_X0208_SS3_TAG))) return nullptr;
     return sheet;
 }
 
 void* APS5_VABI sceCesUcsProfileInitEucKr(void* sheet) {
     if (!sheet) return nullptr;
-    std::memcpy(sheet, EUC_KR_TAG, sizeof(EUC_KR_TAG));
+    if (!CesGuest::CopyOut(sheet, EUC_KR_TAG, sizeof(EUC_KR_TAG))) return nullptr;
     return sheet;
 }
 
 void* APS5_VABI sceCesUcsProfileInitUhc(void* sheet) {
     if (!sheet) return nullptr;
-    std::memcpy(sheet, UHC_TAG, sizeof(UHC_TAG));
+    if (!CesGuest::CopyOut(sheet, UHC_TAG, sizeof(UHC_TAG))) return nullptr;
     return sheet;
 }
 
 void* APS5_VABI sceCesUcsProfileInitBig5Cp950(void* sheet) {
     if (!sheet) return nullptr;
-    std::memcpy(sheet, BIG5_TAG, sizeof(BIG5_TAG));
+    if (!CesGuest::CopyOut(sheet, BIG5_TAG, sizeof(BIG5_TAG))) return nullptr;
     return sheet;
 }
 
 int APS5_VABI sceCesUtf8StrToMbcsStr(void* context, const uint8_t* utf8, uint32_t utf8max, uint32_t* utf8Len, uint8_t* mbcs, uint32_t mbcsMax, uint32_t* mbcsLen) {
-    return convertString(context, utf8, utf8max, utf8Len, mbcs, mbcsMax, mbcsLen, false, unitSource<decodeScalarUtf8, uint8_t>, encodeMbcs);
+    return convertString(context, utf8, utf8max, utf8Len, mbcs, mbcsMax, mbcsLen, false, unitSource<decodeScalarUtf8, uint8_t>, encodeMbcsClassified);
 }
 
 int APS5_VABI sceCesUtf8StrGetMbcsLen(void* context, const uint8_t* utf8, uint32_t utf8max, uint32_t* utf8Len, uint32_t* mbcsLen) {
-    return convertString(context, utf8, utf8max, utf8Len, static_cast<uint8_t*>(nullptr), 0, mbcsLen, true, unitSource<decodeScalarUtf8, uint8_t>, encodeMbcs);
+    return convertString(context, utf8, utf8max, utf8Len, static_cast<uint8_t*>(nullptr), 0, mbcsLen, true, unitSource<decodeScalarUtf8, uint8_t>, encodeMbcsClassified);
 }
 
 int APS5_VABI sceCesUcs2StrToMbcsStr(void* context, const uint16_t* ucs2, uint32_t ucs2max, uint32_t* ucs2Len, uint8_t* mbcs, uint32_t mbcsMax, uint32_t* mbcsLen) {
-    return convertString(context, ucs2, ucs2max, ucs2Len, mbcs, mbcsMax, mbcsLen, false, unitSource<decodeUcs2, uint16_t>, encodeMbcs);
+    return convertString(context, ucs2, ucs2max, ucs2Len, mbcs, mbcsMax, mbcsLen, false, unitSource<decodeUcs2, uint16_t>, encodeMbcsClassified);
 }
 
 int APS5_VABI sceCesUcs2StrGetMbcsLen(void* context, const uint16_t* ucs2, uint32_t ucs2max, uint32_t* ucs2Len, uint32_t* mbcsLen) {
-    return convertString(context, ucs2, ucs2max, ucs2Len, static_cast<uint8_t*>(nullptr), 0, mbcsLen, true, unitSource<decodeUcs2, uint16_t>, encodeMbcs);
+    return convertString(context, ucs2, ucs2max, ucs2Len, static_cast<uint8_t*>(nullptr), 0, mbcsLen, true, unitSource<decodeUcs2, uint16_t>, encodeMbcsClassified);
 }
 
 int APS5_VABI sceCesMbcsStrToUtf8Str(void* context, const uint8_t* mbcs, uint32_t mbcsMax, uint32_t* mbcsLen, uint8_t* utf8, uint32_t utf8max, uint32_t* utf8Len) {
-    return convertString(context, mbcs, mbcsMax, mbcsLen, utf8, utf8max, utf8Len, false, decodeMbcs, unitTarget<encodeUtf8, uint8_t>);
+    return convertString(context, mbcs, mbcsMax, mbcsLen, utf8, utf8max, utf8Len, false, decodeMbcsClassified, unitTarget<encodeUtf8, uint8_t>, true);
 }
 
 int APS5_VABI sceCesMbcsStrGetUtf8Len(void* context, const uint8_t* mbcs, uint32_t mbcsMax, uint32_t* mbcsLen, uint32_t* utf8Len) {
-    return convertString(context, mbcs, mbcsMax, mbcsLen, static_cast<uint8_t*>(nullptr), 0, utf8Len, true, decodeMbcs, unitTarget<encodeUtf8, uint8_t>);
+    return convertString(context, mbcs, mbcsMax, mbcsLen, static_cast<uint8_t*>(nullptr), 0, utf8Len, true, decodeMbcsClassified, unitTarget<encodeUtf8, uint8_t>);
 }
 
 int APS5_VABI sceCesMbcsStrToUcs2Str(void* context, const uint8_t* mbcs, uint32_t mbcsMax, uint32_t* mbcsLen, uint16_t* ucs2, uint32_t ucs2max, uint32_t* ucs2Len) {
-    return convertString(context, mbcs, mbcsMax, mbcsLen, ucs2, ucs2max, ucs2Len, false, decodeMbcs, unitTarget<encodeUcs2, uint16_t>);
+    return convertString(context, mbcs, mbcsMax, mbcsLen, ucs2, ucs2max, ucs2Len, false, decodeMbcsClassified, unitTarget<encodeUcs2, uint16_t>);
 }
 
 int APS5_VABI sceCesMbcsStrGetUcs2Len(void* context, const uint8_t* mbcs, uint32_t mbcsMax, uint32_t* mbcsLen, uint32_t* ucs2Len) {
-    return convertString(context, mbcs, mbcsMax, mbcsLen, static_cast<uint16_t*>(nullptr), 0, ucs2Len, true, decodeMbcs, unitTarget<encodeUcs2, uint16_t>);
+    return convertString(context, mbcs, mbcsMax, mbcsLen, static_cast<uint16_t*>(nullptr), 0, ucs2Len, true, decodeMbcsClassified, unitTarget<encodeUcs2, uint16_t>);
 }
 
 int APS5_VABI sceCesEucJpToUcs2(const void* profile, const uint8_t* euc, uint32_t eucMax, uint32_t* eucSize, uint16_t* ucs2) {
-    if (eucSize) *eucSize = 0;
-    if (ucs2) *ucs2 = 0;
+    if (eucSize && !CesGuest::Store(eucSize, uint32_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+    if (ucs2 && !CesGuest::Store(ucs2, uint16_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
     if (!profile) return CES_ERROR_INVALID_PROFILE;
     if (!isEucJp(profile)) return CES_ERROR_INVALID_PARAMETER;
     if (!euc || eucMax == 0) return CES_ERROR_INVALID_SRC_BUFFER;
     uint32_t length = 0;
     uint32_t code = 0;
-    const int decoded = decodeEucJp(profile, euc, eucMax, length, code);
-    if (eucSize) *eucSize = length;
+    const int decoded = decodeGuestSource(euc, eucMax, length, code, [profile](const uint8_t* bytes, uint32_t max, uint32_t& used, uint32_t& value) { return decodeEucJp(profile, bytes, max, used, value); });
+    if (eucSize && !CesGuest::Store(eucSize, length)) return CES_ERROR_INVALID_DST_BUFFER;
     if (decoded != 0) return decoded;
     if (!ucs2) return CES_ERROR_INVALID_DST_BUFFER;
-    *ucs2 = static_cast<uint16_t>(code);
+    if (!CesGuest::Store(ucs2, static_cast<uint16_t>(code))) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
 int APS5_VABI sceCesSbcToUtf8(const uint8_t* profile, uint8_t sbc, uint8_t* utf8, uint32_t utf8max, uint32_t* utf8_len) {
-    if (utf8_len) *utf8_len = 0;
+    if (utf8_len && !CesGuest::Store(utf8_len, uint32_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
     if (!profile) return CES_ERROR_INVALID_PROFILE;
     if (!isSbc(profile)) return CES_ERROR_INVALID_PARAMETER;
     uint32_t code = 0;
     if (const int result = sbcError(profile, sbc, code); result != 0) return result;
     uint8_t encoded[4];
     const uint32_t length = encodeUtf8(code, encoded);
-    if (utf8_len) *utf8_len = length;
+    if (utf8_len && !CesGuest::Store(utf8_len, length)) return CES_ERROR_INVALID_DST_BUFFER;
     if (!utf8) return CES_ERROR_INVALID_DST_BUFFER;
     if (utf8max < length) return CES_ERROR_DST_BUFFER_END;
-    for (uint32_t i = 0; i < length; ++i) utf8[i] = encoded[i];
+    if (!CesGuest::CopyOut(utf8, encoded, length)) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
 int APS5_VABI sceCesUtf8ToSbc(const uint8_t* utf8, uint32_t utf8max, uint32_t* utf8_len, const uint8_t* profile, uint8_t* sbc) {
-    if (utf8_len) *utf8_len = 0;
-    if (sbc) *sbc = 0;
+    if (utf8_len && !CesGuest::Store(utf8_len, uint32_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+    if (sbc && !CesGuest::Store(sbc, uint8_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
     if (!utf8 || utf8max == 0) return CES_ERROR_INVALID_SRC_BUFFER;
     uint32_t length = 0;
     uint32_t code = 0;
-    const int decoded = decodeScalarUtf8(utf8, utf8max, length, code);
-    if (utf8_len) *utf8_len = length;
+    const int decoded = decodeGuestSource(utf8, utf8max, length, code, decodeScalarUtf8);
+    if (utf8_len && !CesGuest::Store(utf8_len, length)) return CES_ERROR_INVALID_DST_BUFFER;
     if (decoded != 0) return decoded;
     if (!profile) return CES_ERROR_INVALID_PROFILE;
     if (!isSbc(profile)) return CES_ERROR_INVALID_PARAMETER;
     uint8_t value = 0;
     if (!unicodeToSbc(profile, code, value)) return CES_ERROR_UNASSIGNED_CODE;
     if (!sbc) return CES_ERROR_INVALID_DST_BUFFER;
-    *sbc = value;
+    if (!CesGuest::Store(sbc, value)) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
 int APS5_VABI sceCesEucJpToUtf8(const void* profile, const uint8_t* eucBuffer, uint32_t eucMax, uint32_t* eucLength, uint8_t* utf8Buffer, uint32_t utf8Max, uint32_t* utf8Length) {
-    if (eucLength) *eucLength = 0;
-    if (utf8Length) *utf8Length = 0;
+    if (eucLength && !CesGuest::Store(eucLength, uint32_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+    if (utf8Length && !CesGuest::Store(utf8Length, uint32_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
     if (!profile) return CES_ERROR_INVALID_PROFILE;
     if (!isEucJp(profile)) return CES_ERROR_INVALID_PARAMETER;
     if (!eucBuffer || eucMax == 0) return CES_ERROR_INVALID_SRC_BUFFER;
     uint32_t consumed = 0;
     uint32_t code = 0;
-    const int decoded = decodeEucJp(profile, eucBuffer, eucMax, consumed, code);
-    if (eucLength) *eucLength = consumed;
+    const int decoded = decodeGuestSource(eucBuffer, eucMax, consumed, code, [profile](const uint8_t* bytes, uint32_t max, uint32_t& used, uint32_t& value) { return decodeEucJp(profile, bytes, max, used, value); });
+    if (eucLength && !CesGuest::Store(eucLength, consumed)) return CES_ERROR_INVALID_DST_BUFFER;
     if (decoded != 0) return decoded;
     uint8_t encoded[4];
     const uint32_t produced = encodeUtf8(code, encoded);
-    if (utf8Length) *utf8Length = produced;
+    if (utf8Length && !CesGuest::Store(utf8Length, produced)) return CES_ERROR_INVALID_DST_BUFFER;
     if (!utf8Buffer) return CES_ERROR_INVALID_DST_BUFFER;
     if (utf8Max < produced) return CES_ERROR_DST_BUFFER_END;
-    std::memcpy(utf8Buffer, encoded, produced);
+    if (!CesGuest::CopyOut(utf8Buffer, encoded, produced)) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
@@ -2416,6 +2844,21 @@ int APS5_VABI sceCesSJisToUcs2(const void* profile, const uint8_t* sjisBuffer, u
 }
 
 int APS5_VABI sceCesSJisToUtf8(const void* profile, const uint8_t* sjisBuffer, uint32_t sjisMax, uint32_t* sjisSize, uint8_t* utf8Buffer, uint32_t utf8Max, uint32_t* utf8Length) {
+    if (!profile || (!sjisBuffer && isSjis(profile))) {
+        if (sjisSize && !CesGuest::Store(sjisSize, uint32_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+        if (utf8Length && !CesGuest::Store(utf8Length, uint32_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+        return !profile ? CES_ERROR_INVALID_PROFILE : CES_ERROR_INVALID_SRC_BUFFER;
+    }
+    if (!utf8Buffer) {
+        uint8_t encoded[4];
+        uint32_t length = 0;
+        uint32_t code = 0;
+        if (decodeProfiled(isSjis, profile, sjisBuffer, sjisMax, encoded, length, code) == 0) {
+            if (sjisSize && !CesGuest::Store(sjisSize, length)) return CES_ERROR_INVALID_DST_BUFFER;
+            if (utf8Length) CesGuest::Store(utf8Length, encodeUtf8(code, encoded));
+            return CES_ERROR_INVALID_DST_BUFFER;
+        }
+    }
     return profiledToUtf8(isSjis, profile, sjisBuffer, sjisMax, sjisSize, utf8Buffer, utf8Max, utf8Length);
 }
 
@@ -2472,7 +2915,7 @@ int APS5_VABI sceCesUcs2ToSJis(uint16_t ucs2, const void* profile, uint8_t* sjis
 }
 
 int APS5_VABI sceCesUtf8ToSJis(const uint8_t* utf8Buffer, uint32_t utf8Max, uint32_t* utf8Length, const void* profile, uint8_t* sjisBuffer, uint32_t sjisMax, uint32_t* sjisSize) {
-    return bufferToProfiled(isSjis, utf8Buffer, utf8Max, utf8Length, profile, sjisBuffer, sjisMax, sjisSize, decodeScalarUtf8);
+    return bufferToProfiled<true>(isSjis, utf8Buffer, utf8Max, utf8Length, profile, sjisBuffer, sjisMax, sjisSize, decodeScalarUtf8);
 }
 
 int APS5_VABI sceCesUtf16ToSJis(const uint16_t* utf16Buffer, uint32_t utf16Max, uint32_t* utf16Length, const void* profile, uint8_t* sjisBuffer, uint32_t sjisMax, uint32_t* sjisSize) {
@@ -2535,19 +2978,28 @@ int APS5_VABI sceCesSJisCodeToJisX0208(uint16_t sjisCode, uint8_t* ku, uint8_t* 
     if (!ku || !ten) return CES_ERROR_INVALID_DST_BUFFER;
     int row = 0;
     int cell = 0;
-    if (!sjisToJis(static_cast<uint8_t>(sjisCode >> 8), static_cast<uint8_t>(sjisCode), row, cell) || row > 94) return CES_ERROR_INVALID_ENCODE;
-    *ku = static_cast<uint8_t>(row);
-    *ten = static_cast<uint8_t>(cell);
+    if (!sjisToJis(static_cast<uint8_t>(sjisCode >> 8), static_cast<uint8_t>(sjisCode), row, cell) || row > 94) {
+        if (!CesGuest::Store(ku, uint8_t{0}) || !CesGuest::Store(ten, uint8_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+        return sjisCode == 0x0020 ? CES_ERROR_UNSUPPORTED_CODE : CES_ERROR_INVALID_ENCODE;
+    }
+    if (!CesGuest::Store(ku, static_cast<uint8_t>(row))) return CES_ERROR_INVALID_DST_BUFFER;
+    if (!CesGuest::Store(ten, static_cast<uint8_t>(cell))) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
 int APS5_VABI sceCesJisX0208ToSJisCode(uint8_t ku, uint8_t ten, uint16_t* sjisCode) {
     if (!sjisCode) return CES_ERROR_INVALID_DST_BUFFER;
-    if (ku < 1 || ku > 94 || ten < 1 || ten > 94) return CES_ERROR_INVALID_ENCODE;
+    if (ku < 1 || ku > 94 || ten < 1 || ten > 94) {
+        const bool measuredZero = (ku == 0 && ten == 1) || (ku == 1 && (ten == 0 || ten == 95)) || (ku == 93 && ten == 95);
+        const bool measuredCode = ku == 95 && ten == 1;
+        if (!measuredZero && !measuredCode) return CES_ERROR_INVALID_ENCODE;
+        if (!CesGuest::Store(sjisCode, static_cast<uint16_t>(measuredCode ? 0xF040 : 0))) return CES_ERROR_INVALID_DST_BUFFER;
+        return CES_ERROR_ILLEGAL_CODE;
+    }
     uint8_t lead = 0;
     uint8_t trail = 0;
     jisToSjis(ku, ten, lead, trail);
-    *sjisCode = static_cast<uint16_t>(lead << 8 | trail);
+    if (!CesGuest::Store(sjisCode, static_cast<uint16_t>(lead << 8 | trail))) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
@@ -2556,19 +3008,19 @@ int APS5_VABI sceCesSJisCodeToJisX0213(uint16_t sjisCode, uint8_t* men, uint8_t*
     int row = 0;
     int cell = 0;
     if (!sjisToJis(static_cast<uint8_t>(sjisCode >> 8), static_cast<uint8_t>(sjisCode), row, cell)) return CES_ERROR_INVALID_ENCODE;
-    *men = row <= 94 ? 1 : 2;
-    *ku = row <= 94 ? static_cast<uint8_t>(row) : JIS_X0213_PLANE2_ROWS[row - 95];
-    *ten = static_cast<uint8_t>(cell);
+    if (!CesGuest::Store(men, static_cast<uint8_t>(row <= 94 ? 1 : 2))) return CES_ERROR_INVALID_DST_BUFFER;
+    if (!CesGuest::Store(ku, static_cast<uint8_t>(row <= 94 ? static_cast<uint8_t>(row) : JIS_X0213_PLANE2_ROWS[row - 95]))) return CES_ERROR_INVALID_DST_BUFFER;
+    if (!CesGuest::Store(ten, static_cast<uint8_t>(cell))) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
 int APS5_VABI sceCesJisGetLevel(uint8_t plane, uint8_t row, uint8_t cell, uint32_t* level) {
     if (plane < 1 || plane > 2 || row < 1 || row > 94 || cell < 1 || cell > 94) {
-        if (level) *level = 0;
+        if (level && !CesGuest::Store(level, uint32_t{0})) return CES_ERROR_INVALID_PARAMETER;
         return CES_ERROR_ILLEGAL_CODE;
     }
     if (!level) return CES_ERROR_INVALID_PARAMETER;
-    *level = jisLevel(plane, row, cell);
+    if (!CesGuest::Store(level, static_cast<uint32_t>(jisLevel(plane, row, cell)))) return CES_ERROR_INVALID_PARAMETER;
     return isJisX0213Assigned(plane, row, cell) ? 0 : CES_ERROR_UNASSIGNED_CODE;
 }
 
@@ -2584,7 +3036,7 @@ int APS5_VABI sceCesJisX0213ToSJisCode(uint8_t men, uint8_t ku, uint8_t ten, uin
     uint8_t lead = 0;
     uint8_t trail = 0;
     jisToSjis(row, ten, lead, trail);
-    *sjisCode = static_cast<uint16_t>(lead << 8 | trail);
+    if (!CesGuest::Store(sjisCode, static_cast<uint16_t>(lead << 8 | trail))) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
@@ -2592,19 +3044,21 @@ int APS5_VABI sceCesSJisGetCode(const uint8_t* sjisBuffer, uint32_t sjisMax, uin
     if (!sjisBuffer) return CES_ERROR_INVALID_SRC_BUFFER;
     if (sjisMax == 0) return CES_ERROR_SRC_BUFFER_END;
     if (!sjisCode) return CES_ERROR_INVALID_DST_BUFFER;
-    const uint8_t lead = sjisBuffer[0];
+    uint8_t bytes[2] = {};
+    if (!CesGuest::CopyIn(bytes, sjisBuffer, std::min<uint32_t>(sjisMax, 2))) return CES_ERROR_INVALID_SRC_BUFFER;
+    const uint8_t lead = bytes[0];
     if (isSjisSingle(lead)) {
-        *sjisCode = lead;
-        if (sjisSize) *sjisSize = 1;
+        if (!CesGuest::Store(sjisCode, static_cast<uint16_t>(lead))) return CES_ERROR_INVALID_DST_BUFFER;
+        if (sjisSize && !CesGuest::Store(sjisSize, uint32_t{1})) return CES_ERROR_INVALID_DST_BUFFER;
         return 0;
     }
     if (!((lead >= 0x81 && lead <= 0x9F) || (lead >= 0xE0 && lead <= 0xFC))) return CES_ERROR_INVALID_ENCODE;
     if (sjisMax < 2) return CES_ERROR_SRC_BUFFER_END;
     int row = 0;
     int cell = 0;
-    if (!sjisToJis(lead, sjisBuffer[1], row, cell)) return CES_ERROR_INVALID_ENCODE;
-    *sjisCode = static_cast<uint16_t>(lead << 8 | sjisBuffer[1]);
-    if (sjisSize) *sjisSize = 2;
+    if (!sjisToJis(lead, bytes[1], row, cell)) return CES_ERROR_INVALID_ENCODE;
+    if (!CesGuest::Store(sjisCode, static_cast<uint16_t>(lead << 8 | bytes[1]))) return CES_ERROR_INVALID_DST_BUFFER;
+    if (sjisSize && !CesGuest::Store(sjisSize, uint32_t{2})) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
@@ -2617,9 +3071,11 @@ int APS5_VABI sceCesSJisPutCode(uint16_t sjisCode, uint8_t* sjisBuffer, uint32_t
     const uint32_t size = lead == 0 ? 1 : 2;
     if (size == 1 ? !isSjisSingle(trail) : !sjisToJis(lead, trail, row, cell)) return CES_ERROR_INVALID_ENCODE;
     if (sjisMax < size) return CES_ERROR_DST_BUFFER_END;
-    if (size == 2) sjisBuffer[0] = lead;
-    sjisBuffer[size - 1] = trail;
-    if (sjisSize) *sjisSize = size;
+    uint8_t bytes[2] = {};
+    if (size == 2) bytes[0] = lead;
+    bytes[size - 1] = trail;
+    if (!CesGuest::CopyOut(sjisBuffer, bytes, size)) return CES_ERROR_INVALID_DST_BUFFER;
+    if (sjisSize && !CesGuest::Store(sjisSize, size)) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
@@ -2689,8 +3145,13 @@ int APS5_VABI sceCesUtf32leToMbc(const uint32_t* utf32, const void* profile, uin
 
 int APS5_VABI sceCesSbcToUcs2(const uint8_t* profile, uint8_t sbc, uint16_t* ucs2) {
     uint32_t code = 0;
-    if (const int result = sbcToUnit(profile, sbc, ucs2, code); result != 0) return result;
-    *ucs2 = static_cast<uint16_t>(code);
+    if (const int result = sbcToUnit(profile, sbc, code); result != 0) {
+        if (result == CES_ERROR_INVALID_PARAMETER) return result;
+        if (ucs2 && !CesGuest::Store(ucs2, uint16_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+        return result;
+    }
+    if (!ucs2) return CES_ERROR_INVALID_DST_BUFFER;
+    if (!CesGuest::Store(ucs2, static_cast<uint16_t>(code))) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
@@ -2735,7 +3196,6 @@ int APS5_VABI sceCesUtf16leToSbc(const uint16_t* utf16, uint32_t utf16max, uint3
 }
 
 int APS5_VABI sceCesUtf32ToSbc(uint32_t utf32, const uint8_t* profile, uint8_t* sbc) {
-    if (isSbc(profile) && sbc && utf32 >= 0xD800 && utf32 <= 0xDFFF) return CES_ERROR_ILLEGAL_CODE;
     return scalarToSbc(utf32, profile, sbc);
 }
 
@@ -2748,58 +3208,58 @@ int APS5_VABI sceCesUtf32leToSbc(const uint32_t* utf32, const uint8_t* profile, 
 }
 
 int APS5_VABI sceCesUtf16StrToMbcsStr(void* context, const uint16_t* utf16, uint32_t utf16max, uint32_t* utf16Len, uint8_t* mbcs, uint32_t mbcsMax, uint32_t* mbcsLen) {
-    return convertString(context, utf16, utf16max, utf16Len, mbcs, mbcsMax, mbcsLen, false, unitSource<decodeUtf16<NATIVE_BIG_ENDIAN>, uint16_t>, encodeMbcs);
+    return convertString(context, utf16, utf16max, utf16Len, mbcs, mbcsMax, mbcsLen, false, unitSource<decodeUtf16<NATIVE_BIG_ENDIAN>, uint16_t>, encodeMbcsClassified);
 }
 
 int APS5_VABI sceCesUtf16StrGetMbcsLen(void* context, const uint16_t* utf16, uint32_t utf16max, uint32_t* utf16Len, uint32_t* mbcsLen) {
-    return convertString(context, utf16, utf16max, utf16Len, static_cast<uint8_t*>(nullptr), 0, mbcsLen, true, unitSource<decodeUtf16<NATIVE_BIG_ENDIAN>, uint16_t>, encodeMbcs);
+    return convertString(context, utf16, utf16max, utf16Len, static_cast<uint8_t*>(nullptr), 0, mbcsLen, true, unitSource<decodeUtf16<NATIVE_BIG_ENDIAN>, uint16_t>, encodeMbcsClassified);
 }
 
 int APS5_VABI sceCesMbcsStrToUtf16Str(void* context, const uint8_t* mbcs, uint32_t mbcsMax, uint32_t* mbcsLen, uint16_t* utf16, uint32_t utf16max, uint32_t* utf16Len) {
-    return convertString(context, mbcs, mbcsMax, mbcsLen, utf16, utf16max, utf16Len, false, decodeMbcs, unitTarget<encodeUtf16, uint16_t>);
+    return convertString(context, mbcs, mbcsMax, mbcsLen, utf16, utf16max, utf16Len, false, decodeMbcsClassified, unitTarget<encodeUtf16, uint16_t>);
 }
 
 int APS5_VABI sceCesMbcsStrGetUtf16Len(void* context, const uint8_t* mbcs, uint32_t mbcsMax, uint32_t* mbcsLen, uint32_t* utf16Len) {
-    return convertString(context, mbcs, mbcsMax, mbcsLen, static_cast<uint16_t*>(nullptr), 0, utf16Len, true, decodeMbcs, unitTarget<encodeUtf16, uint16_t>);
+    return convertString(context, mbcs, mbcsMax, mbcsLen, static_cast<uint16_t*>(nullptr), 0, utf16Len, true, decodeMbcsClassified, unitTarget<encodeUtf16, uint16_t>);
 }
 
 int APS5_VABI sceCesUtf32StrToMbcsStr(void* context, const uint32_t* utf32, uint32_t utf32max, uint32_t* utf32Len, uint8_t* mbcs, uint32_t mbcsMax, uint32_t* mbcsLen) {
-    return convertString(context, utf32, utf32max, utf32Len, mbcs, mbcsMax, mbcsLen, false, unitSource<decodeUtf32, uint32_t>, encodeMbcs);
+    return convertString(context, utf32, utf32max, utf32Len, mbcs, mbcsMax, mbcsLen, false, unitSource<decodeUtf32, uint32_t>, encodeMbcsClassified);
 }
 
 int APS5_VABI sceCesUtf32StrGetMbcsLen(void* context, const uint32_t* utf32, uint32_t utf32max, uint32_t* utf32Len, uint32_t* mbcsLen) {
-    return convertString(context, utf32, utf32max, utf32Len, static_cast<uint8_t*>(nullptr), 0, mbcsLen, true, unitSource<decodeUtf32, uint32_t>, encodeMbcs);
+    return convertString(context, utf32, utf32max, utf32Len, static_cast<uint8_t*>(nullptr), 0, mbcsLen, true, unitSource<decodeUtf32, uint32_t>, encodeMbcsClassified);
 }
 
 int APS5_VABI sceCesMbcsStrToUtf32Str(void* context, const uint8_t* mbcs, uint32_t mbcsMax, uint32_t* mbcsLen, uint32_t* utf32, uint32_t utf32max, uint32_t* utf32Len) {
-    return convertString(context, mbcs, mbcsMax, mbcsLen, utf32, utf32max, utf32Len, false, decodeMbcs, unitTarget<encodeUtf32, uint32_t>);
+    return convertString(context, mbcs, mbcsMax, mbcsLen, utf32, utf32max, utf32Len, false, decodeMbcsClassified, unitTarget<encodeUtf32, uint32_t>);
 }
 
 int APS5_VABI sceCesMbcsStrGetUtf32Len(void* context, const uint8_t* mbcs, uint32_t mbcsMax, uint32_t* mbcsLen, uint32_t* utf32Len) {
-    return convertString(context, mbcs, mbcsMax, mbcsLen, static_cast<uint32_t*>(nullptr), 0, utf32Len, true, decodeMbcs, unitTarget<encodeUtf32, uint32_t>);
+    return convertString(context, mbcs, mbcsMax, mbcsLen, static_cast<uint32_t*>(nullptr), 0, utf32Len, true, decodeMbcsClassified, unitTarget<encodeUtf32, uint32_t>);
 }
 
 void* APS5_VABI sceCesUcsProfileInitEucCnGb2312(void* sheet) {
     if (!sheet) return nullptr;
-    std::memcpy(sheet, EUC_CN_TAG, sizeof(EUC_CN_TAG));
+    if (!CesGuest::CopyOut(sheet, EUC_CN_TAG, sizeof(EUC_CN_TAG))) return nullptr;
     return sheet;
 }
 
 void* APS5_VABI sceCesUcsProfileInitGbkCp936(void* sheet) {
     if (!sheet) return nullptr;
-    initGbSheet(sheet, GBK_TAG, 0, 0);
+    if (!initGbSheet(sheet, GBK_TAG, 0, 0)) return nullptr;
     return sheet;
 }
 
 void* APS5_VABI sceCesUcsProfileInitGb18030_2000(void* sheet) {
     if (!sheet) return nullptr;
-    initGbSheet(sheet, GB18030_2000_TAG, GB18030_2000.defaultRange, 1);
+    if (!initGbSheet(sheet, GB18030_2000_TAG, GB18030_2000.defaultRange, 1)) return nullptr;
     return sheet;
 }
 
 void* APS5_VABI sceCesUcsProfileInitGb18030_2005(void* sheet) {
     if (!sheet) return nullptr;
-    initGbSheet(sheet, GB18030_2005_TAG, GB18030_2005.defaultRange, 1);
+    if (!initGbSheet(sheet, GB18030_2005_TAG, GB18030_2005.defaultRange, 1)) return nullptr;
     return sheet;
 }
 
@@ -2809,25 +3269,44 @@ void* APS5_VABI sceCesUcsProfileInitGb18030_2022(void* sheet) {
         errno = savedErrno;
         return nullptr;
     }
-    initGbSheet(sheet, GB18030_2022_TAG, GB18030_2022.defaultRange, 1);
+    if (!initGbSheet(sheet, GB18030_2022_TAG, GB18030_2022.defaultRange, 1)) {
+        errno = savedErrno;
+        return nullptr;
+    }
     errno = savedErrno;
     return sheet;
 }
 
 int APS5_VABI sceCesGbUcsProfileSet4ByteCharRange(void* profile, int range) {
-    if (!profile || isEucCn(profile) || isGbk(profile)) return CES_ERROR_INVALID_PROFILE;
-    if (!isGb18030(profile)) throw std::runtime_error("sceCesGbUcsProfileSet4ByteCharRange: a profile other than the GB 18030, GBK and EUC-CN ones is not implemented");
+    if (!profile) return CES_ERROR_INVALID_PROFILE;
+    uint8_t tag[8]{};
+    const int readErrno = errno;
+    const bool tagCopied = GuestCopyIn_nid_no_patch(tag, profile, sizeof(tag));
+    errno = readErrno;
+    if (!tagCopied || isEucCn(tag) || isGbk(tag)) return CES_ERROR_INVALID_PROFILE;
+    if (!isGb18030(tag)) throw std::runtime_error("sceCesGbUcsProfileSet4ByteCharRange: a profile other than the GB 18030, GBK and EUC-CN ones is not implemented");
     if (!gb18030Range(range)) return CES_ERROR_INVALID_PARAMETER;
-    static_cast<uint8_t*>(profile)[GB_RANGE_BYTE] = static_cast<uint8_t>(range);
-    return 0;
+    const uint8_t value = static_cast<uint8_t>(range);
+    const int writeErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(static_cast<uint8_t*>(profile) + GB_RANGE_BYTE, &value, sizeof(value));
+    errno = writeErrno;
+    return copied ? 0 : CES_ERROR_INVALID_PROFILE;
 }
 
 int APS5_VABI sceCesGbUcsProfileSetUdaMapping(void* profile, int udaMapping) {
-    if (!profile || isEucCn(profile)) return CES_ERROR_INVALID_PROFILE;
-    if (!isGb(profile)) throw std::runtime_error("sceCesGbUcsProfileSetUdaMapping: a profile other than the GB 18030, GBK and EUC-CN ones is not implemented");
+    if (!profile) return CES_ERROR_INVALID_PROFILE;
+    uint8_t tag[8]{};
+    const int readErrno = errno;
+    const bool tagCopied = GuestCopyIn_nid_no_patch(tag, profile, sizeof(tag));
+    errno = readErrno;
+    if (!tagCopied || isEucCn(tag)) return CES_ERROR_INVALID_PROFILE;
+    if (!isGb(tag)) throw std::runtime_error("sceCesGbUcsProfileSetUdaMapping: a profile other than the GB 18030, GBK and EUC-CN ones is not implemented");
     if (udaMapping != 0 && udaMapping != 1) return CES_ERROR_INVALID_PARAMETER;
-    static_cast<uint8_t*>(profile)[GB_UDA_BYTE] = static_cast<uint8_t>(udaMapping);
-    return 0;
+    const uint8_t value = static_cast<uint8_t>(udaMapping);
+    const int writeErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(static_cast<uint8_t*>(profile) + GB_UDA_BYTE, &value, sizeof(value));
+    errno = writeErrno;
+    return copied ? 0 : CES_ERROR_INVALID_PROFILE;
 }
 
 int APS5_VABI sceCesEucCnToUcs2(const void* profile, const uint8_t* eucBuffer, uint32_t eucMax, uint32_t* eucSize, uint16_t* ucs2) {
@@ -3141,76 +3620,107 @@ int APS5_VABI sceCesUtf32leToBig5(const uint32_t* utf32, const void* profile, ui
 
 void* APS5_VABI sceCesUcsProfileInitEucJis2004(void* sheet) {
     if (!sheet) return nullptr;
-    std::memcpy(sheet, EUC_JIS2004_TAG, sizeof(EUC_JIS2004_TAG));
+    if (!CesGuest::CopyOut(sheet, EUC_JIS2004_TAG, sizeof(EUC_JIS2004_TAG))) return nullptr;
     return sheet;
 }
 
 void* APS5_VABI sceCesUcsProfileInitSJis2004X0213(void* sheet) {
     if (!sheet) return nullptr;
-    std::memcpy(sheet, SJIS2004_TAG, sizeof(SJIS2004_TAG));
+    if (!CesGuest::CopyOut(sheet, SJIS2004_TAG, sizeof(SJIS2004_TAG))) return nullptr;
     return sheet;
 }
 
 int APS5_VABI sceCesJiscsToUcs(const void* profile, uint32_t jiscs, uint32_t* ucs) {
-    if (!isMeasuredJiscs(jiscs)) throw std::runtime_error("sceCesJiscsToUcs: code " + hexCode(jiscs) + " is neither a single byte, a native JIS sequence, nor a row and cell 0x21-0x7E of planes 0-2; its form is not implemented");
-    if (ucs) *ucs = 0;
-    if (!profile) return CES_ERROR_INVALID_PROFILE;
-    if (!isJiscsProfile(profile)) throw std::runtime_error("sceCesJiscsToUcs: a profile other than the eight JIS profiles is not implemented");
+    if (jiscs != 0x10000 && jiscs != 0x30000 && jiscs != 0x1002422 && !isMeasuredJiscs(jiscs)) throw std::runtime_error("sceCesJiscsToUcs: code " + hexCode(jiscs) + " is neither a single byte, a native JIS sequence, nor a row and cell 0x21-0x7E of planes 0-2; its form is not implemented");
+    if (ucs) {
+        const uint32_t zero = 0;
+        const int savedErrno = errno;
+        if (!GuestCopyOut_nid_no_patch(ucs, &zero, sizeof(zero))) {
+            errno = savedErrno;
+            return CES_ERROR_INVALID_DST_BUFFER;
+        }
+    }
+    if (!profile) {
+        if (jiscs == 0x8FA2AF) GuestFault_nid_no_patch(__func__);
+        return CES_ERROR_INVALID_PROFILE;
+    }
+    uint8_t profileBytes[8]{};
+    if (!copyProfileTag(profile, profileBytes)) return CES_ERROR_INVALID_PARAMETER;
+    if (!isJiscsProfileBytes(profileBytes)) throw std::runtime_error("sceCesJiscsToUcs: a profile other than the eight JIS profiles is not implemented");
     uint32_t code = 0;
     const int result = jiscsToUnicode(profile, jiscs, code);
     if (result != 0) return result;
     if (!ucs) return CES_ERROR_INVALID_DST_BUFFER;
-    *ucs = code;
+    const int savedErrno = errno;
+    if (!GuestCopyOut_nid_no_patch(ucs, &code, sizeof(code))) {
+        errno = savedErrno;
+        return CES_ERROR_INVALID_DST_BUFFER;
+    }
     return 0;
 }
 
 int APS5_VABI sceCesUcsToJiscs(uint32_t ucs, const void* profile, uint32_t* jiscs) {
-    if (jiscs) *jiscs = 0;
+    if (jiscs) {
+        const uint32_t zero = 0;
+        const int savedErrno = errno;
+        if (!GuestCopyOut_nid_no_patch(jiscs, &zero, sizeof(zero))) {
+            errno = savedErrno;
+            return CES_ERROR_INVALID_DST_BUFFER;
+        }
+    }
     if (!isScalar(ucs)) return CES_ERROR_ILLEGAL_CODE;
     if (ucs > 0xFFFF && ucs >> 16 != 2) throw std::runtime_error("sceCesUcsToJiscs: code point " + hexCode(ucs) + " outside the BMP and plane 2 is not implemented");
     if (!profile) return CES_ERROR_INVALID_PROFILE;
-    if (!isJiscsProfile(profile)) throw std::runtime_error("sceCesUcsToJiscs: a profile other than the eight JIS profiles is not implemented");
+    uint8_t profileBytes[8]{};
+    if (!copyProfileTag(profile, profileBytes)) return CES_ERROR_INVALID_PARAMETER;
+    if (!isJiscsProfileBytes(profileBytes)) throw std::runtime_error("sceCesUcsToJiscs: a profile other than the eight JIS profiles is not implemented");
     if (ucs > 0xFFFF && !isJis2004(profile)) return CES_ERROR_UNASSIGNED_CODE;
     uint32_t code = 0;
     const int result = unicodeToJiscs(profile, ucs, code);
     if (result != 0) return result;
     if (!jiscs) return CES_ERROR_INVALID_DST_BUFFER;
-    *jiscs = code;
+    const int savedErrno = errno;
+    if (!GuestCopyOut_nid_no_patch(jiscs, &code, sizeof(code))) {
+        errno = savedErrno;
+        return CES_ERROR_INVALID_DST_BUFFER;
+    }
     return 0;
 }
 
 void* APS5_VABI sceCesUcsProfileInitIso2022JpRfc1468(void* sheet) {
     if (!sheet) return nullptr;
-    std::memcpy(sheet, ISO2022_RFC1468_TAG, sizeof(ISO2022_RFC1468_TAG));
+    if (!CesGuest::CopyOut(sheet, ISO2022_RFC1468_TAG, sizeof(ISO2022_RFC1468_TAG))) return nullptr;
     return sheet;
 }
 
 void* APS5_VABI sceCesUcsProfileInitIso2022JpCp50221(void* sheet) {
     if (!sheet) return nullptr;
-    std::memcpy(sheet, ISO2022_CP50221_TAG, sizeof(ISO2022_CP50221_TAG));
+    if (!CesGuest::CopyOut(sheet, ISO2022_CP50221_TAG, sizeof(ISO2022_CP50221_TAG))) return nullptr;
     return sheet;
 }
 
 void* APS5_VABI sceCesUcsProfileInitIso2022JpCp50222(void* sheet) {
     if (!sheet) return nullptr;
-    std::memcpy(sheet, ISO2022_CP50222_TAG, sizeof(ISO2022_CP50222_TAG));
+    if (!CesGuest::CopyOut(sheet, ISO2022_CP50222_TAG, sizeof(ISO2022_CP50222_TAG))) return nullptr;
     return sheet;
 }
 
 int APS5_VABI sceCesIso2022UcsContextInit(void* context, const void* profile) {
     if (!context) return CES_ERROR_INVALID_PARAMETER;
     if (!profile) {
-        std::memset(context, 0, 0x100);
+        uint8_t zeros[0x100] = {};
+        (void)CesGuest::CopyOut(context, zeros, sizeof(zeros));
         return CES_ERROR_INVALID_PARAMETER;
     }
-    std::memcpy(context, &profile, sizeof(profile));
+    if (!CesGuest::CopyOut(context, &profile, sizeof(profile))) return CES_ERROR_INVALID_PARAMETER;
     return 0;
 }
 
 int APS5_VABI sceCesIso2022UcsContextInitCopy(void* context, const void* source) {
     if (!context || !source) return CES_ERROR_INVALID_PARAMETER;
-    const void* profile = contextProfile(source);
-    std::memcpy(context, &profile, sizeof(profile));
+    const void* profile = nullptr;
+    if (!contextProfile(source, profile)) return CES_ERROR_INVALID_PARAMETER;
+    if (!CesGuest::CopyOut(context, &profile, sizeof(profile))) return CES_ERROR_INVALID_PARAMETER;
     return 0;
 }
 

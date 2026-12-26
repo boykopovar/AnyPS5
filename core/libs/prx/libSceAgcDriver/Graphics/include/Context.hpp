@@ -7,9 +7,13 @@
 #include <mutex>
 #include <vulkan/vulkan.h>
 #include "prx/libc/include/PrimedSharedMutex.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MemoryBudget.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MemoryPolicy.hpp"
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <optional>
 #include <cstdio>
 #include <functional>
 #include <memory>
@@ -18,7 +22,12 @@
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
+
+namespace AgcDriver {
+class CompileMemory;
+}
 
 namespace AgcDriver::Graphics {
 
@@ -31,7 +40,11 @@ class RenderCache;
 class DrawQueue;
 class GraphicsPipelineCache;
 class Recorder;
+class StorageImageFormatCache;
+class CommandState;
 class DescriptorCache;
+class BindlessTable;
+class TextureService;
 class SamplerCache;
 class ShaderResources;
 class PlaceholderImages;
@@ -51,6 +64,46 @@ private:
     mutable PrimedSharedMutex mutex;
 };
 
+struct OverBudgetReclaimScope {
+    struct State {
+        bool active = false;
+        bool exhausted = false;
+        bool skipped = false;
+        VkPhysicalDevice physical = VK_NULL_HANDLE;
+        std::uint32_t heap = 0;
+        VkDeviceSize budget = 0;
+        VkDeviceSize usage = 0;
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{};
+        std::uint64_t generation = 0;
+    };
+
+    static std::atomic<std::uint64_t>& Generation() noexcept;
+
+    static State& Current() noexcept;
+
+    static void Invalidate() noexcept {
+        Generation().fetch_add(1, std::memory_order_release);
+        Current().exhausted = false;
+    }
+
+    static void MarkSkipped() noexcept {
+        auto& state = Current();
+        if (state.active) state.skipped = true;
+    }
+
+    State previous;
+
+    OverBudgetReclaimScope() noexcept : previous(Current()) {
+        auto& state = Current();
+        state = {};
+        state.active = true;
+    }
+
+    ~OverBudgetReclaimScope() noexcept {
+        Current() = previous;
+    }
+};
+
 inline void Require(bool condition, const std::string& reason) {
     if (!condition) throw std::runtime_error("AGC graphics: " + reason);
 }
@@ -60,6 +113,13 @@ inline std::function<void()>& DeviceLostHook() {
     return hook;
 }
 
+inline std::mutex& DeviceLostMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+void SetDeviceLostHook(std::function<void()> hook);
+
 inline const void*& DeviceLostOwner() {
     static const void* owner = nullptr;
     return owner;
@@ -67,12 +127,28 @@ inline const void*& DeviceLostOwner() {
 
 inline void ReportDeviceLost() {
     static std::atomic<bool> reported{false};
-    if (DeviceLostHook() && !reported.exchange(true)) DeviceLostHook()();
+    if (reported.load()) return;
+    const std::unique_lock lock(DeviceLostMutex(), std::try_to_lock);
+    if (lock && DeviceLostHook() && !reported.exchange(true)) DeviceLostHook()();
 }
+
+class VulkanCallError : public std::runtime_error {
+public:
+    VulkanCallError(VkResult result, const char* operation)
+        : std::runtime_error(std::string("AGC graphics: ") + operation + ": Vulkan result " + std::to_string(result)), result(result) {}
+
+    bool AllocationFailed() const {
+        return result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY ||
+            result == VK_ERROR_TOO_MANY_OBJECTS;
+    }
+
+private:
+    VkResult result;
+};
 
 inline void Check(VkResult result, const char* operation) {
     if (result == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
-    if (result != VK_SUCCESS) throw std::runtime_error(std::string("AGC graphics: ") + operation + ": Vulkan result " + std::to_string(result));
+    if (result != VK_SUCCESS) throw VulkanCallError(result, operation);
 }
 
 inline VkShaderModule CreateShaderModule(PFN_vkCreateShaderModule create, VkDevice device, bool graphicsPipelineLibrary, const std::uint32_t* code, std::size_t bytes, const char* operation) {
@@ -99,6 +175,43 @@ struct BdaUnalignedAccess : std::runtime_error {
     std::uint32_t instruction;
 };
 
+void TrackedCommandOutsideCommandState();
+
+class FunctionName {
+public:
+    consteval FunctionName(const char* name) : value(name) {
+        constexpr std::array<std::string_view, 33> tracked{
+            "vkCmdBindPipeline", "vkCmdSetViewport", "vkCmdSetViewportWithCount", "vkCmdSetViewportWithCountEXT",
+            "vkCmdSetScissor", "vkCmdSetScissorWithCount", "vkCmdSetScissorWithCountEXT", "vkCmdSetColorWriteMaskEXT", "vkCmdSetDepthBias",
+            "vkCmdSetDepthBias2EXT", "vkCmdSetDepthBounds", "vkCmdSetCullMode", "vkCmdSetCullModeEXT",
+            "vkCmdSetFrontFace", "vkCmdSetFrontFaceEXT", "vkCmdSetDepthTestEnable", "vkCmdSetDepthTestEnableEXT",
+            "vkCmdSetDepthWriteEnable", "vkCmdSetDepthWriteEnableEXT", "vkCmdSetDepthCompareOp", "vkCmdSetDepthCompareOpEXT",
+            "vkCmdSetDepthBoundsTestEnable", "vkCmdSetDepthBoundsTestEnableEXT", "vkCmdSetStencilTestEnable", "vkCmdSetStencilTestEnableEXT",
+            "vkCmdSetStencilOp", "vkCmdSetStencilOpEXT", "vkCmdSetStencilCompareMask", "vkCmdSetStencilWriteMask",
+            "vkCmdSetStencilReference", "vkCmdBindShadersEXT", "vkCmdExecuteCommands", "vkCmdSetDepthBiasEnableEXT"};
+        for (const auto entry : tracked) {
+            if (entry == name) TrackedCommandOutsideCommandState();
+        }
+    }
+    constexpr const char* Value() const { return value; }
+
+private:
+    const char* value;
+};
+
+template<typename TFunction>
+class TrackedFunction {
+public:
+    TrackedFunction& operator=(TFunction bound) {
+        function = bound;
+        return *this;
+    }
+
+private:
+    friend struct Context;
+    TFunction function = nullptr;
+};
+
 // Device entry points resolved once per device (VulkanDevice's State fills it after setup): the
 // loader's vkGetDeviceProcAddr is a name lookup under its global mutex per call, paid at every
 // record site otherwise. Null members (tests, APS5_NO_PROC_TABLE=1) resolve per call (Resolved).
@@ -107,7 +220,8 @@ struct DeviceFunctions {
     PFN_vkCmdCopyBuffer cmdCopyBuffer = nullptr;
     PFN_vkCmdUpdateBuffer cmdUpdateBuffer = nullptr;
     PFN_vkCmdFillBuffer cmdFillBuffer = nullptr;
-    PFN_vkCmdBindPipeline cmdBindPipeline = nullptr;
+    TrackedFunction<PFN_vkCmdBindPipeline> cmdBindPipeline;
+    TrackedFunction<PFN_vkCmdExecuteCommands> cmdExecuteCommands;
     PFN_vkCmdBindDescriptorSets cmdBindDescriptorSets = nullptr;
     PFN_vkCmdPushConstants cmdPushConstants = nullptr;
     PFN_vkCmdDispatch cmdDispatch = nullptr;
@@ -116,22 +230,24 @@ struct DeviceFunctions {
     PFN_vkCmdEndRenderPass cmdEndRenderPass = nullptr;
     PFN_vkCmdBeginRenderingKHR cmdBeginRendering = nullptr;
     PFN_vkCmdEndRenderingKHR cmdEndRendering = nullptr;
-    PFN_vkCmdSetViewport cmdSetViewport = nullptr;
-    PFN_vkCmdSetScissor cmdSetScissor = nullptr;
-    PFN_vkCmdSetColorWriteMaskEXT cmdSetColorWriteMask = nullptr;
-    PFN_vkCmdSetDepthBounds cmdSetDepthBounds = nullptr;
-    PFN_vkCmdSetDepthBias cmdSetDepthBias = nullptr;
-    PFN_vkCmdSetCullModeEXT cmdSetCullMode = nullptr;
-    PFN_vkCmdSetFrontFaceEXT cmdSetFrontFace = nullptr;
-    PFN_vkCmdSetDepthTestEnableEXT cmdSetDepthTestEnable = nullptr;
-    PFN_vkCmdSetDepthWriteEnableEXT cmdSetDepthWriteEnable = nullptr;
-    PFN_vkCmdSetDepthCompareOpEXT cmdSetDepthCompareOp = nullptr;
-    PFN_vkCmdSetDepthBoundsTestEnableEXT cmdSetDepthBoundsTestEnable = nullptr;
-    PFN_vkCmdSetStencilTestEnableEXT cmdSetStencilTestEnable = nullptr;
-    PFN_vkCmdSetStencilOpEXT cmdSetStencilOp = nullptr;
-    PFN_vkCmdSetStencilCompareMask cmdSetStencilCompareMask = nullptr;
-    PFN_vkCmdSetStencilWriteMask cmdSetStencilWriteMask = nullptr;
-    PFN_vkCmdSetStencilReference cmdSetStencilReference = nullptr;
+    TrackedFunction<PFN_vkCmdSetViewport> cmdSetViewport;
+    TrackedFunction<PFN_vkCmdSetScissor> cmdSetScissor;
+    TrackedFunction<PFN_vkCmdSetColorWriteMaskEXT> cmdSetColorWriteMask;
+    TrackedFunction<PFN_vkCmdSetDepthBounds> cmdSetDepthBounds;
+    TrackedFunction<PFN_vkCmdSetDepthBias> cmdSetDepthBias;
+    TrackedFunction<PFN_vkCmdSetDepthBias2EXT> cmdSetDepthBias2;
+    TrackedFunction<PFN_vkCmdSetCullModeEXT> cmdSetCullMode;
+    TrackedFunction<PFN_vkCmdSetFrontFaceEXT> cmdSetFrontFace;
+    TrackedFunction<PFN_vkCmdSetDepthTestEnableEXT> cmdSetDepthTestEnable;
+    TrackedFunction<PFN_vkCmdSetDepthBiasEnableEXT> cmdSetDepthBiasEnable;
+    TrackedFunction<PFN_vkCmdSetDepthWriteEnableEXT> cmdSetDepthWriteEnable;
+    TrackedFunction<PFN_vkCmdSetDepthCompareOpEXT> cmdSetDepthCompareOp;
+    TrackedFunction<PFN_vkCmdSetDepthBoundsTestEnableEXT> cmdSetDepthBoundsTestEnable;
+    TrackedFunction<PFN_vkCmdSetStencilTestEnableEXT> cmdSetStencilTestEnable;
+    TrackedFunction<PFN_vkCmdSetStencilOpEXT> cmdSetStencilOp;
+    TrackedFunction<PFN_vkCmdSetStencilCompareMask> cmdSetStencilCompareMask;
+    TrackedFunction<PFN_vkCmdSetStencilWriteMask> cmdSetStencilWriteMask;
+    TrackedFunction<PFN_vkCmdSetStencilReference> cmdSetStencilReference;
     PFN_vkCmdBindVertexBuffers cmdBindVertexBuffers = nullptr;
     PFN_vkCmdBindIndexBuffer cmdBindIndexBuffer = nullptr;
     PFN_vkCmdDraw cmdDraw = nullptr;
@@ -144,6 +260,14 @@ struct DeviceFunctions {
     PFN_vkUpdateDescriptorSets updateDescriptorSets = nullptr;
     PFN_vkAllocateDescriptorSets allocateDescriptorSets = nullptr;
     PFN_vkGetFenceStatus getFenceStatus = nullptr;
+    PFN_vkCreateBuffer createBuffer = nullptr;
+    PFN_vkDestroyBuffer destroyBuffer = nullptr;
+    PFN_vkGetBufferMemoryRequirements getBufferMemoryRequirements = nullptr;
+    PFN_vkBindBufferMemory bindBufferMemory = nullptr;
+    PFN_vkAllocateMemory allocateMemory = nullptr;
+    PFN_vkFreeMemory freeMemory = nullptr;
+    PFN_vkMapMemory mapMemory = nullptr;
+    PFN_vkUnmapMemory unmapMemory = nullptr;
 };
 
 // Per-thread count of vkGetDeviceProcAddr lookups made through Context::Function (the [vk] line).
@@ -177,11 +301,11 @@ struct Context {
     TextureCache* textureCache = nullptr;
     VkPipelineCache pipelineCache = VK_NULL_HANDLE;
     bool depthClamp = false;
-    // Nonzero when VK_EXT_external_memory_host is enabled: the required host pointer alignment.
     VkDeviceSize hostImportAlignment = 0;
-    bool drawInputsInPlace = true;
-    bool discreteGpu = false;
-    bool integratedGpu = false;
+    mutable std::vector<std::pair<std::pair<VkFormat, std::uint32_t>, bool>> stencilShadowCopyProbes;
+    mutable std::vector<std::pair<std::pair<VkFormat, std::uint32_t>, bool>> depthSampleCopyProbes;
+    MemoryPolicy memoryPolicy{};
+    bool hostPointerImport = true;
     bool dmaBufImport = false;
     bool sparseBinding = false;
     bool sparseResidencyBuffer = false;
@@ -198,6 +322,9 @@ struct Context {
     std::mutex* settleQueueMutex = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties2 memoryProperties2 = nullptr;
     VkDeviceSize (*cacheReclaim)(VkDeviceSize bytes, bool newImage) = nullptr;
+    VkDeviceSize (*retainedImageReclaim)(const Context& context, VkDeviceSize bytes) = nullptr;
+    static constexpr std::chrono::milliseconds FruitlessReclaimPause{100};
+    std::shared_ptr<std::atomic<std::chrono::steady_clock::rep>> reclaimPausedUntil = std::make_shared<std::atomic<std::chrono::steady_clock::rep>>(0);
     RenderCache* renderCache = nullptr;
     DrawQueue* drawQueue = nullptr;
     GraphicsPipelineCache* graphicsPipelines = nullptr;
@@ -215,16 +342,25 @@ struct Context {
     bool occlusionQueryPrecise = false;
     bool depthBounds = false;
     bool depthBiasClamp = false;
+    bool depthClipEnable = false;
     bool dualSrcBlend = false;
     bool logicOp = false;
     bool samplerFilterMinmax = false;
+    bool samplerFilterMinmaxAcrossMips = false;
     bool samplerMirrorClampToEdge = false;
     bool nonSeamlessCubeMap = false;
+    bool borderColorSwizzle = false;
+    bool borderColorSwizzleFromImage = false;
     VkSampleCountFlags mergedCoverageSampleCounts = 0;
+    bool customBorderColor = false;
+    std::uint32_t maxCustomBorderColorSamplers = 0;
+    std::atomic<std::uint32_t>* customBorderColorSamplers = nullptr;
+    std::optional<std::uint64_t> borderColorTable;
     VkSampleCountFlags truncatedCoverageSampleCounts = 0;
     bool mixedAttachmentSamples = false;
     bool conservativeRasterization = false;
     bool meshWave32 = false;
+    bool pixelWave32 = false;
     VkBuffer emptyBuffer = VK_NULL_HANDLE;
     VkBuffer oversizedBuffer = VK_NULL_HANDLE;
     bool exactRobustLoads = false;
@@ -243,13 +379,18 @@ struct Context {
     bool partiallyBound = false;
     bool variableDescriptorCount = false;
     bool sampledImageUpdateAfterBind = false;
+    bool storageBufferUpdateAfterBind = false;
     std::uint32_t imageTableCapacity = 0;
     std::uint32_t samplerTableCapacity = 0;
     bool individuallyFreeDescriptorSets = false;
+    bool hostImportsInHeapUsage = false;
+    bool queryBatchesNeedFence = false;
     bool tessellationPipelineCache = true;
+    bool orderedInterlockEpilogs = false;
     bool imageTableUpdateAfterBind = false;
     bool samplerTableUpdateAfterBind = false;
     bool geometryShader = false;
+    bool multiViewport = false;
     bool largePoints = false;
     bool sampleRateShading = false;
     bool fillModeNonSolid = false;
@@ -262,10 +403,14 @@ struct Context {
     bool shaderCullDistance = false;
     bool nullDescriptors = false;
     bool bufferInt64Atomics = false;
+    VkDeviceAddress atomicLockTable = 0;
     const PlaceholderImages* placeholderImages = nullptr;
+    BindlessTable* bindlessTable = nullptr;
+    TextureService* textureService = nullptr;
     bool viewportIndexLayer = false;
     bool demoteToHelperInvocation = false;
     bool earlyFragmentSampleMaskTestBeforeSampleCounting = false;
+    bool staticSampleMaskStopsShading = true;
     bool fmaFloat16 = false;
     bool primitiveListRestart = false;
     bool imageViewMinLod = false;
@@ -274,11 +419,19 @@ struct Context {
     bool pipelineExecutableInfo = false;
     bool maintenance8 = false;
     bool pushDescriptors = false;
+    bool depthUploadImage = false;
     bool graphicsPipelineLibrary = false;
     bool pipelineLinkTimeOptimization = true;
     bool dynamicColorWriteMask = false;
+    bool dynamicDepthBiasEnable = false;
+    bool depthBiasControl = false;
+    bool depthBiasForceUnorm = false;
+    bool depthBiasFloat = false;
+    bool depthBiasExact = false;
     std::uint32_t srgbDecodeFormats = 0;
     std::uint32_t srgbCopyFormats = 0;
+    std::uint32_t scaledSampledFormats = 0;
+    std::uint32_t optionalSampledFormats = 0;
     bool provokingVertexLast = false;
     bool provokingVertexModePerPipeline = false;
     bool singlePassStorage = false;
@@ -287,6 +440,8 @@ struct Context {
     std::array<VkExtent2D, 4> sampleLocationGridSizes{};
     bool shaderStencilExport = false;
     PipelineCacheSynchronization* pipelineCacheSynchronization = nullptr;
+    CompileMemory* compileMemory = nullptr;
+    VkDriverId driverId = VK_DRIVER_ID_MAX_ENUM;
     bool shaderTerminateInvocation = false;
 
     PipelineCacheSynchronization::PipelineUseLock LockPipelineCacheForUse() const {
@@ -294,21 +449,40 @@ struct Context {
     }
     VertexInputCache* vertexInputs = nullptr;
     VertexBufferFormats* vertexFormats = nullptr;
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 imageFormatProperties2 = nullptr;
+    StorageImageFormatCache* storageImageFormats = nullptr;
+    bool imageViewFormatReinterpretation = true;
 
     template<typename TFunction>
-    TFunction Function(const char* name) const {
-        Require(deviceProc != nullptr, "missing Vulkan device function resolver");
-        ++DeviceProcLookups();
-        const auto function = reinterpret_cast<TFunction>(deviceProc(device, name));
-        if (function == nullptr) throw std::runtime_error(std::string("AGC graphics: missing Vulkan function: ") + name);
-        return function;
+    TFunction Function(FunctionName name) const {
+        return lookup<TFunction>(name.Value());
     }
 
     // The table's entry point, or a per-call lookup while the table is absent or lacks it.
     template<typename TFunction>
-    TFunction Resolved(TFunction DeviceFunctions::*member, const char* name) const {
+    TFunction Resolved(TFunction DeviceFunctions::*member, FunctionName name) const {
         if (functions != nullptr && functions->*member != nullptr) return functions->*member;
-        return Function<TFunction>(name);
+        return lookup<TFunction>(name.Value());
+    }
+
+    class ComputeBinder {
+    public:
+        void operator()(VkCommandBuffer commands, VkPipeline pipeline) const {
+            bind(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        }
+
+    private:
+        friend struct Context;
+        explicit ComputeBinder(PFN_vkCmdBindPipeline function) : bind(function) {}
+        PFN_vkCmdBindPipeline bind;
+    };
+
+    ComputeBinder ComputeBinding() const {
+        return ComputeBinder(tracked(&DeviceFunctions::cmdBindPipeline, "vkCmdBindPipeline"));
+    }
+
+    void BindComputePipeline(VkCommandBuffer commands, VkPipeline pipeline) const {
+        ComputeBinding()(commands, pipeline);
     }
 
     std::uint32_t MemoryType(std::uint32_t mask, VkMemoryPropertyFlags flags) const {
@@ -330,9 +504,7 @@ struct Context {
             }
         }
         if ((flags & coherent) != coherent || memoryProperties2 == nullptr || physical == VK_NULL_HANDLE) return type;
-        VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-        VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &reported};
-        memoryProperties2(physical, &properties);
+        const auto reported = ReportedBudget();
         const auto heap = memory.memoryTypes[type].heapIndex;
         const auto fits = [&](std::uint32_t candidate) {
             return reported.heapBudget[candidate] != 0 && reported.heapUsage[candidate] < reported.heapBudget[candidate] && bytes <= reported.heapBudget[candidate] - reported.heapUsage[candidate];
@@ -351,12 +523,17 @@ struct Context {
         bool Fits(VkDeviceSize bytes) const { return budget == 0 || (usage < budget && bytes <= budget - usage); }
     };
 
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT ReportedBudget() const {
+        return ReadMemoryBudget(memoryProperties2, physical, memory);
+    }
+
+    VkPhysicalDeviceMemoryProperties BudgetMemory() const {
+        return CappedDeviceLocalHeaps(memory);
+    }
+
     HeapReport ReportedHeap(std::uint32_t heap) const {
         if (memoryProperties2 == nullptr || physical == VK_NULL_HANDLE) return {};
-        VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-        VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
-        properties.pNext = &reported;
-        memoryProperties2(physical, &properties);
+        const auto reported = ReportedBudget();
         return {reported.heapBudget[heap], reported.heapUsage[heap]};
     }
 
@@ -367,33 +544,93 @@ struct Context {
     std::uint32_t DeviceMemoryType(std::uint32_t mask, VkDeviceSize bytes, const char* what) const {
         const auto type = MemoryType(mask, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         const auto heap = memory.memoryTypes[type].heapIndex;
-        const auto report = ReportedHeap(heap);
+        static std::atomic<std::uint64_t> placements{0}, placedBytes{0}, kept{0}, keptBytes{0};
+        const auto recordKept = [&](VkDeviceSize heapUsage, VkDeviceSize heapBudget) {
+            const auto count = kept.fetch_add(1) + 1;
+            const auto total = keptBytes.fetch_add(bytes) + bytes;
+            if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] %s: device-local heap %u uses %llu of its %llu MiB budget and no allowed host heap has room, %llu bytes kept in device-local memory type %u; %llu such allocations, %llu MiB\n", what, heap, static_cast<unsigned long long>(heapUsage >> 20u), static_cast<unsigned long long>(heapBudget >> 20u), static_cast<unsigned long long>(bytes), type, static_cast<unsigned long long>(count), static_cast<unsigned long long>(total >> 20u));
+            return type;
+        };
+        const auto recordHostPlacement = [&](std::uint32_t hostType, VkDeviceSize heapUsage, VkDeviceSize heapBudget) {
+            const auto count = placements.fetch_add(1) + 1;
+            const auto total = placedBytes.fetch_add(bytes) + bytes;
+            if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] %s: device-local heap %u uses %llu of its %llu MiB budget, %llu bytes placed in host memory type %u; %llu such allocations, %llu MiB\n", what, heap, static_cast<unsigned long long>(heapUsage >> 20u), static_cast<unsigned long long>(heapBudget >> 20u), static_cast<unsigned long long>(bytes), hostType, static_cast<unsigned long long>(count), static_cast<unsigned long long>(total >> 20u));
+            return hostType;
+        };
+        const auto chargeHostUsage = [&](VkPhysicalDeviceMemoryBudgetPropertiesEXT& budget, std::uint32_t hostType) {
+            auto& hostUsage = budget.heapUsage[memory.memoryTypes[hostType].heapIndex];
+            hostUsage = hostUsage <= std::numeric_limits<VkDeviceSize>::max() - bytes ? hostUsage + bytes : std::numeric_limits<VkDeviceSize>::max();
+        };
+        auto& scope = OverBudgetReclaimScope::Current();
+        const auto generation = OverBudgetReclaimScope::Generation().load(std::memory_order_acquire);
+        if (scope.active && scope.exhausted && scope.physical == physical && scope.heap == heap && scope.generation == generation && !HeapReport{scope.budget, scope.usage}.Fits(bytes)) {
+            if (!HostMemoryType(mask)) return type;
+            const auto roomy = HostMemoryTypeWithRoom(mask, bytes, scope.reported);
+            if (!roomy) return recordKept(scope.usage, scope.budget);
+            chargeHostUsage(scope.reported, *roomy);
+            return recordHostPlacement(*roomy, scope.usage, scope.budget);
+        }
+        if (memoryProperties2 == nullptr || physical == VK_NULL_HANDLE) return type;
+        auto reported = ReportedBudget();
+        const HeapReport report{reported.heapBudget[heap], reported.heapUsage[heap]};
         if (report.Fits(bytes)) return type;
         const auto host = HostMemoryType(mask);
         if (!host) return type;
-        if (cacheReclaim != nullptr) {
-            const auto wanted = bytes + (report.usage > report.budget ? report.usage - report.budget : 0u);
-            const auto released = cacheReclaim(wanted, true);
-            if (released >= wanted) return type;
+        bool latched = false;
+        const auto latchExhausted = [&] {
+            if (scope.active && !scope.skipped && OverBudgetReclaimScope::Generation().load(std::memory_order_acquire) == generation) {
+                scope.physical = physical;
+                scope.heap = heap;
+                scope.budget = report.budget;
+                scope.usage = report.usage;
+                scope.reported = reported;
+                scope.generation = generation;
+                scope.exhausted = true;
+                latched = true;
+            }
+        };
+        auto wanted = bytes + (report.usage > report.budget ? report.usage - report.budget : 0u);
+        if (retainedImageReclaim != nullptr) {
+            const auto released = retainedImageReclaim(*this, wanted);
             if (released != 0) {
-                const auto after = ReportedHeap(heap);
-                if (after.Fits(bytes)) return type;
+                static std::atomic<std::uint64_t> releases{0}, releasedBytes{0};
+                const auto count = releases.fetch_add(1) + 1;
+                const auto total = releasedBytes.fetch_add(released) + released;
+                if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] %s: released %llu bytes of retained image memory for an allocation over the budget; %llu releases, %llu MiB in total\n", what, static_cast<unsigned long long>(released), static_cast<unsigned long long>(count), static_cast<unsigned long long>(total >> 20u));
+                if (released >= wanted || ReportedHeap(heap).Fits(bytes)) return type;
+                wanted -= released;
             }
         }
-        static std::atomic<std::uint64_t> placements{0}, placedBytes{0};
-        const auto count = placements.fetch_add(1) + 1;
-        const auto total = placedBytes.fetch_add(bytes) + bytes;
-        if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] %s: device-local heap %u uses %llu of its %llu MiB budget, %llu bytes placed in host memory type %u; %llu such allocations, %llu MiB\n", what, heap, static_cast<unsigned long long>(report.usage >> 20u), static_cast<unsigned long long>(report.budget >> 20u), static_cast<unsigned long long>(bytes), *host, static_cast<unsigned long long>(count), static_cast<unsigned long long>(total >> 20u));
-        return *host;
+        if (cacheReclaim != nullptr) {
+            const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+            if (now >= reclaimPausedUntil->load(std::memory_order_relaxed)) {
+                scope.skipped = false;
+                const auto released = cacheReclaim(wanted, true);
+                if (released >= wanted) return type;
+                if (released == 0) {
+                    if (!scope.skipped) reclaimPausedUntil->store((std::chrono::steady_clock::now() + FruitlessReclaimPause).time_since_epoch().count(), std::memory_order_relaxed);
+                    latchExhausted();
+                } else {
+                    reported = ReportedBudget();
+                    const HeapReport after{reported.heapBudget[heap], reported.heapUsage[heap]};
+                    if (after.Fits(bytes)) return type;
+                }
+            } else {
+                scope.skipped = false;
+                latchExhausted();
+            }
+        }
+        const auto roomy = HostMemoryTypeWithRoom(mask, bytes, reported);
+        if (!roomy) return recordKept(report.usage, report.budget);
+        if (latched) chargeHostUsage(scope.reported, *roomy);
+        return recordHostPlacement(*roomy, report.usage, report.budget);
     }
 
     bool DeviceLocalHeadroom(std::uint32_t type, VkDeviceSize bytes) const {
         if (memoryProperties2 == nullptr || physical == VK_NULL_HANDLE || type >= memory.memoryTypeCount) return true;
         const auto heap = memory.memoryTypes[type].heapIndex;
         if ((memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) return true;
-        VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-        VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &reported};
-        memoryProperties2(physical, &properties);
+        const auto reported = ReportedBudget();
         const auto budget = reported.heapBudget[heap];
         if (budget == 0) return true;
         const auto limit = budget - budget / 8u;
@@ -408,11 +645,49 @@ struct Context {
         return std::nullopt;
     }
 
+    std::optional<std::uint32_t> HostMemoryTypeWithRoom(std::uint32_t mask, VkDeviceSize bytes, const VkPhysicalDeviceMemoryBudgetPropertiesEXT& reported) const {
+        for (std::uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
+            const auto heap = memory.memoryTypes[i].heapIndex;
+            const HeapReport report{reported.heapBudget[heap], reported.heapUsage[heap]};
+            if ((mask & (1u << i)) != 0 && (memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0 && report.budget != 0 && report.Fits(bytes)) return i;
+        }
+        return std::nullopt;
+    }
+
+    std::optional<std::uint32_t> HostMemoryTypeWithRoom(std::uint32_t mask, VkDeviceSize bytes) const {
+        return HostMemoryTypeWithRoom(mask, bytes, ReportedBudget());
+    }
+
     std::optional<std::uint32_t> RefusedDeviceMemoryFallback(std::uint32_t mask, std::uint32_t refused) const {
         if (refused >= memory.memoryTypeCount || (memory.memoryHeaps[memory.memoryTypes[refused].heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) return std::nullopt;
         return HostMemoryType(mask);
     }
+
+private:
+    friend class CommandState;
+    friend void FillDeviceFunctions(const Context& context, DeviceFunctions& functions);
+
+    template<typename TFunction>
+    TFunction lookup(const char* name) const {
+        Require(deviceProc != nullptr, "missing Vulkan device function resolver");
+        ++DeviceProcLookups();
+        const auto function = reinterpret_cast<TFunction>(deviceProc(device, name));
+        if (function == nullptr) throw std::runtime_error(std::string("AGC graphics: missing Vulkan function: ") + name);
+        return function;
+    }
+
+    template<typename TFunction>
+    TFunction tracked(TrackedFunction<TFunction> DeviceFunctions::*member, const char* name) const {
+        if (functions != nullptr && (functions->*member).function != nullptr) return (functions->*member).function;
+        return lookup<TFunction>(name);
+    }
 };
+
+inline Context WithBorderColorTable(const Context& context, std::optional<std::uint64_t> base) {
+    auto result = context;
+    result.borderColorTable = base;
+    return result;
+}
 
 inline VkShaderModule CreateShaderModule(const Context& context, const std::uint32_t* code, std::size_t bytes, const char* operation) {
     return CreateShaderModule(context.Function<PFN_vkCreateShaderModule>("vkCreateShaderModule"), context.device, context.graphicsPipelineLibrary, code, bytes, operation);
@@ -428,6 +703,8 @@ std::uint32_t StorageTableCapacity(const Context& context);
 std::uint32_t SamplerTableCapacity(const Context& context);
 bool ImageTableUpdateAfterBind(const Context& context);
 bool SamplerTableUpdateAfterBind(const Context& context);
+
+void DestroyRecordingPools(const Context& context);
 
 }
 

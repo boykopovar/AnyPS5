@@ -5,16 +5,16 @@
 #include "prx/libc/include/GuestFilesystemPrimitives.hpp"
 
 #include <cerrno>
+#include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 
 #ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "prx/libc/include/WindowsVerbatimPath.hpp"
+#include "prx/libkernel/File/include/WindowsPermissions.hpp"
 #endif
 
 namespace {
@@ -40,16 +40,13 @@ bool IsNotFound(int code) {
 }
 
 #ifdef _WIN32
-std::filesystem::path StatusPath(const std::filesystem::path& path) {
-    const auto native = path.native();
-    if (native.starts_with(L"\\\\?\\") || native.starts_with(L"\\\\.\\")) return path;
-    std::error_code error;
-    const auto absolute = std::filesystem::absolute(path, error);
-    if (error) return path;
-    const auto normalized = absolute.lexically_normal().make_preferred().native();
-    if (normalized.size() < MAX_PATH) return absolute;
-    return normalized.starts_with(L"\\\\") ? std::filesystem::path(L"\\\\?\\UNC\\" + normalized.substr(2))
-                                          : std::filesystem::path(L"\\\\?\\" + normalized);
+std::optional<std::uint16_t> KeptPermissions(const std::filesystem::path& path) {
+    const HANDLE handle = ::CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return std::nullopt;
+    const auto permissions = File::WindowsPermissions::Read(handle);
+    ::CloseHandle(handle);
+    return permissions;
 }
 #endif
 
@@ -69,18 +66,28 @@ int StatType(const char* path, int* perms, int* error) {
         if (!AppArchiveLookup_nid_no_patch(native, &node))
             throw std::logic_error("sce v2 filesystem: " + native.string() + " left app0.zar while reading its status");
         errno = 0;
-        if (perms) *perms = node.Directory ? 0555 : 0444;
+        const int permissions = node.Directory ? 0555 : 0444;
+        if (perms) GuestCopyOut_nid_no_patch(perms, &permissions, sizeof(permissions));
         type = node.Directory ? GuestFilesystem::TypeDirectory : GuestFilesystem::TypeRegular;
     } else {
         std::error_code failure;
 #ifdef _WIN32
-        const auto status = std::filesystem::status(StatusPath(native), failure);
+        std::error_code pathError;
+        const auto verbatim = NativeVerbatimPath_nid_no_patch(native, pathError);
+        const auto& target = pathError ? native : verbatim;
+        const auto status = std::filesystem::status(target, failure);
 #else
         const auto status = std::filesystem::status(native, failure);
 #endif
         if (!failure && status.type() != std::filesystem::file_type::not_found) {
             errno = 0;
-            if (perms) *perms = static_cast<int>(status.permissions()) & GuestFilesystem::PermissionBits;
+            int permissions = static_cast<int>(status.permissions()) & GuestFilesystem::PermissionBits;
+#ifdef _WIN32
+            if (perms && (status.type() == std::filesystem::file_type::regular || status.type() == std::filesystem::file_type::directory)) {
+                if (const auto kept = KeptPermissions(target)) permissions = *kept;
+            }
+#endif
+            if (perms) GuestCopyOut_nid_no_patch(perms, &permissions, sizeof(permissions));
             type = FromNativeType(status.type());
         } else {
             code = failure ? FilesystemError(failure) : GuestFilesystem::NoSuchFile;
@@ -89,7 +96,8 @@ int StatType(const char* path, int* perms, int* error) {
             type = IsNotFound(code) ? GuestFilesystem::TypeNotFound : GuestFilesystem::TypeNone;
         }
     }
-    if (error) *error = errno;
+    const int failure = errno;
+    if (error) GuestCopyOut_nid_no_patch(error, &failure, sizeof(failure));
     return type;
 }
 
@@ -114,9 +122,11 @@ int APS5_VABI _ZNSt8__sce_v210filesystem10_Close_dirEPv_nid_postfix(void* handle
 }
 
 bool APS5_VABI _ZNSt8__sce_v210filesystem12_Current_getERA260_c_nid_postfix(char* target) {
-    target[0] = '/';
-    target[1] = '\0';
-    return true;
+    constexpr char root[] = "/";
+    const int savedErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(target, root, sizeof(root));
+    errno = savedErrno;
+    return written;
 }
 
 }

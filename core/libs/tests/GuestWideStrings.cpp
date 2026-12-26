@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <cerrno>
 #include <climits>
 #include <cstddef>
 #include <cstdio>
@@ -10,12 +11,36 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <stdexcept>
 #include <string>
 
 namespace {
 
 void require(bool condition) {
     if (!condition) std::abort();
+}
+
+template<typename TCall>
+void requireRejected(TCall call) {
+    try {
+        call();
+    } catch (const std::invalid_argument&) {
+        return;
+    }
+    require(false);
+}
+
+template<typename TCall>
+void requireGuestFault(TCall call, const char* name) {
+    *__error_nid_postfix() = 71;
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        require(message.starts_with(name) && message.find("faults on") != std::string::npos && *__error_nid_postfix() == 71);
+        return;
+    }
+    require(false);
 }
 
 bool same(const char16_t* left, const char16_t* right, std::size_t count) {
@@ -74,6 +99,13 @@ int main() {
         require(mbrtoc16_nid_postfix(&unit, nullptr, 0, state) == static_cast<std::size_t>(-3) && unit == 0xd83d);
         *__error_nid_postfix() = 0;
         require(mbrtoc16_nid_postfix(&unit, "\xf4\x90\x80\x80", 4, state) == static_cast<std::size_t>(-1) && *__error_nid_postfix() == 86);
+
+        requireGuestFault([&] { c16rtomb_nid_postfix(out, 0x41, nullptr); }, "c16rtomb_nid_postfix");
+        requireGuestFault([&] { c16rtomb_nid_postfix(nullptr, 0xd83d, nullptr); }, "c16rtomb_nid_postfix");
+        requireGuestFault([&] { mbrtoc32_nid_postfix(&wide, "A", 1, nullptr); }, "mbrtoc32_nid_postfix");
+        requireGuestFault([&] { mbrtoc32_nid_postfix(nullptr, nullptr, 0, nullptr); }, "mbrtoc32_nid_postfix");
+        requireGuestFault([&] { mbrtoc16_nid_postfix(&unit, "A", 1, nullptr); }, "mbrtoc16_nid_postfix");
+        requireGuestFault([&] { mbrtoc16_nid_postfix(nullptr, nullptr, 0, nullptr); }, "mbrtoc16_nid_postfix");
 
         require(mblen_nid_postfix(nullptr, 1) == 0 && mblen_nid_postfix("ab", 2) == 1 && mblen_nid_postfix("", 1) == 0);
         require(wctomb_nid_postfix(nullptr, 0x41) == 0);
@@ -399,6 +431,11 @@ int main() {
     require(wmemmove_nid_postfix(overlap + 1, overlap, 4) == overlap + 1);
     const char16_t shifted[] = {u'1', u'1', u'2', u'3', u'4'};
     require(same(overlap, shifted, 5));
+    char16_t wideDest[4] = {u'w', u'x', u'y', u'z'};
+    const char16_t wideSrc[4] = {u'a', u'b', u'c', u'd'};
+    requireRejected([&] { wmemcpy_nid_postfix(wideDest, wideSrc, (SIZE_MAX / 2) + 2); });
+    requireRejected([&] { wmemmove_nid_postfix(wideDest, wideSrc, (SIZE_MAX / 2) + 2); });
+    require(same(wideDest, u"wxyz", 4));
     require(wmemset_nid_postfix(copy, u'世', 3) == copy && copy[0] == u'世' && copy[2] == u'世' && copy[3] == u'y');
 
     require(wmemchr_nid_postfix(units, u'x', 0) == nullptr);
@@ -424,7 +461,64 @@ int main() {
     require(wcstoul_nid_postfix(wideSpace, &end, 10) == 0 && end == wideSpace);
     const char16_t* wideDigit = u"12١";
     require(wcstoll_nid_postfix(wideDigit, &end, 10) == 12 && end == wideDigit + 2);
+    auto** const unmappedEnd = reinterpret_cast<char16_t**>(std::uintptr_t{0x10});
+    static char16_t* const readOnlyEndStorage = nullptr;
+    auto** const readOnlyEnd = const_cast<char16_t**>(&readOnlyEndStorage);
+    *__error_nid_postfix() = 71;
+    requireRejected([&] { wcstod_nid_postfix(u"1.5", unmappedEnd); });
+    require(*__error_nid_postfix() == 71);
+    requireRejected([&] { wcstof_nid_postfix(u"1.5", unmappedEnd); });
+    requireRejected([&] { wcstold_nid_postfix(u"1.5", unmappedEnd); });
+    requireRejected([&] { wcstod_nid_postfix(u"nan(5)", unmappedEnd); });
+    requireRejected([&] { wcstod_nid_postfix(u"1.5", readOnlyEnd); });
+    requireRejected([&] { wcstol_nid_postfix(u"12", unmappedEnd, 10); });
+    requireRejected([&] { wcstoll_nid_postfix(u"12", unmappedEnd, 10); });
+    requireRejected([&] { wcstoimax_nid_postfix(u"12", unmappedEnd, 10); });
+    requireRejected([&] { wcstoul_nid_postfix(u"12", unmappedEnd, 10); });
+    requireRejected([&] { wcstoull_nid_postfix(u"12", unmappedEnd, 10); });
+    requireRejected([&] { wcstoumax_nid_postfix(u"12", unmappedEnd, 10); });
+    requireRejected([&] { wcstoull_nid_postfix(u"12", unmappedEnd, 1); });
+    requireRejected([&] { wcstoll_nid_postfix(u"12", readOnlyEnd, 10); });
     require(wcstoull_nid_postfix(u"18446744073709551615", nullptr, 10) == ULLONG_MAX);
+    struct UnsignedCase {
+        const char16_t* text;
+        int base;
+        unsigned long long value;
+        std::size_t consumed;
+        int error;
+    };
+    const UnsignedCase unsignedCases[] = {
+        {u"-18446744073709551616!", 10, ULLONG_MAX, 21, ERANGE},
+        {u"18446744073709551616!", 10, ULLONG_MAX, 20, ERANGE},
+        {u"-0x10000000000000000!", 0, ULLONG_MAX, 20, ERANGE},
+        {u"-0x10000000000000000!", 16, ULLONG_MAX, 20, ERANGE},
+        {u"-18446744073709551615!", 10, 1, 21, 0},
+        {u"42!", 10, 42, 2, 0},
+        {u"0!", 10, 0, 1, 0},
+        {u"", 10, 0, 0, 0},
+        {u"words", 10, 0, 0, 0},
+        {u" \t-!", 10, 0, 0, 0}
+    };
+    const auto checkUnsigned = [&](auto parse, const char* name) {
+        for (const auto& test : unsignedCases) {
+            for (const int saved : {0, 13, ERANGE}) {
+                const int expectedError = test.error != 0 ? test.error : saved;
+                char16_t* parsedEnd = nullptr;
+                *__error_nid_postfix() = saved;
+                const auto value = parse(test.text, &parsedEnd, test.base);
+                if (value != test.value || parsedEnd != test.text + test.consumed || *__error_nid_postfix() != expectedError) {
+                    std::fprintf(stderr, "Guest %s failed at expected offset %zu in base %d with incoming errno %d\n", name, test.consumed, test.base, saved);
+                    std::abort();
+                }
+                *__error_nid_postfix() = saved;
+                require(parse(test.text, nullptr, test.base) == test.value && *__error_nid_postfix() == expectedError);
+            }
+        }
+    };
+    checkUnsigned(wcstoul_nid_postfix, "wcstoul");
+    checkUnsigned(wcstoull_nid_postfix, "wcstoull");
+    checkUnsigned(wcstoumax_nid_postfix, "wcstoumax");
+    checkUnsigned(_WStoul_nid_postfix, "_WStoul");
     const char16_t* letters = u"abc";
     require(wcstol_nid_postfix(letters, &end, 10) == 0 && end == letters);
     const char16_t* binary = u" -0b101";

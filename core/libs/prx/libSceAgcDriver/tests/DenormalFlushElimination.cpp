@@ -1,3 +1,4 @@
+#include "BdaAbi.hpp"
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/DenormalFlushEliminator.hpp"
 #include "Recompiler.hpp"
@@ -70,8 +71,8 @@ struct Builder {
         (void)emit(IrOpcode::ReferenceU32, IrType::Void, {&value});
     }
 
-    std::uint32_t eliminate() {
-        return DenormalFlushEliminator{}.Eliminate(program).removedFlushes;
+    std::uint32_t eliminate(bool float32FlushToZero = false) {
+        return DenormalFlushEliminator{}.Eliminate(program, float32FlushToZero).removedFlushes;
     }
 };
 
@@ -102,7 +103,7 @@ std::vector<std::uint32_t> Recompiled(std::span<const std::uint32_t> code) {
     request.target.vulkanVersion = 0x00403000u;
     request.target.spirvVersion = 0x00010600u;
     request.target.subgroupSize = 32u;
-    request.target.bdaAbiVersion = 1;
+    request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
     request.target.supportedCapabilities = capabilities;
     request.target.supportedExtensions = extensions;
     request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
@@ -236,6 +237,19 @@ int main() {
         b.keep(floored);
         b.keep(ceiled);
         return b.eliminate() == 2u && !floored.HasUses() && !ceiled.HasUses();
+    });
+
+    passed &= run("a fraction of a flushed value needs no flush, a fraction of an unknown value does", [] {
+        Builder b;
+        const auto fraction = [&](IrValue& bits) -> IrValue& {
+            auto& argument = b.emit(IrOpcode::BitCastF32U32, IrType::F32, {&bits});
+            return b.flush(b.emit(IrOpcode::BitCastU32F32, IrType::U32, {&b.emit(IrOpcode::FPFract32, IrType::F32, {&argument})}));
+        };
+        auto& flushed = fraction(b.flush(b.unknown()));
+        auto& raw = fraction(b.unknown());
+        b.keep(flushed);
+        b.keep(raw);
+        return b.eliminate() == 1u && !flushed.HasUses() && raw.HasUses();
     });
 
     passed &= run("a max carried around a loop without a flush keeps its flush and the search ends", [] {
@@ -430,6 +444,43 @@ int main() {
         const auto masks = ExponentMasks(Recompiled(code));
         if (masks != 1u) std::fprintf(stderr, "  %zu f32 exponent masks, expected 1\n", masks);
         return masks == 1u;
+    });
+
+    passed &= run("a v_fract_f32 keeps only the flush of its source", [] {
+        const std::array<std::uint32_t, 4> code{
+            0x7e024100u,
+            0xe0700000u, 0x80000100u,
+            0xbf810000u,
+        };
+        const auto masks = ExponentMasks(Recompiled(code));
+        if (masks != 1u) std::fprintf(stderr, "  %zu f32 exponent masks, expected 1\n", masks);
+        return masks == 1u;
+    });
+
+    passed &= run("hardware f32 flush-to-zero drops redundant flushes after add, sub, mul, fma and mad", [] {
+        for (const bool ftz : {false, true}) {
+            Builder b;
+            auto& x = b.emit(IrOpcode::BitCastF32U32, IrType::F32, {&b.unknown()});
+            auto& y = b.emit(IrOpcode::BitCastF32U32, IrType::F32, {&b.unknown()});
+            auto& z = b.emit(IrOpcode::BitCastF32U32, IrType::F32, {&b.unknown()});
+            const auto flushed = [&](IrOpcode opcode, std::initializer_list<IrValue*> args) -> IrValue& {
+                return b.flush(b.emit(IrOpcode::BitCastU32F32, IrType::U32, {&b.emit(opcode, IrType::F32, args)}));
+            };
+            IrValue* ops[] = {
+                &flushed(IrOpcode::FPAdd32, {&x, &y}),
+                &flushed(IrOpcode::FPSub32, {&x, &y}),
+                &flushed(IrOpcode::FPMul32, {&x, &y}),
+                &flushed(IrOpcode::FPFma32, {&x, &y, &z}),
+                &flushed(IrOpcode::FPMad32, {&x, &y, &z}),
+            };
+            for (auto* op : ops) b.keep(*op);
+            const auto removed = b.eliminate(ftz);
+            if (removed != (ftz ? 5u : 0u)) return false;
+            for (auto* op : ops) {
+                if (op->HasUses() == ftz) return false;
+            }
+        }
+        return true;
     });
 
     return passed ? 0 : 1;

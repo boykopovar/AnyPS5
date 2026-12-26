@@ -179,11 +179,30 @@ static void CheckSharedSecrets() {
     }
 }
 
+static void CheckPointsOutsideTheSubgroup() {
+    EcGroup* group = EC_GROUP_new_by_curve_name_nid_postfix(705);
+    Require(group != nullptr, "EC_GROUP_new_by_curve_name 705");
+    EcPoint* point = EC_POINT_new_nid_postfix(group);
+    const Bytes encoded = FromHex("040000000000000000000000000002be6aa4938ef7cfe6fe29595b6b00");
+    Require(point != nullptr && EC_POINT_oct2point_nid_postfix(group, point, encoded.data(), encoded.size(), nullptr) == 1, "a point of order above n");
+    Bignum* two = Word(2);
+    Bignum* order = Number("36df0aafd8b8d7597ca10520d04b");
+    EcPoint* doubled = Product(group, nullptr, point, two);
+    Require(Encode(group, doubled, Uncompressed) == FromHex("043469b5974bc948140bbe4464608e47fe733723a888927375e60c6e09"), "2 * a point outside the subgroup");
+    Require(Multiple(group, nullptr, point, order) != Infinity, "n * a point outside the subgroup is not infinity");
+    EC_POINT_free_nid_postfix(doubled);
+    EC_POINT_free_nid_postfix(point);
+    BN_free_nid_postfix(order);
+    BN_free_nid_postfix(two);
+    EC_GROUP_free_nid_postfix(group);
+}
+
 int main() {
     void* const heapApi[10]{};
     ApplicationHeapRegister_nid_no_patch(heapApi);
     CheckKnownMultiples();
     CheckSharedSecrets();
+    CheckPointsOutsideTheSubgroup();
     Require(ERR_peek_error_nid_postfix() == 0, "no error is queued");
     std::puts("guest libressl EC_POINT_mul tests passed");
     return 0;

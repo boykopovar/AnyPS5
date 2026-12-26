@@ -1,22 +1,32 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/CommandLineArgument.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <initializer_list>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #else
 #include <dlfcn.h>
@@ -35,10 +45,56 @@ void Require(bool condition, std::source_location location = std::source_locatio
     }
 }
 
-template<typename TAction> void RequireInvalidArgument(TAction action, std::source_location location = std::source_location::current()) {
-    try { action(); } catch (const std::invalid_argument&) { return; } catch (const std::exception&) {}
-    Require(false, location);
+template<typename TAction> void RequireFault(TAction action, std::source_location location = std::source_location::current()) {
+    bool faulted = false;
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    Require(faulted, location);
 }
+
+class ReadOnlyPage {
+public:
+    explicit ReadOnlyPage(const void* initial = nullptr, std::size_t size = 0) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        _size = info.dwPageSize != 0 ? info.dwPageSize : 4096u;
+        _page = VirtualAlloc(nullptr, _size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(_page != nullptr);
+        if (initial && size > 0) std::memcpy(_page, initial, size);
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(_page, _size, PAGE_READONLY, &oldProtect) != 0);
+#else
+        const long pageSize = sysconf(_SC_PAGESIZE);
+        _size = pageSize > 0 ? static_cast<std::size_t>(pageSize) : 4096u;
+        _page = mmap(nullptr, _size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(_page != MAP_FAILED);
+        if (initial && size > 0) std::memcpy(_page, initial, size);
+        Require(mprotect(_page, _size, PROT_READ) == 0);
+#endif
+    }
+
+    ~ReadOnlyPage() {
+        if (!_page) return;
+#ifdef _WIN32
+        VirtualFree(_page, 0, MEM_RELEASE);
+#else
+        munmap(_page, _size);
+#endif
+    }
+
+    ReadOnlyPage(const ReadOnlyPage&) = delete;
+    ReadOnlyPage& operator=(const ReadOnlyPage&) = delete;
+
+    template<typename T> T* As() const { return static_cast<T*>(_page); }
+
+private:
+    void* _page = nullptr;
+    std::size_t _size = 0;
+};
 
 class GuardedPages {
 public:
@@ -197,27 +253,91 @@ void RunReported(SelectProtocol select) {
         const auto* supported = supportedPages.Place({3, 'x', 'y', 'z'});
         CheckRaw(select, peer, 3, supported, 0, 2, supported + 1, 3);
     }
+}
+
+void RunNullPointers(SelectProtocol select) {
     unsigned char* output = nullptr;
     unsigned char length = 0;
     const unsigned char list[]{2, 'h', '2'};
-    RequireInvalidArgument([&] { select(nullptr, &length, list, 3, list, 3); });
-    RequireInvalidArgument([&] { select(&output, nullptr, list, 3, list, 3); });
-    RequireInvalidArgument([&] { select(&output, &length, nullptr, 3, list, 3); });
-    RequireInvalidArgument([&] { select(&output, &length, list, 3, nullptr, 3); });
-    RequireInvalidArgument([&] { select(&output, &length, list, 3, nullptr, 0); });
+    RequireFault([&] { select(nullptr, &length, list, 3, list, 3); });
+    Require(length == 0);
+    RequireFault([&] { select(&output, &length, nullptr, 3, list, 3); });
+    RequireFault([&] { select(&output, &length, list, 3, nullptr, 3); });
     Require(output == nullptr && length == 0);
+
+    RequireFault([&] { select(&output, nullptr, list, 3, list, 3); });
+    Require(output == list + 1);
+    output = nullptr;
+    RequireFault([&] { select(&output, &length, list, 3, nullptr, 0); });
+    Require(output == reinterpret_cast<unsigned char*>(std::uintptr_t{1}) && length == 0);
+}
+
+void RunGuestFaults(SelectProtocol select) {
+    GuardedPages peerPages;
+    GuardedPages supportedPages;
+    const unsigned char validList[]{2, 'h', '2'};
+    unsigned char sentinelByte = 0x5A;
+    unsigned char* const sentinelOutput = &sentinelByte;
+    unsigned char* output = sentinelOutput;
+    unsigned char length = 0xA5;
+    ReadOnlyPage roOut(&sentinelOutput, sizeof(sentinelOutput));
+    ReadOnlyPage roLen(&length, sizeof(length));
+
+    errno = 73;
+    RequireFault([&] { select(&output, &length, peerPages.End(), 1, validList, sizeof(validList)); });
+    Require(errno == 73 && output == sentinelOutput && length == 0xA5);
+
+    errno = 73;
+    RequireFault([&] { select(&output, &length, validList, sizeof(validList), supportedPages.End(), 1); });
+    Require(errno == 73 && output == sentinelOutput && length == 0xA5);
+
+    errno = 73;
+    RequireFault([&] { select(roOut.As<unsigned char*>(), &length, validList, sizeof(validList), validList, sizeof(validList)); });
+    Require(errno == 73 && length == 0xA5);
+
+    errno = 73;
+    RequireFault([&] { select(&output, roLen.As<unsigned char>(), validList, sizeof(validList), validList, sizeof(validList)); });
+    Require(errno == 73 && output == validList + 1);
+}
+
+void RunPartialItems(SelectProtocol select) {
+    GuardedPages peerPages;
+    const unsigned char supported[]{3, 'x', 'y', 'z'};
+    {
+        const auto* peer = peerPages.Place({3, 'a'});
+        CheckRaw(select, peer, 2, supported, sizeof(supported), 2, supported + 1, 3);
+    }
+    {
+        const auto* peer = peerPages.Place({3, 'x'});
+        unsigned char* output = nullptr;
+        unsigned char length = 0xA5;
+        RequireFault([&] { select(&output, &length, peer, 2, supported, sizeof(supported)); });
+        Require(output == nullptr && length == 0xA5);
+    }
+    {
+        GuardedPages outputPages;
+        unsigned char* const slotBytes = outputPages.Place({0xEE, 0xEE, 0xEE, 0xEE});
+        unsigned char length = 0xA5;
+        RequireFault([&] {
+            select(reinterpret_cast<unsigned char**>(slotBytes), &length, supported, sizeof(supported), supported, sizeof(supported));
+        });
+        Require(slotBytes[0] == 0xEE && slotBytes[1] == 0xEE && slotBytes[2] == 0xEE && slotBytes[3] == 0xEE && length == 0xA5);
+    }
 }
 
 void Run(SelectProtocol select) {
     RunValid(select);
     RunReported(select);
+    RunNullPointers(select);
+    RunGuestFaults(select);
+    RunPartialItems(select);
     std::printf("LibreSSL protocol selection: 7056 generated pairs, valid-list boundaries and the reported unvalidated lists passed\n");
 }
 
 int main(int argc, char** argv) {
     Require(argc == 3);
 #ifdef _WIN32
-    const auto library = LoadLibraryExW(std::filesystem::path(argv[1]).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    const auto library = LoadLibraryExW(ArgumentPath(argv, 1).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!library) std::fprintf(stderr, "LoadLibraryExW failed: %lu\n", GetLastError());
     Require(library != nullptr);
     const auto select = std::bit_cast<SelectProtocol>(GetProcAddress(library, argv[2]));

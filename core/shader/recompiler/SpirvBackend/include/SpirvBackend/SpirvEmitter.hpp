@@ -4,10 +4,12 @@
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/BindingAllocator.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
+#include <array>
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
 #include <span>
+#include <string>
 #include <string_view>
 
 namespace ShaderRecompiler {
@@ -27,7 +29,14 @@ struct SpirvTargetOptions {
     bool registrationModules = false;
     bool fragmentDescriptorSet = false;
     bool float16DenormPreserve = false;
+    bool coupledF16F64Denorms = false;
     bool spannedWaves = false;
+    bool spannedAnySubgroup = false;
+    std::array<std::uint32_t, 3> maxWorkgroupSize{};
+    std::uint32_t maxWorkgroupInvocations = 0;
+    std::uint32_t maxWorkgroupSharedMemoryBytes = 0;
+    bool windowSelects = false;
+    bool splitWaveGroups = false;
     bool robustBufferAccess2 = false;
     bool exactRobustLoads = false;
     bool float32FlushToZero = false;
@@ -45,19 +54,45 @@ struct SpirvTargetOptions {
     std::uint32_t pixelFunctionStorageDwords = 4096u;
     bool deviceScopeLdsMemoryBarriers = false;
     bool ldsLockFences = false;
+    bool deviceAtomicWorkgroupMemoryBarriers = false;
     bool meshWindowBuffer = false;
     bool float16WidenNans = false;
     bool float16NarrowNans = false;
+    bool meshInlineFunctions = false;
+    bool spannedShuffleThroughMemory = false;
+    bool spannedUnreachableStays = false;
+    bool spannedUnreachableVerify = false;
+    bool narrowReadFirstLaneExchange = true;
+    bool narrowWaveExchange = true;
+    bool bindlessImages = false;
+    bool bindlessFragmentSubgroups = true;
+    bool twoLaneSpanReadInline = false;
+    bool allowBdaLookupUnroll = false;
+    bool inlineNanRepairs = false;
+    bool sharedInt64Atomics = false;
 };
 
 struct SpirvEmitInfo {
     bool fullSubgroups = false;
+    bool windowSelects = false;
+    std::uint32_t groupMultiplier = 1;
     bool functionLdsBuffer = false;
     bool meshWindowBuffer = false;
+    std::uint32_t splitStateLanes = 0;
     std::uint32_t scratchPoolSlotDwords = 0;
+    bool anySubgroupSize = false;
+    std::string keptPastUnreachable;
 };
 
 struct SpannedWaveUnsupported : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct NarrowReadFirstLaneUnsupported : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct NarrowWaveExchangeUnsupported : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 

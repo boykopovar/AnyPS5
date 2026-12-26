@@ -1,0 +1,5 @@
+# libSceIcu
+
+## add Functional
+
+- [ureldatefmt_open, ureldatefmt_close, ureldatefmt_format, and ureldatefmt_formatNumeric](../../../core/libs/prx/libSceIcu/RelativeDateTimeFormatter.cpp) forward to vendored ICU4C (`reldatefmt.cpp`) via `RelativeDateTimeFormatterBackend`; without guest-registered `icudt78l` data via `udata_setCommonData`, valid opens return `U_MISSING_RESOURCE_ERROR`. A non-null formatter not returned by `ureldatefmt_open` or already closed throws `std::invalid_argument`; not measured on a console. A null or unreadable `UErrorCode`, a null formatter, an unreadable locale and an unwritable status or result that ICU writes call `GuestFault_nid_no_patch`. `ureldatefmt_open` adopts a `UNumberFormat*` from `unum_open` or `unum_clone` when ICU 78.1 reaches `init` (68.2 also with a width out of range, which 78.1 rejects); `unum_` calls then treat it as unknown. Other pointers fault at open; ICU uses them later. Unverified on a console. Closes when: bundled locale data are wired and verified on console.
