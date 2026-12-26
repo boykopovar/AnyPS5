@@ -267,6 +267,7 @@ struct Launch {
     std::uint64_t indices = 0;
     std::uint32_t count = 3;
     std::uint32_t instances = 1;
+    std::uint32_t maxSize = 3;
 };
 
 std::vector<std::uint32_t> DepthDraw(const Surfaces& surfaces, bool expand, bool twoSamples, const Launch& launch = {}, float clearDepth = 1.0f, const Triangle& vertices = Vertices, std::pair<std::uint32_t, std::uint32_t> size = {Width, Height}, std::uint32_t vsOutCntl = 0) {
@@ -314,7 +315,7 @@ std::vector<std::uint32_t> DepthDraw(const Surfaces& surfaces, bool expand, bool
     }
     if (launch.opcode == DrawIndex2) {
         words.insert(words.end(), {0xc0000000u | (IndexType << 8u), 1u});
-        words.insert(words.end(), {0xc0000000u | (4u << 16u) | (DrawIndex2 << 8u), static_cast<std::uint32_t>(Vertices.size()), static_cast<std::uint32_t>(launch.indices), static_cast<std::uint32_t>(launch.indices >> 32u), launch.count, 0u});
+        words.insert(words.end(), {0xc0000000u | (4u << 16u) | (DrawIndex2 << 8u), launch.maxSize, static_cast<std::uint32_t>(launch.indices), static_cast<std::uint32_t>(launch.indices >> 32u), launch.count, 0u});
         return words;
     }
     words.insert(words.end(), {0xc0000000u | (2u << 16u) | (SetIndirectBase << 8u), 1u, static_cast<std::uint32_t>(launch.record), static_cast<std::uint32_t>(launch.record >> 32u)});
@@ -563,11 +564,11 @@ bool RunDirectIndexed(TexelReader& reader) {
     const std::array<std::uint32_t, 3> triangle{0u, 1u, 2u};
     std::memcpy(indices, triangle.data(), sizeof(triangle));
     bool kept = true;
-    for (const auto& [count, instances] : {std::pair{0u, 1u}, {3u, 0u}}) {
+    for (const auto& [count, instances, maxSize] : {std::array{0u, 1u, 3u}, {3u, 0u, 3u}, {3u, 1u, 0u}}) {
         const auto surfaces = NewSurfaces();
         Fill(surfaces.written, PlaneBytes(), CpuWritten);
         Submit(DepthDraw(surfaces, false, false), name + ": depth draw at the read base");
-        Submit(DepthDraw(surfaces, true, true, {DrawIndex2, 0u, Address(indices), count, instances}), name + ": DB expand of " + std::to_string(count) + " indices and " + std::to_string(instances) + " instances");
+        Submit(DepthDraw(surfaces, true, true, {DrawIndex2, 0u, Address(indices), count, instances, maxSize}), name + ": DB expand of " + std::to_string(count) + " indices, " + std::to_string(instances) + " instances and MAX_SIZE " + std::to_string(maxSize));
         const auto raw = GuestBytes(surfaces.written, PlaneBytes());
         std::uint32_t untouched = 0;
         for (std::size_t at = 0; at < raw.size(); at += sizeof(std::uint32_t)) {
@@ -576,7 +577,7 @@ bool RunDirectIndexed(TexelReader& reader) {
             if (word == CpuWritten) ++untouched;
         }
         const auto words = static_cast<std::uint32_t>(raw.size() / sizeof(std::uint32_t));
-        std::printf("%s with %u indices and %u instances: %u of %u dwords of the write base hold what the CPU wrote\n", name.c_str(), count, instances, untouched, words);
+        std::printf("%s with %u indices, %u instances and MAX_SIZE %u: %u of %u dwords of the write base hold what the CPU wrote\n", name.c_str(), count, instances, maxSize, untouched, words);
         kept = kept && untouched == words;
     }
     const auto surfaces = NewSurfaces();
@@ -914,7 +915,7 @@ int main(int argc, char** argv) {
             {"draw-indirect", [](TexelReader& reader) { return RunIndirect(reader, DrawIndirect); }, "depth expand: the write base does not hold the read surface's depth after the DB expand as DRAW_INDIRECT"},
             {"draw-index-indirect", [](TexelReader& reader) { return RunIndirect(reader, DrawIndexIndirect); }, "depth expand: the write base does not hold the read surface's depth after the DB expand as DRAW_INDEX_INDIRECT"},
             {"empty-indirect", RunEmptyIndirect, "depth expand: an indirect DB expand whose record draws nothing changed the write base"},
-            {"direct-indexed", RunDirectIndexed, "depth expand: a DRAW_INDEX_2 DB expand of no indices or no instances changed the write base, or one of three indices did not expand"},
+            {"direct-indexed", RunDirectIndexed, "depth expand: a DRAW_INDEX_2 DB expand of no indices, no instances or a MAX_SIZE of 0 changed the write base, or one of three indices did not expand"},
             {"cleared-read-base", RunClearedReadBase, "depth expand: the write base does not hold DB_DEPTH_CLEAR after the DB expand of an HTILE-cleared read base without a depth surface"},
             {"guest-read-base", RunGuestReadBase, "depth expand: the write base does not hold the read base's guest bytes after the DB expand of a read base without a depth surface"},
             {"smaller-extent-over-live-surface", RunSmallerExtentOverLiveSurface, "depth expand: the write base does not hold the read base's guest bytes after the DB expand of a smaller extent over a live depth surface of a larger one"},

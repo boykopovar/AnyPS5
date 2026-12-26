@@ -634,10 +634,12 @@ void testIndexedDraw() {
     const auto explicitDraw = AgcDriver::Pm4::ResolveDraw(makePacket(0x27, {4, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 4, 0}), state);
     check(explicitDraw.indexed && explicitDraw.firstVertex == 0xd4d4 && explicitDraw.indexAddress == address, "DRAW_INDEX_2 ignored GE_INDX_OFFSET");
     const auto clippedOffsetDraw = AgcDriver::Pm4::ResolveDraw(makePacket(0x35, {3, 2, 6, 0}), state);
-    check(clippedOffsetDraw.indexAddress == state.indexBase + 4 && clippedOffsetDraw.indexCount == 3, "DRAW_INDEX_OFFSET_2 read past MAX_SIZE");
+    check(clippedOffsetDraw.indexAddress == state.indexBase + 4 && clippedOffsetDraw.indexCount == 6 && clippedOffsetDraw.GuestIndexCount() == 3, "DRAW_INDEX_OFFSET_2 did not keep INDEX_COUNT with a MAX_SIZE read limit");
     const auto clippedExplicitDraw = AgcDriver::Pm4::ResolveDraw(makePacket(0x27, {2, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 5, 0}), state);
-    check(clippedExplicitDraw.indexAddress == address && clippedExplicitDraw.indexCount == 2, "DRAW_INDEX_2 read past MAX_SIZE");
-    check(AgcDriver::Pm4::ResolveDraw(makePacket(0x35, {0, 0, 4, 0}), state).indexCount == 0, "DRAW_INDEX_OFFSET_2 with MAX_SIZE 0 read indices");
+    check(clippedExplicitDraw.indexAddress == address && clippedExplicitDraw.indexCount == 5 && clippedExplicitDraw.GuestIndexCount() == 2, "DRAW_INDEX_2 did not keep INDEX_COUNT with a MAX_SIZE read limit");
+    check(clippedExplicitDraw.PatchIndexCount(5) == 5 && clippedExplicitDraw.PatchIndexCount(2) == 2 && clippedExplicitDraw.PatchIndexCount(3) == 2, "a patch draw past MAX_SIZE with a partial patch in INDEX_COUNT did not keep only the indices inside MAX_SIZE");
+    const auto emptyLimitDraw = AgcDriver::Pm4::ResolveDraw(makePacket(0x35, {0, 0, 4, 0}), state);
+    check(emptyLimitDraw.indexCount == 4 && emptyLimitDraw.GuestIndexCount() == 0, "DRAW_INDEX_OFFSET_2 with MAX_SIZE 0 read indices");
     state.userConfig.erase(0x24a);
     expectFailure([&] { AgcDriver::Pm4::ResolveDraw(packet, state); }, "GE_INDX_OFFSET");
     state.userConfig[0x24a] = 0;

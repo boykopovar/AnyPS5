@@ -752,6 +752,8 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         const auto descriptor = Graphics::MeshIndexBufferDescriptor(parameters);
         std::copy(descriptor.begin(), descriptor.end(), words.begin() + ShaderRecompiler::MeshIndexBufferUserWord);
     };
+    if (graphics.stages.mesh) drawParameters.indexCount = tail.resolvedParameters.indexCount = drawParameters.GuestIndexCount();
+    if (graphics.stages.tessellation) drawParameters.indexCount = tail.resolvedParameters.indexCount = drawParameters.PatchIndexCount(graphics.stages.tessellation->inputControlPoints);
     if (!drawParameters.indirect) setMeshIndexBuffer(drawParameters);
     else if (graphics.stages.mesh) setMeshIndexBuffer(Pm4::DrawParameters{drawParameters.indexAddress, std::max(drawParameters.indexCount, 1u), drawParameters.indexSize, 1, 0, drawParameters.indexed});
     const std::vector<Role>& roles = decode->roles;
