@@ -596,24 +596,6 @@ public:
     bool hostNull = false;
 };
 
-class ResourceCacheManager final : public ObjectOf<ObjectType::CacheManager> {
-public:
-    std::uint32_t lastCachesCleared = 0;
-    bool clearedAll = false;
-    std::vector<std::string> origins;
-
-    void ClearAll(std::uint32_t cachesToClear) {
-        lastCachesCleared = cachesToClear;
-        clearedAll = true;
-        origins.clear();
-    }
-
-    void ClearForOrigin(const std::string& origin, std::uint32_t cachesToClear) {
-        lastCachesCleared = cachesToClear;
-        std::erase(origins, origin);
-    }
-};
-
 class View final : public ObjectOf<ObjectType::View> {
 public:
     View() = default;
