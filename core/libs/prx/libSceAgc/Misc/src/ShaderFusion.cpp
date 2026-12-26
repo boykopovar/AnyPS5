@@ -437,12 +437,12 @@ int APS5_VABI sceAgcGetFusedShaderSize_0080(SizeAlign* dst, const Shader* front,
 }
 
 int APS5_VABI sceAgcGetFusedShaderSize(SizeAlign* dst, const Shader* front, const Shader* back) {
-    if (front == nullptr || back == nullptr) APS5_INVALID_ARG_EX;
+    if (front == nullptr || back == nullptr) GuestFault_nid_no_patch(__func__);
     Shader frontHeader;
     Shader backHeader;
     if (!CopyHalfHeaders(front, back, frontHeader, backHeader)) APS5_INVALID_ARG_EX;
     if (!ValidHalves(&frontHeader, &backHeader)) return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
-    if (dst == nullptr) APS5_INVALID_ARG_EX;
+    if (dst == nullptr) GuestFault_nid_no_patch(__func__);
     const std::uint64_t size = std::uint64_t{backHeader.num_sh_registers} * sizeof(ShaderRegister);
     const std::uint32_t align = 4;
     const GuestArena::HostWrite guard(dst, offsetof(SizeAlign, m_align) + sizeof(align));

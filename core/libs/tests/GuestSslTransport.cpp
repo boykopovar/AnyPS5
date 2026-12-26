@@ -26,12 +26,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -91,6 +93,17 @@ bool Throws(TCall call) {
         call();
     } catch (const std::exception&) {
         return true;
+    }
+    return false;
+}
+
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
     }
     return false;
 }
@@ -499,8 +512,9 @@ int main(int argc, char** argv) {
     pending = 0;
     Require(sceSslCheckRecvPending(0, &pending) == ErrorInvalidId && pending == 1, "a pending check of connection id 0 changed");
     Require(sceSslCheckRecvPending(untrusted, nullptr) == ErrorInvalidValue, "a pending check accepted a null output");
-    Require(sceSslCheckRecvPending(untrusted, reinterpret_cast<std::uint8_t*>(0x10)) == ErrorInvalidValue,
-        "a pending check accepted an unwritable output");
+    errno = 71;
+    Require(Faults([&] { sceSslCheckRecvPending(untrusted, reinterpret_cast<std::uint8_t*>(0x10)); }, "sceSslCheckRecvPending") && errno == 71,
+        "a pending check with an unwritable output did not fault or changed errno");
 
     const int unverifiedSocket = sockets.Open(server.port);
     const int unverified = sceSslCreateConnection(empty, unverifiedSocket, "localhost");

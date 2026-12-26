@@ -1557,7 +1557,7 @@ int APS5_VABI sceSslCheckRecvPending(int sslConnectionId, std::uint8_t* pending)
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(pending, &value, sizeof(value));
     errno = savedErrno;
-    if (!copied) return ErrorInvalidValue;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     std::lock_guard lock(State().mutex);
     return FindConnection(sslConnectionId) ? 0 : ErrorInvalidId;
 }
