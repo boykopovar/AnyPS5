@@ -61,6 +61,7 @@ struct Registry {
     std::shared_ptr<const RangeList> readableLease;
     std::shared_ptr<const RangeList> allLease;
     std::vector<ListedBlock> listed;
+    std::vector<std::weak_ptr<const SpanLease::Spans>> precisePins;
     std::uint64_t backingSerials = 0;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> retiring;
 };
@@ -857,6 +858,8 @@ bool GuestAllocationsWaitedForPins_nid_postfix(void* mutation, const std::pair<s
     registry().readableLease.reset();
     registry().allLease.reset();
     for (const auto& [spanAddress, spanBytes] : spans) dropListedOverlapping(spanAddress, spanBytes);
+    auto& precise = registry().precisePins;
+    std::erase_if(precise, [](const auto& weak) { return weak.expired(); });
     const auto pinned = std::find_if(spans.begin(), spans.end(), [&](const auto& span) {
         const auto [address, bytes] = span;
         const auto end = address + bytes;
@@ -866,6 +869,10 @@ bool GuestAllocationsWaitedForPins_nid_postfix(void* mutation, const std::pair<s
             const auto& [base, range] = *it;
             if (base >= end && base != address) break;
             if (((address < base + range->bytes && base < end) || base == address) && range.use_count() != 1) return true;
+        }
+        for (const auto& weak : precise) {
+            const auto held = weak.lock();
+            if (held != nullptr && std::any_of(held->begin(), held->end(), [&](const auto& pin) { return address < pin.second && pin.first < end; })) return true;
         }
         return false;
     });
@@ -1232,6 +1239,27 @@ Lease GuestAllocationsAcquire_nid_postfix() {
     auto ranges = listReadable();
     if (registry().retiring.empty()) registry().readableLease = ranges;
     return Lease(std::move(ranges));
+}
+
+SpanLease GuestAllocationsAcquireReadableSpans_nid_no_patch(std::span<const std::pair<std::uint64_t, std::size_t>> spans) {
+    std::lock_guard lock(registry().mutex);
+    if (spans.empty()) return {};
+    auto held = std::make_shared<SpanLease::Spans>();
+    held->reserve(spans.size());
+    for (const auto [address, bytes] : spans) {
+        if (address == 0u || bytes == 0u || bytes > std::numeric_limits<std::uint64_t>::max() - address) return {};
+        const auto end = address + bytes;
+        for (auto cursor = address; cursor < end;) {
+            const auto range = lookupLocked(cursor, false);
+            if (range == nullptr || !range->HostReadable() || isRetiring(*range)) return {};
+            cursor = std::min(end, range->address + range->bytes);
+        }
+        held->emplace_back(address, end);
+    }
+    auto& precise = registry().precisePins;
+    std::erase_if(precise, [](const auto& weak) { return weak.expired(); });
+    precise.push_back(held);
+    return SpanLease(std::move(held));
 }
 
 Lease GuestAllocationsAcquireMapped_nid_no_patch(const Mapped& mapped) {
