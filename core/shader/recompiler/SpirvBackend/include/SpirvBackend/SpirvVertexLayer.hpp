@@ -69,11 +69,6 @@ struct VertexLayerOutput {
 [[nodiscard]] inline std::optional<VertexLayerOutput> FindVertexLayerOutput(std::span<const std::uint32_t> words) {
     if (words.size() < 5u || words[0] != spv::MagicNumber) return std::nullopt;
     std::optional<std::size_t> decoration;
-    std::map<std::uint32_t, std::uint32_t> locations;
-    std::set<std::uint32_t> components;
-    std::map<std::uint32_t, std::uint32_t> pointees;
-    std::set<std::uint32_t> unsignedInts;
-    std::map<std::uint32_t, std::uint32_t> outputs;
     for (std::size_t i = 5; i < words.size();) {
         const auto count = words[i] >> 16u;
         const auto opcode = words[i] & 0xffffu;
@@ -85,16 +80,26 @@ struct VertexLayerOutput {
                 if (decoration) throw std::runtime_error("Vertex layer output: more than one gl_Layer decoration");
                 decoration = i;
             }
-            if (word[2] == spv::DecorationLocation && count == 4u) locations[word[1]] = word[3];
-            if (word[2] == spv::DecorationComponent) components.insert(word[1]);
         }
         if (opcode == spv::OpMemberDecorate && count == 5u && word[3] == spv::DecorationBuiltIn && (word[4] == spv::BuiltInLayer || word[4] == spv::BuiltInViewportIndex)) throw std::runtime_error("Vertex layer output: gl_Layer or gl_ViewportIndex is a block member");
-        if (opcode == spv::OpTypePointer && count == 4u) pointees[word[1]] = word[3];
-        if (opcode == spv::OpTypeInt && count == 4u && word[2] == 32u && word[3] == 0u) unsignedInts.insert(word[1]);
-        if (opcode == spv::OpVariable && count >= 4u && word[3] == spv::StorageClassOutput) outputs[word[2]] = word[1];
         i += count;
     }
     if (!decoration) return std::nullopt;
+    std::map<std::uint32_t, std::uint32_t> locations;
+    std::set<std::uint32_t> components;
+    std::map<std::uint32_t, std::uint32_t> pointees;
+    std::set<std::uint32_t> unsignedInts;
+    std::map<std::uint32_t, std::uint32_t> outputs;
+    for (std::size_t i = 5; i < words.size(); i += words[i] >> 16u) {
+        const auto count = words[i] >> 16u;
+        const auto opcode = words[i] & 0xffffu;
+        const auto* word = words.data() + i;
+        if (opcode == spv::OpDecorate && count == 4u && word[2] == spv::DecorationLocation) locations[word[1]] = word[3];
+        if (opcode == spv::OpDecorate && count >= 3u && word[2] == spv::DecorationComponent) components.insert(word[1]);
+        if (opcode == spv::OpTypePointer && count == 4u) pointees[word[1]] = word[3];
+        if (opcode == spv::OpTypeInt && count == 4u && word[2] == 32u && word[3] == 0u) unsignedInts.insert(word[1]);
+        if (opcode == spv::OpVariable && count >= 4u && word[3] == spv::StorageClassOutput) outputs[word[2]] = word[1];
+    }
     const auto variable = words[*decoration + 1];
     const auto output = outputs.find(variable);
     if (output == outputs.end()) throw std::runtime_error("Vertex layer output: gl_Layer is not an output variable");
