@@ -69,6 +69,7 @@ struct AddressedCase {
     const char* name;
     std::span<const std::uint32_t> code;
     bool inLoop;
+    bool runtimeDescriptors = false;
 };
 
 std::size_t ReachableBarriers(std::span<const std::uint32_t> spirv) {
@@ -116,7 +117,7 @@ void CheckAddressedLoads(AgcDriver::VulkanDevice& device) {
     alignas(256) static constexpr std::array<std::uint32_t, 11> halfwordOnce{
         0xbe8c0404u, 0x360000bfu, 0x343e0082u, 0xdc299000u, 0x1e0c001fu, 0xbf8c3f70u, 0x7e040300u, 0x7e06031eu, 0xe0706000u, 0x80000302u, 0xbf810000u,
     };
-    const std::array<AddressedCase, 4> cases{{{"halfword in a loop", AddressedHalfwordCode, true}, {"dword in a loop", dwordLoop, true}, {"halfword outside loops", halfwordOnce, false}, {"dword outside loops", dwordOnce, false}}};
+    const std::array<AddressedCase, 5> cases{{{"halfword in a loop", AddressedHalfwordCode, true}, {"dword in a loop", dwordLoop, true}, {"halfword outside loops", halfwordOnce, false}, {"dword outside loops", dwordOnce, false}, {"formatted in a loop after one outside it", FormattedCode, true, true}}};
     const auto registers = WaitUserData();
     const std::vector<std::uint32_t> userData(registers.begin(), registers.end());
     const ShaderRecompiler::ShaderComputeStageInfo compute{{64, 1, 1}, 0, {false, false, false}, false, 1};
@@ -132,6 +133,7 @@ void CheckAddressedLoads(AgcDriver::VulkanDevice& device) {
             };
             request.useCache = false;
             request.target.coherentLoopLoadBarriers = barriers;
+            request.target.runtimeBufferDescriptors = item.runtimeDescriptors;
             const auto result = ShaderRecompiler::Recompile(request);
             reachable[barriers] = ReachableBarriers(result.spirv.Words());
         }

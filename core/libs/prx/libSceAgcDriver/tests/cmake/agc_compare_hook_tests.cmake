@@ -2,6 +2,7 @@ if(BUILD_TESTING)
     add_test_executable(agc_compare_hook_tests
             tests/CompareHook.cpp
             Execution/src/GuestMemory.cpp
+            Execution/src/ProfileOutput.cpp
             Graphics/src/RuntimeSwitches.cpp
             Execution/src/PerformanceTraceThread.cpp
     )

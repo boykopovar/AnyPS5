@@ -25,6 +25,7 @@
 #include "prx/libc/include/AppArchive.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
+#include "prx/libkernel/Equeue/include/VnodeSetattr.hpp"
 #include "prx/libkernel/Semaphore/include/Ksem.hpp"
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
 #include "prx/libkernel/Equeue/include/EdgeWatch.hpp"
@@ -1108,12 +1109,12 @@ int APS5_VABI chmod_nid_postfix(const char* path, int mode) {
     path = copy.c_str();
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native)) return PosixFailure(error);
-    if (NativeChmod(native, mode & 07777) != 0) return PosixResult(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno));
+    if (ChangeWatchedAttributes(native, std::nullopt, [&] { return NativeChmod(native, mode & 07777); }, true) != 0) return PosixResult(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno));
     return 0;
 }
 
 int ChmodNative_nid_no_patch(const std::filesystem::path& native, int mode) {
-    return NativeChmod(native, mode);
+    return ChangeWatchedAttributes(native, std::nullopt, [&] { return NativeChmod(native, mode); }, true);
 }
 
 int ChangeFileFlags_nid_no_patch(const char* function, const char* path, std::uint64_t flags, bool follow) {
@@ -1579,24 +1580,34 @@ int64_t APS5_VABI _fstat_nid_postfix(int d, FileStat* sb) {
     return fstat_nid_disambig1_nid_postfix(d, sb);
 }
 
-int APS5_VABI ftruncate_nid_postfix(int d, int64_t length) {
+static int GuestFtruncate(int d, int64_t length, bool watched) {
     if (File::IsDirectoryDescriptor(d)) return PosixFailure(GUEST_EINVAL);
     if (length < 0 || GuestSockets::IsOpen(d)) {
         return PosixFailure(GUEST_EINVAL);
     }
     if (File::IsArchivedFile(d)) return PosixFailure(GUEST_EINVAL);
+    const auto change = [&] { return NativeFtruncate(d, length); };
+    const auto truncate = [&] {
+        const int shared = File::TruncateSharedMemory_nid_no_patch(d, length);
+        if (shared != -2) return shared;
+        return watched ? ChangeWatchedAttributes(d, length, change) : change();
+    };
 #ifdef _WIN32
-    int error = NativeFtruncate(d, length);
+    int error = truncate();
     if (error != 0) {
         if (error == EACCES) error = GUEST_EINVAL;
         return PosixFailure(SceErrorFromErrno(error) & 0xffff);
     }
 #else
-    if (NativeFtruncate(d, length) != 0) {
+    if (truncate() != 0) {
         return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
     }
 #endif
     return 0;
+}
+
+int APS5_VABI ftruncate_nid_postfix(int d, int64_t length) {
+    return GuestFtruncate(d, length, true);
 }
 
 int APS5_VABI sceKernelFtruncate(int d, int64_t length) {
@@ -2512,7 +2523,7 @@ static int KernelChmod(const char* path, std::uint16_t mode) {
     if (copy.empty()) return SceErrorFromErrno(GUEST_ENOENT);
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native)) return SceKernelError(error);
-    if (NativeChmod(native, mode & 07777) != 0) return SceErrorFromErrno(errno);
+    if (ChangeWatchedAttributes(native, std::nullopt, [&] { return NativeChmod(native, mode & 07777); }, true) != 0) return SceErrorFromErrno(errno);
     return 0;
 }
 
@@ -2530,7 +2541,7 @@ static int KernelFchmod(int d, std::uint16_t mode) {
     const int sharedMemoryResult = File::SetSharedMemoryMode_nid_no_patch(d, mode);
     if (sharedMemoryResult != -2) return sharedMemoryResult == 0 ? 0 : SceErrorFromErrno(errno);
 #endif
-    if (NativeFchmod(d, mode & 07777) != 0) return SceErrorFromErrno(errno);
+    if (ChangeWatchedAttributes(d, std::nullopt, [&] { return NativeFchmod(d, mode & 07777); }, true) != 0) return SceErrorFromErrno(errno);
     return 0;
 }
 
@@ -2573,7 +2584,7 @@ static int KernelTruncate(const char* path, std::int64_t length) {
         return SceErrorFromErrno(NotFoundError_nid_no_patch(native));
     }
     if (std::filesystem::is_directory(status)) return SceErrorFromErrno(GUEST_EISDIR);
-    if (const int failure = NativeTruncate(target, length)) {
+    if (const int failure = ChangeWatchedAttributes(target, length, [&] { return NativeTruncate(target, length); })) {
 #ifdef _WIN32
         if (File::WindowsSymbolicLinkLoop(target)) return SceKernelError(GUEST_ELOOP);
 #endif
@@ -2605,7 +2616,7 @@ static int KernelUtimes(const char* path, const KernelTimeval* times) {
     if (copy.empty()) return SceErrorFromErrno(GUEST_ENOENT);
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native)) return SceKernelError(error);
-    if (NativeUtimes(native, times) != 0) return SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno);
+    if (ChangeWatchedAttributes(native, std::nullopt, [&] { return NativeUtimes(native, times); }) != 0) return SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno);
     return 0;
 }
 
@@ -2636,7 +2647,7 @@ int PosixUtimesAt_nid_no_patch(int directory, const char* path, const KernelTime
     if (!base) return PosixFailure(error);
     std::filesystem::path native;
     if (const int resolveError = ResolvePathInDirectory_nid_no_patch(std::filesystem::path(reinterpret_cast<const char8_t*>(base)), path, native)) return PosixFailure(resolveError);
-    if (NativeUtimes(native, times) != 0) return PosixFailure(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno) & 0xffff);
+    if (ChangeWatchedAttributes(native, std::nullopt, [&] { return NativeUtimes(native, times); }) != 0) return PosixFailure(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno) & 0xffff);
     return 0;
 }
 
@@ -2665,7 +2676,7 @@ static int KernelFutimes(int d, const KernelTimeval* times) {
         }
     }
     if (IsKqueueDescriptor_nid_no_patch(d) || NativeIsPipe(d)) return SceErrorFromErrno(GUEST_EINVAL);
-    if (NativeFutimes(d, times) != 0) return SceErrorFromErrno(errno);
+    if (ChangeWatchedAttributes(d, std::nullopt, [&] { return NativeFutimes(d, times); }) != 0) return SceErrorFromErrno(errno);
     return 0;
 }
 
@@ -2703,4 +2714,8 @@ int64_t APS5_VABI _writev_nid_postfix(int d, const KernelIovec* iov, int iovcnt)
     return writev_nid_postfix(d, iov, iovcnt);
 }
 
+}
+
+int File::TruncateLockedOpen(int descriptor) {
+    return GuestFtruncate(descriptor, 0, false);
 }
