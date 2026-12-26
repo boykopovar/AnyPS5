@@ -215,6 +215,21 @@ class PrepareCheckTests(ReleaseNotesCase):
         self.assertEqual(sorted(path.name for path in self.root.iterdir()), before)
         self.assertFalse((self.root / "missing").exists())
 
+    def test_check_diagnostics_identify_each_missing_size_and_content_mismatch(self):
+        self.write_source(json.dumps({"body": "notes"}))
+        self.body.write_bytes(b"other")
+        diagnostics = []
+        self.assertFalse(prepare_release_notes.prepare_notes(
+            self.source, self.body, self.full, check=True, diagnostics=diagnostics))
+        self.assertEqual(diagnostics, [(self.body, "content differs"), (self.full, "missing")])
+
+        self.body.write_bytes(b"n")
+        self.full.write_bytes(b"notes")
+        diagnostics.clear()
+        self.assertFalse(prepare_release_notes.prepare_notes(
+            self.source, self.body, self.full, check=True, diagnostics=diagnostics))
+        self.assertEqual(diagnostics, [(self.body, "size differs")])
+
 
 class PrepareDistinctPathTests(ReleaseNotesCase):
     def test_input_and_outputs_must_be_distinct_files_in_both_modes(self):
@@ -422,6 +437,22 @@ class MainTests(ReleaseNotesCase):
         self.write_source(json.dumps({"body": "## New Contributors\n* a\n"}))
         self.assertEqual(self.run_main(self.arguments())[0], 0)
         self.assertEqual(self.run_main(self.arguments("--check")), (0, "", ""))
+
+    def test_check_details_name_stale_outputs_without_showing_note_text(self):
+        self.write_source(json.dumps({"body": "secret release notes"}))
+        self.body.write_bytes(b"secret release texts")
+        code, stdout, stderr = self.run_main(self.arguments("--check", "--check-details"))
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn(f"{self.body}: content differs", stderr)
+        self.assertIn(f"{self.full}: missing", stderr)
+        self.assertNotIn("secret release", stderr)
+        self.assertEqual(self.body.read_bytes(), b"secret release texts")
+        self.assertFalse(self.full.exists())
+
+    def test_check_details_requires_check_mode(self):
+        code, stdout, stderr = self.run_main(self.arguments("--check-details"))
+        self.assertEqual((code, stdout), (2, ""))
+        self.assertIn("--check-details requires --check", stderr)
 
     def test_input_and_output_errors_exit_two_with_a_message_and_no_traceback(self):
         self.write_source("{")
