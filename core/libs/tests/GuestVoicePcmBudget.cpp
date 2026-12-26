@@ -41,6 +41,22 @@ int main() {
     std::uint32_t output = 255;
     Require(sceVoiceCreatePort(&output, &outputParam) == 0 && output < 128);
 
+    auto overflowParam = PcmPort(3, 1024);
+    std::uint32_t port = 123;
+    Require(sceVoiceCreatePort(&port, &overflowParam) == ResourceFull && port == 255);
+    Require(sceVoiceDeletePort(output) == 0);
+
+    auto tooLargeParam = PcmPort(3, 4608);
+    port = 123;
+    Require(sceVoiceCreatePort(&port, &tooLargeParam) == ResourceFull && port == 255);
+    VoicePortInfo inputInfo{};
+    Require(sceVoiceGetPortInfo(input, &inputInfo) == 0 && inputInfo.port_type == 1);
+
+    auto exactFitParam = PcmPort(3, 4096);
+    std::uint32_t exactFit = 255;
+    Require(sceVoiceCreatePort(&exactFit, &exactFitParam) == 0 && exactFit < 128);
+    Require(sceVoiceGetPortInfo(input, &inputInfo) == 0 && inputInfo.port_type == 1);
+
     Require(sceVoiceEnd_nid_postfix() == 0);
     return 0;
 }
