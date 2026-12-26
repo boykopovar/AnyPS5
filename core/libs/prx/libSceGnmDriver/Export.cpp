@@ -725,6 +725,7 @@ int APS5_VABI sceGnmSubmitAndFlipCommandBuffers(std::uint32_t count, std::uint32
     if (kind != PrepareFlip && kind != PrepareFlipLabel && kind != PrepareFlipInterrupt && kind != PrepareFlipLabelInterrupt)
         return GNM_ERROR_FLIP_RESERVATION_INVALID;
     if (!VideoOutBufferRegistered_nid_postfix(static_cast<int>(handle), static_cast<int>(index))) return GNM_ERROR_FLIP_REQUEST_FAILED;
+    if (kind == PrepareFlipInterrupt || kind == PrepareFlipLabelInterrupt) NotImplemented_nid_no_patch("sceGnmSubmitAndFlipCommandBuffers with an interrupt flip reservation kind");
     std::lock_guard lock(g_submitMutex);
     PatchFlip(reserve, handle, index, flipMode, flipArg);
     SubmitLocked(count, dcbs, dcbBytes, ccbs, ccbBytes);
