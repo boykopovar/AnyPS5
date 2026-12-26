@@ -623,11 +623,6 @@ double APS5_VABI cabs_nid_postfix(__complex__ double z) { return hypot_nid_postf
 float APS5_VABI cabsf_nid_postfix(__complex__ float z) { return hypotf_nid_postfix(__real__ z, __imag__ z); }
 long double APS5_VABI cabsl_nid_postfix(__complex__ long double z) { return hypotl_nid_postfix(__real__ z, __imag__ z); }
 
-__complex__ double APS5_VABI csqrt_nid_postfix(__complex__ double z) {
-    const auto result = std::sqrt(std::complex<double>(__real__ z, __imag__ z));
-    return MakeComplex(result.real(), result.imag());
-}
-
 __complex__ double APS5_VABI cpow_nid_postfix(__complex__ double x, __complex__ double y) {
     const auto result = std::pow(std::complex<double>(__real__ x, __imag__ x), std::complex<double>(__real__ y, __imag__ y));
     return MakeComplex(result.real(), result.imag());
@@ -791,11 +786,6 @@ __complex__ float APS5_VABI ctanhf_nid_postfix(__complex__ float z) {
 
 __complex__ float APS5_VABI cpowf_nid_postfix(__complex__ float x, __complex__ float y) {
     const auto result = std::pow(std::complex<float>(__real__ x, __imag__ x), std::complex<float>(__real__ y, __imag__ y));
-    return MakeComplex(result.real(), result.imag());
-}
-
-__complex__ long double APS5_VABI csqrtl_nid_postfix(__complex__ long double z) {
-    const auto result = std::sqrt(std::complex<long double>(__real__ z, __imag__ z));
     return MakeComplex(result.real(), result.imag());
 }
 

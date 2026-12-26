@@ -246,5 +246,14 @@ int main() {
     Require(__real__ expInfinities == 0 && __imag__ expInfinities == 0);
     const __complex__ long double sinhInfinities = csinhl_nid_postfix(Make(infinity, infinity));
     Require(std::isinf(__real__ sinhInfinities) && std::isnan(__imag__ sinhInfinities));
+    if constexpr (LDBL_MANT_DIG == 64) {
+        const __complex__ long double rootLarge = csqrtl_nid_postfix(Make(-LDBL_MAX, -LDBL_MAX));
+        Require(Close(__real__ rootLarge, std::ldexp(0x1.d203138f6c828266p+0L, 8190)) && Close(__imag__ rootLarge, -std::ldexp(0x1.19435caffa9f8b56p+0L, 8192)));
+        const long double smallest = std::numeric_limits<long double>::denorm_min();
+        const __complex__ long double rootSmall = csqrtl_nid_postfix(Make(-smallest, -smallest));
+        Require(Close(__real__ rootSmall, std::ldexp(0x1.49852f983efdd57cp+0L, -8224)) && Close(__imag__ rootSmall, -std::ldexp(0x1.8dc42193d5c02bf2p+0L, -8223)));
+        const __complex__ long double rootNearCut = csqrtl_nid_postfix(Make(-LDBL_MIN, -smallest));
+        Require(Close(__real__ rootNearCut, std::ldexp(1.0L, -8255)) && Close(__imag__ rootNearCut, -std::ldexp(1.0L, -8191)));
+    }
     return 0;
 }
