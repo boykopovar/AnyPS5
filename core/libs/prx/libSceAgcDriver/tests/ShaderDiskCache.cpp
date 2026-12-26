@@ -3866,6 +3866,47 @@ void verifyPlanAcrossProcesses(const std::filesystem::path& self) {
     run("--load-plan-switch");
 }
 
+void verifyCachedDepthFormats(const SpirvTarget& target, const ShaderComputeStageInfo& compute, bool warm) {
+    constexpr std::array code{0x34020087u, 0xe0301000u, 0x80000201u, 0xe0301004u, 0x80000301u, 0xe0301018u, 0x80000801u, 0xbf8c3f70u,
+                              0x7e280308u, 0x7e2a0302u, 0x7e2c0303u, 0xf0bc0108u, 0x00610c14u, 0xbf8c3f70u, 0xe0701020u, 0x80000c01u, 0xbf810000u};
+    const auto before = ShaderDiskCache::Totals();
+    for (const auto pushBytes : {128u, 0u}) {
+        std::shared_ptr<const SourceHandle> handle;
+        PipelineIdentity first;
+        const auto sequence = warm ? std::array{22u, 7u, 22u} : std::array{7u, 22u, 7u};
+        for (const auto format : sequence) {
+            const std::array<std::uint32_t, 16> user{0x100000u, 0, 4096u, 0x31016facu, 0x2000u,
+                (format << 20u) | (3u << 30u), 3u | (15u << 14u), 0x90000facu, 0, 0, 0, 0, 2u << 12u, 0xfffu << 12u, 1u << 26u, 0};
+            RecompileRequest request{{ShaderStage::Compute, 0x9000u, code, 0, {}},
+                {32u, 0u, user, compute, std::nullopt, std::nullopt, {}}, target, {0, 0, 0, pushBytes}};
+            if (!handle) handle = PrepareShader(request);
+            const auto invocation = PreparedShaderInvocation::TryCreate(request, handle);
+            require(invocation.has_value(), "cached depth request lost its prepared handle");
+            SrtRuntime runtime;
+            runtime.userData = user;
+            runtime.shaderBase = request.shader.codeAddress;
+            const auto result = invocation->Materialize(*invocation->Capture(runtime));
+            if (first.Empty()) first = result->Identity();
+            require(!first.Empty() && first == result->Identity(), "depth format changed the cached pipeline identity");
+            std::uint32_t packed = 0;
+            if (pushBytes) {
+                const auto& data = result->pushConstants;
+                require(!data.empty() && data.size() == result->shaderDataDwords * sizeof(packed), "missing depth push data");
+                std::memcpy(&packed, data.data() + data.size() - sizeof(packed), sizeof(packed));
+            } else {
+                const auto data = std::ranges::find(result->bindings, DescriptorRole::ShaderData, &DescriptorBinding::role);
+                require(data != result->bindings.end() && result->pushConstants.empty() && !data->guestDescriptor.empty(), "missing depth storage data");
+                packed = data->guestDescriptor.back();
+            }
+            require(packed == (0xfacu | (format << 20u)), "cached dispatch reused another depth comparison format");
+        }
+    }
+    ShaderDiskCache::Flush();
+    const auto after = ShaderDiskCache::Totals();
+    if (warm) require(after.planHits > before.planHits && after.hits >= before.hits + 2 && after.misses == before.misses, "cache reload missed depth variants");
+    std::cout << "depth format cache: warm=" << warm << " hits=" << after.hits - before.hits << " misses=" << after.misses - before.misses << '\n';
+}
+
 void verifyCachedImageComponents(bool warm) {
     constexpr std::array code{0x7e3c02ffu, 0x3fa00000u, 0x7e3e02ffu, 0x3f000000u, 0xf0800808u,
                               0x00610a1eu, 0x34060082u, 0xe0701000u, 0x80000a03u, 0xbf810000u};
@@ -3925,6 +3966,7 @@ void verifyCachedImageComponents(bool warm) {
     const auto counts = ShaderDiskCache::Totals();
     std::cout << "planHits=" << counts.planHits << " variantHits=" << counts.hits << " variantMisses=" << counts.misses << '\n';
     if (warm) require(counts.planHits && counts.hits >= 2 && counts.misses == 0, "warm component test missed disk entries");
+    verifyCachedDepthFormats(target, compute, warm);
 }
 
 void verifyDefaultDirectory(const std::filesystem::path& self) {
