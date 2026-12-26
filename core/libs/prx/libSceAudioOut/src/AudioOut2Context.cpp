@@ -39,7 +39,6 @@ static constexpr std::uint64_t CALL_TRACE_FULL = 16;
 // pushing thread's scheduling jitter does not starve it; the pad device queues as much silence ahead
 // of its first grain.
 static constexpr std::uint32_t CUSHION_MS = 40;
-// Grains the device has not played are not allowed to run further ahead than this; newer ones are dropped.
 static constexpr std::uint32_t MAX_QUEUED_MS = 250;
 static constexpr std::uint32_t UNPUBLISHED_QUEUE_LEVEL = std::numeric_limits<std::uint32_t>::max();
 static constexpr std::uint32_t MAX_GRAIN = AUDIO_OUT2_SAMPLE_RATE * MAX_QUEUED_MS / 1000;
@@ -111,6 +110,10 @@ static std::uint32_t UnplayedGrains(const AudioOut2Context& context) {
 
 static std::uint32_t PendingMs(const AudioOut2Context& context) {
     return static_cast<std::uint32_t>(static_cast<std::uint64_t>(UnplayedGrains(context)) * context.grain * 1000 / AUDIO_OUT2_SAMPLE_RATE);
+}
+
+static bool OverQueueLimit(const AudioOut2Context& context) {
+    return PendingMs(context) > MAX_QUEUED_MS && UnplayedGrains(context) >= std::uint64_t{CushionGrains(context)} + context.queueDepth;
 }
 
 // Retires the modelled grains whose playback finished by now. The caller holds the context lock.
@@ -319,7 +322,7 @@ static void QueuePendingGrain(AudioOut2Context& context) {
     Render(context, context.pendingGrains.front());
     context.pendingGrains.pop_front();
     context.pendingSince.pop_front();
-    if (PendingMs(context) > MAX_QUEUED_MS) ++context.dropped;
+    if (OverQueueLimit(context)) ++context.dropped;
     else context.output.insert(context.output.end(), context.mix.begin(), context.mix.end());
 }
 
@@ -544,7 +547,7 @@ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t block
         Render(*context, grain);
     } else if (context->advancedMode) {
         Render(*context, grain);
-        if (PendingMs(*context) > MAX_QUEUED_MS) context->dropped++;
+        if (OverQueueLimit(*context)) context->dropped++;
         else context->output.insert(context->output.end(), context->mix.begin(), context->mix.end());
     } else {
         context->pendingGrains.push_back(std::move(grain));

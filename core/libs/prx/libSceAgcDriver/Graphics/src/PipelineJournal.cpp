@@ -51,7 +51,7 @@ static_assert(sizeof(VkStencilOpState) == 28, "VkStencilOpState changed: update 
 static_assert(sizeof(VkVertexInputBindingDescription) == 12, "VkVertexInputBindingDescription changed: update the recipe codec");
 static_assert(sizeof(VkVertexInputAttributeDescription) == 16, "VkVertexInputAttributeDescription changed: update the recipe codec");
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
-static_assert(sizeof(State) == 1072, "State changed: update CanonicalPipelineState and the recipe codec");
+static_assert(sizeof(State) == 1080, "State changed: update CanonicalPipelineState and the recipe codec");
 static_assert(sizeof(ShaderStages) == 172, "ShaderStages changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfiguration changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update the recipe codec");
@@ -78,7 +78,7 @@ constexpr std::size_t fieldCount() {
 
 static_assert(fieldCount<ShaderRecompiler::CompiledShaderArtifact>() == 40, "CompiledShaderArtifact changed: update encodeStage and decodeStage if pipeline creation reads the new field");
 static_assert(fieldCount<ShaderRecompiler::ShaderInvocation>() == 15, "ShaderInvocation changed: update encodeStage and decodeStage if pipeline creation reads the new field");
-static_assert(fieldCount<ShaderRecompiler::DescriptorBinding>() == 31, "DescriptorBinding changed: update encodeStage and decodeStage if pipeline creation reads the new field");
+static_assert(fieldCount<ShaderRecompiler::DescriptorBinding>() == 32, "DescriptorBinding changed: update encodeStage and decodeStage if pipeline creation reads the new field");
 
 constexpr std::uint32_t FileMagic = 0x4c4a5041u;
 // Bumped when the recipe codec, CanonicalPipelineState or the store key change in a way the
@@ -462,7 +462,7 @@ void decodeFlags(Reader& reader, ShaderRecompiler::ElementFlags& flags) {
 
 void encodeStage(Writer& writer, const ShaderRecompiler::RecompileResult& result) {
     writer.U32(result.runtimeAbiVersion);
-    writer.Raws(result.spirv.Words());
+    writer.Raws(std::span<const std::uint32_t>(result.spirv.Words()));
     writer.U64(result.specialization.size());
     for (const auto& constant : result.specialization) {
         writer.U32(constant.id);
@@ -1481,10 +1481,8 @@ private:
         bool overCap = false;
         {
             std::lock_guard lock(mutex);
-            if (!headerValid) {
-                fresh = !headerOk;
-                replaced = headerOk;
-            } else {
+            fresh = !headerValid;
+            if (!fresh) {
                 const auto size = std::filesystem::file_size(path, error);
                 if (error || size < validBytes || !headerOk) replaced = true;
                 else if (size > validBytes) {
@@ -1499,6 +1497,11 @@ private:
         if (replaced) {
             if (!indexLocked()) throw std::runtime_error("the journal could not be read");
             return false;
+        }
+        if (fresh && std::filesystem::exists(path, error)) {
+            if (!indexLocked()) throw std::runtime_error("the journal could not be read");
+            std::lock_guard lock(mutex);
+            if (headerValid) return false;
         }
         if (overCap) {
             std::uint64_t needed = batchSize;
