@@ -438,7 +438,8 @@ int APS5_VABI sceUserServiceGetGamePresets(int user_id, UserServiceGamePresets* 
  UserServiceGamePresets localPresets{};
  localPresets.display_sub_titles = ConfiguredSubtitlesPreset();
  const int savedErrno = errno;
- const bool copied = GuestCopyOut_nid_no_patch(presets, &localPresets, sizeof(localPresets));
+ constexpr std::size_t firstPreset = offsetof(UserServiceGamePresets, difficulty);
+ const bool copied = GuestCopyOut_nid_no_patch(reinterpret_cast<std::byte*>(presets) + firstPreset, reinterpret_cast<const std::byte*>(&localPresets) + firstPreset, sizeof(localPresets) - firstPreset);
  errno = savedErrno;
  if (!copied) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
