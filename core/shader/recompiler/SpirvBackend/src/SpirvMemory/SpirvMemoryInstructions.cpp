@@ -755,13 +755,17 @@ void StoreAddress(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t
             const auto data = ctx.Arg(inst, inst.ArgumentCount() - 2u);
             if (!RoutesApertures(state, mem)) {
                 EmitBdaStore(ctx, inst, address, data, bits);
+                EmitBdaStoreBarrier(state);
                 return;
             }
             const auto split = SplitAperture(state, address);
             EmitIfCondition(state, split.shared, [&] { StoreApertureElement(ctx, ResourceKind::Lds, split.low, bits, data); });
             EmitIfCondition(state, split.priv, [&] { StoreApertureElement(ctx, ResourceKind::Scratch, split.low, bits, data); });
             const auto global = Unary(state, spv::OpLogicalNot, TypeBool(state), Binary(state, spv::OpLogicalOr, TypeBool(state), split.shared, split.priv));
-            EmitIfCondition(state, global, [&] { EmitBdaStore(ctx, inst, address, data, bits); });
+            EmitIfCondition(state, global, [&] {
+                EmitBdaStore(ctx, inst, address, data, bits);
+                EmitBdaStoreBarrier(state);
+            });
         });
         return;
     default:
@@ -2072,6 +2076,7 @@ void StoreAddressWide(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint
         if (mem.kind == ResourceKind::ScalarAddress) offset &= ~3u;
         if (!RoutesApertures(state, mem)) {
             EmitBdaDwordWrites(ctx, inst, base, offset, components, data);
+            EmitBdaStoreBarrier(state);
             return;
         }
         const auto split = SplitAperture(state, AddBdaImmediate(ctx, inst, base, static_cast<std::int32_t>(offset)));
@@ -2085,7 +2090,10 @@ void StoreAddressWide(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint
         EmitIfCondition(state, split.shared, [&] { storeAperture(ResourceKind::Lds); });
         EmitIfCondition(state, split.priv, [&] { storeAperture(ResourceKind::Scratch); });
         const auto global = Unary(state, spv::OpLogicalNot, TypeBool(state), Binary(state, spv::OpLogicalOr, TypeBool(state), split.shared, split.priv));
-        EmitIfCondition(state, global, [&] { EmitBdaDwordWrites(ctx, inst, base, offset, components, data); });
+        EmitIfCondition(state, global, [&] {
+            EmitBdaDwordWrites(ctx, inst, base, offset, components, data);
+            EmitBdaStoreBarrier(state);
+        });
     });
 }
 

@@ -28,8 +28,18 @@ constexpr std::size_t ResultOffset = BlockBytes / 2;
 constexpr std::uint32_t Threads = 32;
 constexpr std::uint32_t Before = 0x40u;
 constexpr std::uint32_t Value = 0x100u;
+constexpr std::uint32_t GlobalStoreByte = 0xdc608000u;
+constexpr std::uint32_t GlobalStoreShort = 0xdc688000u;
 constexpr std::uint32_t GlobalStoreDword = 0xdc708000u;
+constexpr std::uint32_t GlobalStoreDwordx2 = 0xdc748000u;
 constexpr std::uint32_t GlobalAtomicAdd = 0xdcc88000u;
+constexpr std::uint32_t FlatStoreDword = 0xdc700000u;
+constexpr std::uint32_t FlatStoreDwordx2 = 0xdc740000u;
+constexpr std::uint32_t BufferStoreDword = 0xe0701000u;
+constexpr std::uint32_t BufferStoreFormatX = 0xe0101000u;
+constexpr std::uint32_t GlobalOperands = 0x00040201u;
+constexpr std::uint32_t FlatOperands = 0x007d0208u;
+constexpr std::uint32_t WholeWindowOperands = 0x80030201u;
 
 class GuestBlock {
 public:
@@ -54,6 +64,7 @@ private:
 struct Case {
     const char* name;
     std::uint32_t write;
+    std::uint32_t operands;
     std::uint32_t kept;
 };
 
@@ -66,16 +77,16 @@ void Run(AgcDriver::VulkanDevice& device, GuestBlock& guest, const Case& test) {
     std::fill_n(data, BlockBytes / 4u, Before);
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data));
     const auto source = BufferDescriptor(address, Threads * 4u);
-    const auto results = address + ResultOffset;
-    std::vector<std::uint32_t> userData(12, 0u);
+    const auto results = BufferDescriptor(address + ResultOffset, Threads * 8u);
+    std::vector<std::uint32_t> userData(14, 0u);
     std::copy(source.begin(), source.end(), userData.begin());
     userData[4] = static_cast<std::uint32_t>(address);
     userData[5] = static_cast<std::uint32_t>(address >> 32u);
-    userData[8] = static_cast<std::uint32_t>(results);
-    userData[9] = static_cast<std::uint32_t>(results >> 32u);
+    std::copy(results.begin(), results.end(), userData.begin() + 8);
+    std::copy_n(source.begin(), 2, userData.begin() + 12);
     const std::vector<std::uint32_t> code{
-        0x34020082u, 0x4a0400ffu, Value, 0xe0301000u, 0x80000401u, 0xbf8c0000u, test.write, 0x00040201u, 0xbbfd0000u,
-        0xe0301000u, 0x80000501u, 0xbf8c0000u, 0x340c0083u, 0xdc748000u, 0x00080406u, 0xbbfd0000u, 0xbf810000u,
+        0xbe8e03c1u, 0xbe8f03ffu, source[3], 0x34020082u, 0x4a0400ffu, Value, 0x4a060481u, 0x4a100204u, 0x7e120205u, 0xe0301000u, 0x80000401u, 0xbf8c0000u, test.write, test.operands, 0xbbfd0000u,
+        0xe0301000u, 0x80000501u, 0xbf8c0000u, 0x340c0083u, 0xe0741000u, 0x80020406u, 0xbbfd0000u, 0xbf810000u,
     };
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(std::span(code))}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
@@ -109,8 +120,15 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         GuestBlock guest;
-        Run(*device, guest, {"global_store_dword", GlobalStoreDword, 0u});
-        Run(*device, guest, {"global_atomic_add", GlobalAtomicAdd, Before});
+        Run(*device, guest, {"global_store_dword", GlobalStoreDword, GlobalOperands, 0u});
+        Run(*device, guest, {"global_store_byte", GlobalStoreByte, GlobalOperands, 0u - Value});
+        Run(*device, guest, {"global_store_short", GlobalStoreShort, GlobalOperands, 0u});
+        Run(*device, guest, {"global_store_dwordx2", GlobalStoreDwordx2, GlobalOperands, 0u});
+        Run(*device, guest, {"flat_store_dword", FlatStoreDword, FlatOperands, 0u});
+        Run(*device, guest, {"flat_store_dwordx2", FlatStoreDwordx2, FlatOperands, 0u});
+        Run(*device, guest, {"global_atomic_add", GlobalAtomicAdd, GlobalOperands, Before});
+        Run(*device, guest, {"buffer_store_dword over the whole window", BufferStoreDword, WholeWindowOperands, 0u});
+        Run(*device, guest, {"buffer_store_format_x over the whole window", BufferStoreFormatX, WholeWindowOperands, 0u});
         std::puts("buffer load after global store tests passed");
         return 0;
     } catch (const std::exception& error) {
