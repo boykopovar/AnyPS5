@@ -14,6 +14,7 @@ using AgcDriver::DriverDetail::DefaultLabelIdle;
 using AgcDriver::DriverDetail::EffectiveLabelIdleDeadline;
 using AgcDriver::DriverDetail::LabelDeadlines;
 using AgcDriver::DriverDetail::ReadLabelDeadlines;
+using AgcDriver::DriverDetail::ReadTrappedLabelDeadline;
 using std::chrono::microseconds;
 
 void require(bool condition, const std::string& reason) {
@@ -100,6 +101,13 @@ void activeWaitersSelectTheWaiterDeadline() {
     require(EffectiveLabelIdleDeadline(batched) == batched.idle, "a boundary did not return to the idle deadline");
 }
 
+void trappedDeadline() {
+    require(ReadTrappedLabelDeadline(nullptr, microseconds(1000)) == microseconds(4000), "unset APS5_LABEL_TRAPPED_FLUSH_US is 4000 us");
+    require(ReadTrappedLabelDeadline("10000", microseconds(1000)) == microseconds(10000), "APS5_LABEL_TRAPPED_FLUSH_US sets the trapped deadline");
+    require(ReadTrappedLabelDeadline("200", microseconds(1000)) == microseconds(1000), "the trapped deadline cannot go below the busy deadline");
+    require(ReadTrappedLabelDeadline(nullptr, microseconds(6000)) == microseconds(6000), "a busy deadline past 4000 us raises the trapped default");
+}
+
 }
 
 int main() {
@@ -108,6 +116,7 @@ int main() {
     try {
         optIn();
         activeWaitersSelectTheWaiterDeadline();
+        trappedDeadline();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "label deadlines: %s\n", error.what());
         return 1;

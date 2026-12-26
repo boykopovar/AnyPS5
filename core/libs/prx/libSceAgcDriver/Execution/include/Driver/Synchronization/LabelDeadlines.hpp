@@ -6,6 +6,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <string_view>
 
 namespace AgcDriver::DriverDetail {
@@ -60,6 +61,10 @@ inline std::uint32_t ActiveLabelWaiterCount() {
 
 inline std::chrono::microseconds EffectiveLabelIdleDeadline(const LabelDeadlines& deadlines) {
     return ActiveLabelWaiterCount() != 0 ? deadlines.waiter : deadlines.idle;
+}
+
+inline std::chrono::microseconds ReadTrappedLabelDeadline(const char* trappedUs, std::chrono::microseconds busy) {
+    return std::max(busy, std::chrono::microseconds(trappedUs != nullptr ? std::atoi(trappedUs) : 4000));
 }
 
 }

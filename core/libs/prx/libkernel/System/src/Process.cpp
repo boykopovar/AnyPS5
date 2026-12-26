@@ -920,10 +920,12 @@ int APS5_VABI setrlimit_nid_postfix(int resource, const GuestResourceLimit* limi
         guestProcessResourceLimit = requested;
         return 0;
     }
-    if (resource == guestRlimitCore && requested.rlim_max == current.rlim_max) {
+    if (resource == guestRlimitCore) {
         std::lock_guard lock(coreLimitMutex);
-        guestCoreLimit.rlim_cur = requested.rlim_cur;
-        return 0;
+        if (requested.rlim_max <= guestCoreLimit.rlim_max) {
+            guestCoreLimit = requested;
+            return 0;
+        }
     }
     if ((resource == guestRlimitData || resource == guestRlimitStack) && requested.rlim_cur == current.rlim_cur && requested.rlim_max > current.rlim_max)
         return 0;

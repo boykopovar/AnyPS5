@@ -809,6 +809,15 @@ void filterCallbackDataImports() {
     }
 }
 
+void filterIndirectDataImports() {
+    auto input = fixture();
+    ripOperand(input, 0, {0x48, 0x8D, 0x05}, 0x2010);
+    emit(input, 7, {0xFF, 0x50, 0x08, 0xC3});
+    const std::vector<Relinker::NidReference> references = {{"structureField", {}, 1, 0x300, 0x2018, 0}, {"unusedGot", {}, 6, 0x318, 0x2008, 0}};
+    const auto filtered = Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, elfFixture(input), input.Text, input.TextVaddr);
+    require(filtered.size() == 1 && filtered[0].Nid == references[0].Nid, "Strict ELF filter lost an import behind a non-pointer structure field or retained an unused GOT import");
+}
+
 void filterAndPltCompaction() {
     auto input = fixture();
     importThunk(input, 0, 0x2000);
@@ -2274,6 +2283,7 @@ int main() {
         filterSegmentRelativeImports();
         segmentRelativeBaseAndReachability();
         filterCallbackDataImports();
+        filterIndirectDataImports();
         filterAndPltCompaction();
         relativeTableTargetsBounds();
         pltCompactorBounds();
