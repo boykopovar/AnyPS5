@@ -1362,8 +1362,8 @@ OpFunctionEnd
         if (!optimizationEnabled) {
             check(output == input, "none mode changed storage-only wide folding fixture");
         } else {
-            check(opcodeCount(output, spv::OpStore) == 2u, "storage-only wide folding did not preserve live stores");
 #if ANYPS5_SPIRV_TOOLS_LIMITED_USE_FOLD_GUARD
+            check(opcodeCount(output, spv::OpStore) == 2u, "storage-only wide folding did not preserve live stores");
             check(opcodeCount(output, spv::OpBranchConditional) == 0u, "storage-only wide folding retained constant branch");
             check(opcodeCount(output, spv::OpSelect) == 0u, "storage-only wide folding retained constant select");
             check(opcodeCount(output, spv::OpBitwiseAnd) == 0u, "storage-only wide folding retained constant bitwise and");

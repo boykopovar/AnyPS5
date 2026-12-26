@@ -247,8 +247,9 @@ std::vector<std::uint32_t> ValidateAndOptimizeSpirvInline(std::span<const std::u
             .RegisterPass(spvtools::CreateAggressiveDCEPass(true))
             .RegisterPass(spvtools::CreateVectorDCEPass())
             .RegisterPass(spvtools::CreateDeadInsertElimPass())
-            .RegisterPass(spvtools::CreateDeadBranchElimPass())
-            .RegisterPass(spvtools::CreateIfConversionPass())
+            .RegisterPass(spvtools::CreateDeadBranchElimPass());
+        if (allowFolding) optimizer.RegisterPass(spvtools::CreateSimplificationPass());
+        optimizer.RegisterPass(spvtools::CreateIfConversionPass())
             .RegisterPass(spvtools::CreateCopyPropagateArraysPass())
             .RegisterPass(spvtools::CreateReduceLoadSizePass());
     }
