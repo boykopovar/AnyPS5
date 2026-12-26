@@ -2,6 +2,7 @@
 #include "prx/libSceIcu/Set.hpp"
 #include "prx/libSceIcu/UnicodeSetObject.hpp"
 #include "prx/libSceIcu/include/RttiClassIds.hpp"
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -709,14 +710,17 @@ void Replaceable() {
     Expect(Rejects([&] { _ZNK6icu_6811Replaceable8char32AtEi_nid_postfix(&text, 0); }), "missing Replaceable reader");
     Expect(Rejects([] { _ZNK6icu_6811Replaceable6charAtEi_nid_postfix(nullptr, 0); }), "missing Replaceable");
     alignas(8) unsigned char storage[16]{};
-    storage[8] = 0xa5;
+    std::memset(storage + 8, 0xa5, 8);
+    const auto tailIntact = [&] {
+        return std::all_of(storage + 8, storage + 16, [](unsigned char b) { return b == 0xa5; });
+    };
     _ZN6icu_6811ReplaceableC2ERKS0__nid_postfix(storage, &text);
-    Expect(storage[8] == 0xa5 && Vtable(storage) != table.data(), "the base copy writes only its own vptr");
+    Expect(tailIntact() && Vtable(storage) != table.data(), "the base copy writes only its own vptr");
     Expect(SlotAt<Id>(storage, 2)(storage) == nullptr, "Replaceable inherits the base class ID");
     ExpectInt(SlotAt<Metadata>(storage, 6)(storage), 1, "Replaceable has metadata by default");
     Expect(SlotAt<CloneText>(storage, 7)(storage) == nullptr, "Replaceable has no default clone");
     SlotAt<Destroy>(storage, 0)(storage);
-    Expect(storage[8] == 0xa5, "the base destructor leaves derived storage alone");
+    Expect(tailIntact(), "the base destructor leaves derived storage alone");
     const auto before = liveAllocations;
     auto* heap = uprv_malloc_nid_postfix(sizeof(void*));
     _ZN6icu_6811ReplaceableC2ERKS0__nid_postfix(heap, &text);
