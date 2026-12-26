@@ -8,7 +8,7 @@ const module = new vm.SourceTextModule(readFileSync(new URL("../archive.mjs", im
 await module.link(async name => {
   const exports = name.startsWith("https:") ? { BlobReader: class {}, Uint8ArrayReader: class {}, ZipReader: class {}, ZipWriter: class {}, configure() {} }
     : name === "./i18n.mjs" ? { translate }
-    : { batchMemoryEstimate() {}, batchOutputDirectory() {}, memoryEstimate() {}, MEMORY_LIMIT: 0 };
+    : await import("../batch.mjs");
   return new vm.SyntheticModule(Object.keys(exports), function() { for (const [key, value] of Object.entries(exports)) this.setExport(key, value); }, { context });
 });
 await module.evaluate();

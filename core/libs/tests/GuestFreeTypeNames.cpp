@@ -1,6 +1,7 @@
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "FontFixture.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <array>
@@ -91,6 +92,24 @@ static void CheckFace(FacePair& face, bool names) {
     Require(actual == FT_Get_Postscript_Name(face.guest.host));
 }
 
+static std::uintptr_t g_expectedHostWriteAddress = 0;
+static std::size_t g_expectedHostWriteSize = 0;
+static std::size_t g_expectedHostWriteHits = 0;
+
+static void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize) ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
 int main() {
     GuestLibrary library{};
     FT_Library nativeLibrary = nullptr;
@@ -114,15 +133,38 @@ int main() {
         Require(FT_Get_Postscript_Name_nid_postfix(&unnamed.guest.rec) == nullptr);
         Require(FT_Get_Postscript_Name_nid_postfix(&first.guest.rec) == retained && std::strcmp(retained, "NameFixture-A") == 0);
         static const char readOnlyBuffer[24]{"unchanged"};
-        for (const std::uint32_t index : {1u, 3u, 0x80000000u}) {
-            errno = 71;
-            Require(FT_Get_Glyph_Name_nid_postfix(&first.guest.rec, index, const_cast<char*>(readOnlyBuffer), sizeof(readOnlyBuffer)) ==
-                    FT_Err_Invalid_Argument);
-            Require(errno == 71 && std::strcmp(readOnlyBuffer, "unchanged") == 0);
-            errno = 71;
-            Require(FT_Get_Glyph_Name_nid_postfix(&first.guest.rec, index, reinterpret_cast<void*>(std::uintptr_t{0x10}), 24) ==
-                    FT_Err_Invalid_Argument);
-            Require(errno == 71);
+        {
+            const ScopedHostWriteHook hostWriteHook;
+            for (const std::uint32_t index : {1u, 3u, 0x80000000u}) {
+                g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnlyBuffer);
+                g_expectedHostWriteSize = sizeof(readOnlyBuffer);
+                g_expectedHostWriteHits = 0;
+                errno = 71;
+                Require(FT_Get_Glyph_Name_nid_postfix(&first.guest.rec, index, const_cast<char*>(readOnlyBuffer), sizeof(readOnlyBuffer)) ==
+                        FT_Err_Invalid_Argument);
+                Require(errno == 71 && g_expectedHostWriteHits == 1 && std::strcmp(readOnlyBuffer, "unchanged") == 0);
+                g_expectedHostWriteAddress = std::uintptr_t{0x10};
+                g_expectedHostWriteSize = 24;
+                g_expectedHostWriteHits = 0;
+                errno = 71;
+                Require(FT_Get_Glyph_Name_nid_postfix(&first.guest.rec, index, reinterpret_cast<void*>(std::uintptr_t{0x10}), 24) ==
+                        FT_Err_Invalid_Argument);
+                Require(errno == 71 && g_expectedHostWriteHits == 1);
+            }
+            std::array<char, 24> writableBuffer{};
+            writableBuffer.fill('?');
+            g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(writableBuffer.data());
+            g_expectedHostWriteSize = writableBuffer.size();
+            g_expectedHostWriteHits = 0;
+            errno = EBUSY;
+            Require(FT_Get_Glyph_Name_nid_postfix(&first.guest.rec, 1u, writableBuffer.data(), static_cast<std::uint32_t>(writableBuffer.size())) == 0);
+            Require(errno == EBUSY && g_expectedHostWriteHits == 2 && std::strcmp(writableBuffer.data(), "alpha.custom") == 0);
+            writableBuffer.fill('?');
+            g_expectedHostWriteHits = 0;
+            errno = EBUSY;
+            Require(FT_Get_Glyph_Name_nid_postfix(&first.guest.rec, 3u, writableBuffer.data(), static_cast<std::uint32_t>(writableBuffer.size())) ==
+                    FT_Err_Invalid_Glyph_Index);
+            Require(errno == EBUSY && g_expectedHostWriteHits == 1 && writableBuffer[0] == '\0');
         }
         errno = 71;
         Require(FT_Get_Glyph_Name_nid_postfix(nullptr, 1, const_cast<char*>(readOnlyBuffer), sizeof(readOnlyBuffer)) ==

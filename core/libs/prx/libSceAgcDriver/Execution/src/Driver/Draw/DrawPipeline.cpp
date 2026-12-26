@@ -1,16 +1,21 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HandoffSpin.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileCounter.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/EpochProofCounters.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "prx/libc/include/HostThreadSlot.hpp"
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -72,9 +77,22 @@ struct ClearOnExit {
 }
 
 namespace {
-thread_local bool finisherThread = false;
-thread_local bool finisherProducer = false;
 thread_local DrawPipeline* committerPipeline = nullptr;
+
+struct DrawThreadFlagsTag {};
+using DrawThreadFlags = HostThreadSlot<std::uint8_t, DrawThreadFlagsTag>;
+constexpr std::uint8_t ActiveBit = 1u;
+constexpr std::uint8_t FinisherThreadBit = 2u;
+constexpr std::uint8_t FinisherProducerBit = 4u;
+
+bool DrawThreadFlag(std::uint8_t bit) {
+    return (DrawThreadFlags::Get() & bit) != 0;
+}
+
+void SetDrawThreadFlag(std::uint8_t bit, bool on) {
+    const auto flags = DrawThreadFlags::Get();
+    DrawThreadFlags::Set(static_cast<std::uint8_t>(on ? flags | bit : flags & ~bit));
+}
 
 std::uint64_t CurrentThreadId() {
 #if defined(__linux__)
@@ -112,6 +130,14 @@ std::uint64_t DrawPipeline::CommitClockReads() {
     return commitClockReads.Sum();
 }
 
+FrameTiming* DrawPipeline::BackgroundTiming() {
+    return FrameTiming::Async();
+}
+
+FrameTiming* DrawPipeline::ThreadTiming() {
+    return PerformanceContext::Current();
+}
+
 void DrawPipeline::CountPipelinedMetadataPass() {
     pipelinedMetadataPasses.Add(1);
 }
@@ -121,7 +147,7 @@ bool DrawFinisher::Overlap() {
 }
 
 bool DrawFinisher::PendingOverlaps(std::uint64_t begin, std::uint64_t end) {
-    if (!Busy() || !finisherProducer) return false;
+    if (!Busy() || !DrawThreadFlag(FinisherProducerBit)) return false;
     std::lock_guard lock(mutex);
     for (const auto& held : pending) {
         if (held.unknown) return true;
@@ -133,7 +159,7 @@ bool DrawFinisher::PendingOverlaps(std::uint64_t begin, std::uint64_t end) {
 }
 
 DrawFinisher::LabelLookup DrawFinisher::PendingLabel(std::uint64_t address, std::size_t bytes, std::uint64_t& value) {
-    if (!Busy() || !finisherProducer) return LabelLookup::NotHeld;
+    if (!Busy() || !DrawThreadFlag(FinisherProducerBit)) return LabelLookup::NotHeld;
     const auto end = address + bytes;
     std::lock_guard lock(mutex);
     for (auto held = pending.rbegin(); held != pending.rend(); ++held) {
@@ -224,7 +250,7 @@ bool DrawFinisher::pendingBlocksClear(std::span<const Range> ranges) const {
 }
 
 bool DrawFinisher::PendingOverlapsAny(std::span<const Range> ranges) {
-    if (!Busy() || !finisherProducer) return false;
+    if (!Busy() || !DrawThreadFlag(FinisherProducerBit)) return false;
     std::lock_guard lock(mutex);
     if (PendingWriteBlocks() && pendingBlocksClear(ranges)) {
         pendingBlocksAnswered.fetch_add(1, std::memory_order_relaxed);
@@ -250,7 +276,7 @@ bool DrawFinisher::PendingOverlapsAny(std::span<const Range> ranges) {
 }
 
 bool DrawFinisher::PendingKey(std::uint64_t key, std::uint64_t shape) {
-    if (!Busy() || !finisherProducer) return false;
+    if (!Busy() || !DrawThreadFlag(FinisherProducerBit)) return false;
     std::lock_guard lock(mutex);
     return std::any_of(pending.begin(), pending.end(), [&](const Pending& held) { return held.key == key || (shape != 0 && held.shape == shape); });
 }
@@ -272,8 +298,39 @@ void DrawFinisher::NoteDrainedOpcode(std::uint32_t opcode, bool besideCommits) {
     if (besideCommits) drainedBeside[std::min<std::uint32_t>(opcode, 256u)].fetch_add(1, std::memory_order_relaxed);
 }
 
+namespace {
+std::atomic<std::uint64_t> besideStores{0}, unorderedStores{0};
+
+void guardStore(std::uint64_t address, std::size_t bytes) {
+    if (!DrawFinisher::Busy()) return;
+    if (!GuestMemory::GpuMutex().HeldByThisThread()) {
+        besideStores.fetch_add(1, std::memory_order_relaxed);
+        DrawFinisher::Get().Drain();
+        return;
+    }
+    if (unorderedStores.fetch_add(1, std::memory_order_relaxed) == 0) std::fprintf(stderr, "[finisher] a store to 0x%llx+0x%zx under the GPU lock ran while the draw finisher still had draws; they may read it\n", static_cast<unsigned long long>(address), bytes);
+}
+}
+
+void DrawFinisher::GuardStores() {
+    GuestMemory::SetStoreGuard(guardStore);
+}
+
+void DrawFinisher::UnguardStores() {
+    GuestMemory::SetStoreGuard(nullptr);
+}
+
+void DrawFinisher::HoldJobsUntilDrainForTest(bool hold) {
+    drainRequested.store(false, std::memory_order_release);
+    holdJobsUntilDrain.store(hold, std::memory_order_release);
+}
+
+std::uint64_t DrawFinisher::UnorderedStores() {
+    return unorderedStores.load(std::memory_order_relaxed);
+}
+
 std::string DrawFinisher::DrainText() {
-    constexpr std::array<const char*, static_cast<std::size_t>(DrainSite::Count)> names{"lookup", "reads", "packet", "kept draw"};
+    constexpr std::array<const char*, static_cast<std::size_t>(DrainSite::Count)> names{"lookup", "reads", "packet", "kept draw", "commit"};
     std::string text = "; worker drains of the finisher (drained/skipped):";
     for (std::size_t i = 0; i < names.size(); ++i) {
         char item[64];
@@ -292,11 +349,14 @@ std::string DrawFinisher::DrainText() {
         std::snprintf(item, sizeof(item), " 0x%02zx x%llu (%llu)", top, static_cast<unsigned long long>(count), static_cast<unsigned long long>(drainedBeside[top].exchange(0)));
         text += item;
     }
+    char stores[96];
+    std::snprintf(stores, sizeof(stores), "; worker stores beside the finisher: %llu drained, %llu unordered", static_cast<unsigned long long>(besideStores.exchange(0)), static_cast<unsigned long long>(unorderedStores.load()));
+    text += stores;
     return text;
 }
 
 bool DrawFinisher::OnFinisherThread() {
-    return finisherThread;
+    return DrawThreadFlag(FinisherThreadBit);
 }
 
 void DrawFinisher::Enqueue(Job job) {
@@ -304,7 +364,7 @@ void DrawFinisher::Enqueue(Job job) {
 }
 
 void DrawFinisher::Enqueue(Job job, Pending held) {
-    finisherProducer = true;
+    SetDrawThreadFlag(FinisherProducerBit, true);
     constexpr std::size_t depth = 16;
     struct ReclaimStorage {};
     auto& reclaim = HostThreadLocal<std::vector<Job>, ReclaimStorage>();
@@ -321,7 +381,7 @@ void DrawFinisher::Enqueue(Job job, Pending held) {
     if (!running) {
         running = true;
         thread = std::thread([this] {
-            finisherThread = true;
+            SetDrawThreadFlag(FinisherThreadBit, true);
             run();
         });
     }
@@ -345,6 +405,10 @@ void DrawFinisher::run() {
             failed = failure != nullptr;
         }
         std::exception_ptr error;
+        if (holdJobsUntilDrain.load(std::memory_order_acquire)) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (holdJobsUntilDrain.load(std::memory_order_acquire) && !drainRequested.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
         try {
             if (!failed) (*job)();
         } catch (...) {
@@ -371,6 +435,7 @@ void DrawFinisher::Settle() {
 void DrawFinisher::Drain() {
     if (OnFinisherThread()) return;
     if (Busy() && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw finisher drain under the GPU lock");
+    if (holdJobsUntilDrain.load(std::memory_order_relaxed)) drainRequested.store(true, std::memory_order_release);
     SpinUntil(HandoffSpinWindow() * 2, [&] { return outstanding.load(std::memory_order_acquire) == 0; });
     std::unique_lock lock(mutex);
     if (!jobs.empty()) idle.wait(lock, [&] { return jobs.empty(); });
@@ -403,15 +468,32 @@ std::size_t DrawPipeline::ResumeDepth() {
     return Depth() / 2;
 }
 
+bool DrawPipeline::DueCheckQueuedBehindCommit() {
+    auto& pipeline = Queue0();
+    if (committerPipeline != &pipeline) return false;
+    std::lock_guard lock(pipeline.mutex);
+    if (pipeline.items.size() < 2) return false;
+    const auto next = pipeline.items[1].kind;
+    return next == CommitKind::Draw || next == CommitKind::IndirectDraw || next == CommitKind::EndOfPipe;
+}
+
 std::size_t DrawPipeline::QueuedItems() {
     auto& pipeline = Queue0();
     std::lock_guard lock(pipeline.mutex);
     return pipeline.items.size();
 }
 
-bool& DrawPipeline::Active() {
-    static thread_local bool active = false;
-    return active;
+bool DrawPipeline::ReadsBehindQueue() {
+    return Active() || DrawFinisher::OnFinisherThread();
+}
+
+DrawPipeline::ActiveFlag::operator bool() const {
+    return DrawThreadFlag(ActiveBit);
+}
+
+DrawPipeline::ActiveFlag& DrawPipeline::ActiveFlag::operator=(bool active) {
+    SetDrawThreadFlag(ActiveBit, active);
+    return *this;
 }
 
 std::atomic<std::uint64_t>& DrawPipeline::EpochToken() {
@@ -450,6 +532,8 @@ void DrawPipeline::FollowEpoch(std::uint64_t token) {
     GuestMemory::BumpCollectEpochSince(noted && slot.token.load(std::memory_order_acquire) == token ? since : 0);
 }
 
+std::atomic<std::uint64_t> DrawPipeline::knownStores{0};
+
 unsigned DrawPipeline::Committers() {
     return runningCommitters.load(std::memory_order_acquire);
 }
@@ -468,23 +552,34 @@ void DrawPipeline::Enqueue(CommitKind kind, Commit commit, std::vector<Range> wr
     enqueue({std::move(commit), std::move(writes), labelAddress, std::move(labelBytes), std::move(reads), draw, false, kind});
 }
 
+namespace {
+
+constexpr std::size_t RecentSlots = 4096;
+
+struct DrawKeyHistory {
+    std::array<std::uint64_t, RecentSlots> recent{};
+    std::uint64_t previous = 0;
+    std::array<std::uint64_t, RecentSlots> recentShapes{};
+    std::uint64_t previousShape = 0;
+};
+
+struct DrawKeyHistoryTag {};
+
+}
+
 void DrawPipeline::NoteDrawKey(std::uint64_t key, std::uint64_t shape) {
-    constexpr std::size_t RecentSlots = 4096;
-    thread_local std::array<std::uint64_t, RecentSlots> recent{};
-    thread_local std::uint64_t previous = 0;
-    thread_local std::array<std::uint64_t, RecentSlots> recentShapes{};
-    thread_local std::uint64_t previousShape = 0;
+    auto& history = ThreadScratch<DrawKeyHistory, DrawKeyHistoryTag>();
     const auto shapeSlot = static_cast<std::size_t>((shape ^ (shape >> 29u)) % RecentSlots);
     const auto slot = static_cast<std::size_t>((key ^ (key >> 29u)) % RecentSlots);
     drawKeys.Add(1);
-    if (key == previous) drawKeysSameAsPrevious.Add(1);
-    if (recent[slot] == key) drawKeysSeenRecently.Add(1);
-    if (shape == previousShape) drawShapesSameAsPrevious.Add(1);
-    if (recentShapes[shapeSlot] == shape) drawShapesSeenRecently.Add(1);
-    recent[slot] = key;
-    previous = key;
-    recentShapes[shapeSlot] = shape;
-    previousShape = shape;
+    if (key == history.previous) drawKeysSameAsPrevious.Add(1);
+    if (history.recent[slot] == key) drawKeysSeenRecently.Add(1);
+    if (shape == history.previousShape) drawShapesSameAsPrevious.Add(1);
+    if (history.recentShapes[shapeSlot] == shape) drawShapesSeenRecently.Add(1);
+    history.recent[slot] = key;
+    history.previous = key;
+    history.recentShapes[shapeSlot] = shape;
+    history.previousShape = shape;
 }
 
 void DrawPipeline::EnqueueStore(Commit commit, std::uint64_t address, std::vector<std::byte> bytes) {
@@ -493,7 +588,10 @@ void DrawPipeline::EnqueueStore(Commit commit, std::uint64_t address, std::vecto
 }
 
 void DrawPipeline::enqueue(Item item) {
-    if (DrawFinisher::Busy() && !DrawFinisher::OnFinisherThread()) DrawFinisher::Get().Drain();
+    if (DrawFinisher::Busy() && !DrawFinisher::OnFinisherThread()) {
+        if (DrawFinisher::Overlap()) DrawFinisher::NoteDrain(DrawFinisher::DrainSite::Commit, true);
+        DrawFinisher::Get().Drain();
+    }
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     struct ReclaimStorage {};
     auto& reclaim = HostThreadLocal<std::vector<Item>, ReclaimStorage>();
@@ -526,6 +624,7 @@ void DrawPipeline::enqueue(Item item) {
     ++enqueued;
     heldReadRanges.Add(item.reads.size());
     countWrites(item.writes, true);
+    if (item.store) knownStores.fetch_add(1, std::memory_order_acq_rel);
     items.push_back(std::move(item));
     outstanding.fetch_add(1, std::memory_order_release);
     if (!thread.joinable()) {
@@ -540,8 +639,18 @@ void DrawPipeline::enqueue(Item item) {
         wake.notify_one();
     }
     static const bool stats = std::getenv("APS5_PIPELINE_STATS") != nullptr;
-    if (!profile && !stats) return;
+    if (!profile && !stats && !Graphics::EpochProofCountsProfiled()) return;
     const auto now = std::chrono::steady_clock::now();
+    const auto previous = lastReport;
+    if (profile || stats) {
+        reportIfDue(now);
+    } else if (now - previous >= std::chrono::seconds(10)) {
+        lastReport = now;
+    }
+    if (lastReport != previous) Graphics::ReportEpochProofCounts();
+}
+
+void DrawPipeline::reportIfDue(std::chrono::steady_clock::time_point now) {
     if (now - lastReport >= std::chrono::seconds(10)) report(now);
 }
 
@@ -569,7 +678,7 @@ void DrawPipeline::report(std::chrono::steady_clock::time_point now) {
     const auto decodeDrainCount = decodeDrains.load(std::memory_order_relaxed);
     const auto decodeSkipCount = decodeDrainSkips.load(std::memory_order_relaxed);
     char reads[160];
-    std::snprintf(reads, sizeof(reads), " %llu read ranges, %llu stores held, %llu decode drains (%llu skipped)", static_cast<unsigned long long>(heldReadRanges.Sum()), static_cast<unsigned long long>(heldReadHits.Take()), static_cast<unsigned long long>(decodeDrainCount - reportedDecodeDrains), static_cast<unsigned long long>(decodeSkipCount - reportedDecodeDrainSkips));
+    std::snprintf(reads, sizeof(reads), " %llu read ranges, %llu stores held, %llu decode drains (%llu skipped)", static_cast<unsigned long long>(heldReadRanges.Take()), static_cast<unsigned long long>(heldReadHits.Take()), static_cast<unsigned long long>(decodeDrainCount - reportedDecodeDrains), static_cast<unsigned long long>(decodeSkipCount - reportedDecodeDrainSkips));
     reportedDecodeDrains = decodeDrainCount;
     reportedDecodeDrainSkips = decodeSkipCount;
     AgcDriver::ProfilePrint_nid_no_patch("[draw] pipelined (10 s, depth %zu): %llu commits at %.1f us each on the committer, %llu failed; %llu enqueued behind %.2f on average, waiting %.1f us per draw for room, %.2f us for the lock; %llu committer wakes;%s; drains:%s\n", Depth(), static_cast<unsigned long long>(commits), perCommit, static_cast<unsigned long long>(commitErrors), static_cast<unsigned long long>(enqueued), queued, perDraw, enqueued == 0 ? 0.0 : static_cast<double>(lockWaitNs) / 1e3 / static_cast<double>(enqueued), static_cast<unsigned long long>(wakes), reads, drainText.c_str());
@@ -585,6 +694,11 @@ void DrawPipeline::report(std::chrono::steady_clock::time_point now) {
     AgcDriver::ProfilePrint_nid_no_patch("[commits] by kind (10 s):%s\n", kindText.c_str());
     const auto vk = Graphics::TakeVkDrawCounts();
     AgcDriver::ProfilePrint_nid_no_patch("[vkdraw] (10 s): %llu vkCmdDraw, %llu vkCmdDrawIndexed, %llu vkCmdDrawIndirect calls, %llu mesh; draw keys %llu, same as the previous draw %llu, seen within the last 4096 draws %llu; draw shapes (state without per-draw user words) same as the previous %llu, seen within the last 4096 %llu\n", static_cast<unsigned long long>(vk.direct), static_cast<unsigned long long>(vk.indexed), static_cast<unsigned long long>(vk.indirect), static_cast<unsigned long long>(vk.mesh), static_cast<unsigned long long>(drawKeys.Take()), static_cast<unsigned long long>(drawKeysSameAsPrevious.Take()), static_cast<unsigned long long>(drawKeysSeenRecently.Take()), static_cast<unsigned long long>(drawShapesSameAsPrevious.Take()), static_cast<unsigned long long>(drawShapesSeenRecently.Take()));
+    const auto plans = Graphics::TakePreparedDrawCounts();
+    if (plans.prepared != 0 || plans.planned != 0 || plans.failed != 0 || plans.used != 0 || plans.otherDevice != 0 || plans.inlinePlans != 0) {
+        const auto per = [](std::uint64_t ns, std::uint64_t count) { return count == 0 ? 0.0 : static_cast<double>(ns) / 1e3 / static_cast<double>(count); };
+        AgcDriver::ProfilePrint_nid_no_patch("[finisher-prepare] (10 s, %s): the finisher prepared %llu handed-off draws and planned %llu of them at %.2f us each, %llu plans refused; the committer took %llu plans, %llu for another device, and planned %llu draws itself at %.2f us each\n", Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoFinisherPrepare) ? "off" : "on", static_cast<unsigned long long>(plans.prepared), static_cast<unsigned long long>(plans.planned), per(plans.planNs, plans.planned), static_cast<unsigned long long>(plans.failed), static_cast<unsigned long long>(plans.used), static_cast<unsigned long long>(plans.otherDevice), static_cast<unsigned long long>(plans.inlinePlans), per(plans.inlinePlanNs, plans.inlinePlans));
+    }
     commits = commitNs = commitErrors = enqueued = fullWaitNs = depthSum = wakes = lockWaitNs = 0;
     drains = {};
     drainWaitNs = {};
@@ -594,11 +708,15 @@ void DrawPipeline::report(std::chrono::steady_clock::time_point now) {
 void DrawPipeline::run() {
     committerThread.store(CurrentThreadId(), std::memory_order_release);
     NameDriverThread("draw-commit");
+    HostStall::MarkGuestBlockingThread();
     struct CommitterScope {
         explicit CommitterScope(DrawPipeline* self) { committerPipeline = self; }
         ~CommitterScope() { committerPipeline = nullptr; }
     } const committerScope{this};
     PerformanceTrace::BindThread("draw committer");
+#if APS5_ENABLE_TIMING_LOG
+    PerformanceContext timingContext(BackgroundTiming());
+#endif
     ReserveCommitterCore();
     StartCommitterSampler();
     static const bool timed = std::getenv("APS5_PROFILE_DRAW") != nullptr || std::getenv("APS5_PIPELINE_STATS") != nullptr;
@@ -621,7 +739,7 @@ void DrawPipeline::run() {
         bool shutdown = false;
         try {
             if (commit != nullptr) (*commit)();
-            if (!isDraw) GuestMemory::BreakProofs();
+            if (!isDraw) GuestMemory::BreakProofs(GuestMemory::StoreSite::NonDraw);
         } catch (const std::exception&) {
             failed = true;
             fatal = std::current_exception();
@@ -636,24 +754,31 @@ void DrawPipeline::run() {
             stopped = true;
             if (!shutdown) Driver::Get().ReportFailure(fatal);
         }
-        std::lock_guard lock(mutex);
-        countWrites(items.front().writes, false);
-        const auto kindIndex = static_cast<std::size_t>(items.front().kind);
-        kindCommits[kindIndex].fetch_add(1, std::memory_order_relaxed);
-        kindNs[kindIndex].fetch_add(spent, std::memory_order_relaxed);
-        retired.push_back(std::move(items.front()));
-        items.pop_front();
-        retiredItems.fetch_add(1, std::memory_order_release);
-        ++commits;
-        commitNs += spent;
-        if (failed) ++commitErrors;
-        if (fatal != nullptr && failure == nullptr) failure = fatal;
-        outstanding.fetch_sub(1, std::memory_order_release);
-        if ((producersWaiting != 0 && items.size() <= ResumeDepth()) || (drainersWaiting != 0 && items.empty())) {
-            producersWaiting = 0;
-            drainersWaiting = 0;
-            idle.notify_all();
+        bool emptied = false;
+        {
+            std::lock_guard lock(mutex);
+            countWrites(items.front().writes, false);
+            if (items.front().store) knownStores.fetch_sub(1, std::memory_order_acq_rel);
+            const auto kindIndex = static_cast<std::size_t>(items.front().kind);
+            kindCommits[kindIndex].fetch_add(1, std::memory_order_relaxed);
+            kindNs[kindIndex].fetch_add(spent, std::memory_order_relaxed);
+            retired.push_back(std::move(items.front()));
+            items.pop_front();
+            retiredItems.fetch_add(1, std::memory_order_release);
+            ++commits;
+            commitNs += spent;
+            if (failed) ++commitErrors;
+            if (fatal != nullptr && failure == nullptr) failure = fatal;
+            emptied = outstanding.fetch_sub(1, std::memory_order_acq_rel) == 1;
+            const bool awaited = retiredItems.load(std::memory_order_relaxed) >= retirementAwaited;
+            if (awaited || (producersWaiting != 0 && items.size() <= ResumeDepth()) || (drainersWaiting != 0 && items.empty())) {
+                producersWaiting = 0;
+                drainersWaiting = 0;
+                retirementAwaited = std::numeric_limits<std::uint64_t>::max();
+                idle.notify_all();
+            }
         }
+        if (emptied && this == &Queue0()) Driver::Get().WakeDormantQueue0();
     }
     runningCommitters.fetch_sub(1, std::memory_order_acq_rel);
 }
@@ -678,9 +803,50 @@ void DrawPipeline::ReleaseRetired() {
     reclaimedItems += done.size();
 }
 
-void DrawPipeline::Drain(DrainReason reason, std::uint32_t opcode, const char* site) {
+void DrawPipeline::countDrainRequest(DrainReason reason, std::uint32_t opcode) {
     drainRequests[std::min<std::uint32_t>(opcode, 0x100)].fetch_add(1, std::memory_order_relaxed);
     reasonRequests[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
+}
+
+void DrawPipeline::countDrain(DrainReason reason, std::uint32_t opcode, std::chrono::steady_clock::time_point start) {
+    const auto index = static_cast<std::size_t>(reason);
+    ++drains[index];
+    ++drainOpcodes[std::min<std::uint32_t>(opcode, 0x100)];
+    drainWaitNs[index] += elapsedNs(start);
+}
+
+void DrawPipeline::DrainWrites(std::span<const Range> ranges, DrainReason reason, std::uint32_t opcode, const char* site) {
+    static const bool whole = std::getenv("APS5_PIPELINE_WHOLE_DRAINS") != nullptr;
+    if (whole) return Drain(reason, opcode, site);
+    countDrainRequest(reason, opcode);
+    const bool finisherBusy = DrawFinisher::Busy() && !DrawFinisher::OnFinisherThread();
+    if ((finisherBusy || Busy()) && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw pipeline drain under the GPU lock (reason " + std::to_string(static_cast<unsigned>(reason)) + ", opcode " + std::to_string(opcode) + ")");
+    if (finisherBusy) DrawFinisher::Get().Drain();
+    if (!Busy()) return;
+    const auto start = std::chrono::steady_clock::now();
+    auto* const trace = PerformanceTrace::Recording() ? PerformanceTrace::Thread() : nullptr;
+    std::unique_lock lock(mutex);
+    const auto writer = std::find_if(items.rbegin(), items.rend(), [&](const Item& item) {
+        return std::ranges::any_of(item.writes, [&](const Range& written) { return std::ranges::any_of(ranges, [&](const Range& range) { return range.first < written.second && written.first < range.second; }); });
+    });
+    const auto retirement = retiredItems.load(std::memory_order_relaxed) + static_cast<std::uint64_t>(items.rend() - writer);
+    const auto retiredThrough = [&] { return retiredItems.load(std::memory_order_acquire) >= retirement; };
+    lock.unlock();
+    SpinUntil(HandoffSpinWindow() * 2, retiredThrough);
+    lock.lock();
+    while (!retiredThrough()) {
+        retirementAwaited = std::min(retirementAwaited, retirement);
+        drainWaits.fetch_add(1, std::memory_order_release);
+        idle.wait(lock);
+    }
+    countDrain(reason, opcode, start);
+    rethrowFailure();
+    lock.unlock();
+    if (trace != nullptr) trace->Add(DrainScopes[static_cast<std::size_t>(reason)], site, start, std::chrono::steady_clock::now());
+}
+
+void DrawPipeline::Drain(DrainReason reason, std::uint32_t opcode, const char* site) {
+    countDrainRequest(reason, opcode);
     const bool finisherBusy = DrawFinisher::Busy() && !DrawFinisher::OnFinisherThread();
     if ((finisherBusy || Busy()) && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw pipeline drain under the GPU lock (reason " + std::to_string(static_cast<unsigned>(reason)) + ", opcode " + std::to_string(opcode) + ")");
     if (finisherBusy) DrawFinisher::Get().Drain();
@@ -694,13 +860,10 @@ void DrawPipeline::Drain(DrainReason reason, std::uint32_t opcode, const char* s
         drainWaits.fetch_add(1, std::memory_order_release);
         idle.wait(lock);
     }
-    const auto index = static_cast<std::size_t>(reason);
-    ++drains[index];
-    ++drainOpcodes[std::min<std::uint32_t>(opcode, 0x100)];
-    drainWaitNs[index] += elapsedNs(start);
+    countDrain(reason, opcode, start);
     rethrowFailure();
     lock.unlock();
-    if (trace != nullptr) trace->Add(DrainScopes[index], site, start, std::chrono::steady_clock::now());
+    if (trace != nullptr) trace->Add(DrainScopes[static_cast<std::size_t>(reason)], site, start, std::chrono::steady_clock::now());
 }
 
 std::uint64_t DrawPipeline::DrainRequestsByOpcode(std::uint32_t opcode) {
@@ -777,6 +940,38 @@ DrawPipeline::QueuedWrite DrawPipeline::StoredBytes(std::uint64_t address, std::
         return QueuedWrite::Stored;
     }
     return answer;
+}
+
+bool DrawPipeline::LeavesBytes(std::uint64_t address, std::span<const std::byte> bytes, std::vector<Range>* unwritten) {
+    const auto end = address + bytes.size();
+    if (DrawFinisher::Overlap() && DrawFinisher::Get().PendingOverlaps(address, end)) return false;
+    std::lock_guard lock(mutex);
+    const auto overlaps = [&](const Range& range) { return address < range.second && range.first < end; };
+    std::vector<Range> open{{address, end}};
+    if (std::none_of(queuedWrites.begin(), queuedWrites.end(), [&](const auto& entry) { return overlaps(entry.first); })) {
+        if (unwritten != nullptr) *unwritten = std::move(open);
+        return true;
+    }
+    for (auto item = items.rbegin(); item != items.rend() && !open.empty(); ++item) {
+        if (std::none_of(item->writes.begin(), item->writes.end(), [&](const Range& range) { return std::any_of(open.begin(), open.end(), [&](const Range& part) { return part.first < range.second && range.first < part.second; }); })) continue;
+        if (!item->store) return false;
+        const auto storeEnd = item->labelAddress + item->labelBytes.size();
+        std::vector<Range> rest;
+        for (const auto& [from, to] : open) {
+            const auto first = std::max(from, item->labelAddress);
+            const auto last = std::min(to, storeEnd);
+            if (first >= last) {
+                rest.emplace_back(from, to);
+                continue;
+            }
+            if (std::memcmp(bytes.data() + (first - address), item->labelBytes.data() + (first - item->labelAddress), last - first) != 0) return false;
+            if (from < first) rest.emplace_back(from, first);
+            if (last < to) rest.emplace_back(last, to);
+        }
+        open = std::move(rest);
+    }
+    if (unwritten != nullptr) *unwritten = std::move(open);
+    return true;
 }
 
 void DrawPipeline::countWrites(const std::vector<Range>& writes, bool added) {
@@ -867,7 +1062,7 @@ bool DrawPipeline::WrittenSince(Watch& watch, const std::vector<Range>& reads) {
 }
 
 bool DrawPipeline::Busy() const {
-    return outstanding.load(std::memory_order_acquire) != 0 || (finisherProducer && DrawFinisher::Busy() && DrawFinisher::Overlap());
+    return outstanding.load(std::memory_order_acquire) != 0 || (DrawThreadFlag(FinisherProducerBit) && DrawFinisher::Busy() && DrawFinisher::Overlap());
 }
 
 bool DrawPipeline::OverlapsAny(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {

@@ -9,6 +9,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -124,8 +125,9 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         const auto target = device->Target();
-        if (!TargetHasCapability(target, spv::CapabilityFloat16) || !TargetHasCapability(target, spv::CapabilityRoundingModeRTE) || !TargetHasCapability(target, spv::CapabilityDenormPreserve)) {
-            std::puts("f16 scalar arithmetic NaN tests skipped: native f16 arithmetic is unavailable");
+        for (const auto& [capability, name] : {std::pair{spv::CapabilityFloat16, "f16 arithmetic (Float16)"}, std::pair{spv::CapabilityRoundingModeRTE, "f16 round-to-nearest-even (RoundingModeRTE)"}, std::pair{spv::CapabilityDenormPreserve, "preserved f16 denormals (DenormPreserve)"}}) {
+            if (TargetHasCapability(target, capability)) continue;
+            std::printf("f16 scalar arithmetic NaN tests skipped, the device lacks %s\n", name);
             return VulkanTestSkipped;
         }
         Run(*device, false);

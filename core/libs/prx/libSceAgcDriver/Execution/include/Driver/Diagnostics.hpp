@@ -31,9 +31,10 @@ public:
 };
 
 bool SkipRefusedDraws();
+void ReportRejectedDraw(std::string_view reason);
 bool AsyncDrawCompile();
 std::size_t AsyncComputePipelineWords();
-std::chrono::milliseconds AsyncDispatchWait();
+std::optional<std::chrono::milliseconds> AsyncDispatchWait();
 std::chrono::milliseconds AsyncComputeWait();
 
 class SlidingWaitBudget {
@@ -69,7 +70,21 @@ private:
     bool previous;
 };
 
-bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited);
+class SynchronousDrawCompileScope {
+public:
+    SynchronousDrawCompileScope();
+    ~SynchronousDrawCompileScope();
+    SynchronousDrawCompileScope(const SynchronousDrawCompileScope&) = delete;
+    SynchronousDrawCompileScope& operator=(const SynchronousDrawCompileScope&) = delete;
+
+private:
+    bool previous;
+};
+
+bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited, bool expected = true);
+void SetBackgroundWaitCheckpointForTest(void (*hook)());
+void MarkPreparationClosed();
+bool PreparationClosed();
 void NoteDispatchDropped(std::uint64_t address);
 void NoteDispatchRecorded(std::uint64_t address);
 

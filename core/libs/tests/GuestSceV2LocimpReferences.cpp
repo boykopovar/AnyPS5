@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <thread>
 
 struct TypeRecord { const void* vtable; const char* name; const TypeRecord* base; };
@@ -15,6 +16,7 @@ struct TypeRecord { const void* vtable; const char* name; const TypeRecord* base
 using Thrower = void (APS5_VABI *)(const void*);
 
 extern "C" {
+extern GuestLocale::Implementation* _ZSt21_sceLibcClassicLocale_nid_postfix;
 extern const TypeRecord _ZTISt9bad_alloc_nid_postfix;
 extern const TypeRecord _ZTISt8bad_cast_nid_postfix;
 
@@ -55,6 +57,17 @@ static void Require(bool value, const char* what) {
     if (value) return;
     std::fprintf(stderr, "FAIL: %s\n", what);
     ++failures;
+}
+
+template <typename TCall>
+static bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 extern "C" void APS5_VABI SceV2Inspect(void* object) {
@@ -135,7 +148,7 @@ int main() {
 
     auto* copy = _ZNSt8__sce_v26locale7_Locimp11_New_LocimpERKS1__nid_postfix(classic);
     Require(copy != nullptr && copy != classic, "_New_Locimp returns a new object");
-    Require(copy->base.vtable != nullptr && copy->base.vtable != classic->base.vtable, "the copy has the versioned _Locimp vtable");
+    Require(copy->base.vtable != nullptr && copy->base.vtable == classic->base.vtable, "the copy has the classic's versioned _Locimp vtable");
     Require(copy->base.references == 1, "the copy starts with one reference");
     Require(copy->facetCount == classic->facetCount, "the copy keeps the facet count");
     Require(copy->category == classic->category && copy->transparent == classic->transparent, "the copy keeps category and transparency");
@@ -190,14 +203,15 @@ int main() {
     Require(gLastFreed == nested->facets, "the dtor frees the nested vector");
     _ZdlPv_nid_postfix(nested);
 
-    GuestLocale::Implementation borrowed = *classic;
+    auto* unversioned = _ZSt21_sceLibcClassicLocale_nid_postfix;
+    GuestLocale::Implementation borrowed = *unversioned;
     CountingFacet fourth = MakeFacet();
     gLastFreed = nullptr;
     _ZNSt8__sce_v26locale7_Locimp12_Locimp_dtorEPS1__nid_postfix(&borrowed);
     Require(gLastFreed == nullptr, "the dtor keeps the classic vector");
     _ZNSt8__sce_v26locale7_Locimp14_Locimp_AddfacEPS1_PNS0_5facetEm_nid_postfix(&borrowed, &fourth.base, 2);
-    Require(borrowed.facets != classic->facets && borrowed.facetCount == 40, "Addfac copies the classic vector");
-    Require(classic->facetCount == 1 && classic->facets[0] == nullptr, "the classic vector is unchanged");
+    Require(borrowed.facets != unversioned->facets && borrowed.facetCount == 40, "Addfac copies the classic vector");
+    Require(unversioned->facetCount == 1 && unversioned->facets[0] == nullptr, "the classic vector is unchanged");
     Require(Counts(fourth, 1, 1, 0, 0), "Addfac retains the facet added to the copied vector");
     _ZNSt8__sce_v26locale7_Locimp12_Locimp_dtorEPS1__nid_postfix(&borrowed);
     Require(Counts(fourth, 0, 1, 1, 1), "the dtor releases the facet added to the copied vector");
@@ -247,6 +261,16 @@ int main() {
     Require(facade.implementation->base.vtable->release(&facade.implementation->base) == &facade.implementation->base, "the empty locale drops to zero");
     facade.implementation->base.vtable->deleteObject(&facade.implementation->base);
     Require(gLastFreed == facade.implementation, "deleting the empty locale frees it");
+
+    GuestLocale::Implementation probe{{nullptr, 1, 0}, sentinel, 0, 0, false, "probe"};
+    CountingFacet ninth = MakeFacet();
+    Require(Faults([&] { _ZNSt8__sce_v26locale7_Locimp12_Locimp_ctorEPS1_RKS1__nid_postfix(nullptr, &probe); }, "_Locimp_ctor"), "a null ctor object faults");
+    Require(Faults([&] { _ZNSt8__sce_v26locale7_Locimp12_Locimp_ctorEPS1_RKS1__nid_postfix(&probe, nullptr); }, "_Locimp_ctor"), "a null ctor source faults");
+    Require(Faults([] { _ZNSt8__sce_v26locale7_Locimp12_Locimp_dtorEPS1__nid_postfix(nullptr); }, "_Locimp_dtor"), "a null dtor object faults");
+    Require(Faults([] { _ZNSt8__sce_v26locale7_Locimp11_New_LocimpERKS1__nid_postfix(nullptr); }, "_New_Locimp"), "a null _New_Locimp source faults");
+    Require(Faults([&] { _ZNSt8__sce_v26locale7_Locimp14_Locimp_AddfacEPS1_PNS0_5facetEm_nid_postfix(nullptr, &ninth.base, 0); }, "_Locimp_Addfac"), "a null Addfac object faults");
+    Require(Faults([&] { _ZNSt8__sce_v26locale7_Locimp14_Locimp_AddfacEPS1_PNS0_5facetEm_nid_postfix(&probe, nullptr, 0); }, "_Locimp_Addfac"), "a null Addfac facet faults");
+    Require(probe.facets == sentinel && probe.facetCount == 0 && Counts(ninth, 0, 0, 0, 0), "a faulting call changes nothing");
 
     if (failures != 0) std::fprintf(stderr, "%u failures\n", failures);
     return failures == 0 ? 0 : 1;

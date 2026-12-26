@@ -214,7 +214,8 @@ void TestStatusAndAttributes() {
     Require(Attribute(&document, root, "a", 1) == "1" && Attribute(&document, root, "ab", 2) == "2" && Attribute(&document, root, "b", 1) == "&amp;", "attribute values");
     Require(Attribute(&document, root, "A", 1) == "<null>" && Attribute(&document, root, "", 0) == "<null>" && Attribute(&document, root, nullptr, 0) == "<null>", "attributes that are not there");
     Require(Attribute(&document, root, "a\0x", 3) == "1", "the name is compared up to its first zero byte");
-    Require(Attribute(&document, root, "a", 0) == "<null>", "a name with size 0 finds nothing");
+    Require(Attribute(&document, root, "a", 0) == "1", "a name with size 0 is compared up to its zero byte");
+    Require(Attribute(&document, root, "z", 0) == "<null>", "a name with size 0 that differs finds nothing");
     XmlString value{};
     const XmlString noBuffer{nullptr, 1};
     _ZNK3sce3Xml3Dom8Document12getAttributeENS1_6NodeIdEPKNS0_6StringE(&value, &document, root, &noBuffer);
@@ -305,6 +306,70 @@ void TestAttributeNameAtPageEnd() {
         faulted = true;
     }
     Require(faulted, "a name that matches up to the end of the readable page is read past it, where 13.42 faults");
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&document);
+}
+
+void TestUnwritableStringResults() {
+    Fixture f;
+    Require(f.Parse("<root a=\"1\">text<child/></root>") == 0, "parse for string result probes");
+    XmlHandle document{nullptr};
+    _ZN3sce3Xml3Dom15DocumentBuilder11getDocumentEv(&document, &f.builder);
+    const XmlNodeId root = Root(&document);
+    const XmlNodeId textNode = FirstChild(&document, root);
+    XmlNodeId attribute{};
+    _ZNK3sce3Xml3Dom8Document12getFirstAttrENS1_6NodeIdE(&attribute, &document, root);
+    GuardedPage page;
+    const XmlString blank{nullptr, 0};
+    auto* const writable = reinterpret_cast<XmlString*>(page.End(reinterpret_cast<const char*>(&blank), sizeof(XmlString)));
+    auto* const unwritable = reinterpret_cast<XmlString*>(page.data + page.size);
+    const auto rejected = [&](auto&& call) {
+        bool threw = false;
+        try {
+            call();
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        Require(threw, "a string result that cannot be written throws instead of faulting");
+    };
+
+    _ZNK3sce3Xml3Dom8Document11getNodeNameENS1_6NodeIdE(writable, &document, root);
+    Require(writable->size == 4 && std::strncmp(writable->buffer, "root", 4) == 0, "getNodeName fills a writable result");
+    rejected([&] { _ZNK3sce3Xml3Dom8Document11getNodeNameENS1_6NodeIdE(unwritable, &document, root); });
+
+    _ZNK3sce3Xml3Dom8Document7getTextENS1_6NodeIdE(writable, &document, textNode);
+    Require(writable->size == 4 && std::strncmp(writable->buffer, "text", 4) == 0, "getText fills a writable result");
+    rejected([&] { _ZNK3sce3Xml3Dom8Document7getTextENS1_6NodeIdE(unwritable, &document, textNode); });
+
+    _ZNK3sce3Xml3Dom8Document14getSkippedTextENS1_6NodeIdE(writable, &document, root);
+    Require(writable->size == 0, "getSkippedText fills a writable result");
+    rejected([&] { _ZNK3sce3Xml3Dom8Document14getSkippedTextENS1_6NodeIdE(unwritable, &document, root); });
+
+    _ZNK3sce3Xml3Dom8Document11getAttrNameENS1_6NodeIdE(writable, &document, attribute);
+    Require(writable->size == 1 && writable->buffer[0] == 'a', "getAttrName fills a writable result");
+    rejected([&] { _ZNK3sce3Xml3Dom8Document11getAttrNameENS1_6NodeIdE(unwritable, &document, attribute); });
+
+    _ZNK3sce3Xml3Dom8Document12getAttrValueENS1_6NodeIdE(writable, &document, attribute);
+    Require(writable->size == 1 && writable->buffer[0] == '1', "getAttrValue fills a writable result");
+    rejected([&] { _ZNK3sce3Xml3Dom8Document12getAttrValueENS1_6NodeIdE(unwritable, &document, attribute); });
+
+    _ZNK3sce3Xml3Dom8Document9getEntityENS1_6NodeIdE(writable, &document, textNode);
+    Require(writable->size == 0, "getEntity fills a writable result");
+    rejected([&] { _ZNK3sce3Xml3Dom8Document9getEntityENS1_6NodeIdE(unwritable, &document, textNode); });
+
+    const char nameText[] = "a";
+    const XmlString name{nameText, 1};
+    _ZNK3sce3Xml3Dom8Document12getAttributeENS1_6NodeIdEPKNS0_6StringE(writable, &document, root, &name);
+    Require(writable->size == 1 && writable->buffer[0] == '1', "getAttribute fills a writable result");
+    rejected([&] { _ZNK3sce3Xml3Dom8Document12getAttributeENS1_6NodeIdEPKNS0_6StringE(unwritable, &document, root, &name); });
+
+    bool nodeThrew = false;
+    try {
+        _ZNK3sce3Xml3Dom8Document7getRootEv(reinterpret_cast<XmlNodeId*>(page.data + page.size), &document);
+    } catch (const std::logic_error&) {
+        nodeThrew = true;
+    }
+    Require(nodeThrew, "an unwritable NodeId result throws instead of faulting");
+
     _ZN3sce3Xml3Dom8DocumentD1Ev(&document);
 }
 
@@ -876,6 +941,7 @@ int main() {
     TestEmptyDocument();
     TestStatusAndAttributes();
     TestAttributeNameAtPageEnd();
+    TestUnwritableStringResults();
     TestAllocationFailures();
     TestWritableInitializeAndLifecycle();
     TestWritableBuildAndEdit();

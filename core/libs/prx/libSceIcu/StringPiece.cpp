@@ -19,6 +19,57 @@
 
 namespace {
 
+class GuestChars {
+public:
+    GuestChars(const char* data, const char* caller) : base(reinterpret_cast<std::uintptr_t>(data)), name(caller) {}
+
+    char At(std::int64_t index) {
+        const auto address = base + static_cast<std::uintptr_t>(index);
+        const auto page = address & ~(PageBytes - 1);
+        if (!loaded || page != start) {
+            if (!GuestCopyIn_nid_no_patch(bytes.data(), reinterpret_cast<const void*>(page), PageBytes)) GuestFault_nid_no_patch(name);
+            start = page;
+            loaded = true;
+        }
+        return bytes[address - page];
+    }
+
+private:
+    static constexpr std::uintptr_t PageBytes = 4096;
+    std::uintptr_t base;
+    const char* name;
+    std::array<char, PageBytes> bytes{};
+    std::uintptr_t start = 0;
+    bool loaded = false;
+};
+
+template <typename T>
+T ReadField(const Icu::StringPiece* self, std::size_t offset, const char* caller) {
+    T value{};
+    if (!GuestCopyIn_nid_no_patch(&value, reinterpret_cast<const char*>(self) + offset, sizeof(value))) GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+}
+
+extern "C" std::int32_t APS5_VABI _ZN6icu_6811StringPiece4findES0_i_nid_postfix(Icu::StringPiece* self, Icu::StringPiece needle,
+                                                                                std::int32_t offset) {
+    const auto length = ReadField<std::int32_t>(self, offsetof(Icu::StringPiece, length), __func__);
+    if (length == 0 && needle.length == 0) return 0;
+    if (offset >= length) return -1;
+    if (needle.length <= 0) return offset;
+    GuestChars text(ReadField<const char*>(self, offsetof(Icu::StringPiece, data), __func__), __func__);
+    GuestChars pattern(needle.data, __func__);
+    for (std::int64_t position = offset; position < length; ++position) {
+        std::int64_t matched = 0;
+        while (matched < needle.length && text.At(position + matched) == pattern.At(matched)) ++matched;
+        if (matched == needle.length) return static_cast<std::int32_t>(position);
+    }
+    return -1;
+}
+
+namespace {
+
 void Read(void* output, const void* input, std::size_t count) {
     if (!GuestCopyIn_nid_no_patch(output, input, count)) throw std::invalid_argument("ICU StringPiece: unreadable input");
 }

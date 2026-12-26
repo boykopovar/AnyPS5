@@ -41,10 +41,13 @@ def release_body(notes, limit=BODY_LIMIT):
             elif run[0] == "~" or "`" not in info:
                 fence = run
         elif not fence:
+            heading = re.fullmatch(r" {0,3}(#{1,2})(?:[ \t]+(.*))?", content)
             if section is None:
-                if content.rstrip() == "## What's Changed":
-                    section = line.start()
-            elif content.startswith(("# ", "## ", "**Full Changelog**:")):
+                if heading and heading[1] == "##":
+                    title = re.sub(r"[ \t]+#+[ \t]*$", "", heading[2] or "").rstrip(" \t")
+                    if title == "What's Changed":
+                        section = line.start()
+            elif heading or re.match(r" {0,3}\*\*Full Changelog\*\*:", content):
                 return notes[:section] + notes[line.start():]
     return notes[:section]
 

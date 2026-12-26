@@ -121,10 +121,11 @@ void contractPadAndPresentLines() {
         state.buttons = 0x4000;
         writer->EmitPad(7, state);
         writer->EmitPresent(30, 59.94);
+        writer->EmitDisplayExtents(30, {1920, 1080}, {1280, 720});
         writer->EmitCompletedFlip(4, 31, 1800);
     }
     const auto lines = readLines(directory / "videoout.jsonl");
-    check(lines.size() == 3, "expected contract, pad and present, got " + std::to_string(lines.size()));
+    check(lines.size() == 4, "expected contract, pad, present and display extents, got " + std::to_string(lines.size()));
     check(lines[0].find("\"ev\":\"contract\"") != std::string::npos, "contract must be first");
     check(lines[0].find("\"contract\":\"v1-pad\"") != std::string::npos, "contract must name the level");
     check(lines[0].find("\"commit\":\"abc123\"") != std::string::npos, "contract must carry the commit");
@@ -133,6 +134,9 @@ void contractPadAndPresentLines() {
     check(lines[1].find("\"ev\":\"pad\"") != std::string::npos && field(lines[1], "n") == 7 && field(lines[1], "buttons") == 0x4000, "pad line");
     check(lines[1].find("\"sticks\":[128,128,128,128]") != std::string::npos, "pad sticks");
     check(lines[2].find("\"ev\":\"present\"") != std::string::npos && field(lines[2], "n") == 30, "present line");
+    check(lines[3].find("\"ev\":\"display_extents\"") != std::string::npos && field(lines[3], "n") == 30, "display extents line");
+    check(field(lines[3], "scanout_width") == 1920 && field(lines[3], "scanout_height") == 1080, "registered scanout extent");
+    check(field(lines[3], "output_width") == 1280 && field(lines[3], "output_height") == 720, "host drawable extent");
     std::filesystem::remove_all(directory);
 }
 
@@ -245,11 +249,30 @@ int frameNumberMatchesCaption() {
         return 77;
     }
     check(window.FrameNumber() == 0, "no frame before the first title update");
+    using namespace std::chrono_literals;
+    static int polls = 0;
+    static bool active = true;
+    static bool available = true;
+    window.SetShaderStatusSource([](bool& pending) {
+        ++polls;
+        pending = active;
+        return available;
+    });
+    const auto start = WindowTitleUpdate::Clock::now() + 2s;
+    window.RefreshTitle(start);
+    check(polls == 1, "idle FPS window did not sample shader status");
+    check(std::string(SDL_GetWindowTitle(window.Handle())).ends_with(" | Compiling shaders"), "missing shader status before the first flip");
+    check(window.FrameNumber() == 0, "shader status counted a frame");
     std::uint64_t lastCaption = 0;
     for (std::uint64_t expected = 1; expected <= 65; ++expected) {
-        window.UpdateTitle();
+        if (expected == 65) {
+            active = false;
+            available = false;
+        }
+        window.UpdateTitle(start + 2s + (expected - 1) * 31250us);
         check(window.FrameNumber() == expected, "FrameNumber must count title updates");
         const std::string title = SDL_GetWindowTitle(window.Handle());
+        check(title.ends_with(" | Compiling shaders"), "FPS update lost shader status");
         const auto open = title.rfind('(');
         check(open != std::string::npos, "caption has no frame counter: " + title);
         const std::uint64_t caption = std::stoull(title.substr(open + 1));
@@ -257,6 +280,18 @@ int frameNumberMatchesCaption() {
         check(caption >= 1 && caption <= expected && caption >= lastCaption, "caption counter out of range: " + title);
         lastCaption = caption;
     }
+    check(polls == 3, "expected one shader poll per idle window, first flip and FPS update");
+    available = true;
+    window.RefreshTitle(start + 5s);
+    check(polls == 3, "pipeline refresh polled shaders between FPS updates");
+    window.RefreshTitle(start + 6s);
+    check(polls == 4, "missing shader poll while idle");
+    const std::string idle = SDL_GetWindowTitle(window.Handle());
+    check(idle.find(" | FPS: ") != std::string::npos && idle.ends_with(')'), "shader status did not clear without a flip");
+    active = true;
+    window.RefreshTitle(start + 8s);
+    check(SDL_GetWindowTitle(window.Handle()) == idle + " | Compiling shaders", "shader status changed the FPS caption");
+    check(window.FrameNumber() == 65, "shader status changed the frame count");
     window.Destroy();
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
     std::filesystem::current_path(directory.parent_path());

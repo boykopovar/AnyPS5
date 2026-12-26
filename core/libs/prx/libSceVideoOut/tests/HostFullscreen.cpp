@@ -213,6 +213,16 @@ static void ParseTest() {
     Require(multilineWarning.find('\r') == std::string::npos && multilineWarning.find('\n') == std::string::npos, "the warning contained raw line breaks");
 }
 
+static void WindowSizeParseTest() {
+    Require(ParseHostWindowSize("1920x1080") == HostWindowSize{1920, 1080}, "1920x1080 was not parsed");
+    Require(ParseHostWindowSize("1x1") == HostWindowSize{1, 1}, "1x1 was not parsed");
+    Require(ParseHostWindowSize("16384x16384") == HostWindowSize{16384, 16384}, "the largest size was refused");
+    for (const char* invalid : {"", "1920", "x1080", "1920x", "0x1080", "1920x0", "1920X1080", " 1920x1080", "1920x1080 ", "+1920x1080", "-1x5", "16385x100", "1920x1080x1", "99999999999x1", "1920,1080"}) {
+        Require(!ParseHostWindowSize(invalid).has_value(), (std::string("an invalid window size was accepted: ") + invalid).c_str());
+    }
+    Require(!ParseHostWindowSize(nullptr).has_value(), "unset was accepted as a window size");
+}
+
 static bool Borderless(const DisplayWindow& window) {
     return (SDL_GetWindowFlags(window.Handle()) & SDL_WINDOW_BORDERLESS) != 0;
 }
@@ -234,8 +244,14 @@ static bool DisplayRequired() {
 }
 
 static bool SkipsWithoutDisplay(const std::string& reason, bool required) {
+    const bool missingVulkanLoader =
+        reason.starts_with("DisplayWindow: Failed loading ") &&
+        (reason.find("vulkan-1.dll") != std::string::npos ||
+         reason.find("libvulkan.1.dylib") != std::string::npos ||
+         reason.find("libvulkan.so.1") != std::string::npos);
     return !required && (reason.find("Vulkan support") != std::string::npos ||
-                         reason.find("doesn't implement the VK_KHR_surface extension") != std::string::npos);
+                         reason.find("doesn't implement the VK_KHR_surface extension") != std::string::npos ||
+                         missingVulkanLoader);
 }
 
 static void SkipPolicyTest() {
@@ -245,11 +261,18 @@ static void SkipPolicyTest() {
     const std::string noSurface = "DisplayWindow: Installed Vulkan doesn't implement the VK_KHR_surface extension";
     Require(SkipsWithoutDisplay(noSurface, false), "a Vulkan driver without surface support did not skip");
     Require(!SkipsWithoutDisplay(noSurface, true), "a Vulkan driver without surface support skipped although a display was required");
-    for (const char* unexpected : {"DisplayWindow: failed to decode icon0.png", "DisplayWindow: initial window extent is smaller than the minimum", "SetWindowSubclass failed", ""}) {
+
+    for (const char* missingLoader : {
+             "DisplayWindow: Failed loading vulkan-1.dll: The specified module could not be found.",
+             "DisplayWindow: Failed loading libvulkan.1.dylib: image not found",
+             "DisplayWindow: Failed loading libvulkan.so.1: cannot open shared object file"}) {
+        Require(SkipsWithoutDisplay(missingLoader, false), "a missing Vulkan loader did not skip");
+        Require(!SkipsWithoutDisplay(missingLoader, true), "a missing Vulkan loader skipped although a display was required");
+    }
+    for (const char* unexpected : {"DisplayWindow: failed to decode icon0.png", "DisplayWindow: initial window extent is smaller than the minimum", "SetWindowSubclass failed", "unrelated error mentioning vulkan-1.dll", ""}) {
         Require(!SkipsWithoutDisplay(unexpected, false), (std::string("an unexpected failure was skipped: ") + unexpected).c_str());
     }
 }
-
 static std::filesystem::path OwnDirectory() {
     const auto base = std::filesystem::temp_directory_path();
     for (int attempt = 0; attempt < 100; ++attempt) {
@@ -485,6 +508,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "libdecor-retry") == 0) return WaylandWindowTest(false);
 #endif
     ParseTest();
+    WindowSizeParseTest();
     Require(WindowModeStartsBorderless("borderless") && !WindowModeStartsBorderless(nullptr), "ANYPS5_WINDOW_MODE=borderless was not recognised");
     for (const char* other : {"", "windowed", "1", "0", "Borderless", "borderless ", "yes"}) {
         Require(!WindowModeStartsBorderless(other), (std::string("a window mode other than borderless started borderless: ") + other).c_str());

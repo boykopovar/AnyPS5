@@ -35,6 +35,7 @@ using AgcDriver::Graphics::CompiledShader;
 using AgcDriver::Graphics::Context;
 using AgcDriver::Graphics::DepthTarget;
 using AgcDriver::Graphics::HostDepthFormat;
+using AgcDriver::Graphics::RasterDepthClamp;
 using AgcDriver::Graphics::Require;
 using AgcDriver::Graphics::State;
 using AgcDriver::Graphics::WaitForOptimizedPipelines;
@@ -51,6 +52,7 @@ using ShaderRecompiler::ShaderStage;
 VkPhysicalDevice RealPhysical = VK_NULL_HANDLE;
 PFN_vkGetPhysicalDeviceFormatProperties RealFormatProperties = nullptr;
 PFN_vkGetPhysicalDeviceImageFormatProperties RealImageFormatProperties = nullptr;
+PFN_vkGetPhysicalDeviceImageFormatProperties2 RealImageFormatProperties2 = nullptr;
 PFN_vkGetPhysicalDeviceSparseImageFormatProperties RealSparseImageFormatProperties = nullptr;
 
 constexpr VkFormatFeatureFlags HostDepthFeatures = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
@@ -210,6 +212,7 @@ struct StepSpec {
     bool depthBoundsTest = false;
     float minDepthBounds = 0.0f;
     float maxDepthBounds = 1.0f;
+    RasterDepthClamp depthClamp = RasterDepthClamp::Disabled;
     bool depthBias = false;
     float depthBiasConstant = 0.0f;
     float depthBiasSlope = 0.0f;
@@ -321,6 +324,12 @@ std::vector<CaseSpec> BuildCases(std::vector<FragExportSpec>& fragSpecs, const C
         const float above = BucketOffset(bucket, 0.65f);
         addTwoDrawCase("adjacent_" + std::to_string(bucket) + "_" + std::to_string(bucket + 1u) + "_NOT_EQUAL", above, below, VK_COMPARE_OP_NOT_EQUAL, Covered, 0.5f);
     }
+
+    addTwoDrawCase("viewport_max_half_quantized_EQUAL", BucketCenter(32768u), 1.0f, VK_COMPARE_OP_EQUAL, Covered);
+    auto& testAtViewportMax = cases.back().steps.back();
+    testAtViewportMax.maxDepth = 0.5f;
+    testAtViewportMax.depthBias = true;
+    testAtViewportMax.depthClamp = RasterDepthClamp::WithClip;
 
     addTwoDrawCase("rounding_tie_half_stored_as_bucket_32768_EQUAL", 0.5f, BucketCenter(32768u), VK_COMPARE_OP_EQUAL, Covered, 1.0f);
     addTwoDrawCase("rounding_tie_half_not_stored_as_bucket_32767_EQUAL", 0.5f, BucketCenter(32767u), VK_COMPARE_OP_EQUAL, 0u, 1.0f);
@@ -903,6 +912,7 @@ std::uint32_t ExecuteStep(AgcDriver::VulkanDevice& device, const Context& contex
     state.depthBoundsTest = step.depthBoundsTest;
     state.minDepthBounds = step.minDepthBounds;
     state.maxDepthBounds = step.maxDepthBounds;
+    state.depthClamp = step.depthClamp;
     state.depthBias = step.depthBias;
     state.depthBiasConstant = step.depthBiasConstant;
     state.depthBiasSlope = step.depthBiasSlope;
@@ -1016,6 +1026,10 @@ VKAPI_ATTR VkResult VKAPI_CALL ForwardImageFormatProperties(VkPhysicalDevice, Vk
     return RealImageFormatProperties(RealPhysical, format, type, tiling, usage, flags, properties);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL ForwardImageFormatProperties2(VkPhysicalDevice, const VkPhysicalDeviceImageFormatInfo2* requested, VkImageFormatProperties2* properties) {
+    return RealImageFormatProperties2(RealPhysical, requested, properties);
+}
+
 VKAPI_ATTR void VKAPI_CALL ForwardSparseImageFormatProperties(VkPhysicalDevice, VkFormat format, VkImageType type, VkSampleCountFlagBits samples, VkImageUsageFlags usage, VkImageTiling tiling, std::uint32_t* count, VkSparseImageFormatProperties* properties) {
     RealSparseImageFormatProperties(RealPhysical, format, type, samples, usage, tiling, count, properties);
 }
@@ -1102,6 +1116,7 @@ int main() {
         RealPhysical = baseContext.physical;
         RealFormatProperties = baseContext.formatProperties;
         RealImageFormatProperties = baseContext.imageFormatProperties;
+        RealImageFormatProperties2 = baseContext.imageFormatProperties2;
         RealSparseImageFormatProperties = baseContext.sparseImageFormatProperties;
         Require(RealFormatProperties != nullptr, "the test device exposes no format properties query");
 
@@ -1130,6 +1145,7 @@ int main() {
             d24Context.memoryProperties2 = nullptr;
             d24Context.formatProperties = FormatPropertiesWithoutD16S8;
             d24Context.imageFormatProperties = ForwardImageFormatProperties;
+            d24Context.imageFormatProperties2 = ForwardImageFormatProperties2;
             d24Context.sparseImageFormatProperties = ForwardSparseImageFormatProperties;
             const auto d24Summary = RunMode(*device, d24Context, "ForcedD24S8Fallback", VK_FORMAT_D24_UNORM_S8_UINT, baseShaders, fragShaders, cases);
             totalFailed += d24Summary.failed;
@@ -1144,6 +1160,7 @@ int main() {
             d32Context.memoryProperties2 = nullptr;
             d32Context.formatProperties = FormatPropertiesOnlyD32S8;
             d32Context.imageFormatProperties = ForwardImageFormatProperties;
+            d32Context.imageFormatProperties2 = ForwardImageFormatProperties2;
             d32Context.sparseImageFormatProperties = ForwardSparseImageFormatProperties;
             static_cast<void>(HostDepthFormat(d32Context, VK_FORMAT_D16_UNORM_S8_UINT));
             d32Context.formatProperties = FormatPropertiesWithoutD16S8;

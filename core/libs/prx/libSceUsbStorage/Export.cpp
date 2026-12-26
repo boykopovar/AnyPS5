@@ -22,6 +22,7 @@
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestFileName.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
 #include "prx/libSceUsbStorage/UsbStorage.hpp"
@@ -47,6 +48,7 @@ namespace {
 constexpr std::uint64_t GetdentsBufferSize = 0x8000;
 constexpr std::size_t DirentHeaderSize = 8;
 constexpr std::size_t NameLimit = 255;
+constexpr std::size_t DirectoryLimit = 0x10000;
 constexpr std::uint8_t DirectoryType = 4;
 constexpr std::uint8_t RegularType = 8;
 constexpr auto RescanInterval = std::chrono::seconds(1);
@@ -237,19 +239,23 @@ void* APS5_VABI Monitor(void*) {
 }
 
 std::filesystem::path HostName(std::string_view name) {
-    return std::filesystem::path(std::u8string(name.begin(), name.end()));
+    const auto host = GuestFileName::ToHost(std::string(name));
+    return std::filesystem::path(std::u8string(host.begin(), host.end()));
 }
 
 std::vector<std::string> DirectoryNames(const char* directory, const char* function) {
     std::vector<std::string> names;
     if (directory == nullptr) return names;
-    std::string_view text(directory);
+    std::string copied;
+    if (CopyGuestString_nid_no_patch(directory, DirectoryLimit, copied) != 0) {
+        throw std::runtime_error(std::string(function) + ": an unreadable directory is not implemented");
+    }
+    std::string_view text(copied);
     if (text.find('\\') != std::string_view::npos) throw std::runtime_error(std::string(function) + ": a directory with a backslash is not implemented");
     while (!text.empty()) {
         const auto separator = text.find('/');
         const auto name = text.substr(0, separator);
         if (name == "." || name == "..") throw std::runtime_error(std::string(function) + ": a directory with . or .. components is not implemented");
-        if (HostName(name).has_root_path()) throw std::runtime_error(std::string(function) + ": a directory with a root name is not implemented");
         if (!name.empty()) names.emplace_back(name);
         if (separator == std::string_view::npos) break;
         text.remove_prefix(separator + 1);
@@ -297,13 +303,20 @@ Map MapDirectory(Device& device, std::uint32_t slot, const char* directory, cons
     return {std::move(canonical), std::move(path)};
 }
 
+std::int32_t ClientGate() {
+    auto& service = State();
+    std::lock_guard lock(service.mutex);
+    return service.initialized ? 0 : UsbStorage::ClientNotValid;
+}
+
 std::int32_t RegisterMapCallback(std::vector<MapRegistration>& registrations, std::uint32_t device, const char* directory,
                                  UsbStorageCallback callback, void* arg, const char* function) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     if (directory == nullptr || callback == nullptr) return UsbStorage::InvalidArgument;
     const std::string canonical = CanonicalDirectory(directory, function);
     auto& service = State();
     std::lock_guard lock(service.mutex);
-    if (!service.initialized) throw std::runtime_error(std::string(function) + ": registering before sceUsbStorageInit is not implemented");
+    if (!service.initialized) return UsbStorage::ClientNotValid;
     const auto existing = std::find_if(registrations.begin(), registrations.end(), [&](const auto& registration) {
         return registration.device == device && registration.directory == canonical && registration.callback == callback;
     });
@@ -314,6 +327,7 @@ std::int32_t RegisterMapCallback(std::vector<MapRegistration>& registrations, st
 
 std::int32_t UnregisterMapCallback(std::vector<MapRegistration>& registrations, std::uint32_t device, const char* directory,
                                    UsbStorageCallback callback, const char* function) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     if (directory == nullptr || callback == nullptr) return UsbStorage::InvalidArgument;
     const std::string canonical = CanonicalDirectory(directory, function);
     auto& service = State();
@@ -406,6 +420,7 @@ std::int32_t APS5_VABI sceUsbStorageTerm(void) {
 }
 
 std::int32_t APS5_VABI sceUsbStorageRegisterCallback(std::int32_t eventType, UsbStorageCallback callback, void* arg) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     if (callback == nullptr) {
         return UsbStorage::InvalidArgument;
     }
@@ -414,7 +429,7 @@ std::int32_t APS5_VABI sceUsbStorageRegisterCallback(std::int32_t eventType, Usb
     }
     auto& service = State();
     std::lock_guard lock(service.mutex);
-    if (!service.initialized) throw std::runtime_error("sceUsbStorageRegisterCallback: registering before sceUsbStorageInit is not implemented");
+    if (!service.initialized) return UsbStorage::ClientNotValid;
     if (Registered(service, eventType, callback) != service.registrations.end()) {
         throw std::runtime_error("sceUsbStorageRegisterCallback: registering a registered callback again is not implemented");
     }
@@ -423,6 +438,7 @@ std::int32_t APS5_VABI sceUsbStorageRegisterCallback(std::int32_t eventType, Usb
 }
 
 std::int32_t APS5_VABI sceUsbStorageUnregisterCallback(std::int32_t eventType, UsbStorageCallback callback) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     if (callback == nullptr) {
         return UsbStorage::InvalidArgument;
     }
@@ -464,6 +480,7 @@ std::int32_t APS5_VABI sceUsbStorageUnregisterCallbackForMapUnavailable(std::uin
 }
 
 std::int32_t APS5_VABI sceUsbStorageGetDeviceInfo(std::uint32_t device, UsbStorageDeviceInfo* info) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     if (info == nullptr) {
         return UsbStorage::InvalidArgument;
     }
@@ -498,6 +515,7 @@ static bool CopyOut(void* destination, const void* source, std::size_t bytes) {
 }
 
 std::int32_t APS5_VABI sceUsbStorageGetDeviceList(std::uint32_t* devices, std::int32_t* count) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     if (devices == nullptr || count == nullptr) {
         return UsbStorage::InvalidArgument;
     }
@@ -518,6 +536,7 @@ std::int32_t APS5_VABI sceUsbStorageGetDeviceList(std::uint32_t* devices, std::i
 }
 
 std::int32_t APS5_VABI sceUsbStorageGetMountPointOfShellCore(std::uint32_t device, char* mountPoint) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     if (mountPoint == nullptr) {
         return UsbStorage::InvalidArgument;
     }
@@ -533,6 +552,7 @@ std::int32_t APS5_VABI sceUsbStorageGetMountPointOfShellCore(std::uint32_t devic
 }
 
 bool APS5_VABI sceUsbStorageIsExist(std::uint32_t device, const char* directory, std::uint8_t* exists) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return false;
     if (exists == nullptr) throw std::runtime_error("sceUsbStorageIsExist: a null output is not implemented");
     auto& service = State();
     std::lock_guard lock(service.mutex);
@@ -548,6 +568,7 @@ bool APS5_VABI sceUsbStorageIsExist(std::uint32_t device, const char* directory,
 
 std::int32_t APS5_VABI sceUsbStorageRequestMap(std::uint32_t device, const char* directory, std::int32_t flags,
                                                std::uint64_t volumeSize, char* mountPoint, std::uint64_t* mountId) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     auto& service = State();
     Map map;
     std::uint64_t volumeFlags = 0;
@@ -572,8 +593,13 @@ std::int32_t APS5_VABI sceUsbStorageRequestMap(std::uint32_t device, const char*
 }
 
 std::int32_t APS5_VABI sceUsbStorageRequestUnmap(std::uint32_t device, const char* directory) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     if (directory == nullptr) {
         return UsbStorage::InvalidArgument;
+    }
+    std::string copied;
+    if (CopyGuestString_nid_no_patch(directory, DirectoryLimit, copied) != 0) {
+        throw std::runtime_error(std::string(__func__) + ": an unreadable directory is not implemented");
     }
     auto& service = State();
     Map removedMap;
@@ -582,7 +608,7 @@ std::int32_t APS5_VABI sceUsbStorageRequestUnmap(std::uint32_t device, const cha
     {
         std::lock_guard lock(service.mutex);
         if (auto* found = Find(service, device)) {
-            const auto map = std::find_if(found->maps.begin(), found->maps.end(), [&](const auto& entry) { return entry.path == directory; });
+            const auto map = std::find_if(found->maps.begin(), found->maps.end(), [&](const auto& entry) { return entry.path == copied; });
             if (map != found->maps.end()) {
                 volumeFlags = Flags(found->volume);
                 removedMap = *map;
@@ -601,6 +627,7 @@ std::int32_t APS5_VABI sceUsbStorageRequestUnmap(std::uint32_t device, const cha
 }
 
 std::int32_t APS5_VABI sceUsbStorageGetdentsOpen(std::uint32_t device, std::int32_t* fd, std::uint64_t* bufferSize) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     if (fd == nullptr || bufferSize == nullptr) {
         return UsbStorage::InvalidArgument;
     }
@@ -613,11 +640,12 @@ std::int32_t APS5_VABI sceUsbStorageGetdentsOpen(std::uint32_t device, std::int3
     DirectoryScan scan;
     std::error_code error;
     for (std::filesystem::directory_iterator entry(found->volume.root, error), end; !error && entry != end; entry.increment(error)) {
-        const auto name = entry->path().filename().u8string();
-        if (name.empty() || name.front() == u8'.') continue;
+        const auto host = entry->path().filename().u8string();
+        auto name = GuestFileName::FromHost(std::string(host.begin(), host.end()));
+        if (name.empty() || name.front() == '.') continue;
         if (name.size() > NameLimit) throw std::runtime_error("sceUsbStorageGetdentsOpen: a name longer than 255 bytes is not implemented");
         std::error_code typeError;
-        scan.entries.push_back({std::string(name.begin(), name.end()), entry->is_directory(typeError)});
+        scan.entries.push_back({std::move(name), entry->is_directory(typeError)});
     }
     if (error) throw std::runtime_error("sceUsbStorageGetdentsOpen: listing the device failed: " + error.message());
     if (service.nextDescriptor == std::numeric_limits<std::int32_t>::max()) throw std::runtime_error("sceUsbStorageGetdentsOpen: the descriptor numbers are exhausted");
@@ -632,6 +660,7 @@ std::int32_t APS5_VABI sceUsbStorageGetdentsOpen(std::uint32_t device, std::int3
 }
 
 std::int32_t APS5_VABI sceUsbStorageGetdentsRead(std::int32_t fd, void* buffer, std::uint64_t bufferSize, std::uint64_t* bytesRead) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     if (buffer == nullptr || bytesRead == nullptr) {
         return UsbStorage::InvalidArgument;
     }
@@ -674,6 +703,7 @@ std::int32_t APS5_VABI sceUsbStorageGetdentsRead(std::int32_t fd, void* buffer, 
 }
 
 std::int32_t APS5_VABI sceUsbStorageGetdentsClose(std::int32_t fd) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     auto& service = State();
     std::lock_guard lock(service.mutex);
     if (service.scans.erase(fd) == 1) {
@@ -690,6 +720,7 @@ int APS5_VABI sceUsbStorageClearFakeWriteProtection() {
 
 std::int32_t APS5_VABI sceUsbStorageRequestMapWSB(std::uint32_t device, const char* subpath, std::int32_t flags,
                                                   std::int32_t unknown, char* mountPath, std::int32_t* status) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     auto& service = State();
     Map map;
     std::uint64_t volumeFlags = 0;

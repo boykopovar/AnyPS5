@@ -1,13 +1,25 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 #include <system_error>
 #include <thread>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -78,10 +90,64 @@ void CheckDetach() {
     _ZNSt3__16threadD1Ev_nid_postfix(&thread);
 }
 
+int g_hostWrites = 0;
+
+void ClobberHostWrite(std::uintptr_t, std::size_t) {
+    ++g_hostWrites;
+    errno = 99;
+}
+
+void CheckInvalidThreadAddresses() {
+#ifdef _WIN32
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    const std::size_t pageSize = sysInfo.dwPageSize;
+    void* const readOnlyPage = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(readOnlyPage != nullptr, "allocate read-only thread page");
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(readOnlyPage, pageSize, PAGE_READONLY, &oldProtect) != 0, "protect thread page read-only");
+#else
+    const long rawPageSize = sysconf(_SC_PAGESIZE);
+    Require(rawPageSize > 0, "query page size");
+    const std::size_t pageSize = static_cast<std::size_t>(rawPageSize);
+    void* const readOnlyPage = mmap(nullptr, pageSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(readOnlyPage != MAP_FAILED, "allocate read-only thread page");
+#endif
+    Pthread alignedStorage = nullptr;
+    auto* const misaligned = reinterpret_cast<Pthread*>(reinterpret_cast<std::uintptr_t>(&alignedStorage) + 1);
+    auto* const unmapped = reinterpret_cast<Pthread*>(static_cast<std::uintptr_t>(0x10));
+    auto* const readOnly = static_cast<Pthread*>(readOnlyPage);
+
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberHostWrite);
+    for (Pthread* const bad : {misaligned, unmapped, readOnly}) {
+        for (const auto call : {_ZNSt3__16thread4joinEv_nid_postfix, _ZNSt3__16thread6detachEv_nid_postfix, _ZNSt3__16threadD1Ev_nid_postfix}) {
+            g_hostWrites = 0;
+            errno = 71;
+            bool rejected = false;
+            try {
+                call(bad);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            Require(rejected, "invalid thread address must throw invalid_argument");
+            Require(errno == 71, "CheckedLibcxxThread must preserve errno");
+            if (bad != misaligned)
+                Require(g_hostWrites > 0, "CheckedLibcxxThread must open HostWrite");
+        }
+    }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+#ifdef _WIN32
+    Require(VirtualFree(readOnlyPage, 0, MEM_RELEASE) != 0, "free read-only thread page");
+#else
+    Require(munmap(readOnlyPage, pageSize) == 0, "free read-only thread page");
+#endif
+}
+
 }
 
 int main() {
     CheckEmpty();
     CheckJoin();
     CheckDetach();
+    CheckInvalidThreadAddresses();
 }

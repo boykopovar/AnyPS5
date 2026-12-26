@@ -34,7 +34,7 @@ MemoryInfo imageMemoryInfoFromInstruction(const RdnaInstruction& inst) {
     memory.imageDimension = inst.imageDimension;
     memory.imageAddressComponents = inst.imageAddressComponents;
     memory.imageHasMip = inst.op == RdnaOpcode::ImageLoadMip || inst.op == RdnaOpcode::ImageStoreMip || inst.op == RdnaOpcode::ImageLoadMipPck || inst.op == RdnaOpcode::ImageLoadMipPckSgn || inst.op == RdnaOpcode::ImageStoreMipPck;
-    memory.imagePacked = inst.op == RdnaOpcode::ImageLoadPck || inst.op == RdnaOpcode::ImageLoadPckSgn || inst.op == RdnaOpcode::ImageLoadMipPck || inst.op == RdnaOpcode::ImageLoadMipPckSgn || inst.op == RdnaOpcode::ImageStorePck || inst.op == RdnaOpcode::ImageStoreMipPck || inst.op == RdnaOpcode::ImageGather4hPck;
+    memory.imagePacked = inst.op == RdnaOpcode::ImageLoadPck || inst.op == RdnaOpcode::ImageLoadPckSgn || inst.op == RdnaOpcode::ImageLoadMipPck || inst.op == RdnaOpcode::ImageLoadMipPckSgn || inst.op == RdnaOpcode::ImageStorePck || inst.op == RdnaOpcode::ImageStoreMipPck || inst.op == RdnaOpcode::ImageGather4hPck || inst.op == RdnaOpcode::ImageGather8hPck;
     memory.dataSigned = inst.op == RdnaOpcode::ImageLoadPckSgn || inst.op == RdnaOpcode::ImageLoadMipPckSgn;
     memory.imageR128 = inst.imageR128;
     return memory;
@@ -143,14 +143,15 @@ bool TranslationContext::imageGetLod(const RdnaInstruction& inst) {
 bool TranslationContext::imageBy(const RdnaInstruction& inst) {
     const auto id = inst.imageOpcodeId;
     const bool packed = id >= 0x70u;
-    const bool store = packed && id >= 0x76u;
-    if (!packed && (id & 0x10u) != 0u) {
-        throw std::runtime_error("MIMG BY2/BY4 stores are not implemented");
-    }
+    const bool store = packed ? id >= 0x76u : (id & 0x10u) != 0u;
     MemoryInfo memory = imageMemoryInfoFromInstruction(inst);
     memory.imageHasMip = packed ? id == 0x73u || id == 0x74u || id == 0x79u || id == 0x7au : (id & 8u) != 0u;
     memory.imagePacked = packed;
     memory.imageByElements = packed ? (id == 0x71u || id == 0x74u || id == 0x77u || id == 0x7au ? 4u : 2u) : (id & 1u) != 0u ? 4u : 2u;
+    if (packed && !store && memory.dmask != 1u) {
+        for (std::uint32_t index = 0u; index < memory.dataDwords; ++index) writeOperand(offsetOperand(inst.destination, index), &ir.Constant(0u));
+        return true;
+    }
     IrValue* resource = getImageResource(memory);
     IrValue* address = makeImageAddress(inst, inst.source0);
     IrValue& exec = ir.GetExec();
@@ -221,13 +222,6 @@ bool TranslationContext::imageGather(const RdnaInstruction& inst) {
         throw std::runtime_error("packed horizontal gather with D16 data is not measured");
     }
     const MemoryInfo memory = imageMemoryInfoFromInstruction(inst);
-    if (inst.op == RdnaOpcode::ImageGather8hPck) {
-        if ((inst.rawWords[0] & 0x00030000u) != 0u) throw std::runtime_error("packed horizontal gather 8h with TFE or LWE is not measured");
-        for (std::uint32_t index = 0; index < memory.dataDwords; ++index) {
-            writeOperand(offsetOperand(inst.destination, index), &ir.Constant(0u));
-        }
-        return true;
-    }
     IrValue* resource = getImageResource(memory);
     IrValue* sampler = getSamplerResource(memory);
     IrValue* address = makeImageAddress(inst, inst.source0);

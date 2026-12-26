@@ -40,11 +40,11 @@ int main() {
     libSceLibcInternalInventory_280_nid_no_patch(lockInfo);
     libSceLibcInternalInventory_280_nid_no_patch(nullptr);
     Require(libSceLibcInternalInventory_281_nid_no_patch() == 0, "_sceLibcGetMallocParam must return 0");
-    sceLibcInternalUnknown6_005_PJWpmO4pj6I_nid_no_patch();
-    sceLibcInternalUnknown6_065_1kIpmZX1jw8_nid_no_patch();
-    sceLibcInternalUnknown6_082_Sopthb9ztZI_nid_no_patch();
-    sceLibcInternalUnknown6_093_R2QKo3hBLkw_nid_no_patch(locks);
-    Require(sceLibcInternalUnknown6_098_5FoEpV3Aj0c_nid_no_patch(&locks, info) == 0, "_rtld_addr_phdr must return 0");
+    _thread_init_nid_postfix();
+    _thread_init_stub_nid_postfix();
+    _malloc_thread_cleanup_nid_postfix();
+    _rtld_atfork_post_nid_postfix(locks);
+    Require(_rtld_addr_phdr_nid_postfix(&locks, info) == 0, "_rtld_addr_phdr must return 0");
 
     Require(std::memcmp(locks, untouchedLocks, sizeof(locks)) == 0, "an atfork hook wrote the lock array");
     Require(std::memcmp(info, untouchedInfo, sizeof(info)) == 0, "_rtld_addr_phdr wrote the phdr info");

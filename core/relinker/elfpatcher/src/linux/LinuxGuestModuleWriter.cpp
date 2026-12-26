@@ -2,6 +2,7 @@
 #include <elfpatcher/general/AddressDistance.hpp>
 #include <elfpatcher/general/ElfConstants.hpp>
 #include <codegen/x86/Amd64OnlySubstitutionTable.hpp>
+#include <codegen/x86/SharedStubData.hpp>
 #include <codegen/x86/StubBodyBuilder.hpp>
 #include <io/BufferUtils.hpp>
 #include <algorithm>
@@ -72,7 +73,7 @@ void validateRelroCoverage(
 
 }
 
-std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestImage& image, const std::vector<std::string>& dependencies, const std::string& runPath, const bool deferInitialization) const {
+std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestImage& image, const std::vector<std::string>& dependencies, const std::string& runPath, const bool deferInitialization, const std::vector<std::string>& deferredDependencies) const {
     auto bytes = image.Bytes;
     std::vector<Domain::ProgramHeader> headers;
     std::uint64_t end = 0;
@@ -90,7 +91,7 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
         if (header.Type != 1 && header.Type != 7 && header.Type != 0x6474e550 && header.Type != PT_GNU_STACK) continue;
         if (header.Type == 1) {
             end = std::max(end, header.MappedAddress + header.MemorySize);
-            if (header.Flags == 0) continue;
+            if (header.Flags == 0 || header.MemorySize == 0) continue;
             header.Flags |= 4;
         }
         if (header.Type == 7) header.Alignment = std::max<std::uint64_t>(header.Alignment, 1);
@@ -139,14 +140,8 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
         Io::AppendString(strings, value);
         return offset;
     };
-    bool needsTlsResolver = false;
-    for (std::size_t index = 1; index < image.Symbols.size(); ++index) {
-        const auto& symbol = image.Symbols[index];
-        if (image.UsePlatformTlsResolver && symbol.Section == 0 && symbol.Name == "vNe1w4diLCs") {
-            Io::WriteU32(symbols, index * 24, addString("__tls_get_addr"));
-            needsTlsResolver = true;
-        }
-    }
+    for (const auto index : image.PlatformTlsResolverImports)
+        Io::WriteU32(symbols, index * 24, addString("__tls_get_addr"));
     std::optional<std::uint64_t> zeroExportThunk;
     for (std::size_t index = 1; index < image.Symbols.size(); ++index) {
         const auto& symbol = image.Symbols[index];
@@ -190,7 +185,7 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
     }
     std::vector<std::uint64_t> needed;
     for (const auto& dependency : dependencies) needed.push_back(addString(dependency));
-    if (needsTlsResolver) needed.push_back(addString("ld-linux-x86-64.so.2"));
+    if (!image.PlatformTlsResolverImports.empty()) needed.push_back(addString("ld-linux-x86-64.so.2"));
     const auto addUndefinedImport = [&](const std::string& name) {
         const auto nameOffset = addString(name);
         const auto entry = symbols.size();
@@ -234,6 +229,13 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
         Io::AppendU64(bytes, 0);
         for (const auto slot : image.InitArray) pointer(slot);
         for (const auto slot : image.FiniArray) pointer(slot);
+        if (deferredDependencies.size() > Relinker::GuestMaximumDeferredDependencies)
+            throw Domain::RelinkerException("Too many deferred guest dependencies: " + std::to_string(deferredDependencies.size()));
+        if (!deferredDependencies.empty()) {
+            Io::AppendU32(bytes, Relinker::GuestDeferredDependenciesMagic);
+            Io::AppendU32(bytes, static_cast<std::uint32_t>(deferredDependencies.size()));
+            for (const auto& name : deferredDependencies) Io::AppendString(bytes, name);
+        }
         const auto entry = symbols.size();
         symbols.resize(entry + 24, 0);
         Io::WriteU32(symbols, entry, addString(exportName));
@@ -390,6 +392,13 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
             throw Domain::RelinkerException("AMD-only guest stub exceeds rel32 range", offset);
         return static_cast<std::int32_t>(-static_cast<std::int64_t>(distance));
     };
+    std::optional<std::uint64_t> sharedDataAddress;
+    if (Codegen::UsesSharedStubData(image.Trampolines)) {
+        bytes.resize(Io::AlignUp(bytes.size(), kStubAlignment), kTrapFill);
+        sharedDataAddress = checkedAdd(extraAddress, bytes.size() - extraOffset, 0);
+        const auto shared = Codegen::SharedStubData();
+        bytes.insert(bytes.end(), shared.begin(), shared.end());
+    }
     for (const auto& site : image.Trampolines) {
         if (site.Length < kJmpRel32.Size || site.OriginalBytes.size() != site.Length ||
             site.Body.size() < kJmpRel32.Size ||
@@ -422,7 +431,7 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
         const auto returnDisplacement = displacement(returnAddress, stubReturn, site.Offset);
         const auto siteDisplacement = displacement(stubAddress, siteNext, site.Offset);
         bytes.insert(bytes.end(), site.Body.begin(), site.Body.end());
-        Codegen::ApplyStubRelocations(std::span<std::uint8_t>(bytes.data() + stubOffset, site.ReturnBranchOffset), site.Relocations, site.Address, stubAddress, site.Offset);
+        Codegen::ApplyStubRelocations(std::span<std::uint8_t>(bytes.data() + stubOffset, site.ReturnBranchOffset), site.Relocations, site.Address, stubAddress, site.Offset, sharedDataAddress);
         Io::WriteU32(bytes, stubOffset + site.ReturnBranchOffset + 1,
                      static_cast<std::uint32_t>(returnDisplacement));
         std::fill_n(bytes.begin() + static_cast<std::ptrdiff_t>(site.Offset), site.Length, kNop1.Bytes[0]);
@@ -450,12 +459,10 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
         const auto pageStart = load.MappedAddress - prefix;
         std::vector<std::uint8_t> page(static_cast<std::size_t>(prefix), 0);
         std::vector<bool> covered(static_cast<std::size_t>(prefix), false);
-        bool sharesMoved = false;
         for (std::size_t below = 0; below < position; ++below) {
             const auto& other = sources[order[below]];
             const auto start = std::max(other.MappedAddress, pageStart);
             const auto end = std::min(other.MappedAddress + other.MemorySize, load.MappedAddress);
-            if (start < end && moved[order[below]]) sharesMoved = true;
             for (auto address = start; address < end; ++address) {
                 const auto relative = address - other.MappedAddress;
                 covered[static_cast<std::size_t>(address - pageStart)] = true;
@@ -464,7 +471,7 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
         }
         const auto mapped = load.Offset - prefix;
         bool differs = !congruent;
-        for (std::size_t index = 0; index < page.size() && !differs && sharesMoved; ++index)
+        for (std::size_t index = 0; index < page.size() && !differs; ++index)
             differs = covered[index] && bytes[static_cast<std::size_t>(mapped) + index] != page[index];
         if (!differs) continue;
         const auto alignment = std::max<std::uint64_t>(load.Alignment, kDefaultLoadAlignment);

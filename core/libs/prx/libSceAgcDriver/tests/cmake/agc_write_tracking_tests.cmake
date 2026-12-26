@@ -1,6 +1,8 @@
 add_test_executable(agc_write_tracking_tests EXCLUDE_FROM_ALL
         tests/WriteTracking.cpp
         Execution/src/GuestMemory.cpp
+        Execution/src/ProfileOutput.cpp
+        Graphics/src/RuntimeSwitches.cpp
         Execution/src/PerformanceTraceThread.cpp
 )
 target_include_directories(agc_write_tracking_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -12,6 +14,8 @@ if(BUILD_TESTING)
     set_target_properties(agc_write_tracking_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
     add_test(NAME agc_write_tracking COMMAND agc_write_tracking_tests)
     set_tests_properties(agc_write_tracking PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME agc_write_tracking_alias_after_consume COMMAND agc_write_tracking_tests --alias-after-consume)
+    set_tests_properties(agc_write_tracking_alias_after_consume PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
     add_test(NAME agc_write_tracking_generation_wrap COMMAND agc_write_tracking_tests --generation-wrap)
     set_tests_properties(agc_write_tracking_generation_wrap PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 20)
     add_test(NAME agc_write_tracking_mark_order COMMAND agc_write_tracking_tests --mark-order)
@@ -23,6 +27,8 @@ if(BUILD_TESTING)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test(NAME agc_write_tracking_import_keeps_read_traps COMMAND agc_write_tracking_tests --import-keeps-read-traps)
         set_tests_properties(agc_write_tracking_import_keeps_read_traps PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+        add_test(NAME agc_write_tracking_publication_contended COMMAND agc_write_tracking_tests --publication-bench)
+        set_tests_properties(agc_write_tracking_publication_contended PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     endif()
     if(WIN32)
         set_tests_properties(agc_write_tracking_mark_order PROPERTIES ENVIRONMENT_MODIFICATION
@@ -49,6 +55,12 @@ if(BUILD_TESTING)
         set_tests_properties(agc_write_tracking_host_region_index PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
         add_test(NAME agc_write_tracking_no_host_region_index COMMAND agc_write_tracking_tests --host-region-index)
         set_tests_properties(agc_write_tracking_no_host_region_index PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+        foreach(part IN ITEMS stores last-block unmap concurrent-writer direct-views compare beside-arena)
+            string(REPLACE "-" "_" name "${part}")
+            add_test(NAME agc_write_tracking_mapper_window_${name} COMMAND agc_write_tracking_tests --mapper-window ${part})
+            set_tests_properties(agc_write_tracking_mapper_window_${name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30 ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endforeach()
         add_test(NAME agc_write_tracking_no_coverage_summary COMMAND agc_write_tracking_tests)
         set_tests_properties(agc_write_tracking_no_coverage_summary PROPERTIES SKIP_RETURN_CODE 77)
         set_tests_properties(agc_write_tracking agc_write_tracking_generation_wrap agc_write_tracking_metadata_commit agc_write_tracking_cpu_write_pin agc_resident_direct_remap agc_rewatched_direct_shared agc_import_alias_shared agc_compared_shared_generations agc_write_tracking_rewatch_import_pages agc_write_tracking_fresh_view agc_write_tracking_own_store_images agc_write_tracking_host_region_index PROPERTIES ENVIRONMENT_MODIFICATION

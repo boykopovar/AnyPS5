@@ -100,12 +100,26 @@ bool SkipRefusedDraws() {
     return skip;
 }
 
+namespace {
+
+struct SynchronousDrawCompileTag;
+
+}
+
 bool AsyncDrawCompile() {
     static const bool enabled = [] {
         const char* text = std::getenv("APS5_ASYNC_DRAW_COMPILE");
         return text != nullptr && std::strcmp(text, "0") != 0;
     }();
-    return enabled;
+    return enabled && !HostThreadSlot<bool, SynchronousDrawCompileTag>::Get();
+}
+
+SynchronousDrawCompileScope::SynchronousDrawCompileScope() : previous(HostThreadSlot<bool, SynchronousDrawCompileTag>::Get()) {
+    HostThreadSlot<bool, SynchronousDrawCompileTag>::Set(true);
+}
+
+SynchronousDrawCompileScope::~SynchronousDrawCompileScope() {
+    HostThreadSlot<bool, SynchronousDrawCompileTag>::Set(previous);
 }
 
 std::size_t AsyncComputePipelineWords() {
@@ -116,10 +130,11 @@ std::size_t AsyncComputePipelineWords() {
     return words;
 }
 
-std::chrono::milliseconds AsyncDispatchWait() {
-    static const std::chrono::milliseconds wait = [] {
+std::optional<std::chrono::milliseconds> AsyncDispatchWait() {
+    static const std::optional<std::chrono::milliseconds> wait = []() -> std::optional<std::chrono::milliseconds> {
         const char* text = std::getenv("APS5_ASYNC_DISPATCH_WAIT_MS");
-        return std::chrono::milliseconds(text != nullptr ? std::strtoll(text, nullptr, 10) : 1000);
+        if (text == nullptr) return std::nullopt;
+        return std::chrono::milliseconds(std::strtoll(text, nullptr, 10));
     }();
     return wait;
 }
@@ -185,8 +200,10 @@ std::chrono::steady_clock::duration takeBackgroundWait() {
         budget.windowStart = now;
         budget.spent = {};
     }
-    const std::chrono::steady_clock::duration allowance = 2 * AsyncDispatchWait();
-    return budget.spent < allowance ? std::min<std::chrono::steady_clock::duration>(AsyncDispatchWait(), allowance - budget.spent) : std::chrono::steady_clock::duration{};
+    const auto wait = AsyncDispatchWait();
+    if (!wait) return {};
+    const std::chrono::steady_clock::duration allowance = 2 * *wait;
+    return budget.spent < allowance ? std::min<std::chrono::steady_clock::duration>(*wait, allowance - budget.spent) : std::chrono::steady_clock::duration{};
 }
 
 void spendBackgroundWait(std::chrono::steady_clock::duration waited) {
@@ -205,6 +222,9 @@ DroppedDispatches& droppedDispatches() {
     return *dropped;
 }
 
+std::atomic<bool> preparationClosed{false};
+std::atomic<void (*)()> backgroundWaitCheckpointForTest{nullptr};
+
 }
 
 BackgroundWaitScope::BackgroundWaitScope() : previous(HostThreadSlot<bool, BackgroundWaitTag>::Get()) {
@@ -215,28 +235,60 @@ BackgroundWaitScope::~BackgroundWaitScope() {
     HostThreadSlot<bool, BackgroundWaitTag>::Set(previous);
 }
 
-bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited) {
+bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited, bool expected) {
+    bool waitForJob = false;
     {
         std::lock_guard lock(mutex);
-        if (finished) return true;
-        if (waited || !HostThreadSlot<bool, BackgroundWaitTag>::Get() || AsyncDispatchWait().count() <= 0) return false;
-        waited = true;
+        if (finished == expected) return true;
+        if (PreparationClosed()) return false;
+        if (!HostThreadSlot<bool, BackgroundWaitTag>::Get()) return false;
+        const auto wait = AsyncDispatchWait();
+        if (!wait) waitForJob = true;
+        else {
+            if (waited || wait->count() <= 0) return false;
+            waited = true;
+        }
+    }
+    if (const auto checkpoint = backgroundWaitCheckpointForTest.load(std::memory_order_acquire)) checkpoint();
+    if (waitForJob) {
+        while (true) {
+            {
+                std::lock_guard lock(mutex);
+                if (finished == expected) return true;
+                if (PreparationClosed()) return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
     const auto allowed = takeBackgroundWait();
     if (allowed <= std::chrono::steady_clock::duration{}) return false;
     const auto start = std::chrono::steady_clock::now();
     const auto deadline = start + allowed;
     bool done = false;
+    bool closed = false;
     while (true) {
         {
             std::lock_guard lock(mutex);
-            done = finished;
+            done = finished == expected;
+            closed = PreparationClosed();
         }
-        if (done || std::chrono::steady_clock::now() >= deadline) break;
+        if (done || closed || std::chrono::steady_clock::now() >= deadline) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     spendBackgroundWait(std::chrono::steady_clock::now() - start);
     return done;
+}
+
+void SetBackgroundWaitCheckpointForTest(void (*hook)()) {
+    backgroundWaitCheckpointForTest.store(hook, std::memory_order_release);
+}
+
+void MarkPreparationClosed() {
+    preparationClosed.store(true, std::memory_order_release);
+}
+
+bool PreparationClosed() {
+    return preparationClosed.load(std::memory_order_acquire);
 }
 
 void NoteDispatchDropped(std::uint64_t address) {
@@ -263,7 +315,7 @@ struct RefusedShaders {
 };
 
 RefusedShaders& refusedShaders() {
-    static RefusedShaders shaders;
+    static auto& shaders = *new RefusedShaders;
     return shaders;
 }
 
@@ -278,6 +330,17 @@ void ReportRefusedDraw(const RefusedDraw& refused) {
     const std::string_view what = refused.what();
     const auto line = what.substr(0, what.find('\n'));
     std::fprintf(stderr, "[gpu] APS5_SKIP_REFUSED_DRAWS: skipping the draws that use shader 0x%llx: %.*s\n", static_cast<unsigned long long>(refused.address), static_cast<int>(line.size()), line.data());
+}
+
+void ReportRejectedDraw(std::string_view reason) {
+    static std::mutex mutex;
+    static std::set<std::string, std::less<>> reported;
+    const auto line = reason.substr(0, reason.find('\n'));
+    {
+        std::lock_guard lock(mutex);
+        if (!reported.emplace(line).second) return;
+    }
+    std::fprintf(stderr, "[gpu] APS5_SKIP_REFUSED_DRAWS: skipping the draws rejected with: %.*s\n", static_cast<int>(line.size()), line.data());
 }
 
 bool SkipRefusedDispatches() {

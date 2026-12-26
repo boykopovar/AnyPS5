@@ -7,9 +7,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 
@@ -40,6 +42,17 @@ void RequireThrows(TFunction&& function) {
         return;
     }
     Require(false);
+}
+
+template<class TFunction>
+void RequireFault(TFunction&& function, std::source_location location = std::source_location::current()) {
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        Require(std::string_view(error.what()).find("faults on") != std::string_view::npos, location);
+        return;
+    }
+    Require(false, location);
 }
 
 struct ThreadImage {
@@ -138,17 +151,49 @@ void TestRealNullSocketServer() {
     reinterpret_cast<Destroy>(server.vtable[0])(&server);
 }
 
+class CountingServer final : public ISocketServer {
+public:
+    void* APS5_VABI CreateSocket(int, int) override { Require(false); return nullptr; }
+    void APS5_VABI SetMessageQueue(void*) override { Require(false); }
+    bool APS5_VABI Wait(std::int64_t, bool) override { Require(false); return false; }
+    void APS5_VABI WakeUp() override { ++calls; }
+    unsigned calls = 0;
+};
+
+void TestMisalignedThread() {
+    alignas(16) std::array<std::uint8_t, sizeof(ThreadImage) + 16> storage{};
+    storage.fill(0xc3);
+    std::uint8_t* thread = storage.data() + 1;
+    CountingServer server;
+    void* serverPointer = &server;
+    std::memcpy(thread + 0x68, &serverPointer, sizeof(serverPointer));
+    for (const auto previous : {0u, 9u}) {
+        std::memcpy(thread + 0x64, &previous, sizeof(previous));
+        const auto calls = server.calls;
+        _ZN3rtc6Thread4QuitEv_nid_postfix(thread);
+        std::uint32_t stop = 0;
+        std::memcpy(&stop, thread + 0x64, sizeof(stop));
+        Require(stop == 1 && server.calls == calls + 1);
+    }
+    for (std::size_t index = 0; index < 0x64; ++index) Require(thread[index] == 0xc3);
+    Require(storage[0] == 0xc3);
+}
+
 void TestInvalidInputs() {
-    RequireThrows([] { _ZN3rtc6Thread4QuitEv_nid_postfix(nullptr); });
+    RequireFault([] { _ZN3rtc6Thread4QuitEv_nid_postfix(nullptr); });
+    RequireFault([] { _ZN3rtc6Thread4QuitEv_nid_postfix(reinterpret_cast<void*>(0x10)); });
+    RequireFault([] { _ZN3rtc6Thread4QuitEv_nid_postfix(reinterpret_cast<void*>(std::numeric_limits<std::uintptr_t>::max() - 0x10)); });
     ThreadImage thread{};
-    RequireThrows([&] { _ZN3rtc6Thread4QuitEv_nid_postfix(&thread); });
+    RequireFault([&] { _ZN3rtc6Thread4QuitEv_nid_postfix(&thread); });
     Require(thread.stop == 1);
     void* vtable = nullptr;
     thread.socketServer = &vtable;
-    RequireThrows([&] { _ZN3rtc6Thread4QuitEv_nid_postfix(&thread); });
+    RequireFault([&] { _ZN3rtc6Thread4QuitEv_nid_postfix(&thread); });
     std::array<void*, 6> slots{};
     vtable = slots.data();
-    RequireThrows([&] { _ZN3rtc6Thread4QuitEv_nid_postfix(&thread); });
+    RequireFault([&] { _ZN3rtc6Thread4QuitEv_nid_postfix(&thread); });
+    thread.socketServer = reinterpret_cast<void*>(0x10);
+    RequireFault([&] { _ZN3rtc6Thread4QuitEv_nid_postfix(&thread); });
 }
 
 }
@@ -163,6 +208,7 @@ int main() {
     try {
         TestVirtualDispatchAndOrdering();
         TestRealNullSocketServer();
+        TestMisalignedThread();
         TestInvalidInputs();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "Thread::Quit exception: %s\n", error.what());

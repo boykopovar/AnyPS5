@@ -2,6 +2,7 @@
 #include "prx/libSceSysmodule/include/Api.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceSysmodule/ModuleTable.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -399,7 +400,7 @@ void CheckAcceptedIdSet(bool ps4) {
         0x0135, 0x0136, 0x0137, 0x0138, 0x0139, 0x013a, 0x013b, 0x013c, 0x013d,
     };
     static_assert(sizeof(kAccepted) / sizeof(kAccepted[0]) == 141);
-    constexpr std::uint16_t kPs4Accepted[] = {0x0097, 0x00a2, 0x00b2, 0x00d7};
+    constexpr std::uint16_t kPs4Accepted[] = {0x0097, 0x00a2, 0x00b2, 0x00d7, 0x0102};
     constexpr std::uint16_t kAcceptedWithoutName[] = {
         0x0111, 0x0117, 0x011c, 0x011d, 0x011e, 0x011f, 0x0121, 0x0122, 0x0123, 0x0124, 0x0129,
         0x012c, 0x012d, 0x012e, 0x0133, 0x0134, 0x0136, 0x013a, 0x013b, 0x013c, 0x013d,
@@ -676,13 +677,22 @@ int main(int argc, char** argv) {
     moduleResult = -1;
     Require(sceSysmoduleLoadModuleByNameInternal("libSceFiber", 0, nullptr, 0, &moduleResult) > 0);
     moduleResult = -1;
+    KernelModule byNameFlagged = sceSysmoduleLoadModuleByNameInternal("libSceFiber", 0, nullptr, 0x10000, &moduleResult);
+    Require(byNameFlagged > 0);
+    Require(moduleResult == 0);
+    moduleResult = -1;
+    Require(sceSysmoduleLoadModuleByNameInternal("libSceFiber", 0, nullptr, 1, &moduleResult) == kKernelEinval && moduleResult == -1);
+    moduleResult = -1;
     Require(sceSysmoduleLoadModuleByNameInternal("libSceNoSuchModule", 0, nullptr, 0, &moduleResult) < 0);
+    moduleResult = -1;
+    Require(sceSysmoduleLoadModuleByNameInternal("libSceNoSuchModule", 0, nullptr, 0x10000, &moduleResult) < 0);
     int invalidResult = 0x5a5a5a5a;
     int kernelResult = 0x5a5a5a5a;
     Require(sceSysmoduleUnloadModuleByNameInternal(0x7fffffff, 0, nullptr, 0, &invalidResult) == sceKernelStopUnloadModule(0x7fffffff, 0, nullptr, 0, nullptr, &kernelResult));
     Require(invalidResult == kernelResult);
     Require(sceSysmoduleIsCameraPreloaded() == 0);
     Require(sceKernelStopUnloadModule(byName, 0, nullptr, 0, nullptr, nullptr) == 0);
+    Require(sceKernelStopUnloadModule(byNameFlagged, 0, nullptr, 0, nullptr, nullptr) == 0);
     CheckPs4Process(argv[0]);
 
     int libcHandle = 0x5a5a5a5a;
@@ -691,6 +701,19 @@ int main(int argc, char** argv) {
     errno = 71;
     Require(ThrowsRuntimeError([] { sceSysmoduleMapLibcForLibkernel(reinterpret_cast<int*>(0x10)); }));
     Require(errno == 71);
+    {
+        static int hostWriteCalls = 0;
+        hostWriteCalls = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t, std::size_t) {
+            ++hostWriteCalls;
+            errno = 99;
+        });
+        errno = 71;
+        Require(ThrowsRuntimeError([] { sceSysmoduleMapLibcForLibkernel(reinterpret_cast<int*>(0x10)); }));
+        Require(hostWriteCalls > 0);
+        Require(errno == 71);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
     Require(sceSysmodulePreloadModuleForLibkernel() == 0);
     Require(sceSysmoduleMapLibcForLibkernel(&libcHandle) == 0);
     Require(libcHandle > 0);

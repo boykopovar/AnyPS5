@@ -1,7 +1,11 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
+#include <cerrno>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 
 namespace {
 
@@ -19,6 +23,21 @@ struct LongString {
 static_assert(sizeof(ShortString) == 24 && sizeof(LongString) == 24);
 
 constexpr std::size_t LongStringAllocationSize = 48;
+
+bool CanWriteResult(void* result, std::size_t bytes) {
+    const auto start = reinterpret_cast<std::uintptr_t>(result);
+    if (start == 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - start) {
+        return false;
+    }
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite write(result, bytes);
+        writable = write.Open() && GuestWritable_nid_no_patch(result, bytes);
+    }
+    errno = savedErrno;
+    return writable;
+}
 
 }
 
@@ -40,6 +59,9 @@ extern "C" void* APS5_VABI _ZNSt3__19to_stringEf_nid_postfix(void* result, float
         return result;
     }
 
+    if (!CanWriteResult(result, sizeof(LongString))) {
+        _ZSt18_Xinvalid_argumentPKc_nid_postfix("to_string: unwritable long string");
+    }
     auto* data = static_cast<char*>(_Znwm_nid_postfix(LongStringAllocationSize));
     std::memcpy(data, text.data(), size + 1);
     const LongString large{LongStringAllocationSize | 1u, size, data};

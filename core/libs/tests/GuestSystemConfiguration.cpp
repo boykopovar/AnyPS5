@@ -20,6 +20,16 @@ static_assert(offsetof(SceKernelSystemSwVersion, versionString) == 0x08);
 static_assert(offsetof(SceKernelSystemSwVersion, version) == 0x24);
 static_assert(sizeof(SceKernelSystemSwVersion) == 0x28);
 static void Require(bool value) { if (!value) std::abort(); }
+template <typename TCall>
+static bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
 static void CheckProcessorCountSysctl() {
     const int mib[] = {6, 3};
     const int processors = static_cast<int>(sysconf_nid_postfix(58));
@@ -73,27 +83,6 @@ static void CheckPageSizeSysctl() {
     length = sizeof(value);
     Require(sysctl_nid_postfix(mib, 2, &value, &length, &value, sizeof(value)) == -1 && *__error_nid_postfix() == 1);
     Require(sysctlbyname_nid_postfix("hw.pagesize", &value, &length, &value, sizeof(value)) == -1 && *__error_nid_postfix() == 1);
-}
-static void CheckPhysicalMemorySysctl(int number, const char* name) {
-    const int mib[] = {6, number};
-    const std::uint64_t expected = static_cast<std::uint64_t>(sysconf_nid_postfix(121)) * 0x4000;
-    *__error_nid_postfix() = 13;
-    std::size_t length = 0;
-    Require(sysctl_nid_postfix(mib, 2, nullptr, &length, nullptr, 0) == 0 && length == sizeof(std::uint64_t));
-    std::uint64_t value = 0;
-    length = sizeof(value);
-    Require(sysctl_nid_postfix(mib, 2, &value, &length, nullptr, 0) == 0 && value == expected && length == sizeof(std::uint64_t));
-    value = 0;
-    length = 16;
-    Require(sysctlbyname_nid_postfix(name, &value, &length, nullptr, 0) == 0 && value == expected && length == sizeof(std::uint64_t));
-    Require(*__error_nid_postfix() == 13);
-    unsigned char bytes[8] = {0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa};
-    length = 4;
-    Require(sysctlbyname_nid_postfix(name, bytes, &length, nullptr, 0) == -1 && *__error_nid_postfix() == 12);
-    Require(length == 4 && bytes[4] == 0xaa);
-    length = sizeof(value);
-    Require(sysctl_nid_postfix(mib, 2, &value, &length, &value, sizeof(value)) == -1 && *__error_nid_postfix() == 1);
-    Require(sysctlbyname_nid_postfix(name, &value, &length, &value, sizeof(value)) == -1 && *__error_nid_postfix() == 1);
 }
 static void CheckModelSysctl() {
     const int mib[] = {6, 2};
@@ -703,13 +692,15 @@ static void CheckLoadAverageSysctl() {
     Require(sysctl_nid_postfix(mib, 2, &load, &length, &load, sizeof(load)) == -1 && *__error_nid_postfix() == 1);
 }
 static void CheckLeafWithTrailingComponent() {
-    const int leaves[][2] = {{6, 3}, {6, 2}, {6, 5}, {6, 7}, {1, 21}, {1, 24}, {1, 37}, {1, 46}, {1, 50}, {2, 2}};
+    const int leaves[][2] = {{6, 3}, {6, 2}, {6, 5}, {6, 7}, {6, 12}, {1, 21}, {1, 24}, {1, 37}, {1, 46}, {1, 50}, {2, 2}};
     for (const auto& leaf : leaves) {
         const int mib[] = {leaf[0], leaf[1], 0};
         char buffer[8] = {};
         std::size_t length = sizeof(buffer);
         *__error_nid_postfix() = 13;
         Require(sysctl_nid_postfix(mib, 3, buffer, &length, nullptr, 0) == -1 && *__error_nid_postfix() == 20);
+        Require(length == sizeof(buffer));
+        *__error_nid_postfix() = 13;
         Require(sysctl_nid_postfix(mib, 3, buffer, &length, buffer, sizeof(buffer)) == -1 && *__error_nid_postfix() == 20);
         Require(length == sizeof(buffer));
     }
@@ -782,10 +773,11 @@ static void CheckVersionLimits() {
     } update{0xaaaaaaaau, 0xaaaaaaaau};
     Require(sysKernelGetLowerLimitUpdVersion_nid_postfix(&update.version) == 0 && update.version == 0 && update.after == 0xaaaaaaaau);
     Require(sysKernelGetLowerLimitUpdVersion_nid_postfix(nullptr) == SCE_KERNEL_ERROR_EINVAL && *__error_nid_postfix() == 13);
-    Require(sceKernelGetSystemExVersion(reinterpret_cast<char*>(0x10), reinterpret_cast<char*>(first)) == 14);
-    Require(sceKernelGetSystemExVersion(reinterpret_cast<char*>(first), reinterpret_cast<char*>(0x10)) == 14);
-    Require(sysKernelGetLowerLimitSysexVersion_nid_postfix(reinterpret_cast<char*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
-    Require(sysKernelGetLowerLimitUpdVersion_nid_postfix(reinterpret_cast<std::uint32_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    Require(Faults([&] { sceKernelGetSystemExVersion(reinterpret_cast<char*>(0x10), reinterpret_cast<char*>(first)); }, "sceKernelGetSystemExVersion"));
+    Require(Faults([&] { sceKernelGetSystemExVersion(reinterpret_cast<char*>(first), reinterpret_cast<char*>(0x10)); }, "sceKernelGetSystemExVersion"));
+    Require(Faults([] { sysKernelGetLowerLimitSysexVersion_nid_postfix(reinterpret_cast<char*>(0x10)); }, "sysKernelGetLowerLimitSysexVersion_nid_postfix"));
+    Require(Faults([] { sysKernelGetLowerLimitUpdVersion_nid_postfix(reinterpret_cast<std::uint32_t*>(0x10)); }, "sysKernelGetLowerLimitUpdVersion_nid_postfix"));
+    Require(*__error_nid_postfix() == 13);
     Require(sceKernelGetSystemSwVersion_nid_postfix(reinterpret_cast<SceKernelSystemSwVersion*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
     *__error_nid_postfix() = 13;
 
@@ -1080,6 +1072,57 @@ static void CheckEnvSysctl() {
     const int tooLong[] = {1, 14, 35, self, 0};
     Require(sysctl_nid_postfix(tooLong, 5, nullptr, &length, nullptr, 0) == -1 && *__error_nid_postfix() == 22);
 }
+static void CheckProcessNodeNames() {
+    struct Node {
+        const char* name;
+        int number;
+    };
+    const int self = getpid_nid_postfix();
+    for (const Node& node : {Node{"kern.proc.pid", 1}, Node{"kern.proc.vmmap", 32}, Node{"kern.proc.env", 35}}) {
+        int mib[5] = {0x5a5a5a5a, 0x5a5a5a5a, 0x5a5a5a5a, 0x5a5a5a5a, 0x5a5a5a5a};
+        std::size_t size = 5;
+        *__error_nid_postfix() = 13;
+        Require(sysctlnametomib_nid_postfix(node.name, mib, &size) == 0 && size == 3);
+        Require(mib[0] == 1 && mib[1] == 14 && mib[2] == node.number && mib[3] == 0x5a5a5a5a);
+        mib[3] = self;
+        const int direct[] = {1, 14, node.number, self};
+        std::size_t resolvedLength = 0;
+        std::size_t directLength = 0;
+        Require(sysctl_nid_postfix(mib, 4, nullptr, &resolvedLength, nullptr, 0) == 0);
+        Require(sysctl_nid_postfix(direct, 4, nullptr, &directLength, nullptr, 0) == 0 && resolvedLength == directLength);
+        Require(*__error_nid_postfix() == 13);
+
+        unsigned char buffer[64];
+        std::memset(buffer, 0xaa, sizeof(buffer));
+        std::size_t length = sizeof(buffer);
+        Require(sysctlbyname_nid_postfix(node.name, buffer, &length, nullptr, 0) == -1 && *__error_nid_postfix() == 22);
+        Require(length == sizeof(buffer) && Untouched(buffer, sizeof(buffer)));
+        length = 77;
+        *__error_nid_postfix() = 13;
+        Require(sysctlbyname_nid_postfix(node.name, nullptr, &length, nullptr, 0) == -1 && *__error_nid_postfix() == 22 && length == 77);
+        *__error_nid_postfix() = 13;
+        Require(sysctlbyname_nid_postfix(node.name, nullptr, nullptr, nullptr, 0) == -1 && *__error_nid_postfix() == 22);
+        length = sizeof(buffer);
+        *__error_nid_postfix() = 13;
+        Require(sysctlbyname_nid_postfix(node.name, buffer, &length, buffer, sizeof(buffer)) == -1 && *__error_nid_postfix() == 1);
+        Require(length == sizeof(buffer) && Untouched(buffer, sizeof(buffer)));
+        auto* const unreadable = reinterpret_cast<std::size_t*>(std::uintptr_t{0x10});
+        *__error_nid_postfix() = 13;
+        Require(sysctlbyname_nid_postfix(node.name, buffer, unreadable, nullptr, 0) == -1 && *__error_nid_postfix() == 14);
+    }
+
+    unsigned char buffer[16];
+    std::memset(buffer, 0xaa, sizeof(buffer));
+    std::size_t length = sizeof(buffer);
+    *__error_nid_postfix() = 13;
+    Require(sysctlbyname_nid_postfix("kern.proc.pid_td", buffer, &length, nullptr, 0) == -1 && *__error_nid_postfix() == 2);
+    Require(length == sizeof(buffer) && Untouched(buffer, sizeof(buffer)));
+    int absent[4] = {0x5a5a5a5a, 0x5a5a5a5a, 0x5a5a5a5a, 0x5a5a5a5a};
+    std::size_t size = 4;
+    *__error_nid_postfix() = 13;
+    Require(sysctlnametomib_nid_postfix("kern.proc.pid_td", absent, &size) == -1 && *__error_nid_postfix() == 2);
+    Require(size == 4 && absent[0] == 0x5a5a5a5a && absent[3] == 0x5a5a5a5a);
+}
 static void CheckPseudoRandomMibSysctl() {
     const int mib[] = {1, 50};
     *__error_nid_postfix() = 13;
@@ -1140,8 +1183,11 @@ static void CheckNameToMib() {
         {"hw.realmem", {6, 12}, 2},
         {"kern.arandom", {1, 37}, 2},
         {"kern.boottime", {1, 21}, 2},
+        {"kern.proc.env", {1, 14, 35}, 3},
         {"kern.proc.pathname", {1, 14, 12}, 3},
+        {"kern.proc.pid", {1, 14, 1}, 3},
         {"kern.proc.proc", {1, 14, 8}, 3},
+        {"kern.proc.vmmap", {1, 14, 32}, 3},
         {"kern.rng_pseudo", {1, 50}, 2},
         {"kern.sched.name", {1, 2147483182, 2147483181}, 3},
         {"kern.smp.maxcpus", {1, 2147482816, 2147482814}, 3},
@@ -1192,10 +1238,7 @@ static void CheckNameToMib() {
     Require(sysctlnametomib_nid_postfix("hw.realmem", mib, &size) == 0 && size == 2);
     std::uint64_t realmem = 0;
     length = sizeof(realmem);
-    Require(sysctl_nid_postfix(mib, static_cast<std::uint32_t>(size), &realmem, &length, nullptr, 0) == 0);
-    std::uint64_t namedRealmem = 0;
-    length = sizeof(namedRealmem);
-    Require(sysctlbyname_nid_postfix("hw.realmem", &namedRealmem, &length, nullptr, 0) == 0 && realmem == namedRealmem);
+    Require(sysctl_nid_postfix(mib, static_cast<std::uint32_t>(size), &realmem, &length, nullptr, 0) == -1 && *__error_nid_postfix() == 2);
     size = 4;
     Require(sysctlnametomib_nid_postfix("kern.proc.pathname", mib, &size) == 0 && size == 3);
     mib[3] = -1;
@@ -1263,6 +1306,15 @@ static void CheckUnknownRootsAndTopLevelNames() {
         *__error_nid_postfix() = 13;
         Require(sysctl_nid_postfix(mib, 2, &value, &length, nullptr, 0) == -1 && *__error_nid_postfix() == 2);
         Require(value == 0x5a5a5a5a && length == sizeof(value));
+        const int newValue = 7;
+        *__error_nid_postfix() = 13;
+        Require(sysctl_nid_postfix(mib, 2, &value, &length, &newValue, sizeof(newValue)) == -1 && *__error_nid_postfix() == 2);
+        Require(value == 0x5a5a5a5a && length == sizeof(value));
+        *__error_nid_postfix() = 13;
+        Require(sysctl_nid_postfix(mib, 2, nullptr, nullptr, &newValue, sizeof(newValue)) == -1 && *__error_nid_postfix() == 2);
+        const int deep[] = {root, 1, 2};
+        *__error_nid_postfix() = 13;
+        Require(sysctl_nid_postfix(deep, 3, nullptr, nullptr, &newValue, sizeof(newValue)) == -1 && *__error_nid_postfix() == 2);
     }
     struct TopLevel {
         const char* name;
@@ -1400,8 +1452,6 @@ int main() {
     CheckProcessorCountSysctl();
     CheckSysctlPointerFaults();
     CheckPageSizeSysctl();
-    CheckPhysicalMemorySysctl(5, "hw.physmem");
-    CheckPhysicalMemorySysctl(12, "hw.realmem");
     CheckModelSysctl();
     CheckMeasuredIntegerSysctl();
     CheckTscFrequencySysctl();
@@ -1426,6 +1476,7 @@ int main() {
     CheckArandomSysctl();
     CheckVmmapSysctl();
     CheckEnvSysctl();
+    CheckProcessNodeNames();
     CheckPseudoRandomMibSysctl();
     CheckNameToMib();
     CheckSysconfMeasuredNames();

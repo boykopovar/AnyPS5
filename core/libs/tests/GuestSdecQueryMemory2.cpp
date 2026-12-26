@@ -1,8 +1,10 @@
 #include "prx/libSceVdecSavc2/libSceVdecSavc2.hpp"
+#include "GuardedBuffer.hpp"
 #include "ProcessParametersFixture.hpp"
 
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -23,13 +25,24 @@ void Require(bool condition, const char* message) {
 }
 
 template <typename Fn>
-bool ThrowsRuntimeError(Fn&& fn) {
+bool ThrowsNotImplemented(Fn&& fn, const char* expected) {
     try {
         fn();
-        return false;
-    } catch (const std::runtime_error&) {
-        return true;
+    } catch (const std::runtime_error& error) {
+        return std::strcmp(error.what(), expected) == 0;
     }
+    return false;
+}
+
+template <typename Fn>
+bool Faults(Fn&& fn, const char* function) {
+    try {
+        fn();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 void SetSdkVersion(std::array<std::byte, 64>& process, std::int32_t version) {
@@ -151,6 +164,7 @@ void CheckQueryRefusals() {
 
     Require(sceSdecQueryMemorySw2(&validConfig, &validRecord, 0, &memory, &dpbFrames, 1, &tooBig) == Invalid, "zero a3 mode");
     Require(dpbFrames == Untouched && IsFilled(memory), "a3 check happened after DPB write");
+    Require(sceSdecQueryMemorySw2(reinterpret_cast<const SdecConfig2*>(0x10), &validRecord, 0, &memory, &dpbFrames, 1, &tooBig) == Invalid, "zero a3 mode with unmapped config");
 
     SdecConfig2 depthMismatch = validConfig;
     depthMismatch.depthLuma = 8;
@@ -178,8 +192,22 @@ void CheckQueryRefusals() {
     Require(sceSdecQueryMemorySw2(&badReserved, &validRecord, 1, &memory, &dpbFrames, 1, &tooBig) == Invalid && tooBig == UntouchedByte, "non-zero reserved0");
     const SdecConfig2 zeroWidth = Config(40, 0, 68, -1, 1);
     const SdecConfig2 zeroHeight = Config(40, 120, 0, -1, 1);
-    Require(sceSdecQueryMemorySw2(&zeroWidth, &validRecord, 1, &memory, &dpbFrames, 1, &tooBig) == Invalid, "zero width");
-    Require(sceSdecQueryMemorySw2(&zeroHeight, &validRecord, 1, &memory, &dpbFrames, 1, &tooBig) == Invalid, "zero height");
+    dpbFrames = Untouched;
+    memory = FilledMemory();
+    tooBig = UntouchedByte;
+    Require(Faults([&] { sceSdecQueryMemorySw2(&zeroWidth, &validRecord, 1, &memory, &dpbFrames, 1, &tooBig); }, "sceSdecQueryMemorySw2"), "zero width");
+    Require(dpbFrames == Untouched && IsFilled(memory) && tooBig == UntouchedByte, "zero width changed outputs");
+    dpbFrames = Untouched;
+    memory = FilledMemory();
+    tooBig = UntouchedByte;
+    Require(Faults([&] { sceSdecQueryMemorySw2(&zeroHeight, &validRecord, 1, &memory, &dpbFrames, 1, &tooBig); }, "sceSdecQueryMemorySw2"), "zero height");
+    Require(dpbFrames == Untouched && IsFilled(memory) && tooBig == UntouchedByte, "zero height changed outputs");
+    const SdecConfig2 negativeWidthZeroHeight = Config(40, -120, 0, -1, 1);
+    dpbFrames = Untouched;
+    memory = FilledMemory();
+    tooBig = UntouchedByte;
+    Require(sceSdecQueryMemorySw2(&negativeWidthZeroHeight, &validRecord, 1, &memory, &dpbFrames, 1, &tooBig) == Invalid && dpbFrames == 16, "negative width with zero height");
+    Require(IsFilled(memory) && tooBig == UntouchedByte, "negative width with zero height changed outputs");
 
     memory = FilledMemory();
     dpbFrames = Untouched;
@@ -188,13 +216,36 @@ void CheckQueryRefusals() {
     Require(sceSdecQueryMemorySw2(&oversized, &validRecord, 1, &memory, &dpbFrames, 1, &tooBig) == Invalid, "frame size above level MaxFS");
     Require(dpbFrames == 2 && tooBig == 1 && IsFilled(memory), "oversized check must set tooBig and leave memory untouched");
     Require(sceSdecQueryMemorySw2(&oversized, &validRecord, 1, &memory, &dpbFrames, 1, nullptr) == Invalid, "oversized with null tooBig");
-
+    auto* const badTooBig = reinterpret_cast<std::uint8_t*>(0x10);
     errno = 71;
-    Require(sceSdecQueryMemorySw2(reinterpret_cast<const SdecConfig2*>(0x10), &validRecord, 1, &memory, &dpbFrames, 1, &tooBig) == Invalid, "unmapped config");
-    Require(sceSdecQueryMemorySw2(&validConfig, reinterpret_cast<const SdecRecord*>(0x10), 1, &memory, &dpbFrames, 1, &tooBig) == Invalid, "unmapped record");
-    Require(sceSdecQueryMemorySw2(&validConfig, &validRecord, 1, reinterpret_cast<SdecMemory*>(0x10), &dpbFrames, 1, &tooBig) == Invalid, "unmapped memory");
-    Require(sceSdecQueryMemorySw2(&validConfig, &validRecord, 1, &memory, reinterpret_cast<std::uint32_t*>(0x10), 1, &tooBig) == Invalid, "unmapped dpbFrames");
-    Require(errno == 71, "errno changed across unmapped queries");
+    dpbFrames = Untouched;
+    Require(Faults([&] { sceSdecQueryMemorySw2(&oversized, &validRecord, 1, &memory, &dpbFrames, 1, badTooBig); }, "sceSdecQueryMemorySw2"), "unwritable tooBig");
+    Require(errno == 71 && dpbFrames == 2, "unwritable tooBig changed errno or the DPB count");
+    dpbFrames = Untouched;
+    errno = 71;
+    Require(sceSdecQueryMemorySw2(&validConfig, &validRecord, 1, &memory, &dpbFrames, 1, badTooBig) == 0, "unused unwritable tooBig");
+    Require(errno == 71 && dpbFrames == 4, "unused unwritable tooBig changed errno or the DPB count");
+
+    auto* const badConfig = reinterpret_cast<const SdecConfig2*>(0x10);
+    auto* const badRecord = reinterpret_cast<const SdecRecord*>(0x10);
+    auto* const badMemory = reinterpret_cast<SdecMemory*>(0x10);
+    auto* const badDpbFrames = reinterpret_cast<std::uint32_t*>(0x10);
+    errno = 71;
+    dpbFrames = Untouched;
+    memory = FilledMemory();
+    tooBig = UntouchedByte;
+    Require(Faults([&] { sceSdecQueryMemorySw2(badConfig, &validRecord, 1, &memory, &dpbFrames, 1, &tooBig); }, "sceSdecQueryMemorySw2"), "unmapped config");
+    Require(errno == 71 && dpbFrames == Untouched && IsFilled(memory) && tooBig == UntouchedByte, "unmapped config changed outputs or errno");
+    errno = 71;
+    Require(Faults([&] { sceSdecQueryMemorySw2(&validConfig, badRecord, 1, &memory, &dpbFrames, 1, &tooBig); }, "sceSdecQueryMemorySw2"), "unmapped record");
+    Require(errno == 71 && dpbFrames == Untouched && IsFilled(memory) && tooBig == UntouchedByte, "unmapped record changed outputs or errno");
+    errno = 71;
+    Require(Faults([&] { sceSdecQueryMemorySw2(&validConfig, &validRecord, 1, badMemory, &dpbFrames, 1, &tooBig); }, "sceSdecQueryMemorySw2"), "unmapped memory");
+    Require(errno == 71, "unmapped memory changed errno");
+    errno = 71;
+    dpbFrames = Untouched;
+    Require(Faults([&] { sceSdecQueryMemorySw2(&validConfig, &validRecord, 1, &memory, badDpbFrames, 1, &tooBig); }, "sceSdecQueryMemorySw2"), "unmapped dpbFrames");
+    Require(errno == 71 && tooBig == UntouchedByte && IsFilled(memory), "unmapped dpbFrames changed outputs or errno");
 }
 
 void CheckCreate(std::array<std::byte, 64>& process) {
@@ -213,7 +264,7 @@ void CheckCreate(std::array<std::byte, 64>& process) {
         memory1.blocks[1].base = 0x200000;
         memory1.blocks[2].base = 0x300000;
 
-        Require(ThrowsRuntimeError([&] { sceSdecCreateSw2(&config, &attributes, &cRecord, &memory1, &handle); }), "create must reach setup throw with exact flag=1 sizes");
+        Require(ThrowsNotImplemented([&] { sceSdecCreateSw2(&config, &attributes, &cRecord, &memory1, &handle); }, "sceSdecCreateSw2 decoder setup not implemented"), "create must reach setup throw with exact flag=1 sizes");
 
         for (std::size_t block = 0; block < 3; ++block) {
             SdecMemory shortBlock = memory1;
@@ -232,7 +283,7 @@ void CheckCreate(std::array<std::byte, 64>& process) {
         memory0.blocks[0].base = 0x100000;
         memory0.blocks[1].base = 0x200000;
         memory0.blocks[2].base = 0x300000;
-        Require(ThrowsRuntimeError([&] { sceSdecCreateSw2(&config, &attributes, &cRecord, &memory0, &handle); }), "create must accept larger flag=0 memory");
+        Require(ThrowsNotImplemented([&] { sceSdecCreateSw2(&config, &attributes, &cRecord, &memory0, &handle); }, "sceSdecCreateSw2 decoder setup not implemented"), "create must accept larger flag=0 memory");
     }
 
     SetSdkVersion(process, 0x4000000);
@@ -244,7 +295,9 @@ void CheckCreate(std::array<std::byte, 64>& process) {
     SdecConfig2 badReserved = config;
     badReserved.reserved0 = 1;
     Require(sceSdecCreateSw2(&badReserved, nullptr, nullptr, nullptr, nullptr) == Invalid, "create checks c+0x00 before null pointers");
-    Require(sceSdecCreateSw2(nullptr, &attributes, &cRecord, &validMemory, &handle) == Invalid, "null config");
+    errno = 71;
+    Require(Faults([&] { sceSdecCreateSw2(nullptr, &attributes, &cRecord, &validMemory, &handle); }, "sceSdecCreateSw2"), "null config did not fault");
+    Require(errno == 71, "null config changed errno");
     Require(sceSdecCreateSw2(&config, nullptr, &cRecord, &validMemory, &handle) == Invalid, "null attributes");
     Require(sceSdecCreateSw2(&config, &attributes, nullptr, &validMemory, &handle) == Invalid, "null record");
     Require(sceSdecCreateSw2(&config, &attributes, &cRecord, nullptr, &handle) == Invalid, "null memory");
@@ -287,7 +340,7 @@ void CheckCreate(std::array<std::byte, 64>& process) {
         const SdecRecord q2 = QueryRecord(2, 16, 0);
         Require(sceSdecQueryMemorySw2(&config, &q2, 1, &mode2Memory, &dpbFrames, 1, nullptr) == 0, "mode 2 query");
         mode2Memory.blocks[0].base = 0x100000;
-        Require(ThrowsRuntimeError([&] { sceSdecCreateSw2(&config, &attributes, &goodMode2, &mode2Memory, &handle); }), "accepted r+0x18 and mode 2");
+        Require(ThrowsNotImplemented([&] { sceSdecCreateSw2(&config, &attributes, &goodMode2, &mode2Memory, &handle); }, "sceSdecCreateSw2 decoder setup not implemented"), "accepted r+0x18 and mode 2");
     }
 
     SdecConfig2 mismatch = config;
@@ -297,11 +350,65 @@ void CheckCreate(std::array<std::byte, 64>& process) {
     Require(sceSdecCreateSw2(&mismatch, &attributes, &cRecord, &validMemory, &handle) == Invalid, "create depth mismatch");
     Require(sceSdecCreateSw2(&oversizedCreate, &attributes, &cRecord, &validMemory, &handle) == Invalid, "create oversized");
 
+    {
+        GuardedBuffer guarded;
+        auto* const partialConfig = guarded.At<std::byte>(sizeof(std::uint32_t));
+        const std::uint32_t first = 0;
+        std::memcpy(partialConfig, &first, sizeof(first));
+        errno = 71;
+        Require(sceSdecCreateSw2(reinterpret_cast<const SdecConfig2*>(partialConfig), nullptr, &cRecord, &validMemory, &handle) == Invalid, "null attributes with an unreadable configuration tail was not refused");
+        Require(errno == 71, "partial configuration refusal changed errno");
+    }
+    {
+        GuardedBuffer guarded;
+        auto* const partialConfig = guarded.At<std::byte>(sizeof(std::uint32_t));
+        const std::uint32_t first = 0;
+        std::memcpy(partialConfig, &first, sizeof(first));
+        errno = 71;
+        Require(Faults([&] { sceSdecCreateSw2(reinterpret_cast<const SdecConfig2*>(partialConfig), &attributes, &cRecord, &validMemory, &handle); }, "sceSdecCreateSw2"), "unreadable configuration tail did not fault");
+        Require(errno == 71, "partial configuration fault changed errno");
+    }
+    {
+        GuardedBuffer guarded;
+        auto* const partialMemory = guarded.At<std::byte>(sizeof(std::uint64_t) * 2);
+        SdecMemoryBlock firstBlock{};
+        firstBlock.size = 0x1000;
+        std::memcpy(partialMemory, &firstBlock, sizeof(std::uint64_t) * 2);
+        errno = 71;
+        Require(sceSdecCreateSw2(&config, &attributes, &cRecord, reinterpret_cast<const SdecMemory*>(partialMemory), &handle) == Invalid, "missing first block address with an unreadable memory tail was not refused");
+        Require(errno == 71, "partial memory refusal changed errno");
+    }
+    {
+        GuardedBuffer guarded;
+        auto* const partialMemory = guarded.At<std::byte>(sizeof(std::uint64_t) * 2);
+        SdecMemoryBlock firstBlock{};
+        firstBlock.base = 0x100000;
+        firstBlock.size = 0x37;
+        std::memcpy(partialMemory, &firstBlock, sizeof(std::uint64_t) * 2);
+        errno = 71;
+        Require(sceSdecCreateSw2(&config, &attributes, &cRecord, reinterpret_cast<const SdecMemory*>(partialMemory), &handle) == Invalid, "short first block with an unreadable memory tail was not refused");
+        Require(errno == 71, "partial memory refusal changed errno");
+    }
+    {
+        GuardedBuffer guarded;
+        auto* const partialMemory = guarded.At<std::byte>(sizeof(std::uint64_t) * 2);
+        SdecMemoryBlock firstBlock{};
+        firstBlock.base = 0x100000;
+        firstBlock.size = 0x1000;
+        std::memcpy(partialMemory, &firstBlock, sizeof(std::uint64_t) * 2);
+        errno = 71;
+        Require(Faults([&] { sceSdecCreateSw2(&config, &attributes, &cRecord, reinterpret_cast<const SdecMemory*>(partialMemory), &handle); }, "sceSdecCreateSw2"), "partially readable memory record did not fault");
+        Require(errno == 71, "partial memory fault changed errno");
+    }
     errno = 71;
-    Require(sceSdecCreateSw2(reinterpret_cast<const SdecConfig2*>(0x10), &attributes, &cRecord, &validMemory, &handle) == Invalid, "unmapped config");
-    Require(sceSdecCreateSw2(&config, &attributes, reinterpret_cast<const SdecRecord2*>(0x10), &validMemory, &handle) == Invalid, "unmapped record");
-    Require(sceSdecCreateSw2(&config, &attributes, &cRecord, reinterpret_cast<const SdecMemory*>(0x10), &handle) == Invalid, "unmapped memory");
-    Require(errno == 71, "errno changed across unmapped creates");
+    Require(Faults([&] { sceSdecCreateSw2(reinterpret_cast<const SdecConfig2*>(0x10), &attributes, &cRecord, &validMemory, &handle); }, "sceSdecCreateSw2"), "unmapped config");
+    Require(errno == 71, "unmapped config changed errno");
+    errno = 71;
+    Require(Faults([&] { sceSdecCreateSw2(&config, &attributes, reinterpret_cast<const SdecRecord2*>(0x10), &validMemory, &handle); }, "sceSdecCreateSw2"), "unmapped record");
+    Require(errno == 71, "unmapped record changed errno");
+    errno = 71;
+    Require(Faults([&] { sceSdecCreateSw2(&config, &attributes, &cRecord, reinterpret_cast<const SdecMemory*>(0x10), &handle); }, "sceSdecCreateSw2"), "unmapped memory");
+    Require(errno == 71, "unmapped memory changed errno");
 }
 
 } // namespace

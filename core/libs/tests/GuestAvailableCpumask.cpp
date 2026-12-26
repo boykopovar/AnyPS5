@@ -209,7 +209,7 @@ int main() {
     std::promise<void> releaseWide1;
     auto releasedWide1 = releaseWide1.get_future();
     Pthread wideThread1 = nullptr;
-    Require(scePthreadCreate(&wideThread1, &wideAttr, Worker, &releaseWide1, nullptr) == SCE_OK);
+    Require(scePthreadCreate(&wideThread1, &wideAttr, Worker, &releasedWide1, nullptr) == SCE_OK);
     KernelCpumask wideAffinity1 = 0;
     Require(scePthreadGetaffinity(wideThread1, &wideAffinity1) == SCE_OK);
     Require(wideAffinity1 == (0xFFFF & available));
@@ -220,7 +220,7 @@ int main() {
     std::promise<void> releaseWide2;
     auto releasedWide2 = releaseWide2.get_future();
     Pthread wideThread2 = nullptr;
-    Require(scePthreadCreate(&wideThread2, &wideAttr, Worker, &releaseWide2, nullptr) == SCE_OK);
+    Require(scePthreadCreate(&wideThread2, &wideAttr, Worker, &releasedWide2, nullptr) == SCE_OK);
     KernelCpumask wideAffinity2 = 0;
     Require(scePthreadGetaffinity(wideThread2, &wideAffinity2) == SCE_OK);
     Require(wideAffinity2 == available);

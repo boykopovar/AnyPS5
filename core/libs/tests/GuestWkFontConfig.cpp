@@ -1,6 +1,7 @@
 #include "prx/libSceWkFontConfig/libSceWkFontConfig.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -21,6 +22,17 @@ namespace {
 
 void Require(bool value) {
     if (!value) std::abort();
+}
+
+template <typename Call>
+bool Faults(Call call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 struct FontAttr {
@@ -80,6 +92,23 @@ void RequireEarlyReturnBeforeUnreadableTail(int invalidArgument) {
     }
 }
 
+void CheckUnreadableAttributesFault() {
+    const void* fontOut = nullptr;
+    GuardedPage page;
+    constexpr std::array<std::uint32_t, 5> valid{0x14, 6, 9, 2, 2};
+    for (std::size_t readable = 0; readable < valid.size(); ++readable) {
+        unsigned char* block = page.data + page.size - readable * sizeof(std::uint32_t);
+        for (std::size_t field = 0; field < readable; ++field) {
+            std::memcpy(block + field * sizeof(std::uint32_t), &valid[field], sizeof(valid[field]));
+        }
+        errno = 71;
+        Require(Faults([&] { sceWkFontConfigGetFont(&fontOut, 0, block); }, "sceWkFontConfigGetFont"));
+        Require(errno == 71);
+    }
+    errno = 71;
+    Require(Faults([&] { sceWkFontConfigGetFont(&fontOut, 0x95, reinterpret_cast<const void*>(std::uintptr_t{0x10})); }, "sceWkFontConfigGetFont"));
+    Require(errno == 71);
+}
 
 struct FontRecord {
     const char* path;
@@ -97,23 +126,8 @@ void CheckAttributeCopyOrder() {
     const std::uint32_t tail = 0x12345678;
     std::memcpy(page.data + page.size, &tail, sizeof(tail));
     std::array<std::uint32_t, 5> attr{0x14, 1, 2, 3, 4};
-    bool threw = false;
-    try {
-        sceWkFontConfigGetAttr(page.data + page.size - 0x20, attr.data());
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    Require(threw && attr == std::array<std::uint32_t, 5>{0x14, 1, 2, 3, tail});
-}
-
-template <typename Call>
-bool Throws(Call call, const void* font, char* out, std::uint32_t size) {
-    try {
-        call(font, out, size);
-    } catch (const std::runtime_error&) {
-        return true;
-    }
-    return false;
+    Require(Faults([&] { sceWkFontConfigGetAttr(page.data + page.size - 0x20, attr.data()); }, "sceWkFontConfigGetAttr"));
+    Require(attr == std::array<std::uint32_t, 5>{0x14, 1, 2, 3, tail});
 }
 
 void CheckRecordReads() {
@@ -150,21 +164,27 @@ void CheckRecordReads() {
     Require(std::strcmp(padded.data(), font.name) == 0);
     for (std::size_t i = std::strlen(font.name); i < padded.size() - 1; ++i) Require(padded[i] == '\0');
     Require(padded.back() == 'x');
-    Require(Throws(sceWkFontConfigGetFontName, &font, reinterpret_cast<char*>(page.data + page.size), UINT32_MAX));
+    Require(Faults([&] { sceWkFontConfigGetFontName(&font, reinterpret_cast<char*>(page.data + page.size), UINT32_MAX); }, "sceWkFontConfigGetFontName"));
+
+    std::uint32_t attrBlock[5] = {0x14, 0, 0, 0, 0};
+    Require(Faults([&] { sceWkFontConfigGetAttr(nullptr, attrBlock); }, "sceWkFontConfigGetAttr"));
+    Require(Faults([&] { sceWkFontConfigGetAttr(&font, page.data + page.size); }, "sceWkFontConfigGetAttr"));
 
     std::memcpy(page.data + page.size - 3, "SST", 3);
     const FontRecord runsIntoGuard{nullptr, reinterpret_cast<const char*>(page.data + page.size - 3), {0x14, 0, 0, 0, 0}, 0};
-    Require(Throws(sceWkFontConfigGetFontName, &runsIntoGuard, out, sizeof(out)));
+    Require(Faults([&] { sceWkFontConfigGetFontName(&runsIntoGuard, out, sizeof(out)); }, "sceWkFontConfigGetFontName"));
     const FontRecord nullName{nullptr, nullptr, {0x14, 0, 0, 0, 0}, 0};
-    Require(Throws(sceWkFontConfigGetFontName, &nullName, out, sizeof(out)));
+    Require(Faults([&] { sceWkFontConfigGetFontName(&nullName, out, sizeof(out)); }, "sceWkFontConfigGetFontName"));
+    Require(Faults([&] { sceWkFontConfigGetFontName(page.data + page.size - 8, out, sizeof(out)); }, "sceWkFontConfigGetFontName"));
+    Require(Faults([&] { sceWkFontConfigGetFontName(&font, reinterpret_cast<char*>(page.data + page.size - 12), 16); }, "sceWkFontConfigGetFontName"));
+
+    std::uint32_t attrSize = 0x14;
+    std::memcpy(page.data + page.size - sizeof(attrSize), &attrSize, sizeof(attrSize));
+    Require(Faults([&] { sceWkFontConfigGetAttr(&font, page.data + page.size - sizeof(attrSize)); }, "sceWkFontConfigGetAttr"));
+
     std::uint32_t unread[5] = {0x14, 0, 0, 0, 0};
-    bool threw = false;
-    try {
-        sceWkFontConfigGetAttr(page.data + page.size - 0x10 - 8, unread);
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    Require(threw && unread[1] == 0);
+    Require(Faults([&] { sceWkFontConfigGetAttr(page.data + page.size - 0x10 - 8, unread); }, "sceWkFontConfigGetAttr"));
+    Require(unread[1] == 0);
 }
 } // namespace
 
@@ -197,6 +217,7 @@ int main() {
         }
     }
     RequireEarlyReturnBeforeUnreadableTail(invalidArgument);
+    CheckUnreadableAttributesFault();
     CheckAttributeCopyOrder();
     CheckRecordReads();
     return 0;

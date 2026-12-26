@@ -91,7 +91,98 @@ std::shared_ptr<StorageTexture> Store(AgcDriver::VulkanDevice& device, std::uint
     return StorageTexture::FindLive(address, SurfaceBytes);
 }
 
-enum class RetainedBatchCase { Budget, ReleaseOpen, ReleaseSubmitted, EvictSubmitted, ClearSubmitted };
+void RetainedImageBudget(AgcDriver::VulkanDevice& device, std::uint64_t base) {
+    using AgcDriver::Graphics::OverrideCacheBudgetForTest;
+    const auto cached = [&](std::uint32_t surface) {
+        return StorageTexture::FindLive(base + surface * Stride, SurfaceBytes) != nullptr;
+    };
+    auto retained = Store(device, base, 0);
+    Require(retained != nullptr, "the first image was not cached");
+    OverrideCacheBudgetForTest(2u * retained->BudgetBytes());
+    Require(Store(device, base, 1) != nullptr, "the second image was not cached");
+    Require(Store(device, base, 2) != nullptr && !retained->Cached(), "the third image did not evict the retained image");
+    Require(!cached(1), "the admission did not account for the retained image it evicted");
+    Require(Store(device, base, 3) != nullptr && !cached(2), "the retained image was not charged against the storage budget");
+    retained.reset();
+    Require(Store(device, base, 4) != nullptr && cached(3), "the storage budget did not recover after the last reference dropped");
+}
+
+void CompletedDirtyImage(AgcDriver::VulkanDevice& device, std::uint64_t base, bool cachedResources) {
+    const auto second = base + SurfaceBytes;
+    const auto third = second + SurfaceBytes;
+    const auto cached = [](std::uint64_t address) { return StorageTexture::FindLive(address, SurfaceBytes) != nullptr; };
+    auto& resources = AgcDriver::Graphics::SharedResourceCache();
+    const auto cacheSize = resources.Size();
+    auto completed = Store(device, base, 0, false);
+    Require(completed != nullptr && completed->Dirty(), "the completed writer did not leave dirty storage");
+    if (cachedResources) Require(resources.Size() > cacheSize, "the completed dispatch did not retain its cached resources");
+    const auto budget = 2u * completed->BudgetBytes();
+    completed.reset();
+    AgcDriver::Graphics::OverrideCacheBudgetForTest(budget);
+    Record(device, second);
+    Record(device, third);
+    Require(cached(base) && cached(second) && cached(third) && StorageTexture::LiveBudgetBytes() > budget,
+        "admission did not preserve the dirty and recorder-owned images over budget");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(Recorder::Active() != nullptr && Recorder::Active()->Recording(), "the unrelated writes are not recording");
+        device.SubmitRecorded(true);
+    }
+    const bool reclaimed = !cached(base);
+    const bool kept = cached(second) && cached(third);
+    device.WaitIdle();
+    Require(reclaimed, "submission did not reclaim the completed dirty image");
+    Require(kept, "submission reclaimed an image still used by the recorder");
+    Require(*reinterpret_cast<const std::uint32_t*>(base) == 0x3f800000u, "reclaim lost the completed shader store");
+}
+
+void SharedImageReclaim(AgcDriver::VulkanDevice& device, std::uint64_t base) {
+    using AgcDriver::Graphics::ShaderResources;
+    const auto second = base + SurfaceBytes;
+    const auto third = second + SurfaceBytes;
+    const auto cached = [](std::uint64_t address) { return StorageTexture::FindLive(address, SurfaceBytes) != nullptr; };
+    auto& resources = AgcDriver::Graphics::SharedResourceCache();
+    std::uint64_t budget = 0;
+    const auto takeReader = [&] {
+        const auto image = Store(device, base, 0, false);
+        Require(image != nullptr && image->Dirty(), "the completed writer did not leave dirty storage");
+        budget = 2u * image->BudgetBytes();
+        std::vector<std::shared_ptr<ShaderResources>> taken;
+        Require(resources.TryRemoveImage(image.get(), &taken) && taken.size() == 1u, "the dispatch did not leave one cached resource set reading its image");
+        return std::move(taken.front());
+    };
+    auto used = takeReader();
+    auto unused = takeReader();
+    Require(used != unused, "the second dispatch reused the resource set taken out of the cache");
+    const std::weak_ptr<ShaderResources> kept = unused;
+    resources.Insert({0xffffffffu, 1u}, used);
+    resources.Insert({0xffffffffu, 2u}, std::move(unused));
+    unused.reset();
+    Require(kept.use_count() == 1, "the unused resource set has an owner besides the cache");
+    AgcDriver::Graphics::OverrideCacheBudgetForTest(budget);
+    const auto submit = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(Recorder::Active() != nullptr && Recorder::Active()->Recording(), "the unrelated writes are not recording");
+        device.SubmitRecorded(true);
+    };
+    Record(device, second);
+    Record(device, third);
+    Require(StorageTexture::LiveBudgetBytes() > budget, "the three images fit the storage budget");
+    submit();
+    const bool imageKept = cached(base);
+    const bool setKept = !kept.expired();
+    used.reset();
+    Record(device, third);
+    submit();
+    const bool reclaimed = !cached(base);
+    device.WaitIdle();
+    Require(imageKept, "submission reclaimed an image that a resource set in use reads");
+    Require(setKept, "submission dropped an unused resource set although another set in use keeps its image");
+    Require(reclaimed && kept.expired(), "submission did not reclaim the image after its last user finished");
+    Require(*reinterpret_cast<const std::uint32_t*>(base) == 0x3f800000u, "reclaim lost the completed shader store");
+}
+
+enum class RetainedBatchCase { Budget, ReleaseOpen, ReleaseSubmitted, EvictSubmitted, ClearSubmitted, WrapperSubmitted };
 
 void CheckReleasedUpload(AgcDriver::VulkanDevice& device, Recorder& recorder, std::uint64_t address, RetainedBatchCase scenario) {
     const bool submitted = scenario != RetainedBatchCase::ReleaseOpen;
@@ -125,6 +216,27 @@ void CheckReleasedUpload(AgcDriver::VulkanDevice& device, Recorder& recorder, st
     }
     device.WaitIdle();
     Require(uploaded.expired(), "the evicted upload survived completion of its batch");
+}
+
+void CheckWrapperHeld(AgcDriver::VulkanDevice& device, Recorder& recorder, std::uint64_t base, std::uint32_t surface) {
+    auto image = Store(device, base, surface);
+    Require(image && image->Cached(), "the stored surface has no cached storage image");
+    const auto bytes = image->BudgetBytes();
+    const std::weak_ptr<StorageTexture> used = image;
+    image.reset();
+    Record(device, base + surface * Stride);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(recorder.Recording(), "the dispatch over the cached image was not left in an open batch");
+        recorder.Submit();
+        const auto before = recorder.InFlightKeptBytes();
+        AgcDriver::Graphics::ClearCachedTextures(device.Device());
+        const auto held = used.lock();
+        Require(held && !held->Cached(), "clearing the cache did not evict the image the submitted dispatch uses");
+        Require(recorder.InFlightKeptBytes() == before + bytes, "an evicted image held by a submitted batch only through its shader resources was not charged to that batch");
+    }
+    device.WaitIdle();
+    Require(used.expired(), "the evicted image survived completion of its batch");
 }
 
 int RetainedBatch(RetainedBatchCase scenario) {
@@ -170,8 +282,16 @@ int RetainedBatch(RetainedBatchCase scenario) {
             Require(capacity + 1u < MaxSurfaces, "the eviction set exceeds the test storage");
             retained.reset();
             for (std::uint32_t surface = 1; surface <= capacity; ++surface) Record(*device, base + surface * Stride);
-            Require(StorageTexture::FindLive(base, SurfaceBytes) == nullptr, "surface 0 remained cached after the storage budget was exceeded");
-            Require(recorder->OpenKeptBytes() >= beforeEviction + retainedBytes, "an evicted storage image held by a batch without a shared resource-cache entry was not charged to that batch");
+            Require(StorageTexture::FindLive(base, SurfaceBytes) != nullptr, "storage admission evicted an image held by an open batch");
+            Require(StorageTexture::LiveBudgetBytes() > TestBudget, "storage admission did not count the open batch's images over budget");
+            Require(recorder->Recording(), "the stores did not leave a batch open under storage pressure");
+            device->WaitIdle();
+            Require(Store(*device, base, capacity + 1u) != nullptr, "admission failed after the batch released its images");
+            Require(StorageTexture::LiveBudgetBytes() <= TestBudget, "admission did not recover the budget after the batch completed");
+        } else if (scenario == RetainedBatchCase::WrapperSubmitted) {
+            retained.reset();
+            device->WaitIdle();
+            CheckWrapperHeld(*device, *recorder, base, MaxSurfaces - 1u);
         } else {
             CheckReleasedUpload(*device, *recorder, base + (MaxSurfaces - 1u) * Stride, scenario);
         }
@@ -299,10 +419,15 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--release-submitted") return RetainedBatch(RetainedBatchCase::ReleaseSubmitted);
         if (argc == 2 && std::string(argv[1]) == "--evict-submitted") return RetainedBatch(RetainedBatchCase::EvictSubmitted);
         if (argc == 2 && std::string(argv[1]) == "--clear-submitted") return RetainedBatch(RetainedBatchCase::ClearSubmitted);
+        if (argc == 2 && std::string(argv[1]) == "--wrapper-submitted") return RetainedBatch(RetainedBatchCase::WrapperSubmitted);
         if (argc == 2 && std::string(argv[1]) == "--stalled") return Stalled(true);
         if (argc == 2 && std::string(argv[1]) == "--stalled-unset") return Stalled(false);
         const bool budgetOnly = argc == 2 && std::string(argv[1]) == "--budget-only";
-        Require(argc == 1 || budgetOnly, "storage cache budget: unknown arguments");
+        const bool retainedImageBudget = argc == 2 && std::string(argv[1]) == "--retained-image-budget";
+        const bool cachedCompletedDirtyImage = argc == 2 && std::string(argv[1]) == "--completed-dirty-image-cached";
+        const bool completedDirtyImage = argc == 2 && std::string(argv[1]) == "--completed-dirty-image";
+        const bool sharedImageReclaim = argc == 2 && std::string(argv[1]) == "--shared-image-reclaim";
+        Require(argc == 1 || budgetOnly || retainedImageBudget || completedDirtyImage || cachedCompletedDirtyImage || sharedImageReclaim, "storage cache budget: unknown arguments");
 #ifdef _WIN32
         Require(_putenv_s("APS5_TEXTURE_CACHE_MIB", "32") == 0, "cannot set the test cache budget");
 #else
@@ -326,6 +451,21 @@ int main(int argc, char** argv) {
             mutation.Remove(texels);
         };
         try {
+            if (completedDirtyImage || cachedCompletedDirtyImage) {
+                CompletedDirtyImage(*device, base, cachedCompletedDirtyImage);
+                release();
+                return 0;
+            }
+            if (sharedImageReclaim) {
+                SharedImageReclaim(*device, base);
+                release();
+                return 0;
+            }
+            if (retainedImageBudget) {
+                RetainedImageBudget(*device, base);
+                release();
+                return 0;
+            }
             auto first = Store(*device, base, 0);
             Require(first != nullptr, "surface 0 has no cached storage image");
             Require(AgcDriver::Graphics::SharedResourceCache().Size() != 0, "the storage cache workload did not populate the resource cache");

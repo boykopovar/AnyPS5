@@ -1,4 +1,5 @@
 #include "IntermediateRepresentation/IrProgram.hpp"
+#include "IntermediateRepresentation/IdMap.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -18,45 +19,6 @@ namespace {
 [[noreturn]] void fail(const std::string& message) {
     throw std::runtime_error(message);
 }
-
-template<typename TNode>
-class IdIndex {
-public:
-    bool emplace(const TNode* node, std::size_t index) {
-        const auto id = static_cast<std::size_t>(node->Id());
-        if (id >= nodes.size()) {
-            nodes.resize(id + 1u, nullptr);
-            indices.resize(id + 1u, 0u);
-        }
-        if (nodes[id] == nullptr) {
-            nodes[id] = node;
-            indices[id] = index;
-            return true;
-        }
-        if (nodes[id] == node) {
-            return false;
-        }
-        return others.emplace(node, index).second;
-    }
-
-    [[nodiscard]] bool contains(const TNode* node) const {
-        return owns(node) || others.contains(node);
-    }
-
-    [[nodiscard]] std::size_t at(const TNode* node) const {
-        return owns(node) ? indices[node->Id()] : others.at(node);
-    }
-
-private:
-    [[nodiscard]] bool owns(const TNode* node) const {
-        const auto id = static_cast<std::size_t>(node->Id());
-        return id < nodes.size() && nodes[id] == node;
-    }
-
-    std::vector<const TNode*> nodes;
-    std::vector<std::size_t> indices;
-    std::unordered_map<const TNode*, std::size_t> others;
-};
 
 bool isRegisterStatePseudo(IrOpcode opcode) {
     switch (opcode) {
@@ -136,7 +98,7 @@ private:
     std::size_t count = 0;
 };
 
-bool equivalentValueImpl(const IrResourcePlan& program, const IrValue* left, const IrValue* right, VisitedPairs& visited) {
+bool equivalentValueImpl(const IrResourcePlan& program, const IrValue* left, const IrValue* right, VisitedPairs& visited, RuntimeReadComparison reads) {
     if (left != nullptr) {
         left = left->Resolve();
     }
@@ -164,6 +126,7 @@ bool equivalentValueImpl(const IrResourcePlan& program, const IrValue* left, con
     }
     visited.Add(entry);
     if (isRuntimeRead(left->Opcode())) {
+        if (reads == RuntimeReadComparison::SameInstruction) return false;
         const auto leftIndex = left->Flags<MemoryFlags>().index;
         const auto rightIndex = right->Flags<MemoryFlags>().index;
         if (leftIndex >= program.memoryInfo.size() || rightIndex >= program.memoryInfo.size() || !(program.memoryInfo[leftIndex] == program.memoryInfo[rightIndex])) {
@@ -176,7 +139,7 @@ bool equivalentValueImpl(const IrResourcePlan& program, const IrValue* left, con
         if (left->Opcode() == IrOpcode::Phi && left->PhiBlock(index) != right->PhiBlock(index)) {
             return false;
         }
-        if (!equivalentValueImpl(program, left->Argument(index), right->Argument(index), visited)) {
+        if (!equivalentValueImpl(program, left->Argument(index), right->Argument(index), visited, reads)) {
             return false;
         }
     }
@@ -300,9 +263,12 @@ std::size_t IrProgram::ReclaimUnusedValues() {
     return values.EraseIf([&](const IrValue& value) { return !isLive(value); });
 }
 
-void IrProgram::ReleaseUseArena() {
-    for (const auto& value : values) value->MoveUsesToHeap();
-    useArena = IrUseArena{};
+void IrProgram::PackUseArena() {
+    std::size_t uses = 0;
+    for (const auto& value : values) uses += value->UseCount();
+    IrUseArena packed(uses * sizeof(IrUse));
+    for (const auto& value : values) value->MoveUses(packed);
+    useArena = std::move(packed);
 }
 
 std::vector<std::unique_ptr<IrBlock>>& IrProgram::Blocks() {
@@ -466,15 +432,15 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
     if (blockOrder.size() != blockInfo.size() || blockOrder.size() != blockStorage.size()) {
         fail("value IR block storage is inconsistent");
     }
-    IdIndex<IrBlock> blockIndices;
+    IdMap<IrBlock, std::size_t> blockIndices;
     std::unordered_map<std::uint32_t, const IrBlock*> blocksById;
-    IdIndex<IrValue> instructionPositions;
+    IdMap<IrValue, std::size_t> instructionPositions;
     for (std::size_t blockIndex = 0; blockIndex < blockOrder.size(); blockIndex++) {
         const auto* block = blockOrder[blockIndex];
         if (block == nullptr || blockStorage[blockIndex] == nullptr || block != blockStorage[blockIndex].get()) {
             fail("value IR block pointer is inconsistent");
         }
-        if (!blockIndices.emplace(block, blockIndex)) {
+        if (!blockIndices.Emplace(block, blockIndex)) {
             fail("value IR block pointer is duplicated");
         }
         if (blockInfo[blockIndex].id == InvalidControlFlowId) {
@@ -485,7 +451,7 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
         }
         std::size_t position = 0;
         for (const auto* inst : block->Instructions()) {
-            if (!instructionPositions.emplace(inst, position++)) {
+            if (!instructionPositions.Emplace(inst, position++)) {
                 fail("value IR instruction is duplicated");
             }
         }
@@ -498,7 +464,7 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
         const auto* block = blockOrder[blockIndex];
         std::unordered_set<const IrBlock*> predecessors;
         for (const auto* predecessor : block->Predecessors()) {
-            if (predecessor == nullptr || !blockIndices.contains(predecessor)) {
+            if (predecessor == nullptr || !blockIndices.Contains(predecessor)) {
                 fail("value IR block has a foreign predecessor");
             }
             if (!predecessors.insert(predecessor).second) {
@@ -511,7 +477,7 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
 
         std::unordered_set<const IrBlock*> successors;
         for (const auto* successor : block->Successors()) {
-            if (successor == nullptr || !blockIndices.contains(successor)) {
+            if (successor == nullptr || !blockIndices.Contains(successor)) {
                 fail("value IR block has a foreign successor");
             }
             if (!successors.insert(successor).second) {
@@ -536,7 +502,7 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
             if (value == nullptr || value->Type() != type) {
                 return false;
             }
-            return value->Parent() == nullptr || instructionPositions.contains(value);
+            return value->Parent() == nullptr || instructionPositions.Contains(value);
         };
         switch (terminator.kind) {
             case TerminatorKind::Branch:
@@ -605,7 +571,7 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
                 std::unordered_set<const IrBlock*> incomingBlocks;
                 for (std::size_t argIndex = 0; argIndex < inst->ArgumentCount(); argIndex++) {
                     const auto* predecessor = inst->PhiBlock(argIndex);
-                    if (predecessor == nullptr || !blockIndices.contains(predecessor) || !predecessors.contains(predecessor)) {
+                    if (predecessor == nullptr || !blockIndices.Contains(predecessor) || !predecessors.contains(predecessor)) {
                         fail("value IR Phi has a foreign or non-predecessor parent");
                     }
                     if (!incomingBlocks.insert(predecessor).second) {
@@ -653,7 +619,7 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
             if (addressInfo.access != AddressAccess::None) {
                 const auto memoryIndex = inst->Flags<MemoryFlags>().index;
                 const auto& memory = program.Resources().memoryInfo[memoryIndex];
-                if (!IsAddressResourceKind(memory.kind) || (memory.kind == ResourceKind::ScalarAddress && inst->Opcode() != IrOpcode::LoadAddressU32)) {
+                if (!IsAddressResourceKind(memory.kind)) {
                     fail(std::string(IrOpcodeName(inst->Opcode())) + " has an invalid address resource kind");
                 }
                 const bool scalarAddress = memory.kind == ResourceKind::ScalarAddress;
@@ -670,7 +636,7 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
                 if (memory.kind != ResourceKind::Buffer && memory.kind != ResourceKind::ScalarBuffer) {
                     fail(std::string(IrOpcodeName(inst->Opcode())) + " has a non-buffer resource kind");
                 }
-                if (bufferComponents > 1u && (memory.kind != ResourceKind::Buffer || memory.dataBits != 32u || memory.dataDwords != bufferComponents || memory.componentIndex != 0u)) {
+                if (bufferComponents > 1u && (memory.dataBits != 32u || memory.dataDwords != bufferComponents || memory.componentIndex != 0u)) {
                     fail(std::string(IrOpcodeName(inst->Opcode())) + " has inconsistent native-wide metadata");
                 }
                 if (bufferComponents == 1u && (inst->Opcode() == IrOpcode::LoadBufferU32 || inst->Opcode() == IrOpcode::StoreBufferU32) && memory.dataDwords != 1u) {
@@ -736,7 +702,7 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
                 if (fixedSignature && arg->Type() != IrOpcodeArgumentType(inst->Opcode(), argIndex)) {
                     fail(std::string(IrOpcodeName(inst->Opcode())) + " argument " + std::to_string(argIndex) + " has type " + TypeToString(arg->Type()) + ", expected " + TypeToString(IrOpcodeArgumentType(inst->Opcode(), argIndex)));
                 }
-                if (arg->Parent() != nullptr && !instructionPositions.contains(arg)) {
+                if (arg->Parent() != nullptr && !instructionPositions.Contains(arg)) {
                     fail("value IR argument has a foreign definition");
                 }
                 const auto& uses = arg->OperandUses();
@@ -764,7 +730,7 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
         }
         reachable[blockIndex] = true;
         for (const auto* successor : blockOrder[blockIndex]->Successors()) {
-            pending.push_back(blockIndices.at(successor));
+            pending.push_back(blockIndices.At(successor));
         }
     }
     if (!std::all_of(reachable.begin(), reachable.end(), [](bool value) { return value; })) {
@@ -784,7 +750,7 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
             const auto& successors = blockOrder[blockIndex]->Successors();
             if (next < successors.size()) {
                 ++walk.back().second;
-                const auto successor = blockIndices.at(successors[next]);
+                const auto successor = blockIndices.At(successors[next]);
                 if (!visited[successor]) {
                     visited[successor] = true;
                     walk.push_back({successor, 0u});
@@ -815,7 +781,7 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
             }
             std::size_t candidate = noDominator;
             for (const auto* predecessor : blockOrder[blockIndex]->Predecessors()) {
-                const auto predecessorIndex = blockIndices.at(predecessor);
+                const auto predecessorIndex = blockIndices.At(predecessor);
                 if (immediateDominator[predecessorIndex] == noDominator) {
                     continue;
                 }
@@ -853,8 +819,8 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
     }
 
     const auto dominates = [&](const IrBlock* definition, const IrBlock* use) {
-        const auto definitionIndex = blockIndices.at(definition);
-        const auto useIndex = blockIndices.at(use);
+        const auto definitionIndex = blockIndices.At(definition);
+        const auto useIndex = blockIndices.At(use);
         return enterNumber[definitionIndex] <= enterNumber[useIndex] && leaveNumber[useIndex] <= leaveNumber[definitionIndex];
     };
     const auto controlDominates = [&](IrValue* value, const IrBlock* use) {
@@ -875,7 +841,7 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
                         fail("value IR Phi incoming definition does not dominate its edge");
                     }
                 } else if (definition->Parent() == block) {
-                    if (instructionPositions.at(definition) >= instructionPositions.at(inst)) {
+                    if (instructionPositions.At(definition) >= instructionPositions.At(inst)) {
                         fail("value IR instruction uses a same-block definition before it");
                     }
                 } else if (!dominates(definition->Parent(), block)) {
@@ -904,9 +870,9 @@ void ResolveControlFlowIdentities(IrProgram& program) {
     }
 }
 
-bool EquivalentValue(const IrResourcePlan& program, const IrValue* left, const IrValue* right) {
+bool EquivalentValue(const IrResourcePlan& program, const IrValue* left, const IrValue* right, RuntimeReadComparison reads) {
     VisitedPairs visited;
-    return equivalentValueImpl(program, left, right, visited);
+    return equivalentValueImpl(program, left, right, visited, reads);
 }
 
 IrValue* ResolveInvariantPhi(const IrResourcePlan& program, IrValue* value) {
@@ -918,6 +884,7 @@ IrValue* ResolveInvariantPhi(const IrResourcePlan& program, IrValue* value) {
         return value;
     }
     IrValue* invariant = nullptr;
+    IrValue* undefined = nullptr;
     std::vector<IrValue*> pending{value};
     std::unordered_set<const IrValue*> visited;
     while (!pending.empty()) {
@@ -936,20 +903,24 @@ IrValue* ResolveInvariantPhi(const IrResourcePlan& program, IrValue* value) {
             }
             continue;
         }
+        if (!current->HasImmediate() && IsUndefinedOpcode(current->Opcode())) {
+            undefined = undefined == nullptr ? current : undefined;
+            continue;
+        }
         if (invariant == nullptr) {
             invariant = current;
         } else if (!EquivalentValue(program, invariant, current)) {
             return nullptr;
         }
     }
-    return invariant;
+    return invariant != nullptr ? invariant : undefined;
 }
 
 bool IsAddressResourceKind(ResourceKind kind) {
     return kind == ResourceKind::ScalarAddress || kind == ResourceKind::Flat || kind == ResourceKind::Global || kind == ResourceKind::Scratch;
 }
 
-PositionExportComponent DecodePositionExportComponent(std::uint32_t control, std::uint32_t positionIndex, std::uint32_t component) {
+PositionExportComponent DecodePositionExportComponent(std::uint32_t control, std::uint32_t positionIndex, std::uint32_t component, bool gcn) {
     PositionExportComponent result;
     if (positionIndex == 0u || component >= 4u) {
         return result;
@@ -971,7 +942,7 @@ PositionExportComponent DecodePositionExportComponent(std::uint32_t control, std
     if (vector == 0u) {
         result.pointSize = component == 0u && (control & (1u << 16u)) != 0u;
         result.layer = component == 2u && (control & (1u << 18u)) != 0u;
-        result.viewport = component == 2u && (control & (1u << 19u)) != 0u;
+        result.viewport = component == (gcn ? 3u : 2u) && (control & (1u << 19u)) != 0u;
         return result;
     }
     const auto scalar = (vector - 1u) * 4u + component;
@@ -1043,7 +1014,7 @@ DescriptorBindingKind DescriptorBindingForImage(const ImageResource& image) {
             if (image.numericClass != IrTextureNumericClass::Uint) {
                 fail("DescriptorBindingForImage atomic image must be uint");
             }
-            base = image.atomic64 ? atomic64UintBinding : atomicUintBinding;
+            base = image.atomic64 ? atomic64UintBinding : NarrowImageAtomicBits(image) != 0u ? storageUintBinding : atomicUintBinding;
         } else {
             switch (image.numericClass) {
                 case IrTextureNumericClass::Float:

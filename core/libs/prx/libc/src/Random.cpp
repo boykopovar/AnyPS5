@@ -3,6 +3,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -158,9 +159,12 @@ void APS5_VABI srand48_nid_postfix(std::int64_t seedval) {
 }
 
 std::uint16_t* APS5_VABI seed48_nid_postfix(const std::uint16_t* seed) {
-    if (seed == nullptr) throw std::invalid_argument("seed48: null seed");
+    if (seed == nullptr) GuestFault_nid_no_patch(__func__);
     std::array<std::uint16_t, 3> words{};
-    if (!GuestCopyIn_nid_no_patch(words.data(), seed, sizeof(words))) throw std::invalid_argument("seed48: unreadable seed");
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(words.data(), seed, sizeof(words));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     std::lock_guard lock(g_randomLock);
     for (int index = 0; index < 3; ++index) g_rand48Seed[index] = g_seed48Result[index] = words[index];
     g_rand48Multiplier = DefaultRand48Multiplier;
@@ -169,9 +173,12 @@ std::uint16_t* APS5_VABI seed48_nid_postfix(const std::uint16_t* seed) {
 }
 
 void APS5_VABI lcong48_nid_postfix(const std::uint16_t* parameters) {
-    if (parameters == nullptr) throw std::invalid_argument("lcong48: null parameters");
+    if (parameters == nullptr) GuestFault_nid_no_patch(__func__);
     std::array<std::uint16_t, 7> words{};
-    if (!GuestCopyIn_nid_no_patch(words.data(), parameters, sizeof(words))) throw std::invalid_argument("lcong48: unreadable parameters");
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(words.data(), parameters, sizeof(words));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     std::lock_guard lock(g_randomLock);
     for (int index = 0; index < 3; ++index) g_rand48Seed[index] = words[index];
     g_rand48Multiplier = words[3] | (static_cast<std::uint64_t>(words[4]) << 16) | (static_cast<std::uint64_t>(words[5]) << 32);
@@ -202,7 +209,7 @@ char* APS5_VABI initstate_nid_postfix(std::uint64_t seed, char* state, std::int6
     std::lock_guard lock(g_randomLock);
     SaveTypeWordLocked();
     if (size < MinimumStateBytes[0]) return nullptr;
-    if (state == nullptr) throw std::invalid_argument("initstate: null state");
+    if (state == nullptr) GuestFault_nid_no_patch(__func__);
     char* previous = g_random.table;
     int type = MaxTypes - 1;
     while (size < MinimumStateBytes[static_cast<std::size_t>(type)]) --type;
@@ -213,7 +220,7 @@ char* APS5_VABI initstate_nid_postfix(std::uint64_t seed, char* state, std::int6
 }
 
 char* APS5_VABI setstate_nid_postfix(char* state) {
-    if (state == nullptr) throw std::invalid_argument("setstate: null state");
+    if (state == nullptr) GuestFault_nid_no_patch(__func__);
     std::lock_guard lock(g_randomLock);
     const std::uint32_t word = LoadWord(state, 0);
     const int type = static_cast<int>(word % MaxTypes);
