@@ -424,7 +424,8 @@ void DefineInputs(SpirvEmitterState& state) {
         }
     }
     const bool locks = state.requirements.imageAtomicLocks || state.requirements.bufferAtomicLocks || state.requirements.narrowImageAtomicLocks || state.requirements.gdsAtomicLocks;
-    if (state.program.Resources().stage == IrShaderStage::Pixel && locks && !DemoteToHelperAvailable(state)) {
+    const bool needsHelper = locks || state.program.Info().bdaWrites;
+    if (state.program.Resources().stage == IrShaderStage::Pixel && needsHelper && !DemoteToHelperAvailable(state)) {
         const auto read = std::find_if(state.inputs.begin(), state.inputs.end(), [](const SpirvInputBinding& input) { return input.kind == StageInputKind::HelperInvocation && input.variableId != 0u; });
         if (read != state.inputs.end()) {
             state.lockHelperVariable = read->variableId;

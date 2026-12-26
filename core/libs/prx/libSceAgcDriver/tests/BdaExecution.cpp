@@ -1136,6 +1136,14 @@ static void RunBdaAnchoredWriteTests(const Context& context) {
         Require(std::all_of(primary.Bytes().begin(), primary.Bytes().end(), [](std::byte byte) { return byte == std::byte{0}; }), "rejected anchored write modified read-only destination");
     }
     {
+        const std::vector<Abi::Range> writeOnly{{guest, guest + 0x1000, primary.DeviceAddress(), Abi::Write, 0}};
+        const auto [annotated, faultWords] = run(writeOnly, guest, 6u, 3u, 0u);
+        const auto report = readFault(faultWords);
+        Require(report.state == Abi::FaultState::Ready && report.reason == Abi::FaultReason::Permission, "anchored atomic to write-only range did not fault with Permission");
+        Require(faultWords[Abi::WrittenDirtyWord] == 0u, "failed anchored atomic marked WrittenDirtyWord");
+        Require(std::all_of(primary.Bytes().begin(), primary.Bytes().end(), [](std::byte byte) { return byte == std::byte{0}; }), "rejected anchored atomic modified write-only destination");
+    }
+    {
         for (const auto flags : {Abi::Spill, Abi::Masked}) {
             const std::vector<Abi::Range> paged{{guest, guest + 0x1000, primary.DeviceAddress(), rw | flags, 0}};
             const auto [annotated, faultWords] = run(paged, guest, 2u, 0x44556677u, 4u);

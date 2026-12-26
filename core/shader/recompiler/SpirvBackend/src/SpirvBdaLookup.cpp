@@ -42,7 +42,11 @@ void EmitBdaMarkWritten(SpirvEmitterState& state, std::uint32_t permissions, std
     state.module.AddFunction(spv::OpLoad, u64, lastMarked, state.bdaLastMarkedBitVariable);
     const auto samePage = binary(spv::OpIEqual, boolean, firstPage, lastPage);
     const auto alreadyMarked = binary(spv::OpLogicalAnd, boolean, samePage, binary(spv::OpIEqual, boolean, globalBit, lastMarked));
-    EmitIfCondition(state, Unary(state, spv::OpLogicalNot, boolean, alreadyMarked), [&] {
+    auto shouldMark = Unary(state, spv::OpLogicalNot, boolean, alreadyMarked);
+    if (state.program.Resources().stage == IrShaderStage::Pixel) {
+        shouldMark = binary(spv::OpLogicalAnd, boolean, shouldMark, Unary(state, spv::OpLogicalNot, boolean, EmitLockSkipsInvocation(state)));
+    }
+    EmitIfCondition(state, shouldMark, [&] {
         const auto narrow = [&](std::uint32_t value) { return Unary(state, spv::OpUConvert, u32, value); };
         const auto maskOf = [&](std::uint32_t index) { return binary(spv::OpShiftLeftLogical, u32, constant(1u), binary(spv::OpBitwiseAnd, u32, index, constant(31u))); };
         const auto loadWord = [&](std::uint32_t pointer) {
