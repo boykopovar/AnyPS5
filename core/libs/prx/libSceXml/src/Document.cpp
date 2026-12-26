@@ -308,11 +308,11 @@ void DocumentCopy(XmlHandle* document, const XmlHandle* other) {
     Attach(document, source->allocator, source->userData, source->generation);
 }
 
-XmlHandle* DocumentAssign(XmlHandle* document, const XmlHandle* other) {
+XmlHandle* DocumentAssign(XmlHandle* document, const XmlHandle* other, const char* function) {
     if (document == nullptr || other == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
     if (document == other) return document;
     if (other->impl == nullptr) {
-        if (document->impl != nullptr) throw std::logic_error("sce::Xml::Dom::Document: assigning an empty document over a document faults in 13.42");
+        if (document->impl != nullptr) GuestFault_nid_no_patch(function);
         return document;
     }
     const DocumentRef* source = RefOf(other);
@@ -873,7 +873,7 @@ XmlString* DocumentAttribute(XmlString* result, const XmlHandle* document, XmlNo
     const auto nameByte = [&](std::size_t index) {
         while (read.size() <= index) {
             char byte = 0;
-            if (!GuestCopyIn_nid_no_patch(&byte, name->buffer + read.size(), 1)) throw std::logic_error("sce::Xml::Dom::Document: getAttribute reading the name where it is not readable faults in 13.42");
+            if (!GuestCopyIn_nid_no_patch(&byte, name->buffer + read.size(), 1)) GuestFault_nid_no_patch(function);
             read.push_back(byte);
         }
         return read[index];
