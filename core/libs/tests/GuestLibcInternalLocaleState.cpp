@@ -487,6 +487,43 @@ void CheckGlobalLocaleNegativeInputs() {
     Require(_ZNSt6locale5_InitEv_nid_postfix() == impA, "failed global calls must preserve _Init global locale");
 }
 
+void CheckRemainingLocinfoForms() {
+    const auto rejects = [](auto call) {
+        try {
+            call();
+        } catch (const std::exception&) {
+            return true;
+        }
+        return false;
+    };
+    GuestLocale::LocinfoStorage storage{};
+    _ZNSt8_LocinfoC2EiPKc_nid_postfix(&storage, 0x3f, "C");
+    Require(rejects([&] { _ZNSt8_LocinfoC2EiPKc_nid_postfix(&storage, 0x40, "C"); }), "_Locinfo C2 rejects an invalid category");
+
+    GuestLocale::String shortName{};
+    shortName.buffer[0] = 'C';
+    shortName.size = 1;
+    shortName.capacity = GuestLocale::StringInlineCapacity;
+    char heapText[] = "C";
+    GuestLocale::String heapName{};
+    heapName.pointer = heapText;
+    heapName.size = 1;
+    heapName.capacity = 31;
+    GuestLocale::String other = shortName;
+    other.buffer[0] = 'x';
+    for (auto construct : {&_ZNSt8_LocinfoC1ERKSs_nid_postfix, &_ZNSt8_LocinfoC2ERKSs_nid_postfix}) {
+        construct(&storage, &shortName);
+        construct(&storage, &heapName);
+        Require(rejects([&] { construct(&storage, &other); }), "_Locinfo rejects a locale other than C");
+        Require(rejects([&] { construct(&storage, nullptr); }), "_Locinfo rejects a null string");
+        Require(rejects([&] { construct(nullptr, &shortName); }), "_Locinfo rejects a null object");
+    }
+
+    Require(_ZNSt8_Locinfo8_AddcatsEiPKc_nid_postfix(&storage, 1, "C") == &storage, "_Addcats returns the object");
+    Require(rejects([&] { _ZNSt8_Locinfo8_AddcatsEiPKc_nid_postfix(&storage, 1, "de_DE"); }), "_Addcats rejects a locale other than C");
+    Require(rejects([&] { _ZNSt8_Locinfo8_AddcatsEiPKc_nid_postfix(nullptr, 1, "C"); }), "_Addcats rejects a null object");
+}
+
 }
 
 int main() {
@@ -500,6 +537,7 @@ int main() {
     const std::uint64_t beforeNotImplemented = NotImplementedCalls_nid_no_patch();
     CheckLocimpBaseConstructor();
     CheckLocinfoWithCategoryConstructor();
+    CheckRemainingLocinfoForms();
     CheckGlobalLocaleLifecycle();
     CheckGlobalLocaleConcurrentSwapConsumer();
     CheckGlobalFacetHeldAcrossSwap();

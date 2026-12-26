@@ -185,6 +185,29 @@ void APS5_VABI _ZNSt8_LocinfoC1EiPKc_nid_postfix(GuestLocale::LocinfoStorage* se
     _ZNSt8_LocinfoC1EPKc_nid_postfix(self, localeName);
 }
 
+void APS5_VABI _ZNSt8_LocinfoC2EiPKc_nid_postfix(GuestLocale::LocinfoStorage* self, int category, const char* localeName) {
+    _ZNSt8_LocinfoC1EiPKc_nid_postfix(self, category, localeName);
+}
+
+void APS5_VABI _ZNSt8_LocinfoC1ERKSs_nid_postfix(GuestLocale::LocinfoStorage* self, const GuestLocale::String* localeName) {
+    GuestLocale::String name{};
+    if (localeName == nullptr || !GuestCopyIn_nid_no_patch(&name, localeName, sizeof(name)))
+        throw std::invalid_argument("_Locinfo: unreadable locale name string");
+    const char* text = name.capacity > GuestLocale::StringInlineCapacity ? name.pointer : localeName->buffer;
+    _ZNSt8_LocinfoC1EPKc_nid_postfix(self, text);
+}
+
+void APS5_VABI _ZNSt8_LocinfoC2ERKSs_nid_postfix(GuestLocale::LocinfoStorage* self, const GuestLocale::String* localeName) {
+    _ZNSt8_LocinfoC1ERKSs_nid_postfix(self, localeName);
+}
+
+GuestLocale::LocinfoStorage* APS5_VABI _ZNSt8_Locinfo8_AddcatsEiPKc_nid_postfix(GuestLocale::LocinfoStorage* self, int category, const char* localeName) {
+    GuestLocale::LocinfoStorage checked{};
+    _ZNSt8_LocinfoC1EiPKc_nid_postfix(&checked, category, localeName);
+    if (self == nullptr) throw std::invalid_argument("_Locinfo::_Addcats: null object");
+    return self;
+}
+
 void* APS5_VABI _Getgloballocale_nid_postfix() {
     return g_globalLocale.load(std::memory_order_acquire);
 }
