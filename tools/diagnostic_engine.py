@@ -643,6 +643,10 @@ def compare_captures(before, after):
         else:
             keys = set(a) | set(b) if kind == "report" else set(digest.INTERVAL_IDENTITY_KEYS) - {"commit"}
             changes = {key: [a.get(key), b.get(key)] for key in sorted(keys) if a.get(key) != b.get(key)}
+            if kind == "summary":
+                specs = [v["window"].get("spec") if isinstance(v.get("window"), dict) else None for v in (a, b)]
+                if specs[0] != specs[1]:
+                    changes["window.spec"] = specs
         for key in ("scene", "cache_state", "runtime", "profile", "resolution"):
             if a.get(key) != b.get(key):
                 changes[key] = [a.get(key), b.get(key)]

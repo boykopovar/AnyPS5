@@ -342,6 +342,19 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertIsNone(metrics[key]["baseline"])
             self.assertIsNone(metrics[key]["change"])
 
+    def test_compare_interval_window_settings(self):
+        before, after = self.folder / "before.jsonl", self.folder / "after.jsonl"
+        env = dict(SUMMARY["env"], APS5_TRACE_SUMMARY_EVERY="30")
+        row = interval_line(0, 30, 20, 5, env=env)
+        before.write_text(json.dumps(row), encoding="utf8")
+        after.write_text(json.dumps(interval_line(30, 60, 25, 6, env=env)), encoding="utf8")
+        result = self.cli("compare", before, after)["comparisons"][0]
+        self.assertEqual(result["configuration_differences"], {})
+        after.write_text(json.dumps(dict(SUMMARY, env=env)), encoding="utf8")
+        result = self.cli("compare", before, after)["comparisons"][0]
+        self.assertEqual(result["comparability"], "incomparable")
+        self.assertEqual(result["configuration_differences"]["window.spec"], ["summary_every 30", "frames 600:3"])
+
     def test_summary_byte_order_mark(self):
         path = self.folder / "aps5-summary.jsonl"
         path.write_text(json.dumps(SUMMARY) + "\n", encoding="utf-8-sig")
