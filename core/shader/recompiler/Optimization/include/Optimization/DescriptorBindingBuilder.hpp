@@ -16,6 +16,7 @@ struct PreparedDescriptorBinding {
     std::vector<std::uint32_t> resources;
     std::vector<bool> identityImageSwizzle;
     std::vector<std::uint32_t> samplerFilterElements;
+    std::vector<std::uint32_t> samplerLineElements;
     std::vector<bool> inactive;
     std::vector<std::uint64_t> tableSamplerMasks;
     std::size_t writtenBuffers = 0;

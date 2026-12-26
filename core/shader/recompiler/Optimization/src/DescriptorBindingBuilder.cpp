@@ -607,6 +607,26 @@ bool PointRoundFixedLevel(const ShaderInfo& info, const ResourceSnapshot& snapsh
     return used;
 }
 
+namespace {
+
+std::uint32_t LineSamplerWord(std::uint32_t word0) {
+    constexpr std::uint32_t ClampToEdge = 2u;
+    return (word0 & ~0x1f8u) | (ClampToEdge << 3u) | (ClampToEdge << 6u);
+}
+
+bool SamplesOnlyLines(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t sampler) {
+    bool paired = false;
+    for (const auto& pair : info.sampledPairs) {
+        if (pair.sampler != sampler) continue;
+        const auto& descriptor = snapshot.images.at(pair.image);
+        if (info.images.at(pair.image).table != NoTable || descriptor.dwordCount != 8u || (descriptor.dwords[3] >> 28u) != static_cast<std::uint32_t>(ImageType::Color1D)) return false;
+        paired = true;
+    }
+    return paired;
+}
+
+}
+
 std::uint32_t PointFilteredSamplerWord(std::uint32_t word0, std::uint32_t filter) {
     if (ReducesBetweenTexels(word0, filter)) {
         fail("DescriptorBindingBuilder: a min or max reduction sampler that filters between texels or mip levels samples an image that needs point filtering (sint, converted or depth-bits format), which is not implemented");
@@ -950,6 +970,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
                 physical.samplerAnisotropyScaled.push_back(live && unnormalized.anisotropicSamplers.at(resource));
                 const auto mode = 1u << (originals[element] & 1u);
                 physical.samplerIntegerBorder.push_back(live && (samplerIntegerModes.at(resource) & mode) != 0u && (samplerFloatModes.at(resource) & mode) == 0u);
+                if (live && info.samplers.at(resource).table == NoTable && SamplesOnlyLines(info, snapshot, resource)) entry.samplerLineElements.push_back(element);
                 const auto& words = snapshot.samplers.at(resource).dwords;
                 const bool tablePointOnly = (directSamplerModes.at(resource) & 2u) == 0u;
                 if ((originals[element] & 1u) != 0u && !inactive[element] && !(tablePointOnly && ReducesBetweenTexels(words[0], words[2]))) entry.samplerFilterElements.push_back(element);
@@ -1063,6 +1084,10 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
             physical.guestDescriptor = GuestSamplersDescriptor(entry.resources, snapshot);
             for (std::size_t element = 0; element < entry.inactive.size(); ++element) {
                 if (entry.inactive[element]) std::fill_n(physical.guestDescriptor.begin() + static_cast<std::ptrdiff_t>(element * 4u), 4u, 0u);
+            }
+            for (const auto element : entry.samplerLineElements) {
+                auto& addressing = physical.guestDescriptor.at(element * 4u);
+                addressing = LineSamplerWord(addressing);
             }
             for (const auto element : entry.samplerFilterElements) {
                 auto& filter = physical.guestDescriptor.at(element * 4u + 2u);
