@@ -15201,11 +15201,15 @@ void unorm4_4_4_4TargetTests() {
         offCentre.context.pixel->iteratesSamples = rasterizedState.perSampleShading;
         offCentre.context.pixel->sampleLocations = AgcDriver::Graphics::PixelSampleLocations(rasterizedState, *offCentre.context.pixel);
         Require(std::ranges::any_of(offCentre.context.pixel->sampleLocations, [](std::uint8_t location) { return location != 0u; }), "a 2-sample rasterizer's merge did not pass its off-centre sample locations");
-        offCentre.target.supportedCapabilities = capabilities;
+        const std::array<std::uint32_t, 4> noInterpolationFunctions{spv::CapabilityShader, spv::CapabilityFragmentShaderPixelInterlockEXT, spv::CapabilityStorageImageReadWithoutFormat, spv::CapabilityStorageImageMultisample};
+        offCentre.target.supportedCapabilities = noInterpolationFunctions;
         offCentre.target.fragmentShaderBarycentricEnabled = false;
         expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(offCentre)); }, "its centre-located barycentrics would follow the sample");
-        offCentre.target.fragmentShaderBarycentricEnabled = true;
-        static_cast<void>(ShaderRecompiler::Recompile(offCentre));
+        offCentre.target.supportedCapabilities = capabilities;
+        for (const bool barycentrics : {false, true}) {
+            offCentre.target.fragmentShaderBarycentricEnabled = barycentrics;
+            static_cast<void>(ShaderRecompiler::Recompile(offCentre));
+        }
         alignas(16) static std::array<std::uint32_t, 4> counted{};
         static const std::array<std::uint32_t, 4> counter{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(counted.data())), static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(counted.data()) >> 32u) & 0xffffu, 16u, 0x31016facu};
         constexpr std::array<std::uint32_t, 6> countingCode{0x7e000281u, 0xe0c80000u, 0x80000000u, 0xf800180fu, 0x07060504u, 0xbf810000u};
