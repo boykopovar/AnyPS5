@@ -24,11 +24,11 @@ template<typename StringImpl> StringBuilderLayout GetStringBuilderLayout(const S
     return word && isLength && shouldCrashOnOverflow <= 1 ? StringBuilderLayout::Current : StringBuilderLayout::DependsOnTail;
 }
 
-template<typename StringImpl> bool IsLegacyStringBuilderTail(const StringImpl* string, const LegacyStringBuilderTail& tail) {
+template<typename StringImpl> bool IsLegacyStringBuilderTail(const StringImpl* string, const LegacyStringBuilderTail& tail, bool isLegacyProgram) {
     const std::uint32_t length = string ? string->length : 0;
     if (tail.overflowed > 1 || tail.shouldCrashOnOverflow > 1 || tail.is8Bit > 1) return false;
     if (!tail.overflowed && tail.length != length) return false;
-    return length || tail.is8Bit || tail.shouldCrashOnOverflow;
+    return length || tail.is8Bit || tail.shouldCrashOnOverflow || isLegacyProgram;
 }
 
 inline constexpr std::size_t StringBuilderWordOffset = 16;

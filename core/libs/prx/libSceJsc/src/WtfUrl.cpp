@@ -129,6 +129,7 @@ Derived from Source/WTF/wtf/text/StringView.cpp@c55364d53f971f63a709976f168d932d
 
 #include "prx/libc/include/GuestPtr.hpp"
 #include "prx/libSceJsc/include/WtfStringBuilderLayout.hpp"
+#include "prx/libSceJsc/src/WtfStringBuilderProgram.hpp"
 #include "prx/libSceJsc/include/WtfUrlExports.hpp"
 
 #include <cstdint>
@@ -230,7 +231,10 @@ bool IsLegacy(const StringBuilder* self, const StringBuilder& builder, LegacyStr
     const auto layout = GetStringBuilderLayout(builder.string, builder.buffer, word);
     if (layout == StringBuilderLayout::Current) return false;
     const bool isReadable = GuestPtr<const LegacyStringBuilder>(reinterpret_cast<const LegacyStringBuilder*>(self)).CopyIn(legacy);
-    if (layout == StringBuilderLayout::DependsOnTail) return isReadable && IsLegacyStringBuilderTail(builder.string, legacy.tail);
+    if (layout == StringBuilderLayout::DependsOnTail) {
+        const auto program = GetStringBuilderProgram();
+        return isReadable && program != StringBuilderProgram::Current && IsLegacyStringBuilderTail(builder.string, legacy.tail, program == StringBuilderProgram::Legacy);
+    }
     if (!isReadable) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     return true;
 }

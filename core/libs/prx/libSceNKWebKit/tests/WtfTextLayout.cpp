@@ -1,11 +1,14 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
+#include "tests/GuardedBuffer.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <source_location>
 #include <string>
 
@@ -308,6 +311,54 @@ void TestOlderBytesBehind() {
     }
 }
 
+void TestEmptiedWideBuilderOfOlderProgram() {
+    ProgramSdk::Use(ProgramSdk::Sdk300);
+    for (const bool hasEmptyString : {false, true}) {
+        Object<Legacy> emptied(false);
+        if (hasEmptyString) _ZNK3WTF13StringBuilder11reifyStringEv(emptied.Builder());
+        emptied.bytes[Legacy::Is8Bit] = 0;
+        Append(emptied, "abc");
+        emptied.CheckState(false);
+        Check(emptied.Text() == u"abc");
+    }
+    for (const bool shouldCrashOnOverflow : {true, false}) {
+        TestStringBuilder<Legacy>(shouldCrashOnOverflow);
+        TestEmptyStringBuilder<Legacy>(shouldCrashOnOverflow);
+        TestAdoptedString<Legacy>(shouldCrashOnOverflow);
+    }
+    TestStringBuilder<Current>(true);
+    TestEmptyStringBuilder<Current>(true);
+    ProgramSdk::Use(0);
+}
+
+void TestOlderBytesBehindNewerBuilder() {
+    for (const std::uint32_t version : {ProgramSdk::Sdk800, ProgramSdk::Sdk900}) {
+        ProgramSdk::Use(version);
+        for (const bool hasEmptyString : {false, true}) {
+            Object<Current> recording(false);
+            if (hasEmptyString) _ZNK3WTF13StringBuilder11reifyStringEv(recording.Builder());
+            const unsigned char older[] = {0, 1, 0, 0, 0, 0, 0, 0, 1};
+            std::memcpy(recording.bytes + Legacy::Overflowed, older, sizeof(older));
+            Append(recording, "abc");
+            Check(recording.Text() == u"abc" && !std::memcmp(recording.bytes + Legacy::Overflowed, older, sizeof(older)));
+        }
+    }
+    ProgramSdk::Use(0);
+}
+
+void TestNewerBuilderAtEndOfMemory() {
+    for (const std::uint32_t version : {ProgramSdk::Sdk800, ProgramSdk::Sdk900}) {
+        ProgramSdk::Use(version);
+        GuardedBuffer memory;
+        auto* builder = new (memory.At(Current::BuilderSize)) StringBuilder{};
+        builder->shouldCrashOnOverflow = false;
+        _ZN3WTF13StringBuilder16appendCharactersEPKhj(builder, reinterpret_cast<const unsigned char*>("abc"), 3);
+        Check(builder->length == 3 && builder->buffer && !std::memcmp(builder->buffer->data, "abc", 3));
+        NKWebKit::WtfAbi::Release(builder->buffer);
+    }
+    ProgramSdk::Use(0);
+}
+
 template<typename Layout> void TestOverflow() {
     StringImpl huge{4, HugeLength, "", 4};
     Object<Layout> builder(false);
@@ -326,6 +377,7 @@ template<typename Layout> void TestOverflow() {
     _ZN3WTF13StringBuilder11shrinkToFitEv(builder.Builder());
     checkOverflowed();
     builder.Set(BufferOffset, std::uint64_t{0});
+    if constexpr (Layout::IsLegacy) builder.Set(Layout::Characters, std::uint64_t{0});
     Append(builder, "y");
     Check(!builder.Buffer() && !builder.Reified());
     if constexpr (Layout::IsLegacy) Check(builder.bytes[Layout::Overflowed] == 1);
@@ -465,12 +517,16 @@ template<typename Layout> void TestLayout() {
 }  // namespace
 
 int main() {
+    ProgramSdk::Install();
     for (const unsigned char value : {0x00, 0x02, 0xA5, 0xFF}) {
         guard = value;
         TestLayout<Current>();
         TestLayout<Legacy>();
         TestStaleCharacters();
         TestOlderBytesBehind();
+        TestEmptiedWideBuilderOfOlderProgram();
+        TestOlderBytesBehindNewerBuilder();
+        TestNewerBuilderAtEndOfMemory();
         TestSVGPathStringBuilder();
     }
     return 0;

@@ -28,6 +28,7 @@
 
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceJsc/include/WtfStringBuilderLayout.hpp"
+#include "prx/libSceJsc/src/WtfStringBuilderProgram.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
 #include <algorithm>
@@ -194,9 +195,11 @@ bool IsLegacy(const StringBuilder& builder) {
     std::memcpy(&word, object + Jsc::WtfAbi::StringBuilderWordOffset, sizeof(word));
     const auto layout = Jsc::WtfAbi::GetStringBuilderLayout(string, builder.buffer, word);
     if (layout != Jsc::WtfAbi::StringBuilderLayout::DependsOnTail) return layout == Jsc::WtfAbi::StringBuilderLayout::Legacy;
+    const auto program = Jsc::WtfAbi::GetStringBuilderProgram();
+    if (program == Jsc::WtfAbi::StringBuilderProgram::Current) return false;
     Jsc::WtfAbi::LegacyStringBuilderTail tail;
     std::memcpy(&tail, object + Jsc::WtfAbi::LegacyStringBuilderTailOffset, sizeof(tail));
-    return Jsc::WtfAbi::IsLegacyStringBuilderTail(string, tail);
+    return Jsc::WtfAbi::IsLegacyStringBuilderTail(string, tail, program == Jsc::WtfAbi::StringBuilderProgram::Legacy);
 }
 
 bool HasOverflowed(const StringBuilder& builder) {

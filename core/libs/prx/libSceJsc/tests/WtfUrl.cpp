@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceJsc/libSceJsc.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -228,6 +229,20 @@ void TestLegacyStringBuilderASCII() {
     Require(ThrowsInvalidArgument([&] { IsAllASCII(builder); }));
 }
 
+void TestEmptyStringBuilderBySdk() {
+    const LegacyStringBuilder wideOverflowed{nullptr, nullptr, nullptr, {1, 0, {}, 0, 0}};
+    Require(IsAllASCII(wideOverflowed));
+    ProgramSdk::Use(ProgramSdk::Sdk300);
+    Require(ThrowsInvalidArgument([&] { IsAllASCII(wideOverflowed); }));
+    const LegacyStringBuilder overflowed{nullptr, nullptr, nullptr, {1, 1, {}, 0, 1}};
+    for (const std::uint32_t version : {ProgramSdk::Sdk800, ProgramSdk::Sdk900}) {
+        ProgramSdk::Use(version);
+        Require(IsAllASCII(overflowed));
+    }
+    ProgramSdk::Use(0);
+    Require(ThrowsInvalidArgument([&] { IsAllASCII(overflowed); }));
+}
+
 void TestStringBuilderASCII() {
     PaddedStringBuilder empty;
     Require(_ZNK3WTF13StringBuilder10isAllASCIIEv(&empty.builder));
@@ -261,6 +276,7 @@ void TestStringBuilderASCII() {
 }
 
 int main() {
+    ProgramSdk::Install();
     TestPortAndQuery();
     TestPortParsing();
     TestProtocols();
@@ -268,5 +284,6 @@ int main() {
     TestTime();
     TestStringBuilderASCII();
     TestLegacyStringBuilderASCII();
+    TestEmptyStringBuilderBySdk();
     return 0;
 }
