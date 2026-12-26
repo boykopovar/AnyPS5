@@ -1,4 +1,5 @@
 #include "prx/libSceJson2/include/Api.hpp"
+#include "tests/TemporaryFile.hpp"
 #include <bit>
 #include <cstdint>
 #include <cstdio>
@@ -7,6 +8,12 @@
 #include <optional>
 #include <string>
 #include <string_view>
+
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 using namespace SceJson2;
 
@@ -57,6 +64,46 @@ static void ExpectReal(double number, std::string_view output) {
     const auto serialized = Serialized(value);
     Expect(serialized == output, "real " + std::string(output) + " serialized as " + serialized);
     _ZN3sce4Json5ValueD1Ev(&value);
+}
+
+static std::string Notified(int error, std::size_t size) {
+    std::fflush(stdout);
+    auto* captured = TemporaryFile::Open();
+    if (captured == nullptr) {
+        Expect(false, "open a capture file");
+        return {};
+    }
+#ifdef _WIN32
+    const int saved = ::_dup(::_fileno(stdout));
+    const bool redirected = saved >= 0 && ::_dup2(::_fileno(captured), ::_fileno(stdout)) == 0;
+#else
+    const int saved = ::dup(::fileno(stdout));
+    const bool redirected = saved >= 0 && ::dup2(::fileno(captured), ::fileno(stdout)) == ::fileno(stdout);
+#endif
+    if (redirected) _ZN3sce4Json12MemAllocator11notifyErrorEimPv(&allocator, error, size, nullptr);
+    std::fflush(stdout);
+    if (saved >= 0) {
+#ifdef _WIN32
+        ::_dup2(saved, ::_fileno(stdout));
+        ::_close(saved);
+#else
+        ::dup2(saved, ::fileno(stdout));
+        ::close(saved);
+#endif
+    }
+    Expect(redirected, "redirect stdout");
+    std::rewind(captured);
+    std::string output;
+    char buffer[256];
+    std::size_t read = 0;
+    while ((read = std::fread(buffer, 1, sizeof(buffer), captured)) != 0) output.append(buffer, read);
+    std::fclose(captured);
+    return output;
+}
+
+static void ExpectNotified(unsigned error, std::size_t size, std::string_view output) {
+    const auto printed = Notified(static_cast<int>(error), size);
+    Expect(printed == output, "notifyError printed " + printed);
 }
 
 static Value replacement;
@@ -113,6 +160,15 @@ int main() {
     ExpectParse("\"abc\"", 0, TypeString, "\"abc\"");
     ExpectParse("0.1e1", 0, TypeReal, "1", 0x3ff0000000000000);
     ExpectParse("1E+2", 0, TypeReal, "100", 0x4059000000000000);
+    ExpectParse("1e4294967295", 0, TypeReal, "inf", 0x7ff0000000000000);
+    ExpectParse("1e4294967296", 0, TypeReal, "inf", 0x7ff0000000000000);
+    ExpectParse("1e4294967297", 0, TypeReal, "inf", 0x7ff0000000000000);
+    ExpectParse("1e4294967604", 0, TypeReal, "inf", 0x7ff0000000000000);
+    ExpectParse("1e18446744073709551617", 0, TypeReal, "inf", 0x7ff0000000000000);
+    ExpectParse("1e-4294967296", 0, TypeReal, "0", 0);
+    ExpectParse("1e-4294967297", 0, TypeReal, "0", 0);
+    ExpectParse("0e4294967297", 0, TypeReal, "0", 0);
+    ExpectParse("1e000000000000000000002", 0, TypeReal, "100", 0x4059000000000000);
     ExpectParse(Nested(512), 0, TypeArray, Nested(512));
     ExpectParse(Nested(513), parseError, TypeArray, std::string(512, '[') + "null" + std::string(512, ']'));
 
@@ -124,6 +180,12 @@ int main() {
     ExpectReal(5e-324, "4.9406564584124654e-324");
     ExpectReal(123456789012345680.0, "1.2345678901234568e+17");
     ExpectReal(0.30000000000000004, "0.30000000000000004");
+
+    ExpectNotified(0x80848102, 4096, "[libSceJson] Allocation Fail. size = 4096\n");
+    ExpectNotified(0x80848101, 4097, "[libSceJson] unknown notification[0x80848101]\n");
+    ExpectNotified(0x80848120, 4099, "[libSceJson] unknown notification[0x80848120]\n");
+    ExpectNotified(0, 4100, "[libSceJson] unknown notification[0]\n");
+    ExpectNotified(1, 4101, "[libSceJson] unknown notification[0x1]\n");
 
     Array array;
     _ZN3sce4Json5ArrayC1Ev(&array);
