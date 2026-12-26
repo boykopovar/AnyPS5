@@ -70,6 +70,7 @@ class Driver {
 public:
     static Driver& Get();
     static std::uint64_t GpuMapImportThreads();
+    static void DrainMapImports();
     ~Driver();
     void Shutdown();
     void WaitIdle();

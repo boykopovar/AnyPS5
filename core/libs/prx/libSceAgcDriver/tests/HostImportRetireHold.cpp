@@ -1,6 +1,7 @@
 #include "HostImportFailure.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -877,6 +878,238 @@ void ParkedImportsStayPinned() {
     Expect(HostImportCounters().retiredPinnedBytes == 0, "a parked import destroyed by ClearHostImports left its bytes counted");
 }
 
+#ifdef _WIN32
+struct RestorePreparer {
+    ~RestorePreparer() {
+        SetJoinPreparer(nullptr);
+        ForgetJoinRequests();
+        SetHostImportWindow(0);
+    }
+};
+
+std::uint64_t requestedJoin[3] = {};
+
+bool RecordJoin(std::uint64_t key, std::uint64_t begin, std::uint64_t end, bool) {
+    requestedJoin[0] = key;
+    requestedJoin[1] = begin;
+    requestedJoin[2] = end;
+    return true;
+}
+
+void RefusalEndsWithThePreparedJoin() {
+    const RestoreBudget restore;
+    const RestorePreparer restorePreparer;
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heap;
+    SetHostImportWindow(Alignment);
+    SetHostImportBudget(4 * RangeBytes);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Expect(HostImportFor(context, heap.Address(), RangeBytes) != nullptr, "the first range was not imported");
+        heap.Grow();
+        Expect(HostImportFor(context, heap.Address(RangeBytes), RangeBytes) != nullptr, "the second range was not imported");
+        SetJoinPreparer(RecordJoin);
+        Expect(HostImportJoinedFor(context, heap.Address(RangeBytes - 4096), 8192) == nullptr && requestedJoin[0] != 0, "the access across the two imports was not handed to the join preparer");
+        SetJoinPreparer(nullptr);
+    }
+    const auto base = PrepareJoinedImport(context, requestedJoin[0], requestedJoin[1], requestedJoin[2], true);
+    Expect(base == heap.Address(), "the requested join was not prepared");
+    if (!HeapsWatched("prepared join refusal")) return;
+    const WatchHeaps watching;
+    Heap other;
+    const auto imported = [&] { return ExistingHostImportFor(context, other.Address(), RangeBytes) != nullptr; };
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        PromoteThroughBuild(context);
+        Expect(!imported(), "a range was imported into the budget the prepared join holds");
+        Expect(PublishPreparedJoin(context, base), "the prepared join was not published");
+        PromoteThroughBuild(context);
+        Expect(imported(), "a range refused while the prepared join held the budget was not imported by the next build after the publish");
+    }
+    ClearHostImports(context.device);
+}
+
+std::uint64_t PrepareJoinAcross(const Context& context, const Heap& heap) {
+    requestedJoin[0] = 0;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        SetJoinPreparer(RecordJoin);
+        Expect(HostImportJoinedFor(context, heap.Address(RangeBytes - 4096), 8192) == nullptr && requestedJoin[0] != 0, "the access across the two ranges was not handed to the join preparer");
+        SetJoinPreparer(nullptr);
+    }
+    return PrepareJoinedImport(context, requestedJoin[0], requestedJoin[1], requestedJoin[2], true);
+}
+
+void DroppedPreparedJoinRewatches(bool cleared) {
+    const std::string name = cleared ? "a clear of the imports" : "an unmap of its first range";
+    const RestoreBudget restore;
+    const RestorePreparer restorePreparer;
+    if (!HeapsWatched("dropped prepared join")) return;
+    const WatchHeaps watching;
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heap;
+    heap.Grow();
+    SetHostImportWindow(Alignment);
+    SetHostImportBudget(4 * RangeBytes);
+    Expect(PrepareJoinAcross(context, heap) == heap.Address(), "the requested join was not prepared");
+    if (AgcDriver::GuestMemory::Watched(heap.Address(RangeBytes), RangeBytes)) {
+        std::printf("skipped the dropped prepared join case: the prepared import stays watched\n");
+        ClearHostImports(context.device);
+        return;
+    }
+    if (cleared) {
+        ClearHostImports(context.device);
+        Expect(AgcDriver::GuestMemory::Watched(heap.Address(), 2 * RangeBytes), "the ranges of a prepared join were left unwatched by " + name);
+        return;
+    }
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(heap.base);
+    }
+    heap.first = false;
+    Expect(AgcDriver::GuestMemory::Watched(heap.Address(RangeBytes), RangeBytes), "the range a prepared join leaves mapped was left unwatched after " + name);
+    ClearHostImports(context.device);
+}
+
+void PreparedJoinOverALoweredBudgetIsDropped() {
+    const RestoreBudget restore;
+    const RestorePreparer restorePreparer;
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heap;
+    heap.Grow();
+    SetHostImportWindow(Alignment);
+    SetHostImportBudget(4 * RangeBytes);
+    Expect(PrepareJoinAcross(context, heap) == heap.Address(), "the requested join was not prepared");
+    SetHostImportBudget(RangeBytes);
+    const auto before = PreparedJoinCounters();
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Expect(!PublishPreparedJoin(context, heap.Address()), "a prepared join was published over the lowered budget");
+    }
+    const auto after = PreparedJoinCounters();
+    Expect(after.dropped == before.dropped + 1 && after.published == before.published, "a prepared join over the lowered budget was not counted as dropped");
+    ClearHostImports(context.device);
+}
+
+void TrappedPreparedJoinIsDropped() {
+    const RestoreBudget restore;
+    const RestorePreparer restorePreparer;
+    if (!HeapsWatched("trapped prepared join")) return;
+    const WatchHeaps watching;
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heap;
+    heap.Grow();
+    SetHostImportWindow(Alignment);
+    SetHostImportBudget(4 * RangeBytes);
+    Expect(PrepareJoinAcross(context, heap) == heap.Address(), "the requested join was not prepared");
+    const auto trapped = static_cast<std::uintptr_t>(heap.Address(RangeBytes));
+    if (!GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(+[](std::uintptr_t, std::uintptr_t) {}) || !GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(trapped, 4096)) {
+        std::printf("skipped the trapped prepared join case: reads cannot be trapped here\n");
+        ClearHostImports(context.device);
+        return;
+    }
+    const auto before = PreparedJoinCounters();
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Expect(!PublishPreparedJoin(context, heap.Address()), "a prepared join was published over read-trapped pages");
+    }
+    const auto after = PreparedJoinCounters();
+    Expect(after.dropped == before.dropped + 1 && after.published == before.published, "a prepared join over read-trapped pages was not counted as dropped");
+    ClearHostImports(context.device);
+    GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(trapped, 4096);
+}
+
+void ReplacedPreparedJoinStaysUnwatched() {
+    const RestoreBudget restore;
+    const RestorePreparer restorePreparer;
+    if (!HeapsWatched("replaced prepared join")) return;
+    const WatchHeaps watching;
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heap;
+    heap.Grow();
+    SetHostImportWindow(Alignment);
+    SetHostImportBudget(8 * RangeBytes);
+    Expect(PrepareJoinAcross(context, heap) == heap.Address(), "the requested join was not prepared");
+    if (AgcDriver::GuestMemory::Watched(heap.Address(), RangeBytes)) {
+        std::printf("skipped the replaced prepared join case: the prepared import stays watched\n");
+        ClearHostImports(context.device);
+        return;
+    }
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(heap.base + 2 * RangeBytes, RangeBytes, true, true, true);
+    }
+    requestedJoin[0] = 0;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        SetJoinPreparer(RecordJoin);
+        Expect(HostImportJoinedFor(context, heap.Address(RangeBytes - 4096), RangeBytes + 8192) == nullptr && requestedJoin[0] != 0, "the access across three ranges was not handed to the join preparer");
+        SetJoinPreparer(nullptr);
+    }
+    Expect(PrepareJoinedImport(context, requestedJoin[0], requestedJoin[1], requestedJoin[2], true) == heap.Address(), "the wider join was not prepared");
+    Expect(!AgcDriver::GuestMemory::Watched(heap.Address(), RangeBytes) && !AgcDriver::GuestMemory::Watched(heap.Address(RangeBytes), RangeBytes), "replacing a prepared join rewatched memory the new one holds unwatched");
+    ClearHostImports(context.device);
+    GuestAllocations::Mutation mutation;
+    mutation.Remove(heap.base + 2 * RangeBytes);
+}
+
+void AdoptedImportsRewatchPreparedJoins() {
+    const RestoreBudget restore;
+    const RestorePreparer restorePreparer;
+    if (!HeapsWatched("adopted prepared join")) return;
+    const WatchHeaps watching;
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heap;
+    heap.Grow();
+    SetHostImportWindow(Alignment);
+    SetHostImportBudget(8 * RangeBytes);
+    Expect(PrepareJoinAcross(context, heap) == heap.Address(), "the requested join was not prepared");
+    if (AgcDriver::GuestMemory::Watched(heap.Address(), RangeBytes)) {
+        std::printf("skipped the adopted prepared join case: the prepared import stays watched\n");
+        ClearHostImports(context.device);
+        return;
+    }
+    Heap other;
+    auto successor = context;
+    successor.device = reinterpret_cast<VkDevice>(&successor);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        static_cast<void>(HostImportFor(successor, other.Address(), RangeBytes));
+    }
+    Expect(AgcDriver::GuestMemory::Watched(heap.Address(), 2 * RangeBytes), "the ranges of a prepared join were left unwatched by a replacement device");
+    ClearHostImports(successor.device);
+}
+
+void SwitchedPendingJoinMadeInPlace() {
+    const RestoreBudget restore;
+    const RestorePreparer restorePreparer;
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heap;
+    heap.Grow();
+    SetHostImportWindow(Alignment);
+    SetHostImportBudget(4 * RangeBytes);
+    requestedJoin[0] = 0;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        const auto joined = [&] { return HostImportJoinedFor(context, heap.Address(RangeBytes - 4096), 8192) != nullptr; };
+        SetJoinPreparer(RecordJoin);
+        Expect(!joined() && requestedJoin[0] != 0, "the access across the two ranges was not handed to the join preparer");
+        RuntimeSwitches::Assign(RuntimeSwitch::NoMapImportThread, true);
+        Expect(joined(), "a use after APS5_NO_MAP_IMPORT_THREAD was set waited for the join already requested");
+        RuntimeSwitches::Assign(RuntimeSwitch::NoMapImportThread, false);
+        SetJoinPreparer(nullptr);
+    }
+    ClearHostImports(context.device);
+}
+#endif
+
 }
 
 int main() {
@@ -908,6 +1141,16 @@ int main() {
         RepeatedPromotionsStayInTheBudget();
         RetiredBytesReleaseOnce();
         ParkedImportsStayPinned();
+#ifdef _WIN32
+        RefusalEndsWithThePreparedJoin();
+        DroppedPreparedJoinRewatches(false);
+        DroppedPreparedJoinRewatches(true);
+        PreparedJoinOverALoweredBudgetIsDropped();
+        TrappedPreparedJoinIsDropped();
+        ReplacedPreparedJoinStaysUnwatched();
+        AdoptedImportsRewatchPreparedJoins();
+        SwitchedPendingJoinMadeInPlace();
+#endif
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

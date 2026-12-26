@@ -488,6 +488,8 @@ struct UseMark {
     std::uint64_t counter;
 };
 
+struct PreparedImport;
+
 struct HostImports {
     ImportsMutex mutex;
     VkDevice device = VK_NULL_HANDLE;
@@ -502,6 +504,11 @@ struct HostImports {
     std::uint64_t labelBytes = 0;
     std::map<std::uint64_t, ImportFailure> failed;
     std::map<std::uint64_t, ImportFailure> failedJoins;
+    std::map<std::uint64_t, std::shared_ptr<PreparedImport>> prepared;
+    std::uint64_t preparedBytes = 0;
+    std::map<std::uint64_t, ImportFailure> joinRequests;
+    std::map<std::uint64_t, ImportFailure> declinedJoins;
+    PreparedJoinCounts joinCounts;
     std::map<std::uint64_t, std::uint64_t> sparseRunEnds;
     std::map<std::uint64_t, std::uint32_t> sparseRunJoins;
     std::set<std::pair<std::uint64_t, std::size_t>> importedAtMap;
@@ -790,6 +797,10 @@ std::uint64_t budgetedLive(const HostImports& state) {
 
 std::uint64_t pinnedTotal(const HostImports& state) {
     return budgetedLive(state) + retiredPinnedBytes.load(std::memory_order_acquire) - retiredLabelBytes.load(std::memory_order_acquire);
+}
+
+std::uint64_t committedTotal(const HostImports& state) {
+    return pinnedTotal(state) + state.preparedBytes;
 }
 
 constexpr std::size_t TrapRefusalLimit = 16;
@@ -2030,7 +2041,7 @@ const Remembered* rememberedRun(const std::map<std::pair<std::uint64_t, std::uin
 }
 
 bool stillRefused(const HostImports& state, const ImportRefusal* refusal, std::uint64_t budget) {
-    return refusal != nullptr && budget != 0 && budget <= refusal->budget && pinnedTotal(state) >= refusal->pinnedBytes;
+    return refusal != nullptr && budget != 0 && budget <= refusal->budget && committedTotal(state) >= refusal->pinnedBytes;
 }
 
 struct RunBounds {
@@ -2274,7 +2285,7 @@ std::atomic<std::uint64_t> lastResortImports{0};
 std::atomic<std::uint64_t> addressCopyOverflows{0};
 
 bool evictingRefusalCurrent(const HostImports& state, const EvictingRefusal& refusal, std::uint64_t budget) {
-    return !state.lastResort && refusal.epoch == state.epoch && refusal.frames == state.framesEnded && refusal.pinnedBytes == pinnedTotal(state) && refusal.immediate == retireFreesAtOnce(true) && budget <= refusal.budget && refusal.window == importWindow.load(std::memory_order_relaxed) && state.useCounter < refusal.ready && (state.buildFloor <= refusal.floor || state.useCounter < refusal.readyHeld);
+    return !state.lastResort && refusal.epoch == state.epoch && refusal.frames == state.framesEnded && refusal.pinnedBytes == committedTotal(state) && refusal.immediate == retireFreesAtOnce(true) && budget <= refusal.budget && refusal.window == importWindow.load(std::memory_order_relaxed) && state.useCounter < refusal.ready && (state.buildFloor <= refusal.floor || state.useCounter < refusal.readyHeld);
 }
 
 void noteRetiredUnwatched(std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, const HostImport& entry, const GuestAllocations::Lease& lease) {
@@ -2287,6 +2298,8 @@ void noteRetiredUnwatched(std::vector<std::pair<std::uint64_t, std::uint64_t>>& 
     }
 }
 
+bool preparedUnwatchedOver(const HostImports& state, std::uint64_t begin, std::uint64_t end);
+
 void rewatchRetired(const HostImports& state, std::vector<std::pair<std::uint64_t, std::uint64_t>> spans) {
     std::erase_if(spans, [&](const auto& span) {
         auto it = state.imports.upper_bound(span.first);
@@ -2294,6 +2307,7 @@ void rewatchRetired(const HostImports& state, std::vector<std::pair<std::uint64_
         for (; it != state.imports.end() && it->first < span.second; ++it) {
             if (it->second.unwatched && span.first < it->first + it->second.bytes) return true;
         }
+        if (preparedUnwatchedOver(state, span.first, span.second)) return true;
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> one{{span}};
         if (StorageTexture::AnyLiveOverlaps(one)) return true;
         const auto first = span.first & ~(writeWatchBlockBytes - 1);
@@ -2587,7 +2601,10 @@ ImportRun windowRun(const HostImports& state, ImportRun run, std::uint64_t begin
 
 const HostImport* peekImport(const HostImports& state, std::uint64_t begin, std::uint64_t end);
 const HostImport* findImport(HostImports& state, std::uint64_t begin, std::uint64_t end);
-const HostImport* importRunAt(const Context& context, HostImports& state, ImportRun run, bool joined, std::uint64_t address, const GuestAllocations::Lease& lease, std::uint64_t end, bool evict, ImportRequester requester);
+const HostImport* importRunAt(const Context& context, HostImports& state, ImportRun run, bool joined, std::uint64_t address, const GuestAllocations::Lease& lease, std::uint64_t end, bool evict, ImportRequester requester, PreparedImport* prepare = nullptr);
+struct ImportConstruction;
+struct ImportPublish;
+const HostImport* publishImport(const Context& context, HostImports& state, ImportConstruction& owner, const GuestAllocations::Lease& lease, const ImportPublish& publish);
 
 std::optional<std::pair<std::uint64_t, std::uint64_t>> desiredRun(const GuestAllocations::Lease& lease, std::uint64_t address, std::uint64_t alignment) {
     const auto limit = importMaxBytes.load(std::memory_order_relaxed);
@@ -2615,7 +2632,7 @@ void oweGrowth(const Context& context, HostImports& state, const GuestAllocation
     auto& run = growthAt(state, base, base + bytes)->second;
     run.blocked = blocked;
     run.budget = budget;
-    run.pinnedBytes = pinnedTotal(state);
+    run.pinnedBytes = committedTotal(state);
     if (blocked == GrowthBlock::Budget) state.growthFloor = std::min(state.growthFloor, budget);
 }
 
@@ -2655,7 +2672,7 @@ bool releaseMadeRoom(const Context& context, HostImports& state, const GuestAllo
     const auto fits = [&](std::uint64_t base, std::uint64_t bytes) {
         const auto replaced = replacedWithin(state, base, bytes);
         const bool immediate = freed || (allowance != 0 && retired + replaced <= allowance);
-        return pinned - (immediate ? std::min(pinned, replaced) : 0) + bytes <= budget;
+        return pinned + state.preparedBytes - (immediate ? std::min(pinned, replaced) : 0) + bytes <= budget;
     };
     const auto alignment = context.hostImportAlignment;
     const auto limit = importMaxBytes.load(std::memory_order_relaxed);
@@ -2686,7 +2703,7 @@ bool releaseMadeRoom(const Context& context, HostImports& state, const GuestAllo
         return run.base <= cursor && importable(run);
     };
     for (const auto& [begin, run] : state.growth) {
-        if (run.blocked == GrowthBlock::Failed || (run.blocked == GrowthBlock::Budget && budget <= run.budget && pinned >= run.pinnedBytes)) continue;
+        if (run.blocked == GrowthBlock::Failed || (run.blocked == GrowthBlock::Budget && budget <= run.budget && pinned + state.preparedBytes >= run.pinnedBytes)) continue;
         if (fits(begin, run.end - begin)) return true;
         for (auto index = leasedIndexContaining(lease, begin); index < lease.size() && lease[index]->address < run.end; ++index) {
             if (whole(index) || piece(index)) return true;
@@ -2744,6 +2761,32 @@ struct ImportConstruction {
     HostImport entry;
     bool armed = true;
 };
+
+struct PreparedImport {
+    std::unique_ptr<ImportConstruction> owner;
+#ifdef _WIN32
+    bool writable = true;
+    bool settled = false;
+#endif
+};
+
+struct ImportPublish {
+    ImportRequester requester = ImportRequester::Join;
+    bool joined = false;
+    bool label = false;
+    bool freed = false;
+    bool immediate = false;
+    std::uint64_t pinned = 0;
+    std::uint64_t reserved = 0;
+    std::uint64_t budget = 0;
+    bool prepared = false;
+#ifdef _WIN32
+    bool writable = true;
+    bool settled = false;
+#endif
+};
+
+std::atomic<bool (*)(std::uint64_t, std::uint64_t, std::uint64_t, bool)> joinPreparer{nullptr};
 
 void ensurePinWaiter();
 
@@ -2886,16 +2929,156 @@ std::vector<ImportPiece> budgetedImportPieces(const Context& context, HostImport
     return pieces;
 }
 
-const HostImport* importJoined(const Context& context, HostImports& state, std::uint64_t begin, std::uint64_t end, const GuestAllocations::Lease& lease, bool straddling = false) {
+ImportRun widenedJoinRun(const HostImports& state, const GuestAllocations::Lease& lease, std::uint64_t& begin, std::uint64_t& end, bool straddling) {
     if (const auto* low = peekImport(state, begin, begin + 1); low != nullptr && low->joined) begin = low->base;
     if (const auto* high = peekImport(state, end - 1, end); high != nullptr && high->joined) end = high->base + high->bytes;
-    auto run = joinedRun(lease, begin, end, straddling);
+    return joinedRun(lease, begin, end, straddling);
+}
+
+bool preparedUnwatchedOver(const HostImports& state, std::uint64_t begin, std::uint64_t end) {
+    return std::any_of(state.prepared.begin(), state.prepared.end(), [&](const auto& join) {
+        const auto& entry = join.second->owner->entry;
+        return entry.unwatched && begin < entry.base + entry.bytes && entry.base < end;
+    });
+}
+
+void forgetPrepared(HostImports& state, std::map<std::uint64_t, std::shared_ptr<PreparedImport>>::iterator it) {
+    state.preparedBytes -= std::min(state.preparedBytes, it->second->owner->entry.bytes);
+    state.prepared.erase(it);
+    retiredPinnedReleased.store(true, std::memory_order_release);
+}
+
+void dropPrepared(HostImports& state, std::map<std::uint64_t, std::shared_ptr<PreparedImport>>::iterator it, const GuestAllocations::Lease& lease) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
+    noteRetiredUnwatched(unwatched, it->second->owner->entry, lease);
+    forgetPrepared(state, it);
+    ++state.joinCounts.dropped;
+    rewatchRetired(state, std::move(unwatched));
+}
+
+bool dropPreparedJoinsOver(HostImports& state, std::uint64_t begin, std::uint64_t end) {
+    bool dropped = false;
+    GuestAllocations::Lease lease;
+    bool leased = false;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
+    for (auto it = state.prepared.begin(); it != state.prepared.end();) {
+        const auto next = std::next(it);
+        const auto& entry = it->second->owner->entry;
+        if (holdsRangeOver(entry, begin, end)) {
+            if (entry.unwatched && !leased) {
+                lease = GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix();
+                leased = true;
+            }
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+            noteRetiredUnwatched(spans, entry, lease);
+            for (const auto& [first, last] : spans) {
+                if (first < begin) unwatched.emplace_back(first, std::min(last, begin));
+                if (last > end) unwatched.emplace_back(std::max(first, end), last);
+            }
+            forgetPrepared(state, it);
+            ++state.joinCounts.dropped;
+            dropped = true;
+        }
+        it = next;
+    }
+    rewatchRetired(state, std::move(unwatched));
+    return dropped;
+}
+
+void forgetPreparedJoins(HostImports& state) {
+    state.prepared.clear();
+    state.preparedBytes = 0;
+    state.joinRequests.clear();
+    state.declinedJoins.clear();
+}
+
+const HostImport* publishPrepared(const Context& context, HostImports& state, std::map<std::uint64_t, std::shared_ptr<PreparedImport>>::iterator it, const GuestAllocations::Lease& lease) {
+    const auto& entry = it->second->owner->entry;
+    const auto run = exactRun(lease, entry.base, entry.bytes);
+    if (state.device != context.device || run.ranges.empty() || !sameRun(entry, run)) {
+        dropPrepared(state, it, lease);
+        return nullptr;
+    }
+    const auto prepared = it->second;
+    const auto base = entry.base;
+    const auto bytes = entry.bytes;
+    std::uint64_t replaced = 0;
+    auto first = state.imports.lower_bound(base);
+    if (first != state.imports.begin() && std::prev(first)->second.base + std::prev(first)->second.bytes > base) --first;
+    for (auto overlap = first; overlap != state.imports.end() && overlap->first < base + bytes; ++overlap) {
+        if (!overlap->second.label) replaced += overlap->second.pinnedBytes;
+    }
+    ImportPublish publish;
+    publish.requester = ImportRequester::Join;
+    publish.joined = true;
+    publish.prepared = true;
+    publish.freed = retireFreesAtOnce(true);
+    publish.budget = effectiveBudget(context, state);
+    publish.pinned = pinnedTotal(state);
+    const auto retired = publish.pinned - budgetedLive(state);
+    const auto allowance = !publish.freed && importRetireCredit.load(std::memory_order_relaxed) ? publish.budget / 4 : 0;
+    publish.immediate = publish.freed || (allowance != 0 && retired + replaced <= allowance);
+    if (const auto held = !publish.freed && publish.immediate ? budgetedLive(state) : publish.pinned; held + state.preparedBytes > publish.budget + (publish.immediate ? replaced : 0)) {
+        dropPrepared(state, it, lease);
+        return nullptr;
+    }
+#ifdef _WIN32
+    const UntrappedImport untrapped(base, bytes);
+    if (!prepared->settled && !untrapped.Held()) {
+        dropPrepared(state, it, lease);
+        return nullptr;
+    }
+#endif
+    forgetPrepared(state, it);
+    publish.reserved = state.heapOwedBytes != 0 && (base + bytes <= state.heapOwedBase || base >= state.heapOwedBase + state.heapOwedBytes) ? state.heapOwedBytes : 0;
+#ifdef _WIN32
+    publish.writable = prepared->writable;
+    publish.settled = prepared->settled;
+#endif
+    const auto* published = publishImport(context, state, *prepared->owner, lease, publish);
+    ++state.joinCounts.published;
+    ++state.epoch;
+    return published;
+}
+
+const char* joinNeedsGpuLock(const Context& context, HostImports& state, const ImportRun& run) {
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{run.base, run.base + run.bytes}}};
+    if (StorageTexture::UnwatchHookLocksGpu(span)) return "its unwatch needs the GPU lock";
+    if (pinnedTotal(state) + state.preparedBytes + state.heapOwedBytes + run.bytes > effectiveBudget(context, state)) return "the budget has no room without evicting";
+    return nullptr;
+}
+
+const HostImport* importJoined(const Context& context, HostImports& state, std::uint64_t begin, std::uint64_t end, const GuestAllocations::Lease& lease, bool straddling = false) {
+    auto run = widenedJoinRun(state, lease, begin, end, straddling);
     if (run.ranges.empty()) return nullptr;
     if (const auto failed = state.failedJoins.find(run.base); failed != state.failedJoins.end() && sameRun(failed->second, run)) return nullptr;
     const auto existing = state.imports.find(run.base);
     const bool existed = existing != state.imports.end() && sameRun(existing->second, run);
+    const bool queueWorker = !existed && GuestMemory::GpuMutex().HeldByThisThread();
+    if (queueWorker) {
+        if (const auto prepared = state.prepared.find(run.base); prepared != state.prepared.end() && sameRun(prepared->second->owner->entry, run)) return publishPrepared(context, state, prepared, lease);
+    }
+    if (const auto preparer = joinPreparer.load(std::memory_order_acquire); queueWorker && preparer != nullptr && !RuntimeSwitches::Set(RuntimeSwitch::NoMapImportThread)) {
+        const auto declined = state.declinedJoins.find(run.base);
+        if (declined != state.declinedJoins.end() && sameRun(declined->second, run)) {
+            state.declinedJoins.erase(declined);
+        } else {
+            if (const auto requested = state.joinRequests.find(run.base); requested != state.joinRequests.end() && sameRun(requested->second, run)) return nullptr;
+            static const bool trace = std::getenv("APS5_TRACE_HOST_IMPORT") != nullptr;
+            const auto* locked = joinNeedsGpuLock(context, state, run);
+            if (locked != nullptr && trace) std::fprintf(stderr, "[gpu] join of 0x%llx+0x%llx made at its first use: %s\n", static_cast<unsigned long long>(run.base), static_cast<unsigned long long>(run.bytes), locked);
+            if (locked == nullptr && preparer(run.base, begin, end, straddling)) {
+                state.joinRequests.insert_or_assign(run.base, ImportFailure{run.base, run.bytes, GuestAllocations::Mapped(run.ranges.begin(), run.ranges.end())});
+                ++state.joinCounts.requested;
+                return nullptr;
+            }
+        }
+    }
     const auto* entry = importRunAt(context, state, std::move(run), true, begin, lease, end, true, ImportRequester::Join);
-    if (entry != nullptr && !existed) ++state.epoch;
+    if (entry != nullptr && !existed) {
+        ++state.epoch;
+        ++state.joinCounts.inPlace;
+    }
     return entry;
 }
 
@@ -2920,7 +3103,66 @@ bool reserveLabelImport(const Context& context, HostImports& state, const GuestA
     return reserved;
 }
 
-const HostImport* importRunAt(const Context& context, HostImports& state, ImportRun run, bool joined, std::uint64_t address, const GuestAllocations::Lease& lease, std::uint64_t end, bool evict, ImportRequester requester) {
+const HostImport* publishImport(const Context& context, HostImports& state, ImportConstruction& owner, const GuestAllocations::Lease& lease, const ImportPublish& publish) {
+    auto& counts = state.counts[static_cast<std::size_t>(publish.requester)];
+    auto& entry = owner.entry;
+    const auto base = entry.base;
+    const auto bytes = entry.bytes;
+    auto first = state.imports.lower_bound(base);
+    if (first != state.imports.begin() && std::prev(first)->second.base + std::prev(first)->second.bytes > base) --first;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
+    for (auto it = first; it != state.imports.end() && it->first < base + bytes;) {
+        const auto next = std::next(it);
+        noteRetiredUnwatched(unwatched, it->second, lease);
+        retireImport(context.device, state, it, lease);
+        it = next;
+    }
+    if (const auto held = !publish.freed && publish.immediate ? budgetedLive(state) : pinnedTotal(state); !publish.label && held + bytes > publish.budget) retireLeastRecent(context, state, lease, held + bytes - publish.budget, base, base + bytes);
+    static std::uint64_t importedBytes = 0;
+    importedBytes += bytes;
+    static const bool trace = std::getenv("APS5_TRACE_HOST_IMPORT") != nullptr;
+    state.liveBytes += bytes;
+    if (publish.label) {
+        entry.label = true;
+        state.labelBytes += bytes;
+    }
+    state.allocationFailures = 0;
+    ++counts.made;
+    counts.madeBytes += bytes;
+    if (!publish.freed && publish.immediate && publish.pinned + publish.reserved + bytes > publish.budget) {
+        ++state.credited;
+        state.creditedBytes += bytes;
+    }
+    for (auto it = state.refusals.lower_bound({base, 0}); it != state.refusals.end() && it->first.first < base + bytes;) it = it->first.first + it->first.second <= base + bytes ? state.refusals.erase(it) : std::next(it);
+    if (trace) std::fprintf(stderr, "[gpu] host import of 0x%llx+0x%llx ok (%zu live, %.1f MiB live, %.1f MiB ever)%s%s by %s\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), state.imports.size() + 1, state.liveBytes / 1048576.0, importedBytes / 1048576.0, publish.joined ? ", joined at bind" : "", publish.prepared ? ", prepared off the GPU lock" : "", ImportRequesterName(publish.requester));
+    forgetTrapRefusals(state, [&](const auto& refusal) { return base <= refusal.first.first && refusal.first.first + refusal.first.second <= base + bytes; });
+    entry.joined = publish.joined;
+    entry.lastUse = ++state.useCounter;
+    state.pendingImports.insert(base);
+#ifdef _WIN32
+    if (deferredSettles.load(std::memory_order_relaxed) && entry.alias == nullptr && settlesPrivateImports(context, state) && publish.writable) {
+        if (entry.unwatched) {
+            state.pendingSettles.insert_or_assign(base, PendingSettle{});
+            state.settleWanted.push_back(base);
+        } else if (base % settleBlockBytes == 0 && bytes % settleBlockBytes == 0 && publish.settled && !GuestMemory::Watched(base, static_cast<std::size_t>(bytes))) {
+            entry.unwatched = true;
+            state.pendingSettles.insert_or_assign(base, PendingSettle{SettlePhase::Settled, 0});
+            state.settleReady.push_back(base);
+        }
+    }
+#endif
+    const auto [placed, added] = state.imports.emplace(base, entry);
+    if (added) {
+        ++state.inserted;
+        importSetChanged();
+    }
+    coverGrowth(state, base, bytes);
+    owner.armed = false;
+    rewatchRetired(state, std::move(unwatched));
+    return &placed->second;
+}
+
+const HostImport* importRunAt(const Context& context, HostImports& state, ImportRun run, bool joined, std::uint64_t address, const GuestAllocations::Lease& lease, std::uint64_t end, bool evict, ImportRequester requester, PreparedImport* prepare) {
     auto& counts = state.counts[static_cast<std::size_t>(requester)];
     const auto base = run.base;
     const auto bytes = run.bytes;
@@ -3003,7 +3245,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     const auto allowance = !freed && importRetireCredit.load(std::memory_order_relaxed) ? budget / 4 : 0;
     const bool immediate = freed || (allowance != 0 && retired + replaced <= allowance);
     const auto reserved = state.heapOwedBytes != 0 && requester != ImportRequester::Build && (base + bytes <= state.heapOwedBase || base >= state.heapOwedBase + state.heapOwedBytes) ? state.heapOwedBytes : 0;
-    const auto live = pinned - (immediate ? replaced : 0) + reserved;
+    const auto live = pinned + state.preparedBytes - (immediate ? replaced : 0) + reserved;
     auto ready = std::numeric_limits<std::uint64_t>::max();
     auto readyHeld = std::numeric_limits<std::uint64_t>::max();
     const bool label = requester == ImportRequester::Label;
@@ -3030,7 +3272,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         ++counts.refused;
         counts.refusedBytes += bytes;
         const auto remember = [&](std::uint64_t at, std::uint64_t size, GuestAllocations::Mapped ranges) {
-            if (!evict && !joined) state.refusals.insert_or_assign(std::pair{at, size}, ImportRefusal{at, size, std::move(ranges), pinned, budget});
+            if (!evict && !joined) state.refusals.insert_or_assign(std::pair{at, size}, ImportRefusal{at, size, std::move(ranges), pinned + state.preparedBytes, budget});
         };
         remember(base, bytes, GuestAllocations::Mapped(run.ranges.begin(), run.ranges.end()));
         if (!joined) oweGrowth(context, state, lease, base, bytes, GrowthBlock::Budget, budget);
@@ -3047,7 +3289,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
             std::fprintf(stderr, "[gpu] host import budget: %llu MiB pinned of %llu MiB (%s); %llu imports (%llu MiB) refused so far, %llu of them remembered, last 0x%llx+0x%llx by %s\n", static_cast<unsigned long long>(pinned >> 20u), static_cast<unsigned long long>(budget >> 20u), budgetSource(context, state, budget).c_str(), static_cast<unsigned long long>(refused), static_cast<unsigned long long>(refusedBytes >> 20u), static_cast<unsigned long long>(remembered), static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), ImportRequesterName(requester));
         }
         const auto room = budget + evictable > live ? budget + evictable - live : 0;
-        if (evict) state.evictingRefusals.insert_or_assign(std::pair{base, bytes}, EvictingRefusal{base, bytes, GuestAllocations::Mapped(run.ranges.begin(), run.ranges.end()), state.epoch, state.framesEnded, pinned, budget, room, importWindow.load(std::memory_order_relaxed), state.buildFloor, ready, readyHeld, joined, freed});
+        if (evict) state.evictingRefusals.insert_or_assign(std::pair{base, bytes}, EvictingRefusal{base, bytes, GuestAllocations::Mapped(run.ranges.begin(), run.ranges.end()), state.epoch, state.framesEnded, pinned + state.preparedBytes, budget, room, importWindow.load(std::memory_order_relaxed), state.buildFloor, ready, readyHeld, joined, freed});
         if (stepDown && containing != run.ranges.end() && room >= (*containing)->bytes) return importAllocation(context, state, address, lease, requester, end, evict, std::min(bytes / 2, room));
         if (containing != run.ranges.end() && run.ranges.size() > 1) remember((*containing)->address, (*containing)->bytes, GuestAllocations::Mapped{*containing});
         ++state.budgetRefusals;
@@ -3069,8 +3311,8 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         return nullptr;
     }
     if (!label && live + bytes > budget) retireLeastRecent(context, state, lease, live + bytes - budget, base, base + bytes);
-    ImportConstruction owner(context, base, bytes);
-    auto& entry = owner.entry;
+    auto owner = std::make_unique<ImportConstruction>(context, base, bytes);
+    auto& entry = owner->entry;
     entry.range = run.ranges.front();
     entry.ranges = std::move(run.ranges);
     entry.memoryBase = base;
@@ -3259,58 +3501,28 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         return failedImport();
     }
     if (requester == ImportRequester::ColorTarget && !GuestMemory::Watched(base, static_cast<std::size_t>(bytes))) return failedImport();
-    first = state.imports.lower_bound(base);
-    if (first != state.imports.begin() && std::prev(first)->second.base + std::prev(first)->second.bytes > base) --first;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
-    for (auto it = first; it != state.imports.end() && it->first < base + bytes;) {
-        const auto next = std::next(it);
-        noteRetiredUnwatched(unwatched, it->second, lease);
-        retireImport(context.device, state, it, lease);
-        it = next;
-    }
-    if (const auto held = !freed && immediate ? budgetedLive(state) : pinnedTotal(state); !label && held + bytes > budget) retireLeastRecent(context, state, lease, held + bytes - budget, base, base + bytes);
-    static std::uint64_t importedBytes = 0;
-    importedBytes += bytes;
-    static const bool trace = std::getenv("APS5_TRACE_HOST_IMPORT") != nullptr;
-    state.liveBytes += bytes;
-    if (label) {
-        entry.label = true;
-        state.labelBytes += bytes;
-    }
-    state.allocationFailures = 0;
-    ++counts.made;
-    counts.madeBytes += bytes;
-    if (!freed && immediate && pinned + reserved + bytes > budget) {
-        ++state.credited;
-        state.creditedBytes += bytes;
-    }
-    for (auto it = state.refusals.lower_bound({base, 0}); it != state.refusals.end() && it->first.first < base + bytes;) it = it->first.first + it->first.second <= base + bytes ? state.refusals.erase(it) : std::next(it);
-    if (trace) std::fprintf(stderr, "[gpu] host import of 0x%llx+0x%llx ok (%zu live, %.1f MiB live, %.1f MiB ever)%s by %s\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), state.imports.size() + 1, state.liveBytes / 1048576.0, importedBytes / 1048576.0, joined ? ", joined at bind" : "", ImportRequesterName(requester));
-    forgetTrapRefusals(state, [&](const auto& refusal) { return base <= refusal.first.first && refusal.first.first + refusal.first.second <= base + bytes; });
-    entry.joined = joined;
-    entry.lastUse = ++state.useCounter;
-    state.pendingImports.insert(base);
+    if (prepare != nullptr) {
+        prepare->owner = std::move(owner);
 #ifdef _WIN32
-    if (deferredSettles.load(std::memory_order_relaxed) && entry.alias == nullptr && settlesPrivateImports(context, state) && writable) {
-        if (entry.unwatched) {
-            state.pendingSettles.insert_or_assign(base, PendingSettle{});
-            state.settleWanted.push_back(base);
-        } else if (base % settleBlockBytes == 0 && bytes % settleBlockBytes == 0 && settled && !GuestMemory::Watched(base, static_cast<std::size_t>(bytes))) {
-            entry.unwatched = true;
-            state.pendingSettles.insert_or_assign(base, PendingSettle{SettlePhase::Settled, 0});
-            state.settleReady.push_back(base);
-        }
-    }
+        prepare->writable = writable;
+        prepare->settled = settled;
 #endif
-    const auto [placed, added] = state.imports.emplace(base, entry);
-    if (added) {
-        ++state.inserted;
-        importSetChanged();
+        return &prepare->owner->entry;
     }
-    coverGrowth(state, base, bytes);
-    owner.armed = false;
-    rewatchRetired(state, std::move(unwatched));
-    return &placed->second;
+    ImportPublish publish;
+    publish.requester = requester;
+    publish.joined = joined;
+    publish.label = label;
+    publish.freed = freed;
+    publish.immediate = immediate;
+    publish.pinned = pinned;
+    publish.reserved = reserved;
+    publish.budget = budget;
+#ifdef _WIN32
+    publish.writable = writable;
+    publish.settled = settled;
+#endif
+    return publishImport(context, state, *owner, lease, publish);
 }
 
 // The readable registered range containing [begin, end), or null.
@@ -3382,6 +3594,10 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         state.labelBytes = 0;
         state.failed.clear();
         state.failedJoins.clear();
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> joined;
+        for (const auto& [address, join] : state.prepared) noteRetiredUnwatched(joined, join->owner->entry, lease);
+        forgetPreparedJoins(state);
+        rewatchRetired(state, std::move(joined));
         state.failedBlocks.clear();
         state.refusals.clear();
         state.evictingRefusals.clear();
@@ -3509,7 +3725,7 @@ void promoteGrowth(const Context& context, HostImports& state, const GuestAlloca
     const auto budget = effectiveBudget(context, state);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> due;
     for (const auto& [begin, run] : state.growth) {
-        if (run.blocked == GrowthBlock::Untried || run.blocked == GrowthBlock::Held || (run.blocked == GrowthBlock::Budget && (budget > run.budget || pinnedTotal(state) < run.pinnedBytes))) due.emplace_back(begin, run.end);
+        if (run.blocked == GrowthBlock::Untried || run.blocked == GrowthBlock::Held || (run.blocked == GrowthBlock::Budget && (budget > run.budget || committedTotal(state) < run.pinnedBytes))) due.emplace_back(begin, run.end);
     }
     const auto owed = [&](std::uint64_t begin, std::uint64_t end) {
         const auto found = state.growth.find(begin);
@@ -5114,6 +5330,11 @@ bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
     bool synced = false;
     bool drained = false;
     bool retiredImport = false;
+    {
+        auto& imports = Imports();
+        std::lock_guard importsLock(imports.mutex);
+        if (!imports.prepared.empty() && dropPreparedJoinsOver(imports, address, static_cast<std::uint64_t>(address) + bytes)) retiredImport = true;
+    }
     bool droppedAddressSpace = false;
     // A range pinned only by the cached address space is released by dropping the cache's
     // reference: no GPU wait, no device lock (the mutating thread may be a driver thread holding
@@ -5454,9 +5675,10 @@ void ClearHostImports(VkDevice device, bool retiringDevice) {
     if (state.device != device) return;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
     GuestAllocations::Lease lease;
-    if (std::any_of(state.imports.begin(), state.imports.end(), [](const auto& import) { return import.second.unwatched; })) {
+    if (std::any_of(state.imports.begin(), state.imports.end(), [](const auto& import) { return import.second.unwatched; }) || std::any_of(state.prepared.begin(), state.prepared.end(), [](const auto& join) { return join.second->owner->entry.unwatched; })) {
         lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
         for (const auto& [address, entry] : state.imports) noteRetiredUnwatched(unwatched, entry, lease);
+        for (const auto& [address, join] : state.prepared) noteRetiredUnwatched(unwatched, join->owner->entry, lease);
     }
     for (const auto& [address, entry] : state.imports) {
         state.destroyBuffer(state.device, entry.buffer, nullptr);
@@ -5467,6 +5689,7 @@ void ClearHostImports(VkDevice device, bool retiringDevice) {
 #endif
     }
     state.imports.clear();
+    forgetPreparedJoins(state);
     rewatchRetired(state, std::move(unwatched));
     state.pendingImports.clear();
     state.growth.clear();
@@ -5999,6 +6222,8 @@ void ReportHostImports() {
     const auto counts = HostImportCounters();
     if (std::all_of(counts.requesters.begin(), counts.requesters.end(), [](const HostImportRequesterCounts& requested) { return requested.made == 0 && requested.refused == 0 && requested.failed == 0 && requested.deferredByHostStores == 0; })) return;
     std::fprintf(stderr, "[gpu] host imports at shutdown: %s\n", FormatHostImportCounts(counts).c_str());
+    const auto joins = PreparedJoinCounters();
+    if (joins.requested != 0 || joins.inPlace != 0) std::fprintf(stderr, "[gpu] joins at first use: %llu handed to the map import thread, %llu prepared there, %llu published, %llu dropped, %llu left to the next use; %llu made on the GPU lock\n", static_cast<unsigned long long>(joins.requested), static_cast<unsigned long long>(joins.prepared), static_cast<unsigned long long>(joins.published), static_cast<unsigned long long>(joins.dropped), static_cast<unsigned long long>(joins.declined), static_cast<unsigned long long>(joins.inPlace));
 }
 
 HostImportUse MeasureHostImportUse() {
@@ -6335,6 +6560,100 @@ bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& 
         }
     }
     return true;
+}
+
+PreparedJoinCounts PreparedJoinCounters() {
+    auto& state = Imports();
+    std::lock_guard lock(state.mutex);
+    return state.joinCounts;
+}
+
+void SetJoinPreparer(bool (*preparer)(std::uint64_t key, std::uint64_t begin, std::uint64_t end, bool straddling)) {
+    joinPreparer.store(preparer, std::memory_order_release);
+}
+
+void ForgetJoinRequests() {
+    auto& state = Imports();
+    std::lock_guard lock(state.mutex);
+    forgetPreparedJoins(state);
+}
+
+std::uint64_t PrepareJoinedImport(const Context& context, std::uint64_t key, std::uint64_t begin, std::uint64_t end, bool straddling) {
+#ifdef _WIN32
+    if (context.hostImportAlignment == 0) return 0;
+    ensurePinWaiter();
+    Require(!GuestMemory::GpuMutex().HeldByThisThread(), "a join is prepared without the GPU lock");
+    auto& state = Imports();
+    std::unique_lock lock(state.mutex);
+    const auto requested = state.joinRequests.find(key);
+    if (requested == state.joinRequests.end()) return 0;
+    auto request = std::move(requested->second);
+    state.joinRequests.erase(requested);
+    static const bool trace = std::getenv("APS5_TRACE_HOST_IMPORT") != nullptr;
+    const auto decline = [&](const char* reason) -> std::uint64_t {
+        if (trace) std::fprintf(stderr, "[gpu] join of 0x%llx+0x%llx left to its next use: %s\n", static_cast<unsigned long long>(request.base), static_cast<unsigned long long>(request.bytes), reason);
+        state.declinedJoins.insert_or_assign(key, std::move(request));
+        ++state.joinCounts.declined;
+        return 0;
+    };
+    const auto current = [&](GuestAllocations::Lease& lease) {
+        if (state.device != context.device || state.watchDevice != context.device) return ImportRun{};
+        lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+        auto widenedBegin = begin;
+        auto widenedEnd = end;
+        auto run = widenedJoinRun(state, lease, widenedBegin, widenedEnd, straddling);
+        if (run.ranges.empty() || !sameRun(request, run)) return ImportRun{};
+        if (const auto failed = state.failedJoins.find(run.base); failed != state.failedJoins.end() && sameRun(failed->second, run)) return ImportRun{};
+        if (const auto existing = state.imports.find(run.base); existing != state.imports.end() && sameRun(existing->second, run)) return ImportRun{};
+        if (const auto prepared = state.prepared.find(run.base); prepared != state.prepared.end() && sameRun(prepared->second->owner->entry, run)) return ImportRun{};
+        return run;
+    };
+    GuestAllocations::Lease lease;
+    auto run = current(lease);
+    if (run.ranges.empty()) {
+        if (trace) std::fprintf(stderr, "[gpu] join of 0x%llx+0x%llx not prepared: its run changed or is imported\n", static_cast<unsigned long long>(request.base), static_cast<unsigned long long>(request.bytes));
+        return 0;
+    }
+    lock.unlock();
+    const MapImportGate::ImportHold hold(MapImportGate::StripesOf(run.base, run.base + run.bytes));
+    lock.lock();
+    run = current(lease);
+    if (run.ranges.empty() || !hold.Covers(run.base, run.base + run.bytes)) return 0;
+    if (const auto* locked = joinNeedsGpuLock(context, state, run)) return decline(locked);
+    const auto base = run.base;
+    auto prepared = std::make_shared<PreparedImport>();
+    const auto* entry = importRunAt(context, state, std::move(run), true, begin, lease, end, false, ImportRequester::Join, prepared.get());
+    if (entry == nullptr || prepared->owner == nullptr || entry->base != base) return decline("the import was not made");
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
+    if (const auto stale = state.prepared.find(base); stale != state.prepared.end()) {
+        noteRetiredUnwatched(unwatched, stale->second->owner->entry, lease);
+        forgetPrepared(state, stale);
+        ++state.joinCounts.dropped;
+    }
+    state.preparedBytes += entry->bytes;
+    state.prepared.emplace(base, std::move(prepared));
+    ++state.joinCounts.prepared;
+    rewatchRetired(state, std::move(unwatched));
+    return base;
+#else
+    static_cast<void>(context);
+    static_cast<void>(key);
+    static_cast<void>(begin);
+    static_cast<void>(end);
+    static_cast<void>(straddling);
+    return 0;
+#endif
+}
+
+bool PublishPreparedJoin(const Context& context, std::uint64_t base) {
+    Require(GuestMemory::GpuMutex().HeldByThisThread(), "a prepared join is published under the GPU lock");
+    auto& state = Imports();
+    std::lock_guard lock(state.mutex);
+    if (state.prepared.find(base) == state.prepared.end()) return false;
+    const auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+    if (state.device == context.device && importsStale(context, state)) refreshImports(context, state, lease);
+    const auto found = state.prepared.find(base);
+    return found != state.prepared.end() && publishPrepared(context, state, found, lease) != nullptr;
 }
 
 bool RegisteredReadableCovers(std::uint64_t address, std::size_t bytes, std::vector<RegisteredPiece>* pieces) {

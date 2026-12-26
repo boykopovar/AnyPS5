@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cerrno>
 #include <condition_variable>
+#include <deque>
 #include <exception>
 #include <iterator>
 #include <mutex>
@@ -157,10 +158,119 @@ bool StackHoldsImport() {
     return frame >= low && frame < high && frame - low >= InlineImportStackBytes;
 }
 
+#ifdef _WIN32
+struct JoinRequest {
+    std::uint64_t key = 0;
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    bool straddling = false;
+};
+
+struct MapImportWorker {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<JoinRequest> queue;
+    std::thread thread;
+    bool busy = false;
+    bool stopping = false;
+    std::shared_ptr<VulkanDevice> (*device)() = nullptr;
+};
+
+MapImportWorker& mapImports() {
+    static auto* const worker = new MapImportWorker();
+    return *worker;
+}
+
+void prepareJoin(MapImportWorker& worker, const JoinRequest& entry) {
+    const auto begin = std::chrono::steady_clock::now();
+    auto prepared = begin;
+    std::uint64_t base = 0;
+    bool published = false;
+    try {
+        const auto current = worker.device();
+        if (current == nullptr) return;
+        base = current->PrepareJoinedImport(entry.key, entry.begin, entry.end, entry.straddling);
+        prepared = std::chrono::steady_clock::now();
+        if (base != 0) {
+            std::lock_guard gpuLock(GuestMemory::GpuMutex());
+            if (worker.device() == current) published = current->PublishJoinedImport(base);
+        }
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[gpu] join of host imports on the map import thread failed: %s\n", error.what());
+    }
+    if (auto* trace = PerformanceTrace::Recording() ? PerformanceTrace::Thread() : nullptr) {
+        trace->Add("MapImport", base != 0 ? "join prepared" : "join declined", begin, prepared);
+        if (base != 0) trace->Add("MapImport", published ? "join published" : "join dropped", prepared, std::chrono::steady_clock::now());
+    }
+}
+
+void runMapImports() {
+    if (PerformanceTrace::Configured()) PerformanceTrace::BindThread("map import", TraceThread::DefaultCapacity / 8);
+    auto& worker = mapImports();
+    std::unique_lock lock(worker.mutex);
+    for (;;) {
+        worker.changed.wait(lock, [&] { return worker.stopping || !worker.queue.empty(); });
+        if (worker.stopping) return;
+        const auto entry = std::move(worker.queue.front());
+        worker.queue.pop_front();
+        worker.busy = true;
+        lock.unlock();
+        prepareJoin(worker, entry);
+        lock.lock();
+        worker.busy = false;
+        worker.changed.notify_all();
+    }
+}
+
+bool queueJoin(std::uint64_t key, std::uint64_t begin, std::uint64_t end, bool straddling) {
+    auto& worker = mapImports();
+    {
+        std::lock_guard lock(worker.mutex);
+        if (worker.stopping) return false;
+        if (!worker.thread.joinable()) {
+            try {
+                worker.thread = Libc::StartHostThread(runMapImports);
+            } catch (const std::system_error& error) {
+                std::fprintf(stderr, "[gpu] no thread to prepare joins of host imports, joining at first use: %s\n", error.what());
+                return false;
+            }
+        }
+        worker.queue.push_back({key, begin, end, straddling});
+    }
+    worker.changed.notify_all();
+    return true;
+}
+
+void stopMapImports() {
+    require(!GuestMemory::GpuMutex().HeldByThisThread(), "the map import thread cannot be stopped under the GPU lock");
+    Graphics::SetJoinPreparer(nullptr);
+    auto& worker = mapImports();
+    std::thread thread;
+    {
+        std::lock_guard lock(worker.mutex);
+        worker.stopping = true;
+        worker.queue.clear();
+        thread = std::move(worker.thread);
+    }
+    worker.changed.notify_all();
+    if (thread.joinable()) thread.join();
+    Graphics::ForgetJoinRequests();
+}
+#endif
+
 }
 
 std::uint64_t Driver::GpuMapImportThreads() {
     return gpuMapImportThreads.load(std::memory_order_relaxed);
+}
+
+void Driver::DrainMapImports() {
+#ifdef _WIN32
+    require(!GuestMemory::GpuMutex().HeldByThisThread(), "the map imports cannot be drained under the GPU lock");
+    auto& worker = mapImports();
+    std::unique_lock lock(worker.mutex);
+    worker.changed.wait(lock, [&] { return worker.stopping || (worker.queue.empty() && !worker.busy); });
+#endif
 }
 
 Driver& Driver::Get() {
@@ -272,6 +382,9 @@ void Driver::stop() {
     StopWorkerSampler();
     CloseRegistrationPreparation();
     Graphics::StopPipelineLibraryWorker();
+#ifdef _WIN32
+    stopMapImports();
+#endif
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
     Graphics::ReportHostImports();
     device.Reset();
@@ -308,6 +421,10 @@ Driver::Driver() {
     }
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&GuestMemory::PrepareHostWrite);
     GuestArena::GuestArenaSetArmGate_nid_no_patch([] { return Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::ArmBlocks); });
+#ifdef _WIN32
+    mapImports().device = [] { return Driver::Get().device.Load(); };
+    Graphics::SetJoinPreparer(&queueJoin);
+#endif
     GuestAllocations::GuestAllocationsSetGpuMapObserver_nid_postfix([](const GuestAllocations::Mapped& ranges, std::uint64_t generation) {
         const auto import = [&] {
             try {
