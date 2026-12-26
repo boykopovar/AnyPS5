@@ -25,6 +25,7 @@ from collections import defaultdict
 from pathlib import Path
 import zlib
 
+from ab_split import open_log
 from performance_compare import unique_json_object
 from trace_digest import load_trace
 
@@ -257,7 +258,7 @@ def main():
             operations = _load_json_array(args.operations, "operations")
             result["synchronization"] = linked_operations(operations)
         if args.wait_log:
-            with args.wait_log.open(encoding="utf-8", errors="replace") as source:
+            with open_log(args.wait_log) as source:
                 result["hotspots"] = hotspots(source)
         if args.dot:
             with args.dot.open("x", encoding="utf-8") as output:

@@ -133,6 +133,30 @@ class DependencyTests(unittest.TestCase):
         line = "[waits] | read x3 0.1s (avg 12.1 ms, max 30 ms, 2 timeouts, tid 8)"
         self.assertEqual(subject.hotspots([line])[0]["timeouts"], 2)
 
+    def test_wait_log_encodings_are_read_or_refused(self):
+        import subprocess
+        import tempfile
+
+        line = "[waits] | read x3 0.1s (avg 12.1 ms, max 30 ms, 2 timeouts, tid 8)\r\n"
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / "trace.json"
+            trace.write_text("[]", encoding="utf-8")
+            log = Path(directory) / "waits.log"
+            command = [sys.executable, subject.__file__, str(trace), "--wait-log", str(log)]
+            for encoding in ("utf-8", "utf-8-sig"):
+                with self.subTest(encoding=encoding):
+                    log.write_bytes(line.encode(encoding))
+                    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout)["hotspots"],
+                                     [dict(site="read", calls=3, max_ms=30, timeouts=2, last_tid=8)])
+            log.write_bytes(line.encode("utf-16"))
+            result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=10)
+            self.assertEqual(result.returncode, 2, result.stdout)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("is UTF-16, as Windows PowerShell 5.1 writes", " ".join(result.stderr.split()))
+            self.assertNotIn("Traceback", result.stderr)
+
 
 class ClosedPipeTests(unittest.TestCase):
     def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
