@@ -18,6 +18,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
 #include "BindlessImageAbi.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "SpirvBackend/SpirvCullDistances.hpp"
 #include "SpirvBackend/SpirvVertexLayer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include <algorithm>
@@ -222,8 +223,8 @@ bool BarycentricPatches(const State& state, std::span<const CompiledShader> shad
     return !state.rectList && state.stages.path == ShaderPath::Vertex && std::any_of(shaders.begin(), shaders.end(), [](const CompiledShader& shader) { return shader.stage == ShaderRecompiler::ShaderStage::TessellationControl; });
 }
 
-bool ForwardsVertexLayer(const State& state, std::span<const CompiledShader> shaders) {
-    return state.rectList || BarycentricPatches(state, shaders);
+bool GeneratedAfterVertex(const State& state, std::span<const CompiledShader> shaders) {
+    return state.rectList || BarycentricPatches(state, shaders) || (state.stages.path == ShaderPath::Vertex && std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.stage == ShaderRecompiler::ShaderStage::Geometry; }));
 }
 
 bool FragmentInterlock(std::span<const CompiledShader> shaders) {
@@ -1072,7 +1073,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
     ValidateProvokingVertex(context, state, shaders);
     if (state.rectList) Require(context.tessellationShader && context.limits.maxTessellationPatchSize >= 4, "rect-list requires tessellation with four output control points");
     const bool barycentricPatches = BarycentricPatches(state, shaders);
-    const bool forwardsLayer = ForwardsVertexLayer(state, shaders);
+    const bool generatedAfterVertex = GeneratedAfterVertex(state, shaders);
     if (barycentricPatches) Require(context.tessellationShader && ((state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && (!state.primitiveRestart || !context.primitiveListRestart)) || state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP), "emulated barycentrics through tessellation require a triangle list or strip, with primitive restart in a list only on a device without VK_EXT_primitive_topology_list_restart");
     if (std::any_of(shaders.begin(), shaders.end(), [](const CompiledShader& shader) { return shader.stage == ShaderRecompiler::ShaderStage::Geometry; })) Require(context.geometryShader, "device does not support geometry shaders");
     if (state.stages.tessellation) {
@@ -1103,7 +1104,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             const auto& shader = *shaders[i].program;
             const bool fragment = shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment;
             const auto leased = shader.spirv.Words();
-            const auto patched = forwardsLayer && shaders[i].stage == ShaderRecompiler::ShaderStage::Vertex ? ShaderRecompiler::RelocateVertexLayerOutput(leased) : quantizeDepth16 && fragment ? QuantizeFragmentDepth16(shaders[i], leased) : maskAfterEarlyTests && fragment && !DeclaresEarlyFragmentTests(shader) ? WithEarlyFragmentTests(leased) : std::vector<std::uint32_t>{};
+            const auto patched = generatedAfterVertex && shaders[i].stage == ShaderRecompiler::ShaderStage::Vertex ? ShaderRecompiler::RelocateVertexOutputs(leased) : quantizeDepth16 && fragment ? QuantizeFragmentDepth16(shaders[i], leased) : maskAfterEarlyTests && fragment && !DeclaresEarlyFragmentTests(shader) ? WithEarlyFragmentTests(leased) : std::vector<std::uint32_t>{};
             const std::span<const std::uint32_t> words = patched.empty() ? std::span<const std::uint32_t>(leased) : std::span<const std::uint32_t>(patched);
             _modules[i] = CreateShaderModule(context, words.data(), words.size_bytes(), "vkCreateShaderModule graphics");
             (fragment ? shaderBytes.fragment : shaderBytes.preRasterization) += words.size_bytes();

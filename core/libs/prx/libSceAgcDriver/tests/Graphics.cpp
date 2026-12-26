@@ -47,6 +47,7 @@
 #include "prx/libc/include/GuestHeap.hpp"
 #include "ImageTableAbi.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
+#include "SpirvBackend/SpirvCullDistances.hpp"
 #include "SpirvBackend/SpirvVertexLayer.hpp"
 #include "AllocationCounter.hpp"
 #include <spirv/unified1/GLSL.std.450.h>
@@ -12568,6 +12569,17 @@ void barycentricEmulationTests() {
         narrow.tessellation = TessellationTargetLimits{32u, 16u, 128u, 120u, 4096u, 128u, 128u};
         expectFailure([&] { static_cast<void>(BuildBarycentricTessellationShaders(sparseVertex, sparse, narrow, 128u, 0u)); }, "exceeds device limits");
     }
+    {
+        constexpr std::uint32_t CullDistances = 3u;
+        constexpr std::uint32_t Passed = 8u;
+        auto culled = vertex;
+        culled.spirv = makeModule({.parameterOutput = true, .cullDistanceLength = CullDistances});
+        auto narrow = tessellationTarget;
+        narrow.tessellation = TessellationTargetLimits{32u, Passed + 4u * CullDistances, Passed, 120u, 4096u, Passed, 128u};
+        static_cast<void>(BuildBarycentricTessellationShaders(culled, fragment, narrow, 128u, 0u));
+        --narrow.tessellation->maxControlPerVertexInputComponents;
+        expectFailure([&] { static_cast<void>(BuildBarycentricTessellationShaders(culled, fragment, narrow, 128u, 0u)); }, "exceeds device limits");
+    }
     vertex.parameterExports.clear();
     expectFailure([&] { static_cast<void>(BuildBarycentricTessellationShaders(vertex, fragment, tessellationTarget, 128u, 0u)); }, "not exported by the vertex shader");
     expectFailure([&] { static_cast<void>(BuildBarycentricGeometryShader(vertex, fragment, target, limits)); }, "not exported by the vertex shader");
@@ -12947,6 +12959,24 @@ void vertexLayerRelocationTests() {
     expectFailure([&] { static_cast<void>(FindVertexLayerOutput(truncated)); }, "malformed");
 }
 
+void vertexCullDistanceRelocationTests() {
+    using namespace ShaderRecompiler;
+    constexpr std::uint32_t CullDistances = 3u;
+    Require(FindVertexCullDistances({}).count == 0u && RelocateVertexOutputs({}).empty(), "an empty vertex module was given cull distances");
+    const auto plain = makeModule({.parameterOutput = true});
+    Require(FindVertexCullDistances(plain).count == 0u && RelocateVertexOutputs(plain).empty(), "a vertex module without gl_CullDistance was relocated");
+    for (const auto [parameterLocation, layerOutput, expected] : {std::tuple{0u, false, 1u}, std::tuple{2u, false, 3u}, std::tuple{3u, false, 0u}, std::tuple{1u, true, 2u}, std::tuple{0u, true, 2u}}) {
+        const auto words = makeModule({.parameterOutput = true, .parameterLocation = parameterLocation, .cullDistanceLength = CullDistances, .layerOutput = layerOutput});
+        const auto cull = FindVertexCullDistances(words);
+        Require(cull.count == CullDistances && cull.location == expected, "the vertex cull distances were not given the first run of locations no other vertex output covers");
+        RecompileResult result;
+        result.spirv = RelocateVertexOutputs(words);
+        Require(result.spirv.size() == words.size() && VariableBuiltIns(result, spv::BuiltInCullDistance) == 0u && DecoratedLocation(result.spirv, words[cull.decoration + 1u]) == expected, "the relocated vertex cull distances are not a plain output at their location");
+        Require(VariableBuiltIns(result, spv::BuiltInLayer) == 0u, "the vertex gl_Layer stayed a built-in beside relocated cull distances");
+        if (layerOutput) Require(DecoratedLocation(result.spirv, FindVertexLayerOutput(words)->variable) == FindVertexLayerOutput(words)->location, "the relocated vertex gl_Layer lost its location beside cull distances");
+    }
+}
+
 void rectListTests() {
     using namespace ShaderRecompiler;
     using namespace AgcDriver::Graphics;
@@ -13048,6 +13078,33 @@ void rectListTests() {
             const auto layerLocations = entry.layer ? 1u : 0u;
             Require(LocatedVariables(rect.evaluation, spv::StorageClassOutput) == entry.kept && LocatedVariables(rect.evaluation, spv::StorageClassInput) == entry.kept + layerLocations && LocatedVariables(rect.control, spv::StorageClassOutput) == entry.kept + layerLocations, "the rect-list stages do not keep every parameter that fits the per-vertex components next to the position, the clip distances and a one-component layer");
         }
+    }
+    {
+        struct CullCase {
+            std::uint32_t cullDistances;
+            bool oneSource;
+            std::uint32_t parameters;
+            std::size_t kept;
+        };
+        RecompileResult culled;
+        for (const auto& entry : {CullCase{1, true, 31, 31}, CullCase{1, false, 30, 30}, CullCase{1, false, 31, 30}, CullCase{4, false, 28, 27}}) {
+            culled.spirv = makeModule({.parameterOutput = true, .cullDistanceLength = entry.cullDistances});
+            RecompileResult pixel;
+            pixel.spirv = makeModule({.fragment = true});
+            culled.parameterExports.clear();
+            for (std::uint32_t location = 0; location < entry.parameters; ++location) {
+                const std::uint32_t source = location == 0u || entry.oneSource ? 0u : location + entry.cullDistances;
+                culled.parameterExports.push_back(source);
+                pixel.fragmentParameters.push_back({location, source, false, false});
+            }
+            const auto rect = BuildRectListShaders(culled, pixel, target);
+            Require(LocatedVariables(rect.control, spv::StorageClassOutput) == entry.kept && LocatedVariables(rect.evaluation, spv::StorageClassInput) == entry.kept && LocatedVariables(rect.evaluation, spv::StorageClassOutput) == entry.kept, "the rect-list stages do not keep every parameter that fits, with the vertex cull distances counted as input locations of the control stage only");
+        }
+        auto narrow = target;
+        narrow.tessellation->maxControlPerVertexInputComponents = 4u * 5u;
+        static_cast<void>(BuildRectListShaders(culled, fragment, narrow));
+        --narrow.tessellation->maxControlPerVertexInputComponents;
+        expectFailure([&] { static_cast<void>(BuildRectListShaders(culled, fragment, narrow)); }, "device limits");
     }
     vertex.spirv = makeModule({.parameterOutput = true});
     fragment.spirv = makeModule({.fragment = true, .rectParameters = true});
@@ -19838,6 +19895,7 @@ int main(int argc, char** argv) {
         parallelCompareTests();
         pixelParameterSlotTests();
         vertexLayerRelocationTests();
+        vertexCullDistanceRelocationTests();
         rectListTests();
         quadListTests();
         floatControlsModeTests();
