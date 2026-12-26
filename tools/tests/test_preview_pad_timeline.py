@@ -17,6 +17,37 @@ DOCUMENT = {"version": 1, "events": [{"at_ms": 10, "hold_ms": 25, "buttons": ["c
 
 
 class TimelinePreviewTests(unittest.TestCase):
+    def test_button_names_are_optional_and_follow_button_order(self):
+        document = {"version": 1, "events": [
+            {"at_ms": 0, "hold_ms": 10, "buttons": ["cross", "r1"]},
+            {"at_ms": 20, "hold_ms": 10, "buttons": [], "left_stick": [255, 128]},
+        ]}
+        plain = preview_pad_timeline.preview(document)
+        named = preview_pad_timeline.preview(document, button_names=True)
+        self.assertNotIn("button_names", plain["events"][0])
+        self.assertEqual(named["events"][0]["button_names"], ["r1", "cross"])
+        self.assertEqual(named["events"][0]["buttons"], 0x4800)
+        self.assertEqual(named["events"][1]["button_names"], [])
+        self.assertEqual(named["events"][1]["left_stick"], [255, 128])
+
+    def test_button_names_cli_supports_json_and_text_without_changing_default(self):
+        document = {"version": 1, "events": [{"at_ms": 0, "hold_ms": 10, "buttons": ["cross", "r1"]}]}
+        with tempfile.TemporaryDirectory() as directory:
+            timeline = Path(directory) / "timeline.json"
+            timeline.write_text(json.dumps(document), encoding="utf-8")
+            default = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline)],
+                                     capture_output=True, text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(default.returncode, 0, default.stderr)
+            self.assertEqual(default.stdout.splitlines()[-1], "0 10 0x4800")
+            text = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), "--button-names"],
+                                  capture_output=True, text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(text.returncode, 0, text.stderr)
+            self.assertEqual(text.stdout.splitlines()[-1], "0 10 0x4800 [r1, cross]")
+            data = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), "--json", "--button-names"],
+                                  capture_output=True, text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(data.returncode, 0, data.stderr)
+            self.assertEqual(json.loads(data.stdout)["events"][0]["button_names"], ["r1", "cross"])
+
     def test_cli_accepts_utf8_bom_without_changing_input(self):
         with tempfile.TemporaryDirectory() as directory:
             timeline = Path(directory) / "timeline.json"
