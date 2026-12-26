@@ -2279,7 +2279,7 @@ void materializeTables(const IrResourcePlan& plan, ResourceSnapshot& snapshot) {
             auto& words = snapshot.buffers.at(i).dwords;
             std::fill(words.begin(), words.begin() + 4, 0u);
         }
-        const bool scalarOnly = buffer.scalar && !buffer.written && !buffer.atomic && !buffer.formatted && buffer.imageAlias == BufferResource::NoImageAlias
+        const bool scalarOnly = buffer.scalar && !buffer.formatted && buffer.imageAlias == BufferResource::NoImageAlias
             && std::none_of(plan.memoryInfo.begin(), plan.memoryInfo.end(), [i](const MemoryInfo& memory) { return memory.kind == ResourceKind::Buffer && memory.resource == i; });
         if (scalarOnly) {
             snapshot.buffers.at(i).dwords[1] &= ~0x40000000u;

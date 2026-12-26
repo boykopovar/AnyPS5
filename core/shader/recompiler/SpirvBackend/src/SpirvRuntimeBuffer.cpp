@@ -424,12 +424,42 @@ RuntimeAddress byteAddressWithContext(SpirvValueEmitContext& context, const Runt
     return {byte, inBounds};
 }
 
+struct ScalarBufferAddress {
+    std::uint32_t byte;
+    std::uint32_t wideByte;
+    std::uint32_t inBounds;
+};
+
+ScalarBufferAddress scalarBufferAddress(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t offset, std::uint32_t displacement, std::uint32_t bytes) {
+    auto& state = context.state;
+    if (std::ranges::find(state.supportedCapabilities, spv::CapabilityInt64) == state.supportedCapabilities.end()) context.Fail(instruction, "scalar buffer bounds require shaderInt64");
+    state.module.EmitCapability(spv::CapabilityInt64);
+    const auto u32 = TypeU32(state);
+    const auto u64 = TypeScalarU64(state);
+    const auto size = Select(state, u64, equal(state, resource.stride, ConstantU32(state, 0u)), Unary(state, spv::OpUConvert, u64, resource.records), Binary(state, spv::OpIMul, u64, Unary(state, spv::OpUConvert, u64, resource.stride), Unary(state, spv::OpUConvert, u64, resource.records)));
+    const auto address = EmitAddU32(state, offset, ConstantU32(state, displacement));
+    const auto noCarry = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), address, offset);
+    const auto byte = EmitAndConstant(state, address, ~3u);
+    const auto wideByte = Unary(state, spv::OpUConvert, u64, byte);
+    const auto large = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), size, BdaConstant(state, std::uint64_t{1u} << 32u));
+    const auto boundedSize = Select(state, u64, large, BdaConstant(state, std::uint64_t{1u} << 32u), size);
+    const auto limit = Unary(state, spv::OpUConvert, u32, Binary(state, spv::OpShiftRightLogical, u64, boundedSize, BdaConstant(state, 2u)));
+    const auto word = Binary(state, spv::OpShiftRightLogical, u32, byte, ConstantU32(state, 2u));
+    const auto lastWord = bytes > 4u ? EmitAddU32(state, word, ConstantU32(state, bytes / 4u - 1u)) : word;
+    const auto inBounds = both(state, noCarry, both(state, resource.valid, Binary(state, spv::OpULessThan, TypeBool(state), lastWord, limit)));
+    return {byte, wideByte, inBounds};
+}
+
 RuntimeAddress byteAddress(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t offset, std::uint32_t bytes) {
     return byteAddressWithContext(context, resource, prepareAddressContext(context, instruction, resource), offset, bytes);
 }
 
 RuntimeAddress addressWithContext(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, const RuntimeAddressContext& prepared, std::uint32_t componentOffset, std::uint32_t bytes) {
     auto& state = context.state;
+    if (const auto& memory = context.Memory(instruction); memory.kind == ResourceKind::ScalarBuffer) {
+        const auto scalar = scalarBufferAddress(context, instruction, resource, context.Arg(instruction, 2u), memory.offset + componentOffset, bytes);
+        return {memory.gpuDescriptor ? Binary(state, spv::OpIAdd, TypeScalarU64(state), resource.base, scalar.wideByte) : scalar.byte, scalar.inBounds};
+    }
     const auto baseOffset = resource.offset != 0u ? resource.offset : context.Arg(instruction, 2u);
     const auto addend = resource.offset != 0u ? componentOffset : context.Memory(instruction).offset + componentOffset;
     const auto offset = addend == 0u ? baseOffset : Binary(state, spv::OpIAdd, TypeU32(state), baseOffset, ConstantU32(state, addend));

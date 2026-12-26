@@ -38,6 +38,14 @@ bool scalarAtomicCompares(IrOpcode opcode) {
     }
 }
 
+IrValue& scalarMemoryCandidate(IrBuilder& ir, IrShaderStage stage) {
+    if (stage != IrShaderStage::Pixel) return ir.ConstantBool(true);
+    IrValue& zero = ir.Constant(0u);
+    IrValue& helper = ir.Emit(IrOpcode::GetBuiltin, IrOpcodeType(IrOpcode::GetBuiltin),
+                              {&ir.Constant(static_cast<std::uint32_t>(StageInputKind::HelperInvocation)), &zero});
+    return ir.IEqual(helper, zero);
+}
+
 }
 
 bool TranslationContext::sLoad(const RdnaInstruction& inst, bool raw) {
@@ -105,7 +113,12 @@ bool TranslationContext::sStore(const RdnaInstruction& inst, bool raw) {
 }
 
 bool TranslationContext::sAtomic(const RdnaInstruction& inst, bool raw, IrOpcode opcode) {
+    if (program.Resources().stage == IrShaderStage::TessellationControl) {
+        throw std::runtime_error("scalar memory atomics in a hull shader cannot elect one invocation per guest wave");
+    }
     const bool wide = IrOpcodeType(opcode) == IrType::U64;
+    program.Metadata().scalarMemoryAtomics = true;
+    program.Metadata().scalarMemoryAtomics64 |= wide;
     MemoryInfo memory = scalarMemoryInfoFromInstruction(inst, raw);
     memory.dataDwords = wide ? 2u : 1u;
     memory.componentCount = memory.dataDwords;
@@ -131,9 +144,11 @@ bool TranslationContext::sAtomic(const RdnaInstruction& inst, bool raw, IrOpcode
             comparator = &other.Value();
         }
     }
+    IrValue& candidate = scalarMemoryCandidate(ir, program.Resources().stage);
     const IrU32 lane(ir.Emit(IrOpcode::LaneId, IrType::U32, {}));
-    const IrU32 first(ir.Emit(IrOpcode::ReadFirstLane, IrType::U32, {&lane.Value(), &ir.ConstantBool(true)}));
-    IrValue& uniform = ir.IEqual(lane.Value(), first.Value());
+    const IrU32 first(ir.Emit(IrOpcode::ReadFirstLane, IrType::U32, {&lane.Value(), &candidate}));
+    IrValue& elected = ir.IEqual(lane.Value(), first.Value());
+    IrValue& uniform = program.Resources().stage == IrShaderStage::Pixel ? ir.LogicalAnd(candidate, elected) : elected;
     const MemoryFlags flags = addMemoryInfo(memory, inst.programCounter);
     IrValue* result = nullptr;
     if (raw) {
@@ -150,7 +165,7 @@ bool TranslationContext::sAtomic(const RdnaInstruction& inst, bool raw, IrOpcode
         }
     }
     if (inst.glc) {
-        IrValue& active = ir.ConstantBool(true);
+        IrValue& active = candidate;
         if (wide) {
             IrValue& low = ir.CompositeExtract(*result, 0u);
             IrValue& high = ir.CompositeExtract(*result, 1u);

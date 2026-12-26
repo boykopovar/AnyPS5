@@ -347,6 +347,9 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         state.nextWorkgroupOffset = LdsDwordCount(state) * 4u;
     }
     const bool int64Atomics = std::ranges::find(state.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityInt64Atomics)) != state.supportedCapabilities.end();
+    if (program.Metadata().scalarMemoryAtomics64 && !int64Atomics) {
+        FailProgram(program, "64-bit scalar memory atomics require shaderBufferInt64Atomics");
+    }
     if (!int64Atomics && state.requirements.bufferInt64Atomics && !state.requirements.bufferInt64AtomicsExact) {
         state.requirements.bufferInt64Atomics = false;
         state.requirements.bufferInt64AtomicsSplit = true;
@@ -395,6 +398,16 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.narrowReadFirstLaneExchange = target.narrowReadFirstLaneExchange && state.requirements.readFirstLane && !(faults && state.requirements.computeDerivatives) &&
         program.Resources().stage == IrShaderStage::Compute && (program.WaveSize() == 32u || program.WaveSize() == 64u) &&
         target.subgroupSize > 0u && target.subgroupSize < 32u && workgroupThreads > target.subgroupSize;
+    if (program.Metadata().scalarMemoryAtomics && !state.spannedWave) {
+        std::uint32_t guestLanes = program.WaveSize();
+        if (program.Resources().stage == IrShaderStage::Compute && workgroup != nullptr) {
+            const auto threads = std::max(workgroup->threadsNum[0], 1u) * std::max(workgroup->threadsNum[1], 1u) * std::max(workgroup->threadsNum[2], 1u);
+            guestLanes = std::min(guestLanes, threads);
+        }
+        if (guestLanes > state.hostSubgroupSize * state.laneCount) {
+            FailProgram(program, "scalar memory atomics cannot elect one invocation across this guest wave");
+        }
+    }
     state.narrowWave = program.Resources().stage == IrShaderStage::Compute && workgroup != nullptr && !state.spannedWave && state.laneCount == 1u && !state.requirements.computeDerivatives && !HostSubgroupSingleLane(state) && state.hostSubgroupSize < program.WaveSize() && (!state.requirements.readFirstLane || state.narrowReadFirstLaneExchange);
     if (state.narrowWave) state.requirements.subgroupLocalInvocationId = true;
     state.narrowWaveExchange = state.narrowWave && target.narrowWaveExchange && !faults && workgroupThreads > state.hostSubgroupSize && workgroupThreads <= program.WaveSize();
