@@ -1,6 +1,7 @@
 #include "VulkanTestDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
@@ -256,6 +257,19 @@ void Register(const std::uint32_t* code) {
     AgcDriverRegisterShader_nid_postfix(&header.shader);
 }
 
+int FirstUse() {
+    WarmUp();
+    const auto* code = CounterProgram(Main);
+    AgcDriver::ProfilePrint_nid_no_patch("[skipped-first-use] skip\n");
+    SkipUntilPrebuilt(code);
+    AgcDriver::ProfilePrint_nid_no_patch("[skipped-first-use] counted\n");
+    for (int run = 0; run < 2; ++run) RunIndirect(code, Counted, "a counted dispatch of the prebuilt pipeline");
+    AgcDriver::ProfilePrint_nid_no_patch("[skipped-first-use] end\n");
+    AgcDriver::ProfileOutput_nid_no_patch().Flush();
+    std::cout << "skipped dispatch prebuild test passed (first use): " << Describe(Prebuilds()) << '\n';
+    return 0;
+}
+
 int RegisteredWithCachedPlan() {
     WarmUp();
     const auto* code = CounterProgram(Registered);
@@ -364,6 +378,7 @@ int main(int argc, char** argv) {
         if (mode.empty() || mode == "--off") status = PrebuildBeforeUse(mode == "--off");
         else if (mode == "--before-device") status = BeforeDevice();
         else if (mode == "--registered") status = RegisteredWithCachedPlan();
+        else if (mode == "--first-use") status = FirstUse();
         else if (mode == "--journal-record") status = JournalRecord();
         else if (mode == "--journal-replay") status = JournalReplay();
         AgcDriverShutdown_nid_postfix();

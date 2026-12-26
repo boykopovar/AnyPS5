@@ -507,6 +507,8 @@ private:
     static std::chrono::microseconds labelIdleDeadline();
     static std::chrono::microseconds labelFlushBusyDeadline();
     static bool labelFlushDue();
+    static std::chrono::microseconds labelTrappedDeadline();
+    static bool pendingLabelDue(std::chrono::steady_clock::time_point now, std::chrono::microseconds deadline);
     static bool completionsPending();
     static bool reapEachPacket();
     static std::uint64_t batchCap();
