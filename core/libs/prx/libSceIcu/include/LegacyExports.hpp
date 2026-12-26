@@ -601,7 +601,6 @@ std::int32_t APS5_VABI uloc_getLineOrientation_nid_postfix(const char* localeId,
 int APS5_VABI _ZNK6icu_689LocaleKey13currentLocaleERNS_6LocaleE_nid_postfix();
 int APS5_VABI _ZNK6icu_687UVector12containsNoneERKS0__nid_postfix();
 int APS5_VABI _ZNK6icu_6823StringCharacterIterator17getDynamicClassIDEv_nid_postfix();
-int APS5_VABI ucnv_cbToUWriteUChars_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_LYLtEUxjh30_nid_no_patch();
 int APS5_VABI _ZN6icu_6813UnicodeStringC2EPKciNS0_10EInvariantE_nid_postfix();
 int APS5_VABI _ZNK6icu_6813UnicodeString17hasMoreChar32ThanEiii_nid_postfix();
@@ -941,7 +940,6 @@ int APS5_VABI _ZN6icu_6810ICUServiceD1Ev_nid_postfix();
 int APS5_VABI _ZN6icu_6814ResourceBundle13getNextStringER10UErrorCode_nid_postfix();
 int APS5_VABI _ZN6icu_6813UnicodeString7caseMapEijPNS_13BreakIteratorEPFiijS2_PDsiPKDsiPNS_5EditsER10UErrorCodeE_nid_postfix();
 int APS5_VABI _ZN6icu_6817DictionaryMatcheraSERKS0__nid_postfix();
-int APS5_VABI ucnv_cbToUWriteSub_nid_postfix();
 int APS5_VABI _ZNK6icu_6813UnicodeString13tempSubStringEii_nid_postfix();
 int APS5_VABI _ZN6icu_6822UCharCharacterIterator4lastEv_nid_postfix();
 int APS5_VABI uprv_parseCurrency_nid_postfix();
