@@ -438,9 +438,8 @@ extern "C" {
 extern FileStream* __stdoutp_nid_postfix;
 
 int APS5_VABI vswprintf_nid_postfix(char16_t* buffer, std::size_t size, const char16_t* format, VaList* args) {
-    if (buffer == nullptr && size != 0) { errno = 22; return -1; }
     const auto store = [buffer, size](const std::u16string& text) {
-        if (size == 0) return true;
+        if (size == 0 || (buffer == nullptr && (size == 1 || text.empty()))) return true;
         const std::size_t copied = text.size() < size - 1 ? text.size() : size - 1;
         const std::u16string stored = text.substr(0, copied);
         return GuestCopyOut_nid_no_patch(buffer, stored.c_str(), (copied + 1) * sizeof(char16_t));
@@ -450,7 +449,7 @@ int APS5_VABI vswprintf_nid_postfix(char16_t* buffer, std::size_t size, const ch
         if (!store(text)) { errno = 22; return -1; }
         return text.size() < size || text.empty() ? static_cast<int>(text.size()) : -1;
     } catch (const WideEncodingError& error) {
-        if (!store(error.partial)) { errno = 22; return -1; }
+        if ((buffer == nullptr && size != 0) || !store(error.partial)) { errno = 22; return -1; }
         if (error.invalidSequence) errno = 86;
         return -1;
     } catch (const GuestFaultError&) {
