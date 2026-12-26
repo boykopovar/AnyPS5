@@ -185,7 +185,8 @@ std::uint32_t TranslationContext::f32DenormalFlushFor(const RdnaInstruction& ins
         return 3u;
     case RdnaOpcode::VInterpP1F32:
     case RdnaOpcode::VInterpP2F32:
-        return floatMode.has_value() && (floatMode->floatMode & 3u) != 0u ? 3u : 0u;
+        if (floatMode.has_value() && (floatMode->floatMode & 3u) != 0u) return 3u;
+        return ExactF32Arithmetic() && !(float32FlushToZero && float32FlushDeclared) && !hostInterpolated(inst.source1.value) && (!floatMode.has_value() || ((floatMode->floatMode >> 4u) & 3u) == 0u) ? 3u : 0u;
     default:
         return 0u;
     }
