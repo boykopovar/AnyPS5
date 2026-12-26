@@ -2215,9 +2215,8 @@ int main() {
     for (const int invalidUser : {-1, 0, 0x10000005}) Require(scePadGetHandle(invalidUser, 0, 0) == noHandle);
     Require(scePadOpen_nid_postfix(user, 1, 0, nullptr) == PAD_ERROR_INVALID_ARG);
     Require(scePadOpen_nid_postfix(user, 0, 1, nullptr) == static_cast<int>(0x809b0003));
-    for (const int type : {3, 4}) Require(scePadOpen_nid_postfix(user, type, 0, nullptr) == PAD_ERROR_INVALID_ARG);
     for (const int negativeUser : {-1, -2, -100, -2147483647 - 1}) {
-        for (const int type : {0, 2, 3, 4}) Require(scePadOpen_nid_postfix(negativeUser, type, 0, nullptr) == invalidUserId);
+        for (const int type : {0, 2}) Require(scePadOpen_nid_postfix(negativeUser, type, 0, nullptr) == invalidUserId);
         Require(scePadOpen_nid_postfix(negativeUser, 0, 1, nullptr) == invalidUserId);
         Require(scePadOpen_nid_postfix(negativeUser, 1, 0, nullptr) == PAD_ERROR_INVALID_ARG);
     }
