@@ -33,6 +33,8 @@ struct Push {
     std::uint32_t iterations;
     std::uint32_t listMask;
     std::uint32_t pc;
+    std::uint32_t samplerClass;
+    std::array<std::uint32_t, 4> samplerWords;
 };
 
 struct BufferState {
@@ -141,7 +143,9 @@ inline void Dispatch(VkDescriptorSet heap, const Push& push, std::uint32_t group
         const auto record = order[(id * 7u) & push.listMask];
         std::array<std::uint32_t, Table::DescriptorWords> words{};
         std::copy_n(descriptors + static_cast<std::size_t>(record) * Table::DescriptorWords, Table::DescriptorWords, words.begin());
-        const auto key = Abi::MakeKey(words, interfaceId, 0u);
+        auto key = Abi::MakeKey(words, interfaceId, 0u);
+        key[Table::SamplerClassWord] = push.samplerClass;
+        std::copy(push.samplerWords.begin(), push.samplerWords.end(), key.begin() + Table::SamplerWord);
         const auto* table = reinterpret_cast<const std::uint32_t*>(static_cast<std::uint64_t>(header[Table::HeaderTableLow]) | (static_cast<std::uint64_t>(header[Table::HeaderTableHigh]) << 32u));
         const std::uint32_t* found = nullptr;
         for (std::uint32_t step = 0; step < Table::ProbeSteps && found == nullptr; ++step) {

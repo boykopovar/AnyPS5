@@ -1130,6 +1130,21 @@ void RunTextureFormatTests() {
     Require(BytesPerElement(146) == 8u, "format 146 must be eight bytes wide");
     Require(FindGuestTextureFormat(VK_FORMAT_D32_SFLOAT_S8_UINT, 8) == 146u, "format 146 must look up from D32_SFLOAT_S8_UINT");
     Require(ShaderRecompiler::SampledTextureNumericClass(ShaderRecompiler::IrBufferFormat::FormatX24_8_32Float) == ShaderRecompiler::IrTextureNumericClass::Float, "format 146 must sample as float");
+    struct PackedDepthStencil { std::uint32_t format; std::uint32_t bytes; VkFormat sampled; VkComponentSwizzle second; TextureRepack repack; };
+    for (const auto& packed : {
+        PackedDepthStencil{142u, 4u, VK_FORMAT_R32G32_UINT, VK_COMPONENT_SWIZZLE_G, TextureRepack::DepthStencilToUint},
+        PackedDepthStencil{143u, 4u, VK_FORMAT_R32G32_SFLOAT, VK_COMPONENT_SWIZZLE_G, TextureRepack::StencilDepthToFloat},
+        PackedDepthStencil{144u, 4u, VK_FORMAT_R32G32_UINT, VK_COMPONENT_SWIZZLE_G, TextureRepack::StencilDepthToUint},
+        PackedDepthStencil{145u, 8u, VK_FORMAT_R32_UINT, VK_COMPONENT_SWIZZLE_R, TextureRepack::Stencil32Stride},
+        PackedDepthStencil{146u, 8u, VK_FORMAT_R32_SFLOAT, VK_COMPONENT_SWIZZLE_R, TextureRepack::Depth32Stride},
+    }) {
+        const auto name = "format " + std::to_string(packed.format);
+        const bool integers = packed.sampled == VK_FORMAT_R32G32_UINT || packed.sampled == VK_FORMAT_R32_UINT;
+        Require(BytesPerElement(packed.format) == packed.bytes && IsUnpackedDepthStencilFormat(packed.format) && DepthStencilUnpackFor(packed.format) == packed.repack, name + " must be unpacked from its guest texels");
+        Require(SampledTextureFormat(Context{}, packed.format) == packed.sampled, name + " must sample through its unpacked host format");
+        Require(ShaderRecompiler::SampledTextureNumericClass(static_cast<ShaderRecompiler::IrBufferFormat>(packed.format)) == (integers ? ShaderRecompiler::IrTextureNumericClass::Uint : ShaderRecompiler::IrTextureNumericClass::Float), name + " samples as the wrong numeric class");
+        Require(TextureComponentChannel(packed.format, VK_COMPONENT_SWIZZLE_R) == VK_COMPONENT_SWIZZLE_R && TextureComponentChannel(packed.format, VK_COMPONENT_SWIZZLE_G) == packed.second && TextureComponentChannel(packed.format, VK_COMPONENT_SWIZZLE_B) == VK_COMPONENT_SWIZZLE_R && TextureComponentChannel(packed.format, VK_COMPONENT_SWIZZLE_A) == packed.second, name + " must repeat its channels");
+    }
 
     Require(ResolveTextureFormat(77) == VK_FORMAT_R32G32B32A32_SFLOAT, "format 77 must resolve to R32G32B32A32_SFLOAT");
     Require(BytesPerElement(77) == 16u, "format 77 must be sixteen bytes wide");
@@ -1163,7 +1178,7 @@ void RunTextureFormatTests() {
     reject([] { IsBlockCompressed(200); }, "unsupported guest texture format");
     for (const std::uint32_t format : {128u, 129u, 130u, 170u, 172u, 174u, 182u}) Require(IsSrgbTextureFormat(format), "guest format " + std::to_string(format) + " must be an sRGB texture format");
     for (const std::uint32_t format : {1u, 14u, 56u, 71u, 169u, 171u, 173u, 181u}) Require(!IsSrgbTextureFormat(format), "guest format " + std::to_string(format) + " must not be an sRGB texture format");
-    for (const std::uint32_t format : {7u, 11u, 13u, 20u, 22u, 28u, 36u, 50u, 51u, 55u, 62u, 70u, 74u, 75u, 77u, 132u, 133u, 135u, 141u, 175u, 179u}) Require(IgnoresForcedDegamma(format), "guest format " + std::to_string(format) + " must sample the same through FORCE_DEGAMMA");
+    for (const std::uint32_t format : {7u, 11u, 13u, 20u, 22u, 28u, 36u, 50u, 51u, 55u, 62u, 70u, 74u, 75u, 77u, 132u, 133u, 135u, 141u, 142u, 143u, 144u, 145u, 146u, 175u, 179u}) Require(IgnoresForcedDegamma(format), "guest format " + std::to_string(format) + " must sample the same through FORCE_DEGAMMA");
     for (const std::uint32_t format : {1u, 2u, 5u, 6u, 14u, 15u, 18u, 19u, 56u, 57u, 60u, 61u, 128u, 130u, 169u, 171u, 173u, 181u}) Require(!IgnoresForcedDegamma(format), "guest format " + std::to_string(format) + " must not sample the same through FORCE_DEGAMMA");
     convertedDccClearTests();
     singleDccKeysTests();

@@ -36,6 +36,7 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_ALIAS_VIEWS",
     "APS5_NO_TARGET_MEMO",
     "APS5_NO_TARGET_MEMO_OVERLAP_CACHE",
+    "APS5_NO_OWNED_DRAW_SNAPSHOTS",
     "APS5_ARM_BLOCKS",
     "APS5_NO_STAGE_POOL_REUSE",
     "APS5_INDEX_IN_PLACE_BEHIND_WRITER",
@@ -64,6 +65,7 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_HTILE_HIZ_AFTER_STATE",
     "APS5_NO_PARALLEL_TABLE_COMPARE",
     "APS5_NO_TABLE_COMPARE_SKIP",
+    "APS5_NO_JOIN_RETIRES_DIRECT_IMPORTS",
     "APS5_NO_RERESOLVE_COMPARE_AHEAD",
 };
 
@@ -90,6 +92,7 @@ struct SwitchValues {
             std::getenv("APS5_NO_ALIAS_VIEWS") != nullptr,
             std::getenv("APS5_NO_TARGET_MEMO") != nullptr,
             std::getenv("APS5_NO_TARGET_MEMO_OVERLAP_CACHE") != nullptr,
+            std::getenv("APS5_NO_OWNED_DRAW_SNAPSHOTS") != nullptr,
             std::getenv("APS5_ARM_BLOCKS") != nullptr,
             std::getenv("APS5_NO_STAGE_POOL_REUSE") != nullptr,
             std::getenv("APS5_INDEX_IN_PLACE_BEHIND_WRITER") != nullptr,
@@ -118,6 +121,7 @@ struct SwitchValues {
             std::getenv("APS5_NO_HTILE_HIZ_AFTER_STATE") != nullptr,
             std::getenv("APS5_NO_PARALLEL_TABLE_COMPARE") != nullptr,
             std::getenv("APS5_NO_TABLE_COMPARE_SKIP") != nullptr,
+            std::getenv("APS5_NO_JOIN_RETIRES_DIRECT_IMPORTS") != nullptr,
             std::getenv("APS5_NO_RERESOLVE_COMPARE_AHEAD") != nullptr,
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
