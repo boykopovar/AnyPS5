@@ -749,14 +749,19 @@ void PageLoader::didReachLayoutMilestone() {
 
 void PageLoader::didFinishLoad(const Load& load) {
     const auto frame = page.mainFrame;
+    const auto tellClient = [&] {
+        if (loaderClient) callLoaderClient(&WKPageLoaderClientV0::didFinishLoadForFrame, frame);
+        else callNavigationClient(&WKPageNavigationClientV0::didFinishNavigation, load);
+    };
+    const bool tellsClientInTransaction = ProgramWebKitVersion() == WebKitVersion::V610;
     {
         const PageLoadState::Transaction transaction(pageLoadState);
         pageLoadState.DidFinishLoad();
         frame->loadState = kFrameFinished;
         pageLoadState.CommitChanges();
+        if (tellsClientInTransaction) tellClient();
     }
-    if (loaderClient) callLoaderClient(&WKPageLoaderClientV0::didFinishLoadForFrame, frame);
-    else callNavigationClient(&WKPageNavigationClientV0::didFinishNavigation, load);
+    if (!tellsClientInTransaction) tellClient();
 }
 
 void PageLoader::didReceiveTitle(const std::u16string& title) {
@@ -812,12 +817,14 @@ void PageLoader::webPageLoadSubstituteData(const Load& load) {
     documentLoad = load;
     if (load->usesNetwork && load->isEmpty) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     post([load](PageLoader& loader) { loader.didCommitLoad(load); });
+    const bool tellsTitleWhileParsing = ProgramWebKitVersion() == WebKitVersion::V610;
+    if (load->title && tellsTitleWhileParsing) webPageUpdateTitle(load);
     if (load->usesNetwork && !load->isEmpty) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     post([load](PageLoader& loader) { loader.didFinishDocumentLoad(load); });
     post(&PageLoader::didReachLayoutMilestone);
     post(&PageLoader::didFinishProgress);
     post([load](PageLoader& loader) { loader.didFinishLoad(load); });
-    if (load->title) post([load](PageLoader& loader) { loader.webPageUpdateTitle(load); });
+    if (load->title && !tellsTitleWhileParsing) post([load](PageLoader& loader) { loader.webPageUpdateTitle(load); });
 }
 
 void PageLoader::webPageUpdateTitle(const Load& load) {

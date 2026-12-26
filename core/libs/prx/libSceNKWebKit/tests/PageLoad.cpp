@@ -2033,6 +2033,25 @@ void TestProgramOfWebKit610() {
         RequireEvents(scene, "");
     }
     {
+        const std::string titleWhileParsing = "\n. wSec dSec\nstart\n. wNet dNet wCert dCert\ncommit\n. wTitle dTitle wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish";
+        Scene scene("title and end of a load in a program of WebKit 610");
+        scene.hooks[Commit] = [](Scene& at) { Require(Quoted(Owned(WKPageCopyTitle(at.page))) == "''"); };
+        scene.hooks[Parsed] = [](Scene& at) { Require(Quoted(Owned(WKPageCopyTitle(at.page))) == "'x'"); };
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        RequireEvents(scene, kLoadCall + titleWhileParsing);
+        scene.hooks[Finish] = [](Scene& at) {
+            at.Load("<title>y</title>", "https://example.test/2");
+            Require(at.events.ends_with("\nfinish"));
+            Require(PageText(at.page).starts_with("active 'H/a'"));
+        };
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        const auto events = scene.TakeEvents();
+        Require(events.find("\nfinish\n. wLoad wAct wProg dProg dAct dLoad\nstart") != std::string::npos);
+        Require(PageText(scene.page).starts_with("active 'H/2'"));
+    }
+    {
         EndedPages pages("the process of the last page ends at once");
         auto& [first, second, third] = pages;
         first.stateHooks[ProcessesSwapped] = [](Scene& at) { WKPageClose(at.page); };
