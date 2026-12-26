@@ -204,6 +204,41 @@ void DrawPatternedPlane(AgcDriver::VulkanDevice& device, const DepthFastClearHar
     Require(cleared == whole, std::to_string(cleared) + " samples" + what + " hold the HTILE clear of both after a draw into the slice that wrote no depth, expected " + std::to_string(whole));
 }
 
+void DrawBeforeRewatch(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, bool stencil) {
+    constexpr std::size_t texels = static_cast<std::size_t>(Width) * Height;
+    auto* depth = static_cast<float*>(AllocateWatched(Block));
+    auto* stencils = static_cast<std::uint8_t*>(AllocateWatched(Block));
+    const auto address = [](const void* plane) { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(plane)); };
+    const Surface target{address(depth), address(stencils), 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, any.swizzle};
+    const auto begin = stencil ? target.stencil : target.depth;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> watchedAgain{{{begin, begin + Block}}};
+    const auto reader = Compile(device, reinterpret_cast<const void*>(begin));
+    const auto name = std::string(stencil ? "stencil" : "depth");
+    const auto draw = [&](std::uint8_t value) {
+        DepthFastClearHarness::DrawOptions options{.depthTest = !stencil, .depthWrite = !stencil, .depthCompare = VK_COMPARE_OP_ALWAYS, .stencilTest = stencil};
+        options.stencil = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS, 0xffu, 0xffu, value};
+        options.minDepth = options.maxDepth = static_cast<float>(value) / 4.0f;
+        Require(Draw(device, shaders, target, options) == Covered, "a " + name + " draw before its memory is watched again did not cover the target");
+    };
+    const auto expect = [&](std::uint8_t value, std::size_t count, const char* what) {
+        Draw(device, reader, any, {.depthTest = false});
+        const auto held = stencil ? static_cast<std::size_t>(std::count(stencils, stencils + Block, value)) : Holding({depth, Block / sizeof(float)}, static_cast<float>(value) / 4.0f);
+        Require(held == count, std::to_string(held) + " texels of a " + name + " plane hold " + what + ", expected " + std::to_string(count));
+    };
+    draw(2u);
+    expect(2u, texels, "the first draw");
+    draw(1u);
+    AgcDriver::GuestMemory::Rewatch(watchedAgain);
+    expect(1u, texels, "the draw before the memory was watched again");
+    AgcDriver::GuestMemory::Unwatch(begin, Block);
+    draw(2u);
+    if (stencil) std::fill_n(stencils, Block, std::uint8_t{3});
+    else std::fill_n(depth, Block / sizeof(float), 0.75f);
+    AgcDriver::GuestMemory::Rewatch(watchedAgain);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    expect(3u, stencil ? Block : Block / sizeof(float), "what the CPU wrote before the memory was watched again");
+}
+
 void DrawBlendKeepingMemory(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& compiled, std::uint64_t address) {
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
         {ShaderRecompiler::ShaderStage::Vertex, &compiled.vertex, 0},
@@ -290,6 +325,8 @@ int main() {
                 DrawPatternedPlane(*device, shaders, depth, slice, sliceXor, sharesHtile);
             }
         }
+
+        for (const bool stencil : {false, true}) DrawBeforeRewatch(*device, shaders, depth, stencil);
 
         if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(address, Block)) {
             std::puts("guest memory is not write-watched here: a buffer write into the depth plane is not exercised");

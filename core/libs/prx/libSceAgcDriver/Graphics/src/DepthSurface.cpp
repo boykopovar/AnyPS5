@@ -1716,7 +1716,8 @@ public:
     bool StencilWrittenInMemory() const {
         if (target.stencilAddress == 0) return false;
         GuestMemory::CollectWrites(target.stencilAddress, static_cast<std::size_t>(stencilBytes()));
-        return GuestMemory::WrittenSince(target.stencilAddress, static_cast<std::size_t>(stencilBytes()), stencilMemory);
+        const auto bytes = static_cast<std::size_t>(stencilBytes());
+        return GuestMemory::WrittenSince(target.stencilAddress, bytes, stencilMemory) && !GuestMemory::OnlyRewatchedSince(target.stencilAddress, bytes, stencilMemory);
     }
 
     void NoteMemory() {
@@ -2150,13 +2151,17 @@ public:
             if (changed.empty()) changed.assign(unitGeneration.size(), false);
             changed[unit] = true;
         };
+        const auto writtenSince = [&](std::uint64_t address, std::size_t length, std::uint64_t since) {
+            if (!GuestMemory::WrittenSince(address, length, since)) return false;
+            return !GuestMemory::OnlyRewatchedSince(address, length, since) || !snapshotHolds(address, length);
+        };
         if (collected == 0u) {
             for (std::size_t unit = 0; unit < unitGeneration.size(); ++unit) {
                 const auto offset = unit * unitBytes;
                 const auto address = resource.baseAddress + offset;
                 const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(unitBytes, bytes - offset));
                 if (GuestMemory::CollectWritesUncached(address, length) != 0u) {
-                    if (unitGeneration[unit] != 0u && GuestMemory::WrittenSince(address, length, unitGeneration[unit])) mark(unit);
+                    if (unitGeneration[unit] != 0u && writtenSince(address, length, unitGeneration[unit])) mark(unit);
                     continue;
                 }
                 if (unitGeneration[unit] != 0u && GuestMemory::OverwrittenAllSince_nid_no_patch(address, length, unitGeneration[unit])) {
@@ -2167,20 +2172,21 @@ public:
                 for (std::size_t page = 0; page < length;) {
                     const auto pageAddress = address + page;
                     const auto pageLength = static_cast<std::size_t>(std::min<std::uint64_t>(length - page, pageBytes - pageAddress % pageBytes));
-                    if (GuestMemory::CollectWritesUncached(pageAddress, pageLength) != 0u && unitGeneration[unit] != 0u && GuestMemory::WrittenSince(pageAddress, pageLength, unitGeneration[unit])) mark(unit);
+                    if (GuestMemory::CollectWritesUncached(pageAddress, pageLength) != 0u && unitGeneration[unit] != 0u && writtenSince(pageAddress, pageLength, unitGeneration[unit])) mark(unit);
                     page += pageLength;
                 }
             }
             generation = GuestMemory::TrackerGeneration();
         } else if (unitGeneration.size() == 1u) {
-            if (GuestMemory::WrittenSince(resource.baseAddress, bytes, unitGeneration[0])) mark(0);
+            if (writtenSince(resource.baseAddress, bytes, unitGeneration[0])) mark(0);
         } else {
             const auto oldest = *std::min_element(unitGeneration.begin(), unitGeneration.end());
             if (oldest == 0u || GuestMemory::WrittenSince(resource.baseAddress, bytes, oldest)) {
                 std::vector<std::uint8_t> stamped(unitGeneration.size(), GuestMemory::BlockUnchanged);
                 if (GuestMemory::ChangedBlocks(resource.baseAddress, bytes, unitGeneration, stamped)) {
                     for (std::size_t unit = 0; unit < stamped.size(); ++unit) {
-                        if (unitGeneration[unit] != 0u && stamped[unit] == GuestMemory::BlockWritten) mark(unit);
+                        const auto offset = unit * unitBytes;
+                        if (unitGeneration[unit] != 0u && stamped[unit] == GuestMemory::BlockWritten && writtenSince(resource.baseAddress + offset, static_cast<std::size_t>(std::min<std::uint64_t>(unitBytes, bytes - offset)), unitGeneration[unit])) mark(unit);
                     }
                 }
             }
@@ -2226,6 +2232,7 @@ public:
         if ((unloadedPlanes & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) {
             changed.assign(unitGeneration.size(), true);
             observed.resize(static_cast<std::size_t>(planeBytes));
+            GuestMemory::FlushGpuWrites(resource.baseAddress, observed.size());
             GuestMemory::ReadCommittedCheckedUnsynced(resource.baseAddress, observed);
         }
         // The registry generation moves on every mapping mutation, so an unchanged value means every recorded backing is still current. Read it before the lookups: a mutation racing them leaves the stored value old and the next sync refreshes again.
@@ -2300,9 +2307,7 @@ public:
         GuestMemory::CollectWrites(resource.baseAddress, bytes);
         const auto generation = GuestMemory::TrackerGeneration();
         const auto previouslyUnloaded = unloadedPlanes;
-        const bool changed = (unloadedPlanes & VK_IMAGE_ASPECT_STENCIL_BIT) != 0 || (GuestMemory::Watched(resource.baseAddress, bytes) ?
-            stencilGeneration != 0u && GuestMemory::WrittenSince(resource.baseAddress, bytes, stencilGeneration) :
-            stencilBaseline.size() == bytes && !GuestMemory::EqualsCommittedUnsynced(resource.baseAddress, stencilBaseline));
+        const bool changed = (unloadedPlanes & VK_IMAGE_ASPECT_STENCIL_BIT) != 0 || StencilWrittenSinceBaseline(resource.baseAddress, bytes);
         unloadedPlanes &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
         const auto previousGeneration = stencilGeneration;
         stencilGeneration = generation;
@@ -2341,6 +2346,17 @@ public:
         stencilMirror.storage->MarkWholeWritten();
         stencilStale = false;
         return stencilMirror.storage;
+    }
+
+    bool StencilWrittenSinceBaseline(std::uint64_t begin, std::size_t bytes) {
+        const bool compared = stencilBaseline.size() == bytes;
+        if (GuestMemory::Watched(begin, bytes)) {
+            if (stencilGeneration == 0u || !GuestMemory::WrittenSince(begin, bytes, stencilGeneration)) return false;
+            if (!compared || !GuestMemory::OnlyRewatchedSince(begin, bytes, stencilGeneration)) return true;
+            Syncing guard{syncing};
+            GuestMemory::FlushGpuWrites(begin, bytes);
+        }
+        return compared && !GuestMemory::EqualsCommittedUnsynced(begin, stencilBaseline);
     }
 
     void NoteStencilStored(std::uint64_t generation) {
@@ -2580,6 +2596,12 @@ private:
     bool awaitGuestSnapshot() {
         const auto writes = guestSnapshot->writeBacks;
         return !writes || writes->Await();
+    }
+
+    bool snapshotHolds(std::uint64_t address, std::size_t bytes) {
+        GuestMemory::FlushGpuWrites(address, bytes);
+        Require(awaitGuestSnapshot(), "depth memory cannot be compared during its write-back completion");
+        return GuestMemory::EqualsCommittedUnsynced(address, std::span<const std::byte>(guestSnapshot->bytes).subspan(static_cast<std::size_t>(address - target.address), bytes));
     }
 
     void commitGuestSnapshot(const std::vector<bool>& units, std::span<const std::byte> bytes) {
@@ -5135,12 +5157,9 @@ void settleUntouchedPages(DepthSurface& surface) {
     surface.settledZeroMarks = marks;
 }
 
-bool stencilWrittenSinceBaseline(const DepthSurface& surface, std::uint64_t begin, std::size_t bytes) {
-    if (GuestMemory::Watched(begin, bytes)) {
-        GuestMemory::CollectWritesUncached(begin, bytes);
-        return surface.stencilGeneration != 0u && GuestMemory::WrittenSince(begin, bytes, surface.stencilGeneration);
-    }
-    return surface.stencilBaseline.size() == bytes && !GuestMemory::EqualsCommittedUnsynced(begin, surface.stencilBaseline);
+bool stencilWrittenSinceBaseline(DepthSurface& surface, std::uint64_t begin, std::size_t bytes) {
+    if (GuestMemory::Watched(begin, bytes)) GuestMemory::CollectWritesUncached(begin, bytes);
+    return surface.StencilWrittenSinceBaseline(begin, bytes);
 }
 
 void storeStaleStencil(DepthSurface& surface) {
