@@ -37,9 +37,13 @@ bool Enabled() {
 }
 
 void Sleep(std::uint64_t nanos) {
+    Sleep(nanos, nanos);
+}
+
+void Sleep(std::uint64_t nanos, std::uint64_t requestedNanos) {
     ThreadState& state = State();
     bool woken = false;
-    if (nanos != 0 && nanos <= MAX_WAKEABLE_NANOS && !state.sleeping && Enabled()) {
+    if (nanos != 0 && requestedNanos <= MAX_WAKEABLE_NANOS && !state.sleeping && Enabled()) {
         const bool run = TimedWait::NowNanos() - state.lastSleepEndNanos < nanos;
         if (!run) state.earlyWakes = 0;
         const bool submitted = std::exchange(state.submitted, false);

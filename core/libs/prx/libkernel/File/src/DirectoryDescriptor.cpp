@@ -5,6 +5,7 @@
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
+#include "prx/libc/include/GuestFileName.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 
@@ -245,7 +246,7 @@ void Load(DirectoryState& state, int fd) {
         errno = savedErrno;
         for (const auto& entryPath : ListDirectoryEntries(hostPath)) {
             const auto utf8Name = entryPath.filename().u8string();
-            const std::string name(reinterpret_cast<const char*>(utf8Name.data()), utf8Name.size());
+            const auto name = GuestFileName::FromHost(std::string(utf8Name.begin(), utf8Name.end()));
             FileStat entryStatus{};
             if (!File::FillLinkStat(entryPath, &entryStatus)) {
                 if (errno == ENOENT) continue;

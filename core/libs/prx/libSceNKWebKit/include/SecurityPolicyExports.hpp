@@ -14,6 +14,7 @@ enum LocalLoadPolicy {
 
 static_assert(sizeof(LocalLoadPolicy) == 4);
 
+NKWebKit::WtfAbi::String SecurityPolicyReferrerToOriginString(const NKWebKit::WtfAbi::String& referrer);
 bool SecurityPolicyRestrictAccessToLocal();
 bool SecurityPolicyAllowSubstituteDataAccessToLocal();
 bool SecurityPolicyIsAccessAllowed(const SecurityOrigin& activeOrigin, const SecurityOrigin& targetOrigin);

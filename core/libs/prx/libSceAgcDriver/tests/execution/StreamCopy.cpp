@@ -88,7 +88,7 @@ void MatchTests() {
     Require(!StreamCopyRange(UserData(Source.data(), 512, Destination.data() + 1, 512), 4), "a destination not aligned to 16 bytes was taken");
 }
 
-std::vector<std::uint32_t> Commands(const std::vector<std::uint32_t>& data, std::uint32_t groups) {
+std::vector<std::uint32_t> Commands(const std::vector<std::uint32_t>& data, std::uint32_t launch, bool threads) {
     std::vector<std::uint32_t> words;
     const auto registers = [&](std::uint32_t first, std::span<const std::uint32_t> values) {
         words.push_back(0xc0007600u | (static_cast<std::uint32_t>(values.size()) << 16u));
@@ -103,7 +103,7 @@ std::vector<std::uint32_t> Commands(const std::vector<std::uint32_t>& data, std:
     const std::array<std::uint32_t, 1> resource{(static_cast<std::uint32_t>(data.size()) << 1u) | (1u << 7u)};
     registers(0x213, resource);
     registers(0x240, data);
-    words.insert(words.end(), {0xc0031500u, groups, 1, 1, 0x41u});
+    words.insert(words.end(), {0xc0031500u, launch, 1, 1, threads ? 0x61u : 0x41u});
     return words;
 }
 
@@ -117,19 +117,23 @@ void ExecuteTests() {
     using AgcDriver::DriverDetail::CopyShape;
     struct Case {
         const char* name;
-        std::uint32_t groups, sourceRecords, destinationRecords, sourceOffset, destinationOffset;
+        std::uint32_t launch;
+        bool threads;
+        std::uint32_t sourceRecords, destinationRecords, sourceOffset, destinationOffset;
         bool hle;
     };
-    constexpr std::array<Case, 9> cases{{
-        {"4 groups", 4, 512, 512, 0, 0, true},
-        {"16 groups", 16, 2048, 2048, 0, 0, true},
-        {"destination records below the launch", 4, 512, 300, 0, 0, true},
-        {"records above the launch", 4, 600, 600, 0, 0, true},
-        {"source records below the copy", 4, 400, 512, 0, 0, false},
-        {"0 destination records", 4, 512, 0, 0, 0, false},
-        {"above 16 MiB", LargeGroups, LargeGroups * 128u, LargeGroups * 128u, 0, 0, false},
-        {"source not aligned to 16 bytes", 4, 512, 512, 1, 0, false},
-        {"destination not aligned to 16 bytes", 4, 512, 512, 0, 1, false},
+    constexpr std::array<Case, 11> cases{{
+        {"4 groups", 4, false, 512, 512, 0, 0, true},
+        {"16 groups", 16, false, 2048, 2048, 0, 0, true},
+        {"destination records below the launch", 4, false, 512, 300, 0, 0, true},
+        {"records above the launch", 4, false, 600, 600, 0, 0, true},
+        {"source records below the copy", 4, false, 400, 512, 0, 0, false},
+        {"0 destination records", 4, false, 512, 0, 0, 0, false},
+        {"above 16 MiB", LargeGroups, false, LargeGroups * 128u, LargeGroups * 128u, 0, 0, false},
+        {"source not aligned to 16 bytes", 4, false, 512, 512, 1, 0, false},
+        {"destination not aligned to 16 bytes", 4, false, 512, 512, 0, 1, false},
+        {"256 threads", 256, true, 512, 512, 0, 0, true},
+        {"partial last group", 100, true, 512, 512, 0, 0, false},
     }};
     const bool hleEnabled = std::getenv("APS5_NO_COPY_HLE") == nullptr;
     for (const auto& item : cases) {
@@ -138,7 +142,7 @@ void ExecuteTests() {
         Destination.fill(Untouched);
         const auto taken = Taken();
         const auto refused = copyPathCounts[CopyShape].load();
-        const auto words = Commands(UserData(Source.data() + item.sourceOffset, item.sourceRecords, Destination.data() + item.destinationOffset, item.destinationRecords), item.groups);
+        const auto words = Commands(UserData(Source.data() + item.sourceOffset, item.sourceRecords, Destination.data() + item.destinationOffset, item.destinationRecords), item.launch, item.threads);
         Packet packet{const_cast<std::uint32_t*>(words.data()), static_cast<std::uint32_t>(words.size()), 0, {}};
         AgcDriver::Submit(&packet, 0);
         AgcDriverWaitIdle_nid_postfix();
@@ -146,10 +150,11 @@ void ExecuteTests() {
         const std::string where = std::string(" (") + item.name + ")";
         Require(Taken() - taken == (hle ? 1u : 0u), (hle ? "the copy did not take the HLE path" : "the copy took the HLE path") + where);
         Require(copyPathCounts[CopyShape].load() - refused == (hle || !hleEnabled ? 0u : 1u), (hle ? "the copy was refused for its shape" : "the copy was not refused for its shape") + where);
-        const auto elements = std::min(item.groups * 128u, item.destinationRecords);
+        const auto threads = item.threads ? item.launch : item.launch * 64u;
         for (std::size_t i = 0; i < Destination.size(); ++i) {
-            const bool inside = i >= item.destinationOffset && (i - item.destinationOffset) / 4u < elements;
             const auto element = (i - item.destinationOffset) / 4u;
+            const auto thread = element / 128u * 64u + element % 64u;
+            const bool inside = i >= item.destinationOffset && element < item.destinationRecords && thread < threads;
             const auto expected = !inside ? Untouched : element < item.sourceRecords ? Source[item.sourceOffset + i - item.destinationOffset] : 0u;
             Require(Destination[i] == expected, "stream copy mismatch at word " + std::to_string(i) + where + ": got " + std::to_string(Destination[i]) + ", expected " + std::to_string(expected));
         }

@@ -98,7 +98,7 @@ private:
     std::size_t count = 0;
 };
 
-bool equivalentValueImpl(const IrResourcePlan& program, const IrValue* left, const IrValue* right, VisitedPairs& visited) {
+bool equivalentValueImpl(const IrResourcePlan& program, const IrValue* left, const IrValue* right, VisitedPairs& visited, RuntimeReadComparison reads) {
     if (left != nullptr) {
         left = left->Resolve();
     }
@@ -126,6 +126,7 @@ bool equivalentValueImpl(const IrResourcePlan& program, const IrValue* left, con
     }
     visited.Add(entry);
     if (isRuntimeRead(left->Opcode())) {
+        if (reads == RuntimeReadComparison::SameInstruction) return false;
         const auto leftIndex = left->Flags<MemoryFlags>().index;
         const auto rightIndex = right->Flags<MemoryFlags>().index;
         if (leftIndex >= program.memoryInfo.size() || rightIndex >= program.memoryInfo.size() || !(program.memoryInfo[leftIndex] == program.memoryInfo[rightIndex])) {
@@ -138,7 +139,7 @@ bool equivalentValueImpl(const IrResourcePlan& program, const IrValue* left, con
         if (left->Opcode() == IrOpcode::Phi && left->PhiBlock(index) != right->PhiBlock(index)) {
             return false;
         }
-        if (!equivalentValueImpl(program, left->Argument(index), right->Argument(index), visited)) {
+        if (!equivalentValueImpl(program, left->Argument(index), right->Argument(index), visited, reads)) {
             return false;
         }
     }
@@ -869,9 +870,9 @@ void ResolveControlFlowIdentities(IrProgram& program) {
     }
 }
 
-bool EquivalentValue(const IrResourcePlan& program, const IrValue* left, const IrValue* right) {
+bool EquivalentValue(const IrResourcePlan& program, const IrValue* left, const IrValue* right, RuntimeReadComparison reads) {
     VisitedPairs visited;
-    return equivalentValueImpl(program, left, right, visited);
+    return equivalentValueImpl(program, left, right, visited, reads);
 }
 
 IrValue* ResolveInvariantPhi(const IrResourcePlan& program, IrValue* value) {
@@ -883,6 +884,7 @@ IrValue* ResolveInvariantPhi(const IrResourcePlan& program, IrValue* value) {
         return value;
     }
     IrValue* invariant = nullptr;
+    IrValue* undefined = nullptr;
     std::vector<IrValue*> pending{value};
     std::unordered_set<const IrValue*> visited;
     while (!pending.empty()) {
@@ -901,13 +903,17 @@ IrValue* ResolveInvariantPhi(const IrResourcePlan& program, IrValue* value) {
             }
             continue;
         }
+        if (!current->HasImmediate() && IsUndefinedOpcode(current->Opcode())) {
+            undefined = undefined == nullptr ? current : undefined;
+            continue;
+        }
         if (invariant == nullptr) {
             invariant = current;
         } else if (!EquivalentValue(program, invariant, current)) {
             return nullptr;
         }
     }
-    return invariant;
+    return invariant != nullptr ? invariant : undefined;
 }
 
 bool IsAddressResourceKind(ResourceKind kind) {
