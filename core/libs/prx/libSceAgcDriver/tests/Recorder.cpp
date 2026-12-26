@@ -12,10 +12,12 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/EpochProofCounters.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/FirstSampleCopy.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -93,6 +95,7 @@
 #include <charconv>
 #include <cmath>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -664,6 +667,17 @@ public:
                 address.pNext = &robustness;
             }
             if (pushDescriptors) extensionsEnabled.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+            VkPhysicalDeviceTimelineSemaphoreFeaturesKHR timelineFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR};
+            if (enableTimeline && hasExtension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) {
+                VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &timelineFeatures};
+                function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(context.physical, &features);
+                if (timelineFeatures.timelineSemaphore == VK_TRUE) {
+                    timelineFeatures.pNext = address.pNext;
+                    address.pNext = &timelineFeatures;
+                    extensionsEnabled.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+                    timelineEnabled = true;
+                }
+            }
             VkDeviceCreateInfo device{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &address};
             const std::array<VkDeviceQueueCreateInfo, 2> queueInfos{queue, settle};
             device.queueCreateInfoCount = settleFamily != noSettleFamily && settleFamily != family ? 2 : 1;
@@ -709,6 +723,7 @@ public:
     bool PushDescriptors() const { return pushDescriptors; }
     void UsePushDescriptors() { context.pushDescriptors = pushDescriptors; }
     const Context& GetContext() const { return context; }
+    bool TimelineEnabled() const { return timelineEnabled; }
     bool Graphics() const { return graphics; }
     bool TimelineSemaphores() const { return timelineSemaphores; }
     bool Timestamps() const {
@@ -724,7 +739,10 @@ public:
         function<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties")(context.physical, &properties);
         return properties;
     }
-    void WaitQueue() const { Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle"); }
+    void WaitQueue() const {
+        const AgcDriver::Graphics::QueueAccess access(context.queue);
+        Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+    }
     struct HeapUsage {
         std::uint64_t deviceLocal = 0;
         std::uint64_t host = 0;
@@ -756,6 +774,7 @@ private:
         context.bufferPool.reset();
         if (context.device != VK_NULL_HANDLE) {
             DestroyShadows(context.device);
+            AgcDriver::Graphics::QueueSubmitter::RetireDevice(context.device);
             function<PFN_vkDestroyDevice>("vkDestroyDevice")(context.device, nullptr);
         }
         if (instance != VK_NULL_HANDLE) function<PFN_vkDestroyInstance>("vkDestroyInstance")(instance, nullptr);
@@ -771,7 +790,17 @@ private:
     bool nullDescriptors = false;
     bool memoryBudget = false;
     bool pushDescriptors = false;
+    bool timelineEnabled = false;
     bool timelineSemaphores = false;
+};
+
+struct SubmitReturnGate {
+    std::mutex mutex;
+    std::condition_variable ready;
+    bool gpuComplete = false;
+    bool release = false;
+    bool timedOut = false;
+    VkResult result = VK_NOT_READY;
 };
 
 struct DrawIndexWaitProbe {
@@ -805,6 +834,116 @@ struct DrawIndexWaitProbe {
     std::function<void()> afterWait;
     std::exception_ptr failure;
 };
+
+SubmitReturnGate submitReturnGate;
+PFN_vkGetDeviceProcAddr submitReturnResolver = nullptr;
+PFN_vkQueueSubmit submitReturnQueueSubmit = nullptr;
+PFN_vkQueueWaitIdle submitReturnQueueWaitIdle = nullptr;
+PFN_vkGetFenceStatus submitReturnFenceStatus = nullptr;
+std::atomic<unsigned> submitReturnNullFenceQueries{0};
+std::atomic<unsigned> submitReturnFenceQueries{0};
+
+VKAPI_ATTR VkResult VKAPI_CALL submitReturnSubmit(VkQueue queue, std::uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
+    auto result = submitReturnQueueSubmit(queue, count, submits, fence);
+    if (result == VK_SUCCESS) result = submitReturnQueueWaitIdle(queue);
+    std::unique_lock lock(submitReturnGate.mutex);
+    submitReturnGate.result = result;
+    submitReturnGate.gpuComplete = true;
+    submitReturnGate.ready.notify_all();
+    if (!submitReturnGate.ready.wait_for(lock, std::chrono::seconds(10), [] { return submitReturnGate.release; })) submitReturnGate.timedOut = true;
+    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL submitReturnGetFenceStatus(VkDevice device, VkFence fence) {
+    submitReturnFenceQueries.fetch_add(1, std::memory_order_relaxed);
+    if (fence == VK_NULL_HANDLE) {
+        submitReturnNullFenceQueries.fetch_add(1, std::memory_order_relaxed);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    return submitReturnFenceStatus(device, fence);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL submitReturnProc(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkQueueSubmit") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&submitReturnSubmit);
+    if (std::strcmp(name, "vkGetFenceStatus") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&submitReturnGetFenceStatus);
+    return submitReturnResolver(device, name);
+}
+
+bool asyncTimelineReturnTests() {
+    Require(AgcDriver::Graphics::QueueSubmitter::Enabled(), "async timeline return test requires the queue submitter");
+    std::unique_ptr<Device> created;
+    try {
+        created = std::make_unique<Device>(false, true);
+    } catch (const TestConfigurationError&) {
+        throw;
+    } catch (const std::exception& error) {
+        if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) throw;
+        std::cout << "skipped, no usable Vulkan device: " << error.what() << '\n';
+        return false;
+    }
+    Device& device = *created;
+    if (!device.TimelineEnabled()) {
+        std::puts("async timeline return test skipped: timeline semaphores are unavailable");
+        return false;
+    }
+    auto context = device.GetContext();
+    submitReturnResolver = context.deviceProc;
+    submitReturnQueueSubmit = context.Function<PFN_vkQueueSubmit>("vkQueueSubmit");
+    submitReturnQueueWaitIdle = context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle");
+    submitReturnFenceStatus = context.Function<PFN_vkGetFenceStatus>("vkGetFenceStatus");
+    context.functions = nullptr;
+    context.deviceProc = &submitReturnProc;
+    Recorder recorder(context, true);
+    Require(recorder.HasTimeline(), "async timeline return test did not create a timeline");
+    std::future<bool> reaped;
+    struct ReleaseGate {
+        ~ReleaseGate() {
+            std::lock_guard lock(submitReturnGate.mutex);
+            submitReturnGate.release = true;
+            submitReturnGate.ready.notify_all();
+        }
+    } releaseGate;
+    alignas(16) std::uint32_t marker = 0;
+    const auto address = reinterpret_cast<std::uintptr_t>(&marker);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    recorder.NotePendingWrite(address, sizeof(marker));
+    const auto serial = recorder.SubmitAndEpoch();
+    gpu.unlock();
+    {
+        std::unique_lock lock(submitReturnGate.mutex);
+        Require(submitReturnGate.ready.wait_for(lock, std::chrono::seconds(5), [] { return submitReturnGate.gpuComplete; }), "the async submit callback did not execute");
+        Check(submitReturnGate.result, "async timeline test queue submit and idle");
+    }
+    Require(serial != 0 && recorder.WaitSerialFor(serial, 1'000'000'000ull), "the GPU timeline did not complete before the host-return gate");
+    gpu.lock();
+    const bool held = !recorder.PendingWriteSettled(address, sizeof(marker));
+    gpu.unlock();
+    reaped = std::async(std::launch::async, [&] {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        return recorder.Reap();
+    });
+    const bool returnedBeforeRelease = reaped.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    const bool prematureRetirement = returnedBeforeRelease && reaped.get();
+    {
+        std::lock_guard lock(submitReturnGate.mutex);
+        submitReturnGate.release = true;
+        submitReturnGate.ready.notify_all();
+    }
+    if (reaped.valid()) static_cast<void>(reaped.get());
+    AgcDriver::Graphics::QueueSubmitter::Existing(context.queue)->Drain();
+    gpu.lock();
+    Require(recorder.Reap(), "the completed async timeline batch did not retire after host return");
+    Require(recorder.PendingWriteSettled(address, sizeof(marker)), "the retired async batch retained its pending write");
+    gpu.unlock();
+    Require(held, "the GPU-complete batch was treated as settled before host submit return");
+    Require(returnedBeforeRelease && !prematureRetirement, "Reap waited for or retired a host submit that had not returned");
+    Require(!submitReturnGate.timedOut, "the delayed submit callback reached its emergency timeout");
+    Require(submitReturnNullFenceQueries.load(std::memory_order_relaxed) == 0u, "timeline completion polled a null fence");
+    if (std::getenv("APS5_BATCH_FENCES") == nullptr) Require(submitReturnFenceQueries.load(std::memory_order_relaxed) == 0u, "the fenceless timeline path polled a fence");
+    else Require(submitReturnFenceQueries.load(std::memory_order_relaxed) != 0u, "the batch-fence override did not poll its fence");
+    std::cout << "async timeline host-return pending-write and nonblocking Reap checks passed\n";
+    return true;
+}
 
 bool drawIndexFlushTests(const Device& device) {
     if (!device.TimelineSemaphores()) {
@@ -6382,6 +6521,215 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
     Require(GuestBufferMemory::CarriedShadowCopies() == beforeRecorder, "a new recorder at a freed recorder's address was copied in from the old recorder's device shadow");
     other->Sync();
     kept.clear();
+    return true;
+}
+
+bool stagedEpochReuseTests(const Device& device, Recorder& recorder) {
+    auto context = device.GetContext();
+    context.nullDescriptors = device.NullDescriptors();
+    if (context.hostImportAlignment == 0 || !context.nullDescriptors) {
+        std::cout << "host imports or null descriptors unavailable: staged reuse in one collect epoch not tested\n";
+        return false;
+    }
+    Require(ShaderResources::EpochProofs(), "the staged epoch reuse test needs epoch proofs on");
+    AgcDriver::GuestMemory::MarkProofThread();
+    recorder.Sync();
+    constexpr std::size_t bytes = 4u << 20u;
+    constexpr std::size_t elementBytes = 1u << 20u;
+#ifdef _WIN32
+    void* block = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* block = std::aligned_alloc(65536, bytes);
+#endif
+    Require(block != nullptr, "cannot allocate the staged epoch reuse block");
+    std::memset(block, 0, bytes);
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+    }
+    if (HostImportFor(context, address, bytes) == nullptr) {
+        std::cout << "host import of the staged epoch reuse block refused: not tested\n";
+        return false;
+    }
+    const auto element = address + 65536u;
+    ShaderRecompiler::RecompileResult program;
+    ShaderRecompiler::DescriptorBinding binding;
+    binding.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
+    binding.role = ShaderRecompiler::DescriptorRole::GuestBuffers;
+    binding.descriptorSet = 0;
+    binding.binding = 0;
+    binding.count = 1;
+    binding.guestDescriptor = {static_cast<std::uint32_t>(element), static_cast<std::uint32_t>(element >> 32u) & 0xffffu, static_cast<std::uint32_t>(elementBytes), 0x31000000u};
+    binding.bufferWritten = {true};
+    binding.bufferRead = {true};
+    program.bindings.push_back(binding);
+    const CompiledShader compute{ShaderRecompiler::ShaderStage::Compute, &program, 0};
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto resources = std::make_shared<ShaderResources>(context, compute);
+    const auto reads = resources->InPlaceReads();
+    const bool inPlace = std::any_of(reads.begin(), reads.end(), [&](const auto& range) { return range.first <= element && range.second >= element + elementBytes; });
+    Require(resources->Reusable() && !resources->HasCopiedWrites() && !inPlace, "the read and written 1 MiB element was not staged in a reusable build");
+    struct Release {
+        const Context& context;
+        Recorder& recorder;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkShaderModule module = VK_NULL_HANDLE;
+        void Destroy() {
+            recorder.Sync();
+            if (pipeline) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, pipeline, nullptr);
+            if (layout) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, layout, nullptr);
+            if (module) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, module, nullptr);
+            pipeline = VK_NULL_HANDLE;
+            layout = VK_NULL_HANDLE;
+            module = VK_NULL_HANDLE;
+        }
+        ~Release() { Destroy(); }
+    } release{context, recorder};
+    auto& layout = release.layout;
+    auto& pipeline = release.pipeline;
+    const auto setLayout = resources->Layout();
+    const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(std::uint32_t)};
+    VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    layoutInfo.setLayoutCount = 1;
+    layoutInfo.pSetLayouts = &setLayout;
+    layoutInfo.pushConstantRangeCount = 1;
+    layoutInfo.pPushConstantRanges = &push;
+    Check(context.Function<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(context.device, &layoutInfo, nullptr, &layout), "staged epoch reuse pipeline layout");
+    release.module = CreateShaderModule(context, BUFFER_UPDATE_SPV, sizeof(BUFFER_UPDATE_SPV), "staged epoch reuse shader module");
+    const auto module = release.module;
+    VkComputePipelineCreateInfo pipelineInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    pipelineInfo.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
+    pipelineInfo.layout = layout;
+    Check(context.Function<PFN_vkCreateComputePipelines>("vkCreateComputePipelines")(context.device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline), "staged epoch reuse pipeline");
+    const auto update = [&](std::uint32_t delta) {
+        const auto commands = recorder.Commands();
+        recorder.Keep(resources);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        context.BindComputePipeline(commands, pipeline);
+        resources->Bind(commands, VK_PIPELINE_BIND_POINT_COMPUTE, layout);
+        context.Function<PFN_vkCmdPushConstants>("vkCmdPushConstants")(commands, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(delta), &delta);
+        context.Function<PFN_vkCmdDispatch>("vkCmdDispatch")(commands, 1, 1, 1);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
+        resources->MarkGpuWrites(recorder);
+    };
+    auto* word = reinterpret_cast<volatile std::uint32_t*>(element);
+    update(1);
+    Require(resources->Revalidate(compute), "the staged build did not prove current after its first use");
+    const auto proofBeforeSecond = AgcDriver::GuestMemory::ProofSerial();
+    update(2);
+    const bool broke = AgcDriver::GuestMemory::ProofSerial() != proofBeforeSecond;
+    const auto reusesBefore = EpochProofCounts().resourceReuses.Sum();
+    Require(resources->Revalidate(compute), "the staged build did not prove current after its second use");
+    const bool exited = EpochProofCounts().resourceReuses.Sum() != reusesBefore;
+    update(4);
+    recorder.Sync();
+    const auto value = *word;
+    std::cout << "staged epoch reuse: the next proof " << (exited ? "took" : "did not take") << " the epoch exit, the second use's writes " << (broke ? "broke" : "kept") << " the proof; the element holds " << value << "\n";
+    Require(!exited && broke, "a staged build's use did not break the proof, so its next use could skip its staging copy-in and copy-back through the epoch exit");
+    Require(value == 7u, "a reused staged build lost a use's writes");
+    resources.reset();
+    release.Destroy();
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(block);
+    }
+    static_cast<void>(HostImportFor(context, address, bytes));
+    recorder.Sync();
+    return true;
+}
+
+bool importedEpochReuseTests(const Device& device, Recorder& recorder) {
+    auto context = device.GetContext();
+    context.nullDescriptors = device.NullDescriptors();
+    if (context.hostImportAlignment == 0 || !context.nullDescriptors) {
+        std::cout << "host imports or null descriptors unavailable: a replaced import under the epoch exit not tested\n";
+        return false;
+    }
+    Require(ShaderResources::EpochProofs(), "the imported epoch reuse test needs epoch proofs on");
+    AgcDriver::GuestMemory::MarkProofThread();
+    recorder.Sync();
+    constexpr std::size_t bytes = 4u << 20u;
+    constexpr std::size_t elementBytes = 1u << 20u;
+#ifdef _WIN32
+    void* block = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* block = std::aligned_alloc(65536, bytes);
+#endif
+    Require(block != nullptr, "cannot allocate the imported epoch reuse block");
+    std::memset(block, 0, bytes);
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+    }
+    if (HostImportFor(context, address, bytes) == nullptr) {
+        std::cout << "host import of the imported epoch reuse block refused: not tested\n";
+        return false;
+    }
+    const auto element = address + 65536u;
+    ShaderRecompiler::RecompileResult program;
+    ShaderRecompiler::DescriptorBinding binding;
+    binding.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
+    binding.role = ShaderRecompiler::DescriptorRole::GuestBuffers;
+    binding.descriptorSet = 0;
+    binding.binding = 0;
+    binding.count = 1;
+    binding.guestDescriptor = {static_cast<std::uint32_t>(element), static_cast<std::uint32_t>(element >> 32u) & 0xffffu, static_cast<std::uint32_t>(elementBytes), 0x31000000u};
+    binding.bufferWritten = {false};
+    binding.bufferRead = {true};
+    program.bindings.push_back(binding);
+    const CompiledShader compute{ShaderRecompiler::ShaderStage::Compute, &program, 0};
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto resources = std::make_shared<ShaderResources>(context, compute);
+    const auto reads = resources->InPlaceReads();
+    const bool inPlace = std::any_of(reads.begin(), reads.end(), [&](const auto& range) { return range.first <= element && range.second >= element + elementBytes; });
+    if (!resources->Reusable() || !inPlace) {
+        std::cout << "the read-only element was not bound in place from its import in a reusable build: not tested\n";
+        resources.reset();
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(block);
+        return false;
+    }
+    Require(resources->Revalidate(compute), "the imported build did not prove current after it was built");
+    const auto reusesBefore = EpochProofCounts().resourceReuses.Sum();
+    Require(resources->Revalidate(compute), "the imported build did not prove current through the epoch exit");
+    Require(EpochProofCounts().resourceReuses.Sum() == reusesBefore + 1, "the imported build did not take the epoch exit before its import was replaced");
+    const auto importBefore = HostImportSerial(context, element, elementBytes, true);
+    Require(importBefore != 0, "the imported build's element has no import serial before it is replaced");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(block);
+    }
+    static_cast<void>(HostImportFor(context, address, bytes));
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+    }
+    const auto importAfter = HostImportFor(context, element, elementBytes);
+    const auto serialAfter = HostImportSerial(context, element, elementBytes, true);
+    const auto exitBefore = EpochProofCounts().resourceReuses.Sum();
+    const auto provedBefore = EpochProofCounts().resourceProofs.Sum();
+    const bool exitProved = resources->Revalidate(compute);
+    const bool exited = EpochProofCounts().resourceReuses.Sum() != exitBefore;
+    const auto provedAfterExit = EpochProofCounts().resourceProofs.Sum();
+    AgcDriver::GuestMemory::BreakProofs();
+    const bool fullProved = resources->Revalidate(compute);
+    const auto provedAfterFull = EpochProofCounts().resourceProofs.Sum();
+    std::cout << "imported epoch reuse: after the block's import was retired and remade the exit " << (exited ? "was taken and " : "was not taken and ") << (exitProved ? "proved" : "refused") << " the build, the full proof " << (fullProved ? "proved" : "refused") << " it\n";
+    Require(importAfter != nullptr, "the block's import was not remade after its allocation was added again");
+    Require(serialAfter != 0 && serialAfter != importBefore, "the block's import kept its identity after its allocation was removed and added again");
+    Require(!exitProved || fullProved, "the epoch exit reused a build bound to an import the full proof refuses");
+    Require(exited || exitProved || provedAfterExit == provedBefore, "a refused resource proof was counted as proved");
+    Require(fullProved || provedAfterFull == provedAfterExit, "a refused full resource proof was counted as proved");
+    resources.reset();
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(block);
+    }
+    static_cast<void>(HostImportFor(context, address, bytes));
+    recorder.Sync();
     return true;
 }
 
@@ -13922,6 +14270,7 @@ void dccMipWriteBackTests(const Device& device, Recorder& recorder) {
         while (StorageTexture::AnyLiveOverlaps(reused)) {
             Require(std::chrono::steady_clock::now() < deadline, std::string(test.name) + ": an earlier case's image is still in the live registry over the reused memory, so this image would store whole");
             recorder.Reap();
+            recorder.FlushDeferredReleases();
             std::this_thread::yield();
         }
         {
@@ -20477,6 +20826,49 @@ void cubeExtraSliceTests(const Device& device, Recorder& recorder) {
     }
 }
 
+void splitRepackTests(const Device& device, Recorder& recorder) {
+    auto context = device.GetContext();
+    auto limited = context;
+    const auto alignment = static_cast<std::uint32_t>(std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4));
+    limited.limits.maxStorageBufferRange = alignment + 264u;
+    TextureDetiler whole(context);
+    TextureDetiler split(limited);
+    constexpr std::uint32_t words = 1026u;
+    constexpr std::uint32_t outputBytes = words * 8u + 16u;
+    auto source = std::make_shared<Buffer>(context, words * 4u + 16u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    for (std::uint32_t word = 0; word < words + 4u; ++word) {
+        const auto value = word * 0x9e3779b1u;
+        std::memcpy(source->Bytes().data() + word * 4u, &value, sizeof(value));
+    }
+    struct Variant { TextureRepack repack; std::uint32_t offset; std::uint32_t bytes; std::uint32_t expansion; };
+    constexpr std::array<Variant, 5> variants{{
+        {TextureRepack::DepthStencilToFloat, 8u, words * 4u, 2u},
+        {TextureRepack::Float10_11_11, 4u, words * 4u, 1u},
+        {TextureRepack::Depth32Stride, 8u, words * 4u, 1u},
+        {TextureRepack::Rotate1_5_5_5, 0u, words * 4u, 1u},
+        {TextureRepack::Rotate1_5_5_5, 6u, words * 4u - 2u, 1u},
+    }};
+    for (const auto& variant : variants) {
+        std::array<std::shared_ptr<Buffer>, 2> outputs;
+        for (auto& output : outputs) {
+            output = std::make_shared<Buffer>(context, outputBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            std::memset(output->Bytes().data(), 0x5a, outputBytes);
+        }
+        auto commands = recorder.Commands();
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        whole.DispatchRepack(commands, source->Handle(), variant.offset, outputs[0]->Handle(), variant.offset * variant.expansion, variant.bytes, variant.repack);
+        split.DispatchRepack(commands, source->Handle(), variant.offset, outputs[1]->Handle(), variant.offset * variant.expansion, variant.bytes, variant.repack);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+        recorder.Submit();
+        recorder.Sync();
+        const auto name = "repack " + std::to_string(static_cast<std::uint32_t>(variant.repack)) + " at offset " + std::to_string(variant.offset);
+        for (std::uint32_t byte = 0; byte < outputBytes; ++byte) {
+            Require(outputs[0]->Bytes()[byte] == outputs[1]->Bytes()[byte], name + " split at the storage buffer range differs at byte " + std::to_string(byte));
+        }
+        Require(outputs[0]->Bytes()[variant.offset * variant.expansion + 64u] != std::byte{0x5a} || outputs[0]->Bytes()[variant.offset * variant.expansion + 65u] != std::byte{0x5a}, name + " wrote nothing");
+    }
+}
+
 void rotatedRepackTests(const Device& device, Recorder& recorder) {
     auto context = device.GetContext();
     TextureDetiler detiler(context);
@@ -23513,6 +23905,14 @@ int main(int argc, char** argv) {
         LibcTerminate_nid_no_patch(1);
     });
     {
+        if (argc == 2 && std::string_view(argv[1]) == "--async-timeline-return-only") {
+            try {
+                return asyncTimelineReturnTests() ? 0 : 77;
+            } catch (const std::exception& error) {
+                std::cerr << error.what() << '\n';
+                return 1;
+            }
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--collect-mapping-history-only") {
             if (!collectMappingHistoryTests()) return 77;
             std::cout << "collect mapping history tests passed\n";
@@ -23793,6 +24193,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--rotated-repack-only") {
+            splitRepackTests(device, recorder);
             rotatedRepackTests(device, recorder);
             return 0;
         }
@@ -23921,6 +24322,16 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--carried-shadow-only") {
             if (!carriedShadowTests(device, recorder)) return 77;
             std::cout << "carried shadow tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--staged-epoch-reuse-only") {
+            if (!stagedEpochReuseTests(device, recorder)) return 77;
+            std::cout << "staged epoch reuse tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--imported-epoch-reuse-only") {
+            if (!importedEpochReuseTests(device, recorder)) return 77;
+            std::cout << "imported epoch reuse tests passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--resident-pending-writer-only") {
@@ -24447,6 +24858,7 @@ int main(int argc, char** argv) {
         sampledStorageBaseLevelUsageTests(device, recorder);
         singleCubeTests(device, recorder);
         cubeExtraSliceTests(device, recorder);
+        splitRepackTests(device, recorder);
         rotatedRepackTests(device, recorder);
         atomicViewTests(device, recorder);
         metadataPassTests(device, recorder);

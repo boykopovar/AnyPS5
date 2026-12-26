@@ -204,6 +204,7 @@ private:
     std::uint64_t lateRanges = 0;
     std::atomic<std::uint64_t> releasesLeftToNextCall{0};
     std::vector<std::string> warnings;
+    std::vector<std::uint64_t> guestClock;
     std::chrono::steady_clock::time_point origin;
     std::chrono::steady_clock::time_point startedAt;
 };
