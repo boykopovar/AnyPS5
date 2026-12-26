@@ -1963,27 +1963,42 @@ bool GrowNameBuffer(NameBuffer* buffer, std::size_t length) {
 
 bool ReencodeName(LibreSslX509Name* name) {
     const auto encoding = NameEncoding(name);
-    auto* buffer = static_cast<NameBuffer*>(name->bytes);
-    if (!encoding || !GrowNameBuffer(buffer, encoding->size())) {
+    if (!encoding) {
         PutError(MallocFailure);
         return false;
     }
-    std::memcpy(buffer->data, encoding->data(), encoding->size());
-    name->modified = 0;
-    free_nid_postfix(name->canonEnc);
-    name->canonEnc = nullptr;
-    const auto* stack = reinterpret_cast<const LibreSsl3Stack*>(const_cast<const LibreSslStack*>(name->entries));
-    if (stack->num == 0) {
-        name->canonEnclen = 0;
+    const auto canonical = CanonicalName(name);
+    auto* buffer = static_cast<NameBuffer*>(name->bytes);
+    if (!canonical) {
+        if (!GrowNameBuffer(buffer, encoding->size())) return false;
+        std::memcpy(buffer->data, encoding->data(), encoding->size());
+        name->modified = 0;
+        free_nid_postfix(name->canonEnc);
+        name->canonEnc = nullptr;
         return true;
     }
-    const auto canonical = CanonicalName(name);
-    if (!canonical) return true;
-    auto* copy = static_cast<unsigned char*>(malloc_nid_postfix(canonical->size()));
-    if (!copy) return true;
-    std::memcpy(copy, canonical->data(), canonical->size());
+    if (canonical->size() > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
+        PutError(TooLong);
+        return false;
+    }
+    unsigned char* copy = nullptr;
+    if (!canonical->empty()) {
+        copy = static_cast<unsigned char*>(malloc_nid_postfix(canonical->size()));
+        if (!copy) {
+            PutError(MallocFailure);
+            return false;
+        }
+        std::memcpy(copy, canonical->data(), canonical->size());
+    }
+    if (!GrowNameBuffer(buffer, encoding->size())) {
+        free_nid_postfix(copy);
+        return false;
+    }
+    std::memcpy(buffer->data, encoding->data(), encoding->size());
+    free_nid_postfix(name->canonEnc);
     name->canonEnc = copy;
     name->canonEnclen = static_cast<int>(canonical->size());
+    name->modified = 0;
     return true;
 }
 
