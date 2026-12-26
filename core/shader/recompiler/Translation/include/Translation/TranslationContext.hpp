@@ -411,7 +411,7 @@ private:
     void sLshlAddU32(const RdnaInstruction& inst, std::uint32_t shiftAmount);
     void scalarMinMax32(const RdnaInstruction& inst, IrOpcode valueOpcode, IrOpcode compareOpcode);
     void emitControlNop();
-    void emitWaitcnt();
+    void emitWaitcnt(bool stores = false);
     void sBarrier();
     void sSendmsg(const RdnaInstruction& inst);
     void sTtracedata();
