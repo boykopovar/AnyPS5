@@ -75,6 +75,14 @@ struct FrameMemoryChunk {
     std::uint64_t bytes = 0;
     std::uint64_t compressedBytes = 0;
     std::uint64_t offset = 0;
+
+    bool UnreadAtStart() const {
+        constexpr std::uint32_t NoAccess = 0x01;
+        constexpr std::uint32_t ExecuteOnly = 0x10;
+        constexpr std::uint32_t Guarded = 0x100;
+        const auto page = protection & 0xffu;
+        return kind == FrameMemoryKind::Range && (page == NoAccess || page == ExecuteOnly || (protection & Guarded) != 0);
+    }
 };
 
 class FrameCaptureWriter {

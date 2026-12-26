@@ -138,6 +138,46 @@ void testReusedMemory(const std::filesystem::path& directory) {
 #endif
 }
 
+void testUnreadRange(const std::filesystem::path& directory) {
+    constexpr std::size_t Page = 4096;
+    constexpr std::size_t Size = FrameCaptureWriter::BlockBytes;
+    constexpr std::uint32_t NoAccess = 0x01;
+    auto* const bytes = allocate(Size);
+    std::fill_n(bytes, Size, std::byte{0x7f});
+    std::uintptr_t base = 0;
+    std::size_t arenaSize = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&base, &arenaSize);
+    const auto access = FrameRangeAccess::Readable | FrameRangeAccess::Writable | FrameRangeAccess::Gpu | FrameRangeAccess::GpuWritable;
+    const auto pages = [](std::size_t count, int value) { return std::vector<std::byte>(count * Page, static_cast<std::byte>(value)); };
+    FrameCaptureWriter writer(directory);
+    writer.WriteRange(address(bytes), 4 * Page, FrameRangeKind::Watched, ReadWrite, access);
+    writer.WriteRange(address(bytes + 4 * Page), 4 * Page, FrameRangeKind::Unwatched, NoAccess, access);
+    writer.WriteRange(address(bytes + 8 * Page), Size - 8 * Page, FrameRangeKind::Watched, ReadWrite, access);
+    writer.WriteSnapshot(address(bytes), pages(1, 0x11));
+    writer.WriteSnapshot(address(bytes + 8 * Page), pages(1, 0x12));
+    writer.WriteDelta(1, 0, address(bytes + 3 * Page), pages(2, 0x21));
+    writer.WriteDelta(2, 0, address(bytes + 4 * Page), pages(2, 0x22));
+    writer.WriteDelta(3, 0, address(bytes + 7 * Page), pages(2, 0x23));
+    writer.Finish("{\"arena_base\":" + std::to_string(base) + "}");
+    const FrameCaptureReader reader(directory);
+    const auto skipped = restoreMemory(reader);
+    check(skipped.bytes == 0, "a range the recorder could not read was skipped");
+    const auto starts = [&] {
+        constexpr std::array expected{0x11, 0, 0, 0, 0x21, 0x22, 0, 0x23, 0x12, 0, 0, 0, 0, 0, 0, 0};
+        for (std::size_t page = 0; page < expected.size(); ++page) {
+            if (!std::all_of(bytes + page * Page, bytes + (page + 1) * Page, [&](std::byte value) { return value == static_cast<std::byte>(expected[page]); })) return page;
+        }
+        return expected.size();
+    };
+    if (const auto wrong = starts(); wrong != Size / Page) throw std::runtime_error("page " + std::to_string(wrong) + " starts with " + std::to_string(static_cast<int>(bytes[wrong * Page])));
+    const auto contents = unreadContents(reader, skipped);
+    check(contents.unread == 4 * Page && contents.recorded == 3 * Page, "the memory the recorder could not read is not counted by what it recorded later");
+    auto since = watchBaseline(reader, skipped);
+    std::fill_n(bytes, Size, std::byte{0x3c});
+    static_cast<void>(resetMemory(reader, skipped, since, ResetFault::None, true));
+    if (const auto wrong = starts(); wrong != Size / Page) throw std::runtime_error("page " + std::to_string(wrong) + " starts the next pass with " + std::to_string(static_cast<int>(bytes[wrong * Page])));
+}
+
 void testSharedPage(const std::filesystem::path& directory) {
 #if defined(__linux__) || defined(__APPLE__)
     constexpr std::size_t Page = 65536;
@@ -2830,6 +2870,7 @@ int main(int argc, char** argv) {
         else if (mode == "overlapping_range_access" || mode == "overlapping_range_access_reverse") testOverlappingRangeAccess(directory, mode.ends_with("_reverse"));
         else if (mode == "order") testMemoryOrder(directory);
         else if (mode == "zero") testReusedMemory(directory);
+        else if (mode == "unread_range") testUnreadRange(directory);
         else if (mode == "shader_host_cache_hit" || mode.starts_with("shader_prologue_")) testShaderCode(directory, true, mode);
         else if (mode == "shared_page") testSharedPage(directory);
         else if (mode == "watched_existing") testWatchedExisting(directory);
