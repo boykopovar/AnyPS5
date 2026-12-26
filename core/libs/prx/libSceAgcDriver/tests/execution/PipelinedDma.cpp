@@ -81,6 +81,12 @@ void ExpectDrains(std::vector<std::uint32_t>& words, std::uint32_t opcode, Gate&
     check(DrawPipeline::DrainRequestsByOpcode(opcode) == before + 1, what);
 }
 
+bool Queued(std::uint64_t address, std::size_t bytes) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!DrawPipeline::Queue0().Overlaps(address, bytes) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return DrawPipeline::Queue0().Overlaps(address, bytes);
+}
+
 void ExpectNoDrain(std::uint32_t opcode, std::uint64_t before, const char* what) {
     check(DrawPipeline::DrainRequestsByOpcode(opcode) == before, what);
 }
@@ -220,9 +226,7 @@ int main() {
             Append(words, DmaData(false, other, 0, chained, sizeof(before)));
             Append(words, DmaData(false, held, 0, behind, sizeof(before)));
             Submit(words);
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-            while (DrawPipeline::Queue0().Outstanding() < 4 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            check(DrawPipeline::Queue0().Outstanding() >= 4, "the copies were not queued behind the held write");
+            check(Queued(behind, sizeof(before)), "the copies were not queued behind the held write");
             std::array<std::uint32_t, 4> read{};
             check(bytesAt(other, read) == QueuedWrite::Stored && read == before, "a queued copy of memory nothing writes does not answer a read of its destination");
             read.fill(0);
@@ -244,13 +248,14 @@ int main() {
             std::copy(written.begin(), written.end(), first.begin());
             partial = {0u, 0u, 0u, 0u, 0x71u, 0x72u, 0x73u, 0x74u};
             const std::array<std::uint32_t, 8> captured{0x61u, 0x62u, 0x63u, 0x64u, 0x71u, 0x72u, 0x73u, 0x74u};
+            const auto knownBefore = dmaCopiesOfKnownBytes.load();
             Gate gate;
             Hold(gate, held, sizeof(pending));
             words.clear();
             Append(words, DmaData(false, source, 0, address, sizeof(written)));
             Submit(words);
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-            while (DrawPipeline::Queue0().Outstanding() < 2 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            while (dmaCopiesOfKnownBytes.load() == knownBefore && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
             check(!AgcDriver::DriverDetail::DriverTestAccess::CaptureChanged(address, captured), "a capture of queued bytes and the memory beside them was taken for changed");
             partial[5] = 0x99u;
             check(AgcDriver::DriverDetail::DriverTestAccess::CaptureChanged(address, captured), "a CPU write beside the queued bytes of a capture was not noticed");
@@ -271,7 +276,7 @@ int main() {
             Append(words, DmaData(false, reinterpret_cast<std::uint64_t>(largeSource.data()), 0, largeAddress, sizeof(largeSource)));
             Submit(words);
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-            while (DrawPipeline::Queue0().Outstanding() < 2 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            while (dmaCopiesOfKnownBytes.load() == knownBefore && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
             std::array<std::uint32_t, 4> read{};
             const auto answer = DrawPipeline::Queue0().StoredBytes(largeAddress + 40000, sizeof(read), std::as_writable_bytes(std::span(read)));
             check(answer == DrawPipeline::QueuedWrite::Stored && std::equal(read.begin(), read.end(), expected.begin() + 10000), "a queued 64 KiB copy of memory nothing writes does not answer a read inside its destination");
