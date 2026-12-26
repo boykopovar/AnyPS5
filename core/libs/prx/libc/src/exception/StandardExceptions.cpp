@@ -822,11 +822,14 @@ const void* const SystemCategoryVtable[] {
 };
 const CategoryObject SystemCategory {SystemCategoryVtable + 2};
 
-static std::string CodeMessage(const LibcxxErrorCode& code) {
+static void WriteCodeMessage(String* result, const LibcxxErrorCode& code) {
     using Message = String* (APS5_VABI *)(String*, const CategoryObject*, int);
     const auto message = reinterpret_cast<Message>(const_cast<void*>(static_cast<const void* const*>(code.category->vtable)[6]));
+    message(result, code.category, code.value);
+}
+static std::string CodeMessage(const LibcxxErrorCode& code) {
     String text {};
-    message(&text, code.category, code.value);
+    WriteCodeMessage(&text, code);
     std::string result;
     try { result = ReadString(&text); }
     catch (...) { ReleaseString(text); throw; }
@@ -880,6 +883,14 @@ void APS5_VABI _ZNSt3__114error_categoryD2Ev_nid_postfix(LibcException::Category
 const LibcException::CategoryObject* APS5_VABI _ZNSt3__116generic_categoryEv_nid_postfix() noexcept {
     return &LibcException::Libcxx::GenericCategory;
 }
+const LibcException::CategoryObject* APS5_VABI _ZNSt3__115system_categoryEv_nid_postfix() noexcept {
+    return &LibcException::Libcxx::SystemCategory;
+}
+void* APS5_VABI _ZNKSt3__110error_code7messageEv_nid_postfix(void* result, const LibcException::LibcxxErrorCode* self) {
+    if (!self || !self->category) throw std::invalid_argument("std::__1::error_code::message: null error category");
+    LibcException::Libcxx::WriteCodeMessage(static_cast<LibcException::Libcxx::String*>(result), *self);
+    return result;
+}
 
 extern constinit const LibcException::TypeRecord _ZTINSt3__112system_errorE_nid_postfix {
     LibcException::SingleTypeVtable + 2, "NSt3__112system_errorE", &_ZTISt13runtime_error_nid_postfix,
@@ -906,6 +917,13 @@ void APS5_VABI _ZNSt3__112system_errorC1ENS_10error_codeERKNS_12basic_stringIcNS
     LibcException::LibcxxSystemErrorObject* self, LibcException::LibcxxErrorCode code, const void* what) {
     LibcException::Libcxx::ConstructSystemError(self, code,
         LibcException::Libcxx::ReadString(static_cast<const LibcException::Libcxx::String*>(what)));
+}
+void APS5_VABI _ZNSt3__112system_errorC2ENS_10error_codeERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE_nid_postfix(
+    LibcException::LibcxxSystemErrorObject* self, LibcException::LibcxxErrorCode code, const void* what) {
+    _ZNSt3__112system_errorC1ENS_10error_codeERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE_nid_postfix(self, code, what);
+}
+void APS5_VABI _ZNSt3__112system_errorC1ENS_10error_codeE_nid_postfix(LibcException::LibcxxSystemErrorObject* self, LibcException::LibcxxErrorCode code) {
+    LibcException::Libcxx::ConstructSystemError(self, code, {});
 }
 [[noreturn]] void APS5_VABI _ZNSt3__120__throw_system_errorEiPKc_nid_postfix(int value, const char* what) {
     auto text = LibcException::Libcxx::WhatArgument(what);
