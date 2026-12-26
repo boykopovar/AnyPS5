@@ -14,6 +14,7 @@
 #include <exception>
 #include <initializer_list>
 #include <iterator>
+#include <new>
 #include <stdexcept>
 #include <vector>
 
@@ -509,10 +510,30 @@ void CheckProbeFailure() {
 
 void CheckOutputRejectedBeforeAllocation() {
     std::fflush(nullptr);
+    constexpr std::size_t Span = static_cast<std::size_t>(256) << 20;
+    const pid_t probe = fork();
+    Require(probe >= 0, "fork must succeed");
+    if (probe == 0) {
+        struct rusage probeBefore {};
+        if (getrusage(RUSAGE_SELF, &probeBefore) != 0) _exit(50);
+        std::vector<std::uint8_t> resident;
+        try {
+            resident.resize(Span);
+        } catch (const std::bad_alloc&) {
+            _exit(51);
+        }
+        struct rusage probeAfter {};
+        if (getrusage(RUSAGE_SELF, &probeAfter) != 0) _exit(52);
+        if (probeAfter.ru_maxrss - probeBefore.ru_maxrss < (64L << 10)) _exit(53);
+        _exit(0);
+    }
+    int probeStatus = 0;
+    Require(waitpid(probe, &probeStatus, 0) == probe, "the allocation probe must finish");
+    Require(WIFEXITED(probeStatus), "the allocation probe must stay inside the test");
+    Require(WEXITSTATUS(probeStatus) == 0, "a 256 MiB value-initialising allocation must be granted and raise the peak resident set");
     const pid_t child = fork();
     Require(child >= 0, "fork must succeed");
     if (child == 0) {
-        constexpr std::size_t Span = static_cast<std::size_t>(256) << 20;
         void* region = mmap(nullptr, Span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (region == MAP_FAILED) _exit(40);
         void* blocked = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
