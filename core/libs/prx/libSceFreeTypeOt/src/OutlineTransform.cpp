@@ -5,6 +5,7 @@
 // or distribute this file you indicate that you have read the license and understand and accept it fully.
 
 #include "prx/libSceFreeTypeOt/include/OutlineTransform.hpp"
+#include "prx/libSceFreeTypeOt/include/CheckedMath.hpp"
 #include "prx/libSceFreeTypeOt/include/Polar.hpp"
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/SmallBuffer.hpp"
@@ -14,13 +15,12 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
-#include <limits>
 #include <stdexcept>
-#include <string>
 #include <utility>
 #include <vector>
 
 using namespace FreeType;
+using namespace FreeType::Checked;
 
 namespace {
 
@@ -30,42 +30,6 @@ constexpr int CurveTagOn = 1;
 constexpr int OrientationTrueType = 0;
 constexpr int OrientationPostScript = 1;
 constexpr int OrientationNone = 2;
-
-std::int64_t Narrow(__int128 value, const char* function);
-
-std::int64_t MulFix(std::int64_t a, std::int64_t b, const char* function) {
-    const std::int64_t x = Narrow(a < 0 ? -static_cast<__int128>(a) : a, function);
-    const std::int64_t y = Narrow(b < 0 ? -static_cast<__int128>(b) : b, function);
-    const std::int64_t result = Narrow(static_cast<__int128>(x) * y + 0x8000, function) >> 16;
-    return (a < 0) != (b < 0) ? -result : result;
-}
-
-std::int64_t MulDiv(std::int64_t a, std::int64_t b, std::int64_t c, const char* function) {
-    const std::int64_t x = Narrow(a < 0 ? -static_cast<__int128>(a) : a, function);
-    const std::int64_t y = Narrow(b < 0 ? -static_cast<__int128>(b) : b, function);
-    const std::int64_t z = Narrow(c < 0 ? -static_cast<__int128>(c) : c, function);
-    const std::int64_t result = z > 0 ? Narrow(static_cast<__int128>(x) * y + (z >> 1), function) / z : 0x7FFFFFFF;
-    return ((a < 0) != (b < 0)) != (c < 0) ? -result : result;
-}
-
-std::int64_t Narrow(__int128 value, const char* function) {
-    if (value < std::numeric_limits<std::int64_t>::min() || value > std::numeric_limits<std::int64_t>::max()) {
-        throw std::runtime_error(std::string(function) + ": signed 64-bit overflow, undefined in FreeType 2.4.11, is not implemented");
-    }
-    return static_cast<std::int64_t>(value);
-}
-
-std::int64_t Add(std::int64_t a, std::int64_t b, const char* function) {
-    return Narrow(static_cast<__int128>(a) + b, function);
-}
-
-std::int64_t Sub(std::int64_t a, std::int64_t b, const char* function) {
-    return Narrow(static_cast<__int128>(a) - b, function);
-}
-
-std::int64_t Mul(std::int64_t a, std::int64_t b, const char* function) {
-    return Narrow(static_cast<__int128>(a) * b, function);
-}
 
 class Points {
 public:

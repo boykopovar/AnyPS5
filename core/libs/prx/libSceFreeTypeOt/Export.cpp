@@ -105,15 +105,6 @@ void APS5_VABI sceFreeTypeOtGlyphGetCBox_nid_no_patch(FreeType::GuestGlyphRec* g
 }
 APS5_EXPORT("avLzN0tTxLI", sceFreeTypeOtGlyphGetCBox_nid_no_patch);
 
-int APS5_VABI FT_Glyph_Stroke_nid_postfix(FreeType::GuestGlyphRec** glyph, void* stroker, std::uint8_t destroy) {
-    return FreeType::FreeTypeGlyphMutationStrokeHost_nid_no_patch(glyph, stroker, destroy, __func__);
-}
-
-int APS5_VABI sceFreeTypeOtGlyphStrokeBorder_nid_no_patch(FreeType::GuestGlyphRec** glyph, void* stroker, std::uint8_t inside, std::uint8_t destroy) {
-    return FreeType::FreeTypeGlyphMutationStrokeBorderHost_nid_no_patch(glyph, stroker, inside, destroy, __func__);
-}
-APS5_EXPORT("BBRhYfYBDgU", sceFreeTypeOtGlyphStrokeBorder_nid_no_patch);
-
 int APS5_VABI sceFreeTypeOtGlyphToBitmap_nid_no_patch(FreeType::GuestGlyphRec** glyph, std::int32_t renderMode, const FreeType::GuestVector* origin,
                                                        std::uint8_t destroy) {
     return FreeType::FreeTypeGlyphMutationToBitmapHost_nid_no_patch(glyph, renderMode, origin, destroy, __func__);
@@ -192,11 +183,6 @@ int APS5_VABI sceFreeTypeOtSetVarDesignCoordinates_nid_no_patch(FreeType::GuestF
     return FreeTypeSetVarDesignCoordinates_nid_no_patch(face, count, coordinates);
 }
 APS5_EXPORT("yCEJIsjIOO8", sceFreeTypeOtSetVarDesignCoordinates_nid_no_patch);
-
-void APS5_VABI FT_Stroker_ExportForward_nid_no_patch(void* stroker, FreeType::GuestOutline* outline) {
-    StrokerExport_nid_no_patch(stroker, outline);
-}
-APS5_EXPORT("2rcvKZfm5rI", FT_Stroker_ExportForward_nid_no_patch);
 
 int APS5_VABI FT_Trace_Get_Count_nid_no_patch() {
     return 0;
