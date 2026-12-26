@@ -1368,6 +1368,7 @@ public:
     }
 
     void RecordClearValue(VkImageAspectFlags aspects, float depth, std::uint8_t stencil) {
+        if ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) NoteDepthReplaced(GuestMemory::CollectWrites(target.address, static_cast<std::size_t>(depthBytes())));
         written = ++depthWrites;
         auto* recorder = RecorderFor(context);
         std::unique_ptr<CommandBatch> batch;
@@ -1579,6 +1580,7 @@ public:
             latestUnstoredDepthMemory = depthUnstored ? std::max(latestUnstoredDepthMemory, source.latestUnstoredDepthMemory) : source.latestUnstoredDepthMemory;
             depthUnstored = true;
         }
+        if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) depthContentMemory = source.depthContentMemory;
         if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) stencilUnstored = stencilUnstored || source.stencilUnstored;
         ForgetClear(aspect);
         NoteHostWrite();
@@ -1691,14 +1693,25 @@ public:
     }
 
     void NoteUnstoredDepth(bool wholePlane) {
-        if (wholePlane || !depthUnstored) unstoredDepthMemory = depthMemory;
+        if (wholePlane) unstoredDepthMemory = depthContentMemory = depthMemory;
+        else if (!depthUnstored) unstoredDepthMemory = depthContentMemory != 0u ? std::min(depthContentMemory, depthMemory) : depthMemory;
         latestUnstoredDepthMemory = depthMemory;
         depthUnstored = true;
+    }
+
+    void NoteCreated() {
+        if (depthContentMemory == 0u) depthContentMemory = depthMemory;
+    }
+
+    void NoteDepthReplaced(std::uint64_t generation) {
+        depthContentMemory = generation;
+        if (depthUnstored) unstoredDepthMemory = latestUnstoredDepthMemory = generation;
     }
 
     bool depthUnstored = false;
     std::uint64_t unstoredDepthMemory = 0;
     std::uint64_t latestUnstoredDepthMemory = 0;
+    std::uint64_t depthContentMemory = 0;
     bool stencilUnstored = false;
     std::uint64_t written = ++depthWrites;
     std::shared_ptr<std::atomic<bool>> hostWritten = std::make_shared<std::atomic<bool>>(false);
@@ -5780,6 +5793,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     }
     surface->written = ++depthWrites;
     surface->NoteMemory();
+    if (created) surface->NoteCreated();
     if (mirrorable(target) && surface->scannedEpoch != mirrorEpoch) {
         surface->scannedEpoch = mirrorEpoch;
         const auto plane = stalePlaneRange(*surface);

@@ -13,6 +13,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Presentation.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
@@ -1316,7 +1317,7 @@ std::vector<std::byte> contentsAtFirstSubmit(const FrameCaptureReader& reader, s
     return result;
 }
 
-enum class DepthCapture { Plain, Plain16, Stored16, Rebound16, Redrawn16, Unwatched16, Taken16, UnswizzledStencil, DiskLow };
+enum class DepthCapture { Plain, Plain16, Stored16, Rebound16, Redrawn16, Late16, Cleared16, ClearedFirst16, Seeded16, Unwatched16, Taken16, UnswizzledStencil, DiskLow };
 
 void testDepthDrawnBeforeCapture(const std::filesystem::path& tool, DepthCapture variant) {
     constexpr std::size_t StencilOffset = 2 * HtileOffset;
@@ -1324,8 +1325,8 @@ void testDepthDrawnBeforeCapture(const std::filesystem::path& tool, DepthCapture
     constexpr std::size_t Bytes = CopyTexels * sizeof(float);
     constexpr std::uint8_t DrawnStencil = 0x5a;
     constexpr std::uint16_t TitleDepth = 0x1234;
-    const bool sixteenBits = variant == DepthCapture::Plain16 || variant == DepthCapture::Stored16 || variant == DepthCapture::Rebound16 || variant == DepthCapture::Redrawn16 || variant == DepthCapture::Unwatched16 || variant == DepthCapture::Taken16;
-    const bool titleStore = variant == DepthCapture::Stored16 || variant == DepthCapture::Rebound16 || variant == DepthCapture::Redrawn16 || variant == DepthCapture::Unwatched16 || variant == DepthCapture::Taken16;
+    const bool sixteenBits = variant == DepthCapture::Plain16 || variant == DepthCapture::Seeded16 || variant == DepthCapture::Stored16 || variant == DepthCapture::Rebound16 || variant == DepthCapture::Redrawn16 || variant == DepthCapture::Late16 || variant == DepthCapture::Cleared16 || variant == DepthCapture::ClearedFirst16 || variant == DepthCapture::Unwatched16 || variant == DepthCapture::Taken16;
+    const bool titleStore = variant == DepthCapture::Stored16 || variant == DepthCapture::Rebound16 || variant == DepthCapture::Redrawn16 || variant == DepthCapture::Late16 || variant == DepthCapture::Cleared16 || variant == DepthCapture::ClearedFirst16 || variant == DepthCapture::Unwatched16 || variant == DepthCapture::Taken16;
     const char* directory = std::getenv("APS5_FRAME_CAPTURE");
     check(directory != nullptr && *directory != '\0', "APS5_FRAME_CAPTURE is not set");
     const std::filesystem::path capture(directory);
@@ -1357,19 +1358,29 @@ void testDepthDrawnBeforeCapture(const std::filesystem::path& tool, DepthCapture
         Packet packet{words, static_cast<std::uint32_t>(commands.size()), 0, {}};
         check(sceAgcDriverSubmitDcb(&packet) == 0, depthCopy ? "the recorded draw was not submitted" : "the depth draw was not submitted");
     };
+    constexpr std::uint16_t SeededDepth = 0x4000;
     std::vector<std::byte> titleMemory(StencilOffset + HtileOffset);
+    if (variant == DepthCapture::Seeded16) {
+        for (std::size_t at = 0; at < HtileOffset; at += sizeof(SeededDepth)) std::memcpy(titleMemory.data() + at, &SeededDepth, sizeof(SeededDepth));
+        std::memcpy(planes.base, titleMemory.data(), HtileOffset);
+    }
     if (titleStore) std::memcpy(titleMemory.data(), &TitleDepth, sizeof(TitleDepth));
     const auto storeTitleDepth = [&] { std::memcpy(planes.base, &TitleDepth, sizeof(TitleDepth)); };
     struct Restore {
         ~Restore() { AgcDriver::FrameRecorder::SetBeforeSnapshotForTest({}); }
     } restore;
     if (variant == DepthCapture::Stored16) AgcDriver::FrameRecorder::SetBeforeSnapshotForTest(storeTitleDepth);
-    submit(layout.firstCommands, false, true, StencilOffset);
+    if (variant == DepthCapture::ClearedFirst16) {
+        storeTitleDepth();
+        AgcDriver::Graphics::NoteHtileDepthClear(at(planes.base + HtileOffset), HtileOffset);
+    }
+    submit(layout.firstCommands, false, variant != DepthCapture::Late16, StencilOffset);
     AgcDriverWaitIdle_nid_postfix();
     if (variant == DepthCapture::Unwatched16) AgcDriver::GuestMemory::Unwatch(at(planes.base), HtileOffset);
-    if (variant == DepthCapture::Rebound16 || variant == DepthCapture::Redrawn16 || variant == DepthCapture::Unwatched16) storeTitleDepth();
-    if (variant == DepthCapture::Rebound16 || variant == DepthCapture::Redrawn16) {
-        submit(layout.firstCommands + CommandBytes / 4 / sizeof(std::uint32_t), false, variant == DepthCapture::Redrawn16, StencilOffset);
+    if (variant == DepthCapture::Rebound16 || variant == DepthCapture::Redrawn16 || variant == DepthCapture::Late16 || variant == DepthCapture::Cleared16 || variant == DepthCapture::Unwatched16) storeTitleDepth();
+    if (variant == DepthCapture::Cleared16) AgcDriver::Graphics::NoteHtileDepthClear(at(planes.base + HtileOffset), HtileOffset);
+    if (variant == DepthCapture::Rebound16 || variant == DepthCapture::Redrawn16 || variant == DepthCapture::Late16 || variant == DepthCapture::Cleared16) {
+        submit(layout.firstCommands + CommandBytes / 4 / sizeof(std::uint32_t), false, variant != DepthCapture::Rebound16, StencilOffset);
         AgcDriverWaitIdle_nid_postfix();
     }
     if (variant == DepthCapture::Taken16) {
@@ -1402,14 +1413,14 @@ void testDepthDrawnBeforeCapture(const std::filesystem::path& tool, DepthCapture
         check(header.find("less than 4 GiB free") != std::string::npos && header.find("\"depth_planes\":0,") != std::string::npos, "a capture stopped for disk space before its snapshot wrote depth planes: " + header);
         return;
     }
-    const auto recorded = std::string("\"depth_planes\":") + (variant == DepthCapture::Plain ? "2" : variant == DepthCapture::Plain16 ? "1" : "0") + ",";
-    const auto left = std::string("\"depth_planes_left\":") + (variant == DepthCapture::Unwatched16 || variant == DepthCapture::Redrawn16 ? "1" : variant == DepthCapture::UnswizzledStencil || variant == DepthCapture::Taken16 ? "2" : "0");
+    const auto recorded = std::string("\"depth_planes\":") + (variant == DepthCapture::Plain ? "2" : variant == DepthCapture::Plain16 || variant == DepthCapture::Seeded16 || variant == DepthCapture::Cleared16 || variant == DepthCapture::ClearedFirst16 ? "1" : "0") + ",";
+    const auto left = std::string("\"depth_planes_left\":") + (variant == DepthCapture::Unwatched16 || variant == DepthCapture::Redrawn16 || variant == DepthCapture::Late16 ? "1" : variant == DepthCapture::UnswizzledStencil || variant == DepthCapture::Taken16 ? "2" : "0");
     check(header.find(recorded) != std::string::npos && header.find(left) != std::string::npos, "the capture header does not count the depth planes: " + header);
     const auto plane = [&](const std::vector<std::byte>& bytes, std::size_t offset, std::uint32_t texelBytes, std::uint32_t value, const std::string& where) {
         const AgcDriver::Graphics::ColorTargetLayout tiles(DepthWidth, DepthHeight, AgcDriver::Graphics::ColorTileMode::Z64KBX, texelBytes);
         check(tiles.Bytes() == HtileOffset && bytes.size() >= offset + HtileOffset, where + " has no whole plane");
         std::vector<std::byte> expected(titleMemory.begin() + static_cast<std::ptrdiff_t>(offset), titleMemory.begin() + static_cast<std::ptrdiff_t>(offset + HtileOffset));
-        if (!titleStore && variant != DepthCapture::UnswizzledStencil) {
+        if ((!titleStore || variant == DepthCapture::Cleared16 || variant == DepthCapture::ClearedFirst16) && variant != DepthCapture::UnswizzledStencil) {
             std::vector<std::byte> linear(tiles.LinearBytes());
             for (std::size_t texel = 0; texel < CopyTexels; ++texel) {
                 if (covered[texel]) std::memcpy(linear.data() + texel * texelBytes, &value, texelBytes);
@@ -2715,7 +2726,7 @@ int main(int argc, char** argv) {
         {"capture_driver_failure", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, false); }},
         {"capture_terminated", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, true); }}};
     const std::map<std::string, void (*)(const std::filesystem::path&)> restored{
-        {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_kept_words", testRewindControlsKeptAnywhere}, {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"single_sample_depth", testSingleSampleDepthPasses}, {"depth_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Plain); }}, {"depth16_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Plain16); }}, {"depth16_stored_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Stored16); }}, {"depth16_rebound_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Rebound16); }}, {"depth16_redrawn_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Redrawn16); }}, {"depth16_unwatched_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Unwatched16); }}, {"depth16_taken_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Taken16); }}, {"depth_unswizzled_stencil_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::UnswizzledStencil); }}, {"depth_disk_low_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::DiskLow); }}};
+        {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_kept_words", testRewindControlsKeptAnywhere}, {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"single_sample_depth", testSingleSampleDepthPasses}, {"depth_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Plain); }}, {"depth16_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Plain16); }}, {"depth16_stored_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Stored16); }}, {"depth16_rebound_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Rebound16); }}, {"depth16_redrawn_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Redrawn16); }}, {"depth16_late_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Late16); }}, {"depth16_cleared_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Cleared16); }}, {"depth16_cleared_first_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::ClearedFirst16); }}, {"depth16_seeded_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Seeded16); }}, {"depth16_unwatched_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Unwatched16); }}, {"depth16_taken_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Taken16); }}, {"depth_unswizzled_stencil_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::UnswizzledStencil); }}, {"depth_disk_low_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::DiskLow); }}};
     if (argc != 2 && !(argc == 3 && (mode == "concurrent" || mode == "subpage" || mode == "pipelines" || mode == "reservation_error" || mode == "rewind" || mode == "rewind_reuse" || mode == "rewind_shared_tail" || mode == "rewind_settled_tail" || rewound.contains(mode) || restored.contains(mode)))) {
         std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|store_idle|store_idle_rewind|store_idle_unwatched|store_second_wait|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|gpu_store|gpu_store_half|gpu_fill|gpu_fill_half|gpu_restore_cached|unwatched_start|unwatched_late|unwatched_shared|section_once|partly_watched_once|gpu_cleared|fence_reuse|busy_queue|held_label_byte|held_shared_byte|held_unrestored_bytes|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|depth_before_capture|depth16_before_capture|allocation_ranges|gpu_only|rewind_after_last_call|rewind_release_gpu_store|unfinished_exit|capture_driver_failure|capture_terminated]\n");
         return 2;
