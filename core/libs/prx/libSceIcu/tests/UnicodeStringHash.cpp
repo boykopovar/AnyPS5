@@ -12,6 +12,12 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static_assert(std::is_same_v<decltype(&uhash_hashUnicodeString_nid_postfix), std::int32_t (APS5_VABI*)(Icu::Element)>);
 static_assert(std::is_same_v<decltype(&uhash_hashCaselessUnicodeString_nid_postfix),
@@ -164,7 +170,44 @@ void CheckNavigation(const void* object, const icu::UnicodeString& expected, boo
     }
 }
 
+void PartialGuestWindow() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const auto page = static_cast<std::size_t>(info.dwPageSize);
+    auto* memory = static_cast<unsigned char*>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE, PAGE_NOACCESS));
+    Require(memory && VirtualAlloc(memory, page, MEM_COMMIT, PAGE_READWRITE) == memory);
+#else
+    const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    auto* memory = static_cast<unsigned char*>(mmap(nullptr, page * 2, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(memory != MAP_FAILED && mprotect(memory, page, PROT_READ | PROT_WRITE) == 0);
+#endif
+    char16_t* units = reinterpret_cast<char16_t*>(memory + page) - 3;
+    units[0] = 0xd83d;
+    units[1] = 0xde42;
+    units[2] = 0xd83d;
+    auto partial = Stack(u"");
+    const std::int16_t flags = 6 << 5;
+    std::memcpy(partial.raw + 8, &flags, sizeof(flags));
+    std::memcpy(partial.raw + 24, &units, sizeof(units));
+    errno = 71;
+    Require(_ZNK6icu_6813UnicodeString9getCharAtEi_nid_postfix(&partial, 0) == 0xd83d);
+    Require(_ZNK6icu_6813UnicodeString8doCharAtEi_nid_postfix(&partial, 1) == 0xde42);
+    Require(_ZNK6icu_6813UnicodeString8char32AtEi_nid_postfix(&partial, 0) == 0x1f642);
+    Require(_ZNK6icu_6813UnicodeString8char32AtEi_nid_postfix(&partial, 1) == 0x1f642);
+    Require(_ZNK6icu_6813UnicodeString11countChar32Eii_nid_postfix(&partial, 0, 3) == 2);
+    Require(errno == 71);
+    RequireThrows([&] { _ZNK6icu_6813UnicodeString8char32AtEi_nid_postfix(&partial, 2); });
+    RequireThrows([&] { _ZNK6icu_6813UnicodeString9getCharAtEi_nid_postfix(&partial, 3); });
+#ifdef _WIN32
+    Require(VirtualFree(memory, 0, MEM_RELEASE));
+#else
+    Require(munmap(memory, page * 2) == 0);
+#endif
+}
+
 void Navigation() {
+    PartialGuestWindow();
     const std::u16string mixed{0xd801, 0xdc00, 0xdc06, 0, 0xd812, u'x'};
     const auto stack = Stack(mixed);
     CheckNavigation(&stack, Native(mixed), true);

@@ -62,11 +62,18 @@ public:
             return value;
         }
         if (first < 0 || offset < first || offset - first >= ChunkSize) {
-            first = offset - offset % ChunkSize;
-            const auto count = std::min(length - first, ChunkSize);
-            if (!array || static_cast<std::size_t>(first + count) > (UINTPTR_MAX - array) / sizeof(char16_t)) APS5_INVALID_ARG_EX;
-            const auto* source = reinterpret_cast<const void*>(array + first * sizeof(char16_t));
-            if (!CopyIn(chunk, source, count * sizeof(char16_t))) APS5_INVALID_ARG_EX;
+            const auto begin = offset - offset % ChunkSize;
+            const auto count = std::min(length - begin, ChunkSize);
+            const auto available = (UINTPTR_MAX - array) / sizeof(char16_t);
+            if (!array || static_cast<std::size_t>(offset) >= available) APS5_INVALID_ARG_EX;
+            first = -1;
+            const auto* source = reinterpret_cast<const void*>(array + begin * sizeof(char16_t));
+            if (static_cast<std::size_t>(begin + count) > available || !CopyIn(chunk, source, count * sizeof(char16_t))) {
+                char16_t value;
+                if (!CopyIn(&value, reinterpret_cast<const void*>(array + offset * sizeof(value)), sizeof(value))) APS5_INVALID_ARG_EX;
+                return value;
+            }
+            first = begin;
         }
         return chunk[offset - first];
     }
