@@ -25,8 +25,10 @@ bool queuedWhileMuted = false;
 bool pendingWhileMuted = false;
 bool clearedDuringPendingCapture = false;
 bool changeMuteDuringOpen = false;
+bool allowUnnamedOpen = false;
 std::uint64_t muteState = 0;
 std::atomic<int> openAttempts = 0;
+int defaultInfoQueries = 0;
 int opened = 0;
 int closed = 0;
 bool stallNextOpen = false;
@@ -49,6 +51,7 @@ extern "C" int SDLCALL SDL_InitSubSystem(Uint32) { return 0; }
 extern "C" int SDLCALL SDL_GetNumAudioDevices(int) { return 1; }
 extern "C" const char* SDLCALL SDL_GetAudioDeviceName(int, int) { return "Headset microphone"; }
 extern "C" int SDLCALL SDL_GetDefaultAudioInfo(char** name, SDL_AudioSpec* spec, int capture) {
+    ++defaultInfoQueries;
     Require(capture == 1 && spec != nullptr, "the default input was not queried as a capture device");
     if (!defaultName) return -1;
     const auto bytes = std::strlen(defaultName) + 1;
@@ -72,11 +75,11 @@ extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int c
         releaseFirstOpen.wait();
         return 0;
     }
-    if (failNextOpen || defaultName == nullptr) {
+    if (failNextOpen || (defaultName == nullptr && !allowUnnamedOpen)) {
         failNextOpen = false;
         return 0;
     }
-    openedName = name;
+    openedName = name ? name : "";
     ++opened;
     device = static_cast<SDL_AudioDeviceID>(20 + opened);
     unplugged = false;
@@ -130,6 +133,55 @@ bool IsSilent(int port) {
     return std::ranges::all_of(block, [](auto sample) { return sample == 0; });
 }
 
+void SetConfiguredDevice(const char* name) {
+#ifdef _WIN32
+    _putenv_s("ANYPS5_AUDIO_IN_DEVICE", name);
+#else
+    if (name[0] == '\0') unsetenv("ANYPS5_AUDIO_IN_DEVICE");
+    else setenv("ANYPS5_AUDIO_IN_DEVICE", name, 1);
+#endif
+}
+
+void CheckUnnamedDefaultDisconnect() {
+    SetConfiguredDevice("");
+    defaultName = nullptr;
+    allowUnnamedOpen = true;
+    haveSamples = true;
+    openAttempts = opened = closed = 0;
+    const int port = sceAudioInOpen(1, 0, 0, 256, 48000, 2);
+    Require(port > 0 && openAttempts == 1 && opened == 1 && openedName.empty(),
+            "an unnamed default input did not open successfully");
+    unplugged = true;
+    defaultName = "Restored microphone";
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    std::array<std::int16_t, 256 * 2> block{};
+    Require(sceAudioInInput(port, block.data()) == 256 && openAttempts == 2 && opened == 2
+            && openedName == "Restored microphone" && sceAudioInGetSilentState(port) == 0,
+            "the original port did not reconnect to the discovered default microphone");
+    Require(std::ranges::all_of(block, [](auto sample) { return sample == 0x3535; }),
+            "the reconnected default microphone did not deliver fresh samples");
+    Require(sceAudioInClose(port) == 0 && closed == 2, "the unnamed default port did not close both devices");
+    allowUnnamedOpen = false;
+    haveSamples = false;
+}
+
+void CheckNamedDeviceDoesNotPollDefault() {
+    SetConfiguredDevice("Headset microphone");
+    defaultName = "Headset microphone";
+    const int queriesBefore = defaultInfoQueries;
+    const int port = sceAudioInOpen(1, 0, 0, 256, 48000, 2);
+    Require(port > 0 && defaultInfoQueries == queriesBefore,
+            "an explicitly named input queried the system default");
+    unplugged = true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    std::array<std::int16_t, 256 * 2> block{};
+    Require(sceAudioInInput(port, block.data()) == 256 && defaultInfoQueries == queriesBefore,
+            "an explicitly named input began polling the system default after disconnect");
+    Require(sceAudioInClose(port) == 0, "the explicitly named control input did not close");
+    SetConfiguredDevice("");
+    unplugged = false;
+}
+
 void CheckMicrophoneThatAppearsLater(bool firstOpenTimesOut) {
     defaultName = nullptr;
     haveSamples = true;
@@ -161,6 +213,8 @@ void CheckMicrophoneThatAppearsLater(bool firstOpenTimesOut) {
 
 int main() {
     try {
+        CheckUnnamedDefaultDisconnect();
+        CheckNamedDeviceDoesNotPollDefault();
         CheckMicrophoneThatAppearsLater(false);
         CheckMicrophoneThatAppearsLater(true);
         defaultName = "Headset microphone";
