@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestMirror.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
@@ -156,6 +157,7 @@ void ServeBindlessTables(const Context& context, Recorder& recorder, std::span<c
     served.reserve(tables.size());
     for (const auto& registration : tables) served.push_back(context.textureService->Register(registration));
     context.textureService->Serve(served, recorder);
+    GuestMirror::RunBeforeRecordForTests();
 }
 
 bool BindlessStatsRequested() {

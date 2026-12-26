@@ -3,6 +3,8 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PushChannel.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestMirror.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
@@ -44,6 +46,13 @@ alignas(256) constexpr std::array<std::uint32_t, 28> SampleTableCode{
     0x20000000u, 0x9312b011u, 0xf42c0802u, 0x24000000u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu,
     0x3c800000u, 0x7e0402ffu, 0x3e000000u, 0xf09c8f08u, 0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u,
     0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 30> SampleTableByAddressCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0x7e020280u, 0xdc308000u,
+    0x03080001u, 0xbf8c3f70u, 0x7e220503u, 0x9312b011u, 0xf42c0802u, 0x24000000u, 0x360200bfu, 0x7e020d01u,
+    0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u, 0xf09c8f08u, 0x01090401u, 0x7e120202u,
+    0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 16> StoreLaneTableCode{
@@ -213,16 +222,61 @@ struct Fixture {
         Require(data != nullptr, "cannot reserve guest memory for the fixture");
         GuestArena::GuestArenaCommit_nid_postfix(data, Bytes, GuestReadWrite, Bytes);
         TablePointer = new (data) TableWords{};
-        KeysPointer = new (data + BlockBytes) KeyWords{};
+        auto* keys = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(BlockBytes, BlockBytes));
+        Require(keys != nullptr, "cannot reserve guest memory for the keys");
+        GuestArena::GuestArenaCommit_nid_postfix(keys, BlockBytes, GuestReadWrite, BlockBytes);
+        KeysPointer = new (keys) KeyWords{};
         SlotPointers[0] = new (data + 2u * BlockBytes) Slot{};
         SlotPointers[1] = new (data + 3u * BlockBytes) Slot{};
         GuestAllocations::Mutation mutation;
         mutation.Add(data, Bytes, true, true, true);
+        mutation.Add(keys, BlockBytes, true, false, true);
     }
 
     static constexpr std::size_t Bytes = 4u * BlockBytes;
     std::uint8_t* data = nullptr;
 };
+
+void MirroredKeyTests(Slot& slot) {
+    using AgcDriver::Graphics::GuestMirror;
+    const auto keys = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(KeysPointer));
+    const auto existing = [] {
+        auto* recorder = AgcDriver::Graphics::Recorder::Active();
+        return recorder != nullptr ? GuestMirror::Existing(recorder->Device()) : nullptr;
+    };
+    const auto resident = [&] {
+        const auto mirror = existing();
+        return mirror != nullptr && mirror->Contains(keys, keys + sizeof(KeyWords)) && mirror->StateForTests(keys) == AgcDriver::Graphics::GuestMirrorTable::State::Resident;
+    };
+    bool served = false;
+    bool changed = false;
+    for (int attempt = 0; attempt < 8 && !served; ++attempt) {
+        GuestMirror::SetBeforeRecordForTests([&] { served = resident(); });
+        Run(0x20, slot, SampleTableByAddressCode.data(), "a sample that reads its key by address");
+        RequireSampled(slot, [](std::uint32_t lane) { return lane; }, "a sample that reads its key by address");
+        AgcDriverWaitIdle_nid_postfix();
+    }
+    GuestMirror::SetBeforeRecordForTests(nullptr);
+#ifdef _WIN32
+    Require(served, "the key a heap dispatch reads by address never became resident in the guest mirror");
+#else
+    if (!served) {
+        std::cout << "skipped the mirrored key: it never became resident\n";
+        return;
+    }
+#endif
+    GuestMirror::SetBeforeRecordForTests([&] {
+        GuestMirror::SetBeforeRecordForTests([&] {
+            (*KeysPointer)[0] = 2;
+            existing()->NoteGpuWrite(keys, keys + sizeof(std::uint32_t));
+            changed = true;
+        });
+    });
+    Run(0x20, slot, SampleTableByAddressCode.data(), "a dispatch whose key was written while its image tables were served");
+    Require(changed, "nothing ran between serving a dispatch's image tables and its commands");
+    RequireSampled(slot, [](std::uint32_t lane) { return 0x5000u + lane; }, "a dispatch whose key was written while its image tables were served");
+    std::cout << "a write to a mirrored block while the image tables are served is what the dispatch reads\n";
+}
 
 void RunTests() {
     Fixture fixture;
@@ -285,6 +339,8 @@ void RunTests() {
     WaitDone(slot, "two queues: the store");
     WaitDone(reader, "two queues: the sample behind the label");
     RequireSampled(reader, [](std::uint32_t lane) { return lane; }, "a sample on one queue ordered by a label after a store on another queue");
+
+    if (std::getenv("APS5_ARM_BLOCKS") != nullptr && AgcDriver::Graphics::BindlessImagesRequested() && AgcDriver::Graphics::GuestMirror::Enabled()) MirroredKeyTests(slot);
 
     const auto noticePages = GuestArena::GuestArenaWriteNoticePages_nid_no_patch();
     if (!AgcDriver::Graphics::BindlessImagesRequested()) {
