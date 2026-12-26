@@ -4117,6 +4117,51 @@ void verifySrtTape() {
     const auto runtime = runtimeFor(userData);
     require(answers(*outOfRangePlan, runtime), "SRT tape: the tape refused a constant read past its V#");
     require(walk(*outOfRangePlan, runtime, true) == walk(*outOfRangePlan, runtime, false), "SRT tape: a constant read past its V# differs from the Evaluator's");
+
+    void* reserved = nullptr;
+#ifdef _WIN32
+    reserved = VirtualAlloc(nullptr, 4096, MEM_RESERVE, PAGE_NOACCESS);
+#else
+    reserved = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (reserved == MAP_FAILED) reserved = nullptr;
+#endif
+    require(reserved != nullptr, "SRT tape: cannot reserve an inaccessible page");
+    static std::uint64_t refusedPage = 0;
+    refusedPage = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(reserved));
+    const std::vector<std::uint32_t> userBranch{0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xbf8cc07fu, 0xbf068010u, 0xbf850006u, 0xf40c0202u, 0xfa000000u, 0xbf8cc07fu, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
+    std::array<std::uint32_t, 6> branchUserData{static_cast<std::uint32_t>(srtAddress), static_cast<std::uint32_t>(srtAddress >> 32u), 0u, 0u, 0u, 0u};
+    auto branchRequest = requestFor(0x26000u, userBranch);
+    branchRequest.context.userData = branchUserData;
+    const auto branchPlan = GetResourcePlan(branchRequest);
+    require(!branchPlan->controlFlow.empty() && branchPlan->info.images.size() == 1u, "SRT tape: the user-data branch has no branch around its image");
+    const auto* branchTape = Detail::SrtTape::For(*branchPlan);
+    require(branchTape != nullptr && branchTape->HasFlat(*branchPlan), "SRT tape: the user-data branch has no flat tape");
+    srt.fill(0u);
+    std::copy(outputV.begin(), outputV.end(), srt.begin() + 16);
+    SrtRuntime sides{branchUserData};
+    sides.readSpecializationMemory = readDirect;
+    sides.accessible = [](void*, std::uint64_t address, std::uint64_t bytes) { return address + bytes <= refusedPage || address >= refusedPage + 4096u; };
+    const auto branchActivity = branchPlan->descriptorSources.size();
+    const auto runFlat = [&](std::uint64_t pointer, std::uint32_t flag, std::vector<std::uint8_t>& active) {
+        srt[20] = flag;
+        branchUserData[4] = static_cast<std::uint32_t>(pointer);
+        branchUserData[5] = static_cast<std::uint32_t>(pointer >> 32u);
+        std::vector<DescriptorValue> results;
+        std::vector<std::uint32_t> flat;
+        return branchTape->RunFlat(*branchPlan, branchUserData, 0x26000u, true, results, flat, active, &sides);
+    };
+    std::array<std::uint32_t, 8> imageWords = valid;
+    const auto imageAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(imageWords.data()));
+    std::vector<std::uint8_t> active;
+    require(runFlat(imageAddress, 1u, active) && active.size() == branchActivity + 1u && active[branchActivity] == 1u, "SRT tape: the flat walk refused a taken branch over a mapped table");
+    const bool skipped = runFlat(refusedPage, 0u, active);
+    require(skipped && active.size() == branchActivity + 1u && active[branchActivity] == 0u, "SRT tape: the flat walk did not answer a skipped branch over an unmapped table with the image inactive");
+    require(!runFlat(refusedPage, 1u, active), "SRT tape: the flat walk answered a taken branch over an unmapped table");
+#ifdef _WIN32
+    VirtualFree(reserved, 0, MEM_RELEASE);
+#else
+    munmap(reserved, 4096);
+#endif
 }
 
 struct alignas(256) TableTexture {

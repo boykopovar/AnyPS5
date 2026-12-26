@@ -1,8 +1,15 @@
 #include <stdexcept>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include "prx/libSceAgcDriver/Execution/include/AsyncLog.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/ThinDraw.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileCounter.hpp"
@@ -750,6 +757,36 @@ bool UnlockedSettleEnabled() {
 }
 
 bool SettledWithoutLock(std::uint64_t address, std::size_t bytes, bool counted);
+
+struct LeftWrites {
+    static constexpr std::size_t Slots = 256;
+    std::mutex mutex;
+    std::array<std::pair<std::uint64_t, std::shared_ptr<const WriteRanges>>, Slots> slots{};
+    std::atomic<std::uint64_t> sequence{0};
+};
+
+LeftWrites& leftWrites() {
+    static auto* value = new LeftWrites;
+    return *value;
+}
+
+void noteLeftWrites(const WriteRanges* previous, const WriteRanges* next) {
+    if (previous == nullptr || previous->empty() || !AgcDriver::DriverDetail::ThinDrawEnabled()) return;
+    auto left = std::make_shared<WriteRanges>();
+    for (const auto& range : *previous) {
+        if (next != nullptr) {
+            const auto it = std::partition_point(next->begin(), next->end(), [&](const auto& entry) { return entry.second <= range.first; });
+            if (it != next->end() && it->first <= range.first && it->second >= range.second) continue;
+        }
+        left->push_back(range);
+    }
+    if (left->empty()) return;
+    auto& log = leftWrites();
+    std::lock_guard lock(log.mutex);
+    const auto at = log.sequence.load(std::memory_order_relaxed) + 1u;
+    log.slots[at % LeftWrites::Slots] = {at, std::move(left)};
+    log.sequence.store(at, std::memory_order_release);
+}
 
 bool HookSnapshotEnabled() {
     // Debug aid: APS5_NO_HOOK_SNAPSHOT=1 takes the GpuMutex on every access as before.
@@ -1630,6 +1667,7 @@ Recorder::~Recorder() {
     holdKept.clear();
     if (activeRecorder == this) {
         activeRecorder = nullptr;
+        noteLeftWrites(pendingWrites.load(std::memory_order_acquire).get(), nullptr);
         pendingWrites.store(nullptr, std::memory_order_release);
         submittedPendingWrites.store(nullptr, std::memory_order_release);
         openPendingWrites.store(nullptr, std::memory_order_release);
@@ -2370,6 +2408,26 @@ bool Recorder::SnapshotOverlaps(const WriteRanges* snapshot, std::uint64_t addre
     return AgcDriver::Graphics::SnapshotOverlaps(snapshot, address, bytes);
 }
 
+std::uint64_t Recorder::LeftWritesSequence() {
+    return leftWrites().sequence.load(std::memory_order_acquire);
+}
+
+bool Recorder::WritesLeftSince(std::uint64_t since, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    auto& log = leftWrites();
+    const auto now = log.sequence.load(std::memory_order_acquire);
+    if (now == since || ranges.empty()) return false;
+    if (now < since || now - since > LeftWrites::Slots) return true;
+    std::lock_guard lock(log.mutex);
+    for (auto at = since + 1u; at <= now; ++at) {
+        const auto& slot = log.slots[at % LeftWrites::Slots];
+        if (slot.first != at) return true;
+        for (const auto& [begin, end] : ranges) {
+            if (end > begin && AgcDriver::Graphics::SnapshotOverlaps(slot.second.get(), begin, static_cast<std::size_t>(end - begin))) return true;
+        }
+    }
+    return false;
+}
+
 void Recorder::CountSync(int source, const void* site) {
     if (source < 0 || source >= 5) return;
     ++syncCounts[source];
@@ -2694,6 +2752,51 @@ void Recorder::ensureOpen() {
     }
 }
 
+namespace {
+
+thread_local void* storeFlushCaller = nullptr;
+
+bool labelCloseCallers() {
+    static const bool enabled = std::getenv("APS5_LABEL_CLOSE_CALLERS") != nullptr;
+    return enabled;
+}
+
+void noteLabelClose(void* direct) {
+    if (!labelCloseCallers()) return;
+    void* frames[5]{};
+    frames[0] = direct;
+    frames[1] = storeFlushCaller;
+    const std::size_t captured = 2;
+    std::uintptr_t mixed = 0;
+    for (std::size_t index = 0; index < captured; ++index) mixed = mixed * 1000003u ^ reinterpret_cast<std::uintptr_t>(frames[index]);
+    static std::mutex mutex;
+    static std::unordered_map<std::uintptr_t, std::array<void*, 5>> chains;
+    static std::unordered_map<void*, std::uint64_t> counts;
+    void* caller = reinterpret_cast<void*>(mixed);
+    static std::uint64_t total = 0;
+    std::lock_guard lock(mutex);
+    ++counts[caller];
+    chains[mixed] = {frames[0], frames[1], frames[2], frames[3], frames[4]};
+    if ((++total % 2000u) != 0u) return;
+    std::vector<std::pair<void*, std::uint64_t>> sorted(counts.begin(), counts.end());
+    std::sort(sorted.begin(), sorted.end(), [](const auto& left, const auto& right) { return left.second > right.second; });
+    void* module = nullptr;
+#ifdef _WIN32
+    HMODULE handle = nullptr;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(&noteLabelClose), &handle);
+    module = reinterpret_cast<void*>(handle);
+#endif
+    std::fprintf(stderr, "[label-close] %llu closes; top callers (module base %p):\n", static_cast<unsigned long long>(total), module);
+    const auto base = reinterpret_cast<std::uintptr_t>(module);
+    for (std::size_t index = 0; index < sorted.size() && index < 6; ++index) {
+        const auto& chain = chains[reinterpret_cast<std::uintptr_t>(sorted[index].first)];
+        const auto offset = [&](void* frame) { return static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(frame) - base); };
+        std::fprintf(stderr, "[label-close]   %llu: +0x%llx +0x%llx +0x%llx +0x%llx +0x%llx\n", static_cast<unsigned long long>(sorted[index].second), offset(chain[0]), offset(chain[1]), offset(chain[2]), offset(chain[3]), offset(chain[4]));
+    }
+}
+
+}
+
 void Recorder::RecordStore(VkBuffer buffer, VkDeviceSize offset, std::span<const std::byte> bytes, std::uint64_t address) {
     if (bytes.empty()) return;
     ensureOpen();
@@ -2725,7 +2828,10 @@ void Recorder::RecordStore(VkBuffer buffer, VkDeviceSize offset, std::span<const
     // A label says the work before it is done: the queued key stores (results of that work) land
     // ahead of every store of the run.
     if (!open->keyStores.empty()) recordKeyStores(true);
-    if (open->renderPass.open) endOpenRenderPass(PassBreak::Label);
+    if (open->renderPass.open) {
+        noteLabelClose(__builtin_return_address(0));
+        endOpenRenderPass(PassBreak::Label);
+    }
     open->coveredAccess = 0;
     open->coveredStages = 0;
     // Two transfers to the same bytes have no order of their own within the run.
@@ -2802,7 +2908,10 @@ bool Recorder::closeStoreRun(bool atSubmit) {
         // A label says the work before it is done: the queued key stores (results of that work)
         // land ahead of every store of the run, and the pass a draw left open ends.
         if (!open->keyStores.empty()) recordKeyStores(true);
-        if (open->renderPass.open) endOpenRenderPass(PassBreak::Label);
+        if (open->renderPass.open) {
+            noteLabelClose(__builtin_return_address(0));
+            endOpenRenderPass(PassBreak::Label);
+        }
         const auto commands = open->commands;
         run.timing = beginTiming(ClassKey(CommandClass::LabelRun));
         if (BarrierValidate()) {
@@ -2914,7 +3023,13 @@ bool Recorder::AnyQueuedStore(const std::function<bool(std::uint64_t, std::uint6
 
 void Recorder::FlushStores() {
     if (open == nullptr || open->run.queued.empty()) return;
+    if (!labelCloseCallers()) {
+        closeStoreRun(false);
+        return;
+    }
+    storeFlushCaller = __builtin_return_address(0);
     closeStoreRun(false);
+    storeFlushCaller = nullptr;
 }
 
 namespace {
@@ -4666,6 +4781,36 @@ bool Recorder::GuestWritesPendingIn(std::uint64_t address, std::size_t bytes) co
     return PendingWriteOverlaps(address, bytes) || PendingLabelIn(address, bytes) || QueuedStoreOverlaps(address, bytes) || (QueuedLabelsOnThread::Get() && QueuedLabelOverlaps(address, bytes));
 }
 
+namespace {
+
+std::uint64_t cleanInputKey(std::uint64_t address, std::size_t bytes, Recorder::SnapshotUse use, std::size_t from, bool mirrored) {
+    auto key = (address * 0x9e3779b97f4a7c15ull) ^ (static_cast<std::uint64_t>(bytes) * 0xbf58476d1ce4e5b9ull);
+    key ^= (static_cast<std::uint64_t>(from) << 7u) ^ (static_cast<std::uint64_t>(use) << 1u) ^ (mirrored ? 1u : 0u);
+    return key ^ (key >> 29u);
+}
+
+}
+
+std::shared_ptr<Buffer> Recorder::CleanDrawSnapshot(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::uint32_t* derived, std::size_t from, std::uint32_t* lowest, bool mirrored) {
+    const auto found = cleanInputs.find(cleanInputKey(address, bytes, use, from, mirrored));
+    if (found == cleanInputs.end()) return {};
+    const auto& entry = found->second;
+    if (entry.address != address || entry.bytes != bytes || entry.use != use || entry.from != from || entry.mirrored != mirrored) return {};
+    if (entry.registryGeneration != GuestAllocations::GuestAllocationsGeneration_nid_postfix() || !GuestMemory::CleanSince(address + from, bytes - from, entry.tick)) return {};
+    auto buffer = entry.buffer.lock();
+    if (buffer == nullptr) return {};
+    if (derived != nullptr) *derived = entry.derived;
+    if (lowest != nullptr) *lowest = entry.lowest;
+    return buffer;
+}
+
+void Recorder::NoteCleanDrawSnapshot(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::size_t from, bool mirrored, std::uint64_t tick, std::shared_ptr<Buffer> buffer, std::uint32_t derived, std::uint32_t lowest) {
+    if (use == SnapshotUse::Storage || use == SnapshotUse::PaddedVertex || from >= bytes || buffer == nullptr) return;
+    if (!GuestMemory::CleanTracked(address + from, bytes - from)) return;
+    if (cleanInputs.size() >= 16384) cleanInputs.clear();
+    cleanInputs[cleanInputKey(address, bytes, use, from, mirrored)] = CleanInput{address, bytes, from, use, mirrored, tick, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), std::move(buffer), derived, lowest};
+}
+
 std::shared_ptr<Buffer> Recorder::ReusableDrawSnapshot(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::uint32_t* derived, std::uint64_t generation, VkDeviceSize* offset, std::size_t from, std::uint32_t* lowest, bool mirrored) {
     Require(from == 0 || (use == SnapshotUse::Vertex && from < bytes), "only a vertex snapshot starts past its address");
     auto found = use == SnapshotUse::Vertex ? drawSnapshots.lower_bound({address, use, bytes}) : drawSnapshots.find({address, use, bytes});
@@ -5108,6 +5253,7 @@ void Recorder::publishPendingWrites(std::span<const std::pair<std::uint64_t, std
     publishedWriteRangesValid = std::all_of(merged->begin(), merged->end(), [](const auto& range) { return range.second > range.first; });
     publishedWriteRanges = merged;
     published = merged;
+    if (!extend) noteLeftWrites(previous.get(), merged.get());
     pendingWrites.store(std::move(merged), std::memory_order_release);
     publishGeneration.fetch_add(1, std::memory_order_release);
     ++snapshotRebuilds;
@@ -6691,7 +6837,7 @@ bool Recorder::Reap() {
 }
 
 std::exception_ptr Recorder::ReapForSubmission() {
-    Reap();
+    ReapIfDue();
     if (!GuestMemory::GpuMutex().HeldByThisThread() || Active() != this) return nullptr;
     try {
         if (!storageReclaimRequested && !StorageCacheOverCap(context)) return nullptr;
@@ -6700,6 +6846,24 @@ std::exception_ptr Recorder::ReapForSubmission() {
         return std::current_exception();
     }
     return nullptr;
+}
+
+void Recorder::ReapIfDue() {
+    static const auto interval = std::chrono::microseconds([] {
+        const char* text = std::getenv("APS5_REAP_INTERVAL_US");
+        return text != nullptr ? std::strtol(text, nullptr, 10) : 100l;
+    }());
+    if (validationFailure != nullptr) {
+        Reap();
+        return;
+    }
+    if (inFlight.empty()) return;
+    const auto front = inFlight.front()->fence;
+    const auto now = std::chrono::steady_clock::now();
+    if (interval.count() != 0 && front == pendingFront && now - pendingSeen < interval) return;
+    Reap();
+    pendingFront = inFlight.empty() ? VK_NULL_HANDLE : inFlight.front()->fence;
+    pendingSeen = now;
 }
 
 void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool releaseNow, bool publishActions) {

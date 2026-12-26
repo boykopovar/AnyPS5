@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/ThinDraw.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
@@ -391,6 +392,7 @@ void DrawFinisher::Enqueue(Job job, Pending held) {
 void DrawFinisher::run() {
     NameDriverThread("draw-finish");
     PerformanceTrace::BindThread("draw finisher");
+    StartFinisherSampler();
     ReserveFinisherCore();
     for (;;) {
         Job* job = nullptr;
@@ -654,8 +656,46 @@ void DrawPipeline::reportIfDue(std::chrono::steady_clock::time_point now) {
     if (now - lastReport >= std::chrono::seconds(10)) report(now);
 }
 
+std::atomic<std::uint32_t>& DrawPipeline::WorkerOpcode() {
+    static std::atomic<std::uint32_t> opcode{0};
+    return opcode;
+}
+
+namespace {
+
+bool idleStatsEnabled() {
+    static const bool enabled = std::getenv("APS5_IDLE_STATS") != nullptr;
+    return enabled;
+}
+
+std::array<std::atomic<std::uint64_t>, 257> idleNsByOpcode{};
+std::array<std::atomic<std::uint64_t>, 257> idlesByOpcode{};
+
+}
+
+bool DrawPipeline::IdleStatsEnabled() {
+    return idleStatsEnabled();
+}
+
 void DrawPipeline::report(std::chrono::steady_clock::time_point now) {
     lastReport = now;
+    if (idleStatsEnabled()) {
+        std::array<std::pair<std::uint64_t, std::uint32_t>, 257> idle{};
+        std::uint64_t total = 0;
+        for (std::uint32_t op = 0; op < 257; ++op) {
+            idle[op] = {idleNsByOpcode[op].exchange(0, std::memory_order_relaxed), op};
+            total += idle[op].first;
+        }
+        std::sort(idle.begin(), idle.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::string text;
+        for (std::size_t i = 0; i < 8 && idle[i].first != 0; ++i) {
+            char item[64];
+            std::snprintf(item, sizeof(item), " 0x%03x %.1f ms (%llu)", idle[i].second, static_cast<double>(idle[i].first) / 1e6, static_cast<unsigned long long>(idlesByOpcode[idle[i].second].load(std::memory_order_relaxed)));
+            text += item;
+        }
+        for (auto& count : idlesByOpcode) count.store(0, std::memory_order_relaxed);
+        AgcDriver::ProfilePrint_nid_no_patch("[committer-idle] (10 s) %.1f ms idle, by the worker's packet when it began:%s\n", static_cast<double>(total) / 1e6, text.c_str());
+    }
     std::string drainText;
     for (std::size_t i = 0; i < drains.size(); ++i) {
         char item[64];
@@ -705,6 +745,10 @@ void DrawPipeline::report(std::chrono::steady_clock::time_point now) {
 }
 
 
+void BeginCommitWrap();
+void NoteCommitWrap(std::size_t index);
+void EndCommitWrap();
+
 void DrawPipeline::run() {
     committerThread.store(CurrentThreadId(), std::memory_order_release);
     NameDriverThread("draw-commit");
@@ -723,6 +767,9 @@ void DrawPipeline::run() {
     for (;;) {
         Commit* commit = nullptr;
         bool isDraw = false;
+        const bool idleTimed = idleStatsEnabled() && outstanding.load(std::memory_order_acquire) == 0;
+        const auto idleOpcode = idleTimed ? std::min<std::uint32_t>(WorkerOpcode().load(std::memory_order_relaxed), 256u) : 0u;
+        const auto idleStart = idleTimed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         SpinUntil(HandoffSpinWindow(), [&] { return outstanding.load(std::memory_order_acquire) != 0; });
         {
             std::unique_lock lock(mutex);
@@ -762,6 +809,15 @@ void DrawPipeline::run() {
             const auto kindIndex = static_cast<std::size_t>(items.front().kind);
             kindCommits[kindIndex].fetch_add(1, std::memory_order_relaxed);
             kindNs[kindIndex].fetch_add(spent, std::memory_order_relaxed);
+            const auto serial = retiredItems.load(std::memory_order_relaxed) + 1u;
+            for (const auto& range : ThinDrawEnabled() ? std::span<const Range>(items.front().writes) : std::span<const Range>()) {
+                constexpr std::size_t retiredWriteLog = 4096;
+                if (retiredWrites.empty()) retiredWrites.resize(retiredWriteLog);
+                auto& slot = retiredWrites[retiredWriteCount % retiredWrites.size()];
+                if (retiredWriteCount >= retiredWrites.size()) retiredWriteFloor = slot.serial;
+                slot = {serial, range};
+                ++retiredWriteCount;
+            }
             retired.push_back(std::move(items.front()));
             items.pop_front();
             retiredItems.fetch_add(1, std::memory_order_release);
@@ -1057,6 +1113,23 @@ bool DrawPipeline::WrittenSince(Watch& watch, const std::vector<Range>& reads) {
     const auto first = static_cast<std::size_t>(watch.retired - reclaimedItems);
     for (std::size_t index = first; index < first + static_cast<std::size_t>(since); ++index) {
         if (overlaps(retired[index].writes)) return true;
+    }
+    return false;
+}
+
+bool DrawPipeline::WrittenSinceRetired(std::uint64_t since, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    if (outstanding.load(std::memory_order_acquire) == 0 && retiredItems.load(std::memory_order_acquire) == since) return false;
+    const auto overlaps = [&](const Range& write) {
+        return std::any_of(ranges.begin(), ranges.end(), [&write](const auto& read) { return read.first < write.second && write.first < read.second; });
+    };
+    std::lock_guard lock(mutex);
+    if (std::any_of(queuedWrites.begin(), queuedWrites.end(), [&](const auto& entry) { return overlaps(entry.first); })) return true;
+    if (retiredItems.load(std::memory_order_relaxed) == since) return false;
+    if (since < retiredWriteFloor) return true;
+    for (auto count = retiredWriteCount; count != 0 && retiredWriteCount - count < retiredWrites.size(); --count) {
+        const auto& entry = retiredWrites[(count - 1u) % retiredWrites.size()];
+        if (entry.serial <= since) break;
+        if (overlaps(entry.range)) return true;
     }
     return false;
 }

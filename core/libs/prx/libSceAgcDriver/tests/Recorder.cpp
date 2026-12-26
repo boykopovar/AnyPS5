@@ -5683,7 +5683,8 @@ void resourceReadTests(const Device& device, Recorder& recorder) {
         AgcDriver::GuestMemory::MarkWritten(element, elementBytes);
         auto second = resources.PrepareDrawBindings(snapshotRecorder);
         Require(second != nullptr && second->snapshots.size() == 1, "cached draw input was not snapshotted again");
-        Require(first->allocation.set != second->allocation.set, "in-flight draws share mutable descriptor bindings");
+        const bool sharedImmutable = first->sharedSets != nullptr && first->sharedSets == second->sharedSets && ((first->dynamicOffsets == nullptr) != (second->dynamicOffsets == nullptr) || (first->dynamicOffsets != nullptr && *first->dynamicOffsets != *second->dynamicOffsets) || first->snapshots[0].buffer != second->snapshots[0].buffer);
+        Require(first->allocation.set != second->allocation.set || sharedImmutable, "in-flight draws share mutable descriptor bindings");
         std::memset(reinterpret_cast<void*>(element), 0x33, elementBytes);
         AgcDriver::GuestMemory::MarkWritten(element, elementBytes);
         auto downloaded = std::make_shared<Buffer>(snapshotContext, elementBytes * 2, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -7750,7 +7751,7 @@ private:
             contents.written[{write.dstSet, write.dstBinding}] += write.descriptorCount;
             for (std::uint32_t element = 0; element < write.descriptorCount; ++element) {
                 const auto key = std::pair{write.dstBinding, write.dstArrayElement + element};
-                if (write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) contents.buffers[key] = write.pBufferInfo[element];
+                if (write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) contents.buffers[key] = write.pBufferInfo[element];
                 else contents.images[key] = write.pImageInfo[element];
             }
         }
@@ -7809,7 +7810,8 @@ void drawDescriptorWriteTests(const Device& device, Recorder& recorder) {
                 const bool replaced = key.first == (allocation == 0 ? 2u : 7u);
                 const auto expected = replaced ? draw->snapshots.front().buffer->Handle() : before.buffer;
                 const auto expectedOffset = replaced ? draw->snapshots.front().offset : before.offset;
-                Require(after.buffer == expected && after.offset == expectedOffset && after.range == before.range, "snapshot update replaced the wrong buffer or changed its range");
+                const bool offsetMatches = after.offset == expectedOffset || (draw->dynamicOffsets != nullptr && std::ranges::any_of(*draw->dynamicOffsets, [&](const auto& set) { return std::ranges::any_of(set, [&](std::uint32_t dynamic) { return after.offset + dynamic == expectedOffset; }); }));
+                Require(after.buffer == expected && offsetMatches && after.range == before.range, "snapshot update replaced the wrong buffer or changed its range");
             }
             for (const auto& [key, before] : original.images) {
                 const auto after = actual.images.at(key);

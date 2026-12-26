@@ -7,6 +7,11 @@
 #include "IntermediateRepresentation/IrBuilder.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 
+#include <atomic>
+#include <array>
+#include <cstdio>
+#include <functional>
+#include <unordered_map>
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -582,7 +587,314 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
     return false;
 }
 
+
+void SrtTape::compileFlat(const IrResourcePlan& plan) const {
+    std::vector<std::uint32_t> registerOf(nodes.size(), NoNode);
+    std::unordered_map<const void*, std::uint32_t> leafSlots;
+    const bool compact = !plan.compact.values.empty();
+    for (std::uint32_t slot = 0; slot < plan.srtReads.size(); ++slot) {
+        const auto& read = plan.srtReads[slot];
+        if (read.value == nullptr || read.flatOffset >= plan.pureFlatSlots.size() || plan.pureFlatSlots[read.flatOffset] == 0u) continue;
+        const void* identity = compact ? (slot < plan.compact.srtReads.size() ? CompactNode::SrtRead(plan, slot).Identity() : nullptr) : IrNode::SrtRead(plan, slot).Identity();
+        if (identity != nullptr) leafSlots.emplace(identity, read.flatOffset);
+    }
+    std::vector<FlatInst> code;
+    bool ok = true;
+    const auto supported = [](Op op) {
+        switch (op) {
+            case Op::Fail: case Op::Const: case Op::UserData: case Op::ShaderBase: case Op::Read: case Op::ReadConstBuffer: case Op::ExtractHalf: case Op::AddCarry: case Op::ConstructU64:
+            case Op::IAdd32: case Op::IAdd64: case Op::ISub32: case Op::ISub64: case Op::IMul32: case Op::BitwiseAnd32: case Op::BitwiseAnd64: case Op::BitwiseOr32:
+            case Op::ShiftLeftLogical32: case Op::ShiftLeftLogical64: case Op::ShiftRightLogical32: case Op::ShiftRightLogical64: case Op::Select: case Op::IEqual32: case Op::INotEqual32: case Op::LogicalNot: case Op::LogicalAnd: case Op::LogicalOr: case Op::LogicalXor: case Op::ULessThan32: case Op::UGreaterThan32: case Op::SLessThan32:
+                return true;
+            default: return false;
+        }
+    };
+    std::function<std::uint32_t(std::uint32_t)> emit = [&](std::uint32_t index) -> std::uint32_t {
+        if (!ok || index >= nodes.size()) {
+            ok = false;
+            return 0u;
+        }
+        if (registerOf[index] != NoNode) return registerOf[index];
+        const auto& node = nodes[index];
+        if (!supported(node.op) || node.argumentCount > 5u) {
+            ok = false;
+            return 0u;
+        }
+        FlatInst inst;
+        inst.op = node.op;
+        inst.component = node.component;
+        inst.immediate = node.immediate;
+        inst.clean = node.clean;
+        inst.loaded = node.loaded;
+        if (node.source != nullptr) {
+            const auto leaf = leafSlots.find(node.source);
+            if (leaf != leafSlots.end()) inst.leafSlot = static_cast<std::int32_t>(leaf->second);
+        }
+        inst.arguments.fill(NoNode);
+        for (std::uint8_t argument = 0; argument < node.argumentCount; ++argument) {
+            if (argument == 0 && node.baseWord >= 0) {
+                inst.origin = node.baseWord;
+                FlatInst word;
+                word.op = Op::UserData;
+                word.baseOnly = true;
+                word.immediate = static_cast<std::uint64_t>(node.baseWord);
+                word.arguments.fill(NoNode);
+                code.push_back(word);
+                inst.arguments[0] = static_cast<std::uint32_t>(code.size() - 1u);
+                continue;
+            }
+            inst.arguments[argument] = emit(node.arguments[argument]);
+        }
+        if (!ok) return 0u;
+        code.push_back(inst);
+        registerOf[index] = static_cast<std::uint32_t>(code.size() - 1u);
+        return registerOf[index];
+    };
+    std::vector<std::uint32_t> sources;
+    for (const auto sourceIndex : plan.materializationSources) {
+        if (sourceIndex >= plan.descriptorSources.size() || sourceIndex >= sourceDwords.size()) return;
+        for (std::uint32_t dword = 0; dword < plan.descriptorSources[sourceIndex].dwordCount; ++dword) sources.push_back(emit(sourceDwords[sourceIndex][dword]));
+    }
+    std::vector<std::uint32_t> slots;
+    for (std::size_t slot = 0; slot < plan.srtReads.size(); ++slot) {
+        if (slot >= flatRoots.size()) return;
+        slots.push_back(emit(flatRoots[slot]));
+    }
+    std::vector<std::uint32_t> conditions(plan.controlFlow.size(), NoNode);
+    for (std::size_t block = 0; block < plan.controlFlow.size(); ++block) {
+        if (block < conditionRoots.size() && conditionRoots[block] != NoNode) conditions[block] = emit(conditionRoots[block]);
+    }
+    if (!ok) return;
+    flatCode = std::move(code);
+    flatSourceRegisters = std::move(sources);
+    flatSlotRegisters = std::move(slots);
+    flatConditionRegisters = std::move(conditions);
+    flatReady = true;
+}
+
+bool SrtTape::HasFlat(const IrResourcePlan& plan) const {
+    std::call_once(flatOnce, [&] { compileFlat(plan); });
+    return flatReady;
+}
+
+bool SrtTape::RunFlat(const IrResourcePlan& plan, std::span<const std::uint32_t> userData, std::uint64_t shaderBase, bool conditionsEvaluable, std::vector<DescriptorValue>& results, std::vector<std::uint32_t>& flat, std::vector<std::uint8_t>& activeSources, const SrtRuntime* sides) const {
+    auto* use = sides != nullptr ? sides->userDataUse : nullptr;
+    auto* trace = sides != nullptr ? sides->readTrace : nullptr;
+    if (!HasFlat(plan)) {
+        return false;
+    }
+    constexpr std::size_t Inline = 1024;
+    std::array<std::uint64_t, Inline> inlineRegisters;
+    std::array<std::uint8_t, Inline> inlinePoison;
+    std::vector<std::uint64_t> heapRegisters;
+    std::vector<std::uint8_t> heapPoison;
+    std::uint64_t* r = inlineRegisters.data();
+    std::uint8_t* poison = inlinePoison.data();
+    if (flatCode.size() > Inline) {
+        heapRegisters.resize(flatCode.size());
+        heapPoison.resize(flatCode.size());
+        r = heapRegisters.data();
+        poison = heapPoison.data();
+    }
+    for (std::size_t index = 0; index < flatCode.size(); ++index) {
+        const auto& inst = flatCode[index];
+        std::uint8_t bad = 0;
+        std::array<std::uint64_t, 4> operand{};
+        for (std::size_t argument = 0; argument < 4; ++argument) {
+            const auto from = inst.arguments[argument];
+            if (from < index) {
+                operand[argument] = r[from];
+                bad |= poison[from];
+            }
+        }
+        const auto a = operand[0];
+        const auto b = operand[1];
+        const auto c = operand[2];
+        const auto d = operand[3];
+        std::uint64_t result = 0;
+        switch (inst.op) {
+            case Op::Fail: bad = 1; break;
+            case Op::Const: result = inst.immediate; break;
+            case Op::UserData:
+                if (inst.immediate >= userData.size()) bad = 1;
+                else result = userData[static_cast<std::size_t>(inst.immediate)];
+                if (use != nullptr && !inst.baseOnly && !bad) use->asValue |= inst.immediate < SrtUserDataUse::TrackedWords ? std::uint64_t {1} << inst.immediate : ~std::uint64_t {0};
+                if (use != nullptr && inst.baseOnly && !bad && inst.immediate < SrtUserDataUse::TrackedWords) use->asBase |= std::uint64_t {1} << inst.immediate;
+                break;
+            case Op::ShaderBase: result = shaderBase; break;
+            case Op::Read:
+            case Op::ReadConstBuffer: {
+                if (bad) break;
+                const auto base = inst.op == Op::ReadConstBuffer ? ConstBufferBase(a, b) : ((b << 32u) | static_cast<std::uint32_t>(a)) & AddressMask;
+                const auto immediate = static_cast<std::int64_t>(inst.immediate);
+                std::uint64_t address = 0;
+                if (inst.op == Op::ReadConstBuffer) {
+                    const auto byteOffset = static_cast<std::uint64_t>(immediate) + static_cast<std::uint32_t>(c);
+                    const auto aligned = byteOffset & ~std::uint64_t {3};
+                    const auto stride = (static_cast<std::uint32_t>(b) >> 16u) & 0x3fffu;
+                    const auto size = stride == 0u ? static_cast<std::uint64_t>(static_cast<std::uint32_t>(d)) : static_cast<std::uint64_t>(stride) * static_cast<std::uint32_t>(d);
+                    if (aligned > size || size - aligned < sizeof(std::uint32_t)) break;
+                    address = ((base & ~std::uint64_t {3}) + byteOffset) & ~std::uint64_t {3};
+                } else {
+                    const auto relative = (immediate & ~std::int64_t {3}) + static_cast<std::int64_t>(static_cast<std::uint32_t>(c) & ~3u);
+                    if (!AddSignedAddress(base & ~std::uint64_t {3}, relative, address)) {
+                        bad = 1;
+                        break;
+                    }
+                }
+                if (base == 0u || address < 0x10000u) {
+                    bad = 1;
+                    break;
+                }
+                if (sides == nullptr || sides->accessible == nullptr || !sides->accessible(sides->userContext, address, sizeof(std::uint32_t))) {
+                    bad = 1;
+                    break;
+                }
+                if (use != nullptr) use->reads.emplace_back(address, inst.origin);
+                if (trace != nullptr) {
+                    if (inst.leafSlot >= 0) trace->leaves.emplace_back(static_cast<std::uint32_t>(inst.leafSlot), address);
+                    else trace->otherReads.push_back(address);
+                }
+                std::uint32_t word = 0;
+                if (inst.clean && sides != nullptr && sides->readSpecializationMemory != nullptr) {
+                    if (!sides->readSpecializationMemory(sides->userContext, address, &word)) {
+                        bad = 1;
+                        break;
+                    }
+                } else {
+                    std::memcpy(&word, reinterpret_cast<const void*>(address), sizeof(word));
+                }
+                result = word;
+                break;
+            }
+            case Op::ExtractHalf: result = static_cast<std::uint32_t>(a >> (inst.component * 32u)); break;
+            case Op::AddCarry: {
+                const auto sum = static_cast<std::uint64_t>(static_cast<std::uint32_t>(a)) + static_cast<std::uint32_t>(b);
+                result = inst.component == 0u ? static_cast<std::uint32_t>(sum) : static_cast<std::uint32_t>(sum >> 32u);
+                break;
+            }
+            case Op::ConstructU64: result = static_cast<std::uint32_t>(a) | (static_cast<std::uint64_t>(static_cast<std::uint32_t>(b)) << 32u); break;
+            case Op::IAdd32: result = static_cast<std::uint32_t>(a + b); break;
+            case Op::IAdd64: result = a + b; break;
+            case Op::ISub32: result = static_cast<std::uint32_t>(a - b); break;
+            case Op::ISub64: result = a - b; break;
+            case Op::IMul32: result = static_cast<std::uint32_t>(a * b); break;
+            case Op::BitwiseAnd32: result = static_cast<std::uint32_t>(a & b); break;
+            case Op::BitwiseAnd64: result = a & b; break;
+            case Op::BitwiseOr32: result = static_cast<std::uint32_t>(a | b); break;
+            case Op::ShiftLeftLogical32: result = static_cast<std::uint32_t>(a) << (b & 31u); break;
+            case Op::ShiftLeftLogical64: result = a << (b & 63u); break;
+            case Op::ShiftRightLogical32: result = static_cast<std::uint32_t>(a) >> (b & 31u); break;
+            case Op::ShiftRightLogical64: result = a >> (b & 63u); break;
+            case Op::Select: {
+                const auto chosen = a != 0u ? 1u : 2u;
+                result = a != 0u ? b : c;
+                bad = poison[inst.arguments[0]];
+                if (!bad && inst.arguments[chosen] < index) bad = poison[inst.arguments[chosen]];
+                break;
+            }
+            case Op::IEqual32: result = static_cast<std::uint32_t>(a) == static_cast<std::uint32_t>(b) ? 1u : 0u; break;
+            case Op::INotEqual32: result = static_cast<std::uint32_t>(a) != static_cast<std::uint32_t>(b) ? 1u : 0u; break;
+            case Op::LogicalNot: result = a == 0u ? 1u : 0u; break;
+            case Op::LogicalXor: result = (a != 0u) != (b != 0u) ? 1u : 0u; break;
+            case Op::LogicalAnd:
+            case Op::LogicalOr: {
+                const bool decisive = inst.op == Op::LogicalOr;
+                const bool firstBad = inst.arguments[0] < index && poison[inst.arguments[0]];
+                const bool secondBad = inst.arguments[1] < index && poison[inst.arguments[1]];
+                if (!firstBad && (a != 0u) == decisive) bad = 0, result = decisive ? 1u : 0u;
+                else if (!secondBad && (b != 0u) == decisive) bad = 0, result = decisive ? 1u : 0u;
+                else result = decisive ? 0u : 1u;
+                break;
+            }
+            case Op::ULessThan32: result = static_cast<std::uint32_t>(a) < static_cast<std::uint32_t>(b) ? 1u : 0u; break;
+            case Op::UGreaterThan32: result = static_cast<std::uint32_t>(a) > static_cast<std::uint32_t>(b) ? 1u : 0u; break;
+            case Op::SLessThan32: result = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)) < std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b)) ? 1u : 0u; break;
+            default: return false;
+        }
+        r[index] = result;
+        poison[index] = bad;
+    }
+    const auto imageBase = plan.descriptorSources.size();
+    auto& active = activeSources;
+    active.assign(imageBase + plan.info.images.size(), 1u);
+    thread_local std::vector<std::uint8_t> activeFlat;
+    activeFlat.assign(plan.srtReads.size(), 1u);
+    thread_local std::vector<std::uint8_t> visited;
+    thread_local std::vector<std::uint32_t> pending;
+    if (!plan.controlFlow.empty()) {
+        for (const auto& block : plan.controlFlow) {
+            for (const auto source : block.sources) {
+                if (source >= active.size()) return false;
+                active[source] = 0u;
+            }
+            for (const auto image : block.images) {
+                if (image >= plan.info.images.size()) return false;
+                active[imageBase + image] = 0u;
+            }
+            for (const auto slot : block.flatSlots) {
+                if (slot >= activeFlat.size()) return false;
+                activeFlat[slot] = 0u;
+            }
+        }
+        visited.assign(plan.controlFlow.size(), 0u);
+        pending.assign(1, 0u);
+        while (!pending.empty()) {
+            const auto index = pending.back();
+            pending.pop_back();
+            if (index >= visited.size()) return false;
+            if (visited[index]) continue;
+            visited[index] = 1u;
+            const auto& block = plan.controlFlow[index];
+            for (const auto source : block.sources) active[source] = 1u;
+            for (const auto image : block.images) active[imageBase + image] = 1u;
+            for (const auto slot : block.flatSlots) activeFlat[slot] = 1u;
+            const auto condition = flatConditionRegisters[index];
+            if (conditionsEvaluable && condition != NoNode) {
+                if (poison[condition]) {
+                    return false;
+                }
+                if (block.successors.size() < 2) return false;
+                pending.push_back(block.successors[static_cast<std::uint32_t>(r[condition]) != 0u ? 0u : 1u]);
+            } else {
+                pending.insert(pending.end(), block.successors.begin(), block.successors.end());
+            }
+        }
+        if (!ApplySourceBlockGuards(plan, visited, active)) return false;
+    }
+    results.clear();
+    std::size_t next = 0;
+    for (const auto sourceIndex : plan.materializationSources) {
+        DescriptorValue value;
+        value.dwordCount = plan.descriptorSources[sourceIndex].dwordCount;
+        for (std::uint32_t dword = 0; dword < value.dwordCount; ++dword) {
+            const auto reg = flatSourceRegisters[next++];
+            if (!active[sourceIndex]) continue;
+            if (poison[reg]) {
+                return false;
+            }
+            value.dwords[dword] = static_cast<std::uint32_t>(r[reg]);
+        }
+        results.push_back(value);
+    }
+    flat.assign(plan.srtReads.size(), 0u);
+    for (std::size_t slot = 0; slot < plan.srtReads.size(); ++slot) {
+        const auto offset = plan.srtReads[slot].flatOffset;
+        if (offset >= flat.size() || activeFlat[offset] == 0u) continue;
+        const auto reg = flatSlotRegisters[slot];
+        if (poison[reg]) {
+            return false;
+        }
+        flat[offset] = static_cast<std::uint32_t>(r[reg]);
+    }
+    return true;
+}
+
 bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::vector<DescriptorValue>& results, std::vector<std::uint32_t>& flat, std::vector<std::uint8_t>& activeSources) const {
+    return run(plan, runtime, results, flat, activeSources);
+}
+
+bool SrtTape::run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::vector<DescriptorValue>& results, std::vector<std::uint32_t>& flat, std::vector<std::uint8_t>& activeSources) const {
     if (!plan.srtPlanComplete) return false;
     if (std::any_of(plan.cleanFlatSlots.begin(), plan.cleanFlatSlots.end(), [](std::uint8_t clean) { return clean != 0u; }) && runtime.readSpecializationMemory == nullptr) return false;
     auto* trace = runtime.readTrace;
@@ -730,7 +1042,7 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
     }
     if (runtime.descriptorScope != nullptr && runtime.descriptorScope(runtime.userContext, 0u) != invalidationsBefore) {
         refuse();
-        return attempt + 1u < 3u && Run(plan, runtime, results, flat, activeSources);
+        return attempt + 1u < 3u && run(plan, runtime, results, flat, activeSources);
     }
     results.swap(evaluated);
     activeSources.swap(active);

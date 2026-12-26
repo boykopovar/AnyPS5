@@ -208,6 +208,7 @@ public:
     };
     DrawPassStart StartDrawPass(std::uint64_t key, bool forced, bool fenced, const PassAccess& access, bool secondaryContents = false);
     void LeaveRenderPassOpen(std::uint64_t key, std::uint32_t timing, bool fenced, const PassAccess& access, std::function<void(CommandState&)> afterPass = {}, bool secondaryContents = false);
+
     void AfterRenderPass(std::function<void(Recorder&)> work);
     void SealPassWriteOnly();
     static bool HasWriteOnlyHazards();
@@ -289,6 +290,8 @@ public:
     static InputMirrorCounts InputMirrorTotals();
     static const char* MirrorDropName(MirrorDrop reason);
     std::pair<std::size_t, std::size_t> DrawInputBytes() const;
+    std::shared_ptr<Buffer> CleanDrawSnapshot(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::uint32_t* derived, std::size_t from, std::uint32_t* lowest, bool mirrored);
+    void NoteCleanDrawSnapshot(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::size_t from, bool mirrored, std::uint64_t tick, std::shared_ptr<Buffer> buffer, std::uint32_t derived, std::uint32_t lowest);
     std::shared_ptr<Buffer> UnwrittenDrawSnapshot(std::uint64_t address, std::size_t bytes, const std::array<std::uint64_t, 3>& stamp, VkDeviceSize* offset = nullptr);
     void NoteUnwrittenDrawSnapshot(std::uint64_t address, std::size_t bytes, const std::array<std::uint64_t, 3>& stamp, std::shared_ptr<Buffer> buffer, VkDeviceSize offset = 0);
     std::shared_ptr<Buffer> ReusableDrawSnapshot(std::uint64_t address, std::size_t bytes, SnapshotUse use = SnapshotUse::Storage, std::uint32_t* derived = nullptr, std::uint64_t generation = 0, VkDeviceSize* offset = nullptr, std::size_t from = 0, std::uint32_t* lowest = nullptr, bool mirrored = false);
@@ -528,6 +531,7 @@ public:
     bool Reap();
     std::exception_ptr ReapForSubmission();
     void RequestStorageReclaim() { storageReclaimRequested = true; }
+    void ReapIfDue();
     std::uint64_t Submissions() const { return submissions; }
     std::uint64_t TimingPoolsCreated() const { return timingPoolsCreated; }
     // Batches submitted and not yet finished (what a full Sync() waits for); under GuestMemory::GpuMutex.
@@ -669,6 +673,8 @@ public:
     using WriteRanges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
     static std::shared_ptr<const WriteRanges> PendingWriteSnapshot();
     static bool SnapshotOverlaps(const WriteRanges* snapshot, std::uint64_t address, std::size_t bytes);
+    static std::uint64_t LeftWritesSequence();
+    static bool WritesLeftSince(std::uint64_t since, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     // A label behind pending completions (CPU write-backs the label must not precede): stored to
     // guest memory by a completion action appended to the open batch, or to the newest in-flight
     // batch when none is open (no empty submission), so it runs after every earlier write-back in
@@ -1157,6 +1163,8 @@ private:
     TFunction function(TFunction resolved, FunctionName name) const {
         return resolved != nullptr ? resolved : context.Function<TFunction>(name);
     }
+    VkFence pendingFront = VK_NULL_HANDLE;
+    std::chrono::steady_clock::time_point pendingSeen{};
     VkResult fenceStatus(VkFence fence) const { return function(getFenceStatus, "vkGetFenceStatus")(context.device, fence); }
     bool gpuDone(const Batch& batch) const;
     VkFence takeFence();
@@ -1322,6 +1330,19 @@ private:
     std::array<std::uint64_t, 3> unwrittenStamp{};
     std::size_t unwrittenBytes = 0;
     void retireUnwrittenSnapshots(const std::array<std::uint64_t, 3>& stamp);
+    struct CleanInput {
+        std::uint64_t address = 0;
+        std::size_t bytes = 0;
+        std::size_t from = 0;
+        SnapshotUse use{};
+        bool mirrored = false;
+        std::uint64_t tick = 0;
+        std::uint64_t registryGeneration = 0;
+        std::weak_ptr<Buffer> buffer;
+        std::uint32_t derived = 0;
+        std::uint32_t lowest = 0;
+    };
+    std::unordered_map<std::uint64_t, CleanInput> cleanInputs;
     std::array<DrawSnapshotPool, 2> drawSnapshotPools;
     std::size_t ownedDrawInputs = 0;
     void eraseDrawSnapshot(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry, MirrorDrop reason);

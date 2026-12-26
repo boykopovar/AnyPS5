@@ -143,8 +143,17 @@ bool OnlyRewatchedSince(std::uint64_t address, std::size_t bytes, std::uint64_t 
 bool Rewatched(std::uint64_t address, std::size_t bytes);
 void RewatchedBlocks(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> since, std::span<std::uint8_t> rewatched);
 std::uint64_t CollectWrites(std::uint64_t address, std::size_t bytes);
+void SetMappingChangeHook(void (*hook)(std::uintptr_t address, std::size_t bytes));
+void SetImportChangeHook(void (*hook)(std::uintptr_t address, std::size_t bytes));
+void SetWrittenBlockHook(void (*hook)(std::uint64_t blockAddress));
+void SetMarkedRangeHook(void (*hook)(std::uint64_t begin, std::uint64_t end));
+inline constexpr std::uint64_t WriteTrackBlockBytes = 65536;
 struct WriteSubscription;
 bool WriteIndexEnabled();
+bool BlockGenerationsEnabled();
+void NoteBlocksWritten(std::uint64_t address, std::uint64_t bytes, std::uint32_t source = 15);
+std::uint32_t BlockGeneration(std::uint64_t block);
+std::uint64_t BlockBumps();
 std::shared_ptr<WriteSubscription> SubscribeWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
 std::uint64_t SubscriptionGeneration(const WriteSubscription& subscription);
 std::span<const std::pair<std::uint64_t, std::uint64_t>> SubscriptionSpans(const WriteSubscription& subscription);
@@ -307,6 +316,10 @@ void SetObservationHookForTest(void (*hook)(int point));
 // tracker mutex, so every collect that bumped before it has finished its walk and every later
 // collect stamps newer.
 std::uint64_t TrackerGeneration();
+std::uint64_t CleanTick();
+bool CleanSince(std::uint64_t address, std::size_t bytes, std::uint64_t tick);
+bool CpuCleanSince(std::uint64_t address, std::size_t bytes, std::uint64_t tick);
+bool CleanTracked(std::uint64_t address, std::size_t bytes);
 void AdvanceTrackerGenerationForTest(std::uint64_t generation);
 std::uint64_t NewestStamp(std::uint64_t address, std::size_t bytes);
 std::uint64_t UntrackedHint(std::uint64_t address, std::size_t bytes);

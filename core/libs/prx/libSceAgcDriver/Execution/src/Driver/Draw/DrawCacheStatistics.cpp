@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/ThinDraw.hpp"
 #include <cstdlib>
 
 namespace AgcDriver::DriverDetail {
@@ -50,7 +51,11 @@ void Driver::reportDrawCache(DrawEntryCounters& counters, bool profile) {
 
 DrawEntryCounters Driver::DrawCacheCounters() {
     std::lock_guard cacheLock(drawCacheMutex);
-    return drawEntryCounters;
+    auto counters = drawEntryCounters;
+    const auto thin = ThinHits();
+    counters.lookups += thin;
+    counters.hits += thin;
+    return counters;
 }
 
 Driver::DispatchCacheFootprint Driver::DrawCacheSize() {

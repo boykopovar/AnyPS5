@@ -306,6 +306,21 @@ struct PresyncSurface {
     bool dccKeys;
 };
 
+class StorageTexture;
+struct ThinRecordMemo {
+    std::array<std::uint64_t, 4> stamp{};
+    std::vector<std::weak_ptr<StorageTexture>> targets;
+};
+struct ThinDrawWords {
+    std::span<const std::span<const std::uint32_t>> userData;
+    std::span<const std::span<const std::uint32_t>> shaderData;
+    std::span<const std::span<const std::uint32_t>> flat;
+    ThinRecordMemo* memo = nullptr;
+    std::span<const std::span<const std::uint32_t>> buffers;
+};
+void SetThinDrawWords(const ThinDrawWords* words);
+const ThinDrawWords* ThinDrawWordsInUse();
+
 class ShaderResources {
 public:
     struct ExitStamp {
@@ -365,6 +380,9 @@ public:
         DescriptorCache::SetAllocation fragmentAllocation;
         DescriptorCache::SetAllocation allocation;
         std::vector<Snapshot> snapshots;
+        using DynamicOffsets = std::array<std::array<std::uint32_t, 32>, 2>;
+        std::unique_ptr<DynamicOffsets> dynamicOffsets;
+        std::shared_ptr<DrawBindings> sharedSets;
         ~DrawBindings();
     };
     struct MovedBuffer {
@@ -387,13 +405,16 @@ public:
     };
     std::shared_ptr<DrawUse> BeginDrawUse(Recorder& recorder, bool separateBindings) const;
     void CompleteDrawUse(DrawUse& use) const;
+    void BindDrawBindings(VkCommandBuffer commands, VkPipelineLayout layout, const DrawBindings& bindings, VkPipelineBindPoint bindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS) const;
     void BindDrawUse(VkCommandBuffer commands, VkPipelineLayout layout, const DrawUse* use) const;
     void PrepareDrawUse(const DrawUse* use) const;
     void RecordDrawUse(VkCommandBuffer commands, VkPipelineLayout layout, const DrawUse* use) const;
     std::shared_ptr<DrawBindings> PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved = {}, bool movedOnly = false, const BdaResources* faultRecord = nullptr) const;
     std::optional<std::vector<MovedBuffer>> MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target) const;
     static std::uint64_t GuestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element);
+    static std::uint64_t GuestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element, std::span<const std::uint32_t> words);
     std::uint64_t guestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) const;
+    std::uint64_t guestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element, std::span<const std::uint32_t> words) const;
     static std::uint64_t BytesUpToTarget(std::uint64_t address, std::uint64_t bytes, std::uint64_t stride, const ColorTarget* target);
     enum class MoveRefusal : std::size_t { None, Shape, NotGuest, Written, Limit, Inaccessible, Overlap, Bindings, OldInputPending, Count };
     struct MoveProof {
@@ -430,6 +451,16 @@ public:
     bool SpaceReuse() const { return spaceReuse; }
     static bool SpaceReuseDisabled();
     bool BdaReadOnly() const { return usesBda && bdaReadOnly; }
+    const Context& OwnerContext() const { return context; }
+    struct ThinDataSlot {
+        std::size_t stage;
+        ShaderRecompiler::DescriptorRole role;
+        std::size_t allocation;
+    };
+    const std::vector<ThinDataSlot>& ThinDataSlots() const { return thinDataSlots; }
+    std::shared_ptr<DrawBindings> ThinBindings(Recorder& recorder, std::span<const std::span<const std::uint32_t>> words) const;
+    bool ThinEligible(const ThinDrawWords& words, int* reason = nullptr) const;
+    std::vector<ThinDataSlot> thinDataSlots;
     bool RetakeSpace() { return guestMemory.RetakeSpace(); }
     bool RebaseSpace();
     bool TakeSpaceRebased() { return std::exchange(spaceRebased, false); }
@@ -516,6 +547,7 @@ public:
         ProofPath path = ProofPath::Fast;
         ProofFailure failure = ProofFailure::None;
         bool audited = false;
+        bool epochHit = false;
     };
     bool Revalidate(std::span<const CompiledShader> shaders, ProofReport* report = nullptr);
     static bool EpochProofs();
@@ -523,6 +555,12 @@ public:
     bool Revalidate(const CompiledShader& shader, ProofReport* report = nullptr) { return Revalidate(std::span<const CompiledShader>(&shader, 1), report); }
     // The proof a recipe hit runs on its template (design_cpu_final M4): Revalidate by that name.
     bool ProveCurrent(std::span<const CompiledShader> shaders, ProofReport* report = nullptr) { return Revalidate(shaders, report); }
+    void SnapshotProofBlocks(std::vector<std::pair<std::uint64_t, std::uint32_t>>& out) const;
+    bool ProofBlocksUnchanged() const;
+    void KeepProofBlocks(std::vector<std::pair<std::uint64_t, std::uint32_t>>&& blocks) const;
+    void ForgetProofBlocks() const;
+    std::uint32_t ChangedBlockSource() const;
+    bool ProofBlocksValid() const { return proofBlocksValid; }
     bool ProveCurrent(const CompiledShader& shader, ProofReport* report = nullptr) { return Revalidate(shader, report); }
     // FNV over the ShaderData/FlattenedSrt words, in binding order: of this object's data buffers
     // as the recorded work will find them (maintained by addDataBuffer and RefreshData), and of a
@@ -782,6 +820,8 @@ private:
         std::uint64_t committedGeneration = 0;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> committed;
         bool committedProved = false;
+        std::uint64_t cleanTick = 0;
+        bool cleanNow = false;
     };
     bool keepsTemplateRecords() const;
     bool recordsEveryTexture() const;
@@ -907,9 +947,30 @@ private:
     std::vector<FaultDescriptor> faultDescriptors;
     std::vector<std::size_t> tableDescriptors;
     void prepareFaultSlot() const;
-    void writeDrawSets(DrawBindings& result, const BdaResources* faultRecord) const;
+    void writeDrawSets(DrawBindings& result, std::span<const std::size_t> selected, const BdaResources* faultRecord, const std::vector<DrawBindings::Snapshot>* snapshotsFrom = nullptr, bool zeroDynamic = false) const;
+    bool writeCachedDrawSets(DrawBindings& result, std::span<const std::size_t> selected) const;
+    struct CachedDrawSets {
+        std::vector<std::pair<VkBuffer, VkDeviceSize>> key;
+        std::vector<std::weak_ptr<Buffer>> owners;
+        std::shared_ptr<DrawBindings> sets;
+    };
+    mutable std::unordered_map<std::uint64_t, CachedDrawSets> cachedDrawSets;
+    mutable std::uint64_t cachedDrawSetsBase = 0;
+    mutable std::uint64_t cachedDrawSetsRetired = 0;
+    mutable std::array<std::vector<std::size_t>, 2> dynamicSlots;
+    mutable std::vector<std::size_t> slotAllocation;
+    mutable bool dynamicSlotsUsable = false;
+    mutable std::once_flag dynamicSlotsOnce;
     std::shared_ptr<std::atomic<bool>> ownRecordBusy = std::make_shared<std::atomic<bool>>(false);
     mutable std::vector<VkDescriptorPoolSize> drawPoolSizes;
+    mutable std::uint64_t drawSetBase = 1;
+    bool dynamicBuffers = false;
+    std::array<std::uint32_t, 2> dynamicBufferCounts{};
+    mutable std::once_flag drawSetCountsOnce;
+    mutable std::vector<std::pair<std::uint64_t, std::uint32_t>> proofBlocks;
+    mutable bool proofBlocksValid = false;
+    mutable std::array<std::vector<VkDescriptorPoolSize>, 2> drawSetCounts;
+    mutable std::array<bool, 2> drawSetDescribed{};
     // Guest buffer elements bound read-only: each use of this object skips that many pending-write
     // notes (counted in MarkGpuWrites for the [buffers] line).
     std::size_t readOnlyBuffers = 0;
@@ -960,6 +1021,7 @@ private:
     bool perUseTextures = false;
     std::vector<DirectRegion> directRegions;
     std::vector<ValidatedSurface> validatedTextures;
+    std::vector<std::uint64_t> storageCleanTicks;
     std::vector<ShaderRecompiler::RegisteredImageView> registeredImageViews;
     // The pending registry's serial at the last Revalidate that proved this object, taken before
     // its checks and kept only when unchanged after them (0: none): while it is still the serial,

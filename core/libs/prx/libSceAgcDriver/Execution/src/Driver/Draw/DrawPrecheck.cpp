@@ -100,7 +100,7 @@ void Driver::resetPrecheckMemo() {
     precheckMemo() = {};
 }
 
-std::optional<DrawVerdict> Driver::precheckDraw(const QueueState& queue, const Submission& submission, std::size_t packetOffset, std::span<const std::uint32_t> packet, const Pm4::DrawParameters& drawParameters, std::string& rejected, bool& traceIndirect) {
+std::optional<DrawVerdict> Driver::precheckDraw(QueueState& queue, const Submission& submission, std::size_t packetOffset, std::span<const std::uint32_t> packet, const Pm4::DrawParameters& drawParameters, std::string& rejected, bool& traceIndirect) {
     if (!drawParameters.indirect && !drawParameters.indexed && (drawParameters.indexCount == 0 || drawParameters.instanceCount == 0)) return DrawVerdict::Nothing;
     static const bool traceIndirectEnabled = std::getenv("APS5_TRACE_INDIRECT_DRAWS") != nullptr;
     const auto reached = [&] {
@@ -124,6 +124,7 @@ std::optional<DrawVerdict> Driver::precheckDraw(const QueueState& queue, const S
     std::optional<Graphics::DepthExpandPass> expand;
     if (!metadata) expand = Graphics::DecodeDepthExpandPass(queue);
     if (metadata || expand) {
+        if (runAheadPending()) runAheadDrain(queue, submission);
         require(!metadata || !drawParameters.indirect, "indirect CB metadata passes are unsupported");
         if (!drawParameters.indirect && (drawParameters.indexCount == 0 || drawParameters.instanceCount == 0)) return DrawVerdict::Nothing;
         if (metadata && DrawPipeline::Active() && DrawPipeline::MetadataPassesPipelined() && deferredLabels().labels.empty()) {
@@ -161,14 +162,17 @@ std::optional<DrawVerdict> Driver::precheckDraw(const QueueState& queue, const S
     }
     if (const auto copy = Graphics::DecodeDepthCopyPass(queue)) {
         require(!drawParameters.indirect, "indirect DB depth copies are unsupported");
+        if (runAheadPending()) runAheadDrain(queue, submission);
         auto copyDraw = DepthCopyDraw(queue, *copy);
         DrawSplit split;
         const auto verdict = draw(copyDraw, packet, submission, packetOffset, rejected, split);
+        if (runAheadPending()) runAheadDrain(copyDraw, submission);
         require(verdict != DrawVerdict::Split, "a DB depth copy asked for a late-test merge split");
         return verdict;
     }
     const auto control = Graphics::DecodeDepthRenderControl(queue);
     if (control && Graphics::DepthRenderControlDrains(*control)) {
+        if (runAheadPending()) runAheadDrain(queue, submission);
         if (DrawPipeline::Active()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, (packet[0] >> 8u) & 0xffu, "depth_render_control");
         Graphics::NoteDepthRenderControl(*control);
     }
