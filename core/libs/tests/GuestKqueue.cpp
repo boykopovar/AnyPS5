@@ -2918,6 +2918,32 @@ static void UncountedReceiveEdges() {
     Require(close_nid_postfix(receiver) == 0 && close_nid_postfix(sender) == 0 && close_nid_postfix(kq) == 0);
 }
 
+static int racingSender = -1;
+
+static void SendRestInRace() {
+    EdgeWatchRaceForTests_nid_no_patch(nullptr);
+    Require(send_nid_postfix(racingSender, "defghi", 6, 0) == 6);
+    WaitInRace();
+}
+
+static void WaitAllRestEdges() {
+    constexpr int GuestWaitAll = 0x40;
+    const int kq = kqueue_nid_postfix();
+    const int listener = socket_nid_postfix(Inet, Stream, 0);
+    racingSender = socket_nid_postfix(Inet, Stream, 0);
+    const auto name = LoopbackName(listener);
+    char buffer[16]{};
+    Require(listen_nid_postfix(listener, 1) == 0 && connect_nid_postfix(racingSender, name.data(), static_cast<std::uint32_t>(name.size())) == 0);
+    const int receiver = accept_nid_postfix(listener, nullptr, nullptr);
+    Require(receiver >= 0 && Apply(kq, Change(static_cast<std::uintptr_t>(receiver), EvfiltRead, EvAdd | EvClear)) == 0);
+    Require(send_nid_postfix(racingSender, "abc", 3, 0) == 3);
+    ExpectEvents(kq, 1, "the first part of a MSG_WAITALL receive");
+    Require(EventsAroundReceive(kq, SendRestInRace, [&] { Require(recv_nid_postfix(receiver, buffer, 9, GuestWaitAll) == 9); }) == 1);
+    Require(send_nid_postfix(racingSender, "jkl", 3, 0) == 3);
+    ExpectEvents(kq, 1, "a message shorter than the rest of a MSG_WAITALL receive");
+    for (const int descriptor : {receiver, racingSender, listener, kq}) Require(close_nid_postfix(descriptor) == 0);
+}
+
 static void UncountedPipeReadEdges() {
     const int kq = kqueue_nid_postfix();
     int pipe[2];
@@ -3040,6 +3066,7 @@ int main(int argc, char** argv) {
 #endif
 #ifdef _WIN32
         UncountedReceiveEdges();
+        WaitAllRestEdges();
         UncountedPipeReadEdges();
         PipeClosedWhileRegistering();
         ReadsOutsideTheLibraryKeepLaterEdges();
