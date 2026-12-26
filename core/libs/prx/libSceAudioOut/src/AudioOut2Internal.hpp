@@ -121,6 +121,7 @@ struct AudioOut2Context {
     std::deque<AudioOut2Grain> pendingGrains;
     std::deque<std::chrono::steady_clock::time_point> pendingSince;
     SDL_AudioDeviceID padDevice = 0;
+    bool padQueueFailed = false;
     std::atomic<bool> hasPadDevice{false};
     float padSpeakerFallbackGain = 1.0f;
     std::chrono::steady_clock::time_point nextPadProbe;
