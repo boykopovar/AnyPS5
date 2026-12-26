@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pad_timeline
@@ -17,6 +18,25 @@ DOCUMENT = {"version": 1, "events": [{"at_ms": 10, "hold_ms": 25, "buttons": ["c
 
 
 class TimelinePreviewTests(unittest.TestCase):
+    def test_unavailable_stdout_and_failed_broken_pipe_fallback_are_clean(self):
+        with tempfile.TemporaryDirectory() as directory:
+            timeline = Path(directory) / "timeline.json"
+            timeline.write_text(json.dumps(DOCUMENT), encoding="utf-8")
+            for options in ([], ["--json"]):
+                with patch.object(preview_pad_timeline.sys, "stdout", None):
+                    self.assertEqual(preview_pad_timeline.main([str(timeline), *options]), 0)
+
+            class BrokenPipe:
+                def write(self, text):
+                    raise BrokenPipeError()
+
+                def flush(self):
+                    pass
+
+            with patch.object(preview_pad_timeline.sys, "stdout", BrokenPipe()), \
+                    patch("pad_input.os.open", side_effect=OSError("null device unavailable")):
+                self.assertEqual(preview_pad_timeline.main([str(timeline), "--json"]), 0)
+
     def test_timing_summary_totals_scheduled_intervals_and_neighboring_gap(self):
         document = {"version": 1, "events": [
             {"at_ms": 10, "hold_ms": 5, "buttons": ["cross"]},
