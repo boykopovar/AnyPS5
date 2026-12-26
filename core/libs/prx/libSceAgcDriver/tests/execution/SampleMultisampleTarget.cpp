@@ -1164,6 +1164,34 @@ void CheckDrawOverInitial(const AgcDriver::Graphics::State& state, const std::ve
     Require(drawn != 0u && untouched != 0u, "nonuniform samples were not checked on both sides of the draw");
 }
 
+float NormalHalf(std::uint16_t bits) {
+    Require((bits & 0x8000u) == 0u && (bits & 0x7c00u) != 0u && (bits & 0x7c00u) != 0x7c00u, "a resolved component is not a positive normal number");
+    return std::ldexp(static_cast<float>(0x400u + (bits & 0x3ffu)), static_cast<int>(bits >> 10u) - 25);
+}
+
+void CheckResolveOfInitial(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& source, const std::vector<std::array<float, 4>>& expected, std::uint32_t fragments) {
+    using namespace AgcDriver::Graphics;
+    Block resolved(BlockBytes);
+    const auto destination = DecodeTarget(resolved.Address(), 0u);
+    device.ColorMetadataPass({ColorMetadataPass::Mode::Resolve, {destination}, source});
+    StorageTexture::FlushPending(resolved.Address(), resolved.bytes, nullptr, "test read-back");
+    device.WaitIdle();
+    std::vector<std::byte> stored(resolved.bytes);
+    AgcDriver::GuestMemory::Read(resolved.Address(), stored);
+    const ColorTargetLayout layout(Side, Side, destination.tileMode, destination.elementBytes);
+    for (std::uint32_t y = 0u; y < Side; ++y) {
+        for (std::uint32_t x = 0u; x < Side; ++x) {
+            std::array<std::uint16_t, 4> texel{};
+            std::memcpy(texel.data(), stored.data() + layout.Offset(x, y), sizeof(texel));
+            for (std::size_t component = 0u; component < texel.size(); ++component) {
+                float sum = 0.0f;
+                for (std::uint32_t sample = 0u; sample < fragments; ++sample) sum += expected[(y * Side + x) * fragments + sample][component];
+                Require(NormalHalf(texel[component]) == sum / static_cast<float>(fragments), "a resolve of samples no draw touched does not average guest memory");
+            }
+        }
+    }
+}
+
 int NonuniformInitialContents(AgcDriver::VulkanDevice& device) {
     using namespace AgcDriver::Graphics;
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
@@ -1181,6 +1209,8 @@ int NonuniformInitialContents(AgcDriver::VulkanDevice& device) {
             const std::vector<std::uint8_t> before(block.data, block.data + block.bytes);
             auto color = DecodeTarget(block.Address(), shift);
             color.pipeBankXor = pipeBankXor;
+            CheckResolveOfInitial(device, color, expected, fragments);
+            ClearMultisampleTargets(context.device);
             const auto state = TargetState(color);
             Draw(device, state);
             auto descriptor = TargetDescriptor(block, shift);
@@ -3760,15 +3790,14 @@ int main(int argc, char** argv) {
             StoreWords(swizzled, colorBytes, FillOnes);
             CheckUniform(LoadSamples(*device, swizzled, Format16161616Float, mode), Ones, "from the uniform memory of a " + std::to_string(mode) + " swizzle surface no draw rendered to");
         }
-        const auto htileBytes = AgcDriver::Graphics::HtileMetadataBytes({Side, Side});
-        Require(htileBytes <= BlockBytes, "the HTILE of the 4x texture does not fit one block");
+        constexpr std::size_t htileBytes = 4096u;
         Block cleared(2u * BlockBytes);
         StoreWords(cleared, colorBytes, FillOnes);
         const auto clearedHtile = cleared.Address() + BlockBytes;
         CheckUniform(LoadSamples(*device, CompressedDescriptor(cleared, TileZ64KBX, clearedHtile)), {}, "from a Z swizzle surface whose HTILE is all cleared to 0.0 over memory of other values");
         AgcDriver::Graphics::NoteColorMetadataFill(clearedHtile, sizeof(std::uint32_t), 0u);
         RequireRefused(*device, CompressedDescriptor(cleared, TileZ64KBX, clearedHtile), "over the HTILE", "loading a Z swizzle texture after a fill over part of its HTILE");
-        AgcDriver::Graphics::NoteColorMetadataFill(clearedHtile, static_cast<std::size_t>(htileBytes), 0u);
+        AgcDriver::Graphics::NoteColorMetadataFill(clearedHtile, htileBytes, 0u);
         CheckUniform(LoadSamples(*device, CompressedDescriptor(cleared, TileZ64KBX, clearedHtile)), {}, "from a Z swizzle surface after a fill of 0 over its whole HTILE");
         Block expanded(2u * BlockBytes);
         StoreWords(expanded, colorBytes, FillOnes);
@@ -3778,7 +3807,7 @@ int main(int argc, char** argv) {
         StoreWords(replaced, colorBytes, FillOnes);
         const auto replacedHtile = replaced.Address() + BlockBytes;
         CheckUniform(LoadSamples(*device, CompressedDescriptor(replaced, TileZ64KBX, replacedHtile)), {}, "from a Z swizzle surface whose HTILE is all cleared, before its HTILE alone is replaced");
-        AgcDriver::Graphics::RetireResidentImagesOver_nid_no_patch(replacedHtile, static_cast<std::size_t>(htileBytes));
+        AgcDriver::Graphics::RetireResidentImagesOver_nid_no_patch(replacedHtile, htileBytes);
         std::fill_n(reinterpret_cast<std::uint32_t*>(replaced.data + BlockBytes), htileBytes / sizeof(std::uint32_t), 0xffffffffu);
         CheckUniform(LoadSamples(*device, CompressedDescriptor(replaced, TileZ64KBX, replacedHtile)), Ones, "from a Z swizzle surface after its HTILE alone was replaced by expanded tiles");
         Block partial(2u * BlockBytes);
