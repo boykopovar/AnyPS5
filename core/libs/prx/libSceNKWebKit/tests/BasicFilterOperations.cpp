@@ -1,6 +1,8 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/src/TransformOperationAbi.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <array>
 #include <cerrno>
@@ -580,9 +582,111 @@ void TestGuestPointerValidation() {
     guarded.MakeFirstPageReadWrite();
 }
 
+void TestNamedAccessors() {
+    const auto sepia = _ZN7WebCore31BasicColorMatrixFilterOperation6createEdNS_15FilterOperation13OperationTypeE(0.5, kOpSepia);
+    const auto weaker = _ZN7WebCore31BasicColorMatrixFilterOperation6createEdNS_15FilterOperation13OperationTypeE(0.25, kOpSepia);
+    const auto saturate = _ZN7WebCore31BasicColorMatrixFilterOperation6createEdNS_15FilterOperation13OperationTypeE(0.5, kOpSaturate);
+    Require(_ZNK7WebCore31BasicColorMatrixFilterOperation6amountEv(sepia.get()) == 0.5);
+    Require(_ZNK7WebCore31BasicColorMatrixFilterOperation17passthroughAmountEv(sepia.get()) == 0.0);
+    Require(_ZNK7WebCore31BasicColorMatrixFilterOperation17passthroughAmountEv(saturate.get()) == 1.0);
+    const auto matrixCopy = _ZNK7WebCore31BasicColorMatrixFilterOperation5cloneEv(sepia.get());
+    Require(matrixCopy.get() != sepia.get() && matrixCopy->m_vptr == sepia->m_vptr && matrixCopy->m_refCount.load() == 1);
+    Require(_ZNK7WebCore31BasicColorMatrixFilterOperationeqERKNS_15FilterOperationE(sepia.get(), *matrixCopy));
+    Require(!_ZNK7WebCore31BasicColorMatrixFilterOperationeqERKNS_15FilterOperationE(sepia.get(), *weaker));
+    Require(!_ZNK7WebCore31BasicColorMatrixFilterOperationeqERKNS_15FilterOperationE(sepia.get(), *saturate));
+
+    const auto opacity = _ZN7WebCore37BasicComponentTransferFilterOperation6createEdNS_15FilterOperation13OperationTypeE(0.5, kOpOpacity);
+    const auto invert = _ZN7WebCore37BasicComponentTransferFilterOperation6createEdNS_15FilterOperation13OperationTypeE(0.5, kOpInvert);
+    Require(_ZNK7WebCore37BasicComponentTransferFilterOperation6amountEv(opacity.get()) == 0.5);
+    Require(_ZNK7WebCore37BasicComponentTransferFilterOperation17passthroughAmountEv(opacity.get()) == 1.0);
+    Require(_ZNK7WebCore37BasicComponentTransferFilterOperation17passthroughAmountEv(invert.get()) == 0.0);
+    Require(_ZNK7WebCore37BasicComponentTransferFilterOperation14affectsOpacityEv(opacity.get()));
+    Require(!_ZNK7WebCore37BasicComponentTransferFilterOperation14affectsOpacityEv(invert.get()));
+    const auto transferCopy = _ZNK7WebCore37BasicComponentTransferFilterOperation5cloneEv(opacity.get());
+    Require(transferCopy.get() != opacity.get() && transferCopy->m_vptr == opacity->m_vptr && transferCopy->m_refCount.load() == 1);
+    Require(_ZNK7WebCore37BasicComponentTransferFilterOperationeqERKNS_15FilterOperationE(opacity.get(), *transferCopy));
+    Require(!_ZNK7WebCore37BasicComponentTransferFilterOperationeqERKNS_15FilterOperationE(opacity.get(), *invert));
+
+    RequireThrowsPreservingErrno([] { _ZNK7WebCore31BasicColorMatrixFilterOperation6amountEv(nullptr); });
+    RequireThrowsPreservingErrno([] { _ZNK7WebCore31BasicColorMatrixFilterOperation17passthroughAmountEv(nullptr); });
+    RequireThrowsPreservingErrno([] { _ZNK7WebCore37BasicComponentTransferFilterOperation6amountEv(nullptr); });
+    RequireThrowsPreservingErrno([] { _ZNK7WebCore37BasicComponentTransferFilterOperation17passthroughAmountEv(nullptr); });
+}
+
+using FilterRef = WebCore::BasicFilterOperationRef<WebCore::FilterOperation>;
+using BlendingContext = NKWebKit::Transforms::BlendingContext;
+using BlendingContext616 = NKWebKit::Transforms::BlendingContext616;
+using CompositeOperation = NKWebKit::Transforms::CompositeOperation;
+
+template<typename TFunction>
+TFunction SlotOf(const WebCore::FilterOperation* filter, std::size_t slot) {
+    return reinterpret_cast<TFunction>(static_cast<void* const*>(filter->m_vptr)[slot]);
+}
+
+template<typename TContext>
+double BlendedAmount(WebCore::FilterOperation* self, const WebCore::FilterOperation* from, const TContext& context, bool blendToPassthrough) {
+    using Slot = FilterRef(APS5_VABI*)(WebCore::FilterOperation*, const WebCore::FilterOperation*, std::conditional_t<std::is_same_v<TContext, double>, double, const TContext&>, bool);
+    const auto blended = SlotOf<Slot>(self, 4)(self, from, context, blendToPassthrough);
+    Require(blended.get() != self && blended->m_vptr == self->m_vptr && ReadTypeWord(*blended) == ReadTypeWord(*self));
+    return _ZNK7WebCore31BasicColorMatrixFilterOperation6amountEv(reinterpret_cast<const WebCore::BasicColorMatrixFilterOperation*>(blended.get()));
+}
+
+WebCore::SRGBA<float> SlotColor(const WebCore::FilterOperation* self, WebCore::SRGBA<float> color) {
+    using Slot = bool(APS5_VABI*)(const WebCore::FilterOperation*, WebCore::SRGBA<float>&);
+    Require(SlotOf<Slot>(self, 5)(self, color));
+    return color;
+}
+
+template<typename TContext>
+void TestSlotsOfVersion(std::uint32_t version) {
+    using Query = bool(APS5_VABI*)(const WebCore::FilterOperation*);
+    constexpr bool isFirst = std::is_same_v<TContext, double>;
+    constexpr bool isLast = std::is_same_v<TContext, BlendingContext616>;
+    constexpr std::size_t queries = isLast ? 9 : 7;
+    ProgramSdkVersion::Set(version);
+
+    const auto saturate = _ZN7WebCore31BasicColorMatrixFilterOperation6createEdNS_15FilterOperation13OperationTypeE(3.0, kOpSaturate);
+    const auto opacity = _ZN7WebCore37BasicComponentTransferFilterOperation6createEdNS_15FilterOperation13OperationTypeE(0.5, kOpOpacity);
+    const auto brightness = _ZN7WebCore37BasicComponentTransferFilterOperation6createEdNS_15FilterOperation13OperationTypeE(2.0, kOpBrightness);
+    const auto neutral = _ZN7WebCore37BasicComponentTransferFilterOperation6createEdNS_15FilterOperation13OperationTypeE(1.0, kOpBrightness);
+    Require(SlotOf<Query>(opacity.get(), queries)(opacity.get()) && !SlotOf<Query>(brightness.get(), queries)(brightness.get()));
+    for (const WebCore::FilterOperation* filter : {static_cast<const WebCore::FilterOperation*>(saturate.get()), static_cast<const WebCore::FilterOperation*>(opacity.get())})
+        Require(!SlotOf<Query>(filter, queries + 1)(filter) && !SlotOf<Query>(filter, queries + 2)(filter));
+
+    Require(BlendedAmount(brightness.get(), neutral.get(), TContext{0.25}, false) == 1.25);
+    Require(BlendedAmount(brightness.get(), nullptr, TContext{0.5}, false) == 1.5);
+    Require(BlendedAmount(opacity.get(), nullptr, TContext{-2.0}, true) == (isLast ? 0.0 : -0.5));
+    Require(BlendedAmount(opacity.get(), nullptr, TContext{4.0}, false) == (isFirst ? -1.0 : 0.0));
+
+    const auto saturated = SlotColor(saturate.get(), {1.0f, 0.0f, 0.0f, 1.0f});
+    Require(isFirst ? saturated.red > 2.0f && saturated.green < -0.4f : saturated.red == 1.0f && saturated.green == 0.0f);
+    Require(SlotColor(brightness.get(), {0.75f, 0.25f, 0.0f, 1.0f}).red == (isFirst ? 1.5f : 1.0f));
+    const float unknown = SlotColor(opacity.get(), {0.0f, 0.0f, 0.0f, std::nanf("")}).alpha;
+    Require(isFirst ? std::isnan(unknown) : unknown == 0.0f);
+
+    auto exported = WebCore::SRGBA<float>{0.75f, 0.25f, 0.0f, 1.0f};
+    Require(_ZNK7WebCore37BasicComponentTransferFilterOperation14transformColorERNS_5SRGBAIfEE(brightness.get(), exported) && exported.red == 1.5f);
+
+    const auto high = _ZN7WebCore31BasicColorMatrixFilterOperation6createEdNS_15FilterOperation13OperationTypeE(3.0, 0x100u + kOpSaturate);
+    WebCore::SRGBA<float> highColor{1.0f, 0.0f, 0.0f, 1.0f};
+    Require(_ZNK7WebCore31BasicColorMatrixFilterOperation14transformColorERNS_5SRGBAIfEE(high.get(), highColor) == isLast && (highColor.red > 2.0f) == isLast);
+    Require(_ZNK7WebCore31BasicColorMatrixFilterOperationeqERKNS_15FilterOperationE(saturate.get(), *high) == isLast);
+
+    if constexpr (isLast) {
+        using OutsetsSlot = std::array<int, 4>(APS5_VABI*)(const WebCore::FilterOperation*);
+        Require(SlotOf<Query>(neutral.get(), 7)(neutral.get()) && !SlotOf<Query>(brightness.get(), 7)(brightness.get()) && !SlotOf<Query>(saturate.get(), 7)(saturate.get()));
+        constexpr std::array<int, 4> none{};
+        Require(SlotOf<OutsetsSlot>(saturate.get(), 8)(saturate.get()) == none);
+        RequireThrowsPreservingErrno([&] { BlendedAmount(opacity.get(), nullptr, BlendingContext616{0.5, false, CompositeOperation::Add}, false); });
+        RequireThrowsPreservingErrno([&] { BlendedAmount(opacity.get(), nullptr, BlendingContext616{0.5, false, CompositeOperation::Replace, CompositeOperation::Accumulate}, false); });
+    } else if constexpr (!isFirst)
+        Require(BlendedAmount(opacity.get(), nullptr, BlendingContext{0.5, false, CompositeOperation::Add}, false) == 1.0);
+}
+
 } // namespace
 
 int main() {
+    ProgramSdkVersion::Set(0x08000000);
     TestColorMatrixConstructionAndVtable();
     TestColorMatrixTransformColor();
     TestColorMatrixBlend();
@@ -590,5 +694,9 @@ int main() {
     TestComponentTransferTransformColor();
     TestComponentTransferBlend();
     TestGuestPointerValidation();
+    TestNamedAccessors();
+    TestSlotsOfVersion<double>(0x05000000);
+    TestSlotsOfVersion<BlendingContext>(0x08000000);
+    TestSlotsOfVersion<BlendingContext616>(0x09000000);
     return 0;
 }

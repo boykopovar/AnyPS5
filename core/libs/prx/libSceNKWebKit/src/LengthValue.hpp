@@ -138,6 +138,11 @@ public:
 
     const WebCore::Length& Storage() const { return m_storage; }
     void Release() { m_storage.m_type = Type::Auto; }
+    WebCore::Length Take() {
+        const WebCore::Length taken = Copied();
+        Release();
+        return taken;
+    }
 
     Type LengthType() const { return m_storage.m_type; }
     bool HasQuirk() const { return m_storage.m_hasQuirk; }
