@@ -750,6 +750,8 @@ static Ngs2PendingControl CaptureParamControl(Ngs2Voice& voice, const Ngs2VoiceP
     }
     if (voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER && param.id == SCE_NGS2_SUBMIXER_VOICE_PARAM_USER_FX)
         return ParamAs<Ngs2SubmixerVoiceUserFxParam>(param);
+    if (voice.rack->rackId == SCE_NGS2_RACK_ID_SAMPLER && param.id == SCE_NGS2_SAMPLER_VOICE_PARAM_USER_FX)
+        return ParamAs<Ngs2SamplerVoiceUserFxParam>(param);
     if (voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER && param.id == SCE_NGS2_SUBMIXER_VOICE_PARAM_FILTER) {
         CheckSubmixerFilter(voice, ParamAs<Ngs2SamplerVoiceFilterParam>(param));
         return CopyParam(param);
@@ -1142,6 +1144,13 @@ static void ApplySamplerParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& para
         }
         case SCE_NGS2_SAMPLER_VOICE_PARAM_FILTER: Ngs2SetFilter(voice, SamplerFilterParam(param)); break;
         case SCE_NGS2_SAMPLER_VOICE_PARAM_PEAK_METER: Ngs2SetPeakMeter(voice, ParamAs<Ngs2VoicePeakMeterParam>(param).detect_type); break;
+        case SCE_NGS2_SAMPLER_VOICE_PARAM_USER_FX: {
+            const auto& fx = ParamAs<Ngs2SamplerVoiceUserFxParam>(param);
+            voice.userFxHandler = fx.handler;
+            voice.userFxData = {fx.user_data0, fx.user_data1, fx.user_data2};
+            voice.userFxFlags = fx.handler ? voice.userFxFlags | 2u : 0;
+            break;
+        }
         default: throw std::runtime_error("NGS2: sampler voice param " + Ngs2Hex(param.id) + " is not implemented");
     }
 }
