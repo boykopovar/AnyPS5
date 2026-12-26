@@ -736,6 +736,7 @@ void QueuedSubmitFailure(Mode mode, VkResult result, bool sync) {
                     named = std::string_view(error.what()).find("vkQueueSubmit recorder") != std::string_view::npos;
                 }
                 Expect(mode, named && recorder->InFlightBatches() == left, what + ": a sync did not report it on its own batch");
+                Expect(mode, AgcDriver::Graphics::RecorderTestAccess::DeviceLost(*recorder) == (result == VK_ERROR_DEVICE_LOST), what + ": the sync that reported it did not note the device loss");
             }
         }
     }
