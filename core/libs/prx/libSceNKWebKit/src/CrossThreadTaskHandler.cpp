@@ -57,6 +57,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceNKWebKit/include/CrossThreadTaskHandlerExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -98,6 +99,7 @@ struct CrossThreadTaskHandlerState {
 namespace {
 
 using NKWebKit::WtfAbi::CrossThreadTaskHandler;
+using NKWebKit::WtfAbi::CrossThreadTaskHandler610;
 using NKWebKit::WtfAbi::CrossThreadTaskHandlerState;
 using NKWebKit::WtfAbi::CrossThreadTaskHandlerVtable;
 using NKWebKit::WtfAbi::CrossThreadTaskHandlerVtableStorage;
@@ -118,6 +120,17 @@ static_assert(offsetof(CrossThreadTaskHandlerHeader, state) == offsetof(CrossThr
 static_assert(std::is_trivially_copyable_v<VoidCallableWrapper>);
 static_assert(std::is_trivially_copyable_v<VoidCallableWrapperVtable>);
 static_assert(std::is_trivially_copyable_v<VoidFunction>);
+
+struct HandlerLayout {
+    std::size_t size;
+    std::size_t completionCallback;
+};
+
+HandlerLayout ProgramHandlerLayout() {
+    return NKWebKit::WithProgramLayout<CrossThreadTaskHandler610, CrossThreadTaskHandler, CrossThreadTaskHandler>([]<typename Layout>(std::type_identity<Layout>) {
+        return HandlerLayout{sizeof(Layout), offsetof(Layout, completionCallback)};
+    });
+}
 
 struct LiveStateEntry {
     CrossThreadTaskHandler* owner{nullptr};
@@ -220,7 +233,7 @@ void* APS5_VABI RunTasks(void* argument) {
         if (state->owner) {
             if (!GuestCopyIn_nid_no_patch(
                     &completionCallback,
-                    reinterpret_cast<const unsigned char*>(state->owner) + offsetof(CrossThreadTaskHandler, completionCallback),
+                    reinterpret_cast<const unsigned char*>(state->owner) + ProgramHandlerLayout().completionCallback,
                     sizeof(completionCallback))) {
                 completionCallback = nullptr;
             }
@@ -295,12 +308,12 @@ const CrossThreadTaskHandlerVtableStorage vtable = {
 
 void Construct(CrossThreadTaskHandler* self, const char* function) {
     if (!self) throw std::invalid_argument("null WTF::CrossThreadTaskHandler");
-    const GuestArena::HostWrite writeGuard(self, sizeof(CrossThreadTaskHandler));
-    if (!writeGuard.Open() || !GuestWritable_nid_no_patch(self, sizeof(CrossThreadTaskHandler)))
+    const GuestArena::HostWrite writeGuard(self, ProgramHandlerLayout().size);
+    if (!writeGuard.Open() || !GuestWritable_nid_no_patch(self, ProgramHandlerLayout().size))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     VoidCallableWrapper* nullCallback = nullptr;
     if (!GuestCopyOut_nid_no_patch(
-            reinterpret_cast<unsigned char*>(self) + offsetof(CrossThreadTaskHandler, completionCallback),
+            reinterpret_cast<unsigned char*>(self) + ProgramHandlerLayout().completionCallback,
             &nullCallback,
             sizeof(nullCallback))) {
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
@@ -346,9 +359,9 @@ void Destroy(CrossThreadTaskHandler* self, const char* function) {
     if (!self) throw std::invalid_argument("null WTF::CrossThreadTaskHandler");
     if (reinterpret_cast<std::uintptr_t>(self) % alignof(CrossThreadTaskHandler) != 0)
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    RequireReadableGuestBytes(self, sizeof(CrossThreadTaskHandler), function);
-    const GuestArena::HostWrite writeGuard(self, sizeof(CrossThreadTaskHandler));
-    if (!writeGuard.Open() || !GuestWritable_nid_no_patch(self, sizeof(CrossThreadTaskHandler)))
+    RequireReadableGuestBytes(self, ProgramHandlerLayout().size, function);
+    const GuestArena::HostWrite writeGuard(self, ProgramHandlerLayout().size);
+    if (!writeGuard.Open() || !GuestWritable_nid_no_patch(self, ProgramHandlerLayout().size))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     CrossThreadTaskHandlerState* state = nullptr;
     if (!GuestCopyIn_nid_no_patch(&state, reinterpret_cast<const unsigned char*>(self) + offsetof(CrossThreadTaskHandler, state), sizeof(state)))
@@ -357,7 +370,7 @@ void Destroy(CrossThreadTaskHandler* self, const char* function) {
     VoidCallableWrapper* completionCallback = nullptr;
     if (!GuestCopyIn_nid_no_patch(
             &completionCallback,
-            reinterpret_cast<const unsigned char*>(self) + offsetof(CrossThreadTaskHandler, completionCallback),
+            reinterpret_cast<const unsigned char*>(self) + ProgramHandlerLayout().completionCallback,
             sizeof(completionCallback))) {
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     }
@@ -379,7 +392,7 @@ void Destroy(CrossThreadTaskHandler* self, const char* function) {
 
     VoidCallableWrapper* nullCallback = nullptr;
     if (!GuestCopyOut_nid_no_patch(
-            reinterpret_cast<unsigned char*>(self) + offsetof(CrossThreadTaskHandler, completionCallback),
+            reinterpret_cast<unsigned char*>(self) + ProgramHandlerLayout().completionCallback,
             &nullCallback,
             sizeof(nullCallback))) {
         std::lock_guard liveLock(LiveStatesLock());
@@ -491,10 +504,11 @@ void PostTaskReplyImpl(CrossThreadTaskHandler* self, VoidFunction* task, const c
 void SetCompletionCallback(CrossThreadTaskHandler* self, VoidFunction* callback, const char* function) {
     StateRef state = AcquireLiveState(self, function);
     if (!callback) throw std::invalid_argument("null WTF::Function reference for WTF::CrossThreadTaskHandler");
-    const QueuedCallable previous = ValidateCallableWrapper(self->completionCallback, false, function);
+    auto& completionCallback = *reinterpret_cast<VoidCallableWrapper**>(reinterpret_cast<unsigned char*>(self) + ProgramHandlerLayout().completionCallback);
+    const QueuedCallable previous = ValidateCallableWrapper(completionCallback, false, function);
     {
         std::lock_guard lock(state.ptr->mutex);
-        self->completionCallback = std::exchange(callback->callableWrapper, nullptr);
+        completionCallback = std::exchange(callback->callableWrapper, nullptr);
         if (previous.wrapper && state.ptr->completionRunning && !state.ptr->completionToDelete.wrapper) {
             state.ptr->completionToDelete = previous;
             return;
