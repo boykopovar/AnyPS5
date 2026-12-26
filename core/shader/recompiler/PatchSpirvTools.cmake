@@ -104,22 +104,103 @@ set(spirvToolsPatchedSource "${spirvToolsPatchedDir}/redundancy_elimination.cpp"
 file(MAKE_DIRECTORY "${spirvToolsPatchedDir}")
 file(CONFIGURE OUTPUT "${spirvToolsPatchedSource}" CONTENT "${spirvToolsRedundancy}" @ONLY)
 
+set(spirvToolsFoldSource "${spirvToolsSourceDir}/fold.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${spirvToolsFoldSource}")
+file(READ "${spirvToolsFoldSource}" spirvToolsFold)
+set(spirvToolsFoldNamespaceEnd [=[}  // namespace
+
+uint32_t InstructionFolder::UnaryOperate]=])
+set(spirvToolsFoldNamespaceGuard [=[
+bool ContainsLimitedUseIntOrFloatType(IRContext* context,
+                                      const analysis::Type* type) {
+  if (type == nullptr || type->AsPointer() != nullptr) return false;
+  if (const auto* int_type = type->AsInteger()) {
+    return (int_type->width() == 8 &&
+            !context->get_feature_mgr()->HasCapability(spv::Capability::Int8)) ||
+           (int_type->width() == 16 &&
+            !context->get_feature_mgr()->HasCapability(spv::Capability::Int16));
+  }
+  if (const auto* float_type = type->AsFloat()) {
+    return float_type->width() == 16 &&
+           !context->get_feature_mgr()->HasCapability(spv::Capability::Float16);
+  }
+  if (const auto* vec_type = type->AsVector()) {
+    return ContainsLimitedUseIntOrFloatType(context, vec_type->element_type());
+  }
+  if (const auto* mat_type = type->AsMatrix()) {
+    return ContainsLimitedUseIntOrFloatType(context, mat_type->element_type());
+  }
+  if (const auto* arr_type = type->AsArray()) {
+    return ContainsLimitedUseIntOrFloatType(context, arr_type->element_type());
+  }
+  if (const auto* rarr_type = type->AsRuntimeArray()) {
+    return ContainsLimitedUseIntOrFloatType(context, rarr_type->element_type());
+  }
+  if (const auto* struct_type = type->AsStruct()) {
+    for (const auto* elem : struct_type->element_types()) {
+      if (ContainsLimitedUseIntOrFloatType(context, elem)) return true;
+    }
+  }
+  return false;
+}
+
+bool HasLimitedUseResultType(IRContext* context, const Instruction* inst) {
+  if (inst->type_id() == 0) return false;
+  if (!context->get_feature_mgr()->HasCapability(spv::Capability::Shader)) {
+    return false;
+  }
+  return ContainsLimitedUseIntOrFloatType(
+      context, context->get_type_mgr()->GetType(inst->type_id()));
+}
+
+}  // namespace
+
+uint32_t InstructionFolder::UnaryOperate]=])
+set(spirvToolsOldFoldInternal "bool InstructionFolder::FoldInstructionInternal(Instruction* inst) const {")
+set(spirvToolsNewFoldInternal [=[bool InstructionFolder::FoldInstructionInternal(Instruction* inst) const {
+  if (HasLimitedUseResultType(context_, inst)) {
+    return false;
+  }]=])
+set(spirvToolsOldFoldToConstant [=[Instruction* InstructionFolder::FoldInstructionToConstant(
+    Instruction* inst, std::function<uint32_t(uint32_t)> id_map) const {]=])
+set(spirvToolsNewFoldToConstant [=[Instruction* InstructionFolder::FoldInstructionToConstant(
+    Instruction* inst, std::function<uint32_t(uint32_t)> id_map) const {
+  if (HasLimitedUseResultType(context_, inst)) {
+    return nullptr;
+  }]=])
+string(FIND "${spirvToolsFold}" "${spirvToolsFoldNamespaceEnd}" spirvToolsFoldNamespacePosition)
+string(FIND "${spirvToolsFold}" "${spirvToolsOldFoldInternal}" spirvToolsFoldInternalPosition)
+string(FIND "${spirvToolsFold}" "${spirvToolsOldFoldToConstant}" spirvToolsFoldToConstantPosition)
+if(spirvToolsFoldNamespacePosition EQUAL -1 OR spirvToolsFoldInternalPosition EQUAL -1 OR spirvToolsFoldToConstantPosition EQUAL -1)
+    message(FATAL_ERROR "SPIRV-Tools instruction folder has changed; review the limited-use folding guard")
+endif()
+string(REPLACE "${spirvToolsFoldNamespaceEnd}" "${spirvToolsFoldNamespaceGuard}" spirvToolsFold "${spirvToolsFold}")
+string(REPLACE "${spirvToolsOldFoldInternal}" "${spirvToolsNewFoldInternal}" spirvToolsFold "${spirvToolsFold}")
+string(REPLACE "${spirvToolsOldFoldToConstant}" "${spirvToolsNewFoldToConstant}" spirvToolsFold "${spirvToolsFold}")
+set(spirvToolsPatchedFold "${spirvToolsPatchedDir}/fold.cpp")
+file(CONFIGURE OUTPUT "${spirvToolsPatchedFold}" CONTENT "${spirvToolsFold}" @ONLY)
+
 get_target_property(spirvToolsSources SPIRV-Tools-opt SOURCES)
 set(spirvToolsPatchedSources)
 set(spirvToolsReplacements 0)
+set(spirvToolsFoldReplacements 0)
 foreach(source IN LISTS spirvToolsSources)
     get_filename_component(sourcePath "${source}" ABSOLUTE BASE_DIR "${spirvToolsSourceDir}")
     if(sourcePath STREQUAL spirvToolsRedundancySource)
         list(APPEND spirvToolsPatchedSources "${spirvToolsPatchedSource}")
         math(EXPR spirvToolsReplacements "${spirvToolsReplacements} + 1")
+    elseif(sourcePath STREQUAL spirvToolsFoldSource)
+        list(APPEND spirvToolsPatchedSources "${spirvToolsPatchedFold}")
+        math(EXPR spirvToolsFoldReplacements "${spirvToolsFoldReplacements} + 1")
     else()
         list(APPEND spirvToolsPatchedSources "${source}")
     endif()
 endforeach()
-if(NOT spirvToolsReplacements EQUAL 1)
-    message(FATAL_ERROR "SPIRV-Tools optimizer sources have changed; review the local memory fix")
+if(NOT spirvToolsReplacements EQUAL 1 OR NOT spirvToolsFoldReplacements EQUAL 1)
+    message(FATAL_ERROR "SPIRV-Tools optimizer sources have changed; review the local optimizer patches")
 endif()
 set_property(TARGET SPIRV-Tools-opt PROPERTY SOURCES "${spirvToolsPatchedSources}")
+set_property(GLOBAL PROPERTY ANYPS5_SPIRV_TOOLS_LIMITED_USE_FOLD_GUARD 1)
 
 get_target_property(spirvToolsValidatorSourceDir SPIRV-Tools-static SOURCE_DIR)
 set(spirvToolsValidatorSource "${spirvToolsValidatorSourceDir}/val/validate_id.cpp")

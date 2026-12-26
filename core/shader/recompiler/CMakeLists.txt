@@ -456,7 +456,10 @@ function(add_shader_recompiler target runtimeTarget)
     if(ANYPS5_ENABLE_SPIRV_TOOLS)
         target_link_libraries(${target} PRIVATE SPIRV-Tools-opt)
     endif()
-    target_compile_definitions(${target} PUBLIC ANYPS5_ENABLE_SPIRV_TOOLS=$<BOOL:${ANYPS5_ENABLE_SPIRV_TOOLS}>)
+    get_property(spirvToolsLimitedUseFoldGuard GLOBAL PROPERTY ANYPS5_SPIRV_TOOLS_LIMITED_USE_FOLD_GUARD)
+    target_compile_definitions(${target} PUBLIC
+            ANYPS5_ENABLE_SPIRV_TOOLS=$<BOOL:${ANYPS5_ENABLE_SPIRV_TOOLS}>
+            ANYPS5_SPIRV_TOOLS_LIMITED_USE_FOLD_GUARD=$<BOOL:${spirvToolsLimitedUseFoldGuard}>)
     if(BUILD_TESTING AND NOT TARGET spanned_uniformity_tests)
         add_test_executable(spanned_uniformity_tests
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/SpannedUniformityTests.cpp"

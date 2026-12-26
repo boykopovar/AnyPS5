@@ -63,6 +63,7 @@ bool StackHoldsOptimizer() {
     return frame >= low && frame < high && frame - low >= InlineOptimizerStackBytes;
 }
 
+#if !ANYPS5_SPIRV_TOOLS_LIMITED_USE_FOLD_GUARD
 bool HasLimitedUseTypes(std::span<const std::uint32_t> spirv) {
     if (spirv.size() < 5) throw std::runtime_error("SPIRV-Tools: incomplete module header");
     bool int8 = false, int16 = false, float16 = false;
@@ -106,6 +107,7 @@ bool HasLimitedUseTypes(std::span<const std::uint32_t> spirv) {
     }
     return (int8 && !int8Capability) || (int16 && !int16Capability) || (float16 && !float16Capability);
 }
+#endif
 
 std::vector<std::uint32_t> CollapseBlockBallots(std::span<const std::uint32_t> spirv) {
     if (spirv.size() < 5) throw std::runtime_error("SPIRV-Tools: incomplete module header");
@@ -202,62 +204,63 @@ std::vector<std::uint32_t> ValidateAndOptimizeSpirvInline(std::span<const std::u
     // The recompiler emits helpers (BDA lookup, fault reporting) as functions called from every memory
     // access. Exhaustive inlining multiplies module size by ~10x and optimization time by ~20x, so the
     // default pipeline keeps the performance passes that work per function and leaves inlining to the driver.
-    // APS5_SPIRV_OPT=full restores the SPIRV-Tools performance pipeline, =none skips optimization.
+    // APS5_SPIRV_OPT=full adds inlining, loop unrolling and the remaining performance passes (with ScalarReplacementLimit), =none skips optimization.
+#if ANYPS5_SPIRV_TOOLS_LIMITED_USE_FOLD_GUARD
+    const bool allowFolding = true;
+#else
     const bool allowFolding = !HasLimitedUseTypes(spirv);
+#endif
     const bool full = mode != nullptr && std::string(mode) == "full";
-    if (full && allowFolding) {
-        optimizer.RegisterPerformancePasses(true);
-    } else {
-        optimizer.RegisterPass(spvtools::CreateWrapOpKillPass())
-            .RegisterPass(spvtools::CreateDeadBranchElimPass());
-        if (full) {
-            optimizer.RegisterPass(spvtools::CreateMergeReturnPass())
-                .RegisterPass(spvtools::CreateInlineExhaustivePass())
-                .RegisterPass(spvtools::CreateEliminateDeadFunctionsPass());
-        }
-        optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass(true))
-            .RegisterPass(spvtools::CreatePrivateToLocalPass())
-            .RegisterPass(spvtools::CreateLocalSingleBlockLoadStoreElimPass())
-            .RegisterPass(spvtools::CreateLocalSingleStoreElimPass())
-            .RegisterPass(spvtools::CreateAggressiveDCEPass(true))
-            .RegisterPass(spvtools::CreateScalarReplacementPass(ScalarReplacementLimit))
+    optimizer.RegisterPass(spvtools::CreateWrapOpKillPass())
+        .RegisterPass(spvtools::CreateDeadBranchElimPass());
+    if (full) {
+        optimizer.RegisterPass(spvtools::CreateMergeReturnPass())
+            .RegisterPass(spvtools::CreateInlineExhaustivePass())
+            .RegisterPass(spvtools::CreateEliminateDeadFunctionsPass());
+    }
+    optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass(true))
+        .RegisterPass(spvtools::CreatePrivateToLocalPass())
+        .RegisterPass(spvtools::CreateLocalSingleBlockLoadStoreElimPass())
+        .RegisterPass(spvtools::CreateLocalSingleStoreElimPass())
+        .RegisterPass(spvtools::CreateAggressiveDCEPass(true))
+        .RegisterPass(spvtools::CreateScalarReplacementPass(ScalarReplacementLimit))
+        .RegisterPass(spvtools::CreateLocalAccessChainConvertPass())
+        .RegisterPass(spvtools::CreateLocalSingleBlockLoadStoreElimPass())
+        .RegisterPass(spvtools::CreateLocalSingleStoreElimPass())
+        .RegisterPass(spvtools::CreateAggressiveDCEPass(true))
+        .RegisterPass(spvtools::CreateLocalMultiStoreElimPass())
+        .RegisterPass(spvtools::CreateAggressiveDCEPass(true));
+    if (allowFolding) optimizer.RegisterPass(spvtools::CreateCCPPass());
+    optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass(true));
+    if (full) optimizer.RegisterPass(spvtools::CreateLoopUnrollPass(true));
+    optimizer.RegisterPass(spvtools::CreateDeadBranchElimPass())
+        .RegisterPass(spvtools::CreateRedundancyEliminationPass());
+    if (full) optimizer.RegisterPass(spvtools::CreateCombineAccessChainsPass());
+    if (allowFolding) optimizer.RegisterPass(spvtools::CreateSimplificationPass());
+    if (full) {
+        optimizer.RegisterPass(spvtools::CreateScalarReplacementPass(ScalarReplacementLimit))
             .RegisterPass(spvtools::CreateLocalAccessChainConvertPass())
             .RegisterPass(spvtools::CreateLocalSingleBlockLoadStoreElimPass())
             .RegisterPass(spvtools::CreateLocalSingleStoreElimPass())
             .RegisterPass(spvtools::CreateAggressiveDCEPass(true))
-            .RegisterPass(spvtools::CreateLocalMultiStoreElimPass())
-            .RegisterPass(spvtools::CreateAggressiveDCEPass(true));
-        if (allowFolding) optimizer.RegisterPass(spvtools::CreateCCPPass());
-        optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass(true));
-        if (full) optimizer.RegisterPass(spvtools::CreateLoopUnrollPass(true));
-        optimizer.RegisterPass(spvtools::CreateDeadBranchElimPass())
-            .RegisterPass(spvtools::CreateRedundancyEliminationPass());
-        if (full) optimizer.RegisterPass(spvtools::CreateCombineAccessChainsPass());
+            .RegisterPass(spvtools::CreateSSARewritePass())
+            .RegisterPass(spvtools::CreateAggressiveDCEPass(true))
+            .RegisterPass(spvtools::CreateVectorDCEPass())
+            .RegisterPass(spvtools::CreateDeadInsertElimPass())
+            .RegisterPass(spvtools::CreateDeadBranchElimPass());
         if (allowFolding) optimizer.RegisterPass(spvtools::CreateSimplificationPass());
-        if (full) {
-            optimizer.RegisterPass(spvtools::CreateScalarReplacementPass(ScalarReplacementLimit))
-                .RegisterPass(spvtools::CreateLocalAccessChainConvertPass())
-                .RegisterPass(spvtools::CreateLocalSingleBlockLoadStoreElimPass())
-                .RegisterPass(spvtools::CreateLocalSingleStoreElimPass())
-                .RegisterPass(spvtools::CreateAggressiveDCEPass(true))
-                .RegisterPass(spvtools::CreateSSARewritePass())
-                .RegisterPass(spvtools::CreateAggressiveDCEPass(true))
-                .RegisterPass(spvtools::CreateVectorDCEPass())
-                .RegisterPass(spvtools::CreateDeadInsertElimPass())
-                .RegisterPass(spvtools::CreateDeadBranchElimPass())
-                .RegisterPass(spvtools::CreateIfConversionPass())
-                .RegisterPass(spvtools::CreateCopyPropagateArraysPass())
-                .RegisterPass(spvtools::CreateReduceLoadSizePass());
-        }
-        optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass(true))
-            .RegisterPass(spvtools::CreateBlockMergePass());
-        if (full) {
-            optimizer.RegisterPass(spvtools::CreateRedundancyEliminationPass())
-                .RegisterPass(spvtools::CreateDeadBranchElimPass())
-                .RegisterPass(spvtools::CreateBlockMergePass());
-        }
-        if (allowFolding) optimizer.RegisterPass(spvtools::CreateSimplificationPass());
+        optimizer.RegisterPass(spvtools::CreateIfConversionPass())
+            .RegisterPass(spvtools::CreateCopyPropagateArraysPass())
+            .RegisterPass(spvtools::CreateReduceLoadSizePass());
     }
+    optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass(true))
+        .RegisterPass(spvtools::CreateBlockMergePass());
+    if (full) {
+        optimizer.RegisterPass(spvtools::CreateRedundancyEliminationPass())
+            .RegisterPass(spvtools::CreateDeadBranchElimPass())
+            .RegisterPass(spvtools::CreateBlockMergePass());
+    }
+    if (allowFolding) optimizer.RegisterPass(spvtools::CreateSimplificationPass());
     // Validating after every pass costs more than the passes on large shaders; the result is validated below.
     optimizer.SetValidateAfterAll(false);
     spvtools::OptimizerOptions options;
