@@ -4020,6 +4020,14 @@ bool VulkanDevice::OpenWriteOverlaps(std::uint64_t address, std::size_t bytes) c
     return state->recorder && state->recorder->OpenWriteOverlaps(address, bytes);
 }
 
+bool VulkanDevice::PendingLabelIn(std::uint64_t address, std::size_t bytes) const {
+    return state->recorder && state->recorder->PendingLabelIn(address, bytes);
+}
+
+bool VulkanDevice::OpenCompletionPending() const {
+    return state->recorder && state->recorder->OpenCompletionPending();
+}
+
 void VulkanDevice::SealPassWriteOnly() {
     if (state->recorder) state->recorder->SealPassWriteOnly();
 }
