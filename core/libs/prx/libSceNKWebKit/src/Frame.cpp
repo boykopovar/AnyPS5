@@ -15,9 +15,10 @@ bool APS5_VABI WKFrameCanProvideSource(const void* frame) {
 }
 
 bool APS5_VABI WKFrameCanShowMIMEType(const void* frame, const void* mimeType) {
-    NKWebKit::Cast<NKWebKit::Frame>(frame, __func__);
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616) return false;
+    const auto* f = NKWebKit::Cast<NKWebKit::Frame>(frame, __func__);
     const auto* text = NKWebKit::Cast<NKWebKit::String>(mimeType, __func__);
-    if (!text || text->null || text->characters.empty()) {
+    if (!f->page || !text || text->null || text->characters.empty()) {
         return false;
     }
     NKWebKit::WtfAbi::String wtfMime;

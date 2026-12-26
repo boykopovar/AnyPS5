@@ -23,8 +23,8 @@ const Numbers numbers[]{
     {"WKBackForwardListGetTypeID", WKBackForwardListGetTypeID, {42, 40, 40}},
     {"WKBackForwardListItemGetTypeID", WKBackForwardListItemGetTypeID, {43, 41, 41}},
     {"WKBooleanGetTypeID", WKBooleanGetTypeID, {32, 30, 30}},
-    {"WKBundleBackForwardListGetTypeID", WKBundleBackForwardListGetTypeID, {114, 114, 115}},
-    {"WKBundleBackForwardListItemGetTypeID", WKBundleBackForwardListItemGetTypeID, {115, 115, 116}},
+    {"WKBundleBackForwardListGetTypeID", WKBundleBackForwardListGetTypeID, {0, 0, 0}},
+    {"WKBundleBackForwardListItemGetTypeID", WKBundleBackForwardListItemGetTypeID, {0, 0, 0}},
     {"WKBundleDOMWindowExtensionGetTypeID", WKBundleDOMWindowExtensionGetTypeID, {117, 117, 118}},
     {"WKBundleFrameGetTypeID", WKBundleFrameGetTypeID, {118, 118, 119}},
     {"WKBundleGetTypeID", WKBundleGetTypeID, {113, 113, 114}},
@@ -58,6 +58,7 @@ const Numbers numbers[]{
     {"WKNotificationManagerGetTypeID", WKNotificationManagerGetTypeID, {79, 77, 77}},
     {"WKNotificationPermissionRequestGetTypeID", WKNotificationPermissionRequestGetTypeID, {80, 78, 78}},
     {"WKOpenPanelParametersGetTypeID", WKOpenPanelParametersGetTypeID, {81, 79, 79}},
+    {"WKOpenPanelResultListenerGetTypeID", WKOpenPanelResultListenerGetTypeID, {60, 57, 57}},
     {"WKPageConfigurationGetTypeID", WKPageConfigurationGetTypeID, {85, 83, 83}},
     {"WKPageGetTypeID", WKPageGetTypeID, {84, 82, 82}},
     {"WKPageGroupGetTypeID", WKPageGroupGetTypeID, {86, 84, 84}},
@@ -105,9 +106,16 @@ int main() {
         const auto sdkVersion = kSdkVersions[program];
         std::memcpy(processParameters.data() + 0x14, &sdkVersion, sizeof(sdkVersion));
         for (const auto& entry : numbers) check(entry.name, sdkVersion, entry.get(), entry.expected[program]);
-        if (program == 0) check("WKBundlePageGroupGetTypeID", sdkVersion, WKBundlePageGroupGetTypeID(), 125);
+        if (program == 0) {
+            using enum NKWebKit::ObjectType;
+            check("WKBundlePageGroupGetTypeID", sdkVersion, WKBundlePageGroupGetTypeID(), 125);
+            for (const auto later : {InspectorConfiguration, SpeechRecognitionPermissionCallback, MediaKeySystemPermissionCallback})
+                check("a type that 610 does not have", sdkVersion, NKWebKit::TypeID(later), 0);
+        }
         const auto certificate = NKWebKit::Make<NKWebKit::CertificateInfo>();
         check("a certificate object", sdkVersion, WKGetTypeID(certificate.Get()), 4);
+        const auto listener = NKWebKit::Make<NKWebKit::OpenPanelResultListener>();
+        check("an open panel listener", sdkVersion, WKGetTypeID(listener.Get()), WKFramePolicyListenerGetTypeID());
         const auto context = NKWebKit::Retained<NKWebKit::Object>::Adopt(static_cast<NKWebKit::Object*>(const_cast<void*>(WKContextCreate())));
         check("a context", sdkVersion, WKGetTypeID(context.Get()), WKContextGetTypeID());
     }

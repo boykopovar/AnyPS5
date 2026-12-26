@@ -66,8 +66,8 @@ static void TestTypeIDs() {
     Require(WKBundleNavigationActionGetTypeID() == 121);
     Require(WKBundlePageGetTypeID() == 123);
     Require(WKApplicationCacheManagerGetTypeID() == 0);
-    Require(WKBundleBackForwardListGetTypeID() == static_cast<std::uint32_t>(NKWebKit::ObjectType::BundleBackForwardList));
-    Require(WKBundleBackForwardListItemGetTypeID() == static_cast<std::uint32_t>(NKWebKit::ObjectType::BundleBackForwardListItem));
+    Require(WKBundleBackForwardListGetTypeID() == 0);
+    Require(WKBundleBackForwardListItemGetTypeID() == 0);
     Require(WKContextMenuItemGetTypeID() == 0);
     Require(WKUserContentExtensionStoreGetTypeID() == 0);
     Require(WKAXObjectGetTypeID() == 132);
@@ -1499,7 +1499,7 @@ static void TestBundleBackForwardList() {
     for (int index = 0; index < 5; ++index) items[index] = entries[index].Get();
 
     auto* list = NKWebKit::ToRef(NKWebKit::Make<NKWebKit::BundleBackForwardList>(entries, 2));
-    Require(WKGetTypeID(list) == WKBundleBackForwardListGetTypeID());
+    Require(WKGetTypeID(list) == NKWebKit::TypeID(NKWebKit::ObjectType::BundleBackForwardList));
     Require(WKBundleBackForwardListGetBackListCount(list) == 2);
     Require(WKBundleBackForwardListGetForwardListCount(list) == 2);
 
@@ -1518,7 +1518,7 @@ static void TestBundleBackForwardList() {
     Require(WKBundleBackForwardListCopyItemAtIndex(list, INT32_MIN) == nullptr);
     Require(WKBundleBackForwardListCopyItemAtIndex(list, INT32_MAX) == nullptr);
 
-    Require(WKGetTypeID(items[1]) == WKBundleBackForwardListItemGetTypeID());
+    Require(WKGetTypeID(items[1]) == NKWebKit::TypeID(NKWebKit::ObjectType::BundleBackForwardListItem));
     auto* url = WKBundleBackForwardListItemCopyURL(items[1]);
     auto* urlString = WKURLCopyString(url);
     Require(WKStringIsEqualToUTF8CString(urlString, "https://example.com/1"));
@@ -2610,7 +2610,7 @@ static void TestMediaSessionMetadata() {
 }
 
 static void TestOpenPanelResultListener() {
-    Require(WKOpenPanelResultListenerGetTypeID() == 80);
+    Require(WKOpenPanelResultListenerGetTypeID() == 57);
 
     auto listener = NKWebKit::Make<NKWebKit::OpenPanelResultListener>();
     const void* ref = listener.Get();
@@ -3545,6 +3545,9 @@ static void TestFrame() {
     checkThrows(WKFrameGetFrameLoadState);
     auto* htmlMime = WKStringCreateWithUTF8CString("text/html");
     Require(WKFrameCanShowMIMEType(ref, htmlMime));
+    auto* const pageOfFrame = std::exchange(frame->page, nullptr);
+    Require(!WKFrameCanShowMIMEType(ref, htmlMime));
+    frame->page = pageOfFrame;
     WKRelease(htmlMime);
 
     auto* pngMime = WKStringCreateWithUTF8CString("image/png");

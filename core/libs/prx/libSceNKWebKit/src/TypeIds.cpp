@@ -36,11 +36,11 @@ std::uint32_t APS5_VABI WKBooleanGetTypeID() {
 }
 
 std::uint32_t APS5_VABI WKBundleBackForwardListGetTypeID() {
-    return NKWebKit::TypeID(NKWebKit::ObjectType::BundleBackForwardList);
+    return 0;
 }
 
 std::uint32_t APS5_VABI WKBundleBackForwardListItemGetTypeID() {
-    return NKWebKit::TypeID(NKWebKit::ObjectType::BundleBackForwardListItem);
+    return 0;
 }
 
 std::uint32_t APS5_VABI WKBundleDOMWindowExtensionGetTypeID() {

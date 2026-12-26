@@ -11,6 +11,7 @@ Object::Object() {
 
 std::uint32_t TypeID(ObjectType type) {
     using enum ObjectType;
+    if (type == OpenPanelResultListener) type = FramePolicyListener;
     const auto number = static_cast<std::uint32_t>(type);
     switch (ProgramWebKitVersion()) {
         case WebKitVersion::V610: {

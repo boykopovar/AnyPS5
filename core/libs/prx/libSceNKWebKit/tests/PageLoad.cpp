@@ -1838,6 +1838,22 @@ void TestCallsThatStop() {
     }
 }
 
+void TestTypesThatAFrameCanShow() {
+    for (const std::uint32_t sdkVersion : {0x05000000U, 0x08000000U, 0x09000000U}) {
+        const ProgramOf program(sdkVersion);
+        const bool asksThePage = sdkVersion < 0x09000000;
+        Scene scene("types that a frame can show");
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        const Owned frame(WKRetain(WKPageGetMainFrame(scene.page)));
+        Require(WKFrameCanShowMIMEType(frame.Get(), Text("text/html").Get()) == asksThePage);
+        Require(!WKFrameCanShowMIMEType(frame.Get(), Text("text/rtf").Get()));
+        if (!asksThePage) Require(!WKFrameCanShowMIMEType(nullptr, nullptr));
+        WKRelease(std::exchange(scene.view, nullptr));
+        Require(!WKFrameCanShowMIMEType(frame.Get(), Text("text/html").Get()));
+    }
+}
+
 void TestProgramOfWebKit616() {
     const ProgramOf program(0x09000000);
     const std::string load = "\n. wSec dSec\nstart\n. wNet dNet\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish\n. wTitle dTitle";
@@ -2093,6 +2109,7 @@ int main() {
     TestProcesses();
     TestProcessSwapPreference();
     TestConfiguration();
+    TestTypesThatAFrameCanShow();
     TestProgramOfWebKit616();
     TestProgramOfWebKit610();
     TestCallsThatStop();
