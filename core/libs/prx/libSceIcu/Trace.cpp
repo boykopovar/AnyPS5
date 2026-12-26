@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <limits>
 #include <mutex>
+#include <string>
 
 namespace {
 
@@ -88,6 +89,7 @@ struct Output {
     std::int32_t indent;
     std::int32_t position = 0;
     char previous = 0;
+    std::string prefix{};
 
     void Advance(std::int32_t count) {
         if (count > INT32_MAX - 1 - position) APS5_INVALID_ARG_EX;
@@ -100,12 +102,11 @@ struct Output {
             (value == '\n' && position >= capacity))) {
             const auto first = position;
             Advance(indent);
-            for (auto i = first; i < std::min(capacity, position); ++i)
-                Write(reinterpret_cast<char*>(Offset(buffer, i)), ' ');
+            if (first < capacity) prefix.append(std::min(capacity, position) - first, ' ');
             previous = ' ';
         }
-        if (position < capacity) Write(reinterpret_cast<char*>(Offset(buffer, position)), value);
         if (value) {
+            if (position < capacity) prefix.push_back(value);
             previous = value;
             Advance(1);
         }
@@ -189,7 +190,9 @@ std::int32_t Format(Output out, const char* format, VaList* args) {
         const auto ch = Read<char>(format, pos++);
         if (!ch) {
             out.Put(0);
-            out.Put(0);
+            const auto bytes = out.prefix.size() + (out.position < out.capacity ? 1 : 0);
+            if (bytes && !GuestCopyOut_nid_no_patch(out.buffer, out.prefix.c_str(), bytes))
+                GuestFault_nid_no_patch(__func__);
             return out.position + 1;
         }
         if (ch != '%') {

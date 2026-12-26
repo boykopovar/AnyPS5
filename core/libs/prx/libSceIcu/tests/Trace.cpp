@@ -136,10 +136,20 @@ void Formats() {
     Compare("%vc %vp", "abc", -1, pointers, -1);
     Compare("%vs %vS", strings, -1, wide, 2);
     Compare("%vb", static_cast<const void*>(nullptr), -1);
+    Compare("A%cZ", 0);
+    Compare("%c", 0);
+    Compare("abc\n%c\nxyz", 0);
+    char pending[] = "keep";
+    const auto* invalid = reinterpret_cast<const char*>(std::uintptr_t{1});
+    Rejects([&] { utrace_format_nid_postfix(pending, 5, 0, "abc%s", invalid); });
+    Require(std::strcmp(pending, "keep") == 0, "no partial output on unreadable input");
+
     GuardedBuffer page;
     auto* out = page.At<char>(3);
     Require(utrace_format_nid_postfix(out, 3, 0, "%b", 65) == 3 && std::strcmp(out, "41") == 0,
             "exact capacity at page end");
+    Require(utrace_format_nid_postfix(out, INT32_MAX, 0, "%b", 65) == 3 && std::strcmp(out, "41") == 0,
+            "write only the formatted prefix at a large capacity");
     page.ReadOnly();
     Require(utrace_format_nid_postfix(nullptr, 0, 0, out) == 3, "read-only format");
     Rejects([&] { utrace_format_nid_postfix(out, 3, 0, "x"); });
