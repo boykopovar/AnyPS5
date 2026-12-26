@@ -1027,16 +1027,81 @@ void TestClose() {
     }
 }
 
+void TestStartOfAView() {
+    constexpr std::pair<std::uint32_t, bool> programs[] = {
+        {0, true},
+        {1, false},
+        {0x03200001, false},
+        {0x04990000, false},
+        {0x04ffffff, false},
+        {0x05000000, true},
+        {0x08000000, true},
+        {0x09000000, true},
+    };
+    const auto isMainFrameFocused = [](const Scene& scene) {
+        const auto* mainFrame = WKPageGetMainFrame(scene.page);
+        const auto* focusedFrame = WKPageGetFocusedFrame(scene.page);
+        Require(mainFrame && (!focusedFrame || focusedFrame == mainFrame));
+        return focusedFrame != nullptr;
+    };
+    for (const auto& [sdkVersion, startsInUse] : programs) {
+        const ProgramOf program(sdkVersion);
+        {
+            Scene scene("start of a view");
+            const auto& view = *static_cast<const NKWebKit::View*>(static_cast<const NKWebKit::Object*>(scene.view));
+            Require(view.isActive == startsInUse && view.isFocused == startsInUse && view.isVisible == startsInUse);
+            scene.Load("<title>x</title>");
+            scene.Turn();
+            Require(isMainFrameFocused(scene) == startsInUse);
+            WKViewSetActive(scene.view, true);
+            WKViewSetVisible(scene.view, true);
+            scene.Turn();
+            Require(isMainFrameFocused(scene) == startsInUse);
+            WKViewSetFocus(scene.view, true);
+            scene.Turn();
+            Require(isMainFrameFocused(scene));
+            WKViewSetFocus(scene.view, false);
+            scene.Turn();
+            Require(isMainFrameFocused(scene));
+        }
+        for (const bool isFocused : {false, true}) {
+            Scene scene("focus of a view at its first load");
+            WKViewSetFocus(scene.view, !isFocused);
+            WKViewSetFocus(scene.view, isFocused);
+            scene.Load("");
+            WKViewSetFocus(scene.view, false);
+            scene.Turn();
+            Require(isMainFrameFocused(scene) == isFocused);
+        }
+        {
+            Scene scene("focus of a view for a moment after its first load call");
+            WKViewSetFocus(scene.view, false);
+            scene.Load("");
+            WKViewSetFocus(scene.view, true);
+            WKViewSetFocus(scene.view, false);
+            scene.Turn();
+            Require(isMainFrameFocused(scene));
+        }
+        {
+            Scene first("focus of a view with a running process");
+            Scene second("focus of a view with a running process", false, first.page);
+            Scene third("focus of a view with a running process", false, first.page);
+            WKViewSetFocus(second.view, false);
+            WKViewSetFocus(third.view, true);
+            WKViewSetFocus(third.view, false);
+            third.Turn();
+            Require(isMainFrameFocused(first) == startsInUse && isMainFrameFocused(second) == startsInUse && isMainFrameFocused(third));
+        }
+    }
+}
+
 void TestRelatedPages() {
     Scene first("first of two pages");
     Scene second("second of two pages", false, first.page);
     RequireEvents(first, "\n. swap");
-    WKViewSetFocus(second.view, false);
     second.Turn();
-    Require(WKPageGetMainFrame(first.page) && WKPageGetFocusedFrame(first.page) && WKPageGetMainFrame(second.page) && !WKPageGetFocusedFrame(second.page));
-    WKViewSetFocus(second.view, true);
-    second.Turn();
-    Require(WKPageGetFocusedFrame(second.page) == WKPageGetMainFrame(second.page));
+    Require(WKPageGetMainFrame(first.page) && WKPageGetFocusedFrame(first.page) == WKPageGetMainFrame(first.page));
+    Require(WKPageGetMainFrame(second.page) && WKPageGetFocusedFrame(second.page) == WKPageGetMainFrame(second.page));
 
     const Owned related(WKPageCopyRelatedPages(first.page));
     Require(WKArrayGetSize(related.Get()) == 1 && WKArrayGetItemAtIndex(related.Get(), 0) == second.page);
@@ -2374,6 +2439,7 @@ int main() {
     TestClientVersions();
     TestNavigationClientBeforeAnUnreadablePage();
     TestClose();
+    TestStartOfAView();
     TestRelatedPages();
     TestContentQueries();
     TestReleaseWithOpenQuestions();

@@ -416,7 +416,8 @@ PageLoader& PageLoader::OfMutable(const void* pageRef, const char* function) {
 }
 
 void PageLoader::InitializeWebPage() {
-    if (hasRunningProcess()) post(&PageLoader::didCreateMainFrame);
+    if (!hasRunningProcess()) return;
+    post([isFocused = page.view && page.view->isFocused](PageLoader& loader) { loader.didCreateMainFrame(isFocused); });
 }
 
 void PageLoader::LoadData(const std::vector<std::uint8_t>& data, const std::string& mimeType, const std::optional<std::u16string>& encoding, std::string baseURL, const char* function) {
@@ -739,13 +740,13 @@ void PageLoader::callLoaderClient(WKPageFrameLoadCallback WKPageLoaderClientV0::
     if (function) function(&page, frame.Get(), nullptr, loaderClient->base.clientInfo);
 }
 
-void PageLoader::didCreateMainFrame() {
+void PageLoader::didCreateMainFrame(bool isFocused) {
     page.mainFrame = Make<Frame>();
     page.mainFrame->frameID = NextFrameIdentifier();
     page.mainFrame->loadState = kFrameFinished;
     page.mainFrame->page = &page;
     page.mainFrame->hasWebPage = true;
-    if (page.view && page.view->isFocused) page.focusedFrame = page.mainFrame;
+    if (isFocused) page.focusedFrame = page.mainFrame;
 }
 
 void PageLoader::decidePolicyForNavigationAction(const Load& load) {

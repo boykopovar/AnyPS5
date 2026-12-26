@@ -183,7 +183,7 @@ private:
     void callNavigationClient(WKPageNavigationCallback WKPageNavigationClientV0::*callback, const Load& load);
     void callLoaderClient(WKPageFrameLoadCallback WKPageLoaderClientV0::*callback, const Retained<Frame>& frame);
 
-    void didCreateMainFrame();
+    void didCreateMainFrame(bool isFocused);
     void decidePolicyForNavigationAction(const Load& load);
     void didStartProgress();
     void didFinishProgress();

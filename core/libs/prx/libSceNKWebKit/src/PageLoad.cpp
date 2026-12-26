@@ -63,6 +63,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -165,6 +166,15 @@ NKWebKit::ProcessPool& FillConfiguration(NKWebKit::PageConfiguration& configurat
     return pool;
 }
 
+bool ViewsStartInUse() {
+    constexpr std::size_t prosperoSdkVersionOffset = 0x14;
+    constexpr std::uint32_t firstSdkVersionWithViewsInUse = 0x05000000;
+    static const auto* const parameters = NKWebKit::ProgramParameters();
+    std::uint32_t sdkVersion;
+    std::memcpy(&sdkVersion, parameters + prosperoSdkVersionOffset, sizeof(sdkVersion));
+    return !sdkVersion || sdkVersion >= firstSdkVersionWithViewsInUse;
+}
+
 }  // namespace
 
 extern "C" {
@@ -180,9 +190,10 @@ const void* APS5_VABI WKViewCreate(const void* configurationRef) {
     page->backForwardList = Make<BackForwardList>();
     page->isControlledByAutomation = related && related->isControlledByAutomation;
     auto view = Make<View>(Retained<Object>::Share(page.Get()));
-    view->isActive = true;
-    view->isFocused = true;
-    view->isVisible = true;
+    const bool startsInUse = ViewsStartInUse();
+    view->isActive = startsInUse;
+    view->isFocused = startsInUse;
+    view->isVisible = startsInUse;
     page->view = view.Get();
 
     std::shared_ptr<WebProcess> process;
