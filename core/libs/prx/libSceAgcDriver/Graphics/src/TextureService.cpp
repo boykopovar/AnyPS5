@@ -27,15 +27,21 @@ namespace Heap = ShaderRecompiler::BindlessImageAbi;
 std::atomic<std::uint64_t> oldPathNanoseconds{0};
 
 struct DropRelease {
-    explicit DropRelease(std::shared_ptr<std::atomic<std::uint32_t>> releases) : count(std::move(releases)) { count->fetch_add(1u); }
+    explicit DropRelease(std::shared_ptr<std::atomic<std::uint32_t>> releases) : count(std::move(releases)) {}
     ~DropRelease() {
         owners.clear();
-        count->fetch_sub(1u);
+        if (armed) count->fetch_sub(1u);
     }
     DropRelease(const DropRelease&) = delete;
     DropRelease& operator=(const DropRelease&) = delete;
+    void Arm() {
+        if (armed) return;
+        count->fetch_add(1u);
+        armed = true;
+    }
     std::shared_ptr<std::atomic<std::uint32_t>> count;
     std::vector<std::shared_ptr<void>> owners;
+    bool armed = false;
 };
 
 std::uint64_t Elapsed(std::chrono::steady_clock::time_point started) {
@@ -1422,7 +1428,6 @@ void TextureService::commitEviction(std::set<DeviceImageKeys::Key>& staged, Reco
 
 void TextureService::retireNow(Recorder& recorder) {
     if (retiring.empty()) {
-        if (dropRetiring) recorder.Keep(std::make_shared<DropRelease>(dropReleases));
         dropRetiring = false;
         return;
     }
@@ -1453,6 +1458,7 @@ void TextureService::retireNow(Recorder& recorder) {
     static_cast<void>(dropped);
     for (const auto& key : retiring) {
         if (!entries.contains(key)) continue;
+        if (drop != nullptr) drop->Arm();
         releaseResolution(take(key), recorder, false, false, drop == nullptr);
         ++totals.retired;
     }

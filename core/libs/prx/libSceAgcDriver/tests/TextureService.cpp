@@ -1,4 +1,5 @@
 #include "AllocationCounter.hpp"
+#include "AllocationFailure.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessResolvers.hpp"
@@ -600,6 +601,14 @@ private:
     std::condition_variable readState;
 };
 
+void FailAllocationAfter(int countdown) {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    SetAllocationFailureCountdown_nid_no_patch(countdown);
+#else
+    AgcDriver::Tests::SetAllocationFailureCountdown(countdown);
+#endif
+}
+
 class TestResolver final : public BindlessResolver {
 public:
     TestResolver(const Images& images, HostMemory& memory, std::uint64_t surfaces) : images(images), memory(memory), surfaces(surfaces) {
@@ -625,6 +634,7 @@ public:
         auto image = *std::static_pointer_cast<std::uint32_t>(prepared.state);
         if (failCommits != 0u && image == failImage) {
             --failCommits;
+            if (failAllocationAfterFailure >= 0) FailAllocationAfter(std::exchange(failAllocationAfterFailure, -1));
             Check(VK_ERROR_OUT_OF_DEVICE_MEMORY, "injected heap allocation");
         }
         if (auto hook = std::exchange(onCommit, nullptr); hook != nullptr) hook();
@@ -669,6 +679,7 @@ public:
     bool remapDuringCommit = false;
     std::function<void()> onCommit;
     std::function<std::shared_ptr<void>(std::uint32_t)> makeOwner;
+    int failAllocationAfterFailure = -1;
 #ifdef APS5_AGC_ALLOCATION_COUNT
     int failAllocation = -1;
 #endif
@@ -2551,6 +2562,70 @@ void releaseQueueBoundTests(const Device& device) {
     std::cout << "allocation failure, release queue bound: a failure dropped nothing after the unlocking thread destroyed the drop's open batch while the batch in flight at the drop waited in the release queue, and " << released - dropped << " entries once the release thread had destroyed that one too\n";
 }
 
+void retirementAllocationDropTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.idleSubmits = 1u;
+    options.deviceRoomSource = [] { return TextureService::DeviceRoom{8ull << 30u, 20ull << 30u}; };
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 28u))};
+    const std::array<std::uint64_t, 1> failing{service.Register(fixture.Registration(28u, 1u))};
+    const std::array<std::uint64_t, 1> second{service.Register(fixture.Registration(29u, 1u))};
+    std::uint32_t untaken = 0u;
+    std::uint32_t partial = 0u;
+    int completed = -1;
+    for (int countdown = 0; countdown < 2000 && completed < 0; ++countdown) {
+        fixture.records[28].salt = 1000u + static_cast<std::uint32_t>(countdown);
+        fixture.write(28u, true);
+        fixture.records[29].salt = 4000u + static_cast<std::uint32_t>(countdown);
+        fixture.write(29u, true);
+        service.Serve(older, recorder);
+        Advance(recorder);
+        Advance(recorder);
+        static_cast<void>(recorder.Commands());
+        const auto before = service.Totals();
+        fixture.resolver->failImage = fixture.records[28].image;
+        fixture.resolver->failCommits = 1u;
+        fixture.resolver->failAllocationAfterFailure = countdown;
+        try {
+            service.Serve(failing, recorder);
+        } catch (const std::exception&) {
+        }
+        FailAllocationAfter(-1);
+        Require(fixture.resolver->failCommits == 0u && fixture.resolver->failAllocationAfterFailure < 0, "the fixture did not fail the allocation");
+        const auto after = service.Totals();
+        if (after.evicted != before.evicted) {
+            completed = countdown;
+        } else if (after.retired == before.retired) {
+            ++untaken;
+            fixture.resolver->failImage = fixture.records[29].image;
+            fixture.resolver->failCommits = 1u;
+            service.Serve(second, recorder);
+            Require(fixture.resolver->failCommits == 0u, "the fixture did not fail the second allocation");
+            Require(service.Totals().evicted != after.evicted, "a failed allocation dropped nothing after a drop that a failed allocation had stopped before it took any entry (allocation " + std::to_string(countdown) + " after the first failure)");
+        } else {
+            ++partial;
+        }
+        service.Serve(older, recorder);
+        service.Serve(failing, recorder);
+        service.Serve(second, recorder);
+        for (std::uint32_t record = 0u; record < 30u; ++record) {
+            const auto key = fixture.Key(record);
+            const auto found = service.Find(key);
+            Require(found && found->fault == 0u && found == fixture.table->Find(key), "a texture was missing after a drop that a failed allocation had stopped (allocation " + std::to_string(countdown) + " after the first failure)");
+        }
+        ReleaseHold(recorder, gpu);
+    }
+    Require(completed >= 0, "no drop finished within 2000 allocations after the failure");
+    Require(untaken != 0u, "no failed allocation stopped a drop before it took an entry");
+    recorder.Sync();
+    std::cout << "allocation failure, retirement allocation: " << untaken << " allocations that failed before the drop took an entry left no wait, " << partial << " failed after it took some, and the drop finished from allocation " << completed << " on\n";
+}
+
 void allocationCutoffTests(const Device& device) {
     Fixture fixture(device);
     Recorder recorder(fixture.context, device.Timeline());
@@ -3933,6 +4008,7 @@ int main(int argc, char** argv) {
         deferredReleaseDropTests(*device);
         workerRetirementTests(*device);
         ownerReleaseDropTests(*device);
+        retirementAllocationDropTests(*device);
         allocationCutoffTests(*device);
         failedRetirementTests(*device);
         fixedBudgetAllocationTests(*device);
