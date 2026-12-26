@@ -42,6 +42,7 @@ struct TranslateOptions {
     bool nativeFloat16 = false;
     bool float32FlushToZero = false;
     bool float32FlushDeclared = false;
+    std::uint32_t nativeUnaryF32 = 0u;
     bool float32DenormPreserve = false;
     bool float64 = false;
     bool gcnLegacyVertexInputs = false;

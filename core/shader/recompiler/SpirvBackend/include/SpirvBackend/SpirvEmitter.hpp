@@ -69,6 +69,7 @@ struct SpirvTargetOptions {
     bool twoLaneSpanReadInline = false;
     bool allowBdaLookupUnroll = false;
     bool inlineNanRepairs = false;
+    std::uint32_t nativeUnaryF32 = 0u;
     bool sharedInt64Atomics = false;
 };
 

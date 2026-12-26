@@ -252,6 +252,11 @@ bool HardwareFloat32Flush(const RecompileRequest& request) {
     return request.target.float32FlushToZero && (!request.context.floatMode.has_value() || ((request.context.floatMode->floatMode >> 4u) & 3u) == 0u);
 }
 
+std::uint32_t NativeUnaryF32Functions(const RecompileRequest& request) {
+    const auto& mode = request.context.floatMode;
+    return mode.has_value() && ((mode->floatMode >> 4u) & 3u) != 0u ? 0u : request.target.nativeUnaryF32;
+}
+
 class ScopedRequestGcnOverride {
 public:
     explicit ScopedRequestGcnOverride(std::optional<bool> enabled) : active(enabled.has_value()), previous(enabled ? ExchangeThreadGcnGuestShadersOverride(*enabled) : std::nullopt) {}
@@ -378,6 +383,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     translateOptions.nativeInteger16 = supports(spv::CapabilityInt16);
     translateOptions.floatMode = request.context.floatMode;
     translateOptions.float32FlushToZero = HardwareFloat32Flush(request);
+    translateOptions.nativeUnaryF32 = NativeUnaryF32Functions(request);
     translateOptions.float32FlushDeclared = supports(spv::CapabilityDenormFlushToZero);
     translateOptions.inputInfo = inputInfo;
     translateOptions.float32DenormPreserve = request.target.float32DenormPreserve;
@@ -1176,6 +1182,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.twoLaneSpanReadInline = request.target.twoLaneSpanReadInline;
     targetOptions.allowBdaLookupUnroll = request.target.allowBdaLookupUnroll;
     targetOptions.inlineNanRepairs = request.target.inlineNanRepairs;
+    targetOptions.nativeUnaryF32 = NativeUnaryF32Functions(request);
     targetOptions.sharedInt64Atomics = request.target.sharedInt64Atomics;
 
     constexpr SpirvEmitter spirvEmitter;

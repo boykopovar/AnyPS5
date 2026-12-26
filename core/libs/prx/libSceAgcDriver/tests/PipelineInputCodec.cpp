@@ -1041,6 +1041,23 @@ void CheckRecordedNanRepairTarget() {
             "a malformed inline NaN repair field was accepted");
 }
 
+void CheckRecordedNativeUnaryTarget() {
+    using ShaderRecompiler::SpirvTarget;
+    constexpr std::uint32_t native = ShaderRecompiler::NativeUnaryF32::Rcp | (ShaderRecompiler::NativeUnaryF32::Rcp << ShaderRecompiler::NativeUnaryF32::KeptNanShift);
+    SpirvTarget target{};
+    target.nativeUnaryF32 = native;
+    const auto recorded = PipelineInputTargetFields(target);
+    const auto plain = PipelineInputTargetFields(SpirvTarget{});
+    bool gcnGuestShaders = false;
+    SpirvTarget restored{};
+    Require(ApplyPipelineInputTarget(recorded, restored, gcnGuestShaders).empty() && restored.nativeUnaryF32 == native, "a recorded target lost its native f32 functions");
+    Require(plain.size() + 1u == recorded.size(), "a target without native f32 functions recorded the field, which changes the ID of its record");
+    Require(ApplyPipelineInputTarget(plain, restored, gcnGuestShaders).empty() && restored.nativeUnaryF32 == 0u, "a record without native f32 functions kept them from the target it was applied to");
+    auto malformed = recorded;
+    malformed.back().second = std::uint64_t{ShaderRecompiler::NativeUnaryF32::All} + 1u;
+    Require(ApplyPipelineInputTarget(malformed, restored, gcnGuestShaders) == "unreadable: malformed target nativeUnaryF32", "a malformed native f32 function field was accepted");
+}
+
 int main() try {
     const auto root = std::filesystem::temp_directory_path() / ("anyps5-input-codec-" + std::to_string(std::random_device{}()));
     Require(std::filesystem::create_directory(root), "could not create the input store fixture");
@@ -1235,6 +1252,7 @@ int main() try {
     CheckReservedKindsRejected(root / "reserved-kinds");
     CheckPortableBatchAndBudget(root);
     CheckRecordedNanRepairTarget();
+    CheckRecordedNativeUnaryTarget();
     CheckBothFamilies(root);
     CheckPortablePipelineBound(root);
     {

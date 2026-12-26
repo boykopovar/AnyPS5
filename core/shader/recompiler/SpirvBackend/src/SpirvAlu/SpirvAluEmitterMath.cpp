@@ -1630,12 +1630,19 @@ std::uint32_t EmitFPMedTri32(SpirvEmitterState& state, std::uint32_t arg0, std::
 }
 
 std::uint32_t EmitFPRecipSqrt32(SpirvEmitterState& state, std::uint32_t arg0) {
-    const auto device = EmitExt(state, TypeF32(state), GLSLstd450InverseSqrt, {arg0});
+    const auto device = KeepNativeUnaryF32(state, NativeUnaryF32::Rsq, EmitExt(state, TypeF32(state), GLSLstd450InverseSqrt, {arg0}));
     return ExactReciprocal() ? HardwareRootReciprocal32(state, arg0, device) : device;
 }
 
+std::uint32_t SeparateRootFromReciprocal(SpirvEmitterState& state, std::uint32_t root) {
+    constexpr std::uint32_t BelowEveryNormalRoot = 0x1f800000u;
+    if ((state.nativeUnaryF32 & (NativeUnaryF32::Rcp | NativeUnaryF32::Sqrt)) != NativeUnaryF32::Rcp) return root;
+    const auto bits = EmitExt(state, TypeU32(state), GLSLstd450UMax, {Unary(state, spv::OpBitcast, TypeU32(state), root), ConstantU32(state, BelowEveryNormalRoot)});
+    return Unary(state, spv::OpBitcast, TypeF32(state), bits);
+}
+
 std::uint32_t EmitFPSqrt(SpirvEmitterState& state, std::uint32_t arg0) {
-    const auto device = EmitExt(state, TypeF32(state), GLSLstd450Sqrt, {arg0});
+    const auto device = SeparateRootFromReciprocal(state, KeepNativeUnaryF32(state, NativeUnaryF32::Sqrt, EmitExt(state, TypeF32(state), GLSLstd450Sqrt, {arg0})));
     return ExactReciprocal() ? HardwareRoot32(state, arg0, device) : device;
 }
 
@@ -1650,7 +1657,7 @@ std::uint32_t Exp2SeriesNearZero(SpirvEmitterState& state, std::uint32_t value) 
 
 std::uint32_t EmitFPExp2(SpirvEmitterState& state, std::uint32_t arg0) {
     if (ExactReciprocal()) return HardwareTranscendental32(state, IrOpcode::FPExp2, arg0);
-    const auto value = EmitExt(state, TypeF32(state), GLSLstd450Exp2, {arg0});
+    const auto value = KeepNativeUnaryF32(state, NativeUnaryF32::Exp2, EmitExt(state, TypeF32(state), GLSLstd450Exp2, {arg0}));
     const auto near = Binary(state, spv::OpFOrdLessThanEqual, TypeBool(state), EmitExt(state, TypeF32(state), GLSLstd450FAbs, {arg0}), ConstantF32(state, 0x3e000000u));
     return EmitValueOrDefaultIfCondition(state, near, TypeF32(state), value, [&] {
         return Exp2SeriesNearZero(state, arg0);
@@ -1668,7 +1675,7 @@ std::uint32_t Log2SeriesNearOne(SpirvEmitterState& state, std::uint32_t differen
 
 std::uint32_t EmitFPLog2(SpirvEmitterState& state, std::uint32_t arg0) {
     if (ExactReciprocal()) return HardwareTranscendental32(state, IrOpcode::FPLog2, arg0);
-    const auto value = EmitExt(state, TypeF32(state), GLSLstd450Log2, {arg0});
+    const auto value = KeepNativeUnaryF32(state, NativeUnaryF32::Log2, EmitExt(state, TypeF32(state), GLSLstd450Log2, {arg0}));
     const auto difference = ExactSub(state, arg0, ConstantF32(state, 0x3f800000u));
     const auto near = Binary(state, spv::OpFOrdLessThanEqual, TypeBool(state), EmitExt(state, TypeF32(state), GLSLstd450FAbs, {difference}), ConstantF32(state, 0x3e000000u));
     return EmitValueOrDefaultIfCondition(state, near, TypeF32(state), value, [&] {
