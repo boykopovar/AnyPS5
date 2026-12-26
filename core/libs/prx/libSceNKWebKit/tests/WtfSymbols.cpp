@@ -157,6 +157,31 @@ void TestRegistryWithoutType() {
     }
 }
 
+void TestRegistryReferences() {
+    const String key = Latin1("key");
+    const String kept = Latin1("kept");
+    for (const auto& [sdkVersion, holdsReferences] : {std::pair{ProgramSdk::Sdk300, false}, {ProgramSdk::Sdk800, false}, {ProgramSdk::Sdk900, true}}) {
+        ProgramSdk::Use(sdkVersion);
+        SymbolRegistry registry{};
+        unsigned hash = 0;
+        {
+            const String symbol = _ZN3WTF14SymbolRegistry12symbolForKeyERKNS_6StringE(&registry, &key);
+            hash = static_cast<const RegisteredSymbolImpl*>(symbol.impl)->hashForSymbolShiftedWithFlagCount;
+            Require(symbol.impl->refCount == (holdsReferences ? 4u : 2u), "the registry holds its symbols from 9.00 on");
+        }
+        Require(registry.table.KeyCount() == (holdsReferences ? 1u : 0u) && key.impl->refCount == (holdsReferences ? 4u : 2u), "a released symbol stays in the registry from 9.00 on");
+        {
+            const String again = _ZN3WTF14SymbolRegistry12symbolForKeyERKNS_6StringE(&registry, &key);
+            Require((static_cast<const RegisteredSymbolImpl*>(again.impl)->hashForSymbolShiftedWithFlagCount == hash) == holdsReferences, "a released key gives the same symbol from 9.00 on");
+        }
+        const String survivor = _ZN3WTF14SymbolRegistry12symbolForKeyERKNS_6StringE(&registry, &kept);
+        _ZN3WTF14SymbolRegistryD1Ev(&registry);
+        Require(survivor.impl->refCount == 2 && !static_cast<RegisteredSymbolImpl*>(survivor.impl)->symbolRegistry, "a symbol in use outlives the registry");
+        Require(key.impl->refCount == 2, "the registry releases its symbols");
+    }
+    ProgramSdk::Use(0);
+}
+
 struct FreeCall {
     ExternalStringImpl* string{nullptr};
     void* buffer{nullptr};
@@ -236,6 +261,7 @@ int main() {
         TestRegistry(SymbolRegistryType::PublicSymbol);
         TestRegistry(SymbolRegistryType::PrivateSymbol);
         TestRegistryWithoutType();
+        TestRegistryReferences();
         TestExternalStrings();
         TestAdopt();
     } catch (const std::exception& error) {

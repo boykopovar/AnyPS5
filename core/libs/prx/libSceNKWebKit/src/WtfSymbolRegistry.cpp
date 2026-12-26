@@ -102,6 +102,10 @@ bool HoldsPrivateSymbols(const SymbolRegistry& registry) {
     return NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610 && registry.symbolType == SymbolRegistryType::PrivateSymbol;
 }
 
+bool HoldsReferences() {
+    return NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616;
+}
+
 StringImpl* OwnerOf(StringImpl& rep) {
     if ((rep.hashAndFlags & StringImplOwnershipMask) != BufferSubstring) return &rep;
     return *reinterpret_cast<StringImpl**>(reinterpret_cast<unsigned char*>(&rep) + sizeof(StringImpl));
@@ -129,7 +133,11 @@ TSymbol* CreateSymbolFor(StringImpl& rep, unsigned flags) {
 
 void DestroyRegistry(SymbolRegistry* self) {
     SymbolRegistry& registry = Checked(self);
-    registry.table.ForEach([](const SymbolRegistryKey& entry) { static_cast<RegisteredSymbolImpl*>(entry.impl)->symbolRegistry = nullptr; });
+    const bool holdsReferences = HoldsReferences();
+    registry.table.ForEach([holdsReferences](const SymbolRegistryKey& entry) {
+        static_cast<RegisteredSymbolImpl*>(entry.impl)->symbolRegistry = nullptr;
+        if (holdsReferences) Release(entry.impl);
+    });
     registry.table.Destroy();
 }
 
@@ -161,6 +169,7 @@ String APS5_VABI _ZN3WTF14SymbolRegistry12symbolForKeyERKNS_6StringE(SymbolRegis
     const unsigned privacy = HoldsPrivateSymbols(registry) ? SymbolIsPrivate : 0;
     auto* symbol = CreateSymbolFor<RegisteredSymbolImpl>(*rep->impl, SymbolIsRegistered | privacy);
     symbol->symbolRegistry = &registry;
+    if (HoldsReferences()) symbol->refCount += 2;
     *result.entry = KeyFor(symbol);
     return String(symbol);
 }
