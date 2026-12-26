@@ -314,6 +314,8 @@ function(add_shader_recompiler target runtimeTarget)
             IsFmaskTextureFormat
             PipelineSpecialization::IsAtomicLockTable
             PipelineSpecialization::IsWorkgroupOffset
+            PipelineSpecialization::RuntimeGraphicsFields
+            PipelineSpecialization::RuntimeGraphicsFieldsValue
             PipelineSpecialization::WorkgroupOffsetBase
             PipelineSpecialization::WorkgroupOffsetWords
             PixelInput

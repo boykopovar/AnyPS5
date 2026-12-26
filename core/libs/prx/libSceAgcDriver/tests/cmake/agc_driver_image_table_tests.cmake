@@ -57,7 +57,8 @@ if(BUILD_TESTING)
     set_tests_properties(agc_driver_mesh_image_table_bindless PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_PIPELINE_JOURNAL=1;APS5_BINDLESS_IMAGES=1" SKIP_RETURN_CODE 77 TIMEOUT 60 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
             FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
     add_test(NAME agc_driver_image_table_runtime_address COMMAND agc_driver_image_table_tests --runtime-address)
-    set_tests_properties(agc_driver_image_table_runtime_address PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_PIPELINE_JOURNAL=1;APS5_BINDLESS_IMAGES=1" SKIP_RETURN_CODE 77 TIMEOUT 60 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    add_test(NAME agc_driver_image_table_runtime_address_sync COMMAND agc_driver_image_table_tests --runtime-address)
+    set_tests_properties(agc_driver_image_table_runtime_address agc_driver_image_table_runtime_address_sync PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_PIPELINE_JOURNAL=1;APS5_BINDLESS_IMAGES=1" SKIP_RETURN_CODE 77 TIMEOUT 60 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
             FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
     add_test(NAME agc_driver_image_table_pointer_record_byte_reads COMMAND agc_driver_image_table_tests --pointer-record-back)
     set_tests_properties(agc_driver_image_table_pointer_record_byte_reads PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_PIPELINE_JOURNAL=1;APS5_BINDLESS_IMAGES=1;APS5_BDA_BYTE_READS=1" SKIP_RETURN_CODE 77 TIMEOUT 60 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
@@ -69,8 +70,10 @@ if(BUILD_TESTING)
     set_tests_properties(agc_driver_image_table_layout_only_off PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_PIPELINE_JOURNAL=1;APS5_BINDLESS_IMAGES=1;APS5_IMAGE_TABLE_KEY_SCAN=0;APS5_NO_BINDLESS_UNREAD_TABLES=1" SKIP_RETURN_CODE 77 TIMEOUT 60 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
             FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
     if(WIN32)
-        set_tests_properties(${bindlessImageTableTests} agc_driver_image_table_runtime_address agc_driver_mesh_image_table agc_driver_mesh_image_table_bindless agc_driver_image_table_pointer_record_byte_reads agc_driver_image_table_layout_only agc_driver_image_table_layout_only_off PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        set_tests_properties(${bindlessImageTableTests} agc_driver_image_table_runtime_address agc_driver_image_table_runtime_address_sync agc_driver_mesh_image_table agc_driver_mesh_image_table_bindless agc_driver_image_table_pointer_record_byte_reads agc_driver_image_table_layout_only agc_driver_image_table_layout_only_off PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    set_property(TEST agc_driver_image_table_runtime_address APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_SYNC_COMPLETION_DRAWS=unset:")
+    set_property(TEST agc_driver_image_table_runtime_address_sync APPEND PROPERTY ENVIRONMENT "APS5_SYNC_COMPLETION_DRAWS=1")
     foreach(perDrawTableTest IN ITEMS agc_driver_image_table agc_driver_image_table_array_views agc_driver_image_table_cache_bounds agc_driver_image_table_variants)
         set_property(TEST ${perDrawTableTest} APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_BINDLESS_IMAGES=unset:")
     endforeach()

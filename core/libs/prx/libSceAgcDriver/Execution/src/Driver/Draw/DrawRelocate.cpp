@@ -338,6 +338,7 @@ std::shared_ptr<DrawEntry> Driver::relocateDrawEntry(const std::shared_ptr<DrawE
             copy->dataSlots = variant->dataSlots;
             copy->flatBinding = variant->flatBinding;
             copy->pushOffset = variant->pushOffset;
+            copy->specializedSelectors = variant->specializedSelectors;
             copy->vertexInfo = variant->vertexInfo;
             for (const auto& move : moves) {
                 if (move.program != i) continue;

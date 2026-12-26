@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
+#include "PipelineSpecialization.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderCacheSourceVersion.hpp"
@@ -63,6 +64,9 @@ const PipelineInputSwitches& translationSwitches() {
         const auto add = [&](std::string_view name) {
             const std::string text(name);
             const char* value = std::getenv(text.c_str());
+            if (name == ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFieldsSwitch) {
+                value = ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFieldsValue(value);
+            }
             if (!value) return;
             if (name == RuntimeDescriptorFieldsSwitch) {
                 if (*value == '\0' || std::strcmp(value, "0") == 0) return;

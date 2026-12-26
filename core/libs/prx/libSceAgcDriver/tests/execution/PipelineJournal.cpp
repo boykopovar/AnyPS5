@@ -9,6 +9,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/DescriptorHeap.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
@@ -264,10 +265,10 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     const auto invocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, fragment);
     const auto capture = invocation.Capture(runtime);
     auto pixelResult = invocation.Materialize(*capture);
-    if (heap) {
-        auto drawnPixel = std::make_shared<ShaderRecompiler::RecompileResult>(*pixelResult);
-        drawnPixel->bindlessHeap = true;
-        pixelResult = std::move(drawnPixel);
+    if (pixelResult->bindlessHeap != heap) {
+        auto adjusted = std::make_shared<ShaderRecompiler::RecompileResult>(*pixelResult);
+        adjusted->bindlessHeap = heap;
+        pixelResult = std::move(adjusted);
     }
     if (recordInputs) pixelResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(invocation.Request(), pixelMemory, pixelResult, capture.get());
     if (expectDeferredInputs) {
