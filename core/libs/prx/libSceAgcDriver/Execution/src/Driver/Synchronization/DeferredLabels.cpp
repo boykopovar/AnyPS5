@@ -16,6 +16,14 @@
 
 namespace AgcDriver::DriverDetail {
 
+void AddActiveLabelWaiter() {
+    activeLabelWaiters.fetch_add(1u, std::memory_order_relaxed);
+}
+
+void RemoveActiveLabelWaiter() {
+    activeLabelWaiters.fetch_sub(1u, std::memory_order_relaxed);
+}
+
 DeferredLabels& deferredLabels() {
     struct Slot {};
     auto* deferred = HostThreadSlot<DeferredLabels*, Slot>::Get();

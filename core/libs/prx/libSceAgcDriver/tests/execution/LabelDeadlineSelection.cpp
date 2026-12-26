@@ -1,6 +1,7 @@
 #include "VulkanTestDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelDeadlines.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
@@ -35,13 +36,19 @@ struct DriverTestAccess {
 
 namespace {
 
-using AgcDriver::DriverDetail::ActiveLabelWaiter;
 using AgcDriver::DriverDetail::DriverTestAccess;
 using AgcDriver::Graphics::Recorder;
 using AgcDriver::Graphics::Require;
 using std::chrono::microseconds;
 
 constexpr std::size_t BlockBytes = 65536;
+
+struct DriverTestWaiter {
+    DriverTestWaiter() { AgcDriver::DriverDetail::AddActiveLabelWaiter(); }
+    ~DriverTestWaiter() { AgcDriver::DriverDetail::RemoveActiveLabelWaiter(); }
+    DriverTestWaiter(const DriverTestWaiter&) = delete;
+    DriverTestWaiter& operator=(const DriverTestWaiter&) = delete;
+};
 
 class GuestBlock {
 public:
@@ -105,7 +112,7 @@ int Run() {
             DriverTestAccess::FlushBetweenPackets();
             Require(device->SubmittedEpoch() == epoch && Recorder::PendingLabelSince().has_value(), "label deadline selection: an idle packet boundary submitted at the waiter deadline without a parked waiter");
             {
-                const ActiveLabelWaiter waiter;
+                const DriverTestWaiter waiter;
                 Require(DriverTestAccess::LabelIdleDeadline() == DriverTestAccess::LabelFlushDeadline(), "label deadline selection: an active waiter did not select the waiter deadline");
                 DriverTestAccess::FlushBetweenPackets();
                 Require(device->SubmittedEpoch() == epoch + 1 && !Recorder::PendingLabelSince().has_value(), "label deadline selection: a packet boundary with an active waiter did not submit at the waiter deadline");
@@ -118,7 +125,19 @@ int Run() {
             DriverTestAccess::FlushBetweenPackets();
             Require(device->SubmittedEpoch() == epoch + 1 && !Recorder::PendingLabelSince().has_value(), "label deadline selection: a packet boundary did not submit past the idle deadline");
         }
-        device->WaitIdle();
+        {
+            auto& deferred = AgcDriver::DriverDetail::deferredLabels();
+            AgcDriver::DriverDetail::DeferredLabel label{block.Address() + 256u, sizeof(std::uint32_t), {}};
+            constexpr std::uint32_t Value = 0x12345678u;
+            std::memcpy(label.bytes.data(), &Value, sizeof(Value));
+            deferred.labels.push_back(label);
+            deferred.since = std::chrono::steady_clock::now() - microseconds(150);
+            const auto epoch = device->SubmittedEpoch();
+            DriverTestAccess::FlushBetweenPackets();
+            Require(device->SubmittedEpoch() == epoch, "label deadline selection: a queued label at the waiter deadline submitted without a parked waiter");
+            if (device->SubmittedEpoch() == epoch) device->SubmitRecorded(false);
+            device->WaitIdle();
+        }
     }
     device.reset();
     DriverTestAccess::Stop();

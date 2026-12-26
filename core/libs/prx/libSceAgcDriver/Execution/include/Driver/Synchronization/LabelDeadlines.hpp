@@ -43,6 +43,10 @@ inline LabelDeadlines ReadLabelDeadlines(const char* flushUs, const char* idleUs
 
 inline std::atomic<std::uint32_t> activeLabelWaiters{0};
 
+void AddActiveLabelWaiter();
+
+void RemoveActiveLabelWaiter();
+
 struct ActiveLabelWaiter {
     ActiveLabelWaiter() { activeLabelWaiters.fetch_add(1u, std::memory_order_relaxed); }
     ~ActiveLabelWaiter() { activeLabelWaiters.fetch_sub(1u, std::memory_order_relaxed); }

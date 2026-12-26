@@ -84,7 +84,7 @@ void Driver::flushBetweenPackets(std::uint32_t queue, std::uint32_t header, bool
     }
     const auto localDevice = device.Load();
     if (record || recordAtLock) {
-        deferredDue = !deferred.labels.empty() && std::chrono::steady_clock::now() - deferred.since >= labelFlushDeadline();
+        deferredDue = !deferred.labels.empty() && std::chrono::steady_clock::now() - deferred.since >= labelIdleDeadline();
         recordDeferredLabels(localDevice.get(), queue);
 
         if ((!labelPacket && packetFlush) || deferredDue) submit = true;
@@ -93,7 +93,7 @@ void Driver::flushBetweenPackets(std::uint32_t queue, std::uint32_t header, bool
     if (submit || capped) {
         const auto currentPending = Graphics::Recorder::PendingLabelSince();
         const bool currentCap = batchCap() != 0 && Graphics::Recorder::RecordedWorkSinceSubmit() >= batchCap();
-        const bool currentDeadline = currentPending.has_value() && std::chrono::steady_clock::now() - *currentPending >= labelFlushDeadline();
+        const bool currentDeadline = currentPending.has_value() && std::chrono::steady_clock::now() - *currentPending >= labelIdleDeadline();
         const bool currentPacket = currentPending.has_value() && !labelPacket && packetFlush;
         const bool labelDeadline = currentDeadline || (currentPending.has_value() && deferredDue);
         if (!currentCap && !currentPacket && !labelDeadline) return;
