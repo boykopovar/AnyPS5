@@ -101,7 +101,7 @@ int main(int argc, char** argv) {
     if (owner == "running") Check(HoldAsAnotherProcess(false), "another process holds its working copies");
     if (owner == "unknown") std::filesystem::create_directory(Lease);
 #ifdef _WIN32
-    std::filesystem::create_directory(L"_sd_transaction/\xD800");
+    std::filesystem::create_directory(L"_sd_transaction/0\xD800");
 #endif
 
     const auto mounted = Prepare("slot");
