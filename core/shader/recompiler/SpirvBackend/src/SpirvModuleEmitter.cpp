@@ -854,7 +854,6 @@ void MergeColorTarget(SpirvEmitterState& state, std::size_t entry, std::uint32_t
     const bool unorm = merge.packing == ColorExportPacking::Unorm10_11_11;
     const bool truncated = merge.packing == ColorExportPacking::Unorm4_4_4_4Truncated;
     if (!floating && !unorm && !truncated && merge.packing != ColorExportPacking::Unorm4_4_4_4) FailEmit("a color target merge into an unsupported packing");
-    if (merge.blendControl != 0u && truncated) FailEmit("a blending color target merge into a truncating 4_4_4_4 target");
     const auto format = floating ? IrBufferFormat::Format10_11_11Float : unorm ? IrBufferFormat::Format11_11_10UNorm : IrBufferFormat::Format4_4_4_4UNorm;
     if (merge.blendControl != 0u) {
         color = floating || unorm ? BlendPackedColor(state, format, color, stored, merge.blendControl) : Blend4444Color(state, merge, color, stored);
