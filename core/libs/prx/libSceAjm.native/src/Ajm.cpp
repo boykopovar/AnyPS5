@@ -30,6 +30,7 @@ extern "C" {
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <span>
 
@@ -156,6 +157,7 @@ struct Resampler {
     float ratio = 1.0f;
     float change = 0.0f;
     std::vector<double> frames;
+    std::size_t head = 0;
     double position = 1.0;
 };
 
@@ -208,6 +210,12 @@ struct Instance {
     std::uint32_t srcInputRate = 0;
     std::uint32_t srcOutputRate = 0;
     Resampler resampler;
+    AVPacket* packet = nullptr;
+    AVFrame* decoded = nullptr;
+    std::vector<std::uint8_t> pcmScratch;
+    std::vector<std::uint8_t> bitstreamScratch;
+    std::vector<double> resampleScratch;
+    std::vector<float> opusDecodeScratch;
 
     ~Instance() {
         if (decoder) Atrac9ReleaseHandle(decoder);
@@ -216,13 +224,15 @@ struct Instance {
         if (mp3) avcodec_free_context(&mp3);
         if (opus) opus_multistream_decoder_destroy(opus);
         if (aac) avcodec_free_context(&aac);
+        if (packet) av_packet_free(&packet);
+        if (decoded) av_frame_free(&decoded);
         if (srcSwr) swr_free(&srcSwr);
         avcodec_free_context(&ac3Encoder);
     }
 };
 
 std::mutex& g_lock = *new std::mutex();
-std::map<std::uint32_t, std::unique_ptr<Instance>>& g_instances = *new std::map<std::uint32_t, std::unique_ptr<Instance>>();
+std::unordered_map<std::uint32_t, std::unique_ptr<Instance>>& g_instances = *new std::unordered_map<std::uint32_t, std::unique_ptr<Instance>>();
 std::atomic<std::uint32_t> g_nextContext{1};
 std::atomic<std::uint32_t> g_nextInstance{1};
 std::map<std::uint32_t, std::uint32_t>& g_registeredCodecs = *new std::map<std::uint32_t, std::uint32_t>();
@@ -525,8 +535,19 @@ int DecodeAt9Frame(Instance& instance, const std::uint8_t* data, int size, std::
         if (blockUsed <= 0 || blockUsed > available) return AT9_MULTICHANNEL_BLOCK_OVERRUN;
         const std::uint32_t blockBytes = lastFrame ? left : static_cast<std::uint32_t>(blockUsed);
         if (static_cast<int>(blockBytes) > size - offset) return AT9_MULTICHANNEL_BLOCK_OVERRUN;
-        for (std::size_t sample = 0; sample < frameSamples; ++sample) {
-            std::memcpy(pcm + (sample * channels + channel) * sampleBytes, instance.blockPcm.data() + sample * sampleBytes, sampleBytes);
+        const std::uint8_t* blockSrc = instance.blockPcm.data();
+        if (sampleBytes == 2) {
+            for (std::size_t sample = 0; sample < frameSamples; ++sample) {
+                std::memcpy(pcm + (sample * channels + channel) * 2, blockSrc + sample * 2, 2);
+            }
+        } else if (sampleBytes == 4) {
+            for (std::size_t sample = 0; sample < frameSamples; ++sample) {
+                std::memcpy(pcm + (sample * channels + channel) * 4, blockSrc + sample * 4, 4);
+            }
+        } else {
+            for (std::size_t sample = 0; sample < frameSamples; ++sample) {
+                std::memcpy(pcm + (sample * channels + channel) * sampleBytes, blockSrc + sample * sampleBytes, sampleBytes);
+            }
         }
         instance.channelBytes[channel] += blockBytes;
         offset += static_cast<int>(blockBytes);
@@ -542,6 +563,7 @@ std::int32_t InitializeSrc(Instance& instance, const std::uint8_t* parameters, s
 
 void ClearResampler(Instance& instance) {
     instance.resampler.frames.clear();
+    instance.resampler.head = 0;
     instance.resampler.position = 1.0;
 }
 
@@ -792,13 +814,13 @@ void StorePcm(double value, std::uint8_t* out, std::uint32_t encoding) {
 }
 
 bool Resampling(const Instance& instance) {
-    return instance.resampler.ratio != 1.0f || instance.resampler.change != 0.0f || !instance.resampler.frames.empty();
+    return instance.resampler.ratio != 1.0f || instance.resampler.change != 0.0f || instance.resampler.head < instance.resampler.frames.size();
 }
 
 std::size_t ResamplerHeld(const Instance& instance, std::size_t channels) {
     const auto& resampler = instance.resampler;
-    if (resampler.frames.empty() || channels == 0) return 0;
-    const std::size_t frames = resampler.frames.size() / channels;
+    if (resampler.head >= resampler.frames.size() || channels == 0) return 0;
+    const std::size_t frames = (resampler.frames.size() - resampler.head) / channels;
     if (resampler.position >= static_cast<double>(frames)) return 0;
     const auto next = static_cast<std::size_t>(resampler.position);
     return frames > next ? frames - next : 0;
@@ -806,15 +828,25 @@ std::size_t ResamplerHeld(const Instance& instance, std::size_t channels) {
 
 bool ResamplerReady(const Instance& instance, std::size_t channels) {
     const auto& resampler = instance.resampler;
-    if (channels == 0) return false;
-    const std::size_t available = resampler.frames.size() / channels;
+    if (resampler.head >= resampler.frames.size() || channels == 0) return false;
+    const std::size_t available = (resampler.frames.size() - resampler.head) / channels;
     return available > 2 && resampler.position < static_cast<double>(available - 2);
 }
 
 void ResamplerPush(Instance& instance, const double* samples, std::size_t frames, std::size_t channels) {
-    auto& stored = instance.resampler.frames;
+    auto& resampler = instance.resampler;
+    auto& stored = resampler.frames;
     if (frames == 0) return;
-    if (stored.empty()) stored.insert(stored.end(), samples, samples + channels);
+    if (resampler.head >= stored.size()) {
+        stored.clear();
+        resampler.head = 0;
+        stored.insert(stored.end(), samples, samples + channels);
+    } else if (resampler.head > 0 && resampler.head >= stored.size() / 2) {
+        const std::size_t remaining = stored.size() - resampler.head;
+        std::memmove(stored.data(), stored.data() + resampler.head, remaining * sizeof(double));
+        stored.resize(remaining);
+        resampler.head = 0;
+    }
     stored.insert(stored.end(), samples, samples + frames * channels);
 }
 
@@ -822,41 +854,90 @@ double CatmullRom(double p0, double p1, double p2, double p3, double t) {
     return p1 + 0.5 * t * (p2 - p0 + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)));
 }
 
-void ResamplerProduce(Instance& instance, PcmOutputs& outputs, std::size_t channels, std::uint32_t encoding, std::size_t sampleBytes, bool writeBeforeConsuming = false) {
-    auto& resampler = instance.resampler;
-    if (resampler.frames.empty() || channels == 0) return;
+template <std::uint32_t Encoding>
+void StorePcmEncoded(double value, std::uint8_t* out) {
+    if constexpr (Encoding == 0) {
+        const auto converted = static_cast<std::int16_t>(std::clamp(std::lrint(value * 32768.0), -32768L, 32767L));
+        std::memcpy(out, &converted, sizeof(converted));
+    } else if constexpr (Encoding == 1) {
+        const auto converted = static_cast<std::int32_t>(std::clamp(std::llrint(value * 2147483648.0), -2147483648LL, 2147483647LL));
+        std::memcpy(out, &converted, sizeof(converted));
+    } else {
+        const auto converted = static_cast<float>(value);
+        std::memcpy(out, &converted, sizeof(converted));
+    }
+}
+
+template <std::uint32_t Encoding>
+void ResamplerProduceLoop(Resampler& resampler, PcmOutputs& outputs, std::size_t channels, std::size_t sampleBytes,
+                          std::size_t available, bool writeBeforeConsuming, std::vector<std::pair<double, float>>& steps,
+                          double& position, float& ratio) {
     const std::size_t frameBytes = channels * sampleBytes;
-    const std::size_t available = resampler.frames.size() / channels;
-    std::vector<std::uint8_t> frame(frameBytes);
-    double position = resampler.position;
-    float ratio = resampler.ratio;
-    std::vector<std::pair<double, float>> steps;
-    const std::size_t writtenBefore = outputs.written;
-    while (outputs.Room() >= frameBytes) {
+    const double* base = resampler.frames.data() + resampler.head;
+    std::array<std::uint8_t, 2048> stackChunk{};
+    std::vector<std::uint8_t> overflow;
+    std::uint8_t* chunkPtr = stackChunk.data();
+    std::size_t chunkCapacity = (stackChunk.size() / frameBytes) * frameBytes;
+    if (chunkCapacity == 0) {
+        overflow.resize(frameBytes);
+        chunkPtr = overflow.data();
+        chunkCapacity = frameBytes;
+    }
+    std::size_t buffered = 0;
+    while (outputs.Room() - buffered >= frameBytes) {
         if (available <= 2 || position >= static_cast<double>(available - 2)) break;
         const auto index = static_cast<std::size_t>(position);
         const double t = position - static_cast<double>(index);
+        std::uint8_t* frameOut = chunkPtr + buffered;
         for (std::size_t channel = 0; channel < channels; ++channel) {
-            const double p0 = resampler.frames[(index - 1) * channels + channel];
-            const double p1 = resampler.frames[index * channels + channel];
-            const double p2 = resampler.frames[(index + 1) * channels + channel];
-            const double p3 = resampler.frames[(index + 2) * channels + channel];
-            StorePcm(CatmullRom(p0, p1, p2, p3, t), frame.data() + channel * sampleBytes, encoding);
+            const double p0 = base[(index - 1) * channels + channel];
+            const double p1 = base[index * channels + channel];
+            const double p2 = base[(index + 1) * channels + channel];
+            const double p3 = base[(index + 2) * channels + channel];
+            StorePcmEncoded<Encoding>(CatmullRom(p0, p1, p2, p3, t), frameOut + channel * sampleBytes);
         }
-        outputs.Emit(frame.data(), frameBytes);
+        buffered += frameBytes;
+        if (buffered >= chunkCapacity) {
+            outputs.Emit(chunkPtr, buffered);
+            buffered = 0;
+        }
         position += ratio;
         if (resampler.change != 0.0f) {
             ratio = std::max(0.0f, ratio + resampler.change);
         }
         if (writeBeforeConsuming) steps.emplace_back(position, ratio);
     }
+    if (buffered > 0) outputs.Emit(chunkPtr, buffered);
+}
+
+void ResamplerProduce(Instance& instance, PcmOutputs& outputs, std::size_t channels, std::uint32_t encoding,
+                      std::size_t sampleBytes, bool writeBeforeConsuming = false) {
+    auto& resampler = instance.resampler;
+    if (resampler.head >= resampler.frames.size() || channels == 0) return;
+    const std::size_t frameBytes = channels * sampleBytes;
+    const std::size_t available = (resampler.frames.size() - resampler.head) / channels;
+    double position = resampler.position;
+    float ratio = resampler.ratio;
+    std::vector<std::pair<double, float>> steps;
+    const std::size_t writtenBefore = outputs.written;
+    if (encoding == 0) {
+        ResamplerProduceLoop<0>(resampler, outputs, channels, sampleBytes, available, writeBeforeConsuming, steps, position, ratio);
+    } else if (encoding == 1) {
+        ResamplerProduceLoop<1>(resampler, outputs, channels, sampleBytes, available, writeBeforeConsuming, steps, position, ratio);
+    } else {
+        ResamplerProduceLoop<2>(resampler, outputs, channels, sampleBytes, available, writeBeforeConsuming, steps, position, ratio);
+    }
     const auto commit = [&](double committedPosition, float committedRatio) {
         resampler.position = committedPosition;
         resampler.ratio = committedRatio;
         const auto index = resampler.position >= static_cast<double>(available) ? available : static_cast<std::size_t>(resampler.position);
         if (index > 1) {
-            resampler.frames.erase(resampler.frames.begin(), resampler.frames.begin() + static_cast<std::ptrdiff_t>((index - 1) * channels));
+            resampler.head += (index - 1) * channels;
             resampler.position -= static_cast<double>(index - 1);
+            if (resampler.head >= resampler.frames.size()) {
+                resampler.frames.clear();
+                resampler.head = 0;
+            }
         }
     };
     if (writeBeforeConsuming) {
@@ -900,10 +981,108 @@ void EmitFrame(Instance& instance, PcmOutputs& outputs, const std::uint8_t* pcm,
         return;
     }
     const auto encoding = PcmEncoding(instance);
-    std::vector<double> values(count * channels);
-    for (std::size_t index = 0; index < values.size(); ++index) values[index] = PcmValue(pcm + (first * channels + index) * sampleBytes, encoding);
-    ResamplerPush(instance, values.data(), count, channels);
+    const std::size_t totalValues = count * channels;
+    instance.resampleScratch.resize(totalValues);
+    double* values = instance.resampleScratch.data();
+    const std::uint8_t* src = pcm + first * channels * sampleBytes;
+    if (encoding == 0) {
+        for (std::size_t index = 0; index < totalValues; ++index) {
+            std::int16_t v = 0;
+            std::memcpy(&v, src + index * 2, 2);
+            values[index] = v / 32768.0;
+        }
+    } else if (encoding == 1) {
+        for (std::size_t index = 0; index < totalValues; ++index) {
+            std::int32_t v = 0;
+            std::memcpy(&v, src + index * 4, 4);
+            values[index] = v / 2147483648.0;
+        }
+    } else {
+        for (std::size_t index = 0; index < totalValues; ++index) {
+            float v = 0;
+            std::memcpy(&v, src + index * 4, 4);
+            values[index] = v;
+        }
+    }
+    ResamplerPush(instance, values, count, channels);
     ResamplerProduce(instance, outputs, channels, encoding, sampleBytes);
+}
+
+struct PacketViewGuard {
+    AVPacket* packet;
+    ~PacketViewGuard() {
+        if (packet) {
+            packet->data = nullptr;
+            packet->size = 0;
+        }
+    }
+};
+
+void EnsureFfmpegScratch(Instance& instance) {
+    if (!instance.packet) {
+        instance.packet = av_packet_alloc();
+        if (!instance.packet) throw std::bad_alloc();
+    } else {
+        av_packet_unref(instance.packet);
+    }
+    if (!instance.decoded) {
+        instance.decoded = av_frame_alloc();
+        if (!instance.decoded) throw std::bad_alloc();
+    } else {
+        av_frame_unref(instance.decoded);
+    }
+}
+
+template <std::uint32_t Encoding>
+void ConvertPlanarFltp(std::uint8_t* const* extendedData, std::size_t samples, std::size_t channels, std::uint8_t* out) {
+    const std::size_t sampleBytes = Encoding == 0 ? sizeof(std::int16_t) : sizeof(std::int32_t);
+    for (std::size_t sample = 0; sample < samples; ++sample) {
+        for (std::size_t channel = 0; channel < channels; ++channel) {
+            const float value = reinterpret_cast<const float*>(extendedData[channel])[sample];
+            if constexpr (Encoding == 0) {
+                const auto converted = static_cast<std::int16_t>(std::clamp(std::lrint(value * 32768.0), -32768L, 32767L));
+                std::memcpy(out, &converted, sizeof(converted));
+            } else if constexpr (Encoding == 1) {
+                const auto converted = static_cast<std::int32_t>(std::clamp(std::llrint(value * 2147483648.0), -2147483648LL, 2147483647LL));
+                std::memcpy(out, &converted, sizeof(converted));
+            } else {
+                std::memcpy(out, &value, sizeof(value));
+            }
+            out += sampleBytes;
+        }
+    }
+}
+
+template <std::uint32_t Encoding>
+void ConvertPlanarS16p(std::uint8_t* const* extendedData, std::size_t samples, std::size_t channels, std::uint8_t* out) {
+    const std::size_t sampleBytes = Encoding == 0 ? sizeof(std::int16_t) : sizeof(std::int32_t);
+    for (std::size_t sample = 0; sample < samples; ++sample) {
+        for (std::size_t channel = 0; channel < channels; ++channel) {
+            const float value = reinterpret_cast<const std::int16_t*>(extendedData[channel])[sample] / 32768.0f;
+            if constexpr (Encoding == 0) {
+                const auto converted = static_cast<std::int16_t>(std::clamp(std::lrint(value * 32768.0), -32768L, 32767L));
+                std::memcpy(out, &converted, sizeof(converted));
+            } else if constexpr (Encoding == 1) {
+                const auto converted = static_cast<std::int32_t>(std::clamp(std::llrint(value * 2147483648.0), -2147483648LL, 2147483647LL));
+                std::memcpy(out, &converted, sizeof(converted));
+            } else {
+                std::memcpy(out, &value, sizeof(value));
+            }
+            out += sampleBytes;
+        }
+    }
+}
+
+void ConvertPlanarToInterleaved(std::uint8_t* const* extendedData, AVSampleFormat format, std::size_t samples, std::size_t channels, std::uint32_t encoding, std::uint8_t* out) {
+    if (format == AV_SAMPLE_FMT_FLTP) {
+        if (encoding == 0) ConvertPlanarFltp<0>(extendedData, samples, channels, out);
+        else if (encoding == 1) ConvertPlanarFltp<1>(extendedData, samples, channels, out);
+        else ConvertPlanarFltp<2>(extendedData, samples, channels, out);
+    } else {
+        if (encoding == 0) ConvertPlanarS16p<0>(extendedData, samples, channels, out);
+        else if (encoding == 1) ConvertPlanarS16p<1>(extendedData, samples, channels, out);
+        else ConvertPlanarS16p<2>(extendedData, samples, channels, out);
+    }
 }
 
 // A PS4 reports an ATRAC9 stream's bitrate from its superframe: 448-byte superframes of 4 frames of 256
@@ -977,8 +1156,9 @@ void RunAt9(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
     const auto encoding = PcmEncoding(instance);
     const std::size_t sampleBytes = encoding == 0 ? sizeof(std::int16_t) : sizeof(std::int32_t);
     const std::size_t frameBytes = frameSamples * channels * sampleBytes;
-    std::vector<std::uint8_t> pcm(frameBytes);
-    std::vector<std::uint8_t> superframe;
+    instance.pcmScratch.resize(frameBytes);
+    std::uint8_t* pcm = instance.pcmScratch.data();
+    std::vector<std::uint8_t>& superframe = instance.bitstreamScratch;
     static const bool traceFlags = std::getenv("APS5_TRACE_AJM") != nullptr;
     if (traceFlags && instance.totalDecodedSamples == 0 && consumedFirstRun(instance)) std::fprintf(stderr, "[ajm] instance %u flags 0x%llx (encoding %u)\n", job.instance, static_cast<unsigned long long>(instance.flags), encoding);
 
@@ -1025,7 +1205,7 @@ void RunAt9(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         int used = 0;
         superframe.resize(instance.superframeRemaining);
         input.Copy(consumed, superframe.data(), superframe.size());
-        decodeStatus = DecodeAt9Frame(instance, superframe.data(), static_cast<int>(instance.superframeRemaining), pcm.data(), encoding, sampleBytes, &used);
+        decodeStatus = DecodeAt9Frame(instance, superframe.data(), static_cast<int>(instance.superframeRemaining), pcm, encoding, sampleBytes, &used);
         if (decodeStatus != 0 || used <= 0 || static_cast<std::uint32_t>(used) > instance.superframeRemaining) {
             result |= AJM_RESULT_INVALID_DATA;
             // The decoder tracks its position in the superframe; a fresh one starts the next superframe.
@@ -1040,7 +1220,7 @@ void RunAt9(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         }
         ++frames;
 
-        EmitFrame(instance, pcmOutputs, pcm.data(), frameSamples, channels, sampleBytes);
+        EmitFrame(instance, pcmOutputs, pcm, frameSamples, channels, sampleBytes);
         if (job.console && (job.flags & RUN_MULTIPLE_FRAMES) == 0) break;
     }
 
@@ -1247,11 +1427,10 @@ void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
     const auto encoding = PcmEncoding(instance);
     if (encoding > 2) throw std::runtime_error("AJM MP3: PCM encoding " + std::to_string(encoding) + " is not implemented");
     const std::size_t sampleBytes = encoding == 0 ? sizeof(std::int16_t) : sizeof(std::int32_t);
-    std::unique_ptr<AVPacket, void (*)(AVPacket*)> packet(av_packet_alloc(), [](AVPacket* p) { av_packet_free(&p); });
-    std::unique_ptr<AVFrame, void (*)(AVFrame*)> decoded(av_frame_alloc(), [](AVFrame* f) { av_frame_free(&f); });
-    if (!packet || !decoded) throw std::bad_alloc();
-    std::vector<std::uint8_t> pcm;
-    std::vector<std::uint8_t> frameBytes;
+    EnsureFfmpegScratch(instance);
+    PacketViewGuard packetGuard{instance.packet};
+    std::vector<std::uint8_t>& pcm = instance.pcmScratch;
+    std::vector<std::uint8_t>& frameBytes = instance.bitstreamScratch;
 
     std::int32_t result = 0;
     std::size_t consumed = 0;
@@ -1280,7 +1459,7 @@ void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
             break;
         }
         if (pcmOutputs.produced != 0 && (instance.mp3Channels != frame.channels || instance.mp3SampleRate != frame.sampleRate)) break;
-        if (!instance.resampler.frames.empty() && instance.mp3Channels != frame.channels) {
+        if (instance.resampler.head < instance.resampler.frames.size() && instance.mp3Channels != frame.channels) {
             if (ResamplerReady(instance, instance.mp3Channels)) {
                 if (frames == 0 && pcmOutputs.produced == 0) result |= AJM_RESULT_NOT_ENOUGH_ROOM;
                 break;
@@ -1297,9 +1476,9 @@ void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
             if (!progressed) throw std::runtime_error("AJM job input is unreadable");
             break;
         }
-        packet->data = frameBytes.data();
-        packet->size = static_cast<int>(frame.bytes);
-        if (avcodec_send_packet(instance.mp3, packet.get()) < 0) {
+        instance.packet->data = frameBytes.data();
+        instance.packet->size = static_cast<int>(frame.bytes);
+        if (avcodec_send_packet(instance.mp3, instance.packet) < 0) {
             result |= AJM_RESULT_INVALID_DATA;
             break;
         }
@@ -1309,30 +1488,15 @@ void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         instance.mp3SampleRate = frame.sampleRate;
         instance.mp3Bitrate = frame.bitrate;
         int status = 0;
-        while ((status = avcodec_receive_frame(instance.mp3, decoded.get())) == 0) {
-            const auto format = static_cast<AVSampleFormat>(decoded->format);
-            if (format != AV_SAMPLE_FMT_FLTP && format != AV_SAMPLE_FMT_S16P) throw std::runtime_error("AJM MP3: FFmpeg sample format " + std::to_string(decoded->format) + " is not converted");
-            const auto channels = static_cast<std::size_t>(decoded->ch_layout.nb_channels);
-            const auto samples = static_cast<std::size_t>(decoded->nb_samples);
+        while ((status = avcodec_receive_frame(instance.mp3, instance.decoded)) == 0) {
+            const auto format = static_cast<AVSampleFormat>(instance.decoded->format);
+            if (format != AV_SAMPLE_FMT_FLTP && format != AV_SAMPLE_FMT_S16P) throw std::runtime_error("AJM MP3: FFmpeg sample format " + std::to_string(instance.decoded->format) + " is not converted");
+            const auto channels = static_cast<std::size_t>(instance.decoded->ch_layout.nb_channels);
+            const auto samples = static_cast<std::size_t>(instance.decoded->nb_samples);
             pcm.resize(samples * channels * sampleBytes);
-            for (std::size_t sample = 0; sample < samples; ++sample) {
-                for (std::size_t channel = 0; channel < channels; ++channel) {
-                    const float value = format == AV_SAMPLE_FMT_FLTP ? reinterpret_cast<const float*>(decoded->extended_data[channel])[sample]
-                                                                     : reinterpret_cast<const std::int16_t*>(decoded->extended_data[channel])[sample] / 32768.0f;
-                    auto* out = pcm.data() + (sample * channels + channel) * sampleBytes;
-                    if (encoding == 0) {
-                        const auto converted = static_cast<std::int16_t>(std::clamp(std::lrint(value * 32768.0), -32768L, 32767L));
-                        std::memcpy(out, &converted, sizeof(converted));
-                    } else if (encoding == 1) {
-                        const auto converted = static_cast<std::int32_t>(std::clamp(std::llrint(value * 2147483648.0), -2147483648LL, 2147483647LL));
-                        std::memcpy(out, &converted, sizeof(converted));
-                    } else {
-                        std::memcpy(out, &value, sizeof(value));
-                    }
-                }
-            }
+            ConvertPlanarToInterleaved(instance.decoded->extended_data, format, samples, channels, encoding, pcm.data());
             EmitFrame(instance, pcmOutputs, pcm.data(), samples, channels, sampleBytes);
-            av_frame_unref(decoded.get());
+            av_frame_unref(instance.decoded);
         }
         if (status != AVERROR(EAGAIN)) {
             result |= AJM_RESULT_INVALID_DATA;
@@ -1466,6 +1630,42 @@ void OpenOpusFromPacket(Instance& instance, const std::uint8_t* data, std::size_
     OpenOpus(instance);
 }
 
+template <std::uint32_t Encoding>
+void ResamplePcmInput(const std::uint8_t* inputData, std::size_t frames, std::size_t channels, double ratio, std::size_t outputFrames, std::size_t sampleBytes, PcmOutputs& pcmOutputs) {
+    const std::size_t frameBytes = channels * sampleBytes;
+    std::array<std::uint8_t, 4096> stackChunk{};
+    std::vector<std::uint8_t> overflow;
+    std::uint8_t* chunkPtr = stackChunk.data();
+    std::size_t chunkCapacity = (stackChunk.size() / frameBytes) * frameBytes;
+    if (chunkCapacity == 0) {
+        overflow.resize(frameBytes);
+        chunkPtr = overflow.data();
+        chunkCapacity = frameBytes;
+    }
+    const auto sample = [&](std::size_t index, std::size_t channel) {
+        std::int16_t v = 0;
+        std::memcpy(&v, inputData + (std::min(index, frames - 1) * channels + channel) * sizeof(std::int16_t), sizeof(v));
+        return v / 32768.0;
+    };
+    std::size_t buffered = 0;
+    for (std::size_t output = 0; output < outputFrames; ++output) {
+        const double position = static_cast<double>(output) * ratio;
+        const auto index = static_cast<std::size_t>(position);
+        const double t = position - static_cast<double>(index);
+        std::uint8_t* frameOut = chunkPtr + buffered;
+        for (std::size_t channel = 0; channel < channels; ++channel) {
+            const double value = CatmullRom(sample(index == 0 ? 0 : index - 1, channel), sample(index, channel), sample(index + 1, channel), sample(index + 2, channel), t);
+            StorePcmEncoded<Encoding>(value, frameOut + channel * sampleBytes);
+        }
+        buffered += frameBytes;
+        if (buffered >= chunkCapacity) {
+            pcmOutputs.Emit(chunkPtr, buffered);
+            buffered = 0;
+        }
+    }
+    if (buffered > 0) pcmOutputs.Emit(chunkPtr, buffered);
+}
+
 void RunPcm(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, const AjmBuffer* outputs) {
     if (job.flags & ~SIDEBAND_STREAM) NotImplemented_nid_no_patch("AJM codec 23 run with flags other than SIDEBAND_STREAM");
     const auto encoding = PcmEncoding(instance);
@@ -1484,21 +1684,47 @@ void RunPcm(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
     const double ratio = instance.resampler.ratio;
     const std::size_t room = pcmOutputs.Room() / (channels * sampleBytes);
     std::size_t outputFrames = 0;
-    while (outputFrames < room && static_cast<double>(outputFrames) * ratio < static_cast<double>(frames)) ++outputFrames;
-    if (static_cast<double>(outputFrames) * ratio < static_cast<double>(frames)) NotImplemented_nid_no_patch("AJM codec 23 run whose output cannot hold the whole resampled input");
-    std::vector<std::uint8_t> samples(input.size());
-    input.Copy(0, samples.data(), samples.size());
-    const auto sample = [&](std::size_t index, std::size_t channel) { return PcmValue(samples.data() + (std::min(index, frames - 1) * channels + channel) * sizeof(std::int16_t), 0); };
-    std::vector<std::uint8_t> frame(channels * sampleBytes);
-    for (std::size_t output = 0; output < outputFrames; ++output) {
-        const double position = static_cast<double>(output) * ratio;
-        const auto index = static_cast<std::size_t>(position);
-        const double t = position - static_cast<double>(index);
-        for (std::size_t channel = 0; channel < channels; ++channel) {
-            const double value = CatmullRom(sample(index == 0 ? 0 : index - 1, channel), sample(index, channel), sample(index + 1, channel), sample(index + 2, channel), t);
-            StorePcm(value, frame.data() + channel * sampleBytes, encoding);
+    if (ratio == 1.0) {
+        if (room < frames) NotImplemented_nid_no_patch("AJM codec 23 run whose output cannot hold the whole resampled input");
+    } else {
+        while (outputFrames < room && static_cast<double>(outputFrames) * ratio < static_cast<double>(frames)) ++outputFrames;
+        if (static_cast<double>(outputFrames) * ratio < static_cast<double>(frames)) NotImplemented_nid_no_patch("AJM codec 23 run whose output cannot hold the whole resampled input");
+    }
+    instance.bitstreamScratch.resize(input.size());
+    input.Copy(0, instance.bitstreamScratch.data(), instance.bitstreamScratch.size());
+    const std::uint8_t* inputData = instance.bitstreamScratch.data();
+    if (ratio == 1.0) {
+        if (encoding == 0) {
+            pcmOutputs.Emit(inputData, frames * inputFrameBytes);
+        } else {
+            const std::size_t totalSamples = frames * channels;
+            instance.pcmScratch.resize(totalSamples * sampleBytes);
+            auto* out = instance.pcmScratch.data();
+            if (encoding == 1) {
+                for (std::size_t i = 0; i < totalSamples; ++i) {
+                    std::int16_t v = 0;
+                    std::memcpy(&v, inputData + i * sizeof(std::int16_t), sizeof(v));
+                    const auto converted = static_cast<std::int32_t>(static_cast<std::int64_t>(v) * 65536);
+                    std::memcpy(out + i * sizeof(std::int32_t), &converted, sizeof(converted));
+                }
+            } else {
+                for (std::size_t i = 0; i < totalSamples; ++i) {
+                    std::int16_t v = 0;
+                    std::memcpy(&v, inputData + i * sizeof(std::int16_t), sizeof(v));
+                    const float converted = static_cast<float>(v / 32768.0);
+                    std::memcpy(out + i * sizeof(float), &converted, sizeof(converted));
+                }
+            }
+            pcmOutputs.Emit(out, totalSamples * sampleBytes);
         }
-        pcmOutputs.Emit(frame.data(), frame.size());
+    } else {
+        if (encoding == 0) {
+            ResamplePcmInput<0>(inputData, frames, channels, ratio, outputFrames, sampleBytes, pcmOutputs);
+        } else if (encoding == 1) {
+            ResamplePcmInput<1>(inputData, frames, channels, ratio, outputFrames, sampleBytes, pcmOutputs);
+        } else {
+            ResamplePcmInput<2>(inputData, frames, channels, ratio, outputFrames, sampleBytes, pcmOutputs);
+        }
     }
     pcmOutputs.Flush();
     if (ratio != 1.0) instance.pcmResampled = true;
@@ -1507,15 +1733,30 @@ void RunPcm(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
     WriteRunSideband(job, instance, 0, input.size(), pcmOutputs.produced, 1, CurrentFormat(instance));
 }
 
+template <std::uint32_t Encoding>
+void StoreInterleavedFloatPcmLoop(const float* src, std::size_t totalValues, std::uint8_t* pcm) {
+    const std::size_t sampleBytes = Encoding == 0 ? sizeof(std::int16_t) : sizeof(std::int32_t);
+    for (std::size_t index = 0; index < totalValues; ++index) {
+        StorePcmEncoded<Encoding>(src[index], pcm);
+        pcm += sampleBytes;
+    }
+}
+
+void StoreInterleavedFloatPcm(const float* src, std::size_t totalValues, std::uint32_t encoding, std::uint8_t* pcm) {
+    if (encoding == 0) StoreInterleavedFloatPcmLoop<0>(src, totalValues, pcm);
+    else if (encoding == 1) StoreInterleavedFloatPcmLoop<1>(src, totalValues, pcm);
+    else StoreInterleavedFloatPcmLoop<2>(src, totalValues, pcm);
+}
+
 void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, const AjmBuffer* outputs) {
     const JobInput input(job, inputs);
     PcmOutputs pcmOutputs(outputs, job.outputCount);
     const auto encoding = PcmEncoding(instance);
     if (encoding > 2) throw std::runtime_error("AJM Opus: PCM encoding " + std::to_string(encoding) + " is not implemented");
     const std::size_t sampleBytes = encoding == 0 ? sizeof(std::int16_t) : sizeof(std::int32_t);
-    std::vector<std::uint8_t> packetBytes;
-    std::vector<float> decoded;
-    std::vector<std::uint8_t> pcm;
+    std::vector<std::uint8_t>& packetBytes = instance.bitstreamScratch;
+    std::vector<float>& decoded = instance.opusDecodeScratch;
+    std::vector<std::uint8_t>& pcm = instance.pcmScratch;
     const std::size_t channels = instance.opusChannels;
 
     std::int32_t result = 0;
@@ -1523,9 +1764,10 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
     std::uint32_t frames = 0;
     const std::size_t frameBytes = channels * sampleBytes;
     if (Resampling(instance) && !instance.opusPending.empty()) {
-        std::vector<double> values(instance.opusPending.size() / sampleBytes);
-        for (std::size_t index = 0; index < values.size(); ++index) values[index] = PcmValue(instance.opusPending.data() + index * sampleBytes, encoding);
-        ResamplerPush(instance, values.data(), values.size() / channels, channels);
+        const std::size_t valueCount = instance.opusPending.size() / sampleBytes;
+        instance.resampleScratch.resize(valueCount);
+        for (std::size_t index = 0; index < valueCount; ++index) instance.resampleScratch[index] = PcmValue(instance.opusPending.data() + index * sampleBytes, encoding);
+        ResamplerPush(instance, instance.resampleScratch.data(), valueCount / channels, channels);
         instance.opusPending.clear();
     }
     if (Resampling(instance)) ResamplerProduce(instance, pcmOutputs, channels, encoding, sampleBytes, true);
@@ -1583,7 +1825,6 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
             instance.opusSoftClipMemory.resize(channels);
             opus_pcm_soft_clip(decoded.data(), decodedSamples, static_cast<int>(channels), instance.opusSoftClipMemory.data());
         }
-        const auto value = [&](std::size_t sample, std::size_t channel) { return decoded[sample * channels + channel]; };
         std::size_t first = 0;
         std::size_t count = static_cast<std::size_t>(decodedSamples);
         if (instance.gapless.skippedSamples < instance.gapless.skipSamples) {
@@ -1598,18 +1839,17 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
         }
         instance.segmentSamples += count;
         instance.totalDecodedSamples += count;
+        const float* active = decoded.data() + first * channels;
+        const std::size_t totalValues = count * channels;
         if (Resampling(instance)) {
-            std::vector<double> values(count * channels);
-            for (std::size_t sample = 0; sample < count; ++sample) {
-                for (std::size_t channel = 0; channel < channels; ++channel) values[sample * channels + channel] = value(first + sample, channel);
-            }
-            ResamplerPush(instance, values.data(), count, channels);
+            instance.resampleScratch.resize(totalValues);
+            double* values = instance.resampleScratch.data();
+            for (std::size_t index = 0; index < totalValues; ++index) values[index] = active[index];
+            ResamplerPush(instance, values, count, channels);
             ResamplerProduce(instance, pcmOutputs, channels, encoding, sampleBytes);
         } else {
-            pcm.assign(count * frameBytes, 0);
-            for (std::size_t sample = 0; sample < count; ++sample) {
-                for (std::size_t channel = 0; channel < channels; ++channel) StorePcm(value(first + sample, channel), pcm.data() + (sample * channels + channel) * sampleBytes, encoding);
-            }
+            pcm.resize(count * frameBytes);
+            StoreInterleavedFloatPcm(active, totalValues, encoding, pcm.data());
             const std::size_t fits = std::min(pcm.size(), pcmOutputs.Room() / frameBytes * frameBytes);
             pcmOutputs.Emit(pcm.data(), fits);
             instance.opusPending.insert(instance.opusPending.end(), pcm.begin() + static_cast<std::ptrdiff_t>(fits), pcm.end());
@@ -1743,11 +1983,10 @@ void RunAac(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         }
     }
     const std::size_t sampleBytes = encoding == 0 ? sizeof(std::int16_t) : sizeof(std::int32_t);
-    std::unique_ptr<AVPacket, void (*)(AVPacket*)> packet(av_packet_alloc(), [](AVPacket* p) { av_packet_free(&p); });
-    std::unique_ptr<AVFrame, void (*)(AVFrame*)> decoded(av_frame_alloc(), [](AVFrame* f) { av_frame_free(&f); });
-    if (!packet || !decoded) throw std::bad_alloc();
-    std::vector<std::uint8_t> bitstream;
-    std::vector<std::uint8_t> pcm;
+    EnsureFfmpegScratch(instance);
+    PacketViewGuard packetGuard{instance.packet};
+    std::vector<std::uint8_t>& bitstream = instance.bitstreamScratch;
+    std::vector<std::uint8_t>& pcm = instance.pcmScratch;
 
     std::int32_t result = 0;
     std::size_t consumed = 0;
@@ -1771,35 +2010,34 @@ void RunAac(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
             if (frames == 0 && pcmOutputs.produced == 0) result |= AJM_RESULT_NOT_ENOUGH_ROOM;
             break;
         }
-        bitstream.assign(frameBytes + AV_INPUT_BUFFER_PADDING_SIZE, 0);
+        bitstream.resize(frameBytes + AV_INPUT_BUFFER_PADDING_SIZE);
+        std::memset(bitstream.data() + frameBytes, 0, AV_INPUT_BUFFER_PADDING_SIZE);
         input.Copy(consumed, bitstream.data(), frameBytes);
-        packet->data = bitstream.data();
-        packet->size = static_cast<int>(frameBytes);
-        int status = avcodec_send_packet(instance.aac, packet.get());
+        instance.packet->data = bitstream.data();
+        instance.packet->size = static_cast<int>(frameBytes);
+        int status = avcodec_send_packet(instance.aac, instance.packet);
         std::size_t received = 0;
-        while (status >= 0 && (status = avcodec_receive_frame(instance.aac, decoded.get())) == 0) {
+        while (status >= 0 && (status = avcodec_receive_frame(instance.aac, instance.decoded)) == 0) {
             if (++received > 1) throw std::runtime_error("AJM M4AAC: one input frame decoded to more than one output frame (raw input holding several access units is not implemented)");
-            const auto format = static_cast<AVSampleFormat>(decoded->format);
-            if (format != AV_SAMPLE_FMT_FLTP) throw std::runtime_error("AJM M4AAC: FFmpeg sample format " + std::to_string(decoded->format) + " is not converted");
-            if (!AacLayoutImplemented(decoded->ch_layout)) throw std::runtime_error("AJM M4AAC: decoded channel layout is not implemented");
+            const auto format = static_cast<AVSampleFormat>(instance.decoded->format);
+            if (format != AV_SAMPLE_FMT_FLTP) throw std::runtime_error("AJM M4AAC: FFmpeg sample format " + std::to_string(instance.decoded->format) + " is not converted");
+            if (!AacLayoutImplemented(instance.decoded->ch_layout)) throw std::runtime_error("AJM M4AAC: decoded channel layout is not implemented");
             const bool heaac = instance.aac->profile == AV_PROFILE_AAC_HE || instance.aac->profile == AV_PROFILE_AAC_HE_V2;
             if (heaac && (instance.flags & M4AAC_ENABLE_SBR_DECODE) == 0) throw std::runtime_error("AJM M4AAC: an HE-AAC (SBR or PS) stream on an instance without ENABLE_SBR_DECODE is not implemented");
-            const auto channels = static_cast<std::size_t>(decoded->ch_layout.nb_channels);
-            const auto samples = static_cast<std::size_t>(decoded->nb_samples);
+            const auto channels = static_cast<std::size_t>(instance.decoded->ch_layout.nb_channels);
+            const auto samples = static_cast<std::size_t>(instance.decoded->nb_samples);
             instance.aacChannels = static_cast<std::uint32_t>(channels);
-            instance.aacSampleRate = static_cast<std::uint32_t>(decoded->sample_rate);
+            instance.aacSampleRate = static_cast<std::uint32_t>(instance.decoded->sample_rate);
             instance.aacFrameSamples = static_cast<std::uint32_t>(samples);
             instance.aacHeaac = heaac;
             instance.aacBitrate = samples == 0 ? 0 : static_cast<std::uint32_t>(std::uint64_t{frameBytes} * 8u * instance.aacSampleRate / samples);
             if (instance.aacDelayFrames == 0) {
                 pcm.resize(samples * channels * sampleBytes);
-                for (std::size_t sample = 0; sample < samples; ++sample) {
-                    for (std::size_t channel = 0; channel < channels; ++channel) StorePcm(reinterpret_cast<const float*>(decoded->extended_data[channel])[sample], pcm.data() + (sample * channels + channel) * sampleBytes, encoding);
-                }
+                ConvertPlanarToInterleaved(instance.decoded->extended_data, AV_SAMPLE_FMT_FLTP, samples, channels, encoding, pcm.data());
                 if (!Resampling(instance) && EmittedSamples(instance, samples) * channels * sampleBytes > pcmOutputs.Room()) throw std::runtime_error("AJM M4AAC: a decoded frame of " + std::to_string(samples) + " samples does not fit the " + std::to_string(pcmOutputs.Room()) + " output bytes left (a change of the frame length is not implemented)");
                 EmitFrame(instance, pcmOutputs, pcm.data(), samples, channels, sampleBytes);
             }
-            av_frame_unref(decoded.get());
+            av_frame_unref(instance.decoded);
         }
         if (status != AVERROR(EAGAIN)) {
             avcodec_flush_buffers(instance.aac);
