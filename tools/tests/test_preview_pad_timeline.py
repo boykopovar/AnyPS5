@@ -17,6 +17,39 @@ DOCUMENT = {"version": 1, "events": [{"at_ms": 10, "hold_ms": 25, "buttons": ["c
 
 
 class TimelinePreviewTests(unittest.TestCase):
+    def test_longest_button_hold_merges_contiguous_rows_but_not_gaps(self):
+        document = {"version": 1, "events": [
+            {"at_ms": 0, "hold_ms": 40, "buttons": ["cross"]},
+            {"at_ms": 40, "hold_ms": 20, "buttons": ["cross", "l1"]},
+        ]}
+        result = preview_pad_timeline.preview(document, button_holds=True)
+        self.assertEqual(result["button_holds"], [
+            {"button": "l1", "longest_hold_ms": 20}, {"button": "cross", "longest_hold_ms": 60}])
+        document["events"][1]["at_ms"] = 41
+        result = preview_pad_timeline.preview(document, button_holds=True)
+        self.assertEqual(result["button_holds"], [
+            {"button": "l1", "longest_hold_ms": 20}, {"button": "cross", "longest_hold_ms": 40}])
+        self.assertNotIn("button_holds", preview_pad_timeline.preview(document))
+
+    def test_longest_button_hold_cli_reports_json_and_text(self):
+        document = {"version": 1, "events": [
+            {"at_ms": 0, "hold_ms": 40, "buttons": ["cross"]},
+            {"at_ms": 40, "hold_ms": 20, "buttons": ["cross", "l1"]},
+        ]}
+        with tempfile.TemporaryDirectory() as directory:
+            timeline = Path(directory) / "timeline.json"
+            timeline.write_text(json.dumps(document), encoding="utf-8")
+            for options in (("--json",), ()):
+                result = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline),
+                                         "--button-holds", *options], capture_output=True, text=True,
+                                        encoding="utf-8", timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if options:
+                    holds = json.loads(result.stdout)["button_holds"]
+                    self.assertEqual(holds[-1], {"button": "cross", "longest_hold_ms": 60})
+                else:
+                    self.assertIn("cross 60 ms", result.stdout)
+
     def test_at_ms_uses_half_open_intervals_and_distinguishes_neutral_events(self):
         document = {"version": 1, "events": [
             {"at_ms": 5, "hold_ms": 10, "buttons": ["cross"]},
