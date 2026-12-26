@@ -2594,6 +2594,7 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
     if (!runs.empty()) timed.emplace(CounterCollect, bytes);
     const auto walkStarted = !runs.empty() ? SteadyNanoseconds() : 0;
     const auto untrapped = !runs.empty() && shared ? GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix() : 0;
+    const auto beforeWalk = tracker.generation.load(std::memory_order_relaxed);
     std::size_t done = 0;
     auto status = Status::Complete;
     for (auto& run : runs) {
@@ -2613,7 +2614,7 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
         if (shared && run.exact) tracker.exactObservations[tracker.nextExactObservation++ % tracker.exactObservations.size()] = {run.first, run.stop, tick, walkStarted};
         ++done;
     }
-    if (shared && status == Status::Refused && !tracker.refusedSince(first, stop, 0)) tracker.refusedObservations[WriteTracker::refusedSlot(first, stop)] = {first, stop, tick, walkStarted, untrapped};
+    if (shared && status == Status::Refused && !tracker.refusedSince(first, stop, beforeWalk)) tracker.refusedObservations[WriteTracker::refusedSlot(first, stop)] = {first, stop, tick, walkStarted, untrapped};
     lock.Stabilize();
     const auto generation = tracker.generation.load(std::memory_order_relaxed);
     observationPoint(2);
