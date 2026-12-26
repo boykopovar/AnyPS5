@@ -1,10 +1,39 @@
 import argparse
+import errno
+import io
 import json
 import math
+import os
 from pathlib import Path
 import sys
 
 import diagnostic_engine as engine
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 class Parser(argparse.ArgumentParser):
@@ -24,7 +53,7 @@ def arguments(argv):
         sub.add_argument("--compact", action="store_true")
         if name != "timeline":
             sub.add_argument("--sanitize", action="store_true")
-        sub.add_argument("--output", type=Path, required=name in ("timeline", "capture"),
+        sub.add_argument("--output", type=Path, required=name in ("timeline", "capture", "readiness"),
                          help="new capture directory, new HTML timeline or new JSON file")
         if name in ("aggregate", "evidence"):
             sub.add_argument("path", type=Path)
@@ -50,7 +79,7 @@ def arguments(argv):
             sub.set_defaults(thread=[], address=None, length="1")
         if name == "list":
             sub.add_argument("--additional", action="store_true")
-        if name == "capture":
+        if name in ("capture", "readiness"):
             sub.add_argument("--exe", type=Path, required=True)
             sub.add_argument("--cwd", type=Path)
             sub.add_argument("--arg", action="append", default=[], help="repeat --arg=VALUE for each argument")
@@ -58,7 +87,8 @@ def arguments(argv):
             sub.add_argument("--duration", type=int, default=30, help="seconds or frames")
             sub.add_argument("--delay", type=int, default=0, help="seconds or frames")
             sub.add_argument("--timeout", type=float, default=120, help="wall seconds before terminating launched process")
-            sub.add_argument("--cancel-file", type=Path, help="create to terminate launched process")
+            if name == "capture":
+                sub.add_argument("--cancel-file", type=Path, help="create to terminate launched process")
         if name in ("analyze", "summary", "findings", "compare", "timeline"):
             sub.add_argument("path", type=Path)
             sub.add_argument("--thread", action="append", default=[])
@@ -95,6 +125,8 @@ def arguments(argv):
 
 
 def execute(options):
+    if options.command == "readiness":
+        return engine.check_readiness(options)
     if options.command == "guide":
         return engine.diagnostic_guide(options)
     if options.command in ("aggregate", "history", "evidence"):
@@ -134,10 +166,10 @@ def diagnostics_main(argv):
         compact = options.compact or options.command == "summary"
         text = json.dumps(result, allow_nan=False, sort_keys=True, indent=None if compact else 2,
                           separators=(",", ":") if compact else None)
-        if options.output and options.command not in ("capture", "timeline"):
+        if options.output and options.command not in ("capture", "timeline", "readiness"):
             with options.output.open("x", encoding="utf8") as stream:
                 print(text, file=stream)
-        print(text)
+        write_stdout(text + "\n")
         return 7 if result["status"] == "incomplete" else 0
     except (Exception, KeyboardInterrupt) as error:
         code = 6 if isinstance(error, KeyboardInterrupt) else 4 if isinstance(error, ImportError) else 3
@@ -146,7 +178,7 @@ def diagnostics_main(argv):
         message = str(error) or type(error).__name__
         if "--sanitize" in argv:
             message = engine.sanitize(message)
-        print(json.dumps({"schema_version": 1, "status": "error", "errors": [{"code": code, "message": message}]}))
+        write_stdout(json.dumps({"schema_version": 1, "status": "error", "errors": [{"code": code, "message": message}]}) + "\n")
         return code
 
 

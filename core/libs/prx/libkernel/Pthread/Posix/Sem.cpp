@@ -24,6 +24,8 @@ struct PosixSemaphore {
     std::mutex lock;
     TimedWait::Condition available;
     std::atomic<std::uint64_t> state{0};
+    unsigned int sleeping = 0;
+    bool destroyed = false;
     bool named = false;
 
     ~PosixSemaphore() {
@@ -122,6 +124,12 @@ static bool TryAcquire(PosixSemaphore* semaphore) {
     return false;
 }
 
+static void Leave(PosixSemaphore* semaphore, std::unique_lock<std::mutex>& lock) {
+    const bool last = semaphore->destroyed && semaphore->sleeping == 0;
+    lock.unlock();
+    if (last) delete semaphore;
+}
+
 static int WaitUntil(PosixSemaphore* semaphore, std::optional<std::uint64_t> deadlineNanos) {
     ThreadCancel::Check();
     if (TryAcquire(semaphore)) return 0;
@@ -156,20 +164,26 @@ static int WaitUntil(PosixSemaphore* semaphore, std::optional<std::uint64_t> dea
         WaiterGuard& operator=(const WaiterGuard&) = delete;
     } guard(semaphore);
     for (;;) {
-        if (TryAcquire(semaphore)) return 0;
+        if (TryAcquire(semaphore)) {
+            guard.Retire();
+            Leave(semaphore, lock);
+            return 0;
+        }
+        ++semaphore->sleeping;
         const bool signaled = ThreadCancel::Wait(semaphore->available, lock, deadlineNanos);
+        --semaphore->sleeping;
         if (ThreadCancel::Requested()) {
             guard.Retire();
             semaphore->available.NotifyOne();
-            lock.unlock();
+            Leave(semaphore, lock);
             ThreadCancel::Check();
-            lock.lock();
-            guard.Register();
-            continue;
+            return 0;
         }
         if (!signaled) {
-            if (TryAcquire(semaphore)) return 0;
-            return Fail(PosixThread::GUEST_ETIMEDOUT);
+            const bool acquired = TryAcquire(semaphore);
+            guard.Retire();
+            Leave(semaphore, lock);
+            return acquired ? 0 : Fail(PosixThread::GUEST_ETIMEDOUT);
         }
     }
 }
@@ -192,7 +206,9 @@ int APS5_VABI sem_destroy_nid_postfix(void* sem) {
     if (!semaphore || IsNamed(sem)) return Fail(PosixThread::GUEST_EINVAL);
     PosixSemaphore* cleared = nullptr;
     if (!GuestCopyOut_nid_no_patch(sem, &cleared, sizeof(cleared))) return Fail(PosixThread::GUEST_EINVAL);
-    delete semaphore;
+    std::unique_lock lock(semaphore->lock);
+    semaphore->destroyed = true;
+    Leave(semaphore, lock);
     return 0;
 }
 

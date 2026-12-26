@@ -1040,6 +1040,80 @@ class ProgressTests(unittest.TestCase):
             self.assertIn(str(blocked), stderr.getvalue())
             self.assertNotIn("Traceback", stderr.getvalue())
 
+    def test_file_output_is_rejected_before_collection(self):
+        libraries, shaders = self.library_snapshot()
+        with tempfile.TemporaryDirectory() as directory:
+            blocked = Path(directory) / "blocked output"
+            blocked.write_text("a file, not a directory", encoding="utf-8")
+            stderr = io.StringIO()
+            with patch.object(progress, "collect_libraries", side_effect=AssertionError("libraries collected")) as load_libraries, \
+                    patch.object(progress, "collect_shaders", side_effect=AssertionError("shaders collected")) as load_shaders, \
+                    patch("sys.stderr", stderr), self.assertRaises(SystemExit) as raised:
+                progress.main([str(blocked)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(str(blocked), stderr.getvalue())
+            self.assertIn("report output must be a directory", stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+            self.assertFalse(load_libraries.called)
+            self.assertFalse(load_shaders.called)
+            self.assertEqual(blocked.read_text(encoding="utf-8"), "a file, not a directory")
+
+    def test_output_stat_error_is_a_usage_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            blocked = Path(directory) / "blocked output"
+            stderr = io.StringIO()
+            with patch.object(Path, "lstat", side_effect=OSError(36, "File name too long")), \
+                    patch("sys.stderr", stderr), self.assertRaises(SystemExit) as raised:
+                progress.main([str(blocked)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(str(blocked), stderr.getvalue())
+            self.assertIn("File name too long", stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_output_below_a_file_is_rejected_before_collection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory) / "parent"
+            parent.write_text("a file, not a directory", encoding="utf-8")
+            blocked = parent / "child"
+            stderr = io.StringIO()
+            with patch.object(progress, "collect_libraries", side_effect=AssertionError("libraries collected")) as load_libraries, \
+                    patch.object(progress, "collect_shaders", side_effect=AssertionError("shaders collected")) as load_shaders, \
+                    patch("sys.stderr", stderr), self.assertRaises(SystemExit) as raised:
+                progress.main([str(blocked)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(str(blocked), stderr.getvalue())
+            self.assertIn(str(parent), stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+            self.assertFalse(load_libraries.called)
+            self.assertFalse(load_shaders.called)
+
+    def test_dangling_symlink_ancestor_is_rejected_before_collection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            link = Path(directory) / "link"
+            try:
+                os.symlink(Path(directory) / "missing", link, target_is_directory=True)
+            except OSError as error:
+                if os.name != "nt":
+                    self.skipTest(f"symlinks are unavailable: {error}")
+                missing = Path(directory) / "missing"
+                missing.mkdir()
+                completed = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(missing)],
+                                           capture_output=True, text=True)
+                if completed.returncode != 0:
+                    self.skipTest(f"symlinks and junctions are unavailable: {error}")
+                missing.rmdir()
+            blocked = link / "child"
+            stderr = io.StringIO()
+            with patch.object(progress, "collect_libraries", side_effect=AssertionError("libraries collected")) as load_libraries, \
+                    patch.object(progress, "collect_shaders", side_effect=AssertionError("shaders collected")) as load_shaders, \
+                    patch("sys.stderr", stderr), self.assertRaises(SystemExit) as raised:
+                progress.main([str(blocked)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(str(blocked), stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+            self.assertFalse(load_libraries.called)
+            self.assertFalse(load_shaders.called)
+
     def test_non_file_site_destination_preserves_existing_reports(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "source"

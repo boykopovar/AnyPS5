@@ -158,15 +158,16 @@ std::vector<std::uint32_t> Code(std::uint32_t components, bool coherent, bool ba
 }
 
 bool HasVectorSpan(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t mask) {
+    const auto words = spirv.Words();
     std::map<std::uint32_t, std::string> names;
     std::map<std::uint32_t, std::uint32_t> constants;
-    for (std::size_t at = 5; at < spirv.size();) {
-        const auto count = spirv[at] >> 16u;
-        const auto opcode = spirv[at] & 0xffffu;
-        Require(count != 0u && count <= spirv.size() - at, "runtime buffer spans: malformed SPIR-V");
-        if (opcode == spv::OpName && count >= 3u) names[spirv[at + 1u]] = reinterpret_cast<const char*>(spirv.data() + at + 2u);
-        if (opcode == spv::OpConstant && count == 4u) constants[spirv[at + 2u]] = spirv[at + 3u];
-        if (opcode == spv::OpFunctionCall && count == 8u && names[spirv[at + 3u]].starts_with("read_bda_span") && constants[spirv[at + 6u]] == mask) return true;
+    for (std::size_t at = 5; at < words.size();) {
+        const auto count = words[at] >> 16u;
+        const auto opcode = words[at] & 0xffffu;
+        Require(count != 0u && count <= words.size() - at, "runtime buffer spans: malformed SPIR-V");
+        if (opcode == spv::OpName && count >= 3u) names[words[at + 1u]] = reinterpret_cast<const char*>(words.data() + at + 2u);
+        if (opcode == spv::OpConstant && count == 4u) constants[words[at + 2u]] = words[at + 3u];
+        if (opcode == spv::OpFunctionCall && count == 8u && names[words[at + 3u]].starts_with("read_bda_span") && constants[words[at + 6u]] == mask) return true;
         at += count;
     }
     return false;
@@ -205,7 +206,7 @@ void Run(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::uint32_t compo
         for (std::uint32_t component = 0; component < components; ++component) {
             const std::uint32_t offset = (test.wrappedIndex ? 0xfffffff8u : test.wrap ? 0xfffffffcu : test.stride != 0u ? 0u : lane * 16u) + component * 4u;
             std::uint32_t value = 0;
-            const bool structuredInBounds = test.oob == 2u ? test.records != 0u : lane < test.records && (test.oob == 1u || offset < test.stride);
+            const bool structuredInBounds = test.oob == 2u ? test.records != 0u : lane < test.records && (test.oob == 1u || offset + 4u <= test.stride);
             const bool inBounds = test.stride != 0u ? structuredInBounds : test.records >= 4u && offset <= test.records - 4u && (!test.swizzle || test.wrappedIndex || offset <= 1020u);
             if (inBounds) {
                 const auto physical = test.base + (test.wrappedIndex ? offset + 8u : test.stride != 0u ? lane * test.stride + offset : offset * (test.swizzle ? 8u : 1u));
@@ -232,19 +233,25 @@ int main(int argc, char** argv) {
         if (!device) return VulkanTestSkipped;
         GuestBlock guest;
         if (argc > 2 && std::string_view(argv[2]) == "--fault") {
-            const Case test{"unmapped", TotalBytes - 4, 16, false, false, 0, false, true};
+            const std::vector<std::string_view> options(argv + 3, argv + argc);
+            const bool barrier = std::ranges::find(options, "--barrier") != options.end();
+            const bool fallback = std::ranges::find(options, "--fallback") != options.end();
+            const Case test{fallback ? "unmapped fallback" : "unmapped", TotalBytes - 4, fallback ? 12u : 16u, false, false, 0, false, true};
             char address[48];
             std::snprintf(address, sizeof(address), "address=0x%llx", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(guest.Data()) + TotalBytes));
             StderrCapture log;
             std::string message;
             try {
-                Run(*device, guest, components, 64u, false, argc > 3, test, false);
+                Run(*device, guest, components, 64u, false, barrier, test, false);
             } catch (const std::runtime_error& error) {
                 message = error.what();
             }
             message += log.Finish();
             Require(message.find("BDA access failed:") != std::string::npos && message.find(address) != std::string::npos && message.find("instruction=0x1c") != std::string::npos && message.find("bytes=1 ") != std::string::npos && message.find("reason=1") != std::string::npos, "runtime buffer span fault lost its address, PC, width or reason: " + message);
-            std::puts("runtime buffer span fault preserves unmapped address, instruction and byte width");
+            const std::span output(guest.Data() + OutputBase / 4u, Threads * 4u);
+            const auto written = std::ranges::count_if(output, [](std::uint32_t value) { return value != Guard; });
+            Require(written == 0, "runtime buffer spans: " + std::string(test.name) + (barrier ? " barrier" : "") + " faulting lanes still wrote " + std::to_string(written) + " output dwords");
+            std::puts("runtime buffer span fault preserves unmapped address, instruction and byte width and keeps the faulting lanes from writing");
             return 0;
         }
         const auto selectedWave = argc > 3 ? static_cast<std::uint32_t>(std::strtoul(argv[3], nullptr, 10)) : 0u;

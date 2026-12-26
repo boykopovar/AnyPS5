@@ -1501,8 +1501,11 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
     const ShaderRecompiler::SwappcInfo swappc{false, request.context.userDataBaseRegister, static_cast<std::uint32_t>(request.context.userData.size()), request.context.waveSize};
     const auto codeHash = HashWords(0xcbf29ce484222325ull, code);
     struct Site {
+        std::vector<std::uint32_t> code;
         ShaderRecompiler::RdnaProgram program;
         std::optional<ShaderRecompiler::TableCall> call;
+        std::vector<ShaderRecompiler::TableCall> calls;
+        bool mergeable = false;
     };
     static std::mutex sitesMutex;
     static std::map<std::array<std::uint64_t, 5>, std::shared_ptr<const Site>> sites;
@@ -1514,20 +1517,24 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
     }
     if (site == nullptr) {
         auto decoded = std::make_shared<Site>();
-        decoded->program = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code);
+        decoded->code.assign(code.begin(), code.end());
+        decoded->program = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(decoded->code);
         if (ShaderRecompiler::FindUserDataCalls(decoded->program, swappc).empty()) {
             auto tableCalls = ShaderRecompiler::FindTableCalls(decoded->program, swappc);
-            if (tableCalls.size() == 1u) decoded->call = std::move(tableCalls[0]);
+            if (tableCalls.size() == 1u) decoded->call = tableCalls[0];
+            decoded->calls = std::move(tableCalls);
+            std::string refusal;
+            decoded->mergeable = decoded->calls.size() >= 2u && ShaderRecompiler::TableCallSitesMergeable(decoded->program, decoded->calls, refusal);
         }
         std::lock_guard lock(sitesMutex);
         if (sites.size() >= 1024u) sites.clear();
         site = sites.emplace(siteKey, std::move(decoded)).first->second;
     }
-    if (!site->call.has_value()) return nullptr;
-    const auto& program = site->program;
-    const auto& call = *site->call;
+    const bool multiple = site->mergeable;
+    if (!site->call.has_value() && !multiple) return nullptr;
+    const auto& readCall = multiple ? site->calls.front() : *site->call;
 #ifdef __APPLE__
-    if (call.constantPointer && DriverDetail::RetargetPs5DriverMemory(*call.constantPointer) != *call.constantPointer) return nullptr;
+    if (readCall.constantPointer && DriverDetail::RetargetPs5DriverMemory(*readCall.constantPointer) != *readCall.constantPointer) return nullptr;
 #endif
     if (beforeRead) beforeRead();
     PerformanceTimer reading("Shader.SplitTableCallRead");
@@ -1535,11 +1542,11 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
     std::vector<std::uint64_t> calleeHashes;
     try {
         std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> dependencies;
-        callees = ReadTableCallees(request, call, dependencies, true, &calleeHashes);
+        callees = ReadTableCallees(request, readCall, dependencies, true, &calleeHashes);
     } catch (const std::exception& error) {
-        throw std::runtime_error("AGC driver: compute shader " + hexText(request.shader.codeAddress) + " splits the call to a target loaded from a table at program counter " + hexText(call.programCounter) + ", but " + error.what());
+        throw std::runtime_error("AGC driver: compute shader " + hexText(request.shader.codeAddress) + " splits the call to a target loaded from a table at program counter " + hexText(readCall.programCounter) + ", but " + error.what());
     }
-    ReportTableCallSplit(request.shader.codeAddress, program, call, callees, request.context.waveSize);
+    ReportTableCallSplit(request.shader.codeAddress, site->program, readCall, callees, request.context.waveSize);
     std::vector<std::uint64_t> key{request.shader.codeAddress, codeHash, vectorCount, request.context.waveSize};
     for (std::size_t index = 0; index < callees.size(); ++index) {
         key.push_back(callees[index].target);
@@ -1560,6 +1567,26 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
             if (covered) return builtParts;
         }
     }
+    std::vector<std::uint32_t> mergedCode;
+    std::optional<ShaderRecompiler::RdnaProgram> mergedProgram;
+    ShaderRecompiler::TableCall mergedCall{};
+    if (multiple) {
+        for (const bool whole : {false, true}) {
+            std::string mergeRefusal;
+            auto merged = ShaderRecompiler::MergeTableCalls(site->program, site->calls, callees, whole, mergeRefusal);
+            if (!merged) return nullptr;
+            auto decodedMerged = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(merged->code);
+            std::string continuationRefusal;
+            if (!whole && !ShaderRecompiler::ContinueTableCall(decodedMerged, merged->call, callees, vectorCount, continuationRefusal)) continue;
+            std::fprintf(stderr, "[gpu] compute shader 0x%llx: %zu table call sites merged into one at pc 0x%x, selecting the site in s%u%s\n", static_cast<unsigned long long>(request.shader.codeAddress), site->calls.size(), merged->call.programCounter, merged->selector, whole ? ", the whole program after its first two instructions continued" : "");
+            mergedCode = std::move(merged->code);
+            mergedProgram = std::move(decodedMerged);
+            mergedCall = merged->call;
+            break;
+        }
+    }
+    const auto& program = mergedProgram ? *mergedProgram : site->program;
+    const auto& call = mergedProgram ? mergedCall : *site->call;
     std::string refusal;
     const auto split = ShaderRecompiler::SplitTableCall(program, call, callees, request.context.waveSize, refusal);
     auto parts = std::make_shared<SplitTableCallParts>();
@@ -1749,7 +1776,7 @@ std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemor
     std::vector<std::exception_ptr> failures(memories.size());
     std::vector<char> sampled(memories.size(), 0);
     const bool pipelined = DrawPipeline::Active();
-    RunParallel(memories.size(), [&](std::size_t part) {
+    const auto compile = [&](std::size_t part) {
         DrawPipeline::Active() = pipelined;
         try {
             invocations[part] = SplitTableCallPartInvocation(parts, which[part], request);
@@ -1773,16 +1800,16 @@ std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemor
         } catch (...) {
             failures[part] = std::current_exception();
         }
-    });
+    };
+    {
+        const HostStall::Scope stall(memories.size() > 1);
+        RunParallel(memories.size(), compile);
+    }
     for (std::size_t part = 0; part < memories.size(); ++part) {
         if (failures[part] != nullptr) std::rethrow_exception(failures[part]);
         if (retry[part] != 0 || sampled[part] != 0) compiled[part] = CompileSplitTableCallPart(*memories[part], parts, which[part], request);
     }
     return compiled;
-}
-
-void ForEachSplitTableCallPart(std::size_t count, const std::function<void(std::size_t)>& work) {
-    RunParallel(count, work);
 }
 
 namespace {
@@ -2278,8 +2305,7 @@ void PrebuildStageLibrary(const std::shared_ptr<VulkanDevice>& device, const Gra
     SubmitLibraryPrebuild([device, stages, stage, result = std::move(result), pushOffset] {
         const std::array<Graphics::CompiledShader, 1> shaders{{{stage, result.get(), pushOffset}}};
         try {
-            const CompileMemory::Background admission(PipelineCompileMemory(), result->spirv.size() * sizeof(std::uint32_t));
-            if (admission.Admitted()) static_cast<void>(device->PrebuildGraphicsLibraries(stages, shaders));
+            static_cast<void>(device->PrebuildGraphicsLibrariesAhead(stages, shaders));
         } catch (const std::exception& error) {
             APS5_LOG_OUT("shader library prebuild skipped: %s", error.what());
         }

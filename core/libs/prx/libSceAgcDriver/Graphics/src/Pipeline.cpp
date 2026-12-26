@@ -35,6 +35,7 @@
 #include <spirv/unified1/GLSL.std.450.h>
 #include <spirv/unified1/spirv.hpp>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -67,7 +68,10 @@ bool LogicOpFormat(VkFormat format) {
         case VK_FORMAT_R16G16B16A16_UINT:
         case VK_FORMAT_R32_UINT:
         case VK_FORMAT_R32G32_UINT:
-        case VK_FORMAT_R32G32B32A32_UINT: return true;
+        case VK_FORMAT_R32G32B32A32_UINT:
+        case VK_FORMAT_R32_SINT:
+        case VK_FORMAT_R32G32_SINT:
+        case VK_FORMAT_R32G32B32A32_SINT: return true;
         default: return false;
     }
 }
@@ -82,14 +86,15 @@ bool PipelineBuildStartLogging() {
 namespace {
 
 std::string buildStartStage(std::uint32_t stage, const ShaderRecompiler::RecompileResult& shader) {
+    const auto words = shader.spirv.Words();
     std::uint64_t fingerprint = 0xcbf29ce484222325ull;
-    for (const auto byte : std::as_bytes(std::span<const std::uint32_t>(shader.spirv.data(), shader.spirv.size()))) {
+    for (const auto byte : std::as_bytes(std::span<const std::uint32_t>(words))) {
         fingerprint ^= static_cast<std::uint8_t>(byte);
         fingerprint *= 0x100000001b3ull;
     }
     const auto identity = DescribedPipelineIdentity(shader);
     char text[160];
-    std::snprintf(text, sizeof(text), " stage %u module %016llx%016llx spirv %zu words fnv %016llx", static_cast<unsigned>(stage), static_cast<unsigned long long>(identity.high), static_cast<unsigned long long>(identity.low), static_cast<std::size_t>(shader.spirv.size()), static_cast<unsigned long long>(fingerprint));
+    std::snprintf(text, sizeof(text), " stage %u module %016llx%016llx spirv %zu words fnv %016llx", static_cast<unsigned>(stage), static_cast<unsigned long long>(identity.high), static_cast<unsigned long long>(identity.low), words.size(), static_cast<unsigned long long>(fingerprint));
     return text;
 }
 
@@ -321,6 +326,13 @@ bool LastVertexPatches(const State& state, std::span<const CompiledShader> shade
     return (state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && (!state.primitiveRestart || !primitiveListRestart)) || (state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && (!state.primitiveRestart || !indexed));
 }
 
+bool LastVertexPerVertexInputs(const State& state, std::span<const CompiledShader> shaders, bool provokingVertexLast) {
+    if (!provokingVertexLast || state.provokingVertexMode != VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT || state.rectList || state.stages.path != ShaderPath::Vertex) return false;
+    if (state.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && state.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && state.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) return false;
+    if (shaders.size() != 2u || shaders[1].stage != ShaderRecompiler::ShaderStage::Fragment || shaders[0].program == nullptr || shaders[1].program == nullptr) return false;
+    return std::ranges::any_of(shaders[1].program->fragmentParameters, [](const ShaderRecompiler::FragmentParameter& parameter) { return parameter.flat && parameter.custom; });
+}
+
 bool BarycentricGeometryRoute(const ShaderRecompiler::RecompileResult& vertex, bool lastVertexPatches, bool geometryShaders, bool tessellation) {
     if (lastVertexPatches || (!geometryShaders && tessellation)) return false;
     return !tessellation || !ShaderRecompiler::FindVertexLayerOutput(vertex.spirv.Words());
@@ -396,6 +408,17 @@ void ValidateLineWidth(const Context& context, float width) {
     Require(width >= low && width <= high, "a line polygon mode needs a width the device supports: " + describe() + " is outside the range");
     const auto steps = granularity > 0.0f ? (width - low) / granularity : 0.0f;
     Require(granularity > 0.0f ? std::abs(steps - std::round(steps)) <= 1.0e-3f : width == low, "a line polygon mode needs a width the device supports: " + describe() + " is not a whole number of granularity steps from the range's low end");
+}
+
+float LinePrimitiveWidth(const Context& context, float width) {
+    if (width == 1.0f || !context.wideLines) return 1.0f;
+    const auto low = context.limits.lineWidthRange[0];
+    const auto high = context.limits.lineWidthRange[1];
+    const auto granularity = context.limits.lineWidthGranularity;
+    if (!(granularity > 0.0f)) return low;
+    const auto lastStep = std::floor((high - low) / granularity + 1.0e-3f);
+    const auto step = std::min(std::round((std::clamp(width, low, high) - low) / granularity), lastStep);
+    return std::min(low + step * granularity, high);
 }
 
 void ValidateViewport(const Context& context, const VkViewport& viewport) {
@@ -506,6 +529,10 @@ constexpr VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT PixelWave32Subg
 
 using ColorWriteMasks = std::array<VkColorComponentFlags, MaxColorWriteMasks>;
 
+bool blendsAlternateTarget(const State& state, std::size_t exportIndex) {
+    return state.blends[exportIndex].blendEnable && std::any_of(state.colors.begin(), state.colors.end(), [&](const ColorTarget& color) { return color.exportIndex == exportIndex && color.componentMapping == 0xecu; });
+}
+
 ColorWriteMasks channelWriteMasks(const State& state, std::span<const VkPipelineColorBlendAttachmentState> blends, bool secondChannel) {
     Require(blends.size() == state.blends.size() && blends.size() <= MaxColorWriteMasks, "color write masks disagree with the color attachments");
     ColorWriteMasks masks{};
@@ -513,7 +540,7 @@ ColorWriteMasks channelWriteMasks(const State& state, std::span<const VkPipeline
     for (std::size_t index = 0; index < blends.size(); ++index) {
         auto mask = blends[index].colorWriteMask;
         if (alternateAlpha) {
-            const bool split = index < state.colors.size() && state.colors[index].componentMapping == 0xecu && state.blends[index].blendEnable;
+            const bool split = blendsAlternateTarget(state, index);
             const VkColorComponentFlags green = VK_COLOR_COMPONENT_G_BIT;
             if (!split) mask = secondChannel ? 0u : mask;
             else mask &= secondChannel ? green : ~green;
@@ -576,8 +603,7 @@ std::pair<float, float> HostDepthBounds(const Context& context, const State& sta
     return {minBound, maxBound};
 }
 
-std::vector<std::uint32_t> QuantizeFragmentDepth16(const CompiledShader& shader) {
-    const auto words = shader.program->spirv.Words();
+std::vector<std::uint32_t> QuantizeFragmentDepth16(const CompiledShader& shader, std::span<const std::uint32_t> words) {
     Require(words.size() >= 5 && words[0] == spv::MagicNumber && words[3] != 0, "invalid fragment SPIR-V header");
     std::uint32_t glslStd450Id = 0;
     std::uint32_t entryPointId = 0;
@@ -857,6 +883,7 @@ PipelineLibraryPath libraryRefusal(const Context& context, const State& state, s
     if (state.stages.tessellation && !context.tessellationPipelineCache) return Path::TessellationWithoutCache;
     if (state.depthBiasPerFace) return Path::DepthBiasPerFace;
     if (state.rectList) return Path::RectList;
+    if (DrawsLinePrimitives(state)) return Path::LinePrimitives;
     if (BarycentricPatches(state, shaders)) return Path::BarycentricPatches;
     if (SplitsAlternateAlpha(state)) return Path::AlternateAlpha;
     if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->functionLdsBuffer; })) return Path::FunctionLdsBuffer;
@@ -1074,8 +1101,9 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         for (std::uint32_t i = 0; i < shaders.size(); ++i) {
             const auto& shader = *shaders[i].program;
             const bool fragment = shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment;
-            const auto patched = forwardsLayer && shaders[i].stage == ShaderRecompiler::ShaderStage::Vertex ? ShaderRecompiler::RelocateVertexLayerOutput(shader.spirv.Words()) : quantizeDepth16 && fragment ? QuantizeFragmentDepth16(shaders[i]) : maskAfterEarlyTests && fragment && !DeclaresEarlyFragmentTests(shader) ? WithEarlyFragmentTests(shader.spirv.Words()) : std::vector<std::uint32_t>{};
-            const auto words = patched.empty() ? shader.spirv.Words() : std::span<const std::uint32_t>(patched);
+            const auto leased = shader.spirv.Words();
+            const auto patched = forwardsLayer && shaders[i].stage == ShaderRecompiler::ShaderStage::Vertex ? ShaderRecompiler::RelocateVertexLayerOutput(leased) : quantizeDepth16 && fragment ? QuantizeFragmentDepth16(shaders[i], leased) : maskAfterEarlyTests && fragment && !DeclaresEarlyFragmentTests(shader) ? WithEarlyFragmentTests(leased) : std::vector<std::uint32_t>{};
+            const std::span<const std::uint32_t> words = patched.empty() ? std::span<const std::uint32_t>(leased) : std::span<const std::uint32_t>(patched);
             _modules[i] = CreateShaderModule(context, words.data(), words.size_bytes(), "vkCreateShaderModule graphics");
             (fragment ? shaderBytes.fragment : shaderBytes.preRasterization) += words.size_bytes();
             const auto stage = VulkanStage(shaders[i].stage);
@@ -1222,7 +1250,13 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
         Require(state.polygonMode == VK_POLYGON_MODE_FILL || context.fillModeNonSolid, "a point or line polygon mode needs the fillModeNonSolid feature");
         Require(state.polygonMode != VK_POLYGON_MODE_POINT || context.maintenance5, "a point polygon mode needs VK_KHR_maintenance5 for its one-pixel point size");
-        ValidateLineWidth(context, state.lineWidth);
+        const bool linePrimitives = DrawsLinePrimitives(state);
+        const auto lineWidth = linePrimitives ? LinePrimitiveWidth(context, state.lineWidth) : state.lineWidth;
+        if (!linePrimitives) ValidateLineWidth(context, state.lineWidth);
+        if (std::abs(lineWidth - state.lineWidth) > 1.0e-3f) {
+            static std::atomic<bool> reported{false};
+            if (!reported.exchange(true)) std::fprintf(stderr, "[gpu] lines of %g pixels are drawn %g pixels wide, the nearest width the device supports\n", state.lineWidth, lineWidth);
+        }
         raster.polygonMode = state.polygonMode;
         raster.rasterizerDiscardEnable = state.rasterizerDiscard ? VK_TRUE : VK_FALSE;
         if (renderOverride.forceWireframe) {
@@ -1243,7 +1277,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         raster.cullMode = renderOverride.disableCull ? VK_CULL_MODE_NONE : (state.depthBiasPerFace ? VK_CULL_MODE_BACK_BIT : state.cullMode);
         raster.frontFace = state.frontFace;
         raster.depthBiasEnable = depthBias;
-        raster.lineWidth = state.lineWidth;
+        raster.lineWidth = lineWidth;
         VkPipelineRasterizationConservativeStateCreateInfoEXT conservative{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT};
         conservative.conservativeRasterizationMode = state.conservativeRasterization;
         if (state.conservativeRasterization != VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT) {
@@ -1295,8 +1329,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             Require(!(state.depth && (state.depthWrite || (state.stencilTest && (!keepsStencil(state.stencilFront) || !keepsStencil(state.stencilBack))))) && !state.depthBiasPerFace, "blending into a two-channel color target with the alternate component order and a separate alpha blend from a draw that writes depth or stencil is not implemented");
             Require(!ShadersWriteMemory(shaders), "blending into a two-channel color target with the alternate component order and a separate alpha blend from a draw whose shaders write memory is not implemented");
             for (std::size_t index = 0; index < secondChannels.size(); ++index) {
-                const bool split = index < state.colors.size() && state.colors[index].componentMapping == 0xecu && state.blends[index].blendEnable;
-                if (!split) continue;
+                if (!blendsAlternateTarget(state, index)) continue;
                 secondChannels[index].srcColorBlendFactor = state.blends[index].srcAlphaBlendFactor;
                 secondChannels[index].dstColorBlendFactor = state.blends[index].dstAlphaBlendFactor;
                 secondChannels[index].colorBlendOp = state.blends[index].alphaBlendOp;
@@ -1564,7 +1597,10 @@ void Pipeline::Continue(CommandState& recording, const State& state, const State
         setLibraryState(recording, state);
         return;
     }
-    if (depthBias) recording.SetDepthBias(context, HostDepthBiasConstant(context, state.depth->format, state.depthBiasConstant), state.depthBiasClamp, state.depthBiasSlope);
+    if (depthBias) {
+        const auto constant = HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.depthBiasConstant);
+        recording.SetDepthBias(context, constant.value, state.depthBiasClamp, state.depthBiasSlope, constant.representation);
+    }
     if (!depthBounds) return;
     const auto [minDepthBounds, maxDepthBounds] = HostDepthBounds(context, state);
     recording.SetDepthBounds(context, minDepthBounds, maxDepthBounds);
@@ -1575,7 +1611,8 @@ void Pipeline::setLibraryState(CommandState& recording, const State& state) cons
     const auto [minDepthBounds, maxDepthBounds] = depthBounds ? HostDepthBounds(context, state) : std::pair{0.0f, 1.0f};
     recording.SetCullMode(context, overrideNoCull ? VK_CULL_MODE_NONE : state.cullMode);
     recording.SetFrontFace(context, state.frontFace);
-    recording.SetDepthBias(context, depthBias ? HostDepthBiasConstant(context, state.depth->format, state.depthBiasConstant) : 0.0f, depthBias ? state.depthBiasClamp : 0.0f, depthBias ? state.depthBiasSlope : 0.0f);
+    const auto constant = depthBias ? HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.depthBiasConstant) : DepthBiasConstant{0.0f, VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT};
+    recording.SetDepthBias(context, constant.value, depthBias ? state.depthBiasClamp : 0.0f, depthBias ? state.depthBiasSlope : 0.0f, constant.representation);
     if (dynamicDepthBiasEnable) recording.SetDepthBiasEnable(context, depthBias);
     recording.SetDepthBounds(context, minDepthBounds, maxDepthBounds);
     recording.SetDepthTestEnable(context, depth && state.depthTest && !overrideNoDepthTest);
@@ -1638,7 +1675,8 @@ void Pipeline::ContinueBackFaces(CommandState& recording, const State& state, co
     recording.BindPipeline(context, backFaces, dynamicSlots);
     setColorWriteMasks(recording, state, masked, false);
     setViewports(recording, state);
-    recording.SetDepthBias(context, HostDepthBiasConstant(context, state.depth->format, state.backDepthBiasConstant), state.depthBiasClamp, state.backDepthBiasSlope);
+    const auto constant = HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.backDepthBiasConstant);
+    recording.SetDepthBias(context, constant.value, state.depthBiasClamp, state.backDepthBiasSlope, constant.representation);
     if (depthBounds) {
         const auto [minDepthBounds, maxDepthBounds] = HostDepthBounds(context, state);
         recording.SetDepthBounds(context, minDepthBounds, maxDepthBounds);
@@ -2142,6 +2180,7 @@ struct DeferredPipelineBuild {
     std::vector<CompiledShader> shaders;
     VkImageLayout attachmentLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     std::uint64_t hash = 0;
+    std::stop_source stop;
 };
 
 struct DeferredPipelineBuilds {
@@ -2151,6 +2190,7 @@ struct DeferredPipelineBuilds {
     std::deque<std::unique_ptr<DeferredPipelineBuild>> queue;
     std::unordered_set<std::uint64_t> pending;
     std::unordered_set<std::uint64_t> failed;
+    std::vector<DeferredPipelineBuild*> active;
     unsigned running = 0;
     bool started = false;
 };
@@ -2187,6 +2227,7 @@ void runDeferredBuilds() {
             builds.wake.wait(lock, [&] { return !builds.queue.empty(); });
             job = std::move(builds.queue.front());
             builds.queue.pop_front();
+            builds.active.push_back(job.get());
             ++builds.running;
         }
         bool failed = false;
@@ -2194,7 +2235,7 @@ void runDeferredBuilds() {
         try {
             std::uint64_t spirvBytes = 0;
             for (const auto& program : job->programs) spirvBytes += program.spirv.size() * sizeof(std::uint32_t);
-            const CompileMemory::Background admission(PipelineCompileMemory(), spirvBytes);
+            const CompileMemory::Background admission(PipelineCompileMemory(job->context.compileMemory), spirvBytes, job->stop.get_token());
             failed = !admission.Admitted();
             if (!failed) {
                 const PipelineSetLayouts layouts{job->mainLayout, job->fragmentLayout, job->split, job->mainKey, job->fragmentKey};
@@ -2210,6 +2251,7 @@ void runDeferredBuilds() {
             std::lock_guard lock(builds.mutex);
             builds.pending.erase(job->hash);
             if (failed) builds.failed.insert(job->hash);
+            std::erase(builds.active, job.get());
             job.reset();
             --builds.running;
         }
@@ -2227,6 +2269,9 @@ void awaitDeferredBuilds(VkDevice device) {
         }
         builds.pending.erase((*it)->hash);
         it = builds.queue.erase(it);
+    }
+    for (auto* job : builds.active) {
+        if (job->context.device == device) job->stop.request_stop();
     }
     builds.idle.wait(lock, [&] { return builds.running == 0; });
     builds.failed.clear();
@@ -2296,6 +2341,7 @@ std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context
         if (!builds.started) {
             builds.started = true;
             const auto workers = std::max(2u, std::thread::hardware_concurrency() / 4u);
+            builds.active.reserve(workers);
             for (unsigned worker = 0; worker < workers; ++worker) std::thread(runDeferredBuilds).detach();
         }
     }
