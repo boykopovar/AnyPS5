@@ -2414,7 +2414,8 @@ public:
         const bool compared = stencilBaseline.size() == bytes;
         if (GuestMemory::Watched(begin, bytes)) {
             if (stencilGeneration == 0u || !GuestMemory::WrittenSince(begin, bytes, stencilGeneration)) return false;
-            if (!compared || !GuestMemory::StoredOnlyUnwatchedSince(begin, bytes, stencilGeneration)) return true;
+            if (!compared) return !GuestMemory::OnlyRewatchedSince(begin, bytes, stencilGeneration);
+            if (!GuestMemory::StoredOnlyUnwatchedSince(begin, bytes, stencilGeneration)) return true;
             Syncing guard{syncing};
             GuestMemory::FlushGpuWrites(begin, bytes);
         }
