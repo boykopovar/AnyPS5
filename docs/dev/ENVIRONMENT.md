@@ -492,7 +492,8 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 | `APS5_NO_HW_F32_PRESERVE` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` |  | skips the startup f32 denormal preserve probe and stops requesting DenormPreserve for 32-bit floats, so the device keeps its default f32 denormal handling |
 | `APS5_NO_IDLE_STORE` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/Driver/Queues/QueueWorker.cpp` |  | stops queue 0's worker from storing pending storage-image results after the queues stay idle for 50 ms, so they stay pending until a reader, label or flush stores them; queue 0 still waits for work while they are pending |
 | `APS5_NO_IMAGE_PAGE_CACHE` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/GuestMemory.cpp` |  | leaves the main guest image's page-protection table uncached |
-| `APS5_NO_IMAGE_VIEW_MIN_LOD` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` |  | leaves VK_EXT_image_view_min_lod disabled, so a T#'s minimum LOD is applied in the shader where shaderResourceMinLod allows it and graphics pipeline libraries are off |
+| `APS5_NO_IMAGE_VIEW_MIN_LOD` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` |  | takes the shader lane for a direct image's T# minimum LOD where shaderResourceMinLod allows it; VK_EXT_image_view_min_lod stays enabled, so an image table entry keeps its view clamp |
+| `APS5_NO_IMAGE_VIEW_MIN_LOD_PROBE` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` |  | skips the startup T# minimum LOD probe and keeps applying the minimum LOD through the image view |
 | `APS5_NO_INDIRECT_DRAW` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/Pm4.cpp` |  | rejects indirect draw packets at submission validation |
 | `APS5_NO_INPUT_MIRRORS` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/Recorder.cpp` |  | binds a reused vertex or index snapshot from host memory instead of copying it to a device-local mirror at its first reuse |
 | `APS5_NO_JOIN_STRADDLE` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp` |  | does not join the adjacent registered ranges under a buffer that starts inside the first of them into one import, so such a buffer is copied as before instead of bound in place |
@@ -555,7 +556,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 | `APS5_NO_PRECOLLECT` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp` |  | disables the stage-A precollect pass |
 | `APS5_NO_PREPARED_FIND` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` |  | looks the resource-cache key up again instead of using the object stage A found |
 | `APS5_NO_PRESENT_EPOCH` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` |  | keeps the presenter at collect epoch 0 instead of adopting the newest epoch a worker started |
-| `APS5_NO_PRESENT_QUEUE` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` |  | presents on the main graphics queue under the GPU mutex instead of using the optional presentation queue; an opt-in workaround for FIFO device loss in #19798 that can block draw work while the present waits |
+| `APS5_NO_PRESENT_QUEUE` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` |  | presents on the main graphics queue under the GPU mutex instead of using the optional presentation queue; can block draw work while the present waits |
 | `APS5_NO_PRESYNC` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` |  | disables the stage-A pre-sync of pending writes |
 | `APS5_NO_PROC_TABLE` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` |  | resolves the device's Vulkan entry points per call instead of filling the function table once |
 | `APS5_NO_QUEUED_DRAW_READ_ORDER` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/Driver/Draw/DrawPipeline.cpp` |  | stops queued draws and DMA copies from holding back write-backs over the guest memory they read at commit |
@@ -1081,4 +1082,5 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 
 | Name | Kind | Source | Default | Description |
 |------|------|--------|---------|-------------|
+| `ANYPS5_CTEST_BASE_SHA` | string | `tools/select_tests.py` |  | Windows pull-request base commit from the eligibility job, as a lowercase 40-digit hexadecimal SHA. Enables selection by test name for verdict-only edits. Unset or invalid uses broad selection for those edits. |
 | `ANYPS5_NID_DB` | string | `tools/nid_names.py` | (unset: `aerolib.csv` in `anyps5-nid-db` under the system temp directory, downloaded when missing) | NID database CSV that `tools/nid_names.py` reads when `--db` is not given; see its `--db` help |
