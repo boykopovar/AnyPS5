@@ -8185,7 +8185,14 @@ bool residentCurrent(std::uint64_t begin, std::uint64_t end, const std::shared_p
     if (found == residents.ranges.end() || found->second.buffer != buffer) return false;
     const auto bytes = static_cast<std::size_t>(end - begin);
     auto& range = found->second;
-    if (range.forgetStamp != GuestMemory::ForgetStamp(begin, bytes)) return false;
+    if (const auto forget = GuestMemory::ForgetStamp(begin, bytes); range.forgetStamp != forget) {
+        ++residents.invalidated;
+        range.forgetStamp = forget;
+        range.syncGeneration = 0;
+        range.shadow.clear();
+        range.ownNote = 0;
+        return false;
+    }
     if (const auto topology = guestTopology(begin, end); topology.stamp != range.aliasStamp || !singleGuestView(topology, begin, end)) {
         ++residents.invalidated;
         residents.ranges.erase(found);
