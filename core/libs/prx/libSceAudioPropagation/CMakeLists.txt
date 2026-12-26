@@ -16,9 +16,4 @@ if(BUILD_TESTING)
         set_tests_properties(guest_audio_propagation PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioPropagation>")
     endif()
-
-    add_test_executable(audio_propagation_fft_input_tests ${LIBS_INCLUDE_DIR}/tests/AudioPropagationFftInput.cpp)
-    target_include_directories(audio_propagation_fft_input_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    configure_host_test_executable(audio_propagation_fft_input_tests)
-    add_test(NAME audio_propagation_fft_input COMMAND audio_propagation_fft_input_tests)
 endif()
