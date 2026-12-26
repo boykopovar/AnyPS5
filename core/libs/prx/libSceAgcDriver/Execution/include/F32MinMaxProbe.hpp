@@ -9,6 +9,8 @@ namespace AgcDriver {
 
 class VulkanDevice;
 
+inline constexpr std::uint32_t F32MinMaxProbeThreads = 256;
+
 struct F32MinMaxProbeResult {
     std::uint32_t mismatches = 0;
     std::uint32_t compared = 0;

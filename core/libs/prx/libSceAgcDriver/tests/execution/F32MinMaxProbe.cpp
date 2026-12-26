@@ -121,8 +121,14 @@ int main(int argc, char** argv) {
         const auto target = device->Target();
         const auto probe = AgcDriver::ProbeF32MinMax(*device, target);
         std::printf("f32 min/max probe: %u of %u results differ from the emulated ones; the device uses the %s forms\n", probe.mismatches, probe.compared, target.nativeMinMaxF32 ? "native" : "emulated");
-        Require(probe.compared != 0u, "f32 min/max probe: nothing was compared");
-        Require(!target.nativeMinMaxF32 || probe.mismatches == 0u, "f32 min/max probe: the device uses NMin and NMax although their results differ");
+        const bool probed = target.maxWorkgroupSize[0] >= AgcDriver::F32MinMaxProbeThreads && target.maxWorkgroupInvocations >= AgcDriver::F32MinMaxProbeThreads;
+        Require((probe.compared != 0u) == probed, "f32 min/max probe: " + std::to_string(probe.compared) + " results were compared on a device with " + std::to_string(target.maxWorkgroupInvocations) + " workgroup invocations");
+        Require(!target.nativeMinMaxF32 || (probed && probe.mismatches == 0u), "f32 min/max probe: the device uses NMin and NMax although their results differ or were not compared");
+        auto fewInvocations = target;
+        fewInvocations.maxWorkgroupInvocations = AgcDriver::F32MinMaxProbeThreads / 2u;
+        auto narrow = target;
+        narrow.maxWorkgroupSize[0] = AgcDriver::F32MinMaxProbeThreads / 2u;
+        for (const auto& small : {fewInvocations, narrow}) Require(AgcDriver::ProbeF32MinMax(*device, small).compared == 0u, "f32 min/max probe: it dispatched a workgroup above the device limits");
         std::puts("f32 min/max probe tests passed");
         return 0;
     } catch (const std::exception& error) {

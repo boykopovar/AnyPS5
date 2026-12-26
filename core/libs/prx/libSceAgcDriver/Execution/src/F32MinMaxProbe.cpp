@@ -12,7 +12,7 @@ namespace {
 
 using ShaderRecompiler::ShaderStage;
 
-constexpr std::uint32_t Threads = 256;
+constexpr std::uint32_t Threads = F32MinMaxProbeThreads;
 constexpr std::uint32_t Inputs = 4;
 constexpr std::uint32_t Results = 16;
 constexpr std::uint32_t Combinations = 4096;
@@ -86,6 +86,7 @@ std::vector<std::uint32_t> Run(VulkanDevice& device, const ShaderRecompiler::Rec
 
 F32MinMaxProbeResult ProbeF32MinMax(VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target) {
     F32MinMaxProbeResult result;
+    if (target.maxWorkgroupSize[0] < Threads || target.maxWorkgroupInvocations < Threads) return result;
     const std::array<ShaderRecompiler::ShaderFloatMode, 2> modes{ShaderRecompiler::ShaderFloatMode{0xc0u, true, true, false}, ShaderRecompiler::ShaderFloatMode{0xf0u, true, false, false}};
     for (const auto& mode : modes) {
         const auto emulated = Compile(target, false, mode);
