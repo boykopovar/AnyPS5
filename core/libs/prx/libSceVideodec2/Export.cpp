@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include "prx/libc/include/General.hpp"
+#include "prx/libkernel_sys/include/Api.hpp"
 #include "AvcMetadata.hpp"
 #include "HevcMetadata.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -99,6 +100,8 @@ bool WriteOutputGuest(OutputInfo* destination, const OutputInfo& source) {
 
 constexpr std::uint64_t WorkMemoryBytes = 1u << 20u;
 constexpr std::uint32_t PitchAlignment = 256;
+constexpr std::uint32_t Ps4PitchAlignment = 64;
+constexpr std::uint32_t FrameBufferAlignment = 256;
 constexpr std::uint32_t HeightAlignment = 32;
 constexpr std::uint32_t CodecAvc = 1;
 constexpr std::uint32_t CodecHevc = 974921;
@@ -352,7 +355,13 @@ std::uint32_t AlignUp(std::uint32_t value, std::uint32_t alignment) {
 }
 
 std::uint32_t PitchBytes(std::uint32_t width, std::uint32_t sampleBytes) {
-    return AlignUp(width * sampleBytes, PitchAlignment);
+    static const bool ps4 = [] {
+        const int savedErrno = errno;
+        const bool process = sceKernelIsPs4Process() != 0;
+        errno = savedErrno;
+        return process;
+    }();
+    return ps4 ? AlignUp(width, Ps4PitchAlignment) * sampleBytes : AlignUp(width * sampleBytes, PitchAlignment);
 }
 
 std::uint64_t ChromaOffset(std::uint32_t width, std::uint32_t height, std::uint32_t sampleBytes) {
@@ -750,7 +759,7 @@ int APS5_VABI sceVideodec2QueryDecoderMemoryInfo_nid_postfix(const DecoderConfig
     const auto width = static_cast<std::uint32_t>(localConfig.maxFrameWidth);
     const auto height = static_cast<std::uint32_t>(localConfig.maxFrameHeight);
     localMemory.maxFrameBufferSize = LumaBytes(width, height, ConfiguredSampleBytes(localConfig.codecType, localConfig.profile)) * 3 / 2;
-    localMemory.frameBufferAlignment = PitchAlignment;
+    localMemory.frameBufferAlignment = FrameBufferAlignment;
     if (!CopyOutGuest(memory, localMemory)) throw std::runtime_error("Videodec2: invalid argument pointer");
     return 0;
 }
@@ -1022,6 +1031,9 @@ static int PictureArguments(const OutputInfo* output, void* first, void* second,
     return 0;
 }
 
+constexpr std::uint64_t AvcShortPictureInfoSize = 0x68;
+static_assert(AvcShortPictureInfoSize == offsetof(Videodec2Avc::PictureInfo, pictureParameterSetPresentFlag));
+
 static int GetPictureInfo(const OutputInfo* output, void* first, void* second, const char* function) {
     OutputInfo localOutput{};
     const int result = PictureArguments(output, first, second, localOutput, function);
@@ -1053,11 +1065,11 @@ static int GetPictureInfo(const OutputInfo* output, void* first, void* second, c
             WritePictureInfoRecord(first, &info, sizeof(info), function);
             return 0;
         }
-        if (decoder->codec == CodecAvc && size == sizeof(Videodec2Avc::PictureInfo)) {
+        if (decoder->codec == CodecAvc && (size == sizeof(Videodec2Avc::PictureInfo) || size == AvcShortPictureInfoSize)) {
             if (!found->second.avc.unsupported.empty()) throw UnsupportedPictureInfo{found->second.avc.unsupported};
             auto info = found->second.avc.info;
             info.thisSize = size;
-            WritePictureInfoRecord(first, &info, sizeof(info), function);
+            WritePictureInfoRecord(first, &info, static_cast<std::size_t>(size), function);
             return 0;
         }
         throw UnsupportedPictureInfo{"a picture info size this decoder's codec doesn't use"};

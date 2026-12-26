@@ -1076,6 +1076,25 @@ test('discarding the startup draft removes it and keeps a clean editor', async t
     assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
 });
 
+test('reloading restores shared and player-specific remaps of the same button', async t => {
+    const storage = draftStorage();
+    await t.test('edit a player override and a setting', async sub => {
+        const app = await setup(sub, 'draft-player-edit', storage);
+        await app.importFile('anyps5-input.ini', 'SDLButton:a = Cross\nSDLButton:P4:a = None\n');
+        changeValue(app.get('controller-remap-scope'), 'P2');
+        changeValue(app.get('controller-remaps').querySelectorAll('select')[0], 'Circle');
+        changeValue(mouseSensitivity(app), '2', 'input');
+    });
+    await t.test('restore all three scopes and the setting', async sub => {
+        const app = await setup(sub, 'draft-player-restore', storage);
+        assert.equal(app.get('draft-dialog').open, true);
+        app.get('restore-draft').click();
+        assert.equal(app.get('preview').value, 'MouseSensitivity = 2\nSDLButton:a = Cross\nSDLButton:P4:a = None\nSDLButton:P2:a = Circle\n');
+        changeValue(app.get('controller-remap-scope'), 'P2');
+        assert.equal(app.get('controller-remaps').querySelectorAll('select')[0].value, 'Circle');
+    });
+});
+
 test('restoring unfinished edits retains invalid fields and does not enable export', async t => {
     const data = JSON.parse(storedConfiguration('invalid title id'));
     data.entries[0].value = '';
@@ -1135,6 +1154,10 @@ for (const [name, raw] of [
     ['unknown controller binding', storedConfiguration().replace('"destination":"Circle"', '"destination":"Invalid"')],
     ['trigger destination on a stick axis', storedConfiguration().replace('"destination":"-LeftStickY"', '"destination":"R2"')],
     ['duplicate setting', storedConfiguration().replace('[{"name":"MouseSensitivity","value":"2"}]', '[{"name":"MouseSensitivity","value":"2"},{"name":"MouseSensitivity","value":"3"}]')],
+    ['unknown controller slot', storedConfiguration().replace('"button":"a"', '"button":"P5:a"')],
+    ['unknown player button', storedConfiguration().replace('"button":"a"', '"button":"P2:unknown"')],
+    ['duplicate player button', storedConfiguration().replace('{"button":"a","destination":"Circle"}',
+        '{"button":"P2:a","destination":"Cross"},{"button":"P2:a","destination":"Circle"}')],
     ['oversized', 'x'.repeat(4 * 1024 * 1024 + 1)]
 ]) {
     test(`ignores the ${name} draft without breaking editing`, async t => {

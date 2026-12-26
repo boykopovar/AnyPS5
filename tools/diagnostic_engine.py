@@ -480,7 +480,7 @@ def read_document(path):
 def analyze_capture(path, options):
     if path.is_dir():
         files = sorted(p for p in path.iterdir() if not p.is_symlink() and p.is_file() and
-                       (p.name.endswith((".json.gz", ".jsonl", ".json")) and p.name not in
+                       (p.name.lower().endswith((".json.gz", ".jsonl", ".json")) and p.name.lower() not in
                         ("capture.json", "diagnostics-launch.json")))
     else:
         files = [path]
@@ -488,13 +488,13 @@ def analyze_capture(path, options):
         raise ValueError("no capture artifacts")
     filenames = {file.name for file in files}
     items, summaries, errors = [], {}, []
-    for file in sorted(files, key=lambda p: p.suffix != ".jsonl"):
+    for file in sorted(files, key=lambda p: p.suffix.lower() != ".jsonl"):
         item = {"id": identifier(file.name), "artifact": file.name, "findings": [],
                 "quality": {"warnings": [], "unavailable": []}}
         try:
             if not file.is_file():
                 raise ValueError("expected a regular file")
-            if file.suffix == ".jsonl":
+            if file.suffix.lower() == ".jsonl":
                 records = []
                 for record in digest.load_summary_lines(file, max_bytes=capture.MAX_TRACE_JSON_BYTES):
                     performance.check_finite_json(record)
@@ -520,10 +520,10 @@ def analyze_capture(path, options):
                     if row.get("trace") and "window" in row:
                         key = row["trace"]
                         summaries[key] = None if key in summaries else row
-            elif file.suffix in (".txt", ".log"):
+            elif file.suffix.lower() in (".txt", ".log"):
                 mapping_data(item, file, options)
             else:
-                alternate = file.name[:-3] if file.name.endswith(".gz") else file.name + ".gz"
+                alternate = file.name[:-3] if file.name.lower().endswith(".gz") else file.name + ".gz"
                 if file.name not in summaries and alternate not in filenames and alternate in summaries:
                     summaries[file.name] = summaries[alternate]
                 data = read_document(file)

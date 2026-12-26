@@ -990,6 +990,7 @@ int Revalidate(Request& request, const ResponseData& response, std::shared_ptr<E
     } else if (StorableStatus(response.status)) {
         FillEntry(request, entry, response);
         entry.body.clear();
+        entry.readOffset = 0;
         entry.pending = true;
         entry.key = KeyFor(request);
         request.state = State::Replacing;

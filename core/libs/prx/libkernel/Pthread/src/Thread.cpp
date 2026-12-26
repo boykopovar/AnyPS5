@@ -2110,8 +2110,11 @@ int APS5_VABI scePthreadRename(Pthread thread, const char* name) {
     if (!LockRegisteredGuestThread(thread)) return SCE_KERNEL_ERROR_ESRCH;
     std::string copy;
     if (name) {
-        if (const int error = CopyGuestString_nid_no_patch(name, GUEST_THREAD_NAME_CAPACITY, copy))
-            return error == 14 ? SCE_KERNEL_ERROR_EFAULT : error == 63 ? SCE_KERNEL_ERROR_ENAMETOOLONG : SCE_KERNEL_ERROR_ENOMEM;
+        if (const int error = CopyGuestString_nid_no_patch(name, GUEST_THREAD_NAME_CAPACITY, copy)) {
+            if (error != 14 && error != 63) return SCE_KERNEL_ERROR_ENOMEM;
+            *__error_nid_postfix() = error;
+            return error == 14 ? SCE_KERNEL_ERROR_EFAULT : SCE_KERNEL_ERROR_ENAMETOOLONG;
+        }
     }
     auto registered = LockRegisteredGuestThread(thread);
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
