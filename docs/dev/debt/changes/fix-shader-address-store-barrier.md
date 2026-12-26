@@ -1,0 +1,5 @@
+# shader
+
+## add Functional
+
+- [Fence after address stores](../../../core/shader/recompiler/SpirvBackend/src/SpirvBdaRead.cpp) (shader recompiler) - with the compiler that AMD's Windows driver names "AMD proprietary shader compiler", in a compute shader, a bound buffer load after a store through a guest address returned the value from before the store, although the buffers are `Aliased` (gfx1036, 26.12.1, [BufferLoadAfterGlobalStore.cpp](../../../core/libs/prx/libSceAgcDriver/tests/execution/BufferLoadAfterGlobalStore.cpp)). There (`deviceAtomicWorkgroupMemoryBarriers`), such a store in a compute shader with bound buffers is followed by the same device-scope `OpMemoryBarrier` with `WorkgroupMemory` semantics as an atomic. Vulkan does not specify that these semantics order buffer memory. Other stages get none: pixel shaders passed without it, the rest are unverified, as is LLPC, which gets none. `APS5_NO_ATOMIC_BARRIER=1` drops it. Closes when: the test passes there without the barrier.

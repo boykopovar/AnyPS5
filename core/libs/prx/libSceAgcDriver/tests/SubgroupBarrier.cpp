@@ -72,15 +72,16 @@ struct MemoryBarriers {
     std::uint32_t device = 0;
 };
 
-ShaderRecompiler::RecompileResult recompileProgram(std::span<const std::uint32_t> code, std::uint32_t threads, bool waveLdsMemoryBarriers, bool deviceScopeLdsMemoryBarriers, bool deviceAtomicWorkgroupMemoryBarriers = false, std::span<const std::uint32_t> userData = {}) {
+ShaderRecompiler::RecompileResult recompileProgram(std::span<const std::uint32_t> code, std::uint32_t threads, bool waveLdsMemoryBarriers, bool deviceScopeLdsMemoryBarriers, bool deviceAtomicWorkgroupMemoryBarriers = false, std::span<const std::uint32_t> userData = {}, ShaderRecompiler::ShaderStage stage = ShaderRecompiler::ShaderStage::Compute) {
     using namespace ShaderRecompiler;
-    const std::array<std::uint32_t, 3> capabilities{spv::CapabilityShader, spv::CapabilityInt64, spv::CapabilityGroupNonUniform};
-    const std::array<std::string_view, 1> extensions{"SPV_KHR_storage_buffer_storage_class"};
+    const std::array<std::uint32_t, 5> capabilities{spv::CapabilityShader, spv::CapabilityInt64, spv::CapabilityGroupNonUniform, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess};
+    const std::array<std::string_view, 3> extensions{"SPV_KHR_storage_buffer_storage_class", "SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
     RecompileRequest request{};
-    request.shader = {ShaderStage::Compute, 0x20000u, code, 0, {}};
+    request.shader = {stage, 0x20000u, code, 0, {}};
     request.context.waveSize = 32;
     request.context.userData = userData;
-    request.context.compute = ShaderComputeStageInfo{{threads, 1u, 1u}, 512u, {false, false, false}, false, 1u};
+    if (stage == ShaderStage::Compute) request.context.compute = ShaderComputeStageInfo{{threads, 1u, 1u}, 512u, {false, false, false}, false, 1u};
+    else request.context.pixel = ShaderPixelStageInfo{};
     request.target.vulkanVersion = 0x00403000u;
     request.target.spirvVersion = 0x00010600u;
     request.target.subgroupSize = 32;
@@ -172,31 +173,73 @@ void verifyLdsLockFenceDrivers() {
     }
 }
 
+struct DeviceBarriers {
+    std::uint32_t uniform = 0;
+    std::uint32_t workgroup = 0;
+    std::uint32_t otherScope = 0;
+};
+
+DeviceBarriers deviceBarriers(std::span<const std::uint32_t> code, bool workgroupSemantics, std::span<const std::uint32_t> userData, ShaderRecompiler::ShaderStage stage = ShaderRecompiler::ShaderStage::Compute) {
+    const auto result = recompileProgram(code, 64, false, false, workgroupSemantics, userData, stage);
+    const auto& words = result.spirv.Words();
+    const auto constants = constantsOf(words);
+    DeviceBarriers barriers;
+    for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
+        if (static_cast<spv::Op>(words[at] & 0xffffu) != spv::OpMemoryBarrier) continue;
+        const auto scope = constants.find(words[at + 1]);
+        const auto semantics = constants.find(words[at + 2]);
+        require(scope != constants.end() && semantics != constants.end(), "device barrier operands are not 32-bit constants");
+        if (scope->second != spv::ScopeDevice) {
+            ++barriers.otherScope;
+            continue;
+        }
+        if (semantics->second == (spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsUniformMemoryMask)) ++barriers.uniform;
+        if (semantics->second == (spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask)) ++barriers.workgroup;
+    }
+    return barriers;
+}
+
 void verifyDeviceAtomicMemoryBarrierSemantics() {
     const std::array<std::uint32_t, 4> descriptor{0x1000u, 0u, 256u, 0x31016facu};
     const std::array<std::pair<const char*, std::span<const std::uint32_t>>, 2> programs{{{"buffer_atomic_add", BufferAtomicAdd}, {"buffer_atomic_fmin", BufferAtomicFMin}}};
-    const auto inspect = [&](std::span<const std::uint32_t> code, bool workgroupSemantics) {
-        const auto result = recompileProgram(code, 64, false, false, workgroupSemantics, descriptor);
-        const auto& words = result.spirv.Words();
-        const auto constants = constantsOf(words);
-        std::uint32_t uniformCount = 0;
-        std::uint32_t workgroupCount = 0;
-        for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
-            if (static_cast<spv::Op>(words[at] & 0xffffu) != spv::OpMemoryBarrier) continue;
-            const auto scope = constants.find(words[at + 1]);
-            const auto semantics = constants.find(words[at + 2]);
-            require(scope != constants.end() && semantics != constants.end(), "device atomic barrier operands are not 32-bit constants");
-            require(scope->second == spv::ScopeDevice, "device atomic barrier did not use device scope");
-            if (semantics->second == (spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsUniformMemoryMask)) ++uniformCount;
-            if (semantics->second == (spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask)) ++workgroupCount;
-        }
-        return std::pair{uniformCount, workgroupCount};
-    };
     for (const auto& [name, code] : programs) {
-        const auto uniform = inspect(code, false);
-        require(uniform.first == 1 && uniform.second == 0, std::string(name) + " did not emit UniformMemory barrier by default");
-        const auto workgroup = inspect(code, true);
-        require(workgroup.first == 0 && workgroup.second == 1, std::string(name) + " with workgroup-memory barrier flag did not emit WorkgroupMemory barrier");
+        const auto uniform = deviceBarriers(code, false, descriptor);
+        require(uniform.otherScope == 0, "device atomic barrier did not use device scope");
+        require(uniform.uniform == 1 && uniform.workgroup == 0, std::string(name) + " did not emit UniformMemory barrier by default");
+        const auto workgroup = deviceBarriers(code, true, descriptor);
+        require(workgroup.otherScope == 0, "device atomic barrier did not use device scope");
+        require(workgroup.uniform == 0 && workgroup.workgroup == 1, std::string(name) + " with workgroup-memory barrier flag did not emit WorkgroupMemory barrier");
+    }
+}
+
+void verifyAddressStoreBarriers() {
+    const std::array<std::uint32_t, 10> userData{0x1000u, 0u, 256u, 0x31016facu, 0x1000u, 0u, 0u, 0u, 0x1000u, 0u};
+    struct Store {
+        const char* name;
+        std::uint32_t instruction;
+        std::uint32_t operands;
+    };
+    const std::array<Store, 8> stores{{
+        {"global_store_byte", 0xdc608000u, 0x00040401u},
+        {"global_store_dword", 0xdc708000u, 0x00040401u},
+        {"global_store_dwordx2", 0xdc748000u, 0x00040401u},
+        {"flat_store_dword", 0xdc700000u, 0x007d0406u},
+        {"flat_store_dwordx2", 0xdc740000u, 0x007d0406u},
+        {"buffer_store_dword over the whole window", 0xe0701000u, 0x80020401u},
+        {"buffer_store_dwordx4 over the whole window", 0xe0781000u, 0x80020401u},
+        {"buffer_store_format_x over the whole window", 0xe0101000u, 0x80020401u},
+    }};
+    for (const auto& store : stores) {
+        const std::array<std::uint32_t, 10> bound{0xbe8a03c1u, 0xbe8b03ffu, 0x31016facu, 0x34020082u, 0xe0301000u, 0x80000401u, 0xbf8c0000u, store.instruction, store.operands, 0xbf810000u};
+        const auto workgroup = deviceBarriers(bound, true, userData);
+        require(workgroup.uniform == 0 && workgroup.workgroup == 1, std::string(store.name) + " with workgroup-memory barrier flag did not emit one WorkgroupMemory barrier");
+        const auto none = deviceBarriers(bound, false, userData);
+        require(none.uniform == 0 && none.workgroup == 0, std::string(store.name) + " emitted a device barrier by default");
+        const auto pixel = deviceBarriers(bound, true, userData, ShaderRecompiler::ShaderStage::Fragment);
+        require(pixel.uniform == 0 && pixel.workgroup == 0, std::string(store.name) + " emitted a device barrier in a pixel shader");
+        const std::array<std::uint32_t, 7> unbound{0xbe8a03c1u, 0xbe8b03ffu, 0x31016facu, 0x34020082u, store.instruction, store.operands, 0xbf810000u};
+        const auto alone = deviceBarriers(unbound, true, userData);
+        require(alone.uniform == 0 && alone.workgroup == 0, std::string(store.name) + " emitted a device barrier in a program without bound buffers");
     }
 }
 
@@ -209,6 +252,7 @@ int main() {
         verifyEmittedBarriers();
         verifyLdsMemoryBarrierScope();
         verifyDeviceAtomicMemoryBarrierSemantics();
+        verifyAddressStoreBarriers();
         std::puts("subgroup barrier tests passed");
         return 0;
     } catch (const std::exception& error) {
