@@ -1,0 +1,786 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
+#include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
+#include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#include "VulkanTestDevice.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <exception>
+#include <initializer_list>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace AgcDriver::DriverDetail {
+
+struct DriverTestAccess {
+    static bool TitleHeld() {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.mutex);
+        return driver.idleWaiters != 0;
+    }
+};
+
+}
+
+namespace {
+
+constexpr std::size_t BlockBytes = 65536;
+constexpr std::size_t GateOffset = 0;
+constexpr std::size_t RootOffset = 0x4000;
+constexpr std::size_t GraphicsGateOffset = 0x5000;
+constexpr std::size_t GraphicsOffset = 0x6000;
+constexpr std::size_t NestedOffset = 0x7000;
+constexpr std::size_t LabelOffset = 0x8000;
+constexpr std::size_t AwaitedOffset = 0x8100;
+constexpr std::uint32_t ComputeQueue = 0x20;
+constexpr std::uint32_t RewrittenQueue = 0x21;
+constexpr std::uint32_t RewindValid = 0x80000000u;
+constexpr std::uint32_t Before = 1;
+constexpr std::uint32_t After = 2;
+constexpr std::uint32_t OutputHandle = 7;
+constexpr std::uint32_t BusyOutputHandle = 8;
+
+using Words = std::vector<std::uint32_t>;
+
+struct Header {
+    Shader shader{};
+    ShaderUserData userData{};
+};
+
+struct StoreProgram {
+    alignas(256) std::array<std::uint32_t, 20> code{};
+    alignas(8) Header header{};
+};
+
+class GuestBlock {
+public:
+    GuestBlock() {
+#ifdef _WIN32
+        block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(BlockBytes, 65536));
+        if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, BlockBytes, PAGE_READWRITE, BlockBytes);
+#else
+        constexpr std::uintptr_t alignment = 65536;
+        void* mapped = mmap(nullptr, BlockBytes + alignment, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapped != MAP_FAILED) {
+            block = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(mapped) + alignment - 1) & ~(alignment - 1));
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, BlockBytes);
+        }
+#endif
+        if (block == nullptr) throw std::runtime_error("cannot allocate a guest block");
+        std::memset(block, 0, BlockBytes);
+        GuestAllocations::Mutation().Add(block, BlockBytes, true, true, true);
+    }
+
+    void Unmap() {
+        GuestAllocations::Mutation().Remove(block);
+#ifdef _WIN32
+        GuestArena::GuestArenaReset_nid_postfix(block, BlockBytes);
+        GuestArena::GuestArenaRelease_nid_postfix(block, BlockBytes);
+#else
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, BlockBytes);
+        munmap(block, BlockBytes);
+#endif
+        block = nullptr;
+    }
+
+    GuestBlock(const GuestBlock&) = delete;
+    GuestBlock& operator=(const GuestBlock&) = delete;
+
+    std::uint64_t At(std::size_t offset) const { return reinterpret_cast<std::uintptr_t>(block + offset); }
+    std::uint32_t* Dwords(std::size_t offset) const { return reinterpret_cast<std::uint32_t*>(block + offset); }
+    void Put(std::size_t offset, const Words& words) const { std::memcpy(block + offset, words.data(), words.size() * sizeof(std::uint32_t)); }
+
+private:
+    std::uint8_t* block = nullptr;
+};
+
+std::uint32_t Low(std::uint64_t value) { return static_cast<std::uint32_t>(value); }
+std::uint32_t High(std::uint64_t value) { return static_cast<std::uint32_t>(value >> 32u); }
+
+void Append(Words& commands, std::uint32_t opcode, std::initializer_list<std::uint32_t> payload) {
+    commands.push_back(0xc0000000u | (static_cast<std::uint32_t>(payload.size() - 1) << 16u) | (opcode << 8u));
+    commands.insert(commands.end(), payload);
+}
+
+Words WriteWord(std::uint64_t address, std::uint32_t value) {
+    Words words;
+    Append(words, 0x37, {0x04100500u, Low(address), High(address), value});
+    return words;
+}
+
+void BuildStore(StoreProgram& program, const std::array<std::uint32_t, 4>& words) {
+    std::size_t at = 0;
+    program.code[at++] = 0x7e1a0280u;
+    for (std::uint32_t word = 0; word < 4; ++word) {
+        program.code[at++] = 0x7e1802ffu;
+        program.code[at++] = words[word];
+        program.code[at++] = 0xdc708000u | (word * 4u);
+        program.code[at++] = 0x00020c0du;
+    }
+    program.code[at++] = 0xbf810000u;
+    auto& shader = program.header.shader;
+    shader.file_header = 0x34333231u;
+    shader.version = 0x18u;
+    shader.header_size = sizeof(Header);
+    shader.shader_size = sizeof(program.code);
+    shader.code = program.code.data();
+    AgcDriverRegisterShader_nid_postfix(&shader);
+}
+
+void SubmitGraphics(const std::uint32_t* words, std::size_t count) {
+    Packet packet{const_cast<std::uint32_t*>(words), static_cast<std::uint32_t>(count), 0, {}};
+    if (sceAgcDriverSubmitDcb(&packet) != 0) throw std::runtime_error("a graphics submission failed");
+}
+
+void SubmitCompute(std::uint32_t queue, const std::uint32_t* words, std::size_t count) {
+    const Packet packet{const_cast<std::uint32_t*>(words), static_cast<std::uint32_t>(count), 0, {}};
+    if (sceAgcDriverSubmitAcb(queue, &packet) != 0) throw std::runtime_error("a compute submission failed");
+}
+
+Words StoreFrom(const StoreProgram& program, std::uint64_t target) {
+    const auto code = reinterpret_cast<std::uintptr_t>(program.code.data());
+    Words compute;
+    Append(compute, 0x76, {0x20c, Low(code >> 8u), High(code >> 8u)});
+    Append(compute, 0x76, {0x207, 1u, 1u, 1u});
+    Append(compute, 0x76, {0x213, 4u << 1u});
+    Append(compute, 0x76, {0x240, 0u, 0u, Low(target), High(target)});
+    Append(compute, 0x15, {1u, 1u, 1u, 0x8041u});
+    return compute;
+}
+
+void SubmitStoreThenRelease(const StoreProgram& program, std::uint64_t target, std::uint64_t control) {
+    auto compute = StoreFrom(program, target);
+    Append(compute, 0x49, {0x528u, 0x20010000u, Low(control), High(control), RewindValid, 0u, 0u});
+    SubmitCompute(ComputeQueue, compute.data(), compute.size());
+}
+
+std::uint32_t AwaitLabel(const std::uint32_t* label) {
+    const std::atomic_ref<std::uint32_t> value(*const_cast<std::uint32_t*>(label));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (value.load() == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return value.load();
+}
+
+struct Case {
+    const char* name;
+    Words before;
+    std::array<std::uint32_t, 4> stored;
+    std::size_t storeOffset;
+    bool ownQueue = false;
+};
+
+void Run(StoreProgram& program, const GuestBlock& memory, const Case& test) {
+    const auto name = std::string(test.name);
+    auto* gate = memory.Dwords(GateOffset);
+    auto* root = memory.Dwords(RootOffset);
+    auto* label = memory.Dwords(LabelOffset);
+    std::atomic_ref<std::uint32_t>(*label).store(0);
+    Words gated;
+    Append(gated, 0x59, {0u});
+    const auto target = memory.At(RootOffset) + test.storeOffset * sizeof(std::uint32_t);
+    BuildStore(program, test.stored);
+    const auto passed = test.ownQueue ? StoreFrom(program, target) : WriteWord(memory.At(LabelOffset + 16), Before);
+    gated.insert(gated.end(), passed.begin(), passed.end());
+    memory.Put(GateOffset, gated);
+    memory.Put(RootOffset, test.before);
+
+    SubmitGraphics(gate, gated.size());
+    SubmitGraphics(root, test.before.size());
+
+    if (test.ownQueue) std::atomic_ref<std::uint32_t>(gate[1]).store(RewindValid);
+    else SubmitStoreThenRelease(program, target, memory.At(GateOffset) + sizeof(std::uint32_t));
+
+    const auto seen = AwaitLabel(label);
+    if (seen == 0) std::atomic_ref<std::uint32_t>(root[1]).store(RewindValid);
+    AgcDriverWaitIdle_nid_postfix();
+    if (seen != After) throw std::runtime_error(name + ": the label holds " + std::to_string(seen) + ", not " + std::to_string(After) + (seen == 0 ? " (queue 0 did not get past the copied commands)" : " (queue 0 ran the copied commands)"));
+    std::printf("%s: correct\n", name.c_str());
+}
+
+void RunComputeWait(StoreProgram& program, const GuestBlock& memory) {
+    const std::string name = "a compute wait a dispatch wrote after the submission";
+    std::atomic_ref<std::uint32_t>(*memory.Dwords(LabelOffset)).store(0);
+    std::atomic_ref<std::uint32_t>(*memory.Dwords(AwaitedOffset)).store(0);
+    const auto awaited = memory.At(AwaitedOffset);
+    Words gate;
+    Append(gate, 0x59, {0u});
+    memory.Put(GateOffset, gate);
+    memory.Put(GraphicsGateOffset, gate);
+    const auto graphics = WriteWord(awaited, 1u);
+    memory.Put(GraphicsOffset, graphics);
+    auto root = WriteWord(memory.At(GraphicsGateOffset) + sizeof(std::uint32_t), RewindValid);
+    const auto waitAt = root.size();
+    Append(root, 0x10, {0x13u, Low(awaited), High(awaited), 1u, 0xffffffffu, 10u});
+    const auto after = WriteWord(memory.At(LabelOffset), After);
+    root.insert(root.end(), after.begin(), after.end());
+    memory.Put(RootOffset, root);
+    BuildStore(program, {0xc0053c00u, root[waitAt + 1], root[waitAt + 2], root[waitAt + 3]});
+
+    SubmitCompute(RewrittenQueue, memory.Dwords(GateOffset), gate.size());
+    SubmitCompute(RewrittenQueue, memory.Dwords(RootOffset), root.size());
+    SubmitGraphics(memory.Dwords(GraphicsGateOffset), gate.size());
+    SubmitGraphics(memory.Dwords(GraphicsOffset), graphics.size());
+    SubmitStoreThenRelease(program, memory.At(RootOffset) + waitAt * sizeof(std::uint32_t), memory.At(GateOffset) + sizeof(std::uint32_t));
+
+    const auto seen = AwaitLabel(memory.Dwords(LabelOffset));
+    if (seen == 0) std::atomic_ref<std::uint32_t>(*memory.Dwords(AwaitedOffset)).store(1u);
+    AgcDriverWaitIdle_nid_postfix();
+    if (seen != After) throw std::runtime_error(name + ": queue 0 stayed behind the compute queue that waits for it");
+    std::printf("%s: correct\n", name.c_str());
+}
+
+void RunLaterWait(StoreProgram* program, const GuestBlock& memory, bool submittedLater) {
+    const std::string name = program == nullptr ? (submittedLater ? "a wait submitted while the commands behind a REWIND still had to store its label" : "a wait submitted before the commands behind a REWIND were read")
+        : submittedLater ? "a wait submitted while the rewritten commands still had to store its label"
+                         : "a wait submitted before a dispatch wrote a store to its label";
+    const std::atomic_ref<std::uint32_t> passed(*memory.Dwords(LabelOffset));
+    const std::atomic_ref<std::uint32_t> started(*memory.Dwords(LabelOffset + 32));
+    const std::atomic_ref<std::uint32_t> awaited(*memory.Dwords(AwaitedOffset));
+    const std::atomic_ref<std::uint32_t> proceed(*memory.Dwords(AwaitedOffset + 16));
+    passed.store(0);
+    started.store(0);
+    awaited.store(1);
+    proceed.store(submittedLater ? 0u : 1u);
+    Words gate;
+    Append(gate, 0x59, {0u});
+    memory.Put(GateOffset, gate);
+    auto root = program == nullptr ? gate : Words{};
+    const auto start = WriteWord(memory.At(LabelOffset + 32), 1u);
+    root.insert(root.end(), start.begin(), start.end());
+    Append(root, 0x3c, {0x13u, Low(memory.At(AwaitedOffset + 16)), High(memory.At(AwaitedOffset + 16)), 1u, 0xffffffffu, 10u});
+    const auto storeAt = root.size();
+    auto store = WriteWord(memory.At(AwaitedOffset), 0u);
+    const auto storeHeader = store[0];
+    if (program != nullptr) store[0] = 0xc0031000u;
+    root.insert(root.end(), store.begin(), store.end());
+    memory.Put(RootOffset, root);
+    Words later;
+    Append(later, 0x3c, {0x13u, Low(memory.At(AwaitedOffset)), High(memory.At(AwaitedOffset)), 1u, 0xffffffffu, 10u});
+    const auto after = WriteWord(memory.At(LabelOffset), After);
+    later.insert(later.end(), after.begin(), after.end());
+    memory.Put(GraphicsOffset, later);
+    if (program != nullptr) {
+        BuildStore(*program, {storeHeader, store[1], store[2], store[3]});
+        SubmitGraphics(memory.Dwords(GateOffset), gate.size());
+    }
+    SubmitGraphics(memory.Dwords(RootOffset), root.size());
+    if (!submittedLater) SubmitGraphics(memory.Dwords(GraphicsOffset), later.size());
+    if (program != nullptr) SubmitStoreThenRelease(*program, memory.At(RootOffset) + storeAt * sizeof(std::uint32_t), memory.At(GateOffset) + sizeof(std::uint32_t));
+    else std::atomic_ref<std::uint32_t>(memory.Dwords(RootOffset)[1]).store(RewindValid);
+    if (submittedLater) {
+        const bool running = AwaitLabel(memory.Dwords(LabelOffset + 32)) != 0;
+        SubmitGraphics(memory.Dwords(GraphicsOffset), later.size());
+        proceed.store(1u);
+        if (!running) throw std::runtime_error(name + ": the commands did not start");
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (awaited.load() != 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool stored = awaited.load() == 0;
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const bool early = passed.load() != 0;
+    awaited.store(1u);
+    const auto seen = AwaitLabel(memory.Dwords(LabelOffset));
+    AgcDriverWaitIdle_nid_postfix();
+    if (!stored) throw std::runtime_error(name + ": the store did not run");
+    if (early) throw std::runtime_error(name + ": the wait passed on the value from before the store");
+    if (seen != After) throw std::runtime_error(name + ": the wait never passed");
+    std::printf("%s: correct\n", name.c_str());
+}
+
+enum class FinishedStore { BeforeRewind, RewrittenBeforeRewind, RewrittenNested };
+
+void RunWaitAfterFinished(StoreProgram* program, const GuestBlock& memory, FinishedStore kind) {
+    const std::string name = kind == FinishedStore::BeforeRewind ? "a wait after a finished store ahead of a REWIND"
+        : kind == FinishedStore::RewrittenBeforeRewind ? "a wait after a finished store of rewritten commands ahead of a REWIND"
+                                                       : "a wait after a finished store of a changed buffer inside rewritten commands";
+    const std::atomic_ref<std::uint32_t> passed(*memory.Dwords(LabelOffset));
+    const std::atomic_ref<std::uint32_t> awaited(*memory.Dwords(AwaitedOffset));
+    const std::atomic_ref<std::uint32_t> control(memory.Dwords(GateOffset)[1]);
+    passed.store(0);
+    awaited.store(0);
+    Words gate;
+    Append(gate, 0x59, {0u});
+    memory.Put(GateOffset, gate);
+    const auto unwritten = [](Words packet) {
+        packet[0] = 0xc0031000u;
+        return packet;
+    };
+    const auto store = WriteWord(memory.At(AwaitedOffset), 1u);
+    Words root;
+    std::size_t storeAt = 0;
+    auto stored = store;
+    if (kind == FinishedStore::RewrittenNested) {
+        memory.Put(NestedOffset, unwritten(store));
+        root = WriteWord(memory.At(NestedOffset), store[0]);
+        storeAt = root.size();
+        stored = WriteWord(memory.At(LabelOffset + 32), 1u);
+        const auto changed = unwritten(stored);
+        root.insert(root.end(), changed.begin(), changed.end());
+        Append(root, 0x3f, {Low(memory.At(NestedOffset)), High(memory.At(NestedOffset)), static_cast<std::uint32_t>(store.size())});
+    } else {
+        root = kind == FinishedStore::BeforeRewind ? store : unwritten(store);
+        Append(root, 0x59, {RewindValid});
+    }
+    const auto after = WriteWord(memory.At(LabelOffset), After);
+    root.insert(root.end(), after.begin(), after.end());
+    memory.Put(RootOffset, root);
+    if (program == nullptr) {
+        SubmitGraphics(memory.Dwords(RootOffset), root.size());
+    } else {
+        BuildStore(*program, {stored[0], stored[1], stored[2], stored[3]});
+        SubmitGraphics(memory.Dwords(GateOffset), gate.size());
+        SubmitGraphics(memory.Dwords(RootOffset), root.size());
+        SubmitStoreThenRelease(*program, memory.At(RootOffset) + storeAt * sizeof(std::uint32_t), memory.At(GateOffset) + sizeof(std::uint32_t));
+    }
+    const bool finished = AwaitLabel(memory.Dwords(LabelOffset)) == After;
+    AgcDriverWaitIdle_nid_postfix();
+    if (!finished || awaited.load() != 1u) throw std::runtime_error(name + ": the store did not run");
+
+    passed.store(0);
+    control.store(0);
+    Words later;
+    Append(later, 0x3c, {0x13u, Low(memory.At(AwaitedOffset)), High(memory.At(AwaitedOffset)), 1u, 0xffffffffu, 10u});
+    later.insert(later.end(), after.begin(), after.end());
+    memory.Put(GraphicsOffset, later);
+    SubmitGraphics(memory.Dwords(GateOffset), gate.size());
+    SubmitGraphics(memory.Dwords(GraphicsOffset), later.size());
+    awaited.store(0);
+    control.store(RewindValid);
+    const auto seen = AwaitLabel(memory.Dwords(LabelOffset));
+    awaited.store(1u);
+    AgcDriverWaitIdle_nid_postfix();
+    if (seen != After) throw std::runtime_error(name + ": the wait was satisfied at its submission but did not pass, as the finished store still counted");
+    std::printf("%s: correct\n", name.c_str());
+}
+
+void RunStoreBeforeCall(const GuestBlock& memory, std::uint32_t queue) {
+    const std::string name = queue == 0 ? "a buffer a store changed right before its call" : "a buffer a store of a compute queue changed right before its call";
+    const std::atomic_ref<std::uint32_t> stored(*memory.Dwords(AwaitedOffset));
+    std::atomic_ref<std::uint32_t>(*memory.Dwords(LabelOffset)).store(0);
+    stored.store(0);
+    auto nested = WriteWord(memory.At(AwaitedOffset), 1u);
+    auto root = WriteWord(memory.At(NestedOffset), nested[0]);
+    nested[0] = 0xc0031000u;
+    memory.Put(NestedOffset, nested);
+    Append(root, 0x3f, {Low(memory.At(NestedOffset)), High(memory.At(NestedOffset)), static_cast<std::uint32_t>(nested.size())});
+    const auto after = WriteWord(memory.At(LabelOffset), After);
+    root.insert(root.end(), after.begin(), after.end());
+    memory.Put(RootOffset, root);
+    if (queue == 0) SubmitGraphics(memory.Dwords(RootOffset), root.size());
+    else SubmitCompute(queue, memory.Dwords(RootOffset), root.size());
+    const auto seen = AwaitLabel(memory.Dwords(LabelOffset));
+    AgcDriverWaitIdle_nid_postfix();
+    if (seen != After) throw std::runtime_error(name + ": the commands behind the call did not run");
+    if (stored.load() != 1u) throw std::runtime_error(name + ": the call ran the copied buffer");
+    std::printf("%s: correct\n", name.c_str());
+}
+
+void RunStoreOfSubmissionBefore(const GuestBlock& memory, bool parses) {
+    const std::string name = parses ? "commands a store of the submission before changed" : "commands no packet starts before a store of the submission before wrote them";
+    const std::atomic_ref<std::uint32_t> stored(*memory.Dwords(AwaitedOffset));
+    std::atomic_ref<std::uint32_t>(*memory.Dwords(LabelOffset)).store(0);
+    stored.store(0);
+    auto root = WriteWord(memory.At(AwaitedOffset), 1u);
+    Words gate;
+    Append(gate, 0x59, {0u});
+    const auto change = WriteWord(memory.At(RootOffset), root[0]);
+    gate.insert(gate.end(), change.begin(), change.end());
+    root[0] = parses ? 0xc0031000u : 0x0304a4d8u;
+    const auto after = WriteWord(memory.At(LabelOffset), After);
+    root.insert(root.end(), after.begin(), after.end());
+    memory.Put(GateOffset, gate);
+    memory.Put(RootOffset, root);
+    SubmitGraphics(memory.Dwords(GateOffset), gate.size());
+    SubmitGraphics(memory.Dwords(RootOffset), root.size());
+    std::atomic_ref<std::uint32_t>(memory.Dwords(GateOffset)[1]).store(RewindValid);
+    const auto seen = AwaitLabel(memory.Dwords(LabelOffset));
+    AgcDriverWaitIdle_nid_postfix();
+    if (seen != After) throw std::runtime_error(name + ": the commands did not run");
+    if (stored.load() != 1u) throw std::runtime_error(name + ": the copied commands ran");
+    std::printf("%s: correct\n", name.c_str());
+}
+
+struct Tickets {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::array<std::uint64_t, 16> issued{};
+    std::array<std::uint64_t, 16> completed{};
+    std::vector<std::uint64_t> waited;
+    int timedOut = 0;
+};
+
+class TicketWait final : public AgcDriver::IRenderingWait {
+public:
+    TicketWait(std::shared_ptr<Tickets> tickets, std::uint32_t index, std::uint64_t ticket) : tickets(std::move(tickets)), index(index), ticket(ticket) {}
+    void Wait() override {
+        std::unique_lock lock(tickets->mutex);
+        tickets->waited.push_back(ticket);
+        if (!tickets->changed.wait_for(lock, std::chrono::seconds(3), [&] { return tickets->completed[index] >= ticket; })) ++tickets->timedOut;
+    }
+
+private:
+    std::shared_ptr<Tickets> tickets;
+    std::uint32_t index;
+    std::uint64_t ticket;
+};
+
+class TicketFlip final : public AgcDriver::IFlipRequest {
+public:
+    TicketFlip(std::shared_ptr<Tickets> tickets, std::uint32_t index, std::uint64_t ticket) : tickets(std::move(tickets)), index(index), ticket(ticket) {}
+    void GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>&) override {
+        {
+            std::lock_guard lock(tickets->mutex);
+            tickets->completed[index] = std::max(tickets->completed[index], ticket);
+        }
+        tickets->changed.notify_all();
+    }
+    void Fail(std::exception_ptr) noexcept override {}
+
+private:
+    std::shared_ptr<Tickets> tickets;
+    std::uint32_t index;
+    std::uint64_t ticket;
+};
+
+class TicketOutput final : public AgcDriver::IVideoOutput {
+public:
+    std::shared_ptr<Tickets> tickets = std::make_shared<Tickets>();
+    std::shared_ptr<AgcDriver::IRenderingWait> CaptureRenderingWait(std::uint32_t index) override {
+        std::lock_guard lock(tickets->mutex);
+        return std::make_shared<TicketWait>(tickets, index, tickets->issued.at(index));
+    }
+    std::shared_ptr<AgcDriver::IFlipRequest> Reserve(const AgcDriver::FlipInfo& info) override {
+        std::lock_guard lock(tickets->mutex);
+        return std::make_shared<TicketFlip>(tickets, info.index, ++tickets->issued.at(info.index));
+    }
+    void Fail(std::exception_ptr) noexcept override {}
+};
+
+struct WaitCase {
+    const char* name;
+    std::uint32_t buffer;
+    bool waitInCopy;
+    bool parses;
+    bool flippedLater;
+    std::vector<std::uint64_t> expected;
+};
+
+void SubmitRenderingWait(StoreProgram& program, const GuestBlock& memory, const WaitCase& test) {
+    const std::array<std::uint32_t, 4> wait{AgcDriver::RenderingWaitPacketHeader, OutputHandle, test.buffer, 0u};
+    const Words flip{AgcDriver::FlipPacketHeader, OutputHandle, test.buffer, 1u, 0u, 0u};
+    std::atomic_ref<std::uint32_t>(*memory.Dwords(LabelOffset)).store(0);
+    Words gate;
+    Append(gate, 0x59, {0u});
+    memory.Put(GateOffset, gate);
+    const auto after = WriteWord(memory.At(LabelOffset), After);
+    Words root(4, 0x80000000u);
+    if (test.waitInCopy) root.assign(wait.begin(), wait.end());
+    if (!test.parses) root[0] = 0x0304a4d8u;
+    const std::size_t storeAt = test.waitInCopy ? root.size() : 0;
+    root.insert(root.end(), after.begin(), after.end());
+    if (test.waitInCopy) {
+        root[storeAt] = 0xc0031000u;
+        BuildStore(program, {after[0], after[1], after[2], after[3]});
+    } else {
+        BuildStore(program, wait);
+    }
+    memory.Put(RootOffset, root);
+    memory.Put(GraphicsOffset, flip);
+    SubmitGraphics(memory.Dwords(GateOffset), gate.size());
+    SubmitGraphics(memory.Dwords(RootOffset), root.size());
+    if (test.flippedLater) SubmitGraphics(memory.Dwords(GraphicsOffset), flip.size());
+    SubmitStoreThenRelease(program, memory.At(RootOffset) + storeAt * sizeof(std::uint32_t), memory.At(GateOffset) + sizeof(std::uint32_t));
+}
+
+void RunRenderingWait(StoreProgram& program, const GuestBlock& memory, const std::shared_ptr<TicketOutput>& output, const WaitCase& test) {
+    const auto name = std::string(test.name);
+    {
+        std::lock_guard lock(output->tickets->mutex);
+        output->tickets->waited.clear();
+        output->tickets->timedOut = 0;
+    }
+    SubmitRenderingWait(program, memory, test);
+    const auto seen = AwaitLabel(memory.Dwords(LabelOffset));
+    AgcDriverWaitIdle_nid_postfix();
+    std::lock_guard lock(output->tickets->mutex);
+    if (output->tickets->timedOut != 0) throw std::runtime_error(name + ": queue 0 waited for a flip submitted after the wait");
+    if (seen != After) throw std::runtime_error(name + ": the commands behind the wait did not run");
+    if (output->tickets->waited != test.expected) throw std::runtime_error(name + ": " + std::to_string(output->tickets->waited.size()) + " waits ran, the last for flip " + (output->tickets->waited.empty() ? "none" : std::to_string(output->tickets->waited.back())));
+    std::printf("%s: correct\n", name.c_str());
+}
+
+std::string FailureOf(const std::function<void()>& call) {
+    try {
+        call();
+    } catch (const std::exception& error) {
+        return error.what();
+    }
+    return {};
+}
+
+void RunWaitOfClosedOutput(StoreProgram& program, const GuestBlock& memory, const std::shared_ptr<TicketOutput>& output, bool whileHeld) {
+    const std::string name = whileHeld ? "a rendering wait of an output closed while its submission was held" : "a rendering wait of an output closed after its submission";
+    const auto busyOutput = std::make_shared<TicketOutput>();
+    busyOutput->tickets->issued.at(0) = 1;
+    AgcDriverRegisterVideoOutput_nid_postfix(BusyOutputHandle, busyOutput);
+    std::vector<std::uint64_t> expected;
+    {
+        std::lock_guard lock(output->tickets->mutex);
+        output->tickets->waited.clear();
+        output->tickets->timedOut = 0;
+        if (!whileHeld) expected.push_back(output->tickets->issued.at(0));
+    }
+    std::atomic_ref<std::uint32_t>(*memory.Dwords(LabelOffset)).store(0);
+    Words gate;
+    Append(gate, 0x59, {0u});
+    memory.Put(GateOffset, gate);
+    const Words busy{AgcDriver::RenderingWaitPacketHeader, BusyOutputHandle, 0u, 0u};
+    memory.Put(GraphicsGateOffset, busy);
+    const Words empty{0xc0001000u, 0u};
+    memory.Put(GraphicsOffset, empty);
+    const auto after = WriteWord(memory.At(LabelOffset), After);
+    Words root{AgcDriver::RenderingWaitPacketHeader, OutputHandle, 0u, 0u};
+    const auto storeAt = root.size();
+    root.insert(root.end(), after.begin(), after.end());
+    root[storeAt] = 0xc0031000u;
+    BuildStore(program, {after[0], after[1], after[2], after[3]});
+    memory.Put(RootOffset, root);
+    std::string failure;
+    std::thread title([&] {
+        failure = FailureOf([&] {
+            if (whileHeld) SubmitGraphics(memory.Dwords(GraphicsGateOffset), busy.size());
+            SubmitGraphics(memory.Dwords(GateOffset), gate.size());
+            for (int submission = 0; whileHeld && submission < 11; ++submission) SubmitGraphics(memory.Dwords(GraphicsOffset), empty.size());
+            SubmitGraphics(memory.Dwords(RootOffset), root.size());
+        });
+    });
+    bool held = !whileHeld;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!held && std::chrono::steady_clock::now() < deadline) {
+        held = AgcDriver::DriverDetail::DriverTestAccess::TitleHeld();
+        std::this_thread::yield();
+    }
+    if (!whileHeld) title.join();
+    AgcDriverUnregisterVideoOutput_nid_postfix(OutputHandle, output);
+    {
+        std::lock_guard lock(busyOutput->tickets->mutex);
+        busyOutput->tickets->completed.at(0) = 1;
+    }
+    busyOutput->tickets->changed.notify_all();
+    if (whileHeld) title.join();
+    SubmitStoreThenRelease(program, memory.At(RootOffset) + storeAt * sizeof(std::uint32_t), memory.At(GateOffset) + sizeof(std::uint32_t));
+    const auto seen = failure.empty() ? AwaitLabel(memory.Dwords(LabelOffset)) : 0u;
+    AgcDriverWaitIdle_nid_postfix();
+    AgcDriverUnregisterVideoOutput_nid_postfix(BusyOutputHandle, busyOutput);
+    AgcDriverRegisterVideoOutput_nid_postfix(OutputHandle, output);
+    if (!failure.empty()) throw std::runtime_error(name + ": the submission failed: " + failure);
+    if (!held) throw std::runtime_error(name + ": the submission was not held");
+    std::lock_guard lock(output->tickets->mutex);
+    if (seen != After) throw std::runtime_error(name + ": the rewritten commands behind the wait did not run");
+    if (output->tickets->timedOut != 0 || output->tickets->waited != expected) throw std::runtime_error(name + ": " + std::to_string(output->tickets->waited.size()) + " waits ran instead of " + std::to_string(expected.size()));
+    std::printf("%s: correct\n", name.c_str());
+}
+
+void RunRewrittenFlip(StoreProgram& program, const GuestBlock& memory, const std::shared_ptr<TicketOutput>& output, bool truncated) {
+    const std::string name = truncated ? "a truncated rendering wait a dispatch wrote behind a flip" : "a rendering wait for an unregistered buffer a dispatch wrote behind a flip";
+    constexpr std::uint32_t buffer = 3;
+    constexpr std::uint32_t unregistered = 99;
+    std::atomic_ref<std::uint32_t>(*memory.Dwords(LabelOffset)).store(0);
+    std::uint64_t flipped = 0;
+    {
+        std::lock_guard lock(output->tickets->mutex);
+        output->tickets->waited.clear();
+        flipped = output->tickets->completed.at(buffer);
+    }
+    Words gate;
+    Append(gate, 0x59, {0u});
+    memory.Put(GateOffset, gate);
+    Words root{AgcDriver::FlipPacketHeader, OutputHandle, buffer, 1u, 0u, 0u};
+    const auto after = WriteWord(memory.At(LabelOffset), After);
+    root.insert(root.end(), after.begin(), after.end());
+    const auto storeAt = root.size();
+    root.resize(root.size() + 4, 0x80000000u);
+    memory.Put(RootOffset, root);
+    if (truncated) BuildStore(program, {0x80000000u, 0x80000000u, 0x80000000u, AgcDriver::RenderingWaitPacketHeader});
+    else BuildStore(program, {AgcDriver::RenderingWaitPacketHeader, OutputHandle, unregistered, 0u});
+    SubmitGraphics(memory.Dwords(GateOffset), gate.size());
+    SubmitGraphics(memory.Dwords(RootOffset), root.size());
+    SubmitStoreThenRelease(program, memory.At(RootOffset) + storeAt * sizeof(std::uint32_t), memory.At(GateOffset) + sizeof(std::uint32_t));
+    const auto seen = AwaitLabel(memory.Dwords(LabelOffset));
+    AgcDriverWaitIdle_nid_postfix();
+    std::lock_guard lock(output->tickets->mutex);
+    if (seen != After || output->tickets->completed.at(buffer) != flipped + 1) throw std::runtime_error(name + ": the copied commands did not run");
+    if (!output->tickets->waited.empty()) throw std::runtime_error(name + ": the wait ran");
+    std::printf("%s: correct\n", name.c_str());
+}
+
+void RunUnmappedRoot(const GuestBlock& memory, std::string& failure) {
+    const std::string name = "commands unmapped before their queue read them";
+    Words gate;
+    Append(gate, 0x59, {0u});
+    memory.Put(GateOffset, gate);
+    GuestBlock unmapped;
+    const Words root{0x0304a4d8u, 0x80000000u, 0x80000000u, 0x80000000u};
+    unmapped.Put(RootOffset, root);
+    SubmitGraphics(memory.Dwords(GateOffset), gate.size());
+    SubmitGraphics(unmapped.Dwords(RootOffset), root.size());
+    unmapped.Unmap();
+    std::atomic_ref<std::uint32_t>(memory.Dwords(GateOffset)[1]).store(RewindValid);
+    failure = FailureOf([] { AgcDriverWaitIdle_nid_postfix(); });
+    if (failure.find("guest memory is not readable") == std::string::npos) throw std::runtime_error(name + ": the driver reported '" + failure + "'");
+    std::printf("%s: correct\n", name.c_str());
+}
+
+int RunUnorderedWait(std::string& failure) {
+    if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
+    const GuestBlock memory;
+    static StoreProgram program;
+    const std::string name = "an unread wait for a buffer a later submission flips";
+    AgcDriverRegisterVideoOutput_nid_postfix(OutputHandle, std::make_shared<TicketOutput>());
+    SubmitRenderingWait(program, memory, {name.c_str(), 0, false, false, true, {}});
+    failure = FailureOf([] { AgcDriverWaitIdle_nid_postfix(); });
+    if (failure.find("a rendering wait first read after its submission") == std::string::npos) throw std::runtime_error(name + ": the driver reported '" + failure + "'");
+    std::printf("%s: correct\n", name.c_str());
+    return 0;
+}
+
+int RunTruncatedWait(std::string& failure) {
+    if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
+    const GuestBlock memory;
+    static StoreProgram program;
+    const std::string name = "a truncated rendering wait a dispatch wrote";
+    AgcDriverRegisterVideoOutput_nid_postfix(OutputHandle, std::make_shared<TicketOutput>());
+    Words gate;
+    Append(gate, 0x59, {0u});
+    memory.Put(GateOffset, gate);
+    const Words root(4, 0x80000000u);
+    memory.Put(RootOffset, root);
+    BuildStore(program, {0x80000000u, 0x80000000u, 0x80000000u, AgcDriver::RenderingWaitPacketHeader});
+    SubmitGraphics(memory.Dwords(GateOffset), gate.size());
+    SubmitGraphics(memory.Dwords(RootOffset), root.size());
+    SubmitStoreThenRelease(program, memory.At(RootOffset), memory.At(GateOffset) + sizeof(std::uint32_t));
+    failure = FailureOf([] { AgcDriverWaitIdle_nid_postfix(); });
+    if (failure.find("truncated PM4 packet") == std::string::npos) throw std::runtime_error(name + ": the driver reported '" + failure + "'");
+    std::printf("%s: correct\n", name.c_str());
+    return 0;
+}
+
+int RunAll(std::string& failure) {
+    if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
+    const GuestBlock memory;
+    static std::array<StoreProgram, 19> programs;
+    const auto label = memory.At(LabelOffset);
+    const auto before = WriteWord(label, Before);
+    const auto after = WriteWord(label, After);
+    const Words filler(4, 0x80000000u);
+    const auto join = [](Words first, const Words& second) {
+        first.insert(first.end(), second.begin(), second.end());
+        return first;
+    };
+    auto unreadable = join(filler, after);
+    unreadable[0] = 0x0304a4d8u;
+    const std::array<Case, 4> cases{{
+        {"commands a dispatch rewrote after the submission", join(before, filler), {after[2], after[3], after[4], filler[0]}, 2},
+        {"a stale REWIND a dispatch replaced after the submission", join({0xc0005900u, 0u, 0x80000000u, 0x80000000u}, after), {0xc0021000u, 0u, 0x80000000u, 0x80000000u}, 0},
+        {"commands no packet starts before the dispatch wrote them", unreadable, {filler[0], filler[1], filler[2], filler[3]}, 0},
+        {"commands no packet starts before a dispatch of their own queue wrote them", unreadable, {filler[0], filler[1], filler[2], filler[3]}, 0, true},
+    }};
+    int failed = 0;
+    for (std::size_t index = 0; index < cases.size(); ++index) {
+        try {
+            Run(programs[index], memory, cases[index]);
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            ++failed;
+            std::atomic_ref<std::uint32_t>(memory.Dwords(GateOffset)[1]).store(RewindValid);
+            AgcDriverWaitIdle_nid_postfix();
+        }
+    }
+    const auto output = std::make_shared<TicketOutput>();
+    AgcDriverRegisterVideoOutput_nid_postfix(OutputHandle, output);
+    const std::array<WaitCase, 6> renderingWaits{{
+        {"a rendering wait rewritten commands kept", 0, true, true, true, {0}},
+        {"a rendering wait a dispatch wrote", 0, false, true, true, {1}},
+        {"a rendering wait a dispatch wrote into unread commands", 0, false, false, true, {2}},
+        {"a first rendering wait a dispatch wrote", 1, false, true, false, {0}},
+        {"a first rendering wait a dispatch wrote for a buffer a later submission flips", 2, false, true, true, {}},
+        {"the next rendering wait a dispatch wrote for that buffer", 2, false, true, true, {1}},
+    }};
+    const std::array<std::function<void()>, 23> waits{
+        [&] { RunComputeWait(programs[cases.size()], memory); },
+        [&] { RunLaterWait(&programs[cases.size() + 1], memory, false); },
+        [&] { RunLaterWait(&programs[cases.size() + 2], memory, true); },
+        [&] { RunLaterWait(nullptr, memory, false); },
+        [&] { RunLaterWait(nullptr, memory, true); },
+        [&] { RunWaitAfterFinished(nullptr, memory, FinishedStore::BeforeRewind); },
+        [&] { RunWaitAfterFinished(&programs[cases.size() + 3], memory, FinishedStore::RewrittenBeforeRewind); },
+        [&] { RunWaitAfterFinished(&programs[cases.size() + 4], memory, FinishedStore::RewrittenNested); },
+        [&] { RunStoreBeforeCall(memory, 0); },
+        [&] { RunStoreBeforeCall(memory, RewrittenQueue); },
+        [&] { RunStoreOfSubmissionBefore(memory, true); },
+        [&] { RunRenderingWait(programs[cases.size() + 5], memory, output, renderingWaits[0]); },
+        [&] { RunRenderingWait(programs[cases.size() + 6], memory, output, renderingWaits[1]); },
+        [&] { RunRenderingWait(programs[cases.size() + 7], memory, output, renderingWaits[2]); },
+        [&] { RunRenderingWait(programs[cases.size() + 8], memory, output, renderingWaits[3]); },
+        [&] { RunRenderingWait(programs[cases.size() + 9], memory, output, renderingWaits[4]); },
+        [&] { RunRenderingWait(programs[cases.size() + 10], memory, output, renderingWaits[5]); },
+        [&] { RunWaitOfClosedOutput(programs[cases.size() + 13], memory, output, false); },
+        [&] { RunWaitOfClosedOutput(programs[cases.size() + 14], memory, output, true); },
+        [&] { RunRewrittenFlip(programs[cases.size() + 11], memory, output, true); },
+        [&] { RunRewrittenFlip(programs[cases.size() + 12], memory, output, false); },
+        [&] { RunStoreOfSubmissionBefore(memory, false); },
+        [&] { RunUnmappedRoot(memory, failure); },
+    };
+    for (const auto& run : waits) {
+        try {
+            run();
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            ++failed;
+        }
+    }
+    if (failed == 0) std::puts("commands written after submit tests passed");
+    return failed == 0 ? 0 : 1;
+}
+
+}
+
+int main(int argc, char** argv) {
+    try {
+        std::string failure;
+        const std::string mode = argc > 1 ? argv[1] : "";
+        const auto result = mode == "unordered-wait" ? RunUnorderedWait(failure) : mode == "truncated-wait" ? RunTruncatedWait(failure) : RunAll(failure);
+        const auto shutdown = FailureOf([] { AgcDriverShutdown_nid_postfix(); });
+        if (shutdown != failure) throw std::runtime_error("the shutdown reported '" + shutdown + "', not '" + failure + "'");
+        return result;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
