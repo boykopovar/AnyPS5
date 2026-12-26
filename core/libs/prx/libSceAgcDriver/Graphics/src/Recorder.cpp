@@ -168,8 +168,12 @@ AgcDriver::Mutex threadSyncsMutex;
 // of its own work and reads the difference to learn how much of it was waiting for the GPU.
 struct ThreadWaitedSlot {};
 
-void CountThreadSync(int source, double ms) {
+void CountThreadWaited(double ms) {
     HostThreadSlot<double, ThreadWaitedSlot>::Set(HostThreadSlot<double, ThreadWaitedSlot>::Get() + ms);
+}
+
+void CountThreadSync(int source, double ms) {
+    CountThreadWaited(ms);
     const auto tag = GuestMemory::GpuLockThreadTag();
     std::lock_guard lock(threadSyncsMutex);
     auto it = std::find_if(threadSyncs.begin(), threadSyncs.end(), [&](const ThreadSyncs& thread) { return thread.tag == tag; });
@@ -709,6 +713,44 @@ using WriteRanges = Recorder::WriteRanges;
 // GPU) or follows the write-back.
 AtomicSharedPtr<const WriteRanges> pendingWrites;
 
+struct SubmittedWrites {
+    std::uint64_t serial = 0;
+    std::size_t notes = 0;
+    std::shared_ptr<const WriteRanges> writes;
+    std::shared_ptr<std::atomic<bool>> cpuWork;
+};
+
+struct SubmittedWriteTable {
+    std::uint64_t recorder = 0;
+    VkDevice device = VK_NULL_HANDLE;
+    VkSemaphore timeline = VK_NULL_HANDLE;
+    PFN_vkWaitSemaphoresKHR wait = nullptr;
+    PFN_vkGetSemaphoreCounterValueKHR read = nullptr;
+    StalledBatches* progress = nullptr;
+    std::uint64_t oldestValidation = 0;
+    std::vector<std::shared_ptr<const SubmittedWrites>> batches;
+};
+
+AtomicSharedPtr<const WriteRanges> openPendingWrites;
+AtomicSharedPtr<const SubmittedWriteTable> submittedPendingWrites;
+std::atomic<std::uint64_t> settleCalls{0}, settleUnlocked{0}, settleWaits{0}, settleLocked{0}, settleWaitedUs{0};
+std::atomic<std::uint64_t> unlockedHookSyncs{0};
+std::atomic<std::uint64_t> validationFaults{0};
+
+bool UnlockedSettleEnabled() {
+#ifdef _WIN32
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_UNLOCKED_HOOK_SETTLE");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool SettledWithoutLock(std::uint64_t address, std::size_t bytes, bool counted);
+
 bool HookSnapshotEnabled() {
     // Debug aid: APS5_NO_HOOK_SNAPSHOT=1 takes the GpuMutex on every access as before.
     static const bool enabled = std::getenv("APS5_NO_HOOK_SNAPSHOT") == nullptr;
@@ -1196,7 +1238,9 @@ bool flushForAccess(std::uint64_t address, std::size_t bytes, const Recorder* dr
         ClearAccesses::Set(ClearAccesses::Get() + 1);
         return true;
     }
-    if (!HookSnapshotEnabled() || SnapshotOverlaps(address, bytes)) {
+    const bool settleEligible = UnlockedSettleEnabled() && HookSnapshotEnabled() && SyncThroughEnabled() && !HookLockedWait() && completionDepth() == 0 && GuestMemory::GpuMutex().DepthOnThisThread() == 0;
+    const bool settled = settleEligible && SettledWithoutLock(address, bytes, true);
+    if (!settled && (!HookSnapshotEnabled() || SnapshotOverlaps(address, bytes))) {
         hookLocks.fetch_add(1, std::memory_order_relaxed);
         std::unique_lock gpu(GuestMemory::GpuMutex(), std::defer_lock);
         if (drawRecorder == nullptr) {
@@ -1241,7 +1285,7 @@ bool flushForAccess(std::uint64_t address, std::size_t bytes, const Recorder* dr
         stored = StorageTexture::FlushPending(address, bytes, nullptr, "memory access", scope, &published, waited);
     }
     const bool publishInProgress = site == GuestMemory::ReadSite::HostWrite && AnyPublishInProgress();
-    if (stored || published || publishInProgress || (completionDepth() == 0 && SnapshotOverlaps(address, bytes))) {
+    if (stored || published || publishInProgress || (completionDepth() == 0 && SnapshotOverlaps(address, bytes) && !(settleEligible && SettledWithoutLock(address, bytes, false)))) {
         // Stores into imported memory were only recorded; the CPU is about to read them. The wait
         // targets the batch holding them (the open one: SyncThrough submits it) and runs with the
         // mutex released when this acquisition is the outermost; a nested hook waits locked through
@@ -1587,6 +1631,8 @@ Recorder::~Recorder() {
     if (activeRecorder == this) {
         activeRecorder = nullptr;
         pendingWrites.store(nullptr, std::memory_order_release);
+        submittedPendingWrites.store(nullptr, std::memory_order_release);
+        openPendingWrites.store(nullptr, std::memory_order_release);
         publishGeneration.fetch_add(1, std::memory_order_release);
         pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
         completionLabels.store(0, std::memory_order_release);
@@ -1928,6 +1974,7 @@ void Recorder::Activate() {
         std::lock_guard tableLock(labelTableMutex);
         labelTableOwner = this;
     }
+    publishSettleState();
     GuestMemory::SetFlushHook(&FlushForAccess);
     GuestMemory::SetQueuedWriteRecorder(&Recorder::RecordQueuedLabelsOver);
     GuestMemory::SetQueuedWriteSubmitter(&Recorder::SubmitActiveBatch);
@@ -2005,7 +2052,7 @@ Recorder::OwnLabelLookup Recorder::LookupOwnLabelBytes(std::uint64_t address, st
 
 std::uint64_t Recorder::HookSyncCount() {
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
-    return syncCounts[1] + syncCounts[2];
+    return syncCounts[1] + syncCounts[2] + unlockedHookSyncs.load(std::memory_order_relaxed);
 }
 
 bool Recorder::LookupStoredBytes(std::uint64_t address, std::span<std::byte> bytes) {
@@ -4893,12 +4940,13 @@ void Recorder::OnWriteComplete(std::uint64_t address, std::size_t bytes, std::fu
         action();
         return;
     }
+    markCpuWork(*holder);
     holder->completions.push_back(std::move(action));
     ++holder->writeBackCompletionCount;
     writeBackCompletions.fetch_add(1, std::memory_order_acq_rel);
 }
 
-bool Recorder::noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel, int value, std::int64_t word) {
+bool Recorder::noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel, int value, std::int64_t word, bool openNote) {
     CaptureTrace::Log("buffer-write batch=%llu address=%llx bytes=%zu label=%d", static_cast<unsigned long long>(submissions + 1), static_cast<unsigned long long>(address), bytes, ownLabel);
     if (bytes == 0) return false;
     GuestMemory::ForgetKnownZero(address, bytes);
@@ -4913,6 +4961,7 @@ bool Recorder::noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel
     if (!ownLabel) markOverwritten(address, end);
     // A poller waiting on this range learns that the open batch may now hold its producer.
     if (activeRecorder == this) writeGeneration.fetch_add(1, std::memory_order_release);
+    if (openNote) noteOpenWrite(address, end);
     // Consecutive dispatches write the same output buffers: a range the snapshot already contains
     // leaves the published union unchanged, so the O(N log N) rebuild is skipped.
     if (SnapshotCovers(address, end)) {
@@ -4935,6 +4984,7 @@ void Recorder::noteWriteOn(Batch& batch, std::uint64_t address, std::size_t byte
     // An in-flight batch: its range joins the snapshot at once (the completion that stores it runs
     // when the batch finishes, and the hook must sync for a CPU read until then). The generation
     // moves as well, so a poller re-consults the label table for a completion label.
+    markCpuWork(batch);
     batch.writes.emplace_back(address, address + bytes);
     batch.writeNotes.push_back(++writeNoteCount);
     if (published != nullptr && !SnapshotCovers(published.get(), address, address + bytes)) published = nullptr;
@@ -4943,6 +4993,7 @@ void Recorder::noteWriteOn(Batch& batch, std::uint64_t address, std::size_t byte
     if (HookSyncProfiled()) batch.writeSources.push_back(NotedWriteSource());
     if (!ownLabel) markOverwritten(address, address + bytes);
     if (activeRecorder == this) writeGeneration.fetch_add(1, std::memory_order_release);
+    publishSettleState();
     if (!SnapshotCovers(address, address + bytes)) {
         const std::array ranges{std::pair{address, address + bytes}};
         publishPendingWrites(ranges);
@@ -4995,8 +5046,9 @@ void Recorder::NotePendingReach(std::span<const std::pair<std::uint64_t, std::ui
 void Recorder::notePendingRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, int value) {
     bool publish = false;
     for (const auto& [begin, end] : ranges) {
-        if (end > begin && noteWrite(begin, static_cast<std::size_t>(end - begin), false, value)) publish = true;
+        if (end > begin && noteWrite(begin, static_cast<std::size_t>(end - begin), false, value, -1, false)) publish = true;
     }
+    noteOpenWrites(ranges);
     if (!publish) return;
     publishPendingWrites(ranges);
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -5043,6 +5095,7 @@ void Recorder::publishPendingWrites(std::span<const std::pair<std::uint64_t, std
             if (open != nullptr) merged->insert(merged->end(), open->writes.begin(), open->writes.end());
             for (const auto& batch : inFlight) merged->insert(merged->end(), batch->writes.begin(), batch->writes.end());
             for (const auto* batch : finishing) merged->insert(merged->end(), batch->writes.begin(), batch->writes.end());
+            publishSettleState();
         }
         std::sort(merged->begin(), merged->end());
         std::size_t out = 0;
@@ -5059,6 +5112,139 @@ void Recorder::publishPendingWrites(std::span<const std::pair<std::uint64_t, std
     publishGeneration.fetch_add(1, std::memory_order_release);
     ++snapshotRebuilds;
     if (DrawProfiled()) snapshotRebuildMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+}
+
+namespace {
+
+std::shared_ptr<const WriteRanges> MergedRanges(WriteRanges ranges) {
+    if (ranges.empty()) return nullptr;
+    std::sort(ranges.begin(), ranges.end());
+    std::size_t out = 0;
+    for (const auto& [begin, end] : ranges) {
+        if (end <= begin) continue;
+        if (out != 0 && begin <= ranges[out - 1].second) ranges[out - 1].second = std::max(ranges[out - 1].second, end);
+        else ranges[out++] = {begin, end};
+    }
+    ranges.resize(out);
+    if (ranges.empty()) return nullptr;
+    return std::make_shared<const WriteRanges>(std::move(ranges));
+}
+
+std::shared_ptr<const SubmittedWrites> SubmittedRecord(std::uint64_t serial, const WriteRanges& writes, std::shared_ptr<std::atomic<bool>> cpuWork) {
+    auto record = std::make_shared<SubmittedWrites>();
+    record->serial = serial;
+    record->notes = writes.size();
+    record->writes = MergedRanges(writes);
+    record->cpuWork = std::move(cpuWork);
+    return record;
+}
+
+bool BatchCpuWork(std::uint32_t writeBacks, std::uint32_t stores, std::uint32_t labels, std::uint32_t validations) {
+    return writeBacks != 0 || stores != 0 || labels != 0 || validations != 0;
+}
+
+}
+
+void Recorder::markCpuWork(Batch& batch) {
+    if (batch.cpuWork != nullptr) batch.cpuWork->store(true, std::memory_order_release);
+}
+
+void Recorder::publishSettleState() const {
+    if (activeRecorder != this || !UnlockedSettleEnabled()) return;
+    openPendingWrites.store(open != nullptr ? MergedRanges(open->writes) : nullptr, std::memory_order_release);
+    if (timeline == VK_NULL_HANDLE || validationFailure != nullptr) {
+        submittedPendingWrites.store(nullptr, std::memory_order_release);
+        return;
+    }
+    const auto previous = submittedPendingWrites.load(std::memory_order_acquire);
+    const bool same = previous != nullptr && previous->recorder == id && previous->timeline == timeline;
+    auto table = std::make_shared<SubmittedWriteTable>();
+    table->recorder = id;
+    table->device = context.device;
+    table->timeline = timeline;
+    table->progress = &faultBatchProgress;
+    table->wait = same ? previous->wait : context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR");
+    table->read = same ? previous->read : context.Function<PFN_vkGetSemaphoreCounterValueKHR>("vkGetSemaphoreCounterValueKHR");
+    std::size_t reuse = 0;
+    const auto add = [&](const Batch& batch) {
+        if (batch.serial == 0) return;
+        if (batch.validationCount != 0 && table->oldestValidation == 0) table->oldestValidation = batch.serial;
+        if (batch.writes.empty()) return;
+        if (same) {
+            while (reuse < previous->batches.size() && previous->batches[reuse]->serial < batch.serial) ++reuse;
+            if (reuse < previous->batches.size() && previous->batches[reuse]->serial == batch.serial && previous->batches[reuse]->notes == batch.writes.size()) {
+                table->batches.push_back(previous->batches[reuse]);
+                return;
+            }
+        }
+        table->batches.push_back(SubmittedRecord(batch.serial, batch.writes, batch.cpuWork != nullptr ? batch.cpuWork : std::make_shared<std::atomic<bool>>(true)));
+    };
+    std::vector<const Batch*> batches;
+    batches.reserve(inFlight.size() + finishing.size());
+    for (const auto& batch : inFlight) batches.push_back(batch.get());
+    batches.insert(batches.end(), finishing.begin(), finishing.end());
+    std::sort(batches.begin(), batches.end(), [](const Batch* a, const Batch* b) { return a->serial < b->serial; });
+    for (const auto* batch : batches) add(*batch);
+    submittedPendingWrites.store(std::move(table), std::memory_order_release);
+}
+
+void Recorder::publishSubmitted(const Batch& batch) const {
+    if (activeRecorder != this || !UnlockedSettleEnabled()) return;
+    const auto previous = submittedPendingWrites.load(std::memory_order_acquire);
+    if (previous == nullptr || previous->recorder != id || previous->timeline != timeline) {
+        publishSettleState();
+        return;
+    }
+    if (batch.writes.empty() && batch.validationCount == 0) {
+        openPendingWrites.store(nullptr, std::memory_order_release);
+        return;
+    }
+    auto table = std::make_shared<SubmittedWriteTable>(*previous);
+    if (batch.validationCount != 0 && table->oldestValidation == 0) table->oldestValidation = batch.serial;
+    if (!batch.writes.empty()) table->batches.push_back(SubmittedRecord(batch.serial, batch.writes, batch.cpuWork));
+    submittedPendingWrites.store(std::move(table), std::memory_order_release);
+    openPendingWrites.store(nullptr, std::memory_order_release);
+}
+
+void Recorder::noteOpenWrite(std::uint64_t address, std::uint64_t end) const {
+    if (activeRecorder != this || !UnlockedSettleEnabled()) return;
+    if (end <= address) return;
+    const auto previous = openPendingWrites.load(std::memory_order_acquire);
+    if (SnapshotCovers(previous.get(), address, end)) return;
+    auto merged = std::make_shared<WriteRanges>();
+    std::pair range{address, end};
+    if (previous == nullptr) {
+        merged->push_back(range);
+    } else {
+        const auto first = std::partition_point(previous->begin(), previous->end(), [&](const auto& entry) { return entry.second < range.first; });
+        auto last = first;
+        while (last != previous->end() && last->first <= range.second) {
+            range.first = std::min(range.first, last->first);
+            range.second = std::max(range.second, last->second);
+            ++last;
+        }
+        merged->reserve(previous->size() - static_cast<std::size_t>(last - first) + 1);
+        merged->insert(merged->end(), previous->begin(), first);
+        merged->push_back(range);
+        merged->insert(merged->end(), last, previous->end());
+    }
+    openPendingWrites.store(std::move(merged), std::memory_order_release);
+}
+
+void Recorder::noteOpenWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
+    if (activeRecorder != this || !UnlockedSettleEnabled()) return;
+    const auto previous = openPendingWrites.load(std::memory_order_acquire);
+    WriteRanges added;
+    for (const auto& [begin, end] : ranges) {
+        if (end > begin && !SnapshotCovers(previous.get(), begin, end)) added.emplace_back(begin, end);
+    }
+    if (added.empty()) return;
+    if (added.size() == 1) {
+        noteOpenWrite(added.front().first, added.front().second);
+        return;
+    }
+    if (previous != nullptr) added.insert(added.end(), previous->begin(), previous->end());
+    openPendingWrites.store(MergedRanges(std::move(added)), std::memory_order_release);
 }
 
 bool Recorder::overlaps(const Batch& batch, std::uint64_t address, std::uint64_t end) {
@@ -5628,6 +5814,7 @@ bool Recorder::unsignaled(std::uint64_t serial) const {
 void Recorder::AfterCompletions(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool storedOnGpu) {
     Require(open != nullptr || !inFlight.empty(), "no batch to append a completion label to");
     Batch& batch = open != nullptr ? *open : *inFlight.back();
+    if (&batch != open.get()) markCpuWork(batch);
     std::vector<std::byte> copy(bytes.begin(), bytes.end());
     // The store bypasses the flush hook: it runs inside finish() under the mutex, and the hook would
     // find this very range noted (or a later label to it) and sync re-entrantly. Stamped like every
@@ -5673,6 +5860,7 @@ void Recorder::AfterCompletions(std::uint64_t address, std::span<const std::byte
 bool Recorder::AfterRecordedWork(std::function<void()> action) {
     if (Idle()) return false;
     Batch& batch = open != nullptr ? *open : *inFlight.back();
+    if (&batch != open.get()) markCpuWork(batch);
     batch.completions.push_back(std::move(action));
     ++batch.completionLabelCount;
     completionLabels.fetch_add(1, std::memory_order_acq_rel);
@@ -5708,6 +5896,7 @@ void Recorder::NoteWrittenBack(std::uint64_t address, std::size_t bytes) {
             ++batch.completionStoreCount;
             completionStores.fetch_add(1, std::memory_order_acq_rel);
             recorder->markBehindCompletion(batch, label.begin, label.end);
+            markCpuWork(batch);
         }
     };
     if (recorder->open != nullptr) count(*recorder->open);
@@ -5854,6 +6043,8 @@ void Recorder::Submit() {
     const bool holdsQueries = batch->queries != VK_NULL_HANDLE || batch->samples != VK_NULL_HANDLE || !batch->endedSamples.empty() || batch->segments != VK_NULL_HANDLE;
     if (context.queryBatchesNeedFence && batch->fence == VK_NULL_HANDLE && holdsQueries) batch->fence = takeFence();
     DestroyDeferredAtIdle(context);
+    std::shared_ptr<std::atomic<bool>> cpuWork;
+    if (activeRecorder == this && UnlockedSettleEnabled()) cpuWork = std::make_shared<std::atomic<bool>>(BatchCpuWork(batch->writeBackCompletionCount, batch->completionStoreCount, batch->completionLabelCount, batch->validationCount) || !batch->completionLabelRanges.empty());
     const auto submitStart = std::chrono::steady_clock::now();
     batch->submitStarted.store(true, std::memory_order_release);
     faultBatchProgress.NoteAttempted(serial);
@@ -5922,8 +6113,10 @@ void Recorder::Submit() {
         }
         progressWatcher->Submitted(batch->serial);
     }
+    batch->cpuWork = std::move(cpuWork);
     inFlight.push_back(std::move(batch));
     inFlightKeptBytes += inFlight.back()->keptBytes;
+    publishSubmitted(*inFlight.back());
     if (activeRecorder == this) pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
 }
 
@@ -5939,8 +6132,8 @@ std::uint64_t Recorder::OpenBatchSerial() {
 namespace {
 
 // One thread's registration as a timeline waiter (see `unlockedWaiters`): constructed while the
-// caller still holds the mutex (or the device), so a teardown that starts after the mutex is
-// released sees it and keeps the semaphore until the wait returned.
+// caller still holds the mutex (or the device), or before it checks RecorderAlive, so a teardown
+// that starts after the mutex is released sees it and keeps the semaphore until the wait returned.
 struct UnlockedWaiter {
     std::atomic<int>& count;
     explicit UnlockedWaiter(std::uint64_t recorderId) : count(WaitersOf(recorderId)) { count.fetch_add(1, std::memory_order_acq_rel); }
@@ -5979,6 +6172,70 @@ VkResult WaitTimeline(VkDevice device, VkSemaphore timeline, PFN_vkWaitSemaphore
     if (result == VK_SUCCESS && QueueSubmitter::FailedThrough(device, serial)) return VK_ERROR_UNKNOWN;
     if (result == VK_SUCCESS) faultBatchProgress.NoteReached(serial);
     return result;
+}
+
+void ReportSettles() {
+    static std::atomic<std::int64_t> lastReport{std::chrono::steady_clock::now().time_since_epoch().count()};
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    auto last = lastReport.load(std::memory_order_relaxed);
+    if (now - last < std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(10)).count()) return;
+    if (!lastReport.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
+    AgcDriver::ProfilePrint_nid_no_patch("[hooksettle] (10 s) %llu overlapping accesses: %llu settled without the GpuMutex (%llu waited %.1f ms on the timeline), %llu took the locked path\n", static_cast<unsigned long long>(settleCalls.exchange(0)), static_cast<unsigned long long>(settleUnlocked.exchange(0)), static_cast<unsigned long long>(settleWaits.exchange(0)), static_cast<double>(settleWaitedUs.exchange(0)) / 1000.0, static_cast<unsigned long long>(settleLocked.exchange(0)));
+}
+
+bool SettledWithoutLock(std::uint64_t address, std::size_t bytes, bool counted) {
+    if (!SnapshotOverlaps(address, bytes)) return true;
+    const bool profile = counted && DrawProfiled();
+    if (profile) {
+        settleCalls.fetch_add(1, std::memory_order_relaxed);
+        ReportSettles();
+    }
+    const auto locked = [&] {
+        if (profile) settleLocked.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    };
+    if (SnapshotOverlaps(openPendingWrites.load(std::memory_order_acquire).get(), address, bytes)) return locked();
+    const auto faults = validationFaults.load(std::memory_order_acquire);
+    const auto table = submittedPendingWrites.load(std::memory_order_acquire);
+    if (table == nullptr || table->timeline == VK_NULL_HANDLE || table->wait == nullptr) return locked();
+    std::uint64_t target = 0;
+    for (const auto& batch : table->batches) {
+        if (!SnapshotOverlaps(batch->writes.get(), address, bytes)) continue;
+        if (batch->cpuWork->load(std::memory_order_acquire)) return locked();
+        target = std::max(target, batch->serial);
+    }
+    if (target == 0) {
+        if (SnapshotOverlaps(address, bytes)) return locked();
+        if (profile) settleUnlocked.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    if (table->oldestValidation != 0 && table->oldestValidation <= target) return locked();
+    {
+        const UnlockedWaiter waiter{table->recorder};
+        if (!RecorderAlive(table->recorder)) return locked();
+        std::uint64_t reached = 0;
+        if (table->read == nullptr || table->read(table->device, table->timeline, &reached) != VK_SUCCESS || reached < target) {
+            unlockedHookSyncs.fetch_add(1, std::memory_order_relaxed);
+            const auto start = std::chrono::steady_clock::now();
+            const auto result = WaitTimeline(table->device, table->timeline, table->wait, table->read, *table->progress, target);
+            const auto waited = std::chrono::steady_clock::now() - start;
+            AgcDriver::PerformanceTrace::WaitedForGpuWrite(waited);
+            CountThreadWaited(std::chrono::duration<double, std::milli>(waited).count());
+            if (profile) {
+                settleWaits.fetch_add(1, std::memory_order_relaxed);
+                settleWaitedUs.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(waited).count()), std::memory_order_relaxed);
+            }
+            if (result != VK_SUCCESS) return locked();
+            ++hookRealWaits;
+        }
+    }
+    if (validationFaults.load(std::memory_order_acquire) != faults) {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Hook);
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Id() == table->recorder) recorder->SyncThrough(address, bytes);
+    }
+    if (profile) settleUnlocked.fetch_add(1, std::memory_order_relaxed);
+    return true;
 }
 
 }
@@ -6584,6 +6841,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
     batch->validations.clear();
     if (validationFailureHere) {
         if (!validationFailure) validationFailure = validationFailureHere;
+        validationFaults.fetch_add(1, std::memory_order_release);
         removeLabels(*batch);
         batch->completions.clear();
         batch->kept.clear();
