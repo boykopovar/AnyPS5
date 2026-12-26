@@ -311,5 +311,33 @@ int main() {
     Require(combined_out.size() == 2 && combined_out[0] == 4000 && combined_out[1] == 12000,
             "bed and hard-right object mix simultaneously");
 
+    std::int16_t mirrored_sample[1] = {6000};
+    const bool height_modes[] = {false, true};
+    const float spreads[] = {0.0f, 0.5f, 1.0f};
+    for (bool height_aware : height_modes) {
+        for (float spread : spreads) {
+            float left_gain = 0.0f;
+            float left_pan = 0.0f;
+            float right_gain = 0.0f;
+            float right_pan = 0.0f;
+            Audio3dInternal::SpatializeObject(-3.0f, 4.0f, -2.0f, 0.8f, spread, 1.0f,
+                                              height_aware, false, left_gain, left_pan);
+            Audio3dInternal::SpatializeObject(3.0f, 4.0f, -2.0f, 0.8f, spread, 1.0f,
+                                              height_aware, false, right_gain, right_pan);
+            Require(std::fabs(left_gain - right_gain) < 1e-4f && std::fabs(left_pan + right_pan) < 1e-4f,
+                    "mirrored positions preserve gain and negate pan");
+            Audio3dInternal::Source left_source{mirrored_sample, 1, 1, false, left_gain, left_pan};
+            Audio3dInternal::Source right_source{mirrored_sample, 1, 1, false, right_gain, right_pan};
+            std::vector<std::int16_t> left_mix;
+            std::vector<std::int16_t> right_mix;
+            Audio3dInternal::MixFrame(&left_source, 1, 1, left_mix);
+            Audio3dInternal::MixFrame(&right_source, 1, 1, right_mix);
+            Require(left_mix.size() == 2 && right_mix.size() == 2
+                    && std::abs(left_mix[0] - right_mix[1]) <= 1
+                    && std::abs(left_mix[1] - right_mix[0]) <= 1,
+                    "mirrored positions exchange stereo output within one quantization unit");
+        }
+    }
+
     return 0;
 }
