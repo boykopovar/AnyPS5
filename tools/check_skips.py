@@ -33,7 +33,7 @@ WINDOWS_PREFIX = "agc"
 
 NO_RESERVED_CORE = "this host reserves no committer core"
 
-LIBRARY_ORACLE_TESTS = tuple(f"library_oracle_{family}" for family in ("kernel", "kernelx", "libc", "posix", "rtc"))
+LIBRARY_ORACLE_TESTS = tuple(f"library_oracle_{family}" for family in ("agc", "agcbuild", "kernel", "kernelx", "libc", "nethttp", "posix", "rtc", "userservice"))
 LIBRARY_ORACLE_OFFLINE = r"skipped, the \w+ measurements are not cached and could not be downloaded: .+"
 
 ENVIRONMENT_LOADER_RETENTION = "environment binding: skipped unload checks because the platform loader retained libkernel; fallback detachment was not verified"

@@ -25,6 +25,12 @@ struct TessellationCapture {
     std::shared_ptr<Buffer> items;
 };
 
+enum class DepthBiasUnits : std::uint8_t {
+    Target,
+    Unorm16,
+    Float
+};
+
 enum class ShaderPath {
     Vertex,
     Geometry,
@@ -178,6 +184,7 @@ struct State {
     float maxDepthBounds = 1.0f;
     bool depthBias = false;
     float depthBiasConstant = 0.0f;
+    DepthBiasUnits depthBiasUnits = DepthBiasUnits::Target;
     float depthBiasSlope = 0.0f;
     float depthBiasClamp = 0.0f;
     bool depthBiasPerFace = false;
@@ -187,6 +194,7 @@ struct State {
     VkStencilOpState stencilFront{};
     VkStencilOpState stencilBack{};
     std::optional<std::uint32_t> stencilReplayReference;
+    bool countsSamples = true;
     ColorTarget color;
     std::vector<ColorTarget> colors;
     std::vector<VkPipelineColorBlendAttachmentState> blends;
@@ -411,7 +419,7 @@ struct DrawKeyRange {
     std::uint32_t count;
 };
 inline constexpr std::array<DrawKeyRange, 54> DrawKeyRegisters{{
-    {RegisterBank::Context, 0x000, 1}, {RegisterBank::Context, 0x002, 2}, {RegisterBank::Context, 0x005, 1}, {RegisterBank::Context, 0x007, 7}, {RegisterBank::Context, 0x010, 8}, {RegisterBank::Context, 0x01a, 5},
+    {RegisterBank::Context, 0x000, 2}, {RegisterBank::Context, 0x002, 2}, {RegisterBank::Context, 0x005, 1}, {RegisterBank::Context, 0x007, 7}, {RegisterBank::Context, 0x010, 8}, {RegisterBank::Context, 0x01a, 5},
     {RegisterBank::Context, 0x080, 4}, {RegisterBank::Context, 0x08c, 4}, {RegisterBank::Context, 0x090, 2}, {RegisterBank::Context, 0x094, 0x20}, {RegisterBank::Context, 0x0b4, 0x20}, {RegisterBank::Context, 0x105, 4}, {RegisterBank::Context, 0x10b, 3}, {RegisterBank::Context, 0x10f, 0x60},
     // SPI_PS_INPUT_CNTL_0..31, SPI_PS_INPUT_ENA/ADDR, SPI_PS_IN_CONTROL .. SPI_BARYC_CNTL, SPI_SHADER_POS/Z/COL_FORMAT,
     // CB_BLEND0..7_CONTROL, GE_MAX_OUTPUT_PER_SUBGROUP.
