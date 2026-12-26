@@ -71,7 +71,7 @@ struct AprFile {
     bool cacheHandle = false;
     AppArchiveNode node{};
     mutable std::mutex eligibilityLock;
-    mutable std::atomic<std::uint64_t> checkedGeneration{0};
+    mutable std::atomic<std::uint64_t> checkedGeneration{std::numeric_limits<std::uint64_t>::max()};
     mutable std::atomic<bool> checkedEligible{false};
 };
 
@@ -284,7 +284,7 @@ bool _resolve(const char* guestPath, std::uint32_t* id, std::uint64_t* size) {
             return false;
         }
     }
-    const bool cacheHandle = !archived && _isReadOnlyAppContent(guestPath, hostPath);
+    const bool cacheHandle = !archived && listed;
     std::lock_guard lock(g_filesLock);
     const auto key = hostPath.string();
     auto found = g_idsByPath.find(key);
@@ -298,8 +298,6 @@ bool _resolve(const char* guestPath, std::uint32_t* id, std::uint64_t* size) {
         entry->archived = archived;
         entry->cacheHandle = cacheHandle;
         entry->node = node;
-        entry->checkedGeneration.store(aliasGeneration, std::memory_order_relaxed);
-        entry->checkedEligible.store(cacheHandle, std::memory_order_relaxed);
         found = g_idsByPath.emplace(key, static_cast<std::uint32_t>(g_files.size())).first;
         g_files.push_back(std::move(entry));
     } else {
@@ -316,8 +314,6 @@ bool _resolve(const char* guestPath, std::uint32_t* id, std::uint64_t* size) {
             updated->archived = archived;
             updated->cacheHandle = cacheHandle;
             updated->node = node;
-            updated->checkedGeneration.store(aliasGeneration, std::memory_order_relaxed);
-            updated->checkedEligible.store(cacheHandle, std::memory_order_relaxed);
             current = std::move(updated);
         }
     }
