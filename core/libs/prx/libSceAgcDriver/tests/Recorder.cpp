@@ -5919,7 +5919,7 @@ bool bdaStagingTests(const Device& device, Recorder& recorder) {
 void passShadowAliasTest(const Context& context, Recorder& recorder, std::uint64_t element, std::uint64_t alias, std::size_t bytes);
 #endif
 
-bool carriedShadowTests(const Device& device, Recorder& recorder) {
+bool carriedShadowTests(const Device& device, Recorder& recorder, bool deferred = false) {
     const auto& context = device.GetContext();
     if (context.hostImportAlignment == 0) {
         std::cout << "skipped, host imports unavailable: carried shadows not tested\n";
@@ -5976,11 +5976,13 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
             context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, view.buffer, readback->Handle(), 1u, &copy);
             RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
         }
-        memory.RecordCopyBacks(target);
+        if (deferred) memory.MarkStagedWrites();
+        else memory.RecordCopyBacks(target);
         target.NotePendingWrites(memory.Writes());
         if (!reach.empty()) target.NotePendingWrites(reach);
-        memory.MarkDirectWrites(target);
-        memory.NoteCarriedShadows(target, reach);
+        memory.MarkDirectWrites(target, deferred);
+        memory.NoteCarriedShadows(target, reach, deferred);
+        if (deferred) memory.RecordCopyBacks(target);
     };
     const auto use = [&](Recorder& target, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {}) { useAt(target, element, reach); };
     [[maybe_unused]] const auto writeWhite = [&](const std::shared_ptr<StorageTexture>& image) {
@@ -6006,6 +6008,30 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
         kept.clear();
         return carried;
     };
+    const auto storeAfterCarry = [&](std::byte* written) {
+        ClearResidentRanges(context.device);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        use(recorder);
+        use(recorder);
+        auto& carried = *kept.emplace_back(std::make_unique<GuestBufferMemory>(context));
+        carried.AllowDeviceStaging();
+        carried.AddWritable(element, elementBytes, false, true);
+        const auto before = GuestBufferMemory::CarriedShadowCopies();
+        carried.Upload(false);
+        Require(GuestBufferMemory::CarriedShadowCopies() == before + 1, "the race fixture did not take a carried shadow");
+        std::memset(written + 8192, 0x11, 4096);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        AgcDriver::GuestMemory::CollectWritesUncached(reinterpret_cast<std::uint64_t>(written) + 8192, 4096);
+        carried.RecordCopyBacks(recorder);
+        recorder.NotePendingWrites(carried.Writes());
+        carried.MarkDirectWrites(recorder);
+        carried.NoteCarriedShadows(recorder, {});
+        const auto beforeRetry = GuestBufferMemory::CarriedShadowCopies();
+        use(recorder);
+        Require(GuestBufferMemory::CarriedShadowCopies() == beforeRetry, "publication hid a guest write made after carry acceptance");
+        recorder.Sync();
+        kept.clear();
+    };
     AgcDriver::GuestMemory::BumpCollectEpoch();
     static_cast<void>(AgcDriver::GuestMemory::CollectWrites(element, elementBytes));
     use(recorder);
@@ -6022,6 +6048,7 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
     Require(GuestBufferMemory::CarriedShadowCopies() == beforeWrite, "a staged region the CPU wrote since its last use was copied in from that use's device shadow");
     recorder.Sync();
     kept.clear();
+    storeAfterCarry(reinterpret_cast<std::byte*>(element));
     if (void* view = AllocateWatched(elementBytes, 65536); view != nullptr) {
         if (GuestWriteWatch::GuestWriteWatchAlias_nid_postfix(reinterpret_cast<void*>(element), view, elementBytes)) {
             AgcDriver::GuestMemory::BumpCollectEpoch();
@@ -6135,29 +6162,7 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
                 }
 
             }
-            {
-                AgcDriver::GuestMemory::BumpCollectEpoch();
-                use(recorder);
-                use(recorder);
-                auto& carried = *kept.emplace_back(std::make_unique<GuestBufferMemory>(context));
-                carried.AllowDeviceStaging();
-                carried.AddWritable(element, elementBytes, false, true);
-                const auto before = GuestBufferMemory::CarriedShadowCopies();
-                carried.Upload(false);
-                Require(GuestBufferMemory::CarriedShadowCopies() == before + 1, "the race fixture did not take a carried shadow");
-                std::memset(static_cast<std::byte*>(view) + 8192, 0x73, 4096);
-                AgcDriver::GuestMemory::BumpCollectEpoch();
-                AgcDriver::GuestMemory::CollectWritesUncached(viewAddress + 8192, 4096);
-                carried.RecordCopyBacks(recorder);
-                recorder.NotePendingWrites(carried.Writes());
-                carried.MarkDirectWrites(recorder);
-                carried.NoteCarriedShadows(recorder, {});
-                const auto beforeRetry = GuestBufferMemory::CarriedShadowCopies();
-                use(recorder);
-                Require(GuestBufferMemory::CarriedShadowCopies() == beforeRetry, "publication hid a guest write made after carry acceptance");
-                recorder.Sync();
-                kept.clear();
-            }
+            storeAfterCarry(static_cast<std::byte*>(view));
             if (void* third = AllocateWatched(elementBytes, 65536); third != nullptr) {
                 Require(GuestWriteWatch::GuestWriteWatchAlias_nid_postfix(view, third, elementBytes), "cannot link the third guest view to the second");
                 Require(carriedAfter([] {}), "a staged region with a chain of guest views was not carried with nothing written");
@@ -24332,6 +24337,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--imported-epoch-reuse-only") {
             if (!importedEpochReuseTests(device, recorder)) return 77;
             std::cout << "imported epoch reuse tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--carried-shadow-deferred-only") {
+            if (!carriedShadowTests(device, recorder, true)) return 77;
+            std::cout << "carried shadow tests with deferred copy-backs passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--resident-pending-writer-only") {
