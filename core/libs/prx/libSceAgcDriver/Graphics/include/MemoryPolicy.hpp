@@ -32,6 +32,7 @@ struct MemoryPolicy {
     bool drawInputsInPlace = true;
     std::size_t drawInputsInPlaceBelow = 0;
     bool readTrapsOverHostPointerImports = false;
+    std::uint64_t writtenShadowMin = std::uint64_t{16} << 10u;
     std::uint64_t writtenShadowMax = std::uint64_t{2} << 20u;
     std::uint64_t sweptShadowMax = std::uint64_t{16} << 20u;
     bool stridedWritesSwept = false;
@@ -99,6 +100,8 @@ inline MemoryPolicy ChooseMemoryPolicy(const MemoryDevice& device, EnvironmentLo
         policy.drawInputsInPlaceBelow = noneInPlace ? 0 : below != nullptr ? static_cast<std::size_t>(std::strtoull(below, nullptr, 10)) : copied ? 1024 : 0;
         policy.readTrapsOverHostPointerImports = device.driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
     }
+    const char* writtenMinKib = getenv("APS5_WRITTEN_SHADOW_MIN_KIB");
+    policy.writtenShadowMin = writtenMinKib != nullptr ? std::uint64_t{std::strtoull(writtenMinKib, nullptr, 10)} << 10u : discrete ? std::uint64_t{1} << 10u : std::uint64_t{16} << 10u;
     const char* writtenKib = getenv("APS5_WRITTEN_SHADOW_MAX_KIB");
     const std::uint64_t writtenSetting = writtenKib != nullptr ? std::strtoull(writtenKib, nullptr, 10) << 10u : 0;
     policy.writtenShadowMax = writtenSetting != 0 ? writtenSetting : discrete ? std::uint64_t{8} << 20u : std::uint64_t{2} << 20u;

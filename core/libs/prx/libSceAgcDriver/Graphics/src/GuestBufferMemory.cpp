@@ -7850,8 +7850,8 @@ VkBufferUsageFlags gpuCopyUsage(const Context& context, bool addressable) {
 // that is not 4-byte aligned and without a shadow copy; the staging window keeps the exposure to
 // the elements named on the [buffers] staging line and APS5_TRACE_STAGING.
 // APS5_NO_WRITTEN_SHADOW=1 and APS5_NO_ATOMIC_STAGING=1 bind those elements in place as before;
-// APS5_WRITTEN_SHADOW_MIN_KIB / APS5_WRITTEN_SHADOW_MAX_KIB (16 / 2048, 8192 on a discrete GPU) bound
-// the written window: on an integrated GPU a kernel streaming once through a large buffer (the
+// APS5_WRITTEN_SHADOW_MIN_KIB / APS5_WRITTEN_SHADOW_MAX_KIB (16 / 2048, 1 / 8192 on a discrete GPU)
+// bound the written window: on an integrated GPU a kernel streaming once through a large buffer (the
 // engine's memcpy kernel over 4-8 MiB video frames) would only gain the two copies, while on a
 // discrete GPU its stores into the host import cross the bus and cost more than the copies, so the
 // window takes those elements there. APS5_ATOMIC_STAGE_MAX_KIB (1024) bounds the atomic one.
@@ -7868,11 +7868,6 @@ bool atomicStagingEnabled() {
 std::uint64_t kibSetting(const char* name, std::uint64_t defaultKib) {
     const char* value = std::getenv(name);
     return (value != nullptr ? std::strtoull(value, nullptr, 10) : defaultKib) << 10u;
-}
-
-std::uint64_t writtenShadowMin() {
-    static const std::uint64_t bytes = kibSetting("APS5_WRITTEN_SHADOW_MIN_KIB", 16);
-    return bytes;
 }
 
 std::uint64_t atomicStageMax() {
@@ -8490,7 +8485,7 @@ GuestBufferMemory::StagingWindow GuestBufferMemory::stagingWindow(const Region& 
     const auto bytes = region.end - region.begin;
     if (!WritesOverlap(region.begin, static_cast<std::size_t>(bytes))) return StagingWindow::None;
     if (region.atomic && atomicStagingEnabled() && bytes <= atomicStageMax()) return StagingWindow::Shadow;
-    if (!writtenShadowEnabled() || bytes < writtenShadowMin()) return StagingWindow::None;
+    if (!writtenShadowEnabled() || bytes < context.memoryPolicy.writtenShadowMin) return StagingWindow::None;
     if (bytes <= (region.swept ? context.memoryPolicy.sweptShadowMax : context.memoryPolicy.writtenShadowMax)) return StagingWindow::Shadow;
     return context.memoryPolicy.residentOnlyStaging && !region.swept && !region.overlay && bytes >= ResidentMinBytes && bytes <= residentWrittenMax() && changedCopyBacks(context) && region.begin % 4u == 0 ? StagingWindow::ResidentOnly : StagingWindow::None;
 }

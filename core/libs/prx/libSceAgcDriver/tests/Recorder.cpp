@@ -562,6 +562,7 @@ public:
                 context.hostImportAlignment = hostProperties.minImportedHostPointerAlignment;
                 const auto chosen = AgcDriver::Graphics::ChooseMemoryPolicy({.driver = driverProperties.driverID, .type = properties.properties.deviceType});
                 context.memoryPolicy.deviceClass = chosen.deviceClass;
+                context.memoryPolicy.writtenShadowMin = chosen.writtenShadowMin;
                 context.memoryPolicy.writtenShadowMax = chosen.writtenShadowMax;
                 context.memoryPolicy.sweptShadowMax = chosen.sweptShadowMax;
                 context.memoryPolicy.stridedWritesSwept = chosen.stridedWritesSwept;
@@ -1080,6 +1081,7 @@ void WaitUntilSignaled(TDescribe describe, const char* what) {
 void copiedDirectOrderingTests(const Device& device, Recorder& recorder) {
     auto context = device.GetContext();
     context.nullDescriptors = device.NullDescriptors();
+    context.memoryPolicy.writtenShadowMin = 16u << 10u;
     if (context.hostImportAlignment == 0 || !context.nullDescriptors || !AgcDriver::GuestMemory::WriteWatched()) {
         std::cout << "Host imports, null descriptors or write watching unavailable: copied/direct ordering test skipped\n";
         return;
@@ -6835,11 +6837,12 @@ bool residentPendingWriterTests(const Device& device, Recorder& recorder) {
     return true;
 }
 
-enum class ResidentOnlyCase { Promoted, Refused, Small, Snapshot };
+enum class ResidentOnlyCase { Promoted, Refused, Small, Snapshot, Minimum };
 
 bool residentOnlyStagingTests(const Device& device, Recorder& recorder, ResidentOnlyCase tested) {
     const bool refused = tested == ResidentOnlyCase::Refused;
-    const bool small = tested == ResidentOnlyCase::Small;
+    const bool minimum = tested == ResidentOnlyCase::Minimum;
+    const bool small = tested == ResidentOnlyCase::Small || minimum;
     const auto& context = device.GetContext();
     if (context.hostImportAlignment == 0) {
         std::cout << "host imports unavailable: resident-only staging not tested\n";
@@ -6891,9 +6894,7 @@ bool residentOnlyStagingTests(const Device& device, Recorder& recorder, Resident
     const auto withStagingOf = [&](VkPhysicalDeviceType type) {
         auto gpu = context;
         const auto chosen = ChooseMemoryPolicy({.type = type});
-        gpu.memoryPolicy.writtenShadowMax = chosen.writtenShadowMax;
-        gpu.memoryPolicy.sweptShadowMax = chosen.sweptShadowMax;
-        gpu.memoryPolicy.residentOnlyStaging = chosen.residentOnlyStaging;
+        gpu.memoryPolicy = chosen;
         return gpu;
     };
     const auto discrete = withStagingOf(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
@@ -6902,11 +6903,11 @@ bool residentOnlyStagingTests(const Device& device, Recorder& recorder, Resident
     const std::size_t elementBytes = small ? 32u << 10u : 12u << 20u;
     constexpr std::uint32_t promoteAfter = 8;
     std::vector<std::unique_ptr<GuestBufferMemory>> kept;
-    const auto build = [&](const Context& gpu) -> GuestBufferMemory& {
+    const auto build = [&](const Context& gpu, std::size_t written = 0) -> GuestBufferMemory& {
         auto& memory = *kept.emplace_back(std::make_unique<GuestBufferMemory>(gpu));
         memory.AllowDeviceStaging();
         if (RuntimeSwitches::Set(RuntimeSwitch::PassStaging)) memory.AllowPassStaging();
-        memory.AddWritable(element, elementBytes, false, false);
+        memory.AddWritable(element, written != 0 ? written : elementBytes, false, false);
         memory.Upload(false);
         return memory;
     };
@@ -6935,6 +6936,21 @@ bool residentOnlyStagingTests(const Device& device, Recorder& recorder, Resident
     const auto grew = [](std::uint64_t before, std::uint64_t after) { return after >= before ? after - before : after; };
 
     ClearResidentRanges(context.device);
+    if (minimum) {
+        const auto direct = [&](const Context& gpu, std::size_t written) {
+            auto& memory = build(gpu, written);
+            const bool found = !memory.InPlaceReads().empty();
+            finish(memory);
+            return found;
+        };
+        Require(!direct(discrete, 1024), "a written 1 KiB element was bound in place on a discrete GPU");
+        Require(!direct(discrete, 8192), "a written 8 KiB element was bound in place on a discrete GPU");
+        Require(direct(discrete, 512), "a written 512 byte element was staged on a discrete GPU");
+        Require(direct(integrated, 8192), "a written 8 KiB element was staged on an integrated GPU");
+        Require(!direct(integrated, 16384), "a written 16 KiB element was bound in place on an integrated GPU");
+        Require(unchanged(), "staged builds without a dispatch changed the guest bytes");
+        return true;
+    }
     if (small) {
         auto& cached = build(discrete);
         Require(inPlace(cached), "a 32 KiB element above a 16 KiB written staging window was staged on a discrete GPU");
@@ -24339,8 +24355,8 @@ int main(int argc, char** argv) {
             std::cout << "resident pending writer tests passed\n";
             return 0;
         }
-        if (argc == 2 && (std::string_view(argv[1]) == "--resident-only-staging-only" || std::string_view(argv[1]) == "--resident-only-staging-refused-only" || std::string_view(argv[1]) == "--resident-only-staging-small-only" || std::string_view(argv[1]) == "--resident-only-staging-snapshot-only")) {
-            const auto tested = std::string_view(argv[1]) == "--resident-only-staging-refused-only" ? ResidentOnlyCase::Refused : std::string_view(argv[1]) == "--resident-only-staging-small-only" ? ResidentOnlyCase::Small : std::string_view(argv[1]) == "--resident-only-staging-snapshot-only" ? ResidentOnlyCase::Snapshot : ResidentOnlyCase::Promoted;
+        if (argc == 2 && (std::string_view(argv[1]) == "--resident-only-staging-only" || std::string_view(argv[1]) == "--resident-only-staging-refused-only" || std::string_view(argv[1]) == "--resident-only-staging-small-only" || std::string_view(argv[1]) == "--resident-only-staging-snapshot-only" || std::string_view(argv[1]) == "--written-staging-minimum-only")) {
+            const auto tested = std::string_view(argv[1]) == "--resident-only-staging-refused-only" ? ResidentOnlyCase::Refused : std::string_view(argv[1]) == "--resident-only-staging-small-only" ? ResidentOnlyCase::Small : std::string_view(argv[1]) == "--resident-only-staging-snapshot-only" ? ResidentOnlyCase::Snapshot : std::string_view(argv[1]) == "--written-staging-minimum-only" ? ResidentOnlyCase::Minimum : ResidentOnlyCase::Promoted;
             if (!residentOnlyStagingTests(device, recorder, tested)) return 77;
             std::cout << "resident-only staging tests passed\n";
             return 0;

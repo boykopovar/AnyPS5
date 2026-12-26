@@ -188,6 +188,7 @@ The decisions:
 | `drawInputsInPlace` | true, except NVIDIA's proprietary driver: false | true, except NVIDIA's proprietary driver and AMD's Windows driver: false | true, except NVIDIA's proprietary driver: false | `APS5_NO_DRAW_INPUTS_IN_PLACE` (false, wins), `APS5_DRAW_INPUTS_IN_PLACE` (true) |
 | `drawInputsInPlaceBelow` | 0, 1024 where draw inputs are copied | 0, 1024 where draw inputs are copied | 0, 1024 where draw inputs are copied | `APS5_DRAW_INPUTS_IN_PLACE_BELOW`; 0 with `APS5_NO_DRAW_INPUTS_IN_PLACE` |
 | `readTrapsOverHostPointerImports` | NVIDIA's proprietary driver | NVIDIA's proprietary driver | NVIDIA's proprietary driver | none |
+| `writtenShadowMin` (`stagingWindow`) | 16 KiB | 1 KiB | 16 KiB | `APS5_WRITTEN_SHADOW_MIN_KIB` |
 | `writtenShadowMax` (`stagingWanted`) | 2 MiB | 8 MiB | 2 MiB | `APS5_WRITTEN_SHADOW_MAX_KIB` (non-zero) |
 | `sweptShadowMax` | 16 MiB | 256 MiB | 16 MiB | at least `writtenShadowMax` |
 | `stridedWritesSwept` (`ShaderResources.cpp`) | false | true | false | none |
