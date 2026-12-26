@@ -13,6 +13,7 @@
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "Optimization/ResourceProgram.hpp"
+#include "Optimization/ShaderInfoCollector.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include "Optimization/SrtWalker.hpp"
 #include "Optimization/SrtWalker/SrtDescriptorEvaluation.hpp"
@@ -7056,6 +7057,28 @@ void verifyImageTables() {
 #if ANYPS5_ENABLE_SPIRV_TOOLS
     static_cast<void>(ValidateAndOptimizeSpirv(result.spirv.Words(), request.target.vulkanVersion, request.target.spirvVersion));
 #endif
+    {
+        auto bindlessRequest = request;
+        bindlessRequest.target.bindlessImages = true;
+        const bool layoutOnly = std::getenv("APS5_NO_BINDLESS_UNREAD_TABLES") == nullptr;
+        const auto bindlessBefore = ResourceMaterializer::TableReuse();
+        const auto bindless = CompileTable(bindlessRequest);
+        const auto bindlessAfter = ResourceMaterializer::TableReuse();
+        const auto& bindlessTables = bindless.capture->snapshot.tables;
+        const auto& bindlessColumn = bindlessTables.tables.at(0);
+        require(bindless.result->bindlessHeap && bindlessTables.layoutOnly == layoutOnly, "image tables: a linear buffer-backed bindless table did not keep only its layout");
+        require(bindlessColumn.keys == 4u && bindlessColumn.codes.size() == 4u && bindlessColumn.codes[2] == Abi::PoisonCode(static_cast<std::uint32_t>(Abi::PoisonReason::OutsideDomain)) && (bindlessColumn.codes[0] & Abi::PoisonFlag) == 0u && (bindlessColumn.codes[1] & Abi::PoisonFlag) == 0u && (bindlessColumn.codes[3] & Abi::PoisonFlag) == 0u, "image tables: the linear buffer-backed bindless layout codes are wrong");
+        require(layoutOnly == (bindlessAfter.wordsRead == bindlessBefore.wordsRead), "image tables: the linear buffer-backed bindless table read descriptor words");
+        require(bindless.result->bindlessTables.size() == 2u && bindless.result->bindlessTables[0].base == static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(heap.data())) && bindless.result->bindlessTables[0].records == 2u && bindless.result->bindlessTables[0].stride == 32u && bindless.result->bindlessTables[1].base == static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(heap.data() + 3u)) && bindless.result->bindlessTables[1].records == 1u && bindless.result->bindlessTables[1].stride == 32u, "image tables: the linear buffer-backed bindless registration is wrong");
+        require(bindless.result->imageTableRanges == result.imageTableRanges, "image tables: the linear buffer-backed bindless layout lost the table ranges");
+        require(TableBinding(*bindless.result, DescriptorRole::ImageTable) == nullptr && TableBinding(*bindless.result, DescriptorRole::ImageTableMap) == nullptr, "image tables: the linear buffer-backed bindless module kept legacy table bindings");
+        require(layoutOnly == !TableCovered(bindless.regions, heap[0].data(), 32u) && layoutOnly == !TableCovered(bindless.regions, heap[1].data(), 32u) && layoutOnly == !TableCovered(bindless.regions, heap[3].data(), 32u), "image tables: the linear buffer-backed bindless layout captured descriptor words");
+        require((bindlessAfter.resolutions + bindlessAfter.resolutionsShared != bindlessBefore.resolutions + bindlessBefore.resolutionsShared) == (std::getenv("APS5_RESOLVE_UNBOUND_IMAGE_TABLES") != nullptr), "image tables: the linear buffer-backed bindless module resolved the legacy table map");
+        const auto bindlessAgain = CompileTable(bindlessRequest);
+        const auto bindlessAgainAfter = ResourceMaterializer::TableReuse();
+        require(layoutOnly == (bindlessAgainAfter.layoutShared > bindlessAfter.layoutShared) && layoutOnly == (bindlessAgainAfter.wordsRead == bindlessAfter.wordsRead), "image tables: a narrowed linear buffer-backed bindless capture reused or read descriptor words unexpectedly");
+        require(bindlessAgain.result->imageTableRanges == bindless.result->imageTableRanges && bindlessAgain.result->bindlessTables.size() == bindless.result->bindlessTables.size(), "image tables: the narrowed linear bindless layout changed its ranges or registrations");
+    }
 
     const auto split = CompileTable(TableRequest(TableMaterialCode, userData, 64u));
     const auto splitScan = ScanTableSpirv(split.result->spirv.Words());
@@ -8387,6 +8410,21 @@ void verifyPointerImageTable() {
         const auto layoutCapture = CaptureTable(wideBindless);
         require(layoutCapture->snapshot.tables.layoutOnly, "pointer image table: an unbounded bindless pointer table kept its words");
         expectFailure([&] { static_cast<void>(Recompile(wide, *layoutCapture)); }, "keeps only the layout of a bindless image table", "pointer image table: a layout-only capture was replayed by a request without bindless lowering");
+        auto boundedBindless = masked;
+        boundedBindless.target.bindlessImages = true;
+        const auto boundedBefore = ResourceMaterializer::TableReuse();
+        const auto boundedLayout = CompileTable(boundedBindless);
+        const auto boundedAfter = ResourceMaterializer::TableReuse();
+        require(boundedLayout.capture->snapshot.tables.layoutOnly && boundedLayout.result->bindlessHeap, "pointer image table: a bounded bindless pointer table kept its words");
+        require(boundedAfter.wordsRead == boundedBefore.wordsRead, "pointer image table: the bounded bindless pointer table read descriptor words");
+        require(boundedLayout.result->bindlessTables.size() == 1u && boundedLayout.result->bindlessTables[0].base == base + Palette && boundedLayout.result->bindlessTables[0].records == Entries && boundedLayout.result->bindlessTables[0].stride == 32u, "pointer image table: the bounded bindless registration is wrong");
+        require(boundedLayout.result->imageTableRanges == tables.ranges, "pointer image table: the bounded bindless layout lost the table range");
+        require(TableBinding(*boundedLayout.result, DescriptorRole::ImageTable) == nullptr && TableBinding(*boundedLayout.result, DescriptorRole::ImageTableMap) == nullptr, "pointer image table: the bounded bindless module kept legacy table bindings");
+        require((boundedAfter.resolutions + boundedAfter.resolutionsShared != boundedBefore.resolutions + boundedBefore.resolutionsShared) == (std::getenv("APS5_RESOLVE_UNBOUND_IMAGE_TABLES") != nullptr), "pointer image table: the bounded bindless module resolved the legacy table map");
+        const auto boundedAgain = CompileTable(boundedBindless);
+        const auto boundedAgainAfter = ResourceMaterializer::TableReuse();
+        require(boundedAgainAfter.layoutShared > boundedAfter.layoutShared && boundedAgainAfter.wordsRead == boundedAfter.wordsRead && boundedAgain.capture->snapshot.tables.layoutOnly, "pointer image table: a repeated bounded bindless capture did not reuse its layout");
+        require(boundedAgain.result->bindlessTables.size() == boundedLayout.result->bindlessTables.size() && boundedAgain.result->bindlessTables[0].base == boundedLayout.result->bindlessTables[0].base && boundedAgain.result->bindlessTables[0].records == boundedLayout.result->bindlessTables[0].records && boundedAgain.result->bindlessTables[0].stride == boundedLayout.result->bindlessTables[0].stride, "pointer image table: the reused bounded bindless layout changed the registration");
     }
 
     auto narrowCode = maskedCode;
@@ -8404,6 +8442,23 @@ void verifyPointerImageTable() {
     require(!TableTouched(narrowTable.regions, root + (Palette + 32u) / 4u, 32u) && !TableTouched(narrowTable.regions, root + Committed / 4u, Reserved - Committed), "pointer image table: a record outside the key domain was read");
     const std::vector<std::pair<std::uint64_t, std::uint64_t>> narrowReads{{base + Palette, 32u}, {base + Palette + 2u * 32u, 32u}, {base + Palette + 255u * 32u, 32u}, {base + Palette + 0x102u * 32u, 32u}};
     require(narrowSnapshot.readRanges == narrowReads && narrowTable.result->imageTableReadRanges.size() == 1u && narrowTable.result->imageTableReadRanges[0] == narrowReads, "pointer image table: consumed ranges include skipped keys or the key-domain buffer");
+    if (std::getenv("APS5_NO_BINDLESS_UNREAD_TABLES") == nullptr) {
+        auto narrowBindless = narrow;
+        narrowBindless.target.bindlessImages = true;
+        const auto narrowBefore = ResourceMaterializer::TableReuse();
+        const auto narrowLayout = CompileTable(narrowBindless);
+        const auto narrowAfter = ResourceMaterializer::TableReuse();
+        const auto& layoutColumn = narrowLayout.capture->snapshot.tables.tables.at(0);
+        require(narrowLayout.capture->snapshot.tables.layoutOnly && narrowLayout.result->bindlessHeap, "pointer image table: a narrowed bindless pointer table kept its words");
+        require(narrowAfter.wordsRead == narrowBefore.wordsRead, "pointer image table: the narrowed bindless pointer table read descriptor words");
+        require(layoutColumn.keys == Abi::MaxKeys && layoutColumn.codes.size() == Abi::MaxKeys && layoutColumn.codes[1] == outsideDomain && layoutColumn.codes[4] == outsideDomain && layoutColumn.codes.back() == outsideDomain, "pointer image table: the narrowed bindless layout lost its OutsideDomain poison");
+        require((layoutColumn.codes[0] & Abi::PoisonFlag) == 0u && (layoutColumn.codes[2] & Abi::PoisonFlag) == 0u && (layoutColumn.codes[255] & Abi::PoisonFlag) == 0u && (layoutColumn.codes[0x102] & Abi::PoisonFlag) == 0u, "pointer image table: the narrowed bindless layout poisoned a key-domain record");
+        require(narrowLayout.result->imageTableRanges == narrowTable.result->imageTableRanges, "pointer image table: the narrowed bindless layout lost the table ranges");
+        require(TableBinding(*narrowLayout.result, DescriptorRole::ImageTable) == nullptr && TableBinding(*narrowLayout.result, DescriptorRole::ImageTableMap) == nullptr, "pointer image table: the narrowed bindless module kept legacy table bindings");
+        require(!TableTouched(narrowLayout.regions, root + (Palette + 32u) / 4u, 32u), "pointer image table: the narrowed bindless layout captured a record outside the key domain");
+        require(narrowLayout.result->bindlessTables.size() == 4u && narrowLayout.result->bindlessTables[0].records == 1u && narrowLayout.result->bindlessTables[0].stride == 32u, "pointer image table: the narrowed bindless registration is wrong");
+        require((narrowAfter.resolutions + narrowAfter.resolutionsShared != narrowBefore.resolutions + narrowBefore.resolutionsShared) == (std::getenv("APS5_RESOLVE_UNBOUND_IMAGE_TABLES") != nullptr), "pointer image table: the narrowed bindless module resolved the legacy table map");
+    }
 
     auto phiCode = maskedCode;
     phiCode.erase(phiCode.begin() + 8, phiCode.begin() + 10);
@@ -9131,6 +9186,26 @@ void verifyBindlessHeapLowering() {
     const auto& reg = bindless.result->bindlessTables[0];
     require(reg.base == static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(heap.data())) && reg.records == 4u && reg.stride == 32u, "bindless heap lowering: bindless table registration base, records or stride is wrong");
     require(!reg.uses.empty() && ResourceMaterializer::FindBindlessInterface(reg.uses.Values().front().interfaceId) != nullptr, "bindless heap lowering: bindless table use interfaceId is missing or unregistered");
+    {
+        auto program = PrepareResourceProgram(bindlessRequest);
+        ResourceMaterializer{}.ApplyStaticInterface(program, false);
+        ShaderComputeInputInfo compute{};
+        compute.threadsNum[0] = 64u;
+        compute.threadsNum[1] = 1u;
+        compute.threadsNum[2] = 1u;
+        const ShaderStageInputInfo inputInfo{nullptr, nullptr, &compute};
+        ShaderInfoCollector{}.Collect(program, inputInfo);
+        require(ResourceMaterializer::AllBindlessImageTables(program.Info(), program.Resources().stage), "bindless heap lowering: the fully bindless module was not recognised as fully bindless");
+        const auto has = [](const IrBindingLayout& layout, DescriptorBindingKind kind) {
+            return std::any_of(layout.descriptors.begin(), layout.descriptors.end(), [&](const IrDescriptorBinding& binding) { return binding.kind == kind; });
+        };
+        program.Metadata().bindingLayoutComplete = false;
+        const auto legacy = BindingAllocator{}.Allocate(program, BindingLayout{}, false, false, true, false);
+        require(has(legacy.layout, DescriptorBindingKind::ImageTable) && has(legacy.layout, DescriptorBindingKind::ImageTableMap), "bindless heap lowering: the legacy binding layout lost its image table bindings");
+        program.Metadata().bindingLayoutComplete = false;
+        const auto reduced = BindingAllocator{}.Allocate(program, BindingLayout{}, false, false, true, true);
+        require(!has(reduced.layout, DescriptorBindingKind::ImageTable) && !has(reduced.layout, DescriptorBindingKind::ImageTableMap) && !has(reduced.layout, DescriptorBindingKind::SamplerTable) && !has(reduced.layout, DescriptorBindingKind::ImageStorageTable), "bindless heap lowering: the fully bindless binding layout kept legacy image table bindings");
+    }
 
     const auto disabledRequest = TableRequest(TableWholeCode, userData);
     const auto disabled = CompileTable(disabledRequest);
@@ -9158,8 +9233,19 @@ void verifyBindlessHeapLowering() {
     const auto storageCode = WithImageOperation(TableWholeCode, 0xf0200f08u, false);
     auto storageRequest = TableRequest(storageCode, userData);
     storageRequest.target.bindlessImages = true;
+    {
+        auto program = PrepareResourceProgram(storageRequest);
+        ResourceMaterializer{}.ApplyStaticInterface(program, false);
+        ShaderComputeInputInfo compute{};
+        compute.threadsNum[0] = 64u;
+        compute.threadsNum[1] = 1u;
+        compute.threadsNum[2] = 1u;
+        const ShaderStageInputInfo inputInfo{nullptr, nullptr, &compute};
+        ShaderInfoCollector{}.Collect(program, inputInfo);
+        require(!ResourceMaterializer::AllBindlessImageTables(program.Info(), program.Resources().stage), "bindless heap lowering: a mixed module with a storage table was treated as fully bindless");
+    }
     const auto storage = CompileTable(storageRequest);
-    require(storage.result && !storage.result->bindlessHeap && storage.result->bindlessTables.empty() && TableBinding(*storage.result, DescriptorRole::ImageStorageTable) != nullptr, "bindless heap fallback: storage table lowered to the bindless heap");
+    require(storage.result && !storage.result->bindlessHeap && storage.result->bindlessTables.empty() && TableBinding(*storage.result, DescriptorRole::ImageStorageTable) != nullptr && TableBinding(*storage.result, DescriptorRole::ImageTableMap) != nullptr, "bindless heap fallback: storage table lowered to the bindless heap or lost its legacy map");
 
     const auto packedCode = WithImageOperation(TableWholeCode, 0xf0080f08u, false);
     auto packedRequest = TableRequest(packedCode, userData);
