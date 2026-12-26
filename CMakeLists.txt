@@ -403,6 +403,7 @@ if(BUILD_TESTING)
         core/shader/recompiler/tests/DecoderLlvmReference.cpp
         ${shaderDecoderSources})
     target_include_directories(shader_decoder_llvm_reference_tests PRIVATE
+        core/libs
         core/shader/recompiler
         core/shader/recompiler/IntermediateRepresentation/include
         core/shader/recompiler/RdnaDecoder/include
