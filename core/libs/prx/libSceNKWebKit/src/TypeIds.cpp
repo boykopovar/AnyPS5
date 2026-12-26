@@ -193,6 +193,7 @@ std::uint32_t APS5_VABI WKKeyValueStorageManagerGetTypeID() {
 }
 
 std::uint32_t APS5_VABI WKMediaSessionMetadataGetTypeID() {
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610) return 0;
     return NKWebKit::TypeID(NKWebKit::ObjectType::MediaSessionMetadata);
 }
 

@@ -109,6 +109,7 @@ int main() {
         if (program == 0) {
             using enum NKWebKit::ObjectType;
             check("WKBundlePageGroupGetTypeID", sdkVersion, WKBundlePageGroupGetTypeID(), 125);
+            check("WKMediaSessionMetadataGetTypeID", sdkVersion, WKMediaSessionMetadataGetTypeID(), 0);
             for (const auto later : {InspectorConfiguration, SpeechRecognitionPermissionCallback, MediaKeySystemPermissionCallback})
                 check("a type that 610 does not have", sdkVersion, NKWebKit::TypeID(later), 0);
         }
