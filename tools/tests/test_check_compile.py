@@ -430,6 +430,41 @@ class CheckCompileRecordedCommandTests(CheckCompileFixture):
 
 
 class CheckCompilePathSelectionTests(CheckCompileFixture):
+    def test_require_compile_commands_reports_missing_sources_in_both_modes(self):
+        covered = self.source("covered.cpp")
+        self.source("unknown.cpp")
+        log = self.root / "invocations.log"
+        script = self.compiler(
+            "import sys\nfrom pathlib import Path\n"
+            "with Path(sys.argv[1]).open('a', encoding='utf-8') as output:\n"
+            "    output.write('run\\n')\n")
+        self.manifest([{"directory": str(self.build), "file": str(covered),
+                        "arguments": [sys.executable, str(script), str(log), "-c", "-o", "covered.o", str(covered)]}])
+        selection = ("covered.cpp", "unknown.cpp")
+        default = self.tool(*selection)
+        self.assertEqual(default.returncode, 0, default.stdout + default.stderr)
+        self.assertIn("unknown.cpp: no compile command", default.stderr)
+
+        dry = self.tool("--require-compile-commands", "--dry-run", *selection)
+        self.assertEqual(dry.returncode, 1, dry.stdout + dry.stderr)
+        self.assertIn("unknown.cpp: no compile command", dry.stderr)
+        units = json.loads(dry.stdout)["translation_units"]
+        self.assertEqual([len(unit["commands"]) for unit in units], [1, 0])
+
+        log.write_text("", encoding="utf-8")
+        strict = self.tool("--require-compile-commands", *selection)
+        self.assertEqual(strict.returncode, 1, strict.stdout + strict.stderr)
+        self.assertIn("unknown.cpp: no compile command", strict.stderr)
+        self.assertIn("1 of 2 translation units did not compile", strict.stderr)
+        self.assertEqual(log.read_text(encoding="utf-8").splitlines(), ["run"])
+
+        log.write_text("", encoding="utf-8")
+        covered_dry = self.tool("--require-compile-commands", "--dry-run", "covered.cpp")
+        self.assertEqual(covered_dry.returncode, 0, covered_dry.stdout + covered_dry.stderr)
+        covered_only = self.tool("--require-compile-commands", "covered.cpp")
+        self.assertEqual(covered_only.returncode, 0, covered_only.stdout + covered_only.stderr)
+        self.assertEqual(log.read_text(encoding="utf-8").splitlines(), ["run"])
+
     def test_a_changed_file_with_a_non_ascii_name_is_checked(self):
         self.failing("caf\u00e9.cpp")
         subprocess.run(["git", "-C", str(self.root), "add", "caf\u00e9.cpp"], check=True)
