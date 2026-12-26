@@ -615,6 +615,8 @@ public:
     bool CopyFrom(StorageTexture& source, const char*& refusal);
     static const char* CopyRefusal(const Context& context, const StorageTexture* destination, const StorageTexture& source, std::uint64_t address);
     VkImage Image() const { return image; }
+    VkImage Image(std::uint32_t mip) const;
+    std::uint32_t ImageMipLevel(std::uint32_t mip) const;
     const GuestTextureResource& Descriptor() const { return descriptor; }
     std::size_t GuestCopyCapacity() const { return original.capacity(); }
     std::uint32_t ImageLayers() const { return geometry.imageLayers; }
@@ -676,10 +678,14 @@ public:
         for (const auto& digests : baselineDigests) bytes += digests.capacity() * sizeof(std::uint64_t);
         return bytes;
     }
-    VkDeviceSize AllocationBytes() const { return memoryBytes; }
+    VkDeviceSize AllocationBytes() const { return memoryBytes + extraMipMemoryBytes; }
+    VkDeviceSize AllocationBytesOnHeap(std::uint32_t heap) const;
     std::optional<std::uint32_t> MemoryHeap() const;
-    VkDeviceSize AllocationFootprint() const { return imageAllocation.Footprint(); }
+    VkDeviceSize AllocationFootprint() const;
     bool StandaloneAllocation() const { return imageAllocation && !imageAllocation.Slab(); }
+    std::uint64_t StandaloneAllocationCount() const;
+    VkDeviceSize StandaloneAllocationPages() const;
+
     bool AnyLayerPending() const;
 
 private:
@@ -688,9 +694,17 @@ private:
     std::atomic<std::uint64_t> provedPending{0};
     static std::shared_ptr<StorageTexture> CreateWithStorageFormat(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel, VkFormat storageFormat, VkFormat guestTypedViewFormat = VK_FORMAT_UNDEFINED, VkFormat rawUINTViewFormat = VK_FORMAT_UNDEFINED);
     StorageTexture(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel, VkFormat storageFormat = VK_FORMAT_UNDEFINED, VkFormat guestTypedViewFormat = VK_FORMAT_UNDEFINED, VkFormat rawUINTViewFormat = VK_FORMAT_UNDEFINED);
+    void allocateExtraMipImages(VkImageCreateInfo info);
+    std::vector<std::pair<VkImage, bool>> imageAccesses(bool written) const;
+    void imageBarrier(VkCommandBuffer commands, VkPipelineStageFlags source, VkPipelineStageFlags destination, VkDependencyFlags flags, std::uint32_t memoryCount, const VkMemoryBarrier* memoryBarriers, std::uint32_t bufferCount, const VkBufferMemoryBarrier* bufferBarriers, std::uint32_t imageCount, const VkImageMemoryBarrier* imageBarriers) const;
+    void forEachCopyImage(std::span<const VkBufferImageCopy> regions, const auto& copy) const;
+    void copyBufferToImage(VkCommandBuffer commands, VkBuffer source, std::span<const VkBufferImageCopy> regions) const;
+    void copyImageToBuffer(VkCommandBuffer commands, VkBuffer destination, std::span<const VkBufferImageCopy> regions) const;
+    void clearColorImage(VkCommandBuffer commands, VkImage destination, VkImageLayout layout, const VkClearColorValue* value, std::uint32_t count, const VkImageSubresourceRange* ranges) const;
     // The regions of every array layer, or of the tracked layers `layers` selects.
     std::vector<VkBufferImageCopy> CopyRegions(const std::vector<bool>* layers = nullptr) const;
     void upload(const std::vector<bool>* layers = nullptr);
+    VkClearColorValue imageClearValue(VkClearColorValue value) const;
     void clearImage(VkCommandBuffer commands, VkClearColorValue value, const VkImageSubresourceRange& range);
     std::vector<bool> cpuUploadLayers(const std::vector<bool>& units) const;
     void captureGuestBytes(const std::vector<bool>* layers, bool keepWritten = false);
@@ -1044,8 +1058,10 @@ private:
     // write here bumps the pending serial although the image was pending already.
     bool lent = false;
     VkImage image = VK_NULL_HANDLE;
+    std::vector<std::unique_ptr<OwnedImage>> extraMipImages;
     ImageAllocation imageAllocation;
     VkDeviceSize memoryBytes = 0;
+    VkDeviceSize extraMipMemoryBytes = 0;
     VkImageView view = VK_NULL_HANDLE;
     std::uint32_t defaultMip = 0;
     std::map<std::uint32_t, VkImageView> extraViews;

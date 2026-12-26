@@ -305,6 +305,19 @@ bool viewsPastLayerLimit(const DescriptorValue& descriptor, std::uint32_t limit)
     return limit != 0u && baseArray <= lastArray && lastArray - baseArray >= limit;
 }
 
+bool unsupportedSampledMipUse(const ImageResource& image, const DescriptorValue& descriptor, const ViewLevelsPastChain& past, bool gcn) {
+    if (image.resourceClass == ImageResourceClass::Storage || (past.levels == 0u && !past.base)) return false;
+    if (!gcn && past.base && past.levels == 0u) {
+        const auto first = (descriptor.dwords[3] >> 12u) & 0xfu;
+        const auto maxMip = (descriptor.dwords[5] >> 4u) & 0xfu;
+        const auto tileMode = (descriptor.dwords[3] >> 20u) & 0x1fu;
+        if (first > maxMip && (maxMip == 0u || tileMode <= 2u)) return false;
+    }
+    if ((image.levelUses & (ImageLevelUseMipLoad | ImageLevelUseLodQuery)) != 0u) return true;
+    if (past.base && (image.levelUses & ImageLevelUseLoad) != 0u) return true;
+    return past.levels != 0u && image.table != NoTable && (image.levelUses & ImageLevelUseQuery) != 0u;
+}
+
 ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const ImageResource& base, std::uint32_t srgbDecodeFormats, bool gcn, bool asBound = false) {
     ImageDecode result;
     auto& decoded = result.decoded;
@@ -361,6 +374,10 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     }
     const bool storage = base.resourceClass == ImageResourceClass::Storage;
     const bool table = base.table != NoTable;
+    const auto past = ResourceMaterializer::LevelsPastChain(descriptor);
+    if (unsupportedSampledMipUse(base, descriptor, past, gcn)) {
+        return rejectImage(PoisonReason::UnsupportedOperation, "image_load_mip, image_get_lod, an image_load at a base level past the chain or an image_get_resinfo through an image table of a T# whose levels reach " + std::to_string(past.levels) + " past its extent's full mip chain is not implemented");
+    }
     if (decoded.cube && (storage || !base.sampledOnly) && descriptorIsShortCube(descriptor) && (table || (gcn && storage) || !base.shortCubeCompatible)) {
         return rejectImage(PoisonReason::Dimension, "a cube descriptor with fewer than six slices is not implemented for BY2 and BY4 accesses, for loads, stores, atomics and dimension queries through an image table, or for GCN stores, atomics and loads at a mip level");
     }
@@ -3201,7 +3218,7 @@ constexpr std::size_t bindlessFieldCount() {
     else return Count;
 }
 
-static_assert(bindlessFieldCount<ImageResource>() == 57, "ImageResource changed: update mixBindlessInterface");
+static_assert(bindlessFieldCount<ImageResource>() == 58, "ImageResource changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwrite>() == 4, "ImageOverwrite changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteAxis>() == 6, "ImageOverwriteAxis changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteRange>() == 5, "ImageOverwriteRange changed: update mixBindlessInterface");
@@ -3244,6 +3261,7 @@ std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& imag
     mix(image.emulatedCompare);
     mix(image.table);
     mix(static_cast<std::uint64_t>(image.tableOperation));
+    mix(image.levelUses);
     mix(image.overwrite.fullGroups);
     for (const auto& axis : image.overwrite.axes) {
         mix(axis.groupAxis);
@@ -3843,6 +3861,22 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
     return reject(reason, message + words);
 }
 
+}
+
+ViewLevelsPastChain ResourceMaterializer::LevelsPastChain(const DescriptorValue& descriptor) {
+    if (descriptor.dwordCount != 8u || nullImageDescriptor(descriptor)) return {};
+    const auto type = rawImageType(descriptor);
+    if (type < ImageType::Color1D || type == ImageType::Color2DMsaa || type == ImageType::Color2DMsaaArray) return {};
+    const auto& words = descriptor.dwords;
+    const auto width = (((words[1] >> 30u) & 0x3u) | ((words[2] & 0xfffu) << 2u)) + 1u;
+    const auto height = ((words[2] >> 14u) & 0x3fffu) + 1u;
+    const auto depth = type == ImageType::Color3D ? (words[4] & 0x1fffu) + 1u : 1u;
+    const auto base = (words[3] >> 12u) & 0xfu;
+    const auto maxMip = (words[5] >> 4u) & 0xfu;
+    const auto last = base <= maxMip ? std::min((words[3] >> 16u) & 0xfu, maxMip) : (words[3] >> 16u) & 0xfu;
+    const auto chainLast = static_cast<std::uint32_t>(std::bit_width(std::max({width, height, depth}))) - 1u;
+    if (last < base || last <= chainLast) return {};
+    return {base <= chainLast ? last - chainLast : last - base, base > chainLast};
 }
 
 std::uint32_t ResourceMaterializer::RuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes) {

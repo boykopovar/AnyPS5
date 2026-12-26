@@ -2785,7 +2785,7 @@ bool ReclaimCompletedStorageImage(const Context& context, const Recorder& record
         const CacheHold held(storageCacheHeld);
         for (auto it = cache.entries.rbegin(); it != cache.entries.rend(); ++it) {
             const auto& image = it->texture;
-            if (it->key.device != context.device || (!overLimit && heap && image->MemoryHeap() != heap) || (image->Dirty() && !image->CanReclaimCompleted(recorder))) continue;
+            if (it->key.device != context.device || (!overLimit && heap && image->AllocationBytesOnHeap(*heap) == 0u) || (image->Dirty() && !image->CanReclaimCompleted(recorder))) continue;
             if (image.use_count() == 1) {
                 evicted = evictStorage(cache, std::prev(it.base()));
                 break;
@@ -8654,7 +8654,8 @@ TableVramImage tableVramImage(const Context& context, const Texture& texture, co
         image.kind = TableVramClass::StorageView;
         image.required = storage.AllocationBytes();
         image.allocated = storage.AllocationFootprint();
-        image.standalone = storage.StandaloneAllocation();
+        image.standalone = storage.StandaloneAllocationCount();
+        image.standalonePages = storage.StandaloneAllocationPages();
         return image;
     }
     image.identity = owner != nullptr ? static_cast<const void*>(owner) : &texture;
@@ -8664,6 +8665,7 @@ TableVramImage tableVramImage(const Context& context, const Texture& texture, co
     if (owner->allocation) {
         image.allocated = owner->allocation.Footprint();
         image.standalone = !owner->allocation.Slab();
+        image.standalonePages = image.standalone != 0 ? (image.allocated + 0xffffu) & ~std::uint64_t{0xffffu} : 0u;
     }
     if (IsBlockCompressed(resource.format)) image.kind = BlockCompressedView(texture.ViewFormat()) ? TableVramClass::CompressedKept : TableVramClass::Decompressed;
     else image.kind = SrgbExpandsToRgba8(context, resource.format) ? TableVramClass::Widened : TableVramClass::Uncompressed;
@@ -9312,10 +9314,8 @@ TableVramSummary SummarizeTableVram(std::vector<TableVramImage> images) {
         summary.required += image.required;
         summary.allocated += image.allocated;
         if (image.guestBytes != 0 && (image.kind == TableVramClass::StorageView || image.storageCopy)) unviewed += static_cast<double>(image.allocated) * static_cast<double>(image.guestBytes - std::min(image.viewedGuestBytes, image.guestBytes)) / static_cast<double>(image.guestBytes);
-        if (image.standalone) {
-            ++summary.standalone;
-            summary.standalonePages += (image.allocated + 0xffffu) & ~std::uint64_t{0xffffu};
-        }
+        summary.standalone += image.standalone;
+        summary.standalonePages += image.standalonePages;
         if (base != image.base) {
             ++summary.bases;
             base = image.base;
