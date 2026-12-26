@@ -79,6 +79,28 @@ int main() {
     Require(Near(coefficients[0], 0.25f) && Near(coefficients[1], 0.0f) && Near(coefficients[2], -0.25f) && Near(coefficients[3], 0.0f), "the X channel does not follow the cosine of each azimuth");
     Require(sceAudioOut2GetSpeakerArrayAmbisonicsCoefficients(array, ambisonics | 4, coefficients, 4) == 0, "second-order coefficients failed");
     for (const float coefficient : coefficients) Require(coefficient == 0.0f, "four speakers decoded a second-order channel");
+
+    float fourSpeakerThreshold[5] = {9.0f, 9.0f, 9.0f, 9.0f, 9.0f};
+    Require(sceAudioOut2GetSpeakerArrayAmbisonicsCoefficients(array, ambisonics | 6, fourSpeakerThreshold, 4) == 0,
+        "the four-speaker second-order threshold query failed");
+    for (std::size_t speaker = 0; speaker < 4; ++speaker) Require(fourSpeakerThreshold[speaker] == 0.0f, "four speakers decoded ACN 6");
+    Require(fourSpeakerThreshold[4] == 9.0f, "the four-speaker coefficient call overwrote its trailing sentinel");
+
+    const AudioOut2Position fiveDirections[5] = {square[0], square[1], square[2], square[3], {1, 1, 0}};
+    alignas(16) unsigned char fiveSpeakerMemory[512] = {};
+    VbapParams fiveParams = params;
+    fiveParams.positions = fiveDirections;
+    fiveParams.numSpeakers = 5;
+    fiveParams.memory = fiveSpeakerMemory;
+    AudioOut2SpeakerArrayHandle fiveSpeakerArray = nullptr;
+    Require(sceAudioOut2SpeakerArrayCreate(&fiveSpeakerArray, &fiveParams, nullptr) == 0, "the five-speaker array was not created");
+    float fiveSpeakerThreshold[6] = {9.0f, 9.0f, 9.0f, 9.0f, 9.0f, 9.0f};
+    Require(sceAudioOut2GetSpeakerArrayAmbisonicsCoefficients(fiveSpeakerArray, ambisonics | 6, fiveSpeakerThreshold, 5) == 0,
+        "the five-speaker second-order threshold query failed");
+    for (std::size_t speaker = 0; speaker < 5; ++speaker) Require(Near(fiveSpeakerThreshold[speaker], -0.1f), "five speakers did not decode ACN 6 at the expected gain");
+    Require(fiveSpeakerThreshold[5] == 9.0f, "the five-speaker coefficient call overwrote its trailing sentinel");
+    Require(sceAudioOut2SpeakerArrayDestroy(fiveSpeakerArray) == 0, "the five-speaker array was not destroyed");
+
     Require(RejectsArgument([&] { sceAudioOut2GetSpeakerArrayAmbisonicsCoefficients(array, 0, coefficients, 4); }), "a channel without the ambisonics flag was accepted");
     Require(RejectsArgument([&] { sceAudioOut2GetSpeakerArrayAmbisonicsCoefficients(array, ambisonics | 36, coefficients, 4); }), "a sixth-order channel was accepted");
     Require(RejectsArgument([&] { sceAudioOut2GetSpeakerArrayAmbisonicsCoefficients(array, ambisonics, coefficients, 3); }), "a coefficient count other than the speaker count was accepted");
