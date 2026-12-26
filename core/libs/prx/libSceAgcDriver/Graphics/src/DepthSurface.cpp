@@ -1895,7 +1895,7 @@ public:
         return false;
     }
 
-    void TakeStencilStorage() {
+    void TakeStencilStorage(bool cleared) {
         if (target.samples != 1 || target.stencilAddress == 0) return;
         const auto writes = StorageTexture::EightBitWrites();
         if (writes == stencilWritesSeen) return;
@@ -1908,7 +1908,7 @@ public:
         if (described.baseAddress != target.stencilAddress || described.width != target.extent.width || described.height != target.extent.height || (format != VK_FORMAT_R8_UINT && format != VK_FORMAT_R8_UNORM)) return;
         if (stencilTaken.lock() == storage && stencilTakenVersion == storage->Version()) return;
         storage->Refresh();
-        copyPlane(stencilPlane, storage, true, false, Recorder::Active() == nullptr);
+        if (!cleared) copyPlane(stencilPlane, storage, true, false, Recorder::Active() == nullptr);
         stencilTaken = storage;
         stencilTakenVersion = storage->Version();
         written = ++depthWrites;
@@ -5606,7 +5606,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     settleUntouchedPages(*surface);
     if (mirrorable(target)) surface->SyncFromMemory(mirrorResource(target), false, created && (clearAspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0);
     if (surface->StencilMirrorable()) surface->SyncStencilFromMemory(stencilResource(target));
-    surface->TakeStencilStorage();
+    surface->TakeStencilStorage(created && (htileCleared & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u);
     surface->ApplyFastClear();
     if (stencilTested && surface->samplingActive) surface->RequireStencilProven();
     for (auto* previous : drawnDepths) {
