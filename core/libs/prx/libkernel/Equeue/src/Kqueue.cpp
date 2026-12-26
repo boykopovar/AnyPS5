@@ -228,7 +228,11 @@ bool PollEdge(KernelEqueueEvent* e) {
     }
     std::int64_t data = 0;
     bool eof = false;
-    if (!GuestSockets::Ready(static_cast<int>(e->event.ident), e->event.filter == EVFILT_WRITE, &data, &eof)) {
+    bool ready = GuestSockets::Ready(static_cast<int>(e->event.ident), e->event.filter == EVFILT_WRITE, &data, &eof);
+    if (!*edge && watch.TakeEdge() == true) {
+        ready = GuestSockets::Ready(static_cast<int>(e->event.ident), e->event.filter == EVFILT_WRITE, &data, &eof);
+    }
+    if (!ready) {
         if (!e->lowWaterAlwaysMet || GuestSockets::Listening(static_cast<int>(e->event.ident)) || (e->event.filter == EVFILT_WRITE && !GuestSockets::Sendable(static_cast<int>(e->event.ident)))) {
             watch.armed = false;
             return false;
