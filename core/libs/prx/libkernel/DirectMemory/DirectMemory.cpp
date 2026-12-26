@@ -239,7 +239,10 @@ static int mprotect(void* addr, size_t len, int prot) {
     const auto start = reinterpret_cast<std::uintptr_t>(addr);
     for (const auto& [pieceStart, end] : OutsidePastEnd(start, start + len)) {
         auto* piece = reinterpret_cast<void*>(pieceStart);
-        if (prot != PROT_NONE && KernelArena::Get().Owns(piece, end - pieceStart)) CommitArenaRange(piece, end - pieceStart, WinProtFromPosix(prot));
+        if (prot != PROT_NONE && KernelArena::Get().Owns(piece, end - pieceStart)) {
+            CommitArenaRange(piece, end - pieceStart, WinProtFromPosix(prot));
+            continue;
+        }
         auto cursor = pieceStart;
         while (cursor < end) {
             MEMORY_BASIC_INFORMATION memory{};
