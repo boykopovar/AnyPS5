@@ -594,6 +594,16 @@ def production_source(path):
     return path.suffix == ".cpp" and not any(part.lower() in {"test", "tests"} for part in path.parts[2:-1])
 
 
+def production_diff(diff, prefix="+"):
+    return "\n".join(
+        f"{prefix}{line}"
+        for path, hunks in changed_hunks(diff, prefix)
+        if production_source(path)
+        for hunk in hunks
+        for line in hunk.splitlines()
+    )
+
+
 def export_diffs(old, new):
     diff = git("diff", "--find-renames", "-l1000", "-U0", "--no-color", old, new, "--", *EXPORT_PATHS)
     source, in_hunk, relocated = None, False, set()
@@ -634,6 +644,8 @@ def source_exports(text, library=""):
 def source_changed_exports(diff, prefix):
     found = {}
     for path, hunks in changed_hunks(diff, prefix):
+        if not production_source(path):
+            continue
         library = library_for_path(path)
         for key, names in source_exports("\n".join(hunks), library).items():
             found.setdefault(key, set()).update(names)
@@ -834,7 +846,7 @@ def scan(pr):
             raise
         pr["files"], pr["added"], _, diff = pull_file_data(pr)
         pr["tree"] = None
-        pr["exports"] = exports(diff)
+        pr["exports"] = exports(production_diff(diff))
         pr["added_exports"] = source_changed_exports(diff, "+")
         pr["removed_exports"] = source_changed_exports(diff, "-")
         return
@@ -862,7 +874,7 @@ def probe(pr, bases=None):
         files, _, existing, diff = pull_file_data(pr)
         if not any(path.startswith("core/libs/prx/") and path.endswith(".cpp") for path in files):
             return files, (set(), {}), existing
-        return files, (exports(diff), source_changed_exports(diff, "+")), existing
+        return files, (exports(production_diff(diff)), source_changed_exports(diff, "+")), existing
     changes = git("diff", "--name-status", "--no-renames", "-z", base, pr["ref"]).split("\0")
     files, existing = set(), set()
     for status, path in zip(changes[::2], changes[1::2]):

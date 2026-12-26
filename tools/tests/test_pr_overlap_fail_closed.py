@@ -163,6 +163,29 @@ class UnrelatedHistoryTests(unittest.TestCase):
         self.assertEqual(found, {"sceExample"})
         self.assertTrue(added)
 
+    def test_fallback_export_detection_uses_production_source_paths(self):
+        source = "int APS5_VABI sceExample_nid_postfix(int value) { return value; }"
+        for path, expected in (
+                ("core/libs/prx/libExample/tests/Export.cpp", False),
+                ("core/libs/prx/libExample/src/Export.cpp", True)):
+            diff = (f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+                    f"@@ -0,0 +1 @@\n+{source}")
+            file_data = ({path}, {path}, set(), diff)
+            with self.subTest(path=path), patch.object(pr_overlap, "merge", side_effect=RuntimeError("no base")), \
+                    patch.object(pr_overlap, "merge_base", return_value=None), \
+                    patch.object(pr_overlap, "pull_file_data", return_value=file_data):
+                scanned = {"ref": "refs/pr/7"}
+                pr_overlap.scan(scanned)
+                self.assertEqual(scanned["files"], {path})
+                self.assertEqual(bool(scanned["exports"]), expected)
+                self.assertEqual(bool(scanned["added_exports"]), expected)
+            with patch.object(pr_overlap, "merge_base", return_value=None), \
+                    patch.object(pr_overlap, "pull_file_data", return_value=file_data):
+                files, (found, added), _ = pr_overlap.probe({"ref": "refs/pr/7"})
+            self.assertEqual(files, {path})
+            self.assertEqual(bool(found), expected)
+            self.assertEqual(bool(added), expected)
+
     def test_scan_uses_github_file_data_when_merge_tree_refuses_history(self):
         file_data = (
             {"core/libs/prx/libSceExample/Export.cpp"},
