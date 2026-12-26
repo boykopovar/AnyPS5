@@ -383,7 +383,12 @@ int APS5_VABI sceAudioOut2PortGetState(AudioOut2PortHandle port, AudioOut2PortSt
     LibcAwaitExit_nid_postfix();
 }
 
-int APS5_VABI sceAudioOut2PortSetAttributes(AudioOut2PortHandle port, const AudioOut2Attribute* attributes, uint32_t num) try {
+static bool AttributeIdAccepted(std::uint32_t attributeId, bool acceptExIds) {
+    return attributeId <= (acceptExIds ? 0x39u : 0x36u) && (attributeId < 0x0eu || attributeId > 0x1fu);
+}
+
+static int PortSetAttributesImpl(AudioOut2PortHandle port, const AudioOut2Attribute* attributes, uint32_t num, bool acceptExIds) try {
+    constexpr int ErrorInvalidParam = static_cast<int>(0x80268001);
     const AudioOutCall call;
     std::lock_guard lock(g_portsLock);
     auto* entry = FromHandle(port);
@@ -392,6 +397,12 @@ int APS5_VABI sceAudioOut2PortSetAttributes(AudioOut2PortHandle port, const Audi
     for (uint32_t index = 0; index < num; index++) {
         AudioOut2Attribute attribute{};
         if (!ReadGuestPortBytes(&attribute, attributes + index, sizeof(attribute))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+        if (!AttributeIdAccepted(attribute.attribute_id, acceptExIds)) return ErrorInvalidParam;
+    }
+    for (uint32_t index = 0; index < num; index++) {
+        AudioOut2Attribute attribute{};
+        if (!ReadGuestPortBytes(&attribute, attributes + index, sizeof(attribute))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+        if (!AttributeIdAccepted(attribute.attribute_id, acceptExIds)) return ErrorInvalidParam;
         const char* verdict = "ignored";
         if (attribute.value == nullptr) {
             verdict = "null value";
@@ -428,8 +439,12 @@ int APS5_VABI sceAudioOut2PortSetAttributes(AudioOut2PortHandle port, const Audi
     LibcAwaitExit_nid_postfix();
 }
 
+int APS5_VABI sceAudioOut2PortSetAttributes(AudioOut2PortHandle port, const AudioOut2Attribute* attributes, uint32_t num) {
+    return PortSetAttributesImpl(port, attributes, num, false);
+}
+
 int APS5_VABI sceAudioOut2PortSetAttributesEx(AudioOut2PortHandle port, const AudioOut2Attribute* attributes, uint32_t num) {
-    return sceAudioOut2PortSetAttributes(port, attributes, num);
+    return PortSetAttributesImpl(port, attributes, num, true);
 }
 
 int APS5_VABI sceAudioOut2LoPortGetAttributes(AudioOut2PortHandle port, AudioOut2Attribute* attributes, uint32_t num) try {

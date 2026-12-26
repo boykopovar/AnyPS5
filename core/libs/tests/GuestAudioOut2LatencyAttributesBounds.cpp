@@ -125,6 +125,54 @@ void TestAudioOut2LoPortSetAttributesExAndPortAttributes() {
     Require(sceAudioOut2LoPortGetAttributes(port, &getAttr, 1) == 0);
     Require(queryVolume[0] == 0.125f && queryVolume[1] == 0.875f);
 
+    float loVolume[2] = {0.5f, 0.25f};
+    attrVol.value = loVolume;
+    Require(sceAudioOut2LoPortSetAttributes(port, &attrVol, 1) == 0);
+    Require(sceAudioOut2LoPortGetAttributes(port, &getAttr, 1) == 0);
+    Require(queryVolume[0] == 0.5f && queryVolume[1] == 0.25f);
+
+    std::uint32_t attributeValue = 0;
+    AudioOut2Attribute attrId{};
+    attrId.value = &attributeValue;
+    attrId.value_size = sizeof(attributeValue);
+    for (const std::uint32_t id : {0x0Eu, 0x1Fu, 0x3Au, 0x100u, 0xFFFFFFFFu}) {
+        attrId.attribute_id = id;
+        Require(sceAudioOut2PortSetAttributes(port, &attrId, 1) == audioOut2ErrorInvalidParam);
+        Require(sceAudioOut2PortSetAttributesEx(port, &attrId, 1) == audioOut2ErrorInvalidParam);
+        Require(sceAudioOut2LoPortSetAttributes(port, &attrId, 1) == audioOut2ErrorInvalidParam);
+        Require(sceAudioOut2LoPortSetAttributesEx(port, &attrId, 1) == audioOut2ErrorInvalidParam);
+    }
+    for (const std::uint32_t id : {0x37u, 0x38u, 0x39u}) {
+        attrId.attribute_id = id;
+        Require(sceAudioOut2PortSetAttributes(port, &attrId, 1) == audioOut2ErrorInvalidParam);
+        Require(sceAudioOut2LoPortSetAttributes(port, &attrId, 1) == audioOut2ErrorInvalidParam);
+        Require(sceAudioOut2PortSetAttributesEx(port, &attrId, 1) == 0);
+        Require(sceAudioOut2LoPortSetAttributesEx(port, &attrId, 1) == 0);
+    }
+    for (const std::uint32_t id : {0x0Du, 0x20u, 0x36u}) {
+        attrId.attribute_id = id;
+        Require(sceAudioOut2PortSetAttributes(port, &attrId, 1) == 0);
+        Require(sceAudioOut2PortSetAttributesEx(port, &attrId, 1) == 0);
+        Require(sceAudioOut2LoPortSetAttributes(port, &attrId, 1) == 0);
+        Require(sceAudioOut2LoPortSetAttributesEx(port, &attrId, 1) == 0);
+    }
+
+    float orderedVolume[2] = {0.25f, 0.75f};
+    attrVol.value = orderedVolume;
+    AudioOut2Attribute pair[2] = {attrVol, attrId};
+    attrId.attribute_id = 0x3Au;
+    pair[1] = attrId;
+    Require(sceAudioOut2PortSetAttributes(port, pair, 2) == audioOut2ErrorInvalidParam);
+    Require(sceAudioOut2LoPortSetAttributesEx(port, pair, 2) == audioOut2ErrorInvalidParam);
+    Require(sceAudioOut2LoPortGetAttributes(port, &getAttr, 1) == 0);
+    Require(queryVolume[0] == 0.5f && queryVolume[1] == 0.25f);
+
+    attrId.attribute_id = 0x38u;
+    pair[1] = attrId;
+    Require(sceAudioOut2LoPortSetAttributesEx(port, pair, 2) == 0);
+    Require(sceAudioOut2LoPortGetAttributes(port, &getAttr, 1) == 0);
+    Require(queryVolume[0] == 0.25f && queryVolume[1] == 0.75f);
+
     std::vector<float> pcm(256 * 2, 0.0f);
     void* pcmPtr = pcm.data();
     AudioOut2Attribute attrData{};
