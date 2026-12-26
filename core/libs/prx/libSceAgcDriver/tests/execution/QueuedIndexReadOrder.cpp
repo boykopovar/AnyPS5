@@ -300,12 +300,16 @@ void WaitForWord(std::uint64_t address, std::uint32_t value, const char* what) {
 }
 
 std::atomic<bool> GateOpen{true};
+std::atomic<bool> GateExpired{false};
 
 void GateUntilQueued() {
     AgcDriver::DriverDetail::DrawPipeline::Queue0().Enqueue([] {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (AgcDriver::DriverDetail::DrawPipeline::QueuedItems() < 2 || !GateOpen.load()) {
-            if (std::chrono::steady_clock::now() >= deadline) return;
+            if (std::chrono::steady_clock::now() >= deadline) {
+                GateExpired = true;
+                return;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }, {});
@@ -323,6 +327,7 @@ void WaitForHeldRange(std::uint64_t address, std::size_t bytes, const char* what
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (!AgcDriver::DriverDetail::DrawPipeline::HeldReads(address, bytes) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     const bool held = AgcDriver::DriverDetail::DrawPipeline::HeldReads(address, bytes);
+    Require(!GateExpired.load(), std::string("queued index read: the queue in front of the draw was released before the ") + what + " range was seen held");
     GateOpen = true;
     Require(held, std::string("queued index read: the queued draw holds no read of its ") + what + " range");
 }
