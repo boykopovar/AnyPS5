@@ -94,6 +94,7 @@ std::int64_t APS5_VABI Xsgetn(Buffer* buffer, char* destination, std::int64_t co
 
 int APS5_VABI Underflow(Buffer* buffer) {
     Note(buffer, "u");
+    if (buffer->installed != nullptr) *buffer->installed = buffer->successor;
     return Refill(buffer) ? static_cast<unsigned char>(*buffer->getCurrent) : -1;
 }
 
@@ -109,8 +110,25 @@ int APS5_VABI Pbackfail(Buffer* buffer, int value) {
     return -1;
 }
 
+LibcxxStreamPosition Moved(Buffer* buffer, std::int64_t target) {
+    if (target < 0 || target > buffer->getEnd - buffer->getStart) return {{}, -1};
+    buffer->getCurrent = buffer->getStart + target;
+    return {{0x5a}, target};
+}
+
+LibcxxStreamPosition APS5_VABI SeekOffset(Buffer* buffer, std::int64_t offset, std::int32_t direction, std::uint32_t mode) {
+    Note(buffer, "o" + std::to_string(offset) + "," + std::to_string(direction) + "," + std::to_string(mode));
+    const std::array<const char*, 3> origins{buffer->getStart, buffer->getCurrent, buffer->getEnd};
+    return Moved(buffer, origins.at(static_cast<std::size_t>(direction)) - buffer->getStart + offset);
+}
+
+LibcxxStreamPosition APS5_VABI SeekPosition(Buffer* buffer, LibcxxStreamPosition position, std::uint32_t mode) {
+    Note(buffer, "P" + std::to_string(position.state[0]) + "," + std::to_string(position.offset) + "," + std::to_string(mode));
+    return Moved(buffer, position.offset);
+}
+
 const std::array<const void*, 14> BufferMethods{
-    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, reinterpret_cast<const void*>(SeekOffset), reinterpret_cast<const void*>(SeekPosition),
     reinterpret_cast<const void*>(Sync), nullptr, reinterpret_cast<const void*>(Xsgetn),
     reinterpret_cast<const void*>(Underflow), reinterpret_cast<const void*>(Uflow),
     reinterpret_cast<const void*>(Pbackfail), nullptr, nullptr,
@@ -320,6 +338,148 @@ void TestIgnoreCallbacks() {
     f.Ignore(5, 'b');
     f.Expect(0, 3);
     Require(f.buffer.getCurrent == f.buffer.getStart + 1 && second.getCurrent == second.getStart + 2);
+}
+
+void TestGetLine() {
+    constexpr auto line = _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE7getlineEPclc_nid_postfix;
+    const auto run = [](Fixture& f, std::int64_t count, char delimiter, const char* expected, std::source_location location = std::source_location::current()) {
+        std::array<char, 12> out;
+        out.fill('#');
+        Require(line(&f.stream, out.data(), count, delimiter) == &f.stream, location);
+        Require(count <= 0 ? out[0] == '#' : std::string(out.data()) == expected && out[std::string(expected).size() + 1] == '#', location);
+    };
+    Fixture f;
+    run(f, 10, static_cast<char>(0xff), "ab");
+    f.Expect(0, 3);
+    Require(f.Position() == 3);
+    f.buffer.getCurrent = f.buffer.getStart;
+    run(f, 3, 'q', "ab");
+    f.Expect(FailBit, 2);
+    Require(f.Position() == 2 && f.buffer.log.empty());
+    run(f, 3, 'q', "");
+    f.Expect(FailBit, 0);
+    Require(f.Position() == 2);
+
+    Fixture exact;
+    run(exact, 3, static_cast<char>(0xff), "ab");
+    exact.Expect(0, 3);
+    run(exact, 1, 'c', "");
+    exact.Expect(0, 1);
+    run(exact, 10, 'z', "dx\xfe");
+    exact.Expect(0, 4);
+    Require(exact.buffer.log == "u");
+    run(exact, 10, 'z', "");
+    exact.Expect(EofBit | FailBit, 0);
+
+    Fixture small;
+    run(small, 1, 'q', "");
+    small.Expect(FailBit, 0);
+    small.stream.ios.state = 0;
+    run(small, 0, 'q', "");
+    small.Expect(FailBit, 0);
+    small.stream.ios.state = 0;
+    run(small, std::numeric_limits<std::int64_t>::min(), 'q', "");
+    small.Expect(FailBit, 0);
+    Require(small.Position() == 0);
+
+    Fixture replaced;
+    Buffer second{.vtable = BufferMethods.data()};
+    second.getStart = second.getCurrent = replaced.bytes.data();
+    second.getEnd = replaced.bytes.data() + replaced.bytes.size();
+    replaced.buffer.getCurrent = replaced.buffer.getEnd;
+    replaced.buffer.installed = &replaced.stream.ios.buffer;
+    replaced.buffer.successor = &second;
+    run(replaced, 10, 'b', "x");
+    replaced.Expect(0, 2);
+    Require(replaced.buffer.getCurrent == replaced.buffer.getStart && second.getCurrent == second.getStart + 2);
+
+    Fixture last;
+    last.buffer.refills = 0;
+    run(last, 10, 'q', "ab\xff" "cd");
+    last.Expect(EofBit, 5);
+
+    Fixture failing;
+    failing.buffer.getEnd = failing.buffer.getCurrent + 2;
+    failing.buffer.throws = true;
+    run(failing, 10, 'q', "ab");
+    failing.Expect(BadBit, 2);
+    failing.stream.ios.state = 0;
+    failing.stream.ios.exceptions = BadBit;
+    failing.buffer.getCurrent = failing.buffer.getStart;
+    std::array<char, 4> out{'#', '#', '#', '#'};
+    int caught = 0;
+    try {
+        line(&failing.stream, out.data(), 4, 'q');
+    } catch (const Failure& failure) {
+        caught = failure.value;
+    }
+    Require(caught == 41 && out == std::array<char, 4>{'a', 'b', '\0', '#'});
+    failing.Expect(BadBit, 2);
+}
+
+template <bool Wide>
+void TestSeek() {
+    constexpr auto tell = Wide ? _ZNSt3__113basic_istreamIwNS_11char_traitsIwEEE5tellgEv_nid_postfix : _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE5tellgEv_nid_postfix;
+    constexpr auto seekPosition = Wide ? _ZNSt3__113basic_istreamIwNS_11char_traitsIwEEE5seekgENS_4fposI11__mbstate_tEE_nid_postfix : _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE5seekgENS_4fposI11__mbstate_tEE_nid_postfix;
+    constexpr auto seekOffset = Wide ? _ZNSt3__113basic_istreamIwNS_11char_traitsIwEEE5seekgExNS_8ios_base7seekdirE_nid_postfix : _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE5seekgExNS_8ios_base7seekdirE_nid_postfix;
+    Fixture f;
+    f.buffer.getCurrent += 2;
+    const auto position = tell(&f.stream);
+    Require(position.offset == 2 && position.state[0] == 0x5a && f.buffer.log == "o0,1,8");
+    f.Expect(0, 77);
+    f.buffer.log.clear();
+    f.stream.ios.state = EofBit;
+    Require(seekOffset(&f.stream, -1, 2) == &f.stream);
+    f.Expect(0, 77);
+    Require(f.Position() == 4 && f.buffer.log == "o-1,2,8");
+    f.buffer.log.clear();
+    Require(seekPosition(&f.stream, position) == &f.stream);
+    f.Expect(0, 77);
+    Require(f.Position() == 2 && f.buffer.log == "P90,2,8");
+    f.buffer.log.clear();
+    seekOffset(&f.stream, 9, 0);
+    f.Expect(FailBit, 77);
+    Require(f.Position() == 2);
+    f.stream.ios.state = FailBit | EofBit;
+    seekPosition(&f.stream, position);
+    f.Expect(FailBit, 77);
+    Require(tell(&f.stream).offset == -1);
+    f.Expect(FailBit, 77);
+    Require(f.buffer.log == "o9,0,8");
+    f.stream.ios.state = EofBit;
+    Require(tell(&f.stream).offset == -1);
+    f.Expect(FailBit | EofBit, 77);
+    f.stream.ios.state = 0;
+    seekPosition(&f.stream, {{}, -1});
+    f.Expect(FailBit, 77);
+
+    const auto failing = [&](auto&& call) {
+        Fixture g;
+        g.buffer.throws = true;
+        call(g);
+        g.Expect(BadBit, 77);
+        g.stream.ios.state = 0;
+        g.stream.ios.exceptions = BadBit;
+        int caught = 0;
+        try {
+            call(g);
+        } catch (const Failure& failure) {
+            caught = failure.value;
+        }
+        Require(caught == 41);
+        g.Expect(BadBit, 77);
+    };
+    failing([&](Fixture& g) { tell(&g.stream); });
+    failing([&](Fixture& g) { seekOffset(&g.stream, 0, 0); });
+    failing([&](Fixture& g) { seekPosition(&g.stream, position); });
+}
+
+void TestWideRead() {
+    Fixture f;
+    std::array<char16_t, 5> out{};
+    Require(_ZNSt3__113basic_istreamIwNS_11char_traitsIwEEE4readEPwl_nid_postfix(&f.stream, out.data(), 9) == &f.stream);
+    f.Expect(FailBit | EofBit, 5);
+    Require(f.buffer.log == "n9");
 }
 
 void TestTie() {
@@ -555,6 +715,10 @@ int main() {
     TestPutBack();
     TestIgnore();
     TestIgnoreCallbacks();
+    TestGetLine();
+    TestSeek<false>();
+    TestSeek<true>();
+    TestWideRead();
     TestTie();
     TestTieFailure();
     TestThrowingBuffers();
