@@ -750,6 +750,23 @@ void MappingsOutsideTheUsual(PadInput& padInput, DisplayWindow& window) {
     Require(tappedThenMoved[1].buttons == 0 && tappedThenMoved[1].left_stick_x == 255 && tappedThenMoved[1].right_stick_x == 255);
     Require(tappedThenMoved[2].buttons == 0 && tappedThenMoved[2].left_stick_x == 0 && tappedThenMoved[2].right_stick_x == 0);
 
+    button(PressInput, true);
+    button(StickInput, true);
+    button(PressInput, false);
+    Require(SDL_JoystickSetVirtualAxis(joystick, 0, SDL_JOYSTICK_AXIS_MAX) == 0);
+    SDL_GameControllerUpdate();
+    HandleQueuedEvents(padInput, window);
+    const auto stickBetween = ReadQueued();
+    Require(stickBetween.size() == 4);
+    for (const auto& sample : stickBetween) {
+        const bool last = &sample == &stickBetween.back();
+        Require(sample.left_stick_x == (last ? 255 : 0) && sample.right_stick_x == (last ? 255 : 0));
+    }
+    Require(stickBetween[1].buttons == Cross && stickBetween[1].left_stick_y == 255 && stickBetween[2].buttons == 0);
+    button(StickInput, false);
+    HandleQueuedEvents(padInput, window);
+    ReadQueued();
+
     button(TriggerInput, true);
     button(TriggerInput, false);
     HandleQueuedEvents(padInput, window);

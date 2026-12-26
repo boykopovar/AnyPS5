@@ -524,15 +524,36 @@ static std::vector<HostBinding> HostBindings(std::string_view mapping) {
     return bindings;
 }
 
-static bool EventsTellState(const std::vector<HostBinding>& bindings, const char* output, bool stick) {
-    if (output == nullptr) return true;
-    const auto drives = [name = std::string_view(output)](const HostBinding& binding) { return binding.output.size() == name.size() && SDL_strncasecmp(binding.output.data(), name.data(), name.size()) == 0; };
-    const auto own = std::ranges::find_if(bindings, drives);
-    if (own == bindings.end()) return true;
-    if (std::ranges::count_if(bindings, drives) > 1 || (stick && !own->input.starts_with('a'))) return false;
-    return std::ranges::none_of(bindings, [&](const HostBinding& other) {
-        return &other != &*own && other.input == own->input && (other.half == own->half || other.half == '\0' || own->half == '\0');
+static const char* OutputName(std::size_t output) {
+    if (output < SDL_CONTROLLER_BUTTON_MAX) return SDL_GameControllerGetStringForButton(static_cast<SDL_GameControllerButton>(output));
+    return SDL_GameControllerGetStringForAxis(static_cast<SDL_GameControllerAxis>(output - SDL_CONTROLLER_BUTTON_MAX));
+}
+
+static bool Drives(const HostBinding& binding, const char* output) {
+    const std::string_view name(output == nullptr ? "" : output);
+    return !name.empty() && binding.output.size() == name.size() && SDL_strncasecmp(binding.output.data(), name.data(), name.size()) == 0;
+}
+
+static bool SharesInput(const std::vector<HostBinding>& bindings, const char* output, const char* other) {
+    return std::ranges::any_of(bindings, [&](const HostBinding& own) {
+        return Drives(own, output) && std::ranges::any_of(bindings, [&](const HostBinding& candidate) {
+            return Drives(candidate, other) && candidate.input == own.input && (candidate.half == own.half || candidate.half == '\0' || own.half == '\0');
+        });
     });
+}
+
+static std::uint32_t OutputsReadTogether(const std::vector<HostBinding>& bindings, std::size_t output) {
+    const auto* name = OutputName(output);
+    const auto drives = [name](const HostBinding& binding) { return Drives(binding, name); };
+    const auto own = std::ranges::find_if(bindings, drives);
+    if (own == bindings.end()) return 0;
+    std::uint32_t sharing = 0;
+    for (std::size_t other = 0; other < PadInput::HostOutputs; ++other) {
+        if (other != output && SharesInput(bindings, name, OutputName(other))) sharing |= 1u << other;
+    }
+    const bool stick = output >= SDL_CONTROLLER_BUTTON_MAX && output < SDL_CONTROLLER_BUTTON_MAX + SDL_CONTROLLER_AXIS_TRIGGERLEFT;
+    const bool followsEvents = sharing == 0 && std::ranges::count_if(bindings, drives) == 1 && (!stick || own->input.starts_with('a'));
+    return followsEvents ? 0u : sharing | (1u << output);
 }
 
 void PadInput::readBindings(int slot) {
@@ -541,17 +562,16 @@ void PadInput::readBindings(int slot) {
     std::string mapping(text != nullptr ? text.get() : "");
     std::erase(mapping, ' ');
     const auto bindings = HostBindings(mapping);
-    for (std::size_t index = 0; index < host.polledButtons.size(); ++index) host.polledButtons[index] = !EventsTellState(bindings, SDL_GameControllerGetStringForButton(static_cast<SDL_GameControllerButton>(index)), false);
-    for (std::size_t index = 0; index < host.polledAxes.size(); ++index) host.polledAxes[index] = !EventsTellState(bindings, SDL_GameControllerGetStringForAxis(static_cast<SDL_GameControllerAxis>(index)), index < SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+    for (std::size_t output = 0; output < host.readTogether.size(); ++output) host.readTogether[output] = OutputsReadTogether(bindings, output);
 }
 
-void PadInput::readPolled(int slot) {
+void PadInput::readPolled(int slot, std::uint32_t outputs) {
     auto& host = slots[slot];
-    for (std::size_t index = 0; index < host.polledButtons.size(); ++index) {
-        if (host.polledButtons[index]) host.hostButtons[index] = SDL_GameControllerGetButton(host.controller, static_cast<SDL_GameControllerButton>(index)) != 0;
+    for (std::size_t index = 0; index < host.hostButtons.size(); ++index) {
+        if ((outputs >> index & 1u) != 0) host.hostButtons[index] = SDL_GameControllerGetButton(host.controller, static_cast<SDL_GameControllerButton>(index)) != 0;
     }
-    for (std::size_t index = 0; index < host.polledAxes.size(); ++index) {
-        if (host.polledAxes[index]) host.hostAxes[index] = SDL_GameControllerGetAxis(host.controller, static_cast<SDL_GameControllerAxis>(index));
+    for (std::size_t index = 0; index < host.hostAxes.size(); ++index) {
+        if ((outputs >> (SDL_CONTROLLER_BUTTON_MAX + index) & 1u) != 0) host.hostAxes[index] = SDL_GameControllerGetAxis(host.controller, static_cast<SDL_GameControllerAxis>(index));
     }
 }
 
@@ -670,11 +690,11 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
                     readBindings(slot);
                 } else if (event.type == SDL_CONTROLLERAXISMOTION) {
                     const auto axis = static_cast<SDL_GameControllerAxis>(event.caxis.axis);
-                    if (axis < SDL_CONTROLLER_AXIS_MAX && slots[slot].polledAxes[axis]) readPolled(slot);
+                    if (axis < SDL_CONTROLLER_AXIS_MAX && slots[slot].readTogether[SDL_CONTROLLER_BUTTON_MAX + axis] != 0) readPolled(slot, slots[slot].readTogether[SDL_CONTROLLER_BUTTON_MAX + axis]);
                     else if (axis < SDL_CONTROLLER_AXIS_MAX) slots[slot].hostAxes[axis] = event.caxis.value;
                 } else if (event.cbutton.button < SDL_CONTROLLER_BUTTON_MAX) {
                     const auto button = static_cast<SDL_GameControllerButton>(event.cbutton.button);
-                    if (slots[slot].polledButtons[button]) readPolled(slot);
+                    if (slots[slot].readTogether[button] != 0) readPolled(slot, slots[slot].readTogether[button]);
                     else slots[slot].hostButtons[button] = event.type == SDL_CONTROLLERBUTTONDOWN;
                 }
                 slots[slot].state = sampleController(slot);
