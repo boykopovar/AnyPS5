@@ -213,6 +213,21 @@ int main() {
         const auto layeredEnd = layered.address + 2u * chainBytes + layered.bytes;
         const auto layeredExact = DrawWriteRanges(layeredTargets, none, true);
         Require(chainBytes > layered.bytes && Contains(layeredExact, layered.address, layeredEnd) && !Touches(layeredExact, layeredEnd, layeredEnd + 1), "the exact color range of a layered view of a mipmapped array does not step layers by the whole mip chain");
+        const auto htileBytes = AgcDriver::Graphics::HtileMetadataBytes(depth.extent);
+        for (const std::uint32_t layers : {1u, 4u}) {
+            for (const std::uint64_t slicePitch : {std::uint64_t{0}, htileBytes * 2u}) {
+                auto depthTargets = targets;
+                auto& compressed = *depthTargets.depth;
+                compressed.htileAddress = 0x500000000ull;
+                compressed.htileSlicePitch = slicePitch;
+                compressed.lastSlice = layers - 1u;
+                compressed.layers = layers;
+                const auto htileEnd = compressed.htileAddress + (layers - 1u) * std::max(slicePitch, htileBytes) + htileBytes;
+                const auto htileExact = DrawWriteRanges(depthTargets, none, true);
+                Require(Contains(htileExact, compressed.htileAddress, htileEnd) && !Touches(htileExact, htileEnd, htileEnd + 1), "the exact HTILE range of a draw into " + std::to_string(layers) + " slices is not the metadata of every slice");
+                Require(Contains(DrawWriteRanges(depthTargets, none, false), compressed.htileAddress, htileEnd), "the estimated HTILE range of a draw into " + std::to_string(layers) + " slices is not the metadata of every slice");
+            }
+        }
         const auto drawRanges = [&](const ShaderRecompiler::RecompileResult& result, bool exactWrites) {
             const std::array<AgcDriver::Graphics::CompiledShader, 1> only{{{ShaderRecompiler::ShaderStage::Fragment, &result, 0}}};
             return DrawWriteRanges(state, only, exactWrites);
