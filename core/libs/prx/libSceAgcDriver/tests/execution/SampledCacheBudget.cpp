@@ -1999,6 +1999,114 @@ void collidingKeyTests(const Context& context) {
     Require(kept == capacity && TextureCacheUsage().sampledEntries == capacity, "the first use of a descriptor whose cache key hash equals that of another descriptor first used in the frame left " + std::to_string(kept) + " of the " + std::to_string(capacity) + " textures the last frame used cached");
 }
 
+void allocationLimitTests(const Context& context) {
+    ClearCachedTextures(context.device);
+    OverrideCacheBudgetForTest(64ull << 20u);
+    Block block(context);
+    auto limited = context;
+    limited.limits.maxMemoryAllocationCount = 32;
+    const auto limit = std::max<std::size_t>(1, 32u / 4u);
+    std::vector<std::weak_ptr<Texture>> made;
+    made.reserve(Surfaces);
+    for (std::size_t surface = 0; surface < Surfaces; ++surface) {
+        Recorder::CountPresent();
+        made.push_back(Sampled(limited, block.Surface(surface)));
+    }
+    Require(TextureCacheUsage().sampledEntries <= limit, "the sampled texture cache kept " + std::to_string(TextureCacheUsage().sampledEntries) + " allocations with a limit of " + std::to_string(limit));
+    Require(made.front().expired(), "the sampled texture cache did not evict the oldest allocation at its allocation limit");
+    Require(!made.back().expired(), "the sampled texture cache evicted its newest allocation at its allocation limit");
+    ClearCachedTextures(context.device);
+    OverrideCacheBudgetForTest(0);
+}
+
+void viewAllocationLimitTests(const Context& context) {
+    if (context.hostImportAlignment == 0) {
+        std::puts("host imports unavailable: allocation-free views at the allocation limit not tested");
+        return;
+    }
+    ClearCachedTextures(context.device);
+    OverrideCacheBudgetForTest(64ull << 20u);
+    Block snapshots(context);
+    Block imported(context);
+    if (HostImportFor(context, imported.Surface(0), BlockBytes) == nullptr) {
+        std::puts("host import of the texture block refused: allocation-free views at the allocation limit not tested");
+        ClearCachedTextures(context.device);
+        OverrideCacheBudgetForTest(0);
+        return;
+    }
+    auto limited = context;
+    limited.limits.maxMemoryAllocationCount = 4;
+    auto view = Sampled(limited, imported.Surface(0));
+    Require(view->ViewsStorageImage(), "the host-imported surface did not enter the sampled cache as an allocation-free view");
+    const std::weak_ptr<Texture> heldView = view;
+    view.reset();
+    for (std::size_t surface = 0; surface < Surfaces; ++surface) Sampled(limited, snapshots.Surface(surface));
+    Require(!heldView.expired(), "count-only eviction erased an allocation-free view of a cached storage image");
+    ClearCachedTextures(context.device);
+    OverrideCacheBudgetForTest(0);
+}
+
+void heldAllocationLimitTests(const Context& context) {
+    ClearCachedTextures(context.device);
+    OverrideCacheBudgetForTest(64ull << 20u);
+    Block block(context);
+    auto limited = context;
+    limited.limits.maxMemoryAllocationCount = 8;
+    Recorder::CountPresent();
+    Recorder::CountPresent();
+    auto first = Sampled(limited, block.Surface(0));
+    Recorder::CountPresent();
+    Recorder::CountPresent();
+    auto second = Sampled(limited, block.Surface(1));
+    Require(TextureCacheUsage().sampledEntries == 2u, "the allocation cap did not keep the two sampled textures");
+    Recorder::CountPresent();
+    Recorder::CountPresent();
+    auto third = Sampled(limited, block.Surface(2));
+    Require(first && second && third, "the sampled textures were released");
+    Require(TextureCacheUsage().sampledEntries == 2u, "the allocation cap evicted a held texture: " + std::to_string(TextureCacheUsage().sampledEntries) + " entries kept");
+    Require(third->Released(), "a texture refused by the allocation cap was left reusable");
+    ClearCachedTextures(context.device);
+    OverrideCacheBudgetForTest(0);
+}
+
+void frameAllocationLimitTests(const Context& context) {
+    ClearCachedTextures(context.device);
+    OverrideCacheBudgetForTest(64ull << 20u);
+    Block block(context);
+    auto limited = context;
+    limited.limits.maxMemoryAllocationCount = 8;
+    Recorder::CountPresent();
+    const std::weak_ptr<Texture> first = Sampled(limited, block.Surface(0));
+    const std::weak_ptr<Texture> second = Sampled(limited, block.Surface(1));
+    Require(TextureCacheUsage().sampledEntries == 2u, "the allocation cap did not keep the two frame textures");
+    auto third = Sampled(limited, block.Surface(2));
+    Require(!first.expired() && !second.expired(), "the allocation cap evicted a texture of the current frame");
+    Require(TextureCacheUsage().sampledEntries == 2u, "the allocation cap kept a refused frame texture");
+    Require(third && third->Released(), "a texture refused by the allocation cap was left reusable");
+    ClearCachedTextures(context.device);
+    OverrideCacheBudgetForTest(0);
+}
+
+void slabAllocationLimitTests(const Context& context) {
+    ClearCachedTextures(context.device);
+    OverrideCacheBudgetForTest(64ull << 20u);
+    Block block(context);
+    auto limited = context;
+    limited.limits.maxMemoryAllocationCount = 8;
+    std::vector<std::weak_ptr<Texture>> made;
+    for (std::size_t surface = 0; surface < Surfaces; ++surface) {
+        Recorder::CountPresent();
+        auto texture = Sampled(limited, block.Surface(surface));
+        const auto* owner = texture->Owner();
+        Require(owner != nullptr && owner->allocation.Slab(), "the slab allocation limit test was not run with slab images");
+        made.push_back(texture);
+    }
+    Require(TextureCacheUsage().sampledEntries == Surfaces, "slab-backed images counted against the allocation cap: " + std::to_string(TextureCacheUsage().sampledEntries) + " entries kept");
+    Require(!made.front().expired(), "the allocation cap evicted the oldest slab-backed texture");
+    ClearCachedTextures(context.device);
+    OverrideCacheBudgetForTest(0);
+}
+
 void allocationIdentityTests(const Context& context) {
     Block block(context);
     ClearCachedTextures(context.device);
@@ -3407,6 +3515,12 @@ int main(int argc, char** argv) {
             std::puts("resource cache pending fast-fail count tests passed");
             return 0;
         }
+        if (mode == "slab-allocation-limit") {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            slabAllocationLimitTests(context);
+            std::puts("slab allocation limit tests passed");
+            return 0;
+        }
         if (mode.starts_with("lookup-memo-proofs")) {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             lookupMemoProofTests(context, mode);
@@ -3472,6 +3586,10 @@ int main(int argc, char** argv) {
             earlyMissTests(context);
             collidingKeyTests(context);
             allocationIdentityTests(context);
+            allocationLimitTests(context);
+            heldAllocationLimitTests(context);
+            frameAllocationLimitTests(context);
+            viewAllocationLimitTests(context);
             spareAgeTests(context);
             digestEvictionTests(context);
             ClearCachedTextures(context.device);
