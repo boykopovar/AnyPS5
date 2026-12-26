@@ -642,6 +642,7 @@ struct PhysicalSpan {
 struct ProtectedRange {
     std::uintptr_t end;
     int prot;
+    bool nativeUnknown = false;
 };
 
 struct ReservationRange {
@@ -1215,7 +1216,7 @@ bool HasContiguousNativeProtection(std::uintptr_t start, std::uintptr_t end, int
     --it;
     std::uintptr_t cursor = start;
     while (cursor < end && it != g_protections.end() && it->first <= cursor) {
-        if (it->second.end <= cursor || LinuxProtFromSce(it->second.prot) != nativeProtection) return false;
+        if (it->second.end <= cursor || it->second.nativeUnknown || LinuxProtFromSce(it->second.prot) != nativeProtection) return false;
         cursor = std::min(end, it->second.end);
         ++it;
     }
@@ -1227,6 +1228,15 @@ bool KeepsHostRights(const GuestAllocations::Mutation& mutation, const void* add
     const auto start = reinterpret_cast<std::uintptr_t>(addr);
     std::lock_guard lock(g_protectionLock);
     return HasContiguousNativeProtection(start, start + len, LinuxProtFromSce(prot));
+}
+
+void ForgetNativeProtection(const void* addr, size_t len) {
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    const auto end = start + len;
+    std::lock_guard lock(g_protectionLock);
+    auto it = g_protections.upper_bound(start);
+    if (it != g_protections.begin() && std::prev(it)->second.end > start) --it;
+    for (; it != g_protections.end() && it->first < end; ++it) it->second.nativeUnknown = true;
 }
 
 void NoteKeptRights(const void* addr, size_t len, int prot) {
@@ -1469,8 +1479,8 @@ void EraseProtections(std::uintptr_t start, std::uintptr_t end, std::map<std::ui
         const auto rangeStart = it->first;
         const auto range = it->second;
         it = protections.erase(it);
-        if (rangeStart < start) protections.emplace(rangeStart, ProtectedRange{start, range.prot});
-        if (range.end > end) it = protections.emplace(end, ProtectedRange{range.end, range.prot}).first;
+        if (rangeStart < start) protections.emplace(rangeStart, ProtectedRange{start, range.prot, range.nativeUnknown});
+        if (range.end > end) it = protections.emplace(end, ProtectedRange{range.end, range.prot, range.nativeUnknown}).first;
     }
 }
 
@@ -2288,22 +2298,24 @@ static int ProtectAndUpdate(const void* addr, size_t len, int prot, bool require
         });
         if (requireMappedStart && !startMapped) return SCE_KERNEL_ERROR_EINVAL;
     } while (mutation.WaitedForPins(spans, deadline));
-    for (const auto& [spanAddress, spanBytes] : unchanged) {
-        RecordProtection(reinterpret_cast<const void*>(spanAddress), spanBytes, prot);
-        NoteKeptRights(reinterpret_cast<const void*>(spanAddress), spanBytes, prot);
-    }
     for (const auto& [spanAddress, spanBytes] : spans) {
         const auto* span = reinterpret_cast<const void*>(spanAddress);
         mutation.Protect(span, spanBytes, (prot & 3) != 0, (prot & 2) != 0, (prot & GuestProtGpuReadWrite) != 0, (prot & GuestProtGpuWrite) != 0, [&] {
 #if defined(__APPLE__) || defined(__linux__)
-            if (const int error = GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(const_cast<void*>(span), spanBytes, nativeProtection); error != 0)
-                throw std::system_error(error, std::generic_category(), "mprotect failed");
+            const int error = GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(const_cast<void*>(span), spanBytes, nativeProtection);
 #else
-            if (mprotect(const_cast<void*>(span), spanBytes, nativeProtection) != 0) throw std::system_error(errno, std::generic_category(), "mprotect failed");
+            const int error = mprotect(const_cast<void*>(span), spanBytes, nativeProtection) != 0 ? errno : 0;
 #endif
+            if (error == 0) return;
+            ForgetNativeProtection(span, spanBytes);
+            throw std::system_error(error, std::generic_category(), "mprotect failed");
         });
         RecordProtection(span, spanBytes, prot);
         MovePoolCommitment(span, spanBytes, commitment);
+    }
+    for (const auto& [spanAddress, spanBytes] : unchanged) {
+        RecordProtection(reinterpret_cast<const void*>(spanAddress), spanBytes, prot);
+        NoteKeptRights(reinterpret_cast<const void*>(spanAddress), spanBytes, prot);
     }
     if (updateWhileRegistryHeld) updateWhileRegistryHeld();
     return 0;

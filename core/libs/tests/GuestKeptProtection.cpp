@@ -1,6 +1,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include <cinttypes>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -9,6 +10,11 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#if defined(__linux__)
+#include <fstream>
+#include <system_error>
+#include <sys/mman.h>
+#endif
 
 namespace {
 
@@ -109,6 +115,38 @@ void TheCardLosesEveryRight() {
     Require(SameRights(*mapping.Range(), true, true, false, false), "memory that the card may no longer read is still registered for it");
 }
 
+#if defined(__linux__)
+bool HostWritable(std::uint64_t address) {
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    while (std::getline(maps, line)) {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        char rights[5] = {};
+        if (std::sscanf(line.c_str(), "%" SCNx64 "-%" SCNx64 " %4s", &begin, &end, rights) == 3 && address >= begin && address < end) return rights[1] == 'w';
+    }
+    return false;
+}
+
+void AFailedChangeRecordsNothingAndIsNotKeptLater() {
+    const Mapping mapping(EveryRight);
+    Require(sceKernelMunmap(mapping.Address(Block), Block) == 0, "cannot unmap a part of the mapping");
+    mapping.Protect(2 * Block, Bytes - 2 * Block, EveryoneReads);
+    Require(::munmap(reinterpret_cast<void*>(mapping.Address(Bytes - Block)), Block) == 0, "cannot cut a hole into the mapping's host pages");
+    bool failed = false;
+    try {
+        failed = sceKernelMprotect(reinterpret_cast<const void*>(mapping.Address()), Bytes, CardReads) != 0;
+    } catch (const std::system_error&) {
+        failed = true;
+    }
+    Require(failed, "a protection change over a hole in the host pages succeeded");
+    Require(HostWritable(mapping.Address(2 * Block)), "the failed change did not give the pages before the hole the host's write right");
+    Require(mapping.Protection(0) == EveryRight, "a failed change recorded the new protection for a part whose host rights it kept");
+    mapping.Protect(2 * Block, Block, EveryoneReads);
+    Require(!HostWritable(mapping.Address(2 * Block)), "a change back to the recorded protection after a failed change left the host's write right on the pages");
+}
+#endif
+
 }
 
 int main() {
@@ -122,6 +160,9 @@ int main() {
         AHostRightReplacesTheRange();
         ANewWriteRightOfTheCardIsRegistered();
         TheCardLosesEveryRight();
+#if defined(__linux__)
+        AFailedChangeRecordsNothingAndIsNotKeptLater();
+#endif
         std::puts("kept protection tests passed");
         return 0;
     } catch (const std::exception& error) {
