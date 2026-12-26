@@ -1449,7 +1449,7 @@ void TestPrintfShortWrite() {
     method.create = InitShort;
     Bio* bio = BIO_new_nid_postfix(&method);
     Require(bio != nullptr, "new short-write BIO");
-    Require(BIO_printf_nid_postfix(bio, "%s", "abc") == 1, "BIO_printf returns what BIO_write returns on a short write");
+    Require(BIO_printf_nid_postfix(bio, "%s", "abc") == 3, "BIO_printf returns the formatted length on a short write");
     Require(bio->bytesWritten == 1, "a short write counts the bytes it wrote");
     Require(BIO_free_nid_postfix(bio) == 1, "free short-write BIO");
 }
@@ -1466,8 +1466,11 @@ void TestPrintf() {
 
     Bio* readOnly = BIO_new_mem_buf_nid_postfix("x", 1);
     Require(readOnly != nullptr, "read-only memory BIO for BIO_printf");
-    Require(BIO_printf_nid_postfix(readOnly, "y") == -1, "BIO_printf on a read-only BIO fails");
+    Require(BIO_printf_nid_postfix(readOnly, "y") == 1, "BIO_printf returns the formatted length on a read-only BIO");
     RequireError(0x20fff07e);
+    Require(BIO_printf_nid_postfix(readOnly, "%0600d", 7) == 600, "BIO_printf returns the length of long output on a read-only BIO");
+    RequireError(0x20fff07e);
+    Require(BIO_printf_nid_postfix(nullptr, "%s", "abc") == 3, "BIO_printf returns the formatted length for a null BIO");
     Require(BIO_free_nid_postfix(readOnly) == 1, "free read-only BIO_printf BIO");
 }
 #endif
