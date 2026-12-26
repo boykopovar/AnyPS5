@@ -215,7 +215,13 @@ bool APS5_VABI _ZNSt3__14__fs10filesystem12__equivalentERKNS1_4pathES4_PNS_10err
         reporter.Report(NotSupported);
         return false;
     }
-    return firstAttributes.stat.st_dev == secondAttributes.stat.st_dev && firstAttributes.stat.st_ino == secondAttributes.stat.st_ino;
+    File::FileIdentity firstIdentity{};
+    File::FileIdentity secondIdentity{};
+    if (!Kernel().pathIdentity(first.c_str(), &firstIdentity) || !Kernel().pathIdentity(second.c_str(), &secondIdentity)) {
+        reporter.Report(NotSupported);
+        return false;
+    }
+    return firstIdentity == secondIdentity;
 }
 
 }

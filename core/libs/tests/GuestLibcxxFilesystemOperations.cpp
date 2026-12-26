@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/FilesystemForwards.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
 #include <array>
@@ -12,6 +13,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 namespace {
@@ -198,6 +200,31 @@ void RequireResult(TOperation operation, TResult expected, int error, const std:
     RequireError(code, error, name);
 }
 
+void CheckEquivalentIdentity() {
+    const auto* registered = RegisteredFilesystemForwards_nid_no_patch();
+    auto forwards = *registered;
+    const auto run = [&](bool expected, int error, const char* name) {
+        RegisterFilesystemForwards_nid_no_patch(&forwards);
+        ErrorCode code;
+        const bool result = Equivalent(GuestPath("f"), GuestPath("d"), &code);
+        RegisterFilesystemForwards_nid_no_patch(registered);
+        Require(result == expected, "unexpected result from", name);
+        RequireError(code, error, name);
+    };
+    forwards.pathIdentity = [](const char* path, File::FileIdentity* identity) {
+        *identity = {1, std::string_view(path) == "f" ? 1ull : 1ull << 32 | 1, false};
+        return true;
+    };
+    run(false, 0, "__equivalent of file numbers that differ above 32 bits");
+    forwards.pathIdentity = [](const char*, File::FileIdentity* identity) {
+        *identity = {1, 1, false};
+        return true;
+    };
+    run(true, 0, "__equivalent of equal identities");
+    forwards.pathIdentity = [](const char*, File::FileIdentity*) { return false; };
+    run(false, NotSupported, "__equivalent without a file identity");
+}
+
 void CheckOperations() {
     const auto createDirectory = [](const std::string& path, bool expected, int error) {
         RequireResult([&](void* code) { return CreateDirectory_(GuestPath(path), code); }, expected, error, "__create_directory " + path);
@@ -268,6 +295,7 @@ void CheckOperations() {
     equivalent("f", "d", false, 0);
     equivalent("f", "missing", false, NotSupported);
     equivalent("missing", "f", false, NotSupported);
+    CheckEquivalentIdentity();
 
     rename("f", "d/g", 0);
     fileSize("d/g", 5, 0);
