@@ -1,8 +1,10 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -54,7 +56,7 @@ constexpr std::uint32_t TileDepth64KB = 0x18;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type2DArray = 13;
 constexpr std::size_t PlaneBytes = 65536;
-constexpr std::size_t BlockBytes = 86 * PlaneBytes;
+constexpr std::size_t BlockBytes = 112 * PlaneBytes;
 constexpr std::uint32_t RowPasses = 15;
 
 alignas(256) constexpr std::array<std::uint32_t, 9> StoreRowCode{
@@ -231,6 +233,245 @@ void PendingChainCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarne
     }
     Require(texture == nullptr, "a two-level view of a depth plane that a pending storage write covers was served from the depth plane");
     Require(!AgcDriver::Graphics::DepthSurfaceAt(Address(plane)), "a pending storage write over the depth plane, then a two-level view: the depth surface stayed live");
+}
+
+constexpr VkExtent2D PatternExtent{192, 136};
+constexpr std::uint32_t PatternTexels = PatternExtent.width * PatternExtent.height;
+alignas(256) std::array<std::byte, PatternTexels * 4> PatternPixels{};
+
+std::uint32_t ZSwizzle() {
+    return AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX);
+}
+
+DepthFastClearHarness::Surface ZPlane(std::uint8_t* plane, std::uint32_t pipeBankXor = 0) {
+    return {Address(plane), 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, ZSwizzle(), 0, pipeBankXor};
+}
+
+std::uint64_t EquationOffset(const AgcDriver::Graphics::TextureSwizzleEquation& equation, std::uint32_t x, std::uint32_t y) {
+    std::uint64_t offset = 0;
+    for (std::uint32_t bit = 0; bit < 16; ++bit) {
+        const auto mask = equation.bits[bit];
+        const auto selected = (x & (mask & 0xfffu)) ^ ((y << 12) & (mask & 0xfff000u));
+        offset |= static_cast<std::uint64_t>(std::popcount(selected) & 1u) << bit;
+    }
+    return offset;
+}
+
+auto DescribePlane(VkExtent2D extent) {
+    AgcDriver::Graphics::GuestTextureResource resource{};
+    resource.width = extent.width;
+    resource.height = extent.height;
+    resource.mipCount = 1;
+    resource.allocatedMipCount = 1;
+    resource.tileMode = AgcDriver::Graphics::TextureTileMode::kZ64KBX;
+    resource.dimension = AgcDriver::Graphics::TextureDimension::k2D;
+    resource.format = Format32Float;
+    return AgcDriver::Graphics::DescribeSurface(resource);
+}
+
+std::uint64_t TiledOffset(const decltype(DescribePlane({}))& geometry, std::uint32_t x, std::uint32_t y, std::uint32_t pipeBankXor) {
+    static const auto layout = AgcDriver::Graphics::ThinBlockLayout(AgcDriver::Graphics::TextureTileMode::kZ64KBX, 4u);
+    static const auto* equation = AgcDriver::Graphics::FindTextureSwizzleEquation(ZSwizzle(), 4u);
+    Require(equation != nullptr && geometry.guestBytes <= 4u * PlaneBytes, "the SW_64KB_Z_X equation is missing or the plane does not fit four slots");
+    const auto& mip = geometry.mips.front();
+    return mip.tiledOffset + (static_cast<std::uint64_t>(y / layout[2]) * mip.blocksPerRow + x / layout[1]) * layout[0] + (EquationOffset(*equation, x, y) ^ pipeBankXor);
+}
+
+std::uint64_t TexelOffset(std::uint32_t x, std::uint32_t y, std::uint32_t pipeBankXor = 0) {
+    static const auto geometry = DescribePlane(PatternExtent);
+    return TiledOffset(geometry, x, y, pipeBankXor);
+}
+
+float PatternDepth(std::uint32_t x, std::uint32_t y, bool inverted) {
+    const bool distant = (((x >> 3u) ^ (y >> 2u) ^ (x >> 6u) ^ ((y * 5u) >> 5u)) & 1u) != 0u;
+    return distant != inverted ? 0.75f : 0.25f;
+}
+
+void WritePattern(std::uint8_t* plane, bool inverted, std::uint32_t pipeBankXor = 0) {
+    for (std::uint32_t y = 0; y < PatternExtent.height; ++y) {
+        for (std::uint32_t x = 0; x < PatternExtent.width; ++x) {
+            const float depth = PatternDepth(x, y, inverted);
+            std::memcpy(plane + TexelOffset(x, y, pipeBankXor), &depth, sizeof(depth));
+        }
+    }
+}
+
+void FillPlane(std::uint8_t* plane, float depth) {
+    for (std::size_t offset = 0; offset < PlaneBytes; offset += sizeof(depth)) std::memcpy(plane + offset, &depth, sizeof(depth));
+}
+
+void RequirePattern(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane, bool inverted, const std::string& what, std::uint32_t pipeBankXor = 0) {
+    static_cast<void>(DepthFastClearHarness::Draw(device, shaders, ZPlane(plane, pipeBankXor), {}, PatternExtent, PatternPixels));
+    std::uint32_t wrong = 0;
+    for (std::uint32_t y = 0; y < PatternExtent.height; ++y) {
+        for (std::uint32_t x = 0; x < PatternExtent.width; ++x) {
+            const bool passed = std::to_integer<std::uint8_t>(PatternPixels[(static_cast<std::size_t>(y) * PatternExtent.width + x) * 4u]) == 255u;
+            if (passed != (PatternDepth(x, y, inverted) > 0.5f)) ++wrong;
+        }
+    }
+    if (wrong != 0) failures.push_back(what + ": " + std::to_string(wrong) + " of " + std::to_string(PatternTexels) + " pixels disagree with the plane's depth pattern");
+}
+
+void GuestPlanePatternCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane, std::uint32_t pipeBankXor, const std::string& what) {
+    WritePattern(plane, false, pipeBankXor);
+    RequirePattern(device, shaders, plane, false, "a new " + what + " over a plane only the CPU wrote, tested LESS at 0.5", pipeBankXor);
+    WritePattern(plane, true, pipeBankXor);
+    RequirePattern(device, shaders, plane, true, "the seeded " + what + " after the CPU inverted its plane", pipeBankXor);
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, ZPlane(plane, pipeBankXor), {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}, PatternExtent, PatternPixels), PatternTexels, "the seeded " + what + " writing depth 0.5");
+    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(Address(plane), 4u * PlaneBytes));
+    device.WaitIdle();
+    AgcDriver::GuestMemory::FlushGpuWrites(Address(plane), 4u * PlaneBytes);
+    std::uint32_t unstored = 0;
+    for (std::uint32_t y = 0; y < PatternExtent.height; ++y) {
+        for (std::uint32_t x = 0; x < PatternExtent.width; ++x) {
+            float depth = 0.0f;
+            std::memcpy(&depth, plane + TexelOffset(x, y, pipeBankXor), sizeof(depth));
+            unstored += depth != 0.5f;
+        }
+    }
+    RequireCount(unstored, 0, "the seeded " + what + " writing depth 0.5, flushed to its plane, texels that do not hold it");
+    WritePattern(plane, true, pipeBankXor);
+    RequirePattern(device, shaders, plane, true, "the seeded " + what + " after the CPU wrote over the depth flushed to its plane", pipeBankXor);
+}
+
+void IncompatibleStorageCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane) {
+    StoreStencilRow(device, plane);
+    AgcDriver::Graphics::StorageTexture::FlushPending(Address(plane), PlaneBytes, nullptr, "test");
+    device.WaitIdle();
+    Require(AgcDriver::Graphics::StorageTexture::FindLive(Address(plane), PlaneBytes) != nullptr, "the R8 row over the depth plane is not held by a live storage image of the plane's size");
+    FillPlane(plane, 0.25f);
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, ZPlane(plane), {}), 0, "a new D32 depth surface under a live R8 storage image of its plane, after the CPU wrote 0.25 there, tested LESS at 0.5");
+}
+
+void MismatchedOwnerCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane) {
+    for (std::uint32_t block = 0; block < 4u; ++block) FillPlane(plane + block * PlaneBytes, 0.25f);
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, ZPlane(plane), {}), 0, "a 64x32 D32 depth surface over a 0.25 plane, tested LESS at 0.5");
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, ZPlane(plane), {}, PatternExtent, PatternPixels), 0, "a new 192x136 D32 depth surface at the address of a live 64x32 one, over a 0.25 plane, tested LESS at 0.5");
+}
+
+void OverlappedOwnerCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane) {
+    for (std::uint32_t block = 0; block < 4u; ++block) FillPlane(plane + block * PlaneBytes, 0.75f);
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, ZPlane(plane), {.depthTest = true, .depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.25f, .maxDepth = 0.25f}, PatternExtent, PatternPixels), PatternTexels, "a 192x136 D32 depth surface writing depth 0.25 on the GPU over a 0.75 plane");
+    const std::string what = "a new 64x32 D32 depth surface over the second 64 KiB block of a 192x136 surface that wrote 0.25 there on the GPU after the CPU wrote 0.75";
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, ZPlane(plane + PlaneBytes), {}), 0, what + ", tested LESS at 0.5");
+}
+
+void BindWithoutUnrestrictedRange(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Surface& surface, VkExtent2D extent) {
+    auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    context.depthRangeUnrestricted = false;
+    AgcDriver::Graphics::DepthTarget target{surface.depth, 0, extent, surface.format, 1.0f};
+    target.depthSwizzle = surface.swizzle;
+    target.pipeBankXor = surface.pipeBankXor;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(AgcDriver::Graphics::DepthSurfaceView(context, target) != VK_NULL_HANDLE, "a depth surface bound without VK_EXT_depth_range_unrestricted has no view");
+    }
+    device.WaitIdle();
+}
+
+void OutOfRangePlaneCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane, std::uint32_t outside, const std::string& what) {
+    FillPlane(plane, 0.25f);
+    std::memcpy(plane + TexelOffset(5, 3), &outside, sizeof(outside));
+    BindWithoutUnrestrictedRange(device, ZPlane(plane), {Width, Height});
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, ZPlane(plane), {}), Covered, what);
+}
+
+void PaddingOutOfRangeCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane, const std::string& what) {
+    constexpr std::uint32_t pipeBankXor = 0xcf00u;
+    for (std::uint32_t block = 0; block < 4u; ++block) FillPlane(plane + block * PlaneBytes, -1.0f);
+    WritePattern(plane, false, pipeBankXor);
+    BindWithoutUnrestrictedRange(device, ZPlane(plane, pipeBankXor), PatternExtent);
+    RequirePattern(device, shaders, plane, false, what, pipeBankXor);
+}
+
+void DiscardedSeedCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane, bool written) {
+    const std::string what = std::string("a D32 depth surface over a 0.25 plane, bound ") + (written ? "for depth writes" : "read-only") + " in a batch a failed submit discarded";
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    FillPlane(plane, 0.25f);
+    AgcDriver::Graphics::DepthTarget target{Address(plane), 0, {Width, Height}, VK_FORMAT_D32_SFLOAT, 1.0f};
+    target.depthSwizzle = ZSwizzle();
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        auto* recorder = AgcDriver::Graphics::Recorder::Active();
+        if (recorder == nullptr || recorder->Device() != context.device) {
+            std::printf("not checked: %s: no active recorder of this device holds the bind\n", what.c_str());
+            return;
+        }
+        recorder->Submit();
+        Require(AgcDriver::Graphics::DepthSurfaceView(context, target, written) != VK_NULL_HANDLE, what + ": the bind has no view");
+        Require(recorder->Recording(), what + ": the bind recorded nothing");
+        AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(1);
+        bool failed = false;
+        try {
+            recorder->Submit();
+        } catch (const std::runtime_error&) {
+            failed = true;
+        }
+        AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(0);
+        Require(failed, what + ": the submit did not fail");
+    }
+    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(Address(plane), PlaneBytes));
+    device.WaitIdle();
+    AgcDriver::GuestMemory::FlushGpuWrites(Address(plane), PlaneBytes);
+    std::size_t changed = 0;
+    for (std::size_t offset = 0; offset < PlaneBytes; offset += sizeof(float)) {
+        float depth;
+        std::memcpy(&depth, plane + offset, sizeof(depth));
+        changed += depth != 0.25f;
+    }
+    if (changed != 0) failures.push_back(what + ": " + std::to_string(changed) + " texels of the plane in guest memory no longer hold 0.25");
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, ZPlane(plane), {}), 0, what + ", bound again and tested LESS at 0.5");
+}
+
+void SeedUnderMultisampleColorCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane) {
+    const std::string what = "a new mirrored D32 depth surface bound over the memory of a live 4-sample RGBA8 color target";
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    if ((context.limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0) {
+        std::printf("not checked: %s: the device has no 4-sample color targets\n", what.c_str());
+        return;
+    }
+    AgcDriver::Graphics::ColorTarget color{};
+    color.address = Address(plane);
+    color.surfaceAddress = color.address;
+    color.extent = {64, 64};
+    color.surfaceExtent = color.extent;
+    color.format = VK_FORMAT_R8G8B8A8_UNORM;
+    color.tileMode = AgcDriver::Graphics::ColorTileMode::RenderTarget;
+    color.elementBytes = 4;
+    color.bytes = PlaneBytes / 4;
+    color.samples = 4;
+    const auto colorBytes = static_cast<std::size_t>(AgcDriver::Graphics::MultisampledColorBytes(color));
+    Require(colorBytes == PlaneBytes, "the 4-sample 64x64 RGBA8 target does not take one plane");
+    FillPlane(plane, 0.25f);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        auto* recorder = AgcDriver::Graphics::Recorder::Active();
+        if (recorder == nullptr || recorder->Device() != context.device) {
+            std::printf("not checked: %s: no active recorder of this device holds the bind\n", what.c_str());
+            return;
+        }
+        std::shared_ptr<void> owner;
+        Require(AgcDriver::Graphics::MultisampleTargetView(context, color, owner) != VK_NULL_HANDLE && owner != nullptr, "the 4-sample color target has no view");
+        recorder->Submit();
+    }
+    device.WaitIdle();
+    Require(AgcDriver::Graphics::MultisampledColorFillAbsorbs(color.address, colorBytes, 0u), "a fill over the live 4-sample color target is not taken as its clear before the depth bind");
+    AgcDriver::Graphics::DepthTarget target{Address(plane), 0, {Width, Height}, VK_FORMAT_D32_SFLOAT, 1.0f, 0, 0, false};
+    target.depthSwizzle = ZSwizzle();
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        if (AgcDriver::Graphics::DepthSurfaceViewWithStencilWriteIntent(context, target, false, false, false) == VK_NULL_HANDLE) failures.push_back(what + ": the bind has no view");
+        AgcDriver::Graphics::Recorder::Active()->Submit();
+    }
+    device.WaitIdle();
+    if (!AgcDriver::Graphics::MultisampledColorFillAbsorbs(color.address, colorBytes, 0u)) failures.push_back(what + ": the bind retired the color target, so a fill over it is no longer taken as its clear");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        device.WaitIdle();
+        AgcDriver::Graphics::ClearDepthSurfaces(context.device);
+        AgcDriver::Graphics::ClearMultisampleTargets(context.device);
+        AgcDriver::Graphics::ClearCachedTextures(context.device);
+    }
 }
 
 struct ChainAfterRetire {
@@ -536,6 +777,18 @@ int main() {
         static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(Address(block.Plane(18)), PlaneBytes));
         RequireCount(DepthFastClearHarness::Draw(*device, shaders, stored, {.depthTest = false, .stencilTest = true, .stencil = writeTwo}), Covered, "a mirrored D32S8 depth surface writing stencil 2 after its stencil plane was stored through a read");
         RequireCount(DepthFastClearHarness::Draw(*device, shaders, stored, {.depthTest = false, .stencilTest = true, .stencil = equalTwo}), Covered, "a mirrored D32S8 depth surface whose stencil plane was stored through a read and drawn again, tested EQUAL to 2 on the next bind");
+
+        GuestPlanePatternCase(*device, shaders, block.Plane(86), 0u, "192x136 D32 depth surface");
+        GuestPlanePatternCase(*device, shaders, block.Plane(90), 0xcf00u, "192x136 D32 depth surface with pipe/bank XOR 0xcf00");
+        IncompatibleStorageCase(*device, shaders, block.Plane(94));
+        MismatchedOwnerCase(*device, shaders, block.Plane(95));
+        OverlappedOwnerCase(*device, shaders, block.Plane(99));
+        OutOfRangePlaneCase(*device, shaders, block.Plane(103), 0x40000000u, "a new D32 depth surface over a 0.25 plane with one texel of 2.0, bound without VK_EXT_depth_range_unrestricted, tested LESS at 0.5");
+        OutOfRangePlaneCase(*device, shaders, block.Plane(108), 0x7fc00000u, "a new D32 depth surface over a 0.25 plane with one NaN texel, bound without VK_EXT_depth_range_unrestricted, tested LESS at 0.5");
+        PaddingOutOfRangeCase(*device, shaders, block.Plane(104), "a new 192x136 D32 depth surface with pipe/bank XOR 0xcf00 and -1.0 in its block padding, bound without VK_EXT_depth_range_unrestricted, tested LESS at 0.5");
+        DiscardedSeedCase(*device, shaders, block.Plane(110), false);
+        DiscardedSeedCase(*device, shaders, block.Plane(111), true);
+        SeedUnderMultisampleColorCase(*device, block.Plane(109));
 
         if (!failures.empty()) {
             std::string text;
