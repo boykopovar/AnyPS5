@@ -48,6 +48,33 @@ class FeatureTests(unittest.TestCase):
         captured.write_text(result.stdout)
         self.assertEqual(previous_sequence(captured), 18446744073709550001)
 
+    def test_preview_wire_line_matches_queued_bytes_and_invalid_axes_preserve_command(self):
+        import pad_input
+        import preview_pad_input
+        path = self.root / "command"
+        arguments = [str(path), "l1+r1", "--hold-ms", "250", "--left-stick", "0", "255",
+                     "--touch", "1919", "1079", "127", "1"]
+        preview_output = io.StringIO()
+        queue_output = io.StringIO()
+        with mock.patch.object(pad_input.time, "monotonic_ns", return_value=1000):
+            with contextlib.redirect_stdout(preview_output):
+                self.assertEqual(preview_pad_input.main(arguments), 0)
+            self.assertFalse(path.exists())
+            with contextlib.redirect_stdout(queue_output):
+                self.assertEqual(pad_input.main(arguments), 0)
+        self.assertEqual(preview_output.getvalue().encode("utf-8"), path.read_bytes())
+        self.assertIn("Queued l1+r1", queue_output.getvalue())
+
+        original = b"2000 16384 300\n"
+        path.write_bytes(original)
+        errors = io.StringIO()
+        with mock.patch.object(pad_input.time, "monotonic_ns", return_value=1000), \
+                contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as failure:
+            pad_input.main([str(path), "cross", "--left-stick", "256", "0"])
+        self.assertEqual(failure.exception.code, 2)
+        self.assertIn("stick axes must be between 0 and 255", errors.getvalue())
+        self.assertEqual(path.read_bytes(), original)
+
     def test_explicit_sequence_preview_skips_all_destination_filesystem_checks(self):
         import preview_pad_input
         output = io.StringIO()
