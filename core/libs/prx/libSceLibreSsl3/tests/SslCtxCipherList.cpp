@@ -21,6 +21,23 @@ struct CipherView {
 };
 
 constexpr std::uint64_t NoCipherMatch = 0x14FFF0B9;
+constexpr std::uint64_t MallocFailed = 0x14FFF041;
+
+int failReallocationAt = 0;
+int reallocations = 0;
+
+void* APS5_VABI Allocate(std::size_t size) { return std::malloc(size); }
+void APS5_VABI Release(void* pointer) { std::free(pointer); }
+void* APS5_VABI Calloc(std::size_t count, std::size_t size) { return std::calloc(count, size); }
+
+void* APS5_VABI Reallocate(void* pointer, std::size_t size) {
+    if (++reallocations == failReallocationAt) return nullptr;
+    return std::realloc(pointer, size);
+}
+
+void* APS5_VABI Align(std::size_t, std::size_t) { std::abort(); }
+void* APS5_VABI Realign(void*, std::size_t, std::size_t) { std::abort(); }
+int APS5_VABI PosixAlign(void**, std::size_t, std::size_t) { std::abort(); }
 
 constexpr std::array<const char*, 22> RemovedNames{
     "DES-CBC-SHA", "EDH-DSS-DES-CBC-SHA", "EDH-DSS-DES-CBC3-SHA", "EDH-RSA-DES-CBC-SHA", "ADH-DES-CBC-SHA",
@@ -136,15 +153,30 @@ void CheckKeptSuites() {
     Require(DrainErrors().empty());
 }
 
+void CheckFailedPush() {
+    Context module;
+    Require(SSL_CTX_set_cipher_list_nid_disambig1_nid_postfix(&module.ctx, "AES128-SHA") == 1);
+    reallocations = 0;
+    failReallocationAt = 1;
+    Require(SSL_CTX_set_cipher_list_nid_disambig1_nid_postfix(&module.ctx, "ALL") == 0);
+    failReallocationAt = 0;
+    Require(DrainErrors() == std::vector<std::uint64_t>{MallocFailed});
+    Require(module.Names() == std::vector<std::string>{"AES128-SHA"} && module.ById() == 1);
+}
+
 }
 
 int main() {
-    std::array<void*, 10> api{};
+    std::array<void*, 10> api{
+        reinterpret_cast<void*>(Allocate), reinterpret_cast<void*>(Release), reinterpret_cast<void*>(Calloc),
+        reinterpret_cast<void*>(Reallocate), reinterpret_cast<void*>(Align), reinterpret_cast<void*>(Realign),
+        reinterpret_cast<void*>(PosixAlign)};
     ApplicationHeapRegister_nid_no_patch(api.data());
     CheckRemovedSuitesAlone();
     CheckRemovedSuitesSkipped();
     CheckAliases();
     CheckFilteredOrder();
     CheckKeptSuites();
+    CheckFailedPush();
     return 0;
 }

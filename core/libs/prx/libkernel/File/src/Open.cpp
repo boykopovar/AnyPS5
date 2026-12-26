@@ -543,7 +543,7 @@ static int OpenNativeLocked(const std::filesystem::path& native, int flags, std:
                 error = *__error_nid_postfix();
             else if ((hostError = File::TruncateOpenedFile(fd)) == 0)
                 RecordWrittenPath_nid_no_patch(native);
-        } else if (flock_nid_postfix(fd, operation) != 0 || (truncate && ftruncate_nid_postfix(fd, 0) != 0)) {
+        } else if (flock_nid_postfix(fd, operation) != 0 || (truncate && File::TruncateLockedOpen(fd) != 0)) {
             error = *__error_nid_postfix();
         }
     } catch (...) {
