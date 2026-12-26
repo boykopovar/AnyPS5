@@ -46,14 +46,13 @@ std::uint32_t* WriteCopyData(CommandBuffer* buffer, bool compute, std::uint8_t d
     const auto srcSelect = compute ? static_cast<std::uint32_t>(src) & 0xfu : (static_cast<std::uint32_t>(src) >> 1u) & 0xfu;
     const auto dstSelect = compute ? static_cast<std::uint32_t>(dst) & 0xfu : (static_cast<std::uint32_t>(dst) >> 1u) & 0xfu;
     const auto engine = compute ? 0u : static_cast<std::uint32_t>(src) & 1u;
-    Require(compute || srcSelect != 5 || itemSize != 0 || (srcAddressOrImmediate >> 32u) == 0, function, "immediate exceeds the 32-bit item size");
     const auto control = srcSelect | (dstSelect << 8u) | (static_cast<std::uint32_t>(srcCachePolicy) << 13u) | (static_cast<std::uint32_t>(itemSize) << 16u) | (static_cast<std::uint32_t>(writeConfirm) << 20u) | (static_cast<std::uint32_t>(dstCachePolicy) << 25u) | (engine << 30u);
     return Emit(buffer, 0x40u, {control, static_cast<std::uint32_t>(srcAddressOrImmediate), static_cast<std::uint32_t>(srcAddressOrImmediate >> 32u), static_cast<std::uint32_t>(dstAddress), static_cast<std::uint32_t>(dstAddress >> 32u)}, function);
 }
 
-std::uint32_t* WriteAtomicMem(CommandBuffer* buffer, std::uint8_t engine, std::uint8_t atomicOp, std::uint8_t command, std::uint8_t cachePolicy, std::uint64_t address, std::uint64_t srcData, std::uint64_t compareData, std::uint16_t loopInterval, const char* function) {
+std::uint32_t* WriteAtomicMem(CommandBuffer* buffer, std::uint8_t engine, std::uint8_t atomicOp, std::uint8_t command, std::uint8_t cachePolicy, std::uint64_t address, std::uint64_t srcData, std::uint64_t compareData, std::uint32_t loopInterval, const char* function) {
     const auto control = (atomicOp & 0x7fu) | ((static_cast<std::uint32_t>(command) & 0xfu) << 8u) | ((static_cast<std::uint32_t>(cachePolicy) & 3u) << 25u) | ((static_cast<std::uint32_t>(engine) & 3u) << 30u);
-    return Emit(buffer, 0x1eu, {control, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), static_cast<std::uint32_t>(srcData), static_cast<std::uint32_t>(srcData >> 32u), static_cast<std::uint32_t>(compareData), static_cast<std::uint32_t>(compareData >> 32u), (static_cast<std::uint32_t>(loopInterval) >> 6u) & 0x3ffu}, function);
+    return Emit(buffer, 0x1eu, {control, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), static_cast<std::uint32_t>(srcData), static_cast<std::uint32_t>(srcData >> 32u), static_cast<std::uint32_t>(compareData), static_cast<std::uint32_t>(compareData >> 32u), std::min(loopInterval >> 6u, 0xfffu)}, function);
 }
 
 std::uint32_t* WritePrimeUtcl2(CommandBuffer* buffer, bool compute, std::uint32_t cachePermission, std::uint32_t primeMode, const volatile void* address, std::uint32_t pageCount, const char* function) {
@@ -64,12 +63,11 @@ std::uint32_t* WritePrimeUtcl2(CommandBuffer* buffer, bool compute, std::uint32_
 
 std::uint32_t* WriteData(CommandBuffer* buffer, bool compute, std::uint8_t dst, std::uint8_t cachePolicy, std::uint64_t address, const void* data, std::uint32_t count, std::uint8_t increment, std::uint8_t writeConfirm, const char* function) {
     Require(data != nullptr && count != 0 && count <= 0x3ffdu, function, "invalid write data payload");
-    CheckBits(dst, compute ? 0xfu : 0x1fu, function);
-    CheckBits(cachePolicy, 3, function);
-    CheckBits(increment, 1, function);
-    CheckBits(writeConfirm, 1, function);
-    Require(compute || (address & 3u) == 0, function, "misaligned write address");
-    Require(dst != 0 || writeConfirm == 0, function, "register writes do not support write confirmation");
+    dst &= compute ? 0xfu : 0x1fu;
+    cachePolicy &= 3u;
+    increment &= 1u;
+    writeConfirm = dst == 0 ? 0u : writeConfirm & 1u;
+    if (!compute) address &= ~std::uint64_t{3};
     std::array<std::uint32_t, 64> inlineSnapshot;
     std::vector<std::uint32_t> heapSnapshot(count > inlineSnapshot.size() ? count : 0u);
     auto* snapshot = count > inlineSnapshot.size() ? heapSnapshot.data() : inlineSnapshot.data();
@@ -86,17 +84,14 @@ std::uint32_t* WriteData(CommandBuffer* buffer, bool compute, std::uint8_t dst, 
 
 std::uint32_t* WriteWait(CommandBuffer* buffer, bool compute, std::uint8_t size, std::uint8_t compareFunction, std::uint8_t operation, std::uint8_t cachePolicy, const volatile void* address, std::uint64_t reference, std::uint64_t mask, std::uint32_t pollCycles, const char* function) {
     if (size > 1u) return nullptr;
-    Require(compareFunction <= 6, function, "invalid wait comparison");
+    Require(compareFunction <= 7, function, "invalid wait comparison");
     CheckBits(operation, size == 0 ? 0xfu : 7u, function);
-    Require((pollCycles >> 4u) <= 0xffffu, function, "wait poll interval overflow");
     if (size == 0) {
         // 32-bit waits only use the low halves; guests commonly pass a full 64-bit mask.
         reference &= 0xffffffffu;
         mask &= 0xffffffffu;
     }
     const auto guestAddress = reinterpret_cast<std::uintptr_t>(address);
-    // The address may be left null and filled in later with sceAgcWaitRegMemPatchAddress.
-    if (guestAddress != 0 && size == 0) CheckAddress(guestAddress, 4, function);
     CheckBits(guestAddress, 0xffffffffffffull, function);
     const auto waitSize = size == 0 ? 7u : 9u;
     const auto tagFlags = compute ? 0u : 4u;
@@ -109,7 +104,7 @@ std::uint32_t* WriteWait(CommandBuffer* buffer, bool compute, std::uint8_t size,
     wait[0] = Header(size == 0 ? 0x3cu : 0x93u, waitSize);
     const auto opBits = size == 0 ? ((operation & 3u) << 8u) | ((operation & 0xcu) << 4u) : ((operation & 1u) << 8u) | ((operation & 6u) << 5u);
     wait[1] = 0x10u | compareFunction | opBits | ((static_cast<std::uint32_t>(cachePolicy) & 3u) << 25u);
-    wait[2] = static_cast<std::uint32_t>(guestAddress) & (size == 0 ? ~0u : ~7u);
+    wait[2] = static_cast<std::uint32_t>(guestAddress) & (size == 0 ? ~3u : ~7u);
     wait[3] = static_cast<std::uint32_t>(guestAddress >> 32u);
     wait[4] = static_cast<std::uint32_t>(reference);
     if (size == 0) {
@@ -119,7 +114,7 @@ std::uint32_t* WriteWait(CommandBuffer* buffer, bool compute, std::uint8_t size,
         wait[6] = static_cast<std::uint32_t>(mask);
         wait[7] = static_cast<std::uint32_t>(mask >> 32u);
     }
-    wait[waitSize - 1u] = pollCycles >> 4u;
+    wait[waitSize - 1u] = std::min(pollCycles >> 4u, 0xffffu);
     wait[waitSize] = Header(0x79u, 3, tagFlags);
     wait[waitSize + 1u] = 0x342u;
     wait[waitSize + 2u] = 0xc8000000u;
