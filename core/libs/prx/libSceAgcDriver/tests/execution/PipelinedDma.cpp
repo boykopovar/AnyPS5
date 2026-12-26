@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -85,15 +87,56 @@ void ExpectNoDrain(std::uint32_t opcode, std::uint64_t before, const char* what)
     check(DrawPipeline::DrainRequestsByOpcode(opcode) == before, what);
 }
 
+void CheckRefusedDrain() {
+    using namespace AgcDriver;
+    using Range = DrawPipeline::Range;
+    constexpr auto Reason = DrawPipeline::DrainReason::Capture;
+    constexpr std::uint32_t Opcode = 0x100;
+    alignas(256) static std::array<std::uint32_t, 4> written{};
+    const auto address = reinterpret_cast<std::uint64_t>(written.data());
+    const std::array<Range, 1> ranges{{{address, address + sizeof(written)}}};
+    auto& pipeline = DrawPipeline::Queue0();
+    std::future<GuestMemory::WaitRefusal> refused;
+    {
+        Gate gate;
+        Hold(gate, address, sizeof(written));
+        const auto requests = DrawPipeline::DrainRequestsByOpcode(Opcode);
+        refused = std::async(std::launch::async, [&] {
+            const GuestMemory::RefuseWaits refuse;
+            try {
+                pipeline.DrainWrites(ranges, Reason, Opcode, "test");
+            } catch (const GuestMemory::WouldWait&) {
+            }
+            return refuse.Refused();
+        });
+        check(refused.wait_for(std::chrono::seconds(10)) == std::future_status::ready, "a drain on a thread that refuses waits waited for a queued write");
+        check(refused.get() == GuestMemory::WaitRefusal::Drain, "a drain on a thread that refuses waits was not refused as a drain");
+        check(pipeline.Outstanding() == 1, "the queued write did not stay queued behind the refused drain");
+        check(DrawPipeline::DrainRequestsByOpcode(Opcode) == requests, "a refused drain was counted as a drain request");
+    }
+    AgcDriverWaitIdle_nid_postfix();
+    const auto requests = DrawPipeline::DrainRequestsByOpcode(Opcode);
+    const auto waits = GuestMemory::ThreadWaitPoints();
+    pipeline.DrainWrites(ranges, Reason, Opcode, "test");
+    check(GuestMemory::ThreadWaitPoints() == waits + 1, "a drain of written ranges did not note exactly one wait point");
+    check(DrawPipeline::DrainRequestsByOpcode(Opcode) == requests + 1, "a drain of written ranges was not counted exactly once");
 }
 
-int main() {
+}
+
+int main(int argc, char** argv) {
 #ifdef _WIN32
     _putenv_s("APS5_PIPELINED_DRAWS", "1");
 #else
     setenv("APS5_PIPELINED_DRAWS", "1", 1);
 #endif
     try {
+        CheckRefusedDrain();
+        if (argc == 2 && std::string_view(argv[1]) == "--refused-drain") {
+            LibcRunShutdown_nid_postfix();
+            std::puts("pipelined DMA refused drain test passed");
+            return 0;
+        }
         alignas(256) static std::array<std::uint32_t, 1024> first{};
         alignas(256) static std::array<std::uint32_t, 1024> second{};
         alignas(256) static std::array<std::uint32_t, 4> pending{};
