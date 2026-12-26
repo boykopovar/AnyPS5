@@ -1,4 +1,5 @@
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceCamera/libSceCamera.hpp"
@@ -16,7 +17,8 @@ int CheckConfig(std::int32_t handle, const CameraConfig* config) {
     if (handle < 1 || !config) return SCE_CAMERA_ERROR_PARAM;
     std::uint32_t size = 0;
     const int savedErrno = errno;
-    if (!GuestCopyIn_nid_no_patch(&size, &config->sizeThis, sizeof(size)) || size != sizeof(CameraConfig)) {
+    const auto sizeField = reinterpret_cast<const std::uint8_t*>(config) + offsetof(CameraConfig, sizeThis);
+    if (!GuestCopyIn_nid_no_patch(&size, sizeField, sizeof(size)) || size != sizeof(CameraConfig)) {
         errno = savedErrno;
         return SCE_CAMERA_ERROR_PARAM;
     }
@@ -30,17 +32,8 @@ int CheckConfig(std::int32_t handle, const CameraConfig* config) {
 extern "C" {
 
 int APS5_VABI sceCameraGetConfig(std::int32_t handle, CameraConfig* config) {
-    if (handle < 1 || !config) return SCE_CAMERA_ERROR_PARAM;
-    std::uint32_t size = 0;
+    if (const int error = CheckConfig(handle, config)) return error;
     const int savedErrno = errno;
-    if (!GuestCopyIn_nid_no_patch(&size, &config->sizeThis, sizeof(size)) || size != sizeof(CameraConfig)) {
-        errno = savedErrno;
-        return SCE_CAMERA_ERROR_PARAM;
-    }
-    if (!Camera::IsOpen(handle)) {
-        errno = savedErrno;
-        return SCE_CAMERA_ERROR_NOT_OPEN;
-    }
     CameraConfig localConfig{};
     localConfig.sizeThis = sizeof(CameraConfig);
     localConfig.configType = CONFIG_TYPE1;
@@ -63,21 +56,10 @@ int APS5_VABI sceCameraSetConfigInternal(std::int32_t handle, const CameraConfig
 }
 
 int APS5_VABI sceCameraGetDeviceConfig(std::int32_t handle, CameraConfig* config) {
-    if (handle < 1 || !config) return SCE_CAMERA_ERROR_PARAM;
-    std::uint32_t size = 0;
-    const int savedErrno = errno;
-    if (!GuestCopyIn_nid_no_patch(&size, &config->sizeThis, sizeof(size)) || size != sizeof(CameraConfig)) {
-        errno = savedErrno;
-        return SCE_CAMERA_ERROR_PARAM;
-    }
-    if (!Camera::IsOpen(handle)) {
-        errno = savedErrno;
-        return SCE_CAMERA_ERROR_NOT_OPEN;
-    }
+    if (const int error = CheckConfig(handle, config)) return error;
     CameraConfig outConfig{};
     outConfig.sizeThis = sizeof(CameraConfig);
     const bool copied = GuestCopyOut_nid_no_patch(config, &outConfig, sizeof(outConfig));
-    errno = savedErrno;
     if (!copied) return SCE_CAMERA_ERROR_PARAM;
     return 0;
 }
@@ -86,7 +68,8 @@ int APS5_VABI sceCameraGetDeviceConfigWithoutHandle(CameraConfig* config) {
     if (!config) return SCE_CAMERA_ERROR_PARAM;
     std::uint32_t size = 0;
     const int savedErrno = errno;
-    if (!GuestCopyIn_nid_no_patch(&size, &config->sizeThis, sizeof(size)) || size != sizeof(CameraConfig)) {
+    const auto sizeField = reinterpret_cast<const std::uint8_t*>(config) + offsetof(CameraConfig, sizeThis);
+    if (!GuestCopyIn_nid_no_patch(&size, sizeField, sizeof(size)) || size != sizeof(CameraConfig)) {
         errno = savedErrno;
         return SCE_CAMERA_ERROR_PARAM;
     }

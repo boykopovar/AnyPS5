@@ -1,0 +1,5 @@
+# libkernel
+
+## change [EVFILT_VNODE on macOS]
+
+- [EVFILT_VNODE on macOS](../../../core/libs/prx/libkernel/Equeue/src/FileEvent.cpp) (libkernel) - as on Windows, a directory registered with `NOTE_EXTEND` never receives it: XNU reports a move between directories as `NOTE_WRITE`, with `NOTE_LINK` for a subdirectory, where [`vop_rename_post`](https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/sys/kern/vfs_subr.c#L4809-L4844) adds `NOTE_EXTEND`. Notes the host kqueue ORs between reads are split into FreeBSD's hints, without the `NOTE_LINK` XNU adds to `NOTE_DELETE` ([`vop_remove_post`](https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/sys/kern/vfs_subr.c#L4798-L4806)); the `NOTE_EXTEND` XNU posts alone when a file grows goes to the next `NOTE_WRITE` and is dropped at a `NOTE_ATTRIB`, as a growing `ftruncate` reports `NOTE_ATTRIB` alone. A `NOTE_LINK` read with a removal is lost, and a `NOTE_EXTEND` read with a growing `ftruncate` and a write can go to the wrong one

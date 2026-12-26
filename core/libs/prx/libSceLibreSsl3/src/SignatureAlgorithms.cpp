@@ -1,5 +1,6 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
-#include "prx/libSceLibreSsl/include/ObjectTable.hpp"
+#include "prx/libSceLibreSsl3/include/Objects.hpp"
+#include "prx/libc/include/GuestPtr.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <algorithm>
@@ -8,7 +9,7 @@
 
 namespace {
 
-constexpr std::array<std::array<int, 3>, 33> SignatureAlgorithms = {{
+constexpr std::array<std::array<int, 3>, 51> SignatureAlgorithms = {{
     {7, 3, 6},
     {8, 4, 6},
     {42, 41, 6},
@@ -42,26 +43,38 @@ constexpr std::array<std::array<int, 3>, 33> SignatureAlgorithms = {{
     {948, 941, 811},
     {949, 942, 811},
     {952, 0, 952},
+    {980, 64, 990},
+    {981, 675, 990},
+    {982, 672, 990},
+    {983, 673, 990},
+    {984, 674, 990},
+    {985, 64, 991},
+    {986, 675, 991},
+    {987, 672, 991},
+    {988, 673, 991},
+    {989, 674, 991},
+    {1045, 1031, 408},
+    {1046, 1032, 408},
+    {1047, 1033, 408},
+    {1048, 1034, 408},
+    {1049, 1031, 6},
+    {1050, 1032, 6},
+    {1051, 1033, 6},
+    {1052, 1034, 6},
 }};
 
 static_assert(std::all_of(SignatureAlgorithms.begin(), SignatureAlgorithms.end(), [](const auto& entry) {
-    return std::all_of(entry.begin(), entry.end(), [](int nid) { return nid >= 0 && nid < LibreSslObjectCount; });
+    return std::all_of(entry.begin(), entry.end(), [](int nid) { return nid >= 0 && nid < LibreSsl3::ObjectCount; });
 }));
 
 template <typename T>
 bool CopyGuestInPreservingErrno(T& destination, const T* source) {
-    const int savedErrno = errno;
-    const bool ok = GuestCopyIn_nid_no_patch(&destination, source, sizeof(T));
-    errno = savedErrno;
-    return ok;
+    return GuestPtr<const T>(source).CopyIn(destination);
 }
 
 template <typename T>
 bool CopyGuestOutPreservingErrno(T* destination, const T& value) {
-    const int savedErrno = errno;
-    const bool ok = GuestCopyOut_nid_no_patch(destination, &value, sizeof(T));
-    errno = savedErrno;
-    return ok;
+    return GuestPtr<T>(destination).CopyOut(value);
 }
 
 }
@@ -76,11 +89,11 @@ int APS5_VABI OBJ_find_sigid_algs_nid_postfix(int signatureNid, int* digestNid, 
     int previousDigest = 0;
     const bool hadDigest = digestNid && CopyGuestInPreservingErrno(previousDigest, digestNid);
     if (digestNid && !CopyGuestOutPreservingErrno(digestNid, (*found)[1]))
-        NotImplemented_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(__func__);
     if (keyNid && !CopyGuestOutPreservingErrno(keyNid, (*found)[2])) {
         if (hadDigest)
             CopyGuestOutPreservingErrno(digestNid, previousDigest);
-        NotImplemented_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(__func__);
     }
     return 1;
 }

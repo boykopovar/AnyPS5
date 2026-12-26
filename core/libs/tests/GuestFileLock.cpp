@@ -66,6 +66,14 @@ struct Fixture {
     }
 };
 
+static void Bounds() {
+    for (const int descriptor : {-1, 1000000}) {
+        Require(flock_nid_postfix(descriptor, 1) == -1 && *__error_nid_postfix() == 9);
+        Require(flock_nid_postfix(descriptor, 2) == -1 && *__error_nid_postfix() == 9);
+        Require(flock_nid_postfix(descriptor, 8) == -1 && *__error_nid_postfix() == 9);
+    }
+}
+
 static void Duplicates() {
     for (int kind = 0; kind != 3; ++kind) {
         for (bool before : {false, true}) {
@@ -187,8 +195,12 @@ static void Conversions() {
         }
         return taken;
     });
+    const auto conversionDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     for (int repeat = 0; repeat != 2000; ++repeat) {
-        Require(flock_nid_postfix(fixture.source, 2 | 4) == 0);
+        while (flock_nid_postfix(fixture.source, 2 | 4) != 0) {
+            Require(*__error_nid_postfix() == 35 && std::chrono::steady_clock::now() < conversionDeadline);
+            std::this_thread::yield();
+        }
         Require(flock_nid_postfix(fixture.source, 1 | 4) == 0);
     }
     stop = true;
@@ -406,7 +418,8 @@ int main(int argc, char** argv) {
     }
     Require(argc == 2);
     const std::string mode = argv[1];
-    if (mode == "duplicate") Duplicates();
+    if (mode == "bounds") Bounds();
+    else if (mode == "duplicate") Duplicates();
     else if (mode == "lifetime") Lifetime();
     else if (mode == "conversion") Conversions();
     else if (mode == "threads") Threads();

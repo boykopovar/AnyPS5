@@ -1,4 +1,5 @@
 #include "prx/libkernel_sys/include/Api.hpp"
+#include "prx/libkernel_sys/include/AdditionalExports.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "SceTypes.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
@@ -8,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -60,6 +62,32 @@ static void CheckMatchesAddressLookup() {
     Require(sceKernelGetModuleInfoInternal(byAddress.id, &byHandle) == 0);
     Require(byAddress.st_size == 0 && byHandle.st_size == sizeof(ModuleInfoEx));
     Require(std::memcmp(byHandle.name, byAddress.name, sizeof(ModuleInfoEx) - offsetof(ModuleInfoEx, name)) == 0);
+}
+
+static void CheckModuleCodeSpan() {
+    ModuleInfoEx info{};
+    info.st_size = sizeof(info);
+    Require(sceKernelGetModuleInfoFromAddr(reinterpret_cast<std::uintptr_t>(&sceKernelGetModuleInfo), 1, &info) == 0);
+    Require(libkernel_sysUnknown_2xg4JXvaJ6k_nid_no_patch(info.id, nullptr) == 0);
+    bool checkedCode = false;
+    bool checkedData = false;
+    for (std::uint32_t index = 0; index < info.segment_count; ++index) {
+        const auto& segment = info.segments[index];
+        if (segment.size == 0) continue;
+        const auto* first = reinterpret_cast<const void*>(segment.address);
+        const auto* last = reinterpret_cast<const void*>(segment.address + segment.size - 1);
+        const int expected = (segment.prot & 4) != 0 ? 1 : 0;
+        Require(libkernel_sysUnknown_2xg4JXvaJ6k_nid_no_patch(info.id, first) == expected);
+        Require(libkernel_sysUnknown_2xg4JXvaJ6k_nid_no_patch(info.id, last) == expected);
+        if (expected == 1) {
+            const auto* end = reinterpret_cast<const void*>(segment.address + segment.size);
+            Require(libkernel_sysUnknown_2xg4JXvaJ6k_nid_no_patch(info.id, end) == 0);
+        }
+        Require(libkernel_sysUnknown_2xg4JXvaJ6k_nid_no_patch(-1, first) == 0);
+        checkedCode |= expected == 1;
+        checkedData |= expected == 0;
+    }
+    Require(checkedCode && checkedData);
 }
 
 static void CheckRefusals() {
@@ -115,13 +143,25 @@ static void CheckIsModuleLoaded() {
     Require(sceKernelIsModuleLoaded("") == expected(""));
     const std::string longName(300, 'a');
     Require(sceKernelIsModuleLoaded(longName.c_str()) == SCE_KERNEL_ERROR_ESRCH);
-    Require(sceKernelIsModuleLoaded(reinterpret_cast<const char*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    const auto faults = [](auto call) {
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            const char* message = error.what();
+            constexpr const char* function = "sceKernelIsModuleLoaded";
+            return std::strncmp(message, function, std::strlen(function)) == 0 && std::strstr(message, "faults on") != nullptr;
+        }
+        return false;
+    };
+    Require(faults([] { sceKernelIsModuleLoaded(nullptr); }));
+    Require(faults([] { sceKernelIsModuleLoaded(reinterpret_cast<const char*>(0x10)); }));
 }
 
 int main() {
     CheckList();
     CheckEachModule();
     CheckMatchesAddressLookup();
+    CheckModuleCodeSpan();
     CheckRefusals();
     CheckLoadStartSysmodule();
     CheckIsModuleLoaded();

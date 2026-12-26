@@ -1,0 +1,5 @@
+# libc
+
+## change [fseeko and fsetpos]
+
+- [fseeko and fsetpos](../../../core/libs/prx/libc/src/FileAndHeap.cpp) (libc) leave a failed `SEEK_END` seek on a stream in write mode, on a nonregular file or on macOS to the host C library, which on Windows drops the read buffer when the seek fails, so the stream continues at the descriptor's read-ahead offset. Other targets are checked first, without the flush the console's `_Fspos` does before its checks: `SEEK_SET` -1 returns -1 with `errno` untouched, as on firmware 11.60; any other negative `SEEK_SET`, `SEEK_CUR` or regular-file `SEEK_END` target is `EINVAL` and one past `OFF_MAX` is `EOVERFLOW`, leaving the buffer, pushback and EOF state alone. On Linux and macOS a `SEEK_SET` target below -1 on a pipe is `EINVAL`, not `ESPIPE`. `SEEK_CUR` 0 on a pipe without unread input is `ESPIPE` where `_Fspos` skips the seek and returns 0. A stream that is not open sets `errno` 9; the console leaves it. A host seek that fails on a valid target is not checked.

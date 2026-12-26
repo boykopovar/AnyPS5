@@ -2,6 +2,7 @@
 #include "prx/libkernel/Pthread/include/WindowsThreadLocal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <limits>
 #include <mutex>
@@ -17,6 +18,7 @@
 #include <pthread.h>
 #include <system_error>
 #include <time.h>
+#include <unistd.h>
 #endif
 
 namespace TimedWait {
@@ -57,7 +59,7 @@ struct ThreadWaitState {
 };
 
 struct DeferredDrain {
-    void (*run)(void*);
+    bool (*run)(void*);
     void* argument;
 };
 
@@ -88,12 +90,18 @@ void DrainApcs() {
     ReapDeliveryDrain();
 }
 
+std::uint64_t& LastWakeNanos() {
+    thread_local std::uint64_t woke = 0;
+    return woke;
+}
+
 DWORD AlertableWait(DWORD count, const HANDLE* handles, DWORD milliseconds) {
     WaitState().bound->fetch_add(1, std::memory_order_seq_cst);
     DWORD result;
     do {
         result = WaitForMultipleObjectsEx(count, handles, FALSE, milliseconds, TRUE);
     } while (result == WAIT_IO_COMPLETION);
+    LastWakeNanos() = NowNanos();
     WaitState().bound->fetch_sub(1, std::memory_order_seq_cst);
     DrainApcs();
     return result;
@@ -112,21 +120,81 @@ HANDLE CreateHighResolutionTimer() {
     return CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
 }
 
-bool TimerWait(HANDLE timer, std::uint64_t nanos) {
-    struct Nesting {
-        int& depth;
-        HANDLE own;
-        explicit Nesting(int& depth) : depth(depth), own(depth != 0 ? CreateHighResolutionTimer() : nullptr) { ++depth; }
-        ~Nesting() {
-            --depth;
-            if (own) CloseHandle(own);
+constexpr std::uint64_t CALIBRATION_WAIT_NANOS = 1000000ULL;
+constexpr std::size_t CALIBRATION_WAITS = 9;
+constexpr std::uint64_t MAX_TIMER_LATE_NANOS = 1000000ULL;
+constexpr std::uint64_t LATE_LEAD_SHARE = 8;
+constexpr std::uint64_t LATE_AVERAGE_WEIGHT = 16;
+
+std::uint64_t CalibratedTimerLateNanos() {
+    const HANDLE timer = CreateHighResolutionTimer();
+    if (!timer) return 0;
+    std::array<std::uint64_t, CALIBRATION_WAITS> samples{};
+    for (auto& sample : samples) {
+        LARGE_INTEGER due{};
+        due.QuadPart = -static_cast<LONGLONG>(CALIBRATION_WAIT_NANOS / 100ULL);
+        const std::uint64_t start = NowNanos();
+        if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) || WaitForSingleObject(timer, 100) != WAIT_OBJECT_0) {
+            CloseHandle(timer);
+            return 0;
         }
-    } nesting(WaitState().timerDepth);
-    if (nesting.depth > 1) timer = nesting.own;
-    if (!timer) return false;
+        const std::uint64_t elapsed = NowNanos() - start;
+        sample = elapsed > CALIBRATION_WAIT_NANOS ? elapsed - CALIBRATION_WAIT_NANOS : 0;
+    }
+    CloseHandle(timer);
+    std::sort(samples.begin(), samples.end());
+    return std::min(samples[CALIBRATION_WAITS / 2], MAX_TIMER_LATE_NANOS);
+}
+
+std::atomic<std::uint64_t>& TimerLateAverage() {
+    static std::atomic<std::uint64_t> average{CalibratedTimerLateNanos()};
+    return average;
+}
+
+void RecordTimerLate(std::uint64_t dueNanos) {
+    const std::uint64_t woke = LastWakeNanos();
+    const std::uint64_t sample = std::min(woke > dueNanos ? woke - dueNanos : 0, MAX_TIMER_LATE_NANOS);
+    auto& average = TimerLateAverage();
+    const std::uint64_t previous = average.load(std::memory_order_relaxed);
+    average.store((previous * (LATE_AVERAGE_WEIGHT - 1) + sample) / LATE_AVERAGE_WEIGHT, std::memory_order_relaxed);
+}
+
+std::uint64_t LeadNanos(std::uint64_t remainingNanos) {
+    return LEAD_NANOS + std::min(TimerLateAverage().load(std::memory_order_relaxed), remainingNanos / LATE_LEAD_SHARE);
+}
+
+class SleepTimer {
+public:
+    explicit SleepTimer(unsigned kind) : depth(WaitState().timerDepth), nested(depth != 0),
+        handle(nested ? CreateHighResolutionTimer() : ThreadTimer(kind)) { ++depth; }
+    ~SleepTimer() {
+        --depth;
+        if (nested && handle) CloseHandle(handle);
+    }
+    SleepTimer(const SleepTimer&) = delete;
+    SleepTimer& operator=(const SleepTimer&) = delete;
+    HANDLE Get() const { return handle; }
+
+private:
+    int& depth;
+    bool nested;
+    HANDLE handle;
+};
+
+LARGE_INTEGER RelativeTimerDue(std::uint64_t nanos) {
     LARGE_INTEGER due{};
-    due.QuadPart = -static_cast<LONGLONG>(nanos / 100ULL);
+    const std::uint64_t ticks100ns = nanos / 100ULL;
+    constexpr std::uint64_t maxRelativeTicks = static_cast<std::uint64_t>(std::numeric_limits<LONGLONG>::max());
+    due.QuadPart = -static_cast<LONGLONG>(ticks100ns > maxRelativeTicks ? maxRelativeTicks : ticks100ns);
     if (due.QuadPart == 0) due.QuadPart = -1;
+    return due;
+}
+
+bool TimerWait(unsigned kind, std::uint64_t nanos) {
+    SleepTimer lease(kind);
+    const HANDLE timer = lease.Get();
+    if (!timer) return false;
+    LARGE_INTEGER due = RelativeTimerDue(nanos);
     if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) return false;
     return AlertableWait(1, &timer, INFINITE) == WAIT_OBJECT_0;
 }
@@ -137,14 +205,50 @@ DWORD WholeMilliseconds(std::uint64_t nanos) {
 }
 
 void SleepNanosCoarse(std::uint64_t nanos) {
-    const HANDLE timer = ThreadTimer(0);
-    if (TimerWait(timer, nanos)) return;
-    AlertableSleep(static_cast<DWORD>((nanos + 999999ULL) / 1000000ULL));
+    if (TimerWait(0, nanos)) return;
+    const std::uint64_t millis = nanos / 1000000ULL + (nanos % 1000000ULL != 0 ? 1ULL : 0ULL);
+    AlertableSleep(static_cast<DWORD>(millis > 0xFFFFFFFEULL ? 0xFFFFFFFEULL : millis));
 }
 
 #endif
 
 }  // namespace
+
+namespace {
+
+thread_local ThreadExitCleanupNode* threadExitCleanupHead = nullptr;
+
+}  // namespace
+
+void RegisterThreadExitCleanup(ThreadExitCleanupNode* node, void (*run)(void*), void* argument) {
+    node->run = run;
+    node->argument = argument;
+    node->next = threadExitCleanupHead;
+    threadExitCleanupHead = node;
+}
+
+void UnregisterThreadExitCleanup(ThreadExitCleanupNode* node) {
+    ThreadExitCleanupNode** link = &threadExitCleanupHead;
+    while (*link) {
+        if (*link == node) {
+            *link = node->next;
+            node->next = nullptr;
+            return;
+        }
+        link = &(*link)->next;
+    }
+}
+
+void RunThreadExitCleanup() {
+    ThreadExitCleanupNode* node = threadExitCleanupHead;
+    threadExitCleanupHead = nullptr;
+    while (node) {
+        auto* const next = node->next;
+        node->next = nullptr;
+        node->run(node->argument);
+        node = next;
+    }
+}
 
 #ifdef _WIN32
 
@@ -156,10 +260,12 @@ struct Waiter {
     Waiter* next = nullptr;
     Waiter* nested = nullptr;
     const void* key = nullptr;
+    Condition* condition = nullptr;
     HANDLE wake = nullptr;
     std::uint64_t shortSleepRunStartNanos = 0;
     std::uint64_t shortSleepEndNanos = 0;
     bool queued = false;
+    bool broadcast = false;
     bool busy = false;
 
     ~Waiter() {
@@ -180,7 +286,7 @@ void SetDeliveryDrainPostHook(void (*hook)()) {
     DrainPostHook().store(hook, std::memory_order_release);
 }
 
-void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* targetFinished, void (*run)(void*), void* argument) {
+void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* targetFinished, bool (*run)(void*), void* argument) {
     if (const auto hook = DrainPostHook().load(std::memory_order_acquire)) hook();
     bool queued = false;
     {
@@ -193,7 +299,7 @@ void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* target
     if (!queued) run(argument);
 }
 
-void ReapDeliveryDrain() {
+bool ReapDeliveryDrain() {
     std::vector<DeferredDrain> deferred;
     {
         const std::lock_guard lock(drainBoxesLock);
@@ -203,7 +309,10 @@ void ReapDeliveryDrain() {
             drainBoxes.erase(box);
         }
     }
-    for (const auto& entry : deferred) entry.run(entry.argument);
+    bool delivered = false;
+    for (const auto& entry : deferred)
+        if (entry.run(entry.argument)) delivered = true;
+    return delivered;
 }
 
 std::size_t DeliveryDrainPending() {
@@ -231,7 +340,7 @@ void SleepShort(std::uint64_t nanos) {
     const std::uint64_t deadlineNanos = now + nanos;
     if (now - waiter->shortSleepEndNanos >= nanos) waiter->shortSleepRunStartNanos = now;
     if (now - waiter->shortSleepRunStartNanos >= SHORT_SLEEP_SPIN_RUN_NANOS) {
-        if (!TimerWait(ThreadTimer(0), nanos)) AlertableSleep(1);
+        if (!TimerWait(0, nanos)) AlertableSleep(1);
         now = NowNanos();
     }
     {
@@ -260,17 +369,20 @@ bool EventSet(HANDLE event, DWORD milliseconds) {
 }
 
 bool WaitEventUntil(Waiter* waiter, std::uint64_t deadlineNanos) {
+    const std::uint64_t start = NowNanos();
+    const std::uint64_t lead = LeadNanos(deadlineNanos > start ? deadlineNanos - start : 0);
     for (;;) {
         const std::uint64_t now = NowNanos();
         if (now >= deadlineNanos) return EventSet(waiter->event, 0);
         const std::uint64_t remaining = deadlineNanos - now;
-        if (remaining > LEAD_NANOS) {
-            const std::uint64_t bulk = remaining - LEAD_NANOS;
-            LARGE_INTEGER due{};
-            due.QuadPart = -static_cast<LONGLONG>(bulk / 100ULL);
+        if (remaining > lead) {
+            const std::uint64_t bulk = remaining - lead;
+            LARGE_INTEGER due = RelativeTimerDue(bulk);
             if (waiter->timer && SetWaitableTimer(waiter->timer, &due, 0, nullptr, nullptr, FALSE)) {
                 HANDLE handles[2] = {waiter->event, waiter->timer};
-                if (AlertableWait(2, handles, INFINITE) == WAIT_OBJECT_0) return true;
+                const DWORD result = AlertableWait(2, handles, INFINITE);
+                if (result == WAIT_OBJECT_0) return true;
+                if (result == WAIT_OBJECT_0 + 1) RecordTimerLate(deadlineNanos - lead);
                 continue;
             }
             if (EventSet(waiter->event, WholeMilliseconds(bulk))) return true;
@@ -283,9 +395,21 @@ bool WaitEventUntil(Waiter* waiter, std::uint64_t deadlineNanos) {
 
 }  // namespace
 
+static_assert(sizeof(SRWLOCK) == sizeof(void*) && alignof(SRWLOCK) <= alignof(void*));
+
+void QueueLock::lock() noexcept {
+    AcquireSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&state));
+}
+
+void QueueLock::unlock() noexcept {
+    ReleaseSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&state));
+}
+
 Waiter* Condition::enqueue() {
     Waiter* waiter = AcquireWaiter();
     std::lock_guard lock(queueLock);
+    waiter->condition = this;
+    waiter->broadcast = false;
     waiter->queued = true;
     waiter->next = nullptr;
     waiter->previous = tail;
@@ -327,7 +451,7 @@ bool Condition::waitSignalUntil(Waiter* waiter, std::uint64_t deadlineNanos) {
 
 void Condition::NotifyOne() {
     if (Coarse()) {
-        if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse.notify_one();
+        if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse->notify_one();
         return;
     }
     std::lock_guard lock(queueLock);
@@ -339,14 +463,25 @@ void Condition::NotifyOne() {
 
 void Condition::NotifyAll() {
     if (Coarse()) {
-        if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse.notify_all();
+        if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse->notify_all();
         return;
     }
     std::lock_guard lock(queueLock);
     while (Waiter* waiter = head) {
+        waiter->broadcast = true;
         unlink(waiter);
         SetEvent(waiter->event);
     }
+}
+
+void Condition::abandon(Waiter* waiter) {
+    bool passOn;
+    {
+        std::lock_guard lock(queueLock);
+        passOn = !waiter->queued && !waiter->broadcast;
+        if (waiter->queued) unlink(waiter);
+    }
+    if (passOn) NotifyOne();
 }
 
 DeliveryDeferral::DeliveryDeferral() {
@@ -398,6 +533,25 @@ bool LeavePark(ParkBucket& bucket, Waiter* waiter) {
     return signaled;
 }
 
+void WakeParked(ParkBucket& bucket, const void* key) {
+    for (Waiter* waiter = bucket.head; waiter; waiter = waiter->next) {
+        if (waiter->key != key) continue;
+        UnlinkParked(bucket, waiter);
+        SetEvent(waiter->event);
+        return;
+    }
+}
+
+void AbandonPark(Waiter* waiter) {
+    auto& bucket = ParkBucketFor(waiter->key);
+    {
+        std::lock_guard lock(bucket.lock);
+        if (waiter->queued) UnlinkParked(bucket, waiter);
+        else WakeParked(bucket, waiter->key);
+    }
+    bucket.parked.fetch_sub(1, std::memory_order_seq_cst);
+}
+
 void ReleaseParked(ParkBucket& bucket, Waiter* waiter) {
     bucket.parked.fetch_sub(1, std::memory_order_seq_cst);
     waiter->busy = false;
@@ -417,6 +571,7 @@ Waiter* BeginPark(const void* key) {
         DeliveryDeferral deferral;
         waiter = AcquireWaiter();
         waiter->key = key;
+        waiter->condition = nullptr;
         bucket.parked.fetch_add(1, std::memory_order_seq_cst);
         std::lock_guard lock(bucket.lock);
         waiter->queued = true;
@@ -451,40 +606,323 @@ void Unpark(const void* key) {
     {
         DeliveryDeferral deferral;
         std::lock_guard lock(bucket.lock);
-        for (Waiter* waiter = bucket.head; waiter; waiter = waiter->next) {
-            if (waiter->key != key) continue;
-            UnlinkParked(bucket, waiter);
-            SetEvent(waiter->event);
-            break;
-        }
+        WakeParked(bucket, key);
     }
     DrainApcs();
 }
 
+void ReleaseAbandonedWaits() {
+    DeliveryDeferral deferral;
+    for (Waiter* waiter = WindowsThreadLocal<Waiter>::Find(); waiter; waiter = waiter->nested) {
+        if (!waiter->busy) continue;
+        if (waiter->condition) waiter->condition->abandon(waiter);
+        else AbandonPark(waiter);
+        WaitForSingleObject(waiter->event, 0);
+        waiter->busy = false;
+    }
+}
+
 #else
 
+struct Waiter {
+#ifdef __APPLE__
+    dispatch_semaphore_t semaphore = nullptr;
+#else
+    sem_t semaphore{};
+#endif
+    Waiter* previous = nullptr;
+    Waiter* next = nullptr;
+    Waiter* nested = nullptr;
+    Condition* condition = nullptr;
+    std::atomic<bool> queued{false};
+    bool broadcast = false;
+    bool signaled = false;
+    bool busy = false;
+
+    Waiter() {
+#ifdef __APPLE__
+        semaphore = dispatch_semaphore_create(0);
+        if (semaphore == nullptr) throw std::runtime_error("TimedWait: cannot create a wait semaphore");
+#else
+        if (sem_init(&semaphore, 0, 0) != 0) throw std::system_error(errno, std::generic_category(), "TimedWait: cannot create a wait semaphore");
+#endif
+    }
+
+    ~Waiter() {
+#ifdef __APPLE__
+        if (semaphore) dispatch_release(semaphore);
+#else
+        sem_destroy(&semaphore);
+#endif
+    }
+
+    Waiter(const Waiter&) = delete;
+    Waiter& operator=(const Waiter&) = delete;
+};
+
+namespace {
+
+struct ThreadWaiterRoot {
+    Waiter* root = nullptr;
+    ~ThreadWaiterRoot() {
+        for (Waiter* waiter = root; waiter;) {
+            Waiter* const next = waiter->nested;
+            if (!waiter->queued.load(std::memory_order_acquire)) delete waiter;
+            waiter = next;
+        }
+    }
+};
+
+ThreadWaiterRoot& ThisThreadWaiterRoot() {
+    static thread_local ThreadWaiterRoot root;
+    return root;
+}
+
+Waiter* FindThreadWaiter() {
+    return ThisThreadWaiterRoot().root;
+}
+
+void PostWaiter(Waiter* waiter) {
+#ifdef __APPLE__
+    dispatch_semaphore_signal(waiter->semaphore);
+#else
+    while (sem_post(&waiter->semaphore) != 0 && errno == EINTR) {}
+#endif
+}
+
+bool DrainWaiter(Waiter* waiter) {
+#ifdef __APPLE__
+    return dispatch_semaphore_wait(waiter->semaphore, DISPATCH_TIME_NOW) == 0;
+#else
+    for (;;) {
+        if (sem_trywait(&waiter->semaphore) == 0) return true;
+        if (errno == EINTR) continue;
+        return false;
+    }
+#endif
+}
+
+bool WaitWaiter(Waiter* waiter, const std::uint64_t* deadlineNanos) {
+#ifdef __APPLE__
+    if (deadlineNanos == nullptr) return dispatch_semaphore_wait(waiter->semaphore, DISPATCH_TIME_FOREVER) == 0;
+    const std::uint64_t now = NowNanos();
+    const std::uint64_t remaining = *deadlineNanos > now ? *deadlineNanos - now : 0;
+    const dispatch_time_t deadline = remaining >= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ? DISPATCH_TIME_FOREVER : dispatch_time(DISPATCH_TIME_NOW, static_cast<std::int64_t>(remaining));
+    return dispatch_semaphore_wait(waiter->semaphore, deadline) == 0;
+#else
+    timespec deadline{};
+    if (deadlineNanos != nullptr) deadline = {static_cast<time_t>(*deadlineNanos / 1000000000ULL), static_cast<long>(*deadlineNanos % 1000000000ULL)};
+    for (;;) {
+        const int result = deadlineNanos == nullptr ? sem_wait(&waiter->semaphore) : sem_clockwait(&waiter->semaphore, CLOCK_MONOTONIC, &deadline);
+        if (result == 0) return true;
+        if (errno == ETIMEDOUT) return false;
+        if (errno != EINTR) throw std::system_error(errno, std::generic_category(), "TimedWait: cannot wait for a wait semaphore");
+    }
+#endif
+}
+
+Waiter* AcquireWaiter() {
+    Waiter*& root = ThisThreadWaiterRoot().root;
+    if (root == nullptr) root = new Waiter();
+    Waiter* waiter = root;
+    while (waiter->busy) {
+        if (waiter->nested == nullptr) waiter->nested = new Waiter();
+        waiter = waiter->nested;
+    }
+    waiter->busy = true;
+    return waiter;
+}
+
+}
+
+Waiter* Condition::enqueue() {
+    DeliveryDeferral deferral;
+    Waiter* waiter = AcquireWaiter();
+    std::lock_guard lock(queueLock);
+    waiter->condition = this;
+    waiter->broadcast = false;
+    waiter->signaled = false;
+    waiter->queued.store(true, std::memory_order_relaxed);
+    waiter->next = nullptr;
+    waiter->previous = tail;
+    if (tail) tail->next = waiter;
+    else head = waiter;
+    tail = waiter;
+    return waiter;
+}
+
+void Condition::unlink(Waiter* waiter) {
+    if (waiter->previous) waiter->previous->next = waiter->next;
+    else head = waiter->next;
+    if (waiter->next) waiter->next->previous = waiter->previous;
+    else tail = waiter->previous;
+    waiter->previous = nullptr;
+    waiter->next = nullptr;
+}
+
+void Condition::waitSignal(Waiter* waiter) {
+    const int savedErrno = errno;
+    WaitWaiter(waiter, nullptr);
+    errno = savedErrno;
+    DeliverDeferred();
+}
+
+bool Condition::waitSignalUntil(Waiter* waiter, std::uint64_t deadlineNanos) {
+    const int savedErrno = errno;
+    bool signaled = WaitWaiter(waiter, &deadlineNanos);
+    errno = savedErrno;
+    {
+        DeliveryDeferral deferral;
+        std::lock_guard lock(queueLock);
+        if (waiter->queued.load(std::memory_order_relaxed)) {
+            unlink(waiter);
+            waiter->queued.store(false, std::memory_order_release);
+        } else if (!signaled) {
+            DrainWaiter(waiter);
+            signaled = true;
+        }
+    }
+    DeliverDeferred();
+    return signaled;
+}
+
+void Condition::retireWaiter(Waiter* waiter) {
+    {
+        DeliveryDeferral deferral;
+        std::lock_guard lock(queueLock);
+        waiter->signaled = false;
+        waiter->broadcast = false;
+        waiter->condition = nullptr;
+        waiter->busy = false;
+    }
+    DeliverDeferred();
+}
+
 void Condition::NotifyOne() {
-    if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse.notify_one();
+    {
+        DeliveryDeferral deferral;
+        std::lock_guard lock(queueLock);
+        if (Waiter* waiter = head) {
+            unlink(waiter);
+            waiter->signaled = true;
+            PostWaiter(waiter);
+            waiter->queued.store(false, std::memory_order_release);
+        }
+    }
+    DeliverDeferred();
 }
 
 void Condition::NotifyAll() {
-    if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse.notify_all();
+    {
+        DeliveryDeferral deferral;
+        std::lock_guard lock(queueLock);
+        while (Waiter* waiter = head) {
+            waiter->broadcast = true;
+            waiter->signaled = true;
+            unlink(waiter);
+            PostWaiter(waiter);
+            waiter->queued.store(false, std::memory_order_release);
+        }
+    }
+    DeliverDeferred();
+}
+
+void Condition::abandon(Waiter* waiter) {
+    bool passOn = false;
+    {
+        DeliveryDeferral deferral;
+        std::lock_guard lock(queueLock);
+        if (waiter->queued.load(std::memory_order_relaxed)) {
+            unlink(waiter);
+#ifdef __APPLE__
+            dispatch_semaphore_signal(waiter->semaphore);
+#endif
+            waiter->queued.store(false, std::memory_order_release);
+        } else if (waiter->signaled) {
+            passOn = !waiter->broadcast;
+            DrainWaiter(waiter);
+        }
+        waiter->signaled = false;
+        waiter->broadcast = false;
+        waiter->condition = nullptr;
+        waiter->busy = false;
+    }
+    if (passOn) NotifyOne();
+    DeliverDeferred();
+}
+
+void ReleaseAbandonedWaits() {
+    DeliveryDeferral deferral;
+    for (Waiter* waiter = FindThreadWaiter(); waiter; waiter = waiter->nested) {
+        if (!waiter->busy) continue;
+        if (waiter->condition) waiter->condition->abandon(waiter);
+        waiter->busy = false;
+        waiter->condition = nullptr;
+    }
 }
 
 namespace {
 
 constinit thread_local std::atomic<int> deferralDepth{0};
-constinit thread_local std::atomic<int> deferredSignal{0};
+constexpr int DeferredSignalLimit = 256;
+constinit thread_local std::array<std::atomic<int>, DeferredSignalLimit> deferredSignals{};
+constinit thread_local std::atomic<int> deferredSignalCount{0};
+constinit thread_local std::atomic<int> suspendSafeDepth{0};
+constexpr std::size_t LeftWaitCapacity = 32;
+
+struct LeftWait {
+    std::atomic<std::uint64_t> rip{0};
+    std::atomic<std::uint64_t> rsp{0};
+    std::atomic<int> depth{0};
+};
+
+constinit thread_local std::array<LeftWait, LeftWaitCapacity> leftWaits{};
+
+int TakeLeftWait(std::uint64_t rip, std::uint64_t rsp) {
+    for (auto& left : leftWaits) {
+        if (left.depth.load() != 0 && left.rip.load() == rip && left.rsp.load() == rsp) return left.depth.exchange(0);
+    }
+    return 0;
+}
+
+void RecordLeftWait(std::uint64_t rip, std::uint64_t rsp, int depth) {
+    LeftWait* slot = nullptr;
+    for (auto& left : leftWaits) {
+        if (left.depth.load() == 0) {
+            if (slot == nullptr) slot = &left;
+            continue;
+        }
+        if (left.rip.load() == rip && left.rsp.load() == rsp) {
+            left.depth.store(depth);
+            return;
+        }
+    }
+    if (slot == nullptr) {
+        static constexpr char message[] = "sceKernelRaiseException: exception handlers left more than 32 suspend-safe waits of one thread without resuming them\n";
+        const auto written = write(STDERR_FILENO, message, sizeof(message) - 1);
+        static_cast<void>(written);
+        std::abort();
+    }
+    slot->rip.store(rip);
+    slot->rsp.store(rsp);
+    slot->depth.store(depth);
+}
 
 class DeliveryAllowance {
 public:
-    DeliveryAllowance() : depth(deferralDepth.exchange(0)) { DeliverDeferred(); }
-    ~DeliveryAllowance() { deferralDepth.store(depth); }
+    DeliveryAllowance() : depth(deferralDepth.exchange(0)), safeDepth(suspendSafeDepth.fetch_add(1)) {
+        DeliverDeferred();
+    }
+    ~DeliveryAllowance() {
+        suspendSafeDepth.store(safeDepth);
+        deferralDepth.store(depth);
+    }
     DeliveryAllowance(const DeliveryAllowance&) = delete;
     DeliveryAllowance& operator=(const DeliveryAllowance&) = delete;
 
 private:
     int depth;
+    int safeDepth;
 };
 
 }
@@ -499,14 +937,48 @@ DeliveryDeferral::~DeliveryDeferral() {
 
 void DeliverDeferred() {
     if (deferralDepth.load() != 0) return;
-    const int signum = deferredSignal.exchange(0);
-    if (signum != 0) pthread_kill(pthread_self(), signum);
+    if (deferredSignalCount.load(std::memory_order_seq_cst) == 0) return;
+    for (int signum = 1; signum < DeferredSignalLimit; ++signum) {
+        for (;;) {
+            int count = deferredSignals[signum].load(std::memory_order_seq_cst);
+            if (count == 0) break;
+            if (!deferredSignals[signum].compare_exchange_strong(count, count - 1, std::memory_order_seq_cst)) continue;
+            deferredSignalCount.fetch_sub(1, std::memory_order_seq_cst);
+            pthread_kill(pthread_self(), signum);
+        }
+    }
 }
 
 bool DeferDelivery(int signum) {
     if (deferralDepth.load() == 0) return false;
-    deferredSignal.store(signum);
+    if (signum > 0 && signum < DeferredSignalLimit) {
+        deferredSignals[signum].fetch_add(1, std::memory_order_seq_cst);
+        deferredSignalCount.fetch_add(1, std::memory_order_seq_cst);
+    }
     return true;
+}
+
+bool InSuspendSafeWait() {
+    return suspendSafeDepth.load() != 0;
+}
+
+SuspendSafeWait::SuspendSafeWait() : depth(suspendSafeDepth.fetch_add(1)) {}
+
+SuspendSafeWait::~SuspendSafeWait() {
+    suspendSafeDepth.store(depth);
+}
+
+SuspendSafeWaitHidden::SuspendSafeWaitHidden() : depth(suspendSafeDepth.exchange(0)) {}
+
+SuspendSafeWaitHidden::~SuspendSafeWaitHidden() {
+    suspendSafeDepth.store(depth);
+}
+
+void SuspendSafeWaitHidden::ResumeAt(std::uint64_t interruptedRip, std::uint64_t interruptedRsp, std::uint64_t rip, std::uint64_t rsp) {
+    if (rip == interruptedRip && rsp == interruptedRsp) return;
+    const int left = depth;
+    depth = TakeLeftWait(rip, rsp);
+    if (left != 0) RecordLeftWait(interruptedRip, interruptedRsp, left);
 }
 
 #ifdef __APPLE__
@@ -519,10 +991,17 @@ SingleWaiterCondition::~SingleWaiterCondition() {
 }
 
 void SingleWaiterCondition::NotifyOne() {
+    const int savedErrno = errno;
     dispatch_semaphore_signal(semaphore);
+    errno = savedErrno;
 }
 
 bool SingleWaiterCondition::waitSignal(const std::uint64_t* deadlineNanos) {
+    const int savedErrno = errno;
+    struct RestoreErrno {
+        int saved;
+        ~RestoreErrno() { errno = saved; }
+    } restore{savedErrno};
     DeliveryAllowance allowance;
     if (deadlineNanos == nullptr) return dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER) == 0;
     const std::uint64_t now = NowNanos();
@@ -540,10 +1019,17 @@ SingleWaiterCondition::~SingleWaiterCondition() {
 }
 
 void SingleWaiterCondition::NotifyOne() {
+    const int savedErrno = errno;
     sem_post(&semaphore);
+    errno = savedErrno;
 }
 
 bool SingleWaiterCondition::waitSignal(const std::uint64_t* deadlineNanos) {
+    const int savedErrno = errno;
+    struct RestoreErrno {
+        int saved;
+        ~RestoreErrno() { errno = saved; }
+    } restore{savedErrno};
     DeliveryAllowance allowance;
     timespec deadline{};
     if (deadlineNanos != nullptr) deadline = {static_cast<time_t>(*deadlineNanos / 1000000000ULL), static_cast<long>(*deadlineNanos % 1000000000ULL)};
@@ -569,6 +1055,14 @@ bool Coarse() {
     return coarse;
 #else
     return true;
+#endif
+}
+
+std::uint64_t TimerLateNanos() {
+#ifdef _WIN32
+    return TimerLateAverage().load(std::memory_order_relaxed);
+#else
+    return 0;
 #endif
 }
 
@@ -601,12 +1095,20 @@ std::uint64_t RemainingMicros(std::uint64_t deadlineNanos) {
     return deadlineNanos > now ? (deadlineNanos - now) / 1000ULL : 0;
 }
 
+std::uint64_t WaitMicros(std::uint64_t deadlineNanos) {
+    const std::uint64_t now = NowNanos();
+    if (deadlineNanos <= now) return 0;
+    const std::uint64_t nanos = deadlineNanos - now;
+    return nanos / 1000ULL + (nanos % 1000ULL != 0 ? 1ULL : 0ULL);
+}
+
 void SleepUntil(std::uint64_t deadlineNanos) {
 #ifdef _WIN32
     std::uint64_t now = NowNanos();
-    if (deadlineNanos > now + LEAD_NANOS) {
-        const HANDLE timer = ThreadTimer(1);
-        if (!TimerWait(timer, deadlineNanos - now - LEAD_NANOS)) AlertableSleep(WholeMilliseconds(deadlineNanos - now - LEAD_NANOS));
+    const std::uint64_t lead = LeadNanos(deadlineNanos > now ? deadlineNanos - now : 0);
+    if (deadlineNanos > now + lead) {
+        if (TimerWait(1, deadlineNanos - now - lead)) RecordTimerLate(deadlineNanos - lead);
+        else AlertableSleep(WholeMilliseconds(deadlineNanos - now - lead));
         now = NowNanos();
     }
     {
@@ -650,15 +1152,17 @@ bool SleepNanosUnlessChanged(std::uint64_t nanos, const std::atomic<std::uint64_
     ResetEvent(waiter->wake);
     std::uint64_t now = NowNanos();
     if (counter.load(std::memory_order_seq_cst) != observed) return true;
-    if (deadlineNanos > now + LEAD_NANOS) {
-        const HANDLE handles[2] = {ThreadTimer(1), waiter->wake};
-        LARGE_INTEGER due{};
-        due.QuadPart = -static_cast<LONGLONG>((deadlineNanos - now - LEAD_NANOS) / 100ULL);
-        if (due.QuadPart == 0) due.QuadPart = -1;
+    const std::uint64_t lead = LeadNanos(deadlineNanos > now ? deadlineNanos - now : 0);
+    if (deadlineNanos > now + lead) {
+        SleepTimer timer(1);
+        const HANDLE handles[2] = {timer.Get(), waiter->wake};
+        LARGE_INTEGER due = RelativeTimerDue(deadlineNanos - now - lead);
         if (handles[0] && SetWaitableTimer(handles[0], &due, 0, nullptr, nullptr, FALSE)) {
-            if (AlertableWait(2, handles, INFINITE) == WAIT_OBJECT_0 + 1) CancelWaitableTimer(handles[0]);
+            const DWORD result = AlertableWait(2, handles, INFINITE);
+            if (result == WAIT_OBJECT_0) RecordTimerLate(deadlineNanos - lead);
+            else if (result == WAIT_OBJECT_0 + 1) CancelWaitableTimer(handles[0]);
         } else {
-            AlertableWait(1, &handles[1], WholeMilliseconds(deadlineNanos - now - LEAD_NANOS));
+            AlertableWait(1, &handles[1], WholeMilliseconds(deadlineNanos - now - lead));
         }
         if (counter.load(std::memory_order_seq_cst) != observed) return true;
         now = NowNanos();

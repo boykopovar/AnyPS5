@@ -1,5 +1,6 @@
 #include "prx/libc/libc.hpp"
 #include <bit>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -58,7 +59,101 @@ static void CheckNorm(short (APS5_VABI* function)(std::uint16_t*), T input, shor
     Require(function(reinterpret_cast<std::uint16_t*>(&value)) == code && SameBits(value, expected));
 }
 
+template <typename Call>
+static bool RejectsKeepingErrno(Call call) {
+    errno = 71;
+    bool caught = false;
+    try { call(); }
+    catch (const std::invalid_argument&) { caught = true; }
+    return caught && errno == 71;
+}
+
+static void CheckScalingGuestPointers() {
+    static const double readOnlyDouble = 1.5;
+    static const float readOnlyFloat = 1.5f;
+    static const double readOnlyInfinity = INFINITY;
+    static const short readOnlyExponent = 7;
+    auto* const unmappedDouble = reinterpret_cast<double*>(std::uintptr_t{0x10});
+    auto* const unmappedFloat = reinterpret_cast<float*>(std::uintptr_t{0x10});
+    auto* const unmappedExponent = reinterpret_cast<short*>(std::uintptr_t{0x10});
+    auto* const lockedExponent = const_cast<short*>(&readOnlyExponent);
+    double doubleValue = 12.0;
+    float floatValue = 12.0f;
+    short exponent = 77;
+    Require(RejectsKeepingErrno([&] { _Dscale_nid_postfix(unmappedDouble, 3); }));
+    Require(RejectsKeepingErrno([&] { _Dscale_nid_postfix(const_cast<double*>(&readOnlyDouble), 3); }));
+    Require(RejectsKeepingErrno([&] { _FDscale_nid_postfix(unmappedFloat, 3); }));
+    Require(RejectsKeepingErrno([&] { _FDscale_nid_postfix(const_cast<float*>(&readOnlyFloat), 3); }));
+    Require(RejectsKeepingErrno([&] { _Dunscale_nid_postfix(&exponent, unmappedDouble); }));
+    Require(RejectsKeepingErrno([&] { _Dunscale_nid_postfix(unmappedExponent, &doubleValue); }));
+    Require(RejectsKeepingErrno([&] { _Dunscale_nid_postfix(lockedExponent, &doubleValue); }));
+    Require(RejectsKeepingErrno([&] { _Dunscale_nid_postfix(&exponent, const_cast<double*>(&readOnlyDouble)); }));
+    Require(RejectsKeepingErrno([&] { _FDunscale_nid_postfix(&exponent, unmappedFloat); }));
+    Require(RejectsKeepingErrno([&] { _FDunscale_nid_postfix(unmappedExponent, &floatValue); }));
+    Require(RejectsKeepingErrno([&] { _FDunscale_nid_postfix(&exponent, const_cast<float*>(&readOnlyFloat)); }));
+    Require(SameBits(doubleValue, 12.0) && SameBits(floatValue, 12.0f));
+    Require(*static_cast<const volatile double*>(&readOnlyDouble) == 1.5);
+    Require(*static_cast<const volatile float*>(&readOnlyFloat) == 1.5f);
+    Require(*static_cast<const volatile short*>(&readOnlyExponent) == 7);
+    Require(_Dscale_nid_postfix(const_cast<double*>(&readOnlyInfinity), 3) == 1);
+    exponent = 77;
+    Require(_Dunscale_nid_postfix(&exponent, const_cast<double*>(&readOnlyInfinity)) == 1 && exponent == 0);
+    errno = 71;
+    Require(_Dscale_nid_postfix(&doubleValue, 2) == -1 && SameBits(doubleValue, 48.0) && errno == 71);
+    Require(_Dunscale_nid_postfix(&exponent, &doubleValue) == -1 && exponent == 6 && SameBits(doubleValue, 0.75) && errno == 71);
+    Require(_FDscale_nid_postfix(&floatValue, -2) == -1 && SameBits(floatValue, 3.0f) && errno == 71);
+    Require(_FDunscale_nid_postfix(&exponent, &floatValue) == -1 && exponent == 2 && SameBits(floatValue, 0.75f) && errno == 71);
+}
+
+template <typename Checks>
+static void AtX87Control(std::uint16_t control, Checks checks) {
+    std::uint16_t saved = 0;
+    std::uint16_t status = 0;
+    std::uint16_t after = 0;
+    asm volatile("fnstcw %0" : "=m"(saved));
+    asm volatile("fnclex\n\tfldcw %0" : : "m"(control));
+    checks();
+    asm volatile("fnstsw %0" : "=m"(status));
+    asm volatile("fnstcw %0" : "=m"(after));
+    asm volatile("fnclex\n\tfldcw %0" : : "m"(saved));
+    Require((status & 0x3f) == 0 && after == control);
+}
+
+static void CheckExtendedScalingKeepsBitsAndFlags() {
+    for (const std::uint16_t control : {std::uint16_t{0x27f}, std::uint16_t{0x7f}}) {
+        AtX87Control(control, [] {
+            CheckScale(_LDscale_nid_postfix, X(0x3ffe, 0xc90fdaa22168c235ull), std::int64_t{5}, -1, X(0x4003, 0xc90fdaa22168c235ull));
+            CheckUnscale(_LDunscale_nid_postfix, X(0x4002, 0xc90fdaa22168c235ull), -1, 4, X(0x3ffe, 0xc90fdaa22168c235ull));
+        });
+    }
+    AtX87Control(0x37f, [] {
+        CheckScale(_LDscale_nid_postfix, X(0x7f94, 0xae9204275937a4c1ull), std::int64_t{200}, 1, X(0x7fff, 0x8000000000000000ull));
+        CheckScale(_LDscale_nid_postfix, X(0x0001, 0x8000000000000001ull), std::int64_t{-1}, -1, X(0x0000, 0x4000000000000000ull));
+        CheckScale(_LDscale_nid_postfix, X(0x0001, 0x8000000000000003ull), std::int64_t{-1}, -1, X(0x0000, 0x4000000000000002ull));
+        CheckScale(_LDscale_nid_postfix, X(0x0001, 0xffffffffffffffffull), std::int64_t{-1}, -1, X(0x0001, 0x8000000000000000ull));
+        CheckScale(_LDscale_nid_postfix, X(0x3fff, 0xffffffffffffffffull), std::int64_t{-16446}, -1, X(0x0000, 0x0000000000000001ull));
+        CheckScale(_LDscale_nid_postfix, X(0xbfff, 0xffffffffffffffffull), std::int64_t{-16446}, -1, X(0x8000, 0x0000000000000001ull));
+        CheckScale(_LDscale_nid_postfix, X(0x3fff, 0xffffffffffffffffull), std::int64_t{-16447}, 0, X(0x0000, 0x0000000000000000ull));
+        CheckUnscale(_LDunscale_nid_postfix, X(0x0000, 0x0000000000000001ull), -1, -16444, X(0x3ffe, 0x8000000000000000ull));
+        CheckUnscale(_LDunscale_nid_postfix, X(0x8000, 0x00c90fdaa22168c2ull), -1, -16389, X(0xbffe, 0xc90fdaa22168c200ull));
+    });
+    AtX87Control(0x77f, [] {
+        CheckScale(_LDscale_nid_postfix, X(0x0001, 0x8000000000000001ull), std::int64_t{-1}, -1, X(0x0000, 0x4000000000000000ull));
+        CheckScale(_LDscale_nid_postfix, X(0x8001, 0x8000000000000001ull), std::int64_t{-1}, -1, X(0x8000, 0x4000000000000001ull));
+    });
+    AtX87Control(0xb7f, [] {
+        CheckScale(_LDscale_nid_postfix, X(0x0001, 0x8000000000000001ull), std::int64_t{-1}, -1, X(0x0000, 0x4000000000000001ull));
+        CheckScale(_LDscale_nid_postfix, X(0x8001, 0x8000000000000001ull), std::int64_t{-1}, -1, X(0x8000, 0x4000000000000000ull));
+    });
+    AtX87Control(0xf7f, [] {
+        CheckScale(_LDscale_nid_postfix, X(0x0001, 0x8000000000000001ull), std::int64_t{-1}, -1, X(0x0000, 0x4000000000000000ull));
+        CheckScale(_LDscale_nid_postfix, X(0x8001, 0x8000000000000001ull), std::int64_t{-1}, -1, X(0x8000, 0x4000000000000000ull));
+    });
+}
+
 int main() {
+    CheckExtendedScalingKeepsBitsAndFlags();
+    CheckScalingGuestPointers();
     CheckInt(_Dint_nid_postfix, D(0x4006000000000000ull), 0, -1, D(0x4000000000000000ull));
     CheckInt(_Dint_nid_postfix, D(0xc006000000000000ull), 1, -1, D(0xc004000000000000ull));
     CheckInt(_Dint_nid_postfix, D(0x4008000000000000ull), 0, 0, D(0x4008000000000000ull));

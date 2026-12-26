@@ -2,6 +2,7 @@
 #include <cerrno>
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cerrno>
 #include <cstdio>
@@ -120,7 +121,11 @@ void TestPackageBounds() {
 int main() {
     const auto root = std::filesystem::temp_directory_path() / ("anyps5-np-trophy-" + std::to_string(std::random_device{}()));
     std::filesystem::remove_all(root);
-    WritePackage(root / "app0/sce_sys/trophy/trophy00.trp", {{"TROPCONF.ESFM", "conf"}, {"ICON0.PNG", "game-icon"}, {"TROP000.PNG", "first"}, {"TROP001.PNG", "second"}});
+    WritePackage(root / "app0/sce_sys/trophy/trophy00.trp", {
+        {"TROPCONF.ESFM", "conf"}, {"ICON0.PNG", "game-icon"},
+        {"TROP000.PNG", "first"}, {"TROP001.PNG", "second"},
+        {"GR2147483647.PN", "truncated"}, {"GR2147483647.PNG", "full"},
+    });
     std::filesystem::current_path(root);
 
     int context = 0, handle = 0, missing = 0, platinum = 0;
@@ -152,7 +157,13 @@ int main() {
     Require(sceNpTrophyGetTrophyIcon(context, handle, 0, unregisteredIcon, &unregisteredSize) == NotRegistered, "trophy icon before registration");
     Require(sceNpTrophyGetGroupInfo(context, handle, -1, &groupDetails, nullptr) == NotRegistered, "group info before registration");
     Require(sceNpTrophyGetTrophyInfo(context, handle, 0, &trophyDetails, nullptr) == NotRegistered, "trophy info before registration");
+    Require(sceNpTrophyShowTrophyList(context, handle) == NotRegistered, "trophy list before registration");
     Require(sceNpTrophyRegisterContext(context, handle, 0) == 0, "register the context");
+    Require(sceNpTrophyShowTrophyList(context, handle) == 0, "trophy list of a registered context");
+    Require(sceNpTrophyShowTrophyList(context + 100, handle) == InvalidContext, "trophy list of an unknown context");
+    Require(sceNpTrophyShowTrophyList(context, handle + 100) == InvalidHandle, "trophy list through an unknown handle");
+    Require(sceNpTrophyShowTrophyList(context + 100, handle + 100) == InvalidContext, "trophy list checks the context before the handle");
+    Require(sceNpTrophyShowTrophyList(-1, handle) == InvalidContext && sceNpTrophyShowTrophyList(context, -1) == InvalidHandle, "trophy list with the invalid ids");
     Require(sceNpTrophyRegisterContext(context, handle, 0) == AlreadyRegistered, "register twice");
     errno = 71;
     Require(sceNpTrophyGetTrophyUnlockState(context, handle, reinterpret_cast<TrophyFlagArray*>(0x10), &count) == InvalidArgument, "unwritable flags rejected");
@@ -182,6 +193,9 @@ int main() {
     Require(sceNpTrophyGetTrophyIcon(context, handle, -1, icon, &size) == InvalidTrophyId, "icon of a negative trophy id");
     Require(sceNpTrophyGetGroupIcon(context, handle, -1, icon, &size) == InvalidGroupId, "icon of a negative group id");
     Require(sceNpTrophyGetGroupIcon(context, handle, 0, icon, &size) == IconFileNotFound, "icon of a group the package lacks");
+    Require(sceNpTrophyGetGroupIcon(context, handle, NP_TROPHY_NUM_MAX - 1, icon, &size) == IconFileNotFound, "icon of the last in-range group id is absent");
+    Require(sceNpTrophyGetGroupIcon(context, handle, NP_TROPHY_NUM_MAX, icon, &size) == InvalidGroupId, "icon of a group beyond the maximum id");
+    Require(sceNpTrophyGetGroupIcon(context, handle, INT_MAX, icon, &size) == InvalidGroupId, "large group id selected a truncated icon name");
     Require(sceNpTrophyGetGameInfo(context + 100, handle, &gameDetails, nullptr) == InvalidContext, "game info for an unknown context");
     Require(sceNpTrophyGetGameInfo(context, handle + 100, &gameDetails, nullptr) == InvalidHandle, "game info for an unknown handle");
     Require(sceNpTrophyGetGameInfo(context + 100, handle + 100, &gameDetails, nullptr) == InvalidContext, "the context is checked before the handle");
@@ -257,6 +271,8 @@ int main() {
     Require(sceNpTrophyGetGameIcon(context, handle, icon, &size) == Abort, "game icon through an aborted handle");
     Require(sceNpTrophyUnlockTrophy(context, handle, 0, &platinum) == Abort, "unlock through an aborted handle");
     Require(sceNpTrophyRegisterContext(context, handle, 0) == Abort, "register through an aborted handle");
+    Require(sceNpTrophyShowTrophyList(context, handle) == Abort, "trophy list through an aborted handle");
+    Require(sceNpTrophyShowTrophyList(context, live) == 0, "trophy list through the other handle");
     Require(sceNpTrophyAbortHandle(handle) == 0, "abort the handle again");
     Require(sceNpTrophyGetTrophyUnlockState(context, live, reinterpret_cast<TrophyFlagArray*>(flags), &count) == 0, "the other handle still works");
     Require(sceNpTrophyDestroyHandle(live) == 0, "destroy the second handle");
@@ -264,6 +280,7 @@ int main() {
     Require(sceNpTrophyDestroyHandle(handle) == 0 && sceNpTrophyDestroyContext(context) == 0, "destroy the handle and context");
     Require(sceNpTrophyAbortHandle(handle) == InvalidHandle, "abort a destroyed handle");
     Require(sceNpTrophyDestroyContext(context) == InvalidContext, "destroy the context twice");
+    Require(sceNpTrophyShowTrophyList(context, handle) == InvalidContext, "trophy list of a destroyed context");
 
     TestPackageBounds();
 

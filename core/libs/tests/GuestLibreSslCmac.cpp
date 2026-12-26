@@ -2,8 +2,11 @@
 #include "prx/libSceLibreSsl/include/Cmac.hpp"
 #include "prx/libSceLibreSsl/ErrorQueue.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,9 +21,15 @@
 #include <mbedtls/aes.h>
 #include <mbedtls/des.h>
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 #ifdef ANYPS5_CMAC_DYNAMIC
@@ -37,13 +46,13 @@ decltype(&ERR_clear_error_nid_postfix) clearError;
 decltype(&ERR_get_error_nid_postfix) getError;
 decltype(&ApplicationHeapRegister_nid_no_patch) registerHeap;
 
-void* Load(const std::string& path) {
+void* Load(const std::filesystem::path& path) {
 #ifdef _WIN32
-    auto* library = LoadLibraryExA(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    auto* library = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
 #else
     auto* library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
 #endif
-    if (library == nullptr) throw std::runtime_error("failed to load patched CMAC dependency: " + path);
+    if (library == nullptr) throw std::runtime_error("failed to load patched CMAC dependency: " + path.string());
     return library;
 }
 
@@ -56,10 +65,9 @@ template<typename TFunction> void Resolve(TFunction& destination, void* library,
     if (destination == nullptr) throw std::runtime_error(std::string("missing patched CMAC dependency: ") + name);
 }
 
-void InitializePatched(const char* directory) {
-    const auto root = std::string(directory) + "/";
-    auto* libc = Load(root + "libc.prx");
-    auto* library = Load(root + "libSceLibreSsl.prx");
+void InitializePatched(const std::filesystem::path& directory) {
+    auto* libc = Load(directory / "libc.prx");
+    auto* library = Load(directory / "libSceLibreSsl.prx");
     Resolve(cmacNew, library, "mwJYST4Bb3U");
     Resolve(cmacFree, library, "cBNGAG1DkXc");
     Resolve(cmacInit, library, "LATrF+dIZYI");
@@ -139,6 +147,16 @@ void InitializeHeap() {
 template<typename TAction> void RequireThrows(TAction action) {
     try { action(); } catch (const std::exception&) { return; }
     Require(false, "unsupported input must throw");
+}
+
+template<typename TAction> bool Faults(TAction action, const char* function) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 std::vector<unsigned char> Hex(std::string_view text) {
@@ -265,6 +283,20 @@ void Lifecycle() {
     CMAC_CTX_free_nid_postfix(nullptr);
 }
 
+#ifndef ANYPS5_CMAC_DYNAMIC
+void WrapCiphers() {
+    auto context = NewContext();
+    const std::array<unsigned char, 32> key{};
+    for (const auto* wrap : {EVP_aes_128_wrap_nid_postfix(), EVP_aes_192_wrap_nid_postfix(), EVP_aes_256_wrap_nid_postfix()}) {
+        const auto* cipher = reinterpret_cast<const LibreSslCipher*>(wrap);
+        ERR_clear_error_nid_postfix();
+        Require(CMAC_Init_nid_postfix(context.get(), key.data(), static_cast<std::size_t>(cipher->keyLength), cipher, nullptr) == 0, "reject a wrap-mode cipher");
+        Require(ERR_get_error_nid_postfix() == 0x06fff0aa, "wrap mode without WRAP_ALLOW publishes the EVP error");
+        Require(ERR_get_error_nid_postfix() == 0, "wrap mode rejection queues one error");
+    }
+}
+#endif
+
 void AllocationFailures() {
     allocationsUntilFailure = 0;
     Require(CMAC_CTX_new_nid_postfix() == nullptr, "context allocation failure");
@@ -380,6 +412,13 @@ int APS5_VABI GuestCleanup(LibreSslCipherContext*) {
     return 1;
 }
 
+int failingCleanupCalls = 0;
+
+int APS5_VABI FailingCleanup(LibreSslCipherContext*) {
+    ++failingCleanupCalls;
+    return 0;
+}
+
 int APS5_VABI GuestControl(LibreSslCipherContext* context, int command, int argument, void*) {
     if (command == 0) return 1;
     if (command == 1 && argument == 16) {
@@ -421,12 +460,157 @@ void Callbacks() {
     Require(CMAC_Init_nid_postfix(context.get(), key.data(), key.size(), &method, nullptr) == 0, "reject unsupported block size");
     Require(ERR_get_error_nid_postfix() == 0x06fff088, "bad block length publishes EVP error");
 }
+
+struct ProtectOnFinal {
+    static inline unsigned char* targetPage = nullptr;
+    static inline std::size_t targetSize = 0;
+    static inline bool arm = false;
+
+    static int APS5_VABI Cipher(LibreSslCipherContext* cipherCtx, unsigned char* out, const unsigned char* in, std::size_t len) {
+        const int ok = delegated->cipher(cipherCtx, out, in, len);
+        if (arm && targetPage != nullptr) {
+            arm = false;
+#ifdef _WIN32
+            DWORD oldProtect = 0;
+            Require(VirtualProtect(targetPage, targetSize, PAGE_READONLY, &oldProtect) != 0, "protect output during final");
+#else
+            Require(mprotect(targetPage, targetSize, PROT_READ) == 0, "protect output during final");
+#endif
+        }
+        return ok;
+    }
+};
+}
+
+void GuestPointerProbes() {
+    struct GuardedPages {
+        unsigned char* base = nullptr;
+        std::size_t pageSize = 4096;
+
+        GuardedPages() {
+#ifdef _WIN32
+            SYSTEM_INFO info{};
+            GetSystemInfo(&info);
+            pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+            base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            Require(base != nullptr, "allocate guarded pages");
+            DWORD oldProtect = 0;
+            Require(VirtualProtect(base + pageSize, pageSize, PAGE_READONLY, &oldProtect) != 0, "protect read-only page");
+            Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &oldProtect) != 0, "protect guard page");
+#else
+            const long size = sysconf(_SC_PAGESIZE);
+            pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+            void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            Require(mapped != MAP_FAILED, "allocate guarded pages");
+            base = static_cast<unsigned char*>(mapped);
+            Require(mprotect(base + pageSize, pageSize, PROT_READ) == 0, "protect read-only page");
+            Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0, "protect guard page");
+#endif
+        }
+
+        ~GuardedPages() {
+            if (!base) return;
+#ifdef _WIN32
+            VirtualFree(base, 0, MEM_RELEASE);
+#else
+            munmap(base, pageSize * 3);
+#endif
+        }
+
+        unsigned char* ReadOnly() const { return base + pageSize; }
+        unsigned char* Guard() const { return base + pageSize * 2; }
+    };
+
+    GuardedPages pages;
+    auto* guardContext = reinterpret_cast<LibreSslCmac*>(pages.Guard());
+    auto* readOnlyContext = reinterpret_cast<LibreSslCmac*>(pages.ReadOnly());
+    const auto* guardCipher = reinterpret_cast<const LibreSslCipher*>(pages.Guard());
+
+    Context context = NewContext();
+    const std::array<unsigned char, 16> key{};
+    Require(CMAC_Init_nid_postfix(context.get(), key.data(), key.size(), Methods[0], nullptr) == 1, "probe context init");
+    Require(CMAC_Update_nid_postfix(context.get(), "abc", 3) == 1, "seed message before guarded probes");
+
+    Context reference = NewContext();
+    Require(CMAC_Init_nid_postfix(reference.get(), key.data(), key.size(), Methods[0], nullptr) == 1, "reference context init");
+    Require(CMAC_Update_nid_postfix(reference.get(), "abc", 3) == 1, "reference update");
+    const auto expectedTag = Final(reference.get());
+
+    errno = 73;
+    RequireThrows([&] { CMAC_CTX_free_nid_postfix(guardContext); });
+    RequireThrows([&] { CMAC_CTX_free_nid_postfix(readOnlyContext); });
+    RequireThrows([&] { CMAC_Init_nid_postfix(guardContext, key.data(), key.size(), Methods[0], nullptr); });
+    RequireThrows([&] { CMAC_Init_nid_postfix(readOnlyContext, key.data(), key.size(), Methods[0], nullptr); });
+    RequireThrows([&] { CMAC_Init_nid_postfix(context.get(), key.data(), key.size(), guardCipher, nullptr); });
+    RequireThrows([&] { CMAC_Init_nid_postfix(context.get(), pages.Guard(), key.size(), Methods[0], nullptr); });
+    RequireThrows([&] { CMAC_Init_nid_postfix(context.get(), pages.Guard() - 8, key.size(), Methods[0], nullptr); });
+
+    RequireThrows([&] { CMAC_Update_nid_postfix(guardContext, "a", 1); });
+    RequireThrows([&] { CMAC_Update_nid_postfix(readOnlyContext, "a", 1); });
+    Require(Faults([&] { CMAC_Update_nid_postfix(context.get(), pages.Guard(), 16); }, "CMAC_Update"), "an unreadable message faults");
+    Require(Faults([&] { CMAC_Update_nid_postfix(context.get(), pages.Guard() - 8, 24); }, "CMAC_Update"), "a partly unreadable message faults");
+
+    unsigned char tag[16];
+    std::fill(std::begin(tag), std::end(tag), 0xa5);
+    std::size_t outLength = 99;
+    RequireThrows([&] { CMAC_Final_nid_postfix(guardContext, tag, &outLength); });
+    RequireThrows([&] { CMAC_Final_nid_postfix(readOnlyContext, tag, &outLength); });
+    Require(Faults([&] { CMAC_Final_nid_postfix(context.get(), tag, reinterpret_cast<std::size_t*>(pages.ReadOnly())); }, "CMAC_Final"), "a read-only length faults");
+    Require(Faults([&] { CMAC_Final_nid_postfix(context.get(), tag, reinterpret_cast<std::size_t*>(pages.Guard())); }, "CMAC_Final"), "an unmapped length faults");
+    Require(Faults([&] { CMAC_Final_nid_postfix(context.get(), pages.ReadOnly(), &outLength); }, "CMAC_Final"), "a read-only tag faults");
+    Require(Faults([&] { CMAC_Final_nid_postfix(context.get(), pages.Guard(), &outLength); }, "CMAC_Final"), "an unmapped tag faults");
+    Require(outLength == 99, "rejected final leaves output length unchanged");
+    Require(std::all_of(std::begin(tag), std::end(tag), [](auto value) { return value == 0xa5; }), "rejected final leaves the tag alone");
+    Require(errno == 73, "guest pointer probes preserve errno");
+
+    const auto* unreadable = reinterpret_cast<const void*>(0x10);
+    Require(Faults([&] { CMAC_Update_nid_postfix(context.get(), unreadable, 16); }, "CMAC_Update"), "a low message address faults");
+    Require(Faults([&] { CMAC_Update_nid_postfix(context.get(), unreadable, 1); }, "CMAC_Update"), "a short low message address faults");
+    Require(Faults([&] { CMAC_Update_nid_postfix(context.get(), unreadable, 48); }, "CMAC_Update"), "a long low message address faults");
+    Require(Faults([&] { CMAC_Final_nid_postfix(context.get(), tag, reinterpret_cast<std::size_t*>(0x10)); }, "CMAC_Final"), "a low length address faults");
+    Require(errno == 73, "faulting pointers preserve errno");
+    RequireThrows([&] { CMAC_Final_nid_postfix(context.get(), reinterpret_cast<unsigned char*>(0x10), nullptr); });
+    Require(Final(context.get()) == expectedTag, "rejected probes preserve CMAC state");
+
+    delegated = Methods[0];
+    auto flipMethod = *delegated;
+    flipMethod.cipher = ProtectOnFinal::Cipher;
+    Context flipContext = NewContext();
+    Require(CMAC_Init_nid_postfix(flipContext.get(), key.data(), key.size(), &flipMethod, nullptr) == 1, "flip context init");
+    Require(CMAC_Update_nid_postfix(flipContext.get(), "abc", 3) == 1, "flip context update");
+    ProtectOnFinal::targetPage = pages.base;
+    ProtectOnFinal::targetSize = pages.pageSize;
+    ProtectOnFinal::arm = true;
+    std::size_t flipLength = 99;
+    Require(Faults([&] { CMAC_Final_nid_postfix(flipContext.get(), pages.base, &flipLength); }, "CMAC_Final"), "a tag that becomes unwritable faults");
+    Require(flipLength == 99, "failed tag publication preserves output length");
+#ifdef _WIN32
+    {
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(pages.base, pages.pageSize, PAGE_READWRITE, &oldProtect) != 0, "restore writable page");
+    }
+#else
+    Require(mprotect(pages.base, pages.pageSize, PROT_READ | PROT_WRITE) == 0, "restore writable page");
+#endif
+    Require(Final(flipContext.get()) == expectedTag, "failed tag publication preserves CMAC context");
+
+    const std::size_t allocsBeforeFailedCleanup = allocations.size();
+    auto failingCleanupMethod = *Methods[0];
+    failingCleanupMethod.cleanup = FailingCleanup;
+    failingCleanupCalls = 0;
+    LibreSslCmac* failingCtx = CMAC_CTX_new_nid_postfix();
+    Require(failingCtx != nullptr, "allocate failing cleanup context");
+    Require(CMAC_Init_nid_postfix(failingCtx, key.data(), key.size(), &failingCleanupMethod, nullptr) == 1, "init failing cleanup context");
+    Require(allocations.size() == allocsBeforeFailedCleanup + 2, "failing cleanup context allocated cipherData");
+    CMAC_CTX_free_nid_postfix(failingCtx);
+    Require(failingCleanupCalls == 1, "failing cleanup callback invoked");
+    Require(allocations.size() == allocsBeforeFailedCleanup, "CMAC_CTX_free releases cipherData even when cleanup returns 0");
 }
 
 int main(int argc, char** argv) {
 #ifdef ANYPS5_CMAC_DYNAMIC
     Require(argc == 2, "patched test needs the library directory");
-    InitializePatched(argv[1]);
+    InitializePatched(ArgumentPath(argv, 1));
 #endif
     InitializeHeap();
     Methods[0] = EVP_aes_128_cbc_nid_postfix();
@@ -435,10 +619,14 @@ int main(int argc, char** argv) {
     RfcVectors();
     Differential();
     Lifecycle();
+#ifndef ANYPS5_CMAC_DYNAMIC
+    WrapCiphers();
+#endif
     Callbacks();
     AllocationFailures();
     CipherCallbacks();
     GuestDes();
+    GuestPointerProbes();
     Require(allocations.empty(), "all guest allocations released");
     std::puts("CMAC vectors, streaming, lifecycle and callback checks passed");
 }

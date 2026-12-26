@@ -22,7 +22,7 @@
 
 namespace {
 
-using Function = std::uint64_t(APS5_VABI*)(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
+using Function = std::uint64_t(APS5_VABI*)(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
 
 constexpr unsigned char Sentinel = 0xAB;
 constexpr std::size_t DescriptorBytes = 0x80;
@@ -56,6 +56,10 @@ bool HasFlag(const std::string& expect, const std::string& flag) {
     for (const auto& part : Split(expect, ','))
         if (part == flag) return true;
     return false;
+}
+
+bool Returns16Bits(const std::string& function) {
+    return function == "sceNetHtons" || function == "sceNetNtohs";
 }
 
 std::uint64_t Integer(const std::string& text) {
@@ -118,6 +122,39 @@ void* Symbol(void* module, const std::string& name) {
     const bool own = info.dli_fbase == reinterpret_cast<void*>(map->l_addr) || (info.dli_fname && map->l_name && std::strcmp(info.dli_fname, map->l_name) == 0);
     return own ? address : nullptr;
 #endif
+}
+
+std::string LoadFailure(const std::string& name) {
+    if (OpenModule(name)) return {};
+#if defined(_WIN32)
+    HMODULE image = LoadLibraryExA(name.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+    if (!image) return "not found";
+    const auto* base = reinterpret_cast<const unsigned char*>(image);
+    const auto* headers = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    const auto& imports = headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    std::string missing;
+    for (auto* entry = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + imports.VirtualAddress); imports.VirtualAddress != 0 && entry->Name != 0; ++entry) {
+        const char* dependency = reinterpret_cast<const char*>(base + entry->Name);
+        if (HMODULE loaded = LoadLibraryExA(dependency, nullptr, DONT_RESOLVE_DLL_REFERENCES)) {
+            FreeLibrary(loaded);
+        } else {
+            missing += (missing.empty() ? "" : ", ") + std::string(dependency);
+        }
+    }
+    FreeLibrary(image);
+    return missing.empty() ? "LoadLibrary failed" : missing + " not found";
+#else
+    const char* error = dlerror();
+    return error ? error : "dlopen failed";
+#endif
+}
+
+[[noreturn]] void Finish() {
+    std::fflush(stdout);
+#if defined(_WIN32)
+    TerminateProcess(GetCurrentProcess(), 0);
+#endif
+    std::_Exit(0);
 }
 
 const std::vector<std::string>& Fallbacks() {
@@ -238,8 +275,15 @@ bool Build(const std::vector<std::string>& tokens, const std::map<std::string, s
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc >= 2 && std::string(argv[1]) == "--required-modules") {
-        for (const auto& name : Fallbacks()) std::printf("MODULE\t%s\n", name.c_str());
-        return 0;
+#if defined(_WIN32)
+        if (argc >= 3) SetDllDirectoryA(argv[2]);
+#endif
+        for (const auto& name : Fallbacks()) {
+            std::printf("MODULE\t%s\n", name.c_str());
+            const auto failure = argc >= 3 ? LoadFailure(name) : std::string();
+            if (!failure.empty()) std::printf("UNLOADABLE\t%s\t%s\n", name.c_str(), failure.c_str());
+        }
+        Finish();
     }
     if (argc < 3) {
         std::fprintf(stderr, "usage: %s MODULE_DIRECTORY [--skip ID,...] GOLDEN.tsv...\n", argv[0]);
@@ -292,9 +336,10 @@ int main(int argc, char** argv) {
             std::uint64_t result = 0;
             std::string thrown;
             try {
-                result = reinterpret_cast<Function>(target)(registers[0], registers[1], registers[2], registers[3], registers[4], registers[5], 0, 0);
+                result = reinterpret_cast<Function>(target)(registers[0], registers[1], registers[2], registers[3], registers[4], registers[5], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
             } catch (const std::exception& error) {
                 thrown = error.what();
+                if (thrown.empty()) thrown = "std::exception";
             } catch (...) {
                 thrown = "unknown exception";
             }
@@ -311,7 +356,7 @@ int main(int argc, char** argv) {
                     const auto got = Relative(result, base);
                     if (got != columns[7]) difference << " retn console=" << columns[7] << " anyps5=" << got;
                 } else {
-                    const std::uint64_t mask = HasFlag(expect, "r64") ? ~0ull : 0xFFFFFFFFull;
+                    const std::uint64_t mask = HasFlag(expect, "r64") ? ~0ull : Returns16Bits(function) ? 0xFFFFull : 0xFFFFFFFFull;
                     const std::uint64_t console = std::stoull(columns[6], nullptr, 16) & mask;
                     if ((result & mask) != console) difference << " ret console=0x" << std::hex << console << " anyps5=0x" << (result & mask) << std::dec;
                 }
@@ -337,9 +382,5 @@ int main(int argc, char** argv) {
         }
     }
     std::printf("SUMMARY\tcompared %d\tmismatched %d\tskipped %d\n", compared, mismatched, skipped);
-    std::fflush(stdout);
-#if defined(_WIN32)
-    TerminateProcess(GetCurrentProcess(), 0);
-#endif
-    std::_Exit(0);
+    Finish();
 }

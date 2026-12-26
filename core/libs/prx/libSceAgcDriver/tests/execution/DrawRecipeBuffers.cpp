@@ -6,8 +6,10 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "RuntimeAbi.hpp"
 #include "VulkanTestDevice.hpp"
 #include "Cover_vert_spv.h"
+#include "DrawRecipeBorderColor_spv.h"
 #include "DrawRecipeBuffers_spv.h"
 #include "DrawRecipeData_spv.h"
 #ifdef _WIN32
@@ -21,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -29,6 +32,7 @@
 #include <mutex>
 #include <span>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace AgcDriver {
@@ -174,6 +178,32 @@ bool CheckBindings(AgcDriver::VulkanDevice& device, const Block& block, bool dat
         }
         CheckPixels(state.color, {255, 0, 0, 255});
     }
+    device.WaitIdle();
+    context.recorder->Sync();
+    context.recorder->FlushDeferredReleases();
+    SharedResourceCache().Clear();
+    const auto released = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!recipe->templateRef.expired() && std::chrono::steady_clock::now() < released) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(recipe->templateRef.expired(), "clearing the resource cache did not expire the recipe template within 10 s of handing its releases to the release thread");
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        const auto miss = DrawWithRecipe(context, state, triangle, shaders, {}, *recipe);
+        Require(!miss.recorded && miss.miss == DrawRecipeMiss::TemplateGone, "an expired recipe found a template before its replacement was cached");
+    }
+    std::shared_ptr<const AgcDriver::DrawRecipe> replacement;
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        Draw(context, state, triangle, shaders, {}, &replacement);
+    }
+    WaitForOptimizedPipelines(context.device);
+    Require(replacement != nullptr && !replacement->templateRef.expired(), "the replacement draw did not cache a reusable template");
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        const auto hit = DrawWithRecipe(context, state, triangle, shaders, {}, *recipe);
+        Require(hit.recorded, "a recipe whose original template expired did not adopt the same-key replacement");
+    }
+    CheckPixels(state.color, {255, 0, 0, 255});
+
     for (const bool second : {true, true, false}) {
         select(second);
         {
@@ -206,6 +236,31 @@ bool CheckBindings(AgcDriver::VulkanDevice& device, const Block& block, bool dat
             Draw(context, state, triangle, shaders);
         }
         CheckPixels(state.color, {0, 0, 0, 0});
+    }
+    if (!dataWords && context.customBorderColor) {
+        select(false);
+        auto fixedColor = program(DRAW_RECIPE_BORDERCOLOR_SPV, 4);
+        fixedColor.bindings.push_back(fragment.bindings.front());
+        auto& sampler = fixedColor.bindings.emplace_back();
+        sampler.kind = ShaderRecompiler::DescriptorKind::Sampler;
+        sampler.role = ShaderRecompiler::DescriptorRole::GuestSamplers;
+        sampler.descriptorSet = 0;
+        sampler.binding = static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::Samplers);
+        sampler.count = 1;
+        sampler.guestDescriptor = {0x000000b6u, 0u, 0u, 0u};
+        sampler.samplerDepthCompare = {false};
+        auto tableColor = fixedColor;
+        tableColor.bindings.back().guestDescriptor[3] = 3u << 30u;
+        const auto drawWithSampler = [&](const ShaderRecompiler::RecompileResult& fragmentProgram) {
+            const std::array samplerShaders{shaders.front(), CompiledShader{ShaderRecompiler::ShaderStage::Fragment, &fragmentProgram, 0}};
+            std::shared_ptr<const AgcDriver::DrawRecipe> samplerRecipe;
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            Draw(WithBorderColorTable(context, block.Address(Unit)), state, triangle, samplerShaders, {}, &samplerRecipe);
+            return samplerRecipe;
+        };
+        Require(drawWithSampler(fixedColor) != nullptr, "a fixed border colour did not produce a draw recipe");
+        Require(drawWithSampler(tableColor) == nullptr, "a table-backed sampler produced a draw recipe");
+        std::cout << "table-backed samplers bypass draw recipe caching\n";
     }
     device.WaitIdle();
     return true;

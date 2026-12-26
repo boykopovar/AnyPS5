@@ -16,6 +16,7 @@
 #include <exception>
 #include <string>
 #include <thread>
+#include <type_traits>
 
 alignas(16) static std::array<std::byte, 0x40> processParameters{};
 
@@ -25,6 +26,8 @@ static bool Equal(const char* left, const char* right) { return std::strcmp(left
 
 
 static_assert(sizeof(HttpMemoryPoolStats) == 24);
+static_assert(sizeof(SceHttpUriElement) == 80 && offsetof(SceHttpUriElement, scheme) == 8 && offsetof(SceHttpUriElement, port) == 64);
+static_assert(std::has_unique_object_representations_v<SceHttpUriElement>);
 
 template <typename TCall>
 static bool Throws(TCall call) {
@@ -175,6 +178,32 @@ static void CheckUriParseAsMeasured() {
     }
 }
 
+static void CheckUriParseSmallPoolAsMeasured() {
+    constexpr int outOfMemory = static_cast<int>(0x80431022);
+    constexpr unsigned char fill = 0xA5;
+    struct SmallPoolCase {
+        std::size_t prepare;
+        int written;
+    };
+    constexpr SmallPoolCase cases[] = {{16, 16}, {8, 5}, {1, 0}, {0, 0}};
+    for (const bool withRequire : {true, false}) {
+        for (const auto& row : cases) {
+            unsigned char area[512];
+            std::memset(area, fill, sizeof(area));
+            unsigned char* const pool = area + 64;
+            SceHttpUriElement element{};
+            std::size_t required = 0xAAAA;
+            Require(sceHttpUriParse(&element, "http://user@host:81/p?q#f", pool, withRequire ? &required : nullptr, row.prepare) == outOfMemory);
+            Require(!withRequire || required == 0xAAAA);
+            int changed = 0;
+            for (std::size_t i = 0; i < row.prepare; ++i) changed += pool[i] != fill;
+            Require(changed == row.written);
+            for (std::size_t i = 0; i < 64; ++i) Require(area[i] == fill);
+            for (std::size_t i = 64 + row.prepare; i < sizeof(area); ++i) Require(area[i] == fill);
+        }
+    }
+}
+
 struct UriMergeCase {
     const char* base;
     const char* relative;
@@ -248,8 +277,9 @@ static void CheckUriEscapeBytes() {
         std::size_t required = 0;
         Require(sceHttpUriEscape(nullptr, &required, 0, input) == 0 && required == size);
         char output[5] = {'Z', 'Z', 'Z', 'Z', 'Z'};
-        Require(sceHttpUriEscape(output, &required, size - 1, input) == static_cast<int>(0x80431022));
-        for (char byte : output) Require(byte == 'Z');
+        required = 77;
+        Require(sceHttpUriEscape(output, &required, size - 1, input) == static_cast<int>(0x80431022) && required == 77);
+        Require(output[size - 1] == 'Z' && output[4] == 'Z' && (size != 2 || output[0] == input[0]));
         Require(sceHttpUriEscape(output, &required, size, input) == 0 && required == size);
         Require(Equal(output, expected) && output[size] == 'Z');
     }
@@ -484,14 +514,13 @@ int main(int argc, char** argv) {
     int callbackCount = 0;
     const auto request = sceHttpCreateRequest2(1, "GET", "/", 0);
     Require(sceHttpSetRequestStatusCallback(request, RequestStatusCallback, &callbackCount) == 0);
-    Require(sceHttpSendRequest(request, nullptr, 0) == static_cast<int>(0x80431063u));
+    Require(sceHttpSendRequest(request, nullptr, 0) == static_cast<int>(0x80431001u));
     Require(callbackCount == 0);
     Require(sceHttpSetRequestStatusCallback(request, nullptr, nullptr) == 0);
     Require(sceHttpSetRequestStatusCallback(-1, RequestStatusCallback, &callbackCount) == static_cast<int>(0x80431100u));
     constexpr int outOfMemory = static_cast<int>(0x80431022);
     constexpr int invalidValue = static_cast<int>(0x804311FE);
     constexpr int invalidUrl = static_cast<int>(0x80433060);
-    constexpr int network = static_cast<int>(0x80431063);
     constexpr std::uint32_t buildAll = 0xFF;
 
     const char* url = "https://user:secret@example.com:8443/a/./b/../c?x=1&y=2#top";
@@ -522,6 +551,11 @@ int main(int argc, char** argv) {
     for (char c : built) Require(c == 'Z');
     Require(sceHttpUriBuild(built, nullptr, required, &element, 0x01) == 0);
     Require(Equal(built, "https://") && built[required] == 'Z');
+    errno = 71;
+    Require(sceHttpUriBuild(reinterpret_cast<char*>(0x10), &required, sizeof(built), &element, buildAll) == invalidValue);
+    Require(sceHttpUriBuild(built, reinterpret_cast<std::size_t*>(0x10), sizeof(built), &element, buildAll) == invalidValue);
+    Require(errno == 71);
+    Require(sceHttpUriBuild(built, &required, sizeof(built), &element, buildAll) == 0);
     Require(sceHttpUriBuild(built, nullptr, sizeof(built), &element, 0) == 0);
     Require(Equal(built, "//"));
     Require(sceHttpUriBuild(built, nullptr, sizeof(built), &element, 0x02) == 0);
@@ -559,6 +593,7 @@ int main(int argc, char** argv) {
     Require(sceHttpUriParse(nullptr, "http://[::1/", nullptr, &required, 0) == invalidUrl);
     Require(sceHttpUriParse(nullptr, "http://host:80?q", nullptr, &required, 0) == invalidUrl);
     CheckUriParseAsMeasured();
+    CheckUriParseSmallPoolAsMeasured();
     Require(sceHttpUriBuild(built, nullptr, sizeof(built), nullptr, buildAll) == invalidUrl);
     Require(sceHttpUriBuild(nullptr, nullptr, 0, &element, buildAll) == invalidValue);
 
@@ -593,6 +628,25 @@ int main(int argc, char** argv) {
     Require(sceHttpUriEscape(escaped, nullptr, sizeof(escaped), "a b/~\xC3\xA9") == 0);
     Require(Equal(escaped, "a%20b%2F~%C3%A9"));
     Require(sceHttpUriEscape(escaped, nullptr, sizeof(escaped), nullptr) == invalidValue);
+    std::memset(escaped, 'Z', sizeof(escaped));
+    required = 123;
+    Require(sceHttpUriEscape(escaped, &required, 4, "hello world") == outOfMemory && required == 123);
+    Require(std::memcmp(escaped, "hellZ", 5) == 0);
+    const char* const partial[] = {"", "a", "a", "a", "a%20", "a%20b"};
+    for (std::size_t prepare = 0; prepare < 6; ++prepare) {
+        std::memset(escaped, 'Z', sizeof(escaped));
+        required = 123;
+        Require(sceHttpUriEscape(escaped, &required, prepare, "a b") == outOfMemory && required == 123);
+        const std::size_t length = std::strlen(partial[prepare]);
+        Require(std::memcmp(escaped, partial[prepare], length) == 0 && escaped[length] == 'Z');
+    }
+
+    Require(sceHttpUriEscape(reinterpret_cast<char*>(0x10), &required, 4, "hello world") == invalidValue);
+    errno = 71;
+    Require(sceHttpUriEscape(reinterpret_cast<char*>(0x10), &required, sizeof(escaped), "a b") == invalidValue);
+    Require(sceHttpUriEscape(escaped, reinterpret_cast<std::size_t*>(0x10), sizeof(escaped), "a b") == invalidValue);
+    Require(errno == 71);
+    Require(sceHttpUriEscape(escaped, &required, sizeof(escaped), "a b") == 0 && Equal(escaped, "a%20b") && required == 6);
     const std::string previousCtype = std::setlocale(LC_CTYPE, nullptr);
     Require(std::setlocale(LC_CTYPE, "C") != nullptr);
     CheckUriEscapeBytes();
@@ -613,6 +667,11 @@ int main(int argc, char** argv) {
         Require(sceHttpUriUnescape(escaped, nullptr, size, row[0]) == 0);
         Require(Equal(escaped, row[1]) && escaped[size] == 'Z');
     }
+    std::memset(escaped, 'Z', sizeof(escaped));
+    required = 55;
+    Require(sceHttpUriUnescape(escaped, &required, sizeof(escaped), reinterpret_cast<const char*>(0x10)) == invalidValue && required == 55 && escaped[0] == 'Z');
+    Require(sceHttpUriUnescape(reinterpret_cast<char*>(0x10), &required, sizeof(escaped), "a%20b") == invalidValue && required == 55);
+    Require(sceHttpUriUnescape(escaped, reinterpret_cast<std::size_t*>(0x10), sizeof(escaped), "a%20b") == invalidValue && Equal(escaped, "a b"));
     for (const char* malformed : {"%", "%1", "%1g", "%gg", "%+1", "%-1", "% 1", "abc%", "%%41", "%4%41"}) {
         std::memset(escaped, 'Z', sizeof(escaped));
         required = 77;
@@ -747,6 +806,13 @@ int main(int argc, char** argv) {
     Require(sceHttpGetConnectionStat(conn, &connStat) == 0);
     Require(connStat.words[0] == 0 && connStat.words[1] == 0 && connStat.words[2] == 0 && connStat.words[3] == 0);
     Require(sceHttpGetConnectionStat(conn, nullptr) == invalidValue);
+    const int liveRequest = sceHttpCreateRequest2(conn, "GET", "/", 0);
+    Require(liveRequest > 0);
+    Require(sceHttpSetRequestStatusCallback(liveRequest, RequestStatusCallback, &callbackCount) == 0);
+    Require(sceHttpSendRequest(liveRequest, nullptr, 0) == static_cast<int>(0x80431063u));
+    Require(callbackCount == 0);
+    Require(sceHttpDeleteRequest(liveRequest) == 0);
+    Require(sceHttpSendRequest(liveRequest, nullptr, 0) == invalidId);
     Require(sceHttpDeleteConnection(conn) == 0);
     Require(sceHttpGetConnectionStat(conn, &connStat) == invalidId);
     Require(sceHttpDeleteTemplate(tmpl) == 0);
@@ -843,31 +909,32 @@ int main(int argc, char** argv) {
     Require(sceHttpTerm_nid_postfix(emptyPoolContext) == 0);
 
     char data[16];
-    Require(sceHttpReadData(1, data, sizeof(data)) == network);
+    Require(sceHttpReadData(1, data, sizeof(data)) == beforeInit);
 
     Require(sceHttpCreateRequest2(1, "GET", "/", 0) > 0);
     Require(sceHttpSetInflateGZIPEnabled(1, 0) == 0);
     Require(sceHttpSetInflateGZIPEnabled(1, 1) == 0);
     Require(sceHttpSetInflateGZIPEnabled(1, 2) == invalidValue);
     Require(sceHttpSetInflateGZIPEnabled(1, -1) == invalidValue);
-    Require(sceHttpsEnableOption(1, 0) == 0);
-    Require(sceHttpsLoadCert(1, 0, nullptr, nullptr, nullptr) == 0);
-    Require(sceHttpsUnloadCert(1) == 0);
-    Require(sceHttpSetResponseHeaderMaxSize(1, 8192) == 0);
-    Require(sceHttpSetRecvBlockSize(1, 0x4000) == 0);
-    Require(sceHttpRedirectCacheFlush(1) == 0);
+    Require(sceHttpsEnableOption(1, 0) == beforeInit);
+    Require(sceHttpsLoadCert(1, 0, nullptr, nullptr, nullptr) == beforeInit);
+    Require(sceHttpsUnloadCert(1) == beforeInit);
+    Require(sceHttpSetResponseHeaderMaxSize(1, 8192) == beforeInit);
+    Require(sceHttpSetRecvBlockSize(1, 0x4000) == beforeInit);
+    Require(sceHttpRedirectCacheFlush(1) == beforeInit);
     int authUserArg = 0;
-    Require(sceHttpSetAuthInfoCallback(1, AuthInfo, &authUserArg) == 0);
-    Require(sceHttpReadData(1, data, sizeof(data)) == network);
+    Require(sceHttpSetAuthInfoCallback(1, AuthInfo, &authUserArg) == beforeInit);
+    Require(sceHttpReadData(1, nullptr, sizeof(data)) == beforeInit);
     int httpErrno = -1;
     Require(sceHttpGetLastErrno(1, &httpErrno) == 0);
     Require(httpErrno == 0);
     Require(sceHttpGetLastErrno(1, nullptr) == invalidValue);
-    Require(sceHttpsSetSslVersion(1, 0) == 0);
-    Require(sceHttpSetRedirectCallback(1, nullptr, nullptr) == 0);
-    Require(sceHttpSetCookieRecvCallback(1, nullptr, nullptr) == 0);
-    Require(sceHttpSetCookieSendCallback(1, nullptr, nullptr) == 0);
-    Require(sceHttpAddQuery(1, "a=b") == 0);
+    Require(sceHttpsSetSslVersion(1, 0) == beforeInit);
+    Require(sceHttpSetRedirectCallback(1, nullptr, nullptr) == beforeInit);
+    Require(sceHttpSetCookieRecvCallback(1, nullptr, nullptr) == beforeInit);
+    Require(sceHttpSetCookieSendCallback(1, nullptr, nullptr) == beforeInit);
+    Require(sceHttpAddQuery(1, "a=b") == invalidId);
+    Require(sceHttpAddQuery(1, nullptr) == invalidValue);
     int sslError = -1;
     std::uint32_t sslDetail = 0xFFFFFFFFu;
     Require(sceHttpsGetSslError(1, &sslError, &sslDetail) == 0);
@@ -955,6 +1022,11 @@ int main(int argc, char** argv) {
     errno = 71;
     Require(sceHttpUriSweepPath(reinterpret_cast<char*>(0x10), "/foo", 5) == invalidValue && errno == 71);
     Require(sceHttpUriSweepPath(sweptPath, reinterpret_cast<const char*>(0x10), 5) == invalidValue && errno == 71);
+    Require(sceHttpUriSweepPath(sweptPath, reinterpret_cast<const char*>(0x10), std::size_t{1} << 40) == invalidValue && errno == 71);
+    std::string longPath(70000, 'a');
+    longPath[0] = '/';
+    std::string longSwept(longPath.size() + 1, 'x');
+    Require(sceHttpUriSweepPath(longSwept.data(), longPath.c_str(), longPath.size() + 1) == 0 && std::strcmp(longSwept.c_str(), longPath.c_str()) == 0);
     Require(sweep("foo/../bar", "foo/../bar"));
     Require(sweep("/foo/../bar", "/bar"));
     Require(sweep("/foo/./bar", "/foo/bar"));
@@ -1012,6 +1084,14 @@ int main(int argc, char** argv) {
         Require(copy.scheme == pool && copy.hostname == pool + 5 && copy.path == pool + 17 && copy.username == pool + 22 && copy.password == pool + 27);
         Require(allBytes(pool + 30, 34, 0) && pool[64] == '~' && copy.query == nullptr && copy.fragment == nullptr);
         Require(allBytes(reinterpret_cast<const unsigned char*>(&copy) + 4, 4, 0) && allBytes(copy.reserved, sizeof(copy.reserved), 0));
+        Require(allBytes(reinterpret_cast<const unsigned char*>(&copy) + 76, 4, 0));
+
+        SceHttpUriElement parsed;
+        char parsedPadPool[256];
+        std::memset(&parsed, 0xa5, sizeof(parsed));
+        Require(sceHttpUriParse(&parsed, "http://user:pw@example.com:8080/a/b?q=1#frag", parsedPadPool, nullptr, sizeof(parsedPadPool)) == 0);
+        Require(std::strcmp(parsed.hostname, "example.com") == 0 && parsed.port == 8080 && allBytes(parsed.reserved, sizeof(parsed.reserved), 0));
+        Require(allBytes(reinterpret_cast<const unsigned char*>(&parsed) + 4, 4, 0) && allBytes(reinterpret_cast<const unsigned char*>(&parsed) + 76, 4, 0));
 
         std::memset(pool, '~', sizeof(pool));
         std::memset(&copy, 0x5a, sizeof(copy));
@@ -1082,4 +1162,11 @@ int main(int argc, char** argv) {
         Require(sceHttpUriCopy(&copy, &pooled, hostPool, sizeof(hostPool), &needed) == 0 && needed == 18 && copy.hostname == hostPool + 4 && copy.hostname[0] == 0);
         Require(Equal(copy.path, "/p/q") && copy.path == hostPool + 5 && copy.port == 1234);
     }
+    errno = 71;
+    Require(sceHttpUriMerge(reinterpret_cast<char*>(0x10), base, "./default.html", &required, sizeof(merged), 0) == invalidValue);
+    Require(sceHttpUriMerge(merged, base, "./default.html", reinterpret_cast<std::size_t*>(0x10), sizeof(merged), 0) == invalidValue);
+    Require(sceHttpUriMerge(reinterpret_cast<char*>(0x10), base, "http://bar.com/other", &required, sizeof(merged), 0) == invalidValue);
+    Require(sceHttpUriMerge(merged, base, "http://bar.com/other", reinterpret_cast<std::size_t*>(0x10), sizeof(merged), 0) == invalidValue);
+    Require(errno == 71);
+    Require(sceHttpUriMerge(merged, base, "./default.html", &required, sizeof(merged), 0) == 0 && Equal(merged, "http://foo.com/foo/./default.html"));
 }

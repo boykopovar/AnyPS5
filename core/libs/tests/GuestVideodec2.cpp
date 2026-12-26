@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -29,6 +31,8 @@ using namespace SceVideodec2;
 
 using namespace H264Fixture;
 using namespace HevcFixture;
+
+std::uint32_t expectedPitch = 256;
 
 constexpr std::uint32_t CodecAvc = 1;
 constexpr std::uint32_t CodecHevc = 974921;
@@ -156,6 +160,22 @@ AvcPictureInfo queryAvc(const OutputInfo& output) {
     return typed.info;
 }
 
+void checkShortAvc(const OutputInfo& output, const AvcPictureInfo& full) {
+    constexpr std::uint64_t Size = 0x68;
+    alignas(8) std::array<std::uint8_t, sizeof(AvcPictureInfo)> expected;
+    expected.fill(0x5a);
+    std::memcpy(expected.data(), &full, Size);
+    std::memcpy(expected.data(), &Size, sizeof(Size));
+    for (const bool generic : {false, true}) {
+        alignas(8) std::array<std::uint8_t, sizeof(AvcPictureInfo)> bytes;
+        bytes.fill(0x5a);
+        std::memcpy(bytes.data(), &Size, sizeof(Size));
+        auto* info = reinterpret_cast<AvcPictureInfo*>(bytes.data());
+        const int result = generic ? sceVideodec2GetPictureInfo_nid_postfix(&output, info, nullptr) : sceVideodec2GetAvcPictureInfo_nid_postfix(&output, info, nullptr);
+        check(result == 0 && bytes == expected, "the 104-byte AVC picture info isn't the start of the 120-byte one");
+    }
+}
+
 void checkUnprojected(const OutputInfo& output, std::uint64_t size) {
     alignas(8) std::array<std::uint8_t, 0xc8> initial;
     initial.fill(0x5a);
@@ -214,6 +234,25 @@ void testFailures() {
     checkThrows([&] { sceVideodec2Decode_nid_postfix(handle, &input, &frame, &output); });
     input.auSize = 2;
     checkThrows([&] { sceVideodec2Decode_nid_postfix(handle, &input, &frame, &output); });
+    errno = 71;
+    checkThrows([&] { sceVideodec2Decode_nid_postfix(handle, reinterpret_cast<const InputData*>(0x10), &frame, &output); });
+    checkThrows([&] { sceVideodec2Decode_nid_postfix(handle, &input, reinterpret_cast<FrameBuffer*>(0x10), &output); });
+    checkThrows([&] { sceVideodec2Decode_nid_postfix(handle, &input, &frame, reinterpret_cast<OutputInfo*>(0x10)); });
+    checkThrows([&] { sceVideodec2Flush_nid_postfix(handle, reinterpret_cast<FrameBuffer*>(0x10), &output); });
+    checkThrows([&] { sceVideodec2Flush_nid_postfix(handle, &frame, reinterpret_cast<OutputInfo*>(0x10)); });
+    const InputData unmappedAu{sizeof(InputData), reinterpret_cast<const std::uint8_t*>(0x10), 16, 0, 0, 0};
+    checkThrows([&] { sceVideodec2Decode_nid_postfix(handle, &unmappedAu, &frame, &output); });
+    check(errno == 71, "decode and flush pointer checks preserve errno");
+    OutputInfo undersizedOutput{0x28};
+    undersizedOutput.isValid = true;
+    check(sceVideodec2Decode_nid_postfix(handle, &input, &frame, &undersizedOutput) == static_cast<int>(0x811D0101u) && undersizedOutput.isValid, "undersized OutputInfo in Decode must be refused");
+    check(sceVideodec2Flush_nid_postfix(handle, &frame, &undersizedOutput) == static_cast<int>(0x811D0101u) && undersizedOutput.isValid, "undersized OutputInfo in Flush must be refused");
+    OutputInfo shortOutput{0x30};
+    shortOutput.frameFormat = 0x5a5a5a5au;
+    shortOutput.framePitchInBytes = 0xa5a5a5a5u;
+    const InputData emptyInput{sizeof(InputData), malformed.data(), 0, 0, 0, 0};
+    check(sceVideodec2Decode_nid_postfix(handle, &emptyInput, &frame, &shortOutput) == static_cast<int>(0x811D010Du), "empty access unit with 0x30 OutputInfo");
+    check(shortOutput.frameFormat == 0x5a5a5a5au && shortOutput.framePitchInBytes == 0xa5a5a5a5u, "0x30 OutputInfo overwrote tail fields");
     check(sceVideodec2Reset_nid_postfix(handle) == 0, "reset failed");
     AvcPictureInfo avc{0x38};
     check(sceVideodec2GetAvcPictureInfo_nid_postfix(nullptr, &avc, nullptr) == static_cast<int>(0x811D0102u), "null AVC output error");
@@ -250,7 +289,7 @@ void testClip(std::uint32_t codec, std::uint32_t profile, const std::vector<std:
         check(output.isValid == frame.isAccepted, "frame buffer acceptance disagrees with the output");
         if (!output.isValid) return false;
         check(pictures < hashes.size(), "more pictures than access units");
-        check(output.codecType == codec && !output.isErrorFrame && output.frameWidth == Width && output.frameHeight == Height && output.framePitch == 256 && output.frameBuffer == buffer.data(), "unexpected picture geometry");
+        check(output.codecType == codec && !output.isErrorFrame && output.frameWidth == Width && output.frameHeight == Height && output.framePitch == expectedPitch && output.frameBuffer == buffer.data(), "unexpected picture geometry");
         AvcPictureInfo info{0x38};
         check(sceVideodec2GetPictureInfo_nid_postfix(&output, &info, nullptr) == static_cast<int>(0x811D0101u) && !info.isValid, "partial AVC destination size was accepted");
         Vp9PictureInfo vp9{sizeof(Vp9PictureInfo)};
@@ -443,7 +482,7 @@ void testDecode(bool lengthPrefixed, bool separateParameters = false) {
         check(output.isValid == frame.isAccepted, "frame buffer acceptance disagrees with the output");
         if (!output.isValid) return false;
         check(pictures < PictureHashes.size(), "more pictures than access units");
-        check(!output.isErrorFrame && output.frameWidth == Width && output.frameHeight == CodedHeight && output.framePitch == 256 && output.frameBuffer == buffer.data(), "unexpected picture geometry");
+        check(!output.isErrorFrame && output.frameWidth == Width && output.frameHeight == CodedHeight && output.framePitch == expectedPitch && output.frameBuffer == buffer.data(), "unexpected picture geometry");
         auto expected = streamRecord(DisplayOrderUnits[pictures]);
         if (separateParameters && expected.idrPictureFlag) {
             expected.sequenceParameterSetPresentFlag = 0;
@@ -451,7 +490,8 @@ void testDecode(bool lengthPrefixed, bool separateParameters = false) {
             expected.auDelimiterPresentFlag = 0;
         }
         check(avcFields(queryAvc(output)) == avcFields(expected), "AVC picture info of picture " + std::to_string(pictures) + " differs");
-        for (const std::uint64_t size : {0x58u, 0x68u}) checkUnprojected(output, size);
+        checkUnprojected(output, 0x58);
+        checkShortAvc(output, queryAvc(output));
         check(hashNv12(buffer.data(), output.framePitch, output.frameHeight) == PictureHashes[pictures], "picture " + std::to_string(pictures) + " differs from the reference");
         ++pictures;
         return true;
@@ -558,6 +598,14 @@ void testLengthPrefixLooksLikeStartCode() {
     mixed[1].insert(mixed[1].begin(), mixedFiller.begin(), mixedFiller.end());
     check(mixed[0][2] == 0 && mixed[0][3] == 1 && mixed[1][0] == 0 && mixed[1][1] == 0 && mixed[1][2] == 1, "the length-prefixed unit does not follow an Annex-B unit with a four-byte start code");
     decodeInOrder(mixed);
+
+    auto switched = accessUnits(true);
+    switched.front() = accessUnits(false).front();
+    switched.front().erase(switched.front().begin());
+    check(switched.front()[2] == 1 && !readsAsOneLengthPrefix(switched.front()), "the first unit needs an unambiguous short start code");
+    check(switched[1][2] != 1 && (switched[1][2] != 0 || switched[1][3] != 1), "the second unit needs an unambiguous length prefix");
+    switched[2].insert(switched[2].begin(), mixedFiller.begin(), mixedFiller.end());
+    decodeInOrder(switched);
 }
 
 void testStartCodeLooksLikeLengthPrefix() {
@@ -815,23 +863,40 @@ void testAvcPictureMetadata() {
     check(idr[10] == 0x67 && idr[35] == 0x68 && idr[43] == 0x65, "the IPPP fixture's IDR does not follow its SPS and PPS");
     idr.erase(idr.begin() + 6, idr.begin() + 40);
     idr.insert(idr.begin() + 6, wideSpsAndPps.begin(), wideSpsAndPps.end());
-    auto sequenceSwitches = ippp;
-    sequenceSwitches.insert(sequenceSwitches.end(), newSequence.begin(), newSequence.end());
-    sequenceSwitches.insert(sequenceSwitches.end(), ippp.begin(), ippp.end());
-    check(decodeAll(66, sequenceSwitches, [&](const OutputInfo& output, std::size_t picture) {
-        const auto unit = picture % ippp.size();
-        auto expected = plain[unit];
-        expected.ptsData = 1000 + picture;
-        expected.dtsData = picture;
-        expected.attachedData = 0xa0 + picture;
-        if (picture / ippp.size() == 1) {
-            expected.aspectRatioIdc = 14;
-            expected.sarWidth = 4;
-            expected.sarHeight = 3;
-        }
-        check(hash(output) == hashes[unit], "decoded AVC pixels changed across a sequence switch");
-        check(avcFields(queryAvc(output)) == avcFields(expected), "AVC picture " + std::to_string(picture) + " reports the wrong sequence metadata");
-    }) == sequenceSwitches.size(), "AVC pictures are missing across sequence switches");
+    auto reusedIdSequence = ippp;
+    auto& reusedIdr = reusedIdSequence.front();
+    check(reusedIdr[10] == 0x67 && reusedIdr[17] == 0x04 && reusedIdr[35] == 0x68, "the IPPP fixture does not have the expected SPS");
+    reusedIdr[17] = 14 << 2;
+    for (const auto* sequence : {&newSequence, &reusedIdSequence}) {
+        auto sequenceSwitches = ippp;
+        sequenceSwitches.insert(sequenceSwitches.end(), sequence->begin(), sequence->end());
+        sequenceSwitches.insert(sequenceSwitches.end(), ippp.begin(), ippp.end());
+        check(decodeAll(66, sequenceSwitches, [&](const OutputInfo& output, std::size_t picture) {
+            const auto unit = picture % ippp.size();
+            auto expected = plain[unit];
+            expected.ptsData = 1000 + picture;
+            expected.dtsData = picture;
+            expected.attachedData = 0xa0 + picture;
+            if (picture / ippp.size() == 1) {
+                expected.aspectRatioIdc = 14;
+                expected.sarWidth = 4;
+                expected.sarHeight = 3;
+            }
+            check(hash(output) == hashes[unit], "decoded AVC pixels changed across a sequence switch");
+            check(avcFields(queryAvc(output)) == avcFields(expected), "AVC picture " + std::to_string(picture) + " reports the wrong sequence metadata");
+        }) == sequenceSwitches.size(), "AVC pictures are missing across sequence switches");
+    }
+
+    auto changedBetweenIdrs = ippp;
+    std::vector<std::uint8_t> changedHeader(ippp.front().begin() + 6, ippp.front().begin() + 40);
+    check(changedHeader[7] == 10, "the IPPP fixture does not have AVC level 1.0");
+    changedHeader[7] = 11;
+    changedBetweenIdrs[2].insert(changedBetweenIdrs[2].begin() + 6, changedHeader.begin(), changedHeader.end());
+    check(decodeAll(66, changedBetweenIdrs, [&](const OutputInfo& output, std::size_t picture) {
+        check(hash(output) == hashes[picture], "decoded AVC pixels changed after replacing an active SPS between IDRs");
+        if (picture < 2) check(avcFields(queryAvc(output)) == avcFields(plain[picture]), "AVC metadata changed before the SPS replacement");
+        else checkUnprojected(output, sizeof(AvcPictureInfo));
+    }) == ippp.size(), "AVC pictures are missing after replacing an active SPS between IDRs");
 }
 
 void testEmptyAccessUnit() {
@@ -1166,6 +1231,86 @@ void testParameterSetsBound() {
     check(avcFields(queryAvc(output)) == avcFields(expected), "AVC picture info differs from original staged state");
     check(sceVideodec2Reset_nid_postfix(handle) == 0, "reset failed");
     check(sceVideodec2DeleteDecoder_nid_postfix(handle) == 0, "delete failed");
+
+    std::uint64_t fresh = 0;
+    check(sceVideodec2CreateDecoder_nid_postfix(&config, &memory, &fresh) == 0, "decoder creation failed");
+    frame = FrameBuffer{sizeof(FrameBuffer), buffer.data(), buffer.size(), false};
+    output = OutputInfo{sizeof(OutputInfo)};
+    check(sceVideodec2Decode_nid_postfix(fresh, &paramInput, &frame, &output) == 0, "valid parameter unit failed");
+    check(sceVideodec2Reset_nid_postfix(fresh) == 0, "reset failed");
+    frame = FrameBuffer{sizeof(FrameBuffer), buffer.data(), buffer.size(), false};
+    output = OutputInfo{sizeof(OutputInfo)};
+    bool decoded = false;
+    try {
+        decoded = sceVideodec2Decode_nid_postfix(fresh, &sliceInput, &frame, &output) == 0;
+        if (decoded && !output.isValid) decoded = sceVideodec2Flush_nid_postfix(fresh, &frame, &output) == 0;
+    } catch (const std::runtime_error&) {
+        decoded = false;
+    }
+    check(decoded && output.isValid && frame.isAccepted, "a reset dropped the parameter sets of a unit decoded before it");
+    check(sceVideodec2DeleteDecoder_nid_postfix(fresh) == 0, "delete failed");
+}
+
+void testHevcParameterSets() {
+    auto units = hevcUnits(HevcStream.data(), HevcStream.size());
+    check(!units.empty(), "HEVC stream has no units");
+    auto first = std::move(units[0]);
+    std::size_t slice = 0;
+    for (std::size_t index = 0; index + 3 < first.size(); ++index) {
+        if (first[index] != 0 || first[index + 1] != 0 || first[index + 2] != 1) continue;
+        const auto type = (first[index + 3] >> 1u) & 0x3fu;
+        if (type < 32) {
+            slice = index > 0 && first[index - 1] == 0 ? index - 1 : index;
+            break;
+        }
+        index += 2;
+    }
+    check(slice != 0, "first HEVC access unit missing slice");
+    const std::vector<std::uint8_t> parameters(first.begin(), first.begin() + static_cast<std::ptrdiff_t>(slice));
+    first.erase(first.begin(), first.begin() + static_cast<std::ptrdiff_t>(slice));
+    units[0] = std::move(first);
+    units.insert(units.begin(), parameters);
+    std::vector<std::uint8_t> buffer(frameBufferBytes());
+    const auto handle = createDecoder(CodecHevc, 1);
+    std::vector<std::uint8_t> largeParameters(2u * 1024u * 1024u + 1u);
+    for (std::size_t offset = 0; offset + parameters.size() <= largeParameters.size(); offset += parameters.size()) {
+        std::memcpy(largeParameters.data() + offset, parameters.data(), parameters.size());
+    }
+    const InputData largeInput{sizeof(InputData), largeParameters.data(), largeParameters.size(), 998, 0, 0};
+    FrameBuffer frame{sizeof(FrameBuffer), buffer.data(), buffer.size(), false};
+    OutputInfo output{sizeof(OutputInfo)};
+    bool threw = false;
+    try {
+        sceVideodec2Decode_nid_postfix(handle, &largeInput, &frame, &output);
+    } catch (const std::runtime_error& error) {
+        threw = std::string(error.what()) == "Videodec2: invalid access unit";
+    }
+    check(threw, "oversized HEVC parameter unit did not throw");
+    std::size_t pictures = 0;
+    const auto take = [&](const OutputInfo& out, const FrameBuffer& fb) {
+        check(out.isValid == fb.isAccepted, "frame buffer acceptance disagrees with output");
+        if (!out.isValid) return false;
+        check(pictures < HevcHashes.size(), "more HEVC pictures than expected");
+        check(hashNv12(buffer.data(), out.framePitch, out.frameHeight) == HevcHashes[pictures], "HEVC picture differs after split parameter sets");
+        ++pictures;
+        return true;
+    };
+    for (std::size_t index = 0; index < units.size(); ++index) {
+        const InputData input{sizeof(InputData), units[index].data(), units[index].size(), 1000 + index, index, 0};
+        frame = {sizeof(FrameBuffer), buffer.data(), buffer.size(), false};
+        output = {sizeof(OutputInfo)};
+        check(sceVideodec2Decode_nid_postfix(handle, &input, &frame, &output) == 0, "HEVC decode failed");
+        if (index == 0) check(!output.isValid && !frame.isAccepted, "HEVC parameter unit produced picture");
+        else take(output, frame);
+    }
+    for (;;) {
+        frame = {sizeof(FrameBuffer), buffer.data(), buffer.size(), false};
+        output = {sizeof(OutputInfo)};
+        check(sceVideodec2Flush_nid_postfix(handle, &frame, &output) == 0, "HEVC flush failed");
+        if (!take(output, frame)) break;
+    }
+    check(pictures == HevcHashes.size(), "HEVC split parameter sets lost pictures");
+    check(sceVideodec2DeleteDecoder_nid_postfix(handle) == 0, "delete failed");
 }
 
 }
@@ -1198,8 +1343,35 @@ void testComputeQueues() {
     check(sceVideodec2AllocateComputeQueue_nid_postfix(&config, &memory, &second) == 0 && second != 0 && second != first, "a second compute queue repeats the first");
 }
 
-int main() {
+void writePs4ParamSfo() {
+    std::filesystem::create_directories("app0/sce_sys");
+    struct Entry { std::uint16_t key, format; std::uint32_t length, maximum, offset; };
+    const std::uint32_t header[5] = {0x46535000, 0x0101, 52, 72, 2};
+    const Entry entries[2] = {{0, 0x0204, 8, 8, 0}, {6, 0x0204, 10, 12, 8}};
+    std::ofstream file("app0/sce_sys/param.sfo", std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(header), sizeof(header));
+    file.write(reinterpret_cast<const char*>(entries), sizeof(entries));
+    file << std::string("TITLE\0TITLE_ID\0\0\0\0\0\0", 20) << std::string("Example\0", 8) << "CUSA00000" << std::string("\0\0\0", 3);
+    check(static_cast<bool>(file), "cannot write the PS4 param.sfo");
+}
+
+void testPs4Pitch() {
+    const DecoderConfigInfo config{sizeof(DecoderConfigInfo), 0, CodecAvc, 100, 0, 1920, 1088, 4, 1};
+    DecoderMemoryInfo memory{sizeof(DecoderMemoryInfo)};
+    check(sceVideodec2QueryDecoderMemoryInfo_nid_postfix(&config, &memory) == 0 && memory.maxFrameBufferSize == 1920ull * 1088 * 3 / 2, "a PS4 process pads 1920 pixel rows");
+    expectedPitch = (Width + 63) / 64 * 64;
+    testDecode(false);
+    testClip(CodecHevc, 1, hevcUnits(HevcStream.data(), HevcStream.size()), HevcHashes);
+}
+
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::strcmp(argv[1], "--ps4-process") == 0) {
+            writePs4ParamSfo();
+            testPs4Pitch();
+            std::puts("Videodec2 PS4 process tests passed");
+            return 0;
+        }
         testComputeQueues();
         testFailures();
         testDecode(false);
@@ -1240,6 +1412,7 @@ int main() {
         testPictureOwnership();
         testConcurrentOwnership();
         testParameterSetsBound();
+        testHevcParameterSets();
         std::puts("Videodec2 tests passed");
         return 0;
     } catch (const std::exception& error) {

@@ -6,6 +6,19 @@
 #include <cfenv>
 #include <climits>
 #include <cerrno>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
+#endif
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -44,7 +57,40 @@ static bool LibcViolation(const char* message) {
     return matched;
 }
 
-int main() {
+static void CheckDefaultConstraintHandler(const char* executable) {
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path probe = "anyps5-guest-crt-handler-" + std::to_string(stamp) + ".txt";
+    std::string programText("guest_crt_tests");
+    std::string flag = "--default-constraint-handler-child";
+    std::string probePath = probe.string();
+    char* arguments[] = {programText.data(), flag.data(), probePath.data(), nullptr};
+#ifdef _WIN32
+    Require(_spawnv(_P_WAIT, executable, arguments) == 0);
+#else
+    pid_t child = 0;
+    Require(::posix_spawn(&child, executable, nullptr, nullptr, arguments, environ) == 0);
+    int status = 0;
+    Require(::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#endif
+    std::ifstream stream(probe, std::ios::binary);
+    const std::string content{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+    stream.close();
+    std::filesystem::remove(probe);
+    Require(content == "constraint text\n\n");
+}
+
+int main(int argc, char** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--default-constraint-handler-child") == 0) {
+        if (freopen_nid_postfix(argv[2], "w", __stderrp_nid_postfix) != __stderrp_nid_postfix) return 2;
+        SonyDefaultConstraintHandler("constraint text", nullptr, 0);
+        SonyDefaultConstraintHandler(nullptr, nullptr, 0);
+        FileStream* saved = __stderrp_nid_postfix;
+        __stderrp_nid_postfix = nullptr;
+        SonyDefaultConstraintHandler("suppressed", nullptr, 0);
+        __stderrp_nid_postfix = saved;
+        Require(fflush_nid_postfix(__stderrp_nid_postfix) == 0);
+        return 0;
+    }
     Require(sceAmprFpclassifyd(std::numeric_limits<double>::quiet_NaN()) == 2);
     Require(sceAmprFpclassifyd(std::numeric_limits<double>::infinity()) == 1);
     Require(sceAmprFpclassifyd(0.0) == 0);
@@ -348,8 +394,27 @@ int main() {
     Require(sceAmprMbstowcs(wide, "ABC", 2) == 2);
     Require(mbstowcs_nid_postfix(wide, "ABC", 8) == 3);
 
-    const unsigned int firstRandom = _ZSt14_Random_devicev_nid_postfix();
-    bool randomChanged = false;
-    for (int draw = 0; draw < 8; ++draw) randomChanged |= _ZSt14_Random_devicev_nid_postfix() != firstRandom;
-    Require(randomChanged);
+    const SonyLconv* const initialLocale = SonyLocaleconv_nid_no_patch();
+    Require(initialLocale != nullptr);
+    Require(SonyLocaleconv_nid_no_patch() == initialLocale);
+    Require(sceAmprLocaleconv() == initialLocale);
+    Require(initialLocale->decimal_point != nullptr && std::strcmp(initialLocale->decimal_point, ".") == 0);
+    Require(initialLocale->grouping != nullptr && std::strcmp(initialLocale->grouping, "") == 0);
+    Require(initialLocale->thousands_sep != nullptr && std::strcmp(initialLocale->thousands_sep, "") == 0);
+    Require(initialLocale->frac_grouping != nullptr && std::strcmp(initialLocale->frac_grouping, "") == 0);
+    Require(initialLocale->frac_sep != nullptr && std::strcmp(initialLocale->frac_sep, "") == 0);
+    Require(initialLocale->false_text != nullptr && std::strcmp(initialLocale->false_text, "false") == 0);
+    Require(initialLocale->true_text != nullptr && std::strcmp(initialLocale->true_text, "true") == 0);
+    Require(initialLocale->no_text != nullptr && std::strcmp(initialLocale->no_text, "") == 0);
+    Require(initialLocale->yes_text != nullptr && std::strcmp(initialLocale->yes_text, "") == 0);
+    for (const auto byte : initialLocale->chars) Require(byte == CHAR_MAX);
+    for (const auto* pointer : initialLocale->monetary) Require(pointer != nullptr && std::strcmp(pointer, "") == 0);
+
+    for (const auto random : {_ZSt14_Random_devicev_nid_postfix, _ZNSt8__sce_v214_Random_deviceEv_nid_postfix}) {
+        const unsigned int firstRandom = random();
+        bool randomChanged = false;
+        for (int draw = 0; draw < 8; ++draw) randomChanged |= random() != firstRandom;
+        Require(randomChanged);
+    }
+    CheckDefaultConstraintHandler(argv[0]);
 }

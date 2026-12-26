@@ -6,7 +6,6 @@
 #include <cstring>
 
 extern "C" void APS5_VABI ERR_print_errors_cb_nid_postfix(LibreSsl3ErrorCallback callback, void* userData) {
-    if (!callback && ERR_peek_error_nid_postfix() != 0) NotImplemented_nid_no_patch(__func__);
     const auto threadId = reinterpret_cast<std::uintptr_t>(pthread_self_nid_postfix());
 
     for (;;) {
@@ -20,6 +19,7 @@ extern "C" void APS5_VABI ERR_print_errors_cb_nid_postfix(LibreSsl3ErrorCallback
         char report[4096]{};
         std::snprintf(report, sizeof(report), "%llu:%s:%s:%d:\n",
             static_cast<unsigned long long>(threadId), description, file ? file : "NA", file ? line : 0);
+        if (!callback) GuestFault_nid_no_patch(__func__);
         if (callback(report, std::strlen(report), userData) <= 0) return;
     }
 }

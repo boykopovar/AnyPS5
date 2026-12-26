@@ -1,0 +1,5 @@
+# libwebrtc
+
+## add Public source implementations
+
+- [webrtc::AudioDeviceBuffer::StartPlayout, StartRecording, StopPlayout and StopRecording](../../../core/libs/prx/libwebrtc/src/AudioDeviceBuffer.cpp) (libwebrtc) - adapted from [audio_device_buffer.cc](https://webrtc.googlesource.com/src/+/8d78f5de6c27b2c793039989ea381f1428fb0100/modules/audio_device/audio_device_buffer.cc), with the same guards: starting an already started side or stopping a stopped one returns, and the others store `playing_` and `recording_` at offsets 64 and 65. The task-queue work is not reproduced: each start's stats reset, the periodic logging, the `play_start_time_`, `rec_start_time_` and `only_silence_recorded_` updates and `RTC_LOG` lines stay out. A null buffer, dereferenced upstream, throws. The upstream methods return `void`; the exports return 0 on success, including the idempotent path, but the console's return type and status values are not measured. Closes when: those are reproduced and compared with the console.

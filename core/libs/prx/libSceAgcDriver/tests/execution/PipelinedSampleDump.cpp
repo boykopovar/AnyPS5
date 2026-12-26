@@ -1,5 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "VulkanTestDevice.hpp"
@@ -19,6 +21,7 @@
 #include <exception>
 #include <initializer_list>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -97,7 +100,9 @@ void Append(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::ini
     commands.insert(commands.end(), payload);
 }
 
-void Draw(std::vector<std::uint32_t>& commands, const void* target) {
+constexpr std::uint32_t CountsSamples = 0x11000100u;
+
+void Draw(std::vector<std::uint32_t>& commands, const void* target, std::uint32_t countControl = CountsSamples) {
     const auto vertex = reinterpret_cast<std::uintptr_t>(VertexCode.data());
     const auto pixel = reinterpret_cast<std::uintptr_t>(PixelCode.data());
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
@@ -120,6 +125,7 @@ void Draw(std::vector<std::uint32_t>& commands, const void* target) {
         {0x113, std::bit_cast<std::uint32_t>(1.0f)}, {0x114, 0},
         {0xb4, 0}, {0xb5, std::bit_cast<std::uint32_t>(1.0f)},
         {0x2fe, 0}, {0x302, 0}, {0x306, 0}, {0x30a, 0},
+        {0x001, countControl},
     };
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> shader{
         {0xc8, static_cast<std::uint32_t>(vertex >> 8u)}, {0xc9, static_cast<std::uint32_t>(vertex >> 40u)}, {0x8b, 1u << 1u}, {0x8c, 0},
@@ -142,6 +148,10 @@ void Fill(std::vector<std::uint32_t>& commands, std::uint32_t data, const void* 
 void Dump(std::vector<std::uint32_t>& commands, const void* destination) {
     const auto address = reinterpret_cast<std::uintptr_t>(destination);
     Append(commands, 0x46, {0x139u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)});
+}
+
+void Control(std::vector<std::uint32_t>& commands, std::uint32_t blocks) {
+    Append(commands, 0x46, {0x138u, (blocks << 11u) | (2u << 9u), 0u});
 }
 
 void Submit(std::vector<std::uint32_t>& commands) {
@@ -190,6 +200,66 @@ void DumpsCountTheDrawsBeforeThem(const GuestBlock& guest) {
     Require(dumps == (queued ? 4u : 0u), std::to_string(dumps) + " of 4 dumps were queued behind the draws");
 }
 
+void OnlyDrawsThatEnableTheCounterCount(const GuestBlock& guest) {
+    bool perDraw = false;
+    {
+        std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+        const auto* recorder = AgcDriver::Graphics::Recorder::Active();
+        perDraw = recorder != nullptr && !recorder->CountsDraw(false);
+    }
+    constexpr std::array<std::pair<std::uint32_t, bool>, 6> draws{{{CountsSamples, true}, {0u, false}, {0x11000102u, true}, {0x3u, false}, {0x11000101u, false}, {0x100u, true}}};
+    auto* slots = guest.Slots();
+    std::vector<std::uint32_t> commands;
+    Fill(commands, FirstFill, slots, SlotCount * sizeof(std::uint64_t));
+    Dump(commands, &slots[0]);
+    for (std::size_t index = 0; index < draws.size(); ++index) {
+        Draw(commands, guest.Target(), draws[index].first);
+        Dump(commands, reinterpret_cast<const std::byte*>(slots) + 8 * (index + 1));
+    }
+    Draw(commands, guest.Target(), 0u);
+    Draw(commands, guest.Target(), CountsSamples);
+    Draw(commands, guest.Target(), 0u);
+    Dump(commands, &slots[32]);
+    Submit(commands);
+    std::array<std::uint64_t, draws.size()> counted{};
+    for (std::size_t index = 0; index < draws.size(); ++index) counted[index] = Count(slots, index + 1) - Count(slots, index);
+    Require(counted[0] != 0, "a draw that enables the counter counted no samples");
+    for (std::size_t index = 0; index < draws.size(); ++index) {
+        const auto expected = draws[index].second || !perDraw ? counted[0] : 0u;
+        Require(counted[index] == expected, "draw " + std::to_string(index) + " counted " + std::to_string(counted[index]) + " samples, expected " + std::to_string(expected));
+    }
+    const auto mixed = Count(slots, 32) - Count(slots, draws.size());
+    Require(mixed == (perDraw ? 1u : 3u) * counted[0], "one counted draw between two uncounted ones counted " + std::to_string(mixed) + " samples, one draw counts " + std::to_string(counted[0]));
+}
+
+void ControlledDumpsWriteOnlyTheirBlocks(const GuestBlock& guest) {
+    constexpr std::uint64_t untouched = (static_cast<std::uint64_t>(FirstFill) << 32u) | FirstFill;
+    auto* slots = guest.Slots();
+    std::vector<std::uint32_t> commands;
+    Fill(commands, FirstFill, slots, SlotCount * sizeof(std::uint64_t));
+    Control(commands, 0xffu);
+    Dump(commands, &slots[0]);
+    Draw(commands, guest.Target());
+    Dump(commands, reinterpret_cast<const std::byte*>(slots) + 8);
+    Control(commands, 0xf0u);
+    Dump(commands, &slots[32]);
+    Control(commands, 0u);
+    Dump(commands, reinterpret_cast<const std::byte*>(&slots[32]) + 8);
+    Control(commands, 0xffffu);
+    Submit(commands);
+    const auto begin = Count(slots, 0);
+    const auto end = Count(slots, 1);
+    Require(end > begin, "the end dump under eight enabled blocks counted " + std::to_string(end - begin) + " samples for the draw before it");
+    for (std::size_t slot = 2; slot < 16; ++slot) Require(slots[slot] == SampleReady, "slot " + std::to_string(slot) + " of an enabled block is not an empty ready block");
+    for (std::size_t slot = 16; slot < 32; ++slot) Require(slots[slot] == untouched, "slot " + std::to_string(slot) + " belongs to a block PIXEL_PIPE_STAT_CONTROL disabled, but a dump wrote it");
+    Require(Count(slots, 40) == end, "the dump whose first enabled block is block 4 counted " + std::to_string(Count(slots, 40)) + " samples there, expected " + std::to_string(end));
+    for (std::size_t slot = 32; slot < SlotCount; ++slot) {
+        if (slot == 40) continue;
+        const bool written = slot % 2 == 0 && slot >= 42 && slot <= 46;
+        Require(slots[slot] == (written ? SampleReady : untouched), "slot " + std::to_string(slot) + (written ? " of an enabled block is not an empty ready block" : " belongs to a disabled block, but a dump wrote it"));
+    }
+}
+
 }
 
 int main() {
@@ -208,6 +278,8 @@ int main() {
         {
             const GuestBlock guest;
             DumpsCountTheDrawsBeforeThem(guest);
+            OnlyDrawsThatEnableTheCounterCount(guest);
+            ControlledDumpsWriteOnlyTheirBlocks(guest);
         }
         AgcDriverShutdown_nid_postfix();
         std::puts("pipelined sample dump tests passed");

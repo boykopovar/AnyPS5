@@ -29,11 +29,18 @@ MemoryInfo sharedMemoryInfoFromInstruction(const RdnaInstruction& inst) {
 
 }
 
+IrU32 TranslationContext::dsAddress(const RdnaInstruction& inst) {
+    const IrU32 address = readU32(inst.source0);
+    if (!inst.gds) return address;
+    IrValue& base = ir.ShiftRightLogical(readU32(makeM0Operand()).Value(), ir.Constant(16u));
+    return IrU32(ir.IAdd(address.Value(), base));
+}
+
 bool TranslationContext::dsAtomic(const RdnaInstruction& inst, IrOpcode opcode, bool returnsValue) {
     MemoryInfo memory = sharedMemoryInfoFromInstruction(inst);
     memory.flushDenormals = floatAtomicFlush(opcode);
     memory.flushDenormalResults = opcode == IrOpcode::SharedAtomicFAdd32 && (!floatMode.has_value() || ((floatMode->floatMode >> 5u) & 1u) == 0u);
-    const IrU32 address = readU32(inst.source0);
+    const IrU32 address = dsAddress(inst);
     const IrU32 value = readU32(inst.source1);
     IrValue& active = ir.GetExec();
     IrValue& result = ir.Emit(opcode, IrOpcodeType(opcode), {&address.Value(), &value.Value(), &active}, addMemoryInfo(memory, inst.programCounter));
@@ -50,7 +57,7 @@ bool TranslationContext::dsWrxchg2(const RdnaInstruction& inst) {
     first.componentCount = width;
     MemoryInfo second = first;
     second.offset = first.secondaryOffset;
-    const IrU32 address = readU32(inst.source0);
+    const IrU32 address = dsAddress(inst);
     const auto data = [&](const RdnaOperand& operand) { return width == 2u ? &readU64(operand).Value() : &readU32(operand).Value(); };
     IrValue* firstValue = data(inst.source1);
     IrValue* secondValue = data(inst.source2);
@@ -114,7 +121,7 @@ void TranslationContext::writeSharedU32(std::uint32_t width, IrU32 address, cons
 
 bool TranslationContext::dsRead(const RdnaInstruction& inst) {
     const MemoryInfo memory = sharedMemoryInfoFromInstruction(inst);
-    const IrU32 address = readU32(inst.source0);
+    const IrU32 address = dsAddress(inst);
     if (memory.dataBits == 32u) {
         const std::uint32_t width = memory.dataDwords;
         IrValue* loaded = loadSharedU32(width, address, memory, inst.programCounter);
@@ -133,7 +140,7 @@ bool TranslationContext::dsRead(const RdnaInstruction& inst) {
 bool TranslationContext::dsRead2(const RdnaInstruction& inst) {
     const MemoryInfo memory = sharedMemoryInfoFromInstruction(inst);
     const std::uint32_t width = memory.dataDwords / 2u;
-    const IrU32 address = readU32(inst.source0);
+    const IrU32 address = dsAddress(inst);
     MemoryInfo first = memory;
     first.dataDwords = width;
     first.componentCount = width;
@@ -158,7 +165,7 @@ bool TranslationContext::dsWrite(const RdnaInstruction& inst) {
     for (std::uint32_t index = 0u; index < width; ++index) {
         values[index] = &readU32(offsetOperand(inst.source1, index)).Value();
     }
-    const IrU32 address = readU32(inst.source0);
+    const IrU32 address = dsAddress(inst);
     if (memory.dataBits == 32u) {
         writeSharedU32(width, address, values, memory, inst.programCounter);
         return true;
@@ -173,22 +180,19 @@ bool TranslationContext::dsWrite(const RdnaInstruction& inst) {
 bool TranslationContext::dsWrite2(const RdnaInstruction& inst) {
     const MemoryInfo memory = sharedMemoryInfoFromInstruction(inst);
     const std::uint32_t width = memory.dataDwords / 2u;
-    const IrU32 address = readU32(inst.source0);
+    const IrU32 address = dsAddress(inst);
     std::array<IrValue*, 4> firstValues{};
     std::array<IrValue*, 4> secondValues{};
     for (std::uint32_t index = 0u; index < width; ++index) {
         firstValues[index] = &readU32(offsetOperand(inst.source1, index)).Value();
         secondValues[index] = &readU32(offsetOperand(inst.source2, index)).Value();
     }
-    MemoryInfo first = memory;
-    first.dataDwords = width;
-    first.componentCount = width;
-    writeSharedU32(width, address, firstValues, first, inst.programCounter);
-    if (memory.secondaryOffset != memory.offset) {
-        MemoryInfo second = first;
-        second.offset = memory.secondaryOffset;
-        writeSharedU32(width, address, secondValues, second, inst.programCounter);
-    }
+    MemoryInfo target = memory;
+    target.dataDwords = width;
+    target.componentCount = width;
+    if (memory.secondaryOffset != memory.offset) writeSharedU32(width, address, firstValues, target, inst.programCounter);
+    target.offset = memory.secondaryOffset;
+    writeSharedU32(width, address, secondValues, target, inst.programCounter);
     return true;
 }
 
@@ -197,29 +201,71 @@ bool TranslationContext::dsSrc2(const RdnaInstruction& inst, IrOpcode opcode) {
         throw std::runtime_error("GDS src2 operations are not supported");
     }
     const MemoryInfo memory = sharedMemoryInfoFromInstruction(inst);
-    const IrU32 address = readU32(inst.source0);
+    const IrU32 rawAddress = readU32(inst.source0);
+    const std::uint32_t alignment = memory.dataDwords * 4u - 1u;
+    const IrU32 address = inst.offsetFromAddress ? IrU32(ir.BitwiseAnd(rawAddress.Value(), ir.Constant(0xffffu))) : rawAddress;
+    const std::uint32_t validMask = inst.offsetFromAddress ? (0x30000u | alignment) : alignment;
+    IrValue& active = ir.LogicalAnd(ir.GetExec(), ir.IEqual(ir.BitwiseAnd(rawAddress.Value(), ir.Constant(validMask)), ir.Constant(0u)));
+    IrU32 sourceAddress = address;
     MemoryInfo source = memory;
-    source.offset = memory.secondaryOffset;
+    if (inst.offsetFromAddress) {
+        IrValue& hasHigh = ir.UGreaterThan(rawAddress.Value(), ir.Constant(0xffffu));
+        IrValue& extra = ir.BitwiseOr(ir.ShiftRightLogical(ir.BitwiseAnd(rawAddress.Value(), ir.Constant(0xfff00000u)), ir.Constant(15u)), ir.Constant(8u));
+        sourceAddress = IrU32(ir.IAdd(address.Value(), ir.Select(hasHigh, extra, ir.Constant(0u))));
+        source.offset = 0u;
+    } else {
+        source.offset = memory.secondaryOffset;
+    }
     source.secondaryOffset = 0u;
-    IrValue* value = loadSharedU32(1u, address, source, inst.programCounter);
+    IrValue* value = loadSharedU32(1u, sourceAddress, source, inst.programCounter);
     MemoryInfo target = memory;
     target.secondaryOffset = 0u;
     target.flushDenormals = floatAtomicFlush(opcode);
     target.flushDenormalResults = opcode == IrOpcode::SharedAtomicFAdd32 && (!floatMode.has_value() || ((floatMode->floatMode >> 5u) & 1u) == 0u);
-    IrValue& active = ir.GetExec();
     (void)ir.Emit(opcode, IrOpcodeType(opcode), {&address.Value(), value, &active}, addMemoryInfo(target, inst.programCounter));
+    return true;
+}
+
+bool TranslationContext::dsSrc264(const RdnaInstruction& inst, IrOpcode opcode) {
+    if (inst.gds) {
+        throw std::runtime_error("GDS src2 operations are not supported");
+    }
+    const MemoryInfo memory = sharedMemoryInfoFromInstruction(inst);
+    const IrU32 address = readU32(inst.source0);
+    const IrU32 sourceAddress(ir.BitwiseAnd(ir.IAdd(address.Value(), ir.Constant(memory.secondaryOffset)), ir.Constant(0xfffffff8u)));
+    MemoryInfo source = memory;
+    source.offset = 0u;
+    source.secondaryOffset = 0u;
+    IrValue* loaded = loadSharedU32(2u, sourceAddress, source, inst.programCounter);
+    IrValue& low = ir.CompositeExtract(*loaded, 0u);
+    IrValue& high = ir.CompositeExtract(*loaded, 1u);
+    MemoryInfo target = memory;
+    target.secondaryOffset = 0u;
+    target.flushDenormals = floatAtomicFlush(opcode);
+    IrValue& active = ir.GetExec();
+    if (opcode == IrOpcode::WriteSharedU32x2) {
+        (void)ir.Emit(opcode, IrType::Void, {&address.Value(), &low, &high, &active}, addMemoryInfo(target, inst.programCounter));
+        return true;
+    }
+    IrValue& value = ir.ConstructU64(low, high);
+    (void)ir.Emit(opcode, IrOpcodeType(opcode), {&address.Value(), &value, &active}, addMemoryInfo(target, inst.programCounter));
     return true;
 }
 
 bool TranslationContext::dsAtomic2(const RdnaInstruction& inst, IrOpcode opcode, bool returnsValue) {
     MemoryInfo memory = sharedMemoryInfoFromInstruction(inst);
     memory.flushDenormals = floatAtomicFlush(opcode);
-    const IrU32 address = readU32(inst.source0);
+    const IrU32 address = dsAddress(inst);
     const IrU32 data0 = readU32(inst.source1);
     const IrU32 data1 = readU32(inst.source2);
     IrValue& active = ir.GetExec();
-    IrValue& old = ir.Emit(opcode, IrOpcodeType(opcode), {&address.Value(), &data0.Value(), &data1.Value(), &active}, addMemoryInfo(memory, inst.programCounter));
-    if (returnsValue) writeOperand(inst.destination, &old);
+    IrValue* old;
+    if (opcode == IrOpcode::SharedAtomicMskor32) {
+        old = &ir.Emit(opcode, IrOpcodeType(opcode), {&address.Value(), &data0.Value(), &data1.Value(), &active, &active}, addMemoryInfo(memory, inst.programCounter));
+    } else {
+        old = &ir.Emit(opcode, IrOpcodeType(opcode), {&address.Value(), &data0.Value(), &data1.Value(), &active}, addMemoryInfo(memory, inst.programCounter));
+    }
+    if (returnsValue) writeOperand(inst.destination, old);
     return true;
 }
 
@@ -229,7 +275,7 @@ bool TranslationContext::dsAtomic64(const RdnaInstruction& inst, IrOpcode opcode
     }
     MemoryInfo memory = sharedMemoryInfoFromInstruction(inst);
     memory.flushDenormals = floatAtomicFlush(opcode);
-    const IrU32 address = readU32(inst.source0);
+    const IrU32 address = dsAddress(inst);
     const IrU64 data0 = readU64(inst.source1);
     IrValue& active = ir.GetExec();
     IrValue* old;
@@ -247,16 +293,23 @@ bool TranslationContext::dsCondxchg32(const RdnaInstruction& inst) {
     MemoryInfo memory = sharedMemoryInfoFromInstruction(inst);
     memory.dataDwords = 1u;
     memory.componentCount = 1u;
+    memory.orderedConditionalExchange = true;
     const auto data = readU32Pair(inst.source1);
-    const IrU32 address = readU32(inst.source0);
+    const IrU32 address = dsAddress(inst);
     IrValue& active = ir.GetExec();
+    std::array<IrValue*, 2> enabled{};
+    std::array<IrValue*, 2> mask{};
+    std::array<IrValue*, 2> value{};
+    for (std::uint32_t index = 0u; index < 2u; ++index) {
+        enabled[index] = &ir.UGreaterThan(data[index].Value(), ir.Constant(0x7fffffffu));
+        mask[index] = &ir.Select(*enabled[index], ir.Constant(0xffffffffu), ir.Constant(0u));
+        value[index] = &ir.Select(*enabled[index], ir.BitwiseAnd(data[index].Value(), ir.Constant(0x7fffffffu)), ir.Constant(0u));
+    }
+    IrValue& anyEnabled = ir.LogicalOr(*enabled[0], *enabled[1]);
     std::array<IrValue*, 2> old{};
     for (std::uint32_t index = 0u; index < 2u; ++index) {
-        IrValue& enabled = ir.UGreaterThan(data[index].Value(), ir.Constant(0x7fffffffu));
-        IrValue& mask = ir.Select(enabled, ir.Constant(0xffffffffu), ir.Constant(0u));
-        IrValue& value = ir.Select(enabled, ir.BitwiseAnd(data[index].Value(), ir.Constant(0x7fffffffu)), ir.Constant(0u));
         memory.offset = inst.memoryOffset + index * 4u;
-        old[index] = &ir.Emit(IrOpcode::SharedAtomicMskor32, IrType::U32, {&address.Value(), &mask, &value, &active}, addMemoryInfo(memory, inst.programCounter));
+        old[index] = &ir.Emit(IrOpcode::SharedAtomicMskor32, IrType::U32, {&address.Value(), mask[index], value[index], &anyEnabled, &active}, addMemoryInfo(memory, inst.programCounter));
     }
     writeOperand(inst.destination, old[0]);
     writeOperand(offsetOperand(inst.destination, 1u), old[1]);

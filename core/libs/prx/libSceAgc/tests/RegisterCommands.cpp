@@ -6,8 +6,31 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <new>
 #include <stdexcept>
+#include <vector>
+
+namespace {
+
+thread_local std::size_t allocations = 0;
+
+}
+
+void* operator new(std::size_t size) {
+    ++allocations;
+    if (void* memory = std::malloc(size != 0 ? size : 1)) return memory;
+    throw std::bad_alloc();
+}
+
+void operator delete(void* memory) noexcept {
+    std::free(memory);
+}
+
+void operator delete(void* memory, std::size_t) noexcept {
+    std::free(memory);
+}
 
 namespace {
 
@@ -43,7 +66,6 @@ void testDirect() {
         check(storage.buffer.cursor_up == packet + 3 && sizes[i]() == 12, "direct size/cursor mismatch");
         check(packet[3] == 0xabcdef01u, "direct command overwrote following word");
         const auto before = storage.words;
-        expectFailure([&] { writers[i](&storage.buffer, {0x10000u, 1}); });
         expectFailure([&] { writers[i](nullptr, {0, 1}); });
         storage.buffer.cursor_down = storage.buffer.cursor_up + 2;
         expectFailure([&] { writers[i](&storage.buffer, {0, 1}); });
@@ -65,11 +87,41 @@ void testConfig() {
     check(reserved == range + 5 && reserved[0] == 0xc0026800u && reserved[1] == 0x200u && reserved[2] == 0xabcdef01u && reserved[3] == 0xabcdef01u, "null config values wrote the payload");
     check(storage.buffer.cursor_up == reserved + 4 && reserved[4] == 0xabcdef01u, "config register cursor mismatch");
     const auto before = storage.words;
-    expectFailure([&] { sceAgcDcbSetCfRegisterDirect(&storage.buffer, {0x10000u, 1}); });
     expectFailure([&] { sceAgcDcbSetCfRegisterDirect(nullptr, {0, 1}); });
     expectFailure([&] { sceAgcDcbSetCfRegisterRangeDirect(&storage.buffer, 0x100u, values.data(), 0); });
     expectFailure([&] { sceAgcDcbSetCfRegisterRangeDirect(&storage.buffer, 0xffffu, values.data(), 2); });
     check(storage.words == before && storage.buffer.cursor_up == reserved + 4, "invalid config register write modified buffer");
+}
+
+void testDirectConsoleArguments() {
+    using DirectWriter = std::uint32_t* (APS5_VABI *)(CommandBuffer*, ShaderRegister);
+    struct Writer {
+        DirectWriter write;
+        std::uint32_t header;
+    };
+    struct Case {
+        ShaderRegister reg;
+        std::uint32_t offset;
+    };
+    const std::array<Writer, 4> writers{{{sceAgcDcbSetCfRegisterDirect, 0xc0016800u}, {sceAgcDcbSetCxRegisterDirect, 0xc0016900u}, {sceAgcDcbSetShRegisterDirect, 0xc0017600u}, {sceAgcDcbSetUcRegisterDirect, 0xc0017900u}}};
+    const std::array<Case, 3> cases{{{{0x11111111u, 0u}, 0x1111u}, {{0x22222222u, 0x11111111u}, 0x2222u}, {{0x10000u, 1u}, 0u}}};
+    for (const auto& writer : writers) {
+        for (const auto& item : cases) {
+            Storage storage;
+            const auto* packet = writer.write(&storage.buffer, item.reg);
+            const std::array expected{writer.header, item.offset, item.reg.value};
+            check(packet == storage.words.data() && std::equal(expected.begin(), expected.end(), packet) && storage.buffer.cursor_up == packet + 3, "direct register packet does not match the console's");
+        }
+    }
+    using RangeWriter = std::uint32_t* (APS5_VABI *)(CommandBuffer*, std::uint32_t, const std::uint32_t*, std::uint32_t);
+    const std::array<std::uint32_t, 2> rangeHeaders{0xc0007600u, 0xc0007900u};
+    const std::array<RangeWriter, 2> rangeWriters{sceAgcCbSetShRegisterRangeDirect, sceAgcCbSetUcRegisterRangeDirect};
+    for (std::size_t i = 0; i < rangeWriters.size(); ++i) {
+        Storage storage;
+        storage.words.fill(0xabcdef01u);
+        const auto* packet = rangeWriters[i](&storage.buffer, 0x22222222u, reinterpret_cast<const std::uint32_t*>(0x3333333344444444ull), 0);
+        check(packet == storage.words.data() && packet[0] == rangeHeaders[i] && packet[1] == 0x2222u && packet[2] == 0xabcdef01u && storage.buffer.cursor_up == packet + 2, "empty register range does not match the console's packet");
+    }
 }
 
 void testRangeFromAnyByte() {
@@ -176,6 +228,29 @@ void testIndirectPlaceholder() {
     }
 }
 
+void testIndirectConsoleArguments() {
+    const std::array writers{sceAgcDcbSetCxRegistersIndirect, sceAgcDcbSetShRegistersIndirect, sceAgcDcbSetUcRegistersIndirect};
+    const std::array headers{0xc0039f00u, 0xc0036300u, 0xc0036400u};
+    struct Case {
+        std::uintptr_t address;
+        std::uint32_t count;
+        std::array<std::uint32_t, 4> words;
+    };
+    const std::array<Case, 3> cases{{
+        {0x11111111u, 0x22222222u, {0x11111110u, 0u, 0x80000000u, 0x2222u}},
+        {1u, 2u, {0u, 0u, 0x80000000u, 2u}},
+        {0x1111111122222222ull, 0x44444444u, {0x22222220u, 0x11111111u, 0x80000000u, 0x444u}},
+    }};
+    for (std::size_t i = 0; i < writers.size(); ++i) {
+        for (const auto& item : cases) {
+            Storage storage;
+            const auto* packet = writers[i](&storage.buffer, reinterpret_cast<const volatile ShaderRegister*>(item.address), item.count);
+            check(packet == storage.words.data() && packet[0] == headers[i] && std::equal(item.words.begin(), item.words.end(), packet + 1), "indirect register packet does not match the console's");
+            check(storage.buffer.cursor_up == storage.words.data() + 5, "indirect register cursor mismatch");
+        }
+    }
+}
+
 void testDirectList() {
     constexpr std::uint32_t sentinel = 0xabcdef01u;
     constexpr std::uint32_t wordSize = sizeof(std::uint32_t);
@@ -227,17 +302,175 @@ void testDirectList() {
     }
 }
 
+struct Grown {
+    std::array<std::uint32_t, 24> oldWords{};
+    std::array<std::uint32_t, 64> newWords{};
+    CommandBuffer buffer{oldWords.data(), oldWords.data() + oldWords.size(), oldWords.data() + oldWords.size(), oldWords.data() + oldWords.size(), nullptr, nullptr, 0};
+    std::size_t callbacks = 0;
+
+    static bool APS5_VABI grow(CommandBuffer* buffer, std::uint32_t, void* user) {
+        auto* self = static_cast<Grown*>(user);
+        ++self->callbacks;
+        self->oldWords.fill(0xdeadbeefu);
+        buffer->bottom = self->newWords.data();
+        buffer->top = self->newWords.data() + self->newWords.size();
+        buffer->cursor_up = self->newWords.data();
+        buffer->cursor_down = self->newWords.data() + self->newWords.size();
+        return true;
+    }
+
+    Grown() {
+        buffer.callback = &Grown::grow;
+        buffer.user_data = this;
+    }
+};
+
+void testValuesSurviveBufferGrowth() {
+    for (const auto writer : {sceAgcCbSetShRegisterRangeDirect, sceAgcCbSetUcRegisterRangeDirect}) {
+        Grown grown;
+        const std::array<std::uint32_t, 4> values{11, 22, 33, 44};
+        std::copy(values.begin(), values.end(), grown.oldWords.begin() + 4);
+        auto* packet = writer(&grown.buffer, 0x30u, grown.oldWords.data() + 4, 4);
+        check(grown.callbacks == 1 && packet == grown.newWords.data() && grown.buffer.cursor_up == packet + 6, "grown buffer allocation mismatch");
+        check(packet[1] == 0x30u && std::equal(values.begin(), values.end(), packet + 2), "register range values were read after the buffer was replaced");
+    }
+    Grown grown;
+    const std::array<ShaderRegister, 3> registers{{{0x40u, 5}, {0x41u, 6}, {0x42u, 7}}};
+    std::memcpy(grown.oldWords.data() + 4, registers.data(), sizeof(registers));
+    auto* packet = sceAgcCbSetShRegistersDirect(&grown.buffer, reinterpret_cast<const ShaderRegister*>(grown.oldWords.data() + 4), 3);
+    const std::array<std::uint32_t, 5> expected{0xc0030000u | 0x7600u, 0x40u, 5, 6, 7};
+    check(grown.callbacks == 1 && packet == grown.newWords.data() && std::equal(expected.begin(), expected.end(), packet), "register list values were read after the buffer was replaced");
+}
+
+std::vector<std::uint32_t> referenceRuns(std::uint32_t opcode, const std::vector<ShaderRegister>& registers) {
+    std::vector<std::uint32_t> words;
+    std::size_t index = 0;
+    while (index < registers.size()) {
+        const auto offset = registers[index].offset;
+        std::size_t length = 1;
+        while (index + length < registers.size() && registers[index + length].offset == offset + length && length < 0x3fffu) ++length;
+        words.push_back(0xc0000000u | (static_cast<std::uint32_t>(length) << 16u) | opcode);
+        words.push_back(offset);
+        for (std::size_t i = 0; i < length; ++i) words.push_back(registers[index + i].value);
+        index += length;
+    }
+    return words;
+}
+
+void testRegisterListRuns() {
+    std::uint32_t seed = 12345u;
+    const auto next = [&] {
+        seed = seed * 1664525u + 1013904223u;
+        return seed >> 8u;
+    };
+    const std::array sizes{1u, 2u, 3u, 63u, 64u, 65u, 66u, 127u, 128u, 129u, 200u, 0x3ffeu, 0x3fffu, 0x4000u, 0x4001u, 0x8005u};
+    for (const auto count : sizes) {
+        for (std::size_t variant = 0; variant < 4; ++variant) {
+            std::vector<ShaderRegister> registers;
+            std::uint32_t offset = 0x10u;
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const auto step = variant == 0 ? 1u : variant == 1 ? (next() % 4u == 0 ? 2u : 1u) : variant == 2 ? (i % 70u == 69u ? 5u : 1u) : 1u + next() % 3u;
+                offset += i == 0 ? 0u : step;
+                registers.push_back({offset, next()});
+            }
+            for (const auto sh : {true, false}) {
+                const auto expected = referenceRuns(sh ? 0x7600u : 0x7900u, registers);
+                std::vector<std::uint32_t> words(expected.size() + 4, 0xabcdef01u);
+                CommandBuffer buffer{words.data(), words.data() + words.size(), words.data(), words.data() + words.size(), nullptr, nullptr, 0};
+                auto* packet = (sh ? sceAgcCbSetShRegistersDirect : sceAgcCbSetUcRegistersDirect)(&buffer, registers.data(), count);
+                check(packet == words.data() && buffer.cursor_up == packet + expected.size(), "register list length mismatch");
+                check(std::equal(expected.begin(), expected.end(), packet), "register list contents mismatch");
+                check(std::all_of(words.begin() + expected.size(), words.end(), [](std::uint32_t word) { return word == 0xabcdef01u; }), "register list overwrote following words");
+            }
+        }
+    }
+    const std::array<ShaderRegister, 3> wide{{{0x1f18110au, 1u}, {0x18110a03u, 2u}, {0x10000u, 3u}}};
+    const std::array wideWriters{sceAgcCbSetShRegistersDirect, sceAgcCbSetUcRegistersDirect};
+    const std::array wideOpcodes{0x7600u, 0x7900u};
+    for (std::size_t i = 0; i < wideWriters.size(); ++i) {
+        std::array<std::uint32_t, 16> words{};
+        CommandBuffer buffer{words.data(), words.data() + words.size(), words.data(), words.data() + words.size(), nullptr, nullptr, 0};
+        const auto wideHeader = 0xc0010000u | wideOpcodes[i];
+        const std::array<std::uint32_t, 9> wideExpected{wideHeader, 0x110au, 1u, wideHeader, 0x0a03u, 2u, wideHeader, 0u, 3u};
+        auto* packet = wideWriters[i](&buffer, wide.data(), static_cast<std::uint32_t>(wide.size()));
+        check(packet == words.data() && buffer.cursor_up == packet + wideExpected.size(), "register list with offset bits above 16 allocation mismatch");
+        check(std::equal(wideExpected.begin(), wideExpected.end(), packet), "register list offset was not reduced to its low 16 bits as on the console");
+    }
+}
+
+void testRegisterWritesAtInlineLimits() {
+    std::array<std::uint32_t, 200> values{};
+    for (std::uint32_t i = 0; i < values.size(); ++i) values[i] = 0x1000u + i;
+    for (const auto count : {64u, 65u, 130u}) {
+        for (const auto sh : {true, false}) {
+            const auto opcode = sh ? 0x7600u : 0x7900u;
+            std::vector<std::uint32_t> words(count + 6u, 0xabcdef01u);
+            CommandBuffer buffer{words.data(), words.data() + words.size(), words.data(), words.data() + words.size(), nullptr, nullptr, 0};
+            const auto before = allocations;
+            auto* packet = (sh ? sceAgcCbSetShRegisterRangeDirect : sceAgcCbSetUcRegisterRangeDirect)(&buffer, 0x30u, values.data(), count);
+            check(count > 64u || allocations == before, "a register range of at most 64 values allocated");
+            check(packet == words.data() && buffer.cursor_up == packet + count + 2u, "register range length mismatch");
+            check(packet[0] == (0xc0000000u | (count << 16u) | opcode) && packet[1] == 0x30u, "register range header mismatch");
+            check(std::equal(values.begin(), values.begin() + count, packet + 2), "register range contents mismatch");
+            check(std::all_of(words.begin() + count + 2u, words.end(), [](std::uint32_t word) { return word == 0xabcdef01u; }), "register range overwrote following words");
+        }
+    }
+    for (const auto count : {32u, 33u, 64u, 65u, 130u}) {
+        for (const auto contiguous : {true, false}) {
+            std::vector<ShaderRegister> registers;
+            for (std::uint32_t i = 0; i < count; ++i) registers.push_back({0x20u + i * (contiguous ? 1u : 2u), 0x2000u + i});
+            for (const auto sh : {true, false}) {
+                const auto expected = referenceRuns(sh ? 0x7600u : 0x7900u, registers);
+                std::vector<std::uint32_t> words(expected.size() + 4u, 0xabcdef01u);
+                CommandBuffer buffer{words.data(), words.data() + words.size(), words.data(), words.data() + words.size(), nullptr, nullptr, 0};
+                const auto before = allocations;
+                auto* packet = (sh ? sceAgcCbSetShRegistersDirect : sceAgcCbSetUcRegistersDirect)(&buffer, registers.data(), count);
+                check(count > 32u || allocations == before, "a register list of at most 32 registers allocated");
+                check(packet == words.data() && buffer.cursor_up == packet + expected.size(), "register list length mismatch");
+                check(std::equal(expected.begin(), expected.end(), packet), "register list contents mismatch");
+                check(std::all_of(words.begin() + expected.size(), words.end(), [](std::uint32_t word) { return word == 0xabcdef01u; }), "register list overwrote following words");
+            }
+        }
+    }
+}
+
+void testRegisterWritesDoNotAllocate() {
+    std::array<std::uint32_t, 8> values{1, 2, 3, 4, 5, 6, 7, 8};
+    std::array<ShaderRegister, 12> registers;
+    for (std::uint32_t i = 0; i < registers.size(); ++i) registers[i] = {0x20u + (i < 6 ? i : i + 4u), i};
+    std::array<std::uint32_t, 256> words{};
+    CommandBuffer buffer{words.data(), words.data() + words.size(), words.data(), words.data() + words.size(), nullptr, nullptr, 0};
+    const auto measure = [&](const char* message, auto&& write) {
+        const auto before = allocations;
+        write();
+        check(allocations == before, message);
+    };
+    measure("sceAgcDcbSetCxRegisterDirect allocated", [&] { sceAgcDcbSetCxRegisterDirect(&buffer, {0x10u, 1}); });
+    measure("sceAgcDcbSetShRegisterDirect allocated", [&] { sceAgcDcbSetShRegisterDirect(&buffer, {0x10u, 1}); });
+    measure("sceAgcDcbSetUcRegisterDirect allocated", [&] { sceAgcDcbSetUcRegisterDirect(&buffer, {0x10u, 1}); });
+    measure("sceAgcCbSetShRegisterRangeDirect allocated", [&] { sceAgcCbSetShRegisterRangeDirect(&buffer, 0x30u, values.data(), 8); });
+    measure("sceAgcCbSetUcRegisterRangeDirect allocated", [&] { sceAgcCbSetUcRegisterRangeDirect(&buffer, 0x30u, values.data(), 8); });
+    measure("sceAgcCbSetShRegistersDirect allocated", [&] { sceAgcCbSetShRegistersDirect(&buffer, registers.data(), 12); });
+    measure("sceAgcCbSetUcRegistersDirect allocated", [&] { sceAgcCbSetUcRegistersDirect(&buffer, registers.data(), 12); });
+}
+
 }
 
 int main() {
     try {
         testDirect();
         testConfig();
+        testDirectConsoleArguments();
         testRangeFromAnyByte();
         testListFromAnyByte();
         testIndirect();
         testIndirectPlaceholder();
+        testIndirectConsoleArguments();
         testDirectList();
+        testValuesSurviveBufferGrowth();
+        testRegisterListRuns();
+        testRegisterWritesDoNotAllocate();
+        testRegisterWritesAtInlineLimits();
         std::puts("AGC register command tests passed");
         return 0;
     } catch (const std::exception& error) {

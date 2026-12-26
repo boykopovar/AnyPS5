@@ -3,8 +3,12 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/MediaTypes.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -12,9 +16,16 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace {
+
+struct SavedErrno {
+    int value = errno;
+    ~SavedErrno() { errno = value; }
+};
 
 uint32_t greatestCommonDivisor(uint32_t a, uint32_t b) {
     while (b) {
@@ -100,6 +111,117 @@ float mediaTimeToFloat(const WTF::MediaTime& t) {
     return static_cast<float>(t.m_timeValue) / t.m_timeScale;
 }
 
+std::string shortestNumber(double value) {
+    if (std::isnan(value)) return "NaN";
+    if (std::isinf(value)) return value < 0 ? "-Infinity" : "Infinity";
+    if (value == 0) return "0";
+    char buffer[32];
+    auto converted = std::to_chars(buffer, buffer + sizeof(buffer), std::fabs(value), std::chars_format::scientific);
+    std::string text(buffer, converted.ptr);
+    const std::size_t e = text.find('e');
+    const int exponent = std::stoi(text.substr(e + 1));
+    std::string digits = text.substr(0, e);
+    digits.erase(std::remove(digits.begin(), digits.end(), '.'), digits.end());
+    const int count = static_cast<int>(digits.size());
+    const int point = exponent + 1;
+    std::string result = value < 0 ? "-" : "";
+    if (point >= -5 && point <= 21) {
+        if (point <= 0) result += "0." + std::string(static_cast<std::size_t>(-point), '0') + digits;
+        else if (point >= count) result += digits + std::string(static_cast<std::size_t>(point - count), '0');
+        else result += digits.substr(0, point) + "." + digits.substr(point);
+        return result;
+    }
+    result += digits.substr(0, 1);
+    if (count > 1) result += "." + digits.substr(1);
+    result += exponent < 0 ? "e-" : "e+";
+    return result + std::to_string(exponent < 0 ? -exponent : exponent);
+}
+
+constexpr std::size_t mediaTimeFieldBytes = offsetof(WTF::MediaTime, m_timeFlags) + sizeof(uint8_t);
+
+bool loadMediaTime(WTF::MediaTime& time, const WTF::MediaTime* source) {
+    return GuestCopyIn_nid_no_patch(&time, source, mediaTimeFieldBytes);
+}
+
+bool storeMediaTime(WTF::MediaTime* destination, const WTF::MediaTime& time) {
+    return GuestCopyOut_nid_no_patch(destination, &time, mediaTimeFieldBytes);
+}
+
+void setMediaTimeScale(WTF::MediaTime& time, uint32_t timeScale, WTF::MediaTime::RoundingFlags flags) {
+    if (mediaTimeHasDoubleValue(time)) {
+        time = _ZN3WTF9MediaTime16createWithDoubleEdj(time.m_timeValueAsDouble, timeScale);
+        return;
+    }
+
+    if (!timeScale) {
+        time = time.m_timeValue < 0 ? _ZN3WTF9MediaTime20negativeInfiniteTimeEv() : _ZN3WTF9MediaTime20positiveInfiniteTimeEv();
+        return;
+    }
+
+    if (timeScale == time.m_timeScale) {
+        return;
+    }
+
+    timeScale = std::min(WTF::MediaTime::MaximumTimeScale, timeScale);
+
+    __int128_t newValue = static_cast<__int128_t>(time.m_timeValue) * timeScale;
+    int64_t remainder = static_cast<int64_t>(newValue % time.m_timeScale);
+    newValue = newValue / time.m_timeScale;
+
+    if (newValue < std::numeric_limits<int64_t>::min()) {
+        time = _ZN3WTF9MediaTime20negativeInfiniteTimeEv();
+        return;
+    }
+
+    if (newValue > std::numeric_limits<int64_t>::max()) {
+        time = _ZN3WTF9MediaTime20positiveInfiniteTimeEv();
+        return;
+    }
+
+    time.m_timeValue = static_cast<int64_t>(newValue);
+    std::swap(time.m_timeScale, timeScale);
+
+    if (!remainder) {
+        return;
+    }
+
+    time.m_timeFlags |= WTF::MediaTime::HasBeenRounded;
+    switch (flags) {
+    case WTF::MediaTime::RoundingFlags::HalfAwayFromZero:
+        if (static_cast<int64_t>(std::abs(remainder)) * 2 >= static_cast<int64_t>(timeScale)) {
+            if (remainder < 0) {
+                time.m_timeValue--;
+            } else {
+                time.m_timeValue++;
+            }
+        }
+        break;
+
+    case WTF::MediaTime::RoundingFlags::TowardZero:
+        break;
+
+    case WTF::MediaTime::RoundingFlags::AwayFromZero:
+        if (remainder < 0) {
+            time.m_timeValue--;
+        } else {
+            time.m_timeValue++;
+        }
+        break;
+
+    case WTF::MediaTime::RoundingFlags::TowardPositiveInfinity:
+        if (remainder > 0) {
+            time.m_timeValue++;
+        }
+        break;
+
+    case WTF::MediaTime::RoundingFlags::TowardNegativeInfinity:
+        if (remainder < 0) {
+            time.m_timeValue--;
+        }
+        break;
+    }
+}
+
 bool rangeIsPointInRange(const WebCore::PlatformTimeRanges::Range& r, const WTF::MediaTime& point) {
     return _ZNK3WTF9MediaTimeleERKS0_(&r.start, point) && _ZNK3WTF9MediaTimeltERKS0_(&point, r.end);
 }
@@ -114,13 +236,171 @@ bool rangeIsContiguousWithRange(const WebCore::PlatformTimeRanges::Range& a, con
 
 WebCore::PlatformTimeRanges::Range rangeUnionWithOverlappingOrContiguousRange(const WebCore::PlatformTimeRanges::Range& a, const WebCore::PlatformTimeRanges::Range& b) {
     WebCore::PlatformTimeRanges::Range ret;
-    ret.start = _ZNK3WTF9MediaTimeltERKS0_(&a.start, b.start) ? a.start : b.start;
-    ret.end = _ZNK3WTF9MediaTimegtERKS0_(&a.end, b.end) ? a.end : b.end;
+    ret.start = _ZNK3WTF9MediaTimeltERKS0_(&b.start, a.start) ? b.start : a.start;
+    ret.end = _ZNK3WTF9MediaTimeltERKS0_(&a.end, b.end) ? b.end : a.end;
     return ret;
 }
 
 bool rangeIsBeforeRange(const WebCore::PlatformTimeRanges::Range& a, const WebCore::PlatformTimeRanges::Range& b) {
     return _ZNK3WTF9MediaTimegeERKS0_(&b.start, a.end);
+}
+
+using TimeRange = WebCore::PlatformTimeRanges::Range;
+using TimeRangeVector = WebCore::PlatformTimeRanges::VectorRange;
+
+static_assert(offsetof(WebCore::PlatformTimeRanges, m_ranges) == 0);
+static_assert(offsetof(WebCore::TimeRanges, m_refCount) == 0);
+
+constexpr std::size_t timeRangesPerChunk = 4096 / sizeof(TimeRange);
+
+struct HostTimeRanges {
+    std::vector<TimeRange> ranges;
+    unsigned capacity = 0;
+    bool reallocated = true;
+};
+
+bool loadTimeRangeVector(TimeRangeVector& vector, const void* source) {
+    return GuestCopyIn_nid_no_patch(&vector, source, sizeof(vector));
+}
+
+bool storeTimeRangeVector(void* destination, const TimeRangeVector& vector) {
+    return GuestCopyOut_nid_no_patch(destination, &vector, sizeof(vector));
+}
+
+bool loadTimeRange(TimeRange& range, const TimeRangeVector& vector, unsigned index) {
+    return GuestCopyIn_nid_no_patch(&range, vector.m_buffer + index, sizeof(range));
+}
+
+bool loadTimeRanges(TimeRangeVector& vector, HostTimeRanges& host, const void* source) {
+    if (!loadTimeRangeVector(vector, source)) {
+        return false;
+    }
+    host.capacity = vector.m_capacity;
+    host.reallocated = false;
+    host.ranges.clear();
+    for (std::size_t offset = 0; offset < vector.m_size;) {
+        std::size_t count = std::min<std::size_t>(timeRangesPerChunk, vector.m_size - offset);
+        host.ranges.resize(offset + count);
+        if (!GuestCopyIn_nid_no_patch(host.ranges.data() + offset, vector.m_buffer + offset, count * sizeof(TimeRange))) {
+            return false;
+        }
+        offset += count;
+    }
+    return true;
+}
+
+bool storeTimeRanges(WebCore::PlatformTimeRanges* destination, const TimeRangeVector& previous, const HostTimeRanges& host) {
+    TimeRangeVector vector{previous.m_buffer, host.capacity, static_cast<unsigned>(host.ranges.size())};
+    if (!host.reallocated) {
+        const std::size_t rangeBytes = host.ranges.size() * sizeof(TimeRange);
+        const SavedErrno savedErrno;
+        {
+            const GuestArena::HostWrite destinationWrite(destination, sizeof(vector));
+            if (!destinationWrite.Open() || !GuestWritable_nid_no_patch(destination, sizeof(vector))) {
+                return false;
+            }
+            if (rangeBytes > 0) {
+                const GuestArena::HostWrite bufferWrite(previous.m_buffer, rangeBytes);
+                if (!bufferWrite.Open() || !GuestWritable_nid_no_patch(previous.m_buffer, rangeBytes)) {
+                    return false;
+                }
+            }
+        }
+        return (rangeBytes == 0 || GuestCopyOut_nid_no_patch(previous.m_buffer, host.ranges.data(), rangeBytes))
+            && storeTimeRangeVector(destination, vector);
+    }
+    vector.m_buffer = host.capacity ? static_cast<TimeRange*>(_ZN3WTF10fastMallocEm(host.capacity * sizeof(TimeRange))) : nullptr;
+    if (!host.ranges.empty()) {
+        std::memcpy(static_cast<void*>(vector.m_buffer), host.ranges.data(), host.ranges.size() * sizeof(TimeRange));
+    }
+    if (!storeTimeRangeVector(destination, vector)) {
+        if (vector.m_buffer) {
+            _ZN3WTF8fastFreeEPv(vector.m_buffer);
+        }
+        return false;
+    }
+    if (previous.m_buffer) {
+        _ZN3WTF8fastFreeEPv(previous.m_buffer);
+    }
+    return true;
+}
+
+void addTimeRange(HostTimeRanges& host, const WTF::MediaTime& start, const WTF::MediaTime& end) {
+    TimeRange addedRange{start, end};
+    auto& ranges = host.ranges;
+    unsigned overlappingArcIndex = 0;
+
+    for (overlappingArcIndex = 0; overlappingArcIndex < ranges.size(); overlappingArcIndex++) {
+        if (rangeIsOverlappingRange(addedRange, ranges[overlappingArcIndex])
+            || rangeIsContiguousWithRange(addedRange, ranges[overlappingArcIndex])) {
+            addedRange = rangeUnionWithOverlappingOrContiguousRange(addedRange, ranges[overlappingArcIndex]);
+            ranges.erase(ranges.begin() + overlappingArcIndex);
+            --overlappingArcIndex;
+        } else {
+            if (!overlappingArcIndex) {
+                if (rangeIsBeforeRange(addedRange, ranges[0])) {
+                    break;
+                }
+            } else {
+                if (rangeIsBeforeRange(ranges[overlappingArcIndex - 1], addedRange)
+                    && rangeIsBeforeRange(addedRange, ranges[overlappingArcIndex])) {
+                    break;
+                }
+            }
+        }
+    }
+
+    if (ranges.size() == host.capacity) {
+        host.capacity = host.capacity ? host.capacity * 2 : 4;
+        host.reallocated = true;
+    }
+
+    ranges.insert(ranges.begin() + overlappingArcIndex, addedRange);
+}
+
+void uniteTimeRanges(HostTimeRanges& host, const std::vector<TimeRange>& ranges) {
+    for (const auto& range : ranges) {
+        addTimeRange(host, range.start, range.end);
+    }
+}
+
+HostTimeRanges invertedTimeRanges(const std::vector<TimeRange>& ranges) {
+    HostTimeRanges inverted;
+    WTF::MediaTime posInf = _ZN3WTF9MediaTime20positiveInfiniteTimeEv();
+    WTF::MediaTime negInf = _ZN3WTF9MediaTime20negativeInfiniteTimeEv();
+
+    if (ranges.empty()) {
+        addTimeRange(inverted, negInf, posInf);
+        return inverted;
+    }
+
+    WTF::MediaTime start = ranges.front().start;
+    if (!_ZNK3WTF9MediaTimeeqERKS0_(&start, negInf)) {
+        addTimeRange(inverted, negInf, start);
+    }
+
+    for (std::size_t index = 0; index + 1 < ranges.size(); ++index) {
+        addTimeRange(inverted, ranges[index].end, ranges[index + 1].start);
+    }
+
+    WTF::MediaTime end = ranges.back().end;
+    if (!_ZNK3WTF9MediaTimeeqERKS0_(&end, posInf)) {
+        addTimeRange(inverted, end, posInf);
+    }
+    return inverted;
+}
+
+WebCore::PlatformTimeRanges* platformTimeRanges(WebCore::TimeRanges* ranges) {
+    return &ranges->m_ranges;
+}
+
+const WebCore::PlatformTimeRanges* platformTimeRanges(const WebCore::TimeRanges* ranges) {
+    return &ranges->m_ranges;
+}
+
+bool initializeTimeRangesRefCount(WebCore::TimeRanges* ranges) {
+    unsigned refCount = 1;
+    return GuestCopyOut_nid_no_patch(ranges, &refCount, sizeof(refCount));
 }
 
 } // namespace
@@ -240,9 +520,9 @@ WTF::MediaTime APS5_VABI _ZN3WTF9MediaTime16createWithDoubleEdj(double doubleTim
 }
 
 void APS5_VABI _ZN3WTF9MediaTimeC1Ev(WTF::MediaTime* self) {
-    self->m_timeValue = 0;
-    self->m_timeScale = WTF::MediaTime::DefaultTimeScale;
-    self->m_timeFlags = WTF::MediaTime::Valid;
+    const WTF::MediaTime time{0, WTF::MediaTime::DefaultTimeScale, WTF::MediaTime::Valid};
+    if (!storeMediaTime(self, time))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
 void APS5_VABI _ZN3WTF9MediaTimeC2Ev(WTF::MediaTime* self) {
@@ -250,9 +530,9 @@ void APS5_VABI _ZN3WTF9MediaTimeC2Ev(WTF::MediaTime* self) {
 }
 
 void APS5_VABI _ZN3WTF9MediaTimeC1ERKS0_(WTF::MediaTime* self, const WTF::MediaTime& rhs) {
-    self->m_timeValue = rhs.m_timeValue;
-    self->m_timeScale = rhs.m_timeScale;
-    self->m_timeFlags = rhs.m_timeFlags;
+    WTF::MediaTime time;
+    if (!loadMediaTime(time, &rhs) || !storeMediaTime(self, time))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
 void APS5_VABI _ZN3WTF9MediaTimeC2ERKS0_(WTF::MediaTime* self, const WTF::MediaTime& rhs) {
@@ -260,21 +540,13 @@ void APS5_VABI _ZN3WTF9MediaTimeC2ERKS0_(WTF::MediaTime* self, const WTF::MediaT
 }
 
 void APS5_VABI _ZN3WTF9MediaTimeC1Eljh(WTF::MediaTime* self, int64_t value, uint32_t scale, uint8_t flags) {
-    self->m_timeValue = value;
-    self->m_timeScale = scale;
-    self->m_timeFlags = flags;
-    if (scale || !(flags & WTF::MediaTime::Valid)) {
-        return;
+    WTF::MediaTime time{value, scale, flags};
+    if (!scale && (flags & WTF::MediaTime::Valid)) {
+        time = value < 0 ? WTF::MediaTime{-1, 1, WTF::MediaTime::NegativeInfinite | WTF::MediaTime::Valid}
+                         : WTF::MediaTime{0, 1, WTF::MediaTime::PositiveInfinite | WTF::MediaTime::Valid};
     }
-    if (value < 0) {
-        self->m_timeValue = -1;
-        self->m_timeScale = 1;
-        self->m_timeFlags = WTF::MediaTime::NegativeInfinite | WTF::MediaTime::Valid;
-    } else {
-        self->m_timeValue = 0;
-        self->m_timeScale = 1;
-        self->m_timeFlags = WTF::MediaTime::PositiveInfinite | WTF::MediaTime::Valid;
-    }
+    if (!storeMediaTime(self, time))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
 void APS5_VABI _ZN3WTF9MediaTimeC2Eljh(WTF::MediaTime* self, int64_t value, uint32_t scale, uint8_t flags) {
@@ -282,130 +554,70 @@ void APS5_VABI _ZN3WTF9MediaTimeC2Eljh(WTF::MediaTime* self, int64_t value, uint
 }
 
 WTF::MediaTime& APS5_VABI _ZN3WTF9MediaTimeaSERKS0_(WTF::MediaTime* self, const WTF::MediaTime& rhs) {
-    self->m_timeValue = rhs.m_timeValue;
-    self->m_timeScale = rhs.m_timeScale;
-    self->m_timeFlags = rhs.m_timeFlags;
+    WTF::MediaTime time;
+    if (!loadMediaTime(time, &rhs) || !storeMediaTime(self, time))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return *self;
 }
 
 void APS5_VABI _ZN3WTF9MediaTime12setTimeScaleEjNS0_13RoundingFlagsE(WTF::MediaTime* self, uint32_t timeScale, WTF::MediaTime::RoundingFlags flags) {
-    if (mediaTimeHasDoubleValue(*self)) {
-        *self = _ZN3WTF9MediaTime16createWithDoubleEdj(self->m_timeValueAsDouble, timeScale);
-        return;
-    }
-
-    if (!timeScale) {
-        *self = self->m_timeValue < 0 ? _ZN3WTF9MediaTime20negativeInfiniteTimeEv() : _ZN3WTF9MediaTime20positiveInfiniteTimeEv();
-        return;
-    }
-
-    if (timeScale == self->m_timeScale) {
-        return;
-    }
-
-    timeScale = std::min(WTF::MediaTime::MaximumTimeScale, timeScale);
-
-    __int128_t newValue = static_cast<__int128_t>(self->m_timeValue) * timeScale;
-    int64_t remainder = static_cast<int64_t>(newValue % self->m_timeScale);
-    newValue = newValue / self->m_timeScale;
-
-    if (newValue < std::numeric_limits<int64_t>::min()) {
-        *self = _ZN3WTF9MediaTime20negativeInfiniteTimeEv();
-        return;
-    }
-
-    if (newValue > std::numeric_limits<int64_t>::max()) {
-        *self = _ZN3WTF9MediaTime20positiveInfiniteTimeEv();
-        return;
-    }
-
-    self->m_timeValue = static_cast<int64_t>(newValue);
-    std::swap(self->m_timeScale, timeScale);
-
-    if (!remainder) {
-        return;
-    }
-
-    self->m_timeFlags |= WTF::MediaTime::HasBeenRounded;
-    switch (flags) {
-    case WTF::MediaTime::RoundingFlags::HalfAwayFromZero:
-        if (static_cast<int64_t>(std::abs(remainder)) * 2 >= static_cast<int64_t>(timeScale)) {
-            if (remainder < 0) {
-                self->m_timeValue--;
-            } else {
-                self->m_timeValue++;
-            }
-        }
-        break;
-
-    case WTF::MediaTime::RoundingFlags::TowardZero:
-        break;
-
-    case WTF::MediaTime::RoundingFlags::AwayFromZero:
-        if (remainder < 0) {
-            self->m_timeValue--;
-        } else {
-            self->m_timeValue++;
-        }
-        break;
-
-    case WTF::MediaTime::RoundingFlags::TowardPositiveInfinity:
-        if (remainder > 0) {
-            self->m_timeValue++;
-        }
-        break;
-
-    case WTF::MediaTime::RoundingFlags::TowardNegativeInfinity:
-        if (remainder < 0) {
-            self->m_timeValue--;
-        }
-        break;
-    }
+    WTF::MediaTime time;
+    if (!loadMediaTime(time, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    setMediaTimeScale(time, timeScale, flags);
+    if (!storeMediaTime(self, time))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
 WTF::MediaTime APS5_VABI _ZNK3WTF9MediaTime11toTimeScaleEjNS0_13RoundingFlagsE(const WTF::MediaTime* self, uint32_t scale, WTF::MediaTime::RoundingFlags flags) {
-    WTF::MediaTime result = *self;
-    _ZN3WTF9MediaTime12setTimeScaleEjNS0_13RoundingFlagsE(&result, scale, flags);
+    WTF::MediaTime result;
+    if (!loadMediaTime(result, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    setMediaTimeScale(result, scale, flags);
     return result;
 }
 
 WTF::MediaTime::ComparisonFlags APS5_VABI _ZNK3WTF9MediaTime7compareERKS0_(const WTF::MediaTime* self, const WTF::MediaTime& rhs) {
-    auto andFlags = self->m_timeFlags & rhs.m_timeFlags;
+    WTF::MediaTime time;
+    WTF::MediaTime other;
+    if (!loadMediaTime(time, self) || !loadMediaTime(other, &rhs))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    auto andFlags = time.m_timeFlags & other.m_timeFlags;
     if (andFlags & (WTF::MediaTime::PositiveInfinite | WTF::MediaTime::NegativeInfinite | WTF::MediaTime::Indefinite)) {
         return WTF::MediaTime::EqualTo;
     }
 
-    auto orFlags = self->m_timeFlags | rhs.m_timeFlags;
+    auto orFlags = time.m_timeFlags | other.m_timeFlags;
     if (!(orFlags & WTF::MediaTime::Valid)) {
         return WTF::MediaTime::EqualTo;
     }
 
     if (!(andFlags & WTF::MediaTime::Valid)) {
-        return mediaTimeIsInvalid(*self) ? WTF::MediaTime::GreaterThan : WTF::MediaTime::LessThan;
+        return mediaTimeIsInvalid(time) ? WTF::MediaTime::GreaterThan : WTF::MediaTime::LessThan;
     }
 
     if (orFlags & WTF::MediaTime::NegativeInfinite) {
-        return mediaTimeIsNegativeInfinite(*self) ? WTF::MediaTime::LessThan : WTF::MediaTime::GreaterThan;
+        return mediaTimeIsNegativeInfinite(time) ? WTF::MediaTime::LessThan : WTF::MediaTime::GreaterThan;
     }
 
     if (orFlags & WTF::MediaTime::PositiveInfinite) {
-        return mediaTimeIsPositiveInfinite(*self) ? WTF::MediaTime::GreaterThan : WTF::MediaTime::LessThan;
+        return mediaTimeIsPositiveInfinite(time) ? WTF::MediaTime::GreaterThan : WTF::MediaTime::LessThan;
     }
 
     if (orFlags & WTF::MediaTime::Indefinite) {
-        return mediaTimeIsIndefinite(*self) ? WTF::MediaTime::GreaterThan : WTF::MediaTime::LessThan;
+        return mediaTimeIsIndefinite(time) ? WTF::MediaTime::GreaterThan : WTF::MediaTime::LessThan;
     }
 
     if (andFlags & WTF::MediaTime::DoubleValue) {
-        if (self->m_timeValueAsDouble == rhs.m_timeValueAsDouble) {
+        if (time.m_timeValueAsDouble == other.m_timeValueAsDouble) {
             return WTF::MediaTime::EqualTo;
         }
-        return self->m_timeValueAsDouble < rhs.m_timeValueAsDouble ? WTF::MediaTime::LessThan : WTF::MediaTime::GreaterThan;
+        return time.m_timeValueAsDouble < other.m_timeValueAsDouble ? WTF::MediaTime::LessThan : WTF::MediaTime::GreaterThan;
     }
 
     if (orFlags & WTF::MediaTime::DoubleValue) {
-        double a = mediaTimeToDouble(*self);
-        double b = mediaTimeToDouble(rhs);
+        double a = mediaTimeToDouble(time);
+        double b = mediaTimeToDouble(other);
         if (a > b) {
             return WTF::MediaTime::GreaterThan;
         }
@@ -415,53 +627,53 @@ WTF::MediaTime::ComparisonFlags APS5_VABI _ZNK3WTF9MediaTime7compareERKS0_(const
         return WTF::MediaTime::EqualTo;
     }
 
-    if ((self->m_timeValue < 0) != (rhs.m_timeValue < 0)) {
-        return self->m_timeValue < 0 ? WTF::MediaTime::LessThan : WTF::MediaTime::GreaterThan;
+    if ((time.m_timeValue < 0) != (other.m_timeValue < 0)) {
+        return time.m_timeValue < 0 ? WTF::MediaTime::LessThan : WTF::MediaTime::GreaterThan;
     }
 
-    if (!self->m_timeValue && !rhs.m_timeValue) {
+    if (!time.m_timeValue && !other.m_timeValue) {
         return WTF::MediaTime::EqualTo;
     }
 
-    if (self->m_timeScale == rhs.m_timeScale) {
-        if (self->m_timeValue == rhs.m_timeValue) {
+    if (time.m_timeScale == other.m_timeScale) {
+        if (time.m_timeValue == other.m_timeValue) {
             return WTF::MediaTime::EqualTo;
         }
-        return self->m_timeValue < rhs.m_timeValue ? WTF::MediaTime::LessThan : WTF::MediaTime::GreaterThan;
+        return time.m_timeValue < other.m_timeValue ? WTF::MediaTime::LessThan : WTF::MediaTime::GreaterThan;
     }
 
-    if (self->m_timeValue == rhs.m_timeValue) {
-        return self->m_timeScale < rhs.m_timeScale ? WTF::MediaTime::GreaterThan : WTF::MediaTime::LessThan;
+    if (time.m_timeValue == other.m_timeValue) {
+        return time.m_timeScale < other.m_timeScale ? WTF::MediaTime::GreaterThan : WTF::MediaTime::LessThan;
     }
 
-    if (self->m_timeValue >= 0) {
-        if (self->m_timeValue < rhs.m_timeValue && self->m_timeScale > rhs.m_timeScale) {
+    if (time.m_timeValue >= 0) {
+        if (time.m_timeValue < other.m_timeValue && time.m_timeScale > other.m_timeScale) {
             return WTF::MediaTime::LessThan;
         }
-        if (self->m_timeValue > rhs.m_timeValue && self->m_timeScale < rhs.m_timeScale) {
+        if (time.m_timeValue > other.m_timeValue && time.m_timeScale < other.m_timeScale) {
             return WTF::MediaTime::GreaterThan;
         }
     } else {
-        if (self->m_timeValue < rhs.m_timeValue && self->m_timeScale < rhs.m_timeScale) {
+        if (time.m_timeValue < other.m_timeValue && time.m_timeScale < other.m_timeScale) {
             return WTF::MediaTime::LessThan;
         }
-        if (self->m_timeValue > rhs.m_timeValue && self->m_timeScale > rhs.m_timeScale) {
+        if (time.m_timeValue > other.m_timeValue && time.m_timeScale > other.m_timeScale) {
             return WTF::MediaTime::GreaterThan;
         }
     }
 
     int64_t lhsFactor;
     int64_t rhsFactor;
-    if (!__builtin_mul_overflow(self->m_timeValue, static_cast<int64_t>(rhs.m_timeScale), &lhsFactor)
-        && !__builtin_mul_overflow(rhs.m_timeValue, static_cast<int64_t>(self->m_timeScale), &rhsFactor)) {
+    if (!__builtin_mul_overflow(time.m_timeValue, static_cast<int64_t>(other.m_timeScale), &lhsFactor)
+        && !__builtin_mul_overflow(other.m_timeValue, static_cast<int64_t>(time.m_timeScale), &rhsFactor)) {
         if (lhsFactor == rhsFactor) {
             return WTF::MediaTime::EqualTo;
         }
         return lhsFactor < rhsFactor ? WTF::MediaTime::LessThan : WTF::MediaTime::GreaterThan;
     }
 
-    int64_t rhsWhole = rhs.m_timeValue / rhs.m_timeScale;
-    int64_t lhsWhole = self->m_timeValue / self->m_timeScale;
+    int64_t rhsWhole = other.m_timeValue / other.m_timeScale;
+    int64_t lhsWhole = time.m_timeValue / time.m_timeScale;
     if (lhsWhole > rhsWhole) {
         return WTF::MediaTime::GreaterThan;
     }
@@ -469,10 +681,10 @@ WTF::MediaTime::ComparisonFlags APS5_VABI _ZNK3WTF9MediaTime7compareERKS0_(const
         return WTF::MediaTime::LessThan;
     }
 
-    int64_t rhsRemain = rhs.m_timeValue % rhs.m_timeScale;
-    int64_t lhsRemain = self->m_timeValue % self->m_timeScale;
-    lhsFactor = lhsRemain * rhs.m_timeScale;
-    rhsFactor = rhsRemain * self->m_timeScale;
+    int64_t rhsRemain = other.m_timeValue % other.m_timeScale;
+    int64_t lhsRemain = time.m_timeValue % time.m_timeScale;
+    lhsFactor = lhsRemain * other.m_timeScale;
+    rhsFactor = rhsRemain * time.m_timeScale;
 
     if (lhsFactor == rhsFactor) {
         return WTF::MediaTime::EqualTo;
@@ -508,9 +720,12 @@ bool APS5_VABI _ZNK3WTF9MediaTime9isBetweenERKS0_S2_(const WTF::MediaTime* self,
 }
 
 bool APS5_VABI _ZNK3WTF9MediaTimentEv(const WTF::MediaTime* self) {
-    return (self->m_timeFlags == WTF::MediaTime::Valid && !self->m_timeValue)
-        || (self->m_timeFlags == (WTF::MediaTime::Valid | WTF::MediaTime::DoubleValue) && !self->m_timeValueAsDouble)
-        || mediaTimeIsInvalid(*self);
+    WTF::MediaTime time;
+    if (!loadMediaTime(time, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return (time.m_timeFlags == WTF::MediaTime::Valid && !time.m_timeValue)
+        || (time.m_timeFlags == (WTF::MediaTime::Valid | WTF::MediaTime::DoubleValue) && !time.m_timeValueAsDouble)
+        || mediaTimeIsInvalid(time);
 }
 
 bool APS5_VABI _ZNK3WTF9MediaTimecvbEv(const WTF::MediaTime* self) {
@@ -518,43 +733,87 @@ bool APS5_VABI _ZNK3WTF9MediaTimecvbEv(const WTF::MediaTime* self) {
 }
 
 bool APS5_VABI _ZNK3WTF9MediaTime12isIndefiniteEv(const WTF::MediaTime* self) {
-    return mediaTimeIsIndefinite(*self);
+    WTF::MediaTime time;
+    if (!loadMediaTime(time, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return mediaTimeIsIndefinite(time);
 }
 
 bool APS5_VABI _ZNK3WTF9MediaTime14hasBeenRoundedEv(const WTF::MediaTime* self) {
-    return mediaTimeHasBeenRounded(*self);
+    WTF::MediaTime time;
+    if (!loadMediaTime(time, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return mediaTimeHasBeenRounded(time);
 }
 
 bool APS5_VABI _ZNK3WTF9MediaTime14hasDoubleValueEv(const WTF::MediaTime* self) {
-    return mediaTimeHasDoubleValue(*self);
+    WTF::MediaTime time;
+    if (!loadMediaTime(time, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return mediaTimeHasDoubleValue(time);
 }
 
 bool APS5_VABI _ZNK3WTF9MediaTime18isNegativeInfiniteEv(const WTF::MediaTime* self) {
-    return mediaTimeIsNegativeInfinite(*self);
+    WTF::MediaTime time;
+    if (!loadMediaTime(time, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return mediaTimeIsNegativeInfinite(time);
 }
 
 bool APS5_VABI _ZNK3WTF9MediaTime18isPositiveInfiniteEv(const WTF::MediaTime* self) {
-    return mediaTimeIsPositiveInfinite(*self);
+    WTF::MediaTime time;
+    if (!loadMediaTime(time, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return mediaTimeIsPositiveInfinite(time);
 }
 
 bool APS5_VABI _ZNK3WTF9MediaTime7isValidEv(const WTF::MediaTime* self) {
-    return mediaTimeIsValid(*self);
+    WTF::MediaTime time;
+    if (!loadMediaTime(time, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return mediaTimeIsValid(time);
 }
 
 bool APS5_VABI _ZNK3WTF9MediaTime9isInvalidEv(const WTF::MediaTime* self) {
-    return mediaTimeIsInvalid(*self);
+    WTF::MediaTime time;
+    if (!loadMediaTime(time, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return mediaTimeIsInvalid(time);
 }
 
 float APS5_VABI _ZNK3WTF9MediaTime7toFloatEv(const WTF::MediaTime* self) {
-    return mediaTimeToFloat(*self);
+    WTF::MediaTime time;
+    if (!loadMediaTime(time, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return mediaTimeToFloat(time);
 }
 
 double APS5_VABI _ZNK3WTF9MediaTime8toDoubleEv(const WTF::MediaTime* self) {
-    return mediaTimeToDouble(*self);
+    WTF::MediaTime time;
+    if (!loadMediaTime(time, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return mediaTimeToDouble(time);
+}
+
+NKWebKit::WtfAbi::String APS5_VABI _ZNK3WTF9MediaTime8toStringEv(const WTF::MediaTime* self) {
+    WTF::MediaTime time;
+    if (!loadMediaTime(time, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    std::string text = "{";
+    if (!mediaTimeHasDoubleValue(time))
+        text += std::to_string(time.m_timeValue) + "/" + std::to_string(time.m_timeScale) + " = ";
+    text += shortestNumber(mediaTimeToDouble(time));
+    if (mediaTimeIsInvalid(time))
+        text += ", invalid";
+    text += "}";
+    return _ZN3WTF10StringImpl6createEPKhj(reinterpret_cast<const unsigned char*>(text.data()), static_cast<unsigned>(text.size()));
 }
 
 uint8_t APS5_VABI _ZNK3WTF9MediaTime9timeFlagsEv(const WTF::MediaTime* self) {
-    return self->m_timeFlags;
+    WTF::MediaTime time;
+    if (!loadMediaTime(time, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return time.m_timeFlags;
 }
 
 const uint32_t& APS5_VABI _ZNK3WTF9MediaTime9timeScaleEv(const WTF::MediaTime* self) {
@@ -566,40 +825,44 @@ const int64_t& APS5_VABI _ZNK3WTF9MediaTime9timeValueEv(const WTF::MediaTime* se
 }
 
 WTF::MediaTime APS5_VABI _ZNK3WTF9MediaTimeplERKS0_(const WTF::MediaTime* self, const WTF::MediaTime& rhs) {
-    if (mediaTimeIsInvalid(rhs) || mediaTimeIsInvalid(*self)) {
+    WTF::MediaTime time;
+    WTF::MediaTime other;
+    if (!loadMediaTime(time, self) || !loadMediaTime(other, &rhs))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (mediaTimeIsInvalid(other) || mediaTimeIsInvalid(time)) {
         return _ZN3WTF9MediaTime11invalidTimeEv();
     }
-    if (mediaTimeIsIndefinite(rhs) || mediaTimeIsIndefinite(*self)) {
+    if (mediaTimeIsIndefinite(other) || mediaTimeIsIndefinite(time)) {
         return _ZN3WTF9MediaTime14indefiniteTimeEv();
     }
-    if (mediaTimeIsPositiveInfinite(*self) && mediaTimeIsNegativeInfinite(rhs)) {
+    if (mediaTimeIsPositiveInfinite(time) && mediaTimeIsNegativeInfinite(other)) {
         return _ZN3WTF9MediaTime11invalidTimeEv();
     }
-    if (mediaTimeIsNegativeInfinite(*self) && mediaTimeIsPositiveInfinite(rhs)) {
+    if (mediaTimeIsNegativeInfinite(time) && mediaTimeIsPositiveInfinite(other)) {
         return _ZN3WTF9MediaTime11invalidTimeEv();
     }
-    if (mediaTimeIsPositiveInfinite(*self) || mediaTimeIsPositiveInfinite(rhs)) {
+    if (mediaTimeIsPositiveInfinite(time) || mediaTimeIsPositiveInfinite(other)) {
         return _ZN3WTF9MediaTime20positiveInfiniteTimeEv();
     }
-    if (mediaTimeIsNegativeInfinite(*self) || mediaTimeIsNegativeInfinite(rhs)) {
+    if (mediaTimeIsNegativeInfinite(time) || mediaTimeIsNegativeInfinite(other)) {
         return _ZN3WTF9MediaTime20negativeInfiniteTimeEv();
     }
-    if (mediaTimeHasDoubleValue(*self) && mediaTimeHasDoubleValue(rhs)) {
-        return _ZN3WTF9MediaTime16createWithDoubleEd(self->m_timeValueAsDouble + rhs.m_timeValueAsDouble);
+    if (mediaTimeHasDoubleValue(time) && mediaTimeHasDoubleValue(other)) {
+        return _ZN3WTF9MediaTime16createWithDoubleEd(time.m_timeValueAsDouble + other.m_timeValueAsDouble);
     }
-    if (mediaTimeHasDoubleValue(*self) || mediaTimeHasDoubleValue(rhs)) {
-        return _ZN3WTF9MediaTime16createWithDoubleEd(mediaTimeToDouble(*self) + mediaTimeToDouble(rhs));
+    if (mediaTimeHasDoubleValue(time) || mediaTimeHasDoubleValue(other)) {
+        return _ZN3WTF9MediaTime16createWithDoubleEd(mediaTimeToDouble(time) + mediaTimeToDouble(other));
     }
 
-    WTF::MediaTime a = *self;
-    WTF::MediaTime b = rhs;
+    WTF::MediaTime a = time;
+    WTF::MediaTime b = other;
 
     uint32_t commonTimeScale;
     if (!leastCommonMultiple(a.m_timeScale, b.m_timeScale, commonTimeScale) || commonTimeScale > WTF::MediaTime::MaximumTimeScale) {
         commonTimeScale = WTF::MediaTime::MaximumTimeScale;
     }
-    _ZN3WTF9MediaTime12setTimeScaleEjNS0_13RoundingFlagsE(&a, commonTimeScale, WTF::MediaTime::RoundingFlags::HalfAwayFromZero);
-    _ZN3WTF9MediaTime12setTimeScaleEjNS0_13RoundingFlagsE(&b, commonTimeScale, WTF::MediaTime::RoundingFlags::HalfAwayFromZero);
+    setMediaTimeScale(a, commonTimeScale, WTF::MediaTime::RoundingFlags::HalfAwayFromZero);
+    setMediaTimeScale(b, commonTimeScale, WTF::MediaTime::RoundingFlags::HalfAwayFromZero);
 
     int64_t result;
     while (__builtin_add_overflow(a.m_timeValue, b.m_timeValue, &result)) {
@@ -607,48 +870,52 @@ WTF::MediaTime APS5_VABI _ZNK3WTF9MediaTimeplERKS0_(const WTF::MediaTime* self, 
             return a.m_timeValue > 0 ? _ZN3WTF9MediaTime20positiveInfiniteTimeEv() : _ZN3WTF9MediaTime20negativeInfiniteTimeEv();
         }
         commonTimeScale /= 2;
-        _ZN3WTF9MediaTime12setTimeScaleEjNS0_13RoundingFlagsE(&a, commonTimeScale, WTF::MediaTime::RoundingFlags::HalfAwayFromZero);
-        _ZN3WTF9MediaTime12setTimeScaleEjNS0_13RoundingFlagsE(&b, commonTimeScale, WTF::MediaTime::RoundingFlags::HalfAwayFromZero);
+        setMediaTimeScale(a, commonTimeScale, WTF::MediaTime::RoundingFlags::HalfAwayFromZero);
+        setMediaTimeScale(b, commonTimeScale, WTF::MediaTime::RoundingFlags::HalfAwayFromZero);
     }
     a.m_timeValue = result;
     return a;
 }
 
 WTF::MediaTime APS5_VABI _ZNK3WTF9MediaTimemiERKS0_(const WTF::MediaTime* self, const WTF::MediaTime& rhs) {
-    if (mediaTimeIsInvalid(rhs) || mediaTimeIsInvalid(*self)) {
+    WTF::MediaTime time;
+    WTF::MediaTime other;
+    if (!loadMediaTime(time, self) || !loadMediaTime(other, &rhs))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (mediaTimeIsInvalid(other) || mediaTimeIsInvalid(time)) {
         return _ZN3WTF9MediaTime11invalidTimeEv();
     }
-    if (mediaTimeIsIndefinite(rhs) || mediaTimeIsIndefinite(*self)) {
+    if (mediaTimeIsIndefinite(other) || mediaTimeIsIndefinite(time)) {
         return _ZN3WTF9MediaTime14indefiniteTimeEv();
     }
-    if (mediaTimeIsPositiveInfinite(*self) && mediaTimeIsPositiveInfinite(rhs)) {
+    if (mediaTimeIsPositiveInfinite(time) && mediaTimeIsPositiveInfinite(other)) {
         return _ZN3WTF9MediaTime11invalidTimeEv();
     }
-    if (mediaTimeIsNegativeInfinite(*self) && mediaTimeIsNegativeInfinite(rhs)) {
+    if (mediaTimeIsNegativeInfinite(time) && mediaTimeIsNegativeInfinite(other)) {
         return _ZN3WTF9MediaTime11invalidTimeEv();
     }
-    if (mediaTimeIsPositiveInfinite(*self) || mediaTimeIsNegativeInfinite(rhs)) {
+    if (mediaTimeIsPositiveInfinite(time) || mediaTimeIsNegativeInfinite(other)) {
         return _ZN3WTF9MediaTime20positiveInfiniteTimeEv();
     }
-    if (mediaTimeIsNegativeInfinite(*self) || mediaTimeIsPositiveInfinite(rhs)) {
+    if (mediaTimeIsNegativeInfinite(time) || mediaTimeIsPositiveInfinite(other)) {
         return _ZN3WTF9MediaTime20negativeInfiniteTimeEv();
     }
-    if (mediaTimeHasDoubleValue(*self) && mediaTimeHasDoubleValue(rhs)) {
-        return _ZN3WTF9MediaTime16createWithDoubleEd(self->m_timeValueAsDouble - rhs.m_timeValueAsDouble);
+    if (mediaTimeHasDoubleValue(time) && mediaTimeHasDoubleValue(other)) {
+        return _ZN3WTF9MediaTime16createWithDoubleEd(time.m_timeValueAsDouble - other.m_timeValueAsDouble);
     }
-    if (mediaTimeHasDoubleValue(*self) || mediaTimeHasDoubleValue(rhs)) {
-        return _ZN3WTF9MediaTime16createWithDoubleEd(mediaTimeToDouble(*self) - mediaTimeToDouble(rhs));
+    if (mediaTimeHasDoubleValue(time) || mediaTimeHasDoubleValue(other)) {
+        return _ZN3WTF9MediaTime16createWithDoubleEd(mediaTimeToDouble(time) - mediaTimeToDouble(other));
     }
 
-    WTF::MediaTime a = *self;
-    WTF::MediaTime b = rhs;
+    WTF::MediaTime a = time;
+    WTF::MediaTime b = other;
 
     uint32_t commonTimeScale;
-    if (!leastCommonMultiple(self->m_timeScale, rhs.m_timeScale, commonTimeScale) || commonTimeScale > WTF::MediaTime::MaximumTimeScale) {
+    if (!leastCommonMultiple(time.m_timeScale, other.m_timeScale, commonTimeScale) || commonTimeScale > WTF::MediaTime::MaximumTimeScale) {
         commonTimeScale = WTF::MediaTime::MaximumTimeScale;
     }
-    _ZN3WTF9MediaTime12setTimeScaleEjNS0_13RoundingFlagsE(&a, commonTimeScale, WTF::MediaTime::RoundingFlags::HalfAwayFromZero);
-    _ZN3WTF9MediaTime12setTimeScaleEjNS0_13RoundingFlagsE(&b, commonTimeScale, WTF::MediaTime::RoundingFlags::HalfAwayFromZero);
+    setMediaTimeScale(a, commonTimeScale, WTF::MediaTime::RoundingFlags::HalfAwayFromZero);
+    setMediaTimeScale(b, commonTimeScale, WTF::MediaTime::RoundingFlags::HalfAwayFromZero);
 
     int64_t result;
     while (__builtin_sub_overflow(a.m_timeValue, b.m_timeValue, &result)) {
@@ -656,27 +923,30 @@ WTF::MediaTime APS5_VABI _ZNK3WTF9MediaTimemiERKS0_(const WTF::MediaTime* self, 
             return a.m_timeValue > 0 ? _ZN3WTF9MediaTime20positiveInfiniteTimeEv() : _ZN3WTF9MediaTime20negativeInfiniteTimeEv();
         }
         commonTimeScale /= 2;
-        _ZN3WTF9MediaTime12setTimeScaleEjNS0_13RoundingFlagsE(&a, commonTimeScale, WTF::MediaTime::RoundingFlags::HalfAwayFromZero);
-        _ZN3WTF9MediaTime12setTimeScaleEjNS0_13RoundingFlagsE(&b, commonTimeScale, WTF::MediaTime::RoundingFlags::HalfAwayFromZero);
+        setMediaTimeScale(a, commonTimeScale, WTF::MediaTime::RoundingFlags::HalfAwayFromZero);
+        setMediaTimeScale(b, commonTimeScale, WTF::MediaTime::RoundingFlags::HalfAwayFromZero);
     }
     a.m_timeValue = result;
     return a;
 }
 
 WTF::MediaTime APS5_VABI _ZNK3WTF9MediaTimengEv(const WTF::MediaTime* self) {
-    if (mediaTimeIsInvalid(*self)) {
+    WTF::MediaTime time;
+    if (!loadMediaTime(time, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (mediaTimeIsInvalid(time)) {
         return _ZN3WTF9MediaTime11invalidTimeEv();
     }
-    if (mediaTimeIsIndefinite(*self)) {
+    if (mediaTimeIsIndefinite(time)) {
         return _ZN3WTF9MediaTime14indefiniteTimeEv();
     }
-    if (mediaTimeIsPositiveInfinite(*self)) {
+    if (mediaTimeIsPositiveInfinite(time)) {
         return _ZN3WTF9MediaTime20negativeInfiniteTimeEv();
     }
-    if (mediaTimeIsNegativeInfinite(*self)) {
+    if (mediaTimeIsNegativeInfinite(time)) {
         return _ZN3WTF9MediaTime20positiveInfiniteTimeEv();
     }
-    WTF::MediaTime negativeTime = *self;
+    WTF::MediaTime negativeTime = time;
     if (mediaTimeHasDoubleValue(negativeTime)) {
         negativeTime.m_timeValueAsDouble = -negativeTime.m_timeValueAsDouble;
     } else {
@@ -686,58 +956,66 @@ WTF::MediaTime APS5_VABI _ZNK3WTF9MediaTimengEv(const WTF::MediaTime* self) {
 }
 
 WTF::MediaTime APS5_VABI _ZNK3WTF9MediaTimemlEi(const WTF::MediaTime* self, int32_t rhs) {
-    if (mediaTimeIsInvalid(*self)) {
+    WTF::MediaTime time;
+    if (!loadMediaTime(time, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (mediaTimeIsInvalid(time)) {
         return _ZN3WTF9MediaTime11invalidTimeEv();
     }
-    if (mediaTimeIsIndefinite(*self)) {
+    if (mediaTimeIsIndefinite(time)) {
         return _ZN3WTF9MediaTime14indefiniteTimeEv();
     }
     if (!rhs) {
         return _ZN3WTF9MediaTime8zeroTimeEv();
     }
-    if (mediaTimeIsPositiveInfinite(*self)) {
+    if (mediaTimeIsPositiveInfinite(time)) {
         return rhs > 0 ? _ZN3WTF9MediaTime20positiveInfiniteTimeEv() : _ZN3WTF9MediaTime20negativeInfiniteTimeEv();
     }
-    if (mediaTimeIsNegativeInfinite(*self)) {
+    if (mediaTimeIsNegativeInfinite(time)) {
         return rhs > 0 ? _ZN3WTF9MediaTime20negativeInfiniteTimeEv() : _ZN3WTF9MediaTime20positiveInfiniteTimeEv();
     }
-    if (mediaTimeHasDoubleValue(*self)) {
-        return _ZN3WTF9MediaTime16createWithDoubleEd(self->m_timeValueAsDouble * rhs);
+    if (mediaTimeHasDoubleValue(time)) {
+        return _ZN3WTF9MediaTime16createWithDoubleEd(time.m_timeValueAsDouble * rhs);
     }
-    WTF::MediaTime a = *self;
+    WTF::MediaTime a = time;
     int64_t result;
     while (__builtin_mul_overflow(a.m_timeValue, rhs, &result)) {
         if (a.m_timeScale == 1) {
             return signum(a.m_timeValue) == signum(rhs) ? _ZN3WTF9MediaTime20positiveInfiniteTimeEv() : _ZN3WTF9MediaTime20negativeInfiniteTimeEv();
         }
-        _ZN3WTF9MediaTime12setTimeScaleEjNS0_13RoundingFlagsE(&a, a.m_timeScale / 2, WTF::MediaTime::RoundingFlags::HalfAwayFromZero);
+        setMediaTimeScale(a, a.m_timeScale / 2, WTF::MediaTime::RoundingFlags::HalfAwayFromZero);
     }
     a.m_timeValue = result;
     return a;
 }
 
 WTF::MediaTime APS5_VABI _ZN3WTF3absERKNS_9MediaTimeE(const WTF::MediaTime& rhs) {
-    if (mediaTimeIsInvalid(rhs)) {
+    WTF::MediaTime time;
+    if (!loadMediaTime(time, &rhs))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (mediaTimeIsInvalid(time)) {
         return _ZN3WTF9MediaTime11invalidTimeEv();
     }
-    if (mediaTimeIsNegativeInfinite(rhs) || mediaTimeIsPositiveInfinite(rhs)) {
+    if (mediaTimeIsNegativeInfinite(time) || mediaTimeIsPositiveInfinite(time)) {
         return _ZN3WTF9MediaTime20positiveInfiniteTimeEv();
     }
-    if (mediaTimeHasDoubleValue(rhs)) {
-        return _ZN3WTF9MediaTime16createWithDoubleEd(std::abs(rhs.m_timeValueAsDouble));
+    if (mediaTimeHasDoubleValue(time)) {
+        return _ZN3WTF9MediaTime16createWithDoubleEd(std::abs(time.m_timeValueAsDouble));
     }
-    WTF::MediaTime val = rhs;
-    val.m_timeValue = std::abs(rhs.m_timeValue);
+    WTF::MediaTime val = time;
+    val.m_timeValue = std::abs(time.m_timeValue);
     return val;
 }
 
 WTF::MediaTime& APS5_VABI _ZN3WTF9MediaTimepLERKS0_(WTF::MediaTime* self, const WTF::MediaTime& rhs) {
-    *self = _ZNK3WTF9MediaTimeplERKS0_(self, rhs);
+    if (!storeMediaTime(self, _ZNK3WTF9MediaTimeplERKS0_(self, rhs)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return *self;
 }
 
 WTF::MediaTime& APS5_VABI _ZN3WTF9MediaTimemIERKS0_(WTF::MediaTime* self, const WTF::MediaTime& rhs) {
-    *self = _ZNK3WTF9MediaTimemiERKS0_(self, rhs);
+    if (!storeMediaTime(self, _ZNK3WTF9MediaTimemiERKS0_(self, rhs)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return *self;
 }
 
@@ -767,9 +1045,8 @@ void* APS5_VABI _ZN7WebCore18PlatformTimeRangesnaEmPv(std::size_t, void* ptr) {
 }
 
 void APS5_VABI _ZN7WebCore18PlatformTimeRangesC1Ev(WebCore::PlatformTimeRanges* self) {
-    self->m_ranges.m_buffer = nullptr;
-    self->m_ranges.m_capacity = 0;
-    self->m_ranges.m_size = 0;
+    if (!storeTimeRangeVector(self, TimeRangeVector{}))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
 void APS5_VABI _ZN7WebCore18PlatformTimeRangesC2Ev(WebCore::PlatformTimeRanges* self) {
@@ -795,9 +1072,23 @@ void APS5_VABI _ZN7WebCore18PlatformTimeRangesC2ERKS0_(WebCore::PlatformTimeRang
 }
 
 void APS5_VABI _ZN7WebCore18PlatformTimeRangesC1EON3WTF6VectorINS0_5RangeELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(WebCore::PlatformTimeRanges* self, WebCore::PlatformTimeRanges::VectorRange* ranges) {
-    self->m_ranges.m_buffer = std::exchange(ranges->m_buffer, nullptr);
-    self->m_ranges.m_capacity = std::exchange(ranges->m_capacity, 0);
-    self->m_ranges.m_size = std::exchange(ranges->m_size, 0);
+    if (static_cast<const void*>(ranges) == static_cast<const void*>(self)) {
+        return;
+    }
+    TimeRangeVector moved;
+    bool ok = false;
+    {
+        const SavedErrno savedErrno;
+        if (loadTimeRangeVector(moved, ranges)) {
+            bool rangesWritable = false;
+            {
+                const GuestArena::HostWrite rangesWrite(ranges, sizeof(moved));
+                rangesWritable = rangesWrite.Open() && GuestWritable_nid_no_patch(ranges, sizeof(moved));
+            }
+            ok = rangesWritable && storeTimeRangeVector(self, moved) && storeTimeRangeVector(ranges, TimeRangeVector{});
+        }
+    }
+    if (!ok) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
 void APS5_VABI _ZN7WebCore18PlatformTimeRangesC2EON3WTF6VectorINS0_5RangeELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(WebCore::PlatformTimeRanges* self, WebCore::PlatformTimeRanges::VectorRange* ranges) {
@@ -805,12 +1096,12 @@ void APS5_VABI _ZN7WebCore18PlatformTimeRangesC2EON3WTF6VectorINS0_5RangeELm0ENS
 }
 
 void APS5_VABI _ZN7WebCore18PlatformTimeRangesD1Ev(WebCore::PlatformTimeRanges* self) {
-    if (self->m_ranges.m_buffer) {
-        _ZN3WTF8fastFreeEPv(self->m_ranges.m_buffer);
-        self->m_ranges.m_buffer = nullptr;
+    TimeRangeVector previous;
+    if (!loadTimeRangeVector(previous, self) || !storeTimeRangeVector(self, TimeRangeVector{}))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (previous.m_buffer) {
+        _ZN3WTF8fastFreeEPv(previous.m_buffer);
     }
-    self->m_ranges.m_capacity = 0;
-    self->m_ranges.m_size = 0;
 }
 
 void APS5_VABI _ZN7WebCore18PlatformTimeRangesD2Ev(WebCore::PlatformTimeRanges* self) {
@@ -819,132 +1110,88 @@ void APS5_VABI _ZN7WebCore18PlatformTimeRangesD2Ev(WebCore::PlatformTimeRanges* 
 
 WebCore::PlatformTimeRanges& APS5_VABI _ZN7WebCore18PlatformTimeRangesaSERKS0_(WebCore::PlatformTimeRanges* self, const WebCore::PlatformTimeRanges& other) {
     if (self != &other) {
-        if (self->m_ranges.m_buffer) {
-            _ZN3WTF8fastFreeEPv(self->m_ranges.m_buffer);
-        }
-        if (other.m_ranges.m_size) {
-            self->m_ranges.m_buffer = static_cast<WebCore::PlatformTimeRanges::Range*>(_ZN3WTF10fastMallocEm(other.m_ranges.m_size * sizeof(WebCore::PlatformTimeRanges::Range)));
-            std::memcpy(self->m_ranges.m_buffer, other.m_ranges.m_buffer, other.m_ranges.m_size * sizeof(WebCore::PlatformTimeRanges::Range));
-            self->m_ranges.m_capacity = other.m_ranges.m_size;
-            self->m_ranges.m_size = other.m_ranges.m_size;
-        } else {
-            self->m_ranges.m_buffer = nullptr;
-            self->m_ranges.m_capacity = 0;
-            self->m_ranges.m_size = 0;
-        }
+        TimeRangeVector previous;
+        TimeRangeVector source;
+        HostTimeRanges copy;
+        if (!loadTimeRangeVector(previous, self) || !loadTimeRanges(source, copy, &other))
+            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        copy.capacity = source.m_size;
+        copy.reallocated = true;
+        if (!storeTimeRanges(self, previous, copy))
+            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     }
     return *self;
 }
 
 void APS5_VABI _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(WebCore::PlatformTimeRanges* self, const WTF::MediaTime& start, const WTF::MediaTime& end) {
-    if (_ZNK3WTF9MediaTimegtERKS0_(&start, end)) {
-        return;
-    }
-
-    WebCore::PlatformTimeRanges::Range addedRange{start, end};
-    unsigned overlappingArcIndex = 0;
-
-    for (overlappingArcIndex = 0; overlappingArcIndex < self->m_ranges.m_size; overlappingArcIndex++) {
-        if (rangeIsOverlappingRange(addedRange, self->m_ranges.m_buffer[overlappingArcIndex])
-            || rangeIsContiguousWithRange(addedRange, self->m_ranges.m_buffer[overlappingArcIndex])) {
-            addedRange = rangeUnionWithOverlappingOrContiguousRange(addedRange, self->m_ranges.m_buffer[overlappingArcIndex]);
-            for (unsigned j = overlappingArcIndex; j + 1 < self->m_ranges.m_size; ++j) {
-                self->m_ranges.m_buffer[j] = self->m_ranges.m_buffer[j + 1];
-            }
-            --self->m_ranges.m_size;
-            --overlappingArcIndex;
-        } else {
-            if (!overlappingArcIndex) {
-                if (rangeIsBeforeRange(addedRange, self->m_ranges.m_buffer[0])) {
-                    break;
-                }
-            } else {
-                if (rangeIsBeforeRange(self->m_ranges.m_buffer[overlappingArcIndex - 1], addedRange)
-                    && rangeIsBeforeRange(addedRange, self->m_ranges.m_buffer[overlappingArcIndex])) {
-                    break;
-                }
-            }
-        }
-    }
-
-    if (self->m_ranges.m_size == self->m_ranges.m_capacity) {
-        unsigned newCapacity = self->m_ranges.m_capacity ? self->m_ranges.m_capacity * 2 : 4;
-        auto* newBuf = static_cast<WebCore::PlatformTimeRanges::Range*>(_ZN3WTF10fastMallocEm(newCapacity * sizeof(WebCore::PlatformTimeRanges::Range)));
-        if (self->m_ranges.m_buffer) {
-            std::memcpy(newBuf, self->m_ranges.m_buffer, self->m_ranges.m_size * sizeof(WebCore::PlatformTimeRanges::Range));
-            _ZN3WTF8fastFreeEPv(self->m_ranges.m_buffer);
-        }
-        self->m_ranges.m_buffer = newBuf;
-        self->m_ranges.m_capacity = newCapacity;
-    }
-
-    for (unsigned j = self->m_ranges.m_size; j > overlappingArcIndex; --j) {
-        self->m_ranges.m_buffer[j] = self->m_ranges.m_buffer[j - 1];
-    }
-    self->m_ranges.m_buffer[overlappingArcIndex] = addedRange;
-    ++self->m_ranges.m_size;
+    WTF::MediaTime first;
+    WTF::MediaTime last;
+    if (!loadMediaTime(first, &start) || !loadMediaTime(last, &end))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    TimeRangeVector previous;
+    HostTimeRanges ranges;
+    if (!loadTimeRanges(previous, ranges, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    addTimeRange(ranges, first, last);
+    if (!storeTimeRanges(self, previous, ranges))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
 void APS5_VABI _ZN7WebCore18PlatformTimeRanges5clearEv(WebCore::PlatformTimeRanges* self) {
-    self->m_ranges.m_size = 0;
+    TimeRangeVector vector;
+    if (!loadTimeRangeVector(vector, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    vector.m_size = 0;
+    if (!storeTimeRangeVector(self, vector))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
 void APS5_VABI _ZN7WebCore18PlatformTimeRanges6invertEv(WebCore::PlatformTimeRanges* self) {
-    WebCore::PlatformTimeRanges inverted;
-    _ZN7WebCore18PlatformTimeRangesC1Ev(&inverted);
-    WTF::MediaTime posInf = _ZN3WTF9MediaTime20positiveInfiniteTimeEv();
-    WTF::MediaTime negInf = _ZN3WTF9MediaTime20negativeInfiniteTimeEv();
-
-    if (!self->m_ranges.m_size) {
-        _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(&inverted, negInf, posInf);
-    } else {
-        WTF::MediaTime start = self->m_ranges.m_buffer[0].start;
-        if (!_ZNK3WTF9MediaTimeeqERKS0_(&start, negInf)) {
-            _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(&inverted, negInf, start);
-        }
-
-        for (unsigned index = 0; index + 1 < self->m_ranges.m_size; ++index) {
-            _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(&inverted, self->m_ranges.m_buffer[index].end, self->m_ranges.m_buffer[index + 1].start);
-        }
-
-        WTF::MediaTime end = self->m_ranges.m_buffer[self->m_ranges.m_size - 1].end;
-        if (!_ZNK3WTF9MediaTimeeqERKS0_(&end, posInf)) {
-            _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(&inverted, end, posInf);
-        }
-    }
-
-    std::swap(self->m_ranges, inverted.m_ranges);
-    _ZN7WebCore18PlatformTimeRangesD1Ev(&inverted);
+    TimeRangeVector previous;
+    HostTimeRanges ranges;
+    if (!loadTimeRanges(previous, ranges, self) || !storeTimeRanges(self, previous, invertedTimeRanges(ranges.ranges)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
 void APS5_VABI _ZN7WebCore18PlatformTimeRanges9unionWithERKS0_(WebCore::PlatformTimeRanges* self, const WebCore::PlatformTimeRanges& other) {
-    WebCore::PlatformTimeRanges unioned;
-    _ZN7WebCore18PlatformTimeRangesC1ERKS0_(&unioned, *self);
-    for (unsigned index = 0; index < other.m_ranges.m_size; ++index) {
-        const auto& range = other.m_ranges.m_buffer[index];
-        _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(&unioned, range.start, range.end);
-    }
-    std::swap(self->m_ranges, unioned.m_ranges);
-    _ZN7WebCore18PlatformTimeRangesD1Ev(&unioned);
+    TimeRangeVector previous;
+    TimeRangeVector source;
+    HostTimeRanges unioned;
+    HostTimeRanges others;
+    if (!loadTimeRanges(previous, unioned, self) || !loadTimeRanges(source, others, &other))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    unioned.capacity = previous.m_size;
+    unioned.reallocated = true;
+    uniteTimeRanges(unioned, others.ranges);
+    if (!storeTimeRanges(self, previous, unioned))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
 void APS5_VABI _ZN7WebCore18PlatformTimeRanges13intersectWithERKS0_(WebCore::PlatformTimeRanges* self, const WebCore::PlatformTimeRanges& other) {
-    WebCore::PlatformTimeRanges invertedOther;
-    _ZN7WebCore18PlatformTimeRangesC1ERKS0_(&invertedOther, other);
-    _ZN7WebCore18PlatformTimeRanges6invertEv(&invertedOther);
-    _ZN7WebCore18PlatformTimeRanges6invertEv(self);
-    _ZN7WebCore18PlatformTimeRanges9unionWithERKS0_(self, invertedOther);
-    _ZN7WebCore18PlatformTimeRanges6invertEv(self);
-    _ZN7WebCore18PlatformTimeRangesD1Ev(&invertedOther);
+    TimeRangeVector previous;
+    TimeRangeVector source;
+    HostTimeRanges ranges;
+    HostTimeRanges others;
+    if (!loadTimeRanges(previous, ranges, self) || !loadTimeRanges(source, others, &other))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    HostTimeRanges unioned = invertedTimeRanges(ranges.ranges);
+    uniteTimeRanges(unioned, invertedTimeRanges(others.ranges).ranges);
+    if (!storeTimeRanges(self, previous, invertedTimeRanges(unioned.ranges)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
 WTF::MediaTime APS5_VABI _ZNK7WebCore18PlatformTimeRanges5startEjRb(const WebCore::PlatformTimeRanges* self, unsigned int index, bool& valid) {
-    if (index >= self->m_ranges.m_size) {
-        valid = false;
+    TimeRangeVector vector;
+    TimeRange range;
+    if (!loadTimeRangeVector(vector, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    bool found = index < vector.m_size;
+    if ((found && !loadTimeRange(range, vector, index)) || !GuestCopyOut_nid_no_patch(&valid, &found, sizeof(found)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!found) {
         return _ZN3WTF9MediaTime8zeroTimeEv();
     }
-    valid = true;
-    return self->m_ranges.m_buffer[index].start;
+    return range.start;
 }
 
 WTF::MediaTime APS5_VABI _ZNK7WebCore18PlatformTimeRanges5startEj(const WebCore::PlatformTimeRanges* self, unsigned int index) {
@@ -953,12 +1200,17 @@ WTF::MediaTime APS5_VABI _ZNK7WebCore18PlatformTimeRanges5startEj(const WebCore:
 }
 
 WTF::MediaTime APS5_VABI _ZNK7WebCore18PlatformTimeRanges3endEjRb(const WebCore::PlatformTimeRanges* self, unsigned int index, bool& valid) {
-    if (index >= self->m_ranges.m_size) {
-        valid = false;
+    TimeRangeVector vector;
+    TimeRange range;
+    if (!loadTimeRangeVector(vector, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    bool found = index < vector.m_size;
+    if ((found && !loadTimeRange(range, vector, index)) || !GuestCopyOut_nid_no_patch(&valid, &found, sizeof(found)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!found) {
         return _ZN3WTF9MediaTime8zeroTimeEv();
     }
-    valid = true;
-    return self->m_ranges.m_buffer[index].end;
+    return range.end;
 }
 
 WTF::MediaTime APS5_VABI _ZNK7WebCore18PlatformTimeRanges3endEj(const WebCore::PlatformTimeRanges* self, unsigned int index) {
@@ -967,23 +1219,35 @@ WTF::MediaTime APS5_VABI _ZNK7WebCore18PlatformTimeRanges3endEj(const WebCore::P
 }
 
 WTF::MediaTime APS5_VABI _ZNK7WebCore18PlatformTimeRanges8durationEj(const WebCore::PlatformTimeRanges* self, unsigned int index) {
-    if (index >= self->m_ranges.m_size) {
+    TimeRangeVector vector;
+    TimeRange range;
+    if (!loadTimeRangeVector(vector, self) || (index < vector.m_size && !loadTimeRange(range, vector, index)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (index >= vector.m_size) {
         return _ZN3WTF9MediaTime11invalidTimeEv();
     }
-    return _ZNK3WTF9MediaTimemiERKS0_(&self->m_ranges.m_buffer[index].end, self->m_ranges.m_buffer[index].start);
+    return _ZNK3WTF9MediaTimemiERKS0_(&range.end, range.start);
 }
 
 WTF::MediaTime APS5_VABI _ZNK7WebCore18PlatformTimeRanges19maximumBufferedTimeEv(const WebCore::PlatformTimeRanges* self) {
-    if (!self->m_ranges.m_size) {
+    TimeRangeVector vector;
+    TimeRange range;
+    if (!loadTimeRangeVector(vector, self) || (vector.m_size && !loadTimeRange(range, vector, vector.m_size - 1)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!vector.m_size) {
         return _ZN3WTF9MediaTime11invalidTimeEv();
     }
-    return self->m_ranges.m_buffer[self->m_ranges.m_size - 1].end;
+    return range.end;
 }
 
 WTF::MediaTime APS5_VABI _ZNK7WebCore18PlatformTimeRanges13totalDurationEv(const WebCore::PlatformTimeRanges* self) {
+    TimeRangeVector vector;
+    HostTimeRanges ranges;
+    if (!loadTimeRanges(vector, ranges, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     WTF::MediaTime total = _ZN3WTF9MediaTime8zeroTimeEv();
-    for (unsigned n = 0; n < self->m_ranges.m_size; ++n) {
-        WTF::MediaTime diff = _ZNK3WTF9MediaTimemiERKS0_(&self->m_ranges.m_buffer[n].end, self->m_ranges.m_buffer[n].start);
+    for (const auto& range : ranges.ranges) {
+        WTF::MediaTime diff = _ZNK3WTF9MediaTimemiERKS0_(&range.end, range.start);
         WTF::MediaTime absDiff = _ZN3WTF3absERKNS_9MediaTimeE(diff);
         total = _ZNK3WTF9MediaTimeplERKS0_(&total, absDiff);
     }
@@ -991,11 +1255,13 @@ WTF::MediaTime APS5_VABI _ZNK7WebCore18PlatformTimeRanges13totalDurationEv(const
 }
 
 std::size_t APS5_VABI _ZNK7WebCore18PlatformTimeRanges4findERKN3WTF9MediaTimeE(const WebCore::PlatformTimeRanges* self, const WTF::MediaTime& time) {
-    bool ignore = false;
-    for (unsigned n = 0; n < self->m_ranges.m_size; ++n) {
-        WTF::MediaTime s = _ZNK7WebCore18PlatformTimeRanges5startEjRb(self, n, ignore);
-        WTF::MediaTime e = _ZNK7WebCore18PlatformTimeRanges3endEjRb(self, n, ignore);
-        if (_ZNK3WTF9MediaTimegeERKS0_(&time, s) && _ZNK3WTF9MediaTimeleERKS0_(&time, e)) {
+    WTF::MediaTime point;
+    TimeRangeVector vector;
+    HostTimeRanges ranges;
+    if (!loadMediaTime(point, &time) || !loadTimeRanges(vector, ranges, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    for (std::size_t n = 0; n < ranges.ranges.size(); ++n) {
+        if (_ZNK3WTF9MediaTimegeERKS0_(&point, ranges.ranges[n].start) && _ZNK3WTF9MediaTimeleERKS0_(&point, ranges.ranges[n].end)) {
             return n;
         }
     }
@@ -1007,26 +1273,29 @@ bool APS5_VABI _ZNK7WebCore18PlatformTimeRanges7containERKN3WTF9MediaTimeE(const
 }
 
 WTF::MediaTime APS5_VABI _ZNK7WebCore18PlatformTimeRanges7nearestERKN3WTF9MediaTimeE(const WebCore::PlatformTimeRanges* self, const WTF::MediaTime& time) {
+    WTF::MediaTime point;
+    TimeRangeVector vector;
+    HostTimeRanges ranges;
+    if (!loadMediaTime(point, &time) || !loadTimeRanges(vector, ranges, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     WTF::MediaTime closestDelta = _ZN3WTF9MediaTime20positiveInfiniteTimeEv();
     WTF::MediaTime closestTime = _ZN3WTF9MediaTime8zeroTimeEv();
-    unsigned count = self->m_ranges.m_size;
-    if (!count) {
+    if (ranges.ranges.empty()) {
         return _ZN3WTF9MediaTime11invalidTimeEv();
     }
-    bool ignore = false;
-    for (unsigned ndx = 0; ndx < count; ++ndx) {
-        WTF::MediaTime startTime = _ZNK7WebCore18PlatformTimeRanges5startEjRb(self, ndx, ignore);
-        WTF::MediaTime endTime = _ZNK7WebCore18PlatformTimeRanges3endEjRb(self, ndx, ignore);
-        if (_ZNK3WTF9MediaTimegeERKS0_(&time, startTime) && _ZNK3WTF9MediaTimeleERKS0_(&time, endTime)) {
-            return time;
+    for (const auto& range : ranges.ranges) {
+        WTF::MediaTime startTime = range.start;
+        WTF::MediaTime endTime = range.end;
+        if (_ZNK3WTF9MediaTimegeERKS0_(&point, startTime) && _ZNK3WTF9MediaTimeleERKS0_(&point, endTime)) {
+            return point;
         }
-        WTF::MediaTime startDiff = _ZNK3WTF9MediaTimemiERKS0_(&startTime, time);
+        WTF::MediaTime startDiff = _ZNK3WTF9MediaTimemiERKS0_(&startTime, point);
         WTF::MediaTime startTimeDelta = _ZN3WTF3absERKNS_9MediaTimeE(startDiff);
         if (_ZNK3WTF9MediaTimeltERKS0_(&startTimeDelta, closestDelta)) {
             closestTime = startTime;
             closestDelta = startTimeDelta;
         }
-        WTF::MediaTime endDiff = _ZNK3WTF9MediaTimemiERKS0_(&endTime, time);
+        WTF::MediaTime endDiff = _ZNK3WTF9MediaTimemiERKS0_(&endTime, point);
         WTF::MediaTime endTimeDelta = _ZN3WTF3absERKNS_9MediaTimeE(endDiff);
         if (_ZNK3WTF9MediaTimeltERKS0_(&endTimeDelta, closestDelta)) {
             closestTime = endTime;
@@ -1037,7 +1306,10 @@ WTF::MediaTime APS5_VABI _ZNK7WebCore18PlatformTimeRanges7nearestERKN3WTF9MediaT
 }
 
 unsigned int APS5_VABI _ZNK7WebCore18PlatformTimeRanges6lengthEv(const WebCore::PlatformTimeRanges* self) {
-    return self->m_ranges.m_size;
+    TimeRangeVector vector;
+    if (!loadTimeRangeVector(vector, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return vector.m_size;
 }
 
 WebCore::Ref<WebCore::TimeRanges> APS5_VABI _ZN7WebCore10TimeRanges6createEv() {
@@ -1055,8 +1327,9 @@ WebCore::Ref<WebCore::TimeRanges> APS5_VABI _ZN7WebCore10TimeRanges6createEdd(do
 }
 
 void APS5_VABI _ZN7WebCore10TimeRangesC1Ev(WebCore::TimeRanges* self) {
-    self->m_refCount = 1;
-    _ZN7WebCore18PlatformTimeRangesC1Ev(&self->m_ranges);
+    if (!initializeTimeRangesRefCount(self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    _ZN7WebCore18PlatformTimeRangesC1Ev(platformTimeRanges(self));
 }
 
 void APS5_VABI _ZN7WebCore10TimeRangesC2Ev(WebCore::TimeRanges* self) {
@@ -1064,10 +1337,11 @@ void APS5_VABI _ZN7WebCore10TimeRangesC2Ev(WebCore::TimeRanges* self) {
 }
 
 void APS5_VABI _ZN7WebCore10TimeRangesC1Edd(WebCore::TimeRanges* self, double start, double end) {
-    self->m_refCount = 1;
+    if (!initializeTimeRangesRefCount(self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     WTF::MediaTime s = _ZN3WTF9MediaTime16createWithDoubleEd(start);
     WTF::MediaTime e = _ZN3WTF9MediaTime16createWithDoubleEd(end);
-    _ZN7WebCore18PlatformTimeRangesC1ERKN3WTF9MediaTimeES4_(&self->m_ranges, s, e);
+    _ZN7WebCore18PlatformTimeRangesC1ERKN3WTF9MediaTimeES4_(platformTimeRanges(self), s, e);
 }
 
 void APS5_VABI _ZN7WebCore10TimeRangesC2Edd(WebCore::TimeRanges* self, double start, double end) {
@@ -1077,20 +1351,20 @@ void APS5_VABI _ZN7WebCore10TimeRangesC2Edd(WebCore::TimeRanges* self, double st
 void APS5_VABI _ZN7WebCore10TimeRanges3addEdd(WebCore::TimeRanges* self, double start, double end) {
     WTF::MediaTime s = _ZN3WTF9MediaTime16createWithDoubleEd(start);
     WTF::MediaTime e = _ZN3WTF9MediaTime16createWithDoubleEd(end);
-    _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(&self->m_ranges, s, e);
+    _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(platformTimeRanges(self), s, e);
 }
 
 void APS5_VABI _ZN7WebCore10TimeRanges13intersectWithERKS0_(WebCore::TimeRanges* self, const WebCore::TimeRanges& other) {
-    _ZN7WebCore18PlatformTimeRanges13intersectWithERKS0_(&self->m_ranges, other.m_ranges);
+    _ZN7WebCore18PlatformTimeRanges13intersectWithERKS0_(platformTimeRanges(self), *platformTimeRanges(&other));
 }
 
 unsigned int APS5_VABI _ZNK7WebCore10TimeRanges6lengthEv(const WebCore::TimeRanges* self) {
-    return _ZNK7WebCore18PlatformTimeRanges6lengthEv(&self->m_ranges);
+    return _ZNK7WebCore18PlatformTimeRanges6lengthEv(platformTimeRanges(self));
 }
 
 double APS5_VABI _ZNK7WebCore10TimeRanges7nearestEd(const WebCore::TimeRanges* self, double time) {
     WTF::MediaTime t = _ZN3WTF9MediaTime16createWithDoubleEd(time);
-    WTF::MediaTime n = _ZNK7WebCore18PlatformTimeRanges7nearestERKN3WTF9MediaTimeE(&self->m_ranges, t);
+    WTF::MediaTime n = _ZNK7WebCore18PlatformTimeRanges7nearestERKN3WTF9MediaTimeE(platformTimeRanges(self), t);
     return mediaTimeToDouble(n);
 }
 
@@ -1098,13 +1372,13 @@ WebCore::Ref<WebCore::TimeRanges> APS5_VABI _ZNK7WebCore10TimeRanges4copyEv(cons
     void* mem = _ZN3WTF10fastMallocEm(sizeof(WebCore::TimeRanges));
     auto* ptr = static_cast<WebCore::TimeRanges*>(mem);
     ptr->m_refCount = 1;
-    _ZN7WebCore18PlatformTimeRangesC1ERKS0_(&ptr->m_ranges, self->m_ranges);
+    _ZN7WebCore18PlatformTimeRangesC1ERKS0_(&ptr->m_ranges, *platformTimeRanges(self));
     return WebCore::Ref<WebCore::TimeRanges>(*ptr);
 }
 
 WebCore::ExceptionOr<double> APS5_VABI _ZNK7WebCore10TimeRanges5startEj(const WebCore::TimeRanges* self, unsigned int index) {
     bool valid = false;
-    WTF::MediaTime result = _ZNK7WebCore18PlatformTimeRanges5startEjRb(&self->m_ranges, index, valid);
+    WTF::MediaTime result = _ZNK7WebCore18PlatformTimeRanges5startEjRb(platformTimeRanges(self), index, valid);
     if (!valid) {
         return WebCore::ExceptionOr<double>(WebCore::IndexSizeError);
     }
@@ -1113,7 +1387,7 @@ WebCore::ExceptionOr<double> APS5_VABI _ZNK7WebCore10TimeRanges5startEj(const We
 
 WebCore::ExceptionOr<double> APS5_VABI _ZNK7WebCore10TimeRanges3endEj(const WebCore::TimeRanges* self, unsigned int index) {
     bool valid = false;
-    WTF::MediaTime result = _ZNK7WebCore18PlatformTimeRanges3endEjRb(&self->m_ranges, index, valid);
+    WTF::MediaTime result = _ZNK7WebCore18PlatformTimeRanges3endEjRb(platformTimeRanges(self), index, valid);
     if (!valid) {
         return WebCore::ExceptionOr<double>(WebCore::IndexSizeError);
     }

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -123,6 +124,19 @@ void CheckRangeUnits(const std::string& base) {
         std::printf("Content-Range unit open, size and range read passed: %s\n", unit);
     }
     Check(opened, "case-insensitive Content-Range unit rejected");
+}
+
+void CheckOverriddenHost(const std::string& base) {
+#ifdef _WIN32
+    Check(_putenv_s("ANYPS5_DNS_OVERRIDE", "media.override.invalid=127.0.0.1") == 0, "DNS override environment failed");
+#else
+    Check(setenv("ANYPS5_DNS_OVERRIDE", "media.override.invalid=127.0.0.1", 1) == 0, "DNS override environment failed");
+#endif
+    const auto port = base.substr(base.rfind(':'));
+    auto client = Create();
+    Check(Aps5HttpClient_Open_nid_postfix(client.get(), ("http://media.override.invalid" + port + "/range/payload.bin").c_str()) == 1, "overridden name did not open");
+    Read(client.get(), 0, 100000);
+    End(client.get());
 }
 
 void CheckBodies(const std::string& base) {
@@ -519,16 +533,85 @@ void CheckCancellation(const std::string& base) {
     Read(opening.get(), 0, 777, true);
 }
 
+void CheckStatusAndFraming(const std::string& base) {
+    int accepted = 0;
+    int refused = 0;
+    for (const char* name : {"info-100", "info-multiple", "bare-status"}) {
+        auto client = Create();
+        const auto url = base + "/framing-status/" + name + "/payload.bin";
+        Check(Aps5HttpClient_Open_nid_postfix(client.get(), url.c_str()) == 1, "valid HTTP framing/status response refused");
+        Check(Aps5HttpClient_GetSize_nid_postfix(client.get()) == 100000, "valid HTTP framing/status size differs");
+        Read(client.get(), 0, 64);
+        Check(Aps5HttpClient_Seek_nid_postfix(client.get(), 90000, 0) == 90000, "valid HTTP framing/status seek failed");
+        Read(client.get(), 90000, 64);
+        Check(Aps5HttpClient_Seek_nid_postfix(client.get(), 0, 2) == 100000, "valid HTTP framing/status end differs");
+        End(client.get());
+        ++accepted;
+    }
+    for (const char* name : {"status-four-digits", "status-missing-space", "status-tab", "status-del-reason",
+                             "status-ctl-reason", "status-nul-reason", "info-http10", "info-content-length",
+                             "info-transfer-encoding", "both-200", "both-206"}) {
+        auto client = Create();
+        const auto url = base + "/framing-status/" + name + "/payload.bin";
+        bool failed = false;
+        try { failed = Aps5HttpClient_Open_nid_postfix(client.get(), url.c_str()) == 0; }
+        catch (const std::exception&) { failed = true; }
+        Check(failed && Aps5HttpClient_GetSize_nid_postfix(client.get()) == -1, "invalid HTTP status or conflicting framing was accepted");
+        ++refused;
+    }
+    auto late = Create();
+    Check(Aps5HttpClient_Open_nid_postfix(late.get(), (base + "/framing-status/both-late/payload.bin").c_str()) == 1, "late framing control refused");
+    Read(late.get(), 0, 31);
+    Check(Aps5HttpClient_Seek_nid_postfix(late.get(), 90000, 0) == 90000, "late framing seek failed");
+    std::uint8_t byte = 0xa5;
+    bool lateRefused = false;
+    try { Aps5HttpClient_Read_nid_postfix(late.get(), &byte, 1); }
+    catch (const std::exception&) { lateRefused = true; }
+    Check(lateRefused && byte == 0xa5 && Aps5HttpClient_GetSize_nid_postfix(late.get()) == 100000 &&
+          Aps5HttpClient_Seek_nid_postfix(late.get(), 0, 1) == 90000, "conflicting late framing changed source state");
+    Check(Aps5HttpClient_Seek_nid_postfix(late.get(), 0, 0) == 0, "late framing cache rewind failed");
+    Read(late.get(), 0, 31);
+    std::printf("HTTP status/1xx framing controls: %d/3; invalid refused: %d/11; late conflict refused: %d/1\n", accepted, refused, lateRefused);
+    Check(accepted == 3 && refused == 11 && lateRefused, "HTTP status line and framing checks failed");
+}
+
+void CheckFoldedFields(const std::string& base) {
+    int accepted = 0;
+    for (const char* name : {"fold-space", "fold-tab", "fold-mixed", "fold-split", "fold-content-range", "fold-trailer"}) {
+        auto client = Create();
+        const auto url = base + "/framing-status/" + name + "/payload.bin";
+        if (Aps5HttpClient_Open_nid_postfix(client.get(), url.c_str()) != 1) {
+            std::fprintf(stderr, "HTTP response refused: %s\n", name);
+            continue;
+        }
+        Check(Aps5HttpClient_GetSize_nid_postfix(client.get()) == 100000, "folded HTTP field size differs");
+        Read(client.get(), 0, 64);
+        Check(Aps5HttpClient_Seek_nid_postfix(client.get(), 90000, 0) == 90000, "folded HTTP field seek failed");
+        Read(client.get(), 90000, 64);
+        ++accepted;
+    }
+    auto leading = Create();
+    const bool refused = Aps5HttpClient_Open_nid_postfix(leading.get(), (base + "/framing-status/fold-leading/payload.bin").c_str()) == 0;
+    std::printf("HTTP folded fields: %d/6; leading continuation refused: %d/1\n", accepted, refused);
+    Check(accepted == 6 && refused, "folded HTTP field checks failed");
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
-        Check(argc == 2 || (argc == 3 && std::string(argv[2]) == "--transformed"), "invalid server arguments");
+        const std::string mode = argc == 3 ? argv[2] : "";
+        Check(argc == 2 || mode == "--transformed" || mode == "--dns-override", "invalid server arguments");
         std::filesystem::create_directories("app0");
         Write("payload.bin", 100000);
         Write("alternate.bin", 777, true);
         Write("empty.bin", 0);
         const std::string base = argv[1];
+        if (mode == "--dns-override") {
+            CheckOverriddenHost(base);
+            std::puts("HTTP client DNS override tests passed");
+            return 0;
+        }
         if (argc == 3) {
             CheckRepresentations(base + "/transformed");
             std::puts("HTTP 203 representation tests passed");
@@ -546,6 +629,8 @@ int main(int argc, char** argv) {
         CheckCancellation(base);
         CheckRangeUnits(base);
         CheckContentLengths(base);
+        CheckStatusAndFraming(base);
+        CheckFoldedFields(base);
         std::puts("Reusable HTTP client body, framing, range, cache, reopen, isolation and cancellation tests passed");
         return 0;
     } catch (const std::exception& error) {

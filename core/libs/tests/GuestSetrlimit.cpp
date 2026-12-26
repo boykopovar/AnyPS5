@@ -18,6 +18,7 @@ static constexpr int GUEST_RLIMIT_NPROC = 7;
 static constexpr int GUEST_RLIMIT_NOFILE = 8;
 static constexpr int GUEST_RLIM_NLIMITS = 15;
 static constexpr std::int64_t GUEST_RLIM_INFINITY = std::numeric_limits<std::int64_t>::max();
+static constexpr std::int64_t GUEST_OPEN_FILES_PER_PROCESS = 12555;
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -54,6 +55,12 @@ static void RequireHardRaiseKeepsLimit(int resource, std::int64_t raisedMax) {
     *__error_nid_postfix() = 13;
     Require(setrlimit_nid_postfix(resource, &raised) == 0 && *__error_nid_postfix() == 13);
     RequireLimit(resource, before.rlim_cur, before.rlim_max);
+}
+
+static void RequireStored(int resource, const GuestResourceLimit& requested, const GuestResourceLimit& stored) {
+    *__error_nid_postfix() = 13;
+    Require(setrlimit_nid_postfix(resource, &requested) == 0 && *__error_nid_postfix() == 13);
+    RequireLimit(resource, stored.rlim_cur, stored.rlim_max);
 }
 
 static void RequireError(int resource, const GuestResourceLimit* limit, int error) {
@@ -114,10 +121,22 @@ int main() {
     else
         Require(Throws(GUEST_RLIMIT_DATA, negative));
 
-    Require(Throws(GUEST_RLIMIT_NOFILE, infinity));
+    const GuestResourceLimit nofileLowered{1000, 13952};
+    *__error_nid_postfix() = 13;
+    Require(setrlimit_nid_postfix(GUEST_RLIMIT_NOFILE, &nofileLowered) == 0 && *__error_nid_postfix() == 13);
+    RequireLimit(GUEST_RLIMIT_NOFILE, 1000, GUEST_OPEN_FILES_PER_PROCESS);
+    const GuestResourceLimit nofileRestored{13952, 13952};
+    Require(setrlimit_nid_postfix(GUEST_RLIMIT_NOFILE, &nofileRestored) == 0);
+    RequireLimit(GUEST_RLIMIT_NOFILE, GUEST_OPEN_FILES_PER_PROCESS, GUEST_OPEN_FILES_PER_PROCESS);
+    const GuestResourceLimit nofileSoftAboveHard{14000, GUEST_OPEN_FILES_PER_PROCESS};
+    Require(setrlimit_nid_postfix(GUEST_RLIMIT_NOFILE, &nofileSoftAboveHard) == 0);
+    RequireLimit(GUEST_RLIMIT_NOFILE, GUEST_OPEN_FILES_PER_PROCESS, GUEST_OPEN_FILES_PER_PROCESS);
 
     RequireSoftLimitRoundTrip(GUEST_RLIMIT_CORE, 0);
     RequireSoftLimitRoundTrip(GUEST_RLIMIT_CORE, 4096);
+    RequireStored(GUEST_RLIMIT_CORE, {2, 1}, {1, 1});
+    RequireStored(GUEST_RLIMIT_CORE, {0, 1}, {0, 1});
+    RequireStored(GUEST_RLIMIT_CORE, {0, 0}, {0, 0});
     RequireHardRaiseKeepsLimit(GUEST_RLIMIT_STACK, 0x200001);
     RequireHardRaiseKeepsLimit(GUEST_RLIMIT_STACK, GUEST_RLIM_INFINITY);
     if (current.rlim_max != GUEST_RLIM_INFINITY)
