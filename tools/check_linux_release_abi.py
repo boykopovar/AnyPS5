@@ -63,6 +63,7 @@ def read_version_info(path):
 def check_archive(path, scratch):
     count = 0
     issues = []
+    inventory = set()
     try:
         with tarfile.open(path, "r|gz") as archive:
             for member in archive:
@@ -71,6 +72,7 @@ def check_archive(path, scratch):
                     continue
                 if not member.isfile():
                     raise ValueError(f"{path}:{member.name}: expected a regular runtime file")
+                inventory.add(member.name)
                 with archive.extractfile(member) as source, scratch.open("wb") as output:
                     shutil.copyfileobj(source, output)
                 try:
@@ -83,7 +85,15 @@ def check_archive(path, scratch):
         raise ValueError(f"{path}: {error}") from error
     if not count:
         raise ValueError(f"{path}: no runtime libraries under libs/")
-    return count, issues
+    return count, issues, inventory
+
+
+def compare_runtime_inventories(patched_path, patched, unpatched_path, unpatched):
+    issues = [f"{patched_path}: runtime inventory adds {name} missing from {unpatched_path}"
+              for name in sorted(patched - unpatched)]
+    issues.extend(f"{unpatched_path}: runtime inventory omits {name} present in {patched_path}"
+                  for name in sorted(unpatched - patched))
+    return issues
 
 
 def write_stdout(text):
@@ -117,17 +127,30 @@ def main(argv=None):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description="Check Linux release archives against the supported glibc and libstdc++ ABI")
+    parser.add_argument("--compare-inventories", action="store_true",
+                        help="compare runtime member names in the patched and unpatched archives, in that order")
     parser.add_argument("archives", nargs="+", type=Path, help="patched and unpatched Linux .tar.gz release archives")
     args = parser.parse_args(argv)
+    if args.compare_inventories and len(args.archives) != 2:
+        parser.error("--compare-inventories requires exactly two archives")
     failed = False
+    results = []
     try:
         with tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory) / "runtime.elf"
             for archive in args.archives:
-                count, issues = check_archive(archive, scratch)
+                count, issues, inventory = check_archive(archive, scratch)
                 for issue in issues:
                     print(issue, file=sys.stderr)
                 write_stdout(f"{archive}: checked {count} runtime libraries\n")
+                failed = failed or bool(issues)
+                results.append((archive, inventory))
+            if args.compare_inventories:
+                patched_path, patched = results[0]
+                unpatched_path, unpatched = results[1]
+                issues = compare_runtime_inventories(patched_path, patched, unpatched_path, unpatched)
+                for issue in issues:
+                    print(issue, file=sys.stderr)
                 failed = failed or bool(issues)
     except (OSError, ValueError, tarfile.TarError) as error:
         parser.error(str(error))
