@@ -2892,6 +2892,18 @@ void importDeviceBudgetTests() {
     Require(HostImportBudgetWith(5888 * MiB, false, 8 * GiB, true, 0) == 5888 * MiB, "a higher host heap report raised the default import budget");
     Require(HostImportBudgetWith(5888 * MiB, false, unreported, true, 0) == 5888 * MiB, "a device without a memory budget report changed the default import budget");
     Require(HostImportBudgetWith(5888 * MiB, false, 4480 * MiB, true, 3000 * MiB) == 3000 * MiB, "the ceiling below a host heap report did not hold the default import budget");
+    using AgcDriver::Graphics::GrownHostImportBudget;
+#ifdef _WIN32
+    Require(GrownHostImportBudget(4001 * MiB, 7346 * MiB, 4086 * MiB, 3663 * MiB) == 4864 * MiB, "a host heap with free memory did not raise the default import budget");
+    Require(GrownHostImportBudget(4001 * MiB, 16 * GiB, 0, 0) == 6 * GiB, "the raised default import budget passed 6 GiB");
+#else
+    Require(GrownHostImportBudget(4001 * MiB, 7346 * MiB, 4086 * MiB, 3663 * MiB) == 4001 * MiB, "the default import budget was raised outside Windows");
+#endif
+    Require(GrownHostImportBudget(4001 * MiB, 7346 * MiB, 6 * GiB, 4001 * MiB) == 4001 * MiB, "a host heap without 2 GiB free changed the default import budget");
+    Require(GrownHostImportBudget(4001 * MiB, 2 * GiB, 2 * GiB, 0) == 4001 * MiB, "a host heap under its reserve lowered the default import budget");
+    Require(GrownHostImportBudget(12 * GiB, 14 * GiB, GiB, GiB) == 12 * GiB, "a default import budget past 6 GiB was changed");
+    Require(GrownHostImportBudget(4001 * MiB, 0, 0, 0) == 4001 * MiB, "a missing report changed the default import budget");
+    Require(GrownHostImportBudget(4001 * MiB, 7346 * MiB, 500 * MiB, 3663 * MiB) == 4001 * MiB, "a report that leaves the imports out of its usage raised the default import budget");
     Require(HostImportBudgetWith(5888 * MiB, false, 0, true, 0) != 0, "a host heap report that leaves imports no room made the default import budget 0, which the refusal memory reads as no budget");
 }
 
@@ -3033,6 +3045,38 @@ void VKAPI_PTR reportHostHeap(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties
         auto* reported = reinterpret_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(next);
         reported->heapBudget[1] = reportedHostHeapBudget;
         reported->heapUsage[1] = reportedHostHeapUsage;
+    }
+}
+
+void importReportGrowthTests(const Context& context) {
+    constexpr std::uint64_t GiB = std::uint64_t{1} << 30u;
+    auto importing = context;
+    importing.memory.memoryHeapCount = 2;
+    importing.memory.memoryHeaps[0] = {4 * GiB, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+    importing.memory.memoryHeaps[1] = {8 * GiB, 0};
+    importing.memoryProperties2 = reportHostHeap;
+    importing.physical = reinterpret_cast<VkPhysicalDevice>(std::uintptr_t{0xf00000});
+    SetHostImportBudget(0);
+    ClearHostImports(importing.device);
+    reportedHostHeapBudget = 7 * GiB;
+    reportedHostHeapUsage = HostImportLiveBytes();
+#ifdef _WIN32
+    constexpr std::uint64_t expected = 5 * GiB;
+#else
+    constexpr std::uint64_t expected = 4 * GiB;
+#endif
+    const auto remaining = HostImportBudgetRemaining(importing);
+    Require(remaining == expected, "a host heap report with 7 GiB free left imports " + std::to_string(remaining >> 20u) + " MiB instead of " + std::to_string(expected >> 20u) + " MiB");
+    SetHostImportBudget(GiB);
+    Require(HostImportBudgetRemaining(importing) == GiB, "a host heap report raised a set import budget");
+    auto physical = std::uintptr_t{0xf00000};
+    for (const auto set : {GiB / 1024, 64 * GiB}) {
+        importing.physical = reinterpret_cast<VkPhysicalDevice>(physical += 0x10);
+        SetHostImportBudget(set);
+        Require(HostImportBudgetRemaining(importing) == set, "a host heap report changed a set import budget");
+        SetHostImportBudget(0);
+        const auto restored = HostImportBudgetRemaining(importing);
+        Require(restored == expected, "a removed import budget of " + std::to_string(set >> 20u) + " MiB left imports " + std::to_string(restored >> 20u) + " MiB instead of " + std::to_string(expected >> 20u) + " MiB");
     }
 }
 
@@ -6810,6 +6854,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
         importReportFloorTests(context, true, failure);
         importReportFloorTests(context, false, failure);
     }
+    importReportGrowthTests(context);
     importReportRefusalMemoryTests(context, access);
     sparseImportedHeapTests(context, access, true);
     sparseImportedHeapTests(context, access, false);
