@@ -3519,7 +3519,7 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
                 low = Binary(state, spv::OpFSub, f32, low, samplerBias);
                 high = Binary(state, spv::OpFSub, f32, high, samplerBias);
             }
-            auto bias = ExtInst(state, f32, GLSLstd450NClamp, {raw, low, high});
+            auto bias = ExtInst(state, f32, GLSLstd450NClamp, {NanToZero(state, raw), low, high});
             if (beyondLimit != 0u) bias = Select(state, f32, beyondLimit, SaturatedShaderBias(ctx, raw), bias);
             operands.front() = foldedOperands.front() = bias;
         }
