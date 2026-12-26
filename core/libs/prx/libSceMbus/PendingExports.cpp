@@ -95,7 +95,7 @@ int APS5_VABI sceMbusConvertToLocalDeviceId(std::uint64_t deviceId, std::uint32_
         const int savedErrno = errno;
         const bool copied = GuestCopyOut_nid_no_patch(localId, &val, sizeof(val));
         errno = savedErrno;
-        if (!copied) return invalidArgument;
+        if (!copied) GuestFault_nid_no_patch(__func__);
     }
     if (deviceClass != nullptr) {
         const auto val = static_cast<std::uint32_t>(deviceId >> 48);
@@ -108,22 +108,20 @@ int APS5_VABI sceMbusConvertToLocalDeviceId(std::uint64_t deviceId, std::uint32_
 int APS5_VABI sceMbusConvertToLocalDeviceId2(std::uint64_t deviceId, std::uint32_t deviceClass, std::uint64_t* localId) {
     if (deviceClass != deviceId >> 48) NotImplemented_nid_no_patch("sceMbusConvertToLocalDeviceId2: a device class other than the identifier's");
     if (localId != nullptr) {
-        constexpr auto invalidArgument = static_cast<std::int32_t>(0x809B0080u);
         const auto val = deviceId & 0xFFFFFFFFFFFFull;
         const bool copied = GuestCopyOut_nid_no_patch(localId, &val, sizeof(val));
-        if (!copied) return invalidArgument;
+        if (!copied) GuestFault_nid_no_patch(__func__);
     }
     return 0;
 }
 
 int APS5_VABI sceMbusConvertToMbusDeviceId(std::uint64_t localId, std::uint32_t deviceClass, std::uint64_t* deviceId) {
     constexpr auto unconvertibleClass = static_cast<std::int32_t>(0x809B0008u);
-    constexpr auto invalidArgument = static_cast<std::int32_t>(0x809B0080u);
     const bool convertible = deviceClass == 0x10 || deviceClass == 0x20;
     if (deviceId != nullptr) {
         const auto val = convertible ? (static_cast<std::uint64_t>(deviceClass) << 48) | localId : 0;
         const bool copied = GuestCopyOut_nid_no_patch(deviceId, &val, sizeof(val));
-        if (!copied) return invalidArgument;
+        if (!copied) GuestFault_nid_no_patch(__func__);
     }
     return convertible ? 0 : unconvertibleClass;
 }
