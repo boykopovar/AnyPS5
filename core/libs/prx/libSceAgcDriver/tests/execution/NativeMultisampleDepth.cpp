@@ -5062,7 +5062,7 @@ void CheckDrawnDepthRewrittenByCpu(Context context, VkExtent2D extent, std::uint
         for (std::size_t index = 0u; index < count; ++index) linear[index] = 0.375f + static_cast<float>(index % samples + 1u) / 16.0f;
     }
     const auto depth = fetched(CachedSampledTexture(context, words), true);
-    Require(DepthSurfacesSerial() == before + 1u, "a drawn depth target whose plane the CPU rewrote was not imported once");
+    Require(DepthSurfacesSerial() == before + (use == RewrittenDepthUse::HeldTexture ? 1u : 2u), "a drawn depth target whose plane the CPU rewrote was not retired and imported once");
     for (std::size_t index = 0u; index < count; ++index) Require(depth[index] == std::bit_cast<std::uint32_t>(linear[index]), (use == RewrittenDepthUse::OverwritingDraw ? "a draw over a depth plane the CPU rewrote lost sample " : "the depth the CPU wrote over a drawn target lost sample ") + std::to_string(index));
     if (use != RewrittenDepthUse::OverwritingDraw) Require(std::equal(tiled.begin(), tiled.end(), memory.Data()), "ending a drawn depth target changed the depth plane the CPU wrote");
     if (withStencil) {
