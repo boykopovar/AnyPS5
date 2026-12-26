@@ -225,12 +225,19 @@ std::vector<std::uint32_t> Dispatch(AgcDriver::VulkanDevice& device, const Shade
     return red;
 }
 
-std::vector<std::uint32_t> DispatchOnQueue(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& program, std::uint32_t element) {
+std::vector<std::uint32_t> DispatchOnQueue(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& program, std::uint32_t element, bool adoptEpoch = false) {
     std::vector<std::uint32_t> row;
     std::exception_ptr failure;
+    const auto producerEpoch = AgcDriver::GuestMemory::ThreadCollectEpoch();
     std::thread queue([&] {
         try {
-            AgcDriver::GuestMemory::BumpCollectEpoch();
+            if (adoptEpoch) {
+                AgcDriver::GuestMemory::AdoptLatestCollectEpoch();
+                Require(producerEpoch != 0 && AgcDriver::GuestMemory::ThreadCollectEpoch() == producerEpoch,
+                        "image table reuse: the receiving queue did not adopt the producer's collect epoch");
+            } else {
+                AgcDriver::GuestMemory::BumpCollectEpoch();
+            }
             row = Dispatch(device, program, element);
         } catch (...) {
             failure = std::current_exception();
@@ -887,12 +894,80 @@ bool RunScopedTableDrops(AgcDriver::VulkanDevice& device, const GuestBlock& bloc
     Expect(before, 0, 1, "an intersecting mapping change");
 
     before = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, 13) == Row(block.Texels(13)), "image table reuse: the replacement table sampled the wrong texels");
+    Expect(before, 1, 0, "the replacement table before an intersecting unwatch");
+
+    before = AgcDriver::Graphics::ImageTableReuses();
     AgcDriver::GuestMemory::Unwatch(AddressOf(block.Texels(20)), 4096);
     Require(!AgcDriver::GuestMemory::Watched(AddressOf(block.Texels(20)), 4096), "image table reuse: the intersecting unwatch left the memory watched");
     Require(Dispatch(device, result, 21) == Row(block.Texels(21)), "image table reuse: a table rebuilt after an unwatch sampled the wrong texels");
     Expect(before, 0, 1, "an intersecting unwatch");
     return true;
 }
+
+bool RunDccSnapshotKeys(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    if (!AgcDriver::GuestMemory::WriteWatched() || AgcDriver::Graphics::HostImportCovers(device.graphicsContext(), AddressOf(block.Texels(0)), TextureBytes)) return false;
+    static_cast<void>(CompileTable(device, block));
+    const auto keyAddress = AddressOf(block.Table()) + 4096u;
+    auto* words = block.Table() + 4u;
+    words[6] = (1u << 21u) | (static_cast<std::uint32_t>((keyAddress >> 8u) & 0xffu) << 24u);
+    words[7] = static_cast<std::uint32_t>(keyAddress >> 16u);
+    const auto resource = AgcDriver::Graphics::DecodeTextureResource(std::span(words, 8u));
+    Require(resource.dccAddress == keyAddress, "image table reuse: the DCC fixture does not name its key range");
+    const auto guestBytes = AgcDriver::Graphics::SurfaceGuestBytes(resource);
+    const auto keyBytes = AgcDriver::Graphics::DccKeyBytes(guestBytes);
+    std::memset(reinterpret_cast<void*>(keyAddress), 0xff, keyBytes);
+    auto program = Compile(device, block);
+    const auto images = std::find_if(program.bindings.begin(), program.bindings.end(), [](const auto& binding) {
+        return binding.role == ShaderRecompiler::DescriptorRole::ImageTable;
+    });
+    std::copy_n(words, 8, images->guestDescriptor.begin());
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const AgcDriver::Graphics::CompiledShader shader{ShaderStage::Compute, &program, 0};
+    const auto build = [&] {
+        return std::make_shared<AgcDriver::Graphics::ShaderResources>(device.graphicsContext(), shader);
+    };
+    for (std::uint64_t dispatch = 0; dispatch <= CpuWriteResolutions; ++dispatch) {
+        Require(build()->SampledTextures().size() == Records, "image table reuse: the DCC fixture did not bind every entry");
+    }
+    const auto before = AgcDriver::Graphics::ImageTableReuses();
+    const auto kept = build();
+    Expect(before, 1, 0, "a DCC snapshot with unchanged keys");
+    const std::vector<std::byte> clear(keyBytes);
+    AgcDriver::GuestMemory::Write(keyAddress, clear);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(AgcDriver::Graphics::TextureClearKeys(resource, guestBytes) == AgcDriver::Graphics::DccKeys::Clear0000, "image table reuse: the DCC fixture did not change its clear code");
+    const auto changed = AgcDriver::Graphics::ImageTableReuses();
+    const auto rebuilt = build();
+    Expect(changed, 0, 1, "a DCC key write changing the sampled value");
+    Require(rebuilt->SampledTextures().size() == Records && rebuilt->SampledTextures().front() != kept->SampledTextures().front(), "image table reuse: changed DCC keys left the previous snapshot bound");
+    return true;
+}
+
+#ifdef _WIN32
+bool RunRewatchedTable(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    if (!AgcDriver::GuestMemory::WriteWatched() || AgcDriver::Graphics::HostImportCovers(device.graphicsContext(), AddressOf(block.Texels(0)), TextureBytes)) return false;
+    const auto result = CompileTable(device, block);
+    const auto address = AddressOf(block.Texels(0));
+    AgcDriver::GuestMemory::UnwatchImportBookkeeping(address, 4096);
+    Require(!AgcDriver::GuestMemory::Watched(address, TextureBytes), "image table reuse: the texture never left the write watch");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        for (std::uint64_t dispatch = 0; dispatch <= CpuWriteResolutions; ++dispatch) {
+            Require(Dispatch(device, result, 0) == Row(block.Texels(0)), "image table reuse: the rewatched table sampled the wrong texels");
+        }
+    }
+    Require(AgcDriver::GuestMemory::Watched(address, TextureBytes), "image table reuse: sampling did not restore tracking for the private texture");
+    const auto before = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, 0) == Row(block.Texels(0)), "image table reuse: a reused rewatched table sampled the wrong texels");
+    Expect(before, 1, 0, "a table read again after returning its private texture to tracking");
+    Fill(block, 0, 0.875f);
+    Require(DispatchOnQueue(device, result, 0) == Row(block.Texels(0)), "image table reuse: a new queue missed a CPU write to a rewatched texture");
+    return true;
+}
+#endif
 
 bool RunLargeTableBudget(AgcDriver::VulkanDevice& device) {
     if (!AgcDriver::GuestMemory::WriteWatched()) return false;
@@ -938,6 +1013,11 @@ bool RunSharedTable(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     AgcDriver::GuestMemory::BumpCollectEpoch();
     Require(Dispatch(device, result, 5) == Row(block.Texels(5)), "image table reuse: the initial queue sampled the wrong texels");
     auto before = AgcDriver::Graphics::ImageTableReuses();
+    Fill(block, 5, 0.875f);
+    Require(DispatchOnQueue(device, result, 5, true) == Row(block.Texels(5)), "image table reuse: an adopted collect epoch hid a later CPU write");
+    Expect(before, 0, 1, "a tracked CPU write before a different queue adopts the producer's epoch");
+
+    before = AgcDriver::Graphics::ImageTableReuses();
     Require(DispatchOnQueue(device, result, 9) == Row(block.Texels(9)), "image table reuse: the next queue sampled the wrong texels");
     Expect(before, 1, 0, "an exact table used from another queue");
 
@@ -1027,8 +1107,12 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block, const Gu
     const auto moved = Compile(device, block);
     Require(Dispatch(device, moved, 19) == Row(block.Texels(Moved)), "image table reuse: a record pointed at another texture sampled the old one");
     Require(Dispatch(device, result, 19) == Row(block.Texels(19)), "image table reuse: the original table sampled the moved record");
+    auto visit = AgcDriver::Graphics::ImageTableReuses();
     Require(Dispatch(device, moved, 19) == Row(block.Texels(Moved)), "image table reuse: the moved table sampled the wrong entry when reused");
+    Expect(visit, 1, 0, "the second visit to the moved table key");
+    visit = AgcDriver::Graphics::ImageTableReuses();
     Require(Dispatch(device, result, 21) == Row(block.Texels(21)), "image table reuse: the original table sampled the wrong entry when reused");
+    Expect(visit, 1, 0, "the second visit to the original table key");
     const auto keyed = Since(before);
     Require((keyed.reused == 2 && keyed.resolved == 2) || (keyed.reused == 3 && keyed.resolved == 1), "image table reuse: two tables that differ in one record did not keep separate entries");
     ExpectWrites(before, 0, 4, "two tables that differ in one record, alternating");
@@ -1067,6 +1151,22 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block, const Gu
 int main(int argc, char** argv) {
     try {
         const std::string selected = argc > 1 ? argv[1] : "";
+        if (selected == "--dcc-snapshot-keys") {
+            GuestBlock block(UnimportableBytes);
+            const auto device = OpenVulkanTestDevice();
+            if (!device || !RunDccSnapshotKeys(*device, block)) return VulkanTestSkipped;
+            std::puts("image table reuse: the DCC snapshot keys test passed");
+            return 0;
+        }
+#ifdef _WIN32
+        if (selected == "--rewatched-table") {
+            GuestBlock block(UnimportableBytes);
+            const auto device = OpenVulkanTestDevice();
+            if (!device || !RunRewatchedTable(*device, block)) return VulkanTestSkipped;
+            std::puts("image table reuse: the rewatched table test passed");
+            return 0;
+        }
+#endif
         if (selected == "--rejected-variant") {
             GuestBlock block(UnimportableBytes);
             const auto device = OpenVulkanTestDevice();
