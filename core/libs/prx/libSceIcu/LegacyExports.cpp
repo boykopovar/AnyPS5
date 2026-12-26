@@ -1261,10 +1261,6 @@ int APS5_VABI _ZNK6icu_6813ICUServiceKey9currentIDERNS_13UnicodeStringE_nid_post
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI ucnv_safeClone_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN6icu_6811LocaleBasedC1EPcS1__nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }

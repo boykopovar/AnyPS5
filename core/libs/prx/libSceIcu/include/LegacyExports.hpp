@@ -308,7 +308,6 @@ int APS5_VABI _ZNK6icu_6813UnicodeString7extractEiiRS0__nid_postfix();
 int APS5_VABI _ZN6icu_686UMutexD2Ev_nid_postfix();
 int APS5_VABI _ZN6icu_6813ICUServiceKeyD1Ev_nid_postfix();
 int APS5_VABI _ZNK6icu_6813ICUServiceKey9currentIDERNS_13UnicodeStringE_nid_postfix();
-int APS5_VABI ucnv_safeClone_nid_postfix();
 int APS5_VABI _ZN6icu_6811LocaleBasedC1EPcS1__nid_postfix();
 int APS5_VABI _ZN6icu_6810Normalizer7setTextENS_14ConstChar16PtrEiR10UErrorCode_nid_postfix();
 int APS5_VABI _ZNK6icu_6810CharStringixEi_nid_postfix();
