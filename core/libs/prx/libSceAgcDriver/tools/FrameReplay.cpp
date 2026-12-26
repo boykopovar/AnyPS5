@@ -2062,7 +2062,9 @@ int run(const Options& options) {
         replay.endedAt = Clock::now();
         if (options.repeat > 1) {
             const auto seconds = [](Clock::time_point time) { return std::chrono::duration<double>(time.time_since_epoch()).count(); };
-            std::fprintf(stderr, "[frame-replay] pass %zu ran from %.3f to %.3f\n", pass + 1, seconds(replay.startedAt), seconds(replay.endedAt));
+            std::array<char, 128> line{};
+            std::snprintf(line.data(), line.size(), "[frame-replay] pass %zu ran from %.3f to %.3f\n", pass + 1, seconds(replay.startedAt), seconds(replay.endedAt));
+            AgcDriverProfileLine_nid_postfix(line.data());
         }
         if (const auto failure = replay.frames.Failure()) std::rethrow_exception(failure);
         if (workStart.batchStamps && replay.unfinished == 0) AgcDriverWaitIdle_nid_postfix();

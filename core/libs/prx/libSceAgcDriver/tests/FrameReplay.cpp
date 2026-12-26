@@ -92,6 +92,15 @@ std::uint64_t at(const volatile void* pointer) {
     return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pointer));
 }
 
+void setVariable(const char* name, const std::string& value) {
+#ifdef _WIN32
+    _putenv_s(name, value.c_str());
+#else
+    if (value.empty()) unsetenv(name);
+    else setenv(name, value.c_str(), 1);
+#endif
+}
+
 int runTool(std::string command) {
 #ifdef _WIN32
     command = "\"" + command + "\"";
@@ -1005,11 +1014,19 @@ void testSingleSampleDepthPasses(const std::filesystem::path& tool) {
     const auto result = capture / "single sample depth.json";
     const auto log = capture / "single sample depth.log";
     auto command = "\"" + tool.string() + "\" \"" + capture.string() + "\" --strict --verify-reset --repeat 2 --dump " + std::to_string(at(target)) + ":" + std::to_string(Bytes) + ":\"" + dump.string() + "\" > \"" + result.string() + "\" 2> \"" + log.string() + "\"";
+    setVariable("APS5_AB", "1:APS5_NO_SAMPLED_LOOKUP_MEMO");
+    setVariable("APS5_AB_SETTLE", "0");
     const auto code = runTool(command);
+    setVariable("APS5_AB_SETTLE", {});
+    setVariable("APS5_AB", {});
     const auto errors = readFile(log);
     const std::string printed(reinterpret_cast<const char*>(errors.data()), errors.size());
     check(code == 0, "agc_frame_replay --repeat 2 of the single-sample depth frame exited with " + std::to_string(code) + ": " + printed);
-    check(printed.find("[frame-replay] pass 1 ran from ") != std::string::npos && printed.find("[frame-replay] pass 2 ran from ") != std::string::npos, "a repeated replay did not say when each pass ran: " + printed);
+    std::size_t place = 0;
+    for (const std::string line : {" at present 1 ", "[frame-replay] pass 1 ran from ", " at present 2 ", "[frame-replay] pass 2 ran from "}) {
+        place = printed.find(line, place);
+        check(place != std::string::npos, "a repeated replay did not print \"" + line + "\" in its place between the A/B phases and the passes: " + printed);
+    }
     const auto copies = readFile(dump);
     check(copies.size() == drawn.size(), "the replay dumped " + std::to_string(copies.size()) + " bytes of the single-sample DB depth copies");
     for (std::size_t index = 0; index < Copies * CopyTexels; ++index) {
@@ -1196,18 +1213,10 @@ void testMultisampleDepth(const std::filesystem::path& tool, bool faultsOnly) {
     if (faultsOnly) {
         for (const auto& [fault, expected] : {std::pair<std::string, std::string>{"owners", "survived the reset"}, {"omit", "survived the reset"}, {"bytes", "differs from the captured contents"}, {"remap", "mapped or unmapped during the reset"}}) {
             const auto faultLog = capture / ("multisample depth fault " + fault + ".log");
-#ifdef _WIN32
-            _putenv_s("APS5_REPLAY_RESET_FAULT_FOR_TEST", fault.c_str());
-#else
-            setenv("APS5_REPLAY_RESET_FAULT_FOR_TEST", fault.c_str(), 1);
-#endif
+            setVariable("APS5_REPLAY_RESET_FAULT_FOR_TEST", fault);
             auto command = "\"" + tool.string() + "\" \"" + capture.string() + "\" --strict --verify-reset --repeat 2 > \"" + (capture / "multisample depth fault.json").string() + "\" 2> \"" + faultLog.string() + "\"";
             const auto code = runTool(command);
-#ifdef _WIN32
-            _putenv_s("APS5_REPLAY_RESET_FAULT_FOR_TEST", "");
-#else
-            unsetenv("APS5_REPLAY_RESET_FAULT_FOR_TEST");
-#endif
+            setVariable("APS5_REPLAY_RESET_FAULT_FOR_TEST", {});
             const auto errors = readFile(faultLog);
             const std::string text(reinterpret_cast<const char*>(errors.data()), errors.size());
             check(code != 0 && text.find(expected) != std::string::npos, "--verify-reset accepted a reset made faulty by " + fault + " (exit " + std::to_string(code) + "): " + text);

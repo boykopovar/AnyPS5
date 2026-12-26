@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Screenshot.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
@@ -279,6 +280,10 @@ extern "C" void AgcDriverDrawProfileTotals_nid_no_patch(AgcDriver::DrawProfileTo
 
 extern "C" void AgcDriverRequestBatchStamps_nid_postfix() {
     AgcDriver::Graphics::Recorder::RequestBatchStamps();
+}
+
+extern "C" void AgcDriverProfileLine_nid_postfix(const char* line) {
+    AgcDriver::ProfilePrint_nid_no_patch(line);
 }
 
 extern "C" void AgcDriverSetAheadAdoptHook_nid_postfix(void (*hook)()) {
