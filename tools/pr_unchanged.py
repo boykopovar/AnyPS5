@@ -75,11 +75,9 @@ def candidate(node):
         labels.add(label["name"])
     merge = node.get("potentialMergeCommit")
     head = node.get("headRefOid")
-    if not isinstance(head, str) or not head:
-        return {"number": number, "labels": labels, "base": None, "head": None,
-                "merge_head_matches": False}
     if merge is None:
-        return {"number": number, "labels": labels, "base": None, "head": head,
+        return {"number": number, "labels": labels, "base": None,
+                "head": head if isinstance(head, str) and head else None,
                 "merge_head_matches": False}
     if not isinstance(merge, dict):
         raise ValueError(f"pull request #{number} has a malformed potential merge commit")
@@ -90,8 +88,10 @@ def candidate(node):
     if not parents:
         return {"number": number, "labels": labels, "base": None, "head": head,
                 "merge_head_matches": False}
-    if not all(isinstance(parent, dict) for parent in parents):
-        raise ValueError(f"pull request #{number} has a malformed merge parent")
+    for index, parent in enumerate(parents):
+        if not isinstance(parent, dict):
+            ordinal = "first" if index == 0 else "second"
+            raise ValueError(f"pull request #{number} has a malformed {ordinal} merge parent")
     if len(parents) != 2:
         return {"number": number, "labels": labels, "base": None, "head": head,
                 "merge_head_matches": False}
@@ -101,6 +101,9 @@ def candidate(node):
     first_tree = first_parent.get("tree")
     if not isinstance(first_tree, dict) or not isinstance(first_tree.get("oid"), str):
         raise ValueError(f"pull request #{number} first merge parent has no tree oid")
+    if not isinstance(head, str) or not head:
+        return {"number": number, "labels": labels, "base": None, "head": None,
+                "merge_head_matches": False}
     if second_parent.get("oid") != head:
         return {"number": number, "labels": labels, "base": None, "head": head,
                 "merge_head_matches": False}
