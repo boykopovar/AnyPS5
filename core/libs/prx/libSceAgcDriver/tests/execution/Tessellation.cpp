@@ -894,14 +894,16 @@ void RequirePatchConstants(AgcDriver::VulkanDevice& device, const ShaderRecompil
 
 void RequireIntegerPartitioning(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target) {
     const auto center = Row(-0.5f + 1.0f / 3.0f);
-    const PatchDraw patches{{3u, 3u, 1u, 0u, 2u}, Indices};
-    const auto stages = CompileTriangles(target, patches);
-    Require(HasSpacing(stages.domain, spv::ExecutionModeSpacingEqual) && !HasSpacing(stages.domain, spv::ExecutionModeSpacingFractionalOdd), "integer partitioning did not compile to equal spacing");
-    Require(HasLevelBound(stages.hull, 64.0f) && !HasLevelBound(stages.hull, 63.0f), "integer partitioning did not bound its tessellation factors at 64");
-    Draw(device, stages, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, patches);
-    Require(CoveredPixels(0, false) > 100 && CoveredPixels(0, true) == 0, "integer partitioning: the level-1 patch was not drawn as one flat triangle, centre " + PixelText(PixelAt(Column(0, 0.25f), center)));
-    Require(CoveredPixels(1, false) == 0, "integer partitioning: the patch with level 0 was not culled");
-    Require(CoveredPixels(2, false) > 100 && PixelAt(Column(2, 0.25f), center)[1] > 32, "integer partitioning: the level-5 patch has no interior domain points at its centre, " + PixelText(PixelAt(Column(2, 0.25f), center)));
+    for (const auto [partitioning, name] : {std::pair{0u, "integer"}, std::pair{1u, "power-of-two"}}) {
+        const PatchDraw patches{{3u, 3u, 1u, partitioning, 2u}, Indices};
+        const auto stages = CompileTriangles(target, patches);
+        Require(HasSpacing(stages.domain, spv::ExecutionModeSpacingEqual) && !HasSpacing(stages.domain, spv::ExecutionModeSpacingFractionalOdd), std::string(name) + " partitioning did not compile to equal spacing");
+        Require(HasLevelBound(stages.hull, 64.0f) && !HasLevelBound(stages.hull, 63.0f), std::string(name) + " partitioning did not bound its tessellation factors at 64");
+        Draw(device, stages, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, patches);
+        Require(CoveredPixels(0, false) > 100 && CoveredPixels(0, true) == 0, std::string(name) + " partitioning: the level-1 patch was not drawn as one flat triangle, centre " + PixelText(PixelAt(Column(0, 0.25f), center)));
+        Require(CoveredPixels(1, false) == 0, std::string(name) + " partitioning: the patch with level 0 was not culled");
+        Require(CoveredPixels(2, false) > 100 && PixelAt(Column(2, 0.25f), center)[1] > 32, std::string(name) + " partitioning: the level-5 patch has no interior domain points at its centre, " + PixelText(PixelAt(Column(2, 0.25f), center)));
+    }
 }
 
 void RequireRelativePatches(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target) {
