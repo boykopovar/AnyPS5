@@ -18,14 +18,23 @@ struct Default {
 
 class Definition {
 public:
-    Definition(Preferences::Value value, FeatureKind feature) : v613{value, feature}, v616{std::move(value), feature} {}
-    Definition(Default v613, Default v616) : v613(std::move(v613)), v616(std::move(v616)) {}
+    Definition(Preferences::Value value, FeatureKind feature) : Definition({value, feature}, {value, feature}) {}
+    Definition(Default earlier, Default v616) : v610(earlier), v613(std::move(earlier)), v616(std::move(v616)) {}
+    Definition(Default v610, Default v613, Default v616) : v610(std::move(v610)), v613(std::move(v613)), v616(std::move(v616)) {}
 
     const Default& OfProgram() const {
-        return ProgramWebKitVersion() == WebKitVersion::V616 ? v616 : v613;
+        switch (ProgramWebKitVersion()) {
+            case WebKitVersion::V610:
+                return v610;
+            case WebKitVersion::V616:
+                return v616;
+            default:
+                return v613;
+        }
     }
 
 private:
+    Default v610;
     Default v613;
     Default v616;
 };
@@ -37,9 +46,11 @@ const std::map<std::u16string_view, Definition, std::less<>>& Definitions() {
         {u"AcceleratedCompositingEnabled", {true, Boolean}},
         {u"AcceleratedCompositingForFixedPositionEnabled", {false, Boolean}},
         {u"AcceleratedDrawingEnabled", {{true, None}, {true, Internal}}},
-        {u"AccentColorEnabled", {false, Experimental}},
-        {u"AccessHandleEnabled", {false, Experimental}},
+        {u"AccentColorEnabled", {{false, None}, {false, Experimental}, {false, Experimental}}},
+        {u"AccessHandleEnabled", {{false, None}, {false, Experimental}, {false, Experimental}}},
         {u"AccessibilityObjectModelEnabled", {false, Experimental}},
+        {u"AdClickAttributionDebugModeEnabled", {{false, Experimental}, {false, None}, {false, None}}},
+        {u"AdClickAttributionEnabled", {{false, Experimental}, {false, None}, {false, None}}},
         {u"AggressiveTileRetentionEnabled", {false, Boolean}},
         {u"AllowContentSecurityPolicySourceStarToMatchAnyProtocol", {false, Boolean}},
         {u"AllowCrossOriginSubresourcesToAskForCredentials", {false, Boolean}},
@@ -61,51 +72,55 @@ const std::map<std::u16string_view, Definition, std::less<>>& Definitions() {
         {u"ApplicationChromeModeEnabled", {false, None}},
         {u"AriaReflectionEnabled", {{true, Internal}, {false, Experimental}}},
         {u"AriaReflectionForElementReferencesEnabled", {{false, None}, {true, Experimental}}},
-        {u"AspectRatioEnabled", {true, Experimental}},
+        {u"AspectRatioEnabled", {{false, None}, {true, Experimental}, {true, Experimental}}},
         {u"AspectRatioOfImgFromWidthAndHeightEnabled", {true, Experimental}},
         {u"AsyncClipboardAPIEnabled", {false, Experimental}},
         {u"AsyncFrameScrollingEnabled", {true, Internal}},
-        {u"AsyncOverflowScrollingEnabled", {true, Internal}},
+        {u"AsyncOverflowScrollingEnabled", {{false, Internal}, {true, Internal}, {true, Internal}}},
         {u"AsynchronousSpellCheckingEnabled", {false, Boolean}},
         {u"AudioControlsScaleWithPageZoom", {{false, None}, {true, Boolean}}},
         {u"AudioDescriptionsEnabled", {{false, None}, {false, Experimental}}},
         {u"AuthorAndUserStylesEnabled", {true, Boolean}},
         {u"AutomaticLiveResizeEnabled", {{false, None}, {false, Internal}}},
+        {u"AutostartOriginPlugInSnapshottingEnabled", {{true, None}, {false, None}, {false, None}}},
+        {u"BackForwardCacheSupportsPlugins", {{true, None}, {false, None}, {false, None}}},
         {u"BackspaceKeyNavigationEnabled", {true, Boolean}},
         {u"BeaconAPIEnabled", {{true, None}, {true, Experimental}}},
         {u"BlankAnchorTargetImpliesNoOpenerEnabled", {{true, Experimental}, {false, None}}},
         {u"BlobRegistryTopOriginPartitioningEnabled", {{false, None}, {false, Internal}}},
-        {u"BroadcastChannelEnabled", {true, Experimental}},
-        {u"BroadcastChannelOriginPartitioningEnabled", {true, Experimental}},
-        {u"CSS3DTransformInteroperabilityEnabled", {{false, Experimental}, {true, Experimental}}},
-        {u"CSSCascadeLayersEnabled", {true, Experimental}},
-        {u"CSSColor4", {true, Experimental}},
-        {u"CSSColorContrastEnabled", {false, Experimental}},
-        {u"CSSColorMixEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"BlockingOfSmallPluginsEnabled", {{true, Internal}, {false, None}, {false, None}}},
+        {u"BroadcastChannelEnabled", {{false, None}, {true, Experimental}, {true, Experimental}}},
+        {u"BroadcastChannelOriginPartitioningEnabled", {{false, None}, {true, Experimental}, {true, Experimental}}},
+        {u"CSS3DTransformInteroperabilityEnabled", {{false, None}, {false, Experimental}, {true, Experimental}}},
+        {u"CSSCascadeLayersEnabled", {{false, None}, {true, Experimental}, {true, Experimental}}},
+        {u"CSSColor4", {{false, None}, {true, Experimental}, {true, Experimental}}},
+        {u"CSSColorContrastEnabled", {{false, None}, {false, Experimental}, {false, Experimental}}},
+        {u"CSSColorMixEnabled", {{false, None}, {false, Experimental}, {true, Experimental}}},
         {u"CSSContainIntrinsicSizeEnabled", {{false, None}, {true, Experimental}}},
-        {u"CSSContainerQueriesEnabled", {{false, Experimental}, {true, Experimental}}},
-        {u"CSSContainmentEnabled", {true, Experimental}},
+        {u"CSSContainerQueriesEnabled", {{false, None}, {false, Experimental}, {true, Experimental}}},
+        {u"CSSContainmentEnabled", {{false, None}, {true, Experimental}, {true, Experimental}}},
         {u"CSSContentVisibilityEnabled", {{false, None}, {false, Experimental}}},
-        {u"CSSCounterStyleAtRuleImageSymbolsEnabled", {false, Experimental}},
-        {u"CSSCounterStyleAtRulesEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"CSSCounterStyleAtRuleImageSymbolsEnabled", {{false, None}, {false, Experimental}, {false, Experimental}}},
+        {u"CSSCounterStyleAtRulesEnabled", {{false, None}, {false, Experimental}, {true, Experimental}}},
         {u"CSSCustomPropertiesAndValuesEnabled", {{false, Experimental}, {true, Experimental}}},
         {u"CSSFontFaceSizeAdjustEnabled", {{false, None}, {true, Experimental}}},
-        {u"CSSGradientInterpolationColorSpacesEnabled", {{false, Experimental}, {true, Experimental}}},
-        {u"CSSGradientPremultipliedAlphaInterpolationEnabled", {true, Experimental}},
-        {u"CSSIndividualTransformPropertiesEnabled", {true, Experimental}},
-        {u"CSSInputSecurityEnabled", {false, Experimental}},
+        {u"CSSGradientInterpolationColorSpacesEnabled", {{false, None}, {false, Experimental}, {true, Experimental}}},
+        {u"CSSGradientPremultipliedAlphaInterpolationEnabled", {{false, None}, {true, Experimental}, {true, Experimental}}},
+        {u"CSSIndividualTransformPropertiesEnabled", {{false, None}, {true, Experimental}, {true, Experimental}}},
+        {u"CSSInputSecurityEnabled", {{false, None}, {false, Experimental}, {false, Experimental}}},
         {u"CSSLogicalEnabled", {{false, Internal}, {false, None}}},
         {u"CSSMarginTrimEnabled", {{false, None}, {true, Experimental}}},
-        {u"CSSMotionPathEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"CSSMotionPathEnabled", {{false, None}, {false, Experimental}, {true, Experimental}}},
         {u"CSSNestingEnabled", {{false, None}, {true, Experimental}}},
         {u"CSSOMViewScrollingAPIEnabled", {{true, Internal}, {false, Experimental}}},
         {u"CSSOMViewSmoothScrollingEnabled", {false, Experimental}},
-        {u"CSSRelativeColorSyntaxEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"CSSRelativeColorSyntaxEnabled", {{false, None}, {false, Experimental}, {true, Experimental}}},
         {u"CSSRhythmicSizingEnabled", {{false, None}, {false, Experimental}}},
         {u"CSSScrollAnchoringEnabled", {{false, None}, {false, Experimental}}},
         {u"CSSScrollbarColorEnabled", {{false, None}, {false, Experimental}}},
         {u"CSSScrollbarGutterEnabled", {{false, None}, {false, Experimental}}},
         {u"CSSScrollbarWidthEnabled", {{false, None}, {false, Experimental}}},
+        {u"CSSShadowPartsEnabled", {{true, Experimental}, {false, None}, {false, None}}},
         {u"CSSTextAlignLastEnabled", {{false, None}, {true, Experimental}}},
         {u"CSSTextBoxTrimEnabled", {{false, None}, {false, Experimental}}},
         {u"CSSTextGroupAlignEnabled", {{false, None}, {false, Experimental}}},
@@ -118,7 +133,7 @@ const std::map<std::u16string_view, Definition, std::less<>>& Definitions() {
         {u"CSSWhiteSpaceLonghandsEnabled", {{false, None}, {false, Experimental}}},
         {u"CSSWordBreakAutoEnabled", {{false, None}, {false, Experimental}}},
         {u"CacheAPIEnabled", {true, Boolean}},
-        {u"CanvasColorSpaceEnabled", {false, Experimental}},
+        {u"CanvasColorSpaceEnabled", {{false, None}, {false, Experimental}, {false, Experimental}}},
         {u"CanvasFiltersEnabled", {{false, None}, {false, Internal}}},
         {u"CanvasUsesAcceleratedDrawing", {true, Boolean}},
         {u"CaretBrowsingEnabled", {false, Boolean}},
@@ -130,15 +145,17 @@ const std::map<std::u16string_view, Definition, std::less<>>& Definitions() {
         {u"CompressionStreamEnabled", {{false, None}, {true, Experimental}}},
         {u"ConstantPropertiesEnabled", {true, Boolean}},
         {u"ConstructableStylesheetsEnabled", {{false, None}, {true, Experimental}}},
-        {u"ContactPickerAPIEnabled", {false, Experimental}},
+        {u"ContactPickerAPIEnabled", {{false, None}, {false, Experimental}, {false, Experimental}}},
         {u"ContentDispositionAttachmentSandboxEnabled", {false, Boolean}},
-        {u"CookieConsentAPIEnabled", {false, Internal}},
+        {u"CookieConsentAPIEnabled", {{false, None}, {false, Internal}, {false, Internal}}},
         {u"CookieEnabled", {true, Boolean}},
         {u"CookieStoreAPIEnabled", {{false, None}, {false, Experimental}}},
         {u"CoreMathMLEnabled", {{false, Experimental}, {false, Internal}}},
-        {u"CrossOriginEmbedderPolicyEnabled", {true, Experimental}},
-        {u"CrossOriginOpenerPolicyEnabled", {true, Experimental}},
+        {u"CrossOriginEmbedderPolicyEnabled", {{false, None}, {true, Experimental}, {true, Experimental}}},
+        {u"CrossOriginOpenerPolicyEnabled", {{false, None}, {true, Experimental}, {true, Experimental}}},
+        {u"CrossOriginResourcePolicyEnabled", {{true, None}, {false, None}, {false, None}}},
         {u"CursiveFontFamily", {Preferences::StringValue{u"Comic Sans MS"}, None}},
+        {u"CustomElementsEnabled", {{true, None}, {false, None}, {false, None}}},
         {u"CustomPasteboardDataEnabled", {false, Boolean}},
         {u"DNSPrefetchingEnabled", {false, Boolean}},
         {u"DOMPasteAccessRequestsEnabled", {false, Internal}},
@@ -160,7 +177,7 @@ const std::map<std::u16string_view, Definition, std::less<>>& Definitions() {
         {u"DeviceHeight", {std::uint32_t{0}, None}},
         {u"DeviceWidth", {std::uint32_t{0}, None}},
         {u"DiagnosticLoggingEnabled", {false, Boolean}},
-        {u"DialogElementEnabled", {true, Experimental}},
+        {u"DialogElementEnabled", {{false, Experimental}, {true, Experimental}, {true, Experimental}}},
         {u"DirPseudoEnabled", {{false, None}, {true, Experimental}}},
         {u"DirectoryUploadEnabled", {false, Boolean}},
         {u"DisabledAdaptationsMetaTagEnabled", {false, Boolean}},
@@ -170,24 +187,25 @@ const std::map<std::u16string_view, Definition, std::less<>>& Definitions() {
         {u"EditableLinkBehavior", {std::uint32_t{4}, None}},
         {u"EmbedElementEnabled", {{false, None}, {true, Experimental}}},
         {u"EnableInheritURIQueryComponent", {false, Boolean}},
-        {u"EncryptedMediaAPIEnabled", {{false, None}, {std::monostate{}, Unverified}}},
+        {u"EncryptedMediaAPIEnabled", {{std::monostate{}, None}, {false, None}, {std::monostate{}, Unverified}}},
         {u"EnterKeyHintEnabled", {false, Internal}},
         {u"EnumeratingAllNetworkInterfacesEnabled", {{false, None}, {false, Internal}}},
         {u"EnumeratingVisibleNetworkInterfacesEnabled", {{false, None}, {false, Internal}}},
-        {u"EventHandlerDrivenSmoothKeyboardScrollingEnabled", {false, Internal}},
+        {u"EventHandlerDrivenSmoothKeyboardScrollingEnabled", {{false, None}, {false, Internal}, {false, Internal}}},
+        {u"ExperimentalPlugInSandboxProfilesEnabled", {{false, Internal}, {false, None}, {false, None}}},
         {u"ExtendedAudioDescriptionsEnabled", {{false, None}, {false, Experimental}}},
         {u"FTPDirectoryTemplatePath", {Preferences::StringValue{u""}, None}},
-        {u"FTPEnabled", {{false, Experimental}, {false, Boolean}}},
+        {u"FTPEnabled", {{false, None}, {false, Experimental}, {false, Boolean}}},
         {u"FantasyFontFamily", {Preferences::StringValue{u"Impact"}, None}},
-        {u"FetchAPIEnabled", {{false, None}, {true, Experimental}}},
+        {u"FetchAPIEnabled", {{true, None}, {false, None}, {true, Experimental}}},
         {u"FetchAPIKeepAliveEnabled", {true, Experimental}},
         {u"FetchMetadataEnabled", {{false, None}, {true, Experimental}}},
         {u"FetchPriorityEnabled", {{false, None}, {false, Experimental}}},
         {u"FileReaderAPIEnabled", {{false, None}, {true, Boolean}}},
-        {u"FileSystemAccessEnabled", {false, Experimental}},
+        {u"FileSystemAccessEnabled", {{false, None}, {false, Experimental}, {false, Experimental}}},
         {u"FixedFontFamily", {Preferences::StringValue{u"Courier New"}, None}},
         {u"FlexFormattingContextIntegrationEnabled", {{false, None}, {false, Internal}}},
-        {u"FocusVisibleEnabled", {true, Experimental}},
+        {u"FocusVisibleEnabled", {{false, None}, {true, Experimental}, {true, Experimental}}},
         {u"ForceCompositingMode", {false, Boolean}},
         {u"ForceFTPDirectoryListings", {false, Boolean}},
         {u"ForceWebGLUsesLowPower", {false, Boolean}},
@@ -199,14 +217,15 @@ const std::map<std::u16string_view, Definition, std::less<>>& Definitions() {
         {u"GoogleAntiFlickerOptimizationQuirkEnabled", {true, Experimental}},
         {u"HDRMediaCapabilitiesEnabled", {{true, Experimental}, {false, None}}},
         {u"HTTPEquivEnabled", {{true, None}, {true, Experimental}}},
-        {u"HasPseudoClassEnabled", {true, Experimental}},
+        {u"HTTPSUpgradeEnabled", {{false, Experimental}, {false, None}, {false, None}}},
+        {u"HasPseudoClassEnabled", {{false, None}, {true, Experimental}, {true, Experimental}}},
         {u"HiddenPageCSSAnimationSuspensionEnabled", {false, Boolean}},
         {u"HiddenPageDOMTimerThrottlingAutoIncreases", {false, Boolean}},
         {u"HiddenPageDOMTimerThrottlingEnabled", {false, Boolean}},
         {u"HighlightAPIEnabled", {false, Experimental}},
         {u"HyperlinkAuditingEnabled", {true, Boolean}},
-        {u"ICECandidateFilteringEnabled", {true, Internal}},
-        {u"ImageBitmapEnabled", {{true, Experimental}, {false, None}}},
+        {u"ICECandidateFilteringEnabled", {{true, None}, {true, Internal}, {true, Internal}}},
+        {u"ImageBitmapEnabled", {{false, Experimental}, {true, Experimental}, {false, None}}},
         {u"ImperativeSlotAPIEnabled", {{false, None}, {true, Experimental}}},
         {u"InProcessCookieCacheEnabled", {{true, Experimental}, {false, None}}},
         {u"InactiveMediaCaptureSteamRepromptIntervalInMinutes", {double{10}, None}},
@@ -214,7 +233,7 @@ const std::map<std::u16string_view, Definition, std::less<>>& Definitions() {
         {u"IncrementalRenderingSuppressionTimeout", {double{5}, None}},
         {u"IndexedDBAPIEnabled", {{false, None}, {true, Boolean}}},
         {u"IndexedDBAPIExposeIndexedDBToWindowOrWorkerEnabled", {{false, None}, {false, Internal}}},
-        {u"InertAttributeEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"InertAttributeEnabled", {{false, None}, {false, Experimental}, {true, Experimental}}},
         {u"InlineFormattingContextIntegrationEnabled", {{false, None}, {true, Experimental}}},
         {u"InlineMediaPlaybackRequiresPlaysInlineAttribute", {false, Boolean}},
         {u"InlinePredictionsEnabled", {false, Boolean}},
@@ -234,10 +253,11 @@ const std::map<std::u16string_view, Definition, std::less<>>& Definitions() {
         {u"IsFirstPartyWebsiteDataRemovalDisabled", {{false, Experimental}, {false, Boolean}}},
         {u"IsFirstPartyWebsiteDataRemovalLiveOnTestingEnabled", {{false, Internal}, {false, Boolean}}},
         {u"IsFirstPartyWebsiteDataRemovalReproTestingEnabled", {{false, Internal}, {false, Boolean}}},
-        {u"IsITPDatabaseEnabled", {false, Boolean}},
+        {u"IsITPDatabaseEnabled", {{true, Internal}, {false, None}, {false, Boolean}}},
         {u"IsLoggedInAPIEnabled", {false, Experimental}},
         {u"IsNSURLSessionWebSocketEnabled", {false, Boolean}},
         {u"IsSameSiteStrictEnforcementEnabled", {{false, Experimental}, {false, Internal}}},
+        {u"IsSecureContextAttributeEnabled", {{true, None}, {false, None}, {false, None}}},
         {u"IsThirdPartyCookieBlockingDisabled", {{false, Experimental}, {false, Boolean}}},
         {u"ItpDebugModeEnabled", {false, Boolean}},
         {u"JavaEnabled", {false, None}},
@@ -252,8 +272,8 @@ const std::map<std::u16string_view, Definition, std::less<>>& Definitions() {
         {u"LayoutFallbackWidth", {std::uint32_t{980}, None}},
         {u"LayoutFormattingContextEnabled", {{false, None}, {false, Internal}}},
         {u"LayoutViewportHeightExpansionFactor", {double{0}, None}},
-        {u"LazyIframeLoadingEnabled", {{false, Experimental}, {true, Experimental}}},
-        {u"LazyImageLoadingEnabled", {true, Experimental}},
+        {u"LazyIframeLoadingEnabled", {{false, None}, {false, Experimental}, {true, Experimental}}},
+        {u"LazyImageLoadingEnabled", {{false, Experimental}, {true, Experimental}, {true, Experimental}}},
         {u"LegacyLineLayoutVisualCoverageEnabled", {{false, None}, {false, Internal}}},
         {u"LineHeightUnitsEnabled", {{false, Internal}, {true, Experimental}}},
         {u"LinkModulePreloadEnabled", {{false, None}, {true, Experimental}}},
@@ -262,9 +282,9 @@ const std::map<std::u16string_view, Definition, std::less<>>& Definitions() {
         {u"LinkPrefetchEnabled", {false, Experimental}},
         {u"LinkPreloadEnabled", {true, Boolean}},
         {u"LinkPreloadResponsiveImagesEnabled", {false, Experimental}},
-        {u"LinkSanitizerEnabled", {{false, Experimental}, {false, Internal}}},
-        {u"LiveRangeSelectionEnabled", {{false, Internal}, {true, Experimental}}},
-        {u"LoadDeferringEnabled", {true, Boolean}},
+        {u"LinkSanitizerEnabled", {{false, None}, {false, Experimental}, {false, Internal}}},
+        {u"LiveRangeSelectionEnabled", {{false, None}, {false, Internal}, {true, Experimental}}},
+        {u"LoadDeferringEnabled", {{false, None}, {true, None}, {true, Boolean}}},
         {u"LoadsImagesAutomatically", {true, Boolean}},
         {u"LoadsSiteIconsIgnoringImageLoadingPreference", {false, None}},
         {u"LocalFileContentSniffingEnabled", {{false, None}, {false, Internal}}},
@@ -292,7 +312,7 @@ const std::map<std::u16string_view, Definition, std::less<>>& Definitions() {
         {u"MediaPlayable", {true, Boolean}},
         {u"MediaPreferredFullscreenWidth", {{0.0, None}, {double{960}, None}}},
         {u"MediaPreloadingEnabled", {false, Boolean}},
-        {u"MediaSourceEnabled", {{false, None}, {std::monostate{}, Boolean}}},
+        {u"MediaSourceEnabled", {{true, None}, {false, None}, {std::monostate{}, Boolean}}},
         {u"MediaUserGestureInheritsFromDocument", {false, Boolean}},
         {u"MediaVideoCodecIDsAllowedInLockdownMode", {Preferences::StringValue{u"avc1,zavc,qavc,cavc"}, None}},
         {u"MenuItemElementEnabled", {false, Boolean}},
@@ -301,8 +321,8 @@ const std::map<std::u16string_view, Definition, std::less<>>& Definitions() {
         {u"MockCaptureDevicesPromptEnabled", {true, Boolean}},
         {u"MockScrollbarsControllerEnabled", {false, Boolean}},
         {u"MockScrollbarsEnabled", {false, Boolean}},
-        {u"ModernMediaControlsEnabled", {true, Boolean}},
-        {u"MomentumScrollingAnimatorEnabled", {true, Internal}},
+        {u"ModernMediaControlsEnabled", {{false, None}, {true, None}, {true, Boolean}}},
+        {u"MomentumScrollingAnimatorEnabled", {{false, None}, {true, Internal}, {true, Internal}}},
         {u"NeedsAdobeFrameReloadingQuirk", {false, Boolean}},
         {u"NeedsFrameNameFallbackToIdQuirk", {false, Boolean}},
         {u"NeedsInAppBrowserPrivacyQuirks", {false, None}},
@@ -310,47 +330,50 @@ const std::map<std::u16string_view, Definition, std::less<>>& Definitions() {
         {u"NeedsSiteSpecificQuirks", {true, Boolean}},
         {u"NeedsStorageAccessFromFileURLsQuirk", {true, Boolean}},
         {u"OfflineWebApplicationCacheEnabled", {true, Boolean}},
-        {u"OverflowClipEnabled", {{false, Experimental}, {true, Experimental}}},
-        {u"OverscrollBehaviorEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"OverflowClipEnabled", {{false, None}, {false, Experimental}, {true, Experimental}}},
+        {u"OverscrollBehaviorEnabled", {{false, None}, {false, Experimental}, {true, Experimental}}},
         {u"PageAtRuleSupportEnabled", {{false, Experimental}, {false, Internal}}},
         {u"PageVisibilityBasedProcessSuppressionEnabled", {{true, None}, {true, Internal}}},
         {u"PaginateDuringLayoutEnabled", {false, None}},
-        {u"PaintTimingEnabled", {true, Experimental}},
+        {u"PaintTimingEnabled", {{false, Experimental}, {true, Experimental}, {true, Experimental}}},
         {u"PassiveTouchListenersAsDefaultOnDocument", {true, Boolean}},
-        {u"PassiveWheelListenersAsDefaultOnDocument", {{true, Experimental}, {true, Boolean}}},
+        {u"PassiveWheelListenersAsDefaultOnDocument", {{false, None}, {true, Experimental}, {true, Boolean}}},
         {u"PasswordEchoDuration", {double{2}, None}},
         {u"PasswordEchoEnabled", {false, Boolean}},
-        {u"PerformanceNavigationTimingAPIEnabled", {true, Experimental}},
-        {u"PerformanceResourceTimingSensitivePropertiesEnabled", {{false, Experimental}, {true, Experimental}}},
-        {u"PermissionsAPIEnabled", {false, Experimental}},
+        {u"PerformanceNavigationTimingAPIEnabled", {{false, None}, {true, Experimental}, {true, Experimental}}},
+        {u"PerformanceResourceTimingSensitivePropertiesEnabled", {{false, None}, {false, Experimental}, {true, Experimental}}},
+        {u"PermissionsAPIEnabled", {{false, None}, {false, Experimental}, {false, Experimental}}},
         {u"PictographFontFamily", {Preferences::StringValue{u"Times"}, None}},
         {u"PitchCorrectionAlgorithm", {std::uint32_t{0}, None}},
         {u"PlayStationMediaPlayerEnabled", {true, Boolean}},
         {u"PluginsEnabled", {false, Boolean}},
         {u"PopoverAttributeEnabled", {{false, None}, {false, Experimental}}},
-        {u"PreferPageRenderingUpdatesNear60FPSEnabled", {{true, Experimental}, {true, Boolean}}},
+        {u"PreferPageRenderingUpdatesNear60FPSEnabled", {{false, None}, {true, Experimental}, {true, Boolean}}},
         {u"PreferSandboxedMediaParsing", {{false, None}, {true, Internal}}},
-        {u"PrivateClickMeasurementDebugModeEnabled", {{false, Experimental}, {false, Boolean}}},
-        {u"PrivateClickMeasurementEnabled", {true, Boolean}},
-        {u"PrivateClickMeasurementFraudPreventionEnabled", {false, Experimental}},
+        {u"PrimaryPlugInSnapshotDetectionEnabled", {{true, None}, {false, None}, {false, None}}},
+        {u"PrivateClickMeasurementDebugModeEnabled", {{false, None}, {false, Experimental}, {false, Boolean}}},
+        {u"PrivateClickMeasurementEnabled", {{false, None}, {true, None}, {true, Boolean}}},
+        {u"PrivateClickMeasurementFraudPreventionEnabled", {{false, None}, {false, Experimental}, {false, Experimental}}},
         {u"ProcessSwapOnCrossSiteNavigationEnabled", {false, Experimental}},
         {u"ProcessSwapOnCrossSiteWindowOpenEnabled", {{false, None}, {false, Internal}}},
         {u"PunchOutWhiteBackgroundsInDarkMode", {false, Boolean}},
         {u"ReadableByteStreamAPIEnabled", {false, Experimental}},
         {u"ReferrerPolicyAttributeEnabled", {true, Experimental}},
+        {u"RenderCanvasInGPUProcessEnabled", {{false, Internal}, {false, None}, {false, None}}},
         {u"ReportingEnabled", {{false, None}, {false, Experimental}}},
         {u"RequestAnimationFrameEnabled", {{true, None}, {false, None}}},
         {u"RequestIdleCallbackEnabled", {{false, Experimental}, {false, Internal}}},
-        {u"RequestSubmitEnabled", {{false, Experimental}, {true, Experimental}}},
-        {u"RequestVideoFrameCallbackEnabled", {false, Experimental}},
+        {u"RequestSubmitEnabled", {{false, None}, {false, Experimental}, {true, Experimental}}},
+        {u"RequestVideoFrameCallbackEnabled", {{false, None}, {false, Experimental}, {false, Experimental}}},
         {u"RequiresPageVisibilityToPlayAudio", {false, Boolean}},
         {u"RequiresUserGestureForAudioPlayback", {false, Boolean}},
         {u"RequiresUserGestureForMediaPlayback", {false, Boolean}},
         {u"RequiresUserGestureForVideoPlayback", {false, Boolean}},
         {u"RequiresUserGestureToLoadVideo", {false, Boolean}},
         {u"ResizeObserverEnabled", {true, Experimental}},
-        {u"ResolutionMediaFeatureEnabled", {{false, Experimental}, {false, None}}},
-        {u"ResourceLoadSchedulingEnabled", {true, Internal}},
+        {u"ResolutionMediaFeatureEnabled", {{false, None}, {false, Experimental}, {false, None}}},
+        {u"ResourceLoadSchedulingEnabled", {{false, None}, {true, Internal}, {true, Internal}}},
+        {u"ResourceTimingEnabled", {{true, None}, {false, None}, {false, None}}},
         {u"ResourceUsageOverlayVisible", {{false, None}, {false, Internal}}},
         {u"RestrictedHTTPResponseAccess", {true, Internal}},
         {u"SKAttributionEnabled", {{false, None}, {true, Boolean}}},
@@ -361,24 +384,25 @@ const std::map<std::u16string_view, Definition, std::less<>>& Definitions() {
         {u"ScreenOrientationAPIEnabled", {{false, None}, {false, Experimental}}},
         {u"ScreenOrientationLockingAPIEnabled", {{false, None}, {false, Experimental}}},
         {u"ScreenWakeLockAPIEnabled", {{false, None}, {true, Experimental}}},
-        {u"ScrollAnimatorEnabled", {false, Boolean}},
-        {u"ScrollToTextFragmentEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"ScrollAnimatorEnabled", {{true, None}, {false, None}, {false, Boolean}}},
+        {u"ScrollToTextFragmentEnabled", {{false, None}, {false, Experimental}, {true, Experimental}}},
         {u"ScrollToTextFragmentIndicatorEnabled", {{false, None}, {true, Boolean}}},
-        {u"ScrollingPerformanceTestingEnabled", {false, Internal}},
+        {u"ScrollingPerformanceTestingEnabled", {{false, None}, {false, Internal}, {false, Internal}}},
         {u"SecureContextChecksEnabled", {true, Internal}},
         {u"SelectTrailingWhitespaceEnabled", {false, Boolean}},
         {u"SelectionAPIForShadowDOMEnabled", {{false, None}, {true, Experimental}}},
         {u"SelectionAcrossShadowBoundariesEnabled", {{true, Internal}, {false, None}}},
-        {u"SelectionFlippingEnabled", {{true, Internal}, {true, Boolean}}},
+        {u"SelectionFlippingEnabled", {{false, None}, {true, Internal}, {true, Boolean}}},
         {u"SelectionPaintingWithoutSelectionGapsEnabled", {false, Boolean}},
         {u"SendMouseEventsToDisabledFormControlsEnabled", {{false, None}, {false, Experimental}}},
         {u"SerifFontFamily", {Preferences::StringValue{u"Times"}, None}},
         {u"ServerTimingEnabled", {{false, Experimental}, {true, Experimental}}},
         {u"ServiceWorkerEntitlementDisabledForTesting", {false, None}},
+        {u"ShadowDOMEnabled", {{true, None}, {false, None}, {false, None}}},
         {u"ShapeDetection", {{false, None}, {false, Experimental}}},
-        {u"SharedWorkerEnabled", {{false, Experimental}, {true, Experimental}}},
+        {u"SharedWorkerEnabled", {{false, None}, {false, Experimental}, {true, Experimental}}},
         {u"ShouldAllowUserInstalledFonts", {true, Boolean}},
-        {u"ShouldConvertInvalidURLsToBlank", {true, Boolean}},
+        {u"ShouldConvertInvalidURLsToBlank", {{false, None}, {true, None}, {true, Boolean}}},
         {u"ShouldConvertPositionStyleOnCopy", {false, Boolean}},
         {u"ShouldDecidePolicyBeforeLoadingQuickLookPreview", {false, Boolean}},
         {u"ShouldDeferAsynchronousScriptsUntilAfterDocumentLoadOrFirstPaint", {true, Experimental}},
@@ -397,19 +421,19 @@ const std::map<std::u16string_view, Definition, std::less<>>& Definitions() {
         {u"ShowModalDialogEnabled", {false, Boolean}},
         {u"ShowsToolTipOverTruncatedText", {false, Boolean}},
         {u"ShowsURLsInToolTipsEnabled", {false, Boolean}},
-        {u"ShrinksStandaloneImagesToFit", {true, Boolean}},
+        {u"ShrinksStandaloneImagesToFit", {{false, None}, {true, None}, {true, Boolean}}},
         {u"SimpleLineLayoutDebugBordersEnabled", {false, Boolean}},
         {u"SimpleLineLayoutEnabled", {{true, Internal}, {true, Boolean}}},
         {u"SiteIsolationEnabled", {{false, None}, {false, Internal}}},
         {u"SmartInsertDeleteEnabled", {true, Boolean}},
-        {u"SourceBufferChangeTypeEnabled", {{false, None}, {std::monostate{}, Unverified}}},
+        {u"SourceBufferChangeTypeEnabled", {{true, None}, {false, None}, {std::monostate{}, Unverified}}},
         {u"SpatialNavigationEnabled", {false, Boolean}},
-        {u"SpeechRecognitionEnabled", {false, Experimental}},
+        {u"SpeechRecognitionEnabled", {{false, None}, {false, Experimental}, {false, Experimental}}},
         {u"SpeechSynthesisAPIEnabled", {{false, None}, {true, Boolean}}},
         {u"SpringTimingFunctionEnabled", {{false, Experimental}, {false, Internal}}},
         {u"Standalone", {false, Boolean}},
         {u"StandardFontFamily", {Preferences::StringValue{u"Times"}, None}},
-        {u"StorageAPIEnabled", {false, Experimental}},
+        {u"StorageAPIEnabled", {{false, None}, {false, Experimental}, {false, Experimental}}},
         {u"StorageAPIEstimateEnabled", {{false, None}, {false, Experimental}}},
         {u"StorageAccessAPIEnabled", {{true, None}, {true, Experimental}}},
         {u"StorageBlockingPolicy", {std::uint32_t{1}, None}},
@@ -424,16 +448,16 @@ const std::map<std::u16string_view, Definition, std::less<>>& Definitions() {
         {u"TelephoneNumberParsingEnabled", {false, Boolean}},
         {u"TemporaryTileCohortRetentionEnabled", {true, Boolean}},
         {u"TextAreasAreResizable", {true, Boolean}},
-        {u"TextInteractionEnabled", {true, Boolean}},
+        {u"TextInteractionEnabled", {{false, None}, {true, None}, {true, Boolean}}},
         {u"ThirdPartyIframeRedirectBlockingEnabled", {true, Experimental}},
         {u"ThreadedScrollingEnabled", {true, Boolean}},
         {u"TiledScrollingIndicatorVisible", {{false, None}, {false, Internal}}},
-        {u"TrackConfigurationEnabled", {false, Experimental}},
-        {u"TransformStreamAPIEnabled", {true, Experimental}},
+        {u"TrackConfigurationEnabled", {{false, None}, {false, Experimental}, {false, Experimental}}},
+        {u"TransformStreamAPIEnabled", {{false, None}, {true, Experimental}, {true, Experimental}}},
         {u"TreatsAnyTextCSSLinkAsStylesheet", {false, Boolean}},
         {u"UndoManagerAPIEnabled", {false, Internal}},
         {u"UnprefixedFullscreenAPIEnabled", {{false, None}, {true, Experimental}}},
-        {u"UpgradeKnownHostsToHTTPSEnabled", {true, Internal}},
+        {u"UpgradeKnownHostsToHTTPSEnabled", {{false, None}, {true, Internal}, {true, Internal}}},
         {u"UseGeneralDirectoryForStorage", {{false, None}, {true, Internal}}},
         {u"UseGiantTiles", {false, Boolean}},
         {u"UseImageDocumentForSubframePDF", {false, Boolean}},
@@ -443,6 +467,7 @@ const std::map<std::u16string_view, Definition, std::less<>>& Definitions() {
         {u"UserActivationAPIEnabled", {{false, None}, {true, Experimental}}},
         {u"UserGesturePromisePropagationEnabled", {{true, Experimental}, {true, Internal}}},
         {u"UserInterfaceDirectionPolicy", {std::uint32_t{0}, None}},
+        {u"UserTimingEnabled", {{true, None}, {false, None}, {false, None}}},
         {u"UsesBackForwardCache", {true, Boolean}},
         {u"UsesEncodingDetector", {false, Boolean}},
         {u"VerifyWindowOpenUserGestureFromUIProcess", {{false, None}, {false, Experimental}}},
@@ -453,15 +478,15 @@ const std::map<std::u16string_view, Definition, std::less<>>& Definitions() {
         {u"ViewportFitEnabled", {{true, None}, {false, None}}},
         {u"VisibleDebugOverlayRegions", {std::uint32_t{0}, None}},
         {u"VisualViewportAPIEnabled", {true, Experimental}},
-        {u"VisualViewportEnabled", {true, Boolean}},
+        {u"VisualViewportEnabled", {{false, None}, {true, None}, {true, Boolean}}},
         {u"WantsBalancedSetDefersLoadingBehavior", {false, Boolean}},
         {u"WebAPIStatisticsEnabled", {false, Internal}},
         {u"WebAPIsInShadowRealmEnabled", {{false, None}, {false, Internal}}},
-        {u"WebAnimationsCSSIntegrationEnabled", {{true, None}, {true, Experimental}}},
+        {u"WebAnimationsCSSIntegrationEnabled", {{true, Experimental}, {true, None}, {true, Experimental}}},
         {u"WebAnimationsCompositeOperationsEnabled", {{false, Experimental}, {true, Experimental}}},
-        {u"WebAnimationsCustomEffectsEnabled", {false, Experimental}},
-        {u"WebAnimationsCustomFrameRateEnabled", {false, Experimental}},
-        {u"WebAnimationsEnabled", {{true, None}, {true, Experimental}}},
+        {u"WebAnimationsCustomEffectsEnabled", {{false, None}, {false, Experimental}, {false, Experimental}}},
+        {u"WebAnimationsCustomFrameRateEnabled", {{false, None}, {false, Experimental}, {false, Experimental}}},
+        {u"WebAnimationsEnabled", {{true, Experimental}, {true, None}, {true, Experimental}}},
         {u"WebAnimationsIterationCompositeEnabled", {{false, None}, {true, Experimental}}},
         {u"WebAnimationsMutableTimelinesEnabled", {{false, Experimental}, {true, Experimental}}},
         {u"WebAuthenticationLocalAuthenticatorEnabled", {false, Boolean}},
@@ -472,20 +497,22 @@ const std::map<std::u16string_view, Definition, std::less<>>& Definitions() {
         {u"WebGPU", {false, None}},
         {u"WebGPUEnabled", {{false, None}, {false, Internal}}},
         {u"WebInspectorEngineeringSettingsAllowed", {{false, None}, {false, Internal}}},
-        {u"WebLocksAPIEnabled", {true, Experimental}},
+        {u"WebLocksAPIEnabled", {{false, None}, {true, Experimental}, {true, Experimental}}},
         {u"WebMParserEnabled", {{false, None}, {std::monostate{}, Unverified}}},
         {u"WebMusicPlayerEnabled", {false, Boolean}},
         {u"WebRTCAudioLatencyAdaptationEnabled", {{false, None}, {true, Internal}}},
         {u"WebRTCLegacyAPIEnabled", {false, None}},
         {u"WebRTCMDNSICECandidatesEnabled", {false, Boolean}},
+        {u"WebSQLDisabled", {{true, Experimental}, {false, None}, {false, None}}},
         {u"WebSecurityEnabled", {true, Boolean}},
         {u"WebShareEnabled", {false, Boolean}},
         {u"WebShareFileAPIEnabled", {false, Experimental}},
         {u"WebSocketEnabled", {{false, None}, {true, Boolean}}},
-        {u"WheelEventGesturesBecomeNonBlocking", {true, Experimental}},
-        {u"WindowFocusRestricted", {true, Boolean}},
+        {u"WheelEventGesturesBecomeNonBlocking", {{false, None}, {true, Experimental}, {true, Experimental}}},
+        {u"WindowFocusRestricted", {{false, None}, {true, None}, {true, Boolean}}},
         {u"WirelessPlaybackTargetAPIEnabled", {{false, None}, {true, Boolean}}},
-        {u"XSSAuditorEnabled", {false, None}},
+        {u"WritableStreamAPIEnabled", {{false, Experimental}, {false, None}, {false, None}}},
+        {u"XSSAuditorEnabled", {{true, None}, {false, None}, {false, None}}},
     };
     return definitions;
 }
@@ -501,7 +528,7 @@ bool IsFeatureOf(FeatureKind list, std::u16string_view key) {
 }
 
 Preferences::Preferences(StringValue identifier) : identifier(std::move(identifier)) {
-    values.emplace(u"ShouldRestrictBaseURLSchemes", true);
+    if (ProgramWebKitVersion() != WebKitVersion::V610) values.emplace(u"ShouldRestrictBaseURLSchemes", true);
     if (ProgramWebKitVersion() != WebKitVersion::V616) {
         overriddenDefaults.emplace(u"JavaEnabled", true);
         overriddenDefaults.emplace(u"JavaEnabledForLocalFiles", true);
@@ -511,7 +538,7 @@ Preferences::Preferences(StringValue identifier) : identifier(std::move(identifi
 }
 
 Preferences::Preferences(const Preferences& other) : values(other.values), overriddenDefaults(other.overriddenDefaults) {
-    values.insert_or_assign(u"ShouldRestrictBaseURLSchemes", true);
+    if (ProgramWebKitVersion() != WebKitVersion::V610) values.insert_or_assign(u"ShouldRestrictBaseURLSchemes", true);
 }
 
 const Preferences::Value* Preferences::findValue(std::u16string_view key, std::size_t type) const {
@@ -616,6 +643,14 @@ bool GetBefore(NKWebKit::WebKitVersion constantSince, const void* ref, const cha
 
 void SetBefore(NKWebKit::WebKitVersion constantSince, const void* ref, const char* function, std::u16string_view key, bool enabled) {
     if (ref && NKWebKit::ProgramWebKitVersion() < constantSince) PreferencesFromRef(ref, function)->Set(key, enabled);
+}
+
+std::u16string_view ScrollingPerformanceKey() {
+    return NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610 ? u"ScrollingPerformanceLoggingEnabled" : u"ScrollingPerformanceTestingEnabled";
+}
+
+std::u16string_view TabToLinksKey() {
+    return NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610 ? u"TabToLinksEnabled" : u"TabsToLinks";
 }
 
 NKWebKit::Preferences::StringValue StringFromRef(const void* ref, const char* function) {
@@ -902,11 +937,12 @@ bool APS5_VABI WKPreferencesGetAcceleratedDrawingEnabled(const void* preferences
     return PreferencesFromRef(preferencesRef, __func__)->GetBool(u"AcceleratedDrawingEnabled");
 }
 
-void APS5_VABI WKPreferencesSetAccelerated2DCanvasEnabled(const void*, bool) {
+void APS5_VABI WKPreferencesSetAccelerated2DCanvasEnabled(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"Accelerated2dCanvasEnabled", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetAccelerated2DCanvasEnabled(const void*) {
-    return false;
+bool APS5_VABI WKPreferencesGetAccelerated2DCanvasEnabled(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"Accelerated2dCanvasEnabled", false);
 }
 
 void APS5_VABI WKPreferencesSetCanvasUsesAcceleratedDrawing(const void* preferencesRef, bool flag) {
@@ -1020,11 +1056,11 @@ bool APS5_VABI WKPreferencesGetLazyImageLoadingEnabled(const void* preferencesRe
     return PreferencesFromRef(preferencesRef, __func__)->GetBool(u"LazyImageLoadingEnabled");
 }
 void APS5_VABI WKPreferencesSetTabToLinksEnabled(const void* preferencesRef, bool enabled) {
-    WKPreferencesSetTabsToLinks(preferencesRef, enabled);
+    PreferencesFromRef(preferencesRef, __func__)->Set(TabToLinksKey(), enabled);
 }
 
 bool APS5_VABI WKPreferencesGetTabToLinksEnabled(const void* preferencesRef) {
-    return WKPreferencesGetTabsToLinks(preferencesRef);
+    return PreferencesFromRef(preferencesRef, __func__)->GetBool(TabToLinksKey());
 }
 
 void APS5_VABI WKPreferencesSetDNSPrefetchingEnabled(const void* preferencesRef, bool enabled) {
@@ -1099,11 +1135,12 @@ bool APS5_VABI WKPreferencesGetPageCacheEnabled(const void* preferencesRef) {
     return PreferencesFromRef(preferencesRef, __func__)->GetBool(u"UsesBackForwardCache");
 }
 
-void APS5_VABI WKPreferencesSetPageCacheSupportsPlugins(const void*, bool) {
+void APS5_VABI WKPreferencesSetPageCacheSupportsPlugins(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"BackForwardCacheSupportsPlugins", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetPageCacheSupportsPlugins(const void*) {
-    return false;
+bool APS5_VABI WKPreferencesGetPageCacheSupportsPlugins(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"BackForwardCacheSupportsPlugins", false);
 }
 
 void APS5_VABI WKPreferencesSetDOMPasteAllowed(const void* preferencesRef, bool enabled) {
@@ -1433,25 +1470,28 @@ bool APS5_VABI WKPreferencesGetDiagnosticLoggingEnabled(const void* preferencesR
     return PreferencesFromRef(preferencesRef, __func__)->GetBool(u"DiagnosticLoggingEnabled");
 }
 
-void APS5_VABI WKPreferencesSetAsynchronousPluginInitializationEnabled(const void*, bool) {
+void APS5_VABI WKPreferencesSetAsynchronousPluginInitializationEnabled(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"AsynchronousPluginInitializationEnabled", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetAsynchronousPluginInitializationEnabled(const void*) {
-    return false;
+bool APS5_VABI WKPreferencesGetAsynchronousPluginInitializationEnabled(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"AsynchronousPluginInitializationEnabled", false);
 }
 
-void APS5_VABI WKPreferencesSetAsynchronousPluginInitializationEnabledForAllPlugins(const void*, bool) {
+void APS5_VABI WKPreferencesSetAsynchronousPluginInitializationEnabledForAllPlugins(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"AsynchronousPluginInitializationEnabledForAllPlugins", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetAsynchronousPluginInitializationEnabledForAllPlugins(const void*) {
-    return false;
+bool APS5_VABI WKPreferencesGetAsynchronousPluginInitializationEnabledForAllPlugins(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"AsynchronousPluginInitializationEnabledForAllPlugins", false);
 }
 
-void APS5_VABI WKPreferencesSetArtificialPluginInitializationDelayEnabled(const void*, bool) {
+void APS5_VABI WKPreferencesSetArtificialPluginInitializationDelayEnabled(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"ArtificialPluginInitializationDelayEnabled", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetArtificialPluginInitializationDelayEnabled(const void*) {
-    return false;
+bool APS5_VABI WKPreferencesGetArtificialPluginInitializationDelayEnabled(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"ArtificialPluginInitializationDelayEnabled", false);
 }
 
 void APS5_VABI WKPreferencesSetInteractiveFormValidationEnabled(const void* preferencesRef, bool enabled) {
@@ -1463,46 +1503,51 @@ bool APS5_VABI WKPreferencesGetInteractiveFormValidationEnabled(const void* pref
 }
 
 void APS5_VABI WKPreferencesSetScrollingPerformanceLoggingEnabled(const void* preferencesRef, bool enabled) {
-    PreferencesFromRef(preferencesRef, __func__)->Set(u"ScrollingPerformanceTestingEnabled", enabled);
+    PreferencesFromRef(preferencesRef, __func__)->Set(ScrollingPerformanceKey(), enabled);
 }
 
 bool APS5_VABI WKPreferencesGetScrollingPerformanceLoggingEnabled(const void* preferencesRef) {
-    return PreferencesFromRef(preferencesRef, __func__)->GetBool(u"ScrollingPerformanceTestingEnabled");
+    return PreferencesFromRef(preferencesRef, __func__)->GetBool(ScrollingPerformanceKey());
 }
 
-void APS5_VABI WKPreferencesSetPlugInSnapshottingEnabled(const void*, bool) {
+void APS5_VABI WKPreferencesSetPlugInSnapshottingEnabled(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"PlugInSnapshottingEnabled", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetPlugInSnapshottingEnabled(const void*) {
-    return false;
+bool APS5_VABI WKPreferencesGetPlugInSnapshottingEnabled(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"PlugInSnapshottingEnabled", false);
 }
 
-void APS5_VABI WKPreferencesSetPluginSandboxProfilesEnabledForAllPlugins(const void*, bool) {
+void APS5_VABI WKPreferencesSetPluginSandboxProfilesEnabledForAllPlugins(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"ExperimentalPlugInSandboxProfilesEnabled", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetPluginSandboxProfilesEnabledForAllPlugins(const void*) {
-    return false;
+bool APS5_VABI WKPreferencesGetPluginSandboxProfilesEnabledForAllPlugins(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"ExperimentalPlugInSandboxProfilesEnabled", false);
 }
 
-void APS5_VABI WKPreferencesSetSnapshotAllPlugIns(const void*, bool) {
+void APS5_VABI WKPreferencesSetSnapshotAllPlugIns(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"SnapshotAllPlugIns", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetSnapshotAllPlugIns(const void*) {
-    return false;
+bool APS5_VABI WKPreferencesGetSnapshotAllPlugIns(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"SnapshotAllPlugIns", false);
 }
 
-void APS5_VABI WKPreferencesSetAutostartOriginPlugInSnapshottingEnabled(const void*, bool) {
+void APS5_VABI WKPreferencesSetAutostartOriginPlugInSnapshottingEnabled(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"AutostartOriginPlugInSnapshottingEnabled", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetAutostartOriginPlugInSnapshottingEnabled(const void*) {
-    return false;
+bool APS5_VABI WKPreferencesGetAutostartOriginPlugInSnapshottingEnabled(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"AutostartOriginPlugInSnapshottingEnabled", false);
 }
 
-void APS5_VABI WKPreferencesSetPrimaryPlugInSnapshotDetectionEnabled(const void*, bool) {
+void APS5_VABI WKPreferencesSetPrimaryPlugInSnapshotDetectionEnabled(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"PrimaryPlugInSnapshotDetectionEnabled", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetPrimaryPlugInSnapshotDetectionEnabled(const void*) {
-    return false;
+bool APS5_VABI WKPreferencesGetPrimaryPlugInSnapshotDetectionEnabled(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"PrimaryPlugInSnapshotDetectionEnabled", false);
 }
 
 void APS5_VABI WKPreferencesSetPDFPluginEnabled(const void* preferencesRef, bool enabled) {
@@ -2251,60 +2296,68 @@ bool APS5_VABI WKPreferencesGetHixie76WebSocketProtocolEnabled(const void*) {
     return false;
 }
 
-void APS5_VABI WKPreferencesSetFetchAPIEnabled(const void*, bool) {
+void APS5_VABI WKPreferencesSetFetchAPIEnabled(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"FetchAPIEnabled", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetFetchAPIEnabled(const void*) {
-    return true;
+bool APS5_VABI WKPreferencesGetFetchAPIEnabled(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"FetchAPIEnabled", true);
 }
 
-void APS5_VABI WKPreferencesSetIsSecureContextAttributeEnabled(const void*, bool) {
+void APS5_VABI WKPreferencesSetIsSecureContextAttributeEnabled(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"IsSecureContextAttributeEnabled", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetIsSecureContextAttributeEnabled(const void*) {
-    return true;
+bool APS5_VABI WKPreferencesGetIsSecureContextAttributeEnabled(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"IsSecureContextAttributeEnabled", true);
 }
 
-void APS5_VABI WKPreferencesSetUserTimingEnabled(const void*, bool) {
+void APS5_VABI WKPreferencesSetUserTimingEnabled(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"UserTimingEnabled", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetUserTimingEnabled(const void*) {
-    return true;
+bool APS5_VABI WKPreferencesGetUserTimingEnabled(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"UserTimingEnabled", true);
 }
 
-void APS5_VABI WKPreferencesSetResourceTimingEnabled(const void*, bool) {
+void APS5_VABI WKPreferencesSetResourceTimingEnabled(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"ResourceTimingEnabled", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetResourceTimingEnabled(const void*) {
-    return true;
+bool APS5_VABI WKPreferencesGetResourceTimingEnabled(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"ResourceTimingEnabled", true);
 }
 
-void APS5_VABI WKPreferencesSetCrossOriginResourcePolicyEnabled(const void*, bool) {
+void APS5_VABI WKPreferencesSetCrossOriginResourcePolicyEnabled(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"CrossOriginResourcePolicyEnabled", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetCrossOriginResourcePolicyEnabled(const void*) {
-    return true;
+bool APS5_VABI WKPreferencesGetCrossOriginResourcePolicyEnabled(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"CrossOriginResourcePolicyEnabled", true);
 }
 
-void APS5_VABI WKPreferencesSetSubpixelCSSOMElementMetricsEnabled(const void*, bool) {
+void APS5_VABI WKPreferencesSetSubpixelCSSOMElementMetricsEnabled(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"SubpixelCSSOMElementMetricsEnabled", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetSubpixelCSSOMElementMetricsEnabled(const void*) {
-    return false;
+bool APS5_VABI WKPreferencesGetSubpixelCSSOMElementMetricsEnabled(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"SubpixelCSSOMElementMetricsEnabled", false);
 }
 
-void APS5_VABI WKPreferencesSetWebSQLDisabled(const void*, bool) {
+void APS5_VABI WKPreferencesSetWebSQLDisabled(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"WebSQLDisabled", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetWebSQLDisabled(const void*) {
-    return true;
+bool APS5_VABI WKPreferencesGetWebSQLDisabled(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"WebSQLDisabled", true);
 }
 
-void APS5_VABI WKPreferencesSetXSSAuditorEnabled(const void*, bool) {
+void APS5_VABI WKPreferencesSetXSSAuditorEnabled(const void* preferencesRef, bool enabled) {
+    SetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"XSSAuditorEnabled", enabled);
 }
 
-bool APS5_VABI WKPreferencesGetXSSAuditorEnabled(const void*) {
-    return false;
+bool APS5_VABI WKPreferencesGetXSSAuditorEnabled(const void* preferencesRef) {
+    return GetBefore(NKWebKit::WebKitVersion::V613, preferencesRef, __func__, u"XSSAuditorEnabled", false);
 }
 
 void APS5_VABI WKPreferencesSetJavaEnabled(const void* preferencesRef, bool enabled) {
