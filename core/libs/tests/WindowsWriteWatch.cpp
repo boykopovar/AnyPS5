@@ -1246,6 +1246,28 @@ void CheckKnownZeroReadsBesideZeroPages() {
     VirtualFree(memory, 0, MEM_RELEASE);
 }
 
+void CheckKnownZeroReadsFarFromZeroPagesSkipTheLock() {
+    constexpr std::size_t apart = std::size_t{4} << 30;
+    auto& mappings = Mappings::Get();
+    auto* memory = static_cast<unsigned char*>(mappings.Reserve(nullptr, apart + Bytes));
+    Require(memory != nullptr, "known zero far reservation failed");
+    auto* other = memory + apart;
+    mappings.Commit(memory, Bytes, PAGE_READWRITE, Bytes, true);
+    mappings.Commit(other, Bytes, PAGE_READWRITE, Bytes, true);
+    for (std::size_t at = 0; at < Bytes; at += Small) static_cast<volatile unsigned char*>(memory)[at] = 1;
+    Require(KnownZeroPages(memory, Bytes).empty(), "written pages stayed known zero");
+    const auto before = Mappings::KnownZeroLocks();
+    Require(KnownZeroPages(memory, Bytes).empty() && KnownZeroPages(memory + Small + 16, 8).empty(), "a second read of written pages reported a zero page");
+    Require(Mappings::KnownZeroLocks() == before, "a read of written pages took the lock for known zero pages 4 GiB away");
+    Require(KnownZeroPages(other, Bytes) == PagesBelow(Bytes / Small), "the pages 4 GiB away are no longer known zero");
+    Require(Mappings::KnownZeroLocks() != before, "a read of known zero pages did not check them under the lock");
+    mappings.Reset(memory, Bytes);
+    mappings.Reset(other, Bytes);
+    Require(KnownZeroPages(other, Bytes).empty(), "a reset range stayed known zero");
+    Require(VirtualFree(memory, apart + Bytes, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) != 0, "the far reservation was not coalesced");
+    VirtualFree(memory, 0, MEM_RELEASE);
+}
+
 void CheckKnownZeroResident() {
     constexpr std::size_t Large = 0x40000;
     auto& mappings = Mappings::Get();
@@ -1700,6 +1722,7 @@ int main(int argc, char** argv) {
         CheckCommitResetsEveryPageOfARunView();
         CheckKnownZeroPrivate();
         CheckKnownZeroReadsBesideZeroPages();
+        CheckKnownZeroReadsFarFromZeroPagesSkipTheLock();
         CheckKnownZeroResident();
         CheckKnownZeroShared();
         CheckKnownZeroFirstReads();
