@@ -44,6 +44,7 @@ RULES = {
     "debt-length": ("warning", "CONTRIBUTING.md#documentation", "Technical debt entry over 1000 characters: state the gap first (what differs from the console, what is unverified, what throws) and keep only the behaviour it needs"),
     "debt-labels": ("warning", "docs/dev/TechnicalDebt.md", "Unknown label in a technical debt entry's Labels: trailer, which ends the entry; the labels are console, firmware, gpu, title, code, no-test, tested, windows, macos and linux"),
     "debt-fragment": ("error", "docs/dev/TechnicalDebt.md#fragments", "A debt fragment in docs/dev/debt/changes/ must apply: each '## change' or '## remove' names text that occurs in exactly one entry of its '# <library>' file, and no other fragment changes the same entry; check with python3 tools/debt_fold.py --check"),
+    "debt-stale": ("warning", "docs/dev/TechnicalDebt.md#fragments", "A pending debt fragment replaces an entry that changed after the fragment was written: read both and correct the fragment"),
 }
 
 CPP = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp"}
@@ -728,6 +729,13 @@ class Check:
                         for label in debt_labels(entry):
                             if label not in known:
                                 self.report("debt-labels", path, operation.line, label)
+        try:
+            findings = debt_fold.stale(git("rev-parse", "--show-toplevel").strip(), self.target, self.head)
+        except debt_fold.HistoryError as error:
+            print(f"did not check for stale debt fragments: {error}", file=sys.stderr)
+            return
+        for operation, file, fragment, commit in findings:
+            self.report("debt-stale", operation.fragment, operation.line, debt_fold.stale_detail(file, fragment, commit))
 
     def workflows(self):
         for path in sorted(self.status):
