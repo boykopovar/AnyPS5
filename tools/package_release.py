@@ -322,15 +322,21 @@ def release_link_targets(revision):
     git = ["git", "-C", str(ROOT)]
     tree = subprocess.check_output([*git, "ls-tree", "-rzt", revision], encoding="utf-8")
     directories = {"."}
+    files = set()
     commits = {}
     for item in tree.split("\0"):
-        if item.startswith("040000 tree "):
-            directories.add(item.split("\t", 1)[1])
-        elif item.startswith("160000 commit "):
-            metadata, path = item.split("\t", 1)
+        if not item:
+            continue
+        metadata, path = item.split("\t", 1)
+        mode, kind, _ = metadata.split(" ", 2)
+        if kind == "tree":
+            directories.add(path)
+        elif kind == "blob":
+            files.add(path)
+        elif mode == "160000" and kind == "commit":
             commits[path] = metadata.rsplit(" ", 1)[1]
     if not commits:
-        return directories, {}
+        return directories, files, {}
     config = subprocess.check_output(
         [*git, "config", "--blob", f"{revision}:.gitmodules", "--no-includes", "--null", "--list"]
     ).decode("utf-8")
@@ -340,7 +346,7 @@ def release_link_targets(revision):
         if name.startswith("submodule.") and name.endswith(".path") and path in commits:
             url = values[name.removesuffix(".path") + ".url"].removesuffix(".git")
             links[path] = f"{url}/tree/{commits[path]}" if url.startswith("https://github.com/") else url
-    return directories, links
+    return directories, files, links
 
 
 def release_link_destinations(text, masked):
@@ -366,7 +372,7 @@ def release_link_destinations(text, masked):
                 break
 
 
-def release_document(document, repository, revision, directories, submodule_links):
+def release_document(document, repository, revision, directories, submodule_links, tracked_paths=None, missing_links=None):
     from check_conventions import BACKSLASH_ESCAPE, link_syntax
 
     text = document.read_bytes().decode("utf-8")
@@ -395,6 +401,9 @@ def release_document(document, repository, revision, directories, submodule_link
             absolute = urlunsplit((upstream.scheme, upstream.netloc, upstream_path, url.query, url.fragment))
         else:
             name = location.as_posix()
+            if tracked_paths is not None and name not in tracked_paths:
+                line_number = len(re.findall(r"\r\n|\r|\n", text[:start])) + 1
+                missing_links.append((document, line_number, name))
             route = "tree" if name in directories else "blob"
             absolute = urlunsplit(("https", "github.com", f"/{repository}/{route}/{revision}/{quote(name)}", url.query, url.fragment))
         parts.extend((text[cursor:start], f"<{absolute}>" if angle else absolute))
@@ -403,7 +412,9 @@ def release_document(document, repository, revision, directories, submodule_link
     return "".join(parts).encode("utf-8")
 
 
-def collect_docs(source, output, revision=None):
+def collect_docs(source, output, revision=None, *, audit_links=False):
+    if audit_links and revision is None:
+        raise ValueError("Release guide link audit requires a revision")
     if revision is not None:
         repository = os.environ.get("GITHUB_REPOSITORY", "boykopovar/AnyPS5")
         if not re.fullmatch(r"[0-9a-f]{40}", revision):
@@ -419,7 +430,7 @@ def collect_docs(source, output, revision=None):
         if checkout != revision:
             raise ValueError("Documentation release revision must match the checkout's HEAD")
         try:
-            directories, submodule_links = release_link_targets(revision)
+            directories, files, submodule_links = release_link_targets(revision)
         except subprocess.CalledProcessError as error:
             raise ValueError(f"Cannot read release link targets at {revision}: {error}") from error
     if not source.is_dir():
@@ -439,6 +450,21 @@ def collect_docs(source, output, revision=None):
             members.add(member.casefold())
             guide = "USAGE" if document.name == "run-report.md" else document.stem
             archives.setdefault(f"{guide}.translations.zip", []).append((member, document))
+    rendered_documents = {}
+    if audit_links:
+        tracked_paths = directories | files | set(submodule_links)
+        missing_links = []
+        audit_documents = [*documents, *(document for entries in archives.values() for _, document in entries)]
+        for document in dict.fromkeys(audit_documents):
+            rendered_documents[document] = release_document(
+                document, repository, revision, directories, submodule_links, tracked_paths, missing_links
+            )
+        if missing_links:
+            details = "\n".join(
+                f"{document.relative_to(ROOT).as_posix()}:{line}: missing tracked path {path}"
+                for document, line, path in missing_links
+            )
+            raise RuntimeError(f"Unresolved local paths in release documentation:\n{details}")
     assets = [document.name for document in documents] + list(archives)
     names = {file.name.casefold() for file in output.iterdir()} if output.exists() else set()
     for name in assets:
@@ -452,6 +478,9 @@ def collect_docs(source, output, revision=None):
             target = staging / document.name
             if revision is None:
                 shutil.copy2(document, target)
+            elif audit_links:
+                target.write_bytes(rendered_documents[document])
+                shutil.copystat(document, target)
             else:
                 target.write_bytes(release_document(document, repository, revision, directories, submodule_links))
                 shutil.copystat(document, target)
@@ -459,7 +488,12 @@ def collect_docs(source, output, revision=None):
         for name, entries in archives.items():
             with zipfile.ZipFile(staging / name, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
                 for member, document in entries:
-                    content = document.read_bytes() if revision is None else release_document(document, repository, revision, directories, submodule_links)
+                    if revision is None:
+                        content = document.read_bytes()
+                    elif audit_links:
+                        content = rendered_documents[document]
+                    else:
+                        content = release_document(document, repository, revision, directories, submodule_links)
                     archive.writestr(dated_zip_info(member, epoch or 0), content)
         try:
             for name in assets:
@@ -519,6 +553,7 @@ def main(argv=None):
     parser.add_argument("--docs", type=Path,
                         help="collect Markdown files from this directory. docs/user also includes the root README and translation archives. With --revision, use a clean checkout of "
                         "that commit and set GITHUB_REPOSITORY to its GitHub repository when packaging a fork")
+    parser.add_argument("--audit-links", action="store_true", help="with --docs and --revision, reject local guide links absent from the pinned revision")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
@@ -526,12 +561,14 @@ def main(argv=None):
         if args.docs is not None:
             if args.platform is not None or args.build is not None or args.version is not None:
                 parser.error("--docs cannot be combined with --platform, --build or --version")
-            collect_docs(resolve_release_path(args.docs), output, args.revision)
+            collect_docs(resolve_release_path(args.docs), output, args.revision, audit_links=args.audit_links)
         elif args.platform == "headers":
-            if args.version is None or args.build is not None or args.revision is not None:
-                parser.error("--platform headers requires --version and does not accept --build or --revision")
+            if args.version is None or args.build is not None or args.revision is not None or args.audit_links:
+                parser.error("--platform headers requires --version and does not accept --build, --revision or --audit-links")
             package_headers.package(ROOT, output, args.version)
         else:
+            if args.audit_links:
+                parser.error("--audit-links requires --docs and --revision")
             if args.platform is None or args.build is None or args.version is None:
                 parser.error("--platform, --build and --version are required when --docs is not specified")
             build = resolve_release_path(args.build)

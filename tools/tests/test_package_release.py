@@ -2761,6 +2761,44 @@ class ReleaseMainTests(unittest.TestCase):
             actual = (output / "guide.md").read_text(encoding="utf-8").splitlines(keepends=True)
             self.assertEqual(actual, expected)
 
+    def test_release_guide_link_audit_reports_missing_path_without_partial_publish(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            docs = root / "docs/user"
+            docs.mkdir(parents=True)
+            (root / "README.md").write_text("# Project\n", encoding="utf-8")
+            (docs / "usage.md").write_text("# Usage\n", encoding="utf-8")
+            (docs / "guide.md").write_text(
+                "[Usage](usage.md)\n[Missing](missing.md)\n[External](https://example.com)\n",
+                encoding="utf-8",
+            )
+            git = ["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+            subprocess.run([*git, "init", "--quiet"], check=True)
+            subprocess.run([*git, "add", "."], check=True)
+            subprocess.run([*git, "commit", "--quiet", "-m", "release guides"], check=True)
+            revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+            with patch.object(package_release, "ROOT", root):
+                default_output = root / "default-assets"
+                package_release.collect_docs(docs, default_output, revision)
+                default_guide = (default_output / "guide.md").read_text(encoding="utf-8")
+                self.assertIn(f"/blob/{revision}/docs/user/missing.md", default_guide)
+                self.assertIn("https://example.com", default_guide)
+
+                output = root / "audited-assets"
+                output.mkdir()
+                existing = output / "existing.zip"
+                existing.write_bytes(b"existing asset")
+                stderr = io.StringIO()
+                with patch.dict(os.environ, {"GITHUB_REPOSITORY": "owner/repo"}), \
+                     contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
+                    package_release.main(["--docs", str(docs), "--output", str(output), "--revision", revision,
+                                          "--audit-links"])
+                self.assertEqual(error.exception.code, 2)
+                self.assertRegex(stderr.getvalue(), r"docs/user/guide\.md:2: missing tracked path docs/user/missing\.md")
+                self.assertEqual({path.name: path.read_bytes() for path in output.iterdir()},
+                                 {"existing.zip": b"existing asset"})
+                self.assertFalse(list(output.glob(".docs-*")))
+
     def test_release_docs_rejects_revision_from_another_checkout_commit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
