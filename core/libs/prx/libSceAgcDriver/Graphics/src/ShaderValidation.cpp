@@ -118,13 +118,18 @@ struct Module {
             Require(input == (stage == Stage::TessellationEvaluation), "invalid tessellation level direction");
             return;
         }
-        if (stage == Stage::Geometry) {
+        if (stage == Stage::Geometry && value == spv::BuiltInClipDistance && input) {
+            const auto signature = Signature(type);
+            Require(signature.size() == 6 && signature.starts_with("f32[") && signature[4] >= '1' && signature[4] <= '8' && signature[5] == ']', "invalid geometry clip distance input");
+            return;
+        }
+        if (stage == Stage::Geometry && value != spv::BuiltInClipDistance) {
             Require(value == spv::BuiltInPosition && Signature(type) == "f32x4" && (input || !position), "unsupported geometry built-in");
             if (!input) position = true;
             return;
         }
         // One gl_ClipDistance array holds the guest clip distances and the recompiler's all-zero position distance.
-        if (!input && ((value == spv::BuiltInClipDistance && (vertex || stage == Stage::TessellationControl || stage == Stage::TessellationEvaluation || stage == Stage::Mesh)) || (value == spv::BuiltInCullDistance && (vertex || stage == Stage::TessellationEvaluation || stage == Stage::Mesh)))) {
+        if (!input && ((value == spv::BuiltInClipDistance && (vertex || stage == Stage::Geometry || stage == Stage::TessellationControl || stage == Stage::TessellationEvaluation || stage == Stage::Mesh)) || (value == spv::BuiltInCullDistance && (vertex || stage == Stage::TessellationEvaluation || stage == Stage::Mesh)))) {
             const auto signature = Signature(type);
             auto& count = value == spv::BuiltInClipDistance ? clipDistances : cullDistances;
             Require(count == 0 && signature.size() == 6 && signature.starts_with("f32[") && signature[4] >= '1' && signature[4] <= '8' && signature[5] == ']', "invalid or duplicate clip or cull distance output");
@@ -194,7 +199,8 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
         Require(binding.role == ShaderRecompiler::DescriptorRole::FaultBuffer && binding.kind == ShaderRecompiler::DescriptorKind::StorageBuffer && binding.descriptorSet == 0 && binding.count == 1 && binding.guestDescriptor.empty() && !binding.readOnly, "invalid rect-list fault buffer contract");
     }
     const auto model = mesh ? spv::ExecutionModelMeshEXT : control ? spv::ExecutionModelTessellationControl : evaluation ? spv::ExecutionModelTessellationEvaluation : geometry ? spv::ExecutionModelGeometry : vertex ? spv::ExecutionModelVertex : spv::ExecutionModelFragment;
-    const std::span<const std::uint32_t> words = overrideWords.empty() ? shader.spirv.Words() : overrideWords;
+    const auto leased = overrideWords.empty() ? shader.spirv.Words() : ShaderRecompiler::SharedSpirv::Lease{};
+    const std::span<const std::uint32_t> words = overrideWords.empty() ? std::span<const std::uint32_t>(leased) : overrideWords;
 
     if (words.size() < 5) Require(false, "SPIR-V header is truncated: " + std::to_string(words.size()) + " words");
     if (words[0] != spv::MagicNumber) Require(false, "invalid SPIR-V magic number: " + std::to_string(words[0]));
@@ -281,7 +287,7 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
                     fragment &&
                     capability == spv::CapabilityStencilExportEXT;
 
-                if ((vertex || control || evaluation || mesh) && (capability == spv::CapabilityClipDistance || capability == spv::CapabilityCullDistance)) {
+                if ((vertex || control || evaluation || geometry || mesh) && (capability == spv::CapabilityClipDistance || capability == spv::CapabilityCullDistance)) {
                     if (!(capability == spv::CapabilityClipDistance ? shaderClipDistance : (vertex || evaluation || mesh) && shaderCullDistance)) {
                         char word[16];
                         std::snprintf(word, sizeof(word), "0x%08x", state.paClVsOutCntl);
@@ -297,7 +303,7 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
                     capability == spv::CapabilityImageQuery ||
                     (mesh && module.viewportOutput && capability == spv::CapabilityMultiViewport) ||
                     (shaderResourceMinLod && capability == spv::CapabilityMinLod) ||
-                    ((vertex || control || evaluation || mesh) && shaderClipDistance && capability == spv::CapabilityClipDistance) ||
+                    ((vertex || control || evaluation || geometry || mesh) && shaderClipDistance && capability == spv::CapabilityClipDistance) ||
                     (vertex && capability == spv::CapabilityDrawParameters) ||
                     (fragment && geometryShader && capability == spv::CapabilityGeometry) ||
                     (fragment && sampleRateShading && capability == spv::CapabilitySampleRateShading) ||
@@ -721,10 +727,10 @@ std::set<std::uint32_t> ValidateShaders(std::span<const CompiledShader> shaders,
         const auto layout = ShaderRecompiler::LayoutBarycentricEmulation(last.fragmentParameters, last.barycentricEmulation, true);
         if (layout.positionsLocation != ShaderRecompiler::BarycentricEmulationLayout::NoLocation) {
             for (std::uint32_t corner = 0; corner < 3u; ++corner) primitiveLocations.push_back(layout.positionsLocation + corner);
-            for (const auto& [guest, relocated] : layout.perVertexLocations) {
-                static_cast<void>(guest);
-                for (std::uint32_t corner = 0; corner < 3u; ++corner) primitiveLocations.push_back(relocated + corner);
-            }
+        }
+        for (const auto& [guest, relocated] : layout.perVertexLocations) {
+            static_cast<void>(guest);
+            for (std::uint32_t corner = 0; corner < 3u; ++corner) primitiveLocations.push_back(relocated + corner);
         }
     }
     Module previous;
