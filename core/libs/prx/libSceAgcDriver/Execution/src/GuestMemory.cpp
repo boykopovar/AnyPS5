@@ -1887,7 +1887,15 @@ struct WriteTracker {
     std::unordered_map<std::uint64_t, std::uint64_t> rewatchStamps;
     std::atomic<bool> anyRewatchStamp{false};
     std::unordered_map<std::uint64_t, std::uint64_t> genuineStamps;
+    std::unordered_map<std::uint64_t, std::uint64_t> unwatchedStamps;
     std::atomic<bool> anyGenuineStamp{false};
+    bool rewatching = false;
+
+    void noteGenuineStore(std::uint64_t block, std::uint64_t stampGeneration) {
+        auto& genuine = (rewatching ? unwatchedStamps : genuineStamps)[block];
+        genuine = std::max(genuine, stampGeneration);
+        anyGenuineStamp.store(true, std::memory_order_release);
+    }
 
     struct CpuPages {
         std::array<std::uint64_t, WritePagesPerBlock> pages{};
@@ -2376,11 +2384,7 @@ void stampWrittenRun(void* context, std::uintptr_t begin, std::uintptr_t end) {
         noteWrittenRun(runs, begin, end, generation);
         for (auto block = tracker.blockOf(begin); block <= tracker.blockOf(end - 1); ++block) {
             tracker.stamp(block, generation, runs.kind);
-            if (runs.kind == StampKind::Cpu) {
-                auto& genuine = tracker.genuineStamps[block];
-                genuine = std::max(genuine, generation);
-                tracker.anyGenuineStamp.store(true, std::memory_order_release);
-            }
+            if (runs.kind == StampKind::Cpu) tracker.noteGenuineStore(block, generation);
         }
     }
 #ifndef _WIN32
@@ -2405,11 +2409,7 @@ void stampWindowRuns(StampRuns& runs) {
             if (!kept) tracker.notePages(tracker.windowPages, page, page + WritePageBytes, generation);
             const auto block = tracker.blockOf(page);
             tracker.stamp(block, generation, kept ? runs.window->held : runs.kind);
-            if (runs.kind == StampKind::Cpu && !kept) {
-                auto& genuine = tracker.genuineStamps[block];
-                genuine = std::max(genuine, generation);
-                tracker.anyGenuineStamp.store(true, std::memory_order_release);
-            }
+            if (runs.kind == StampKind::Cpu && !kept) tracker.noteGenuineStore(block, generation);
         }
     }
 }
@@ -3425,7 +3425,10 @@ void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
             continue;
         }
         GuestArena::GuestArenaCompareWhenShared_nid_no_patch(static_cast<std::uintptr_t>(begin), bytes);
-        if (!walkWrites(tracker, begin, end, StampKind::Cpu) || !tracker.coverage.Restore(begin, bytes)) continue;
+        tracker.rewatching = true;
+        const bool walked = walkWrites(tracker, begin, end, StampKind::Cpu);
+        tracker.rewatching = false;
+        if (!walked || !tracker.coverage.Restore(begin, bytes)) continue;
         clearExplicitUnwatchPages(begin, bytes);
         ++tracker.generation;
         tracker.noteCpuStore(begin, end, tracker.generation);
@@ -3572,7 +3575,7 @@ bool WriteWatched() {
     return tracker.watched;
 }
 
-bool OnlyRewatchedSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+static bool rewatchedSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation, bool acceptUnwatchedStores) {
     if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address || generation == 0) return false;
     auto& tracker = Tracker();
     if (!tracker.anyRewatchStamp.load(std::memory_order_acquire)) return false;
@@ -3583,10 +3586,11 @@ bool OnlyRewatchedSince(std::uint64_t address, std::size_t bytes, std::uint64_t 
     if (tracker.newestUnstampedStamp(address, end) > generation) return false;
     bool rewatched = false;
     for (auto block = tracker.blockOf(address); block <= tracker.blockOf(end - 1); ++block) {
-        if (tracker.anyGenuineStamp.load(std::memory_order_acquire)) {
-            const auto genuine = tracker.genuineStamps.find(block);
-            if (genuine != tracker.genuineStamps.end() && genuine->second > generation) return false;
-        }
+        const auto storedSince = [&](const auto& stamps) {
+            const auto stored = stamps.find(block);
+            return stored != stamps.end() && stored->second > generation;
+        };
+        if (tracker.anyGenuineStamp.load(std::memory_order_acquire) && (storedSince(tracker.genuineStamps) || (!acceptUnwatchedStores && storedSince(tracker.unwatchedStamps)))) return false;
         const auto stamp = tracker.stampOf(block);
         if (stamp <= generation) continue;
         const auto found = tracker.rewatchStamps.find(block);
@@ -3594,6 +3598,14 @@ bool OnlyRewatchedSince(std::uint64_t address, std::size_t bytes, std::uint64_t 
         rewatched = true;
     }
     return rewatched;
+}
+
+bool OnlyRewatchedSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+    return rewatchedSince(address, bytes, generation, false);
+}
+
+bool StoredOnlyUnwatchedSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+    return rewatchedSince(address, bytes, generation, true);
 }
 
 bool Rewatched(std::uint64_t address, std::size_t bytes) {
