@@ -93,6 +93,19 @@ int ReportAccessibilitySetting(int user_id, int32_t* setting, int32_t value) {
  return USER_SERVICE_OK;
 }
 
+int ReportServiceCheckedAccessibilitySetting(int user_id, int32_t* setting, int32_t value) {
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
+ }
+ if (setting == nullptr) {
+  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+ }
+ if (!IsUserLoggedIn(user_id)) {
+  return USER_SERVICE_ERROR_UNKNOWN_USER;
+ }
+ return ReportAccessibilitySetting(user_id, setting, value);
+}
+
 void PopulateInitialLoginEvents() {
  std::lock_guard lock(userMutex);
  eventQueue.clear();
@@ -339,17 +352,7 @@ int APS5_VABI sceUserServiceGetAccessibilityChatTranscription(int user_id, int32
 }
 
 int APS5_VABI sceUserServiceGetAccessibilityKeyremapEnable(std::int32_t userId, std::int32_t* enabled) {
- if (!initialized.load()) {
-  return USER_SERVICE_ERROR_NOT_INITIALIZED;
- }
- if (enabled == nullptr) {
-  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
- }
- if (!IsUserLoggedIn(userId)) {
-  return USER_SERVICE_ERROR_NOT_LOGGED_IN;
- }
- NotImplemented_nid_no_patch(__func__);
- return 0;
+ return ReportServiceCheckedAccessibilitySetting(userId, enabled, 0);
 }
 
 int APS5_VABI sceUserServiceGetAccessibilityPressAndHoldDelay(int user_id, int32_t* press_and_hold_delay) {
@@ -365,17 +368,7 @@ int APS5_VABI sceUserServiceGetAccessibilityVibration(int user_id, int32_t* vibr
 }
 
 int APS5_VABI sceUserServiceGetAccessibilityZoom(std::int32_t userId, std::int32_t* zoom) {
- if (!initialized.load()) {
-  return USER_SERVICE_ERROR_NOT_INITIALIZED;
- }
- if (zoom == nullptr) {
-  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
- }
- if (!IsUserLoggedIn(userId)) {
-  return USER_SERVICE_ERROR_NOT_LOGGED_IN;
- }
- NotImplemented_nid_no_patch(__func__);
- return 0;
+ return ReportServiceCheckedAccessibilitySetting(userId, zoom, 0);
 }
 
 int APS5_VABI sceUserServiceGetAccessibilityZoomEnabled(int user_id, int32_t* zoom_enabled) {
