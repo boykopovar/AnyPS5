@@ -107,6 +107,7 @@ std::int64_t WritevAtEnd(int descriptor, const iovec* iov, int iovcnt);
 std::int64_t TransferInParts(int descriptor, const iovec* iov, int iovcnt, const std::int64_t* offset, bool write);
 #endif
 int TruncateOpenedFile(int descriptor);
+int TruncateLockedOpen(int descriptor);
 }
 
 #endif

@@ -31,6 +31,7 @@ constexpr std::uint8_t Stored = 0xab;
 
 std::atomic<unsigned> resolved{0};
 std::atomic<std::intptr_t> aliasOffset{0};
+std::vector<std::pair<std::uintptr_t, std::size_t>> invalidatedPublications;
 
 void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -436,6 +437,33 @@ void CheckUntrapped() {
     Require(resolved.load() == 0, "untrapped accesses ran the resolver");
 }
 
+void CheckFaultFallback() {
+    Region region(2);
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), region.page), "a read-write page was not trapped");
+    const auto before = resolved.load();
+    Require(GuestWriteWatchHandleFault_nid_postfix(region.Address() + 1, false), "a non-write fault on a read-trapped page was not handled by the read trap");
+    Require(resolved.load() == before + 1, "the read trap fallback did not run the resolver exactly once");
+    Require(Protection(region.base) == (PROT_READ | PROT_WRITE) && region.base[1] == Stored, "the read trap fallback did not restore the page with the resolver's bytes");
+}
+
+void NoteInvalidatedPublication(std::uintptr_t address, std::size_t bytes) {
+    invalidatedPublications.emplace_back(address, bytes);
+}
+
+void CheckPublicationInvalidator() {
+    Region region(2);
+    GuestWriteWatchSetPublicationInvalidator_nid_postfix(&NoteInvalidatedPublication);
+    const auto base = region.Address();
+    Require(GuestWriteWatchBeginPublication_nid_no_patch(base, region.page), "cannot begin a guarded publication");
+    GuestWriteWatchEndPublication_nid_no_patch();
+    std::uintptr_t covered = base;
+    for (const auto& [begin, bytes] : invalidatedPublications) {
+        Require(begin == covered && bytes != 0, "a restored publication run was not reported in order");
+        covered += bytes;
+    }
+    Require(covered == base + region.page, "a restored publication did not report exactly its restored range");
+}
+
 void CheckRemap() {
     Region region(2);
     Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), region.page), "a read-write page was not trapped");
@@ -530,7 +558,7 @@ extern "C" int sem_post(sem_t* semaphore) noexcept {
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected trap, release, protect, host, unknown, unregister, threads, holder, replaced, installed, raised, left, left_repeatedly, left_request, trapped, generation, untrapped or remap");
+        Require(argc == 2, "expected trap, release, protect, host, unknown, unregister, threads, holder, replaced, installed, raised, left, left_repeatedly, left_request, trapped, generation, untrapped, fault-fallback, publication-invalidator or remap");
         if (!GuestWriteWatchAvailable_nid_postfix()) {
             std::puts("the userfaultfd write watch is not available");
             return Skipped;
@@ -572,6 +600,8 @@ int main(int argc, char** argv) {
         else if (mode == "trapped") CheckTrapped();
         else if (mode == "generation") CheckGeneration();
         else if (mode == "untrapped") CheckUntrapped();
+        else if (mode == "fault-fallback") CheckFaultFallback();
+        else if (mode == "publication-invalidator") CheckPublicationInvalidator();
         else if (mode == "remap") CheckRemap();
         else throw std::runtime_error("unknown mode");
         return 0;
