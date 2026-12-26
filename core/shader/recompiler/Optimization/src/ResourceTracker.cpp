@@ -356,6 +356,7 @@ private:
         std::optional<KeyDomain> keyDomain;
         std::vector<IrValue*> heapLive;
         std::vector<IrValue*> heapPlanned;
+        std::vector<const IrValue*> adjustedWords;
         std::vector<IrValue*> heap;
         bool dynamic = false;
     };
@@ -391,7 +392,7 @@ private:
         }
     }
 
-    IrValue* canonicalizeSampleAdjustDword3(IrValue* value) {
+    IrValue* canonicalizeSampleAdjustDword3(IrValue* value, std::vector<const IrValue*>* stripped = nullptr) {
         for (;;) {
             value = value->Resolve();
             if ((possibleU32Bits(value) & ~samplerDword3ReservedMask) == 0u) {
@@ -404,14 +405,24 @@ private:
             IrValue* right = value->Argument(1)->Resolve();
             const bool leftReserved = (possibleU32Bits(left) & ~samplerDword3ReservedMask) == 0u;
             const bool rightReserved = (possibleU32Bits(right) & ~samplerDword3ReservedMask) == 0u;
-            if (leftReserved) {
-                value = right;
-            } else if (rightReserved) {
-                value = left;
-            } else {
+            if (!leftReserved && !rightReserved) {
                 return value;
             }
+            if (stripped != nullptr) {
+                stripped->push_back(value);
+            }
+            value = leftReserved ? right : left;
         }
+    }
+
+    IrValue* tableSamplerDword3(IrValue& handle, IrValue* word, std::vector<const IrValue*>& stripped) {
+        if (word->Resolve()->Opcode() != IrOpcode::BitwiseOr32) return word;
+        const auto onlyAdjusted = std::ranges::all_of(handle.Uses(), [&](const IrValue* use) {
+            if (!ImageOpcodeInfoOf(use->Opcode()).needsSampler || use->ArgumentCount() < 2u || use->Argument(1)->Resolve() != &handle) return false;
+            const auto index = use->Flags<MemoryFlags>().index;
+            return index < m_program.Resources().memoryInfo.size() && (m_program.Resources().memoryInfo[index].imageSampleFlags & RdnaImageSampleFlagAdjust) != 0u;
+        });
+        return onlyAdjusted ? canonicalizeSampleAdjustDword3(word, &stripped) : word;
     }
 
     bool ValidateSource(const DescriptorSource& descriptor, std::uint32_t& badDword) const {
@@ -948,9 +959,22 @@ private:
         FirstLaneOffset baseLane;
         bool laneBase = false;
         bool sharedHeap = true;
+        IrValue* samplerDword3 = sampler && words > 3u ? tableSamplerDword3(handle, handle.Argument(3), plan.adjustedWords) : nullptr;
+        const auto wordAt = [&](std::uint32_t dword) -> IrValue* { return samplerDword3 != nullptr && dword == 3u ? samplerDword3 : handle.Argument(dword); };
+        const auto stripLeaves = [&](std::uint32_t dword, std::vector<IrValue*>& leaves) {
+            if (!sampler || dword != 3u) return;
+            std::vector<IrValue*> stripped;
+            for (IrValue* leaf : leaves) {
+                IrValue* kept = tableSamplerDword3(handle, leaf, plan.adjustedWords);
+                if (std::ranges::find(stripped, kept) == stripped.end()) stripped.push_back(kept);
+            }
+            leaves = std::move(stripped);
+        };
         for (std::uint32_t dword = 0; dword < words; dword++) {
-            IrValue* read = ResolveInvariantPhi(m_program.Resources(), handle.Argument(dword));
+            IrValue* word = wordAt(dword);
+            IrValue* read = ResolveInvariantPhi(m_program.Resources(), word);
             if (read == nullptr) return false;
+            if (sampler && dword == 3u) read = tableSamplerDword3(handle, read, plan.adjustedWords);
             std::uint32_t memoryIndex = 0;
             const MemoryInfo* memory = ScalarReadMemory(*read, memoryIndex);
             const bool addressRead = memory == nullptr && (memory = ScalarAddressMemory(*read, memoryIndex)) != nullptr;
@@ -994,7 +1018,8 @@ private:
             }
             std::vector<IrValue*> leaves;
             std::vector<IrValue*> phis;
-            DwordLeaves(*handle.Argument(dword), leaves, phis);
+            DwordLeaves(*wordAt(dword), leaves, phis);
+            stripLeaves(dword, leaves);
             for (IrValue* leaf : leaves) {
                 std::uint32_t leafIndex = 0;
                 const MemoryInfo* leafMemory = ScalarReadMemory(*leaf, leafIndex);
@@ -1036,12 +1061,13 @@ private:
         };
         for (std::uint32_t dword = 1; dword < words; dword++) {
             std::vector<std::pair<const IrValue*, const IrValue*>> pairs;
-            if (carried ? !CongruentDword(*descriptor, *handle.Argument(dword), dword, pairs) : !ReadAtHandle(*handle.Argument(dword))) {
+            if (carried ? !CongruentDword(*descriptor, *wordAt(dword), dword, pairs) : !ReadAtHandle(*wordAt(dword))) {
                 return false;
             }
             std::vector<IrValue*> leaves;
             std::vector<IrValue*> phis;
-            DwordLeaves(*handle.Argument(dword), leaves, phis);
+            DwordLeaves(*wordAt(dword), leaves, phis);
+            stripLeaves(dword, leaves);
             if (!carried && !std::ranges::all_of(leaves, [&](IrValue* leaf) { return atSharedOffset(*leaf, dword); })) {
                 return false;
             }
@@ -2927,7 +2953,7 @@ private:
             for (std::size_t index = 0; index < plan.reads.size(); index++) {
                 const IrValue* read = plan.reads[index];
                 std::unordered_set<const IrValue*> visited;
-                const bool onlyTables = FeedsOnlyTables(*read, visited, tableFeeds, controls);
+                const bool onlyTables = FeedsOnlyTables(*read, visited, tableFeeds, controls, plan.adjustedWords);
                 if (onlyTables) {
                     for (const IrValue* phi : visited) tableFeeds.emplace(phi, true);
                 }
@@ -3007,14 +3033,15 @@ private:
         }
     }
 
-    bool FeedsOnlyTables(const IrValue& value, std::unordered_set<const IrValue*>& visited, std::unordered_map<const IrValue*, bool>& known, const std::unordered_set<const IrValue*>& controls) const {
+    bool FeedsOnlyTables(const IrValue& value, std::unordered_set<const IrValue*>& visited, std::unordered_map<const IrValue*, bool>& known, const std::unordered_set<const IrValue*>& controls, const std::vector<const IrValue*>& adjustedWords) const {
         if (controls.contains(&value)) return false;
         return std::ranges::all_of(value.Uses(), [&](const IrValue* user) {
             if (FindTableColumn(*user) != nullptr) return true;
+            if (std::ranges::find(adjustedWords, user) != adjustedWords.end()) return FeedsOnlyTables(*user, visited, known, controls, adjustedWords);
             if (!user->IsPhi()) return false;
             if (const auto found = known.find(user); found != known.end()) return found->second;
             if (!visited.insert(user).second) return true;
-            const bool only = FeedsOnlyTables(*user, visited, known, controls);
+            const bool only = FeedsOnlyTables(*user, visited, known, controls, adjustedWords);
             if (!only) known.emplace(user, false);
             return only;
         });
