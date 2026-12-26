@@ -773,7 +773,7 @@ std::vector<std::uint32_t> DepthFragmentShader() {
     return module.Finalize();
 }
 
-std::vector<std::uint32_t> DepthFeedbackFragmentShader(std::uint32_t binding, bool sampling, float constantDepth = 0.0f) {
+std::vector<std::uint32_t> DepthFeedbackFragmentShader(std::uint32_t binding, bool sampling, float constantDepth = 0.0f, bool bufferWrite = false, bool bufferRead = false) {
     ShaderRecompiler::SpirvModule module;
     module.EmitCapability(spv::CapabilityShader);
     module.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
@@ -793,6 +793,19 @@ std::vector<std::uint32_t> DepthFeedbackFragmentShader(std::uint32_t binding, bo
     module.AddAnnotation(spv::OpDecorate, depth, spv::DecorationBuiltIn, spv::BuiltInFragDepth);
     const auto zero = module.Constant(spv::OpConstant, i32, 0u);
     const auto coordinate = module.Constant(spv::OpConstantComposite, v2, zero, zero);
+    const auto u32 = module.Type(spv::OpTypeInt, 32u, 0u);
+    std::uint32_t output = 0u;
+    if (bufferWrite || bufferRead) {
+        const auto values = module.Type(spv::OpTypeRuntimeArray, u32);
+        module.AddAnnotation(spv::OpDecorate, values, spv::DecorationArrayStride, 4u);
+        const auto block = module.Type(spv::OpTypeStruct, values);
+        module.AddAnnotation(spv::OpDecorate, block, spv::DecorationBlock);
+        module.AddAnnotation(spv::OpMemberDecorate, block, 0u, spv::DecorationOffset, 0u);
+        const auto descriptors = module.Type(spv::OpTypeArray, block, module.Constant(spv::OpConstant, u32, 1u));
+        output = module.DefineGlobalVariable(module.Type(spv::OpTypePointer, spv::StorageClassStorageBuffer, descriptors), spv::StorageClassStorageBuffer);
+        module.AddAnnotation(spv::OpDecorate, output, spv::DecorationDescriptorSet, ShaderRecompiler::RuntimeAbi::DescriptorSet);
+        module.AddAnnotation(spv::OpDecorate, output, spv::DecorationBinding, static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::Buffers));
+    }
     const auto main = module.AllocateId();
     module.AddFunction(spv::OpFunction, voidType, main, spv::FunctionControlMaskNone, module.Type(spv::OpTypeFunction, voidType));
     module.AddFunction(spv::OpLabel, module.AllocateId());
@@ -804,6 +817,17 @@ std::vector<std::uint32_t> DepthFeedbackFragmentShader(std::uint32_t binding, bo
         module.AddFunction(spv::OpLoad, imageType, object, element);
         module.AddFunction(spv::OpImageFetch, v4, fetched, object, coordinate, spv::ImageOperandsSampleMask, zero);
         module.AddFunction(spv::OpCompositeExtract, f32, value, fetched, 0u);
+    }
+    if (bufferWrite || bufferRead) {
+        const auto address = module.AllocateId();
+        module.AddFunction(spv::OpAccessChain, module.Type(spv::OpTypePointer, spv::StorageClassStorageBuffer, u32), address, output, zero, zero, zero);
+        if (bufferRead) {
+            const auto loaded = module.AllocateId();
+            value = module.AllocateId();
+            module.AddFunction(spv::OpLoad, u32, loaded, address);
+            module.AddFunction(spv::OpBitcast, f32, value, loaded);
+        }
+        if (bufferWrite) module.AddFunction(spv::OpStore, address, module.Constant(spv::OpConstant, u32, 0x12345678u));
     }
     module.AddFunction(spv::OpStore, depth, value);
     module.AddFunction(spv::OpReturn);
@@ -1865,6 +1889,368 @@ void CheckSingleSampleRead(AgcDriver::VulkanDevice& device, std::uint32_t sample
         TargetRefuses([&] { DepthSurfaceTexture(context, nativeWords, otherFormat, VkComponentMapping{}); }, "native multisample depth sampled identity or format mismatch (T# 0x");
     }
     std::printf("Native depth single-sample reads through the driver samples=%u extent=%ux%u xor=0x%x: guest bytes read as 32-bit float and 8-bit unorm at %ux%u and %ux%u after two draws, owner kept, other multisampled descriptors refused\n", samples, extent.width, extent.height, pipeBankXor, unfolded.width, unfolded.height, extent.width, extent.height);
+}
+
+bool CheckRetiredNativeOverwrite(bool attachment = false) {
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "covered native depth retirement requires Vulkan");
+    const auto context = device->graphicsContext();
+#ifndef _WIN32
+    if (PrepareImportWatch(context) == ImportWatch::Unwatch) {
+        std::puts("skipped, native depth publication requires imports that retain write tracking");
+        return false;
+    }
+#endif
+    constexpr VkExtent2D extent{5u, 3u};
+    constexpr std::uint32_t samples = 4u;
+    const auto bytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, samples));
+    TargetMemory memory(bytes), metadata(65536u);
+    std::memset(memory.Data(), 0x3c, bytes);
+    std::memset(metadata.Data(), 0, 65536u);
+    struct Cleanup {
+        AgcDriver::VulkanDevice& device;
+        ~Cleanup() { device.WaitIdle(); ClearCachedTextures(device.Device()); ClearDepthSurfaces(device.Device()); }
+    } cleanup{*device};
+    DepthTarget depth{memory.Address(), 0u, extent, VK_FORMAT_D32_SFLOAT, 0.0f, 0u, metadata.Address(), false, samples};
+    depth.depthSwizzle = 24u;
+    depth.iterate256 = depth.htilePipeAligned = depth.htileDepthOnly = true;
+    const auto firstView = DepthSurfaceView(context, depth);
+    NoteDepthSurfaceWrite(context, depth);
+    const auto words = DepthSampleWords(depth);
+    const auto resource = DecodeTextureResource(words);
+    auto held = DepthSurfaceTexture(context, words, resource, VkComponentMapping{});
+    Require(held != nullptr, "covered retirement fixture has no held native view");
+    const std::array partial{std::pair{memory.Address(), memory.Address() + bytes / 2u}};
+    if (attachment) RetireDepthSurfaces(context.device, partial[0].first, partial[0].second - partial[0].first);
+    else RetireCoveredDepthSurfaces(context.device, partial, {});
+    Require(DepthSurfaceView(context, depth) == firstView, "partial overwrite coverage discarded native depth");
+    Require(DepthSurfaceHolds(context, resource, held.get()), "partial storage coverage invalidated native sampling");
+    RetireDepthSurfaces(context.device, partial[0].first, partial[0].second - partial[0].first);
+    const std::array full{std::pair{memory.Address(), memory.Address() + bytes}};
+    if (attachment) RetireDepthSurfaces(context.device, full[0].first, full[0].second - full[0].first);
+    else RetireCoveredDepthSurfaces(context.device, full, {});
+    Require(!DepthSurfaceAt(depth.address), "complete overwrite coverage kept native depth attached");
+    std::memset(memory.Data(), 0x5a, bytes);
+    AgcDriver::GuestMemory::MarkWritten(memory.Address(), bytes);
+    RequireNoResidentDepthRead_nid_no_patch(memory.Address(), 1u);
+    AgcDriver::GuestMemory::FlushGpuWrites(memory.Address(), bytes);
+    Require(std::all_of(memory.Data(), memory.Data() + bytes, [](std::byte value) { return value == std::byte{0x5a}; }), "a retired native depth owner published over a complete guest overwrite");
+    std::puts("a retired native depth owner leaves the bytes of a complete guest overwrite in place");
+    return true;
+}
+
+bool CheckPairedBufferOverwrite() {
+    alignas(256) static constexpr std::array<std::uint32_t, 22> code{
+        0xbfa00001u, 0xd7460002u, 0x04011204u, 0xf4040180u, 0xfa000000u, 0x8f6b8904u,
+        0xbf8cc07fu, 0xf4001a83u, 0xfa000000u, 0xbf8cc07fu, 0x7e02026au, 0xd76d0000u,
+        0x0401fe6bu, 0x00000100u, 0xf4080201u, 0xfa000000u, 0xbf8cc07fu, 0xe0702000u,
+        0x80420102u, 0xe0702000u, 0x80420100u, 0xbf810000u};
+    Shader header{};
+    header.file_header = 0x34333231u;
+    header.version = 0x18u;
+    header.header_size = sizeof(Shader);
+    header.shader_size = sizeof(code);
+    header.code = code.data();
+    AgcDriverRegisterShader_nid_postfix(&header);
+    std::unique_lock gpuLock(AgcDriver::GuestMemory::GpuMutex());
+    TargetMemory warmup(65536u, true);
+    const auto context = SubmitDriverHtileClear(warmup.Address(), gpuLock, false);
+#ifndef _WIN32
+    if (PrepareImportWatch(context) == ImportWatch::Unwatch) {
+        std::puts("skipped, native depth publication requires imports that retain write tracking");
+        return false;
+    }
+#endif
+    const auto clear = [&] { ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); };
+    struct Cleanup { decltype(clear)& action; ~Cleanup() { action(); } } cleanup{clear};
+    constexpr VkExtent2D extent{128u, 64u};
+    constexpr std::uint32_t samples = 4u;
+    constexpr std::size_t allocationBytes = 196608u;
+    const auto depthBytes = MultisampledDepthBytes_nid_no_patch(extent, 4u, samples);
+    const auto driverDevice = AgcDriver::DriverDetail::DriverTestAccess::GetDevice();
+    ShaderRecompiler::RecompileResult vertex, pixel;
+    vertex.spirv = DepthVertexShader();
+    vertex.variantId = 1u;
+    pixel.spirv = DepthFeedbackFragmentShader(ShaderRecompiler::RuntimeAbi::FirstImageBinding, false);
+    pixel.variantId = 2u;
+    const std::array<CompiledShader, 2> stages{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0u}, {ShaderRecompiler::ShaderStage::Fragment, &pixel, PixelPushOffset(0u, driverDevice->Target())}}};
+    const auto render = [&](const DepthTarget& depth) {
+        State state{};
+        state.stages = {ShaderPath::Vertex, 0u, 32u, 32u, std::nullopt, std::nullopt};
+        state.depth = depth;
+        state.depthTest = state.depthWrite = true;
+        state.depthCompare = VK_COMPARE_OP_ALWAYS;
+        state.renderExtent = extent;
+        state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        state.viewport = {0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f};
+        state.negativeOneToOne = false;
+        state.scissor = {{0, 0}, extent};
+        state.cullMode = VK_CULL_MODE_NONE;
+        state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        state.samples = samples;
+        driverDevice->Draw(state, {0u, 3u, 0u, 1u, 0u, false}, stages);
+        driverDevice->WaitIdle();
+    };
+    for (const auto wave : {32u, 64u}) for (const auto groups : {1u, 96u}) {
+        TargetMemory memory(1u << 20u, true), control(65536u, true);
+        std::memset(memory.Data() + depthBytes, 0, HtileMetadataBytes(extent));
+        DepthTarget depth{memory.Address(), 0u, extent, VK_FORMAT_D32_SFLOAT, 0.0f, 0u, memory.Address() + depthBytes, false, samples};
+        depth.depthSwizzle = 24u;
+        depth.iterate256 = depth.htilePipeAligned = depth.htileDepthOnly = true;
+        render(depth);
+        Require(DepthSurfaceAt(depth.address), "paired fill fixture has no native depth attachment");
+        const auto words = DepthSampleWords(depth);
+        auto held = DepthSurfaceTexture(context, words, DecodeTextureResource(words), VkComponentMapping{});
+        Require(held != nullptr, "paired fill fixture has no sampled native depth");
+        const std::uint32_t value = 0x5a5a5a5au;
+        std::memcpy(control.Data(), &value, 4u);
+        const auto source = control.Address();
+        std::memcpy(control.Data() + 8u, &source, 8u);
+        const std::array<std::uint32_t, 4> descriptor{static_cast<std::uint32_t>(memory.Address()), static_cast<std::uint32_t>(memory.Address() >> 32u) | (4u << 16u), allocationBytes / 4u, 0x00014204u};
+        std::memcpy(control.Data() + 16u, descriptor.data(), sizeof(descriptor));
+        const auto shader = reinterpret_cast<std::uintptr_t>(code.data());
+        std::vector<std::uint32_t> commands;
+        const auto append = [&](std::vector<std::uint32_t> packet) { commands.insert(commands.end(), packet.begin(), packet.end()); };
+        append(DriverPm4Packet(0x76u, {0x20cu, static_cast<std::uint32_t>(shader >> 8u)}));
+        append(DriverPm4Packet(0x76u, {0x20du, static_cast<std::uint32_t>(shader >> 40u)}));
+        append(DriverPm4Packet(0x76u, {0x207u, 256u, 1u, 1u}));
+        append(DriverPm4Packet(0x76u, {0x213u, (4u << 1u) | 0x80u}));
+        append(DriverPm4Packet(0x76u, {0x240u, static_cast<std::uint32_t>(control.Address() + 8u), static_cast<std::uint32_t>(control.Address() >> 32u), static_cast<std::uint32_t>(control.Address() + 16u), static_cast<std::uint32_t>(control.Address() >> 32u)}));
+        append(DriverPm4Packet(0x15u, {groups, 1u, 1u, 0x41u | (wave == 32u ? 0x8000u : 0u)}));
+        Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0u, {}};
+        std::printf("paired fill wave=%u groups=%u first submission\n", wave, groups);
+        Require(sceAgcDriverSubmitDcb(&packet) == 0, "paired fill submission failed");
+        gpuLock.unlock();
+        try { AgcDriverWaitIdle_nid_postfix(); } catch (...) { gpuLock.lock(); throw; }
+        gpuLock.lock();
+        AgcDriver::GuestMemory::FlushGpuWrites(memory.Address(), allocationBytes);
+        Require(!DepthSurfaceAt(depth.address), "paired complete buffer fill retained obsolete native depth ownership");
+        RequireNoResidentDepthRead_nid_no_patch(depth.address, 1u);
+        RequireNoResidentDepthRead_nid_no_patch(depth.htileAddress, 1u);
+        const auto checkContents = [&] {
+            for (std::size_t offset = 0u; offset < allocationBytes; ++offset) {
+                const auto expected = offset < static_cast<std::size_t>(groups) * 2048u ? std::byte{0x5a} : offset < depthBytes ? std::byte{0} : offset < depthBytes + HtileMetadataBytes(extent) ? static_cast<std::byte>(0xfffc000fu >> (8u * (offset % 4u))) : std::byte{0xa5};
+                Require(memory.Data()[offset] == expected, "native buffer alias lost published or stored bytes at " + std::to_string(offset));
+            }
+            Require(std::all_of(memory.Data() + allocationBytes, memory.Data() + (1u << 20u), [](std::byte byte) { return byte == std::byte{0xa5}; }), "native buffer alias wrote past its descriptor range");
+        };
+        checkContents();
+        std::memset(memory.Data() + depthBytes, 0, HtileMetadataBytes(extent));
+        AgcDriver::GuestMemory::MarkWritten(depth.htileAddress, static_cast<std::size_t>(HtileMetadataBytes(extent)));
+        render(depth);
+        Require(DepthSurfaceAt(depth.address), "cached paired fill has no replacement native depth");
+        auto fresh = DepthSurfaceTexture(context, words, DecodeTextureResource(words), VkComponentMapping{});
+        Require(fresh != nullptr, "cached alias fixture is not sampling-eligible after host import");
+        const auto retiredBefore = AgcDriver::DriverDetail::DrawPipeline::Queue0().Retired();
+        std::printf("paired fill wave=%u groups=%u cached submission\n", wave, groups);
+        Require(sceAgcDriverSubmitDcb(&packet) == 0, "cached paired fill submission failed");
+        gpuLock.unlock();
+        try { AgcDriverWaitIdle_nid_postfix(); } catch (...) { gpuLock.lock(); throw; }
+        gpuLock.lock();
+        AgcDriver::GuestMemory::FlushGpuWrites(memory.Address(), allocationBytes);
+        Require(!DepthSurfaceAt(depth.address), "cached paired fill retained native depth ownership");
+        RequireNoResidentDepthRead_nid_no_patch(depth.address, 1u);
+        RequireNoResidentDepthRead_nid_no_patch(depth.htileAddress, 1u);
+        checkContents();
+        const auto retired = AgcDriver::DriverDetail::DrawPipeline::Queue0().Retired() - retiredBefore;
+        if (const auto* pipeline = std::getenv("APS5_PIPELINE_DISPATCH"); pipeline != nullptr && pipeline[0] != '0') Require(retired != 0u, "paired fill did not exercise a dispatch commit item");
+        std::printf("paired fill wave=%u groups=%u cached submission retired %llu commit items\n", wave, groups, static_cast<unsigned long long>(retired));
+        held.reset();
+        fresh.reset();
+        clear();
+    }
+    std::puts("paired GPU fill overwrites native depth and metadata in wave32 and wave64");
+    return true;
+}
+
+bool CheckCachedDrawPublication() {
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "cached native depth publication requires Vulkan");
+#ifndef _WIN32
+    if (PrepareImportWatch(device->graphicsContext()) == ImportWatch::Unwatch) {
+        std::puts("skipped, native depth publication requires imports that retain write tracking");
+        return false;
+    }
+#endif
+    constexpr VkExtent2D extent{5u, 3u};
+    constexpr std::uint32_t samples = 4u;
+    const auto bytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, samples));
+    TargetMemory memory(1u << 20u, true), otherMemory(1u << 20u);
+    std::memset(memory.Data() + bytes, 0, 65536u);
+    struct Cleanup {
+        AgcDriver::VulkanDevice& device;
+        ~Cleanup() { device.WaitIdle(); ClearCachedTextures(device.Device()); ClearDepthSurfaces(device.Device()); }
+    } cleanup{*device};
+    DepthTarget depth{memory.Address(), 0u, extent, VK_FORMAT_D32_SFLOAT, 0.0f, 0u, memory.Address() + bytes, false, samples};
+    depth.depthSwizzle = 24u;
+    depth.iterate256 = depth.htilePipeAligned = depth.htileDepthOnly = true;
+    State state{};
+    state.stages = {ShaderPath::Vertex, 0u, 32u, 32u, std::nullopt, std::nullopt};
+    state.depth = depth;
+    state.depthTest = state.depthWrite = true;
+    state.depthCompare = VK_COMPARE_OP_ALWAYS;
+    state.renderExtent = extent;
+    state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    state.viewport = {0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f};
+    state.negativeOneToOne = false;
+    state.scissor = {{0, 0}, extent};
+    state.cullMode = VK_CULL_MODE_NONE;
+    state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    state.samples = samples;
+    ShaderRecompiler::RecompileResult vertex, producer, writer;
+    vertex.spirv = DepthVertexShader();
+    vertex.variantId = 1u;
+    constexpr auto binding = ShaderRecompiler::RuntimeAbi::FirstImageBinding;
+    producer.spirv = DepthFeedbackFragmentShader(binding, false);
+    producer.variantId = 2u;
+    writer.spirv = DepthFeedbackFragmentShader(binding, false, 0.0f, true);
+    writer.variantId = 3u;
+    ShaderRecompiler::DescriptorBinding buffer{};
+    buffer.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
+    buffer.role = ShaderRecompiler::DescriptorRole::GuestBuffers;
+    buffer.descriptorSet = ShaderRecompiler::RuntimeAbi::DescriptorSet;
+    buffer.binding = static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::Buffers);
+    buffer.count = 1u;
+    buffer.guestDescriptor = {static_cast<std::uint32_t>(memory.Address()), static_cast<std::uint32_t>(memory.Address() >> 32u) | (4u << 16u), 196608u / 4u, 0x00014204u};
+    buffer.bufferWritten = {true};
+    buffer.bufferRead = {false};
+    writer.bindings.push_back(std::move(buffer));
+    const auto push = PixelPushOffset(0u, device->Target());
+    const std::array<CompiledShader, 2> writing{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0u}, {ShaderRecompiler::ShaderStage::Fragment, &writer, push}}};
+    const std::array<CompiledShader, 2> producing{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0u}, {ShaderRecompiler::ShaderStage::Fragment, &producer, push}}};
+    const AgcDriver::Pm4::DrawParameters draw{0u, 3u, 0u, 1u, 0u, false};
+    auto other = depth;
+    other.address = otherMemory.Address();
+    other.htileAddress = 0u;
+    other.samples = 1u;
+    other.depthSwizzle = 0u;
+    auto onePixel = state;
+    onePixel.depth = other;
+    onePixel.samples = 1u;
+    onePixel.scissor.extent = {1u, 1u};
+    std::shared_ptr<const AgcDriver::DrawRecipe> recipe;
+    device->Draw(onePixel, draw, writing, {}, &recipe);
+    device->WaitIdle();
+    auto resources = recipe != nullptr ? recipe->templateRef.lock() : nullptr;
+    Require(resources != nullptr && resources->Reusable(), "cached draw fixture produced no reusable template");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(resources->Revalidate(writing), "cached draw fixture could not prime its resource proof");
+    }
+    std::memset(memory.Data() + bytes, 0, 65536u);
+    AgcDriver::GuestMemory::MarkWritten(depth.htileAddress, static_cast<std::size_t>(HtileMetadataBytes(extent)));
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    device->Draw(state, draw, producing);
+    device->WaitIdle();
+    Require(DepthSurfaceAt(depth.address), "cached draw fixture produced no native depth owner");
+    const auto sampledWords = DepthSampleWords(depth);
+    auto held = DepthSurfaceTexture(device->graphicsContext(), sampledWords, DecodeTextureResource(sampledWords), VkComponentMapping{});
+    Require(held != nullptr, "cached draw fixture produced no sampling-eligible native depth");
+    {
+        TargetMemory elsewhere(1u << 20u, true);
+        auto movedWriter = writer;
+        movedWriter.bindings.back().guestDescriptor[0] = static_cast<std::uint32_t>(elsewhere.Address());
+        movedWriter.bindings.back().guestDescriptor[1] = static_cast<std::uint32_t>(elsewhere.Address() >> 32u) | (4u << 16u);
+        const std::array<CompiledShader, 2> movedWriting{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0u}, {ShaderRecompiler::ShaderStage::Fragment, &movedWriter, push}}};
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        static_cast<void>(resources->Revalidate(movedWriting));
+        Require(DepthSurfaceAt(depth.address), "a cached draw whose buffer moved retired the native depth at its old address");
+        Require(resources->Revalidate(writing), "publishing native depth invalidated the imported draw buffer");
+    }
+    const auto replay = device->DrawFromRecipe(onePixel, draw, writing, {}, recipe);
+    if (replay == AgcDriver::RecipeOutcome::Rebuild) device->Draw(onePixel, draw, writing);
+    device->WaitIdle();
+    AgcDriver::GuestMemory::FlushGpuWrites(memory.Address(), 4u);
+    std::uint32_t value = 0u;
+    std::memcpy(&value, memory.Data(), sizeof(value));
+    Require(value == 0x12345678u, "cached draw did not store through the published buffer");
+    const MultisampleTextureLayout layout(TextureTileMode::kZ64KBX, 4u, samples, extent.width, extent.height, 1u, 0u);
+    std::size_t lost = 0u;
+    for (std::uint32_t y = 0u; y < extent.height; ++y) for (std::uint32_t x = 0u; x < extent.width; ++x) for (std::uint32_t sample = 0u; sample < samples; ++sample) {
+        const auto offset = static_cast<std::size_t>(layout.Offset(x, y, 0u, sample));
+        std::uint32_t word = 0u;
+        std::memcpy(&word, memory.Data() + offset, sizeof(word));
+        if (offset >= 4u && word != 0u) ++lost;
+    }
+    std::printf("owner resident after the cached draw: %d, depth samples not in guest memory: %zu\n", DepthSurfaceAt(depth.address) ? 1 : 0, lost);
+    Require(lost == 0u, "a cached draw lost published native depth samples");
+    {
+        TargetMemory tailMemory(1u << 20u, true);
+        constexpr std::uint32_t lead = 32u;
+        const auto tail = tailMemory.Address() + 65536u, start = tail - lead;
+        auto reader = writer, raiser = producer;
+        reader.spirv = DepthFeedbackFragmentShader(binding, false, 0.0f, false, true);
+        reader.variantId = 4u;
+        raiser.spirv = DepthFeedbackFragmentShader(binding, false, 0.5f);
+        raiser.variantId = 5u;
+        reader.bindings.back().guestDescriptor = {static_cast<std::uint32_t>(start), static_cast<std::uint32_t>(start >> 32u) | ((lead * 2u) << 16u), 1u, 0x00014204u};
+        reader.bindings.back().bufferWritten = {false};
+        reader.bindings.back().bufferRead = {true};
+        const std::array<CompiledShader, 2> reading{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0u}, {ShaderRecompiler::ShaderStage::Fragment, &reader, push}}};
+        const std::array<CompiledShader, 2> raising{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0u}, {ShaderRecompiler::ShaderStage::Fragment, &raiser, push}}};
+        std::shared_ptr<const AgcDriver::DrawRecipe> readRecipe;
+        TargetMemory resultMemory(1u << 20u, true);
+        std::memset(resultMemory.Data() + bytes, 0, 65536u);
+        auto readState = state;
+        readState.depth->address = resultMemory.Address();
+        readState.depth->htileAddress = resultMemory.Address() + bytes;
+        AgcDriver::GuestMemory::MarkWritten(readState.depth->htileAddress, static_cast<std::size_t>(HtileMetadataBytes(extent)));
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        device->Draw(readState, draw, reading, {}, &readRecipe);
+        device->WaitIdle();
+        const auto readResources = readRecipe != nullptr ? readRecipe->templateRef.lock() : nullptr;
+        Require(readResources != nullptr && readResources->Reusable(), "shortened buffer fixture produced no reusable template");
+        auto tailState = state;
+        tailState.depth->address = tail;
+        tailState.depth->htileAddress = tail + bytes;
+        std::memset(tailMemory.Data() + 65536u + bytes, 0, 65536u);
+        AgcDriver::GuestMemory::MarkWritten(tail + bytes, static_cast<std::size_t>(HtileMetadataBytes(extent)));
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        device->Draw(tailState, draw, raising);
+        device->WaitIdle();
+        Require(DepthSurfaceAt(tail), "shortened buffer fixture produced no native depth owner");
+        const auto stored = [&] {
+            std::uint32_t word = 0u;
+            std::memcpy(&word, tailMemory.Data() + 65536u + static_cast<std::size_t>(layout.Offset(0u, 0u, 0u, 0u)), sizeof(word));
+            return word;
+        };
+        ColorTarget target{};
+        target.address = target.surfaceAddress = tail;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            const auto unpublished = stored();
+            Require(unpublished != std::bit_cast<std::uint32_t>(0.5f), "shortened buffer fixture published its native depth too early");
+            static_cast<void>(readResources->Revalidate(reading, nullptr, &target));
+            Require(DepthSurfaceAt(tail), "a colour target that shortens a cached read-only buffer retired native depth past it");
+            Require(stored() == unpublished, "a cached draw checked a read-only buffer past the colour target that shortens it");
+            static_cast<void>(readResources->Revalidate(reading));
+            Require(stored() == std::bit_cast<std::uint32_t>(0.5f), "a cached draw did not publish native depth under the whole read-only buffer");
+        }
+        std::puts("a colour target that shortens a cached read-only buffer leaves native depth past it alone");
+        raiser.spirv = DepthFeedbackFragmentShader(binding, false, 0.25f);
+        raiser.variantId = 6u;
+        device->Draw(tailState, draw, raising);
+        device->WaitIdle();
+        auto movedReader = reader;
+        movedReader.bindings.back().guestDescriptor[0] = static_cast<std::uint32_t>(tail);
+        movedReader.bindings.back().guestDescriptor[1] = static_cast<std::uint32_t>(tail >> 32u) | ((lead * 2u) << 16u);
+        const std::array<CompiledShader, 2> movedReading{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0u}, {ShaderRecompiler::ShaderStage::Fragment, &movedReader, push}}};
+        const auto movedReplay = device->DrawFromRecipe(readState, draw, movedReading, {}, readRecipe);
+        if (movedReplay == AgcDriver::RecipeOutcome::Rebuild) device->Draw(readState, draw, movedReading);
+        device->WaitIdle();
+        std::uint32_t read = 0u;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            RequireNoResidentDepthRead_nid_no_patch(readState.depth->address, bytes);
+            std::memcpy(&read, resultMemory.Data() + static_cast<std::size_t>(layout.Offset(0u, 0u, 0u, 0u)), sizeof(read));
+        }
+        std::printf("moved read-only buffer over live native depth: recipe %s, guest word %08x, shader read %08x\n", movedReplay == AgcDriver::RecipeOutcome::Recorded ? "recorded" : "rebuilt", stored(), read);
+        Require(stored() == std::bit_cast<std::uint32_t>(0.25f), "a cached draw whose read-only buffer moved onto native depth left its guest bytes stale");
+        Require(read == std::bit_cast<std::uint32_t>(0.25f), "a cached draw whose read-only buffer moved onto native depth read stale bytes");
+    }
+    std::printf("Cached draw proof published native depth; buffer store checked, recipe %s\n", replay == AgcDriver::RecipeOutcome::Recorded ? "recorded" : "rebuilt");
+    return true;
 }
 
 void CheckDepthAttachmentAlias() {
@@ -7116,6 +7502,21 @@ int main(int argc, char** argv) {
             if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) throw;
             std::printf("skipped, no usable Vulkan device: %s\n", error.what());
             return VulkanTestSkipped;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--cached-draw-publication") {
+            const bool checked = CheckCachedDrawPublication();
+            AgcDriver::DriverDetail::DriverTestAccess::Stop();
+            return checked ? 0 : VulkanTestSkipped;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--buffer-publication") {
+            const bool checked = CheckPairedBufferOverwrite();
+            AgcDriver::DriverDetail::DriverTestAccess::Stop();
+            return checked ? 0 : VulkanTestSkipped;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--retired-overwrite") {
+            const bool checked = CheckRetiredNativeOverwrite() && CheckRetiredNativeOverwrite(true);
+            AgcDriver::DriverDetail::DriverTestAccess::Stop();
+            return checked ? 0 : VulkanTestSkipped;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--initial-owner") {
             auto initialContext = device->GetContext();
