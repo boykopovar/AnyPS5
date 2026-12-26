@@ -767,7 +767,7 @@ std::set<std::uint32_t> ValidateShaders(std::span<const CompiledShader> shaders,
         if (location >= attachments) continue;
         const auto color = std::find_if(state.colors.begin(), state.colors.end(), [&](const ColorTarget& target) { return target.exportIndex == location; });
         const bool uintExport = color != state.colors.end() && color->uintExport;
-        const bool packed = color != state.colors.end() && color->packing != ShaderRecompiler::ColorExportPacking::None;
+        const bool packed = color != state.colors.end() && color->packing != ShaderRecompiler::ColorExportPacking::None && !color->blendProxy;
         const bool sintPacked = color != state.colors.end() && color->packing == ShaderRecompiler::ColorExportPacking::Sint;
         Require(color == state.colors.end() || signature == (sintPacked ? "vertex:i32x4" : uintExport || packed ? "vertex:u32x4" : "vertex:f32x4"), sintPacked ? "fragment shader must export int4 colors to its signed integer attachment" : packed ? "fragment shader must export uint4 words to its packed color attachments" : uintExport ? "fragment shader must export uint4 colors to its unsigned integer attachments" : "fragment shader must export float4 colors to its attachments");
         locations.insert(location);
