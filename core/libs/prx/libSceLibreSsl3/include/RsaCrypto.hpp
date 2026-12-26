@@ -10,6 +10,8 @@ namespace LibreSsl3 {
 
 int RsaByteCount_nid_no_patch(const LibreSsl3Rsa* rsa);
 int RsaBitCount_nid_no_patch(const LibreSsl3Rsa* rsa);
+int RsaSecurityBits_nid_no_patch(const LibreSsl3Rsa* rsa);
+int RsaPublicCompare_nid_no_patch(const LibreSsl3Rsa* first, const LibreSsl3Rsa* second);
 int RsaComponentBits_nid_no_patch(const void* component);
 LibreSsl3Bignum* NewRsaBignum_nid_no_patch(const unsigned char* bytes, std::size_t length);
 LibreSsl3Bignum* DuplicateRsaBignum_nid_no_patch(const LibreSsl3Bignum* number);
@@ -26,6 +28,11 @@ int RsaPublicDecrypt_nid_no_patch(int length, const unsigned char* from, unsigne
 
 int RsaPaddingAddNone_nid_no_patch(unsigned char* to, int size, const unsigned char* from, int length);
 int RsaPaddingCheckNone_nid_no_patch(unsigned char* to, int size, const unsigned char* from, int length, int modulusLength);
+int RsaPaddingAddX931_nid_no_patch(unsigned char* to, int size, const unsigned char* from, int length,
+    const char* function);
+int RsaPaddingCheckX931_nid_no_patch(unsigned char* to, int size, const unsigned char* from, int length,
+    int modulusLength);
+int RsaX931HashId_nid_no_patch(int digestType);
 int RsaPaddingAddPkcs1Type1_nid_no_patch(unsigned char* to, int size, const unsigned char* from, int length);
 int RsaPaddingCheckPkcs1Type1_nid_no_patch(unsigned char* to, int size, const unsigned char* from, int length,
     int modulusLength);

@@ -1,0 +1,5 @@
+# libcairo
+
+## change a null region or rectangle, which Cairo dereferences
+
+- [Region.cpp](../../../core/libs/prx/libcairo/Region.cpp) - a null region, which Cairo dereferences, returns 0 from `cairo_region_num_rectangles`; `cairo_region_union_rectangle` and `cairo_region_get_rectangle` fault on a null region and on a rectangle they cannot read or write, as Cairo 1.18.0 ([cairo-region.c](https://gitlab.freedesktop.org/cairo/cairo/-/blob/1.18.0/src/cairo-region.c#L464-L482), [union](https://gitlab.freedesktop.org/cairo/cairo/-/blob/1.18.0/src/cairo-region.c#L692-L711)) does; `cairo_region_union_rectangle` on a region in error returns its status without reading the rectangle. An `nth` outside the region, which Cairo reads past the array for, returns an empty rectangle. Negative sizes and coordinate overflow are not separately validated; pixman can reject an invalid box or wrap its endpoints. A merged box wider or taller than `INT32_MAX` overflows a signed subtraction in `cairo_region_get_rectangle`; the result is undefined. Console behaviour is unmeasured.

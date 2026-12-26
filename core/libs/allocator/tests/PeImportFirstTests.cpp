@@ -210,6 +210,10 @@ int main() {
         put32(outsideFile, SectionOffset + 2 * DescriptorBytes + 12, static_cast<std::uint32_t>(SectionRva + 0x1ff));
         outsideFile.resize(0x300);
         failsWithoutTouchingTheImage("name-past-the-file", outsideFile, "RVA outside the file data");
+        auto rawOffsetPastTheFile = image({"kernel32.dll", "mimalloc-redirect.dll"});
+        put32(rawOffsetPastTheFile, OptionalOffset + 112 + 8, SectionRva + 0x100);
+        put32(rawOffsetPastTheFile, OptionalOffset + OptionalBytes + 20, 0xFFFFFF80u);
+        failsWithoutTouchingTheImage("raw-offset-past-the-file", rawOffsetPastTheFile, "RVA outside the file data");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         std::error_code ignored;

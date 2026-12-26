@@ -2,7 +2,15 @@
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -43,6 +51,16 @@ void RequireInvalidArgument(TAction action, const char* message) {
     } catch (const std::invalid_argument&) {
         return;
     } catch (const std::exception&) {
+    }
+    Require(false, message);
+}
+
+template<typename TAction>
+void RequireFault(TAction action, const char* function, const char* message) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        if (std::strncmp(error.what(), function, std::strlen(function)) == 0 && std::strstr(error.what(), "faults on")) return;
     }
     Require(false, message);
 }
@@ -89,6 +107,8 @@ void Flags() {
     Require(X509_STORE_set_flags_nid_postfix(store, 0x8000000000000000ull) == 1 && store->param->flags == 0x8000000000000000ull, "all 64 flag bits are kept");
     Require(store->param->inheritanceFlags == 0, "inheritance flags are left alone");
     RequireInvalidArgument([] { X509_STORE_set_flags_nid_postfix(nullptr, 1); }, "null store");
+    LibreSslX509 certificate {};
+    RequireFault([&] { X509_STORE_add_cert_nid_postfix(nullptr, &certificate); }, "X509_STORE_add_cert_nid_postfix", "add_cert on a null store");
     auto* param = store->param;
     store->param = nullptr;
     RequireInvalidArgument([&] { X509_STORE_set_flags_nid_postfix(store, 1); }, "store without verify parameters");
@@ -135,6 +155,22 @@ void Unsupported() {
     static_cast<Stack*>(store->objects)->data = nullptr;
     static_cast<Stack*>(store->objects)->num = 1;
     RequireInvalidArgument([&] { X509_STORE_free_nid_postfix(store); }, "null element array");
+    Require(store->references == 1, "a malformed object stack keeps the reference");
+    static_cast<Stack*>(store->objects)->num = 0;
+    X509_STORE_free_nid_postfix(store);
+
+    store = X509_STORE_new_nid_postfix();
+    Require(X509_STORE_add_lookup_nid_postfix(store, X509_LOOKUP_file_nid_postfix()) != nullptr, "a lookup to keep");
+    auto* objects = static_cast<Stack*>(store->objects);
+    LibreSslX509Crl crl {};
+    objects->data[0] = reinterpret_cast<char*>(&crl);
+    objects->num = 1;
+    RequireThrows([&] { X509_STORE_free_nid_postfix(store); }, "a store holding a CRL");
+    Require(store->references == 1 && static_cast<Stack*>(store->lookupMethods)->num == 1,
+        "a refused free keeps the reference and the lookups");
+    objects->data[0] = nullptr;
+    objects->num = 0;
+    X509_STORE_free_nid_postfix(store);
 }
 
 void LookupStack() {
@@ -169,7 +205,91 @@ void AddNullCrl() {
     Require(std::memcmp(before.data(), store, before.size()) == 0, "a null CRL leaves the store unchanged");
     X509_STORE_free_nid_postfix(store);
 
-    RequireThrows([] { X509_STORE_add_crl_nid_postfix(reinterpret_cast<LibreSslX509Store*>(1), reinterpret_cast<void*>(1)); }, "a non-null CRL is unsupported before store access");
+    LibreSslX509Crl crl{};
+    RequireFault([&] { X509_STORE_add_crl_nid_postfix(nullptr, &crl); }, "X509_STORE_add_crl_nid_postfix", "add_crl on a null store");
+}
+
+struct TestCrl {
+    LibreSslX509Name issuer{};
+    LibreSslX509CrlInfo info{};
+    LibreSslX509Crl crl{};
+
+    TestCrl(const char* issuerEncoding, unsigned char hashByte) {
+        issuer.canonEnc = reinterpret_cast<unsigned char*>(const_cast<char*>(issuerEncoding));
+        issuer.canonEnclen = static_cast<int>(std::strlen(issuerEncoding));
+        info.issuer = &issuer;
+        crl.crl = &info;
+        crl.references = 1;
+        std::memset(crl.sha1Hash, hashByte, sizeof(crl.sha1Hash));
+        crl.sha1Hash[sizeof(crl.sha1Hash) - 1] = 0x5a;
+    }
+};
+
+const LibreSslX509Object* StoredObject(const LibreSslX509Store* store, int index) {
+    const auto* objects = static_cast<const Stack*>(store->objects);
+    return reinterpret_cast<const LibreSslX509Object*>(objects->data[index]);
+}
+
+void ReleaseObjects(LibreSslX509Store* store) {
+    auto* objects = static_cast<Stack*>(store->objects);
+    for (int index = 0; index < objects->num; ++index) free_nid_postfix(objects->data[index]);
+    objects->num = 0;
+    X509_STORE_free_nid_postfix(store);
+}
+
+void AddCrl() {
+    ERR_clear_error_nid_postfix();
+    auto* store = X509_STORE_new_nid_postfix();
+    Require(store != nullptr, "allocate a CRL store");
+    TestCrl first("issuer a", 0x11);
+    Require(X509_STORE_add_crl_nid_postfix(store, &first.crl) == 1, "a new CRL is stored");
+    Require(first.crl.references == 2, "the store holds a CRL reference");
+    Require(static_cast<const Stack*>(store->objects)->num == 1, "the store holds one object");
+    Require(StoredObject(store, 0)->type == LibreSslX509LookupCrl && StoredObject(store, 0)->data == &first.crl,
+        "the stored object is the CRL");
+    Require(ERR_peek_error_nid_postfix() == 0, "storing a CRL queues no error");
+
+    constexpr std::uint64_t alreadyStored = std::uint64_t{11} << 24 | std::uint64_t{0xfff} << 12 | 101;
+    Require(X509_STORE_add_crl_nid_postfix(store, &first.crl) == 0, "the same CRL is refused");
+    Require(ERR_get_error_nid_postfix() == alreadyStored && ERR_get_error_nid_postfix() == 0, "a refused CRL queues one error");
+    Require(first.crl.references == 2, "a refused CRL keeps its references");
+
+    TestCrl copy("issuer a", 0x11);
+    Require(X509_STORE_add_crl_nid_postfix(store, &copy.crl) == 0, "a CRL with the same issuer and hash is refused");
+    Require(ERR_get_error_nid_postfix() == alreadyStored, "a duplicate CRL queues the hash table error");
+    Require(copy.crl.references == 1, "a duplicate CRL keeps its references");
+
+    TestCrl newer("issuer a", 0x22);
+    Require(X509_STORE_add_crl_nid_postfix(store, &newer.crl) == 1, "a CRL with another hash from the same issuer is stored");
+    TestCrl other("issuer b", 0x11);
+    Require(X509_STORE_add_crl_nid_postfix(store, &other.crl) == 1, "a CRL with the same hash from another issuer is stored");
+    copy.crl.sha1Hash[0] = 0x12;
+    Require(X509_STORE_add_crl_nid_postfix(store, &copy.crl) == 1, "every hash byte takes part in the match");
+    Require(static_cast<const Stack*>(store->objects)->num == 4, "the store holds four CRLs");
+
+    LibreSslX509Name subject{};
+    subject.canonEnc = reinterpret_cast<unsigned char*>(const_cast<char*>("issuer a"));
+    subject.canonEnclen = 8;
+    unsigned char encoding[] = {0x30, 0x00};
+    LibreSslX509CertInfo certificateInfo{};
+    certificateInfo.subject = &subject;
+    certificateInfo.enc.enc = encoding;
+    certificateInfo.enc.len = sizeof(encoding);
+    LibreSslX509 certificate{};
+    certificate.certificateInfo = &certificateInfo;
+    certificate.references = 1;
+    Require(X509_STORE_add_cert_nid_postfix(store, &certificate) == 1, "a certificate named like a CRL issuer is stored beside it");
+    Require(X509_STORE_add_cert_nid_postfix(store, &certificate) == 0, "the certificate is refused a second time");
+    Require(ERR_get_error_nid_postfix() == alreadyStored, "a duplicate certificate queues the hash table error");
+    Require(certificate.references == 2, "the store holds one certificate reference");
+    Require(ERR_peek_error_nid_postfix() == 0, "no other error is queued");
+
+    TestCrl missing("issuer a", 0x33);
+    missing.crl.crl = nullptr;
+    RequireInvalidArgument([&] { X509_STORE_add_crl_nid_postfix(store, &missing.crl); }, "a CRL without info is rejected");
+    Require(missing.crl.references == 1, "a rejected CRL keeps its references");
+    Require(static_cast<const Stack*>(store->objects)->num == 5, "a rejected CRL is not stored");
+    ReleaseObjects(store);
 }
 
 const char* Host(const LibreSslX509VerifyParam* param, int index) {
@@ -180,6 +300,140 @@ const char* Host(const LibreSslX509VerifyParam* param, int index) {
 int HostCount(const LibreSslX509VerifyParam* param) {
     const auto* hosts = static_cast<const Stack*>(param->id->hosts);
     return hosts ? hosts->num : -1;
+}
+
+template<typename TAction>
+void RequireRejected(TAction action, const char* message) {
+    errno = 71;
+    RequireInvalidArgument(action, message);
+    Require(errno == 71, message);
+}
+
+class FencedPages {
+public:
+    FencedPages() {
+#ifdef _WIN32
+        data = static_cast<unsigned char*>(VirtualAlloc(nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(data != nullptr, "page allocation");
+        DWORD previous = 0;
+        Require(VirtualProtect(data + 4096, 4096, PAGE_NOACCESS, &previous) != 0, "fence protection");
+#else
+        void* mapped = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+        Require(mapped != MAP_FAILED, "page allocation");
+        data = static_cast<unsigned char*>(mapped);
+        Require(mprotect(data + 4096, 4096, PROT_NONE) == 0, "fence protection");
+#endif
+    }
+    ~FencedPages() {
+#ifdef _WIN32
+        VirtualFree(data, 0, MEM_RELEASE);
+#else
+        munmap(data, 8192);
+#endif
+    }
+    template<typename T>
+    T* ReadOnly(const T& value) {
+        std::memcpy(data, &value, sizeof(T));
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(data, 4096, PAGE_READONLY, &previous) != 0, "read-only protection");
+#else
+        Require(mprotect(data, 4096, PROT_READ) == 0, "read-only protection");
+#endif
+        return reinterpret_cast<T*>(data);
+    }
+    char** Tail(std::size_t count) { return reinterpret_cast<char**>(data + 4096) - count; }
+
+private:
+    unsigned char* data = nullptr;
+};
+
+void GuestPointers() {
+    auto* unmappedStore = reinterpret_cast<LibreSslX509Store*>(0x10);
+    auto* unmappedParam = reinterpret_cast<LibreSslX509VerifyParam*>(0x10);
+    auto* unmappedCert = reinterpret_cast<LibreSslX509*>(0x10);
+    auto* unmappedCrl = reinterpret_cast<LibreSslX509Crl*>(0x10);
+    auto* method = X509_LOOKUP_file_nid_postfix();
+    RequireRejected([&] { X509_STORE_set_flags_nid_postfix(unmappedStore, 1); }, "flags on an unmapped store");
+    RequireRejected([&] { X509_STORE_add_lookup_nid_postfix(unmappedStore, method); }, "lookup on an unmapped store");
+    RequireRejected([&] { X509_STORE_add_cert_nid_postfix(unmappedStore, unmappedCert); }, "add_cert on an unmapped store");
+    RequireRejected([&] { X509_STORE_add_crl_nid_postfix(unmappedStore, unmappedCrl); }, "add_crl on an unmapped store");
+    RequireRejected([&] { X509_VERIFY_PARAM_set1_host_nid_postfix(unmappedParam, "a", 0); }, "host on unmapped verify parameters");
+
+    auto* store = X509_STORE_new_nid_postfix();
+    RequireRejected([&] { X509_STORE_add_cert_nid_postfix(store, unmappedCert); }, "add_cert with an unmapped certificate");
+    {
+        LibreSslX509 cert {};
+        cert.references = 1;
+        FencedPages pages;
+        LibreSslX509* readOnlyCert = pages.ReadOnly(cert);
+        RequireRejected([&] { X509_STORE_add_cert_nid_postfix(store, readOnlyCert); }, "add_cert with a read-only certificate");
+        Require(readOnlyCert->references == 1, "rejected add_cert leaves read-only certificate unchanged");
+    }
+    RequireRejected([&] { X509_STORE_add_crl_nid_postfix(store, unmappedCrl); }, "add_crl with an unmapped CRL");
+    {
+        LibreSslX509Crl crl {};
+        crl.references = 1;
+        FencedPages pages;
+        LibreSslX509Crl* readOnlyCrl = pages.ReadOnly(crl);
+        RequireRejected([&] { X509_STORE_add_crl_nid_postfix(store, readOnlyCrl); }, "add_crl with a read-only CRL");
+        Require(readOnlyCrl->references == 1, "rejected add_crl leaves read-only CRL unchanged");
+    }
+    auto* param = store->param;
+    store->param = unmappedParam;
+    RequireRejected([&] { X509_STORE_set_flags_nid_postfix(store, 1); }, "flags with unmapped verify parameters");
+    store->param = param;
+    {
+        FencedPages pages;
+        store->param = pages.ReadOnly(*param);
+        RequireRejected([&] { X509_STORE_set_flags_nid_postfix(store, 0x100); }, "flags on read-only verify parameters");
+        Require(store->param->flags == param->flags, "rejected flags leave the parameters unchanged");
+        store->param = param;
+    }
+
+    auto* lookups = static_cast<Stack*>(store->lookupMethods);
+    store->lookupMethods = reinterpret_cast<void*>(0x10);
+    RequireRejected([&] { X509_STORE_add_lookup_nid_postfix(store, method); }, "an unmapped lookup stack");
+    store->lookupMethods = lookups;
+    char** const elements = lookups->data;
+    lookups->num = 1;
+    lookups->data = reinterpret_cast<char**>(0x10);
+    RequireRejected([&] { X509_STORE_add_lookup_nid_postfix(store, method); }, "an unmapped lookup array");
+    lookups->data = elements;
+    elements[0] = reinterpret_cast<char*>(0x10);
+    RequireRejected([&] { X509_STORE_add_lookup_nid_postfix(store, method); }, "an unmapped listed lookup");
+    LibreSslX509Lookup other {};
+    {
+        FencedPages pages;
+        char** tail = pages.Tail(2);
+        tail[0] = tail[1] = reinterpret_cast<char*>(&other);
+        lookups->data = tail;
+        for (int count : {3, 4096, 0x7fffffff}) {
+            lookups->num = count;
+            RequireRejected([&] { X509_STORE_add_lookup_nid_postfix(store, method); }, "a lookup count past the array");
+        }
+        lookups->num = 2;
+        other.method = method;
+        Require(X509_STORE_add_lookup_nid_postfix(store, method) == &other, "a lookup at the end of the array is found");
+    }
+    elements[0] = nullptr;
+    lookups->data = elements;
+    lookups->num = 0;
+    RequireRejected([&] { X509_STORE_add_lookup_nid_postfix(store, reinterpret_cast<LibreSslX509LookupMethod*>(0x10)); }, "an unmapped lookup method");
+
+    Require(X509_VERIFY_PARAM_set1_host_nid_postfix(param, "kept.example", 0) == 1, "a name before rejected identities");
+    auto* id = param->id;
+    param->id = reinterpret_cast<LibreSslX509VerifyParamId*>(0x10);
+    RequireRejected([&] { X509_VERIFY_PARAM_set1_host_nid_postfix(param, "a", 0); }, "an unmapped identity");
+    {
+        FencedPages pages;
+        param->id = pages.ReadOnly(*id);
+        RequireRejected([&] { X509_VERIFY_PARAM_set1_host_nid_postfix(param, "a", 0); }, "a read-only identity");
+        RequireRejected([&] { X509_VERIFY_PARAM_set1_host_nid_postfix(param, nullptr, 0); }, "clearing a read-only identity");
+        param->id = id;
+    }
+    Require(HostCount(param) == 1 && std::strcmp(Host(param, 0), "kept.example") == 0, "rejected identities keep the list");
+    X509_STORE_free_nid_postfix(store);
 }
 
 void Hosts() {
@@ -201,6 +455,22 @@ void Hosts() {
     Require(X509_VERIFY_PARAM_set1_host_nid_postfix(param, "c.d", 0) == 1, "a name after clearing");
     Require(X509_VERIFY_PARAM_set1_host_nid_postfix(param, nullptr, 5) == 1 && param->id->hosts == nullptr, "a null name clears the list");
     Require(X509_VERIFY_PARAM_set1_host_nid_postfix(param, nullptr, 0) == 1 && param->id->hosts == nullptr, "clearing an empty list");
+    Require(X509_VERIFY_PARAM_set1_host_nid_postfix(param, "kept.example", 0) == 1, "a name before unreadable ones");
+    errno = 71;
+    const auto* unreadable = reinterpret_cast<const char*>(0x10);
+    RequireInvalidArgument([&] { X509_VERIFY_PARAM_set1_host_nid_postfix(param, unreadable, 0); }, "an unreadable terminated name");
+    RequireInvalidArgument([&] { X509_VERIFY_PARAM_set1_host_nid_postfix(param, unreadable, 4); }, "an unreadable counted name");
+    Require(errno == 71, "an unreadable name keeps errno");
+    Require(HostCount(param) == 1 && std::strcmp(Host(param, 0), "kept.example") == 0, "an unreadable name keeps the list");
+    static char longName[5001];
+    std::memset(longName, 'a', 5000);
+    longName[4999] = 'z';
+    Require(X509_VERIFY_PARAM_set1_host_nid_postfix(param, longName, 0) == 1 && std::strcmp(Host(param, 0), longName) == 0, "a terminated name longer than a page");
+    Require(X509_VERIFY_PARAM_set1_host_nid_postfix(param, longName, 4500) == 1 && std::strlen(Host(param, 0)) == 4500 && std::strncmp(Host(param, 0), longName, 4500) == 0,
+        "a counted name longer than a page");
+    longName[4400] = '\0';
+    Require(X509_VERIFY_PARAM_set1_host_nid_postfix(param, longName, 4500) == 0, "an embedded NUL past the first page is refused");
+    Require(std::strlen(Host(param, 0)) == 4500 && std::strncmp(Host(param, 0), longName, 4400) == 0, "a refused long name keeps the list");
     Require(X509_VERIFY_PARAM_set1_host_nid_postfix(param, "last.example", 0) == 1, "a name that the store frees");
     RequireInvalidArgument([] { X509_VERIFY_PARAM_set1_host_nid_postfix(nullptr, "a", 0); }, "null verify parameters");
     auto* id = param->id;
@@ -283,10 +553,12 @@ int main(int argc, char**) {
     ApplicationHeapRegister_nid_no_patch(api.data());
     NewStore();
     Flags();
+    GuestPointers();
     References();
     Identity();
     Unsupported();
     Hosts();
     LookupStack();
     AddNullCrl();
+    AddCrl();
 }

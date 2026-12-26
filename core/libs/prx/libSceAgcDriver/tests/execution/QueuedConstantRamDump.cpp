@@ -42,6 +42,12 @@ struct DriverTestAccess {
         return driver.drawEntryCounters.misses[static_cast<std::size_t>(DrawMiss::QueuedStores)];
     }
 
+    static std::uint64_t DrawLookups() {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.drawCacheMutex);
+        return driver.drawEntryCounters.lookups;
+    }
+
     static std::uint64_t DispatchQueuedStoreMisses() {
         auto& driver = Driver::Get();
         std::lock_guard lock(driver.dispatchCacheMutex);
@@ -77,6 +83,7 @@ alignas(256) std::array<std::uint32_t, 16> TableVertexCode{
 alignas(256) std::array<float, 4> OneConstant{1.0f, 0.0f, 0.0f, 0.0f};
 alignas(256) constexpr std::array<std::uint32_t, 7> CounterCode{0xf4080200u, 0xfa000000u, 0xbf8cc07fu, 0x7e000281u, 0xe0c80000u, 0x80020000u, 0xbf810000u};
 alignas(256) volatile std::uint32_t Done = 0;
+alignas(256) constexpr std::array<std::uint32_t, 11> DescriptorPixelCode{0xf4080100u, 0xfa000000u, 0xbf8cc07fu, 0xf4200202u, 0xfa000000u, 0xbf8cc07fu, 0x7e000208u, 0x7e020280u, 0xf800180fu, 0x00010100u, 0xbf810000u};
 
 struct Header {
     Shader shader{};
@@ -226,6 +233,14 @@ int DrawsReadQueuedDumps() {
     std::memcpy(block.Data() + TableOffset, before.data(), TableWords * 4u);
     const auto first = Table(1.0f);
     const auto second = Table(0.2f);
+    for (int round = 0; round < 2; ++round) {
+        std::vector<std::uint32_t> cached;
+        AppendState(cached);
+        AppendConstantDraw(cached, block.Address() + ColorOffsets[1], destination);
+        Packet packet{cached.data(), static_cast<std::uint32_t>(cached.size()), 0, {}};
+        Require(sceAgcDriverSubmitDcb(&packet) == 0, "queued constant RAM dump: the submission that caches the second draw failed");
+        AgcDriverWaitIdle_nid_postfix();
+    }
     std::vector<std::uint32_t> commands;
     AppendState(commands);
     AppendConstantDraw(commands, block.Address() + ColorOffsets[0], destination);
@@ -240,6 +255,7 @@ int DrawsReadQueuedDumps() {
     const auto captureDrainsBefore = DrawPipeline::DrainRequestsByReason(DrawPipeline::DrainReason::Capture);
     const auto knownBefore = AgcDriver::ShaderMemory::KnownValues();
     const auto queuedStoreMissesBefore = DriverTestAccess::DrawQueuedStoreMisses();
+    const auto lookupsBefore = DriverTestAccess::DrawLookups();
     std::atomic<bool> released{false};
     struct Release {
         std::atomic<bool>& flag;
@@ -258,6 +274,7 @@ int DrawsReadQueuedDumps() {
     AgcDriverWaitIdle_nid_postfix();
     const auto known = AgcDriver::ShaderMemory::KnownValues();
     const auto queuedStoreMisses = DriverTestAccess::DrawQueuedStoreMisses() - queuedStoreMissesBefore;
+    const auto lookups = DriverTestAccess::DrawLookups() - lookupsBefore;
 
     AgcDriver::GuestMemory::FlushGpuWrites(destination, TableWords * 4u);
     Require(std::memcmp(block.Data() + TableOffset, second.data(), TableWords * 4u) == 0, "queued constant RAM dump: the table in guest memory is not the second dump's");
@@ -274,6 +291,7 @@ int DrawsReadQueuedDumps() {
         Require(captureDrains == 0, "queued constant RAM dump: a capture after a queued dump drained the draw pipeline " + std::to_string(captureDrains) + " times instead of reading the queued bytes");
         Require(drains == 0, "queued constant RAM dump: the submission drained the draw pipeline " + std::to_string(drains) + " times");
         Require(queuedStoreMisses != 0, "queued constant RAM dump: no draw-cache miss was counted as a recapture over queued stores");
+        Require(lookups == expected.size(), "queued constant RAM dump: three draws looked up the draw cache " + std::to_string(lookups) + " times, so a draw over queued bytes was captured again");
     }
     std::cout << "three draws around two queued constant RAM dumps read " << known.served - knownBefore.served << " dumped words without draining the draw pipeline, " << queuedStoreMisses << " draw-cache misses recaptured over queued stores\n";
     return 0;
@@ -448,6 +466,55 @@ int DispatchReadsQueuedDump() {
     return 0;
 }
 
+int DrawReadsQueuedDumpedDescriptor() {
+    constexpr std::uint64_t DescriptorOffset = 0x6000;
+    constexpr std::uint64_t StaleOffset = 0x6100;
+    constexpr std::uint64_t FreshOffset = 0x6200;
+    const GuestBlock block;
+    Register(VertexHeader, TriangleVertexCode.data(), sizeof(TriangleVertexCode), 2);
+    Register(PixelHeader, DescriptorPixelCode.data(), sizeof(DescriptorPixelCode), 1);
+    const float staleConstant = 0.25f;
+    const float freshConstant = 1.0f;
+    std::memcpy(block.Data() + StaleOffset, &staleConstant, sizeof(staleConstant));
+    std::memcpy(block.Data() + FreshOffset, &freshConstant, sizeof(freshConstant));
+    const auto table = block.Address() + DescriptorOffset;
+    const auto stale = BufferDescriptor(block.Address() + StaleOffset, 16u);
+    const auto fresh = BufferDescriptor(block.Address() + FreshOffset, 16u);
+    std::memcpy(block.Data() + DescriptorOffset, stale.data(), stale.size() * 4u);
+
+    std::vector<std::uint32_t> commands;
+    AppendState(commands);
+    const auto pixel = AddressOf(DescriptorPixelCode.data());
+    Append(commands, 0x76, {0x008, Low(pixel >> 8u), Low(pixel >> 40u)});
+    AppendConstantRamDump(commands, fresh, table);
+    AppendConstantDraw(commands, block.Address() + ColorOffsets[0], table);
+
+    WaitUntil([] { return DrawPipeline::QueuedItems() == 0; }, "the pipeline to empty");
+    const auto drainsBefore = DrainRequests();
+    const auto dumpDrainsBefore = DrawPipeline::DrainRequestsByOpcode(DumpOpcode);
+    std::atomic<bool> released{false};
+    struct Release {
+        std::atomic<bool>& flag;
+        ~Release() { flag.store(true, std::memory_order_release); }
+    } release{released};
+    DrawPipeline::Queue0().Enqueue([&released] {
+        while (!released.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }, {});
+    Submit(commands, "descriptor dump and draw");
+    WaitUntil([&] { return DrawPipeline::QueuedItems() >= 3 || DrainRequests() != drainsBefore; }, "the dump and the draw queued behind the held committer, or a drain");
+    const auto dumpDrains = DrawPipeline::DrainRequestsByOpcode(DumpOpcode) - dumpDrainsBefore;
+    released.store(true, std::memory_order_release);
+    AgcDriverWaitIdle_nid_postfix();
+
+    AgcDriver::GuestMemory::FlushGpuWrites(table, fresh.size() * 4u);
+    Require(std::memcmp(block.Data() + DescriptorOffset, fresh.data(), fresh.size() * 4u) == 0, "queued constant RAM dump: the dumped descriptor did not land in guest memory");
+    const auto brightest = Brightest(block, ColorOffsets[0]);
+    Require(brightest == 255, "queued constant RAM dump: the draw reading its buffer descriptor from a table a queued dump writes wrote " + std::to_string(brightest) + ", expected 255 (64 is the constant behind the descriptor in memory before the dump)");
+    Require(dumpDrains == 0, "queued constant RAM dump: the DUMP_CONST_RAM of a buffer descriptor drained the draw pipeline " + std::to_string(dumpDrains) + " times");
+    std::cout << "a draw after a queued dump of its buffer descriptor read through the dumped descriptor\n";
+    return 0;
+}
+
 }
 
 int main() {
@@ -464,6 +531,7 @@ int main() {
         auto result = DrawsReadQueuedDumps();
         if (result == 0) result = VertexTableDecodeWaitsForQueuedDump();
         if (result == 0) result = DispatchReadsQueuedDump();
+        if (result == 0) result = DrawReadsQueuedDumpedDescriptor();
         AgcDriverShutdown_nid_postfix();
         return result;
     } catch (const std::exception& error) {

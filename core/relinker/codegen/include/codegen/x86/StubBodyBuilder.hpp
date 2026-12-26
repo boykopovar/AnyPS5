@@ -3,7 +3,7 @@
 
 #include <codegen/CodegenTypes.hpp>
 #include <codegen/x86/Amd64OnlySubstitutionTypes.hpp>
-#include <domain/Types.hpp>
+#include <domain/AddressTypes.hpp>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -48,6 +48,7 @@ public:
     void ShiftImm(std::uint8_t extension, std::uint8_t reg, std::uint8_t imm);
     void ShiftDwordImm(std::uint8_t extension, std::uint8_t reg, std::uint8_t imm);
     void RipOperand(std::initializer_list<std::uint8_t> opcode, std::uint8_t reg, const StubConstant& constant);
+    void RipConstant(std::span<const std::uint8_t> instruction, std::size_t displacementOffset, const StubConstant& constant);
     void Load(std::uint8_t reg, const MemoryOperand& operand);
     void Spill(std::uint8_t reg);
     void Restore(std::uint8_t reg);

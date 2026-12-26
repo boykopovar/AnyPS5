@@ -181,10 +181,7 @@ bool CheckWrite(Api api, const char* name, GuestSurface& surface, GuestSurface& 
         Require(stream != nullptr, "file write: cannot open the stdio output");
         Require(fwrite_nid_postfix(source, 0, 7, stream) == 0, "file write: zero-sized fwrite failed");
         Require(fwrite_nid_postfix(source, 5, 0, stream) == 0, "file write: zero-count fwrite failed");
-        bool overflow = false;
-        try { fwrite_nid_postfix(source, std::numeric_limits<std::size_t>::max(), 2, stream); }
-        catch (const std::overflow_error&) { overflow = true; }
-        Require(overflow, "file write: fwrite byte count overflow was accepted");
+        Require(fwrite_nid_postfix(source, std::numeric_limits<std::size_t>::max(), 2, stream) == 0, "file write: fwrite byte count overflow was accepted");
         Require(AgcDriver::Graphics::StorageTexture::FindPending(reinterpret_cast<std::uintptr_t>(surface.Data()), SurfaceBytes) != nullptr, "file write: an empty or overflowing fwrite flushed its source");
         const auto written = fwrite_nid_postfix(source, 5, TransferBytes / 5, stream);
         Require(fclose_nid_postfix(stream) == 0, "file write: cannot close the stdio output");
@@ -269,38 +266,38 @@ void CheckConcurrentFlushWait(GuestSurface& surface) {
         try { AgcDriver::Graphics::StorageTexture::FlushPending(address, SurfaceBytes, nullptr, "concurrent flush test"); }
         catch (...) { flushFailure = std::current_exception(); }
     });
+    auto& gpu = AgcDriver::GuestMemory::GpuMutex();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (AgcDriver::Graphics::StorageTexture::FindPending(address, SurfaceBytes) != nullptr && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
-    const bool taken = AgcDriver::Graphics::StorageTexture::FindPending(address, SurfaceBytes) == nullptr;
+    while (gpu.Waiters() == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    const bool blocked = gpu.Waiters() != 0;
+    const bool keptPending = AgcDriver::Graphics::StorageTexture::FindPending(address, SurfaceBytes) != nullptr;
     std::vector<std::byte> seen(SurfaceBytes);
     std::atomic<bool> readDone = false;
     std::exception_ptr readFailure;
-    std::thread reader;
-    if (taken) {
-        reader = std::thread([&] {
-            try {
-                AgcDriver::Graphics::StorageTexture::FlushPending(address, SurfaceBytes, nullptr, "concurrent read test");
-                AgcDriver::GuestMemory::Read(address, seen);
-            } catch (...) {
-                readFailure = std::current_exception();
-            }
-            readDone.store(true, std::memory_order_release);
-            changed.notify_all();
-        });
+    std::thread reader([&] {
+        try {
+            AgcDriver::Graphics::StorageTexture::FlushPending(address, SurfaceBytes, nullptr, "concurrent read test");
+            AgcDriver::GuestMemory::Read(address, seen);
+        } catch (...) {
+            readFailure = std::current_exception();
+        }
+        readDone.store(true, std::memory_order_release);
+        changed.notify_all();
+    });
+    {
         std::unique_lock lock(mutex);
         changed.wait_for(lock, std::chrono::milliseconds(50), [&] { return readDone.load(std::memory_order_acquire); });
-        releaseGpu = true;
-    } else {
-        std::lock_guard lock(mutex);
         releaseGpu = true;
     }
     changed.notify_all();
     holder.join();
     flusher.join();
-    if (reader.joinable()) reader.join();
-    Require(taken, "file write: concurrent flush did not take the pending image");
+    reader.join();
+    Require(blocked, "file write: the concurrent flush never waited for the GPU mutex");
+    Require(keptPending, "file write: a flush waiting for the GPU mutex took the image out of the pending registry");
     if (flushFailure != nullptr) std::rethrow_exception(flushFailure);
     if (readFailure != nullptr) std::rethrow_exception(readFailure);
+    Require(AgcDriver::Graphics::StorageTexture::FindPending(address, SurfaceBytes) == nullptr, "file write: the image is still pending after both flushes");
     Require(std::any_of(seen.begin(), seen.end(), [](std::byte value) { return value != std::byte{}; }), "file write: concurrent guest read returned before an overlapping image was stored");
 }
 

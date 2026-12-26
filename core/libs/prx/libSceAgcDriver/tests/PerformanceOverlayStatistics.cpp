@@ -4,11 +4,13 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -395,6 +397,7 @@ void detailComposeTests() {
     auto details = fullDetails();
     details.vram.reset();
     details.ram.reset();
+    details.cpuCelsius.reset();
     details.display = {};
     const auto partial = AgcDriver::ComposeOverlay(statistics, false, false, details);
     require(partial.below.size() == 3 && partial.below.back().rfind("SHADERS", 0) == 0, "a line is shown without its data: the last line is '" + partial.below.back() + "'");
@@ -406,6 +409,13 @@ void detailComposeTests() {
     details.display = {12345, 12345};
     details.window = {12345, 12345};
     require(AgcDriver::ComposeOverlay(uncounted, false, false, details).below.back() == "RAM: 3.2 GB", "a RES line wider than the panel is shown");
+    details = fullDetails();
+    details.cpuCelsius = 54;
+    const auto hot = AgcDriver::ComposeOverlay(uncounted, false, false, details);
+    require(std::find(hot.below.begin(), hot.below.end(), std::string("CPU: 54 C")) != hot.below.end(), "the CPU temperature is not shown");
+    details.cpuCelsius.reset();
+    const auto cold = AgcDriver::ComposeOverlay(uncounted, false, false, details);
+    require(std::none_of(cold.below.begin(), cold.below.end(), [](const std::string& line) { return line.rfind("CPU", 0) == 0; }), "a CPU line is shown without a reading");
     details = fullDetails();
     details.window = {};
     require(AgcDriver::ComposeOverlay(uncounted, false, false, details).below.back() == "RAM: 3.2 GB", "RES is shown without a window size");
@@ -709,6 +719,57 @@ AgcDriver::TraceThread::Total total(const char* scope, const char* stage, std::c
     return AgcDriver::TraceThread::Total{scope, stage, std::chrono::duration_cast<Clock::duration>(length), count};
 }
 
+void cpuTemperatureTests() {
+    struct Sensor {
+        std::atomic<int> reads{0};
+        std::atomic<int> finished{0};
+        std::promise<void> release;
+        std::shared_future<void> released{release.get_future()};
+    };
+    const auto sensor = std::make_shared<Sensor>();
+    auto temperature = std::make_unique<AgcDriver::OverlayCpuTemperature>([sensor]() -> std::optional<int> {
+        ++sensor->reads;
+        sensor->released.wait();
+        ++sensor->finished;
+        return 47;
+    });
+    const auto reached = [](const auto& condition) {
+        const auto deadline = Clock::now() + 10s;
+        while (!condition() && Clock::now() < deadline) std::this_thread::sleep_for(1ms);
+        return condition();
+    };
+
+    auto frame = std::async(std::launch::async, [&] {
+        bool empty = true;
+        for (int sample = 0; sample < 3; ++sample) empty = !temperature->Sample() && empty;
+        return empty;
+    });
+    const bool returned = frame.wait_for(10s) == std::future_status::ready;
+    const bool started = reached([&] { return sensor->reads == 1; });
+    const bool empty = returned && !temperature->Sample();
+    const int blockedReads = sensor->reads;
+    sensor->release.set_value();
+    require(returned, "a frame waits for a blocked temperature sensor");
+    require(frame.get() && empty, "a temperature is shown before the first reading");
+    require(started && blockedReads == 1, "a blocked sensor is read " + std::to_string(blockedReads) + " times at once");
+    require(reached([&] { return temperature->Sample() == 47; }), "a finished reading is not shown");
+
+    const auto late = std::make_shared<Sensor>();
+    temperature = std::make_unique<AgcDriver::OverlayCpuTemperature>([late]() -> std::optional<int> {
+        ++late->reads;
+        late->released.wait();
+        ++late->finished;
+        return 48;
+    });
+    static_cast<void>(temperature->Sample());
+    const bool lateStarted = reached([&] { return late->reads == 1; });
+    temperature.reset();
+    const bool stillBlocked = late->finished == 0;
+    late->release.set_value();
+    require(lateStarted && stillBlocked, "the overlay waits for a blocked sensor when it is destroyed");
+    require(reached([&] { return late->finished == 1; }), "a reading does not finish after the overlay is destroyed");
+}
+
 void traceDeltaTests() {
     using AgcDriver::TraceThreadTotals;
     const std::vector<TraceThreadTotals> before{
@@ -859,6 +920,43 @@ void driverSourceTests() {
     require(AgcDriver::DriverDetail::RegistrationPreparationsPending() == std::optional<std::size_t>{0}, "a process that prepared no shaders has a compile backlog");
 }
 
+void configuredTraceCountTests() {
+    using AgcDriver::PerformanceTrace;
+    constexpr const char* NativeScope = "Graphics.TraceCount.native";
+    constexpr const char* AmountScope = "Graphics.TraceCount.amount";
+    require(PerformanceTrace::Configured() && !PerformanceTrace::OverlayTotals(), "the configured count test needs normal trace configuration without overlay totals");
+    PerformanceTrace::BindThread("configured trace count");
+    auto* thread = PerformanceTrace::Thread();
+    require(thread != nullptr, "a configured trace thread was not bound");
+    PerformanceTrace::Present(0, 0, nullptr);
+    require(PerformanceTrace::Recording() && !PerformanceTrace::OverlayTotals(), "normal trace recording enabled the overlay binder");
+    AgcDriverTraceCount_nid_postfix(NativeScope);
+    PerformanceTrace::Count(NativeScope);
+    PerformanceTrace::Amount(AmountScope, 7);
+    std::string failure;
+    std::thread([&] {
+        if (PerformanceTrace::Thread() != nullptr) {
+            failure = "an unnamed thread was already bound";
+            return;
+        }
+        AgcDriverTraceCount_nid_postfix(NativeScope);
+        PerformanceTrace::Count(NativeScope);
+        PerformanceTrace::Amount(AmountScope, 3);
+        if (PerformanceTrace::Thread() != nullptr) failure = "counting bound an unnamed thread";
+    }).join();
+    require(failure.empty(), failure);
+    const auto snapshot = thread->Collect();
+    std::uint64_t native = 0, amount = 0;
+    for (const auto& total : snapshot.totals) {
+        if (total.stage != nullptr) continue;
+        if (std::string_view(total.scope) == NativeScope) native += total.count;
+        if (std::string_view(total.scope) == AmountScope) amount += total.count;
+    }
+    require(native == 2 && amount == 7, "configured trace counts are " + std::to_string(native) + " native and " + std::to_string(amount) + " amount, expected 2 and 7");
+    require(!snapshot.dropped && snapshot.slices.empty(), "summary counts buffered or dropped trace events");
+    PerformanceTrace::StopOutput();
+}
+
 void traceSwitchTests() {
     using AgcDriver::PerformanceOverlay;
     using AgcDriver::PerformanceTrace;
@@ -964,8 +1062,13 @@ void constrainedCommitTests() {
 }
 #endif
 
-int main() {
+int main(int argc, char* argv[]) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "configured-trace-count") {
+            configuredTraceCountTests();
+            std::cout << "configured trace count tests passed\n";
+            return 0;
+        }
         fpsWindowTests();
         frameRingTests();
         counterTests();
@@ -982,6 +1085,7 @@ int main() {
         fullPanelLayoutTests();
         fontTests();
         widePanelTests();
+        cpuTemperatureTests();
         pageCycleTests();
         pageTwoComposeTests();
         overlayScaleRequestTests();

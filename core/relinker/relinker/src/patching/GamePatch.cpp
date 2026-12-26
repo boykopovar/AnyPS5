@@ -183,11 +183,12 @@ RawValue ParseValue(const std::string_view text, const std::size_t line, const s
     if (text == "true" || text == "false") FailLine(line, "booleans are not supported", whole);
     if (text == "inf" || text == "nan" || text.front() == '+') FailLine(line, "unsupported value", whole);
     value.Number = ParseInteger(text, line, whole);
+    value.Text = std::string(text);
     return value;
 }
 
-std::vector<std::uint8_t> ParseHexBytes(const RawValue& value, const std::string_view key, const std::string_view whole) {
-    if (!value.IsString) FailLine(value.Line, std::string(key) + " must be a hex byte string without a type", whole);
+std::vector<std::uint8_t> ParseHexBytes(const RawValue& value, const std::string_view key) {
+    if (!value.IsString) FailLine(value.Line, std::string(key) + " must be a hex byte string without a type", value.Text);
     if (value.Text.empty() || value.Text.size() % 2 != 0) FailLine(value.Line, std::string(key) + " must be a nonempty even-length hex byte string", value.Text);
     std::vector<std::uint8_t> bytes;
     for (std::size_t index = 0; index < value.Text.size(); index += 2) {
@@ -260,9 +261,9 @@ PatchEntry BuildEntry(const Table& table, const std::size_t headerLine, std::set
     if (!type) {
         for (const char* key : {"min", "max", "align"})
             if (const auto* value = Find(table, key)) FailLine(value->Line, std::string(key) + " requires a type", key);
-        entry.Expected = ParseHexBytes(expected, "expected", "expected");
-        entry.Value = ParseHexBytes(replacement, "value", "value");
-        if (entry.Expected.size() != entry.Value.size()) FailLine(replacement.Line, "expected and value must have the same width", "value");
+        entry.Expected = ParseHexBytes(expected, "expected");
+        entry.Value = ParseHexBytes(replacement, "value");
+        if (entry.Expected.size() != entry.Value.size()) FailLine(replacement.Line, "expected and value must have the same width", replacement.Text);
         return entry;
     }
     if (!type->IsString) FailLine(type->Line, "type must be a string", type->Text);
@@ -274,14 +275,14 @@ PatchEntry BuildEntry(const Table& table, const std::size_t headerLine, std::set
     };
     const auto& expectedNumber = integer(expected, "expected");
     const auto& valueNumber = integer(replacement, "value");
-    if (!FitsType(expectedNumber, *found)) FailLine(expected.Line, "expected does not fit " + std::string(found->Name), "expected");
-    if (!FitsType(valueNumber, *found)) FailLine(replacement.Line, "value does not fit " + std::string(found->Name), "value");
-    if (const auto* minimum = Find(table, "min"); minimum && IntegerLess(valueNumber, integer(*minimum, "min"))) FailLine(minimum->Line, "value is below min", "min");
-    if (const auto* maximum = Find(table, "max"); maximum && IntegerLess(integer(*maximum, "max"), valueNumber)) FailLine(maximum->Line, "value is above max", "max");
+    if (!FitsType(expectedNumber, *found)) FailLine(expected.Line, "expected does not fit " + std::string(found->Name), expected.Text);
+    if (!FitsType(valueNumber, *found)) FailLine(replacement.Line, "value does not fit " + std::string(found->Name), replacement.Text);
+    if (const auto* minimum = Find(table, "min"); minimum && IntegerLess(valueNumber, integer(*minimum, "min"))) FailLine(minimum->Line, "value is below min", replacement.Text);
+    if (const auto* maximum = Find(table, "max"); maximum && IntegerLess(integer(*maximum, "max"), valueNumber)) FailLine(maximum->Line, "value is above max", replacement.Text);
     if (const auto* align = Find(table, "align")) {
         const auto& alignment = integer(*align, "align");
-        if (alignment.Negative || alignment.Magnitude == 0) FailLine(align->Line, "align must be positive", "align");
-        if (valueNumber.Magnitude % alignment.Magnitude != 0) FailLine(align->Line, "value is not a multiple of align", "align");
+        if (alignment.Negative || alignment.Magnitude == 0) FailLine(align->Line, "align must be positive", align->Text);
+        if (valueNumber.Magnitude % alignment.Magnitude != 0) FailLine(align->Line, "value is not a multiple of align", replacement.Text);
     }
     entry.Type = type->Text;
     entry.ExpectedNumber = expectedNumber;
@@ -478,7 +479,9 @@ std::string ModuleTargetName(const std::filesystem::path& modulePath, const std:
     return name;
 }
 
-PatchFile ParsePatchFile(const std::string_view text) {
+PatchFile ParsePatchFile(std::string_view text) {
+    constexpr std::string_view utf8Bom = "\xef\xbb\xbf";
+    if (text.starts_with(utf8Bom)) text.remove_prefix(utf8Bom.size());
     ValidateUtf8(text);
     PatchFile file;
     Table top;
@@ -527,13 +530,14 @@ PatchFile ParsePatchFile(const std::string_view text) {
     finishEntry();
     const auto* format = Find(top, "format");
     if (!format) throw Domain::RelinkerException("patch file: `format = 1` is required");
-    if (format->IsString || format->Number.Negative || format->Number.Magnitude != 1) FailLine(format->Line, "unsupported format", "format");
+    if (format->IsString) FailLine(format->Line, "format must be an integer", format->Text);
+    if (format->Number.Negative || format->Number.Magnitude != 1) FailLine(format->Line, "unsupported format", format->Text);
     if (const auto* mainTarget = Find(top, "main_target")) {
-        if (!mainTarget->IsString || mainTarget->Text.empty()) FailLine(mainTarget->Line, "main_target must be a nonempty string", "main_target");
+        if (!mainTarget->IsString || mainTarget->Text.empty()) FailLine(mainTarget->Line, "main_target must be a nonempty string", mainTarget->Text);
         file.MainTarget = mainTarget->Text;
     }
     if (const auto* linuxBase = Find(top, "linux_base")) {
-        if (linuxBase->IsString || linuxBase->Number.Negative) FailLine(linuxBase->Line, "linux_base must be a non-negative integer", "linux_base");
+        if (linuxBase->IsString || linuxBase->Number.Negative) FailLine(linuxBase->Line, "linux_base must be a non-negative integer", linuxBase->Text);
         file.LinuxBase = linuxBase->Number.Magnitude;
     }
     return file;
@@ -601,7 +605,10 @@ void CheckOverlaps(const std::string& target, const std::vector<PatchedRange>& p
         for (std::size_t position = 0; position + 24 <= table.size(); position += 24) {
             std::uint64_t relocation = 0;
             for (unsigned byte = 0; byte < 8; ++byte) relocation |= static_cast<std::uint64_t>(table[position + byte]) << (8 * byte);
-            if (Overlaps(range.VirtualAddress, range.Length, relocation, 8))
+            std::uint32_t type = 0;
+            for (unsigned byte = 0; byte < 4; ++byte) type |= static_cast<std::uint32_t>(table[position + 8 + byte]) << (8 * byte);
+            const std::uint64_t extent = type == Elfpatcher::R_X86_64_TLSDESC ? 16 : 8;
+            if (Overlaps(range.VirtualAddress, range.Length, relocation, extent))
                 throw Domain::RelinkerException("patch " + target + " va=" + HexValue(range.VirtualAddress) + " off=" + HexValue(range.Offset) + " overlaps " + name + " relocation target at va=" + HexValue(relocation), range.Offset);
         }
     };

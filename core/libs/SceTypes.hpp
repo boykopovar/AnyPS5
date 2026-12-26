@@ -1461,6 +1461,7 @@ struct HttpNBEvent { std::uint8_t opaque[64]; };
 
 struct SceHttpUriElement {
     int opaque = 0;
+    std::uint32_t pad0 = 0;
     char* scheme = nullptr;
     char* username = nullptr;
     char* password = nullptr;
@@ -1470,6 +1471,7 @@ struct SceHttpUriElement {
     char* fragment = nullptr;
     std::uint16_t port = 0;
     std::uint8_t reserved[10]{};
+    std::uint32_t pad1 = 0;
 };
 
 struct Http2AsyncResult {
@@ -2324,9 +2326,9 @@ struct VideoOutBuffers {
 struct VideoOutFlipStatus {
     std::uint64_t count = 0;
     std::uint64_t processTime = 0;
-    std::uint64_t reserved0 = 0;
+    std::uint64_t tsc = 0;
     std::int64_t flipArg = 0;
-    std::uint64_t reserved1 = 0;
+    std::uint64_t submitTsc = 0;
     std::uint64_t processTimeCounter = 0;
     std::int32_t gcQueueNum = 0;
     std::int32_t flipPendingNum = 0;

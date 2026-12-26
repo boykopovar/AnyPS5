@@ -30,12 +30,19 @@ void Require(bool value, const char* what) {
 struct TestAllocator {
     XmlMemAllocator base;
     std::vector<void*> blocks;
+    bool failNext = false;
+    std::size_t allocations = 0;
 };
 
 void* APS5_VABI TestAllocate(XmlMemAllocator* self, std::size_t size, void* userData) {
     auto* allocator = reinterpret_cast<TestAllocator*>(self);
     Require(userData == reinterpret_cast<void*>(0x1234), "allocate receives the user data");
     Require(size != 0, "allocate receives a non-zero size");
+    ++allocator->allocations;
+    if (allocator->failNext) {
+        allocator->failNext = false;
+        return nullptr;
+    }
     void* block = std::malloc(size);
     allocator->blocks.push_back(block);
     return block;
@@ -388,6 +395,148 @@ void TestUnreadableString() {
     Require(threw, "a null buffer with a non-zero size throws");
 }
 
+template <typename Call>
+bool ThrowsUnwritable(Call&& call) {
+    try {
+        call();
+    } catch (const std::invalid_argument&) {
+        return false;
+    } catch (const std::logic_error&) {
+        return true;
+    }
+    return false;
+}
+
+void TestUnwritableResult() {
+    Fixture f;
+    XmlHandle list{nullptr};
+    _ZN3sce3Xml13AttributeListC1Ev(&list);
+    Require(_ZN3sce3Xml13AttributeList10initializeEPKNS0_11InitializerE(&list, &f.initializer) == 0, "initialize");
+    const XmlString name = Text("alpha");
+    const XmlString value = Text("one");
+    Require(_ZN3sce3Xml13AttributeList12addAttributeEPKNS0_6StringES4_(&list, &name, &value) == 0, "addAttribute");
+    const XmlString missing = Text("gamma");
+
+    GuardedPage page;
+    const XmlString blank{nullptr, 0};
+    auto* const writable = reinterpret_cast<XmlString*>(page.End(reinterpret_cast<const char*>(&blank), sizeof(XmlString)));
+    auto* const unwritable = reinterpret_cast<XmlString*>(page.data + page.size);
+
+    _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(writable, &list, &name);
+    Require(Read(*writable) == "one", "getAttribute by name fills a writable result");
+    Require(ThrowsUnwritable([&] { _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(unwritable, &list, &name); }),
+            "getAttribute by name throws on an unwritable result");
+
+    _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(writable, &list, &missing);
+    Require(writable->buffer == nullptr && writable->size == 0, "getAttribute by name finds nothing in a writable result");
+    Require(ThrowsUnwritable([&] { _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(unwritable, &list, &missing); }),
+            "getAttribute by name throws on an unwritable result for a missing name");
+
+    _ZNK3sce3Xml13AttributeList12getAttributeEj(writable, &list, 0);
+    Require(Read(*writable) == "one", "getAttribute by index fills a writable result");
+    Require(ThrowsUnwritable([&] { _ZNK3sce3Xml13AttributeList12getAttributeEj(unwritable, &list, 0); }),
+            "getAttribute by index throws on an unwritable result");
+
+    _ZNK3sce3Xml13AttributeList12getAttributeEj(writable, &list, 7);
+    Require(writable->buffer == nullptr && writable->size == 0, "getAttribute by index finds nothing in a writable result");
+    Require(ThrowsUnwritable([&] { _ZNK3sce3Xml13AttributeList12getAttributeEj(unwritable, &list, 7); }),
+            "getAttribute by index throws on an unwritable result past the end");
+
+    XmlHandle attr{nullptr};
+    _ZN3sce3Xml4AttrC1Ev(&attr);
+    Require(_ZN3sce3Xml4Attr10initializeEPKNS0_11InitializerE(&attr, &f.initializer) == 0, "initialize an attr");
+    const XmlString attrName = Text("colour");
+    const XmlString attrValue = Text("green");
+    Require(_ZN3sce3Xml4Attr7setNameEPKNS0_6StringE(&attr, &attrName) == 0, "setName");
+    Require(_ZN3sce3Xml4Attr8setValueEPKNS0_6StringE(&attr, &attrValue) == 0, "setValue");
+    _ZNK3sce3Xml4Attr7getNameEv(writable, &attr);
+    Require(Read(*writable) == "colour", "getName fills a writable result");
+    Require(ThrowsUnwritable([&] { _ZNK3sce3Xml4Attr7getNameEv(unwritable, &attr); }), "getName throws on an unwritable result");
+    _ZNK3sce3Xml4Attr8getValueEv(writable, &attr);
+    Require(Read(*writable) == "green", "getValue fills a writable result");
+    Require(ThrowsUnwritable([&] { _ZNK3sce3Xml4Attr8getValueEv(unwritable, &attr); }), "getValue throws on an unwritable result");
+
+    XmlHandle uninitializedAttr{nullptr};
+    _ZN3sce3Xml4AttrC1Ev(&uninitializedAttr);
+    Require(ThrowsUnwritable([&] { _ZNK3sce3Xml4Attr7getNameEv(unwritable, &uninitializedAttr); }),
+            "getName throws on an unwritable result for an uninitialized attr");
+    Require(ThrowsUnwritable([&] { _ZNK3sce3Xml4Attr8getValueEv(unwritable, &uninitializedAttr); }),
+            "getValue throws on an unwritable result for an uninitialized attr");
+
+    XmlHandle uninitializedList{nullptr};
+    _ZN3sce3Xml13AttributeListC1Ev(&uninitializedList);
+    Require(ThrowsUnwritable([&] { _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(unwritable, &uninitializedList, &name); }),
+            "getAttribute by name throws on an unwritable result for an uninitialized list");
+    Require(ThrowsUnwritable([&] { _ZNK3sce3Xml13AttributeList12getAttributeEj(unwritable, &uninitializedList, 0); }),
+            "getAttribute by index throws on an unwritable result for an uninitialized list");
+
+    _ZN3sce3Xml4AttrD1Ev(&attr);
+    _ZN3sce3Xml13AttributeListD1Ev(&list);
+}
+
+void TestCopyAllocationFailureRetry() {
+    Fixture f;
+    const std::size_t before = f.LiveBlocks();
+    XmlHandle source{nullptr};
+    _ZN3sce3Xml13AttributeListC1Ev(&source);
+    Require(_ZN3sce3Xml13AttributeList10initializeEPKNS0_11InitializerE(&source, &f.initializer) == 0, "initialize the source");
+    Require(f.LiveBlocks() == before + 1, "the source takes one block");
+    const XmlString name = Text("alpha");
+    const XmlString value = Text("one");
+    Require(_ZN3sce3Xml13AttributeList12addAttributeEPKNS0_6StringES4_(&source, &name, &value) == 0, "add the first attribute");
+    const XmlString second = Text("beta");
+    const XmlString secondValue = Text("two");
+    Require(_ZN3sce3Xml13AttributeList12addAttributeEPKNS0_6StringES4_(&source, &second, &secondValue) == 0, "add the second attribute");
+    XmlString result{};
+    _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(&result, &source, &name);
+    Require(Read(result) == "one", "the source has the first value");
+    _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(&result, &source, &second);
+    Require(Read(result) == "two", "the source has the second value");
+    const void* const sourceImpl = source.impl;
+    const std::size_t callsBefore = f.allocator.allocations;
+
+    f.allocator.failNext = true;
+    XmlHandle destination{reinterpret_cast<void*>(0x5555)};
+    bool threw = false;
+    try {
+        _ZN3sce3Xml13AttributeListC1ERKS1_(&destination, &source);
+    } catch (const std::logic_error&) {
+        threw = true;
+    }
+    Require(threw, "a failed copy allocation throws a logic_error in the current adapter");
+    Require(f.allocator.allocations == callsBefore + 1, "the failed copy makes one allocation request");
+    Require(!f.allocator.failNext, "the failed copy consumes the single failure");
+    Require(destination.impl == nullptr, "a failed copy leaves the destination null");
+    Require(source.impl == sourceImpl, "a failed copy leaves the source handle unchanged");
+    Require(_ZNK3sce3Xml13AttributeList9getLengthEv(&source) == 2, "a failed copy leaves the source length unchanged");
+    _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(&result, &source, &name);
+    Require(Read(result) == "one", "a failed copy leaves the first source value unchanged");
+    _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(&result, &source, &second);
+    Require(Read(result) == "two", "a failed copy leaves the second source value unchanged");
+    Require(f.LiveBlocks() == before + 1, "a failed copy leaves the live block count unchanged");
+
+    _ZN3sce3Xml13AttributeListC1ERKS1_(&destination, &source);
+    Require(destination.impl != nullptr, "a retry on the same destination succeeds");
+    Require(destination.impl != source.impl, "the retry has a separate handle");
+    Require(_ZNK3sce3Xml13AttributeList9getLengthEv(&destination) == 2, "the retry copies both attributes");
+    _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(&result, &destination, &name);
+    Require(Read(result) == "one", "the retry copies the first value");
+    _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(&result, &destination, &second);
+    Require(Read(result) == "two", "the retry copies the second value");
+    Require(f.LiveBlocks() == before + 2, "the retry takes one block");
+
+    Require(_ZN3sce3Xml13AttributeList5clearEv(&destination) == 0, "clear the destination");
+    Require(_ZNK3sce3Xml13AttributeList9getLengthEv(&destination) == 0, "the destination clears independently");
+    Require(_ZNK3sce3Xml13AttributeList9getLengthEv(&source) == 2, "clearing the destination leaves the source unchanged");
+    _ZN3sce3Xml13AttributeListD1Ev(&destination);
+    Require(f.LiveBlocks() == before + 1, "the destination teardown frees its block");
+    Require(_ZNK3sce3Xml13AttributeList9getLengthEv(&source) == 2, "the source survives destination teardown");
+    _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(&result, &source, &name);
+    Require(Read(result) == "one", "the source value survives destination teardown");
+    _ZN3sce3Xml13AttributeListD1Ev(&source);
+    Require(f.LiveBlocks() == before, "the source teardown frees its block");
+}
+
 }
 
 int main() {
@@ -397,6 +546,8 @@ int main() {
     TestAttr();
     TestAllocationAccounting();
     TestUnreadableString();
+    TestCopyAllocationFailureRetry();
+    TestUnwritableResult();
     std::puts("guest_xml_attribute_list: all checks passed");
     return 0;
 }

@@ -1,7 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_UPSCALEMODE_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_UPSCALEMODE_HPP
 
-#include <charconv>
+#include "DecimalFloat.hpp"
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
@@ -43,10 +43,9 @@ inline UpscaleMode SelectUpscaleMode(const char* upscale, const char* sharpness,
         }
     }
     if (sharpness != nullptr && *sharpness != '\0') {
-        const std::string_view text(sharpness);
         float value = 0.0f;
-        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
-        if (error != std::errc{} || end != text.data() + text.size() || !std::isfinite(value) || value < 0.0f || value > 2.0f) throw std::runtime_error("Vulkan presentation: ANYPS5_FSR_SHARPNESS must be a number from 0.0 to 2.0");
+        const auto error = DecimalFloat::ParseTerminated(sharpness, value);
+        if (error != std::errc{} || !std::isfinite(value) || value < 0.0f || value > 2.0f) throw std::runtime_error("Vulkan presentation: ANYPS5_FSR_SHARPNESS must be a number from 0.0 to 2.0");
         mode.sharpness = value;
     }
     const char* qualitySetting = dlssQuality != nullptr ? dlssQuality : std::getenv("ANYPS5_DLSS_QUALITY");
@@ -55,10 +54,9 @@ inline UpscaleMode SelectUpscaleMode(const char* upscale, const char* sharpness,
     }
     const char* dlssSharpnessSetting = dlssSharpness != nullptr ? dlssSharpness : std::getenv("ANYPS5_DLSS_SHARPNESS");
     if (dlssSharpnessSetting != nullptr && *dlssSharpnessSetting != '\0') {
-        const std::string_view text(dlssSharpnessSetting);
         float value = 0.0f;
-        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
-        if (error != std::errc{} || end != text.data() + text.size() || !std::isfinite(value) || value < 0.0f || value > 1.0f) throw std::runtime_error("Vulkan presentation: ANYPS5_DLSS_SHARPNESS must be a number from 0.0 to 1.0");
+        const auto error = DecimalFloat::ParseTerminated(dlssSharpnessSetting, value);
+        if (error != std::errc{} || !std::isfinite(value) || value < 0.0f || value > 1.0f) throw std::runtime_error("Vulkan presentation: ANYPS5_DLSS_SHARPNESS must be a number from 0.0 to 1.0");
         mode.sharpness = value;
     }
     return mode;

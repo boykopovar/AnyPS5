@@ -1,0 +1,5 @@
+# libkernel
+
+## add Functional
+
+- [sceKernelRaiseException](../../../core/libs/prx/libkernel/System/src/Exception.cpp) on Windows reaches a thread blocked in a libkernel socket receive, send, `poll`, `select` or `pselect` ([Udp.cpp](../../../core/libs/prx/libkernel/Socket/src/Udp.cpp)), or in a libSceNet send, receive or `sceNetEpollWait`, within 10 ms (a host choice; up to 10 ms per kind of descriptor in a mixed `select`). `poll`, `select` and `pselect` then fail with `EINTR` (FreeBSD 11.4; console unverified). On Linux and macOS the interrupted host `poll` does that, but a raise between two host polls runs the handler and the call keeps waiting. A `poll` without descriptors or timeout keeps waiting on every host, and so do a timed `poll` and a `select` without descriptors on Linux and macOS. The libkernel equeue poll, a blocking `accept` or `connect` and the remaining libSceNet polls deliver only on return to guest code. PPSA28769 stopped on its loading screen when its collector could not suspend such threads

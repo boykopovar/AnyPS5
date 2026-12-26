@@ -1,13 +1,32 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/general/AsmMacros.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <initializer_list>
 #include <limits>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 
 extern "C" {
@@ -439,8 +458,51 @@ void TestPlatformTimeRanges() {
     WTF::MediaTime fiveTime = _ZN3WTF9MediaTime16createWithDoubleEd(5.0);
     WTF::MediaTime zeroTime = _ZN3WTF9MediaTime8zeroTimeEv();
     _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(&invalidAddRanges, fiveTime, zeroTime);
-    Require(_ZNK7WebCore18PlatformTimeRanges6lengthEv(&invalidAddRanges) == 0);
+    Require(_ZNK7WebCore18PlatformTimeRanges6lengthEv(&invalidAddRanges) == 1);
+    WTF::MediaTime invalidAddStart = _ZNK7WebCore18PlatformTimeRanges5startEj(&invalidAddRanges, 0);
+    Require(_ZNK3WTF9MediaTime8toDoubleEv(&invalidAddStart) == 5.0);
+    WTF::MediaTime invalidAddEnd = _ZNK7WebCore18PlatformTimeRanges3endEj(&invalidAddRanges, 0);
+    Require(_ZNK3WTF9MediaTime8toDoubleEv(&invalidAddEnd) == 0.0);
     _ZN7WebCore18PlatformTimeRangesD1Ev(&invalidAddRanges);
+
+    WebCore::PlatformTimeRanges tieRanges;
+    _ZN7WebCore18PlatformTimeRangesC1Ev(&tieRanges);
+    WTF::MediaTime tieStart;
+    WTF::MediaTime tieEnd;
+    _ZN3WTF9MediaTimeC1Eljh(&tieStart, 0, 1000, WTF::MediaTime::Valid);
+    _ZN3WTF9MediaTimeC1Eljh(&tieEnd, 5000, 1000, WTF::MediaTime::Valid);
+    _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(&tieRanges, tieStart, tieEnd);
+    WTF::MediaTime sameStart;
+    WTF::MediaTime sameEnd;
+    _ZN3WTF9MediaTimeC1Eljh(&sameStart, 0, 90000, WTF::MediaTime::Valid);
+    _ZN3WTF9MediaTimeC1Eljh(&sameEnd, 450000, 90000, WTF::MediaTime::Valid);
+    _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(&tieRanges, sameStart, sameEnd);
+    Require(_ZNK7WebCore18PlatformTimeRanges6lengthEv(&tieRanges) == 1);
+    bool tieValid = false;
+    WTF::MediaTime mergedStart = _ZNK7WebCore18PlatformTimeRanges5startEjRb(&tieRanges, 0, tieValid);
+    Require(tieValid && mergedStart.m_timeValue == 0 && mergedStart.m_timeScale == 90000);
+    WTF::MediaTime mergedEnd = _ZNK7WebCore18PlatformTimeRanges3endEjRb(&tieRanges, 0, tieValid);
+    Require(tieValid && mergedEnd.m_timeValue == 450000 && mergedEnd.m_timeScale == 90000);
+    WTF::MediaTime shortStart;
+    WTF::MediaTime shortEnd;
+    _ZN3WTF9MediaTimeC1Eljh(&shortStart, 0, 30000, WTF::MediaTime::Valid);
+    _ZN3WTF9MediaTimeC1Eljh(&shortEnd, 60000, 30000, WTF::MediaTime::Valid);
+    _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(&tieRanges, shortStart, shortEnd);
+    Require(_ZNK7WebCore18PlatformTimeRanges6lengthEv(&tieRanges) == 1);
+    mergedStart = _ZNK7WebCore18PlatformTimeRanges5startEjRb(&tieRanges, 0, tieValid);
+    Require(tieValid && mergedStart.m_timeValue == 0 && mergedStart.m_timeScale == 30000);
+    mergedEnd = _ZNK7WebCore18PlatformTimeRanges3endEjRb(&tieRanges, 0, tieValid);
+    Require(tieValid && mergedEnd.m_timeValue == 450000 && mergedEnd.m_timeScale == 90000);
+    WTF::MediaTime doubleStart = _ZN3WTF9MediaTime16createWithDoubleEd(0.0);
+    WTF::MediaTime doubleEnd = _ZN3WTF9MediaTime16createWithDoubleEd(5.0);
+    _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(&tieRanges, doubleStart, doubleEnd);
+    Require(_ZNK7WebCore18PlatformTimeRanges6lengthEv(&tieRanges) == 1);
+    mergedStart = _ZNK7WebCore18PlatformTimeRanges5startEjRb(&tieRanges, 0, tieValid);
+    Require(tieValid && (mergedStart.m_timeFlags & WTF::MediaTime::DoubleValue) != 0);
+    mergedEnd = _ZNK7WebCore18PlatformTimeRanges3endEjRb(&tieRanges, 0, tieValid);
+    Require(tieValid && (mergedEnd.m_timeFlags & WTF::MediaTime::DoubleValue) != 0);
+    Require(_ZNK3WTF9MediaTime8toDoubleEv(&mergedEnd) == 5.0);
+    _ZN7WebCore18PlatformTimeRangesD1Ev(&tieRanges);
 
     WebCore::PlatformTimeRanges ranges;
     _ZN7WebCore18PlatformTimeRangesC1Ev(&ranges);
@@ -588,6 +650,132 @@ void TestPlatformTimeRanges() {
     _ZN7WebCore18PlatformTimeRangesD1Ev(&emptyRanges);
 }
 
+struct ExpectedRange {
+    double start;
+    double end;
+};
+
+bool SameTime(const WTF::MediaTime& time, double expected) {
+    if (std::isnan(expected)) return _ZNK3WTF9MediaTime9isInvalidEv(&time);
+    return _ZNK3WTF9MediaTime7isValidEv(&time) && _ZNK3WTF9MediaTime8toDoubleEv(&time) == expected;
+}
+
+bool RangesAre(const WebCore::PlatformTimeRanges* ranges, std::initializer_list<ExpectedRange> expected) {
+    if (_ZNK7WebCore18PlatformTimeRanges6lengthEv(ranges) != expected.size()) return false;
+    unsigned index = 0;
+    for (const ExpectedRange& range : expected) {
+        bool valid = false;
+        WTF::MediaTime start = _ZNK7WebCore18PlatformTimeRanges5startEjRb(ranges, index, valid);
+        if (!valid || !SameTime(start, range.start)) return false;
+        valid = false;
+        WTF::MediaTime end = _ZNK7WebCore18PlatformTimeRanges3endEjRb(ranges, index, valid);
+        if (!valid || !SameTime(end, range.end)) return false;
+        ++index;
+    }
+    return true;
+}
+
+void AddRange(WebCore::PlatformTimeRanges* ranges, double start, double end) {
+    WTF::MediaTime first = _ZN3WTF9MediaTime16createWithDoubleEd(start);
+    WTF::MediaTime last = _ZN3WTF9MediaTime16createWithDoubleEd(end);
+    _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(ranges, first, last);
+}
+
+bool AddGives(std::initializer_list<ExpectedRange> initial, double start, double end, std::initializer_list<ExpectedRange> expected) {
+    WebCore::PlatformTimeRanges ranges;
+    _ZN7WebCore18PlatformTimeRangesC1Ev(&ranges);
+    for (const ExpectedRange& range : initial) AddRange(&ranges, range.start, range.end);
+    bool same = RangesAre(&ranges, initial);
+    AddRange(&ranges, start, end);
+    same = same && RangesAre(&ranges, expected);
+    _ZN7WebCore18PlatformTimeRangesD1Ev(&ranges);
+    return same;
+}
+
+bool TimeRangesAre(const WebCore::TimeRanges* ranges, std::initializer_list<ExpectedRange> expected) {
+    if (_ZNK7WebCore10TimeRanges6lengthEv(ranges) != expected.size()) return false;
+    unsigned index = 0;
+    for (const ExpectedRange& range : expected) {
+        auto start = _ZNK7WebCore10TimeRanges5startEj(ranges, index);
+        auto end = _ZNK7WebCore10TimeRanges3endEj(ranges, index);
+        if (start.hasException() || end.hasException()) return false;
+        const double first = start.returnValue();
+        const double last = end.returnValue();
+        if (std::isnan(range.start) ? !std::isnan(first) : first != range.start) return false;
+        if (std::isnan(range.end) ? !std::isnan(last) : last != range.end) return false;
+        ++index;
+    }
+    return _ZNK7WebCore10TimeRanges5startEj(ranges, index).hasException();
+}
+
+void TestRangesAddedOutOfOrder() {
+    const double notANumber = std::numeric_limits<double>::quiet_NaN();
+    Require(AddGives({}, 5.0, 3.0, {{5.0, 3.0}}));
+    Require(AddGives({}, notANumber, 1.0, {{notANumber, 1.0}}));
+    Require(AddGives({}, notANumber, notANumber, {{notANumber, notANumber}}));
+    Require(AddGives({}, 1.0, notANumber, {{1.0, notANumber}}));
+    Require(AddGives({}, 3.0, 5.0, {{3.0, 5.0}}));
+
+    Require(AddGives({{0.0, 1.0}}, 5.0, 3.0, {{0.0, 1.0}, {5.0, 3.0}}));
+    Require(AddGives({{0.0, 1.0}}, -2.0, -3.0, {{-2.0, -3.0}, {0.0, 1.0}}));
+    Require(AddGives({{0.0, 1.0}}, 2.0, 0.5, {{0.0, 1.0}, {2.0, 0.5}}));
+    Require(AddGives({{0.0, 1.0}}, 0.5, -1.0, {{0.0, 1.0}}));
+    Require(AddGives({{0.0, 1.0}}, 1.0, 0.0, {{0.0, 1.0}}));
+
+    Require(AddGives({{0.0, 1.0}, {10.0, 11.0}}, -2.0, -3.0, {{-2.0, -3.0}, {0.0, 1.0}, {10.0, 11.0}}));
+    Require(AddGives({{0.0, 1.0}, {10.0, 11.0}}, 5.0, 4.0, {{0.0, 1.0}, {5.0, 4.0}, {10.0, 11.0}}));
+    Require(AddGives({{0.0, 1.0}, {10.0, 11.0}}, 5.0, 0.5, {{0.0, 1.0}, {5.0, 0.5}, {10.0, 11.0}}));
+    Require(AddGives({{0.0, 1.0}, {10.0, 11.0}}, 20.0, 15.0, {{0.0, 1.0}, {10.0, 11.0}, {20.0, 15.0}}));
+    Require(AddGives({{0.0, 1.0}, {10.0, 11.0}}, 12.0, 10.5, {{0.0, 1.0}, {10.0, 11.0}, {12.0, 10.5}}));
+    Require(AddGives({{0.0, 1.0}, {10.0, 11.0}}, 10.5, 0.5, {{0.0, 1.0}, {10.0, 11.0}}));
+    Require(AddGives({{0.0, 1.0}, {10.0, 11.0}}, 0.5, -1.0, {{0.0, 1.0}, {10.0, 11.0}}));
+    Require(AddGives({{0.0, 1.0}, {10.0, 11.0}}, 11.0, 10.0, {{0.0, 1.0}, {10.0, 11.0}}));
+    Require(AddGives({{0.0, 1.0}, {10.0, 11.0}}, 10.0, 1.0, {{0.0, 1.0}, {10.0, 11.0}}));
+    Require(AddGives({{0.0, 1.0}, {10.0, 11.0}}, 10.5, 5.0, {{0.0, 1.0}, {10.0, 11.0}}));
+    Require(AddGives({{0.0, 1.0}, {10.0, 11.0}}, notANumber, 0.5, {{0.0, 1.0}, {notANumber, 0.5}, {10.0, 11.0}}));
+    Require(AddGives({{0.0, 1.0}, {10.0, 11.0}}, notANumber, 20.0, {{0.0, 1.0}, {10.0, 11.0}, {notANumber, 20.0}}));
+    Require(AddGives({{0.0, 1.0}, {10.0, 11.0}}, 5.0, notANumber, {{0.0, 1.0}, {5.0, notANumber}}));
+    Require(AddGives({{0.0, 1.0}, {10.0, 11.0}}, 5.0, 6.0, {{0.0, 1.0}, {5.0, 6.0}, {10.0, 11.0}}));
+    Require(AddGives({{0.0, 1.0}, {10.0, 11.0}}, 0.5, 10.5, {{0.0, 11.0}}));
+
+    WTF::MediaTime five = _ZN3WTF9MediaTime16createWithDoubleEd(5.0);
+    WTF::MediaTime three = _ZN3WTF9MediaTime16createWithDoubleEd(3.0);
+    WebCore::PlatformTimeRanges constructed;
+    _ZN7WebCore18PlatformTimeRangesC1ERKN3WTF9MediaTimeES4_(&constructed, five, three);
+    Require(RangesAre(&constructed, {{5.0, 3.0}}));
+    _ZN7WebCore18PlatformTimeRangesD1Ev(&constructed);
+    WebCore::PlatformTimeRanges constructedBase;
+    _ZN7WebCore18PlatformTimeRangesC2ERKN3WTF9MediaTimeES4_(&constructedBase, five, three);
+    Require(RangesAre(&constructedBase, {{5.0, 3.0}}));
+    _ZN7WebCore18PlatformTimeRangesD2Ev(&constructedBase);
+
+    auto created = _ZN7WebCore10TimeRanges6createEdd(5.0, 3.0);
+    Require(TimeRangesAre(created.get(), {{5.0, 3.0}}));
+    auto createdFromNan = _ZN7WebCore10TimeRanges6createEdd(notANumber, 1.0);
+    Require(TimeRangesAre(createdFromNan.get(), {{notANumber, 1.0}}));
+    auto createdInOrder = _ZN7WebCore10TimeRanges6createEdd(3.0, 5.0);
+    Require(TimeRangesAre(createdInOrder.get(), {{3.0, 5.0}}));
+
+    WebCore::TimeRanges object;
+    _ZN7WebCore10TimeRangesC1Edd(&object, 5.0, 3.0);
+    Require(TimeRangesAre(&object, {{5.0, 3.0}}));
+    _ZN7WebCore18PlatformTimeRangesD1Ev(&object.m_ranges);
+    WebCore::TimeRanges baseObject;
+    _ZN7WebCore10TimeRangesC2Edd(&baseObject, 5.0, 3.0);
+    Require(TimeRangesAre(&baseObject, {{5.0, 3.0}}));
+    _ZN7WebCore18PlatformTimeRangesD1Ev(&baseObject.m_ranges);
+
+    auto added = _ZN7WebCore10TimeRanges6createEv();
+    _ZN7WebCore10TimeRanges3addEdd(added.get(), 10.0, 5.0);
+    Require(TimeRangesAre(added.get(), {{10.0, 5.0}}));
+    _ZN7WebCore10TimeRanges3addEdd(added.get(), 1.0, 4.0);
+    Require(TimeRangesAre(added.get(), {{1.0, 4.0}, {10.0, 5.0}}));
+    _ZN7WebCore10TimeRanges3addEdd(added.get(), 20.0, notANumber);
+    Require(TimeRangesAre(added.get(), {{1.0, 4.0}, {10.0, 5.0}, {20.0, notANumber}}));
+    _ZN7WebCore10TimeRanges3addEdd(added.get(), 3.0, 2.0);
+    Require(TimeRangesAre(added.get(), {{1.0, 4.0}, {10.0, 5.0}, {20.0, notANumber}}));
+}
+
 void TestTimeRanges() {
     WebCore::TimeRanges trObj1;
     _ZN7WebCore10TimeRangesC1Ev(&trObj1);
@@ -606,9 +794,6 @@ void TestTimeRanges() {
     Require(_ZNK7WebCore10TimeRanges6lengthEv(&trObj4) == 1);
 
     auto tr = _ZN7WebCore10TimeRanges6createEv();
-    Require(_ZNK7WebCore10TimeRanges6lengthEv(tr.get()) == 0);
-
-    _ZN7WebCore10TimeRanges3addEdd(tr.get(), 10.0, 5.0);
     Require(_ZNK7WebCore10TimeRanges6lengthEv(tr.get()) == 0);
 
     _ZN7WebCore10TimeRanges3addEdd(tr.get(), 1.0, 4.0);
@@ -641,6 +826,264 @@ void TestTimeRanges() {
     Require(_ZNK7WebCore10TimeRanges6lengthEv(tr.get()) == 1);
     Require(_ZNK7WebCore10TimeRanges5startEj(tr.get(), 0).returnValue() == 3.0);
     Require(_ZNK7WebCore10TimeRanges3endEj(tr.get(), 0).returnValue() == 4.0);
+}
+
+void RequireMediaTimeString(const WTF::MediaTime& time, const char* expected) {
+    const NKWebKit::WtfAbi::String value = _ZNK3WTF9MediaTime8toStringEv(&time);
+    Require(value.impl != nullptr);
+    Require((value.impl->hashAndFlags & 4) != 0);
+    const std::size_t length = std::strlen(expected);
+    Require(value.impl->length == length);
+    Require(std::memcmp(value.impl->data, expected, length) == 0);
+}
+
+WTF::MediaTime DoubleMediaTime(double value) {
+    WTF::MediaTime time(0, WTF::MediaTime::DefaultTimeScale, WTF::MediaTime::Valid | WTF::MediaTime::DoubleValue);
+    time.m_timeValueAsDouble = value;
+    return time;
+}
+
+void TestMediaTimeToString() {
+    RequireMediaTimeString(WTF::MediaTime(1, 2, WTF::MediaTime::Valid), "{1/2 = 0.5}");
+    RequireMediaTimeString(WTF::MediaTime(-1, 3, WTF::MediaTime::Valid), "{-1/3 = -0.3333333333333333}");
+    RequireMediaTimeString(WTF::MediaTime(123456789, 1000, WTF::MediaTime::Valid), "{123456789/1000 = 123456.789}");
+    RequireMediaTimeString(WTF::MediaTime(5, 4294967295u, WTF::MediaTime::Valid), "{5/4294967295 = 1.1641532185403987e-9}");
+    RequireMediaTimeString(WTF::MediaTime(0, 1, WTF::MediaTime::Valid), "{0/1 = 0}");
+    RequireMediaTimeString(WTF::MediaTime(), "{0/0 = NaN, invalid}");
+    RequireMediaTimeString(_ZN3WTF9MediaTime11invalidTimeEv(), "{-1/1 = NaN, invalid}");
+    RequireMediaTimeString(_ZN3WTF9MediaTime20positiveInfiniteTimeEv(), "{0/1 = Infinity}");
+    RequireMediaTimeString(_ZN3WTF9MediaTime20negativeInfiniteTimeEv(), "{-1/1 = -Infinity}");
+    RequireMediaTimeString(_ZN3WTF9MediaTime14indefiniteTimeEv(), "{0/1 = NaN}");
+    RequireMediaTimeString(DoubleMediaTime(1.5), "{1.5}");
+    RequireMediaTimeString(DoubleMediaTime(-0.0), "{0}");
+    RequireMediaTimeString(DoubleMediaTime(1e20), "{100000000000000000000}");
+    RequireMediaTimeString(DoubleMediaTime(1e21), "{1e+21}");
+    RequireMediaTimeString(DoubleMediaTime(-2.5e22), "{-2.5e+22}");
+    RequireMediaTimeString(DoubleMediaTime(0.000001), "{0.000001}");
+    RequireMediaTimeString(DoubleMediaTime(1.5e-7), "{1.5e-7}");
+    RequireMediaTimeString(DoubleMediaTime(5e-324), "{5e-324}");
+}
+
+std::uintptr_t g_hostWriteAddr = 0;
+std::size_t g_hostWriteBytes = 0;
+std::size_t g_hostWriteHits = 0;
+
+void HostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_hostWriteAddr && bytes == g_hostWriteBytes) ++g_hostWriteHits;
+    errno = EIO;
+}
+
+class MappedPage {
+public:
+    MappedPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        bytes = info.dwPageSize;
+        data = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(data != nullptr);
+#else
+        const long pageSize = sysconf(_SC_PAGESIZE);
+        Require(pageSize > 0);
+        bytes = static_cast<std::size_t>(pageSize);
+        data = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(data != MAP_FAILED);
+#endif
+    }
+    ~MappedPage() {
+#ifdef _WIN32
+        VirtualFree(data, 0, MEM_RELEASE);
+#else
+        munmap(data, bytes);
+#endif
+    }
+    void ProtectReadOnly() {
+#ifdef _WIN32
+        DWORD previous{};
+        Require(VirtualProtect(data, bytes, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(data, bytes, PROT_READ) == 0);
+#endif
+    }
+    void ProtectReadWrite() {
+#ifdef _WIN32
+        DWORD previous{};
+        Require(VirtualProtect(data, bytes, PAGE_READWRITE, &previous) != 0);
+#else
+        Require(mprotect(data, bytes, PROT_READ | PROT_WRITE) == 0);
+#endif
+    }
+    void* Data() const { return data; }
+    std::size_t Size() const { return bytes; }
+
+private:
+    void* data = nullptr;
+    std::size_t bytes = 0;
+};
+
+void TestPlatformTimeRangesHostWriteGuards() {
+    const WTF::MediaTime zero = _ZN3WTF9MediaTime16createWithDoubleEd(0.0);
+    const WTF::MediaTime five = _ZN3WTF9MediaTime16createWithDoubleEd(5.0);
+    const WTF::MediaTime ten = _ZN3WTF9MediaTime16createWithDoubleEd(10.0);
+    const WTF::MediaTime fifteen = _ZN3WTF9MediaTime16createWithDoubleEd(15.0);
+
+    {
+        MappedPage destPage;
+        MappedPage bufPage;
+        auto* dest = static_cast<WebCore::PlatformTimeRanges*>(destPage.Data());
+        auto* buf = static_cast<WebCore::PlatformTimeRanges::Range*>(bufPage.Data());
+        dest->m_ranges.m_buffer = buf;
+        dest->m_ranges.m_capacity = 4;
+        dest->m_ranges.m_size = 0;
+        destPage.ProtectReadOnly();
+
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(dest);
+        g_hostWriteBytes = sizeof(WebCore::PlatformTimeRanges::VectorRange);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        errno = EINVAL;
+        bool rejected = false;
+        try {
+            _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(dest, zero, five);
+        } catch (const std::exception&) {
+            rejected = true;
+        }
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(rejected && errno == EINVAL && g_hostWriteHits == 1);
+    }
+
+    {
+        MappedPage destPage;
+        MappedPage bufPage;
+        auto* dest = static_cast<WebCore::PlatformTimeRanges*>(destPage.Data());
+        auto* buf = static_cast<WebCore::PlatformTimeRanges::Range*>(bufPage.Data());
+        dest->m_ranges.m_buffer = buf;
+        dest->m_ranges.m_capacity = 4;
+        dest->m_ranges.m_size = 0;
+        bufPage.ProtectReadOnly();
+
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(buf);
+        g_hostWriteBytes = sizeof(WebCore::PlatformTimeRanges::Range);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        errno = EINVAL;
+        bool rejected = false;
+        try {
+            _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(dest, zero, five);
+        } catch (const std::exception&) {
+            rejected = true;
+        }
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(rejected && errno == EINVAL && g_hostWriteHits == 1);
+    }
+
+    {
+        MappedPage destPage;
+        MappedPage bufPage;
+        auto* dest = static_cast<WebCore::PlatformTimeRanges*>(destPage.Data());
+        auto* buf = static_cast<WebCore::PlatformTimeRanges::Range*>(bufPage.Data());
+        dest->m_ranges.m_buffer = buf;
+        dest->m_ranges.m_capacity = 4;
+        dest->m_ranges.m_size = 0;
+
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(buf);
+        g_hostWriteBytes = sizeof(WebCore::PlatformTimeRanges::Range);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        errno = EINVAL;
+        _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(dest, zero, five);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(errno == EINVAL && g_hostWriteHits == 2);
+        Require(_ZNK7WebCore18PlatformTimeRanges6lengthEv(dest) == 1);
+        const WTF::MediaTime end0 = _ZNK7WebCore18PlatformTimeRanges3endEj(dest, 0);
+        Require(_ZNK3WTF9MediaTime8toDoubleEv(&end0) == 5.0);
+
+#ifndef _WIN32
+        if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(destPage.Data(), destPage.Size());
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(bufPage.Data(), bufPage.Size());
+            if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(destPage.Data()), destPage.Size()) &&
+                GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(bufPage.Data()), bufPage.Size())) {
+                const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(destPage.Data()), destPage.Size(), ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(destPage.Data()), destPage.Size(), ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(bufPage.Data()), bufPage.Size(), ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(bufPage.Data()), bufPage.Size(), ignore, nullptr);
+                errno = EINVAL;
+                _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(dest, ten, fifteen);
+                Require(errno == EINVAL);
+                Require(_ZNK7WebCore18PlatformTimeRanges6lengthEv(dest) == 2);
+                const WTF::MediaTime end1 = _ZNK7WebCore18PlatformTimeRanges3endEj(dest, 1);
+                Require(_ZNK3WTF9MediaTime8toDoubleEv(&end1) == 15.0);
+            }
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(bufPage.Data(), bufPage.Size());
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(destPage.Data(), destPage.Size());
+        }
+#endif
+    }
+
+    {
+        MappedPage selfPage;
+        MappedPage sourcePage;
+        auto* self = static_cast<WebCore::PlatformTimeRanges*>(selfPage.Data());
+        auto* source = static_cast<WebCore::PlatformTimeRanges::VectorRange*>(sourcePage.Data());
+        source->m_buffer = nullptr;
+        source->m_capacity = 0;
+        source->m_size = 0;
+        sourcePage.ProtectReadOnly();
+
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(source);
+        g_hostWriteBytes = sizeof(WebCore::PlatformTimeRanges::VectorRange);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        errno = EINVAL;
+        bool rejected = false;
+        try {
+            _ZN7WebCore18PlatformTimeRangesC1EON3WTF6VectorINS0_5RangeELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(self, source);
+        } catch (const std::exception&) {
+            rejected = true;
+        }
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(rejected && errno == EINVAL && g_hostWriteHits == 1);
+
+        sourcePage.ProtectReadWrite();
+        source->m_buffer = nullptr;
+        source->m_capacity = 3;
+        source->m_size = 0;
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(source);
+        g_hostWriteBytes = sizeof(WebCore::PlatformTimeRanges::VectorRange);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        errno = EINVAL;
+        _ZN7WebCore18PlatformTimeRangesC1EON3WTF6VectorINS0_5RangeELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(self, source);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(errno == EINVAL && g_hostWriteHits == 2);
+        Require(self->m_ranges.m_capacity == 3 && source->m_capacity == 0);
+
+#ifndef _WIN32
+        if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+            source->m_buffer = nullptr;
+            source->m_capacity = 5;
+            source->m_size = 0;
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(selfPage.Data(), selfPage.Size());
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(sourcePage.Data(), sourcePage.Size());
+            if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(selfPage.Data()), selfPage.Size()) &&
+                GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(sourcePage.Data()), sourcePage.Size())) {
+                const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(selfPage.Data()), selfPage.Size(), ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(selfPage.Data()), selfPage.Size(), ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(sourcePage.Data()), sourcePage.Size(), ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(sourcePage.Data()), sourcePage.Size(), ignore, nullptr);
+                errno = EINVAL;
+                _ZN7WebCore18PlatformTimeRangesC1EON3WTF6VectorINS0_5RangeELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(self, source);
+                Require(errno == EINVAL);
+                Require(self->m_ranges.m_capacity == 5 && source->m_capacity == 0);
+            }
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(sourcePage.Data(), sourcePage.Size());
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(selfPage.Data(), selfPage.Size());
+        }
+#endif
+    }
 }
 
 } // namespace
@@ -684,8 +1127,11 @@ int main(int argc, char** argv) {
     TestMediaTimeArithmeticAndComparison();
     TestMediaTimeOverflow();
     TestMediaTimeMemory();
+    TestRangesAddedOutOfOrder();
     TestPlatformTimeRanges();
     TestTimeRanges();
+    TestMediaTimeToString();
+    TestPlatformTimeRangesHostWriteGuards();
     std::printf("MediaTime and TimeRanges tests passed successfully!\n");
     return 0;
 }

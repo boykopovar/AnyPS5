@@ -6,12 +6,18 @@ on:
       - .github/workflows/web-tests.yml
       - demo/web/**
       - tools/test_web.py
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/web-tests.yml
+      - demo/web/**
+      - tools/test_web.py
 
 permissions:
   contents: read
 
 concurrency:
-  group: web-tests-${{ github.event.pull_request.number }}
+  group: web-tests-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:

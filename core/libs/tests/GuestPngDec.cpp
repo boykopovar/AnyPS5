@@ -14,9 +14,16 @@
 #include <iterator>
 #include <source_location>
 #include <span>
+#include <stdexcept>
 #include <tuple>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static void ClobberErrno(std::uintptr_t, std::size_t) { errno = 99; }
 
@@ -35,6 +42,373 @@ static void Require(bool value, std::source_location location = std::source_loca
     if (value) return;
     std::fprintf(stderr, "%s:%u: PNG decoder assertion failed\n", location.file_name(), location.line());
     std::abort();
+}
+
+struct StreamFeed {
+    const std::uint8_t* data;
+    std::size_t remaining;
+};
+
+static std::int32_t APS5_VABI FeedStream(PngDecInputChunk* chunk, void* arg) {
+    auto* feed = static_cast<StreamFeed*>(arg);
+    if (!chunk || !feed) return -1;
+    chunk->data = feed->data;
+    chunk->size = static_cast<std::uint32_t>(feed->remaining);
+    feed->remaining = 0;
+    return 0;
+}
+
+class GuardedHandlePage {
+public:
+    GuardedHandlePage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        memory = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS));
+        Require(memory != nullptr);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        Require(size > 0);
+        pageSize = static_cast<std::size_t>(size);
+        memory = static_cast<std::uint8_t*>(mmap(nullptr, pageSize * 3, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        Require(memory != MAP_FAILED);
+#endif
+        Protect(false);
+        std::memset(memory + pageSize, 0x5A, pageSize);
+    }
+
+    ~GuardedHandlePage() {
+#ifdef _WIN32
+        Require(VirtualFree(memory, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(memory, pageSize * 3) == 0);
+#endif
+    }
+
+    GuardedHandlePage(const GuardedHandlePage&) = delete;
+    GuardedHandlePage& operator=(const GuardedHandlePage&) = delete;
+
+    void Protect(bool readOnly) {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(memory + pageSize, pageSize, readOnly ? PAGE_READONLY : PAGE_READWRITE, &previous) != 0);
+#else
+        Require(mprotect(memory + pageSize, pageSize, readOnly ? PROT_READ : PROT_READ | PROT_WRITE) == 0);
+#endif
+    }
+
+    std::uint8_t* Data() const { return memory + pageSize; }
+
+    std::uint8_t* End(std::size_t bytes) const {
+        Require(bytes <= pageSize);
+        return memory + pageSize * 2 - bytes;
+    }
+
+private:
+    std::uint8_t* memory = nullptr;
+    std::size_t pageSize = 0;
+};
+
+class PagedWorkMemory {
+public:
+    explicit PagedWorkMemory(std::size_t minBytes) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        pageCount = (minBytes + pageSize - 1) / pageSize;
+        data = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageCount * pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(data != nullptr);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        Require(size > 0);
+        pageSize = static_cast<std::size_t>(size);
+        pageCount = (minBytes + pageSize - 1) / pageSize;
+        data = static_cast<std::uint8_t*>(mmap(nullptr, pageCount * pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        Require(data != MAP_FAILED);
+#endif
+        std::memset(data, 0xA5, pageCount * pageSize);
+    }
+
+    ~PagedWorkMemory() {
+#ifdef _WIN32
+        Require(VirtualFree(data, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(data, pageCount * pageSize) == 0);
+#endif
+    }
+
+    PagedWorkMemory(const PagedWorkMemory&) = delete;
+    PagedWorkMemory& operator=(const PagedWorkMemory&) = delete;
+
+    void ProtectPage(std::size_t index, bool readOnly) {
+        Require(index < pageCount);
+        std::uint8_t* const page = data + index * pageSize;
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(page, pageSize, readOnly ? PAGE_READONLY : PAGE_READWRITE, &previous) != 0);
+#else
+        Require(mprotect(page, pageSize, readOnly ? PROT_READ : PROT_READ | PROT_WRITE) == 0);
+#endif
+    }
+
+    std::uint8_t* Data() const { return data; }
+    std::size_t PageSize() const { return pageSize; }
+
+private:
+    std::uint8_t* data = nullptr;
+    std::size_t pageSize = 0;
+    std::size_t pageCount = 0;
+};
+
+struct RollbackHookState {
+    GuardedHandlePage* handlePage = nullptr;
+    PagedWorkMemory* work = nullptr;
+    std::uintptr_t targetAddress = 0;
+    std::size_t protectPageIndex = 0;
+    bool protectWorkOnHandleWrite = false;
+    bool toggleWorkPage = false;
+    std::size_t workWriteCount = 0;
+};
+
+static RollbackHookState gRollbackHook{};
+
+static void RollbackWriteHook(std::uintptr_t address, std::size_t) {
+    errno = 99;
+    if (gRollbackHook.toggleWorkPage && gRollbackHook.work && address == gRollbackHook.targetAddress) {
+        const std::size_t count = gRollbackHook.workWriteCount++;
+        if (count == 0) gRollbackHook.work->ProtectPage(gRollbackHook.protectPageIndex, true);
+        else if (count == 1) gRollbackHook.work->ProtectPage(gRollbackHook.protectPageIndex, false);
+        return;
+    }
+    if (gRollbackHook.handlePage && address == gRollbackHook.targetAddress) {
+        gRollbackHook.handlePage->Protect(true);
+        if (gRollbackHook.protectWorkOnHandleWrite && gRollbackHook.work) {
+            gRollbackHook.work->ProtectPage(gRollbackHook.protectPageIndex, true);
+        }
+    }
+}
+
+static void CheckCreatePreservesLiveContext(const PngDecCreateParam& param, std::int32_t memorySize, const std::vector<std::uint8_t>& rgbPng) {
+    constexpr std::int32_t invalidAddr = static_cast<std::int32_t>(0x80690001);
+    GuardedHandlePage handlePage;
+    auto* const partialHandle = handlePage.End(sizeof(void*) / 2);
+    auto* const straddlingHandle = reinterpret_cast<void**>(partialHandle);
+
+    std::vector<unsigned char> untouched(static_cast<std::size_t>(memorySize) + 16, 0xA5);
+    errno = 71;
+    Require(scePngDecCreate(&param, untouched.data(), static_cast<std::uint32_t>(memorySize), reinterpret_cast<void**>(0x10)) == invalidAddr);
+    Require(errno == 71);
+    Require(std::all_of(untouched.begin(), untouched.end(), [](unsigned char byte) { return byte == 0xA5; }));
+
+    errno = 71;
+    Require(scePngDecCreate(&param, untouched.data(), static_cast<std::uint32_t>(memorySize), straddlingHandle) == invalidAddr);
+    Require(errno == 71);
+    Require(std::all_of(untouched.begin(), untouched.end(), [](unsigned char byte) { return byte == 0xA5; }));
+    Require(std::all_of(partialHandle, partialHandle + sizeof(void*) / 2, [](std::uint8_t byte) { return byte == 0x5A; }));
+
+    handlePage.Protect(true);
+    errno = 71;
+    Require(scePngDecCreate(&param, untouched.data(), static_cast<std::uint32_t>(memorySize), reinterpret_cast<void**>(handlePage.Data())) == invalidAddr);
+    Require(errno == 71);
+    Require(std::all_of(untouched.begin(), untouched.end(), [](unsigned char byte) { return byte == 0xA5; }));
+    handlePage.Protect(false);
+
+    void* overflowHandle = reinterpret_cast<void*>(0x12345678);
+    errno = 71;
+    Require(scePngDecCreate(&param, reinterpret_cast<void*>(UINTPTR_MAX - 8), static_cast<std::uint32_t>(memorySize), &overflowHandle) == invalidAddr);
+    Require(errno == 71);
+    Require(overflowHandle == reinterpret_cast<void*>(0x12345678));
+
+    auto* const partialContext = handlePage.End(16);
+    void* contextOutHandle = reinterpret_cast<void*>(0x12345678);
+    errno = 71;
+    Require(scePngDecCreate(&param, partialContext, static_cast<std::uint32_t>(memorySize), &contextOutHandle) == invalidAddr);
+    Require(errno == 71);
+    Require(contextOutHandle == reinterpret_cast<void*>(0x12345678));
+    Require(std::all_of(partialContext, partialContext + 16, [](std::uint8_t byte) { return byte == 0x5A; }));
+
+    std::vector<unsigned char> liveWork(static_cast<std::size_t>(memorySize) + 16, 0xA5);
+    void* liveHandle = nullptr;
+    Require(scePngDecCreate(&param, liveWork.data(), static_cast<std::uint32_t>(memorySize), &liveHandle) == 0);
+    const std::vector<unsigned char> beforeWork = liveWork;
+
+    StreamFeed feed{rgbPng.data(), rgbPng.size()};
+    PngDecInputControlParam streamParam{};
+    streamParam.input = FeedStream;
+    streamParam.input_argument = &feed;
+    streamParam.operation = 0x10;
+    PngDecImageInfo info{};
+    Require(scePngDecDecodeWithInputControl(liveHandle, &streamParam, &info) == 0);
+    Require(info.image_width == 3 && info.image_height == 2);
+
+    errno = 71;
+    Require(scePngDecCreate(&param, liveWork.data(), static_cast<std::uint32_t>(memorySize), reinterpret_cast<void**>(0x10)) == invalidAddr);
+    Require(errno == 71);
+    Require(liveWork == beforeWork);
+
+    errno = 71;
+    Require(scePngDecCreate(&param, liveWork.data(), static_cast<std::uint32_t>(memorySize), straddlingHandle) == invalidAddr);
+    Require(errno == 71);
+    Require(liveWork == beforeWork);
+    Require(std::all_of(partialHandle, partialHandle + sizeof(void*) / 2, [](std::uint8_t byte) { return byte == 0x5A; }));
+
+    handlePage.Protect(true);
+    errno = 71;
+    Require(scePngDecCreate(&param, liveWork.data(), static_cast<std::uint32_t>(memorySize), reinterpret_cast<void**>(handlePage.Data())) == invalidAddr);
+    Require(errno == 71);
+    Require(liveWork == beforeWork);
+    handlePage.Protect(false);
+
+    std::vector<std::uint8_t> streamImage(3 * 2 * 4, 0xCC);
+    streamParam.operation = 0x20;
+    streamParam.image_mem_addr = streamImage.data();
+    streamParam.image_mem_size = static_cast<std::uint32_t>(streamImage.size());
+    streamParam.pixel_format = 0;
+    streamParam.alpha_value = 0x77;
+    streamParam.image_pitch = 3 * 4;
+    Require(scePngDecDecodeWithInputControl(liveHandle, &streamParam, nullptr) == (3 << 16 | 2));
+    for (std::size_t pixel = 0; pixel < 6; ++pixel) {
+        for (std::size_t c = 0; c < 3; ++c) Require(streamImage[pixel * 4 + c] == static_cast<std::uint8_t>(10 + (pixel * 3 + c) * 13));
+        Require(streamImage[pixel * 4 + 3] == 0x77);
+    }
+
+    std::vector<std::uint8_t> directImage(3 * 2 * 4, 0xCC);
+    PngDecDecodeParam directParam{};
+    directParam.png_mem_addr = rgbPng.data();
+    directParam.image_mem_addr = directImage.data();
+    directParam.png_mem_size = static_cast<std::uint32_t>(rgbPng.size());
+    directParam.image_mem_size = static_cast<std::uint32_t>(directImage.size());
+    directParam.pixel_format = 0;
+    directParam.alpha_value = 0x77;
+    Require(scePngDecDecode(liveHandle, &directParam, &info) == (3 << 16 | 2));
+    Require(directImage == streamImage);
+    Require(scePngDecDelete(liveHandle) == 0);
+
+    const PngDecCreateParam replacementParam{sizeof(PngDecCreateParam), 1, 2000};
+    const std::int32_t replacementSize = scePngDecQueryMemorySize(&replacementParam);
+    Require(replacementSize > memorySize);
+
+    {
+        std::vector<unsigned char> rollbackWork(static_cast<std::size_t>(replacementSize) + 16, 0xA5);
+        void* const handleSlot = handlePage.Data();
+        Require(scePngDecCreate(&param, rollbackWork.data(), static_cast<std::uint32_t>(replacementSize), reinterpret_cast<void**>(handleSlot)) == 0);
+        void* rollbackHandle = nullptr;
+        std::memcpy(&rollbackHandle, handleSlot, sizeof(rollbackHandle));
+        const std::vector<unsigned char> expectedWork = rollbackWork;
+
+        StreamFeed rollbackFeed{rgbPng.data(), rgbPng.size()};
+        PngDecInputControlParam rollbackStream{};
+        rollbackStream.input = FeedStream;
+        rollbackStream.input_argument = &rollbackFeed;
+        rollbackStream.operation = 0x10;
+        Require(scePngDecDecodeWithInputControl(rollbackHandle, &rollbackStream, &info) == 0);
+
+        gRollbackHook = RollbackHookState{&handlePage, nullptr, reinterpret_cast<std::uintptr_t>(handleSlot), 0, false, false, 0};
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RollbackWriteHook);
+        errno = 71;
+        Require(scePngDecCreate(&replacementParam, rollbackWork.data(), static_cast<std::uint32_t>(replacementSize), reinterpret_cast<void**>(handleSlot)) == invalidAddr);
+        Require(errno == 71);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
+        gRollbackHook = {};
+        handlePage.Protect(false);
+        Require(rollbackWork == expectedWork);
+
+        std::vector<std::uint8_t> retainedImage(3 * 2 * 4, 0xCC);
+        rollbackStream.operation = 0x20;
+        rollbackStream.image_mem_addr = retainedImage.data();
+        rollbackStream.image_mem_size = static_cast<std::uint32_t>(retainedImage.size());
+        rollbackStream.pixel_format = 0;
+        rollbackStream.alpha_value = 0x77;
+        rollbackStream.image_pitch = 3 * 4;
+        Require(scePngDecDecodeWithInputControl(rollbackHandle, &rollbackStream, nullptr) == (3 << 16 | 2));
+        Require(retainedImage == streamImage);
+        Require(scePngDecDelete(rollbackHandle) == 0);
+    }
+
+    {
+        PagedWorkMemory work(static_cast<std::size_t>(replacementSize) + 4096);
+        void* const handleSlot = handlePage.Data();
+        std::uint8_t* const ctxAddr = work.Data();
+        Require(scePngDecCreate(&param, ctxAddr, static_cast<std::uint32_t>(replacementSize), reinterpret_cast<void**>(handleSlot)) == 0);
+        void* unrecoveredHandle = nullptr;
+        std::memcpy(&unrecoveredHandle, handleSlot, sizeof(unrecoveredHandle));
+
+        StreamFeed lostFeed{rgbPng.data(), rgbPng.size()};
+        PngDecInputControlParam lostStream{};
+        lostStream.input = FeedStream;
+        lostStream.input_argument = &lostFeed;
+        lostStream.operation = 0x10;
+        Require(scePngDecDecodeWithInputControl(unrecoveredHandle, &lostStream, &info) == 0);
+
+        gRollbackHook = RollbackHookState{&handlePage, &work, reinterpret_cast<std::uintptr_t>(handleSlot), 0, true, false, 0};
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RollbackWriteHook);
+        errno = 71;
+        Require(scePngDecCreate(&replacementParam, ctxAddr, static_cast<std::uint32_t>(replacementSize), reinterpret_cast<void**>(handleSlot)) == invalidAddr);
+        Require(errno == 71);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
+        gRollbackHook = {};
+        work.ProtectPage(0, false);
+        handlePage.Protect(false);
+
+        std::vector<std::uint8_t> lostImage(3 * 2 * 4, 0xCC);
+        lostStream.operation = 0x20;
+        lostStream.image_mem_addr = lostImage.data();
+        lostStream.image_mem_size = static_cast<std::uint32_t>(lostImage.size());
+        lostStream.pixel_format = 0;
+        lostStream.alpha_value = 0x77;
+        lostStream.image_pitch = 3 * 4;
+        bool threw = false;
+        try {
+            static_cast<void>(scePngDecDecodeWithInputControl(unrecoveredHandle, &lostStream, nullptr));
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        Require(threw);
+        Require(scePngDecDelete(unrecoveredHandle) == 0);
+    }
+
+    {
+        PagedWorkMemory work(static_cast<std::size_t>(replacementSize) + 16384);
+        std::uint8_t* const ctxAddr = work.Data() + work.PageSize() - 16;
+        void* const handleSlot = handlePage.Data();
+        Require(scePngDecCreate(&param, ctxAddr, static_cast<std::uint32_t>(replacementSize), reinterpret_cast<void**>(handleSlot)) == 0);
+        void* partialHandle = nullptr;
+        std::memcpy(&partialHandle, handleSlot, sizeof(partialHandle));
+        std::vector<std::uint8_t> expectedContext(24);
+        std::memcpy(expectedContext.data(), ctxAddr, expectedContext.size());
+
+        StreamFeed partialFeed{rgbPng.data(), rgbPng.size()};
+        PngDecInputControlParam partialStream{};
+        partialStream.input = FeedStream;
+        partialStream.input_argument = &partialFeed;
+        partialStream.operation = 0x10;
+        Require(scePngDecDecodeWithInputControl(partialHandle, &partialStream, &info) == 0);
+
+        gRollbackHook = RollbackHookState{nullptr, &work, reinterpret_cast<std::uintptr_t>(ctxAddr), 1, false, true, 0};
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RollbackWriteHook);
+        errno = 71;
+        Require(scePngDecCreate(&replacementParam, ctxAddr, static_cast<std::uint32_t>(replacementSize), reinterpret_cast<void**>(handleSlot)) == invalidAddr);
+        Require(errno == 71);
+        const std::size_t writeAttempts = gRollbackHook.workWriteCount;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
+        gRollbackHook = {};
+        work.ProtectPage(1, false);
+        Require(writeAttempts == 2);
+        Require(std::memcmp(ctxAddr, expectedContext.data(), expectedContext.size()) == 0);
+
+        std::vector<std::uint8_t> partialImage(3 * 2 * 4, 0xCC);
+        partialStream.operation = 0x20;
+        partialStream.image_mem_addr = partialImage.data();
+        partialStream.image_mem_size = static_cast<std::uint32_t>(partialImage.size());
+        partialStream.pixel_format = 0;
+        partialStream.alpha_value = 0x77;
+        partialStream.image_pitch = 3 * 4;
+        Require(scePngDecDecodeWithInputControl(partialHandle, &partialStream, nullptr) == (3 << 16 | 2));
+        Require(partialImage == streamImage);
+        Require(scePngDecDelete(partialHandle) == 0);
+    }
 }
 
 static const std::uint8_t PALETTE_TRNS[] = {
@@ -311,6 +685,84 @@ static std::int32_t ParseWith(const std::vector<std::uint8_t>& png, PngDecImageI
     return scePngDecParseHeader(&parse, &info);
 }
 
+static void CheckShortIdat(void* handle) {
+    constexpr auto decodeError = static_cast<std::int32_t>(0x80690012);
+    constexpr std::uint32_t width = 2;
+    constexpr std::uint32_t height = 3;
+    constexpr std::uint32_t pitch = 12;
+    const std::vector<std::uint8_t> rgb = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18};
+    const auto png = Decoder::Png::Encode(rgb, width, height, 3, {0, Decoder::Png::FILTER_NONE});
+    const auto chunks = SplitChunks(png);
+    Require(chunks.size() == 3 && std::strcmp(chunks[1].type, "IDAT") == 0);
+    constexpr std::size_t idatStart = 8 + 12 + 13 + 8;
+    constexpr std::size_t storedBlockHeader = 2 + 5;
+    constexpr std::size_t filteredRowSize = 1 + width * 3;
+
+    for (const auto format : {0, 1}) {
+        for (const auto rows : {0, 1, 2}) {
+            const std::size_t remaining = storedBlockHeader + rows * filteredRowSize + filteredRowSize - 1;
+            const std::vector<std::uint8_t> cut(png.begin(), png.begin() + idatStart + remaining);
+            auto shortChunks = chunks;
+            shortChunks[1].data.resize(remaining);
+            for (const auto& input : {cut, JoinChunks(shortChunks)}) {
+                std::vector<std::uint8_t> output(pitch * height, 0xCC);
+                auto expected = output;
+                for (int y = 0; y < rows; ++y) {
+                    for (std::size_t x = 0; x < width; ++x) {
+                        const auto source = (y * width + x) * 3;
+                        const auto destination = y * pitch + x * 4;
+                        expected[destination] = rgb[source + (format == 0 ? 0 : 2)];
+                        expected[destination + 1] = rgb[source + 1];
+                        expected[destination + 2] = rgb[source + (format == 0 ? 2 : 0)];
+                        expected[destination + 3] = 0x77;
+                    }
+                }
+                auto decode = DecodeParam(input, output);
+                decode.pixel_format = format;
+                decode.image_pitch = pitch;
+                PngDecImageInfo info{};
+                Require(scePngDecDecode(handle, &decode, &info) == decodeError);
+                Require(info.image_width == width && info.image_height == height);
+                Require(output == expected);
+            }
+        }
+    }
+}
+
+static void CheckIdatChecksum(void* handle) {
+    constexpr auto decodeError = static_cast<std::int32_t>(0x80690012);
+    constexpr std::size_t width = 4;
+    constexpr std::size_t height = 4;
+    constexpr std::size_t rowSize = width * 4;
+    std::vector<std::uint8_t> pixels(rowSize * height);
+    for (std::size_t i = 0; i < pixels.size(); ++i) pixels[i] = static_cast<std::uint8_t>(i + 1);
+    auto chunks = SplitChunks(Decoder::Png::Encode(pixels, width, height, 4, {0, Decoder::Png::FILTER_NONE}));
+    Require(chunks.size() == 3 && std::strcmp(chunks[1].type, "IDAT") == 0);
+    auto& compressed = chunks[1].data;
+    Require(compressed.size() >= 4);
+    std::vector<std::uint8_t> image(pixels.size() + rowSize);
+    PngDecImageInfo info{};
+    compressed.push_back(0);
+    Require(DecodeWith(handle, JoinChunks(chunks), image, info) == (width << 16 | height));
+    Require(std::equal(pixels.begin(), pixels.end(), image.begin()));
+    compressed.pop_back();
+
+    for (auto byte = compressed.end() - 4; byte != compressed.end(); ++byte) *byte ^= 0x55;
+    std::fill(pixels.end() - rowSize, pixels.end(), 0xCC);
+    pixels.resize(image.size(), 0xCC);
+    for (std::size_t trailer = 0; trailer <= 4; ++trailer) {
+        auto input = chunks;
+        if (trailer != 0) {
+            const auto split = compressed.end() - trailer;
+            input[1].data.resize(compressed.size() - trailer);
+            input.insert(input.begin() + 2, PngChunk{"IDAT", {split, compressed.end()}});
+        }
+        Require(DecodeWith(handle, JoinChunks(input), image, info) == decodeError);
+        Require(info.image_width == width && info.image_height == height);
+        Require(image == pixels);
+    }
+}
+
 static void CheckChunkRules(void* handle, const std::vector<std::uint8_t>& rgbPng) {
     constexpr std::int32_t invalidData = static_cast<std::int32_t>(0x80690010);
     constexpr std::int32_t decodeError = static_cast<std::int32_t>(0x80690012);
@@ -327,6 +779,10 @@ static void CheckChunkRules(void* handle, const std::vector<std::uint8_t>& rgbPn
     const PngChunk text{"tEXt", {'k', 0, 'v'}};
     const PngChunk unknownCritical{"ABCD", {1}};
     const PngChunk invalidName{"aB1d", {1}};
+    const PngChunk validPalette{"PLTE", {255, 0, 0}};
+    const PngChunk invalidPalette{"PLTE", {255, 0, 0, 1}};
+    const std::vector<PngChunk> grayscale = SplitChunks(std::span<const std::uint8_t>(GRAY16, sizeof(GRAY16)));
+    const std::vector<PngChunk> grayscaleAlpha = SplitChunks(std::span<const std::uint8_t>(GRAY_ALPHA16, sizeof(GRAY_ALPHA16)));
 
     auto badHeaderCrc = rgb;
     badHeaderCrc[0].badCrc = true;
@@ -340,6 +796,12 @@ static void CheckChunkRules(void* handle, const std::vector<std::uint8_t>& rgbPn
         {JoinChunks(WithChunk(rgb, 1, rgb[0])), invalidData},
         {JoinChunks(duplicateHeaderBadCrc), invalidData},
         {JoinChunks(WithChunk(WithChunk(rgb, 1, {"PLTE", std::vector<std::uint8_t>(10)}), 2, {"PLTE", std::vector<std::uint8_t>(12)})), invalidData},
+        {JoinChunks(WithChunk(rgb, 1, {"PLTE", {}})), invalidData},
+        {JoinChunks(WithChunk(rgb, 1, invalidPalette)), invalidData},
+        {JoinChunks(WithChunk(rgb, 1, {"PLTE", std::vector<std::uint8_t>(769)})), invalidData},
+        {JoinChunks(WithChunk(WithChunk(rgb, 1, validPalette), 2, validPalette)), invalidData},
+        {JoinChunks(WithChunk(grayscale, 1, validPalette)), invalidData},
+        {JoinChunks(WithChunk(grayscaleAlpha, 1, validPalette)), invalidData},
         {JoinChunks({rgb[0], rgb[2]}), decodeError},
         {JoinChunks(WithChunk(rgb, 0, {"tRNS", {0, 1, 0, 2, 0, 3}})), invalidData},
         {JoinChunks(WithChunk(rgb, 0, rgb[1])), invalidData},
@@ -362,8 +824,8 @@ static void CheckChunkRules(void* handle, const std::vector<std::uint8_t>& rgbPn
     const std::vector<std::vector<std::uint8_t>> accepted = {
         JoinChunks(ignoredTextCrc),
         JoinChunks(WithChunk(rgb, 0, text)),
-        JoinChunks(WithChunk(rgb, 1, {"PLTE", std::vector<std::uint8_t>(10)})),
-        JoinChunks(WithChunk(rgb, 2, {"PLTE", std::vector<std::uint8_t>(12)})),
+        JoinChunks(WithChunk(rgb, 1, validPalette)),
+        JoinChunks(WithChunk(rgb, 1, {"PLTE", std::vector<std::uint8_t>(768, 0x80)})),
         JoinChunks({rgb[0], rgb[1], {"IEND", {1}}}),
         trailingData,
     };
@@ -380,6 +842,7 @@ static void CheckChunkRules(void* handle, const std::vector<std::uint8_t>& rgbPn
         {JoinChunks(badEndCrc), decodeError},
         {JoinChunks({rgb[0], rgb[1]}), decodeError},
         {JoinChunks(WithChunk(rgb, 2, rgb[0])), invalidData},
+        {JoinChunks(WithChunk(rgb, 2, validPalette)), invalidData},
         {JoinChunks(WithChunk(rgb, 2, unknownCritical)), decodeError},
         {JoinChunks(WithChunk(rgb, 2, invalidName)), decodeError},
         {JoinChunks({rgb[0], rgb[1], text}), decodeError},
@@ -390,6 +853,9 @@ static void CheckChunkRules(void* handle, const std::vector<std::uint8_t>& rgbPn
         Require(DecodeWith(handle, png, image, info) == result && image == reference);
     }
     Require(DecodeWith(handle, JoinChunks(WithChunk(WithChunk(rgb, 2, text), 3, rgb[1])), image, info) == decodeError && image == reference);
+
+    const std::vector<PngChunk> rgba = SplitChunks(std::span<const std::uint8_t>(RGBA16, sizeof(RGBA16)));
+    Require(ParseWith(JoinChunks(WithChunk(rgba, 1, validPalette)), info) == 0 && info.color_space == 19);
 
     const std::vector<PngChunk> palette = SplitChunks(std::span<const std::uint8_t>(PALETTE_TRNS, sizeof(PALETTE_TRNS)));
     Require(palette.size() == 5 && std::strcmp(palette[1].type, "PLTE") == 0 && std::strcmp(palette[2].type, "tRNS") == 0);
@@ -403,11 +869,14 @@ static void CheckChunkRules(void* handle, const std::vector<std::uint8_t>& rgbPn
     shortPlteBadCrc[1].badCrc = true;
     auto longPlte = palette;
     longPlte[1].data.resize(257 * 3);
+    auto noEntries = palette;
+    noEntries[1].data.clear();
     const std::vector<std::vector<std::uint8_t>> paletteErrors = {
         JoinChunks({palette[0], palette[2], palette[3], palette[4]}),
         JoinChunks(shortPlte),
         JoinChunks(shortPlteBadCrc),
         JoinChunks(longPlte),
+        JoinChunks(noEntries),
         JoinChunks(WithChunk(palette, 2, palette[1])),
         JoinChunks({palette[0], palette[3], palette[1], palette[4]}),
     };
@@ -419,14 +888,11 @@ static void CheckChunkRules(void* handle, const std::vector<std::uint8_t>& rgbPn
 
     auto twoEntries = palette;
     twoEntries[1].data.resize(6);
-    auto noEntries = palette;
-    noEntries[1].data.clear();
     auto badTransparencyCrc = palette;
     badTransparencyCrc[2].badCrc = true;
     const std::vector<std::tuple<std::vector<std::uint8_t>, std::uint32_t, std::vector<std::uint8_t>>> paletteImages = {
         {JoinChunks({twoEntries[0], twoEntries[1], twoEntries[3], twoEntries[4]}), 0, shortPalette},
         {JoinChunks(twoEntries), 0, shortPalette},
-        {JoinChunks({noEntries[0], noEntries[1], noEntries[3], noEntries[4]}), 0, {0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255}},
         {JoinChunks(badTransparencyCrc), 0, opaque},
         {JoinChunks(WithChunk({palette[0], palette[1], palette[3], palette[4]}, 2, {"tRNS", {}})), 0, opaque},
         {JoinChunks({palette[0], palette[2], palette[1], palette[3], palette[4]}), 0, opaque},
@@ -643,6 +1109,74 @@ int main() {
     Require(opaquePaletteImage == std::vector<std::uint8_t>({192, 176, 160, 255, 16, 32, 48, 255, 16, 32, 48, 255, 192, 176, 160, 255}));
     Require(info.color_space == 4 && info.bit_depth == 1 && info.image_flag == 1);
 
+    constexpr std::size_t paletteSize = 256 * 4;
+    std::vector<std::uint8_t> indexedImage(paletteSize + 10, 0xCC);
+    decode = DecodeParam(palettePng, indexedImage);
+    decode.pixel_format = 132;
+    decode.image_mem_size = paletteSize + 4;
+    Require(scePngDecDecode(handle, &decode, &info) == (2 << 16 | 2));
+    Require(info.color_space == 4 && info.bit_depth == 2 && info.image_flag == 2);
+    Require(std::equal(paletteImage.begin(), paletteImage.end(), indexedImage.begin()));
+    Require(std::all_of(indexedImage.begin() + paletteImage.size(), indexedImage.begin() + paletteSize,
+                        [](std::uint8_t byte) { return byte == 0xCC; }));
+    const std::uint8_t tightlyPacked[] = {0, 1, 2, 3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC};
+    Require(std::equal(std::begin(tightlyPacked), std::end(tightlyPacked), indexedImage.begin() + paletteSize));
+    --decode.image_mem_size;
+    Require(scePngDecDecode(handle, &decode, &info) == invalidSize);
+
+    std::fill(indexedImage.begin(), indexedImage.end(), 0xCC);
+    decode = DecodeParam(lowDepthPalettePng, indexedImage);
+    decode.pixel_format = 132;
+    decode.image_pitch = 5;
+    Require(scePngDecDecode(handle, &decode, &info) == (2 << 16 | 2));
+    Require(info.color_space == 4 && info.bit_depth == 1 && info.image_flag == 1);
+    const std::uint8_t indexedPalette[] = {16, 32, 48, 255, 192, 176, 160, 255};
+    Require(std::equal(std::begin(indexedPalette), std::end(indexedPalette), indexedImage.begin()));
+    const std::uint8_t paddedIndices[] = {1, 0, 0xCC, 0xCC, 0xCC, 0, 1, 0xCC, 0xCC, 0xCC};
+    Require(std::equal(std::begin(paddedIndices), std::end(paddedIndices), indexedImage.begin() + paletteSize));
+    --decode.image_mem_size;
+    Require(scePngDecDecode(handle, &decode, &info) == invalidParam);
+    decode.image_pitch = 1;
+    Require(scePngDecDecode(handle, &decode, &info) == invalidParam);
+
+    auto oversizedPalette = SplitChunks(lowDepthPalettePng);
+    oversizedPalette[1].data.insert(oversizedPalette[1].data.end(), {1, 2, 3, 4, 5, 6});
+    const auto oversizedPalettePng = JoinChunks(oversizedPalette);
+    std::fill(indexedImage.begin(), indexedImage.end(), 0xA5);
+    decode = DecodeParam(oversizedPalettePng, indexedImage);
+    decode.pixel_format = 132;
+    Require(scePngDecDecode(handle, &decode, &info) == (2 << 16 | 2));
+    Require(std::equal(std::begin(indexedPalette), std::end(indexedPalette), indexedImage.begin()));
+    Require(std::all_of(indexedImage.begin() + sizeof(indexedPalette), indexedImage.begin() + paletteSize,
+                        [](std::uint8_t byte) { return byte == 0xA5; }));
+    const std::uint8_t interlacedIndices[] = {1, 0, 0, 1};
+    Require(std::equal(std::begin(interlacedIndices), std::end(interlacedIndices), indexedImage.begin() + paletteSize));
+
+    auto shortPalette = SplitChunks(opaquePalettePng);
+    shortPalette[1].data.resize(6);
+    shortPalette[2].data = {0x78, 0x9C, 0x63, 0x60, 0xFC, 0xCF, 0x70, 0x82, 0x01, 0x00, 0x05, 0x97, 0x01, 0xC9};
+    for (const auto& alpha : {std::vector<std::uint8_t>{0x31}, std::vector<std::uint8_t>{0x31, 0x32, 0x33}}) {
+        const auto shortPalettePng = JoinChunks(WithChunk(shortPalette, 2, {"tRNS", alpha}));
+        std::fill(indexedImage.begin(), indexedImage.end(), 0x5A);
+        decode = DecodeParam(shortPalettePng, indexedImage);
+        decode.pixel_format = 132;
+        decode.alpha_value = 0x80;
+        Require(scePngDecDecode(handle, &decode, &info) == (2 << 16 | 2));
+        const bool hasTransparency = alpha.size() == 1;
+        Require(info.image_flag == (hasTransparency ? 2u : 0u));
+        Require(indexedImage[0] == 255 && indexedImage[1] == 0 && indexedImage[2] == 0);
+        Require(indexedImage[3] == (hasTransparency ? 0x31 : 0xFF));
+        Require(indexedImage[4] == 0 && indexedImage[5] == 255 && indexedImage[6] == 0 && indexedImage[7] == 255);
+        Require(std::all_of(indexedImage.begin() + 8, indexedImage.begin() + paletteSize,
+                            [](std::uint8_t byte) { return byte == 0x5A; }));
+        const std::uint8_t unmodifiedIndices[] = {1, 255, 200, 0};
+        Require(std::equal(std::begin(unmodifiedIndices), std::end(unmodifiedIndices), indexedImage.begin() + paletteSize));
+    }
+
+    decode = DecodeParam(rgbPng, indexedImage);
+    decode.pixel_format = 132;
+    Require(scePngDecDecode(handle, &decode, &info) == invalidParam);
+
     const std::vector<std::uint8_t> gray16Png(GRAY16, GRAY16 + sizeof(GRAY16));
     std::vector<std::uint8_t> gray16Image(2 * 4, 0xCC);
     decode = DecodeParam(gray16Png, gray16Image);
@@ -715,6 +1249,8 @@ int main() {
     Require(errno == 71);
 
     CheckChunkRules(handle, rgbPng);
+    CheckShortIdat(handle);
+    CheckIdatChecksum(handle);
 
     Require(scePngDecDelete(nullptr) == invalidHandle);
     Require(scePngDecDelete(static_cast<unsigned char*>(handle) + 1) == invalidHandle);
@@ -753,6 +1289,7 @@ int main() {
         GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrno);
         Require(scePngDecDelete(tamperedHandle) == 0);
     }
+    CheckCreatePreservesLiveContext(param, memorySize, rgbPng);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     return 0;

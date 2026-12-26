@@ -137,7 +137,7 @@ int main() {
         if (!device) return VulkanTestSkipped;
         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
         if ((context.limits.framebufferColorSampleCounts & Samples) == 0 || (context.limits.framebufferDepthSampleCounts & Samples) == 0) {
-            std::puts("skipped, the device cannot render four-sample color and depth");
+            std::puts("skipped, the device does not support four-sample color and depth targets");
             return VulkanTestSkipped;
         }
         const auto shaders = Compile(*device);
@@ -170,6 +170,11 @@ int main() {
         Draw(context, *device, shaders, ColorA, depthA);
         after = Snapshot();
         ExpectBreak(before, after, PassBreak::Command, "a draw after a non-draw command");
+        recorder.Commands(PassBreak::Copy);
+        before = Snapshot();
+        Draw(context, *device, shaders, ColorA, depthA);
+        after = Snapshot();
+        ExpectBreak(before, after, PassBreak::Copy, "a draw after a copy command");
         before = after;
         Draw(context, *device, shaders, ColorA, depthB);
         after = Snapshot();

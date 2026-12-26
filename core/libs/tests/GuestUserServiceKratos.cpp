@@ -24,14 +24,9 @@ void TestKratosUnsupportedState() {
     }
     Require(threw);
 
-    threw = false;
-    try {
-        int userId = -1;
-        sceUserServiceGetKratosPrimaryUser(&userId);
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    Require(threw);
+    int primaryUser = 0x5A5A5A5A;
+    Require(sceUserServiceGetKratosPrimaryUser(&primaryUser) == USER_SERVICE_ERROR_NOT_SUPPORTED);
+    Require(primaryUser == 0x5A5A5A5A);
 
     threw = false;
     try {
@@ -53,13 +48,7 @@ void TestKratosUnsupportedState() {
         0x30000000
     };
     for (int id : userIds) {
-        threw = false;
-        try {
-            sceUserServiceIsKratosPrimaryUser(id);
-        } catch (const std::runtime_error&) {
-            threw = true;
-        }
-        Require(threw);
+        Require(!sceUserServiceIsKratosPrimaryUser(id));
     }
 }
 
@@ -118,7 +107,7 @@ void TestNullOutputPointers() {
     Require(sceUserServiceGetUserName(USER_SERVICE_INITIAL_USER_ID, nullptr, 32) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     Require(sceUserServiceGetUserName(USER_SERVICE_INITIAL_USER_ID, nullptr, 0) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     Require(sceUserServiceGetRegisteredUserIdList(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
-    Require(sceUserServiceGetLoginUserIdList(nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetLoginUserIdList(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     Require(sceUserServiceGetKeyboardType(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     Require(sceUserServiceGetJapaneseInputType(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     Require(sceUserServiceGetTraditionalChineseInputType(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
@@ -179,6 +168,7 @@ void TestStandardUserProfileBounds() {
 } // namespace
 
 int main() {
+    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK);
     TestKratosUnsupportedState();
     TestInvalidUserIdRejection();
     TestNullOutputPointers();
