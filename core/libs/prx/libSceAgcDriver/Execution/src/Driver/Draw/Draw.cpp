@@ -291,6 +291,17 @@ std::vector<Pm4::DrawArguments> ReadIndirectRecords(VulkanDevice& device, const 
     return records;
 }
 
+constexpr std::uint32_t SettledScanRecords = 1024;
+
+template<typename Draws>
+bool AnyRecordSeemsToDraw(const Pm4::DrawParameters::IndirectDraw& indirect, const Draws& draws) {
+    const auto count = std::min(indirect.countIndirect ? Pm4::ReadDrawCountUnsynced(indirect) : indirect.count, indirect.count);
+    for (std::uint32_t record = 0; record < std::min(count, SettledScanRecords); ++record) {
+        if (draws(Pm4::ReadDrawArgumentsUnsynced(indirect, record))) return true;
+    }
+    return false;
+}
+
 enum class HeldReason : std::size_t { Known, NoDecode, Size, NullVertex, NullFragment, NullOther, Bda, Buffer, Storage, Gds, Count };
 std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(HeldReason::Count)> heldReasons{};
 
@@ -695,8 +706,11 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         if (DrawPipeline::Active() && pipeline.Busy() && (pipeline.Overlaps(indirect.arguments, static_cast<std::size_t>(bytes)) || (indirect.countIndirect && pipeline.Overlaps(indirect.countAddress, 4)))) return false;
         return !DrawFinisher::Busy();
     };
-    if (emptyIndirectSkip && drawParameters.indirect && !programs.empty()) {
-        const auto known = cpuIndirectPrograms.find(programs.front().binary.codeAddress);
+    const bool checkEmpty = emptyIndirectSkip && drawParameters.indirect && !programs.empty();
+    const auto known = checkEmpty ? cpuIndirectPrograms.find(programs.front().binary.codeAddress) : cpuIndirectPrograms.end();
+    const bool classified = known != cpuIndirectPrograms.end() && known->second.classified;
+    const bool readOnCpu = known != cpuIndirectPrograms.end() && !classified && Graphics::IndirectRecordsReadOnCpu(known->second.variant);
+    if (checkEmpty && !(readOnCpu && AnyRecordSeemsToDraw(*drawParameters.indirect, recordDraws))) {
         const auto settledRecords = [&] {
             const auto& records = *drawParameters.indirect;
             const auto& context = localDevice->graphicsContext();
@@ -709,15 +723,14 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
             if (Graphics::IndirectRecordsPending(context, records.arguments, argumentBytes)) return false;
             return !records.countIndirect || !Graphics::IndirectRecordsPending(context, records.countAddress, 4);
         };
-        const bool learned = known != cpuIndirectPrograms.end() && !known->second.classified && Graphics::IndirectRecordsReadOnCpu(known->second.variant) && settledRecords();
-        if (known == cpuIndirectPrograms.end() || !(known->second.classified || learned)) {
+        const bool learned = readOnCpu && settledRecords();
+        if (!classified && !learned) {
             const auto& indirect = *drawParameters.indirect;
             const auto readStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (recordsUnqueued()) {
                 GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
                 std::unique_lock settledLock(GuestMemory::GpuMutex(), std::try_to_lock);
                 if (settledLock.owns_lock() && !Graphics::LeaseWritesPending() && localDevice->CpuReadSettled(indirect.arguments, static_cast<std::size_t>(indirect.RangeBytes())) && (!indirect.countIndirect || localDevice->CpuReadSettled(indirect.countAddress, 4))) {
-                    constexpr std::uint32_t SettledScanRecords = 1024;
                     const auto count = std::min(indirect.countIndirect ? Pm4::ReadDrawCount(indirect) : indirect.count, indirect.count);
                     bool any = count > SettledScanRecords;
                     for (std::uint32_t record = 0; record < count && !any; ++record) {
