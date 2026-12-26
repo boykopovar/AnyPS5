@@ -837,8 +837,8 @@ void TakeVblankForFlip_nid_no_patch(VideoOutConfig& cfg, std::uint64_t readyNano
     StampFlip_nid_no_patch(cfg, readyNanos, cfg.vblankClockNanos, nowNanos);
 }
 
-void VideoOutDriver::vblankEnd(std::uint64_t tick, std::uint64_t lateNanos) {
-    const auto dueNanos = KernelGuestClockNanosAgo_nid_no_patch(lateNanos);
+void VideoOutDriver::vblankEnd(std::uint64_t tick, std::chrono::steady_clock::time_point due) {
+    const auto dueNanos = KernelGuestClockNanosAt_nid_no_patch(std::chrono::duration_cast<std::chrono::nanoseconds>(due.time_since_epoch()).count());
     std::lock_guard lock(mutex);
     for (const auto& cfg : contexts) {
         if (!cfg) continue;
@@ -1301,8 +1301,7 @@ void VideoOutDriver::vblankLoop(std::stop_token token) {
                 std::lock_guard lock(flipQueue->mutex);
                 if (token.stop_requested() || flipQueue->failure) return;
             }
-            const auto late = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - next).count();
-            vblankEnd(static_cast<std::uint64_t>(frame), late > 0 ? static_cast<std::uint64_t>(late) : 0);
+            vblankEnd(static_cast<std::uint64_t>(frame), next);
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "[videoout] vblank failed: %s\n", error.what());

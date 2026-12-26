@@ -305,7 +305,7 @@ private:
     bool close(int handle);
     void presentLoop(std::stop_token token, std::promise<void>& started);
     void vblankLoop(std::stop_token token);
-    void vblankEnd(std::uint64_t tick, std::uint64_t lateNanos);
+    void vblankEnd(std::uint64_t tick, std::chrono::steady_clock::time_point due);
     void updateDisplayRefreshRate();
     void processFlip(FlipRequest& req);
     void parkSlaveFlip(std::shared_ptr<FlipRequest> req);

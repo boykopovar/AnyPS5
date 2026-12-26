@@ -19,6 +19,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -269,6 +270,23 @@ static std::uint64_t PausedRawMonotonicNanos() {
     }
 }
 
+template <class TOuter, class TInner>
+static auto ReadTogether(TOuter outer, TInner inner) {
+    constexpr std::uint64_t closeReadNanos = 2000;
+    constexpr int readAttempts = 16;
+    std::pair<std::uint64_t, decltype(inner())> closest{};
+    auto closestNanos = std::numeric_limits<std::uint64_t>::max();
+    for (int attempt = 0; attempt < readAttempts && closestNanos > closeReadNanos; ++attempt) {
+        const std::uint64_t before = outer();
+        const auto value = inner();
+        const std::uint64_t taken = outer() - before;
+        if (taken >= closestNanos) continue;
+        closestNanos = taken;
+        closest = {before, value};
+    }
+    return closest;
+}
+
 static std::uint64_t OrderedTsc() {
     _mm_lfence();
     const auto ticks = GuestCpu::ReadTsc();
@@ -368,11 +386,14 @@ extern "C" std::uint64_t KernelGuestClockNanos_nid_no_patch() {
     return PausedRawMonotonicNanos();
 }
 
-extern "C" std::uint64_t KernelGuestClockNanosAgo_nid_no_patch(std::uint64_t hostNanos) {
-    if (!PauseEnabled()) return RawMonotonicNanos() - hostNanos;
+extern "C" std::uint64_t KernelGuestClockNanosAt_nid_no_patch(std::int64_t steadyNanos) {
+    const auto [rawNow, steadyNow] = ReadTogether(RawMonotonicNanos, [] {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    });
+    const auto at = rawNow - static_cast<std::uint64_t>(std::max<std::int64_t>(steadyNow - steadyNanos, 0));
+    if (!PauseEnabled()) return at;
     auto& pause = ClockPause();
     std::lock_guard lock(pause.mutex);
-    const auto at = RawMonotonicNanos() - hostNanos;
     auto paused = pause.pausedNanos.load();
     if (pause.depth != 0 && at >= pause.pausedAt.load() + paused) return pause.pausedAt.load();
     for (std::size_t newest = 0; newest < std::min(pause.endedCount, pause.ended.size()); ++newest) {
@@ -731,21 +752,13 @@ std::uint64_t APS5_VABI sceKernelGetProcessTimeCounterFrequency() {
 }
 
 void KernelGuestInstantAt_nid_no_patch(std::uint64_t guestClockNanos, KernelGuestInstant* instant) {
-    constexpr std::uint64_t closeReadNanos = 2000;
-    constexpr int readAttempts = 16;
     const auto start = GetStartNanos();
     const auto scaled = ScaledMonotonicNanos(guestClockNanos);
     const auto elapsed = scaled > start ? scaled - start : 0;
     instant->processTime = elapsed / 1000ULL;
     instant->processTimeCounter = TicksFromNanos(elapsed, sceKernelGetTscFrequency());
     const auto frequency = HostTscFrequency_nid_no_patch();
-    std::uint64_t now = 0;
-    std::uint64_t ticks = 0;
-    for (int attempt = 0; attempt < readAttempts; ++attempt) {
-        now = PausedRawMonotonicNanos();
-        ticks = sceKernelReadTsc();
-        if (PausedRawMonotonicNanos() - now <= closeReadNanos) break;
-    }
+    const auto [now, ticks] = ReadTogether(PausedRawMonotonicNanos, [] { return sceKernelReadTsc(); });
     instant->tsc = now >= guestClockNanos ? ticks - TicksFromNanos(now - guestClockNanos, frequency) : ticks + TicksFromNanos(guestClockNanos - now, frequency);
 }
 

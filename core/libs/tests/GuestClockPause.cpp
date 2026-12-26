@@ -90,7 +90,7 @@ static void AnEarlierInstantLeavesOutOnlyThePausesBeforeIt() {
     };
     const auto mark = [] { return Instant{Clock::now(), GuestNanos()}; };
     const auto holds = [&](const Instant& instant) {
-        const auto found = KernelGuestClockNanosAgo_nid_no_patch(RealNanos(Clock::now() - instant.host));
+        const auto found = KernelGuestClockNanosAt_nid_no_patch(static_cast<std::int64_t>(RealNanos(instant.host.time_since_epoch())));
         return found + Tolerance >= instant.guest && found <= instant.guest + Tolerance;
     };
     const auto beforeBoth = mark();

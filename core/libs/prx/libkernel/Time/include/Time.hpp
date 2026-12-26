@@ -58,7 +58,7 @@ extern "C" {
     void KernelPauseGuestClock_nid_no_patch();
     void KernelResumeGuestClock_nid_no_patch();
     std::uint64_t KernelGuestClockNanos_nid_no_patch();
-    std::uint64_t KernelGuestClockNanosAgo_nid_no_patch(std::uint64_t hostNanos);
+    std::uint64_t KernelGuestClockNanosAt_nid_no_patch(std::int64_t steadyNanos);
     std::uint64_t KernelGuestClockPausedNanos_nid_no_patch();
     void KernelGuestInstantAt_nid_no_patch(std::uint64_t guestClockNanos, KernelGuestInstant* instant);
     std::uint64_t KernelGuestClockPauseGeneration_nid_no_patch();
