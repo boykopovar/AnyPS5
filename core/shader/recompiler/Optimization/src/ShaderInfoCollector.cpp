@@ -300,6 +300,7 @@ void CollectPixelInputs(const IrProgram& program, const ShaderPixelInputInfo* pi
                 }
                 read[input] = true;
                 interpolated[input] = true;
+                if (program.Metadata().pixelIteratesSamples && input < 32u && (program.Metadata().pixelSampleInputs >> input & 1u) != 0u) AddInput(info, StageInputKind::SampleId, 0, 1, "gl_SampleID");
             } else if (inst->Opcode() == IrOpcode::GetInterpolationParameter) {
                 const auto input = inst->Argument(0)->Resolve()->ImmediateU32();
                 const auto mode = inst->Argument(2)->Resolve()->ImmediateU32();
