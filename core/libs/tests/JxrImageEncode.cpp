@@ -4,12 +4,15 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <cstdint>
+#include <stdexcept>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <sys/mman.h>
 #endif
 
 namespace {
@@ -77,6 +80,30 @@ std::int64_t APS5_VABI GetPosition(Jxr::Stream*, std::size_t* position) {
     return positionResult;
 }
 
+std::int64_t APS5_VABI FailPosition(Jxr::Stream*, std::size_t*) {
+    return -102;
+}
+
+void ProtectOutput(void* page, bool writable) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, writable ? PAGE_READWRITE : PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(page, 4096, writable ? PROT_READ | PROT_WRITE : PROT_READ) == 0);
+#endif
+}
+
+Jxr::ImageEncode** NewOutputPage() {
+#ifdef _WIN32
+    void* page = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(page != nullptr);
+#else
+    void* page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(page != MAP_FAILED);
+#endif
+    return static_cast<Jxr::ImageEncode**>(page);
+}
+
 std::int64_t APS5_VABI CloseStream(Jxr::Stream** stream) {
     ++closed;
     *stream = nullptr;
@@ -108,6 +135,13 @@ int main() {
         Require(PKImageEncode_SetSize_nid_postfix(encoder, 640, 360) == 0 && encoder->width == 640 && encoder->height == 360);
         Require(PKImageEncode_SetSize_nid_postfix(encoder, -1, -2) == 0 && encoder->width == 0xffffffff && encoder->height == 0xfffffffe);
         Require(encoder->currentLine == 0);
+        bool rejected = false;
+        try {
+            PKImageEncode_SetSize_nid_postfix(reinterpret_cast<Jxr::ImageEncode*>(0x10), 1, 1);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        Require(rejected);
         free_nid_postfix(encoder);
     }
     {
@@ -141,6 +175,9 @@ int main() {
         encoder->start = 0;
         Require(PKImageEncode_Initialize_nid_postfix(encoder, &stream, nullptr, 0) == -102 && encoder->start == 42);
         positionResult = 0;
+        stream.getPosition = &FailPosition;
+        encoder->start = 7;
+        Require(PKImageEncode_Initialize_nid_postfix(encoder, &stream, nullptr, 0) == -102 && encoder->start == 7);
         free_nid_postfix(encoder);
     }
     {
@@ -150,6 +187,23 @@ int main() {
         encoder->stream = &stream;
         Require(liveBlocks == 1 && PKImageEncode_Release_nid_postfix(&encoder) == 0);
         Require(encoder == nullptr && closed == 1 && liveBlocks == 0);
+    }
+    {
+        auto** output = NewOutputPage();
+        Jxr::Stream stream {};
+        stream.close = &CloseStream;
+        *output = NewEncoder();
+        (*output)->stream = &stream;
+        ProtectOutput(output, false);
+        bool rejected = false;
+        try {
+            PKImageEncode_Release_nid_postfix(output);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        Require(rejected && liveBlocks == 0);
+        ProtectOutput(output, true);
+        closed = 0;
     }
     {
         auto* encoder = reinterpret_cast<Jxr::ImageEncode*>(1);
