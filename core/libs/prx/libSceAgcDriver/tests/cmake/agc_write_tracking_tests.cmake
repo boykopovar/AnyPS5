@@ -27,6 +27,8 @@ if(BUILD_TESTING)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test(NAME agc_write_tracking_import_keeps_read_traps COMMAND agc_write_tracking_tests --import-keeps-read-traps)
         set_tests_properties(agc_write_tracking_import_keeps_read_traps PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+        add_test(NAME agc_write_tracking_publication_contended COMMAND agc_write_tracking_tests --publication-bench)
+        set_tests_properties(agc_write_tracking_publication_contended PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     endif()
     if(WIN32)
         set_tests_properties(agc_write_tracking_mark_order PROPERTIES ENVIRONMENT_MODIFICATION

@@ -147,8 +147,19 @@ enum class ColorExportPacking : std::uint8_t {
     UintClamp10_10_10_2,
     UintMask10_10_10_2,
     Sint,
-    Unorm4_4_4_4Truncated
+    Unorm4_4_4_4Truncated,
+    UnormTruncated8,
+    UnormTruncated16,
+    UnormTruncated10_10_10_2,
+    UnormTruncated5_6_5,
+    UnormTruncated5_5_5_1
 };
+
+inline constexpr auto LastColorExportPacking = ColorExportPacking::UnormTruncated5_5_5_1;
+
+constexpr bool TruncatesUnorm(ColorExportPacking packing) {
+    return packing >= ColorExportPacking::UnormTruncated8 && packing <= LastColorExportPacking;
+}
 
 enum class RasterPrimitive : std::uint8_t {
     Point,
@@ -789,6 +800,7 @@ struct DescriptorBinding {
     ElementFlags samplerScaledUnnormalized;
     ElementFlags samplerIntegerBorder;
     ElementFlags samplerCoordinatesIgnored;
+    ElementFlags samplerAnisotropyScaled;
     ElementFlags imageUnnormalized;
     ElementFlags imageUnnormalizedBaseLevel;
     ElementFlags imageUnnormalizedScaled;
