@@ -579,20 +579,20 @@ private:
                 }
             }
             if (op == spv::OpLogicalAnd && instruction.size() == 5u) {
-                if (const auto left = value(instruction[3]); left && *left != 0u) {
-                    instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], instruction[4]});
+                if (const auto left = value(instruction[3])) {
+                    instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], instruction[*left != 0u ? 4u : 3u]});
                     changed = true;
-                } else if (const auto right = value(instruction[4]); right && *right != 0u) {
-                    instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], instruction[3]});
+                } else if (const auto right = value(instruction[4])) {
+                    instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], instruction[*right != 0u ? 3u : 4u]});
                     changed = true;
                 }
             }
             if (op == spv::OpLogicalOr && instruction.size() == 5u) {
-                if (const auto left = value(instruction[3]); left && *left == 0u) {
-                    instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], instruction[4]});
+                if (const auto left = value(instruction[3])) {
+                    instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], instruction[*left != 0u ? 3u : 4u]});
                     changed = true;
-                } else if (const auto right = value(instruction[4]); right && *right == 0u) {
-                    instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], instruction[3]});
+                } else if (const auto right = value(instruction[4])) {
+                    instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], instruction[*right != 0u ? 4u : 3u]});
                     changed = true;
                 }
             }

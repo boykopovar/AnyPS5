@@ -302,6 +302,7 @@ bool SampleMaskInShader(const State& state, const SampleOrder& order, bool stati
 std::array<std::uint16_t, 4> QuadSampleMasks(const State& state, const SampleOrder& order, bool staticMaskStopsShading = true);
 std::array<std::uint8_t, 8> ExportMappings(const State& state);
 std::array<ShaderRecompiler::ColorExportPacking, 8> ExportPackings(const State& state);
+void MarkNormalizedExports(const State& state, ShaderRecompiler::ShaderPixelStageInfo& pixel);
 std::uint32_t PackedWriteMask(std::uint8_t componentMapping, std::uint32_t exportedMask);
 std::uint32_t PackedWriteMask(ShaderRecompiler::ColorExportPacking packing, std::uint8_t componentMapping, std::uint32_t exportedMask);
 std::uint32_t PackedBlendControl(std::uint32_t blendControl);

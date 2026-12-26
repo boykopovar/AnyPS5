@@ -193,7 +193,7 @@ bool run(const char* name, const std::function<bool()>& test) {
     }
 }
 
-std::vector<std::uint32_t> Recompiled(std::span<const std::uint32_t> code, bool nativeF16 = false) {
+std::vector<std::uint32_t> Recompiled(std::span<const std::uint32_t> code, bool nativeF16 = false, const ShaderPixelStageInfo* pixel = nullptr) {
     const std::array<std::uint32_t, 4> userData{0x10000000u, 0x00100000u, 0x40u, 0x00027facu};
     const std::array<std::uint32_t, 4> baseCapabilities{1u, 61u, spv::CapabilityDenormPreserve, spv::CapabilitySignedZeroInfNanPreserve};
     const std::array<std::uint32_t, 7> f16Capabilities{
@@ -207,7 +207,12 @@ std::vector<std::uint32_t> Recompiled(std::span<const std::uint32_t> code, bool 
     request.context.floatMode = ShaderFloatMode{0xf0u, true, false, false};
     request.context.userDataBaseRegister = 0;
     request.context.userData = userData;
-    request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+    if (pixel != nullptr) {
+        request.shader.stage = ShaderStage::Fragment;
+        request.context.pixel = *pixel;
+    } else {
+        request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+    }
     request.target.vulkanVersion = 0x00403000u;
     request.target.spirvVersion = 0x00010600u;
     request.target.subgroupSize = 32u;
@@ -224,6 +229,14 @@ std::vector<std::uint32_t> Recompiled(std::span<const std::uint32_t> code, bool 
     const auto result = Recompile(request);
     const auto& words = result.spirv.Words();
     return {words.begin(), words.end()};
+}
+
+std::size_t ColdPaths(std::span<const std::uint32_t> words) {
+    std::size_t count = 0;
+    for (std::size_t offset = 5; offset < words.size(); offset += words[offset] >> spv::WordCountShift) {
+        if ((words[offset] & spv::OpCodeMask) == spv::OpSelectionMerge && words[offset + 2] == spv::SelectionControlDontFlattenMask) ++count;
+    }
+    return count;
 }
 
 std::size_t NanTests(std::span<const std::uint32_t> words, std::uint32_t threshold = 0x7f800000u) {
@@ -744,6 +757,85 @@ int main() {
                 std::fprintf(stderr, "  opcode %08x: %zu NaN tests with clamp, %zu without; expected none with clamp and some without\n", opcode, left, kept);
                 return false;
             }
+        }
+        return true;
+    });
+
+    passed &= run("a color export keeps the NaN repairs unless every target it is drawn to is normalized", [] {
+        constexpr std::uint32_t load[]{0xe0380000u, 0x80000400u, 0xbf8c3f70u, 0x10000b04u, 0x06020f06u};
+        const std::vector<std::uint32_t> words{0xf800180fu, 0x01000100u, 0xbf810000u};
+        const std::vector<std::uint32_t> halves{0x5e040300u, 0xf8001c0fu, 0x00000202u, 0xbf810000u};
+        const std::vector<std::uint32_t> twoTargets{0xf800100fu, 0x01000100u, 0xf800181fu, 0x01000100u, 0xbf810000u};
+        const std::vector<std::uint32_t> stored{0xe0700000u, 0x80000000u, 0xe0700004u, 0x80000100u, 0xf800180fu, 0x01000100u, 0xbf810000u};
+        const std::vector<std::uint32_t> integerBits{0x4a000082u, 0x4a020282u, 0xf800180fu, 0x01000100u, 0xbf810000u};
+        const auto module = [&](const std::vector<std::uint32_t>& end, std::uint8_t mode, ColorExportPacking first, ColorExportPacking second) {
+            std::vector<std::uint32_t> code(std::begin(load), std::end(load));
+            code.insert(code.end(), end.begin(), end.end());
+            ShaderPixelStageInfo pixel{};
+            pixel.wave32 = true;
+            pixel.targetOutputMode[0] = mode;
+            if (&end == &twoTargets) pixel.targetOutputMode[1] = mode;
+            pixel.targetExportMapping.fill(0xe4u);
+            pixel.targetExportPacking[0] = first;
+            pixel.targetExportPacking[1] = second;
+            return Recompiled(code, false, &pixel);
+        };
+        constexpr auto None = ColorExportPacking::None;
+        constexpr auto Normalized = ColorExportPacking::Normalized;
+        struct Case {
+            const char* name;
+            const std::vector<std::uint32_t>& end;
+            std::uint8_t mode;
+            ColorExportPacking first;
+            ColorExportPacking second;
+            bool dropped;
+        };
+        for (const auto& test : {
+            Case{"32-bit words", words, 9u, Normalized, None, true},
+            Case{"half words", halves, 4u, Normalized, None, true},
+            Case{"two normalized targets", twoTargets, 9u, Normalized, Normalized, true},
+            Case{"a normalized and a float target", twoTargets, 9u, Normalized, None, false},
+            Case{"a value that is also stored", stored, 9u, Normalized, None, false},
+            Case{"integer work on the exported bits", integerBits, 9u, Normalized, None, false},
+        }) {
+            const auto keptModule = module(test.end, test.mode, None, None);
+            const auto leftModule = module(test.end, test.mode, test.first, test.second);
+            const auto kept = NanTests(keptModule);
+            const auto left = NanTests(leftModule);
+            const auto coldPaths = ColdPaths(leftModule);
+            if (kept == 0u || ColdPaths(keptModule) == 0u || (test.dropped ? left != 0u || coldPaths != 0u : left != kept || coldPaths != ColdPaths(keptModule))) {
+                std::fprintf(stderr, "  %s: %zu NaN tests and %zu cold paths, %zu and %zu with normalized targets\n", test.name, kept, ColdPaths(keptModule), left, coldPaths);
+                return false;
+            }
+        }
+        return true;
+    });
+
+    passed &= run("a color export of interpolated inputs behind an emptied entry block drops the NaN repairs with a normalized target", [] {
+        constexpr std::array<std::uint32_t, 9> code{
+            0xbefe097eu,
+            0xc8500000u, 0xc8510001u,
+            0xc8540100u, 0xc8550101u,
+            0x10002b14u,
+            0xf800180fu, 0x00000000u,
+            0xbf810000u,
+        };
+        const auto module = [&](ColorExportPacking packing) {
+            ShaderPixelStageInfo pixel{};
+            pixel.interpolatorCount = 1;
+            pixel.wave32 = true;
+            pixel.inputAddr = PixelInputBit(PixelInput::PerspectiveCenter);
+            pixel.hasPerspectiveCenterVgpr = true;
+            pixel.targetOutputMode[0] = 9u;
+            pixel.targetExportMapping.fill(0xe4u);
+            pixel.targetExportPacking[0] = packing;
+            return Recompiled(code, false, &pixel);
+        };
+        const auto kept = NanTests(module(ColorExportPacking::None));
+        const auto left = NanTests(module(ColorExportPacking::Normalized));
+        if (kept == 0u || left != 0u) {
+            std::fprintf(stderr, "  %zu NaN tests, %zu with a normalized target; expected some and none\n", kept, left);
+            return false;
         }
         return true;
     });

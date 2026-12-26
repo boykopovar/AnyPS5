@@ -177,6 +177,7 @@ void ValidateValueReferences(const IrProgram& program, ShaderStageInputInfo inpu
                         case StageInputKind::SampleMask:
                         case StageInputKind::RasterPrimitive:
                         case StageInputKind::LayerExported:
+                        case StageInputKind::ColorNanKept:
                             if (program.Resources().stage != IrShaderStage::Pixel || component != 0u) {
                                 return Fail("typed pixel scalar input is invalid");
                             }
@@ -467,6 +468,9 @@ void CollectBuiltinInputs(const IrProgram& program, ShaderInfo& info) {
                     break;
                 case StageInputKind::LayerExported:
                     info.layerExported = true;
+                    break;
+                case StageInputKind::ColorNanKept:
+                    info.colorNanKept = true;
                     break;
                 case StageInputKind::PackedAncillary:
                 case StageInputKind::Parameter:

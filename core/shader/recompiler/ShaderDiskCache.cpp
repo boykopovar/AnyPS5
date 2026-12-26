@@ -155,7 +155,7 @@ constexpr std::size_t fieldCount() {
     }
 }
 
-static_assert(fieldCount<ShaderInfo>() == 24, "ShaderInfo changed: update the info encoder");
+static_assert(fieldCount<ShaderInfo>() == 25, "ShaderInfo changed: update the info encoder");
 static_assert(fieldCount<BufferResource>() == 16, "BufferResource changed: update the info encoder");
 static_assert(fieldCount<ImageResource>() == 57, "ImageResource changed: update the info encoder");
 static_assert(fieldCount<SamplerResource>() == 9, "SamplerResource changed: update the info encoder");
@@ -550,7 +550,7 @@ constexpr auto lastEnum(IrTextureNumericClass) { return IrTextureNumericClass::S
 constexpr auto lastEnum(RdnaImageDimension) { return RdnaImageDimension::Dim2DMsaaArray; }
 constexpr auto lastEnum(ImageMipMode) { return ImageMipMode::DynamicStorage; }
 constexpr auto lastEnum(TableOperation) { return TableOperation::Unsupported; }
-constexpr auto lastEnum(StageInputKind) { return StageInputKind::SampleMask; }
+constexpr auto lastEnum(StageInputKind) { return StageInputKind::ColorNanKept; }
 constexpr auto lastEnum(StageOutputKind) { return StageOutputKind::ViewportIndex; }
 constexpr auto lastEnum(RasterPrimitive) { return RasterPrimitive::Rectangle; }
 constexpr auto lastEnum(IrShaderStage) { return IrShaderStage::TessellationEvaluation; }
@@ -1265,6 +1265,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
     writer.Value(info.dispatchThreadLimit);
     writer.Value(info.rasterPrimitive);
     writer.Value(info.layerExported);
+    writer.Value(info.colorNanKept);
     writer.Value(info.smoothOffsetBarycentrics);
 }
 
@@ -1398,6 +1399,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
     reader.Value(info.dispatchThreadLimit);
     reader.Value(info.rasterPrimitive);
     reader.Value(info.layerExported);
+    reader.Value(info.colorNanKept);
     reader.Value(info.smoothOffsetBarycentrics);
 }
 
