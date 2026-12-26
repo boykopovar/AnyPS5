@@ -1183,8 +1183,13 @@ bool NibblePacked(ShaderRecompiler::ColorExportPacking packing) {
     return packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 || packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4Truncated;
 }
 
+bool AlphaPacked(ShaderRecompiler::ColorExportPacking packing) {
+    return NibblePacked(packing) || packing == ShaderRecompiler::ColorExportPacking::Unorm10_10_10_2;
+}
+
 const char* PackedColorTargetName(ShaderRecompiler::ColorExportPacking packing) {
     if (NibblePacked(packing)) return "4_4_4_4 unorm";
+    if (packing == ShaderRecompiler::ColorExportPacking::Unorm10_10_10_2) return "10_10_10_2 unorm";
     if (UintPacked(packing)) return "unsigned integer";
     return packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 ? "11_11_10 float" : "10_11_11 unorm";
 }
@@ -1222,12 +1227,13 @@ ShaderRecompiler::ColorExportPacking UnormTruncation(VkFormat format) {
 void ApplyRoundMode(ColorTarget& color, std::uint32_t info) {
     constexpr std::uint32_t RoundModeTruncate = 0x00040000u;
     if ((info & RoundModeTruncate) == 0) return;
+    Require(color.packing != ShaderRecompiler::ColorExportPacking::Unorm10_10_10_2, "truncating (ROUND_MODE) 10_10_10_2 unorm color targets are unsupported");
     if (color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4) color.packing = ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4Truncated;
     color.truncation = UnormTruncation(color.format);
 }
 
 bool WordPacked(ShaderRecompiler::ColorExportPacking packing) {
-    return packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11 || packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || NibblePacked(packing);
+    return packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11 || packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || AlphaPacked(packing);
 }
 
 // CB_COLOR_INFO FORMAT / NUMBER_TYPE / COMP_SWAP to a Vulkan attachment format. AMD formats list
@@ -1242,7 +1248,7 @@ DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t numb
     const auto rgbaMapping = static_cast<std::uint8_t>(alternate ? 0xc6u : swap == 2 ? 0x1bu : swap == 3 ? 0x93u : 0xe4u);
     const auto pairMapping = static_cast<std::uint8_t>(alternate ? 0xecu : swap == 2 ? 0xe1u : swap == 3 ? 0xe3u : 0xe4u);
     const auto single = [&](VkFormat vkFormat, std::uint32_t bytes) { return DecodedColorFormat{vkFormat, bytes, static_cast<std::uint8_t>((0xe4u & ~3u) | swap)}; };
-    if (swap > 1 && format != 1 && format != 2 && format != 3 && format != 4 && format != 5 && format != 7 && format != 10 && format != 11 && format != 12 && format != 14 && format != 16 && format != 19) return fail();
+    if (swap > 1 && format != 1 && format != 2 && format != 3 && format != 4 && format != 5 && format != 7 && format != 8 && format != 10 && format != 11 && format != 12 && format != 14 && format != 16 && format != 19) return fail();
     switch (format) {
         case 1:
             if (number == unorm) return single(VK_FORMAT_R8_UNORM, 1);
@@ -1280,6 +1286,9 @@ DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t numb
         case 7:
             if ((swap != 0 && swap != 2) || number != floating) return fail();
             return {VK_FORMAT_R32_UINT, 4, static_cast<std::uint8_t>(swap == 2 ? 0xc6u : 0xe4u), ShaderRecompiler::ColorExportPacking::Float11_11_10};
+        case 8:
+            if (number != unorm) return fail();
+            return {VK_FORMAT_R32_UINT, 4, rgbaMapping, ShaderRecompiler::ColorExportPacking::Unorm10_10_10_2};
         case 9:
             // COLOR_2_10_10_10 keeps red in the low bits, the Vulkan A2B10G10R10 packing.
             if (number == uint && !alternate) return {VK_FORMAT_A2B10G10R10_UINT_PACK32, 4};
@@ -2291,10 +2300,10 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         state.blendEnable = ((blend >> 30u) & 1u) != 0 && (read(cx, 0x31c + slot * 0xfu) & 0x10000u) == 0;
         if (color.packing == ShaderRecompiler::ColorExportPacking::Sint) state.blendEnable = VK_FALSE;
         Require(!state.blendEnable || !color.uintExport, "blending into an unsigned integer target is unsupported");
-        const bool nibbles = NibblePacked(color.packing);
+        const bool alphaPacked = AlphaPacked(color.packing);
         const bool opaqueDestination = state.blendEnable && (read(cx, 0x31d + slot * 0xfu) & 0x20000u) != 0;
         const auto alpha = (blend & 0x20000000u) != 0 ? blend >> 16u : blend;
-        if (state.blendEnable && nibbles) {
+        if (state.blendEnable && alphaPacked) {
             const auto replaces = [opaqueDestination](std::uint32_t equation, auto opaqueFactor) {
                 auto source = blendFactor(equation & 0x1fu);
                 auto destination = blendFactor((equation >> 8u) & 0x1fu);
@@ -2374,7 +2383,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             const auto packed = [&] { return std::string(color.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 ? "an " : "a ") + PackedColorTargetName(color.packing); };
             const auto slotExport = (exportFormat >> (4u * color.exportIndex)) & 0xfu;
             if (slotExport == 5 || slotExport == 6) throw std::runtime_error("AGC graphics: color export format " + std::to_string(slotExport) + " into " + packed() + " target is unsupported");
-            if (!nibbles && state.srcColorBlendFactor == VK_BLEND_FACTOR_ONE && state.dstColorBlendFactor == VK_BLEND_FACTOR_ZERO && state.colorBlendOp == VK_BLEND_OP_ADD) state.blendEnable = VK_FALSE;
+            if (!alphaPacked && state.srcColorBlendFactor == VK_BLEND_FACTOR_ONE && state.dstColorBlendFactor == VK_BLEND_FACTOR_ZERO && state.colorBlendOp == VK_BLEND_OP_ADD) state.blendEnable = VK_FALSE;
             const bool wide = color.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || color.packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11;
             if (wide && state.blendEnable) {
                 Require(color.packing != ShaderRecompiler::ColorExportPacking::Unorm10_11_11 || (read(cx, 0x31c + slot * 0xfu) & 0x8000u) != 0, "blending unclamped normalized color into a 10_11_11 unorm color target is not implemented");
@@ -2382,7 +2391,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 state.blendEnable = VK_FALSE;
             }
             if (state.blendEnable) Require(false, "blending into " + packed() + " color target is unsupported");
-            const std::uint32_t packedMask = nibbles ? 0xfu : 7u;
+            const std::uint32_t packedMask = alphaPacked ? 0xfu : 7u;
             if ((exportedMask & packedMask) != packedMask || color.mergeBlend != 0u) {
                 const char* merged = color.mergeBlend != 0u ? "blending into " : "partial writes of ";
                 if (color.depth != 1u || (color.samples > 1u && (color.mipCount != 1u || color.layers != 1u || color.arrayLastSlice != 0u))) {
@@ -2393,8 +2402,8 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 if (!std::ranges::none_of(result.colors, [](const ColorTarget& other) { return other.partialWriteMask != 0 || other.staged; })) Require(false, std::string(color.mergeBlend != 0u ? "blending into a packed color target merges into its target alone" : "partial writes of a packed color target merge into their target alone") + " and cannot join another merged color target of the draw");
                 const auto written = PackedWriteMask(color.packing, mapping, exportedMask & packedMask);
                 if (written == 0u) Require(false, std::string(merged) + packed() + " color target that writes none of its channels is not implemented");
-                if (wide && color.samples != 1u) Require(false, std::string(merged) + "a multisampled " + PackedColorTargetName(color.packing) + " color target are not implemented");
-                if (nibbles && LogicOpFromRop(result.colorRop) != VK_LOGIC_OP_COPY) Require(false, "a partial write of a 4_4_4_4 unorm color target under a color logic operation is not implemented");
+                if (!NibblePacked(color.packing) && color.samples != 1u) Require(false, std::string(merged) + "a multisampled " + PackedColorTargetName(color.packing) + " color target are not implemented");
+                if (alphaPacked && LogicOpFromRop(result.colorRop) != VK_LOGIC_OP_COPY) Require(false, "a partial write of " + packed() + " color target under a color logic operation is not implemented");
                 if (color.samples > 1u) {
                     color.staged = true;
                     color.stagedMask = static_cast<std::uint16_t>(written);
@@ -2488,8 +2497,9 @@ std::uint32_t PackedWriteMask(ShaderRecompiler::ColorExportPacking packing, std:
     constexpr std::array<std::uint32_t, 4> nibbles{0x000fu, 0x00f0u, 0x0f00u, 0xf000u};
     constexpr std::array<std::uint32_t, 4> floats{0x000003ffu, 0x001ffc00u, 0xffe00000u, 0u};
     constexpr std::array<std::uint32_t, 4> unorms{0x000007ffu, 0x003ff800u, 0xffc00000u, 0u};
-    Require(NibblePacked(packing) || packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11, "a write mask of a packed color target that is not 4_4_4_4 unorm, 11_11_10 float or 10_11_11 unorm");
-    const auto& fields = NibblePacked(packing) ? nibbles : packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 ? floats : unorms;
+    constexpr std::array<std::uint32_t, 4> tens{0x00000003u, 0x00000ffcu, 0x003ff000u, 0xffc00000u};
+    Require(AlphaPacked(packing) || packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11, "a write mask of a packed color target that is not 4_4_4_4 unorm, 10_10_10_2 unorm, 11_11_10 float or 10_11_11 unorm");
+    const auto& fields = NibblePacked(packing) ? nibbles : packing == ShaderRecompiler::ColorExportPacking::Unorm10_10_10_2 ? tens : packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 ? floats : unorms;
     std::uint32_t mask = 0;
     for (std::uint32_t component = 0; component < 4; ++component) {
         if (((exportedMask >> ((componentMapping >> (2u * component)) & 3u)) & 1u) != 0) mask |= fields[component];

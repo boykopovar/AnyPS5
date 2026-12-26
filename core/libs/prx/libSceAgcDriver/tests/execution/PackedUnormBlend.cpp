@@ -48,6 +48,7 @@ constexpr std::uint32_t Height = 128;
 constexpr std::uint32_t ScissorWidth = 128;
 constexpr std::size_t BlockBytes = 65536;
 constexpr std::uint32_t Unorm10_11_11Info = 0x8018u;
+constexpr std::uint32_t Unorm10_10_10_2Info = 0x8020u;
 constexpr std::uint32_t TiledAttrib3 = 0x4dc6c000u;
 constexpr std::uint32_t Float32Export = 9;
 constexpr std::uint32_t DepthInput = 0x400u;
@@ -242,16 +243,20 @@ struct Block {
     std::uint8_t* data = nullptr;
 };
 
-AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block) {
+AgcDriver::Graphics::ColorTarget DecodeTargetInfo(const Block& block, std::uint32_t info) {
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
     cx[0x31b] = 0;
-    cx[0x31c] = Unorm10_11_11Info;
+    cx[0x31c] = info;
     cx[0x31d] = 0;
     cx[0x3b0] = ((Width - 1u) << 14u) | (Height - 1u);
     cx[0x3b8] = TiledAttrib3;
     cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
-    auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
+    return AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
+}
+
+AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block) {
+    auto color = DecodeTargetInfo(block, Unorm10_11_11Info);
     Require(color.format == VK_FORMAT_R32_UINT && color.componentMapping == 0xe4u && color.packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11 && color.tileMode == ColorTileMode::RenderTarget && color.bytes == block.bytes, "the tiled 10_11_11 unorm target did not decode as a packed R32_UINT target");
     return color;
 }
@@ -283,9 +288,10 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
     const auto vertexResult = ShaderRecompiler::Recompile(vertex);
     const auto vertexPush = static_cast<std::uint32_t>(vertexResult.pushConstants.size());
 
-    const bool merged = (blendControl != 0u || (exportedMask & 7u) != 7u);
+    const std::uint32_t channels = color.packing == ShaderRecompiler::ColorExportPacking::Unorm10_10_10_2 ? 0xfu : 7u;
+    const bool merged = (blendControl != 0u || (exportedMask & channels) != channels);
     color.mergeBlend = blendControl == 0u || !merged ? 0u : AgcDriver::Graphics::PackedBlendControl(color.packing, blendControl);
-    color.partialWriteMask = merged ? AgcDriver::Graphics::PackedWriteMask(color.packing, color.componentMapping, exportedMask & 7u) : 0u;
+    color.partialWriteMask = merged ? AgcDriver::Graphics::PackedWriteMask(color.packing, color.componentMapping, exportedMask & channels) : 0u;
     AgcDriver::Graphics::State state{};
     state.stages = {AgcDriver::Graphics::ShaderPath::Vertex, 0u, waveSize, waveSize, std::nullopt, std::nullopt};
     state.colors = {color};
@@ -325,7 +331,7 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
     Require(merges.size() == (merged ? 1u : 0u), "the draw's target merge count disagrees with its blend and write mask");
     if (merged) {
         const auto& merge = merges.front();
-        Require(merge.mask == color.partialWriteMask && merge.blendControl == color.mergeBlend && merge.packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11, "the draw's target merge disagrees with its blend and write mask");
+        Require(merge.mask == color.partialWriteMask && merge.blendControl == color.mergeBlend && merge.packing == color.packing, "the draw's target merge disagrees with its blend and write mask");
         Require(!merge.layered, "the draw's target merge into a one-layer target was marked layered");
     }
     const ShaderRecompiler::SrtRuntime runtime{};
@@ -431,6 +437,30 @@ void SameDrawOverdraw(AgcDriver::VulkanDevice& device, Block& block, const Color
     ExpectWords(device, block, layout, expected, ties, before, what);
 }
 
+void TwoBitAlphaPartialWrites(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout) {
+    struct Order {
+        std::uint32_t wordMask;
+        std::uint32_t word;
+    };
+    constexpr std::array<Order, 4> orders{{{0xffc00003u, 0xaa800001u}, {0xffc00003u, 0xaa800001u}, {0xffc00003u, 0x55400002u}, {0x00000fffu, 0x00000556u}}};
+    constexpr std::array<std::uint32_t, 4> masks{0x9u, 0xcu, 0x9u, 0x9u};
+    const auto program = Float32Program({1.0f / 3.0f, 1.0f, 1.0f / 3.0f, 2.0f / 3.0f});
+    for (std::uint32_t swap = 0; swap < orders.size(); ++swap) {
+        const auto& order = orders[swap];
+        const auto before = Fill(block, 80u + swap);
+        auto expected = before;
+        for (std::uint32_t y = 0; y < Height; ++y) {
+            for (std::uint32_t x = 0; x < ScissorWidth; ++x) {
+                auto& word = expected[layout.Offset(x, y) / 4u];
+                word = (word & ~order.wordMask) | order.word;
+            }
+        }
+        const auto what = "a partial write of a 10_10_10_2 unorm target with component swap " + std::to_string(swap);
+        Require(Draw(device, DecodeTargetInfo(block, Unorm10_10_10_2Info | (swap << 11u)), 0u, masks[swap], program) == order.wordMask, what + " merges the wrong bits");
+        ExpectWords(device, block, layout, expected, std::vector<std::uint8_t>(expected.size()), before, what);
+    }
+}
+
 }
 
 int main() {
@@ -483,6 +513,7 @@ int main() {
         Sequence(*device, block, layout, color, chain, 60u, "a source-over blend, a plain write, an additive and a subtracting blend drawn back to back into a tiled 10_11_11 unorm target");
         SameDrawOverdraw(*device, block, layout, color, 0.25f, 0.75f, 70u);
         SameDrawOverdraw(*device, block, layout, color, 0.75f, 0.25f, 71u);
+        TwoBitAlphaPartialWrites(*device, block, layout);
         std::printf("10_11_11 unorm blend tests passed: %zu single blends, %zu partial writes, a back-to-back chain and 2 same-draw overdraws of 16 layers into a %ux%u tiled target, the unscissored pixels kept\n", cases.size(), partials.size(), Width, Height);
         return 0;
     } catch (const std::exception& error) {

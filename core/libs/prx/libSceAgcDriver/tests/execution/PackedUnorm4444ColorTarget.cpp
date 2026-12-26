@@ -335,14 +335,17 @@ struct UnormTarget {
     std::uint32_t format;
     std::uint32_t elementBytes;
     std::array<std::uint32_t, 4> bits;
+    std::uint32_t swap = 0;
+    bool packed = false;
 };
 
 std::uint64_t UnormElement(const UnormTarget& target, std::array<float, 4> rgba, bool truncate) {
+    constexpr std::array<std::array<std::size_t, 4>, 4> channels{{{0, 1, 2, 3}, {2, 1, 0, 3}, {3, 2, 1, 0}, {3, 0, 1, 2}}};
     std::uint64_t element = 0;
     std::uint32_t offset = 0;
     for (std::size_t component = 0; component < rgba.size(); ++component) {
         const auto maximum = (1u << target.bits[component]) - 1u;
-        const auto scaled = std::clamp(static_cast<double>(rgba[component]), 0.0, 1.0) * maximum;
+        const auto scaled = std::clamp(static_cast<double>(rgba[channels[target.swap][component]]), 0.0, 1.0) * maximum;
         element |= static_cast<std::uint64_t>(truncate ? std::floor(scaled) : std::floor(scaled + 0.5)) << offset;
         offset += target.bits[component];
     }
@@ -361,8 +364,9 @@ void UnormTargetTests(AgcDriver::VulkanDevice& device, const UnormTarget& target
         {Float16Export, {0.9990234375f, 0.75f, 0.625f, 0.9990234375f}},
     }};
     for (const bool truncate : {false, true}) {
-        const auto color = DecodeTargetInfo(block, LinearAttrib3, BlendClampBit | (target.format << 2u) | (truncate ? RoundModeBit : 0u));
-        for (const auto& [exportFormat, rgba] : std::span(cases).first(truncate ? cases.size() : 1u)) {
+        if (truncate && target.packed) continue;
+        const auto color = DecodeTargetInfo(block, LinearAttrib3, BlendClampBit | (target.format << 2u) | (target.swap << 11u) | (truncate ? RoundModeBit : 0u));
+        for (const auto& [exportFormat, rgba] : std::span(cases).first(truncate || target.packed ? cases.size() : 1u)) {
             std::memset(block.data, 0x5a, block.bytes);
             Draw(device, color, exportFormat, exportFormat == Float16Export ? Float16Program(rgba) : Float32Program(rgba));
             const auto stored = ReadBack(device, block);
@@ -374,7 +378,7 @@ void UnormTargetTests(AgcDriver::VulkanDevice& device, const UnormTarget& target
                     if (element == expected) continue;
                     char detail[128];
                     std::snprintf(detail, sizeof(detail), " with ROUND_MODE %u: pixel (%u, %u) holds 0x%llx, expected 0x%llx", truncate ? 1u : 0u, x, y, static_cast<unsigned long long>(element), static_cast<unsigned long long>(expected));
-                    throw std::runtime_error("an export of " + Describe(rgba) + " into a " + target.name + " unorm target" + detail);
+                    throw std::runtime_error("an export of " + Describe(rgba) + " into a " + target.name + " unorm target with component swap " + std::to_string(target.swap) + detail);
                 }
             }
         }
@@ -384,7 +388,7 @@ void UnormTargetTests(AgcDriver::VulkanDevice& device, const UnormTarget& target
         const auto opaque = AgcDriver::Graphics::ExportPackings(state)[0];
         state.blends[0].blendEnable = VK_TRUE;
         const auto blended = AgcDriver::Graphics::ExportPackings(state)[0];
-        Require(ShaderRecompiler::TruncatesUnorm(opaque) == truncate && blended == ShaderRecompiler::ColorExportPacking::None, std::string("a ") + target.name + " unorm target truncates a draw it must round, or rounds one it must truncate");
+        Require(ShaderRecompiler::TruncatesUnorm(opaque) == truncate && blended == (target.packed ? ShaderRecompiler::ColorExportPacking::Unorm10_10_10_2 : ShaderRecompiler::ColorExportPacking::None), std::string("a ") + target.name + " unorm target truncates a draw it must round, or rounds one it must truncate");
     }
 }
 
@@ -409,6 +413,7 @@ int main() {
             {"1_5_5_5", 17, 2, {5, 5, 5, 1}},
         }};
         for (const auto& target : unormTargets) UnormTargetTests(*device, target);
+        for (std::uint32_t swap = 0; swap < 4; ++swap) UnormTargetTests(*device, {"10_10_10_2", 8, 4, {2, 10, 10, 10}, swap, true});
         std::puts("4_4_4_4 and rounding or truncating unorm color target tests passed");
         return 0;
     } catch (const std::exception& error) {

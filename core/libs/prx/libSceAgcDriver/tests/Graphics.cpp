@@ -14876,6 +14876,57 @@ OutputDecorations outputDecorations(std::span<const std::uint32_t> words) {
     return result;
 }
 
+void unorm10_10_10_2TargetTests() {
+    using ShaderRecompiler::ColorExportPacking;
+    auto queue = makeState();
+    queue.context[0x31c] = (queue.context.at(0x31c) & ~((0x1fu << 2u) | (7u << 8u) | (3u << 11u))) | (8u << 2u);
+    queue.context[0x1b3] = 2;
+    queue.context[0x1b4] = 2;
+    struct Order {
+        std::uint32_t mapping;
+        std::uint32_t red;
+        std::uint32_t alpha;
+    };
+    constexpr std::array<Order, 4> orders{{{0xe4u, 0x00000003u, 0xffc00000u}, {0xc6u, 0x003ff000u, 0xffc00000u}, {0x1bu, 0xffc00000u, 0x00000003u}, {0x93u, 0x00000ffcu, 0x00000003u}}};
+    for (std::uint32_t swap = 0; swap < orders.size(); ++swap) {
+        const auto what = "a 10_10_10_2 unorm target with component swap " + std::to_string(swap);
+        auto ordered = queue;
+        ordered.context[0x31c] |= swap << 11u;
+        Require(AgcDriver::Graphics::DrawRejection(ordered, false).empty(), "the draw precheck refused " + what);
+        const auto state = AgcDriver::Graphics::DecodeState(ordered);
+        Require(state.color.format == VK_FORMAT_R32_UINT && state.color.elementBytes == 4 && state.color.componentMapping == orders[swap].mapping && state.color.packing == ColorExportPacking::Unorm10_10_10_2 && state.color.partialWriteMask == 0u && AgcDriver::Graphics::ExportPackings(state)[0] == ColorExportPacking::Unorm10_10_10_2, what + " did not decode as a packed R32_UINT attachment");
+        for (const auto& [targetMask, wordMask] : {std::pair{1u, orders[swap].red}, std::pair{8u, orders[swap].alpha}, std::pair{7u, ~orders[swap].alpha}}) {
+            ordered.context[0x8e] = targetMask;
+            const auto merges = AgcDriver::Graphics::ExportTargetMerges(AgcDriver::Graphics::DecodeState(ordered));
+            Require(merges.size() == 1u && merges[0].mask == wordMask && merges[0].packing == ColorExportPacking::Unorm10_10_10_2 && merges[0].blendControl == 0u, "CB_TARGET_MASK " + std::to_string(targetMask) + " of " + what + " does not merge its own bits");
+        }
+    }
+    auto changed = queue;
+    for (std::uint32_t i = 0; i < 4; ++i) changed.context[0x105 + i] = 0;
+    changed.context[0x1e0] = 0x60010001u;
+    Require(!AgcDriver::Graphics::DecodeState(changed).blends[0].blendEnable, "a blend that writes the source into a 10_10_10_2 unorm target kept blending");
+    for (const auto control : {0x40010504u, 0x61010001u}) {
+        changed.context[0x1e0] = control;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "blending into a 10_10_10_2 unorm color target is unsupported");
+    }
+    changed = queue;
+    changed.context[0x31c] |= 0x40000u;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "truncating (ROUND_MODE) 10_10_10_2 unorm color targets");
+    changed = queue;
+    changed.context[0x31c] |= 0x10000000u;
+    changed.context[0x325] = 0x1234;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "DCC-compressed 10_10_10_2 unorm color targets");
+    changed = queue;
+    changed.context[0x31c] |= 4u << 8u;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "unsupported color format 8 number type 4");
+
+    const auto state = AgcDriver::Graphics::DecodeState(queue);
+    constexpr std::array<std::uint32_t, 3> code{0xf800180fu, 0x07060504u, 0xbf810000u};
+    const auto request = packedExportRequest(queue, state, code);
+    const ShaderRecompiler::RequestSerializer serializer;
+    Require(serializer.Deserialize(serializer.Serialize(request)).request.context.pixel->targetExportPacking == request.context.pixel->targetExportPacking, "the 10_10_10_2 unorm packing was lost in serialization");
+}
+
 void unorm4_4_4_4TargetTests() {
     using ShaderRecompiler::ColorExportPacking;
     auto queue = makeState();
@@ -19419,6 +19470,7 @@ int main(int argc, char** argv) {
         unorm10_11_11TargetTests();
         float11_11_10TargetTests();
         unorm4_4_4_4TargetTests();
+        unorm10_10_10_2TargetTests();
         uintTargetTests();
         sintTargetTests();
         DepthBoundsBiasTests();
