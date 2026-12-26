@@ -431,6 +431,7 @@ Pad::InputRequests Pad::KeyboardMouse::PadChordRequests(std::uint32_t buttons) {
         const bool held = (buttons & binding.padButtons) == binding.padButtons;
         if (!held || wasHeld) continue;
         if (binding.control == InputControl::ToggleFullscreen) requests.toggleFullscreen = true;
+        if (binding.control == InputControl::ToggleBorderless) requests.toggleBorderless = true;
         if (binding.control == InputControl::TogglePerformanceOverlay) requests.togglePerformanceOverlay = true;
         if (binding.control == InputControl::Screenshot) requests.screenshot = true;
         if (binding.control == InputControl::ShowPadStatus) requests.showPadStatus = true;

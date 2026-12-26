@@ -114,6 +114,7 @@ Pad::MouseButton parseMouseButton(std::string_view name) {
 bool isEmulatorAction(Pad::InputControl control) {
     switch (control) {
         case Pad::InputControl::ToggleFullscreen:
+        case Pad::InputControl::ToggleBorderless:
         case Pad::InputControl::TogglePerformanceOverlay:
         case Pad::InputControl::Screenshot:
         case Pad::InputControl::ShowPadStatus:
