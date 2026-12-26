@@ -107,6 +107,25 @@ int main() {
     Require(surround8_out.size() == 2 && surround8_out[0] == 10192 && surround8_out[1] == 12606,
             "8 channel downmix folds rear surrounds into stereo");
 
+    const float left_weights[8] = {1.0f, 0.0f, Audio3dInternal::kSurroundFold, 0.0f,
+                                   Audio3dInternal::kSurroundFold, 0.0f, Audio3dInternal::kSurroundFold, 0.0f};
+    const float right_weights[8] = {0.0f, 1.0f, Audio3dInternal::kSurroundFold, 0.0f,
+                                    0.0f, Audio3dInternal::kSurroundFold, 0.0f, Audio3dInternal::kSurroundFold};
+    const std::uint32_t surround_channel_counts[1] = {6};
+    for (std::uint32_t channels : surround_channel_counts) {
+        for (std::uint32_t channel = 0; channel < channels; ++channel) {
+            std::int16_t isolated[8] = {};
+            isolated[channel] = 16000;
+            Audio3dInternal::Source isolated_source{isolated, 1, channels, false, 1.0f, 0.0f};
+            std::vector<std::int16_t> isolated_out;
+            Audio3dInternal::MixFrame(&isolated_source, 1, 1, isolated_out);
+            const auto expected_left = static_cast<std::int16_t>(std::lround(16000.0f / 32768.0f * left_weights[channel] * 32767.0f));
+            const auto expected_right = static_cast<std::int16_t>(std::lround(16000.0f / 32768.0f * right_weights[channel] * 32767.0f));
+            Require(isolated_out.size() == 2 && isolated_out[0] == expected_left && isolated_out[1] == expected_right,
+                    "isolated surround impulse follows the downmix matrix");
+        }
+    }
+
     std::int16_t surround24[48];
     for (int frame = 0; frame < 2; ++frame) {
         for (int channel = 0; channel < 24; ++channel) {
