@@ -2267,6 +2267,94 @@ struct Asked {
     }
 };
 
+bool IsFrameOfEndedPage(const Scene& scene, const void* frame) {
+    return frame == scene.listener && !WKFrameGetPage(frame) && FrameText(frame) == "frame committed url 'H/2' prov - title '' type 'text/html'"
+        && PageText(scene.page) == "active - prov - comm - pend - title '' prog 0.00 | no frame";
+}
+
+void TestAnswersAtACommit() {
+    const ProgramOf program(0x03200000);
+    {
+        currentScene = "an answer at a commit ends the process and loads an address of another site";
+        const SwappingContext context;
+        const auto closed = context.Open();
+        const auto* closedPage = WKViewGetPage(closed.Get());
+        Require(!LoadSwapsProcess(closedPage, "https://a.test/1"));
+        const auto view = context.Open(closedPage);
+        const auto* page = WKViewGetPage(view.Get());
+        WKPageClose(closedPage);
+        Require(!LoadSwapsProcess(page, "https://a.test/2"));
+
+        WKPageNavigationClientV0 client{};
+        client.didStartProvisionalNavigation = [](const void* started, const void*, const void*, const void*) APS5_VABI {
+            WKPageSetPageNavigationClient(started, nullptr);
+            WKPageGetSamplingProfilerOutput(started, const_cast<void*>(started), [](const void*, const void* error, void* asked) APS5_VABI {
+                Require(error != nullptr);
+                WKPageTerminate(asked);
+                WKPageLoadHTMLString(asked, Text("<title>x</title>").Get(), Address("https://b.test/4").Get());
+            });
+        };
+        WKPageSetPageNavigationClient(page, &client.base);
+        const auto process = WKPageGetProcessIdentifier(page);
+        WKPageLoadHTMLString(page, Text("<title>y</title>").Get(), Address("https://a.test/3").Get());
+        Require(Stopped(&RunUntilIdle) == "no error" && Quoted(Owned(WKPageCopyTitle(page))) == "'x'");
+        Require(WKPageGetProcessIdentifier(page) != 0 && WKPageGetProcessIdentifier(page) != process);
+        Require(LoadSwapsProcess(page, "https://c.test/5"));
+    }
+    const std::string untilCommit = std::string(kNextLoadCall) + "\nstart\n. wNet dNet";
+    const std::string afterEnd = "\n. wTitle wLoad wAct wSec wProg wNet wCert dCert dNet dProg dSec dAct dLoad dTitle";
+    const auto terminate = [](Scene& at) { WKPageTerminate(at.page); };
+    {
+        Scene scene("the first of three answers at a commit ends the process");
+        Asked bytecode{scene, "bytecode", terminate};
+        Asked samples{scene, "samples"};
+        Asked selection{scene, "selection"};
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        scene.TakeEvents();
+        WKViewSetPageScaleFactor(scene.view, 2.0);
+        scene.hooks[Start] = [&](Scene& at) {
+            at.listener = WKRetain(WKPageGetMainFrame(at.page));
+            bytecode.Ask(WKPageGetBytecodeProfile);
+            samples.Ask(WKPageGetSamplingProfilerOutput);
+            selection.Ask(WKPageGetSelectionAsWebArchiveData);
+        };
+        scene.hooks[Commit] = [](Scene& at) { Require(IsFrameOfEndedPage(at, at.listener)); };
+        scene.Load("<title>y</title>", "https://example.test/2");
+        scene.Turn();
+        RequireEvents(scene, untilCommit + "\nbytecode '' '' 0 '' ''\nsamples '' '' 0 '' ''\nselection null '' 0 '' ''\nterminated" + afterEnd + "\ncommit");
+        Require(!scene.hooks[Commit]);
+
+        scene.hooks[Start] = [](Scene& at) { Require(WKViewGetPageScaleFactor(at.view) == 2.0); };
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        Require(!scene.hooks[Start] && WKViewGetPageScaleFactor(scene.view) == 1.0);
+    }
+    {
+        Scene scene("a loader client learns of a commit after an answer that ends the process");
+        Asked samples{scene, "samples", terminate};
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        scene.TakeEvents();
+        scene.hooks[FrameStart] = [&](Scene& at) {
+            at.listener = WKRetain(WKPageGetMainFrame(at.page));
+            samples.Ask(WKPageGetSamplingProfilerOutput);
+        };
+        WKPageLoaderClientV0 client{};
+        client.base.clientInfo = &scene;
+        client.didStartProvisionalLoadForFrame = &FrameLoaded<FrameStart>;
+        client.didCommitLoadForFrame = [](const void* page, const void* frame, const void*, const void* clientInfo) APS5_VABI {
+            auto& at = SceneOf(clientInfo);
+            Require(IsFrameOfEndedPage(at, frame));
+            at.Happened(FrameCommit, page);
+        };
+        WKPageSetPageLoaderClient(scene.page, &client.base);
+        scene.Load("<title>y</title>", "https://example.test/2");
+        scene.Turn();
+        RequireEvents(scene, std::string(kNextLoadCall) + "\nframe start\n. wNet dNet\nsamples '' '' 0 '' ''" + afterEnd + "\nframe commit");
+    }
+}
+
 void TestProgramOfWebKit610() {
     const ProgramOf program(0x05000000);
     struct Questions {
@@ -2458,5 +2546,6 @@ int main() {
     TestTypesThatAFrameCanShow();
     TestProgramOfWebKit616();
     TestProgramOfWebKit610();
+    TestAnswersAtACommit();
     TestCallsThatStop();
 }

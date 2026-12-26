@@ -169,8 +169,9 @@ private:
     bool hasRunningProcess() const;
     void post(std::function<void(PageLoader&)> message);
     void postByWayOfNetworkProcess(std::function<void(PageLoader&)> message);
-    void answerQuestion(std::uint64_t question);
-    void endQuestions(bool onlyThoseEndingWithCommit);
+    void answerQuestion(std::uint64_t question, bool isFromWebPage);
+    void endQuestions();
+    void endQuestionsWithCommit();
     void launchProcess(const char* function);
     void leaveProcess();
     void disconnectFrame();

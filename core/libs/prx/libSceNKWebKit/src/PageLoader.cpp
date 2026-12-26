@@ -262,7 +262,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
-#include <iterator>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -467,7 +466,7 @@ void PageLoader::Close() {
     page.inspector->page = nullptr;
     if (page.backForwardList) static_cast<BackForwardList&>(*page.backForwardList).attached = false;
     disconnectFrame();
-    endQuestions(false);
+    endQuestions();
     loaderClient.reset();
     navigationClient = {};
     page.focusedFrame = nullptr;
@@ -509,7 +508,7 @@ void PageLoader::AskWebPage(WebProcess::Answer answer, bool endsWithCommit) {
         if (!hasRunningProcess()) return answer(false);
         openQuestions.push_back({++lastQuestion, std::move(answer), endsWithCommit});
         return post([question = lastQuestion](PageLoader& loader) {
-            loader.post([question](PageLoader& answering) { answering.answerQuestion(question); });
+            loader.post([question](PageLoader& answering) { answering.answerQuestion(question, true); });
         });
     }
     if (!process->running) return DispatchOnMainRunLoop([answer = std::move(answer)] { answer(false); });
@@ -581,20 +580,25 @@ void PageLoader::postByWayOfNetworkProcess(std::function<void(PageLoader&)> mess
     post([message = std::move(message)](PageLoader& loader) { loader.post(message); });
 }
 
-void PageLoader::answerQuestion(std::uint64_t question) {
+void PageLoader::answerQuestion(std::uint64_t question, bool isFromWebPage) {
     const auto asked = std::ranges::find(openQuestions, question, &Question::identifier);
     if (asked == openQuestions.end()) return;
     const auto answer = std::move(asked->answer);
     openQuestions.erase(asked);
-    answer(true);
+    answer(isFromWebPage);
 }
 
-void PageLoader::endQuestions(bool onlyThoseEndingWithCommit) {
-    auto ended = std::exchange(openQuestions, {});
-    const auto kept = std::ranges::stable_partition(ended, [&](const Question& question) { return question.endsWithCommit || !onlyThoseEndingWithCommit; });
-    openQuestions.assign(std::make_move_iterator(kept.begin()), std::make_move_iterator(kept.end()));
-    ended.erase(kept.begin(), kept.end());
+void PageLoader::endQuestions() {
+    const auto ended = std::exchange(openQuestions, {});
     for (const auto& question : ended) question.answer(false);
+}
+
+void PageLoader::endQuestionsWithCommit() {
+    std::vector<std::uint64_t> ending;
+    for (const auto& question : openQuestions) {
+        if (question.endsWithCommit) ending.push_back(question.identifier);
+    }
+    for (const auto question : ending) answerQuestion(question, false);
 }
 
 void PageLoader::launchProcess(const char* function) {
@@ -659,7 +663,7 @@ void PageLoader::resetStateAfterProcessExited() {
     policyLoad = nullptr;
     provisionalLoad = nullptr;
     documentLoad = nullptr;
-    endQuestions(false);
+    endQuestions();
     pageLoadState.Reset();
 }
 
@@ -811,20 +815,20 @@ void PageLoader::didFailProvisionalLoad(const Load& load) {
 }
 
 void PageLoader::didCommitLoad(const Load& load) {
+    process->hasCommittedLoad = true;
+    if (!load->url.starts_with("about:")) process->hasCommittedLoadBesidesAbout = true;
     const PageLoadState::Transaction transaction(pageLoadState);
     const auto certificateInfo = ProgramWebKitVersion() == WebKitVersion::V616 ? nullptr : Make<CertificateInfo>();
     pageLoadState.DidCommitLoad(certificateInfo);
     const auto frame = page.mainFrame;
-    endQuestions(true);
-    process->hasCommittedLoad = true;
-    if (!load->url.starts_with("about:")) process->hasCommittedLoadBesidesAbout = true;
+    endQuestionsWithCommit();
     frame->loadState = kFrameCommitted;
     frame->certificateInfo = certificateInfo;
     frame->url = std::exchange(frame->provisionalURL, nullptr);
     frame->title = nullptr;
     frame->mimeType = String::FromUtf8(load->mimeType.c_str());
     frame->isDisplayingMarkupDocument = load->mimeType == "text/html";
-    if (page.view) page.view->pageScaleFactor = 1.0;
+    if (page.view && frame->page) page.view->pageScaleFactor = 1.0;
 
     pageLoadState.CommitChanges();
     if (loaderClient) callLoaderClient(&WKPageLoaderClientV0::didCommitLoadForFrame, frame);
