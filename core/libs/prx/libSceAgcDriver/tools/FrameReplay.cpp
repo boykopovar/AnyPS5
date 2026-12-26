@@ -2060,6 +2060,12 @@ int run(const Options& options) {
         if (frameStart != calls.end()) replay.runWindow(std::span(calls).subspan(static_cast<std::size_t>(frameStart - calls.begin()) + 1));
         else AgcDriverWaitIdle_nid_postfix();
         replay.endedAt = Clock::now();
+        if (options.repeat > 1) {
+            const auto seconds = [](Clock::time_point time) { return std::chrono::duration<double>(time.time_since_epoch()).count(); };
+            std::array<char, 128> line{};
+            std::snprintf(line.data(), line.size(), "[frame-replay] pass %zu ran from %.3f to %.3f\n", pass + 1, seconds(replay.startedAt), seconds(replay.endedAt));
+            AgcDriverProfileLine_nid_postfix(line.data());
+        }
         if (const auto failure = replay.frames.Failure()) std::rethrow_exception(failure);
         if (workStart.batchStamps && replay.unfinished == 0) AgcDriverWaitIdle_nid_postfix();
         measured.work = workSince(workStart);
