@@ -492,6 +492,340 @@ void TestHeAac(const std::uint8_t* stream, std::size_t streamSize, std::uint32_t
     Require(sceAudiodecDeleteDecoder(handle) == 0);
 }
 
+struct ProgramElements {
+    std::vector<std::uint8_t> front;
+    std::vector<std::uint8_t> side;
+    std::vector<std::uint8_t> back;
+    std::vector<std::uint8_t> lfe;
+};
+
+constexpr std::uint8_t pairElement = 0x10;
+
+struct BitWriter {
+    std::vector<std::uint8_t> bytes;
+    std::size_t bits = 0;
+
+    void Put(std::uint32_t value, int width) {
+        for (int bit = width - 1; bit >= 0; --bit, ++bits) {
+            if (bits % 8 == 0) bytes.push_back(0);
+            bytes.back() |= static_cast<std::uint8_t>((value >> bit & 1) << (7 - bits % 8));
+        }
+    }
+};
+
+std::vector<std::uint8_t> ProgramConfigElement(const ProgramElements& elements, std::uint32_t samplingIndex, bool withOptionalFields = false, BitWriter writer = {}) {
+    writer.Put(5, 3);
+    writer.Put(withOptionalFields ? 3 : 0, 4);
+    writer.Put(1, 2);
+    writer.Put(samplingIndex, 4);
+    writer.Put(static_cast<std::uint32_t>(elements.front.size()), 4);
+    writer.Put(static_cast<std::uint32_t>(elements.side.size()), 4);
+    writer.Put(static_cast<std::uint32_t>(elements.back.size()), 4);
+    writer.Put(static_cast<std::uint32_t>(elements.lfe.size()), 2);
+    writer.Put(withOptionalFields ? 2 : 0, 3);
+    writer.Put(withOptionalFields ? 1 : 0, 4);
+    for (const int width : {4, 4, 3}) {
+        writer.Put(withOptionalFields, 1);
+        if (withOptionalFields) writer.Put(5, width);
+    }
+    for (const auto* group : {&elements.front, &elements.side, &elements.back}) {
+        for (const std::uint8_t element : *group) writer.Put(element, 5);
+    }
+    for (const std::uint8_t element : elements.lfe) writer.Put(element, 4);
+    if (withOptionalFields) {
+        writer.Put(0x12, 8);
+        writer.Put(0x13, 5);
+    }
+    writer.bits = writer.bytes.size() * 8;
+    writer.Put(withOptionalFields ? 3 : 0, 8);
+    if (withOptionalFields) writer.Put(0xA1B2FF, 24);
+    return writer.bytes;
+}
+
+std::vector<std::uint8_t> AdtsFrame(const std::uint8_t* header, std::uint32_t channelConfiguration, const std::vector<std::uint8_t>& prefix, const std::vector<std::uint8_t>& block) {
+    std::vector<std::uint8_t> frame(header, header + 7);
+    frame.insert(frame.end(), prefix.begin(), prefix.end());
+    frame.insert(frame.end(), block.begin(), block.end());
+    frame[2] = static_cast<std::uint8_t>((frame[2] & 0xFE) | channelConfiguration >> 2);
+    frame[3] = static_cast<std::uint8_t>((frame[3] & 0x3C) | (channelConfiguration & 3) << 6 | frame.size() >> 11);
+    frame[4] = static_cast<std::uint8_t>(frame.size() >> 3);
+    frame[5] = static_cast<std::uint8_t>((frame[5] & 0x1F) | frame.size() << 5);
+    return frame;
+}
+
+std::vector<std::vector<std::uint8_t>> AdtsBlocks(const std::uint8_t* stream, std::size_t size) {
+    std::vector<std::vector<std::uint8_t>> blocks;
+    for (std::size_t offset = 0; offset < size; offset += AdtsLength(stream + offset)) blocks.emplace_back(stream + offset + 7, stream + offset + AdtsLength(stream + offset));
+    return blocks;
+}
+
+std::vector<std::uint8_t> JoinedBlocks(const std::vector<std::uint8_t>& first, const std::vector<std::uint8_t>& second) {
+    std::size_t bits = first.size() * 8;
+    while ((first[(bits - 1) / 8] >> (7 - (bits - 1) % 8) & 1) == 0) --bits;
+    bits -= 3;
+    BitWriter writer;
+    for (std::size_t bit = 0; bit < bits; ++bit) writer.Put(first[bit / 8] >> (7 - bit % 8) & 1, 1);
+    for (const std::uint8_t byte : second) writer.Put(byte, 8);
+    return writer.bytes;
+}
+
+struct AacDecoder {
+    AudiodecParamM4aac param;
+    AudiodecM4aacInfo info{sizeof(info), 0, 0, 0, 0};
+    AudiodecCtrl ctrl{&param, &info, nullptr, nullptr};
+    std::int32_t handle;
+    Streams streams;
+
+    AacDecoder(std::uint32_t samplingIndex, std::uint32_t maxChannels, bool highEfficiency)
+        : param{sizeof(param), 1, 1, samplingIndex, maxChannels, highEfficiency ? 1u : 0u}, handle(sceAudiodecCreateDecoder(&ctrl, 3)) {
+        Require(handle > 0);
+        streams.output.resize(65536);
+    }
+    AacDecoder(const AacDecoder&) = delete;
+    AacDecoder& operator=(const AacDecoder&) = delete;
+    ~AacDecoder() { Require(sceAudiodecDeleteDecoder(handle) == 0); }
+
+    std::vector<std::int16_t> Pcm(const std::vector<std::uint8_t>& frame) {
+        Require(Decode(handle, ctrl, streams, frame.data(), frame.size(), 65536) == 0);
+        Require(info.i_result == 0 && streams.au.ui_au_size == frame.size());
+        std::vector<std::int16_t> pcm(streams.pcm.ui_pcm_size / 2);
+        std::memcpy(pcm.data(), streams.output.data(), streams.pcm.ui_pcm_size);
+        return pcm;
+    }
+
+    void Refuses(const std::vector<std::uint8_t>& frame) {
+        Require(Decode(handle, ctrl, streams, frame.data(), frame.size(), 65536) == errorApiFail);
+        Require(info.i_result == -4 && streams.au.ui_au_size == 0 && streams.pcm.ui_pcm_size == 0);
+    }
+};
+
+void RequireSameOutput(AacDecoder& actual, const std::vector<std::uint8_t>& frame, AacDecoder& expected, const std::vector<std::uint8_t>& reference) {
+    const std::vector<std::int16_t> pcm = actual.Pcm(frame);
+    const std::vector<std::int16_t> wanted = expected.Pcm(reference);
+    std::fprintf(stderr, "program config element: %u channels at %u Hz, HE-AAC %u, %zu samples; channel configuration: %u channels at %u Hz, HE-AAC %u, %zu samples; same PCM %d\n",
+                 actual.info.ui_number_of_channels, actual.info.ui_sampling_freq, actual.info.ui_heaac, pcm.size(),
+                 expected.info.ui_number_of_channels, expected.info.ui_sampling_freq, expected.info.ui_heaac, wanted.size(), pcm == wanted);
+    Require(actual.info.ui_number_of_channels == expected.info.ui_number_of_channels && actual.info.ui_sampling_freq == expected.info.ui_sampling_freq);
+    Require(actual.info.ui_heaac == expected.info.ui_heaac && !pcm.empty() && pcm == wanted);
+}
+
+void TestProgramConfigMatchesChannelConfiguration(const std::uint8_t* stream, std::size_t streamSize, std::uint32_t channelConfiguration, const ProgramElements& elements, bool highEfficiency, bool everyFrame, bool withOptionalFields) {
+    const std::uint32_t samplingIndex = stream[2] >> 2 & 15u;
+    const std::uint32_t maxChannels = channelConfiguration > 2 ? 6 : channelConfiguration;
+    AacDecoder actual(samplingIndex, maxChannels, highEfficiency);
+    AacDecoder expected(samplingIndex, maxChannels, highEfficiency);
+    const std::vector<std::uint8_t> program = ProgramConfigElement(elements, samplingIndex, withOptionalFields);
+    for (int pass = 0; pass < 2; ++pass) {
+        bool first = pass == 0;
+        for (const auto& block : AdtsBlocks(stream, streamSize)) {
+            RequireSameOutput(actual, AdtsFrame(stream, 0, first || everyFrame ? program : std::vector<std::uint8_t>{}, block), expected, AdtsFrame(stream, channelConfiguration, {}, block));
+            first = false;
+        }
+        Require(sceAudiodecClearContext(actual.handle) == 0 && sceAudiodecClearContext(expected.handle) == 0);
+    }
+}
+
+void TestProgramConfigSurround() {
+    const std::vector<std::uint8_t> block(AAC_RAW_51, AAC_RAW_51 + sizeof(AAC_RAW_51));
+    for (const bool withOptionalFields : {false, true}) {
+        AacDecoder actual(3, 6, false);
+        AacDecoder expected(3, 6, false);
+        const std::vector<std::uint8_t> program = ProgramConfigElement({{0, pairElement}, {}, {pairElement | 1}, {0}}, 3, withOptionalFields);
+        RequireSameOutput(actual, AdtsFrame(AAC_ADTS, 0, program, block), expected, AdtsFrame(AAC_ADTS, 6, {}, block));
+        RequireSameOutput(actual, AdtsFrame(AAC_ADTS, 0, {}, block), expected, AdtsFrame(AAC_ADTS, 6, {}, block));
+        Require(actual.info.ui_number_of_channels == 6 && actual.info.ui_heaac == 0);
+    }
+}
+
+void TestProgramConfigThreeChannels(bool highEfficiency) {
+    AacDecoder actual(6, 2, highEfficiency);
+    AacDecoder expected(6, 2, highEfficiency);
+    const std::vector<std::uint8_t> program = ProgramConfigElement({{0, pairElement}, {}, {}, {}}, 6);
+    const auto mono = AdtsBlocks(HEAAC_V2_MONO, sizeof(HEAAC_V2_MONO));
+    const auto stereo = AdtsBlocks(HEAAC_STEREO, sizeof(HEAAC_STEREO));
+    for (std::size_t frame = 0; frame < std::min(mono.size(), stereo.size()); ++frame) {
+        const std::vector<std::uint8_t> block = JoinedBlocks(mono[frame], stereo[frame]);
+        RequireSameOutput(actual, AdtsFrame(HEAAC_STEREO, 0, program, block), expected, AdtsFrame(HEAAC_STEREO, 3, {}, block));
+        Require(actual.info.ui_number_of_channels == 3 && actual.info.ui_sampling_freq == (highEfficiency ? 48000u : 24000u));
+        Require(actual.streams.pcm.ui_pcm_size == (highEfficiency ? 2048u : 1024u) * 3 * 2 && actual.info.ui_heaac == (highEfficiency ? 1u : 0u));
+    }
+}
+
+void TestProgramConfigChanges() {
+    const auto mono = AdtsBlocks(HEAAC_V2_MONO, sizeof(HEAAC_V2_MONO));
+    const auto stereo = AdtsBlocks(HEAAC_STEREO, sizeof(HEAAC_STEREO));
+    const std::vector<std::uint8_t> monoProgram = ProgramConfigElement({{0}, {}, {}, {}}, 6);
+    const std::vector<std::uint8_t> stereoProgram = ProgramConfigElement({{pairElement}, {}, {}, {}}, 6);
+    AacDecoder decoder(6, 2, true);
+    decoder.Refuses(AdtsFrame(HEAAC_STEREO, 0, {}, stereo[0]));
+    decoder.Pcm(AdtsFrame(HEAAC_STEREO, 0, stereoProgram, stereo[0]));
+    Require(decoder.info.ui_number_of_channels == 2);
+    decoder.Pcm(AdtsFrame(HEAAC_STEREO, 0, monoProgram, mono[0]));
+    Require(decoder.info.ui_number_of_channels == 1 && decoder.info.ui_sampling_freq == 48000);
+    decoder.Refuses(AdtsFrame(HEAAC_STEREO, 0, stereoProgram, mono[0]));
+    decoder.Pcm(AdtsFrame(HEAAC_STEREO, 0, {}, stereo[0]));
+    Require(decoder.info.ui_number_of_channels == 2);
+    decoder.Pcm(AdtsFrame(HEAAC_STEREO, 1, {}, mono[0]));
+    Require(decoder.info.ui_number_of_channels == 1);
+    decoder.Refuses(AdtsFrame(HEAAC_STEREO, 0, {}, mono[0]));
+}
+
+void TestMalformedProgramConfig() {
+    const auto blocks = AdtsBlocks(AAC_ADTS, sizeof(AAC_ADTS));
+    const ProgramElements stereo{{pairElement}, {}, {}, {}};
+    AacDecoder decoder(3, 2, false);
+    for (const bool withOptionalFields : {false, true}) {
+        const std::vector<std::uint8_t> program = ProgramConfigElement(stereo, 3, withOptionalFields);
+        for (std::size_t size = 1; size <= program.size(); ++size) decoder.Refuses(AdtsFrame(AAC_ADTS, 0, {program.begin(), program.begin() + static_cast<std::ptrdiff_t>(size)}, {}));
+    }
+    decoder.Refuses(AdtsFrame(AAC_ADTS, 0, ProgramConfigElement({}, 3), blocks[0]));
+    decoder.Refuses(AdtsFrame(AAC_ADTS, 0, std::vector<std::uint8_t>(64, 0xBF), {}));
+    std::vector<std::uint8_t> longComment = ProgramConfigElement(stereo, 3);
+    longComment.back() = 0xFF;
+    decoder.Refuses(AdtsFrame(AAC_ADTS, 0, longComment, std::vector<std::uint8_t>(254)));
+    const std::vector<std::uint8_t> program = ProgramConfigElement(stereo, 3);
+    AacDecoder expected(3, 2, false);
+    RequireSameOutput(decoder, AdtsFrame(AAC_ADTS, 0, program, blocks[0]), expected, AdtsFrame(AAC_ADTS, 2, {}, blocks[0]));
+    decoder.Refuses(AdtsFrame(AAC_ADTS, 0, {program.begin(), program.begin() + 4}, {}));
+    RequireSameOutput(decoder, AdtsFrame(AAC_ADTS, 0, program, blocks[1]), expected, AdtsFrame(AAC_ADTS, 2, {}, blocks[1]));
+    RequireSameOutput(decoder, AdtsFrame(AAC_ADTS, 0, {}, blocks[2]), expected, AdtsFrame(AAC_ADTS, 2, {}, blocks[2]));
+}
+
+void TestSeveralProgramConfigs() {
+    const auto mono = AdtsBlocks(HEAAC_V2_MONO, sizeof(HEAAC_V2_MONO));
+    std::vector<std::uint8_t> programs = ProgramConfigElement({{0}, {}, {}, {}}, 6, true);
+    const std::vector<std::uint8_t> second = ProgramConfigElement({{pairElement}, {}, {}, {}}, 6);
+    programs.insert(programs.end(), second.begin(), second.end());
+    AacDecoder actual(6, 1, true);
+    AacDecoder expected(6, 1, true);
+    for (const auto& block : mono) RequireSameOutput(actual, AdtsFrame(HEAAC_V2_MONO, 0, programs, block), expected, AdtsFrame(HEAAC_V2_MONO, 1, {}, block));
+}
+
+void TestLayoutChangeInsideFrame(bool monoFirst, bool highEfficiency) {
+    const std::vector<std::uint8_t> monoProgram = ProgramConfigElement({{0}, {}, {}, {}}, 6);
+    const std::vector<std::uint8_t> stereoProgram = ProgramConfigElement({{pairElement}, {}, {}, {}}, 6);
+    const std::vector<std::uint8_t> mono = AdtsBlocks(HEAAC_V2_MONO, sizeof(HEAAC_V2_MONO))[0];
+    const std::vector<std::uint8_t> stereo = AdtsBlocks(HEAAC_STEREO, sizeof(HEAAC_STEREO))[0];
+    const std::vector<std::uint8_t>& firstProgram = monoFirst ? monoProgram : stereoProgram;
+    const std::vector<std::uint8_t>& secondProgram = monoFirst ? stereoProgram : monoProgram;
+    const std::vector<std::uint8_t>& first = monoFirst ? mono : stereo;
+    const std::vector<std::uint8_t>& second = monoFirst ? stereo : mono;
+    const std::uint32_t firstChannels = monoFirst ? 1 : 2;
+    const std::uint32_t samples = highEfficiency ? 2048 : 1024;
+    std::vector<std::uint8_t> payload = first;
+    payload.insert(payload.end(), secondProgram.begin(), secondProgram.end());
+    payload.insert(payload.end(), second.begin(), second.end());
+    std::vector<std::uint8_t> twoBlocks = AdtsFrame(HEAAC_STEREO, 0, firstProgram, payload);
+    twoBlocks[6] = static_cast<std::uint8_t>((twoBlocks[6] & 0xFC) | 1);
+    AacDecoder decoder(6, 2, highEfficiency);
+    decoder.Pcm(AdtsFrame(HEAAC_STEREO, 0, firstProgram, first));
+    Require(decoder.Pcm(twoBlocks).size() == samples * 3);
+    Require(decoder.Pcm(AdtsFrame(HEAAC_STEREO, 0, {}, second)).size() == samples * (3 - firstChannels));
+    for (int frame = 0; frame < 2; ++frame) {
+        Require(decoder.Pcm(AdtsFrame(HEAAC_STEREO, 0, firstProgram, first)).size() == samples * firstChannels);
+        Require(decoder.info.ui_number_of_channels == firstChannels);
+    }
+    decoder.Pcm(twoBlocks);
+    Require(sceAudiodecClearContext(decoder.handle) == 0);
+    AacDecoder expected(6, 2, highEfficiency);
+    const std::vector<std::int16_t> cleared = decoder.Pcm(AdtsFrame(HEAAC_STEREO, 0, {}, second));
+    const std::vector<std::int16_t> wanted = expected.Pcm(AdtsFrame(HEAAC_STEREO, monoFirst ? 2 : 1, {}, second));
+    Require(decoder.info.ui_number_of_channels == expected.info.ui_number_of_channels && decoder.info.ui_sampling_freq == expected.info.ui_sampling_freq);
+    Require(decoder.info.ui_heaac == expected.info.ui_heaac && cleared.size() == wanted.size() && (highEfficiency || cleared == wanted));
+    Require(decoder.Pcm(AdtsFrame(HEAAC_STEREO, 0, firstProgram, first)).size() == samples * firstChannels);
+}
+
+void TestProgramConfigAfterDataElements() {
+    const auto mono = AdtsBlocks(HEAAC_V2_MONO, sizeof(HEAAC_V2_MONO));
+    std::vector<std::uint8_t> second = mono[1];
+    second[0] |= 1 << 1;
+    const std::vector<std::uint8_t> block = JoinedBlocks(mono[0], second);
+    const ProgramElements ordered{{0, 1}, {}, {}, {}};
+    const ProgramElements swapped{{1, 0}, {}, {}, {}};
+    for (const bool withStream : {false, true}) {
+        BitWriter prefix;
+        if (withStream) {
+            prefix.Put(4, 3);
+            prefix.Put(0, 4);
+            prefix.Put(1, 1);
+            prefix.Put(3, 8);
+            prefix.bits = prefix.bytes.size() * 8;
+            prefix.Put(0xA1B2C3, 24);
+        }
+        prefix.Put(6, 3);
+        prefix.Put(15, 4);
+        prefix.Put(1, 8);
+        for (int byte = 0; byte < 15; ++byte) prefix.Put(0, 8);
+        AacDecoder actual(6, 2, true);
+        AacDecoder expected(6, 2, true);
+        const auto same = [&](const std::vector<std::uint8_t>& program, const std::vector<std::uint8_t>& reference) {
+            RequireSameOutput(actual, AdtsFrame(HEAAC_STEREO, 0, program, block), expected, AdtsFrame(HEAAC_STEREO, 0, reference, block));
+        };
+        const std::vector<std::uint8_t> orderedProgram = ProgramConfigElement(ordered, 6);
+        const std::vector<std::uint8_t> swappedProgram = ProgramConfigElement(swapped, 6);
+        same(orderedProgram, orderedProgram);
+        same(ProgramConfigElement(swapped, 6, true, prefix), swappedProgram);
+        same(orderedProgram, orderedProgram);
+        same(ProgramConfigElement(ordered, 6, false, prefix), {});
+        AacDecoder first(6, 2, true);
+        first.Pcm(AdtsFrame(HEAAC_STEREO, 0, orderedProgram, block));
+        const std::vector<std::int16_t> left = first.Pcm(AdtsFrame(HEAAC_STEREO, 0, ProgramConfigElement(ordered, 6, false, prefix), block));
+        AacDecoder other(6, 2, true);
+        other.Pcm(AdtsFrame(HEAAC_STEREO, 0, swappedProgram, block));
+        const std::vector<std::int16_t> right = other.Pcm(AdtsFrame(HEAAC_STEREO, 0, ProgramConfigElement(swapped, 6, false, prefix), block));
+        Require(left != right && left.size() == right.size());
+        for (std::size_t sample = 0; sample < left.size(); sample += 2) Require(left[sample] == right[sample + 1] && left[sample + 1] == right[sample]);
+    }
+}
+
+void TestProgramConfigElementTag() {
+    AacDecoder actual(6, 1, true);
+    AacDecoder expected(6, 1, true);
+    for (const auto& block : AdtsBlocks(HEAAC_V2_MONO, sizeof(HEAAC_V2_MONO))) {
+        std::vector<std::uint8_t> tagged = block;
+        tagged[0] |= 3 << 1;
+        RequireSameOutput(actual, AdtsFrame(HEAAC_V2_MONO, 0, ProgramConfigElement({{3}, {}, {}, {}}, 6), tagged), expected, AdtsFrame(HEAAC_V2_MONO, 1, {}, block));
+    }
+}
+
+void TestProgramConfigFrameOfBlocks(bool withCrc) {
+    const std::vector<std::uint8_t> program = ProgramConfigElement({{pairElement}, {}, {}, {}}, 3);
+    const std::vector<std::uint8_t> merged = AdtsFrameOfBlocks(2, withCrc);
+    std::vector<std::uint8_t> payload(merged.begin() + (withCrc ? 11 : 7), merged.end());
+    payload.insert(payload.begin(), program.begin(), program.end());
+    std::vector<std::uint8_t> prefix;
+    if (withCrc) {
+        const std::size_t position = (merged[7] << 8 | merged[8]) + program.size();
+        prefix = {static_cast<std::uint8_t>(position >> 8), static_cast<std::uint8_t>(position), 0xA5, 0x5A};
+    }
+    AacDecoder actual(3, 2, false);
+    AacDecoder expected(3, 2, false);
+    RequireSameOutput(actual, AdtsFrame(merged.data(), 0, prefix, payload), expected, merged);
+}
+
+void TestProgramConfig() {
+    for (const bool everyFrame : {true, false}) {
+        for (const bool withOptionalFields : {false, true}) {
+            for (const bool highEfficiency : {false, true}) {
+                TestProgramConfigMatchesChannelConfiguration(HEAAC_V2_MONO, sizeof(HEAAC_V2_MONO), 1, {{0}, {}, {}, {}}, highEfficiency, everyFrame, withOptionalFields);
+                TestProgramConfigMatchesChannelConfiguration(HEAAC_STEREO, sizeof(HEAAC_STEREO), 2, {{pairElement}, {}, {}, {}}, highEfficiency, everyFrame, withOptionalFields);
+                TestProgramConfigMatchesChannelConfiguration(AAC_ADTS, sizeof(AAC_ADTS), 2, {{pairElement}, {}, {}, {}}, highEfficiency, everyFrame, withOptionalFields);
+            }
+        }
+    }
+    TestProgramConfigSurround();
+    for (const bool highEfficiency : {false, true}) TestProgramConfigThreeChannels(highEfficiency);
+    TestProgramConfigChanges();
+    TestSeveralProgramConfigs();
+    TestProgramConfigElementTag();
+    TestProgramConfigAfterDataElements();
+    for (const bool monoFirst : {false, true}) {
+        for (const bool highEfficiency : {false, true}) TestLayoutChangeInsideFrame(monoFirst, highEfficiency);
+    }
+    for (const bool withCrc : {false, true}) TestProgramConfigFrameOfBlocks(withCrc);
+    TestMalformedProgramConfig();
+}
+
 void TestMp3() {
     AudiodecParamMp3 param{sizeof(param), 1};
     AudiodecMp3Info info{};
@@ -990,6 +1324,7 @@ int main(int argc, char** argv) {
         for (std::size_t blocks = 1; blocks <= 4; ++blocks) TestAdtsFrameOfBlocks(blocks, withCrc);
     }
     TestAacUnopenableLayout();
+    TestProgramConfig();
     TestMp3();
     TestAt9();
     TestDecodeCheckOrder();
