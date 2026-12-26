@@ -86,7 +86,7 @@ std::array<std::uint64_t, 2> StorageReadFormats(PFN_vkGetPhysicalDeviceFormatPro
 bool StorageSegmentsServe(const Context& context, const GuestTextureResource& descriptor, std::uint64_t guestBytes);
 bool StorageSegmentsServe(const Context& context, const StorageTexture& image);
 VkFormat HostStorageFormat(const Context& context, VkFormat format);
-bool StorageClearAvailable(const Context& context, std::uint32_t guestFormat, DccKeys keys);
+bool StorageClearAvailable(const Context& context, std::uint32_t guestFormat, bool alphaOnMsb, DccKeys keys);
 std::uint64_t SampledTextureMemory();
 std::array<std::uint64_t, VK_MAX_MEMORY_HEAPS> SampledTextureMemory(VkDevice device);
 
@@ -485,6 +485,7 @@ public:
         std::uint64_t refreshes;
     };
     static OrderedSkipCounts TakeOrderedSkipCounts();
+    static std::uint64_t GpuClears();
     static void SetFlushFailureForTest(bool fail);
     static int TakeFlushFailureForTest();
     static void SetStoreFailureForTest(bool fail);

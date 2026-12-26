@@ -1242,7 +1242,7 @@ DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t numb
     const auto rgbaMapping = static_cast<std::uint8_t>(alternate ? 0xc6u : swap == 2 ? 0x1bu : swap == 3 ? 0x93u : 0xe4u);
     const auto pairMapping = static_cast<std::uint8_t>(alternate ? 0xecu : swap == 2 ? 0xe1u : swap == 3 ? 0xe3u : 0xe4u);
     const auto single = [&](VkFormat vkFormat, std::uint32_t bytes) { return DecodedColorFormat{vkFormat, bytes, static_cast<std::uint8_t>((0xe4u & ~3u) | swap)}; };
-    if (swap > 1 && format != 1 && format != 2 && format != 3 && format != 4 && format != 5 && format != 7 && format != 10 && format != 11 && format != 12 && format != 14 && format != 16 && format != 19) return fail();
+    if (swap > 1 && format != 1 && format != 2 && format != 3 && format != 4 && format != 5 && format != 7 && format != 10 && format != 11 && format != 12 && format != 14 && format != 16 && format != 17 && format != 19) return fail();
     switch (format) {
         case 1:
             if (number == unorm) return single(VK_FORMAT_R8_UNORM, 1);
@@ -1312,9 +1312,11 @@ DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t numb
         case 16:
             if ((swap != 0 && swap != 2) || number != unorm) return fail();
             return {VK_FORMAT_R5G6B5_UNORM_PACK16, 2, static_cast<std::uint8_t>(swap == 2 ? 0xe4u : 0xc6u)};
-        case 17:
-            if (swap > 1 || number != unorm) return fail();
-            return {VK_FORMAT_A1R5G5B5_UNORM_PACK16, 2, static_cast<std::uint8_t>(alternate ? 0xe4u : 0xc6u)};
+        case 17: {
+            if (number != unorm) return fail();
+            constexpr std::array<std::uint8_t, 4> mappings{0xc6u, 0xe4u, 0x39u, 0xb1u};
+            return {VK_FORMAT_A1R5G5B5_UNORM_PACK16, 2, mappings[swap]};
+        }
         case 19:
             if (swap > 3 || number != unorm) return fail();
             return {VK_FORMAT_R16_UINT, 2, rgbaMapping, ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4};
@@ -2308,6 +2310,15 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 ((exportedMask & 8u) == 0u || replaces(alpha, alphaFactorWithOpaqueDestination))) state.blendEnable = VK_FALSE;
         }
         const bool reversed = mapping == 0x1bu || mapping == 0x93u;
+        if (state.blendEnable && !reversed && ((mapping >> 6u) & 3u) != 3u) {
+            const auto copies = [](std::uint32_t control) { return blendFactor(control & 0x1fu) == VK_BLEND_FACTOR_ONE && blendFactor((control >> 8u) & 0x1fu) == VK_BLEND_FACTOR_ZERO && blendOp((control >> 5u) & 7u) == VK_BLEND_OP_ADD; };
+            if (!copies(blend) || !copies((blend & 0x20000000u) != 0 ? blend >> 16u : blend)) {
+                char text[288];
+                std::snprintf(text, sizeof(text), "AGC graphics: blending into color target slot %u (CB_BLEND%u_CONTROL 0x%08x), whose component swap stores the export alpha outside the alpha channel (component mapping 0x%02x, VkFormat %d), is not implemented", slot, slot, blend, mapping, static_cast<int>(color.format));
+                throw std::runtime_error(text);
+            }
+            state.blendEnable = VK_FALSE;
+        }
         if (state.blendEnable) {
             const auto recordBlendConstant = [&](std::uint32_t channel, float value) {
                 Require((requiredBlendMask & (1u << channel)) == 0 || requiredBlendConstants[channel] == value, "color targets require conflicting blend constants after component swap");
@@ -2431,6 +2442,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 return std::string(detail);
             };
             if (!(color.samples == 1u && color.packing == ShaderRecompiler::ColorExportPacking::None)) Require(false, "blending unclamped normalized color into a multisampled or packed color target is not implemented" + where());
+            if (PackedStorageViewFormat(color.format) != VK_FORMAT_UNDEFINED) Require(false, "blending unclamped normalized color into a packed 16-bit color target, whose merge reads and writes float texels through the target's 16-bit unsigned integer storage view, is not implemented" + where());
             if (reversed || mapping == 0xecu || mapping == 0xe1u || mapping == 0xe3u) Require(false, "blending unclamped normalized color into a color target with a reversed or alternate component order is not implemented" + where());
             if (secondSource(state.srcColorBlendFactor) || secondSource(state.dstColorBlendFactor) || secondSource(state.srcAlphaBlendFactor) || secondSource(state.dstAlphaBlendFactor)) Require(false, "dual-source blending of unclamped normalized color is not implemented" + where());
             if (!std::ranges::none_of(result.colors, [&](const ColorTarget& other) { return &other != &color && other.partialWriteMask != 0 && other.partialWriteMask != UnclampedBlendMask; })) Require(false, "blending unclamped normalized color cannot join a partial write of a packed color target in one draw" + where());
@@ -3188,6 +3200,7 @@ std::optional<ColorMetadataPass> DecodeColorMetadataPass(const QueueState& queue
         Require(destination.cmaskAddress == 0, "CB resolve into a fast-clear color target is unsupported (the resolve does not update its CMASK)");
         Require(source.format == destination.format && source.extent.width == destination.extent.width && source.extent.height == destination.extent.height, "CB resolve between different formats or extents is unsupported");
         if (source.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || destination.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10) Require(source.packing == destination.packing && source.componentMapping == destination.componentMapping, "CB resolve between 11_11_10 float color targets of different layouts is unsupported");
+        if (source.format == VK_FORMAT_A1R5G5B5_UNORM_PACK16) Require(source.componentMapping == destination.componentMapping, "CB resolve between 1_5_5_5 color targets with different component swaps is unsupported");
         if (WordPacked(source.packing) && source.packing != ShaderRecompiler::ColorExportPacking::Float11_11_10) throw std::runtime_error("AGC graphics: CB resolves of " + std::string(PackedColorTargetName(source.packing)) + " color targets are unsupported");
         requireCovered(destination);
         pass.source = source;
