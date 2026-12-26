@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Depth planes in a frame capture](../../../core/libs/prx/libSceAgcDriver/Execution/src/FrameRecorder.cpp) (libSceAgcDriver) - the recorder reads single-sample depth and stencil planes that only the host's images hold back into the first memory delta. Multisampled planes, depth and stencil planes in another swizzle than `SW_MODE` 24 and planes in GCN layouts are only counted (`depth_planes_left`). A 16-bit plane is taken for every 64 KiB unit the write tracker did not see written since the oldest depth write its host image still holds (from the plane's last clear or first depth write on, carried along when one depth surface takes the plane from another), and only while the tracker watches the whole plane; a unit written between that and the newest depth write counts the plane in `depth_planes_left`; the tracker sees the title's CPU stores, not every write, so a unit rewritten another way after that depth write can be recorded with the old depth. The planes' HTILE is recorded as the title's memory holds it.

@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/TraceRevision.hpp"
@@ -1138,6 +1139,22 @@ void FrameRecorder::updateCapturedBytes(std::uint64_t address, std::span<const s
     }
 }
 
+void FrameRecorder::recordHostDepthPlanes() {
+    if (abandonIfDiskLow()) return;
+    const auto completed = DriverDetail::Driver::Get().SerialProgress().second;
+    const auto group = deltaGroups + 1;
+    const auto planes = Graphics::ReadHostDepthPlanes([&](std::uint64_t address, std::span<const std::byte> bytes) {
+        writer->WriteDelta(group, completed, address, bytes);
+        depthPlaneBytes += bytes.size();
+    });
+    depthPlanes = planes.read;
+    depthPlanesLeft = planes.left;
+    if (depthPlaneBytes == 0) return;
+    depthPlaneGroup = group;
+    deltaGroups = group;
+    deltaBytes += depthPlaneBytes;
+}
+
 void FrameRecorder::snapshot(Range& range) {
     writeRange(range);
     if (!range.readable) {
@@ -1191,6 +1208,10 @@ void FrameRecorder::SetStartIdleWaitForTest(std::function<bool()> wait) {
     startIdleWaitForTest = std::move(wait);
 }
 
+void FrameRecorder::SetBeforeSnapshotForTest(std::function<void()> observer) {
+    beforeSnapshotForTest = std::move(observer);
+}
+
 bool FrameRecorder::NotingGpuStoresForTest() {
     return notingGpuStores.load(std::memory_order_relaxed);
 }
@@ -1227,6 +1248,7 @@ void FrameRecorder::start() {
         if (collectsDeltas(range)) range.since = GuestMemory::CollectWrittenBlocks(range.address, static_cast<std::size_t>(range.bytes), std::numeric_limits<std::uint64_t>::max(), written);
     }
     startGeneration = GuestMemory::TrackerGeneration();
+    if (beforeSnapshotForTest) beforeSnapshotForTest();
     for (auto& range : ranges) {
         settleTrapped(range);
         snapshot(range);
@@ -1258,6 +1280,8 @@ void FrameRecorder::start() {
         }
     }
     prologueHostPages.clear();
+    recordHostDepthPlanes();
+    if (!writer) return;
     for (const auto& call : prologue) writer->WriteCall(call);
     std::uintptr_t ringBase = 0;
     std::uint32_t ringSize = 0;
@@ -1277,6 +1301,18 @@ void FrameRecorder::start() {
     std::tie(begin.accepted, begin.completed) = driver.SerialProgress();
     begin.values = {boundaries};
     writer->WriteCall(begin);
+    if (depthPlaneGroup != 0) {
+        auto planes = make(FrameCallKind::Memory);
+        planes.ordinal = ++ordinal;
+        planes.accepted = begin.accepted;
+        planes.completed = begin.completed;
+        planes.values = {depthPlaneGroup, 0};
+        writer->WriteCall(planes);
+    }
+    if (depthPlanes != 0 || depthPlanesLeft != 0) {
+        std::fprintf(stderr, "[frame-capture] %llu depth and stencil planes (%.1f MiB) were only in the host's images and are recorded as the first memory delta; %llu are left out\n", static_cast<unsigned long long>(depthPlanes),
+                     static_cast<double>(depthPlaneBytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(depthPlanesLeft));
+    }
     state = State::Recording;
     recordedFrames = 0;
     guestClock.assign(1, sceKernelGetProcessTime());
@@ -1321,6 +1357,7 @@ std::string FrameRecorder::header() const {
     text += ",\"start_boundary\":" + std::to_string(startBoundary) + ",\"frames\":" + std::to_string(recordedFrames);
     text += ",\"calls\":" + std::to_string(recordedCalls) + ",\"prologue_calls\":" + std::to_string(prologue.size());
     text += ",\"ranges\":" + std::to_string(ranges.size()) + ",\"late_ranges\":" + std::to_string(lateRanges) + ",\"snapshot_bytes\":" + std::to_string(snapshotBytes) + ",\"unreadable_bytes\":" + std::to_string(unreadableBytes) + ",\"host_only_sample_bytes\":" + std::to_string(hostOnlySampleBytes);
+    text += ",\"depth_planes\":" + std::to_string(depthPlanes) + ",\"depth_plane_bytes\":" + std::to_string(depthPlaneBytes) + ",\"depth_plane_group\":" + std::to_string(depthPlaneGroup) + ",\"depth_planes_left\":" + std::to_string(depthPlanesLeft);
     text += ",\"memory_groups\":" + std::to_string(deltaGroups) + ",\"delta_bytes\":" + std::to_string(deltaBytes) + ",\"gpu_store_bytes\":" + std::to_string(gpuStoreBytes) + ",\"shared_delta_bytes\":" + std::to_string(writer->SharedBytes());
     text += ",\"capture_seconds\":" + std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count());
     text += ",\"guest_clock_us\":[";
@@ -1346,6 +1383,7 @@ std::string FrameRecorder::header() const {
         first = false;
     }
     if (hostOnlySampleBytes != 0) text += (first ? "" : ",") + jsonString(std::to_string(hostOnlySampleBytes) + " bytes under multisampled targets whose samples are only on the host are zero in the capture, so replay starts those targets without their earlier contents");
+    if (depthPlanesLeft != 0) text += (first && hostOnlySampleBytes == 0 ? "" : ",") + jsonString(std::to_string(depthPlanesLeft) + " depth or stencil planes that are only in the host's images are not in the capture, so replay starts them without their earlier contents");
     return text + "]}\n";
 }
 
