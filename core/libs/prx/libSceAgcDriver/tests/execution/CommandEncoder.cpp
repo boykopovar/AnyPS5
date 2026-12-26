@@ -78,6 +78,12 @@ VKAPI_ATTR void VKAPI_CALL FakeSetColorWriteMask(VkCommandBuffer commands, std::
     Log(commands, text);
 }
 
+VKAPI_ATTR void VKAPI_CALL FakeSetDepthBias2(VkCommandBuffer commands, const VkDepthBiasInfoEXT* info) {
+    std::string text = "bias " + std::to_string(static_cast<int>(info->depthBiasConstantFactor)) + " " + std::to_string(static_cast<int>(info->depthBiasClamp)) + " " + std::to_string(static_cast<int>(info->depthBiasSlopeFactor));
+    if (const auto* representation = static_cast<const VkDepthBiasRepresentationInfoEXT*>(info->pNext); representation != nullptr) text += " as " + std::to_string(representation->depthBiasRepresentation) + " exact " + std::to_string(representation->depthBiasExact);
+    Log(commands, text);
+}
+
 VKAPI_ATTR void VKAPI_CALL FakePushConstants(VkCommandBuffer commands, VkPipelineLayout layout, VkShaderStageFlags stages, std::uint32_t offset, std::uint32_t size, const void* values) {
     std::string text = "push " + std::to_string(Raw(layout)) + " " + std::to_string(stages) + " " + std::to_string(offset);
     for (std::uint32_t index = 0; index < size; ++index) text += " " + std::to_string(static_cast<const std::uint8_t*>(values)[index]);
@@ -159,6 +165,7 @@ DeviceFunctions FakeTable() {
     table.cmdBindPipeline = &FakeBindPipeline;
     table.cmdSetViewport = &FakeSetViewport;
     table.cmdSetColorWriteMask = &FakeSetColorWriteMask;
+    table.cmdSetDepthBias2 = &FakeSetDepthBias2;
     table.cmdPushConstants = &FakePushConstants;
     table.cmdBindDescriptorSets = &FakeBindDescriptorSets;
     table.cmdPipelineBarrier = &FakePipelineBarrier;
@@ -509,6 +516,29 @@ void ExecuteCommandsKeepsOrder() {
     encoder.Close();
     encoder.Quiesce();
     Compare({{primary, {"draw 1 1 0 0", "execute " + std::to_string(0x810) + " " + std::to_string(0x820), "draw 2 1 0 0"}}}, "execute commands");
+}
+
+void DepthBiasCarriesItsRepresentation() {
+    Reset();
+    auto table = FakeTable();
+    const auto device = Handle<VkDevice>(0x50);
+    const auto attached = Attached(device, table);
+    auto& encoder = *attached;
+    const auto commands = Handle<VkCommandBuffer>(0x830);
+    VkDepthBiasRepresentationInfoEXT representation{VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT, nullptr, VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT, VK_TRUE};
+    VkDepthBiasInfoEXT represented{VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT, &representation, 1.0f, 2.0f, 3.0f};
+    VkDepthBiasInfoEXT plain{VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT, nullptr, 4.0f, 5.0f, 6.0f};
+    encoder.Open(commands, RecordingOf(commands));
+    table.cmdDraw(commands, 1, 1, 0, 0);
+    CommandEncoder::Unwrap(table.cmdSetDepthBias2)(commands, &represented);
+    CommandEncoder::Unwrap(table.cmdSetDepthBias2)(commands, &plain);
+    table.cmdDraw(commands, 2, 1, 0, 0);
+    representation = {};
+    represented = {};
+    plain = {};
+    encoder.Close();
+    encoder.Quiesce();
+    Compare({{commands, {"draw 1 1 0 0", "bias 1 2 3 as " + std::to_string(VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT) + " exact 1", "bias 4 5 6", "draw 2 1 0 0"}}}, "depth bias with a representation");
 }
 
 void LargeRecordsSpanChunks() {
@@ -2050,6 +2080,7 @@ int main(int argc, char** argv) {
         EveryCommandOfTheTableIsInterposed();
         NestedWindowKeepsOrder();
         ExecuteCommandsKeepsOrder();
+        DepthBiasCarriesItsRepresentation();
         LargeRecordsSpanChunks();
         TransfersAndQueriesInAWindowNeverWait();
         PackedRecordsSkipAFailedRecording();

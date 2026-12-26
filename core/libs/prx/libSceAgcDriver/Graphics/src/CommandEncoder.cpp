@@ -224,6 +224,28 @@ VKAPI_ATTR void VKAPI_CALL setColorWriteMask(VkCommandBuffer commands, std::uint
     CommandEncoder::Unwrap(slots()[S].real.cmdSetColorWriteMask)(commands, first, count, masks);
 }
 
+struct DepthBiasHeader {
+    VkDepthBiasInfoEXT info;
+    VkDepthBiasRepresentationInfoEXT representation;
+};
+
+template<std::size_t S>
+VKAPI_ATTR void VKAPI_CALL setDepthBias2(VkCommandBuffer commands, const VkDepthBiasInfoEXT* info) {
+    if (auto* encoder = deferring<S>(commands, "cmdSetDepthBias2")) {
+        const auto* next = static_cast<const VkBaseInStructure*>(info->pNext);
+        if (next == nullptr || (next->sType == VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT && next->pNext == nullptr)) {
+            encoder->Emplace([](const std::byte* payload, VkCommandBuffer target, const DeviceFunctions& functions) {
+                auto header = unpack<DepthBiasHeader>(payload);
+                if (header.info.pNext != nullptr) header.info.pNext = &header.representation;
+                CommandEncoder::Unwrap(functions.cmdSetDepthBias2)(target, &header.info);
+            }, DepthBiasHeader{*info, next != nullptr ? *static_cast<const VkDepthBiasRepresentationInfoEXT*>(info->pNext) : VkDepthBiasRepresentationInfoEXT{}});
+            return;
+        }
+        if (!encoder->Direct("cmdSetDepthBias2")) return;
+    }
+    CommandEncoder::Unwrap(slots()[S].real.cmdSetDepthBias2)(commands, info);
+}
+
 struct BindSetsHeader {
     VkPipelineBindPoint bindPoint;
     VkPipelineLayout layout;
@@ -508,6 +530,7 @@ void install(DeviceFunctions& table) {
     APS5_CUSTOM(cmdSetColorWriteMask, setColorWriteMask);
     APS5_PLAIN(cmdSetDepthBounds);
     APS5_PLAIN(cmdSetDepthBias);
+    APS5_CUSTOM(cmdSetDepthBias2, setDepthBias2);
     APS5_PLAIN(cmdSetCullMode);
     APS5_PLAIN(cmdSetFrontFace);
     APS5_PLAIN(cmdSetDepthTestEnable);
