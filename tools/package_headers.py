@@ -211,7 +211,22 @@ def public_headers(root):
                 pending.append(next(iter(candidates.values())))
             elif quoted or name not in SYSTEM_HEADERS:
                 raise RuntimeError(f"Missing project or unsupported external include in {header}: {name}")
-    return sorted(visited)
+    headers = sorted(visited)
+    libs = resolve_cached(root / "core/libs")
+    validate_portable_header_names(path.relative_to(libs).as_posix() for path in headers)
+    return headers
+
+
+def validate_portable_header_names(names):
+    seen = {}
+    for name in names:
+        folded = name.casefold()
+        previous = seen.get(folded)
+        if previous is not None and previous != name:
+            raise RuntimeError(
+                f"Public header names collide on case-insensitive filesystems: {previous} and {name}"
+            )
+        seen[folded] = name
 
 
 def source_date_epoch():
