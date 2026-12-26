@@ -1359,6 +1359,54 @@ void CheckFailedPrivateRewatchKeepsStore(bool throws) {
     CommitPlaceholder(failing, Granule, MEM_WRITE_WATCH);
     Require(!rewatched, "a private rewatch whose walk failed succeeded");
     Require(!UnchangedSince(covered, Block, before), "a CPU store consumed by a failed private rewatch read as unchanged");
+    RewatchSettled(PageSpan(covered, 2 * Block));
+    Require(Watched(covered, 2 * Block), "a private rewatch whose walk failed marked its range as explicitly unwatched");
+    GuestArena::GuestArenaReset_nid_postfix(memory, 2 * Block);
+    GuestArena::GuestArenaRelease_nid_postfix(memory, 2 * Block);
+}
+
+void CheckPrivateRewatchHonorsExplicitUnwatch() {
+    constexpr std::size_t Page = 4096;
+    constexpr std::size_t Commit = 16384;
+    auto* memory = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(2 * Block, Block));
+    Require(memory != nullptr, "cannot reserve the explicit unwatch fixture");
+    GuestArena::GuestArenaCommit_nid_postfix(memory, 2 * Block, PAGE_READWRITE, Commit);
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    std::memset(memory, 0x33, 2 * Block);
+    BumpCollectEpoch();
+    Require(Watched(base, 2 * Block) && CollectWrites(base, 2 * Block) != 0, "the explicit unwatch fixture was not collected");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> marked{{{base + Page, base + 2 * Page}}};
+
+    Unwatch(base + Page, Page);
+    UnwatchImportBookkeeping(base + 2 * Page, Page);
+    const auto serial = UnwatchSerial();
+    const auto generation = TrackerGeneration();
+    Require(!RewatchPrivate(base + Page, Page) && !Watched(base + Page, Page), "a private rewatch returned an explicitly unwatched page to the write watch");
+    Require(!RewatchPrivate(base, 4 * Page) && !Watched(base + Page, Page) && !Watched(base + 2 * Page, Page), "a private rewatch over an explicitly unwatched page restored part of its range");
+    Require(Watched(base, Page) && Watched(base + 3 * Page, Page), "a private rewatch refused for an explicitly unwatched page took watched pages out of the write watch");
+    Require(UnwatchSerial() == serial && TrackerGeneration() == generation, "a private rewatch refused for an explicitly unwatched page moved the tracker");
+    RewatchSettled(marked);
+    Require(!Watched(base + Page, Page), "a refused private rewatch dropped the explicit unwatch mark");
+    Require(RewatchPrivate(base + 2 * Page, Page) && Watched(base + 2 * Page, Page), "an explicitly unwatched neighbour kept a private range out of the write watch");
+
+    Rewatch(marked);
+    UnwatchImportBookkeeping(base + Page, Page);
+    Require(RewatchPrivate(base + Page, Page) && Watched(base + Page, Page), "a page returned by a public rewatch still reads as explicitly unwatched");
+
+    for (const bool covered : {true, false}) {
+        Unwatch(base + Block, Commit);
+        GuestArena::GuestArenaReset_nid_postfix(memory + Block, Commit);
+        GuestArena::GuestArenaCommit_nid_postfix(memory + Block, Commit, PAGE_READWRITE, Commit);
+        Require(Watched(base + Block, Commit), "memory committed again did not return to the write watch");
+        if (covered) {
+            Require(!RewatchPrivate(base + Block, Commit), "a private rewatch of watched memory reported a change");
+        } else {
+            UnwatchImportBookkeeping(base + Block + Commit, Page);
+            Require(RewatchPrivate(base + Block, Commit + Page), "a stale explicit unwatch mark on watched pages refused a private rewatch");
+        }
+        UnwatchImportBookkeeping(base + Block, Commit);
+        Require(RewatchPrivate(base + Block, Commit) && Watched(base + Block, Commit), "a private rewatch left a stale explicit unwatch mark on watched pages");
+    }
     GuestArena::GuestArenaReset_nid_postfix(memory, 2 * Block);
     GuestArena::GuestArenaRelease_nid_postfix(memory, 2 * Block);
 }
@@ -1403,7 +1451,7 @@ void CheckRewatchImportPages() {
     CheckRewatchImportBesideUnwatchedImport();
     CheckRewatchIsNotListedAsAStore();
     std::string failures;
-    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsListed, &CheckUnwatchKeepsRewatchOfOtherPages, &CheckUnwatchKeepsRewatchProofOfOtherPages, &CheckStoreWhileUnwatchedIsListedAfterPrivateRewatch, &CheckStoredBlockStaysComparableAfterPrivateRewatch, &CheckRefusedPrivateRewatchKeepsStore, &CheckThrowingPrivateRewatchKeepsStore}) {
+    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsListed, &CheckUnwatchKeepsRewatchOfOtherPages, &CheckUnwatchKeepsRewatchProofOfOtherPages, &CheckStoreWhileUnwatchedIsListedAfterPrivateRewatch, &CheckStoredBlockStaysComparableAfterPrivateRewatch, &CheckRefusedPrivateRewatchKeepsStore, &CheckThrowingPrivateRewatchKeepsStore, &CheckPrivateRewatchHonorsExplicitUnwatch}) {
         try {
             check();
         } catch (const std::exception& error) {
