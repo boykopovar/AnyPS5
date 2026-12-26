@@ -553,10 +553,15 @@ static void SleepEndingBeforeTheDelayIsNotHeld() {
         const auto start = Clock::now();
         Require(KernelPauseGuestClockForPipeline_nid_no_patch());
         const auto pausedBefore = KernelGuestClockPausedNanos_nid_no_patch();
-        Require(sceKernelUsleep_nid_postfix(30000) == 0);
+        std::thread resumer([] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            KernelResumeGuestClockForPipeline_nid_no_patch();
+        });
+        const auto slept = sceKernelUsleep_nid_postfix(30000);
         const auto pausedAfter = KernelGuestClockPausedNanos_nid_no_patch();
         const bool inTime = RealNanos(Clock::now() - start) < PauseDelay;
-        KernelResumeGuestClockForPipeline_nid_no_patch();
+        resumer.join();
+        Require(slept == 0);
         if (!inTime) return false;
         Require(pausedAfter == pausedBefore);
         return true;

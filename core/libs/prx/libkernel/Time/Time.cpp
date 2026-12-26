@@ -316,6 +316,15 @@ extern "C" bool KernelGuestClockPauseEnabled_nid_no_patch() {
     return PauseEnabled();
 }
 
+static void MarkPassedDeadlines(GuestClockPause& pause) {
+    const auto pausedAt = pause.pausedAt.load();
+    for (auto* watch = pause.deadlines; watch != nullptr; watch = watch->next) {
+        if (watch->passed || watch->deadline > pausedAt) continue;
+        watch->passed = true;
+        watch->pausedAtDeadline = pause.pausedNanos.load();
+    }
+}
+
 static void StartGuestClockPause(GuestClockPause& pause, std::uint64_t delayNanos, std::uint64_t delayTicks) {
     pause.generation.fetch_add(1);
     pause.sequence.fetch_add(1);
@@ -323,12 +332,7 @@ static void StartGuestClockPause(GuestClockPause& pause, std::uint64_t delayNano
     pause.pausedAtTicks.store(OrderedTsc() - pause.pausedTicks.load() + delayTicks);
     pause.paused.store(true);
     pause.sequence.fetch_add(1);
-    const auto pausedAt = pause.pausedAt.load();
-    for (auto* watch = pause.deadlines; watch != nullptr; watch = watch->next) {
-        if (watch->passed || watch->deadline > pausedAt) continue;
-        watch->passed = true;
-        watch->pausedAtDeadline = pause.pausedNanos.load();
-    }
+    MarkPassedDeadlines(pause);
 }
 
 static void StopGuestClockNow(GuestClockPause& pause) {
@@ -348,6 +352,24 @@ static void EndGuestClockPause(GuestClockPause& pause) {
     pause.pausedTicks.store(PausedSoFar(OrderedTsc(), pause.pausedAtTicks.load(), pause.pausedTicks.load()));
     pause.paused.store(false);
     pause.sequence.fetch_add(1);
+    pause.resumed.NotifyAll();
+}
+
+static void RunGuestClockUntilPipelineStop(GuestClockPause& pause) {
+    pause.sequence.fetch_add(1);
+    const auto nanos = RawMonotonicNanos();
+    const auto ticks = OrderedTsc();
+    const bool runs = nanos < pause.pipelineStopNanos && ticks < pause.pipelineStopTicks;
+    if (runs) {
+        pause.generation.fetch_add(1);
+        pause.pausedNanos.store(PausedSoFar(nanos, pause.pausedAt.load(), pause.pausedNanos.load()));
+        pause.pausedTicks.store(PausedSoFar(ticks, pause.pausedAtTicks.load(), pause.pausedTicks.load()));
+        pause.pausedAt.store(pause.pipelineStopNanos - pause.pausedNanos.load());
+        pause.pausedAtTicks.store(pause.pipelineStopTicks - pause.pausedTicks.load());
+    }
+    pause.sequence.fetch_add(1);
+    if (!runs) return;
+    MarkPassedDeadlines(pause);
     pause.resumed.NotifyAll();
 }
 
@@ -409,12 +431,7 @@ extern "C" void KernelResumeGuestClock_nid_no_patch() {
         EndGuestClockPause(pause);
         return;
     }
-    if (pause.immediateDepth != 0) return;
-    const auto nanos = RawMonotonicNanos();
-    const auto ticks = OrderedTsc();
-    if (nanos >= pause.pipelineStopNanos || ticks >= pause.pipelineStopTicks) return;
-    EndGuestClockPause(pause);
-    StartGuestClockPause(pause, pause.pipelineStopNanos - nanos, pause.pipelineStopTicks - ticks);
+    if (pause.immediateDepth == 0) RunGuestClockUntilPipelineStop(pause);
 }
 
 extern "C" void KernelResumeGuestClockForPipeline_nid_no_patch() {
