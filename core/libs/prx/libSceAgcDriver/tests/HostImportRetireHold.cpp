@@ -40,6 +40,7 @@ void Expect(bool condition, const std::string& what) {
 
 constexpr std::size_t Alignment = 65536;
 constexpr std::size_t RangeBytes = std::size_t{1} << 20u;
+constexpr std::size_t MappedBytes = 2 * RangeBytes;
 
 struct MockDevice {
     std::uintptr_t next = 0x1000;
@@ -247,7 +248,9 @@ struct Heap {
     bool second = false;
     std::size_t split = 0;
 
-    Heap() {
+    Heap() : Heap(RangeBytes) {}
+
+    explicit Heap(std::size_t firstBytes) {
         if (watched) {
 #ifdef _WIN32
             raw = GuestArena::GuestArenaAllocate_nid_postfix(4 * RangeBytes, Alignment);
@@ -268,7 +271,7 @@ struct Heap {
         }
         if (base == nullptr) throw std::runtime_error("cannot allocate the test heap");
         GuestAllocations::Mutation mutation;
-        mutation.Add(base, RangeBytes, true, true, true);
+        mutation.Add(base, firstBytes, true, true, true);
         first = true;
     }
 
@@ -483,14 +486,14 @@ void MapImportOutlivesAnOlderLease(bool cached) {
     GuestBufferMemory older(context);
     older.AcquireRegistered();
     Expect((AddressSpaceCounters().hits != hits) == cached, build + " did not take the lease this case is about");
-    Heap mapped;
+    Heap mapped(MappedBytes);
     ImportAtMap(context, mapped);
-    Expect(mock.importsAt[mapped.Address()] == 1 && HostImportCovers(context, mapped.Address(), RangeBytes), "the range mapped after " + build + " was not imported at map");
+    Expect(mock.importsAt[mapped.Address()] == 1 && HostImportCovers(context, mapped.Address(), MappedBytes), "the range mapped after " + build + " was not imported at map");
     older.Upload(true);
-    Expect(HostImportCovers(context, mapped.Address(), RangeBytes), build + " dropped the import of a range mapped after its lease");
+    Expect(HostImportCovers(context, mapped.Address(), MappedBytes), build + " dropped the import of a range mapped after its lease");
     older.WriteBack();
     PromoteThroughBuild(context);
-    Expect(HostImportCovers(context, mapped.Address(), RangeBytes) && mock.importsAt[mapped.Address()] == 1, "the range mapped after " + build + " was imported " + std::to_string(mock.importsAt[mapped.Address()]) + " times");
+    Expect(HostImportCovers(context, mapped.Address(), MappedBytes) && mock.importsAt[mapped.Address()] == 1, "the range mapped after " + build + " was imported " + std::to_string(mock.importsAt[mapped.Address()]) + " times");
 }
 
 void OlderLeaseDropsAnImportBeingUnmapped() {
@@ -505,10 +508,10 @@ void OlderLeaseDropsAnImportBeingUnmapped() {
         Expect(HostImportFor(context, leased.Address(), 4096) != nullptr, "the leased range was not imported");
         GuestBufferMemory older(context);
         older.AcquireRegistered();
-        auto mapped = std::make_unique<Heap>();
+        auto mapped = std::make_unique<Heap>(MappedBytes);
         const auto address = mapped->Address();
         ImportAtMap(context, *mapped);
-        const bool imported = HostImportCovers(context, address, RangeBytes);
+        const bool imported = HostImportCovers(context, address, MappedBytes);
         Expect(imported, "the range mapped after the lease was not imported at map");
         if (!imported) return;
         unmap = std::thread([&unmapped, heap = std::move(mapped)]() mutable {
@@ -518,7 +521,7 @@ void OlderLeaseDropsAnImportBeingUnmapped() {
         while (!GuestAllocations::GuestAllocationsRetiring_nid_no_patch() && !unmapped) std::this_thread::yield();
         Expect(!unmapped, "the unmap of an imported range did not wait for its import");
         older.Upload(true);
-        Expect(!HostImportCovers(context, address, RangeBytes), "a build with an older lease kept the import of a range that is being unmapped");
+        Expect(!HostImportCovers(context, address, MappedBytes), "a build with an older lease kept the import of a range that is being unmapped");
         older.WriteBack();
     }
     unmap.join();

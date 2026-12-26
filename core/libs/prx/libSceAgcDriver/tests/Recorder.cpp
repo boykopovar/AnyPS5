@@ -4735,7 +4735,7 @@ bool windowedImportRefreshTests(const Device& device) {
 
 void hostImportRetirementTests(const Device& device) {
     const auto& context = device.GetContext();
-    constexpr std::size_t UnitBytes = 2 * 65536;
+    constexpr std::size_t UnitBytes = 32 * 65536;
     constexpr std::size_t AllocationBytes = 4 * UnitBytes;
     constexpr std::size_t CopyBytes = 256;
 #ifdef _WIN32
@@ -13173,6 +13173,8 @@ bool pendingDueUnitTests(const Device& device, Recorder& recorder) {
     return true;
 }
 
+constexpr std::size_t GateMappedBytes = 3 << 19;
+
 struct GateBlock {
     void* block = nullptr;
     std::size_t bytes = 0;
@@ -13330,7 +13332,7 @@ bool mapGatePublicationTests(const Device& device, Recorder& recorder) {
     GateFixture fixture(base);
     auto* block = fixture.Allocate(4 << 20, 65536);
     if (block == nullptr) return false;
-    const auto mapped = block->Register(0, 512 * 1024);
+    const auto mapped = block->Register(0, GateMappedBytes);
     Require(fixture.Adopt(), "(g) the device was not adopted");
     const auto before = MapImportGate::CountersForTest();
     gateStage.store(0);
@@ -13348,7 +13350,7 @@ bool mapGatePublicationTests(const Device& device, Recorder& recorder) {
         image = fixture.Image(block->Address(), 1024);
         StorageTexture::SetPublishHookForTest(nullptr);
         gateStage.store(3, std::memory_order_release);
-        HostImportFor(fixture.context, block->Address(), 512 * 1024);
+        HostImportFor(fixture.context, block->Address(), GateMappedBytes);
         mapping.join();
     }
     recorder.Keep(image);
@@ -13359,7 +13361,7 @@ bool mapGatePublicationTests(const Device& device, Recorder& recorder) {
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         Require(ImportMappedRanges(fixture.context, mapped, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), true), "(g) the deferred import failed under the GPU lock");
-        Require(HostImportFor(fixture.context, block->Address(), 512 * 1024) != nullptr, "(g) the mapped range was not imported");
+        Require(HostImportFor(fixture.context, block->Address(), GateMappedBytes) != nullptr, "(g) the mapped range was not imported");
     }
     std::cout << "map-time import gate: publication between the check and the hook passed\n";
     return true;
@@ -13371,11 +13373,12 @@ bool mapGatePendingTests(const Device& device, Recorder& recorder) {
     GateFixture fixture(base);
     auto* block = fixture.Allocate(2 << 20, 65536);
     if (block == nullptr) return false;
-    const auto mapped = block->Register(0, 512 * 1024);
+    const auto mapped = block->Register(0, GateMappedBytes);
     Require(fixture.Adopt(), "(p) the device was not adopted");
-    auto image = fixture.Image(block->Address(), 512);
+    const auto imageAddress = block->Address() + (1 << 20);
+    auto image = fixture.Image(imageAddress, 512);
     recorder.Keep(image);
-    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{block->Address(), block->Address() + (1 << 20)}}};
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{imageAddress, imageAddress + (1 << 20)}}};
     Require(!StorageTexture::UnwatchHookLocksGpu(span), "(p) the clean 1 MiB image already makes the unwatch hook take the GPU lock");
     const auto before = MapImportGate::CountersForTest();
     gateStage.store(1);
@@ -13388,14 +13391,14 @@ bool mapGatePendingTests(const Device& device, Recorder& recorder) {
         std::thread mapping([&] { deferred.store(ImportMappedRanges(fixture.context, mapped, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), false) ? 0 : 1, std::memory_order_release); });
         Require(AwaitGate([] { return gateStage.load(std::memory_order_acquire) >= 2; }), "(p) the map-time import did not reach its unwatch hook");
         image->MarkDirty();
-        HostImportFor(fixture.context, block->Address(), 512 * 1024);
+        HostImportFor(fixture.context, block->Address(), GateMappedBytes);
         mapping.join();
     }
     const auto after = MapImportGate::CountersForTest();
     Require(!gateHookTimedOut.load(), "(p) the unwatch hook was not released");
     Require(deferred.load() == 0, "(p) the map-time import was deferred");
     Require(after.waitedPublications > before.waitedPublications, "(p) the pending transition did not wait for the map-time import");
-    Require(!AgcDriver::GuestMemory::Watched(block->Address(), 512 * 1024), "(p) the mapped range is still watched");
+    Require(!AgcDriver::GuestMemory::Watched(block->Address(), GateMappedBytes), "(p) the mapped range is still watched");
     Require(StorageTexture::AnyPendingOverlaps(span), "(p) the image's results are not pending");
     std::cout << "map-time import gate: units pending between the check and the hook passed\n";
     return true;
@@ -13432,7 +13435,7 @@ bool mapGateDisjointTests(const Device& device, Recorder& recorder) {
         if ((MapImportGate::StripesOf(candidate->Address(), candidate->Address() + (4 << 20)) & MapImportGate::StripesOf(mappedBlock->Address(), mappedBlock->Address() + (2 << 20))).none()) other = candidate;
     }
     Require(other != nullptr, "(d) no watched block on other stripes");
-    const auto mapped = mappedBlock->Register(0, 512 * 1024);
+    const auto mapped = mappedBlock->Register(0, GateMappedBytes);
     Require(fixture.Adopt(), "(d) the device was not adopted");
     auto warm = fixture.Image(other->Address() + (3 << 20), 256);
     recorder.Keep(warm);
@@ -13623,7 +13626,7 @@ bool mapGateRetryTests(const Device& device, Recorder& recorder) {
         if (candidate->Address() % (1 << 21) == 0) block = candidate;
     }
     Require(block != nullptr, "(r) no watched block aligned to a stripe");
-    auto mapped = block->Register((3 << 20) / 2, 512 * 1024);
+    auto mapped = block->Register((2 << 20) - GateMappedBytes, GateMappedBytes);
     Require(fixture.Adopt(), "(r) the device was not adopted");
     gateRetryBlock = block;
     gateRetryHooks.store(0);
@@ -13639,7 +13642,7 @@ bool mapGateRetryTests(const Device& device, Recorder& recorder) {
     const auto after = MapImportGate::CountersForTest();
     Require(imported, "(r) the map-time import was deferred");
     Require(gateRetryHooks.load() == 2 && after.retries == before.retries + 1, "(r) the grown run did not take the stripes again");
-    Require(HostImportCovers(fixture.context, block->Address() + (3 << 20) / 2, (3 << 20) / 2), "(r) the grown run was not imported whole");
+    Require(HostImportCovers(fixture.context, block->Address() + (2 << 20) - GateMappedBytes, GateMappedBytes + (1 << 20)), "(r) the grown run was not imported whole");
     std::cout << "map-time import gate: run growing past its stripes passed\n";
     return true;
 }
@@ -13695,7 +13698,7 @@ bool mapGateStressTests(const Device& device) {
                             if (!kept.empty()) kept.back()->Flush();
                             break;
                         default:
-                            HostImportFor(fixture.context, blocks[static_cast<std::size_t>(slot)]->Address(), 512 * 1024);
+                            HostImportFor(fixture.context, blocks[static_cast<std::size_t>(slot)]->Address(), GateMappedBytes);
                             break;
                         }
                     }
@@ -13708,7 +13711,7 @@ bool mapGateStressTests(const Device& device) {
                     std::minstd_rand random(static_cast<unsigned>(101 + mapper));
                     while (std::chrono::steady_clock::now() < deadline) {
                         auto* block = blocks[static_cast<std::size_t>(mapper + 2 * static_cast<int>(random() % 2))];
-                        const auto mapped = block->Register(0, 512 * 1024);
+                        const auto mapped = block->Register(0, GateMappedBytes);
                         if (ImportMappedRanges(fixture.context, mapped, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), false)) {
                             imports.fetch_add(1, std::memory_order_relaxed);
                         } else {
@@ -13731,6 +13734,7 @@ bool mapGateStressTests(const Device& device) {
     const auto after = MapImportGate::CountersForTest();
     std::cout << "map-time import gate under load: " << creations.load() << " creations, " << imports.load() << " map-time imports, " << deferrals.load() << " deferred; publications " << after.fastPublications - before.fastPublications << " fast, " << after.stripedPublications - before.stripedPublications << " striped (" << after.waitedPublications - before.waitedPublications << " waited); " << after.importHolds - before.importHolds << " import holds (" << after.drainWaits - before.drainWaits << " drained, " << after.retries - before.retries << " retried)\n";
     Require(creations.load() != 0 && imports.load() + deferrals.load() != 0, "(s) the load did not run");
+    Require(after.importHolds > before.importHolds, "(s) no map-time import took its stripes");
     std::cout << "map-time import gate under load passed\n";
     return true;
 }
@@ -13750,7 +13754,7 @@ bool unwatchHookLockOrderTests(const Device& device, Recorder& recorder) {
     }
     constexpr std::uint32_t side = 1024;
     constexpr std::size_t surfaceBytes = static_cast<std::size_t>(side) * side * 4;
-    constexpr std::size_t mappedBytes = 512 * 1024;
+    constexpr std::size_t mappedBytes = GateMappedBytes;
     const auto decided = PrepareImportWatch(base);
     SetImportWatch(base, ImportWatch::Unwatch);
     struct Restore {

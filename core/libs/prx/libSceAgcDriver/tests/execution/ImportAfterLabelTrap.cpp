@@ -41,7 +41,7 @@ namespace {
 using namespace AgcDriver::Graphics;
 namespace Memory = AgcDriver::GuestMemory;
 constexpr std::size_t Unit = 65536;
-constexpr std::size_t HalfBytes = 2 * Unit;
+constexpr std::size_t HalfBytes = 32 * Unit;
 constexpr std::size_t BlockBytes = 2 * HalfBytes;
 constexpr std::uint32_t Side = 32;
 constexpr std::size_t TexelBytes = Side * Side * 4;
@@ -61,20 +61,20 @@ public:
     SharedFixtureBacking() {
         descriptor = memfd_create("anyps5-import-after-label-trap", MFD_CLOEXEC | MFD_ALLOW_SEALING);
         Require(descriptor >= 0, Text("cannot allocate the shared backing"));
-        if (ftruncate(descriptor, MappedBytes + Unit) != 0 || fcntl(descriptor, F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
+        if (ftruncate(descriptor, MappedBytes + BlockBytes) != 0 || fcntl(descriptor, F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
             close(descriptor);
             Require(false, Text("cannot size and seal the shared backing"));
         }
-        void* mapped = mmap(nullptr, MappedBytes + Unit, PROT_READ | PROT_WRITE, MAP_SHARED, descriptor, 0);
+        void* mapped = mmap(nullptr, MappedBytes + BlockBytes, PROT_READ | PROT_WRITE, MAP_SHARED, descriptor, 0);
         if (mapped == MAP_FAILED) {
             close(descriptor);
             Require(false, Text("cannot map the shared backing"));
         }
         const auto begin = reinterpret_cast<std::uintptr_t>(mapped);
-        const auto aligned = (begin + Unit - 1) & ~std::uintptr_t{Unit - 1};
+        const auto aligned = (begin + BlockBytes - 1) & ~std::uintptr_t{BlockBytes - 1};
         offset = aligned - begin;
         if (offset != 0) munmap(mapped, offset);
-        munmap(reinterpret_cast<void*>(aligned + MappedBytes), Unit - offset);
+        munmap(reinterpret_cast<void*>(aligned + MappedBytes), BlockBytes - offset);
         block = reinterpret_cast<std::uint8_t*>(aligned);
         GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, MappedBytes);
         current = this;
@@ -111,17 +111,17 @@ class GuestBlock {
 public:
     GuestBlock() {
 #ifdef _WIN32
-        block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(MappedBytes, Unit));
+        block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(MappedBytes, BlockBytes));
         if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, MappedBytes, PAGE_READWRITE, MappedBytes);
 #elif defined(__linux__)
         block = backing.Data();
 #else
-        void* mapped = mmap(nullptr, MappedBytes + Unit, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* mapped = mmap(nullptr, MappedBytes + BlockBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mapped != MAP_FAILED) {
             const auto begin = reinterpret_cast<std::uintptr_t>(mapped);
-            const auto aligned = (begin + Unit - 1) & ~std::uintptr_t{Unit - 1};
+            const auto aligned = (begin + BlockBytes - 1) & ~std::uintptr_t{BlockBytes - 1};
             if (aligned != begin) munmap(mapped, aligned - begin);
-            if (aligned != begin + Unit) munmap(reinterpret_cast<void*>(aligned + MappedBytes), begin + Unit - aligned);
+            if (aligned != begin + BlockBytes) munmap(reinterpret_cast<void*>(aligned + MappedBytes), begin + BlockBytes - aligned);
             block = reinterpret_cast<std::uint8_t*>(aligned);
             GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, MappedBytes);
         }

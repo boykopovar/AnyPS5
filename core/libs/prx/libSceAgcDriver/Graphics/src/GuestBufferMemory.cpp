@@ -6290,7 +6290,7 @@ bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& 
     }
     for (const auto& mapped : ranges) {
         const auto range = mapped.lock();
-        if (range == nullptr || range->bytes <= 0x10000) continue;
+        if (range == nullptr || range->bytes <= 0x100000) continue;
         if (current.empty()) current = GuestAllocations::GuestAllocationsAcquireMapped_nid_no_patch(ranges);
         if (leasedRangeOwner(current, range->address) != range) continue;
         try {

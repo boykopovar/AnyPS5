@@ -139,7 +139,7 @@ int main(int argc, char** argv) {
         };
 
         auto* small = mapping + bytes;
-        constexpr std::uint64_t SmallBytes = std::uint64_t{1} << 20u;
+        constexpr std::uint64_t SmallBytes = std::uint64_t{2} << 20u;
         const bool settles = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device).settleQueue != VK_NULL_HANDLE;
         const auto settledBefore = AgcDriver::Graphics::HostImportsSettled();
         device->ImportGuestMemory(Register(small, SmallBytes), GuestAllocations::GuestAllocationsGeneration_nid_postfix(), false);
@@ -153,7 +153,7 @@ int main(int argc, char** argv) {
         }
         if (!settles) std::printf("note: the device has no settle queue, so dma-buf imports are not settled\n");
         else if (!settlesShared) std::printf("note: the device imports shared memory through host pointers, which are not settled\n");
-        Require(!settlesShared || settledAtMap == settledBefore + 1, "sparse import: the 1 MiB dma-buf import made at map time was not settled on the settle queue");
+        Require(!settlesShared || settledAtMap == settledBefore + 1, "sparse import: the 2 MiB dma-buf import made at map time was not settled on the settle queue");
 
         const auto boundary = ChunkBytes;
         std::memset(mapping + boundary - 65536, 0x11, 131072);

@@ -338,8 +338,8 @@ Outcome MixedBlocksImportInSmallerRuns() {
 }
 
 Outcome SmallMappingsImportOnFirstUse() {
-    GuestBlock small(GuestAlignment);
-    GuestBlock large(2 * GuestAlignment);
+    GuestBlock small(MiB);
+    GuestBlock large(MiB + GuestAlignment);
     auto device = OpenVulkanTestDevice();
     if (!device) return Outcome::NoDevice;
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);

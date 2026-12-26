@@ -1531,7 +1531,7 @@ void ColorPublishGateHook() {
 
 void DccPublishGateTests(AgcDriver::VulkanDevice& device) {
     const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 8);
-    Block source(layout.Bytes() * 4u);
+    Block source(layout.Bytes() * 4u + BlockBytes);
     Block metadata(BlockBytes);
     DccUnwatchCleanup cleanup{device};
     std::memset(source.data, 0, source.bytes);
@@ -1567,7 +1567,7 @@ void DccPublishGateTests(AgcDriver::VulkanDevice& device) {
             failure = std::current_exception();
         }
     });
-    auto target = DecodeTarget(source, 4u);
+    auto target = DecodeTarget(source.Address(), source.bytes - BlockBytes, 4u);
     target.dccAddress = metadata.Address();
     target.dccPipeAligned = true;
     {
@@ -1582,6 +1582,7 @@ void DccPublishGateTests(AgcDriver::VulkanDevice& device) {
     {
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
         Require(AgcDriver::Graphics::ImportMappedRanges(context, mapped, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), true), "the color import failed when retried under the GPU lock");
+        Require(AgcDriver::Graphics::HostImportCovers(context, source.Address(), source.bytes), "the color import retried under the GPU lock left the color range unimported");
         Draw(device, target, false, Float32Export, Program({0.25f, 0.25f, 0.25f, 0.25f}, Float32Export, 1u), false, true);
     }
     std::puts("multisample color publication: no-GPU import waited, deferred and retried under the GPU lock");

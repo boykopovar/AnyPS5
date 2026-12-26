@@ -1486,7 +1486,7 @@ private:
 
 void importMappedFailureGenerationTests(const Context& context) {
     ClearHostImports(context.device);
-    WindowedRange range(context, 2 * WindowedRange::piece, 1);
+    WindowedRange range(context, 32 * WindowedRange::piece, 1);
     ImportAllocationProbe probe(range.importing);
     probe.failure = VK_ERROR_INVALID_EXTERNAL_HANDLE;
     GuestAllocations::Mapped mapped;
@@ -1528,7 +1528,7 @@ void importStaleProbeTests(const Context& context, const BdaTestAccess& access) 
     for (const auto scenario : {0u, 1u, 2u}) {
         const bool held = scenario == 1u;
         const bool exactWhole = scenario == 2u;
-        WindowedRange range(context, 2 * WindowedRange::piece, 2);
+        WindowedRange range(context, 16 * WindowedRange::piece, 2);
         ImportAllocationProbe probe(range.importing);
         const auto first = range.First();
         auto* guest = reinterpret_cast<std::byte*>(first);
@@ -1687,7 +1687,7 @@ void importNeighbouringEdgesTests(const Context& context) {
 // observer holds no GPU lock, so it must not evict (before, it evicted the least recently used import to fit).
 void importAtMapOverBudgetTests(const Context& context) {
     ClearHostImports(context.device);
-    constexpr std::size_t bytes = 2 * 65536;
+    constexpr std::size_t bytes = 32 * 65536;
     auto importing = context;
     importing.hostImportAlignment = bytes;
     void* kept = ::operator new(bytes, std::align_val_t{bytes});
@@ -1787,7 +1787,8 @@ void importEvictionFramesTests(const Context& context) {
 void importRequesterTests(const Context& context, const BdaTestAccess& access) {
     ClearHostImports(context.device);
     constexpr std::size_t piece = 65536;
-    constexpr std::size_t pieces = 11;
+    constexpr std::size_t mappedPieces = 32;
+    constexpr std::size_t pieces = 12 + mappedPieces;
     auto* block = static_cast<std::uint8_t*>(::operator new(pieces * piece, std::align_val_t{piece}));
     std::memset(block, 0x2d, pieces * piece);
     auto importing = context;
@@ -1813,12 +1814,12 @@ void importRequesterTests(const Context& context, const BdaTestAccess& access) {
     };
     {
         GuestAllocations::Mutation mutation;
-        mutation.Add(block + 6 * piece, 2 * piece, true, true, true);
+        mutation.Add(block + 12 * piece, mappedPieces * piece, true, true, true);
     }
     {
         const auto before = made(ImportRequester::Map);
-        static_cast<void>(ImportMappedRanges(importing, mappedRange(6), GuestAllocations::GuestAllocationsGeneration_nid_postfix(), true));
-        Require(made(ImportRequester::Map) == before + 1 && HostImportCovers(importing, address(6), 2 * piece), "a range imported at map time was not counted for the map requester");
+        static_cast<void>(ImportMappedRanges(importing, mappedRange(12), GuestAllocations::GuestAllocationsGeneration_nid_postfix(), true));
+        Require(made(ImportRequester::Map) == before + 1 && HostImportCovers(importing, address(12), mappedPieces * piece), "a range imported at map time was not counted for the map requester");
     }
     change(0, true);
     {
@@ -1925,7 +1926,7 @@ void importRequesterTests(const Context& context, const BdaTestAccess& access) {
     change(9, false);
     {
         GuestAllocations::Mutation mutation;
-        mutation.Remove(block + 6 * piece);
+        mutation.Remove(block + 12 * piece);
     }
     ClearHostImports(importing.device);
     ::operator delete(block, std::align_val_t{piece});

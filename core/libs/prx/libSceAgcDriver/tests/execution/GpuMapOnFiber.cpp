@@ -25,7 +25,7 @@ using AgcDriver::Graphics::Require;
 
 constexpr std::size_t HostStackContextBytes = 16 * 1024;
 constexpr std::size_t ContextBytes = 64 * 1024;
-constexpr std::size_t MappingBytes = 4 * 65536;
+constexpr std::size_t MappingBytes = 32 * 65536;
 #ifdef ANYPS5_ENABLE_ASAN
 constexpr std::size_t FiberStackLimit = 16 * 1024;
 #else
