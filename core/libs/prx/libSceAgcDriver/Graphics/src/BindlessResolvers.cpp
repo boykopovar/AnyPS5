@@ -328,6 +328,13 @@ std::optional<std::uint64_t> DriverBindlessResolver::ProducerSerial() {
     return StorageTexture::PendingSerial() + DepthProducerSerial() + MultisampleGuardSerial();
 }
 
+std::shared_ptr<void> DriverBindlessResolver::CachedBacking(const BindlessResolution& resolution, const void* allocation) {
+    const auto* texture = static_cast<const Texture*>(resolution.owner.get());
+    if (texture == nullptr) return nullptr;
+    const auto& source = texture->SharedStorageSource();
+    return source != nullptr && source.get() == allocation && source->Cached() ? source : nullptr;
+}
+
 bool DriverBindlessResolver::Current(const BindlessResolution& resolution) {
     const auto texture = std::static_pointer_cast<Texture>(resolution.owner);
     return texture == nullptr || !texture->Released();

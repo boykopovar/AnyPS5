@@ -33,6 +33,7 @@ extern "C" void AgcDriverPresentClear_nid_postfix(const AgcDriver::PresentationW
 extern "C" void AgcDriverPresentBuffer_nid_postfix(const AgcDriver::PresentationWindow& window, const AgcDriver::DisplayBuffer& buffer, const AgcDriver::DisplayBuffer* plane, void (*gpuReady)(void*), void* context);
 extern "C" void AgcDriverReleaseWindow_nid_postfix(void* window);
 extern "C" void AgcDriverTogglePerformanceOverlay_nid_postfix();
+extern "C" bool AgcDriverShaderPreparationPending_nid_no_patch(bool& pending);
 extern "C" void AgcDriverSetSystemOverlay_nid_postfix(const ImeKeyboardView* view);
 extern "C" void AgcDriverSetSystemDialog_nid_postfix(const ModalDialogView* view);
 extern "C" void AgcDriverReportFailure_nid_postfix(std::exception_ptr error);

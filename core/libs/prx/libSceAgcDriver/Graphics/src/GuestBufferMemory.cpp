@@ -492,6 +492,9 @@ struct RetiredDirectImport {
     std::uint64_t base;
     std::uint64_t bytes;
     std::shared_ptr<const std::atomic<bool>> released;
+    std::uint64_t hold = 0;
+    bool settle = false;
+    bool parked = false;
 };
 #endif
 
@@ -509,6 +512,16 @@ struct HostImports {
     std::map<VkDevice, std::vector<std::shared_ptr<RetiredImport>>> parked;
 #ifdef _WIN32
     std::vector<RetiredDirectImport> retiredDirect;
+    struct WaitingJoin {
+        std::uint64_t bytes = 0;
+        std::uint64_t frame = 0;
+        std::uint64_t attempts = 0;
+        std::uint64_t retired = 0;
+        std::uint64_t retiredBytes = 0;
+        std::uint64_t drainedHold = 0;
+        bool waitingNow = false;
+    };
+    std::map<std::uint64_t, WaitingJoin> waitingJoins;
 #endif
     std::uint64_t liveBytes = 0;
     std::uint64_t labelBytes = 0;
@@ -764,12 +777,12 @@ void forgetReleasedDirectImports(HostImports& state) {
     std::erase_if(state.retiredDirect, [](const auto& entry) { return entry.released->load(std::memory_order_acquire); });
 }
 
-void rememberRetiredDirectImport(HostImports& state, RetiredImport& holder) {
+void rememberRetiredDirectImport(HostImports& state, RetiredImport& holder, bool settle, bool parked = false) {
     const auto& entry = holder.node.mapped();
     if (entry.alias != nullptr) return;
     forgetReleasedDirectImports(state);
     holder.released = std::make_shared<std::atomic<bool>>(false);
-    state.retiredDirect.push_back({entry.memoryBase, entry.pinnedBytes, holder.released});
+    state.retiredDirect.push_back({entry.memoryBase, entry.pinnedBytes, holder.released, GuestMemory::GpuHoldSerial(), settle, parked});
 }
 
 bool aliasOverlapsDirectImport(HostImports& state, std::uint64_t base, std::uint64_t bytes) {
@@ -818,8 +831,38 @@ void forgetTrapRefusals(HostImports& state) {
     forgetTrapRefusals(state, [](const auto&) { return true; });
 }
 
+#ifdef _WIN32
+constexpr std::uint64_t WaitingJoinFrames = 8;
+#endif
+
+void forgetWaitingJoins(HostImports& state) {
+#ifdef _WIN32
+    state.waitingJoins.clear();
+#else
+    static_cast<void>(state);
+#endif
+}
+
 void forgetTrapRefusalsBefore(HostImports& state, std::uint64_t generation) {
-    forgetTrapRefusals(state, [&](const auto& refusal) { return refusal.second.generation < generation; });
+    if (state.trapRefusals.empty()) return;
+    for (auto it = state.trapRefusals.begin(); it != state.trapRefusals.end();) {
+        auto& refusal = it->second;
+        if (refusal.generation >= generation) {
+            ++it;
+            continue;
+        }
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+        std::uint64_t current = 0;
+        const auto begin = it->first.first;
+        const auto end = begin + it->first.second;
+        if (!GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(refusal.generation, spans, current) || std::any_of(spans.begin(), spans.end(), [&](const auto& span) { return span.first < end && begin < span.second; })) {
+            it = state.trapRefusals.erase(it);
+            continue;
+        }
+        refusal.generation = std::max(generation, current);
+        ++it;
+    }
+    state.trapRefusalCount.store(state.trapRefusals.size(), std::memory_order_release);
 }
 
 void rememberTrapRefusal(HostImports& state, std::uint64_t base, std::uint64_t bytes, std::uint64_t generation) {
@@ -875,7 +918,7 @@ void retireImport(VkDevice device, HostImports& state, std::map<std::uint64_t, H
     if (it->second.label) state.labelBytes -= std::min(state.labelBytes, it->second.pinnedBytes);
     auto holder = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory, state.imports.extract(it));
 #ifdef _WIN32
-    rememberRetiredDirectImport(state, *holder);
+    rememberRetiredDirectImport(state, *holder, reading != nullptr);
     if (reading != nullptr) {
         holder->Pin();
         reading->retired.push_back(holder);
@@ -2842,39 +2885,54 @@ bool SplitsMixedImports() {
     return splits;
 }
 
-std::vector<std::pair<std::uint64_t, std::uint64_t>> importKinds(const GuestAllocations::Range& range, std::uint64_t alignment) {
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> kinds;
-    bool mapped = false;
-    void* view = nullptr;
+struct ImportKind {
+    std::uint64_t begin;
+    std::uint64_t end;
+    bool shared;
+};
+
+std::vector<ImportKind> importKinds(const GuestAllocations::Range& range, std::uint64_t alignment) {
+    std::vector<ImportKind> kinds;
     const auto end = range.address + range.bytes;
     for (auto cursor = range.address; cursor < end;) {
         MEMORY_BASIC_INFORMATION info{};
         if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) == 0 || info.State != MEM_COMMIT) return {};
         const auto next = std::min(end, reinterpret_cast<std::uint64_t>(info.BaseAddress) + info.RegionSize);
         const bool shared = info.Type == MEM_MAPPED;
-        if (!kinds.empty() && shared == mapped && (!shared || info.AllocationBase == view)) {
-            kinds.back().second = next;
+        if (!kinds.empty() && kinds.back().shared == shared) {
+            kinds.back().end = next;
         } else {
             if (cursor % alignment != 0) return {};
-            kinds.emplace_back(cursor, next);
+            kinds.push_back({cursor, next, shared});
         }
-        mapped = shared;
-        view = info.AllocationBase;
         cursor = next;
     }
     return kinds;
+}
+
+std::uint64_t mappedPieceEnd(const HostImports& state, std::uint64_t cursor, std::uint64_t end) {
+    for (auto it = state.imports.lower_bound(cursor); it != state.imports.end() && it->first < end; ++it) {
+        const auto importEnd = it->second.base + it->second.bytes;
+        if (it->second.label || importEnd > end) continue;
+        return it->first == cursor ? importEnd : it->first;
+    }
+    return end;
 }
 
 std::vector<ImportPiece> mixedImportPieces(const Context& context, HostImports& state, const std::shared_ptr<const GuestAllocations::Range>& range, const GuestAllocations::Lease& lease) {
     const auto alignment = context.hostImportAlignment;
     if (!SplitsMixedImports() || alignment == 0 || range->address % alignment != 0 || range->bytes % alignment != 0) return {};
     const auto kinds = importKinds(*range, alignment);
-    if (kinds.size() < 2) return {};
+    if (kinds.empty() || (kinds.size() == 1 && !kinds.front().shared)) return {};
     std::vector<ImportPiece> pieces;
-    for (const auto& [begin, end] : kinds) {
-        const auto* entry = importRunAt(context, state, ImportRun{begin, end - begin, {range}}, false, begin, lease, end, false, ImportRequester::Build);
-        if (entry == nullptr || entry->base > begin || entry->base + entry->bytes < end) return {};
-        pieces.push_back({begin, end, entry});
+    for (const auto& [begin, end, shared] : kinds) {
+        for (auto cursor = begin; cursor < end;) {
+            const auto stop = shared ? mappedPieceEnd(state, cursor, end) : end;
+            const auto* entry = importRunAt(context, state, ImportRun{cursor, stop - cursor, {range}}, false, cursor, lease, stop, false, ImportRequester::Build);
+            if (entry == nullptr || entry->base > cursor || entry->base + entry->bytes < stop) return {};
+            pieces.push_back({cursor, stop, entry});
+            cursor = stop;
+        }
     }
     return pieces;
 }
@@ -2909,6 +2967,103 @@ std::vector<ImportPiece> budgetedImportPieces(const Context& context, HostImport
     return pieces;
 }
 
+#ifdef _WIN32
+bool joinRetiresDirectImports() {
+    return !RuntimeSwitches::Set(RuntimeSwitch::NoJoinRetiresDirectImports);
+}
+
+bool residentInside(std::uint64_t base, std::uint64_t end, std::uint64_t otherBase, std::uint64_t otherBytes) {
+    const auto first = std::max(base, otherBase);
+    const auto last = std::min(end, otherBase + otherBytes);
+    std::uintptr_t residentBase = 0;
+    std::uintptr_t residentEnd = 0;
+    return first < last && GuestArena::GuestArenaResidentSpan_nid_postfix(first, last - first, &residentBase, &residentEnd);
+}
+
+std::pair<std::uint64_t, std::uint64_t> retireDirectImportsUnderJoin(const Context& context, HostImports& state, const GuestAllocations::Lease& lease, std::uint64_t base, std::uint64_t bytes) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
+    std::pair<std::uint64_t, std::uint64_t> retired{0, 0};
+    const auto end = base + bytes;
+    auto it = state.imports.lower_bound(base);
+    if (it != state.imports.begin()) --it;
+    while (it != state.imports.end() && it->first < end) {
+        const auto next = std::next(it);
+        if (it->second.alias == nullptr && residentInside(base, end, it->second.memoryBase, it->second.pinnedBytes)) {
+            ++retired.first;
+            retired.second += it->second.pinnedBytes;
+            noteRetiredUnwatched(unwatched, it->second, lease);
+            retireImport(context.device, state, it, lease);
+        }
+        it = next;
+    }
+    rewatchRetired(state, std::move(unwatched));
+    return retired;
+}
+
+bool waitingJoinCovers(const HostImports& state, std::uint64_t base, std::uint64_t bytes) {
+    if (state.waitingJoins.empty() || !joinRetiresDirectImports()) return false;
+    return std::any_of(state.waitingJoins.begin(), state.waitingJoins.end(), [&](const auto& waiting) { return residentInside(base, base + bytes, waiting.first, waiting.second.bytes); });
+}
+
+void releaseRetiredForWaitingJoins() {
+    if (!joinRetiresDirectImports() || Recorder::InCompletion() || !GuestMemory::GpuMutex().HeldByThisThread()) return;
+    auto* recorder = Recorder::Active();
+    if (recorder == nullptr) return;
+    auto& state = Imports();
+    const auto hold = GuestMemory::GpuHoldSerial();
+    std::uint64_t joinBase = 0;
+    std::uint64_t joinBytes = 0;
+    std::uint64_t attempts = 0;
+    std::size_t held = 0;
+    bool settlePinned = false;
+    {
+        std::lock_guard lock(state.mutex);
+        if (state.waitingJoins.empty()) return;
+        forgetReleasedDirectImports(state);
+        for (auto& [base, waiting] : state.waitingJoins) {
+            if (waiting.drainedHold == hold) continue;
+            std::size_t blocking = 0;
+            bool keptHere = false;
+            bool pinned = false;
+            for (const auto& entry : state.retiredDirect) {
+                if (!residentInside(base, base + waiting.bytes, entry.base, entry.bytes)) continue;
+                ++blocking;
+                keptHere = keptHere || entry.hold == hold || entry.parked;
+                pinned = pinned || entry.settle;
+            }
+            if (blocking == 0 || keptHere) continue;
+            waiting.drainedHold = hold;
+            joinBase = base;
+            joinBytes = waiting.bytes;
+            attempts = waiting.attempts;
+            held = blocking;
+            settlePinned = pinned;
+            break;
+        }
+    }
+    if (held == 0) return;
+    const auto started = std::chrono::steady_clock::now();
+    const auto batches = recorder->InFlightBatches() + (recorder->Recording() ? 1u : 0u);
+    Recorder::CountSync(4);
+    recorder->Sync();
+    Recorder::DestroyThreadDeferred();
+    if (settlePinned) releaseSettleRetired(state, joinBase, joinBase + joinBytes);
+    const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    std::size_t left = 0;
+    {
+        std::lock_guard lock(state.mutex);
+        forgetReleasedDirectImports(state);
+        left = static_cast<std::size_t>(std::count_if(state.retiredDirect.begin(), state.retiredDirect.end(), [&](const auto& entry) { return residentInside(joinBase, joinBase + joinBytes, entry.base, entry.bytes); }));
+    }
+    static std::atomic<std::uint64_t> drains{0};
+    static std::atomic<std::uint64_t> drainsLeaving{0};
+    const auto count = drains.fetch_add(1, std::memory_order_relaxed) + 1;
+    const auto leaving = left != 0 ? drainsLeaving.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
+    if ((count & (count - 1)) == 0 || (leaving != 0 && (leaving & (leaving - 1)) == 0)) std::fprintf(stderr, "[gpu] join of 0x%llx+0x%llx (%llu MiB) drained the recorder (%zu batches, %.1f ms) in a later GPU hold than the one that retired its %zu direct imports: %zu still alive (after attempt %llu, #%llu)\n", static_cast<unsigned long long>(joinBase), static_cast<unsigned long long>(joinBytes), static_cast<unsigned long long>(joinBytes >> 20u), batches, ms, held, left, static_cast<unsigned long long>(attempts), static_cast<unsigned long long>(count));
+}
+
+#endif
+
 const HostImport* importJoined(const Context& context, HostImports& state, std::uint64_t begin, std::uint64_t end, const GuestAllocations::Lease& lease, bool straddling = false) {
     if (const auto* low = peekImport(state, begin, begin + 1); low != nullptr && low->joined) begin = low->base;
     if (const auto* high = peekImport(state, end - 1, end); high != nullptr && high->joined) end = high->base + high->bytes;
@@ -2917,8 +3072,23 @@ const HostImport* importJoined(const Context& context, HostImports& state, std::
     if (const auto failed = state.failedJoins.find(run.base); failed != state.failedJoins.end() && sameRun(failed->second, run)) return nullptr;
     const auto existing = state.imports.find(run.base);
     const bool existed = existing != state.imports.end() && sameRun(existing->second, run);
+#ifdef _WIN32
+    const auto runBase = run.base;
+    const auto runBytes = run.bytes;
+    if (const auto waiting = state.waitingJoins.find(runBase); waiting != state.waitingJoins.end()) waiting->second.waitingNow = false;
+#endif
     const auto* entry = importRunAt(context, state, std::move(run), true, begin, lease, end, true, ImportRequester::Join);
     if (entry != nullptr && !existed) ++state.epoch;
+#ifdef _WIN32
+    if (const auto waiting = state.waitingJoins.find(runBase); waiting != state.waitingJoins.end() && !waiting->second.waitingNow) {
+        if (entry != nullptr) {
+            static std::atomic<std::uint64_t> made{0};
+            const auto count = made.fetch_add(1, std::memory_order_relaxed) + 1;
+            if ((count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] join of 0x%llx+0x%llx (%llu MiB) made after the %llu direct imports (%llu MiB) retired for it were released: attempt %llu, %llu flips after the first (#%llu)\n", static_cast<unsigned long long>(runBase), static_cast<unsigned long long>(runBytes), static_cast<unsigned long long>(runBytes >> 20u), static_cast<unsigned long long>(waiting->second.retired), static_cast<unsigned long long>(waiting->second.retiredBytes >> 20u), static_cast<unsigned long long>(waiting->second.attempts), static_cast<unsigned long long>(state.framesEnded - waiting->second.frame), static_cast<unsigned long long>(count));
+        }
+        state.waitingJoins.erase(waiting);
+    }
+#endif
     return entry;
 }
 
@@ -2966,8 +3136,25 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
 #ifdef _WIN32
     if (aliasOverlapsDirectImport(state, base, bytes)) {
         const auto pages = importPages(base, bytes);
-        if (pages.committed && !pages.writable && !pages.readOnly) return stepDown ? importAllocation(context, state, address, lease, requester, end, evict, bytes / 2) : nullptr;
+        if (pages.committed && !pages.writable && !pages.readOnly) {
+            if (stepDown) return importAllocation(context, state, address, lease, requester, end, evict, bytes / 2);
+            if (!joined || !joinRetiresDirectImports()) return nullptr;
+            const auto [retired, retiredBytes] = retireDirectImportsUnderJoin(context, state, lease, base, bytes);
+            auto& waiting = state.waitingJoins[base];
+            if (waiting.bytes != bytes) waiting = HostImports::WaitingJoin{bytes, state.framesEnded};
+            ++waiting.attempts;
+            waiting.retired += retired;
+            waiting.retiredBytes += retiredBytes;
+            waiting.waitingNow = aliasOverlapsDirectImport(state, base, bytes);
+            if (waiting.waitingNow) {
+                static std::atomic<std::uint64_t> waits{0};
+                const auto count = waits.fetch_add(1, std::memory_order_relaxed) + 1;
+                if ((count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] join of 0x%llx+0x%llx (%llu MiB) waits for the direct imports over its resident pages to be released: retired %llu (%llu MiB) now, %llu so far, attempt %llu (#%llu)\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(retired), static_cast<unsigned long long>(retiredBytes >> 20u), static_cast<unsigned long long>(waiting.retired), static_cast<unsigned long long>(waiting.attempts), static_cast<unsigned long long>(count));
+                return nullptr;
+            }
+        }
     }
+    if (!joined && waitingJoinCovers(state, base, bytes)) return nullptr;
 #endif
     if (const auto failed = failures.find(base); !stepDown && failed != failures.end()) {
         if (sameRun(failed->second, run)) return nullptr;
@@ -3394,7 +3581,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
             if (state.device != VK_NULL_HANDLE && state.destroyBuffer != nullptr && state.freeMemory != nullptr) {
                 auto parked = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory, std::move(node));
 #ifdef _WIN32
-                rememberRetiredDirectImport(state, *parked);
+                rememberRetiredDirectImport(state, *parked, false, true);
 #endif
                 parked->Pin();
                 state.parked[state.device].push_back(std::move(parked));
@@ -3413,6 +3600,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         state.evictingRefusals.clear();
         state.gateRefusals.clear();
         forgetTrapRefusals(state);
+        forgetWaitingJoins(state);
         state.ceiling = 0;
         state.allocationFailures = 0;
         state.allocationFailed = false;
@@ -3499,6 +3687,13 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
     rewatchRetired(state, std::move(unwatched));
     for (auto it = state.failed.begin(); it != state.failed.end();) it = !affected(it->second.base, it->second.bytes) || sameRange(it->second, lease, budget) ? std::next(it) : state.failed.erase(it);
     for (auto it = state.failedJoins.begin(); it != state.failedJoins.end();) it = !affected(it->second.base, it->second.bytes) || sameRun(it->second, joinedRun(lease, it->second.base, it->second.base + it->second.bytes)) ? std::next(it) : state.failedJoins.erase(it);
+#ifdef _WIN32
+    std::erase_if(state.waitingJoins, [&](const auto& waiting) {
+        if (!affected(waiting.first, waiting.second.bytes)) return false;
+        const auto run = joinedRun(lease, waiting.first, waiting.first + waiting.second.bytes);
+        return run.base != waiting.first || run.bytes != waiting.second.bytes;
+    });
+#endif
     for (auto it = state.failedBlocks.begin(); it != state.failedBlocks.end();) it = !affected(it->first.first, it->first.second) || sameRun(it->second, exactRun(lease, it->first.first, it->first.second)) ? std::next(it) : state.failedBlocks.erase(it);
     for (auto it = state.refusals.begin(); it != state.refusals.end();) it = !affected(it->first.first, it->first.second) || (stillRefused(state, &it->second, budget) && sameRun(it->second, exactRun(lease, it->first.first, it->first.second))) ? std::next(it) : state.refusals.erase(it);
     for (auto it = state.evictingRefusals.begin(); it != state.evictingRefusals.end();) it = !affected(it->first.first, it->first.second) || (evictingRefusalCurrent(state, it->second, budget) && sameRun(it->second, exactRun(lease, it->first.first, it->first.second))) ? std::next(it) : state.evictingRefusals.erase(it);
@@ -3616,6 +3811,11 @@ bool refreshedFromLoggedChanges(const Context& context, HostImports& state) {
     for (const auto& [key, failure] : state.failedJoins) {
         if (touched(failure.base, failure.bytes)) return false;
     }
+#ifdef _WIN32
+    for (const auto& [base, waiting] : state.waitingJoins) {
+        if (touched(base, waiting.bytes)) return false;
+    }
+#endif
     for (const auto& [key, failure] : state.failedBlocks) {
         if (touched(key.first, key.second)) return false;
     }
@@ -5508,6 +5708,7 @@ void ClearHostImports(VkDevice device, bool retiringDevice) {
     state.evictingRefusals.clear();
     state.gateRefusals.clear();
     forgetTrapRefusals(state);
+    forgetWaitingJoins(state);
     state.ceiling = 0;
     state.allocationFailures = 0;
     state.allocationFailed = false;
@@ -5831,6 +6032,9 @@ void NoteHostImportFrame() {
     state.frameFloor = state.useCounter + 1;
     ++state.framesEnded;
     forgetTrapRefusals(state, [&](const auto& refusal) { return state.framesEnded - refusal.second.frame >= TrapRefusalFrames; });
+#ifdef _WIN32
+    std::erase_if(state.waitingJoins, [&](const auto& waiting) { return state.framesEnded - waiting.second.frame >= WaitingJoinFrames; });
+#endif
     markUses(state, std::chrono::steady_clock::now());
 }
 
@@ -6145,6 +6349,9 @@ bool HostImportUsesDmaBuf(const Context& context, std::uint64_t address, std::si
 const HostImport* HostImportJoinedFor(const Context& context, std::uint64_t address, std::size_t bytes) {
     if (context.hostImportAlignment == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return nullptr;
     ensurePinWaiter();
+#ifdef _WIN32
+    releaseRetiredForWaitingJoins();
+#endif
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
 #ifdef _WIN32
@@ -8909,6 +9116,9 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     }
     bool importsRefreshed = false;
     if (context.hostImportAlignment != 0) {
+#ifdef _WIN32
+        releaseRetiredForWaitingJoins();
+#endif
         auto& state = Imports();
         std::lock_guard lock(state.mutex);
         if (importsStale(context, state)) refreshImports(context, state, importRanges());

@@ -92,6 +92,11 @@ public:
     virtual BindlessPrepared Prepare(const DeviceImageKeys::Key& key) = 0;
     virtual BindlessResolution Commit(const BindlessPrepared& prepared) = 0;
     virtual bool Current(const BindlessResolution& resolution) = 0;
+    virtual std::shared_ptr<void> CachedBacking(const BindlessResolution& resolution, const void* allocation) {
+        static_cast<void>(resolution);
+        static_cast<void>(allocation);
+        return nullptr;
+    }
     virtual void ScanProducers(std::span<BindlessProducerQuery> queries) { static_cast<void>(queries); }
     virtual std::optional<std::uint64_t> ProducerSerial() { return std::nullopt; }
     virtual bool RefreshGeneration(BindlessPrepared& prepared) {

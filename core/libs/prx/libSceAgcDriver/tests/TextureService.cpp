@@ -664,6 +664,7 @@ public:
         return resolution;
     }
     bool Current(const BindlessResolution&) override { return true; }
+    std::shared_ptr<void> CachedBacking(const BindlessResolution&, const void* allocation) override { return allocation == cachedSource.get() ? cachedSource : nullptr; }
     void ScanProducers(std::span<BindlessProducerQuery> queries) override {
         if (std::exchange(settleOnScan, false)) {
             producer.reset();
@@ -690,6 +691,8 @@ public:
 
     void ShareBacking(std::uint32_t image, std::uint32_t source) { owners[image]->backing = owners[source]->backing; }
     void ShareSource(std::uint32_t image, std::uint32_t other) { owners[image]->source = owners[other]->source = std::make_shared<std::uint32_t>(image); }
+    std::shared_ptr<void> Source(std::uint32_t image) const { return owners.at(image)->source; }
+    std::shared_ptr<void> cachedSource;
     std::weak_ptr<void> FixtureBacking(std::uint32_t image) const { return owners.at(image)->backing; }
     void UnmapAfterPrepares(std::uint64_t count, std::uint64_t address, std::size_t bytes) {
         unmapAddress = address;
@@ -1200,6 +1203,37 @@ void backingDiscardTests(const Device& device) {
     while (!backing.expired() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     Require(owner.expired() && backing.expired(), "the retired backing outlived the completion of the batch that held it");
     std::cout << "a retired backing charge moves to the batch in flight when the retiring batch is discarded, then is released after that batch completes\n";
+}
+
+void cachedSourceTests(const Device& device) {
+    for (const bool cached : {false, true}) {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        fixture.resolver->ShareSource(0u, 1u);
+        const auto source = fixture.resolver->Source(0u);
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 1u))};
+        service.Serve(served, recorder);
+        Advance(recorder);
+        const auto before = recorder.InFlightKeptBytes();
+        if (cached) fixture.resolver->cachedSource = source;
+        fixture.memory->Unmap(fixture.resolver->Surface(0u), TextureService::PageBytes);
+        const auto uploads = fixture.table->Totals().uploads;
+        service.Revalidate(recorder);
+        Require(fixture.table->Totals().uploads == uploads && service.Totals().pinnedBytes == 0u, "retiring the entry published the key table or kept its live charge");
+        Require(recorder.OpenKeptBytes() == (cached ? 1u : 2u) * TextureService::PageBytes && recorder.InFlightKeptBytes() == before, cached ? "a retired entry charged the batch for a source image that its cache still budgets" : "a retired entry did not charge the batch for its texture and its source image");
+        fixture.resolver->cachedSource.reset();
+        recorder.CountRetainedBytes(source.get(), TextureService::PageBytes);
+        Require(recorder.OpenKeptBytes() == 2u * TextureService::PageBytes && recorder.InFlightKeptBytes() == before, "a source image that left its cache is not charged once to the batch that retired its view");
+        recorder.Sync();
+        recorder.FlushDeferredReleases();
+        Require(recorder.OpenKeptBytes() == 0u && recorder.InFlightKeptBytes() == 0u, "the source image's charge survived the batch");
+    }
+    std::cout << "source images: charged once with their retired view, or when they leave the cache that still budgets them\n";
 }
 
 void backingReattachTests(const Device& device) {
@@ -3547,6 +3581,7 @@ int main(int argc, char** argv) {
             backingTests(*device);
             backingDiscardTests(*device);
             backingReattachTests(*device);
+            cachedSourceTests(*device);
             return 0;
         }
         if (mode == "--driver") {

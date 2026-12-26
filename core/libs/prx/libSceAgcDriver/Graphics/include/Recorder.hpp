@@ -257,7 +257,8 @@ public:
 
     void KeepBytes(const void* owner, std::size_t bytes);
     void KeepBytesWithOutstanding(const void* owner, std::size_t bytes);
-    void ReleaseKeptBytes(const void* owner) noexcept;
+    void CountRetainedBytes(const void* owner, std::size_t bytes);
+    void ForgetKeptBytes(const void* owner) noexcept;
     enum class UploadScratch : std::uint8_t { Tiled = 0, Linear, Repack, Count };
     std::shared_ptr<DeviceBuffer> UploadScratchBuffer(UploadScratch kind, std::size_t bytes);
     static constexpr VkPipelineStageFlags UploadScratchReuseStages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
@@ -537,6 +538,7 @@ public:
     bool SubmittedWorkRunning() const;
     // Reaps that retired at least one batch so far (the [recorder] line's 'with work' count).
     static std::uint64_t ReapsWithWork();
+    static void DestroyThreadDeferred();
 
     // A store of `bytes` into a host import (a label, or a COPY_DATA/DMA_DATA/DUMP_CONST_RAM store
     // of up to 64 KiB; `address` is its guest address) recorded into the open batch: ordered
