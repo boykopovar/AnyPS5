@@ -1047,7 +1047,19 @@ void frameSegment(
     std::optional<std::uint8_t> comparedRegister;
     std::optional<std::uint64_t> bound;
     std::set<std::uint8_t> boundCopies;
-    MakeInstructionScanner({}, codeRanges)->VisitCodeSection(seg, 0, seg.size(), [&](const InstructionMatch& match) {
+    const auto targetsFromOtherSegments = targets;
+    const auto collectTargets = [&](const bool tolerant) {
+        targets = targetsFromOtherSegments;
+        decodedGaps.clear();
+        decodedTo = 0;
+        reserved.clear();
+        starts.assign(seg.size(), false);
+        tableLoads.clear();
+        compared.reset();
+        comparedRegister.reset();
+        bound.reset();
+        boundCopies.clear();
+        MakeInstructionScanner({}, codeRanges, tolerant)->VisitCodeSection(seg, 0, seg.size(), [&](const InstructionMatch& match) {
         const auto at = static_cast<std::size_t>(match.Offset);
         if (at > decodedTo) decodeEveryOffset(decodedTo);
         const auto info = decoder.DecodeInstruction(seg.data() + at, match.Length);
@@ -1095,9 +1107,16 @@ void frameSegment(
             reserved.emplace_back(at, end);
         }
         decodedTo = at + match.Length;
-    });
-    if (decodedTo < seg.size()) decodeEveryOffset(decodedTo);
-    for (const auto& range : dataRanges) decodeEveryOffset(static_cast<std::size_t>(range.Begin));
+        });
+        if (decodedTo < seg.size()) decodeEveryOffset(decodedTo);
+        for (const auto& range : dataRanges) decodeEveryOffset(static_cast<std::size_t>(range.Begin));
+    };
+    try {
+        collectTargets(false);
+    } catch (const CodegenException& error) {
+        if (static_cast<std::size_t>(error.FailureOffset) + 15 <= seg.size()) throw;
+        collectTargets(true);
+    }
     const auto feedsTable = [&](const std::size_t at, std::set<std::uint8_t>& copies) {
         const auto lea = decoder.DecodeInstruction(seg.data() + at, seg.size() - at);
         const auto loaded = static_cast<std::uint8_t>(((lea.ModRmByte >> 3) & 7) | ((lea.RexPrefix & 4) << 1));
@@ -1198,7 +1217,14 @@ void frameSegment(
 
         const std::vector<std::uint8_t> code(seg.begin() + static_cast<std::ptrdiff_t>(start), seg.begin() + static_cast<std::ptrdiff_t>(limit));
         std::vector<Insn> body;
-        const auto matches = scanner->ScanCodeSection(code, 0, code.size());
+        std::vector<InstructionMatch> matches;
+        try {
+            matches = scanner->ScanCodeSection(code, 0, code.size());
+        } catch (const CodegenException& error) {
+            if (limit != segSize || start + static_cast<std::size_t>(error.FailureOffset) + 15 <= seg.size()) throw;
+            skip("instruction crosses the segment end");
+            continue;
+        }
         const auto int3 = [&](const auto& match) { return code[match.Offset] == 0xcc && match.Length == 1; };
         for (std::size_t m = 0; m < matches.size(); ++m) {
             if (int3(matches[m]) && std::all_of(matches.begin() + static_cast<std::ptrdiff_t>(m), matches.end(), int3)) break;
