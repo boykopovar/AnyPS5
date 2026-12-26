@@ -7,7 +7,7 @@ import json
 import os
 import stat
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from package_headers import public_headers, resolved_path
 
@@ -61,6 +61,74 @@ def write_output(text):
             pass
         finally:
             os.close(devnull)
+
+
+def load_manifest(path):
+    try:
+        with path.open(encoding="utf-8") as source:
+            manifest = json.load(source)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{path}: invalid JSON: {error}") from error
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("entries"), list):
+        raise ValueError(f"{path}: expected a manifest object with an entries array")
+    headers = manifest.get("headers")
+    if isinstance(headers, bool) or not isinstance(headers, int) or headers < 0:
+        raise ValueError(f"{path}: headers must be a nonnegative integer")
+    entries = {}
+    folded = {}
+    for index, entry in enumerate(manifest["entries"], 1):
+        if not isinstance(entry, dict):
+            raise ValueError(f"{path}: entry {index} must be an object")
+        destination = entry.get("path")
+        size = entry.get("size")
+        digest = entry.get("sha256")
+        if not isinstance(destination, str) or not destination or "\\" in destination:
+            raise ValueError(f"{path}: entry {index} has an invalid destination")
+        parts = PurePosixPath(destination).parts
+        if destination != "LICENSE" and (
+            PurePosixPath(destination).is_absolute()
+            or destination != PurePosixPath(destination).as_posix()
+            or any(part in (".", "..") for part in parts)
+            or not destination.startswith("include/anyps5/")
+        ):
+            raise ValueError(f"{path}: invalid header destination {destination!r}")
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            raise ValueError(f"{path}: invalid size for {destination!r}")
+        if not isinstance(digest, str) or len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest):
+            raise ValueError(f"{path}: invalid SHA-256 for {destination!r}")
+        key = destination.casefold()
+        if key in folded:
+            raise ValueError(f"{path}: duplicate destinations {folded[key]!r} and {destination!r}")
+        folded[key] = destination
+        entries[destination] = (size, digest)
+    if headers != sum(destination != "LICENSE" for destination in entries):
+        raise ValueError(f"{path}: headers count does not match entries")
+    return entries
+
+
+def compare_manifests(before, after):
+    old_headers = {path: value for path, value in before.items() if path != "LICENSE"}
+    new_headers = {path: value for path, value in after.items() if path != "LICENSE"}
+    added = sorted(new_headers.keys() - old_headers.keys())
+    removed = sorted(old_headers.keys() - new_headers.keys())
+    changed = sorted(path for path in old_headers.keys() & new_headers.keys() if old_headers[path] != new_headers[path])
+    old_license = before.get("LICENSE")
+    new_license = after.get("LICENSE")
+    license_status = (
+        "unchanged" if old_license == new_license else
+        "added" if old_license is None else
+        "removed" if new_license is None else "changed"
+    )
+    result = {
+        "headers": {"added": added, "removed": removed, "changed": changed,
+                    "unchanged": len(old_headers.keys() & new_headers.keys()) - len(changed)},
+        "license": {"status": license_status},
+    }
+    if old_license is not None:
+        result["license"]["before_sha256"] = old_license[1]
+    if new_license is not None:
+        result["license"]["after_sha256"] = new_license[1]
+    return result
 
 
 def report(argv):
