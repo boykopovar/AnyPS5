@@ -1358,7 +1358,7 @@ target_include_directories(agc_compute_pipeline_replay PRIVATE
         ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
 )
 target_link_libraries(agc_compute_pipeline_replay PRIVATE libSceAgcDriver libc)
-set_target_properties(agc_compute_pipeline_replay PROPERTIES CXX_EXTENSIONS OFF)
+set_target_properties(agc_compute_pipeline_replay PROPERTIES CXX_EXTENSIONS OFF BUILD_RPATH "${ANYPS5_PRX_RPATH}")
 configure_windows_unwind(agc_compute_pipeline_replay)
 
 add_executable(agc_pipeline_inputs_check EXCLUDE_FROM_ALL

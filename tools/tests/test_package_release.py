@@ -717,6 +717,25 @@ class ReleasePackageTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), content)
             self.assertEqual(path.stat().st_mtime_ns, timestamp)
 
+    def test_unpatched_archives_carry_the_compute_compile_helper(self):
+        (self.source / "core/libs/prx/libSceAgcDriver").mkdir()
+        (self.library.parent / "libSceAgcDriver.prx").write_bytes(b"patched driver")
+        (self.unpatched.parent / "libSceAgcDriver.prx").write_bytes(b"unpatched driver")
+        for source in ("3rdparty/glslang/LICENSE.txt", "3rdparty/libjpeg-turbo/LICENSE.md", "3rdparty/libjpeg-turbo/README.ijg"):
+            (self.source / source).parent.mkdir(parents=True, exist_ok=True)
+            (self.source / source).write_bytes(b"notice")
+        helper = self.unpatched.parent / "agc_compute_pipeline_replay"
+        with self.assertRaisesRegex(RuntimeError, "Missing or empty release file: .*agc_compute_pipeline_replay"):
+            package_release.package("linux", self.build, self.output, "v1")
+        helper.write_bytes(b"helper bytes")
+        package_release.package("linux", self.build, self.output, "v1")
+        with zipfile.ZipFile(self.output / "prx-linux-unpatched-v1.zip") as archive:
+            self.assertEqual(archive.read("libs/agc_compute_pipeline_replay"), b"helper bytes")
+        with tarfile.open(self.output / "prx-linux-unpatched-v1.tar.gz") as archive:
+            self.assertEqual(archive.extractfile("libs/agc_compute_pipeline_replay").read(), b"helper bytes")
+        with zipfile.ZipFile(self.output / "prx-linux-v1.zip") as archive:
+            self.assertNotIn("libs/agc_compute_pipeline_replay", archive.namelist())
+
     def test_invalid_windows_import_inputs_preserve_existing_output(self):
         runtime = self.root / "runtime"
         runtime.mkdir()
@@ -1039,6 +1058,7 @@ class ReleasePackageTests(unittest.TestCase):
         (self.source / "core/libs/prx/libSceAgcDriver").mkdir()
         (self.unpatched.parent / "libSceAgcDriver.prx").write_bytes(b"unpatched graphics driver")
         (self.build / "core/libs/libs/libSceAgcDriver.prx").write_bytes(b"graphics driver")
+        (self.unpatched.parent / "agc_compute_pipeline_replay").write_bytes(b"compute compile helper")
         for name in ("LICENSE.md", "README.ijg"):
             notice = self.source / "3rdparty/libjpeg-turbo" / name
             notice.parent.mkdir(parents=True, exist_ok=True)

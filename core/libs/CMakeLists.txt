@@ -385,6 +385,15 @@ elseif(TARGET mimalloc)
     list(APPEND PATCHED_OUTPUTS ${PATCHED_DIR}/${MIMALLOC_NAME})
 endif()
 
+set(COMPUTE_COMPILE_HELPER ${UNPATCHED_DIR}/agc_compute_pipeline_replay${CMAKE_EXECUTABLE_SUFFIX})
+add_custom_command(
+        OUTPUT ${COMPUTE_COMPILE_HELPER}
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:agc_compute_pipeline_replay> ${COMPUTE_COMPILE_HELPER}
+        DEPENDS agc_compute_pipeline_replay
+        COMMENT "Copying agc_compute_pipeline_replay beside the unpatched libraries"
+)
+list(APPEND PATCHED_OUTPUTS ${COMPUTE_COMPILE_HELPER})
+
 include(prx/libSceFreeType/BuildInfo.cmake)
 
 include(${CMAKE_SOURCE_DIR}/cmake/PatchedRuntimeTargets.cmake)

@@ -7,17 +7,21 @@
 #include "prx/libSceAgcDriver/Execution/include/Presentation.hpp"
 #include "prx/libSceAgcDriver/Execution/include/DisplayBuffer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Recipe.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ComputeCompileHelper.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ComputePipelineCapture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
+#include <system_error>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
@@ -107,7 +111,7 @@ public:
     PipelineWarmTotals WarmPipelineJournal();
     void CancelPipelineWarm();
     bool ProbesPipelineCompiles() const;
-    ComputePipelineReplayResult ReplayComputePipeline(const ComputePipelineCapture& capture, std::span<const std::byte> initialCache = {}, bool validateSpirv = true, bool exportCache = true);
+    ComputePipelineReplayResult ReplayComputePipeline(const ComputePipelineCapture& capture, std::span<const std::byte> initialCache = {}, bool validateSpirv = true, bool exportCache = true, bool exactSpecialization = false);
     ComputePipelineCapture DescribeComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
     std::uint64_t JournalDeviceFingerprint() const;
     Graphics::ComputePipelineReplayStatus ReplayComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants, std::stop_token stop = {});
@@ -128,10 +132,27 @@ public:
     void SavePipelineCache();
     // Compute pipelines this device built, by dispatches and by the journal replay (tests).
     std::uint64_t ComputePipelinesCreated() const;
+    std::uint64_t ComputePipelinesCompiledByHelper() const;
+    std::uint64_t ComputeHelperCapturesNotPrepared() const;
+    std::uint64_t ComputeHelperRuns() const;
+    bool PipelineCreationCacheControl() const;
+    static bool RunComputeCompileHelperProcess(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, std::chrono::milliseconds timeout = std::chrono::seconds(600));
+    static bool RunComputeCompileHelperOnceMore(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, unsigned& runs, const std::function<void(std::uint64_t)>& observe = {}, const std::function<ComputeHelperMemory::Admission()>& awaitRoom = {}, std::string_view label = {}, const std::function<void(const std::string&)>& log = {}, const std::function<bool()>& cancelled = {}, std::atomic<bool>* unstartable = nullptr);
+    static std::filesystem::path CreateComputeCompileHelperDirectory(std::error_code& error);
+    static std::filesystem::path FindComputeCompileHelper(const std::vector<std::filesystem::path>& directories);
+    static std::filesystem::path ComputeCompileHelperLibraries(const std::filesystem::path& driverDirectory);
+    static void RemoveComputeCompileHelperDirectory(const std::filesystem::path& directory) noexcept;
+#ifdef _WIN32
+    static std::vector<wchar_t> ComputeCompileHelperEnvironment(const wchar_t* block, const std::filesystem::path& libraries);
+#endif
+#ifndef _WIN32
+    static ComputeHelperReaper ReapStoppedComputeCompileHelper(int process);
+#endif
     ~VulkanDevice();
     VulkanDevice(const VulkanDevice&) = delete;
     VulkanDevice& operator=(const VulkanDevice&) = delete;
     std::string DeviceName() const;
+    bool MatchesCaptureDevice(const ComputePipelineCapture& capture) const;
     bool BindlessImagesEnabled() const;
     const std::string& BindlessUnsupportedReason() const;
     bool TextureServiceRunning() const;
@@ -486,7 +507,7 @@ public:
     std::uint32_t computeSubgroupSize(const ShaderRecompiler::RecompileResult& shader) const;
     VkPipelineShaderStageCreateFlags computeStageFlags(const ShaderRecompiler::RecompileResult& shader) const;
     ComputePipelineCapture computePipelineCapture(const ShaderRecompiler::RecompileResult& shader, std::span<const std::uint32_t> layoutKey, std::span<const VkDescriptorBindingFlags> bindingFlags, VkShaderStageFlags pushStages) const;
-    std::shared_ptr<ComputePipelineObjects> createComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress, ComputeBuildOrigin origin, bool probe = false);
+    std::shared_ptr<ComputePipelineObjects> createComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress, ComputeBuildOrigin origin, std::stop_token stop, bool probe = false);
     bool completionStoresOver(std::uint64_t address, std::size_t bytes) const;
     bool copyWaitsOnCompletions(std::uint64_t address, std::size_t bytes) const;
     struct SplitSlice {
