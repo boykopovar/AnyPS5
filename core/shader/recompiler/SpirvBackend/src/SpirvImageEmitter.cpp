@@ -3540,10 +3540,13 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
             state.module.AddFunction(spv::OpCompositeExtract, f32, component, setup.unroundedCoord, 2u);
             const auto blend = any(VolumeFilter::BlendSlices);
             const auto slices = EmitVolumeSlices(ctx, access, component, any(VolumeFilter::Truncate), any(VolumeFilter::Periodic), blend);
+            const bool dropsMinLod = optionalMinLod != 0u && (sliceMask & spv::ImageOperandsMinLodMask) != 0u;
+            const auto baseMask = dropsMinLod ? sliceMask & ~static_cast<std::uint32_t>(spv::ImageOperandsMinLodMask) : sliceMask;
+            const std::vector<std::uint32_t> baseArguments(sliceArguments.begin(), sliceArguments.end() - (dropsMinLod ? 1 : 0));
             const auto sampleSlice = [&](std::uint32_t slice) {
                 const auto moved = state.module.AllocateId();
                 state.module.AddFunction(spv::OpCompositeInsert, TypeF32Vector(state, 3), moved, slice, coord, 2u);
-                return emitDirectSample(moved, sliceMask, sliceArguments, spv::OpImageSampleExplicitLod);
+                return emitPlainSample(moved, baseMask, baseArguments, spv::OpImageSampleExplicitLod);
             };
             const auto first = sampleSlice(slices.first);
             const auto blends = Binary(state, spv::OpLogicalAnd, boolean, blend, Binary(state, spv::OpFOrdNotEqual, boolean, slices.weight, ConstantF32(state, 0u)));
