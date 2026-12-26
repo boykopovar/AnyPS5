@@ -1,7 +1,18 @@
+// © 2016 and later: Unicode, Inc. and others.
+// License & terms of use: http://www.unicode.org/copyright.html
+//   Copyright (C) 1998-2016, International Business Machines
+//   Corporation and others.  All Rights Reserved.
+// Copyright (C) 1999-2016, International Business Machines Corporation and
+// others. All Rights Reserved.
+// https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/unicode/unistr.h
+// https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/unistr.cpp
+
 #include "prx/libSceIcu/GuestUnicodeString.hpp"
 #include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libc/include/General.hpp"
 #include "unicode/uchar.h"
+#include "unicode/utf16.h"
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -27,6 +38,95 @@ bool CopyIn(void* destination, const void* source, std::size_t bytes) {
     errno = savedErrno;
     return copied;
 }
+
+class GuestText {
+public:
+    explicit GuestText(const void* self) {
+        if (!CopyIn(raw, self, sizeof(raw))) APS5_INVALID_ARG_EX;
+        std::memcpy(&flags, raw + FlagsOffset, sizeof(flags));
+        if (flags & (IsBogus | OpenGetBuffer)) return;
+        if (flags >= 0) length = flags >> LengthShift;
+        else std::memcpy(&length, raw + LongLengthOffset, sizeof(length));
+        if (length < 0 || ((flags & UsingStackBuffer) && length > StackBufferCapacity)) APS5_INVALID_ARG_EX;
+        if (!(flags & UsingStackBuffer)) std::memcpy(&array, raw + ArrayOffset, sizeof(array));
+    }
+
+    bool Short() const { return flags >= 0; }
+    std::int32_t Length() const { return length; }
+
+    char16_t Unit(std::int32_t offset) {
+        if (offset < 0 || offset >= length) return 0xffff;
+        if (flags & UsingStackBuffer) {
+            char16_t value;
+            std::memcpy(&value, raw + StackBufferOffset + offset * sizeof(value), sizeof(value));
+            return value;
+        }
+        if (first < 0 || offset < first || offset - first >= ChunkSize) {
+            first = offset - offset % ChunkSize;
+            const auto count = std::min(length - first, ChunkSize);
+            if (!array || static_cast<std::size_t>(first + count) > (UINTPTR_MAX - array) / sizeof(char16_t)) APS5_INVALID_ARG_EX;
+            const auto* source = reinterpret_cast<const void*>(array + first * sizeof(char16_t));
+            if (!CopyIn(chunk, source, count * sizeof(char16_t))) APS5_INVALID_ARG_EX;
+        }
+        return chunk[offset - first];
+    }
+
+    std::int32_t Point(std::int32_t offset) {
+        const auto c = Unit(offset);
+        if (U16_IS_LEAD(c)) {
+            const auto trail = Unit(offset + 1);
+            if (U16_IS_TRAIL(trail)) return U16_GET_SUPPLEMENTARY(c, trail);
+        } else if (U16_IS_TRAIL(c)) {
+            const auto lead = Unit(offset - 1);
+            if (U16_IS_LEAD(lead)) return U16_GET_SUPPLEMENTARY(lead, c);
+        }
+        return c;
+    }
+
+    bool Interior(std::int32_t index) {
+        return index > 0 && index < length && U16_IS_LEAD(Unit(index - 1)) && U16_IS_TRAIL(Unit(index));
+    }
+
+    std::int32_t Move(std::int32_t index, std::int32_t delta) {
+        index = std::clamp(index, 0, length);
+        while (delta > 0 && index < length) {
+            ++index;
+            if (Interior(index)) ++index;
+            --delta;
+        }
+        while (delta < 0 && index > 0) {
+            --index;
+            if (Interior(index)) --index;
+            ++delta;
+        }
+        return index;
+    }
+
+    void Pin(std::int32_t& start, std::int32_t& size) const {
+        start = std::clamp(start, 0, length);
+        size = std::clamp(size, 0, length - start);
+    }
+
+    std::int32_t Count(std::int32_t start, std::int32_t size, std::int32_t limit) {
+        Pin(start, size);
+        const auto end = start + size;
+        std::int32_t count = 0;
+        while (start < end && count <= limit) {
+            ++start;
+            if (start < end && Interior(start)) ++start;
+            ++count;
+        }
+        return count;
+    }
+
+private:
+    unsigned char raw[GuestObjectSize];
+    std::int16_t flags;
+    std::int32_t length = 0;
+    std::uintptr_t array = 0;
+    std::int32_t first = -1;
+    char16_t chunk[ChunkSize];
+};
 
 icu::UnicodeString ReadGuest(const void* object, const char* caller) {
     icu::UnicodeString result;
@@ -76,6 +176,70 @@ void Icu::ReadGuestUnicodeString_nid_no_patch(icu::UnicodeString& result, const 
 }
 
 extern "C" {
+
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString6lengthEv_nid_postfix(const void* self) {
+    return GuestText(self).Length();
+}
+
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString9getLengthEv_nid_postfix(const void* self) {
+    return GuestText(self).Length();
+}
+
+std::int8_t APS5_VABI _ZNK6icu_6813UnicodeString14hasShortLengthEv_nid_postfix(const void* self) {
+    return GuestText(self).Short();
+}
+
+char16_t APS5_VABI _ZNK6icu_6813UnicodeString8doCharAtEi_nid_postfix(const void* self, std::int32_t offset) {
+    return GuestText(self).Unit(offset);
+}
+
+char16_t APS5_VABI _ZNK6icu_6813UnicodeString9getCharAtEi_nid_postfix(const void* self, std::int32_t offset) {
+    return GuestText(self).Unit(offset);
+}
+
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString8char32AtEi_nid_postfix(const void* self, std::int32_t offset) {
+    return GuestText(self).Point(offset);
+}
+
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString11getChar32AtEi_nid_postfix(const void* self, std::int32_t offset) {
+    return GuestText(self).Point(offset);
+}
+
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString14getChar32StartEi_nid_postfix(const void* self, std::int32_t offset) {
+    GuestText text(self);
+    if (offset < 0 || offset >= text.Length()) return 0;
+    return offset - text.Interior(offset);
+}
+
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString14getChar32LimitEi_nid_postfix(const void* self, std::int32_t offset) {
+    GuestText text(self);
+    if (offset < 0 || offset >= text.Length()) return text.Length();
+    return offset + text.Interior(offset);
+}
+
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString11moveIndex32Eii_nid_postfix(const void* self, std::int32_t offset, std::int32_t delta) {
+    return GuestText(self).Move(offset, delta);
+}
+
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString11countChar32Eii_nid_postfix(const void* self, std::int32_t start, std::int32_t size) {
+    return GuestText(self).Count(start, size, INT32_MAX);
+}
+
+std::int8_t APS5_VABI _ZNK6icu_6813UnicodeString17hasMoreChar32ThanEiii_nid_postfix(const void* self, std::int32_t start, std::int32_t size, std::int32_t number) {
+    return GuestText(self).Count(start, size, number) > number;
+}
+
+void APS5_VABI _ZNK6icu_6813UnicodeString10pinIndicesERiS1__nid_postfix(const void* self, std::int32_t* start, std::int32_t* size) {
+    GuestText text(self);
+    std::int32_t first = 0;
+    std::int32_t count = 0;
+    if (!CopyIn(&first, start, sizeof(first)) || !CopyIn(&count, size, sizeof(count))) APS5_INVALID_ARG_EX;
+    const auto initialFirst = first;
+    const auto initialCount = count;
+    text.Pin(first, count);
+    if (start != size && first != initialFirst && !GuestCopyOut_nid_no_patch(start, &first, sizeof(first))) APS5_INVALID_ARG_EX;
+    if (count != initialCount && !GuestCopyOut_nid_no_patch(size, &count, sizeof(count))) APS5_INVALID_ARG_EX;
+}
 
 std::int32_t APS5_VABI uhash_hashUnicodeString_nid_postfix(Icu::Element key) {
     if (!key.pointer) return 0;
