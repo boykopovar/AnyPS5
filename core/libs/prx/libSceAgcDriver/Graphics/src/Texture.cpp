@@ -8665,11 +8665,6 @@ bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::u
         refusal = "layer alignment";
         return false;
     }
-    const auto betweenTexels = fillBetweenTexels ? bytesBetweenTexels(layer) : std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
-    if (layer != WholeImage && trackedLayers == 1 && !betweenTexels.empty()) {
-        refusal = "bytes between texels";
-        return false;
-    }
     // Other images over the range hold content the fill supersedes: stamped below, they re-upload
     // at their next use (behind this image's write-back), and never from a matching `original`,
     // since the fill leaves the bytes a CPU-path upload copied as they are.
@@ -8692,7 +8687,9 @@ bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::u
     // A neighbour's results shadowed in the range's edge units reach the import before the stamp
     // below makes those units stale (nothing for a 64 KiB-multiple surface).
     PublishShadow(begin, bytes, PublishScope::PartialUnits, PublishReason::FillClear);
-    for (const auto& [from, to] : betweenTexels) fillBetweenTexels(from, static_cast<std::size_t>(to - from));
+    if (fillBetweenTexels) {
+        for (const auto& [from, to] : bytesBetweenTexels(layer)) fillBetweenTexels(from, static_cast<std::size_t>(to - from));
+    }
     GuestMemory::MarkWritten(begin, bytes);
     const auto commands = recorder->Commands(PassBreak::Fill);
     const auto timing = recorder->BeginGpuTiming(Recorder::CommandClass::FillClear);

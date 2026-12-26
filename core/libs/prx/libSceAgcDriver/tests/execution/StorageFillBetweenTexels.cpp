@@ -1,9 +1,12 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
@@ -66,9 +69,12 @@ class GuestMemoryBlock {
 public:
     GuestMemoryBlock() {
 #ifdef _WIN32
-        words = static_cast<std::uint32_t*>(VirtualAlloc(nullptr, MemoryBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        words = static_cast<std::uint32_t*>(GuestArena::GuestArenaAllocate_nid_postfix(MemoryBytes, BlockBytes));
+        Require(words != nullptr, "cannot reserve the guest memory");
+        GuestArena::GuestArenaCommit_nid_postfix(words, MemoryBytes, PAGE_READWRITE, BlockBytes);
 #else
         words = static_cast<std::uint32_t*>(std::aligned_alloc(BlockBytes, MemoryBytes));
+        if (words != nullptr && AgcDriver::GuestMemory::WriteWatched()) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(words, MemoryBytes);
 #endif
         Require(words != nullptr, "cannot allocate the guest memory");
         std::ranges::fill(Words(), Before);
@@ -78,8 +84,10 @@ public:
     ~GuestMemoryBlock() {
         GuestAllocations::Mutation().Remove(words);
 #ifdef _WIN32
-        VirtualFree(words, 0, MEM_RELEASE);
+        GuestArena::GuestArenaReset_nid_postfix(words, MemoryBytes);
+        GuestArena::GuestArenaRelease_nid_postfix(words, MemoryBytes);
 #else
+        if (AgcDriver::GuestMemory::WriteWatched()) GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(words, MemoryBytes);
         std::free(words);
 #endif
     }
@@ -163,21 +171,26 @@ void Check(AgcDriver::VulkanDevice& device, const Surface& surface) {
     Require(std::ranges::count(guest.Words().first(skipped / sizeof(std::uint32_t)), Pattern) == 0, "the fill of the last layer wrote into the layer before it");
 }
 
-void CheckNeighbourLayer(AgcDriver::VulkanDevice& device) {
+void CheckNeighbourLayer(AgcDriver::VulkanDevice& device, const Surface& surface, std::size_t offset, bool storedBefore) {
     const GuestMemoryBlock guest;
-    const Surface surface{"first layer that ends inside a 64 KiB block", Type2DArray, TileS4KB, 1080, 520, 2, false};
-    const auto geometry = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(Descriptor(surface, guest.Address())));
-    Require(geometry.guestBytes <= MemoryBytes, "the surface does not fit the guest memory");
+    const auto address = guest.Address() + offset;
+    const auto geometry = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(Descriptor(surface, address)));
+    Require(offset + geometry.guestBytes <= MemoryBytes, "the surface does not fit the guest memory");
     const auto filled = static_cast<std::size_t>(geometry.layerBytes);
-    Require(filled % BlockBytes != 0, "the layers share no block, so nothing is tested");
-    StoreTexels(device, surface, guest.Address(), 0);
-    Require(StorageTexture::ClassifyFill(guest.Address(), filled).cover == StorageTexture::FillCover::Layer, "the fill does not cover one layer of a live image, so nothing is tested");
-    AgcDriver::DriverDetail::DriverTestAccess::StoreBufferFill(device, guest.Address(), filled, Pattern);
+    Require((offset + filled) % BlockBytes != 0, "the layers share no block, so nothing is tested");
+    if (storedBefore) {
+        StoreTexels(device, surface, address, 0);
+        StorageTexture::FlushPending(guest.Address(), MemoryBytes, nullptr, "test");
+        device.WaitIdle();
+    }
+    StoreTexels(device, surface, address, 1);
+    Require(StorageTexture::ClassifyFill(address, filled).cover == StorageTexture::FillCover::Layer, "the fill does not cover one layer of a live image, so nothing is tested");
+    AgcDriver::DriverDetail::DriverTestAccess::StoreBufferFill(device, address, filled, Pattern);
     StorageTexture::FlushPending(guest.Address(), MemoryBytes, nullptr, "test");
     device.WaitIdle();
-    const auto first = guest.Words().first(filled / sizeof(std::uint32_t));
-    const auto second = guest.Words().subspan(first.size(), first.size());
-    const auto stored = std::ranges::count_if(second, [](std::uint32_t word) { return word >= Value(0, 0) && word < Value(0, Threads); });
+    const auto first = guest.Words().subspan(offset / sizeof(std::uint32_t), filled / sizeof(std::uint32_t));
+    const auto second = guest.Words().subspan(offset / sizeof(std::uint32_t) + first.size(), first.size());
+    const auto stored = std::ranges::count_if(second, [](std::uint32_t word) { return word >= Value(1, 0) && word < Value(1, Threads); });
     std::printf("%s: %zu bytes filled, %lld of %u texels of the next layer in guest memory\n", surface.name, filled, static_cast<long long>(stored), Threads);
     Require(stored == Threads, "the fill of one layer lost the pending texels of the next one");
     Require(std::ranges::count(first, Pattern) == static_cast<std::ptrdiff_t>(first.size()), "the filled layer holds something else than the fill");
@@ -197,7 +210,8 @@ int main() {
                 Surface{"last layer of an array", Type2DArray, TileR64KBX, 150, 100, 2, true},
             };
             for (const auto& surface : Surfaces) Check(*device, surface);
-            CheckNeighbourLayer(*device);
+            CheckNeighbourLayer(*device, {"first layer that ends inside a 64 KiB block", Type2DArray, TileS4KB, 1080, 520, 2, false}, 0, true);
+            CheckNeighbourLayer(*device, {"first layer of an array that starts inside a 64 KiB block", Type2DArray, TileS4KB, 150, 100, 2, false}, 0x1000, false);
         }
         LibcRunShutdown_nid_postfix();
         std::puts("storage fill between texels tests passed");
