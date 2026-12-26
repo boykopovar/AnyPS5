@@ -200,8 +200,9 @@ def publish_libraries(output, release=None):
             path = f"libraries/{platform}-{checksum}.zip"
             temporary.replace(output / path)
             manifest["platforms"][platform] = {"path": path, "size": size, "expandedBytes": expanded, "sha256": checksum}
-        except (zipfile.BadZipFile, NotImplementedError) as error:
-            raise ValueError(f"Invalid release archive {asset['name']}: {error}") from error
+        except (OSError, ValueError, urllib.error.URLError, zipfile.BadZipFile, NotImplementedError) as error:
+            reason = re.sub(r"https?://\S+", "[request]", str(error))
+            raise ValueError(f"Release asset {asset['name']}: {reason}") from error
         finally:
             temporary.unlink(missing_ok=True)
     (output / "release.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

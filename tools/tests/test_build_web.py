@@ -298,6 +298,37 @@ class LibraryPublicationTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             build_web.publish_libraries(self.output)
 
+    def test_asset_failures_name_only_the_selected_archive_and_preserve_release(self):
+        valid = library_zip([("libs/libc.prx", b"valid")])
+        for failing_platform, failure, expected_reason in (
+                ("windows", "short", "Incomplete release archive"),
+                ("linux", "digest", "checksum mismatch")):
+            with self.subTest(platform=failing_platform, failure=failure):
+                assets = []
+                responses = {}
+                for platform in ("windows", "linux"):
+                    payload = valid if platform != failing_platform or failure == "digest" else valid[:-1]
+                    name = f"prx-{platform}-v1.zip"
+                    digest = hashlib.sha256(payload).hexdigest()
+                    if platform == failing_platform and failure == "digest":
+                        digest = "0" * 64
+                    url = f"https://example.invalid/{platform}.zip"
+                    assets.append({"name": name, "size": len(valid), "digest": "sha256:" + digest,
+                                   "browser_download_url": url})
+                    responses[url] = payload
+                release = {"tag_name": "v1", "html_url": "https://example.invalid/v1", "assets": assets}
+                with patch.object(build_web, "request", side_effect=lambda url: io.BytesIO(responses[url])):
+                    with self.assertRaisesRegex(ValueError, expected_reason) as raised:
+                        build_web.publish_libraries(self.output, release)
+                message = str(raised.exception)
+                self.assertIn(f"prx-{failing_platform}-v1.zip", message)
+                self.assertNotIn(f"prx-{'linux' if failing_platform == 'windows' else 'windows'}-v1.zip", message)
+                self.assertNotIn("https://", message)
+                self.assertIsNotNone(raised.exception.__cause__)
+                self.assertEqual(self.manifest.read_bytes(), self.previous)
+                self.assertEqual(self.existing.read_bytes(), b"previous archive")
+                self.assertFalse(any(path.suffix == ".download" for path in self.libraries.iterdir()))
+
     def test_colliding_paths_do_not_publish_a_release(self):
         valid = library_zip([("libs/libc.prx", b"valid archive")])
         for first, second in (("libs/libc.prx", "libs/libc.prx"),
