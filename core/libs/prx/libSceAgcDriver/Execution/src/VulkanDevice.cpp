@@ -3716,17 +3716,9 @@ bool VulkanDevice::ComputePipelineReady(const ShaderRecompiler::RecompileResult&
 namespace {
 thread_local bool buildingAhead = false;
 
-bool PauseClockForPipelines() {
-    static const bool enabled = [] {
-        const auto* value = std::getenv("APS5_PAUSE_CLOCK_FOR_PIPELINES");
-        return value != nullptr && std::strcmp(value, "1") == 0;
-    }();
-    return enabled;
-}
-
 struct PipelineWaitClockPause {
-    const bool paused = !buildingAhead && PauseClockForPipelines();
-    PipelineWaitClockPause() { if (paused) KernelPauseGuestClock_nid_no_patch(); }
+    const bool paused = !buildingAhead && KernelPauseGuestClockForPipeline_nid_no_patch();
+    PipelineWaitClockPause() = default;
     ~PipelineWaitClockPause() { if (paused) KernelResumeGuestClock_nid_no_patch(); }
     PipelineWaitClockPause(const PipelineWaitClockPause&) = delete;
     PipelineWaitClockPause& operator=(const PipelineWaitClockPause&) = delete;
