@@ -25,9 +25,6 @@ bool queuedWhileMuted = false;
 bool pendingWhileMuted = false;
 bool clearedDuringPendingCapture = false;
 bool changeMuteDuringOpen = false;
-bool changeMuteDuringDequeue = false;
-bool partialNextDequeue = false;
-std::size_t queueClearCount = 0;
 std::uint64_t muteState = 0;
 std::atomic<int> openAttempts = 0;
 int opened = 0;
@@ -41,6 +38,9 @@ std::latch firstOpenEntered{1};
 std::latch releaseFirstOpen{1};
 constexpr SDL_AudioDeviceID AbandonedDevice = 99;
 constexpr std::uint64_t FocusReturned = 4;
+bool changeMuteDuringDequeue = false;
+bool partialNextDequeue = false;
+std::size_t queueClearCount = 0;
 
 void Require(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
