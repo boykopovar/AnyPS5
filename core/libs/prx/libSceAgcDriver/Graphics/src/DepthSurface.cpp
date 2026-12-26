@@ -4398,11 +4398,18 @@ struct HtileRead {
     std::uint64_t generation = 0;
     bool stencil = false;
     bool depthOnlyExpanded = false;
+    std::uint64_t serial = 0;
 };
 
 std::map<std::uint64_t, HtileRead>& htileReads() {
     static auto* reads = new std::map<std::uint64_t, HtileRead>();
     return *reads;
+}
+
+void noteHtileRead(std::uint64_t address, HtileRead read) {
+    static std::uint64_t reads = 0;
+    read.serial = ++reads;
+    htileReads()[address] = read;
 }
 
 using UntrackedHtileStamp = std::array<std::uint64_t, 5>;
@@ -4966,20 +4973,20 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
             const VkImageAspectFlags cleared = (VK_IMAGE_ASPECT_DEPTH_BIT | (target.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u)) & clears(*landed);
             if (cleared == 0) {
                 std::lock_guard lock(htileReadsMutex());
-                htileReads()[target.htileAddress] = {bytes, collected, target.htileStencil || *landed == DepthOnlyExpandedHtile, *landed == DepthOnlyExpandedHtile};
+                noteHtileRead(target.htileAddress, {bytes, collected, target.htileStencil || *landed == DepthOnlyExpandedHtile, *landed == DepthOnlyExpandedHtile});
                 return 0;
             }
             if (storeHtileOnGpu(context, *recorder, target.htileAddress, bytes, expandedHtileWord(*landed, target.htileStencil, cleared, target.htileVrsEncoding == 1u))) {
                 const auto generation = GuestMemory::CollectWrites(target.htileAddress, bytes);
                 std::lock_guard lock(htileReadsMutex());
-                htileReads()[target.htileAddress] = {bytes, generation, true, !target.htileStencil};
+                noteHtileRead(target.htileAddress, {bytes, generation, true, !target.htileStencil});
                 return cleared;
             }
         } else if (const auto known = htileAfterMaskClear(*recorder, target, bytes, &fromHiZPatch); known.has_value() && storeHtileOnGpu(context, *recorder, target.htileAddress, bytes, known->second)) {
             if (fromHiZPatch) hiZPatchCounters().taken.fetch_add(1u, std::memory_order_relaxed);
             const auto generation = GuestMemory::CollectWrites(target.htileAddress, bytes);
             std::lock_guard lock(htileReadsMutex());
-            htileReads()[target.htileAddress] = {bytes, generation, true, !target.htileStencil};
+            noteHtileRead(target.htileAddress, {bytes, generation, true, !target.htileStencil});
             return known->first;
         } else if (htileKeptByHiZPatch(*recorder, target, bytes)) {
             hiZPatchCounters().taken.fetch_add(1u, std::memory_order_relaxed);
@@ -5001,10 +5008,21 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
     }
     const bool expanded = std::ranges::all_of(words, [](std::uint32_t word) { return word == DepthOnlyExpandedHtile; });
     std::lock_guard lock(htileReadsMutex());
-    htileReads()[target.htileAddress] = {bytes, generation, target.htileStencil || cleared != 0 || expanded, expanded};
+    noteHtileRead(target.htileAddress, {bytes, generation, target.htileStencil || cleared != 0 || expanded, expanded});
     if (cleared == 0 && untracked) untrackedHtileScans()[target.htileAddress] = {bytes, target.htileStencil, *untracked};
     else untrackedHtileScans().erase(target.htileAddress);
     return cleared;
+}
+
+void forgetSampledHtileRead(std::uint64_t address) {
+    std::lock_guard lock(htileReadsMutex());
+    sampledHtileReads().erase(address);
+}
+
+std::uint64_t newestHtileBindRead(std::uint64_t address) {
+    std::lock_guard lock(htileReadsMutex());
+    const auto read = htileReads().find(address);
+    return read != htileReads().end() ? read->second.serial : 0u;
 }
 
 VkImageAspectFlags readSampledHtileClear(const Context& context, const DepthTarget& target) {
@@ -7165,9 +7183,15 @@ std::vector<DepthTarget> sampledHtileTargets(const Context& context, const Guest
 
 void takeSampledHtileClears(const Context& context, const GuestTextureResource& resource) {
     for (const auto& target : sampledHtileTargets(context, resource)) {
+        const auto bound = newestHtileBindRead(target.htileAddress);
         const auto cleared = readSampledHtileClear(context, target);
         if (cleared == 0u) continue;
+        std::lock_guard gpu(GuestMemory::GpuMutex());
         std::lock_guard lock(surfacesMutex());
+        if (newestHtileBindRead(target.htileAddress) != bound) {
+            forgetSampledHtileRead(target.htileAddress);
+            continue;
+        }
         for (const auto& surface : surfaces()) {
             const auto& htile = surface->htileTarget;
             if (!surface->active->load(std::memory_order_acquire) || surface->retired || surface->context.device != context.device || surface->target.samples != 1u || htile.htileAddress != target.htileAddress || DepthHtileBytes(htile) != DepthHtileBytes(target)) continue;
