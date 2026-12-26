@@ -7452,7 +7452,9 @@ DepthCopySourceScope::~DepthCopySourceScope() {
 
 std::array<std::uint32_t, 8> DepthCopySourceWords(const DepthTarget& target, bool stencil) {
     const bool multisampled = target.samples != 1u;
-    const auto base = ((stencil ? target.stencilAddress : target.address) | target.pipeBankXor) >> 8u;
+    const bool swizzled = target.depthSwizzle == XorSwizzleMode(TextureTileMode::kZ64KBX);
+    const auto planeXor = multisampled || !swizzled ? target.pipeBankXor : (stencil ? stencilResource(target) : mirrorResource(target)).pipeBankXor;
+    const auto base = ((stencil ? target.stencilAddress : target.address) | planeXor) >> 8u;
     const auto metadata = multisampled && !stencil ? target.htileAddress >> 8u : 0u;
     const auto count = static_cast<std::uint32_t>(std::countr_zero(target.samples));
     const auto width = target.extent.width - 1u, height = target.extent.height - 1u;
@@ -7531,11 +7533,11 @@ bool sixteenBitDepth(VkFormat format) {
     return format == VK_FORMAT_D16_UNORM || format == VK_FORMAT_D16_UNORM_S8_UINT;
 }
 
-GuestTextureResource depthPlaneView(std::uint64_t address, VkExtent2D extent, VkFormat format) {
+GuestTextureResource depthPlaneView(std::uint64_t address, const DepthTarget& target, VkFormat format) {
     GuestTextureResource plane{};
     plane.baseAddress = address;
-    plane.width = extent.width;
-    plane.height = extent.height;
+    plane.width = target.extent.width;
+    plane.height = target.extent.height;
     plane.mipCount = 1;
     plane.tileMode = TextureTileMode::kZ64KBX;
     plane.dimension = TextureDimension::k2D;
@@ -7544,6 +7546,7 @@ GuestTextureResource depthPlaneView(std::uint64_t address, VkExtent2D extent, Vk
     plane.dstSelY = 5;
     plane.dstSelZ = 6;
     plane.dstSelW = 7;
+    plane.pipeBankXor = planeSliceXor(plane, target.firstSlice);
     return plane;
 }
 
@@ -7612,7 +7615,7 @@ void RunDepthExpandPass(const Context& context, const DepthExpandPass& pass) {
         const auto address = stencil ? pass.stencilDestination : pass.destination;
         if (address == 0) continue;
         const auto planeFormat = stencil ? VK_FORMAT_R8_UINT : d16 ? VK_FORMAT_R16_UNORM : VK_FORMAT_R32_SFLOAT;
-        const auto destination = CachedStorageSurface(context, depthPlaneView(address, source.extent, planeFormat));
+        const auto destination = CachedStorageSurface(context, depthPlaneView(address, source, planeFormat));
         if (destination == nullptr) throw failure(address, "without a storage image of the write base");
         const ExpandKey key{context.device, address};
         enum class Read { Surface, Clear, GuestBytes } read = Read::Surface;
@@ -7643,7 +7646,7 @@ void RunDepthExpandPass(const Context& context, const DepthExpandPass& pass) {
         }
         if (read == Read::Clear) recordPlaneClear(context, destination, source.clearDepth);
         if (read == Read::GuestBytes) {
-            const auto plane = CachedStorageSurface(context, depthPlaneView(stencil ? source.stencilAddress : source.address, source.extent, planeFormat));
+            const auto plane = CachedStorageSurface(context, depthPlaneView(stencil ? source.stencilAddress : source.address, source, planeFormat));
             if (plane == nullptr) throw failure(address, "without a storage image of the read base");
             recordPlaneCopy(context, plane, destination, source.extent);
         }

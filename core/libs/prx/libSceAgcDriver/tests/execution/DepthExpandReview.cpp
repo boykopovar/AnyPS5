@@ -408,7 +408,7 @@ std::vector<std::uint32_t> Detiled(std::uint64_t surface, std::span<const std::b
             auto offset = mip.tiledOffset;
             if (mip.tail) offset += EquationOffset(*equation, x + mip.tailX, y + mip.tailY);
             else offset += (static_cast<std::uint64_t>(y / layout[2]) * mip.blocksPerRow + x / layout[1]) * layout[0] + EquationOffset(*equation, x, y);
-            std::memcpy(&texels[y * Width + x], raw.data() + offset, texelBytes);
+            std::memcpy(&texels[y * Width + x], raw.data() + (offset ^ descriptor.pipeBankXor), texelBytes);
         }
     }
     return texels;
@@ -416,7 +416,7 @@ std::vector<std::uint32_t> Detiled(std::uint64_t surface, std::span<const std::b
 
 std::vector<std::uint32_t> StoredPlane(std::uint64_t surface) {
     std::vector<std::byte> raw(static_cast<std::size_t>(DepthSliceBytes({Width, Height}, 4u)));
-    AgcDriver::GuestMemory::Read(surface, raw);
+    AgcDriver::GuestMemory::Read(DecodeTextureResource(TextureDescriptor(surface, Format32Float)).baseAddress, raw);
     return Detiled(surface, raw);
 }
 
@@ -648,14 +648,15 @@ void SecondSlice(TexelReader& reader) {
     const std::vector<std::uint32_t> marker(depthSlice / sizeof(std::uint32_t), 0x3f000000u);
     std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(written)), marker.data(), depthSlice);
     constexpr std::uint32_t SliceOne = 1u | (1u << 13u);
+    constexpr std::uint64_t SliceOneXor = 0x800u;
     auto draw = DepthDrawn(surfaces, Gradient);
     draw.view = SliceOne;
     Submit(Draw(surfaces, draw), "second slice: depth draw into slice 1");
     auto expand = Expand(written);
     expand.view = SliceOne;
     Submit(Draw(surfaces, expand), "second slice: DB expand of slice 1");
-    const auto depth = RequireDepth(reader, surfaces.depth + depthSlice, Gradient, "second slice: slice 1 of the read base");
-    RequireExpanded(reader, written + depthSlice, depth, "second slice: slice 1 of the write base");
+    const auto depth = RequireDepth(reader, (surfaces.depth + depthSlice) | SliceOneXor, Gradient, "second slice: slice 1 of the read base");
+    RequireExpanded(reader, (written + depthSlice) | SliceOneXor, depth, "second slice: slice 1 of the write base");
     const auto first = GuestBytes(written, depthSlice);
     Require(std::memcmp(first.data(), marker.data(), depthSlice) == 0, "depth expand review: second slice: the expand of slice 1 changed slice 0 of the write base");
     std::puts("  slice 0 of the write base still holds what the CPU wrote");
