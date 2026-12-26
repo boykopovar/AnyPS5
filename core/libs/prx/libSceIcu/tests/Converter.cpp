@@ -1,4 +1,6 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "tests/GuardedBuffer.hpp"
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -151,6 +153,69 @@ void TestUnsupported() {
                                     "ucnv_convert(default target)");
     ExpectThrow<std::invalid_argument>([] { ucnv_getMaxCharSize_nid_postfix(nullptr); }, "ucnv_getMaxCharSize(null)");
     ExpectThrow<std::invalid_argument>([] { ucnv_getName_nid_postfix(nullptr, nullptr); }, "ucnv_getName(null status)");
+}
+
+void TestCreate() {
+    alignas(16) std::array<unsigned char, 1024> memory;
+    auto* storage = reinterpret_cast<Icu::Converter*>(memory.data() + 16);
+    const auto* badName = reinterpret_cast<const char*>(std::uintptr_t{1});
+    auto* badStorage = reinterpret_cast<Icu::Converter*>(std::uintptr_t{16});
+    std::int32_t error = IllegalArgument;
+    Expect(!ucnv_createConverter_nid_postfix(badStorage, badName, &error), "prefailed creation");
+    ExpectInt(error, IllegalArgument, "prefailed creation status");
+    ExpectThrow<std::invalid_argument>([&] { ucnv_createConverter_nid_postfix(storage, "UTF-8", nullptr); },
+                                       "null creation status");
+    error = Success;
+    ExpectThrow<std::runtime_error>([&] { ucnv_createConverter_nid_postfix(storage, nullptr, &error); },
+                                    "unspecified default converter");
+    ExpectThrow<std::runtime_error>([&] { ucnv_createConverter_nid_postfix(storage, badName, &error); },
+                                    "unreadable converter name");
+    ExpectThrow<std::runtime_error>([&] { ucnv_createConverter_nid_postfix(badStorage, "UTF-8", &error); },
+                                    "unwritable caller storage");
+    GuardedBuffer guarded;
+    auto* boundary = guarded.At(288);
+    const auto caller = [](unsigned char* ptr) { return reinterpret_cast<Icu::Converter*>(ptr); };
+    ExpectThrow<std::invalid_argument>([&] { ucnv_createConverter_nid_postfix(caller(boundary + 1), "utf8", &error); },
+                                       "misaligned storage");
+    ExpectThrow<std::runtime_error>([&] { ucnv_createConverter_nid_postfix(caller(boundary + 8), "utf8", &error); },
+                                    "partly writable storage");
+    for (int i = 0; i < 288; ++i) ExpectInt(boundary[i], 0xa5, "preflight before first write");
+    auto* end = ucnv_createConverter_nid_postfix(caller(boundary), "utf8", &error);
+    Expect(end == caller(boundary) && error == 0, "exact caller extent");
+    ucnv_close_nid_postfix(end);
+    guarded.ReadOnly();
+    ExpectThrow<std::runtime_error>([&] { ucnv_createConverter_nid_postfix(caller(boundary), "utf8", &error); },
+                                    "read-only storage");
+    memory.fill(0x55);
+    error = Success;
+    ExpectThrow<std::runtime_error>([&] { ucnv_createConverter_nid_postfix(storage, "Shift_JIS", &error); },
+                                    "converter without packaged data");
+    for (const auto value : memory) ExpectInt(value, 0x55, "failed lookup leaves storage untouched");
+    error = Success;
+    auto* local = ucnv_createConverter_nid_postfix(storage, "utf8", &error);
+    Expect(local == storage && error == 0, "caller storage identity");
+    ExpectInt(ucnv_getType_nid_postfix(local), Utf8Type, "created utf8 type");
+    ucnv_setFallback_nid_postfix(local, 1);
+    auto* allocated = ucnv_createConverter_nid_postfix(nullptr, "latin1", &error);
+    Expect(allocated && allocated != local && error == 0, "allocated converter");
+    ExpectInt(ucnv_getType_nid_postfix(allocated), Latin1Type, "created latin1 type");
+    char16_t text[4]{};
+    ExpectInt(ucnv_toUChars_nid_postfix(local, text, 4, "\xc3\xa9", 2, &error), 1, "created UTF-8 conversion");
+    Expect(text[0] == 0xe9 && text[1] == 0 && error == 0, "created UTF-8 result");
+    ucnv_close_nid_postfix(local);
+    ExpectInt(ucnv_toUChars_nid_postfix(allocated, text, 4, "\xc3\xa9", 2, &error), 2, "independent conversion");
+    Expect(text[0] == 0xc3 && text[1] == 0xa9 && error == 0, "created latin1 result");
+    ucnv_close_nid_postfix(allocated);
+    error = -128;
+    local = ucnv_createConverter_nid_postfix(storage, "US-ASCII", &error);
+    Expect(local == storage && error == -128, "reuse under incoming warning");
+    ExpectInt(ucnv_getType_nid_postfix(local), UsAsciiType, "reused type");
+    ExpectInt(ucnv_usesFallback_nid_postfix(local), 0, "reuse resets state");
+    ucnv_close_nid_postfix(local);
+    for (int i = 0; i < 16; ++i) {
+        ExpectInt(memory[i], 0x55, "leading guard");
+        ExpectInt(memory[memory.size() - i - 1], 0x55, "trailing guard");
+    }
 }
 
 void TestToUChars() {
@@ -408,6 +473,7 @@ void TestConvert() {
 int main() {
     TestOpen();
     TestUnsupported();
+    TestCreate();
     TestToUChars();
     TestFromUChars();
     TestSubstitution();
