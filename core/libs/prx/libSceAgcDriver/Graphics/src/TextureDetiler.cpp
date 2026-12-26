@@ -434,6 +434,19 @@ void TextureDetiler::DispatchRepack(VkCommandBuffer commands, VkBuffer source, s
     Require(commands != VK_NULL_HANDLE && source != VK_NULL_HANDLE && destination != VK_NULL_HANDLE, "a texel repack needs a command buffer and its buffers");
     const std::uint64_t texelBytes = repack == TextureRepack::Rotate1_5_5_5 ? 2u : repack == TextureRepack::Depth32Stride ? 8u : 4u;
     Require(bytes != 0 && bytes % texelBytes == 0 && sourceOffset % texelBytes == 0 && destinationOffset % 4u == sourceOffset % 4u, "a texel repack needs whole aligned texels");
+    const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
+    const std::uint64_t expansion = repack == TextureRepack::DepthStencilToFloat ? 2u : 1u;
+    const std::uint64_t limit = context.limits.maxStorageBufferRange;
+    if (sourceOffset % alignment + bytes + 2u > limit || destinationOffset % alignment + (bytes + 2u) * expansion > limit) {
+        const auto step = limit > alignment + 8u ? (limit - alignment - 8u) / expansion / 8u * 8u : 0u;
+        Require(step != 0u, "a texel repack does not fit the device's storage buffer range");
+        if (bytes > step) {
+            for (std::uint64_t done = 0; done < bytes; done += step) {
+                DispatchRepack(commands, source, sourceOffset + done, destination, destinationOffset + (repack == TextureRepack::Depth32Stride ? done / 2u : done * expansion), std::min(step, bytes - done), repack);
+            }
+            return;
+        }
+    }
     const std::uint32_t skipLow = sourceOffset % 4u != 0u ? 1u : 0u;
     const std::uint32_t skipHigh = (sourceOffset + bytes) % 4u != 0u ? 1u : 0u;
     bytes += sourceOffset % 4u + 2u * skipHigh;
@@ -451,11 +464,10 @@ void TextureDetiler::DispatchRepack(VkCommandBuffer commands, VkBuffer source, s
         auto pipelineCacheLock = context.LockPipelineCacheForUse();
         Check(context.Function<PFN_vkCreateComputePipelines>("vkCreateComputePipelines")(context.device, context.pipelineCache, 1, &createInfo, nullptr, &repackPipeline), "vkCreateComputePipelines repack");
     }
-    const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
     const auto sourceDescriptorOffset = sourceOffset - sourceOffset % alignment;
     const auto destinationDescriptorOffset = destinationOffset - destinationOffset % alignment;
     const auto sourceRange = sourceOffset - sourceDescriptorOffset + bytes;
-    const auto destinationRange = destinationOffset - destinationDescriptorOffset + bytes;
+    const auto destinationRange = destinationOffset - destinationDescriptorOffset + bytes * expansion;
     Require(sourceRange <= context.limits.maxStorageBufferRange && destinationRange <= context.limits.maxStorageBufferRange, "a texel repack exceeds the device's storage buffer range");
     const auto words = repack == TextureRepack::Depth32Stride ? bytes / 8u : bytes / 4u;
     if (skipLow != 0u || skipHigh != 0u) RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
