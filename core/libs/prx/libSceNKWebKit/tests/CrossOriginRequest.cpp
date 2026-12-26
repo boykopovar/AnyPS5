@@ -150,7 +150,7 @@ int main() {
             auto name = static_cast<HTTPHeaderName>(index);
             if (name == HTTPHeaderName::Accept || name == HTTPHeaderName::AcceptLanguage
                 || name == HTTPHeaderName::ContentLanguage || name == HTTPHeaderName::ContentType
-                || name == HTTPHeaderName::Range) continue;
+                || name == HTTPHeaderName::Range || !NKWebKit::HttpAbi::ProgramHeaderName(name).Name()) continue;
             Header(name, u"", false, wide);
         }
         Text good(u"text/plain", wide);
