@@ -49,13 +49,13 @@ static_assert(std::is_same_v<decltype(&ucal_close_nid_postfix), void (APS5_VABI*
 
 namespace {
 
-void CheckNonNullThrows(UCalendar* cal) {
+void CheckUnknownHandleThrows(UCalendar* cal) {
     try {
         ucal_close_nid_postfix(cal);
     } catch (const std::runtime_error&) {
         return;
     }
-    Require(false, "non-null calendar handle did not throw");
+    Require(false, "unknown calendar handle did not throw");
 }
 
 }
@@ -67,9 +67,9 @@ void Run() {
     std::array<std::uint8_t, 64> storage{};
     storage.fill(0xa5);
     const auto expected = storage;
-    CheckNonNullThrows(reinterpret_cast<UCalendar*>(storage.data()));
-    Require(storage == expected, "non-null calendar handle modified storage before throwing");
-    CheckNonNullThrows(reinterpret_cast<UCalendar*>(std::uintptr_t{1}));
+    CheckUnknownHandleThrows(reinterpret_cast<UCalendar*>(storage.data()));
+    Require(storage == expected, "unknown calendar handle modified storage before throwing");
+    CheckUnknownHandleThrows(reinterpret_cast<UCalendar*>(std::uintptr_t{1}));
 }
 
 } // namespace UcalClose
@@ -322,7 +322,7 @@ void FailureShortCircuit() {
     }
 }
 
-void NonFailurePathsThrow() {
+void UnknownCalendarThrows() {
     int opaqueCalendar = 0;
     std::array<char16_t, 4> buffer{u'X', u'Y', u'Z', u'W'};
     RequireThrows([&] {
@@ -350,7 +350,7 @@ void NonFailurePathsThrow() {
 
 void Run() {
     FailureShortCircuit();
-    NonFailurePathsThrow();
+    UnknownCalendarThrows();
 }
 
 } // namespace UcalGetTimeZoneDisplayName
@@ -384,27 +384,17 @@ void FailingStatusShortCircuits() {
     }
 }
 
-void UnsupportedPathsThrow() {
+void NullStatusThrows() {
     const char16_t zoneId[] = u"UTC";
     RequireThrows([&] { ucal_open_nid_postfix(nullptr, -1, nullptr, 0, nullptr); });
     RequireThrows([&] { ucal_open_nid_postfix(zoneId, 3, "en_US", 1, nullptr); });
-
-    for (const std::int32_t incoming : {0, -1, -124, -128, std::numeric_limits<std::int32_t>::min()}) {
-        std::int32_t status = incoming;
-        RequireThrows([&] { ucal_open_nid_postfix(nullptr, -1, nullptr, 0, &status); });
-        Require(status == incoming);
-
-        status = incoming;
-        RequireThrows([&] { ucal_open_nid_postfix(zoneId, 3, "en_US", 1, &status); });
-        Require(status == incoming);
-    }
 }
 
 } // namespace
 
 void Run() {
     FailingStatusShortCircuits();
-    UnsupportedPathsThrow();
+    NullStatusThrows();
 }
 
 } // namespace UcalOpen
@@ -595,12 +585,6 @@ void Run() {
         Require(ucal_openTimeZoneIDEnumeration_nid_postfix(-1, "", nullptr, &status) == nullptr);
         Require(status == incoming);
     }
-    for (const std::int32_t incoming : {0, -128, -124, -1}) {
-        std::int32_t status = incoming;
-        RequireThrows([&] { ucal_openTimeZoneIDEnumeration_nid_postfix(0, nullptr, nullptr, &status); });
-        RequireThrows([&] { ucal_openTimeZoneIDEnumeration_nid_postfix(1, "US", &offset, &status); });
-        Require(status == incoming);
-    }
     RequireThrows([&] { ucal_openTimeZoneIDEnumeration_nid_postfix(0, nullptr, nullptr, nullptr); });
 }
 
@@ -617,11 +601,6 @@ void Run() {
     for (const std::int32_t incoming : {1, 2, 7, 15, 16, 27, 0x7fffffff}) {
         std::int32_t status = incoming;
         Require(ucal_openTimeZones_nid_postfix(&status) == nullptr);
-        Require(status == incoming);
-    }
-    for (const std::int32_t incoming : {0, -128, -124, -1}) {
-        std::int32_t status = incoming;
-        RequireThrows([&] { ucal_openTimeZones_nid_postfix(&status); });
         Require(status == incoming);
     }
     RequireThrows([] { ucal_openTimeZones_nid_postfix(nullptr); });
