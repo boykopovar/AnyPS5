@@ -1,5 +1,6 @@
 #include "Optimization/ShaderInfoCollector.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -510,7 +511,7 @@ void CollectOutputs(const IrProgram& program, ShaderStageInputInfo inputInfo, Sh
                         if ((exportInfo.en & (1u << component)) == 0u) {
                             continue;
                         }
-                        const auto output = DecodePositionExportComponent(inputInfo.vertex->paClVsOutCntl, exportInfo.index, component);
+                        const auto output = DecodePositionExportComponent(inputInfo.vertex->paClVsOutCntl, exportInfo.index, component, GcnGuestShaders());
                         if (output.viewport) {
                             AddOutput(info, StageOutputKind::ViewportIndex, 0, 0, "gl_ViewportIndex");
                         }

@@ -12,7 +12,9 @@ let controllerRemaps = [];
 let axisRemaps = [];
 const controllerScopes = ['', ...controllerSlots];
 const scopedSource = (scope, source) => scope ? `${scope}:${source}` : source;
-const controllerButtonSources = controllerScopes.flatMap(scope => sdlControllerButtons.map(button => scopedSource(scope, button)));
+const scopedSources = sources => controllerScopes.flatMap(scope => sources.map(source => scopedSource(scope, source)));
+const controllerButtonSources = scopedSources(sdlControllerButtons);
+const controllerAxisSources = scopedSources(sdlControllerAxes);
 const configurationText = () => serialize(entries, settings, controllerRemaps, axisRemaps);
 const settingValue = name => settings.find(setting => setting.name === name)?.value ?? '';
 const controllerRemapValue = button => controllerRemaps.find(remap => remap.button === button)?.destination ?? '';
@@ -21,7 +23,7 @@ const mappingSnapshot = () => JSON.stringify([
     actions.flatMap(action => entries.filter(entry => entry.action === action)),
     settingDefinitions.map(({name}) => settingValue(name)),
     controllerButtonSources.map(controllerRemapValue),
-    controllerScopes.flatMap(scope => sdlControllerAxes.map(axis => axisRemapValue(scopedSource(scope, axis))))
+    controllerAxisSources.map(axisRemapValue)
 ]);
 const snapshot = () => ({
     mapping: mappingSnapshot(),
@@ -166,7 +168,7 @@ function readDraft() {
             new Set(draft.controllerRemaps.map(({button}) => button)).size !== draft.controllerRemaps.length) return;
         if (draft.axisRemaps === undefined) draft.axisRemaps = [];
         if (!Array.isArray(draft.axisRemaps) || !draft.axisRemaps.every(item => item &&
-            sdlControllerAxes.includes(item.axis) && axisDestinations(item.axis).includes(item.destination)) ||
+            controllerAxisSources.includes(item.axis) && axisDestinations(item.axis).includes(item.destination)) ||
             new Set(draft.axisRemaps.map(({axis}) => axis)).size !== draft.axisRemaps.length) return;
         return {draft, raw};
     } catch {}
