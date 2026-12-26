@@ -716,6 +716,7 @@ public:
     // so a batch is submitted after a bounded amount of work (APS5_BATCH_CAP).
     static std::uint64_t RecordedWorkSinceSubmit();
     static void CountRecordedWork();
+    static bool IdleProbeDue(std::uint64_t step);
     bool NoteGuestWork(VkCommandBuffer commands);
     bool OpenGuestWorkForTest() const;
 

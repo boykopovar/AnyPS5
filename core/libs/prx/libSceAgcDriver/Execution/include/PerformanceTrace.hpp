@@ -71,13 +71,14 @@ inline Allocations AllocationsSince(const Allocations& now, const Allocations& b
 enum class SubmitCause : std::size_t {
     LabelDeadline,
     BatchCap,
+    GpuIdle,
     GuestWait,
     EndOfSubmission,
     OpenWork,
     Other,
 };
 
-inline constexpr std::array<std::string_view, 6> SubmitCauseNames{"label_deadline", "batch_cap", "guest_wait", "end_of_submission", "open_work", "other"};
+inline constexpr std::array<std::string_view, 7> SubmitCauseNames{"label_deadline", "batch_cap", "gpu_idle", "guest_wait", "end_of_submission", "open_work", "other"};
 
 static_assert(SubmitCauseNames.size() == static_cast<std::size_t>(SubmitCause::Other) + 1);
 

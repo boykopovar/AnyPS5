@@ -50,6 +50,7 @@ struct DriverTestAccess {
     static void UseDevice(std::shared_ptr<VulkanDevice> device) { Driver::Get().device = std::move(device); }
     static void Stop() { Driver::Get().stop(); }
     static std::uint64_t BatchCap() { return Driver::batchCap(); }
+    static std::uint64_t BatchIdleCap() { return Driver::batchIdleCap(); }
     static void SubmitDueAfterCommit(VulkanDevice& device) { Driver::Get().submitDueAfterCommit(&device); }
     static void SubmitOpenWork() { Driver::Get().submitOpenWork({}, SubmitCause::Other); }
     static void FlushBetweenPackets() { Driver::Get().flushBetweenPackets(0, 0xc0001000u, false); }
@@ -252,6 +253,19 @@ void FlushAtBatchCap(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     device.WaitIdle();
 }
 
+void GpuIdle(AgcDriver::VulkanDevice& device, const GuestBlock& block, bool packets) {
+    const auto idleCap = DriverTestAccess::BatchIdleCap();
+    Require(idleCap != 0 && idleCap < DriverTestAccess::BatchCap(), "submit causes: the idle cap is not below the batch cap");
+    OpenBatch(device, block);
+    for (std::uint64_t index = 0; index < idleCap; ++index) Recorder::CountRecordedWork();
+    const auto before = PerformanceTrace::SubmitWaits();
+    if (packets) DriverTestAccess::FlushBetweenPackets();
+    else CommitDue(device);
+    Require(Recorder::RecordedWorkSinceSubmit() == 0, "submit causes: an idle GPU did not get the open batch at the idle cap");
+    RequireOne(Since(before), SubmitCause::GpuIdle, packets ? "the idle cap at the flush between packets" : "the idle cap at a commit");
+    device.WaitIdle();
+}
+
 void FlushPastLabelDeadline(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     OpenBatch(device, block);
     const auto before = PerformanceTrace::SubmitWaits();
@@ -319,6 +333,7 @@ int RunDirect() {
         BatchCap(*device, block);
         LabelDeadlineAtBatchCap(*device, block);
         FlushAtBatchCap(*device, block);
+        for (const bool packets : {false, true}) GpuIdle(*device, block, packets);
         FlushPastLabelDeadline(*device, block);
         OpenWorkTakesItsCallersCause(*device, block);
         Untraced(*device, block);

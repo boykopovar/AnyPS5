@@ -497,6 +497,7 @@ private:
     static bool completionsPending();
     static bool reapEachPacket();
     static std::uint64_t batchCap();
+    static std::uint64_t batchIdleCap();
     void recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue);
     bool recordLabelsForPacket(VulkanDevice* localDevice, std::uint32_t queue);
     void recordQueuedLabelsBeforeRead(std::uint32_t queue);

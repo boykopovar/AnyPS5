@@ -119,6 +119,14 @@ std::uint64_t Driver::batchCap() {
     return value;
 }
 
+std::uint64_t Driver::batchIdleCap() {
+    static const std::uint64_t value = [] {
+        const char* text = std::getenv("APS5_BATCH_IDLE_CAP");
+        return text ? std::strtoull(text, nullptr, 10) : 0ull;
+    }();
+    return value;
+}
+
 void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue) {
     auto& deferred = deferredLabels();
     if (deferred.labels.empty()) return;
