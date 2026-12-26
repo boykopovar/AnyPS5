@@ -40,16 +40,7 @@ def unsigned_count(value, name, bits=64, minimum=0):
         raise ValueError(f"{name} must be an unsigned {bits}-bit integer of at least {minimum}")
 
 
-def validate(summary):
-    for key in ("commit", "trace", *CONTEXT):
-        if not isinstance(summary.get(key), str):
-            raise ValueError(f"{key} must be a string")
-    for key in OPTIONAL_STRINGS:
-        if key in summary and not isinstance(summary[key], str):
-            raise ValueError(f"{key} must be a string")
-    for key in OPTIONAL_INTEGERS:
-        if key in summary:
-            unsigned_count(summary[key], key, 32 if key == "cpu_threads" else 64)
+def validate_trace_drops(summary):
     if type(summary.get("trace_dropped")) is not bool:
         raise ValueError("trace_dropped must be a boolean")
     if "trace_dropped_threads" in summary:
@@ -65,6 +56,19 @@ def validate(summary):
                 raise ValueError(f"trace_dropped_threads.{name}.events_lost must be a non-negative integer")
             if not summary["trace_dropped"] and (thread.get("events_lost", 0) or thread.get("totals_full", False)):
                 raise ValueError(f"trace_dropped_threads.{name} disagrees with trace_dropped")
+
+
+def validate(summary):
+    for key in ("commit", "trace", *CONTEXT):
+        if not isinstance(summary.get(key), str):
+            raise ValueError(f"{key} must be a string")
+    for key in OPTIONAL_STRINGS:
+        if key in summary and not isinstance(summary[key], str):
+            raise ValueError(f"{key} must be a string")
+    for key in OPTIONAL_INTEGERS:
+        if key in summary:
+            unsigned_count(summary[key], key, 32 if key == "cpu_threads" else 64)
+    validate_trace_drops(summary)
     if "dirty" not in summary or (summary["dirty"] is not None and type(summary["dirty"]) is not bool):
         raise ValueError("dirty must be a boolean or null")
     env = summary.get("env")
@@ -201,6 +205,13 @@ def phase_per_present(summary, name):
     return total / summary["presents"] if total is not None else None
 
 
+def has_event_loss(summary):
+    threads = summary.get("trace_dropped_threads", {})
+    unbound = summary.get("owned_draw_counts", {}).get("OwnedDraw.unbound", 0)
+    return summary["trace_dropped"] and ((not threads and not unbound) or
+                                         any(thread.get("events_lost", 0) for thread in threads.values()))
+
+
 def compare(baseline, candidate):
     metrics = {f"frame_ms.{key}": delta(baseline["frame_ms"][key], candidate["frame_ms"][key])
                for key in PERCENTILES}
@@ -247,7 +258,7 @@ def compare(baseline, candidate):
         unbound = summary.get("owned_draw_counts", {}).get("OwnedDraw.unbound", 0)
         if unbound:
             notes.append(f"{label}: {unbound} unbound draw counts could not be attributed.")
-        if summary["trace_dropped"] and ((not threads and not unbound) or any(thread.get("events_lost", 0) for thread in threads.values())):
+        if has_event_loss(summary):
             if totals_full:
                 notes.append(f"{label}: trace events were dropped; the event trace is incomplete.")
             else:

@@ -329,16 +329,19 @@ def trace_data(item, data, options, summary):
         item["additional"] = {k: v for k, v in data.items() if k != "traceEvents"}
     quality = item["quality"]
     dropped = summary and summary.get("trace_dropped")
+    lost = trace.losses or dropped and performance.has_event_loss(summary)
     if summary and trace.window_end is not None and not math.isclose(
             summary["window"]["ms"] * 1000, trace.window_end, abs_tol=1):
         quality["warnings"].append("Summary duration disagrees with recorded window end")
         summary = None
     if trace.losses:
         quality["events_lost"] = sum(x[2] for x in trace.losses)
-    if trace.losses or dropped:
+    if lost:
         quality["warnings"].append("Trace events dropped")
         finding(item, "loss", "event_loss", "Dropped events", dict(quality), "high",
                 "Unrecorded work is unknown", "Retry with a shorter capture")
+    elif dropped:
+        quality["warnings"].append("Summary reports incomplete trace data")
     if options.thread:
         trace.select_threads(options.thread)
     end = None
@@ -500,14 +503,19 @@ def analyze_capture(path, options):
                     performance.check_finite_json(record)
                     if "interval_start_s" in record or "interval_end_s" in record:
                         digest.validate_interval(record)
+                        if record.get("trace_dropped"):
+                            performance.validate_trace_drops(record)
                     else:
                         performance.validate(record)
                     records.append(record)
                 if not records:
                     raise ValueError("empty summary")
                 item.update(kind="summary", metadata=records)
-                if any(r.get("trace_dropped") for r in records):
+                dropped = [r for r in records if r.get("trace_dropped")]
+                if any(performance.has_event_loss(r) for r in dropped):
                     item["quality"]["warnings"].append("Summary reports dropped events")
+                elif dropped:
+                    item["quality"]["warnings"].append("Summary reports incomplete trace data")
                 if len(records) == 1:
                     row = records[0]
                     item["performance"] = {"frame_time_" + k + "_ms": row["frame_ms"][k] for k in performance.PERCENTILES}
