@@ -14191,6 +14191,36 @@ void verifyAnisotropicUnnormalizedSampler() {
     require(!scaledFlag(populate(plane, planeDescriptor, implicitOffset, mirroredAnisotropic)), "unnormalized anisotropic samplers: a mirrored implicit-LOD sample with a texel offset was scaled, which applies the offset after the mirror");
 }
 
+void verifyGatheredHalfBorderSampler() {
+    using namespace ShaderRecompiler;
+    ImageResource plane{};
+    plane.resourceClass = ImageResourceClass::Sampled;
+    plane.numericClass = IrTextureNumericClass::Float;
+    plane.dimension = RdnaImageDimension::Dim2D;
+    plane.read = true;
+    const auto clampWord = [&](std::uint32_t uses, std::uint32_t word0) {
+        SamplerResource sampler{};
+        sampler.uses = uses;
+        ShaderInfo info;
+        info.images = {plane};
+        info.samplers = {sampler};
+        info.sampledPairs.push_back({0u, 0u, 0u});
+        info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(plane));
+        ResourceSnapshot snapshot;
+        snapshot.images = {DescriptorValue{{0x00002000u, 0x03800000u, 0x0000c000u, 0x90000facu, 0u, 0u, 0u, 0u}, 8u}};
+        snapshot.samplers = {DescriptorValue{{word0, 0x00fff000u, 0x04000000u, 0u}, 4u}};
+        BindingAllocationResult allocation;
+        allocation.layout.descriptors.push_back({DescriptorBindingForImage(plane), {0u}});
+        allocation.layout.descriptors.push_back({DescriptorBindingKind::Samplers, {0u}});
+        DescriptorBindingBuilder{}.Populate(allocation, info, IrShaderStage::Compute, 0u, snapshot, {});
+        return allocation.bindings.back().guestDescriptor.at(0);
+    };
+    require(clampWord(SamplerUseExplicitLod, 0x124u) == 0x124u, "half border sampler: a sampler that no gather uses was changed");
+    require(clampWord(SamplerUseGather, 0x124u) == 0x136u, "half border sampler: a gather does not keep the border on X and Y");
+    require(clampWord(SamplerUseGather | SamplerUseExplicitLod, 0x124u) == 0x136u, "half border sampler: a sampler shared by a sample and a gather does not keep the border");
+    require(clampWord(SamplerUseGather, 0x114u) == 0x116u && clampWord(SamplerUseGather, 0x0a2u) == 0x0b2u, "half border sampler: a gather changed an axis that is not in mode 4");
+}
+
 void verifyNullVolumeUnnormalizedSampler() {
     using namespace ShaderRecompiler;
     ImageResource volume{};
@@ -18238,6 +18268,7 @@ int main(int argc, char** argv) {
         verifyUnusedUnnormalizedSampler();
         verifyNullVolumeUnnormalizedSampler();
     verifyAnisotropicUnnormalizedSampler();
+        verifyGatheredHalfBorderSampler();
         verifyDsSwizzleFftMode();
         verifyWaveUniformValues();
         verifyTwoLaneUniformValues();

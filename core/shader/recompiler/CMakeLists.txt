@@ -317,6 +317,7 @@ function(add_shader_recompiler target runtimeTarget)
             PipelineSpecialization::WorkgroupOffsetBase
             PipelineSpecialization::WorkgroupOffsetWords
             PixelInput
+            BorderKeepingSamplerWord
             PointFilteredSamplerWord
             SamplerUsesBorderColorTable
             PixelInputBit

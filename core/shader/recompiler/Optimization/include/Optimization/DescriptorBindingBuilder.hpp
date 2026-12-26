@@ -10,12 +10,22 @@
 namespace ShaderRecompiler {
 
 std::uint32_t PointFilteredSamplerWord(std::uint32_t word0, std::uint32_t filter);
+
+constexpr std::uint32_t BorderKeepingSamplerWord(std::uint32_t word0) {
+    if ((word0 & (1u << 15u)) != 0u) return word0;
+    for (const auto shift : {0u, 3u}) {
+        if (((word0 >> shift) & 7u) == 4u) word0 |= 2u << shift;
+    }
+    return word0;
+}
+
 DescriptorKind DescriptorKindForBinding(DescriptorBindingKind kind);
 struct PreparedDescriptorBinding {
     DescriptorBinding descriptor;
     std::vector<std::uint32_t> resources;
     std::vector<bool> identityImageSwizzle;
     std::vector<std::uint32_t> samplerFilterElements;
+    std::vector<std::uint32_t> samplerGatherElements;
     std::vector<bool> inactive;
     std::vector<std::uint64_t> tableSamplerMasks;
     std::size_t writtenBuffers = 0;
