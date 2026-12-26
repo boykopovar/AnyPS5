@@ -841,12 +841,6 @@ static void TestRemoveCredentials() {
     request.url.userEnd = 12;
     request.url.passwordEnd = 17;
     request.platformRequestUpdated = true;
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase17removeCredentialsEv(&request); }));
-    Require(request.platformRequestUpdated);
-    Require(request.url.impl == &credentialed);
-    Require(request.url.bits == 3);
-    Require(request.url.userStart == 8 && request.url.userEnd == 12 && request.url.passwordEnd == 17);
-
     request.url.bits = 2;
     request.platformRequestUpdated = true;
     _ZN7WebCore19ResourceRequestBase17removeCredentialsEv(&request);
@@ -854,6 +848,25 @@ static void TestRemoveCredentials() {
     Require(request.url.impl == &credentialed);
     Require(request.url.userStart == 8 && request.url.userEnd == 12 && request.url.passwordEnd == 17);
     request.url.bits = 3;
+
+    for (const auto& [userStart, passwordEnd, hostEnd] : {std::array<unsigned, 3>{8, 100, 24}, {8, 100, 100}, {30, 31, 24}, {8, 25, 24}}) {
+        request.url.userStart = userStart;
+        request.url.passwordEnd = passwordEnd;
+        request.url.hostEnd = hostEnd;
+        request.platformRequestUpdated = true;
+        Require(Throws([&] { _ZN7WebCore19ResourceRequestBase17removeCredentialsEv(&request); }));
+        Require(request.platformRequestUpdated && request.url.impl == &credentialed && credentialed.refCount == 6);
+    }
+    request.url.userStart = 8;
+    request.url.passwordEnd = 17;
+    request.url.hostEnd = 24;
+
+    request.platformRequestUpdated = true;
+    _ZN7WebCore19ResourceRequestBase17removeCredentialsEv(&request);
+    Require(!request.platformRequestUpdated);
+    Require(TextOf(request.url.impl) == "https://a.test/path");
+    Require(request.url.userStart == 8 && request.url.userEnd == 8 && request.url.passwordEnd == 8);
+    Require(credentialed.refCount == 4);
 
     request.resourceRequestUpdated = false;
     Require(Throws([&] { _ZN7WebCore19ResourceRequestBase17removeCredentialsEv(&request); }));
@@ -870,12 +883,40 @@ static void TestSetExistingHTTPReferrer() {
     _ZN7WebCore19ResourceRequestBase37setExistingHTTPReferrerToOriginStringEv(&request);
     Require(request.platformRequestUpdated);
 
+    const std::pair<const char*, const char*> cases[] = {
+        {"https://x.test/page?q#f", "https://x.test/"},
+        {"HTTPS://user:pw@X.Test:443/page", "https://x.test/"},
+        {"http://x.test:80/", "http://x.test/"},
+        {"https://x.test:8443/a/b", "https://x.test:8443/"},
+        {"ws://x.test:443/", "ws://x.test:443/"},
+        {"file:///tmp/page.html", "file:///"},
+        {"about:blank", "<null>"},
+        {"data:text/plain,x", "<null>"},
+        {"not a url", "<null>"},
+        {"", "<null>"},
+    };
+    for (const auto& [input, expected] : cases) {
+        auto source = Make(input);
+        String sourceText(&source);
+        source.refCount += 2;
+        _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&request, HTTPHeaderName::Referer, &sourceText);
+        request.platformRequestUpdated = true;
+        _ZN7WebCore19ResourceRequestBase37setExistingHTTPReferrerToOriginStringEv(&request);
+        Require(!request.platformRequestUpdated);
+        Require(_ZNK7WebCore19ResourceRequestBase18hasHTTPHeaderFieldENS_14HTTPHeaderNameE(&request, HTTPHeaderName::Referer));
+        Require(Text(_ZNK7WebCore19ResourceRequestBase12httpReferrerEv(&request)) == expected);
+        Require(source.refCount == 4);
+    }
+
     auto referrer = Make("https://x.test/page");
     String referrerText(&referrer);
     referrer.refCount += 2;
-    _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&request, HTTPHeaderName::Referer, &referrerText);
-    request.platformRequestUpdated = true;
+    auto blob = Make("blob:https://x.test/id");
+    String blobText(&blob);
+    blob.refCount += 2;
+    _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&request, HTTPHeaderName::Referer, &blobText);
     Require(Throws([&] { _ZN7WebCore19ResourceRequestBase37setExistingHTTPReferrerToOriginStringEv(&request); }));
+    Require(TextOf(_ZNK7WebCore19ResourceRequestBase12httpReferrerEv(&request).impl) == "blob:https://x.test/id");
 
     _ZN7WebCore19ResourceRequestBase17clearHTTPReferrerEv(&request);
     request.platformRequestUpdated = true;
