@@ -1298,6 +1298,9 @@ if(BUILD_TESTING)
         add_test(NAME title_run_identity COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_title_run_identity.py)
         set_tests_properties(title_run_identity PROPERTIES TIMEOUT 30)
+        add_test(NAME title_run_summary_provenance COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_title_run_summary_provenance.py)
+        set_tests_properties(title_run_summary_provenance PROPERTIES TIMEOUT 30)
         add_test(NAME performance_compare COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_performance_compare.py)
         set_tests_properties(performance_compare PROPERTIES TIMEOUT 20)
@@ -1323,9 +1326,16 @@ if(BUILD_TESTING)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_replay_compare.py --shard ${shard}/3)
             set_tests_properties(${frame_replay_compare_test_name} PROPERTIES TIMEOUT 30)
         endforeach()
-        add_test(NAME title_run COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_title_run.py)
-        set_tests_properties(title_run PROPERTIES TIMEOUT 60)
+        foreach(shard RANGE 0 3)
+            if(shard EQUAL 0)
+                set(title_run_test_name title_run)
+            else()
+                set(title_run_test_name title_run_shard_${shard})
+            endif()
+            add_test(NAME ${title_run_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_title_run.py --shard ${shard}/4)
+            set_tests_properties(${title_run_test_name} PROPERTIES TIMEOUT 30)
+        endforeach()
         foreach(performance_capture_class WindowParsing CaptureEnvironment CompletedCapture InvalidSummaries InvalidTraces BoundsAndLinks LossEvidence)
             add_test(NAME performance_capture_${performance_capture_class} COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_performance_capture.py ${performance_capture_class})
