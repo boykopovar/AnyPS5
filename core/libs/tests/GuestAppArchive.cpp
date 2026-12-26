@@ -16,6 +16,9 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -68,6 +71,27 @@ std::map<std::string, std::vector<char>> Contents() {
     };
 }
 
+#ifdef _WIN32
+void CheckArchiveAlias(const std::filesystem::path& root, std::uint32_t handle) {
+    for (const auto convert : {GetShortPathNameW, GetLongPathNameW}) {
+        const auto size = convert(root.c_str(), nullptr, 0);
+        Require(size != 0, "could not measure the archive root alias");
+        std::wstring name(size, L' ');
+        const auto length = convert(root.c_str(), name.data(), size);
+        Require(length != 0 && length < size, "could not read the archive root alias");
+        name.resize(length);
+        const std::filesystem::path alias(name);
+        AppArchiveNode node{};
+        Require(AppArchiveLookup_nid_no_patch(alias / "app0/Data/Big.bin", &node) && node.Handle == handle,
+            "a Windows alias of the archive root lost the archived file");
+        Require(!AppArchiveLookup_nid_no_patch(alias / "app0x/Data/Big.bin", &node),
+            "an alias of a sibling was treated as the archive root");
+        Require(!AppArchiveLookup_nid_no_patch(alias.parent_path() / "other" / "app0/Data/Big.bin", &node),
+            "a different directory with the same app0 suffix was treated as the archive root");
+    }
+}
+#endif
+
 void Present(const std::filesystem::path& root) {
     AppArchiveFixture::WriteArchive(root / "app0.zar", Contents(), {"Data/Unused"});
     { std::ofstream eboot(root / "app0" / "eboot.bin"); eboot << "elf"; }
@@ -76,6 +100,9 @@ void Present(const std::filesystem::path& root) {
     AppArchiveNode node{};
     Require(Lookup("/app0/data/BIG.BIN", node) && !node.Directory && node.Size == BigSize, "a file was not found case-insensitively with its size");
     const auto big = node.Handle;
+#ifdef _WIN32
+    CheckArchiveAlias(root, big);
+#endif
     Require(Lookup("/APP0/Data/Empty.txt", node) && !node.Directory && node.Size == 0, "an empty file was not found");
     Require(Lookup("/app0/Data", node) && node.Directory, "a directory was not found");
     const auto data = node.Handle;

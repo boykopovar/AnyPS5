@@ -15,6 +15,15 @@
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -60,11 +69,45 @@ Archive& Opened() {
     return archive;
 }
 
+#ifdef _WIN32
+std::wstring LongDirectoryName(const std::filesystem::path& directory) {
+    const auto size = GetLongPathNameW(directory.c_str(), nullptr, 0);
+    if (size == 0) return {};
+    std::wstring name(size, L' ');
+    const auto length = GetLongPathNameW(directory.c_str(), name.data(), size);
+    if (length == 0 || length >= size) return {};
+    name.resize(length);
+    return name;
+}
+
+bool ArchiveRootAlias(const std::filesystem::path& app0, const std::filesystem::path& normal, std::filesystem::path::iterator& part) {
+    if (!normal.is_absolute()) return false;
+    auto next = normal.begin();
+    std::filesystem::path candidate;
+    for (auto component = app0.begin(); component != app0.end(); ++component) {
+        if (next == normal.end()) return false;
+        candidate /= *next++;
+    }
+    if (!SameComponent(candidate.filename().generic_string(), app0.filename().generic_string())) return false;
+    const auto root = LongDirectoryName(app0.parent_path());
+    const auto other = LongDirectoryName(candidate.parent_path());
+    if (root.empty() || other.empty() || CompareStringOrdinal(root.c_str(), -1, other.c_str(), -1, TRUE) != CSTR_EQUAL) return false;
+    part = next;
+    return true;
+}
+#endif
+
 bool ArchiveRelative(const Archive& archive, const std::filesystem::path& hostPath, std::string& relative) {
     const auto normal = hostPath.lexically_normal();
     auto part = normal.begin();
     for (const auto& component : archive.app0) {
-        if (part == normal.end() || !SameComponent(part->generic_string(), component.generic_string())) return false;
+        if (part == normal.end()) return false;
+        if (!SameComponent(part->generic_string(), component.generic_string())) {
+#ifdef _WIN32
+            if (ArchiveRootAlias(archive.app0, normal, part)) break;
+#endif
+            return false;
+        }
         ++part;
     }
     relative.clear();
@@ -88,14 +131,14 @@ bool LookUpMember(const Archive& archive, const std::string& relative, AppArchiv
     return true;
 }
 
-struct OpenFile {
+struct OpenArchiveFile {
     AppArchiveNode node;
     std::uint64_t position = 0;
     std::mutex mutex;
     std::mutex lockMutex;
     int lock = 0;
 
-    ~OpenFile() {
+    ~OpenArchiveFile() {
         if (lock != 0) AppArchiveLock_nid_no_patch(node.Handle, &lock, 8);
     }
 };
@@ -110,10 +153,10 @@ std::condition_variable g_lockChanged;
 std::map<std::uint32_t, LockHolders> g_locks;
 
 std::mutex g_descriptorMutex;
-std::map<int, std::shared_ptr<OpenFile>> g_descriptors;
+std::map<int, std::shared_ptr<OpenArchiveFile>> g_descriptors;
 std::map<int, AppArchiveNode> g_materializedDescriptors;
 
-std::shared_ptr<OpenFile> Attached(int descriptor) {
+std::shared_ptr<OpenArchiveFile> Attached(int descriptor) {
     std::lock_guard lock(g_descriptorMutex);
     const auto found = g_descriptors.find(descriptor);
     return found == g_descriptors.end() ? nullptr : found->second;
@@ -254,7 +297,7 @@ bool AppArchiveHasFilePrefix_nid_no_patch(const std::filesystem::path& directory
 
 void AppArchiveAttach_nid_no_patch(int descriptor, const AppArchiveNode& node) {
     if (node.Directory) throw std::invalid_argument("AppArchiveAttach: descriptor " + std::to_string(descriptor) + " cannot hold an app0.zar directory");
-    auto file = std::make_shared<OpenFile>();
+    auto file = std::make_shared<OpenArchiveFile>();
     file->node = node;
     std::lock_guard lock(g_descriptorMutex);
     g_descriptors[descriptor] = std::move(file);
