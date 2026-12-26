@@ -10,6 +10,15 @@ void ApplyIntPropertyValue(void* object, std::int32_t property, std::int32_t val
 }
 
 extern "C" {
+
+void APS5_VABI _ZN6icu_6811ReplaceableC2ERKS0__nid_postfix(void* self, const void*);
+void APS5_VABI _ZN6icu_6811ReplaceableD0Ev_nid_postfix(void* self);
+void APS5_VABI _ZN6icu_6811ReplaceableD1Ev_nid_postfix(void* self);
+void APS5_VABI _ZN6icu_6811ReplaceableD2Ev_nid_postfix(void*);
+std::int8_t APS5_VABI _ZNK6icu_6811Replaceable11hasMetaDataEv_nid_postfix(const void*);
+void* APS5_VABI _ZNK6icu_6811Replaceable5cloneEv_nid_postfix(const void*);
+char16_t APS5_VABI _ZNK6icu_6811Replaceable6charAtEi_nid_postfix(const void* self, std::int32_t offset);
+std::int32_t APS5_VABI _ZNK6icu_6811Replaceable8char32AtEi_nid_postfix(const void* self, std::int32_t offset);
 void APS5_VABI _ZN6icu_6810UnicodeSetC1Ev_nid_postfix(void*);
 void APS5_VABI _ZN6icu_6810UnicodeSetC2Ev_nid_postfix(void*);
 void APS5_VABI _ZN6icu_6810UnicodeSetC1Eii_nid_postfix(void*, std::int32_t, std::int32_t);
