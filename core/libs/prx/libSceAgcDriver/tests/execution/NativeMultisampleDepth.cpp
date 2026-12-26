@@ -3663,6 +3663,110 @@ void CheckClearSupersedesPlaneWrites(Context context, std::uint32_t fragments, b
     std::printf("Native depth samples=%u: a %s write to the depth plane before a full HTILE clear is superseded by it, and one after it still refuses\n", fragments, queued ? "queued" : "landed");
 }
 
+void CheckClearDispatchSupersedesPlaneWrites(Context context, std::uint32_t fragments, bool queued) {
+    const VkExtent2D extent{5u, 3u};
+    const auto bytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, fragments));
+    TargetMemory memory(bytes), metadata(65536u);
+    const auto metadataBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::memset(metadata.Data(), 0, metadataBytes);
+    DepthTarget target{memory.Address(), 0u, extent, VK_FORMAT_D32_SFLOAT, 0.0f, 0u, metadata.Address(), false, fragments};
+    target.depthSwizzle = 24u;
+    target.iterate256 = target.htilePipeAligned = true;
+    target.htileDepthOnly = true;
+    Recorder recorder(context);
+    recorder.Activate();
+    struct Cleanup {
+        Recorder& recorder;
+        Context context;
+        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); }
+    } cleanup{recorder, context};
+    DepthSurfaceView(context, target);
+    const auto words = DepthSampleWords(target);
+    Require(CachedSampledTexture(context, words) != nullptr, "native depth for the superseded clear-dispatch plane write check was not imported");
+    QueueTargetByteWrite(context, recorder, target.address, std::byte{0x3f});
+    if (!queued) recorder.Sync();
+    Require(NoteHtileDepthClear(target.htileAddress, metadataBytes, metadataBytes), "a full HTILE clear dispatch was not a completion candidate");
+    ArmHtileDepthClear(target.htileAddress, metadataBytes);
+    AgcDriver::GuestMemory::StoreOwnBytes(target.htileAddress, metadataBytes, [&] { std::memset(metadata.Data(), 0, metadataBytes); });
+    Require(CachedSampledTexture(context, words) != nullptr, "native depth after a full HTILE clear dispatch was not sampled");
+    QueueTargetByteWrite(context, recorder, target.address + 4u, std::byte{0x40});
+    recorder.Sync();
+    TargetRefuses([&] { CachedSampledTexture(context, words); }, "writes over native multisample depth are not implemented");
+    std::printf("Native depth samples=%u: a %s write to the depth plane before a full HTILE clear dispatch is superseded by it, and one after it still refuses\n", fragments, queued ? "queued" : "landed");
+}
+
+#ifndef _WIN32
+void CheckClearOverReleasedDepthPlane(Context context, std::uint32_t fragments) {
+    const VkExtent2D extent{129u, 3u};
+    const auto depthBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, fragments));
+    const auto stencilBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 1u, fragments));
+    const auto metadataBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    for (const bool middle : {false, true}) {
+        TargetMemory memory(depthBytes, true), stencil(stencilBytes, true), metadata(65536u, true);
+        std::memset(stencil.Data(), 0x5a, stencilBytes);
+        const std::uint32_t htileWord = 0xfffffff0u;
+        for (std::size_t offset = 0u; offset < metadataBytes; offset += 4u) std::memcpy(metadata.Data() + offset, &htileWord, 4u);
+        DepthTarget target{memory.Address(), stencil.Address(), extent, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0x5au, metadata.Address(), false, fragments};
+        target.depthSwizzle = 24u;
+        target.pipeBankXor = fragments == 2u ? 0u : 0x8c00u;
+        target.iterate256 = fragments != 8u;
+        target.htilePipeAligned = true;
+        target.htileDepthOnly = true;
+        Recorder recorder(context);
+        recorder.Activate();
+        struct Cleanup {
+            Recorder& recorder;
+            Context context;
+            ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); ClearMultisampleTargets(context.device); }
+        } cleanup{recorder, context};
+        DepthSurfaceView(context, target);
+        const auto words = DepthSampleWords(target);
+        Require(CachedSampledTexture(context, words) != nullptr, "native depth for the released depth plane clear check was not imported");
+        const auto unmapOffset = middle ? ((depthBytes / 2u) & ~std::size_t{4095u}) : 0u;
+        const auto unmapBytes = middle ? std::size_t{4096u} : depthBytes;
+        struct Restore {
+            void* pointer;
+            std::size_t bytes;
+            ~Restore() {
+#ifdef _WIN32
+                DWORD previous = 0u;
+                VirtualProtect(pointer, bytes, PAGE_READWRITE, &previous);
+#else
+                mprotect(pointer, bytes, PROT_READ | PROT_WRITE);
+#endif
+                GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(pointer, bytes);
+            }
+        } restore{memory.Data() + unmapOffset, unmapBytes};
+        Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(memory.Data() + unmapOffset, unmapBytes), "cannot release the native depth plane watch");
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Unmap(memory.Data() + unmapOffset, unmapBytes, [&](const void* pointer, std::size_t bytes, const void*, bool) {
+#ifdef _WIN32
+                DWORD previous = 0u;
+                Require(VirtualProtect(const_cast<void*>(pointer), bytes, PAGE_NOACCESS, &previous) != 0, "cannot release the native depth plane pages");
+#else
+                Require(mprotect(const_cast<void*>(pointer), bytes, PROT_NONE) == 0, "cannot release the native depth plane pages");
+#endif
+            });
+        }
+        RetireUnmappedDepth_nid_no_patch(memory.Address() + unmapOffset, unmapBytes);
+        Require(!AgcDriver::GuestMemory::Watched(memory.Address() + unmapOffset, unmapBytes) && !AgcDriver::GuestMemory::Accessible(memory.Data() + unmapOffset, unmapBytes), "released depth plane fixture is still watched or accessible");
+        Require(DepthSurfaceAt(target.address), "releasing part of the depth plane retired the whole native depth owner");
+        NoteDepthSurfaceWrite(context, target);
+        NoteDepthMetadataFill(target.htileAddress, metadataBytes, htileWord);
+        AgcDriver::GuestMemory::StoreOwnBytes(target.htileAddress, metadataBytes, [&] { for (std::size_t offset = 0u; offset < metadataBytes; offset += 4u) std::memcpy(metadata.Data() + offset, &htileWord, 4u); });
+        const auto clearedTexture = CachedSampledTexture(context, words);
+        Require(clearedTexture != nullptr, "native depth with a released depth plane and a clear was not sampled");
+        for (const auto& texel : FetchTexels(context, *clearedTexture, extent, fragments)) Require(texel[0] == std::bit_cast<std::uint32_t>(1.0f), "native depth with a released depth plane did not take the new HTILE clear value");
+        if (middle) {
+            *reinterpret_cast<volatile std::byte*>(memory.Data() + depthBytes - 1u) = std::byte{0x3f};
+            TargetRefuses([&] { CachedSampledTexture(context, words); }, "writes over native multisample depth are not implemented");
+        }
+        std::printf("Native depth samples=%u: a %s released depth plane keeps its host capture, clear value and remaining-page write refusal\n", fragments, middle ? "partly" : "fully");
+    }
+}
+#endif
+
 void CheckInitialOwner(Context context, VkFormat format, std::uint32_t samples, bool one, bool depthOnly) {
     constexpr VkExtent2D extent{5u, 3u};
     const auto bytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, format == VK_FORMAT_D16_UNORM ? 2u : 4u, samples));
@@ -7754,10 +7858,29 @@ int main(int argc, char** argv) {
             for (const auto samples : {2u, 4u, 8u}) {
                 if (!DepthSupported(context, VK_FORMAT_D32_SFLOAT, samples)) continue;
                 for (const bool queued : {true, false}) CheckClearSupersedesPlaneWrites(context, samples, queued);
+                for (const bool queued : {true, false}) CheckClearDispatchSupersedesPlaneWrites(context, samples, queued);
                 ++checked;
             }
             Require(checked != 0u, "no sampled multisampled D32 depth for the superseded plane write check");
             return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--released-depth-plane-clear") {
+#ifdef _WIN32
+            std::puts("skipped, the released depth plane fixture needs an unwatched host range, and host imports are compared here, not write-watched");
+            return VulkanTestSkipped;
+#else
+            TextureDetiler detiler(context);
+            auto publishing = context;
+            publishing.detiler = &detiler;
+            std::uint32_t checked = 0u;
+            for (const auto samples : {2u, 4u, 8u}) {
+                if (!DepthSupported(publishing, VK_FORMAT_D32_SFLOAT_S8_UINT, samples)) continue;
+                CheckClearOverReleasedDepthPlane(publishing, samples);
+                ++checked;
+            }
+            Require(checked != 0u, "no sampled multisampled D32S8 depth for the released depth plane clear check");
+            return 0;
+#endif
         }
         if (argc == 2 && std::string_view(argv[1]) == "--expand-gate") {
             const auto supported = [&](std::uint32_t samples, bool stencilPlane) { return DepthSupported(context, stencilPlane ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT, samples) && (!stencilPlane || (context.limits.framebufferStencilSampleCounts & samples) != 0u); };
