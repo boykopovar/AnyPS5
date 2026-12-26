@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <string>
 #include <utility>
 #include "NpUniversalDataSystem.hpp"
@@ -81,9 +82,10 @@ bool PublicObjectIsLive(const void* target) {
 
 namespace {
 
-int checkTarget(const NpUniversalDataSystemEventPropertyObject* object, const char* key) {
+int checkTarget(const NpUniversalDataSystemEventPropertyObject* object, const char* key, std::string& name) {
     if (object == nullptr || !Uds::PublicObjectIsLive(object)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_OBJECT;
-    if (key == nullptr || key[0] == '\0') return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_KEY;
+    if (const int error = Uds::CopyText(key, name, SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_KEY); error != 0) return error;
+    if (name.empty()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_KEY;
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
@@ -116,9 +118,12 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyObjectSetString(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
-    if (const int error = checkTarget(object, key); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
-    if (value == nullptr) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_VALUE;
-    object->Set(key, std::string(value));
+    std::string name;
+    if (const int error = checkTarget(object, key, name); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    key = name.c_str();
+    std::string text;
+    if (const int error = Uds::CopyText(value, text, SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_VALUE); error != 0) return error;
+    object->Set(key, std::move(text));
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
@@ -127,7 +132,9 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyObjectSetInt32(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
-    if (const int error = checkTarget(object, key); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    std::string name;
+    if (const int error = checkTarget(object, key, name); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    key = name.c_str();
     object->Set(key, value);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
@@ -137,7 +144,9 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyObjectSetUInt32(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
-    if (const int error = checkTarget(object, key); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    std::string name;
+    if (const int error = checkTarget(object, key, name); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    key = name.c_str();
     object->Set(key, value);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
@@ -147,7 +156,9 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyObjectSetInt64(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
-    if (const int error = checkTarget(object, key); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    std::string name;
+    if (const int error = checkTarget(object, key, name); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    key = name.c_str();
     object->Set(key, value);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
@@ -157,7 +168,9 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyObjectSetUInt64(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
-    if (const int error = checkTarget(object, key); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    std::string name;
+    if (const int error = checkTarget(object, key, name); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    key = name.c_str();
     object->Set(key, value);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
@@ -167,7 +180,9 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyObjectSetFloat32(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
-    if (const int error = checkTarget(object, key); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    std::string name;
+    if (const int error = checkTarget(object, key, name); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    key = name.c_str();
     object->Set(key, value);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
@@ -177,7 +192,9 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyObjectSetFloat64(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
-    if (const int error = checkTarget(object, key); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    std::string name;
+    if (const int error = checkTarget(object, key, name); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    key = name.c_str();
     object->Set(key, value);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
@@ -187,7 +204,9 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyObjectSetBool(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
-    if (const int error = checkTarget(object, key); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    std::string name;
+    if (const int error = checkTarget(object, key, name); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    key = name.c_str();
     object->Set(key, value);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
@@ -197,10 +216,19 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyObjectSetBinary(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
-    if (const int error = checkTarget(object, key); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    std::string name;
+    if (const int error = checkTarget(object, key, name); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    key = name.c_str();
     if (value == nullptr) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_VALUE;
-    const auto* bytes = static_cast<const std::uint8_t*>(value);
-    object->Set(key, Uds::Binary(bytes, bytes + value_size));
+    Uds::Binary bytes;
+    if (value_size > bytes.max_size()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_OUT_OF_MEMORY;
+    try {
+        bytes.resize(value_size);
+    } catch (const std::bad_alloc&) {
+        return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_OUT_OF_MEMORY;
+    }
+    if (!GuestCopyIn_nid_no_patch(bytes.data(), value, value_size)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_VALUE;
+    object->Set(key, std::move(bytes));
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
@@ -212,7 +240,9 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyObjectSetObject(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
-    if (const int error = checkTarget(object, key); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    std::string name;
+    if (const int error = checkTarget(object, key, name); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    key = name.c_str();
     if (value != nullptr && !Uds::PublicObjectIsLive(value)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_OBJECT;
     auto child = std::make_shared<NpUniversalDataSystemEventPropertyObject>(value != nullptr ? value->Clone() : NpUniversalDataSystemEventPropertyObject{});
     if (value_ptr != nullptr) {
@@ -232,7 +262,9 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyObjectSetArray(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
-    if (const int error = checkTarget(object, key); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    std::string name;
+    if (const int error = checkTarget(object, key, name); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    key = name.c_str();
     if (value != nullptr && !Uds::PublicArrayIsLive(value)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_ARRAY;
     auto child = std::make_shared<NpUniversalDataSystemEventPropertyArray>(value != nullptr ? value->Clone() : NpUniversalDataSystemEventPropertyArray{});
     if (value_ptr != nullptr) {
