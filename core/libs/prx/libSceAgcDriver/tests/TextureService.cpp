@@ -1546,7 +1546,6 @@ void retryTests(const Device& device) {
 }
 
 void transactionalRetirementTests(const Device& device) {
-    namespace Abi = ShaderRecompiler::DeviceImageTableAbi;
     Fixture fixture(device, 64u, 64u);
     Recorder recorder(fixture.context, device.Timeline());
     recorder.Activate();
@@ -1555,23 +1554,32 @@ void transactionalRetirementTests(const Device& device) {
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
     constexpr std::uint32_t Window = 10u;
     std::uint32_t salt = 100000u;
+    const std::array<std::uint32_t, 4> runtimeSampler{0x11u, 0x22u, 0x33u, 0x44u};
+    const auto lateRecord = 2u * Table::ProbeSteps;
+    const auto keyOf = [&](std::uint32_t record) {
+        if (record != lateRecord) return fixture.Key(record);
+        const auto words = Descriptor(fixture.records[record].image, fixture.records[record].mode, fixture.records[record].salt);
+        return Abi::MakeKey(words, InterfaceId, Abi::TableSamplerClass, runtimeSampler);
+    };
     const auto steer = [&](std::uint32_t record, std::uint32_t home) {
         do {
             fixture.records[record].salt = salt++;
-        } while ((Abi::Hash(fixture.Key(record)) & 63u) != home);
+        } while ((Table::Hash(keyOf(record)) & 63u) != home);
         fixture.write(record, false);
     };
-    for (std::uint32_t record = 0u; record < Abi::ProbeSteps; ++record) steer(record, 40u);
-    for (std::uint32_t record = Abi::ProbeSteps; record <= 2u * Abi::ProbeSteps; ++record) steer(record, Window);
+    fixture.resolver->dcc.insert(fixture.records[lateRecord].image);
+    for (std::uint32_t record = 0u; record < Table::ProbeSteps; ++record) steer(record, 40u);
+    for (std::uint32_t record = Table::ProbeSteps; record <= 2u * Table::ProbeSteps; ++record) steer(record, Window);
 
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
-    const std::array<std::uint64_t, 1> outside{service.Register(fixture.Registration(0u, Abi::ProbeSteps))};
-    const std::array<std::uint64_t, 1> window{service.Register(fixture.Registration(Abi::ProbeSteps, Abi::ProbeSteps))};
-    const auto lateRecord = 2u * Abi::ProbeSteps;
+    const std::array<std::uint64_t, 1> outside{service.Register(fixture.Registration(0u, Table::ProbeSteps))};
+    const std::array<std::uint64_t, 1> window{service.Register(fixture.Registration(Table::ProbeSteps, Table::ProbeSteps))};
     service.Serve(outside, recorder);
     Advance(recorder);
     service.Serve(window, recorder);
     std::fill_n(reinterpret_cast<std::uint32_t*>(fixture.indices->Bytes().data()), Fixture::Records, lateRecord);
+    fixture.samplerClass = Abi::TableSamplerClass;
+    fixture.samplerWords = runtimeSampler;
     fixture.Dispatch(recorder, 0x980u);
     recorder.Sync();
 
@@ -1591,12 +1599,13 @@ void transactionalRetirementTests(const Device& device) {
         Require(after.entries == before.entries && after.evicted == before.evicted && after.retired == before.retired &&
             tableAfter.entries == published.entries && tableAfter.retired == published.retired &&
             fixture.table->Heap().PendingReleases() == releases && after.queued == 1u, "failed admission retired existing keys or descriptor slots");
+        Require(after.tableSamplerKeys == 0u && after.perUseKeys == 0u, "failed admission left its key among the keys with table sampler words or the per-use keys");
         for (std::uint32_t record = 0u; record < lateRecord; ++record) {
             const auto key = fixture.Key(record);
             Require(service.Find(key) == residents[record] && fixture.table->Find(key) == residents[record],
                 "failed admission lost or changed a resident key");
         }
-        Require(!service.Find(fixture.Key(lateRecord)).has_value(), "a key whose window holds only served keys entered the table");
+        Require(!service.Find(keyOf(lateRecord)).has_value(), "a key whose window holds only served keys entered the table");
     }
     std::vector<std::weak_ptr<void>> owners;
     owners.reserve(lateRecord);
@@ -1605,9 +1614,10 @@ void transactionalRetirementTests(const Device& device) {
         Require(!owners.back().expired(), "the resident key did not hold its fixture owner");
     }
     Advance(recorder);
-    const std::array<std::uint64_t, 1> retry{service.Register(fixture.Registration(lateRecord, 1u))};
+    const std::array<std::uint64_t, 1> retry{service.Register({fixture.Address(lateRecord), 1u, 32u, {BindlessUse{InterfaceId, Abi::TableSamplerClass, {}}}})};
     service.Serve(retry, recorder);
-    Require(service.Find(fixture.Key(lateRecord)).has_value(), "admission did not retry after dropping the protection");
+    Require(service.Find(keyOf(lateRecord)).has_value(), "admission did not retry after dropping the protection");
+    Require(service.Totals().tableSamplerKeys == 2u && service.Totals().perUseKeys == 2u, "an admitted key is missing among the keys with table sampler words or the per-use keys");
     std::size_t victims = 0u;
     for (std::uint32_t record = 0u; record < lateRecord; ++record) {
         if (!service.Find(fixture.Key(record)).has_value()) ++victims;
@@ -1626,6 +1636,15 @@ void transactionalRetirementTests(const Device& device) {
         if (!service.Find(fixture.Key(record)).has_value())
             Require(!owners[record].expired(), "discarding the eviction batch released a submitted texture owner");
     }
+    recorder.Sync();
+    fixture.resolver->producer = fixture.resolver->Surface(fixture.records[lateRecord].image);
+    service.Serve(retry, recorder);
+    const auto blocked = service.Find(keyOf(lateRecord));
+    Require(blocked.has_value() && blocked->fault != 0u, "a pending producer was missed for a key admitted by retiring others");
+    fixture.resolver->producer.reset();
+    service.Serve(retry, recorder);
+    const auto recovered = service.Find(keyOf(lateRecord));
+    Require(recovered.has_value() && recovered->fault == 0u && recovered->slot != 0u, "a key admitted by retiring others stayed refused after its producer cleared");
     recorder.Sync();
 }
 
@@ -3116,14 +3135,22 @@ void stateConsistencyTests(const Device& device) {
         std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
         constexpr std::uint32_t Filled = 32u;
         const std::array fill{service.Register(fixture.Registration(0u, Filled))};
-        const std::array served{service.Register(fixture.Registration(Filled, 1u))};
+        const std::array served{service.Register({fixture.Address(Filled), 1u, 32u, {BindlessUse{InterfaceId, Abi::TableSamplerClass, {}}}})};
+        fixture.resolver->dcc.insert(fixture.records[Filled].image);
+        std::vector<Table::Key> admitted;
+        const auto requireIndexed = [&] {
+            const auto resident = static_cast<std::uint64_t>(std::ranges::count_if(admitted, [&](const Table::Key& key) { return service.Find(key).has_value(); }));
+            const auto counts = service.Totals();
+            Require(counts.tableSamplerKeys == resident && counts.perUseKeys == resident, "the keys with table sampler words or the per-use keys do not match the entries after a failure");
+        };
         unsigned committed = 0u;
         for (int attempt = 0; attempt < 512; ++attempt) {
             service.Serve(fill, recorder);
             Advance(recorder);
             fixture.records[Filled].salt = 500000u + static_cast<std::uint32_t>(attempt);
             fixture.write(Filled, true);
-            const auto key = fixture.Key(Filled);
+            const auto key = Abi::MakeKey(Descriptor(fixture.records[Filled].image, fixture.records[Filled].mode, fixture.records[Filled].salt), InterfaceId, Abi::TableSamplerClass);
+            admitted.push_back(key);
             const auto evicted = service.Totals().evicted;
             fixture.resolver->failAllocation = attempt;
             bool threw = false;
@@ -3134,6 +3161,7 @@ void stateConsistencyTests(const Device& device) {
             }
             SetAllocationFailureCountdown_nid_no_patch(-1);
             fixture.resolver->failAllocation = -1;
+            requireIndexed();
             const auto published = fixture.table->Find(key);
             Require(service.Find(key) == published, "a failed victim retirement left the admitted key in the key table without a host entry");
             if (threw && published.has_value() && service.Totals().evicted != evicted) ++committed;
@@ -3141,6 +3169,7 @@ void stateConsistencyTests(const Device& device) {
             const auto retried = service.Find(key);
             Require(retried.has_value() && retried == fixture.table->Find(key) && retried->fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, retried->slot), "a key whose eviction failed after the key table committed it was not installed");
             for (std::uint32_t record = 0; record < Filled; ++record) Require(service.Find(fixture.Key(record)) == fixture.table->Find(fixture.Key(record)), "a victim the key table dropped kept its host entry after the next serve");
+            requireIndexed();
             Advance(recorder);
             recorder.Sync();
         }

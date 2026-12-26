@@ -165,6 +165,8 @@ public:
         std::uint64_t entries = 0;
         std::uint64_t imageSlots = 0;
         std::uint64_t samplerSlots = 0;
+        std::uint64_t tableSamplerKeys = 0;
+        std::uint64_t perUseKeys = 0;
         std::uint64_t pinnedBytes = 0;
         std::uint64_t budgetBytes = 0;
         std::uint64_t tables = 0;

@@ -1878,6 +1878,8 @@ TextureService::Counts TextureService::Totals() const {
     counts.entries = entries.size();
     counts.imageSlots = imageSlots.size();
     counts.samplerSlots = samplerSlots.size();
+    counts.tableSamplerKeys = tableSamplerKeys.size();
+    counts.perUseKeys = perUseKeys.size();
     counts.pinnedBytes = pinnedBytes;
     counts.budgetBytes = budgetBytes;
     hostBytes(counts);
