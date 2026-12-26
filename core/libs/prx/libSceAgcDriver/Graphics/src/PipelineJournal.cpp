@@ -1637,6 +1637,7 @@ State CanonicalPipelineState(const State& state) {
     canonical.stages.fragmentWaveSize = state.stages.fragmentWaveSize;
     canonical.meshLayerBase = state.meshLayerBase;
     canonical.meshLayerCount = state.meshLayerCount;
+    canonical.countsSamples = state.countsSamples;
     canonical.stages.mesh = state.stages.mesh;
     canonical.stages.tessellation = state.stages.tessellation;
     canonical.stages.hullWaveSize = state.stages.hullWaveSize;

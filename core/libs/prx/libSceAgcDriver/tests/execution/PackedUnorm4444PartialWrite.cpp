@@ -161,6 +161,7 @@ struct DrawSetup {
     bool depthWrite = false;
     VkCompareOp depthCompare = VK_COMPARE_OP_LESS;
     std::uint32_t samples = 1u;
+    bool countsSamples = true;
 };
 
 struct Block {
@@ -268,6 +269,7 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::State s
     state.cullMode = VK_CULL_MODE_NONE;
     state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     state.samples = setup.samples;
+    state.countsSamples = setup.countsSamples;
     state.pixelKill = (setup.shaderControl & LateKill) != 0u;
     if (setup.depth != 0) {
         state.depth = AgcDriver::Graphics::DepthTarget{setup.depth, 0, {Width, Height}, VK_FORMAT_D32_SFLOAT, 1.0f, 0, 0, false};
@@ -662,6 +664,12 @@ std::size_t CountedKill(AgcDriver::VulkanDevice& device, Block& block, Block& de
     intervals.push_back({"a blend of the whole packed word without depth or stencil tests that kills a checkerboard", 0u, static_cast<std::uint64_t>(ScissorWidth) * Height / 2u});
     Require(marks.Mark(), std::string("the occlusion counter could not be read again through ") + path);
     ExpectKilled(device, block, layout, uniform, 0xf885u, 0xffffu, std::string("a killing blend counted through ") + path);
+
+    std::memcpy(block.data, uniform.data(), block.bytes);
+    Require(Draw(device, blended, 0xfu, Float32Export, Float32Program({1.25f, 0.8f, std::numeric_limits<float>::quiet_NaN(), 0.4f}, Kill::BeforeExport), {PositionInputs, LateKill, Triangle, 0u, false, VK_COMPARE_OP_LESS, 1u, false}) == 0xffffu, "a blend that kills under late tests while the draw does not count samples did not merge the whole packed word");
+    intervals.push_back({"the same killing blend drawn while the draw does not count samples, which adds nothing", 0u, 0u});
+    Require(marks.Mark(), std::string("the occlusion counter could not be read again through ") + path);
+    ExpectKilled(device, block, layout, uniform, 0xf885u, 0xffffu, std::string("a killing blend drawn without counting samples through ") + path);
 
     const std::array<float, 4> under{4.0f / 15.0f, 9.0f / 15.0f, 2.0f / 15.0f, 12.0f / 15.0f};
     const std::array<float, 4> larger{10.0f / 15.0f, 3.0f / 15.0f, 6.0f / 15.0f, 5.0f / 15.0f};

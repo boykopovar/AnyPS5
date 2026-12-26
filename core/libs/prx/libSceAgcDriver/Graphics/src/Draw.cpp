@@ -3431,11 +3431,18 @@ void NoteGuestWorkIn(const Context& context, VkCommandBuffer commands) {
 struct DrawNotes {
     bool sampled = false;
     bool guestWork = false;
+    std::uint64_t countingProgram = 0;
 };
 
 void recordDrawCommands(const Context& context, VkCommandBuffer commands, const State& state, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, VkBuffer argumentBuffer, VkDeviceSize argumentOffset, const DrawTraceContext* trace, std::uint32_t& subdraw, std::optional<std::uint32_t> pieceFirstIndex = std::nullopt, DrawNotes* notes = nullptr) {
-    if (notes != nullptr) notes->sampled = true;
-    else if (context.recorder != nullptr) context.recorder->NoteSampledDraw(commands, state.countsSamples);
+    const bool shaderCounted = inputs.shaderCountsSamples && state.countsSamples;
+    if (notes != nullptr) {
+        notes->sampled = true;
+        notes->countingProgram = shaderCounted ? inputs.countingProgram : 0u;
+    } else if (context.recorder != nullptr) {
+        if (shaderCounted) context.recorder->NoteShaderCountedDraw(commands, inputs.countingProgram);
+        else context.recorder->NoteSampledDraw(commands, state.countsSamples);
+    }
     if (!recordDrawCommandsImpl(context, commands, state, draw, inputs, indirect, argumentBuffer, argumentOffset, trace, subdraw, pieceFirstIndex)) return;
     if (notes != nullptr) notes->guestWork = true;
     else NoteGuestWorkIn(context, commands);
@@ -4257,7 +4264,10 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         if (result.error != nullptr) std::rethrow_exception(result.error);
         if (!continued) recordPassOpen(recording, true);
         try {
-            if (notes.sampled) recorder->NoteSampledDraw(recording.Commands(), state.countsSamples);
+            if (notes.sampled) {
+                if (notes.countingProgram != 0u) recorder->NoteShaderCountedDraw(recording.Commands(), notes.countingProgram);
+                else recorder->NoteSampledDraw(recording.Commands(), state.countsSamples);
+            }
             recorder->ExecuteSecondary(result.commands, std::move(result.release));
         } catch (...) {
             if (!continued) EndRenderPass(context, recording.Commands());
