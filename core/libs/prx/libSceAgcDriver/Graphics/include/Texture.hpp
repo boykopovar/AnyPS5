@@ -75,6 +75,7 @@ private:
 
 bool LabelTrapBypassed();
 bool LabelTrapResolveWaits(std::uint64_t address, std::size_t bytes);
+bool LabelReadTrapsReady();
 
 // The Vulkan format storage images of a guest format use (sRGB formats store as their UNORM form).
 // Throws when the format has no storage form; the query is cached per format (a lookup cost a
@@ -177,6 +178,8 @@ public:
     // Whether this texture is a view of a storage image (no snapshot of its own).
     bool ViewsStorageImage() const { return storageSource != nullptr; }
     const StorageTexture* StorageSource() const { return storageSource.get(); }
+    void NoteComposedFrom(std::span<const std::shared_ptr<StorageTexture>> images);
+    bool HoldsResultsOf(std::span<const std::shared_ptr<StorageTexture>> images) const;
     const OwnedImage* Owner() const { return owned.get(); }
     const std::shared_ptr<StorageTexture>& SharedStorageSource() const { return storageSource; }
     // The last key scan of the sampled surface (ProvedClearKeys), for surfaces whose keys are not
@@ -234,6 +237,7 @@ private:
     VkComponentMapping viewComponents{};
     std::shared_ptr<ResidentColor> source;
     std::shared_ptr<StorageTexture> storageSource;
+    std::vector<std::pair<std::weak_ptr<StorageTexture>, std::uint64_t>> composedFrom;
     std::unique_ptr<CommandBatch> upload;
     PerUseCopy perUseCopy = PerUseCopy::None;
     std::function<std::shared_ptr<Texture>()> reuseLookup;
@@ -345,6 +349,7 @@ public:
     static std::uint64_t ComposedRefreshes();
     static std::shared_ptr<Buffer> ComposeGuestBytes(const Context& context, Recorder& recorder, std::uint64_t address, std::size_t bytes, std::span<const std::shared_ptr<StorageTexture>> images, std::uint64_t* collected = nullptr, std::vector<std::byte>* guest = nullptr);
     std::uint64_t Writes() const { return writes; }
+    bool HoldsResultsOf(const std::shared_ptr<StorageTexture>& other) const;
     static bool FlushPending(std::uint64_t address, std::size_t bytes, const StorageTexture* except = nullptr, const char* reason = "memory access", PublishScope scope = PublishScope::Whole, bool* published = nullptr, bool waited = false, VkDevice device = VK_NULL_HANDLE);
     static void FlushAllPending(const char* reason, VkDevice device = VK_NULL_HANDLE);
     static bool FlushAllPendingUntil(const char* reason, const std::function<bool()>& stop, VkDevice device = VK_NULL_HANDLE);
