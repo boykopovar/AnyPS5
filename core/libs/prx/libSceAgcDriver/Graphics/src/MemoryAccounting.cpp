@@ -58,12 +58,14 @@ void MemoryAccounting::Record(VkDevice device, VkDeviceMemory memory, const VkMe
     }
 }
 
-VkResult MemoryAccounting::Allocate(PFN_vkAllocateMemory allocateMemory, VkDevice device, std::uint32_t limit, const VkMemoryAllocateInfo& allocation, VkDeviceMemory* memory) {
+VkResult MemoryAccounting::Allocate(PFN_vkAllocateMemory allocateMemory, VkDevice device, std::uint32_t limit, const VkMemoryAllocateInfo& allocation, VkDeviceMemory* memory, bool* limited) {
+    if (limited != nullptr) *limited = false;
     try {
         auto& state = accounting();
         std::lock_guard lock(state.mutex);
         auto& live = state.devices[device].live;
         if (limit != 0 && live >= limit) {
+            if (limited != nullptr) *limited = true;
             *memory = VK_NULL_HANDLE;
             return VK_ERROR_TOO_MANY_OBJECTS;
         }

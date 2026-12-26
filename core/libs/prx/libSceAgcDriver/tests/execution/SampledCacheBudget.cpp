@@ -2559,6 +2559,8 @@ struct RecoveryProbe {
     PFN_vkGetDeviceProcAddr deviceProc = nullptr;
     std::unordered_set<VkDeviceMemory> live;
     std::size_t peak = 0;
+    std::size_t limit = 0;
+    std::size_t past = 0;
     bool unmatched = false;
     std::uint64_t released = 0;
     unsigned requests = 0;
@@ -2584,6 +2586,7 @@ VKAPI_ATTR VkResult VKAPI_CALL AllocateForTest(VkDevice device, const VkMemoryAl
     }
     const auto result = reinterpret_cast<PFN_vkAllocateMemory>(recovery.deviceProc(device, "vkAllocateMemory"))(device, info, allocator, memory);
     if (result == VK_SUCCESS) {
+        if (recovery.limit != 0 && recovery.live.size() >= recovery.limit) ++recovery.past;
         if (!recovery.live.insert(*memory).second) recovery.unmatched = true;
         recovery.peak = std::max(recovery.peak, recovery.live.size());
     }
@@ -2661,6 +2664,7 @@ void RunPinnedAllocationLimit(Context context) {
     constexpr std::uint32_t limit = 8;
     static_assert(Surfaces > limit);
     recovery = RecoveryProbe{};
+    recovery.limit = limit;
     recovery.deviceProc = context.deviceProc;
     context.deviceProc = RecoveryProc;
     context.limits.maxMemoryAllocationCount = limit;
@@ -2678,15 +2682,45 @@ void RunPinnedAllocationLimit(Context context) {
         const auto texels = FetchTexels(context, *pinned[i], Side);
         Require(std::all_of(texels.begin(), texels.end(), [&](auto value) { return value == expected; }), "a snapshot pinned past the allocation limit has wrong texels");
     }
-    const auto past = recovery.peak;
+    const auto peak = recovery.peak;
     pinned.clear();
     ClearCachedTextures(context.device);
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
-    Sampled(context, block.Surface(0));
-    recovery.peak = recovery.live.size();
-    for (std::size_t i = 1; i < Surfaces; ++i) Sampled(context, block.Surface(i));
-    Require(recovery.peak <= limit, "the allocation limit was not applied again after the pinned snapshots were released: " + std::to_string(recovery.peak));
-    std::printf("pinned allocation limit %u, peak %zu live Vulkan allocations while pinned, %zu after\n", limit, past, recovery.peak);
+    recovery.past = 0;
+    for (std::size_t i = 0; i < Surfaces; ++i) Sampled(context, block.Surface(i));
+    Require(recovery.past == 0, "the allocation limit was not applied again after the pinned snapshots were released: " + std::to_string(recovery.past) + " allocations past it");
+    std::printf("pinned allocation limit %u, peak %zu live Vulkan allocations while pinned\n", limit, peak);
+}
+
+void RunPresentedAllocationLimit(Context context) {
+    constexpr std::uint32_t limit = 8;
+    constexpr unsigned presents = 4;
+    static_assert(Surfaces > limit);
+    recovery = RecoveryProbe{};
+    recovery.limit = limit;
+    recovery.deviceProc = context.deviceProc;
+    context.deviceProc = RecoveryProc;
+    context.limits.maxMemoryAllocationCount = limit;
+    context.cacheReclaim = ReleaseTextureCaches;
+    context.bufferPool.reset();
+    Block block(context);
+    std::vector<std::weak_ptr<Texture>> used(Surfaces);
+    for (unsigned present = 0; present < presents; ++present) {
+        Recorder::CountPresent();
+        for (std::size_t i = 0; i < Surfaces; ++i) {
+            const auto texture = Sampled(context, block.Surface(i));
+            Require(present == 0 || used[i].lock() == texture, "a texture used in every present was created again at the allocation limit");
+            used[i] = texture;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    }
+    Require(recovery.past != 0, "the working set did not pass the allocation limit");
+    for (unsigned present = 0; present < 3; ++present) Recorder::CountPresent();
+    recovery.past = 0;
+    Sampled(context, block.Surface(0), Side / 2u);
+    Require(std::any_of(used.begin(), used.end(), [](const auto& texture) { return texture.expired(); }), "textures unused for two presents were kept at the allocation limit");
+    Require(recovery.past == 0, "an allocation went past the limit although older textures were idle");
+    std::printf("presented allocation limit %u, peak %zu live Vulkan allocations over %u presents\n", limit, recovery.peak, presents);
 }
 
 void recoveryTests(Context context, const std::string& mode) {
@@ -3431,6 +3465,8 @@ int main(int argc, char** argv) {
             Require(!recovery.unmatched && recovery.live.empty(), "sampled texture pressure left unmatched Vulkan allocations or frees");
             RunPinnedAllocationLimit(context);
             Require(!recovery.unmatched && recovery.live.empty(), "pinned snapshots left unmatched Vulkan allocations or frees");
+            RunPresentedAllocationLimit(context);
+            Require(!recovery.unmatched && recovery.live.empty(), "the presented working set left unmatched Vulkan allocations or frees");
             CheckAllocationLimit(context);
             return 0;
         }

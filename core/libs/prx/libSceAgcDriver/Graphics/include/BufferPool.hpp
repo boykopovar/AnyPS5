@@ -189,10 +189,15 @@ private:
     VkDeviceSize reclaimIdleDevice(std::uint32_t heap, VkDeviceSize bytes, std::chrono::steady_clock::time_point now, bool includeSmall);
     bool idleDeviceAllocationOnHeap(const BufferAllocation& allocation, std::uint32_t heap) const;
     VkDeviceSize trim(std::optional<std::uint32_t> heap, bool* kept = nullptr);
+    VkDeviceSize releaseEmptySlabBlock(std::optional<std::uint32_t> heap, bool* kept);
+    VkDeviceSize releaseIdleAllocation();
+    VkDeviceSize releaseCachedImage();
+    bool allocationLimitPaused() const;
     // Moves the tier's least recently used slot (the oldest front of its lists) to `evicted`; the
     // caller destroys those after releasing the mutex, so builds taking buffers on other threads
     // do not wait behind the Vulkan destroy calls. Nothing changes when the vector cannot grow.
     void evictOldest(Tier& tier, std::vector<BufferAllocation>& evicted);
+    void evictFront(Tier& tier, decltype(Tier::free)::iterator slots, std::vector<BufferAllocation>& evicted);
     bool holdOverBudget(Tier& tier, VkDeviceSize bytes, std::uint32_t memoryType, std::chrono::steady_clock::time_point now);
     static VkDeviceSize RetainedFloor();
     static std::chrono::milliseconds ReleaseHysteresis();

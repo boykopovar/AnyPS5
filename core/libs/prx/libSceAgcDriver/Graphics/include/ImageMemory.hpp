@@ -37,6 +37,7 @@ private:
 
 ImageAllocation AllocateImageMemory(const Context& context, VkImage image, const VkImageCreateInfo& imageInfo, const char* operation, bool newImage = false, bool budgeted = false);
 std::uint64_t ImageMemoryReleasedBytes() noexcept;
+bool AllocationSlotWanted() noexcept;
 
 }
 
