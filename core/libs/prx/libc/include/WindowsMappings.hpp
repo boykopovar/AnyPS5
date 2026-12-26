@@ -1387,8 +1387,8 @@ private:
         while (start < end) {
             const auto chunk = start & ~(chunkBytes - 1);
             const auto stop = std::min(end, chunk + chunkBytes);
-            auto& bits = zeroPages[chunk];
             auto* const shared = sharedZeroBits(chunk);
+            auto& bits = zeroPages[chunk];
             for (auto bit = (start - chunk) >> 12; bit < (stop - chunk) >> 12; ++bit) {
                 const auto mask = std::uint64_t{1} << (bit & 63);
                 if ((bits[bit >> 6] & mask) != 0) continue;
@@ -1401,7 +1401,7 @@ private:
     }
 
     void clearZeroBits(auto& bits, std::uintptr_t chunk, std::uintptr_t from, std::uintptr_t to) {
-        auto* const shared = sharedZeroBits(chunk);
+        auto* const shared = knownZeroBits(chunk);
         for (auto bit = (from - chunk) >> 12; bit < (to - chunk) >> 12; ++bit) {
             const auto mask = std::uint64_t{1} << (bit & 63);
             if ((bits[bit >> 6] & mask) == 0) continue;
@@ -1413,11 +1413,9 @@ private:
     bool maybeZero(std::uintptr_t start, std::uintptr_t end) const {
         for (auto cursor = start & ~std::uintptr_t{4095}; cursor < end;) {
             const auto chunk = cursor & ~(chunkBytes - 1);
-            const auto region = chunk / zeroRegionBytes;
-            if (region >= zeroRegions.size()) return true;
+            if (chunk / zeroRegionBytes >= zeroRegions.size()) return true;
             const auto stop = std::min(end, chunk + chunkBytes);
-            const auto* const chunks = zeroRegions[region].load(std::memory_order_acquire);
-            if (const auto* bits = chunks != nullptr ? (*chunks)[chunk % zeroRegionBytes / chunkBytes].load(std::memory_order_acquire) : nullptr) {
+            if (const auto* const bits = knownZeroBits(chunk)) {
                 for (auto page = cursor; page < stop; page += 4096) {
                     const auto bit = (page - chunk) >> 12;
                     if (((*bits)[bit >> 6].load(std::memory_order_acquire) >> (bit & 63) & 1) != 0) return true;
@@ -1734,6 +1732,13 @@ private:
     static constexpr std::size_t addressBytes = std::size_t{1} << 47;
     using ZeroBits = std::array<std::atomic<std::uint64_t>, chunkBytes / 4096 / 64>;
     using ZeroRegion = std::array<std::atomic<ZeroBits*>, zeroRegionBytes / chunkBytes>;
+
+    ZeroBits* knownZeroBits(std::uintptr_t chunk) const {
+        const auto region = chunk / zeroRegionBytes;
+        if (region >= zeroRegions.size()) return nullptr;
+        const auto* const chunks = zeroRegions[region].load(std::memory_order_acquire);
+        return chunks != nullptr ? (*chunks)[chunk % zeroRegionBytes / chunkBytes].load(std::memory_order_acquire) : nullptr;
+    }
 
     ZeroBits* sharedZeroBits(std::uintptr_t chunk) {
         const auto region = chunk / zeroRegionBytes;
