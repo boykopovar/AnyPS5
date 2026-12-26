@@ -303,7 +303,10 @@ void DisabledDescriptors(AgcDriver::VulkanDevice& device) {
     constexpr auto Value = StoreValue;
     alignas(256) static constexpr std::array<std::uint32_t, 5> formattedStore{0x7e0202ffu, Value, 0xe0102000u, 0x80000100u, 0xbf810000u};
     alignas(256) static constexpr std::array<std::uint32_t, 7> formattedLoad{0x34020082u, 0xe0002000u, 0x80000200u, 0xbf8c3f70u, 0xe0701000u, 0x80010201u, 0xbf810000u};
-    alignas(256) static constexpr std::array<std::uint32_t, 4> atomicAdd{0x34020082u, 0xe0c81000u, 0x80000201u, 0xbf810000u};
+    alignas(256) static constexpr std::array<std::uint32_t, 6> atomicAdd{0x34020082u, 0x7e0402ffu, Value, 0xe0c81000u, 0x80000201u, 0xbf810000u};
+    alignas(256) static constexpr std::array<std::uint32_t, 7> atomicAddX2{0x34020083u, 0x7e0402ffu, Value, 0x7e060280u, 0xe1481000u, 0x80000201u, 0xbf810000u};
+    alignas(256) static constexpr std::array<std::uint32_t, 6> typedStore{0x34020082u, 0x7e0402ffu, Value, 0xe8b41000u, 0x80000201u, 0xbf810000u};
+    alignas(256) static constexpr std::array<std::uint32_t, 9> typedStoreXyzw{0x34020084u, 0x7e0402ffu, Value, 0x7e060302u, 0x7e080302u, 0x7e0a0302u, 0xea6f1000u, 0x80000201u, 0xbf810000u};
     alignas(256) static constexpr std::array<std::uint32_t, 9> rawStoreX2{0x34020083u, 0x7e0402ffu, Value, 0x7e060302u, 0x7e080302u, 0x7e0a0302u, 0xe0741000u, 0x80000201u, 0xbf810000u};
     alignas(256) static constexpr std::array<std::uint32_t, 9> rawStoreX4{0x34020084u, 0x7e0402ffu, Value, 0x7e060302u, 0x7e080302u, 0x7e0a0302u, 0xe0781000u, 0x80000201u, 0xbf810000u};
     alignas(256) static constexpr std::array<std::uint32_t, 9> formattedStoreXyzw{0x34020084u, 0x7e0402ffu, Value, 0x7e060302u, 0x7e080302u, 0x7e0a0302u, 0xe01c1000u, 0x80000201u, 0xbf810000u};
@@ -361,6 +364,21 @@ void DisabledDescriptors(AgcDriver::VulkanDevice& device) {
         Require(all(Fill), "formatted store through V# word 3 " + Hex(word3) + " wrote memory");
         for (const auto& [code, access] : {std::pair{std::span<const std::uint32_t>(rawStoreX2), "two-dword store"}, std::pair{std::span<const std::uint32_t>(rawStoreX4), "four-dword store"},
                  std::pair{std::span<const std::uint32_t>(formattedStoreXyzw), "formatted xyzw store"}, std::pair{std::span<const std::uint32_t>(formattedStoreD16Xyzw), "formatted d16 xyzw store"}}) {
+            dispatch(code, raw(Output.data(), sizeof(Output), word3));
+            Require(all(Fill), std::string(access) + " through V# word 3 " + Hex(word3) + " wrote memory");
+        }
+    }
+    dispatch(typedStore, raw(Output.data(), sizeof(Output), 0x31016facu));
+    Require(all(Value), "typed store through a TYPE 0 V# did not write every lane");
+    dispatch(typedStoreXyzw, raw(Output.data(), sizeof(Output), 0x31016facu));
+    Require(all(Value), "typed xyzw store through a TYPE 0 V# did not write every word");
+    dispatch(atomicAdd, raw(Output.data(), sizeof(Output), 0x31016facu));
+    Require(all(Fill + Value), "atomic add through a TYPE 0 V# did not add in every lane");
+    dispatch(atomicAddX2, raw(Output.data(), sizeof(Output), 0x31016facu));
+    for (std::uint32_t word = 0; word < Lanes; ++word) Require(Output[word] == (word % 2u == 0u ? Fill + Value : Fill), "64-bit atomic add through a TYPE 0 V# wrote " + Hex(Output[word]) + " to word " + std::to_string(word));
+    for (const auto word3 : {0x91000facu, 0x91016facu, 0x91b00facu, 0xd1000facu, 0xd1016facu, 0xf1016facu, 0x9104dfacu, 0xd104dfacu}) {
+        for (const auto& [code, access] : {std::pair{std::span<const std::uint32_t>(typedStore), "typed store"}, std::pair{std::span<const std::uint32_t>(typedStoreXyzw), "typed xyzw store"},
+                 std::pair{std::span<const std::uint32_t>(atomicAdd), "atomic add"}, std::pair{std::span<const std::uint32_t>(atomicAddX2), "64-bit atomic add"}}) {
             dispatch(code, raw(Output.data(), sizeof(Output), word3));
             Require(all(Fill), std::string(access) + " through V# word 3 " + Hex(word3) + " wrote memory");
         }
