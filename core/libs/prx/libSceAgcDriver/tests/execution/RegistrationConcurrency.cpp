@@ -89,12 +89,23 @@ std::shared_ptr<const ShaderSnapshot> RegisteredSnapshot(const ComputeFixture& f
     return result;
 }
 
+std::size_t PendingPreparations() {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (;;) {
+        if (const auto pending = AgcDriver::DriverDetail::RegistrationPreparationsPending()) return *pending;
+        Require(std::chrono::steady_clock::now() < deadline, "registration preparation backlog stayed unavailable");
+        std::this_thread::yield();
+    }
+}
+
 void AwaitIdlePreparations() {
     AgcDriver::DriverDetail::SubmitRegistrationPreparation([] {});
     AgcDriver::DriverDetail::AwaitRegistrationPreparation();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (AgcDriver::DriverDetail::RegistrationPreparationsPending() != std::optional<std::size_t>{0} && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
-    Require(AgcDriver::DriverDetail::RegistrationPreparationsPending() == std::optional<std::size_t>{0}, "registration preparation pool did not drain");
+    while (PendingPreparations() != 0) {
+        Require(std::chrono::steady_clock::now() < deadline, "registration preparation pool did not drain");
+        std::this_thread::yield();
+    }
 }
 
 class HeldPreparationWorkers {
@@ -299,8 +310,7 @@ void ConcurrentNewRegistration(bool synchronous) {
     std::optional<HeldPreparationWorkers> heldPreparation;
     if (!synchronous) heldPreparation.emplace();
     else AwaitIdlePreparations();
-    const auto pendingBefore = AgcDriver::DriverDetail::RegistrationPreparationsPending();
-    Require(pendingBefore.has_value(), "registration preparation backlog was unavailable before concurrent registration");
+    const auto pendingBefore = PendingPreparations();
     std::future<void> first;
     std::future<void> second;
     {
@@ -336,10 +346,9 @@ void ConcurrentNewRegistration(bool synchronous) {
     }
     first.get();
     second.get();
-    const auto pendingAfter = AgcDriver::DriverDetail::RegistrationPreparationsPending();
-    Require(pendingAfter.has_value(), "registration preparation backlog was unavailable after concurrent registration");
+    const auto pendingAfter = PendingPreparations();
     const auto expectedQueued = synchronous ? std::size_t{0} : std::size_t{1};
-    Require(*pendingAfter - *pendingBefore == expectedQueued, "concurrent registration of one new shader queued background work for both copies instead of publishing one");
+    Require(pendingAfter - pendingBefore == expectedQueued, "concurrent registration of one new shader queued background work for both copies instead of publishing one");
     heldPreparation.reset();
     AgcDriver::DriverDetail::AwaitRegistrationPreparation();
     const auto snapshot = RegisteredSnapshot(fixture);
