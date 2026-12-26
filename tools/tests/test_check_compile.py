@@ -477,6 +477,30 @@ class CheckCompilePathSelectionTests(CheckCompileFixture):
                 else:
                     self.assertIn(direct.stderr, result.stderr)
 
+    def test_profile_use_does_not_consume_syntax_modes(self):
+        compiler = shutil.which("gcc")
+        if not compiler:
+            self.skipTest("requires GCC")
+        source = self.source("unit.c", "int test = ;\n")
+        response = self.build / "mode.rsp"
+        response.write_text("-M", encoding="utf-8")
+        cases = (
+            ([compiler, "-fprofile-use", "-E", "-c", str(source)], "-E"),
+            ([compiler, "-fprofile-use", "@mode.rsp", "-c", str(source)], "-M"),
+        )
+        for arguments, removed in cases:
+            with self.subTest(mode=removed):
+                self.manifest([{"directory": str(self.build), "file": str(source), "arguments": arguments}])
+                planned = self.tool("--dry-run", "unit.c")
+                self.assertEqual(planned.returncode, 0, planned.stdout + planned.stderr)
+                rewritten = json.loads(planned.stdout)["translation_units"][0]["commands"][0]["arguments"]
+                self.assertNotIn(removed, rewritten)
+                self.assertIn("-fsyntax-only", rewritten)
+                result = self.tool("unit.c")
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("error:", result.stderr)
+
     def test_symbolic_link_loops_are_reported_without_a_traceback(self):
         loop = self.root / "loop.cpp"
         other = self.root / "other.cpp"
@@ -1894,6 +1918,7 @@ class CheckCompileCompilationOutputTests(unittest.TestCase):
                 (["gcc", "-c", "unit.c", "-object-file-name=debug.obj"], "bject-file-name=debug.obj"),
                 (["C:\\clang-tools\\bin\\gcc.exe", "-c", "unit.c", "-object"], "bject"),
                 (["gcc", "-c", "unit.c", "--output", "long.o"], "long.o"),
+                (["gcc", "-c", "unit.c", "-fprofile-use", "-o", "unit.o"], "unit.o"),
                 (["gcc", "-c", "unit.c", "--output=eq.o"], "eq.o"),
                 (["cmake", "-E", "env", "FOO=1", "ccache", "gcc", "-c", "unit.c", "-onested.o"], "nested.o"),
                 (["gcc", "@flags.rsp"], "from_rsp.o"),
@@ -1922,6 +1947,11 @@ class CheckCompileCompilationOutputTests(unittest.TestCase):
     def test_syntax_arguments_drops_joined_long_output_and_preserves_include_values(self):
         source = Path("unit.c").resolve()
         cases = (
+            (["gcc", "-fprofile-use", "-E", "-c", str(source)], ["gcc", "-fsyntax-only", str(source)]),
+            (["gcc", "-fprofile-use=profiles", "-c", str(source)],
+             ["gcc", "-fsyntax-only", "-fprofile-use=profiles", str(source)]),
+            (["gcc", "-I", "-E", "-fprofile-use", str(source)],
+             ["gcc", "-fsyntax-only", "-I", "-E", str(source)]),
             (["gcc", "-c", "-ounit.o", str(source)], ["gcc", "-fsyntax-only", str(source)]),
             (["gcc", "-c", "-object", str(source)], ["gcc", "-fsyntax-only", str(source)]),
             (["gcc", "-c", "-object-file-name", str(source)], ["gcc", "-fsyntax-only", str(source)]),
