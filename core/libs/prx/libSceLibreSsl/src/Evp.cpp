@@ -325,11 +325,11 @@ void ReleaseData(EvpMdContext& context) {
     context.mdData = nullptr;
 }
 
-int CleanupContext(EvpMdContext& context, const char* function) {
+int CleanupContext(EvpMdContext& context, const char* function, bool (*releaseKeyContext)(const EvpMdContext&) = nullptr) {
     RequireNoEngineOrKey(context, function);
     if (context.digest && context.digest->cleanup && !(context.flags & FlagCleaned)) context.digest->cleanup(&context);
     ReleaseData(context);
-    PkeyContextFree_nid_no_patch(static_cast<PkeyContext*>(context.pkeyContext));
+    if (!releaseKeyContext || !releaseKeyContext(context)) PkeyContextFree_nid_no_patch(static_cast<PkeyContext*>(context.pkeyContext));
     std::memset(&context, 0, sizeof(context));
     return 1;
 }
@@ -576,18 +576,26 @@ EvpMdContext* APS5_VABI EVP_MD_CTX_create_nid_postfix(void) {
     return static_cast<EvpMdContext*>(calloc_nid_postfix(1, sizeof(EvpMdContext)));
 }
 
+int LibreSslMdCtxCleanup_nid_no_patch(EvpMdContext* context, bool (*releaseKeyContext)(const EvpMdContext&), const char* function) {
+    return CleanupContext(RequireContext(context, function), function, releaseKeyContext);
+}
+
+void LibreSslMdCtxDestroy_nid_no_patch(EvpMdContext* context, bool (*releaseKeyContext)(const EvpMdContext&), const char* function) {
+    if (!context) return;
+    EvpMdContext local {};
+    CopyGuestInPreservingErrno(context, local, function);
+    RequireGuestWritablePreservingErrno(context, sizeof(local), function);
+    CleanupContext(local, function, releaseKeyContext);
+    CopyGuestOutPreservingErrno(context, local, function);
+    free_nid_postfix(context);
+}
+
 int APS5_VABI EVP_MD_CTX_cleanup_nid_postfix(EvpMdContext* context) {
-    return CleanupContext(RequireContext(context, __func__), __func__);
+    return LibreSslMdCtxCleanup_nid_no_patch(context, nullptr, __func__);
 }
 
 void APS5_VABI EVP_MD_CTX_destroy_nid_postfix(EvpMdContext* context) {
-    if (!context) return;
-    EvpMdContext local {};
-    CopyGuestInPreservingErrno(context, local, __func__);
-    RequireGuestWritablePreservingErrno(context, sizeof(local), __func__);
-    CleanupContext(local, __func__);
-    CopyGuestOutPreservingErrno(context, local, __func__);
-    free_nid_postfix(context);
+    LibreSslMdCtxDestroy_nid_no_patch(context, nullptr, __func__);
 }
 
 int APS5_VABI EVP_DigestInit_ex_nid_postfix(EvpMdContext* context, const EvpMd* type, void* engine) {
