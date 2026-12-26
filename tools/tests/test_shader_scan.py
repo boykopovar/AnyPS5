@@ -375,6 +375,51 @@ class ReportTests(unittest.TestCase):
             progress.write_site(output, dict(self.GROUP), dict(self.GROUP))
             self.assertIn("unavailable", (output / "badge-shaders-gfx1013.svg").read_text(encoding="utf-8"))
 
+    def test_profile_comparisons_list_named_changes_when_totals_match(self):
+        def form(kind, missing, untranslated=()):
+            return {"encoding": "VOP2", "form": kind, "total": 3, "decoded": 1,
+                    "translated": 0, "missing": list(missing), "untranslated": list(untranslated)}
+
+        before_forms = [form("base", ("V_A", "V_B"), ("V_U",)),
+                        form("dpp8", ("D_A",), ("D_U",))]
+        after_forms = [form("dpp8", ("D_B",), ("D_U",)),
+                       form("base", ("V_C", "V_B"), ("V_V",))]
+
+        def snapshot(forms):
+            profile = {"instructions": {"total": 3, "decoded": 1, "translated": 0},
+                       "dpp": {"total": 3, "decoded": 1}, "forms": forms}
+            return {"libraries": self.GROUP, "shaders": self.GROUP,
+                    "shader_source": {"profiles": {"gfx1013": profile}}}
+
+        before, after = snapshot(before_forms), snapshot(after_forms)
+        report = progress.report(before, after)
+        self.assertIn("No longer listed as not decoded | VOP2 | base | `V_A`", report)
+        self.assertIn("Newly listed as not decoded | VOP2 | base | `V_C`", report)
+        self.assertIn("Newly listed as not decoded | VOP2 | dpp8 | `D_B`", report)
+        self.assertIn("No longer listed as without translator | VOP2 | base | `V_U`", report)
+        self.assertIn("Newly listed as without translator | VOP2 | base | `V_V`", report)
+
+        reordered = snapshot([
+            {**item, "missing": list(reversed(item["missing"])),
+             "untranslated": list(reversed(item["untranslated"]))}
+            for item in reversed(after_forms)])
+        self.assertEqual(progress.report(after, reordered), "")
+
+    def test_profile_comparison_separates_form_inventory_changes(self):
+        before = {"encoding": "VOP2", "form": "base", "total": 2,
+                  "missing": [], "untranslated": []}
+        after = [{**before, "total": 3}, {**before, "form": "dpp8"}]
+
+        def snapshot(forms):
+            profile = {"instructions": {"total": 3, "decoded": 1, "translated": 1},
+                       "dpp": {"total": 2, "decoded": 1}, "forms": forms}
+            return {"libraries": self.GROUP, "shaders": self.GROUP,
+                    "shader_source": {"profiles": {"gfx1013": profile}}}
+
+        changes = progress.gfx1013_form_changes(snapshot([before]), snapshot(after))
+        self.assertEqual(changes, [("Form total changed", "VOP2", "base", "2 → 3"),
+                                   ("Form added", "VOP2", "dpp8", "2")])
+
     def test_profile_comparisons_show_introduction_and_skip_unchanged_counts(self):
         before = {"libraries": self.GROUP, "shaders": self.GROUP}
         profile = {"instructions": self.SOURCE["instructions"], "dpp": self.SOURCE["dpp"]}
