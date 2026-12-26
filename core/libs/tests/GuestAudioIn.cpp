@@ -516,13 +516,50 @@ void TestNoDevice() {
     Require(sceAudioInOpen(user, 1, 0, 128, 48000, 0x11) == handle);
 }
 
+void TestOpenWithinLateFailedOpen() {
+    using namespace std::chrono_literals;
+    auto release = std::make_shared<std::promise<void>>();
+    auto settledSignal = std::make_shared<std::promise<void>>();
+    auto settledFuture = settledSignal->get_future();
+    auto stalled = std::make_shared<std::atomic<bool>>(false);
+    auto abandons = std::make_shared<std::atomic<int>>(0);
+    auto settlements = std::make_shared<std::atomic<int>>(0);
+    auto closes = std::make_shared<std::atomic<int>>(0);
+    const auto result = audioin::detail::openWithin(50ms,
+        [gate = release->get_future().share()] {
+            gate.wait();
+            return std::uint32_t{0};
+        },
+        [closes](std::uint32_t) { closes->fetch_add(1); },
+        [stalled, abandons] {
+            stalled->store(true);
+            abandons->fetch_add(1);
+        },
+        [stalled, settlements, settledSignal] {
+            stalled->store(false);
+            settlements->fetch_add(1);
+            settledSignal->set_value();
+        });
+    Require(result.device == 0 && result.timedOut);
+    Require(abandons->load() == 1 && settlements->load() == 0 && stalled->load());
+    release->set_value();
+    Require(settledFuture.wait_for(5s) == std::future_status::ready);
+    Require(settlements->load() == 1 && closes->load() == 0 && !stalled->load());
+    const auto next = audioin::detail::openWithin(1000ms,
+        [] { return std::uint32_t{5}; }, [](std::uint32_t) { std::abort(); });
+    Require(next.device == 5 && !next.timedOut);
+}
+
 }
 
 int main(int argc, char** argv) {
     Require(argc == 2);
     Require(sceAudioInInit() == 0);
     if (std::strcmp(argv[1], "capture") == 0) TestCapture();
-    else if (std::strcmp(argv[1], "open-within") == 0) TestOpenWithin();
+    else if (std::strcmp(argv[1], "open-within") == 0) {
+        TestOpenWithin();
+        TestOpenWithinLateFailedOpen();
+    }
     else if (std::strcmp(argv[1], "open-stall") == 0) TestOpenStall();
     else if (std::strcmp(argv[1], "selection") == 0) {
         TestConfiguredDeviceUnavailable();
