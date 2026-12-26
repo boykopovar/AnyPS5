@@ -2296,7 +2296,6 @@ public:
         } else {
             static_cast<void>(mirrorPlane.storage->Refresh());
         }
-        unitGeneration.assign(unitGeneration.size(), generation);
         const auto mirror = mirrorPlane.storage;
         static const bool fromAlias = std::getenv("APS5_NO_DEPTH_FROM_ALIAS") == nullptr;
         if (fromAlias && StoresUnits(*mirror)) {
@@ -2316,6 +2315,7 @@ public:
                     copyPlane(mirrorPlane, writer, false, false, true, &rects);
                 }
                 written = ++depthWrites;
+                unitGeneration.assign(unitGeneration.size(), generation);
                 return;
             }
         }
@@ -2328,10 +2328,15 @@ public:
         }
         commitGuestSnapshot(changed, observed);
         written = ++depthWrites;
+        unitGeneration.assign(unitGeneration.size(), generation);
     }
 
     void DropMirror() {
         mirrorPlane = {};
+    }
+
+    std::weak_ptr<DeviceBuffer> MirrorStaging() const {
+        return mirrorPlane.staging;
     }
 
     bool StencilMirrorable() const {
@@ -3136,6 +3141,7 @@ private:
         const auto commands = recorder != nullptr ? recorder->Commands(PassBreak::Copy) : batch->Handle();
         if (recorder != nullptr) recorder->Keep(storage);
         else batch->Keep(storage);
+        if (recorder != nullptr && !direct && !passes) recorder->Keep(plane.staging, plane.staging->Size());
         const std::uint32_t timing = recorder != nullptr ? recorder->BeginGpuTiming(Recorder::CommandClass::Copy) : 0u;
         const VkBufferImageCopy planeRegion{0, 0, 0, {stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, 0, layer, 1}, {0, 0, 0}, {target.extent.width, target.extent.height, 1}};
         std::vector<VkBufferImageCopy> planeRegions;
@@ -4089,11 +4095,13 @@ void releaseRetired(const Context& context) {
             ++it;
             continue;
         }
+        auto& groups = layeredDepths();
+        const auto holds = [&](const auto& group) { return std::ranges::find(group->slices, &surface) != group->slices.end(); };
+        if (recorder != nullptr) recorder->ReserveRetention(1 + static_cast<std::size_t>(std::ranges::count_if(groups, holds)));
         if (!surface.retired) retire(surface);
         std::erase(drawnDepths, &surface);
-        auto& groups = layeredDepths();
         for (auto group = groups.begin(); group != groups.end();) {
-            if (std::find((*group)->slices.begin(), (*group)->slices.end(), &surface) == (*group)->slices.end()) {
+            if (!holds(*group)) {
                 ++group;
                 continue;
             }
@@ -5778,7 +5786,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     std::lock_guard gpu(GuestMemory::GpuMutex());
     settlePendingHtileClear(context, target.address);
     std::unique_lock lock(surfacesMutex());
-    const bool cleared = takeClearedHtile(target);
+    const bool cleared = findClearedHtile(target) != clearedHtiles().end();
     endSurfacesUnderReusedHtile(context, target);
     auto* surface = drawnSurface(context, target);
     if (surface != nullptr && ((overwrittenStencil && surface->PublishedUnderStorage()) || surface->GuestReplacedSincePublication())) {
@@ -5848,6 +5856,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         }
         surface = surfaces().back().get();
     }
+    if (cleared) takeClearedHtile(target);
     bindSurface(context, surface, target, created, cleared, htileCleared, depthWritten, stencilTested, stencilWritten, std::span<DepthSurface* const>(&surface, 1));
     drawnDepths.assign(1, surface);
     return surface->view;
@@ -7533,6 +7542,14 @@ bool DepthSurfaceStoreBack(const Context& context, const StorageTexture& storage
         if (backing != nullptr || wholePlaneWritten || surface.get() == newest) stored = surface->StoreBackCovering(storage, surface.get() != newest && !wholePlaneWritten) || stored;
     }
     return stored;
+}
+
+std::weak_ptr<DeviceBuffer> DepthMirrorStagingForTest(VkDevice device, const DepthTarget& target) {
+    std::lock_guard lock(surfacesMutex());
+    const auto found = depthOwners().find({device, target.address});
+    if (found == depthOwners().end()) return {};
+    const auto& owner = *found->second.surface;
+    return sameSurface(owner.target, target) ? owner.MirrorStaging() : std::weak_ptr<DeviceBuffer>{};
 }
 
 bool DepthSurfaceAt(std::uint64_t address) {

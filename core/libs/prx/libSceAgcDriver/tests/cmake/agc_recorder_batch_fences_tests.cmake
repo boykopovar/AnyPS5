@@ -3,6 +3,9 @@ target_include_directories(agc_recorder_batch_fences_tests PRIVATE ${LIBS_INCLUD
 target_link_libraries(agc_recorder_batch_fences_tests PRIVATE libSceAgcDriver libc)
 set_target_properties(agc_recorder_batch_fences_tests PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_recorder_batch_fences_tests)
+if(BUILD_TESTING AND (MINGW OR (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8)))
+    target_compile_definitions(agc_recorder_batch_fences_tests PRIVATE APS5_AGC_ALLOCATION_COUNT=1)
+endif()
 
 if(BUILD_TESTING)
     set_target_properties(agc_recorder_batch_fences_tests PROPERTIES EXCLUDE_FROM_ALL OFF)

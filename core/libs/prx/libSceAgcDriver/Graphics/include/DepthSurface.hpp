@@ -17,6 +17,7 @@
 
 namespace AgcDriver::Graphics {
 
+class DeviceBuffer;
 class Texture;
 class StorageTexture;
 
@@ -70,6 +71,7 @@ void SetDepthUploadImage(bool enabled);
 std::uint64_t DepthUploadCount();
 std::uint64_t DirectDepthCopyCount();
 void SetDepthTransferPasses(bool enabled);
+std::weak_ptr<DeviceBuffer> DepthMirrorStagingForTest(VkDevice device, const DepthTarget& target);
 std::uint64_t DepthTransferPassCount();
 std::uint64_t MultisampledDepthBytes_nid_no_patch(VkExtent2D extent, std::uint32_t bytesPerTexel, std::uint32_t samples);
 enum class DepthReadCause { Access, Reuse, Attachment, Write };
