@@ -154,6 +154,7 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
         }
         use.unlock();
 
+        if (presentable && buffer != nullptr) presenting->PrepareDisplayRead(*buffer);
         if (presentable && !syncFlip) {
             if (inFlight != 0) {
 
