@@ -70,6 +70,7 @@ void CheckOutputThatAppearsLater() {
 }
 
 struct PendingPush {
+    std::atomic<bool> detached{false};
     std::atomic<bool> done{false};
     std::atomic<int> result{-1};
 };
@@ -77,9 +78,12 @@ struct PendingPush {
 std::shared_ptr<PendingPush> StartPush(AudioOut2ContextHandle context) {
     auto pending = std::make_shared<PendingPush>();
     std::thread([pending, context] {
+        pending->detached.wait(false);
         pending->result = sceAudioOut2ContextPush(context, 1);
         pending->done = true;
     }).detach();
+    pending->detached = true;
+    pending->detached.notify_one();
     return pending;
 }
 
