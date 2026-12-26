@@ -8,6 +8,8 @@ import tempfile
 import struct
 
 from test_guest_host_libc import DYNAMIC, importing
+from test_guest_symbol_names import file_offset
+from test_relr_relocations import imported_relocation_image
 from test_guest_intel_trampolines import PLAIN_SITE, SITE, elf_loads, guest_fixture, main_fixture
 from test_guest_syscall_trap import GENERIC_STUB
 import test_jmprel_table_bounds
@@ -219,6 +221,21 @@ def relocation_overlap(relinker, work):
         else:
             assert result.returncode == 0, (result.stdout, result.stderr)
 
+    for kind in (2, 10):
+        image = bytes(imported_relocation_image(0x780, kind))
+        for offset, overlaps in ((0x782, True), (0x784, False)):
+            case = work / f"exe-32-{kind}-{offset:x}"
+            (case / "out").mkdir(parents=True)
+            (case / "eboot.bin").write_bytes(image)
+            patch_file(case / "p.toml", "eboot.bin", offset, image[offset:offset + 2].hex())
+            result = run("--skip-sce-module", "--patches", str(case / "p.toml"), str(case / "eboot.bin"), str(case / "out" / "app.elf"))
+            if overlaps:
+                assert result.returncode == 2 and "RelaData relocation target" in result.stderr, (kind, result.stdout, result.stderr)
+                assert not list((case / "out").iterdir())
+            else:
+                assert result.returncode == 0, (kind, result.stdout, result.stderr)
+                output = (case / "out" / "app.elf").read_bytes()
+                assert output[file_offset(output, 0x400000 + offset):][:2] == b"\xff\xff", kind
 
 
 def writer_overlap(relinker, work):
