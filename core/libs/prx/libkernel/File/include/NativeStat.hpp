@@ -7,6 +7,8 @@
 
 namespace File {
 
+constexpr std::uint32_t GuestFilesystemBlockSize = 0x10000;
+
 struct FileIdentity {
     std::uint64_t device;
     std::uint64_t file;

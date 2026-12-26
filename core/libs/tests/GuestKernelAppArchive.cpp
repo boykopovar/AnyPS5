@@ -466,7 +466,7 @@ void Status() {
     Check(sceKernelStat("/app0/Data/Small.txt", badStatus) == SCE_KERNEL_ERROR_EFAULT);
     FileStat status{};
     Check(sceKernelStat("/app0/Data/Small.txt", &status) == 0);
-    Check((status.st_mode & TypeMask) == RegularType && (status.st_mode & 0222) == 0 && status.st_size == 3 && status.st_blocks == 1);
+    Check((status.st_mode & TypeMask) == RegularType && (status.st_mode & 0222) == 0 && status.st_size == 3 && status.st_blocks == 1 && status.st_blksize == 0x10000);
     Check(sceKernelStat("/app0/data", &status) == 0 && (status.st_mode & TypeMask) == DirectoryType && status.st_blksize == 0x10000);
     Check(sceKernelStat("/app0/Data/", &status) == 0);
     Check(sceKernelStat("/app0/Data/Small.txt/", &status) == SCE_KERNEL_ERROR_ENOTDIR);
@@ -479,7 +479,7 @@ void Status() {
 
     *__error_nid_postfix() = 71;
     Check(lstat_nid_postfix("/app0/Data/Small.txt", &status) == 0 && *__error_nid_postfix() == 71);
-    Check(status.st_mode == (RegularType | 0444) && status.st_size == 3 && status.st_blocks == 1);
+    Check(status.st_mode == (RegularType | 0444) && status.st_size == 3 && status.st_blocks == 1 && status.st_blksize == 0x10000);
     Check(lstat_nid_postfix("/app0/data/", &status) == 0);
     Check(status.st_mode == (DirectoryType | 0555) && status.st_blksize == 0x10000);
     Check(lstat_nid_postfix("/app0/eboot.bin", &status) == 0 && status.st_size == 4);
@@ -620,7 +620,7 @@ void Refusals() {
     Check(NotImplemented([fd] { (void)sceKernelFchmod(fd, 0444); }));
     Check(NotImplemented([fd] { (void)sceKernelFutimes(fd, nullptr); }));
     FileStat status{};
-    Check(sceKernelFstat(fd, &status) == 0 && status.st_size == 3);
+    Check(sceKernelFstat(fd, &status) == 0 && status.st_size == 3 && status.st_blksize == 0x10000);
     Check(sceKernelClose(fd) == 0);
 }
 
