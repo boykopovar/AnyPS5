@@ -2313,8 +2313,10 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 }
                 return source == VK_BLEND_FACTOR_ONE && destination == VK_BLEND_FACTOR_ZERO && blendOp((equation >> 5u) & 7u) == VK_BLEND_OP_ADD;
             };
-            if (((exportedMask & 7u) == 0u || replaces(blend, colorFactorWithOpaqueDestination)) &&
-                ((exportedMask & 8u) == 0u || replaces(alpha, alphaFactorWithOpaqueDestination))) state.blendEnable = VK_FALSE;
+            const bool replacesColor = (exportedMask & 7u) == 0u || replaces(blend, colorFactorWithOpaqueDestination);
+            const bool replacesAlpha = (exportedMask & 8u) == 0u || replaces(alpha, alphaFactorWithOpaqueDestination);
+            Require(replacesColor && replacesAlpha, std::string("blending into a ") + PackedColorTargetName(color.packing) + " color target is unsupported");
+            state.blendEnable = VK_FALSE;
         }
         const bool reversed = mapping == 0x1bu || mapping == 0x93u;
         if (state.blendEnable) {
@@ -2390,7 +2392,6 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 color.mergeBlend = PackedBlendControl(color.packing, blend);
                 state.blendEnable = VK_FALSE;
             }
-            if (state.blendEnable) Require(false, "blending into " + packed() + " color target is unsupported");
             const std::uint32_t packedMask = alphaPacked ? 0xfu : 7u;
             if ((exportedMask & packedMask) != packedMask || color.mergeBlend != 0u) {
                 const char* merged = color.mergeBlend != 0u ? "blending into " : "partial writes of ";

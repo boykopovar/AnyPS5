@@ -14903,11 +14903,14 @@ void unorm10_10_10_2TargetTests() {
     }
     auto changed = queue;
     for (std::uint32_t i = 0; i < 4; ++i) changed.context[0x105 + i] = 0;
-    changed.context[0x1e0] = 0x60010001u;
-    Require(!AgcDriver::Graphics::DecodeState(changed).blends[0].blendEnable, "a blend that writes the source into a 10_10_10_2 unorm target kept blending");
-    for (const auto control : {0x40010504u, 0x61010001u}) {
-        changed.context[0x1e0] = control;
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "blending into a 10_10_10_2 unorm color target is unsupported");
+    for (std::uint32_t swap = 0; swap < orders.size(); ++swap) {
+        changed.context[0x31c] = queue.context.at(0x31c) | (swap << 11u);
+        changed.context[0x1e0] = 0x60010001u;
+        Require(!AgcDriver::Graphics::DecodeState(changed).blends[0].blendEnable, "a blend that writes the source into a 10_10_10_2 unorm target with component swap " + std::to_string(swap) + " kept blending");
+        for (const auto control : {0x40010504u, 0x61010001u}) {
+            changed.context[0x1e0] = control;
+            expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "blending into a 10_10_10_2 unorm color target is unsupported");
+        }
     }
     changed = queue;
     changed.context[0x31c] |= 0x40000u;
@@ -14980,7 +14983,10 @@ void unorm4_4_4_4TargetTests() {
             Require(!result.blend.blendEnable && result.color.componentMapping == mapping, "a reversed 4_4_4_4 replacement must keep its component order and bypass blending");
         }
         replacement.context[0x1e0] = 0x61010001u;
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(replacement); }, "blending into a color target with a reversed component order");
+        for (const auto swap : {2u, 3u}) {
+            replacement.context[0x31c] = (replacement.context.at(0x31c) & ~(3u << 11u)) | (swap << 11u);
+            expectFailure([&] { AgcDriver::Graphics::DecodeState(replacement); }, "blending into a 4_4_4_4 unorm color target is unsupported");
+        }
     }
 
     auto changed = queue;
