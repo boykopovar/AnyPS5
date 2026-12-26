@@ -63,12 +63,18 @@ def read_version_info(path):
 def check_archive(path, scratch):
     count = 0
     issues = []
+    runtime_names = {}
     try:
         with tarfile.open(path, "r|gz") as archive:
             for member in archive:
                 parts = PurePosixPath(member.name).parts
                 if len(parts) != 2 or parts[0] != "libs" or not RUNTIME.search(parts[1]):
                     continue
+                normalized = PurePosixPath(member.name).as_posix()
+                previous = runtime_names.get(normalized)
+                if previous is not None:
+                    raise ValueError(f"{path}: duplicate runtime destination from archive members {previous!r} and {member.name!r}")
+                runtime_names[normalized] = member.name
                 if not member.isfile():
                     raise ValueError(f"{path}:{member.name}: expected a regular runtime file")
                 with archive.extractfile(member) as source, scratch.open("wb") as output:
