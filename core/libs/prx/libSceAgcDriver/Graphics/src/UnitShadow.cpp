@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -21,6 +22,7 @@
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <type_traits>
 
 namespace AgcDriver::Graphics {
 
@@ -98,7 +100,10 @@ struct UnitShadow {
     // allocation is not retried before the noted present.
     std::vector<std::shared_ptr<ShadowSlab>> slabs;
     std::vector<std::uint64_t> slabFailedUntil;
+    std::vector<std::uint64_t> liveBits;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> liveRanges;
     std::uint32_t liveUnits = 0;
+    bool rangesDirty = false;
 
     struct SlabOverlay {
         std::uint64_t begin = 0;
@@ -125,6 +130,96 @@ struct UnitShadow {
     std::uint64_t ImportEnd() const { return importBase + importBytes; }
     std::pair<std::uint64_t, std::uint64_t> UnitRange(std::uint64_t unit) const { return {std::max(UnitBegin(unit), importBase), std::min(UnitBegin(unit + 1), ImportEnd())}; }
     bool Live(std::uint64_t unit) const { return generation[unit] != 0 && published[unit] == 0; }
+    bool SetLiveBit(std::uint64_t unit) {
+        const auto mask = std::uint64_t{1} << (unit & 63u);
+        auto& word = liveBits[static_cast<std::size_t>(unit >> 6u)];
+        if ((word & mask) != 0) return false;
+        word |= mask;
+        ++liveUnits;
+        rangesDirty = true;
+        DirtySlab(unit);
+        return true;
+    }
+    bool ClearLiveBit(std::uint64_t unit) {
+        const auto mask = std::uint64_t{1} << (unit & 63u);
+        auto& word = liveBits[static_cast<std::size_t>(unit >> 6u)];
+        if ((word & mask) == 0) return false;
+        word &= ~mask;
+        --liveUnits;
+        rangesDirty = true;
+        DirtySlab(unit);
+        return true;
+    }
+    bool HasLiveInRange(std::uint64_t first, std::uint64_t last) const {
+        if (liveUnits == 0 || first > last) return false;
+        const auto firstWord = static_cast<std::size_t>(first >> 6u);
+        const auto lastWord = static_cast<std::size_t>(last >> 6u);
+        const auto lowMask = ~std::uint64_t{0} << (first & 63u);
+        const auto highMask = ~std::uint64_t{0} >> (63u - (last & 63u));
+        if (firstWord == lastWord) return (liveBits[firstWord] & lowMask & highMask) != 0;
+        if ((liveBits[firstWord] & lowMask) != 0) return true;
+        for (std::size_t w = firstWord + 1; w < lastWord; ++w) {
+            if (liveBits[w] != 0) return true;
+        }
+        return (liveBits[lastWord] & highMask) != 0;
+    }
+    template<typename TVisit>
+    void ForEachLive(std::uint64_t first, std::uint64_t last, TVisit&& visit) const {
+        if (liveUnits == 0 || first > last) return;
+        const auto firstWord = static_cast<std::size_t>(first >> 6u);
+        const auto lastWord = static_cast<std::size_t>(last >> 6u);
+        const auto lowMask = ~std::uint64_t{0} << (first & 63u);
+        const auto highMask = ~std::uint64_t{0} >> (63u - (last & 63u));
+        for (std::size_t w = firstWord; w <= lastWord; ++w) {
+            auto word = liveBits[w];
+            if (w == firstWord) word &= lowMask;
+            if (w == lastWord) word &= highMask;
+            const auto baseUnit = static_cast<std::uint64_t>(w) << 6u;
+            while (word != 0) {
+                const auto bit = static_cast<std::uint64_t>(std::countr_zero(word));
+                if constexpr (std::is_void_v<std::invoke_result_t<TVisit&, std::uint64_t>>) {
+                    visit(baseUnit + bit);
+                } else {
+                    if (visit(baseUnit + bit)) return;
+                }
+                word &= word - 1;
+            }
+        }
+    }
+    void RebuildLiveRanges() {
+        liveRanges.clear();
+        if (liveUnits == 0) {
+            rangesDirty = false;
+            return;
+        }
+        const auto total = Units();
+        const auto append = [&](std::uint64_t runFirst, std::uint64_t runLast) {
+            const auto begin = UnitRange(runFirst).first;
+            const auto end = UnitRange(runLast).second;
+            if (end <= begin) return;
+            if (!liveRanges.empty() && liveRanges.back().second >= begin) liveRanges.back().second = std::max(liveRanges.back().second, end);
+            else liveRanges.emplace_back(begin, end);
+        };
+        for (std::size_t w = 0; w < liveBits.size(); ++w) {
+            auto word = liveBits[w];
+            if (word == 0) continue;
+            const auto baseUnit = static_cast<std::uint64_t>(w) << 6u;
+            if (word == ~std::uint64_t{0}) {
+                const auto runLast = std::min(baseUnit + 63u, total - 1u);
+                append(baseUnit, runLast);
+                continue;
+            }
+            while (word != 0) {
+                const auto startBit = static_cast<unsigned>(std::countr_zero(word));
+                const auto shifted = word >> startBit;
+                const auto runLen = static_cast<unsigned>(std::countr_one(shifted));
+                append(baseUnit + startBit, baseUnit + startBit + runLen - 1u);
+                if (startBit + runLen >= 64u) break;
+                word &= ~((~std::uint64_t{0} >> (64u - runLen)) << startBit);
+            }
+        }
+        rangesDirty = false;
+    }
     void DirtySlab(std::uint64_t unit) {
         const auto idx = static_cast<std::size_t>(unit / SlabUnits());
         if (idx < slabCache.size()) slabCache[idx].dirty = true;
@@ -181,9 +276,15 @@ struct UnitShadow {
         if (cache.liveUnits == 0) cache.minGeneration = 0;
     }
     void Recount() {
+        std::fill(liveBits.begin(), liveBits.end(), 0);
         std::uint32_t live = 0;
-        for (std::uint64_t unit = 0; unit < Units(); ++unit) live += Live(unit) ? 1u : 0u;
+        for (std::uint64_t unit = 0; unit < Units(); ++unit) {
+            if (!Live(unit)) continue;
+            liveBits[static_cast<std::size_t>(unit >> 6u)] |= std::uint64_t{1} << (unit & 63u);
+            ++live;
+        }
         liveUnits = live;
+        rangesDirty = true;
     }
 };
 
@@ -286,6 +387,7 @@ std::shared_ptr<UnitShadow> findOrCreate(Shadows& registry, const Context& conte
     const auto slabs = (units + SlabUnits() - 1) / SlabUnits();
     shadow->slabs.assign(static_cast<std::size_t>(slabs), nullptr);
     shadow->slabFailedUntil.assign(static_cast<std::size_t>(slabs), 0);
+    shadow->liveBits.assign(static_cast<std::size_t>((units + 63u) / 64u), 0);
     shadow->slabCache.assign(static_cast<std::size_t>(slabs), {});
     registry.byBase.emplace(import.base, shadow);
     return shadow;
@@ -542,11 +644,11 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
         std::uint64_t walkFirst = last + 1, walkLast = first;
         {
             std::lock_guard lock(registry.mutex);
-            for (auto unit = first; unit <= last; ++unit) {
-                if (!selected[static_cast<std::size_t>(unit - first)] || !shadow->Live(unit)) continue;
+            shadow->ForEachLive(first, last, [&](std::uint64_t unit) {
+                if (selected[static_cast<std::size_t>(unit - first)] == 0) return;
                 walkFirst = std::min(walkFirst, unit);
                 walkLast = std::max(walkLast, unit);
-            }
+            });
         }
         if (walkFirst > walkLast) return 0;
         const auto walkBegin = std::max(shadow->UnitBegin(walkFirst), shadow->importBase);
@@ -557,23 +659,22 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
         std::lock_guard lock(registry.mutex);
         std::vector<std::uint8_t> changed, cpu;
         changedUnits(*shadow, first, last, changed, cpu);
-        std::uint32_t ended = 0;
-        for (auto unit = first; unit <= last; ++unit) {
+        bool ended = false;
+        shadow->ForEachLive(first, last, [&](std::uint64_t unit) {
             const auto k = static_cast<std::size_t>(unit - first);
-            if (!selected[k] || !shadow->Live(unit)) continue;
+            if (selected[k] == 0) return;
             if (changed[k] == GuestMemory::BlockWritten) {
-                // Newer bytes reached the import since the retile: the slab's are dead.
                 shadow->generation[unit] = 0;
-                ++ended;
+                if (shadow->ClearLiveBit(unit)) ended = true;
                 (cpu[k] != 0 ? Stats().staleDroppedCpu : Stats().staleDroppedDriver).fetch_add(1, std::memory_order_relaxed);
-                continue;
+                return;
             }
             const auto slabIndex = static_cast<std::size_t>(unit / SlabUnits());
             const auto& slab = shadow->slabs[slabIndex];
             if (slab == nullptr) {
                 shadow->generation[unit] = 0;
-                ++ended;
-                continue;
+                if (shadow->ClearLiveBit(unit)) ended = true;
+                return;
             }
             const auto [unitBegin, unitEnd] = shadow->UnitRange(unit);
             bool copied = false;
@@ -594,16 +695,12 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
                 copied = true;
             }
             shadow->published[unit] = 1;
-            ++ended;
-            if (!copied) continue;
+            if (shadow->ClearLiveBit(unit)) ended = true;
+            if (!copied) return;
             slab->lastUse = Recorder::Presents();
             ++units;
-        }
-        shadow->liveUnits -= ended;
-        if (ended != 0) {
-            shadow->DirtySlabs(first, last);
-            liveChanged();
-        }
+        });
+        if (ended) liveChanged();
     }
     if (units == 0) return 0;
     Stats().published[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
@@ -621,17 +718,23 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
 std::size_t publishRange(const std::shared_ptr<UnitShadow>& shadow, std::uint64_t address, std::uint64_t end, PublishScope scope, PublishReason reason) {
     const auto begin = std::max(address, shadow->importBase);
     const auto stop = std::min(end, shadow->ImportEnd());
-    if (stop <= begin || shadow->liveUnits == 0) return 0;
+    if (stop <= begin) return 0;
     const auto first = shadow->UnitOf(begin);
     const auto last = shadow->UnitOf(stop - 1);
-    std::vector<std::uint8_t> selected(static_cast<std::size_t>(last - first + 1), 0);
+    std::vector<std::uint8_t> selected;
     bool any = false;
-    for (auto unit = first; unit <= last; ++unit) {
-        const auto [unitBegin, unitEnd] = shadow->UnitRange(unit);
-        const bool whole = address <= unitBegin && end >= unitEnd;
-        if (scope == PublishScope::PartialUnits && whole) continue;
-        selected[static_cast<std::size_t>(unit - first)] = 1;
-        any = true;
+    {
+        auto& registry = Registry();
+        std::lock_guard lock(registry.mutex);
+        if (!shadow->HasLiveInRange(first, last)) return 0;
+        shadow->ForEachLive(first, last, [&](std::uint64_t unit) {
+            const auto [unitBegin, unitEnd] = shadow->UnitRange(unit);
+            const bool whole = address <= unitBegin && end >= unitEnd;
+            if (scope == PublishScope::PartialUnits && whole) return;
+            if (selected.empty()) selected.assign(static_cast<std::size_t>(last - first + 1), 0);
+            selected[static_cast<std::size_t>(unit - first)] = 1;
+            any = true;
+        });
     }
     return any ? publishUnits(shadow, first, last, selected, reason) : 0;
 }
@@ -664,17 +767,17 @@ bool evictOne(Shadows& registry) {
     auto& slab = victim->slabs[victimSlab];
     if (slab == nullptr) return true;
     if (TraceEnabled()) std::fprintf(stderr, "[shadow] evict slab %zu of import 0x%llx (%.1f MiB, %zu units published)\n", victimSlab, static_cast<unsigned long long>(victim->importBase), SlabBytes(*slab) / 1048576.0, published);
-    // Its units read from the import from now on (the publish put their bytes there).
+    bool cleared = false;
     for (auto unit = firstUnit; unit <= lastUnit; ++unit) {
         victim->generation[unit] = 0;
         victim->published[unit] = 0;
+        if (victim->ClearLiveBit(unit)) cleared = true;
     }
-    victim->Recount();
-    victim->DirtySlabs(firstUnit, lastUnit);
-    liveChanged();
+    if (cleared) liveChanged();
     registry.liveBytes -= SlabBytes(*slab);
     --registry.liveSlabs;
     slab.reset();
+    victim->DirtySlabs(firstUnit, lastUnit);
     Stats().evictions.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -781,10 +884,8 @@ std::shared_ptr<const LiveRanges> currentLiveRanges() {
     auto& ranges = built->ranges;
     for (const auto& [base, shadow] : registry.byBase) {
         if (shadow->liveUnits == 0) continue;
-        for (std::uint64_t unit = 0; unit < shadow->Units(); ++unit) {
-            if (!shadow->Live(unit)) continue;
-            const auto [begin, end] = shadow->UnitRange(unit);
-            if (end <= begin) continue;
+        if (shadow->rangesDirty) shadow->RebuildLiveRanges();
+        for (const auto& [begin, end] : shadow->liveRanges) {
             if (!ranges.empty() && ranges.back().second >= begin) ranges.back().second = std::max(ranges.back().second, end);
             else ranges.emplace_back(begin, end);
         }
@@ -845,13 +946,12 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> LiveShadowedRanges(std::uin
         const auto begin = std::max(address, shadow->importBase);
         const auto stop = std::min(end, shadow->ImportEnd());
         if (stop <= begin) continue;
-        for (auto unit = shadow->UnitOf(begin); unit <= shadow->UnitOf(stop - 1); ++unit) {
-            if (!shadow->Live(unit)) continue;
+        shadow->ForEachLive(shadow->UnitOf(begin), shadow->UnitOf(stop - 1), [&](std::uint64_t unit) {
             const auto [unitBegin, unitEnd] = shadow->UnitRange(unit);
-            if (unitEnd <= unitBegin || (scope == PublishScope::PartialUnits && address <= unitBegin && end >= unitEnd)) continue;
+            if (unitEnd <= unitBegin || (scope == PublishScope::PartialUnits && address <= unitBegin && end >= unitEnd)) return;
             if (!ranges.empty() && ranges.back().second == unitBegin) ranges.back().second = unitEnd;
             else ranges.emplace_back(unitBegin, unitEnd);
-        }
+        });
     }
     if (ranges.size() > 8) ranges.assign(1, {ranges.front().first, ranges.back().second});
     return ranges;
@@ -1066,8 +1166,7 @@ void MarkShadowed(const HostImport& import, std::span<const ShadowedRange> range
                 const auto from = static_cast<std::uint32_t>(std::max(begin, shadow->UnitBegin(unit)) - shadow->UnitBegin(unit));
                 const auto to = static_cast<std::uint32_t>(std::min(end, shadow->UnitBegin(unit + 1)) - shadow->UnitBegin(unit));
                 auto& produced = shadow->produced[unit];
-                if (!shadow->Live(unit)) {
-                    ++shadow->liveUnits;
+                if (shadow->SetLiveBit(unit)) {
                     turnedLive = true;
                     produced.clear();
                 }
@@ -1105,23 +1204,21 @@ void RetireShadow(VkDevice device, const HostImport& import, const std::function
         if (shadow == nullptr) return;
         // The memory the title took back holds its bytes now: only a unit still inside a readable
         // registered range receives its results.
-        selected.assign(static_cast<std::size_t>(shadow->Units()), 0);
-        for (std::uint64_t unit = 0; unit < shadow->Units(); ++unit) {
-            if (!shadow->Live(unit)) continue;
-            const auto [begin, end] = shadow->UnitRange(unit);
-            if (end > begin && registered(begin, end)) {
-                selected[static_cast<std::size_t>(unit)] = 1;
-                any = true;
-            } else {
-                shadow->generation[unit] = 0;
-                ++dropped;
-            }
+        if (shadow->liveUnits != 0 && shadow->Units() != 0) {
+            selected.assign(static_cast<std::size_t>(shadow->Units()), 0);
+            shadow->ForEachLive(0, shadow->Units() - 1, [&](std::uint64_t unit) {
+                const auto [begin, end] = shadow->UnitRange(unit);
+                if (end > begin && registered(begin, end)) {
+                    selected[static_cast<std::size_t>(unit)] = 1;
+                    any = true;
+                } else {
+                    shadow->generation[unit] = 0;
+                    shadow->ClearLiveBit(unit);
+                    ++dropped;
+                }
+            });
         }
-        shadow->Recount();
-        if (dropped != 0) {
-            if (shadow->Units() != 0) shadow->DirtySlabs(0, shadow->Units() - 1);
-            liveChanged();
-        }
+        if (dropped != 0) liveChanged();
     }
     if (dropped != 0) Stats().droppedOnRetire.fetch_add(dropped, std::memory_order_relaxed);
     std::size_t published = 0;
@@ -1153,13 +1250,17 @@ bool RetireShadowReadsRegistered(const HostImport& import) {
     auto& registry = Registry();
     std::lock_guard lock(registry.mutex);
     const auto shadow = find(registry, import);
-    if (shadow == nullptr || shadow->liveUnits == 0) return false;
-    for (std::uint64_t unit = 0; unit < shadow->Units(); ++unit) {
-        if (!shadow->Live(unit)) continue;
+    if (shadow == nullptr || shadow->liveUnits == 0 || shadow->Units() == 0) return false;
+    bool reads = false;
+    shadow->ForEachLive(0, shadow->Units() - 1, [&](std::uint64_t unit) {
         const auto [begin, end] = shadow->UnitRange(unit);
-        if (end > begin) return true;
-    }
-    return false;
+        if (end > begin) {
+            reads = true;
+            return true;
+        }
+        return false;
+    });
+    return reads;
 }
 
 std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uint64_t address, std::size_t bytes, bool writable) {
@@ -1212,16 +1313,13 @@ std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uin
                     }
                 }
             } else {
-                std::uint64_t seen = 0;
-                for (auto unit = first; unit <= last && seen < shadow->liveUnits; ++unit) {
-                    if (!shadow->Live(unit)) continue;
-                    ++seen;
+                shadow->ForEachLive(first, last, [&](std::uint64_t unit) {
                     if (!liveRuns.empty() && liveRuns.back().second + 1 == unit) {
                         liveRuns.back().second = unit;
                     } else {
                         liveRuns.emplace_back(unit, unit);
                     }
-                }
+                });
             }
             if (!liveRuns.empty()) candidates.push_back({shadow, first, last, std::move(liveRuns), {}, std::move(slabs)});
             return false;
@@ -1314,7 +1412,7 @@ std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uin
                             if (changed[k] == GuestMemory::BlockWritten) {
                                 shadow->generation[unit] = 0;
                                 shadow->published[unit] = 0;
-                                shadow->DirtySlab(unit);
+                                shadow->ClearLiveBit(unit);
                                 (cpu[k] != 0 ? Stats().staleDroppedCpu : Stats().staleDroppedDriver).fetch_add(1, std::memory_order_relaxed);
                                 slabDroppedStale = true;
                                 droppedStale = true;
@@ -1356,10 +1454,7 @@ std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uin
                         shadow->slabCache[s].verifiedGen = minObservedGen;
                     }
                 }
-                if (droppedStale) {
-                    shadow->Recount();
-                    liveChanged();
-                }
+                if (droppedStale) liveChanged();
             }
         } else {
             for (const auto& candidate : candidates) {
@@ -1380,7 +1475,7 @@ std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uin
                         if (changed[k] == GuestMemory::BlockWritten) {
                             shadow->generation[unit] = 0;
                             shadow->published[unit] = 0;
-                            shadow->DirtySlab(unit);
+                            shadow->ClearLiveBit(unit);
                             (cpu[k] != 0 ? Stats().staleDroppedCpu : Stats().staleDroppedDriver).fetch_add(1, std::memory_order_relaxed);
                             droppedStale = true;
                             continue;
@@ -1417,10 +1512,7 @@ std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uin
                     }
                     if (anyFallback) fallbacks.push_back({shadow, runFirst, runLast, std::move(selected)});
                 }
-                if (droppedStale) {
-                    shadow->Recount();
-                    liveChanged();
-                }
+                if (droppedStale) liveChanged();
             }
         }
     }
@@ -1482,20 +1574,14 @@ void FilterShadowOverlayWrites(VkDevice device, std::span<const ShadowBdaOverlay
         const auto first = shadow->UnitOf(overlap.cBegin);
         const auto last = shadow->UnitOf(overlap.cEnd - 1);
         changedUnits(*shadow, first, last, changed, cpu);
-        std::uint32_t dropped = 0;
         for (auto unit = first; unit <= last; ++unit) {
             const auto k = static_cast<std::size_t>(unit - first);
             if (shadow->Live(unit) && changed[k] == GuestMemory::BlockWritten) {
                 shadow->generation[unit] = 0;
                 shadow->published[unit] = 0;
+                if (shadow->ClearLiveBit(unit)) cleared = true;
                 (cpu[k] != 0 ? Stats().staleDroppedCpu : Stats().staleDroppedDriver).fetch_add(1, std::memory_order_relaxed);
-                ++dropped;
             }
-        }
-        if (dropped != 0) {
-            shadow->liveUnits -= dropped;
-            shadow->DirtySlabs(first, last);
-            cleared = true;
         }
     }
     if (cleared) liveChanged();

@@ -327,6 +327,71 @@ void RunImportEdgeUnitPublish(AgcDriver::VulkanDevice& device, const GuestBlock&
     RequireQuarters(last, {Initial, Initial, SlabWord, Initial}, end);
 }
 
+void RunShadowLiveRangeWords(AgcDriver::VulkanDevice& device, const GuestBlock& guest) {
+    using namespace AgcDriver::Graphics;
+    const std::string what = "storage flush ordering, unit shadow live-bit words across ranges: ";
+    if (!UnitShadowEnabled()) {
+        std::puts("unit shadows are off: the live-bit word case is skipped");
+        return;
+    }
+    const auto image = StoreImage(device, guest, 0, Standard256B);
+    Require(StorageTexture::FlushPending(image, ImageBytes, nullptr, "test", PublishScope::None), what + "the image's store left no results pending");
+    if (!AnyShadowedOverlaps(image, ShadowUnitBytes)) {
+        std::puts("the write-back did not retile into the unit shadow: the live-bit word case is skipped");
+        return;
+    }
+    device.WaitIdle();
+    const auto& context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto u = [&](std::size_t index) { return guest.Address() + index * ShadowUnitBytes; };
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        const auto* import = ExistingHostImportFor(context, guest.Address(), guest.Bytes());
+        Require(import != nullptr, what + "the guest block has no host import after the write-back");
+        auto* recorder = Recorder::Active();
+        Require(recorder != nullptr, what + "no active recorder");
+        AgcDriver::GuestMemory::CollectWritesUncached(guest.Address(), guest.Bytes());
+        const auto dstA = ShadowDestinationFor(context, *import, u(62), u(65));
+        if (!dstA.has_value()) {
+            std::puts("the unit shadow slab size splits units 62..64 across slabs: the live-bit word case is skipped");
+            return;
+        }
+        const auto dstB = ShadowDestinationFor(context, *import, u(70), u(71));
+        Require(dstB.has_value(), what + "the import has no unit shadow destination across words");
+        const auto commands = recorder->Commands();
+        recorder->Keep(dstA->slab);
+        recorder->Keep(dstB->slab);
+        context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, dstA->buffer, dstA->offset, 3u * ShadowUnitBytes, SlabWord);
+        context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, dstB->buffer, dstB->offset, ShadowUnitBytes, SlabWord);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        recorder->MarkCovered(VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        const std::array<ShadowedRange, 2> ranges{{{u(62), u(65), dstA->slab}, {u(70), u(71), dstB->slab}}};
+        MarkShadowed(*import, ranges, AgcDriver::GuestMemory::TrackerGeneration());
+        recorder->Sync();
+    }
+    Require(!LiveUnitsClear(u(62), ShadowUnitBytes) && !LiveUnitsClear(u(63), ShadowUnitBytes) && !LiveUnitsClear(u(64), ShadowUnitBytes), what + "cross-word units not reported live");
+    Require(!LiveUnitsClear(u(70), ShadowUnitBytes), what + "high-word sparse unit not reported live");
+    Require(LiveUnitsClear(u(65), 5u * ShadowUnitBytes), what + "empty unit gap reported shadowed");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> clearSpan{{{u(65), u(70)}, {u(71), u(75)}}};
+    Require(!AnyShadowedOverlaps(clearSpan), what + "span overlap check matched empty gaps");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> hitSpan{{{u(65), u(70)}, {u(64), u(65)}}};
+    Require(AnyShadowedOverlaps(hitSpan), what + "span overlap check missed second-word live unit");
+    const auto coalesced = LiveShadowedRanges(u(60), 12u * ShadowUnitBytes, PublishScope::Whole);
+    Require(coalesced.size() == 2 && coalesced[0] == std::pair{u(62), u(65)} && coalesced[1] == std::pair{u(70), u(71)}, what + "live shadowed ranges did not coalesce across the 64-bit word boundary");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(PublishShadow(u(65), 5u * ShadowUnitBytes, PublishScope::Whole, PublishReason::Address) == 0, what + "empty-gap publish selected a unit");
+        Require(PublishShadow(u(63), 2u * ShadowUnitBytes, PublishScope::Whole, PublishReason::Address) == 2, what + "cross-word publish did not select 2 units");
+    }
+    device.WaitIdle();
+    Require(!LiveUnitsClear(u(62), ShadowUnitBytes) && LiveUnitsClear(u(63), 2u * ShadowUnitBytes) && !LiveUnitsClear(u(70), ShadowUnitBytes), what + "post-publish live bits mismatch");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(PublishShadow(u(62), 9u * ShadowUnitBytes, PublishScope::Whole, PublishReason::Address) == 2, what + "final sparse publish did not select remaining 2 units");
+    }
+    device.WaitIdle();
+    Require(LiveUnitsClear(u(60), 12u * ShadowUnitBytes), what + "live bits still set after publishing all shadowed units");
+}
+
 void Run(AgcDriver::VulkanDevice& device, const GuestBlock& guest, std::size_t offset, bool submit, const char* name) {
     const auto* words = guest.Words() + offset / 4u;
     const auto image = guest.Address() + offset;
@@ -508,6 +573,8 @@ int main(int argc, char** argv) {
         RunPartlyShadowedUnitPublish(*device, partly);
         GuestBlock edge(watched, 2u * BlockBytes, ShadowUnitBytes / 4u);
         RunImportEdgeUnitPublish(*device, edge, ShadowUnitBytes / 4u);
+        GuestBlock multi(watched, 6u * BlockBytes);
+        RunShadowLiveRangeWords(*device, multi);
         std::puts("storage flush ordering tests passed");
         return 0;
     } catch (const std::exception& error) {
