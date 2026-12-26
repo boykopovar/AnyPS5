@@ -177,6 +177,7 @@ struct DeviceBarriers {
     std::uint32_t uniform = 0;
     std::uint32_t workgroup = 0;
     std::uint32_t otherScope = 0;
+    std::uint32_t otherSemantics = 0;
 };
 
 DeviceBarriers deviceBarriers(std::span<const std::uint32_t> code, bool workgroupSemantics, std::span<const std::uint32_t> userData, ShaderRecompiler::ShaderStage stage = ShaderRecompiler::ShaderStage::Compute) {
@@ -194,7 +195,8 @@ DeviceBarriers deviceBarriers(std::span<const std::uint32_t> code, bool workgrou
             continue;
         }
         if (semantics->second == (spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsUniformMemoryMask)) ++barriers.uniform;
-        if (semantics->second == (spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask)) ++barriers.workgroup;
+        else if (semantics->second == (spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask)) ++barriers.workgroup;
+        else ++barriers.otherSemantics;
     }
     return barriers;
 }
@@ -212,34 +214,40 @@ void verifyDeviceAtomicMemoryBarrierSemantics() {
     }
 }
 
+bool onlyWorkgroupBarriers(const DeviceBarriers& barriers, std::uint32_t count, std::uint32_t ldsBarriers) {
+    return barriers.workgroup == count && barriers.uniform == 0 && barriers.otherScope == ldsBarriers && barriers.otherSemantics == 0;
+}
+
 void verifyAddressStoreBarriers() {
     const std::array<std::uint32_t, 10> userData{0x1000u, 0u, 256u, 0x31016facu, 0x1000u, 0u, 0u, 0u, 0x1000u, 0u};
     struct Store {
         const char* name;
         std::uint32_t instruction;
         std::uint32_t operands;
+        bool routesToLds;
     };
     const std::array<Store, 8> stores{{
-        {"global_store_byte", 0xdc608000u, 0x00040401u},
-        {"global_store_dword", 0xdc708000u, 0x00040401u},
-        {"global_store_dwordx2", 0xdc748000u, 0x00040401u},
-        {"flat_store_dword", 0xdc700000u, 0x007d0406u},
-        {"flat_store_dwordx2", 0xdc740000u, 0x007d0406u},
-        {"buffer_store_dword over the whole window", 0xe0701000u, 0x80020401u},
-        {"buffer_store_dwordx4 over the whole window", 0xe0781000u, 0x80020401u},
-        {"buffer_store_format_x over the whole window", 0xe0101000u, 0x80020401u},
+        {"global_store_byte", 0xdc608000u, 0x00040401u, false},
+        {"global_store_dword", 0xdc708000u, 0x00040401u, false},
+        {"global_store_dwordx2", 0xdc748000u, 0x00040401u, false},
+        {"flat_store_dword", 0xdc700000u, 0x007d0406u, true},
+        {"flat_store_dwordx2", 0xdc740000u, 0x007d0406u, true},
+        {"buffer_store_dword over the whole window", 0xe0701000u, 0x80020401u, false},
+        {"buffer_store_dwordx4 over the whole window", 0xe0781000u, 0x80020401u, false},
+        {"buffer_store_format_x over the whole window", 0xe0101000u, 0x80020401u, false},
     }};
     for (const auto& store : stores) {
         const std::array<std::uint32_t, 10> bound{0xbe8a03c1u, 0xbe8b03ffu, 0x31016facu, 0x34020082u, 0xe0301000u, 0x80000401u, 0xbf8c0000u, store.instruction, store.operands, 0xbf810000u};
-        const auto workgroup = deviceBarriers(bound, true, userData);
-        require(workgroup.uniform == 0 && workgroup.workgroup == 1, std::string(store.name) + " with workgroup-memory barrier flag did not emit one WorkgroupMemory barrier");
         const auto none = deviceBarriers(bound, false, userData);
-        require(none.uniform == 0 && none.workgroup == 0, std::string(store.name) + " emitted a device barrier by default");
+        const auto ldsBarriers = store.routesToLds ? none.otherScope : 0u;
+        require(onlyWorkgroupBarriers(none, 0, ldsBarriers), std::string(store.name) + " emitted a memory barrier by default");
+        const auto workgroup = deviceBarriers(bound, true, userData);
+        require(onlyWorkgroupBarriers(workgroup, 1, ldsBarriers), std::string(store.name) + " with workgroup-memory barrier flag did not emit exactly one WorkgroupMemory barrier");
         const auto pixel = deviceBarriers(bound, true, userData, ShaderRecompiler::ShaderStage::Fragment);
-        require(pixel.uniform == 0 && pixel.workgroup == 0, std::string(store.name) + " emitted a device barrier in a pixel shader");
+        require(onlyWorkgroupBarriers(pixel, 0, 0), std::string(store.name) + " emitted a memory barrier in a pixel shader");
         const std::array<std::uint32_t, 7> unbound{0xbe8a03c1u, 0xbe8b03ffu, 0x31016facu, 0x34020082u, store.instruction, store.operands, 0xbf810000u};
         const auto alone = deviceBarriers(unbound, true, userData);
-        require(alone.uniform == 0 && alone.workgroup == 0, std::string(store.name) + " emitted a device barrier in a program without bound buffers");
+        require(onlyWorkgroupBarriers(alone, 0, ldsBarriers), std::string(store.name) + " emitted a memory barrier in a program without bound buffers");
     }
 }
 
