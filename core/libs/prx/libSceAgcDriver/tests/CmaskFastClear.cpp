@@ -1,12 +1,20 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Cover_vert_spv.h"
 #include "Cover_frag_spv.h"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +26,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -188,6 +197,52 @@ void queuedClear(AgcDriver::VulkanDevice& device) {
     expect(device, color, [](std::uint32_t x, std::uint32_t y) { return x >= 40 || y < 4 ? Drawn : Clear; }, "a target cleared by a queued store between draws");
 }
 
+std::span<std::uint8_t> importableCmask(std::size_t bytes) {
+    constexpr std::size_t blockBytes = 65536;
+#ifdef _WIN32
+    auto* block = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, blockBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+    auto* block = static_cast<std::uint8_t*>(std::aligned_alloc(blockBytes, blockBytes));
+#endif
+    Require(block != nullptr && bytes <= blockBytes, "cannot allocate a block for the CMASK");
+    GuestAllocations::Mutation().Add(block, blockBytes, true, true, true);
+    return {block, bytes};
+}
+
+void finish(std::uint64_t address, std::size_t bytes) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (bool submitted = false, settled = false; !settled; std::this_thread::yield()) {
+        Require(std::chrono::steady_clock::now() < deadline, "the device never finished a fill of the CMASK");
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        if (!submitted) Recorder::Active()->Submit();
+        submitted = true;
+        settled = Recorder::Active()->PendingWriteSettled(address, bytes);
+    }
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    Require(Recorder::Active()->FinishedWriteOverlaps(address, bytes), "the recorder took a finished fill of the CMASK from its list at once");
+}
+
+void finishedClear(AgcDriver::VulkanDevice& device) {
+    auto color = target(ColorTileMode::RenderTarget);
+    const auto cmask = importableCmask(color.cmaskBytes);
+    color.cmaskAddress = reinterpret_cast<std::uintptr_t>(cmask.data());
+    color.dccAddress = reinterpret_cast<std::uintptr_t>(Keys.data());
+    Keys.fill(0xffu);
+    prepare(color, [](std::uint32_t, std::uint32_t) { return false; });
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        if (!device.FillBuffer(color.cmaskAddress, color.cmaskBytes, std::array<std::uint32_t, 4>{})) {
+            std::printf("the case of a finished clear is left out, the device does not import guest memory\n");
+            return;
+        }
+    }
+    finish(color.cmaskAddress, color.cmaskBytes);
+    std::ranges::fill(cmask, std::uint8_t{0xffu});
+    draw(device, color, {{0, 0}, {20, Height}});
+    expect(device, color, [](std::uint32_t x, std::uint32_t) { return x < 20 ? Drawn : Stale; }, "a DCC target whose CMASK the title expanded after a finished clear");
+    Require(std::ranges::all_of(cmask, [](std::uint8_t value) { return value == 0xffu; }), "a draw changed the CMASK that the title had expanded after a finished clear");
+}
+
 void unknownCode(AgcDriver::VulkanDevice& device) {
     const auto color = target(ColorTileMode::RenderTarget);
     prepare(color, [](std::uint32_t tileX, std::uint32_t tileY) { return tileX == 2 && tileY == 0; }, 3);
@@ -326,6 +381,7 @@ int main() {
         run(*device, ColorTileMode::RenderTarget, "SW_64KB_R_X");
         for (const std::uint32_t slice : {1u, 2u, 3u, 8u}) run(*device, ColorTileMode::RenderTarget, "SW_64KB_R_X", slice);
         queuedClear(*device);
+        finishedClear(*device);
         unknownCode(*device);
         oneFragment(*device);
         dccTarget(*device);
