@@ -674,7 +674,7 @@ public:
     std::uint64_t BudgetBytes() const;
     std::uint64_t SampleZeroBytes() const;
     std::uint64_t HeldBytes() const { return BudgetBytes() + SampleZeroBytes(); }
-    bool HoldsMemoryOn(std::uint32_t heap) const;
+    std::uint64_t HeldBytesOn(std::uint32_t heap) const;
     std::size_t OriginalSnapshotBytes() const { return original.capacity(); }
     std::size_t HeldBaselineBytes() const {
         std::size_t bytes = 0;

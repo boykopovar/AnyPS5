@@ -2497,14 +2497,18 @@ struct SampleZeroColorPipelines {
     ~SampleZeroColorPipelines() { ClearSampleZeroColors(device); }
 };
 
+std::optional<std::uint32_t> sampleCopyCount(const Context& context) {
+    for (const auto count : {2u, 4u, 8u}) {
+        if (SampleOrderStorageFormat(context, VK_FORMAT_R32_UINT, sizeof(std::uint32_t), count) == VK_FORMAT_R32_UINT) return count;
+    }
+    std::puts("skipped, the device has no multisampled R32_UINT storage images");
+    return std::nullopt;
+}
+
 bool TestStorageBudgetSampleCopy(Context context) {
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
-    constexpr std::array<std::uint32_t, 3> SampleCounts{2, 4, 8};
-    const auto samples = std::find_if(SampleCounts.begin(), SampleCounts.end(), [&](std::uint32_t count) { return SampleOrderStorageFormat(context, VK_FORMAT_R32_UINT, sizeof(std::uint32_t), count) == VK_FORMAT_R32_UINT; });
-    if (samples == SampleCounts.end()) {
-        std::puts("skipped, the device has no multisampled R32_UINT storage images");
-        return false;
-    }
+    const auto samples = sampleCopyCount(context);
+    if (!samples) return false;
     const auto heap = prepareStorageHeap(context);
     const SampleZeroColorPipelines pipelines{context.device};
     Block block(context);
@@ -2541,16 +2545,49 @@ bool TestStorageBudgetSampleCopy(Context context) {
     OverrideCacheBudgetForTest(0);
     Require(TextureCacheUsage().storageBytes == 2u * each, "the storage image cache still counts the multisampled copy of an evicted image");
     const auto uncached = StorageTexture::FindLive(block.Surface(3), SurfaceBytes);
-    uncached->SampleZeroAttachment(VK_FORMAT_R32_UINT, 0, 0, *samples);
     ClearCachedTextures(context.device);
     recorder.Sync();
     const auto kept = recorder.OpenKeptBytes();
     const std::array<std::uint32_t, 4> zero{};
     const char* refusal = "";
     Require(!uncached->Cached() && uncached->FillClear(zero, StorageTexture::WholeImage, refusal), std::string("an uncached storage image was not cleared in the open batch: ") + refusal);
-    Require(recorder.OpenKeptBytes() == kept + uncached->BudgetBytes() + uncached->SampleZeroBytes(), "an uncached storage image is charged to its batch without its multisampled copy: " + std::to_string(recorder.OpenKeptBytes() - kept) + " bytes");
+    const auto charged = [&] { return recorder.OpenKeptBytes() - kept; };
+    Require(charged() == uncached->BudgetBytes(), "an uncached storage image is charged " + std::to_string(charged()) + " bytes to its batch, not its " + std::to_string(uncached->BudgetBytes()));
+    uncached->SampleZeroAttachment(VK_FORMAT_R32_UINT, 0, 0, *samples);
+    for (const auto bytes : {uncached->HeldBytes(), uncached->HeldBytes(), uncached->BudgetBytes()}) {
+        recorder.KeepBytes(uncached.get(), static_cast<std::size_t>(bytes));
+        Require(charged() == uncached->BudgetBytes() + uncached->SampleZeroBytes(), "an uncached storage image that got a multisampled copy while its batch was open is charged " + std::to_string(charged()) + " bytes, not once with the copy");
+    }
     recorder.Sync();
     std::puts("storage budget multisampled copy tests passed");
+    return true;
+}
+
+bool TestStorageBudgetSampleCopyHost(Context context) {
+    const auto samples = sampleCopyCount(context);
+    if (!samples) return false;
+    const auto heap = prepareStorageHeap(context);
+    const SampleZeroColorPipelines pipelines{context.device};
+    Block block(context);
+    auto uncached = uncachedDeviceStorage(context, block, 4, 2, heap);
+    reportStorageHeapFull(context, true);
+    const auto oldest = cachedHostStorage(context, block.Surface(0), heap);
+    if (!oldest) {
+        std::puts("skipped, the device placed no storage image in a host heap");
+        return false;
+    }
+    reportStorageHeapFull(context, false);
+    oldest->lock()->SampleZeroAttachment(VK_FORMAT_R32_UINT, 0, 0, *samples);
+    Require(oldest->lock()->HeldBytesOn(heap) == oldest->lock()->SampleZeroBytes() && oldest->lock()->SampleZeroBytes() != 0, "the multisampled copy of a host-heap storage image is not on the device-local heap");
+    const auto each = uncached.front()->BudgetBytes();
+    requireOnHeap(CachedStorageSurface(context, Resource(block.Surface(1))), heap, "second storage image");
+    OverrideCacheBudgetForTest(3u * each);
+    requireOnHeap(CachedStorageSurface(context, Resource(block.Surface(2))), heap, "third storage image");
+    Require(!storageCached(block.Surface(0)) && storageCached(block.Surface(2)), "a device-local heap over its storage budget did not evict its least recently used image, whose multisampled copy is on that heap");
+    Require(!storageCached(block.Surface(1)) && StorageTexture::LiveBudgetBytes(context.device, heap) <= 3u * each, "the host-heap bytes of an evicted storage image were counted as released on the device-local heap, which stayed over its storage budget");
+    OverrideCacheBudgetForTest(0);
+    uncached.clear();
+    std::puts("storage budget host-heap image with a multisampled copy tests passed");
     return true;
 }
 
@@ -3400,7 +3437,7 @@ int main(int argc, char** argv) {
     try {
         const std::string mode = argc > 1 ? argv[1] : "";
         const bool memory = mode == "memory";
-        const bool dynamicBudget = memory || mode == "budget-report-age" || mode == "budget-pressure" || mode == "budget-pressure-zero" || mode == "budget-heap" || mode == "budget-storage-heap" || mode == "budget-storage-cached-host" || mode == "budget-storage-forced-host" || mode == "budget-storage-entries-host" || mode == "budget-storage-oversized" || mode == "budget-storage-sample-copy";
+        const bool dynamicBudget = memory || mode == "budget-report-age" || mode == "budget-pressure" || mode == "budget-pressure-zero" || mode == "budget-heap" || mode == "budget-storage-heap" || mode == "budget-storage-cached-host" || mode == "budget-storage-forced-host" || mode == "budget-storage-entries-host" || mode == "budget-storage-oversized" || mode == "budget-storage-sample-copy" || mode == "budget-storage-sample-copy-host";
         if (mode == "collect-refusals" || mode == "pending-fail-count" || mode.starts_with("lookup-memo-proofs")) {
 #ifdef _WIN32
             _putenv_s("APS5_PROFILE_DRAW", "1");
@@ -3476,7 +3513,7 @@ int main(int argc, char** argv) {
             ClearCachedTextures(context.device);
             return 0;
         }
-        if (mode == "budget-storage-heap" || mode == "budget-storage-cached-host" || mode == "budget-storage-forced-host" || mode == "budget-storage-entries-host" || mode == "budget-storage-oversized" || mode == "budget-storage-sample-copy") {
+        if (mode == "budget-storage-heap" || mode == "budget-storage-cached-host" || mode == "budget-storage-forced-host" || mode == "budget-storage-entries-host" || mode == "budget-storage-oversized" || mode == "budget-storage-sample-copy" || mode == "budget-storage-sample-copy-host") {
             bool ran = false;
             try {
                 if (mode == "budget-storage-oversized") {
@@ -3489,6 +3526,7 @@ int main(int argc, char** argv) {
                     if (mode == "budget-storage-cached-host") ran = TestStorageBudgetCachedHost(context);
                     if (mode == "budget-storage-forced-host") ran = TestStorageBudgetForcedHost(context);
                     if (mode == "budget-storage-entries-host") ran = TestStorageEntriesHost(context);
+                    if (mode == "budget-storage-sample-copy-host") ran = TestStorageBudgetSampleCopyHost(context);
                 }
             } catch (const PlacementSkip& skip) {
                 std::puts(skip.message.c_str());

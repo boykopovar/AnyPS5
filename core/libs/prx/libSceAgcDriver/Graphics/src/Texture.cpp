@@ -9008,10 +9008,13 @@ std::optional<std::uint32_t> StorageTexture::MemoryHeap() const {
     return allocationHeap(context, imageAllocation);
 }
 
-bool StorageTexture::HoldsMemoryOn(std::uint32_t heap) const {
-    if (MemoryHeap() == heap) return true;
+std::uint64_t StorageTexture::HeldBytesOn(std::uint32_t heap) const {
+    auto bytes = MemoryHeap() == heap ? BudgetBytes() : 0u;
     std::lock_guard lock(Live().mutex);
-    return std::ranges::any_of(sampleZeroColors, [&](const auto& entry) { return allocationHeap(context, entry.second->Memory()) == heap; });
+    for (const auto& [key, copy] : sampleZeroColors) {
+        if (allocationHeap(context, copy->Memory()) == heap) bytes += copy->Memory().Size();
+    }
+    return bytes;
 }
 
 std::pair<std::size_t, std::uint64_t> StorageTexture::LiveUncached(VkDevice device) {
