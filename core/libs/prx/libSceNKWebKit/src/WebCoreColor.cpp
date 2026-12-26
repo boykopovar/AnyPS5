@@ -1,8 +1,10 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreTypes.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -62,50 +64,76 @@ bool IsGuestWritable(void* address, std::size_t size) {
     return guard.Open() && GuestWritable_nid_no_patch(address, size);
 }
 
+struct OutOfLineComponents {
+    std::uint32_t refCount;
+    float components[4];
+};
+
+static_assert(sizeof(OutOfLineComponents) == 20);
+
+OutOfLineComponents* Components(const Color& c) {
+    return reinterpret_cast<OutOfLineComponents*>(c.m_colorAndFlags & ((1ULL << kFlagsShift) - 1));
+}
+
+bool SameColor(const Color& a, const Color& b, const char* function) {
+    if (!IsOutOfLine(a) && !IsOutOfLine(b)) return a.m_colorAndFlags == b.m_colorAndFlags;
+    if (!IsOutOfLine(a) || !IsOutOfLine(b) || (a.m_colorAndFlags >> kFlagsShift) != (b.m_colorAndFlags >> kFlagsShift)) return false;
+    OutOfLineComponents first{};
+    OutOfLineComponents second{};
+    if (!GuestCopyIn_nid_no_patch(&first, Components(a), sizeof(first))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if (!GuestCopyIn_nid_no_patch(&second, Components(b), sizeof(second))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    const auto same = [](float x, float y) { return x == y || (std::isnan(x) && std::isnan(y)); };
+    return std::equal(std::begin(first.components), std::end(first.components), std::begin(second.components), same);
+}
+
+void RequireWritableRefCount(const Color& c, const char* function) {
+    if (IsOutOfLine(c) && !IsGuestWritable(&Components(c)->refCount, sizeof(std::uint32_t))) {
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
+}
+
+void Ref(const Color& c) {
+    if (IsOutOfLine(c)) std::atomic_ref(Components(c)->refCount).fetch_add(1);
+}
+
+void Deref(const Color& c) {
+    if (IsOutOfLine(c) && std::atomic_ref(Components(c)->refCount).fetch_sub(1) == 1) _ZN3WTF8fastFreeEPv(Components(c));
+}
+
+void CopyConstruct(Color* self, const Color& other, const char* function) {
+    Color source{};
+    if (!GuestCopyIn_nid_no_patch(&source, &other, sizeof(source))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    RequireWritableRefCount(source, function);
+    StoreColor(self, source, function);
+    Ref(source);
+}
+
+void MoveConstruct(Color* self, Color& other, const char* function) {
+    Color source{};
+    if (!GuestCopyIn_nid_no_patch(&source, &other, sizeof(source))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if (!IsGuestWritable(&other, sizeof(other))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    StoreColor(self, source, function);
+    StoreColor(&other, Color{}, function);
+}
+
 }  // namespace
 }  // namespace WebCore
 
 extern "C" {
 void APS5_VABI _ZN7WebCore5ColorC1EOS0_(WebCore::Color* self, WebCore::Color&& other) {
-    WebCore::Color source{};
-    if (!GuestCopyIn_nid_no_patch(&source, &other, sizeof(source))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    if (WebCore::IsOutOfLine(source)) {
-        throw std::invalid_argument("OutOfLine Color unsupported");
-    }
-    if (!WebCore::IsGuestWritable(&other, sizeof(other))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    if (!GuestCopyOut_nid_no_patch(self, &source, sizeof(source))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    const WebCore::Color moved{};
-    if (!GuestCopyOut_nid_no_patch(&other, &moved, sizeof(moved))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    WebCore::MoveConstruct(self, other, __func__);
 }
 
 void APS5_VABI _ZN7WebCore5ColorC2EOS0_(WebCore::Color* self, WebCore::Color&& other) {
-    WebCore::Color source{};
-    if (!GuestCopyIn_nid_no_patch(&source, &other, sizeof(source))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    if (WebCore::IsOutOfLine(source)) {
-        throw std::invalid_argument("OutOfLine Color unsupported");
-    }
-    if (!WebCore::IsGuestWritable(&other, sizeof(other))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    if (!GuestCopyOut_nid_no_patch(self, &source, sizeof(source))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    const WebCore::Color moved{};
-    if (!GuestCopyOut_nid_no_patch(&other, &moved, sizeof(moved))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    WebCore::MoveConstruct(self, other, __func__);
 }
 
 void APS5_VABI _ZN7WebCore5ColorC1ERKS0_(WebCore::Color* self, const WebCore::Color& other) {
-    WebCore::Color source{};
-    if (!GuestCopyIn_nid_no_patch(&source, &other, sizeof(source))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    if (WebCore::IsOutOfLine(source)) {
-        throw std::invalid_argument("OutOfLine Color unsupported");
-    }
-    if (!GuestCopyOut_nid_no_patch(self, &source, sizeof(source))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    WebCore::CopyConstruct(self, other, __func__);
 }
 
 void APS5_VABI _ZN7WebCore5ColorC2ERKS0_(WebCore::Color* self, const WebCore::Color& other) {
-    WebCore::Color source{};
-    if (!GuestCopyIn_nid_no_patch(&source, &other, sizeof(source))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    if (WebCore::IsOutOfLine(source)) {
-        throw std::invalid_argument("OutOfLine Color unsupported");
-    }
-    if (!GuestCopyOut_nid_no_patch(self, &source, sizeof(source))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    WebCore::CopyConstruct(self, other, __func__);
 }
 
 WebCore::Color* APS5_VABI _ZN7WebCore5ColoraSEOS0_(WebCore::Color* self, WebCore::Color&& other) {
@@ -113,16 +141,14 @@ WebCore::Color* APS5_VABI _ZN7WebCore5ColoraSEOS0_(WebCore::Color* self, WebCore
     if (!GuestCopyIn_nid_no_patch(&target, self, sizeof(target))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     WebCore::Color source{};
     if (!GuestCopyIn_nid_no_patch(&source, &other, sizeof(source))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    if (WebCore::IsOutOfLine(target) || WebCore::IsOutOfLine(source)) {
-        throw std::invalid_argument("OutOfLine Color unsupported");
-    }
-    if (target.m_colorAndFlags == source.m_colorAndFlags) {
+    if (WebCore::SameColor(target, source, __func__)) {
         return self;
     }
     if (!WebCore::IsGuestWritable(&other, sizeof(other))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    if (!GuestCopyOut_nid_no_patch(self, &source, sizeof(source))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    const WebCore::Color moved{};
-    if (!GuestCopyOut_nid_no_patch(&other, &moved, sizeof(moved))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    WebCore::RequireWritableRefCount(target, __func__);
+    WebCore::StoreColor(self, source, __func__);
+    WebCore::StoreColor(&other, WebCore::Color{}, __func__);
+    WebCore::Deref(target);
     return self;
 }
 
@@ -131,10 +157,14 @@ WebCore::Color* APS5_VABI _ZN7WebCore5ColoraSERKS0_(WebCore::Color* self, const 
     if (!GuestCopyIn_nid_no_patch(&target, self, sizeof(target))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     WebCore::Color source{};
     if (!GuestCopyIn_nid_no_patch(&source, &other, sizeof(source))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    if (WebCore::IsOutOfLine(target) || WebCore::IsOutOfLine(source)) {
-        throw std::invalid_argument("OutOfLine Color unsupported");
+    if (WebCore::SameColor(target, source, __func__)) {
+        return self;
     }
-    if (!GuestCopyOut_nid_no_patch(self, &source, sizeof(source))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    WebCore::RequireWritableRefCount(target, __func__);
+    WebCore::RequireWritableRefCount(source, __func__);
+    WebCore::StoreColor(self, source, __func__);
+    WebCore::Ref(source);
+    WebCore::Deref(target);
     return self;
 }
 

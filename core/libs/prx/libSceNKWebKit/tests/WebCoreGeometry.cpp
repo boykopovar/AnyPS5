@@ -513,6 +513,118 @@ static void TestColorMoveAssignEqual() {
     Require(copied.m_colorAndFlags == first);
 }
 
+struct GuestColorComponents {
+    std::uint32_t refCount;
+    float components[4];
+};
+
+static GuestColorComponents* NewColorComponents(std::uint32_t refCount, float red, float alpha = 1.0f) {
+    auto* components = static_cast<GuestColorComponents*>(_ZN3WTF10fastMallocEm(sizeof(GuestColorComponents)));
+    *components = {refCount, {red, 0.5f, 0.25f, alpha}};
+    return components;
+}
+
+static std::uint64_t OutOfLineBits(const GuestColorComponents* components, std::uint64_t flags = 0x0C, std::uint64_t colorSpace = 5) {
+    return reinterpret_cast<std::uintptr_t>(components) | (flags << 48) | (colorSpace << 56);
+}
+
+static void TestColorOutOfLineConstructors() {
+    auto* components = NewColorComponents(1, 0.1f);
+    const std::uint64_t bits = OutOfLineBits(components);
+    WebCore::Color source = RawColor(bits);
+    WebCore::Color first = RawColor(0);
+    WebCore::Color second = RawColor(0);
+    _ZN7WebCore5ColorC1ERKS0_(&first, source);
+    _ZN7WebCore5ColorC2ERKS0_(&second, source);
+    Require(first.m_colorAndFlags == bits && second.m_colorAndFlags == bits && components->refCount == 3);
+
+    WebCore::Color moved = RawColor(0);
+    WebCore::Color movedAgain = RawColor(0);
+    _ZN7WebCore5ColorC1EOS0_(&moved, std::move(first));
+    _ZN7WebCore5ColorC2EOS0_(&movedAgain, std::move(moved));
+    Require(movedAgain.m_colorAndFlags == bits && first.m_colorAndFlags == 0 && moved.m_colorAndFlags == 0);
+    Require(components->refCount == 3);
+    _ZN3WTF8fastFreeEPv(components);
+}
+
+static void TestColorOutOfLineCopyAssign() {
+    auto* old = NewColorComponents(2, 0.1f);
+    auto* incoming = NewColorComponents(1, 0.2f);
+    WebCore::Color target = RawColor(OutOfLineBits(old));
+    const WebCore::Color source = RawColor(OutOfLineBits(incoming));
+    _ZN7WebCore5ColoraSERKS0_(&target, source);
+    Require(target.m_colorAndFlags == source.m_colorAndFlags && old->refCount == 1 && incoming->refCount == 2);
+
+    _ZN7WebCore5ColoraSERKS0_(&target, target);
+    Require(target.m_colorAndFlags == source.m_colorAndFlags && incoming->refCount == 2);
+
+    auto* equal = NewColorComponents(1, 0.2f);
+    _ZN7WebCore5ColoraSERKS0_(&target, RawColor(OutOfLineBits(equal)));
+    Require(target.m_colorAndFlags == source.m_colorAndFlags && equal->refCount == 1 && incoming->refCount == 2);
+    _ZN7WebCore5ColoraSERKS0_(&target, RawColor(OutOfLineBits(equal, 0x0C, 6)));
+    Require(target.m_colorAndFlags == OutOfLineBits(equal, 0x0C, 6) && equal->refCount == 2 && incoming->refCount == 1);
+    _ZN7WebCore5ColoraSERKS0_(&target, RawColor(OutOfLineBits(equal, 0x0D, 6)));
+    Require(target.m_colorAndFlags == OutOfLineBits(equal, 0x0D, 6) && equal->refCount == 2);
+
+    constexpr std::uint64_t inlineBits = 0x11040000FF0000FFull;
+    _ZN7WebCore5ColoraSERKS0_(&target, RawColor(inlineBits));
+    Require(target.m_colorAndFlags == inlineBits && equal->refCount == 1);
+    _ZN7WebCore5ColoraSERKS0_(&target, source);
+    Require(target.m_colorAndFlags == source.m_colorAndFlags && incoming->refCount == 2);
+
+    auto* none = NewColorComponents(1, 0.3f, std::numeric_limits<float>::quiet_NaN());
+    WebCore::Color self = RawColor(OutOfLineBits(none));
+    _ZN7WebCore5ColoraSERKS0_(&self, self);
+    Require(self.m_colorAndFlags == OutOfLineBits(none) && none->refCount == 1);
+    _ZN7WebCore5ColoraSEOS0_(&self, std::move(self));
+    Require(self.m_colorAndFlags == OutOfLineBits(none) && none->refCount == 1);
+    auto* alsoNone = NewColorComponents(1, 0.3f, std::numeric_limits<float>::quiet_NaN());
+    _ZN7WebCore5ColoraSERKS0_(&self, RawColor(OutOfLineBits(alsoNone)));
+    Require(self.m_colorAndFlags == OutOfLineBits(none) && none->refCount == 1 && alsoNone->refCount == 1);
+
+    _ZN7WebCore5ColoraSERKS0_(&self, RawColor(inlineBits));
+    Require(self.m_colorAndFlags == inlineBits);
+    for (auto* components : {old, incoming, equal, alsoNone}) _ZN3WTF8fastFreeEPv(components);
+}
+
+static void TestColorOutOfLineMoveAssign() {
+    auto* old = NewColorComponents(2, 0.1f);
+    auto* incoming = NewColorComponents(1, 0.2f);
+    auto* equal = NewColorComponents(1, 0.2f);
+    WebCore::Color target = RawColor(OutOfLineBits(old));
+    WebCore::Color source = RawColor(OutOfLineBits(incoming));
+    _ZN7WebCore5ColoraSEOS0_(&target, std::move(source));
+    Require(target.m_colorAndFlags == OutOfLineBits(incoming) && source.m_colorAndFlags == 0);
+    Require(old->refCount == 1 && incoming->refCount == 1);
+
+    WebCore::Color same = RawColor(OutOfLineBits(equal));
+    _ZN7WebCore5ColoraSEOS0_(&target, std::move(same));
+    Require(target.m_colorAndFlags == OutOfLineBits(incoming) && same.m_colorAndFlags == OutOfLineBits(equal));
+    Require(incoming->refCount == 1 && equal->refCount == 1);
+
+    WebCore::Color invalid = RawColor(0);
+    _ZN7WebCore5ColoraSEOS0_(&target, std::move(invalid));
+    Require(target.m_colorAndFlags == 0);
+    for (auto* components : {old, equal}) _ZN3WTF8fastFreeEPv(components);
+}
+
+static void TestColorOutOfLineFaults() {
+    const std::uint64_t unreadableBits = (0x0Cull << 48) | (5ull << 56) | 0x10;
+    WebCore::Color bad = RawColor(unreadableBits);
+    WebCore::Color target = RawColor(0x55667788ull);
+    Require(FaultsAsNotImplemented([&] { _ZN7WebCore5ColorC1ERKS0_(&target, bad); return 0; }, "_ZN7WebCore5ColorC1ERKS0_"));
+    Require(FaultsAsNotImplemented([&] { _ZN7WebCore5ColoraSERKS0_(&target, bad); return 0; }, "_ZN7WebCore5ColoraSERKS0_"));
+    Require(FaultsAsNotImplemented([&] { _ZN7WebCore5ColoraSEOS0_(&bad, std::move(target)); return 0; }, "_ZN7WebCore5ColoraSEOS0_"));
+    Require(bad.m_colorAndFlags == unreadableBits && target.m_colorAndFlags == 0x55667788ull);
+
+    auto* components = NewColorComponents(1, 0.1f);
+    auto* readOnly = static_cast<WebCore::Color*>(MapReadOnlyPage());
+    Require(FaultsAsNotImplemented([&] { _ZN7WebCore5ColorC1ERKS0_(readOnly, RawColor(OutOfLineBits(components))); return 0; }, "_ZN7WebCore5ColorC1ERKS0_"));
+    Require(FaultsAsNotImplemented([&] { _ZN7WebCore5ColoraSERKS0_(readOnly, RawColor(OutOfLineBits(components))); return 0; }, "_ZN7WebCore5ColoraSERKS0_"));
+    Require(components->refCount == 1);
+    _ZN3WTF8fastFreeEPv(components);
+}
+
 static void TestRoundedRect() {
     WebCore::LayoutRect lr{WebCore::LayoutPoint{0, 0}, WebCore::LayoutSize{6400, 6400}};
     WebCore::LayoutSize sz{640, 640};
@@ -1179,6 +1291,10 @@ int main() {
     TestFloatRoundedRect();
     TestIntPointIntSizeIntRect();
     TestColorMoveAssignEqual();
+    TestColorOutOfLineConstructors();
+    TestColorOutOfLineCopyAssign();
+    TestColorOutOfLineMoveAssign();
+    TestColorOutOfLineFaults();
     TestLayoutRect();
     TestRoundedRect();
     TestFloatSizeIsZeroThreshold();
