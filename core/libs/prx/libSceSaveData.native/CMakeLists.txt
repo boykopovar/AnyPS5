@@ -103,7 +103,7 @@ if(BUILD_TESTING)
     target_include_directories(guest_savedata_abandoned_copies_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_savedata_abandoned_copies_tests PRIVATE libSceSaveData.native libc)
     configure_windows_unwind(guest_savedata_abandoned_copies_tests)
-    foreach(owner killed running)
+    foreach(owner killed running unknown)
         add_test(NAME guest_savedata_abandoned_copies_${owner} COMMAND guest_savedata_abandoned_copies_tests ${owner})
         if(WIN32)
             set_tests_properties(guest_savedata_abandoned_copies_${owner} PROPERTIES ENVIRONMENT_MODIFICATION

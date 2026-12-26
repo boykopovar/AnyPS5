@@ -42,14 +42,16 @@ std::string ReadText(const std::filesystem::path& path) {
     return {std::istreambuf_iterator<char>(file), {}};
 }
 
-bool HoldAsAnotherProcess(const char* path) {
+constexpr char Lease[] = "_sd_transaction/working.lock";
+
+bool HoldAsAnotherProcess(bool alone) {
 #ifdef _WIN32
-    const HANDLE handle = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, 0, nullptr);
+    const HANDLE handle = CreateFileA(Lease, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, 0, nullptr);
     OVERLAPPED range{};
-    return handle != INVALID_HANDLE_VALUE && LockFileEx(handle, LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &range) != 0;
+    return handle != INVALID_HANDLE_VALUE && LockFileEx(handle, LOCKFILE_FAIL_IMMEDIATELY | (alone ? LOCKFILE_EXCLUSIVE_LOCK : 0), 0, 1, 0, &range) != 0;
 #else
-    const int descriptor = ::open(path, O_CREAT | O_RDWR, 0600);
-    return descriptor >= 0 && ::flock(descriptor, LOCK_SH | LOCK_NB) == 0;
+    const int descriptor = ::open(Lease, O_CREAT | O_RDWR, 0600);
+    return descriptor >= 0 && ::flock(descriptor, (alone ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0;
 #endif
 }
 
@@ -57,8 +59,8 @@ bool HoldAsAnotherProcess(const char* path) {
 
 int main(int argc, char** argv) {
     const std::string owner = argc > 1 ? argv[1] : "";
-    if (owner != "killed" && owner != "running") return 2;
-    const bool kept = owner == "running";
+    if (owner != "killed" && owner != "running" && owner != "unknown") return 2;
+    const bool kept = owner != "killed";
     const auto previous = std::filesystem::current_path();
     const auto root = previous / ("savedata-abandoned-copies-" + owner);
     std::filesystem::remove_all(root);
@@ -69,7 +71,11 @@ int main(int argc, char** argv) {
     WriteText("_sd_transaction/1/save/payload", "abandoned");
     WriteText("_sd_transaction/12/prepared/slot/next/payload", "abandoned");
     WriteText("_sd_transaction/kept/payload", "not a working copy");
-    if (kept) Check(HoldAsAnotherProcess("_sd_transaction/working.lock"), "another process holds its working copies");
+    if (owner == "running") Check(HoldAsAnotherProcess(false), "another process holds its working copies");
+    if (owner == "unknown") std::filesystem::create_directory(Lease);
+#ifdef _WIN32
+    std::filesystem::create_directory(L"_sd_transaction/\xD800");
+#endif
 
     Check(sceSaveDataInitialize3(nullptr) == 0, "SaveData initializes");
     SceSaveDataDirName name{};
@@ -82,8 +88,9 @@ int main(int argc, char** argv) {
     Check(sceSaveDataMount3(&mount, &mounted) == 0, "the save mounts");
     const SaveDataPrepareParam prepare{};
     Check(sceSaveDataPrepare(&mounted.mount_point, &prepare) == 0, "the save prepares");
-    Check((ReadText("_sd_transaction/1/save/payload") == "abandoned") == kept, kept ? "the working copy of a running process stays" : "the working copy of a killed run is removed");
-    Check(std::filesystem::exists("_sd_transaction/12") == kept, kept ? "the unpublished commit of a running process stays" : "the unpublished commit of a killed run is removed");
+    Check((ReadText("_sd_transaction/1/save/payload") == "abandoned") == kept, kept ? "a working copy that may be in use stays" : "the working copy of a killed run is removed");
+    Check(std::filesystem::exists("_sd_transaction/12") == kept, kept ? "an unpublished commit that may be in use stays" : "the unpublished commit of a killed run is removed");
+    if (owner == "killed") Check(!HoldAsAnotherProcess(true) && HoldAsAnotherProcess(false), "this process shares the hold on its working copies");
     const SaveDataCommitParam commit{};
     Check(sceSaveDataCommit(&commit) == 0, "the save commits");
     Check(ReadText("_sd/slot/payload") == "saved", "the save keeps its data");
