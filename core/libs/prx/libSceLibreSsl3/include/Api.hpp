@@ -544,6 +544,7 @@ void APS5_VABI EC_POINT_clear_free_nid_postfix(EcPoint* point);
 LibreSsl3Pkcs8PrivKeyInfo* APS5_VABI d2i_PKCS8_PRIV_KEY_INFO_nid_postfix(
     LibreSsl3Pkcs8PrivKeyInfo** output, const unsigned char** input, std::int64_t length);
 LibreSsl3EcdsaSig* APS5_VABI ECDSA_do_sign_nid_postfix(const unsigned char* digest, int digestLength, EcKey* key);
+int APS5_VABI ECDSA_size_nid_disambig1_nid_postfix(const EcKey* key);
 int APS5_VABI SSL_CTX_set_ciphersuites_nid_postfix(LibreSsl3SslCtx* context, const char* ciphersuites);
 int APS5_VABI SSL_CTX_set_cipher_list_nid_disambig1_nid_postfix(LibreSslCtx* ctx, const char* rules);
 int APS5_VABI PEM_write_bio_PrivateKey_nid_postfix(LibreSsl::Bio* bio, LibreSsl3EvpPkey* key,

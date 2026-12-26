@@ -22,6 +22,7 @@ static const SharedExport SharedExports[] = {
     {"RSA_verify", "kPVQ5FK0f24"},
     {"RSA_padding_add_PKCS1_PSS", "sZmUzrbtoz8"},
     {"RSA_verify_PKCS1_PSS", "PjgFQh4K4ic"},
+    {"ECDSA_size", "vMPn2lAhggg"},
     {"d2i_RSA_PUBKEY", "PFxpQ6lkQP0"},
     {"EVP_PKEY_get1_RSA", "5RBpaKVkWRQ"},
     {"PEM_read_RSAPrivateKey", "psMmvmdPKds"},
