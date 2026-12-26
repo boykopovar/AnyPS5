@@ -96,14 +96,14 @@ PFN_vkGetDeviceProcAddr DeferDestructionToIdle(VkDevice device, PFN_vkGetDeviceP
     return &deferringDeviceProc;
 }
 
-void DestroyDeferredAtIdle(const Context& context, std::chrono::steady_clock::time_point now) {
+VkResult DestroyDeferredAtIdle(const Context& context, std::chrono::steady_clock::time_point now) {
     auto& state = registry();
     {
         std::lock_guard lock(state.mutex);
         const auto found = state.devices.find(context.device);
-        if (found == state.devices.end()) return;
+        if (found == state.devices.end()) return VK_SUCCESS;
         const auto objects = found->second.buffers.size() + found->second.memory.size();
-        if (objects == 0 || (objects < DrainObjects && now - found->second.oldest < DrainAge)) return;
+        if (objects == 0 || (objects < DrainObjects && now - found->second.oldest < DrainAge)) return VK_SUCCESS;
     }
     VkResult idle;
     {
@@ -115,13 +115,14 @@ void DestroyDeferredAtIdle(const Context& context, std::chrono::steady_clock::ti
     {
         std::lock_guard lock(state.mutex);
         const auto found = state.devices.find(context.device);
-        if (found == state.devices.end()) return;
+        if (found == state.devices.end()) return idle;
         taken.destroyBuffer = found->second.destroyBuffer;
         taken.freeMemory = found->second.freeMemory;
         taken.buffers.swap(found->second.buffers);
         taken.memory.swap(found->second.memory);
     }
     destroyAll(context.device, taken);
+    return idle;
 }
 
 void DestroyDeferredObjects(VkDevice device) noexcept {

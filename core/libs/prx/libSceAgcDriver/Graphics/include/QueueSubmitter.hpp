@@ -3,10 +3,10 @@
 
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include <vulkan/vulkan.h>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <mutex>
 #include <thread>
 
@@ -29,7 +29,7 @@ public:
     static QueueSubmitter* Existing(VkQueue queue);
     static void RetireDevice(VkDevice device);
     static std::uint64_t FailedSubmits(VkDevice device);
-    static bool FailedThrough(VkDevice device, std::uint64_t serial);
+    static VkResult FailureThrough(VkDevice device, std::uint64_t serial);
 
     ~QueueSubmitter();
 
@@ -53,7 +53,7 @@ private:
     mutable std::mutex mutex;
     std::condition_variable ready;
     std::condition_variable drained;
-    std::deque<Job> jobs;
+    std::array<Job, 64> jobs;
     bool busy = false;
     bool sleeping = false;
     bool stopping = false;
