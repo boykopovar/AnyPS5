@@ -64,7 +64,8 @@ Version needs section '.gnu.version_r' contains 2 entries:
                 return "No version information found in this file."
 
             with patch.object(check_linux_release_abi, "read_version_info", side_effect=read_elf):
-                self.assertEqual(check_linux_release_abi.check_archive(bundle, root / "runtime.elf"), (3, []))
+                self.assertEqual(check_linux_release_abi.check_archive(bundle, root / "runtime.elf"),
+                                 (3, [], {"libs/libc.prx", "libs/libmimalloc.so", "libs/libTracyClient.so.0.11.1"}))
             self.assertEqual(selected, [b"guest runtime", b"allocator", b"tracy"])
 
     @unittest.skipUnless(
@@ -99,7 +100,33 @@ Version needs section '.gnu.version_r' contains 2 entries:
                 check_linux_release_abi.read_version_info(runtime))))
             bundle = root / "prx-linux.tar.gz"
             make_archive(bundle, {"libs/libpacked.prx": runtime.read_bytes()})
-            self.assertEqual(check_linux_release_abi.check_archive(bundle, root / "scratch.elf"), (1, []))
+            self.assertEqual(check_linux_release_abi.check_archive(bundle, root / "scratch.elf"),
+                             (1, [], {"libs/libpacked.prx"}))
+
+    def test_inventory_comparison_reports_swapped_members_and_accepts_reordering(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            patched = root / "patched.tar.gz"
+            unpatched = root / "unpatched.tar.gz"
+            make_archive(patched, {"libs/a.so": b"a", "libs/b.prx": b"b"})
+            make_archive(unpatched, {"libs/a.so": b"a", "libs/c.prx": b"c"})
+            output, errors = io.StringIO(), io.StringIO()
+            with patch.object(check_linux_release_abi, "read_version_info",
+                              return_value="No version information found in this file."), \
+                    patch.object(sys, "stdout", output), patch.object(sys, "stderr", errors):
+                self.assertEqual(check_linux_release_abi.main(
+                    ["--compare-inventories", str(patched), str(unpatched)]), 1)
+            self.assertIn(f"{patched}: runtime inventory adds libs/b.prx missing from {unpatched}", errors.getvalue())
+            self.assertIn(f"{unpatched}: runtime inventory omits libs/c.prx present in {patched}", errors.getvalue())
+
+            make_archive(unpatched, {"libs/b.prx": b"b", "libs/a.so": b"a"})
+            output, errors = io.StringIO(), io.StringIO()
+            with patch.object(check_linux_release_abi, "read_version_info",
+                              return_value="No version information found in this file."), \
+                    patch.object(sys, "stdout", output), patch.object(sys, "stderr", errors):
+                self.assertEqual(check_linux_release_abi.main(
+                    ["--compare-inventories", str(patched), str(unpatched)]), 0)
+            self.assertEqual(errors.getvalue(), "")
 
     def test_unicode_archive_path_is_written_to_an_ascii_stream(self):
         with tempfile.TemporaryDirectory() as directory:
