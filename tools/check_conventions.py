@@ -105,6 +105,7 @@ HEAP_TABLE = re.compile(rf"\bstd::array\s*<\s*void\s*\*\s*,\s*(?P<array_size>{IN
 HEAP_REGISTER = re.compile(r"\bApplicationHeapRegister_nid_no_patch\s*\(\s*(\w+)(?:\s*\.\s*data\s*\(\s*\))?\s*\)")
 HEAP_TABLE_ENTRIES = 10
 LINK = re.compile(r"\[[^\]]+\]\((<[^<>\r\n]*>|(?!<)[^)\s]+)")
+REFERENCE_DEFINITION = re.compile(r"^ {0,3}\[[^\]\r\n]+\]:[ \t]*(<[^<>\r\n]*>|[^ \t\r\n]+)(?:[ \t]+(?:\"[^\r\n]*\"|'[^\r\n]*'|\([^\r\n]*\)))?[ \t]*$")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 SETEXT = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
 BLOCK_START = re.compile(r"^[ \t]*(?:[>#]|[-*+](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|`{3,}|~{3,})")
@@ -959,7 +960,9 @@ def link_syntax(text):
 
 def links(path, text):
     result = []
-    for match in LINK.finditer(link_syntax(text)):
+    syntax = link_syntax(text)
+    matches = sorted((*LINK.finditer(syntax), *REFERENCE_DEFINITION.finditer(syntax)), key=lambda match: match.start(1))
+    for match in matches:
         target = text[match.start(1):match.end(1)]
         if target.startswith("<"):
             target = target[1:-1]
@@ -1022,7 +1025,9 @@ def heading_anchors(text):
 def fragment_links(path, text):
     """Relative links with a fragment, as (target, file the link points at, decoded fragment). A link to the same document has no file part."""
     result = []
-    for match in LINK.finditer(link_syntax(text)):
+    syntax = link_syntax(text)
+    matches = sorted((*LINK.finditer(syntax), *REFERENCE_DEFINITION.finditer(syntax)), key=lambda match: match.start(1))
+    for match in matches:
         target = text[match.start(1):match.end(1)]
         if target.startswith("<"):
             target = target[1:-1]
