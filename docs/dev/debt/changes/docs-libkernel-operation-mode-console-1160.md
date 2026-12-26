@@ -1,0 +1,5 @@
+# libkernel
+
+## change [sceKernelGetOperationMode]
+
+- [sceKernelGetOperationMode](../../../core/libs/prx/libkernel/System/src/Process.cpp) (libkernel) - the signature `(int* mode, int* submode)` comes from PPSA12544, which logs both values after the call and ignores the result. Payload processes on a PS5 (firmware 13.60 and 11.60) read mode 2 and submode 0, nothing else was written (13.60), and the result register holds no status, so the function is taken to return nothing. Known difference: on 11.60 (one run) a null or unmapped (0x1) output raised `SIGSEGV`, and with a null submode the mode had already been set to -1; here such an output throws, and a null one leaves the other alone. Whether a title process reads the same values is unverified. In PPSA12544 the call at 0x16a5889 is followed by a log of both values and a comparison of the second with 1, and when it equals 1 a byte of the title is set; a second call (0x67e404) is made from a function that passes its caller's arguments through, and neither reads the result.
