@@ -2516,6 +2516,8 @@ int APS5_VABI libSceAudioPropagationUnknown_fOTrQvqzABM_nid_no_patch(AudioPropag
     return static_cast<int>(count);
 }
 
+APS5_EXPORT("fOTrQvqzABM", libSceAudioPropagationUnknown_fOTrQvqzABM_nid_no_patch);
+
 int APS5_VABI libSceAudioPropagationUnknown_TrQMW7ARZXY_nid_no_patch(AudioPropagationHandle system, AudioPropagationHandle* handles, std::size_t size) {
     auto& state = registry();
     std::lock_guard lock(state.mutex);
@@ -2531,6 +2533,8 @@ int APS5_VABI libSceAudioPropagationUnknown_TrQMW7ARZXY_nid_no_patch(AudioPropag
     return static_cast<int>(count);
 }
 
+APS5_EXPORT("TrQMW7ARZXY", libSceAudioPropagationUnknown_TrQMW7ARZXY_nid_no_patch);
+
 int APS5_VABI libSceAudioPropagationUnknown_mdH4mANi9GI_nid_no_patch(AudioPropagationHandle system, AudioPropagationHandle* handles, std::uint32_t capacity) {
     auto& state = registry();
     std::lock_guard lock(state.mutex);
@@ -2545,6 +2549,8 @@ int APS5_VABI libSceAudioPropagationUnknown_mdH4mANi9GI_nid_no_patch(AudioPropag
     return static_cast<int>(count);
 }
 
+APS5_EXPORT("mdH4mANi9GI", libSceAudioPropagationUnknown_mdH4mANi9GI_nid_no_patch);
+
 int APS5_VABI libSceAudioPropagationUnknown_o0gGIp1vd6A_nid_no_patch(AudioPropagationHandle system, AudioPropagationHandle* handles, std::uint32_t capacity) {
     auto& state = registry();
     std::lock_guard lock(state.mutex);
@@ -2558,5 +2564,7 @@ int APS5_VABI libSceAudioPropagationUnknown_o0gGIp1vd6A_nid_no_patch(AudioPropag
     }
     return static_cast<int>(count);
 }
+
+APS5_EXPORT("o0gGIp1vd6A", libSceAudioPropagationUnknown_o0gGIp1vd6A_nid_no_patch);
 
 }
