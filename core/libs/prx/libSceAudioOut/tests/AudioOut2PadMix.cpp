@@ -60,11 +60,30 @@ static std::array<float, Frames * AUDIO_OUT2_PAD_CHANNELS> Silence() {
     return {};
 }
 
+static void RumbleEnergyAcrossFramePatterns() {
+    const float uniform[] = {
+        0.0f, 0.0f, 0.25f, 0.25f,
+        0.0f, 0.0f, 0.25f, 0.25f,
+        0.0f, 0.0f, 0.25f, 0.25f,
+        0.0f, 0.0f, 0.25f, 0.25f,
+    };
+    const float sparse[] = {
+        0.0f, 0.0f, 0.25f, 0.5f,
+        0.0f, 0.0f, 0.25f, 0.0f,
+        0.0f, 0.0f, 0.25f, 0.0f,
+        0.0f, 0.0f, 0.25f, 0.0f,
+    };
+    const auto expected = std::array<std::uint8_t, 2>{128, 128};
+    Require(AudioOut2RumbleFromPadFrames(uniform, 4) == expected, "uniform vibration energy did not produce the expected motor strengths");
+    Require(AudioOut2RumbleFromPadFrames(sparse, 4) == expected, "a sparse pulse with equal RMS energy produced different motor strengths");
+}
+
 static void Accumulate(AudioOut2Route route, const float* data, std::uint32_t channels, const float* volume, float* out, std::uint32_t frames) {
     for (std::uint32_t frame = 0; frame < frames; frame++) AudioOut2AccumulatePadFrame(route, data + static_cast<std::size_t>(frame) * channels, channels, volume, out + static_cast<std::size_t>(frame) * AUDIO_OUT2_PAD_CHANNELS);
 }
 
 int main() {
+    RumbleEnergyAcrossFramePatterns();
     {
         const float pad[] = {1.0f, -1.0f, 0.25f, -0.5f, 1.0f, -1.0f, -0.25f, 0.5f};
         const auto rumble = AudioOut2RumbleFromPadFrames(pad, 2);
