@@ -858,7 +858,7 @@ def inert_statement(statement, wrappers, parameters):
     return bool(call) and call.group(1) in wrappers
 
 
-def _classify_inert(body, wrappers, signature):
+def _classify_inert(body, signature):
     parameters = None
     terminals = 0
     wrapper_target = None
@@ -881,40 +881,49 @@ def _classify_inert(body, wrappers, signature):
             continue
         call = WRAPPER_RETURN.fullmatch(statement)
         if call:
-            target = call.group(1)
-            if target in wrappers:
-                terminals = 1
-                continue
-            wrapper_target = target
+            wrapper_target = call
             terminals = 1
             continue
         return False, None
     return wrapper_target is None, wrapper_target
 
 
-def inert_body(body, wrappers, signature):
-    is_inert, _ = _classify_inert(body, wrappers, signature)
-    return is_inert
+def inert_body(body, inert_definitions, signature, helpers=None, types=None, caller=None):
+    is_inert, call = _classify_inert(body, signature)
+    if is_inert:
+        return True
+    if call is None or helpers is None or caller is None:
+        return False
+    targets = helpers.get(call.group(1), [])
+    if not targets:
+        return False
+    arguments = split_arguments(call.group(2)) if call.group(2).strip() else []
+    targets = resolve(caller, arguments, targets, types)
+    return bool(targets) and all(id(target) in inert_definitions for target in targets)
 
 
-def inert_wrappers(helpers):
-    names = set()
+def inert_wrappers(helpers, types=None):
+    inert = set()
     pending = {}
-    for name, group in helpers.items():
-        latest = group[-1]
-        is_inert, target = _classify_inert(latest.body, names, latest.signature)
-        if is_inert:
-            names.add(name)
-        elif target is not None and target in helpers:
-            pending[name] = target
+    for group in helpers.values():
+        for definition in group:
+            is_inert, call = _classify_inert(definition.body, definition.signature)
+            if is_inert:
+                inert.add(id(definition))
+            elif call is not None and call.group(1) in helpers:
+                arguments = split_arguments(call.group(2)) if call.group(2).strip() else []
+                targets = resolve(definition, arguments, helpers[call.group(1)], types)
+                if targets:
+                    pending[id(definition)] = targets
     while pending:
-        found = [name for name, target in pending.items() if target in names]
+        found = [definition_id for definition_id, targets in pending.items()
+                 if all(id(target) in inert for target in targets)]
         if not found:
             break
-        for name in found:
-            names.add(name)
-            del pending[name]
-    return names
+        for definition_id in found:
+            inert.add(definition_id)
+            del pending[definition_id]
+    return inert
 
 
 def shared_source_owners(path):
@@ -970,10 +979,18 @@ def scan_library(path):
                 loaded.append(code(handle.read()))
         return loaded
 
+    wrapper_types = None
+
+    def get_wrapper_types():
+        nonlocal wrapper_types
+        if wrapper_types is None:
+            wrapper_types = TypeIndex(texts + load_headers())
+        return wrapper_types
+
     for text, (helpers, definitions) in zip(texts, reaching_definitions(texts, load_headers, assembled)):
         if not definitions:
             continue
-        wrappers = None
+        inert_definitions = None
         linkage = None
         for definition in definitions:
             name = definition.name
@@ -988,9 +1005,10 @@ def scan_library(path):
                 todo.add(name)
                 continue
             done.add(name)
-            if wrappers is None:
-                wrappers = inert_wrappers(helpers)
-            (inert if inert_body(definition.body, wrappers, definition.signature) else live).add(name)
+            if inert_definitions is None:
+                inert_definitions = inert_wrappers(helpers, get_wrapper_types)
+            (inert if inert_body(definition.body, inert_definitions, definition.signature, helpers,
+                                 get_wrapper_types, definition) else live).add(name)
     todo -= done
     inert -= live
     group = {"name": path.name, "label": path.name.removeprefix("libSce"), "done": len(done), "todo": len(todo),
