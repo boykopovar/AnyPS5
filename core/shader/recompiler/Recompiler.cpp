@@ -1323,7 +1323,7 @@ CompiledVariant compileVariant(const RecompileRequest& request, IrProgram progra
 struct SpecializedModule {
     std::uint64_t specializationId = 0;
     std::vector<PipelineSpecializationConstant> specialization;
-    std::shared_ptr<const std::vector<PipelineSpecializationConstant>> preparedConstants;
+    std::shared_ptr<const SpecializationTrace> trace;
     std::vector<std::uint32_t> bindings;
     bool pushData = false;
     SpirvContentHash hash;
@@ -1616,10 +1616,97 @@ bool traceSpecializationVariants() {
     return trace;
 }
 
-SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+struct ImageModeSwitches {
+    std::uint32_t sites = 0;
+    std::uint32_t bodies = 0;
+    std::size_t words = 0;
+};
+
+std::unordered_map<std::uint32_t, ImageModeSwitches> imageModeSwitches(std::span<const std::uint32_t> words) {
+    std::unordered_map<std::uint32_t, std::uint32_t> selectors;
+    std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::size_t>> open;
+    std::unordered_map<std::uint32_t, ImageModeSwitches> switches;
+    std::uint32_t merge = 0;
+    std::size_t mergeAt = 0;
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        if (count == 0u || count > words.size() - cursor) break;
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationSpecId) {
+            const auto id = words[cursor + 3u];
+            if (id >= PipelineSpecialization::ImageBase && id < PipelineSpecialization::VertexBase && (id - PipelineSpecialization::ImageBase) % PipelineSpecialization::ImageWords == 0u) selectors.emplace(words[cursor + 1u], (id - PipelineSpecialization::ImageBase) / PipelineSpecialization::ImageWords);
+        } else if (op == spv::OpSwitch && count >= 3u) {
+            if (const auto found = selectors.find(words[cursor + 1u]); found != selectors.end()) {
+                auto& entry = switches[found->second];
+                ++entry.sites;
+                std::set<std::uint32_t> targets;
+                for (std::size_t operand = cursor + 4u; operand < cursor + count; operand += 2u) targets.insert(words[operand]);
+                entry.bodies += static_cast<std::uint32_t>(targets.size());
+                if (merge != 0u && mergeAt + 3u == cursor) open.emplace(merge, std::pair{found->second, mergeAt});
+            }
+        } else if (op == spv::OpLabel && count == 2u) {
+            if (const auto found = open.find(words[cursor + 1u]); found != open.end()) {
+                switches[found->second.first].words += cursor - found->second.second;
+                open.erase(found);
+            }
+        }
+        if (op == spv::OpSelectionMerge && count == 3u) {
+            merge = words[cursor + 1u];
+            mergeAt = cursor;
+        }
+        cursor += count;
+    }
+    return switches;
+}
+
+std::shared_ptr<const SpecializationTrace> specializationTrace(const CompiledShaderArtifact& artifact, const ShaderInfo& info, std::span<const PipelineSpecializationConstant> constants) try {
+    auto trace = std::make_shared<SpecializationTrace>();
+    trace->constants.assign(constants.begin(), constants.end());
+    trace->unfoldedWords = artifact.spirv.size();
+    const auto switches = imageModeSwitches(artifact.spirv.Words());
+    for (std::uint32_t image = 0; image < info.images.size() && image < info.runtimeImageModes.size(); ++image) {
+        if (info.images[image].table != NoTable) continue;
+        const auto& modes = info.runtimeImageModes[image];
+        const auto supplied = std::ranges::find(constants, PipelineSpecialization::ImageBase + image * PipelineSpecialization::ImageWords, &PipelineSpecializationConstant::id);
+        const auto mode = supplied != constants.end() ? supplied->value : 0u;
+        auto& entry = trace->images.emplace_back();
+        entry.image = image;
+        entry.modes = static_cast<std::uint32_t>(modes.size());
+        entry.modeName = mode < modes.size() ? ResourceMaterializer::RuntimeImageModeName(modes[mode]) : "past the mode list";
+        if (const auto found = switches.find(image); found != switches.end()) {
+            entry.sites = found->second.sites;
+            entry.bodies = found->second.bodies;
+            entry.switchWords = found->second.words;
+        }
+    }
+    return trace;
+} catch (const std::bad_alloc&) {
+    return nullptr;
+}
+
+std::shared_ptr<const SpecializationTrace> tracedDescriptors(const SpecializationTrace& module, const ShaderInfo& info, const ResourceSnapshot& snapshot) try {
+    auto trace = std::make_shared<SpecializationTrace>(module);
+    trace->descriptors.clear();
+    const auto keep = [&](bool image, std::uint32_t slot, bool null, const DescriptorValue& descriptor) {
+        auto& entry = trace->descriptors.emplace_back();
+        entry.image = image;
+        entry.slot = slot;
+        entry.null = null;
+        entry.dwordCount = std::min<std::uint32_t>(descriptor.dwordCount, static_cast<std::uint32_t>(entry.dwords.size()));
+        std::copy_n(descriptor.dwords.begin(), entry.dwordCount, entry.dwords.begin());
+    };
+    for (std::uint32_t buffer = 0; buffer < info.buffers.size() && buffer < snapshot.buffers.size(); ++buffer) keep(false, buffer, !BufferDescriptorPresent(snapshot.buffers[buffer]), snapshot.buffers[buffer]);
+    for (std::uint32_t image = 0; image < info.images.size() && image < snapshot.images.size(); ++image) {
+        if (info.images[image].table == NoTable) keep(true, image, ResourceMaterializer::NullImageDescriptor(info.images[image], snapshot.images[image]), snapshot.images[image]);
+    }
+    return trace;
+} catch (const std::bad_alloc&) {
+    return nullptr;
+}
+
+SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, const ShaderInfo& info) {
     auto materialized = cachedSpecializeWords(artifact, classes, constants, target);
     auto module = std::make_shared<SpecializedModule>();
-    if (traceSpecializationVariants()) module->preparedConstants = std::make_shared<const std::vector<PipelineSpecializationConstant>>(constants.begin(), constants.end());
     std::map<std::uint32_t, std::uint32_t> supplied;
     for (const auto& constant : constants) supplied.emplace(constant.id, constant.value);
     std::map<std::uint32_t, std::uint32_t> bindingNumbers;
@@ -1641,6 +1728,7 @@ SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, 
         }
         cursor += count;
     }
+    if (compute && traceSpecializationVariants()) module->trace = specializationTrace(artifact, info, constants);
     auto spirv = InternSpirv(std::move(materialized));
     module->hash = spirv.ContentHash();
     module->words = spirv.size();
@@ -1845,11 +1933,13 @@ std::string SpecializationConstantName(std::uint32_t id) {
         {ExportPackingBase, "export-packing", false}, {DualSourceBlend, "dual-source-blend", true}, {PipelineSpecialization::RasterPrimitive, "raster-primitive", true}, {LayerExported, "layer-exported", true},
         {StencilReferenceOffset, "stencil-reference-offset", true}, {ReversedBlend, "reversed-blend", true}, {MeshLayerBase, "mesh-layer-base", true}, {MeshLayerCount, "mesh-layer-count", true},
         {StorePages, "store-pages", true}, {DepthRemapBase, "depth-remap", false}, {WorkgroupOffsetBase, "workgroup-offset", false}, {AtomicLockTableBase, "atomic-lock-table", false}, {HeapCountBase, "heap-count", false},
-        {MipCountBase, "mip-count", false}, {StoreQuantizeBase, "store-quantize", false}, {DescriptorIndexBase, "descriptor-index", false}, {CompareBase, "compare", false},
+        {MipCountBase, "mip-count", false}, {CubeFaceLimitBase, "cube-face-limit", false}, {DescriptorQueryBase, "descriptor-query", false}, {StoreQuantizeBase, "store-quantize", false}, {DescriptorIndexBase, "descriptor-index", false}, {CompareBase, "compare", false},
         {UnnormalizedBaseLevelBase, "unnormalized-base-level", false}, {MinLodBase, "min-lod", false}, {GatherLodBase, "gather-lod", false}, {GatherImageMinLodBase, "gather-image-min-lod", false},
-        {FmaskFormatBase, "fmask-format", false}, {VolumeGatherBase, "volume-gather", false}, {GatherImageShapeBase, "gather-image-shape", false}, {StorageReadBase, "storage-read", false}, {GatherBorderBase, "gather-border", false},
+        {FmaskFormatBase, "fmask-format", false}, {VolumeGatherBase, "volume-gather", false}, {GatherImageShapeBase, "gather-image-shape", false}, {StorageReadBase, "storage-read", false},
+        {PointRoundCoordBase, "point-round-coord", false}, {ScaleUnnormalizedBase, "scale-unnormalized", false}, {GatherBorderBase, "gather-border", false},
         {FoldOffsetBase, "fold-offset", false}, {MirrorUnnormalizedBase, "mirror-unnormalized", false}, {SamplerLodBiasBase, "sampler-lod-bias", false}, {GatherLodBiasBase, "gather-lod-bias", false},
-        {HalfBorderUnnormalizedBase, "half-border-unnormalized", false}, {PackedStoreSwizzleModeBase, "packed-store-swizzle-mode", false}, {ImageComponentBase, "image-component", false}, {NormalizedImageBase, "normalized-image", false}, {D16TowardZeroBase, "d16-toward-zero", false},
+        {HalfBorderUnnormalizedBase, "half-border-unnormalized", false}, {UnnormalizedScaledBase, "unnormalized-scaled", false}, {RectListCullNan, "rect-list-cull-nan", true},
+        {PackedStoreSwizzleModeBase, "packed-store-swizzle-mode", false}, {ImageComponentBase, "image-component", false}, {NormalizedImageBase, "normalized-image", false}, {D16TowardZeroBase, "d16-toward-zero", false},
         {CompareReferenceFormatBase, "compare-reference-format", false}};
     static_assert(std::ranges::is_sorted(ranges, {}, &Range::first), "SpecializationConstantName's ranges must stay in numeric order");
     static constexpr const char* bufferWords[] = {"word1", "word3", "tail", "misalignment"};
@@ -1908,7 +1998,7 @@ void fillSpecializedModuleKey(std::vector<std::uint64_t>& key, const CompiledSha
     }
 }
 
-SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, const ShaderInfo& info) {
     const bool trace = traceSpecializationVariants();
     struct ModuleKeyStorage {};
     auto& key = HostThreadLocal<std::vector<std::uint64_t>, ModuleKeyStorage>();
@@ -1942,7 +2032,7 @@ SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::s
     SharedSpirv built;
     runOnce(*entry, [&] {
         try {
-            auto specialized = buildSpecializedModule(artifact, classes, constants, target);
+            auto specialized = buildSpecializedModule(artifact, classes, constants, target, info);
             entry->module = std::move(specialized.module);
             built = std::move(specialized.spirv);
         } catch (...) {
@@ -2157,7 +2247,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
                     constants.push_back({first + 5u, kind});
                 }
             }
-            return artifact.registrationModule && plan->bindings.specialization.empty() ? registrationModule(artifact.variantId, moduleKey, [&] { return specializeModule(variant.artifact, vertexClasses, constants, request.target); }) : specializeModule(variant.artifact, vertexClasses, constants, request.target);
+            return artifact.registrationModule && plan->bindings.specialization.empty() ? registrationModule(artifact.variantId, moduleKey, [&] { return specializeModule(variant.artifact, vertexClasses, constants, request.target, variant.info.info); }) : specializeModule(variant.artifact, vertexClasses, constants, request.target, variant.info.info);
         };
         SharedSpirv built;
         const auto prepare = [&] {
@@ -2183,7 +2273,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         result.specializationId = module->specializationId;
         result.spirv = std::move(built);
         result.specialization = module->specialization;
-        result.preparedConstants = module->preparedConstants;
+        result.specializationTrace = module->trace != nullptr ? tracedDescriptors(*module->trace, variant.info.info, snapshot) : nullptr;
         bindingPlan = &entry->bindings;
     } else {
         result.spirv = artifact.spirv;
@@ -2683,12 +2773,21 @@ std::uint64_t descriptorBindingBytes(const DescriptorBinding& binding) {
     return vectorBytes(binding.guestDescriptor) + vectorBytes(binding.imageShapes) + vectorBytes(binding.imageSamplers) + vectorBytes(binding.bufferExtent) + vectorBytes(binding.bufferReadBound) + vectorBytes(binding.bufferReadExtent) + vectorBytes(binding.samplerDepthCompare) + vectorBytes(binding.imageWritten) + vectorBytes(binding.imageDepthCompare) + vectorBytes(binding.imageAtomic) + vectorBytes(binding.imageAtomic64) + vectorBytes(binding.imageUintStorage) + vectorBytes(binding.bufferAtomic) + vectorBytes(binding.bufferWritten) + vectorBytes(binding.samplerUnnormalized) + vectorBytes(binding.samplerScaledUnnormalized) + vectorBytes(binding.samplerIntegerBorder) + vectorBytes(binding.samplerCoordinatesIgnored) + vectorBytes(binding.samplerAnisotropyScaled) + vectorBytes(binding.imageUnnormalized) + vectorBytes(binding.imageUnnormalizedBaseLevel) + vectorBytes(binding.imageUnnormalizedScaled) + vectorBytes(binding.bufferRead) + vectorBytes(binding.imageOverwrites) + vectorBytes(binding.imageMips);
 }
 
+std::uint64_t traceBytes(const SpecializationTrace& trace) {
+    auto total = static_cast<std::uint64_t>(sizeof(SpecializationTrace)) + vectorBytes(trace.constants) + vectorBytes(trace.images) + vectorBytes(trace.descriptors);
+    for (const auto& image : trace.images) {
+        if (image.modeName.capacity() > std::string().capacity()) total += image.modeName.capacity() + 1u;
+    }
+    return total;
+}
+
 std::uint64_t resultBytes(const RecompileResult& result) {
     const auto bytes = [](const auto& values) { return vectorBytes(values); };
     auto total = static_cast<std::uint64_t>(sizeof(RecompileResult)) + bytes(result.vertexInputPatches) + bytes(result.runtimeImageResources) + bytes(result.vertexInputs) + bytes(result.parameterExports) + bytes(result.fragmentParameters) + bytes(result.stencilReferences) + bytes(result.shaderDataUserWords) + bytes(result.specialization) + bytes(result.bindings) + bytes(result.pushConstants) + bytes(result.vertexAttributes) + bytes(result.imageTablePoison) + bytes(result.imageTableRanges) + bytes(result.imageTableReadRanges) + bytes(result.imageTableRecords) + bytes(result.bindlessTables);
     for (const auto& ranges : result.imageTableReadRanges) total += bytes(ranges);
     for (const auto& table : result.bindlessTables) total += bytes(table.uses.Values());
     for (const auto& binding : result.bindings) total += descriptorBindingBytes(binding);
+    if (result.specializationTrace != nullptr) total += traceBytes(*result.specializationTrace);
     return total;
 }
 
@@ -3190,6 +3289,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
     if (donor != nullptr) {
         result = std::make_shared<RecompileResult>(*donor);
         applyMemoPatch(*result, *donorPatch, snapshot);
+        if (result->specializationTrace != nullptr) result->specializationTrace = tracedDescriptors(*result->specializationTrace, variant->info.info, snapshot);
         if (VerifyMaskedResultMemo()) verifyPatchedResult(*result, materializeResult(*variant, request, snapshot, false, nullptr), variantId);
         if (profile) counters.patchNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
         counters.patched.fetch_add(1, std::memory_order_relaxed);
