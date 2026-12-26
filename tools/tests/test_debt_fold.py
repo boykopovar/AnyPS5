@@ -31,6 +31,40 @@ class FoldTests(unittest.TestCase):
         self.root = Path(directory.name)
         self.write(DEBT, BASE)
 
+    def test_folding_blobs_matches_files(self):
+        changes = "docs/dev/debt/changes/"
+        blobs = {
+            DEBT: BASE.replace("\n", "\r\n").encode(),
+            changes + "b.md": b"# libSceExample\r## add Silent stubs\r- last\r",
+            changes + "a.md": b"\xef\xbb\xbf# libSceExample\r\n## remove [sceExampleA]\r\n## add Silent stubs\r\n- first\r\n",
+            changes + "nested/invalid.md": b"invalid",
+            changes + "ignored.txt": b"invalid",
+        }
+        for name, data in blobs.items():
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_bytes(data)
+        expected, _ = debt_fold.fold(self.root, write=False)
+        self.assertIn("- first\n- last", expected["libSceExample"])
+        self.assertNotIn("[sceExampleA]", expected["libSceExample"])
+        self.assertEqual(debt_fold.fold_blobs(blobs), expected)
+
+    def test_blob_errors_match_files(self):
+        name = "docs/dev/debt/changes/change.md"
+        fragment = b"# libSceExample\r\n## remove [sceExampleB]\r\n"
+        for debt, data in ((BASE.encode(), fragment + b"## remove reading its argument\n"),
+                           (BASE.encode(), b"# libMissing\n"),
+                           (b"line 1\r\nline 2\r\xff", fragment),
+                           (BASE.encode(), fragment + b"\xff")):
+            with self.subTest(data=data):
+                (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+                (self.root / name).write_bytes(data)
+                (self.root / DEBT).write_bytes(debt)
+                with self.assertRaises(debt_fold.FoldError) as files:
+                    debt_fold.fold(self.root, write=False)
+                with self.assertRaises(debt_fold.FoldError) as blobs:
+                    debt_fold.fold_blobs({DEBT: debt, name: data})
+                self.assertEqual(str(blobs.exception), str(files.exception).replace(str(self.root / name), name))
+
     def test_missing_or_file_root_is_a_usage_error(self):
         not_a_directory = self.root / "not-a-directory"
         not_a_directory.write_text("file", encoding="utf-8")

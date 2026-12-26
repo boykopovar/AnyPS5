@@ -5,10 +5,11 @@ import os
 import re
 import sys
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_conventions import DEBT, DEBT_CHANGES, DEBT_DIR, DEBT_TARGET, debt_entries
+from check_conventions import DEBT, DEBT_CHANGES, DEBT_DIR, DEBT_TARGET, debt_entries, is_debt_fragment
 
 ROOT = Path(__file__).resolve().parent.parent
 OPERATION = re.compile(r"## (add|change|remove) (.+)")
@@ -36,12 +37,24 @@ class Operation:
     body: str
 
 
-def _parse_file(path, name, root, existing_files=None):
-    operations, library, current, body_lines = [], None, None, None
+def _parse_file(path, name, exists):
     try:
         text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError) as error:
         raise FoldError(f"{path}: {error}") from error
+    return _parse_text(text, name, exists)
+
+
+def parse_fragment(blobs, name):
+    try:
+        text = blobs[name].decode("utf-8-sig")
+    except UnicodeError as error:
+        raise FoldError(f"{name}: {error}") from error
+    return _parse_text(text.replace("\r\n", "\n").replace("\r", "\n"), name, blobs.__contains__)
+
+
+def _parse_text(text, name, exists):
+    operations, library, current, body_lines = [], None, None, None
     for number, line in enumerate(text.split("\n"), 1):
         if line.startswith("# "):
             library, current, body_lines = line[2:].strip(), None, None
@@ -49,14 +62,7 @@ def _parse_file(path, name, root, existing_files=None):
                 target_file = debt_file(library)
             except FoldError as error:
                 raise FoldError(f"{name}:{number}: {error}") from error
-            if existing_files is not None:
-                exists = existing_files.get(target_file)
-                if exists is None:
-                    exists = os.path.isfile(os.path.join(root, target_file))
-                    existing_files[target_file] = exists
-            else:
-                exists = (root / target_file).is_file()
-            if not exists:
+            if not exists(target_file):
                 raise FoldError(f"{name}:{number}: no debt file for {library}")
         elif match := OPERATION.fullmatch(line.strip()):
             if library is None:
@@ -82,7 +88,7 @@ def _parse_file(path, name, root, existing_files=None):
 
 
 def parse(path, root):
-    return _parse_file(path, path.relative_to(root).as_posix(), root)
+    return _parse_file(path, path.relative_to(root).as_posix(), lambda name: (root / name).is_file())
 
 
 def _spans_from_lines(lines):
@@ -249,7 +255,10 @@ def apply(text, operation):
 
 
 def read_debt(path, name):
-    raw = path.read_bytes()
+    return bytes_to_text(path.read_bytes(), name)
+
+
+def bytes_to_text(raw, name):
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as error:
@@ -259,16 +268,12 @@ def read_debt(path, name):
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def fold(root, write):
-    changes_dir = root / DEBT_CHANGES
-    fragments = sorted(changes_dir.glob("*.md"))
-    existing_files = {}
-    operations = [operation for path in fragments for operation in _parse_file(path, f"{DEBT_CHANGES}{path.name}", root, existing_files)]
+def _fold_operations(operations, read):
     states, claimed, problems = {}, {}, []
     for operation in operations:
         if operation.library not in states:
             try:
-                text = read_debt(root / debt_file(operation.library), debt_file(operation.library))
+                text = read(debt_file(operation.library))
             except FoldError as error:
                 problems.append(str(error))
                 states[operation.library] = None
@@ -294,7 +299,23 @@ def fold(root, write):
     for operation in operations:
         lines, found = states[operation.library]
         states[operation.library] = list(_apply_state(lines, found, operation))
-    texts = {library: "\n".join(lines) for library, (lines, _) in states.items()}
+    return {library: "\n".join(lines) for library, (lines, _) in states.items()}
+
+
+def fold_blobs(blobs):
+    fragments = sorted(name for name in blobs if is_debt_fragment(name))
+    operations = [operation for name in fragments for operation in parse_fragment(blobs, name)]
+    return _fold_operations(operations, lambda name: bytes_to_text(blobs[name], name))
+
+
+def fold(root, write):
+    @cache
+    def exists(name):
+        return os.path.isfile(os.path.join(root, name))
+
+    fragments = sorted((root / DEBT_CHANGES).glob("*.md"))
+    operations = [operation for path in fragments for operation in _parse_file(path, f"{DEBT_CHANGES}{path.name}", exists)]
+    texts = _fold_operations(operations, lambda name: read_debt(root / name, name))
     if write:
         for library, text in texts.items():
             with (root / debt_file(library)).open("w", encoding="utf-8", newline="\n") as output:
