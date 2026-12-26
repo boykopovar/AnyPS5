@@ -205,7 +205,7 @@ std::array<std::uint32_t, 4> Expected(const Shape& shape, std::uint32_t tid, std
     return selected;
 }
 
-ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const Shape& shape, std::span<const std::uint32_t> program, std::uint32_t format = Format8888UNorm, const Clamps& clamps = {}) {
+ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const Shape& shape, std::span<const std::uint32_t> program, std::uint32_t format = Format8888UNorm, const Clamps& clamps = {}, const Shape* sampled = nullptr) {
     std::vector<std::uint32_t> userData(20, 0u);
     const auto input = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(sizeof(Input)));
     const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
@@ -215,6 +215,10 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const
     std::copy(output.begin(), output.end(), userData.begin() + 4);
     std::copy(texture.begin(), texture.end(), userData.begin() + 8);
     std::copy(sampler.begin(), sampler.end(), userData.begin() + 16);
+    if (sampled != nullptr) {
+        const auto second = TextureDescriptor(*sampled, format);
+        userData.insert(userData.end(), second.begin(), second.end());
+    }
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(program.data()), std::as_bytes(std::span<const std::uint32_t>(program))}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -275,6 +279,14 @@ void RunBorderColorTables(AgcDriver::VulkanDevice& device, const Shape& shape) {
     }
 }
 
+void RunBorderColorTableBesideVolumeSample(AgcDriver::VulkanDevice& device) {
+    PckGather4h[4] = 0xf1880f00u | (Shape2D.dim << 3u);
+    std::vector<std::uint32_t> program(PckGather4h.begin(), PckGather4h.end());
+    const std::array<std::uint32_t, 2> volumeSample{0xf09c0110u, 0x00850b04u};
+    program.insert(program.begin() + 6, volumeSample.begin(), volumeSample.end());
+    static_cast<void>(Compile(device, Shape2D, program, Format8888UNorm, {2u, 2u, ClampBorder, 3u}, &Shapes.back()));
+}
+
 void RunGather8h(AgcDriver::VulkanDevice& device, std::uint32_t dmask) {
     std::vector<std::uint32_t> program(PckGather4h.begin(), PckGather4h.begin() + 4);
     program.insert(program.end(), {0x7e1002ffu, 0xdeadbeefu, 0x7e1202ffu, 0xdeadbeefu, 0x7e1402ffu, 0xdeadbeefu, 0x7e1602ffu, 0xdeadbeefu});
@@ -313,6 +325,7 @@ int main() {
             RunClamps(*device, shape);
             RunBorderColorTables(*device, shape);
         }
+        RunBorderColorTableBesideVolumeSample(*device);
         FillTexels(Shape2D, Format8888UNorm, 4u);
         FillInput(Shape2D);
         for (const std::uint32_t dmask : {0xfu, 0x1u, 0x5u, 0xau, 0x8u}) RunGather8h(*device, dmask);

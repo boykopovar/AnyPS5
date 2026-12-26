@@ -424,7 +424,7 @@ CompiledVariant sampleVariant() {
     ResourceMaterializer::PrepareImageModes(info.info);
     info.info.samplers = {{7, 0x10, 3, true, false, SamplerUseExplicitLod | SamplerUseGather, true, 1}};
     info.info.usesFaultBuffer = true;
-    info.info.sampledPairs = {{0, 0, 0x10}};
+    info.info.sampledPairs = {{0, 0, 0x10, false, true}};
     StageInput input{};
     input.kind = StageInputKind::GlobalInvocationId;
     input.location = 2;
