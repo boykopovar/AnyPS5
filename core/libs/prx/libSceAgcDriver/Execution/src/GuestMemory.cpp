@@ -3086,8 +3086,9 @@ void CollectWritesForGpuUse(const UnchangedQuery& range, GpuUseObservation& obse
     const auto epoch = CollectEpoch();
     const auto unwatched = UnwatchSerial();
     const auto mapping = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-    if (proofThread && epoch != 0 && observation.address == range.address && observation.bytes == range.bytes && observation.generation == range.generation && observation.epoch == epoch && observation.unwatched == unwatched && observation.mapping == mapping) return;
-    const auto collected = CollectWritesUncached(range.address, range.bytes);
+    const bool observed = proofThread && epoch != 0 && observation.epoch != 0 && observation.address == range.address && observation.bytes == range.bytes && observation.generation == range.generation && observation.unwatched == unwatched && observation.mapping == mapping;
+    if (observed && observation.epoch == epoch) return;
+    const auto collected = observed ? CollectWrites(range.address, range.bytes) : CollectWritesUncached(range.address, range.bytes);
     if (!proofThread || epoch == 0 || collected == 0) {
         observation = {};
         return;

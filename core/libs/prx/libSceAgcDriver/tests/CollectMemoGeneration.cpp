@@ -686,6 +686,45 @@ void CheckStoreAfterSubmit() {
     }
 }
 
+void CheckGpuUseSharesWalks() {
+    const auto range = Base + 95 * Block;
+    const auto probe = range + 5 * Page;
+    const auto page = probe & ~(Page - 1);
+    const auto walkElsewhereThenStore = [&] {
+        OnThread([&] {
+            BumpCollectEpoch();
+            Require(CollectWrites(range, Block) != 0, "another thread's collect of the range failed");
+        });
+        const auto generation = TrackerGeneration();
+        Store(probe);
+        return generation;
+    };
+    OnThread([&] {
+        MarkProofThread();
+        UnchangedQuery query{range, Block, TrackerGeneration()};
+        GpuUseObservation observation;
+        const auto first = SteadyNanoseconds();
+        auto before = walkElsewhereThenStore();
+        BumpCollectEpochSince(first);
+        CollectWritesForGpuUse(query, observation);
+        Require(!UnchangedSince(page, Page, before), "the first use of a target took a walk another thread made before it");
+        const auto submitted = SteadyNanoseconds();
+        before = walkElsewhereThenStore();
+        BumpCollectEpochSince(submitted);
+        CollectWritesForGpuUse(query, observation);
+        Require(UnchangedSince(page, Page, before), "a later use walked again although another thread walked the range after the submission");
+        BumpCollectEpochSince(0);
+        CollectWritesForGpuUse(query, observation);
+        Require(!UnchangedSince(page, Page, before), "a use ordered after the store took a walk made before it");
+        const auto rebased = SteadyNanoseconds();
+        before = walkElsewhereThenStore();
+        BumpCollectEpochSince(rebased);
+        ++query.generation;
+        CollectWritesForGpuUse(query, observation);
+        Require(!UnchangedSince(page, Page, before), "a use with a new baseline took another thread's walk");
+    });
+}
+
 bool WaitForPrefetch(std::uint64_t before) {
     const auto until = std::chrono::steady_clock::now() + Patience;
     while (CollectPrefetchWalks() <= before) {
@@ -823,6 +862,7 @@ int main(int argc, char** argv) {
         CheckFailedRequestPublishesNothing();
         CheckSharedWalks();
         CheckStoreAfterSubmit();
+        CheckGpuUseSharesWalks();
         CheckPrefetchAnswersNextPeriod();
     } catch (const std::exception& error) {
         std::cerr << "collect memo generation test failed: " << error.what() << "\n";
