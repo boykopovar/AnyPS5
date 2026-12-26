@@ -728,6 +728,8 @@ public:
     // The recorder of the current device, for code that only has guest addresses (the flush hook)
     // and for helpers that must not recycle resources the recorded work still uses.
     static Recorder* Active();
+    void NoteDeviceLost() const noexcept { deviceLost.store(true, std::memory_order_relaxed); }
+    bool DeviceLost() const noexcept { return deviceLost.load(std::memory_order_relaxed); }
     static bool CanReadWithoutFlush(std::uint64_t address, std::size_t bytes);
     bool RenderPassOpen() const;
     std::uint64_t RenderPassGeneration() const { return passGeneration; }
@@ -881,6 +883,8 @@ public:
     std::size_t UnsignaledBatches() const;
     static bool FlipReadCheck();
 
+    friend struct RecorderTestAccess;
+
 private:
     struct Batch;
     struct WideLabel {
@@ -900,6 +904,12 @@ private:
     };
     static_assert(std::is_nothrow_move_constructible_v<SampleSegment> && std::is_nothrow_move_assignable_v<SampleSegment>);
     struct Batch {
+        ~Batch() {
+            while (parked != nullptr) {
+                auto current = std::move(parked);
+                parked = std::move(current->parked);
+            }
+        }
         std::uint64_t sampleBatch = 0;
         std::vector<SampleSegment> foldedSamples;
         VkCommandBuffer commands = VK_NULL_HANDLE;
@@ -908,9 +918,14 @@ private:
         VkResult submitResult = VK_SUCCESS;
         CommandState graphicsState;
         VkFence fence = VK_NULL_HANDLE;
+        bool fenceUnconfirmed = false;
         std::vector<std::shared_ptr<void>> kept;
+        std::vector<std::shared_ptr<void>> keptPastFence;
         std::size_t keptBytes = 0;
+        std::unique_ptr<Batch> parked;
+        std::size_t parkedBytes = 0;
         std::unordered_map<const void*, std::size_t> keptOwners;
+        Batch* nextFinishing = nullptr;
         std::array<std::shared_ptr<DeviceBuffer>, static_cast<std::size_t>(UploadScratch::Count)> uploadScratch;
         std::vector<std::function<void()>> completions;
         std::vector<Validation> validations;
@@ -1162,7 +1177,11 @@ private:
     TFunction function(TFunction resolved, FunctionName name) const {
         return resolved != nullptr ? resolved : context.Function<TFunction>(name);
     }
-    VkResult fenceStatus(VkFence fence) const { return function(getFenceStatus, "vkGetFenceStatus")(context.device, fence); }
+    VkResult fenceStatus(VkFence fence) const { return noteLoss(function(getFenceStatus, "vkGetFenceStatus")(context.device, fence)); }
+    VkResult noteLoss(VkResult result) const {
+        if (result == VK_ERROR_DEVICE_LOST) deviceLost.store(true, std::memory_order_relaxed);
+        return result;
+    }
     bool gpuDone(const Batch& batch) const;
     VkFence takeFence();
     std::uint64_t readTimeline() const;
@@ -1190,10 +1209,18 @@ private:
     // Returns false when the locked path must run instead (no timeline, nested acquisition, off).
     bool syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int source, const void* site);
     // `source` is the CountSync source the wait is attributed to.
-    void finish(std::unique_ptr<Batch> batch, bool wait, int source, bool releaseNow = false, bool publishActions = true);
+    VkResult awaitBatch(Batch& batch, int source, const char*& failedWait);
+    VkResult idleDevice() const;
+    void idleAfterLostSubmit() const;
+    VkResult awaitSubmit(const Batch& batch) const;
+    VkResult awaitFenceAfterIdle(Batch& batch);
+    void finish(bool wait, int source, bool releaseNow = false, bool publishActions = true);
     void DrainValidationFailure();
     void latchIndirectFault(const Batch& batch);
     void discard(std::unique_ptr<Batch> batch) noexcept;
+    static void runDiscards(Batch& batch) noexcept;
+    static void skipCompletions(Batch& batch, bool skipped) noexcept;
+    void park(std::unique_ptr<Batch> batch) noexcept;
     void removeLabels(Batch& batch);
     void release(Batch& batch) noexcept;
     static bool overlaps(const Batch& batch, std::uint64_t address, std::uint64_t end);
@@ -1239,6 +1266,8 @@ private:
     VkSemaphore timeline = VK_NULL_HANDLE;
     bool fenceless = false;
     mutable std::uint64_t reachedSerial = 0;
+    mutable std::atomic<bool> deviceLost{false};
+    bool tearingDown = false;
     VkSemaphore submitHold = VK_NULL_HANDLE;
     std::uint64_t submitHoldValue = 0;
     std::uint64_t heldSerial = 0;
@@ -1287,7 +1316,7 @@ private:
     bool storageReclaimRequested = false;
     // Batches popped from inFlight whose completions have not run yet: their writes stay in the
     // snapshot (a rebuild from inside a completion must not drop them) until finish returns.
-    std::vector<const Batch*> finishing;
+    Batch* finishing = nullptr;
     mutable std::shared_ptr<const WriteRanges> published;
     std::uint64_t submissions = 0;
     std::size_t inFlightKeptBytes = 0;
