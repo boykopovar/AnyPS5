@@ -38,6 +38,7 @@ ROOT_TAGS = {
     "preinit-array": lambda root: [(32, ROOT_ARRAY), (33, 8)],
 }
 CLWB_TRAILING = bytes.fromhex("66 0f ae 37 c3")
+FLOAT_CONSTANT = bytes.fromhex("00 0f ae 38")
 EXTRQ_ENTRY = bytes.fromhex("66 0f 78 c0 07 03 c3")
 RIP_REL_JMP_ENTRY = bytes.fromhex("ff 25 1a 00 00 00")
 TRAILING_DATA = b"\x5c" * 32 + b"\x36" * 32 + bytes.fromhex("66 0f 78 c0 07 03")
@@ -239,6 +240,14 @@ def trailing_flush_fixture():
     return image, plt
 
 
+def trailing_float_fixture():
+    image, plt = fixture()
+    data = plt + 0x20
+    image[data:data + 0x30] = b"\x90" * 0x30
+    image[data:data + len(FLOAT_CONSTANT)] = FLOAT_CONSTANT
+    return image, plt
+
+
 def root_rip_relative_jmp_after_code_fixture(root_tags):
     image, plt = fixture(plt_at=PLT_BEFORE_CODE)
     root = FUNCTION + FUNCTION_SIZE
@@ -339,7 +348,9 @@ def main():
             "Cannot decode instruction")
         for system, flags in (("linux", []), ("windows", ["--windows"])):
             run(relinker, work, "sce-trailing-flush-" + system, trailing_flush_fixture(), flags=flags)
-            assert CLWB_TRAILING not in (work / ("sce-trailing-flush-" + system + ".out")).read_bytes(), system
+            assert CLWB_TRAILING in (work / ("sce-trailing-flush-" + system + ".out")).read_bytes(), system
+            run(relinker, work, "sce-trailing-float-" + system, trailing_float_fixture(), flags=flags)
+            assert FLOAT_CONSTANT in (work / ("sce-trailing-float-" + system + ".out")).read_bytes(), system
         for system, flags in (("linux-to-intel", ["--to-intel"]), ("windows-to-intel", ["--windows", "--to-intel"]),
                               ("macos-to-rosetta", ["--macos", "--to-rosetta"])):
             run(relinker, work, "sce-trailing-data-" + system, trailing_data_fixture(), flags=flags)
