@@ -25,6 +25,8 @@ namespace {
 constexpr std::uint32_t DescriptorDwords = 8u;
 constexpr std::uint32_t StrideShift = 5u;
 constexpr std::uint32_t KeySlot = 0x40u;
+constexpr std::uint32_t SamplerDwords = 4u;
+constexpr std::uint32_t SamplerStrideShift = 4u;
 
 void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
@@ -128,6 +130,72 @@ struct Fixture {
         auto& sample = At(block, IrOpcode::ImageRead, IrType::U32x4, {&image, &address, &builder.ConstantBool(true)});
         sample.SetFlags(MemoryFlags{index, 0u});
         At(block, IrOpcode::ReferenceU32, IrType::Void, {&At(block, IrOpcode::CompositeExtractU32x4, IrType::U32, {&sample, &builder.Constant(0u)})});
+    }
+
+    void SampleThrough(std::uint32_t block, const std::array<IrValue*, SamplerDwords>& dwords, bool adjusted) {
+        auto& image = At(block, IrOpcode::GetImageResource, IrType::ImageResource, {user[0], user[1], user[2], user[3], user[4], user[5], user[6], user[7]});
+        auto& sampler = At(block, IrOpcode::GetSamplerResource, IrType::SamplerResource, {dwords[0], dwords[1], dwords[2], dwords[3]});
+        auto& address = program.CreateValue(IrOpcode::MakeImageAddress, IrType::ImageAddress);
+        for (std::uint32_t argument = 0; argument < 13u; ++argument) address.AddArgument(&builder.Constant(0u));
+        blocks[block]->AppendInstruction(&address);
+        MemoryInfo texel;
+        texel.kind = ResourceKind::Image;
+        texel.imageDimension = RdnaImageDimension::Dim2D;
+        texel.imageAddressComponents = 2u;
+        texel.imageSampleFlags = adjusted ? RdnaImageSampleFlagAdjust : 0u;
+        texel.dmask = 0xfu;
+        texel.dataBits = 32u;
+        texel.dataDwords = 4u;
+        texel.componentCount = 4u;
+        const auto index = static_cast<std::uint32_t>(program.Resources().memoryInfo.size());
+        program.Resources().memoryInfo.push_back(texel);
+        auto& sample = At(block, IrOpcode::ImageSampleRaw, IrType::U32x4, {&image, &sampler, &address, &builder.ConstantBool(true)});
+        sample.SetFlags(MemoryFlags{index, 0u});
+        At(block, IrOpcode::ReferenceU32, IrType::Void, {&At(block, IrOpcode::CompositeExtractU32x4, IrType::U32, {&sample, &builder.Constant(0u)})});
+    }
+
+    IrValue& Lane(std::uint32_t block) {
+        return At(block, IrOpcode::GetBuiltin, IrType::U32, {&builder.Constant(static_cast<std::uint32_t>(StageInputKind::LocalInvocationIndex)), &builder.Constant(0u)});
+    }
+
+    IrValue& LaneOffset(std::uint32_t block) {
+        auto& key = At(block, IrOpcode::BitwiseXor32, IrType::U32, {&Lane(block), user[6]});
+        auto& scaled = At(block, IrOpcode::ShiftLeftLogical32, IrType::U32, {&key, &builder.Constant(SamplerStrideShift)});
+        return At(block, IrOpcode::ReadFirstLane, IrType::U32, {&scaled, &builder.ConstantBool(true)});
+    }
+
+    IrValue& Adjusted(std::uint32_t block, IrValue& word) {
+        auto& bits = At(block, IrOpcode::BitwiseAnd32, IrType::U32, {&Lane(block), &builder.Constant(0xffu)});
+        auto& reserved = At(block, IrOpcode::ShiftLeftLogical32, IrType::U32, {&bits, &builder.Constant(12u)});
+        return At(block, IrOpcode::BitwiseOr32, IrType::U32, {&word, &reserved});
+    }
+
+    bool PlanningOnly(const IrValue& read) const {
+        return program.Resources().memoryInfo[read.Flags<MemoryFlags>().index].planningOnly;
+    }
+
+    std::optional<std::size_t> TrackSamplers() {
+        try {
+            ResourceTracker{}.Track(program);
+        } catch (const std::runtime_error& error) {
+            require(std::string(error.what()).find("is not a valid runtime value") != std::string::npos, std::string("tracking failed with an unexpected error: ") + error.what());
+            return std::nullopt;
+        }
+        std::size_t tables = 0;
+        for (const auto& sampler : program.Resources().info.samplers) {
+            const auto& column = program.Resources().descriptorSources.at(sampler.source).tableColumn;
+            if (column && column->sampler && column->dwordCount == SamplerDwords && column->stride == 1u << SamplerStrideShift) ++tables;
+        }
+        return tables;
+    }
+
+    void RequireNoPlanningReads() {
+        DeadCodeEliminator{}.Eliminate(program);
+        for (const IrBlock* block : program.BlockOrder()) {
+            for (const IrValue* inst : block->Instructions()) {
+                require(inst->Opcode() != IrOpcode::ReadConstBuffer || !PlanningOnly(*inst), "an S# load that is only kept for planning is still read after table planning");
+            }
+        }
     }
 
     std::optional<TableColumn> Track(bool bindlessHandles = false) {
@@ -339,6 +407,138 @@ void CheckSelectorPhiCycle() {
     RunDescriptorPhiCycle(true);
 }
 
+enum class AdjustedAt { Nowhere, OverPhi, EveryArm, OneArm, Both };
+enum class JoinedSamples { Adjusted, Plain, AdjustedThenPlain, PlainThenAdjusted };
+
+struct JoinedSampler {
+    Fixture fixture{4u};
+    std::vector<IrValue*> reads;
+    std::vector<IrValue*> fourthReads;
+    IrValue* joined = nullptr;
+    IrValue* adjusted = nullptr;
+
+    JoinedSampler(bool carried, bool undefinedArm, AdjustedAt place, JoinedSamples samples) {
+        std::array<IrValue*, SamplerDwords> shared{};
+        IrValue* sharedBase = carried ? nullptr : &fixture.LaneOffset(0u);
+        for (std::uint32_t dword = 0; !carried && dword < SamplerDwords; ++dword) shared[dword] = &fixture.Offset(0u, *sharedBase, dword);
+        IrValue* undefined = &fixture.At(0u, IrOpcode::UndefU32, IrType::U32, {});
+        fixture.BranchIf(0u, fixture.Condition(5u), 1u, 2u);
+        fixture.Branch(1u, 3u);
+        fixture.Branch(2u, 3u);
+        std::array<std::array<IrValue*, SamplerDwords>, 2> arms{};
+        for (std::uint32_t arm = 0; arm < arms.size(); ++arm) {
+            const auto block = arm + 1u;
+            if (undefinedArm && arm == 1u) {
+                arms[arm].fill(undefined);
+                continue;
+            }
+            IrValue* base = carried ? &fixture.LaneOffset(block) : nullptr;
+            for (std::uint32_t dword = 0; dword < SamplerDwords; ++dword) {
+                arms[arm][dword] = &fixture.Read(block, *fixture.heap, carried ? fixture.Offset(block, *base, dword) : *shared[dword]);
+                reads.push_back(arms[arm][dword]);
+            }
+            fourthReads.push_back(arms[arm][3]);
+            if (place == AdjustedAt::EveryArm || place == AdjustedAt::Both || (place == AdjustedAt::OneArm && arm == 0u)) arms[arm][3] = &fixture.Adjusted(block, *arms[arm][3]);
+        }
+        std::array<IrValue*, SamplerDwords> dwords{};
+        for (std::uint32_t dword = 0; dword < SamplerDwords; ++dword) dwords[dword] = &fixture.Phi(3u, {{1u, arms[0][dword]}, {2u, arms[1][dword]}});
+        joined = dwords[3];
+        auto adjustedDwords = dwords;
+        if (place == AdjustedAt::OverPhi || place == AdjustedAt::Both) adjustedDwords[3] = &fixture.Adjusted(3u, *joined);
+        adjusted = adjustedDwords[3];
+        if (samples == JoinedSamples::PlainThenAdjusted) fixture.SampleThrough(3u, dwords, false);
+        fixture.SampleThrough(3u, adjustedDwords, samples != JoinedSamples::Plain);
+        if (samples == JoinedSamples::AdjustedThenPlain) fixture.SampleThrough(3u, dwords, false);
+    }
+
+    void RequirePlanning(const std::vector<IrValue*>& values, bool planning, const std::string& name) {
+        for (const IrValue* read : values) require(fixture.PlanningOnly(*read) == planning, name + (planning ? ": an S# load that only feeds the sampler table stayed a GPU memory access" : ": an S# load with a use outside the sampler table was kept for planning only"));
+    }
+};
+
+void ForEachJoinedSampler(const std::function<void(bool, bool, AdjustedAt, const std::string&)>& check) {
+    constexpr std::array<std::pair<AdjustedAt, const char*>, 4> places{{{AdjustedAt::OverPhi, "adjusted after the join"}, {AdjustedAt::EveryArm, "adjusted in both arms"}, {AdjustedAt::OneArm, "adjusted in one arm"}, {AdjustedAt::Both, "adjusted in both arms and after the join"}}};
+    for (const bool carried : {false, true}) {
+        for (const bool undefinedArm : {false, true}) {
+            for (const auto& [place, text] : places) check(carried, undefinedArm, place, std::string("an S# read ") + (carried ? "at each arm's own offset" : "at a shared offset") + (undefinedArm ? " in one of two arms, " : " in two arms, ") + text);
+        }
+    }
+}
+
+void CheckAdjustedSamplerJoins() {
+    ForEachJoinedSampler([](bool carried, bool undefinedArm, AdjustedAt place, const std::string& name) {
+        JoinedSampler unadjusted(carried, undefinedArm, AdjustedAt::Nowhere, JoinedSamples::Plain);
+        require(unadjusted.fixture.TrackSamplers() == std::optional<std::size_t>{1u}, name + ": the same S# without the adjustment was not planned as a sampler table");
+        JoinedSampler plan(carried, undefinedArm, place, JoinedSamples::Adjusted);
+        const auto tables = plan.fixture.TrackSamplers();
+        require(tables == std::optional<std::size_t>{1u} && plan.fixture.program.Resources().info.samplers.size() == 1u, name + " was not planned as a sampler table");
+        plan.RequirePlanning(plan.reads, true, name);
+        plan.fixture.RequireNoPlanningReads();
+        JoinedSampler plain(carried, undefinedArm, place, JoinedSamples::Plain);
+        require(!plain.fixture.TrackSamplers().has_value(), name + " was accepted for a sample that does not ignore the reserved bits");
+    });
+}
+
+void CheckAdjustedSamplerOutsideUses() {
+    for (const bool carried : {false, true}) {
+        const std::string name = carried ? "an adjusted S# word read at each arm's own offset" : "an adjusted S# word read at a shared offset";
+        for (const bool afterAdjustment : {false, true}) {
+            JoinedSampler stored(carried, false, AdjustedAt::OverPhi, JoinedSamples::Adjusted);
+            stored.fixture.At(3u, IrOpcode::ReferenceU32, IrType::Void, {afterAdjustment ? stored.adjusted : stored.joined});
+            require(stored.fixture.TrackSamplers().has_value(), name + " and used again was not planned as a sampler table");
+            stored.RequirePlanning(stored.fourthReads, false, name);
+            stored.fixture.RequireNoPlanningReads();
+            JoinedSampler selector(carried, false, AdjustedAt::OverPhi, JoinedSamples::Adjusted);
+            selector.fixture.program.Metadata().blockInfo[3].indirectTarget = afterAdjustment ? selector.adjusted : selector.joined;
+            require(selector.fixture.TrackSamplers().has_value(), name + " that also selects a branch was not planned as a sampler table");
+            selector.RequirePlanning(selector.fourthReads, false, name + " that also selects a branch");
+        }
+        for (const auto samples : {JoinedSamples::AdjustedThenPlain, JoinedSamples::PlainThenAdjusted}) {
+            JoinedSampler shared(carried, false, AdjustedAt::OverPhi, samples);
+            const auto tables = shared.fixture.TrackSamplers();
+            require(tables.has_value() && *tables != 0u && *tables == shared.fixture.program.Resources().info.samplers.size(), name + " that a plain sample uses without the adjustment was not planned as sampler tables");
+            shared.RequirePlanning(shared.reads, true, name + " that a plain sample uses without the adjustment");
+            shared.fixture.RequireNoPlanningReads();
+        }
+    }
+}
+
+void CheckAdjustedSamplerCycle() {
+    for (const bool adjustedInLoop : {false, true}) {
+        Fixture fixture(6u);
+        auto& base = fixture.LaneOffset(0u);
+        std::array<IrValue*, SamplerDwords> offsets{};
+        std::array<IrValue*, SamplerDwords> header{};
+        std::array<IrValue*, SamplerDwords> before{};
+        for (std::uint32_t dword = 0; dword < SamplerDwords; ++dword) {
+            offsets[dword] = &fixture.Offset(0u, base, dword);
+            before[dword] = &fixture.Read(0u, *fixture.heap, *offsets[dword]);
+        }
+        auto& reload = fixture.Condition(5u);
+        auto& stay = fixture.Condition(7u);
+        fixture.Branch(0u, 1u);
+        fixture.Branch(1u, 2u);
+        fixture.BranchIf(2u, reload, 3u, 4u);
+        fixture.Branch(3u, 4u);
+        fixture.BranchIf(4u, stay, 1u, 5u);
+        auto& loop = fixture.program.Metadata().blockInfo[1].terminator;
+        loop.loopHeader = true;
+        loop.mergeBlock = 5u;
+        loop.continueBlock = 4u;
+        for (std::uint32_t dword = 0; dword < SamplerDwords; ++dword) header[dword] = &fixture.Phi(1u, {{0u, before[dword]}});
+        auto sampled = header;
+        sampled[3] = &fixture.Adjusted(2u, *header[3]);
+        fixture.SampleThrough(2u, sampled, true);
+        for (std::uint32_t dword = 0; dword < SamplerDwords; ++dword) {
+            auto& again = fixture.Read(3u, *fixture.heap, *offsets[dword]);
+            header[dword]->AddPhiOperand(fixture.blocks[4], &fixture.Phi(4u, {{3u, &again}, {2u, adjustedInLoop ? sampled[dword] : header[dword]}}));
+        }
+        const auto tables = fixture.TrackSamplers();
+        require(tables.has_value() && *tables == 1u, "an adjusted S# carried around a loop and read again in it was not planned as a sampler table");
+        fixture.RequireNoPlanningReads();
+    }
+}
+
 constexpr std::uint32_t PointerSlot = 0x10u;
 constexpr std::uint32_t PointerWord = 0x00345600u;
 
@@ -440,7 +640,7 @@ void CheckInvariantPhiVersionsAgree() {
 }
 
 int main() {
-    const std::array<std::pair<const char*, std::function<void()>>, 10> checks{{
+    const std::array<std::pair<const char*, std::function<void()>>, 13> checks{{
         {"second key on a live Phi arm", CheckLiveArmKeys},
         {"first-lane select guard", CheckSelectGuard},
         {"carried first-lane select guards", CheckCarriedSelectGuards},
@@ -448,6 +648,9 @@ int main() {
         {"first-lane lane guard", CheckLaneGuard},
         {"dead descriptor Phi cycle", CheckDeadPhiCycle},
         {"descriptor Phi read as a branch selector", CheckSelectorPhiCycle},
+        {"adjusted sampler joined from two arms", CheckAdjustedSamplerJoins},
+        {"adjusted sampler word with other uses", CheckAdjustedSamplerOutsideUses},
+        {"adjusted sampler Phi cycle", CheckAdjustedSamplerCycle},
         {"V# word with an undefined last arm", [] { CheckUndefinedArmSource(false); }},
         {"V# word with an undefined first arm", [] { CheckUndefinedArmSource(true); }},
         {"invariant Phi versions", CheckInvariantPhiVersionsAgree},
