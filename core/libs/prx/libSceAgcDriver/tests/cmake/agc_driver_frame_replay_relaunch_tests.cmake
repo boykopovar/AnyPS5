@@ -1,5 +1,5 @@
 if(BUILD_TESTING AND WIN32)
-    add_test_executable(agc_driver_frame_replay_relaunch_tests tests/FrameReplayRelaunch.cpp Execution/src/FrameCapture.cpp)
+    add_test_executable(agc_driver_frame_replay_relaunch_tests tests/FrameReplayRelaunch.cpp tools/PassRecorder.cpp Execution/src/FrameCapture.cpp)
     target_include_directories(agc_driver_frame_replay_relaunch_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
     target_link_libraries(agc_driver_frame_replay_relaunch_tests PRIVATE libSceAgcDriver libkernel libc libzstd_static)
     set_target_properties(agc_driver_frame_replay_relaunch_tests PROPERTIES CXX_EXTENSIONS OFF)
