@@ -169,20 +169,21 @@ std::uint32_t WordAt(const std::vector<std::uint8_t>& bytes, std::size_t word) {
     return value;
 }
 
-std::uint64_t ComponentByte(const Descriptor& descriptor, std::uint32_t soffset, std::uint32_t lane, std::uint32_t component) {
+std::uint64_t ComponentByte(const Descriptor& descriptor, bool contiguous, std::uint32_t soffset, std::uint32_t lane, std::uint32_t component) {
     const auto index = lane >> 2u;
-    const auto offset = (lane & 3u) * 4u + component * 4u;
+    const auto tail = contiguous ? component * 4u : 0u;
+    const auto offset = (lane & 3u) * 4u + component * 4u - tail;
     const auto indices = 8u << descriptor.indexStride;
     const std::uint64_t byte = descriptor.swizzle && descriptor.stride != 0u ? std::uint64_t{(index / indices) * descriptor.stride + (offset & ~3u)} * indices + (index % indices) * 4u + (offset & 3u) : std::uint64_t{index} * descriptor.stride + offset;
-    return byte + soffset;
+    return byte + tail + soffset;
 }
 
-std::vector<std::uint32_t> StoreLaneGroups(const Descriptor& descriptor, std::uint32_t soffset) {
+std::vector<std::uint32_t> StoreLaneGroups(const Descriptor& descriptor, bool contiguous, std::uint32_t soffset) {
     std::vector<std::uint32_t> groups;
     std::vector<std::set<std::uint64_t>> written;
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
         std::set<std::uint64_t> words;
-        for (std::uint32_t component = 0; component < 4u; ++component) words.insert(ComponentByte(descriptor, soffset, lane, component) / 4u);
+        for (std::uint32_t component = 0; component < 4u; ++component) words.insert(ComponentByte(descriptor, contiguous, soffset, lane, component) / 4u);
         std::size_t group = 0;
         while (group < groups.size() && std::any_of(words.begin(), words.end(), [&](std::uint64_t word) { return written[group].contains(word); })) ++group;
         if (group == groups.size()) {
@@ -317,7 +318,7 @@ private:
         const auto aux = current->store ? RawDescriptor(guest.Address(SourceOffset), SourceBytes) : RawDescriptor(guest.Address(OutputOffset), OutputBytes);
         std::copy(aux.begin(), aux.end(), userData.begin() + 4);
         userData[SoffsetUserWord] = soffset;
-        const auto groups = current->store ? StoreLaneGroups(descriptor, soffset) : std::vector<std::uint32_t>{AllLanes};
+        const auto groups = current->store ? StoreLaneGroups(descriptor, !current->formatted, soffset) : std::vector<std::uint32_t>{AllLanes};
         std::array<Outcome, SideCount> outcomes;
         for (std::size_t index = 0; index < sides.size(); ++index) {
             const auto before = device.ComputePipelinesCreated();
@@ -333,7 +334,7 @@ private:
             if (std::uint64_t{word} * 4u + 4u <= bound) return false;
             for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
                 for (std::uint32_t component = 0; component < 4u; ++component) {
-                    if (ComponentByte(descriptor, soffset, lane, component) != std::uint64_t{word} * 4u) continue;
+                    if (ComponentByte(descriptor, !current->formatted, soffset, lane, component) != std::uint64_t{word} * 4u) continue;
                     std::uint32_t stored = 0;
                     std::memcpy(&stored, guest.At(SourceOffset + (lane * 4u + component) * 4u), 4u);
                     if (runtimeValue == stored) return true;
@@ -341,7 +342,7 @@ private:
             }
             return false;
         }
-        const auto byte = ComponentByte(descriptor, soffset, static_cast<std::uint32_t>(word / 4u), static_cast<std::uint32_t>(word % 4u));
+        const auto byte = ComponentByte(descriptor, !current->formatted, soffset, static_cast<std::uint32_t>(word / 4u), static_cast<std::uint32_t>(word % 4u));
         if (byte + 4u <= bound || byte + 4u > InputBytes) return false;
         std::uint32_t memoryWord = 0;
         std::memcpy(&memoryWord, guest.At(InputOffset + byte), 4u);
@@ -413,15 +414,16 @@ std::vector<std::uint32_t> RecordEdges(const Addressing& addressing, std::uint32
     std::set<std::uint32_t> edges;
     for (std::uint32_t index = 0; index <= 9u; ++index) edges.insert(index);
     const auto indices = 8u << addressing.indexStride;
-    std::array<std::uint32_t, 3> lowest{~0u, ~0u, ~0u};
-    std::array<std::uint32_t, 3> highest{};
+    std::array<std::uint32_t, 4> lowest{~0u, ~0u, ~0u, ~0u};
+    std::array<std::uint32_t, 4> highest{};
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
         const auto index = lane >> 2u;
         for (std::uint32_t component = 0; component < 4u; ++component) {
             const auto offset = (lane & 3u) * 4u + component * 4u;
             const auto linear = index * addressing.stride + offset;
             const auto swizzled = ((index / indices) * addressing.stride + (offset & ~3u)) * indices + (index % indices) * 4u + (offset & 3u);
-            const std::array<std::uint32_t, 3> ends{offset + 4u, linear + 4u, swizzled + 4u};
+            const auto contiguous = ((index / indices) * addressing.stride + (lane & 3u) * 4u) * indices + (index % indices) * 4u + component * 4u;
+            const std::array<std::uint32_t, 4> ends{offset + 4u, linear + 4u, swizzled + 4u, contiguous + 4u};
             for (std::size_t kind = 0; kind < ends.size(); ++kind) {
                 lowest[kind] = std::min(lowest[kind], ends[kind]);
                 highest[kind] = std::max(highest[kind], ends[kind]);
