@@ -1183,6 +1183,53 @@ void testSpecializedPrivateCompositeTableLoad() {
     }
 }
 
+void testValidatedInputSkipsOnlyThePreCheck() {
+    const char* mode = std::getenv("APS5_SPIRV_OPT");
+    const bool optimizationEnabled = mode == nullptr || std::string(mode) != "none";
+    spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_1);
+    const auto valid = assemble(moduleSource(Types.front(), false, ArithmeticSupport::StorageOnly));
+    check(validator.Validate(valid), "validated-input fixture is invalid");
+    try {
+        const auto checked = ShaderRecompiler::ValidateAndOptimizeSpirv(valid, Vulkan11, Spirv13, false, true, false, false);
+        const auto trusted = ShaderRecompiler::ValidateAndOptimizeSpirv(valid, Vulkan11, Spirv13, false, true, false, true);
+        check(checked == trusted, "the validated-input flag changed the optimized module");
+        check(validator.Validate(trusted), "the validated-input flag produced invalid SPIR-V");
+        check(ShaderRecompiler::ValidateAndOptimizeSpirv(valid, Vulkan11, Spirv13, false, false, false, false) == valid, "the untrusted none-optimization path changed the module");
+        check(ShaderRecompiler::ValidateAndOptimizeSpirv(valid, Vulkan11, Spirv13, false, false, false, true) == valid, "the validated-input none-optimization path changed the module");
+        if (optimizationEnabled) {
+            auto invalid = moduleSource(Types.front(), false, ArithmeticSupport::StorageOnly);
+            invalid.insert(invalid.find("%main = OpFunction"), "%illegal = OpConstantNull %small\n");
+            invalid.insert(invalid.find("OpReturn"), "OpStore %address %illegal\n");
+            const auto words = assemble(invalid);
+            bool rejected = false;
+            try {
+                static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(words, Vulkan11, Spirv13, false, true, false, true));
+            } catch (const std::exception&) {
+                rejected = true;
+            }
+            check(rejected, "the validated-input flag let invalid SPIR-V through optimization");
+        }
+        const std::string brokenSource =
+            "OpCapability Shader\nOpMemoryModel Logical GLSL450\nOpEntryPoint GLCompute %main \"main\"\n"
+            "OpExecutionMode %main LocalSize 1 1 1\nOpDecorate %v DescriptorSet 0\nOpDecorate %v Binding 0\n"
+            "OpMemberDecorate %s 0 Offset 0\nOpDecorate %s Block\n%void = OpTypeVoid\n%fn = OpTypeFunction %void\n"
+            "%u = OpTypeInt 32 0\n%z = OpConstant %u 0\n%s = OpTypeStruct %u\n%ps = OpTypePointer StorageBuffer %s\n"
+            "%pu = OpTypePointer StorageBuffer %u\n%main = OpFunction %void None %fn\n%l = OpLabel\n"
+            "%p = OpAccessChain %pu %v %z\nOpStore %p %z\nOpReturn\nOpFunctionEnd\n";
+        const auto broken = assemble(brokenSource);
+        check(!validator.Validate(broken), "the broken-module fixture validates");
+        bool rejectedFinal = false;
+        try {
+            static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(broken, Vulkan11, Spirv13, false, false));
+        } catch (const std::exception&) {
+            rejectedFinal = true;
+        }
+        check(rejectedFinal, "the final-step call accepted a broken module");
+    } catch (const std::exception& error) {
+        check(false, std::string("validated-input flag: ") + error.what());
+    }
+}
+
 }
 
 void testNoneDuplicateBallotModule() {
@@ -1241,11 +1288,14 @@ OpStore %slot3 %sum
 void testStorageOnlyNarrowTypesStillFoldWideConstants(bool optimizationEnabled) {
     const std::string source = R"(OpCapability Shader
 OpCapability StorageBuffer8BitAccess
+OpCapability SignedZeroInfNanPreserve
 OpExtension "SPV_KHR_8bit_storage"
+OpExtension "SPV_KHR_float_controls"
 OpExtension "SPV_KHR_storage_buffer_storage_class"
 OpMemoryModel Logical GLSL450
 OpEntryPoint GLCompute %main "main"
 OpExecutionMode %main LocalSize 1 1 1
+OpExecutionMode %main SignedZeroInfNanPreserve 32
 OpDecorate %block Block
 OpMemberDecorate %block 0 Offset 0
 OpMemberDecorate %block 1 Offset 4
@@ -1321,11 +1371,114 @@ OpFunctionEnd
             check(opcodeCount(output, spv::OpShiftLeftLogical) == 0u, "storage-only wide folding retained constant shift left");
             check(opcodeCount(output, spv::OpShiftRightLogical) == 0u, "storage-only wide folding retained zero shift right");
             check(opcodeCount(output, spv::OpIAdd) == 1u, "storage-only wide folding did not fold constant additions");
+            std::uint32_t u32Type = 0;
+            std::map<std::uint32_t, std::uint32_t> constants32;
+            std::set<std::uint32_t> loadedIds;
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> iaddOperands;
+            for (std::size_t offset = 5; offset < output.size(); offset += output[offset] >> spv::WordCountShift) {
+                const auto opcode = output[offset] & spv::OpCodeMask;
+                const auto count = output[offset] >> spv::WordCountShift;
+                if (opcode == spv::OpTypeInt && count == 4u && output[offset + 2u] == 32u && output[offset + 3u] == 0u) u32Type = output[offset + 1u];
+                if (opcode == spv::OpConstant && count == 4u && u32Type != 0u && output[offset + 1u] == u32Type) constants32[output[offset + 2u]] = output[offset + 3u];
+                if (opcode == spv::OpLoad && count >= 4u) loadedIds.insert(output[offset + 2u]);
+                if (opcode == spv::OpIAdd && count == 5u) iaddOperands.emplace_back(output[offset + 3u], output[offset + 4u]);
+            }
+            const auto addsLoadedAnd16 = [&](std::pair<std::uint32_t, std::uint32_t> ops) {
+                const auto is16 = [&](std::uint32_t id) {
+                    const auto found = constants32.find(id);
+                    return found != constants32.end() && found->second == 16u;
+                };
+                return (loadedIds.contains(ops.first) && is16(ops.second)) || (loadedIds.contains(ops.second) && is16(ops.first));
+            };
+            check(iaddOperands.size() == 1u && addsLoadedAnd16(iaddOperands[0]), "storage-only wide folding did not fold OpIAdd constant to 16");
 #endif
         }
     } catch (const std::exception& error) {
         check(false, std::string("storage-only wide folding: ") + error.what());
     }
+}
+
+void testUnchangedOptimizerOutput() {
+    const auto empty = assemble(R"(OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%main = OpFunction %void None %fn
+%entry = OpLabel
+OpReturn
+OpFunctionEnd
+)");
+    const auto stored = assemble(R"(OpCapability Shader
+OpExtension "SPV_KHR_storage_buffer_storage_class"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 8 1 1
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %buffer DescriptorSet 0
+OpDecorate %buffer Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%block = OpTypeStruct %uint
+%ptr = OpTypePointer StorageBuffer %block
+%uintPtr = OpTypePointer StorageBuffer %uint
+%zero = OpConstant %uint 0
+%value = OpConstant %uint 42
+%buffer = OpVariable %ptr StorageBuffer
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%element = OpAccessChain %uintPtr %buffer %zero
+OpStore %element %value
+OpReturn
+OpFunctionEnd
+)");
+    spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
+    for (const auto* source : {&empty, &stored}) {
+        const auto output = ShaderRecompiler::ValidateAndOptimizeSpirv(*source, Vulkan11, Spirv13, false);
+        check(output == *source, "optimizer changed a module with nothing to fold");
+        check(tools.Validate(output), "unchanged optimizer output is invalid");
+    }
+}
+
+void testValidatedInputUnchangedModuleIsRejected() {
+    const auto invalid = assemble(R"(OpCapability Shader
+OpExtension "SPV_KHR_storage_buffer_storage_class"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %buffer DescriptorSet 0
+OpDecorate %buffer Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%float = OpTypeFloat 32
+%block = OpTypeStruct %uint
+%ptr = OpTypePointer StorageBuffer %block
+%uintPtr = OpTypePointer StorageBuffer %uint
+%zero = OpConstant %uint 0
+%fvalue = OpConstant %float 1.5
+%buffer = OpVariable %ptr StorageBuffer
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%element = OpAccessChain %uintPtr %buffer %zero
+OpStore %element %fvalue
+OpReturn
+OpFunctionEnd
+)");
+    spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
+    check(!tools.Validate(invalid), "the unchanged-module fixture is valid");
+    bool rejected = false;
+    try {
+        static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(invalid, Vulkan11, Spirv13, false, true, false, true));
+    } catch (const std::exception&) {
+        rejected = true;
+    }
+    check(rejected, "the validated-input flag let an unchanged invalid module through");
 }
 
 int main(int argc, char** argv) {
@@ -1343,6 +1496,7 @@ int main(int argc, char** argv) {
     testSpecializedSelectionExitSpirv16();
     testSpecializedSelectionExitSpirv16(true);
     testInvalidInputIsRejected();
+    testValidatedInputSkipsOnlyThePreCheck();
     testSpecializedSelectionExit();
     testSpecializedStructuredSwitchAndSameTargetBranch();
     testSpecializedEarlyReturnNestedSelection();
@@ -1356,6 +1510,8 @@ int main(int argc, char** argv) {
     testSharedBooleanConstantsKeepTheirValues();
     testSpecializedPrivateCompositeTableLoad();
     testBallotsMergedIntoOneBlockShareOneBallot(optimizationEnabled);
+    testUnchangedOptimizerOutput();
+    testValidatedInputUnchangedModuleIsRejected();
     if (failures != 0) {
         std::fprintf(stderr, "%d optimizer check(s) failed\n", failures);
         return 1;
@@ -1363,4 +1519,3 @@ int main(int argc, char** argv) {
     std::puts("SPIR-V optimizer checks passed");
     return 0;
 }
-

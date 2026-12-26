@@ -152,7 +152,7 @@ std::vector<std::uint32_t> CollapseBlockBallots(std::span<const std::uint32_t> s
     return collapsed;
 }
 
-std::vector<std::uint32_t> ValidateAndOptimizeSpirvInline(std::span<const std::uint32_t> spirv, std::uint32_t vulkanVersion, std::uint32_t spirvVersion, bool allowOffsetTextureOperand, bool optimize, bool specialize) {
+std::vector<std::uint32_t> ValidateAndOptimizeSpirvInline(std::span<const std::uint32_t> spirv, std::uint32_t vulkanVersion, std::uint32_t spirvVersion, bool allowOffsetTextureOperand, bool optimize, bool specialize, bool inputValidated) {
     spv_target_env environment;
     const auto apiVersion = vulkanVersion & ~0xfffu;
     std::uint32_t maxSpirvVersion = 0;
@@ -183,12 +183,12 @@ std::vector<std::uint32_t> ValidateAndOptimizeSpirvInline(std::span<const std::u
     spvtools::ValidatorOptions validatorOptions;
     validatorOptions.SetAllowOffsetTextureOperand(allowOffsetTextureOperand);
     validatorOptions.SetFriendlyNames(false);
-    if (!tools.Validate(spirv.data(), spirv.size(), validatorOptions)) {
+    if (!inputValidated && !tools.Validate(spirv.data(), spirv.size(), validatorOptions)) {
         throw std::runtime_error("SPIR-V validation before optimization failed:\n" + diagnostics);
     }
     const auto collapseValidated = [&]() {
         auto collapsed = CollapseBlockBallots(spirv);
-        if (collapsed.size() != spirv.size() || !std::equal(collapsed.begin(), collapsed.end(), spirv.begin())) {
+        if (inputValidated || collapsed.size() != spirv.size() || !std::equal(collapsed.begin(), collapsed.end(), spirv.begin())) {
             diagnostics.clear();
             if (!tools.Validate(collapsed.data(), collapsed.size(), validatorOptions)) {
                 throw std::runtime_error("SPIR-V validation after ballot collapse failed:\n" + diagnostics);
@@ -204,7 +204,7 @@ std::vector<std::uint32_t> ValidateAndOptimizeSpirvInline(std::span<const std::u
     // The recompiler emits helpers (BDA lookup, fault reporting) as functions called from every memory
     // access. Exhaustive inlining multiplies module size by ~10x and optimization time by ~20x, so the
     // default pipeline keeps the performance passes that work per function and leaves inlining to the driver.
-    // APS5_SPIRV_OPT=full restores the SPIRV-Tools performance pipeline, =none skips optimization.
+    // APS5_SPIRV_OPT=full adds inlining, loop unrolling and the remaining performance passes (with ScalarReplacementLimit), =none skips optimization.
 #if ANYPS5_SPIRV_TOOLS_LIMITED_USE_FOLD_GUARD
     const bool allowFolding = true;
 #else
@@ -273,6 +273,7 @@ std::vector<std::uint32_t> ValidateAndOptimizeSpirvInline(std::span<const std::u
         throw std::runtime_error("SPIR-V optimization failed:\n" + diagnostics);
     }
     optimized = CollapseBlockBallots(optimized);
+    if (!inputValidated && optimized.size() == spirv.size() && std::equal(optimized.begin(), optimized.end(), spirv.begin())) return optimized;
     diagnostics.clear();
     if (!tools.Validate(optimized.data(), optimized.size(), validatorOptions)) {
         throw std::runtime_error("SPIR-V validation after optimization failed:\n" + diagnostics);
@@ -282,13 +283,13 @@ std::vector<std::uint32_t> ValidateAndOptimizeSpirvInline(std::span<const std::u
 
 }
 
-std::vector<std::uint32_t> ValidateAndOptimizeSpirv(std::span<const std::uint32_t> spirv, std::uint32_t vulkanVersion, std::uint32_t spirvVersion, bool allowOffsetTextureOperand, bool optimize, bool specialize) {
-    if (StackHoldsOptimizer()) return ValidateAndOptimizeSpirvInline(spirv, vulkanVersion, spirvVersion, allowOffsetTextureOperand, optimize, specialize);
+std::vector<std::uint32_t> ValidateAndOptimizeSpirv(std::span<const std::uint32_t> spirv, std::uint32_t vulkanVersion, std::uint32_t spirvVersion, bool allowOffsetTextureOperand, bool optimize, bool specialize, bool inputValidated) {
+    if (StackHoldsOptimizer()) return ValidateAndOptimizeSpirvInline(spirv, vulkanVersion, spirvVersion, allowOffsetTextureOperand, optimize, specialize, inputValidated);
     std::vector<std::uint32_t> result;
     std::exception_ptr failure;
     std::thread host([&] {
         try {
-            result = ValidateAndOptimizeSpirvInline(spirv, vulkanVersion, spirvVersion, allowOffsetTextureOperand, optimize, specialize);
+            result = ValidateAndOptimizeSpirvInline(spirv, vulkanVersion, spirvVersion, allowOffsetTextureOperand, optimize, specialize, inputValidated);
         } catch (...) {
             failure = std::current_exception();
         }

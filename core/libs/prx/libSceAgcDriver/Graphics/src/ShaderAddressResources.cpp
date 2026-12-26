@@ -167,17 +167,25 @@ std::unordered_set<std::uint32_t> driverTablePointers(std::span<const std::uint3
     };
     const auto storePagesAddress = [&](std::uint32_t id) {
         const auto joined = definition(id, spv::OpBitwiseOr, 2u);
-        const auto buffer = joined.empty() ? 0u : bufferOfWord(joined[3], ShaderRecompiler::BdaAbi::StorePagesWord);
-        if (buffer == 0u) return false;
-        const auto high = definition(joined[4], spv::OpShiftLeftLogical, 2u);
-        return !high.empty() && constantIs(high[4], 32u) && bufferOfWord(high[3], ShaderRecompiler::BdaAbi::StorePagesWord + 1u) == buffer;
+        if (joined.empty()) return false;
+        for (std::size_t low = 3; low < 5; ++low) {
+            const auto buffer = bufferOfWord(joined[low], ShaderRecompiler::BdaAbi::StorePagesWord);
+            if (buffer == 0u) continue;
+            const auto high = definition(joined[low == 3 ? 4 : 3], spv::OpShiftLeftLogical, 2u);
+            if (!high.empty() && constantIs(high[4], 32u) && bufferOfWord(high[3], ShaderRecompiler::BdaAbi::StorePagesWord + 1u) == buffer) return true;
+        }
+        return false;
     };
     std::unordered_set<std::uint32_t> result;
     for (const auto& [id, instruction] : definitions) {
         if ((instruction[0] & 0xffffu) != spv::OpConvertUToPtr || instruction.size() != 4u) continue;
+        if (headerAddress(instruction[3]) || storePagesAddress(instruction[3])) {
+            result.insert(id);
+            continue;
+        }
         const auto sum = definition(instruction[3], spv::OpIAdd, 2u);
         if (sum.empty()) continue;
-        if (headerAddress(sum[3]) || headerAddress(sum[4]) || storePagesAddress(sum[3])) result.insert(id);
+        if (headerAddress(sum[3]) || headerAddress(sum[4]) || storePagesAddress(sum[3]) || storePagesAddress(sum[4])) result.insert(id);
     }
     return result;
 }
@@ -417,7 +425,7 @@ bool ShaderResources::prepareAddressBindings(std::span<const CompiledShader> sha
 }
 
 VkDescriptorBufferInfo ShaderResources::descriptor(Allocation& allocation) {
-    if (allocation.guest) return wholeDwordRange(guestMemory.Descriptor(allocation.address, allocation.size, allocation.adjustment), allocation.written);
+    if (allocation.guest) return wholeDwordRange(guestMemory.Descriptor(allocation.address, allocation.size, allocation.adjustment, allocation.atomic ? GuestBufferMemory::WidestAtomicBytes : GuestBufferMemory::DwordBytes), allocation.written);
     if (allocation.role == ShaderRecompiler::DescriptorRole::GuestBuffers) {
         if (allocation.oversized && context.nullDescriptors) return {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
         const auto placeholder = allocation.oversized ? context.oversizedBuffer : context.emptyBuffer;
