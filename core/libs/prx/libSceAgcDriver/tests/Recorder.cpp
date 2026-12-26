@@ -2566,16 +2566,21 @@ int gpuTimingReversedTests(const Device& device) {
         return 77;
     }
     Require(Recorder::GpuTimingEnabled(), "reversed GPU timing test requires APS5_PROFILE_GPU");
-    static bool reverse = false;
+    enum class Stamps { Real, AllReversed, BatchReversed, RangeReversed };
+    static auto mode = Stamps::Real;
     static PFN_vkGetQueryPoolResults realResults = nullptr;
     static PFN_vkGetDeviceProcAddr realProc = nullptr;
     const PFN_vkGetQueryPoolResults swappedResults = [](VkDevice vkDevice, VkQueryPool pool, std::uint32_t first, std::uint32_t count, std::size_t size, void* data, VkDeviceSize stride, VkQueryResultFlags flags) VKAPI_CALL -> VkResult {
         const auto result = realResults(vkDevice, pool, first, count, size, data, stride, flags);
-        if (result != VK_SUCCESS || !reverse) return result;
+        if (result != VK_SUCCESS || mode == Stamps::Real) return result;
         auto* stamps = static_cast<std::uint64_t*>(data);
-        for (std::uint32_t pair = 0; pair + 1 < count; pair += 2) {
-            stamps[pair] = 2000 + pair;
-            stamps[pair + 1] = 1000 + pair;
+        for (std::uint32_t query = 0; query + 1 < count; query += 2) {
+            const bool batchPair = first + query == 0;
+            const bool reversed = mode == Stamps::AllReversed || (mode == Stamps::BatchReversed) == batchPair;
+            const std::uint64_t low = batchPair ? 10'000'000 : 12'000'000;
+            const std::uint64_t high = batchPair ? 20'000'000 : 16'000'000;
+            stamps[query] = reversed ? high : low;
+            stamps[query + 1] = reversed ? low : high;
         }
         return result;
     };
@@ -2592,9 +2597,12 @@ int gpuTimingReversedTests(const Device& device) {
     std::unique_lock gpu(GpuMutex());
     Recorder recorder(context);
     recorder.Activate();
-    for (const bool reversed : {false, true, false}) {
-        reverse = reversed;
+    const auto period = static_cast<double>(base.limits.timestampPeriod);
+    const auto matches = [](double value, double expected) { return std::abs(value - expected) < 1e-6; };
+    for (const auto stamps : {Stamps::Real, Stamps::AllReversed, Stamps::BatchReversed, Stamps::RangeReversed, Stamps::Real}) {
+        mode = stamps;
         const auto before = AgcDriver::PerformanceCounters::GpuNanoseconds();
+        const auto totalsBefore = Recorder::GpuTimingTotalsForTest();
         const auto range = recorder.BeginGpuTiming(Recorder::CommandClass::Copy);
         Require(range != Recorder::NoTiming, "the GPU timing range was not allocated");
         recorder.EndGpuTiming(range);
@@ -2602,16 +2610,32 @@ int gpuTimingReversedTests(const Device& device) {
         recorder.Submit();
         recorder.Sync();
         const auto added = AgcDriver::PerformanceCounters::GpuNanoseconds() - before;
+        const auto totals = Recorder::GpuTimingTotalsForTest();
+        const auto copyMs = totals.copyMs - totalsBefore.copyMs;
+        const auto classMs = totals.classMs - totalsBefore.classMs;
+        const auto coveredMs = totals.coveredMs - totalsBefore.coveredMs;
+        const auto batchMs = totals.batchMs - totalsBefore.batchMs;
         std::size_t missing = 0;
         const auto batches = recorder.CompletedBatches(serial - 1, serial, missing);
         Require(missing == 0 && batches.size() == 1, "the timed batch has no completion record");
         const auto& batch = batches.front();
-        if (reversed) {
+        Require(totals.copies == totalsBefore.copies + 1, "a timed copy range was not counted once");
+        if (stamps == Stamps::Real) {
+            Require(added < 1'000'000'000ull, "an ordered batch added a wrapped GPU time");
+            Require(batch.gpuStartNs > 0 && batch.gpuEndNs >= batch.gpuStartNs, "an ordered batch lost its GPU timings");
+            continue;
+        }
+        const bool batchReversed = stamps != Stamps::RangeReversed;
+        const auto expectedCopy = stamps == Stamps::BatchReversed ? 4.0 * period : 0.0;
+        const auto expectedBatch = batchReversed ? 0.0 : 10.0 * period;
+        Require(matches(copyMs, expectedCopy) && matches(classMs, expectedCopy), "a copy range with " + std::string(expectedCopy == 0.0 ? "reversed" : "ordered") + " stamps added " + std::to_string(copyMs) + " ms to its class and " + std::to_string(classMs) + " ms to the class sum");
+        Require(matches(batchMs, expectedBatch), "the batch span added " + std::to_string(batchMs) + " ms, expected " + std::to_string(expectedBatch));
+        Require(matches(coveredMs, 0.0), "a batch without an ordered range inside an ordered span added " + std::to_string(coveredMs) + " ms of covered time");
+        if (batchReversed) {
             Require(added == 0, "a reversed batch added GPU time");
             Require(batch.gpuStartNs == 0 && batch.gpuEndNs == 0, "a reversed batch published GPU timings");
         } else {
-            Require(added < 1'000'000'000ull, "an ordered batch added a wrapped GPU time");
-            Require(batch.gpuStartNs > 0 && batch.gpuEndNs >= batch.gpuStartNs, "an ordered batch lost its GPU timings");
+            Require(added == static_cast<std::uint64_t>(10'000'000.0 * period), "an ordered batch with a reversed range lost its GPU time");
         }
     }
     std::cout << "reversed GPU timestamps checked\n";
