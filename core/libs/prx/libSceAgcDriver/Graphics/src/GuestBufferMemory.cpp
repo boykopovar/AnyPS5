@@ -6447,7 +6447,7 @@ bool RewatchSampledRange(std::uint64_t address, std::size_t bytes) {
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
     if (comparedImportShares(state, std::numeric_limits<std::uint64_t>::max(), blockFirst, blockStop) ||
-        StorageTexture::AnyLiveOverlaps(span) || DepthSurfacePendingResultsOverlap(blockFirst, blockBytes) ||
+        MultisampleDccUnwatchLocksGpu(span) || StorageTexture::AnyLiveOverlaps(span) || DepthSurfacePendingResultsOverlap(blockFirst, blockBytes) ||
         Recorder::SnapshotWriteOverlaps(blockFirst, blockBytes)) return false;
     if (!GuestMemory::RewatchPrivate(address, bytes)) return false;
     ++attempt.returns;
