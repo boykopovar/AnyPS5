@@ -396,7 +396,10 @@ def release_document(document, repository, revision, directories, submodule_link
         else:
             name = location.as_posix()
             route = "tree" if name in directories else "blob"
-            absolute = urlunsplit(("https", "github.com", f"/{repository}/{route}/{revision}/{quote(name)}", url.query, url.fragment))
+            path = f"/{repository}/{route}/{revision}"
+            if name != ".":
+                path += f"/{quote(name)}"
+            absolute = urlunsplit(("https", "github.com", path, url.query, url.fragment))
         parts.extend((text[cursor:start], f"<{absolute}>" if angle else absolute))
         cursor = end
     parts.append(text[cursor:])
