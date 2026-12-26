@@ -150,7 +150,7 @@ int main() {
         if (!device) return VulkanTestSkipped;
         if (!TargetHasCapability(device->Target(), spv::CapabilityFloat64)) {
             std::printf("skipped VOP3 ignored output modifier tests, the device lacks the Float64 capability\n");
-            return 0;
+            return VulkanTestSkipped;
         }
         Run(*device);
         std::puts("VOP3 ignored output modifier tests passed");
