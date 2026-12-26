@@ -636,6 +636,30 @@ class PageDecodeTests(unittest.TestCase):
 
 
 class DefaultBaseBranchTests(unittest.TestCase):
+    def test_blank_explicit_base_is_rejected_before_repository_lookup(self):
+        for base in ("", "   ", "\t"):
+            with self.subTest(base=base):
+                errors = io.StringIO()
+                with patch.object(pr_labels, "repository") as repository, patch.object(pr_labels, "gh") as gh, \
+                        contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+                    pr_labels.main(["--all", "--base", base, "--dry-run"])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("--base must not be empty", errors.getvalue())
+                repository.assert_not_called()
+                gh.assert_not_called()
+
+
+    def test_explicit_slash_base_is_trimmed_and_url_encoded(self):
+        calls = []
+        def fake_gh(*args):
+            calls.append(args)
+            return "[]"
+        with patch.object(pr_labels, "repository", return_value="example/repo"), patch.object(pr_labels, "gh", side_effect=fake_gh), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(pr_labels.main(["--all", "--base", " release/next ", "--dry-run", "--json"]), 0)
+        self.assertEqual(calls, [("api", "--paginate", "repos/example/repo/pulls?state=open&base=release%2Fnext&per_page=100")])
+
+
     def test_explicit_base_overrides_default_branch(self):
         calls = []
 
