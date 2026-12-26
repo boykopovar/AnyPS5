@@ -1,10 +1,12 @@
 #include "prx/libSceLibreSsl/libSceLibreSsl.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNet/include/Net.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include <cerrno>
 #include <climits>
+#include <cstddef>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -177,6 +179,32 @@ int APS5_VABI FileDestroy(Bio* bio) {
     return 1;
 }
 
+Bio ReadWritableSocketBio(Bio* bio, const char* caller) {
+    Bio guestBio{};
+    const int savedErrno = errno;
+    bool ok = false;
+    if (GuestCopyIn_nid_no_patch(&guestBio, bio, sizeof(guestBio))) {
+        const GuestArena::HostWrite write(bio, sizeof(*bio));
+        ok = write.Open() && GuestWritable_nid_no_patch(bio, sizeof(*bio));
+    }
+    errno = savedErrno;
+    if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    return guestBio;
+}
+
+template <typename T>
+void WriteSocketBioField(Bio* bio, std::size_t offset, const T& value, const char* caller) {
+    if (!GuestCopyOut_nid_no_patch(reinterpret_cast<std::byte*>(bio) + offset, &value, sizeof(value)))
+        NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+}
+
+void ReleaseSocket(Bio* bio, const Bio& guestBio, const char* caller) {
+    if (!guestBio.shutdown) return;
+    if (guestBio.initialized && guestBio.number >= 0) sceNetSocketClose(guestBio.number);
+    WriteSocketBioField(bio, offsetof(Bio, initialized), 0, caller);
+    WriteSocketBioField(bio, offsetof(Bio, flags), 0, caller);
+}
+
 bool SocketShouldRetry(std::int64_t result, int error) {
     if (result > 0) return false;
     switch (error) {
@@ -220,37 +248,28 @@ int APS5_VABI SocketPuts(Bio* bio, const char* data) {
 }
 
 std::int64_t APS5_VABI SocketControl(Bio* bio, int command, std::int64_t argument, void* pointer) {
+    const Bio guestBio = ReadWritableSocketBio(bio, __func__);
     switch (command) {
     case BioControlSetDescriptor: {
         int descriptor = 0;
         if (!pointer || !GuestCopyIn_nid_no_patch(&descriptor, pointer, sizeof(descriptor)))
-            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-        if (bio->shutdown) {
-            if (bio->initialized && bio->number >= 0) sceNetSocketClose(bio->number);
-            bio->initialized = 0;
-            bio->flags = 0;
-        }
-        bio->number = descriptor;
-        bio->shutdown = static_cast<int>(argument);
-        bio->initialized = 1;
+            GuestFault_nid_no_patch(__func__);
+        ReleaseSocket(bio, guestBio, __func__);
+        WriteSocketBioField(bio, offsetof(Bio, number), descriptor, __func__);
+        WriteSocketBioField(bio, offsetof(Bio, shutdown), static_cast<int>(argument), __func__);
+        WriteSocketBioField(bio, offsetof(Bio, initialized), 1, __func__);
         return 1;
     }
     case BioControlGetDescriptor:
-        if (!bio->initialized) return -1;
-        if (pointer && !GuestCopyOut_nid_no_patch(pointer, &bio->number, sizeof(bio->number)))
-            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-        return bio->number;
-    case 1:
-        return 0;
-    case 2:
-        return 0;
+        if (!guestBio.initialized) return -1;
+        if (pointer && !GuestCopyOut_nid_no_patch(pointer, &guestBio.number, sizeof(guestBio.number)))
+            GuestFault_nid_no_patch(__func__);
+        return guestBio.number;
     case 8:
-        return bio->shutdown;
+        return guestBio.shutdown;
     case 9:
-        bio->shutdown = static_cast<int>(argument);
+        WriteSocketBioField(bio, offsetof(Bio, shutdown), static_cast<int>(argument), __func__);
         return 1;
-    case 10:
-        return 0;
     case 11:
     case 12:
         return 1;
@@ -260,10 +279,8 @@ std::int64_t APS5_VABI SocketControl(Bio* bio, int command, std::int64_t argumen
 }
 
 int APS5_VABI SocketDestroy(Bio* bio) {
-    if (bio->shutdown && bio->initialized && bio->number >= 0)
-        sceNetSocketClose(bio->number);
-    bio->number = -1;
-    bio->initialized = 0;
+    if (!bio) return 0;
+    ReleaseSocket(bio, ReadWritableSocketBio(bio, __func__), __func__);
     return 1;
 }
 
