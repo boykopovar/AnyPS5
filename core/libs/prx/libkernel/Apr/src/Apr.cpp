@@ -2192,25 +2192,34 @@ class CompletionLock {
 public:
     explicit CompletionLock(AprCompletion& completion) : mutex(completion.mutex) { lock(); }
     ~CompletionLock() {
-        if (deferral) unlock();
+        if (locked) unlock();
     }
     CompletionLock(const CompletionLock&) = delete;
     CompletionLock& operator=(const CompletionLock&) = delete;
 
     void lock() {
+#ifndef _WIN32
         deferral.emplace();
+#endif
         mutex.lock();
+        locked = true;
     }
 
     void unlock() {
+        locked = false;
         mutex.unlock();
+#ifndef _WIN32
         deferral.reset();
         TimedWait::DeliverDeferred();
+#endif
     }
 
 private:
     std::mutex& mutex;
+    bool locked = false;
+#ifndef _WIN32
     std::optional<TimedWait::DeliveryDeferral> deferral;
+#endif
 };
 
 constexpr std::size_t MaxRecordedFailures = 4096;
@@ -2223,7 +2232,7 @@ AprCompletion& _completion(bool amm) {
 void _complete(bool amm, std::uint32_t id, int status) {
     auto& completion = _completion(amm);
     {
-        CompletionLock lock(completion);
+        std::lock_guard lock(completion.mutex);
         completion.outstanding.erase(id);
         if (status != 0) {
             completion.failures[id] = status;
@@ -2278,12 +2287,18 @@ AprQueue& _queue(bool amm, std::uint32_t priority) {
 }
 
 std::optional<std::uint32_t> _submit(const std::uint8_t* base, std::uint32_t bytes, std::uintptr_t origin, bool amm, std::uint32_t priority = 0, std::uint32_t* guestId = nullptr, std::uint32_t* guestResult = nullptr) {
+#ifndef _WIN32
+    struct DeliverAfterSubmit {
+        ~DeliverAfterSubmit() { TimedWait::DeliverDeferred(); }
+    } deliverAfterSubmit;
+    TimedWait::DeliveryDeferral deferral;
+#endif
     auto& queue = _queue(amm, priority);
     auto& completion = _completion(amm);
     std::lock_guard submitLock(queue.submit);
     std::uint32_t id;
     {
-        CompletionLock lock(completion);
+        std::lock_guard lock(completion.mutex);
         id = ++completion.issued;
         completion.outstanding.insert(id);
     }
