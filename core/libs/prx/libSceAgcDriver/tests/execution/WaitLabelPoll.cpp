@@ -29,6 +29,7 @@ namespace AgcDriver::DriverDetail {
 struct DriverTestAccess {
     static void UseDevice(std::shared_ptr<VulkanDevice> device) { Driver::Get().device = std::move(device); }
     static void Stop() { Driver::Get().stop(); }
+    static std::chrono::microseconds LabelIdleDeadline() { return Driver::labelIdleFallbackDeadline(); }
     static std::uint64_t AwaitedAddress(std::uint32_t queue) {
         const auto index = queue == 0 ? 0 : queue - 0x20 + 1;
         return Driver::Get().awaitedSlots[index].address.load(std::memory_order_acquire);
@@ -205,11 +206,17 @@ int Run() {
         }
         {
             OpenBatchWithPendingLabel(*device, block);
+            const auto pendingSince = Recorder::PendingLabelSince();
+            Require(pendingSince.has_value(), "wait label poll: the unrelated label has no pending timestamp");
+            auto* recorder = Recorder::Active();
+            Require(recorder != nullptr, "wait label poll: no active recorder");
             const auto epoch = device->SubmittedEpoch();
             SubmitWait(slot, 2);
             const auto start = std::chrono::steady_clock::now();
             while (device->SubmittedEpoch() == epoch && std::chrono::steady_clock::now() - start < WaitLimit) std::this_thread::sleep_for(std::chrono::milliseconds(1));
             Require(device->SubmittedEpoch() != epoch && !Recorder::PendingLabelSince().has_value(), "wait label poll: a parked waiter did not submit an unrelated pending label past the idle deadline");
+            std::chrono::steady_clock::time_point submittedAt;
+            Require(recorder->NewestSubmitted(&submittedAt) != 0u && submittedAt - *pendingSince >= DriverTestAccess::LabelIdleDeadline(), "wait label poll: a parked waiter submitted an unrelated pending label before the idle deadline");
             ReleaseWait(*device, slot, 2);
         }
         {
