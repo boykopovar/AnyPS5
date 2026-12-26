@@ -369,6 +369,7 @@ int TlsTransportClose_nid_no_patch(TlsContext* context) {
             session->closed = true;
             session->socketOwner.reset();
             session->socket = static_cast<std::uintptr_t>(-1);
+            if (session->eofWithoutCloseNotify) return CloseResult(context, *session);
             SetError(context, *session, result, "shutdown");
             return -1;
         }
