@@ -184,16 +184,19 @@ int main() {
         if (!device) return VulkanTestSkipped;
         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
         DetilePipelineCase(context);
+        bool skipped = false;
         if (auto* block = static_cast<std::uint8_t*>(AllocateWatched(BlockBytes, UnitBytes))) {
             GuestAllocations::Mutation().Add(block, BlockBytes, true, true, true);
             GpuWriteFlagsCase(*device, context, block);
             GuestAllocations::Mutation().Remove(block);
             ReleaseWatched(block, BlockBytes);
         } else {
-            std::puts("GPU write flags: not run, guest memory is not write-watched here");
+            std::puts("GPU write flags: skipped, guest memory is not write-watched here");
+            skipped = true;
         }
         for (const auto& failure : failures) std::cerr << failure << '\n';
-        return failures.empty() ? 0 : 1;
+        if (!failures.empty()) return 1;
+        return skipped ? VulkanTestSkipped : 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
