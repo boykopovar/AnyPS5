@@ -19,6 +19,7 @@ struct NanSpeculationConfig;
 namespace ShaderRecompiler::ShaderDiskCache {
 
 inline constexpr std::uint32_t FormatVersion = 127;
+inline constexpr std::size_t MaxCachedSpirvWords = 16u * 1024u * 1024u;
 
 enum class LoadStatus {
     Loaded,
@@ -101,6 +102,11 @@ void Shutdown();
 [[nodiscard]] unsigned Writers();
 [[nodiscard]] std::uint64_t MappedBytes();
 [[nodiscard]] Counters Totals();
+void SetZstdEnabled(bool enabled);
+[[nodiscard]] bool ZstdEnabled();
+void SetMaterializedSpirvBudget(std::uint64_t bytes);
+[[nodiscard]] std::uint64_t MaterializedSpirvBudget();
+[[nodiscard]] std::uint64_t MaterializedSpirvBytes();
 
 }
 

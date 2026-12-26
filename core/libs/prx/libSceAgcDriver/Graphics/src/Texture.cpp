@@ -22,6 +22,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/LabelDemand.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MapImportGate.hpp"
@@ -438,7 +439,7 @@ namespace {
 void ChainMinLod(const Context& context, const GuestTextureResource& descriptor, VkImageViewCreateInfo& viewInfo, VkImageViewMinLodCreateInfoEXT& minLod, std::uint32_t firstImageLevel = 0) {
     const auto clamp = EffectiveMinLod(descriptor);
     if (clamp <= static_cast<float>(firstImageLevel)) return;
-    Require(context.imageViewMinLod || context.shaderImageMinLod, "guest texture descriptor uses a minimum LOD clamp, which needs VK_EXT_image_view_min_lod, or shaderResourceMinLod without graphics pipeline libraries");
+    Require(context.imageViewMinLod || context.shaderImageMinLod, "guest texture descriptor uses a minimum LOD clamp, which needs VK_EXT_image_view_min_lod or shaderResourceMinLod");
     if (!context.imageViewMinLod) return;
     minLod.minLod = clamp - static_cast<float>(firstImageLevel);
     minLod.pNext = viewInfo.pNext;
@@ -3886,8 +3887,7 @@ bool StorageTexture::keepWrittenSince(std::uint32_t unit) {
     for (auto at = spanBegin; at < end; at += block) {
         const auto from = std::max(at, begin);
         const auto to = std::min(at + block, end);
-        const bool edge = from != at || to != at + block;
-        if (changedBlocks[static_cast<std::size_t>((at - spanBegin) / block)] == GuestMemory::BlockWritten && (!edge || GuestMemory::StoredOver(from, static_cast<std::size_t>(to - from), unitBlockGeneration(unit, at))) && !cpuLeftUnchanged(unit, from, to, edge)) keptAtUnwatch.emplace(from, layerGeneration[unit]);
+        if (changedBlocks[static_cast<std::size_t>((at - spanBegin) / block)] == GuestMemory::BlockWritten && stampedKeptByCpu(unit, from, to)) keptAtUnwatch.emplace(from, layerGeneration[unit]);
     }
     return true;
 }
@@ -6379,7 +6379,19 @@ bool SharesTrapBlocks(const StorageTexture* other) {
 }
 #endif
 
+// A texture trap over exactly a label demand page would share that page's trap, and a read of it
+// would resolve as a label read, which does not publish the texture, and any other overlap is
+// refused: a texture over a demand page is stored instead.
+bool TrapTextureReads(std::uint64_t address, std::size_t bytes) {
+    if (LabelDemand::NoteImage(static_cast<std::uintptr_t>(address), static_cast<std::uintptr_t>(address + bytes))) return false;
+    return GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(static_cast<std::uintptr_t>(address), bytes);
+}
+
 void ResolveLabelTrap(std::uintptr_t begin, std::uintptr_t end) {
+    if (LabelDemand::Owns(begin, end)) {
+        LabelDemand::Resolve(begin, end);
+        return;
+    }
     const auto bytes = static_cast<std::size_t>(end - begin);
     GuestMemory::FlushGpuWrites(begin, bytes);
     while (LabelTrapResolveWaits(begin, bytes)) {
@@ -6412,6 +6424,14 @@ void waitForIdlePublish(const char* reason) {
     }
 }
 
+}
+
+bool LabelReadTrapsReady() {
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    return LabelTrapsEnabled();
+#else
+    return false;
+#endif
 }
 
 namespace {
@@ -6670,7 +6690,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         auto& pending = Pending();
         std::lock_guard lock(pending.mutex);
         for (const auto* texture : failed) {
-            if (!texture->dirty || texture->readTrapped.load(std::memory_order_acquire) || !GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes))) continue;
+            if (!texture->dirty || texture->readTrapped.load(std::memory_order_acquire) || !TrapTextureReads(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes))) continue;
             texture->readTrapped.store(true, std::memory_order_release);
             texture->readTrapGeneration = GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix();
         }
@@ -7225,7 +7245,7 @@ bool StorageTexture::trapReadsAtLabel(const StorageTexture* texture) {
     const auto address = static_cast<std::uintptr_t>(texture->descriptor.baseAddress);
     const auto bytes = static_cast<std::size_t>(texture->guestBytes);
     if (!texture->readTrapped.load(std::memory_order_acquire) && DirectMemoryAliased_nid_postfix(address, bytes)) return false;
-    if (!GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(address, bytes)) return false;
+    if (!TrapTextureReads(address, bytes)) return false;
     texture->readTrapped.store(true, std::memory_order_release);
     return true;
 }
@@ -7324,7 +7344,7 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
                 const bool trapped = texture->readTrapped.load(std::memory_order_acquire);
                 const bool blocks = blocksImport(texture);
                 if (trapped && !blocks && pending.labelSettled && texture->readTrapGeneration == generation) continue;
-                if (!blocks && !sharesPage(texture) && (trapped || (storesOverImport(texture) && !DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes)))) && GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes))) {
+                if (!blocks && !sharesPage(texture) && (trapped || (storesOverImport(texture) && !DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes)))) && TrapTextureReads(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes))) {
                     texture->readTrapped.store(true, std::memory_order_release);
                     texture->readTrapGeneration = generation;
                     continue;
@@ -7795,6 +7815,7 @@ std::vector<std::shared_ptr<StorageTexture>> StorageTexture::overlappingPending(
 bool StorageTexture::blocksKept(std::span<const std::shared_ptr<StorageTexture>> images, std::uint64_t address, std::size_t bytes) {
     // The stamps are read outside the registry mutex (the tracker lock is never taken under it);
     // per pending layer, as the keep decision of writeBackLayers reads them.
+    GuestMemory::AssertGpuLockHeld("StorageTexture::blocksKept");
     constexpr std::uint64_t block = 65536;
     const auto accessEnd = address + bytes;
     for (const auto& texture : images) {
@@ -7805,9 +7826,7 @@ bool StorageTexture::blocksKept(std::span<const std::shared_ptr<StorageTexture>>
             if (end <= begin) continue;
             if (texture->layerGeneration[layer] == 0) return false;
             for (auto at = begin & ~(block - 1); at < end; at += block) {
-                const auto from = std::max(at, begin);
-                const auto to = std::min(at + block, end);
-                if (!GuestMemory::WrittenSince(from, static_cast<std::size_t>(to - from), texture->layerGeneration[layer])) return false;
+                if (!texture->blockKeptByCpu(layer, at)) return false;
             }
         }
     }
@@ -7967,9 +7986,8 @@ std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> StorageTextu
             const auto from = std::max(at, unitBegin);
             const auto to = std::min(at + block, unitEnd);
             if (from >= to) continue;
-            const bool edge = from != at || to != at + block;
             const auto index = static_cast<std::size_t>((at - spanBegin) / block);
-            const bool written = keptAtUnwatchHolds(from, layer) || (changed[index] == GuestMemory::BlockWritten && (!edge || GuestMemory::StoredOver(from, static_cast<std::size_t>(to - from), unitBlockGeneration(layer, at))) && !cpuLeftUnchanged(layer, from, to, edge));
+            const bool written = keptAtUnwatchHolds(from, layer) || (changed[index] == GuestMemory::BlockWritten && stampedKeptByCpu(layer, from, to));
             if (written) continue;
             const auto keepBegin = std::max(from, first);
             const auto keepEnd = std::min(to, last);
@@ -8124,8 +8142,7 @@ bool StorageTexture::evictStale(std::uint64_t address, std::size_t bytes, std::s
         const auto begin = layerBegin(layer);
         const auto end = begin + layerBytes(layer);
         for (auto at = begin & ~(block - 1); at < end; at += block) {
-            const auto from = std::max(at, begin);
-            if (!GuestMemory::WrittenSince(from, static_cast<std::size_t>(std::min(at + block, end) - from), layerGeneration[layer])) return false;
+            if (!blockKeptByCpu(layer, at)) return false;
         }
     }
     // As the empty write-back leaves the layers: no results pending, the generation unchanged (the
@@ -9657,13 +9674,30 @@ bool StorageTexture::unchangedSinceBaseline(std::uint32_t unit, std::uint64_t fr
 }
 
 bool StorageTexture::cpuLeftUnchanged(std::uint32_t layer, std::uint64_t from, std::uint64_t to, bool edge) const {
-    if (!unchangedSinceBaseline(layer, from, to)) return false;
-    if (edge || layerPendingSince[layer] == 0) return true;
-    const std::array<std::uint64_t, 1> since{layerPendingSince[layer]};
-    std::array<std::uint8_t, 1> changed{};
-    std::array<std::uint8_t, 1> cpu{};
-    GuestMemory::ChangedBlocks(from, static_cast<std::size_t>(to - from), since, changed, cpu);
-    return cpu[0] == 0;
+    if (!edge && layerPendingSince[layer] != 0) {
+        const std::array<std::uint64_t, 1> since{layerPendingSince[layer]};
+        std::array<std::uint8_t, 1> changed{};
+        std::array<std::uint8_t, 1> cpu{};
+        GuestMemory::ChangedBlocks(from, static_cast<std::size_t>(to - from), since, changed, cpu);
+        if (cpu[0] != 0) return false;
+    }
+    return unchangedSinceBaseline(layer, from, to);
+}
+
+bool StorageTexture::stampedKeptByCpu(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const {
+    constexpr std::uint64_t block = 65536;
+    const bool edge = to - from != block;
+    if (edge && !GuestMemory::StoredOver(from, static_cast<std::size_t>(to - from), unitBlockGeneration(unit, from & ~(block - 1)))) return false;
+    return !cpuLeftUnchanged(unit, from, to, edge);
+}
+
+bool StorageTexture::blockKeptByCpu(std::uint32_t unit, std::uint64_t at) const {
+    constexpr std::uint64_t block = 65536;
+    const auto from = std::max(at, layerBegin(unit));
+    const auto to = std::min(at + block, layerBegin(unit) + layerBytes(unit));
+    const auto bytes = static_cast<std::size_t>(to - from);
+    const auto generation = unitBlockGeneration(unit, at);
+    return GuestMemory::WrittenSince(from, bytes, generation) && !GuestMemory::OnlyRewatchedSince(from, bytes, generation) && stampedKeptByCpu(unit, from, to);
 }
 
 std::optional<std::vector<bool>> StorageTexture::withoutUnmapped(const std::vector<bool>& layers) {
@@ -9685,6 +9719,7 @@ std::optional<std::vector<bool>> StorageTexture::withoutUnmapped(const std::vect
 }
 
 void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
+    static_cast<void>(LabelDemand::NoteImage(static_cast<std::uintptr_t>(descriptor.baseAddress), static_cast<std::uintptr_t>(descriptor.baseAddress + guestBytes)));
     if (const auto kept = withoutUnmapped(layers)) {
         writeBackLayers(*kept);
         return;
@@ -9823,7 +9858,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
             const bool edge = from != at || to != at + block;
             const auto index = static_cast<std::size_t>((at - spanBegin) / block);
             const bool kept = keptAtUnwatchHolds(from, layer);
-            const bool written = kept || unknown || (changedBlocks[index] == GuestMemory::BlockWritten && (compared[layer] || !edge || GuestMemory::StoredOver(from, static_cast<std::size_t>(to - from), unitBlockGeneration(layer, at))) && !cpuLeftUnchanged(layer, from, to, edge));
+            const bool written = kept || unknown || (changedBlocks[index] == GuestMemory::BlockWritten && (compared[layer] ? !cpuLeftUnchanged(layer, from, to, edge) : stampedKeptByCpu(layer, from, to)));
             if (written && (!drawn.rect || (layerTracked && !kept && !unknown && cpuBlocks[index] == 0))) {
                 skippedAny = true;
                 skippedLayer[layer] = true;
