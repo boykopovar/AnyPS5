@@ -273,6 +273,28 @@ class ProgressTests(unittest.TestCase):
                     "shaders": {"groups": [], "percent": 0}}
         self.assertEqual(progress.report(snapshot, snapshot), "")
 
+    def test_report_maps_both_snapshots_to_the_candidate_terminal_shared_owner(self):
+        baseline = self.report_snapshot(self.report_library("A", ["Fn"]))
+        candidate = self.report_snapshot(
+            self.report_library("A", shared_sources="B"),
+            self.report_library("B", shared_sources="C"),
+            self.report_library("C", ["Fn"]))
+
+        report = progress.report(baseline, candidate)
+        self.assertIn("now sharing sources", report)
+        self.assertIn("| A | `B` |", report)
+        self.assertIn("| B | `C` |", report)
+        self.assertNotIn("✅", report)
+        self.assertNotIn("🗑️", report)
+
+    def test_report_rejects_shared_source_cycles(self):
+        baseline = self.report_snapshot()
+        candidate = self.report_snapshot(
+            self.report_library("A", shared_sources="B"),
+            self.report_library("B", shared_sources="A"))
+        with self.assertRaisesRegex(ValueError, "shared-source cycle"):
+            progress.report(baseline, candidate)
+
     def test_report_labels_shared_sources_without_duplicate_counts(self):
         owner = self.report_library("libScePad", ["Ready"], ["Pending"])
         alias = self.report_library("libScePad.native", ["Ready"], ["Pending"])
