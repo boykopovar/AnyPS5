@@ -57,6 +57,12 @@ static void RequireHardRaiseKeepsLimit(int resource, std::int64_t raisedMax) {
     RequireLimit(resource, before.rlim_cur, before.rlim_max);
 }
 
+static void RequireStored(int resource, const GuestResourceLimit& requested, const GuestResourceLimit& stored) {
+    *__error_nid_postfix() = 13;
+    Require(setrlimit_nid_postfix(resource, &requested) == 0 && *__error_nid_postfix() == 13);
+    RequireLimit(resource, stored.rlim_cur, stored.rlim_max);
+}
+
 static void RequireError(int resource, const GuestResourceLimit* limit, int error) {
     *__error_nid_postfix() = 0;
     Require(setrlimit_nid_postfix(resource, limit) == -1);
@@ -128,6 +134,9 @@ int main() {
 
     RequireSoftLimitRoundTrip(GUEST_RLIMIT_CORE, 0);
     RequireSoftLimitRoundTrip(GUEST_RLIMIT_CORE, 4096);
+    RequireStored(GUEST_RLIMIT_CORE, {2, 1}, {1, 1});
+    RequireStored(GUEST_RLIMIT_CORE, {0, 1}, {0, 1});
+    RequireStored(GUEST_RLIMIT_CORE, {0, 0}, {0, 0});
     RequireHardRaiseKeepsLimit(GUEST_RLIMIT_STACK, 0x200001);
     RequireHardRaiseKeepsLimit(GUEST_RLIMIT_STACK, GUEST_RLIM_INFINITY);
     if (current.rlim_max != GUEST_RLIM_INFINITY)

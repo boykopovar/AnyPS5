@@ -21,6 +21,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -81,6 +82,7 @@ struct Pass {
     VkCompareOp depthCompare = VK_COMPARE_OP_ALWAYS;
     VkStencilOpState stencil{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS, 0xffu, 0u, 0u};
     bool probeStores = false;
+    bool maskInShader = false;
 };
 
 struct Built {
@@ -144,11 +146,13 @@ std::unique_ptr<Built> Build(AgcDriver::VulkanDevice& device, const Pass& pass, 
     state.blendConstants = {};
     state.quadSampleMask = pass.quadSampleMask;
     state.pixelEarlyZ = AgcDriver::Graphics::PixelEarlyZ(pass.shaderControl);
+    state.perSampleShading = pass.maskInShader;
 
     const AgcDriver::Registers context{{0x1b3, 0x300u}, {0x1b4, 0x300u}, {0x1b6, 0u}, {0x1c5, 9u}, {0x203, pass.shaderControl}};
     auto pixel = AgcDriver::Graphics::DecodePixelStageInfo(context, AgcDriver::Graphics::ExportMappings(state));
     Require(pixel.earlyZ == state.pixelEarlyZ, "the pixel stage and the decoded state disagree on early Z");
     pixel.quadPixelMask = AgcDriver::Graphics::QuadPixelMask(state);
+    if (pass.maskInShader) pixel.quadSampleMask = AgcDriver::Graphics::QuadSampleMasks(state, {}, false);
     std::vector<std::uint32_t> pixelUserData(4, 0u);
     const auto stores = pass.probeStores ? BufferDescriptor(ProbeStores.data(), 0u, static_cast<std::uint32_t>(sizeof(ProbeStores))) : BufferDescriptor(Stores.data(), 0u, static_cast<std::uint32_t>(sizeof(Stores)));
     std::copy(stores.begin(), stores.end(), pixelUserData.begin());
@@ -187,7 +191,8 @@ Passes Recorded(AgcDriver::VulkanDevice& device, std::span<const Pass> passes, c
     std::vector<std::unique_ptr<Built>> built;
     for (const auto& pass : passes) built.push_back(Build(device, pass, true));
     device.WaitIdle();
-    const auto context = device.graphicsContext();
+    auto context = device.graphicsContext();
+    if (std::ranges::any_of(passes, &Pass::maskInShader)) context.staticSampleMaskStopsShading = false;
     const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     AgcDriver::Graphics::Recorder recorder(context);
     recorder.Activate();
@@ -200,15 +205,19 @@ Passes Recorded(AgcDriver::VulkanDevice& device, std::span<const Pass> passes, c
     return {after.passesBegun - before.passesBegun, after.passesContinued - before.passesContinued};
 }
 
-std::string Counted(AgcDriver::VulkanDevice& device, const Pass& pass) {
+std::string Counted(AgcDriver::VulkanDevice& device, const Pass& pass, bool enabled = true, bool anchored = false) {
     Stores.fill(0);
     const auto built = Build(device, pass, true);
+    built->state.countsSamples = enabled;
+    if (anchored) built->state.depthAnchorSamples = 2u;
     device.WaitIdle();
-    const auto context = device.graphicsContext();
+    auto context = device.graphicsContext();
     const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     AgcDriver::Graphics::Recorder recorder(context);
     recorder.Activate();
+    context.recorder = &recorder;
     recorder.CountSamples();
+    if (!enabled) Require(!recorder.CountsDraw(false), "the recorder counts a draw that leaves the counter off");
     std::string refusal;
     try {
         AgcDriver::Graphics::Draw(context, built->state, built->draw, built->Shaders());
@@ -436,6 +445,27 @@ int main() {
             Check(untouched, nowhere, mask + ", stencil at the masked pixels after the stencil-only write");
             prepare();
         }
+        const std::string emptied = "a per-sample program that stores and writes depth and stencil under an empty sample mask, on a device whose static sample mask does not stop shading";
+        Pass emptyMask;
+        emptyMask.quadSampleMask = {0, 0, 0, 0};
+        emptyMask.maskInShader = true;
+        emptyMask.pixelCode = StoringPixelCode;
+        emptyMask.depthTest = true;
+        emptyMask.depthWrite = true;
+        emptyMask.stencil = written;
+        Recorded(*device, std::array<Pass, 1>{emptyMask}, emptied);
+        CheckStores(nowhere, emptied);
+        Pass depthKept;
+        depthKept.vertices = Between;
+        depthKept.depthTest = true;
+        depthKept.depthCompare = VK_COMPARE_OP_LESS;
+        depthKept.stencil = always;
+        Draw(*device, depthKept);
+        Check(inside, nowhere, emptied + ": depth");
+        Pass referenceKept;
+        referenceKept.stencil = equal;
+        Draw(*device, referenceKept);
+        Check(inside, nowhere, emptied + ": stencil");
         Pass counting;
         counting.quadSampleMask = {1, 0, 0, 1};
         counting.pixelCode = StoringPixelCode;
@@ -444,6 +474,15 @@ int main() {
         counting.stencil = always;
         const auto counted = Counted(*device, counting);
         Require(counted.find("while occlusion queries count samples") != std::string::npos, "the storing early-Z program under a quad mask drew while occlusion queries count samples" + (counted.empty() ? std::string() : ": " + counted));
+        const auto uncounted = Counted(*device, counting, false);
+        Require(uncounted.empty(), "the storing early-Z program under a quad mask was refused although its draw leaves the counter off: " + uncounted);
+        CheckStores([&](std::uint32_t x, std::uint32_t y) { return Covered(0x9, x, y) && inside(x, y); }, "the storing early-Z program under quad pixel mask 9 beside occlusion queries that do not count its draw");
+        constexpr std::string_view Counting = "while occlusion queries count samples";
+        const Pass anchoredPass;
+        const auto anchoredCounted = Counted(*device, anchoredPass, true, true);
+        Require(anchoredCounted.find("a depth target with fewer samples than the rasterizer is unsupported for color-writing draws " + std::string(Counting)) != std::string::npos, "a color draw over a depth target with fewer samples than the rasterizer drew while occlusion queries count samples" + (anchoredCounted.empty() ? std::string() : ": " + anchoredCounted));
+        const auto anchoredUncounted = Counted(*device, anchoredPass, false, true);
+        Require(anchoredUncounted.find(Counting) == std::string::npos, "a color draw over a depth target with fewer samples than the rasterizer was refused for counting although its draw leaves the counter off: " + anchoredUncounted);
         counting.shaderControl = 0u;
         const auto lateCounted = Counted(*device, counting);
         Require(lateCounted.empty(), "the storing late-Z program under a quad mask was refused while occlusion queries count samples: " + lateCounted);
