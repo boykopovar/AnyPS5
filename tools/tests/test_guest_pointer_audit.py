@@ -329,6 +329,83 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(entry["line"], 4)
 
 
+class HelperTests(unittest.TestCase):
+    def helper_findings(self, source, other=""):
+        text = guest_pointer_audit.source_code(source)
+        definitions = [*guest_pointer_audit.helper_definitions(text, "Export.cpp"),
+                       *guest_pointer_audit.helper_definitions(guest_pointer_audit.source_code(other), "Other.cpp")]
+        return [(entry["function"], entry["parameter"], entry["kinds"], entry.get("helpers"))
+                for entry in guest_pointer_audit.audit_text(text, guest_pointer_audit.Helpers(definitions), "Export.cpp")]
+
+    def test_a_pointer_read_by_a_helper_is_reported_with_the_call_chain(self):
+        source = (
+            "namespace {\n"
+            "std::size_t TextLength(const char* text) { return text ? std::strlen(text) : 0; }\n"
+            "template <class T>\nint Wait(T* address, T expected, unsigned* timeout) { return *timeout == 0 ? 1 : 0; }\n"
+            "int Push(int kind, const char* text) { return static_cast<int>(TextLength(text)); }\n"
+            "}\n"
+            "int APS5_VABI sceExampleMarker(const char* name) {\n    return Push(1, name ? name : \"\");\n}\n"
+            "int APS5_VABI sceExampleWait(int* address, unsigned* timeout) { return Wait<int>(address, 1, timeout); }\n"
+        )
+        self.assertEqual(findings(source), [])
+        self.assertEqual(self.helper_findings(source), [
+            ("sceExampleMarker", "name", ["helper call"], ["Push > TextLength"]),
+            ("sceExampleWait", "timeout", ["helper call"], ["Wait"]),
+        ])
+
+    def test_a_helper_that_copies_through_the_checked_helpers_is_not_reported(self):
+        self.assertEqual(self.helper_findings(
+            "bool Read(const void* source, void* target) { return GuestCopyIn_nid_no_patch(target, source, 4); }\n"
+            "int APS5_VABI sceExampleRead(const int* in) { int local; return Read(in, &local) ? 0 : 1; }\n"), [])
+
+    def test_only_the_pointer_itself_counts_as_passed(self):
+        helper = "void Store(int* out, int value) { *out = value; }\n"
+        for argument, reported in (("out", True), ("static_cast<int*>(out)", True), ("(int*)out", True), ("out + 1", True), ("ready ? out : &local", True),
+                                   ("&local", False), ("out == nullptr ? &local : other", False), ("Lookup(out)", False), ("sizeof(out)", False)):
+            with self.subTest(argument=argument):
+                found = self.helper_findings(helper + f"int APS5_VABI sceExampleStore(void* out, bool ready) {{ int local; Store({argument}, 1); return 0; }}\n")
+                self.assertEqual(found, [("sceExampleStore", "out", ["helper call"], ["Store"])] if reported else [])
+
+    def test_a_direct_access_and_a_helper_call_are_one_finding(self):
+        self.assertEqual(self.helper_findings(
+            "void Store(int* out) { *out = 1; }\n"
+            "int APS5_VABI sceExampleBoth(int* out) { out[1] = 0; Store(out); return 0; }\n"),
+            [("sceExampleBoth", "out", ["helper call", "index"], ["Store"])])
+
+    def test_recursive_helpers_end(self):
+        self.assertEqual(self.helper_findings(
+            "int First(int* p) { return Second(p); }\nint Second(int* p) { return First(p); }\n"
+            "int APS5_VABI sceExampleLoop(int* p) { return First(p); }\n"), [])
+
+    def test_a_helper_in_a_cycle_keeps_its_own_access(self):
+        source = ("int First(int* p, int n) { return n ? Second(p, n) : *p; }\nint Second(int* p, int n) { return First(p, n - 1); }\n"
+                  "int APS5_VABI sceExampleLoop(int* p) { return Second(p, 2); }\n")
+        self.assertEqual(self.helper_findings(source), [("sceExampleLoop", "p", ["helper call"], ["Second > First"])])
+
+    def test_every_member_of_a_cycle_reports_the_access_behind_it(self):
+        source = ("int First(int* p) { return Second(p) + Third(p); }\nint Second(int* p) { return First(p); }\nint Third(int* p) { return *p; }\n"
+                  "int APS5_VABI sceExampleFirst(int* p) { return First(p); }\nint APS5_VABI sceExampleSecond(int* p) { return Second(p); }\n")
+        self.assertEqual(self.helper_findings(source), [("sceExampleFirst", "p", ["helper call"], ["First > Third"]),
+                                                        ("sceExampleSecond", "p", ["helper call"], ["Second > First > Third"])])
+
+    def test_overloads_are_chosen_by_argument_count(self):
+        source = ("int Load(int* p, int offset) { return p[offset]; }\nint Load(int* p) { return p != nullptr; }\n"
+                  "int APS5_VABI sceExampleOne(int* p) { return Load(p); }\nint APS5_VABI sceExampleTwo(int* p) { return Load(p, 1); }\n")
+        self.assertEqual(self.helper_findings(source), [("sceExampleTwo", "p", ["helper call"], ["Load"])])
+
+    def test_helpers_of_other_files_need_external_linkage(self):
+        source = "int APS5_VABI sceExampleOther(int* p) { return Example::Load(p); }\n"
+        self.assertEqual(self.helper_findings(source, "namespace Example {\nint Load(int* p) { return *p; }\n}\n"),
+                         [("sceExampleOther", "p", ["helper call"], ["Load"])])
+        self.assertEqual(self.helper_findings(source, "static int Load(int* p) { return *p; }\n"), [])
+
+    def test_exports_and_member_calls_are_not_followed(self):
+        self.assertEqual(self.helper_findings(
+            "int Find(int* p) { return *p; }\nint APS5_VABI sceExampleRaw(int* p) { return *p; }\n"
+            "int APS5_VABI sceExampleForward(int* p) { return sceExampleRaw(p) + table.Find(p); }\n"),
+            [("sceExampleRaw", "p", ["dereference"], None)])
+
+
 class LinkageTests(unittest.TestCase):
     def test_anonymous_namespace_callback_is_not_reported(self):
         source = (
@@ -394,6 +471,21 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("core/libs/prx/libSceExample/Export.cpp:1: sceExampleGet: parameter out (index)", output)
         self.assertIn("1 direct guest pointer accesses in 1 exported functions", output)
+
+    def test_follow_helpers_reads_headers_and_names_the_helper(self):
+        files = {
+            "libSceExample/Export.cpp": "int APS5_VABI sceExampleGet(int* out) { return Store(out); }\n",
+            "libSceExample/include/Store.hpp": "namespace {\ninline int Store(int* out) { *out = 1; return 0; }\n}\n",
+        }
+        code, output = self.run_main(["--require-zero", "libSceExample"], files)
+        self.assertEqual(code, 0)
+        self.assertNotIn("helper", output)
+        code, output = self.run_main(["--require-zero", "--follow-helpers", "libSceExample"], files)
+        self.assertEqual(code, 1)
+        self.assertIn("core/libs/prx/libSceExample/Export.cpp:1: sceExampleGet: parameter out (helper call) through Store", output)
+        self.assertIn("1 of them only through a helper function", output)
+        _, output = self.run_main(["--json", "--follow-helpers", "libSceExample"], files)
+        self.assertEqual(json.loads(output)[0]["helpers"], ["Store"])
 
     def test_require_zero_fails_on_findings(self):
         code, _ = self.run_main(["--require-zero", "libSceExample"], {"libSceExample/Export.cpp": "int APS5_VABI sceExampleGet(int* out) { *out = 1; return 0; }\n"})

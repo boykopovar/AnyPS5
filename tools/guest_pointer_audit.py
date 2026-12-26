@@ -60,6 +60,10 @@ _CODE_TOKEN = re.compile(r"(?:[0-9]|\.[0-9])[A-Za-z0-9_.']*|[A-Za-z_][A-Za-z0-9_
 _PRE_TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.'")
 _STRING_PREFIXES = frozenset(("u8", "u", "U", "L"))
 _RAW_PREFIXES = frozenset(("R", "u8R", "uR", "UR", "LR"))
+_HELPER_NAME = re.compile(rf"\b(\w+)\s*(?:{CAST_TYPE}\s*)?\(")
+_HELPER_BODY = re.compile(r"\s*(?:const\s*)?(?:noexcept\s*)?(?:->\s*[\w:<>*&\s]+?)?\{")
+_NOT_HELPERS = frozenset(("if", "for", "while", "switch", "catch", "return", "constexpr", "requires", *SAFE, *UNEVALUATED, *RAW_CALLS))
+HELPER_KIND = "helper call"
 
 
 def split_top_level(text, angles=True):
@@ -513,7 +517,119 @@ def _iter_definitions(text):
         pos = index + 9
 
 
-def audit_text(text):
+class Helper:
+    def __init__(self, name, source, internal, exported, signature, body):
+        self.name = name
+        self.source = source
+        self.internal = internal
+        self.exported = exported
+        parts = [part for _, part in split_top_level(signature)] if signature.strip() else []
+        self.pointers = [next(iter(pointer_parameters(part)), None) for part in parts]
+        self.required = sum("=" not in part for part in parts)
+        self.body = body
+
+
+def helper_definitions(text, source=None, header=False):
+    spans = anonymous_spans(text)
+    for match in _HELPER_NAME.finditer(text):
+        name = match.group(1)
+        if name in _NOT_HELPERS or name[0].isdigit():
+            continue
+        before = text[:match.start()][-256:].rstrip()
+        if not before or not (before[-1].isalnum() or before[-1] in "_*&>:"):
+            continue
+        open_paren = match.end() - 1
+        close_paren = closing(text, open_paren)
+        body = _HELPER_BODY.match(text, close_paren + 1)
+        if body is None:
+            continue
+        signature = text[open_paren + 1:close_paren]
+        if "*" not in signature and "[" not in signature:
+            continue
+        internal = internal_linkage(text, match.start(), spans)
+        start = body.end() - 1
+        yield Helper(name, source, internal and not header, before.endswith("APS5_VABI") and not internal,
+                     signature, text[start:progress.body_end(text, start) + 1])
+
+
+class Helpers:
+    def __init__(self, definitions):
+        self.by_name = {}
+        self.steps = {}
+        self.chains = {}
+        for definition in definitions:
+            self.by_name.setdefault(definition.name, []).append(definition)
+
+    def candidates(self, name, count, source):
+        found = [helper for helper in self.by_name.get(name, ())
+                 if helper.required <= count <= len(helper.pointers) and (not helper.internal or helper.source == source)]
+        found = [helper for helper in found if helper.source == source] or found
+        return [] if any(helper.exported for helper in found) else found
+
+    def passed(self, body, names, source):
+        for match in _HELPER_NAME.finditer(body):
+            called = match.group(1)
+            if called in _NOT_HELPERS or called not in self.by_name:
+                continue
+            if body[:match.start()][-8:].rstrip().endswith((".", "->", "std::")):
+                continue
+            open_paren = match.end() - 1
+            inside = body[open_paren + 1:closing(body, open_paren)]
+            arguments = split_top_level(inside, angles=False) if inside.strip() else []
+            for helper in self.candidates(called, len(arguments), source):
+                for position, (offset, argument) in enumerate(arguments):
+                    if helper.pointers[position] is not None:
+                        for name in names:
+                            if name in argument and passes_pointer(argument, name):
+                                yield name, open_paren + 1 + offset, helper, position
+
+    def calls(self, body, names, source):
+        found = {name: [] for name in names}
+        for name, index, helper, position in self.passed(body, names, source):
+            if chain := self.access_chain(helper, position):
+                found[name].append((index, chain))
+        return found
+
+    def step(self, helper, position):
+        key = (id(helper), position)
+        if key not in self.steps:
+            name = helper.pointers[position]
+            body = quiet(helper.body)
+            direct = _all_accesses(body, {name})[name] or _all_checked_argument_accesses(quiet(helper.body, safe=False), {name})[name]
+            onward = [] if direct else [(target, place) for _, _, target, place in self.passed(body, {name}, helper.source)]
+            self.steps[key] = bool(direct), onward
+        return self.steps[key]
+
+    def access_chain(self, helper, position):
+        start = (id(helper), position)
+        if start not in self.chains:
+            self.chains[start] = None
+            queue, seen = [(helper, position, (helper.name,))], {start}
+            for current, place, chain in queue:
+                direct, onward = self.step(current, place)
+                if direct:
+                    self.chains[start] = chain
+                    break
+                for target, target_place in onward:
+                    key = (id(target), target_place)
+                    if key not in seen:
+                        seen.add(key)
+                        queue.append((target, target_place, (*chain, target.name)))
+        return self.chains[start]
+
+
+def passes_pointer(argument, name):
+    condition, question, branches = argument.partition("?")
+    if question:
+        return any(passes_pointer(branch, name) for branch in re.split(r"(?<!:):(?!:)", branches, maxsplit=1))
+    match = re.match(rf"\(*\s*{re.escape(name)}\b[\s)]*", _strip_leading_casts(condition))
+    if match is None:
+        return False
+    rest = _strip_leading_casts(condition)[match.end():]
+    return rest == "" or rest.startswith("+")
+
+
+def audit_text(text, helpers=None, source=None):
     results = []
     spans = anonymous_spans(text)
     line_pos = 0
@@ -541,64 +657,84 @@ def audit_text(text):
             checked = None
         line_base += text.count("\n", line_pos, body_start)
         line_pos = body_start
+        through = helpers.calls(body, active_set, source) if helpers is not None else {}
         for parameter in active:
             hits = by_param[parameter]
+            passed = sorted(through.get(parameter, ()))
+            if passed:
+                hits = hits + [(index, HELPER_KIND) for index, _ in passed]
             if checked is not None and checked[parameter]:
                 hits = sorted(hits + checked[parameter])
             elif len(hits) > 1:
                 hits = sorted(hits)
             if hits:
                 line = line_base + original_body.count("\n", 0, hits[0][0])
-                results.append({"function": match.group(1), "parameter": parameter, "line": line, "kinds": sorted({kind for _, kind in hits})})
+                entry = {"function": match.group(1), "parameter": parameter, "line": line, "kinds": sorted({kind for _, kind in hits})}
+                if passed:
+                    entry["helpers"] = sorted({" > ".join(chain) for _, chain in passed})
+                results.append(entry)
     return results
 
 
-def _library_sources(library):
+def _library_sources(library, suffixes=(".cpp",)):
     sources = []
     for root, dirs, files in os.walk(library):
         dirs[:] = [name for name in dirs if name != "tests"]
         root_path = Path(root)
         for name in files:
-            if name.endswith(".cpp"):
+            if name.endswith(suffixes):
                 sources.append(root_path / name)
     sources.sort()
     return sources
 
 
-def audit(libraries):
+def library_helpers(library):
+    definitions = []
+    for source in _library_sources(library, (".cpp", ".hpp", ".h", ".inl")):
+        text = source_code(source.read_text(encoding="utf-8", errors="ignore"))
+        definitions.extend(helper_definitions(text, source, header=source.suffix != ".cpp"))
+    return Helpers(definitions)
+
+
+def audit(libraries, follow_helpers=False):
     report = []
     for library in libraries:
+        helpers = library_helpers(library) if follow_helpers else None
         for source in _library_sources(library):
             raw = source.read_text(encoding="utf-8", errors="ignore")
             if "APS5_VABI" not in raw and "\\\n" not in raw and "\\\r\n" not in raw:
                 continue
             text = source_code(raw)
-            for entry in audit_text(text):
+            for entry in audit_text(text, helpers, source):
                 report.append({"library": library.name, "file": source.relative_to(ROOT).as_posix(), **entry})
     return report
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="List exported functions that access a guest pointer parameter directly instead of through GuestCopyIn, GuestCopyOut or the CopyGuest* helpers. A report by default; --require-zero makes it a gate for the named libraries, and it does not follow a pointer passed to another function. Definitions with internal linkage are callbacks rather than exports and are left out.")
+    parser = argparse.ArgumentParser(description="List exported functions that access a guest pointer parameter directly instead of through GuestCopyIn, GuestCopyOut or the CopyGuest* helpers. A report by default; --require-zero makes it a gate for the named libraries, and it follows a pointer passed to another function only with --follow-helpers. Definitions with internal linkage are callbacks rather than exports and are left out.")
     parser.add_argument("libraries", nargs="*", help="library directories under core/libs/prx (default: all)")
     parser.add_argument("--json", action="store_true", help="print the findings as JSON")
     parser.add_argument("--require-zero", action="store_true", help="exit 1 when any finding is reported")
+    parser.add_argument("--follow-helpers", action="store_true", help="also report a parameter that is passed to a non-exported function of the same library which accesses it directly, and name that function")
     args = parser.parse_args(argv)
     available = {path.name for path in PRX.iterdir() if path.is_dir() and not path.is_symlink()}
     names = list(dict.fromkeys(args.libraries)) or sorted(available)
     missing = [name for name in names if name not in available]
     if missing:
         parser.error(f"not a library under core/libs/prx: {', '.join(missing)}")
-    report = audit([PRX / name for name in names])
+    report = audit([PRX / name for name in names], args.follow_helpers)
     try:
         if args.json:
             print(json.dumps(report, indent=2))
             sys.stdout.flush()
             return 1 if args.require_zero and report else 0
         for entry in report:
-            print(f"{entry['file']}:{entry['line']}: {entry['function']}: parameter {entry['parameter']} ({', '.join(entry['kinds'])})")
+            through = f" through {', '.join(entry['helpers'])}" if "helpers" in entry else ""
+            print(f"{entry['file']}:{entry['line']}: {entry['function']}: parameter {entry['parameter']} ({', '.join(entry['kinds'])}){through}")
         counts = Counter(entry["library"] for entry in report)
         print(f"{len(report)} direct guest pointer accesses in {len({(e['file'], e['function']) for e in report})} exported functions")
+        if args.follow_helpers:
+            print(f"{sum(entry['kinds'] == [HELPER_KIND] for entry in report)} of them only through a helper function")
         for library, count in counts.most_common():
             print(f"  {count:5} {library}")
         sys.stdout.flush()
