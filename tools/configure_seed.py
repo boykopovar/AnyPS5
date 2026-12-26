@@ -76,9 +76,15 @@ def write_seed(path, text):
 
 
 def selected(results, include, exclude):
-    return {name: entry for name, entry in results.items()
-            if (not include or any(fnmatch.fnmatchcase(name, pattern) for pattern in include))
-            and not any(fnmatch.fnmatchcase(name, pattern) for pattern in exclude)}
+    found = {name: entry for name, entry in results.items()
+             if (not include or any(fnmatch.fnmatchcase(name, pattern) for pattern in include))
+             and not any(fnmatch.fnmatchcase(name, pattern) for pattern in exclude)}
+    for name in results.keys() - found.keys():
+        guard = f"HAVE_{name}"
+        if (guard in found and results[name][1].startswith("CHECK_TYPE_SIZE: ")
+                and found[guard][1].startswith("Result of TRY_COMPILE")):
+            del found[guard]
+    return found
 
 
 def render(found):
