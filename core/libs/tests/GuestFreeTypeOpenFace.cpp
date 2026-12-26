@@ -117,6 +117,77 @@ static void CheckOpenParameters(GuestLibrary& library, FT_Library native) {
     Require(!face && errno == 71);
 }
 
+struct SeekScript {
+    int seeks = 0;
+    int reads = 0;
+    int rejected = -1;
+    std::uint64_t failure = 1;
+};
+
+static std::uint64_t ScriptedRead(SeekScript& script, const unsigned char* data, std::uint64_t size, std::uint64_t offset, unsigned char* output, std::uint64_t count) {
+    if (!count) return script.seeks++ == script.rejected ? script.failure : 0;
+    ++script.reads;
+    if (offset >= size) return 0;
+    const auto length = std::min(count, size - offset);
+    std::memcpy(output, data + offset, static_cast<std::size_t>(length));
+    return length;
+}
+
+static std::uint64_t APS5_VABI GuestScriptedRead(GuestStreamRec* stream, std::uint64_t offset, unsigned char* output, std::uint64_t count) {
+    return ScriptedRead(*static_cast<SeekScript*>(stream->descriptor), static_cast<const unsigned char*>(stream->pathname), stream->size, offset, output, count);
+}
+
+static unsigned long NativeScriptedRead(FT_Stream stream, unsigned long offset, unsigned char* output, unsigned long count) {
+    return static_cast<unsigned long>(ScriptedRead(*static_cast<SeekScript*>(stream->descriptor.pointer), static_cast<const unsigned char*>(stream->pathname.pointer),
+                                                   stream->size, offset, output, count));
+}
+
+static bool OpensWithSameSeekResult(GuestLibrary& library, FT_Library native, const std::vector<unsigned char>& font, int rejected, std::uint64_t failure, int& seeks) {
+    SeekScript guestScript{0, 0, rejected, failure};
+    SeekScript nativeScript{0, 0, rejected, 1};
+    GuestStreamRec guestStream{};
+    guestStream.size = font.size();
+    guestStream.descriptor = &guestScript;
+    guestStream.pathname = const_cast<unsigned char*>(font.data());
+    guestStream.read = GuestScriptedRead;
+    FT_StreamRec nativeStream{};
+    nativeStream.size = static_cast<unsigned long>(font.size());
+    nativeStream.descriptor.pointer = &nativeScript;
+    nativeStream.pathname.pointer = const_cast<unsigned char*>(font.data());
+    nativeStream.read = NativeScriptedRead;
+    GuestOpenArgs guestArgs{FT_OPEN_STREAM, nullptr, 0, nullptr, &guestStream, nullptr, 0, nullptr};
+    FT_Open_Args nativeArgs{FT_OPEN_STREAM, nullptr, 0, nullptr, &nativeStream, nullptr, 0, nullptr};
+    GuestFaceRec* face = nullptr;
+    FT_Face expected = nullptr;
+    const FT_Error error = FT_Open_Face(native, &nativeArgs, 0, &expected);
+    Require(FT_Open_Face_nid_postfix(&library, &guestArgs, 0, &face) == error);
+    Require((face != nullptr) == (expected != nullptr) && (error == 0) == (face != nullptr));
+    if (face) {
+        SameFace(face, expected, true);
+        const FT_Error loadError = FT_Load_Glyph(expected, 1, FT_LOAD_NO_SCALE);
+        Require(rejected >= 0 || loadError == 0);
+        Require(FT_Load_Glyph_nid_postfix(face, 1, FT_LOAD_NO_SCALE) == loadError);
+        Require(FT_Done_Face_nid_postfix(face) == 0 && FT_Done_Face(expected) == 0);
+    }
+    Require(guestScript.seeks == nativeScript.seeks && guestScript.reads == nativeScript.reads && guestScript.reads > 0);
+    seeks = nativeScript.seeks;
+    return error == 0;
+}
+
+static void CheckStreamSeeks(GuestLibrary& library, FT_Library native, const std::vector<unsigned char>& font) {
+    int total = 0;
+    Require(OpensWithSameSeekResult(library, native, font, -1, 1, total) && total > 0);
+    for (const std::uint64_t failure : {std::uint64_t{1}, std::uint64_t{1} << 32, ~std::uint64_t{0}}) {
+        int openFailures = 0;
+        for (int rejected = 0; rejected < total; ++rejected) {
+            int seeks = 0;
+            if (!OpensWithSameSeekResult(library, native, font, rejected, failure, seeks)) ++openFailures;
+            Require(seeks > rejected);
+        }
+        Require(openFailures > 0);
+    }
+}
+
 int main() {
     const auto root = std::filesystem::temp_directory_path() / ("anyps5-freetype-open-face-" + std::to_string(std::random_device{}()));
     Require(std::filesystem::create_directory(root));
@@ -239,6 +310,7 @@ int main() {
 
     CheckOpenParameters(library, native);
     CheckUnsupportedOpen(library, font);
+    CheckStreamSeeks(library, native, font);
     Require(FT_Done_FreeType(library.host) == 0 && FT_Done_FreeType(native) == 0);
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);

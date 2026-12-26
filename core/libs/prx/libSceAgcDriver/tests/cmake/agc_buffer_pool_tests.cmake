@@ -40,11 +40,15 @@ if(BUILD_TESTING)
         set_tests_properties(agc_buffer_pool_retained_floor_override PROPERTIES ENVIRONMENT "APS5_POOL_RETAINED_FLOOR_MIB=10;APS5_POOL_RELEASE_HYSTERESIS_MS=0")
         add_test(NAME agc_buffer_pool_retained_floor_default COMMAND agc_buffer_pool_tests --retained-floor)
         set_tests_properties(agc_buffer_pool_retained_floor_default PROPERTIES ENVIRONMENT "APS5_POOL_RELEASE_HYSTERESIS_MS=0")
+        add_test(NAME agc_buffer_pool_retained_floor_clamp COMMAND agc_buffer_pool_tests --retained-floor)
+        set_tests_properties(agc_buffer_pool_retained_floor_clamp PROPERTIES ENVIRONMENT "APS5_POOL_RETAINED_FLOOR_MIB=17592186044416;APS5_POOL_RELEASE_HYSTERESIS_MS=0")
+        add_test(NAME agc_buffer_pool_retained_floor_negative COMMAND agc_buffer_pool_tests --retained-floor)
+        set_tests_properties(agc_buffer_pool_retained_floor_negative PROPERTIES ENVIRONMENT "APS5_POOL_RETAINED_FLOOR_MIB=-1;APS5_POOL_RELEASE_HYSTERESIS_MS=0")
         add_test(NAME agc_buffer_pool_release_hysteresis COMMAND agc_buffer_pool_tests --release-hysteresis)
         set_tests_properties(agc_buffer_pool_release_hysteresis PROPERTIES ENVIRONMENT "APS5_STAGING_POOL_MIB=64;APS5_POOL_RETAINED_FLOOR_MIB=0;APS5_POOL_RELEASE_HYSTERESIS_MS=60000")
         add_test(NAME agc_buffer_pool_release_hysteresis_expiry COMMAND agc_buffer_pool_tests --release-hysteresis-expiry)
         set_tests_properties(agc_buffer_pool_release_hysteresis_expiry PROPERTIES ENVIRONMENT "APS5_STAGING_POOL_MIB=64;APS5_POOL_RETAINED_FLOOR_MIB=0;APS5_POOL_RELEASE_HYSTERESIS_MS=100")
-        set_tests_properties(agc_buffer_pool_retained_floor agc_buffer_pool_retained_floor_override agc_buffer_pool_retained_floor_default agc_buffer_pool_release_hysteresis agc_buffer_pool_release_hysteresis_expiry PROPERTIES TIMEOUT 30 ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_buffer_pool_retained_floor agc_buffer_pool_retained_floor_override agc_buffer_pool_retained_floor_default agc_buffer_pool_retained_floor_clamp agc_buffer_pool_retained_floor_negative agc_buffer_pool_release_hysteresis agc_buffer_pool_release_hysteresis_expiry PROPERTIES TIMEOUT 30 ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         set_tests_properties(agc_memory_accounting agc_memory_accounting_budget_cap agc_memory_accounting_budget_floor agc_memory_accounting_budget_snapshot agc_buffer_pool agc_buffer_pool_small_device_shared agc_buffer_pool_small_device_no_staging PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")

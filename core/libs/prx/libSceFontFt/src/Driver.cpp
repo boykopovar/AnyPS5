@@ -340,6 +340,10 @@ int APS5_VABI LibraryOpenFont(FontLibNative* library, std::uint32_t mode, const 
     if (!CopyInGuest(localLibrary, library) || !fontAddress || !CopyInGuest(headObj, inoutFontObj)) {
         return SCE_FONT_ERROR_INVALID_PARAMETER;
     }
+    if (!GuestWritable_nid_no_patch(inoutFontObj, sizeof(*inoutFontObj)) ||
+        (headObj && !GuestWritable_nid_no_patch(&headObj->prev, sizeof(headObj->prev)))) {
+        return SCE_FONT_ERROR_INVALID_PARAMETER;
+    }
     FontMemoryInterface localIface{};
     const bool hasIface = localLibrary.iface && CopyInGuest(localIface, localLibrary.iface);
     const auto allocFn = hasIface ? localIface.alloc : nullptr;
@@ -388,6 +392,11 @@ int APS5_VABI LibraryOpenFont(FontLibNative* library, std::uint32_t mode, const 
         FT_Done_Face(face);
         return SCE_FONT_ERROR_ALLOCATION_FAILED;
     }
+    if (!GuestWritable_nid_no_patch(obj, sizeof(*obj))) {
+        FT_Done_Face(face);
+        freeFn(localLibrary.alloc_ctx, obj);
+        return SCE_FONT_ERROR_INVALID_PARAMETER;
+    }
     FontObj localObj{};
     localObj.refcount = 1;
     localObj.sub_font_index = subFontIndex;
@@ -395,27 +404,38 @@ int APS5_VABI LibraryOpenFont(FontLibNative* library, std::uint32_t mode, const 
     localObj.next = headObj;
     localObj.ft_face = face;
     localObj.ft_ctx_0x58 = ftLibrary;
+    if (!CopyOutGuest(obj, localObj)) {
+        FT_Done_Face(face);
+        freeFn(localLibrary.alloc_ctx, obj);
+        return SCE_FONT_ERROR_INVALID_PARAMETER;
+    }
+    FontObj* oldHeadPrev = nullptr;
     if (headObj) {
-        FontObj nextObj{};
-        if (!CopyInGuest(nextObj, headObj)) {
+        if (!CopyInGuest(oldHeadPrev, &headObj->prev) ||
+            !GuestWritable_nid_no_patch(&headObj->prev, sizeof(headObj->prev))) {
             FT_Done_Face(face);
             freeFn(localLibrary.alloc_ctx, obj);
             return SCE_FONT_ERROR_INVALID_PARAMETER;
         }
-        nextObj.prev = obj;
-        if (!CopyOutGuest(headObj, nextObj)) {
+        if (!CopyOutGuest(&headObj->prev, obj)) {
+            CopyOutGuest(&headObj->prev, oldHeadPrev);
+            FontObj* restoredPrev = nullptr;
+            if (!CopyInGuest(restoredPrev, &headObj->prev) || restoredPrev != oldHeadPrev) {
+                return SCE_FONT_ERROR_INVALID_PARAMETER;
+            }
             FT_Done_Face(face);
             freeFn(localLibrary.alloc_ctx, obj);
             return SCE_FONT_ERROR_INVALID_PARAMETER;
         }
     }
-    if (!CopyOutGuest(obj, localObj) || !CopyOutGuest(inoutFontObj, obj)) {
-        if (headObj) {
-            FontObj nextObj{};
-            if (CopyInGuest(nextObj, headObj)) {
-                nextObj.prev = nullptr;
-                CopyOutGuest(headObj, nextObj);
-            }
+    if (!CopyOutGuest(inoutFontObj, obj)) {
+        if (headObj) CopyOutGuest(&headObj->prev, oldHeadPrev);
+        CopyOutGuest(inoutFontObj, headObj);
+        FontObj* restoredOutput = nullptr;
+        FontObj* restoredPrev = nullptr;
+        if (!CopyInGuest(restoredOutput, inoutFontObj) || restoredOutput != headObj ||
+            (headObj && (!CopyInGuest(restoredPrev, &headObj->prev) || restoredPrev != oldHeadPrev))) {
+            return SCE_FONT_ERROR_INVALID_PARAMETER;
         }
         FT_Done_Face(face);
         freeFn(localLibrary.alloc_ctx, obj);
@@ -436,30 +456,27 @@ int APS5_VABI LibraryCloseFont(FontObj* obj, std::uint32_t flags) {
     FT_Face face = FaceOf(&localObj);
     FtLibraryContext* ctx = face && face->memory ? static_cast<FtLibraryContext*>(face->memory->user) : nullptr;
     const auto freeFn = ctx && ctx->iface ? ctx->iface->dealloc : nullptr;
-    if (face) {
-        FT_Done_Face(face);
-        localObj.ft_face = nullptr;
-    }
-    if (!freeFn) {
-        CopyOutGuest(obj, localObj);
-        return SCE_FONT_ERROR_FATAL;
-    }
+    if (!freeFn) return SCE_FONT_ERROR_FATAL;
     FontObj* next = localObj.next;
     FontObj* prev = localObj.prev;
+    FontObj prevObj{};
+    FontObj nextObj{};
     if (prev) {
-        FontObj prevObj{};
-        if (CopyInGuest(prevObj, prev)) {
-            prevObj.next = next;
-            CopyOutGuest(prev, prevObj);
+        if (!CopyInGuest(prevObj, prev) || prevObj.next != obj || !GuestWritable_nid_no_patch(&prev->next, sizeof(prev->next))) {
+            return SCE_FONT_ERROR_FATAL;
         }
     }
     if (next) {
-        FontObj nextObj{};
-        if (CopyInGuest(nextObj, next)) {
-            nextObj.prev = prev;
-            CopyOutGuest(next, nextObj);
+        if (!CopyInGuest(nextObj, next) || nextObj.prev != obj || !GuestWritable_nid_no_patch(&next->prev, sizeof(next->prev))) {
+            return SCE_FONT_ERROR_FATAL;
         }
     }
+    if (prev && !CopyOutGuest(&prev->next, next)) return SCE_FONT_ERROR_FATAL;
+    if (next && !CopyOutGuest(&next->prev, prev)) {
+        if (prev) CopyOutGuest(&prev->next, obj);
+        return SCE_FONT_ERROR_FATAL;
+    }
+    FT_Done_Face(face);
     freeFn(ctx->allocCtx, obj);
     return SCE_FONT_OK;
 }
