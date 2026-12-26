@@ -127,6 +127,7 @@ int main(int argc, char** argv) {
 #else
     ClearVariable("APS5_NO_COMMITTER_CORE");
     ClearVariable("APS5_NO_FINISHER_CORE");
+    ClearVariable("APS5_NO_WORKERS_ON_COMMITTER_CORE");
     ClearVariable("APS5_WORKER_AFFINITY_MASK");
     SetVariable("APS5_NO_WORKER_AFFINITY", "1");
     if (argc > 1) SetVariable("APS5_COMMITTER_CPU", argv[1]);
@@ -139,6 +140,16 @@ int main(int argc, char** argv) {
         return 77;
     }
     const auto before = Allowed();
+    std::promise<void> workerNoted;
+    std::promise<void> workerRelease;
+    std::vector<int> worker;
+    std::thread workerThread([&] {
+        AgcDriver::DriverDetail::PinWorkerThread("queue worker");
+        workerNoted.set_value();
+        workerRelease.get_future().wait();
+        worker = ReservedThreadSelection();
+    });
+    workerNoted.get_future().wait();
     std::vector<int> committer;
     std::vector<int> committerAfterFinisher;
     std::promise<void> reserved;
@@ -161,6 +172,8 @@ int main(int argc, char** argv) {
     const auto afterFinisher = Allowed();
     finisherReserved.set_value();
     thread.join();
+    workerRelease.set_value();
+    workerThread.join();
 #ifdef _WIN32
     static_cast<void>(before);
     if (requested == nullptr && committer.empty() && !CpuTopology::ChooseReservedCore(Sets(), {}, std::nullopt).has_value()) {
@@ -198,6 +211,10 @@ int main(int argc, char** argv) {
         Require(finisherCore != sets.end(), "the finisher selects an unknown CPU set");
         Require(!onCoreOf(finisher, *committerCore), "the finisher selected the committer's physical core");
         Require(!onCoreOf(afterFinisher, *finisherCore), "another thread of the process kept a processor of the finisher's core");
+        const bool pipelineCache = !CpuTopology::PipelineCacheSet(sets, {*committerCore, *finisherCore}, std::nullopt).empty();
+        const bool committerShared = !pipelineCache && std::getenv("APS5_NO_WORKERS_ON_COMMITTER_CORE") == nullptr;
+        if (committerShared) Require(Contains(worker, chosen), "a queue worker may not run on the draw committer's reserved core");
+        else Require(!Contains(worker, chosen), "APS5_NO_WORKERS_ON_COMMITTER_CORE left a queue worker on the draw committer's core");
 #else
     const auto second = CpuTopology::ChooseReservedCore(sets, {expected->chosen}, std::nullopt);
     if (second.has_value()) {
@@ -205,6 +222,10 @@ int main(int argc, char** argv) {
         Require(Contains(finisher, finisherChosen) && !Contains(finisher, chosen), "the finisher is not allowed its own reserved processor alone among the reserved ones");
         Require(!Contains(committerAfterFinisher, finisherChosen), "the committer kept the processor the finisher reserved after it");
         Require(Contains(committerAfterFinisher, chosen), "the finisher reservation took the committer off its reserved processor");
+        const bool pipelineCache = !CpuTopology::PipelineCacheSet(sets, {expected->chosen, second->chosen}).empty();
+        const bool committerShared = !pipelineCache && std::getenv("APS5_NO_WORKERS_ON_COMMITTER_CORE") == nullptr;
+        if (committerShared) Require(Contains(worker, chosen), "a queue worker may not run on the draw committer's reserved core");
+        else Require(!Contains(worker, chosen), "APS5_NO_WORKERS_ON_COMMITTER_CORE left a queue worker on the draw committer's core");
 #endif
         Require(!Contains(afterFinisher, finisherChosen), "the finisher reserved no core: another thread of the process kept its processor");
         std::printf("committer allowed %zu processors, reserved %d, others %zu; after the finisher reserved %d, committer allowed %zu, finisher %zu\n", committer.size(), chosen, after.size(), finisherChosen, committerAfterFinisher.size(), finisher.size());
