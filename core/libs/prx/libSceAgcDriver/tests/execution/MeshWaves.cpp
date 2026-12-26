@@ -26,6 +26,8 @@ using AgcDriver::Graphics::Require;
 constexpr std::uint32_t Threads = 256;
 constexpr std::uint32_t WaveSize = 64;
 constexpr std::uint32_t Waves = Threads / WaveSize;
+constexpr std::uint32_t NarrowWaveSize = 32;
+constexpr std::uint32_t GeometryWave32 = 1u << 22u;
 constexpr std::uint32_t GroupVertices = 192;
 constexpr std::uint32_t GroupPrimitives = 64;
 constexpr std::uint32_t Width = 64;
@@ -54,6 +56,16 @@ alignas(256) constexpr std::array<std::uint32_t, 13 + 6 + 9 + 6 + 8 + 12> LaneCo
     0xbf8cc07fu, 0xe0701000u, 0x80020608u, 0xbf8c0000u,
     0xbefc0380u, 0xbf900009u, 0xbefe0480u, 0xf8000941u, 0x00000000u, 0xf80008cfu, 0x00000000u, 0xbf810000u};
 
+alignas(256) constexpr std::array<std::uint32_t, LaneCode.size()> Wave32LaneCode{
+    0xd7650001u, 0x000100c1u, 0xd7660001u, 0x000202c1u, 0x9382ff03u, 0x00040018u, 0xd7460002u, 0x04050a02u,
+    0xbefe03c1u, 0xf40c0204u, 0xfa000000u, 0x34100482u, 0x7e0c0280u,
+    0x80149302u, 0x7d880214u, 0xbe950f6au, 0xbf061415u, 0x85168180u, 0x4a0c0c16u,
+    0x8f178502u, 0x7d820293u, 0xbe983c6au, 0x7e340502u, 0xbefe0318u, 0x801b9417u, 0xbf061b1au, 0x85168280u, 0x4a0c0c16u,
+    0xd760001cu, 0x00013702u, 0x801d9b17u, 0xbf061d1cu, 0x85168480u, 0x4a0c0c16u,
+    0xd778001cu, 0x02010102u, 0x363a04d0u, 0x3a3a3a90u, 0x7d8a3b1cu, 0xd501001eu, 0x01a91080u, 0x4a0c0d1eu,
+    0xbf8cc07fu, 0xe0701000u, 0x80020608u, 0xbf8c0000u,
+    0xbefc0380u, 0xbf900009u, 0xbefe0380u, 0xf8000941u, 0x00000000u, 0xf80008cfu, 0x00000000u, 0xbf810000u};
+
 alignas(256) constexpr std::array<std::uint32_t, 4> PixelCode{0x7e0e02f2u, 0xf800180fu, 0x07070707u, 0xbf810000u};
 
 struct Header {
@@ -63,6 +75,7 @@ struct Header {
 
 Header ScalarHeader{};
 Header LaneHeader{};
+Header Wave32LaneHeader{};
 Header PixelHeader{};
 
 void Register(Header& header, const std::uint32_t* code, std::size_t size, std::uint8_t type) {
@@ -80,14 +93,14 @@ void Write(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::uint
     commands.insert(commands.end(), {0xc0010000u | (opcode << 8u), offset, value});
 }
 
-void Draw(const std::uint32_t* code) {
+void Draw(const std::uint32_t* code, std::uint32_t waveSize = WaveSize) {
     Mismatches.fill(0xdeadbeefu);
     const auto color = reinterpret_cast<std::uintptr_t>(Pixels.data());
     const auto geometry = reinterpret_cast<std::uintptr_t>(code);
     const auto pixel = reinterpret_cast<std::uintptr_t>(PixelCode.data());
     const auto table = reinterpret_cast<std::uintptr_t>(Descriptor.data());
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
-        {0x2d5, 0x20}, {0x1ff, Threads}, {0x2ce, 3}, {0x29b, 2}, {0x2ab, 4}, {0x260, 0},
+        {0x2d5, 0x20u | (waveSize == NarrowWaveSize ? GeometryWave32 : 0u)}, {0x1ff, Threads}, {0x2ce, 3}, {0x29b, 2}, {0x2ab, 4}, {0x260, 0},
         {0x1b6, 1}, {0x1b3, 2}, {0x1b4, 2}, {0x191, 0},
         {0x207, 0}, {0x200, 0}, {0x203, 0x800},
         {0x2dc, 0xaa00}, {0x2f8, 0}, {0x292, 2}, {0x293, 0},
@@ -162,12 +175,12 @@ FunctionControls HelperFunctions(const ShaderRecompiler::SpirvTarget& target, st
     return controls;
 }
 
-void Check(const std::string& name) {
-    std::array<std::uint32_t, Waves> wrong{};
+void Check(const std::string& name, std::uint32_t waveSize = WaveSize) {
+    std::vector<std::uint32_t> wrong(Threads / waveSize);
     std::string first;
     for (std::uint32_t thread = 0; thread < Threads; ++thread) {
         if (Mismatches[thread] == 0u) continue;
-        ++wrong[thread / WaveSize];
+        ++wrong[thread / waveSize];
         if (first.empty()) first = "thread " + std::to_string(thread) + " stored " + std::to_string(Mismatches[thread]);
     }
     if (first.empty()) return;
@@ -202,6 +215,7 @@ int main() {
         }
         Register(ScalarHeader, ScalarCode.data(), sizeof(ScalarCode), 2);
         Register(LaneHeader, LaneCode.data(), sizeof(LaneCode), 2);
+        Register(Wave32LaneHeader, Wave32LaneCode.data(), sizeof(Wave32LaneCode), 2);
         Register(PixelHeader, PixelCode.data(), sizeof(PixelCode), 1);
         for (std::uint32_t pass = 0; pass < 4; ++pass) {
             Draw(ScalarCode.data());
@@ -210,6 +224,8 @@ int main() {
         for (std::uint32_t pass = 0; pass < 2; ++pass) {
             Draw(LaneCode.data());
             Check("mesh lane count of a compare (1), first active lane (2), lane 51 (4) and v_permlanex16 (8) in each wave");
+            Draw(Wave32LaneCode.data(), NarrowWaveSize);
+            Check("mesh lane count of a compare (1), first active lane (2), lane 27 (4) and v_permlanex16 (8) in each wave of 32 lanes", NarrowWaveSize);
         }
         AgcDriverShutdown_nid_postfix();
         std::cout << "mesh wave tests passed\n";
