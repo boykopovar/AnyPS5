@@ -29,6 +29,11 @@ for name in (argument for argument in sys.argv[2:] if not argument.startswith("-
     print(f"{name}: 4 code words", flush=True)
     if kind == "crash" and side == "candidate":
         os._exit(70)
+    if kind == "later" and side == "candidate":
+        seen = Path(__file__).with_name("seen")
+        if seen.exists():
+            os._exit(70)
+        seen.touch()
     if kind == "hang" and side == "candidate":
         time.sleep(60)
     if kind == "slow" and side == "candidate":
@@ -50,6 +55,11 @@ for name in (argument for argument in sys.argv[2:] if not argument.startswith("-
         module[-1] = 2
     module[2] = int.from_bytes(os.urandom(4), "little") if kind == "random" else int(number)
     print(f"  recompiled: {len(module)} SPIR-V words")
+    if kind == "unwritten" and side == "candidate":
+        Path(name + ".spv").touch()
+        print(f"  could not write {name}.spv")
+        failed = 1
+        continue
     if "--spv" in sys.argv:
         Path(name + ".spv").write_bytes(b"".join(word.to_bytes(4, sys.byteorder) for word in module))
 sys.exit(failed)
@@ -121,6 +131,20 @@ class ShaderCompareTests(unittest.TestCase):
         self.assertIn("the replay crashed with exit code 70", output)
         self.assertIn("no result within 3 s", output)
 
+    def test_a_failure_in_a_later_run_is_reported(self):
+        self.request("later")
+        self.request("same")
+        code, output, statuses = self.run_tool("--runs", "2", "--jobs", "1")
+        self.assertEqual(code, 1, output)
+        self.assertEqual(statuses, {"later_0.req": "newly failing", "same_0.req": "identical"})
+
+    def test_a_module_that_was_not_written_is_no_result(self):
+        self.request("same")
+        self.request("unwritten")
+        code, output, _ = self.run_tool()
+        self.assertEqual(code, 2, output)
+        self.assertIn("the replay of candidate could not write 1.req.spv", output)
+
     def test_expect_identical_refuses_every_difference(self):
         self.request("same")
         self.request("refused")
@@ -152,6 +176,11 @@ class ShaderCompareTests(unittest.TestCase):
         self.assertIn("2 requests", output)
         self.assertIn("identical: 2", output)
 
+    def test_equal_files_that_are_replayed_in_another_way_both_count(self):
+        self.request("prepare", 0, "shader_1.prepare.req")
+        self.request("prepare", 0, "shader_1.req")
+        self.assertEqual(self.run_tool()[2], {"shader_1.prepare.req": "identical", "shader_1.req": "failing in both, same message"})
+
     def test_each_folder_has_its_own_line(self):
         self.request("same", 1, "first/shader_1.req")
         self.request("same", 2, "first/later/shader_2.req")
@@ -181,6 +210,14 @@ class ShaderCompareTests(unittest.TestCase):
         self.request("crash")
         output = self.run_tool()[1]
         self.assertNotIn("Replay time", output)
+
+    def test_the_time_names_the_requests_it_covers(self):
+        for number in range(shader_compare.BATCH_REQUESTS):
+            self.request("same", number)
+        self.assertRegex(self.run_tool()[1], r"Replay time, summed")
+        self.request("crash", 0, "z.req")
+        self.assertRegex(self.run_tool()[1], r"Replay time of 64 of the 65 requests, summed")
+        self.assertEqual(self.written["timed_requests"], 64)
 
     def test_every_batch_is_compared_and_named(self):
         count = shader_compare.BATCH_REQUESTS + 6

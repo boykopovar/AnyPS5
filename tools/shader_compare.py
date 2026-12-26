@@ -21,6 +21,7 @@ LISTED = 10
 SPIRV_HEADER_WORDS = 5
 REQUEST_LINE = re.compile(r"^(\d+)\.req: (?:could not load request: (.*))?")
 FAILURE_LINE = re.compile(r"^  [a-z ]+ failed(?: after the retry)?: (.*)")
+WRITE_FAILURE = re.compile(r"^  (could not write .*)", re.MULTILINE)
 VARYING = re.compile(r"0x[0-9a-fA-F]+|\d+")
 IDENTICAL = "identical"
 SAME_OPERATIONS = "changed, same operations"
@@ -43,6 +44,10 @@ def replay_program(build):
 def environment(build):
     libraries = str((build / RUNTIME_LIBRARIES).resolve())
     return dict(os.environ, ANYPS5_NO_SHADER_CACHE="1", PATH=libraries + os.pathsep + os.environ.get("PATH", ""))
+
+
+def only_prepared(request):
+    return request.name.endswith(".prepare.req")
 
 
 def failure_messages(output):
@@ -71,7 +76,10 @@ def replay(build, requests, options, timeout):
             stopped = f"no result within {timeout} s"
         seconds = time.perf_counter() - started
         if stopped is None:
-            messages = failure_messages(done.stdout.decode("utf-8", "replace"))
+            output = done.stdout.decode("utf-8", "replace")
+            if unwritten := WRITE_FAILURE.search(output):
+                raise ValueError(f"the replay of {build} {unwritten[1].rstrip()}")
+            messages = failure_messages(output)
             modules = [Path(folder, name + ".spv") for name in names]
             return [module.read_bytes() if module.is_file() else messages.get(index, "neither a module nor a message")
                     for index, module in enumerate(modules)], seconds
@@ -119,7 +127,7 @@ def outcome(request, before, after):
 def compare(baseline, candidate, requests, options, jobs, timeout, runs=1):
     groups = collections.defaultdict(list)
     for request in requests:
-        groups[request.name.endswith(".prepare.req")].append(request)
+        groups[only_prepared(request)].append(request)
     batches = [(group[start:start + BATCH_REQUESTS], [*options, "--prepare"] if prepare else options)
                for prepare, group in groups.items() for start in range(0, len(group), BATCH_REQUESTS)]
 
@@ -130,15 +138,18 @@ def compare(baseline, candidate, requests, options, jobs, timeout, runs=1):
         for side in (0, 1) if (repetition + index) % 2 == 0 else (1, 0):
             sides[side] = replay((baseline, candidate)[side], paths, arguments, timeout)
         (before, first), (after, second) = sides
-        return index, (first, second), [outcome(*entry) for entry in zip(paths, before, after)] if repetition == 0 else []
+        return index, (first, second), [outcome(*entry) for entry in zip(paths, before, after)]
 
-    results, times = [], collections.defaultdict(list)
+    found, times = collections.defaultdict(list), collections.defaultdict(list)
     with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
         for index, seconds, outcomes in pool.map(run, [(repetition, index) for repetition in range(runs) for index in range(len(batches))]):
-            results += outcomes
+            for result in outcomes:
+                found[result["request"]].append(result)
             if None not in seconds:
                 times[index].append(seconds)
-    return results, [sum(min(seconds[side] for seconds in batch) for batch in times.values()) for side in (0, 1)]
+    results = [max(repeated, key=lambda result: (result["status"] != FAILING_ALIKE, STATUSES.index(result["status"]))) for repeated in found.values()]
+    return results, {"seconds": [sum(min(seconds[side] for seconds in batch) for batch in times.values()) for side in (0, 1)],
+                     "timed_requests": sum(len(batches[index][0]) for index in times)}
 
 
 def find_requests(paths):
@@ -147,7 +158,7 @@ def find_requests(paths):
         for file in sorted(path.rglob("*.req")) if path.is_dir() else [path]:
             below = file.relative_to(path).parts if path.is_dir() else ()
             folder = below[0] if len(paths) == 1 and len(below) > 1 else str(path if below else file.parent)
-            _, folders = found.setdefault(hashlib.sha256(file.read_bytes()).digest(), (file, []))
+            _, folders = found.setdefault((only_prepared(file), hashlib.sha256(file.read_bytes()).digest()), (file, []))
             if folder not in folders:
                 folders.append(folder)
     return dict(found.values())
@@ -221,7 +232,7 @@ def main(argv=None):
     parser.add_argument("--every", type=positive, default=1, metavar="N", help="replay every Nth request")
     parser.add_argument("--jobs", type=positive, default=os.cpu_count() or 1, help="replays at the same time")
     parser.add_argument("--timeout", type=positive, default=300, help="seconds for one replay of up to 64 requests")
-    parser.add_argument("--runs", type=positive, default=1, metavar="N", help="replay everything N times and give each build's fastest time")
+    parser.add_argument("--runs", type=positive, default=1, metavar="N", help="replay everything N times and give each build's fastest time; --jobs 1 keeps other replays out of it")
     parser.add_argument("--json", type=Path, metavar="FILE", help="write every result to a file")
     args = parser.parse_args(argv)
     started = time.monotonic()
@@ -231,16 +242,18 @@ def main(argv=None):
         if not requests:
             raise ValueError("no .req file found")
         check_baseline(args.baseline, requests, args.replay_arg, args.jobs, args.timeout)
-        results, seconds = compare(args.baseline, args.candidate, requests, args.replay_arg, args.jobs, args.timeout, args.runs)
+        results, timing = compare(args.baseline, args.candidate, requests, args.replay_arg, args.jobs, args.timeout, args.runs)
         for result in results:
             result["folders"] = folders[Path(result["request"])]
         if args.json:
-            args.json.write_text(json.dumps({"runs": args.runs, "seconds": seconds, "requests": results}, indent=1) + "\n", encoding="utf-8")
+            args.json.write_text(json.dumps({"runs": args.runs, **timing, "requests": results}, indent=1) + "\n", encoding="utf-8")
     except (OSError, ValueError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
     print(f"{len(requests)} requests in {time.monotonic() - started:.0f} s\n{report(results)}")
-    if min(seconds) > 0:
-        print(f"\nReplay time, summed over the replay processes, fastest of {args.runs}: {seconds[0]:.2f} s -> {seconds[1]:.2f} s ({100 * (seconds[1] / seconds[0] - 1):+.1f} %)")
+    seconds, timed = timing["seconds"], timing["timed_requests"]
+    if timed:
+        scope = "" if timed == len(requests) else f" of {timed} of the {len(requests)} requests"
+        print(f"\nReplay time{scope}, summed over the replay processes, fastest of {args.runs}: {seconds[0]:.2f} s -> {seconds[1]:.2f} s ({100 * (seconds[1] / seconds[0] - 1):+.1f} %)")
     allowed = {IDENTICAL, FAILING_ALIKE} if args.expect_identical else set(STATUSES) - {NEWLY_FAILING}
     return int(any(result["status"] not in allowed for result in results))
 
