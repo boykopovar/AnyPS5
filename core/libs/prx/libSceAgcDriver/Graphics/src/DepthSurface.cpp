@@ -4028,11 +4028,13 @@ void releaseRetired(const Context& context) {
             ++it;
             continue;
         }
+        auto& groups = layeredDepths();
+        const auto holds = [&](const auto& group) { return std::ranges::find(group->slices, &surface) != group->slices.end(); };
+        if (recorder != nullptr) recorder->ReserveRetention(1 + static_cast<std::size_t>(std::ranges::count_if(groups, holds)));
         if (!surface.retired) retire(surface);
         std::erase(drawnDepths, &surface);
-        auto& groups = layeredDepths();
         for (auto group = groups.begin(); group != groups.end();) {
-            if (std::find((*group)->slices.begin(), (*group)->slices.end(), &surface) == (*group)->slices.end()) {
+            if (!holds(*group)) {
                 ++group;
                 continue;
             }
@@ -5694,7 +5696,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     std::lock_guard gpu(GuestMemory::GpuMutex());
     settlePendingHtileClear(context, target.address);
     std::unique_lock lock(surfacesMutex());
-    const bool cleared = takeClearedHtile(target);
+    const bool cleared = findClearedHtile(target) != clearedHtiles().end();
     endSurfacesUnderReusedHtile(context, target);
     auto* surface = drawnSurface(context, target);
     if (surface != nullptr && ((overwrittenStencil && surface->PublishedUnderStorage()) || surface->GuestReplacedSincePublication())) {
@@ -5764,6 +5766,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         }
         surface = surfaces().back().get();
     }
+    if (cleared) takeClearedHtile(target);
     bindSurface(context, surface, target, created, cleared, htileCleared, depthWritten, stencilTested, stencilWritten, std::span<DepthSurface* const>(&surface, 1));
     drawnDepths.assign(1, surface);
     return surface->view;
