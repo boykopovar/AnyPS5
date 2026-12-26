@@ -52,6 +52,7 @@ constexpr std::array<TargetFlag, 17> targetFlags{{
 
 constexpr std::array<const char*, 2> storageReadFormatNames{"storageReadFormats0", "storageReadFormats1"};
 constexpr const char* BindlessImagesName = "bindlessImages";
+constexpr const char* InlineNanRepairsName = "inlineNanRepairs";
 constexpr const char* GcnGuestShadersName = "gcnGuestShaders";
 constexpr const char* ConvertedSamplesName = "convertedSamples";
 constexpr const char* LayerRowSamplesName = "layerRowSamples";
@@ -1363,6 +1364,7 @@ PipelineInputTarget PipelineInputTargetFields(const ShaderRecompiler::SpirvTarge
     fields.emplace_back(BindlessImagesName, target.bindlessImages ? 1u : 0u);
     for (std::size_t index = 0; index < storageReadFormatNames.size(); ++index) fields.emplace_back(storageReadFormatNames[index], target.storageReadFormats[index]);
     fields.emplace_back(GcnGuestShadersName, ShaderRecompiler::GcnGuestShaders() ? 1u : 0u);
+    if (target.inlineNanRepairs) fields.emplace_back(InlineNanRepairsName, 1u);
     return fields;
 }
 
@@ -1376,7 +1378,7 @@ std::string ApplyPipelineInputTarget(const PipelineInputTarget& recorded, Shader
         return found == recorded.end() ? std::nullopt : std::optional(found->second);
     };
     for (const auto& [name, ignored] : recorded) {
-        const bool known = std::ranges::any_of(targetFlags, [&](const TargetFlag& flag) { return name == flag.name; }) || std::ranges::find(storageReadFormatNames, name) != storageReadFormatNames.end() || name == GcnGuestShadersName || name == BindlessImagesName;
+        const bool known = std::ranges::any_of(targetFlags, [&](const TargetFlag& flag) { return name == flag.name; }) || std::ranges::find(storageReadFormatNames, name) != storageReadFormatNames.end() || name == GcnGuestShadersName || name == BindlessImagesName || name == InlineNanRepairsName;
         if (!known) return "incompatible: unknown target field " + name;
     }
     if (const auto heap = value(BindlessImagesName); heap && *heap != 0u) return "incompatible: a request needs bindless images";
@@ -1391,6 +1393,9 @@ std::string ApplyPipelineInputTarget(const PipelineInputTarget& recorded, Shader
         if (!recordedValue) return std::string("incompatible: input missing: target ") + storageReadFormatNames[index];
         target.storageReadFormats[index] = *recordedValue;
     }
+    const auto inlineNanRepairs = value(InlineNanRepairsName);
+    if (inlineNanRepairs && *inlineNanRepairs > 1u) return std::string("unreadable: malformed target ") + InlineNanRepairsName;
+    target.inlineNanRepairs = inlineNanRepairs.value_or(0u) == 1u;
     const auto gcn = value(GcnGuestShadersName);
     if (!gcn) return std::string("incompatible: input missing: target ") + GcnGuestShadersName;
     if (*gcn > 1u) return std::string("unreadable: malformed target ") + GcnGuestShadersName;
