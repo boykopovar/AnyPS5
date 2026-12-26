@@ -482,7 +482,6 @@ bool Driver::enqueueDmaPacket(std::span<const std::uint32_t> packet, std::uint32
         return true;
     }
     DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::DmaCopy, [this, queue, copy = *copy] {
-        DrawPipeline::Queue0().ReleaseRunningReads();
         GuestMemory::SetCurrentPacket(0x50, queue);
         Graphics::NoteCopyDestination(copy.destination, copy.bytes);
         constexpr std::size_t gpuStoreLimit = 65536;

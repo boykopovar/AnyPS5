@@ -94,10 +94,10 @@ public:
     void NoteDecodeDrainSkip() { decodeDrainSkips.fetch_add(1, std::memory_order_relaxed); }
     std::uint64_t DecodeDrainSkips() const { return decodeDrainSkips.load(std::memory_order_relaxed); }
     std::optional<std::uint64_t> PendingLabel(std::uint64_t address, std::size_t bytes);
-    static bool HeldReads(std::uint64_t address, std::size_t bytes);
+    static std::uint64_t StreamPosition();
+    static bool HeldReads(std::uint64_t address, std::size_t bytes, std::uint64_t writePosition = std::numeric_limits<std::uint64_t>::max());
     std::uint64_t CommitterThread() const { return committerThread.load(std::memory_order_acquire); }
     static std::uint64_t HeldReadQueries();
-    void ReleaseRunningReads();
     QueuedWrite StoredBytes(std::uint64_t address, std::size_t bytes, std::span<std::byte> out);
     bool LeavesBytes(std::uint64_t address, std::span<const std::byte> bytes, std::vector<Range>* unwritten = nullptr);
     static bool HoldsKnownStores() { return knownStores.load(std::memory_order_acquire) != 0; }
