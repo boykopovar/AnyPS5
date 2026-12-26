@@ -9247,7 +9247,7 @@ TableVramMiss StorageViewMiss(const TableVramImage& view, const TableVramImage& 
     if (!SameSurfaceLayout(sampled, from)) return TableVramMiss::Pitch;
     if (sampled.tileMode != from.tileMode || sampled.pipeBankXor != from.pipeBankXor) return TableVramMiss::Tile;
     if (!ArrayLayersServeView(from, sampled)) return TableVramMiss::Layers;
-    if (sampled.mipCount > from.mipCount) return TableVramMiss::Levels;
+    if (!LevelsLieAsInChain(sampled, from)) return TableVramMiss::Levels;
     return TableVramMiss::Fits;
 }
 

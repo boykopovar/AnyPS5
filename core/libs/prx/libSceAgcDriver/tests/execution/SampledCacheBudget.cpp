@@ -1025,10 +1025,10 @@ void remappedEpochTests(Context context) {
             mutation.Add(memory + head, bytes - head, true, true, false);
         }
     };
-    const auto chainWords = [](std::uint64_t address, std::uint64_t keys) {
+    const auto layeredWords = [](std::uint64_t address, std::uint64_t keys) {
         auto words = Descriptor(address, Side, Format32UInt, keys);
-        words[3] |= 1u << 16u;
-        words[5] = 1u << 4u;
+        words[3] = (words[3] & 0x0fffffffu) | (Type2DArray << 28u);
+        words[4] = 1u;
         return words;
     };
     constexpr std::size_t keyHalf = 65536;
@@ -1040,33 +1040,33 @@ void remappedEpochTests(Context context) {
     for (const auto mode : {ViewKeys::None, ViewKeys::Source, ViewKeys::Named}) {
         const char* kind = mode == ViewKeys::None ? "an unkeyed view" : mode == ViewKeys::Source ? "a view naming its image's keys" : "a view naming other keys";
         ClearCachedTextures(context.device);
-        WatchedSurface chain(context, 2 * SurfaceBytes);
+        WatchedSurface layered(context, 2 * SurfaceBytes);
         WatchedSurface tailed(context, 2 * keyHalf);
         WatchedSurface other(context, keyHalf);
         uncompressedKeys(tailed, 2 * keyHalf);
         uncompressedKeys(other, keyHalf);
-        const auto viewBytes = DescribeSurface(DecodeTextureResource(Descriptor(chain.Address()))).guestBytes;
-        const auto sourceBytes = DescribeSurface(DecodeTextureResource(chainWords(chain.Address(), 0))).guestBytes;
-        Require(viewBytes < sourceBytes && sourceBytes <= 2 * SurfaceBytes && DccKeyBytes(viewBytes) < DccKeyBytes(sourceBytes) && DccKeyBytes(sourceBytes) <= keyHalf, "the two-mip chain does not take more keys than its first mip within the fixture");
+        const auto viewBytes = DescribeSurface(DecodeTextureResource(Descriptor(layered.Address()))).guestBytes;
+        const auto sourceBytes = DescribeSurface(DecodeTextureResource(layeredWords(layered.Address(), 0))).guestBytes;
+        Require(viewBytes < sourceBytes && sourceBytes <= 2 * SurfaceBytes && DccKeyBytes(viewBytes) < DccKeyBytes(sourceBytes) && DccKeyBytes(sourceBytes) <= keyHalf, "the two-layer array does not take more keys than its first layer within the fixture");
         const auto edge = tailed.Address() + keyHalf - DccKeyBytes(viewBytes);
         SplitAllocation split(tailed.Address(), 2 * keyHalf, keyHalf);
         ClearHostImports(context.device);
-        const auto stored = CachedStorageSurface(context, DecodeTextureResource(chainWords(chain.Address(), mode == ViewKeys::Named ? other.Address() : edge)));
-        Require(stored != nullptr && stored->GuestBytes() == sourceBytes && stored->UploadedKeys() == DccKeys::Uncompressed, "the mip chain's storage image does not hold the chain under uncompressed keys");
+        const auto stored = CachedStorageSurface(context, DecodeTextureResource(layeredWords(layered.Address(), mode == ViewKeys::Named ? other.Address() : edge)));
+        Require(stored != nullptr && stored->GuestBytes() == sourceBytes && stored->UploadedKeys() == DccKeys::Uncompressed, "the array's storage image does not hold the array under uncompressed keys");
         stored->MarkDirty();
         AgcDriver::GuestMemory::BumpCollectEpoch();
-        const auto viewProgram = ImageProgramAt(chain.Address(), true, mode == ViewKeys::None ? 0 : edge);
+        const auto viewProgram = ImageProgramAt(layered.Address(), true, mode == ViewKeys::None ? 0 : edge);
         const CompiledShader viewShader{ShaderRecompiler::ShaderStage::Compute, &viewProgram, 0};
         auto view = std::make_shared<ShaderResources>(context, viewShader);
-        Require(view->Reusable() && view->SampledTextures().size() == 1 && view->SampledTextures().front()->StorageSource() == stored.get(), std::string(kind) + " of the first mip does not view the pending chain's storage image");
-        Require(settle(*view, viewShader), std::string(kind) + " of a pending chain never took the epoch exit");
+        Require(view->Reusable() && view->SampledTextures().size() == 1 && view->SampledTextures().front()->StorageSource() == stored.get(), std::string(kind) + " of the first layer does not view the pending array's storage image");
+        Require(settle(*view, viewShader), std::string(kind) + " of a pending array never took the epoch exit");
         const auto before = exitInputs();
         split.ReplaceTail();
         const auto moved = movedInputs(before);
         bool proved = false;
         const bool exited = reused(*view, viewShader, proved);
-        std::printf("remapped allocation: %s of the first mip of a pending two-mip chain after the allocation of the chain's last keys was replaced in the same collect epoch (exit inputs moved: %s): the next proof %s the exit and %s\n", kind, moved.empty() ? "none" : moved.c_str(), exited ? "took" : "did not take", proved ? "proved current" : "refused");
-        Require(moved.empty(), std::string("replacing the allocation of a chain's last keys under ") + kind + " moved another epoch exit input, so the case tests nothing");
+        std::printf("remapped allocation: %s of the first layer of a pending two-layer array after the allocation of the array's last keys was replaced in the same collect epoch (exit inputs moved: %s): the next proof %s the exit and %s\n", kind, moved.empty() ? "none" : moved.c_str(), exited ? "took" : "did not take", proved ? "proved current" : "refused");
+        Require(moved.empty(), std::string("replacing the allocation of an array's last keys under ") + kind + " moved another epoch exit input, so the case tests nothing");
         Require(!exited, std::string(kind) + " took the epoch exit over keys of its storage image whose guest allocation was replaced");
         view.reset();
         stored->Flush();
