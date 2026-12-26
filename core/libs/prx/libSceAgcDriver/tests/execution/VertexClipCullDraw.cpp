@@ -258,6 +258,10 @@ int main(int argc, char** argv) {
             if (!device) return VulkanTestSkipped;
             cullDistance = TargetHasCapability(device->Target(), spv::CapabilityCullDistance);
             tessellation = device->Target().tessellation.has_value() && TargetHasCapability(device->Target(), spv::CapabilityTessellation);
+            if (corners && !tessellation && !device->GeometryLimits()) {
+                std::puts("the corner run needs geometry or tessellation shaders");
+                return VulkanTestSkipped;
+            }
         }
         if (!cullDistance) std::puts("cull distance steps skipped, the device has no shaderCullDistance");
         if (!tessellation) std::puts("rectangle steps skipped, the device has no tessellation");
