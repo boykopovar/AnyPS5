@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <thread>
 
 struct TypeRecord { const void* vtable; const char* name; const TypeRecord* base; };
@@ -56,6 +57,17 @@ static void Require(bool value, const char* what) {
     if (value) return;
     std::fprintf(stderr, "FAIL: %s\n", what);
     ++failures;
+}
+
+template <typename TCall>
+static bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 extern "C" void APS5_VABI SceV2Inspect(void* object) {
@@ -249,6 +261,16 @@ int main() {
     Require(facade.implementation->base.vtable->release(&facade.implementation->base) == &facade.implementation->base, "the empty locale drops to zero");
     facade.implementation->base.vtable->deleteObject(&facade.implementation->base);
     Require(gLastFreed == facade.implementation, "deleting the empty locale frees it");
+
+    GuestLocale::Implementation probe{{nullptr, 1, 0}, sentinel, 0, 0, false, "probe"};
+    CountingFacet ninth = MakeFacet();
+    Require(Faults([&] { _ZNSt8__sce_v26locale7_Locimp12_Locimp_ctorEPS1_RKS1__nid_postfix(nullptr, &probe); }, "_Locimp_ctor"), "a null ctor object faults");
+    Require(Faults([&] { _ZNSt8__sce_v26locale7_Locimp12_Locimp_ctorEPS1_RKS1__nid_postfix(&probe, nullptr); }, "_Locimp_ctor"), "a null ctor source faults");
+    Require(Faults([] { _ZNSt8__sce_v26locale7_Locimp12_Locimp_dtorEPS1__nid_postfix(nullptr); }, "_Locimp_dtor"), "a null dtor object faults");
+    Require(Faults([] { _ZNSt8__sce_v26locale7_Locimp11_New_LocimpERKS1__nid_postfix(nullptr); }, "_New_Locimp"), "a null _New_Locimp source faults");
+    Require(Faults([&] { _ZNSt8__sce_v26locale7_Locimp14_Locimp_AddfacEPS1_PNS0_5facetEm_nid_postfix(nullptr, &ninth.base, 0); }, "_Locimp_Addfac"), "a null Addfac object faults");
+    Require(Faults([&] { _ZNSt8__sce_v26locale7_Locimp14_Locimp_AddfacEPS1_PNS0_5facetEm_nid_postfix(&probe, nullptr, 0); }, "_Locimp_Addfac"), "a null Addfac facet faults");
+    Require(probe.facets == sentinel && probe.facetCount == 0 && Counts(ninth, 0, 0, 0, 0), "a faulting call changes nothing");
 
     if (failures != 0) std::fprintf(stderr, "%u failures\n", failures);
     return failures == 0 ? 0 : 1;

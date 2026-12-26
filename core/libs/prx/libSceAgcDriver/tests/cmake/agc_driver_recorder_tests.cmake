@@ -151,7 +151,8 @@ if(BUILD_TESTING)
         add_test(NAME agc_import_settle_write_order COMMAND agc_driver_recorder_tests --settle-write-order-only)
         add_test(NAME agc_import_settle_write_order_other_family COMMAND agc_driver_recorder_tests --settle-write-order-other-family-only)
         add_test(NAME agc_import_settle_wait_failure COMMAND agc_driver_recorder_tests --settle-wait-failure-only)
-        set_tests_properties(agc_import_settle_write_order agc_import_settle_write_order_other_family agc_import_settle_wait_failure PROPERTIES
+        add_test(NAME agc_import_settle_device_lost COMMAND agc_driver_recorder_tests --windows-settle-failure-only)
+        set_tests_properties(agc_import_settle_write_order agc_import_settle_write_order_other_family agc_import_settle_wait_failure agc_import_settle_device_lost PROPERTIES
             SKIP_RETURN_CODE 77 TIMEOUT 30
             FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-"
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
@@ -608,6 +609,14 @@ if(BUILD_TESTING)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test(NAME agc_idle_publish_dmabuf_wait COMMAND agc_driver_recorder_tests --idle-publish-dmabuf-wait-only)
         set_tests_properties(agc_idle_publish_dmabuf_wait PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30 ENVIRONMENT "APS5_PIN_WAIT_MS=3000;APS5_WRITE_WATCH_IMPORTS=probe")
+        add_test(NAME agc_dmabuf_settle_failure COMMAND agc_driver_recorder_tests --dma-buf-settle-failure-only)
+        set_tests_properties(agc_dmabuf_settle_failure PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30 ENVIRONMENT "APS5_PIN_WAIT_MS=3000;APS5_WRITE_WATCH_IMPORTS=probe")
+    endif()
+    add_test(NAME agc_import_probe_device_lost COMMAND agc_driver_recorder_tests --import-probe-device-lost-only)
+    set_tests_properties(agc_import_probe_device_lost PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30 ENVIRONMENT "APS5_PIN_WAIT_MS=3000;APS5_WRITE_WATCH_IMPORTS=probe")
+    if(WIN32)
+        set_tests_properties(agc_import_probe_device_lost PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test(NAME agc_idle_publish_wait COMMAND agc_driver_recorder_tests --idle-publish-wait-only)
     set_tests_properties(agc_idle_publish_wait PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30 ENVIRONMENT "APS5_PIN_WAIT_MS=3000;APS5_WRITE_WATCH_IMPORTS=watch")
