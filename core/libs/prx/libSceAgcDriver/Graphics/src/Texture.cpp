@@ -660,7 +660,8 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
         const VkImageAspectFlags aspect = depthCompare || nativeDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
         const VkImageAspectFlags barrierAspect = nativeDepth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : aspect;
         const bool unpackDepthStencil = !depthCompare && IsUnpackedDepthStencilFormat(descriptor.format);
-        const bool depthToFloat = depthCompare && IsUnpackedDepthStencilFormat(descriptor.format) && colorFormat == VK_FORMAT_R32_SFLOAT;
+        const bool depth32Extract = depthCompare && descriptor.format == 146u;
+        const bool depthToFloat = depthCompare && descriptor.format == 141u && colorFormat == VK_FORMAT_R32_SFLOAT;
         if (IsBlockCompressed(descriptor.format)) {
             Require(decodeBc1 || context.textureCompressionBC, "device does not support BC compressed textures");
         }
@@ -722,7 +723,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
             else uploaded.push_back({layer, static_cast<std::uint64_t>(packed - packedSlabs->begin()) * slabBytes, uploaded.size() * sliceLinearBytes});
         }
         const auto linearBytes = sliceLinearBytes * uploaded.size();
-        const std::uint64_t copyScale = decodeBc1 ? 8u : unpackDepthStencil ? 2u : 1u;
+        const std::uint64_t copyScale = decodeBc1 ? 8u : unpackDepthStencil && BytesPerElement(descriptor.format) == 4u ? 2u : 1u;
         Require(std::max(sliceLinearBytes, linearBytes) <= std::numeric_limits<std::size_t>::max() / copyScale, "sampled texture upload buffer size overflows");
 
         const bool depth1D = depthCompare && (descriptor.dimension == TextureDimension::k1D || descriptor.dimension == TextureDimension::k1DArray);
@@ -911,9 +912,8 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
                     detiler.Dispatch(commands, descriptor.tileMode, elementBytes, tiled->Handle(), packedSlabs.has_value() ? slot.tiledOffset + mip.tiledOffset : geometry.GuestOffset(slot.layer, mip), linear->Handle(), slot.linearOffset + mip.linearOffset, mip, false, slot.layer, geometry.thick, {.pipeBankXor = descriptor.pipeBankXor});
                 }
             }
-            const bool depth32Extract = descriptor.format == 146u;
             if (!uploaded.empty() && (IsRepackedTextureFormat(descriptor.format) || depthToFloat || depth32Extract || unpackDepthStencil)) {
-                const auto repack = depth32Extract ? TextureRepack::Depth32Stride : unpackDepthStencil ? TextureRepack::DepthStencilToFloat : depthToFloat ? TextureRepack::DepthToFloat : TextureRepackFor(descriptor.format);
+                const auto repack = depth32Extract ? TextureRepack::Depth32Stride : unpackDepthStencil ? DepthStencilUnpackFor(descriptor.format) : depthToFloat ? TextureRepack::DepthToFloat : TextureRepackFor(descriptor.format);
                 if ((depth32Extract || unpackDepthStencil) && repacked == nullptr) repacked = recorder != nullptr ? recorder->UploadScratchBuffer(Recorder::UploadScratch::Repack, static_cast<std::size_t>(linearBytes * copyScale)) : std::make_shared<DeviceBuffer>(context, static_cast<std::size_t>(linearBytes * copyScale), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
                 RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
                 for (const auto& slot : uploaded) {
@@ -1058,7 +1058,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
                     char name[64];
                     std::snprintf(name, sizeof(name), "texture_%llx_%d.raw", static_cast<unsigned long long>(descriptor.baseAddress), count++);
                     if (std::FILE* file = std::fopen(name, "wb")) {
-                        const auto dumpFormat = decodeBc1 ? VK_FORMAT_BC1_RGBA_UNORM_BLOCK : unpackDepthStencil ? VK_FORMAT_D24_UNORM_S8_UINT : vkFormat;
+                        const auto dumpFormat = decodeBc1 ? VK_FORMAT_BC1_RGBA_UNORM_BLOCK : unpackDepthStencil ? ResolveTextureFormat(descriptor.format) : vkFormat;
                         const auto& mip = mips[firstLevel + firstUploaded];
                         const std::uint32_t header[3] = {mip.pitchBytes / static_cast<std::uint32_t>(elementBytes), mip.height, static_cast<std::uint32_t>(dumpFormat)};
                         std::fwrite(header, sizeof(header), 1, file);
