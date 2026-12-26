@@ -523,7 +523,7 @@ def diff_file_functions(diff):
             path = None
             in_hunk = False
         elif line.startswith(("--- ", "+++ ")) and not in_hunk:
-            candidate = unquote_path(line[4:])
+            candidate = diff_header_path(line[4:])
             if candidate != "/dev/null":
                 path = candidate[2:] if candidate.startswith(("a/", "b/")) else candidate
         elif line.startswith("@@"):
@@ -547,6 +547,20 @@ def unquote_path(path):
     return path
 
 
+def diff_header_path(path):
+    if path.startswith('"'):
+        escaped = False
+        for index, character in enumerate(path[1:], 1):
+            if character == '"' and not escaped:
+                return unquote_path(path[:index + 1])
+            if character == "\\" and not escaped:
+                escaped = True
+            else:
+                escaped = False
+        return unquote_path(path)
+    return unquote_path(path.split("\t", 1)[0])
+
+
 def changed_hunks(diff, prefix):
     files, hunks, current, path = [], [], [], None
     in_hunk = False
@@ -566,7 +580,7 @@ def changed_hunks(diff, prefix):
             current = []
             in_hunk = True
         elif not in_hunk and line.startswith("--- " if prefix == "-" else "+++ "):
-            path = unquote_path(line[4:])
+            path = diff_header_path(line[4:])
             if path == "/dev/null":
                 path = None
             elif path.startswith(("a/", "b/")):
