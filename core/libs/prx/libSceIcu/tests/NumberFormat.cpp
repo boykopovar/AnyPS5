@@ -7,6 +7,7 @@
 #include <exception>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 
 namespace UnumClone {
@@ -415,13 +416,18 @@ static_assert(std::is_same_v<decltype(&unum_setTextAttribute_nid_postfix),
 
 void Run() {
     std::int32_t status = 0;
-    Require(unum_open_nid_postfix(1, nullptr, -1, "en", nullptr, &status) == nullptr);
-    Require(status == 2);
+    auto* decimal = unum_open_nid_postfix(1, nullptr, -1, "en", nullptr, &status);
+    Require(decimal != nullptr && status <= 0);
+    unum_close_nid_postfix(decimal);
 
     status = 0;
     const char16_t pat[] = u"00.00";
-    Require(unum_open_nid_postfix(0, pat, -1, "en_US", nullptr, &status) == nullptr);
-    Require(status == 2);
+    auto* pattern = unum_open_nid_postfix(0, pat, -1, "en_US", nullptr, &status);
+    Require(pattern != nullptr && status <= 0);
+    char16_t text[8]{};
+    Require(unum_formatDouble_nid_postfix(pattern, 1.5, text, 8, nullptr, &status) == 5 && status <= 0);
+    Require(std::u16string_view(text) == u"01.50");
+    unum_close_nid_postfix(pattern);
 
 #ifdef _WIN32
     status = 0;
