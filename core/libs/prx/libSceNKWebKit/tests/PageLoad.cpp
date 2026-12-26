@@ -2763,6 +2763,40 @@ void TestGoingToItems() {
     }
 }
 
+void TestScales() {
+    for (const auto version : {0x05000000u, 0x08000000u, 0x09000000u}) {
+        const ProgramOf program(version);
+        const double kept = version == 0x05000000u ? 2.0 : 1.0;
+        Scene scene("scale of a page of the same address");
+        ListenToAlternateNavigation(scene);
+        const auto scaleAfter = [&scene](const std::function<void()>& load) {
+            WKViewSetPageScaleFactor(scene.view, 2.0);
+            load();
+            scene.Turn();
+            return WKPageGetScaleFactor(scene.page);
+        };
+        Require(scaleAfter([&] { LoadAlternate(scene, "", "https://example.test/1", "https://example.test/x"); }) == 1.0);
+        Require(scaleAfter([&] { LoadAlternate(scene, "", "https://example.test/x", "https://example.test/y"); }) == kept);
+        scene.ListenToNavigation();
+        Require(scaleAfter([&] { scene.Load("", "https://example.test/x"); }) == kept);
+        Require(scaleAfter([&] { scene.Load("", "https://example.test/1"); }) == 1.0);
+
+        WKViewSetPageScaleFactor(scene.view, 2.0);
+        WKViewSetViewScaleFactor(scene.view, 3.0);
+        WKPageTerminate(scene.page);
+        const bool hides = version == 0x05000000u;
+        Require(WKViewGetPageScaleFactor(scene.view) == (hides ? 1.0 : 2.0) && WKViewGetViewScaleFactor(scene.view) == (hides ? 1.0 : 3.0));
+        Require(WKPageGetScaleFactor(scene.page) == 2.0);
+    }
+    const ProgramOf program(0x05000000);
+    ItemScene scene("scale of an alternate page for the item of the question");
+    WKViewSetPageScaleFactor(scene.view, 2.0);
+    scene.Answer([](Scene& at) { LoadAlternate(at, "", "https://example.test/2", "https://example.test/x"); });
+    WKPageGoBack(scene.page);
+    scene.Turn();
+    Require(ListText(scene.page) == "0/1 forward 'H/x' '' 'H/x'" && WKPageGetScaleFactor(scene.page) == 2.0);
+}
+
 void TestProcessSwapSites() {
     enum Swap : unsigned { Never = 0, In610 = 1, In613 = 2, In616 = 4, Since613 = In613 | In616, Always = In610 | Since613 };
     struct Case {
@@ -3509,6 +3543,7 @@ int main() {
     TestStateCallbacks();
     TestProcesses();
     TestGoingToItems();
+    TestScales();
     TestProcessSwapPreference();
     TestProcessSwapSites();
     TestProcessSwapAfterTwoSites();

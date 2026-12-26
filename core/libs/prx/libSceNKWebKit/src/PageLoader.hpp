@@ -169,6 +169,7 @@ public:
     std::vector<Page*> RelatedPages() const;
     std::int32_t ProcessIdentifier() const;
     Object& Context() const;
+    bool HidesScales() const;
 
     void SetStateClient(const WKPageStateClientV0& client) { pageLoadState.SetClient(client); }
     void SetNavigationClient(const WKPageNavigationClientV3& client) { navigationClient = client; }
