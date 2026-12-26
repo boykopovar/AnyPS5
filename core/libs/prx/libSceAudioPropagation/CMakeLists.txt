@@ -16,4 +16,9 @@ if(BUILD_TESTING)
         set_tests_properties(guest_audio_propagation PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioPropagation>")
     endif()
+
+    add_test_executable(audio_propagation_delay_dsp_tests ${LIBS_INCLUDE_DIR}/tests/AudioPropagationDelayDsp.cpp)
+    target_include_directories(audio_propagation_delay_dsp_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    configure_host_test_executable(audio_propagation_delay_dsp_tests)
+    add_test(NAME audio_propagation_delay_dsp COMMAND audio_propagation_delay_dsp_tests)
 endif()
