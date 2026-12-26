@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#ifdef APS5_AGC_ALLOCATION_COUNT
 namespace AgcDriver {
 
 struct VulkanDeviceTestAccess {
@@ -211,6 +212,7 @@ void LayerCopyCase(AgcDriver::VulkanDevice& device, Context context, std::uint8_
 }
 
 }
+#endif
 
 int main() {
 #ifndef APS5_AGC_ALLOCATION_COUNT
