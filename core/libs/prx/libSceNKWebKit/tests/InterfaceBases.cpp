@@ -3,6 +3,7 @@
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfSystemExports.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/Api.hpp"
 
@@ -155,21 +156,34 @@ static void TestHeapAnalyzer() {
     Require(guestAllocations.empty());
 }
 
-static void TestFunctionDispatcher() {
+static const void* const* ConstructFunctionDispatcher(std::uint32_t refCount) {
     RefCountedInterfaceBase dispatcher{nullptr, 7};
-    _ZN3WTF18FunctionDispatcherC2Ev(&dispatcher);
-    Require(dispatcher.refCount == 1);
+    _ZN3WTF18FunctionDispatcherC2Ev(reinterpret_cast<InterfaceBase*>(&dispatcher));
+    Require(dispatcher.refCount == refCount);
     const auto* vtable = dispatcher.vptr;
     Require(vtable == NKWebKit::InterfaceAbi::FunctionDispatcherVtable());
     RequireHeader(vtable);
     Require(IsPureVirtual(vtable[2]));
+    SlotAt(vtable, 0)(&dispatcher);
+    return vtable;
+}
 
-    auto* heap = static_cast<RefCountedInterfaceBase*>(_ZN3WTF10fastMallocEm(sizeof(RefCountedInterfaceBase)));
-    _ZN3WTF18FunctionDispatcherC2Ev(heap);
-    SlotAt(vtable, 0)(heap);
-    SlotAt(vtable, 1)(heap);
-    RequireFreesFastMemory(SlotAt(vtable, 1));
-    RequireFreesFastMemory([](void* object) APS5_VABI { _ZN3WTF18FunctionDispatcherD0Ev(static_cast<RefCountedInterfaceBase*>(object)); });
+static void TestFunctionDispatcher() {
+    const auto destroy = [](void* object) APS5_VABI { _ZN3WTF18FunctionDispatcherD0Ev(static_cast<InterfaceBase*>(object)); };
+    for (const std::uint32_t version : {std::uint32_t{0}, ProgramSdk::Sdk300, ProgramSdk::Sdk800}) {
+        ProgramSdk::Use(version);
+        const auto* vtable = ConstructFunctionDispatcher(1);
+        if (version == ProgramSdk::Sdk300) continue;
+        RequireFreesFastMemory(SlotAt(vtable, 1));
+        RequireFreesFastMemory(destroy);
+    }
+    ProgramSdk::Use(ProgramSdk::Sdk900);
+    const auto* vtable = ConstructFunctionDispatcher(7);
+    SlotAt(vtable, 1)(_Znwm_nid_postfix(sizeof(InterfaceBase)));
+    Require(guestAllocations.empty());
+    destroy(_Znwm_nid_postfix(sizeof(InterfaceBase)));
+    Require(guestAllocations.empty());
+    ProgramSdk::Use(0);
 }
 
 static void TestMediaRecorderProvider() {
@@ -237,6 +251,7 @@ int main() {
         reinterpret_cast<void*>(&Calloc_nid_no_patch), reinterpret_cast<void*>(&Reallocate_nid_no_patch),
         reinterpret_cast<void*>(&Align_nid_no_patch), reinterpret_cast<void*>(&Realign_nid_no_patch), reinterpret_cast<void*>(&PosixAlign_nid_no_patch)};
     ApplicationHeapRegister_nid_no_patch(api);
+    ProgramSdk::Install();
     TestBlobRegistry();
     TestDatabaseProvider();
     TestHeapAnalyzer();

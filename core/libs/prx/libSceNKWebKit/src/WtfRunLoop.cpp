@@ -54,6 +54,7 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfRunLoopExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfThreadFlagsExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/WtfLocking.hpp"
 #include "prx/libSceNKWebKit/src/WtfThreadSafeRefCounted.hpp"
 #include "prx/libc/include/Api.hpp"
@@ -384,62 +385,95 @@ const TimerVtableStorage timerBaseVtable = {
     },
 };
 
+template<typename TTimer>
 void DestroyDispatchTimer(TimerBase* self) {
-    { const CallableReference function(std::exchange(reinterpret_cast<DispatchTimer*>(self)->function, nullptr)); }
+    { const CallableReference function(std::exchange(reinterpret_cast<TTimer*>(self)->function, nullptr)); }
     DestroyTimer(self, "WTF::RunLoop::DispatchTimer::~DispatchTimer");
 }
 
+template<typename TTimer>
 void APS5_VABI CompleteDispatchTimerDestructor_nid_no_patch(TimerBase* self) {
-    DestroyDispatchTimer(self);
+    DestroyDispatchTimer<TTimer>(self);
 }
 
+template<typename TTimer>
 void APS5_VABI DeletingDispatchTimerDestructor_nid_no_patch(TimerBase* self) {
-    DestroyDispatchTimer(self);
+    DestroyDispatchTimer<TTimer>(self);
     _ZN3WTF8fastFreeEPv(self);
 }
 
+template<typename TTimer>
 void APS5_VABI FireDispatchTimer_nid_no_patch(TimerBase* self) {
-    VoidCallableWrapper* function = reinterpret_cast<DispatchTimer*>(self)->function;
+    VoidCallableWrapper* function = reinterpret_cast<TTimer*>(self)->function;
     function->vtable->call(function);
 }
 
+template<typename TTimer>
 const TimerVtableStorage dispatchTimerVtable = {
     0,
     nullptr,
     {
-        &CompleteDispatchTimerDestructor_nid_no_patch,
-        &DeletingDispatchTimerDestructor_nid_no_patch,
-        &FireDispatchTimer_nid_no_patch,
+        &CompleteDispatchTimerDestructor_nid_no_patch<TTimer>,
+        &DeletingDispatchTimerDestructor_nid_no_patch<TTimer>,
+        &FireDispatchTimer_nid_no_patch<TTimer>,
     },
 };
 
-struct DelayedCall : VoidCallableWrapper {
-    DelayedCall(const VoidCallableWrapperVtable& table, TimerBase* target, VoidCallableWrapper* callable) : VoidCallableWrapper{&table}, timer(target), function(callable) {}
+void FinishDispatchTimer(DispatchTimer& timer) {
+    timer.base.vtable->deletingDestructor(&timer.base);
+}
 
-    TimerBase* timer;
+void FinishDispatchTimer(SharedDispatchTimer& timer) {
+    _ZN3WTF7RunLoop9TimerBase4stopEv(&timer.base);
+    if (DropReference(timer)) timer.base.vtable->deletingDestructor(&timer.base);
+}
+
+template<typename TTimer>
+struct DelayedCall : VoidCallableWrapper {
+    DelayedCall(const VoidCallableWrapperVtable& table, TTimer* target, VoidCallableWrapper* callable) : VoidCallableWrapper{&table}, timer(target), function(callable) {}
+
+    TTimer* timer;
     CallableReference function;
 };
 
+template<typename TTimer>
 void APS5_VABI CompleteDelayedCallDestructor_nid_no_patch(VoidCallableWrapper* self) {
-    static_cast<DelayedCall*>(self)->~DelayedCall();
+    static_cast<DelayedCall<TTimer>*>(self)->~DelayedCall();
 }
 
+template<typename TTimer>
 void APS5_VABI DeletingDelayedCallDestructor_nid_no_patch(VoidCallableWrapper* self) {
-    static_cast<DelayedCall*>(self)->~DelayedCall();
+    static_cast<DelayedCall<TTimer>*>(self)->~DelayedCall();
     _ZN3WTF8fastFreeEPv(self);
 }
 
+template<typename TTimer>
 void APS5_VABI RunDelayedCall_nid_no_patch(VoidCallableWrapper* self) {
-    const auto& call = *static_cast<DelayedCall*>(self);
+    auto& call = *static_cast<DelayedCall<TTimer>*>(self);
+    TTimer& timer = Checked(std::exchange(call.timer, nullptr), "WTF::RunLoop::DispatchTimer::fired");
     call.function.Call();
-    call.timer->vtable->deletingDestructor(call.timer);
+    FinishDispatchTimer(timer);
 }
 
+template<typename TTimer>
 const VoidCallableWrapperVtable delayedCallVtable = {
-    &CompleteDelayedCallDestructor_nid_no_patch,
-    &DeletingDelayedCallDestructor_nid_no_patch,
-    &RunDelayedCall_nid_no_patch,
+    &CompleteDelayedCallDestructor_nid_no_patch<TTimer>,
+    &DeletingDelayedCallDestructor_nid_no_patch<TTimer>,
+    &RunDelayedCall_nid_no_patch<TTimer>,
 };
+
+template<typename TTimer>
+TTimer* DispatchAfter(RunLoop* target, double delay, VoidFunction* function, const char* caller) {
+    RunLoop& loop = Checked(target, caller);
+    VoidCallableWrapper* callable = TakeCallable(function, caller);
+    auto* timer = new (_ZN3WTF10fastMallocEm(sizeof(TTimer))) TTimer{};
+    _ZN3WTF7RunLoop9TimerBaseC2ERS0_(&timer->base, &loop);
+    timer->base.vtable = &dispatchTimerVtable<TTimer>.dispatch;
+    timer->function = new (_ZN3WTF10fastMallocEm(sizeof(DelayedCall<TTimer>))) DelayedCall<TTimer>(delayedCallVtable<TTimer>, timer, callable);
+    if constexpr (requires { timer->refCount; }) timer->refCount = 2;
+    _ZN3WTF7RunLoop9TimerBase5startENS_7SecondsEb(&timer->base, std::max(delay, 0.0), false);
+    return timer;
+}
 
 }  // namespace
 
@@ -482,14 +516,14 @@ void APS5_VABI _ZN3WTF7RunLoop8dispatchEONS_8FunctionIFvvEEE(RunLoop* self, Void
     if (needsWakeUp) WakeUp(loop);
 }
 
-void APS5_VABI _ZN3WTF7RunLoop13dispatchAfterENS_7SecondsEONS_8FunctionIFvvEEE(RunLoop* self, double delay, VoidFunction* function) {
-    RunLoop& loop = Checked(self, __func__);
-    VoidCallableWrapper* callable = TakeCallable(function, __func__);
-    auto* timer = new (_ZN3WTF10fastMallocEm(sizeof(DispatchTimer))) DispatchTimer{};
-    _ZN3WTF7RunLoop9TimerBaseC2ERS0_(&timer->base, &loop);
-    timer->base.vtable = &dispatchTimerVtable.dispatch;
-    timer->function = new (_ZN3WTF10fastMallocEm(sizeof(DelayedCall))) DelayedCall(delayedCallVtable, &timer->base, callable);
-    _ZN3WTF7RunLoop9TimerBase5startENS_7SecondsEb(&timer->base, std::max(delay, 0.0), false);
+void* APS5_VABI _ZN3WTF7RunLoop13dispatchAfterENS_7SecondsEONS_8FunctionIFvvEEE(void* resultOrSelf, double delay, void* selfOrFunction, VoidFunction* functionAfterSelf) {
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616) {
+        auto& result = Checked(static_cast<SharedDispatchTimer**>(resultOrSelf), __func__);
+        result = DispatchAfter<SharedDispatchTimer>(static_cast<RunLoop*>(selfOrFunction), delay, functionAfterSelf, __func__);
+    } else {
+        DispatchAfter<DispatchTimer>(static_cast<RunLoop*>(resultOrSelf), delay, static_cast<VoidFunction*>(selfOrFunction), __func__);
+    }
+    return resultOrSelf;
 }
 
 void APS5_VABI _ZN3WTF7RunLoop38suspendFunctionDispatchForCurrentCycleEv(RunLoop* self) {

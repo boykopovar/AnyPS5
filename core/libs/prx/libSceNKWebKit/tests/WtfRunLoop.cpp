@@ -4,6 +4,7 @@
 #include "prx/libSceNKWebKit/include/WtfThreadFlagsExports.hpp"
 #include "prx/libSceNKWebKit/src/WtfLocking.hpp"
 #include "prx/libSceNKWebKit/src/WtfThreadSafeRefCounted.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <algorithm>
@@ -369,8 +370,56 @@ void TestTimersOfOneRound() {
 
 void DispatchAfter(RunLoop& loop, double delay, std::function<void()> body) {
     VoidFunction function = Function(std::move(body));
-    _ZN3WTF7RunLoop13dispatchAfterENS_7SecondsEONS_8FunctionIFvvEEE(&loop, delay, &function);
+    _ZN3WTF7RunLoop13dispatchAfterENS_7SecondsEONS_8FunctionIFvvEEE(&loop, delay, &function, nullptr);
     Require(!function.callableWrapper);
+}
+
+SharedDispatchTimer* SharedDispatchAfter(RunLoop& loop, double delay, std::function<void()> body) {
+    VoidFunction function = Function(std::move(body));
+    SharedDispatchTimer* timer = nullptr;
+    Require(_ZN3WTF7RunLoop13dispatchAfterENS_7SecondsEONS_8FunctionIFvvEEE(&timer, delay, &loop, &function) == &timer);
+    Require(!function.callableWrapper && timer->base.runLoop == &loop);
+    return timer;
+}
+
+void Release(SharedDispatchTimer* timer) {
+    if (--timer->refCount == 0) timer->base.vtable->deletingDestructor(&timer->base);
+}
+
+void TestSharedDispatchAfter() {
+    RunLoop& loop = Current();
+    std::string order;
+    SharedDispatchTimer* timer = SharedDispatchAfter(loop, 0, [&] {
+        Require(timer->refCount == 2 && liveCallables == 1);
+        order += 'x';
+    });
+    Require(timer->refCount == 2 && loop.refCount == 2 && loop.schedules.size == 1 && _ZNK3WTF7RunLoop9TimerBase8isActiveEv(&timer->base));
+    Cycle();
+    Require(order == "x" && timer->refCount == 1 && liveCallables == 1 && loop.refCount == 2 && loop.schedules.size == 0);
+    Require(!_ZNK3WTF7RunLoop9TimerBase8isActiveEv(&timer->base));
+    Release(timer);
+    Require(liveCallables == 0 && loop.refCount == 1);
+
+    Release(SharedDispatchAfter(loop, 0, [&] { order += 'y'; }));
+    Require(liveCallables == 1 && loop.refCount == 2);
+    Cycle();
+    Require(order == "xy" && liveCallables == 0 && loop.refCount == 1);
+
+    timer = SharedDispatchAfter(loop, 0, [&] {
+        order += 'z';
+        _ZN3WTF7RunLoop9TimerBase5startENS_7SecondsEb(&timer->base, 0, false);
+    });
+    Cycle();
+    Require(order == "xyz" && loop.schedules.size == 0);
+    Cycle();
+    Require(order == "xyz" && timer->refCount == 1);
+    Release(timer);
+
+    timer = SharedDispatchAfter(loop, 100, [&] { order += '!'; });
+    _ZN3WTF7RunLoop9TimerBase4stopEv(&timer->base);
+    Require(timer->refCount == 2 && loop.schedules.size == 0);
+    timer->base.vtable->deletingDestructor(&timer->base);
+    Require(order == "xyz" && liveCallables == 0 && loop.refCount == 1);
 }
 
 void TestDispatchAfter() {
@@ -746,8 +795,15 @@ void TestRefusals() {
     VoidFunction empty{nullptr};
     Require(Faults([&] { _ZN3WTF7RunLoop8dispatchEONS_8FunctionIFvvEEE(&loop, &empty); }));
     Require(Faults([&] { _ZN3WTF7RunLoop8dispatchEONS_8FunctionIFvvEEE(nullptr, &empty); }));
-    Require(Faults([&] { _ZN3WTF7RunLoop13dispatchAfterENS_7SecondsEONS_8FunctionIFvvEEE(&loop, 0, &empty); }));
-    Require(Faults([&] { _ZN3WTF7RunLoop13dispatchAfterENS_7SecondsEONS_8FunctionIFvvEEE(nullptr, 0, &empty); }));
+    Require(Faults([&] { _ZN3WTF7RunLoop13dispatchAfterENS_7SecondsEONS_8FunctionIFvvEEE(&loop, 0, &empty, nullptr); }));
+    Require(Faults([&] { _ZN3WTF7RunLoop13dispatchAfterENS_7SecondsEONS_8FunctionIFvvEEE(nullptr, 0, &empty, nullptr); }));
+    ProgramSdk::Use(ProgramSdk::Sdk900);
+    SharedDispatchTimer* timer = nullptr;
+    Require(Faults([&] { _ZN3WTF7RunLoop13dispatchAfterENS_7SecondsEONS_8FunctionIFvvEEE(&timer, 0, &loop, &empty); }));
+    Require(Faults([&] { _ZN3WTF7RunLoop13dispatchAfterENS_7SecondsEONS_8FunctionIFvvEEE(&timer, 0, nullptr, &empty); }));
+    Require(Faults([&] { _ZN3WTF7RunLoop13dispatchAfterENS_7SecondsEONS_8FunctionIFvvEEE(nullptr, 0, &loop, &empty); }));
+    Require(!timer);
+    ProgramSdk::Use(0);
     Require(Faults([] { _ZN3WTF7RunLoop4stopEv(nullptr); }));
     Require(Faults([] { _ZN3WTF7RunLoop9TimerBase4stopEv(nullptr); }));
     OnThread([] {
@@ -759,10 +815,17 @@ void TestRefusals() {
 }
 
 int main() {
+    ProgramSdk::Install();
     for (const auto& test : {TestFunctionsRunInOrder, TestRunUntilStopped, TestNestedLoops, TestNestedLoopsSleepWhileOlderFunctionsWait, TestSuspension, TestWakeUpCallback, TestTimers, TestTimersChangeWhileFiring, TestTimersOfOneRound, TestDispatchAfter, TestLayout, TestScheduleOrder, TestExceptionsLeaveTheLoop, TestExceptionsLeaveANestedLoop, TestThreadsDispatchUnderLoad, TestThreadsUseTimersUnderLoad}) {
         OnThread(test);
         Require(liveCallables == 0 && liveTimers == 0);
     }
+    ProgramSdk::Use(ProgramSdk::Sdk900);
+    OnThread(TestSharedDispatchAfter);
+    ProgramSdk::Use(ProgramSdk::Sdk300);
+    OnThread(TestDispatchAfter);
+    ProgramSdk::Use(0);
+    Require(liveCallables == 0 && liveTimers == 0);
     TestThreadExitKeepsTheCurrentLoop();
     TestThreadExitDropsFunctions();
     TestStopFromAnotherThread();

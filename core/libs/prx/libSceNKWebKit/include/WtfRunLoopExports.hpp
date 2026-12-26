@@ -8,7 +8,7 @@ extern "C" {
 NKWebKit::WtfAbi::RunLoop* APS5_VABI _ZN3WTF7RunLoop7currentEv();
 NKWebKit::WtfAbi::RunLoop* APS5_VABI _ZN3WTF7RunLoop4mainEv();
 void APS5_VABI _ZN3WTF7RunLoop8dispatchEONS_8FunctionIFvvEEE(NKWebKit::WtfAbi::RunLoop* self, NKWebKit::WtfAbi::VoidFunction* function);
-void APS5_VABI _ZN3WTF7RunLoop13dispatchAfterENS_7SecondsEONS_8FunctionIFvvEEE(NKWebKit::WtfAbi::RunLoop* self, double delay, NKWebKit::WtfAbi::VoidFunction* function);
+void* APS5_VABI _ZN3WTF7RunLoop13dispatchAfterENS_7SecondsEONS_8FunctionIFvvEEE(void* resultOrSelf, double delay, void* selfOrFunction, NKWebKit::WtfAbi::VoidFunction* functionAfterSelf);
 void APS5_VABI _ZN3WTF7RunLoop38suspendFunctionDispatchForCurrentCycleEv(NKWebKit::WtfAbi::RunLoop* self);
 void APS5_VABI _ZN3WTF7RunLoop3runEv();
 NKWebKit::WtfAbi::RunLoopCycleResult APS5_VABI _ZN3WTF7RunLoop5cycleEj(unsigned mode);

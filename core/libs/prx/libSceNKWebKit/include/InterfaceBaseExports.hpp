@@ -36,8 +36,8 @@ void APS5_VABI _ZN7WebCore12BlobRegistryD0Ev(NKWebKit::InterfaceAbi::InterfaceBa
 void APS5_VABI _ZN7WebCore16DatabaseProviderC1Ev(NKWebKit::InterfaceAbi::RefCountedInterfaceBase* self);
 void APS5_VABI _ZN7WebCore16DatabaseProviderC2Ev(NKWebKit::InterfaceAbi::RefCountedInterfaceBase* self);
 void APS5_VABI _ZN7WebCore16DatabaseProviderD0Ev(NKWebKit::InterfaceAbi::RefCountedInterfaceBase* self);
-void APS5_VABI _ZN3WTF18FunctionDispatcherC2Ev(NKWebKit::InterfaceAbi::RefCountedInterfaceBase* self);
-void APS5_VABI _ZN3WTF18FunctionDispatcherD0Ev(NKWebKit::InterfaceAbi::RefCountedInterfaceBase* self);
+void APS5_VABI _ZN3WTF18FunctionDispatcherC2Ev(NKWebKit::InterfaceAbi::InterfaceBase* self);
+void APS5_VABI _ZN3WTF18FunctionDispatcherD0Ev(NKWebKit::InterfaceAbi::InterfaceBase* self);
 void APS5_VABI _ZN3JSC12HeapAnalyzerC2Ev(NKWebKit::InterfaceAbi::InterfaceBase* self);
 void APS5_VABI _ZN3JSC12HeapAnalyzerC2ERKS0_(NKWebKit::InterfaceAbi::InterfaceBase* self, const NKWebKit::InterfaceAbi::InterfaceBase* other);
 void APS5_VABI _ZN3JSC12HeapAnalyzerD0Ev(NKWebKit::InterfaceAbi::InterfaceBase* self);

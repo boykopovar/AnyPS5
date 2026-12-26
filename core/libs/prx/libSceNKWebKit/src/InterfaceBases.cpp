@@ -1,6 +1,7 @@
 #include "prx/libSceNKWebKit/include/InterfaceBaseExports.hpp"
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libc/include/Api.hpp"
 
 #include <cstddef>
@@ -52,7 +53,9 @@ const Vtable<13> BlobRegistryTable = {0, nullptr, {
 
 const Vtable<3> DatabaseProviderTable = {0, nullptr, {Slot(&EmptyDestructor), Slot(&FastDeletingDestructor), PureVirtual()}};
 
-const Vtable<3> FunctionDispatcherTable = {0, nullptr, {Slot(&EmptyDestructor), Slot(&FastDeletingDestructor), PureVirtual()}};
+const Vtable<3> RefCountedFunctionDispatcherTable = {0, nullptr, {Slot(&EmptyDestructor), Slot(&FastDeletingDestructor), PureVirtual()}};
+
+const Vtable<3> FunctionDispatcherTable = {0, nullptr, {Slot(&EmptyDestructor), Slot(&GlobalDeletingDestructor), PureVirtual()}};
 
 const Vtable<10> HeapAnalyzerTable = {0, nullptr, {
     Slot(&EmptyDestructor), Slot(&GlobalDeletingDestructor),
@@ -77,6 +80,10 @@ void ConstructRefCounted(RefCountedInterfaceBase* self, const void* const* vtabl
     object.refCount = 1;
 }
 
+bool IsFunctionDispatcherRefCounted() {
+    return NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V616;
+}
+
 void ConstructDatabaseProvider(RefCountedInterfaceBase* self) {
     ConstructRefCounted(self, DatabaseProviderTable.slots, "WebCore::DatabaseProvider::DatabaseProvider");
 }
@@ -94,7 +101,7 @@ const void* const* DatabaseProviderVtable() {
 }
 
 const void* const* FunctionDispatcherVtable() {
-    return FunctionDispatcherTable.slots;
+    return IsFunctionDispatcherRefCounted() ? RefCountedFunctionDispatcherTable.slots : FunctionDispatcherTable.slots;
 }
 
 const void* const* HeapAnalyzerVtable() {
@@ -137,12 +144,14 @@ void APS5_VABI _ZN7WebCore16DatabaseProviderD0Ev(RefCountedInterfaceBase* self) 
     FastDeletingDestructor(reinterpret_cast<InterfaceBase*>(self));
 }
 
-void APS5_VABI _ZN3WTF18FunctionDispatcherC2Ev(RefCountedInterfaceBase* self) {
-    ConstructRefCounted(self, FunctionDispatcherTable.slots, __func__);
+void APS5_VABI _ZN3WTF18FunctionDispatcherC2Ev(InterfaceBase* self) {
+    if (IsFunctionDispatcherRefCounted()) ConstructRefCounted(reinterpret_cast<RefCountedInterfaceBase*>(self), RefCountedFunctionDispatcherTable.slots, __func__);
+    else Install(self, FunctionDispatcherTable.slots, __func__);
 }
 
-void APS5_VABI _ZN3WTF18FunctionDispatcherD0Ev(RefCountedInterfaceBase* self) {
-    FastDeletingDestructor(reinterpret_cast<InterfaceBase*>(self));
+void APS5_VABI _ZN3WTF18FunctionDispatcherD0Ev(InterfaceBase* self) {
+    if (IsFunctionDispatcherRefCounted()) FastDeletingDestructor(self);
+    else GlobalDeletingDestructor(self);
 }
 
 void APS5_VABI _ZN3JSC12HeapAnalyzerC2Ev(InterfaceBase* self) {

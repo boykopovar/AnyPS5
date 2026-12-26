@@ -96,6 +96,12 @@ struct DispatchTimer {
     VoidCallableWrapper* function;
 };
 
+struct SharedDispatchTimer {
+    TimerBase base;
+    std::uint32_t refCount;
+    VoidCallableWrapper* function;
+};
+
 void InitializeMainRunLoop();
 bool IsMainRunLoop();
 void WakeUpRunLoop(RunLoop& loop);
@@ -126,5 +132,8 @@ static_assert(offsetof(TimerBase, runLoop) == 8);
 static_assert(offsetof(TimerBase, scheduledTask) == 16);
 static_assert(sizeof(DispatchTimer) == 32);
 static_assert(offsetof(DispatchTimer, function) == 24);
+static_assert(sizeof(SharedDispatchTimer) == 40);
+static_assert(offsetof(SharedDispatchTimer, refCount) == 24);
+static_assert(offsetof(SharedDispatchTimer, function) == 32);
 
 }  // namespace NKWebKit::WtfAbi
