@@ -20,6 +20,12 @@ constexpr const char* outputs[] = {"Main speakers", "USB headset"};
 const char* defaultName = outputs[0];
 std::string openedName;
 SDL_AudioDeviceID device = 0;
+constexpr SDL_AudioDeviceID padTestDevice = 99;
+int padQueueWrites = 0;
+int failPadQueueWrite = 0;
+Uint32 padQueuedBytes = 0;
+int padDeviceCloses = 0;
+int padQueueClears = 0;
 bool unplugged = false;
 int opened = 0;
 int closed = 0;
@@ -239,6 +245,65 @@ void CheckLongQueueFillsToItsDepth(bool advanced) {
     Require(result == SCE_AUDIO_OUT2_ERROR_QUEUE_FULL && level == 16 && available == 0, "a queue longer than 250 ms did not fill to its depth");
     Require(sceAudioOut2ContextDestroy(context) == 0, "the context with a long queue was not destroyed");
 }
+
+void CheckPadQueueFailure(int failedWrite) {
+    AudioOut2ContextParam params{};
+    Require(sceAudioOut2ContextResetParam(&params) == 0, "pad queue failure context parameters were not reset");
+    params.queue_depth = 4;
+    AudioOut2ContextHandle context = 0;
+    Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &context) == 0, "pad queue failure context was not created");
+    AudioOut2PortParam portParams{};
+    portParams.port_type = AUDIO_OUT2_PORT_TYPE_PAD_SPEAKER;
+    portParams.data_format = 2u << 8;
+    portParams.sampling_freq = AUDIO_OUT2_SAMPLE_RATE;
+    AudioOut2PortHandle port = 0;
+    Require(sceAudioOut2PortCreate(context, &portParams, &port) == 0, "pad speaker port was not created");
+    std::array<float, 512> samples{};
+    samples.fill(0.25f);
+    const void* data = samples.data();
+    const AudioOut2Attribute attribute{0, 0, &data, sizeof(data)};
+    Require(sceAudioOut2PortSetAttributes(port, &attribute, 1) == 0, "pad speaker samples were not set");
+
+    auto& state = *reinterpret_cast<AudioOut2Context*>(context);
+    {
+        std::lock_guard lock(state.lock);
+        state.padDevice = padTestDevice;
+        state.hasPadDevice.store(true, std::memory_order_release);
+        state.padLayout = AudioOut2PadLayoutForDriver("wasapi");
+        state.advancedMode = true;
+        state.advancedGrains.emplace_back();
+    }
+    padQueueWrites = 0;
+    failPadQueueWrite = failedWrite;
+    padQueuedBytes = failedWrite == 0 ? UINT32_MAX : 0;
+    padDeviceCloses = 0;
+    padQueueClears = 0;
+    Require(sceAudioOut2ContextPush(context, 0) == 0, "the rejected pad grain made its push fail");
+    if (failedWrite == 0) {
+        Require(padQueueWrites == 0 && !state.padQueueFailed, "backlog throttling was treated as a failed route");
+        {
+            std::lock_guard lock(state.lock);
+            state.advancedGrains.emplace_back();
+        }
+        Require(sceAudioOut2ContextPush(context, 0) == 0 && state.padDevice == padTestDevice && padDeviceCloses == 0,
+                "backlog throttling retired a healthy controller route");
+    } else {
+        Require(padQueueWrites == failedWrite && state.padQueueFailed, "the failed cushion or payload write was not recorded");
+
+        {
+            std::lock_guard lock(state.lock);
+            state.advancedGrains.emplace_back();
+        }
+        Require(sceAudioOut2ContextPush(context, 0) == 0, "the push after a rejected pad write failed");
+        Require(state.padDevice == 0 && padDeviceCloses == 1 && padQueueClears == 1,
+                "the rejected controller route was not retired exactly once");
+        Require(padQueueWrites == failedWrite && state.mix[0] != 0.0f,
+                "the next grain did not use the speaker fallback route");
+    }
+    Require(sceAudioOut2PortDestroy(port) == 0 && sceAudioOut2ContextDestroy(context) == 0,
+            "the pad queue failure fixture did not clean up");
+    failPadQueueWrite = 0;
+}
 }
 
 int InitializeSdlAudio_nid_no_patch() { return 0; }
@@ -276,13 +341,18 @@ extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int c
 }
 extern "C" void SDLCALL SDL_PauseAudioDevice(SDL_AudioDeviceID, int) {}
 extern "C" void SDLCALL SDL_CloseAudioDevice(SDL_AudioDeviceID id) {
+    if (id == padTestDevice) { ++padDeviceCloses; return; }
     Require(id == device, "the wrong output was closed");
     ++closed;
 }
-extern "C" SDL_AudioStatus SDLCALL SDL_GetAudioDeviceStatus(SDL_AudioDeviceID id) { return id == device && !unplugged ? SDL_AUDIO_PLAYING : SDL_AUDIO_STOPPED; }
-extern "C" Uint32 SDLCALL SDL_GetQueuedAudioSize(SDL_AudioDeviceID) { return 0; }
-extern "C" int SDLCALL SDL_QueueAudio(SDL_AudioDeviceID, const void*, Uint32) { return 0; }
-extern "C" void SDLCALL SDL_ClearQueuedAudio(SDL_AudioDeviceID) {}
+extern "C" SDL_AudioStatus SDLCALL SDL_GetAudioDeviceStatus(SDL_AudioDeviceID id) { return (id == device && !unplugged) || id == padTestDevice ? SDL_AUDIO_PLAYING : SDL_AUDIO_STOPPED; }
+extern "C" Uint32 SDLCALL SDL_GetQueuedAudioSize(SDL_AudioDeviceID id) { return id == padTestDevice ? padQueuedBytes : 0; }
+extern "C" int SDLCALL SDL_QueueAudio(SDL_AudioDeviceID id, const void*, Uint32) {
+    if (id != padTestDevice) return 0;
+    ++padQueueWrites;
+    return padQueueWrites == failPadQueueWrite ? -1 : 0;
+}
+extern "C" void SDLCALL SDL_ClearQueuedAudio(SDL_AudioDeviceID id) { if (id == padTestDevice) ++padQueueClears; }
 
 int main() {
     try {
@@ -335,6 +405,9 @@ int main() {
         CheckRequestedOutputRetriesItsFirstOpen();
         CheckLongQueueFillsToItsDepth(false);
         CheckLongQueueFillsToItsDepth(true);
+        CheckPadQueueFailure(0);
+        CheckPadQueueFailure(1);
+        CheckPadQueueFailure(2);
         std::puts("AudioOut2 default output tests passed");
         return 0;
     } catch (const std::exception& error) {

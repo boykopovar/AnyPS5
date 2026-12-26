@@ -264,11 +264,16 @@ static void ClosePadDevice(AudioOut2Context& context) {
         SDL_CloseAudioDevice(context.padDevice);
     }
     context.padDevice = 0;
+    context.padQueueFailed = false;
     context.hasPadDevice.store(false, std::memory_order_release);
 }
 
 static void UpdatePadDevice(AudioOut2Context& context, Clock::time_point now) {
-    if (context.padDevice != 0 && SDL_GetAudioDeviceStatus(context.padDevice) == SDL_AUDIO_STOPPED) {
+    if (context.padDevice != 0 && context.padQueueFailed) {
+        APS5_LOG_CHARS_OUT("AudioOut2: the controller sound card rejected queued audio; speaker audio falls back to the main mix, haptic audio uses the fallback route");
+        ClosePadDevice(context);
+        context.nextPadProbe = now + PAD_PROBE_INTERVAL;
+    } else if (context.padDevice != 0 && SDL_GetAudioDeviceStatus(context.padDevice) == SDL_AUDIO_STOPPED) {
         APS5_LOG_CHARS_OUT("AudioOut2: the controller sound card went away; speaker audio falls back to the main mix, haptic audio stays muted");
         ClosePadDevice(context);
         context.nextPadProbe = now + PAD_PROBE_INTERVAL;
@@ -279,6 +284,7 @@ static void UpdatePadDevice(AudioOut2Context& context, Clock::time_point now) {
 }
 
 static void QueuePadGrain(AudioOut2Context& context) {
+    if (context.padQueueFailed) return;
     AudioOut2WritePadFrames(context.padMix.data(), context.padLayout, context.padFrames.data(), context.grain, Pad::RumblePercent());
     const auto frameBytes = static_cast<std::uint32_t>(context.padLayout.channels * sizeof(float));
     const auto grainBytes = context.grain * frameBytes;
@@ -288,9 +294,12 @@ static void QueuePadGrain(AudioOut2Context& context) {
     if (queuedBytes > mainQueuedBytes + PAD_SLACK_GRAINS * grainBytes) return;
     if (queuedBytes == 0) {
         static const std::vector<float> silence(static_cast<std::size_t>(CUSHION_MS) * AUDIO_OUT2_SAMPLE_RATE / 1000 * AUDIO_OUT2_PAD_DEVICE_CHANNELS_MAX, 0.0f);
-        SDL_QueueAudio(context.padDevice, silence.data(), cushionBytes);
+        if (SDL_QueueAudio(context.padDevice, silence.data(), cushionBytes) < 0) {
+            context.padQueueFailed = true;
+            return;
+        }
     }
-    SDL_QueueAudio(context.padDevice, context.padFrames.data(), grainBytes);
+    if (SDL_QueueAudio(context.padDevice, context.padFrames.data(), grainBytes) < 0) context.padQueueFailed = true;
 }
 
 static void Render(AudioOut2Context& context, const AudioOut2Grain& grain) {
