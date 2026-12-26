@@ -13,6 +13,7 @@
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PipelineVariantTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GpuIndex.hpp"
 #include "BdaAbi.hpp"
 #include "SplitStateAbi.hpp"
@@ -700,8 +701,16 @@ private:
                     batch.swap(pending);
                 }
                 for (const auto& frame : batch) {
-                    if (frame.screenshot) std::fprintf(stderr, "[gpu] screenshot saved: %s\n", Screenshot::Write(GetAppTitleId_nid_postfix().value, frame.width, frame.height, frame.pixels, frame.format).string().c_str());
-                    else WriteFrameBmp(frame.index, frame.width, frame.height, frame.pixels);
+                    if (frame.screenshot) {
+                        try {
+                            const auto path = Screenshot::Write(GetAppTitleId_nid_postfix().value, frame.width, frame.height, frame.pixels, frame.format);
+                            std::fprintf(stderr, "[gpu] screenshot saved: %s\n", path.string().c_str());
+                        } catch (const Screenshot::WriteError& error) {
+                            std::fprintf(stderr, "[gpu] screenshot could not be saved: %s\n", error.what());
+                        }
+                    } else {
+                        WriteFrameBmp(frame.index, frame.width, frame.height, frame.pixels);
+                    }
                     std::lock_guard lock(mutex);
                     queuedBytes -= frame.pixels.size();
                     changed.notify_all();
@@ -3748,7 +3757,7 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
         const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
         const auto pushStages = Graphics::PushConstantStages(shaders);
         key = ComputePipelineKey::Of(shader, pushStages != 0);
-        if (shader.spirv.size() < 5 || shader.spirv[0] != 0x07230203u) {
+        if (shader.spirv.size() < 5 || shader.spirv.Magic() != 0x07230203u) {
             settle(true);
             return;
         }
@@ -3844,7 +3853,7 @@ bool VulkanDevice::AwaitComputePipelineAhead(const ShaderRecompiler::RecompileRe
 }
 
 VulkanDevice::PipelineAhead VulkanDevice::ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader) {
-    if (shader.spirv.size() < 5 || shader.spirv[0] != 0x07230203u) return PipelineAhead::Unavailable;
+    if (shader.spirv.size() < 5 || shader.spirv.Magic() != 0x07230203u) return PipelineAhead::Unavailable;
     const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
     const auto pushStages = Graphics::PushConstantStages(shaders);
     if (pushStages != 0 && state->properties.limits.maxPushConstantsSize < Graphics::ComputePushConstantBytes) return PipelineAhead::Unavailable;
@@ -6864,7 +6873,7 @@ VulkanDevice::PresyncStatistics VulkanDevice::PresyncCounts() {
 std::shared_ptr<PreparedDispatch> VulkanDevice::PrepareDispatch(const ShaderRecompiler::RecompileResult& shader, std::span<const Graphics::GuestMemorySnapshot> snapshots, std::uint64_t dispatchThreads, std::uint64_t programAddress, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear, const std::vector<ShaderRecompiler::RegisteredImageView>* registeredImageViews, std::optional<std::uint64_t> borderColorTable) {
     ShaderRecompiler::RuntimeAbi::RequireVersion(shader.runtimeAbiVersion);
     static const bool lockedBuild = std::getenv("APS5_LOCKED_BUILD") != nullptr;
-    if (lockedBuild || shader.spirv.size() < 5 || shader.spirv[0] != 0x07230203u) return nullptr;
+    if (lockedBuild || shader.spirv.size() < 5 || shader.spirv.Magic() != 0x07230203u) return nullptr;
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto start = std::chrono::steady_clock::now();
     const Graphics::CompiledShader compute{ShaderRecompiler::ShaderStage::Compute, &shader, 0, registeredImageViews};
@@ -7576,9 +7585,11 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
     objects->destroyModule = state->DeviceFunction<PFN_vkDestroyShaderModule>("vkDestroyShaderModule");
     objects->destroyLayout = state->DeviceFunction<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout");
     objects->destroyPipeline = state->DeviceFunction<PFN_vkDestroyPipeline>("vkDestroyPipeline");
-    objects->module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, shader.spirv.data(), shader.spirv.size() * sizeof(std::uint32_t), "vkCreateShaderModule");
+    const auto lease = shader.spirv.Words();
+    const std::span<const std::uint32_t> words = lease;
+    if (words.size() < 5 || words[0] != 0x07230203u) throw std::runtime_error("Vulkan compute pipeline: invalid SPIR-V");
+    objects->module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, words.data(), words.size_bytes(), "vkCreateShaderModule");
     objects->resourcesLayout = setLayout;
-    const auto words = shader.spirv.Words();
     for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u && (words[cursor] & 0xffffu) != spv::OpFunction; cursor += words[cursor] >> 16u) {
         if ((words[cursor] & 0xffffu) == spv::OpDecorate && (words[cursor] >> 16u) == 4u && cursor + 3u < words.size() && words[cursor + 2u] == spv::DecorationSpecId && words[cursor + 3u] == ShaderRecompiler::PipelineSpecialization::StorePages) objects->storePages = true;
     }
@@ -7617,6 +7628,16 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
         }
     }
     if (profile && shader.spirv.size() > 100000) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] creating a pipeline for %zu SPIR-V words (program 0x%llx)\n", shader.spirv.size(), static_cast<unsigned long long>(programAddress));
+    if (shader.preparedConstants != nullptr && programAddress != 0 && !state->probingFloatControls) {
+        static const std::size_t minimumWords = [] {
+            const char* text = std::getenv("APS5_TRACE_SPECIALIZATION_VARIANTS_WORDS");
+            const auto words = PipelineVariantTrace::MinimumWords(text);
+            if (!words) std::fprintf(stderr, "[specialization-variant] APS5_TRACE_SPECIALIZATION_VARIANTS_WORDS=%s is not a whole number of SPIR-V words, using %zu\n", text, PipelineVariantTrace::DefaultMinimumWords);
+            return words.value_or(PipelineVariantTrace::DefaultMinimumWords);
+        }();
+        static PipelineVariantTrace trace;
+        if (const auto line = trace.Next(programAddress, {shader.variantId, shader.spirv.size(), *shader.preparedConstants}, minimumWords); !line.empty()) std::fprintf(stderr, "[specialization-variant] %s\n", line.c_str());
+    }
     if (Graphics::PipelineBuildStartLogging()) Graphics::LogComputePipelineBuildStart(shader);
     if (!CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, objects->module, shader.spirv.size() * sizeof(std::uint32_t), objects->layout, pipelineFlags | (probe ? VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT : 0u), stageFlags, specialization.Info(), subgroupSize, &objects->pipeline, context.pipelineCacheSynchronization)) return nullptr;
     objects->destroyModule(objects->device, objects->module, nullptr);
@@ -7629,7 +7650,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
         if (buildingAhead) computePipelinesCreatedAhead.fetch_add(1, std::memory_order_relaxed);
     }
     Graphics::LogPipelineStatistics_nid_no_patch(context, objects->pipeline);
-    if (profile && shader.spirv.size() > 100000) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] created a pipeline for %zu SPIR-V words in %.0f ms (%s)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), ComputePipelineBuildDetails(programAddress, origin, DescribeSpirvShape(shader.spirv.Words())).c_str());
+    if (profile && shader.spirv.size() > 100000) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] created a pipeline for %zu SPIR-V words in %.0f ms (%s)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), ComputePipelineBuildDetails(programAddress, origin, DescribeSpirvShape(words)).c_str());
     return objects;
 }
 
@@ -7645,7 +7666,10 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     const bool reported = profile && shader.spirv.size() > 100000;
     const auto start = std::chrono::steady_clock::now();
     if (reported) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] creating a pipeline variant for %zu SPIR-V words (program 0x%llx, workgroup base %u %u %u%s)\n", shader.spirv.size(), static_cast<unsigned long long>(programAddress), base[0], base[1], base[2], storePages ? ", store pages" : "");
-    VkShaderModule module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, shader.spirv.data(), shader.spirv.size() * sizeof(std::uint32_t), "vkCreateShaderModule");
+    const auto lease = shader.spirv.Words();
+    const std::span<const std::uint32_t> words = lease;
+    if (words.size() < 5 || words[0] != 0x07230203u) throw std::runtime_error("Vulkan compute pipeline: invalid SPIR-V");
+    VkShaderModule module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, words.data(), words.size_bytes(), "vkCreateShaderModule");
     VkPipeline pipeline = VK_NULL_HANDLE;
     try {
         if (Graphics::PipelineBuildStartLogging()) Graphics::LogComputePipelineBuildStart(shader);
@@ -7658,7 +7682,7 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     computePipelinesCreated.fetch_add(1, std::memory_order_relaxed);
     state->computePipelinesCreated.fetch_add(1, std::memory_order_relaxed);
     if (GuestMemory::GpuMutex().HeldByThisThread()) computePipelinesCreatedLocked.fetch_add(1, std::memory_order_relaxed);
-    if (reported) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] created a pipeline variant for %zu SPIR-V words in %.0f ms (workgroup base %u %u %u%s, %s)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), base[0], base[1], base[2], storePages ? ", store pages" : "", ComputePipelineBuildDetails(programAddress, buildingAhead ? ComputeBuildOrigin::Ahead : ComputeBuildOrigin::AtUse, DescribeSpirvShape(shader.spirv.Words())).c_str());
+    if (reported) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] created a pipeline variant for %zu SPIR-V words in %.0f ms (workgroup base %u %u %u%s, %s)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), base[0], base[1], base[2], storePages ? ", store pages" : "", ComputePipelineBuildDetails(programAddress, buildingAhead ? ComputeBuildOrigin::Ahead : ComputeBuildOrigin::AtUse, DescribeSpirvShape(words)).c_str());
     objects.splitPipelines.emplace(key, pipeline);
     return pipeline;
 }
@@ -7737,7 +7761,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
     if (arguments != 0) std::snprintf(groupsText, sizeof(groupsText), "indirect");
     else std::snprintf(groupsText, sizeof(groupsText), "%ux%ux%u", x, y, z);
     APS5_LOG_OUT_DEBUG("Dispatch groups=%s spirvWords=%zu bindings=%zu pushConstants=%zu", groupsText, shader.spirv.size(), shader.bindings.size(), shader.pushConstants.size());
-    if (shader.spirv.size() < 5 || shader.spirv[0] != 0x07230203u) {
+    if (shader.spirv.size() < 5 || shader.spirv.Magic() != 0x07230203u) {
         throw std::runtime_error("Vulkan dispatch: invalid SPIR-V");
     }
     const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0, registeredImageViews}}};

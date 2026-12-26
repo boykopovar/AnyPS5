@@ -186,7 +186,7 @@ std::vector<std::uint32_t> ValidateAndOptimizeSpirvInline(std::span<const std::u
     }
     const auto collapseValidated = [&]() {
         auto collapsed = CollapseBlockBallots(spirv);
-        if (collapsed.size() != spirv.size() || !std::equal(collapsed.begin(), collapsed.end(), spirv.begin())) {
+        if (inputValidated || collapsed.size() != spirv.size() || !std::equal(collapsed.begin(), collapsed.end(), spirv.begin())) {
             diagnostics.clear();
             if (!tools.Validate(collapsed.data(), collapsed.size(), validatorOptions)) {
                 throw std::runtime_error("SPIR-V validation after ballot collapse failed:\n" + diagnostics);
@@ -271,7 +271,7 @@ std::vector<std::uint32_t> ValidateAndOptimizeSpirvInline(std::span<const std::u
         throw std::runtime_error("SPIR-V optimization failed:\n" + diagnostics);
     }
     optimized = CollapseBlockBallots(optimized);
-    if (optimized.size() == spirv.size() && std::equal(optimized.begin(), optimized.end(), spirv.begin())) return optimized;
+    if (!inputValidated && optimized.size() == spirv.size() && std::equal(optimized.begin(), optimized.end(), spirv.begin())) return optimized;
     diagnostics.clear();
     if (!tools.Validate(optimized.data(), optimized.size(), validatorOptions)) {
         throw std::runtime_error("SPIR-V validation after optimization failed:\n" + diagnostics);

@@ -463,7 +463,7 @@ void CheckCommon(const Videodec2Hevc::PictureInfo& info, unsigned bitDepth) {
     Require(info.chromaLocInfoPresent == 0 && info.chromaLocTop == 0 && info.chromaLocBottom == 0 && info.fieldSequence == 0, "inferred chroma location and field sequence");
     Require(info.profileSpace == 0 && info.tier == 0 && info.profile == (bitDepth == 0 ? 1 : 2) && info.level == 30 && info.progressiveSource == 1 && info.interlacedSource == 0 && info.frameOnlyConstraint == 1, "general profile-tier-level syntax");
     Require(info.subLayerProfilePresent == 0 && info.subLayerLevelPresent == 0 && info.subLayerProfileSpace == 0 && info.subLayerTier == 0 && info.subLayerProfile == 0 && info.subLayerLevel == 0 && info.subLayerOrderingPresent == 1 && info.maxDecPicBufferingMinus1 == 4, "single-layer PTL and DPB syntax");
-    Require(info.cropping == 0 && info.cropLeft == 0 && info.cropRight == 0 && info.cropTop == 0 && info.cropBottom == 0, "absent tail cropping fields");
+    Require(info.cropping == info.conformanceWindow && info.cropLeft == info.confLeft && info.cropRight == info.confRight && info.cropTop == info.confTop && info.cropBottom == info.confBottom, "tail cropping fields mirror the conformance window");
 }
 
 void Clips(bool alternativeTransfer = false) {
@@ -514,11 +514,6 @@ void Single(std::span<const std::uint8_t> stream, unsigned bitDepth, unsigned bo
     Decoder decoder(bitDepth == 0 ? 1 : 2);
     decoder.Decode({stream.begin(), stream.end()}, 7);
     if (!decoder.output.isValid) Require(sceVideodec2Flush_nid_postfix(decoder.handle, &decoder.frame, &decoder.output) == 0, "single-picture drain");
-    if (bottomCrop != 0) {
-        Require(decoder.output.isValid, "cropped picture remains decodable");
-        CheckProjectionWrites(decoder);
-        return;
-    }
     const auto info = decoder.Query();
     CheckCommon(info, bitDepth);
     Require(info.attachedData == 3007 && info.vpsPresent == 1 && info.spsPresent == 1 && info.ppsPresent == 1 && info.delimiterPresent == delimiter, "single-picture tags and presence");
@@ -706,7 +701,9 @@ void ExtendedMetadata() {
     windowed.Decode({HevcMetadataFixture::Windowed.begin(), HevcMetadataFixture::Windowed.end()}, 51);
     if (!windowed.output.isValid) Require(sceVideodec2Flush_nid_postfix(windowed.handle, &windowed.frame, &windowed.output) == 0, "windowed picture flush");
     Require(windowed.output.isValid, "windowed picture remains decodable");
-    CheckProjectionWrites(windowed);
+    const auto info = windowed.Query();
+    Require(info.defaultDisplayWindow == 1 && info.displayLeft == 2 && info.displayRight == 2 && info.displayTop == 4 && info.displayBottom == 2, "raw default display window offsets");
+    Require(info.conformanceWindow == 0 && info.cropping == 0, "a display window alone is not cropping");
 }
 
 void CabacPadding() {
