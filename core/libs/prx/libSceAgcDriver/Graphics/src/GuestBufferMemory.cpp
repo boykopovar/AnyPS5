@@ -19,6 +19,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ReferenceStorage.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
@@ -524,6 +525,8 @@ struct HostImports {
     std::map<std::uint64_t, GrowthRun> growth;
     std::uint64_t growthFloor = std::numeric_limits<std::uint64_t>::max();
     bool growthDue = false;
+    std::set<std::pair<std::uint64_t, std::uint64_t>> trappedBuilds;
+    std::optional<std::uint64_t> trappedBuildsChecked;
     std::uint64_t heapBuilds = 0;
     std::uint64_t heapTriedAt = 0;
     std::uint64_t heapOwedBase = 0;
@@ -1716,6 +1719,10 @@ void rewatchSettledImports(HostImports& state) {
         const auto stop = (base + import->second.bytes + settleBlockBytes - 1) & ~(settleBlockBytes - 1);
         if ((first != base || stop != base + import->second.bytes) && comparedImportShares(state, base, first, stop)) continue;
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{first, stop}}};
+        if (MultisampleDccUnwatchLocksGpu(span)) {
+            ++state.settlesKeptCompared;
+            continue;
+        }
         static const bool keepUnderImages = std::getenv("APS5_NO_REWATCH_UNDER_IMAGES") != nullptr;
         if (keepUnderImages && StorageTexture::AnyLiveOverlaps(span)) {
             ++state.settlesKeptCompared;
@@ -1730,7 +1737,7 @@ void rewatchSettledImports(HostImports& state) {
     }
     state.settleReady.clear();
     if (ranges.empty()) return;
-    GuestMemory::Rewatch(ranges);
+    GuestMemory::RewatchSettled(ranges);
     for (const auto base : bases) {
         const auto import = state.imports.find(base);
         if (import == state.imports.end() || !GuestMemory::Watched(base, static_cast<std::size_t>(import->second.bytes))) continue;
@@ -2298,7 +2305,7 @@ void rewatchRetired(const HostImports& state, std::vector<std::pair<std::uint64_
         const auto stop = (span.second + writeWatchBlockBytes - 1) & ~(writeWatchBlockBytes - 1);
         return DepthSurfacePendingResultsOverlap(first, stop - first);
     });
-    if (!spans.empty()) GuestMemory::Rewatch(spans);
+    if (!spans.empty()) GuestMemory::RewatchSettled(spans);
 }
 
 std::uint64_t retireLeastRecent(const Context& context, HostImports& state, const GuestAllocations::Lease& lease, std::uint64_t wanted, std::uint64_t begin, std::uint64_t end) {
@@ -2622,6 +2629,14 @@ void resetGrowthFloor(HostImports& state) {
     for (const auto& [begin, run] : state.growth) {
         if (run.blocked == GrowthBlock::Budget) state.growthFloor = std::min(state.growthFloor, run.budget);
     }
+}
+
+void wakeTrappedBuilds(HostImports& state) {
+    if (state.trappedBuilds.empty() || state.growthDue) return;
+    const auto generation = GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix();
+    if (state.trappedBuildsChecked == generation) return;
+    state.trappedBuildsChecked = generation;
+    state.growthDue = std::any_of(state.trappedBuilds.begin(), state.trappedBuilds.end(), [](const auto& run) { return UntrappedImport(run.first, run.second).Held(); });
 }
 
 std::uint64_t replacedWithin(const HostImports& state, std::uint64_t base, std::uint64_t bytes) {
@@ -3052,6 +3067,10 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     const UntrappedImport untrapped(base, bytes);
     if (!untrapped.Held()) {
         rememberTrapRefusal(state, base, bytes, requester == ImportRequester::Map ? std::max(state.refreshedGeneration, state.mapGeneration) : state.refreshedGeneration);
+        if (requester == ImportRequester::Build) {
+            state.trappedBuilds.emplace(base, bytes);
+            state.trappedBuildsChecked.reset();
+        }
         return nullptr;
     }
     if (!label && live + bytes > budget) retireLeastRecent(context, state, lease, live + bytes - budget, base, base + bytes);
@@ -3389,6 +3408,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         state.growth.clear();
         state.growthFloor = std::numeric_limits<std::uint64_t>::max();
         state.growthDue = false;
+        state.trappedBuilds.clear();
         state.heapOwedBytes = 0;
         state.heapOwedFired = false;
         state.refreshedGeneration = 0;
@@ -3426,7 +3446,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
     const auto check = [&](std::map<std::uint64_t, HostImport>::iterator it) {
         const bool leased = sameRange(it->second, lease);
         if (leased || stillRegistered(it->second)) {
-            if (it->second.unwatched) GuestMemory::Unwatch(it->first, it->second.bytes);
+            if (it->second.unwatched) GuestMemory::UnwatchImportBookkeeping(it->first, it->second.bytes);
             if (leased) kept.push_back(it->first);
             else state.pendingImports.insert(it->first);
             if (trace && !leased) std::fprintf(stderr, "[gpu] host import of 0x%llx+0x%llx kept: the range is missing only from an older lease\n", static_cast<unsigned long long>(it->first), static_cast<unsigned long long>(it->second.bytes));
@@ -3488,6 +3508,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
 
 void promoteGrowth(const Context& context, HostImports& state, const GuestAllocations::Lease& lease) {
     state.growthDue = false;
+    state.trappedBuilds.clear();
     retiredPinnedReleased.store(false, std::memory_order_release);
     if (state.growth.empty()) return;
     const auto budget = effectiveBudget(context, state);
@@ -3619,7 +3640,7 @@ bool refreshedFromLoggedChanges(const Context& context, HostImports& state) {
     }
     const auto alignment = context.hostImportAlignment;
     for (const auto* entry : checked) {
-        if (entry->unwatched) GuestMemory::Unwatch(entry->base, entry->bytes);
+        if (entry->unwatched) GuestMemory::UnwatchImportBookkeeping(entry->base, entry->bytes);
         if (entry->joined) continue;
         const auto desired = desiredRun(local, entry->base, alignment);
         if (!desired || desired->first > entry->base || entry->base + entry->bytes > desired->second || peekImport(state, desired->first, desired->second) != nullptr) continue;
@@ -5456,6 +5477,7 @@ void ClearHostImports(VkDevice device, bool retiringDevice) {
     state.growth.clear();
     state.growthFloor = std::numeric_limits<std::uint64_t>::max();
     state.growthDue = false;
+    state.trappedBuilds.clear();
     state.liveBytes = 0;
     state.labelBytes = 0;
     state.failed.clear();
@@ -6594,6 +6616,7 @@ bool GuestBufferMemory::AcquireRegisteredCached() {
         auto& state = Imports();
         std::lock_guard lock(state.mutex);
         if (current->device != context.device || current->generation != generation || current->importsEpoch != state.epoch) return false;
+        wakeTrappedBuilds(state);
         if (state.growthDue || (state.growthFloor != std::numeric_limits<std::uint64_t>::max() && retiredPinnedReleased.load(std::memory_order_acquire))) return false;
         if (state.heapOwedBytes != 0 && !state.heapOwedFired && pinnedTotal(state) + state.heapOwedBytes <= effectiveBudget(context, state)) return false;
         importFloor = state.useCounter + 1;
@@ -6684,6 +6707,7 @@ void GuestBufferMemory::AcquireRegistered() {
             const bool retry = heapMirrorRetry.load(std::memory_order_relaxed);
             if (retry) ++state.heapBuilds;
             if (state.heapOwedBytes != 0 && (!retry || state.heapBuilds - state.heapOwedAt >= HeapRetryBuilds || peekImport(state, state.heapOwedBase, state.heapOwedBase + state.heapOwedBytes) != nullptr)) state.heapOwedBytes = 0;
+            wakeTrappedBuilds(state);
             const auto keeps = [&](ImageMirror* mirror) { return heapMirrorWatched(*mirror) || !importsNow(context, state, current->lease, mirror->base); };
             if (current == nullptr) (spaces.droppedByWaiter.exchange(false, std::memory_order_relaxed) ? spaces.rebuiltWaiterDrop : spaces.rebuiltFirst).fetch_add(1, std::memory_order_relaxed);
             else if (current->device != context.device) spaces.rebuiltDevice.fetch_add(1, std::memory_order_relaxed);
