@@ -23,6 +23,9 @@ struct FakeDevice {
     bool stores = true;
     bool anisotropy = true;
     bool bc = true;
+    bool placed = true;
+    bool resizableBar = false;
+    VkDeviceSize importAlignment = 4096;
     VkPhysicalDeviceType type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     VkDriverId driver = VK_DRIVER_ID_MESA_RADV;
     std::vector<VkPresentModeKHR> modes{VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_MAILBOX_KHR};
@@ -51,6 +54,8 @@ void VKAPI_CALL Properties2(VkPhysicalDevice, VkPhysicalDeviceProperties2* prope
     }
     if (auto* controls = Find<VkPhysicalDeviceFloatControlsProperties>(properties->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES))
         controls->shaderSignedZeroInfNanPreserveFloat32 = device.signedZero ? VK_TRUE : VK_FALSE;
+    if (auto* host = Find<VkPhysicalDeviceExternalMemoryHostPropertiesEXT>(properties->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT))
+        host->minImportedHostPointerAlignment = device.importAlignment;
 }
 
 void VKAPI_CALL Features2(VkPhysicalDevice, VkPhysicalDeviceFeatures2* features) {
@@ -63,6 +68,8 @@ void VKAPI_CALL Features2(VkPhysicalDevice, VkPhysicalDeviceFeatures2* features)
         bytes->storageBuffer8BitAccess = device.bytes ? VK_TRUE : VK_FALSE;
     if (auto* address = Find<VkPhysicalDeviceBufferDeviceAddressFeatures>(features->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES))
         address->bufferDeviceAddress = device.address ? VK_TRUE : VK_FALSE;
+    if (auto* placed = Find<VkPhysicalDeviceMapMemoryPlacedFeaturesEXT>(features->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT))
+        placed->memoryMapPlaced = device.placed ? VK_TRUE : VK_FALSE;
 }
 
 void VKAPI_CALL Memory(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties* memory) {
@@ -71,6 +78,12 @@ void VKAPI_CALL Memory(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties* memor
     memory->memoryHeaps[0] = {16ull << 30, 0};
     memory->memoryHeaps[1] = {256ull << 20, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
     memory->memoryHeaps[2] = {8ull << 30, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+    constexpr VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    memory->memoryTypeCount = 4;
+    memory->memoryTypes[0] = {visible, 0};
+    memory->memoryTypes[1] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 2};
+    memory->memoryTypes[2] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | visible, 1};
+    memory->memoryTypes[3] = {device.resizableBar ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | visible : VkMemoryPropertyFlags{VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT}, 2};
 }
 
 VkResult VKAPI_CALL PresentModes(VkPhysicalDevice, VkSurfaceKHR, std::uint32_t* count, VkPresentModeKHR* modes) {
@@ -139,6 +152,44 @@ void IdentityIsRead() {
     Check(AgcDriver::DescribeMissingRequirements(gpu).empty(), "a complete device reported a missing item");
     device.type = VK_PHYSICAL_DEVICE_TYPE_CPU;
     Check(AgcDriver::CollectHostGpuFacts(Query(extensions)).type == "cpu", "a software device was not named");
+}
+
+void MemoryFactsAreRead() {
+    device = {};
+    auto extensions = AllRequired();
+    const auto plain = AgcDriver::CollectHostGpuFacts(Query(extensions));
+    Check(plain.memory.hostVisibleDeviceLocalMiB == 256, "the small BAR window was not read from the host visible device local type");
+    Check(plain.memory.hostImportAlignment == 0 && !plain.memory.placedMaps && !plain.memory.hostImport, "memory extensions were reported without being listed");
+    device.resizableBar = true;
+    for (const auto* name : {VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME})
+        extensions.push_back(Extensions({name}).front());
+    const auto full = AgcDriver::CollectHostGpuFacts(Query(extensions));
+    Check(full.memory.hostVisibleDeviceLocalMiB == 8192, "a resizable BAR window was not read as the whole device local heap");
+    Check(full.memory.hostImportAlignment == 4096, "the host pointer import alignment was not read");
+    Check(full.memory.placedMaps, "placed memory maps were not read");
+    Check(full.memory.hostImport, "a device with host pointer import was not described as importing");
+    auto refused = Query(extensions);
+    refused.hostImportsAllowed = false;
+    const auto off = AgcDriver::CollectHostGpuFacts(refused);
+    Check(!off.memory.hostImport && off.memory.hostImportAlignment == 4096, "imports turned off still described the device as importing, or hid the driver's alignment");
+    Check(full.driverName == "fake-driver" && AgcDriver::DescribeMissingRequirements(full).empty(), "the memory structures broke the rest of the chain");
+    device.placed = false;
+    Check(!AgcDriver::CollectHostGpuFacts(Query(extensions)).memory.placedMaps, "placed memory maps were reported without the feature");
+}
+
+void DmaBufImportCounts() {
+    device = {};
+    auto extensions = AllRequired();
+    for (const auto* name : {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME})
+        extensions.push_back(Extensions({name}).front());
+    const auto mesa = AgcDriver::CollectHostGpuFacts(Query(extensions));
+#ifdef _WIN32
+    Check(!mesa.memory.hostImport, "dma-buf import was counted on Windows");
+#else
+    Check(mesa.memory.hostImport && mesa.memory.hostImportAlignment == 0, "a dma-buf importing device without host pointer import was not described as importing");
+    device.driver = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+    Check(!AgcDriver::CollectHostGpuFacts(Query(extensions)).memory.hostImport, "dma-buf import was counted on the NVIDIA proprietary driver, which the device does not use");
+#endif
 }
 
 void NoDriverPropertiesLeavesDriverEmpty() {
@@ -234,6 +285,8 @@ void MissingEntryPointIsAnError() {
 
 int main() {
     IdentityIsRead();
+    MemoryFactsAreRead();
+    DmaBufImportCounts();
     NoDriverPropertiesLeavesDriverEmpty();
     DriverVersionSchemeFollowsTheDriver();
     MissingExtensionsAreFound();
