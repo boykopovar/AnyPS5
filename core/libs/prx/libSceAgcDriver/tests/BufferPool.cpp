@@ -103,7 +103,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mockAllocateMemory(VkDevice, const VkMemoryAlloca
         return result;
     }
     *memory = reinterpret_cast<VkDeviceMemory>(static_cast<std::uintptr_t>(mock.next++));
-    if (info->memoryTypeIndex == 1) mock.hostMemory[*memory].resize(info->allocationSize);
+    if (info->memoryTypeIndex == 1 || info->memoryTypeIndex == 2) mock.hostMemory[*memory].resize(info->allocationSize);
     mock.memoryBytes[*memory] = info->allocationSize;
     mock.memoryTypes[*memory] = info->memoryTypeIndex;
     mock.liveBytes += info->allocationSize;
@@ -394,6 +394,217 @@ void SpillStaysInAcceptedTypes() {
     }
     setSpill(false);
     Expect(threw && mock.attemptedTypes == std::vector<std::uint32_t>{0}, "an allocation with no accepted host type was spilled");
+}
+
+void SpilledBufferReportsItsActualMemoryType() {
+    const auto setSpill = [](bool enabled) {
+#ifdef _WIN32
+        _putenv_s("APS5_SPILL_ALL_HOST", enabled ? "1" : "");
+#else
+        if (enabled) setenv("APS5_SPILL_ALL_HOST", "1", 1);
+        else unsetenv("APS5_SPILL_ALL_HOST");
+#endif
+    };
+    mock = MockDevice{};
+    auto context = budgetContext();
+    context.memory.memoryTypeCount = 3;
+    context.memory.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    context.memory.memoryTypes[2] = context.memory.memoryTypes[1];
+    context.memory.memoryTypes[2].propertyFlags = HostVisible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    const auto pool = GetBufferPool(context);
+    setSpill(true);
+    mock.typeBits = 0b101u;
+    mock.traceAttempts = true;
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+    auto headroom = Buffer::WithinDeviceLocalHeadroom(context, MiB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    Expect(headroom != nullptr && mock.attemptedTypes == std::vector<std::uint32_t>{0, 2}, "a headroom buffer was not spilled to an accepted host memory type");
+    Expect(mock.memoryTypes.at(MemoryOf(headroom->Handle())) == 2 && headroom->HostCached(), "a spilled headroom buffer kept the requested device memory type instead of its actual host type");
+    headroom.reset();
+    setSpill(false);
+}
+
+void SpilledSlabsShareOneBlock() {
+    const auto setSpill = [](bool enabled) {
+#ifdef _WIN32
+        _putenv_s("APS5_SPILL_ALL_HOST", enabled ? "1" : "");
+#else
+        if (enabled) setenv("APS5_SPILL_ALL_HOST", "1", 1);
+        else unsetenv("APS5_SPILL_ALL_HOST");
+#endif
+    };
+    mock = MockDevice{};
+    auto context = budgetContext();
+    context.memory.memoryTypeCount = 3;
+    context.memory.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    context.memory.memoryTypes[2] = context.memory.memoryTypes[1];
+    context.memory.memoryTypes[2].propertyFlags = HostVisible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    const auto pool = GetBufferPool(context);
+    setSpill(true);
+    mock.typeBits = 0b101u;
+    mock.traceAttempts = true;
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+    const auto first = pool->TakeSlot(context, 0, 64, false, 0b101u);
+    Expect(mock.attemptedTypes == std::vector<std::uint32_t>{0, 2} && first.memoryType == 2 && mock.memoryTypes.at(first.memory) == 2,
+           "the first spilled slab slot did not use the accepted host memory type");
+    const auto attempts = mock.attempts;
+    std::vector<SlabSlot> slots{first};
+    for (std::size_t index = 0; index < 7; ++index) slots.push_back(pool->TakeSlot(context, 0, 64, false, 0b101u));
+    Expect(pool->SlabBlocks() == 1 && mock.attempts == attempts, "spilled slab slots did not share one block");
+    for (const auto& slot : slots) {
+        Expect(slot.memory == first.memory && slot.memoryType == 2, "a spilled slab slot lost its shared host block or memory type");
+    }
+    setSpill(false);
+}
+
+void SpilledSlabHeapTrimSelectsActualType() {
+    const auto setSpill = [](bool enabled) {
+#ifdef _WIN32
+        _putenv_s("APS5_SPILL_ALL_HOST", enabled ? "1" : "");
+#else
+        if (enabled) setenv("APS5_SPILL_ALL_HOST", "1", 1);
+        else unsetenv("APS5_SPILL_ALL_HOST");
+#endif
+    };
+    setSpill(true);
+    reportedBudget = 0;
+    reportedUsage = 0;
+    const auto spilledSlab = [](Context& context, VkDeviceMemory* memory) {
+        mock = MockDevice{};
+        context.memory.memoryTypeCount = 3;
+        context.memory.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        context.memory.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        context.memory.memoryTypes[2].propertyFlags = HostVisible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        context.memory.memoryTypes[2].heapIndex = 1;
+        const auto pool = GetBufferPool(context);
+        mock.typeBits = 0b101u;
+        mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+        std::vector<SlabSlot> slots;
+        slots.push_back(pool->TakeSlot(context, 0, 64, false, 0b101u));
+        for (std::size_t index = 0; index < 7; ++index) slots.push_back(pool->TakeSlot(context, 0, 64, false, 0b101u));
+        Expect(pool->SlabBlocks() == 1 && slots.front().memoryType == 2 && mock.memoryTypes.at(slots.front().memory) == 2,
+               "a spilled slab did not use the accepted host memory type");
+        for (const auto& slot : slots) {
+            Expect(slot.memory == slots.front().memory && slot.memoryType == 2, "a spilled slab slot did not share the host block");
+            pool->PutSlot(slot.memory, slot.offset);
+        }
+        *memory = slots.front().memory;
+        Expect(pool->SlabBlocks() == 1 && mock.memoryBytes.contains(*memory), "returning all spilled slab slots did not leave an empty host block");
+        return pool;
+    };
+    {
+        auto context = budgetContext();
+        VkDeviceMemory spilled = VK_NULL_HANDLE;
+        const auto pool = spilledSlab(context, &spilled);
+        mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+        VkMemoryAllocateInfo host{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        host.allocationSize = 8 * MiB;
+        host.memoryTypeIndex = 1;
+        VkDeviceMemory retry = VK_NULL_HANDLE;
+        try {
+            retry = pool->AllocateMemory(host, "host heap trim check", std::nullopt, nullptr, false, 0b101u);
+        } catch (const std::exception& error) {
+            Expect(false, std::string("host heap trim did not reclaim the empty spilled slab: ") + error.what());
+        }
+        Expect(retry != VK_NULL_HANDLE && mock.memoryTypes.at(retry) == 1 && pool->SlabBlocks() == 0 && !mock.memoryBytes.contains(spilled),
+               "trim of the host heap kept the empty spilled slab block");
+        if (retry != VK_NULL_HANDLE) mockFreeMemory(VK_NULL_HANDLE, retry, nullptr);
+    }
+    Expect(mock.liveBytes == 0, "host heap spilled slab trim leaked memory");
+    {
+        auto context = budgetContext();
+        VkDeviceMemory spilled = VK_NULL_HANDLE;
+        const auto pool = spilledSlab(context, &spilled);
+        mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+        VkMemoryAllocateInfo device{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        device.allocationSize = 8 * MiB;
+        device.memoryTypeIndex = 0;
+        std::uint32_t type = 0;
+        VkDeviceMemory placed = VK_NULL_HANDLE;
+        try {
+            placed = pool->AllocateMemory(device, "device heap trim check", std::nullopt, &type, false, 0b101u);
+            Expect(type == 0 && mock.memoryTypes.at(placed) == 0 && pool->SlabBlocks() == 1 && mock.memoryBytes.contains(spilled),
+                   "trim of the device heap freed the empty host spilled slab block");
+        } catch (const std::exception& error) {
+            Expect(false, std::string("device heap trim check failed: ") + error.what());
+        }
+        if (placed != VK_NULL_HANDLE) mockFreeMemory(VK_NULL_HANDLE, placed, nullptr);
+        mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+        VkMemoryAllocateInfo host{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        host.allocationSize = 8 * MiB;
+        host.memoryTypeIndex = 1;
+        VkDeviceMemory retry = VK_NULL_HANDLE;
+        try {
+            retry = pool->AllocateMemory(host, "host heap trim after device check", std::nullopt, nullptr, false, 0b101u);
+            Expect(retry != VK_NULL_HANDLE && mock.memoryTypes.at(retry) == 1 && pool->SlabBlocks() == 0 && !mock.memoryBytes.contains(spilled),
+                   "a host heap trim after the device heap trim did not reclaim the kept spilled slab block");
+        } catch (const std::exception& error) {
+            Expect(false, std::string("host heap trim after device check failed: ") + error.what());
+        }
+        if (retry != VK_NULL_HANDLE) mockFreeMemory(VK_NULL_HANDLE, retry, nullptr);
+    }
+    Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "spilled slab heap trim leaked a resource");
+    setSpill(false);
+}
+
+void SpillDestinationReclaimsEmptyHostSlab() {
+    const auto setSpill = [](bool enabled) {
+#ifdef _WIN32
+        _putenv_s("APS5_SPILL_ALL_HOST", enabled ? "1" : "");
+#else
+        if (enabled) setenv("APS5_SPILL_ALL_HOST", "1", 1);
+        else unsetenv("APS5_SPILL_ALL_HOST");
+#endif
+    };
+    mock = MockDevice{};
+    auto context = budgetContext();
+    context.memory.memoryTypeCount = 3;
+    context.memory.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    context.memory.memoryTypes[2] = context.memory.memoryTypes[1];
+    context.memory.memoryTypes[2].propertyFlags = HostVisible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    const auto pool = GetBufferPool(context);
+    setSpill(true);
+    reportedBudget = 0;
+    reportedUsage = 0;
+    mock.typeBits = 0b101u;
+    mock.traceAttempts = true;
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+    const auto first = pool->TakeSlot(context, 0, 64, false, 0b101u);
+    Expect(first.memoryType == 2 && mock.memoryTypes.at(first.memory) == 2 && pool->SlabBlocks() == 1,
+           "the slab did not spill to the host memory type");
+    pool->PutSlot(first.memory, first.offset);
+    const auto spilled = first.memory;
+    Expect(pool->SlabBlocks() == 1 && mock.memoryBytes.contains(spilled), "returning the spilled slot did not leave an empty host slab");
+    VkMemoryAllocateInfo device{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    device.allocationSize = 8 * MiB;
+    device.memoryTypeIndex = 0;
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+    mock.limit = 8 * MiB;
+    try {
+        static_cast<void>(pool->AllocateMemory(device, "device allocation before spill reclaim", std::nullopt, nullptr, false, 0u));
+        Expect(false, "a device allocation that the device heap refused did not fail");
+    } catch (const std::exception&) {
+    }
+    Expect(pool->SlabBlocks() == 1 && mock.memoryBytes.contains(spilled), "the device-heap trim freed the empty host slab");
+    mock.results.clear();
+    const auto before = mock.attempts;
+    mock.attemptedTypes.clear();
+    std::uint32_t type = 0;
+    VkDeviceMemory placed = VK_NULL_HANDLE;
+    std::string failure;
+    try {
+        placed = pool->AllocateMemory(device, "spill destination reclaim check", std::nullopt, &type, false, 0b101u);
+    } catch (const std::exception& error) {
+        failure = error.what();
+    }
+    Expect(failure.empty(), "a spill destination refused for lack of room held by an empty slab on its own heap: " + failure);
+    Expect(placed != VK_NULL_HANDLE && type == 2 && mock.memoryTypes.at(placed) == 2 && mock.attemptedTypes == std::vector<std::uint32_t>{0, 0, 2, 2},
+           "the spilled allocation did not reclaim its destination heap and retry that heap once");
+    Expect(mock.attempts == before + 4, "the refused spill destination did not make exactly one reclaim retry");
+    Expect(pool->SlabBlocks() == 0 && !mock.memoryBytes.contains(spilled), "the refused spill destination kept the empty slab on its own heap");
+    if (placed != VK_NULL_HANDLE) mockFreeMemory(VK_NULL_HANDLE, placed, nullptr);
+    mock.limit = 0;
+    Expect(mock.liveBytes == 0, "the spill destination reclaim test leaked memory");
+    setSpill(false);
 }
 
 void DeviceRefusalKeepsHostSlots() {
@@ -2629,7 +2840,7 @@ int main(int argc, char** argv) {
             MemoryAccountingBudgetSnapshot();
             return failures == 0 ? 0 : 1;
         }
-        if (argc == 2 && std::string_view(argv[1]) == "--retained-floor") {
+                if (argc == 2 && std::string_view(argv[1]) == "--retained-floor") {
             RetainedFloorReclaim();
             RetainedFloorCheckoutDuringReclaim();
             RetainedFloorOverBudget();
@@ -2720,6 +2931,10 @@ int main(int argc, char** argv) {
         HostSlotBeforeCacheRelease();
         RefusedDevicePlacement();
         SpillStaysInAcceptedTypes();
+        SpilledBufferReportsItsActualMemoryType();
+        SpilledSlabsShareOneBlock();
+        SpilledSlabHeapTrimSelectsActualType();
+        SpillDestinationReclaimsEmptyHostSlab();
         DeviceRefusalKeepsHostSlots();
         DeviceRefusalRetriesAfterKeepingHostSlots();
         DeviceRefusalKeepsHostSlabBlock();

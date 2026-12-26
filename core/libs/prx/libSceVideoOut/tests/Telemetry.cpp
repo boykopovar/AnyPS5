@@ -249,11 +249,30 @@ int frameNumberMatchesCaption() {
         return 77;
     }
     check(window.FrameNumber() == 0, "no frame before the first title update");
+    using namespace std::chrono_literals;
+    static int polls = 0;
+    static bool active = true;
+    static bool available = true;
+    window.SetShaderStatusSource([](bool& pending) {
+        ++polls;
+        pending = active;
+        return available;
+    });
+    const auto start = WindowTitleUpdate::Clock::now() + 2s;
+    window.RefreshTitle(start);
+    check(polls == 1, "idle FPS window did not sample shader status");
+    check(std::string(SDL_GetWindowTitle(window.Handle())).ends_with(" | Compiling shaders"), "missing shader status before the first flip");
+    check(window.FrameNumber() == 0, "shader status counted a frame");
     std::uint64_t lastCaption = 0;
     for (std::uint64_t expected = 1; expected <= 65; ++expected) {
-        window.UpdateTitle();
+        if (expected == 65) {
+            active = false;
+            available = false;
+        }
+        window.UpdateTitle(start + 2s + (expected - 1) * 31250us);
         check(window.FrameNumber() == expected, "FrameNumber must count title updates");
         const std::string title = SDL_GetWindowTitle(window.Handle());
+        check(title.ends_with(" | Compiling shaders"), "FPS update lost shader status");
         const auto open = title.rfind('(');
         check(open != std::string::npos, "caption has no frame counter: " + title);
         const std::uint64_t caption = std::stoull(title.substr(open + 1));
@@ -261,6 +280,18 @@ int frameNumberMatchesCaption() {
         check(caption >= 1 && caption <= expected && caption >= lastCaption, "caption counter out of range: " + title);
         lastCaption = caption;
     }
+    check(polls == 3, "expected one shader poll per idle window, first flip and FPS update");
+    available = true;
+    window.RefreshTitle(start + 5s);
+    check(polls == 3, "pipeline refresh polled shaders between FPS updates");
+    window.RefreshTitle(start + 6s);
+    check(polls == 4, "missing shader poll while idle");
+    const std::string idle = SDL_GetWindowTitle(window.Handle());
+    check(idle.find(" | FPS: ") != std::string::npos && idle.ends_with(')'), "shader status did not clear without a flip");
+    active = true;
+    window.RefreshTitle(start + 8s);
+    check(SDL_GetWindowTitle(window.Handle()) == idle + " | Compiling shaders", "shader status changed the FPS caption");
+    check(window.FrameNumber() == 65, "shader status changed the frame count");
     window.Destroy();
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
     std::filesystem::current_path(directory.parent_path());
