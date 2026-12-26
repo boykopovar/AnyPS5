@@ -118,7 +118,7 @@ bool SplitWaveCandidate(const ShaderRecompiler::RecompileRequest& request, std::
 bool StartStagedBuild(const std::shared_ptr<VulkanDevice>& device, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& staged, std::uint64_t address) {
     if (device == nullptr) return false;
     if (const auto limit = MaxComputeSpirvWords(); limit != 0 && staged->spirv.size() > limit) return false;
-    const auto ahead = device->ComputePipelineAhead(*staged);
+    const auto ahead = device->ComputePipelineAhead(*staged, VulkanDevice::AheadDemand::Speculative);
     if (ahead != VulkanDevice::PipelineAhead::Start) return ahead == VulkanDevice::PipelineAhead::Building || ahead == VulkanDevice::PipelineAhead::Built;
     const char* form = staged->groupMultiplier > 1u && staged->windowSelects ? "split-wave and window-select" : staged->groupMultiplier > 1u ? "split-wave" : "window-select";
     std::fprintf(stderr, "[staged-form] 0x%llx: building the %s form in the background; its dispatches run the plain form until it is built\n", static_cast<unsigned long long>(address), form);
@@ -350,6 +350,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         const auto rounds = text != nullptr ? std::strtoul(text, nullptr, 0) : 0ul;
         return rounds != 0ul ? static_cast<std::uint32_t>(rounds) : 1u << 12u;
     }();
+    std::lock_guard splitLock(splitTableCallMutex);
     for (std::uint64_t slice = 0; slice < slices; ++slice) {
         auto targets = run(0, slice, true);
         std::uint32_t gpuBatch = 4u;

@@ -25,10 +25,15 @@ void operator delete[](void* pointer, std::size_t) noexcept { ::operator delete(
 #ifndef _WIN32
 extern "C" bool GuestCopyIn_nid_no_patch(void* destination, const void* source, std::size_t bytes) {
     if (source == nullptr) return false;
+    if (bytes == sizeof(char*)) {
+        std::memcpy(destination, source, bytes);
+        return true;
+    }
     const std::size_t length = strnlen(static_cast<const char*>(source), bytes);
     std::memcpy(destination, source, length < bytes ? length + 1 : bytes);
     return true;
 }
+extern "C" [[noreturn]] void GuestFaultAt_nid_no_patch(const char*, const char*, int) { std::abort(); }
 #endif
 
 namespace {
