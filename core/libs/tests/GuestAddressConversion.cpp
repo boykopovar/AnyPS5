@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
 #include <cstdint>
@@ -444,11 +445,12 @@ static bool SameBytes(const void* data, const char* hex) {
 }
 
 template <typename TCall>
-static bool Throws(TCall call) {
+static bool Faults(TCall call) {
+    *__error_nid_postfix() = 13;
     try {
         call();
-    } catch (const std::runtime_error&) {
-        return true;
+    } catch (const GuestFaultError&) {
+        return *__error_nid_postfix() == 13;
     }
     return false;
 }
@@ -504,16 +506,16 @@ static void CheckNullPointers() {
     const unsigned char quad[16] = {1, 2, 3, 4};
     unsigned char bytes[16]{};
     char text[64];
-    Require(Throws([&] { __inet_ntop_nid_postfix(28, nullptr, text, sizeof(text)); }));
-    Require(Throws([&] { __inet_ntop_nid_postfix(2, nullptr, text, sizeof(text)); }));
-    Require(Throws([&] { __inet_ntop_nid_postfix(28, loopback, nullptr, 46); }));
-    Require(Throws([&] { __inet_ntop_nid_postfix(2, quad, nullptr, 16); }));
-    Require(Throws([&] { inet_ntop_nid_postfix(28, nullptr, text, sizeof(text)); }));
-    Require(Throws([&] { inet_ntop_nid_postfix(28, loopback, nullptr, 46); }));
-    Require(Throws([&] { __inet_ntop_nid_postfix(2, nullptr, text, 0); }));
-    Require(Throws([&] { __inet_ntop_nid_postfix(28, nullptr, text, 1); }));
-    Require(Throws([&] { inet_ntop_nid_postfix(2, nullptr, text, 0); }));
-    Require(Throws([&] { inet_ntop_nid_postfix(28, nullptr, text, 1); }));
+    Require(Faults([&] { __inet_ntop_nid_postfix(28, nullptr, text, sizeof(text)); }));
+    Require(Faults([&] { __inet_ntop_nid_postfix(2, nullptr, text, sizeof(text)); }));
+    Require(Faults([&] { __inet_ntop_nid_postfix(28, loopback, nullptr, 46); }));
+    Require(Faults([&] { __inet_ntop_nid_postfix(2, quad, nullptr, 16); }));
+    Require(Faults([&] { inet_ntop_nid_postfix(28, nullptr, text, sizeof(text)); }));
+    Require(Faults([&] { inet_ntop_nid_postfix(28, loopback, nullptr, 46); }));
+    Require(Faults([&] { __inet_ntop_nid_postfix(2, nullptr, text, 0); }));
+    Require(Faults([&] { __inet_ntop_nid_postfix(28, nullptr, text, 1); }));
+    Require(Faults([&] { inet_ntop_nid_postfix(2, nullptr, text, 0); }));
+    Require(Faults([&] { inet_ntop_nid_postfix(28, nullptr, text, 1); }));
     for (Ntop ntop : {__inet_ntop_nid_postfix, inet_ntop_nid_postfix}) {
         *__error_nid_postfix() = 0;
         Require(ntop(28, loopback, nullptr, 3) == nullptr && *__error_nid_postfix() == 28);
@@ -522,12 +524,12 @@ static void CheckNullPointers() {
         *__error_nid_postfix() = 0;
         Require(ntop(2, quad, nullptr, 0) == nullptr && *__error_nid_postfix() == 28);
     }
-    Require(Throws([&] { __inet_pton_nid_postfix(2, nullptr, bytes); }));
-    Require(Throws([&] { __inet_pton_nid_postfix(28, nullptr, bytes); }));
-    Require(Throws([&] { __inet_pton_nid_postfix(2, "1.2.3.4", nullptr); }));
-    Require(Throws([&] { __inet_pton_nid_postfix(28, "::1", nullptr); }));
-    Require(Throws([&] { inet_pton_nid_postfix(2, nullptr, bytes); }));
-    Require(Throws([&] { inet_pton_nid_postfix(2, "1.2.3.4", nullptr); }));
+    Require(Faults([&] { __inet_pton_nid_postfix(2, nullptr, bytes); }));
+    Require(Faults([&] { __inet_pton_nid_postfix(28, nullptr, bytes); }));
+    Require(Faults([&] { __inet_pton_nid_postfix(2, "1.2.3.4", nullptr); }));
+    Require(Faults([&] { __inet_pton_nid_postfix(28, "::1", nullptr); }));
+    Require(Faults([&] { inet_pton_nid_postfix(2, nullptr, bytes); }));
+    Require(Faults([&] { inet_pton_nid_postfix(2, "1.2.3.4", nullptr); }));
     *__error_nid_postfix() = 0;
     Require(__inet_pton_nid_postfix(2, "1.2.3", nullptr) == 0 && *__error_nid_postfix() == 0);
     Require(__inet_pton_nid_postfix(28, "zzz", nullptr) == 0 && *__error_nid_postfix() == 0);
