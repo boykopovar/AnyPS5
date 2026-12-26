@@ -1694,7 +1694,7 @@ public:
 
     void NoteUnstoredDepth(bool wholePlane) {
         if (wholePlane) unstoredDepthMemory = depthContentMemory = depthMemory;
-        else if (!depthUnstored) unstoredDepthMemory = depthContentMemory != 0u ? std::min(depthContentMemory, depthMemory) : depthMemory;
+        else if (!depthUnstored) unstoredDepthMemory = std::min(depthContentMemory, depthMemory);
         latestUnstoredDepthMemory = depthMemory;
         depthUnstored = true;
     }
