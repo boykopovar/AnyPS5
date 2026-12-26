@@ -78,7 +78,7 @@ constexpr std::array<std::array<float, 4>, 3> Triangle{{
     {-1.0f, -1.0f, 0.5f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f}
 }};
 
-alignas(256) std::array<std::array<std::uint32_t, 64>, 64> Programs{};
+alignas(256) std::array<std::array<std::uint32_t, 64>, 96> Programs{};
 std::size_t programCount = 0;
 
 std::uint32_t Unorm(float value) {
@@ -167,6 +167,7 @@ struct DrawSetup {
     bool depthWrite = false;
     VkCompareOp depthCompare = VK_COMPARE_OP_LESS;
     std::uint32_t samples = 1u;
+    bool countsSamples = true;
 };
 
 struct Block {
@@ -279,6 +280,7 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
     state.blend = blend;
     state.blendConstants = {};
     state.samples = setup.samples;
+    state.countsSamples = setup.countsSamples;
     state.pixelKill = (setup.shaderControl & LateKill) != 0u;
     if (setup.depth != 0) {
         state.depth = AgcDriver::Graphics::DepthTarget{setup.depth, 0, {Width, Height}, VK_FORMAT_D32_SFLOAT, 1.0f, 0, 0, false};
@@ -624,6 +626,26 @@ std::size_t CountedKill(AgcDriver::VulkanDevice& device, Block& block, Block& de
     Require(marks.Mark(), std::string("the occlusion counter could not be read again through ") + path);
     ExpectKilled(device, block, layout, uniform, 0xf885u, 0xffffu, std::string("a killing blend counted through ") + path);
 
+    const auto pairs = [&](std::uint32_t x, std::uint32_t) { return inside(x) && (x & 2u) == 0u; };
+    const DrawSetup uncountedKill{PositionInputs, LateKill, Triangle, 0u, false, VK_COMPARE_OP_LESS, 1u, false};
+    const auto surrounded = Fill(block, gpu ? 705u : 706u);
+    expected = surrounded;
+    DrawCase(device, color, 0x4u, 0x00f0u, Float32Export, Float32Program(probe, Kill::Stripes), uncountedKill);
+    static_cast<void>(expect(pairs, Packed(probe), 0x00f0u));
+    intervals.push_back({"a killing Z merge whose draw leaves the counter off", 0u, 0u});
+    Require(marks.Mark(), std::string("the occlusion counter could not be read again through ") + path);
+    DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(front, Kill::BeforeExport), {PositionInputs, LateKill});
+    const auto first = expect(checker, Packed(front), 0xf000u);
+    DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(behind, Kill::Stripes), uncountedKill);
+    static_cast<void>(expect(pairs, Packed(behind), 0xf000u));
+    DrawCase(device, color, 0x8u, 0x000fu, Float32Export, Float32Program(last), {0u, 0u, Triangle, 0u, false, VK_COMPARE_OP_LESS, 1u, false});
+    static_cast<void>(expect([&](std::uint32_t x, std::uint32_t) { return inside(x); }, Packed(last), 0x000fu));
+    DrawCase(device, color, 0x2u, 0x0f00u, Float32Export, Float32Program(front, Kill::BeforeExport), {PositionInputs, LateKill});
+    const auto second = expect(checker, Packed(front), 0x0f00u);
+    intervals.push_back({"a killing X merge, a killing X merge and a W merge that leave the counter off, then a killing Y merge", 0u, first + second});
+    Require(marks.Mark(), std::string("the occlusion counter could not be read again through ") + path);
+    ExpectWords(device, block, layout, expected, surrounded, std::string("killing merges with the counter off between counted ones through ") + path);
+
     const std::array<float, 4> under{4.0f / 15.0f, 9.0f / 15.0f, 2.0f / 15.0f, 12.0f / 15.0f};
     const std::array<float, 4> larger{10.0f / 15.0f, 3.0f / 15.0f, 6.0f / 15.0f, 5.0f / 15.0f};
     const std::array<float, 4> over{1.0f / 15.0f, 14.0f / 15.0f, 8.0f / 15.0f, 3.0f / 15.0f};
@@ -831,7 +853,7 @@ std::uint64_t GuestCountedDraw(const Block& target, Block& dumps, std::size_t du
     std::memset(dumps.data + dumpOffset, 0, GuestDumpBytes);
     const std::uint32_t scissor = ScissorWidth | (Height << 16u);
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
-        {0x2d5, 0x2000},
+        {0x001, 0x11000100u}, {0x2d5, 0x2000},
         {0x1b6, 0}, {0x207, 0}, {0x200, 0}, {0x203, 0x800u | shaderControl}, {0x1b3, inputs}, {0x1b4, inputs},
         {0x2dc, 0xaa00}, {0x2f8, 0}, {0x292, 2}, {0x293, 0},
         {0x80, 0}, {0x8d, 0}, {0x83, 0xffff}, {0x8c, 0xa},

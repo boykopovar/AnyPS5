@@ -7297,6 +7297,7 @@ struct MockVulkan {
     std::map<VkGraphicsPipelineLibraryFlagsEXT, VkPipelineLayout> libraryLayouts;
     std::vector<VkFormat> shaderLibraryDepthFormats;
     std::vector<bool> fragmentLibraryMultisample;
+    std::vector<std::uint64_t> fragmentLibraryCounters;
     std::vector<bool> preRasterizationBiasEnableDynamic;
     std::uint32_t pipelineCreateCount = 0;
     std::uint64_t buildingAtCreate = 0;
@@ -7597,7 +7598,22 @@ VKAPI_ATTR VkResult VKAPI_CALL mockCreateGraphicsPipelines(VkDevice, VkPipelineC
         }
         mock.shaderLibraryDepthFormats.push_back(format);
     }
-    if (library->flags == VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) mock.fragmentLibraryMultisample.push_back(infos[0].pMultisampleState != nullptr);
+    if (library->flags == VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) {
+        mock.fragmentLibraryMultisample.push_back(infos[0].pMultisampleState != nullptr);
+        for (const auto& stage : std::span(infos[0].pStages, infos[0].stageCount)) {
+            if (stage.pSpecializationInfo == nullptr) continue;
+            std::uint64_t counter = 0;
+            bool declared = false;
+            for (const auto& entry : std::span(stage.pSpecializationInfo->pMapEntries, stage.pSpecializationInfo->mapEntryCount)) {
+                if (!ShaderRecompiler::PipelineSpecialization::IsSampleCounter(entry.constantID)) continue;
+                std::uint32_t word = 0;
+                std::memcpy(&word, static_cast<const std::byte*>(stage.pSpecializationInfo->pData) + entry.offset, sizeof(word));
+                counter |= static_cast<std::uint64_t>(word) << (32u * (entry.constantID - ShaderRecompiler::PipelineSpecialization::SampleCounterBase));
+                declared = true;
+            }
+            if (declared) mock.fragmentLibraryCounters.push_back(counter);
+        }
+    }
     if (library->flags == VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT && infos[0].pDynamicState != nullptr) mock.preRasterizationBiasEnableDynamic.push_back(std::ranges::count(std::span(infos[0].pDynamicState->pDynamicStates, infos[0].pDynamicState->dynamicStateCount), VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE) == 1);
     *pipelines = makeHandle<VkPipeline>();
     ++mock.live;
@@ -11878,6 +11894,47 @@ void pipelineLibraryNarrowKeyTests() {
             ClearPipelineLibraries(context.device);
             Require(mock.live == 0, "narrow library key tests leaked Vulkan objects");
         }
+    }
+    RuntimeSwitches::Assign(RuntimeSwitch::WideLibraryKeys, false);
+}
+
+void pipelineLibrarySampleCounterTests() {
+    using namespace AgcDriver::Graphics;
+    for (const bool wide : {false, true}) {
+        mock = MockVulkan{};
+        RuntimeSwitches::Assign(RuntimeSwitch::WideLibraryKeys, wide);
+        {
+            auto context = mockContext();
+            context.graphicsPipelineLibrary = true;
+            context.bufferDeviceAddress = true;
+            context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+            Buffer counter(context, sizeof(std::uint64_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+            context.shaderSampleCounter = &counter;
+            Require(counter.DeviceAddress() != 0, "the sample counter fixture has no device address");
+            ShaderRecompiler::RecompileResult vertex, counting, ordinary;
+            vertex.spirv = makeModule({});
+            counting.spirv = makeModule({.fragment = true});
+            ordinary.spirv = makeModule({.fragment = true});
+            for (std::uint32_t word = 0; word < ShaderRecompiler::PipelineSpecialization::SampleCounterWords; ++word) counting.specialization.push_back({ShaderRecompiler::PipelineSpecialization::SampleCounterBase + word, 0u});
+            vertex.variantId = 321;
+            counting.variantId = 322;
+            ordinary.variantId = 323;
+            const auto shadersWith = [&](const ShaderRecompiler::RecompileResult& fragment) {
+                return std::array<CompiledShader, 2>{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+            };
+            const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), VK_NULL_HANDLE, false, {}, {}};
+            State counted{};
+            State uncounted{};
+            uncounted.countsSamples = false;
+            for (const auto* state : {&counted, &uncounted, &counted, &uncounted}) Require(Pipeline::Prebuild(context, *state, VertexInputLayout{}, resources, shadersWith(counting)), "graphics pipeline library prebuild was skipped");
+            const auto built = PipelineLibraryCountersOf(context.device).built;
+            Require(built[0] == 1 && built[1] == 1 && built[2] == 2 && built[3] == 1, "a draw's sample counting did not split the fragment library alone");
+            Require(mock.fragmentLibraryCounters == std::vector<std::uint64_t>{counter.DeviceAddress(), 0u}, "a draw that leaves the counter off did not get a fragment library without a counter address");
+            for (const auto* state : {&counted, &uncounted}) Require(Pipeline::Prebuild(context, *state, VertexInputLayout{}, resources, shadersWith(ordinary)), "graphics pipeline library prebuild was skipped");
+            Require(PipelineLibraryCountersOf(context.device).built[2] == 3, "a draw's sample counting split the library of a fragment shader that does not count");
+            ClearPipelineLibraries(context.device);
+        }
+        Require(mock.live == 0, "sample counter library tests leaked Vulkan objects");
     }
     RuntimeSwitches::Assign(RuntimeSwitch::WideLibraryKeys, false);
 }
@@ -17982,6 +18039,35 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         clampedState.depthBiasClamp = 2.0f;
         BuildPipelineStoreKey(biased, context, clampedState, input, layouts.View(), shaders, VK_IMAGE_LAYOUT_GENERAL);
         Require(biased == clamped, "the depth bias clamp's value entered the key");
+        {
+            const auto encode = [&](const State& drawn, std::span<const CompiledShader> stages) {
+                return EncodeGraphicsPipelineRecipe(MakeGraphicsPipelineRecipe(drawn, input, layouts.View(), stages, VK_IMAGE_LAYOUT_GENERAL));
+            };
+            const auto keyOf = [&](const State& drawn, std::span<const CompiledShader> stages) {
+                std::vector<std::byte> built;
+                BuildPipelineStoreKey(built, context, drawn, input, layouts.View(), stages, VK_IMAGE_LAYOUT_GENERAL);
+                return built;
+            };
+            auto uncounted = state;
+            uncounted.countsSamples = false;
+            Require(keyOf(uncounted, shaders) == original && encode(uncounted, shaders) == encode(state, shaders), "a draw's sample counting entered the key or recipe of shaders that do not count");
+            auto countingFragment = fragment;
+            for (std::uint32_t word = 0; word < ShaderRecompiler::PipelineSpecialization::SampleCounterWords; ++word) countingFragment.specialization.push_back({ShaderRecompiler::PipelineSpecialization::SampleCounterBase + word, 0u});
+            const std::array<CompiledShader, 2> countingShaders{{{Stage::Vertex, &vertex, 0}, {Stage::Fragment, &countingFragment, PipelinePushSlotBytes}}};
+            const auto countedBytes = encode(state, countingShaders);
+            const auto uncountedBytes = encode(uncounted, countingShaders);
+            Require(keyOf(uncounted, countingShaders) != keyOf(state, countingShaders) && countedBytes != uncountedBytes, "a draw that leaves the counter off shares the pipeline of one that counts");
+            GraphicsPipelineRecipe countedRecipe, uncountedRecipe;
+            Require(DecodeGraphicsPipelineRecipe(countedBytes, countedRecipe) && countedRecipe.state.countsSamples && EncodeGraphicsPipelineRecipe(countedRecipe) == countedBytes, "the recipe of a counted draw does not round trip");
+            Require(DecodeGraphicsPipelineRecipe(uncountedBytes, uncountedRecipe) && !uncountedRecipe.state.countsSamples && EncodeGraphicsPipelineRecipe(uncountedRecipe) == uncountedBytes, "the recipe of an uncounted draw does not round trip");
+            Require(!CanonicalPipelineState(uncountedRecipe.state).countsSamples && keyOf(uncountedRecipe.state, countingShaders) == keyOf(uncounted, countingShaders), "a replayed recipe keys another pipeline than its uncounted draw");
+            auto malformed = uncountedBytes;
+            malformed.back() = std::byte{1};
+            Require(!DecodeGraphicsPipelineRecipe(malformed, uncountedRecipe), "a recipe with a redundant counting byte decodes");
+            malformed.back() = std::byte{0};
+            malformed.push_back(std::byte{0});
+            Require(!DecodeGraphicsPipelineRecipe(malformed, uncountedRecipe), "a recipe with bytes after its counting byte decodes");
+        }
         auto compute = module(3);
         compute.bindings.push_back(makeBinding(Role::GuestBuffers, 0, 2, std::vector<std::uint32_t>(8)));
         compute.pushConstants.resize(16);
@@ -19091,6 +19177,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-library-narrow-keys") {
             pipelineLibraryNarrowKeyTests();
+            pipelineLibrarySampleCounterTests();
             pipelineLibraryDynamicDepthBiasTests();
             std::cout << "shader pipeline libraries are keyed only by the state their subset reads\n";
             return 0;
