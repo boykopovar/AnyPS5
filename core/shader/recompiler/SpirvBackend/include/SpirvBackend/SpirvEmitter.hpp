@@ -29,6 +29,7 @@ struct SpirvTargetOptions {
     bool registrationModules = false;
     bool fragmentDescriptorSet = false;
     bool float16DenormPreserve = false;
+    bool coupledF16F64Denorms = false;
     bool spannedWaves = false;
     bool spannedAnySubgroup = false;
     std::array<std::uint32_t, 3> maxWorkgroupSize{};
