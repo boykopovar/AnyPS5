@@ -28,6 +28,7 @@ constexpr std::uint32_t Side = 512;
 constexpr std::uint32_t Format32UInt = 20;
 constexpr std::uint32_t TileR64KBX = 0x1b;
 constexpr std::uint32_t Type2D = 9;
+constexpr std::uint32_t Type2DArray = 13;
 constexpr std::uint64_t SurfaceBytes = std::uint64_t{Side} * Side * 4u;
 constexpr std::uint64_t Stride = 0x10000;
 constexpr std::uint64_t FixedBudget = 16ull << 20u;
@@ -38,28 +39,32 @@ alignas(256) constexpr std::array<std::uint32_t, 8> StoreCode{
     0x7e020280, 0x7e0402f2, 0x7e0602f2, 0x7e0802f2, 0x7e0a02f2, 0xf0201f08, 0x00010200, 0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 12> StoreTwoLayersCode{
+    0x7e020280, 0x7e0602f2, 0x7e0802f2, 0x7e0a02f2, 0x7e0c02f2, 0x7e040280, 0xf0201f28, 0x00010300, 0x7e040281, 0xf0201f28, 0x00010300, 0xbf810000,
+};
+
 std::uint32_t Marker(std::uint32_t surface) {
     return 0x5a000000u | surface;
 }
 
-std::array<std::uint32_t, 8> TextureDescriptor(std::uint64_t address) {
+std::array<std::uint32_t, 8> TextureDescriptor(std::uint64_t address, std::uint32_t layers) {
     return {
         static_cast<std::uint32_t>(address >> 8u),
         static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32UInt << 20u) | (((Side - 1u) & 3u) << 30u),
         ((Side - 1u) >> 2u) | ((Side - 1u) << 14u),
-        0xfacu | (TileR64KBX << 20u) | (Type2D << 28u),
-        0u,
+        0xfacu | (TileR64KBX << 20u) | ((layers > 1u ? Type2DArray : Type2D) << 28u),
+        layers - 1u,
         0u,
         0u,
         0u,
     };
 }
 
-void Record(AgcDriver::VulkanDevice& device, std::uint64_t address) {
+void Record(AgcDriver::VulkanDevice& device, std::uint64_t address, std::uint32_t layers = 1) {
     std::vector<std::uint32_t> userData(16, 0u);
-    const auto texture = TextureDescriptor(address);
+    const auto texture = TextureDescriptor(address, layers);
     std::copy(texture.begin(), texture.end(), userData.begin() + 4);
-    const std::span<const std::uint32_t> code(StoreCode);
+    const auto code = layers > 1u ? std::span<const std::uint32_t>(StoreTwoLayersCode) : std::span<const std::uint32_t>(StoreCode);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{32, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -127,6 +132,39 @@ void CompletedDirtyImage(AgcDriver::VulkanDevice& device, std::uint64_t base, bo
     Require(reclaimed, "submission did not reclaim the completed dirty image");
     Require(kept, "submission reclaimed an image still used by the recorder");
     Require(*reinterpret_cast<const std::uint32_t*>(base) == 0x3f800000u, "reclaim lost the completed shader store");
+}
+
+void ReleaseWhileStoringLayer(AgcDriver::VulkanDevice& device, std::uint64_t base) {
+    const auto second = base + SurfaceBytes;
+    const auto stored = [](std::uint64_t layer) {
+        const std::span<const std::uint32_t> texels(reinterpret_cast<const std::uint32_t*>(layer), SurfaceBytes / sizeof(std::uint32_t));
+        return std::ranges::find(texels, 0x3f800000u) != texels.end();
+    };
+    Record(device, base, 2);
+    device.WaitIdle();
+    {
+        const auto image = StorageTexture::FindLive(base, 2u * SurfaceBytes);
+        Require(image != nullptr && image->Dirty(), "the dispatch did not leave both layers pending in a cached image");
+    }
+    static bool released = false;
+    StorageTexture::SetFlushSelectedHookForTest([] {
+        released = true;
+        static_cast<void>(AgcDriver::Graphics::ReleaseTextureCaches(~std::uint64_t{0}));
+    });
+    StorageTexture::FlushPending(base, static_cast<std::size_t>(SurfaceBytes), nullptr, "test");
+    StorageTexture::SetFlushSelectedHookForTest(nullptr);
+    device.WaitIdle();
+    Require(released, "the store of the first layer never reached the release");
+    Require(stored(base), "the first layer was not stored");
+    Require(!stored(second), "the store of the first layer stored the second one too");
+    {
+        const auto image = StorageTexture::FindLive(base, 2u * SurfaceBytes);
+        Require(image != nullptr && image->Dirty(), "a release took the image whose first layer was being stored");
+    }
+    StorageTexture::FlushPending(second, static_cast<std::size_t>(SurfaceBytes), nullptr, "test");
+    device.WaitIdle();
+    Require(stored(second), "the second layer never reached guest memory");
+    Require(AgcDriver::Graphics::ReleaseTextureCaches(~std::uint64_t{0}) != 0 && StorageTexture::FindLive(base, 2u * SurfaceBytes) == nullptr, "a release did not take the image once both layers were stored");
 }
 
 void SharedImageReclaim(AgcDriver::VulkanDevice& device, std::uint64_t base) {
@@ -343,7 +381,8 @@ int main(int argc, char** argv) {
         const bool cachedCompletedDirtyImage = argc == 2 && std::string(argv[1]) == "--completed-dirty-image-cached";
         const bool completedDirtyImage = argc == 2 && std::string(argv[1]) == "--completed-dirty-image";
         const bool sharedImageReclaim = argc == 2 && std::string(argv[1]) == "--shared-image-reclaim";
-        Require(argc == 1 || budgetOnly || retainedImageBudget || completedDirtyImage || cachedCompletedDirtyImage || sharedImageReclaim, "storage cache budget: unknown arguments");
+        const bool releaseWhileStoring = argc == 2 && std::string(argv[1]) == "--release-while-storing";
+        Require(argc == 1 || budgetOnly || retainedImageBudget || completedDirtyImage || cachedCompletedDirtyImage || sharedImageReclaim || releaseWhileStoring, "storage cache budget: unknown arguments");
 #ifdef _WIN32
         Require(_putenv_s("APS5_TEXTURE_CACHE_MIB", "32") == 0, "cannot set the test cache budget");
 #else
@@ -374,6 +413,11 @@ int main(int argc, char** argv) {
             }
             if (sharedImageReclaim) {
                 SharedImageReclaim(*device, base);
+                release();
+                return 0;
+            }
+            if (releaseWhileStoring) {
+                ReleaseWhileStoringLayer(*device, base);
                 release();
                 return 0;
             }

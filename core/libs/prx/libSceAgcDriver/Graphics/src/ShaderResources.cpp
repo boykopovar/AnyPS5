@@ -2896,7 +2896,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
                             if (stalled.submissions != 0u) noteStalledStretch(cache, present);
                             for (auto it = cache.entries.end(); it != cache.entries.begin();) {
                                 --it;
-                                if (it->texture->Dirty()) {
+                                if (it->texture->HasUnstoredResults()) {
                                     ++storagePending;
                                     continue;
                                 }
