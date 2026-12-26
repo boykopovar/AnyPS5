@@ -2,6 +2,7 @@
 #include "SDL.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -25,13 +26,16 @@ bool pendingWhileMuted = false;
 bool clearedDuringPendingCapture = false;
 bool changeMuteDuringOpen = false;
 std::uint64_t muteState = 0;
-int openAttempts = 0;
+std::atomic<int> openAttempts = 0;
 int opened = 0;
 int closed = 0;
 bool stallNextOpen = false;
 std::latch stallEntered{1};
 std::latch releaseStall{1};
 std::latch abandonedClosed{1};
+bool stallFirstOpen = false;
+std::latch firstOpenEntered{1};
+std::latch releaseFirstOpen{1};
 constexpr SDL_AudioDeviceID AbandonedDevice = 99;
 constexpr std::uint64_t FocusReturned = 4;
 
@@ -54,7 +58,7 @@ extern "C" int SDLCALL SDL_GetDefaultAudioInfo(char** name, SDL_AudioSpec* spec,
 }
 extern "C" void SDLCALL SDL_free(void* memory) { std::free(memory); }
 extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int capture, const SDL_AudioSpec* desired, SDL_AudioSpec* obtained, int) {
-    Require(capture == 1 && name != nullptr && std::string_view(name) == defaultName, "the port was not opened on the default input by name");
+    Require(capture == 1 && (defaultName == nullptr ? name == nullptr : name != nullptr && std::string_view(name) == defaultName), "the port was not opened on the default input by name");
     ++openAttempts;
     if (stallNextOpen) {
         stallNextOpen = false;
@@ -62,7 +66,13 @@ extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int c
         releaseStall.wait();
         return AbandonedDevice;
     }
-    if (failNextOpen) {
+    if (stallFirstOpen) {
+        stallFirstOpen = false;
+        firstOpenEntered.count_down();
+        releaseFirstOpen.wait();
+        return 0;
+    }
+    if (failNextOpen || defaultName == nullptr) {
         failNextOpen = false;
         return 0;
     }
@@ -112,8 +122,49 @@ extern "C" void SDLCALL SDL_ClearQueuedAudio(SDL_AudioDeviceID) {
     clearedDuringPendingCapture = pendingWhileMuted;
 }
 
+namespace {
+bool IsSilent(int port) {
+    std::array<std::int16_t, 256 * 2> block;
+    block.fill(1);
+    Require(sceAudioInInput(port, block.data()) == 256, "a port without a microphone did not return a grain");
+    return std::ranges::all_of(block, [](auto sample) { return sample == 0; });
+}
+
+void CheckMicrophoneThatAppearsLater(bool firstOpenTimesOut) {
+    defaultName = nullptr;
+    haveSamples = true;
+    stallFirstOpen = firstOpenTimesOut;
+    openAttempts = opened = closed = 0;
+    const auto openedAt = std::chrono::steady_clock::now();
+    const int port = sceAudioInOpen(1, 0, 0, 256, 48000, 2);
+    const auto returnedAt = std::chrono::steady_clock::now();
+    if (firstOpenTimesOut) {
+        firstOpenEntered.wait();
+        releaseFirstOpen.count_down();
+    }
+    Require(port > 0 && openAttempts == 1 && (returnedAt - openedAt >= std::chrono::seconds(3)) == firstOpenTimesOut,
+        "the port did not open without a microphone");
+    Require(sceAudioInGetSilentState(port) == 1 && IsSilent(port), "a port without a microphone did not report silence");
+    Require(openAttempts == 1 || std::chrono::steady_clock::now() - returnedAt >= std::chrono::seconds(1),
+        "the failed first open was retried within a second");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    Require(IsSilent(port) && (openAttempts == 1) == firstOpenTimesOut,
+        firstOpenTimesOut ? "a first open that timed out was repeated while no default input was named" : "the failed first open was not retried");
+    defaultName = "Late microphone";
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    Require(!IsSilent(port) && opened == 1 && openedName == "Late microphone" && sceAudioInGetSilentState(port) == 0,
+        "the port did not capture from a microphone that appeared after it was opened");
+    Require(sceAudioInClose(port) == 0 && closed == 1, "the port did not close the microphone that appeared later");
+    haveSamples = false;
+}
+}
+
 int main() {
     try {
+        CheckMicrophoneThatAppearsLater(false);
+        CheckMicrophoneThatAppearsLater(true);
+        defaultName = "Headset microphone";
+        openAttempts = opened = closed = 0;
         std::array<std::int16_t, 256 * 2> block{};
         const int port = sceAudioInOpen(1, 0, 0, 256, 48000, 2);
         Require(port > 0 && opened == 1 && openedName == "Headset microphone", "the port did not open the default input by name");

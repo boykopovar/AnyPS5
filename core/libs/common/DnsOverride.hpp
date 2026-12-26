@@ -30,4 +30,5 @@ private:
 };
 
 bool LookupOverride(const char* hostname, Address& address);
+std::string LookupNode(const std::string& hostname);
 }

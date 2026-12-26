@@ -72,7 +72,7 @@ void* APS5_VABI _Ttotm_nid_postfix(void* time, std::int64_t seconds, int isdst) 
         static_cast<std::int32_t>(static_cast<std::uint32_t>(days)),
         isdst,
     };
-    if (!GuestCopyOut_nid_no_patch(time, fields.data(), sizeof(fields))) throw std::invalid_argument("_Ttotm: an unwritable time structure");
+    if (!GuestCopyOut_nid_no_patch(time, fields.data(), sizeof(fields))) GuestFault_nid_no_patch(__func__);
     return time;
 }
 
@@ -155,15 +155,13 @@ int APS5_VABI _WScanf_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI sceLibcInternalUnknown_yc_vi84_2aE_nid_no_patch() {
+int APS5_VABI _ZN6Dinkum7codecvt10_Cvt_checkEmm_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
-APS5_EXPORT("yc-vi84-2aE", sceLibcInternalUnknown_yc_vi84_2aE_nid_no_patch);
 
-int APS5_VABI sceLibcInternalUnknown_n9_NJEULZ_0_nid_no_patch() {
+int APS5_VABI _ZNKSt24_Iostream_error_category7messageEi_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
-APS5_EXPORT("n9-NJEULZ-0", sceLibcInternalUnknown_n9_NJEULZ_0_nid_no_patch);
 }

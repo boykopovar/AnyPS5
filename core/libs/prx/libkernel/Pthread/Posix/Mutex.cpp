@@ -31,7 +31,7 @@ bool _isStaticInitializer(PthreadMutex mutex) {
 }
 
 PthreadMutexPrivate* _priorityProtected(PthreadMutex* mutex, const char* funcName) {
-    if (!mutex) throw std::runtime_error(std::string(funcName) + ": null mutex");
+    if (!mutex) GuestFault_nid_no_patch(funcName);
     const PthreadMutex current = std::atomic_ref<PthreadMutex>(*mutex).load(std::memory_order_acquire);
     if (reinterpret_cast<std::uintptr_t>(current) <= POSIX_MUTEX_DESTROYED || current->_protocol != POSIX_PRIO_PROTECT) return nullptr;
     return current;
@@ -107,9 +107,9 @@ int APS5_VABI pthread_mutex_timedlock_nid_postfix(PthreadMutex* mutex, const Ker
     if (!abstime) return pthread_mutex_lock_nid_postfix(mutex);
     _initializeStatic(mutex, __func__);
     if (scePthreadMutexTrylock(mutex) == 0) return 0;
-    KernelUseconds usec = 0;
-    if (!PosixThread::RelativeMicroseconds(GUEST_REALTIME_CLOCK, abstime, &usec)) return POSIX_EINVAL;
-    return PosixThread::ToErrno(scePthreadMutexTimedlock(mutex, usec));
+    std::uint64_t deadlineNanos = 0;
+    if (!PosixThread::AbsoluteDeadlineNanos(GUEST_REALTIME_CLOCK, abstime, &deadlineNanos)) return POSIX_EINVAL;
+    return PosixThread::ToErrno(MutexOperations::LockUntil(mutex, deadlineNanos));
 }
 
 int APS5_VABI pthread_mutex_trylock_nid_postfix(PthreadMutex* mutex) {
@@ -136,7 +136,7 @@ int APS5_VABI pthread_mutex_reltimedlock_np_nid_postfix(PthreadMutex* mutex, Ker
 int APS5_VABI pthread_mutex_getprioceiling_nid_postfix(const PthreadMutex* mutex, int* prioceiling) {
     auto* current = _priorityProtected(const_cast<PthreadMutex*>(mutex), "pthread_mutex_getprioceiling");
     if (!current) return POSIX_EINVAL;
-    if (!prioceiling) throw std::runtime_error("pthread_mutex_getprioceiling: null prioceiling");
+    if (!prioceiling) GuestFault_nid_no_patch(__func__);
     const int savedErrno = errno;
     const int ceiling = current->_ceiling;
     if (!GuestCopyOut_nid_no_patch(prioceiling, &ceiling, sizeof(ceiling))) {

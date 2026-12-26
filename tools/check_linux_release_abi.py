@@ -1,4 +1,6 @@
 import argparse
+import errno
+import io
 import os
 import re
 import shutil
@@ -61,24 +63,53 @@ def read_version_info(path):
 def check_archive(path, scratch):
     count = 0
     issues = []
-    with tarfile.open(path, "r|gz") as archive:
-        for member in archive:
-            parts = PurePosixPath(member.name).parts
-            if len(parts) != 2 or parts[0] != "libs" or not RUNTIME.search(parts[1]):
-                continue
-            if not member.isfile():
-                raise ValueError(f"{path}:{member.name}: expected a regular runtime file")
-            with archive.extractfile(member) as source, scratch.open("wb") as output:
-                shutil.copyfileobj(source, output)
-            try:
-                findings = list(incompatible_versions(read_version_info(scratch)))
-            except ValueError as error:
-                raise ValueError(f"{path}:{member.name}: {error}") from error
-            issues.extend(f"{path}:{member.name}: {finding}" for finding in findings)
-            count += 1
+    try:
+        with tarfile.open(path, "r|gz") as archive:
+            for member in archive:
+                parts = PurePosixPath(member.name).parts
+                if len(parts) != 2 or parts[0] != "libs" or not RUNTIME.search(parts[1]):
+                    continue
+                if not member.isfile():
+                    raise ValueError(f"{path}:{member.name}: expected a regular runtime file")
+                with archive.extractfile(member) as source, scratch.open("wb") as output:
+                    shutil.copyfileobj(source, output)
+                try:
+                    findings = list(incompatible_versions(read_version_info(scratch)))
+                except ValueError as error:
+                    raise ValueError(f"{path}:{member.name}: {error}") from error
+                issues.extend(f"{path}:{member.name}: {finding}" for finding in findings)
+                count += 1
+    except tarfile.TarError as error:
+        raise ValueError(f"{path}: {error}") from error
     if not count:
         raise ValueError(f"{path}: no runtime libraries under libs/")
     return count, issues
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def main(argv=None):
@@ -96,7 +127,7 @@ def main(argv=None):
                 count, issues = check_archive(archive, scratch)
                 for issue in issues:
                     print(issue, file=sys.stderr)
-                print(f"{archive}: checked {count} runtime libraries")
+                write_stdout(f"{archive}: checked {count} runtime libraries\n")
                 failed = failed or bool(issues)
     except (OSError, ValueError, tarfile.TarError) as error:
         parser.error(str(error))

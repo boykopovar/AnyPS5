@@ -50,6 +50,22 @@ class RuntimeCallGraphTests(unittest.TestCase):
         self.assertEqual([item["calls"] for item in graph["edges"]], [4, 3])
         self.assertEqual(graph["edges"][1]["import"]["name"], "sceAudioOutOutput")
 
+    def test_loader_accepts_utf8_bom(self):
+        self.path.write_bytes(json.dumps(document()).encode("utf-8-sig"))
+        graph = runtime_call_graph.load_graph(self.path)
+        self.assertEqual(graph["total_calls"], 12)
+        self.assertEqual(len(graph["edges"]), 2)
+
+    def test_loader_rejects_duplicate_json_fields(self):
+        top_level = '{"version": 1, "total_calls": 1, "total_calls": 2, "dropped_callsite_events": 0, "edges": []}'
+        nested_edge = json.dumps(edge())[:-1] + ', "calls": 2}'
+        nested = '{"version": 1, "total_calls": 1, "dropped_callsite_events": 0, "edges": [' + nested_edge + ']}'
+        for raw in (top_level, nested):
+            with self.subTest(raw=raw):
+                self.path.write_text(raw, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "duplicate JSON field"):
+                    runtime_call_graph.load_graph(self.path)
+
     def test_redirected_output_keeps_unicode_module_names(self):
         name = "音声.guest.prx"
         self.write(document([edge(consumer=name)]))
@@ -84,14 +100,26 @@ class RuntimeCallGraphTests(unittest.TestCase):
                           provider_address="0xabc0")
         graph = runtime_call_graph.load_graph(self.write(document([unresolved])))
         text = runtime_call_graph.report(graph, unresolved_only=True)
-        self.assertIn("<unresolved> (0x9980)", text)
-        self.assertIn("<unresolved> (0xabc0)", text)
+        self.assertIn("&lt;unresolved&gt; (0x9980)", text)
+        self.assertIn("&lt;unresolved&gt; (0xabc0)", text)
         self.assertNotIn("engine.guest.prx", text)
 
     def test_markdown_cells_escape_pipes_and_newlines(self):
         graph = runtime_call_graph.load_graph(self.write(document([edge(name="line|one\ntwo")])))
         text = runtime_call_graph.report(graph, library="libSceAudioOut")
-        self.assertIn(r"line\|one two", text)
+        self.assertIn("line&#124;one two", text)
+
+    def test_markdown_cells_escape_html_and_keep_plain_names(self):
+        item = edge(consumer="my_game.guest.prx", library="libc", name="std::vector<int*>::at(int&)")
+        text = runtime_call_graph.report(runtime_call_graph.load_graph(self.write(document([item]))), library="libc")
+        self.assertIn("| my_game.guest.prx+0x120 | libc / std::vector&lt;int&#42;&gt;::at(int&amp;) |", text)
+
+    def test_json_output_keeps_names_unescaped(self):
+        self.write(document([edge(library="libc", name="std::vector<int>::at")]))
+        done = subprocess.run([sys.executable, runtime_call_graph.__file__, str(self.path), "--json", "--library", "libc"],
+                              capture_output=True, text=True, timeout=10)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["edges"][0]["import"]["name"], "std::vector<int>::at")
 
     def test_rejects_unsupported_version(self):
         value = document()
@@ -172,6 +200,14 @@ class RuntimeCallGraphTests(unittest.TestCase):
                                        capture_output=True, text=True)
         self.assertEqual(invalid_limit.returncode, 2)
         self.assertIn("--limit must be non-negative", invalid_limit.stderr)
+
+    def test_runs_as_a_package_module(self):
+        self.write(document())
+        root = Path(runtime_call_graph.__file__).resolve().parents[1]
+        run = subprocess.run([sys.executable, "-m", "tools.runtime_call_graph", str(self.path)],
+                             cwd=root, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("# Runtime import provider graph", run.stdout)
 
 
 if __name__ == "__main__":

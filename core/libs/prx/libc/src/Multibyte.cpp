@@ -541,16 +541,16 @@ int APS5_VABI wcstombs_s_nid_postfix(
     return WideToMultibyteChecked_nid_no_patch(result, destination, capacity, source, limit);
 }
 
-std::size_t APS5_VABI mbsrtowcs_nid_postfix(std::uint16_t* destination, const char** source, std::size_t capacity, void* state) {
+std::size_t APS5_VABI mbsrtowcs_nid_no_patch(std::uint16_t* destination, const char** source, std::size_t capacity, void* state) {
     thread_local unsigned char internal[StateSize]{};
     auto* const conversionState = state ? static_cast<unsigned char*>(state) : internal;
     unsigned char entryState[StateSize];
     std::memcpy(entryState, conversionState, StateSize);
     const char* cursor = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&cursor, source, sizeof(cursor))) GuestFault_nid_no_patch(__func__);
+    if (!GuestCopyIn_nid_no_patch(&cursor, source, sizeof(cursor))) GuestFault_nid_no_patch("mbsrtowcs_nid_postfix");
     if (destination) {
         const std::uint16_t zero = 0;
-        if (!GuestCopyOut_nid_no_patch(destination, &zero, sizeof(zero))) GuestFault_nid_no_patch(__func__);
+        if (!GuestCopyOut_nid_no_patch(destination, &zero, sizeof(zero))) GuestFault_nid_no_patch("mbsrtowcs_nid_postfix");
     }
     if (!cursor) {
         std::memset(conversionState, 0, StateSize);
@@ -562,31 +562,39 @@ std::size_t APS5_VABI mbsrtowcs_nid_postfix(std::uint16_t* destination, const ch
     try {
         converted = LocaleStringToWide(destination, cursor, capacity, conversionState, position, error);
         if (destination) {
-            if (!GuestCopyOut_nid_no_patch(source, &cursor, sizeof(cursor))) GuestFault_nid_no_patch(__func__);
-            if (!GuestCopyOut_nid_no_patch(source, &position, sizeof(position))) GuestFault_nid_no_patch(__func__);
+            if (!GuestCopyOut_nid_no_patch(source, &cursor, sizeof(cursor))) GuestFault_nid_no_patch("mbsrtowcs_nid_postfix");
+            if (!GuestCopyOut_nid_no_patch(source, &position, sizeof(position))) GuestFault_nid_no_patch("mbsrtowcs_nid_postfix");
         }
     } catch (...) {
         std::memcpy(conversionState, entryState, StateSize);
         throw;
     }
     if (converted == Invalid) {
-        if (error == 14) GuestFault_nid_no_patch(__func__);
+        if (error == 14) GuestFault_nid_no_patch("mbsrtowcs_nid_postfix");
         errno = error;
     }
     return converted;
 }
 
-std::size_t APS5_VABI mbstowcs_nid_postfix(std::uint16_t* dest, const char* src, std::size_t size) {
+std::size_t APS5_VABI mbsrtowcs_nid_postfix(std::uint16_t* destination, const char** source, std::size_t capacity, void* state) {
+    return mbsrtowcs_nid_no_patch(destination, source, capacity, state);
+}
+
+std::size_t APS5_VABI mbstowcs_nid_no_patch(std::uint16_t* dest, const char* src, std::size_t size) {
     if (!src) return 0;
     unsigned char state[StateSize]{};
     const char* position = src;
     int error = 0;
     const auto converted = LocaleStringToWide(dest, src, size, state, position, error);
     if (converted == Invalid) {
-        if (error == 14) GuestFault_nid_no_patch(__func__);
+        if (error == 14) GuestFault_nid_no_patch("mbstowcs_nid_postfix");
         errno = error;
     }
     return converted;
+}
+
+std::size_t APS5_VABI mbstowcs_nid_postfix(std::uint16_t* dest, const char* src, std::size_t size) {
+    return mbstowcs_nid_no_patch(dest, src, size);
 }
 
 }

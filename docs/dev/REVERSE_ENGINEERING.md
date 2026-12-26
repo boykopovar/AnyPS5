@@ -19,7 +19,7 @@ one settles, and how to cite it.
 
 When sources disagree, say so in the pull request and in the debt entry.
 
-[prosper](https://github.com/mattias800/prosper)'s console oracle has published such measurements for libSceRtc, libc, libSceHttp, libSceNet, libSceUserService, libkernel and libSceAgc's packet builders. `python3 tools/library-oracle/library_oracle.py` replays them against the built modules, after `cmake --build build --target library_oracle_replay libs`, which builds the replay executable and the unpatched modules it loads from `build/core/libs/libs/unpatched`: it downloads the measurements from a pinned commit, checks their digest and fails on a result that is not in [known.tsv](../../tools/library-oracle/known.tsv). A pull request that fixes a listed case removes its line, and one that adds a difference explains it there.
+[prosper](https://github.com/mattias800/prosper)'s console oracle has published such measurements for libSceRtc, libc, libSceHttp, libSceNet, libSceUserService, libkernel and libSceAgc's packet builders. `python3 tools/library-oracle/library_oracle.py` replays them against the built modules, after `cmake --build build --target library_oracle_replay libs`, which builds the replay executable and the unpatched modules it loads from `build/core/libs/libs/unpatched`: it downloads the measurements from a pinned commit, checks their digest and fails on a result that is not in [known.tsv](../../tools/library-oracle/known.tsv). A listed difference covers only the values in its last column, where `*` stands for any value, so another wrong result of the same call still fails. A pull request that fixes a listed case removes its line, and one that adds or changes a difference explains it there; `--write-known` fills in the values.
 
 To replay only libc with the [single-configuration Ninja build](BUILD.md#full-build), run `cmake --build build --target library_oracle_replay libc`. On Windows, copy the [MinGW runtime DLLs](BUILD.md#windows-setup-and-troubleshooting) from the compiler used for the build into `build/core/libs/libs/unpatched` beside `libc.prx`. Run `python tools/library-oracle/library_oracle.py libc` on Windows or `python3 tools/library-oracle/library_oracle.py libc` on Linux. If the module fails to load, its cases can report `MISSING` even when the file exists.
 
@@ -250,4 +250,9 @@ unimplemented. Rerun startup to confirm whether the original failure is gone.
   even when no code symbols were found.
 - `python3 tools/nid_names.py --from-file symbols.txt --json` computes NIDs for a UTF-8 list without a database.
   Put one symbol name per nonempty line. Repeat `--from-file` for several files or pass `--from-file -` to read stdin.
+- `tools/sce_error.py <query>` looks up the SCE error codes defined in `core/libs/prx`. A query is a hexadecimal code,
+  a signed decimal code or part of a name: `python3 tools/sce_error.py 0x80020016`,
+  `python3 tools/sce_error.py EINVAL --library libkernel`.
+  An unknown code lists the libraries that use its facility. `--facilities` lists every facility, and `--conflicts` lists
+  names with more than one code and codes with more than one name in a library. Add `--json` for machine-readable output.
 - `tools/inspect_self.py <input>` prints the SELF record and inner ELF header metadata as JSON. It does not validate a conversion or decrypt segments.

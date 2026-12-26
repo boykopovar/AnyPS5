@@ -167,7 +167,8 @@ void verifyEmittedBarriers() {
 void verifyLdsLockFenceDrivers() {
     for (const auto& item : Cases) {
         require(AgcDriver::LdsLockFencesRequired(item.driver) == (item.driver == VK_DRIVER_ID_MOLTENVK), "driver " + std::to_string(static_cast<int>(item.driver)) + ": expected LDS lock fences only on MoltenVK");
-        require(AgcDriver::DeviceAtomicWorkgroupMemoryBarriersRequired(item.driver) == (item.driver == VK_DRIVER_ID_AMD_PROPRIETARY), "driver " + std::to_string(static_cast<int>(item.driver)) + ": expected workgroup-memory device atomic barriers only on AMD proprietary");
+        require(!AgcDriver::DeviceAtomicWorkgroupMemoryBarriersRequired(item.driver, "26.12.1 (LLPC)"), "driver " + std::to_string(static_cast<int>(item.driver)) + ": expected no workgroup-memory device atomic barriers with the LLPC compiler");
+        require(AgcDriver::DeviceAtomicWorkgroupMemoryBarriersRequired(item.driver, "26.12.1 (AMD proprietary shader compiler)") == (item.driver == VK_DRIVER_ID_AMD_PROPRIETARY), "driver " + std::to_string(static_cast<int>(item.driver)) + ": expected workgroup-memory device atomic barriers only on AMD proprietary");
     }
 }
 

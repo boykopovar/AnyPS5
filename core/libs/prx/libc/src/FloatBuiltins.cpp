@@ -500,7 +500,11 @@ std::int64_t APS5_VABI __fixsfdi_nid_postfix(float a) { return FixSigned<std::in
 Int128 APS5_VABI __fixsfti_nid_postfix(float a) { return FixSigned<Int128, Uint128>(a); }
 std::int32_t APS5_VABI __fixdfsi_nid_postfix(double a) { return FixSigned<std::int32_t, std::uint64_t>(a); }
 std::int64_t APS5_VABI __fixdfdi_nid_postfix(double a) { return FixSigned<std::int64_t, std::uint64_t>(a); }
-Int128 APS5_VABI __fixdfti_nid_postfix(double a) { return FixSigned<Int128, Uint128>(a); }
+Int128 APS5_VABI __fixdfti_nid_no_patch(double a) { return FixSigned<Int128, Uint128>(a); }
+
+Int128 APS5_VABI __fixdfti_nid_postfix(double a) {
+    return __fixdfti_nid_no_patch(a);
+}
 std::uint32_t APS5_VABI __fixunssfsi_nid_postfix(float a) { return FixUnsigned<std::uint32_t>(a); }
 std::uint64_t APS5_VABI __fixunssfdi_nid_postfix(float a) { return FixUnsigned<std::uint64_t>(a); }
 Uint128 APS5_VABI __fixunssfti_nid_postfix(float a) { return FixUnsigned<Uint128>(a); }
@@ -622,31 +626,6 @@ long double APS5_VABI cargl_nid_postfix(__complex__ long double z) { return atan
 double APS5_VABI cabs_nid_postfix(__complex__ double z) { return hypot_nid_postfix(__real__ z, __imag__ z); }
 float APS5_VABI cabsf_nid_postfix(__complex__ float z) { return hypotf_nid_postfix(__real__ z, __imag__ z); }
 long double APS5_VABI cabsl_nid_postfix(__complex__ long double z) { return hypotl_nid_postfix(__real__ z, __imag__ z); }
-
-__complex__ double APS5_VABI ccos_nid_postfix(__complex__ double z) {
-    const auto result = std::cos(std::complex<double>(__real__ z, __imag__ z));
-    return MakeComplex(result.real(), result.imag());
-}
-
-__complex__ double APS5_VABI ccosh_nid_postfix(__complex__ double z) {
-    const auto result = std::cosh(std::complex<double>(__real__ z, __imag__ z));
-    return MakeComplex(result.real(), result.imag());
-}
-
-__complex__ double APS5_VABI cexp_nid_postfix(__complex__ double z) {
-    const auto result = std::exp(std::complex<double>(__real__ z, __imag__ z));
-    return MakeComplex(result.real(), result.imag());
-}
-
-__complex__ double APS5_VABI csin_nid_postfix(__complex__ double z) {
-    const auto result = std::sin(std::complex<double>(__real__ z, __imag__ z));
-    return MakeComplex(result.real(), result.imag());
-}
-
-__complex__ double APS5_VABI csinh_nid_postfix(__complex__ double z) {
-    const auto result = std::sinh(std::complex<double>(__real__ z, __imag__ z));
-    return MakeComplex(result.real(), result.imag());
-}
 
 __complex__ double APS5_VABI csqrt_nid_postfix(__complex__ double z) {
     const auto result = std::sqrt(std::complex<double>(__real__ z, __imag__ z));
@@ -816,31 +795,6 @@ __complex__ float APS5_VABI ctanhf_nid_postfix(__complex__ float z) {
 
 __complex__ float APS5_VABI cpowf_nid_postfix(__complex__ float x, __complex__ float y) {
     const auto result = std::pow(std::complex<float>(__real__ x, __imag__ x), std::complex<float>(__real__ y, __imag__ y));
-    return MakeComplex(result.real(), result.imag());
-}
-
-__complex__ long double APS5_VABI ccosl_nid_postfix(__complex__ long double z) {
-    const auto result = std::cos(std::complex<long double>(__real__ z, __imag__ z));
-    return MakeComplex(result.real(), result.imag());
-}
-
-__complex__ long double APS5_VABI ccoshl_nid_postfix(__complex__ long double z) {
-    const auto result = std::cosh(std::complex<long double>(__real__ z, __imag__ z));
-    return MakeComplex(result.real(), result.imag());
-}
-
-__complex__ long double APS5_VABI cexpl_nid_postfix(__complex__ long double z) {
-    const auto result = std::exp(std::complex<long double>(__real__ z, __imag__ z));
-    return MakeComplex(result.real(), result.imag());
-}
-
-__complex__ long double APS5_VABI csinl_nid_postfix(__complex__ long double z) {
-    const auto result = std::sin(std::complex<long double>(__real__ z, __imag__ z));
-    return MakeComplex(result.real(), result.imag());
-}
-
-__complex__ long double APS5_VABI csinhl_nid_postfix(__complex__ long double z) {
-    const auto result = std::sinh(std::complex<long double>(__real__ z, __imag__ z));
     return MakeComplex(result.real(), result.imag());
 }
 

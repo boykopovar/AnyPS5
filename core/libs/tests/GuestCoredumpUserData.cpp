@@ -40,6 +40,16 @@ bool Throws(TCall call, const char* function) {
     return false;
 }
 
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try { call(); }
+    catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 void RequireWritesRefused(const std::array<unsigned char, 64>& region) {
     Require(sceCoredumpWriteUserData(region.data(), region.size()) == NotInCoredumpHandler);
     Require(sceCoredumpWriteUserData(region.data(), 1) == NotInCoredumpHandler);
@@ -145,6 +155,9 @@ int main() {
     RequireWriteLoadRefused();
     RequireWritesRefused(region);
     RequireAttaches(region, 0);
+    const auto* unreadableName = reinterpret_cast<const char*>(std::uintptr_t{0x10});
+    Require(Faults([&] { sceCoredumpAttachUserFile(0, unreadableName); }, "sceCoredumpAttachUserFile"));
+    Require(Faults([&] { sceCoredumpAttachMemoryRegionAsUserFile(0, region.data(), 0x1618, unreadableName); }, "sceCoredumpAttachMemoryRegionAsUserFile"));
     sceCoredumpDebugTextOut(text, static_cast<int>(sizeof(text) - 1));
     sceCoredumpDebugTextOut(text, 8);
     sceCoredumpDebugTextOut(text, 0);
@@ -170,10 +183,10 @@ int main() {
     Require(sceCoredumpWriteUserData(region.data(), SIZE_MAX) == InvalidArgument);
     Require(Throws([&] { sceCoredumpDebugTextOut(nullptr, 4); }, "sceCoredumpDebugTextOut"));
     Require(Throws([&] { sceCoredumpDebugTextOut(text, -1); }, "sceCoredumpDebugTextOut"));
-    const auto* unreadable = reinterpret_cast<const char*>(std::uintptr_t{0x10});
-    sceCoredumpDebugTextOut(unreadable, 0);
-    Require(sceCoredumpAttachUserFile(1, unreadable) == InvalidArgument);
-    Require(Throws([&] { sceCoredumpDebugTextOut(unreadable, 4); }, "sceCoredumpDebugTextOut"));
+    sceCoredumpDebugTextOut(unreadableName, 0);
+    Require(Faults([&] { sceCoredumpAttachUserFile(1, unreadableName); }, "sceCoredumpAttachUserFile"));
+    Require(Faults([&] { sceCoredumpAttachMemoryRegionAsUserFile(1, region.data(), region.size(), unreadableName); }, "sceCoredumpAttachMemoryRegionAsUserFile"));
+    Require(Throws([&] { sceCoredumpDebugTextOut(unreadableName, 4); }, "sceCoredumpDebugTextOut"));
     RequireEarlyTerminatorSkipsUnreadableMiddle();
     Require(sceCoredumpAttachUserFile(1, nullptr) == InvalidArgument);
     Require(sceCoredumpAttachMemoryRegionAsUserFile(1, nullptr, region.size(), "a.txt") == NotInCoredumpHandler);

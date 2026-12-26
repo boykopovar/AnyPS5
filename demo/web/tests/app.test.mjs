@@ -1798,3 +1798,106 @@ test("changing input does not let its old release request end the new inspection
   await setImmediate();
   assert.equal(get("convert").disabled, false);
 });
+
+test("a new input error does not inherit logs, phase or filename from a previous job", async t => {
+  const { get, workers } = await setup(t, "no-stale-failure-context");
+  const first = await selected(get, workers, "secret-game.zip");
+  await get("convert").onclick();
+  await first.onmessage({ data: { type: "progress", stage: 1, appCount: 1, appIndex: 0, appName: "secret-game.zip", input: "eboot.bin" } });
+  await first.onmessage({ data: { type: "progress", appName: "secret-game.zip", message: "private native log line" } });
+  await first.onmessage({ data: { type: "error", message: "first failure" } });
+  const firstReport = get("error").children[1].children[1].textContent;
+  assert.match(firstReport, /private native log line/u);
+  assert.match(firstReport, /secret-game\.zip · eboot\.bin/u);
+
+  get("file").files = [{ name: "readme.txt" }];
+  get("file").onchange();
+  await setImmediate();
+  const secondReport = get("error").children[1].children[1].textContent;
+  assert.doesNotMatch(secondReport, /private native log line/u);
+  assert.doesNotMatch(secondReport, /secret-game\.zip/u);
+  assert.doesNotMatch(secondReport, /Phase:/u);
+  assert.match(secondReport, /Input: readme\.txt/u);
+});
+
+test("changing input after completion clears previous logs before a later error", async t => {
+  const { get, workers } = await setup(t, "change-clears-logs");
+  const first = await selected(get, workers, "finished.zip");
+  await get("convert").onclick();
+  await first.onmessage({ data: { type: "progress", appName: "finished.zip", message: "completed log line" } });
+  await first.onmessage({ data: { type: "complete", mode: "memory", blob: new Blob(["zip"]), outputName: "main.elf", size: 3, release: "v1-test", apps: 1 } });
+  get("change").onclick();
+  assert.equal(get("log").textContent, "");
+
+  get("file").files = [{ name: "notes.txt" }];
+  get("file").onchange();
+  await setImmediate();
+  const report = get("error").children[1].children[1].textContent;
+  assert.doesNotMatch(report, /completed log line/u);
+  assert.doesNotMatch(report, /finished\.zip/u);
+  assert.match(report, /Input: notes\.txt/u);
+});
+
+test("patch preflight failure reports the patch filename without stale inspection phase", async t => {
+  const { get, workers } = await setup(t, "patch-failure-context");
+  get("file").files = [{ name: "app.zip" }];
+  get("file").onchange();
+  await workers[0].onmessage({ data: { type: "progress", phaseKey: "inspectingFiles", appName: "app.zip", input: "sce_module/lib.prx", completed: 1, total: 1 } });
+  await inspect(workers[0], 1, []);
+  get("patch").files = [new File([new Uint8Array([0xff, 0xfe])], "broken.toml")];
+  await get("patch").onchange();
+  await get("convert").onclick();
+  const report = get("error").children[1].children[1].textContent;
+  assert.match(report, /Input: broken\.toml/u);
+  assert.doesNotMatch(report, /sce_module\/lib\.prx/u);
+  assert.doesNotMatch(report, /Phase:/u);
+});
+
+test("worker messageerror fails cleanly and restores selection", async t => {
+  const { get, workers } = await setup(t, "worker-messageerror");
+  const current = await selected(get, workers, "app.zip");
+  await get("convert").onclick();
+  await current.onmessageerror();
+  assert.equal(current.terminated, true);
+  assert.equal(get("error").hidden, false);
+  assert.equal(get("error").children[0].textContent, translate("en", "workerStopped"));
+  assert.equal(get("drop").hidden, false);
+  assert.equal(get("cancel").hidden, true);
+  assert.equal(get("choose").disabled, false);
+
+  const replacement = await selected(get, workers, "next.zip");
+  assert.equal(replacement.terminated, false);
+  assert.equal(get("archive-name").textContent, "next.zip");
+});
+
+test("beforeunload warns only while inspection, conversion or cleanup is active", async t => {
+  const windowListeners = new Map();
+  const cleanup = deferred();
+  const { get, workers } = await setup(t, "beforeunload-guard", {
+    addEventListener(type, listener) { windowListeners.set(type, listener); },
+    showSaveFilePicker: async () => ({ async createWritable() { return { abort: () => cleanup.promise }; } })
+  });
+  const beforeunload = windowListeners.get("beforeunload");
+  assert.equal(typeof beforeunload, "function");
+  const trigger = () => {
+    let prevented = false;
+    beforeunload({ preventDefault() { prevented = true; } });
+    return prevented;
+  };
+
+  assert.equal(trigger(), false);
+  get("file").files = [{ name: "app.zip" }];
+  get("file").onchange();
+  assert.equal(trigger(), true);
+  await inspect(workers[0], 1, []);
+  assert.equal(trigger(), false);
+
+  await get("convert").onclick();
+  assert.equal(trigger(), true);
+  const cancelling = get("cancel").onclick();
+  await setImmediate();
+  assert.equal(trigger(), true);
+  cleanup.resolve();
+  await cancelling;
+  assert.equal(trigger(), false);
+});

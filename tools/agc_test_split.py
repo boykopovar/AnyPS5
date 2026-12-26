@@ -1,4 +1,6 @@
 import argparse
+import errno
+import io
 import os
 import re
 import subprocess
@@ -825,16 +827,22 @@ def fragment_path(name):
 
 
 def command_refactor(root):
-    text = (root / LISTS).read_text(encoding="utf-8")
+    try:
+        text = (root / LISTS).read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        raise SplitError(str(error)) from error
     changed = refactor(text)
     if changed == text:
         sys.exit(f"{LISTS} already registers its default tests through agc_add_default_test")
     write_lf(root / LISTS, changed)
-    print(LISTS)
+    write_stdout(LISTS + "\n")
 
 
 def command_split(root):
-    text = (root / LISTS).read_text(encoding="utf-8")
+    try:
+        text = (root / LISTS).read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        raise SplitError(str(error)) from error
     if is_split(text):
         sys.exit(f"{LISTS} already includes {FRAGMENTS}")
     lists, fragments = migrated(text, execution_targets(root))
@@ -844,7 +852,7 @@ def command_split(root):
     for name, body in fragments.items():
         write_lf(root / fragment_path(name), body)
     write_lf(root / LISTS, lists)
-    print(f"{len(fragments)} fragments in {FRAGMENTS}, {len(lists.splitlines())} lines left in {LISTS}")
+    write_stdout(f"{len(fragments)} fragments in {FRAGMENTS}, {len(lists.splitlines())} lines left in {LISTS}\n")
 
 
 def merge(base, ours, theirs, label):
@@ -904,7 +912,10 @@ def command_resolve(root):
     def read(path):
         file = root / path
         if file.exists():
-            return file.read_text(encoding="utf-8")
+            try:
+                return file.read_text(encoding="utf-8")
+            except UnicodeDecodeError as error:
+                raise SplitError(f"{path}: {error}") from error
         return "" if path in deleted_fragments else None
 
     try:
@@ -920,9 +931,35 @@ def command_resolve(root):
     clean = [path for path in written if path not in conflicted]
     if clean:
         git(root, "add", "-A", "--", *clean)
-    print("\n".join(sorted(written)))
+    write_stdout("\n".join(sorted(written)) + "\n")
     if conflicted:
         sys.exit("resolve the conflict markers in " + ", ".join(conflicted) + ", then git add them")
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def main(argv=None):
@@ -948,6 +985,8 @@ def main(argv=None):
     except SplitError as error:
         sys.exit(f"{LISTS}: {error}")
     except OSError as error:
+        sys.exit(f"{LISTS}: {error}")
+    except UnicodeDecodeError as error:
         sys.exit(f"{LISTS}: {error}")
 
 

@@ -537,7 +537,8 @@ KernelModule APS5_VABI sceSysmoduleLoadModuleByNameInternal(const char* fname, s
     KernelModule result = static_cast<KernelModule>(SCE_KERNEL_ERROR_ENOENT);
     const auto attempt = [&](const char* root, const char* tier, const char* ext) {
         std::snprintf(path, sizeof(path), "/%s/%s/lib/%s.%s", root, tier, name.c_str(), ext);
-        result = sceKernelLoadStartModule(path, args, argp, flags, nullptr, res);
+        result = flags == 0x10000 ? sceKernelLoadStartModuleForSysmodule(path, args, argp, flags, nullptr, res)
+                                : sceKernelLoadStartModule(path, args, argp, flags, nullptr, res);
         return result > 0;
     };
     if (sandbox != nullptr &&

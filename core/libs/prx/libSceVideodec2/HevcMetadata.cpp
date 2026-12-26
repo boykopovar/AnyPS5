@@ -342,7 +342,11 @@ std::pair<unsigned, Videodec2Hevc::Sps> ParseSps(Bits& bits) {
     if (bits.Read(1) != 0) Vui(bits, sublayers, info);
     if (bits.Read(1) != 0 && bits.Read(8) != 0) sps.unsupported = "HEVC SPS extension metadata is unsupported";
     if (sublayers != 0) sps.unsupported = "HEVC sub-layer metadata projection is unsupported";
-    if (info.conformanceWindow || info.defaultDisplayWindow) sps.unsupported = "HEVC crop/window metadata projection is unsupported";
+    info.cropping = static_cast<std::uint8_t>(info.conformanceWindow);
+    info.cropLeft = info.confLeft;
+    info.cropRight = info.confRight;
+    info.cropTop = info.confTop;
+    info.cropBottom = info.confBottom;
     return {id, std::move(sps)};
 }
 
