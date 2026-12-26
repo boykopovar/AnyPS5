@@ -589,6 +589,7 @@ int APS5_VABI sceVideoOutSetGlobalBlendSpace(int handle, uint32_t space, uint32_
 }
 
 int APS5_VABI sceVideoOutVrrUnpegFromFixedRate(int handle) try {
+    if (handle == -1) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     return 0;
 } catch (const ProcessShutdown&) {
@@ -596,6 +597,7 @@ int APS5_VABI sceVideoOutVrrUnpegFromFixedRate(int handle) try {
 }
 
 int APS5_VABI sceVideoOutVrrPegToFixedRate(int handle, uint64_t arg1, uint64_t arg2) try {
+    if (handle == -1) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     if (arg1 != 0 || arg2 != 0) {
         throw std::runtime_error(std::string(__func__) + ": unknown arguments " + std::to_string(arg1) + ", " + std::to_string(arg2));
