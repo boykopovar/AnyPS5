@@ -97,18 +97,24 @@ bool SameColor(const Color& a, const Color& b, const char* function) {
     return first.colorSpace == second.colorSpace && std::equal(std::begin(first.components), std::end(first.components), std::begin(second.components), same);
 }
 
+}  // namespace
+
+bool IsReleasable(const Color& color) {
+    return !IsOutOfLine(color) || IsGuestWritable(&Stored(color)->refCount, sizeof(std::uint32_t));
+}
+
+void Deref(const Color& color) {
+    if (IsOutOfLine(color) && std::atomic_ref(Stored(color)->refCount).fetch_sub(1) == 1) _ZN3WTF8fastFreeEPv(Stored(color));
+}
+
+namespace {
+
 void RequireWritableRefCount(const Color& c, const char* function) {
-    if (IsOutOfLine(c) && !IsGuestWritable(&Stored(c)->refCount, sizeof(std::uint32_t))) {
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    }
+    if (!IsReleasable(c)) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 }
 
 void Ref(const Color& c) {
     if (IsOutOfLine(c)) std::atomic_ref(Stored(c)->refCount).fetch_add(1);
-}
-
-void Deref(const Color& c) {
-    if (IsOutOfLine(c) && std::atomic_ref(Stored(c)->refCount).fetch_sub(1) == 1) _ZN3WTF8fastFreeEPv(Stored(c));
 }
 
 void CopyConstruct(Color* self, const Color& other, const char* function) {
