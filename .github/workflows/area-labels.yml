@@ -52,8 +52,8 @@ jobs:
               | ($old[0][.key]) as $previous
               | (if ($previous | type) == "object" then $previous.fingerprint else $previous end) as $fingerprint
               | select($fingerprint != .value)
-              | .key]
-            | sort_by(tonumber)[:40][]' "$RUNNER_TEMP/area-open.json" > "$RUNNER_TEMP/area-todo"
+              | {key: .key, processed: ($previous.processed // 0)}]
+            | sort_by([.processed, (.key | tonumber)])[:40][] | .key' "$RUNNER_TEMP/area-open.json" > "$RUNNER_TEMP/area-todo"
           now=$(date +%s)
           jq -c --slurpfile open "$RUNNER_TEMP/area-open.json" --slurpfile old "$state" --rawfile todo "$RUNNER_TEMP/area-todo" --arg now "$now" '
             ($todo | split("\n") | map(select(length > 0))) as $numbers
