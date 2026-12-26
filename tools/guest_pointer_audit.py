@@ -62,6 +62,7 @@ _STRING_PREFIXES = frozenset(("u8", "u", "U", "L"))
 _RAW_PREFIXES = frozenset(("R", "u8R", "uR", "UR", "LR"))
 _HELPER_NAME = re.compile(rf"\b(\w+)(?=(\s*(?:{CAST_TYPE.replace('[^<>]', '[^<>;{}]')}\s*)?)\()")
 _TEMPLATE_ARGUMENTS = re.compile(rf"\b[A-Za-z_]\w*\s*{CAST_TYPE.replace('[^<>]', '[^<>;{}()|]')}(?=\s*(?:[({{]|::))")
+_LOGICAL_AND = re.compile(r"&&(?!\s*(?:[,>]|\.\.\.))")
 _ADDRESS_OF = re.compile(r"(?:[(,?:]|\*\s*\))\s*&\s*(?:\w+\s*::\s*)*$")
 _HELPER_BODY = re.compile(r"\s*(?:const\s*)?(?:noexcept\s*)?(?:->\s*[\w:<>*&\s]+?)?\{")
 _NOT_HELPERS = frozenset(("if", "for", "while", "switch", "catch", "return", "constexpr", "requires", *SAFE, *UNEVALUATED, *RAW_CALLS))
@@ -587,7 +588,7 @@ class Helpers:
             inside = body[open_paren + 1:closing(body, open_paren)]
             arguments = split_arguments(inside) if inside.strip() else []
             qualified = before.endswith("::")
-            for helper in self.candidates(called, len(arguments), source, caller if qualified else None):
+            for helper in self.candidates(called, len(arguments), source, caller if qualified else None) or self.candidates(called, len(arguments), source):
                 for position, (offset, argument) in enumerate(arguments[:len(helper.pointers)]):
                     if helper.pointers[position] is not None:
                         for name in names:
@@ -630,7 +631,7 @@ class Helpers:
 
 
 def split_arguments(text):
-    masked = _TEMPLATE_ARGUMENTS.sub(lambda match: match.group() if "&&" in match.group() else match.group().replace(",", " "), text)
+    masked = _TEMPLATE_ARGUMENTS.sub(lambda match: match.group() if _LOGICAL_AND.search(match.group()) else match.group().replace(",", " "), text)
     return [(offset, text[offset:offset + len(part)]) for offset, part in split_top_level(masked, angles=False)]
 
 

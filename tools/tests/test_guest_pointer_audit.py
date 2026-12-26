@@ -451,6 +451,19 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(self.helper_findings(source, "namespace Example {\nint Load(int& total, int* p) { return total + *p; }\n}\n"),
                          [("sceExampleLoad", "p", ["helper call"], ["Load > Load"])])
 
+    def test_a_qualified_recursive_call_can_move_the_pointer_to_another_parameter(self):
+        source = ("namespace Example {\nint Load(int* first, int* second, bool swap) { if (swap) return Example::Load(second, first, false); return *second; }\n}\n"
+                  "int APS5_VABI sceExampleLoad(int* p) { int local = 0; return Example::Load(p, &local, true); }\n")
+        self.assertEqual(self.helper_findings(source), [("sceExampleLoad", "p", ["helper call"], ["Load > Load"])])
+
+    def test_rvalue_references_in_template_arguments_do_not_split_a_call(self):
+        store = "void Store(int flag, int* p) { *p = flag; }\n"
+        for argument, reported in (("Example<int&&, int>{}", True), ("Example<int, int&&>{}", True), ("Example<Args&&..., int>{}", True),
+                                   ("a < b && c > (d)", True), ("a < b && c, d > (e)", False)):
+            with self.subTest(argument=argument):
+                source = store + f"int APS5_VABI sceExampleStore(int* p) {{ Store({argument}, p); return 0; }}\n"
+                self.assertEqual(self.helper_findings(source), [("sceExampleStore", "p", ["helper call"], ["Store"])] if reported else [])
+
     def test_helpers_of_other_files_need_external_linkage(self):
         source = "int APS5_VABI sceExampleOther(int* p) { return Example::Load(p); }\n"
         self.assertEqual(self.helper_findings(source, "namespace Example {\nint Load(int* p) { return *p; }\n}\n"),
