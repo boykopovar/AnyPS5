@@ -213,10 +213,13 @@ def main(argv=None):
     if not 1 <= args.hold_ms <= 5000:
         parser.error("--hold-ms must be between 1 and 5000")
     touch = None
+    touch_summary = ""
     if args.touch is not None:
         if any(not 0 <= value <= limit for value, limit in zip(args.touch, (1919, 1079, 127, 1))):
             parser.error("--touch requires X 0..1919, Y 0..1079, ID 0..127, ACTIVE 0 or 1")
         touch = args.touch
+        x, y, contact_id, active = args.touch
+        touch_summary = f" with touch contact {contact_id} at ({x}, {y}) {'active' if active else 'lifted'}"
     axes = None
     sticks = ""
     if args.left_stick is not None or args.right_stick is not None:
@@ -247,7 +250,7 @@ def main(argv=None):
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
-    write_stdout(f"Queued {args.button}{' with sticks' + sticks if sticks else ''} for {args.hold_ms} ms in {args.path}\n")
+    write_stdout(f"Queued {args.button}{' with sticks' + sticks if sticks else ''} for {args.hold_ms} ms{touch_summary} in {args.path}\n")
     return 0
 
 
