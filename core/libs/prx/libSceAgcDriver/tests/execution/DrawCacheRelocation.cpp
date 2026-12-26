@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "Optimization/SrtWalker.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -27,9 +28,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <memory>
+#include <random>
 #include <span>
 #include <string>
 #include <thread>
@@ -203,6 +207,49 @@ void FinisherIsNotDrainedToLearnRelocations(bool libraries) {
     Require(!finisherTimedOut, mode + ": the worker waited for the draw finisher to finish a missed draw before it looked up the next draw of the packet");
     Require(packet.lookups - taught.lookups == 3, mode + ": the packet of three draws made " + std::to_string(packet.lookups - taught.lookups) + " lookups");
     Require(packet.hits - taught.hits == 2, mode + ": the two draws of the packet whose data moved made " + std::to_string(packet.hits - taught.hits) + " hits behind a missed draw the finisher still held, expected 2");
+    Require(packet.deferredLookups - taught.deferredLookups == 2, mode + ": the draw finisher validated " + std::to_string(packet.deferredLookups - taught.deferredLookups) + " of the packet's two relocated draws, expected both");
+}
+
+void FinisherValidatesBehindAQueuedStore(bool libraries) {
+    Require(DrawFinisher::Enabled() && DrawPipeline::Depth() != 0, "the draw finisher is off (run with APS5_DRAW_PIPELINE=1)");
+    Registered(TriangleVertexHeader, TriangleVertexCode.data(), sizeof(TriangleVertexCode), 2);
+    Registered(ForwardedPixelHeader, ForwardedPixelCode.data(), sizeof(ForwardedPixelCode), 1);
+    const auto mode = std::string(libraries ? "with" : "without") + " graphics pipeline libraries";
+    const auto submit = [](const void* table) {
+        ColorMemory.fill(std::byte{0x40});
+        auto commands = DrawFrom({table}, TriangleVertexCode.data(), ForwardedPixelCode.data());
+        Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+        Require(sceAgcDriverSubmitDcb(&packet) == 0, "the draw submission failed");
+        AgcDriverWaitIdle_nid_postfix();
+        AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(ColorMemory.data()), ColorMemory.size());
+        return AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
+    };
+    const auto drew = [](std::array<std::uint8_t, 4> expected) {
+        for (std::size_t at = 0; at < ColorMemory.size(); at += 4) {
+            std::array<std::uint8_t, 4> pixel{};
+            std::memcpy(pixel.data(), ColorMemory.data() + at, pixel.size());
+            if (pixel == expected) return true;
+        }
+        return false;
+    };
+    const auto data = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ForwardedData.data()));
+    for (auto& table : AlignedTables) table[0] = data;
+    ForwardedData = {1.0f, 0.0f, 0.0f, 0.0f};
+    AgcDriver::DriverDetail::DrawEntryCounters taught{};
+    for (std::size_t i = 0; i + 1 < AlignedTables.size(); ++i) taught = submit(AlignedTables[i].data());
+    Require(taught.hits != 0 && taught.deferredLookups != 0, mode + ": the teaching draws made " + std::to_string(taught.hits) + " hits and " + std::to_string(taught.deferredLookups) + " lookups on the draw finisher");
+    Require(drew({255, 0, 0, 255}), mode + ": the teaching draws did not draw the data they read");
+    constexpr float Stored = 0.25f;
+    std::vector<std::byte> bytes(sizeof(Stored));
+    std::memcpy(bytes.data(), &Stored, sizeof(Stored));
+    DrawPipeline::Queue0().EnqueueStore([] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (DrawPipeline::QueuedItems() < 2 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ForwardedData[0] = Stored;
+    }, data, std::move(bytes));
+    const auto counters = submit(AlignedTables.back().data());
+    Require(counters.deferredLookups == taught.deferredLookups + 1, mode + ": the draw behind the queued store was not looked up on the draw finisher");
+    Require(drew({64, 0, 0, 64}), mode + ": a relocated draw behind a queued store into the data it reads drew the data from before the store");
 }
 
 void EvictedEntriesServeNoRelocation(bool libraries) {
@@ -320,7 +367,7 @@ private:
     std::uint8_t* block = nullptr;
 };
 
-void RelocatedDrawsReuseTheirRecipe(bool libraries) {
+void RelocatedDrawsReuseTheirRecipe(bool libraries, bool retryInputs = false) {
     Registered(RecipeVertexHeader, RecipeVertexCode.data(), sizeof(RecipeVertexCode), 2);
     Registered(PixelHeader, PixelCode.data(), sizeof(PixelCode), 1);
     const auto mode = std::string(libraries ? "with" : "without") + " graphics pipeline libraries";
@@ -334,15 +381,36 @@ void RelocatedDrawsReuseTheirRecipe(bool libraries) {
     };
     alignas(16) static std::array<std::array<float, 4>, 10> moved{};
     for (auto& entry : moved) entry = {0.75f, 0.0f, 0.0f, 0.0f};
-    for (std::size_t i = 0; i < 4; ++i) draw(moved[i].data());
+    for (std::size_t i = 0; i < 4; ++i) draw(moved[retryInputs ? 0 : i].data());
+    namespace Graphics = AgcDriver::Graphics;
+    if (retryInputs) {
+        Graphics::FlushPipelineInputs();
+        const auto path = Graphics::PipelineInputsPath();
+        const auto inputs = Graphics::ReadPipelineInputs(path);
+        Require(inputs.headerValid && !inputs.graphics.empty(), "the initial draw never recorded its input recipe");
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        const auto write = [&](const std::vector<std::byte>& bytes) {
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        };
+        write(Graphics::EncodePipelineInputsHeader());
+        for (const auto& request : inputs.requests) write(Graphics::EncodePipelineInputRequest(request));
+        out.close();
+        Require(out.good(), "could not restore the stage inputs without the recipe");
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
     const auto start = AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
     const auto recipesBefore = AgcDriver::VulkanDevice::DrawRecipeHits();
     AgcDriver::DriverDetail::DrawEntryCounters counters = start;
-    for (std::size_t i = 4; i < moved.size(); ++i) counters = draw(moved[i].data());
+    for (std::size_t i = 4; i < moved.size(); ++i) counters = draw(moved[retryInputs ? 0 : i].data());
     const auto recipeHits = AgcDriver::VulkanDevice::DrawRecipeHits() - recipesBefore;
     const auto hits = counters.hits - start.hits;
     Require(hits == moved.size() - 4, mode + ": draws whose data moved again made " + std::to_string(hits) + " draw-cache hits, expected " + std::to_string(moved.size() - 4));
     Require(recipeHits == hits, mode + ": " + std::to_string(recipeHits) + " of " + std::to_string(hits) + " draws served by a relocated entry were recorded from the cached draw's recipe, expected all");
+    if (retryInputs) {
+        Graphics::FlushPipelineInputs();
+        const auto inputs = Graphics::ReadPipelineInputs(Graphics::PipelineInputsPath());
+        Require(inputs.headerValid && !inputs.graphics.empty(), "cached draws did not restore their missing input recipe");
+    }
 }
 
 void UnrelocatedAliasesStayOut(bool libraries) {
@@ -457,7 +525,23 @@ void MovedForwardedWordReachesStageDataHit(bool libraries) {
 }
 
 int main(int argc, char** argv) {
+    struct Cleanup {
+        std::filesystem::path directory;
+        ~Cleanup() {
+            if (directory.empty()) return;
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup;
     try {
+        const bool retryInputs = argc == 2 && std::string(argv[1]) == "--retry-inputs";
+        if (retryInputs) {
+            cleanup.directory = std::filesystem::temp_directory_path() / ("anyps5-recipe-inputs-" + std::to_string(std::random_device{}()));
+            Require(std::filesystem::create_directory(cleanup.directory), "could not create the draw recipe input fixture");
+            Require(setenv("ANYPS5_SHADER_CACHE_DIR", cleanup.directory.string().c_str(), 1) == 0 &&
+                    setenv("ANYPS5_NO_SHADER_CACHE", "0", 1) == 0 && setenv("APS5_NO_PIPELINE_JOURNAL", "0", 1) == 0 &&
+                    setenv("APS5_PIPELINE_INPUTS", "1", 1) == 0, "could not enable pipeline input capture");
+        }
         const bool evicted = argc == 2 && std::string(argv[1]) == "--evicted";
         const bool kept = argc == 2 && std::string(argv[1]) == "--kept";
         const bool finisher = argc == 2 && std::string(argv[1]) == "--finisher";
@@ -469,6 +553,11 @@ int main(int argc, char** argv) {
             libraries = device->GraphicsPipelineLibraries();
         }
         if (!libraries && std::getenv("APS5_NO_GPL") == nullptr) return VulkanTestSkipped;
+        if (retryInputs) {
+            RelocatedDrawsReuseTheirRecipe(libraries, true);
+            AgcDriverShutdown_nid_postfix();
+            return 0;
+        }
         if (evicted) {
             EvictedEntriesServeNoRelocation(libraries);
             AgcDriverShutdown_nid_postfix();
@@ -477,6 +566,7 @@ int main(int argc, char** argv) {
         }
         if (finisher) {
             FinisherIsNotDrainedToLearnRelocations(libraries);
+            FinisherValidatesBehindAQueuedStore(libraries);
             AgcDriverShutdown_nid_postfix();
             std::cout << "The draw finisher kept a missed draw while the next draw was looked up " << (libraries ? "with" : "without") << " graphics pipeline libraries\n";
             return 0;

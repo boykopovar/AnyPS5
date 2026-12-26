@@ -10,6 +10,7 @@
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestDirectory.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
+#include "prx/libc/include/GuestEmutls.hpp"
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libc/include/exceptions/Unwind.hpp"
 #include "prx/libc/include/exceptions/Runtime.hpp"
@@ -268,6 +269,7 @@ char* APS5_VABI gets_s_nid_postfix(char* buffer, std::size_t size);
 void* APS5_VABI __cxa_demangle_nid_postfix(const char* mangled, char* buf, std::size_t* len, int* status);
 int APS5_VABI __cxa_thread_atexit_impl_nid_postfix(void (APS5_VABI *func)(void*), void* arg, void* dso);
 int APS5_VABI __cxa_thread_atexit_nid_postfix(void (APS5_VABI *func)(void*), void* arg, void* dso);
+void* APS5_VABI __emutls_get_address_nid_postfix(GuestEmutlsControl* control);
 int APS5_VABI LibcInternalExtCxaThreadAtexit_nid_postfix(void (APS5_VABI *destructor)(void*), void* object, void* moduleId);
 const std::error_category* APS5_VABI _ZSt17iostream_categoryv_nid_postfix();
 const std::error_category* APS5_VABI IostreamCategory_nid_no_patch();
@@ -394,6 +396,8 @@ FileStream* APS5_VABI freopen_nid_postfix(const char* filename, const char* mode
 int APS5_VABI freopen_s_nid_postfix(FileStream** result, const char* filename, const char* mode, FileStream* stream);
 FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode);
 int APS5_VABI fopen_s_nid_postfix(FileStream** result, const char* filename, const char* mode);
+void APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEEC1Ev_nid_postfix(void* self);
+void APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEED1Ev_nid_postfix(void* self);
 void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4openEPKcj_nid_postfix(
     void* self, const char* filename, std::uint32_t mode);
 int APS5_VABI fclose_nid_postfix(FileStream* stream);
