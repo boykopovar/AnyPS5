@@ -1915,15 +1915,57 @@ void deviceRoomTests(const Device& device) {
         Require(counts.evicted == evicted && counts.pinnedBytes == pinned * page, std::string(what) + ": " + std::to_string(counts.evicted) + " evicted, " + std::to_string(counts.pinnedBytes / page) + " surfaces pinned");
     };
     check(8ull << 30u, 0u, 40u, "idle entries over the fallback budget were dropped while the device had 8 GiB free");
-    check(1ull << 30u, 11u, 29u, "1 GiB free did not drop the oldest idle quarter");
-    check(3ull << 30u, 19u, 21u, "3 GiB free did not keep dropping after free memory fell under 2 GiB");
-    check(4ull << 30u, 19u, 21u, "idle entries were dropped after more than 3.5 GiB was free again");
-    check(3ull << 30u, 19u, 21u, "idle entries were dropped with 3 GiB free before free memory fell under 2 GiB again");
+    check(1ull << 30u, 16u, 24u, "1 GiB free did not drop the oldest idle entries down to three quarters of the fallback budget");
+    check(1ull << 30u, 16u, 24u, "a second check with 1 GiB free dropped entries under the fallback budget");
+    check(3ull << 30u, 16u, 24u, "3 GiB free dropped entries under the fallback budget after free memory fell under 2 GiB");
+    check(4ull << 30u, 16u, 24u, "idle entries were dropped after more than 3.5 GiB was free again");
+    check(3ull << 30u, 16u, 24u, "idle entries were dropped with 3 GiB free before free memory fell under 2 GiB again");
     for (std::uint32_t record = 28u; record < 40u; ++record) Require(service.Find(fixture.Key(record)).has_value(), "low device memory dropped a more recently served entry before the older ones");
     recorder.Sync();
     service.Publish(recorder);
     recorder.Sync();
-    std::cout << "device room: nothing dropped with 8 GiB free, 11 then 8 idle entries dropped at 1 and 3 GiB free, none at 4 GiB and again at 3 GiB\n";
+    std::cout << "device room: nothing dropped with 8 GiB free, 16 idle entries dropped to the fallback budget at 1 GiB free and none at the next checks\n";
+}
+
+void deviceRoomFloorTests(const Device& device) {
+    Fixture fixture(device);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    const std::uint64_t page = TextureService::PageBytes;
+    const std::uint64_t fallback = 64u * page;
+    TextureService::DeviceRoom room{1ull << 30u, 20ull << 30u};
+    TextureService::Options options;
+    options.worker = false;
+    options.budgetBytes = fallback;
+    options.budgetSource = [fallback] { return fallback; };
+    options.deviceRoomSource = [&room] { return room; };
+    options.idleSubmits = 1u;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 28u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.Registration(28u, 12u))};
+    service.Serve(newer, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    const auto check = [&](std::uint64_t freeMib, std::uint64_t budgetMib, bool atFallback, const char* what) {
+        room.free = freeMib << 20u;
+        room.budget = budgetMib << 20u;
+        service.Revalidate(recorder);
+        const auto counts = service.Totals();
+        Require(counts.evicted == 0u && counts.pinnedBytes == 40u * page && (counts.budgetBytes == fallback) == atFallback, std::string(what) + ": " + std::to_string(counts.evicted) + " evicted, " + std::to_string(counts.pinnedBytes / page) + " surfaces pinned, budget " + std::to_string(counts.budgetBytes / page) + " surfaces");
+    };
+    for (int round = 0; round < 3; ++round) check(1024u, 20480u, true, "low device memory dropped idle entries of a table under the fallback budget");
+    check(4096u, 20480u, false, "4 GiB free of 20 GiB did not leave the low memory state");
+    check(600u, 2048u, false, "600 MiB free of a 2 GiB budget counted as low");
+    check(400u, 2048u, true, "400 MiB free of a 2 GiB budget did not count as low");
+    check(900u, 2048u, true, "900 MiB free of a 2 GiB budget left the low memory state before half the budget was free");
+    check(1100u, 2048u, false, "1100 MiB free of a 2 GiB budget did not leave the low memory state");
+    recorder.Sync();
+    service.Publish(recorder);
+    recorder.Sync();
+    std::cout << "device room floor: a table under the fallback budget kept at 1 GiB free; on a 2 GiB budget memory is low under 512 MiB free and again plenty over 1 GiB\n";
 }
 
 void allocationEvictionTests(const Device& device) {
@@ -1933,6 +1975,7 @@ void allocationEvictionTests(const Device& device) {
     TextureService::Options options;
     options.worker = false;
     options.idleSubmits = 1u;
+    options.deviceRoomSource = [] { return TextureService::DeviceRoom{8ull << 30u, 20ull << 30u}; };
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
     const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 28u))};
@@ -1956,6 +1999,35 @@ void allocationEvictionTests(const Device& device) {
     Require(keptOlder + failed.evicted == 28u, "the failed allocation dropped entries other than the idle table's");
     recorder.Sync();
     std::cout << "allocation failure: " << failed.evicted << " idle entries dropped, the served table complete on its next serve\n";
+}
+
+void fixedBudgetAllocationTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.idleSubmits = 1u;
+    options.budgetBytes = 64u * TextureService::PageBytes;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 28u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    fixture.resolver->failImage = fixture.records[28].image;
+    fixture.resolver->failCommits = 1u;
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.Registration(28u, 12u))};
+    service.Serve(newer, recorder);
+    Require(fixture.resolver->failCommits == 0u, "the fixture did not fail the allocation");
+    Require(service.Totals().evicted == 0u, "a failed texture allocation dropped idle entries under a fixed budget: " + std::to_string(service.Totals().evicted) + " evicted");
+    service.Serve(newer, recorder);
+    for (std::uint32_t record = 0; record < 40u; ++record) {
+        const auto found = service.Find(fixture.Key(record));
+        Require(found && found->fault == 0u, "an entry was missing after the failed allocation under a fixed budget was tried again");
+    }
+    recorder.Sync();
+    std::cout << "allocation failure, fixed budget: no idle entry dropped, the served table complete on its next serve\n";
 }
 
 void sharedBudgetTests(const Device& device) {
@@ -3208,7 +3280,9 @@ int main(int argc, char** argv) {
         budgetTests(*device);
         liveBudgetTests(*device);
         deviceRoomTests(*device);
+        deviceRoomFloorTests(*device);
         allocationEvictionTests(*device);
+        fixedBudgetAllocationTests(*device);
         keepRecentTests(*device);
         sharedBudgetTests(*device);
         rejectionCapTests(*device);

@@ -172,6 +172,7 @@ TextureService::TextureService(BindlessTable& table, std::shared_ptr<BindlessRes
     mappingSerial = this->memory->MappingSerial();
     refusalMappingSerial = mappingSerial;
     budgetBytes = this->options.budgetBytes;
+    fallbackBytes = this->options.budgetBytes;
     if (options.worker) worker = std::thread([this] { workerLoop(); });
 }
 
@@ -845,11 +846,11 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                 }
             }
             lock.lock();
-            if (again && refusal.empty() && !evictedForAllocation) {
+            if (again && refusal.empty() && !evictedForAllocation && options.deviceRoomSource && pinnedBytes > fallbackBytes) {
                 evictedForAllocation = true;
                 const auto held = pinnedBytes;
                 const auto before = totals.evicted;
-                evictIdle(recorder, 0u, idleSerial(recorder), pinnedBytes / 4u * 3u, false);
+                evictIdle(recorder, 0u, idleSerial(recorder), std::max(fallbackBytes, pinnedBytes / 4u * 3u), false);
                 ++failedAllocationEvictions;
                 if (failedAllocationEvictions <= 5u || (failedAllocationEvictions & (failedAllocationEvictions - 1u)) == 0u) {
                     const auto room = options.deviceRoomSource ? options.deviceRoomSource() : DeviceRoom{};
@@ -1238,24 +1239,25 @@ void TextureService::refreshPerUse(std::span<const std::uint64_t> served, Record
 
 std::uint64_t TextureService::currentBudget() {
     if (options.budgetSource) {
-        if (const auto live = options.budgetSource(); live != 0) budgetBytes = live;
+        if (const auto live = options.budgetSource(); live != 0) fallbackBytes = live;
     }
+    budgetBytes = fallbackBytes;
     if (!options.deviceRoomSource) return budgetBytes;
     const auto room = options.deviceRoomSource();
     if (room.budget == 0u) return budgetBytes;
-    const auto low = std::max(LowFreeFloor, room.budget / 10u);
-    const auto high = std::max(HighFreeFloor, low + low / 2u);
+    const auto low = std::min(std::max(LowFreeFloor, room.budget / 10u), room.budget / 4u);
+    const auto high = std::min(std::max(HighFreeFloor, low + low / 2u), room.budget / 2u);
     if (roomShort != (room.free < (roomShort ? high : low))) {
         roomShort = !roomShort;
         if (roomShort) ++roomShortStarts;
         if (roomShortStarts <= 5u || (roomShortStarts & (roomShortStarts - 1u)) == 0u) {
             if (roomShort)
-                std::fprintf(stderr, "[bindless] free device memory %llu MiB of a %llu MiB budget is below %llu MiB: the table drops its oldest idle entries at each check until more than %llu MiB is free (%.1f MiB of textures held, %llu times)\n", static_cast<unsigned long long>(room.free >> 20u), static_cast<unsigned long long>(room.budget >> 20u), static_cast<unsigned long long>(low >> 20u), static_cast<unsigned long long>(high >> 20u), static_cast<double>(pinnedBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(roomShortStarts));
+                std::fprintf(stderr, "[bindless] free device memory %llu MiB of a %llu MiB budget is below %llu MiB: the table keeps at most %.1f MiB of textures until more than %llu MiB is free (%.1f MiB held, %llu times)\n", static_cast<unsigned long long>(room.free >> 20u), static_cast<unsigned long long>(room.budget >> 20u), static_cast<unsigned long long>(low >> 20u), static_cast<double>(fallbackBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(high >> 20u), static_cast<double>(pinnedBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(roomShortStarts));
             else
-                std::fprintf(stderr, "[bindless] free device memory %llu MiB is above %llu MiB: the table keeps its idle entries again (%.1f MiB of textures held)\n", static_cast<unsigned long long>(room.free >> 20u), static_cast<unsigned long long>(high >> 20u), static_cast<double>(pinnedBytes) / static_cast<double>(1u << 20u));
+                std::fprintf(stderr, "[bindless] free device memory %llu MiB is above %llu MiB: the table keeps idle entries past %.1f MiB of textures again (%.1f MiB held)\n", static_cast<unsigned long long>(room.free >> 20u), static_cast<unsigned long long>(high >> 20u), static_cast<double>(fallbackBytes) / static_cast<double>(1u << 20u), static_cast<double>(pinnedBytes) / static_cast<double>(1u << 20u));
         }
     }
-    budgetBytes = roomShort ? (pinnedBytes > 1u ? pinnedBytes - 1u : 0u) : pinnedBytes + room.free - std::min(room.free, low);
+    if (!roomShort) budgetBytes = std::max(fallbackBytes, pinnedBytes + room.free - std::min(room.free, low));
     return budgetBytes;
 }
 

@@ -3371,7 +3371,10 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
                 if (context->memoryProperties2 == nullptr || context->physical == VK_NULL_HANDLE) return room;
                 const auto heap = Graphics::LargestDeviceLocalHeap(context->BudgetMemory());
                 if (!heap) return room;
-                const auto owned = Graphics::UsageWithoutHostImports(context->memory, context->ReportedBudget(), Graphics::HostImportLiveBytes(), context->hostImportsInHeapUsage);
+                auto reported = Graphics::ReadMemoryBudget(context->memoryProperties2, context->physical, context->memory, 0u);
+                if (reported.heapBudget[*heap] == 0u) return room;
+                Graphics::CapDeviceLocalBudget(context->memory, reported, Graphics::DeviceLocalBudgetCapBytes());
+                const auto owned = Graphics::UsageWithoutHostImports(context->memory, reported, Graphics::HostImportLiveBytes(), context->hostImportsInHeapUsage);
                 room.budget = owned.heapBudget[*heap];
                 room.free = owned.heapBudget[*heap] - std::min(owned.heapBudget[*heap], owned.heapUsage[*heap]);
                 return room;
@@ -3381,7 +3384,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         state->context.textureService = state->textureService.get();
         const auto budget = liveBudget ? Graphics::SampledTextureCacheBudget(state->context) / 2u : options.budgetBytes;
         const auto room = options.deviceRoomSource ? options.deviceRoomSource() : Graphics::TextureService::DeviceRoom{};
-        std::fprintf(stderr, "[bindless] texture service: %s, budget %llu MiB%s, device memory %llu of %llu MiB free, idle after %llu submits, commit chunk %u\n", options.lazy ? "lazy (entries resolved from misses only)" : "exact (tables primed before use)", static_cast<unsigned long long>(budget >> 20u), liveBudget ? " (used only without a memory budget report; otherwise idle entries are dropped only while free device memory is low or after a failed allocation)" : " (APS5_BINDLESS_BUDGET_MIB)", static_cast<unsigned long long>(room.free >> 20u), static_cast<unsigned long long>(room.budget >> 20u), static_cast<unsigned long long>(options.idleSubmits), options.commitChunk);
+        std::fprintf(stderr, "[bindless] texture service: %s, budget %llu MiB%s, device memory %llu of %llu MiB free, idle after %llu submits, commit chunk %u\n", options.lazy ? "lazy (entries resolved from misses only)" : "exact (tables primed before use)", static_cast<unsigned long long>(budget >> 20u), liveBudget ? " (half the sampled texture budget, read at each present: the limit while free device memory is low and without a memory budget report, and the floor of the drop after a failed allocation)" : " (APS5_BINDLESS_BUDGET_MIB)", static_cast<unsigned long long>(room.free >> 20u), static_cast<unsigned long long>(room.budget >> 20u), static_cast<unsigned long long>(options.idleSubmits), options.commitChunk);
     }
     if (window != nullptr) {
         require(window->getDrawableSize != nullptr, "missing window drawable size query");

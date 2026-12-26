@@ -339,6 +339,7 @@ private:
     std::uint64_t surfaceEpoch = 0;
     std::uint64_t pinnedBytes = 0;
     std::uint64_t budgetBytes = 0;
+    std::uint64_t fallbackBytes = 0;
     bool roomShort = false;
     std::uint64_t roomShortStarts = 0;
     std::uint64_t failedAllocationEvictions = 0;
