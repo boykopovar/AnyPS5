@@ -8931,6 +8931,38 @@ void verifyPointerChainImageTable() {
 #endif
     store(links[1].data() + 4u, address(descriptors[1].data()));
 
+    const auto bindlessBefore = ResourceMaterializer::TableReuse();
+    auto bindlessRequest = request;
+    bindlessRequest.target.bindlessImages = true;
+    const auto bindless = CompileTable(bindlessRequest);
+    const auto bindlessAfter = ResourceMaterializer::TableReuse();
+    const auto& bindlessTables = bindless.capture->snapshot.tables;
+    const auto& bindlessSnapshot = bindlessTables.tables.at(0);
+    require(bindless.result && bindless.result->bindlessHeap && bindlessTables.layoutOnly && bindlessSnapshot.layoutOnly && !bindlessSnapshot.lazyLinear, "pointer chain image table: the bindless layout-only column is wrong");
+    require(bindlessAfter.wordsRead == bindlessBefore.wordsRead, "pointer chain image table: the bindless layout-only column read descriptor words");
+    require(bindlessSnapshot.keys == snapshot.keys && bindlessSnapshot.records == snapshot.records && bindlessSnapshot.addresses == snapshot.addresses, "pointer chain image table: the bindless layout-only column changed the record addresses");
+    require(std::all_of(bindlessSnapshot.codes.begin(), bindlessSnapshot.codes.begin() + 3, [](std::uint32_t code) { return (code & Abi::PoisonFlag) == 0u; }) && bindlessSnapshot.codes[3] == snapshot.codes[3] && bindlessSnapshot.codes[4] == snapshot.codes[4] && bindlessSnapshot.codes[255] == snapshot.codes[255], "pointer chain image table: the bindless layout-only column changed the poison codes");
+    require(bindlessTables.ranges == tables.ranges && bindless.result->imageTableRanges == compiled.result->imageTableRanges, "pointer chain image table: the bindless layout-only column changed the table ranges");
+    for (std::uint32_t record = 0; record < 3u; record++) {
+        require(TableCovered(bindless.regions, links[record].data() + 4u, 8u), "pointer chain image table: the bindless layout-only capture misses a link of the chain");
+        require(!TableCovered(bindless.regions, descriptors[record].data() + 8u, 32u), "pointer chain image table: the bindless layout-only column captured descriptor words");
+    }
+    require(bindless.result->bindlessTables.size() == 3u, "pointer chain image table: the bindless layout-only column did not register one table per descriptor");
+    for (std::uint32_t record = 0; record < 3u; record++) {
+        const auto& registration = bindless.result->bindlessTables[record];
+        require(registration.base == address(descriptors[record].data() + 8u) && registration.records == 1u && registration.stride == 32u && registration.dwords == 8u && !registration.uses.empty(), "pointer chain image table: a bindless layout-only registration is wrong");
+    }
+    store(records.data() + 2u * 4u + 2u, address(links[0].data()));
+    const auto aliased = CompileTable(request);
+    const auto& aliasedSnapshot = aliased.capture->snapshot.tables.tables.at(0);
+    require(aliasedSnapshot.codes[2] == aliasedSnapshot.codes[0] && aliasedSnapshot.addresses[2] == aliasedSnapshot.addresses[0] && aliasedSnapshot.addresses[2] != 0u, "pointer chain image table: an aliased pointer record lost its descriptor address");
+    auto aliasedBindlessRequest = request;
+    aliasedBindlessRequest.target.bindlessImages = true;
+    const auto aliasedBindless = CompileTable(aliasedBindlessRequest);
+    const auto& aliasedBindlessSnapshot = aliasedBindless.capture->snapshot.tables.tables.at(0);
+    require(aliasedBindless.capture->snapshot.tables.layoutOnly && aliasedBindlessSnapshot.layoutOnly && aliasedBindlessSnapshot.addresses == aliasedSnapshot.addresses, "pointer chain image table: the bindless layout-only column lost the address of an aliased pointer record");
+    store(records.data() + 2u * 4u + 2u, address(links[2].data()));
+
     auto phiCode = code;
     phiCode.erase(phiCode.begin() + 15, phiCode.begin() + 17);
     phiCode.insert(phiCode.begin() + 15, {
@@ -8969,6 +9001,126 @@ void verifyPointerChainImageTable() {
     auto armOffsetRequest = TableRequest(armOffsetCode, userData);
     armOffsetRequest.shader.codeAddress = 0x3b000u;
     expectFailure([&] { static_cast<void>(GetResourcePlan(armOffsetRequest)); }, "GetImageResource dword 0 is not a valid runtime value", "pointer chain image table: a phi whose arms compute their own table offset was planned as a table");
+}
+
+void verifyBindlessLazyTableColumns() {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    static TableTexture textures[2];
+    alignas(4096) static std::array<std::array<std::uint32_t, 12>, 4> table{};
+    alignas(4096) static std::array<std::array<std::uint32_t, 4>, 3> samplers{};
+    alignas(256) static std::array<std::uint32_t, 8> keys{};
+    alignas(256) static std::array<std::uint32_t, 4> output{};
+    alignas(4096) static std::array<std::uint32_t, 20> srt{};
+    const std::vector<std::uint32_t> code{
+        0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080a00u, 0xfa000040u,
+        0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u, 0xf4280902u, 0x24000010u, 0x8f138411u, 0xf4280814u,
+        0x26000000u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u,
+        0xf09c8f08u, 0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u,
+        0xbf810000u,
+    };
+    table = {};
+    samplers = {};
+    keys = {0u, 1u, 2u, 3u, 0u, 1u, 2u, 3u};
+    output = {};
+    srt = {};
+    for (std::uint32_t record = 0; record < table.size(); ++record) {
+        const auto image = TableT(textures[record & 1u].bytes.data(), record & 1u ? TableFormat32UInt : TableFormat8888UNorm, TableType2D, 1u);
+        std::copy(image.begin(), image.end(), table[record].begin() + 4u);
+    }
+    samplers[0] = {0x92u, (4u * 256u) << 12u, 0u, 0u};
+    samplers[1] = {0u, (4u * 256u) << 12u, (1u << 20u) | (1u << 22u), 0u};
+    samplers[2] = {0x92u, (4u * 256u) << 12u, 1u << 24u, 0u};
+    const auto tableV = TableV(table.data(), 48u, static_cast<std::uint32_t>(table.size()));
+    const auto keysV = TableV(keys.data(), 0u, static_cast<std::uint32_t>(sizeof(keys)));
+    const auto outputV = TableV(output.data(), 0u, static_cast<std::uint32_t>(sizeof(output)));
+    const auto samplerV = TableV(samplers.data(), 16u, static_cast<std::uint32_t>(samplers.size()));
+    std::copy(tableV.begin(), tableV.end(), srt.begin());
+    std::copy(keysV.begin(), keysV.end(), srt.begin() + 4u);
+    std::copy(outputV.begin(), outputV.end(), srt.begin() + 8u);
+    std::copy(samplerV.begin(), samplerV.end(), srt.begin() + 16u);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(srt.data()));
+    const std::array<std::uint32_t, 2> userData{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)};
+    auto request = TableRequest(code, userData);
+    request.shader.codeAddress = 0x3e000u;
+    request.context.compute->groupIdEnable = {true, false, false};
+    request.target.bindlessImages = true;
+    const auto plan = GetResourcePlan(request);
+    std::uint32_t imageTable = 0xffffffffu;
+    std::uint32_t samplerTable = 0xffffffffu;
+    for (std::uint32_t index = 0; index < plan->info.images.size(); ++index) if (plan->info.images[index].table != NoTable) imageTable = plan->info.images[index].table;
+    for (std::uint32_t index = 0; index < plan->info.samplers.size(); ++index) if (plan->info.samplers[index].table != NoTable) samplerTable = plan->info.samplers[index].table;
+    require(imageTable != 0xffffffffu && samplerTable != 0xffffffffu, ("bindless lazy tables: the program did not plan an image table beside a sampler table (images " + std::to_string(plan->info.images.size()) + ", samplers " + std::to_string(plan->info.samplers.size()) + ", imageTable " + std::to_string(imageTable) + ", samplerTable " + std::to_string(samplerTable) + ", image source " + std::to_string(plan->info.images.at(0).source) + ", sampler source " + std::to_string(plan->info.samplers.at(0).source) + ", sources " + std::to_string(plan->descriptorSources.size()) + ", image column " + std::to_string(plan->descriptorSources.at(plan->info.images.at(0).source).tableColumn.has_value()) + ", sampler column " + std::to_string(plan->descriptorSources.at(plan->info.samplers.at(0).source).tableColumn.has_value()) + ")").c_str());
+    const auto& imageColumnPlan = *plan->descriptorSources.at(plan->info.images.at(0u).source).tableColumn;
+    const auto& samplerColumnPlan = *plan->descriptorSources.at(plan->info.samplers.at(0u).source).tableColumn;
+    require(!imageColumnPlan.sampler && !imageColumnPlan.indirect && !imageColumnPlan.address && imageColumnPlan.offset == 16u && imageColumnPlan.stride == 48u && imageColumnPlan.dwordCount == 4u,
+            ("bindless lazy tables: the image table column is not the expected linear column (offset " + std::to_string(imageColumnPlan.offset) + ", stride " + std::to_string(imageColumnPlan.stride) + ", dwords " + std::to_string(imageColumnPlan.dwordCount) + ")").c_str());
+    require(samplerColumnPlan.sampler && !samplerColumnPlan.indirect && !samplerColumnPlan.address && samplerColumnPlan.offset == 0u && samplerColumnPlan.stride == 16u && samplerColumnPlan.dwordCount == 4u,
+            ("bindless lazy tables: the sampler table column is not the expected linear column (offset " + std::to_string(samplerColumnPlan.offset) + ", stride " + std::to_string(samplerColumnPlan.stride) + ", dwords " + std::to_string(samplerColumnPlan.dwordCount) + ")").c_str());
+    const bool lazy = [] {
+        const char* value = std::getenv("APS5_BINDLESS_LAZY");
+        return value != nullptr && std::string_view(value) == "1";
+    }();
+    const bool layoutOnlyEnabled = std::getenv("APS5_NO_BINDLESS_UNREAD_TABLES") == nullptr;
+    const auto before = ResourceMaterializer::TableReuse();
+    const auto compiled = CompileTable(request);
+    const auto after = ResourceMaterializer::TableReuse();
+    require(compiled.result && compiled.result->bindlessHeap, "bindless lazy tables: the table image and table sampler program was not lowered to the bindless heap");
+    require(TableBinding(*compiled.result, DescriptorRole::ImageTable) == nullptr && TableBinding(*compiled.result, DescriptorRole::SamplerTable) == nullptr && TableBinding(*compiled.result, DescriptorRole::ImageTableMap) == nullptr, "bindless lazy tables: the fully bindless module kept legacy table bindings");
+    require(compiled.capture->snapshot.tables.layoutOnly == layoutOnlyEnabled, "bindless lazy tables: the snapshot did not keep the expected layout-only mode");
+    const auto& tables = compiled.capture->snapshot.tables.tables;
+    require(tables.size() == 2u, "bindless lazy tables: the snapshot does not hold the image and sampler tables");
+    const auto& imageColumn = tables.at(imageTable);
+    const auto& samplerColumn = tables.at(samplerTable);
+    require(imageColumn.layoutOnly == layoutOnlyEnabled && imageColumn.lazyLinear == (layoutOnlyEnabled && lazy), "bindless lazy tables: the image column did not take its layout-only or lazy linear path");
+    require(samplerColumn.layoutOnly == (layoutOnlyEnabled && lazy) && samplerColumn.lazyLinear == (layoutOnlyEnabled && lazy), "bindless lazy tables: the sampler column did not keep full words without lazy priming or take its lazy layout-only path");
+    require((after.wordsRead == before.wordsRead) == (layoutOnlyEnabled && lazy), "bindless lazy tables: descriptor words were read or skipped unexpectedly");
+    require(imageColumn.keys == table.size() && imageColumn.records == table.size() && samplerColumn.keys == samplers.size() && samplerColumn.records == samplers.size(), "bindless lazy tables: the columns did not capture the full table shapes");
+    require(imageColumn.codes.size() == imageColumn.keys && samplerColumn.codes.size() == samplerColumn.keys, "bindless lazy tables: the columns did not capture one code per key");
+    if (layoutOnlyEnabled && lazy) {
+        require(!TableCovered(compiled.regions, table[0].data() + 4u, 32u) && !TableCovered(compiled.regions, samplers[0].data(), 16u), "bindless lazy tables: the lazy layout-only columns captured descriptor words");
+    } else if (layoutOnlyEnabled) {
+        require(TableCovered(compiled.regions, samplers[0].data(), 16u), "bindless lazy tables: the sampler column did not capture its words when priming needs them");
+    }
+    require(compiled.result->bindlessTables.size() == 1u, "bindless lazy tables: the image table did not produce one bindless registration");
+    const auto& registration = compiled.result->bindlessTables[0];
+    require(registration.base == static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(table.data())) + imageColumnPlan.offset && registration.records == imageColumn.keys && registration.stride == imageColumnPlan.stride && registration.dwords == imageColumnPlan.dwordCount,
+            ("bindless lazy tables: the bindless table registration is wrong (base " + std::to_string(registration.base) + " expected " + std::to_string(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(table.data())) + imageColumnPlan.offset) + ", records " + std::to_string(registration.records) + " keys " + std::to_string(imageColumn.keys) + ", stride " + std::to_string(registration.stride) + " plan " + std::to_string(imageColumnPlan.stride) + ", dwords " + std::to_string(registration.dwords) + " plan " + std::to_string(imageColumnPlan.dwordCount) + ", uses " + std::to_string(registration.uses.size()) + ")").c_str());
+    bool nonEmptySamplerUse = false;
+    bool tableSamplerUse = false;
+    for (const auto& use : registration.uses.Values()) {
+        if (use.samplerClass != BindlessImageAbi::TableSamplerClass) continue;
+        tableSamplerUse = true;
+        nonEmptySamplerUse = nonEmptySamplerUse || std::any_of(use.sampler.begin(), use.sampler.end(), [](std::uint32_t word) { return word != 0u; });
+    }
+    require(tableSamplerUse, "bindless lazy tables: the bindless registration has no table sampler use");
+    require((layoutOnlyEnabled && lazy) ? !nonEmptySamplerUse : nonEmptySamplerUse, "bindless lazy tables: the bindless registration enumerated sampler words or lost them");
+    const auto again = CompileTable(request);
+    const auto againAfter = ResourceMaterializer::TableReuse();
+    require(layoutOnlyEnabled ? againAfter.layoutShared > after.layoutShared : againAfter.layoutShared == after.layoutShared, "bindless lazy tables: a repeated capture did not reuse each layout-only column");
+    require(again.result->bindlessTables == compiled.result->bindlessTables, "bindless lazy tables: the reused capture changed the bindless registrations");
+    auto disabledRequest = request;
+    disabledRequest.target.bindlessImages = false;
+    const auto disabledBefore = ResourceMaterializer::TableReuse();
+    const auto disabled = CompileTable(disabledRequest);
+    const auto disabledAfter = ResourceMaterializer::TableReuse();
+    require(!disabled.result->bindlessHeap && disabled.result->bindlessTables.empty() && TableBinding(*disabled.result, DescriptorRole::ImageTable) != nullptr && TableBinding(*disabled.result, DescriptorRole::SamplerTable) != nullptr, "bindless lazy tables: a request without the bindless heap kept the bindless lowering");
+    require(!disabled.capture->snapshot.tables.layoutOnly && !disabled.capture->snapshot.tables.tables.at(0).layoutOnly && !disabled.capture->snapshot.tables.tables.at(1).layoutOnly, "bindless lazy tables: a request without the bindless heap kept a layout-only column");
+    require(disabledAfter.wordsRead > disabledBefore.wordsRead, "bindless lazy tables: a request without the bindless heap did not read its descriptor words");
+    if (layoutOnlyEnabled && lazy) {
+        auto fallbackCode = code;
+        fallbackCode[13] = 0x24000024u;
+        auto fallbackRequest = TableRequest(fallbackCode, userData);
+        fallbackRequest.shader.codeAddress = 0x3e100u;
+        fallbackRequest.context.compute->groupIdEnable = {true, false, false};
+        fallbackRequest.target.bindlessImages = true;
+        const auto fallbackCompiled = CompileTable(fallbackRequest);
+        const auto& fallbackTables = fallbackCompiled.capture->snapshot.tables;
+        const auto& fallbackImage = fallbackTables.tables.at(imageTable);
+        require(fallbackCompiled.result->bindlessHeap && fallbackTables.layoutOnly && fallbackImage.layoutOnly && !fallbackImage.lazyLinear, "bindless lazy tables: a table span past the buffer end did not fall back to the generic layout walk");
+        require(std::all_of(fallbackImage.codes.begin(), fallbackImage.codes.begin() + 3, [](std::uint32_t code) { return (code & Abi::PoisonFlag) == 0u; }) && fallbackImage.codes[3] != fallbackImage.codes[0] && (fallbackImage.words.at(fallbackImage.codes[3]).availableDwordMask & 0xfu) != 0xfu, "bindless lazy tables: the fallback layout walk did not keep the partial descriptor");
+        require(fallbackCompiled.result->bindlessTables.size() == 1u && fallbackCompiled.result->bindlessTables[0].base == static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(table.data())) + 36u && fallbackCompiled.result->bindlessTables[0].records == 3u && fallbackCompiled.result->bindlessTables[0].stride == 48u && fallbackCompiled.result->bindlessTables[0].dwords == 4u, "bindless lazy tables: the fallback layout walk produced the wrong bindless registration");
+    }
 }
 
 void verifyPointerHopRuntimeHeap() {
@@ -18218,7 +18370,14 @@ int main(int argc, char** argv) {
             verifyHalfWaveReduction();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--bindless-lazy") {
+            verifyBindlessLazyTableColumns();
+            verifyBindlessSharedPageAccess();
+            std::cout << "Bindless lazy table columns passed\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--bindless") {
+            verifyBindlessLazyTableColumns();
             verifyImageTableKeys();
             verifyImageTables();
             verifyImageTableKeyWrittenAtRunTime();

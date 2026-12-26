@@ -134,6 +134,8 @@ struct ImageTableColumnSnapshot {
     bool outside = false;
     bool nested = false;
     bool pointerKeyed = false;
+    bool layoutOnly = false;
+    bool lazyLinear = false;
     std::uint64_t recordStart = 0;
     std::uint32_t recordStride = 0;
     std::uint32_t recordBytes = 0;
