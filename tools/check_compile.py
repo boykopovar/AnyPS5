@@ -591,7 +591,7 @@ def check_source(task):
         return 0, 0, f"{name}: no compile command in {build}\n"
     failed = False
     diagnostics = []
-    for entry in configurations:
+    for ordinal, entry in enumerate(configurations, 1):
         command = (syntax_arguments(entry["arguments"], Path(entry["directory"]), source)
                    if "arguments" in entry else syntax_only(entry, source))
         result = subprocess.run(command, cwd=entry["directory"],
@@ -600,7 +600,11 @@ def check_source(task):
             continue
         failed = True
         output = (result.stdout or "") + (result.stderr or "")
-        diagnostics.append(output if output.endswith("\n") else output + "\n")
+        object_output = compilation_output(entry)
+        configuration = f"configuration {ordinal} (output {object_output})" if object_output else f"configuration {ordinal}"
+        diagnostics.append(f"{name}: {configuration} failed with exit code {result.returncode}\n")
+        if output:
+            diagnostics.append(output if output.endswith("\n") else output + "\n")
     return 1, int(failed), "".join(diagnostics)
 
 
