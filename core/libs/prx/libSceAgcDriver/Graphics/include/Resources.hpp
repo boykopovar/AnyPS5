@@ -42,6 +42,7 @@ private:
     void* mapping = nullptr;
     std::size_t size;
     std::size_t capacity;
+    std::size_t bufferBytes = 0;
     // Fully made (or taken from the pool), so release returns it to the pool instead of destroying
     // the handles a failed construction left.
     bool ready = false;
@@ -74,6 +75,7 @@ private:
     VkDeviceMemory memory = VK_NULL_HANDLE;
     std::size_t size;
     std::size_t capacity;
+    std::size_t bufferBytes = 0;
     VkDeviceSize allocationBytes = 0;
     VkBufferUsageFlags usage;
     std::uint32_t memoryType = 0;
