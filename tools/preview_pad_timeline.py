@@ -10,7 +10,7 @@ from pad_timeline import compile_timeline, load_timeline
 
 
 def preview(document, repeat=1, gap_ms=200, start_delay_ms=0, poll_interval_ms=None, button_names=False,
-            byte_budget=False, at_ms=None, button_holds=False):
+            byte_budget=False, at_ms=None, button_holds=False, annotate_events=False):
     query_at_ms = at_ms
     if poll_interval_ms is not None and (type(poll_interval_ms) is not int or poll_interval_ms <= 0):
         raise ValueError("poll_interval_ms must be a positive integer")
@@ -31,6 +31,11 @@ def preview(document, repeat=1, gap_ms=200, start_delay_ms=0, poll_interval_ms=N
         previous_end = at_ms + hold_ms
     result = {"preview": True, "event_count": len(events), "duration_ms": events[-1]["at_ms"] + events[-1]["hold_ms"],
               "idle_intervals": idle_intervals, "events": events}
+    if annotate_events:
+        source_count = len(document["events"])
+        for index, event in enumerate(events):
+            event["iteration"] = index // source_count + 1
+            event["source_index"] = index % source_count
     if query_at_ms is not None:
         if type(query_at_ms) is not int or query_at_ms < 0:
             raise ValueError("at_ms must be a non-negative integer")
@@ -95,11 +100,12 @@ def main(argv=None):
     parser.add_argument("--byte-budget", action="store_true", help="report encoded command bytes and remaining capacity")
     parser.add_argument("--at-ms", type=int, help="show the compiled timeline state at this timestamp")
     parser.add_argument("--button-holds", action="store_true", help="summarize the longest contiguous hold for each button")
+    parser.add_argument("--annotate-events", action="store_true", help="include repetition and source-row attribution")
     args = parser.parse_args(argv)
     try:
         document = load_timeline(args.timeline)
         result = preview(document, args.repeat, args.gap_ms, args.start_delay_ms, args.poll_interval_ms,
-                         args.button_names, args.byte_budget, args.at_ms, args.button_holds)
+                         args.button_names, args.byte_budget, args.at_ms, args.button_holds, args.annotate_events)
     except OSError as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
     except (ValueError, RecursionError) as error:
@@ -114,7 +120,8 @@ def main(argv=None):
         for event in result["events"]:
             sticks = f" left {event['left_stick']} right {event['right_stick']}" if "left_stick" in event else ""
             names = f" [{', '.join(event['button_names'])}]" if args.button_names else ""
-            lines.append(f"{event['at_ms']} {event['hold_ms']} 0x{event['buttons']:x}{names}{sticks}")
+            attribution = f" iteration {event['iteration']} source {event['source_index']}" if args.annotate_events else ""
+            lines.append(f"{event['at_ms']} {event['hold_ms']} 0x{event['buttons']:x}{names}{sticks}{attribution}")
         if args.poll_interval_ms is not None:
             lines.append(f"State-only polling every {args.poll_interval_ms} ms may miss these short intervals:")
             if result["sampling_warnings"]:
