@@ -48,6 +48,16 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIme>")
     endif()
 
+    add_test_executable(guest_ime_keyboard_open_pointers_tests ${LIBS_INCLUDE_DIR}/tests/GuestImeKeyboardOpenPointers.cpp)
+    target_include_directories(guest_ime_keyboard_open_pointers_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_ime_keyboard_open_pointers_tests PRIVATE libSceIme libc)
+    configure_windows_unwind(guest_ime_keyboard_open_pointers_tests)
+    add_test(NAME guest_ime_keyboard_open_pointers COMMAND guest_ime_keyboard_open_pointers_tests)
+    if(WIN32)
+        set_tests_properties(guest_ime_keyboard_open_pointers PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIme>")
+    endif()
+
     add_test_executable(guest_ime_filter_text_tests ${LIBS_INCLUDE_DIR}/tests/GuestImeFilterText.cpp)
     target_include_directories(guest_ime_filter_text_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_ime_filter_text_tests PRIVATE libSceIme libc)
