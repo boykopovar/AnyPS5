@@ -569,10 +569,22 @@ void TextureService::releaseResolution(const BindlessResolution& resolution, Rec
         if (found != owners.end() && --found->second.references == 0u) {
             pinnedBytes -= std::min(pinnedBytes, found->second.bytes);
             owners.erase(found);
+            if (resolution.externalImage) --externalImages;
+            if (const auto image = storageImages.find(resolution.storageImage); image != storageImages.end() && --image->second == 0u) storageImages.erase(image);
         }
         recorder.Keep(resolution.owner);
     }
     if (resolution.samplerOwner != nullptr) recorder.Keep(resolution.samplerOwner);
+}
+
+void TextureService::pinOwner(const BindlessResolution& resolution, decltype(owners)& stagedOwners, decltype(storageImages)& stagedStorage) {
+    if (resolution.owner == nullptr) return;
+    auto& owner = owners.insert(stagedOwners.extract(resolution.owner.get())).position->second;
+    if (owner.references++ != 0u) return;
+    owner.bytes = resolution.bytes;
+    pinnedBytes += resolution.bytes;
+    if (resolution.storageImage != VK_NULL_HANDLE) ++storageImages.insert(stagedStorage.extract(resolution.storageImage)).position->second;
+    if (resolution.externalImage) ++externalImages;
 }
 
 namespace {
@@ -610,6 +622,8 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
     auto entry = entries.extract(entries.try_emplace(key).first);
     decltype(owners) stagedOwners;
     if (resolution.owner != nullptr) stagedOwners.try_emplace(resolution.owner.get());
+    decltype(storageImages) stagedStorage;
+    if (resolution.storageImage != VK_NULL_HANDLE) stagedStorage.try_emplace(resolution.storageImage);
     decltype(perUseKeys) stagedPerUse;
     if (resolution.perUse) stagedPerUse.insert(key);
     auto value = resolution.value;
@@ -633,13 +647,7 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
         releaseResolution(partial, recorder, imageFresh, samplerFresh);
         throw;
     }
-    if (resolution.owner != nullptr) {
-        auto& owner = owners.insert(stagedOwners.extract(resolution.owner.get())).position->second;
-        if (owner.references++ == 0u) {
-            owner.bytes = resolution.bytes;
-            pinnedBytes += resolution.bytes;
-        }
-    }
+    pinOwner(resolution, stagedOwners, stagedStorage);
     entry.mapped() = Entry{value, std::move(resolution), lastUsed, frame};
     entries.insert(std::move(entry));
     ++surfaceEpoch;
@@ -717,6 +725,8 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     }
     decltype(owners) stagedOwners;
     if (fresh.owner != nullptr) stagedOwners.try_emplace(fresh.owner.get());
+    decltype(storageImages) stagedStorage;
+    if (fresh.storageImage != VK_NULL_HANDLE) stagedStorage.try_emplace(fresh.storageImage);
     decltype(perUseKeys) stagedPerUse;
     if (fresh.perUse) stagedPerUse.insert(key);
     if (found->second.resolution.owner != nullptr)
@@ -765,13 +775,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     }
     found = entries.find(key);
     Require(found != entries.end(), "the texture service lost the entry being replaced");
-    if (fresh.owner != nullptr) {
-        auto& owner = owners.insert(stagedOwners.extract(fresh.owner.get())).position->second;
-        if (owner.references++ == 0u) {
-            owner.bytes = fresh.bytes;
-            pinnedBytes += fresh.bytes;
-        }
-    }
+    pinOwner(fresh, stagedOwners, stagedStorage);
     if (refusal.empty()) permanentRefusals.erase(key);
     auto old = std::move(found->second.resolution);
     const bool perUse = fresh.perUse;
@@ -1651,6 +1655,12 @@ std::shared_ptr<void> TextureService::Owner(const DeviceImageKeys::Key& key) con
     const auto found = entries.find(key);
     if (found == entries.end()) return nullptr;
     return found->second.resolution.owner;
+}
+
+bool TextureService::AppendStorageImages(std::vector<std::pair<VkImage, bool>>& out) const {
+    std::lock_guard lock(mutex);
+    for (const auto& [image, references] : storageImages) out.emplace_back(image, false);
+    return externalImages == 0u;
 }
 
 VkImageView TextureService::ImageSlotView(std::uint32_t slot) const {
