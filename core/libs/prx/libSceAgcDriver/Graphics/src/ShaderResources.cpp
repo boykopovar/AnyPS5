@@ -3426,6 +3426,7 @@ struct ReusedTable {
     std::uint64_t collectSince = 0;
     std::uint64_t releasedSerial = 0;
     bool shareable = true;
+    std::size_t demoted = 0;
     std::vector<std::uint32_t> words;
     std::vector<ShaderRecompiler::DescriptorImageShape> shapes;
     ShaderRecompiler::ElementFlags depthCompare;
@@ -3540,6 +3541,42 @@ std::unique_ptr<ReusedTable> TakeReusedTable(VkDevice device, const ShaderRecomp
     return table;
 }
 
+bool DemoteChangedEntries(ReusedTable& table, bool pending) {
+    std::vector<std::uint8_t> changed(table.queries.size());
+    std::size_t count = 0;
+    for (std::size_t kept = 0; kept < table.queries.size(); ++kept) {
+        changed[kept] = !GuestMemory::UnchangedSinceAll(std::span(&table.queries[kept], 1)) || (pending && StorageTexture::AnyPendingOverlaps(std::span(&table.ranges[kept], 1)));
+        count += changed[kept];
+    }
+    if (count == table.queries.size() || (table.demoted + count) * 8u > table.elements.size()) return false;
+    if (std::any_of(table.elements.begin(), table.elements.end(), [](const ReusedTableElement& element) { return element.substitute || element.partner; })) return false;
+    std::size_t kept = 0;
+    std::size_t next = 0;
+    for (std::size_t position = 0; position < table.elements.size(); ++position) {
+        const auto index = table.order.empty() ? position : table.order[position];
+        auto& element = table.elements[index];
+        if (element.rejected || element.live) continue;
+        if (changed[kept]) {
+            element.live = true;
+            element.texture.reset();
+            table.bound[index].clear();
+        } else {
+            table.queries[next] = table.queries[kept];
+            table.ranges[next] = table.ranges[kept];
+            ++next;
+        }
+        ++kept;
+    }
+    table.queries.erase(table.queries.begin() + static_cast<std::ptrdiff_t>(next), table.queries.end());
+    table.ranges.erase(table.ranges.begin() + static_cast<std::ptrdiff_t>(next), table.ranges.end());
+    table.demoted += count;
+    table.shareable = false;
+    table.mappingRanges.clear();
+    table.cachedEntries.clear();
+    table.cachedErasures = std::numeric_limits<std::uint64_t>::max();
+    return true;
+}
+
 bool TableCurrent(ReusedTable& table) {
     const auto epoch = GuestMemory::ThreadCollectEpoch();
     const auto since = GuestMemory::CollectSince();
@@ -3551,11 +3588,13 @@ bool TableCurrent(ReusedTable& table) {
         }
     }
     const auto serial = StorageTexture::PendingSerial();
-    if (serial != table.pendingSerial) {
-        if (StorageTexture::AnyPendingOverlaps(table.ranges) || StorageTexture::PendingSerial() != serial) return false;
-        table.pendingSerial = serial;
+    const bool pending = serial != table.pendingSerial && StorageTexture::AnyPendingOverlaps(table.ranges);
+    if (table.state != CurrentTableState() || GuestAllocations::GuestAllocationsRetiring_nid_no_patch()) return false;
+    if (pending || !GuestMemory::UnchangedSinceAll(table.queries)) {
+        if (!DemoteChangedEntries(table, pending)) return false;
     }
-    if (!GuestMemory::UnchangedSinceAll(table.queries) || table.state != CurrentTableState() || GuestAllocations::GuestAllocationsRetiring_nid_no_patch()) return false;
+    if (StorageTexture::PendingSerial() != serial) return false;
+    table.pendingSerial = serial;
     table.collectEpoch = epoch;
     table.collectSince = since;
     return true;
