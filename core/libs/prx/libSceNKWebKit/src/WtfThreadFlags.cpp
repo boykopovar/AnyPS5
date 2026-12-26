@@ -19,12 +19,12 @@ bool APS5_VABI _ZN3WTF19isCompilationThreadEv() {
 
 void APS5_VABI _ZN3WTF6Thread16registerGCThreadENS_12GCThreadTypeE(GCThreadType gcThreadType) {
     std::atomic_ref flags(CurrentThread().flags);
-    flags.fetch_and(static_cast<std::uint8_t>(~ThreadGCTypeMask));
-    flags.fetch_or(static_cast<std::uint8_t>(static_cast<unsigned>(gcThreadType) << ThreadGCTypeShift & ThreadGCTypeMask));
+    flags.fetch_and(static_cast<std::uint8_t>(~ThreadGCTypeMask()));
+    flags.fetch_or(static_cast<std::uint8_t>(static_cast<unsigned>(gcThreadType) << ThreadGCTypeShift() & ThreadGCTypeMask()));
 }
 
 bool APS5_VABI _ZN3WTF6Thread13mayBeGCThreadEv() {
-    return CurrentThread().flags & ThreadGCTypeMask;
+    return CurrentThread().flags & ThreadGCTypeMask();
 }
 
 }

@@ -3,6 +3,7 @@
 #include "prx/libSceNKWebKit/include/WtfPrintStreamExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfThreadExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfThreadFlagsExports.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
@@ -15,6 +16,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -102,6 +104,7 @@ struct Worker {
     }
 };
 
+template<typename Layout>
 void TestCurrentThread() {
     int local = 0;
     Thread& thread = Current();
@@ -109,12 +112,12 @@ void TestCurrentThread() {
     Require(thread.joinableState == JoinableState::Joinable);
     Require(thread.flags == 0);
     Require(thread.handle == pthread_self_nid_postfix());
-    Require(thread.uid != 0);
+    auto& programThread = reinterpret_cast<Layout&>(thread);
     const auto address = reinterpret_cast<std::uintptr_t>(&local);
     Require(reinterpret_cast<std::uintptr_t>(thread.stack.m_origin) > address);
     Require(reinterpret_cast<std::uintptr_t>(thread.stack.m_bound) < address);
-    Require(thread.savedLastStackTop == thread.stack.m_origin);
-    Require(thread.currentAtomStringTable == &thread.defaultAtomStringTable);
+    Require(programThread.state.savedLastStackTop == thread.stack.m_origin);
+    Require(programThread.state.currentAtomStringTable == &programThread.state.defaultAtomStringTable);
     Require(_ZN3WTF37canCurrentThreadAccessThreadLocalDataERNS_6ThreadE(&thread));
     Require(!_ZN3WTF37canCurrentThreadAccessThreadLocalDataERNS_6ThreadE(nullptr));
     Require(_ZN3WTF6Thread20numberOfThreadGroupsEv(&thread) == 0);
@@ -122,27 +125,31 @@ void TestCurrentThread() {
     Require(!_ZN3WTF6Thread6signalEi(&thread, 1000));
 
     Worker worker;
-    Require(worker.thread->uid > thread.uid);
+    if constexpr (requires { programThread.uid; }) {
+        Require(programThread.uid != 0);
+        Require(reinterpret_cast<Layout*>(worker.thread)->uid > programThread.uid);
+    }
     Require(worker.thread->handle != thread.handle);
     Require(!_ZN3WTF37canCurrentThreadAccessThreadLocalDataERNS_6ThreadE(worker.thread));
     Require(_ZN3WTF6Thread6signalEi(worker.thread, 0));
     worker.Finish();
 }
 
-void TestFlagsLiveInTheObject() {
+void TestFlagsLiveInTheObject(unsigned gcTypeShift) {
     Thread& thread = Current();
     Require(!_ZN3WTF6Thread27exchangeIsCompilationThreadEb(true));
     const auto byteAt = [&](std::size_t offset) { return reinterpret_cast<const std::uint8_t*>(&thread)[offset]; };
     Require(byteAt(5) == 0x08);
     _ZN3WTF6Thread16registerGCThreadENS_12GCThreadTypeE(GCThreadType::Helper);
-    Require(byteAt(5) == 0x28);
+    Require(byteAt(5) == (0x08 | 2 << gcTypeShift));
     _ZN3WTF6Thread16registerGCThreadENS_12GCThreadTypeE(static_cast<GCThreadType>(7));
-    Require(byteAt(4) == 0 && byteAt(5) == 0x38 && byteAt(6) == 0);
-    thread.flags = 0x10;
+    Require(byteAt(4) == 0 && byteAt(5) == (0x08 | 3 << gcTypeShift) && byteAt(6) == 0);
+    thread.flags = static_cast<std::uint8_t>(1 << gcTypeShift);
     Require(!_ZN3WTF19isCompilationThreadEv());
     Require(_ZN3WTF6Thread13mayBeGCThreadEv());
-    thread.flags = 0;
+    thread.flags = static_cast<std::uint8_t>(~(3 << gcTypeShift));
     Require(!_ZN3WTF6Thread13mayBeGCThreadEv());
+    thread.flags = 0;
 }
 
 void TestDump() {
@@ -183,7 +190,7 @@ void* APS5_VABI GuestThread_nid_no_patch(void* argument) {
     return nullptr;
 }
 
-void TestWaitForCompletion() {
+void TestWaitForCompletion(std::uint8_t exitFlags, std::uint8_t unregistered) {
     std::atomic<int> gate{0};
     guestThreadRuns = 0;
     Pthread handle{};
@@ -196,7 +203,7 @@ void TestWaitForCompletion() {
     gate.notify_all();
     Require(_ZN3WTF6Thread17waitForCompletionEv(thread) == 0);
     Require(CountOf(*thread) == 1);
-    Require(reinterpret_cast<const std::uint8_t*>(thread)[5] == 0x07 && reinterpret_cast<const std::uint8_t*>(thread)[6] == 1);
+    Require(reinterpret_cast<const std::uint8_t*>(thread)[5] == exitFlags && reinterpret_cast<const std::uint8_t*>(thread)[6] == unregistered);
     Require(thread->joinableState == JoinableState::Joinable);
     Require(!_ZN3WTF6Thread6signalEi(thread, 0));
     GroupControl late{};
@@ -207,6 +214,39 @@ void TestWaitForCompletion() {
     Require(late.controlDestructions == 1);
     _ZN3WTF6ThreadD1Ev(thread);
     _ZN3WTF8fastFreeEPv(thread);
+}
+
+struct CountedClientData {
+    ThreadClientData base;
+    Thread* owner;
+    int deletions;
+    bool deletedOnItsThread;
+};
+
+void APS5_VABI DeleteClientData(ThreadClientData* self) {
+    auto& data = *reinterpret_cast<CountedClientData*>(self);
+    ++data.deletions;
+    data.deletedOnItsThread = _ZN3WTF37canCurrentThreadAccessThreadLocalDataERNS_6ThreadE(data.owner);
+}
+
+constexpr ThreadClientDataVtable clientDataVtable{nullptr, DeleteClientData};
+
+void TestClientData() {
+    CountedClientData owned{{&clientDataVtable, 1}, nullptr, 0, false};
+    CountedClientData shared{{&clientDataVtable, 2}, nullptr, 0, false};
+    for (CountedClientData* data : {&owned, &shared}) {
+        std::thread([data] {
+            data->owner = &Current();
+            reinterpret_cast<Thread616*>(data->owner)->clientData = &data->base;
+        }).join();
+    }
+    Require(owned.deletions == 1 && owned.deletedOnItsThread);
+    Require(shared.deletions == 0 && shared.base.refCount == 1);
+
+    Thread616 thread{};
+    thread.clientData = &shared.base;
+    _ZN3WTF6ThreadD1Ev(&thread.thread);
+    Require(shared.deletions == 1);
 }
 
 void TestDetach() {
@@ -349,14 +389,26 @@ void TestCountingLock() {
 
 }
 
+template<typename Layout>
+void TestLayout(std::uint32_t sdkVersion, unsigned gcTypeShift, std::uint8_t exitFlags, std::uint8_t unregistered) {
+    ProgramSdk::Use(sdkVersion);
+    std::thread([=] {
+        TestCurrentThread<Layout>();
+        TestFlagsLiveInTheObject(gcTypeShift);
+        TestWaitForCompletion(exitFlags, unregistered);
+        TestDetach();
+        TestThreadGroup();
+        if constexpr (std::is_same_v<Layout, Thread616>) TestClientData();
+    }).join();
+}
+
 int main() {
-    TestCurrentThread();
-    TestFlagsLiveInTheObject();
+    ProgramSdk::Install();
+    TestLayout<Thread610>(ProgramSdk::Sdk300, 4, 0x07, 1);
+    TestLayout<Thread613>(ProgramSdk::Sdk800, 4, 0x07, 1);
+    TestLayout<Thread616>(ProgramSdk::Sdk900, 6, 0x17, 0);
     TestDump();
     TestPriority();
-    TestWaitForCompletion();
-    TestDetach();
-    TestThreadGroup();
     TestManyGroupsPerThread();
     TestThreadsLeavingWhileGroupsDie();
     TestCountingLock();

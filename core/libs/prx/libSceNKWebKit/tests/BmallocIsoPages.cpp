@@ -1,10 +1,12 @@
 #include "prx/libSceNKWebKit/include/BmallocIsoPagesExports.hpp"
 #include "prx/libSceNKWebKit/include/BmallocPerProcessExports.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -129,22 +131,23 @@ void TestScavenge() {
     Require(munmap_nid_postfix(pages, 8 * PageSize) == 0);
 }
 
-void TestPerProcessData() {
-    PerProcessData* data = _ZN7bmalloc17getPerProcessDataEjPKcmm(7, "first", 40, 16);
-    Require(std::string(data->disambiguator) == "first" && data->size == 40 && data->alignment == 16 && !data->isInitialized);
+void TestPerProcessData(std::uint32_t sdkVersion, unsigned hash, unsigned initializedWord, unsigned nextWord) {
+    ProgramSdk::Use(sdkVersion);
+    PerProcessData* data = _ZN7bmalloc17getPerProcessDataEjPKcmm(hash, "first", 40, 16);
+    Require(std::string(data->disambiguator) == "first" && data->size == 40 && data->alignment == 16);
     const auto* words = reinterpret_cast<const std::uintptr_t*>(data);
-    Require(words[2] == 40 && words[3] == 16 && !words[4] && !(words[5] & 0xFF) && !(words[6] & 0xFF) && !words[7]);
+    Require(words[2] == 40 && words[3] == 16 && !words[4] && !(words[5] & 0xFF) && !(words[initializedWord] & 0xFF) && !words[nextWord]);
     Require(std::all_of(static_cast<char*>(data->memory), static_cast<char*>(data->memory) + 40, [](char value) { return value == 0; }));
     const std::string copy = "first";
-    Require(_ZN7bmalloc17getPerProcessDataEjPKcmm(7, copy.c_str(), 40, 16) == data);
-    Require(_ZN7bmalloc17getPerProcessDataEjPKcmm(107, "first", 40, 16) == data);
-    Require(_ZN7bmalloc17getPerProcessDataEjPKcmm(8, "first", 40, 16) != data);
-    PerProcessData* other = _ZN7bmalloc17getPerProcessDataEjPKcmm(207, "second", 5000, 4096);
-    Require(other != data && reinterpret_cast<PerProcessData* const*>(other)[7] == data && reinterpret_cast<std::uintptr_t>(other->memory) % 4096 == 0);
-    Require(_ZN7bmalloc17getPerProcessDataEjPKcmm(7, "first", 40, 16) == data);
-    Require(Faults([] { _ZN7bmalloc17getPerProcessDataEjPKcmm(7, "first", 41, 16); }));
-    Require(Faults([] { _ZN7bmalloc17getPerProcessDataEjPKcmm(7, "first", 40, 8); }));
-    Require(Faults([] { _ZN7bmalloc17getPerProcessDataEjPKcmm(7, nullptr, 40, 16); }));
+    Require(_ZN7bmalloc17getPerProcessDataEjPKcmm(hash, copy.c_str(), 40, 16) == data);
+    Require(_ZN7bmalloc17getPerProcessDataEjPKcmm(hash + 100, "first", 40, 16) == data);
+    Require(_ZN7bmalloc17getPerProcessDataEjPKcmm(hash + 1, "first", 40, 16) != data);
+    PerProcessData* other = _ZN7bmalloc17getPerProcessDataEjPKcmm(hash + 200, "second", 5000, 4096);
+    Require(other != data && reinterpret_cast<PerProcessData* const*>(other)[nextWord] == data && reinterpret_cast<std::uintptr_t>(other->memory) % 4096 == 0);
+    Require(_ZN7bmalloc17getPerProcessDataEjPKcmm(hash, "first", 40, 16) == data);
+    Require(Faults([&] { _ZN7bmalloc17getPerProcessDataEjPKcmm(hash, "first", 41, 16); }));
+    Require(Faults([&] { _ZN7bmalloc17getPerProcessDataEjPKcmm(hash, "first", 40, 8); }));
+    Require(Faults([&] { _ZN7bmalloc17getPerProcessDataEjPKcmm(hash, nullptr, 40, 16); }));
 }
 
 void TestPerProcessDataAcrossThreads() {
@@ -176,9 +179,12 @@ void TestPerProcessDataWithoutName() {
 }
 
 int main() {
+    ProgramSdk::Install();
     TestPages();
     TestScavenge();
-    TestPerProcessData();
+    TestPerProcessData(ProgramSdk::Sdk300, 91, 5, 6);
+    TestPerProcessData(ProgramSdk::Sdk800, 93, 6, 7);
+    TestPerProcessData(ProgramSdk::Sdk900, 95, 5, 6);
     TestPerProcessDataAcrossThreads();
     TestPerProcessDataWithoutName();
     std::printf("bmalloc iso page tests passed\n");

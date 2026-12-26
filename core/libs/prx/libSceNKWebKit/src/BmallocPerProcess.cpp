@@ -25,6 +25,7 @@
  */
 
 #include "prx/libSceNKWebKit/include/BmallocPerProcessExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <algorithm>
@@ -52,15 +53,23 @@ extern "C" {
 
 PerProcessData* APS5_VABI _ZN7bmalloc17getPerProcessDataEjPKcmm(unsigned hash, const char* disambiguator, std::size_t size, std::size_t alignment) {
     const std::lock_guard lock(mutex);
+    const char* const function = __func__;
     PerProcessData*& bucket = table[hash % table.size()];
-    for (PerProcessData* data = bucket; data; data = data->next) {
-        if (!disambiguator || !data->disambiguator) GuestFault_nid_no_patch(__func__);
-        if (std::strcmp(data->disambiguator, disambiguator) != 0) continue;
-        if (data->size != size || data->alignment != alignment) GuestFault_nid_no_patch(__func__);
-        return data;
-    }
-    bucket = new PerProcessData{disambiguator, AllocateZeroed(size, alignment), size, alignment, {nullptr, false}, false, bucket};
-    return bucket;
+    return NKWebKit::WithProgramLayout<PerProcessData616, PerProcessData613, PerProcessData616>([&]<typename Layout>(std::type_identity<Layout>) {
+        auto* const first = reinterpret_cast<Layout*>(bucket);
+        for (Layout* entry = first; entry; entry = entry->next) {
+            const PerProcessData& data = entry->data;
+            if (!disambiguator || !data.disambiguator) GuestFault_nid_no_patch(function);
+            if (std::strcmp(data.disambiguator, disambiguator) != 0) continue;
+            if (data.size != size || data.alignment != alignment) GuestFault_nid_no_patch(function);
+            return &entry->data;
+        }
+        auto* const entry = new Layout{};
+        entry->data = {disambiguator, AllocateZeroed(size, alignment), size, alignment};
+        entry->next = first;
+        bucket = &entry->data;
+        return bucket;
+    });
 }
 
 }

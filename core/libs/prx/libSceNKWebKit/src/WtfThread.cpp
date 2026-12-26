@@ -147,6 +147,27 @@ void LeaveThreadGroups(Thread& thread) {
     SetFlag(thread, ThreadDidExit);
 }
 
+template<typename Operation>
+decltype(auto) WithProgramThread(Thread& thread, Operation operation) {
+    return NKWebKit::WithProgramLayout<Thread610, Thread613, Thread616>([&]<typename Layout>(std::type_identity<Layout>) -> decltype(auto) {
+        return operation(reinterpret_cast<Layout&>(thread));
+    });
+}
+
+void ReleaseClientData(Thread& thread) {
+    WithProgramThread(thread, [](auto& programThread) {
+        if constexpr (requires { programThread.clientData; }) {
+            ThreadClientData* const data = std::exchange(programThread.clientData, nullptr);
+            if (data && DropReference(*data)) data->vtable->deletingDestructor(data);
+        }
+    });
+}
+
+void MarkUnregisteredFromAllThreads(Thread& thread) {
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616) SetFlag(thread, ThreadDidUnregisterFromAllThreads616);
+    else thread.didUnregisterFromAllThreads = true;
+}
+
 PthreadKey CurrentThreadKey();
 
 void SetCurrentThread(Thread& thread) {
@@ -156,13 +177,14 @@ void SetCurrentThread(Thread& thread) {
 void APS5_VABI DestructCurrentThread_nid_no_patch(void* data) {
     auto& thread = *static_cast<Thread*>(data);
     if (HasFlag(thread, ThreadIsDestroyedOnce)) {
-        thread.didUnregisterFromAllThreads = true;
+        MarkUnregisteredFromAllThreads(thread);
         LeaveThreadGroups(thread);
         DerefThread(thread);
         return;
     }
     SetFlag(thread, ThreadIsDestroyedOnce);
     SetCurrentThread(thread);
+    ReleaseClientData(thread);
 }
 
 PthreadKey CurrentThreadKey() {
@@ -176,16 +198,20 @@ PthreadKey CurrentThreadKey() {
 
 Thread* AllocateThread() {
     static std::atomic<std::uint32_t> lastUid{0};
-    auto* thread = new (_ZN3WTF10fastMallocEm(sizeof(Thread))) Thread{};
-    thread->refCount = 1;
-    thread->uid = ++lastUid;
-    return thread;
+    return NKWebKit::WithProgramLayout<Thread610, Thread613, Thread616>([]<typename Layout>(std::type_identity<Layout>) {
+        auto* programThread = new (_ZN3WTF10fastMallocEm(sizeof(Layout))) Layout{};
+        programThread->thread.refCount = 1;
+        if constexpr (requires { programThread->uid; }) programThread->uid = ++lastUid;
+        return &programThread->thread;
+    });
 }
 
 void InitializeInThread(Thread& thread) {
     if (!thread.stack.m_origin) thread.stack = _ZN3WTF11StackBounds32currentThreadStackBoundsInternalEv();
-    thread.savedLastStackTop = thread.stack.m_origin;
-    thread.currentAtomStringTable = &thread.defaultAtomStringTable;
+    WithProgramThread(thread, [&](auto& programThread) {
+        programThread.state.savedLastStackTop = thread.stack.m_origin;
+        programThread.state.currentAtomStringTable = &programThread.state.defaultAtomStringTable;
+    });
 }
 
 void* APS5_VABI RunThread_nid_no_patch(void* argument) {
@@ -203,6 +229,7 @@ void* APS5_VABI RunThread_nid_no_patch(void* argument) {
 }
 
 void DestroyThread(Thread& thread) {
+    ReleaseClientData(thread);
     thread.threadGroupMap.Destroy();
 }
 

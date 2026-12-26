@@ -80,6 +80,7 @@
 #pragma once
 
 #include "SceTypes.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/WtfHashTable.hpp"
 #include "prx/libSceNKWebKit/src/WtfLocking.hpp"
 #include "prx/libSceNKWebKit/src/WtfMemoryTypes.hpp"
@@ -128,8 +129,15 @@ inline constexpr std::uint8_t ThreadIsShuttingDown = 1 << 0;
 inline constexpr std::uint8_t ThreadDidExit = 1 << 1;
 inline constexpr std::uint8_t ThreadIsDestroyedOnce = 1 << 2;
 inline constexpr std::uint8_t ThreadIsCompilationThread = 1 << 3;
-inline constexpr unsigned ThreadGCTypeShift = 4;
-inline constexpr std::uint8_t ThreadGCTypeMask = 3 << ThreadGCTypeShift;
+inline constexpr std::uint8_t ThreadDidUnregisterFromAllThreads616 = 1 << 4;
+
+inline unsigned ThreadGCTypeShift() {
+    return ProgramWebKitVersion() == WebKitVersion::V616 ? 6 : 4;
+}
+
+inline std::uint8_t ThreadGCTypeMask() {
+    return static_cast<std::uint8_t>(3 << ThreadGCTypeShift());
+}
 
 struct Thread {
     std::uint32_t refCount;
@@ -140,7 +148,9 @@ struct Thread {
     WTF::StackBounds stack;
     HashTable<ThreadGroupMapTraits> threadGroupMap;
     Pthread handle;
-    std::uint32_t uid;
+};
+
+struct ThreadState {
     void* platformRegisters;
     unsigned suspendCount;
     void* currentAtomStringTable;
@@ -148,6 +158,36 @@ struct Thread {
     void* savedStackPointerAtVMEntry;
     void* savedLastStackTop;
     void* apiData;
+};
+
+struct ThreadClientData;
+
+struct ThreadClientDataVtable {
+    void (APS5_VABI* completeDestructor)(ThreadClientData* self);
+    void (APS5_VABI* deletingDestructor)(ThreadClientData* self);
+};
+
+struct ThreadClientData {
+    const ThreadClientDataVtable* vtable;
+    std::uint32_t refCount;
+};
+
+struct Thread610 {
+    Thread thread;
+    ThreadState state;
+};
+
+struct Thread613 {
+    Thread thread;
+    std::uint32_t uid;
+    ThreadState state;
+};
+
+struct Thread616 {
+    Thread thread;
+    std::uint32_t uid;
+    ThreadState state;
+    ThreadClientData* clientData;
 };
 
 struct ThreadGroupMember {
@@ -194,7 +234,7 @@ void RemoveMember(ThreadGroup& group, Thread& thread);
 void ReleaseSharedGroup(LibcxxWeakCount& control);
 
 static_assert(sizeof(ThreadGroupReference) == 24);
-static_assert(sizeof(Thread) == 112);
+static_assert(sizeof(Thread) == 48);
 static_assert(offsetof(Thread, joinableState) == 4);
 static_assert(offsetof(Thread, flags) == 5);
 static_assert(offsetof(Thread, didUnregisterFromAllThreads) == 6);
@@ -202,14 +242,24 @@ static_assert(offsetof(Thread, mutex) == 8);
 static_assert(offsetof(Thread, stack) == 16);
 static_assert(offsetof(Thread, threadGroupMap) == 32);
 static_assert(offsetof(Thread, handle) == 40);
-static_assert(offsetof(Thread, uid) == 48);
-static_assert(offsetof(Thread, platformRegisters) == 56);
-static_assert(offsetof(Thread, suspendCount) == 64);
-static_assert(offsetof(Thread, currentAtomStringTable) == 72);
-static_assert(offsetof(Thread, defaultAtomStringTable) == 80);
-static_assert(offsetof(Thread, savedStackPointerAtVMEntry) == 88);
-static_assert(offsetof(Thread, savedLastStackTop) == 96);
-static_assert(offsetof(Thread, apiData) == 104);
+static_assert(sizeof(ThreadState) == 56);
+static_assert(offsetof(ThreadState, suspendCount) == 8);
+static_assert(offsetof(ThreadState, currentAtomStringTable) == 16);
+static_assert(offsetof(ThreadState, defaultAtomStringTable) == 24);
+static_assert(offsetof(ThreadState, savedStackPointerAtVMEntry) == 32);
+static_assert(offsetof(ThreadState, savedLastStackTop) == 40);
+static_assert(offsetof(ThreadState, apiData) == 48);
+static_assert(sizeof(ThreadClientData) == 16);
+static_assert(offsetof(ThreadClientData, refCount) == 8);
+static_assert(sizeof(Thread610) == 104);
+static_assert(offsetof(Thread610, state) == 48);
+static_assert(sizeof(Thread613) == 112);
+static_assert(offsetof(Thread613, uid) == 48);
+static_assert(offsetof(Thread613, state) == 56);
+static_assert(sizeof(Thread616) == 120);
+static_assert(offsetof(Thread616, uid) == 48);
+static_assert(offsetof(Thread616, state) == 56);
+static_assert(offsetof(Thread616, clientData) == 112);
 static_assert(sizeof(ThreadGroupMember) == 24);
 static_assert(sizeof(ThreadGroup) == 48);
 static_assert(offsetof(ThreadGroup, lock) == 16);
