@@ -3579,11 +3579,15 @@ std::uint64_t Recorder::SamplesTotal() {
     return total;
 }
 
-void Recorder::NoteSampledDraw(VkCommandBuffer commands) {
+void Recorder::NoteSampledDraw(VkCommandBuffer commands, bool counted) {
     GuestMemory::AssertGpuLockHeld("Recorder::NoteSampledDraw");
     if (open == nullptr) return;
     if (segmentMode()) {
-        if (countingSamples && !sampledDrawsHeld && open->commands == commands && !open->segmentActive) beginSegment(*open);
+        if (!counted) {
+            if (commands == open->commands && open->segmentActive) endSegment(*open);
+            return;
+        }
+        if (countingSamples && !sampledDrawsHeld && commands == open->commands && !open->segmentActive) beginSegment(*open);
         return;
     }
     if (open->sampleActive) open->samplesDrawn = true;
