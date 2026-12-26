@@ -477,6 +477,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         info->anySubgroupSize = state.spannedAnySubgroup;
     }
     VerifyScratchPoolReturns(state, words);
+    SpirvModule::CompactOversizedIds(words);
     return words;
 }
 

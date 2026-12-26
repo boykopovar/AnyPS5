@@ -140,6 +140,42 @@ std::vector<std::uint32_t> SpirvModule::Finalize() const {
     return module;
 }
 
+void SpirvModule::CompactOversizedIds(std::span<std::uint32_t> words) {
+    constexpr std::uint32_t MaxIdBound = 0x3fffffu;
+    if (words.size() < 5u || words[3] <= MaxIdBound) return;
+
+    const auto imports = SpirvInstructions::ExtInstImportsOf(words.subspan(5u));
+    std::unordered_map<std::uint32_t, std::uint32_t> ids;
+    std::unordered_set<std::uint32_t> wideIntegers;
+    for (std::size_t offset = 5u; offset < words.size();) {
+        const auto count = SpirvInstructions::InstructionWordCount(words, offset);
+        const auto instruction = words.subspan(offset, count);
+        const auto op = SpirvInstructions::Opcode(instruction);
+        bool hasResult = false;
+        bool hasType = false;
+        spv::HasResultAndType(op, &hasResult, &hasType);
+        if (op == spv::OpTypeInt && count == 4u && instruction[2] == 64u) wideIntegers.insert(instruction[1]);
+        if (hasType && count >= 3u && wideIntegers.contains(instruction[1])) wideIntegers.insert(instruction[2]);
+        const auto literalWords = op == spv::OpSwitch && count > 1u && wideIntegers.contains(instruction[1]) ? 2u : 1u;
+
+        const auto rename = [&](std::size_t index) {
+            if (index >= count || instruction[index] == 0u || instruction[index] >= words[3]) throw std::runtime_error("SPIR-V ID outside its declared bound");
+            const auto mapped = ids.try_emplace(instruction[index], static_cast<std::uint32_t>(ids.size()) + 1u).first->second;
+            if (mapped >= MaxIdBound) throw std::runtime_error("SPIR-V ID bound exceeds the limit after compaction");
+            instruction[index] = mapped;
+        };
+        const std::size_t firstOperand = 1u + hasType + hasResult;
+        for (std::size_t index = 1u; index < firstOperand; ++index) rename(index);
+        if (op == spv::OpName || op == spv::OpMemberName) rename(1u);
+        const bool known = SpirvInstructions::VisitIdOperands(instruction, literalWords, imports, [&](std::size_t index) {
+            if (index >= firstOperand) rename(index);
+        });
+        if (!known) throw std::runtime_error("cannot compact SPIR-V opcode " + std::to_string(op));
+        offset += count;
+    }
+    words[3] = static_cast<std::uint32_t>(ids.size()) + 1u;
+}
+
 void SpirvModule::BeginCapture() {
     if (capturing) throw std::runtime_error("SpirvModule captures cannot nest");
     if (inHelperFunction) throw std::runtime_error("SpirvModule captures cannot start inside a helper function");
