@@ -148,25 +148,51 @@ def strip_comments(body):
     return re.sub(r"<!--.*?-->", "", body or "", flags=re.S)
 
 
-def strip_fenced_blocks(body):
+def strip_examples(body):
     outside = []
     fence = ""
+    comment = False
     for line in body.split("\n"):
-        marker = BLOCK_FENCE.match(line)
         if fence:
-            if marker and marker[1].startswith(fence) and not marker[2].strip(" \t"):
+            marker = BLOCK_FENCE.match(line)
+            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip(" \t"):
                 fence = ""
             outside.append("")
-        elif marker and (marker[1].startswith("~") or "`" not in marker[2]):
+            continue
+        visible = []
+        cursor = 0
+        while cursor < len(line):
+            if comment:
+                end = line.find("-->", cursor)
+                if end < 0:
+                    cursor = len(line)
+                    break
+                cursor = end + 3
+                comment = False
+                continue
+            start = line.find("<!--", cursor)
+            if start < 0:
+                visible.append(line[cursor:])
+                break
+            visible.append(line[cursor:start])
+            end = line.find("-->", start + 4)
+            if end < 0:
+                comment = True
+                cursor = len(line)
+                break
+            cursor = end + 3
+        clean = "".join(visible)
+        marker = BLOCK_FENCE.match(clean)
+        if marker and (marker[1].startswith("~") or "`" not in marker[2]):
             fence = marker[1]
             outside.append("")
         else:
-            outside.append(line)
+            outside.append(clean)
     return "\n".join(outside)
 
 
 def title_ids(body):
-    body = strip_fenced_blocks(strip_comments(body))
+    body = strip_examples(body or "")
     checklist = CHECKLIST_UNBLOCKS.search(body)
     match = checklist if checklist and checklist.group(1).strip() else UNBLOCKS.search(body)
     return set(TITLE_ID.findall(match.group(1))) if match and not NONE.match(match.group(1)) else set()

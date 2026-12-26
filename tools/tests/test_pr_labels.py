@@ -233,6 +233,18 @@ class TitleIdTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertEqual(pr_labels.title_ids(body), expected)
 
+
+    def test_fenced_html_delimiters_cannot_hide_a_real_unblocks_field(self):
+        body = ("```markdown\n<!--\n```\n"
+                "- [x] Unblocks: PPSA01325 #3232\n"
+                "```markdown\n-->\n```")
+        self.assertEqual(pr_labels.title_ids(body), {"PPSA01325"})
+
+
+    def test_fences_inside_comments_are_ignored_with_crlf_lines(self):
+        body = "<!--\r\n```markdown\r\nUnblocks: PPSA00001 #1\r\n-->\r\n- [x] Unblocks: PPSA01325 #3232\r\n"
+        self.assertEqual(pr_labels.title_ids(body), {"PPSA01325"})
+
     def test_fenced_example_does_not_join_checklist_bullets_across_it(self):
         body = "- [x] Unblocks: PPSA01325\n```\n- PPSA00001\n```\n- PPSA00002\n"
         self.assertEqual(pr_labels.title_ids(body), {"PPSA01325"})
