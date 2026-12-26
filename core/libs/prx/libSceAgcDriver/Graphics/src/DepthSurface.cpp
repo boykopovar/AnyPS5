@@ -2158,7 +2158,7 @@ public:
         };
         const auto writtenSince = [&](std::uint64_t address, std::size_t length, std::uint64_t since) {
             if (!GuestMemory::WrittenSince(address, length, since)) return false;
-            return !GuestMemory::OnlyRewatchedSince(address, length, since) || !snapshotHolds(address, length);
+            return !GuestMemory::StoredOnlyUnwatchedSince(address, length, since) || !snapshotHolds(address, length);
         };
         if (collected == 0u) {
             for (std::size_t unit = 0; unit < unitGeneration.size(); ++unit) {
@@ -2358,7 +2358,7 @@ public:
         const bool compared = stencilBaseline.size() == bytes;
         if (GuestMemory::Watched(begin, bytes)) {
             if (stencilGeneration == 0u || !GuestMemory::WrittenSince(begin, bytes, stencilGeneration)) return false;
-            if (!compared || !GuestMemory::OnlyRewatchedSince(begin, bytes, stencilGeneration)) return true;
+            if (!compared || !GuestMemory::StoredOnlyUnwatchedSince(begin, bytes, stencilGeneration)) return true;
             Syncing guard{syncing};
             GuestMemory::FlushGpuWrites(begin, bytes);
         }
