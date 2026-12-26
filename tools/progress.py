@@ -256,6 +256,32 @@ def code(text):
     return _BLANK_LINE_RUNS.sub("\n", text) if "\n" in text else text
 
 
+def function_body_end(text, start):
+    end = body_end(text, start)
+    while end < len(text):
+        cursor = end + 1
+        while cursor < len(text) and text[cursor].isspace():
+            cursor += 1
+        handler = re.match(r"catch\b", text[cursor:])
+        if handler is None:
+            break
+        cursor += handler.end()
+        while cursor < len(text) and text[cursor].isspace():
+            cursor += 1
+        if cursor >= len(text) or text[cursor] != "(":
+            break
+        params_end = closing(text, cursor)
+        if params_end >= len(text) or text[params_end] != ")":
+            break
+        cursor = params_end + 1
+        while cursor < len(text) and text[cursor].isspace():
+            cursor += 1
+        if cursor >= len(text) or text[cursor] != "{":
+            break
+        end = body_end(text, cursor)
+    return end
+
+
 def body_end(text, start):
     if start < len(text) and text[start] == "{":
         close = text.find("}", start + 1)
@@ -551,7 +577,7 @@ class Definition:
         self._maximum = 0
         self._templates = None
         self.signature = match.group()
-        self.body = text[match.end() - 1:body_end(text, match.end() - 1)]
+        self.body = text[match.end() - 1:function_body_end(text, match.end() - 1)]
         self.calls, self.reaches, self.variables_cache = [], False, None
 
     def _ensure_signature(self):

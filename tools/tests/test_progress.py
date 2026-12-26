@@ -1612,6 +1612,38 @@ class InertStatementTests(unittest.TestCase):
         self.assertIn('b', progress.inert_parameters('int f(int a, const char* b)'))
 
 
+class FunctionTryBlockTests(unittest.TestCase):
+    def test_handler_stubs_reach_forwarders_without_consuming_the_next_function(self):
+        source = """int APS5_VABI Target() try {
+    return 1;
+} catch (const std::exception&) {
+    return 2;
+} catch (...) {
+    NotImplemented_nid_no_patch(__func__);
+}
+int APS5_VABI Following() {
+    NotImplemented_nid_no_patch(__func__);
+}
+int APS5_VABI Alias() {
+    return Target();
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            library = Path(directory) / "libSceExample"
+            library.mkdir()
+            source_path = library / "Export.cpp"
+            source_path.write_text(source, encoding="utf-8")
+            pending = progress.scan_library(library)
+            self.assertTrue({"Target", "Alias", "Following"} <= set(pending["todo_names"]))
+
+            source_path.write_text(source.replace(
+                "    NotImplemented_nid_no_patch(__func__);\n}\nint APS5_VABI Following",
+                "    return 3;\n}\nint APS5_VABI Following"), encoding="utf-8")
+            resolved = progress.scan_library(library)
+        self.assertTrue({"Target", "Alias"} <= set(resolved["done_names"]))
+        self.assertIn("Following", resolved["todo_names"])
+
+
 class ParallelLibraryScanTests(unittest.TestCase):
     def test_parallel_scan_matches_serial_scan_and_follows_deleted_and_older_files(self):
         with tempfile.TemporaryDirectory() as directory:
