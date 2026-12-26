@@ -1521,9 +1521,26 @@ struct WindowCopy {
     StampKind held = StampKind::ImportWindow;
     std::span<const std::uint8_t> unknown;
 
+    bool Contains(std::uint64_t page) const {
+        return page >= first && (page - first) / WritePageBytes < hashes.size();
+    }
+
+    // Linux reports a dirty page at every address of its memory. For a page at another address this is
+    // the same page in the window, whose bytes were hashed; only the window was checked for reading.
+    std::uint64_t SourceOf(std::uintptr_t page) const {
+        if (held == StampKind::Driver || Contains(page)) return page;
+        std::array<std::uintptr_t, 64> ranges{};
+        std::size_t count = 0;
+        if (!GuestWriteWatch::GuestWriteWatchAliasRanges_nid_postfix(page, WritePageBytes, ranges.data(), ranges.size() / 2, &count, nullptr)) return page;
+        for (std::size_t index = 0; index < count; ++index) {
+            if (ranges[2 * index + 1] - ranges[2 * index] == WritePageBytes && Contains(ranges[2 * index])) return ranges[2 * index];
+        }
+        return page;
+    }
+
     bool Holds(std::uintptr_t page) const {
         if (held == StampKind::Driver) return page >= first && page - first <= image.size() && image.size() - (page - first) >= WritePageBytes && CompareMapped(page, image.subspan(page - first, WritePageBytes)) == Compare::Equal;
-        if (page < first || (page - first) / WritePageBytes >= hashes.size()) return false;
+        if (!Contains(page)) return false;
         const auto at = (page - first) / WritePageBytes;
         return (at >= unknown.size() || unknown[at] == 0) && HashPage(reinterpret_cast<const std::byte*>(page)) == hashes[at];
     }
@@ -1881,8 +1898,11 @@ struct WriteTracker {
         const auto begin = blockBegin(block);
         const auto from = static_cast<std::uint32_t>(std::max(address, begin) - begin);
         const auto to = static_cast<std::uint32_t>(std::min<std::uint64_t>(end, begin + WriteBlockBytes) - begin);
+        addPiece(driverPieces[block], from, to, stampGeneration, complete);
+    }
+
+    static void addPiece(DriverPieces& entry, std::uint32_t from, std::uint32_t to, std::uint64_t stampGeneration, bool complete) {
         if (from == 0 && to == WriteBlockBytes) {
-            auto& entry = driverPieces[block];
             if (complete) {
                 entry = DriverPieces{};
                 entry.whole = stampGeneration;
@@ -1893,7 +1913,6 @@ struct WriteTracker {
             }
             return;
         }
-        auto& entry = driverPieces[block];
         auto& pieces = complete ? entry.pieces : entry.possiblePieces;
         auto& dropped = complete ? entry.dropped : entry.possibleDropped;
         DriverPiece* contained = nullptr;
@@ -1944,7 +1963,39 @@ struct WriteTracker {
     static constexpr std::size_t UnstampedSlots = 1u << 16;
     std::vector<std::uint64_t> unstampedStores;
 
+    struct UnwatchedWrites {
+        DriverPieces pieces;
+        std::uint64_t forgotten = 0;
+    };
+    std::unordered_map<std::uint64_t, UnwatchedWrites> unwatchedWrites;
+
+    void noteUnwatchedWrite(std::uint64_t address, std::uint64_t end) {
+        for (auto begin = address / WriteBlockBytes * WriteBlockBytes; begin < end; begin += WriteBlockBytes) {
+            auto& entry = unwatchedWrites[begin / WriteBlockBytes];
+            const auto forgotten = ForgetStamp(begin, WriteBlockBytes);
+            if (entry.forgotten != forgotten) entry = {{}, forgotten};
+            const auto from = static_cast<std::uint32_t>(std::max(address, begin) - begin);
+            const auto to = static_cast<std::uint32_t>(std::min<std::uint64_t>(end, begin + WriteBlockBytes) - begin);
+            addPiece(entry.pieces, from, to, generation, false);
+        }
+    }
+
+    bool writtenUnwatched(std::uint64_t address, std::uint64_t end, std::uint64_t since) const {
+        if (unwatchedWrites.empty()) return false;
+        for (auto begin = address / WriteBlockBytes * WriteBlockBytes; begin < end; begin += WriteBlockBytes) {
+            const auto found = unwatchedWrites.find(begin / WriteBlockBytes);
+            if (found == unwatchedWrites.end() || found->second.forgotten != ForgetStamp(begin, WriteBlockBytes)) continue;
+            const auto& pieces = found->second.pieces;
+            if (pieces.possibleWhole > since || pieces.possibleDropped > since) return true;
+            const auto from = std::max(address, begin) - begin;
+            const auto to = std::min<std::uint64_t>(end, begin + WriteBlockBytes) - begin;
+            if (std::ranges::any_of(pieces.possiblePieces, [&](const DriverPiece& piece) { return piece.generation > since && piece.begin < to && from < piece.end; })) return true;
+        }
+        return false;
+    }
+
     void noteUnstampedStore(std::uint64_t address, std::uint64_t end) {
+        if (!savingImages && AliasTracking()) noteUnwatchedWrite(address, end);
         if (unstampedStores.empty()) unstampedStores.assign(UnstampedSlots, 0);
         const auto first = address / WriteBlockBytes;
         const auto last = (end - 1) / WriteBlockBytes;
@@ -2299,7 +2350,10 @@ void stampWrittenRun(void* context, std::uintptr_t begin, std::uintptr_t end) {
 }
 
 void stampWindowRuns(StampRuns& runs) {
-    const auto pages = PagesOf(runs.windowRuns);
+    auto pages = PagesOf(runs.windowRuns);
+    SplitPages(pages.size(), [&](std::size_t from, std::size_t to) {
+        for (auto index = from; index < to; ++index) pages[index] = runs.window->SourceOf(static_cast<std::uintptr_t>(pages[index]));
+    });
     const auto trapped = TrappedPages(pages);
     std::vector<std::uint8_t> held(pages.size(), 0);
     SplitPages(pages.size(), [&](std::size_t from, std::size_t to) {
@@ -3272,6 +3326,11 @@ bool ImportWatched(std::uint64_t address, std::size_t bytes, const std::function
     return true;
 }
 
+bool AliasTracking() {
+    static const bool enabled = std::getenv("APS5_NO_ALIAS_WRITES") == nullptr;
+    return enabled;
+}
+
 bool WriteWatched() {
     auto& tracker = Tracker();
     const auto lock = lockTracker(tracker);
@@ -3850,11 +3909,15 @@ bool WrittenBesidesImageSavesSince(std::uint64_t address, std::size_t bytes, std
     auto& tracker = Tracker();
     const auto lock = lockTracker(tracker);
     tracker.initialize();
-    if (!tracker.watched || generation == 0 || bytes == 0 || !tracker.covers(address, bytes)) return false;
-    const auto first = tracker.blockOf(address);
-    const auto last = tracker.blockOf(address + bytes - 1);
-    for (auto block = first; block <= last; ++block) {
-        if (tracker.writtenOf(block) > generation) return true;
+    if (!tracker.watched || generation == 0 || bytes == 0) return false;
+    if (tracker.writtenUnwatched(address, address + bytes, generation)) return true;
+    if (!tracker.covers(address, bytes)) return false;
+    const auto end = address + bytes;
+    for (auto block = tracker.blockOf(address); block <= tracker.blockOf(end - 1); ++block) {
+        if (tracker.writtenOf(block) <= generation) continue;
+        const auto from = std::max(address, tracker.blockBegin(block));
+        const auto to = std::min<std::uint64_t>(end, tracker.blockBegin(block) + WriteBlockBytes);
+        if (to - from == WriteBlockBytes || tracker.storedOver(from, to, generation, false, true)) return true;
     }
     return false;
 }

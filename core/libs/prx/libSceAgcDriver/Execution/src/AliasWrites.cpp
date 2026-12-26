@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <utility>
 #include <vector>
 
@@ -13,11 +12,6 @@ namespace {
 
 constexpr std::size_t WriteBlockBytes = 65536;
 
-}
-
-bool AliasTracking() {
-    static const bool enabled = std::getenv("APS5_NO_ALIAS_WRITES") == nullptr;
-    return enabled;
 }
 
 void AliasWrittenRanges(std::uint64_t address, std::size_t bytes, std::uint64_t generation, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
