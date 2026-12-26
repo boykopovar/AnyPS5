@@ -5,13 +5,14 @@
 #include <Sse4aEmulation.hpp>
 #include <codegen/IAmd64OnlyConverter.hpp>
 #include <codegen/x86/IAmd64OnlyInstructionMatcher.hpp>
+#include <codegen/x86/SharedStubData.hpp>
 #include <codegen/x86/Sse4aOperands.hpp>
+#include <codegen/x86/StubBodyBuilder.hpp>
 #include <elfpatcher/windows/WindowsLoadImage.hpp>
 #include <elfpatcher/windows/WindowsPeWriter.hpp>
 #include <elfpatcher/windows/WindowsTrampolineBuilder.hpp>
 #include <io/BufferUtils.hpp>
 #include <array>
-#include <cmath>
 #include <cstring>
 #include <functional>
 #include <iostream>
@@ -112,7 +113,7 @@ public:
         VirtualFree(_memory, 0, MEM_RELEASE);
     }
 
-    void Run(const Bytes& body, const std::size_t returnBranchOffset, State& state, const bool wide = false) const {
+    void Run(const Bytes& body, const std::size_t returnBranchOffset, State& state, const bool wide = false, const std::span<const Codegen::StubRelocation> relocations = {}) const {
         Bytes code;
         emit(code, {0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00});
         for (std::uint8_t reg = 6; reg < 16; ++reg) movdquXmmRsp(code, reg, true, (reg - 6) * 16);
@@ -151,14 +152,21 @@ public:
         code.insert(code.end(), body.begin(), body.end());
         write<std::int32_t>(code, jumpOffset, static_cast<std::int32_t>(bodyOffset - (jumpOffset + 4)));
         write<std::int32_t>(code, bodyOffset + returnBranchOffset + 1, static_cast<std::int32_t>(continuation - (bodyOffset + returnBranchOffset + 5)));
-        if (code.size() > kSize) throw std::runtime_error("Harness code exceeds its page");
+        if (!relocations.empty()) {
+            code.resize(Io::AlignUp(code.size(), std::size_t{16}), 0xCC);
+            const auto sharedOffset = code.size();
+            const auto shared = Codegen::SharedStubData();
+            code.insert(code.end(), shared.begin(), shared.end());
+            Codegen::ApplyStubRelocations(std::span<std::uint8_t>(code.data() + bodyOffset, returnBranchOffset), relocations, bodyOffset, bodyOffset, 0, sharedOffset);
+        }
+        if (code.size() > kSize) throw std::runtime_error("Harness code exceeds its memory");
         std::memcpy(_memory, code.data(), code.size());
         FlushInstructionCache(GetCurrentProcess(), _memory, code.size());
         reinterpret_cast<void (*)(State*)>(_memory)(&state);
     }
 
 private:
-    static constexpr std::size_t kSize = 4096;
+    static constexpr std::size_t kSize = 32768;
     void* _memory;
 };
 
@@ -238,11 +246,16 @@ void reciprocalExecution() {
     const Harness harness;
     const auto matcher = Codegen::MakeAmd64OnlyInstructionMatcher();
     const bool wide = __builtin_cpu_supports("avx");
-    const float inputs[][4] = {
-        {1.0f, 4.0f, 0.25f, 2.0f},
-        {0.0f, -0.0f, INFINITY, -1.0f},
-        {1.00000012f, 0.99999994f, 3.0e-38f, 1.0e30f},
-        {NAN, -INFINITY, -4.0f, 16.0f}};
+    struct Measured {
+        std::uint32_t Input;
+        std::uint32_t Reciprocal;
+        std::uint32_t SquareRoot;
+    };
+    constexpr Measured inputs[][4] = {
+        {{0x3F800000, 0x3F7FF000, 0x3F7FF800}, {0x40800000, 0x3E7FF000, 0x3EFFF800}, {0x3E800000, 0x407FF000, 0x3FFFF800}, {0x40000000, 0x3EFFF000, 0x3F350000}},
+        {{0x00000000, 0x7F800000, 0x7F800000}, {0x80000000, 0xFF800000, 0xFF800000}, {0x7F800000, 0x00000000, 0x00000000}, {0xBF800000, 0xBF7FF000, 0xFFC00000}},
+        {{0x3F800001, 0x3F7FF000, 0x3F7FF800}, {0x3F7FFFFF, 0x3F800000, 0x3F800000}, {0x006CE3EE, 0x7F800000, 0x7F800000}, {0x7149F2CA, 0x0DA24000, 0x26902000}},
+        {{0x7FC00000, 0x7FC00000, 0x7FC00000}, {0xFF800000, 0x80000000, 0xFFC00000}, {0xC0600000, 0xBE924000, 0xFFC00000}, {0x40400000, 0x3EAAA800, 0x3F13C800}}};
     for (const bool vex : {false, true}) {
         if (vex && !wide)
             continue;
@@ -269,19 +282,18 @@ void reciprocalExecution() {
                                 input.Ymm[reg][byte + 16] = static_cast<std::uint8_t>(reg * 16 + byte + 1);
                             }
                         }
-                        std::memcpy(input.Xmm[source], lanes, sizeof(lanes));
+                        for (std::size_t lane = 0; lane < 4; ++lane)
+                            std::memcpy(input.Xmm[source] + lane * 4, &lanes[lane].Input, 4);
                         for (std::size_t reg = 0; reg < 16; ++reg)
                             std::memcpy(input.Ymm[reg], input.Xmm[reg], 16);
                         input.FlagsIn = 0xAC7;
                         State state = input;
-                        harness.Run(match->StubBody, match->ReturnBranchOffset, state, wide);
+                        harness.Run(match->StubBody, match->ReturnBranchOffset, state, wide, match->Relocations);
                         ++g_executions;
-                        float actual[4];
+                        std::uint32_t actual[4];
                         std::memcpy(actual, state.Xmm[destination], sizeof(actual));
-                        for (std::size_t lane = 0; lane < 4; ++lane) {
-                            const float expected = opcode == 0x52 ? 1.0f / std::sqrt(lanes[lane]) : 1.0f / lanes[lane];
-                            require(std::isnan(expected) ? std::isnan(actual[lane]) : std::memcmp(&expected, &actual[lane], sizeof(float)) == 0, "Packed reciprocal result differs from division and square root");
-                        }
+                        for (std::size_t lane = 0; lane < 4; ++lane)
+                            require(actual[lane] == (opcode == 0x52 ? lanes[lane].SquareRoot : lanes[lane].Reciprocal), "Packed reciprocal result does not match the desktop Zen 2 result");
                         requireEnvironment(input, state, static_cast<std::uint16_t>(1u << destination), "packed reciprocal");
                         if (wide) {
                             const std::uint8_t zero[16] = {};
