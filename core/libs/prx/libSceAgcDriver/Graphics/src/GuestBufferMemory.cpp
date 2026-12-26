@@ -5135,6 +5135,26 @@ bool retireImportsOver(HostImports& imports, std::uint64_t address, std::uint64_
     return retired;
 }
 
+bool leaseOverlaps(const GuestAllocations::Lease& lease, std::uintptr_t address, std::size_t bytes) {
+    const auto next = std::lower_bound(lease.begin(), lease.end(), address, [](const auto& range, std::uint64_t value) { return range->address < value; });
+    if (next != lease.end() && ((*next)->address == address || (*next)->address < address + bytes)) return true;
+    if (next == lease.begin()) return false;
+    const auto& previous = *std::prev(next);
+    return previous->address + previous->bytes > address;
+}
+
+bool dropCachedLease(std::uintptr_t address, std::size_t bytes) {
+    auto& spaces = Spaces();
+    auto space = spaces.current.load();
+    while (space != nullptr && leaseOverlaps(space->lease, address, bytes)) {
+        if (!spaces.current.compare_exchange_strong(space, std::shared_ptr<const GuestBufferMemory::AddressSpace>{})) continue;
+        spaces.droppedByWaiter.store(true, std::memory_order_relaxed);
+        spaces.waiterDrops.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
+}
+
 bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
     const auto start = std::chrono::steady_clock::now();
     bool synced = false;
@@ -5145,10 +5165,7 @@ bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
     // reference: no GPU wait, no device lock (the mutating thread may be a driver thread holding
     // it). The registry rescans; a range still pinned by a build or a batch holding the space comes
     // back here and finishes lease batches below.
-    if (auto dropped = Spaces().current.exchange(nullptr); dropped != nullptr) {
-        Spaces().droppedByWaiter.store(true, std::memory_order_relaxed);
-        Spaces().waiterDrops.fetch_add(1, std::memory_order_relaxed);
-        dropped.reset();
+    if (dropCachedLease(address, bytes)) {
         droppedAddressSpace = true;
         auto& imports = Imports();
         const auto end = static_cast<std::uint64_t>(address) + bytes;
