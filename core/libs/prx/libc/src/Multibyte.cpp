@@ -263,9 +263,7 @@ extern "C" {
 
 int __mb_cur_max_nid_postfix = 1;
 
-int APS5_VABI ___mb_cur_max_nid_postfix() {
-    return 1;
-}
+int APS5_VABI ___mb_cur_max_nid_postfix() { return static_cast<int>(LocaleMaxLength); }
 
 int APS5_VABI _Getmbcurmax_nid_postfix() { return static_cast<int>(LocaleMaxLength); }
 
