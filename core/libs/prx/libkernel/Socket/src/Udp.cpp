@@ -1073,19 +1073,20 @@ constexpr int FileAccessInformationClass = 8;
 constexpr int FilePipeLocalInformationClass = 24;
 constexpr ULONG PipeClosingState = 4;
 constexpr ULONG PipeAtomicBytes = 512;
-bool QueryPipe(int descriptor, const char* function, ACCESS_MASK& access, PipeLocalInformation& pipe) {
-    const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
-    if (handle == INVALID_HANDLE_VALUE || GetFileType(handle) != FILE_TYPE_PIPE) return false;
+bool QueryPipeHandle(HANDLE handle, const char* function, ACCESS_MASK& access, PipeLocalInformation& pipe) {
     static const auto query = reinterpret_cast<QueryInformationFile>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile")));
     if (!query) throw std::runtime_error(std::string(function) + ": NtQueryInformationFile is unavailable");
     PipeIoStatus status{};
-    if (query(handle, &status, &access, sizeof(access), FileAccessInformationClass) < 0 ||
-        query(handle, &status, &pipe, sizeof(pipe), FilePipeLocalInformationClass) < 0) {
-        if (WindowsDescriptorHandle_nid_no_patch(descriptor) != handle || GetFileType(handle) != FILE_TYPE_PIPE) return false;
-        throw std::runtime_error(std::string(function) + ": querying pipe descriptor " + std::to_string(descriptor) + " failed");
-    }
-    return true;
+    return query(handle, &status, &access, sizeof(access), FileAccessInformationClass) >= 0 &&
+        query(handle, &status, &pipe, sizeof(pipe), FilePipeLocalInformationClass) >= 0;
+}
+bool QueryPipe(int descriptor, const char* function, ACCESS_MASK& access, PipeLocalInformation& pipe) {
+    const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
+    if (handle == INVALID_HANDLE_VALUE || GetFileType(handle) != FILE_TYPE_PIPE) return false;
+    if (QueryPipeHandle(handle, function, access, pipe)) return true;
+    if (WindowsDescriptorHandle_nid_no_patch(descriptor) != handle || GetFileType(handle) != FILE_TYPE_PIPE) return false;
+    throw std::runtime_error(std::string(function) + ": querying pipe descriptor " + std::to_string(descriptor) + " failed");
 }
 bool PipeReadiness(int descriptor, short events, short& revents) {
     ACCESS_MASK access = 0;
@@ -1932,12 +1933,12 @@ bool GuestSockets::Ready(int descriptor, bool write, std::int64_t* data, bool* e
     {
         std::lock_guard lock(socketsMutex);
         const auto found = sockets.find(descriptor);
-        if (found == sockets.end() && !write) return PipeReadState(descriptor, data, eof) && (*data > 0 || *eof);
-        if (found == sockets.end()) {
-            bool writable = false;
-            return PipeWriteState(descriptor, data, eof, &writable) && (writable || *eof);
-        }
-        socket = found->second;
+        if (found != sockets.end()) socket = found->second;
+    }
+    if (!socket && !write) return PipeReadState(descriptor, data, eof) && (*data > 0 || *eof);
+    if (!socket) {
+        bool writable = false;
+        return PipeWriteState(descriptor, data, eof, &writable) && (writable || *eof);
     }
     if (!write && ReceiveEnded(*socket) && !Listening(*socket)) {
         *data = 0;
@@ -2039,6 +2040,17 @@ bool GuestSockets::PipeReadState(int descriptor, std::int64_t* data, bool* eof) 
 #endif
     return true;
 }
+
+#ifdef _WIN32
+bool GuestSockets::PipeWriteSpace(void* handle, std::int64_t* space, bool* closed) {
+    ACCESS_MASK access = 0;
+    PipeLocalInformation pipe{};
+    if (!QueryPipeHandle(handle, "write", access, pipe) || !(access & FILE_WRITE_DATA)) return false;
+    *space = pipe.writeQuotaAvailable;
+    *closed = pipe.state == PipeClosingState;
+    return true;
+}
+#endif
 
 bool GuestSockets::PipeWriteState(int descriptor, std::int64_t* data, bool* eof, bool* writable) {
 #ifdef _WIN32

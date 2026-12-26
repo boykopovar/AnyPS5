@@ -3,9 +3,12 @@
 
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <vector>
 
 namespace File {
+
+class PipeSignal;
 
 enum class FcntlArgument { None, Int, Pointer };
 
@@ -17,7 +20,8 @@ int Ioctl(int fd, std::uint64_t request, void* argument);
 int DuplicateFrom(int fd, int start);
 void RememberDescriptor(int fd, int openFlags, bool fixedSizeWrites = false);
 bool HasFixedSizeWrites(int fd);
-void RememberPipe(int fd, int openFlags = 0);
+void RememberPipe(int reader, int writer, int openFlags);
+std::shared_ptr<PipeSignal> PipeSignalOf(int fd);
 void ShareDescriptor(int from, int to);
 void ForgetDescriptor(int fd);
 int PipeProcessGroup(int fd);

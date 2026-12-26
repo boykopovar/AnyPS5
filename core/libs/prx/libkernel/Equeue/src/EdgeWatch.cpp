@@ -108,14 +108,13 @@ std::map<std::int64_t, std::weak_ptr<PipeTraffic>> g_watchedPipes;
 std::atomic<void (*)()> g_raceHook{nullptr};
 constexpr std::chrono::milliseconds SettleLimit{20};
 
-bool PipeIdentity(int descriptor, std::int64_t& identity) {
+bool PipeIdentity(HANDLE handle, std::int64_t& identity) {
     struct IoStatus {
         std::uintptr_t status;
         std::uintptr_t information;
     };
     using QueryInformationFile = LONG(NTAPI*)(HANDLE, IoStatus*, void*, ULONG, int);
     constexpr int fileInternalInformation = 6;
-    const HANDLE handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
     if (handle == INVALID_HANDLE_VALUE || ::GetFileType(handle) != FILE_TYPE_PIPE) {
         return false;
     }
@@ -136,7 +135,7 @@ std::shared_ptr<PipeTraffic> WatchPipe(std::int64_t identity) {
     return traffic;
 }
 
-std::shared_ptr<PipeTraffic> WatchedTraffic(int descriptor) {
+std::shared_ptr<PipeTraffic> WatchedTraffic(HANDLE handle) {
     if (g_watchedPipeCount.load() == 0) {
         return nullptr;
     }
@@ -144,7 +143,7 @@ std::shared_ptr<PipeTraffic> WatchedTraffic(int descriptor) {
     const auto savedHostErrno = _doserrno;
     std::shared_ptr<PipeTraffic> traffic;
     std::int64_t identity = 0;
-    if (PipeIdentity(descriptor, identity)) {
+    if (PipeIdentity(handle, identity)) {
         std::lock_guard lock(g_watchedPipesMutex);
         if (const auto found = g_watchedPipes.find(identity); found != g_watchedPipes.end()) {
             traffic = found->second.lock();
@@ -163,7 +162,7 @@ void RunRaceHook() {
     }
 }
 
-PipeRead::PipeRead(int descriptor) : m_descriptor(descriptor), m_traffic(WatchedTraffic(descriptor)) {
+PipeRead::PipeRead(void* handle) : m_handle(handle), m_traffic(WatchedTraffic(handle)) {
     if (m_traffic) {
         m_transfer.emplace(m_traffic->arrivals);
     }
@@ -174,7 +173,7 @@ void PipeRead::Took(std::int64_t bytes) {
         return;
     }
     if (!m_traffic) {
-        m_traffic = WatchedTraffic(m_descriptor);
+        m_traffic = WatchedTraffic(m_handle);
     }
     if (!m_traffic) {
         return;
@@ -193,7 +192,7 @@ std::shared_ptr<Watch> Watch::Open(std::intptr_t, std::intptr_t guestDescriptor,
     watch->m_socket = GuestSockets::Identity(watch->m_guestDescriptor);
     if (watch->m_socket.expired()) {
         RunRaceHook();
-        if (!PipeIdentity(watch->m_guestDescriptor, watch->m_pipeIdentity)) {
+        if (!PipeIdentity(WindowsDescriptorHandle_nid_no_patch(watch->m_guestDescriptor), watch->m_pipeIdentity)) {
             return nullptr;
         }
         watch->m_pipe = WatchPipe(watch->m_pipeIdentity);
@@ -215,7 +214,7 @@ bool Watch::Replaced() const {
         return socket.owner_before(m_socket) || m_socket.owner_before(socket);
     }
     std::int64_t identity = 0;
-    return !PipeIdentity(m_guestDescriptor, identity) || identity != m_pipeIdentity;
+    return !PipeIdentity(WindowsDescriptorHandle_nid_no_patch(m_guestDescriptor), identity) || identity != m_pipeIdentity;
 }
 
 GuestSockets::Traffic Watch::Measure() const {

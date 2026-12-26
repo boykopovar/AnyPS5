@@ -12,6 +12,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/File/include/PipeTransfer.hpp"
 #include "prx/libkernel/File/include/SharedMemory.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include "prx/libkernel/File/include/NativeStat.hpp"
@@ -484,10 +485,11 @@ std::int64_t File::WriteAtEnd(int descriptor, const void* buf, std::size_t nbyte
     } while (done < nbytes);
     return static_cast<std::int64_t>(done);
 }
-static std::int64_t NativeTransferBuffer(int descriptor, void* buf, std::size_t nbytes, bool write) {
+static std::int64_t NativeTransferBuffer(int descriptor, void* buf, std::size_t nbytes, bool write, File::OpenPipe& pipe) {
     if (nbytes > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
         throw std::runtime_error("NativeTransfer: nbytes exceeds platform limit");
     }
+    if (pipe) return write ? pipe.Write(buf, nbytes) : pipe.Read(buf, nbytes);
     if (write) {
         if (File::HasFixedSizeWrites(descriptor)) {
             const auto position = WithoutParameterHandler([descriptor] { return ::_lseeki64(descriptor, 0, SEEK_CUR); });
@@ -507,7 +509,7 @@ static std::int64_t NativeTransferBuffer(int descriptor, void* buf, std::size_t 
         return -1;
     }
     if (!write) {
-        EdgeWatch::PipeRead read(descriptor);
+        EdgeWatch::PipeRead read(handle);
         const int result = File::TransferDescriptor(handle, [&] { return ::_read(descriptor, buf, static_cast<unsigned int>(nbytes)); });
         read.Took(result);
         return result;
@@ -520,8 +522,9 @@ static std::int64_t NativeTransferBuffer(int descriptor, void* buf, std::size_t 
     return result;
 }
 static std::int64_t NativeTransfer(int descriptor, void* buf, std::size_t nbytes, bool write) {
-    const auto positioned = File::LockPositionedTransfer(descriptor);
-    return NativeTransferBuffer(descriptor, buf, nbytes, write);
+    auto positioned = File::LockPositionedTransfer(descriptor);
+    File::OpenPipe pipe(descriptor, positioned);
+    return NativeTransferBuffer(descriptor, buf, nbytes, write, pipe);
 }
 static bool NativeIsDisk(int descriptor) {
     const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
@@ -973,8 +976,7 @@ extern "C" int APS5_VABI pipe2_nid_postfix(int* descriptors, int flags) {
         ::SetNamedPipeHandleState(WindowsDescriptorHandle_nid_no_patch(native[1]), &pipeMode, nullptr, nullptr);
     }
 #endif
-    File::RememberPipe(native[0], flags);
-    File::RememberPipe(native[1], flags);
+    File::RememberPipe(native[0], native[1], flags);
     if (!GuestCopyOut_nid_no_patch(descriptors, native, sizeof(native))) {
         close_nid_postfix(native[0]);
         close_nid_postfix(native[1]);
@@ -2225,10 +2227,11 @@ static std::int64_t TransferIovecs(int d, const KernelIovec* guestIov, int iovcn
     if (!write) {
         if (const auto archived = File::ReadArchivedIovecs(d, iov, iovcnt, offset)) return *archived < 0 ? SceErrorFromErrno(static_cast<int>(-*archived)) : *archived;
     }
-    const auto positioned = File::LockPositionedTransfer(d);
+    auto positioned = File::LockPositionedTransfer(d);
+    File::OpenPipe pipe(d, positioned);
     if (total == 0) {
         char none = 0;
-        const auto result = offset != nullptr ? NativePositionedTransfer(d, &none, 0, *offset, write) : NativeTransferBuffer(d, &none, 0, write);
+        const auto result = offset != nullptr ? NativePositionedTransfer(d, &none, 0, *offset, write) : NativeTransferBuffer(d, &none, 0, write, pipe);
         return result < 0 ? SceErrorFromErrno(errno) : 0;
     }
     if (!write && offset == nullptr && File::IsDirectoryDescriptor(d)) return SceErrorFromErrno(GUEST_EISDIR);
@@ -2244,7 +2247,7 @@ static std::int64_t TransferIovecs(int d, const KernelIovec* guestIov, int iovcn
             gatheredOffset += iov[i].length;
         }
         const auto result = offset != nullptr ? NativePositionedTransfer(d, gathered.data(), gathered.size(), *offset, true)
-                                              : NativeTransferBuffer(d, gathered.data(), gathered.size(), true);
+                                              : NativeTransferBuffer(d, gathered.data(), gathered.size(), true, pipe);
         return result < 0 ? SceErrorFromErrno(errno) : result;
     }
     const bool whole = write || offset != nullptr || NativeIsDisk(d);
@@ -2253,11 +2256,11 @@ static std::int64_t TransferIovecs(int d, const KernelIovec* guestIov, int iovcn
         auto* base = static_cast<char*>(iov[i].base);
         for (std::size_t position = 0; position < iov[i].length;) {
             const auto chunk = std::min<std::size_t>(iov[i].length - position, std::numeric_limits<int>::max());
-            const auto result = offset != nullptr ? NativePositionedTransfer(d, base + position, chunk, static_cast<std::int64_t>(static_cast<std::uint64_t>(*offset) + static_cast<std::uint64_t>(done)), write) : NativeTransferBuffer(d, base + position, chunk, write);
-            if (result < 0) return done != 0 && !(write && errno == EPIPE) ? done : SceErrorFromErrno(errno);
+            const auto result = offset != nullptr ? NativePositionedTransfer(d, base + position, chunk, static_cast<std::int64_t>(static_cast<std::uint64_t>(*offset) + static_cast<std::uint64_t>(done)), write) : NativeTransferBuffer(d, base + position, chunk, write, pipe);
+            if (result < 0) return done != 0 ? done : SceErrorFromErrno(errno);
             done += result;
             position += static_cast<std::size_t>(result);
-            if (static_cast<std::size_t>(result) < chunk || (!whole && !NativePipeHasData(d))) return done;
+            if (static_cast<std::size_t>(result) < chunk || (!whole && !(pipe ? pipe.HasData() : NativePipeHasData(d)))) return done;
         }
     }
     return done;

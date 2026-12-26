@@ -10,6 +10,7 @@
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/File/include/PipeTransfer.hpp"
 #include "prx/libkernel/File/include/SharedMemory.hpp"
 #include "prx/libkernel/File/include/DirectoryDescriptor.hpp"
 #include "prx/libkernel/File/include/DescriptorControl.hpp"
@@ -167,7 +168,8 @@ static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
         errno = EISDIR;
         return -1;
     }
-    const auto positioned = File::LockPositionedTransfer(fd);
+    auto positioned = File::LockPositionedTransfer(fd);
+    if (File::OpenPipe pipe(fd, positioned); pipe) return pipe.Read(buf, n);
     const auto handle = WindowsDescriptorHandle_nid_no_patch(fd);
     if (handle == INVALID_HANDLE_VALUE) {
         errno = EBADF;
@@ -177,7 +179,7 @@ static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
     std::size_t done = 0;
     do {
         const auto part = parts ? File::TransferPartBytes(n, done) : n;
-        EdgeWatch::PipeRead read(fd);
+        EdgeWatch::PipeRead read(handle);
         const int result = File::TransferDescriptor(handle, [&] { return ::_read(fd, static_cast<char*>(buf) + done, static_cast<unsigned int>(part)); });
         read.Took(result);
         if (result < 0) {
@@ -198,7 +200,8 @@ void File::RaiseBrokenPipeAfterWrite(bool failed) {
     if (std::exchange(brokenPipeWrite, false) && failed) RaiseBrokenPipeSignal_nid_no_patch();
 }
 static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
-    const auto positioned = File::LockPositionedTransfer(fd);
+    auto positioned = File::LockPositionedTransfer(fd);
+    if (File::OpenPipe pipe(fd, positioned); pipe) return pipe.Write(buf, n);
     if (File::HasFixedSizeWrites(fd)) {
         const auto position = ::_lseeki64(fd, 0, SEEK_CUR);
         if (position < 0 || !File::LimitSharedMemoryWrite_nid_no_patch(fd, n, position)) return -1;

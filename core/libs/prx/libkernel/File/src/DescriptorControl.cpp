@@ -4,6 +4,7 @@
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libkernel/File/include/DirectoryDescriptor.hpp"
 #include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/File/include/PipeTransfer.hpp"
 #include "prx/libkernel/File/include/RandomDevice.hpp"
 #include "prx/libkernel/File/include/SharedMemory.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
@@ -134,6 +135,7 @@ struct Entry {
     std::shared_ptr<int> status;
     std::shared_ptr<int> owner;
     bool pipe = false;
+    std::shared_ptr<File::PipeSignal> pipeSignal;
     bool fixedSizeWrites = false;
     bool nullDevice = false;
 };
@@ -727,15 +729,27 @@ void RememberDescriptor(int fd, int openFlags, bool fixedSizeWrites) {
 #endif
 }
 
-void RememberPipe(int fd, int openFlags) {
-    RememberDescriptor(fd, openFlags);
+void RememberPipe(int reader, int writer, int openFlags) {
+    RememberDescriptor(reader, openFlags);
+    RememberDescriptor(writer, openFlags);
+    const auto signal = std::make_shared<PipeSignal>();
     std::lock_guard lock(g_mutex);
-    g_entries[fd].pipe = true;
+    for (const int fd : {reader, writer}) {
+        g_entries[fd].pipe = true;
+        g_entries[fd].pipeSignal = signal;
+    }
+}
+
+std::shared_ptr<PipeSignal> PipeSignalOf(int fd) {
+    std::lock_guard lock(g_mutex);
+    const auto found = g_entries.find(fd);
+    return found == g_entries.end() ? nullptr : found->second.pipeSignal;
 }
 
 void ShareDescriptor(int from, int to) {
     File::ShareArchivedFile(from, to);
-    std::lock_guard lock(g_mutex);
+    const auto replaced = PipeSignalOf(to);
+    std::unique_lock lock(g_mutex);
     auto& source = Materialize(from);
     if (!source.owner) source.owner = std::make_shared<int>(0);
     auto copy = source;
@@ -747,12 +761,18 @@ void ShareDescriptor(int from, int to) {
 #ifdef _WIN32
     GuestFileLockShare_nid_no_patch(from, to);
 #endif
+    lock.unlock();
+    if (replaced) replaced->Notify();
 }
 
 void ForgetDescriptor(int fd) {
     File::ForgetArchivedFile(fd);
-    std::lock_guard lock(g_mutex);
-    g_entries.erase(fd);
+    const auto signal = PipeSignalOf(fd);
+    {
+        std::lock_guard lock(g_mutex);
+        g_entries.erase(fd);
+    }
+    if (signal) signal->Notify();
 }
 
 bool HasFixedSizeWrites(int fd) {

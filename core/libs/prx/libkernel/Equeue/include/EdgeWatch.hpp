@@ -18,14 +18,14 @@ void RunRaceHook();
 
 class PipeRead {
 public:
-    explicit PipeRead(int descriptor);
+    explicit PipeRead(void* handle);
     PipeRead(const PipeRead&) = delete;
     PipeRead& operator=(const PipeRead&) = delete;
 
     void Took(std::int64_t bytes);
 
 private:
-    int m_descriptor;
+    void* m_handle;
     std::shared_ptr<PipeTraffic> m_traffic;
     std::optional<ArrivalCount::Transfer> m_transfer;
 };
