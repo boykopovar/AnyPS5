@@ -61,6 +61,10 @@ def unique_release_object(pairs):
     return result
 
 
+def reject_nonstandard_json_constant(value):
+    raise ValueError(f"Generated release notes response contains invalid JSON constant {value}")
+
+
 def prepare_notes(source, body, full, check=False, *, marker=None):
     paths = (source, body, full)
     for index, first in enumerate(paths):
@@ -71,7 +75,8 @@ def prepare_notes(source, body, full, check=False, *, marker=None):
     if not stat.S_ISREG(source.stat().st_mode):
         raise ValueError(f"{source}: release note input must be a regular file")
     try:
-        payload = json.loads(source.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_release_object)
+        payload = json.loads(source.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_release_object,
+                             parse_constant=reject_nonstandard_json_constant)
     except RecursionError as error:
         raise ValueError("Generated release notes response is too deeply nested") from error
     if not isinstance(payload, dict) or "body" not in payload:
