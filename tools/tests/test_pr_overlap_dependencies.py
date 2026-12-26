@@ -50,6 +50,12 @@ class DependencyTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertEqual(pull_requests(body)[1]["depends"], {2, 3})
 
+    def test_phrase_is_case_insensitive(self):
+        for body in ("depends on: #2", "Depends On: #2", "DEPENDS ON #2", "- [x] depends on: #2, #3"):
+            with self.subTest(body=body):
+                expected = {2, 3} if "#3" in body else {2}
+                self.assertEqual(pull_requests(body)[1]["depends"], expected)
+
     def test_markdown_links_and_full_urls(self):
         for body in (
             "- [x] Depends on: [#2](https://github.com/owner/repo/pull/2)",
@@ -91,6 +97,15 @@ class DependencyTests(unittest.TestCase):
                      "**Depends on #2**. Refs #3."):
             with self.subTest(body=body):
                 self.assertEqual(pull_requests(body)[1]["depends"], {2})
+
+    def test_negated_phrase_is_not_a_dependency(self):
+        for body, expected in (("No longer depends on #2.", set()), ("This PR does not depends on #2.", set()),
+                               ("not depends on #2", set()), ("Not sure. Depends on #2.", {2}),
+                               ("No longer depends on #2. Depends on #3.", {3}),
+                               ("No longer depends on: #2\n- [x] Depends on: #3", {3}),
+                               ("Do not merge yet, Depends on #2.", {2})):
+            with self.subTest(body=body):
+                self.assertEqual(pull_requests(body)[1]["depends"], expected)
 
     def test_colon_declaration_stops_before_unrelated_prose(self):
         for body in ("Depends on: #2. Related #3 covers something else.",
