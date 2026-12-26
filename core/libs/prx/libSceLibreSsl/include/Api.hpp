@@ -970,6 +970,8 @@ void APS5_VABI RSA_free_nid_postfix(LibreSslRsa* rsa);
 int LibreSslHexToBignum_nid_no_patch(Bignum** a, const char* str);
 void LibreSslRsaFree_nid_no_patch(LibreSslRsa* rsa);
 int LibreSslRsaSize_nid_no_patch(const LibreSslRsa* rsa);
+int LibreSslRsaGenerateKey_nid_no_patch(LibreSslRsa* rsa, int bits, Bignum* exponent, void* callback, const char* function);
+int LibreSslRsaGenerateKeyFields_nid_no_patch(void* keyFields, int bits, const Bignum* exponent, void* callback, const char* function);
 int LibreSslRsaFlags_nid_no_patch(const LibreSslRsa* rsa);
 int LibreSslRsaPublicEncrypt_nid_no_patch(int length, const unsigned char* from, unsigned char* to, LibreSslRsa* rsa, int padding);
 int LibreSslRsaPublicDecrypt_nid_no_patch(int length, const unsigned char* from, unsigned char* to, LibreSslRsa* rsa, int padding);
