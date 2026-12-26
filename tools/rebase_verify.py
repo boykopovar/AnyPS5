@@ -39,6 +39,36 @@ def people(root, base, tip):
     return collections.Counter(line.decode("utf-8", "surrogateescape") for line in lines if line)
 
 
+def display_commit_text(text, limit=120):
+    escaped = []
+    for character in text:
+        code = ord(character)
+        if character == "\n":
+            escaped.append("\\n")
+        elif character == "\r":
+            escaped.append("\\r")
+        elif character == "\t":
+            escaped.append("\\t")
+        elif not character.isprintable():
+            escaped.append(f"\\u{code:04x}" if code <= 0xffff else f"\\U{code:08x}")
+        else:
+            escaped.append(character)
+    displayed = "".join(escaped)
+    if len(displayed) > limit:
+        marker = f"... <{len(displayed)} chars>"
+        displayed = displayed[:limit - len(marker)] + marker
+    return displayed
+
+
+def people_differences(old_people, new_people):
+    differences = []
+    for label, entries in (("missing", old_people - new_people), ("extra", new_people - old_people)):
+        for pair, count in sorted(entries.items()):
+            author, _, subject = pair.partition("\x1f")
+            differences.append(f"{label} {count}x: {display_commit_text(author)} — {display_commit_text(subject)}")
+    return differences
+
+
 def patch_path(header, prefix):
     path = header[4:].removesuffix("\t")
     if path.startswith('"') and path.endswith('"'):
@@ -242,6 +272,7 @@ def verify(root, old, new, onto, require_onto_ancestor=False):
     old_people, new_people = people(root, old_base, old), people(root, new_base, new)
     if old_people != new_people:
         problems.append("authors or subjects differ between the old and the new commits")
+        problems.extend(people_differences(old_people, new_people))
     count_old, count_new = sum(old_people.values()), sum(new_people.values())
     if count_old != count_new:
         problems.append(f"the branch has {count_new} commits on {onto}, and had {count_old} on its old base")
