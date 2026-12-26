@@ -8926,6 +8926,60 @@ void drawMovedInPlaceTests() {
     Require(mock.live == 0, "in-place draw bindings leaked Vulkan objects");
 }
 
+void drawBindingsAcrossSubmitTests() {
+    using AgcDriver::Graphics::DescriptorCache;
+    using AgcDriver::Graphics::Recorder;
+    using AgcDriver::Graphics::ShaderResources;
+    mock = MockVulkan{};
+    mock.allowCopies = true;
+    auto context = mockContext();
+    {
+        DescriptorCache cache(context);
+        context.descriptorCache = &cache;
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        Recorder recorder(context);
+        ShaderRecompiler::RecompileResult vertex, fragment;
+        auto binding = makeBinding(Role::GuestBuffers, 0, 2, join(vsharp(guestFirst.data(), 16), vsharp(guestSecond.data(), 32)));
+        binding.bufferWritten = {false, false};
+        vertex.bindings.push_back(binding);
+        fragment.bindings.push_back(makeBinding(Role::GuestBuffers, 4, 1, vsharp(guestThird.data(), 8)));
+        const auto state = AgcDriver::Graphics::DecodeState(makeState());
+        ShaderResources resources(context, vertex, fragment, state.color, 0, 0);
+        const std::array<std::uint32_t, 4> words{1u, 2u, 3u, 4u};
+        const auto readInPlace = reinterpret_cast<std::uintptr_t>(guestSecond.data());
+        const std::array<ShaderResources::MovedBuffer, 2> moved{{{0, 0, sizeof(words), words}, {1, readInPlace, 8, {}, reinterpret_cast<VkBuffer>(std::uintptr_t{0x3000}), 4096, 0}}};
+        const auto released = [&](std::initializer_list<std::weak_ptr<void>> objects) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            const auto gone = [&] { return std::all_of(objects.begin(), objects.end(), [](const auto& object) { return object.expired(); }); };
+            recorder.FlushDeferredReleases();
+            while (!gone() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return gone();
+        };
+        auto before = std::make_shared<int>(0);
+        auto after = std::make_shared<int>(0);
+        const std::weak_ptr<void> first = before;
+        const std::weak_ptr<void> last = after;
+        recorder.Keep(std::move(before));
+        auto bindings = resources.PrepareDrawBindings(recorder, moved);
+        recorder.Keep(std::move(after));
+        Require(bindings != nullptr && bindings->snapshots.size() == 2, "the draw did not get a copied and an in-place element");
+        const std::weak_ptr<ShaderResources::DrawBindings> lifetime = bindings;
+        const std::weak_ptr<AgcDriver::Graphics::Buffer> copied = bindings->snapshots[0].buffer;
+        const auto prepared = recorder.OpenSerial();
+        recorder.Submit();
+        Require(recorder.OpenSerial() != prepared, "the batch that prepared the draw bindings was not submitted");
+        resources.RetainDrawBindings(recorder, bindings, nullptr);
+        bindings.reset();
+        recorder.FinishUpTo(prepared);
+        Require(released({first, last}), "the batch that prepared the draw bindings did not release its objects");
+        Require(!lifetime.expired() && !copied.expired(), "draw bindings were released with the batch that prepared them while a later batch uses them");
+        Require(recorder.PendingReadOverlaps(readInPlace, 8), "an element read in place by a later batch is not noted as read");
+        recorder.Sync();
+        Require(released({lifetime}), "draw bindings outlived the batch that used them");
+    }
+    Require(mock.live == 0, "retained draw bindings leaked Vulkan objects");
+}
+
 alignas(16) std::array<std::uint32_t, 8> guestMovedFirst{0x51515151, 0x52525252, 0x53535353, 0x54545454, 0x55555555, 0x56565656, 0x57575757, 0x58585858};
 alignas(16) std::array<std::uint32_t, 8> guestMovedSecond{0x61616161, 0x62626262, 0x63636363, 0x64646464, 0x65656565, 0x66666666, 0x67676767, 0x68686868};
 
@@ -20089,6 +20143,7 @@ int main(int argc, char** argv) {
         guestBufferViewBytesTests();
         descriptorSnapshotTests();
         drawMovedInPlaceTests();
+        drawBindingsAcrossSubmitTests();
         dispatchMoveTests();
         descriptorCacheTests();
         bufferBudgetPlacementTests();
