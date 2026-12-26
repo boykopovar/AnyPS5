@@ -19,6 +19,7 @@ constexpr std::size_t SwitchCount = static_cast<std::size_t>(RuntimeSwitch::Coun
 
 constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_BARRIER_BATCH",
+    "APS5_NO_EPOCH_PROOFS",
     "APS5_NO_GUARD_SPANS",
     "APS5_ARM_RESIDENT",
     "APS5_NO_OWNED_DRAW_INPUTS",
@@ -51,6 +52,7 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_PENDING_WRITE_BLOCKS",
     "APS5_VERIFY_PENDING_WRITE_BLOCKS",
     "APS5_NO_SNAPSHOT_DIGEST",
+    "APS5_ASYNC_SUBMIT",
     "APS5_NO_DIGEST_ALIAS_MEMO",
     "APS5_NO_RESIDENT_RANGES",
     "APS5_NO_HASHED_RECORD_INDICES",
@@ -61,6 +63,7 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_KEEP_INPUT_MIRRORS",
     "APS5_NO_HTILE_HIZ_AFTER_STATE",
     "APS5_NO_PARALLEL_TABLE_COMPARE",
+    "APS5_NO_TABLE_COMPARE_SKIP",
 };
 
 struct SwitchValues {
@@ -69,6 +72,7 @@ struct SwitchValues {
     SwitchValues() {
         const std::array<bool, SwitchCount> environment{
             std::getenv("APS5_NO_BARRIER_BATCH") != nullptr,
+            std::getenv("APS5_NO_EPOCH_PROOFS") != nullptr,
             std::getenv("APS5_NO_GUARD_SPANS") != nullptr,
             std::getenv("APS5_ARM_RESIDENT") != nullptr,
             std::getenv("APS5_NO_OWNED_DRAW_INPUTS") != nullptr,
@@ -101,6 +105,7 @@ struct SwitchValues {
             std::getenv("APS5_NO_PENDING_WRITE_BLOCKS") != nullptr,
             std::getenv("APS5_VERIFY_PENDING_WRITE_BLOCKS") != nullptr,
             std::getenv("APS5_NO_SNAPSHOT_DIGEST") != nullptr,
+            std::getenv("APS5_ASYNC_SUBMIT") != nullptr,
             std::getenv("APS5_NO_DIGEST_ALIAS_MEMO") != nullptr,
             std::getenv("APS5_NO_RESIDENT_RANGES") != nullptr,
             std::getenv("APS5_NO_HASHED_RECORD_INDICES") != nullptr,
@@ -111,6 +116,7 @@ struct SwitchValues {
             std::getenv("APS5_KEEP_INPUT_MIRRORS") != nullptr,
             std::getenv("APS5_NO_HTILE_HIZ_AFTER_STATE") != nullptr,
             std::getenv("APS5_NO_PARALLEL_TABLE_COMPARE") != nullptr,
+            std::getenv("APS5_NO_TABLE_COMPARE_SKIP") != nullptr,
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }

@@ -1798,7 +1798,7 @@ MultisampleTarget& createFilled(const Context& context, const GuestTextureResour
     auto htile = HtileRead::Stored;
     if (resource.dccAddress != 0) {
         if (use.tileMode != ColorTileMode::Z64KBX) refuse("whose compression metadata over a tile mode " + std::to_string(static_cast<int>(resource.tileMode)) + " surface is not modeled");
-        htileBytes = HtileMetadataBytes(use.extent);
+        htileBytes = HtileMetadataBytes(use.extent, resource.dccPipeAligned);
         char htileRange[64];
         std::snprintf(htileRange, sizeof(htileRange), "0x%llx+0x%llx", static_cast<unsigned long long>(resource.dccAddress), static_cast<unsigned long long>(htileBytes));
         GuestMemory::FlushGpuWrites(resource.dccAddress, static_cast<std::size_t>(htileBytes));
@@ -2235,6 +2235,7 @@ bool sameStorageForm(const Context& context, VkFormat rendered, VkFormat request
 }
 
 VkFormat sampledFormat(const Context& context, std::uint32_t guestFormat) {
+    Require(!IsUnpackedDepthStencilFormat(guestFormat), "sampling a multisampled 8_24_UNORM texture is not implemented");
     return IsRepackedTextureFormat(guestFormat) ? ResolveTextureFormat(guestFormat) : SampledTextureFormat(context, guestFormat);
 }
 
@@ -2640,11 +2641,11 @@ bool resolveFollowsView(const Context& context, VkFormat viewFormat, VkFormat im
 
 }
 
-void ResolveMultisampleTarget(const Context& context, const ColorTarget& source, StorageTexture& destination, VkFormat format, std::uint32_t mip) {
+void ResolveMultisampleTarget(const Context& context, const ColorTarget& source, StorageTexture& destination, VkFormat format, std::uint32_t mip, std::uint32_t depthSlice) {
     storeEarlierStorageResults(source);
     const bool packed = source.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10;
     const auto imageFormat = destination.ImageFormat();
-    const bool stage = !packed && imageFormat != format && colorTwinFormat(context, imageFormat) != format && !resolveFollowsView(context, source.format, imageFormat, source.samples, source.elementBytes);
+    const bool stage = !packed && (depthSlice != 0 || (imageFormat != format && colorTwinFormat(context, imageFormat) != format && !resolveFollowsView(context, source.format, imageFormat, source.samples, source.elementBytes)));
     {
         const DccPublication publication(source);
         TargetsLock lock;
@@ -2652,7 +2653,7 @@ void ResolveMultisampleTarget(const Context& context, const ColorTarget& source,
         target.Keep();
         auto* averaging = packed ? &target.PackedResolve() : nullptr;
         const auto* staged = stage ? &target.ResolveCopy(source.format) : nullptr;
-        const auto destinationView = staged != nullptr ? staged->view : destination.AttachmentView(format, mip);
+        const auto destinationView = staged != nullptr ? staged->view : destination.AttachmentView(format, mip, depthSlice);
         const std::array<VkImageView, 2> views{target.View(source.format), destinationView};
         auto framebuffer = averaging != nullptr ? nullptr : std::make_shared<Framebuffer>(context, target.ResolvePass(source.format), views, source.extent);
         std::shared_ptr<void> averaged;
@@ -2674,6 +2675,7 @@ void ResolveMultisampleTarget(const Context& context, const ColorTarget& source,
                 VkImageCopy region{};
                 region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                 region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, descriptor.dimension == TextureDimension::k3D ? 0u : descriptor.baseArray, 1};
+                region.dstOffset.z = static_cast<std::int32_t>(depthSlice);
                 region.extent = {source.extent.width, source.extent.height, 1};
                 context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, staged->image, VK_IMAGE_LAYOUT_GENERAL, destination.Image(), VK_IMAGE_LAYOUT_GENERAL, 1, &region);
             }
