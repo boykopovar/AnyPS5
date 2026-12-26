@@ -5,9 +5,11 @@
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -314,6 +316,13 @@ bool Driver::copyBuffer(QueueState& queue, std::uint32_t queueId, std::span<cons
     countCopy(outcome.path, bytes, started, locked, &outcome);
     if (traceCopy() && bytes <= cpuMax && outcome.path != CopyCpu) traceCopyRefused(outcome, source, destination, bytes, localDevice);
     if (outcome.path == CopyNotImported || outcome.path == CopyOverGpuMax) return false;
+    static const bool traceDccKeys = std::getenv("APS5_TRACE_DCC_KEYS") != nullptr;
+    if (traceDccKeys) {
+        char writer[96];
+        std::snprintf(writer, sizeof(writer), "copy 0x%llx from 0x%llx", static_cast<unsigned long long>(programAddress), static_cast<unsigned long long>(source));
+        const std::pair<std::uint64_t, std::uint64_t> range{destination, destination + bytes};
+        Graphics::StorageTexture::TraceDccKeyWriters(writer, std::span(&range, 1));
+    }
     Graphics::NoteCopyDestination(destination, bytes);
 
     if (outcome.path == CopyCpu) noteForeignWriter(destination, destination + bytes, queueId);
