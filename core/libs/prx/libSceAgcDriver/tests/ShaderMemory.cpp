@@ -50,6 +50,7 @@
 #include <set>
 #include <string_view>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -120,8 +121,8 @@ void operator delete(void* allocation, const std::nothrow_t&) noexcept {
 namespace {
 
 ShaderRecompiler::SpirvTarget BufferTarget() {
-    static constexpr std::array<std::uint32_t, 6> capabilities{spv::CapabilityShader, spv::CapabilityImageGatherExtended, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityClipDistance};
-    static constexpr std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
+    static constexpr std::array<std::uint32_t, 7> capabilities{spv::CapabilityShader, spv::CapabilityImageGatherExtended, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityClipDistance, spv::CapabilityComputeDerivativeGroupLinearKHR};
+    static constexpr std::array<std::string_view, 3> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage", "SPV_KHR_compute_shader_derivatives"};
     ShaderRecompiler::SpirvTarget target{};
     target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
     target.supportedCapabilities = capabilities;
@@ -13780,7 +13781,8 @@ void verifyUnnormalizedSamplers() {
     const auto program = [](std::uint32_t mimg) {
         return std::vector<std::uint32_t>{0x7e020280u, 0x7e040280u, 0x7e060280u, 0x7e080280u, 0x7e0a0280u, 0x7e0c0280u, mimg, 0x00400801u, 0xe0700000u, 0x80030800u, 0xbf810000u};
     };
-    const std::array<std::uint32_t, 3> capabilities{1u, static_cast<std::uint32_t>(spv::CapabilityImageGatherExtended), static_cast<std::uint32_t>(spv::CapabilityMinLod)};
+    const std::array<std::uint32_t, 4> capabilities{1u, static_cast<std::uint32_t>(spv::CapabilityImageGatherExtended), static_cast<std::uint32_t>(spv::CapabilityMinLod), static_cast<std::uint32_t>(spv::CapabilityComputeDerivativeGroupLinearKHR)};
+    std::array<std::string_view, 1> extensions{"SPV_KHR_compute_shader_derivatives"};
     std::uint64_t nextAddress = 0x40000u;
     const auto recompile = [&](std::span<const std::uint32_t> code, const std::array<std::uint32_t, 16>& data, std::uint64_t address = 0u, bool offsets = false, bool nullDescriptor = false) {
         RecompileRequest request{};
@@ -13793,6 +13795,7 @@ void verifyUnnormalizedSamplers() {
         request.target.spirvVersion = 0x00010300u;
         request.target.subgroupSize = 32;
         request.target.supportedCapabilities = capabilities;
+        request.target.supportedExtensions = extensions;
         request.target.fragmentShaderBarycentricEnabled = false;
         request.target.nonConstantImageOffsets = offsets;
         request.target.nullDescriptor = nullDescriptor;
@@ -13845,6 +13848,25 @@ void verifyUnnormalizedSamplers() {
         }
         require(samples != 0u, "unnormalized samplers: the SPIR-V does not sample");
     };
+    const auto sampleMasks = [](std::span<const std::uint32_t> words, std::uint32_t opcode = spv::OpImageSampleExplicitLod) {
+        std::vector<std::uint32_t> masks;
+        for (std::size_t cursor = 5; cursor < words.size();) {
+            const auto count = words[cursor] >> 16u;
+            require(count != 0 && count <= words.size() - cursor, "unnormalized texel offsets: truncated SPIR-V instruction");
+            if ((words[cursor] & 0xffffu) == opcode) {
+                require(count >= 5u, "unnormalized texel offsets: truncated sample instruction");
+                const auto mask = count > 5u ? words[cursor + 5] : 0u;
+                if (count > 5u) {
+                    const std::uint32_t singleOperands = spv::ImageOperandsBiasMask | spv::ImageOperandsLodMask | spv::ImageOperandsConstOffsetMask | spv::ImageOperandsOffsetMask | spv::ImageOperandsMinLodMask;
+                    const auto operandCount = static_cast<std::uint32_t>(std::popcount(mask & singleOperands)) + ((mask & spv::ImageOperandsGradMask) != 0u ? 2u : 0u);
+                    require((mask & ~(singleOperands | spv::ImageOperandsGradMask)) == 0u && count == 6u + operandCount, "unnormalized texel offsets: sample mask does not match its operands");
+                }
+                masks.push_back(mask);
+            }
+            cursor += count;
+        }
+        return masks;
+    };
 
     const auto lz = program(0xf09c0f08u);
     const auto accepted = recompile(lz, userData(unnormalized), 0x40000u);
@@ -13854,12 +13876,57 @@ void verifyUnnormalizedSamplers() {
     require(proven(plain, false), "unnormalized samplers: a normalized S# was flagged");
     require(plain.variantId == accepted.variantId && plain.spirv == accepted.spirv, "unnormalized samplers: the unnormalized S# compiled another variant");
 
-    for (const std::uint32_t mimg : {0xf0900f08u, 0xf0800f08u, 0xf0940f08u, 0xf0840f08u, 0xf0880f08u}) {
-        const auto result = recompile(program(mimg), userData(unnormalized));
+    for (const std::uint32_t mimg : {0xf0900f08u, 0xf0800f08u, 0xf0940f08u, 0xf0840f08u, 0xf0880f08u, 0xf0980f08u}) {
+        const auto address = nextAddress += 0x1000u;
+        const auto result = recompile(program(mimg), userData(unnormalized), address);
         require(proven(result, true), "unnormalized samplers: a compute image_sample_l, image_sample, image_sample_b, image_sample_cl or image_sample_d was not flagged");
         auditSpirv(result.spirv.Words());
         require(scaledProven(result, mimg != 0xf0880f08u), "unnormalized samplers: the scaled-unormalized flag disagreed with the instruction");
         require(spirvHas(result.spirv.Words(), spv::OpImageQuerySizeLod) == (mimg != 0xf0880f08u), "unnormalized samplers: an explicit-LOD unnormalized sample did not query the sampled level's extent");
+        if (mimg == 0xf0900f08u || mimg == 0xf0880f08u) continue;
+        const auto normalizedResult = recompile(program(mimg), userData(normalized), address);
+        require(proven(normalizedResult, false) && normalizedResult.variantId == result.variantId && normalizedResult.PipelineVariantId() != result.PipelineVariantId(), "unnormalized samplers: a normalized compute sample did not get its own specialization of the shared artifact");
+        if (mimg == 0xf0980f08u) {
+            require(sampleMasks(normalizedResult.spirv.Words()) == std::vector<std::uint32_t>{spv::ImageOperandsGradMask | spv::ImageOperandsMinLodMask}, "unnormalized samplers: a normalized zero-bias clamp lost its minimum-LOD gradients");
+            const auto implicitMasks = sampleMasks(normalizedResult.spirv.Words(), spv::OpImageSampleImplicitLod);
+            require(implicitMasks.empty() || implicitMasks == std::vector<std::uint32_t>{spv::ImageOperandsBiasMask | spv::ImageOperandsMinLodMask}, "unnormalized samplers: a normalized biased clamp lost its bias or minimum LOD");
+            continue;
+        }
+        const bool clamp = mimg == 0xf0840f08u;
+        const auto opcode = clamp ? spv::OpImageSampleExplicitLod : spv::OpImageSampleImplicitLod;
+        const auto mask = mimg == 0xf0940f08u ? spv::ImageOperandsBiasMask : clamp ? spv::ImageOperandsGradMask | spv::ImageOperandsMinLodMask : spv::ImageOperandsMaskNone;
+        require(sampleMasks(normalizedResult.spirv.Words(), opcode) == std::vector<std::uint32_t>{mask} && sampleMasks(normalizedResult.spirv.Words(), clamp ? spv::OpImageSampleImplicitLod : spv::OpImageSampleExplicitLod).empty(), "unnormalized samplers: a normalized compute sample lost its LOD operands or minimum-LOD gradients");
+    }
+
+    for (const auto extension : {"SPV_NV_compute_shader_derivatives", "SPV_KHR_compute_shader_derivatives"}) {
+        extensions.front() = extension;
+        const auto result = recompile(program(0xf0800f08u), userData(normalized));
+        const auto& words = result.spirv.Words();
+        std::set<std::string> declared;
+        bool implicitSample = false;
+        bool linearGroup = false;
+        bool linearCapability = false;
+        for (std::size_t cursor = 5u; cursor < words.size();) {
+            const auto count = words[cursor] >> 16u;
+            require(count != 0u && count <= words.size() - cursor, "compute derivatives: truncated SPIR-V");
+            const auto opcode = words[cursor] & 0xffffu;
+            if (opcode == spv::OpExtension) {
+                const auto* first = reinterpret_cast<const char*>(words.data() + cursor + 1u);
+                const auto* last = first + (count - 1u) * sizeof(std::uint32_t);
+                const auto* end = std::find(first, last, '\0');
+                require(end != last, "compute derivatives: unterminated extension");
+                declared.emplace(first, end);
+            }
+            implicitSample |= opcode == spv::OpImageSampleImplicitLod;
+            linearGroup |= opcode == spv::OpExecutionMode && count >= 3u && words[cursor + 2u] == spv::ExecutionModeDerivativeGroupLinearKHR;
+            linearCapability |= opcode == spv::OpCapability && count == 2u && words[cursor + 1u] == spv::CapabilityComputeDerivativeGroupLinearKHR;
+            cursor += count;
+        }
+        require(implicitSample && linearGroup, "compute derivatives: the selected extension lost implicit sampling or its linear group");
+        require(linearCapability, "compute derivatives: the linear-derivative capability was not declared");
+        require(declared.contains(extension), "compute derivatives: the selected extension was not declared");
+        const auto other = std::string_view(extension) == "SPV_NV_compute_shader_derivatives" ? "SPV_KHR_compute_shader_derivatives" : "SPV_NV_compute_shader_derivatives";
+        require(!declared.contains(other), "compute derivatives: an unadvertised extension was declared");
     }
 
     const std::array<std::uint32_t, 4> scaledSampler{0x00008036u, 0x00fff000u, 0x05000000u, 0u};
@@ -13875,7 +13942,7 @@ void verifyUnnormalizedSamplers() {
     reject(0xf0bc0f08u, imageData(unnormalized, Type2D, Format32Float, 0u), "unnormalized guest sampler is used with depth comparison, which is not implemented", "unnormalized samplers: image_sample_c_lz was accepted");
     reject(0xf11c0108u, userData(unnormalized), "unnormalized guest sampler is used by a gather, which is not implemented", "unnormalized samplers: image_gather4_lz was accepted");
     reject(0xf1800308u, userData(unnormalized), "unnormalized guest sampler is used by image_get_lod, which is not implemented", "unnormalized samplers: image_get_lod was accepted");
-    reject(0xf0800f09u, userData(unnormalized), "unnormalized guest sampler is used by an image_sample_*_a variant, which is not implemented", "unnormalized samplers: image_sample_a was accepted");
+    reject(0xf0800f09u, userData(unnormalized), "unnormalized guest sampler is used by an implicit-LOD sample, which is not implemented", "unnormalized samplers: implicit image_sample_a was accepted");
     const auto reservedDword3 = [&](std::uint32_t mimg) {
         auto code = program(mimg);
         const std::array<std::uint32_t, 4> computed{0x7d8a0080u, 0x870bff6au, 0x000000ffu, 0x8f0b8c0bu};
@@ -13972,16 +14039,6 @@ void verifyUnnormalizedSamplers() {
         };
         return !coordinates.empty() && std::ranges::all_of(coordinates, folded);
     };
-    const auto sampleMasks = [](std::span<const std::uint32_t> words) {
-        std::vector<std::uint32_t> masks;
-        for (std::size_t cursor = 5; cursor < words.size();) {
-            const auto count = words[cursor] >> 16u;
-            require(count != 0 && count <= words.size() - cursor, "unnormalized texel offsets: truncated SPIR-V instruction");
-            if ((words[cursor] & 0xffffu) == spv::OpImageSampleExplicitLod && count > 5u) masks.push_back(words[cursor + 5]);
-            cursor += count;
-        }
-        return masks;
-    };
     for (const std::uint32_t source : {0xffu, 0x100u}) {
         const auto oneD = recompile(offsetProgram(0xf0dc0f00u, source, 0x3du), imageData(unnormalized, Type1D, Format8888UNorm, 0u));
         require(proven(oneD, true), "unnormalized texel offsets: a 1D image_sample_lz_o through an unnormalized S# was not flagged");
@@ -14007,8 +14064,12 @@ void verifyUnnormalizedSamplers() {
         }
         expectFailure([&] { static_cast<void>(recompile(computed, userData(normalized))); }, "normalized guest sampler is used with a texel offset that is not a constant", "unnormalized texel offsets: a normalized computed offset was accepted without maintenance8");
         expectFailure([&] { static_cast<void>(recompile(computed, imageData(unnormalized, Type2D, Format11_11_10UInt, 0u))); }, "takes only images an unnormalized S# can sample", "unnormalized texel offsets: a computed offset sampled a converted image without maintenance8");
-        const auto masks = sampleMasks(recompile(computed, userData(normalized), 0u, true).spirv.Words());
-        require(!masks.empty() && std::ranges::all_of(masks, [](std::uint32_t mask) { return (mask & spv::ImageOperandsOffsetMask) != 0u; }), "unnormalized texel offsets: a normalized computed offset lost its Offset operand");
+        const auto normalizedResult = recompile(computed, userData(normalized), 0u, true);
+        const bool clamp = mimg == 0xf0c40f08u;
+        const bool explicitLod = mimg == 0xf0dc0f08u || mimg == 0xf0d00f08u || clamp;
+        const auto opcode = explicitLod ? spv::OpImageSampleExplicitLod : spv::OpImageSampleImplicitLod;
+        const auto lodMask = clamp ? spv::ImageOperandsGradMask | spv::ImageOperandsMinLodMask : explicitLod ? spv::ImageOperandsLodMask : mimg == 0xf0d40f08u ? spv::ImageOperandsBiasMask : spv::ImageOperandsMaskNone;
+        require(sampleMasks(normalizedResult.spirv.Words(), opcode) == std::vector<std::uint32_t>{lodMask | spv::ImageOperandsOffsetMask} && sampleMasks(normalizedResult.spirv.Words(), explicitLod ? spv::OpImageSampleImplicitLod : spv::OpImageSampleExplicitLod).empty(), "unnormalized texel offsets: a normalized computed offset lost its sample opcode or operands");
     }
     const auto offsetOperands = [](std::span<const std::uint32_t> words) {
         std::uint32_t accesses = 0u;
@@ -14321,6 +14382,22 @@ void verifyUnusedUnnormalizedSampler() {
     require(atBaseLevel(implicitUse) == std::vector<bool>{false}, "unnormalized samplers: an image read through an S# with a point mip filter was flagged as exact at its base level");
     snapshot.samplers[0].dwords[1] = 0x00fff000u;
     snapshot.samplers[0].dwords[2] = 0x05500000u;
+    const auto scaledIn = [&](ShaderInfo shader, IrShaderStage stage) {
+        shader.runtimeImageModes = {ResourceMaterializer::RuntimeImageModes(shader.images[0])};
+        BindingAllocationResult allocation;
+        allocation.layout.descriptors = {{DescriptorBindingForImage(shader.images[0]), {0u}}, {DescriptorBindingKind::Samplers, {0u}}};
+        const std::array<std::uint8_t, 8> exports{};
+        DescriptorBindingBuilder{}.Populate(allocation, shader, stage, 0u, snapshot, {}, exports);
+        return allocation.bindings.at(0).imageUnnormalizedScaled.at(0) && allocation.bindings.at(1).samplerScaledUnnormalized.at(0);
+    };
+    auto mixedUse = implicitUse;
+    mixedUse.samplers[0].uses = SamplerUseImplicitLod | SamplerUseExplicitLod | SamplerUseNonZeroLod;
+    auto gradientUse = mixedUse;
+    gradientUse.samplers[0].uses |= SamplerUseGradient;
+    require(scaledIn(selectedLod, IrShaderStage::Compute) && scaledIn(selectedLod, IrShaderStage::Pixel), "scaled unnormalized: an image read at a selected LOD was not flagged scaled");
+    require(scaledIn(implicitUse, IrShaderStage::Compute) && scaledIn(mixedUse, IrShaderStage::Compute), "scaled unnormalized: a compute image_sample was not flagged scaled");
+    require(!scaledIn(implicitUse, IrShaderStage::Pixel) && !scaledIn(mixedUse, IrShaderStage::Pixel), "scaled unnormalized: an implicit-LOD pixel sample was flagged scaled");
+    require(!scaledIn(gradientUse, IrShaderStage::Compute), "scaled unnormalized: a sample with derivatives was flagged scaled");
     snapshot.samplers[0].dwords[0] = 0x00000092u;
     const auto normalized = populate(info);
     require(normalized[0].imageUnnormalized == std::vector<bool>{false} && normalized[1].samplerUnnormalized == std::vector<bool>{false}, "unnormalized samplers: a normalized S# was flagged");

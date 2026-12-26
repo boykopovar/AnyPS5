@@ -541,14 +541,15 @@ void CollectOutputs(const IrProgram& program, ShaderStageInputInfo inputInfo, Sh
     }
 }
 
-std::uint16_t SamplerUseOf(IrOpcode opcode, std::uint32_t flags, IrShaderStage stage) {
+std::uint16_t SamplerUseOf(IrOpcode opcode, const IrProgram& program, const MemoryInfo& memory) {
+    const auto flags = memory.imageSampleFlags;
     if (opcode == IrOpcode::ImageGatherRaw) {
         return static_cast<std::uint16_t>((flags & RdnaImageSampleFlagLod) != 0u ? SamplerUseGather | SamplerUseGatherLod : SamplerUseGather);
     }
     if (opcode == IrOpcode::ImageQueryLod) {
         return SamplerUseQueryLod;
     }
-    std::uint32_t use = (flags & RdnaImageSampleFlagDerivative) != 0u ? SamplerUseGradient : ImageSampleExplicitLod(flags, stage) ? SamplerUseExplicitLod : SamplerUseImplicitLod;
+    std::uint32_t use = (flags & RdnaImageSampleFlagDerivative) != 0u ? SamplerUseGradient : SampleExplicitLod(program, memory) ? SamplerUseExplicitLod : SamplerUseImplicitLod;
     if (use == SamplerUseExplicitLod && (flags & RdnaImageSampleFlagLevelZero) == 0u) {
         use |= SamplerUseNonZeroLod;
     }
@@ -605,7 +606,7 @@ void CollectSamplerUses(const IrProgram& program, ShaderInfo& info) {
                 return Fail("image instruction references an unknown sampler");
             }
             auto& sampler = info.samplers[memory.sampler];
-            sampler.uses = static_cast<std::uint16_t>(sampler.uses | SamplerUseOf(inst->Opcode(), memory.imageSampleFlags, program.Resources().stage));
+            sampler.uses = static_cast<std::uint16_t>(sampler.uses | SamplerUseOf(inst->Opcode(), program, memory));
         }
     }
 }
@@ -664,7 +665,7 @@ void ShaderInfoCollector::Collect(IrProgram& program, const ShaderStageInputInfo
     for (const auto& pair : next.sampledPairs) {
         auto& image = next.images.at(pair.image);
         const auto& sampler = next.samplers.at(pair.sampler);
-        if (!image.foldTexelOffsetsOnly || image.cubeTexelOffsetsOnly || !sampler.foldTexelOffsetsOnly || FoldsTexelOffsets(sampler)) continue;
+        if (!image.foldTexelOffsetsOnly || image.cubeTexelOffsetsOnly || !sampler.foldTexelOffsetsOnly || FoldsTexelOffsets(sampler) || SamplesBaseLevelIfUnnormalized(sampler)) continue;
         image.cubeTexelOffsetsOnly = true;
         cubeOffsetsOnly = true;
     }

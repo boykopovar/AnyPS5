@@ -1379,6 +1379,48 @@ void RunMipmappedImageTableAnisoOverride(AgcDriver::VulkanDevice& device) {
         "image table mipmapped ANISO_OVERRIDE: MAX_MIP clamped the image to one level but the table pair was not refused:\n" + clamped.log);
 }
 
+void RunImplicitTableSamples(AgcDriver::VulkanDevice& device) {
+    auto sampler = PointClamp;
+    sampler[1] = 0xfffu << 12u;
+    sampler[2] |= 1u << 26u;
+
+    Table = {};
+    Keys = {};
+    Srt = {};
+    alignas(4096) static std::array<std::uint8_t, 65536> texels{};
+    const auto image = FillMipMarks(texels, 0u, "image table implicit LOD");
+    const auto wide = [](auto code, std::uint32_t instruction) {
+        std::ranges::replace(code, 0x3c800000u, 0x3e000000u);
+        std::ranges::replace(code, 0xf4080900u, 0xf40c0900u);
+        std::ranges::replace(code, 0xf4280902u, 0xf42c0902u);
+        std::ranges::replace(code, 0xf09c8f08u, instruction);
+        return code;
+    };
+    constexpr std::uint32_t LevelZero = 0xf09c0f08u;
+    constexpr std::uint32_t Implicit = 0xf0800f08u;
+    alignas(256) const auto directLevelZero = wide(DirectCode, LevelZero);
+    alignas(256) const auto directImplicit = wide(DirectCode, Implicit);
+    alignas(256) const auto tableImage = wide(TableDirectSamplerCode, Implicit);
+    alignas(256) const auto tableSampler = wide(TableSamplerCode, Implicit);
+    const auto levelZero = RunDirectCode(device, directLevelZero, sampler, image);
+    Require(!Faulted(levelZero), "image table implicit LOD: the direct level-zero pair faulted:\n" + levelZero.log);
+    const auto expected = Group(levelZero, 0);
+    const auto direct = RunDirectCode(device, directImplicit, sampler, image);
+    Require(!Faulted(direct), "image table implicit LOD: the direct pair faulted:\n" + direct.log);
+    if (TargetHasCapability(device.Target(), spv::CapabilityComputeDerivativeGroupLinearKHR)) {
+        Require(Group(direct, 0) != expected, "image table implicit LOD: the direct pair did not leave level zero, so the coordinates do not tell the levels apart");
+    }
+
+    std::copy(image.begin(), image.end(), Table.begin() + 4);
+    const auto fromImageTable = RunDirectCode(device, tableImage, sampler, image);
+    Require(!Faulted(fromImageTable) && Group(fromImageTable, 0) == expected, "image table implicit LOD: a table image did not sample level zero:\n" + fromImageTable.log);
+
+    Table = {};
+    std::copy(sampler.begin(), sampler.end(), Table.begin());
+    const auto fromSamplerTable = RunDirectCode(device, tableSampler, sampler, image);
+    Require(!Faulted(fromSamplerTable) && Group(fromSamplerTable, 0) == expected, "image table implicit LOD: a table sampler did not sample level zero:\n" + fromSamplerTable.log);
+}
+
 void RunAnisoOverrideTests(AgcDriver::VulkanDevice& device) {
     RunMipmappedImageTableAnisoOverride(device);
     constexpr std::uint32_t overrideBit = 1u << 29u;
@@ -5472,6 +5514,7 @@ int main(int argc, char** argv) {
             RunTests(*device);
             RunBorderSwizzleTests(*device);
             RunAnisoOverrideTests(*device);
+            RunImplicitTableSamples(*device);
             RunReadTests(*device);
             RunOutsideSamplerTests(*device);
             RunIndirectThreadDimensionTests(*device);

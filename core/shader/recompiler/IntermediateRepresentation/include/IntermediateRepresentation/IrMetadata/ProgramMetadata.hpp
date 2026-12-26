@@ -64,6 +64,7 @@ struct IrProgramMetadata {
     std::uint32_t vectorWindowIndexedReadSlot = 0;
     std::uint32_t vectorWindowIndexedWriteSlot = 0;
     bool splitState = false;
+    bool computeSamplesBaseLevel = false;
     bool wholeWaveWorkgroup = false;
     std::uint32_t tessellationControlStride = 0;
     std::uint32_t tessellationPatchStride = 0;

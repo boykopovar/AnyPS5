@@ -15,6 +15,7 @@
 #include <limits>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -113,7 +114,7 @@ std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t by
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
 }
 
-void Run(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, 8>& texture, const std::array<std::uint32_t, 4>& sampler) {
+void Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, const std::array<std::uint32_t, 8>& texture, const std::array<std::uint32_t, 4>& sampler) {
     std::vector<std::uint32_t> userData(16, 0u);
     const auto buffer = BufferDescriptor(Buffer.data(), static_cast<std::uint32_t>(Buffer.size() * 4u));
     std::copy(buffer.begin(), buffer.end(), userData.begin());
@@ -125,7 +126,7 @@ void Run(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, 8>& te
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(Code.data()), code, 0, {}},
         {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
-        device.Target(),
+        target,
         {0, 0, 0, 128}
     };
     request.useCache = false;
@@ -150,14 +151,14 @@ std::uint32_t MipWord(std::uint32_t, std::uint32_t level, std::uint32_t x, std::
     return GuestWord(level * 4096u + y * 64u + x);
 }
 
-void CheckMipLevels(AgcDriver::VulkanDevice& device) {
+void CheckMipLevels(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target) {
     for (std::uint32_t lod = 1; lod < MipLevels; ++lod) {
         const auto size = MipSize >> lod;
         for (std::uint32_t component = 0; component < 3u; ++component) {
             const auto descriptor = Descriptor(RepackedFormat, MipSize, Type2D, Swizzle(component), MipLevels - 1u, 0u);
             Fill(descriptor, MipWord);
             Input(size, 0.0f, lod);
-            Run(device, descriptor, PointMipSampler);
+            Run(device, target, descriptor, PointMipSampler);
             for (std::uint32_t tid = 0; tid < Threads; ++tid) {
                 const auto x = tid % size;
                 const auto y = (tid * 3u) % size;
@@ -176,20 +177,20 @@ std::uint32_t CubeWord(std::uint32_t face, std::uint32_t, std::uint32_t x, std::
     return ((exponent << 5u) | ((x * 7u + y) & 31u)) | (((exponent + 1u) << 6u | ((y * 5u + face) & 63u)) << 10u) | (((exponent + 2u) << 6u | ((x * 3u + face * 11u) & 63u)) << 21u);
 }
 
-void CheckCubeFace(AgcDriver::VulkanDevice& device) {
+void CheckCubeFace(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target) {
     for (std::uint32_t component = 0; component < 3u; ++component) {
         const auto repacked = Descriptor(RepackedFormat, CubeSize, TypeCube, Swizzle(component), 0u, Faces - 1u);
         Fill(repacked, CubeWord);
         Input(CubeSize, 1.0f, 0u);
         for (std::uint32_t tid = 0; tid < Threads; ++tid) Buffer[tid * Words] = std::bit_cast<std::uint32_t>(std::bit_cast<float>(Buffer[tid * Words]) + 0.3f / CubeSize);
         const auto input = Buffer;
-        Run(device, repacked, BilinearSampler);
+        Run(device, target, repacked, BilinearSampler);
         const auto repackedResults = Buffer;
         constexpr std::array<std::uint32_t, 3> nativeChannel{2u, 1u, 0u};
         const auto native = Descriptor(NativeFormat, CubeSize, TypeCube, Swizzle(nativeChannel[component]), 0u, Faces - 1u);
         Fill(native, [](std::uint32_t face, std::uint32_t level, std::uint32_t x, std::uint32_t y) { return AgcDriver::Graphics::RepackTextureWord(CubeWord(face, level, x, y)); });
         Buffer = input;
-        Run(device, native, BilinearSampler);
+        Run(device, target, native, BilinearSampler);
         for (std::uint32_t tid = 0; tid < Threads; ++tid) {
             for (std::uint32_t op = 0; op < 4u; ++op) {
                 const float actual = std::bit_cast<float>(repackedResults[tid * Words + Result + op]);
@@ -204,12 +205,24 @@ void CheckCubeFace(AgcDriver::VulkanDevice& device) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        const bool forced = argc == 2 && std::string_view(argv[1]) == "--without-compute-derivatives";
+        Require(argc == 1 || forced, "image repacked float: unexpected arguments");
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        CheckMipLevels(*device);
-        CheckCubeFace(*device);
+        auto target = device->Target();
+        std::vector<std::uint32_t> capabilities(target.supportedCapabilities.begin(), target.supportedCapabilities.end());
+        std::vector<std::string_view> extensions(target.supportedExtensions.begin(), target.supportedExtensions.end());
+        if (forced) {
+            std::erase(capabilities, static_cast<std::uint32_t>(spv::CapabilityComputeDerivativeGroupLinearKHR));
+            std::erase(extensions, std::string_view("SPV_KHR_compute_shader_derivatives"));
+            std::erase(extensions, std::string_view("SPV_NV_compute_shader_derivatives"));
+        }
+        target.supportedCapabilities = capabilities;
+        target.supportedExtensions = extensions;
+        CheckMipLevels(*device, target);
+        CheckCubeFace(*device, target);
         std::puts("image repacked float tests passed");
         return 0;
     } catch (const std::exception& error) {

@@ -419,7 +419,11 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     constexpr MaskedSelectEliminator maskedSelectEliminator;
     constexpr VectorWindowIndexNarrower vectorWindowIndexNarrower;
     constexpr VectorWindowStoreEliminator vectorWindowStoreEliminator;
+    const bool computeQuads = inputInfo.compute != nullptr && !inputInfo.compute->partialGroups && supports(spv::CapabilityComputeDerivativeGroupLinearKHR) &&
+        std::ranges::any_of(request.target.supportedExtensions, [](std::string_view extension) { return extension == "SPV_KHR_compute_shader_derivatives" || extension == "SPV_NV_compute_shader_derivatives"; }) &&
+        std::uint64_t{std::max(inputInfo.compute->threadsNum[0], 1u)} * std::max(inputInfo.compute->threadsNum[1], 1u) * std::max(inputInfo.compute->threadsNum[2], 1u) % 4u == 0u;
     const auto simplify = [&] {
+        program.Metadata().computeSamplesBaseLevel = stageKind == ShaderStageKind::Compute && !computeQuads;
         dumpIr("translate");
         ssaBuilder.Rewrite(program);
         dumpIr("ssa");
@@ -600,6 +604,16 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     deadCodeEliminator.Eliminate(program);
     dumpIr("resources");
     if (inputInfo.compute != nullptr) ProveImageOverwrites(program, {inputInfo.compute->threadsNum[0], inputInfo.compute->threadsNum[1], inputInfo.compute->threadsNum[2]});
+    if (stageKind == ShaderStageKind::Compute) {
+        const auto baseLevel = [&](const IrValue* value) {
+            if (value->Opcode() != IrOpcode::ImageSampleRaw) return false;
+            const auto& memory = program.Resources().memoryInfo.at(value->Flags<MemoryFlags>().index);
+            return !ImageSampleExplicitLod(memory.imageSampleFlags, IrShaderStage::Compute) && SampleExplicitLod(program, memory);
+        };
+        if (std::ranges::any_of(program.BlockOrder(), [&](const IrBlock* block) { return std::ranges::any_of(block->Instructions(), baseLevel); })) {
+            std::fprintf(stderr, "[recompile] compute shader 0x%llx samples without a LOD at LOD 0: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), program.Metadata().computeSamplesBaseLevel ? "no complete derivative quads" : "descriptor table");
+        }
+    }
     program.Resources().srgbDecodeFormats = request.target.srgbDecodeFormats;
     program.Resources().maxImageArrayLayers = request.target.maxImageArrayLayers;
     if (request.context.convertedSamples) {

@@ -11,6 +11,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -218,13 +219,23 @@ std::array<std::uint32_t, 4> SamplerDescriptor() {
     return {0u, 0xfffu << 12u, 1u << 26u, 0u};
 }
 
-void Dispatch(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData) {
+void Dispatch(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, bool withoutComputeDerivatives) {
+    auto target = device.Target();
+    std::vector<std::uint32_t> capabilities(target.supportedCapabilities.begin(), target.supportedCapabilities.end());
+    std::vector<std::string_view> extensions(target.supportedExtensions.begin(), target.supportedExtensions.end());
+    if (withoutComputeDerivatives) {
+        std::erase(capabilities, static_cast<std::uint32_t>(spv::CapabilityComputeDerivativeGroupLinearKHR));
+        std::erase(extensions, std::string_view("SPV_KHR_compute_shader_derivatives"));
+        std::erase(extensions, std::string_view("SPV_NV_compute_shader_derivatives"));
+        target.supportedCapabilities = capabilities;
+        target.supportedExtensions = extensions;
+    }
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
         {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
-        device.Target(),
+        target,
         {0, 0, 0, 128}
     };
     request.useCache = false;
@@ -241,7 +252,7 @@ void FillBuffer(const std::array<std::array<std::uint32_t, 3>, Threads>& inputs)
     }
 }
 
-void RunStorage(AgcDriver::VulkanDevice& device) {
+void RunStorage(AgcDriver::VulkanDevice& device, bool withoutComputeDerivatives) {
     FillBuffer(StorageInputs);
     StorageTexels.fill(0xdeadbeefu);
     std::vector<std::uint32_t> userData(16, 0u);
@@ -249,10 +260,10 @@ void RunStorage(AgcDriver::VulkanDevice& device) {
     const auto texture = TextureDescriptor(StorageTexels.data(), Format32UInt, StorageWidth, StorageHeight);
     std::copy(buffer.begin(), buffer.end(), userData.begin());
     std::copy(texture.begin(), texture.end(), userData.begin() + 4);
-    Dispatch(device, StorageCode, userData);
+    Dispatch(device, StorageCode, userData, withoutComputeDerivatives);
 }
 
-void RunSample(AgcDriver::VulkanDevice& device) {
+void RunSample(AgcDriver::VulkanDevice& device, bool withoutComputeDerivatives) {
     FillBuffer(SampleInputs);
     const auto mips = AgcDriver::Graphics::ComputeMipLayout(AgcDriver::Graphics::TextureTileMode::kLinear, Format32Float, SampleWidth, SampleHeight, 1);
     Require(AgcDriver::Graphics::ComputeSurfaceSize(mips, 1) <= SampleTexels.size() * 4u, "image cache bits: the texture does not fit the texel storage");
@@ -269,7 +280,7 @@ void RunSample(AgcDriver::VulkanDevice& device) {
     std::copy(buffer.begin(), buffer.end(), userData.begin());
     std::copy(texture.begin(), texture.end(), userData.begin() + 4);
     std::copy(sampler.begin(), sampler.end(), userData.begin() + 12);
-    Dispatch(device, SampleCode, userData);
+    Dispatch(device, SampleCode, userData, withoutComputeDerivatives);
 }
 
 void CheckRefused(AgcDriver::VulkanDevice& device) {
@@ -322,13 +333,15 @@ void CheckSample() {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        const bool withoutComputeDerivatives = argc == 2 && std::string_view(argv[1]) == "--without-compute-derivatives";
+        Require(argc == 1 || withoutComputeDerivatives, "image cache bits: unexpected argument");
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        RunStorage(*device);
+        RunStorage(*device, withoutComputeDerivatives);
         CheckStorage();
-        RunSample(*device);
+        RunSample(*device, withoutComputeDerivatives);
         CheckSample();
         CheckRefused(*device);
         std::puts("image cache bits tests passed");
