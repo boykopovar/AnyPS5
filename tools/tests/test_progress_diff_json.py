@@ -37,6 +37,33 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(groups[2]["presence"], "added")
         self.assertEqual(original, [p.read_bytes() for p in paths])
 
+    def test_opt_in_transitions_report_only_state_changes_for_same_owner(self):
+        before = {"libraries": {"percent": 50, "groups": [
+            {"name": "A", "done_names": ["DoneToTodo", "DoneToInert", "InertToDone", "Removed", "Cross"],
+             "inert_names": ["InertToDone"]},
+            {"name": "Other", "done_names": []}]},
+            "shaders": {"percent": 0, "groups": []}}
+        after = {"libraries": {"percent": 50, "groups": [
+            {"name": "A", "done_names": ["DoneToInert", "InertToDone", "Added"],
+             "todo_names": ["DoneToTodo"], "inert_names": ["DoneToInert"]},
+            {"name": "Other", "todo_names": ["Cross"]}]},
+            "shaders": {"percent": 0, "groups": []}}
+        paths = [self.root / "base.json", self.root / "head.json"]
+        for path, snapshot in zip(paths, [before, after]):
+            path.write_text(json.dumps(snapshot), encoding="utf-8")
+
+        default = self.cli("progress_diff.py", *paths)
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertNotIn("transitions", json.loads(default.stdout)["libraries"])
+
+        result = self.cli("progress_diff.py", *paths, "--transitions")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["libraries"]["transitions"], [
+            {"owner": "A", "symbol": "DoneToInert", "from": "done", "to": "inert"},
+            {"owner": "A", "symbol": "DoneToTodo", "from": "done", "to": "todo"},
+            {"owner": "A", "symbol": "InertToDone", "from": "inert", "to": "done"},
+        ])
+
     def test_shared_source_transition_keeps_retained_symbols_and_reports_real_removals(self):
         owner = {"name": "libSceExample", "done_names": ["Ready", "Gone"],
                  "todo_names": ["Pending"], "inert_names": ["Ready"]}
