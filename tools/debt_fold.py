@@ -72,12 +72,18 @@ def _parse_file(path, name, root, existing_files=None):
             raise FoldError(f"{name}:{number}: text outside an operation")
     for operation in operations:
         raw_lines = operation.body
+        leading = next((index for index, line in enumerate(raw_lines) if line.strip()), len(raw_lines))
         body = "\n".join(raw_lines).strip("\n")
         operation.body = body
-        count = len(_spans_from_lines(body.split("\n"))) if body else 0
+        body_spans = _spans_from_lines(body.split("\n")) if body else []
+        count = len(body_spans)
         expected = {"add": count >= 1, "change": count == 1, "remove": count == 0}[operation.kind]
         if not expected or (count and not body.startswith(("- ", "| "))):
             raise FoldError(f"{name}:{operation.line}: '{operation.kind}' takes {'one or more entries' if operation.kind == 'add' else 'one entry' if operation.kind == 'change' else 'no entry'}")
+        covered = {index for begin, end, _ in body_spans for index in range(begin, end)}
+        for index, line in enumerate(body.split("\n")):
+            if line.strip() and index not in covered:
+                raise FoldError(f"{name}:{operation.line + 1 + leading + index}: unconsumed text in '{operation.kind}' body")
     return operations
 
 
