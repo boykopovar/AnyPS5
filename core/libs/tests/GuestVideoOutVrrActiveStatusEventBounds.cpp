@@ -16,6 +16,7 @@ static constexpr int VIDEO_OUT_ERROR_INVALID_HANDLE = static_cast<int>(0x8029000
 static constexpr int VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE = static_cast<int>(0x8029000Cu);
 static constexpr int VIDEO_OUT_ERROR_INVALID_EVENT = static_cast<int>(0x8029000Du);
 static constexpr int VIDEO_OUT_EVENT_VRR_STATUS = 16;
+static constexpr std::uintptr_t VRR_STATUS_KERNEL_EVENT = 0x53;
 
 static void Require(bool condition) {
     if (!condition) {
@@ -84,8 +85,9 @@ int main() {
     Require(sceVideoOutAddVrrActiveStatusEvent(eq, handle, &udataA) == 0);
     Require(sceVideoOutDeleteVrrActiveStatusEvent(eq, handle) == 0);
 
+    const auto vrrIdent = VRR_STATUS_KERNEL_EVENT << 48u | static_cast<std::uintptr_t>(handle) << 40u;
     KernelEvent vrrEvent{};
-    vrrEvent.ident = VIDEO_OUT_EVENT_VRR_STATUS;
+    vrrEvent.ident = vrrIdent;
     vrrEvent.filter = EVFILT_VIDEO_OUT;
     Require(sceVideoOutGetEventId(&vrrEvent) == VIDEO_OUT_EVENT_VRR_STATUS);
 
@@ -95,7 +97,7 @@ int main() {
     Require(sceVideoOutGetEventId(&nonVrrEvent) == VIDEO_OUT_ERROR_INVALID_EVENT);
 
     KernelEvent otherFilterEvent{};
-    otherFilterEvent.ident = VIDEO_OUT_EVENT_VRR_STATUS;
+    otherFilterEvent.ident = vrrIdent;
     otherFilterEvent.filter = EVFILT_USER;
     Require(sceVideoOutGetEventId(&otherFilterEvent) == VIDEO_OUT_ERROR_INVALID_EVENT);
 

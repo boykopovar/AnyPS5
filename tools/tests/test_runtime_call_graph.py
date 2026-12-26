@@ -50,6 +50,22 @@ class RuntimeCallGraphTests(unittest.TestCase):
         self.assertEqual([item["calls"] for item in graph["edges"]], [4, 3])
         self.assertEqual(graph["edges"][1]["import"]["name"], "sceAudioOutOutput")
 
+    def test_loader_accepts_utf8_bom(self):
+        self.path.write_bytes(json.dumps(document()).encode("utf-8-sig"))
+        graph = runtime_call_graph.load_graph(self.path)
+        self.assertEqual(graph["total_calls"], 12)
+        self.assertEqual(len(graph["edges"]), 2)
+
+    def test_loader_rejects_duplicate_json_fields(self):
+        top_level = '{"version": 1, "total_calls": 1, "total_calls": 2, "dropped_callsite_events": 0, "edges": []}'
+        nested_edge = json.dumps(edge())[:-1] + ', "calls": 2}'
+        nested = '{"version": 1, "total_calls": 1, "dropped_callsite_events": 0, "edges": [' + nested_edge + ']}'
+        for raw in (top_level, nested):
+            with self.subTest(raw=raw):
+                self.path.write_text(raw, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "duplicate JSON field"):
+                    runtime_call_graph.load_graph(self.path)
+
     def test_redirected_output_keeps_unicode_module_names(self):
         name = "音声.guest.prx"
         self.write(document([edge(consumer=name)]))

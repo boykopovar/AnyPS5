@@ -780,11 +780,12 @@ SurfaceGeometry describeGcnSurface(const GuestTextureResource& descriptor) {
     const bool layered = volume || descriptor.dimension == TextureDimension::k2DArray || descriptor.dimension == TextureDimension::k1DArray || descriptor.dimension == TextureDimension::kCube;
     SurfaceGeometry geometry;
     geometry.layers = layered ? descriptor.depthOrLastArray + 1u : 1u;
+    const auto allocatedSlices = layered && !volume && descriptor.mipCount > 1u ? std::max(geometry.layers, descriptor.gcnAllocatedSlices) : geometry.layers;
     geometry.levelMajor = geometry.layers > 1u && descriptor.mipCount > 1u;
-    geometry.mips = ComputeGcnMipLayout(descriptor.tileMode, descriptor.format, descriptor.width, descriptor.height, descriptor.gcnPitch, descriptor.gcnPow2Pad, descriptor.mipCount, descriptor.gcnLinearGeneral, geometry.layers, volume);
+    geometry.mips = ComputeGcnMipLayout(descriptor.tileMode, descriptor.format, descriptor.width, descriptor.height, descriptor.gcnPitch, descriptor.gcnPow2Pad, descriptor.mipCount, descriptor.gcnLinearGeneral, allocatedSlices, volume);
     geometry.imageLayers = volume ? 1u : geometry.layers;
     geometry.imageDepth = volume ? geometry.layers : 1u;
-    geometry.guestBytes = geometry.mips.back().tiledOffset + geometry.mips.back().tiledSize * GcnLevelSlices(geometry.layers, descriptor.mipCount - 1u, descriptor.mipCount, descriptor.gcnPow2Pad, volume);
+    geometry.guestBytes = geometry.mips.back().tiledOffset + geometry.mips.back().tiledSize * GcnLevelSlices(allocatedSlices, descriptor.mipCount - 1u, descriptor.mipCount, descriptor.gcnPow2Pad, volume);
     geometry.layerBytes = geometry.guestBytes / geometry.layers;
     for (const auto& mip : geometry.mips) geometry.sliceLinearBytes = std::max(geometry.sliceLinearBytes, mip.linearOffset + mip.linearSize);
     return geometry;

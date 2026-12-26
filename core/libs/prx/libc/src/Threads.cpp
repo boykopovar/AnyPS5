@@ -1135,6 +1135,11 @@ void RegisterPthreadSyncForwards_nid_no_patch(const PthreadSyncForwards_nid_no_p
     registeredPthreadSyncForwards.store(forwards, std::memory_order_release);
 }
 
+void ReapRaisedDeliveries_nid_no_patch() {
+    const auto* forwards = registeredPthreadSyncForwards.load(std::memory_order_acquire);
+    if (forwards != nullptr && forwards->reapRaised != nullptr) forwards->reapRaised();
+}
+
 static const PthreadSyncForwards_nid_no_patch& PthreadSync(const char* function) {
     const auto* forwards = registeredPthreadSyncForwards.load(std::memory_order_acquire);
     if (!forwards) throw std::runtime_error(std::string(function) + ": libkernel synchronization is not registered");

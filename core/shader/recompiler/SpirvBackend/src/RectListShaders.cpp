@@ -101,7 +101,10 @@ public:
 
         const auto hasNanPosition = result(spv::OpLogicalOr, boolType, hasNan[0], result(spv::OpLogicalOr, boolType, hasNan[1], hasNan[2]));
         const auto cullNan = builder.SpecializationConstant(uintType, PipelineSpecialization::RectListCullNan, 1u);
-        const auto culled = result(spv::OpLogicalAnd, boolType, hasNanPosition, result(spv::OpINotEqual, boolType, cullNan, constant(uintType, 0u)));
+        const auto nanCulled = result(spv::OpLogicalAnd, boolType, hasNanPosition, result(spv::OpINotEqual, boolType, cullNan, constant(uintType, 0u)));
+        const auto projectable = finiteWithEqualPositiveW(positions);
+        const auto flat = result(spv::OpLogicalOr, boolType, equalComponents(positions, 0u), equalComponents(positions, 1u));
+        const auto culled = result(spv::OpLogicalOr, boolType, nanCulled, result(spv::OpLogicalAnd, boolType, projectable, flat));
         const auto level = result(spv::OpSelect, floatType, culled, constant(floatType, 0), floatOne);
         const auto invocation = load(intType, invocationId);
         const auto first = result(spv::OpIEqual, boolType, invocation, intConstant(0));
@@ -143,14 +146,7 @@ public:
 
         auto cornerCount = uintConstant(0);
         for (const auto corner : edgeVertex) cornerCount = result(spv::OpIAdd, uintType, cornerCount, result(spv::OpSelect, uintType, corner, uintConstant(1), uintConstant(0)));
-        auto valid = result(spv::OpIEqual, boolType, cornerCount, uintConstant(1));
-        for (const auto position : positions) valid = result(spv::OpLogicalAnd, boolType, valid, isFinite(position));
-        const auto w = result(spv::OpCompositeExtract, floatType, positions[0], 3u);
-        valid = result(spv::OpLogicalAnd, boolType, valid, result(spv::OpFOrdGreaterThan, boolType, w, constant(floatType, 0)));
-        for (std::uint32_t i = 1; i < 3; ++i) {
-            const auto otherW = result(spv::OpCompositeExtract, floatType, positions[i], 3u);
-            valid = result(spv::OpLogicalAnd, boolType, valid, result(spv::OpFOrdEqual, boolType, w, otherW));
-        }
+        auto valid = result(spv::OpLogicalAnd, boolType, result(spv::OpIEqual, boolType, cornerCount, uintConstant(1)), projectable);
         const auto position3 = interpolate(positions[0], positions[1], positions[2], barycentric);
         valid = result(spv::OpLogicalAnd, boolType, valid, isFinite(position3));
         rejectInvalidRectangle(valid);
@@ -254,6 +250,20 @@ private:
             finite = component == 0 ? valid : result(spv::OpLogicalAnd, boolType, finite, valid);
         }
         return finite;
+    }
+
+    std::uint32_t equalComponents(const std::array<std::uint32_t, 3>& vectors, std::uint32_t component) {
+        const auto first = result(spv::OpCompositeExtract, floatType, vectors[0], component);
+        const auto second = result(spv::OpFOrdEqual, boolType, first, result(spv::OpCompositeExtract, floatType, vectors[1], component));
+        const auto third = result(spv::OpFOrdEqual, boolType, first, result(spv::OpCompositeExtract, floatType, vectors[2], component));
+        return result(spv::OpLogicalAnd, boolType, second, third);
+    }
+
+    std::uint32_t finiteWithEqualPositiveW(const std::array<std::uint32_t, 3>& positions) {
+        const auto w = result(spv::OpCompositeExtract, floatType, positions[0], 3u);
+        auto valid = result(spv::OpLogicalAnd, boolType, equalComponents(positions, 3u), result(spv::OpFOrdGreaterThan, boolType, w, constant(floatType, 0)));
+        for (const auto position : positions) valid = result(spv::OpLogicalAnd, boolType, valid, isFinite(position));
+        return valid;
     }
 
     void defineFault() {
@@ -601,15 +611,15 @@ RectListShaders BuildRectListShaders(const RecompileResult& vertex, const Recomp
     shaders.control.bdaAbiVersion = BdaAbi::Version;
     shaders.evaluation.spirv = evaluation.EmitEvaluation();
 #if ANYPS5_ENABLE_SPIRV_TOOLS
-    shaders.control.spirv = ValidateAndOptimizeSpirv(shaders.control.spirv, target.vulkanVersion, target.spirvVersion);
-    shaders.evaluation.spirv = ValidateAndOptimizeSpirv(shaders.evaluation.spirv, target.vulkanVersion, target.spirvVersion);
+    shaders.control.spirv = ValidateAndOptimizeSpirv(shaders.control.spirv.Words(), target.vulkanVersion, target.spirvVersion);
+    shaders.evaluation.spirv = ValidateAndOptimizeSpirv(shaders.evaluation.spirv.Words(), target.vulkanVersion, target.spirvVersion);
 #endif
     shaders.lastVertexControl = shaders.control;
     if (layer || std::any_of(parameters.begin(), parameters.end(), [](const Parameter& parameter) { return parameter.flat && !parameter.missing; })) {
         RectListEmitter lastVertexControl(parameters, emulation, spv::ExecutionModelTessellationControl, target.spirvVersion, faultBinding, clipDistances, layer);
         shaders.lastVertexControl.spirv = lastVertexControl.EmitControl(2u);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
-        shaders.lastVertexControl.spirv = ValidateAndOptimizeSpirv(shaders.lastVertexControl.spirv, target.vulkanVersion, target.spirvVersion);
+        shaders.lastVertexControl.spirv = ValidateAndOptimizeSpirv(shaders.lastVertexControl.spirv.Words(), target.vulkanVersion, target.spirvVersion);
 #endif
     }
     return shaders;

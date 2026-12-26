@@ -81,6 +81,17 @@ bool APS5_VABI JumpBufferRestoreMask_nid_no_patch(const unsigned char* buffer) {
 #define APS5_JUMP_ASM_CALL(name) "    call " name "@PLT\n"
 #endif
 
+#define APS5_JUMP_ASM_MERGE_MXCSR \
+    "    sub $8, %rsp\n" \
+    "    stmxcsr (%rsp)\n" \
+    "    mov 68(%rdi), %eax\n" \
+    "    and $-64, %eax\n" \
+    "    mov (%rsp), %edx\n" \
+    "    and $63, %edx\n" \
+    "    or %edx, %eax\n" \
+    "    mov %eax, (%rsp)\n" \
+    "    ldmxcsr (%rsp)\n"
+
 asm(".text\n"
     APS5_ASM_FUNCTION("setjmp_nid_postfix")
     "    push %rdi\n"
@@ -118,6 +129,7 @@ asm(".text\n"
 #endif
     "    mov %rbx, %rdi\n"
     "    mov %r12d, %esi\n"
+    APS5_JUMP_ASM_MERGE_MXCSR
     "    mov %esi, %eax\n"
     "    test %eax, %eax\n"
     "    jnz 1f\n"
@@ -130,7 +142,6 @@ asm(".text\n"
     "    mov 40(%rdi), %r13\n"
     "    mov 48(%rdi), %r14\n"
     "    mov 56(%rdi), %r15\n"
-    "    ldmxcsr 68(%rdi)\n"
     "    fldcw 64(%rdi)\n"
     "    jmp *0(%rdi)\n"
     "2:\n"
@@ -169,15 +180,7 @@ asm(".text\n"
     "    mov %rbx, %rdi\n"
     "    mov %r12d, %esi\n"
 #endif
-    "    sub $8, %rsp\n"
-    "    stmxcsr (%rsp)\n"
-    "    mov 68(%rdi), %eax\n"
-    "    and $-64, %eax\n"
-    "    mov (%rsp), %edx\n"
-    "    and $63, %edx\n"
-    "    or %edx, %eax\n"
-    "    mov %eax, (%rsp)\n"
-    "    ldmxcsr (%rsp)\n"
+    APS5_JUMP_ASM_MERGE_MXCSR
     "    mov %esi, %eax\n"
     "    test %eax, %eax\n"
     "    jnz 1f\n"
