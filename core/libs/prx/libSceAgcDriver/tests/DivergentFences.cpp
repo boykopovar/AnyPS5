@@ -24,6 +24,8 @@ constexpr std::uint32_t SmallLdsDwords = 512u;
 constexpr std::uint32_t FullLdsDwords = 8192u;
 constexpr std::uint32_t OversizedLdsDwords = 16384u;
 constexpr std::uint32_t Format16Uint = 11u;
+constexpr std::uint32_t LockFences = 2u;
+constexpr std::uint32_t ScratchReleaseFences = 2u;
 
 struct Program {
     const char* name;
@@ -32,29 +34,29 @@ struct Program {
     std::uint32_t subgroupSize = 32u;
     std::uint32_t ldsDwords = 0u;
     std::uint32_t scratchDwords = 0u;
-    bool locksDevice = false;
+    std::uint32_t fences = 0u;
     bool ordersAtomics = false;
     ShaderStage stage = ShaderStage::Compute;
 };
 
 const std::vector<Program>& Programs() {
     static const std::vector<Program> programs{
-        {"image_atomic_add on 16_UINT", {0x7e100280u, 0x7e120280u, 0x7e140300u, 0xf0442108u, 0x00020a08u, 0xbf8c3f70u, 0xbf810000u}, 32u, 32u, 0u, 0u, true},
-        {"image_atomic_add on 16_UINT in a pixel program", {0x7e100280u, 0x7e120280u, 0x7e140300u, 0xf0442108u, 0x00020a08u, 0xbf8c3f70u, 0xbf810000u}, 32u, 32u, 0u, 0u, true, false, ShaderStage::Fragment},
-        {"buffer_atomic_smax_x2", {0x34040083u, 0x7e060281u, 0x7e080280u, 0xe15c5000u, 0x80000302u, 0xbf8c3f70u, 0xbf810000u}, 32u, 32u, 0u, 0u, true},
-        {"ds_add_u64 gds", {0x7e020280u, 0x7e040281u, 0x7e060280u, 0xd9020000u, 0x00000201u, 0xbf8c0000u, 0xbf810000u}, 32u, 32u, 0u, 0u, true},
+        {"image_atomic_add on 16_UINT", {0x7e100280u, 0x7e120280u, 0x7e140300u, 0xf0442108u, 0x00020a08u, 0xbf8c3f70u, 0xbf810000u}, 32u, 32u, 0u, 0u, LockFences},
+        {"image_atomic_add on 16_UINT in a pixel program", {0x7e100280u, 0x7e120280u, 0x7e140300u, 0xf0442108u, 0x00020a08u, 0xbf8c3f70u, 0xbf810000u}, 32u, 32u, 0u, 0u, LockFences, false, ShaderStage::Fragment},
+        {"buffer_atomic_smax_x2", {0x34040083u, 0x7e060281u, 0x7e080280u, 0xe15c5000u, 0x80000302u, 0xbf8c3f70u, 0xbf810000u}, 32u, 32u, 0u, 0u, LockFences},
+        {"ds_add_u64 gds", {0x7e020280u, 0x7e040281u, 0x7e060280u, 0xd9020000u, 0x00000201u, 0xbf8c0000u, 0xbf810000u}, 32u, 32u, 0u, 0u, LockFences},
         {"buffer_atomic_add", {0x34040082u, 0x7e020281u, 0xe0c85000u, 0x80000102u, 0xbf8c3f70u, 0xbf810000u}},
-        {"ds_condxchg32_rtn_b64 wave32", {0x340e0085u, 0x7e160300u, 0x7e180300u, 0xd9f80000u, 0x0c000b07u, 0xbf8cc07fu, 0xbf8a0000u, 0xbf810000u}, 32u, 32u, SmallLdsDwords, 0u, false, true},
-        {"ds_condxchg32_rtn_b64 wave32 in 64 lanes", {0x340e0085u, 0x7e160300u, 0x7e180300u, 0xd9f80000u, 0x0c000b07u, 0xbf8cc07fu, 0xbf8a0000u, 0xbf810000u}, 32u, 64u, SmallLdsDwords, 0u, false, true},
-        {"ds_condxchg32_rtn_b64 wave64", {0x340e0085u, 0x7e160300u, 0x7e180300u, 0xd9f80000u, 0x0c000b07u, 0xbf8cc07fu, 0xbf8a0000u, 0xbf810000u}, 64u, 64u, SmallLdsDwords, 0u, false, true},
-        {"ds_condxchg32_rtn_b64 beyond the shared memory", {0x340e0085u, 0x7e160300u, 0x7e180300u, 0xd9f80000u, 0x0c000b07u, 0xbf8cc07fu, 0xbf8a0000u, 0xbf810000u}, 32u, 32u, OversizedLdsDwords, 0u, false, true},
-        {"ds_add_u64", {0x7e020280u, 0x7e040281u, 0x7e060280u, 0xd9000000u, 0x00000201u, 0xbf8cc07fu, 0xbf810000u}, 32u, 32u, SmallLdsDwords, 0u, false, true},
-        {"ds_add_u64 with its lock beyond the shared memory", {0x7e020280u, 0x7e040281u, 0x7e060280u, 0xd9000000u, 0x00000201u, 0xbf8cc07fu, 0xbf810000u}, 32u, 32u, FullLdsDwords, 0u, false, true},
+        {"ds_condxchg32_rtn_b64 wave32", {0x340e0085u, 0x7e160300u, 0x7e180300u, 0xd9f80000u, 0x0c000b07u, 0xbf8cc07fu, 0xbf8a0000u, 0xbf810000u}, 32u, 32u, SmallLdsDwords, 0u, 0u, true},
+        {"ds_condxchg32_rtn_b64 wave32 in 64 lanes", {0x340e0085u, 0x7e160300u, 0x7e180300u, 0xd9f80000u, 0x0c000b07u, 0xbf8cc07fu, 0xbf8a0000u, 0xbf810000u}, 32u, 64u, SmallLdsDwords, 0u, 0u, true},
+        {"ds_condxchg32_rtn_b64 wave64", {0x340e0085u, 0x7e160300u, 0x7e180300u, 0xd9f80000u, 0x0c000b07u, 0xbf8cc07fu, 0xbf8a0000u, 0xbf810000u}, 64u, 64u, SmallLdsDwords, 0u, 0u, true},
+        {"ds_condxchg32_rtn_b64 beyond the shared memory", {0x340e0085u, 0x7e160300u, 0x7e180300u, 0xd9f80000u, 0x0c000b07u, 0xbf8cc07fu, 0xbf8a0000u, 0xbf810000u}, 32u, 32u, OversizedLdsDwords, 0u, 0u, true},
+        {"ds_add_u64", {0x7e020280u, 0x7e040281u, 0x7e060280u, 0xd9000000u, 0x00000201u, 0xbf8cc07fu, 0xbf810000u}, 32u, 32u, SmallLdsDwords, 0u, 0u, true},
+        {"ds_add_u64 with its lock beyond the shared memory", {0x7e020280u, 0x7e040281u, 0x7e060280u, 0xd9000000u, 0x00000201u, 0xbf8cc07fu, 0xbf810000u}, 32u, 32u, FullLdsDwords, 0u, LockFences, true},
         {"ds_add_u32", {0x34040082u, 0xd8000400u, 0x00000102u, 0xbf8cc07fu, 0xbf810000u}, 32u, 32u, SmallLdsDwords},
         {"ds_add_u32 beyond the shared memory", {0x34040082u, 0xd8000400u, 0x00000102u, 0xbf8cc07fu, 0xbf810000u}, 32u, 32u, OversizedLdsDwords},
         {"ds_max_f32 beyond the shared memory", {0x34040082u, 0xd84c0400u, 0x00000102u, 0xbf8cc07fu, 0xbf810000u}, 32u, 32u, OversizedLdsDwords},
         {"ds_write_b16 beyond the shared memory", {0x34040082u, 0xd87c0400u, 0x00000102u, 0xbf8cc07fu, 0xbf810000u}, 32u, 32u, OversizedLdsDwords},
-        {"scratch pool", {0x7e020280u, 0xdc704000u, 0x007d0001u, 0xbf8c0070u, 0xdc304000u, 0x027d0001u, 0xbf8c0070u, 0xbf810000u}, 32u, 32u, 0u, 16u, false, true},
+        {"scratch pool", {0x7e020280u, 0xdc704000u, 0x007d0001u, 0xbf8c0070u, 0xdc304000u, 0x027d0001u, 0xbf8c0070u, 0xbf810000u}, 32u, 32u, 0u, 16u, ScratchReleaseFences, true},
     };
     return programs;
 }
@@ -152,6 +154,7 @@ struct Sites {
     std::uint32_t orderedAtomics = 0u;
     std::uint32_t fences = 0u;
     std::uint32_t standardLockFences = 0u;
+    std::uint32_t amdDeviceFences = 0u;
     std::string stopsWaves;
 };
 
@@ -168,6 +171,7 @@ Sites Inspect(std::span<const std::uint32_t> words) {
             ++sites.fences;
             if (scope == spv::ScopeDevice && semantics == LockFenceSemantics) ++sites.standardLockFences;
             if (!FenceKeepsWavesApart(scope, semantics)) describe(op, scope, semantics);
+            else if (scope == spv::ScopeDevice) ++sites.amdDeviceFences;
             return;
         }
         if (op < spv::OpAtomicLoad || op > spv::OpAtomicXor) return;
@@ -191,7 +195,8 @@ int main() {
         try {
             const auto standard = Inspect(Translate(program, false));
             Require(standard.atomics != 0u, "the program has no atomic");
-            Require((standard.standardLockFences != 0u) == program.locksDevice, "the device lock fences are " + std::to_string(standard.standardLockFences) + " without the AMD forms");
+            const auto standardFences = program.ordersAtomics ? 0u : program.fences;
+            Require(standard.standardLockFences == standardFences, "the device lock fences are " + std::to_string(standard.standardLockFences) + " without the AMD forms, not " + std::to_string(standardFences));
             Require((standard.orderedAtomics != 0u) == program.ordersAtomics, "the ordered atomics are " + std::to_string(standard.orderedAtomics) + " without the AMD forms");
             const auto amd = Inspect(Translate(program, true));
             if (program.stage == ShaderStage::Fragment) {
@@ -200,6 +205,7 @@ int main() {
             }
             Require(amd.atomics != 0u && amd.fences != 0u, "the program has no atomic or no fence with the AMD forms");
             Require(amd.stopsWaves.empty(), "with the AMD forms these compile to s_barrier:" + amd.stopsWaves);
+            Require(program.fences == 0u || amd.amdDeviceFences == program.fences, "the device fences are " + std::to_string(amd.amdDeviceFences) + " with the AMD forms, not " + std::to_string(program.fences));
         } catch (const std::exception& error) {
             failures += std::string(program.name) + ": " + error.what() + "\n";
         }
