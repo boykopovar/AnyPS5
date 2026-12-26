@@ -104,6 +104,62 @@ class BranchBatchFixture(BranchScanFixture):
         return result, json.loads(output.getvalue())
 
 
+class LiteralPathTests(unittest.TestCase):
+    def test_range_queries_use_literal_pathspecs(self):
+        path = "core/libs/prx/libExample/a*.cpp"
+        with patch.object(pr_overlap, "BASE_REF", "base"), patch.object(
+                pr_overlap, "git", return_value="@@ -2 +2 @@") as git:
+            pr_overlap.hunks({"tree": "head"}, path)
+        self.assertEqual(git.call_args.args[-1], f":(literal){path}")
+        with patch.object(pr_overlap, "merge_base", return_value="base"), patch.object(
+                pr_overlap, "git", return_value="") as git:
+            pr_overlap.body_exports(
+                {"ref": "head"}, {path}, {"core/libs/prx/libExample": {"sceExample": {"sceExample"}}})
+        self.assertEqual(git.call_args.args[-1], f":(literal){path}")
+
+    @unittest.skipIf(os.name == "nt", "Windows filenames cannot contain an asterisk")
+    def test_glob_filename_does_not_inherit_ranges_from_matching_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True).stdout
+
+            git("init", "-q")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            source = root / "core/libs/prx/libExample/a*.cpp"
+            other = root / "core/libs/prx/libExample/abc.cpp"
+            ordinary = root / "core/libs/prx/libExample/normal.cpp"
+            source.parent.mkdir(parents=True)
+            try:
+                source.write_text("int first = 0;\nint changed = 0;\n" + "\n" * 6 +
+                                  "int sceExample() {\n  return 0;\n}\n", encoding="utf-8")
+            except OSError as error:
+                self.skipTest(f"filesystem does not allow an asterisk in a filename: {error}")
+            other.write_text("\n" * 9 + "int other = 0;\n", encoding="utf-8")
+            ordinary.write_text("int ordinary = 0;\n", encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD").strip()
+            source.write_text("int first = 0;\nint changed = 1;\n" + "\n" * 6 +
+                              "int sceExample() {\n  return 0;\n}\n", encoding="utf-8")
+            other.write_text("\n" * 9 + "int other = 1;\n", encoding="utf-8")
+            ordinary.write_text("int ordinary = 1;\n", encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-qm", "changes")
+            head = git("rev-parse", "HEAD").strip()
+            source_path = source.relative_to(root).as_posix()
+            ordinary_path = ordinary.relative_to(root).as_posix()
+            with patch.object(pr_overlap, "BASE_REF", base):
+                self.assertEqual(pr_overlap.hunks({"tree": head}, source_path), [(2, 2)])
+                self.assertEqual(pr_overlap.hunks({"tree": head}, ordinary_path), [(1, 1)])
+            with patch.object(pr_overlap, "merge_base", return_value=base):
+                self.assertEqual(pr_overlap.body_exports(
+                    {"ref": head}, {source_path},
+                    {"core/libs/prx/libExample": {"sceExample": {"sceExample"}}}), set())
+
+
 class BranchScanTests(BranchBatchFixture):
     def test_batch_fails_closed_for_shared_base_conflict(self):
         old = run("rev-parse", "refs/pr/base")

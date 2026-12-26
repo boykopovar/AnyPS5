@@ -950,7 +950,7 @@ def scan_all(prs, jobs, *others, use_cache=True):
 
 
 def hunks(pr, path):
-    diff = git("diff", "-U0", "--no-color", BASE_REF, pr["tree"], "--", path)
+    diff = git("diff", "-U0", "--no-color", BASE_REF, pr["tree"], "--", f":(literal){path}")
     found = []
     for start, count in HUNK.findall(diff):
         start = max(int(start), 1)
@@ -1261,7 +1261,7 @@ def body_exports(pr, files, names):
     found = set()
     for path in paths:
         ranges = [(int(start), int(count or 1)) for start, count in HUNK.findall(
-            git("diff", "-U0", "--no-color", "--no-renames", base, pr["ref"], "--", path))]
+            git("diff", "-U0", "--no-color", "--no-renames", base, pr["ref"], "--", f":(literal){path}"))]
         if not ranges:
             continue
         source = git("show", f"{base}:{path}")
