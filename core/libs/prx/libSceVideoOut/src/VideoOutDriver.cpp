@@ -439,6 +439,12 @@ void FlipRequest::GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>& frameT
         if (replaced) return;
         require(reserved && !ready && !terminal && cfg->generation == generation, "invalid flip readiness transition");
         resolveFlipBuffer(*this, *cfg);
+        if (master == nullptr) {
+            const auto interval = static_cast<uint64_t>(flipRate + 1);
+            require(cfg->lastFlipVblank <= std::numeric_limits<uint64_t>::max() - interval, "flip interval overflow");
+            vblank = std::max(cfg->lastFlipVblank + interval, cfg->vblankStatus.count);
+            cfg->lastFlipVblank = vblank;
+        }
         readiness.Mark("locks_validate");
         queuedAt = AgcDriver::FrameTiming::Clock::now();
         queue->requests.push_back(shared_from_this());
@@ -850,18 +856,14 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
             std::fprintf(stderr, "[videoout] display no longer supports 119.88 Hz; fell back to 59.94 Hz\n");
         }
         require(req.ready && !req.terminal && req.generation == req.cfg->generation, "stale or incomplete flip request");
-        const auto interval = static_cast<uint64_t>(req.flipRate + 1);
-        require(req.cfg->lastFlipVblank <= std::numeric_limits<uint64_t>::max() - interval, "flip interval overflow");
-        const auto target = req.cfg->lastFlipVblank + interval;
         timing.Mark("validate");
-        req.cfg->vblankCond.wait(lock, req.cfg->shutdownToken, [&] { return req.cfg->vblankStatus.count >= target || req.cfg->failure || req.cfg->closing; });
+        req.cfg->vblankCond.wait(lock, req.cfg->shutdownToken, [&] { return req.cfg->vblankStatus.count >= req.vblank || req.cfg->failure || req.cfg->closing; });
         timing.Mark("vblank_wait");
         req.cfg->CheckAlive();
         if (req.cfg->Closed()) {
             req.ReleaseLocked();
             return;
         }
-        req.cfg->lastFlipVblank = req.cfg->vblankStatus.count;
     }
     require(req.width != 0 && req.height != 0 && req.width <= static_cast<uint32_t>(std::numeric_limits<int>::max()) && req.height <= static_cast<uint32_t>(std::numeric_limits<int>::max()), "invalid window dimensions");
     if (req.cfg->busType == VIDEO_OUT_BUS_TYPE_OVERLAY) {
