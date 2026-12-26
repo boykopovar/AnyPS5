@@ -3001,5 +3001,25 @@ class NativeAuxiliaryRuntimesTests(unittest.TestCase):
             self.runtimes("plan9")
 
 
+class StalePrxInventoryTests(unittest.TestCase):
+    def test_lists_only_unexpected_prx_files_and_keeps_sanitizer_exclusion_separate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            libraries = []
+            for name in ("libExpected.prx", "libOld.prx", "libSceAddressSanitizer.prx", "libOlder.prx"):
+                path = root / name
+                path.write_bytes(b"prx")
+                libraries.append(path)
+            self.assertEqual(package_release.stale_prx_files(
+                libraries, {"libExpected.prx"}, {"libSceAddressSanitizer.prx"}),
+                ["libOld.prx", "libOlder.prx"])
+
+    def test_empty_stale_inventory_is_reported_as_empty(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "libExpected.prx"
+            path.write_bytes(b"prx")
+            self.assertEqual(package_release.stale_prx_files([path], {path.name}), [])
+
+
 if __name__ == "__main__":
     unittest.main()
