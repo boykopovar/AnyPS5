@@ -562,6 +562,33 @@ void CheckOutputRejectedBeforeAllocation() {
     Require(WIFEXITED(status), "the output refusal must stay inside the export");
     Require(WEXITSTATUS(status) == 0, "an unwritable output must be refused before the input frame vector is allocated");
 }
+
+void CheckDelayQueryUnderProbeFailure() {
+    SetProsperoSdkVersion(0x04FFFFFFu);
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    Require(child >= 0, "fork must succeed");
+    if (child == 0) {
+        struct rlimit limit {};
+        if (getrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(20);
+        constexpr rlim_t Ceiling = 64;
+        if (limit.rlim_cur > Ceiling) {
+            limit.rlim_cur = Ceiling;
+            if (setrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(21);
+        }
+        for (;;) {
+            const int fd = open("/dev/null", O_RDONLY);
+            if (fd < 0) break;
+        }
+        if (errno != EMFILE) _exit(22);
+        if (sceSrcUtilityGetDelaySamples(22050, 44100) < 0) _exit(23);
+        _exit(0);
+    }
+    int status = 0;
+    Require(waitpid(child, &status, 0) == child, "the child must finish");
+    Require(WIFEXITED(status), "the delay query under probe failure must stay inside the export");
+    Require(WEXITSTATUS(status) == 0, "a valid rate-only query must return a delay when the probe cannot read the host map");
+}
 #endif
 
 }
@@ -617,6 +644,9 @@ int main() {
         std::fprintf(stderr, "the process parameters fixture could not be installed\n");
         return 2;
     }
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_LEAK__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+    CheckDelayQueryUnderProbeFailure();
+#endif
     CheckDelaySamples();
     CheckHandleSize();
     CheckPriority();
