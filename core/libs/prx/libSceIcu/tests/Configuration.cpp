@@ -2,6 +2,7 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "unicode/putil.h"
+#include <atomic>
 #include <cstddef>
 #include <array>
 #include <cstdint>
@@ -284,6 +285,63 @@ void GuestPointers() {
     u_setDataDirectory_nid_postfix(nullptr);
 }
 
+std::array<int, 16> calls;
+std::size_t nextCall;
+std::atomic<int> concurrentCalls{};
+
+template<int Id>
+std::int8_t APS5_VABI RecordCleanup() {
+    Require(nextCall < calls.size());
+    calls[nextCall++] = Id;
+    return Id % 2;
+}
+
+std::int8_t APS5_VABI RegisterDuringCleanup() {
+    Require(std::string(u_getDataDirectory_nid_postfix()) == "/app0/cleanup");
+    ucln_registerCleanup_nid_postfix(1, RecordCleanup<11>);
+    ucln_registerCleanup_nid_postfix(5, RecordCleanup<15>);
+    return RecordCleanup<1>();
+}
+
+std::int8_t APS5_VABI CountCleanup() {
+    ++concurrentCalls;
+    return 0;
+}
+
+void LibraryCleanup() {
+    u_cleanup_nid_postfix();
+    ucln_registerCleanup_nid_postfix(7, RecordCleanup<2>);
+    ucln_registerCleanup_nid_postfix(7, RecordCleanup<7>);
+    ucln_registerCleanup_nid_postfix(0, RecordCleanup<0>);
+    ucln_registerCleanup_nid_postfix(2, RecordCleanup<2>);
+    ucln_cleanupOne_nid_postfix(2);
+    ucln_cleanupOne_nid_postfix(2);
+    Require(nextCall == 1 && calls[0] == 2);
+    ucln_registerCleanup_nid_postfix(3, RecordCleanup<3>);
+    ucln_registerCleanup_nid_postfix(3, nullptr);
+    ucln_registerCleanup_nid_postfix(5, RecordCleanup<5>);
+    ucln_registerCleanup_nid_postfix(1, RegisterDuringCleanup);
+    ucln_registerCleanup_nid_postfix(-1, RecordCleanup<9>);
+    ucln_registerCleanup_nid_postfix(8, RecordCleanup<9>);
+    u_setDataDirectory_nid_postfix("/app0/cleanup");
+    u_cleanup_nid_postfix();
+    Require(nextCall == 5 && calls[1] == 0 && calls[2] == 1 && calls[3] == 15 && calls[4] == 7);
+    Require(std::string(u_getDataDirectory_nid_postfix()).empty());
+    u_cleanup_nid_postfix();
+    Require(nextCall == 5);
+    RequireThrows([] { ucln_cleanupOne_nid_postfix(-1); });
+    RequireThrows([] { ucln_cleanupOne_nid_postfix(8); });
+
+    ucln_registerCleanup_nid_postfix(4, CountCleanup);
+    std::array<std::thread, 8> threads;
+    for (auto& worker : threads) worker = std::thread([] { ucln_cleanupOne_nid_postfix(4); });
+    for (auto& worker : threads) worker.join();
+    Require(concurrentCalls == 1);
+    ucln_registerCleanup_nid_postfix(4, CountCleanup);
+    u_cleanup_nid_postfix();
+    Require(concurrentCalls == 2);
+}
+
 void Cleanup() {
     std::int32_t status = 0;
     u_cleanup_nid_postfix();
@@ -478,6 +536,7 @@ int main() {
     DataDirectory();
     TimeZoneDirectory();
     GuestPointers();
+    LibraryCleanup();
     Cleanup();
     std::puts("ICU configuration tests passed");
 }
