@@ -1,5 +1,7 @@
 import contextlib
 import io
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -8,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import debt_fold
+from check_conventions import Check
 
 DEBT = "docs/dev/debt/libSceExample.md"
 LINK = "../../../core/libs/prx/libSceExample/Export.cpp"
@@ -625,6 +628,104 @@ class FindTests(unittest.TestCase):
     def test_find_refuses_a_target_matching_no_entry(self):
         with self.assertRaisesRegex(debt_fold.FoldError, "matches 0 entries"):
             debt_fold.find(debt_fold.spans(BASE_TEXT)[0], self.operation("sceMissing"))
+
+
+class StaleTests(unittest.TestCase):
+    FRAGMENT = "docs/dev/debt/changes/a.md"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name) / "repo"
+        self.root.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "core.autocrlf", "false")
+        self.commit(DEBT, BASE)
+        self.commit(self.FRAGMENT, f"# libSceExample\n\n## change [sceExampleA]\n\n- [sceExampleA]({LINK}) (libSceExample) - returns 0, measured\n")
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", *args],
+                              cwd=cwd or self.root, capture_output=True, check=True, encoding="utf-8").stdout.strip()
+
+    def commit(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+        self.git("add", ".")
+        self.git("commit", "-qm", f"docs: change {name}")
+
+    def change_entry(self, name="sceExampleA"):
+        self.commit(DEBT, (self.root / DEBT).read_text(encoding="utf-8").replace(f"[{name}]({LINK}) (libSceExample) - ", f"[{name}]({LINK}) (libSceExample) - now "))
+
+    def change_fragment(self):
+        self.commit(self.FRAGMENT, (self.root / self.FRAGMENT).read_text(encoding="utf-8").replace("measured", "now measured"))
+
+    def run_fold(self, *args, root=None):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = debt_fold.main(["--root", str(root or self.root), *args])
+        self.assertEqual((code, stdout.getvalue()), (0, ""))
+        return stderr.getvalue()
+
+    def test_warns_when_the_branch_changes_an_entry_a_pending_fragment_replaces(self):
+        self.git("checkout", "-qb", "branch")
+        self.change_entry()
+        for args in (("--check", "--base", "main"), ("--stale",)):
+            with self.subTest(args=args):
+                error = self.run_fold(*args)
+                self.assertIn(f"{self.FRAGMENT}:3: warning: the entry in {DEBT} changed in {self.git('rev-parse', 'HEAD')[:12]}", error)
+                self.assertEqual(error.count("warning"), 1)
+
+    def test_conventions_check_reports_the_same_warning(self):
+        self.git("checkout", "-qb", "branch")
+        self.change_entry()
+        previous = Path.cwd()
+        try:
+            os.chdir(self.root)
+            check = Check("main", "HEAD")
+            check.debt_fragments()
+        finally:
+            os.chdir(previous)
+        self.assertEqual([finding[:3] for finding in check.findings], [("debt-stale", self.FRAGMENT, 3)])
+
+    def test_changing_the_fragment_afterwards_clears_the_warning(self):
+        self.change_entry()
+        self.assertIn("warning", self.run_fold("--stale"))
+        self.change_fragment()
+        self.assertEqual(self.run_fold("--stale"), "")
+
+    def test_a_branch_that_changes_both_is_not_warned_in_either_order(self):
+        self.git("checkout", "-qb", "branch")
+        self.change_fragment()
+        self.change_entry()
+        self.assertEqual(self.run_fold("--check", "--base", "main"), "")
+
+    def test_warns_when_the_base_changed_the_entry_while_the_branch_changed_the_fragment(self):
+        self.git("checkout", "-qb", "branch")
+        self.change_fragment()
+        self.git("checkout", "-q", "main")
+        self.change_entry()
+        self.git("checkout", "-q", "branch")
+        self.assertIn(f"{self.FRAGMENT}:3: warning", self.run_fold("--check", "--base", "main"))
+
+    def test_check_leaves_out_entries_the_branch_does_not_concern(self):
+        self.change_entry()
+        self.git("checkout", "-qb", "branch")
+        self.change_entry("sceExampleB")
+        self.assertEqual(self.run_fold("--check", "--base", "main"), "")
+        self.assertIn("warning", self.run_fold("--stale"))
+
+    def test_says_so_and_passes_without_enough_history(self):
+        self.change_entry()
+        shallow = self.root.parent / "shallow"
+        self.git("clone", "-q", "--depth", "1", self.root.as_uri(), str(shallow))
+        self.assertIn("did not check for stale fragments: the clone is shallow", self.run_fold("--stale", root=shallow))
+        self.git("checkout", "-qb", "branch", "HEAD~1")
+        self.commit(DEBT, BASE.replace("returns 0\n", "returns 1\n"))
+        self.assertIn("does not merge cleanly", self.run_fold("--check", "--base", "main"))
+        (self.root / ".git").rename(self.root / "moved")
+        with patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(self.root.parent)}):
+            self.assertIn("did not check for stale fragments", self.run_fold("--check"))
 
 
 if __name__ == "__main__":
