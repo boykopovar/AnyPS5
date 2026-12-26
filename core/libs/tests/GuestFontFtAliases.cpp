@@ -19,6 +19,7 @@ void Check(bool value, int line) {
 
 constexpr int InvalidParameter = static_cast<int>(0x80460002u);
 constexpr int NotInitialized = static_cast<int>(0x80460020u);
+constexpr int NoSupportFontSet = static_cast<int>(0x80460031u);
 constexpr int NoSpace = static_cast<int>(0x8046005cu);
 
 std::uint64_t Field(const unsigned char* table, std::size_t offset) {
@@ -41,6 +42,24 @@ bool Throws(Call call) {
         return true;
     }
     return false;
+}
+
+const char* FindFtAlias(const unsigned char* table, const char* name) {
+    std::uint16_t magic = 0;
+    std::memcpy(&magic, table, sizeof(magic));
+    if (magic != 0x1fa0) return nullptr;
+    std::uint32_t count = 0;
+    std::memcpy(&count, table + 4, sizeof(count));
+    std::uint64_t top = 0;
+    std::memcpy(&top, table + 8, sizeof(top));
+    for (std::uint32_t index = 0; index != count; ++index) {
+        std::uint64_t aliasAddress = 0;
+        std::uint64_t pathAddress = 0;
+        std::memcpy(&aliasAddress, reinterpret_cast<const unsigned char*>(top) + static_cast<std::uint64_t>(index) * 16, sizeof(aliasAddress));
+        std::memcpy(&pathAddress, reinterpret_cast<const unsigned char*>(top) + static_cast<std::uint64_t>(index) * 16 + 8, sizeof(pathAddress));
+        if (std::strcmp(reinterpret_cast<const char*>(aliasAddress), name) == 0) return reinterpret_cast<const char*>(pathAddress);
+    }
+    return nullptr;
 }
 
 }
@@ -71,7 +90,7 @@ int main() {
     Require(sceFontFtSetAliasPath("", "/c") == 0 && Count(table) == 2);
     Require(Field(table, 0x2000) == base + 0x2f && Field(table, 0x2008) == base + 0x30 && Field(table, 0x10) == base + 0x33);
 
-    Require(Throws([] { sceFontFtSetAliasFont("mono", 3); }));
+    Require(sceFontFtSetAliasFont("mono", 3) == NoSupportFontSet);
     Require(std::memcmp(table + 0x33, "mono", 5) == 0 && Count(table) == 2);
 
     const std::string longPath(0x2100, 'p');
@@ -97,6 +116,15 @@ int main() {
     Require(sceFontFtTermAliases(&handle) == 0 && !handle);
     for (std::size_t offset = 0; offset < 0x2020; ++offset) Require(table[offset] == 0);
     Require(sceFontFtSetAliasPath("serif", "/a") == NotInitialized);
+    handle = reinterpret_cast<FontFtAliases*>(std::uintptr_t{0x10});
+    Require(sceFontFtInitAliases(&handle) == 0 && handle);
+    Require(sceFontFtSetAliasFont("m2", 0x18070043u) == 0);
+    Require(std::memcmp(table + 0x23, "/:dev_font:/SST-EU-ROMAN-L.OTF", 30) == 0 && Count(table) == 1);
+    Require(std::strcmp(FindFtAlias(table, "m2"), "/:dev_font:/SST-EU-ROMAN-L.OTF") == 0);
+    Require(FindFtAlias(table, "nope") == nullptr);
+    Require(sceFontFtSetAliasPath("m2", "/late.ttf") == 0);
+    Require(std::strcmp(FindFtAlias(table, "m2"), "/late.ttf") == 0 && Count(table) == 2);
+    Require(sceFontFtTermAliases(&handle) == 0 && !handle);
     std::puts("GuestFontFtAliases passed");
     return 0;
 }
