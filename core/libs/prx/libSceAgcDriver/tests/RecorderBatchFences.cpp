@@ -107,6 +107,7 @@ struct MockDevice {
     VkResult waiterResult = VK_TIMEOUT;
     std::map<std::pair<VkQueryPool, std::uint32_t>, unsigned> queryWrites;
     std::uint64_t queryRewrites = 0;
+    bool failEndStamp = false;
     std::function<void()> beforeWaiterResult;
     bool lateHandlers = false;
     std::map<VkQueryPool, VkCommandBuffer> poolWriters;
@@ -350,6 +351,7 @@ VKAPI_ATTR void VKAPI_CALL mockCmdResetQueryPool(VkCommandBuffer, VkQueryPool po
 
 VKAPI_ATTR void VKAPI_CALL mockCmdWriteTimestamp(VkCommandBuffer commands, VkPipelineStageFlagBits, VkQueryPool pool, std::uint32_t query) {
     std::lock_guard lock(mockLock);
+    if (query % 2 == 1 && std::exchange(mock.failEndStamp, false)) throw std::runtime_error("injected end stamp failure");
     mock.poolWriters[pool] = commands;
     if (++mock.queryWrites[{pool, query}] > 1) ++mock.queryRewrites;
 }
@@ -1305,6 +1307,25 @@ void UnlockedWaitSeesSkippedBatch(Mode mode, VkResult result, bool later) {
     Expect(mode, finisherError.find(code) != std::string::npos, what + ": the finishing thread reported: " + finisherError);
     if (later) Expect(mode, waitError.empty() && completions[0] == 1, what + ": the sync whose own batch completed reported: " + waitError);
     else Expect(mode, waitError.find(code) != std::string::npos && completions[0] == 0, what + ": the sync reported: " + waitError);
+}
+
+void EndStampFailure(Mode mode) {
+    const std::string what = "a submit whose batch end stamp failed";
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    unsigned completed = 0;
+    {
+        const auto recorder = Make(mode);
+        Batch(*recorder, 0);
+        recorder->OnComplete([&completed] { ++completed; });
+        mock.failEndStamp = true;
+        const auto error = ErrorOf([&] { Batch(*recorder, 1); });
+        Expect(mode, error == "injected end stamp failure", what + " reported: " + error);
+        Expect(mode, recorder->InFlightBatches() == 1 && recorder->Recording(), what + " left " + Count(recorder->InFlightBatches()) + " batches in flight, not one, or closed the open batch");
+        recorder->Sync();
+        Expect(mode, recorder->Idle() && recorder->Submissions() == 2 && completed == 1, what + ": the sync after it did not submit and complete the batch once");
+    }
+    ExpectNoLeaks(mode);
 }
 
 void QueryLossAfterWait(Mode mode) {
@@ -2413,6 +2434,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
         Recorder::RequestBatchStamps();
         for (const auto mode : Modes) {
             SubmitDrainFailure(mode);
+            EndStampFailure(mode);
             QueryLossAfterWait(mode);
         }
 #ifdef _WIN32

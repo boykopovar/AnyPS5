@@ -6143,10 +6143,7 @@ void Recorder::Submit() {
         for (const auto& [begin, end] : notedReads(*open)) open->readGeneration = std::max(open->readGeneration, GuestMemory::CollectWrites(begin, end - begin));
     }
     const std::uint64_t completedThrough = CompletedThrough();
-    inFlight.emplace_back();
-    EndGpuTiming(open->batchTiming);
-    auto batch = std::move(open);
-    setWriteOnlyHazards(false);
+    std::unique_ptr<Batch> batch;
     struct DiscardUnsubmitted {
         Recorder& recorder;
         std::unique_ptr<Batch>& batch;
@@ -6155,12 +6152,16 @@ void Recorder::Submit() {
             if (batch != nullptr && !batch->submitted) recorder.discard(std::move(batch));
         }
     } discardUnsubmitted{*this, batch};
+    inFlight.emplace_back();
     struct ReleaseUnfilledSlot {
         std::deque<std::unique_ptr<Batch>>* inFlight;
         ~ReleaseUnfilledSlot() {
             if (inFlight != nullptr) inFlight->pop_back();
         }
     } releaseUnfilledSlot{&inFlight};
+    EndGpuTiming(open->batchTiming);
+    batch = std::move(open);
+    setWriteOnlyHazards(false);
     Check(function(endCommandBuffer, "vkEndCommandBuffer")(batch->commands), "vkEndCommandBuffer recorder");
     if (injectedSubmitFailures.load(std::memory_order_relaxed) != 0 && injectedSubmitFailures.fetch_sub(1, std::memory_order_relaxed) != 0) throw std::runtime_error("vkQueueSubmit recorder: injected failure");
     VkSubmitInfo submission{VK_STRUCTURE_TYPE_SUBMIT_INFO};
