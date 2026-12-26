@@ -93,7 +93,8 @@ def check_cache_lifecycle(tool, fixture, work):
     result = run([tool, journal, success_root, "0", "1", "1"], work, env=env)
     result.check_returncode()
     summary, = (json.loads(line) for line in result.stdout.splitlines() if line.startswith('{"ok":'))
-    require(summary["ok"] is True and summary["compute"] == 1 and summary["graphics"] == 0,
+    require(summary["ok"] is True and summary["compute"] == 1 and summary["graphics"] == 0
+            and summary["memory_refused"] == 0,
             f"expected one replayed compute pipeline, got {summary}")
     require(summary["loaded_recipes"] == 1 and summary["loaded_modules"] == 1,
             f"expected one recipe and its shader module, got {summary}")
