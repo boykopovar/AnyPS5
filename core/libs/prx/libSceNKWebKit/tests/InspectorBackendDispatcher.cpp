@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/tests/InspectorTestSupport.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <array>
 #include <memory>
@@ -237,6 +238,39 @@ void TestParser() {
     RequireText(session.TakeMessage(), NotJson);
 }
 
+void TestProgramVersions() {
+    struct IdCase {
+        const char* text;
+        const char* wide;
+        const char* wideReply;
+        const char* narrow;
+    };
+    const IdCase cases[] = {
+        {"7", "7", "7", "7"},
+        {"-2147483648", "-2147483648", "-2147483648", "-2147483648"},
+        {"2147483648", "2147483648", "-2147483648", "-2147483648"},
+        {"-2147483649", "-2147483649", "2147483647", "-2147483648"},
+        {"4294967301.9", "4294967301", "5", "-2147483648"},
+        {"1e19", "-9223372036854775808", "0", "-2147483648"},
+    };
+    for (const std::uint32_t version : {0U, 0x02300000U, 0x03000000U, 0x04000000U, 0x05000000U, 0x05ffffffU, 0x06000000U, 0x08ffffffU, 0x09000000U, 0x13400000U}) {
+        ProgramSdkVersion::Set(version);
+        const bool isWide = version && version < 0x06000000;
+        Session session;
+        Recorder recorder(session, "Fake");
+        for (const IdCase& entry : cases) {
+            context = std::string(entry.text) + " for SDK version " + std::to_string(version >> 24);
+            const std::string reply = isWide ? entry.wideReply : entry.narrow;
+            const std::string message = "{\"id\":" + std::string(entry.text);
+            RequireText(session.Dispatch(message + "}"), NoMethod(reply));
+            RequireText(session.Dispatch(message + ",\"method\":\"Fake.one\"}"), ErrorResponse({{-32000, "server"}}, reply));
+            RequireText(recorder.TakeCalls(), std::string(isWide ? entry.wide : entry.narrow) + " one 2");
+        }
+        RequireText(session.Dispatch("{\"id\":\"7\"}"), BadId);
+    }
+    ProgramSdkVersion::Set(0);
+}
+
 void TestNestedDispatch() {
     context = "nested";
     Session session;
@@ -473,9 +507,11 @@ void TestNullObjects() {
 }  // namespace
 
 int main() {
+    ProgramSdkVersion::Set(0);
     RunTests({
         &TestDispatch,
         &TestParser,
+        &TestProgramVersions,
         &TestNestedDispatch,
         &TestLastReference,
         &TestErrors,

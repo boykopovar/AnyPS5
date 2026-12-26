@@ -30,6 +30,7 @@
 #include "prx/libSceNKWebKit/include/InspectorFrontendRouterExports.hpp"
 #include "prx/libSceNKWebKit/include/JsonExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/WtfHashTable.hpp"
 #include "prx/libSceNKWebKit/src/WtfJsonAccess.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringKey.hpp"
@@ -174,7 +175,7 @@ std::optional<DomainAndMethod> SplitMethod(const String& text) {
     return DomainAndMethod{NKWebKit::WtfAbi::SubstringSharingImpl(text, 0, separator), NKWebKit::WtfAbi::SubstringSharingImpl(text, separator + 1, view.length - separator - 1)};
 }
 
-void DispatchToDomain(BackendDispatcher& dispatcher, int requestId, Ref<Object>&& message) {
+void DispatchToDomain(BackendDispatcher& dispatcher, std::int64_t requestId, Ref<Object>&& message) {
     const ScopedRequestId scope(dispatcher.currentRequestId, {requestId, true});
     const RefPtr<Value> method = NKWebKit::JsonAbi::GetValue(*message, MakeString({"method"}));
     if (!method) return Reject(dispatcher, ProtocolErrorCode::InvalidRequest, MakeString({"'method' property wasn't found"}));
@@ -191,9 +192,16 @@ void DispatchToDomain(BackendDispatcher& dispatcher, int requestId, Ref<Object>&
     if (dispatcher.errorCount) SendPendingErrors(dispatcher);
 }
 
+std::optional<std::int64_t> RequestId(const Value& id) {
+    double number;
+    if (!_ZNK3WTF8JSONImpl5Value8asDoubleERd(&id, number)) return std::nullopt;
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610) return static_cast<std::int64_t>(number);
+    return static_cast<int>(number);
+}
+
 void Dispatch(BackendDispatcher& dispatcher, const String& text) {
     const BackendDispatcherRef protect(dispatcher);
-    int requestId = 0;
+    std::optional<std::int64_t> requestId;
     RefPtr<Object> message;
     {
         const ScopedRequestId scope(dispatcher.currentRequestId, {0, false});
@@ -203,10 +211,10 @@ void Dispatch(BackendDispatcher& dispatcher, const String& text) {
         if (!message) return Reject(dispatcher, ProtocolErrorCode::InvalidRequest, MakeString({"Message must be a JSONified object"}));
         const RefPtr<Value> id = NKWebKit::JsonAbi::GetValue(*message, MakeString({"id"}));
         if (!id) return Reject(dispatcher, ProtocolErrorCode::InvalidRequest, MakeString({"'id' property was not found"}));
-        if (!_ZNK3WTF8JSONImpl5Value9asIntegerERi(id.Get(), requestId))
-            return Reject(dispatcher, ProtocolErrorCode::InvalidRequest, MakeString({"The type of 'id' property must be integer"}));
+        requestId = RequestId(*id);
+        if (!requestId) return Reject(dispatcher, ProtocolErrorCode::InvalidRequest, MakeString({"The type of 'id' property must be integer"}));
     }
-    DispatchToDomain(dispatcher, requestId, Ref<Object>::Adopt(message.Leak()));
+    DispatchToDomain(dispatcher, *requestId, Ref<Object>::Adopt(message.Leak()));
 }
 
 void Destroy(BackendDispatcher& dispatcher) {
