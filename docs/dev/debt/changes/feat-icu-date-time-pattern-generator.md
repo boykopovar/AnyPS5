@@ -1,0 +1,5 @@
+# libSceIcu
+
+## change [ICU date-time pattern generator exports]
+
+- [ICU date-time pattern generator exports](../../../core/libs/prx/libSceIcu/DateTimePatternGenerator.cpp) run on vendored ICU 78.1, the version firmware 13.42's module [reports](https://github.com/boykopovar/AnyPS5/pull/11013#issuecomment-6401310351); older firmware such as 3.20 had ICU 65 to 68, whose patterns can differ. The bundled locales hold no patterns, so `udatpg_open` returns `U_INVALID_FORMAT_ERROR` unless the guest registers `icudt78l` before any ICU data use; a bundled locale missing from that package gets root patterns. `udatpg_getSkeleton` faults if an explicit length passes mapped memory, even past the 50 tokens ICU reads. Foreign handles, closed handles until their address is reused, and out-of-range fields throw `NotImplemented_nid_no_patch`; a null `UErrorCode`, inaccessible memory and a null generator in pattern and field name queries fault. Unverified on a console. Closes when: output is compared with the console.

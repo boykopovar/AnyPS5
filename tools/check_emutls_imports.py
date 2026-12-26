@@ -165,7 +165,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         objdump = find_objdump(args.objdump)
-        importers = {module.name: dll for module in pe_modules(args.directory) if (dll := module_imports(module, objdump))}
+        modules = pe_modules(args.directory)
+        importers = {module.name: dll for module in modules if (dll := module_imports(module, objdump))}
     except (OSError, RuntimeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
@@ -173,7 +174,7 @@ def main(argv=None):
         write_stdout("ALLOWED = {\n" + "".join(f'    "{name}",\n' for name in sorted(importers)) + "}\n")
         return 0
     new = sorted(set(importers) - ALLOWED)
-    stale = sorted(ALLOWED - set(importers))
+    stale = sorted(ALLOWED & {module.name for module in modules} - set(importers))
     for name in new:
         print(f"{name} imports {SYMBOL} from {importers[name]}", file=sys.stderr)
     if stale:

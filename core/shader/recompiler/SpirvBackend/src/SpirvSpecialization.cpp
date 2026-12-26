@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace ShaderRecompiler {
@@ -1324,8 +1325,98 @@ private:
 
 }
 
+std::vector<std::uint32_t> StripUnusedInt64(std::span<const std::uint32_t> words) {
+    if (words.size() < 5u || words[0] != spv::MagicNumber) return std::vector<std::uint32_t>(words.begin(), words.end());
+    struct Instruction {
+        std::size_t offset;
+        std::size_t length;
+        std::uint32_t opcode;
+    };
+    std::vector<Instruction> instructions;
+    std::vector<std::uint32_t> types;
+    for (std::size_t offset = 5u; offset < words.size();) {
+        const auto length = static_cast<std::size_t>(words[offset] >> spv::WordCountShift);
+        if (length == 0u || length > words.size() - offset) return std::vector<std::uint32_t>(words.begin(), words.end());
+        const auto opcode = words[offset] & spv::OpCodeMask;
+        instructions.push_back({offset, length, opcode});
+        if (opcode == spv::OpTypeInt && length >= 4u && words[offset + 2u] == 64u) types.push_back(words[offset + 1u]);
+        offset += length;
+    }
+    if (types.empty()) return std::vector<std::uint32_t>(words.begin(), words.end());
+    bool signedType = false;
+    for (const auto& instruction : instructions) {
+        if (instruction.opcode == spv::OpTypeInt && instruction.length >= 4u && words[instruction.offset + 2u] == 64u && words[instruction.offset + 3u] == 1u) signedType = true;
+    }
+    if (!signedType) return std::vector<std::uint32_t>(words.begin(), words.end());
+    const auto isType = [&](std::uint32_t id) { return std::find(types.begin(), types.end(), id) != types.end(); };
+    const auto attached = [](std::uint32_t opcode) {
+        return opcode == spv::OpName || opcode == spv::OpMemberName || opcode == spv::OpDecorate || opcode == spv::OpMemberDecorate || opcode == spv::OpDecorateId || opcode == spv::OpDecorateString || opcode == spv::OpGroupDecorate || opcode == spv::OpGroupMemberDecorate;
+    };
+    IdOnlyExtInstImports extInstImports;
+    for (const auto& instruction : instructions) {
+        if (instruction.opcode == spv::OpExtInstImport) extInstImports.Add(std::span<const std::uint32_t>(words.data() + instruction.offset, instruction.length));
+    }
+    const auto wideConstant = [&](const Instruction& instruction) { return instruction.opcode == spv::OpConstant && instruction.length == 5u && isType(words[instruction.offset + 1u]); };
+    std::unordered_set<std::uint32_t> constantIds;
+    for (const auto& instruction : instructions) {
+        if (wideConstant(instruction)) constantIds.insert(words[instruction.offset + 2u]);
+    }
+    std::vector<std::uint32_t> used;
+    std::unordered_set<std::uint32_t> usedConstants;
+    for (const auto& instruction : instructions) {
+        if (instruction.opcode == spv::OpTypeInt && instruction.length >= 4u && words[instruction.offset + 2u] == 64u) continue;
+        if (wideConstant(instruction)) continue;
+        if (instruction.opcode == spv::OpDecorateId || instruction.opcode == spv::OpGroupDecorate || instruction.opcode == spv::OpGroupMemberDecorate) {
+            for (std::size_t index = 2u; index < instruction.length; ++index) {
+                if (constantIds.contains(words[instruction.offset + index])) usedConstants.insert(words[instruction.offset + index]);
+            }
+        }
+        if (attached(instruction.opcode)) continue;
+        const auto operands = std::span<const std::uint32_t>(words.data() + instruction.offset, instruction.length);
+        bool hasResult = false;
+        bool hasType = false;
+        spv::HasResultAndType(static_cast<spv::Op>(instruction.opcode), &hasResult, &hasType);
+        const auto resultIndex = hasResult ? (hasType ? 2u : 1u) : 0u;
+        const auto mark = [&](std::size_t index) {
+            if (index == resultIndex) return;
+            if (isType(operands[index])) used.push_back(operands[index]);
+            if (constantIds.contains(operands[index])) usedConstants.insert(operands[index]);
+        };
+        if (hasType && instruction.length >= 2u) mark(1u);
+        if (!VisitIdOperands(operands, 1u, extInstImports, mark)) return std::vector<std::uint32_t>(words.begin(), words.end());
+    }
+    for (const auto& instruction : instructions) {
+        if (wideConstant(instruction) && usedConstants.contains(words[instruction.offset + 2u])) used.push_back(words[instruction.offset + 1u]);
+    }
+    const auto removeConstant = [&](std::uint32_t id) { return constantIds.contains(id) && !usedConstants.contains(id); };
+    const auto removeType = [&](std::uint32_t id) { return isType(id) && std::find(used.begin(), used.end(), id) == used.end(); };
+    bool removed = false;
+    for (const auto id : types) removed |= removeType(id);
+    if (!removed && usedConstants.size() == constantIds.size()) return std::vector<std::uint32_t>(words.begin(), words.end());
+    bool remainingType = false;
+    for (const auto& instruction : instructions) {
+        if (instruction.opcode == spv::OpTypeInt && instruction.length >= 4u && words[instruction.offset + 2u] == 64u && !removeType(words[instruction.offset + 1u])) remainingType = true;
+    }
+    bool otherInt64Capability = false;
+    for (const auto& instruction : instructions) {
+        if (instruction.opcode != spv::OpCapability || instruction.length < 2u) continue;
+        const auto capability = words[instruction.offset + 1u];
+        if (capability == spv::CapabilityInt64Atomics || capability == spv::CapabilityInt64ImageEXT) otherInt64Capability = true;
+    }
+    std::vector<std::uint32_t> result(words.begin(), words.begin() + 5);
+    result.reserve(words.size());
+    for (const auto& instruction : instructions) {
+        if (instruction.opcode == spv::OpTypeInt && instruction.length >= 4u && words[instruction.offset + 2u] == 64u && removeType(words[instruction.offset + 1u])) continue;
+        if (wideConstant(instruction) && removeConstant(words[instruction.offset + 2u])) continue;
+        if (attached(instruction.opcode) && instruction.length >= 2u && (removeType(words[instruction.offset + 1u]) || removeConstant(words[instruction.offset + 1u]))) continue;
+        if (!remainingType && !otherInt64Capability && instruction.opcode == spv::OpCapability && instruction.length >= 2u && words[instruction.offset + 1u] == spv::CapabilityInt64) continue;
+        result.insert(result.end(), words.begin() + static_cast<std::ptrdiff_t>(instruction.offset), words.begin() + static_cast<std::ptrdiff_t>(instruction.offset + instruction.length));
+    }
+    return result;
+}
+
 std::vector<std::uint32_t> SpecializeSpirv(std::span<const std::uint32_t> words) {
-    return Specialization(words).Run();
+    return StripUnusedInt64(Specialization(words).Run());
 }
 
 std::vector<std::uint32_t> NormalizeSpirvConstants(std::span<const std::uint32_t> words) {

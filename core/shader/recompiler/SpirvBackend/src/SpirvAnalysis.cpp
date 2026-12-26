@@ -424,6 +424,7 @@ bool IsSplittableBufferAtomic64(const IrValue* inst) {
 
 SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
     bool storageWrites = false;
+    bool memoryAtomics = false;
     SpirvRequirements requirements {};
     std::optional<IrOpcode> splitOpcode;
     for (const IrBlock* block : program.BlockOrder()) {
@@ -457,6 +458,7 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
                 }
                 const auto& memory = program.Resources().memoryInfo.at(memoryIndex);
                 if (!memory.planningOnly) {
+                    memoryAtomics = memoryAtomics || addressAccess == AddressAccess::Atomic;
                     requirements.coherentAddresses = requirements.coherentAddresses || memory.coherent;
                 }
                 if (memory.kind == ResourceKind::Scratch) {
@@ -480,6 +482,7 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
                 }
                 const auto& memory = program.Resources().memoryInfo.at(memoryIndex);
                 if (!memory.planningOnly) {
+                    memoryAtomics = memoryAtomics || BufferAccessOf(inst->Opcode()) == BufferAccess::Atomic;
                     requirements.coherentBuffers = requirements.coherentBuffers || (memory.coherent && !memory.gpuDescriptor);
                     requirements.coherentAddresses = requirements.coherentAddresses || (memory.coherent && memory.gpuDescriptor);
                     const bool pair = inst->Opcode() == IrOpcode::LoadBufferU32x2 || inst->Opcode() == IrOpcode::StoreBufferU32x2;
@@ -615,6 +618,10 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
     requirements.readOnlyStorage = !storageWrites && program.Resources().stage == IrShaderStage::Pixel && !info.bdaWrites && !info.usesFaultBuffer && !info.usesDma &&
         std::ranges::none_of(info.buffers, [](const BufferResource& buffer) { return buffer.written || buffer.atomic; }) &&
         std::ranges::none_of(info.images, writtenImage) && std::ranges::none_of(info.runtimeImageModes, [&](const auto& modes) { return std::ranges::any_of(modes, writtenImage); });
+    if (memoryAtomics && program.Metadata().invalidatesCaches) {
+        requirements.coherentBuffers = true;
+        requirements.coherentAddresses = true;
+    }
     requirements.coherentBufferAlias = requirements.coherentBuffers && !program.Metadata().invalidatesCaches;
     return requirements;
 }

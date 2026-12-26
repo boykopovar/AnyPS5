@@ -22,6 +22,8 @@
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceVideoOut/include/MainThread.hpp"
 #include "prx/libSceVideoOut/include/PadInput.hpp"
+#include "prx/libSceVideoOut/include/HostPause.hpp"
+#include "prx/libSceAudioOut/include/HostPause.hpp"
 #include "prx/libSceVideoOut/include/MouseInput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/AspectFit.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameLimit.hpp"
@@ -272,11 +274,16 @@ public:
 
     void WaitForFlipRoom() override {
         std::unique_lock queueLock(queue->mutex);
-        const bool room = queue->changed.WaitUntil(queueLock, TimedWait::DeadlineNanos(FLIP_ROOM_WAIT_MICROS), [&] {
-            return queue->failure || queue->stopping || cfg->shutdownToken.stop_requested() || queue->reservations.load() < VIDEO_OUT_FLIP_QUEUE_CAPACITY;
-        });
-        if (queue->failure) std::rethrow_exception(queue->failure);
-        if (queue->stopping || cfg->shutdownToken.stop_requested()) throw ProcessShutdown{};
+        bool room = false;
+        for (;;) {
+            const auto holdEpoch = queue->hold.Epoch();
+            room = queue->changed.WaitUntil(queueLock, TimedWait::DeadlineNanos(FLIP_ROOM_WAIT_MICROS), [&] {
+                return queue->failure || queue->stopping || cfg->shutdownToken.stop_requested() || queue->reservations.load() < VIDEO_OUT_FLIP_QUEUE_CAPACITY;
+            });
+            if (queue->failure) std::rethrow_exception(queue->failure);
+            if (queue->stopping || cfg->shutdownToken.stop_requested()) throw ProcessShutdown{};
+            if (room || !queue->hold.Overlapped(holdEpoch)) break;
+        }
         require(room, "flip queue stayed full for 60 s: the presenter is not completing flips");
     }
 
@@ -294,6 +301,7 @@ public:
         request->outputHandle = info.handle;
         request->flipMode = static_cast<int>(info.mode);
         request->flipArg = info.argument;
+        request->submitTsc = sceKernelReadTsc();
         std::vector<std::shared_ptr<FlipRequest>> held;
         std::lock_guard queueLock(queue->mutex);
         if (queue->failure) std::rethrow_exception(queue->failure);
@@ -581,6 +589,7 @@ int VideoOutDriver::Open(int busType) {
         generation = previous->generation + 1;
     }
     auto cfg = std::make_shared<VideoOutConfig>();
+    cfg->handle = handle;
     cfg->generation = generation;
     cfg->busType = busType;
     cfg->opened = true;
@@ -616,9 +625,9 @@ bool VideoOutDriver::close(int handle) {
         cfg->opened = false;
         cfg->closing = true;
         master = std::move(cfg->flipMaster);
-        const auto removeEvents = [](const auto& events, int kind) {
+        const auto removeEvents = [handle](const auto& events, int kind) {
             for (const auto& event : events) {
-                const auto result = EqueueDeleteEvent_nid_postfix(event.eq, static_cast<uintptr_t>(kind), EVFILT_VIDEO_OUT);
+                const auto result = EqueueDeleteEvent_nid_postfix(event.eq, VideoOutEventIdent(kind, handle), EVFILT_VIDEO_OUT);
                 require(result == EQUEUE_OK || result == SCE_KERNEL_ERROR_EBADF || result == SCE_KERNEL_ERROR_ENOENT, "event removal during close failed");
             }
         };
@@ -750,7 +759,7 @@ void VideoOutDriver::triggerEvents(VideoOutConfig& cfg, int eventKind, void* tri
     else throw std::runtime_error("VideoOut: unknown event kind");
     for (auto it = events->begin(); it != events->end();) {
         require(it->generation == cfg.generation, "stale event registration");
-        const auto result = EqueueTriggerEvent_nid_postfix(it->eq, static_cast<uintptr_t>(eventKind), EVFILT_VIDEO_OUT, triggerData);
+        const auto result = EqueueTriggerEvent_nid_postfix(it->eq, VideoOutEventIdent(eventKind, cfg.handle), EVFILT_VIDEO_OUT, triggerData);
         if (result == SCE_KERNEL_ERROR_EBADF || result == SCE_KERNEL_ERROR_ENOENT) it = events->erase(it);
         else {
             require(result == EQUEUE_OK, "event delivery failed");
@@ -945,7 +954,9 @@ void VideoOutDriver::finishFlipLocked(FlipRequest& req) {
     ++req.cfg->flipStatus.count;
     req.cfg->flipStatus.processTime = sceKernelGetProcessTime();
     req.cfg->flipStatus.processTimeCounter = sceKernelGetProcessTimeCounter();
+    req.cfg->flipStatus.tsc = sceKernelReadTsc();
     req.cfg->flipStatus.flipArg = req.flipArg;
+    req.cfg->flipStatus.submitTsc = req.submitTsc;
     const auto previous = req.cfg->flipStatus.currentBuffer;
     if (previous >= 0) {
         auto& label = req.cfg->bufferLabels[previous];
@@ -1085,9 +1096,13 @@ std::optional<AgcDriver::DisplayBuffer> VideoOutDriver::overlayPlane() {
 }
 
 void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& started) {
+    std::optional<HostPause> hostPause;
     try {
+        const auto pauseSettings = ReadHostPauseSettings(std::getenv("ANYPS5_PAUSE_KEY"), std::getenv("ANYPS5_PAUSE_ON_FOCUS_LOSS"));
+        if (pauseSettings.Enabled()) hostPause.emplace(pauseSettings);
         OnMainThread([&] {
             window.Ensure(VIDEO_OUT_DEFAULT_WIDTH, VIDEO_OUT_DEFAULT_HEIGHT);
+            if (!HeadlessMode() && LibcRunReportEnabled_nid_no_patch()) window.SetShaderStatusSource(AgcDriverShaderPreparationPending_nid_no_patch);
             updateDisplayRefreshRate();
         });
         hdrProbe.Poll(window.Handle());
@@ -1134,10 +1149,10 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
         while (!token.stop_requested()) {
             {
                 std::unique_lock lock(flipQueue->mutex);
-                flipQueue->changed.WaitUntil(lock, TimedWait::DeadlineNanos(PRESENT_POLL_MICROS), [&] { return token.stop_requested() || flipQueue->failure || !flipQueue->requests.empty(); });
+                flipQueue->changed.WaitUntil(lock, TimedWait::DeadlineNanos(PRESENT_POLL_MICROS), [&] { return token.stop_requested() || flipQueue->failure || (!flipQueue->requests.empty() && !flipQueue->hold.Held()); });
                 if (flipQueue->failure) std::rethrow_exception(flipQueue->failure);
                 if (token.stop_requested()) break;
-                if (!flipQueue->requests.empty()) {
+                if (!flipQueue->requests.empty() && !flipQueue->hold.Held()) {
                     current = std::move(flipQueue->requests.front());
                     flipQueue->requests.pop_front();
                 }
@@ -1145,6 +1160,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
             if (current && current->master) parkSlaveFlip(std::move(current));
             settleParkedFlips();
 
+            std::vector<HostPause::Change> pauseChanges;
             const bool quit = OnMainThread([&] {
                 SDL_Event event;
                 while (SDL_PollEvent(&event)) {
@@ -1160,6 +1176,10 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
                         keyboardInput->HandleEvent(event, SDL_GetWindowID(window.Handle()));
                         imeTextInput->HandleEvent(event, SDL_GetWindowID(window.Handle()));
                         dialogInput->HandleEvent(event, SDL_GetWindowID(window.Handle()));
+                        if (hostPause) {
+                            const auto change = hostPause->HandleEvent(event, SDL_GetWindowID(window.Handle()));
+                            if (change.changed) pauseChanges.push_back(change);
+                        }
                     }
                 }
                 padInput->Update(window);
@@ -1173,6 +1193,14 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
                 throw ProcessShutdown{};
             }
             ModalDialogSetPresenter_nid_postfix(window.Handle() != nullptr);
+            for (const auto& change : pauseChanges) {
+                if (change.paused) std::fprintf(stderr, "[videoout] host pause: paused\n");
+                else std::fprintf(stderr, "[videoout] host pause: resumed after %.1f s\n", std::chrono::duration<double>(change.pausedFor).count());
+            }
+            if (hostPause && flipQueue->hold.Set(hostPause->Paused())) {
+                AudioOutSetHostPause_nid_no_patch(hostPause->Paused());
+                flipQueue->changed.NotifyAll();
+            }
             pollHostHdr();
             OnMainThread([&] {
                 const auto handle = window.Handle();
@@ -1236,6 +1264,10 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
     }
 #endif
     current.reset();
+    if (hostPause) {
+        flipQueue->hold.Set(false);
+        AudioOutSetHostPause_nid_no_patch(false);
+    }
     {
         std::list<std::shared_ptr<FlipRequest>> cancelled;
         std::list<std::shared_ptr<FlipRequest>> parked;

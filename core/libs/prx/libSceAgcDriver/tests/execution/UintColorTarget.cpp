@@ -31,6 +31,7 @@
 #include <limits>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -60,6 +61,8 @@ constexpr TargetFormat R32{"R32_UINT", 0x410u, VK_FORMAT_R32_UINT, 1, 4};
 constexpr TargetFormat R32SInt{"R32_SINT", 0x510u, VK_FORMAT_R32_SINT, 1, 4, ShaderRecompiler::ColorExportPacking::Sint};
 constexpr TargetFormat R32G32{"R32G32_UINT", 0x42cu, VK_FORMAT_R32G32_UINT, 2, 4};
 constexpr TargetFormat R32G32B32A32{"R32G32B32A32_UINT", 0x438u, VK_FORMAT_R32G32B32A32_UINT, 4, 4};
+constexpr TargetFormat R32G32SInt{"R32G32_SINT", 0x52cu, VK_FORMAT_R32G32_SINT, 2, 4, ShaderRecompiler::ColorExportPacking::Sint};
+constexpr TargetFormat R32G32B32A32SInt{"R32G32B32A32_SINT", 0x538u, VK_FORMAT_R32G32B32A32_SINT, 4, 4, ShaderRecompiler::ColorExportPacking::Sint};
 constexpr TargetFormat R8{"R8_UINT", 0x404u, VK_FORMAT_R8_UINT, 1, 1};
 constexpr TargetFormat R16{"R16_UINT", 0x408u, VK_FORMAT_R16_UINT, 1, 2};
 constexpr TargetFormat R8G8{"R8G8_UINT", 0x40cu, VK_FORMAT_R8G8_UINT, 2, 1};
@@ -189,7 +192,7 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::size_t by
     return color;
 }
 
-std::uint64_t Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, const ExportCase& exported, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> pixelUserData = {}) {
+std::uint64_t Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, const ExportCase& exported, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> pixelUserData = {}, std::uint8_t rop = 0xccu) {
     const auto exportFormat = exported.format;
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
@@ -218,6 +221,7 @@ std::uint64_t Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::C
     state.viewport = {0, static_cast<float>(Height), static_cast<float>(Width), -static_cast<float>(Height), 0, 1};
     state.negativeOneToOne = false;
     state.scissor = {{0, 0}, {ScissorWidth, Height}};
+    state.colorRop = rop;
     state.cullMode = VK_CULL_MODE_NONE;
     state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     VkPipelineColorBlendAttachmentState blend{};
@@ -375,6 +379,24 @@ void FormatTests(AgcDriver::VulkanDevice& device, const TargetFormat& target, co
     TargetTests(device, target, exported, values, ColorTileMode::Linear, "linear", packing);
 }
 
+void XorTest(AgcDriver::VulkanDevice& device, const TargetFormat& target, const ExportCase& exported, const std::array<std::uint32_t, 4>& vgprs) {
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::Linear, ElementBytes(target));
+    Block block((layout.Bytes() + BlockBytes - 1) / BlockBytes * BlockBytes);
+    const auto color = DecodeTarget(block, layout.Bytes(), target, LinearAttrib3, ShaderRecompiler::ColorExportPacking::Sint);
+    std::memset(block.data, 0x96, block.bytes);
+    const std::vector<std::uint8_t> before(block.data, block.data + block.bytes);
+    try {
+        Draw(device, color, exported, WordProgram(vgprs), {}, 0x5au);
+    } catch (const std::exception& error) {
+        Require(std::string_view(error.what()).find("device does not support color logic operations") != std::string_view::npos, std::string("unexpected rejection: ") + error.what());
+        std::printf("skipped an XOR draw into a %s target, the device has no logicOp feature\n", target.name);
+        return;
+    }
+    auto expected = vgprs;
+    for (auto& value : expected) value ^= 0x96969696u;
+    ExpectSurface(device, block, target, layout, before, exported, expected, std::string("an XOR draw into a ") + target.name + " target");
+}
+
 void CompressedSintInvocationTests(AgcDriver::VulkanDevice& device) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
@@ -488,6 +510,13 @@ int main() {
         FormatTests(*device, R32G32B32A32, ExportFp16ABGR, packed, ColorExportPacking::UintClamp10_10_10_2);
         FormatTests(*device, R32SInt, Export32R, single, ColorExportPacking::Sint);
         FormatTests(*device, R32SInt, Export32ABGR, wide, ColorExportPacking::Sint);
+        FormatTests(*device, R32G32SInt, Export32GR, wide, ColorExportPacking::Sint);
+        FormatTests(*device, R32G32B32A32SInt, Export32AR, wide, ColorExportPacking::Sint);
+        FormatTests(*device, R32G32B32A32SInt, Export32ABGR, wide, ColorExportPacking::Sint);
+        constexpr std::array<std::uint32_t, 4> signedWords{0x80000001u, 0x7ffffffeu, 0xffffffffu, 0x12345678u};
+        XorTest(*device, R32SInt, Export32R, signedWords);
+        XorTest(*device, R32G32SInt, Export32GR, signedWords);
+        XorTest(*device, R32G32B32A32SInt, Export32ABGR, signedWords);
         CompressedSintInvocationTests(*device);
         std::puts("UINT and SINT color target tests passed");
         return 0;

@@ -173,6 +173,14 @@ int main() {
     Audio3dInternal::MixFrame(&s_zero, 1, 0, zero_out);
     Require(zero_out.empty(), "zero frame with source returns empty output");
 
+    std::vector<float> mix_scratch;
+    Audio3dInternal::MixFrame(&loud_source, 1, 1, zero_out, &mix_scratch);
+    const std::size_t mix_scratch_capacity = mix_scratch.capacity();
+    Audio3dInternal::MixFrame(nullptr, 0, 1, zero_out, &mix_scratch);
+    Require(mix_scratch.capacity() == mix_scratch_capacity, "mix scratch capacity is reused");
+    Require(zero_out.size() == 2 && zero_out[0] == 0 && zero_out[1] == 0,
+            "reused mix scratch is cleared before a silent frame");
+
     Audio3dInternal::Source neg_out_of_range{panned, 1, 2, false, 1.0f, -2.0f};
     std::vector<std::int16_t> neg_out_of_range_out;
     Audio3dInternal::MixFrame(&neg_out_of_range, 1, 1, neg_out_of_range_out);
