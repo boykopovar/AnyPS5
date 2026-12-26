@@ -447,6 +447,10 @@ int TlsTransportAccept_nid_no_patch(TlsContext* context, TlsContext** cctx, int 
         TlsTransportSetError_nid_no_patch(context, "not a server context");
         return -1;
     }
+    if (!settings.serverReady) {
+        TlsTransportSetError_nid_no_patch(context, "ssl failure");
+        return -1;
+    }
     std::shared_ptr<void> owner;
     std::uintptr_t native = 0;
     if (socket < 0 || !KernelLookupSocketNative_nid_no_patch(socket, &owner, &native)) {

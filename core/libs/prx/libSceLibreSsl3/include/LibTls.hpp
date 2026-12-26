@@ -21,6 +21,7 @@ struct TlsTransportConfig {
     TlsRole role;
     bool verifyClient;
     bool verifyName;
+    bool serverReady;
 };
 
 extern "C" {

@@ -339,6 +339,35 @@ void TestConfigurationValidation() {
     tls_free_nid_postfix(server);
 }
 
+void TestAcceptNeedsSuccessfulConfigure() {
+    Peer idle;
+    const int descriptor = OpenGuestSocket(idle.port);
+    TlsContext* server = tls_server_nid_postfix();
+    Check(server != nullptr);
+    const auto checkRejected = [&] {
+        TlsContext* output = server;
+        Check(tls_accept_socket_nid_postfix(server, &output, descriptor) == -1);
+        Check(output == nullptr);
+        Check(std::strcmp(tls_error_nid_postfix(server), "ssl failure") == 0);
+    };
+    checkRejected();
+    TlsConfig* config = ServerConfig(true, false);
+    Check(tls_configure_nid_postfix(server, config) == -1);
+    Check(tls_config_set_key_mem_nid_postfix(config,
+        reinterpret_cast<const std::uint8_t*>(ServerKey), std::strlen(ServerKey) + 1) == 0);
+    checkRejected();
+    Check(tls_configure_nid_postfix(server, config) == 0);
+    Peer peer;
+    Exchange(peer, server);
+    TlsConfig* empty = ServerConfig(false, false);
+    Check(tls_configure_nid_postfix(server, empty) == -1);
+    checkRejected();
+    tls_config_free_nid_postfix(config);
+    tls_config_free_nid_postfix(empty);
+    tls_free_nid_postfix(server);
+    Check(close_nid_postfix(descriptor) == 0);
+}
+
 }
 
 int main() {
@@ -349,6 +378,7 @@ int main() {
     TestPemWithoutNul();
     TestInvalidArguments();
     TestConfigurationValidation();
+    TestAcceptNeedsSuccessfulConfigure();
     std::puts("libtls server transport tests passed");
     return 0;
 }
