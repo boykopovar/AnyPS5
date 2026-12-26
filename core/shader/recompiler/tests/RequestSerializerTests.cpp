@@ -1776,8 +1776,29 @@ void VerifyDescriptorLimits() {
     Require(serializer.Serialize(replay.request) == encoded);
 }
 
+void VerifyMeshAcrossTargetVersions() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    ShaderRecompiler::RecompileRequest request{};
+    ShaderRecompiler::MeshConfiguration mesh{};
+    mesh.verticesPerPrimitive = 5u;
+    request.graphics = ShaderRecompiler::GraphicsCompileContext{0u, {}, mesh, std::nullopt, {}};
+    request.target.descriptorLimits = ShaderRecompiler::DescriptorTargetLimits{.heapSampledImages = 1024u};
+    const bool writesLimits = ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true);
+    for (const bool bindless : {false, true}) {
+        request.target.bindlessImages = bindless;
+        const auto encoded = serializer.Serialize(request);
+        const auto expected = writesLimits ? ShaderRecompiler::DescriptorLimitsRequestVersion : bindless ? 74u : 68u;
+        Require(serializer.Version(encoded) == expected);
+        const auto replay = serializer.Deserialize(encoded);
+        Require(replay.request.graphics.has_value() && replay.request.graphics->mesh.has_value() && replay.request.graphics->mesh->verticesPerPrimitive == 5u);
+        Require(replay.request.target.bindlessImages == bindless);
+        Require(serializer.Serialize(replay.request) == encoded);
+    }
+}
+
 int main() {
     VerifyCoupledF16F64Denorms();
+    VerifyMeshAcrossTargetVersions();
     VerifyDescriptorLimits();
     VerifyBindlessGcnGuestShaders();
     VerifyBindlessTargetFlags();
