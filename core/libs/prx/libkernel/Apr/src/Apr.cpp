@@ -23,6 +23,7 @@
 #include "prx/libkernel/File/include/NativeStat.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -2181,7 +2182,7 @@ struct AprQueue {
 
 struct AprCompletion {
     std::mutex mutex;
-    std::condition_variable done;
+    TimedWait::Condition done;
     std::set<std::uint32_t> outstanding;
     std::map<std::uint32_t, int> failures;
     std::uint32_t issued = 0;
@@ -2204,7 +2205,7 @@ void _complete(bool amm, std::uint32_t id, int status) {
             while (completion.failures.size() > MaxRecordedFailures) completion.failures.erase(completion.failures.begin());
         }
     }
-    completion.done.notify_all();
+    completion.done.NotifyAll();
 }
 
 AprQueue* _startQueue(bool amm) {
@@ -2294,7 +2295,7 @@ std::optional<std::uint32_t> _submit(const std::uint8_t* base, std::uint32_t byt
 int _submissionStatus(std::uint32_t id, bool amm, bool wait) {
     auto& completion = _completion(amm);
     std::unique_lock lock(completion.mutex);
-    if (wait) completion.done.wait(lock, [&] { return id > completion.issued || !completion.outstanding.contains(id); });
+    if (wait) completion.done.Wait(lock, [&] { return id > completion.issued || !completion.outstanding.contains(id); });
     const auto failure = completion.failures.find(id);
     return failure == completion.failures.end() ? 0 : failure->second;
 }
