@@ -147,6 +147,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
 std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, bool* created = nullptr, std::uint64_t* storeHash = nullptr);
 std::shared_ptr<Pipeline> PrebuildCachedPipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout);
 bool DefersPipelineBuild(std::span<const CompiledShader> shaders);
+bool DefersDrawPipelineBuild(const Context& context, const State& state, std::span<const CompiledShader> shaders);
 std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout, std::uint64_t* storeHash);
 std::shared_ptr<Pipeline> TouchCachedPipeline(const Context& context, std::uint64_t hash, const std::weak_ptr<Pipeline>& expected);
 // Cumulative pipeline store outcomes since start-up (the [pipecache] line reports 10 s windows).
@@ -183,11 +184,13 @@ void ValidateViewport(const Context& context, const VkViewport& viewport);
 void ValidateDepthBounds(const Context& context, const State& state);
 void ValidateMeshLimits(const Context& context, const ShaderRecompiler::MeshConfiguration& mesh, std::uint32_t invocations);
 void ValidateLineWidth(const Context& context, float width);
+float LinePrimitiveWidth(const Context& context, float width);
 void ValidateProvokingVertex(const Context& context, const State& state, std::span<const CompiledShader> shaders = {});
 bool BarycentricPatches(const State& state, std::span<const CompiledShader> shaders);
 bool ForwardsVertexLayer(const State& state, std::span<const CompiledShader> shaders);
 bool ReadsFrontFacing(std::span<const CompiledShader> shaders);
 bool LastVertexPatches(const State& state, std::span<const CompiledShader> shaders, bool provokingVertexLast, bool tessellation, bool primitiveListRestart, bool indexed);
+bool LastVertexPerVertexInputs(const State& state, std::span<const CompiledShader> shaders, bool provokingVertexLast);
 bool BarycentricGeometryRoute(const ShaderRecompiler::RecompileResult& vertex, bool lastVertexPatches, bool geometryShaders, bool tessellation);
 bool ValidateSampleLocations(const Context& context, const State& state);
 

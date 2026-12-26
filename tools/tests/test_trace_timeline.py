@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -236,6 +237,18 @@ class TimelineTests(unittest.TestCase):
         bar = result["bars"][0]
         self.assertEqual(bar["w"], 1.0)
         self.assertEqual(bar["x"] + bar["w"], result["width"])
+
+    def test_capped_layout_keeps_threads_without_winning_bars(self):
+        items = [complete(1, "long", 0, 9000), complete(2, "short", 1000, 500)]
+        slices = trace_timeline.iter_window_slices(trace_of(items), 0, 10000)
+        laid = trace_timeline.layout(slices, 0, 10000, 600, max_slices=1, presents=[(0, 7)])
+        self.assertEqual([bar["name"] for bar in laid["bars"]], ["long"])
+        self.assertEqual(laid["left_out"], 1)
+        self.assertEqual(len(laid["threads"]), 2)
+        height = trace_timeline.ROW_HEIGHT
+        self.assertEqual([y for _, y in laid["threads"]], [height, 2 * height])
+        self.assertEqual(laid["height"], 3 * height)
+
 
     def test_layout_places_nested_slices_on_separate_rows(self):
         items = [
@@ -481,6 +494,71 @@ class PageTests(unittest.TestCase):
         self.assertIn('<title>&lt;b&gt;T&lt;/b&gt;</title>', text)
         self.assertIn('<li>a &lt; b</li>', text)
         self.assertIn('<svg id="s"></svg></body>', text)
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            path = folder / "capture.json"
+            path.write_text(json.dumps(document([complete(1, "Driver.Packet", 0, 4000), complete(2, "Driver.Present", 3000, 6000)])), encoding="utf-8")
+            output = folder / "timeline.html"
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                result = subprocess.run([sys.executable, trace_timeline.__file__, str(path), "-o", str(output)],
+                                        stdout=write_fd, stderr=subprocess.PIPE, timeout=30)
+            finally:
+                os.close(write_fd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr, b"")
+            self.assertTrue(output.is_file())
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = trace_timeline.sys.stdout
+        try:
+            trace_timeline.sys.stdout = None
+            trace_timeline.write_stdout("output")
+        finally:
+            trace_timeline.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = trace_timeline.sys.stdout
+        try:
+            broken = BrokenPipe()
+            trace_timeline.sys.stdout = broken
+            with patch.object(trace_timeline.os, "open", side_effect=OSError(24, "too many open files")):
+                trace_timeline.write_stdout("output")
+            self.assertIsNot(trace_timeline.sys.stdout, broken)
+            trace_timeline.sys.stdout.flush()
+        finally:
+            trace_timeline.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = trace_timeline.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            trace_timeline.sys.stdout = broken
+            with patch.object(trace_timeline.os, "open", return_value=devnull), \
+                    patch.object(trace_timeline.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                trace_timeline.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(trace_timeline.sys.stdout, broken)
+            trace_timeline.sys.stdout.flush()
+        finally:
+            trace_timeline.sys.stdout = original
 
 
 if __name__ == "__main__":

@@ -244,7 +244,8 @@ class DebtSplitTests(unittest.TestCase):
         return (self.root / path).read_text(encoding="utf-8")
 
     def tool(self, command):
-        return subprocess.run([sys.executable, str(TOOL), command], cwd=self.root, capture_output=True, text=True, timeout=20)
+        return subprocess.run([sys.executable, str(TOOL), command], cwd=self.root, capture_output=True, text=True,
+                              encoding="utf-8", timeout=20)
 
     def split(self):
         directory, streams = os.getcwd(), (sys.stdout, sys.stderr)
@@ -260,6 +261,25 @@ class DebtSplitTests(unittest.TestCase):
     def commit(self, message):
         self.git("add", "-A")
         self.git("commit", "-qm", message)
+
+    def test_non_utf8_inputs_name_the_file(self):
+        (self.root / INDEX).write_bytes(b"\xff\xfe")
+        result = self.tool("split")
+        self.assertEqual(result.returncode, 2)
+        expected = str((self.root / INDEX).resolve()).replace("\\", "/").casefold()
+        self.assertIn(expected, result.stderr.replace("\\", "/").casefold())
+        self.assertIn("utf-8", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.write(INDEX, ORIGINAL)
+        debt = self.root / debt_split.debt_file("libSceA")
+        debt.parent.mkdir(parents=True, exist_ok=True)
+        debt.write_bytes(b"\xff\xfe")
+        result = self.tool("split")
+        self.assertEqual(result.returncode, 2)
+        expected = str(debt.resolve()).replace("\\", "/").casefold()
+        self.assertIn(expected, result.stderr.replace("\\", "/").casefold())
+        self.assertIn("utf-8", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_split_preserves_external_urls_and_rewrites_local_links(self):
         links = ["HTTPS://example.test/guide#intro", "//example.test/guide#intro",
@@ -683,6 +703,74 @@ class RenderTests(unittest.TestCase):
     def test_render_orders_sections_and_separates_entries(self):
         out = debt_split.render("# T", {"B": ["- b"], "A": ["- a"]}, ["A", "B"])
         self.assertEqual(out, "# T\n\n### A\n\n- a\n\n### B\n\n- b\n")
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        subprocess.run(["git", "-C", str(self.root), "init", "-q", "-b", "main"], check=True, capture_output=True)
+        index = self.root / INDEX
+        index.parent.mkdir(parents=True, exist_ok=True)
+        index.write_text(ORIGINAL, encoding="utf-8")
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            result = subprocess.run([sys.executable, str(TOOL), "split"], cwd=self.root,
+                                    stdout=write_fd, stderr=subprocess.PIPE, timeout=20)
+        finally:
+            os.close(write_fd)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = debt_split.sys.stdout
+        try:
+            debt_split.sys.stdout = None
+            debt_split.write_stdout("output")
+        finally:
+            debt_split.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = debt_split.sys.stdout
+        try:
+            broken = BrokenPipe()
+            debt_split.sys.stdout = broken
+            with patch.object(debt_split.os, "open", side_effect=OSError(24, "too many open files")):
+                debt_split.write_stdout("output")
+            self.assertIsNot(debt_split.sys.stdout, broken)
+            debt_split.sys.stdout.flush()
+        finally:
+            debt_split.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = debt_split.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            debt_split.sys.stdout = broken
+            with patch.object(debt_split.os, "open", return_value=devnull), \
+                    patch.object(debt_split.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                debt_split.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(debt_split.sys.stdout, broken)
+            debt_split.sys.stdout.flush()
+        finally:
+            debt_split.sys.stdout = original
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#include "prx/libc/include/WindowsDescriptor.hpp"
 #else
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -81,6 +82,8 @@ static constexpr std::uint64_t IntegerArgumentRequest = 0x20047801;
 static constexpr std::uint64_t EmptyInputRequest = 0x8000667f;
 static constexpr std::uint64_t InterfaceFlagsRequest = 0xc0206911;
 static constexpr std::uint64_t SocketStateRequests[] = {0x40047307, 0x80047308, 0x40047309};
+static constexpr std::uint64_t AtMarkRequest = 0x40047307;
+static constexpr std::uint64_t SocketOwnerRequests[] = {0x80047308, 0x40047309};
 static constexpr std::uint64_t Internet6ControlRequests[] = {0xc050756a, 0xc028756b, 0x8048756c, 0x8048756d};
 static constexpr int SceEbadf = static_cast<int>(0x80020009u);
 static constexpr int SceEinval = static_cast<int>(0x80020016u);
@@ -282,9 +285,29 @@ static void LocalAndInternet6SocketsLeaveProtocolRequestsUnsupported() {
     const int socket = socket_nid_postfix(28, 2, 0);
     Require(socket >= 0);
     RequireProtocolRequestsUnsupported(socket);
-    RequireRequestsFail(socket, SocketStateRequests, GuestEaddrnotavail);
+    RequireRequestsFail(socket, SocketOwnerRequests, GuestEaddrnotavail);
     RequireRequestsFail(socket, Internet6ControlRequests, GuestEaddrnotavail);
     Require(close_nid_postfix(socket) == 0);
+}
+
+static void InternetSocketsAnswerAtMarkLikeSockatmark() {
+    for (const int family : {2, 28}) {
+        const int datagram = socket_nid_postfix(family, 2, 0);
+        Require(datagram >= 0);
+        int mark = -1;
+        Require(ioctl_nid_postfix(datagram, AtMarkRequest, &mark) == 0 && mark == 0);
+        mark = -1;
+        Require(_ioctl_nid_postfix(datagram, AtMarkRequest, &mark) == 0 && mark == 0);
+        RequireFailure(ioctl_nid_postfix(datagram, AtMarkRequest, nullptr), GuestEfault);
+        RequireRequestsFail(datagram, SocketOwnerRequests, GuestEaddrnotavail);
+        const int stream = socket_nid_postfix(family, 1, 0);
+        Require(stream >= 0);
+        Require(sockatmark_nid_postfix(stream) == 0);
+        mark = -1;
+        Require(ioctl_nid_postfix(stream, AtMarkRequest, &mark) == 0 && mark == 0);
+        RequireRequestsFail(stream, SocketOwnerRequests, GuestEaddrnotavail);
+        Require(close_nid_postfix(datagram) == 0 && close_nid_postfix(stream) == 0);
+    }
 }
 
 static void FileFlagsRoundTrip() {
@@ -727,10 +750,41 @@ static void HostOnlyDescriptorsAreNotOpenAndSharedMemoryIs() {
 }
 #endif
 
+static bool StandardInputTakesNonblocking() {
+#ifdef _WIN32
+    const HANDLE input = WindowsDescriptorHandle_nid_no_patch(0);
+    return ::GetFileType(input) != FILE_TYPE_CHAR || WindowsHandleIsNullDevice_nid_no_patch(input);
+#else
+    return true;
+#endif
+}
+
+static bool StandardInputRefusesModeChange() {
+#ifdef _WIN32
+    const HANDLE input = WindowsDescriptorHandle_nid_no_patch(0);
+    DWORD state = 0;
+    if (::GetFileType(input) != FILE_TYPE_PIPE || !::GetNamedPipeHandleStateW(input, &state, nullptr, nullptr, nullptr, nullptr, 0)) return false;
+    DWORD mode = state & (PIPE_READMODE_MESSAGE | PIPE_NOWAIT);
+    return !::SetNamedPipeHandleState(input, &mode, nullptr, nullptr) && ::GetLastError() == ERROR_ACCESS_DENIED;
+#else
+    return false;
+#endif
+}
+
 static void StandardInputFlags() {
     const int flags = fcntl_nid_postfix(0, GetFlags);
     Require(flags >= 0);
     Require((flags & 3) != WriteOnly);
+    if (StandardInputRefusesModeChange()) {
+        Require(ThrowsWith([flags] { fcntl_nid_postfix(0, SetFlags, flags | NonBlocking); }, "fcntl: cannot change the mode of pipe descriptor 0"));
+        Require(fcntl_nid_postfix(0, GetFlags) == flags);
+    } else if (StandardInputTakesNonblocking()) {
+        Require(fcntl_nid_postfix(0, SetFlags, flags | NonBlocking) == 0);
+        Require(fcntl_nid_postfix(0, GetFlags) == (flags | NonBlocking));
+    } else {
+        Require(ThrowsWith([flags] { fcntl_nid_postfix(0, SetFlags, flags | NonBlocking); }, "fcntl: changing O_NONBLOCK on a character device is not implemented"));
+        Require(fcntl_nid_postfix(0, GetFlags) == flags);
+    }
     Require(fcntl_nid_postfix(0, SetFlags, fcntl_nid_postfix(0, GetFlags) & ~NonBlocking) == 0);
     Require(fcntl_nid_postfix(0, GetFlags) == (flags & ~NonBlocking));
     Require(fcntl_nid_postfix(0, SetDescriptorFlags, 1) == 0);
@@ -893,9 +947,75 @@ static void CharacterDevicesHaveNoDeviceType() {
 #endif
 }
 
+#ifdef _WIN32
+static void RequireNonblockingUnimplemented(int descriptor) {
+    int enable = 1;
+    Require(ThrowsWith([descriptor] { fcntl_nid_postfix(descriptor, SetFlags, NonBlocking); }, "fcntl: changing O_NONBLOCK on a character device is not implemented"));
+    Require(ThrowsWith([descriptor, &enable] { ioctl_nid_postfix(descriptor, NonblockingRequest, &enable); }, "ioctl: changing O_NONBLOCK on a character device is not implemented"));
+    Require((fcntl_nid_postfix(descriptor, GetFlags) & NonBlocking) == 0);
+}
+
+static void NullStandardInputRecordsNonblocking() {
+    if (!WindowsHandleIsNullDevice_nid_no_patch(WindowsDescriptorHandle_nid_no_patch(0))) return;
+    const int flags = fcntl_nid_postfix(0, GetFlags);
+    Require(flags >= 0 && (flags & NonBlocking) == 0);
+    const int copy = dup_nid_postfix(0);
+    const int fromCommand = fcntl_nid_postfix(0, DuplicateCommand, 20);
+    Require(copy >= 0 && fromCommand >= 20);
+    const int moved = dup2_nid_postfix(0, fromCommand + 1);
+    Require(moved == fromCommand + 1);
+    Require(fcntl_nid_postfix(0, SetFlags, flags | NonBlocking) == 0);
+    for (const int descriptor : {0, copy, fromCommand, moved}) Require(fcntl_nid_postfix(descriptor, GetFlags) == (flags | NonBlocking));
+    char buffer[8] = {};
+    Require(read_nid_postfix(0, buffer, sizeof(buffer)) == 0);
+    Require(read_nid_postfix(copy, buffer, sizeof(buffer)) == 0);
+    Require(sceKernelRead(moved, buffer, sizeof(buffer)) == 0);
+    int off = 0;
+    int on = 1;
+    Require(ioctl_nid_postfix(copy, NonblockingRequest, &off) == 0);
+    Require(fcntl_nid_postfix(0, GetFlags) == flags && fcntl_nid_postfix(moved, GetFlags) == flags);
+    Require(ioctl_nid_postfix(moved, NonblockingRequest, &on) == 0);
+    Require(fcntl_nid_postfix(fromCommand, GetFlags) == (flags | NonBlocking));
+    RequireFailure(ioctl_nid_postfix(0, NonblockingRequest, nullptr), GuestEfault);
+    Require(ThrowsWith([flags] { fcntl_nid_postfix(0, SetFlags, flags | NonBlocking | AsyncFlag); }, "fcntl: O_ASYNC on a character device is not implemented"));
+    Require(ThrowsWith([&on] { ioctl_nid_postfix(0, AsyncRequest, &on); }, "ioctl: O_ASYNC on a character device is not implemented"));
+    Require(fcntl_nid_postfix(fromCommand, SetFlags, flags & ~NonBlocking) == 0);
+    for (const int descriptor : {0, copy, fromCommand, moved}) Require(fcntl_nid_postfix(descriptor, GetFlags) == flags);
+    Require(read_nid_postfix(0, buffer, sizeof(buffer)) == 0);
+    Require(close_nid_postfix(moved) == 0 && close_nid_postfix(fromCommand) == 0);
+    Require(fcntl_nid_postfix(copy, SetFlags, flags | NonBlocking) == 0);
+    Require(fcntl_nid_postfix(0, GetFlags) == (flags | NonBlocking));
+    Require(ioctl_nid_postfix(0, NonblockingRequest, &off) == 0);
+    Require(close_nid_postfix(copy) == 0);
+    Require(fcntl_nid_postfix(0, GetFlags) == flags);
+}
+
+static void NullPlaceholdersKeepNonblockingUnimplemented() {
+    const int device = ::_open("NUL", _O_RDONLY | _O_BINARY);
+    Require(device >= 0);
+    const int copy = dup_nid_postfix(device);
+    Require(copy >= 0);
+    RequireNonblockingUnimplemented(device);
+    RequireNonblockingUnimplemented(copy);
+    Require(close_nid_postfix(copy) == 0 && close_nid_postfix(device) == 0);
+    const int queue = kqueue_nid_postfix();
+    Require(queue >= 0);
+    RequireFailure(fcntl_nid_postfix(queue, SetFlags, NonBlocking), GuestEnotty);
+    Require(close_nid_postfix(queue) == 0);
+    std::intptr_t semaphore = 0;
+    Require(ksem_init_nid_postfix(&semaphore, 0) == 0);
+    RequireFailure(fcntl_nid_postfix(static_cast<int>(semaphore), SetFlags, NonBlocking), GuestEnotty);
+    int enable = 1;
+    RequireFailure(ioctl_nid_postfix(static_cast<int>(semaphore), NonblockingRequest, &enable), GuestEnotty);
+    Require((fcntl_nid_postfix(static_cast<int>(semaphore), GetFlags) & NonBlocking) != 0);
+    Require(ksem_destroy_nid_postfix(semaphore) == 0);
+}
+#endif
+
 int main() {
     SocketsKeepTheirPath();
     LocalAndInternet6SocketsLeaveProtocolRequestsUnsupported();
+    InternetSocketsAnswerAtMarkLikeSockatmark();
     FileFlagsRoundTrip();
     RecordLocksBelongToTheProcess();
     DeviceRecordLocksFollowTheVnodePath();
@@ -915,5 +1035,9 @@ int main() {
 #endif
     StandardInputFlags();
     CharacterDevicesHaveNoDeviceType();
+#ifdef _WIN32
+    NullStandardInputRecordsNonblocking();
+    NullPlaceholdersKeepNonblockingUnimplemented();
+#endif
     return 0;
 }

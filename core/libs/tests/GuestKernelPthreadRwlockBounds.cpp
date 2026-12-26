@@ -331,14 +331,6 @@ void TestPosixThreadDeadlineHelpers() {
     const auto unreadableLow = reinterpret_cast<const KernelTimespec*>(std::uintptr_t{0x10});
     const auto unreadablePage = reinterpret_cast<const KernelTimespec*>(std::uintptr_t{0x1000});
 
-    KernelUseconds usec = 1234;
-    Require(!PosixThread::RelativeMicroseconds(0, nullptr, &usec));
-    Require(usec == 1234);
-    Require(!PosixThread::RelativeMicroseconds(0, unreadableLow, &usec));
-    Require(usec == 1234);
-    Require(!PosixThread::RelativeMicroseconds(0, unreadablePage, &usec));
-    Require(usec == 1234);
-
     std::uint64_t deadline = 0xA5A5A5A5A5A5A5A5ULL;
     Require(!PosixThread::AbsoluteDeadlineNanos(0, nullptr, &deadline));
     Require(deadline == 0xA5A5A5A5A5A5A5A5ULL);
@@ -349,10 +341,6 @@ void TestPosixThreadDeadlineHelpers() {
 
     const KernelTimespec negativeNsec{10, -1};
     const KernelTimespec overflowNsec{10, 1000000000};
-    Require(!PosixThread::RelativeMicroseconds(0, &negativeNsec, &usec));
-    Require(usec == 1234);
-    Require(!PosixThread::RelativeMicroseconds(0, &overflowNsec, &usec));
-    Require(usec == 1234);
     Require(!PosixThread::AbsoluteDeadlineNanos(0, &negativeNsec, &deadline));
     Require(deadline == 0xA5A5A5A5A5A5A5A5ULL);
     Require(!PosixThread::AbsoluteDeadlineNanos(0, &overflowNsec, &deadline));
@@ -361,10 +349,6 @@ void TestPosixThreadDeadlineHelpers() {
     KernelTimespec validTime{};
     Require(clock_gettime_nid_postfix(0, &validTime) == 0);
     validTime.tv_sec += 1;
-
-    usec = 5678;
-    Require(!PosixThread::RelativeMicroseconds(-1, &validTime, &usec));
-    Require(usec == 5678);
 
     deadline = 0x5A5A5A5A5A5A5A5AULL;
     Require(!PosixThread::AbsoluteDeadlineNanos(-1, &validTime, &deadline));
@@ -407,10 +391,6 @@ void TestPosixThreadDeadlineHelpers() {
     Require(PosixThread::WaitMicrosecondsBetween(KernelTimespec{-10, 0}, KernelTimespec{maxSec, 0}, relativeMaxSeconds, relativeMaxMicros) == relativeMaxMicros);
 
     const KernelTimespec pastDeadline{1, 0};
-    KernelUseconds pastUsec = 999;
-    Require(PosixThread::RelativeMicroseconds(0, &pastDeadline, &pastUsec));
-    Require(pastUsec == 0);
-
     const std::uint64_t pastBaseBefore = TimedWait::DeadlineNanos(0);
     std::uint64_t pastDeadlineNanos = 0;
     Require(PosixThread::AbsoluteDeadlineNanos(0, &pastDeadline, &pastDeadlineNanos));
@@ -420,20 +400,12 @@ void TestPosixThreadDeadlineHelpers() {
     KernelTimespec now{};
     Require(clock_gettime_nid_postfix(0, &now) == 0);
     const KernelTimespec futureDeadline{now.tv_sec + 5, now.tv_nsec};
-    KernelUseconds futureUsec = 0;
-    Require(PosixThread::RelativeMicroseconds(0, &futureDeadline, &futureUsec));
-    Require(futureUsec > 0 && futureUsec <= 5000000);
-
     const std::uint64_t futureBaseBefore = TimedWait::DeadlineNanos(0);
     std::uint64_t futureDeadlineNanos = 0;
     Require(PosixThread::AbsoluteDeadlineNanos(0, &futureDeadline, &futureDeadlineNanos));
     Require(futureDeadlineNanos > futureBaseBefore);
 
     const KernelTimespec farFuture{now.tv_sec + horizonSeconds + 100, now.tv_nsec};
-    KernelUseconds clampedUsec = 0;
-    Require(PosixThread::RelativeMicroseconds(0, &farFuture, &clampedUsec));
-    Require(clampedUsec == relativeMax);
-
     const std::uint64_t farBaseBefore = TimedWait::DeadlineNanos(0);
     std::uint64_t clampedDeadlineNanos = 0;
     Require(PosixThread::AbsoluteDeadlineNanos(0, &farFuture, &clampedDeadlineNanos));

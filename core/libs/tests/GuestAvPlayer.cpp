@@ -38,6 +38,7 @@ namespace {
 constexpr int Width = 100;
 constexpr int Height = 60;
 constexpr int Pitch = 256;
+constexpr int Ps4Pitch = 128;
 constexpr int FrameRate = 30;
 constexpr int FrameCount = 30;
 constexpr int SampleRate = 48000;
@@ -55,6 +56,7 @@ constexpr std::int32_t EventPause = 4;
 constexpr std::int32_t EventWarning = 0x20;
 const char* const MoviePath = "app0/avplayer.mp4";
 const char* const WebmPath = "app0/avplayer.webm";
+const char* const ResizingPath = "app0/resizing.webm";
 constexpr int WebmVideoFrames = 6;
 
 constexpr std::array<std::uint8_t, 5986> Movie{
@@ -648,6 +650,62 @@ int LumaFor(int frame) {
     return 20 + frame * 7;
 }
 
+constexpr std::array<std::uint8_t, 846> ResizingMovie{
+    0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0xf7, 0x81, 0x01, 0x42, 0xf2, 0x81,
+    0x04, 0x42, 0xf3, 0x81, 0x08, 0x42, 0x82, 0x84, 0x77, 0x65, 0x62, 0x6d, 0x42, 0x87, 0x81, 0x02,
+    0x42, 0x85, 0x81, 0x02, 0x18, 0x53, 0x80, 0x67, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x1e,
+    0x11, 0x4d, 0x9b, 0x74, 0xba, 0x4d, 0xbb, 0x8b, 0x53, 0xab, 0x84, 0x15, 0x49, 0xa9, 0x66, 0x53,
+    0xac, 0x81, 0xa1, 0x4d, 0xbb, 0x8b, 0x53, 0xab, 0x84, 0x16, 0x54, 0xae, 0x6b, 0x53, 0xac, 0x81,
+    0xc6, 0x4d, 0xbb, 0x8c, 0x53, 0xab, 0x84, 0x12, 0x54, 0xc3, 0x67, 0x53, 0xac, 0x82, 0x01, 0x13,
+    0x4d, 0xbb, 0x8c, 0x53, 0xab, 0x84, 0x1c, 0x53, 0xbb, 0x6b, 0x53, 0xac, 0x82, 0x02, 0xaf, 0xec,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x59, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x15, 0x49, 0xa9, 0x66, 0xa0, 0x2a, 0xd7, 0xb1, 0x83, 0x0f, 0x42, 0x40, 0x4d, 0x80, 0x84,
+    0x4c, 0x61, 0x76, 0x66, 0x57, 0x41, 0x84, 0x4c, 0x61, 0x76, 0x66, 0x44, 0x89, 0x88, 0x40, 0x82,
+    0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x16, 0x54, 0xae, 0x6b, 0xc8, 0xae, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x3f, 0xd7, 0x81, 0x01, 0x73, 0xc5, 0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x9c, 0x81, 0x00, 0x22, 0xb5, 0x9c, 0x83, 0x75, 0x6e, 0x64, 0x88, 0x81, 0x00, 0x86,
+    0x85, 0x56, 0x5f, 0x56, 0x50, 0x39, 0x83, 0x81, 0x01, 0x23, 0xe3, 0x83, 0x84, 0x05, 0xf5, 0xe1,
+    0x00, 0xe0, 0x90, 0xb0, 0x81, 0x64, 0xba, 0x81, 0x3c, 0x9a, 0x81, 0x02, 0x55, 0xb0, 0x84, 0x55,
+    0xb9, 0x81, 0x01, 0x12, 0x54, 0xc3, 0x67, 0xd4, 0x73, 0x73, 0xd1, 0x63, 0xc0, 0x8b, 0x63, 0xc5,
+    0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x67, 0xc8, 0x9c, 0x45, 0xa3, 0x87, 0x45,
+    0x4e, 0x43, 0x4f, 0x44, 0x45, 0x52, 0x44, 0x87, 0x8f, 0x4c, 0x61, 0x76, 0x63, 0x20, 0x6c, 0x69,
+    0x62, 0x76, 0x70, 0x78, 0x2d, 0x76, 0x70, 0x39, 0x67, 0xc8, 0xa1, 0x45, 0xa3, 0x88, 0x44, 0x55,
+    0x52, 0x41, 0x54, 0x49, 0x4f, 0x4e, 0x44, 0x87, 0x93, 0x30, 0x30, 0x3a, 0x30, 0x30, 0x3a, 0x30,
+    0x30, 0x2e, 0x36, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x00, 0x1f, 0x43, 0xb6, 0x75,
+    0x41, 0x3d, 0xe7, 0x81, 0x00, 0xa3, 0xb2, 0x81, 0x00, 0x00, 0x80, 0x82, 0x49, 0x83, 0x42, 0x00,
+    0x06, 0x30, 0x03, 0xb6, 0x00, 0x38, 0x24, 0x1c, 0x18, 0x8c, 0x00, 0x00, 0x30, 0x60, 0x00, 0x00,
+    0x67, 0x3f, 0xff, 0xfd, 0xd7, 0xb5, 0x24, 0x66, 0x17, 0xff, 0xef, 0xef, 0xd1, 0x4b, 0xfa, 0x00,
+    0x4d, 0xb4, 0x7d, 0xf3, 0xc8, 0xd2, 0xf7, 0x90, 0x00, 0xa3, 0xb2, 0x81, 0x00, 0x64, 0x80, 0x82,
+    0x49, 0x83, 0x42, 0x00, 0x06, 0x30, 0x03, 0xb6, 0x00, 0x38, 0x24, 0x1c, 0x18, 0x8c, 0x00, 0x00,
+    0x30, 0x60, 0x00, 0x00, 0x67, 0x3f, 0xff, 0xfd, 0xd7, 0xb5, 0x24, 0x66, 0x17, 0xff, 0xef, 0xef,
+    0xd1, 0x4b, 0xfa, 0x00, 0x4d, 0xb4, 0x7d, 0xf3, 0xc8, 0xd2, 0xf7, 0x90, 0x00, 0xa3, 0xb3, 0x81,
+    0x00, 0xc8, 0x80, 0x82, 0x49, 0x83, 0x42, 0x00, 0x09, 0x50, 0x03, 0xb6, 0x00, 0x38, 0x24, 0x1c,
+    0x18, 0x8c, 0x00, 0x00, 0x30, 0x60, 0x00, 0x00, 0x67, 0x3f, 0xff, 0xfd, 0xd7, 0xb4, 0x9d, 0xef,
+    0xbe, 0x36, 0x3f, 0xfd, 0x22, 0x86, 0x27, 0xf5, 0x32, 0x62, 0x9b, 0xba, 0xea, 0xf9, 0xcd, 0xc1,
+    0x6a, 0x80, 0xa3, 0xb3, 0x81, 0x01, 0x2c, 0x80, 0x82, 0x49, 0x83, 0x42, 0x00, 0x09, 0x50, 0x03,
+    0xb6, 0x00, 0x38, 0x24, 0x1c, 0x18, 0x8c, 0x00, 0x00, 0x30, 0x60, 0x00, 0x00, 0x67, 0x3f, 0xff,
+    0xfd, 0xd7, 0xb4, 0x9d, 0xef, 0xbe, 0x36, 0x3f, 0xfd, 0x22, 0x86, 0x27, 0xf5, 0x32, 0x62, 0x9b,
+    0xba, 0xea, 0xf9, 0xcd, 0xc1, 0x6a, 0x80, 0xa3, 0xb2, 0x81, 0x01, 0x90, 0x80, 0x82, 0x49, 0x83,
+    0x42, 0x00, 0x06, 0x30, 0x03, 0xb6, 0x00, 0x38, 0x24, 0x1c, 0x18, 0x8c, 0x00, 0x00, 0x30, 0x60,
+    0x00, 0x00, 0x67, 0x3f, 0xff, 0xfd, 0xd7, 0xb5, 0x24, 0x66, 0x17, 0xff, 0xef, 0xef, 0xd1, 0x4b,
+    0xfa, 0x00, 0x4d, 0xb4, 0x7d, 0xf3, 0xc8, 0xd2, 0xf7, 0x90, 0x00, 0xa3, 0xb2, 0x81, 0x01, 0xf4,
+    0x80, 0x82, 0x49, 0x83, 0x42, 0x00, 0x06, 0x30, 0x03, 0xb6, 0x00, 0x38, 0x24, 0x1c, 0x18, 0x8c,
+    0x00, 0x00, 0x30, 0x60, 0x00, 0x00, 0x67, 0x3f, 0xff, 0xfd, 0xd7, 0xb5, 0x24, 0x66, 0x17, 0xff,
+    0xef, 0xef, 0xd1, 0x4b, 0xfa, 0x00, 0x4d, 0xb4, 0x7d, 0xf3, 0xc8, 0xd2, 0xf7, 0x90, 0x00, 0x1c,
+    0x53, 0xbb, 0x6b, 0xea, 0xbb, 0x8f, 0xb3, 0x81, 0x00, 0xb7, 0x8a, 0xf7, 0x81, 0x01, 0xf1, 0x82,
+    0x01, 0x6c, 0xf0, 0x81, 0x03, 0xbb, 0x8f, 0xb3, 0x81, 0x64, 0xb7, 0x8a, 0xf7, 0x81, 0x01, 0xf1,
+    0x82, 0x01, 0x6c, 0xf0, 0x81, 0x37, 0xbb, 0x8f, 0xb3, 0x81, 0xc8, 0xb7, 0x8a, 0xf7, 0x81, 0x01,
+    0xf1, 0x82, 0x01, 0x6c, 0xf0, 0x81, 0x6b, 0xbb, 0x90, 0xb3, 0x82, 0x01, 0x2c, 0xb7, 0x8a, 0xf7,
+    0x81, 0x01, 0xf1, 0x82, 0x01, 0x6c, 0xf0, 0x81, 0xa0, 0xbb, 0x90, 0xb3, 0x82, 0x01, 0x90, 0xb7,
+    0x8a, 0xf7, 0x81, 0x01, 0xf1, 0x82, 0x01, 0x6c, 0xf0, 0x81, 0xd5, 0xbb, 0x91, 0xb3, 0x82, 0x01,
+    0xf4, 0xb7, 0x8b, 0xf7, 0x81, 0x01, 0xf1, 0x82, 0x01, 0x6c, 0xf0, 0x82, 0x01, 0x09
+};
+
 void WriteMovie() {
     std::filesystem::create_directories("app0");
     std::ofstream file(MoviePath, std::ios::binary | std::ios::trunc);
@@ -923,6 +981,41 @@ void WritePs4ParamSfo() {
     Check(static_cast<bool>(file), "cannot write the PS4 param.sfo");
 }
 
+void TestPs4ResizedFrames() {
+    {
+        std::ofstream file(ResizingPath, std::ios::binary | std::ios::trunc);
+        file.write(reinterpret_cast<const char*>(ResizingMovie.data()), static_cast<std::streamsize>(ResizingMovie.size()));
+        Check(static_cast<bool>(file), "cannot write the resizing movie");
+    }
+    Events events;
+    AvPlayerInitData init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "PS4 resizing init failed");
+    Check(sceAvPlayerAddSource(player, "/app0/resizing.webm") == 0, "PS4 resizing source failed");
+    Check(WaitFor([&] { return events.Seen(EventReady); }), "PS4 resizing ready event missing");
+    Check(sceAvPlayerSetAvSyncMode(player, 1) == 0, "PS4 resizing no-sync mode rejected");
+    Check(sceAvPlayerEnableStream(player, 0) == 0 && sceAvPlayerStart(player) == 0, "PS4 resizing start failed");
+    std::vector<std::uint32_t> pitches;
+    AvPlayerFrameInfoEx frame{};
+    Check(WaitFor([&] {
+        if (sceAvPlayerGetVideoDataEx(player, &frame)) {
+            const auto& video = frame.details.video;
+            pitches.push_back(video.pitch);
+            const auto width = video.pitch - video.crop_right_offset;
+            Check(video.pitch == (width + 63) / 64 * 64, "a resized PS4 frame does not have the pitch of its own width");
+            const auto* luma = static_cast<const std::uint8_t*>(frame.p_data);
+            for (const std::uint32_t row : {1u, 21u, 59u}) {
+                Check(std::abs(luma[row * video.pitch + 10] - 60) <= 6 && std::abs(luma[row * video.pitch + width - 10] - 180) <= 6, "a resized PS4 frame is not stored with its reported pitch");
+            }
+            const auto* chroma = luma + static_cast<std::size_t>(video.pitch) * video.height;
+            Check(std::abs(chroma[0] - 128) <= 6 && std::abs(chroma[video.pitch * 31u + width - 1] - 128) <= 6, "a resized PS4 frame has misplaced chroma");
+        }
+        return !sceAvPlayerIsActive(player);
+    }), "PS4 resizing playback never ended");
+    Check(pitches == std::vector<std::uint32_t>{128, 128, 192, 192, 128, 128}, "a PS4 process did not play every frame of a movie that changes its width");
+    Check(sceAvPlayerClose(player) == 0, "PS4 resizing close failed");
+}
+
 void TestPs4StreamTypes() {
     Events events;
     AvPlayerInitData init = InitData(&events);
@@ -939,6 +1032,7 @@ void TestPs4StreamTypes() {
         extended.this_size = sizeof(extended);
         Check(sceAvPlayerGetStreamInfoEx(player, index, &extended) == 0, "PS4 extended stream info failed");
         Check(extended.type == expected, "a PS4 process reports extended video as type 0 and audio as type 1");
+        if (index == VideoStream) Check(extended.details.video.pitch == Ps4Pitch && extended.details.video.crop_right_offset == Ps4Pitch - Width, "a PS4 process aligns the video pitch to 64");
     }
     Check(sceAvPlayerClose(player) == 0, "PS4 close failed");
 
@@ -948,6 +1042,10 @@ void TestPs4StreamTypes() {
     Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "PS4 auto start source failed");
     AvPlayerFrameInfo frame{};
     Check(WaitFor([&] { return sceAvPlayerGetVideoData(player, &frame) != 0; }), "PS4 auto start never produced a video frame");
+    const auto* luma = static_cast<const std::uint8_t*>(frame.p_data);
+    for (const int row : {1, 21, 41}) {
+        Check(std::abs(luma[row * Ps4Pitch + 10] - luma[10]) <= 6 && std::abs(luma[row * Ps4Pitch + 90] - (255 - luma[10])) <= 6, "a PS4 video frame is not stored with a 64-byte aligned pitch");
+    }
     AvPlayerFrameInfo sound{};
     Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &sound) != 0; }), "PS4 auto start did not enable the audio stream");
     CheckEnglishAudio(sound);
@@ -1317,6 +1415,37 @@ void TestSampleAspect() {
     CheckAspectRatios(explicitUnspecified, true, 1.0f, 1.0f, "explicit sample aspect ratio ID 0");
 }
 
+void TestFullRangeVideo() {
+    auto movie = Movie;
+    constexpr std::array<std::uint8_t, 26> sps{
+        0x67, 0x64, 0x00, 0x0b, 0xac, 0x76, 0x11, 0x1c, 0x9e, 0x7b, 0x9b, 0x20, 0x00,
+        0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x07, 0x81, 0xe2, 0x85, 0x30, 0x8c, 0x00
+    };
+    constexpr std::size_t spsOffset = 559;
+    std::copy(sps.begin(), sps.end(), movie.begin() + spsOffset);
+    {
+        std::ofstream file("app0/fullrange.mp4", std::ios::binary | std::ios::trunc);
+        file.write(reinterpret_cast<const char*>(movie.data()), static_cast<std::streamsize>(movie.size()));
+        Check(static_cast<bool>(file), "cannot write the full-range movie");
+    }
+    Events events;
+    AvPlayerInitData init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "full-range init failed");
+    Check(sceAvPlayerAddSource(player, "/app0/fullrange.mp4") == 0, "full-range add source failed");
+    Check(WaitFor([&] { return events.Seen(EventReady); }), "full-range ready event missing");
+    Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "full-range enable video failed");
+    Check(sceAvPlayerSetAvSyncMode(player, 1) == 0, "full-range no-sync mode rejected");
+    Check(sceAvPlayerStart(player) == 0, "full-range start failed");
+    AvPlayerFrameInfoEx frame{};
+    Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "full-range frame missing");
+    Check(frame.details.video.video_full_range_flag && FrameIndex(frame.timestamp) == 0, "the first full-range frame is not marked full range");
+    const int luma = static_cast<const std::uint8_t*>(frame.p_data)[2 * Pitch + 10];
+    Check(std::abs(luma - LumaFor(0)) <= 6, "a full-range picture's luma " + std::to_string(LumaFor(0)) + " was written as " + std::to_string(luma));
+    CheckVideoPicture(frame);
+    Check(sceAvPlayerClose(player) == 0, "full-range close failed");
+}
+
 void TestWithoutAllocators() {
     AvPlayerInitData init = InitData(nullptr);
     init.memory_replacement = {};
@@ -1603,6 +1732,76 @@ void TestNonzeroMediaOrigin() {
         Check(frame.timestamp <= position + 35 && frame.timestamp + 35 >= position, "video timestamp is outside the source-relative frame interval");
         Check(sceAvPlayerClose(player) == 0, "offset media close failed");
     }
+}
+
+std::vector<std::size_t> FindBoxes(std::span<const std::uint8_t> movie, std::string_view type) {
+    std::vector<std::size_t> found;
+    const auto walk = [&](const auto& self, std::size_t offset, std::size_t end) -> void {
+        while (offset + 8 <= end) {
+            const std::size_t size = std::size_t{movie[offset]} << 24 | std::size_t{movie[offset + 1]} << 16 | std::size_t{movie[offset + 2]} << 8 | movie[offset + 3];
+            if (size < 8 || size > end - offset) return;
+            const std::string_view name(reinterpret_cast<const char*>(movie.data() + offset + 4), 4);
+            if (name == type) found.push_back(offset);
+            if (name == "moov" || name == "trak" || name == "mdia" || name == "minf" || name == "stbl" || name == "edts") self(self, offset + 8, offset + size);
+            offset += size;
+        }
+    };
+    walk(walk, 0, movie.size());
+    return found;
+}
+
+void TestCoarseVideoTimeBaseOrigin() {
+    auto movie = Movie;
+    const auto read = [&](std::size_t at) {
+        return std::uint32_t{movie[at]} << 24 | std::uint32_t{movie[at + 1]} << 16 | std::uint32_t{movie[at + 2]} << 8 | movie[at + 3];
+    };
+    const auto write = [&](std::size_t at, std::uint32_t value) {
+        for (std::size_t byte = 0; byte < 4; ++byte) movie[at + byte] = static_cast<std::uint8_t>(value >> (24 - 8 * byte));
+    };
+    const auto mdhd = FindBoxes(movie, "mdhd");
+    const auto stts = FindBoxes(movie, "stts");
+    const auto ctts = FindBoxes(movie, "ctts");
+    const auto edts = FindBoxes(movie, "edts");
+    const auto elst = FindBoxes(movie, "elst");
+    Check(mdhd.size() == 3 && stts.size() == 3 && ctts.size() == 1 && edts.size() == 3 && elst.size() == 3, "unexpected MP4 fixture boxes");
+    Check(read(mdhd[0] + 20) == 15360 && read(stts[0] + 12) == 1 && read(stts[0] + 20) == 512, "unexpected MP4 fixture video timing");
+    write(mdhd[0] + 20, 30);
+    write(mdhd[0] + 24, read(mdhd[0] + 24) / 512);
+    write(stts[0] + 20, 1);
+    for (std::uint32_t entry = 0; entry < read(ctts[0] + 12); ++entry) {
+        Check(read(ctts[0] + 20 + 8 * entry) % 512 == 0, "unexpected MP4 fixture composition offset");
+        write(ctts[0] + 20 + 8 * entry, read(ctts[0] + 20 + 8 * entry) / 512);
+    }
+    std::memcpy(movie.data() + edts[0] + 4, "free", 4);
+    for (const std::size_t track : {1, 2}) {
+        write(elst[track] + 16, 480);
+        write(elst[track] + 20, 0xffffffffu);
+    }
+    {
+        std::ofstream file("app0/avplayer-coarse.mp4", std::ios::binary | std::ios::trunc);
+        file.write(reinterpret_cast<const char*>(movie.data()), static_cast<std::streamsize>(movie.size()));
+        Check(static_cast<bool>(file), "cannot write the edited MP4 fixture");
+    }
+    Events events;
+    AvPlayerInitData init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "coarse media init failed");
+    Check(sceAvPlayerAddSource(player, "/app0/avplayer-coarse.mp4") == 0, "coarse media add source failed");
+    Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "enable coarse media video failed");
+    Check(sceAvPlayerSetAvSyncMode(player, 1) == 0, "coarse media no-sync mode rejected");
+    Check(sceAvPlayerStart(player) == 0, "coarse media start failed");
+    std::vector<std::uint64_t> timestamps;
+    AvPlayerFrameInfoEx frame{};
+    Check(WaitFor([&] {
+        if (sceAvPlayerGetVideoDataEx(player, &frame)) timestamps.push_back(frame.timestamp);
+        return timestamps.size() >= 3;
+    }), "coarse media did not present three frames");
+    for (const std::uint64_t timestamp : timestamps) {
+        const double offset = static_cast<double>(timestamp) - (200.0 - 30.0) / 3.0;
+        const double frames = std::round(offset * 3.0 / 100.0);
+        Check(frames >= 0.0 && std::abs(offset - frames * 100.0 / 3.0) <= 1.0, "video timestamp " + std::to_string(timestamp) + " lost the 10 ms source origin");
+    }
+    Check(sceAvPlayerClose(player) == 0, "coarse media close failed");
 }
 
 void TestRestartAfterPausedJumpKeepsClockRunning() {
@@ -2636,6 +2835,76 @@ void TestTrailingVideoAfterShortAudio() {
     Check(allocations.blocks.empty(), "trailing video allocations leaked");
 }
 
+void TestLoopKeepsBufferedAudioGapless() {
+    Events events;
+    AvPlayerInitData init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "gapless loop init failed");
+    Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "gapless loop source failed");
+    Check(WaitFor([&] { return events.Seen(EventReady); }), "gapless loop ready missing");
+    Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "gapless loop video failed");
+    Check(sceAvPlayerEnableStream(player, EnglishAudioStream) == 0, "gapless loop audio failed");
+    Check(sceAvPlayerSetLooping(player, 1) == 0, "gapless loop looping failed");
+    AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 0.0);
+    Check(sceAvPlayerStart(player) == 0, "gapless loop start failed");
+    Check(WaitFor([&] { return events.Seen(EventPlay); }), "gapless loop play missing");
+    AvPlayerFrameInfoEx frame{};
+    AvPlayerFrameInfo sound{};
+    Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "gapless loop first video missing");
+    std::uint64_t lastAudio = 0;
+    std::uint64_t clock = 0;
+    const bool wrapped = WaitFor([&] {
+        sceAvPlayerGetVideoDataEx(player, &frame);
+        if (!sceAvPlayerGetAudioData(player, &sound)) return false;
+        if (sound.timestamp < lastAudio) return true;
+        lastAudio = sound.timestamp;
+        clock = sceAvPlayerCurrentTime(player);
+        return false;
+    });
+    Check(lastAudio >= 900 && clock <= lastAudio && clock + 50 >= lastAudio, "gapless loop did not buffer the pass ahead of the clock");
+    Check(wrapped, "the loop withheld the next pass's audio from a buffering title: audio " + std::to_string(lastAudio) + ", clock " + std::to_string(clock));
+    Check(sceAvPlayerClose(player) == 0, "gapless loop close failed");
+    std::lock_guard lock(allocations.mutex);
+    Check(allocations.blocks.empty(), "gapless loop allocations leaked");
+}
+
+void TestLoopKeepsTrailingVideoAfterShortAudio() {
+    WriteShortAudioMovie();
+    Events events;
+    AvPlayerInitData init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "looping trailing video init failed");
+    Check(sceAvPlayerAddSource(player, "/app0/short-audio.mp4") == 0, "looping trailing video source failed");
+    Check(WaitFor([&] { return events.Seen(EventReady); }), "looping trailing video ready missing");
+    Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "looping trailing video stream failed");
+    Check(sceAvPlayerEnableStream(player, EnglishAudioStream) == 0, "looping trailing video audio failed");
+    Check(sceAvPlayerSetLooping(player, 1) == 0, "looping trailing video looping failed");
+    Check(sceAvPlayerStart(player) == 0, "looping trailing video start failed");
+    Check(WaitFor([&] { return events.Seen(EventPlay); }), "looping trailing video play missing");
+    AvPlayerFrameInfo sound{};
+    std::uint64_t lastAudio = 0;
+    std::uint64_t latestVideo = 0;
+    const auto audioWraps = [&] {
+        if (!sceAvPlayerGetAudioData(player, &sound)) return false;
+        const bool wrapped = sound.timestamp < lastAudio;
+        if (!wrapped) lastAudio = sound.timestamp;
+        return wrapped;
+    };
+    Check(WaitFor([&] {
+        AvPlayerFrameInfoEx frame{};
+        if (sceAvPlayerGetVideoDataEx(player, &frame)) latestVideo = std::max(latestVideo, frame.timestamp);
+        return audioWraps();
+    }), "looping trailing video audio never wrapped");
+    Check(lastAudio > 0 && lastAudio < 500, "looping trailing video audio timestamp unexpected");
+    Check(latestVideo >= 800, "the loop dropped the video after the end of the audio: audio " + std::to_string(lastAudio) + ", video " + std::to_string(latestVideo));
+    for (int pass = 0; pass < 3; ++pass) {
+        lastAudio = 0;
+        Check(WaitFor(audioWraps), "looping audio stalled when video was no longer taken");
+    }
+    Check(sceAvPlayerClose(player) == 0, "looping trailing video close failed");
+    std::lock_guard lock(allocations.mutex);
+    Check(allocations.blocks.empty(), "looping trailing video allocations leaked");
+}
 }
 
 namespace {
@@ -2909,6 +3178,7 @@ int main(int argc, char** argv) {
             WritePs4ParamSfo();
             WriteMovie();
             TestPs4StreamTypes();
+            TestPs4ResizedFrames();
             std::puts("AvPlayer PS4 process tests passed");
             return 0;
         }
@@ -2937,6 +3207,7 @@ int main(int argc, char** argv) {
         TestChangeStream();
         TestExtendedExports();
         TestSampleAspect();
+        TestFullRangeVideo();
         TestWithoutAllocators();
         TestOptionalVideoBuffersRespectMemoryLimit();
         TestFileReplacementAutoStart();
@@ -2945,6 +3216,7 @@ int main(int argc, char** argv) {
         TestPs5ExtendedInitLayout();
         TestAutoStartKeepsStartedPlayback();
         TestNonzeroMediaOrigin();
+        TestCoarseVideoTimeBaseOrigin();
         TestRestartAfterPausedJumpKeepsClockRunning();
         TestJumpPastTheLatestTimeReportsTheDuration();
         TestUnsyncedVideoKeepsUpWithAudio();
@@ -2960,6 +3232,8 @@ int main(int argc, char** argv) {
         TestAudioEofClockRebase();
         TestAudioClockAdvancesAfterEof();
         TestTrailingVideoAfterShortAudio();
+        TestLoopKeepsBufferedAudioGapless();
+        TestLoopKeepsTrailingVideoAfterShortAudio();
         {
             errno = 71;
             Check(sceAvPlayerInit(reinterpret_cast<AvPlayerInitData*>(static_cast<std::uintptr_t>(0x10))) == nullptr && errno == 71,

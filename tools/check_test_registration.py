@@ -1,6 +1,8 @@
 from collections import defaultdict
 import argparse
 import ast
+import errno
+import io
 import itertools
 import json
 import os
@@ -161,10 +163,18 @@ def cpp_source(text, keep_strings=False):
     return "".join(out)
 
 
+def read_cache(build):
+    cache = Path(build) / "CMakeCache.txt"
+    try:
+        return cache.read_text(encoding="utf-8-sig").splitlines()
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{cache}: {error}") from error
+
+
 def ninja(build):
     program, generator = None, None
     configurations = []
-    for line in (Path(build) / "CMakeCache.txt").read_text(encoding="utf-8-sig").splitlines():
+    for line in read_cache(build):
         if line.startswith("CMAKE_MAKE_PROGRAM:"):
             program = line.partition("=")[2]
         elif line.startswith("CMAKE_GENERATOR:"):
@@ -228,7 +238,7 @@ def compiled(build):
 
 def skipped_libraries(build):
     enabled = False
-    for line in (Path(build) / "CMakeCache.txt").read_text(encoding="utf-8-sig").splitlines():
+    for line in read_cache(build):
         name, _, value = line.partition(":")
         on = value.partition("=")[2].strip().upper() in ("ON", "1", "TRUE", "YES", "Y")
         if name in ("ANYPS5_RELINKER_ONLY", "ANYPS5_BUILD_WASM") and on:
@@ -240,7 +250,7 @@ def skipped_libraries(build):
 
 def source_directory(build):
     cache = Path(build) / "CMakeCache.txt"
-    for line in cache.read_text(encoding="utf-8-sig").splitlines():
+    for line in read_cache(build):
         name, _, value = line.partition("=")
         if name == "CMAKE_HOME_DIRECTORY:INTERNAL" and value:
             return Path(value)
@@ -812,6 +822,36 @@ _DEFAULT_UNRUN_SCRIPTS = unrun_scripts
 _DEFAULT_UNSELECTED_CLASSES = unselected_classes
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
+def emit_stdout(*values, sep=" ", end="\n"):
+    write_stdout(sep.join(str(value) for value in values) + end)
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -839,20 +879,20 @@ def main(argv=None):
         except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
             parser.error(f"--scripts reads the source tree from git, so run it in a git checkout: {error}")
         if args.json:
-            print(json.dumps({"mode": "scripts", "tests": scripts, "unregistered": unrun, "unselected": unselected,
+            emit_stdout(json.dumps({"mode": "scripts", "tests": scripts, "unregistered": unrun, "unselected": unselected,
                               "registered": sorted(set(scripts) - set(unrun))}, sort_keys=True))
             return int(bool(unrun or unselected))
         for name in unrun:
-            print(f"error: {name} is a test script that no add_test or workflow runs")
+            emit_stdout(f"error: {name} is a test script that no add_test or workflow runs")
         for name, classes in unselected.items():
-            print(f"error: {name} runs only some of its test classes; never run: {', '.join(classes)}")
+            emit_stdout(f"error: {name} runs only some of its test classes; never run: {', '.join(classes)}")
         if unrun:
-            print(f"{len(unrun)} test script(s) would never run: register each with add_test, or run it from a workflow")
+            emit_stdout(f"{len(unrun)} test script(s) would never run: register each with add_test, or run it from a workflow")
         if unselected:
-            print(f"{len(unselected)} test script(s) leave test classes unrun: name each class in an add_test, or run the whole script")
+            emit_stdout(f"{len(unselected)} test script(s) leave test classes unrun: name each class in an add_test, or run the whole script")
         if unrun or unselected:
             return 1
-        print(f"{len(scripts)} test script(s), each run by an add_test or a workflow")
+        emit_stdout(f"{len(scripts)} test script(s), each run by an add_test or a workflow")
         return 0
     try:
         every = sorted(built(args.build))
@@ -863,41 +903,41 @@ def main(argv=None):
         parser.error(str(error))
     if args.list:
         for name in every:
-            print(f"{'run' if name in run else 'NOT RUN'}  {name}")
+            emit_stdout(f"{'run' if name in run else 'NOT RUN'}  {name}")
         return 0
     unrun = sorted(set(every) - run)
     stale = sorted(KNOWN_UNRUN & run)
     fresh = sorted(set(unrun) - KNOWN_UNRUN)
     if args.json:
-        print(json.dumps({"mode": "executables", "tests": every, "registered": sorted(set(every) & run),
+        emit_stdout(json.dumps({"mode": "executables", "tests": every, "registered": sorted(set(every) & run),
                           "unregistered": unrun, "known_unrun": sorted(set(unrun) & KNOWN_UNRUN),
                           "stale_exceptions": stale, "new_unregistered": fresh,
                           "unbuilt_exports": None if unbuilt is None else [path.as_posix() for path in unbuilt]}, sort_keys=True))
         return int(not every or bool(stale or fresh or unbuilt))
     if not every:
-        print(f"no test executables found under {args.build}; is it configured with -DBUILD_TESTING=ON?")
+        emit_stdout(f"no test executables found under {args.build}; is it configured with -DBUILD_TESTING=ON?")
         return 1
     for name in sorted(set(unrun) & KNOWN_UNRUN):
-        print(f"note: {name} is built and not run, as recorded")
+        emit_stdout(f"note: {name} is built and not run, as recorded")
     for name in sorted(skipped or ()):
-        print(f"note: {name} is not built in this ASan/TSan configuration")
+        emit_stdout(f"note: {name} is not built in this ASan/TSan configuration")
     for name in stale:
-        print(f"error: {name} is run by ctest now; remove it from KNOWN_UNRUN")
+        emit_stdout(f"error: {name} is run by ctest now; remove it from KNOWN_UNRUN")
     for name in fresh:
-        print(f"error: {name} is built but no ctest test runs it")
+        emit_stdout(f"error: {name} is built but no ctest test runs it")
     if fresh:
-        print(f"{len(fresh)} test executable(s) would never run: ctest reports a full pass over what it knows, so a test nobody registered is invisible in CI")
+        emit_stdout(f"{len(fresh)} test executable(s) would never run: ctest reports a full pass over what it knows, so a test nobody registered is invisible in CI")
     for path in unbuilt or []:
-        print(f"error: {path.as_posix()} defines APS5_VABI functions but no target compiles it")
+        emit_stdout(f"error: {path.as_posix()} defines APS5_VABI functions but no target compiles it")
     if unbuilt:
-        print(f"{len(unbuilt)} library source(s) are never built: their exports are counted but never exported; list each in its library's add_library or target_sources")
+        emit_stdout(f"{len(unbuilt)} library source(s) are never built: their exports are counted but never exported; list each in its library's add_library or target_sources")
     if stale or fresh or unbuilt:
         return 1
-    print(f"{len(every)} test executable(s), {len(unrun)} built and not run as recorded, none new")
+    emit_stdout(f"{len(every)} test executable(s), {len(unrun)} built and not run as recorded, none new")
     if unbuilt is None:
-        print("the core/libs/prx libraries are not part of this build; library sources were not checked")
+        emit_stdout("the core/libs/prx libraries are not part of this build; library sources were not checked")
     else:
-        print("every core/libs/prx source that defines an APS5_VABI function is compiled")
+        emit_stdout("every core/libs/prx source that defines an APS5_VABI function is compiled")
     return 0
 
 

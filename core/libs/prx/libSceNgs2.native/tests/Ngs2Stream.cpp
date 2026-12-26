@@ -260,6 +260,12 @@ static void TestNoBlocksForClearedVoice() {
     Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS, Ngs2SamplerVoiceWaveformBlocksParam{{}, &Unused, 0, 0, &unused});
     Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS, Ngs2SamplerVoiceWaveformBlocksParam{{}, &Unused, SCE_NGS2_WAVEFORM_BLOCKS_FLAG_RESET, 0, &unused});
     const float level = 1.0f;
+    Control(voice, SCE_NGS2_VOICE_PARAM_MATRIX_LEVELS, Ngs2VoiceMatrixLevelsParam{{}, 0, 1, &level});
+    const Ngs2VoiceMatrixLevelsParam nullLevels{{sizeof(Ngs2VoiceMatrixLevelsParam), 0, SCE_NGS2_VOICE_PARAM_MATRIX_LEVELS}, 0, 0, nullptr};
+    Require(sceNgs2VoiceControl(voice, &nullLevels.header) == static_cast<int>(0x804A8030));
+    Ngs2VoiceMatrixInfo matrix{};
+    Require(sceNgs2VoiceGetMatrixInfo(voice, 0, &matrix, sizeof(matrix)) == SCE_NGS2_OK);
+    Require(matrix.num_levels == 1 && matrix.levels[0] == level);
     Control(voice, SCE_NGS2_VOICE_PARAM_MATRIX_LEVELS, Ngs2VoiceMatrixLevelsParam{{}, 0, 0, &level});
     Require(Throws([&] { Control(voice, SCE_NGS2_VOICE_PARAM_MATRIX_LEVELS, Ngs2VoiceMatrixLevelsParam{{}, 1, 0, &level}); }));
     Require(Flags(voice) == 0);

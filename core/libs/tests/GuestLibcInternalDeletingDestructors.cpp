@@ -30,6 +30,17 @@ void Require(bool condition, const char* message) {
     std::abort();
 }
 
+template <typename Fn>
+void RequireGuestFault(Fn action, const char* name, const char* message) {
+    bool faulted = false;
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        faulted = std::strncmp(error.what(), name, std::strlen(name)) == 0 && std::strstr(error.what(), "faults on") != nullptr;
+    }
+    Require(faulted, message);
+}
+
 void* APS5_VABI TestAllocate(std::size_t size) { return std::malloc(size); }
 void APS5_VABI TestFree(void* pointer) {
     if (releases < released.size()) released[releases] = pointer;
@@ -170,7 +181,12 @@ void CheckFilesystemDeletes() {
 
 void CheckNumpunctDestructors() {
     using Destructor = void (APS5_VABI*)(GuestLocale::NumpunctFacet*);
-    for (const Destructor destroy : {libSceLibcInternalInventory_167_nid_no_patch, _ZNSt8numpunctIcED2Ev_nid_postfix}) {
+    struct DestructorCase {
+        Destructor destroy;
+        const char* name;
+    };
+    for (const DestructorCase item : {DestructorCase{libSceLibcInternalInventory_167_nid_no_patch, "libSceLibcInternalInventory_167_nid_no_patch"}, DestructorCase{_ZNSt8numpunctIcED2Ev_nid_postfix, "_ZNSt8numpunctIcED2Ev_nid_postfix"}}) {
+        const Destructor destroy = item.destroy;
         GuestLocale::NumpunctFacet facet{};
         NumpunctConstruct_nid_no_patch(&facet, 0);
         const GuestLocale::NumpunctFacet before = facet;
@@ -178,13 +194,7 @@ void CheckNumpunctDestructors() {
         lastReleased = nullptr;
         destroy(&facet);
         Require(releases == 3 && lastReleased == before.truename, "the numpunct<char> destructor releases the grouping and both bool names");
-        bool rejected = false;
-        try {
-            destroy(nullptr);
-        } catch (const std::invalid_argument&) {
-            rejected = true;
-        }
-        Require(rejected, "the numpunct<char> destructor rejects a null facet");
+        RequireGuestFault([&] { destroy(nullptr); }, item.name, "the numpunct<char> destructor faults on a null facet");
     }
     auto* facet = static_cast<GuestLocale::NumpunctFacet*>(_Znwm_nid_postfix(sizeof(GuestLocale::NumpunctFacet)));
     NumpunctConstruct_nid_no_patch(facet, 0);
@@ -192,13 +202,7 @@ void CheckNumpunctDestructors() {
     lastReleased = nullptr;
     _ZNSt8numpunctIcED0Ev_nid_postfix(facet);
     Require(releases == 4 && lastReleased == facet, "the numpunct<char> deleting destructor tidies the facet and then releases it");
-    bool rejected = false;
-    try {
-        _ZNSt8numpunctIcED0Ev_nid_postfix(nullptr);
-    } catch (const std::invalid_argument&) {
-        rejected = true;
-    }
-    Require(rejected, "the numpunct<char> deleting destructor rejects a null facet");
+    RequireGuestFault([] { _ZNSt8numpunctIcED0Ev_nid_postfix(nullptr); }, "_ZNSt8numpunctIcED0Ev_nid_postfix", "the numpunct<char> deleting destructor faults on a null facet");
 }
 
 }

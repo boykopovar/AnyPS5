@@ -27,6 +27,7 @@ namespace {
 
 constexpr int nullPointer = static_cast<int>(0x817B1225);
 constexpr int invalidValue = static_cast<int>(0x817B11FE);
+constexpr int notConnected = static_cast<int>(0x817B1065);
 constexpr int receiveTimedOut = static_cast<int>(0x817B1222);
 constexpr int savedErrno = 71;
 
@@ -354,6 +355,23 @@ void UnmappedReadDataAsync(int tmpl) {
     Require(sceHttp2DeleteRequest(request) == 0);
 }
 
+void UnmappedAsyncOption(int tmpl) {
+    const std::string url = ServePlainHttpOnce("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone");
+    const int request = sceHttp2CreateRequestWithURL(tmpl, "GET", url.c_str(), 0);
+    Require(request > 0);
+    auto* const unmapped = reinterpret_cast<Http2AsyncOption*>(0x10);
+    RequireErrno(sceHttp2SendRequestAsync(request, nullptr, 0, unmapped, nullptr), invalidValue);
+    Http2AsyncResult result{};
+    Require(sceHttp2WaitAsync(request, &result, nullptr, nullptr) == notConnected);
+    Require(sceHttp2SendRequest(request, nullptr, 0) == 0);
+    std::array<char, 4> body{};
+    RequireErrno(sceHttp2ReadDataAsync(request, body.data(), body.size(), unmapped, nullptr), invalidValue);
+    Require(sceHttp2WaitAsync(request, &result, nullptr, nullptr) == notConnected);
+    Require(sceHttp2ReadData(request, body.data(), body.size()) == 4);
+    Require(std::string(body.data(), body.size()) == "done");
+    Require(sceHttp2DeleteRequest(request) == 0);
+}
+
 void UnmappedSendRequest(int tmpl) {
     const std::string url = ServePlainHttpOnce("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone");
     const int request = sceHttp2CreateRequestWithURL(tmpl, "POST", url.c_str(), 8);
@@ -447,6 +465,26 @@ SynchronizedBodyServer ServeSynchronizedBodyOnce(const std::string& headers, con
         CloseSocket(listener);
     }).detach();
     return {url, std::move(bodySent), std::move(sendBodyPromise)};
+}
+
+void UnmappedWaitTimeout(int tmpl) {
+    auto server = ServeSynchronizedBodyOnce("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n", "done");
+    const int request = sceHttp2CreateRequestWithURL(tmpl, "GET", server.url.c_str(), 0);
+    Require(request > 0);
+    Require(sceHttp2SendRequest(request, nullptr, 0) == 0);
+    std::array<char, 4> body{};
+    Require(sceHttp2ReadDataAsync(request, body.data(), body.size(), nullptr, nullptr) == 0);
+    Http2AsyncResult result{};
+    RequireErrno(sceHttp2WaitAsync(request, &result, reinterpret_cast<std::uint32_t*>(0x10), nullptr), invalidValue);
+    static const std::uint32_t readOnlyTimeout = 1000000;
+    RequireErrno(sceHttp2WaitAsync(request, &result, const_cast<std::uint32_t*>(&readOnlyTimeout), nullptr), invalidValue);
+    server.sendBody.set_value();
+    std::uint32_t timeout = 2000000;
+    Require(sceHttp2WaitAsync(request, &result, &timeout, nullptr) == 0);
+    Require(timeout > 0 && timeout <= 2000000);
+    Require(result.req_id == request && result.event_type == 1 && result.result == 4);
+    Require(std::string(body.data(), body.size()) == "done");
+    Require(sceHttp2DeleteRequest(request) == 0);
 }
 
 struct BoundaryBodyServer {
@@ -640,9 +678,13 @@ void BoundaryReadReturnsPrefixAndStaysUsable(int tmpl) {
     Require(first == 16384);
     for (int index = 0; index < first; ++index) Require(buffer[static_cast<std::size_t>(index)] == static_cast<std::uint8_t>('C'));
     Require(server.remainderSent.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
-    const int second = sceHttp2ReadData(request, buffer.data() + 16384, 16384);
-    Require(second == 16384);
-    for (int index = 0; index < second; ++index) Require(buffer[16384 + static_cast<std::size_t>(index)] == static_cast<std::uint8_t>('D'));
+    std::size_t second = 0;
+    while (second < 16384) {
+        const int count = sceHttp2ReadData(request, buffer.data() + 16384 + second, 16384 - second);
+        Require(count > 0);
+        second += static_cast<std::size_t>(count);
+    }
+    for (std::size_t index = 0; index < second; ++index) Require(buffer[16384 + index] == static_cast<std::uint8_t>('D'));
     Require(sceHttp2ReadData(request, buffer.data(), buffer.size()) == 0);
     Require(sceHttp2DeleteRequest(request) == 0);
 }
@@ -722,6 +764,8 @@ int main() {
 #endif
     UnmappedReadData(tmpl);
     UnmappedReadDataAsync(tmpl);
+    UnmappedAsyncOption(tmpl);
+    UnmappedWaitTimeout(tmpl);
     UnmappedSendRequest(tmpl);
     OversizedSendRequest(tmpl);
     UnmappedGzipReadData(context);

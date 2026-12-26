@@ -1,5 +1,6 @@
 import codecs
 import contextlib
+import ctypes
 import io
 import json
 import os
@@ -46,6 +47,25 @@ class RedactTests(unittest.TestCase):
             r"opened //FILEHOST/Share\Example/games/title.elf",
             home="\\\\FileHost\\Share\\Example\\", user="", host="")
         self.assertEqual(out, "opened ~/games/title.elf")
+
+    def test_windows_short_home_is_redacted(self):
+        with patch.object(bug_report, "short_path", return_value=r"C:\Users\ANAMAR~1.NOV", create=True):
+            out = bug_report.redact(
+                r"C:\Users\ANAMAR~1.NOV\AppData\Local\Temp\run.log and C:\Users\anamaria.novak\run.log",
+                home=r"C:\Users\anamaria.novak", user="anamaria.novak", host="")
+        self.assertEqual(out, r"~\AppData\Local\Temp\run.log and ~\run.log")
+
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows short path names")
+    def test_short_name_of_an_existing_windows_home_is_redacted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve() / "anamaria.novak"
+            home.mkdir()
+            buffer = ctypes.create_unicode_buffer(32768)
+            self.assertTrue(ctypes.windll.kernel32.GetShortPathNameW(str(home), buffer, len(buffer)))
+            if buffer.value == str(home):
+                self.skipTest("the volume has no short path names")
+            out = bug_report.redact(buffer.value + r"\run.log", home=str(home), user="anamaria.novak", host="")
+        self.assertEqual(out, r"~\run.log")
 
     def test_posix_home_is_not_replaced_inside_a_sibling_directory(self):
         out = bug_report.redact(
@@ -501,6 +521,34 @@ class MainTests(unittest.TestCase):
         self.assertIn("bug_report:", err)
         self.assertFalse((self.root / "b.zip").exists())
 
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        target = self.root / "closed-pipe.zip"
+        command = [sys.executable, bug_report.__file__, "--report", str(self.report), "--log", "",
+                   "--input-config", "", "--out", str(target)]
+        for options in ([], ["--preview"]):
+            with self.subTest(options=options):
+                if target.exists():
+                    target.unlink()
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run([*command, *options], stdout=write_fd, stderr=subprocess.PIPE)
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b"")
+
+    def test_report_errors_name_the_rejected_report(self):
+        for document in ("not json", "[]"):
+            with self.subTest(document=document):
+                self.report.write_text(document, encoding="utf-8")
+                code, out, err = self.run_main(["--report", str(self.report), "--log", "", "--input-config", "",
+                                                "--out", str(self.root / "b.zip")])
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertIn(self.report.name, err)
+                self.assertFalse((self.root / "b.zip").exists())
+
     def test_non_ascii_paths_with_cp1252_stdio_are_reported_as_utf8(self):
         env = dict(os.environ, PYTHONIOENCODING="cp1252", PYTHONUTF8="0")
         out = self.root / "bundle-\u2603.zip"
@@ -570,6 +618,54 @@ class HostTextTests(unittest.TestCase):
                 patch.object(bug_report.os, "cpu_count", return_value=8):
             text = bug_report.host_text()
         self.assertEqual(text.splitlines(), ["os: Linux 6.1.0", "machine: x86_64", "processor: unknown", "logical cpus: 8", f"python: {bug_report.platform.python_version()}"])
+
+
+class WriteStdoutTests(unittest.TestCase):
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = bug_report.sys.stdout
+        try:
+            bug_report.sys.stdout = None
+            bug_report.write_stdout("output")
+        finally:
+            bug_report.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = bug_report.sys.stdout
+        try:
+            broken = BrokenPipe()
+            bug_report.sys.stdout = broken
+            with patch.object(bug_report.os, "open", side_effect=OSError(24, "too many open files")):
+                bug_report.write_stdout("output")
+            self.assertIsNot(bug_report.sys.stdout, broken)
+            bug_report.sys.stdout.flush()
+        finally:
+            bug_report.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = bug_report.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            bug_report.sys.stdout = broken
+            with patch.object(bug_report.os, "open", return_value=devnull), \
+                    patch.object(bug_report.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                bug_report.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(bug_report.sys.stdout, broken)
+            bug_report.sys.stdout.flush()
+        finally:
+            bug_report.sys.stdout = original
 
 
 if __name__ == "__main__":

@@ -84,14 +84,6 @@ std::int32_t Pin(std::int64_t& index, std::int64_t limit) {
     return static_cast<std::int32_t>(index);
 }
 
-void InvalidateChunk(UText* text) {
-    text->chunkLength = 0;
-    text->chunkNativeLimit = 0;
-    text->chunkNativeStart = 0;
-    text->chunkOffset = 0;
-    text->nativeIndexingLimit = 0;
-}
-
 void AdjustPointer(UText* destination, const void** pointer, const UText* source) {
     auto* target = reinterpret_cast<char*>(const_cast<void*>(*pointer));
     auto* destinationBase = reinterpret_cast<char*>(destination);

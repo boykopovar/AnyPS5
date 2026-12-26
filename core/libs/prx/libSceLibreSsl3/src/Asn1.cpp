@@ -30,6 +30,15 @@ Asn1String ReadString(const Asn1String* string, const char* function) {
     return copy;
 }
 
+Asn1String ReadStringOrFault(const Asn1String* string, const char* function) {
+    Asn1String copy{};
+    const int savedErrno = errno;
+    const bool copied = string && GuestCopyIn_nid_no_patch(&copy, string, sizeof(copy));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(function);
+    return copy;
+}
+
 constexpr int Asn1Library = 13;
 constexpr int AnyFunction = 0xfff;
 constexpr int MallocFailure = 65;
@@ -124,22 +133,19 @@ void WriteCharacter(unsigned char*& output, std::uint32_t value) {
 
 extern "C" {
 unsigned char* APS5_VABI ASN1_STRING_data_nid_disambig1_nid_postfix(const Asn1String* string) {
-    if (!string) throw std::invalid_argument(std::string(__func__) + ": null string");
-    return ReadString(string, __func__).data;
+    return ReadStringOrFault(string, "ASN1_STRING_data").data;
 }
 
 const unsigned char* APS5_VABI ASN1_STRING_get0_data_nid_postfix(const Asn1String* string) {
-    if (!string) throw std::invalid_argument(std::string(__func__) + ": null string");
-    return ReadString(string, __func__).data;
+    return ReadStringOrFault(string, "ASN1_STRING_get0_data").data;
 }
 
 int APS5_VABI ASN1_STRING_length_nid_disambig1_nid_postfix(const Asn1String* string) {
-    if (!string) throw std::invalid_argument(std::string(__func__) + ": null string");
-    return ReadString(string, __func__).length;
+    return ReadStringOrFault(string, "ASN1_STRING_length").length;
 }
 
 int APS5_VABI ASN1_STRING_to_UTF8_nid_disambig1_nid_postfix(unsigned char** output, Asn1String* value) {
-    if (!value) return -1;
+    if (!output || !value) return -1;
     const Asn1String string = ReadString(value, __func__);
     const int width = CharacterWidth(string.type);
     if (width < 0) return -1;
@@ -161,7 +167,6 @@ int APS5_VABI ASN1_STRING_to_UTF8_nid_disambig1_nid_postfix(unsigned char** outp
         size += static_cast<std::size_t>(CharacterBytes(character));
         if (size > static_cast<std::size_t>(std::numeric_limits<int>::max() - 1)) throw std::length_error(std::string(__func__) + ": output length overflow");
     }
-    if (!output) throw std::invalid_argument(std::string(__func__) + ": null output");
     auto* result = static_cast<unsigned char*>(malloc_nid_postfix(size + 1));
     if (!result) {
         if (width == 0) Utf8Error(MallocFailure);

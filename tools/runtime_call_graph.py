@@ -5,6 +5,11 @@ import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import performance_capture
+import trace_digest
+
 
 OFFSET = re.compile(r"0x[0-9a-f]+\Z")
 
@@ -50,9 +55,14 @@ def _rank(edge):
 
 def load_graph(path, *, limit=None, consumer=None, provider=None, library=None, unresolved_only=False):
     try:
-        value = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        value = performance_capture.strict_json(Path(path).read_bytes(), str(path))
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
         raise ValueError(f"cannot read graph {path}: {error}") from error
+    return validate_graph(value, path, limit=limit, consumer=consumer, provider=provider, library=library,
+                          unresolved_only=unresolved_only)
+
+
+def validate_graph(value, path, *, limit=None, consumer=None, provider=None, library=None, unresolved_only=False):
     if not isinstance(value, dict):
         raise ValueError(f"{path}: expected a graph object")
     version = value.get("version")
@@ -101,7 +111,7 @@ def _image_label(image):
 
 
 def _cell(value):
-    return " ".join(str(value).split()).replace("|", r"\|")
+    return trace_digest.table_cell(" ".join(str(value).split()))
 
 
 def _select_edges(graph, limit, consumer, provider, library, unresolved_only):
@@ -128,6 +138,9 @@ def report(graph, limit=None, consumer=None, provider=None, library=None, unreso
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description="summarize actual imported-function providers observed by APS5_TRACE_CALLS")
     parser.add_argument("graph", type=Path, help="JSON written through APS5_TRACE_CALLS_GRAPH_FILE")
     parser.add_argument("--consumer", help="keep edges from this loaded consumer module")

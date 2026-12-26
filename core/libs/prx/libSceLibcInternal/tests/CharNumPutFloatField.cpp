@@ -1,3 +1,4 @@
+#include "prx/libSceLibcInternal/include/Api.hpp"
 #include "prx/libSceLibcInternal/include/ErrExports.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
@@ -178,7 +179,122 @@ void CheckErrors() {
     Require(Throws([&] { FloatPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, nullptr, '*', digits, 3); }), "char _Fput rejects null stream");
     GuestLocale::IosBase noLocale{};
     Require(Throws([&] { FloatPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &noLocale, '*', digits, 3); }), "char _Fput rejects stream without locale");
+    auto* const unmappedStream = reinterpret_cast<GuestLocale::IosBase*>(std::uintptr_t{0x10});
+    Require(Throws([&] { FloatPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, unmappedStream, '*', digits, 3); }), "char _Fput rejects an unreadable stream");
+    GuestLocale::IosBase unmappedLocale{};
+    unmappedLocale.locale = reinterpret_cast<GuestLocale::Implementation**>(std::uintptr_t{0x10});
+    Require(Throws([&] { FloatPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &unmappedLocale, '*', digits, 3); }), "char _Fput rejects an unreadable locale pointer");
     Require(Throws([&] { FloatPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &ios, '*', nullptr, 1); }), "char _Fput rejects null digits with positive count");
+}
+
+struct CxaFinalizeTrace {
+    std::vector<int> calls;
+    void* handleA = nullptr;
+};
+
+void APS5_VABI RecordCxaValue1(void* context) {
+    static_cast<CxaFinalizeTrace*>(context)->calls.push_back(1);
+}
+
+void APS5_VABI RecordCxaValue2(void* context) {
+    static_cast<CxaFinalizeTrace*>(context)->calls.push_back(2);
+}
+
+void APS5_VABI RecordCxaValue3(void* context) {
+    static_cast<CxaFinalizeTrace*>(context)->calls.push_back(3);
+}
+
+void APS5_VABI RecordCxaValue4(void* context) {
+    static_cast<CxaFinalizeTrace*>(context)->calls.push_back(4);
+}
+
+void APS5_VABI RegisterNestedCxaDestructor(void* context) {
+    auto* trace = static_cast<CxaFinalizeTrace*>(context);
+    trace->calls.push_back(10);
+    Require(__cxa_atexit_nid_postfix(RecordCxaValue4, trace, trace->handleA) == 0, "__cxa_atexit registers nested destructor");
+}
+
+void CheckCxaFinalize() {
+    int markerA = 0;
+    int markerB = 0;
+    int markerC = 0;
+    void* const handleA = &markerA;
+    void* const handleB = &markerB;
+    void* const handleUnknown = &markerC;
+
+    CxaFinalizeTrace trace{};
+    trace.handleA = handleA;
+
+    __cxa_finalize_nid_postfix(nullptr);
+    __cxa_finalize_nid_postfix(handleUnknown);
+
+    Require(__cxa_atexit_nid_postfix(RecordCxaValue1, &trace, handleA) == 0, "__cxa_atexit registers first handleA destructor");
+    Require(__cxa_atexit_nid_postfix(RecordCxaValue2, &trace, handleB) == 0, "__cxa_atexit registers handleB destructor");
+    Require(__cxa_atexit_nid_postfix(RecordCxaValue3, &trace, handleA) == 0, "__cxa_atexit registers second handleA destructor");
+
+    __cxa_finalize_nid_postfix(handleUnknown);
+    Require(trace.calls.empty(), "__cxa_finalize ignores unregistered handle");
+
+    __cxa_finalize_nid_postfix(handleA);
+    Require(trace.calls == std::vector<int>({3, 1}), "__cxa_finalize runs matching DSO destructors in LIFO order");
+
+    trace.calls.clear();
+    __cxa_finalize_nid_postfix(handleA);
+    Require(trace.calls.empty(), "__cxa_finalize does not re-run finalized DSO destructors");
+
+    __cxa_finalize_nid_postfix(handleB);
+    Require(trace.calls == std::vector<int>({2}), "__cxa_finalize runs remaining handleB destructor");
+
+    trace.calls.clear();
+    Require(__cxa_atexit_nid_postfix(RecordCxaValue1, &trace, handleA) == 0, "__cxa_atexit registers handleA destructor before nested test");
+    Require(__cxa_atexit_nid_postfix(RegisterNestedCxaDestructor, &trace, handleA) == 0, "__cxa_atexit registers nested-spawning handleA destructor");
+    __cxa_finalize_nid_postfix(handleA);
+    Require(trace.calls == std::vector<int>({10, 4, 1}), "__cxa_finalize drains destructors registered during finalization");
+
+    trace.calls.clear();
+    Require(__cxa_atexit_nid_postfix(RecordCxaValue1, &trace, handleA) == 0, "__cxa_atexit registers handleA destructor for null finalize");
+    Require(__cxa_atexit_nid_postfix(RecordCxaValue2, &trace, handleB) == 0, "__cxa_atexit registers handleB destructor for null finalize");
+    __cxa_finalize_nid_postfix(nullptr);
+    Require(trace.calls == std::vector<int>({2, 1}), "__cxa_finalize(nullptr) runs all remaining destructors in LIFO order");
+
+    trace.calls.clear();
+    __cxa_finalize_nid_postfix(nullptr);
+    Require(trace.calls.empty(), "__cxa_finalize(nullptr) is a no-op when no destructors remain");
+}
+
+void CheckHeapTraceInfo() {
+    Info info{};
+    info.size = sizeof(Info);
+    info.unknown1 = 0x12345678u;
+    info.unknown2 = 0x89abcdefu;
+    sceLibcHeapGetTraceInfo_nid_postfix(&info);
+    Require(info.size == sizeof(Info), "sceLibcHeapGetTraceInfo preserves structure size");
+    Require(info.unknown1 == 0x12345678u, "sceLibcHeapGetTraceInfo preserves unknown1");
+    Require(info.unknown2 == 0, "sceLibcHeapGetTraceInfo clears unknown2");
+    Require(info.mspace_atomic_id_mask != nullptr, "sceLibcHeapGetTraceInfo returns atomic id mask pointer");
+    Require(info.mstate_table != nullptr, "sceLibcHeapGetTraceInfo returns mstate table pointer");
+    Require(*info.mspace_atomic_id_mask == 0, "sceLibcHeapGetTraceInfo exposes readable atomic id mask");
+    Require(info.mstate_table[0] == 0 && info.mstate_table[64] == 0, "sceLibcHeapGetTraceInfo exposes 65-entry mstate table");
+
+    Info second{};
+    second.size = sizeof(Info);
+    sceLibcHeapGetTraceInfo_nid_postfix(&second);
+    Require(second.mspace_atomic_id_mask == info.mspace_atomic_id_mask, "sceLibcHeapGetTraceInfo returns consistent atomic id mask pointer");
+    Require(second.mstate_table == info.mstate_table, "sceLibcHeapGetTraceInfo returns consistent mstate table pointer");
+
+    Require(Throws([] { sceLibcHeapGetTraceInfo_nid_postfix(nullptr); }), "sceLibcHeapGetTraceInfo rejects null info");
+
+    Info zeroSize{};
+    Require(Throws([&] { sceLibcHeapGetTraceInfo_nid_postfix(&zeroSize); }), "sceLibcHeapGetTraceInfo rejects zero structure size");
+    Require(zeroSize.mspace_atomic_id_mask == nullptr && zeroSize.mstate_table == nullptr, "sceLibcHeapGetTraceInfo leaves invalid zero-size output untouched");
+
+    Info small{};
+    small.size = sizeof(Info) - 1;
+    Require(Throws([&] { sceLibcHeapGetTraceInfo_nid_postfix(&small); }), "sceLibcHeapGetTraceInfo rejects undersized structure");
+
+    Info large{};
+    large.size = sizeof(Info) + 1;
+    Require(Throws([&] { sceLibcHeapGetTraceInfo_nid_postfix(&large); }), "sceLibcHeapGetTraceInfo rejects oversized structure");
 }
 
 }
@@ -193,6 +309,8 @@ int main() {
     CheckFormatting();
     CheckPunctuation();
     CheckErrors();
+    CheckCxaFinalize();
+    CheckHeapTraceInfo();
     std::puts("libc internal char num_put float field checks passed");
     return 0;
 }

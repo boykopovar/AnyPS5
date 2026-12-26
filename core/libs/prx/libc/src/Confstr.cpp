@@ -28,6 +28,8 @@
  */
 /* Adapted from FreeBSD release/11.4.0 lib/libc/gen/confstr.c: https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/lib/libc/gen/confstr.c */
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cstddef>
 #include <cstring>
@@ -35,6 +37,7 @@
 namespace {
 
 constexpr int GuestEinval = 22;
+constexpr std::size_t MaximumTextBytes = sizeof("unsupported programming environment");
 constexpr int CsPath = 1;
 constexpr int CsPosixV6WidthRestrictedEnvs = 14;
 constexpr int CsPosixV6IlpOff32First = 2;
@@ -81,6 +84,17 @@ extern "C" std::size_t APS5_VABI confstr_nid_postfix(int name, char* buffer, std
         *__error_nid_postfix() = GuestEinval;
         return 0;
     }
-    if (length != 0 && buffer != nullptr) strlcpy_nid_postfix(buffer, text, length);
+    if (length != 0 && buffer != nullptr) {
+        const std::size_t textBytes = std::strlen(text) + 1;
+        const std::size_t written = length < textBytes ? length : textBytes;
+        char local[MaximumTextBytes];
+        std::memcpy(local, text, written);
+        if (written == length && length < textBytes) local[length - 1] = '\0';
+        const int savedError = *__error_nid_postfix();
+        if (!GuestWritable_nid_no_patch(buffer, written) || !GuestCopyOut_nid_no_patch(buffer, local, written)) {
+            GuestFault_nid_no_patch(__func__);
+        }
+        *__error_nid_postfix() = savedError;
+    }
     return std::strlen(text) + 1;
 }

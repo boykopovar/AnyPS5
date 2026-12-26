@@ -136,7 +136,11 @@ def generate_gfx1013_forms(rdna1_xmltext, rdna2_xmltext):
 def load_gfx1013_forms(path=None):
     path = Path(path) if path is not None else Path(__file__).with_name("gfx1013_isa_forms.txt")
     forms = []
-    for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{path}: {error}") from error
+    for number, line in enumerate(text.splitlines(), 1):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         try:

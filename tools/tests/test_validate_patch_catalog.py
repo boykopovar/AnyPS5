@@ -2,6 +2,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -170,6 +171,22 @@ class CatalogValidatorTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(self.patch.read_text(), content)
 
+    def test_catalog_json_errors_name_the_index(self):
+        index = self.catalog / "index.json"
+        index.write_text("{not json", encoding="utf-8")
+        expected = str(index.resolve())
+        command = [sys.executable, str(Path(validate_patch_catalog.__file__)), "--catalog", str(self.catalog)]
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=20)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Catalog validation: Expecting property name", result.stderr)
+        self.assertTrue(result.stderr.rstrip().endswith(f"(input: {expected})"), result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        result = subprocess.run([*command, "--json"], capture_output=True, text=True, encoding="utf-8", timeout=20)
+        self.assertEqual(result.returncode, 2)
+        error = json.loads(result.stdout)["error"]
+        self.assertIn("Expecting property name", error)
+        self.assertTrue(error.endswith(f"(input: {expected})"), error)
+
     def test_catalog_symlink_loop_is_reported_without_traceback(self):
         loop = self.root / "loop"
         try:
@@ -182,6 +199,69 @@ class CatalogValidatorTests(unittest.TestCase):
         self.assertIn("Catalog validation:", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         self.assertTrue(loop.is_symlink())
+
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = validate_patch_catalog.sys.stdout
+        try:
+            broken = BrokenPipe()
+            validate_patch_catalog.sys.stdout = broken
+            with patch.object(validate_patch_catalog.os, "open", side_effect=OSError(24, "too many open files")):
+                validate_patch_catalog.write_stdout("validation output")
+            self.assertIsNot(validate_patch_catalog.sys.stdout, broken)
+            validate_patch_catalog.sys.stdout.flush()
+        finally:
+            validate_patch_catalog.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = validate_patch_catalog.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            validate_patch_catalog.sys.stdout = broken
+            with patch.object(validate_patch_catalog.os, "open", return_value=devnull), \
+                    patch.object(validate_patch_catalog.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                validate_patch_catalog.write_stdout("validation output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(validate_patch_catalog.sys.stdout, broken)
+            validate_patch_catalog.sys.stdout.flush()
+        finally:
+            validate_patch_catalog.sys.stdout = original
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        index = self.catalog / "index.json"
+        index.write_text(json.dumps({"format": 1, "entries": [self.entry]}), encoding="utf-8")
+        command = [sys.executable, str(Path(validate_patch_catalog.__file__)), "--catalog", str(self.catalog)]
+        for options, code in (([], 0), (["--json"], 0)):
+            with self.subTest(options=options):
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run([*command, *options], stdout=write_fd, stderr=subprocess.PIPE)
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(result.stderr, b"")
+        index.write_text("{not json", encoding="utf-8")
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            result = subprocess.run([*command, "--json"], stdout=write_fd, stderr=subprocess.PIPE)
+        finally:
+            os.close(write_fd)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stderr, b"")
 
 
 class UniqueKeyTests(unittest.TestCase):

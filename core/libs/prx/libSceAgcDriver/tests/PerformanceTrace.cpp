@@ -17,6 +17,9 @@ namespace {
 using AgcDriver::TraceFormat;
 using AgcDriver::TraceThread;
 using AgcDriver::TraceWindow;
+using AgcDriver::TransferBytes;
+using AgcDriver::TransferBytesSince;
+using AgcDriver::TransferReason;
 using Clock = std::chrono::steady_clock;
 using Edge = TraceWindow::Edge;
 using std::chrono::microseconds;
@@ -304,8 +307,13 @@ void BatchIds() {
     thread.Add("Driver.Packet", nullptr, origin, origin + microseconds(30));
     AgcDriver::TraceBatchTag = 0;
     thread.Add("Driver.Packet", nullptr, origin + milliseconds(1), origin + milliseconds(1) + microseconds(30));
+    thread.AddBatchDetail("Recorder.Batch.open", nullptr, origin, origin, 42);
+    thread.AddBatchDetail("Recorder.Batch.wait", "unlocked", origin, origin + microseconds(1), 42);
+    thread.AddBatchDetail("Recorder.Batch.open", nullptr, origin, origin, 0);
     const auto snapshot = thread.Collect();
-    Check(snapshot.slices.size() == 2 && snapshot.slices[0].batch == 9 && snapshot.slices[1].batch == 0, "a slice did not take its thread's batch id");
+    Check(snapshot.slices.size() == 4 && snapshot.slices[0].batch == 9 && snapshot.slices[1].batch == 0, "a slice did not take its thread's batch id");
+    Check(snapshot.slices[2].batch == 42 && snapshot.slices[2].length == Clock::duration{}, "an explicit zero-duration batch event was lost");
+    Check(snapshot.slices[3].batch == 42 && snapshot.slices[3].length == microseconds(1), "a short batch wait was lost or inherited the thread batch id");
     const AgcDriver::TraceClockSample first{1000.0, origin + microseconds(10)};
     const AgcDriver::TraceClockSample last{41000.0, origin + microseconds(30)};
     const std::vector<AgcDriver::TraceGpuRange> ranges{{"batch", 5000.0, 9000.0, 3}};
@@ -414,6 +422,30 @@ void SummaryFields() {
     const auto graphicsLine = TraceFormat::Summary(summary, counted, presents);
     Check(graphicsLine.find("\"graphics_track\":{\"Graphics.Barrier.draw\":7,\"Graphics.Copy.bytes\":65536,\"Graphics.RenderPass\":2}") != std::string::npos, "graphics counts were not summed across threads");
     Check(graphicsLine.find("\"Graphics.Draw\":2.500") != std::string::npos, "a timed Graphics scope was taken out of the phases");
+    Check(line.find("transfer_bytes") == std::string::npos, "a summary without transfer totals wrote transfer fields");
+    auto transferSummary = summary;
+    TransferBytes moved{};
+    moved[static_cast<std::size_t>(TransferReason::StagingCopyIn)] = 256;
+    moved[static_cast<std::size_t>(TransferReason::StagingCopyBack)] = 3;
+    moved[static_cast<std::size_t>(TransferReason::StorageImageWriteBack)] = 65536;
+    moved[static_cast<std::size_t>(TransferReason::HostImportBound)] = 3u << 20u;
+    transferSummary.transferBytes = moved;
+    const auto transferLine = TraceFormat::Summary(transferSummary, threads, presents);
+    Check(transferLine.find(
+              "\"graphics_track\":{},\"transfer_bytes\":{\"buffer_upload\":0,\"input_mirror\":0,\"resident_mirror\":0,\"resident_mirror_readback\":0,"
+              "\"staging_copy_in\":256,\"staging_copy_back\":3,\"buffer_write_back\":0,\"storage_image_write_back\":65536,\"detile_upload\":0,"
+              "\"host_import_bound\":3145728,\"draw_input\":0,\"draw_input_mirror\":0,\"color_target_upload\":0,\"color_target_write_back\":0,"
+              "\"present_upload\":0,\"total\":3211523},\"transfer_bytes_per_present\":{\"buffer_upload\":0.000,\"input_mirror\":0.000,"
+              "\"resident_mirror\":0.000,\"resident_mirror_readback\":0.000,\"staging_copy_in\":128.000,\"staging_copy_back\":1.500,"
+              "\"buffer_write_back\":0.000,\"storage_image_write_back\":32768.000,\"detile_upload\":0.000,\"host_import_bound\":1572864.000,"
+              "\"draw_input\":0.000,\"draw_input_mirror\":0.000,\"color_target_upload\":0.000,\"color_target_write_back\":0.000,"
+              "\"present_upload\":0.000,\"total\":1605761.500},\"trace_dropped\":false") != std::string::npos,
+          "transfer bytes were not written by reason with their total and per present");
+    const TransferBytes earlier{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    const TransferBytes later{1, 5, 3, 4, 300, 6, 7, 8, 9, 1034};
+    const auto delta = TransferBytesSince(later, earlier);
+    Check(delta == TransferBytes{0, 3, 0, 0, 295, 0, 0, 0, 0, 1024}, "interval transfer bytes were not reduced by the totals at its start");
+    Check(TraceFormat::Summary(transferSummary, threads, {}).find("\"transfer_bytes_per_present\":{\"buffer_upload\":0.000") != std::string::npos, "transfer bytes per present were not zero without presents");
     const std::vector<TraceThread::Total> before{{"OwnedDraw.arm_attempt", nullptr, {}, 2}};
     const std::vector<TraceThread::Total> after{{"OwnedDraw.arm_attempt", nullptr, {}, 5}};
     const auto countDelta = TraceFormat::Since(after, before);

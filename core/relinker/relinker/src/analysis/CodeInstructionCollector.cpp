@@ -58,6 +58,7 @@ bool UsedAsCodeAddress(const std::uint8_t* code, const std::size_t available, co
     constexpr std::array<std::uint8_t, 17> groups{0x80, 0x81, 0x82, 0x83, 0x8f, 0xc0, 0xc1, 0xc6, 0xc7, 0xd0, 0xd1, 0xd2, 0xd3, 0xf6, 0xf7, 0xfe, 0xff};
     const Codegen::X64InstructionDecoder decoder;
     std::vector<std::tuple<std::size_t, std::uint16_t, int>> pending{{begin, RegisterBit(computed), 0}};
+    std::vector<std::tuple<std::size_t, std::uint16_t, int>> deferred;
     std::set<std::pair<std::size_t, std::uint16_t>> visited;
     const auto follow = [&](std::size_t position, std::uint16_t tracked, int count) {
         for (; count < 64 && position < available; ++count) {
@@ -87,6 +88,11 @@ bool UsedAsCodeAddress(const std::uint8_t* code, const std::size_t available, co
                     tracked &= static_cast<std::uint16_t>(~RegisterBit(low));
                     if (tracked == 0) return false;
                     continue;
+                }
+                if (!twoByte && op == 0x90 && low == 0) {
+                    if ((tracked & RegisterBit(0)) == 0) continue;
+                    deferred.emplace_back(position, tracked, count + 1);
+                    return false;
                 }
                 if ((!twoByte && ((op >= 0x90 && op <= 0x97) || (op >= 0xb0 && op <= 0xb7))) || (twoByte && op >= 0xc8 && op <= 0xcf))
                     if (tracked & (RegisterBit(low) | RegisterBit(0))) return false;
@@ -127,7 +133,10 @@ bool UsedAsCodeAddress(const std::uint8_t* code, const std::size_t available, co
                     memory |= RegisterBit(rm);
                 }
             }
-            if (memory & tracked) return false;
+            if (memory & tracked) {
+                if (twoByte && op == 0x1f) deferred.emplace_back(position, tracked, count + 1);
+                return false;
+            }
             if (!twoByte && op == 0xff && (info.ModRmRegField == 2 || info.ModRmRegField == 4)) {
                 if ((mod == 3 && (tracked & RegisterBit(rm))) || (tracked & arguments)) return true;
                 if (info.ModRmRegField == 4) return false;
@@ -135,6 +144,7 @@ bool UsedAsCodeAddress(const std::uint8_t* code, const std::size_t available, co
                 if (tracked == 0) return false;
                 continue;
             }
+            if (twoByte && op >= 0x40 && op <= 0x4f && mod == 3 && (tracked & RegisterBit(rm))) deferred.emplace_back(position, static_cast<std::uint16_t>(tracked | RegisterBit(reg)), count + 1);
             if (twoByte || (op >= 0xd8 && op <= 0xdf)) continue;
             const bool group = std::find(groups.begin(), groups.end(), op) != groups.end();
             const bool reads = op == 0x84 || op == 0x85 || (op >= 0x38 && op <= 0x3b) || ((op == 0x80 || op == 0x81 || op == 0x83) && info.ModRmRegField == 7) || ((op == 0xf6 || op == 0xf7) && info.ModRmRegField < 2);
@@ -162,9 +172,10 @@ bool UsedAsCodeAddress(const std::uint8_t* code, const std::size_t available, co
         }
         return false;
     };
-    while (!pending.empty()) {
-        const auto [position, tracked, count] = pending.back();
-        pending.pop_back();
+    while (!pending.empty() || !deferred.empty()) {
+        auto& next = pending.empty() ? deferred : pending;
+        const auto [position, tracked, count] = next.back();
+        next.pop_back();
         if (follow(position, tracked, count)) return true;
     }
     return false;
@@ -253,10 +264,14 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         return false;
     };
     std::map<std::uint64_t, std::uint64_t> tags;
-    std::optional<std::uint64_t> sceBase;
+    const Domain::ProgramHeader* sceSegment = nullptr;
     bool hasDynamic = false;
     for (const auto& header : headers) {
-        if (header.Type == 0x61000000) sceBase = header.Offset;
+        if (header.Type == 0x61000000) {
+            if (sceSegment != nullptr) throw Domain::RelinkerException("Code analysis: multiple PT_SCE_DYNLIBDATA segments", header.Offset);
+            range(header.Offset, header.FileSize);
+            sceSegment = &header;
+        }
         if (header.Type != 2) continue;
         if (hasDynamic) throw Domain::RelinkerException("Code analysis: invalid dynamic segment");
         hasDynamic = true;
@@ -282,8 +297,10 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         const auto address = value(standard, sce);
         if (!address) throw Domain::RelinkerException("Code analysis: missing table");
         if (tags.contains(standard)) return fileOffset(*address, size);
-        if (!sceBase || *address > std::numeric_limits<std::uint64_t>::max() - *sceBase) throw Domain::RelinkerException("Code analysis: invalid SCE table");
-        const auto offset = *sceBase + *address;
+        if (sceSegment == nullptr) throw Domain::RelinkerException("Code analysis: invalid SCE table", *address);
+        if (*address > sceSegment->FileSize || size > sceSegment->FileSize - *address)
+            throw Domain::RelinkerException("Code analysis: SCE table exceeds PT_SCE_DYNLIBDATA", *address);
+        const auto offset = sceSegment->Offset + *address;
         range(offset, size);
         return offset;
     };
@@ -301,7 +318,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         header.MappedAddress = begin;
         header.FileSize = end - begin;
     };
-    if (sceBase) {
+    if (sceSegment != nullptr) {
         const auto unwindFunctions = UnusedNidFilter::ReadExceptionFunctions(bytes, headers, {}, {});
         for (const auto& function : unwindFunctions) sceFunctions.push_back({function.Begin, function.End});
         sceFunctions = Codegen::MergeCodeRanges(std::move(sceFunctions));
@@ -539,15 +556,23 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
                 if (!functionSymbolRoots) addFunction(address, Io::ReadU64(bytes, offset + 16), true);
             }
         }
+    } else if (sceSegment != nullptr && tags.contains(0x61000039)) {
+        (void)table(6, 0x61000039, 0);
     }
     CodePointers pointers;
     std::set<std::uint64_t> importSlots;
     std::set<std::uint64_t> relativeSlots;
     const auto relocationRange = [&](std::uint64_t addressTag, std::uint64_t sceAddressTag, std::uint64_t sizeTag, std::uint64_t sceSizeTag) -> std::pair<std::uint64_t, std::uint64_t> {
         const auto size = value(sizeTag, sceSizeTag);
-        if (!size) return {0, 0};
+        if (!size) {
+            if (sceSegment != nullptr && tags.contains(sceAddressTag)) (void)table(addressTag, sceAddressTag, 0);
+            return {0, 0};
+        }
         if (*size % 24 != 0) throw Domain::RelinkerException("Code analysis: invalid relocation table size");
-        if (*size == 0) return {0, 0};
+        if (*size == 0) {
+            if (sceSegment != nullptr && tags.contains(sceAddressTag)) (void)table(addressTag, sceAddressTag, 0);
+            return {0, 0};
+        }
         return {table(addressTag, sceAddressTag, *size), *size};
     };
     const auto [relaOffset, relaSize] = relocationRange(7, 0x6100002f, 8, 0x61000031);
@@ -618,7 +643,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         addFunction(function.Begin, function.End - function.Begin, false);
         for (const auto target : function.ExtraTargets) addRoot(target);
     }
-    if (sceBase || !functions.empty()) {
+    if (sceSegment != nullptr || !functions.empty()) {
         const std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges(functions.begin(), functions.end());
         for (const auto& header : codeHeaders) {
             if (header.Type != 1 || (header.Flags & 1) == 0) continue;

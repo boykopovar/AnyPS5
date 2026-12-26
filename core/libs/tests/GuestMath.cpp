@@ -60,6 +60,19 @@ static void Require(bool value, std::source_location location = std::source_loca
     std::fprintf(stderr, "%s:%u: requirement failed\n", location.file_name(), location.line());
     std::abort();
 }
+template <typename TAction>
+static bool GuestFaults(const char* function, TAction action) {
+    constexpr const char* suffix = " called with an input the console module faults on";
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t functionLength = std::strlen(function);
+        return std::strncmp(message, function, functionLength) == 0
+            && std::strncmp(message + functionLength, suffix, std::strlen(suffix)) == 0;
+    }
+    return false;
+}
 constexpr int StandardExceptions = FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW | FE_INEXACT;
 
 static void CheckLdexpSpecialValues() {
@@ -364,6 +377,36 @@ static void CheckSincosErrno() {
     Require(sine == 0.0 && cosine == 1.0 && errno == 0);
     sincosf_nid_postfix(0.0f, &sineFloat, &cosineFloat);
     Require(sineFloat == 0.0f && cosineFloat == 1.0f && errno == 0);
+}
+
+static void CheckSincosGuestPointers() {
+    const auto rejectsFaultingInput = [](auto call) {
+        bool caught = false;
+        try { call(); }
+        catch (const std::runtime_error& error) {
+            caught = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+        }
+        return caught;
+    };
+    static const double readOnlySine = 7.0;
+    static const double readOnlyCosine = 9.0;
+    auto* const unmappedDouble = reinterpret_cast<double*>(std::uintptr_t{0x10});
+    auto* const unmappedFloat = reinterpret_cast<float*>(std::uintptr_t{0x10});
+    double sine = 5.0;
+    double cosine = 5.0;
+    float sineFloat = 5.0f;
+    float cosineFloat = 5.0f;
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(7.0, unmappedDouble, &cosine); }));
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(7.0, &sine, unmappedDouble); }));
+    Require(rejectsFaultingInput([&] { sincosf_nid_postfix(7.0f, unmappedFloat, &cosineFloat); }));
+    Require(rejectsFaultingInput([&] { sincosf_nid_postfix(7.0f, &sineFloat, unmappedFloat); }));
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(7.0, nullptr, &cosine); }));
+    Require(rejectsFaultingInput([&] { sincosf_nid_postfix(7.0f, &sineFloat, nullptr); }));
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(INFINITY, unmappedDouble, &cosine); }));
+    Require(rejectsFaultingInput([&] { sincosf_nid_postfix(INFINITY, unmappedFloat, &cosineFloat); }));
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(7.0, const_cast<double*>(&readOnlySine), &cosine); }));
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(7.0, &sine, const_cast<double*>(&readOnlyCosine)); }));
+    Require(readOnlySine == 7.0 && readOnlyCosine == 9.0);
 }
 
 template<typename Bits>
@@ -1131,6 +1174,11 @@ static void CheckFmodfErrno() {
         {0x00000003u, 0x00000002u, 0x00000001u, false, false},
         {0x00800001u, 0x00800000u, 0x00000001u, false, false},
         {0x80000001u, 0x3f800000u, 0x80000001u, false, false},
+        {0x40000000u, 0xc0000000u, 0x00000000u, false, false},
+        {0xc0000000u, 0x40000000u, 0x80000000u, false, false},
+        {0x7f7fffffu, 0x00000001u, 0x00000000u, false, false},
+        {0xff7ffffeu, 0x00000003u, 0x80000001u, false, false},
+        {0x00800000u, 0x00400000u, 0x00000000u, false, false},
     };
     for (const auto& test : cases) {
         std::feclearexcept(FE_ALL_EXCEPT);
@@ -1290,6 +1338,21 @@ static void CheckExp2ConsoleBits() {
         Require(std::bit_cast<std::uint64_t>(exp2_nid_postfix(std::bit_cast<double>(item.input))) == item.expected);
         Require(errno == (item.error != 0 ? item.error : 1234));
     }
+}
+
+static void CheckLogfNegativeFlags() {
+    for (const std::uint32_t bits : {0xbf800000u, 0x80000001u, 0xff7fffffu, 0xff800000u, 0xff812345u, 0xffc00000u, 0xffc12345u}) {
+        asm volatile("fnclex");
+        _mm_setcsr(_mm_getcsr() & ~0x3fu);
+        *__error_nid_postfix() = 0;
+        const float result = logf_nid_postfix(std::bit_cast<float>(bits));
+        Require(std::isnan(result) && ((_mm_getcsr() | X87StatusWord()) & 0x3d) == 0x01 && *__error_nid_postfix() == 33);
+    }
+    asm volatile("fnclex");
+    _mm_setcsr(_mm_getcsr() & ~0x3fu);
+    *__error_nid_postfix() = 0;
+    Require(std::isnan(logf_nid_postfix(std::bit_cast<float>(0x7fc12345u))));
+    Require(((_mm_getcsr() | X87StatusWord()) & 0x3f) == 0 && *__error_nid_postfix() == 0);
 }
 
 static void CheckLogEdgeFlags() {
@@ -2879,6 +2942,9 @@ static void CheckIntegerConversions() {
     }
     const auto extreme = ldiv_nid_postfix(INT64_MIN, 2);
     Require(extreme.quot == INT64_MIN / 2 && extreme.rem == 0);
+    Require(GuestFaults("lldiv_nid_postfix", [] { static_cast<void>(lldiv_nid_postfix(INT64_MIN, -1)); }));
+    Require(GuestFaults("ldiv_nid_postfix", [] { static_cast<void>(ldiv_nid_postfix(INT64_MIN, -1)); }));
+    Require(GuestFaults("imaxdiv_nid_postfix", [] { static_cast<void>(imaxdiv_nid_postfix(INT64_MIN, -1)); }));
     struct SignedCase {
         const char* text;
         int base;
@@ -5567,6 +5633,8 @@ static void CheckFrexpModfGuestPointers() {
     Require(RejectsKeepingErrno([&] { frexp_nid_postfix(0.0, lockedExponent); }));
     Require(RejectsKeepingErrno([&] { frexpf_nid_postfix(12.0f, unmappedExponent); }));
     Require(RejectsKeepingErrno([&] { frexpf_nid_postfix(INFINITY, lockedExponent); }));
+    Require(RejectsKeepingErrno([&] { frexpl_nid_postfix(12.0L, unmappedExponent); }));
+    Require(RejectsKeepingErrno([&] { frexpl_nid_postfix(0.375L, lockedExponent); }));
     Require(RejectsKeepingErrno([&] { modf_nid_postfix(2.5, reinterpret_cast<double*>(std::uintptr_t{0x10})); }));
     Require(RejectsKeepingErrno([&] { modf_nid_postfix(0.5, const_cast<double*>(&readOnlyDouble)); }));
     Require(RejectsKeepingErrno([&] { modff_nid_postfix(2.5f, reinterpret_cast<float*>(std::uintptr_t{0x10})); }));
@@ -5583,6 +5651,7 @@ static void CheckFrexpModfGuestPointers() {
     int exponent = 0;
     Require(frexp_nid_postfix(12.0, &exponent) == 0.75 && exponent == 4);
     Require(frexpf_nid_postfix(12.0f, &exponent) == 0.75f && exponent == 4);
+    Require(frexpl_nid_postfix(12.0L, &exponent) == 0.75L && exponent == 4);
     double whole = 0.0;
     Require(modf_nid_postfix(-2.5, &whole) == -0.5 && whole == -2.0);
     float wholeFloat = 0.0f;
@@ -5947,6 +6016,7 @@ int main() {
     CheckFegetenv();
     CheckRemquoGuestPointers();
     CheckSincosErrno();
+    CheckSincosGuestPointers();
     CheckLongDouble();
     CheckScalbnErrno();
     CheckAtanConsoleBits();
@@ -5959,6 +6029,7 @@ int main() {
     CheckPowConsoleBits();
     CheckPowRangeFlags();
     CheckLogConsoleBits();
+    CheckLogfNegativeFlags();
     CheckLogEdgeFlags();
     CheckLog10ConsoleBits();
     CheckLog10EdgeFlags();
@@ -6222,6 +6293,7 @@ int main() {
     Require(negativeDenominator.quot == -3 && negativeDenominator.rem == 1);
     const auto minimum = div_nid_postfix(std::numeric_limits<int>::min(), 10);
     Require(minimum.quot == -214748364 && minimum.rem == -8);
+    Require(GuestFaults("div_nid_postfix", [] { static_cast<void>(div_nid_postfix(std::numeric_limits<int>::min(), -1)); }));
     CheckPowfSpecialValue();
     CheckPowfUnderflowFlag();
     Require(abs_nid_postfix(0) == 0);

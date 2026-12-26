@@ -1,5 +1,6 @@
 #include "prx/libSceFreeTypeOt/include/Polar.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -154,6 +155,56 @@ void Rotate() {
     Require(Throws([] { sceFreeTypeOtVectorFromPolar_nid_no_patch(reinterpret_cast<GuestVector*>(0x10), Degree, 0); }), "an unwritable vector throws");
 }
 
+void Trigonometry() {
+    struct Case {
+        std::int64_t angle;
+        std::int64_t cosine;
+        std::int64_t sine;
+        std::int64_t tangent;
+        GuestVector unit;
+    };
+    const std::array<Case, 13> cases{{
+        {0, 65536, 0, 0, {65536, -1}},
+        {1, 65536, 0, 0, {65536, 0}},
+        {Degree, 65526, 1143, 1144, {65526, 1143}},
+        {30 * Degree, 56755, 32768, 37837, {56755, 32768}},
+        {45 * Degree, 46340, 46340, 65536, {46340, 46340}},
+        {60 * Degree, 32768, 56755, 113512, {32768, 56755}},
+        {120 * Degree, -32768, 56755, -113512, {-32769, 56755}},
+        {180 * Degree, -65536, 0, 0, {-65537, 0}},
+        {-30 * Degree, 56755, -32768, -37837, {56755, -32769}},
+        {270 * Degree, 0, -65536, -2030355326, {0, -65537}},
+        {0x12345, 65523, 1301, 1302, {65523, 1301}},
+        {-0x7654321, -3729, -65429, 1149802, {-3730, -65430}},
+        {30 * Degree + 360 * Degree * 1000000000LL, 56755, 32768, 37837, {56755, 32768}},
+    }};
+    for (const Case& test : cases) {
+        Require(sceFreeTypeOtCos_nid_no_patch(test.angle) == test.cosine, "FT_Cos follows the 2.4.11 CORDIC and truncates toward zero");
+        Require(sceFreeTypeOtSin_nid_no_patch(test.angle) == test.sine, "FT_Sin is the 2.4.11 FT_Cos of the complement");
+        Require(sceFreeTypeOtTan_nid_no_patch(test.angle) == test.tangent, "FT_Tan divides the 2.4.11 CORDIC vector");
+        GuestVector unit{-7, -7};
+        sceFreeTypeOtVectorUnit_nid_no_patch(&unit, test.angle);
+        Require(unit.x == test.unit.x && unit.y == test.unit.y, "FT_Vector_Unit shifts the 2.4.11 CORDIC vector right by 12");
+    }
+    Require(sceFreeTypeOtTan_nid_no_patch(90 * Degree) == -1347442005 && sceFreeTypeOtTan_nid_no_patch(-90 * Degree) == -2030355326,
+        "FT_Tan at a quarter turn keeps the 32-bit quotient of the FT_LONG64 FT_DivFix");
+    constexpr std::int64_t maximum = std::numeric_limits<std::int64_t>::max();
+    constexpr std::int64_t minimum = std::numeric_limits<std::int64_t>::min();
+    Require(sceFreeTypeOtCos_nid_no_patch(maximum) == -24550 && sceFreeTypeOtCos_nid_no_patch(16252927) == -24550, "FT_Cos reduces any angle by whole turns");
+    Require(sceFreeTypeOtSin_nid_no_patch(minimum + 90 * Degree + 1) == sceFreeTypeOtCos_nid_no_patch(maximum), "FT_Sin takes the smallest angle whose complement fits");
+    Require(Overflows([&] { sceFreeTypeOtSin_nid_no_patch(minimum + 90 * Degree); }) && Overflows([&] { sceFreeTypeOtSin_nid_no_patch(minimum); }),
+        "FT_Sin throws where the complement overflows");
+    Require(sceFreeTypeOtAngleDiff_nid_no_patch(0, 270 * Degree) == -90 * Degree && sceFreeTypeOtAngleDiff_nid_no_patch(350 * Degree, 10 * Degree) == 20 * Degree &&
+            sceFreeTypeOtAngleDiff_nid_no_patch(10 * Degree, 350 * Degree) == -20 * Degree && sceFreeTypeOtAngleDiff_nid_no_patch(0, -180 * Degree) == 180 * Degree &&
+            sceFreeTypeOtAngleDiff_nid_no_patch(1000 * Degree, -1000 * Degree) == 160 * Degree && sceFreeTypeOtAngleDiff_nid_no_patch(maximum, maximum - 7) == -7,
+        "FT_Angle_Diff returns the difference in (-180, 180] degrees");
+    Require(Overflows([&] { sceFreeTypeOtAngleDiff_nid_no_patch(minimum, 1); }) && Overflows([&] { sceFreeTypeOtAngleDiff_nid_no_patch(1, minimum); }) &&
+            Overflows([&] { sceFreeTypeOtAngleDiff_nid_no_patch(-1, maximum); }),
+        "FT_Angle_Diff throws where the difference overflows");
+    sceFreeTypeOtVectorUnit_nid_no_patch(nullptr, std::numeric_limits<std::int64_t>::min());
+    sceFreeTypeOtVectorUnit_nid_no_patch(reinterpret_cast<GuestVector*>(std::uintptr_t{1}), std::numeric_limits<std::int64_t>::min());
+}
+
 void HostWriteAndErrno() {
     const ScopedHostWriteHook hostWriteHook;
 
@@ -224,6 +275,7 @@ int main() {
     Lengths();
     Polarize();
     Rotate();
+    Trigonometry();
     HostWriteAndErrno();
     std::puts("Guest FreeType Ot polar tests passed");
     return 0;

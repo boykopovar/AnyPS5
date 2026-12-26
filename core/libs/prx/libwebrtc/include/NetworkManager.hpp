@@ -76,6 +76,7 @@ static_assert(offsetof(WebRtcNetwork, key) == 248);
 static_assert(offsetof(WebRtcNetwork, ipsBegin) == 288);
 static_assert(offsetof(WebRtcNetwork, scopeId) == 312);
 static_assert(offsetof(WebRtcNetwork, type) == 320);
+static_assert(offsetof(WebRtcNetwork, underlyingTypeForVpn) == 324);
 static_assert(offsetof(WebRtcNetwork, active) == 332);
 static_assert(offsetof(WebRtcNetwork, id) == 334);
 static_assert(offsetof(WebRtcNetwork, networkPreference) == 336);

@@ -23,6 +23,7 @@ struct SpirvRequirements {
     bool functionLds = false;
     bool ldsLock = false;
     bool ldsBufferInt64Atomics = false;
+    bool ldsSharedInt64Atomics = false;
     std::uint32_t functionLdsDwords = 0;
     std::unordered_map<const IrValue*, std::uint32_t> functionLdsAddresses;
     bool functionScratch = false;
@@ -41,12 +42,14 @@ struct SpirvRequirements {
     bool imageAtomicLocks = false;
     bool narrowImageAtomicLocks = false;
     bool sharedInt64Atomics = false;
+    bool orderedLdsLanes = false;
     bool float64 = false;
     bool float64NeedsDevice = false;
     bool float64Rounded = false;
     bool float64Interpolation = false;
     bool coherentBuffers = false;
     bool coherentBufferAlias = false;
+    bool coherentAddresses = false;
     bool readOnlyStorage = false;
     std::vector<std::uint32_t> capabilities;
     std::vector<std::string> extensions;

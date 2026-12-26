@@ -20,6 +20,7 @@
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -51,12 +52,13 @@ namespace {
 constexpr std::int64_t WantPollIn = -2;
 constexpr std::int64_t WantPollOut = -3;
 constexpr int GuestSocketLevel = 0xffff;
+constexpr int GuestSendBuffer = 0x1001;
 constexpr int GuestSocketType = 0x1008;
 constexpr int GuestNonBlocking = 0x1200;
 constexpr short PollIn = 1;
 constexpr short PollOut = 4;
 
-enum class ServerMode { Exchange, DelayedExchange, HandshakeOnly, Reset, PendingWrite };
+enum class ServerMode { Exchange, DelayedExchange, HandshakeOnly, Reset, PendingWrite, RenegotiatePendingWrite, StalledAlert };
 
 void Require(bool condition, int line) {
     if (condition) return;
@@ -71,11 +73,13 @@ struct Server {
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context drbg;
     mbedtls_x509_crt certificate;
+    mbedtls_x509_crt clientAuthorities;
     mbedtls_pk_context key;
     mbedtls_ssl_config config;
     std::uint16_t port = 0;
     std::atomic<bool> sawCloseNotify{false};
     std::atomic<std::size_t> receivedBytes{0};
+    std::atomic<std::size_t> acceptedBytes{0};
     std::atomic<bool> clientStalled{false};
     std::atomic<bool> clientWriteRejected{false};
 
@@ -84,11 +88,14 @@ struct Server {
         mbedtls_entropy_init(&entropy);
         mbedtls_ctr_drbg_init(&drbg);
         mbedtls_x509_crt_init(&certificate);
+        mbedtls_x509_crt_init(&clientAuthorities);
         mbedtls_pk_init(&key);
         mbedtls_ssl_config_init(&config);
         Check(mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy, nullptr, 0) == 0);
         Check(mbedtls_x509_crt_parse(&certificate,
             reinterpret_cast<const unsigned char*>(ServerPem), sizeof(ServerPem)) == 0);
+        Check(mbedtls_x509_crt_parse(&clientAuthorities,
+            reinterpret_cast<const unsigned char*>(RootPem), sizeof(RootPem)) == 0);
         Check(mbedtls_pk_parse_key(&key, reinterpret_cast<const unsigned char*>(ServerKey),
             sizeof(ServerKey), nullptr, 0, mbedtls_ctr_drbg_random, &drbg) == 0);
         Check(mbedtls_ssl_config_defaults(&config, MBEDTLS_SSL_IS_SERVER,
@@ -110,6 +117,7 @@ struct Server {
     ~Server() {
         mbedtls_ssl_config_free(&config);
         mbedtls_pk_free(&key);
+        mbedtls_x509_crt_free(&clientAuthorities);
         mbedtls_x509_crt_free(&certificate);
         mbedtls_ctr_drbg_free(&drbg);
         mbedtls_entropy_free(&entropy);
@@ -138,11 +146,24 @@ struct Server {
         }
     }
 
+    void RequireClientCertificate() {
+        mbedtls_ssl_conf_authmode(&config, MBEDTLS_SSL_VERIFY_REQUIRED);
+        mbedtls_ssl_conf_ca_chain(&config, &clientAuthorities, nullptr);
+    }
+
+    void ClearClientCertificateRequirement() {
+        mbedtls_ssl_conf_authmode(&config, MBEDTLS_SSL_VERIFY_NONE);
+    }
+
     std::thread Spawn(ServerMode mode) {
         sawCloseNotify = false;
         receivedBytes = 0;
         clientStalled = false;
         clientWriteRejected = false;
+        mbedtls_ssl_conf_renegotiation(&config,
+            mode == ServerMode::RenegotiatePendingWrite || mode == ServerMode::StalledAlert
+            ? MBEDTLS_SSL_RENEGOTIATION_ENABLED : MBEDTLS_SSL_RENEGOTIATION_DISABLED);
+        mbedtls_ssl_conf_renegotiation_enforced(&config, MBEDTLS_SSL_RENEGOTIATION_NOT_ENFORCED);
         return std::thread([this, mode]() {
             mbedtls_net_context client;
             mbedtls_ssl_context ssl;
@@ -154,6 +175,11 @@ struct Server {
                 mbedtls_ssl_set_bio(&ssl, &client, mbedtls_net_send, nullptr, mbedtls_net_recv_timeout);
                 if (mode == ServerMode::DelayedExchange) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                }
+                if (mode == ServerMode::StalledAlert) {
+                    const int receiveBuffer = 8192;
+                    Check(setsockopt(client.fd, SOL_SOCKET, SO_RCVBUF,
+                        reinterpret_cast<const char*>(&receiveBuffer), sizeof(receiveBuffer)) == 0);
                 }
                 if (mbedtls_ssl_handshake(&ssl) == 0 && mode != ServerMode::HandshakeOnly) {
                     if (mode == ServerMode::Reset) {
@@ -171,6 +197,19 @@ struct Server {
                         }
                     } else if (mode == ServerMode::PendingWrite) {
                         Await(clientStalled);
+                        Await(clientWriteRejected);
+                    } else if (mode == ServerMode::RenegotiatePendingWrite) {
+                        Await(clientStalled);
+                        std::array<unsigned char, 4096> buffer{};
+                        while (receivedBytes < acceptedBytes) {
+                            const int count = mbedtls_ssl_read(&ssl, buffer.data(), buffer.size());
+                            if (count <= 0) break;
+                            receivedBytes += static_cast<std::size_t>(count);
+                        }
+                        Check(mbedtls_ssl_renegotiate(&ssl) == 0);
+                    } else if (mode == ServerMode::StalledAlert) {
+                        Await(clientStalled);
+                        Check(mbedtls_ssl_renegotiate(&ssl) == 0);
                         Await(clientWriteRejected);
                     } else {
                         std::array<unsigned char, 4> request{};
@@ -413,6 +452,153 @@ void TestCloseWithPendingWrite(Server& server) {
     Check(close_nid_postfix(sock) == 0);
 }
 
+void TestResumedWriteLength(Server& server, std::size_t retryLength, ServerMode mode = ServerMode::PendingWrite) {
+    constexpr std::size_t queuedLength = 4096;
+    auto thread = server.Spawn(mode);
+    const int sock = OpenGuestSocket(server.port);
+    const int nonBlocking = 1;
+    Check(setsockopt_nid_postfix(sock, GuestSocketLevel, GuestNonBlocking,
+        &nonBlocking, sizeof(nonBlocking)) == 0);
+
+    TlsConfig* config = MakeConfig(RootPem, sizeof(RootPem) - 1);
+    if (mode == ServerMode::RenegotiatePendingWrite) Check(tls_config_set_protocols_nid_postfix(config, 0x08) == 0);
+    TlsContext* client = tls_client_nid_postfix();
+    Check(client != nullptr);
+    Check(tls_configure_nid_postfix(client, config) == 0);
+    Check(tls_connect_socket_nid_postfix(client, sock, "localhost") == 0);
+
+    for (;;) {
+        const int result = tls_handshake_nid_postfix(client);
+        if (result == 0) break;
+        Check(result == WantPollIn || result == WantPollOut);
+        WaitSocket(sock, result);
+    }
+
+    std::array<char, 16384> payload{};
+    std::size_t accepted = 0;
+    int stalls = 0;
+    for (int attempt = 0; attempt < 20000 && stalls < 200; ++attempt) {
+        const auto result = tls_write_nid_postfix(client, payload.data(), queuedLength);
+        if (result == WantPollOut) {
+            ++stalls;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } else {
+            Check(result == static_cast<std::int64_t>(queuedLength));
+            accepted += queuedLength;
+            stalls = 0;
+        }
+    }
+    Check(stalls >= 200);
+
+    if (retryLength < queuedLength) {
+        Check(tls_write_nid_postfix(client, payload.data(), retryLength) == -1);
+        Check(tls_error_nid_postfix(client) != nullptr);
+    }
+    server.acceptedBytes = accepted;
+    server.clientStalled = true;
+    server.clientWriteRejected = true;
+    if (mode == ServerMode::RenegotiatePendingWrite) {
+        char byte = 0;
+        WaitSocket(sock, WantPollIn);
+        Check(tls_read_nid_postfix(client, &byte, 1) == WantPollIn);
+    }
+
+    const std::size_t total = std::max(retryLength, queuedLength);
+    std::size_t sent = 0;
+    while (sent < total) {
+        const auto result = tls_write_nid_postfix(client, payload.data() + sent, total - sent);
+        if (result == WantPollOut) {
+            WaitSocket(sock, result);
+            continue;
+        }
+        Check(result > 0);
+        if (sent == 0) Check(result == static_cast<std::int64_t>(queuedLength));
+        sent += static_cast<std::size_t>(result);
+    }
+
+    for (;;) {
+        const int result = tls_close_nid_postfix(client);
+        if (result == 0) break;
+        Check(result == WantPollIn || result == WantPollOut);
+        WaitSocket(sock, result);
+    }
+
+    tls_free_nid_postfix(client);
+    tls_config_free_nid_postfix(config);
+    thread.join();
+    Check(server.sawCloseNotify);
+    Check(server.receivedBytes == accepted + total);
+    Check(close_nid_postfix(sock) == 0);
+}
+
+#ifdef _WIN32
+void TestWriteBehindStalledAlert(Server& server) {
+    auto thread = server.Spawn(ServerMode::StalledAlert);
+    const int sock = OpenGuestSocket(server.port);
+    const int nonBlocking = 1;
+    Check(setsockopt_nid_postfix(sock, GuestSocketLevel, GuestNonBlocking,
+        &nonBlocking, sizeof(nonBlocking)) == 0);
+    const int largeBuffer = 262144;
+    Check(setsockopt_nid_postfix(sock, GuestSocketLevel, GuestSendBuffer,
+        &largeBuffer, sizeof(largeBuffer)) == 0);
+
+    TlsConfig* config = MakeConfig(RootPem, sizeof(RootPem) - 1);
+    Check(tls_config_set_protocols_nid_postfix(config, 0x08) == 0);
+    TlsContext* client = tls_client_nid_postfix();
+    Check(client != nullptr);
+    Check(tls_configure_nid_postfix(client, config) == 0);
+    Check(tls_connect_socket_nid_postfix(client, sock, "localhost") == 0);
+
+    for (;;) {
+        const int result = tls_handshake_nid_postfix(client);
+        if (result == 0) break;
+        Check(result == WantPollIn || result == WantPollOut);
+        WaitSocket(sock, result);
+    }
+
+    std::array<char, 4096> payload{};
+    constexpr std::size_t records = 48;
+    for (std::size_t record = 0; record < records; ++record) {
+        Check(tls_write_nid_postfix(client, payload.data(), payload.size()) == static_cast<std::int64_t>(payload.size()));
+    }
+    const int smallBuffer = 1;
+    Check(setsockopt_nid_postfix(sock, GuestSocketLevel, GuestSendBuffer,
+        &smallBuffer, sizeof(smallBuffer)) == 0);
+    server.clientStalled = true;
+
+    char byte = 0;
+    WaitSocket(sock, WantPollIn);
+    Check(tls_read_nid_postfix(client, &byte, 1) == WantPollOut);
+    Check(tls_write_nid_postfix(client, payload.data(), payload.size()) == WantPollOut);
+    server.clientWriteRejected = true;
+
+    std::size_t sent = 0;
+    while (sent < payload.size()) {
+        const auto result = tls_write_nid_postfix(client, payload.data() + sent, payload.size() - sent);
+        if (result == WantPollOut) {
+            WaitSocket(sock, result);
+            continue;
+        }
+        Check(result > 0);
+        sent += static_cast<std::size_t>(result);
+    }
+
+    for (;;) {
+        const int result = tls_close_nid_postfix(client);
+        if (result == 0) break;
+        Check(result == WantPollIn || result == WantPollOut);
+        WaitSocket(sock, result);
+    }
+
+    tls_free_nid_postfix(client);
+    tls_config_free_nid_postfix(config);
+    thread.join();
+    Check(server.sawCloseNotify);
+    Check(server.receivedBytes == (records + 1) * payload.size());
+    Check(close_nid_postfix(sock) == 0);
+}
+#endif
+
 void TestErrors(Server& server) {
     {
         auto thread = server.Spawn(ServerMode::HandshakeOnly);
@@ -467,19 +653,27 @@ void TestErrors(Server& server) {
         Check(threw);
         tls_free_nid_postfix(client);
     };
+    auto checkConnectFails = [](TlsConfig* config, int sock) {
+        TlsContext* client = tls_client_nid_postfix();
+        Check(client != nullptr);
+        Check(tls_configure_nid_postfix(client, config) == 0);
+        Check(tls_connect_socket_nid_postfix(client, sock, "localhost") == -1);
+        Check(tls_error_nid_postfix(client) != nullptr);
+        tls_free_nid_postfix(client);
+    };
     {
         const int sock = socket_nid_postfix(2, 1, 6);
         Check(sock >= 0);
         TlsConfig* certConfig = MakeConfig(RootPem, sizeof(RootPem) - 1);
         const std::uint8_t dummyCert[] = {'c', 'e', 'r', 't'};
         Check(tls_config_set_cert_mem_nid_postfix(certConfig, dummyCert, sizeof(dummyCert)) == 0);
-        checkConnectThrows(certConfig, sock);
+        checkConnectFails(certConfig, sock);
         tls_config_free_nid_postfix(certConfig);
 
         TlsConfig* keyConfig = MakeConfig(RootPem, sizeof(RootPem) - 1);
         const std::uint8_t dummyKey[] = {'k', 'e', 'y'};
         Check(tls_config_set_key_mem_nid_postfix(keyConfig, dummyKey, sizeof(dummyKey)) == 0);
-        checkConnectThrows(keyConfig, sock);
+        checkConnectFails(keyConfig, sock);
         tls_config_free_nid_postfix(keyConfig);
 
         TlsConfig* cipherConfig = MakeConfig(RootPem, sizeof(RootPem) - 1);
@@ -488,6 +682,27 @@ void TestErrors(Server& server) {
         tls_config_free_nid_postfix(cipherConfig);
         Check(close_nid_postfix(sock) == 0);
     }
+    server.RequireClientCertificate();
+    {
+        auto thread = server.Spawn(ServerMode::HandshakeOnly);
+        const int sock = OpenGuestSocket(server.port);
+        TlsConfig* config = MakeConfig(RootPem, sizeof(RootPem) - 1);
+        Check(tls_config_set_cert_mem_nid_postfix(config,
+            reinterpret_cast<const std::uint8_t*>(ClientPem), sizeof(ClientPem) - 1) == 0);
+        Check(tls_config_set_key_mem_nid_postfix(config,
+            reinterpret_cast<const std::uint8_t*>(ClientKey), sizeof(ClientKey) - 1) == 0);
+        TlsContext* client = tls_client_nid_postfix();
+        Check(client != nullptr);
+        Check(tls_configure_nid_postfix(client, config) == 0);
+        Check(tls_connect_socket_nid_postfix(client, sock, "localhost") == 0);
+        Check(tls_handshake_nid_postfix(client) == 0);
+        Check(tls_close_nid_postfix(client) == 0);
+        tls_free_nid_postfix(client);
+        tls_config_free_nid_postfix(config);
+        Check(close_nid_postfix(sock) == 0);
+        thread.join();
+    }
+    server.ClearClientCertificateRequirement();
 }
 
 class ScopedSystemCaDir {
@@ -724,6 +939,13 @@ int main() {
     TestImplicitHandshakeAndNoVerifyName(server, nullptr);
     TestNonBlockingPoll(server);
     TestCloseWithPendingWrite(server);
+    TestResumedWriteLength(server, 16384);
+    TestResumedWriteLength(server, 1024);
+    TestResumedWriteLength(server, 4096, ServerMode::RenegotiatePendingWrite);
+    TestResumedWriteLength(server, 0);
+#ifdef _WIN32
+    TestWriteBehindStalledAlert(server);
+#endif
     TestErrors(server);
     TestSystemCaFallback(server);
     TestReset(server);
