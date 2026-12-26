@@ -301,6 +301,10 @@ def main(argv=None):
     note = missing_warning(binary, modules, findings)
     if note:
         print(note)
+    unread = sorted(case for case, (kind, _) in findings.items() if kind == "badspec")
+    if args.write_known and unread:
+        print(f"nothing written: {binary} cannot read the arguments of {len(unread)} calls, the first is {unread[0]}; build library_oracle_replay again")
+        return 1
     if args.write_known and not idle:
         write_known(args.known, known, findings, ran_cases)
         print(f"wrote {len(findings)} findings to {args.known}")
