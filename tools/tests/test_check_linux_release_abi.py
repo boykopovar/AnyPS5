@@ -23,6 +23,46 @@ def make_archive(path, files):
 
 
 class Tests(unittest.TestCase):
+    def test_version_needs_rejects_incomplete_and_extra_provider_records(self):
+        incomplete = (
+            "Version needs section '.gnu.version_r' contains 1 entry:\n"
+            "  000000: Version: 1 File: libc.so.6 Cnt: 2\n"
+            "  0x0010: Name: GLIBC_2.38 Flags: none Version: 2\n")
+        extra = (
+            "Version needs section '.gnu.version_r' contains 1 entry:\n"
+            "  000000: Version: 1 File: libc.so.6 Cnt: 1\n"
+            "  0x0010: Name: GLIBC_2.38 Flags: none Version: 2\n"
+            "  0x0020: Name: GLIBC_2.43 Flags: none Version: 3\n")
+        complete = (
+            "Version needs section '.gnu.version_r' contains 1 entry:\n"
+            "  000000: Version: 1 File: libc.so.6 Cnt: 2\n"
+            "  0x0010: Name: GLIBC_2.38 Flags: none Version: 2\n"
+            "  0x0020: Name: GLIBC_2.43 Flags: none Version: 3\n")
+        with self.assertRaisesRegex(ValueError, "libc.so.6 declares 2 version requirements but listed 1"):
+            tuple(check_linux_release_abi.version_needs(incomplete))
+        with self.assertRaisesRegex(ValueError, "libc.so.6 declares 1 version requirements but listed 2"):
+            tuple(check_linux_release_abi.version_needs(extra))
+        self.assertEqual(tuple(check_linux_release_abi.version_needs(complete)),
+                         (("libc.so.6", "GLIBC_2.38"), ("libc.so.6", "GLIBC_2.43")))
+
+    def test_incomplete_version_needs_reaches_cli_with_archive_and_member(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bundle = root / "prx-linux.tar.gz"
+            make_archive(bundle, {"libs/libc.prx": b"runtime"})
+            listing = (
+                "Version needs section '.gnu.version_r' contains 1 entry:\n"
+                "  000000: Version: 1 File: libc.so.6 Cnt: 2\n"
+                "  0x0010: Name: GLIBC_2.38 Flags: none Version: 2\n")
+            errors = io.StringIO()
+            with patch.object(check_linux_release_abi, "read_version_info", return_value=listing), \
+                    patch.object(sys, "stderr", errors), patch.object(sys, "stdout", io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    check_linux_release_abi.main([str(bundle)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(f"{bundle}:libs/libc.prx", errors.getvalue())
+            self.assertIn("libc.so.6 declares 2 version requirements but listed 1", errors.getvalue())
+
     def test_limits_use_requirements_and_accept_existing_abi_variants(self):
         listing = """Version definition section '.gnu.version_d' contains 1 entry:
   0x0030: Rev: 1 Flags: none Index: 2 Cnt: 1 Name: GLIBCXX_3.4.99
