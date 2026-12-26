@@ -1109,7 +1109,6 @@ const std::int32_t* APS5_VABI ures_getIntVector_nid_postfix(const UResourceBundl
 int APS5_VABI sceIcuLegacyUnknown_iO1ZBSuY0fA_nid_no_patch();
 int APS5_VABI _ZN6icu_689BytesTrie11jumpByDeltaEPKh_nid_postfix();
 int APS5_VABI _ZN6icu_6813UnicodeString16doCodepageCreateEPKciS2__nid_postfix();
-int APS5_VABI uprv_getCharNameCharacters_nid_postfix();
 int APS5_VABI _ZN6icu_6823StringCharacterIteratorC1ERKNS_13UnicodeStringE_nid_postfix();
 int APS5_VABI _ZNK6icu_6814ResourceBundle10getVersionEPh_nid_postfix();
 int APS5_VABI _ZN6icu_6814ResourceBundle7getNextER10UErrorCode_nid_postfix();
@@ -1452,7 +1451,6 @@ int APS5_VABI sceIcuLegacyUnknown_xkakgh5LbYs_nid_no_patch();
 int APS5_VABI _ZN6icu_6815MaybeStackArrayIcLi40EEC1EOS1__nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_xpdCYsHYfh0_nid_no_patch();
 int APS5_VABI _ZN6icu_6813UnicodeString6removeEv_nid_postfix();
-int APS5_VABI uprv_getMaxCharNameLength_nid_postfix();
 std::int32_t APS5_VABI uloc_getDisplayCountry_nid_postfix(
     const char* locale,
     const char* displayLocale,

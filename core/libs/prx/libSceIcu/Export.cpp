@@ -26,18 +26,6 @@ int APS5_VABI _ZN6icu_6813BreakIterator22createSentenceInstanceERKNS_6LocaleER10
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI u_charFromName_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI u_charName_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI u_enumCharNames_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 
 int APS5_VABI ubrk_setUText() {
     NotImplemented_nid_no_patch(__func__);
