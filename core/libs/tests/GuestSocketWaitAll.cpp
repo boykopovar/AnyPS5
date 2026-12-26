@@ -1,0 +1,458 @@
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libc/include/Api.hpp"
+#include "SceTypes.hpp"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+
+constexpr int Inet = 2;
+constexpr int Unix = 1;
+constexpr int Stream = 1;
+constexpr int SocketLevel = 0xffff;
+constexpr int ReceiveTimeout = 0x1006;
+constexpr int Linger = 0x80;
+constexpr int WaitAll = 0x40;
+constexpr int Peek = 0x2;
+constexpr int DontWait = 0x80;
+constexpr int SetStatusFlags = 4;
+constexpr int NonBlocking = 4;
+constexpr std::uint64_t QueuedRequest = 0x4004667f;
+constexpr int WouldBlock = 35;
+constexpr int ConnectionReset = 54;
+constexpr int RaisedSignal = 30;
+constexpr int ShutRead = 0;
+constexpr int ShutWrite = 1;
+constexpr std::size_t RequestSize = 8;
+constexpr std::chrono::milliseconds Timeout{200};
+constexpr std::chrono::milliseconds LeastWait{150};
+constexpr std::chrono::milliseconds SplitDelay{60};
+constexpr std::chrono::milliseconds Prompt{1000};
+constexpr std::chrono::milliseconds RescueDelay{2000};
+constexpr std::chrono::milliseconds AmpleTimeout{15000};
+constexpr std::chrono::milliseconds SharedTimeout{500};
+constexpr std::size_t Readers = 8;
+constexpr std::size_t LargeRequest = 4096;
+constexpr std::size_t SharedStreams = 6;
+constexpr int SharedRounds = 3;
+constexpr std::chrono::seconds Limit{45};
+
+using Clock = std::chrono::steady_clock;
+
+static std::atomic<int> failures{0};
+
+static void Check(bool value, int line) {
+    if (value) return;
+    std::fprintf(stderr, "wait-all setup failed at line %d, errno %d\n", line, *__error_nid_postfix());
+    std::abort();
+}
+#define Require(value) Check((value), __LINE__)
+
+struct Pair {
+    int receiver = -1;
+    int sender = -1;
+    ~Pair() {
+        if (receiver >= 0) close_nid_postfix(receiver);
+        if (sender >= 0) close_nid_postfix(sender);
+    }
+};
+
+static void Connect(Pair& pair, int family) {
+    if (family == Unix) {
+        int descriptors[2];
+        Require(socketpair_nid_postfix(Unix, Stream, 0, descriptors) == 0);
+        pair.receiver = descriptors[0];
+        pair.sender = descriptors[1];
+        return;
+    }
+    const int listener = socket_nid_postfix(Inet, Stream, 0);
+    std::array<std::uint8_t, 16> address{16, Inet, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(listener >= 0 && bind_nid_postfix(listener, address.data(), size) == 0 && listen_nid_postfix(listener, 1) == 0);
+    Require(getsockname_nid_postfix(listener, address.data(), &size) == 0);
+    pair.sender = socket_nid_postfix(Inet, Stream, 0);
+    Require(connect_nid_postfix(pair.sender, address.data(), address.size()) == 0);
+    pair.receiver = accept_nid_postfix(listener, nullptr, nullptr);
+    Require(pair.receiver >= 0 && close_nid_postfix(listener) == 0);
+}
+
+static void SetTimeout(int descriptor, std::chrono::milliseconds timeout) {
+    const std::int64_t time[2]{timeout.count() / 1000, timeout.count() % 1000 * 1000};
+    Require(setsockopt_nid_postfix(descriptor, SocketLevel, ReceiveTimeout, time, sizeof(time)) == 0);
+}
+
+static void Send(int descriptor, const char* data, std::size_t size) {
+    Require(send_nid_postfix(descriptor, data, size, 0) == static_cast<std::int64_t>(size));
+}
+
+static void AwaitQueued(int descriptor) {
+    char byte = 0;
+    for (const auto deadline = Clock::now() + RescueDelay; recv_nid_postfix(descriptor, &byte, 1, Peek | DontWait) != 1;) {
+        Require(*__error_nid_postfix() == WouldBlock && Clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+static void AwaitTaken(int descriptor) {
+    int queued = 1;
+    for (const auto deadline = Clock::now() + RescueDelay; queued != 0;) {
+        Require(ioctl_nid_postfix(descriptor, QueuedRequest, &queued) == 0 && Clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::this_thread::sleep_for(SplitDelay);
+}
+
+enum class Call { Recv, Recvfrom, Recvmsg };
+
+static std::int64_t Receive(Call call, int descriptor, char* buffer, int flags) {
+    if (call == Call::Recv) return recv_nid_postfix(descriptor, buffer, RequestSize, flags);
+    if (call == Call::Recvfrom) return recvfrom_nid_postfix(descriptor, buffer, RequestSize, flags, nullptr, nullptr);
+    KernelIovec vectors[2]{{buffer, 5}, {buffer + 5, RequestSize - 5}};
+    GuestMsghdr message{};
+    message.iov = vectors;
+    message.iovLength = 2;
+    return recvmsg_nid_postfix(descriptor, &message, flags);
+}
+
+class Rescue {
+public:
+    explicit Rescue(int descriptor) : m_thread([this, descriptor] {
+        std::unique_lock lock(m_mutex);
+        if (!m_done.wait_for(lock, RescueDelay, [this] { return m_finished; })) Send(descriptor, "--------", RequestSize);
+    }) {}
+    ~Rescue() {
+        {
+            std::lock_guard lock(m_mutex);
+            m_finished = true;
+        }
+        m_done.notify_all();
+        m_thread.join();
+    }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_done;
+    bool m_finished = false;
+    std::thread m_thread;
+};
+
+static void Expect(std::int64_t result, const std::string& expected, const char* buffer, const std::string& step) {
+    if (result == static_cast<std::int64_t>(expected.size()) && std::string(buffer, expected.size()) == expected) return;
+    ++failures;
+    std::fprintf(stderr, "wait-all: result %lld errno %d instead of %zu bytes for %s\n", static_cast<long long>(result),
+        result < 0 ? *__error_nid_postfix() : 0, expected.size(), step.c_str());
+}
+
+static void ExpectError(std::int64_t result, int error, const std::string& step) {
+    if (result == -1 && *__error_nid_postfix() == error) return;
+    ++failures;
+    std::fprintf(stderr, "wait-all: result %lld errno %d instead of errno %d for %s\n", static_cast<long long>(result),
+        *__error_nid_postfix(), error, step.c_str());
+}
+
+static void ExpectWait(Clock::time_point start, bool waited, const std::string& step) {
+    const auto elapsed = Clock::now() - start;
+    if (waited ? elapsed >= LeastWait : elapsed < LeastWait) return;
+    ++failures;
+    std::fprintf(stderr, "wait-all: returned after %lld ms for %s\n",
+        static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()), step.c_str());
+}
+
+static void ReceivesInMode(int family, Call call, bool nonblocking, int flags, const std::string& step) {
+    Pair pair;
+    Connect(pair, family);
+    SetTimeout(pair.receiver, Timeout);
+    if (nonblocking) Require(fcntl_nid_postfix(pair.receiver, SetStatusFlags, NonBlocking) == 0);
+    char buffer[RequestSize]{};
+    auto start = Clock::now();
+    ExpectError(Receive(call, pair.receiver, buffer, flags), WouldBlock, "nothing queued, " + step);
+    ExpectWait(start, !nonblocking && (flags & DontWait) == 0, "nothing queued, " + step);
+
+    SetTimeout(pair.receiver, AmpleTimeout);
+    Send(pair.sender, "123", 3);
+    AwaitQueued(pair.receiver);
+    {
+        std::thread sender([&] {
+            std::this_thread::sleep_for(SplitDelay);
+            Send(pair.sender, "45", 2);
+            std::this_thread::sleep_for(SplitDelay);
+            Send(pair.sender, "678", 3);
+        });
+        const auto result = Receive(call, pair.receiver, buffer, flags);
+        sender.join();
+        Expect(result, "12345678", buffer, "three sends, " + step);
+        if (result != static_cast<std::int64_t>(RequestSize)) return;
+    }
+
+    SetTimeout(pair.receiver, Timeout);
+    Send(pair.sender, "abc", 3);
+    AwaitQueued(pair.receiver);
+    {
+        const Rescue rescue(pair.sender);
+        start = Clock::now();
+        Expect(Receive(call, pair.receiver, buffer, flags), "abc", buffer, "a timeout after 3 bytes, " + step);
+        ExpectWait(start, true, "a timeout after 3 bytes, " + step);
+    }
+}
+
+static void PeerCloses(int family) {
+    Pair pair;
+    Connect(pair, family);
+    char buffer[RequestSize]{};
+    Send(pair.sender, "xy", 2);
+    Require(shutdown_nid_postfix(pair.sender, ShutWrite) == 0);
+    Expect(recv_nid_postfix(pair.receiver, buffer, RequestSize, WaitAll), "xy", buffer, "a peer that stopped sending");
+    Expect(recv_nid_postfix(pair.receiver, buffer, RequestSize, WaitAll), "", buffer, "the end of the stream");
+}
+
+static void PeerResets() {
+    Pair pair;
+    Connect(pair, Inet);
+    char buffer[RequestSize]{};
+    Send(pair.sender, "xy", 2);
+    std::thread closer([&] {
+        AwaitTaken(pair.receiver);
+        const std::int32_t resetOnClose[2]{1, 0};
+        Require(setsockopt_nid_postfix(pair.sender, SocketLevel, Linger, resetOnClose, sizeof(resetOnClose)) == 0);
+        Require(close_nid_postfix(pair.sender) == 0);
+        pair.sender = -1;
+    });
+    Expect(recv_nid_postfix(pair.receiver, buffer, RequestSize, WaitAll), "xy", buffer, "a reset after 2 bytes");
+    closer.join();
+    ExpectError(recv_nid_postfix(pair.receiver, buffer, RequestSize, WaitAll), ConnectionReset, "the receive after the reset");
+}
+
+static void ReceiverShuts(int family) {
+    Pair pair;
+    Connect(pair, family);
+    char buffer[RequestSize]{};
+    Send(pair.sender, "xy", 2);
+    const Rescue rescue(pair.sender);
+    std::thread closer([&] {
+        AwaitTaken(pair.receiver);
+        Require(shutdown_nid_postfix(pair.receiver, ShutRead) == 0);
+    });
+    Expect(recv_nid_postfix(pair.receiver, buffer, RequestSize, WaitAll), "xy", buffer, "a receiver shut after 2 bytes");
+    closer.join();
+}
+
+static void ReceiverCloses(int family) {
+    Pair pair;
+    Connect(pair, family);
+    SetTimeout(pair.receiver, AmpleTimeout);
+    Send(pair.sender, "xy", 2);
+    Pair reusing;
+    std::thread closer([&] {
+        AwaitTaken(pair.receiver);
+        const auto start = Clock::now();
+        const int closed = std::exchange(pair.receiver, -1);
+        Require(close_nid_postfix(closed) == 0 && Clock::now() - start < Prompt);
+        Connect(reusing, Unix);
+        Require(reusing.receiver == closed || reusing.sender == closed);
+        Send(reusing.receiver, "??????", 6);
+        Send(reusing.sender, "??????", 6);
+        std::this_thread::sleep_for(SplitDelay);
+        Send(pair.sender, "345678", 6);
+    });
+    char buffer[RequestSize]{};
+    Expect(recv_nid_postfix(pair.receiver, buffer, RequestSize, WaitAll), "xy345678", buffer, "a receiver closed after 2 bytes");
+    closer.join();
+    SetTimeout(pair.sender, AmpleTimeout);
+    Expect(recv_nid_postfix(pair.sender, buffer, RequestSize, 0), "", buffer, "the peer of the closed receiver");
+}
+
+static void ReceiverClosesBeforeTheTimeout(int family) {
+    Pair pair;
+    Connect(pair, family);
+    SetTimeout(pair.receiver, Timeout);
+    Send(pair.sender, "xy", 2);
+    const Rescue rescue(pair.sender);
+    std::thread closer([&] {
+        AwaitTaken(pair.receiver);
+        Require(close_nid_postfix(std::exchange(pair.receiver, -1)) == 0);
+    });
+    char buffer[RequestSize]{};
+    const auto start = Clock::now();
+    Expect(recv_nid_postfix(pair.receiver, buffer, RequestSize, WaitAll), "xy", buffer, "a timeout after the receiver closed");
+    ExpectWait(start, true, "a timeout after the receiver closed");
+    closer.join();
+}
+
+static void DuplicateShutsAfterTheClose(int family) {
+    Pair pair;
+    Connect(pair, family);
+    const int copy = dup_nid_postfix(pair.receiver);
+    Require(copy >= 0);
+    Send(pair.sender, "xy", 2);
+    const Rescue rescue(pair.sender);
+    std::thread closer([&] {
+        AwaitTaken(pair.receiver);
+        Require(close_nid_postfix(std::exchange(pair.receiver, -1)) == 0 && shutdown_nid_postfix(copy, ShutRead) == 0);
+    });
+    char buffer[RequestSize]{};
+    Expect(recv_nid_postfix(pair.receiver, buffer, RequestSize, WaitAll), "xy", buffer, "a duplicate shut after the close");
+    closer.join();
+    Require(close_nid_postfix(copy) == 0);
+}
+
+struct Reader {
+    std::array<char, LargeRequest> buffer{};
+    std::int64_t result = 0;
+    int error = 0;
+    std::atomic<bool> done{false};
+    std::thread thread;
+
+    void Start(int descriptor, std::size_t size) {
+        thread = std::thread([this, descriptor, size] {
+            result = recv_nid_postfix(descriptor, buffer.data(), size, WaitAll);
+            error = *__error_nid_postfix();
+            done.store(true);
+        });
+    }
+    bool Began() { return done.load() || std::atomic_ref<char>(buffer[0]).load() != 0; }
+};
+
+static bool Await(const auto& reached) {
+    for (const auto deadline = Clock::now() + RescueDelay; !reached();) {
+        if (Clock::now() >= deadline) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+static int Queued(int descriptor) {
+    int queued = 0;
+    Require(ioctl_nid_postfix(descriptor, QueuedRequest, &queued) == 0);
+    return queued;
+}
+
+static bool AllDone(const std::array<Reader, Readers>& readers) {
+    return Await([&] { return std::ranges::all_of(readers, [](const Reader& reader) { return reader.done.load(); }); });
+}
+
+static void ReadersShareTheData(int family) {
+    Pair pair;
+    Connect(pair, family);
+    SetTimeout(pair.receiver, AmpleTimeout);
+    std::array<Reader, Readers> readers;
+    for (auto& reader : readers) reader.Start(pair.receiver, RequestSize);
+    for (std::size_t sent = 0; sent < Readers * RequestSize && Await([&] { return Queued(pair.receiver) == 0; }); ++sent) Send(pair.sender, "x", 1);
+    if (!AllDone(readers)) Require(shutdown_nid_postfix(pair.sender, ShutWrite) == 0);
+    for (auto& reader : readers) {
+        reader.thread.join();
+        *__error_nid_postfix() = reader.error;
+        Expect(reader.result, std::string(RequestSize, 'x'), reader.buffer.data(), "readers that take each other's bytes");
+    }
+}
+
+static void AReaderTakesTheLastByte(int family) {
+    Pair pair;
+    Connect(pair, family);
+    SetTimeout(pair.receiver, SharedTimeout);
+    std::array<Reader, Readers> readers;
+    for (auto& reader : readers) reader.Start(pair.receiver, LargeRequest);
+    std::int64_t sent = 0;
+    const auto send = [&] {
+        Send(pair.sender, "x", 1);
+        ++sent;
+    };
+    while (!std::ranges::all_of(readers, [](Reader& reader) { return reader.Began(); })) {
+        send();
+        static_cast<void>(Await([&] { return Queued(pair.receiver) == 0 || std::ranges::all_of(readers, [](Reader& reader) { return reader.Began(); }); }));
+    }
+    std::this_thread::sleep_for(SplitDelay);
+    send();
+    if (!AllDone(readers)) {
+        ++failures;
+        std::fprintf(stderr, "wait-all: a receive outlasted its timeout after another one took the byte it waited for\n");
+        Require(shutdown_nid_postfix(pair.sender, ShutWrite) == 0);
+    }
+    std::int64_t received = 0;
+    for (auto& reader : readers) {
+        reader.thread.join();
+        received += std::max<std::int64_t>(reader.result, 0);
+    }
+    const int left = Queued(pair.receiver);
+    if (received + left == sent) return;
+    ++failures;
+    std::fprintf(stderr, "wait-all: the readers got %lld of %lld bytes and left %d\n", static_cast<long long>(received), static_cast<long long>(sent), left);
+}
+
+static std::atomic<int> handled{0};
+
+static void APS5_VABI Handle(int, void*) {
+    handled.fetch_add(1);
+}
+
+static void SignalArrives(int family, std::chrono::milliseconds timeout) {
+    Pair pair;
+    Connect(pair, family);
+    SetTimeout(pair.receiver, timeout);
+    Send(pair.sender, "xy", 2);
+    const Rescue rescue(pair.sender);
+    const Pthread waiting = scePthreadSelf();
+    const int before = handled.load();
+    bool prompt = false;
+    std::thread raiser([&] {
+        AwaitTaken(pair.receiver);
+        Require(sceKernelRaiseException(waiting, RaisedSignal) == 0);
+        const auto deadline = Clock::now() + Prompt;
+        while (handled.load() == before && Clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        prompt = handled.load() == before + 1;
+    });
+    char buffer[RequestSize]{};
+    Expect(recv_nid_postfix(pair.receiver, buffer, RequestSize, WaitAll), "xy", buffer, "a signal after 2 bytes");
+    raiser.join();
+    if (prompt) return;
+    ++failures;
+    std::fprintf(stderr, "wait-all: the handler of a signal after 2 bytes did not run within %lld ms\n", static_cast<long long>(Prompt.count()));
+}
+
+static void WatchTime() {
+    std::thread([] {
+        std::this_thread::sleep_for(Limit);
+        std::fprintf(stderr, "wait-all: a receive did not return within %lld s\n", static_cast<long long>(Limit.count()));
+        std::_Exit(1);
+    }).detach();
+}
+
+int main() {
+    WatchTime();
+#ifdef _WIN32
+    const int families[]{Inet, Unix};
+#else
+    const int families[]{Inet};
+#endif
+    Require(sceKernelInstallExceptionHandler(RaisedSignal, reinterpret_cast<void*>(&Handle)) == 0);
+    for (const int family : families) {
+        const std::string name = family == Inet ? "TCP " : "socketpair ";
+        for (const auto& [call, function] : {std::pair{Call::Recv, "recv"}, std::pair{Call::Recvfrom, "recvfrom"}, std::pair{Call::Recvmsg, "recvmsg"}}) {
+            ReceivesInMode(family, call, false, WaitAll, name + function);
+            ReceivesInMode(family, call, false, WaitAll | DontWait, name + function + " with MSG_DONTWAIT");
+            ReceivesInMode(family, call, true, WaitAll, name + function + " on a nonblocking socket");
+        }
+        PeerCloses(family);
+        ReceiverShuts(family);
+        ReceiverCloses(family);
+        ReceiverClosesBeforeTheTimeout(family);
+        DuplicateShutsAfterTheClose(family);
+        SignalArrives(family, std::chrono::milliseconds(0));
+        SignalArrives(family, AmpleTimeout);
+        ReadersShareTheData(family);
+        for (int round = 0; round < SharedRounds; ++round) {
+            std::array<std::thread, SharedStreams> streams;
+            for (auto& stream : streams) stream = std::thread(AReaderTakesTheLastByte, family);
+            for (auto& stream : streams) stream.join();
+        }
+    }
+    PeerResets();
+    return failures == 0 ? 0 : 1;
+}
