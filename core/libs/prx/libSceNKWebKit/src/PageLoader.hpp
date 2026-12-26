@@ -132,6 +132,7 @@ private:
 
     bool hasRunningProcess() const;
     void post(std::function<void(PageLoader&)> message);
+    void postByWayOfNetworkProcess(std::function<void(PageLoader&)> message);
     void launchProcess(const char* function);
     void leaveProcess();
     void disconnectFrame();

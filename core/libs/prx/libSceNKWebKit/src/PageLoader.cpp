@@ -229,6 +229,7 @@
 #include "prx/libSceNKWebKit/src/BackForwardList.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/DocumentReader.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/RunLoop.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 #include "prx/libc/include/General.hpp"
@@ -445,6 +446,11 @@ void PageLoader::post(std::function<void(PageLoader&)> message) {
     });
 }
 
+void PageLoader::postByWayOfNetworkProcess(std::function<void(PageLoader&)> message) {
+    if (ProgramWebKitVersion() != WebKitVersion::V616) return post(std::move(message));
+    post([message = std::move(message)](PageLoader& loader) { loader.post(message); });
+}
+
 void PageLoader::launchProcess(const char* function) {
     auto& pool = PoolOf(page);
     const auto& bundlePath = pool.configuration->injectedBundlePath;
@@ -548,7 +554,9 @@ void PageLoader::receivedPolicyDecision(const Load& load, const FramePolicyListe
     const PageLoadState::Transaction transaction(pageLoadState);
     const bool use = listener.decision == Decision::Use;
     if (!use && load->navigation->navigationID == pageLoadState.PendingAPIRequestID()) pageLoadState.ClearPendingAPIRequest();
-    post([load, use](PageLoader& loader) { loader.webPageReceivedPolicyDecision(load, use); });
+    const auto answer = [load, use](PageLoader& loader) { loader.webPageReceivedPolicyDecision(load, use); };
+    if (use) postByWayOfNetworkProcess(answer);
+    else post(answer);
 }
 
 void PageLoader::callNavigationClient(WKPageNavigationCallback WKPageNavigationClientV0::*callback, const Load& load) {

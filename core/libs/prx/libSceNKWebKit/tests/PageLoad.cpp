@@ -4,10 +4,14 @@
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libc/include/General.hpp"
+#include "tests/ProcessParametersFixture.hpp"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <stdexcept>
@@ -27,6 +31,17 @@ void Check(bool value, int line) {
 #define Require(value) Check((value), __LINE__)
 
 const char* currentScene = "";
+
+std::array<std::byte, 0x60> processParameters{};
+
+class ProgramOf {
+public:
+    explicit ProgramOf(std::uint32_t sdkVersion) { set(sdkVersion); }
+    ~ProgramOf() { set(0); }
+
+private:
+    static void set(std::uint32_t sdkVersion) { std::memcpy(processParameters.data() + 0x14, &sdkVersion, sizeof(sdkVersion)); }
+};
 
 void ExpectEvents(const std::string& actual, std::string_view expected, int line) {
     if (actual == expected) return;
@@ -1568,9 +1583,76 @@ void TestCallsThatStop() {
     }
 }
 
+void TestProgramOfWebKit616() {
+    const ProgramOf program(0x09000000);
+    const std::string load = "\n. wSec dSec\nstart\n. wNet dNet\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish\n. wTitle dTitle";
+    const auto open = [](Scene& scene, Scene::Hook hook) {
+        scene.ListenToNavigation(true);
+        scene.hooks[Policy] = std::move(hook);
+        scene.Load("<title>x</title>");
+    };
+    const auto use = [](Scene& scene) { WKFramePolicyListenerUse(scene.listener); };
+    {
+        Scene scene("no certificate information");
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        RequireEvents(scene, kLoadCall + load);
+        Require(!WKFrameGetCertificateInfo(WKPageGetMainFrame(scene.page)));
+    }
+    {
+        Scene scene("stop overtakes use");
+        open(scene, [](Scene& at) { WKFramePolicyListenerUse(at.listener); WKPageStopLoading(at.page); });
+        scene.Turn();
+        RequireEvents(scene, std::string(kLoadCall) + "\npolicy");
+        Require(PageText(scene.page) == "active 'H/a' prov - comm - pend 'H/a' title '' prog 0.10 | frame finished url - prov - title '' type ''");
+        scene.hooks[Policy] = use;
+        scene.Load("<title>x</title>", "https://example.test/2");
+        scene.Turn();
+        RequireEvents(scene, "\n. wAct dAct\npolicy" + load);
+    }
+    {
+        Scene scene("stop a turn after use");
+        open(scene, [](Scene& at) {
+            WKFramePolicyListenerUse(at.listener);
+            struct Stop {
+                static void APS5_VABI Run(void* page) { WKPageStopLoading(page); }
+            };
+            WKRunLoopCallOnMainThread(&Stop::Run, const_cast<void*>(at.page));
+        });
+        scene.Turn();
+        RequireEvents(scene, std::string(kLoadCall) + "\npolicy\n. wSec dSec\nstart\n. wNet dNet wNet dNet wLoad wAct wSec dSec dAct dLoad"
+            "\nfail 'WebKitErrorDomain' 302 'Load request cancelled' 'H/a'\n. wProg dProg");
+    }
+    {
+        Scene scene("load overtakes use");
+        open(scene, [&use](Scene& at) {
+            WKFramePolicyListenerUse(at.listener);
+            at.hooks[Policy] = use;
+            at.Load("<title>x</title>", "https://example.test/2");
+        });
+        scene.Turn();
+        RequireEvents(scene, std::string(kLoadCall) + "\npolicy\n. wAct dAct\npolicy" + load);
+        Require(PageText(scene.page).starts_with("active 'H/2'"));
+    }
+    {
+        Scene scene("ignore does not wait");
+        open(scene, [](Scene& at) { WKFramePolicyListenerIgnore(at.listener); });
+        scene.Turn();
+        RequireEvents(scene, std::string(kLoadCall) + "\npolicy\n. wLoad wAct wProg dProg dAct dLoad");
+    }
+    {
+        Scene scene("stop the frame");
+        open(scene, [](Scene& at) { WKFramePolicyListenerUse(at.listener); WKFrameStopLoading(WKPageGetMainFrame(at.page)); });
+        scene.hooks[Start] = [](Scene& at) { WKFrameStopLoading(WKPageGetMainFrame(at.page)); };
+        scene.Turn();
+        RequireEvents(scene, std::string(kLoadCall) + "\npolicy" + load);
+    }
+}
+
 }  // namespace
 
 int main() {
+    Require(ProcessParametersFixture::Install(processParameters.data(), processParameters.size()));
     Require(!_ZN3WTF13isMainRunLoopEv());
     WKRunLoopInitializeMain();
     Require(_ZN3WTF13isMainRunLoopEv());
@@ -1594,5 +1676,6 @@ int main() {
     TestProcesses();
     TestProcessSwapPreference();
     TestConfiguration();
+    TestProgramOfWebKit616();
     TestCallsThatStop();
 }
