@@ -10357,7 +10357,7 @@ bool ShaderResources::DescriptorRangesOverlap(std::uint64_t address, std::size_t
 void ShaderResources::RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out, bool dataWritten, bool unknownImageReads) const {
     out.clear();
     guestMemory.RunAccesses(out);
-    if (usesBda) out.push_back({0, std::numeric_limits<std::uint64_t>::max(), Recorder::RunAccessWritten});
+    if (usesBda) out.push_back({0, std::numeric_limits<std::uint64_t>::max(), bdaReadOnly ? 0u : Recorder::RunAccessWritten});
     if (unknownImageReads) out.push_back(Recorder::RunAccessAnyImageRead);
     for (const auto& [image, written] : StorageImages()) {
         const auto handle = reinterpret_cast<std::uint64_t>(image);
