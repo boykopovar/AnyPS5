@@ -36,6 +36,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GpuIndex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/DisplayFormat.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/WaitMemory.hpp"
@@ -2555,6 +2556,65 @@ int gpuTimingCompletionTests(const Device& device, bool incomplete) {
         }
     }
     std::cout << "GPU timing batch completion checked, incomplete=" << incomplete << '\n';
+    return 0;
+}
+
+int gpuTimingReversedTests(const Device& device) {
+    Require(Recorder::TimestampTicks(100, 160) == 60 && Recorder::TimestampTicks(100, 100) == 0 && Recorder::TimestampTicks(160, 100) == 0 && Recorder::TimestampTicks(~0ull, 0) == 0, "a reversed timestamp pair wrapped");
+    if (!device.Timestamps()) {
+        std::cout << "skipped, queue timestamp queries unavailable\n";
+        return 77;
+    }
+    Require(Recorder::GpuTimingEnabled(), "reversed GPU timing test requires APS5_PROFILE_GPU");
+    static bool reverse = false;
+    static PFN_vkGetQueryPoolResults realResults = nullptr;
+    static PFN_vkGetDeviceProcAddr realProc = nullptr;
+    const PFN_vkGetQueryPoolResults swappedResults = [](VkDevice vkDevice, VkQueryPool pool, std::uint32_t first, std::uint32_t count, std::size_t size, void* data, VkDeviceSize stride, VkQueryResultFlags flags) VKAPI_CALL -> VkResult {
+        const auto result = realResults(vkDevice, pool, first, count, size, data, stride, flags);
+        if (result != VK_SUCCESS || !reverse) return result;
+        auto* stamps = static_cast<std::uint64_t*>(data);
+        for (std::uint32_t pair = 0; pair + 1 < count; pair += 2) {
+            stamps[pair] = 2000 + pair;
+            stamps[pair + 1] = 1000 + pair;
+        }
+        return result;
+    };
+    static PFN_vkGetQueryPoolResults swapped = nullptr;
+    swapped = swappedResults;
+    const auto& base = device.GetContext();
+    realProc = base.deviceProc;
+    realResults = base.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults");
+    Context context = base;
+    context.deviceProc = [](VkDevice vkDevice, const char* name) VKAPI_CALL -> PFN_vkVoidFunction {
+        if (std::strcmp(name, "vkGetQueryPoolResults") == 0) return reinterpret_cast<PFN_vkVoidFunction>(swapped);
+        return realProc(vkDevice, name);
+    };
+    std::unique_lock gpu(GpuMutex());
+    Recorder recorder(context);
+    recorder.Activate();
+    for (const bool reversed : {false, true, false}) {
+        reverse = reversed;
+        const auto before = AgcDriver::PerformanceCounters::GpuNanoseconds();
+        const auto range = recorder.BeginGpuTiming(Recorder::CommandClass::Copy);
+        Require(range != Recorder::NoTiming, "the GPU timing range was not allocated");
+        recorder.EndGpuTiming(range);
+        const auto serial = recorder.Submissions() + 1;
+        recorder.Submit();
+        recorder.Sync();
+        const auto added = AgcDriver::PerformanceCounters::GpuNanoseconds() - before;
+        std::size_t missing = 0;
+        const auto batches = recorder.CompletedBatches(serial - 1, serial, missing);
+        Require(missing == 0 && batches.size() == 1, "the timed batch has no completion record");
+        const auto& batch = batches.front();
+        if (reversed) {
+            Require(added == 0, "a reversed batch added GPU time");
+            Require(batch.gpuStartNs == 0 && batch.gpuEndNs == 0, "a reversed batch published GPU timings");
+        } else {
+            Require(added < 1'000'000'000ull, "an ordered batch added a wrapped GPU time");
+            Require(batch.gpuStartNs > 0 && batch.gpuEndNs >= batch.gpuStartNs, "an ordered batch lost its GPU timings");
+        }
+    }
+    std::cout << "reversed GPU timestamps checked\n";
     return 0;
 }
 
@@ -23983,6 +24043,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && (std::string_view(argv[1]) == "--gpu-timing-complete-only" || std::string_view(argv[1]) == "--gpu-timing-incomplete-only")) {
             return gpuTimingCompletionTests(device, std::string_view(argv[1]) == "--gpu-timing-incomplete-only");
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--gpu-timing-reversed-only") return gpuTimingReversedTests(device);
         if (argc == 2 && std::string_view(argv[1]) == "--gpu-timing-sampled-only") return gpuTimingSampledTests(device);
         if (argc == 2 && std::string_view(argv[1]) == "--gpu-timing-period-invalid-only") return gpuTimingPeriodInvalidTests(device);
         if (argc == 2 && std::string_view(argv[1]) == "--import-watch-only") {

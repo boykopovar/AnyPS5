@@ -779,6 +779,7 @@ public:
     // queries around each timed range; the totals per key are reported every 10 s. Begin returns the
     // range index to pass to End, or NoTiming when timing is off or the batch's queries are used up.
     static constexpr std::uint32_t NoTiming = 0xffffffffu;
+    static std::uint64_t TimestampTicks(std::uint64_t begin, std::uint64_t end);
     static constexpr std::uint64_t DrawTimingFlag = std::uint64_t{1} << 63u;
     static constexpr std::uint64_t DrawStageTimingFlag = std::uint64_t{1} << 62u;
     static constexpr std::uint64_t DrawTimingKey(std::uint64_t variantId) { return variantId | DrawTimingFlag; }
