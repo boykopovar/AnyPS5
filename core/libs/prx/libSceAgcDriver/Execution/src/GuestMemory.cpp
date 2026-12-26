@@ -1896,6 +1896,19 @@ struct WriteTracker {
             }
             return true;
         }
+
+        bool mayOverlap(std::uint32_t begin, std::uint32_t end, std::uint64_t generation) const {
+            if (whole > generation || possibleWhole > generation) return true;
+            const auto newer = [&](const std::array<DriverPiece, DriverPieceSlots>& stored) {
+                bool everySlot = true;
+                for (const auto& piece : stored) {
+                    if (piece.generation <= generation) everySlot = false;
+                    else if (piece.begin < end && begin < piece.end) return true;
+                }
+                return everySlot;
+            };
+            return newer(pieces) || newer(possiblePieces);
+        }
     };
     std::unordered_map<std::uint64_t, DriverPieces> driverPieces;
     std::unordered_map<std::uint64_t, std::uint64_t> rewatchStamps;
@@ -3689,6 +3702,12 @@ bool OnlyRewatchedSince(std::uint64_t address, std::size_t bytes, std::uint64_t 
         }
         const auto stamp = tracker.stampOf(block);
         if (stamp <= generation) continue;
+        if (const auto stored = tracker.driverPieces.find(block); stored != tracker.driverPieces.end()) {
+            const auto begin = tracker.blockBegin(block);
+            const auto from = static_cast<std::uint32_t>(std::max(address, begin) - begin);
+            const auto to = static_cast<std::uint32_t>(std::min<std::uint64_t>(end, begin + WriteBlockBytes) - begin);
+            if (stored->second.mayOverlap(from, to, generation)) return false;
+        }
         const auto found = tracker.rewatchStamps.find(block);
         if (found == tracker.rewatchStamps.end() || found->second != stamp) return false;
         rewatched = true;

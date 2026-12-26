@@ -1444,6 +1444,44 @@ void CheckUnwatchKeepsRewatchProofOfOtherPages() {
     Require(OnlyRewatchedSince(kept, 4096, TrackerGeneration() - 1), "a page rewatched after its whole block left the watch does not read as only rewatched");
 }
 
+void CheckRewatchShowsDriverStore(bool possible, bool privateWalk) {
+    constexpr std::size_t Page = 4096;
+    auto* memory = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(2 * Block, Block));
+    Require(memory != nullptr, "cannot reserve the driver store fixture");
+    GuestArena::GuestArenaCommit_nid_postfix(memory, 2 * Block, PAGE_READWRITE, 16384);
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    std::memset(memory, 0x11, 2 * Block);
+    BumpCollectEpoch();
+    const auto taken = CollectWritesUncached(base, 2 * Block);
+    Require(taken != 0, "the driver store fixture was not collected");
+    const auto stored = base + 2 * Page;
+    const auto rewatched = base + 9 * Page;
+    const auto generation = possible ? MarkPossiblyWritten(stored + 8, 16) : MarkWritten(stored + 8, 16);
+    Require(generation != 0, "the driver store was not stamped");
+    UnwatchImportBookkeeping(rewatched, Page);
+    if (privateWalk) Require(RewatchPrivate(rewatched, Page), "the page beside a driver store did not return to the write watch");
+    else Rewatch(PageSpan(rewatched, Page));
+    Require(Watched(base, Block), "the block of the driver store is not watched");
+    Require(!OnlyRewatchedSince(stored, Page, taken), "a driver store before a rewatch of its block read as only a rewatch");
+    Require(OnlyRewatchedSince(base + 5 * Page, Page, taken), "a rewatch beside a driver store read as a store over other pages of the block");
+    Require(OnlyRewatchedSince(stored, Page, generation), "a rewatch after a driver store read as another store");
+    const auto settled = TrackerGeneration();
+    for (std::size_t piece = 0; piece < 12; ++piece) Require(MarkWritten(base + piece * Page + 512, 16) != 0, "a scattered driver store was not stamped");
+    UnwatchImportBookkeeping(rewatched, Page);
+    Rewatch(PageSpan(rewatched, Page));
+    for (std::size_t piece = 0; piece < 12; ++piece) Require(!OnlyRewatchedSince(base + piece * Page, Page, settled), "a driver store dropped from the block's pieces read as only a rewatch");
+    GuestArena::GuestArenaReset_nid_postfix(memory, 2 * Block);
+    GuestArena::GuestArenaRelease_nid_postfix(memory, 2 * Block);
+}
+
+void CheckRewatchShowsDriverStores() {
+    for (const bool possible : {false, true}) CheckRewatchShowsDriverStore(possible, false);
+}
+
+void CheckPrivateRewatchShowsDriverStores() {
+    for (const bool possible : {false, true}) CheckRewatchShowsDriverStore(possible, true);
+}
+
 void CheckRewatchImportPages() {
     CheckRewatchWholeBlockImport();
     CheckRewatchImportTail();
@@ -1451,7 +1489,7 @@ void CheckRewatchImportPages() {
     CheckRewatchImportBesideUnwatchedImport();
     CheckRewatchIsNotListedAsAStore();
     std::string failures;
-    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsListed, &CheckUnwatchKeepsRewatchOfOtherPages, &CheckUnwatchKeepsRewatchProofOfOtherPages, &CheckStoreWhileUnwatchedIsListedAfterPrivateRewatch, &CheckStoredBlockStaysComparableAfterPrivateRewatch, &CheckRefusedPrivateRewatchKeepsStore, &CheckThrowingPrivateRewatchKeepsStore, &CheckPrivateRewatchHonorsExplicitUnwatch}) {
+    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsListed, &CheckUnwatchKeepsRewatchOfOtherPages, &CheckUnwatchKeepsRewatchProofOfOtherPages, &CheckStoreWhileUnwatchedIsListedAfterPrivateRewatch, &CheckStoredBlockStaysComparableAfterPrivateRewatch, &CheckRefusedPrivateRewatchKeepsStore, &CheckThrowingPrivateRewatchKeepsStore, &CheckPrivateRewatchHonorsExplicitUnwatch, &CheckRewatchShowsDriverStores, &CheckPrivateRewatchShowsDriverStores}) {
         try {
             check();
         } catch (const std::exception& error) {
