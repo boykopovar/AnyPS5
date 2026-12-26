@@ -213,6 +213,26 @@ int main() {
     Require(inf_cancel_out.size() == 2 && inf_cancel_out[0] == 0 && inf_cancel_out[1] == 32767,
             "opposing infinities across sources sanitize NaN sum while clamping remaining channel");
 
+    float cancellation_mono[2] = {0.75f, 0.5f};
+    float cancellation_stereo[4] = {0.75f, -0.25f, 0.75f, -0.25f};
+    float cancellation_short[1] = {-1.0f};
+    Audio3dInternal::Source cancellation_sources[3] = {
+        {cancellation_mono, 2, 1, true, 1.0f, 0.0f},
+        {cancellation_stereo, 2, 2, true, 1.0f, 0.0f},
+        {cancellation_short, 1, 1, true, 1.0f, 0.0f},
+    };
+    Audio3dInternal::Source cancellation_reverse[3] = {
+        cancellation_sources[2], cancellation_sources[1], cancellation_sources[0],
+    };
+    std::vector<std::int16_t> cancellation_out;
+    Audio3dInternal::MixFrame(cancellation_sources, 3, 2, cancellation_out);
+    Require(cancellation_out.size() == 4 && cancellation_out[0] == 16384 && cancellation_out[1] == -16384,
+            "finite cancellation is accumulated before final clipping");
+    Audio3dInternal::MixFrame(cancellation_reverse, 3, 2, cancellation_out);
+    Require(cancellation_out.size() == 4 && cancellation_out[0] == 16384 && cancellation_out[1] == -16384
+            && cancellation_out[2] == 32767 && cancellation_out[3] == 8192,
+            "source order and short-source tail preserve final stereo clipping");
+
     Audio3dInternal::Source nan_pan{floats, 1, 2, true, 1.0f, std::numeric_limits<float>::quiet_NaN()};
     std::vector<std::int16_t> nan_pan_out;
     Audio3dInternal::MixFrame(&nan_pan, 1, 1, nan_pan_out);
