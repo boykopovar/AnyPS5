@@ -93,6 +93,37 @@ class StutterTests(unittest.TestCase):
         self.assertEqual([row["present"] for row in result["slow"]], [1])
         self.assertEqual(result["slow_overlap_ms"], 0)
 
+    def test_graphics_libraries_and_links_share_wall_time_with_parent_scopes(self):
+        events = [dict(ph="i", name="present", ts=t, args=dict(present=i))
+                  for i, t in enumerate([0, 20000, 40000, 47000])]
+        for tid, start, duration, name in [
+            (1, 12000, 7000, "Vulkan.GraphicsPipelineLibrary"),
+            (2, 17000, 8000, "Vulkan.GraphicsPipelineLink"),
+            (1, 19000, 3000, "Vulkan.GraphicsPipeline.shader_compile_and_link"),
+            (1, 41000, 1000, "Vulkan.GraphicsPipelineLibrary"),
+        ]:
+            events.append(dict(ph="X", tid=tid, ts=start, dur=duration, name=name))
+        result = subject.analyze_stutter(Trace(events), 16)
+        self.assertEqual(result["frames_with_activity"], 3)
+        self.assertEqual(result["slow_overlap_ms"], 13)
+        first, second = result["slow"]
+        self.assertEqual(first["by_phase_ms"], {"create": 8, "compile": 1})
+        self.assertEqual(second["by_phase_ms"], {"create": 5, "compile": 2})
+        self.assertEqual([first["overlap_ms"], second["overlap_ms"]], [8, 5])
+
+    def test_pipeline_lookup_and_gpu_names_are_excluded(self):
+        trace = Trace([
+            dict(ph="M", name="thread_name", tid=3, args=dict(name="gpu")),
+            dict(ph="i", name="present", ts=0, args=dict(present=0)),
+            dict(ph="X", tid=1, ts=0, dur=10000, name="Vulkan.GraphicsPipeline"),
+            dict(ph="X", tid=2, ts=0, dur=10000, name="Vulkan.GraphicsPipelineBeforeLock"),
+            dict(ph="X", tid=3, ts=0, dur=10000, name="Vulkan.GraphicsPipelineLink"),
+            dict(ph="i", name="present", ts=20000, args=dict(present=1)),
+        ])
+        result = subject.analyze_stutter(trace, 16)
+        self.assertEqual(result["frames_with_activity"], 0)
+        self.assertEqual(result["slow"][0]["by_phase_ms"], {})
+
     def test_clipping(self):
         result = subject.analyze_stutter(self.trace(), 16)
         self.assertEqual(result["slow_overlap_ms"], 10)
