@@ -1015,6 +1015,34 @@ void RehashRecordHeader(std::vector<std::byte>& record) {
 
 }
 
+void CheckRecordedNanRepairTarget() {
+    using ShaderRecompiler::SpirvTarget;
+    const auto field = [](const PipelineInputTarget& fields) {
+        return std::ranges::find_if(fields, [](const auto& entry) { return entry.first == "inlineNanRepairs"; });
+    };
+    SpirvTarget inlineRepairs{};
+    inlineRepairs.inlineNanRepairs = true;
+    const auto withRepairs = PipelineInputTargetFields(inlineRepairs);
+    const auto recorded = field(withRepairs);
+    Require(recorded != withRepairs.end() && recorded->second == 1u, "the recorded target dropped inline NaN repairs");
+    SpirvTarget restored{};
+    bool gcnGuestShaders = false;
+    const auto applied = ApplyPipelineInputTarget(withRepairs, restored, gcnGuestShaders);
+    Require(applied.empty() && restored.inlineNanRepairs, "a recorded target with inline NaN repairs was restored without them: '" + applied + "'");
+
+    const auto withoutRepairs = PipelineInputTargetFields(SpirvTarget{});
+    Require(field(withoutRepairs) == withoutRepairs.end(), "a target without inline NaN repairs recorded the field, which changes the ID of its record");
+    SpirvTarget applyTo{};
+    applyTo.inlineNanRepairs = true;
+    Require(ApplyPipelineInputTarget(withoutRepairs, applyTo, gcnGuestShaders).empty() && !applyTo.inlineNanRepairs,
+            "a record without inline NaN repairs kept them from the target it was applied to");
+
+    auto malformed = withRepairs;
+    malformed[static_cast<std::size_t>(std::distance(withRepairs.begin(), recorded))].second = 2u;
+    Require(ApplyPipelineInputTarget(malformed, restored, gcnGuestShaders) == "unreadable: malformed target inlineNanRepairs",
+            "a malformed inline NaN repair field was accepted");
+}
+
 int main() try {
     const auto root = std::filesystem::temp_directory_path() / ("anyps5-input-codec-" + std::to_string(std::random_device{}()));
     Require(std::filesystem::create_directory(root), "could not create the input store fixture");
@@ -1208,6 +1236,7 @@ int main() try {
     CheckPortableOutput(root);
     CheckReservedKindsRejected(root / "reserved-kinds");
     CheckPortableBatchAndBudget(root);
+    CheckRecordedNanRepairTarget();
     CheckBothFamilies(root);
     CheckPortablePipelineBound(root);
     {
