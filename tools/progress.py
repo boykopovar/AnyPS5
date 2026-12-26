@@ -1497,6 +1497,23 @@ def summary(libraries, shaders, shader_source=None, open_pr_progress=None):
     ]) + "\n"
 
 
+def comparison_owners(groups):
+    direct = {name: group["shared_sources"] for name, group in groups.items() if "shared_sources" in group}
+    terminal = {}
+    for name in direct:
+        path = set()
+        owner = name
+        while owner in direct and owner not in terminal:
+            if owner in path:
+                raise ValueError(f"shared-source cycle at {owner!r}")
+            path.add(owner)
+            owner = direct[owner]
+        owner = terminal.get(owner, owner)
+        for wrapper in path:
+            terminal[wrapper] = owner
+    return {name: owner for name, owner in terminal.items() if owner in groups}
+
+
 def names(data, state, owners=None):
     owners = owners or {}
     return {(owners.get(g["name"], g["name"]), n) for g in data["groups"] for n in g.get(f"{state}_names", [])}
@@ -1527,7 +1544,7 @@ def small_delta(delta):
 
 
 def compare(title, column, unit, base, head):
-    owners = {g["name"]: g["shared_sources"] for g in head["groups"] if "shared_sources" in g}
+    owners = comparison_owners({group["name"]: group for group in head["groups"]})
     previous = {g["name"]: g.get("shared_sources") for g in base["groups"]}
     shared = {(name, owner) for name, owner in owners.items() if previous.get(name) != owner}
     base_done, head_done = names(base, "done", owners), names(head, "done", owners)
