@@ -63,6 +63,7 @@ struct State {
     bool initialized = false;
     bool terminating = false;
     std::uint64_t terminationGeneration = 0;
+    bool terminationAbandoned = false;
     bool workerRunning = false;
     Pthread worker = nullptr;
     std::exception_ptr retainedException;
@@ -340,7 +341,7 @@ SceFiosOp Submit(const SceFiosOpAttr* attr, OpInfo info, Work work, ExecutionPol
     {
         std::unique_lock lock(Global().mutex);
         State& state = Global();
-        if (state.terminating) {
+        if (state.terminating || state.terminationAbandoned) {
             NotImplemented_nid_no_patch(__func__);
         }
         const SceFiosHandle id = NextHandle(state);
@@ -806,7 +807,7 @@ bool StoreParameters(State& state, const void* params) {
 
 bool Initialize(const void* params) {
     const std::lock_guard lock(Global().mutex);
-    if (Global().terminating) NotImplemented_nid_no_patch(__func__);
+    if (Global().terminating || Global().terminationAbandoned) NotImplemented_nid_no_patch(__func__);
     if (!StoreParameters(Global(), params)) return false;
     Global().initialized = true;
     return true;
@@ -814,7 +815,7 @@ bool Initialize(const void* params) {
 
 bool UpdateParameters(const void* params) {
     const std::lock_guard lock(Global().mutex);
-    if (Global().terminating) NotImplemented_nid_no_patch(__func__);
+    if (Global().terminating || Global().terminationAbandoned) NotImplemented_nid_no_patch(__func__);
     if (!Global().initialized) return false;
     return StoreParameters(Global(), params);
 }
@@ -826,6 +827,7 @@ void ReleaseFiosTerminatingOnThreadExit(void*) {
     State& state = Global();
     if (!state.terminating) return;
     state.terminating = false;
+    state.terminationAbandoned = true;
     state.finished.NotifyAll();
 }
 
@@ -850,6 +852,7 @@ void Terminate() {
                 continue;
             }
             state.terminating = true;
+            state.terminationAbandoned = false;
             exitCleanup.Register(ReleaseFiosTerminatingOnThreadExit, nullptr);
 
             for (const SceFiosOp id : state.pending) {
@@ -888,6 +891,7 @@ void Terminate() {
                 const std::lock_guard lock(Global().mutex);
                 State& state = Global();
                 state.terminating = false;
+                state.terminationAbandoned = true;
                 state.finished.NotifyAll();
                 throw std::runtime_error("libSceFios2: scePthreadJoin failed");
             }
@@ -910,6 +914,7 @@ void Terminate() {
             state.initialized = false;
             state.retainedException = nullptr;
             state.terminating = false;
+            state.terminationAbandoned = false;
             ++state.terminationGeneration;
             state.finished.NotifyAll();
         }
