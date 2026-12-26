@@ -185,7 +185,7 @@ constexpr std::size_t HeaderKeyBytesOffset = 32;
 constexpr std::size_t HeaderFixedBytesOffset = 40;
 constexpr std::size_t HeaderKeyHashOffset = 56;
 constexpr std::size_t HeaderFixedHashOffset = 64;
-constexpr std::size_t HeaderBytes = 80;
+constexpr std::size_t HeaderBytes = ShaderDiskCache::EntryHeaderBytes;
 
 std::size_t entryFixedOffset(std::size_t keyBytes) {
     return (HeaderBytes + keyBytes + 7u) / 8u * 8u;
@@ -4050,16 +4050,19 @@ std::vector<std::byte> computeDiskKey() {
     return key;
 }
 
-CompiledVariant currentComputeEntry() {
-    const auto key = computeDiskKey();
+CompiledVariant currentEntry(const std::vector<std::byte>& key) {
     const auto path = ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key);
     std::vector<std::byte> file;
-    require(ReadWholeFile(path, file), "the compute variant entry is not at " + path.string());
+    require(ReadWholeFile(path, file), "the variant entry is not at " + path.string());
     CompiledVariant variant;
-    require(ShaderDiskCache::DecodeEntry(file, key, variant) == ShaderDiskCache::LoadStatus::Loaded, "the compute variant entry is not current");
+    require(ShaderDiskCache::DecodeEntry(file, key, variant) == ShaderDiskCache::LoadStatus::Loaded, "the variant entry is not current");
     variant.artifact.spirv = variant.artifact.spirv.Copy();
     require(variant.finalStepInput != SpirvContentHash{}, "the compiled variant did not record its final step input");
     return variant;
+}
+
+CompiledVariant currentComputeEntry() {
+    return currentEntry(computeDiskKey());
 }
 
 void writeOlderComputeEntry(const CompiledVariant& variant) {
@@ -4104,6 +4107,159 @@ int runFrontEndProcess(std::string_view mode) {
     return 0;
 }
 
+struct EmbeddedVertexRequest {
+    std::vector<std::uint32_t> code{0xbe822100u, 0xf80008cfu, 0x0b0a0908u, 0xbf810000u};
+    std::array<std::uint32_t, 4> userData{0x10000000u, 1u, 0u, 0u};
+    std::array<std::uint32_t, 5> capabilities{spv::CapabilityShader, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityClipDistance};
+    std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
+    RecompileRequest request{};
+
+    EmbeddedVertexRequest() {
+        request.shader = {ShaderStage::Vertex, 0x30000u, code, 0, {}};
+        request.context.waveSize = 64;
+        request.context.userData = userData;
+        auto& vertex = request.context.vertex.emplace();
+        vertex.resourcesNum = 1u;
+        vertex.resources[0].fields = {0x10000u, 16u << 16u, 64u, (22u << 12u) | 0xfacu};
+        vertex.resourcesDst[0] = {8u, 4u, 0u, 0u};
+        vertex.fetchAttribReg = 8;
+        vertex.fetchBufferReg = 10;
+        vertex.fetchEmbedded = true;
+        request.target.vulkanVersion = 0x00401000u;
+        request.target.spirvVersion = 0x00010300u;
+        request.target.subgroupSize = 32;
+        request.target.supportedCapabilities = capabilities;
+        request.target.supportedExtensions = extensions;
+        request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
+        request.layout.pushConstantSizeBytes = 128;
+        request.useCache = true;
+    }
+};
+
+struct ReuseCase {
+    std::string_view name;
+    bool vertex;
+    bool preparation;
+};
+
+constexpr std::array ReuseCases{ReuseCase{"vertex", true, false}, ReuseCase{"vertex-prepared", true, true}, ReuseCase{"compute-prepared", false, true}};
+
+template<typename TVisit>
+auto visitReuseRequest(const ReuseCase& reuse, const TVisit& visit) {
+    if (reuse.vertex) return visit(EmbeddedVertexRequest{}.request);
+    return visit(ComputeRequest(true).request);
+}
+
+std::vector<std::byte> reuseKey(const ReuseCase& reuse) {
+    return visitReuseRequest(reuse, [](const RecompileRequest& request) {
+        std::vector<std::byte> key;
+        ShaderDiskCache::BuildKey(request, 32u, key);
+        return key;
+    });
+}
+
+std::vector<std::uint32_t> prepareReuseCase(const ReuseCase& reuse) {
+    return visitReuseRequest(reuse, [&](const RecompileRequest& request) {
+        ShaderPreparationContext preparation;
+        const auto handle = PrepareShader(request, reuse.preparation ? &preparation : nullptr);
+        const auto& artifact = GetPreparedArtifact(*handle);
+        require(!artifact.vertexInputs.empty() == reuse.vertex, std::string(reuse.name) + ": the fixture does not take the embedded vertex step only for the vertex shader");
+        return artifact.spirv.Copy();
+    });
+}
+
+int runReuseCaseProcess(std::string_view argument) {
+    argument.remove_prefix(std::string_view("--reuse-case-").size());
+    const bool rebuild = argument.ends_with("-rebuild");
+    if (rebuild) argument.remove_suffix(std::string_view("-rebuild").size());
+    const auto reuse = std::ranges::find(ReuseCases, argument, &ReuseCase::name);
+    require(reuse != ReuseCases.end(), "unknown reuse case " + std::string(argument));
+    const auto words = prepareReuseCase(*reuse);
+    ShaderDiskCache::Flush();
+    const auto totals = ShaderDiskCache::Totals();
+    const auto counts = std::string(argument) + ": reused " + std::to_string(totals.frontReused) + ", rebuilt " + std::to_string(totals.frontRebuilt) + ", checks " + std::to_string(totals.reuseChecks) + ", mismatches " + std::to_string(totals.reuseMismatches);
+    require(totals.hits == 0 && totals.frontReused == (rebuild ? 0u : 1u) && totals.frontRebuilt == (rebuild ? 1u : 0u) && totals.reuseChecks == (rebuild ? 0u : 1u) && totals.reuseMismatches == 0, counts);
+    require(std::ranges::equal(currentEntry(reuseKey(*reuse)).artifact.spirv.Words(), words), counts + ": the entry written back holds other words");
+    std::cout << counts << "\n";
+    return 0;
+}
+
+void verifyReuseCases(const std::filesystem::path& self) {
+    ScopedEnvironment checks("APS5_VERIFY_SHADER_REUSE", "1");
+    for (const auto& reuse : ReuseCases) {
+        const auto key = reuseKey(reuse);
+        const auto path = ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key);
+        const auto words = prepareReuseCase(reuse);
+        ShaderDiskCache::Flush();
+        const auto original = currentEntry(key);
+        require(std::ranges::equal(original.artifact.spirv.Words(), words), std::string(reuse.name) + ": the stored entry holds other words");
+        const auto run = [&](const CompiledVariant& entry, const char* suffix) {
+            require(WriteFileAtomically(path, ShaderDiskCache::EncodeEntry(key, entry, ShaderDiskCache::FrontVersion() ^ 0x5au)), std::string(reuse.name) + ": cannot write the entry of an older front end");
+            const auto mode = "--reuse-case-" + std::string(reuse.name) + suffix;
+            require(RunSelf(self, mode.c_str()) == 0, "the process " + mode + " failed");
+            require(std::ranges::equal(currentEntry(key).artifact.spirv.Words(), words) && currentEntry(key).finalStepInput == original.finalStepInput, mode + ": the entry written back differs from the original");
+        };
+        run(original, "");
+        auto input = original;
+        input.finalStepInput.high ^= 1u;
+        run(input, "-rebuild");
+    }
+}
+
+void verifyReusablePartLayout() {
+    using namespace ShaderRecompiler::ShaderDiskCache;
+    require(EntryLayoutVersion == 2u && EntryHeaderBytes == 80u, "the entry layout version changed: update this expectation of the reusable part");
+    const SpirvContentHash input{0x0123456789abcdefull, 0xfedcba9876543210ull};
+    const auto expect = [&](std::span<const std::byte> file, std::size_t keyBytes, std::span<const std::uint32_t> words, bool variant) {
+        const auto hash = HashSpirvContent(words);
+        std::array<std::uint32_t, 8> sealed{};
+        const std::array<std::uint64_t, 4> bound{input.low, input.high, hash.low, hash.high};
+        for (std::size_t index = 0; index < bound.size(); ++index) {
+            sealed[index * 2u] = static_cast<std::uint32_t>(bound[index]);
+            sealed[index * 2u + 1u] = static_cast<std::uint32_t>(bound[index] >> 32u);
+        }
+        std::vector<std::byte> expected;
+        const auto put = [&](const auto& value) {
+            const auto bytes = std::as_bytes(std::span(&value, 1));
+            expected.insert(expected.end(), bytes.begin(), bytes.end());
+        };
+        put(input.low);
+        put(input.high);
+        put(HashSpirvWords(sealed, 0x5eed5ea100000001ull));
+        if (variant) {
+            put(std::uint32_t{1u});
+            put(std::uint32_t{0u});
+        }
+        put(static_cast<std::uint64_t>(words.size()));
+        if (variant) {
+            put(hash.low);
+            put(hash.high);
+            put(static_cast<std::uint64_t>(words.size_bytes()));
+        }
+        const auto bytes = std::as_bytes(words);
+        expected.insert(expected.end(), bytes.begin(), bytes.end());
+        require(entryFixedBytes(file) == expected.size() && std::ranges::equal(file.subspan(entryFixedOffset(keyBytes), expected.size()), expected),
+                "the reusable part of an entry changed its layout: raise EntryLayoutVersion and update this expectation");
+    };
+    SampleRequest sample;
+    const auto key = sample.Key();
+    auto variant = sampleVariant();
+    variant.finalStepInput = input;
+    variant.atomicLockTable = false;
+    {
+        ScopedZstdEnabled raw(false);
+        expect(EncodeEntry(key, variant), key.size(), variant.artifact.spirv.Words(), true);
+    }
+    const std::vector<std::byte> specializedKey{std::byte{0x73}, std::byte{0x70}, std::byte{0x65}, std::byte{0x63}, std::byte{0x4c}};
+    const std::vector<std::uint32_t> specializedWords{0x07230203u, 0x00010600u, 0u, 16u, 0u, 0x00020011u, 9u};
+    StoreSpecialized(specializedKey, specializedWords, input);
+    Flush();
+    const auto stored = StoredSpecializedKey(specializedKey);
+    std::vector<std::byte> file;
+    require(ReadWholeFile(EntryDirectory() / EntryName(stored), file), "cannot read the specialized layout entry");
+    expect(file, stored.size(), specializedWords, false);
+}
+
 void verifyFrontEndReuse(const std::filesystem::path& self) {
 #ifdef _WIN32
     if (PosixReplaceUnsupported(ShaderDiskCache::EntryDirectory())) {
@@ -4138,6 +4294,8 @@ void verifyFrontEndReuse(const std::filesystem::path& self) {
     run("--front-end-reuse", original, nullptr);
     CompiledVariant loaded;
     require(ShaderDiskCache::Load(computeDiskKey(), loaded) && std::ranges::equal(loaded.artifact.spirv.Words(), original.artifact.spirv.Words()), "the reused entry was not written back as a plain hit");
+    loaded = CompiledVariant{};
+    verifyReuseCases(self);
 }
 
 std::vector<std::vector<std::byte>> specializedEntryKeys() {
@@ -4509,7 +4667,6 @@ void verifyCachedImageComponents(bool warm) {
     const auto counts = ShaderDiskCache::Totals();
     std::cout << "planHits=" << counts.planHits << " variantHits=" << counts.hits << " variantMisses=" << counts.misses << '\n';
     if (warm) require(counts.planHits && counts.hits >= 2 && counts.misses == 0, "warm component test missed disk entries");
-
 }
 
 void verifyDefaultDirectory(const std::filesystem::path& self) {
@@ -4616,6 +4773,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--large-file") return runLargeFileWrite();
         if (argc == 2 && std::string_view(argv[1]) == "--load") return runLoadingProcess();
         if (argc == 2 && std::string_view(argv[1]).starts_with("--front-end-")) return runFrontEndProcess(argv[1]);
+        if (argc == 2 && std::string_view(argv[1]).starts_with("--reuse-case-")) return runReuseCaseProcess(argv[1]);
         if (argc == 2 && std::string_view(argv[1]).starts_with("--specialized-module-")) return runSpecializedProcess(argv[1]);
         if (argc == 2 && std::string_view(argv[1]) == "--load-prebuilt") return runPrebuiltLoadingProcess();
         if (argc == 2 && std::string_view(argv[1]) == "--no-failure-memo") return runWithoutFailureMemo();
@@ -4659,6 +4817,7 @@ int main(int argc, char** argv) {
         require(RunSelf(ArgumentPath(argv, 0), "--load-image-components") == 0, "could not reuse the image component cache");
         verifyAcrossProcesses(ArgumentPath(argv, 0));
         verifyFrontEndVersions();
+        verifyReusablePartLayout();
         verifyFrontEndReuse(ArgumentPath(argv, 0));
         verifySpecializedReuse(ArgumentPath(argv, 0));
         verifyEntryRefresh();
