@@ -1,3 +1,4 @@
+#include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libSceLibreSsl/libSceLibreSsl.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
@@ -232,11 +233,16 @@ int APS5_VABI PEM_write_bio_X509_nid_postfix(LibreSsl::Bio* bio, LibreSslX509* c
     text += Wrap(Encode(der.data(), der.size()));
     text += "-----END CERTIFICATE-----\n";
     auto* buffer = static_cast<char*>(malloc_nid_postfix(text.size()));
-    if (!buffer) return 0;
+    if (!buffer) {
+        LibreSslPutError_nid_no_patch(9, 0xfff, 65, __FILE__, __LINE__);
+        return 0;
+    }
     std::memcpy(buffer, text.data(), text.size());
     const int result = LibreSslBioWrite_nid_no_patch(bio, buffer, static_cast<int>(text.size()));
     free_nid_postfix(buffer);
-    return result == static_cast<int>(text.size()) ? 1 : 0;
+    if (result == static_cast<int>(text.size())) return 1;
+    LibreSslPutError_nid_no_patch(9, 0xfff, 7, __FILE__, __LINE__);
+    return 0;
 }
 
 }
