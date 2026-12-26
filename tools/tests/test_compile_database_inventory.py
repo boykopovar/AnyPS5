@@ -206,6 +206,7 @@ class Tests(unittest.TestCase):
             "entries_without_output": 1,
             "summed_compile_duration_ms": 23,
             "other_outputs": [{"output": "output.exe", "duration_ms": 9}],
+            "ambiguous_outputs": [],
         })
         self.assertEqual([(p.read_bytes(), p.stat().st_mtime_ns) for p in (db, log)], before)
 
@@ -225,6 +226,43 @@ class Tests(unittest.TestCase):
         self.assertEqual({row["output"]: row["ninja_duration_ms"] for row in records}, {"obj/A.o": 11, "obj/a.o": 7})
         self.assertEqual(data["ninja_timings"]["matched_compile_outputs"], 2)
         self.assertEqual(data["ninja_timings"]["summed_compile_duration_ms"], 18)
+
+    def test_shared_output_reports_distinct_sources_as_output_level_evidence(self):
+        db = self.root / "compile_commands.json"
+        log = self.root / ".ninja_log"
+        db.write_text(json.dumps([
+            {"directory": "/build", "file": "one.c", "arguments": ["cc", "-c", "one.c"],
+             "output": "obj/shared.o"},
+            {"directory": "/build", "file": "two.c", "arguments": ["cc", "-c", "two.c"],
+             "output": "obj/./shared.o"},
+        ]), encoding="utf-8")
+        log.write_text("# ninja log v7\n0\t11\t1\tobj/shared.o\tcompile\n", encoding="utf-8")
+        result = self.run_tool(db, "--ninja-log", log)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        timings = json.loads(result.stdout)["ninja_timings"]
+        self.assertEqual(timings["summed_compile_duration_ms"], 11)
+        self.assertEqual(len(timings["ambiguous_outputs"]), 1)
+        ambiguity = timings["ambiguous_outputs"][0]
+        self.assertEqual((ambiguity["output"], ambiguity["duration_ms"], ambiguity["duration_scope"]),
+                         ("obj/shared.o", 11, "output"))
+        self.assertEqual([item["file"] for item in ambiguity["records"]], ["one.c", "two.c"])
+        self.assertEqual([item["record"]["ninja_duration_scope"] for item in ambiguity["records"]],
+                         ["output", "output"])
+
+    def test_shared_output_reports_distinct_command_variants_for_one_source(self):
+        db = self.root / "compile_commands.json"
+        log = self.root / ".ninja_log"
+        common = {"directory": "/build", "file": "one.c", "output": "obj/shared.o"}
+        db.write_text(json.dumps([
+            {**common, "arguments": ["cc", "-c", "one.c"]},
+            {**common, "arguments": ["cc", "-c", "-DSECOND", "one.c"]},
+        ]), encoding="utf-8")
+        log.write_text("# ninja log v7\n0\t11\t1\tobj/shared.o\tcompile\n", encoding="utf-8")
+        result = self.run_tool(db, "--ninja-log", log)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ambiguity = json.loads(result.stdout)["ninja_timings"]["ambiguous_outputs"][0]
+        self.assertEqual(len(ambiguity["records"]), 2)
+        self.assertTrue(all(item["record"]["ninja_duration_ms"] == 11 for item in ambiguity["records"]))
 
     def test_explicit_ninja_working_directory_for_nested_compile_directory(self):
         db = self.root / "compile_commands.json"

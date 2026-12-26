@@ -55,8 +55,9 @@ def add_ninja_timings(units, log, build_directory):
             raise ValueError("compile directories have no common root; specify --ninja-build-dir") from None
     outputs = latest_ninja_outputs(log, paths, build_directory)
     compile_outputs = set()
+    actions_by_output = {}
     entries_without_output = 0
-    for (directory, _), records in units.items():
+    for (directory, file), records in units.items():
         for record in records:
             output = record.get("output")
             if not output:
@@ -64,15 +65,37 @@ def add_ninja_timings(units, log, build_directory):
                 continue
             key = output_key(paths, directory, output)
             compile_outputs.add(key)
+            command = ("arguments", tuple(record["arguments"])) if "arguments" in record else ("command", record["command"])
+            action = output_key(paths, directory, file), command
+            actions_by_output.setdefault(key, {}).setdefault(action, []).append({
+                "directory": directory, "file": file, "record": record,
+            })
             if key in outputs:
                 record["ninja_duration_ms"] = outputs[key]["duration_ms"]
     matched = compile_outputs & outputs.keys()
+    ambiguous_outputs = []
+    for key in sorted(matched):
+        actions = actions_by_output[key]
+        if len(actions) > 1:
+            records = []
+            for action_records in actions.values():
+                for action in action_records:
+                    record = action["record"]
+                    record["ninja_duration_scope"] = "output"
+                    records.append({"directory": action["directory"], "file": action["file"], "record": dict(record)})
+            ambiguous_outputs.append({
+                "output": outputs[key]["output"],
+                "duration_ms": outputs[key]["duration_ms"],
+                "duration_scope": "output",
+                "records": records,
+            })
     return {
         "compile_outputs": len(compile_outputs),
         "matched_compile_outputs": len(matched),
         "entries_without_output": entries_without_output,
         "summed_compile_duration_ms": sum(outputs[key]["duration_ms"] for key in matched),
         "other_outputs": [outputs[key] for key in sorted(outputs.keys() - compile_outputs)],
+        "ambiguous_outputs": ambiguous_outputs,
     }
 
 
