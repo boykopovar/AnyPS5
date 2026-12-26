@@ -17,6 +17,7 @@ namespace ObservedWait {
 
 using TimedWait::DeadlineNanos;
 using TimedWait::SleepNanos;
+using TimedWait::ThreadExitCleanup;
 
 thread_local std::latch* registered = nullptr;
 thread_local bool blocked = false;

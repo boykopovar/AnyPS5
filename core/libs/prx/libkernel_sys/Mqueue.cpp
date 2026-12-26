@@ -4,6 +4,7 @@
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
+#include "prx/libkernel/Pthread/include/Cancel.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
 #include <atomic>
@@ -219,10 +220,36 @@ std::uint64_t MonotonicDeadline(const GuestTimespec* abstime) {
                                          TimedWait::NowNanos());
 }
 
+struct OpenWaitCleanup {
+    std::shared_ptr<Open>* open;
+    PooledBuffer* scratch;
+};
+
+static const auto ReleaseOpenOnThreadExit = [](void* argument) APS5_VABI {
+    auto* context = static_cast<OpenWaitCleanup*>(argument);
+    context->open->reset();
+    if (context->scratch) context->scratch->data.reset();
+};
+
+class OpenWaitGuard {
+public:
+    explicit OpenWaitGuard(std::shared_ptr<Open>& open, PooledBuffer* scratch = nullptr) : context{&open, scratch} {
+        __pthread_cleanup_push_imp_nid_postfix(ReleaseOpenOnThreadExit, &context, &handler);
+    }
+    ~OpenWaitGuard() { __pthread_cleanup_pop_imp_nid_postfix(0); }
+    OpenWaitGuard(const OpenWaitGuard&) = delete;
+    OpenWaitGuard& operator=(const OpenWaitGuard&) = delete;
+
+private:
+    OpenWaitCleanup context;
+    CleanupHandler handler{};
+};
+
 template <typename Ready>
-int WaitFor(const Open& open, std::unique_lock<std::mutex>& lock, TimedWait::Condition& signal, const GuestTimespec* abstime, Ready ready) {
+int WaitFor(std::shared_ptr<Open>& open, std::unique_lock<std::mutex>& lock, TimedWait::Condition& signal, const GuestTimespec* abstime, Ready ready, PooledBuffer* scratch = nullptr) {
     if (ready()) return 0;
-    if (open.nonblocking) return GuestEagain;
+    if (open->nonblocking) return GuestEagain;
+    OpenWaitGuard guard(open, scratch);
     if (abstime == nullptr) {
         signal.Wait(lock, ready);
         return 0;
@@ -320,7 +347,7 @@ int APS5_VABI kmq_setattr_nid_postfix(int descriptor, const GuestMqAttr* attr, G
 }
 
 int APS5_VABI kmq_timedsend_nid_postfix(int descriptor, const char* message, std::size_t length, unsigned int priority, const GuestTimespec* abstime) {
-    const auto open = Find(descriptor);
+    auto open = Find(descriptor);
     if (!open || (open->access != GuestOWronly && open->access != GuestORdwr)) return Fail(GuestEbadf);
     GuestTimespec deadline{};
     if (!ReadDeadline(abstime, deadline)) return Fail(GuestEfault);
@@ -342,7 +369,7 @@ int APS5_VABI kmq_timedsend_nid_postfix(int descriptor, const char* message, std
     }
     std::unique_lock lock(queue.lock);
     const auto space = [&] { return static_cast<std::int64_t>(queue.Count()) < queue.maxmsg; };
-    if (const int error = WaitFor(*open, lock, queue.writable, abstime != nullptr ? &deadline : nullptr, space)) return Fail(error);
+    if (const int error = WaitFor(open, lock, queue.writable, abstime != nullptr ? &deadline : nullptr, space, &heapScratch)) return Fail(error);
     if (queue.head == queue.messages.size()) {
         queue.messages.clear();
         queue.head = 0;
@@ -364,7 +391,7 @@ int APS5_VABI kmq_timedsend_nid_postfix(int descriptor, const char* message, std
 }
 
 std::int64_t APS5_VABI kmq_timedreceive_nid_postfix(int descriptor, char* buffer, std::size_t length, unsigned int* priority, const GuestTimespec* abstime) {
-    const auto open = Find(descriptor);
+    auto open = Find(descriptor);
     if (!open || open->access == GuestOWronly) return Fail(GuestEbadf);
     GuestTimespec deadline{};
     if (!ReadDeadline(abstime, deadline)) return Fail(GuestEfault);
@@ -373,7 +400,7 @@ std::int64_t APS5_VABI kmq_timedreceive_nid_postfix(int descriptor, char* buffer
     if (buffer == nullptr) return Fail(GuestEfault);
     std::unique_lock lock(queue.lock);
     const auto available = [&] { return queue.Count() > 0; };
-    if (const int error = WaitFor(*open, lock, queue.readable, abstime != nullptr ? &deadline : nullptr, available)) return Fail(error);
+    if (const int error = WaitFor(open, lock, queue.readable, abstime != nullptr ? &deadline : nullptr, available)) return Fail(error);
     Message entry = std::move(queue.messages[queue.head++]);
     if (queue.head == queue.messages.size()) {
         queue.messages.clear();
@@ -391,6 +418,10 @@ std::int64_t APS5_VABI kmq_timedreceive_nid_postfix(int descriptor, char* buffer
     if (entry.size > 0 && !GuestCopyOut_nid_no_patch(buffer, copySource, entry.size)) return Fail(GuestEfault);
     if (priority != nullptr && !GuestCopyOut_nid_no_patch(priority, &entry.priority, sizeof(entry.priority))) return Fail(GuestEfault);
     return static_cast<std::int64_t>(entry.size);
+}
+
+std::size_t MqueueLiveQueuesForTest_nid_no_patch() {
+    return static_cast<std::size_t>(g_liveQueues.load());
 }
 
 }

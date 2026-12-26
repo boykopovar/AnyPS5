@@ -62,6 +62,9 @@ struct State {
     SceFiosHandle lastHandle = 0;
     bool initialized = false;
     bool terminating = false;
+    const void* terminatingOwner = nullptr;
+    std::uint64_t terminationGeneration = 0;
+    bool terminationAbandoned = false;
     bool workerRunning = false;
     Pthread worker = nullptr;
     std::exception_ptr retainedException;
@@ -339,7 +342,7 @@ SceFiosOp Submit(const SceFiosOpAttr* attr, OpInfo info, Work work, ExecutionPol
     {
         std::unique_lock lock(Global().mutex);
         State& state = Global();
-        if (state.terminating) {
+        if (state.terminating || state.terminationAbandoned) {
             NotImplemented_nid_no_patch(__func__);
         }
         const SceFiosHandle id = NextHandle(state);
@@ -805,7 +808,7 @@ bool StoreParameters(State& state, const void* params) {
 
 bool Initialize(const void* params) {
     const std::lock_guard lock(Global().mutex);
-    if (Global().terminating) NotImplemented_nid_no_patch(__func__);
+    if (Global().terminating || Global().terminationAbandoned) NotImplemented_nid_no_patch(__func__);
     if (!StoreParameters(Global(), params)) return false;
     Global().initialized = true;
     return true;
@@ -813,84 +816,146 @@ bool Initialize(const void* params) {
 
 bool UpdateParameters(const void* params) {
     const std::lock_guard lock(Global().mutex);
-    if (Global().terminating) NotImplemented_nid_no_patch(__func__);
+    if (Global().terminating || Global().terminationAbandoned) NotImplemented_nid_no_patch(__func__);
     if (!Global().initialized) return false;
     return StoreParameters(Global(), params);
 }
 
+namespace {
+
+struct TerminateExitContext {
+    Pthread joinedWorker = nullptr;
+    bool workerJoined = false;
+};
+
+void ReleaseFiosTerminatingOnThreadExit(void* raw) {
+    auto* context = static_cast<TerminateExitContext*>(raw);
+    const std::lock_guard lock(Global().mutex);
+    State& state = Global();
+    if (state.terminatingOwner != context) return;
+    state.terminating = false;
+    state.terminatingOwner = nullptr;
+    state.terminationAbandoned = true;
+    if (context->workerJoined && state.worker == context->joinedWorker) state.worker = nullptr;
+    state.finished.NotifyAll();
+}
+
+}
+
 void Terminate() {
-    Pthread workerToJoin = nullptr;
-    std::exception_ptr retainedException = nullptr;
-    {
-        std::unique_lock lock(Global().mutex);
-        State& state = Global();
-        const std::thread::id threadId = std::this_thread::get_id();
-        if (IsInAnyCallback(state, threadId) || (state.worker != nullptr && scePthreadSelf() == state.worker)) {
-            NotImplemented_nid_no_patch(__func__);
-        }
-        if (state.terminating) {
-            state.finished.Wait(lock, [&] { return !state.terminating; });
-            return;
-        }
-        state.terminating = true;
-
-        for (const SceFiosOp id : state.pending) {
-            if (const auto op = FindOp(state, id)) {
-                op->cancelled = true;
+    TerminateExitContext exitContext;
+    TimedWait::ThreadExitCleanup exitCleanup;
+    for (;;) {
+        Pthread workerToJoin = nullptr;
+        std::exception_ptr retainedException = nullptr;
+        {
+            std::unique_lock lock(Global().mutex);
+            State& state = Global();
+            const std::thread::id threadId = std::this_thread::get_id();
+            if (IsInAnyCallback(state, threadId) || (state.worker != nullptr && scePthreadSelf() == state.worker)) {
+                NotImplemented_nid_no_patch(__func__);
             }
-        }
-        state.workAvailable.notify_all();
+            if (state.terminating) {
+                const std::uint64_t observedGeneration = state.terminationGeneration;
+                state.finished.Wait(lock, [&] { return !state.terminating; });
+                if (state.terminationGeneration != observedGeneration) return;
+                continue;
+            }
+            state.terminating = true;
+            state.terminatingOwner = &exitContext;
+            state.terminationAbandoned = false;
+            exitContext.joinedWorker = nullptr;
+            exitContext.workerJoined = false;
+            exitCleanup.Register(ReleaseFiosTerminatingOnThreadExit, &exitContext);
 
-        if (state.workerRunning) {
-            state.finished.Wait(lock, [&] {
-                return !state.workerRunning;
-            });
+            for (const SceFiosOp id : state.pending) {
+                if (const auto op = FindOp(state, id)) {
+                    op->cancelled = true;
+                }
+            }
+            state.workAvailable.notify_all();
+
+            if (state.workerRunning) {
+                state.finished.Wait(lock, [&] {
+                    return !state.workerRunning;
+                });
+            }
             workerToJoin = state.worker;
-            state.worker = nullptr;
-        }
 
-        state.finished.Wait(lock, [&] {
-            if (!state.callbackStackByThread.empty()) return false;
+            state.finished.Wait(lock, [&] {
+                if (!state.callbackStackByThread.empty()) return false;
+                for (const auto& entry : state.ops) {
+                    const auto& op = entry.second;
+                    if (op->executing || op->callbackExecuting) return false;
+                }
+                return state.inlineCompletions.empty();
+            });
+
+            retainedException = state.retainedException;
             for (const auto& entry : state.ops) {
-                const auto& op = entry.second;
-                if (op->executing || op->callbackExecuting) return false;
-            }
-            return state.inlineCompletions.empty();
-        });
-
-        retainedException = state.retainedException;
-        for (const auto& entry : state.ops) {
-            if (entry.second->exception && !retainedException) {
-                retainedException = entry.second->exception;
+                if (entry.second->exception && !retainedException) {
+                    retainedException = entry.second->exception;
+                }
             }
         }
-    }
 
-    if (workerToJoin != nullptr) {
-        if (scePthreadJoin(workerToJoin, nullptr) != 0) {
-            throw std::runtime_error("libSceFios2: scePthreadJoin failed");
+        if (workerToJoin != nullptr) {
+            if (scePthreadJoin(workerToJoin, nullptr) != 0) {
+                const std::lock_guard lock(Global().mutex);
+                State& state = Global();
+                if (state.terminatingOwner == &exitContext) {
+                    state.terminating = false;
+                    state.terminatingOwner = nullptr;
+                    state.terminationAbandoned = true;
+                    state.finished.NotifyAll();
+                }
+                exitCleanup.Unregister();
+                throw std::runtime_error("libSceFios2: scePthreadJoin failed");
+            }
+            exitContext.workerJoined = true;
+            exitContext.joinedWorker = workerToJoin;
+            const std::lock_guard lock(Global().mutex);
+            if (Global().worker == workerToJoin) Global().worker = nullptr;
         }
+
+        try {
+            ArchiveUnmountAll();
+            CloseAllFiles();
+        } catch (...) {
+            const std::lock_guard lock(Global().mutex);
+            State& state = Global();
+            if (state.terminatingOwner == &exitContext) {
+                state.terminating = false;
+                state.terminatingOwner = nullptr;
+                state.terminationAbandoned = true;
+                state.finished.NotifyAll();
+            }
+            exitCleanup.Unregister();
+            throw;
+        }
+
+        {
+            const std::lock_guard lock(Global().mutex);
+            State& state = Global();
+            state.directories.clear();
+            state.ops.clear();
+            state.inlineCompletions.clear();
+            state.pending.clear();
+            state.parameters.clear();
+            state.suspendCount = 0;
+            state.initialized = false;
+            state.retainedException = nullptr;
+            state.terminating = false;
+            state.terminatingOwner = nullptr;
+            state.terminationAbandoned = false;
+            ++state.terminationGeneration;
+            exitCleanup.Unregister();
+            state.finished.NotifyAll();
+        }
+
+        if (retainedException) std::rethrow_exception(retainedException);
+        return;
     }
-
-    ArchiveUnmountAll();
-    CloseAllFiles();
-
-    {
-        const std::lock_guard lock(Global().mutex);
-        State& state = Global();
-        state.directories.clear();
-        state.ops.clear();
-        state.inlineCompletions.clear();
-        state.pending.clear();
-        state.parameters.clear();
-        state.suspendCount = 0;
-        state.initialized = false;
-        state.retainedException = nullptr;
-        state.terminating = false;
-        state.finished.NotifyAll();
-    }
-
-    if (retainedException) std::rethrow_exception(retainedException);
 }
 
 namespace {
