@@ -261,6 +261,7 @@ void gcnBufferFormatTests() {
     const std::uint32_t word3 = 0x00000facu | (7u << 12u) | (14u << 15u) | (7u << 27u);
     Require(ShaderRecompiler::GcnBufferWord3(16u << 16u, word3) == (0x00000facu | (77u << 12u) | (1u << 28u)), "a strided GCN V# must check its index range");
     Require(ShaderRecompiler::GcnBufferWord3(0u, word3) == (0x00000facu | (77u << 12u) | (3u << 28u)), "a GCN V# without a stride must check its byte range");
+    Require(ShaderRecompiler::GcnBufferWord3(16u << 16u, word3 | (3u << 19u)) == (0x00000facu | (77u << 12u) | (3u << 19u) | (1u << 28u)), "a GCN V# must keep its swizzle element size");
 }
 
 void convertedDccClearTests() {
