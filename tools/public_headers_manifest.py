@@ -134,8 +134,13 @@ def compare_manifests(before, after):
 def report(argv):
     parser = argparse.ArgumentParser(description="Inventory the public header package inputs and content hashes without creating archives")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
+    parser.add_argument("--compare", nargs=2, type=Path, metavar=("BEFORE", "AFTER"), help="compare two saved manifests without reading a source checkout")
     args = parser.parse_args(argv)
     try:
+        if args.compare:
+            before, after = (load_manifest(path) for path in args.compare)
+            print(json.dumps(compare_manifests(before, after), ensure_ascii=False, indent=2))
+            return 0
         root = args.root.resolve()
         libs = resolved_path(root / "core/libs")
         headers = public_headers(root)
