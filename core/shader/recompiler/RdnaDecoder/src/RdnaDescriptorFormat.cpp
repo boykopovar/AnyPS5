@@ -288,7 +288,7 @@ std::array<std::uint32_t, 8> GcnImageWords(std::span<const std::uint32_t, 8> gcn
 std::uint32_t GcnBufferWord3(std::uint32_t word1, std::uint32_t word3) {
     const std::uint32_t format = GcnBufferFormats()[(word3 >> 12u) & 0x7fu];
     const std::uint32_t outOfBounds = ((word1 >> 16u) & 0x3fffu) != 0u ? 1u : 3u;
-    return (word3 & 0xc0e00fffu) | (format << 12u) | (outOfBounds << 28u);
+    return (word3 & 0xc0f80fffu) | (format << 12u) | (outOfBounds << 28u);
 }
 
 IrTextureNumericClass VertexInputNumericClass(IrBufferFormat format) {

@@ -176,7 +176,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                             for (const auto& [position, value] : liveData) hit.words[position] = value;
                             regions.clear();
                             appendEntryRegions(*variant, regions, &hit.words);
-                            hit.compiled = patchDataWords(*variant, hit.words);
+                            hit.compiled = variant->PatchesPending() ? variant->compiled : patchDataWords(*variant, hit.words);
                             ++dataStages;
                             dataWords += liveData.size();
                         }

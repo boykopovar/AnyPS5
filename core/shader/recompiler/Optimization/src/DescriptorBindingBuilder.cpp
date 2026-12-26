@@ -35,7 +35,8 @@ static_assert(PipelineSpecialization::FmaskFormatBase + ShaderInfo::MaxImages <=
 static_assert(PipelineSpecialization::VolumeGatherBase + ShaderInfo::MaxImages <= PipelineSpecialization::GatherImageShapeBase);
 static_assert(PipelineSpecialization::GatherImageShapeBase + ShaderInfo::MaxImages <= PipelineSpecialization::StorageReadBase);
 static_assert(PipelineSpecialization::StorageReadBase + ShaderInfo::MaxImages <= PipelineSpecialization::PointRoundCoordBase);
-static_assert(PipelineSpecialization::PointRoundCoordBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::GatherBorderBase);
+static_assert(PipelineSpecialization::PointRoundCoordBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::ScaleUnnormalizedBase);
+static_assert(PipelineSpecialization::ScaleUnnormalizedBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::GatherBorderBase);
 static_assert(PipelineSpecialization::GatherBorderBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::FoldOffsetBase);
 static_assert(PipelineSpecialization::FoldOffsetBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::MirrorUnnormalizedBase);
 static_assert(PipelineSpecialization::MirrorUnnormalizedBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::SamplerLodBiasBase);
@@ -327,12 +328,13 @@ struct UnnormalizedProof {
     std::vector<bool> scaledSamplers;
     std::vector<bool> imagesScaled;
     std::vector<bool> samplersIgnoreCoordinates;
+    std::vector<bool> anisotropicSamplers;
     std::vector<std::uint32_t> mirroredAxes;
     std::vector<std::uint32_t> halfBorderAxes;
 };
 
 UnnormalizedProof ProveUnnormalized(const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot, std::span<const std::uint32_t> imageModes) {
-    UnnormalizedProof proof{std::vector<bool>(info.samplers.size()), std::vector<bool>(info.images.size()), std::vector<bool>(info.images.size()), std::vector<bool>(info.samplers.size()), std::vector<bool>(info.images.size()), std::vector<bool>(info.samplers.size()), std::vector<std::uint32_t>(info.samplers.size()), std::vector<std::uint32_t>(info.samplers.size())};
+    UnnormalizedProof proof{std::vector<bool>(info.samplers.size()), std::vector<bool>(info.images.size()), std::vector<bool>(info.images.size()), std::vector<bool>(info.samplers.size()), std::vector<bool>(info.images.size()), std::vector<bool>(info.samplers.size()), std::vector<bool>(info.samplers.size()), std::vector<std::uint32_t>(info.samplers.size()), std::vector<std::uint32_t>(info.samplers.size())};
     const auto modeOf = [&](std::uint32_t image) { return info.images.at(image).table == NoTable ? imageModes[image] : ResourceMaterializer::RuntimeImageMode(info.images.at(image), snapshot.images.at(image), info.runtimeImageModes.at(image)); };
     for (std::uint32_t r = 0; r < info.samplers.size(); r++) {
         if (snapshot.samplers.at(r).dwordCount != 4u) fail("sampler descriptor must contain four dwords");
@@ -358,6 +360,26 @@ UnnormalizedProof ProveUnnormalized(const ShaderInfo& info, IrShaderStage stage,
                 fail("DescriptorBindingBuilder::Populate normalized guest sampler is used with a texel offset that is not a constant, which image sampling takes only with VK_KHR_maintenance8 and shaderImageGatherExtended");
             }
             continue;
+        }
+        const auto& scaledWords = snapshot.samplers[r].dwords;
+        const auto clampsLikeUnnormalized = [](std::uint32_t clamp) { return clamp <= 3u || clamp >= 6u; };
+        if (((scaledWords[2] >> 20u) & 3u) >= 2u && clampsLikeUnnormalized(scaledWords[0] & 7u) && clampsLikeUnnormalized((scaledWords[0] >> 3u) & 7u) && ((scaledWords[0] >> 19u) & 1u) == 0u && ScalesIfUnnormalized(sampler)) {
+            bool planar = true;
+            for (const auto& pair : info.sampledPairs) {
+                if (pair.sampler != r) continue;
+                const auto& image = info.images.at(pair.image);
+                const auto& mode = info.runtimeImageModes.at(pair.image).at(modeOf(pair.image));
+                planar = planar && image.table == NoTable && !mode.cube && (mode.dimension == RdnaImageDimension::Dim1D || mode.dimension == RdnaImageDimension::Dim2D) &&
+                         ResourceMaterializer::UnnormalizedSampleMismatch(mode) == nullptr;
+            }
+            const auto mirrorsAxis = [](std::uint32_t clamp) { return clamp == 1u || clamp == 3u || clamp == 7u; };
+            const auto mirroredAxes = (mirrorsAxis(scaledWords[0] & 7u) ? 1u : 0u) | (mirrorsAxis((scaledWords[0] >> 3u) & 7u) ? 2u : 0u);
+            const bool offsetAfterMirror = mirroredAxes != 0u && (sampler.uses & SamplerUseImplicitLod) != 0u && (sampler.uses & SamplerUseOffset) != 0u && !FoldsTexelOffsets(sampler);
+            if (planar && !offsetAfterMirror) {
+                proof.anisotropicSamplers[r] = true;
+                proof.mirroredAxes[r] = mirroredAxes;
+                continue;
+            }
         }
         const std::uint32_t unsupported = sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseOffset | SamplerUseNonZeroLod);
         if (unsupported != 0u && !SamplesBaseLevelIfUnnormalized(sampler)) {
@@ -656,7 +678,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             pointStates[index] = state;
             plan.specialization.push_back({PipelineSpecialization::PointRoundCoordBase + index, state});
         }
-        if (FoldsTexelOffsets(info.samplers[index])) plan.specialization.push_back({PipelineSpecialization::FoldOffsetBase + index, unnormalized.samplers[index] ? 1u : 0u});
+        if (FoldsTexelOffsets(info.samplers[index])) plan.specialization.push_back({PipelineSpecialization::FoldOffsetBase + index, unnormalized.samplers[index] || unnormalized.anisotropicSamplers[index] ? 1u : 0u});
         if (SamplesBaseLevelIfUnnormalized(info.samplers[index])) plan.specialization.push_back({PipelineSpecialization::UnnormalizedBaseLevelBase + index, unnormalized.samplers[index] ? 1u : 0u});
         if (SamplesScaledIfUnnormalized(info.samplers[index], stage == IrShaderStage::Compute)) {
             const auto& words = snapshot.samplers[index].dwords;
@@ -667,6 +689,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             plan.specialization.push_back({PipelineSpecialization::MirrorUnnormalizedBase + index, unnormalized.mirroredAxes[index]});
             plan.specialization.push_back({PipelineSpecialization::HalfBorderUnnormalizedBase + index, unnormalized.halfBorderAxes[index]});
         }
+        if (ScalesIfUnnormalized(info.samplers[index])) plan.specialization.push_back({PipelineSpecialization::ScaleUnnormalizedBase + index, unnormalized.anisotropicSamplers[index] ? 1u : 0u});
         if (info.samplers[index].table != NoTable) continue;
         const auto bias = unnormalized.samplers[index] ? 0.0f : static_cast<float>(static_cast<std::int32_t>((snapshot.samplers.at(index).dwords[2] & 0x3fffu) ^ 0x2000u) - 0x2000) / 256.0f;
         const bool beyondThreshold = bias < -PipelineSpecialization::SamplerLodBiasShaderThreshold || bias > PipelineSpecialization::SamplerLodBiasShaderThreshold;
@@ -924,6 +947,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
                 physical.samplerUnnormalized.push_back(live && unnormalized.samplers.at(resource));
                 physical.samplerScaledUnnormalized.push_back(live && unnormalized.scaledSamplers.at(resource));
                 physical.samplerCoordinatesIgnored.push_back(live && unnormalized.samplersIgnoreCoordinates.at(resource));
+                physical.samplerAnisotropyScaled.push_back(live && unnormalized.anisotropicSamplers.at(resource));
                 const auto mode = 1u << (originals[element] & 1u);
                 physical.samplerIntegerBorder.push_back(live && (samplerIntegerModes.at(resource) & mode) != 0u && (samplerFloatModes.at(resource) & mode) == 0u);
                 const auto& words = snapshot.samplers.at(resource).dwords;
