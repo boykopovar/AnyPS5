@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cmath>
+#include <clocale>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -41,6 +42,42 @@ static void RequireRejected(const char* text, const char* message) {
         return;
     }
     Require(false, message);
+}
+
+static void CheckLocaleIndependentFallbackParsing() {
+    const char* currentLocale = std::setlocale(LC_NUMERIC, nullptr);
+    const std::string originalLocale = currentLocale == nullptr ? "C" : currentLocale;
+    Require(std::setlocale(LC_NUMERIC, "C") != nullptr, "the C numeric locale was unavailable");
+    RequireGain(" -6.5 ", 0.47315127f, "dot decimal and surrounding whitespace parse in the C locale");
+    RequireGain("-6.5e0", 0.47315127f, "scientific notation remains accepted");
+    RequireGain("+0", 1.0f, "an explicit leading plus remains accepted");
+    RequireGain("MUTE", 0.0f, "mute aliases use ASCII case folding");
+    RequireGain("-INF", 0.0f, "the negative infinity alias uses ASCII case folding");
+    RequireRejected("-6,5", "a comma decimal is rejected in the C locale");
+    RequireRejected("1e-49", "a positive value too small for float is rejected before narrowing");
+    RequireRejected("-60.0000001", "a value below the minimum is rejected before narrowing");
+
+#ifdef _WIN32
+    const char* commaLocales[] = {"German_Germany.1252", "Turkish_Turkey.1254", "French_France.1252"};
+#else
+    const char* commaLocales[] = {"de_DE.UTF-8", "tr_TR.UTF-8", "fr_FR.UTF-8", "de_DE.utf8", "tr_TR.utf8"};
+#endif
+    bool foundCommaLocale = false;
+    for (const char* locale : commaLocales) {
+        if (std::setlocale(LC_NUMERIC, locale) == nullptr) continue;
+        const auto* settings = std::localeconv();
+        if (settings != nullptr && settings->decimal_point != nullptr && settings->decimal_point[0] == ',') {
+            foundCommaLocale = true;
+            break;
+        }
+    }
+    if (foundCommaLocale) {
+        RequireGain("-6.5", 0.47315127f, "dot decimal parses in a comma-decimal locale");
+        RequireGain("-INF", 0.0f, "mute aliases parse in a comma-decimal locale");
+        RequireRejected("-6,5", "a comma decimal remains invalid in a comma-decimal locale");
+        RequireRejected("1e-49", "positive underflow text remains invalid in a comma-decimal locale");
+    }
+    Require(std::setlocale(LC_NUMERIC, originalLocale.c_str()) != nullptr, "the original numeric locale was not restored");
 }
 
 template<typename TException, typename TAction>
@@ -293,5 +330,6 @@ int main() {
             Require(Throws<std::invalid_argument>([&] { AudioOut2WritePadFrames(validPad, badPosition, writeOut, 1); }), "write pad frames rejects out-of-range channel position");
         }
     }
+    CheckLocaleIndependentFallbackParsing();
     return 0;
 }
