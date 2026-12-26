@@ -322,6 +322,10 @@ def main(argv=None):
         parser.error("--pr must be positive")
     if args.pr is not None and args.base is not None:
         parser.error("--base is only used with --all")
+    if args.base is not None:
+        args.base = args.base.strip()
+        if not args.base:
+            parser.error("--base must not be empty")
     if args.json and not args.dry_run:
         parser.error("--json requires --dry-run")
     try:
