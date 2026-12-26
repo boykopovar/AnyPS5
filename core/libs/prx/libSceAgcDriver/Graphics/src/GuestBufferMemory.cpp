@@ -8208,7 +8208,7 @@ void residentStagedWrite(std::uint64_t begin, std::uint64_t end, const std::shar
     std::lock_guard lock(residents.mutex);
     const auto found = residents.ranges.find({begin, end});
     if (found == residents.ranges.end() || found->second.buffer != buffer || found->second.syncGeneration == 0) return;
-    if (!GuestMemory::UnchangedSinceCollected(begin, static_cast<std::size_t>(end - begin), found->second.syncGeneration)) {
+    if (!GuestMemory::CpuUnchangedSinceLastCollect(begin, static_cast<std::size_t>(end - begin), found->second.syncGeneration)) {
         found->second.syncGeneration = 0;
         found->second.shadow.clear();
         found->second.ownNote = 0;
@@ -10710,7 +10710,7 @@ void GuestBufferMemory::MarkDirectWrites(const Recorder& recorder) const {
         const auto found = residents.ranges.find({region->begin, region->end});
         if (found == residents.ranges.end() || found->second.buffer != region->buffer) continue;
         const auto bytes = static_cast<std::size_t>(region->end - region->begin);
-        if (!current || (marked != 0 && found->second.syncGeneration != 0 && !GuestMemory::UnchangedSinceCollected(region->begin, bytes, found->second.syncGeneration))) {
+        if (!current || (marked != 0 && found->second.syncGeneration != 0 && !GuestMemory::CpuUnchangedSinceLastCollect(region->begin, bytes, found->second.syncGeneration))) {
             if (found->second.syncGeneration != 0) ++residents.invalidated;
             found->second.syncGeneration = 0;
             found->second.shadow.clear();
