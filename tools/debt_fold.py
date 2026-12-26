@@ -179,39 +179,48 @@ def _has_following_continuation(lines, index):
     return False
 
 
+def _apply_add_state(lines, found, operation, gap):
+    row = operation.body.startswith("| ")
+    heading = f"### {operation.target}"
+    try:
+        start = lines.index(heading)
+    except ValueError:
+        if lines and lines[-1].strip():
+            lines.append("")
+        start = len(lines)
+        lines.append(heading)
+        lines.append("")
+    stop = next((index for index in range(start + 1, len(lines)) if lines[index].startswith("#")), len(lines))
+    inside = [span for span in found if start < span[0] < stop and span[2].startswith("| ") == row]
+    op_target = target(operation.body) if inside else None
+    same = [span for span in inside if op_target in span[2] and target(span[2]) == op_target] if op_target else []
+    at = (same or inside)[-1][1] if inside else start + 1
+    body_lines = operation.body.split("\n")
+    new = space(body_lines) if gap else body_lines
+    if not inside or gap:
+        new = [""] + new
+    lines[at:at] = new
+    delta = len(new)
+    if _has_following_continuation(lines, at + delta):
+        return lines, _spans_from_lines(lines)
+    inserted = [(at + begin, at + end, entry) for begin, end, entry in _spans_from_lines(new)]
+    insert_pos = bisect.bisect_left(found, (at, -1, ""))
+    if insert_pos < len(found):
+        for index in range(insert_pos, len(found)):
+            begin, end, entry = found[index]
+            found[index] = (begin + delta, end + delta, entry)
+    found[insert_pos:insert_pos] = inserted
+    return lines, found
+
+
 def _apply_state(lines, found, operation):
     if operation.kind == "add":
         row = operation.body.startswith("| ")
         gap = not row and spaced(found)
-        heading = f"### {operation.target}"
-        try:
-            start = lines.index(heading)
-        except ValueError:
-            if lines and lines[-1].strip():
-                lines.append("")
-            start = len(lines)
-            lines.append(heading)
-            lines.append("")
-        stop = next((index for index in range(start + 1, len(lines)) if lines[index].startswith("#")), len(lines))
-        inside = [span for span in found if start < span[0] < stop and span[2].startswith("| ") == row]
-        op_target = target(operation.body) if inside else None
-        same = [span for span in inside if op_target in span[2] and target(span[2]) == op_target] if op_target else []
-        at = (same or inside)[-1][1] if inside else start + 1
-        body_lines = operation.body.split("\n")
-        new = space(body_lines) if gap else body_lines
-        if not inside or gap:
-            new = [""] + new
-        lines[at:at] = new
-        delta = len(new)
-        if _has_following_continuation(lines, at + delta):
-            return lines, _spans_from_lines(lines)
-        inserted = [(at + begin, at + end, entry) for begin, end, entry in _spans_from_lines(new)]
-        insert_pos = bisect.bisect_left(found, (at, -1, ""))
-        if insert_pos < len(found):
-            for index in range(insert_pos, len(found)):
-                begin, end, entry = found[index]
-                found[index] = (begin + delta, end + delta, entry)
-        found[insert_pos:insert_pos] = inserted
+        entries = _spans_from_lines(operation.body.split("\n"))
+        for _, _, entry in entries:
+            single = Operation(operation.fragment, operation.line, operation.library, operation.kind, operation.target, entry)
+            lines, found = _apply_add_state(lines, found, single, gap)
         return lines, found
     index = _find_index(found, operation)
     begin, end, _ = found[index]

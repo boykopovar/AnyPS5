@@ -153,6 +153,27 @@ class FoldTests(unittest.TestCase):
                                                         f"- [sceExampleG]({LINK}) (libSceExample) - unknown signature",
                                                         f"- [`sceExamplePending`]({inventory}) - NID `abc`"])
 
+
+    def test_multi_add_keeps_each_entry_with_its_target_file(self):
+        link_a = "../../../core/libs/prx/libSceExample/A.cpp"
+        link_b = "../../../core/libs/prx/libSceExample/B.cpp"
+        self.write(DEBT, f"# libSceExample technical debt\n\n### Unknown function info\n\n"
+                         f"- [sceExampleA]({link_a}) (libSceExample) - existing A\n"
+                         f"- [sceExampleB]({link_b}) (libSceExample) - existing B\n")
+        self.fragment("a", f"# libSceExample\n\n## add Unknown function info\n\n"
+                            f"- [sceExampleA2]({link_a}) (libSceExample) - new A2\n"
+                            f"- [sceExampleB2]({link_b}) (libSceExample) - new B2\n"
+                            f"- [sceExampleA3]({link_a}) (libSceExample) - new A3\n"
+                            "  with a continuation\n")
+        self.assertEqual(self.run_fold()[0], 0)
+        entries = [line for line in self.debt().splitlines() if line.startswith("- ")]
+        self.assertEqual(entries, [f"- [sceExampleA]({link_a}) (libSceExample) - existing A",
+                                   f"- [sceExampleA2]({link_a}) (libSceExample) - new A2",
+                                   f"- [sceExampleA3]({link_a}) (libSceExample) - new A3",
+                                   f"- [sceExampleB]({link_b}) (libSceExample) - existing B",
+                                   f"- [sceExampleB2]({link_b}) (libSceExample) - new B2"])
+        self.assertIn("  with a continuation", self.debt())
+
     def test_add_keeps_the_blank_line_between_entries_of_a_spaced_file(self):
         self.write(DEBT, f"# libSceExample technical debt\n\n### Silent stubs\n\n- [sceExampleA]({LINK}) (libSceExample) - returns 0\n\n"
                          f"### Unknown function info\n\n- [sceExampleC]({LINK}) (libSceExample) - unknown signature\n")
