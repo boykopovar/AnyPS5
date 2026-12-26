@@ -5,6 +5,7 @@
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
 #include "SpirvBackend/SpirvFlowEmitter.hpp"
 #include "SpirvBackend/SpirvBda.hpp"
+#include "SpirvBackend/SpirvMemory/SpirvBufferAccess.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvFormatConvert.hpp"
 #include <cmath>
 #include <spirv/unified1/GLSL.std.450.h>
@@ -162,6 +163,16 @@ std::uint32_t EmitSampleOffset(SpirvEmitterState& state) {
     return offset;
 }
 
+std::uint32_t KeepRasterizedBarycentric(SpirvEmitterState& state, std::uint32_t value) {
+    const auto fragCoordW = state.module.AllocateId();
+    state.module.AddFunction(spv::OpBitcast, TypeF32(state), fragCoordW, EmitBuiltinU32(state, StageInputKind::FragCoord, 3u));
+    const auto rasterized = state.module.AllocateId();
+    state.module.AddFunction(spv::OpFOrdGreaterThan, TypeBool(state), rasterized, fragCoordW, ConstantF32Value(state, 0.0f));
+    const auto kept = state.module.AllocateId();
+    state.module.AddFunction(spv::OpSelect, TypeF32(state), kept, rasterized, value, ConstantF32Value(state, 0.0f));
+    return kept;
+}
+
 std::uint32_t EmitOffsetBarycentricU32(SpirvEmitterState& state, StageInputKind kind, std::uint32_t component) {
     const bool smoothOffset = kind == StageInputKind::BaryCoordSmoothCenter || kind == StageInputKind::BaryCoordSmoothSample;
     const auto variable = smoothOffset && state.barycentricReciprocalWVariable != 0u
@@ -178,8 +189,9 @@ std::uint32_t EmitOffsetBarycentricU32(SpirvEmitterState& state, StageInputKind 
     const auto offset = center ? InterpolationOffset(state, 0u) : EmitSampleOffset(state);
     const auto weights = state.module.AllocateId();
     state.module.AddFunction(spv::OpExtInst, TypeF32Vector(state, 3u), weights, GlslStd450(state), GLSLstd450InterpolateAtOffset, variable, offset);
-    const auto weight = state.module.AllocateId();
+    auto weight = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeExtract, TypeF32(state), weight, weights, component + 1u);
+    if (state.program.Metadata().barycentricBuiltinsReadFragCoord) weight = KeepRasterizedBarycentric(state, weight);
     if (smoothOffset && state.barycentricReciprocalWVariable != 0u) {
         std::array<std::uint32_t, 3> components{};
         for (std::uint32_t index = 0; index < components.size(); ++index) {
@@ -213,7 +225,7 @@ std::uint32_t EmitBuiltinU32(SpirvEmitterState& state, StageInputKind kind, std:
     if (kind == StageInputKind::LayerExported) {
         return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::LayerExported, 0u);
     }
-    if ((state.laneCount == 2 || state.spannedWave) && (kind == StageInputKind::LocalInvocationId || kind == StageInputKind::GlobalInvocationId)) {
+    if ((state.laneCount == 2 || state.spannedWave || state.wholeWaveWorkgroup) && (kind == StageInputKind::LocalInvocationId || kind == StageInputKind::GlobalInvocationId)) {
         const auto* workgroup = ShaderWorkgroupInputFor(state);
         if (workgroup == nullptr) {
             throw std::runtime_error("workgroup input info is missing for a local/global invocation builtin");
@@ -315,17 +327,9 @@ std::uint32_t EmitBuiltinU32(SpirvEmitterState& state, StageInputKind kind, std:
         const auto bits = state.module.AllocateId();
         state.module.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassInput, TypeF32(state)), pointer, variable, ConstantU32(state, component + 1u));
         state.module.AddFunction(spv::OpLoad, TypeF32(state), value, pointer);
-        if (kind == StageInputKind::BaryCoordSmooth && state.program.Metadata().barycentricBuiltinsUnnormalized) {
-            const auto fragCoordW = state.module.AllocateId();
-            state.module.AddFunction(spv::OpBitcast, TypeF32(state), fragCoordW, EmitBuiltinU32(state, StageInputKind::FragCoord, 3u));
-            const auto rasterized = state.module.AllocateId();
-            state.module.AddFunction(spv::OpFOrdGreaterThan, TypeBool(state), rasterized, fragCoordW, ConstantF32Value(state, 0.0f));
-            const auto kept = state.module.AllocateId();
-            state.module.AddFunction(spv::OpSelect, TypeF32(state), kept, rasterized, value, ConstantF32Value(state, 0.0f));
-            state.module.AddFunction(spv::OpBitcast, TypeU32(state), bits, kept);
-            return bits;
-        }
-        state.module.AddFunction(spv::OpBitcast, TypeU32(state), bits, value);
+        const bool unnormalized = kind == StageInputKind::BaryCoordSmooth && state.program.Metadata().barycentricBuiltinsUnnormalized;
+        const auto kept = unnormalized || state.program.Metadata().barycentricBuiltinsReadFragCoord ? KeepRasterizedBarycentric(state, value) : value;
+        state.module.AddFunction(spv::OpBitcast, TypeU32(state), bits, kept);
         return bits;
     }
     return EmitInputComponentU32(state, kind, component);
@@ -398,6 +402,51 @@ std::uint32_t EmitAttributeValue(SpirvEmitterState& state, std::uint32_t attr, s
     return bits;
 }
 
+std::uint32_t SelectParameterDeltaNan(SpirvEmitterState& state, std::uint32_t lhsF32, std::uint32_t rhsF32, std::uint32_t otherBits) {
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto lhsBits = Unary(state, spv::OpBitcast, u32, lhsF32);
+    const auto rhsBits = Unary(state, spv::OpBitcast, u32, rhsF32);
+    const auto isNan = [&](std::uint32_t bits) { return Binary(state, spv::OpUGreaterThan, boolean, Binary(state, spv::OpBitwiseAnd, u32, bits, ConstantU32(state, 0x7fffffffu)), ConstantU32(state, 0x7f800000u)); };
+    const auto lhsNan = isNan(lhsBits);
+    const auto anyNan = Binary(state, spv::OpLogicalOr, boolean, lhsNan, isNan(rhsBits));
+    const auto negatedRhs = Binary(state, spv::OpBitwiseXor, u32, rhsBits, ConstantU32(state, 0x80000000u));
+    const auto nanBits = Binary(state, spv::OpBitwiseOr, u32, Select(state, u32, lhsNan, lhsBits, negatedRhs), ConstantU32(state, 0x00400000u));
+    return Select(state, u32, anyNan, nanBits, otherBits);
+}
+
+std::uint32_t EmitParameterDeltaF32(SpirvEmitterState& state, std::uint32_t lhsF32, std::uint32_t rhsF32) {
+    const auto u32 = TypeU32(state);
+    const auto f32 = TypeF32(state);
+    const auto boolean = TypeBool(state);
+    const auto rawBits = Unary(state, spv::OpBitcast, u32, Binary(state, spv::OpFSub, f32, lhsF32, rhsF32));
+    if (!state.program.Metadata().directedF32Interpolation) {
+        return rawBits;
+    }
+    const auto lhsBits = Unary(state, spv::OpBitcast, u32, lhsF32);
+    const auto rhsBits = Unary(state, spv::OpBitcast, u32, rhsF32);
+    const auto lhsMag = Binary(state, spv::OpBitwiseAnd, u32, lhsBits, ConstantU32(state, 0x7fffffffu));
+    const auto rhsMag = Binary(state, spv::OpBitwiseAnd, u32, rhsBits, ConstantU32(state, 0x7fffffffu));
+    if (state.float32DenormPreserve && !state.float32FlushToZero) {
+        return SelectParameterDeltaNan(state, lhsF32, rhsF32, rawBits);
+    }
+    const auto scaleUp = [&](std::uint32_t bits, std::uint32_t mag) {
+        const auto sign = Binary(state, spv::OpBitwiseAnd, u32, bits, ConstantU32(state, 0x80000000u));
+        const auto subnormal = Unary(state, spv::OpBitcast, u32, Binary(state, spv::OpFMul, f32, Unary(state, spv::OpConvertUToF, f32, mag), ConstantF32(state, 0x15000000u)));
+        const auto normal = Binary(state, spv::OpIAdd, u32, bits, ConstantU32(state, 0x20000000u));
+        const auto isSubnormal = Binary(state, spv::OpULessThan, boolean, mag, ConstantU32(state, 0x00800000u));
+        return Unary(state, spv::OpBitcast, f32, Select(state, u32, isSubnormal, Binary(state, spv::OpBitwiseOr, u32, sign, subnormal), normal));
+    };
+    const auto diffBits = Unary(state, spv::OpBitcast, u32, Binary(state, spv::OpFSub, f32, scaleUp(lhsBits, lhsMag), scaleUp(rhsBits, rhsMag)));
+    const auto diffMag = Binary(state, spv::OpBitwiseAnd, u32, diffBits, ConstantU32(state, 0x7fffffffu));
+    const auto normal = Binary(state, spv::OpISub, u32, diffBits, ConstantU32(state, 0x20000000u));
+    const auto units = Unary(state, spv::OpConvertFToU, u32, Binary(state, spv::OpFMul, f32, Unary(state, spv::OpBitcast, f32, diffMag), ConstantF32(state, 0x6a000000u)));
+    const auto subnormal = Binary(state, spv::OpBitwiseOr, u32, Binary(state, spv::OpBitwiseAnd, u32, diffBits, ConstantU32(state, 0x80000000u)), units);
+    const auto unscaled = Select(state, u32, Binary(state, spv::OpUGreaterThanEqual, boolean, diffMag, ConstantU32(state, 0x20800000u)), normal, subnormal);
+    const auto bothSmall = Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpULessThan, boolean, lhsMag, ConstantU32(state, 0x1f800000u)), Binary(state, spv::OpULessThan, boolean, rhsMag, ConstantU32(state, 0x1f800000u)));
+    return SelectParameterDeltaNan(state, lhsF32, rhsF32, Select(state, u32, bothSmall, unscaled, rawBits));
+}
+
 std::uint32_t EmitInterpolationParameterValue(SpirvEmitterState& state, std::uint32_t attr, std::uint32_t chan, std::uint32_t mode) {
     if (state.inputInfo.pixel == nullptr) {
         throw std::runtime_error("interpolation parameter refers to an undefined attribute");
@@ -420,11 +469,9 @@ std::uint32_t EmitInterpolationParameterValue(SpirvEmitterState& state, std::uin
         return value;
     };
     const auto selectedVertex = (mode + 1u) % 3u;
-    std::uint32_t value = loadVertex(selectedVertex);
+    const std::uint32_t value = loadVertex(selectedVertex);
     if (!PixelParameterIsCustom(state, attr) && mode < 2u) {
-        const auto delta = state.module.AllocateId();
-        state.module.AddFunction(spv::OpFSub, TypeF32(state), delta, value, loadVertex(0u));
-        value = delta;
+        return EmitParameterDeltaF32(state, value, loadVertex(0u));
     }
     const auto bits = state.module.AllocateId();
     state.module.AddFunction(spv::OpBitcast, TypeU32(state), bits, value);
@@ -458,9 +505,11 @@ std::uint32_t EmitInterpolationParameterF16Value(SpirvEmitterState& state, std::
     if (mode == 2u) {
         return value;
     }
+    const auto origin = loadVertex(0u);
     const auto delta = state.module.AllocateId();
-    state.module.AddFunction(spv::OpFSub, TypeF32(state), delta, value, loadVertex(0u));
-    return EmitF16BitsToF32(state, EmitConvertF16F32(state, delta));
+    state.module.AddFunction(spv::OpFSub, TypeF32(state), delta, value, origin);
+    const auto picked = Unary(state, spv::OpBitcast, TypeF32(state), SelectParameterDeltaNan(state, value, origin, Unary(state, spv::OpBitcast, TypeU32(state), delta)));
+    return EmitF16BitsToF32(state, EmitConvertF16F32(state, picked));
 }
 
 std::uint32_t MrtOutputMode(const SpirvEmitterState& state, const ExportInfo& exp) {
@@ -1981,6 +2030,15 @@ void EmitF16DenormPreserve(SpirvEmitterState& state) {
     state.module.EmitCapability(spv::CapabilityDenormPreserve);
     state.module.AddExecutionMode(state.mainFunc, spv::ExecutionModeDenormPreserve, 16u);
     state.f16DenormPreserveEmitted = true;
+    if (state.coupledF16F64Denorms) EmitF64DenormPreserve(state);
+}
+
+void EmitF64DenormPreserve(SpirvEmitterState& state) {
+    if (state.f64DenormPreserveEmitted) return;
+    state.module.EmitCapability(spv::CapabilityDenormPreserve);
+    state.module.AddExecutionMode(state.mainFunc, spv::ExecutionModeDenormPreserve, 64u);
+    state.f64DenormPreserveEmitted = true;
+    if (state.coupledF16F64Denorms) EmitF16DenormPreserve(state);
 }
 
 static std::uint32_t UnpackF16BitsToF32(SpirvEmitterState& state, std::uint32_t bits, bool nanBits) {
@@ -2051,9 +2109,7 @@ void EmitProgram(SpirvEmitterState& state) {
         const auto* workgroup = ShaderWorkgroupInput(state);
         if (workgroup == nullptr) FailEmit("ordered shared atomic needs a compute workgroup");
         orderedScratchDwords = OrderedLdsScratchDwords(*workgroup, program.WaveSize(), state.hostSubgroupSize, state.laneCount, state.requirements.computeDerivatives, state.spannedWave, true, program.Resources().stage);
-        const auto array = state.module.Type(spv::OpTypeArray, TypeU32(state), ConstantU32(state, orderedScratchDwords));
-        state.condxchgScratchVariable = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassWorkgroup, array), spv::StorageClassWorkgroup);
-        state.module.AddName(state.condxchgScratchVariable, "condxchg_order");
+        state.condxchgScratchVariable = DefineWorkgroupU32Array(state, "condxchg_order", orderedScratchDwords);
     }
     DefineGetBdaPointer(state);
     DefineBindlessFunctions(state);
@@ -2062,9 +2118,9 @@ void EmitProgram(SpirvEmitterState& state) {
     DefineTranscendentalFunctions(state);
     {
         std::size_t totalInstructions = 0u;
-        bool hasBarrierOrWave = state.spannedWave && std::ranges::any_of(program.Metadata().blockInfo, [](const BlockInfo& info) {
+        bool hasBarrierOrWave = state.waveStoreBarriers || (state.spannedWave && std::ranges::any_of(program.Metadata().blockInfo, [](const BlockInfo& info) {
             return info.terminator.kind == TerminatorKind::ConditionalBranch && IsWaveMaskBranch(info.terminator.condition);
-        });
+        }));
         for (const IrBlock* block : program.BlockOrder()) {
             totalInstructions += block->Instructions().size();
             if (!state.spannedWave || hasBarrierOrWave) continue;
@@ -2156,8 +2212,7 @@ void EmitProgram(SpirvEmitterState& state) {
             state.module.AddFunction(spv::OpLoopMerge, merge, cont, spv::LoopControlMaskNone);
             state.module.AddFunction(spv::OpBranchConditional, more, body, merge);
             EmitLabel(state, body);
-            const auto pointer = state.module.AllocateId();
-            state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, state.condxchgScratchVariable, index);
+            const auto pointer = EmitWorkgroupU32ElementPointer(state, state.condxchgScratchVariable, index);
             state.module.AddFunction(spv::OpStore, pointer, ConstantU32(state, 0u));
             state.module.AddFunction(spv::OpBranch, cont);
             EmitLabel(state, cont);
