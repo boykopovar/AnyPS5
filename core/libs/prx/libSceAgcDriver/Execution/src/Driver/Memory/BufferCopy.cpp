@@ -57,6 +57,32 @@ std::optional<StreamCopy> StreamCopyRange(const std::vector<std::uint32_t>& user
     return copy;
 }
 
+bool MatchesGcnDwordCopyKernel(std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, const ShaderRecompiler::ShaderComputeStageInfo& compute) {
+    static const bool enabled = std::getenv("APS5_NO_COPY_HLE") == nullptr;
+    if (!enabled || userData.size() != 8 || compute.numThreads[0] != 64 || compute.numThreads[1] != 1 || compute.numThreads[2] != 1 || !compute.groupIdEnable[0] || compute.threadIdComponentCount == 0u) return false;
+    static constexpr std::array<std::uint32_t, 11> kernel{0xbeeb03ffu, 0x00000009u, 0x936ac008u, 0xd2ba0000u, 0x0401006au, 0xe0002000u, 0x80000100u, 0x7da80006u, 0xbf8c0f70u, 0xe0102000u, 0x80010100u};
+    if (code.size() <= kernel.size() || !std::equal(kernel.begin(), kernel.end(), code.begin()) || code[kernel.size()] != 0xbf810000u) return false;
+    const auto descriptor = [&](std::size_t word) {
+        const auto stride = (userData[word + 1] >> 16u) & 0x3fffu;
+        const bool swizzled = ((userData[word + 1] >> 31u) & 1u) != 0;
+        const bool addTid = ((userData[word + 3] >> 23u) & 1u) != 0;
+        const auto type = userData[word + 3] >> 30u;
+        const auto dataFormat = (userData[word + 3] >> 15u) & 0xfu;
+        const auto selectX = userData[word + 3] & 7u;
+        return type == 0 && stride == 4 && !swizzled && !addTid && dataFormat == 4u && selectX == 4u;
+    };
+    const auto numberFormat = (userData[3] >> 12u) & 7u;
+    return descriptor(0) && descriptor(4) && (numberFormat == 4u || numberFormat == 5u || numberFormat == 7u) && ((userData[7] >> 12u) & 7u) == numberFormat;
+}
+
+std::optional<StreamCopy> GcnDwordCopyRange(const std::vector<std::uint32_t>& userData, std::uint32_t groups) {
+    const auto base = [&](std::size_t word) { return userData[word] | (static_cast<std::uint64_t>(userData[word + 1] & 0xfffu) << 32u); };
+    const auto elements = std::min<std::uint64_t>(std::uint64_t{groups} * 64u, userData[6]);
+    const StreamCopy copy{base(0), base(4), static_cast<std::size_t>(elements) * 4u};
+    if (copy.bytes == 0 || copy.bytes > (16u << 20u) || userData[2] < elements || copy.source % 4 != 0 || copy.destination % 4 != 0) return std::nullopt;
+    return copy;
+}
+
 bool MatchesIndexedCopyKernel(std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, const ShaderRecompiler::ShaderComputeStageInfo& compute) {
     static const bool enabled = std::getenv("APS5_NO_COPY_HLE") == nullptr;
     if (!enabled || userData.size() != 12 || compute.numThreads[0] != 64 || compute.numThreads[1] != 1 || compute.numThreads[2] != 1 || !compute.groupIdEnable[0]) return false;
@@ -188,7 +214,8 @@ bool Driver::copyBuffer(QueueState& queue, std::uint32_t queueId, std::span<cons
     const bool indexed = !hashed && MatchesIndexedCopyKernel(code, userData, compute);
     const bool table = !hashed && !indexed && MatchesTableCopyKernel(code, userData, compute);
     const bool wide = !hashed && !indexed && !table && MatchesWideTableCopyKernel(code, userData, compute);
-    const bool stream = !hashed && !indexed && !table && !wide;
+    const bool gcn = !hashed && !indexed && !table && !wide && MatchesGcnDwordCopyKernel(code, userData, compute);
+    const bool stream = !hashed && !indexed && !table && !wide && !gcn;
     if (stream && !MatchesStreamCopyKernel(code, userData, compute)) return false;
     const auto started = std::chrono::steady_clock::now();
     static const std::size_t cpuMax = [] {
@@ -201,9 +228,9 @@ bool Driver::copyBuffer(QueueState& queue, std::uint32_t queueId, std::span<cons
         return text ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::numeric_limits<std::size_t>::max();
     }();
     const auto base = [&](std::size_t word) { return userData[word] | (static_cast<std::uint64_t>(userData[word + 1] & 0xffffu) << 32u); };
-    auto source = table || wide ? std::uint64_t{0} : base(0);
-    auto destination = table || wide ? std::uint64_t{0} : base(4);
-    const auto record = stream || table || wide ? std::uint64_t{0} : base(8);
+    auto source = table || wide || gcn ? std::uint64_t{0} : base(0);
+    auto destination = table || wide || gcn ? std::uint64_t{0} : base(4);
+    const auto record = stream || table || wide || gcn ? std::uint64_t{0} : base(8);
     std::array<std::uint32_t, 3> groups{packet[1], packet[2], packet[3]};
     if ((packet[4] & 0x20u) != 0) {
         for (std::uint32_t axis = 0; axis < 3; ++axis) {
@@ -253,6 +280,15 @@ bool Driver::copyBuffer(QueueState& queue, std::uint32_t queueId, std::span<cons
         bytes = range->bytes;
         static std::atomic<std::uint64_t> tableCopies{0};
         if ((tableCopies.fetch_add(1, std::memory_order_relaxed) & 0xfffu) == 0) std::fprintf(stderr, wide ? "[copyhle] wide table copy 0x%llx -> 0x%llx (0x%zx bytes), %llu so far\n" : "[copyhle] table copy 0x%llx -> 0x%llx (0x%zx bytes), %llu so far\n", static_cast<unsigned long long>(source), static_cast<unsigned long long>(destination), bytes, static_cast<unsigned long long>(tableCopies.load(std::memory_order_relaxed)));
+    } else if (gcn) {
+        const auto range = GcnDwordCopyRange(userData, groups[0]);
+        if (!range) {
+            countCopy(CopyShape, 0, started, locked);
+            return false;
+        }
+        source = range->source;
+        destination = range->destination;
+        bytes = range->bytes;
     } else if (stream) {
         const auto range = StreamCopyRange(userData, groups[0]);
         if (!range) {
