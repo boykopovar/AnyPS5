@@ -2,7 +2,7 @@
 
 ## change [libSceHttpCache additional exports]
 
-- [libSceHttpCache additional exports](../../../core/libs/prx/libSceHttpCache/Export.cpp) - this name/NID pair is present in the inspected export inventory. Firmware 13.42 gives `sceHttpCacheEnableCacheInfo` one `bool` ([reading](https://github.com/boykopovar/AnyPS5/issues/21850#issuecomment-6939803983), disassembly only); it still throws through `NotImplemented_nid_no_patch`, because its result comes from `0x2e260`, which was not read, and the call talks to a system service over IPMI ([follow-up](https://github.com/boykopovar/AnyPS5/issues/21850#issuecomment-6958852739)). No runtime functionality is implemented. On a PS5 (firmware 11.60, payload process; a title process may differ) `dlsym` on the handle of `libSceHttpCache.sprx` resolved `sceHttpCacheEnableCacheInfo` under the bare name (one run); nothing was called, so its parameters and result stay unverified.
+- [libSceHttpCache additional exports](../../../core/libs/prx/libSceHttpCache/Export.cpp) - these name/NID pairs are present in the inspected export inventory. Firmware 13.42 gives `sceHttpCacheEnableCacheInfo` one `bool` ([reading](https://github.com/boykopovar/AnyPS5/issues/21850#issuecomment-6939803983), disassembly only); the host keeps only its enabled flag and the calls are listed under Silent stubs. On a PS5 (firmware 11.60, payload process; a title process may differ) `dlsym` on the handle of `libSceHttpCache.sprx` resolved `sceHttpCacheEnableCacheInfo` under the bare name (one run); nothing was called, so its parameters and result stay unverified.
 
 ## remove | `sceHttpCacheUnregisterCacheInfoUrl` | `3JQc1T-fvmc` |
 
@@ -12,4 +12,8 @@
 
 ## add Functional
 
-- [sceHttpCacheClearCacheInfo, sceHttpCacheUnregisterCacheInfoUrl and sceHttpCacheRemoveTag](../../../core/libs/prx/libSceHttpCache/Export.cpp) (libSceHttpCache) - `ClearCacheInfo` and a non-null `UnregisterCacheInfoUrl` return `0x817a0014` (`ErrorCacheInfoDisabled`, a name chosen here), firmware 13.42's answer when no cache-info object exists. That holds only while `EnableCacheInfo`, which creates the object, throws; implementing it means modelling the object here. `RemoveTag` throws through `NotImplemented_nid_no_patch` past its checks, where its worker returns an IPMI system service's reply ([part 3](https://github.com/boykopovar/AnyPS5/issues/21850#issuecomment-6962993274)). The checks follow the [reading](https://github.com/boykopovar/AnyPS5/issues/21850#issuecomment-6939803983) (disassembly only): a null URL returns `0x817a0012`, and an unknown cache or a null tag or last argument `0x817a0011`. Closes when: `EnableCacheInfo`'s `0x2e260` and the service are read.
+- [sceHttpCacheRemoveTag](../../../core/libs/prx/libSceHttpCache/Export.cpp) (libSceHttpCache) - checks follow the [13.42 disassembly reading](https://github.com/boykopovar/AnyPS5/issues/21850#issuecomment-6939803983), not a console: an unknown cache or a null tag/last argument returns `0x817a0011`; it copies the tag, reads the URL pointer at target+8 and clears matching stored tags. The console's answer past the checks is the IPMI service's reply, which was not read; returning 0 and `0x817a0012` for a null or unreadable URL pointer are host choices.
+
+## add Silent stubs
+
+- [sceHttpCacheEnableCacheInfo, sceHttpCacheClearCacheInfo and sceHttpCacheUnregisterCacheInfoUrl](../../../core/libs/prx/libSceHttpCache/Export.cpp) (libSceHttpCache) - the host keeps only an enabled flag: Enable always returns 0, Clear returns `0x817a0014` while disabled and `0x817a0013` for an unregistered user other than `0xFE`, and Unregister returns `0x817a0012` for a null URL and `0x817a0014` while disabled. The host has no IPMI cache-info service, so enabled calls succeed without tracking URLs.

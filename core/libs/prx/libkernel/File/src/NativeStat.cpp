@@ -14,6 +14,7 @@
 #include "prx/libkernel/File/include/WindowsSymbolicLink.hpp"
 #include "prx/libc/include/WindowsDescriptor.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
+#include "prx/libc/include/GuestFileName.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include <io.h>
 #include <sys/stat.h>
@@ -118,7 +119,7 @@ static int DoLstat(const std::filesystem::path& p, NativeStat* st) {
         return 0;
     }
     st->st_mode = SymbolicLinkMode;
-    st->st_size = static_cast<__int64>(target.size());
+    st->st_size = static_cast<__int64>(GuestFileName::FromHost(target).size());
     st->isSymbolicLink = true;
     return 0;
 }
@@ -286,35 +287,7 @@ bool FillFileStatFromDescriptor(int fd, FileStat* sb) {
     return true;
 }
 
-namespace {
-
-bool TraversesArchivedNonDirectory(const std::filesystem::path& nativePath) {
-    std::filesystem::path prefix;
-    for (const auto& part : nativePath) {
-        if (!prefix.empty()) {
-            FileStat parentStat{};
-            if (File::FillArchivedStat(prefix, &parentStat) && (parentStat.st_mode & 0170000) != 0040000) {
-                return true;
-            }
-        }
-        prefix /= part;
-    }
-    return false;
-}
-
-}
-
 bool FillLinkStat(const std::filesystem::path& nativePath, FileStat* sb) {
-    FileStat archived{};
-    if (FillArchivedStat(nativePath, &archived)) {
-        if ((!nativePath.has_filename() && (archived.st_mode & 0170000) != 0040000) ||
-            TraversesArchivedNonDirectory(nativePath)) {
-            errno = ENOTDIR;
-            return false;
-        }
-        *sb = archived;
-        return true;
-    }
     NativeStat st{};
     if (DoLstat(nativePath, &st) != 0) return false;
     CopyNativeStat(st, sb);

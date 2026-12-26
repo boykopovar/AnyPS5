@@ -199,10 +199,13 @@
 #include <limits>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestCpu.hpp"
+#include "prx/libc/include/GuestStacks.hpp"
 #include "prx/libc/include/SonyCrt.hpp"
 #include "prx/libc/include/general/RemPio2Table.hpp"
 
@@ -455,10 +458,6 @@ T GuestFmax(T x, T y) {
     return x < y ? y : x;
 }
 
-float GuestBesselSecondKindZero() {
-    return -std::numeric_limits<float>::infinity();
-}
-
 float ScaledSine(float x, float y) {
     const float magnitude = std::fabs(x);
     float result;
@@ -507,8 +506,11 @@ float ScaledHyperbolic(float x, float y, bool sine) {
 
 namespace {
 
-std::lldiv_t wrappingLldiv(long long numerator, long long denominator) {
-    if (denominator == -1) return {static_cast<long long>(0ull - static_cast<unsigned long long>(numerator)), 0};
+std::lldiv_t wrappingLldiv(long long numerator, long long denominator, const char* function) {
+    if (denominator == -1) {
+        if (numerator == std::numeric_limits<long long>::min()) GuestFault_nid_no_patch(function);
+        return {static_cast<long long>(0ull - static_cast<unsigned long long>(numerator)), 0};
+    }
     return std::lldiv(numerator, denominator);
 }
 
@@ -517,15 +519,15 @@ std::lldiv_t wrappingLldiv(long long numerator, long long denominator) {
 extern "C" {
 
 std::lldiv_t APS5_VABI lldiv_nid_postfix(long long numerator, long long denominator) {
-    return wrappingLldiv(numerator, denominator);
+    return wrappingLldiv(numerator, denominator, __func__);
 }
 
 std::lldiv_t APS5_VABI ldiv_nid_postfix(std::int64_t numerator, std::int64_t denominator) {
-    return wrappingLldiv(numerator, denominator);
+    return wrappingLldiv(numerator, denominator, __func__);
 }
 
 std::lldiv_t APS5_VABI imaxdiv_nid_postfix(std::int64_t numerator, std::int64_t denominator) {
-    return wrappingLldiv(numerator, denominator);
+    return wrappingLldiv(numerator, denominator, __func__);
 }
 
 std::int64_t APS5_VABI labs_nid_postfix(std::int64_t x) {
@@ -540,22 +542,100 @@ std::int64_t APS5_VABI imaxabs_nid_postfix(std::int64_t x) {
     return labs_nid_postfix(x);
 }
 
+/* Adapted from FreeBSD release/11.4.0 lib/msun/src/e_fmodf.c: https://github.com/freebsd/freebsd-src/blob/release/11.4.0/lib/msun/src/e_fmodf.c */
+/* e_fmodf.c -- float version of e_fmod.c.
+ * Conversion to float by Ian Lance Taylor, Cygnus Support, ian@cygnus.com.
+ */
+/*
+ * ====================================================
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ *
+ * Developed at SunPro, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this
+ * software is freely granted, provided that this notice
+ * is preserved.
+ * ====================================================
+ */
 float APS5_VABI fmodf_nid_postfix(float x, float y) {
-    const std::uint32_t ix = std::bit_cast<std::uint32_t>(x) & 0x7fffffffu;
-    const std::uint32_t iy = std::bit_cast<std::uint32_t>(y) & 0x7fffffffu;
-    if (iy == 0 || ix >= 0x7f800000u || iy > 0x7f800000u) {
+    const std::uint32_t rawX = std::bit_cast<std::uint32_t>(x);
+    const std::uint32_t sx = rawX & 0x80000000u;
+    std::int32_t hx = static_cast<std::int32_t>(rawX & 0x7fffffffu);
+    std::int32_t hy = static_cast<std::int32_t>(std::bit_cast<std::uint32_t>(y) & 0x7fffffffu);
+    if (hy == 0 || hx >= 0x7f800000 || hy > 0x7f800000) {
         _Feraise_nid_postfix(0x01);
-        if (iy > 0x7f800000u) {
+        if (hy > 0x7f800000) {
             return y + y;
         }
-        if (ix > 0x7f800000u) {
+        if (hx > 0x7f800000) {
             return x + x;
         }
         return (x * y) / (x * y);
     }
-    const int saved_errno = errno;
-    const float result = std::fmod(x, y);
-    errno = saved_errno;
+    if (hx < hy) {
+        return x;
+    }
+    if (hx == hy) {
+        return std::bit_cast<float>(sx);
+    }
+    std::int32_t ix = 0;
+    if (hx < 0x00800000) {
+        ix = -126;
+        for (std::uint32_t i = static_cast<std::uint32_t>(hx) << 8; (i & 0x80000000u) == 0; i <<= 1) {
+            ix -= 1;
+        }
+    } else {
+        ix = (hx >> 23) - 127;
+    }
+    std::int32_t iy = 0;
+    if (hy < 0x00800000) {
+        iy = -126;
+        for (std::uint32_t i = static_cast<std::uint32_t>(hy) << 8; (i & 0x80000000u) == 0; i <<= 1) {
+            iy -= 1;
+        }
+    } else {
+        iy = (hy >> 23) - 127;
+    }
+    if (ix >= -126) {
+        hx = 0x00800000 | (0x007fffff & hx);
+    } else {
+        hx <<= (-126 - ix);
+    }
+    if (iy >= -126) {
+        hy = 0x00800000 | (0x007fffff & hy);
+    } else {
+        hy <<= (-126 - iy);
+    }
+    std::int32_t n = ix - iy;
+    while (n--) {
+        const std::int32_t hz = hx - hy;
+        if (hz < 0) {
+            hx = hx + hx;
+        } else {
+            if (hz == 0) {
+                return std::bit_cast<float>(sx);
+            }
+            hx = hz + hz;
+        }
+    }
+    const std::int32_t hz = hx - hy;
+    if (hz >= 0) {
+        hx = hz;
+    }
+    if (hx == 0) {
+        return std::bit_cast<float>(sx);
+    }
+    while (hx < 0x00800000) {
+        hx = hx + hx;
+        iy -= 1;
+    }
+    if (iy >= -126) {
+        hx = (hx - 0x00800000) | ((iy + 127) << 23);
+        return std::bit_cast<float>(static_cast<std::uint32_t>(hx) | sx);
+    }
+    const std::int32_t shift = -126 - iy;
+    hx >>= shift;
+    float result = std::bit_cast<float>(static_cast<std::uint32_t>(hx) | sx);
+    result *= 1.0f;
     return result;
 }
 static float AsinfRational(float t) {
@@ -1684,7 +1764,10 @@ long double APS5_VABI asinl_nid_postfix(long double x) {
 
 long double APS5_VABI frexpl_nid_postfix(long double x, int* exponent) {
     if (!std::isfinite(x)) return x;
-    return std::frexp(x, exponent);
+    int scale = 0;
+    const long double result = std::frexp(x, &scale);
+    if (!GuestCopyOut_nid_no_patch(exponent, &scale, sizeof(scale))) throw std::invalid_argument("frexpl: unwritable exponent");
+    return result;
 }
 /*
  * ====================================================
@@ -2824,9 +2907,20 @@ float APS5_VABI tanf_nid_postfix(float x) {
     return TrigfKernelTan(y, 1 - ((n & 1) << 1));
 }
 
+static void StoreSincosOutput(void* destination, const void* source, std::size_t bytes, const char* function) {
+    if (GuestStacks::GuestStackWritable_nid_no_patch(destination, bytes)) {
+        GuestArena::Hooks::PrepareHostWrite(destination, bytes);
+        std::memcpy(destination, source, bytes);
+        return;
+    }
+    if (!GuestCopyOut_nid_no_patch(destination, source, bytes)) GuestFault_nid_no_patch(function);
+}
+
 void APS5_VABI sincosf_nid_postfix(float x, float* sinp, float* cosp) {
-    *sinp = sinf_nid_postfix(x);
-    *cosp = cosf_nid_postfix(x);
+    const float sine = sinf_nid_postfix(x);
+    const float cosine = cosf_nid_postfix(x);
+    StoreSincosOutput(sinp, &sine, sizeof(sine), __func__);
+    StoreSincosOutput(cosp, &cosine, sizeof(cosine), __func__);
 }
 
 static std::int32_t HighWord(double x) {
@@ -4076,44 +4170,55 @@ float APS5_VABI atanhf_nid_postfix(float x) {
  * s_sin.c and s_cos.c merged by Steven G. Kargl.  Descriptions of the
  * algorithms are contained in the original files.
  */
-void APS5_VABI sincos_nid_postfix(double x, double* sinp, double* cosp) {
+static void SincosHost(double x, double& sine, double& cosine) {
     const std::int32_t ix = HighWord(x) & 0x7fffffff;
     if (ix <= 0x3fe921fb) {
         if (ix < 0x3e400000 && static_cast<int>(x) == 0) {
-            *sinp = x;
-            *cosp = 1;
+            sine = x;
+            cosine = 1;
             return;
         }
-        *sinp = KernelSin(x, 0, 0);
-        *cosp = KernelCos(x, 0);
+        sine = KernelSin(x, 0, 0);
+        cosine = KernelCos(x, 0);
         return;
     }
     if (ix >= 0x7ff00000) {
         if (ix == 0x7ff00000) {
             errno = EDOM;
         }
-        *sinp = x - x;
-        *cosp = x - x;
+        sine = x - x;
+        cosine = x - x;
         return;
     }
     double y[2];
     switch (RemPio2(x, y) & 3) {
         case 0:
-            *sinp = KernelSin(y[0], y[1], 1);
-            *cosp = KernelCos(y[0], y[1]);
+            sine = KernelSin(y[0], y[1], 1);
+            cosine = KernelCos(y[0], y[1]);
             break;
         case 1:
-            *sinp = KernelCos(y[0], y[1]);
-            *cosp = -KernelSin(y[0], y[1], 1);
+            sine = KernelCos(y[0], y[1]);
+            cosine = -KernelSin(y[0], y[1], 1);
             break;
         case 2:
-            *sinp = -KernelSin(y[0], y[1], 1);
-            *cosp = -KernelCos(y[0], y[1]);
+            sine = -KernelSin(y[0], y[1], 1);
+            cosine = -KernelCos(y[0], y[1]);
             break;
         default:
-            *sinp = -KernelCos(y[0], y[1]);
-            *cosp = KernelSin(y[0], y[1], 1);
+            sine = -KernelCos(y[0], y[1]);
+            cosine = KernelSin(y[0], y[1], 1);
     }
+}
+
+extern "C" void SincosHost_nid_no_patch(double x, double* sine, double* cosine) {
+    SincosHost(x, *sine, *cosine);
+}
+
+void APS5_VABI sincos_nid_postfix(double x, double* sinp, double* cosp) {
+    double sine, cosine;
+    SincosHost_nid_no_patch(x, &sine, &cosine);
+    StoreSincosOutput(sinp, &sine, sizeof(sine), __func__);
+    StoreSincosOutput(cosp, &cosine, sizeof(cosine), __func__);
 }
 
 float APS5_VABI atanf_nid_postfix(float x) {
@@ -4827,7 +4932,7 @@ static float LogfMsun(float x, bool fused) {
             return -two25 / vzero;
         }
         if (ix < 0) {
-            errno = EDOM;
+            _Feraise_nid_postfix(0x01);
             return (x - x) / 0.0f;
         }
         k -= 25;
@@ -6017,6 +6122,251 @@ long double APS5_VABI atan2l_nid_postfix(long double y, long double x) {
     if (quadrant == 1) return -z;
     if (quadrant == 2) return Pi - (z - PiLow);
     return (z - PiLow) - Pi;
+}
+/* Adapted from FreeBSD release/11.4.0 lib/msun/src/s_ccosh.c, s_csinh.c, s_cexp.c and k_exp.c: https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/lib/msun/src/s_ccosh.c */
+/*-
+ * Copyright (c) 2005 Bruce D. Evans and Steven G. Kargl
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice unmodified, this list of conditions, and the following
+ *    disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
+ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+ * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+/* Adapted from FreeBSD release/11.4.0 lib/msun/src/s_cexp.c and k_exp.c: https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/lib/msun/src/s_cexp.c https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/lib/msun/src/k_exp.c */
+/*-
+ * Copyright (c) 2011 David Schultz <das@FreeBSD.ORG>
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGE.
+ */
+/* Adapted from FreeBSD lib/msun/ld80/s_cexpl.c and k_expl.h (0dd5a5603e7a): https://github.com/freebsd/freebsd-src/blob/0dd5a5603e7a33d976f8e6015620bbc79839c609/lib/msun/ld80/s_cexpl.c */
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2011 David Schultz <das@FreeBSD.ORG>
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGE.
+ *
+ * src/s_cexp.c converted to long double complex by Steven G. Kargl
+ */
+extern "C++" {
+template<typename T>
+using ComplexExponentialValue = std::conditional_t<std::is_same_v<T, double>, __complex__ double, __complex__ long double>;
+
+template<typename T>
+static ComplexExponentialValue<T> ComplexExponentialMake(T real, T imaginary) {
+    ComplexExponentialValue<T> result;
+    __real__ result = real;
+    __imag__ result = imaginary;
+    return result;
+}
+
+static double ComplexExponentialCos(double x) { return cos_nid_postfix(x); }
+static long double ComplexExponentialCos(long double x) { return CoslMsun(x); }
+static double ComplexExponentialSin(double x) { return sin_nid_postfix(x); }
+static long double ComplexExponentialSin(long double x) { return SinlMsun(x); }
+static double ComplexExponentialCosh(double x) { return cosh_nid_postfix(x); }
+static long double ComplexExponentialCosh(long double x) { return CoshlMsun(x); }
+static double ComplexExponentialSinh(double x) { return sinh_nid_postfix(x); }
+static long double ComplexExponentialSinh(long double x) { return SinhlMsun(x); }
+static double ComplexExponentialExp(double x) { return exp_nid_postfix(x); }
+static long double ComplexExponentialExp(long double x) { return ExplMsun(x); }
+
+template<typename T>
+struct ComplexExponentialLimits;
+
+template<>
+struct ComplexExponentialLimits<double> {
+    static constexpr double Large = 22;
+    static constexpr double ScaledStart = 0x1.62e42p+9;
+    static constexpr double ScaledEnd = 0x1.6b8e5p+10;
+    static constexpr double HyperbolicScaledEnd = 0x1.6bbaap+10;
+    static constexpr double Huge = 0x1p1023;
+};
+
+template<>
+struct ComplexExponentialLimits<long double> {
+    static constexpr long double Large = 64;
+    static constexpr long double ScaledStart = 0xb17217f7d1cf79adp-50L;
+    static constexpr long double ScaledEnd = 0xb1c6a8573de9768cp-49L;
+    static constexpr long double HyperbolicScaledEnd = ScaledEnd + 0xb17217f7d1cf79acp-64L;
+    static constexpr long double Huge = 0x1p16383L;
+};
+
+static void ScaledComplexExponential(double x, double y, int exponent, double& real, double& imaginary) {
+    constexpr int Reduction = 1799;
+    constexpr double ReductionLn2 = 1246.97177782734161156;
+    int reducedExponent;
+    const double mantissa = std::frexp(exp_nid_postfix(x - ReductionLn2), &reducedExponent);
+    const double value = std::ldexp(mantissa, 1024);
+    exponent += reducedExponent - 1024 + Reduction;
+    const double scale1 = std::ldexp(1.0, exponent / 2);
+    const double scale2 = std::ldexp(1.0, exponent - exponent / 2);
+    real = cos_nid_postfix(y) * value * scale1 * scale2;
+    imaginary = sin_nid_postfix(y) * value * scale1 * scale2;
+}
+
+static void ScaledComplexExponential(long double x, long double y, int exponent, long double& real, long double& imaginary) {
+    const ExplReduced reduced = ExplKernel(x);
+    const long double value = (reduced.lo + reduced.hi) * 0x1p16382L;
+    exponent += reduced.k - 16382;
+    const long double scale1 = ExplPowerOfTwo(exponent / 2);
+    const long double scale2 = ExplPowerOfTwo(exponent - exponent / 2);
+    real = CoslMsun(y) * value * scale1 * scale2;
+    imaginary = SinlMsun(y) * value * scale1 * scale2;
+}
+
+template<typename T>
+static ComplexExponentialValue<T> ComplexCosh(T x, T y) {
+    using Limits = ComplexExponentialLimits<T>;
+    if (std::isfinite(x) && std::isfinite(y)) {
+        if (y == 0) return ComplexExponentialMake(ComplexExponentialCosh(x), x * y);
+        const T magnitude = std::fabs(x);
+        if (magnitude < Limits::Large) return ComplexExponentialMake(ComplexExponentialCosh(x) * ComplexExponentialCos(y), ComplexExponentialSinh(x) * ComplexExponentialSin(y));
+        if (magnitude < Limits::ScaledStart) {
+            const T half = ComplexExponentialExp(magnitude) * T(0.5);
+            return ComplexExponentialMake(half * ComplexExponentialCos(y), std::copysign(half, x) * ComplexExponentialSin(y));
+        }
+        if (magnitude < Limits::HyperbolicScaledEnd) {
+            T real;
+            T imaginary;
+            ScaledComplexExponential(magnitude, y, -1, real, imaginary);
+            return ComplexExponentialMake(real, imaginary * std::copysign(T(1), x));
+        }
+        const T huge = Limits::Huge * x;
+        return ComplexExponentialMake(huge * huge * ComplexExponentialCos(y), huge * ComplexExponentialSin(y));
+    }
+    if (x == 0) return ComplexExponentialMake(y - y, x * std::copysign(T(0), y));
+    if (y == 0) return ComplexExponentialMake(x * x, std::copysign(T(0), x) * y);
+    if (std::isfinite(x)) return ComplexExponentialMake(y - y, x * (y - y));
+    if (std::isinf(x)) {
+        if (!std::isfinite(y)) return ComplexExponentialMake(std::numeric_limits<T>::infinity(), x * (y - y));
+        return ComplexExponentialMake(std::numeric_limits<T>::infinity() * ComplexExponentialCos(y), x * ComplexExponentialSin(y));
+    }
+    return ComplexExponentialMake((x * x) * (y - y), (x + x) * (y - y));
+}
+
+template<typename T>
+static ComplexExponentialValue<T> ComplexSinh(T x, T y) {
+    using Limits = ComplexExponentialLimits<T>;
+    if (std::isfinite(x) && std::isfinite(y)) {
+        if (y == 0) return ComplexExponentialMake(ComplexExponentialSinh(x), y);
+        const T magnitude = std::fabs(x);
+        if (magnitude < Limits::Large) return ComplexExponentialMake(ComplexExponentialSinh(x) * ComplexExponentialCos(y), ComplexExponentialCosh(x) * ComplexExponentialSin(y));
+        if (magnitude < Limits::ScaledStart) {
+            const T half = ComplexExponentialExp(magnitude) * T(0.5);
+            return ComplexExponentialMake(std::copysign(half, x) * ComplexExponentialCos(y), half * ComplexExponentialSin(y));
+        }
+        if (magnitude < Limits::HyperbolicScaledEnd) {
+            T real;
+            T imaginary;
+            ScaledComplexExponential(magnitude, y, -1, real, imaginary);
+            return ComplexExponentialMake(real * std::copysign(T(1), x), imaginary);
+        }
+        const T huge = Limits::Huge * x;
+        return ComplexExponentialMake(huge * ComplexExponentialCos(y), huge * huge * ComplexExponentialSin(y));
+    }
+    if (x == 0) return ComplexExponentialMake(x, y - y);
+    if (y == 0) return ComplexExponentialMake(x + x, y);
+    if (std::isfinite(x)) return ComplexExponentialMake(y - y, y - y);
+    if (std::isinf(x)) {
+        if (!std::isfinite(y)) return ComplexExponentialMake(x, y - y);
+        return ComplexExponentialMake(x * ComplexExponentialCos(y), std::numeric_limits<T>::infinity() * ComplexExponentialSin(y));
+    }
+    return ComplexExponentialMake((x + x) * (y - y), (x * x) * (y - y));
+}
+
+template<typename T>
+static ComplexExponentialValue<T> ComplexExp(T x, T y) {
+    using Limits = ComplexExponentialLimits<T>;
+    if (y == 0) return ComplexExponentialMake(ComplexExponentialExp(x), y);
+    if (x == 0) return ComplexExponentialMake(ComplexExponentialCos(y), ComplexExponentialSin(y));
+    if (!std::isfinite(y)) {
+        if (!std::isinf(x)) return ComplexExponentialMake(y - y, y - y);
+        if (x < 0) return ComplexExponentialMake(T(0), T(0));
+        return ComplexExponentialMake(x, y - y);
+    }
+    if (x >= Limits::ScaledStart && x < Limits::ScaledEnd) {
+        T real;
+        T imaginary;
+        ScaledComplexExponential(x, y, 0, real, imaginary);
+        return ComplexExponentialMake(real, imaginary);
+    }
+    const T exponential = ComplexExponentialExp(x);
+    return ComplexExponentialMake(exponential * ComplexExponentialCos(y), exponential * ComplexExponentialSin(y));
+}
+}
+__complex__ double APS5_VABI ccosh_nid_postfix(__complex__ double z) { return ComplexCosh(__real__ z, __imag__ z); }
+__complex__ double APS5_VABI csinh_nid_postfix(__complex__ double z) { return ComplexSinh(__real__ z, __imag__ z); }
+__complex__ double APS5_VABI cexp_nid_postfix(__complex__ double z) { return ComplexExp(__real__ z, __imag__ z); }
+__complex__ double APS5_VABI ccos_nid_postfix(__complex__ double z) { return ComplexCosh(-__imag__ z, __real__ z); }
+__complex__ double APS5_VABI csin_nid_postfix(__complex__ double z) {
+    const __complex__ double result = ComplexSinh(__imag__ z, __real__ z);
+    return ComplexExponentialMake(__imag__ result, __real__ result);
+}
+__complex__ long double APS5_VABI ccoshl_nid_postfix(__complex__ long double z) { return ComplexCosh(__real__ z, __imag__ z); }
+__complex__ long double APS5_VABI csinhl_nid_postfix(__complex__ long double z) { return ComplexSinh(__real__ z, __imag__ z); }
+__complex__ long double APS5_VABI cexpl_nid_postfix(__complex__ long double z) { return ComplexExp(__real__ z, __imag__ z); }
+__complex__ long double APS5_VABI ccosl_nid_postfix(__complex__ long double z) { return ComplexCosh(-__imag__ z, __real__ z); }
+__complex__ long double APS5_VABI csinl_nid_postfix(__complex__ long double z) {
+    const __complex__ long double result = ComplexSinh(__imag__ z, __real__ z);
+    return ComplexExponentialMake(__imag__ result, __real__ result);
 }
 long double APS5_VABI sinl_nid_postfix(long double x) { return SinlMsun(x); }
 long double APS5_VABI cosl_nid_postfix(long double x) { return CoslMsun(x); }

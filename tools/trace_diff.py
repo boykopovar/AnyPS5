@@ -1,5 +1,8 @@
 import argparse
+import errno
+import gzip
 import json
+import os
 import sys
 import zlib
 from pathlib import Path
@@ -34,7 +37,10 @@ def select_scene_presents(trace, path, window):
 
 
 def digest_capture(path, window):
-    trace = trace_digest.load_trace(path, include_batches=False)
+    try:
+        trace = trace_digest.load_trace(path, include_batches=False)
+    except (EOFError, gzip.BadGzipFile, zlib.error) as error:
+        raise ValueError(f"{path}: {error}") from error
     selected = select_scene_presents(trace, path, window) if window is not None else None
     bounds = trace.frame_boundaries()
     if any(left >= right for left, right in zip(bounds, bounds[1:])):
@@ -163,7 +169,20 @@ def main(arguments=None):
         result = compare(options.a, options.b, options.top, a_frames=options.a_frames, b_frames=options.b_frames)
     except FrameWindowError as error:
         parser.error(str(error))
-    sys.stdout.write(json.dumps(result, indent=1) + "\n" if options.json else markdown(result))
+    output = json.dumps(result, indent=1) + "\n" if options.json else markdown(result)
+    try:
+        sys.stdout.write(output)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
     return 0
 
 

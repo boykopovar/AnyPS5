@@ -11,6 +11,7 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include "prx/libc/include/GuestArena.hpp"
 #include <windows.h>
 #else
 #include <sys/mman.h>
@@ -86,6 +87,8 @@ void CheckFlexible() {
     Require(sceKernelMapFlexibleMemory(readOnly, GuestPageSize, ReadWrite, 0) == SCE_KERNEL_ERROR_EFAULT);
     Require(sceKernelMapNamedFlexibleMemory(unmapped, GuestPageSize, ReadWrite, 0, "slot") == SCE_KERNEL_ERROR_EFAULT);
     Require(sceKernelMapNamedFlexibleMemory(readOnly, GuestPageSize, ReadWrite, 0, "slot") == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelMapNamedSystemFlexibleMemory(unmapped, GuestPageSize, ReadWrite, 0, "slot") == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelMapNamedSystemFlexibleMemory(readOnly, GuestPageSize, ReadWrite, 0, "slot") == SCE_KERNEL_ERROR_EFAULT);
     Require(*readOnly == nullptr && AvailableFlexible() == before);
 
     void* mapped = nullptr;
@@ -95,6 +98,9 @@ void CheckFlexible() {
     void* fixed = mapped;
     Require(sceKernelMapNamedFlexibleMemory(&fixed, GuestPageSize, ReadWrite, MapFixed, "slot") == 0 && fixed == mapped);
     Unmap(fixed);
+    void* system = mapped;
+    Require(sceKernelMapNamedSystemFlexibleMemory(&system, GuestPageSize, ReadWrite, MapFixed, "slot") == 0 && system == mapped);
+    Unmap(system);
 }
 
 void CheckDirect() {
@@ -106,6 +112,8 @@ void CheckDirect() {
     Require(sceKernelMapDirectMemory(readOnly, GuestPageSize, ReadWrite, 0, physical, 0) == SCE_KERNEL_ERROR_EFAULT);
     Require(sceKernelMapDirectMemory2(unmapped, GuestPageSize, 0, ReadWrite, 0, physical, 0) == SCE_KERNEL_ERROR_EFAULT);
     Require(sceKernelMapDirectMemory2(readOnly, GuestPageSize, 0, ReadWrite, 0, physical, 0) == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelMapNamedDirectMemory(unmapped, GuestPageSize, ReadWrite, 0, physical, 0, "slot") == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelMapNamedDirectMemory(readOnly, GuestPageSize, ReadWrite, 0, physical, 0, "slot") == SCE_KERNEL_ERROR_EFAULT);
     Require(*readOnly == nullptr);
 
     void* mapped = nullptr;
@@ -116,8 +124,50 @@ void CheckDirect() {
     Require(sceKernelMapDirectMemory2(&fixed, GuestPageSize, 0, ReadWrite, MapFixed, physical, 0) == 0 && fixed == mapped);
     Require(static_cast<volatile unsigned char*>(fixed)[0] == 2);
     Unmap(fixed);
+    void* named = mapped;
+    Require(sceKernelMapNamedDirectMemory(&named, GuestPageSize, ReadWrite, MapFixed, physical, 0, "slot") == 0 && named == mapped);
+    Require(static_cast<volatile unsigned char*>(named)[0] == 2);
+    Unmap(named);
     Require(sceKernelReleaseDirectMemory(physical, GuestPageSize) == 0);
 }
+
+#ifdef _WIN32
+void CheckWatchedMapSlots() {
+    constexpr std::size_t bytes = 0x10000;
+    auto** slots = static_cast<void**>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, bytes));
+    Require(slots != nullptr);
+    const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
+    Require(section != nullptr);
+    GuestArena::GuestArenaMap_nid_postfix(slots, bytes, section, 0, PAGE_READWRITE);
+    const auto collect = [slots] {
+        void* page = nullptr;
+        std::size_t count = 1;
+        Require(GuestArena::GuestArenaCollectWrites_nid_postfix(reinterpret_cast<std::uintptr_t>(slots), 0x1000, &page, &count, true));
+        return count;
+    };
+    const auto requireArmed = [slots] {
+        MEMORY_BASIC_INFORMATION memory{};
+        Require(VirtualQuery(slots, &memory, sizeof(memory)) == sizeof(memory) && memory.Protect == PAGE_READONLY);
+    };
+    collect();
+    requireArmed();
+    Require(sceKernelMapNamedSystemFlexibleMemory(slots, GuestPageSize, ReadWrite, 0, "system") == 0);
+    Require(slots[0] != nullptr && collect() == 1);
+    Unmap(slots[0]);
+
+    std::int64_t physical = -1;
+    Require(sceKernelAllocateDirectMemory(0, static_cast<std::int64_t>(sceKernelGetDirectMemorySize()), GuestPageSize, GuestPageSize, 0, &physical) == 0);
+    requireArmed();
+    Require(sceKernelMapNamedDirectMemory(slots + 1, GuestPageSize, ReadWrite, 0, physical, 0, "direct") == 0);
+    Require(slots[1] != nullptr && collect() == 1);
+    Unmap(slots[1]);
+    Require(sceKernelReleaseDirectMemory(physical, GuestPageSize) == 0);
+    GuestArena::GuestArenaReset_nid_postfix(slots, bytes);
+    GuestArena::GuestArenaForgetSection_nid_postfix(section);
+    Require(CloseHandle(section) != 0);
+    GuestArena::GuestArenaRelease_nid_postfix(slots, bytes);
+}
+#endif
 
 void CheckReserve() {
     void** unmapped = UnmappedSlot();
@@ -138,6 +188,9 @@ void CheckReserve() {
 int main() {
     CheckFlexible();
     CheckDirect();
+#ifdef _WIN32
+    CheckWatchedMapSlots();
+#endif
     CheckReserve();
     return 0;
 }

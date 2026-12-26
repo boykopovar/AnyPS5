@@ -114,7 +114,6 @@ constexpr int ErrLibSsl = 20;
 constexpr int ErrLibEvp = 6;
 constexpr int ErrLibAsn1 = 13;
 constexpr int ErrFunctionNone = 0xfff;
-constexpr int ErrMallocFailure = 65;
 constexpr int ErrEvpLibrary = 6;
 constexpr int ErrUnsupportedAlgorithm = 156;
 constexpr int ErrUnknownPublicKeyType = 163;
@@ -315,7 +314,6 @@ int APS5_VABI SSL_CTX_use_PrivateKey_ASN1_nid_postfix(int type, LibreSslCtx*, co
 
     void* const pkey = EVP_PKEY_new_nid_postfix();
     if (!pkey) {
-        LibreSslPutError_nid_no_patch(ErrLibEvp, ErrFunctionNone, ErrMallocFailure);
         LibreSslPutError_nid_no_patch(ErrLibAsn1, ErrFunctionNone, ErrEvpLibrary);
         PutSslError(13);
         return 0;

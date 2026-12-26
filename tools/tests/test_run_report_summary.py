@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import run_report_summary
@@ -175,6 +176,23 @@ class RunReportSummaryTests(unittest.TestCase):
                 del report["run"][flag]
                 with self.assertRaisesRegex(ValueError, f"run\\.{flag}"):
                     render(report)
+
+    def test_rejects_another_report_format_or_version(self):
+        for change in ({"format": "other"}, {"version": 2}, {"version": True}):
+            with self.subTest(change=change):
+                report = self.report("stop-none.json")
+                report.update(change)
+                with self.assertRaisesRegex(ValueError, "expected an AnyPS5 run report, version 1"):
+                    render(report)
+
+    def test_rejects_a_diagnostic_list_holding_a_non_object(self):
+        for section, key in (("missing", "functions"), ("shaders", "unsupported")):
+            for value in ("text", [1], {"function": 1}):
+                with self.subTest(section=section, key=key, value=value):
+                    report = self.report("stop-none.json")
+                    report[section][key] = value
+                    with self.assertRaisesRegex(ValueError, f"report field '{section}\\.{key}' must be an array of objects"):
+                        render(report)
 
     def test_cli_rejects_non_boolean_run_lifecycle_flags(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -658,6 +676,104 @@ class RunReportTriageTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 2)
                     self.assertEqual(result.stdout, "")
                     self.assertIn(diagnostic, result.stderr)
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        report = ROOT / "docs/run-report-fixtures" / "stop-none.json"
+        for options in ([], ["--triage"]):
+            with self.subTest(options=options):
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run([sys.executable, str(ROOT / "tools/run_report_summary.py"), *options, str(report)],
+                                            stdout=write_fd, stderr=subprocess.PIPE)
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = run_report_summary.sys.stdout
+        try:
+            run_report_summary.sys.stdout = None
+            run_report_summary.write_stdout("output")
+        finally:
+            run_report_summary.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = run_report_summary.sys.stdout
+        try:
+            broken = BrokenPipe()
+            run_report_summary.sys.stdout = broken
+            with patch.object(run_report_summary.os, "open", side_effect=OSError(24, "too many open files")):
+                run_report_summary.write_stdout("output")
+            self.assertIsNot(run_report_summary.sys.stdout, broken)
+            run_report_summary.sys.stdout.flush()
+        finally:
+            run_report_summary.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = run_report_summary.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            run_report_summary.sys.stdout = broken
+            with patch.object(run_report_summary.os, "open", return_value=devnull), \
+                    patch.object(run_report_summary.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                run_report_summary.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(run_report_summary.sys.stdout, broken)
+            run_report_summary.sys.stdout.flush()
+        finally:
+            run_report_summary.sys.stdout = original
+
+
+class InputErrorPathTests(unittest.TestCase):
+    def test_report_read_errors_name_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bad_json = root / "bad-report.json"
+            bad_json.write_bytes(b"{not json")
+            bad_utf8 = root / "utf16-report.json"
+            bad_utf8.write_bytes(b"\xff\xfe not utf8")
+            for path, expected in ((bad_json, "Expecting property name"), (bad_utf8, "utf-8")):
+                with self.subTest(path=path.name):
+                    result = subprocess.run([sys.executable, str(ROOT / "tools/run_report_summary.py"), str(path)],
+                                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(str(path), result.stderr)
+                    self.assertIn(expected, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+
+    def test_recipe_read_errors_name_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            report = root / "report.json"
+            report.write_bytes(b"{not json")
+            bad_json = root / "bad-recipe.json"
+            bad_json.write_bytes(b"{not json")
+            bad_utf8 = root / "utf16-recipe.json"
+            bad_utf8.write_bytes(b"\xff\xfe not utf8")
+            for path, expected in ((bad_json, "Expecting property name"), (bad_utf8, "utf-8")):
+                with self.subTest(path=path.name):
+                    result = subprocess.run([sys.executable, str(ROOT / "tools/run_report_summary.py"), "--recipe", str(path), str(report)],
+                                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(str(path), result.stderr)
+                    self.assertIn(expected, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
 
 
 if __name__ == "__main__":

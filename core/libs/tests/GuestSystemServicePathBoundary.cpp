@@ -15,18 +15,23 @@ void Require(bool value) {
     if (!value) std::abort();
 }
 
-[[noreturn]] void UnexpectedLaunch() {
-    std::_Exit(86);
+bool loading = false;
+
+void UnexpectedLaunch() {
+    if (loading) std::_Exit(86);
 }
 
 int Probe(const char* name) {
     LibcRegisterShutdown_nid_postfix(UnexpectedLaunch);
     const std::string path = std::string("/app0/..\\") + name;
+    loading = true;
     try {
         sceSystemServiceLoadExec(path.c_str(), nullptr);
     } catch (const std::runtime_error& error) {
+        loading = false;
         return std::string(error.what()).find(path) != std::string::npos ? 0 : 2;
     }
+    loading = false;
     return 1;
 }
 

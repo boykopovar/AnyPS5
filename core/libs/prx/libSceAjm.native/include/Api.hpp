@@ -28,7 +28,7 @@ struct WVorbisSetupPacketParameter {
     std::size_t outputSize;
 };
 
-constexpr int SCE_AJM_PRIORITY_MIN = 20;
+constexpr int SCE_AJM_PRIORITY_MIN = 10;
 constexpr int SCE_AJM_PRIORITY_MAX = 100;
 
 inline constexpr std::uint32_t AJM_CODEC_AC3_ENCODER = 7;
@@ -94,5 +94,6 @@ int APS5_VABI sceAjmBatchStartBuffer(uint32_t context, const uint8_t* batch, uin
 int APS5_VABI sceAjmInstanceGetSize(uint32_t context, uint32_t codec, uint64_t flags);
 int APS5_VABI sceAjmGetFailedInstance(uint32_t context, void* failed);
 int APS5_VABI sceAjmTelemetryGetLog(uint32_t context, uint8_t* flag, void* log);
+void AjmSetBatchWaitEnterHook_nid_no_patch(void (*hook)(uint32_t batch));
 
 }

@@ -43,13 +43,17 @@
 /* https://webrtc.googlesource.com/src/+/8d78f5de6c27b2c793039989ea381f1428fb0100/rtc_base/thread.cc */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <charconv>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -59,6 +63,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -67,6 +72,8 @@ namespace {
 
 constexpr std::size_t kStopOffset = 0x64;
 constexpr std::size_t kSocketServerOffset = 0x68;
+constexpr std::size_t kNameOffset = 0x78;
+constexpr std::size_t kThreadSize = 0xc0;
 constexpr int kForever = -1;
 constexpr std::int64_t kPlusInfinityMicroseconds = std::numeric_limits<std::int64_t>::max();
 constexpr std::size_t kSocketServerDeletingDestructorSlot = 1;
@@ -174,6 +181,129 @@ void WriteField(void* object, std::size_t offset, const T& value, const char* me
     const bool copied = GuestCopyOut_nid_no_patch(static_cast<std::uint8_t*>(object) + offset, &value, sizeof(value));
     errno = savedErrno;
     if (!copied) throw std::invalid_argument(message);
+}
+
+char* NameData(WebRtcGuestString& name) {
+    return name.capacity > WebRtcGuestStringInlineCapacity ? name.pointer : name.buffer;
+}
+
+void ReleaseName(const WebRtcGuestString& name) {
+    if (name.capacity > WebRtcGuestStringInlineCapacity)
+        GuestStringStorage::Deallocate(name.pointer, name.capacity + 1);
+}
+
+char* HeapBlock(const WebRtcGuestString& name) {
+    return name.capacity > WebRtcGuestStringInlineCapacity ? name.pointer : nullptr;
+}
+
+// Writes `previous` back over each 8-byte word of the field that a failed write changed. A write that stops at a
+// page that turned read-only has only stored words before that page, and those are writable again.
+bool RestoreName(std::uint8_t* field, const WebRtcGuestString& previous) {
+    std::array<std::uint64_t, sizeof(WebRtcGuestString) / sizeof(std::uint64_t)> words{};
+    std::memcpy(words.data(), &previous, sizeof(previous));
+    bool restored = true;
+    const int savedErrno = errno;
+    try {
+        for (std::size_t index = 0; restored && index < words.size(); ++index) {
+            auto* word = field + index * sizeof(std::uint64_t);
+            std::uint64_t held = 0;
+            restored = GuestCopyIn_nid_no_patch(&held, word, sizeof(held)) &&
+                (held == words[index] || GuestCopyOut_nid_no_patch(word, &words[index], sizeof(words[index])));
+        }
+    } catch (...) {
+        restored = false;
+    }
+    errno = savedErrno;
+    return restored;
+}
+
+// Undoes a failed write of `next` over `previous`. Before the write started only `next` needs freeing. A write
+// that started may have stored the start of `next`, so the changed words are written back and `next` is freed.
+// A suffix that fit the block of `previous` was already written into it, so that block gets its terminator back.
+// Only if that fails too, the field keeps whatever the guest will read from it: a heap block it refers to (by
+// pointer and a heap capacity) stays, the other one is freed, and if the field cannot be read neither is, because a
+// leak is safer than freeing a block the guest may still hold.
+void ReleaseUnpublished(std::uint8_t* field, const WebRtcGuestString& next, const WebRtcGuestString& previous, bool started) {
+    const bool shared = HeapBlock(next) == HeapBlock(previous);
+    if (!started || RestoreName(field, previous)) {
+        if (!shared)
+            ReleaseName(next);
+        else if (char* block = HeapBlock(previous))
+            block[previous.size] = '\0';
+        return;
+    }
+    if (shared) return;
+    WebRtcGuestString held{};
+    bool readable = false;
+    const int savedErrno = errno;
+    try {
+        readable = GuestCopyIn_nid_no_patch(&held, field, sizeof(held));
+    } catch (...) {
+        readable = false;
+    }
+    errno = savedErrno;
+    if (!readable) return;
+    if (HeapBlock(next) != HeapBlock(held)) ReleaseName(next);
+    if (HeapBlock(previous) != HeapBlock(held)) ReleaseName(previous);
+}
+
+// Writes `next` over the name field, which holds `previous`, and frees the block `previous` no longer needs.
+// Allocating `next` can run guest heap callbacks, so the whole field is checked again right before the write.
+void PublishName(void* thread, const WebRtcGuestString& next, const WebRtcGuestString& previous, const char* message) {
+    auto* field = static_cast<std::uint8_t*>(thread) + kNameOffset;
+    bool started = false;
+    bool written = false;
+    const int savedErrno = errno;
+    try {
+        if (GuestWritable_nid_no_patch(field, sizeof(next))) {
+            started = true;
+            written = GuestCopyOut_nid_no_patch(field, &next, sizeof(next));
+        }
+    } catch (...) {
+        errno = savedErrno;
+        ReleaseUnpublished(field, next, previous, started);
+        throw;
+    }
+    errno = savedErrno;
+    if (!written) {
+        ReleaseUnpublished(field, next, previous, started);
+        throw std::invalid_argument(message);
+    }
+    if (HeapBlock(next) != HeapBlock(previous)) ReleaseName(previous);
+}
+
+WebRtcGuestString AssignName(void* thread, std::string_view text, const void* object, const char* message) {
+    const auto current = ReadField<WebRtcGuestString>(thread, kNameOffset, message);
+    if (current.size > current.capacity || !GuestWritable_nid_no_patch(static_cast<std::uint8_t*>(thread) + kNameOffset, sizeof(WebRtcGuestString)))
+        throw std::invalid_argument(message);
+    WebRtcGuestString name{};
+    name.reserved = current.reserved;
+    name.capacity = WebRtcGuestStringInlineCapacity;
+    if (text.size() > WebRtcGuestStringInlineCapacity) {
+        name.capacity = text.size() | WebRtcGuestStringInlineCapacity;
+        name.pointer = static_cast<char*>(GuestStringStorage::Allocate(name.capacity + 1));
+    }
+    std::memcpy(NameData(name), text.data(), text.size());
+    NameData(name)[text.size()] = '\0';
+    name.size = text.size();
+    PublishName(thread, name, current, message);
+    if (!object) return name;
+    std::array<char, 30> suffix{' ', '0', 'x'};
+    const auto end = std::to_chars(suffix.data() + 3, suffix.data() + suffix.size(), reinterpret_cast<std::uintptr_t>(object), 16).ptr;
+    const auto length = static_cast<std::size_t>(end - suffix.data());
+    const std::size_t size = name.size + length;
+    WebRtcGuestString appended = name;
+    const bool grown = size > name.capacity;
+    if (grown) {
+        appended.capacity = std::max<std::size_t>(size | WebRtcGuestStringInlineCapacity, name.capacity + name.capacity / 2);
+        appended.pointer = static_cast<char*>(GuestStringStorage::Allocate(appended.capacity + 1));
+        std::memcpy(appended.pointer, NameData(name), name.size);
+    }
+    std::memcpy(NameData(appended) + name.size, suffix.data(), length);
+    NameData(appended)[size] = '\0';
+    appended.size = size;
+    PublishName(thread, appended, name, message);
+    return appended;
 }
 
 void* SocketServerOf(const void* thread) {
@@ -330,12 +460,16 @@ void ConstructThread(void* thread, void* socketServer, bool doInit, void** owner
             throw std::invalid_argument("rtc::Thread::Thread: thread already constructed");
     }
     bool attaching = false;
+    WebRtcGuestString name{};
     try {
         WriteField<void* const*>(thread, 0, WebRtcThreadVtable_nid_no_patch(), "rtc::Thread::Thread: unwritable thread");
         WriteField<std::uint32_t>(thread, kStopOffset, 0, "rtc::Thread::Thread: unwritable thread");
         WriteField<void*>(thread, kSocketServerOffset, socketServer, "rtc::Thread::Thread: unwritable thread");
+        name.capacity = WebRtcGuestStringInlineCapacity;
+        WriteField(thread, kNameOffset, name, "rtc::Thread::Thread: unwritable thread");
         attaching = true;
         setMessageQueue(socketServer, thread);
+        name = AssignName(thread, "Thread", thread, "rtc::Thread::Thread: unwritable thread");
         if (doInit) _ZN3rtc6Thread6DoInitEv_nid_postfix(thread);
         if (owner) {
             ThreadState& current = StateOf(thread, "rtc::Thread::Thread");
@@ -345,6 +479,7 @@ void ConstructThread(void* thread, void* socketServer, bool doInit, void** owner
     } catch (...) {
         state = RemoveState(thread);
         if (attaching && state) setMessageQueue(socketServer, nullptr);
+        if (state) ReleaseName(name);
         throw;
     }
 }
@@ -377,12 +512,54 @@ void APS5_VABI _ZN3rtc6ThreadD2Ev_nid_postfix(void* thread) {
     WriteField<void* const*>(thread, 0, WebRtcThreadVtable_nid_no_patch(), "rtc::Thread::~Thread: unwritable thread");
     Stop(thread, state);
     DoDestroy(thread, state);
+    ReleaseName(ReadField<WebRtcGuestString>(thread, kNameOffset, "rtc::Thread::~Thread: unreadable thread"));
     auto owner = RemoveState(thread);
     if (!owner) throw std::invalid_argument("rtc::Thread::~Thread: thread already destroyed");
     if (void* server = owner->ownedSocketServer) {
         owner.reset();
         DeleteSocketServer(server);
     }
+}
+
+void** APS5_VABI _ZN3rtc6Thread6CreateB8__sce_v2Ev_nid_postfix(void** result) {
+    if (!GuestWritable_nid_no_patch(result, sizeof(void*)))
+        throw std::invalid_argument("rtc::Thread::Create: unwritable result");
+    void* thread = _Znwm_nid_postfix(kThreadSize);
+    void* server = nullptr;
+    try {
+        server = _Znwm_nid_postfix(sizeof(WebRtcNullSocketServer));
+        try {
+            _ZN3rtc16NullSocketServerC1Ev_nid_postfix(static_cast<WebRtcNullSocketServer*>(server));
+        } catch (...) {
+            _ZdlPv_nid_postfix(server);
+            server = nullptr;
+            throw;
+        }
+        _ZN3rtc6ThreadC2ENSt8__sce_v210unique_ptrINS_12SocketServerENS1_14default_deleteIS3_EEEE_nid_postfix(thread, &server);
+    } catch (...) {
+        if (server) DeleteSocketServer(server);
+        _ZdlPv_nid_postfix(thread);
+        throw;
+    }
+    try {
+        WriteField<void*>(result, 0, thread, "rtc::Thread::Create: unwritable result");
+    } catch (...) {
+        ThreadDeletingDestructor(thread);
+        throw;
+    }
+    return result;
+}
+
+bool APS5_VABI _ZN3rtc6Thread7SetNameENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEPKv_nid_postfix(void* thread, const char* name, std::size_t nameSize, const void* object) {
+    constexpr const char* message = "rtc::Thread::SetName: unreadable or unwritable thread or name";
+    StateOf(thread, "rtc::Thread::SetName");
+    std::string text(nameSize, '\0');
+    const int savedErrno = errno;
+    const bool copied = nameSize == 0 || GuestCopyIn_nid_no_patch(text.data(), name, nameSize);
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument(message);
+    AssignName(thread, text, object, message);
+    return true;
 }
 
 void APS5_VABI _ZN3rtc6Thread6DoInitEv_nid_postfix(void* thread) {

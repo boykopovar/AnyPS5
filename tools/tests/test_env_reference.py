@@ -1,6 +1,7 @@
 import contextlib
 import errno
 import io
+import os
 import sys
 import tempfile
 import unittest
@@ -197,6 +198,51 @@ class ComputedEnvironmentTests(unittest.TestCase):
         found = env_reference.reads([root / "core"], BOTH)
         self.assertEqual(set(found), {"ANYPS5_PAD_PLAYER_*_SERIAL"})
 
+    def test_a_loop_text_inside_a_string_literal_does_not_expand_a_computed_name(self):
+        root = self.fixture('template <class F> void Log(const char*, F);\n'
+                            'void Sample(int slot) {\n'
+                            '    Log("for (int slot = 0; slot < 9; ++slot)", [&] {\n'
+                            '        const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot);\n'
+                            '        std::getenv(name.c_str());\n'
+                            '    });\n'
+                            '}\n')
+        self.assertEqual(set(env_reference.reads([root / "core"], BOTH)), {"ANYPS5_PAD_PLAYER_*"})
+
+    def test_computed_reads_ignores_comments_and_raw_strings(self):
+        source = ('/*\n'
+                  'for (int slot = 0; slot < 2; ++slot) {\n'
+                  '    const std::string a = "APS5_COMMENT_" + std::to_string(slot);\n'
+                  '    std::getenv(a.c_str());\n'
+                  '}\n'
+                  '*/\n'
+                  'const char* doc = R"(\n'
+                  'for (int slot = 0; slot < 2; ++slot) {\n'
+                  '    const std::string b = "APS5_RAW_" + std::to_string(slot);\n'
+                  '    std::getenv(b.c_str());\n'
+                  '}\n'
+                  ')";\n')
+        self.assertEqual(env_reference.computed_reads(source, BOTH), [])
+
+    def test_literal_bearing_loop_bounds_are_not_resolved_as_bare_identifiers(self):
+        for bound in ('"abc"_count', 'R"(abc)"_count', "'a'_count"):
+            with self.subTest(bound=bound):
+                root = self.fixture('constexpr int _count = 2;\n'
+                                    f'for (int slot = 0; slot < {bound}; ++slot) {{\n'
+                                    '    const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot);\n'
+                                    '    std::getenv(name.c_str());\n'
+                                    '}\n')
+                self.assertEqual(set(env_reference.reads([root / "core"], BOTH)), {"ANYPS5_PAD_PLAYER_*"})
+
+    def test_commented_identifier_and_numeric_loop_bounds_still_resolve(self):
+        for header, bound in (('constexpr int kCount = 2;\n', '/* max */ kCount /* slots */'), ('', '/* max */ 2')):
+            with self.subTest(bound=bound):
+                root = self.fixture(header + f'for (int slot = 0; slot < {bound}; ++slot) {{\n'
+                                    '    const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot);\n'
+                                    '    std::getenv(name.c_str());\n'
+                                    '}\n')
+                self.assertEqual(set(env_reference.reads([root / "core"], BOTH)),
+                                 {"ANYPS5_PAD_PLAYER_0", "ANYPS5_PAD_PLAYER_1"})
+
     def test_check_accepts_documented_rows_for_every_expanded_name(self):
         found = {name: [("core/Sample.cpp", 3, "string", "")]
                  for name in ("ANYPS5_PAD_PLAYER_1_SERIAL", "ANYPS5_PAD_PLAYER_2_SERIAL")}
@@ -256,6 +302,40 @@ class EnvReferenceTests(unittest.TestCase):
                           'auto c = std::getenv("APS5_REAL");\n'
                           'auto d = os.getenv("APS5_PYTHON");\n', encoding="utf-8")
         self.assertEqual(set(env_reference.reads([root / "core"])), {"APS5_REAL", "APS5_PYTHON"})
+
+    def test_tool_scripts_are_read_through_environ_get(self):
+        root = self.fixture()
+        (root / "tools").mkdir()
+        source = root / "tools" / "nid_names.py"
+        source.write_text('parser.add_argument("--db", default=os.environ.get("ANYPS5_NID_DB"))\n'
+                          'other = os.environ.get(NAME)\n', encoding="utf-8")
+        found = env_reference.reads([root / "tools"])
+        self.assertEqual(found, {"ANYPS5_NID_DB": [(source.as_posix(), 1, "string", "")]})
+
+    def test_environ_get_accepts_single_quotes(self):
+        root = self.fixture()
+        (root / "tools").mkdir()
+        source = root / "tools" / "single.py"
+        source.write_text("value = os.environ.get('ANYPS5_SINGLE', '1')\n", encoding="utf-8")
+        found = env_reference.reads([root / "tools"])
+        self.assertEqual({name: [site[:3] for site in sites] for name, sites in found.items()},
+                         {"ANYPS5_SINGLE": [(source.as_posix(), 1, "string")]})
+
+    def test_tool_fixtures_are_skipped_for_relative_and_absolute_roots(self):
+        root = self.fixture()
+        (root / "tools" / "tests").mkdir(parents=True)
+        (root / "tools" / "real.py").write_text('os.environ.get("ANYPS5_REAL")\n', encoding="utf-8")
+        (root / "tools" / "tests" / "test_real.py").write_text('os.environ.get("ANYPS5_FIXTURE")\n', encoding="utf-8")
+        previous = os.getcwd()
+        os.chdir(root)
+        try:
+            for scan_root in ("tools", "./tools", ".", root / "tools", root):
+                with self.subTest(root=str(scan_root)):
+                    names = set(env_reference.reads([scan_root]))
+                    self.assertIn("ANYPS5_REAL", names)
+                    self.assertNotIn("ANYPS5_FIXTURE", names)
+        finally:
+            os.chdir(previous)
 
     def test_switch_on_reads_a_constant_and_a_literal_name(self):
         root = self.fixture()
@@ -402,6 +482,46 @@ class EnvReferenceTests(unittest.TestCase):
             with self.subTest(line=line):
                 name = line[line.index('"') + 1:line.index('"', line.index('"') + 1)]
                 self.assertEqual(found.get(name), [(source.as_posix(), index + 1, kind, default)])
+
+    def test_number_readers_with_a_fallback_argument_are_reads(self):
+        root = self.fixture()
+        source = root / "core" / "Sample.cpp"
+        lines = (('EnvironmentNumber("ANYPS5_A", options.chunk)', "integer", ""),
+                 ('std::max<std::uint64_t>(1u, EnvironmentNumber("ANYPS5_B", 64u))', "integer", "64"),
+                 ('environmentCount("ANYPS5_C", DefaultWords, Maximum, "message")', "integer", ""),
+                 ('environmentCount("ANYPS5_D", 16u, Maximum, "message")', "integer", "16"),
+                 ('EnvironmentNumber("ANYPS5_G", 1u << 20u)', "integer", ""),
+                 ('EnvironmentNumber("ANYPS5_H", 64 * DefaultPageCount)', "integer", ""),
+                 ('EnvironmentNumber("ANYPS5_I", 0x40 )', "integer", "0x40"),
+                 ('environmentCount("ANYPS5_J", 8u * Kib, Maximum, "message")', "integer", ""),
+                 ('environmentCount("ANYPS5_K", 4 - 1, Maximum, "message")', "integer", ""),
+                 ('MyEnvironmentNumber("ANYPS5_E", 1)', None, None),
+                 ('EnvironmentNumberOf("ANYPS5_F", 1)', None, None))
+        source.write_text("".join(f"static auto value{index} = {line[0]};\n" for index, line in enumerate(lines)), encoding="utf-8")
+        found = env_reference.reads([root / "core"])
+        for index, (line, kind, default) in enumerate(lines):
+            with self.subTest(line=line):
+                name = line[line.index('"') + 1:line.index('"', line.index('"') + 1)]
+                expected = [(source.as_posix(), index + 1, kind, default)] if kind is not None else None
+                self.assertEqual(found.get(name), expected)
+
+    def test_a_generated_header_must_list_exactly_the_names_read(self):
+        found = {"APS5_A": [("core/A.cpp", 1, "string", "")], "ANYPS5_B": [("core/B.cpp", 2, "string", "")]}
+        with tempfile.TemporaryDirectory() as directory:
+            header = Path(directory) / "Names.hpp"
+            for rows, code, text in (
+                    (['    {"ANYPS5_B", "string"},', '\t{"APS5_A", "presence"},', '    "APS5_BARE",'], 0, "2 name(s), all listed\n"),
+                    (['    {"APS5_A", "string"},'], 1, f"error: ANYPS5_B is read at core/B.cpp:2 but is not listed in {header}\n"
+                                         "1 name(s) unlisted, 0 listed but not read\n"),
+                    (['    {"APS5_A", "string"},', '    {"ANYPS5_B", "integer"},', '    {"APS5_GONE", "path"},'], 1,
+                     f"error: APS5_GONE is listed in {header} but the code does not read it\n"
+                     "0 name(s) unlisted, 1 listed but not read\n")):
+                with self.subTest(rows=rows):
+                    header.write_text("inline constexpr BootFeatureSwitch Names[] = {\n" + "\n".join(rows) + "\n};\n", encoding="utf-8")
+                    out = io.StringIO()
+                    self.assertEqual((env_reference.check_header(found, header, BOTH, out), out.getvalue()), (code, text))
+            out = io.StringIO()
+            self.assertEqual(env_reference.check_header(found, Path(directory) / "missing.hpp", BOTH, out), 1)
 
     def test_long_multiline_reads_are_checked_and_keep_their_locations(self):
         root = self.fixture()
@@ -707,6 +827,18 @@ class EnvReferenceTests(unittest.TestCase):
                 found = env_reference.reads([root / "core"])
                 self.assertIn(name, found)
                 self.assertEqual([read[:2] for read in found[name]], [((root / "core" / "Array.cpp").as_posix(), 2)])
+
+    def test_reads_resolve_a_constant_passed_to_read_variable(self):
+        root = self.fixture()
+        (root / "core" / "LogLimits.cpp").write_text(
+            'constexpr const char KeepName[] = "APS5_LOG_LIMIT_KEEP";\n'
+            "bool keep(std::string& text) {\n"
+            "    const bool set = ReadVariable(KeepName, text);\n"
+            "    return set;\n"
+            "}\n", encoding="utf-8")
+        found = env_reference.reads([root / "core"])
+        self.assertEqual(found.get("APS5_LOG_LIMIT_KEEP"), [(
+            (root / "core" / "LogLimits.cpp").as_posix(), 3, "string", "")])
 
     def test_a_parameter_with_a_constant_name_is_not_a_read_of_that_constant(self):
         root = self.fixture()
@@ -1199,6 +1331,74 @@ class ConstantTableTests(unittest.TestCase):
         self.assertEqual([kind for kind, _ in reads], ["getenv"])
         self.assertEqual(env_reference.identifier_reads("getenv(kName)", {"kName": {"ANYPS5_A", "ANYPS5_B"}}, set()), [])
         self.assertEqual(env_reference.identifier_reads("getenv(kName)", {"kName": {"ANYPS5_A"}}, {"kName"}), [])
+
+    def test_textual_header_extensions_are_included_in_standalone_reads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "core").mkdir()
+            (root / "core" / "Table.inc").write_text('SwitchOn("APS5_INC_READ");\n', encoding="utf-8")
+            (root / "core" / "Impl.tpp").write_text('SwitchOn("APS5_TPP_READ");\n', encoding="utf-8")
+            found = env_reference.reads([root / "core"], BOTH)
+        self.assertEqual(set(found), {"APS5_INC_READ", "APS5_TPP_READ"})
+
+    def test_environment_number_accepts_one_or_two_arguments(self):
+        text = (
+            'auto a = EnvironmentNumber("APS5_ONE_ARG");\n'
+            'auto b = EnvironmentNumber("APS5_LITERAL_DEFAULT", 256);\n'
+            'auto c = EnvironmentNumber("APS5_EXPR_DEFAULT", options.commitChunk);\n'
+        )
+        matches = {m.group("name"): (r, env_reference.default_of(m, text, r)) for r, m in env_reference.line_reads(text)}
+        self.assertEqual(matches, {
+            "APS5_ONE_ARG": ("EnvironmentNumber", ""),
+            "APS5_LITERAL_DEFAULT": ("EnvironmentNumber", "256"),
+            "APS5_EXPR_DEFAULT": ("EnvironmentNumber", ""),
+        })
+
+    def test_read_variable_resolves_literal_and_constant_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Log.cpp").write_text(
+                'constexpr const char MaxBytesName[] = "ANYPS5_LOG_MAX_BYTES";\n'
+                'void ReadLimits(std::string& text) {\n'
+                '    ReadVariable(MaxBytesName, text);\n'
+                '    ReadVariable("ANYPS5_LOG_DIRECT", text);\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            found = env_reference.reads([root], BOTH)
+        self.assertEqual(set(found), {"ANYPS5_LOG_MAX_BYTES", "ANYPS5_LOG_DIRECT"})
+        self.assertEqual(found["ANYPS5_LOG_MAX_BYTES"][0][2], "string")
+
+    def test_block_local_constant_read_is_not_hidden_by_parameter_in_another_function(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Cache.cpp").write_text(
+                'void Helper(const char* name) { (void)name; }\n'
+                'void SaveInterval() {\n'
+                '    constexpr auto name = "APS5_LOCAL_INTERVAL";\n'
+                '    if (std::getenv(name) != nullptr) {}\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            found = env_reference.reads([root], BOTH)
+        self.assertEqual(set(found), {"APS5_LOCAL_INTERVAL"})
+
+    def test_local_getenv_lambda_wrapper_reads_its_literal_calls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Service.cpp").write_text(
+                'bool Requested() {\n'
+                '    const auto enabled = [](const char* name) {\n'
+                '        const char* value = std::getenv(name);\n'
+                '        return value != nullptr && value[0] != 0;\n'
+                '    };\n'
+                '    return enabled("APS5_WRAPPER_A") || enabled("APS5_WRAPPER_B");\n'
+                '}\n'
+                'void Unrelated() { enabled("APS5_OUTSIDE_SCOPE"); }\n',
+                encoding="utf-8",
+            )
+            found = env_reference.reads([root], BOTH)
+        self.assertEqual(set(found), {"APS5_WRAPPER_A", "APS5_WRAPPER_B"})
 
 
 if __name__ == "__main__":

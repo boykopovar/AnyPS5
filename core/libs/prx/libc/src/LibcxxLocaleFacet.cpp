@@ -130,6 +130,27 @@ const LibcException::TypeRecord SharedCountType {
 
 }
 
+namespace GuestLocale {
+
+std::size_t LibcxxClassicFacetIndex_nid_no_patch(LibcxxLocaleId& facet) {
+    auto flag = FlagRef(reinterpret_cast<std::uintptr_t>(&facet));
+    auto state = flag.load(std::memory_order_acquire);
+    while (state != OnceComplete) {
+        if (state == OnceUnset) {
+            if (!flag.compare_exchange_weak(state, OnceRunning, std::memory_order_acquire)) continue;
+            facet.id = static_cast<std::int32_t>(nextLocaleId.fetch_add(1) + 1u);
+            flag.store(OnceComplete, std::memory_order_release);
+            break;
+        }
+        if (state != OnceRunning) APS5_INVALID_ARG_EX;
+        std::this_thread::yield();
+        state = flag.load(std::memory_order_acquire);
+    }
+    return static_cast<std::size_t>(facet.id) - 1;
+}
+
+}
+
 extern "C" {
 
 void APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5imbueERKNS_6localeE_nid_postfix(void*, const void*) {}
@@ -154,7 +175,7 @@ void APS5_VABI _ZNSt3__16locale5facet16__on_zero_sharedEv_nid_postfix(GuestLocal
     vtable.deleteObject(self);
 }
 
-const LibcException::TypeRecord _ZTINSt3__16locale5facetE_nid_postfix {
+extern const LibcException::TypeRecord _ZTINSt3__16locale5facetE_nid_postfix {
     TypeInfoVptr(_ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix), "NSt3__16locale5facetE", &SharedCountType,
 };
 
@@ -211,5 +232,6 @@ GuestLocale::LibcxxLocaleId _ZNSt3__18messagesIcE2idE_nid_postfix {};
 GuestLocale::LibcxxLocaleId _ZNSt3__18numpunctIcE2idE_nid_postfix {};
 GuestLocale::LibcxxLocaleId _ZNSt3__18numpunctIwE2idE_nid_postfix {};
 GuestLocale::LibcxxLocaleId _ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix {};
+GuestLocale::LibcxxLocaleId _ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix {};
 
 }

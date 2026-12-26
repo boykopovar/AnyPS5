@@ -4,6 +4,8 @@
 
 extern "C" {
 int APS5_VABI FT_Attach_Stream_nid_postfix(FreeType::GuestFaceRec* face, const FreeType::GuestOpenArgs* parameters);
+int APS5_VABI sceFreeTypeOlClassicKernValidate_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** ckernTable);
+void APS5_VABI sceFreeTypeOlClassicKernFree_nid_no_patch(FreeType::GuestFaceRec* face, const std::uint8_t* table);
 void APS5_VABI sceFreeTypeOlDoneGlyphSlot_nid_postfix(FreeType::GuestGlyphSlotRec* slot);
 int APS5_VABI sceFreeTypeOlFtaSupportFormatBdf_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaSupportFormatPcf_nid_postfix(void* library);
@@ -20,6 +22,9 @@ int APS5_VABI sceFreeTypeOlFtaSupportFormatType42_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaSupportHinterAutoFitter_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaSupportRendererRaster1_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaSupportRendererSmooth_nid_postfix(void* library);
+int APS5_VABI sceFreeTypeOlFtaSupportRendererRaster5_nid_no_patch(void* library);
+int APS5_VABI sceFreeTypeOlFtaSupportRendererSmoothLcd_nid_no_patch(void* library);
+int APS5_VABI sceFreeTypeOlFtaSupportRendererSmoothLcdv_nid_no_patch(void* library);
 int APS5_VABI sceFreeTypeOlFtaSupportModules_nid_postfix(void* library);
 
 void APS5_VABI sceFreeTypeOlFtaAddModuleGxvalid_nid_postfix(void* library);
@@ -44,6 +49,9 @@ void APS5_VABI sceFreeTypeOlFtaAddModulePsnames_nid_postfix(void* library);
 void APS5_VABI sceFreeTypeOlFtaAddModuleRaster1_nid_postfix(void* library);
 void APS5_VABI sceFreeTypeOlFtaAddModuleSfnt_nid_postfix(void* library);
 void APS5_VABI sceFreeTypeOlFtaAddModuleSmooth_nid_postfix(void* library);
+void APS5_VABI sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(void* library);
+void APS5_VABI sceFreeTypeOlFtaAddModuleSmoothLcd_nid_no_patch(void* library);
+void APS5_VABI sceFreeTypeOlFtaAddModuleSmoothLcdv_nid_no_patch(void* library);
 void APS5_VABI sceFreeTypeOlFtaAddModuleT1cid_nid_postfix(void* library);
 void APS5_VABI sceFreeTypeOlFtaAddModuleTruetype_nid_postfix(void* library);
 void APS5_VABI sceFreeTypeOlFtaAddModuleType1_nid_postfix(void* library);
@@ -60,6 +68,9 @@ int APS5_VABI sceFreeTypeOlFtaRemoveModulePsnames_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaRemoveModuleRaster1_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaRemoveModuleSfnt_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaRemoveModuleSmooth_nid_postfix(void* library);
+int APS5_VABI sceFreeTypeOlFtaRemoveModuleRaster5_nid_no_patch(void* library);
+int APS5_VABI sceFreeTypeOlFtaRemoveModuleSmoothLcd_nid_no_patch(void* library);
+int APS5_VABI sceFreeTypeOlFtaRemoveModuleSmoothLcdv_nid_no_patch(void* library);
 int APS5_VABI sceFreeTypeOlFtaRemoveModuleT1cid_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaRemoveModuleTruetype_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaRemoveModuleType1_nid_postfix(void* library);
@@ -79,6 +90,9 @@ const void* APS5_VABI sceFreeTypeOlFtaExportModulePsnames_nid_postfix();
 const void* APS5_VABI sceFreeTypeOlFtaExportModuleRaster1_nid_postfix();
 const void* APS5_VABI sceFreeTypeOlFtaExportModuleSfnt_nid_postfix();
 const void* APS5_VABI sceFreeTypeOlFtaExportModuleSmooth_nid_postfix();
+const void* APS5_VABI sceFreeTypeOlFtaExportModuleRaster5_nid_no_patch();
+const void* APS5_VABI sceFreeTypeOlFtaExportModuleSmoothLcd_nid_no_patch();
+const void* APS5_VABI sceFreeTypeOlFtaExportModuleSmoothLcdv_nid_no_patch();
 const void* APS5_VABI sceFreeTypeOlFtaExportModuleT1cid_nid_postfix();
 const void* APS5_VABI sceFreeTypeOlFtaExportModuleTruetype_nid_postfix();
 const void* APS5_VABI sceFreeTypeOlFtaExportModuleType1_nid_postfix();

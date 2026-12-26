@@ -1,3 +1,4 @@
+#include "BdaAbi.hpp"
 #include "Recompiler.hpp"
 #include "RdnaDecoder/DiagnosticSink.hpp"
 #include "RdnaDecoder/RdnaInstruction.hpp"
@@ -58,7 +59,7 @@ RecompileResult recompile(std::span<const std::uint32_t> code, bool useCache) {
     request.target.vulkanVersion = 0x00403000u;
     request.target.spirvVersion = 0x00010600u;
     request.target.subgroupSize = 64;
-    request.target.bdaAbiVersion = 1;
+    request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
     request.target.supportedCapabilities = capabilities;
     request.target.supportedExtensions = extensions;
     request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
@@ -95,7 +96,7 @@ void verifyConstructingTheErrorReportsNothing() {
     SetDiagnosticSink(nullptr);
 }
 
-void verifyVectorRefusalsCarryTheirEncoding() {
+void verifyDecoderRefusalsCarryTheirEncoding() {
     SetDiagnosticSink(nullptr);
     struct Case {
         const char* what;
@@ -103,7 +104,7 @@ void verifyVectorRefusalsCarryTheirEncoding() {
         const char* encoding;
         long long opcode;
     };
-    const std::array<Case, 11> cases{{
+    const std::array<Case, 15> cases{{
         {"VOP1 opcode 0x7f", {0x7e00ff00u, 0xbf810000u, 0xbf810000u}, "VOP1", 0x7f},
         {"VOP2 opcode 0x3d", {0x7a000300u, 0xbf810000u, 0xbf810000u}, "VOP2", 0x3d},
         {"VOPC opcode 0x40", {0x7c800300u, 0xbf810000u, 0xbf810000u}, "VOPC", 0x40},
@@ -115,6 +116,10 @@ void verifyVectorRefusalsCarryTheirEncoding() {
         {"VOP3 opcode 0x203", {0xd6030000u, 0x04020300u, 0xbf810000u}, "VOP3", 0x203},
         {"VOP3P opcode 0x23", {0xcc230000u, 0x04020300u, 0xbf810000u}, "VOP3P", 0x23},
         {"VINTRP opcode 3", {0xc8030000u, 0xbf810000u, 0xbf810000u}, "VINTRP", 3},
+        {"SMEM opcode 0x3f", {0xf4fc0000u, 0x00000000u, 0xbf810000u}, "SMEM", 0x3f},
+        {"MUBUF opcode 0x10", {0xe0400000u, 0x00000000u, 0xbf810000u}, "MUBUF", 0x10},
+        {"FLAT opcode 0", {0xdc000000u, 0x00000000u, 0xbf810000u}, "FLAT", 0},
+        {"DS opcode 0xe0", {0xdb800000u, 0x00000000u, 0xbf810000u}, "DS", 0xe0},
     }};
     for (const auto& test : cases) {
         std::string outcome = "decoded";
@@ -166,7 +171,7 @@ void verify() {
     verifyGuestWorkMarks();
     verifyUndecodableTrailingWordIsNotReported();
     verifyConstructingTheErrorReportsNothing();
-    verifyVectorRefusalsCarryTheirEncoding();
+    verifyDecoderRefusalsCarryTheirEncoding();
 #ifdef _WIN32
     _putenv_s("ANYPS5_NO_SHADER_CACHE", "1");
 #else

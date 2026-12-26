@@ -544,6 +544,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -1836,9 +1837,15 @@ int DoSigVerInitialize(LibreSsl3::DigestContext* ctx, LibreSsl3PkeyContext** pct
     if (verify) {
         if (method->digestVerification)
             NotImplemented_nid_no_patch("EVP_DigestVerifyInit with a digestverify method");
-        if (createdGuard.created && !method->verification)
-            NotImplemented_nid_no_patch("EVP_DigestVerifyInit creating a context for a key type that cannot verify");
-        if (EVP_PKEY_verify_init_nid_postfix(keyContext) <= 0) return 0;
+        if (EVP_PKEY_verify_init_nid_postfix(keyContext) <= 0) {
+            if (createdGuard.created) {
+                void* const rawKeyContext = keyContext;
+                ctxWrite.WriteAtOrReject(offsetof(LibreSsl3::DigestContext, keyContext), &rawKeyContext,
+                    sizeof(rawKeyContext), std::string(function) + " with an unwritable digest context");
+                createdGuard.created = nullptr;
+            }
+            return 0;
+        }
     } else if (method->signatureContextInitialize) {
         if (method->signatureContextInitialize(keyContext, ctx) <= 0) return 0;
         SetOperation(keyContext, LibreSsl3PkeyOperationSignContext, function);
@@ -2172,6 +2179,7 @@ const LibreSsl3PkeyMethod* FindNativePkeyMethod_nid_no_patch(std::int32_t keyTyp
     if (keyType == LibreSsl3PkeyRsaPss) return &RsaPssMethod;
     if (keyType == LibreSsl3PkeyEc) return &EcMethod;
     if (keyType == LibreSsl3PkeyHkdf) return HkdfPkeyMethod_nid_no_patch();
+    if (keyType == LibreSsl3PkeyTls1Prf) return Tls1PrfPkeyMethod_nid_no_patch();
     if (keyType == LibreSsl3PkeyHmac) return &HmacMethod;
     return nullptr;
 }
@@ -2193,12 +2201,10 @@ constexpr std::int32_t PkeyCmac = 894;
 constexpr std::int32_t PkeyDh = 28;
 constexpr std::int32_t PkeyDsa = 116;
 constexpr std::int32_t PkeyEd25519 = 952;
-constexpr std::int32_t PkeyTls1Prf = 1055;
 constexpr std::int32_t PkeyX25519 = 950;
 
 bool IsLibreSslOnlyPkeyMethod(int keyType) {
-    for (const auto supported : {PkeyCmac, PkeyDh, PkeyDsa, PkeyEd25519, PkeyTls1Prf,
-             PkeyX25519}) {
+    for (const auto supported : {PkeyCmac, PkeyDh, PkeyDsa, PkeyEd25519, PkeyX25519}) {
         if (keyType == supported) return true;
     }
     return false;

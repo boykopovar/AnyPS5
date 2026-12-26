@@ -461,6 +461,46 @@ void TestDestinationTurningReadOnlyLeaksNothing() {
     Require(live.empty());
 }
 
+void TestGetFormatParameter() {
+    constexpr auto lookup = &_ZN6webrtc18GetFormatParameterERKNS_14SdpAudioFormatENSt8__sce_v217basic_string_viewIcNS3_11char_traitsIcEEEE_nid_postfix;
+    WebRtcSdpAudioFormat format;
+    InitEmptyFormat(format, "opus", 48000, 2);
+    AttachSampleTree(format);
+    auto* const empty = MakeNode(std::string_view("bin\0key", 7), "", true);
+    auto* const first = format.parameters.beginNode;
+    first->links.left = empty;
+    empty->links.parent = first;
+    format.parameters.beginNode = empty;
+    ++format.parameters.size;
+
+    WebRtcOptionalString output{};
+    Require(lookup(&output, &format, "minptime", 8) == &output);
+    Require(output.engaged == 1 && ReadGuestString(output.value) == "10");
+    Require(lookup(&output, &format, "bin\0key", 7)->engaged == 1 && output.value.size == 0);
+    Require(lookup(&output, &format, "bin", 3)->engaged == 0);
+    Require(lookup(&output, &format, nullptr, 0)->engaged == 0);
+
+    const std::string_view key = "very-long-parameter-name-key";
+    const auto liveBeforeFailure = live;
+    bool threw = false;
+    failAfterAllocations = allocationCounter;
+    try {
+        lookup(&output, &format, key.data(), key.size());
+    } catch (const std::bad_alloc&) {
+        threw = true;
+    }
+    failAfterAllocations = static_cast<std::size_t>(-1);
+    Require(threw && !output.engaged && live == liveBeforeFailure);
+
+    Require(lookup(&output, &format, key.data(), key.size())->engaged == 1);
+    auto* const source = format.parameters.root->links.right->links.right;
+    Require(output.value.pointer != source->value.pointer && live.size() == liveBeforeFailure.size() + 1);
+    source->value.pointer[0] = 'y';
+    _ZN6webrtc14SdpAudioFormatD1Ev_nid_postfix(&format);
+    Require(ReadGuestString(output.value) == std::string(4200, 'x'));
+    GuestStringStorage::Deallocate(output.value.pointer, output.value.capacity + 1);
+    Require(live.empty());
+}
 }
 
 int main() {
@@ -476,6 +516,7 @@ int main() {
     TestInvalidGuestInputs();
     TestMoveWithReadOnlyRootThrows();
     TestDestinationTurningReadOnlyLeaksNothing();
+    TestGetFormatParameter();
     std::puts("libwebrtc SdpAudioFormat tests passed");
     return 0;
 }

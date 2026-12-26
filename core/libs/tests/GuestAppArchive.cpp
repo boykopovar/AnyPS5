@@ -39,6 +39,24 @@ bool GuardRefuses(const char* guestPath) {
     return false;
 }
 
+bool RealPathGives(const char* path, const char* expected, int error) {
+    char resolved[1024] = {};
+    errno = 0;
+    try {
+        const char* result = realpath_nid_postfix(path, resolved);
+        const int failure = errno;
+        if (result == nullptr) {
+            std::cerr << "realpath(" << path << ") failed with errno " << failure << " at " << resolved << '\n';
+            return failure == error && std::strcmp(resolved, expected) == 0;
+        }
+        std::cerr << "realpath(" << path << ") returned " << resolved << '\n';
+        return error == 0 && result == resolved && std::strcmp(resolved, expected) == 0;
+    } catch (const std::exception& thrown) {
+        std::cerr << "realpath(" << path << ") threw " << thrown.what() << '\n';
+        return false;
+    }
+}
+
 constexpr std::size_t BigSize = 200 * 1024 + 123;
 
 std::map<std::string, std::vector<char>> Contents() {
@@ -108,9 +126,6 @@ void Present(const std::filesystem::path& root) {
     Require(fopen_nid_postfix("/app0/Data/New.txt", "r+") == nullptr && errno == 2, "fopen for update of a missing file in an archived directory did not report ENOENT");
     errno = 0;
     Require(fopen_nid_postfix("/app0/Readme.TXT/New.txt", "w") == nullptr && errno == 20, "fopen creating a file under an archived file did not report ENOTDIR");
-    bool refused = false;
-    try { (void)fopen_nid_postfix("/app0/Data", "r"); } catch (const std::runtime_error& error) { refused = std::strstr(error.what(), "not implemented") != nullptr; }
-    Require(refused, "fopen of an archived directory did not throw");
     Require(access_nid_postfix("/app0/Data/Big.bin", 0) == 0 && access_nid_postfix("/app0/Data/Big.bin", 4) == 0, "access did not find an archived file");
     Require(access_nid_postfix("/app0/Data", 5) == 0, "access did not search an archived directory");
     errno = 0;
@@ -123,6 +138,31 @@ void Present(const std::filesystem::path& root) {
     }
     errno = 0;
     Require(access_nid_postfix("/app0/Data/Missing.bin", 0) == -1 && errno == 2, "access found a path missing everywhere");
+    Require(access_nid_postfix("/app0/Data/", 5) == 0, "access refused a trailing slash on an archived directory");
+    for (const auto* path : {"/app0/Data/Big.bin/", "/app0/data/BIG.BIN/child", "/app0/Data/Big.bin/a/b",
+                             "/app0/Data/Big.bin/.", "/app0/Data/Big.bin/../Sub"}) {
+        for (const int mode : {0, 1, 2, 4}) {
+            errno = 0;
+            const int result = access_nid_postfix(path, mode);
+            const int error = errno;
+            if (result != -1 || error != 20) std::cerr << "access(" << path << ", " << mode << ") returned " << result << ", errno " << error << '\n';
+            Require(result == -1 && error == 20, "access did not report ENOTDIR for an archived file used as a directory");
+        }
+    }
+    Require(RealPathGives("/app0/Data/Big.bin", "/app0/Data/Big.bin", 0), "realpath did not resolve an archived file");
+    Require(RealPathGives("/app0/Data/Sub/", "/app0/Data/Sub", 0), "realpath did not resolve an archived directory");
+    Require(RealPathGives("/app0/./Data//Unused/../Sub/Deep.txt", "/app0/Data/Sub/Deep.txt", 0), "realpath did not normalise a path through archived directories");
+    Require(RealPathGives("/app0/eboot.bin", "/app0/eboot.bin", 0), "realpath did not resolve a file on disk beside the archive");
+    Require(RealPathGives("/app0/Data/Missing.bin", "/app0/Data/Missing.bin", 2), "realpath did not report ENOENT for a path missing everywhere");
+    for (const auto* path : {"/app0/Data/Big.bin/", "/app0/Data/Big.bin/child", "/app0/Data/Big.bin/../Sub"})
+        Require(RealPathGives(path, "/app0/Data/Big.bin", 20), "realpath did not report ENOTDIR for an archived file used as a directory");
+    std::filesystem::create_directory(root / "app0" / "Readme.TXT");
+    { std::ofstream child(root / "app0" / "Readme.TXT" / "child"); child << "loose"; }
+    Require(access_nid_postfix("/app0/Readme.TXT/child", 0) == 0, "access ignored a loose directory shadowing an archived file");
+    errno = 0;
+    Require(access_nid_postfix("/app0/Readme.TXT/missing", 0) == -1 && errno == 2, "access treated a shadowed archive entry as a file prefix");
+    Require(access_nid_postfix("/app0/Readme.TXT/../Data/Sub/.", 0) == 0, "access refused dot components through a loose and an archived directory");
+    Require(RealPathGives("/app0/Readme.TXT/child", "/app0/Readme.TXT/child", 0), "realpath ignored a loose directory shadowing an archived file");
 
     bool rejected = false;
     std::vector<char> buffer(BigSize + 64, 0);
@@ -196,6 +236,20 @@ void Present(const std::filesystem::path& root) {
     rejected = false;
     try { (void)AppArchiveRead_nid_no_patch(data, 0, buffer.data(), 1); } catch (const std::invalid_argument&) { rejected = true; }
     Require(rejected, "a directory was read as a file");
+}
+
+void Names(const std::filesystem::path& root) {
+    const std::string privateUse = "\xEF\x80\xBA";
+    const std::map<std::string, std::uint64_t> sizes{{"a" + privateUse + "b.txt", 1}, {"c:d.txt", 2}, {"both" + privateUse + ".txt", 3}, {"both:.txt", 4}, {"plain.txt", 5}};
+    std::map<std::string, std::vector<char>> contents;
+    for (const auto& [name, size] : sizes) contents["Odd:/" + name] = std::vector<char>(size, 'x');
+    AppArchiveFixture::WriteArchive(root / "app0.zar", contents);
+    AppArchiveNode node{};
+    for (const std::string name : {"a" + privateUse + "b.txt", std::string("c:d.txt"), "both" + privateUse + ".txt", std::string("plain.txt")})
+        Require(Lookup(("/app0/Odd:/" + name).c_str(), node) && node.Size == sizes.at(name), ("the archive member " + name + " was not found").c_str());
+    std::map<std::string, std::uint64_t> listed;
+    for (const auto& entry : AppArchiveListDirectory_nid_no_patch(ResolveArchivedPath_nid_no_patch("/app0/Odd:"))) listed[entry.Name] = entry.Size;
+    Require(listed == sizes, "listing an archive directory changed a member's name or size");
 }
 
 void Absent() {
@@ -682,12 +736,13 @@ void UnwindBounds() {
 
 int main(int argc, char** argv) {
     if (argc != 2) {
-        std::cerr << "usage: guest_app_archive_tests present|absent|damaged|invalid\n";
+        std::cerr << "usage: guest_app_archive_tests present|names|absent|damaged|invalid\n";
         return 2;
     }
     const std::string mode = argv[1];
     const auto root = AppArchiveFixture::EnterFreshRoot("anyps5-app-archive");
     if (mode == "present") Present(root);
+    else if (mode == "names") Names(root);
     else if (mode == "absent") Absent();
     else if (mode == "damaged") Damaged(root);
     else if (mode == "invalid") Invalid(root);

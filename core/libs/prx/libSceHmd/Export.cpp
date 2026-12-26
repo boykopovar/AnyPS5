@@ -125,8 +125,9 @@ std::int32_t APS5_VABI sceHmdGetDeviceInformation(Hmd::DeviceInformation* info) 
     const int savedErrno = errno;
     if (!GuestCopyOut_nid_no_patch(info, &result, sizeof(result))) {
         errno = savedErrno;
-        return Hmd::ParameterNull;
+        GuestFault_nid_no_patch(__func__);
     }
+    errno = savedErrno;
     return 0;
 }
 
@@ -143,8 +144,9 @@ std::int32_t APS5_VABI sceHmdInternalGetDeviceStatus(Hmd::DeviceStatus* status) 
     const int savedErrno = errno;
     if (!GuestCopyOut_nid_no_patch(status, &deviceStatus, sizeof(deviceStatus))) {
         errno = savedErrno;
-        return Hmd::ParameterNull;
+        GuestFault_nid_no_patch(__func__);
     }
+    errno = savedErrno;
     return 0;
 }
 

@@ -126,12 +126,9 @@ void APS5_VABI ValueWriteJSON(const Value* self, StringBuilder& output) {
         }
         NKWebKit::WtfAbi::AppendCString(output, NKWebKit::WtfAbi::NumberToString(value.data.number).c_str());
         return;
-    case ValueType::String: {
-        NKWebKit::WtfAbi::AppendCharacter(output, '"');
-        EscapeString(output, value.data.string);
-        NKWebKit::WtfAbi::AppendCharacter(output, '"');
+    case ValueType::String:
+        NKWebKit::JsonAbi::AppendDoubleQuotedString_nid_no_patch(output, value.data.string);
         return;
-    }
     case ValueType::Object:
     case ValueType::Array:
         throw std::invalid_argument("JSON composite value requires its derived writeJSON implementation");
@@ -258,6 +255,12 @@ void DestroyValueVector(Vector<Ref<Value>>& vec) {
 }
 
 }  // namespace
+
+void NKWebKit::JsonAbi::AppendDoubleQuotedString_nid_no_patch(StringBuilder& builder, const StringImpl* string) {
+    NKWebKit::WtfAbi::AppendCharacter(builder, '"');
+    EscapeString(builder, string);
+    NKWebKit::WtfAbi::AppendCharacter(builder, '"');
+}
 
 void APS5_VABI _ZN3WTF8JSONImpl5ValueC1Ev(Value* self) {
     InitValue(self, ValueType::Null);

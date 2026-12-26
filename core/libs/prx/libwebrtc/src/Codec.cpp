@@ -1,6 +1,17 @@
 // https://webrtc.googlesource.com/src/+/8d78f5de6c27b2c793039989ea381f1428fb0100/media/base/codec.cc
+// https://webrtc.googlesource.com/src/+/8d78f5de6c27b2c793039989ea381f1428fb0100/modules/audio_coding/codecs/opus/audio_coder_opus_common.cc
 /*
  *  Copyright (c) 2004 The WebRTC project authors. All Rights Reserved.
+ *
+ *  Use of this source code is governed by a BSD-style license
+ *  that can be found in the LICENSE file in the root of the source
+ *  tree. An additional intellectual property rights grant can be found
+ *  in the file PATENTS.  All contributing project authors may
+ *  be found in the AUTHORS file in the root of the source tree.
+ */
+
+/*
+ *  Copyright (c) 2019 The WebRTC project authors. All Rights Reserved.
  *
  *  Use of this source code is governed by a BSD-style license
  *  that can be found in the LICENSE file in the root of the source
@@ -164,6 +175,28 @@ std::size_t ValidateFeedback(const WebRtcFeedbackParamVector& params, const char
         ValidateString(entry.param, message);
     }
     return count;
+}
+
+std::string ReadGuestStringView(const char* data, std::size_t size, const char* message) {
+    if (size == 0)
+        return {};
+    if (!data)
+        throw std::invalid_argument(message);
+    const auto address = reinterpret_cast<std::uintptr_t>(data);
+    if (size - 1 > std::numeric_limits<std::uintptr_t>::max() - address)
+        throw std::invalid_argument(message);
+    std::string result;
+    std::array<char, 4096> scratch{};
+    const char* cursor = data;
+    std::size_t remaining = size;
+    while (remaining > 0) {
+        const std::size_t chunk = std::min(remaining, scratch.size());
+        CopyInChecked(scratch.data(), cursor, chunk, message);
+        result.append(scratch.data(), chunk);
+        cursor += chunk;
+        remaining -= chunk;
+    }
+    return result;
 }
 
 std::string ReadText(const WebRtcGuestString& string, const char* message) {
@@ -339,6 +372,46 @@ bool APS5_VABI _ZNK7cricket5Codec8GetParamERKNSt8__sce_v212basic_stringIcNS1_11c
         return true;
     AssignString(out, ReadText(node->value, message), message);
     return true;
+}
+
+WebRtcOptionalString* APS5_VABI _ZN6webrtc18GetFormatParameterERKNS_14SdpAudioFormatENSt8__sce_v217basic_string_viewIcNS3_11char_traitsIcEEEE_nid_postfix(
+    WebRtcOptionalString* result,
+    const WebRtcSdpAudioFormat* format,
+    const char* nameData,
+    std::size_t nameSize) {
+    constexpr const char* message = "GetFormatParameter requires valid arguments";
+    RequireWritable(result, sizeof(*result), message);
+    WebRtcSdpAudioFormat formatSnapshot{};
+    CopyInChecked(&formatSnapshot, format, sizeof(formatSnapshot), message);
+    const std::string key = ReadGuestStringView(nameData, nameSize, message);
+
+    const auto* formatParameters = reinterpret_cast<const WebRtcStringMap*>(
+        reinterpret_cast<std::uintptr_t>(format) + offsetof(WebRtcSdpAudioFormat, parameters));
+    const auto* endNode = reinterpret_cast<const WebRtcStringMapNode*>(
+        reinterpret_cast<std::uintptr_t>(formatParameters) + offsetof(WebRtcStringMap, root));
+    WebRtcGuestString matchedValue{};
+    bool found = false;
+    VisitMapNodes(formatSnapshot.parameters, endNode, message, [&](const WebRtcStringMapNode*, const WebRtcStringMapNode& node, std::size_t, bool) {
+        if (!found && ReadText(node.key, message) == key) {
+            matchedValue = node.value;
+            found = true;
+        }
+    });
+
+    WebRtcOptionalString output{};
+    if (!found) {
+        CopyOutChecked(result, &output, sizeof(output), message);
+        return result;
+    }
+
+    StringGuard valueGuard;
+    CopyString(matchedValue, valueGuard.value, message);
+    valueGuard.active = true;
+    output.value = valueGuard.value;
+    output.engaged = 1;
+    CopyOutChecked(result, &output, sizeof(output), message);
+    valueGuard.active = false;
+    return result;
 }
 
 }

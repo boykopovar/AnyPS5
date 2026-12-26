@@ -25,6 +25,10 @@ static_assert(offsetof(PadVrControllerData, orientation) == 44);
 static_assert(offsetof(PadVrControllerData, connected) == 64);
 static_assert(offsetof(PadVrControllerData, timestamp) == 72);
 
+static_assert(sizeof(PadVrControllerDeviceInformation) == 0x20);
+static_assert(offsetof(PadVrControllerDeviceInformation, connectedCount) == 6);
+static_assert(offsetof(PadVrControllerDeviceInformation, connected) == 7);
+
 static_assert(sizeof(PadVirtualTriggerInternalState) == 12);
 static_assert(offsetof(PadVirtualTriggerInternalState, mode) == 8);
 static_assert(offsetof(PadVirtualTriggerInternalState, flags) == 9);
@@ -100,12 +104,6 @@ void WriteDefaultData(PadData* data) {
     data->left_stick_x = data->left_stick_y = data->right_stick_x = data->right_stick_y = 0x80;
     data->orientation_w = 1.0f;
     data->acceleration_y = 1.0f;
-}
-
-PadData SpecialData() {
-    PadData data;
-    WriteDefaultData(&data);
-    return data;
 }
 
 bool SystemRemote(int userId, int type) {
@@ -213,13 +211,14 @@ int APS5_VABI scePadDeviceClassParseData(int handle, const PadData* data, PadDev
   const int savedErrno = errno;
   const bool copiedIn = GuestCopyIn_nid_no_patch(&connected, &data->connected, sizeof(connected));
   errno = savedErrno;
-  if (!copiedIn) return PAD_ERROR_INVALID_ARG;
+  if (!copiedIn) GuestFault_nid_no_patch(__func__);
   local.dataValid = connected;
  }
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(class_data, &local, sizeof(local));
  errno = savedErrno;
- return copied ? PAD_OK : PAD_ERROR_INVALID_ARG;
+ if (!copied) GuestFault_nid_no_patch(__func__);
+ return PAD_OK;
 }
 
 int APS5_VABI scePadGetControllerInformation(int handle, PadControllerInformation* info) {
@@ -442,10 +441,10 @@ int APS5_VABI scePadRead_nid_postfix(int handle, PadData* data, int num) {
  if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
  if (data == nullptr || num < 1 || num > 64) return PAD_ERROR_INVALID_ARG;
  if (!KnownHandle(handle) && !RemoteHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
- std::array<PadData, 64> localData{};
+ std::array<PadData, 64> localData;
  int count = 1;
- if (RemoteHandle(handle)) localData[0] = PadData{};
- else if (SpecialHandle(handle)) localData[0] = SpecialData();
+ if (RemoteHandle(handle)) std::memset(&localData[0], 0, sizeof(PadData));
+ else if (SpecialHandle(handle)) WriteDefaultData(&localData[0]);
  else count = Pad::Read(localData.data(), num, PortOf(handle));
  if (count <= 0) return count;
  const int savedErrno = errno;
@@ -468,7 +467,9 @@ int APS5_VABI scePadReadState(int handle, PadData* data) {
  if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
  if (!KnownHandle(handle) && !RemoteHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
 
- localData = RemoteHandle(handle) ? PadData{} : SpecialHandle(handle) ? SpecialData() : Pad::ReadState(PortOf(handle));
+ if (RemoteHandle(handle)) std::memset(&localData, 0, sizeof(localData));
+ else if (SpecialHandle(handle)) WriteDefaultData(&localData);
+ else Pad::ReadState(PortOf(handle), localData);
  const int savedErrno2 = errno;
  if (!GuestCopyOut_nid_no_patch(data, &localData, sizeof(localData))) {
   errno = savedErrno2;
@@ -514,7 +515,7 @@ int APS5_VABI scePadSetLightBar(int handle, const PadLightBarParam* param) {
  const int savedErrno = errno;
  const bool copied = GuestCopyIn_nid_no_patch(&local, param, sizeof(local));
  errno = savedErrno;
- if (!copied) return PAD_ERROR_INVALID_ARG;
+ if (!copied) GuestFault_nid_no_patch(__func__);
  Pad::SetLightBar(PortOf(handle), true, local.r, local.g, local.b);
  return PAD_OK;
 }
@@ -567,7 +568,7 @@ int APS5_VABI scePadSetVibration(int handle, const PadVibrationParam* param) {
  const int savedErrno = errno;
  const bool copied = GuestCopyIn_nid_no_patch(&local, param, sizeof(local));
  errno = savedErrno;
- if (!copied) return PAD_ERROR_INVALID_ARG;
+ if (!copied) GuestFault_nid_no_patch(__func__);
  Pad::SetVibration(PortOf(handle), local.large_motor, local.small_motor);
  return PAD_OK;
 }
@@ -607,7 +608,7 @@ int APS5_VABI scePadSetVolumeGain(int handle, const PadVolumeGain* gain) {
  const int savedErrno = errno;
  const bool copied = GuestCopyIn_nid_no_patch(&local, gain, sizeof(local));
  errno = savedErrno;
- if (!copied) return PAD_ERROR_INVALID_ARG;
+ if (!copied) GuestFault_nid_no_patch(__func__);
  Pad::SetVolumeGain(PortOf(handle), local.speakerVolume, local.headsetVolume, local.micGain);
  return PAD_OK;
 }
@@ -618,8 +619,15 @@ int APS5_VABI scePadSetVibrationTriggerEffectWeakWhileEmbeddedMicInUse(bool enab
 }
 
 int APS5_VABI scePadVrControllerGetDeviceInformation(std::int32_t handle, PadVrControllerDeviceInformation* info) {
- NotImplemented_nid_no_patch(__func__);
- return 0;
+ if (info == nullptr) return PAD_ERROR_INVALID_ARG;
+ if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
+ if (!KnownHandle(handle) && !RemoteHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
+ if (DeviceOf(handle) == PAD_OK) NotImplemented_nid_no_patch("scePadVrControllerGetDeviceInformation: a handle whose controller is connected");
+ const PadVrControllerDeviceInformation disconnected{};
+ const int savedErrno = errno;
+ const bool copied = GuestCopyOut_nid_no_patch(info, &disconnected, sizeof(disconnected));
+ errno = savedErrno;
+ return copied ? PAD_OK : PAD_ERROR_INVALID_ARG;
 }
 
 int APS5_VABI scePadVrControllerRead(std::int32_t handle, PadVrControllerData* data, std::int32_t count) {
@@ -773,15 +781,17 @@ int APS5_VABI scePadGetDataInternal(std::uint8_t port, PadData* data) {
 
     PadData localData;
     try {
-        localData = Pad::ReadState(port);
+        Pad::ReadState(port, localData);
     } catch (const std::invalid_argument&) {
-        const PadData empty{};
+        PadData empty;
+        std::memset(&empty, 0, sizeof(empty));
         const int copyErrno = errno;
         GuestCopyOut_nid_no_patch(data, &empty, sizeof(empty));
         errno = copyErrno;
         return PAD_ERROR_INVALID_ARG;
     } catch (const std::exception&) {
-        const PadData empty{};
+        PadData empty;
+        std::memset(&empty, 0, sizeof(empty));
         const int copyErrno = errno;
         GuestCopyOut_nid_no_patch(data, &empty, sizeof(empty));
         errno = copyErrno;
@@ -907,7 +917,7 @@ int APS5_VABI scePadSetVibrationForce(std::int32_t handle, const PadVibrationPar
     const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(&local, param, sizeof(local));
     errno = savedErrno;
-    if (!copied) return PAD_ERROR_INVALID_ARG;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     Pad::SetVibration(port, local.large_motor, local.small_motor);
     return PAD_OK;
 }
