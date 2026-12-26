@@ -736,6 +736,14 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             if (!registrationModules) plan.specialization.push_back({PipelineSpecialization::VolumeGatherBase + index, compareStates[index]});
             continue;
         }
+        if (info.images[index].depthCompare && info.images[index].dimension == RdnaImageDimension::Dim3D) {
+            compareStates[index] = ResourceMaterializer::VolumeCompareState(info, snapshot, index);
+            if (!registrationModules) {
+                plan.specialization.push_back({PipelineSpecialization::VolumeGatherBase + index, compareStates[index]});
+                plan.specialization.push_back({PipelineSpecialization::CompareReferenceFormatBase + index, (snapshot.images.at(index).dwords[1] >> 20u) & 0x1ffu});
+            }
+            continue;
+        }
         if (!info.images[index].depthCompare && !convertedSample) continue;
         const auto compare = compareStates[index] = ResourceMaterializer::EmulatedCompareState(info, snapshot, index);
         if (!registrationModules) plan.specialization.push_back({PipelineSpecialization::CompareReferenceFormatBase + index, (snapshot.images.at(index).dwords[1] >> 20u) & 0x1ffu});
