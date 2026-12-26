@@ -2380,7 +2380,7 @@ DrawPlan planDraw(const Context& context, const State& state, const Pm4::DrawPar
     ValidateLeadingSamples(state, shaders);
     if (state.depthAnchorSamples != 0) {
         const auto* recorder = Recorder::Active();
-        Require(recorder == nullptr || !recorder->CountingSamples(), "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws while occlusion queries count samples: the draw would count at the rasterizer's sample count instead of the depth target's");
+        Require(recorder == nullptr || !recorder->CountsDraw(state.countsSamples), "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws while occlusion queries count samples: the draw would count at the rasterizer's sample count instead of the depth target's");
         if (const auto refusal = DepthAnchorRefusal(context, state); !refusal.empty()) throw std::runtime_error("AGC graphics: a depth target with fewer samples than the rasterizer is unsupported for color-writing draws on a device that cannot expand the depth target's samples (" + refusal + ")");
     }
     timer.phase(PhaseValidate);
@@ -2645,7 +2645,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
     const auto requireCompatibleSampleCounting = [&] {
         if (!partialWriteWithLateKill && !sampleMaskAfterEarlyTests) return;
         const auto* recorder = Recorder::Active();
-        if (recorder == nullptr || !recorder->CountingSamples()) return;
+        if (recorder == nullptr || !recorder->CountsDraw(state.countsSamples)) return;
         Require(!partialWriteWithLateKill, "a partial write of a packed color target merges inside the pixel shader after early depth and stencil tests, which a shader that kills pixels under late tests cannot use while occlusion queries count samples: the early tests would count the pixels it kills");
         Require(!sampleMaskAfterEarlyTests, "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported while occlusion queries count samples: the early tests would count the masked pixels");
     };
@@ -3415,7 +3415,7 @@ struct DrawNotes {
 
 void recordDrawCommands(const Context& context, VkCommandBuffer commands, const State& state, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, VkBuffer argumentBuffer, VkDeviceSize argumentOffset, const DrawTraceContext* trace, std::uint32_t& subdraw, std::optional<std::uint32_t> pieceFirstIndex = std::nullopt, DrawNotes* notes = nullptr) {
     if (notes != nullptr) notes->sampled = true;
-    else if (context.recorder != nullptr) context.recorder->NoteSampledDraw(commands);
+    else if (context.recorder != nullptr) context.recorder->NoteSampledDraw(commands, state.countsSamples);
     if (!recordDrawCommandsImpl(context, commands, state, draw, inputs, indirect, argumentBuffer, argumentOffset, trace, subdraw, pieceFirstIndex)) return;
     if (notes != nullptr) notes->guestWork = true;
     else NoteGuestWorkIn(context, commands);
@@ -4237,7 +4237,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         if (result.error != nullptr) std::rethrow_exception(result.error);
         if (!continued) recordPassOpen(recording, true);
         try {
-            if (notes.sampled) recorder->NoteSampledDraw(recording.Commands());
+            if (notes.sampled) recorder->NoteSampledDraw(recording.Commands(), state.countsSamples);
             recorder->ExecuteSecondary(result.commands, std::move(result.release));
         } catch (...) {
             if (!continued) EndRenderPass(context, recording.Commands());

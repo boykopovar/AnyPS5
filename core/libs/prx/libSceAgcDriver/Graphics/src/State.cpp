@@ -2147,6 +2147,9 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     }
     result.quadSampleMask = decodeQuadSampleMask(cx, result.samples);
     result.pixelEarlyZ = !PixelProgramSkipped(queue) && PixelEarlyZ(read(cx, 0x203));
+    if (const auto countControl = find(cx, 0x001); countControl != cx.end()) {
+        result.countsSamples = (countControl->second & 1u) == 0u && (countControl->second & 0xf00u) != 0u;
+    }
     result.pixelKill = !PixelProgramSkipped(queue) && (read(cx, 0x203) & 0x40u) != 0;
     result.viewportExports = read(cx, 0x207) & ViewportIndexExport;
     if ((read(cx, 0x207) & LayerExports & ~result.layerExports & ~result.viewportExports & ~(1u << 21u)) != 0) {
@@ -2536,7 +2539,7 @@ std::uint32_t LateTestMergeSplitTargets(const Registers& context, const State& s
         targets = 0xfu << (color.slot * 4u);
     }
     const auto* recorder = Recorder::Active();
-    return recorder != nullptr && recorder->CountingSamples() ? 0u : targets;
+    return recorder != nullptr && recorder->CountsDraw(state.countsSamples) ? 0u : targets;
 }
 
 bool DepthStencilTests(const State& state) {
