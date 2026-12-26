@@ -535,6 +535,7 @@ public:
     bool SubmittedWorkRunning() const;
     // Reaps that retired at least one batch so far (the [recorder] line's 'with work' count).
     static std::uint64_t ReapsWithWork();
+    static void DestroyThreadDeferred();
 
     // A store of `bytes` into a host import (a label, or a COPY_DATA/DMA_DATA/DUMP_CONST_RAM store
     // of up to 64 KiB; `address` is its guest address) recorded into the open batch: ordered

@@ -1211,7 +1211,7 @@ std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
         cache.sampledReclaimCharge = initialReserved;
     }
     const auto retentionHeadroom = (previousCredit != 0 || reclaimed != 0) ? context.bufferPool->IdleDeviceRetentionHeadroom(*heap) : 0;
-    cache.hostAdmissionBudget = limit(initialBudget, addBudgetBytes(initialReserved, std::min(previousCredit, retentionHeadroom)));
+    cache.hostAdmissionBudget = granted == 0 ? budget : limit(initialBudget, addBudgetBytes(initialReserved, std::min(previousCredit, retentionHeadroom)));
     const auto reducedCharge = initialReserved - std::min(initialReserved, reserved);
     const auto increasedGrant = granted - std::min(granted, initialBudget);
     const auto credit = reclaimed == 0 ? 0 : std::max(reclaimed, addBudgetBytes(reducedCharge, increasedGrant));
@@ -1242,6 +1242,11 @@ std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
     cache.budgetRead = now;
     cache.budget = budget;
     return budget;
+}
+
+bool hostAdmissionApplies(const Context& context, const TextureCache& cache, std::uint64_t budget) {
+    return budget > cache.hostAdmissionBudget && forcedCacheBudget() == 0 && context.memoryProperties2 != nullptr &&
+        context.device == cache.budgetDevice && context.physical == cache.budgetPhysical && largestDeviceLocalHeap(context.BudgetMemory()) == cache.budgetHeap;
 }
 
 // A snapshot over memory outside the write watch is compared with guest memory again only when this
@@ -1804,7 +1809,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         return record;
     };
     auto admissionBudget = budget;
-    if (budget > cache.hostAdmissionBudget && forcedCacheBudget() == 0 &&
+    if (hostAdmissionApplies(context, cache, budget) &&
         (!entry.bytes.empty() || (entry.accounted != 0 && (texture->AllocationHeap() != cache.budgetHeap || (source != nullptr && !source->Cached()))))) {
         admissionBudget = cache.hostAdmissionBudget;
     }
@@ -2625,6 +2630,13 @@ std::uint64_t SampledTextureCacheBudget(const Context& context) {
     return sampledBudget(context, cache);
 }
 
+std::uint64_t HostBackedAdmissionBudgetForTest(const Context& context) {
+    auto& cache = Textures();
+    std::lock_guard lock(cache.mutex);
+    const auto budget = sampledBudget(context, cache);
+    return hostAdmissionApplies(context, cache, budget) ? cache.hostAdmissionBudget : budget;
+}
+
 GuestTextureResource UnmappedArrayViewSlice(const GuestTextureResource& resource) {
     static const bool disabled = std::getenv("APS5_NO_UNMAPPED_VIEW_CLAMP") != nullptr;
     if (disabled || resource.depthOrLastArray <= resource.baseArray || resource.fmaskCmaskAddress != 0u) return resource;
@@ -2679,6 +2691,10 @@ std::shared_ptr<Texture> CachedTableTexture(const Context& context, std::span<co
     CompletePendingCpuWrites(context, resource.baseAddress, static_cast<std::size_t>(guestBytes));
     if (resource.dccAddress != 0) CompletePendingCpuWrites(context, resource.dccAddress, DccKeyBytes(guestBytes));
     return cachedTableTexture(context, words, resource, ViewComponents(resource), guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D);
+}
+
+bool PendingSourceServesSample(const Context& context, const StorageTexture& source, const GuestTextureResource& resource, std::uint64_t guestBytes, bool depthCompare) {
+    return pendingLookupSource(context, resource, guestBytes, depthCompare).source.get() == &source;
 }
 
 bool SampledTexturesShareEntry(std::span<const std::uint32_t> first, std::span<const std::uint32_t> second) {
@@ -9943,6 +9959,18 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
         if (snapshot.buffer != nullptr) recorder.KeepBytes(snapshot.buffer.get(), snapshot.buffer->Bytes().size());
     }
     return result;
+}
+
+void ShaderResources::RetainDrawBindings(Recorder& recorder, const std::shared_ptr<DrawBindings>& bindings, const DrawUse* use) const {
+    const auto serial = recorder.Device() == context.device ? recorder.OpenSerial() : std::numeric_limits<std::uint64_t>::max();
+    if (bda != nullptr) bda->NoteUse(serial);
+    if (use != nullptr && use->record != nullptr) use->record->NoteUse(serial);
+    if (bindings == nullptr) return;
+    recorder.Keep(bindings);
+    for (const auto& snapshot : bindings->snapshots) {
+        if (snapshot.buffer != nullptr) recorder.KeepBytes(snapshot.buffer.get(), snapshot.buffer->Bytes().size());
+        else if (snapshot.handle != VK_NULL_HANDLE) recorder.NotePendingRead(snapshot.address, snapshot.bytes, Recorder::ReadKind::DispatchElement);
+    }
 }
 
 namespace {

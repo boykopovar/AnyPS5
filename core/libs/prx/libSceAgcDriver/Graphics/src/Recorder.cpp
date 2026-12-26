@@ -2421,6 +2421,10 @@ std::uint64_t Recorder::ReapsWithWork() {
     return holdCounters.reapsWithWork;
 }
 
+void Recorder::DestroyThreadDeferred() {
+    DestroyDeferred(TakeDeferred(), false);
+}
+
 VkCommandBuffer Recorder::Commands(PassBreak closedBy, VkAccessFlags* coveredAccess, VkPipelineStageFlags* coveredStages) {
     ensureOpen();
     flushDeferredDispatch();

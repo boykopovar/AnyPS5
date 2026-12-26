@@ -21504,8 +21504,10 @@ void splitRepackTests(const Device& device, Recorder& recorder) {
         std::memcpy(source->Bytes().data() + word * 4u, &value, sizeof(value));
     }
     struct Variant { TextureRepack repack; std::uint32_t offset; std::uint32_t bytes; std::uint32_t expansion; };
-    constexpr std::array<Variant, 5> variants{{
+    constexpr std::array<Variant, 7> variants{{
         {TextureRepack::DepthStencilToFloat, 8u, words * 4u, 2u},
+        {TextureRepack::StencilDepthToFloat, 8u, words * 4u, 2u},
+        {TextureRepack::Stencil32Stride, 8u, words * 4u, 1u},
         {TextureRepack::Float10_11_11, 4u, words * 4u, 1u},
         {TextureRepack::Depth32Stride, 8u, words * 4u, 1u},
         {TextureRepack::Rotate1_5_5_5, 0u, words * 4u, 1u},

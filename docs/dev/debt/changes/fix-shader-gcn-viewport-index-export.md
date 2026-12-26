@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## change [Viewport index exports]
+
+- [Viewport index exports](../../../core/libs/prx/libSceAgcDriver/Graphics/src/State.cpp) (libSceAgcDriver) - with `PA_CL_VS_OUT_CNTL.USE_VTX_VIEWPORT_INDX` (bit 19), vertex and mesh draws select one of 16 viewports from bits 19:16 of the misc vector's z, or w's low 4 bits for PS4 (GCN) shaders, as Mesa packs it, given `multiViewport` with 16 viewports (and, for vertex draws, `VK_EXT_shader_viewport_index_layer`). A 4-bit index cannot leave the 16 viewports every such pipeline declares. Viewports 1 to 15 come from `PA_CL_VPORT_*_1..15` and `PA_SC_VPORT_SCISSOR_1..15`; a missing, non-finite or reserved-bit one draws nothing. Tessellation, rect-list and barycentric patch draws, and other devices, draw into viewport 0. Only `PA_SC_VPORT_ZMIN/ZMAX_0` is read, and a depth range outside [0, 1] throws on such a draw without `VK_EXT_depth_range_unrestricted`. Not measured on a console. Closes when: the other routings forward the index and each viewport's depth range is read.
