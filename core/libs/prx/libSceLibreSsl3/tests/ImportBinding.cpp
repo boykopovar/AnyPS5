@@ -13,6 +13,8 @@ static const SharedExport SharedExports[] = {
     {"RSA_new", "kADEz2eAE7c"},
     {"RSA_free", "5zpup0URQoc"},
     {"RSA_size", "UukOy6kz+VM"},
+    {"EVP_CIPHER_CTX_init", "t3HY010u9lI"},
+    {"EVP_MD_CTX_init", "nxCPeDBLP5U"},
     {"RSA_flags", "7Qe-v+V94Ic"},
     {"RSA_public_encrypt", "VcKj43HAQDk"},
     {"RSA_public_decrypt", "X-ncAvI14sg"},
