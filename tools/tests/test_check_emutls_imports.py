@@ -125,6 +125,22 @@ class PeModulesTests(unittest.TestCase):
             self.assertEqual(resolved, str(tool.resolve()))
 
 
+class StaleNoteTests(unittest.TestCase):
+    def test_names_only_modules_that_were_built(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("importer.prx", "clean.prx"):
+                (root / name).write_bytes(b"MZ")
+            output = io.StringIO()
+            with patch.object(check_emutls_imports, "ALLOWED", {"importer.prx", "clean.prx", "unbuilt.prx"}), \
+                    patch.object(check_emutls_imports, "find_objdump", return_value="objdump"), \
+                    patch.object(check_emutls_imports, "module_imports",
+                                 side_effect=lambda path, _: "libgcc_s_seh-1.dll" if path.name == "importer.prx" else None), \
+                    patch.object(check_emutls_imports.sys, "stdout", output):
+                self.assertEqual(check_emutls_imports.main([directory]), 0)
+            self.assertIn("no longer import __emutls_get_address: clean.prx\n", output.getvalue())
+
+
 def minimal_pe():
     dos = bytearray(0x80)
     dos[0:2] = b"MZ"

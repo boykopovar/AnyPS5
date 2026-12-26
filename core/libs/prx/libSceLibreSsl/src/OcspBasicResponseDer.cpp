@@ -1656,9 +1656,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
@@ -1689,10 +1691,9 @@ constexpr int ExplicitLengthMismatch = 119;
 constexpr int ExplicitTagNotConstructed = 120;
 constexpr int FieldMissing = 121;
 constexpr int BadObjectHeader = 102;
-constexpr int IllegalCharacters = 124;
-constexpr int InvalidUtf8String = 134;
 constexpr int MStringNotUniversal = 139;
 constexpr int MStringWrongTag = 140;
+constexpr int BufferLibrary = 7;
 constexpr int OcspLibrary = 39;
 constexpr int NotBasicResponse = 104;
 constexpr int NoResponseData = 108;
@@ -1716,6 +1717,7 @@ constexpr int BmpStringType = 30;
 constexpr int IA5StringType = 22;
 constexpr int GeneralizedTimeType = 24;
 constexpr int BitsLeftFlag = 0x08;
+constexpr std::size_t BufferGrowthLimit = 0x5ffffffc;
 
 constexpr unsigned Optional = 0x01;
 constexpr unsigned SetOf = 0x02;
@@ -1822,6 +1824,12 @@ struct EdiPartyName {
     Asn1String* partyName;
 };
 
+struct Buffer {
+    std::size_t length;
+    unsigned char* data;
+    std::size_t capacity;
+};
+
 static_assert(sizeof(Asn1Type) == 16 && offsetof(Asn1Type, value) == 8);
 static_assert(sizeof(CertId) == 32 && offsetof(CertId, serialNumber) == 24);
 static_assert(sizeof(Algorithm) == 16 && offsetof(Algorithm, parameter) == 8);
@@ -1831,6 +1839,7 @@ static_assert(sizeof(LibreSslOcspSingleResponse) == 40 && sizeof(LibreSslOcspRes
 static_assert(sizeof(LibreSslOcspResponderId) == 16 && sizeof(LibreSslOcspBasicResponse) == 32);
 static_assert(sizeof(LibreSslOcspCrlId) == 24 && offsetof(LibreSslOcspCrlId, crlTime) == 16);
 static_assert(sizeof(OtherName) == 16 && sizeof(EdiPartyName) == 16);
+static_assert(sizeof(Buffer) == 24 && offsetof(Buffer, capacity) == 16);
 static_assert(sizeof(LibreSslGeneralName) == 16 && offsetof(LibreSslGeneralName, value) == 8);
 static_assert(sizeof(LibreSslX509NameEntry) == 24 && offsetof(LibreSslX509NameEntry, set) == 16);
 static_assert(sizeof(LibreSslX509Name) == 40 && offsetof(LibreSslX509Name, canonEnclen) == 32);
@@ -1879,7 +1888,6 @@ extern const Item PrintableItem;
 extern const Item NameEntryItem;
 extern const Item NameEntriesItem;
 extern const Item NameInternalItem;
-extern const Item DirectoryNameItem;
 extern const Item OtherNameItem;
 extern const Item EdiPartyNameItem;
 extern const Item GeneralNameItem;
@@ -1996,7 +2004,7 @@ constexpr Template GeneralNameTemplates[] {
     {ImplicitTag | Context, 1, offsetof(LibreSslGeneralName, value), &IA5StringItem},
     {ImplicitTag | Context, 2, offsetof(LibreSslGeneralName, value), &IA5StringItem},
     {ImplicitTag | Context, 3, offsetof(LibreSslGeneralName, value), &SequenceItem},
-    {ExplicitTag | Context, 4, offsetof(LibreSslGeneralName, value), &DirectoryNameItem},
+    {ExplicitTag | Context, 4, offsetof(LibreSslGeneralName, value), &NameItem},
     {ImplicitTag | Context, 5, offsetof(LibreSslGeneralName, value), &EdiPartyNameItem},
     {ImplicitTag | Context, 6, offsetof(LibreSslGeneralName, value), &IA5StringItem},
     {ImplicitTag | Context, 7, offsetof(LibreSslGeneralName, value), &OctetStringItem},
@@ -2130,7 +2138,7 @@ constexpr Template ProxyCertInfoTemplates[] {
 };
 
 constexpr Template ServiceLocatorTemplates[] {
-    {0, 0, offsetof(LibreSslServiceLocator, issuer), &DirectoryNameItem},
+    {0, 0, offsetof(LibreSslServiceLocator, issuer), &NameItem},
     {SequenceOf | Optional, 0, offsetof(LibreSslServiceLocator, locator), &AccessDescriptionItem},
 };
 
@@ -2168,7 +2176,6 @@ constexpr Item PrintableItem {Kind::MString, PrintableMask, nullptr, 0, 0, "ASN1
 constexpr Item NameEntryItem {Kind::Sequence, SequenceType, NameEntryTemplates, Count(NameEntryTemplates), sizeof(LibreSslX509NameEntry), "X509_NAME_ENTRY"};
 constexpr Item NameEntriesItem {Kind::Template, Undefined, &NameEntriesTemplate, 0, 0, "X509_NAME_ENTRIES"};
 constexpr Item NameInternalItem {Kind::Template, Undefined, &NameInternalTemplate, 0, 0, "X509_NAME_INTERNAL"};
-constexpr Item DirectoryNameItem {Kind::Extern, 0, nullptr, 0, 0, "X509_NAME"};
 constexpr Item OtherNameItem {Kind::Sequence, SequenceType, OtherNameTemplates, Count(OtherNameTemplates), sizeof(OtherName), "OTHERNAME"};
 constexpr Item EdiPartyNameItem {Kind::Sequence, SequenceType, EdiPartyNameTemplates, Count(EdiPartyNameTemplates), sizeof(EdiPartyName), "EDIPARTYNAME"};
 constexpr Item GeneralNameItem {Kind::Choice, 0, GeneralNameTemplates, Count(GeneralNameTemplates), sizeof(LibreSslGeneralName), "GENERAL_NAME"};
@@ -2308,7 +2315,7 @@ void ItemFree(void** value, const Item& item) {
         TemplateFree(value, *item.templates);
         break;
     case Kind::Extern:
-        if (&item == &NameItem || &item == &DirectoryNameItem) LibreSslX509NameFree_nid_no_patch(*value);
+        if (&item == &NameItem) LibreSslX509NameFree_nid_no_patch(*value);
         else NotImplemented_nid_no_patch("OCSP_BASICRESP_free: X509_free of an embedded certificate");
         *value = nullptr;
         break;
@@ -2329,6 +2336,28 @@ void ItemFree(void** value, const Item& item) {
         break;
     }
 }
+
+struct StackFree {
+    void operator()(LibreSslStack* stack) const { FreeStack(stack); }
+};
+
+struct NameFree {
+    void operator()(LibreSslX509Name* name) const { LibreSslX509NameFree_nid_no_patch(name); }
+};
+
+class DecodedItem {
+public:
+    explicit DecodedItem(const Item& item) : item(item) {}
+    ~DecodedItem() { Reset(); }
+    DecodedItem(const DecodedItem&) = delete;
+    DecodedItem& operator=(const DecodedItem&) = delete;
+    void** Slot() { return &value; }
+    void Reset() { ItemFree(&value, item); }
+    void* Release() { return std::exchange(value, nullptr); }
+private:
+    void* value = nullptr;
+    const Item& item;
+};
 
 bool ItemNew(void** value, const Item& item);
 
@@ -2380,14 +2409,16 @@ bool PrimitiveNew(void** value, const Item& item) {
 }
 
 bool NameNew(void** value) {
-    auto* name = static_cast<LibreSslX509Name*>(malloc_nid_postfix(sizeof(LibreSslX509Name)));
-    LibreSslStack* entries = name ? LibreSslStackNew_nid_no_patch() : nullptr;
-    if (!entries) {
-        free_nid_postfix(name);
+    GuestOwned<LibreSslX509Name> name(static_cast<LibreSslX509Name*>(malloc_nid_postfix(sizeof(LibreSslX509Name))));
+    std::unique_ptr<LibreSslStack, StackFree> entries(name ? LibreSslStackNew_nid_no_patch() : nullptr);
+    if (!entries) return Fail(MallocFailure);
+    void* bytes = calloc_nid_postfix(1, sizeof(Buffer));
+    if (!bytes) {
+        LibreSslPutError_nid_no_patch(BufferLibrary, 0xfff, MallocFailure);
         return Fail(MallocFailure);
     }
-    *name = {entries, 1, nullptr, nullptr, 0};
-    *value = name;
+    *name = {entries.release(), 1, bytes, nullptr, 0};
+    *value = name.release();
     return true;
 }
 
@@ -2403,8 +2434,8 @@ bool ItemNew(void** value, const Item& item) {
     case Kind::Template:
         return TemplateNew(value, *item.templates) || Fail(MallocFailure);
     case Kind::Extern:
-        if (&item == &DirectoryNameItem) return NameNew(value) || Fail(MallocFailure);
-        NotImplemented_nid_no_patch("OCSP_response_get1_basic: new X509 or X509_NAME");
+        if (&item == &NameItem) return NameNew(value) || Fail(MallocFailure);
+        NotImplemented_nid_no_patch("OCSP_response_get1_basic: new X509");
     case Kind::Choice:
         if (!(*value = calloc_nid_postfix(1, item.size))) return Fail(MallocFailure);
         Selector(value) = -1;
@@ -2441,10 +2472,9 @@ bool FindEnd(const unsigned char*& in, std::int64_t length) {
 
 bool DecodeBitString(Asn1String*& slot, const unsigned char* content, std::int64_t length) {
     if (length < 1) return Fail(StringTooShort);
-    Asn1String* target = slot;
-    if (!target) {
-        if (!(target = NewString(BitStringType))) return Fail(MallocFailure);
-    }
+    GuestOwned<Asn1String> created(slot ? nullptr : NewString(BitStringType));
+    Asn1String* const target = slot ? slot : created.get();
+    if (!target) return Fail(MallocFailure);
     const int unused = content[0];
     if (length > 1 && unused >= 32) NotImplemented_nid_no_patch("OCSP_response_get1_basic: BIT STRING with 32 or more unused bits");
     target->flags &= ~std::int64_t {BitsLeftFlag | 0x07};
@@ -2452,11 +2482,7 @@ bool DecodeBitString(Asn1String*& slot, const unsigned char* content, std::int64
     unsigned char* data = nullptr;
     if (length-- > 1) {
         data = static_cast<unsigned char*>(malloc_nid_postfix(static_cast<std::size_t>(length)));
-        if (!data) {
-            Fail(MallocFailure);
-            if (target != slot) LibreSslAsn1StringFree_nid_no_patch(target);
-            return false;
-        }
+        if (!data) return Fail(MallocFailure);
         std::memcpy(data, content + 1, static_cast<std::size_t>(length));
         data[length - 1] &= static_cast<unsigned char>(0xff << unused);
     }
@@ -2464,6 +2490,7 @@ bool DecodeBitString(Asn1String*& slot, const unsigned char* content, std::int64
     free_nid_postfix(target->data);
     target->data = data;
     target->type = BitStringType;
+    created.release();
     slot = target;
     return true;
 }
@@ -2477,7 +2504,7 @@ void TypeSet(Asn1Type* type, int utype) {
     type->value = nullptr;
 }
 
-bool ContentToValue(void** value, const unsigned char* content, std::int64_t length, int utype, unsigned char*& collected, const Item& item) {
+bool ContentToValue(void** value, const unsigned char* content, std::int64_t length, int utype, GuestOwned<unsigned char>& collected, const Item& item) {
     Asn1Type* type = nullptr;
     void** outer = nullptr;
     if (item.utype == Any) {
@@ -2485,8 +2512,6 @@ bool ContentToValue(void** value, const unsigned char* content, std::int64_t len
             type = static_cast<Asn1Type*>(malloc_nid_postfix(sizeof(Asn1Type)));
             if (!type) {
                 Fail(MallocFailure);
-                free_nid_postfix(collected);
-                collected = nullptr;
                 return false;
             }
             *type = {Undefined, nullptr};
@@ -2533,7 +2558,6 @@ bool ContentToValue(void** value, const unsigned char* content, std::int64_t len
             Fail(UniversalStringIsWrongLength);
         } else {
             decoded = DecodeOctetString(*reinterpret_cast<Asn1String**>(value), content, length, collected, utype);
-            collected = nullptr;
         }
         break;
     }
@@ -2579,7 +2603,7 @@ int PrimitiveDecode(void** value, const unsigned char*& in, std::int64_t availab
     if (!result) return Error(NestedAsn1Error);
     if (result == -1) return -1;
     std::vector<unsigned char> buffer;
-    unsigned char* collected = nullptr;
+    GuestOwned<unsigned char> collected;
     const unsigned char* content = p;
     std::int64_t length = header.length;
     if (utype == SequenceType || utype == SetType || utype == Other) {
@@ -2597,19 +2621,17 @@ int PrimitiveDecode(void** value, const unsigned char*& in, std::int64_t availab
         length = static_cast<std::int64_t>(buffer.size());
         content = buffer.data();
         if (UsesCollectedBuffer(utype)) {
-            collected = static_cast<unsigned char*>(malloc_nid_postfix(buffer.size() + 1));
+            collected.reset(static_cast<unsigned char*>(malloc_nid_postfix(buffer.size() + 1)));
             if (!collected) return Error(MallocFailure);
-            if (!buffer.empty()) std::memcpy(collected, buffer.data(), buffer.size());
-            collected[buffer.size()] = 0;
-            content = collected;
+            if (!buffer.empty()) std::memcpy(collected.get(), buffer.data(), buffer.size());
+            collected.get()[buffer.size()] = 0;
+            content = collected.get();
         }
     } else {
         p += header.length;
     }
     if (length > INT_MAX) throw std::length_error("OCSP_response_get1_basic: content longer than INT_MAX bytes");
-    const bool decoded = ContentToValue(value, content, length, utype, collected, item);
-    free_nid_postfix(collected);
-    if (!decoded) return 0;
+    if (!ContentToValue(value, content, length, utype, collected, item)) return 0;
     in = p;
     return 1;
 }
@@ -2654,19 +2676,19 @@ int TemplateNoExplicit(void** value, const unsigned char*& in, std::int64_t leng
                 stackEoc = false;
                 break;
             }
-            void* element = nullptr;
-            if (!ItemDecode(&element, p, length, *tt.item, -1, 0, false)) {
+            DecodedItem element(*tt.item);
+            if (!ItemDecode(element.Slot(), p, length, *tt.item, -1, 0, false)) {
                 Fail(NestedAsn1Error);
                 TemplateFree(value, tt);
                 return 0;
             }
             length -= p - start;
-            if (!LibreSslStackPush_nid_no_patch(stack, element)) {
+            if (!LibreSslStackPush_nid_no_patch(stack, *element.Slot())) {
                 Fail(MallocFailure);
-                ItemFree(&element, *tt.item);
                 TemplateFree(value, tt);
                 return 0;
             }
+            element.Release();
         }
         if (stackEoc) {
             Fail(MissingEoc);
@@ -2729,9 +2751,11 @@ int ChoiceDecode(void** value, const unsigned char*& in, std::int64_t length, co
     int index = 0;
     for (; index < item.count; ++index) {
         const Template& tt = item.templates[index];
+        Selector(value) = index;
         const int result = TemplateDecode(Field(value, tt), p, length, tt, true);
-        if (result == -1) continue;
         if (result > 0) break;
+        Selector(value) = -1;
+        if (result == -1) continue;
         Fail(NestedAsn1Error);
         ItemFree(value, item);
         return 0;
@@ -2745,7 +2769,6 @@ int ChoiceDecode(void** value, const unsigned char*& in, std::int64_t length, co
         ItemFree(value, item);
         return 0;
     }
-    Selector(value) = index;
     in = p;
     return 1;
 }
@@ -2840,97 +2863,145 @@ int MStringDecode(void** value, const unsigned char*& in, std::int64_t length, c
     return PrimitiveDecode(value, in, length, primitive, -1, 0, false);
 }
 
-int Utf8Character(const unsigned char* p, std::int64_t length) {
-    if (!(p[0] & 0x80)) return 1;
-    if ((p[0] & 0xe0) == 0xc0) {
-        if (p[0] < 0xc2 || length < 2 || (p[1] & 0xc0) != 0x80) return -1;
-        return 2;
+bool CacheEncoding(LibreSslX509Name& name, const unsigned char* encoding, std::size_t length) {
+    const std::size_t capacity = (length + 3) / 3 * 4;
+    auto* data = length > BufferGrowthLimit ? nullptr : static_cast<unsigned char*>(calloc_nid_postfix(capacity, 1));
+    if (!data) {
+        LibreSslPutError_nid_no_patch(BufferLibrary, 0xfff, MallocFailure);
+        return false;
     }
-    if ((p[0] & 0xf0) == 0xe0) {
-        if (length < 3 || (p[1] & 0xc0) != 0x80 || (p[2] & 0xc0) != 0x80) return -1;
-        const unsigned value = ((p[0] & 0x0fu) << 12) | ((p[1] & 0x3fu) << 6) | (p[2] & 0x3fu);
-        if (value < 0x800 || (value >= 0xd800 && value < 0xe000)) return -1;
-        return 3;
-    }
-    if ((p[0] & 0xf8) == 0xf0 && p[0] < 0xf5) {
-        if (length < 4 || (p[1] & 0xc0) != 0x80 || (p[2] & 0xc0) != 0x80 || (p[3] & 0xc0) != 0x80) return -1;
-        const unsigned value = ((p[0] & 0x07u) << 18) | ((p[1] & 0x3fu) << 12) | ((p[2] & 0x3fu) << 6) | (p[3] & 0x3fu);
-        if (value < 0x10000 || value > 0x10ffff) return -1;
-        return 4;
-    }
-    return -1;
+    std::memcpy(data, encoding, length);
+    *static_cast<Buffer*>(name.bytes) = {length, data, capacity};
+    return true;
 }
 
-bool Canonical(const LibreSslX509Name& name) {
-    for (int index = 0; index < name.entries->num; ++index) {
-        const auto* entry = reinterpret_cast<const LibreSslX509NameEntry*>(name.entries->data[index]);
-        const auto* value = static_cast<const Asn1String*>(entry->value);
-        if (value->type < 0 || value->type > 30 || !(TagBits[value->type] & CanonicalMask)) continue;
-        const unsigned char* p = value->data;
-        std::int64_t length = value->length;
-        while (length > 0) {
-            int step = 0;
-            unsigned long character = 0;
-            if (value->type == Utf8StringType) {
-                if ((step = Utf8Character(p, length)) < 0) return Fail(InvalidUtf8String);
-            } else if (value->type == BmpStringType) {
-                step = 2;
-                character = (static_cast<unsigned long>(p[0]) << 8) | p[1];
-            } else if (value->type == UniversalStringType) {
-                step = 4;
-                character = (static_cast<unsigned long>(p[0]) << 24) | (static_cast<unsigned long>(p[1]) << 16)
-                    | (static_cast<unsigned long>(p[2]) << 8) | p[3];
-            } else {
-                step = 1;
-            }
-            if (character > 0x10ffff || (character >= 0xd800 && character <= 0xdfff)) return Fail(IllegalCharacters);
-            p += step;
-            length -= step;
+void AppendElement(std::vector<unsigned char>& out, int tag, bool constructed, const std::vector<unsigned char>& content) {
+    const int form = constructed ? 0x20 : 0;
+    if (tag < 31) {
+        out.push_back(static_cast<unsigned char>(form | tag));
+    } else {
+        out.push_back(static_cast<unsigned char>(form | 0x1f));
+        int shift = 0;
+        while (tag >> (shift + 7)) shift += 7;
+        for (; shift > 0; shift -= 7) out.push_back(static_cast<unsigned char>(0x80 | ((tag >> shift) & 0x7f)));
+        out.push_back(static_cast<unsigned char>(tag & 0x7f));
+    }
+    const std::uint64_t length = content.size();
+    if (length < 0x80) {
+        out.push_back(static_cast<unsigned char>(length));
+    } else {
+        int count = 1;
+        while (count < 8 && length >> (count * 8)) ++count;
+        out.push_back(static_cast<unsigned char>(0x80 | count));
+        while (count-- > 0) out.push_back(static_cast<unsigned char>(length >> (count * 8)));
+    }
+    out.insert(out.end(), content.begin(), content.end());
+}
+
+bool IsSpace(unsigned char character) {
+    return character == ' ' || (character >= '\t' && character <= '\r');
+}
+
+std::vector<unsigned char> CanonicalText(const unsigned char* text, std::size_t length) {
+    while (length && IsSpace(*text)) {
+        ++text;
+        --length;
+    }
+    while (length && IsSpace(text[length - 1])) --length;
+    std::vector<unsigned char> canonical;
+    canonical.reserve(length);
+    for (std::size_t index = 0; index < length; ++index) {
+        const unsigned char character = text[index];
+        if (!IsSpace(character)) canonical.push_back(static_cast<unsigned char>(character >= 'A' && character <= 'Z' ? character | 0x20 : character));
+        else if (canonical.back() != ' ') canonical.push_back(' ');
+    }
+    return canonical;
+}
+
+bool AppendCanonicalValue(std::vector<unsigned char>& out, Asn1String& value) {
+    if (value.type >= 0 && value.type <= 30 && (TagBits[value.type] & CanonicalMask)) {
+        unsigned char* text = nullptr;
+        const int length = ASN1_STRING_to_UTF8_nid_postfix(&text, &value);
+        if (length < 0) return false;
+        const GuestOwned<unsigned char> owned(text);
+        AppendElement(out, Utf8StringType, false, CanonicalText(text, static_cast<std::size_t>(length)));
+        return true;
+    }
+    std::vector<unsigned char> content;
+    if (value.length > 0) content.assign(value.data, value.data + value.length);
+    if (value.type == SequenceType) {
+        out.insert(out.end(), content.begin(), content.end());
+        return true;
+    }
+    if (value.type == BitStringType) {
+        const int unused = content.empty() ? 0 : static_cast<int>(value.flags & 0x07);
+        if (!content.empty()) content.back() &= static_cast<unsigned char>(0xff << unused);
+        content.insert(content.begin(), static_cast<unsigned char>(unused));
+    } else if (value.type == EnumeratedType && (content.empty() || content.front() > 0x7f)) {
+        content.insert(content.begin(), 0);
+    }
+    AppendElement(out, value.type, false, content);
+    return true;
+}
+
+bool Canonicalize(LibreSslX509Name& name) {
+    const int count = name.entries->num;
+    if (!count) return true;
+    const auto entryAt = [&name](int index) { return reinterpret_cast<const LibreSslX509NameEntry*>(name.entries->data[index]); };
+    std::vector<unsigned char> canonical;
+    std::vector<std::vector<unsigned char>> members;
+    for (int index = 0; index < count; ++index) {
+        const auto* entry = entryAt(index);
+        const auto* object = static_cast<const LibreSslAsn1Object*>(entry->object);
+        std::vector<unsigned char> fields;
+        AppendElement(fields, ObjectType, false, {object->data, object->data + object->length});
+        if (!AppendCanonicalValue(fields, *static_cast<Asn1String*>(entry->value))) return false;
+        AppendElement(members.emplace_back(), SequenceType, true, fields);
+        if (index + 1 < count && entryAt(index + 1)->set == entry->set) continue;
+        std::sort(members.begin(), members.end());
+        std::vector<unsigned char> set;
+        for (const auto& member : members) set.insert(set.end(), member.begin(), member.end());
+        AppendElement(canonical, SetType, true, set);
+        members.clear();
+    }
+    if (canonical.size() > INT_MAX) throw std::length_error("X509_NAME: canonical encoding longer than INT_MAX bytes");
+    name.canonEnc = static_cast<unsigned char*>(malloc_nid_postfix(canonical.size()));
+    if (!name.canonEnc) return false;
+    std::memcpy(name.canonEnc, canonical.data(), canonical.size());
+    name.canonEnclen = static_cast<int>(canonical.size());
+    return true;
+}
+
+bool MoveEntries(LibreSslX509Name& name, LibreSslStack& sets) {
+    for (int set = 0; set < sets.num; ++set) {
+        auto* entries = reinterpret_cast<LibreSslStack*>(sets.data[set]);
+        for (int index = 0; index < entries->num; ++index) {
+            reinterpret_cast<LibreSslX509NameEntry*>(entries->data[index])->set = set;
+            if (!LibreSslStackPush_nid_no_patch(name.entries, entries->data[index])) return false;
+            entries->data[index] = nullptr;
         }
     }
     return true;
 }
 
-bool MoveEntries(LibreSslX509Name& name, LibreSslStack* sets) {
-    bool moved = true;
-    for (int set = 0; set < sets->num; ++set) {
-        auto* entries = reinterpret_cast<LibreSslStack*>(sets->data[set]);
-        for (int index = 0; index < entries->num; ++index) {
-            void* entry = entries->data[index];
-            if (moved) {
-                static_cast<LibreSslX509NameEntry*>(entry)->set = set;
-                moved = LibreSslStackPush_nid_no_patch(name.entries, entry);
-                if (moved) continue;
-            }
-            ItemFree(&entry, NameEntryItem);
-        }
-        FreeStack(entries);
-    }
-    FreeStack(sets);
-    return moved;
-}
-
 int NameDecode(void** value, const unsigned char*& in, std::int64_t length, int tag, int tagClass, bool optional) {
     const unsigned char* p = in;
-    void* internal = nullptr;
-    const int result = ItemDecode(&internal, p, length, NameInternalItem, tag, tagClass, optional);
+    DecodedItem internal(NameInternalItem);
+    const int result = ItemDecode(internal.Slot(), p, length, NameInternalItem, tag, tagClass, optional);
     if (result <= 0) return result;
     if (*value) {
         LibreSslX509NameFree_nid_no_patch(*value);
         *value = nullptr;
     }
     void* created = nullptr;
-    if (!NameNew(&created)) {
-        ItemFree(&internal, NameInternalItem);
-        return Error(NestedAsn1Error);
-    }
-    auto* name = static_cast<LibreSslX509Name*>(created);
-    if (!MoveEntries(*name, static_cast<LibreSslStack*>(internal)) || !Canonical(*name)) {
-        LibreSslX509NameFree_nid_no_patch(name);
-        return Error(NestedAsn1Error);
-    }
+    if (!NameNew(&created)) return Error(NestedAsn1Error);
+    std::unique_ptr<LibreSslX509Name, NameFree> name(static_cast<LibreSslX509Name*>(created));
+    if (!CacheEncoding(*name, in, static_cast<std::size_t>(p - in))) return Error(NestedAsn1Error);
+    if (!MoveEntries(*name, *static_cast<LibreSslStack*>(*internal.Slot()))) return Error(NestedAsn1Error);
+    internal.Reset();
+    if (!Canonicalize(*name)) return Error(NestedAsn1Error);
     name->modified = 0;
-    *value = name;
+    *value = name.release();
     in = p;
     return 1;
 }
@@ -2945,9 +3016,8 @@ int ItemDecode(void** value, const unsigned char*& in, std::int64_t length, cons
     case Kind::Template:
         return TemplateDecode(value, in, length, *item.templates, optional);
     case Kind::Extern:
-        if (&item == &DirectoryNameItem) return NameDecode(value, in, length, tag, tagClass, optional);
-        NotImplemented_nid_no_patch(&item == &NameItem ? "OCSP_response_get1_basic: X509_NAME responder ID"
-            : "OCSP_response_get1_basic: embedded X509 certificate");
+        if (&item == &NameItem) return NameDecode(value, in, length, tag, tagClass, optional);
+        NotImplemented_nid_no_patch("OCSP_response_get1_basic: embedded X509 certificate");
     case Kind::Choice:
         return ChoiceDecode(value, in, length, item, optional);
     case Kind::Sequence:
@@ -3053,8 +3123,8 @@ int GuestObjectNid(const LibreSslAsn1Object* guestObject, const char* function) 
 void* LibreSslExtensionValueDecode_nid_no_patch(LibreSslExtensionValue type, const unsigned char* data, std::int64_t length) {
     const Item& item = ExtensionValueItem(type);
     const unsigned char* p = data;
-    void* value = nullptr;
-    if (ItemDecode(&value, p, length, item, -1, 0, false) > 0) return value;
+    DecodedItem value(item);
+    if (ItemDecode(value.Slot(), p, length, item, -1, 0, false) > 0) return value.Release();
     return nullptr;
 }
 
@@ -3082,8 +3152,8 @@ LibreSslOcspBasicResponse* APS5_VABI OCSP_response_get1_basic_nid_postfix(LibreS
     if (!octets.data && octets.length) GuestFault_nid_no_patch(__func__);
     const std::vector<unsigned char> data = octets.length > 0 ? LoadGuestBytes(octets.data, static_cast<std::size_t>(octets.length), __func__) : std::vector<unsigned char>{};
     const unsigned char* p = octets.length > 0 ? data.data() : octets.data;
-    void* decoded = nullptr;
-    if (ItemDecode(&decoded, p, octets.length, BasicResponseItem, -1, 0, false) > 0) return static_cast<LibreSslOcspBasicResponse*>(decoded);
+    DecodedItem decoded(BasicResponseItem);
+    if (ItemDecode(decoded.Slot(), p, octets.length, BasicResponseItem, -1, 0, false) > 0) return static_cast<LibreSslOcspBasicResponse*>(decoded.Release());
     Fail(DecodeError);
     return nullptr;
 }
