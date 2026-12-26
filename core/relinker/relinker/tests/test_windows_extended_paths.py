@@ -19,9 +19,8 @@ def main():
         source = root / "input.elf"
         source.write_bytes(main_fixture())
 
-        for extended in (False, True):
-            output = root / ("extended.exe" if extended else "normal.exe")
-            prefix = "\\\\?\\" if extended else ""
+        for name, prefix in (("normal", ""), ("extended", "\\\\?\\"), ("device", "\\\\.\\")):
+            output = root / (name + ".exe")
 
             result = subprocess.run(
                 [str(relinker), "--skip-sce-module", "--windows", "--registry",
@@ -34,10 +33,11 @@ def main():
             )
 
             assert result.returncode == 0, (
-                extended, result.returncode, result.stderr
+                name, result.returncode, result.stderr
             )
-            assert output.read_bytes()[:2] == b"MZ", extended
-            assert output.with_suffix(".registry.json").is_file(), extended
+            assert output.read_bytes()[:2] == b"MZ", name
+            assert output.with_suffix(".registry.json").is_file(), name
+            assert output.with_suffix(".needed.json").is_file(), name
 
         long_output = Path("\\\\?\\" + str(root)) / ("long output " + "x" * 225 + ".exe")
         assert len(str(long_output)) > 260

@@ -430,13 +430,7 @@ int Run(const int argc, char* argv[]) {
             throw Domain::RelinkerException("Executable output would overwrite the input executable");
         if (requestedOutput.filename().empty() || std::filesystem::is_directory(requestedOutput))
             throw Domain::RelinkerException("Executable output is a directory: " + args.outputPath);
-#ifdef _WIN32
-        const auto& nativeOutput = requestedOutput.native();
-        const bool extendedOutput = nativeOutput.starts_with(L"\\\\?\\") || nativeOutput.starts_with(L"\\\\.\\");
-#else
-        const bool extendedOutput = false;
-#endif
-        const std::string absPath = Io::Utf8Path(extendedOutput ? requestedOutput : Io::AbsolutePath(requestedOutput));
+        const std::string absPath = Io::Utf8Path(Io::AbsolutePath(requestedOutput));
 
         struct ExtraExecutable {
             std::string Argument;

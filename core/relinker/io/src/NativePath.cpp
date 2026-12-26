@@ -29,12 +29,10 @@ std::string Utf8Path(const std::filesystem::path& path) {
 #ifdef _WIN32
 namespace {
 
-bool NeedsUncPathHandling(const std::filesystem::path& path) {
-    if (path.is_absolute()) return false;
+bool NeedsNativePathHandling(const std::filesystem::path& path) {
     const auto& text = path.native();
-    if (text.starts_with(L"\\\\?\\"))
-        return text.size() >= 8 && CompareStringOrdinal(text.data() + 4, 4, L"UNC\\", 4, TRUE) == CSTR_EQUAL;
-    return text.starts_with(L"//") || (text.starts_with(L"\\\\") && !text.starts_with(L"\\\\.\\"));
+    if (text.starts_with(L"\\\\?\\") || text.starts_with(L"\\\\.\\")) return true;
+    return !path.is_absolute() && (text.starts_with(L"//") || text.starts_with(L"\\\\"));
 }
 
 template<class TReadPath>
@@ -64,14 +62,14 @@ std::filesystem::path ReadWindowsPath(TReadPath read, std::error_code& error) {
 
 std::filesystem::path AbsolutePath(const std::filesystem::path& path) {
 #ifdef _WIN32
-    if (NeedsUncPathHandling(path)) return path;
+    if (NeedsNativePathHandling(path)) return path;
 #endif
     return std::filesystem::absolute(path);
 }
 
 std::filesystem::path NormalizePath(const std::filesystem::path& path) {
 #ifdef _WIN32
-    if (NeedsUncPathHandling(path)) {
+    if (NeedsNativePathHandling(path)) {
         std::error_code error;
         const auto normalized = ReadWindowsPath([&](wchar_t* output, const DWORD count) {
             return GetFullPathNameW(path.c_str(), count, output, nullptr);
@@ -85,7 +83,7 @@ std::filesystem::path NormalizePath(const std::filesystem::path& path) {
 
 std::filesystem::path CanonicalPath(const std::filesystem::path& path, std::error_code& error) {
 #ifdef _WIN32
-    if (NeedsUncPathHandling(path)) {
+    if (NeedsNativePathHandling(path)) {
         const auto handle = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
         if (handle == INVALID_HANDLE_VALUE) {
@@ -110,7 +108,7 @@ std::filesystem::path CanonicalPath(const std::filesystem::path& path) {
 
 std::filesystem::path WeaklyCanonicalPath(const std::filesystem::path& path) {
 #ifdef _WIN32
-    if (NeedsUncPathHandling(path)) {
+    if (NeedsNativePathHandling(path)) {
         auto existing = NormalizePath(path);
         std::filesystem::path suffix;
         while (!std::filesystem::exists(existing)) {
