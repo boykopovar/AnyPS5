@@ -131,6 +131,36 @@ Version needs section '.gnu.version_r' contains 2 entries:
             self.assertIn(str(archive), str(raised.exception))
             self.assertIn("not a gzip file", str(raised.exception))
 
+    def test_duplicate_runtime_destinations_are_rejected_before_second_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for index, records in enumerate((("libs/a.prx", "libs/a.prx"),
+                                             ("libs/a.prx", "./libs/a.prx"))):
+                archive = root / f"duplicate-{index}.tar.gz"
+                with tarfile.open(archive, "w:gz") as output:
+                    for member_name in records:
+                        payload = member_name.encode()
+                        member = tarfile.TarInfo(member_name)
+                        member.size = len(payload)
+                        output.addfile(member, io.BytesIO(payload))
+                with self.subTest(records=records), patch.object(
+                        check_linux_release_abi, "read_version_info",
+                        return_value="No version information found in this file.") as read_elf:
+                    with self.assertRaisesRegex(ValueError, "duplicate runtime destination") as raised:
+                        check_linux_release_abi.check_archive(archive, root / "runtime.elf")
+                    self.assertIn(records[0], str(raised.exception))
+                    self.assertIn(records[1], str(raised.exception))
+                    self.assertEqual(read_elf.call_count, 1)
+
+            distinct = root / "distinct.tar.gz"
+            make_archive(distinct, {"libs/a.prx": b"a", "libs/b.so": b"b"})
+            separate = root / "separate.tar.gz"
+            make_archive(separate, {"libs/a.prx": b"a"})
+            with patch.object(check_linux_release_abi, "read_version_info",
+                              return_value="No version information found in this file."):
+                self.assertEqual(check_linux_release_abi.check_archive(distinct, root / "runtime.elf"), (2, []))
+                self.assertEqual(check_linux_release_abi.check_archive(separate, root / "runtime.elf"), (1, []))
+
     def test_no_runtime_libraries_is_an_error(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
