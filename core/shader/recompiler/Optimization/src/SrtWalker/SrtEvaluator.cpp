@@ -355,6 +355,8 @@ std::optional<std::size_t> evaluatedArguments(IrOpcode opcode) {
         case IrOpcode::IMul64:
         case IrOpcode::SMin32:
         case IrOpcode::UMin32:
+        case IrOpcode::SMax32:
+        case IrOpcode::UMax32:
         case IrOpcode::FPMul32:
         case IrOpcode::FPOrdLessThanEqual32:
         case IrOpcode::FPOrdGreaterThanEqual32:
@@ -746,6 +748,18 @@ bool BasicEvaluator<TNode>::EvaluateInst(const TNode& inst, std::uint64_t& resul
         case IrOpcode::UMin32:
             if (binary()) {
                 result = std::min(static_cast<std::uint32_t>(a), static_cast<std::uint32_t>(b));
+                return true;
+            }
+            return false;
+        case IrOpcode::SMax32:
+            if (binary()) {
+                result = static_cast<std::uint32_t>(std::max(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)), std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b))));
+                return true;
+            }
+            return false;
+        case IrOpcode::UMax32:
+            if (binary()) {
+                result = std::max(static_cast<std::uint32_t>(a), static_cast<std::uint32_t>(b));
                 return true;
             }
             return false;
