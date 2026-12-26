@@ -2554,8 +2554,8 @@ void encoderFailureFollowsTheBatchTests(const Device& device, Recorder& recorder
         if (failures.fetch_sub(1) > 0) throw std::runtime_error("injected replay failure");
     });
     const auto failOne = [&] {
-        failures.store(1);
         const auto commands = recorder.Commands();
+        failures.store(1);
         const Recorder::EncodingWindow window(recorder);
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     };
