@@ -526,6 +526,8 @@ public:
     void SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUnlocked = false);
     // Completes batches that already finished; returns whether nothing is in flight.
     bool Reap();
+    bool OwesCpuWork(std::uint64_t serial) const;
+    bool SettleSubmitted(std::uint64_t serial, const void* site = nullptr);
     std::exception_ptr ReapForSubmission();
     void RequestStorageReclaim() { storageReclaimRequested = true; }
     std::uint64_t Submissions() const { return submissions; }
@@ -660,6 +662,7 @@ public:
     static void FailNextOpensForTest(unsigned count);
     static void FailNextDiscardRegistrationsForTest(unsigned count);
     static void FailNextSecondaryRetentionsForTest(unsigned count);
+    static void SetSettleHookForTest(void (*hook)());
     // Whether the lock-free pending-write snapshot (open, in-flight and finishing batches) overlaps
     // the range: false means no recorded work writes it, so a wait on it has nothing to submit.
     static bool SnapshotWriteOverlaps(std::uint64_t address, std::size_t bytes);
@@ -978,6 +981,7 @@ private:
         // Write-back completions (OnComplete), likewise.
         std::uint32_t writeBackCompletionCount = 0;
         std::shared_ptr<std::atomic<bool>> cpuWork;
+        bool owesCpuWork = false;
         // The ranges of the completion labels also stored on the GPU, and whether each entered the
         // pending count (NoteWrittenBack counts one the first time a write-back overlaps it).
         struct CompletionLabel {
@@ -1202,6 +1206,12 @@ private:
     void noteOpenWrite(std::uint64_t address, std::uint64_t end) const;
     void noteOpenWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
     static void markCpuWork(Batch& batch);
+    bool batchOwesCpuWork(const Batch& batch) const;
+    std::uint64_t ledgerNextSerial();
+    void ledgerPush(std::unique_ptr<Batch> batch);
+    std::unique_ptr<Batch> takeOldest();
+    void ledgerFinished(const Batch* batch);
+    void latchValidationFailure(const std::exception_ptr& failure);
     // Appends one range to the open batch; returns whether the snapshot must be rebuilt for it.
     // `ownLabel`: the range is a label's own store (NoteLabel, AfterCompletions), which does not
     // overwrite the table entries it covers; any other range flags them (table mutex, briefly).

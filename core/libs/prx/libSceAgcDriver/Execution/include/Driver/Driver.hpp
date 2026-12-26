@@ -639,6 +639,7 @@ private:
     };
     std::map<std::uint64_t, ReopenExemption> reopenExemptions;
     DevicePointer device;
+    AgcDriver::Mutex deviceRetirement;
 
     AgcDriver::Mutex labelStoresMutex;
     std::unordered_map<std::uint64_t, std::array<LabelStore, LabelStoreHistory>> labelStores;

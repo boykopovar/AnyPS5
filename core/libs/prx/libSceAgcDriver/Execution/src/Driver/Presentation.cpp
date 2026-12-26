@@ -265,7 +265,14 @@ void Driver::reportPresents(double waitedMs, std::size_t inFlight) {
 
 void Driver::ReleaseWindow(void* window) {
     std::lock_guard lock(GuestMemory::GpuMutex());
-    if (device && device->Window() == window) device.Reset();
+    if (!device || device->Window() != window) return;
+    std::shared_ptr<VulkanDevice> retiring;
+    {
+        std::lock_guard retirement(deviceRetirement);
+        retiring = device.Load();
+        device.Reset();
+    }
+    retiring.reset();
 }
 
 void Driver::checkShaderHotReload() {

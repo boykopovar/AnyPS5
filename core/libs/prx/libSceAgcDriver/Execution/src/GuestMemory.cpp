@@ -4271,10 +4271,61 @@ std::string WaitedBehindReport(const HolderMatrixValues& waited) {
 namespace {
 std::atomic<std::uint64_t> gpuHoldSerial{0};
 std::atomic<void (*)()> gpuMutexBlockHookForTest{nullptr};
+std::atomic<std::uint64_t> flipWaitsLocked{0};
+std::atomic<std::uint64_t> flipWaitsUnlocked{0};
+
+bool GpuLockAsserted() {
+    static const bool enabled = std::getenv("APS5_ASSERT_GPU_LOCK") != nullptr;
+    return enabled;
+}
+
+bool LockOrderChecked() {
+#ifdef NDEBUG
+    static const bool checked = GpuLockAsserted() || std::getenv("APS5_ASSERT_LOCK_ORDER") != nullptr;
+    return checked;
+#else
+    return true;
+#endif
+}
+
+[[noreturn]] void RecorderLockViolation(const char* what, const char* where) {
+    std::fprintf(stderr, "[lock] ASSERT: %s %s on thread tagged 0x%x\n", where, what, GpuLockThreadTag());
+    std::abort();
+}
 }
 
 void SetGpuMutexBlockHookForTest(void (*hook)()) {
     gpuMutexBlockHookForTest.store(hook, std::memory_order_release);
+}
+
+void RecorderMutexType::lock() {
+    if (LockOrderChecked() && HeldByThisThread()) RecorderLockViolation("takes the recorder mutex twice", "RecorderMutex::lock");
+    mutex.lock();
+    owner.store(CurrentThreadToken(), std::memory_order_relaxed);
+}
+
+void RecorderMutexType::unlock() {
+    owner.store(nullptr, std::memory_order_relaxed);
+    mutex.unlock();
+}
+
+bool RecorderMutexType::HeldByThisThread() const {
+    return owner.load(std::memory_order_relaxed) == CurrentThreadToken();
+}
+
+void AssertRecorderLedgerWritable(const char* where) {
+    if (!GpuLockAsserted() || (GpuMutex().HeldByThisThread() && RecorderMutex().HeldByThisThread())) return;
+    RecorderLockViolation("writes the batch ledger without both the GPU mutex and the recorder mutex", where);
+}
+
+void AssertRecorderLockNotHeld(const char* where) {
+    if (!LockOrderChecked() || !RecorderMutex().HeldByThisThread()) return;
+    RecorderLockViolation("is reached under the recorder mutex", where);
+}
+
+void NoteFlipWait(bool locked) {
+    if (!GpuLockProfiled()) return;
+    (locked ? flipWaitsLocked : flipWaitsUnlocked).fetch_add(1, std::memory_order_relaxed);
 }
 
 void GpuMutexType::enter() {
@@ -4365,6 +4416,7 @@ void AssertGpuLockHeld(const char* where) {
 }
 
 void GpuMutexType::lock() {
+    if (LockOrderChecked() && RecorderMutex().HeldByThisThread() && !HeldByThisThread()) RecorderLockViolation("takes the GPU mutex under the recorder mutex", "GpuMutex::lock");
     if (!GpuLockProfiled()) {
         auto* trace = PerformanceTrace::Recording() ? PerformanceTrace::Thread() : nullptr;
         if (trace == nullptr) {
@@ -4444,6 +4496,8 @@ void GpuMutexType::lock() {
         char counts[160];
         std::snprintf(counts, sizeof(counts), "; lock() %llu / try %llu / try failed %llu; locked GPU waits %llu / %.0f ms", static_cast<unsigned long long>(stats.acquisitions), static_cast<unsigned long long>(stats.tries), static_cast<unsigned long long>(stats.triesFailed), static_cast<unsigned long long>(stats.lockedGpuWaits), stats.lockedGpuWaitMs);
         holds += counts;
+        std::snprintf(counts, sizeof(counts), "; flip waits by all threads since the last such report: %llu without the GPU mutex, %llu under it", static_cast<unsigned long long>(flipWaitsUnlocked.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(flipWaitsLocked.exchange(0, std::memory_order_relaxed)));
+        holds += counts;
         if (stats.tag == 0xffffffffu) AgcDriver::ProfilePrint_nid_no_patch("[lock] %s waited %.0f ms for the GPU mutex in %llu of %llu acquisitions (%.0f s); by site (acquisitions/waits, waited):%s%s\n", stats.holderColumn == PresenterColumn ? "presenter" : "untagged thread", stats.waitedMs, static_cast<unsigned long long>(stats.waits), static_cast<unsigned long long>(stats.acquisitions), interval, sites.c_str(), holds.c_str());
         else AgcDriver::ProfilePrint_nid_no_patch("[lock] queue 0x%x waited %.0f ms for the GPU mutex in %llu of %llu acquisitions (%.0f s); by site (acquisitions/waits, waited):%s%s\n", stats.tag, stats.waitedMs, static_cast<unsigned long long>(stats.waits), static_cast<unsigned long long>(stats.acquisitions), interval, sites.c_str(), holds.c_str());
         stats.waitedMs = 0;
@@ -4498,6 +4552,16 @@ GpuMutexType& GpuMutex() {
     return *mutex;
 #else
     static GpuMutexType mutex;
+    return mutex;
+#endif
+}
+
+RecorderMutexType& RecorderMutex() {
+#ifdef __APPLE__
+    static auto* mutex = new RecorderMutexType;
+    return *mutex;
+#else
+    static RecorderMutexType mutex;
     return mutex;
 #endif
 }

@@ -74,6 +74,7 @@ namespace AgcDriver::Graphics {
 namespace {
 
 Recorder* activeRecorder = nullptr;
+std::atomic<std::uint64_t> activeRecorderId{0};
 std::atomic<unsigned> writeOnlyHazardRecorders{0};
 
 bool DrawProfiled() {
@@ -608,6 +609,7 @@ bool ProcTable() {
 AgcDriver::Mutex labelTableMutex;
 std::atomic<unsigned> injectedSubmitFailures{0};
 std::atomic<unsigned> injectedOpenFailures{0};
+std::atomic<void (*)()> settleHookForTest{nullptr};
 std::atomic<unsigned> injectedDiscardRegistrationFailures{0};
 std::atomic<unsigned> injectedSecondaryRetentionFailures{0};
 Recorder* labelTableOwner = nullptr;
@@ -741,6 +743,18 @@ bool UnlockedSettleEnabled() {
 #ifdef _WIN32
     static const bool enabled = [] {
         const char* value = std::getenv("APS5_UNLOCKED_HOOK_SETTLE");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool UnlockedFlipSettleEnabled() {
+#ifdef _WIN32
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_UNLOCKED_FLIP_SETTLE");
         return value != nullptr && std::strcmp(value, "1") == 0;
     }();
     return enabled;
@@ -1225,6 +1239,7 @@ private:
 // work first; then storage image results pending for the range are stored. The recorder is only
 // dereferenced under the GpuMutex (it is destroyed with its device under that lock).
 bool flushForAccess(std::uint64_t address, std::size_t bytes, const Recorder* drawRecorder, const std::function<bool()>& deviceCurrent) {
+    GuestMemory::AssertRecorderLockNotHeld("Recorder flush hook");
     if (DrawProfiled()) hookCalls.fetch_add(1, std::memory_order_relaxed);
     // A label this worker queued but has not recorded writes the range: in queue order the label
     // precedes this access, so the group is recorded first (it then notes the range as a pending
@@ -1630,6 +1645,7 @@ Recorder::~Recorder() {
     holdKept.clear();
     if (activeRecorder == this) {
         activeRecorder = nullptr;
+        activeRecorderId.store(0, std::memory_order_release);
         pendingWrites.store(nullptr, std::memory_order_release);
         submittedPendingWrites.store(nullptr, std::memory_order_release);
         openPendingWrites.store(nullptr, std::memory_order_release);
@@ -1975,6 +1991,7 @@ void Recorder::Activate() {
         labelTableOwner = this;
     }
     publishSettleState();
+    activeRecorderId.store(id, std::memory_order_release);
     GuestMemory::SetFlushHook(&FlushForAccess);
     GuestMemory::SetQueuedWriteRecorder(&Recorder::RecordQueuedLabelsOver);
     GuestMemory::SetQueuedWriteSubmitter(&Recorder::SubmitActiveBatch);
@@ -4366,12 +4383,11 @@ void Recorder::BoundKeptBytes() {
     if (open != nullptr && open->keptBytes >= KeptBytesBudget) Submit();
     if (DeferredBytes() != 0 && inFlightKeptBytes + DeferredBytes() > 2 * KeptBytesBudget) DestroyDeferred(TakeDeferred(), false);
     while (!inFlight.empty() && inFlightKeptBytes > 2 * KeptBytesBudget) {
-        auto batch = std::move(inFlight.front());
-        inFlight.pop_front();
+        auto batch = takeOldest();
         try {
             finish(std::move(batch), true, 4, true);
         } catch (...) {
-            if (!validationFailure) validationFailure = std::current_exception();
+            latchValidationFailure(std::current_exception());
             DrainValidationFailure();
         }
     }
@@ -5145,7 +5161,74 @@ bool BatchCpuWork(std::uint32_t writeBacks, std::uint32_t stores, std::uint32_t 
 
 }
 
+bool Recorder::batchOwesCpuWork(const Batch& batch) const {
+    return batch.owesCpuWork || !batch.completions.empty() || !batch.validations.empty() || !batch.completionLabelRanges.empty()
+        || batch.writeBackCompletionCount != 0 || batch.completionStoreCount != 0 || batch.completionLabelCount != 0 || batch.validationCount != 0
+        || (sampleCounterState <= 0 && (batch.samples != VK_NULL_HANDLE || !batch.endedSamples.empty()))
+        || batch.indirectFault != nullptr || FlipReadCheck();
+}
+
+std::uint64_t Recorder::ledgerNextSerial() {
+    std::lock_guard ledger(GuestMemory::RecorderMutex());
+    GuestMemory::AssertRecorderLedgerWritable("Recorder::ledgerNextSerial");
+    return ++submissions;
+}
+
+void Recorder::ledgerPush(std::unique_ptr<Batch> batch) {
+    batch->owesCpuWork = batchOwesCpuWork(*batch);
+    std::lock_guard ledger(GuestMemory::RecorderMutex());
+    GuestMemory::AssertRecorderLedgerWritable("Recorder::ledgerPush");
+    inFlight.push_back(std::move(batch));
+}
+
+void Recorder::ledgerFinished(const Batch* batch) {
+    std::lock_guard ledger(GuestMemory::RecorderMutex());
+    GuestMemory::AssertRecorderLedgerWritable("Recorder::ledgerFinished");
+    finishing.erase(std::remove(finishing.begin(), finishing.end(), batch), finishing.end());
+}
+
+std::unique_ptr<Recorder::Batch> Recorder::takeOldest() {
+    std::lock_guard ledger(GuestMemory::RecorderMutex());
+    GuestMemory::AssertRecorderLedgerWritable("Recorder::takeOldest");
+    finishing.push_back(inFlight.front().get());
+    auto batch = std::move(inFlight.front());
+    inFlight.pop_front();
+    return batch;
+}
+
+void Recorder::latchValidationFailure(const std::exception_ptr& failure) {
+    std::lock_guard ledger(GuestMemory::RecorderMutex());
+    GuestMemory::AssertRecorderLedgerWritable("Recorder::latchValidationFailure");
+    if (validationFailure == nullptr) validationFailure = failure;
+}
+
+bool Recorder::OwesCpuWork(std::uint64_t serial) const {
+    std::lock_guard ledger(GuestMemory::RecorderMutex());
+    if (validationFailure != nullptr) return true;
+    for (const auto& batch : inFlight) {
+        if (batch->serial <= serial && batch->owesCpuWork) return true;
+    }
+    return std::any_of(finishing.begin(), finishing.end(), [&](const Batch* batch) { return batch->serial <= serial && batch->owesCpuWork; });
+}
+
+bool Recorder::SettleSubmitted(std::uint64_t serial, const void* site) {
+    if (!UnlockedFlipSettleEnabled() || timeline == VK_NULL_HANDLE || activeRecorderId.load(std::memory_order_acquire) != id || OwesCpuWork(serial)) return false;
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Wait);
+    if (const auto hook = settleHookForTest.load(std::memory_order_acquire)) hook();
+    std::unique_lock gpu(GuestMemory::GpuMutex(), std::try_to_lock);
+    if (gpu.owns_lock()) {
+        AnnounceSyncSite(site);
+        FinishUpTo(serial);
+    }
+    return gpu.owns_lock() || !OwesCpuWork(serial);
+}
+
 void Recorder::markCpuWork(Batch& batch) {
+    {
+        std::lock_guard ledger(GuestMemory::RecorderMutex());
+        GuestMemory::AssertRecorderLedgerWritable("Recorder::markCpuWork");
+        batch.owesCpuWork = true;
+    }
     if (batch.cpuWork != nullptr) batch.cpuWork->store(true, std::memory_order_release);
 }
 
@@ -5940,6 +6023,10 @@ bool Recorder::SubmitHeld() const {
     return submitHold != VK_NULL_HANDLE || (heldSerial != 0 && unsignaled(heldSerial));
 }
 
+void Recorder::SetSettleHookForTest(void (*hook)()) {
+    settleHookForTest.store(hook, std::memory_order_release);
+}
+
 void Recorder::FailNextSubmitsForTest(unsigned count) {
     injectedSubmitFailures.store(count, std::memory_order_relaxed);
 }
@@ -6082,7 +6169,7 @@ void Recorder::Submit() {
     batch->submitted = true;
     if (batch->graphicsWrites == Batch::GraphicsWrites::Pending) graphicsWritesPending = true;
     else if (batch->graphicsWrites == Batch::GraphicsWrites::Cleared) graphicsWritesPending = false;
-    batch->serial = ++submissions;
+    batch->serial = ledgerNextSerial();
     faultBatchProgress.NoteSubmitted(batch->serial);
     AgcDriver::PerformanceTrace::Submitted();
     if (hold != VK_NULL_HANDLE) heldSerial = batch->serial;
@@ -6114,7 +6201,7 @@ void Recorder::Submit() {
         progressWatcher->Submitted(batch->serial);
     }
     batch->cpuWork = std::move(cpuWork);
-    inFlight.push_back(std::move(batch));
+    ledgerPush(std::move(batch));
     inFlightKeptBytes += inFlight.back()->keptBytes;
     publishSubmitted(*inFlight.back());
     if (activeRecorder == this) pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
@@ -6226,7 +6313,7 @@ bool SettledWithoutLock(std::uint64_t address, std::size_t bytes, bool counted) 
                 settleWaitedUs.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(waited).count()), std::memory_order_relaxed);
             }
             if (result != VK_SUCCESS) return locked();
-            ++hookRealWaits;
+            countHookWait();
         }
     }
     if (validationFaults.load(std::memory_order_acquire) != faults) {
@@ -6282,8 +6369,7 @@ void Recorder::FinishUpTo(std::uint64_t serial) {
     std::exception_ptr failure;
     bool draining = validationFailure != nullptr;
     while (!inFlight.empty() && inFlight.front()->serial <= serial) {
-        auto batch = std::move(inFlight.front());
-        inFlight.pop_front();
+        auto batch = takeOldest();
         try {
             finish(std::move(batch), true, 0, false, !draining);
         } catch (...) {
@@ -6308,8 +6394,7 @@ void Recorder::Sync() {
     std::exception_ptr failure;
     bool draining = validationFailure != nullptr;
     while (!inFlight.empty()) {
-        auto batch = std::move(inFlight.front());
-        inFlight.pop_front();
+        auto batch = takeOldest();
         try {
             finish(std::move(batch), true, source, false, !draining);
         } catch (...) {
@@ -6394,8 +6479,7 @@ void Recorder::SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUn
     std::exception_ptr failure;
     bool draining = validationFailure != nullptr;
     while (!inFlight.empty() && (draining || inFlight.front()->serial <= targetSerial)) {
-        auto batch = std::move(inFlight.front());
-        inFlight.pop_front();
+        auto batch = takeOldest();
         try {
             finish(std::move(batch), true, source, false, !draining);
         } catch (...) {
@@ -6406,7 +6490,7 @@ void Recorder::SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUn
     }
     if (!failure) failure = validationFailure;
     if (failure) {
-        if (validationFailure == nullptr) validationFailure = failure;
+        latchValidationFailure(failure);
         DrainValidationFailure();
     }
     batchesLeftInFlight.fetch_add(inFlight.size(), std::memory_order_relaxed);
@@ -6613,8 +6697,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
     std::exception_ptr failure;
     bool draining = validationFailure != nullptr;
     while (!inFlight.empty() && (draining || inFlight.front()->serial <= targetSerial)) {
-        auto batch = std::move(inFlight.front());
-        inFlight.pop_front();
+        auto batch = takeOldest();
         try {
             finish(std::move(batch), true, source, false, !draining);
         } catch (...) {
@@ -6625,7 +6708,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
     }
     if (!failure) failure = validationFailure;
     if (failure) {
-        if (validationFailure == nullptr) validationFailure = failure;
+        latchValidationFailure(failure);
         DrainValidationFailure();
     }
     batchesLeftInFlight.fetch_add(inFlight.size(), std::memory_order_relaxed);
@@ -6642,8 +6725,7 @@ void Recorder::DrainValidationFailure() {
     }
     std::exception_ptr failure = validationFailure;
     while (!inFlight.empty()) {
-        auto batch = std::move(inFlight.front());
-        inFlight.pop_front();
+        auto batch = takeOldest();
         try {
             finish(std::move(batch), true, 4, false, false);
         } catch (...) {
@@ -6668,8 +6750,7 @@ bool Recorder::Reap() {
         if (front.submitter != nullptr && !front.submitter->Returned(front.submitPosition)) break;
         if (fenceless && front.serial > reachedSerial) break;
         if (front.fence != VK_NULL_HANDLE && fenceStatus(front.fence) != VK_SUCCESS) break;
-        auto batch = std::move(inFlight.front());
-        inFlight.pop_front();
+        auto batch = takeOldest();
         try {
             finish(std::move(batch), false, 4, false, !draining);
         } catch (...) {
@@ -6709,8 +6790,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
         Recorder& recorder;
         const Batch* batch;
         ~Finishing() {
-            auto& list = recorder.finishing;
-            list.erase(std::remove(list.begin(), list.end(), batch), list.end());
+            recorder.ledgerFinished(batch);
             // The batch's completion labels have landed, or never will (fence failure below).
             if (batch->completionLabelCount != 0) SubtractCount(completionLabels, batch->completionLabelCount);
             if (batch->completionStoreCount != 0) SubtractCount(completionStores, batch->completionStoreCount);
@@ -6730,7 +6810,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
             if (recorder.context.bufferPool) recorder.context.bufferPool->NoteFinished(recorder.id, batch->serial);
         }
     } finishingScope{*this, batch.get()};
-    finishing.push_back(batch.get());
+    GuestMemory::AssertRecorderLockNotHeld("Recorder::finish");
     if (batch->submitter != nullptr) {
         batch->submitter->WaitSubmitReturned(batch->submitPosition);
         const auto submitted = batch->submitResult;
@@ -6840,7 +6920,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
     }
     batch->validations.clear();
     if (validationFailureHere) {
-        if (!validationFailure) validationFailure = validationFailureHere;
+        latchValidationFailure(validationFailureHere);
         validationFaults.fetch_add(1, std::memory_order_release);
         removeLabels(*batch);
         batch->completions.clear();

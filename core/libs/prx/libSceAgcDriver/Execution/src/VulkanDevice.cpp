@@ -4007,6 +4007,11 @@ void VulkanDevice::ReapRecorded(std::uint64_t serial) {
     state->recorder->FinishUpTo(serial);
 }
 
+bool VulkanDevice::SettleRecorded(std::uint64_t serial) {
+    if (!state->recorder) return false;
+    return state->recorder->SettleSubmitted(serial, __builtin_return_address(0));
+}
+
 void VulkanDevice::ReapRecorded() {
     if (state->recorder) state->recorder->Reap();
 }

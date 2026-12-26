@@ -364,6 +364,20 @@ private:
 };
 GpuMutexType& GpuMutex();
 void SetGpuMutexBlockHookForTest(void (*hook)());
+class RecorderMutexType {
+public:
+    void lock();
+    void unlock();
+    bool HeldByThisThread() const;
+
+private:
+    Mutex mutex;
+    std::atomic<const void*> owner{nullptr};
+};
+RecorderMutexType& RecorderMutex();
+void AssertRecorderLedgerWritable(const char* where);
+void AssertRecorderLockNotHeld(const char* where);
+void NoteFlipWait(bool locked);
 std::function<bool()> YieldToGpuMutexWaiters(std::function<bool()> stop);
 // Called on the thread that just gave up its outermost hold, right after the mutex was released:
 // work the hold deferred to run without it (the recorder's release of the objects completed batches
