@@ -204,18 +204,24 @@ class MainTests(unittest.TestCase):
         self.assertEqual(posts, [1])
         self.assertIn("commented on #7", out)
 
+        api.pages = [page([node()])]
         code, _, _ = self.run_main(flaky)
         self.assertEqual(code, 0)
         self.assertEqual(posts, [1])
 
     def test_a_failed_comment_and_marker_lookup_report_both_errors(self):
         api = Api([node()])
+        post_failed = False
 
         def failing(*args, **kwargs):
+            nonlocal post_failed
             if args[:3] == ("api", "-X", "POST"):
+                post_failed = True
                 raise pr_unchanged.subprocess.CalledProcessError(1, "gh", stderr="POST connection reset")
-            if args[:2] == ("api", "--paginate") and "/comments" in args[2]:
+            if post_failed and args[:2] == ("api", "--paginate") and "/comments" in args[2]:
                 raise pr_unchanged.subprocess.CalledProcessError(1, "gh", stderr="GET unavailable")
+            if args[:2] == ("api", "--paginate") and "/comments" in args[2]:
+                return "0"
             return api(*args)
 
         code, _, err = self.run_main(failing)
