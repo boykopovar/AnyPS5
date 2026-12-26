@@ -14,7 +14,7 @@ if(NOT curlMbedDefinitions)
     set(curlMbedDefinitions "")
 endif()
 get_target_property(curlNgBinaryDir nghttp2_static BINARY_DIR)
-set(curlProjectSetup "include([=[${CMAKE_CURRENT_SOURCE_DIR}/src/SocketBackend.cmake]=])\n")
+set(curlProjectSetup "include([=[${CMAKE_CURRENT_SOURCE_DIR}/src/SocketBackend.cmake]=])\ninclude([=[${CMAKE_CURRENT_SOURCE_DIR}/src/FileBackend.cmake]=])\n")
 if(DEFINED CMAKE_C_COMPILER_LAUNCHER)
     file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/CompilerLauncher.cmake
         CONTENT "set(CMAKE_C_COMPILER_LAUNCHER [=[@CMAKE_C_COMPILER_LAUNCHER@]=])\n" @ONLY)
@@ -106,6 +106,7 @@ endif()
 
 add_library(libcurl SHARED EXCLUDE_FROM_ALL
     Export.cpp
+    src/CurlFiles.cpp
     src/CurlFormat.cpp
     src/CurlSockets.cpp
     src/FormFree.cpp
@@ -153,6 +154,9 @@ if(BUILD_TESTING)
         target_link_libraries(${test_name} PRIVATE libcurl libkernel libc)
         if(test_topic MATCHES "^(Transfers|MimeCallback)$")
             target_link_libraries(${test_name} PRIVATE anyps5_curl_backend)
+        endif()
+        if(test_topic STREQUAL "Transfers" AND WIN32)
+            target_sources(${test_name} PRIVATE src/CurlFiles.cpp)
         endif()
         if(test_topic STREQUAL "Sockets" AND WIN32)
             target_link_libraries(${test_name} PRIVATE ws2_32)
