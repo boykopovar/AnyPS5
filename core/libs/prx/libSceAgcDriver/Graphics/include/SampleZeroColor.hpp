@@ -18,6 +18,7 @@ public:
 
     VkImage Image() const { return image; }
     VkImageView View() const { return view; }
+    const ImageAllocation& Memory() const { return allocation; }
     void RecordLoad(VkCommandBuffer commands) const;
     void RecordStore(VkCommandBuffer commands) const;
 
@@ -37,6 +38,7 @@ private:
 };
 
 bool DrawsSampleZeroColor(const Context& context, const State& state);
+[[noreturn]] void RefuseSampleZeroColor(const std::string& reason);
 std::string SampleZeroColorRefusal(const Context& context, const State& state);
 void ClearSampleZeroColors(VkDevice device);
 

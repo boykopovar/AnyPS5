@@ -1061,6 +1061,7 @@ private:
     bool attachable = false;
     std::map<std::tuple<VkFormat, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>, VkImageView> attachmentViews;
     std::map<std::tuple<VkFormat, std::uint32_t, std::uint32_t, std::uint32_t>, std::shared_ptr<SampleZeroColor>> sampleZeroColors;
+    std::vector<std::pair<std::optional<std::uint32_t>, std::uint64_t>> sampleZeroMemory;
     VkImage proxyImage = VK_NULL_HANDLE;
     ImageAllocation proxyAllocation;
     VkImageView proxyView = VK_NULL_HANDLE;

@@ -5670,11 +5670,11 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     }
     Require(!pipeline->ReordersSamples() || std::ranges::none_of(state.colors, [](const ColorTarget& color) { return color.staged; }), "a partial write of a multisampled packed color target on a device that puts the guest's samples in order is not implemented");
     if (sampleZeroColor) {
-        Require(!pipeline->ReordersSamples(), "a one-sample color target beside a multisampled depth target on a device that puts the guest's samples in order and has no mixed attachment samples is not implemented");
+        if (pipeline->ReordersSamples()) RefuseSampleZeroColor("the copy is not implemented for a draw that puts the guest's samples in order");
         for (std::size_t index = 0; index < targets.size(); ++index) {
             auto& binding = targets[index];
             const auto& color = binding.color;
-            Require(lean && binding.resident != nullptr && !binding.proxied && !color.volume && color.layers == 1u, "a one-sample color target beside a multisampled depth target on a device without mixed attachment samples needs one layer of a resident 2D image and a recorded draw");
+            if (!lean || binding.resident == nullptr || binding.proxied || color.volume || color.layers != 1u) RefuseSampleZeroColor("the copy needs one layer of a resident 2D image and a recorded draw");
             binding.sampleZeroColor = binding.resident->SampleZeroAttachment(color.format, color.mip, color.arraySlice, state.samples);
             targetViews[index] = binding.sampleZeroColor->View();
             framebufferOwners[index] = binding.sampleZeroColor;

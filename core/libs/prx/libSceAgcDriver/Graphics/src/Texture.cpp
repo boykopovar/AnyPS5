@@ -356,14 +356,21 @@ struct LiveImages {
     std::map<VkDevice, std::array<std::uint64_t, VK_MAX_MEMORY_HEAPS>> heapBytes;
 };
 
-void countLiveHeapBytes(LiveImages& live, const StorageTexture& texture, bool added) {
-    const auto heap = texture.MemoryHeap();
+void countLiveHeapBytes(LiveImages& live, VkDevice device, std::optional<std::uint32_t> heap, std::uint64_t bytes, bool added) {
     if (!heap) return;
-    const auto device = texture.Device();
     auto& heaps = live.heapBytes[device];
-    if (added) heaps[*heap] += texture.BudgetBytes();
-    else heaps[*heap] -= std::min(heaps[*heap], texture.BudgetBytes());
+    if (added) heaps[*heap] += bytes;
+    else heaps[*heap] -= std::min(heaps[*heap], bytes);
     if (std::all_of(heaps.begin(), heaps.end(), [](auto bytes) { return bytes == 0; })) live.heapBytes.erase(device);
+}
+
+std::optional<std::uint32_t> allocationHeap(const Context& context, const ImageAllocation& allocation) {
+    if (!allocation) return std::nullopt;
+    const auto type = allocation.MemoryType();
+    if (type >= std::min<std::uint32_t>(context.memory.memoryTypeCount, VK_MAX_MEMORY_TYPES)) return std::nullopt;
+    const auto heap = context.memory.memoryTypes[type].heapIndex;
+    if (heap >= std::min<std::uint32_t>(context.memory.memoryHeapCount, VK_MAX_MEMORY_HEAPS)) return std::nullopt;
+    return heap;
 }
 
 std::atomic<void (*)()> publishHookForTest{nullptr};
@@ -2302,7 +2309,7 @@ std::shared_ptr<StorageTexture> StorageTexture::CreateWithStorageFormat(const Co
         std::lock_guard lock(live.mutex);
         live.textures.push_back(texture.get());
         live.budgetBytes.fetch_add(texture->BudgetBytes(), std::memory_order_relaxed);
-        countLiveHeapBytes(live, *texture, true);
+        countLiveHeapBytes(live, texture->Device(), texture->MemoryHeap(), texture->BudgetBytes(), true);
     }
     if (profile) {
         auto& totals = Profile();
@@ -2996,9 +3003,18 @@ std::shared_ptr<SampleZeroColor> StorageTexture::SampleZeroAttachment(VkFormat f
     if (const auto found = sampleZeroColors.find(key); found != sampleZeroColors.end()) return found->second;
     const auto elementFormat = TextureDetiler::ImageElementFormat(BytesPerElement(descriptor.format));
     const bool planar = descriptor.dimension == TextureDimension::k2D || descriptor.dimension == TextureDimension::k2DArray;
-    Require(attachable && planar && mip < descriptor.mipCount && elementFormat != VK_FORMAT_UNDEFINED && AllowsViewFormat(format) && AllowsViewFormat(elementFormat) && StorageFormatOrUndefined(context, elementFormat) == elementFormat, "a one-sample color target drawn through a multisampled copy needs a 2D image with a storage view of its elements");
+    if (!(attachable && planar && mip < descriptor.mipCount && elementFormat != VK_FORMAT_UNDEFINED && AllowsViewFormat(format) && AllowsViewFormat(elementFormat) && StorageFormatOrUndefined(context, elementFormat) == elementFormat)) RefuseSampleZeroColor("the copy needs a 2D image with a storage view of its elements");
     const VkExtent2D extent{std::max(descriptor.width >> mip, 1u), std::max(descriptor.height >> mip, 1u)};
-    return sampleZeroColors.emplace(key, std::make_shared<SampleZeroColor>(context, format, elementFormat, extent, samples, elementLayerView(mip, layer))).first->second;
+    const auto copy = std::make_shared<SampleZeroColor>(context, format, elementFormat, extent, samples, elementLayerView(mip, layer));
+    sampleZeroColors.emplace(key, copy);
+    const auto heap = allocationHeap(context, copy->Memory());
+    const std::uint64_t bytes = copy->Memory().Size();
+    auto& live = Live();
+    std::lock_guard lock(live.mutex);
+    sampleZeroMemory.emplace_back(heap, bytes);
+    live.budgetBytes.fetch_add(bytes, std::memory_order_relaxed);
+    countLiveHeapBytes(live, context.device, heap, bytes, true);
+    return copy;
 }
 
 VkImageView StorageTexture::AttachmentProxyView() {
@@ -8880,7 +8896,13 @@ std::pair<VkDeviceSize, VkDeviceSize> StorageTexture::CachedMemoryOnHeap(VkDevic
     std::lock_guard lock(live.mutex);
     std::pair<VkDeviceSize, VkDeviceSize> total{};
     for (const auto* texture : live.textures) {
-        if (texture->context.device != device || !texture->Cached() || texture->MemoryHeap() != heap) continue;
+        if (texture->context.device != device || !texture->Cached()) continue;
+        for (const auto& [copyHeap, bytes] : texture->sampleZeroMemory) {
+            if (copyHeap != heap) continue;
+            total.first += bytes;
+            total.second += bytes;
+        }
+        if (texture->MemoryHeap() != heap) continue;
         total.first += texture->AllocationBytes();
         total.second += texture->BudgetBytes();
     }
@@ -8957,12 +8979,7 @@ std::uint64_t StorageTexture::LiveBudgetBytes(VkDevice device, std::uint32_t hea
 }
 
 std::optional<std::uint32_t> StorageTexture::MemoryHeap() const {
-    if (!imageAllocation) return std::nullopt;
-    const auto type = imageAllocation.MemoryType();
-    if (type >= std::min<std::uint32_t>(context.memory.memoryTypeCount, VK_MAX_MEMORY_TYPES)) return std::nullopt;
-    const auto heap = context.memory.memoryTypes[type].heapIndex;
-    if (heap >= std::min<std::uint32_t>(context.memory.memoryHeapCount, VK_MAX_MEMORY_HEAPS)) return std::nullopt;
-    return heap;
+    return allocationHeap(context, imageAllocation);
 }
 
 std::pair<std::size_t, std::uint64_t> StorageTexture::LiveUncached(VkDevice device) {
@@ -10298,7 +10315,11 @@ StorageTexture::~StorageTexture() {
         std::lock_guard lock(live.mutex);
         if (std::erase(live.textures, this) != 0) {
             live.budgetBytes.fetch_sub(BudgetBytes(), std::memory_order_relaxed);
-            countLiveHeapBytes(live, *this, false);
+            countLiveHeapBytes(live, context.device, MemoryHeap(), BudgetBytes(), false);
+            for (const auto& [heap, bytes] : sampleZeroMemory) {
+                live.budgetBytes.fetch_sub(bytes, std::memory_order_relaxed);
+                countLiveHeapBytes(live, context.device, heap, bytes, false);
+            }
         }
     }
     // Cache eviction flushes first; anything still pending here is being torn down with the device.

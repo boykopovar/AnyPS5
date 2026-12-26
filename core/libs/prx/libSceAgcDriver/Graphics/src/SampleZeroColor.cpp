@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace AgcDriver::Graphics {
@@ -245,6 +246,10 @@ void SampleZeroColor::RecordStore(VkCommandBuffer commands) const {
 
 bool DrawsSampleZeroColor(const Context& context, const State& state) {
     return state.truncatedCoverage && (context.truncatedCoverageSampleCounts & state.samples) == 0;
+}
+
+void RefuseSampleZeroColor(const std::string& reason) {
+    throw std::runtime_error("AGC graphics: one-sample color targets beside a multisampled depth target require VK_AMD_mixed_attachment_samples, VK_NV_framebuffer_mixed_samples with truncated coverage reduction or a multisampled copy of the target (" + reason + ")");
 }
 
 std::string SampleZeroColorRefusal(const Context& context, const State& state) {

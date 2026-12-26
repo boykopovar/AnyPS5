@@ -1070,7 +1070,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
     const bool sampleZeroColor = DrawsSampleZeroColor(context, state);
     const bool truncatedAttachments = state.truncatedCoverage && !sampleZeroColor;
     if (sampleZeroColor) {
-        if (const auto refusal = SampleZeroColorRefusal(context, state); !refusal.empty()) throw std::runtime_error("AGC graphics: one-sample color targets beside a multisampled depth target require VK_AMD_mixed_attachment_samples, VK_NV_framebuffer_mixed_samples with truncated coverage reduction or multisampled storage images (" + refusal + ")");
+        if (const auto refusal = SampleZeroColorRefusal(context, state); !refusal.empty()) RefuseSampleZeroColor(refusal);
     }
     Require(state.conservativeRasterization == VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT || context.conservativeRasterization, "conservative rasterization requires VK_EXT_conservative_rasterization with at most 1/256 pixel of overestimation and degenerate triangles rasterized");
     ValidateProvokingVertex(context, state, shaders);
