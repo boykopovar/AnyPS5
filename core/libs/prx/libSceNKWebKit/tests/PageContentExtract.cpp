@@ -1,14 +1,21 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libSceNKWebKit/include/PageLoadExports.hpp"
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
+#include "tests/ProcessParametersFixture.hpp"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <source_location>
 #include <stdexcept>
 
 namespace {
+
+std::array<std::byte, 0x60> processParameters{};
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (!condition) {
@@ -42,6 +49,11 @@ void APS5_VABI OnResult(const void* result, const void* error, void* context) {
     state->callCount++;
 }
 
+void APS5_VABI OnResultWithError(const void* result, const void* error, void* context) {
+    Require(WKGetTypeID(error) == WKErrorGetTypeID() && WKErrorGetErrorCode(error) == 0);
+    OnResult(result, nullptr, context);
+}
+
 void APS5_VABI StopLoop(void*) {
     WKRunLoopStopMain();
 }
@@ -54,6 +66,8 @@ void RunLoopOnce() {
 }
 
 int main() {
+    Require(ProcessParametersFixture::Install(processParameters.data(), processParameters.size()));
+    const auto startProgram = [](std::uint32_t sdkVersion) { std::memcpy(processParameters.data() + 0x14, &sdkVersion, sizeof(sdkVersion)); };
     WKRunLoopInitializeMain();
     auto page = NKWebKit::Make<NKWebKit::Page>();
     const void* pageRef = page.Get();
@@ -93,6 +107,22 @@ int main() {
         }
     }
 
+    startProgram(0x05000000);
+    for (const bool isClosed : {false, true}) {
+        page->isClosed = isClosed;
+        for (const auto query : stringQueries) {
+            CallbackState state{};
+            query(pageRef, &state, OnResultWithError);
+            Require(state.callCount == 1 && state.type == WKStringGetTypeID() && state.size == 0);
+        }
+        CallbackState state{};
+        WKPageGetSelectionAsWebArchiveData(pageRef, &state, OnResultWithError);
+        Require(state.callCount == 1 && state.type == 0);
+        WKPageGetContentsAsMHTMLData(pageRef, &state, OnResultWithError);
+        RunLoopOnce();
+        Require(state.callCount == 1);
+    }
+    startProgram(0);
     page->isClosed = false;
 
     RequireInvalidArgument([] { WKPageGetContentsAsString(nullptr, nullptr, nullptr); });

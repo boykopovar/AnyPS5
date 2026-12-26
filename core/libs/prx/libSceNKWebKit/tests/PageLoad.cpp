@@ -1904,6 +1904,146 @@ void TestProgramOfWebKit616() {
     }
 }
 
+struct Asked {
+    Scene& scene;
+    const char* name;
+    Scene::Hook hook = nullptr;
+
+    void Ask(void (APS5_VABI *question)(const void*, void*, WKResultErrorFunction)) { question(scene.page, this, &Answered); }
+
+    static void APS5_VABI Answered(const void* answer, const void* error, void* context) {
+        const auto& asked = *static_cast<const Asked*>(context);
+        std::string text;
+        if (!answer) text = " null";
+        else if (WKGetTypeID(answer) == WKDataGetTypeID()) text = " data " + std::to_string(WKDataGetSize(answer));
+        else text = " " + Quoted(Owned(WKRetain(answer)));
+        asked.scene.Add(asked.name + text + (error ? ErrorText(error) : ""));
+        if (asked.hook) asked.hook(asked.scene);
+    }
+};
+
+void TestProgramOfWebKit610() {
+    const ProgramOf program(0x05000000);
+    struct Questions {
+        explicit Questions(Scene& scene) : text{scene, "text"}, tree{scene, "tree"}, bytecode{scene, "bytecode"}, samples{scene, "samples"}, selection{scene, "selection"} {}
+
+        void AskForTexts() {
+            text.Ask(WKPageGetContentsAsString);
+            tree.Ask(WKPageRenderTreeExternalRepresentation);
+        }
+
+        void AskForOthers() {
+            bytecode.Ask(WKPageGetBytecodeProfile);
+            samples.Ask(WKPageGetSamplingProfilerOutput);
+            selection.Ask(WKPageGetSelectionAsWebArchiveData);
+        }
+
+        Asked text, tree, bytecode, samples, selection;
+    };
+    const std::string noTexts = "\ntext '' '' 0 '' ''\ntree '' '' 0 '' ''";
+    const std::string noOthers = "\nbytecode '' '' 0 '' ''\nsamples '' '' 0 '' ''\nselection null '' 0 '' ''";
+    const std::string others = "\nbytecode ''\nsamples '' '' 0 '' ''\nselection data 0";
+    {
+        Scene scene("questions of a program of WebKit 610");
+        Questions questions(scene);
+        questions.AskForTexts();
+        questions.AskForOthers();
+        RequireEvents(scene, noTexts + noOthers);
+        scene.Load("<title>x</title>");
+        scene.hooks[Start] = [&](Scene&) { questions.AskForOthers(); };
+        scene.Turn();
+        const auto events = scene.TakeEvents();
+        const auto ended = events.find("\nbytecode '' '' 0 '' ''\nsamples '' '' 0 '' ''\n");
+        Require(ended != std::string::npos && ended < events.find("\ncommit") && events.find("\nselection data 0") != std::string::npos);
+        questions.AskForOthers();
+        RequireEvents(scene, "");
+        scene.Turn();
+        RequireEvents(scene, others);
+        Require(Stopped([&] { questions.text.Ask(WKPageGetContentsAsString); }) == "WKPageGetContentsAsString not implemented");
+        Require(Stopped([&] { questions.tree.Ask(WKPageRenderTreeExternalRepresentation); }) == "WKPageRenderTreeExternalRepresentation not implemented");
+
+        Scene other("two pages of a process in a program of WebKit 610", false, scene.page);
+        other.Turn();
+        other.TakeEvents();
+        Questions otherQuestions(other);
+        questions.AskForOthers();
+        otherQuestions.AskForOthers();
+        other.hooks[Terminated] = [&scene](Scene& at) {
+            Require(scene.events.ends_with("dTitle") && at.events.ends_with("\nterminated"));
+        };
+        WKPageTerminate(other.page);
+        Require(other.hooks[Terminated] == nullptr);
+        Require(scene.TakeEvents().starts_with(noOthers + "\nterminated\n. "));
+        Require(other.TakeEvents().starts_with(noOthers + "\nterminated"));
+        questions.AskForTexts();
+        RequireEvents(scene, noTexts);
+        scene.Turn();
+        RequireEvents(scene, "");
+    }
+    {
+        Scene scene("close with open questions in a program of WebKit 610");
+        Questions questions(scene);
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        Scene other("a page beside a closed one", false, scene.page);
+        scene.TakeEvents();
+        questions.AskForOthers();
+        WKPageClose(scene.page);
+        RequireEvents(scene, noOthers);
+        questions.AskForTexts();
+        questions.AskForOthers();
+        RequireEvents(scene, noTexts + noOthers);
+        scene.Turn();
+        RequireEvents(scene, "");
+        Require(WKPageGetProcessIdentifier(other.page) != 0);
+    }
+    struct Release {
+        const char* name;
+        Scene::Hook use;
+        std::string events;
+        std::string eventsOfOther;
+    };
+    const Release releases[]{
+        {"release with an open question", nullptr, "", ""},
+        {"terminate in the answer at the release", [](Scene& at) { WKPageTerminate(at.page); }, "\nterminated", "\nterminated"},
+        {"close in the answer at the release", [](Scene& at) { WKPageClose(at.page); }, "", ""},
+        {"retain and release in the answer at the release", [](Scene& at) { WKRelease(WKRetain(at.page)); }, "", ""},
+        {"load, ask and release a frame in the answer at the release", [](Scene& at) {
+            at.Load("<title>y</title>", "https://example.test/2");
+            Asked question{at, "question"};
+            question.Ask(WKPageGetSamplingProfilerOutput);
+            Require(!WKPageGetMainFrame(at.page) && !WKFrameGetPage(at.listener));
+            WKRelease(std::exchange(at.listener, nullptr));
+        }, "\nquestion '' '' 0 '' ''", ""},
+    };
+    for (const auto& release : releases) {
+        Scene other(release.name);
+        Scene scene(release.name, false, other.page);
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        scene.TakeEvents();
+        other.TakeEvents();
+        scene.listener = WKRetain(WKPageGetMainFrame(scene.page));
+        Asked samples{scene, "samples", release.use};
+        samples.Ask(WKPageGetSamplingProfilerOutput);
+        WKRelease(std::exchange(scene.view, nullptr));
+        RequireEvents(scene, "\nsamples '' '' 0 '' ''" + release.events);
+        RequireEvents(other, release.eventsOfOther);
+        scene.Turn();
+        RequireEvents(scene, "");
+    }
+    {
+        EndedPages pages("the process of the last page ends at once");
+        auto& [first, second, third] = pages;
+        first.stateHooks[ProcessesSwapped] = [](Scene& at) { WKPageClose(at.page); };
+        second.Load("<title>x</title>");
+        second.Turn();
+        RequireEvents(first, "\n. swap");
+        RequireEvents(second, kLoadCall);
+        Require(PageText(second.page) == "active 'H/a' prov - comm - pend 'H/a' title '' prog 0.10 | no frame");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1935,5 +2075,6 @@ int main() {
     TestProcessSwapPreference();
     TestConfiguration();
     TestProgramOfWebKit616();
+    TestProgramOfWebKit610();
     TestCallsThatStop();
 }

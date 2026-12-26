@@ -237,6 +237,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <iterator>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -399,13 +400,15 @@ void PageLoader::Close() {
     page.inspector->page = nullptr;
     if (page.backForwardList) static_cast<BackForwardList&>(*page.backForwardList).attached = false;
     disconnectFrame();
+    endQuestions(false);
     loaderClient.reset();
     navigationClient = {};
     page.focusedFrame = nullptr;
-    ++process->shutdownPreventingScopes;
-    DispatchOnMainRunLoop([closing = process, link = link] {
+    const std::size_t shutdownPreventingScope = ProgramWebKitVersion() == WebKitVersion::V610 ? 0 : 1;
+    process->shutdownPreventingScopes += shutdownPreventingScope;
+    DispatchOnMainRunLoop([closing = process, link = link, shutdownPreventingScope] {
         if (link->page) link->page->loader->isWebPageClosed = true;
-        --closing->shutdownPreventingScopes;
+        closing->shutdownPreventingScopes -= shutdownPreventingScope;
         closing->MaybeShutDown();
     });
     leaveProcess();
@@ -421,6 +424,10 @@ void PageLoader::Terminate() {
 
     ended->End();
     for (const auto& attached : pages) attached->loader->disconnectFrame();
+    if (ProgramWebKitVersion() == WebKitVersion::V610) {
+        for (const auto& attached : pages) resetPagesAndDispatchTermination({&attached, 1}, [&attached] { attached->loader->dispatchProcessDidTerminate(); });
+        return;
+    }
     resetPagesAndDispatchTermination(pages, [&pages] {
         for (const auto& attached : pages) attached->loader->dispatchProcessDidTerminate();
     });
@@ -430,7 +437,14 @@ void PageLoader::RequireNoWebPage(const char* function) const {
     if (hasRunningProcess()) NotImplemented_nid_no_patch(function);
 }
 
-void PageLoader::AskWebPage(WebProcess::Answer answer) {
+void PageLoader::AskWebPage(WebProcess::Answer answer, bool endsWithCommit) {
+    if (ProgramWebKitVersion() == WebKitVersion::V610) {
+        if (!hasRunningProcess()) return answer(false);
+        openQuestions.push_back({++lastQuestion, std::move(answer), endsWithCommit});
+        return post([question = lastQuestion](PageLoader& loader) {
+            loader.post([question](PageLoader& answering) { answering.answerQuestion(question); });
+        });
+    }
     if (!process->running) return DispatchOnMainRunLoop([answer = std::move(answer)] { answer(false); });
     const auto question = process->Ask(std::move(answer));
     if (isWebPageClosed) return;
@@ -438,11 +452,12 @@ void PageLoader::AskWebPage(WebProcess::Answer answer) {
 }
 
 void PageLoader::AskWebPageForText(std::function<void()> answerEmpty, const char* function) {
-    if (process->running && !process->pages.empty() && !isWebPageClosed) NotImplemented_nid_no_patch(function);
+    const bool isAnswerOfWebPage = ProgramWebKitVersion() == WebKitVersion::V610 ? hasRunningProcess() : process->running && !process->pages.empty() && !isWebPageClosed;
+    if (isAnswerOfWebPage) NotImplemented_nid_no_patch(function);
     AskWebPage([answerEmpty = std::move(answerEmpty), function](bool isFromWebPage) {
         if (isFromWebPage) NotImplemented_nid_no_patch(function);
         answerEmpty();
-    });
+    }, true);
 }
 
 void PageLoader::RequireNoDocument(const char* function) const {
@@ -493,6 +508,22 @@ void PageLoader::post(std::function<void(PageLoader&)> message) {
 void PageLoader::postByWayOfNetworkProcess(std::function<void(PageLoader&)> message) {
     if (ProgramWebKitVersion() != WebKitVersion::V616) return post(std::move(message));
     post([message = std::move(message)](PageLoader& loader) { loader.post(message); });
+}
+
+void PageLoader::answerQuestion(std::uint64_t question) {
+    const auto asked = std::ranges::find(openQuestions, question, &Question::identifier);
+    if (asked == openQuestions.end()) return;
+    const auto answer = std::move(asked->answer);
+    openQuestions.erase(asked);
+    answer(true);
+}
+
+void PageLoader::endQuestions(bool onlyThoseEndingWithCommit) {
+    auto ended = std::exchange(openQuestions, {});
+    const auto kept = std::ranges::stable_partition(ended, [&](const Question& question) { return question.endsWithCommit || !onlyThoseEndingWithCommit; });
+    openQuestions.assign(std::make_move_iterator(kept.begin()), std::make_move_iterator(kept.end()));
+    ended.erase(kept.begin(), kept.end());
+    for (const auto& question : ended) question.answer(false);
 }
 
 void PageLoader::launchProcess(const char* function) {
@@ -556,6 +587,7 @@ void PageLoader::resetStateAfterProcessExited() {
     policyLoad = nullptr;
     provisionalLoad = nullptr;
     documentLoad = nullptr;
+    endQuestions(false);
     pageLoadState.Reset();
 }
 
@@ -690,6 +722,7 @@ void PageLoader::didCommitLoad(const Load& load) {
     const auto certificateInfo = ProgramWebKitVersion() == WebKitVersion::V616 ? nullptr : Make<CertificateInfo>();
     pageLoadState.DidCommitLoad(certificateInfo);
     const auto frame = page.mainFrame;
+    endQuestions(true);
     frame->loadState = kFrameCommitted;
     frame->certificateInfo = certificateInfo;
     frame->url = std::exchange(frame->provisionalURL, nullptr);

@@ -135,7 +135,7 @@ public:
     void Close();
     void Terminate();
     void RequireNoWebPage(const char* function) const;
-    void AskWebPage(WebProcess::Answer answer);
+    void AskWebPage(WebProcess::Answer answer, bool endsWithCommit);
     void AskWebPageForText(std::function<void()> answerEmpty, const char* function);
     void RequireNoDocument(const char* function) const;
     void RequireNoRenderTree(const char* function) const;
@@ -155,9 +155,17 @@ private:
         Page* page;
     };
 
+    struct Question {
+        std::uint64_t identifier;
+        WebProcess::Answer answer;
+        bool endsWithCommit;
+    };
+
     bool hasRunningProcess() const;
     void post(std::function<void(PageLoader&)> message);
     void postByWayOfNetworkProcess(std::function<void(PageLoader&)> message);
+    void answerQuestion(std::uint64_t question);
+    void endQuestions(bool onlyThoseEndingWithCommit);
     void launchProcess(const char* function);
     void leaveProcess();
     void disconnectFrame();
@@ -201,6 +209,8 @@ private:
     std::shared_ptr<Link> link;
     Retained<FramePolicyListener> activeListener;
     std::uint64_t lastNavigationID = 0;
+    std::vector<Question> openQuestions;
+    std::uint64_t lastQuestion = 0;
 
     Load policyLoad;
     Load provisionalLoad;

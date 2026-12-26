@@ -1,6 +1,7 @@
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/PageLoader.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/RunLoop.hpp"
 
 #include <cstdint>
@@ -11,23 +12,31 @@
 
 namespace {
 
-void Ask(const NKWebKit::Page& page, NKWebKit::WebProcess::Answer answer) {
-    if (page.loader) return page.loader->AskWebPage(std::move(answer));
+void Ask(const NKWebKit::Page& page, NKWebKit::WebProcess::Answer answer, bool endsWithCommit) {
+    if (page.loader) return page.loader->AskWebPage(std::move(answer), endsWithCommit);
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610) return answer(false);
     NKWebKit::DispatchOnMainRunLoop([answer = std::move(answer)] { answer(false); });
 }
 
-void AnswerEmptyString(void* context, WKResultErrorFunction callback) {
-    callback(NKWebKit::Make<NKWebKit::String>(std::u16string()).Get(), nullptr, context);
+NKWebKit::Retained<NKWebKit::Error> ErrorWithoutAnswer() {
+    if (NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610) return nullptr;
+    return NKWebKit::Make<NKWebKit::Error>(u"", 0, u"", "");
 }
 
-void AskForProfile(const NKWebKit::Page& page, void* context, WKResultErrorFunction callback) {
-    if (callback) Ask(page, [context, callback](bool) { AnswerEmptyString(context, callback); });
+void AnswerEmptyString(void* context, WKResultErrorFunction callback, bool isAnswer) {
+    const auto error = isAnswer ? nullptr : ErrorWithoutAnswer();
+    callback(NKWebKit::Make<NKWebKit::String>(std::u16string()).Get(), error.Get(), context);
+}
+
+void AskForProfile(const NKWebKit::Page& page, void* context, WKResultErrorFunction callback, bool webPageAnswers) {
+    if (!callback) return;
+    Ask(page, [context, callback, webPageAnswers](bool isFromWebPage) { AnswerEmptyString(context, callback, isFromWebPage && webPageAnswers); }, true);
 }
 
 void AskForText(const NKWebKit::Page& page, void* context, WKResultErrorFunction callback, const char* function) {
     if (!callback) return;
-    if (!page.loader) return AskForProfile(page, context, callback);
-    page.loader->AskWebPageForText([context, callback] { AnswerEmptyString(context, callback); }, function);
+    if (!page.loader) return AskForProfile(page, context, callback, false);
+    page.loader->AskWebPageForText([context, callback] { AnswerEmptyString(context, callback, false); }, function);
 }
 
 }  // namespace
@@ -35,7 +44,7 @@ void AskForText(const NKWebKit::Page& page, void* context, WKResultErrorFunction
 extern "C" {
 
 void APS5_VABI WKPageGetBytecodeProfile(const void* pageRef, void* context, WKResultErrorFunction callback) {
-    AskForProfile(*NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__), context, callback);
+    AskForProfile(*NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__), context, callback, true);
 }
 
 void APS5_VABI WKPageGetContentsAsMHTMLData(const void* pageRef, void*, WKResultErrorFunction) {
@@ -47,7 +56,7 @@ void APS5_VABI WKPageGetContentsAsString(const void* pageRef, void* context, WKR
 }
 
 void APS5_VABI WKPageGetSamplingProfilerOutput(const void* pageRef, void* context, WKResultErrorFunction callback) {
-    AskForProfile(*NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__), context, callback);
+    AskForProfile(*NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__), context, callback, false);
 }
 
 void APS5_VABI WKPageGetSelectionAsWebArchiveData(const void* pageRef, void* context, WKResultErrorFunction callback) {
@@ -55,8 +64,9 @@ void APS5_VABI WKPageGetSelectionAsWebArchiveData(const void* pageRef, void* con
     if (!callback) return;
     Ask(*page, [context, callback](bool isFromWebPage) {
         const auto data = isFromWebPage ? NKWebKit::Make<NKWebKit::Data>(std::vector<std::uint8_t>()) : nullptr;
-        callback(data.Get(), nullptr, context);
-    });
+        const auto error = isFromWebPage ? nullptr : ErrorWithoutAnswer();
+        callback(data.Get(), error.Get(), context);
+    }, false);
 }
 
 void APS5_VABI WKPageRenderTreeExternalRepresentation(const void* pageRef, void* context, WKResultErrorFunction callback) {
