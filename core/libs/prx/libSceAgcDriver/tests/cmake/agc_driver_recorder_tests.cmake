@@ -772,7 +772,14 @@ if(BUILD_TESTING)
         PASS_REGULAR_EXPRESSION "a failed check stopped the test with a texture upload in its open batch"
         FAIL_REGULAR_EXPRESSION "recorder teardown")
     add_test(NAME agc_recorder_upload_scratch COMMAND agc_driver_recorder_tests --upload-scratch-only)
-    set_tests_properties(agc_recorder_upload_scratch PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    add_test(NAME agc_dispatch_argument_ring COMMAND agc_driver_recorder_tests --dispatch-arguments-only)
+    add_test(NAME agc_dispatch_argument_ring_checkpoints COMMAND agc_driver_recorder_tests --dispatch-arguments-only)
+    set_tests_properties(agc_recorder_upload_scratch agc_dispatch_argument_ring agc_dispatch_argument_ring_checkpoints PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    set_tests_properties(agc_dispatch_argument_ring_checkpoints PROPERTIES ENVIRONMENT "APS5_GPU_CHECKPOINTS=1")
+    if(WIN32)
+        set_tests_properties(agc_dispatch_argument_ring agc_dispatch_argument_ring_checkpoints PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     if(WIN32)
         set_tests_properties(agc_driver_host_import_lifetime agc_driver_host_import_mutation_race agc_driver_unit_shadow agc_driver_unit_shadow_budget agc_small_tiled_shadow_label PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")

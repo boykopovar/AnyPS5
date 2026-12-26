@@ -341,12 +341,13 @@ public:
         static LostDeviceCheckedDispatchArguments instance;
         return instance;
     }
-    void Note(AgcDriver::FaultToken token, std::weak_ptr<Graphics::Buffer> buffer) noexcept {
+    void Note(AgcDriver::FaultToken token, std::weak_ptr<Graphics::Buffer> buffer, VkDeviceSize offset) noexcept {
         try {
             const std::scoped_lock lock(mutex);
             auto& slot = slots[static_cast<std::size_t>(token) % slots.size()];
             slot.token = token;
             slot.buffer = std::move(buffer);
+            slot.offset = offset;
             slot.checked = true;
         } catch (...) {
         }
@@ -370,8 +371,8 @@ public:
             static auto* keptPastDeviceLoss = new std::vector<std::shared_ptr<Graphics::Buffer>>();
             keptPastDeviceLoss->push_back(buffer);
             const std::size_t bytes = static_cast<std::size_t>(count) * sizeof(std::uint32_t);
-            if (!buffer->Mapped() || buffer->Size() < bytes) return AgcDriver::DeviceFaultCheckedWords::deviceLocal;
-            std::memcpy(words, buffer->Bytes().data(), bytes);
+            if (!buffer->Mapped() || slot.offset > buffer->Size() || bytes > buffer->Size() - slot.offset) return AgcDriver::DeviceFaultCheckedWords::deviceLocal;
+            std::memcpy(words, buffer->Bytes().data() + slot.offset, bytes);
             return AgcDriver::DeviceFaultCheckedWords::read;
         } catch (...) {
             return AgcDriver::DeviceFaultCheckedWords::none;
@@ -382,6 +383,7 @@ private:
     struct Slot {
         AgcDriver::FaultToken token = 0;
         std::weak_ptr<Graphics::Buffer> buffer;
+        VkDeviceSize offset = 0;
         bool checked = false;
     };
     std::mutex mutex;
@@ -7207,6 +7209,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     }
     const Graphics::Recorder::IndirectSite indirectSite{record.programAddress, record.shader != nullptr && record.shader->program != nullptr ? record.shader->program->variantId : 0, arguments, GuestMemory::GpuLockThreadTag()};
     std::shared_ptr<Graphics::Buffer> threadArguments;
+    VkDeviceSize threadArgumentsOffset = 0;
     if (record.threadGroup != std::array<std::uint32_t, 3>{}) {
         const bool readsLimit = record.shader->program->dispatchThreadLimit;
         const auto bound = readsLimit ? resources.boundShaderData(*record.shader, record.bindings.get()) : std::nullopt;
@@ -7216,9 +7219,11 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         const VkDeviceSize limitByte = readsLimit ? bound->offset + static_cast<VkDeviceSize>(limitDword - 3) * sizeof(std::uint32_t) : 0;
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
         if (argumentImport != nullptr) {
-            threadArguments = std::make_shared<Graphics::Buffer>(context, 24, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-            Graphics::Require(recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), threadArguments->DeviceAddress(), &record.threadGroup, &indirectSite), "Vulkan dispatch: thread-dimension indirect arguments need the argument kernel");
-            const VkBufferCopy limit{12, limitByte, 12};
+            const auto slice = recorder.DispatchArguments(24);
+            threadArguments = slice.buffer;
+            threadArgumentsOffset = slice.offset;
+            Graphics::Require(recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), slice.address, &record.threadGroup, &indirectSite), "Vulkan dispatch: thread-dimension indirect arguments need the argument kernel");
+            const VkBufferCopy limit{threadArgumentsOffset + 12, limitByte, 12};
             if (readsLimit) context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, threadArguments->Handle(), data, 1, &limit);
             threadArgsComputed = true;
         } else if (readsLimit) {
@@ -7277,18 +7282,19 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     VkBuffer indirectBuffer = argumentImport != nullptr ? argumentImport->buffer : VK_NULL_HANDLE;
     VkDeviceSize indirectOffset = argumentImport != nullptr ? Graphics::HostImportOffset(*argumentImport, arguments) : 0;
     std::weak_ptr<Graphics::Buffer> checkedArguments;
+    VkDeviceSize checkedArgumentsOffset = 0;
     if (threadArguments != nullptr) {
         indirectBuffer = threadArguments->Handle();
-        indirectOffset = 0;
+        indirectOffset = threadArgumentsOffset;
         checkedArguments = threadArguments;
-        recorder.Keep(std::move(threadArguments));
-    } else if (argumentImport != nullptr && argumentImport->address != 0) {
-        auto checked = std::make_shared<Graphics::Buffer>(context, 12, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        if (recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), checked->DeviceAddress(), nullptr, &indirectSite)) {
-            indirectBuffer = checked->Handle();
-            indirectOffset = 0;
-            checkedArguments = checked;
-            recorder.Keep(std::move(checked));
+        checkedArgumentsOffset = threadArgumentsOffset;
+    } else if (argumentImport != nullptr && argumentImport->address != 0 && recorder.DispatchArgumentsReady()) {
+        const auto slice = recorder.DispatchArguments(12);
+        if (recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), slice.address, nullptr, &indirectSite)) {
+            indirectBuffer = slice.buffer->Handle();
+            indirectOffset = slice.offset;
+            checkedArguments = slice.buffer;
+            checkedArgumentsOffset = slice.offset;
         }
     }
     std::uint32_t splitGroups = 0;
@@ -7344,7 +7350,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         faultToken = AgcDriver::FaultTokenRing::Instance().Claim();
         if (faultToken != 0) {
             if (checkedArguments.expired()) LostDeviceCheckedDispatchArguments::Instance().Clear(faultToken);
-            else LostDeviceCheckedDispatchArguments::Instance().Note(faultToken, std::move(checkedArguments));
+            else LostDeviceCheckedDispatchArguments::Instance().Note(faultToken, std::move(checkedArguments), checkedArgumentsOffset);
             AgcDriver::FaultTokenEntry entry;
             entry.submitSerial = recorder.OpenSerial();
             entry.programAddress = record.programAddress;
