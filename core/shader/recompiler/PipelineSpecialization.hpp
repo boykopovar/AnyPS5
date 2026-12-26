@@ -84,6 +84,7 @@ inline constexpr std::uint32_t PointRoundCoordMaxLodShift = 15u;
 inline constexpr std::uint32_t PointRoundCoordLodMask = 0xfffu;
 inline constexpr std::uint32_t PointRoundCoordFixedLevel = 1u << 27u;
 inline constexpr std::uint32_t PointRoundCoordGuestBiasBeyond = 1u << 28u;
+inline constexpr std::uint32_t ScaleUnnormalizedBase = 58880u;
 inline constexpr std::uint32_t GatherBorderBase = 59328u;
 
 inline constexpr std::uint32_t DescriptorIndex(std::uint32_t binding, std::uint32_t element) {
