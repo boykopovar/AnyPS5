@@ -10,7 +10,6 @@ namespace {
 
 using AgcDriver::DriverDetail::ActiveLabelWaiter;
 using AgcDriver::DriverDetail::ActiveLabelWaiterCount;
-using AgcDriver::DriverDetail::DefaultLabelIdle;
 using AgcDriver::DriverDetail::EffectiveLabelIdleDeadline;
 using AgcDriver::DriverDetail::LabelDeadlines;
 using AgcDriver::DriverDetail::ReadLabelDeadlines;
@@ -44,11 +43,10 @@ bool validSettings() {
     bool passed = true;
     for (const bool batchSubmit : {false, true}) {
         const int fallback = batchSubmit ? 100 : 250;
-        const int defaultIdle = static_cast<int>(DefaultLabelIdle.count());
-        passed &= checkDeadlines(nullptr, nullptr, batchSubmit, fallback, defaultIdle);
+        passed &= checkDeadlines(nullptr, nullptr, batchSubmit, fallback, fallback);
         passed &= checkDeadlines(nullptr, "0", batchSubmit, fallback, fallback);
         for (const auto& input : inputs) {
-            passed &= checkDeadlines(input.text, nullptr, batchSubmit, input.value, std::max(input.value, defaultIdle));
+            passed &= checkDeadlines(input.text, nullptr, batchSubmit, input.value, input.value);
             passed &= checkDeadlines("0", input.text, batchSubmit, 0, input.value);
         }
     }
@@ -64,12 +62,11 @@ bool invalidSettings() {
     bool passed = true;
     for (const bool batchSubmit : {false, true}) {
         const int fallback = batchSubmit ? 100 : 250;
-        const int defaultIdle = static_cast<int>(DefaultLabelIdle.count());
         for (const char* input : inputs) {
-            passed &= checkDeadlines(input, nullptr, batchSubmit, fallback, defaultIdle);
+            passed &= checkDeadlines(input, nullptr, batchSubmit, fallback, fallback);
             passed &= checkDeadlines(input, "3000", batchSubmit, fallback, 3000);
-            passed &= checkDeadlines("0", input, batchSubmit, 0, defaultIdle);
-            passed &= checkDeadlines("73", input, batchSubmit, 73, defaultIdle);
+            passed &= checkDeadlines("0", input, batchSubmit, 0, 0);
+            passed &= checkDeadlines("73", input, batchSubmit, 73, 73);
         }
     }
     return passed;
@@ -80,16 +77,15 @@ void optIn() {
     require(ReadLabelDeadlines(nullptr, "2000", false).idle == microseconds(2000), "APS5_LABEL_IDLE_FLUSH_US does not depend on batching");
     require(ReadLabelDeadlines(nullptr, "50", true).idle == microseconds(100), "APS5_LABEL_IDLE_FLUSH_US cannot go below the waiter deadline");
     require(ReadLabelDeadlines("60000000", "2000", true).idle == microseconds(60000000), "a waiter deadline past the idle one raises it");
-    require(ReadLabelDeadlines("60000000", nullptr, true).idle == microseconds(60000000), "a waiter deadline past the default idle one raises it");
 }
 
 void activeWaitersSelectTheWaiterDeadline() {
-    const LabelDeadlines batched = ReadLabelDeadlines(nullptr, nullptr, true);
-    const LabelDeadlines unbatched = ReadLabelDeadlines(nullptr, nullptr, false);
-    require(batched.waiter == microseconds(100), "batched waiter deadline is not 100 us");
-    require(unbatched.waiter == microseconds(250), "unbatched waiter deadline is not 250 us");
-    require(batched.idle == DefaultLabelIdle && unbatched.idle == DefaultLabelIdle, "default idle deadline is not decoupled from the waiter deadline");
-    require(DefaultLabelIdle == microseconds(4000), "default idle deadline is not 4 ms");
+    require(ReadLabelDeadlines(nullptr, nullptr, true).idle == microseconds(100), "unset idle deadline does not inherit the batched waiter deadline");
+    require(ReadLabelDeadlines(nullptr, nullptr, false).idle == microseconds(250), "unset idle deadline does not inherit the unbatched waiter deadline");
+    const LabelDeadlines batched = ReadLabelDeadlines(nullptr, "2000", true);
+    const LabelDeadlines unbatched = ReadLabelDeadlines(nullptr, "2000", false);
+    require(batched.waiter == microseconds(100) && unbatched.waiter == microseconds(250), "waiter deadlines are not 100 and 250 us");
+    require(batched.idle == microseconds(2000) && unbatched.idle == microseconds(2000), "the idle deadline override was not selected");
     require(ActiveLabelWaiterCount() == 0, "a waiter is counted before the test makes one");
     require(EffectiveLabelIdleDeadline(batched) == batched.idle && EffectiveLabelIdleDeadline(unbatched) == unbatched.idle, "an idle boundary did not use the idle deadline");
     {

@@ -67,7 +67,7 @@ void Driver::flushBetweenPackets(std::uint32_t queue, std::uint32_t header, bool
 
     bool outright = needsRecord;
     if (LabelBatchSubmit()) {
-        const auto grace = 4 * labelFlushDeadline();
+        const auto grace = 4 * labelIdleDeadline();
         const bool overdue = (deferredDue && now - deferred.since >= grace) || (pendingDue && now - *pending >= grace) || (capped && work >= 2 * batchCap());
         if (overdue) ++overdueLocks;
         outright = outright || overdue;

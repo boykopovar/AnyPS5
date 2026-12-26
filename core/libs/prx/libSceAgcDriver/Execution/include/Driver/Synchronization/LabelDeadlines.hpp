@@ -11,8 +11,6 @@
 
 namespace AgcDriver::DriverDetail {
 
-inline constexpr std::chrono::microseconds DefaultLabelIdle{4000};
-
 struct LabelDeadlines {
     std::chrono::microseconds waiter;
     std::chrono::microseconds idle;
@@ -38,7 +36,7 @@ inline LabelDeadlines ReadLabelDeadlines(const char* flushUs, const char* idleUs
     };
 
     const int waiter = parse(flushUs, batchSubmit ? 100 : 250);
-    const int idle = parse(idleUs, static_cast<int>(DefaultLabelIdle.count()));
+    const int idle = parse(idleUs, waiter);
     return {std::chrono::microseconds(waiter), std::chrono::microseconds(std::max(waiter, idle))};
 }
 

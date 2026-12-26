@@ -2,11 +2,13 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Packets/PacketHistory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelDeadlines.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -30,6 +32,9 @@ struct DriverTestAccess {
     static void FlushBetweenPackets() { Driver::Get().flushBetweenPackets(0, 0xc0001000u, false); }
     static std::chrono::microseconds LabelIdleDeadline() { return Driver::labelIdleDeadline(); }
     static std::chrono::microseconds LabelFlushDeadline() { return Driver::labelFlushDeadline(); }
+    static void WaitMemory(std::span<const std::uint32_t> packet, std::uint32_t queue, const PacketHistory& context, std::uint64_t received, bool heldAtSubmit) {
+        Driver::Get().waitMemory(packet, queue, context, received, heldAtSubmit);
+    }
 };
 
 }
@@ -97,6 +102,30 @@ void OpenBatchWithPendingLabel(AgcDriver::VulkanDevice& device, const GuestBlock
     Require(Recorder::PendingLabelSince().has_value(), "label deadline selection: the completion did not start the label flush deadline");
 }
 
+void RealWaitMemoryCountsWaiter(const GuestBlock& block) {
+    const auto address = block.Address() + 512u;
+    std::atomic_ref<std::uint32_t> gate(*reinterpret_cast<std::uint32_t*>(address));
+    gate.store(0u, std::memory_order_relaxed);
+    const std::array<std::uint32_t, 7> packet{0xc0053c00u, 0x13u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 1u, 0xffffffffu, 0x19u};
+    const AgcDriver::DriverDetail::PacketHistory history{};
+    std::exception_ptr failure;
+    std::thread waiter([&] {
+        try {
+            DriverTestAccess::WaitMemory(packet, 0u, history, 0u, false);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    });
+    const auto start = std::chrono::steady_clock::now();
+    while (AgcDriver::DriverDetail::ActiveLabelWaiterCount() == 0u && std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    const bool parked = AgcDriver::DriverDetail::ActiveLabelWaiterCount() == 1u;
+    gate.store(1u, std::memory_order_release);
+    waiter.join();
+    if (failure) std::rethrow_exception(failure);
+    Require(parked, "label deadline selection: a real waitMemory wait did not raise the active waiter count");
+    Require(AgcDriver::DriverDetail::ActiveLabelWaiterCount() == 0u, "label deadline selection: a finished waitMemory wait left the active waiter count raised");
+}
+
 int Run() {
     std::shared_ptr<AgcDriver::VulkanDevice> device = OpenVulkanTestDevice();
     if (device == nullptr) return VulkanTestSkipped;
@@ -138,6 +167,7 @@ int Run() {
             if (device->SubmittedEpoch() == epoch) device->SubmitRecorded(false);
             device->WaitIdle();
         }
+        RealWaitMemoryCountsWaiter(block);
     }
     device.reset();
     DriverTestAccess::Stop();
