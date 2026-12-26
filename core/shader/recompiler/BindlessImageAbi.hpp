@@ -72,6 +72,21 @@ inline constexpr std::uint32_t HeaderBinding = 3u;
 inline constexpr std::uint32_t NoSamplerClass = 0u;
 inline constexpr std::uint32_t DirectSamplerClass = 1u << 30u;
 inline constexpr std::uint32_t TableSamplerClass = Table::RuntimeSampler;
+inline constexpr std::uint32_t TableImageKeyClass = TableSamplerClass | (1u << 29u);
+inline constexpr std::uint32_t TableSamplerKeyClass = TableSamplerClass | (1u << 28u);
+inline constexpr std::uint32_t SamplerVariantWord = Table::InterfaceWord + 1u;
+
+namespace SamplerVariant {
+
+inline constexpr std::uint32_t Compare = 1u << 0u;
+inline constexpr std::uint32_t IntegerView = 1u << 1u;
+inline constexpr std::uint32_t PointFilter = 1u << 2u;
+inline constexpr std::uint32_t OpaqueWhite = 1u << 3u;
+inline constexpr std::uint32_t Srgb = 1u << 4u;
+inline constexpr std::uint32_t NumericMismatch = 1u << 5u;
+inline constexpr std::uint32_t NoSampler = 1u << 6u;
+
+}
 
 struct TableUse {
     std::uint64_t interfaceId = 0;
@@ -81,6 +96,19 @@ struct TableUse {
     bool operator==(const TableUse& other) const = default;
     auto operator<=>(const TableUse& other) const = default;
 };
+
+constexpr Table::Key MakeImageKey(std::span<const std::uint32_t, Table::DescriptorWords> descriptor, const TableUse& use) {
+    if (use.samplerClass == TableSamplerClass) return MakeKey(descriptor, use.interfaceId, TableImageKeyClass);
+    return MakeKey(descriptor, use.interfaceId, use.samplerClass, use.sampler);
+}
+
+constexpr Table::Key MakeSamplerKey(std::uint32_t variant, std::span<const std::uint32_t, Table::SamplerWords> sampler) {
+    Table::Key key{};
+    key[SamplerVariantWord] = variant;
+    key[Table::SamplerClassWord] = TableSamplerKeyClass;
+    for (std::uint32_t word = 0; word < Table::SamplerWords; ++word) key[Table::SamplerWord + word] = sampler[word];
+    return key;
+}
 
 class TableUses {
 public:

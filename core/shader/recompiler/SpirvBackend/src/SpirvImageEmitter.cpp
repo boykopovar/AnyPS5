@@ -4450,13 +4450,12 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
     }
     key[Table::InterfaceWord] = BindlessExtract(state, extra, 0u);
     key[Table::InterfaceWord + 1u] = BindlessExtract(state, extra, 1u);
-    key[Table::SamplerClassWord] = BindlessExtract(state, extra, 2u);
-    for (std::uint32_t word = 0; word < Table::SamplerWords; ++word) key[Table::SamplerWord + word] = addressed ? samplerRead[word] : BindlessExtract(state, samplerParameter, word);
+    key[Table::SamplerClassWord] = addressed ? constant(BindlessImageAbi::TableImageKeyClass) : BindlessExtract(state, extra, 2u);
+    for (std::uint32_t word = 0; word < Table::SamplerWords; ++word) key[Table::SamplerWord + word] = addressed ? constant(0u) : BindlessExtract(state, samplerParameter, word);
     const auto slow = negate(both(imageUsable, samplerUsable));
     if (addressed) null = either(null, binary(spv::OpINotEqual, boolean, binary(spv::OpBitwiseAnd, u32, counts, constant(BindlessSamplerRejected)), constant(0u)));
-    state.module.AddFunction(spv::OpStore, foundVariable, ConstantU32CompositeZero(state, 4u));
-    EmitIfCondition(state, both(negate(slow), negate(null)), [&] {
-        const auto hash = BindlessHash(state, key);
+    const auto search = [&](const std::array<std::uint32_t, Table::KeyWords>& wanted) {
+        const auto hash = BindlessHash(state, wanted);
         if (full) state.module.AddFunction(spv::OpStore, hashVariable, hash);
         const auto table = BindlessPair(state, BindlessHeaderWord(state, Table::HeaderTableLow), BindlessHeaderWord(state, Table::HeaderTableHigh));
         const auto mask = BindlessHeaderWord(state, Table::HeaderMask);
@@ -4479,7 +4478,7 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
         const auto at = [&](std::uint32_t word) { return BindlessPhysicalLoad(state, table, binary(spv::OpIAdd, u32, bucket, constant(word))); };
         const auto live = equal(at(Table::StateWord), constant(Table::LiveState));
         auto same = live;
-        for (std::uint32_t word = 0; word < Table::KeyWords; ++word) same = both(same, equal(at(word), key[word]));
+        for (std::uint32_t word = 0; word < Table::KeyWords; ++word) same = both(same, equal(at(word), wanted[word]));
         const auto hit = BindlessVector(state, at(Table::SlotWord), at(Table::ModeWord), at(Table::FaultWord), binary(spv::OpIAdd, u32, at(Table::SamplerSlotWord), constant(1u)));
         const auto previous = load(foundVariable, uvec4);
         const auto selector = state.module.AllocateId();
@@ -4491,7 +4490,26 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
         state.module.AddFunction(spv::OpStore, stepVariable, binary(spv::OpIAdd, u32, step, constant(1u)));
         state.module.AddFunction(spv::OpBranch, loopHeader);
         EmitLabel(state, merge);
-    });
+    };
+    state.module.AddFunction(spv::OpStore, foundVariable, ConstantU32CompositeZero(state, 4u));
+    EmitIfCondition(state, both(negate(slow), negate(null)), [&] { search(key); });
+    const auto imageFound = load(foundVariable, uvec4);
+    auto samplerWanted = ConstantBool(state, false);
+    if (addressed) {
+        const auto variant = binary(spv::OpISub, u32, BindlessExtract(state, imageFound, 3u), constant(1u));
+        samplerWanted = both(binary(spv::OpINotEqual, boolean, BindlessExtract(state, imageFound, 3u), constant(0u)), both(equal(BindlessExtract(state, imageFound, 2u), constant(0u)), equal(binary(spv::OpBitwiseAnd, u32, variant, constant(BindlessImageAbi::SamplerVariant::NoSampler)), constant(0u))));
+        std::array<std::uint32_t, Table::KeyWords> samplerKey{};
+        samplerKey.fill(constant(0u));
+        samplerKey[BindlessImageAbi::SamplerVariantWord] = variant;
+        samplerKey[Table::SamplerClassWord] = constant(BindlessImageAbi::TableSamplerKeyClass);
+        for (std::uint32_t word = 0; word < Table::SamplerWords; ++word) samplerKey[Table::SamplerWord + word] = samplerRead[word];
+        EmitIfCondition(state, samplerWanted, [&] {
+            state.module.AddFunction(spv::OpStore, foundVariable, ConstantU32CompositeZero(state, 4u));
+            search(samplerKey);
+        });
+        for (std::uint32_t word = 0; full && word < Table::SamplerWord; ++word) key[word] = Select(state, u32, samplerWanted, samplerKey[word], key[word]);
+        std::copy_n(samplerRead.begin(), Table::SamplerWords, key.begin() + Table::SamplerWord);
+    }
     const auto found = load(foundVariable, uvec4);
     const auto present = binary(spv::OpINotEqual, boolean, BindlessExtract(state, found, 3u), constant(0u));
     const auto fault = BindlessExtract(state, found, 2u);
@@ -4511,7 +4529,7 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
             state.module.AddFunction(spv::OpStore, claimVariable, unset);
             state.module.AddFunction(spv::OpStore, settledVariable, unset);
             state.module.AddFunction(spv::OpStore, stepVariable, constant(0u));
-            const auto seenHash = load(hashVariable, u32);
+            const auto seenHash = addressed ? binary(spv::OpBitwiseXor, u32, load(hashVariable, u32), tag) : load(hashVariable, u32);
             const auto seenMask = binary(spv::OpISub, u32, seenSlots, constant(1u));
             const auto seenHeader = state.module.AllocateId();
             const auto seenBody = state.module.AllocateId();
@@ -4562,9 +4580,9 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
         });
     }
     const auto ok = equal(status, constant(BindlessOk));
-    const auto slot = Select(state, u32, ok, binary(spv::OpBitwiseAnd, u32, BindlessExtract(state, found, 0u), constant(BindlessImageAbi::SlotMask)), constant(0u));
-    const auto samplerSlot = Select(state, u32, ok, binary(spv::OpBitwiseAnd, u32, binary(spv::OpISub, u32, BindlessExtract(state, found, 3u), constant(1u)), constant(BindlessImageAbi::SlotMask)), constant(0u));
-    const auto result = BindlessVector(state, binary(spv::OpBitwiseOr, u32, binary(spv::OpShiftLeftLogical, u32, status, constant(BindlessStatusShift)), slot), Select(state, u32, ok, BindlessExtract(state, found, 1u), constant(InvalidTableSelector)), words[3], samplerSlot);
+    const auto slot = Select(state, u32, ok, binary(spv::OpBitwiseAnd, u32, BindlessExtract(state, imageFound, 0u), constant(BindlessImageAbi::SlotMask)), constant(0u));
+    const auto samplerSlot = Select(state, u32, addressed ? both(ok, samplerWanted) : ok, binary(spv::OpBitwiseAnd, u32, binary(spv::OpISub, u32, BindlessExtract(state, found, 3u), constant(1u)), constant(BindlessImageAbi::SlotMask)), constant(0u));
+    const auto result = BindlessVector(state, binary(spv::OpBitwiseOr, u32, binary(spv::OpShiftLeftLogical, u32, status, constant(BindlessStatusShift)), slot), Select(state, u32, ok, BindlessExtract(state, imageFound, 1u), constant(InvalidTableSelector)), words[3], samplerSlot);
     state.module.AddFunction(spv::OpReturnValue, result);
     state.module.AddFunction(spv::OpFunctionEnd);
     return function;
