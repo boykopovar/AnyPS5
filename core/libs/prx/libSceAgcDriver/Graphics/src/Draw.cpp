@@ -6468,8 +6468,11 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
         if (resources == nullptr || !resources->Reusable() || resources->SpaceReuse()) return miss(DrawRecipeMiss::TemplateGone);
     }
     Require(resources->Reusable(), "draw recipe over a non-reusable template");
+    const DrawMultisampleAttachments attachments(multisampleOwners);
+    const auto moved = resources->MovedReadOnlyBuffers(shaders, *recorder, &state.color);
+    if (!moved.has_value()) return miss(DrawRecipeMiss::Buffers);
     const auto proofStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    const bool proved = resources->ProveCurrent(shaders, &result.proof);
+    const bool proved = resources->ProveCurrent(shaders, &result.proof, *moved);
     if (profile) result.proofUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - proofStart).count();
     if (!proved) {
         SharedResourceCache().Remove(recipe.key, resources.get());
@@ -6480,8 +6483,6 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
         return miss(DrawRecipeMiss::Proof);
     }
     resources->RequireStorageDccKeysWritable();
-    const auto moved = resources->MovedReadOnlyBuffers(shaders, *recorder, &state.color);
-    if (!moved.has_value()) return miss(DrawRecipeMiss::Buffers);
     if (multisampled) {
         const auto& sources = resources->MultisampleSources();
         for (const auto& color : state.colors) {

@@ -8141,10 +8141,27 @@ RecipeOutcome VulkanDevice::DispatchRecipe(const ShaderRecompiler::RecompileResu
         }
         counters.verified.fetch_add(1, std::memory_order_relaxed);
     }
+    Graphics::ShaderResources::MoveProof moveProof;
+    std::optional<std::vector<Graphics::ShaderResources::MovedBuffer>> moved = std::vector<Graphics::ShaderResources::MovedBuffer>{};
+    if (recipe.movesBuffers) {
+        if (!DispatchMove() || Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoMovedRecipes)) return RecipeOutcome::Rebuild;
+        FlushBufferDepthPlanes(shader);
+        moved = hit->resources->MovedDispatchBuffers(shaders[0], state->recorder.get(), DispatchMoveBytes(), moveProof);
+        if (moved.has_value() && threadGroup != std::array<std::uint32_t, 3>{}) {
+            const auto data = hit->resources->shaderDataAllocation(shaders[0]);
+            if (data.has_value() && std::ranges::any_of(*moved, [&](const Graphics::ShaderResources::MovedBuffer& entry) { return entry.allocation == *data; })) moved.reset();
+        }
+        auto& moves = DispatchMoves();
+        moves.recipeChecked.fetch_add(1, std::memory_order_relaxed);
+        if (!moved.has_value()) {
+            moves.recipeRefused.fetch_add(1, std::memory_order_relaxed);
+            return RecipeOutcome::Rebuild;
+        }
+    }
     const auto waitedBefore = profile ? Graphics::Recorder::ThreadWaitedMs() : 0.0;
     const auto proofStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     Graphics::ShaderResources::ProofReport report;
-    const bool proved = hit->resources->ProveCurrent(shaders[0], &report);
+    const bool proved = hit->resources->ProveCurrent(shaders[0], &report, *moved);
     if (profile) {
         counters.proofNs.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - proofStart).count()), std::memory_order_relaxed);
         timer.add(PhaseResourcesHookWaits, Graphics::Recorder::ThreadWaitedMs() - waitedBefore);
@@ -8159,32 +8176,17 @@ RecipeOutcome VulkanDevice::DispatchRecipe(const ShaderRecompiler::RecompileResu
         return RecipeOutcome::Rebuild;
     }
     std::shared_ptr<Graphics::ShaderResources::DrawBindings> movedBindings;
-    if (recipe.movesBuffers) {
-        if (!DispatchMove() || Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoMovedRecipes)) return RecipeOutcome::Rebuild;
-        FlushBufferDepthPlanes(shader);
-        Graphics::ShaderResources::MoveProof moveProof;
-        auto moved = hit->resources->MovedDispatchBuffers(shaders[0], state->recorder.get(), DispatchMoveBytes(), moveProof);
-        if (moved.has_value() && threadGroup != std::array<std::uint32_t, 3>{}) {
-            const auto data = hit->resources->shaderDataAllocation(shaders[0]);
-            if (data.has_value() && std::ranges::any_of(*moved, [&](const Graphics::ShaderResources::MovedBuffer& entry) { return entry.allocation == *data; })) moved.reset();
-        }
+    if (!moved->empty()) {
         auto& moves = DispatchMoves();
-        moves.recipeChecked.fetch_add(1, std::memory_order_relaxed);
-        if (!moved.has_value()) {
+        movedBindings = hit->resources->PrepareDrawBindings(*state->recorder, *moved, true);
+        if (movedBindings == nullptr || movedBindings->allocation.set == VK_NULL_HANDLE) {
             moves.recipeRefused.fetch_add(1, std::memory_order_relaxed);
             return RecipeOutcome::Rebuild;
         }
-        if (!moved->empty()) {
-            movedBindings = hit->resources->PrepareDrawBindings(*state->recorder, *moved, true);
-            if (movedBindings == nullptr || movedBindings->allocation.set == VK_NULL_HANDLE) {
-                moves.recipeRefused.fetch_add(1, std::memory_order_relaxed);
-                return RecipeOutcome::Rebuild;
-            }
-            moves.recipeMoved.fetch_add(1, std::memory_order_relaxed);
-            moves.recipeBuffers.fetch_add(moveProof.buffers, std::memory_order_relaxed);
-            moves.recipeInPlace.fetch_add(moveProof.inPlace, std::memory_order_relaxed);
-            moves.recipeBytes.fetch_add(moveProof.bytes, std::memory_order_relaxed);
-        }
+        moves.recipeMoved.fetch_add(1, std::memory_order_relaxed);
+        moves.recipeBuffers.fetch_add(moveProof.buffers, std::memory_order_relaxed);
+        moves.recipeInPlace.fetch_add(moveProof.inPlace, std::memory_order_relaxed);
+        moves.recipeBytes.fetch_add(moveProof.bytes, std::memory_order_relaxed);
     }
     counters.proofPaths[static_cast<std::size_t>(report.path)].fetch_add(1, std::memory_order_relaxed);
     ++d.cacheHits;
@@ -8194,6 +8196,7 @@ RecipeOutcome VulkanDevice::DispatchRecipe(const ShaderRecompiler::RecompileResu
     RecordedDispatch record{&context, &shaders[0], hit->resources, hit->objects, recipe.pushes ? VkShaderStageFlags{VK_SHADER_STAGE_COMPUTE_BIT} : VkShaderStageFlags{0}, &recipe.pushBytes, x, y, z, arguments, nullptr, programAddress, dataRefresh, recipe.dataWordsHash, 0, &timer};
     record.resourceKeyMatched = verify != nullptr || recipe.movesBuffers;
     record.bindings = movedBindings;
+    record.movedBuffers = *moved;
     record.indirect = arguments != 0;
     record.threadGroup = threadGroup;
     if (arguments != 0) decideIndirect(record, outcome, groupsText);
