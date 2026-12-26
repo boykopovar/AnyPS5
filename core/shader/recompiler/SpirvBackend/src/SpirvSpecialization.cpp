@@ -579,20 +579,20 @@ private:
                 }
             }
             if (op == spv::OpLogicalAnd && instruction.size() == 5u) {
-                if (const auto left = value(instruction[3]); left && *left != 0u) {
-                    instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], instruction[4]});
+                if (const auto left = value(instruction[3]); left) {
+                    instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], *left != 0u ? instruction[4] : instruction[3]});
                     changed = true;
-                } else if (const auto right = value(instruction[4]); right && *right != 0u) {
-                    instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], instruction[3]});
+                } else if (const auto right = value(instruction[4]); right) {
+                    instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], *right != 0u ? instruction[3] : instruction[4]});
                     changed = true;
                 }
             }
             if (op == spv::OpLogicalOr && instruction.size() == 5u) {
-                if (const auto left = value(instruction[3]); left && *left == 0u) {
-                    instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], instruction[4]});
+                if (const auto left = value(instruction[3]); left) {
+                    instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], *left == 0u ? instruction[4] : instruction[3]});
                     changed = true;
-                } else if (const auto right = value(instruction[4]); right && *right == 0u) {
-                    instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], instruction[3]});
+                } else if (const auto right = value(instruction[4]); right) {
+                    instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], *right == 0u ? instruction[3] : instruction[4]});
                     changed = true;
                 }
             }

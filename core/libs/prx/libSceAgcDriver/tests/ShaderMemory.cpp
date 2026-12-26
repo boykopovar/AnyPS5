@@ -311,9 +311,12 @@ void verifyFrontendPair() {
     const auto request = FrontendRequest(code, buffer);
     auto partial = request;
     partial.context.compute->partialThreads = {33u, 1u, 1u};
+    auto reshaped = request;
+    reshaped.context.compute->numThreads = {32u, 2u, 1u};
     const auto freshFull = PrepareResourceProgram(request);
     const auto freshPartial = PrepareResourceProgram(partial);
-    require(ProgramToString(freshFull) != ProgramToString(freshPartial), "frontend pair: fixture does not distinguish full and partial threads");
+    const auto freshReshaped = PrepareResourceProgram(reshaped);
+    require(ProgramToString(freshFull) == ProgramToString(freshPartial), "frontend pair: full and partial threads diverged in IR");
     const auto storeThreadLimits = [](const IrProgram& program) {
         std::vector<const IrValue*> pending;
         for (const auto* block : program.BlockOrder()) {
@@ -338,10 +341,10 @@ void verifyFrontendPair() {
         }
         return axes;
     };
-    require(storeThreadLimits(freshFull) == 0u && storeThreadLimits(freshPartial) == 7u, "frontend pair: buffer-store predicate does not retain all partial-thread bounds");
+    require(storeThreadLimits(freshFull) == 7u && storeThreadLimits(freshPartial) == 7u, "frontend pair: buffer-store predicate does not retain all partial-thread bounds");
     require(!freshFull.Resources().memoryInfo.empty() && !freshFull.Resources().descriptorSources.empty() && !freshFull.Info().buffers.empty(), "frontend pair: fixture has no buffer resources");
 
-    for (const bool partialFirst : {false, true}) {
+    for (const bool reshapedFirst : {false, true}) {
         ShaderPreparationContext preparation;
         std::shared_ptr<const PreparedControlFlow> retained;
         {
@@ -353,12 +356,12 @@ void verifyFrontendPair() {
             require((preparation.AcquireFrontend(request) == retained) == reuse, "frontend pair: mutating the caller's code changed the retained frontend");
         }
         require((preparation.AcquireFrontend(request) == retained) == reuse, "frontend pair: destroying the caller's code changed the retained frontend");
-        const auto first = PrepareResourceProgram(partialFirst ? partial : request, &preparation);
-        const auto second = PrepareResourceProgram(partialFirst ? request : partial, &preparation);
-        verifyFrontendProgram(first, partialFirst ? freshPartial : freshFull);
-        verifyFrontendProgram(second, partialFirst ? freshFull : freshPartial);
-        require(first.BlockOrder().front() != second.BlockOrder().front(), "frontend pair: full and partial variants share mutable IR");
-        const auto repeated = PrepareResourceProgram(partialFirst ? partial : request, &preparation);
+        const auto first = PrepareResourceProgram(reshapedFirst ? reshaped : request, &preparation);
+        const auto second = PrepareResourceProgram(reshapedFirst ? request : reshaped, &preparation);
+        verifyFrontendProgram(first, reshapedFirst ? freshReshaped : freshFull);
+        verifyFrontendProgram(second, reshapedFirst ? freshFull : freshReshaped);
+        require(first.BlockOrder().front() != second.BlockOrder().front(), "frontend pair: distinct compute shapes share mutable IR");
+        const auto repeated = PrepareResourceProgram(reshapedFirst ? reshaped : request, &preparation);
         verifyFrontendProgram(repeated, first);
         auto translated = request;
         translated.context.waveSize = 32u;
@@ -386,8 +389,8 @@ void verifyFrontendPair() {
         const auto& partialHandle = partialFirst ? first : second;
         const auto& fullArtifact = GetPreparedArtifact(*fullHandle);
         const auto& partialArtifact = GetPreparedArtifact(*partialHandle);
-        require(first->source != second->source, "frontend pair: full and partial fixtures did not exercise separate sources");
-        require(fullArtifact.spirv != partialArtifact.spirv, "frontend pair: full and partial threads share the same artifact");
+        require(first->source == second->source, "frontend pair: full and partial threads did not share one source");
+        require(fullArtifact.spirv == partialArtifact.spirv, "frontend pair: full and partial threads did not share one artifact");
         SrtRuntime runtime{};
         runtime.userData = buffer;
         runtime.shaderBase = full.shader.codeAddress;
@@ -395,6 +398,8 @@ void verifyFrontendPair() {
         const auto partialCapture = CaptureResources(limited, runtime, *partialHandle);
         const auto fullResult = MaterializeShader(full, *fullCapture, *fullHandle);
         const auto partialResult = MaterializeShader(limited, *partialCapture, *partialHandle);
+        require(!fullResult->dispatchThreadLimit && partialResult->dispatchThreadLimit, "frontend pair: full and partial results did not distinguish dispatchThreadLimit");
+        require(fullResult->spirv != partialResult->spirv, "frontend pair: full and partial results did not specialize SPIR-V");
         verifyResult(fullReference, *fullResult);
         verifyResult(partialReference, *partialResult);
     }

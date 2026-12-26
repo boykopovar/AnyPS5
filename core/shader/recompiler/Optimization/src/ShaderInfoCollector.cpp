@@ -180,6 +180,11 @@ void ValidateValueReferences(const IrProgram& program, ShaderStageInputInfo inpu
                                 return Fail("typed pixel scalar input is invalid");
                             }
                             break;
+                        case StageInputKind::PartialGroups:
+                            if (program.Resources().stage != IrShaderStage::Compute || component != 0u) {
+                                return Fail("typed compute scalar input is invalid");
+                            }
+                            break;
                         case StageInputKind::VertexIndex:
                         case StageInputKind::InstanceIndex:
                         case StageInputKind::BaseInstance:
@@ -468,6 +473,7 @@ void CollectBuiltinInputs(const IrProgram& program, ShaderInfo& info) {
                     info.layerExported = true;
                     break;
                 case StageInputKind::PackedAncillary:
+                case StageInputKind::PartialGroups:
                 case StageInputKind::Parameter:
                     break;
             }

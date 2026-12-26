@@ -3915,7 +3915,7 @@ void verifyCachedImageComponents(bool warm) {
             }
             const auto expected = swizzle | ((selector == 1 ? 192u : selector == 0 ? 64u : 0u) << 12);
             const auto runtimeImages = PipelineSpecialization::RuntimeDescriptorFields(true) ? 1u : 0u;
-            const auto component = 17u + runtimeImages * static_cast<std::uint32_t>(sizeof(RuntimeAbi::ResourceMetadata) / sizeof(std::uint32_t));
+            const auto component = 17u + 3u + runtimeImages * static_cast<std::uint32_t>(sizeof(RuntimeAbi::ResourceMetadata) / sizeof(std::uint32_t));
             require(result->runtimeImageCount == runtimeImages && result->shaderDataDwords == component + 1u && words.size() == component + 1u && words.at(component) == expected,
                     "cached dispatch lost its image component word after the user data and runtime image metadata");
         }

@@ -327,10 +327,13 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
             initialExec = &entryIr.ULessThan(builtin(StageInputKind::LocalInvocationIndex), entryIr.Constant(totalThreads));
         }
     }
-    if (options.stage == ShaderStageKind::Compute && options.inputInfo.compute->partialGroups) {
-        for (std::uint32_t axis = 0; axis < 3u; axis++) {
-            initialExec = &entryIr.LogicalAnd(*initialExec, entryIr.ULessThan(builtin(StageInputKind::GlobalInvocationId, axis), builtin(StageInputKind::DispatchThreadLimit, axis)));
+    if (options.stage == ShaderStageKind::Compute) {
+        IrValue* inBounds = &entryIr.ULessThan(builtin(StageInputKind::GlobalInvocationId, 0u), builtin(StageInputKind::DispatchThreadLimit, 0u));
+        for (std::uint32_t axis = 1u; axis < 3u; axis++) {
+            inBounds = &entryIr.LogicalAnd(*inBounds, entryIr.ULessThan(builtin(StageInputKind::GlobalInvocationId, axis), builtin(StageInputKind::DispatchThreadLimit, axis)));
         }
+        IrValue& fullGroups = entryIr.IEqual(builtin(StageInputKind::PartialGroups), entryIr.Constant(0u));
+        initialExec = &entryIr.LogicalAnd(*initialExec, entryIr.LogicalOr(fullGroups, *inBounds));
     }
     entryIr.SetExec(*initialExec);
     IrValue& initialMask = entryIr.Emit(IrOpcode::Ballot, IrOpcodeType(IrOpcode::Ballot), {initialExec});

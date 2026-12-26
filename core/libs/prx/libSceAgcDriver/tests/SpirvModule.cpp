@@ -1326,6 +1326,63 @@ void testSpecializedIdentitiesFold() {
     check(producers.contains(signedValue) && producers.at(signedValue) == spv::OpIAdd, "an addition of zero whose operand type differs from its result type was replaced by the operand");
 }
 
+void testSpecializedLogicalAbsorbingFold() {
+    SpirvModule module;
+    module.EmitCapability(spv::CapabilityShader);
+    const auto typeVoid = module.Type(spv::OpTypeVoid);
+    const auto typeBool = module.Type(spv::OpTypeBool);
+    const auto typePrivateBool = module.Type(spv::OpTypePointer, spv::StorageClassPrivate, typeBool);
+    const auto typeFunction = module.Type(spv::OpTypeFunction, typeVoid);
+    const auto constTrue = module.Constant(spv::OpConstantTrue, typeBool);
+    const auto constFalse = module.Constant(spv::OpConstantFalse, typeBool);
+    const auto input = module.DefineGlobalVariable(typePrivateBool, spv::StorageClassPrivate);
+    struct Case {
+        spv::Op op;
+        bool constantFirst;
+        bool constant;
+    };
+    constexpr Case cases[] = {
+        {spv::OpLogicalAnd, true, false},
+        {spv::OpLogicalAnd, false, false},
+        {spv::OpLogicalOr, true, true},
+        {spv::OpLogicalOr, false, true},
+    };
+    std::vector<std::uint32_t> outputs;
+    for (std::size_t index = 0; index < std::size(cases); ++index) outputs.push_back(module.DefineGlobalVariable(typePrivateBool, spv::StorageClassPrivate));
+    const auto mainId = module.AllocateId();
+    module.AddFunction(spv::OpFunction, typeVoid, mainId, spv::FunctionControlMaskNone, typeFunction);
+    module.AddFunction(spv::OpLabel, module.AllocateId());
+    const auto loaded = module.AllocateId();
+    module.AddFunction(spv::OpLoad, typeBool, loaded, input);
+    for (std::size_t index = 0; index < std::size(cases); ++index) {
+        const auto& item = cases[index];
+        const auto constant = item.constant ? constTrue : constFalse;
+        const auto result = module.AllocateId();
+        if (item.constantFirst) module.AddFunction(item.op, typeBool, result, constant, loaded);
+        else module.AddFunction(item.op, typeBool, result, loaded, constant);
+        module.AddFunction(spv::OpStore, outputs[index], result);
+    }
+    module.AddFunction(spv::OpReturn);
+    module.AddFunction(spv::OpFunctionEnd);
+    const auto folded = ShaderRecompiler::SpecializeSpirv(module.Finalize());
+    std::map<std::uint32_t, std::uint32_t> stored;
+    std::map<std::uint32_t, bool> boolConstants;
+    bool hasLogical = false;
+    for (std::size_t cursor = 5; cursor < folded.size() && (folded[cursor] >> 16u) != 0u; cursor += folded[cursor] >> 16u) {
+        const auto op = folded[cursor] & 0xffffu;
+        const auto count = folded[cursor] >> 16u;
+        if (op == spv::OpStore) stored[folded[cursor + 1u]] = folded[cursor + 2u];
+        if (op == spv::OpConstantTrue && count == 3u) boolConstants[folded[cursor + 2u]] = true;
+        if (op == spv::OpConstantFalse && count == 3u) boolConstants[folded[cursor + 2u]] = false;
+        if (op == spv::OpLogicalAnd || op == spv::OpLogicalOr) hasLogical = true;
+    }
+    check(!hasLogical, "a specialized absorbing logical operation was not folded away");
+    for (std::size_t index = 0; index < std::size(cases); ++index) {
+        const auto value = stored.at(outputs[index]);
+        check(boolConstants.contains(value) && boolConstants.at(value) == cases[index].constant, "a specialized absorbing logical operation did not fold to its absorbing constant");
+    }
+}
+
 std::vector<std::uint32_t> computeModule(std::uint32_t bound, std::initializer_list<std::uint32_t> globals, std::initializer_list<std::uint32_t> body, std::uint32_t voidType = 1u) {
     std::vector<std::uint32_t> words{
         spv::MagicNumber, 0x00010300u, 0u, bound, 0u,
@@ -1771,6 +1828,7 @@ int main() {
     testSpecializedIdentitiesFold();
     testIdTableForgetsClearedIds();
     testDecorationLookupFollowsItsTarget();
+    testSpecializedLogicalAbsorbingFold();
     testRepeatedTypesShareOneId();
     testOperandShapesDoNotCollide();
     testOperandKindsAgree();

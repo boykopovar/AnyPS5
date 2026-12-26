@@ -455,7 +455,6 @@ std::vector<std::uint32_t> ShaderDataDwordsFor(const IrBindingLayout& layout, st
         result[i] = snapshot.userData[reg - userDataBase];
     }
     if (layout.dispatchThreadLimit) {
-        if (partialThreads == std::array<std::uint32_t, 3>{}) fail("partial-group shader has no dispatch size");
         std::copy(partialThreads.begin(), partialThreads.end(), result.begin() + layout.DispatchThreadLimitDword());
     }
     for (const auto& entry : plan.imageMetadata) {
