@@ -202,6 +202,19 @@ def head_matches(repo, number, expected):
         raise ValueError(f"cannot verify current head for pull request #{number}")
     return pull_request["headRefOid"] == expected
 
+def post_comment(repo, number, body):
+    try:
+        pr_labels.gh("api", "-X", "POST", f"repos/{repo}/issues/{number}/comments", "-f", f"body={body}", attempts=1)
+    except subprocess.CalledProcessError as error:
+        try:
+            if commented(repo, number):
+                return
+        except (subprocess.CalledProcessError, ValueError, KeyError, TypeError) as check_error:
+            post_error = (error.stderr or str(error)).strip()
+            check_error_text = (check_error.stderr or str(check_error)).strip()
+            raise ValueError(f"comment POST failed ({post_error}); marker lookup failed ({check_error_text})") from error
+        raise
+
 
 def confirmed(repo, main, pr):
     if not pr.get("merge_head_matches", True):
@@ -290,7 +303,7 @@ def main(argv=None):
                     write_stdout(f"skipped #{pr['number']}: head changed after estimation\n")
                 else:
                     body = comment(pr["base"]) if args.base == "main" else comment(pr["base"], args.base)
-                    pr_labels.gh("api", "-X", "POST", f"repos/{repo}/issues/{pr['number']}/comments", "-f", f"body={body}")
+                    post_comment(repo, pr["number"], body)
                     write_stdout(f"commented on #{pr['number']}\n")
                     time.sleep(WRITE_PAUSE)
         except subprocess.CalledProcessError as error:
