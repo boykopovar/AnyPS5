@@ -2043,6 +2043,65 @@ void allocationRepeatTests(const Device& device) {
     std::cout << "allocation failure, repeat: two failures in one serve dropped " << failed.evicted << " idle entries once, down to the floor of 16 surfaces, and a failure at the floor, while the GPU hold still kept the dropped textures, dropped none\n";
 }
 
+void allocationReachableTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    const std::uint64_t page = TextureService::PageBytes;
+    TextureService::Options options;
+    options.worker = false;
+    options.idleSubmits = 1u;
+    options.budgetBytes = 16u * page;
+    options.deviceRoomSource = [] { return TextureService::DeviceRoom{8ull << 30u, 20ull << 30u}; };
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 12u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    const auto drawn = service.Register(fixture.Registration(12u, 16u));
+    const std::array<std::uint64_t, 1> drawnOnly{drawn};
+    service.Serve(drawnOnly, recorder);
+    std::vector<Table::Key> derived;
+    for (std::uint32_t record = 12u; record < 28u; ++record) {
+        fixture.records[record].image = record + 28u;
+        fixture.write(record, false);
+        derived.push_back(fixture.Key(record));
+    }
+    sampleRecords(fixture, 12u, 16u);
+    fixture.Dispatch(recorder, 0xa00u);
+    Advance(recorder);
+    recorder.Sync();
+    service.Serve(drawnOnly, recorder);
+    const auto reached = [&] { return static_cast<std::uint32_t>(std::ranges::count_if(derived, [&](const Table::Key& key) { return service.Find(key).has_value(); })); };
+    Require(reached() == 16u && service.Totals().pinnedBytes == 44u * page, "the GPU misses of the served table did not make its 16 rewritten records resident: " + std::to_string(reached()) + " resident, " + std::to_string(service.Totals().pinnedBytes / page) + " surfaces pinned");
+    Advance(recorder);
+    Advance(recorder);
+    fixture.resolver->failImage = fixture.records[60].image;
+    fixture.resolver->failCommits = 1u;
+    const auto fresh = service.Register(fixture.Registration(60u, 1u));
+    const std::array<std::uint64_t, 2> withFresh{drawn, fresh};
+    service.Serve(withFresh, recorder);
+    Require(fixture.resolver->failCommits == 0u, "the fixture did not fail the allocation");
+    const auto failed = service.Totals();
+    Require(failed.evicted == 12u && reached() == 16u, "a failed allocation dropped textures the served table still reaches through misses after the unserved table's idle entries went: " + std::to_string(failed.evicted) + " evicted, " + std::to_string(reached()) + " of 16 reached through misses kept");
+    Advance(recorder);
+    fixture.resolver->failImage = fixture.records[61].image;
+    fixture.resolver->failCommits = 1u;
+    const auto later = service.Register(fixture.Registration(61u, 1u));
+    const std::array<std::uint64_t, 3> withLater{drawn, fresh, later};
+    service.Serve(withLater, recorder);
+    Require(fixture.resolver->failCommits == 0u, "the fixture did not fail the second allocation");
+    const auto last = service.Totals();
+    Require(last.evicted == failed.evicted + 1u && reached() == 15u, "a failed allocation with only textures reached through misses left idle did not drop exactly one of them: " + std::to_string(last.evicted - failed.evicted) + " evicted, " + std::to_string(reached()) + " of 16 kept");
+    service.Serve(withLater, recorder);
+    for (const auto record : {60u, 61u}) {
+        const auto found = service.Find(fixture.Key(record));
+        Require(found && found->fault == 0u, "a texture was missing after its failed allocation was tried again");
+    }
+    recorder.Sync();
+    std::cout << "allocation failure, reachable: " << failed.evicted << " idle entries of an unserved table dropped and the 16 textures the served table reaches through misses kept; with only those left, a failure dropped " << (last.evicted - failed.evicted) << "\n";
+}
+
 void allocationIdleTests(const Device& device) {
     Fixture fixture(device);
     Recorder recorder(fixture.context, device.Timeline());
@@ -3632,6 +3691,7 @@ int main(int argc, char** argv) {
         deviceRoomFloorTests(*device);
         allocationEvictionTests(*device);
         allocationRepeatTests(*device);
+        allocationReachableTests(*device);
         allocationIdleTests(*device);
         allocationFloorTests(*device);
         allocationServeTests(*device);

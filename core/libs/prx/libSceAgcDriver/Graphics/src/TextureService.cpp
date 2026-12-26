@@ -1330,7 +1330,7 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
         std::uint64_t projected = pinnedBytes;
         std::map<const void*, std::uint32_t> dropping;
         for (const auto& [reachable, used, key] : idle) {
-            if (projected <= targetBytes) break;
+            if (projected <= targetBytes || (floorBytes != 0u && reachable && !releasable.empty())) break;
             const auto* owner = entries.at(key).resolution.owner.get();
             const auto found = owners.find(owner);
             if (found == owners.end() || found->second.bytes == 0u || ++dropping[owner] != found->second.references) continue;
