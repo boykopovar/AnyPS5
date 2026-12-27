@@ -145,11 +145,60 @@ def library_for_path(path, prx_root):
     return relative.parts[0] if relative.parts else prx_root.name
 
 
+def strip_comments(text):
+    output = []
+    block_comment = False
+    quote = None
+    escaped = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        following = text[index + 1] if index + 1 < len(text) else ""
+        if block_comment:
+            if char == "*" and following == "/":
+                output.extend((" ", " "))
+                index += 2
+                block_comment = False
+                continue
+            output.append(char if char in "\r\n" else " ")
+            index += 1
+            continue
+        if quote is not None:
+            output.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in ('"', "'"):
+            quote = char
+            output.append(char)
+            index += 1
+            continue
+        if char == "/" and following == "/":
+            while index < len(text) and text[index] not in "\r\n":
+                output.append(" ")
+                index += 1
+            continue
+        if char == "/" and following == "*":
+            output.extend((" ", " "))
+            index += 2
+            block_comment = True
+            continue
+        output.append(char)
+        index += 1
+    return "".join(output)
+
+
 def scan_file(path, prx_root, repo_root):
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return []
+    text = strip_comments(text)
     library = library_for_path(path, prx_root)
     try:
         rel_path = path.relative_to(repo_root).as_posix()
@@ -158,7 +207,6 @@ def scan_file(path, prx_root, repo_root):
     results = []
     kernel = {}
     for line_no, line in enumerate(text.splitlines(), 1):
-        line = line.partition("//")[0]
         if not any(token in line for token in ("0x8", "0X8", "-", "SCE_KERNEL_ERROR_")):
             continue
         match = CONST_DECL.match(line) or DEFINE_DECL.match(line) or ENUM_DECL.match(line)
