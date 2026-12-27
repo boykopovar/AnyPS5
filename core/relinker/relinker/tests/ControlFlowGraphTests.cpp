@@ -130,6 +130,15 @@ void CheckCallsBeforeZeroPadding() {
     indirect[1] = 0xd0;
     indirect[16] = 0xc3;
     RequireOffsets(*BuildControlFlowGraph(indirect, TextAddress, TextAddress, {}, pointers), {0});
+
+    const VirtualAddress unaligned = TextAddress + 5;
+    Bytes shifted(0x12, 0);
+    shifted[0] = 0xff;
+    shifted[1] = 0xd0;
+    shifted[11] = 0x55;
+    shifted[12] = 0xc3;
+    Require(BuildControlFlowGraph(shifted, unaligned, unaligned, {}, pointers)->ReachableVaddrs() == std::unordered_set<VirtualAddress>{unaligned},
+            "Zero padding up to an aligned address was followed when the text starts at an unaligned one");
 }
 
 void CheckCallsThatStillFallThrough() {
@@ -154,6 +163,14 @@ void CheckCallsThatStillFallThrough() {
     Bytes truncated{0xe8, 0, 0, 0, 0, 0, 0xc3};
     SetDisplacement(truncated, 1, 5, TextAddress + 6);
     RequireOffsets(*BuildControlFlowGraph(truncated, TextAddress, TextAddress, {}, pointers), {0, 5, 6});
+
+    const VirtualAddress unaligned = TextAddress + 5;
+    Bytes shifted(0x12, 0);
+    shifted[9] = 0xff;
+    shifted[10] = 0xd0;
+    shifted[17] = 0xc3;
+    Require(BuildControlFlowGraph(shifted, unaligned, unaligned + 9, {}, pointers)->ReachableVaddrs() == std::unordered_set<VirtualAddress>{unaligned + 9, unaligned + 11, unaligned + 13, unaligned + 15, unaligned + 17},
+            "A call that ends at an aligned address was taken as padded when the text starts at an unaligned one");
 }
 
 void CheckRelocatedTransfers() {

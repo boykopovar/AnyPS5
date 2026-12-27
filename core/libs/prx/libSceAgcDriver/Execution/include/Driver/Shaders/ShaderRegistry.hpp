@@ -351,6 +351,7 @@ void SubmitUrgentLibraryPrebuild(std::function<void()> task);
 bool LibraryPrebuildsWaiting();
 void PrioritizeLibraryPrebuilds(std::span<const std::uint64_t> programs);
 void SubmitComputePrebuild(std::function<void()> task);
+bool TrySubmitComputePrebuild(std::function<void()> task);
 void AwaitLibraryPrebuilds();
 void CloseRegistrationPreparation();
 unsigned RegistrationPreparationThreads();
@@ -386,6 +387,7 @@ struct OwnedRecompileRequest {
     std::vector<std::uint32_t> userData;
     std::vector<std::uint32_t> fallbacks;
     std::vector<std::uint32_t> splitState;
+    std::vector<std::uint32_t> liftedOffsets;
     std::vector<std::vector<std::byte>> regionBytes;
     std::vector<ShaderRecompiler::MemoryRegion> regions;
     std::vector<std::vector<std::uint32_t>> linkedWords;

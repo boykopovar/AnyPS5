@@ -35,6 +35,7 @@ namespace ShaderRecompiler {
         std::vector<MemoryRegion> memory;
         std::vector<std::uint32_t> linkedCallFallbacks;
         std::vector<std::uint32_t> splitState;
+        std::vector<std::uint32_t> liftedOffsets;
         std::vector<std::uint32_t> supportedCapabilities;
         std::vector<std::string> supportedExtensionStorage;
         std::vector<std::string_view> supportedExtensions;
@@ -47,7 +48,8 @@ namespace ShaderRecompiler {
     inline constexpr std::uint32_t DescriptorLimitsRequestVersion = 83u;
     inline constexpr std::uint32_t SharedInt64AtomicsRequestVersion = 89u;
     inline constexpr std::uint32_t CoupledDenormsRequestVersion = 92u;
-    inline constexpr std::uint32_t MeshLayerRequestVersion = 96u;
+    inline constexpr std::uint32_t LiftedOffsetsRequestVersion = 112u;
+    inline constexpr std::uint32_t MeshLayerRequestVersion = 84u;
 
     class RequestSerializer {
     public:
