@@ -10943,9 +10943,9 @@ void GuestBufferMemory::MarkStagedWrites() const {
     }
 }
 
-void GuestBufferMemory::PartialDwordStores(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const {
+void GuestBufferMemory::PartialDwordStores(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out, std::span<const std::pair<std::uint64_t, std::uint64_t>> except) const {
     for (const auto& [begin, end] : writes) {
-        if (((begin | end) & 3u) == 0) continue;
+        if (((begin | end) & 3u) == 0 || std::find(except.begin(), except.end(), std::pair(begin, end)) != except.end()) continue;
         const auto* found = owner(begin, end);
         if (found != nullptr && found->direct != nullptr) out.emplace_back(begin & ~std::uint64_t{3}, (end + 3) & ~std::uint64_t{3});
     }

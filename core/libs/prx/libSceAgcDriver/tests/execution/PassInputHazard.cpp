@@ -206,6 +206,14 @@ bool WriterFenced(std::uint64_t address, std::size_t bytes) {
     return recorder->StartDrawPass(0x5eed, false, false, AgcDriver::Graphics::PassAccess{{}, writes, {}, {}, false, false}).barrier;
 }
 
+bool StoreOnlyFenced(std::uint64_t address, std::size_t bytes) {
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    auto* recorder = AgcDriver::Graphics::Recorder::Active();
+    Require(recorder != nullptr, "pass input hazard: no active recorder");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> stores{{{address, address + bytes}}};
+    return recorder->StartDrawPass(0x5eed, false, false, AgcDriver::Graphics::PassAccess{{}, {}, {}, {}, false, false, stores}).barrier;
+}
+
 std::size_t Covered(AgcDriver::VulkanDevice& device, const Block& target) {
     AgcDriver::Graphics::StorageTexture::FlushPending(target.Address(), target.bytes, nullptr, "test read-back");
     device.WaitIdle();
@@ -251,6 +259,8 @@ int main() {
             Require(ReaderFenced(inputs.Address() + 5u, 1u), "pass input hazard: a read of the byte behind a buffer whose last DWORD an open pass stores whole took no barrier");
             Draw(*device, tail, written, nullptr, nullptr);
             Require(!ReaderFenced(inputs.Address() + 8u, 4u), "pass input hazard: a read behind the last DWORD of a buffer that an open pass stores to took a barrier");
+            Draw(*device, tail, written, nullptr, nullptr);
+            Require(!StoreOnlyFenced(inputs.Address(), 8u), "pass input hazard: a pass that only stores to a buffer that ends inside a DWORD, after another one that does, took a barrier");
             device->WaitIdle();
         }
         std::puts("pass input hazard tests passed");
