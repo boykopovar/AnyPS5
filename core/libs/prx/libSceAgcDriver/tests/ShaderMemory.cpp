@@ -11290,6 +11290,13 @@ void verifyMeshConfiguration() {
         std::vector<std::uint64_t> full;
         RecompileCacheKey::Build(fragment, full);
         require(masked != full, "the quad pixel mask is not part of the recompile cache key");
+        for (const std::uint8_t mask : {std::uint8_t{0x1}, std::uint8_t{0x6}, std::uint8_t{0x8}, std::uint8_t{0x9}}) {
+            fragment.context.pixel->quadPixelMask = mask;
+            std::vector<std::uint64_t> other;
+            RecompileCacheKey::Build(fragment, other);
+            require(other == masked, "quad pixel masks the shader reads at run time gave different recompile cache keys");
+        }
+        fragment.context.pixel->quadPixelMask = 0xfu;
         fragment.context.pixel->quadSampleMask = {0x1u, 0x2u, 0x0u, 0xffffu};
         const auto sampled = RequestSerializer{}.Deserialize(RequestSerializer{}.Serialize(fragment));
         require(sampled.request.context.pixel.has_value() && sampled.request.context.pixel->quadSampleMask == std::array<std::uint16_t, 4>{0x1u, 0x2u, 0x0u, 0xffffu}, "the quad sample masks were lost in serialization");
@@ -11924,8 +11931,16 @@ void verifyPositionExportComponents() {
     }};
     for (const auto& test : cases) {
         for (std::uint32_t component = 0; component < 4; ++component) {
-            const auto output = ShaderRecompiler::DecodePositionExportComponent(test.control, 1u, component);
+            const auto output = ShaderRecompiler::DecodePositionExportComponent(test.control, 1u, component, false);
             require(output.clipDistance == test.clip[component] && output.cullDistance == test.cull[component], "PA_CL_VS_OUT_CNTL decoded a position component to the wrong clip or cull distance");
+        }
+    }
+    constexpr std::uint32_t layerAndViewport = (1u << 18u) | (1u << 19u) | (1u << 21u);
+    for (const bool gcn : {false, true}) {
+        for (std::uint32_t component = 0; component < 4; ++component) {
+            const auto output = ShaderRecompiler::DecodePositionExportComponent(layerAndViewport, 1u, component, gcn);
+            require(output.layer == (component == 2u), "the misc vector's render target index was not read from z");
+            require(output.viewport == (component == (gcn ? 3u : 2u)), "the misc vector's viewport index was read from the wrong component");
         }
     }
 }
@@ -14189,6 +14204,69 @@ void verifyAnisotropicUnnormalizedSampler() {
     require(scaledFlag(populate(plane, planeDescriptor, sampler, mirroredAnisotropic)), "unnormalized anisotropic samplers: a mirrored S# without texel offsets was not scaled");
     require(scaledFlag(populate(plane, planeDescriptor, implicitOffset, anisotropic)), "unnormalized anisotropic samplers: an unmirrored implicit-LOD sample with a texel offset was not scaled");
     require(!scaledFlag(populate(plane, planeDescriptor, implicitOffset, mirroredAnisotropic)), "unnormalized anisotropic samplers: a mirrored implicit-LOD sample with a texel offset was scaled, which applies the offset after the mirror");
+}
+
+void verifyScaledAndSliceFilteredSamplers() {
+    using namespace ShaderRecompiler;
+    ImageResource plane{};
+    plane.resourceClass = ImageResourceClass::Sampled;
+    plane.numericClass = IrTextureNumericClass::Float;
+    plane.dimension = RdnaImageDimension::Dim2D;
+    plane.read = true;
+    ImageResource volume = plane;
+    volume.dimension = RdnaImageDimension::Dim3D;
+    SamplerResource sampler{};
+    sampler.uses = SamplerUseExplicitLod | SamplerUseImplicitLod;
+    ShaderInfo info;
+    info.images = {plane, volume};
+    info.samplers = {sampler, sampler};
+    info.sampledPairs.push_back({0u, 0u, 0u});
+    info.sampledPairs.push_back({1u, 1u, 0u});
+    info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(plane));
+    info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(volume));
+    ResourceSnapshot snapshot;
+    snapshot.images = {DescriptorValue{{0x00002000u, 0x03800000u, 0x0000c000u, 0x90000facu, 0u, 0u, 0u, 0u}, 8u}, DescriptorValue{{0x00001000u, 0x03800000u, 0x0000c000u, 0xa0000facu, 3u, 0u, 0u, 0u}, 8u}};
+    snapshot.samplers = {DescriptorValue{{0x00008892u, 0x00fff000u, 0x05f00000u, 0u}, 4u}, DescriptorValue{{0x00000092u, 0x00fff000u, 0x05500000u, 0u}, 4u}};
+    BindingAllocationResult allocation;
+    allocation.layout.descriptors.push_back({DescriptorBindingForImage(plane), {0u}});
+    allocation.layout.descriptors.push_back({DescriptorBindingForImage(volume), {1u}});
+    allocation.layout.descriptors.push_back({DescriptorBindingKind::Samplers, {0u, 1u}});
+    DescriptorBindingBuilder{}.Populate(allocation, info, IrShaderStage::Compute, 0u, snapshot, {});
+    std::map<std::uint32_t, std::uint32_t> constants;
+    for (const auto& constant : allocation.specialization) require(constants.emplace(constant.id, constant.value).second, "scaled and slice filtered samplers: a specialization constant was set twice");
+    const auto valueOf = [&](std::uint32_t id) { const auto found = constants.find(id); return found == constants.end() ? 0u : found->second; };
+    require(valueOf(PipelineSpecialization::ScaleUnnormalizedBase) == 1u && valueOf(PipelineSpecialization::ScaleUnnormalizedBase + 1u) == 0u, "scaled and slice filtered samplers: only the 2D image's sampler has to scale its coordinates");
+    require((valueOf(PipelineSpecialization::VolumeFilterBase + 1u) & VolumeFilter::NearestSlice) != 0u && valueOf(PipelineSpecialization::VolumeFilterBase) == 0u, "scaled and slice filtered samplers: only the 3D image's sampler has to filter slices");
+}
+
+void verifyGatheredHalfBorderSampler() {
+    using namespace ShaderRecompiler;
+    ImageResource plane{};
+    plane.resourceClass = ImageResourceClass::Sampled;
+    plane.numericClass = IrTextureNumericClass::Float;
+    plane.dimension = RdnaImageDimension::Dim2D;
+    plane.read = true;
+    const auto clampWord = [&](std::uint32_t uses, std::uint32_t word0) {
+        SamplerResource sampler{};
+        sampler.uses = uses;
+        ShaderInfo info;
+        info.images = {plane};
+        info.samplers = {sampler};
+        info.sampledPairs.push_back({0u, 0u, 0u});
+        info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(plane));
+        ResourceSnapshot snapshot;
+        snapshot.images = {DescriptorValue{{0x00002000u, 0x03800000u, 0x0000c000u, 0x90000facu, 0u, 0u, 0u, 0u}, 8u}};
+        snapshot.samplers = {DescriptorValue{{word0, 0x00fff000u, 0x04000000u, 0u}, 4u}};
+        BindingAllocationResult allocation;
+        allocation.layout.descriptors.push_back({DescriptorBindingForImage(plane), {0u}});
+        allocation.layout.descriptors.push_back({DescriptorBindingKind::Samplers, {0u}});
+        DescriptorBindingBuilder{}.Populate(allocation, info, IrShaderStage::Compute, 0u, snapshot, {});
+        return allocation.bindings.back().guestDescriptor.at(0);
+    };
+    require(clampWord(SamplerUseExplicitLod, 0x124u) == 0x124u, "half border sampler: a sampler that no gather uses was changed");
+    require(clampWord(SamplerUseGather, 0x124u) == 0x136u, "half border sampler: a gather does not keep the border on X and Y");
+    require(clampWord(SamplerUseGather | SamplerUseExplicitLod, 0x124u) == 0x136u, "half border sampler: a sampler shared by a sample and a gather does not keep the border");
+    require(clampWord(SamplerUseGather, 0x114u) == 0x116u && clampWord(SamplerUseGather, 0x0a2u) == 0x0b2u, "half border sampler: a gather changed an axis that is not in mode 4");
 }
 
 void verifyNullVolumeUnnormalizedSampler() {
@@ -18238,6 +18316,8 @@ int main(int argc, char** argv) {
         verifyUnusedUnnormalizedSampler();
         verifyNullVolumeUnnormalizedSampler();
     verifyAnisotropicUnnormalizedSampler();
+        verifyScaledAndSliceFilteredSamplers();
+        verifyGatheredHalfBorderSampler();
         verifyDsSwizzleFftMode();
         verifyWaveUniformValues();
         verifyTwoLaneUniformValues();

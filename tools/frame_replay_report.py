@@ -277,7 +277,10 @@ def parse_replay_result(stdout, stderr="", expected_commit=None, repeat=1):
             for key in ("replay_s", "p50"):
                 if type(entry.get(key)) not in (int, float) or not 0 <= entry[key] <= MAX_REPLAY_MEASUREMENT:
                     raise ValueError(f"pass.{key} must be a finite nonnegative number")
-        if len(passes) == 1 and (passes[0]["frames"] != native["frames"] or len(each) != max(0, native["frames"] - 1)):
+        measured = passes[1:] if len(passes) > 1 else passes
+        frames = sum(entry["frames"] for entry in measured)
+        intervals = sum(max(0, entry["frames"] - 1) for entry in measured)
+        if frames != native["frames"] or intervals != len(each):
             raise ValueError("native replay pass/frame counts disagree")
         _record_skipped_memory(native, result["issues"])
         result["native"] = native
