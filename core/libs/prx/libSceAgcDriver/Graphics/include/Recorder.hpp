@@ -318,6 +318,18 @@ public:
         std::byte* bytes = nullptr;
     };
     UploadSlice DrawUpload(std::size_t bytes);
+    static constexpr std::size_t DispatchArgumentChunk = std::size_t{64} << 10u;
+    struct DispatchArgumentSlice {
+        std::shared_ptr<Buffer> buffer;
+        VkDeviceSize offset = 0;
+        VkDeviceAddress address = 0;
+    };
+    DispatchArgumentSlice DispatchArguments(std::size_t bytes);
+    struct DispatchArgumentStatistics {
+        std::uint64_t chunks = 0;
+        std::uint64_t slices = 0;
+    };
+    static DispatchArgumentStatistics DispatchArgumentCounts();
     static constexpr std::size_t IndexRangeEntries = 16384;
     static constexpr std::size_t KeptIndexRangeIndices = 4096;
     bool KnownHighestIndex(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::optional<std::uint32_t>& highest, std::uint32_t* lowest = nullptr);
@@ -928,6 +940,8 @@ private:
         std::size_t keptBytes = 0;
         std::unordered_map<const void*, std::size_t> keptOwners;
         std::array<std::shared_ptr<DeviceBuffer>, static_cast<std::size_t>(UploadScratch::Count)> uploadScratch;
+        std::shared_ptr<Buffer> dispatchArguments;
+        VkDeviceSize dispatchArgumentsUsed = 0;
         std::vector<std::function<void()>> completions;
         std::vector<Validation> validations;
         std::uint32_t validationCount = 0;
