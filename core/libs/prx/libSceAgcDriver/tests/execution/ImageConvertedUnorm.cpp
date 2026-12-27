@@ -1519,12 +1519,13 @@ void CheckPlaneAccess(AgcDriver::VulkanDevice& device, std::uint8_t* texels, con
     }
 }
 
-void CheckPlanes(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
+void CheckPlanes(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint32_t scaledFormat = 0u) {
     constexpr PlaneCoordinates inside{0.3f / PlaneWidth, 0.7f / PlaneHeight};
     constexpr PlaneCoordinates outside{-7.7f / PlaneWidth, -1.2f / PlaneHeight};
     constexpr PlaneCoordinates distant{(32769.0f + 127.0f / 256.0f) / PlaneWidth, 0.7f / PlaneHeight};
     constexpr PlaneCoordinates belowCentre{2.499f / PlaneWidth, 1.499f / PlaneHeight};
     for (const auto& layout : PlaneFormats) {
+        if ((ScaledPlane(layout) ? layout.format : 0u) != scaledFormat) continue;
         CheckPlaneAccess(device, texels, layout, OpGatherLz, PointSampler, inside, "image_gather4_lz");
         CheckPlaneAccess(device, texels, layout, OpGatherLz, WrapBilinearSampler, outside, "wrapped image_gather4_lz");
         CheckPlaneAccess(device, texels, layout, OpGatherLz, BilinearSampler, belowCentre, "image_gather4_lz just below a texel centre");
@@ -1599,6 +1600,13 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--alpha-float") {
             CheckAlphaFloat(*device, texels);
             std::cout << "R10_G10_B10_A2_FLOAT image tests passed\n";
+            return 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--scaled-planes") {
+            const auto format = static_cast<std::uint32_t>(std::stoul(argv[2]));
+            Require(format == 32u || format == 33u || format == 39u || format == 40u || format == 46u || format == 47u, "unsupported scaled plane test format");
+            CheckPlanes(*device, texels, format);
+            std::cout << "scaled image sample and gather tests of format " << format << " passed\n";
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--planes") {
