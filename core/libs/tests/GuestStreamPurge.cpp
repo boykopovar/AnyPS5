@@ -104,6 +104,20 @@ void CheckPushbackReadByFread() {
     Require(fgetc_nid_postfix(&file.stream) == 'b', "a pushback read by fread does not come back");
 }
 
+#if defined(__linux__)
+void CheckDiscardReadAhead() {
+    BufferedStream file(_IOFBF, BufferStorage::Runtime);
+    Require(std::fwrite("abcdef", 1, 6, file.native) == 6 && std::fflush(file.native) == 0, "prepare buffered file");
+    Require(std::fseek(file.native, 0, SEEK_SET) == 0, "rewind buffered file");
+    for (const char expected : {'a', 'b', 'c'}) Require(fgetc_nid_postfix(&file.stream) == expected, "read before changing the file");
+    Require(Position(file.native) > 3, "the next byte is buffered");
+    Require(ungetc_nid_postfix('X', &file.stream) == 'X', "push back a byte before purging");
+    Require(::pwrite(::fileno(file.native), "q", 1, 3) == 1, "change the next file byte outside the stream buffer");
+    Require(fpurge_nid_postfix(&file.stream) == 0, "purge read-ahead while retaining pushback");
+    Require(fgetc_nid_postfix(&file.stream) == 'X' && fgetc_nid_postfix(&file.stream) == 'q', "read pushback then refreshed file content");
+}
+#endif
+
 void CheckInputAfterReopen() {
     constexpr const char* path = "guest_stream_purge.reopen.tmp";
     auto* replacement = std::fopen(path, "wb");
@@ -195,6 +209,20 @@ void CheckRepeatedPurgeWithMultipleBytes() {
     Require(fpurge_nid_postfix(&file.stream) == 0 && fgetc_nid_postfix(&file.stream) == 'e', "consumed multi-byte pushback does not return");
 }
 
+void CheckPurgeAfterReadingRestoredInput() {
+    BufferedStream file(_IOFBF, BufferStorage::Runtime);
+    Require(std::fwrite("abcdef", 1, 6, file.native) == 6 && std::fflush(file.native) == 0, "prepare restored-read input");
+    Require(std::fseek(file.native, 0, SEEK_SET) == 0, "rewind restored-read input");
+    for (const char expected : {'a', 'b', 'c'}) Require(fgetc_nid_postfix(&file.stream) == expected, "read before single-byte pushback");
+    Require(ungetc_nid_postfix('X', &file.stream) == 'X', "push back before the restored read");
+    Require(fpurge_nid_postfix(&file.stream) == 0 && fpurge_nid_postfix(&file.stream) == 0, "purge single-byte pushback twice");
+    char bytes[3]{};
+    Require(fread_nid_postfix(bytes, 1, sizeof(bytes), &file.stream) == sizeof(bytes) && std::memcmp(bytes, "Xde", sizeof(bytes)) == 0, "read restored input and subsequent file bytes");
+    Require(std::ftell(file.native) == 5, "restored read leaves the logical position after e");
+    Require(fpurge_nid_postfix(&file.stream) == 0, "purge after the restored read");
+    Require(fgetc_nid_postfix(&file.stream) == 'f', "purge after a restored read never repeats e");
+}
+
 void CheckWidePushback() {
     BufferedStream file;
     Require(std::setvbuf(file.native, nullptr, _IOFBF, 4096) == 0, "use a CRT-owned buffer for wide pushback");
@@ -224,11 +252,15 @@ int main() {
     CheckOutput();
     CheckInput();
     CheckPushbackReadByFread();
+#if defined(__linux__)
+    CheckDiscardReadAhead();
+#endif
     CheckInputAfterReopen();
     CheckUnbuffered();
     CheckLineBuffered();
     CheckRepeatedPurge();
     CheckRepeatedPurgeWithMultipleBytes();
+    CheckPurgeAfterReadingRestoredInput();
     CheckWidePushback();
     CheckPipe();
     CheckInvalid();

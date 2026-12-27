@@ -20,6 +20,9 @@
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 #include "prx/libSceLibreSsl3/include/LibTls.hpp"
+#include "prx/libSceLibreSsl3/include/Api.hpp"
+#include "prx/libSceLibreSsl3/include/RemovedSuites.hpp"
+#include "prx/libSceLibreSsl/include/CipherList.hpp"
 
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/File/include/File.hpp"
@@ -71,6 +74,23 @@ std::vector<unsigned char> NulTerminated(const unsigned char* data, std::size_t 
     return buffer;
 }
 
+std::vector<int> CipherSuites(const char* rules) {
+    std::vector<int> suites{0x1302, 0x1303, 0x1301};
+    LibreSslStack* list = nullptr;
+    LibreSslStack* byId = nullptr;
+    suites.reserve(suites.size() + LibreSslCipherCount_nid_no_patch() + 1);
+    if (!LibreSslCreateCipherList_nid_no_patch(&list, &byId, rules, RemovedSuites.data(), RemovedSuites.size()))
+        return {};
+    for (int index = 0; index < list->num; ++index) {
+        const auto* cipher = reinterpret_cast<const LibreSsl3Cipher*>(list->data[index]);
+        suites.push_back(static_cast<int>(SSL_CIPHER_get_id_nid_postfix(cipher) & 0xffff));
+    }
+    sk_free_nid_postfix(list);
+    sk_free_nid_postfix(byId);
+    suites.push_back(0);
+    return suites;
+}
+
 struct Session {
     std::mutex mutex;
     std::shared_ptr<void> socketOwner;
@@ -84,9 +104,11 @@ struct Session {
     bool closeNotifyQueued = false;
     bool failed = false;
     int hostError = 0;
+    std::size_t queuedWrite = 0;
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context random;
     mbedtls_ssl_config config;
+    std::vector<int> suites;
     mbedtls_ssl_context ssl;
     mbedtls_x509_crt authorities;
     mbedtls_x509_crt certificate;
@@ -143,6 +165,11 @@ struct Session {
         mbedtls_ssl_conf_authmode(&config, client || settings.verifyClient
             ? MBEDTLS_SSL_VERIFY_REQUIRED : MBEDTLS_SSL_VERIFY_NONE);
         mbedtls_ssl_conf_rng(&config, mbedtls_ctr_drbg_random, &random);
+        if (settings.ciphers) {
+            suites = CipherSuites(settings.ciphers);
+            if (suites.empty()) return MBEDTLS_ERR_SSL_ALLOC_FAILED;
+            mbedtls_ssl_conf_ciphersuites(&config, suites.data());
+        }
         mbedtls_ssl_conf_verify(&config, Verify, this);
         if ((settings.protocols & TlsProtocol12) != 0) {
             mbedtls_ssl_conf_min_tls_version(&config, MBEDTLS_SSL_VERSION_TLS1_2);
@@ -394,9 +421,6 @@ int TlsTransportConnect_nid_no_patch(TlsContext* context, int socket, const char
         TlsTransportSetError_nid_no_patch(context, "not a client context");
         return -1;
     }
-    if (settings.ciphers != nullptr) {
-        throw std::runtime_error("tls_connect_socket: configured ciphers are not implemented");
-    }
     if (Find(context)) {
         TlsTransportSetError_nid_no_patch(context, "context already connected");
         return -1;
@@ -452,7 +476,8 @@ int TlsTransportAccept_nid_no_patch(TlsContext* context, TlsContext** cctx, int 
         TlsTransportSetError_nid_no_patch(context, "ssl file descriptor failure");
         return -1;
     }
-    auto* accepted = TlsTransportAcceptContext_nid_no_patch(context);
+    std::unique_ptr<TlsContext, decltype(&tls_free_nid_postfix)> accepted(
+        TlsTransportAcceptContext_nid_no_patch(context), &tls_free_nid_postfix);
     if (!accepted) {
         TlsTransportSetError_nid_no_patch(context, "connection context failure");
         return -1;
@@ -461,19 +486,17 @@ int TlsTransportAccept_nid_no_patch(TlsContext* context, TlsContext** cctx, int 
     const int result = session->Configure(settings, nullptr);
     if (result != 0) {
         SetError(context, *session, result, "ssl failure");
-        tls_free_nid_postfix(accepted);
         return -1;
     }
     {
         std::lock_guard lock(sessionsMutex);
-        if (sessions.contains(accepted)) {
+        if (sessions.contains(accepted.get())) {
             TlsTransportSetError_nid_no_patch(context, "context already connected");
-            tls_free_nid_postfix(accepted);
             return -1;
         }
-        sessions.emplace(accepted, std::move(session));
+        sessions.emplace(accepted.get(), std::move(session));
     }
-    *cctx = accepted;
+    *cctx = accepted.release();
     return 0;
 }
 
@@ -561,16 +584,30 @@ std::int64_t TlsTransportWrite_nid_no_patch(TlsContext* context, const void* buf
         const auto result = Handshake(context, *session);
         if (result != 0) return result;
     }
+    if (length < session->queuedWrite) {
+        TlsTransportSetError_nid_no_patch(context, "write failed: bad write retry");
+        return -1;
+    }
     if (length == 0) return 0;
-    const std::size_t chunk = std::min(length, TransferChunkSize);
+    if (session->queuedWrite && !session->pendingOutput) return static_cast<std::int64_t>(std::exchange(session->queuedWrite, 0));
+    const std::size_t chunk = session->queuedWrite ? session->queuedWrite : std::min(length, TransferChunkSize);
     std::vector<unsigned char> input(chunk);
     if (!GuestCopyIn_nid_no_patch(input.data(), buffer, chunk)) {
         TlsTransportSetError_nid_no_patch(context, "invalid write buffer");
         return -1;
     }
     session->hostError = 0;
-    const int result = mbedtls_ssl_write(&session->ssl, input.data(), chunk);
-    if (result >= 0) return result;
+    int result = 0;
+    if (session->pendingOutput && !session->queuedWrite) result = mbedtls_ssl_write(&session->ssl, input.data(), 0);
+    if (result == 0) {
+        result = mbedtls_ssl_write(&session->ssl, input.data(), chunk);
+        if (result == MBEDTLS_ERR_SSL_WANT_WRITE)
+            session->queuedWrite = std::min(chunk, static_cast<std::size_t>(mbedtls_ssl_get_max_out_record_payload(&session->ssl)));
+    }
+    if (result >= 0) {
+        session->queuedWrite = 0;
+        return result;
+    }
     const auto mapped = session->Map(result);
     if (mapped == WantPollIn || mapped == WantPollOut) return mapped;
     session->failed = true;

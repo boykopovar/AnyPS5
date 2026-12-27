@@ -20,7 +20,7 @@ constexpr std::uint32_t LowestNanMagnitudeF32 = 0x7f800001u;
 constexpr std::uint32_t HighestNanMagnitudeF32 = 0x7fffffffu;
 constexpr std::uint32_t LowestNanMagnitudeF16 = 0x7c01u;
 constexpr std::uint32_t HighestNanMagnitudeF16 = 0x7fffu;
-constexpr int ConditionDepth = 16;
+constexpr std::size_t ConditionDepth = 16u;
 constexpr int AlwaysNanDepth = 24;
 
 enum class Difference : std::uint8_t {
@@ -512,7 +512,7 @@ template<typename Member>
 class PayloadAnalysis {
 public:
     explicit PayloadAnalysis(std::size_t valueBound)
-        : alwaysNan32(valueBound, AlwaysUnknown), alwaysNan16(valueBound, AlwaysUnknown), stamps(valueBound * 3u, 0u), tieIndex(valueBound * 3u, NoTies), conditionIndex(valueBound, NoTies),
+        : alwaysNan32(valueBound, AlwaysUnknown), alwaysNan16(valueBound, AlwaysUnknown), stamps(valueBound * 3u, 0u), tieIndex(valueBound * 3u, NoTies), conditionIndex(valueBound, NoTies), conditionResultIndex(valueBound, NoTies),
           states(valueBound, Difference::Equal), causes(valueBound, NanCause{}), sourceFlags(valueBound, 0u), seenFlags(valueBound, 0u), probeStates(valueBound, Difference::Equal), probeCauses(valueBound, NanCause{}) {}
 
     [[nodiscard]] bool AlwaysNan32(const IrValue* value, int depth = 0) {
@@ -715,7 +715,14 @@ public:
         return {};
     }
 
+    [[nodiscard]] std::uint64_t ConditionSteps() const { return conditionSteps; }
+
 private:
+    struct ConditionResult {
+        std::uint64_t query = 0;
+        std::optional<bool> known;
+    };
+
     static constexpr std::uint8_t AlwaysUnknown = 0u;
     static constexpr std::uint8_t AlwaysFalse = 1u;
     static constexpr std::uint8_t AlwaysTrue = 2u;
@@ -727,25 +734,37 @@ private:
     static constexpr std::uint8_t EveryDifference = PayloadF32 | PayloadF16Low | PayloadF16High | AnyBits;
 
     template<typename Member>
-    [[nodiscard]] std::optional<bool> conditionWhenNan(const IrValue* condition, const Member& tied, int depth = 0) const {
+    [[nodiscard]] std::optional<bool> conditionWhenNan(const IrValue* condition, const Member& tied) {
+        ++conditionQuery;
+        return conditionWhenNan(condition, tied, 0u);
+    }
+
+    template<typename Member>
+    [[nodiscard]] std::optional<bool> conditionWhenNan(const IrValue* condition, const Member& tied, std::size_t depth) {
         condition = condition->Resolve();
         if (depth > ConditionDepth) return std::nullopt;
+        ++conditionSteps;
         const IrOpcode opcode = condition->Opcode();
         if (opcode == IrOpcode::LogicalNot && condition->ArgumentCount() == 1u) {
             const auto inner = conditionWhenNan(condition->Argument(0), tied, depth + 1);
             return inner.has_value() ? std::optional<bool>(!*inner) : std::nullopt;
         }
         if ((opcode == IrOpcode::LogicalAnd || opcode == IrOpcode::LogicalOr) && condition->ArgumentCount() == 2u) {
+            std::uint32_t& first = conditionResultIndex.at(condition->Id());
+            if (first == NoTies) {
+                first = static_cast<std::uint32_t>(conditionResults.size());
+                conditionResults.resize(conditionResults.size() + ConditionDepth + 1u);
+            }
+            const std::size_t slot = first + depth;
+            if (conditionResults[slot].query == conditionQuery) return conditionResults[slot].known;
             const auto left = conditionWhenNan(condition->Argument(0), tied, depth + 1);
             const auto right = conditionWhenNan(condition->Argument(1), tied, depth + 1);
-            if (opcode == IrOpcode::LogicalAnd) {
-                if ((left.has_value() && !*left) || (right.has_value() && !*right)) return false;
-                if (left.has_value() && right.has_value()) return true;
-                return std::nullopt;
-            }
-            if ((left.has_value() && *left) || (right.has_value() && *right)) return true;
-            if (left.has_value() && right.has_value()) return false;
-            return std::nullopt;
+            const bool deciding = opcode == IrOpcode::LogicalOr;
+            std::optional<bool> known;
+            if (left == deciding || right == deciding) known = deciding;
+            else if (left.has_value() && right.has_value()) known = !deciding;
+            conditionResults[slot] = {conditionQuery, known};
+            return known;
         }
         if (opcode == IrOpcode::FPIsNan32 && condition->ArgumentCount() == 1u) {
             return contains(tied, condition->Argument(0), NanKind::F32) ? std::optional<bool>(true) : std::nullopt;
@@ -1387,6 +1406,10 @@ private:
     std::vector<NanCause> tiePending;
     std::vector<const IrValue*> tieSelects;
     std::vector<std::uint32_t> conditionIndex;
+    std::vector<std::uint32_t> conditionResultIndex;
+    std::vector<ConditionResult> conditionResults;
+    std::uint64_t conditionQuery = 0;
+    std::uint64_t conditionSteps = 0;
     std::deque<MemberList> conditionLists;
     std::vector<Difference> states;
     std::vector<NanCause> causes;
@@ -1450,6 +1473,7 @@ NanPayloadEliminationStats NanPayloadEliminator::Eliminate(IrProgram& program) c
         }
         bool exhausted = false;
         removable = analysis.Removable(program, candidates, exhausted);
+        stats.conditionSteps = analysis.ConditionSteps();
         if (exhausted) ++stats.budgetExhausted;
     } catch (const std::out_of_range&) {
         ++stats.budgetExhausted;

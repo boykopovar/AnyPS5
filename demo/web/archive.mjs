@@ -29,11 +29,11 @@ function isRootModulePath(name) {
   return !name.includes("/") && /\.(?:prx|sprx|suprx|debug_prx)$/u.test(name);
 }
 
-function splitRoot(items) {
+async function splitRoot(items) {
   const programs = items.filter(item => !isRootModulePath(item.name));
   const candidates = programs.length ? programs : items;
-  const unwrapped = candidates.filter(item => !item.self);
-  return { executables: unwrapped.length ? unwrapped : candidates, modules: items.filter(item => !candidates.includes(item)) };
+  const executables = await chooseExecutables(candidates.filter(item => !item.self), candidates.filter(item => item.self));
+  return { executables, modules: items.filter(item => !candidates.includes(item)) };
 }
 
 class BoundedBlobReader extends BlobReader {
@@ -125,6 +125,24 @@ function isSelf(header) {
 
 function isSelfInput(header, entry) {
   return isSelf(header) && entry.uncompressedSize >= 0x400;
+}
+
+async function hasEncryptedSegments(entry) {
+  const header = new DataView((await headerBytes(entry, 0x400)).buffer);
+  const segments = Math.min(header.getUint16(0x18, true), 31);
+  for (let index = 1; index <= segments; index++) if (header.getUint8(index * 0x20) & 2) return true;
+  return false;
+}
+
+async function chooseExecutables(unwrapped, wrapped) {
+  const isEboot = item => item.name.toLowerCase() === "eboot.bin";
+  const main = unwrapped.find(isEboot);
+  if (main) return [main];
+  const variants = unwrapped.filter(item => /^eboot\./iu.test(item.name));
+  if (variants.length) return variants;
+  const eboot = wrapped.find(isEboot);
+  if (eboot && !await hasEncryptedSegments(eboot.entry)) return [eboot];
+  return unwrapped.length ? unwrapped : wrapped;
 }
 
 async function boundedBytes(entry, limit, locale, buffer = null) {
@@ -240,9 +258,9 @@ export class Archive {
           if (name.includes("/")) continue;
           const header = await headerBytes(entry);
           const self = isSelfInput(header, entry);
-          if (self || isElf(header)) root.push({ name, self });
+          if (self || isElf(header)) root.push({ entry, name, self });
         }
-        const { executables } = splitRoot(root);
+        const { executables } = await splitRoot(root);
         if (executables.length !== 1 || (!hasMetadata && executables[0].name.toLowerCase() !== "eboot.bin")) break;
       }
       prefix = wrapper;
@@ -273,7 +291,7 @@ export class Archive {
         selfContainers.push(item.name);
       }
     }
-    const { executables, modules: rootModules } = splitRoot(root);
+    const { executables, modules: rootModules } = await splitRoot(root);
     if (executables.length !== 1) {
       if (selfContainers.length > 0) throw new Error(translate(locale, "selfNotElf", { names: selfContainers.join(", ") }));
       if (executables.length === 0 && !this.files.some(item => item.name.startsWith("sce_sys/"))) throw new Error(translate(locale, "notPs5App"));

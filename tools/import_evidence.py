@@ -10,18 +10,8 @@ from urllib.parse import quote
 TEST = "guest_import_audit"
 CHECK = "Import resolution evidence"
 API_ERRORS = (subprocess.CalledProcessError, subprocess.TimeoutExpired, json.JSONDecodeError)
-SOURCES = (
-    "core/libs/nid/include/", "core/libs/nid/src/",
-    "core/relinker/cli/src/NativeModules.",
-    "core/relinker/domain/include/domain/ImportModule.",
-    "core/relinker/elfpatcher/src/linux/LinuxElfPatcher.",
-    "core/relinker/elfpatcher/src/linux/LinuxGuestModuleWriter.",
-    "core/relinker/elfpatcher/src/windows/WindowsDependencyStubBuilder.",
-    "core/relinker/elfpatcher/src/windows/WindowsExportBuilder.",
-    "core/relinker/elfpatcher/src/windows/WindowsImportBuilder.",
-    "core/relinker/relinker/src/analysis/UnusedNidFilter",
-    "core/relinker/relinker/src/guest/GuestModuleBuilder.",
-)
+SOURCES = ("core/relinker/", "core/libs/nid/")
+TOOLS = ("tools/import_audit.py", "tools/nid_names.py")
 WIRING = {".github/workflows/build.yml", "CMakeLists.txt", "core/relinker/CMakeLists.txt",
           "tools/tests/test_import_audit.py",
           *(f"core/relinker/relinker/tests/{name}.py" for name in (
@@ -35,8 +25,8 @@ JOBS = {
     "relinker (windows-latest, g++)": ("Windows", "windows-latest"),
 }
 MERGED = re.compile(r"PR #([1-9]\d{0,15}) at ([0-9a-f]{40}) merged into main at ([0-9a-f]{40})")
-START = re.compile(r"Start\s+(\d+): guest_import_audit(?: \(run (\d+)/\d+\))?")
-END = re.compile(r"(?:\d+/\d+\s+)?Test\s+#(\d+): guest_import_audit\s+(?:\.+\s+)?(.*)")
+START = re.compile(r"Start\s+(\d+): guest_import_audit(?: \(run \d+/\d+\))?")
+END = re.compile(r"(?:\d+/\d+\s+)?Test\s+#(\d+): guest_import_audit\s+\.*\s*(.*)")
 
 
 def api(path, *, data=None, pages=False):
@@ -76,24 +66,28 @@ def build_inputs(lines):
     return bases.pop(), members
 
 
-def audit_result(lines):
-    records = [line for line in lines if re.match(r"(?:Start\s+|(?:\d+/\d+\s+)?Test\s+#)\d+: guest_import_audit(?:\s|$)", line)]
-    starts = [match.groups() for line in records if (match := START.fullmatch(line))]
-    ends = [match.groups() for line in records if (match := END.fullmatch(line))]
-    if not records:
-        return "not observed"
-    if len(starts) > 1 or len(ends) > 1 or (starts and starts[0][1] not in (None, "1")):
-        return "retry or repeated test"
-    if len(records) != 2 or not START.fullmatch(records[0]) or not ends or starts[0][0] != ends[0][0]:
-        return "incomplete result"
-    outcome = ends[0][1]
-    if re.fullmatch(r"Passed\s+\d+(?:\.\d+)? sec", outcome):
+def outcome(text):
+    if re.fullmatch(r"Passed\s+\d+(?:\.\d+)? sec", text):
         return "passed"
-    if outcome.startswith(("***Skipped", "***Not Run")):
+    if text.startswith(("***Skipped", "***Not Run")):
         return "skipped"
-    if outcome.startswith(("***Failed", "***Timeout", "***Exception")):
+    if re.match(r"[^*]*\*\*\*(?:Failed|Timeout|Exception)", text):
         return "failed"
     return "unrecognized result"
+
+
+def audit_result(lines):
+    records = [line for line in lines if re.match(r"(?:Start\s+|(?:\d+/\d+\s+)?Test\s+#)\d+: guest_import_audit(?:\s|$)", line)]
+    if not records:
+        return "not observed"
+    starts = [START.fullmatch(line) for line in records[::2]]
+    ends = [END.fullmatch(line) for line in records[1::2]]
+    if len(starts) != len(ends) or not all(starts + ends) or len({match.group(1) for match in starts + ends}) != 1:
+        return "incomplete result"
+    results = [outcome(match.group(2)) for match in ends]
+    if set(results[:-1]) <= {"failed"}:
+        return "passed after a retry" if len(results) > 1 and results[-1] == "passed" else results[-1]
+    return "repeated test"
 
 
 def observation(job, base, members):
@@ -121,16 +115,76 @@ def candidate(base, head, pr):
             or any(f["status"] == "renamed" and not f.get("previous_filename") for f in files)):
         return True, "Incomplete file list"
     paths = {f[key] for f in files for key in ("filename", "previous_filename") if key in f}
-    selected = any(p.startswith(SOURCES) or p in ("tools/import_audit.py", "tools/nid_names.py") for p in paths)
+    selected = any(p.startswith(SOURCES) or p in TOOLS for p in paths)
     return selected, "Review changes to the build or test definition" if paths & WIRING else None
 
 
-def already_reported(head, external_id):
+def reported(head, number):
     pages = api(f"commits/{head}/check-runs?check_name={quote(CHECK)}&filter=all&per_page=100", pages=True)
-    return any(check["head_sha"] == head and check["external_id"] == external_id
-               and check["name"] == CHECK and (check["app"] or {}).get("slug") == "github-actions"
-               and check["status"] == "completed" and check["conclusion"] == "neutral"
-               for page in pages for check in page["check_runs"])
+    for check in (check for page in pages for check in page["check_runs"]):
+        match = re.fullmatch(rf"{number}:(\d+):(\d+)", check["external_id"] or "")
+        if (match and check["head_sha"] == head and check["name"] == CHECK
+                and (check["app"] or {}).get("slug") == "github-actions" and check["status"] == "completed"):
+            yield tuple(map(int, match.groups())), check
+
+
+def outranks(previous, check, build, conclusion):
+    return check["conclusion"] in ("success", "failure") and (previous > build or conclusion == "action_required")
+
+
+def superseded(head, number, build, conclusion):
+    checks = list(reported(head, number))
+    for previous, check in checks:
+        if (check["conclusion"] == conclusion and previous == build or outranks(previous, check, build, conclusion)
+                or check["conclusion"] == "neutral" and previous > build):
+            return True
+    latest = max(((check["id"], check["conclusion"]) for _, check in checks), default=(0, None))
+    return conclusion == "neutral" and latest[1] == "neutral"
+
+
+def keep_newest_last(head, number, build, conclusion):
+    while True:
+        checks = list(reported(head, number))
+        newer = [(previous, check["id"], check) for previous, check in checks if outranks(previous, check, build, conclusion)]
+        if not newer:
+            return
+        build, latest, check = max(newer, key=lambda item: item[:2])
+        if latest == max(check["id"] for _, check in checks):
+            return
+        conclusion = check["conclusion"]
+        api("check-runs", data={key: check[key] for key in ("name", "head_sha", "external_id", "details_url", "status",
+                                                          "conclusion")}
+            | {"output": {key: check["output"][key] for key in ("title", "summary")}})
+
+
+def publish_check(head, number, build, conclusion, link, title, body):
+    api("check-runs", data={"name": CHECK, "head_sha": head, "external_id": f"{number}:{build[0]}:{build[1]}",
+                            "details_url": link, "status": "completed", "conclusion": conclusion,
+                            "output": {"title": title, "summary": body}})
+    keep_newest_last(head, number, build, conclusion)
+
+
+def platform_result(records):
+    results = {result for _, result in records} - {"not observed"}
+    if "failed" in results:
+        return "failed"
+    return "passed" if results and results <= {"passed", "passed after a retry"} else "missing"
+
+
+def verdict(platforms):
+    results = {platform: platform_result(records) for platform, records in platforms.items()}
+    for result, conclusion, title in (("failed", "failure", "Failed on"), ("missing", "action_required", "No result for")):
+        names = [platform for platform, value in results.items() if value == result]
+        if names:
+            return conclusion, f"{title} {' and '.join(names)}"
+    return "success", "Passed on Linux and Windows"
+
+
+def pull_request_input(run):
+    owner = run["head_repository"]["owner"]["login"]
+    branch = quote(f"{owner}:{run['head_branch']}", safe="")
+    pulls = [p for p in api(f"pulls?state=open&base=main&head={branch}") if p["head"]["sha"] == run["head_sha"]]
+    return ("main", [(str(pulls[0]["number"]), run["head_sha"])]) if len(pulls) == 1 else None
 
 
 def current(pr, head, run):
@@ -159,10 +213,15 @@ def report_imports(run, publish):
             j["run_id"] != run_id or j["run_attempt"] != attempt or j["head_sha"] != run["head_sha"] for j in jobs):
         return
     gates = [j for j in jobs if j["name"] == "eligibility" and j["conclusion"] == "success"]
-    if len(gates) != 1:
-        print("No successful eligibility job to identify the inputs.")
-        return
-    inputs = build_inputs(api(f"actions/jobs/{gates[0]['id']}/logs"))
+    try:
+        inputs = build_inputs(api(f"actions/jobs/{gates[0]['id']}/logs")) if len(gates) == 1 else None
+    except API_ERRORS:
+        if event != "pull_request":
+            raise
+        inputs = None
+    if not inputs and event == "pull_request":
+        inputs = pull_request_input(run)
+        jobs = []
     if not inputs:
         print("Cannot identify the ordered Build inputs.")
         return
@@ -170,6 +229,7 @@ def report_imports(run, publish):
     if event == "pull_request" and (len(members) != 1 or members[0][1] != run["head_sha"]):
         return
     targets = []
+    unrelated = []
     warnings = []
     failed = []
     for number, head in members:
@@ -182,21 +242,19 @@ def report_imports(run, publish):
             continue
         if warning:
             warnings.append(f"#{number} · {warning}")
-        if selected and current(pr, head, run):
-            targets.append((number, head))
-    if not targets and not failed:
-        print("No current PR matched the import audit paths.")
-        return
+        if current(pr, head, run):
+            (targets if selected else unrelated).append((number, head))
 
     link = f"https://github.com/{repo}/actions/runs/{run_id}"
     results = {"Linux": [], "Windows": []}
-    for job in jobs:
+    for job in jobs if targets else []:
         if job["name"] not in JOBS:
             continue
         platform = JOBS[job["name"]][0]
         result = observation(job, base, members)
         results[platform].append((job, result))
-    paired = attempt == 1 and run["conclusion"] == "success"
+        if result == "passed after a retry":
+            warnings.append(f"{TEST} passed only after a retry on {platform}")
     summary = [f"[Build {run_id}]({link}) · attempt {attempt} · base {base}", "",
                "In merge order: " + ", ".join(f"#{n} at {sha}" for n, sha in members)]
     if len(members) > 1:
@@ -204,29 +262,28 @@ def report_imports(run, publish):
     summary.extend(warnings)
     for platform, records in results.items():
         summary.extend(["", f"**{platform}**"])
-        active = [result for job, result in records if job["conclusion"] != "skipped"]
-        paired = paired and active == ["passed"]
         if not records:
             summary.append("- No matching job")
         for job, result in records:
-            paired = paired and job["conclusion"] in ("success", "skipped")
             summary.append(f"- [{job['name']}]({link}/job/{job['id']}) · job {job['conclusion']} · {TEST} {result}")
-    summary.extend(["", "Advisory log observations only. Check applicability and test wiring before relying on them.",
-                    "For missing results, use a maintainer Build including this head. Skips do not count."])
-    title = "Both platforms observed" if paired and not warnings else "Review needed"
-    for number, head in targets:
-        external_id = f"{number}:{run_id}:{attempt}"
+    summary.extend(["", "Skipped or missing results do not count. A maintainer Build including this head can supply them."])
+    conclusion, title = verdict(results)
+    if warnings and conclusion == "success":
+        title += "; review the warnings"
+    reports = [(number, head, conclusion, title, summary) for number, head in targets]
+    reports += [(number, head, "neutral", "Not applicable", ["No import resolution file changed."])
+                for number, head in unrelated]
+    for number, head, conclusion, title, summary in reports:
         try:
-            if publish and already_reported(head, external_id):
+            if publish and superseded(head, number, (run_id, attempt), conclusion):
+                keep_newest_last(head, number, (run_id, attempt), conclusion)
                 continue
             if not current(api(f"pulls/{number}"), head, run):
                 continue
             body = f"PR #{number} · {head}\n\n" + "\n".join(summary)
             print(title, body, sep="\n")
             if publish:
-                api("check-runs", data={"name": CHECK, "head_sha": head, "external_id": external_id,
-                                        "details_url": link, "status": "completed", "conclusion": "neutral",
-                                        "output": {"title": title, "summary": body}})
+                publish_check(head, number, (run_id, attempt), conclusion, link, title, body)
         except API_ERRORS:
             failed.append(number)
     if failed:
@@ -248,7 +305,7 @@ if __name__ == "__main__":
     if len(sys.argv) == 2:
         preview(sys.argv[1])
     elif os.environ.get("GITHUB_EVENT_NAME") == "workflow_run":
-        trigger = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["workflow_run"]
+        trigger = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))["workflow_run"]
         build = api(f"actions/runs/{trigger['id']}")
         if build["run_attempt"] == trigger["run_attempt"]:
             report_imports(build, True)

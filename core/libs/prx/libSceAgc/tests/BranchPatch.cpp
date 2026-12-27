@@ -159,7 +159,7 @@ void testTargetWithCachePolicy(TSetter setter, std::size_t field, const char* na
 }
 
 void testMalformedPackets() {
-    for (const auto header : {0xc0023f00u, 0xc00b3f00u, 0xc00c3f01u, 0xc00c2200u}) {
+    for (const auto header : {0xc0023f00u, 0xc00b3f00u, 0xc00c3f02u, 0xc00c2200u}) {
         Storage storage;
         storage.packet[0] = header;
         const auto malformed = storage.words;
