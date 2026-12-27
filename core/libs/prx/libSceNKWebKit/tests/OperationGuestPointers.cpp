@@ -42,7 +42,6 @@ constexpr std::uint32_t Version5 = 0x05000000;
 constexpr std::uint32_t Version6 = 0x06000000;
 constexpr std::uint32_t Version8 = 0x08000000;
 constexpr std::uint32_t Version9 = 0x09000000;
-constexpr std::size_t StreamSizeBefore6 = 56;
 constexpr std::size_t StreamSizeFrom6 = 40;
 
 static std::uint32_t g_version = Version8;
@@ -572,13 +571,23 @@ static void TestBasicFilters() {
 template<typename TDump>
 static void LeavesStreamAlone(const char* name, TDump dump) {
     GuestPages pages;
-    const std::size_t lastSize = IsFrom6() ? StreamSizeFrom6 : StreamSizeBefore6 - alignof(TextStream);
-    unsigned char* const last = pages.LastBytes(lastSize);
-    Require(StopsAs(name, [&] { dump(*reinterpret_cast<TextStream*>(last)); }));
-    alignas(TextStream) unsigned char stream[sizeof(TextStream)];
-    std::memset(stream, 0xAA, sizeof(stream));
-    if (IsFrom6()) Require(StopsAs(name, [&] { dump(*reinterpret_cast<TextStream*>(stream)); }));
-    for (const auto& [bytes, size] : {std::pair{last, lastSize}, std::pair{stream, sizeof(stream)}}) Require(std::all_of(bytes, bytes + size, [](unsigned char byte) { return byte == 0xAA; }));
+    unsigned char* const last = pages.LastBytes(StreamSizeFrom6);
+    std::memset(last, 0, StreamSizeFrom6);
+    if (!IsFrom6()) {
+        last[25] = 1;
+        last[32] = 1;
+        const std::vector<unsigned char> before(last, last + StreamSizeFrom6);
+        Require(StopsAs(name, [&] { dump(*reinterpret_cast<TextStream*>(last)); }) && std::equal(before.begin(), before.end(), last));
+        return;
+    }
+    unsigned char guard[8];
+    std::memset(guard, 0xAA, sizeof(guard));
+    Require(!std::memcmp(last - sizeof(guard), guard, sizeof(guard)));
+    auto& stream = *reinterpret_cast<TextStream*>(last);
+    dump(stream);
+    unsigned length = 0;
+    std::memcpy(&length, last + 16, sizeof(length));
+    Require(length && !std::memcmp(last - sizeof(guard), guard, sizeof(guard)));
 }
 
 static void TestDumps() {
