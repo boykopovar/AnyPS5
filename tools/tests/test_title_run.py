@@ -102,6 +102,16 @@ class TitlesTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 title_run.load_titles(self.write({"PPSA00001": {"pad": pad}}))
 
+    def test_explicit_replay_conflicts_with_catalog_pad(self):
+        entry = {"env": {"APS5_PAD_REPLAY": "replay.txt"}}
+        catalog = {"PPSA00001": entry}
+        self.assertEqual(title_run.load_titles(self.write(catalog)), catalog)
+        entry["pad"] = {"events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        with self.assertRaisesRegex(ValueError, "PPSA00001: .*APS5_PAD_REPLAY.*pad"):
+            title_run.load_titles(self.write(catalog))
+        entry["env"]["APS5_PAD_REPLAY"] = ""
+        self.assertEqual(title_run.load_titles(self.write(catalog)), catalog)
+
     def test_pad_timeline_size_accounts_for_full_command_header(self):
         events = [{"at_ms": 0, "hold_ms": 1, "buttons": ["cross"],
                    "left_stick": [255, 255], "right_stick": [255, 255]}]
@@ -2123,6 +2133,17 @@ class PadTests(unittest.TestCase):
         self.assertRegex(lines[0], r"^APS5_PAD_TIMELINE 1 [0-9]+ 2$")
         self.assertEqual(lines[1:], [f"0 200 {0x20 | 0x4000}", f"400 200 {0x20 | 0x4000}"])
         self.assertIsNotNone(result["pad_queued_s"])
+
+    def test_ambient_replay_does_not_override_catalog_pad(self):
+        self.environment["APS5_PAD_REPLAY"] = "ambient.txt"
+        pad = {"after_s": 0, "events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        result, env = self.run_with(pad)
+        self.assertIsNone(env.get("APS5_PAD_REPLAY"))
+        self.assertIsNotNone(result["pad_queued_s"])
+        _, env = self.run_with(None)
+        self.assertEqual(env["APS5_PAD_REPLAY"], "ambient.txt")
+        _, env = self.run_with(None, extra_env={"APS5_PAD_REPLAY": "catalog.txt"})
+        self.assertEqual(env["APS5_PAD_REPLAY"], "catalog.txt")
 
     def test_no_pad_leaves_the_input_file_alone(self):
         self.environment["APS5_PAD_INPUT_FILE"] = str(self.work / "outside.txt")

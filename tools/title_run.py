@@ -113,6 +113,16 @@ def check_pad(pad):
     pad_text(pad, pad_input.MAX_SEQUENCE)
 
 
+def check_pad_replay(pad, extra_env, child=None):
+    if not pad:
+        return
+    if any(isinstance(value, str) and value and (key.upper() if os.name == "nt" else key) == "APS5_PAD_REPLAY"
+           for key, value in extra_env.items()):
+        raise ValueError("APS5_PAD_REPLAY conflicts with the pad timeline")
+    if child is not None:
+        child.pop("APS5_PAD_REPLAY", None)
+
+
 def pad_record_signature(path):
     info = path.stat()
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
@@ -240,6 +250,11 @@ def load_titles(path):
                     raise ValueError(f"{path}: {title_id}: seconds must be a positive integer")
             elif not isinstance(value, TITLE_FIELDS[key]):
                 raise ValueError(f"{path}: {title_id}: {key} must be {TITLE_FIELDS[key].__name__}")
+            if key == "env":
+                try:
+                    check_pad_replay(entry.get("pad"), value)
+                except ValueError as error:
+                    raise ValueError(f"{path}: {title_id}: {error}") from None
             if key in ("pad", "files"):
                 try:
                     check_pad(value) if key == "pad" else check_files(value)
@@ -1440,6 +1455,7 @@ def run_title(executable, work, run_dir, seconds, extra_env, pad=None):
            "MESA_SHADER_CACHE_DIR": str(work / "driver-cache"), "__GL_SHADER_DISK_CACHE_PATH": str(work / "driver-cache"), **extra_env}
     env.setdefault("SDL_AUDIODRIVER", "dummy")
     pad_file, queued = work / "pad-input.txt", None
+    check_pad_replay(pad, extra_env, env)
     if pad:
         pad_file.unlink(missing_ok=True)
         env["APS5_PAD_INPUT_FILE"] = str(pad_file)
@@ -1559,6 +1575,7 @@ def run_performance_title(executable, work, run_dir, seconds, extra_env, window_
     cache = work / "driver-cache"
     settings = {"MESA_SHADER_CACHE_DIR": str(cache), "__GL_SHADER_DISK_CACHE_PATH": str(cache), **extra_env}
     env, removed = performance_capture.clean_environment(os.environ, settings, run_dir, window_kind, window)
+    check_pad_replay(pad, extra_env, env)
     cache_settings = {name.upper(): value for name, value in env.items()}
     if (cache_settings.get("ANYPS5_NO_SHADER_CACHE", "") not in ("", "0") or
             cache_settings.get("MESA_SHADER_CACHE_DISABLE", "").lower() in ("1", "true") or
