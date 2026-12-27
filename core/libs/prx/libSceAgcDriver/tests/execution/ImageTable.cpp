@@ -1097,6 +1097,7 @@ void RequireSnapshotFault(const Outcome& outcome, const char* reason, const std:
     }
     if (outcome.lazyRepeated) {
         Require(outcome.lazyFirstLog.find("image table:") == std::string::npos && outcome.lazyFirstLog.find("BDA access failed") == std::string::npos, what + " (bindless heap, lazy: the first live descriptor read faulted):\n" + outcome.lazyFirstLog);
+        Require(outcome.log.find("BDA access failed") == std::string::npos, what + " (bindless heap, lazy: the resolved live descriptor read faulted):\n" + outcome.log);
         Require(!Faulted(outcome) || outcome.log.find("rejected by the driver") != std::string::npos, what + " (bindless heap, lazy: the resolved live descriptor faulted other than by its refusal):\n" + outcome.log);
         return;
     }
