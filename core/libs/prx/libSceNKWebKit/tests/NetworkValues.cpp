@@ -101,6 +101,10 @@ bool Equals(const StringImpl* string, std::string_view text) {
     return string && string->length == text.size() && (string->hashAndFlags & 4) && !std::memcmp(string->data, text.data(), text.size());
 }
 
+bool Equals(const StringImpl* string, std::u16string_view text) {
+    return string && string->length == text.size() && !(string->hashAndFlags & 4) && !std::memcmp(string->data, text.data(), text.size() * sizeof(char16_t));
+}
+
 bool IsAtom(const StringImpl* string, std::string_view text) {
     return Equals(string, text) && (string->hashAndFlags & 16);
 }
@@ -405,7 +409,8 @@ void TestSetters(const ResponseOffsets& offsets) {
     UpdateCommonHeader_nid_no_patch(HeadersAt(memory, 80), HTTPHeaderName::ContentDisposition, Text("attachment; filename=\"a b.txt\""), false);
     Require(Equals(_ZNK7WebCore16ResourceResponse25platformSuggestedFilenameEv(self).impl, "a b.txt"));
     UpdateCommonHeader_nid_no_patch(HeadersAt(memory, 80), HTTPHeaderName::ContentDisposition, Text("attachment; filename=\xc3\xa9"), false);
-    Require(Equals(_ZNK7WebCore16ResourceResponse25platformSuggestedFilenameEv(self).impl, offsets.sdk == Sdk900 ? "\xe9" : "\xc3\xa9"));
+    const String filename = _ZNK7WebCore16ResourceResponse25platformSuggestedFilenameEv(self);
+    Require(offsets.sdk == Sdk900 ? Equals(filename.impl, u"\u00e9") : Equals(filename.impl, "\xc3\xa9"));
     Require(memory.IsUntouchedFrom(offsets.size));
     _ZN7WebCore16ResourceResponseD1Ev(self);
 }
