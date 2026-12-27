@@ -9,10 +9,29 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
+
+std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -174,6 +193,57 @@ void Run() {
     Require(threw, "an unreadable output pointer is accepted");
     BIO_free_nid_postfix(guarded);
     Require(allocations == baseline, "an unreadable output pointer leaves nothing allocated");
+
+    LibreSsl::Bio* invalid = BIO_new_mem_buf_nid_postfix(Certificate.data(), static_cast<int>(Certificate.size()));
+    Require(invalid != nullptr, "bio for the invalid previous certificate");
+    auto* const bogus = reinterpret_cast<LibreSsl3Certificate*>(std::uintptr_t{0x10});
+    LibreSsl3Certificate* bogusSlot = bogus;
+    bool rejectedInvalid = false;
+    try {
+        d2i_X509_bio_nid_postfix(invalid, &bogusSlot);
+    } catch (const std::invalid_argument&) {
+        rejectedInvalid = true;
+    }
+    BIO_free_nid_postfix(invalid);
+    Require(rejectedInvalid && bogusSlot == bogus, "an invalid previous certificate leaves the slot unchanged");
+    Require(allocations == baseline, "an invalid previous certificate leaves nothing allocated");
+
+    LibreSsl3Certificate* readOnlyHeld = Decode(Certificate);
+    Require(readOnlyHeld != nullptr, "the certificate decodes for the read-only slot");
+    const std::size_t pageSize = HostPageSize();
+#ifdef _WIN32
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr, "read-only slot page");
+    std::memcpy(page, &readOnlyHeld, sizeof(readOnlyHeld));
+    DWORD previous = 0;
+    Require(VirtualProtect(page, pageSize, PAGE_READONLY, &previous) != 0, "read-only slot protection");
+#else
+    void* mapped = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED, "read-only slot page");
+    auto* page = static_cast<unsigned char*>(mapped);
+    std::memcpy(page, &readOnlyHeld, sizeof(readOnlyHeld));
+    Require(mprotect(page, pageSize, PROT_READ) == 0, "read-only slot protection");
+#endif
+    auto* const readOnlySlot = reinterpret_cast<LibreSsl3Certificate**>(page);
+    LibreSsl::Bio* readOnly = BIO_new_mem_buf_nid_postfix(Certificate.data(), static_cast<int>(Certificate.size()));
+    Require(readOnly != nullptr, "bio for the read-only slot");
+    bool rejectedReadOnly = false;
+    try {
+        d2i_X509_bio_nid_postfix(readOnly, readOnlySlot);
+    } catch (const std::exception&) {
+        rejectedReadOnly = true;
+    }
+    BIO_free_nid_postfix(readOnly);
+    Require(rejectedReadOnly, "a read-only output slot is rejected");
+    Require(*readOnlySlot == readOnlyHeld && reinterpret_cast<LibreSsl3X509*>(readOnlyHeld)->references == 1,
+            "the read-only slot keeps its certificate reference");
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0, "read-only slot page release");
+#else
+    Require(munmap(page, pageSize) == 0, "read-only slot page release");
+#endif
+    FreeCertificate_nid_no_patch(readOnlyHeld);
+    Require(allocations == baseline, "the read-only slot certificate is released");
 }
 
 }
