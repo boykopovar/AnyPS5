@@ -345,6 +345,14 @@ def section(document, name):
     return value if isinstance(value, dict) else {}
 
 
+def valid_missing_function(entry):
+    if not isinstance(entry, dict):
+        return False
+    name, library = entry.get("name"), entry.get("library")
+    return (isinstance(name, str) and bool(name.strip()) and
+            (library is None or isinstance(library, str) and bool(library.strip())))
+
+
 def read_report(path):
     try:
         document = load_json(path.read_text(encoding="utf-8-sig"), path)
@@ -355,7 +363,8 @@ def read_report(path):
     coverage, run, shaders = section(document, "coverage"), section(document, "run"), section(document, "shaders")
     missing, truncated = section(document, "missing"), section(document, "truncated")
     functions, unsupported = missing.get("functions"), shaders.get("unsupported")
-    functions = [entry for entry in functions if isinstance(entry, dict)] if isinstance(functions, list) else functions
+    if not isinstance(functions, list) or any(not valid_missing_function(entry) for entry in functions):
+        functions = None
     unsupported = [entry for entry in unsupported if isinstance(entry, dict)] if isinstance(unsupported, list) else unsupported
     return {"averageFps": run.get("averageFps"),
             "incomplete": run.get("incomplete") if type(run.get("incomplete")) is bool else None,
@@ -400,6 +409,8 @@ def validate_comparison(document):
                 value = report.get(key)
                 if value is not None and (not isinstance(value, list) or any(not isinstance(entry, dict) for entry in value)):
                     raise ValueError(f"comparison title {title_id} report {key} must be a list of objects")
+                if key == "missing" and value is not None and any(not valid_missing_function(entry) for entry in value):
+                    raise ValueError(f"comparison title {title_id} report missing must be a list of named functions")
 
 
 def frame_is_uniform(path, tolerance=8):
