@@ -742,7 +742,9 @@ class StaleTests(unittest.TestCase):
     def test_reads_a_remove_operation_followed_by_a_line_of_spaces(self):
         self.commit(self.FRAGMENT, "# libSceExample\n\n## remove [sceExampleA]\n \n")
         self.change_entry()
-        self.assertIn(f"{self.FRAGMENT}:3: warning", self.run_fold("--stale"))
+        error = self.run_fold("--stale")
+        self.assertIn(f"{self.FRAGMENT}:3: warning", error)
+        self.assertIn("folding deletes the newer text", error)
 
     def test_finds_a_fragment_whose_name_git_quotes(self):
         name = 'docs/dev/debt/changes/a"b.md'

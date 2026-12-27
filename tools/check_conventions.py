@@ -735,7 +735,7 @@ class Check:
             print(f"did not check for stale debt fragments: {error}", file=sys.stderr)
             return
         for operation, file, fragment, commit in findings:
-            self.report("debt-stale", operation.fragment, operation.line, debt_fold.stale_detail(file, fragment, commit))
+            self.report("debt-stale", operation.fragment, operation.line, debt_fold.stale_detail(operation, file, fragment, commit))
 
     def workflows(self):
         for path in sorted(self.status):

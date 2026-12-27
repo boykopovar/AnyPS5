@@ -396,8 +396,9 @@ def _ancestry(root, revision, commits):
     return lambda ancestor, commit: bool(reached[commit] & bits[ancestor])
 
 
-def stale_detail(file, fragment, commit):
-    return f"the entry in {file} changed in {commit[:12]}, after this fragment ({fragment[:12]}); folding restores the older text"
+def stale_detail(operation, file, fragment, commit):
+    effect = "deletes the newer text" if operation.kind == "remove" else "restores the older text"
+    return f"the entry in {file} changed in {commit[:12]}, after this fragment ({fragment[:12]}); folding {effect}"
 
 
 def stale(root, base=None, head="HEAD"):
@@ -523,7 +524,7 @@ def main(argv=None):
             print(f"did not check for stale fragments: {error}", file=sys.stderr)
             return 0
         for operation, file, fragment, commit in findings:
-            print(f"{operation.fragment}:{operation.line}: warning: {stale_detail(file, fragment, commit)}", file=sys.stderr)
+            print(f"{operation.fragment}:{operation.line}: warning: {stale_detail(operation, file, fragment, commit)}", file=sys.stderr)
     else:
         print(f"applied {len(fragments)} fragments to {len(texts)} debt files")
     return 0
