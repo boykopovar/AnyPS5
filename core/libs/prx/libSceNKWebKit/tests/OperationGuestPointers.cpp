@@ -387,6 +387,7 @@ static void TestCalculation() {
     }
 }
 
+constexpr const char* FilterDestroy = "WebCore::FilterOperation::~FilterOperation()";
 constexpr const char* FilterClone = "WebCore::FilterOperation::clone() const";
 constexpr const char* FilterBlend = "WebCore::FilterOperation::blend";
 constexpr const char* FilterIsEqual = "WebCore::FilterOperation::operator== const";
@@ -517,8 +518,14 @@ static void RefusesShadowColors() {
         refuses("_ZN7WebCore25DropShadowFilterOperationD0Ev", [&] { _ZN7WebCore25DropShadowFilterOperationD0Ev(broken); });
         refuses("_ZN7WebCore25DropShadowFilterOperationD1Ev", [&] { _ZN7WebCore25DropShadowFilterOperationD1Ev(broken); });
         refuses("_ZN7WebCore25DropShadowFilterOperationD2Ev", [&] { _ZN7WebCore25DropShadowFilterOperationD2Ev(broken); });
+        auto* const brokenObject = reinterpret_cast<Object*>(broken);
+        refuses(FilterDestroy, [&] { shadow->Slot<void APS5_VABI(Object*)>(0)(brokenObject); });
+        refuses(FilterDestroy, [&] { shadow->Slot<void APS5_VABI(Object*)>(1)(brokenObject); });
+        refuses(FilterClone, [&] { shadow->Slot<Object** APS5_VABI(Object**, const Object*)>(2)(reinterpret_cast<Object**>(&result), brokenObject); });
+        refuses(FilterIsEqual, [&] { shadow->Slot<bool APS5_VABI(const FilterOperation*, const FilterOperation&)>(3)(broken, *filter); });
         if (IsFrom9()) continue;
         using BlendSlot = Object** APS5_VABI(Object**, Object*, const Object*, const BlendingContext&, bool);
+        refuses(FilterBlend, [&] { shadow->Slot<BlendSlot>(4)(reinterpret_cast<Object**>(&result), brokenObject, nullptr, BlendingContext{0.5}, false); });
         refuses(FilterBlend, [&] { shadow->Slot<BlendSlot>(4)(reinterpret_cast<Object**>(&result), shadow, reinterpret_cast<const Object*>(broken), BlendingContext{0.5}, false); });
     }
     Require(!result && std::all_of(std::begin(storage), std::end(storage), [](unsigned char byte) { return byte == 0xAA; }));
