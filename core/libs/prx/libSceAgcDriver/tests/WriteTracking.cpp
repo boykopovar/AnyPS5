@@ -762,6 +762,7 @@ void CheckStoreOutlastsPublications() {
     constexpr std::size_t Page = 4096;
     constexpr auto Held = std::chrono::milliseconds(500);
     constexpr int Publications = 5;
+    constexpr int Attempts = 5;
     void* memory = AllocateWatched(Page);
     const auto base = reinterpret_cast<std::uint64_t>(memory);
     std::memset(memory, 0x11, Page);
@@ -774,21 +775,30 @@ void CheckStoreOutlastsPublications() {
     CPU_ZERO(&shared);
     CPU_SET(processor, &shared);
     Require(::sched_setaffinity(0, sizeof(shared), &shared) == 0, "cannot put the publishing thread on one processor");
-    Require(GuestWriteWatch::GuestWriteWatchBeginPublication_nid_no_patch(base, Page), "cannot begin the publication a store waits for");
-    bool retried = false;
-    std::thread store([&] { retried = GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(base, true); });
     bool followed = true;
-    for (int publication = 1; publication < Publications && followed; ++publication) {
+    bool retried = true;
+    int passed = 0;
+    for (int attempt = 0; attempt < Attempts && followed && retried && passed < Publications; ++attempt) {
+        Require(GuestWriteWatch::GuestWriteWatchBeginPublication_nid_no_patch(base, Page), "cannot begin the publication a store waits for");
+        std::atomic<int> current{1};
+        std::thread store([&] {
+            retried = GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(base, true);
+            passed = current.load();
+        });
+        for (int publication = 2; publication <= Publications && followed; ++publication) {
+            std::this_thread::sleep_for(Held);
+            GuestWriteWatch::GuestWriteWatchEndPublication_nid_no_patch();
+            followed = GuestWriteWatch::GuestWriteWatchBeginPublication_nid_no_patch(base, Page);
+            current.store(publication);
+        }
         std::this_thread::sleep_for(Held);
-        GuestWriteWatch::GuestWriteWatchEndPublication_nid_no_patch();
-        followed = GuestWriteWatch::GuestWriteWatchBeginPublication_nid_no_patch(base, Page);
+        if (followed) GuestWriteWatch::GuestWriteWatchEndPublication_nid_no_patch();
+        store.join();
     }
-    std::this_thread::sleep_for(Held);
-    if (followed) GuestWriteWatch::GuestWriteWatchEndPublication_nid_no_patch();
-    store.join();
     Require(::sched_setaffinity(0, sizeof(allowed), &allowed) == 0, "cannot restore the processors of the publishing thread");
     Require(followed, "cannot begin a publication right after another");
     Require(retried, "a store was given up as a fault while short publications followed one another");
+    Require(passed == Publications, "a store never waited through all of the consecutive publications");
     GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(memory, Page);
     Require(::munmap(memory, Page) == 0, "cannot release the block of the consecutive publications");
 }
