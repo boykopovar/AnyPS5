@@ -2150,6 +2150,10 @@ int GuestSockets::Poll(KernelSocketPoll::Entry* entries, int count, int timeoutM
             const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
             slice = static_cast<int>(std::clamp<long long>(left, 0, step));
         }
+#ifdef __linux__
+        for (std::size_t index = 0; index < held.size(); ++index)
+            native[index].fd = NeverConnectedStream(*held[index]) && !ReceiveShut(*held[index]) ? -1 : held[index]->value;
+#endif
 #ifdef _WIN32
         result = WSAPoll(native.data(), static_cast<ULONG>(native.size()), slice);
 #else
