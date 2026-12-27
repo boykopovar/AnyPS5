@@ -17,6 +17,20 @@ async function zipped(entries) {
 
 const { packageArchive } = await import(pathToFileURL(path.join(webRoot, "archive.mjs")));
 const libraryBundle = await zipped([["libs/provider.prx", false]]);
+for (const count of [4096, 4097]) {
+  const files = [
+    { path: "title/eboot.bin", file: new Blob([header]) },
+    ...Array.from({ length: count }, (_, index) => ({
+      path: `title/sce_module/module${index}.prx`, file: new Blob([header])
+    }))
+  ];
+  const archive = new Archive(files);
+  try {
+    if (count === 4096) assert.equal((await archive.inspect(() => {})).modules, 4096);
+    else await assert.rejects(archive.inspect(() => {}), /4097.*4096/u);
+  } finally { await archive.close(); }
+}
+
 for (const moduleDirectories of [["sce_modules"], ["prx"], ["sce_module", "prx"], ["sce_modules", "prx"]]) {
   const entries = [["title/main.elf", false], ...moduleDirectories.map((name, index) => [`title/${name}/module${index}.prx`, false])];
   const nested = `${moduleDirectories[0]}/assets/model.bin`;
