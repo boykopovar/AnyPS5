@@ -3400,6 +3400,7 @@ private:
         resource.written = resource.written || write;
         resource.atomic = resource.atomic || atomic;
         resource.lds = resource.lds || memory.lds;
+        resource.returnsData = resource.returnsData || !write || (atomic && inst.HasUses());
         resource.formatted = resource.formatted || memory.formatted;
         resource.descriptorFormatted = resource.descriptorFormatted || (memory.formatted && !memory.typed);
         if (memory.formatted && memory.typed) {

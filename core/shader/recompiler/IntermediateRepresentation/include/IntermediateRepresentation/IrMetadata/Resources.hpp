@@ -38,6 +38,7 @@ struct BufferResource {
     bool dynamicAccess = false;
     std::uint32_t staticReadExtent = 0;
     bool baseFormattedReads = false;
+    bool returnsData = false;
     std::vector<BufferReadZeroMask> baseReadZeroMasks;
 
     bool operator==(const BufferResource& other) const = default;

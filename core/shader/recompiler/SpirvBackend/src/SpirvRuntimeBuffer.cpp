@@ -1670,9 +1670,13 @@ std::uint32_t EmitRuntimeScalarBufferLoad(SpirvValueEmitContext& context, const 
         if (runtimeAlignment) fields.scalarWhole = whole;
         fieldCache(context)[descriptorKey(context, *handle)].emplace_back(state.currentBlock, fields);
     }
+    const auto& memory = context.Memory(instruction);
     const auto offset = context.Arg(instruction, 1u);
-    const auto address = context.Memory(instruction).offset != 0u ? EmitAddU32(state, offset, ConstantU32(state, context.Memory(instruction).offset)) : offset;
-    const auto noCarry = context.Memory(instruction).offset != 0u ? Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), address, offset) : 0u;
+    const auto immediate = memory.liftedOffsetSlot != MemoryInfo::NoLiftedOffset
+        ? EmitAddU32(state, EmitShaderDataDwordLoad(state, state.program.Metadata().bindings.LiftedOffsetDword() + memory.liftedOffsetSlot), ConstantU32(state, memory.componentIndex * 4u))
+        : memory.offset != 0u ? ConstantU32(state, memory.offset) : 0u;
+    const auto address = immediate != 0u ? EmitAddU32(state, offset, immediate) : offset;
+    const auto noCarry = immediate != 0u ? Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), address, offset) : 0u;
     const ScalarWordRange range{Select(state, u32, resource.valid, limit, ConstantU32(state, 0u)), whole};
     if (direct) return readBuffer(context, instruction, address, 32u, noCarry, &range);
     const auto inRange = Binary(state, spv::OpULessThan, TypeBool(state), Binary(state, spv::OpShiftRightLogical, u32, address, ConstantU32(state, 2u)), range.end);
