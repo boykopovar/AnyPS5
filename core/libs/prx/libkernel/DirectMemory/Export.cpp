@@ -601,7 +601,15 @@ static bool OnThreadStack(std::uintptr_t address) {
  return GuestThreadStack(address, &start, &end);
 }
 
+namespace {
+struct RestoreErrno {
+ int saved = errno;
+ ~RestoreErrno() { errno = saved; }
+};
+}
+
 static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info) {
+ const RestoreErrno restore;
  memset(info, 0, sizeof(VirtualQueryInfo));
  const auto address = reinterpret_cast<uintptr_t>(addr);
  constexpr int findNext = 1;
