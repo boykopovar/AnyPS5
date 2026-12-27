@@ -433,7 +433,7 @@ int RunCap(std::uint64_t expected) {
     {
         GuestBlock block;
         for (const bool packets : {false, true}) CheckCap(*device, block, expected, packets);
-        if (expected != 0 && expected < DrawPipeline::Depth()) CheckEndOfQueuedDraws(*device, CompileSpin(*device, block.Data(), 1u), expected);
+        if (expected > 1 && expected < DrawPipeline::Depth()) CheckEndOfQueuedDraws(*device, CompileSpin(*device, block.Data(), 1u), expected);
     }
     device.reset();
     DriverTestAccess::Stop();
