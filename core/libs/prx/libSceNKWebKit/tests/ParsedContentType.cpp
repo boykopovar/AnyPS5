@@ -458,6 +458,28 @@ void TestSixteenBit() {
     Destroy(result);
 }
 
+void TestWidthOfQuotedValues() {
+    String wide = Make16(u"text/plain;a=\"b\";c=\"x\\\"y\";d=\"x\\yz\";e=\"xy\\z\";f=g;h=\"\\");
+    std::optional<ParsedContentType> result = Create(wide, Mode::MimeSniff);
+    Require(result.has_value());
+    const auto hasValue = [&](const char* name, const char* value, bool is8Bit) {
+        const StringImpl* found = Lookup(*result, name);
+        return Equals(found, value) && Is8Bit(found) == is8Bit;
+    };
+    Require(hasValue("a", "b", true));
+    Require(hasValue("c", "x\"y", true));
+    Require(hasValue("d", "xyz", true));
+    Require(hasValue("e", "xyz", false));
+    Require(hasValue("f", "g", false));
+    Require(hasValue("h", "\\", true));
+    Destroy(result);
+    String narrow = Make("text/plain;a=\"xyz\"");
+    result = Create(narrow, Mode::MimeSniff);
+    Require(result.has_value());
+    Require(hasValue("a", "xyz", true));
+    Destroy(result);
+}
+
 void TestSpaceBeforeSemicolon() {
     const bool isBefore613 = currentVersion == NKWebKit::WebKitVersion::V610;
     for (const std::string space : {"\t", "\n", "\r", " \t ", "\r\n"}) {
@@ -661,6 +683,7 @@ int main() {
         TestRfc2045();
         TestTableGrowth();
         TestSixteenBit();
+        TestWidthOfQuotedValues();
         TestSpaceBeforeSemicolon();
         TestDuplicateParameters();
         TestNullArguments();

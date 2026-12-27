@@ -342,23 +342,28 @@ bool IsNotSemicolonOrEqualSign(char16_t c) {
     return c != ';' && c != '=';
 }
 
-std::u16string CollectHTTPQuotedString(std::u16string_view input, unsigned& index) {
+void AppendPiece(Text& builder, std::u16string_view piece, bool is8Bit) {
+    const bool isSingleLatin1 = piece.size() == 1 && piece.front() <= 0xFF;
+    builder.is8Bit = builder.is8Bit && (is8Bit || piece.empty() || isSingleLatin1);
+    builder.units.append(piece);
+}
+
+Text CollectHTTPQuotedString(const Text& contentType, unsigned& index) {
+    const std::u16string_view input = contentType.units;
     const unsigned length = static_cast<unsigned>(input.size());
     ++index;
-    std::u16string builder;
+    Text builder;
     while (true) {
         const unsigned start = index;
         ParseToken(input, index, IsNotQuoteOrBackslash, Mode::MimeSniff);
-        builder.append(input.substr(start, index - start));
+        AppendPiece(builder, input.substr(start, index - start), contentType.is8Bit);
         if (index >= length) break;
-        const char16_t quoteOrBackslash = input[index++];
-        if (quoteOrBackslash == '\\') {
-            if (index >= length) {
-                builder.push_back(quoteOrBackslash);
-                break;
-            }
-            builder.push_back(input[index++]);
-        } else break;
+        if (input[index++] != '\\') break;
+        if (index >= length) {
+            AppendPiece(builder, input.substr(index - 1, 1), contentType.is8Bit);
+            break;
+        }
+        AppendPiece(builder, input.substr(index++, 1), contentType.is8Bit);
     }
     return builder;
 }
@@ -502,7 +507,7 @@ public:
 private:
     std::u16string_view Input() const { return m_input.units; }
     void SetContentType(std::u16string_view range, Mode mode);
-    void SetContentTypeParameter(std::u16string_view name, std::u16string_view value, Mode mode);
+    void SetContentTypeParameter(std::u16string_view name, const Text& value, Mode mode);
 
     ParsedContentType& m_target;
     Text m_input;
@@ -513,15 +518,15 @@ void Parser::SetContentType(std::u16string_view range, Mode mode) {
     NKWebKit::WtfAbi::Release(std::exchange(m_target.m_mimeType, MakeString(mimeType, m_input.is8Bit)));
 }
 
-void Parser::SetContentTypeParameter(std::u16string_view keyName, std::u16string_view keyValue, Mode mode) {
+void Parser::SetContentTypeParameter(std::u16string_view keyName, const Text& keyValue, Mode mode) {
     std::u16string name(keyName);
     if (mode == Mode::MimeSniff) {
         String original(MakeString(name, m_input.is8Bit));
-        if (Find(m_target.m_parameterValues, original.impl) || !IsValidHTTPToken(name) || !std::all_of(keyValue.begin(), keyValue.end(), IsQuotedStringTokenCharacter)) return;
+        if (Find(m_target.m_parameterValues, original.impl) || !IsValidHTTPToken(name) || !std::all_of(keyValue.units.begin(), keyValue.units.end(), IsQuotedStringTokenCharacter)) return;
         name = ASCIILowercase(name);
     }
     String nameString(MakeString(name, m_input.is8Bit));
-    String valueString(MakeString(keyValue, m_input.is8Bit));
+    String valueString(MakeString(keyValue.units, keyValue.is8Bit));
     SetParameter(m_target.m_parameterValues, nameString.impl, valueString.impl);
     AppendName(m_target.m_parameterNames, nameString.impl);
 }
@@ -563,11 +568,11 @@ bool Parser::Parse(Mode mode) {
             if (input[index++] == ';') continue;
         }
 
-        std::optional<std::u16string> parameterValue;
+        std::optional<Text> parameterValue;
         Range valueRange;
         if (index < length && input[index] == '"') {
             if (mode == Mode::MimeSniff) {
-                parameterValue = CollectHTTPQuotedString(input, index);
+                parameterValue = CollectHTTPQuotedString(m_input, index);
                 ParseToken(input, index, IsNotSemicolon, mode);
             } else valueRange = ParseQuotedString(input, index);
         } else valueRange = ParseToken(input, index, IsNotSemicolon, mode, mode == Mode::MimeSniff);
@@ -577,7 +582,7 @@ bool Parser::Parse(Mode mode) {
                 if (mode == Mode::MimeSniff) continue;
                 return false;
             }
-            parameterValue = std::u16string(*valueRange);
+            parameterValue = Text{std::u16string(*valueRange), m_input.is8Bit};
         }
 
         if (mode == Mode::Rfc2045 && index < length && input[index++] != ';') return false;
