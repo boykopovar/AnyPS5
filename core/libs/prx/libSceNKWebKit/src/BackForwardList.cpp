@@ -28,6 +28,7 @@
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/PageLoader.hpp"
+#include "prx/libc/include/General.hpp"
 #include <algorithm>
 #include <iterator>
 
@@ -104,6 +105,7 @@ void BackForwardList::GoToItem(const Retained<BackForwardListItem>& item) {
     auto targetIndex = indexOfItem();
     if (!targetIndex) return;
     if (*targetIndex < *currentIndex) page->loader->LogBackNavigation(entries.size() - *targetIndex - 1);
+    if (!attached) return;
 
     std::vector<Retained<Object>> removed;
     const auto current = entries[*currentIndex];
@@ -113,8 +115,9 @@ void BackForwardList::GoToItem(const Retained<BackForwardListItem>& item) {
         const auto left = entries.begin() + static_cast<std::ptrdiff_t>(*currentIndex);
         removed.push_back(std::move(*left));
         entries.erase(left);
-        targetIndex = indexOfItem();
     }
+    if (const auto movedIndex = indexOfItem()) targetIndex = movedIndex;
+    if (*targetIndex >= entries.size()) GuestFault_nid_no_patch("NKWebKit back-forward list: the item left the list while the list moved to it");
     currentIndex = targetIndex;
     page->loader->DidChangeBackForwardList(nullptr, std::move(removed));
 }

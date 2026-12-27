@@ -531,6 +531,7 @@ void PageLoader::GoToItem(const Retained<BackForwardListItem>& item, const char*
     if (!hasRunningProcess()) {
         launchProcess(function);
         if (list.ItemFromCurrent(0).Get() != item.Get()) list.GoToItem(item);
+        if (page.isClosed) return;
     }
     const auto current = list.ItemFromCurrent(0);
     if (!current) GuestFault_nid_no_patch(function);
@@ -1004,12 +1005,12 @@ void PageLoader::setNetworkRequestsInProgress(bool networkRequestsInProgress) {
 
 void PageLoader::didStartProvisionalLoad(const Load& load) {
     const PageLoadState::Transaction transaction(pageLoadState);
+    const auto frame = page.mainFrame;
     pageLoadState.ClearPendingAPIRequest();
     NoteSite(*process, ParseURL(load->url));
     reportPageLoadResult(true);
     pageLoadStart = std::chrono::steady_clock::now();
     pageLoadState.DidStartProvisionalLoad(load->url, load->unreachableURL);
-    const auto frame = page.mainFrame;
     SetUnreachableURL(*frame, UnreachableURLOf(*load));
     frame->loadState = kFrameProvisional;
     frame->provisionalURL = Make<URL>(load->url);
@@ -1021,9 +1022,9 @@ void PageLoader::didStartProvisionalLoad(const Load& load) {
 
 void PageLoader::didFailProvisionalLoad(const Load& load) {
     const PageLoadState::Transaction transaction(pageLoadState);
+    const auto frame = page.mainFrame;
     reportPageLoadResult(true);
     pageLoadState.DidFailProvisionalLoad();
-    const auto frame = page.mainFrame;
     frame->loadState = kFrameFinished;
     frame->provisionalURL = nullptr;
     frame->unreachableURL = frame->lastUnreachableURL;

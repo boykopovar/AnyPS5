@@ -56,6 +56,8 @@ private:
     static void set(std::uint32_t sdkVersion) { std::memcpy(processParameters.data() + 0x14, &sdkVersion, sizeof(sdkVersion)); }
 };
 
+constexpr std::uint32_t kSdkVersions[] = {0x05000000, 0x08000000, 0x09000000};
+
 void ExpectEvents(const std::string& actual, std::string_view expected, int line) {
     if (actual == expected) return;
     std::fprintf(stderr, "libSceNKWebKit page load events differ in \"%s\" at line %d\n--- expected\n%.*s\n--- actual\n%s\n", currentScene, line,
@@ -697,6 +699,13 @@ void TestBackForwardList() {
 
 bool APS5_VABI CloseAndKeep(const void* page, const void*, const void*) {
     WKPageClose(page);
+    return true;
+}
+
+void APS5_VABI ClearList(const void* page) { WKBackForwardListClear(WKPageGetBackForwardList(page)); }
+
+bool APS5_VABI ClearAndKeep(const void* page, const void*, const void*) {
+    ClearList(page);
     return true;
 }
 
@@ -1696,6 +1705,46 @@ void ListenToDiagnostics(Scene& scene, int version) {
     WKPageSetPageDiagnosticLoggingClient(scene.page, &client.base);
 }
 
+void ListenToLogs(Scene& scene, WKPageLogDiagnosticMessageCallback callback) {
+    const WKPageDiagnosticLoggingClientV0 client{{0, &scene}, callback};
+    WKPageSetPageDiagnosticLoggingClient(scene.page, &client.base);
+}
+
+template <void (APS5_VABI *TEnd)(const void*)>
+void APS5_VABI LogAndEnd(const void* page, const void* message, const void* description, const void* clientInfo) {
+    LogMessage(page, message, description, clientInfo);
+    TEnd(page);
+}
+
+void TestPageEndedByItsLog() {
+    for (const auto version : kSdkVersions) {
+        const ProgramOf program(version);
+        for (const bool closes : {false, true}) {
+            const auto listen = [closes](Scene& scene) { ListenToLogs(scene, closes ? &LogAndEnd<&WKPageClose> : &LogAndEnd<&WKPageTerminate>); };
+            const std::string logged = "\nlog 'telemetryPageLoad' 'canceledLessThan2Seconds'";
+            Scene failed("page that ends in the log of a cancelled load");
+            ListenToAlternateNavigation(failed);
+            LoadAlternate(failed, "<p>one", nullptr, "https://gone.test/x");
+            LoadAlternate(failed, "<p>two", nullptr, "https://gone.test/y");
+            listen(failed);
+            failed.Turn();
+            const auto failure = failed.TakeEvents();
+            Require(failure.find(logged) != std::string::npos && failure.find("\ncommit") == std::string::npos);
+
+            Scene started("page that ends in the log of a start");
+            started.Load("<p>one");
+            started.hooks[Commit] = [](Scene& at) { WKPageTerminate(at.page); };
+            started.Turn();
+            started.Load("<p>two");
+            started.TakeEvents();
+            listen(started);
+            started.Turn();
+            const auto start = started.TakeEvents();
+            Require(start.find(logged) != std::string::npos && start.find("\ncommit") == std::string::npos);
+        }
+    }
+}
+
 void TestDiagnosticLogging() {
     const std::string finished = "\nlog 'telemetryPageLoad' 'succeededLessThan2Seconds'\nlog 'telemetryPageLoad' 'occurred'";
     const std::string cancelled = "\nlog 'telemetryPageLoad' 'canceledLessThan2Seconds'\nlog 'telemetryPageLoad' 'occurred'";
@@ -2452,7 +2501,6 @@ void TestProcessSwapPreference() {
     }
 }
 
-constexpr std::uint32_t kSdkVersions[] = {0x05000000, 0x08000000, 0x09000000};
 constexpr const char* kSwapStop = "WKFramePolicyListenerUse: a process swap on navigation not implemented";
 
 struct SwappingContext {
@@ -2722,6 +2770,49 @@ void TestGoingToItems() {
         RequireEvents(scene, "");
         const ItemScene empty("page without a list", {});
         Require(Faults([&] { WKPageGoToBackForwardListItem(empty.page, relative.Item(0)); }));
+    }
+    for (const auto version : kSdkVersions) {
+        const ProgramOf program(version);
+        for (const bool launches : {false, true}) {
+            ItemScene scene("page closed in the log of going back");
+            if (launches) WKPageTerminate(scene.page);
+            ListenToLogs(scene, &LogAndEnd<&WKPageClose>);
+            scene.TakeEvents();
+            WKPageGoBack(scene.page);
+            scene.Turn();
+            const auto events = scene.TakeEvents();
+            Require(events.find("\nlog 'backNavigationDelta' '1'") != std::string::npos && events.find("\nkeep") == std::string::npos && events.find("\nlist") == std::string::npos);
+            Require(ListText(scene.page) == "0/0 -");
+        }
+        {
+            ItemScene scene("list cleared while it moves back");
+            ListenToList(scene, &ClearAndKeep);
+            scene.Answer(&Wait);
+            WKPageGoBack(scene.page);
+            scene.Turn();
+            Require(scene.TakeEvents().find("\nlist +- now 0/0 'H/y' '' 'H/y'") != std::string::npos);
+            Require(ListText(scene.page) == "0/0 'H/y' '' 'H/y'");
+            ListenToList(scene, &KeepItem<true>);
+            LoadAlternate(scene, "", "https://example.test/2", "https://example.test/z");
+            scene.Turn();
+            Require(ListText(scene.page) == "1/0 back 'H/z' '' 'H/z'");
+        }
+        {
+            ItemScene scene("list cleared while it moves forward");
+            scene.Answer([](Scene& at) { LoadAlternate(at, "", "https://example.test/2", "https://example.test/x"); });
+            WKPageGoBack(scene.page);
+            scene.Turn();
+            Require(ListText(scene.page) == "0/1 forward 'H/x' '' 'H/x'");
+            ListenToList(scene, &ClearAndKeep);
+            WKPageGoForward(scene.page);
+            Require(Faults([&] { scene.Turn(); }));
+        }
+        {
+            ItemScene scene("list cleared in the log of going back", {"https://example.test/x", "https://example.test/y", "https://example.test/z"});
+            ListenToLogs(scene, &LogAndEnd<&ClearList>);
+            WKPageGoBack(scene.page);
+            Require(Faults([&] { scene.Turn(); }));
+        }
     }
     {
         ItemScene scene("item with a page without an item on it");
@@ -3535,6 +3626,7 @@ int main() {
     TestContentQueries();
     TestReleaseWithOpenQuestions();
     TestDiagnosticLogging();
+    TestPageEndedByItsLog();
     TestPresentation();
     TestFrameHandles();
     TestTerminate();
