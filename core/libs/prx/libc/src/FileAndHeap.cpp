@@ -984,6 +984,11 @@ void UnpinFileStream_nid_no_patch(FileStream* stream) {
     if (destroy) delete stream;
 }
 
+extern "C" bool FileStreamIsClosed_nid_no_patch(FileStream* stream) {
+    const FileStreamOperation_nid_no_patch operation(stream);
+    return operation.Valid() && !operation.Open();
+}
+
 void RetireFileStream_nid_no_patch(FileStream* stream) {
     if (!stream) return;
     std::lock_guard<std::recursive_mutex> lock(FileStreamRegistryMutex_nid_no_patch());
