@@ -47,9 +47,27 @@ class DecoderReferenceTests(unittest.TestCase):
                 header.write_text("sentinel", encoding="utf-8")
                 opcodes = root / "opcodes.hpp"
                 opcodes.write_text("enum class RdnaOpcode { SNop };", encoding="utf-8")
-                error = self.run_main_error(header, opcodes, "llvm-mc: unusual version output")
-                self.assertIn("could not find LLVM version", error)
+                error = self.run_main_error(header, opcodes, "llvm-mc: custom build without version")
+                self.assertIn("fake-llvm-mc", error)
+                self.assertIn("llvm-mc: custom build without version", error)
                 self.assertEqual(header.read_text(encoding="utf-8"), "sentinel")
+
+    def test_standard_llvm_version_banner_is_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            header = root / "reference.hpp"
+            header.write_text("sentinel", encoding="utf-8")
+            opcodes = root / "opcodes.hpp"
+            opcodes.write_text("enum class RdnaOpcode { SNop };", encoding="utf-8")
+            output = io.StringIO()
+            with mock.patch.object(tool, "HEADER", header), mock.patch.object(tool, "OPCODES", opcodes), \
+                    mock.patch.object(tool, "regenerate", return_value="sentinel"), \
+                    mock.patch.object(tool.subprocess, "run", return_value=SimpleNamespace(stdout="LLVM version 20.1.0")), \
+                    mock.patch.object(sys, "argv", ["decoder_reference.py", "--llvm-mc", "llvm-mc"]), \
+                    redirect_stdout(output):
+                tool.main()
+            self.assertEqual(output.getvalue(), "0 instructions, llvm-mc 20.1.0\n")
+            self.assertEqual(header.read_text(encoding="utf-8"), "sentinel")
 
     def test_missing_reference_header_is_reported_without_traceback(self):
         with tempfile.TemporaryDirectory() as directory:

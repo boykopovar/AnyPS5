@@ -122,7 +122,8 @@ def main():
         version_output = subprocess.run([options.llvm_mc, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=True).stdout
         version_match = re.search(r"LLVM version (\S+)", version_output)
         if version_match is None:
-            raise TableError("could not find LLVM version in llvm-mc --version output")
+            version_line = next((line.strip() for line in version_output.splitlines() if line.strip()), "<empty output>")
+            raise TableError(f"{options.llvm_mc}: unrecognized version line: {version_line}")
         version = version_match.group(1)
         source = f"llvm-mc {version} --disassemble {' '.join(TARGET)}"
         names = opcode_names(OPCODES.read_text(encoding="utf-8"))
