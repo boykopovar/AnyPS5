@@ -1,4 +1,5 @@
 #include <relinker/guest/GuestImage.hpp>
+#include <relinker/analysis/ReferencedTail.hpp>
 #include <relinker/analysis/SdkSyscallRouteImport.hpp>
 #include <relinker/analysis/ReplacedPltStubs.hpp>
 #include <relinker/analysis/SceCodeExtent.hpp>
@@ -795,6 +796,15 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                 }
             }
         }
+        auto referencedTail = ScanReferencedTail(syscallScanner, progress, image.Bytes, image.Headers, Io::Utf8Path(image.SourcePath), [&](const SdkSyscallRoute& route, const Domain::VirtualAddress rip) { return FindGuestRouteImportAddress(image, route, rip); });
+        for (const auto& patch : referencedTail.Patches) {
+            if (!image.PatchedRanges.empty()) {
+                const GamePatch::WriterRange write{patch.Offset, patch.Bytes.size(), patch.Bytes.size() == 2 ? "syscall trap" : "syscall route"};
+                GamePatch::CheckOverlaps(Io::Utf8Path(image.SourcePath), image.PatchedRanges, {.Traps = std::span<const GamePatch::WriterRange>(&write, 1)});
+            }
+            std::copy(patch.Bytes.begin(), patch.Bytes.end(), image.Bytes.begin() + static_cast<std::ptrdiff_t>(patch.Offset));
+        }
+        image.Dynamic.TailEntries = std::move(referencedTail.Continuations);
         if (redZoneCoverage != nullptr && windows) {
             const auto intelSites = image.Trampolines.size();
             const auto displacements = FrameImageRedZone(image.Bytes, image.Headers, dataTables, image.Trampolines, *redZoneCoverage, [&](std::string_view text) { progress.Message(text); }, Io::Utf8Path(Io::LexicallyRelative(image.SourcePath, root)));
@@ -820,7 +830,13 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         if (runtime.DeferInitialization) for (const auto dependency : dependencies[index]) if (deferred(dependency)) runtime.DeferredDependencies.push_back(images[dependency].OutputName);
         std::vector<std::uint8_t> output;
         const auto message = [&](std::string_view text) { progress.Message(text); };
-        if (windows) output = Elfpatcher::GuestModuleWriter().WriteWindows(image, runtime, message);
+        const auto withTail = [&](const auto& write) { return WriteWithReferencedTail(image.Dynamic, Io::Utf8Path(image.SourcePath), message, write); };
+        if (windows) output = withTail([&](const auto& report) {
+            auto attempt = runtime;
+            auto written = Elfpatcher::GuestModuleWriter().WriteWindows(image, attempt, report);
+            runtime = std::move(attempt);
+            return written;
+        });
         else {
             std::string guestRunPath = runPath;
             const auto relativeRoot = Io::LexicallyRelative(outputDirectory, Io::NormalizePath(destination)).generic_string();
@@ -840,7 +856,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                 if (deferLinuxStart && deferredLinuxStart(dependency)) deferredNeeded.push_back(relative);
             }
             needed.insert(needed.end(), moduleHostLibraries[index].begin(), moduleHostLibraries[index].end());
-            output = macos ? Elfpatcher::GuestModuleWriter().WriteMacOs(image, needed, guestRunPath, message) : Elfpatcher::GuestModuleWriter().WriteLinux(image, needed, guestRunPath, deferLinuxStart, deferredNeeded);
+            output = macos ? withTail([&](const auto& report) { return Elfpatcher::GuestModuleWriter().WriteMacOs(image, needed, guestRunPath, report); }) : Elfpatcher::GuestModuleWriter().WriteLinux(image, needed, guestRunPath, deferLinuxStart, deferredNeeded);
         }
         if (windows) {
             for (const auto& [name, provider] : guestNames) {
