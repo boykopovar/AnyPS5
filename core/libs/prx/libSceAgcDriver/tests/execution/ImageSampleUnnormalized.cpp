@@ -244,8 +244,10 @@ std::array<std::uint32_t, 8> TextureDescriptor(const void* data, std::uint32_t l
 }
 
 using Samples = std::vector<std::array<std::uint32_t, Results>>;
+std::uint32_t ShaderRuns = 0;
 
 Samples Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, const Program& program, const std::array<std::uint32_t, 8>& texture, const std::array<std::uint32_t, 4>& sampler, const std::vector<Coordinate>& coordinates) {
+    ++ShaderRuns;
     Samples samples;
     for (std::size_t first = 0; first < coordinates.size(); first += Threads) {
         Buffer.fill(0xdeadbeefu);
@@ -367,17 +369,23 @@ void ExpectFailure(AgcDriver::VulkanDevice& device, const ShaderRecompiler::Spir
 int main(int argc, char** argv) {
     try {
         bool forced = false;
-        std::string_view coverage = "bilinear";
+        std::string_view coverage = "anisotropic";
+        std::uint32_t part = 1u;
+        std::uint32_t parts = 1u;
         bool selected = false;
         bool implicitComputedOffset = false;
         for (int index = 1; index < argc; ++index) {
             const std::string_view argument(argv[index]);
             if (argument == "--without-compute-derivatives") {
                 forced = true;
+            } else if (argument.starts_with("--part=")) {
+                char rest = 0;
+                Require(std::sscanf(argv[index], "--part=%u/%u%c", &part, &parts, &rest) == 2 && part >= 1u && part <= parts, "image sample unnormalized: invalid part");
             } else {
                 Require(!selected, "image sample unnormalized: multiple coverage modes");
                 selected = true;
                 if (argument == "--implicit-computed-offset") implicitComputedOffset = true;
+                else if (argument == "--bilinear") coverage = "bilinear";
                 else if (argument == "--point") coverage = "point";
                 else if (argument == "--mirrored") coverage = "mirrored";
                 else if (argument == "--descriptor-controls") coverage = "descriptor-controls";
@@ -385,6 +393,18 @@ int main(int argc, char** argv) {
                 else Require(false, "image sample unnormalized: unexpected argument");
             }
         }
+        std::uint32_t cases = 0;
+        std::uint32_t ran = 0;
+        const auto take = [&] {
+            const bool mine = cases++ % parts == part - 1u;
+            ran += mine ? 1u : 0u;
+            return mine;
+        };
+        const auto finish = [&](std::string_view name) {
+            Require(ran != 0u, "image sample unnormalized: the part has no cases");
+            std::printf("image sample unnormalized %.*s part %u/%u passed: %u of %u cases, %u shader runs\n", static_cast<int>(name.size()), name.data(), part, parts, ran, cases, ShaderRuns);
+            return 0;
+        };
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         auto target = device->Target();
@@ -403,10 +423,10 @@ int main(int argc, char** argv) {
             const auto texture = TextureDescriptor(SingleLevel.data(), 0u, 0u);
             const auto coordinates = OffsetCoordinates();
             for (const auto& sampler : Samplers) {
+                if (!take()) continue;
                 Check(ImplicitOffsets, sampler, {0u}, "1-level image without native computed offsets", coordinates, Run(*device, target, ImplicitOffsets, texture, sampler.words, coordinates));
             }
-            std::puts("unnormalized implicit computed-offset plain, bias and explicit NSA controls passed");
-            return 0;
+            return finish("implicit-computed-offset");
         }
         FillTexture(MultiLevel, StorageLevels);
         const auto coordinates = Coordinates(0u);
@@ -421,6 +441,7 @@ int main(int argc, char** argv) {
         if (coverage != "descriptor-controls" && coverage != "anisotropic") for (const auto& sampler : Samplers) {
             const bool mirrored = ((ClampMode(sampler, 0u) | ClampMode(sampler, 1u)) & 1u) != 0u;
             if (coverage == "mirrored" ? !mirrored : mirrored || sampler.linear != (coverage == "bilinear")) continue;
+            if (!take()) continue;
             const auto singleSamples = Run(*device, target, Plain, single, sampler.words, coordinates);
             Check(Plain, sampler, {0u}, "1-level image", coordinates, singleSamples);
             const auto multiSamples = Run(*device, target, Plain, multi, sampler.words, coordinates);
@@ -454,15 +475,17 @@ int main(int argc, char** argv) {
             {"2x anisotropic point clamp-to-border, transparent black", {0x000082b6u, 0x00fff000u, 0x04a00000u, 0u}, false, true},
         }};
         if (coverage == "anisotropic") for (const auto& sampler : AnisotropicSamplers) {
+            if (!take()) continue;
             Check(LevelZero, sampler, {0u}, "1-level image", coordinates, Run(*device, target, LevelZero, single, sampler.words, coordinates));
             Check(LevelZero, sampler, {0u}, "4-level view", coordinates, Run(*device, target, LevelZero, chain, sampler.words, coordinates));
             Check(Offsets, sampler, {0u}, "1-level image", offsetCoordinates, Run(*device, target, Offsets, single, sampler.words, offsetCoordinates));
         }
         if (coverage == "descriptor-controls") {
-            Check(Plain, Samplers[0], {0u, 2u, 0u}, "3-level view read by a selected LOD", coordinates, Run(*device, target, Plain, TextureDescriptor(MultiLevel.data(), 2u, StorageLevels - 1u), Samplers[0].words, coordinates));
-            Check(Plain, Samplers[0], {0u, 3u, 0u}, "4-level view read by image_sample_l and image_sample", coordinates, Run(*device, target, Plain, chain, Samplers[0].words, coordinates));
-            Check(Offsets, Samplers[0], {0u, 3u, 0u}, "4-level view read with texel offsets", offsetCoordinates, Run(*device, target, Offsets, chain, Samplers[0].words, offsetCoordinates));
+            if (take()) Check(Plain, Samplers[0], {0u, 2u, 0u}, "3-level view read by a selected LOD", coordinates, Run(*device, target, Plain, TextureDescriptor(MultiLevel.data(), 2u, StorageLevels - 1u), Samplers[0].words, coordinates));
+            if (take()) Check(Plain, Samplers[0], {0u, 3u, 0u}, "4-level view read by image_sample_l and image_sample", coordinates, Run(*device, target, Plain, chain, Samplers[0].words, coordinates));
+            if (take()) Check(Offsets, Samplers[0], {0u, 3u, 0u}, "4-level view read with texel offsets", offsetCoordinates, Run(*device, target, Offsets, chain, Samplers[0].words, offsetCoordinates));
             for (const auto& entry : std::initializer_list<std::pair<float, std::uint32_t>>{{0.49f, 0u}, {0.5f, 1u}, {1.5f, 2u}, {2.7f, 3u}}) {
+                if (!take()) continue;
                 auto code = std::vector<std::uint32_t>(Plain.code.begin(), Plain.code.end());
                 code[7] = std::bit_cast<std::uint32_t>(entry.first);
                 const Program program{code, {"image_sample_lz", "image_sample_l (fractional)", "image_sample"}, Plain.offsets};
@@ -470,21 +493,24 @@ int main(int argc, char** argv) {
             }
             auto maxLodWords = Samplers[0].words;
             maxLodWords[1] = 0x00100000u;
-            Check(Plain, Samplers[0], {0u, 1u, 0u}, "4-level view read by a LOD clamped by MAX_LOD", coordinates, Run(*device, target, Plain, chain, maxLodWords, coordinates));
-            ExpectFailure(*device, target, Plain, fromLevelOne, Samplers[0].words, "single-level", "a view starting at mip 1 read by image_sample_l and image_sample");
-            ExpectFailure(*device, target, Gradient, chain, Samplers[0].words, "single-level", "a 4-level view read by image_sample_d");
-            ExpectFailure(*device, target, Plain, chain, Samplers[2].words, "single-level", "a 4-level view through an S# with linear mip filtering");
-            Check(Plain, Samplers[4], {0u, 0u, 0u}, "4-level view through an S# without mip filtering", coordinates, Run(*device, target, Plain, chain, Samplers[4].words, coordinates));
-            ExpectFailure(*device, target, Plain, chain, Samplers[5].words, "single-level", "a 4-level view through a mirrored S#");
-            Check(Plain, {"bilinear wrap on X, clamp-to-last-texel on Y, point mips", {0x00008090u, 0x00fff000u, 0x05500000u, 0u}, true, true}, {0u, 3u, 0u}, "4-level view through an S# with wrap addressing on X", coordinates, Run(*device, target, Plain, chain, {0x00008090u, 0x00fff000u, 0x05500000u, 0u}, coordinates));
-            ExpectFailure(*device, target, Plain, chain, {0x00008092u, 0x00fff000u, 0x05500180u, 0u}, "single-level", "a 4-level view through an S# with a LOD bias");
-            ExpectFailure(*device, target, LevelZero, chain, Samplers[2].words, "single-level", "a 4-level view through an S# with a minimum LOD and a LOD bias");
-            const auto magFilterReference = Run(*device, target, Plain, single, {0x00008092u, 0x00fff000u, 0x01500000u, 0u}, coordinates);
-            const auto unequalFilterSamples = Run(*device, target, Plain, single, {0x00008092u, 0x00fff000u, 0x05100000u, 0u}, coordinates);
-            Require(unequalFilterSamples == magFilterReference, "unnormalized sampler with unequal filters does not sample with its magnification filter");
-            const auto clampModeZeroSamples = Run(*device, target, Plain, single, {0x00008090u, 0x00fff000u, 0x01500000u, 0u}, coordinates);
-            Require(clampModeZeroSamples == magFilterReference, "unnormalized sampler with clamp mode 0 does not sample with clamp mode 2");
+            if (take()) Check(Plain, Samplers[0], {0u, 1u, 0u}, "4-level view read by a LOD clamped by MAX_LOD", coordinates, Run(*device, target, Plain, chain, maxLodWords, coordinates));
+            if (take()) ExpectFailure(*device, target, Plain, fromLevelOne, Samplers[0].words, "single-level", "a view starting at mip 1 read by image_sample_l and image_sample");
+            if (take()) ExpectFailure(*device, target, Gradient, chain, Samplers[0].words, "single-level", "a 4-level view read by image_sample_d");
+            if (take()) ExpectFailure(*device, target, Plain, chain, Samplers[2].words, "single-level", "a 4-level view through an S# with linear mip filtering");
+            if (take()) Check(Plain, Samplers[4], {0u, 0u, 0u}, "4-level view through an S# without mip filtering", coordinates, Run(*device, target, Plain, chain, Samplers[4].words, coordinates));
+            if (take()) ExpectFailure(*device, target, Plain, chain, Samplers[5].words, "single-level", "a 4-level view through a mirrored S#");
+            if (take()) Check(Plain, {"bilinear wrap on X, clamp-to-last-texel on Y, point mips", {0x00008090u, 0x00fff000u, 0x05500000u, 0u}, true, true}, {0u, 3u, 0u}, "4-level view through an S# with wrap addressing on X", coordinates, Run(*device, target, Plain, chain, {0x00008090u, 0x00fff000u, 0x05500000u, 0u}, coordinates));
+            if (take()) ExpectFailure(*device, target, Plain, chain, {0x00008092u, 0x00fff000u, 0x05500180u, 0u}, "single-level", "a 4-level view through an S# with a LOD bias");
+            if (take()) ExpectFailure(*device, target, LevelZero, chain, Samplers[2].words, "single-level", "a 4-level view through an S# with a minimum LOD and a LOD bias");
+            if (take()) {
+                const auto magFilterReference = Run(*device, target, Plain, single, {0x00008092u, 0x00fff000u, 0x01500000u, 0u}, coordinates);
+                const auto unequalFilterSamples = Run(*device, target, Plain, single, {0x00008092u, 0x00fff000u, 0x05100000u, 0u}, coordinates);
+                Require(unequalFilterSamples == magFilterReference, "unnormalized sampler with unequal filters does not sample with its magnification filter");
+                const auto clampModeZeroSamples = Run(*device, target, Plain, single, {0x00008090u, 0x00fff000u, 0x01500000u, 0u}, coordinates);
+                Require(clampModeZeroSamples == magFilterReference, "unnormalized sampler with clamp mode 0 does not sample with clamp mode 2");
+            }
             for (const std::size_t index : {std::size_t{0}, std::size_t{1}, std::size_t{4}}) {
+                if (!take()) continue;
                 auto truncated = Samplers[index].words;
                 truncated[0] |= 1u << 27u;
                 const auto truncatedSamples = Run(*device, target, Plain, single, truncated, coordinates);
@@ -498,6 +524,7 @@ int main(int argc, char** argv) {
                 return descriptor;
             };
             for (const auto& sampler : Samplers) {
+                if (!take()) continue;
                 for (const auto& sample : Run(*device, target, Plain, constantView(Type3D, Format8888UNorm, OneZeroOneZero), sampler.words, coordinates)) {
                     for (std::uint32_t index = 0; index < Results; ++index) {
                         const std::uint32_t expected = index % 2u == 0u ? 0x3f800000u : 0u;
@@ -519,6 +546,7 @@ int main(int argc, char** argv) {
             const std::array<const char*, 3> constantInstructions{"image_sample_lz dmask 0x6", "image_gather4_lz dmask 0x2", "image_gather4_lz dmask 0x4"};
             const Program constantProgram{ConstantCode, constantInstructions, Plain.offsets};
             for (const auto& constant : constants) {
+                if (!take()) continue;
                 auto normalized = Samplers[0].words;
                 normalized[0] &= ~0x8000u;
                 for (const auto& sample : Run(*device, target, constantProgram, constant.texture, normalized, coordinates)) {
@@ -530,8 +558,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        std::printf("image sample unnormalized %.*s tests passed\n", static_cast<int>(coverage.size()), coverage.data());
-        return 0;
+        return finish(coverage);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
