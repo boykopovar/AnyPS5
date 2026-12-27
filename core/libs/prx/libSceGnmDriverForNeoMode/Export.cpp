@@ -8,6 +8,9 @@
 #include <cstddef>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
+#include <new>
+#include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
@@ -106,12 +109,29 @@ constexpr int ComputeQueueUnavailable = static_cast<int>(0x80D170FFu);
 constexpr std::uint32_t FlipCommandWords = 0x100;
 constexpr std::uint32_t MaxCommandBufferBytes = 0x3ffffd;
 
-bool ValidSubmit(std::uint32_t count, void** dcbAddresses, const std::uint32_t* dcbSizes, void** ccbAddresses, const std::uint32_t* ccbSizes) {
+bool CopySubmitSizes(const char* func, const std::uint32_t* sizes, std::uint32_t count, std::vector<std::uint32_t>& local) {
+    if (count > std::numeric_limits<std::size_t>::max() / sizeof(std::uint32_t)) return false;
+    try {
+        local.resize(count);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    if (!GuestCopyIn_nid_no_patch(local.data(), sizes, static_cast<std::size_t>(count) * sizeof(std::uint32_t))) {
+        GuestFault_nid_no_patch(func);
+    }
+    return true;
+}
+
+bool ValidSubmit(const char* func, std::uint32_t count, void** dcbAddresses, const std::uint32_t* dcbSizes, void** ccbAddresses, const std::uint32_t* ccbSizes) {
     if (count == 0) return true;
     if (!dcbAddresses || !dcbSizes || (ccbSizes && !ccbAddresses)) return false;
+    std::vector<std::uint32_t> localDcbSizes;
+    if (!CopySubmitSizes(func, dcbSizes, count, localDcbSizes)) return false;
+    std::vector<std::uint32_t> localCcbSizes;
+    if (ccbSizes && !CopySubmitSizes(func, ccbSizes, count, localCcbSizes)) return false;
     for (std::uint32_t i = 0; i < count; ++i) {
-        if (dcbSizes[i] == 0 || dcbSizes[i] >= MaxCommandBufferBytes) return false;
-        if (ccbSizes && ccbSizes[i] >= MaxCommandBufferBytes) return false;
+        if (localDcbSizes[i] == 0 || localDcbSizes[i] >= MaxCommandBufferBytes) return false;
+        if (ccbSizes && localCcbSizes[i] >= MaxCommandBufferBytes) return false;
     }
     return true;
 }
@@ -723,11 +743,11 @@ int APS5_VABI sceGnmSetWaveLimitMultipliers(std::uint32_t, const std::uint8_t*) 
 }
 
 int APS5_VABI sceGnmSubmitAndFlipCommandBuffersForWorkload(std::uint64_t, std::uint32_t count, void** dcbAddresses, const std::uint32_t* dcbSizes, void** ccbAddresses, const std::uint32_t* ccbSizes, std::uint32_t, std::uint32_t, std::uint32_t, std::int64_t) {
-    return ValidSubmit(count, dcbAddresses, dcbSizes, ccbAddresses, ccbSizes) ? GpuUnavailable : SubmitInvalid;
+    return ValidSubmit(__func__, count, dcbAddresses, dcbSizes, ccbAddresses, ccbSizes) ? GpuUnavailable : SubmitInvalid;
 }
 
 int APS5_VABI sceGnmSubmitCommandBuffersForWorkload(std::uint64_t, std::uint32_t count, void** dcbAddresses, const std::uint32_t* dcbSizes, void** ccbAddresses, const std::uint32_t* ccbSizes) {
-    return ValidSubmit(count, dcbAddresses, dcbSizes, ccbAddresses, ccbSizes) ? GpuUnavailable : SubmitInvalid;
+    return ValidSubmit(__func__, count, dcbAddresses, dcbSizes, ccbAddresses, ccbSizes) ? GpuUnavailable : SubmitInvalid;
 }
 
 int APS5_VABI sceGnmUnregisterAllResourcesForOwner(void) {
