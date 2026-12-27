@@ -139,9 +139,7 @@ DeviceOpenResult openDevice(std::uint32_t freq, std::uint32_t samples, const For
     const bool named = selection.kind == audioin::detail::CaptureDeviceMatchKind::Found;
     if (g_openStalled.load(std::memory_order_acquire)) return {0, {}, 0, std::move(timedOutDefaultInput)};
     if (named) {
-        const char* name = SDL_GetAudioDeviceName(selection.index, 1);
-        if (!name) return {};
-        selectedName = name;
+        selectedName = requestedName;
     } else {
         selectedName = defaultInputName();
         if (timedOutDefaultInput && (selectedName.empty() || selectedName == *timedOutDefaultInput))

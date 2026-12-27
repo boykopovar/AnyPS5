@@ -186,6 +186,7 @@ constexpr std::uint32_t NET_EPOLLIN = 0x1;
 constexpr std::uint32_t NET_EPOLLHUP = 0x10;
 constexpr std::uint32_t NET_EPOLLDESCID = 0x10000;
 constexpr int NET_RESOLVER_ASYNC = 0x1;
+constexpr int NET_RESOLVER_START_NTOA_DISABLE_IPADDRESS = 0x10000;
 constexpr int NET_SOL_SOCKET = 0xFFFF;
 constexpr int NET_IPPROTO_IP = 0;
 constexpr int NET_IPPROTO_TCP = 6;
@@ -4208,9 +4209,22 @@ int APS5_VABI sceNetResolverStartNtoa6(int rid, const char* hostname, void* addr
 static_assert(sizeof(NetResolverRecord) == 32 && offsetof(NetResolverRecord, family) == 16);
 static_assert(sizeof(NetResolverInfo) == 384 && offsetof(NetResolverInfo, count) == 320 && offsetof(NetResolverInfo, count4) == 324);
 
-int lookup_records(int rid, const char* hostname, NetResolverInfo* info, int flags, const char* func) {
-    if (flags != 0) throw std::runtime_error(std::string(func) + ": flags " + std::to_string(flags) + " are not supported");
+bool is_address_literal(const char* hostname) {
+    std::string name;
+    if (CopyGuestString_nid_no_patch(hostname, NI_MAXHOST, name) != 0 || name.empty() || !initialize_sockets()) return false;
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_flags = AI_NUMERICHOST;
+    addrinfo* results = nullptr;
+    if (::getaddrinfo(name.c_str(), nullptr, &hints, &results) != 0) return false;
+    ::freeaddrinfo(results);
+    return true;
+}
+
+int lookup_records(int rid, const char* hostname, NetResolverInfo* info, int flags, int supportedFlags, const char* func) {
+    if ((flags & ~supportedFlags) != 0) throw std::runtime_error(std::string(func) + ": flags " + std::to_string(flags) + " are not supported");
     if (!hostname || !info) return fail(NET_EINVAL);
+    if (flags != 0 && is_address_literal(hostname)) throw std::runtime_error(std::string(func) + ": an IP address literal with flags " + std::to_string(flags) + " is not supported");
     std::vector<std::uint32_t> addresses;
     if (const int error = lookup_ipv4(rid, hostname, func, addresses)) return error;
     NetResolverInfo output{};
@@ -4227,14 +4241,14 @@ int APS5_VABI sceNetResolverStartNtoaMultipleRecords(int rid, const char* hostna
     int retry, int flags) {
     (void)timeout;
     (void)retry;
-    return lookup_records(rid, hostname, info, flags, __func__);
+    return lookup_records(rid, hostname, info, flags, NET_RESOLVER_START_NTOA_DISABLE_IPADDRESS, __func__);
 }
 
 int APS5_VABI sceNetResolverStartNtoaMultipleRecordsEx(int rid, const char* hostname, NetResolverInfo* info, int timeout,
     int retry, int flags) {
     (void)timeout;
     (void)retry;
-    return lookup_records(rid, hostname, info, flags, __func__);
+    return lookup_records(rid, hostname, info, flags, 0, __func__);
 }
 
 int reverse_lookup(int rid, const sockaddr* address, NativeLength addressLength, char* hostname, int len, const char* func) {

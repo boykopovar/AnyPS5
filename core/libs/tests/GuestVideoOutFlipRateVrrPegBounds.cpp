@@ -76,11 +76,11 @@ int main() {
         }
     }
 
-    for (const int rate : {0, 1, 2}) {
+    for (const int rate : {0, 1, 2, 3}) {
         Require(sceVideoOutSetFlipRate(handle, rate) == 0);
     }
 
-    const int invalidRates[] = {-100, -60, -1, 3, 4, 5, 10, 30, 59, 60, 119, 120, 240, 1000, 0x7FFFFFFF};
+    const int invalidRates[] = {-100, -60, -1, 4, 5, 10, 30, 59, 60, 119, 120, 240, 1000, 0x7FFFFFFF};
     for (const int badRate : invalidRates) {
         Require(sceVideoOutSetFlipRate(handle, badRate) == VIDEO_OUT_ERROR_INVALID_VALUE);
     }
@@ -106,7 +106,7 @@ int main() {
     Require(sceVideoOutVrrUnpegFromFixedRate(handle) == 0);
     Require(sceVideoOutVrrUnpegFromFixedRate(handle) == 0);
 
-    for (const int rate : {0, 1, 2}) {
+    for (const int rate : {0, 1, 2, 3}) {
         Require(sceVideoOutSetFlipRate(handle, rate) == 0);
         Require(sceVideoOutVrrPegToFixedRate(handle, 0, 0) == 0);
         Require(sceVideoOutVrrUnpegFromFixedRate(handle) == 0);
