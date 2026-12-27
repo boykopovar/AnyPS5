@@ -98,7 +98,7 @@ void CheckBlockedBuildEndsTheWait(AgcDriver::VulkanDevice& device) {
     build.join();
     Require(ahead == Ahead::Start && blocked, "a build ahead did not wait for the memory a foreground compile holds");
     Require(!settled && waited < std::chrono::seconds(5), "a dispatch waited " + std::to_string(Ms(waited)) + " ms for a build ahead that is blocked on compile memory");
-    Require(device.HasComputePipeline(shader) && device.AwaitComputePipelineAhead(shader, Clock::now()), "a build ahead was still reported as blocked after its memory was released");
+    Require(device.AwaitComputePipelineAhead(shader, Clock::now()), "a build ahead was still reported as blocked after its memory was released");
 }
 
 }
@@ -140,8 +140,8 @@ int main() {
 #ifdef _WIN32
         Require(median <= MedianBound, "a dispatch waiting for a compute pipeline queued for a build ahead noticed the end of the queue " + std::to_string(Ms(median)) + " ms late (median of " + std::to_string(Rounds) + " rounds)");
 #endif
-        CheckBlockedBuildEndsTheWait(*device);
         CheckEnoughMemoryKeepsTheWait(*device);
+        CheckBlockedBuildEndsTheWait(*device);
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

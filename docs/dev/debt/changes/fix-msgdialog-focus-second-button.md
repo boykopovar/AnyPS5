@@ -6,7 +6,7 @@
 
 ## change [sceMsgDialogGetResult]
 
-- [sceMsgDialogGetResult](../../../core/libs/prx/libSceMsgDialog/Export.cpp) (libSceMsgDialog) - PS4 titles import it from this module, where shadPS4 registers it, so libSceMsgDialog exports libSceMsgDialog.native's function over its own dialog: the button a player picks, or that a dialog without UI picks (2 for the types that focus the second button, 7 and 8, otherwise 1; 8 follows 7 without a source), with result 0 and mode 0, as libSceMsgDialog.native and shadPS4 return. It reads the status without polling the dialog. Not measured on a console: the result and button of a dialog the title closed, the order of its errors (not initialized, null pointer, not finished), and an unwritable pointer, which returns `0x80b8000d` (`COMMON_DIALOG_ERROR_ARG_NULL`) where a console faults.
+- [sceMsgDialogGetResult](../../../core/libs/prx/libSceMsgDialog/Export.cpp) (libSceMsgDialog) - PS4 titles import it from this module, where shadPS4 registers it, so libSceMsgDialog exports libSceMsgDialog.native's function over its own dialog: the button a player picks, or that a dialog without UI picks (2 for the types that focus the second button, 7 and 8, otherwise 1; 8 follows 7 without a source), with result 0 and mode 0, as libSceMsgDialog.native and shadPS4 return. It reads the status without polling the dialog. Not measured on a console: the result and button of a dialog the title closed, and the order of its errors (not initialized, null pointer, not finished). An unwritable non-null pointer calls `GuestFault_nid_no_patch`, since a console faults there.
 
 ## change - the button a player picks, or that a dialog without UI picks
 

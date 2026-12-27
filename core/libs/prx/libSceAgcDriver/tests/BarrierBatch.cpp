@@ -96,6 +96,22 @@ void testHostAndImage() {
     Expect(!OrderedByTrailing(Full | HR, ready), "a queue family transfer is kept");
 }
 
+void testScopedTrailingStages() {
+    constexpr VkPipelineStageFlags computeTransfer = Compute | Transfer;
+    constexpr VkPipelineStageFlags graphics = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+    constexpr VkPipelineStageFlags indirect = VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+    Expect(OrderedByTrailing(Full, computeTransfer, StagedBufferCopyBarrier), "compute/transfer trailing barrier orders staging copy-in");
+    Expect(OrderedByTrailing(Full, computeTransfer, StagingOutLeading), "compute/transfer trailing barrier orders staging copy-out");
+    Expect(OrderedByTrailing(Full, computeTransfer, WriteBackReady), "compute/transfer trailing barrier orders write-back");
+    Expect(OrderedByTrailing(Full, computeTransfer, LabelLeading), "compute/transfer trailing barrier orders label run");
+    Expect(!OrderedByTrailing(Full, computeTransfer, BarrierMask{All, graphics, SW, SR}), "compute/transfer trailing barrier does not order graphics stages");
+    Expect(!OrderedByTrailing(Full, computeTransfer, BarrierMask{All, indirect, SW, VK_ACCESS_INDIRECT_COMMAND_READ_BIT}), "compute/transfer trailing barrier does not order indirect read");
+    Expect(!OrderedByTrailing(Full, computeTransfer, BarrierMask{All, Host, SW, HR}), "compute/transfer trailing barrier does not order host read");
+    Expect(!OrderedByTrailing(Full, Compute, StagedBufferCopyBarrier), "compute-only trailing barrier does not order transfer stage");
+    Expect(!OrderedByTrailing(Full, 0, WriteBackReady), "zero covered stages never elides");
+    Expect(OrderedByTrailing(Full, All, BarrierMask{All, graphics, SW, SR}), "ALL_COMMANDS trailing barrier orders graphics stages");
+}
+
 }
 
 int main() {
@@ -104,6 +120,7 @@ int main() {
     testCoversImage();
     testOrderedByTrailing();
     testHostAndImage();
+    testScopedTrailingStages();
     if (failures != 0) {
         std::fprintf(stderr, "%d barrier batch checks failed\n", failures);
         return 1;
