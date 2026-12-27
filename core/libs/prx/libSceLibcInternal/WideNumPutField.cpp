@@ -162,9 +162,9 @@ const GuestLocale::Facet* ReadFacetSlot(const GuestLocale::Implementation& impl,
 const GuestLocale::Facet* FindFacet(const GuestLocale::Implementation& locale, std::uint64_t& id, GuestLocale::GlobalLocaleHold& hold) {
     std::atomic_ref<std::uint64_t> slot(id);
     if (slot.load() == 0) {
-        _Locksyslock_nid_postfix();
+        _Locksyslock_nid_no_patch();
         if (slot.load() == 0) slot.store(static_cast<std::uint64_t>(++_ZNSt6locale2id7_Id_cntE_nid_postfix));
-        _Unlocksyslock_nid_postfix();
+        _Unlocksyslock_nid_no_patch();
     }
     const std::uint64_t index = slot.load();
     const GuestLocale::Facet* facet = ReadFacetSlot(locale, index);
@@ -245,7 +245,7 @@ std::string TakeGrouping(const GuestLocale::WideNumpunctFacet* punct, const Gues
     if (!CopyGuestBytes(text, value.pointer, value.size + 1)) {
         throw std::invalid_argument("num_put<wchar_t>::_Iput: unreadable grouping string");
     }
-    _ZdlPv_nid_postfix(releaseTarget);
+    _ZdlPv_nid_no_patch(releaseTarget);
     text.resize(value.size);
     return text;
 }

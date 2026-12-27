@@ -1948,15 +1948,19 @@ GuestLocale::IosBase* APS5_VABI SetStreamPrecision(GuestLocale::IosBase* stream,
 
 static_assert(sizeof(StreamManipulator) == 0x10);
 
-StreamManipulator APS5_VABI _ZSt4setwi_nid_postfix(std::int32_t width) {
+StreamManipulator APS5_VABI _ZSt4setwi_nid_no_patch(std::int32_t width) {
     return {&SetStreamWidth, width};
+}
+
+StreamManipulator APS5_VABI _ZSt4setwi_nid_postfix(std::int32_t width) {
+    return _ZSt4setwi_nid_no_patch(width);
 }
 
 StreamManipulator APS5_VABI _ZSt12setprecisioni_nid_postfix(std::int32_t precision) {
     return {&SetStreamPrecision, precision};
 }
 
-void APS5_VABI _ZNSt8ios_base7_AddstdEPS__nid_postfix(GuestLocale::IosBase* self) {
+void APS5_VABI _ZNSt8ios_base7_AddstdEPS__nid_no_patch(GuestLocale::IosBase* self) {
     if (self == nullptr) throw std::invalid_argument("ios_base _Addstd: null stream");
     std::lock_guard lock(g_standardStreamMutex);
     for (self->standardStream = 0; ++self->standardStream < StandardStreamSlots; ) {
@@ -1966,8 +1970,12 @@ void APS5_VABI _ZNSt8ios_base7_AddstdEPS__nid_postfix(GuestLocale::IosBase* self
     ++g_standardStreamOpens[self->standardStream];
 }
 
+void APS5_VABI _ZNSt8ios_base7_AddstdEPS__nid_postfix(GuestLocale::IosBase* self) {
+    _ZNSt8ios_base7_AddstdEPS__nid_no_patch(self);
+}
+
 // Dinkumware's static locale::_Init(bool) returns the global _Locimp, which the caller copies.
-GuestLocale::Implementation* APS5_VABI _ZNSt6locale5_InitEv_nid_postfix() {
+GuestLocale::Implementation* APS5_VABI _ZNSt6locale5_InitEv_nid_no_patch() {
     std::lock_guard<std::mutex> lock(g_localeInitMutex);
     if (!g_localeInitialized) {
         g_localeInitialized = true;
@@ -1975,7 +1983,11 @@ GuestLocale::Implementation* APS5_VABI _ZNSt6locale5_InitEv_nid_postfix() {
     return InitializedGlobalLocale();
 }
 
-void APS5_VABI _ZNSt6locale5facet9_RegisterEv_nid_postfix(GuestLocale::Facet* self) {
+GuestLocale::Implementation* APS5_VABI _ZNSt6locale5_InitEv_nid_postfix() {
+    return _ZNSt6locale5_InitEv_nid_no_patch();
+}
+
+void APS5_VABI _ZNSt6locale5facet9_RegisterEv_nid_no_patch(GuestLocale::Facet* self) {
     if (self == nullptr || self->vtable == nullptr) throw std::invalid_argument("locale register: invalid facet");
     std::lock_guard<std::mutex> lock(g_localeInitMutex);
     for (const auto* facet : g_registeredFacets) {
@@ -1984,8 +1996,16 @@ void APS5_VABI _ZNSt6locale5facet9_RegisterEv_nid_postfix(GuestLocale::Facet* se
     g_registeredFacets.push_back(self);
 }
 
-GuestLocale::Implementation* APS5_VABI _ZNSt6locale16_GetgloballocaleEv_nid_postfix() {
+void APS5_VABI _ZNSt6locale5facet9_RegisterEv_nid_postfix(GuestLocale::Facet* self) {
+    _ZNSt6locale5facet9_RegisterEv_nid_no_patch(self);
+}
+
+GuestLocale::Implementation* APS5_VABI _ZNSt6locale16_GetgloballocaleEv_nid_no_patch() {
     return g_globalLocale.load();
+}
+
+GuestLocale::Implementation* APS5_VABI _ZNSt6locale16_GetgloballocaleEv_nid_postfix() {
+    return _ZNSt6locale16_GetgloballocaleEv_nid_no_patch();
 }
 
 void APS5_VABI LocaleSetGlobal_nid_no_patch(GuestLocale::Implementation* locale) {
@@ -4464,8 +4484,12 @@ namespace {
 GuestLocaleFacade g_classicLocaleFacade{&g_classicLocale};
 }
 
-GuestLocaleFacade* APS5_VABI _ZNSt6locale7classicEv_nid_postfix() {
+GuestLocaleFacade* APS5_VABI _ZNSt6locale7classicEv_nid_no_patch() {
     return &g_classicLocaleFacade;
+}
+
+GuestLocaleFacade* APS5_VABI _ZNSt6locale7classicEv_nid_postfix() {
+    return _ZNSt6locale7classicEv_nid_no_patch();
 }
 
 const GuestLocale::CollateVtable* GuestWideCollateVtable_nid_no_patch() {
@@ -4523,7 +4547,7 @@ GuestLocale::Implementation* LibcSwapGlobalLocale_nid_no_patch(GuestLocale::Impl
     return previous;
 }
 
-std::size_t APS5_VABI _ZNSt7collateIwE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale) {
+std::size_t APS5_VABI _ZNSt7collateIwE7_GetcatEPPKNSt6locale5facetEPKS1__nid_no_patch(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale) {
     if (facet != nullptr && *facet == nullptr) {
         if (locale == nullptr || *locale == nullptr || (*locale)->name == nullptr || std::strcmp((*locale)->name, "C") != 0) throw std::invalid_argument("collate::_Getcat: only the C locale is supported");
         auto* collate = static_cast<GuestLocale::CollateFacet*>(_Znwm_nid_postfix(sizeof(GuestLocale::CollateFacet)));
@@ -4531,6 +4555,10 @@ std::size_t APS5_VABI _ZNSt7collateIwE7_GetcatEPPKNSt6locale5facetEPKS1__nid_pos
         *facet = &collate->base;
     }
     return 1;
+}
+
+std::size_t APS5_VABI _ZNSt7collateIwE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale) {
+    return _ZNSt7collateIwE7_GetcatEPPKNSt6locale5facetEPKS1__nid_no_patch(facet, locale);
 }
 
 GuestLocale::String* APS5_VABI _ZNKSt7collateIcE9transformEPKcS2__nid_postfix(GuestLocale::String* result, const GuestLocale::CollateFacet* self, const char* first, const char* last) {
@@ -4645,7 +4673,7 @@ void APS5_VABI _ZNSt5ctypeIcED0Ev_nid_postfix(GuestLocale::CtypeFacet* self) {
     CtypeDelete_nid_no_patch(self);
 }
 
-std::size_t APS5_VABI _ZNSt7collateIcE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale) {
+std::size_t APS5_VABI _ZNSt7collateIcE7_GetcatEPPKNSt6locale5facetEPKS1__nid_no_patch(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale) {
     if (facet != nullptr && *facet == nullptr) {
         if (locale == nullptr || *locale == nullptr || (*locale)->name == nullptr || std::strcmp((*locale)->name, "C") != 0) throw std::invalid_argument("collate::_Getcat: only the C locale is supported");
         auto* collate = static_cast<GuestLocale::CollateFacet*>(_Znwm_nid_postfix(sizeof(GuestLocale::CollateFacet)));
@@ -4655,7 +4683,11 @@ std::size_t APS5_VABI _ZNSt7collateIcE7_GetcatEPPKNSt6locale5facetEPKS1__nid_pos
     return 1;
 }
 
-std::size_t APS5_VABI _ZNSt7codecvtIcc9_MbstatetE7_GetcatEPPKNSt6locale5facetEPKS2__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const*) {
+std::size_t APS5_VABI _ZNSt7collateIcE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale) {
+    return _ZNSt7collateIcE7_GetcatEPPKNSt6locale5facetEPKS1__nid_no_patch(facet, locale);
+}
+
+std::size_t APS5_VABI _ZNSt7codecvtIcc9_MbstatetE7_GetcatEPPKNSt6locale5facetEPKS2__nid_no_patch(GuestLocale::Facet** facet, const GuestLocale::Implementation* const*) {
     if (facet != nullptr && *facet == nullptr) {
         auto* object = static_cast<GuestLocale::Facet*>(_Znwm_nid_postfix(sizeof(GuestLocale::Facet)));
         *object = {&g_codecvtVtable.facet, 0, 0};
@@ -4664,13 +4696,21 @@ std::size_t APS5_VABI _ZNSt7codecvtIcc9_MbstatetE7_GetcatEPPKNSt6locale5facetEPK
     return 2;
 }
 
-std::size_t APS5_VABI _ZNSt8numpunctIcE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const*) {
+std::size_t APS5_VABI _ZNSt7codecvtIcc9_MbstatetE7_GetcatEPPKNSt6locale5facetEPKS2__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* a1) {
+    return _ZNSt7codecvtIcc9_MbstatetE7_GetcatEPPKNSt6locale5facetEPKS2__nid_no_patch(facet, a1);
+}
+
+std::size_t APS5_VABI _ZNSt8numpunctIcE7_GetcatEPPKNSt6locale5facetEPKS1__nid_no_patch(GuestLocale::Facet** facet, const GuestLocale::Implementation* const*) {
     if (facet != nullptr && *facet == nullptr) {
         auto* punct = static_cast<GuestLocale::NumpunctFacet*>(_Znwm_nid_postfix(sizeof(GuestLocale::NumpunctFacet)));
         *punct = {{&g_numpunctVtable.facet, 0, 0}, "", '.', ',', "false", "true"};
         *facet = &punct->base;
     }
     return 4;
+}
+
+std::size_t APS5_VABI _ZNSt8numpunctIcE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* a1) {
+    return _ZNSt8numpunctIcE7_GetcatEPPKNSt6locale5facetEPKS1__nid_no_patch(facet, a1);
 }
 
 std::size_t APS5_VABI _ZNSt8numpunctIwE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const*) {
@@ -4882,7 +4922,7 @@ void APS5_VABI _ZNSt8numpunctIcED1Ev_nid_postfix(GuestLocale::NumpunctFacet* sel
     NumpunctDestroy_nid_no_patch(self);
 }
 
-std::size_t APS5_VABI _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const*) {
+std::size_t APS5_VABI _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_no_patch(GuestLocale::Facet** facet, const GuestLocale::Implementation* const*) {
     if (facet != nullptr && *facet == nullptr) {
         auto* object = static_cast<GuestLocale::Facet*>(_Znwm_nid_postfix(sizeof(GuestLocale::Facet)));
         *object = {&g_numPutVtable.facet, 0, 0};
@@ -4891,7 +4931,11 @@ std::size_t APS5_VABI _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcE
     return 4;
 }
 
-std::size_t APS5_VABI _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const*) {
+std::size_t APS5_VABI _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* a1) {
+    return _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_no_patch(facet, a1);
+}
+
+std::size_t APS5_VABI _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_no_patch(GuestLocale::Facet** facet, const GuestLocale::Implementation* const*) {
     if (facet != nullptr && *facet == nullptr) {
         auto* object = static_cast<GuestLocale::Facet*>(_Znwm_nid_postfix(GuestTimePutFacetSize));
         std::memset(object, 0, GuestTimePutFacetSize);
@@ -4899,6 +4943,10 @@ std::size_t APS5_VABI _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIc
         *facet = object;
     }
     return 5;
+}
+
+std::size_t APS5_VABI _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* a1) {
+    return _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_no_patch(facet, a1);
 }
 
 extern "C" std::size_t LibcWideTimePutGetcat_nid_no_patch(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale) {
@@ -4940,7 +4988,7 @@ void APS5_VABI _ZNSt8__sce_v28_Locinfo13_Locinfo_dtorEPS0__nid_postfix(GuestLoca
     if (self->name != nullptr) setlocale_nid_postfix(0x3f, self->name);
 }
 
-int APS5_VABI _Mbtowcx_nid_postfix(std::uint16_t* dst, const char* src, std::size_t count, mbstate_t* st) {
+int APS5_VABI _Mbtowcx_nid_no_patch(std::uint16_t* dst, const char* src, std::size_t count, mbstate_t* st) {
     if (dst == nullptr || src == nullptr || st == nullptr || count == 0) throw std::invalid_argument("_Mbtowcx: invalid conversion arguments");
     wchar_t converted{};
     const auto result = std::mbrtowc(&converted, src, count, st);
@@ -4951,7 +4999,11 @@ int APS5_VABI _Mbtowcx_nid_postfix(std::uint16_t* dst, const char* src, std::siz
     return static_cast<int>(result);
 }
 
-int APS5_VABI _Wctombx_nid_postfix(char* dst, std::uint16_t src, mbstate_t* st) {
+int APS5_VABI _Mbtowcx_nid_postfix(std::uint16_t* dst, const char* src, std::size_t count, mbstate_t* st) {
+    return _Mbtowcx_nid_no_patch(dst, src, count, st);
+}
+
+int APS5_VABI _Wctombx_nid_no_patch(char* dst, std::uint16_t src, mbstate_t* st) {
     if (dst == nullptr || st == nullptr) throw std::invalid_argument("_Wctombx: invalid conversion arguments");
     const auto result = std::wcrtomb(dst, static_cast<wchar_t>(src), st);
     if (result == static_cast<std::size_t>(-1)) throw std::runtime_error("_Wctombx: invalid wide character");
@@ -4959,26 +5011,50 @@ int APS5_VABI _Wctombx_nid_postfix(char* dst, std::uint16_t src, mbstate_t* st) 
     return static_cast<int>(result);
 }
 
-const short* APS5_VABI _Getpctype_nid_postfix() {
+int APS5_VABI _Wctombx_nid_postfix(char* dst, std::uint16_t src, mbstate_t* st) {
+    return _Wctombx_nid_no_patch(dst, src, st);
+}
+
+const short* APS5_VABI _Getpctype_nid_no_patch() {
     return g_classificationTable.data() + 1;
 }
 
-const short* APS5_VABI _Getptolower_nid_postfix() {
+const short* APS5_VABI _Getpctype_nid_postfix() {
+    return _Getpctype_nid_no_patch();
+}
+
+const short* APS5_VABI _Getptolower_nid_no_patch() {
     return g_lowerTable.data() + 1;
 }
 
-const short* APS5_VABI _Getptoupper_nid_postfix() {
+const short* APS5_VABI _Getptolower_nid_postfix() {
+    return _Getptolower_nid_no_patch();
+}
+
+const short* APS5_VABI _Getptoupper_nid_no_patch() {
     return g_upperTable.data() + 1;
 }
 
+const short* APS5_VABI _Getptoupper_nid_postfix() {
+    return _Getptoupper_nid_no_patch();
+}
+
+mbstate_t* APS5_VABI _Getpmbstate_nid_no_patch() {
+    thread_local mbstate_t state {};
+    return &state;
+}
+
 mbstate_t* APS5_VABI _Getpmbstate_nid_postfix() {
+    return _Getpmbstate_nid_no_patch();
+}
+
+mbstate_t* APS5_VABI _Getpwcstate_nid_no_patch() {
     thread_local mbstate_t state {};
     return &state;
 }
 
 mbstate_t* APS5_VABI _Getpwcstate_nid_postfix() {
-    thread_local mbstate_t state {};
-    return &state;
+    return _Getpwcstate_nid_no_patch();
 }
 
 GuestLocale::TimeInfo* APS5_VABI _Getptimes_nid_postfix() {
@@ -4996,7 +5072,7 @@ GuestLocale::TimeInfo* APS5_VABI _Getptimes_nid_postfix() {
     return &times;
 }
 
-std::uint32_t APS5_VABI _Towctrans_nid_postfix(std::uint32_t c, std::uint64_t desc) {
+std::uint32_t APS5_VABI _Towctrans_nid_no_patch(std::uint32_t c, std::uint64_t desc) {
     constexpr std::uint64_t ToLower = 1;
     constexpr std::uint64_t ToUpper = 2;
     if (desc != ToLower && desc != ToUpper) {
@@ -5005,6 +5081,10 @@ std::uint32_t APS5_VABI _Towctrans_nid_postfix(std::uint32_t c, std::uint64_t de
     }
     if (c > UCHAR_MAX) return c;
     return static_cast<std::uint32_t>((desc == ToLower ? g_lowerTable : g_upperTable)[c + 1]);
+}
+
+std::uint32_t APS5_VABI _Towctrans_nid_postfix(std::uint32_t c, std::uint64_t desc) {
+    return _Towctrans_nid_no_patch(c, desc);
 }
 
 // Locale ids and stream objects the title imports besides the ones above; the streams are zeroed
@@ -5055,8 +5135,12 @@ void APS5_VABI _ZNSt6locale7_Locimp7_AddfacEPNS_5facetEm_nid_postfix(GuestLocale
     self->facets[id] = facet;
 }
 
-void APS5_VABI _init_env_nid_postfix() {
+void APS5_VABI _init_env_nid_no_patch() {
     ApplicationHeapInitialize_nid_no_patch(ApplicationProcessParameters_nid_no_patch());
+}
+
+void APS5_VABI _init_env_nid_postfix() {
+    _init_env_nid_no_patch();
 }
 
 void APS5_VABI init_env_nid_postfix(const InitEnvParams* params) {
@@ -5065,8 +5149,12 @@ void APS5_VABI init_env_nid_postfix(const InitEnvParams* params) {
 
 }
 
-SonyLconv* APS5_VABI localeconv_nid_postfix(void) {
+SonyLconv* APS5_VABI localeconv_nid_no_patch(void) {
     return SonyLocaleconv_nid_no_patch();
+}
+
+SonyLconv* APS5_VABI localeconv_nid_postfix() {
+    return localeconv_nid_no_patch();
 }
 
 }
