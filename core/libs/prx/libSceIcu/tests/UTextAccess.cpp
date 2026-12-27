@@ -136,6 +136,7 @@ struct TestIterator {
     bool throwAfterClone = false;
     bool failSeek = false;
     int failPoint = -1;
+    int failUnit = -1;
 };
 
 void APS5_VABI Destroy(void* p) {
@@ -162,6 +163,7 @@ char16_t APS5_VABI Seek(void* p, std::int32_t pos) {
 
 char16_t APS5_VABI Next(void* p) {
     auto* self = static_cast<TestIterator*>(p);
+    if (self->position == self->failUnit) throw std::runtime_error("next unit refused");
     return self->position < self->end ? self->data[self->position++] : 0xffff;
 }
 
@@ -214,6 +216,21 @@ void IteratorText() {
     auto* text = utext_openCharacterIterator_nid_postfix(target, &it, &status);
     Require(text == target && status == 0 && utext_nativeLength_nid_postfix(text) == 34, "open a range");
     Require(utext_getNativeIndex_nid_postfix(text) == 0 && it.position == 13, "no read on open");
+    utext_setNativeIndex_nid_postfix(text, 0x100000005LL);
+    Require(utext_getNativeIndex_nid_postfix(text) == 5 && utext_current32_nid_postfix(text) == units[5],
+            "ICU character iterators narrow the index before clipping");
+    it.failUnit = 23;
+    bool refillFailed = false;
+    try {
+        utext_setNativeIndex_nid_postfix(text, 21);
+    } catch (const std::runtime_error&) {
+        refillFailed = true;
+    }
+    it.failUnit = -1;
+    Require(refillFailed && text->chunkNativeStart == 0 && text->chunkOffset == 5 && text->chunkLength == 16,
+            "a failed refill keeps the previous chunk and offset");
+    Require(utext_current32_nid_postfix(text) == units[5], "a partial refill does not overwrite the current unit");
+    Require(utext_next32From_nid_postfix(text, 21) == units[21], "a failed refill can be retried");
     Require(utext_next32From_nid_postfix(text, 15) == 0x1f600, "forwards across the chunk boundary");
     Require(utext_previous32_nid_postfix(text) == 0x1f600, "backwards across the boundary");
     Require(utext_getNativeIndex_nid_postfix(text) == 15, "position after backwards step");
