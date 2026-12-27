@@ -159,6 +159,10 @@ def validate_metadata(entry):
     if "source" in metadata:
         source = single_line(metadata["source"], "source")
         url = urlsplit(source)
+        try:
+            url.port
+        except ValueError as error:
+            raise ValueError("source must be an HTTPS URL") from error
         if url.scheme != "https" or not url.hostname or any(character.isspace() for character in source):
             raise ValueError("source must be an HTTPS URL")
     if "revision" in metadata and (type(metadata["revision"]) is not int or metadata["revision"] <= 0):
