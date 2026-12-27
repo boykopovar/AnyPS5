@@ -240,7 +240,7 @@ LibcxxStreamPosition APS5_VABI StringbufSeekoff(void* self, std::int64_t offset,
     if (target < 0 || static_cast<std::uint64_t>(target) > maxOffset) return {{}, -1};
     if (target != 0 && ((seekIn && stream.getStart == nullptr) || (seekOut && stream.putStart == nullptr))) return {{}, -1};
 
-    if (seekIn) {
+    if (seekIn && stream.getStart != nullptr) {
         stream.getCurrent = stream.getStart + target;
         stream.getEnd = stream.highWater;
     }

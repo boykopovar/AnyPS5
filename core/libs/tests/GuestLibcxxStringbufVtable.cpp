@@ -179,9 +179,24 @@ void TestSeekToStartNeedsNoArea() {
         const GuestString initial("hello");
         _ZNSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9allocatorIcEEE3strERKNS_12basic_stringIcS2_S4_EE_nid_postfix(&buf, &initial);
         const auto* methods = buf.vtable;
+        const auto move = [&] {
+            Require(mode == Input ? methods->uflow(&buf) == 'h' : methods->overflow(&buf, 'h') == 'h');
+        };
+        move();
         Require(methods->seekoff(&buf, 0, 0, Input | Output).offset == 0);
-        Require(methods->seekoff(&buf, 0, 1, mode == Input ? Output : Input).offset == 0);
+        Require(buf.getCurrent == buf.getStart && buf.putCurrent == buf.putStart);
+        move();
+        char* const get = buf.getCurrent;
+        char* const getEnd = buf.getEnd;
+        char* const put = buf.putCurrent;
         Require(methods->seekoff(&buf, 1, 0, Input | Output).offset == -1);
+        Require(buf.getCurrent == get && buf.getEnd == getEnd && buf.putCurrent == put);
+        Require(methods->seekoff(&buf, 0, 0, mode == Input ? Output : Input).offset == 0);
+        if (mode == Output) {
+            char read = 0;
+            Require(buf.getCurrent == nullptr && buf.getEnd == nullptr);
+            Require(methods->xsgetn(&buf, &read, 1) == 0 && methods->underflow(&buf) == GuestEof);
+        }
         methods->destroy(&buf);
     }
 }
