@@ -93,6 +93,7 @@ struct LoadedPage {
     String mimeType;
     String encoding;
     OriginSettings originSettings;
+    bool isHttpEquivEnabled{true};
 };
 
 struct ParserEnvironment {

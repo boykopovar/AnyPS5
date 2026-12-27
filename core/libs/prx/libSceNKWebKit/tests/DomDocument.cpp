@@ -196,6 +196,34 @@ void TestPageOfADocument() {
     Require(document->templateDocument && !Dom::LoadedPageOf(*document->templateDocument) && !Dom::LoadedPageOf(*NewDocument()));
 }
 
+void TestContentLanguage() {
+    struct Case {
+        std::u16string_view text;
+        const char* language;
+    };
+    constexpr Case cases[] = {
+        {u"<meta http-equiv=Content-Language content='de, en'><p>x", "de, en"},
+        {u"<p>x<meta http-equiv=content-language content=fr>", "fr"},
+        {u"<meta http-equiv=content-language content=fr><p><meta content=ja http-equiv=content-language>", "ja"},
+        {u"<meta http-equiv=content-language content=fr><meta http-equiv=content-language content=''>", ""},
+        {u"<meta http-equiv=content-language content=fr><meta http-equiv=content-language>", "fr"},
+        {u"<meta http-equiv=content-language>", nullptr},
+        {u"<meta http-equiv='content-language ' content=fr><meta name=content-language content=fr>", nullptr},
+        {u"<template><meta http-equiv=content-language content=fr></template>", nullptr},
+        {u"<svg><g http-equiv=content-language content=fr /></svg>", nullptr},
+    };
+    for (const Case& test : cases) {
+        const auto document = Html::ParseDocument(test.text, false);
+        const WtfAbi::StringImpl* language = document->contentLanguage.impl;
+        Require(test.language ? WtfAbi::EqualsLiteral(language, test.language) : !language);
+    }
+    for (const bool isEnabled : {true, false}) {
+        const Dom::ParserEnvironment environment{true, false, {}, Dom::LoadedPage{WtfAbi::MakeString(u"text/html"), WtfAbi::MakeString(u"UTF-8"), {}, isEnabled}};
+        const auto document = Html::ParseDocument(cases[0].text, environment, Url(u"https://a.example/"));
+        Require(static_cast<bool>(document->contentLanguage.impl) == isEnabled);
+    }
+}
+
 void TestDocumentElement() {
     Node* element = nullptr;
     {
@@ -369,6 +397,7 @@ int main() {
     TestUrl();
     TestOriginOfAPage();
     TestPageOfADocument();
+    TestContentLanguage();
     TestDocumentElement();
     TestTemplateDocuments();
     TestTemplateContentOutlivesTemplate();
