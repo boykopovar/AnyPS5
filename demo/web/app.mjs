@@ -1,7 +1,7 @@
 import { abortAndDiscardOutput, OutputDirectoryTransaction } from "./output-directory.mjs";
 import { batchMemoryEstimate, CONVERSION_LIMIT, MEMORY_LIMIT, memoryEstimate, PATCH_LIMIT } from "./batch.mjs";
 import { FAILURE_LOG_TAIL, failureReport } from "./failure-report.mjs";
-import { apply, current, locales, set as setLocale, translate } from "./i18n.mjs";
+import { apply, current, locales, pluralCount, set as setLocale, translate } from "./i18n.mjs";
 
 const $ = id => document.getElementById(id);
 let locale = current();
@@ -101,7 +101,11 @@ function renderSelection() {
     name.textContent = inputLabel(input, index);
     const details = document.createElement("span");
     const summary = summaries[index];
-    details.textContent = translate(locale, "appListDetails", { files: summary.files, size: bytes(summary.totalBytes), modules: summary.pendingModules ? "≥ " + summary.modules : summary.modules });
+    details.textContent = translate(locale, "appListDetails", {
+      fileCount: pluralCount(locale, "file", summary.files),
+      size: bytes(summary.totalBytes),
+      moduleCount: (summary.pendingModules ? "≥ " : "") + pluralCount(locale, "module", summary.modules)
+    });
     item.append(name, details);
     return item;
   }));
@@ -173,10 +177,10 @@ function update() {
     const modules = sum(summaries.map(summary => summary.modules));
     const moduleMinimum = summaries.some(summary => summary.pendingModules) ? "≥ " : "";
     const sizeText = value => value === null ? translate(locale, "sizeOutOfRange") : bytes(value);
-    const countText = value => value === null ? translate(locale, "countOutOfRange") : value;
+    const countText = (value, noun) => value === null ? translate(locale, "countOutOfRange") : pluralCount(locale, noun, value);
     $("archive-info").textContent = multi
-      ? translate(locale, "archiveInfoBatch", { count: selectedInputs.length, files: countText(totalFiles), size: sizeText(totalBytes), modules: moduleMinimum + countText(modules), selected: minimum + sizeText(selectedBytes), target })
-      : translate(locale, "archiveInfoSingle", { files: summaries[0].files, size: bytes(summaries[0].totalBytes), modules: moduleMinimum + summaries[0].modules, selected: minimum + sizeText(selectedBytes), target })
+      ? translate(locale, "archiveInfoBatch", { count: selectedInputs.length, fileCount: countText(totalFiles, "file"), size: sizeText(totalBytes), moduleCount: moduleMinimum + countText(modules, "module"), selected: minimum + sizeText(selectedBytes), target })
+      : translate(locale, "archiveInfoSingle", { fileCount: pluralCount(locale, "file", summaries[0].files), size: bytes(summaries[0].totalBytes), moduleCount: moduleMinimum + pluralCount(locale, "module", summaries[0].modules), selected: minimum + sizeText(selectedBytes), target })
         + (summaries[0].root ? translate(locale, "archiveInfoRoot", { root: summaries[0].root }) : "");
   }
   $("save-note").textContent = multi
