@@ -2361,6 +2361,23 @@ test("omitted log lines stay localized and reset with a new job", async t => {
   assert.equal(get("log-omitted").hidden, true);
 });
 
+test("missing title metadata stays visible for both targets and follows the selected language", async t => {
+  const { get, workers } = await setup(t, "missing-title-metadata-warning");
+  get("file").files = [{ name: "app.zip" }];
+  get("file").onchange();
+  await inspect(workers[0], 1, [{ key: "warnMetadataMissing" }]);
+  const first = get("warning-list").children[0];
+  assert.equal(first.textContent, translate("en", "warnMetadataMissing"));
+  assert.equal(get("warnings").hidden, false);
+  for (const target of ["linux", "windows"]) {
+    document.querySelector = () => ({ value: target });
+    get("target").listeners.get("change")();
+    assert.equal(get("warning-list").children[0].textContent, translate("en", "warnMetadataMissing"));
+  }
+  selectLanguage(get, "de");
+  assert.equal(get("warning-list").children[0].textContent, translate("de", "warnMetadataMissing"));
+});
+
 for (const [key, otherWarnings] of [
   ["warnIconMissing", false],
   ["warnIconMissing", true],
