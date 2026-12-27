@@ -119,6 +119,56 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertEqual(excluded, {})
         self.assertEqual(progress_prs.measure(self.root, combined), baseline)
 
+    def test_measure_restores_scan_root_after_success_and_removes_worktree(self):
+        sentinel = Path("original-scan-root")
+        previous = progress_prs.progress.PRX
+        progress_prs.progress.PRX = sentinel
+        observed = []
+        original_git = progress_prs.git
+
+        def collect():
+            observed.append(progress_prs.progress.PRX)
+            return {"done": 1, "total": 2, "percent": 50.0}
+
+        try:
+            with patch.object(progress_prs.progress, "collect_libraries", side_effect=collect), \
+                    patch.object(progress_prs, "git", wraps=original_git) as git_call:
+                result = progress_prs.measure(self.root, self.base)
+            self.assertEqual(result, {"done": 1, "total": 2, "percent": 50.0})
+            self.assertEqual(progress_prs.progress.PRX, sentinel)
+            self.assertEqual(len(observed), 1)
+            self.assertNotEqual(observed[0], sentinel)
+            remove_call = next(call for call in git_call.call_args_list if call.args[1] == "worktree"
+                               and call.args[2] == "remove")
+            self.assertFalse(Path(remove_call.args[4]).exists())
+        finally:
+            progress_prs.progress.PRX = previous
+
+    def test_measure_restores_scan_root_after_collector_failure_and_removes_worktree(self):
+        sentinel = Path("original-scan-root")
+        previous = progress_prs.progress.PRX
+        progress_prs.progress.PRX = sentinel
+        observed = []
+        original_git = progress_prs.git
+
+        def fail_collect():
+            observed.append(progress_prs.progress.PRX)
+            raise RuntimeError("collector failed")
+
+        try:
+            with patch.object(progress_prs.progress, "collect_libraries", side_effect=fail_collect), \
+                    patch.object(progress_prs, "git", wraps=original_git) as git_call, \
+                    self.assertRaisesRegex(RuntimeError, "collector failed"):
+                progress_prs.measure(self.root, self.base)
+            self.assertEqual(progress_prs.progress.PRX, sentinel)
+            self.assertEqual(len(observed), 1)
+            self.assertNotEqual(observed[0], sentinel)
+            remove_call = next(call for call in git_call.call_args_list if call.args[1] == "worktree"
+                               and call.args[2] == "remove")
+            self.assertFalse(Path(remove_call.args[4]).exists())
+        finally:
+            progress_prs.progress.PRX = previous
+
     def test_estimate_scans_many_libraries_in_parallel(self):
         for name in ("libSceOther", "libSceThird"):
             path = self.root / "core/libs/prx" / name / "Export.cpp"
