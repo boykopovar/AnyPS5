@@ -239,6 +239,7 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     } else if (samplerClass == Heap::DirectSamplerClass) {
         std::copy_n(key.begin() + Abi::SamplerWord, Abi::SamplerWords, state->sampler.begin());
         if (const auto entry = BorderColorTableIndex(state->sampler); entry.has_value()) throw BindlessKeyRefusal("AGC graphics: " + BorderTableRefusal(*entry));
+        state->sampler[0] = ShaderRecompiler::BorderKeepingSamplerWord(state->sampler[0]);
         if (Materializer::RequiresPointSampler(mode)) state->sampler[2] = ShaderRecompiler::PointFilteredSamplerWord(state->sampler[0], state->sampler[2]);
     } else if (samplerClass != Heap::NoSamplerClass) {
         throw BindlessKeyRefusal("AGC graphics: a bindless key names the unknown sampler class " + Hex(samplerClass));

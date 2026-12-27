@@ -128,6 +128,68 @@ class RebaseVerifyTests(unittest.TestCase):
     def test_a_clean_rebase_keeps_every_line_author_and_commit(self):
         self.assertEqual(self.verify(), [])
 
+    def test_criss_cross_history_reports_all_ambiguous_merge_bases(self):
+        first = self.commit_tree_file(self.base, b"first.txt", b"first\n", "feat(tools): first side")
+        second = self.commit_tree_file(self.base, b"second.txt", b"second\n", "feat(tools): second side")
+        tree = self.git("show", "-s", "--format=%T", first)
+        old = self.git("commit-tree", tree, "-p", first, "-p", second, "-m", "merge first second")
+        onto = self.git("commit-tree", tree, "-p", second, "-p", first, "-m", "merge second first")
+        self.git("update-ref", "refs/heads/criss-old", old)
+        self.git("update-ref", "refs/heads/criss-onto", onto)
+        with self.assertRaisesRegex(RuntimeError, "old branch: ambiguous merge base") as raised:
+            rebase_verify.verify(self.root, "criss-old", onto, "criss-onto")
+        self.assertIn(first, str(raised.exception))
+        self.assertIn(second, str(raised.exception))
+
+    def test_unrelated_history_reports_the_side_and_both_commits(self):
+        tree = self.git("mktree", input_bytes=b"")
+        unrelated = self.git("commit-tree", tree, "-m", "unrelated root")
+        with self.assertRaisesRegex(RuntimeError, "old branch: histories have no common merge base") as raised:
+            rebase_verify.unique_merge_base(self.root, self.old, unrelated, "old branch")
+        self.assertIn(self.old, str(raised.exception))
+        self.assertIn(unrelated, str(raised.exception))
+
+    def test_strict_base_check_rejects_an_unchanged_tip_without_changing_default(self):
+        onto = self.git("rev-parse", "main")
+        tip = self.git("rev-parse", "old")
+        self.assertEqual(rebase_verify.verify(self.root, "old", "old", "main")[3], [])
+        problems = rebase_verify.verify(self.root, "old", "old", "main", require_onto_ancestor=True)[3]
+        self.assertEqual(problems, [f"new tip {tip} does not contain requested base {onto}"])
+
+    def test_strict_base_check_accepts_pinned_onto_after_main_advances(self):
+        pinned = self.git("rev-parse", "main")
+        self.assertEqual(rebase_verify.verify(self.root, "old", "new", pinned, require_onto_ancestor=True)[3], [])
+        self.git("checkout", "-q", "main")
+        self.write("g.txt", "main advanced after the pinned integration\n")
+        self.git("commit", "-q", "-am", "docs(tools): advance main after pinning")
+        self.assertEqual(rebase_verify.verify(self.root, "old", "new", pinned, require_onto_ancestor=True)[3], [])
+
+    def test_cli_strict_base_check_reports_the_resolved_commits(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            status = rebase_verify.main(["old", "old", "--onto", "main", "--repo", str(self.root),
+                                         "--require-onto-ancestor"])
+        self.assertEqual(status, 1)
+        self.assertIn("does not contain requested base", output.getvalue())
+
+    def test_verify_lists_missing_and_extra_author_subject_counts(self):
+        subject = "same subject"
+        old_people = collections.Counter({f"Ada <ada@example.invalid>\x1f{subject}": 2})
+        new_people = collections.Counter({f"Ada <ada@example.invalid>\x1f{subject}": 1,
+                                           f"Lin <lin@example.invalid>\x1f{subject}": 1})
+        empty_diff = ({}, {}, {})
+        with patch.object(rebase_verify, "people", side_effect=[old_people, new_people]), \
+                patch.object(rebase_verify, "diff_lines", side_effect=[empty_diff, empty_diff]), \
+                patch.object(rebase_verify, "mode_differences", return_value=[]), \
+                patch.object(rebase_verify, "binary_differences", return_value=[]), \
+                patch.object(rebase_verify, "unchanged_base_content_differences", return_value=[]):
+            problems = rebase_verify.verify(self.root, "old", "new", "main")[3]
+        self.assertEqual(problems, [
+            "authors or subjects differ between the old and the new commits",
+            "missing 1x: Ada <ada@example.invalid> — same subject",
+            "extra 1x: Lin <lin@example.invalid> — same subject",
+        ])
+
     def test_a_check_lists_the_files_of_each_range_once(self):
         with patch.object(rebase_verify, "git", wraps=rebase_verify.git) as git:
             self.assertEqual(self.verify(), [])
@@ -610,6 +672,34 @@ class ExpectedDeletionsTests(unittest.TestCase):
 
 
 class CountHelperTests(unittest.TestCase):
+    def test_people_differences_report_counter_counts_by_author_and_subject(self):
+        subject = "same subject"
+        ada = f"Ada <ada@example.invalid>\x1f{subject}"
+        lin = f"Lin <lin@example.invalid>\x1f{subject}"
+        differences = rebase_verify.people_differences(collections.Counter({ada: 2}),
+                                                       collections.Counter({ada: 1, lin: 1}))
+        self.assertEqual(differences, [
+            "missing 1x: Ada <ada@example.invalid> — same subject",
+            "extra 1x: Lin <lin@example.invalid> — same subject",
+        ])
+
+    def test_reordered_equivalent_people_have_no_differences(self):
+        first = collections.Counter({"Ada <ada@example.invalid>\x1fone": 1,
+                                     "Lin <lin@example.invalid>\x1ftwo": 1})
+        second = collections.Counter({"Lin <lin@example.invalid>\x1ftwo": 1,
+                                      "Ada <ada@example.invalid>\x1fone": 1})
+        self.assertEqual(rebase_verify.people_differences(first, second), [])
+
+    def test_people_difference_display_escapes_controls_and_bounds_unicode_subjects(self):
+        subject = "\n" + "修正" * 100
+        pair = f"Ada <ada@example.invalid>\x1f{subject}"
+        displayed = rebase_verify.people_differences(collections.Counter({pair: 1}), collections.Counter())[0]
+        self.assertIn("\\n", displayed)
+        self.assertIn("修正", displayed)
+        self.assertIn("chars>", displayed)
+        self.assertNotIn("\n", displayed)
+        self.assertLess(len(displayed), 180)
+
     def test_people_keeps_unicode_line_separators_inside_each_commit(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
