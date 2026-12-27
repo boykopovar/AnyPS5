@@ -393,6 +393,9 @@ class Samples:
         self.total = collections.Counter()
         self.threads = set()
         self.address_rows_by_thread = collections.Counter()
+        self.thread_totals = collections.Counter()
+        self.thread_self_counts = collections.Counter()
+        self.thread_inclusive = collections.Counter()
         self.unheaded_addresses = False
 
 
@@ -423,7 +426,9 @@ def load(path, thread=None):
             current = parts[1]
             samples.threads.add(current)
             if thread is None or current == thread:
-                samples.total["threads"] += int(parts[3])
+                count = int(parts[3])
+                samples.total["threads"] += count
+                samples.thread_totals[current] += count
             continue
         record = line
         if "\t" in line or (current is not None and not line.startswith("  ")):
@@ -447,8 +452,12 @@ def load(path, thread=None):
             if thread is None or current == thread:
                 if current is not None:
                     samples.address_rows_by_thread[current] += 1
-                samples.self_counts[(fields[0], fields[1])] += int(fields[2])
-                samples.inclusive[(fields[0], fields[1])] += int(fields[3])
+                self_count, inclusive_count = int(fields[2]), int(fields[3])
+                samples.self_counts[(fields[0], fields[1])] += self_count
+                samples.inclusive[(fields[0], fields[1])] += inclusive_count
+                if current is not None:
+                    samples.thread_self_counts[(current, fields[0], fields[1])] += self_count
+                    samples.thread_inclusive[(current, fields[0], fields[1])] += inclusive_count
             continue
         frames, _, count = line.rpartition(" ")
         if not frames or not is_ascii_digits(count):
@@ -485,6 +494,15 @@ def validate_window(later, earlier):
             raise ValueError(f"{name}: multiple sampled modules share this name, so their identities cannot be matched")
         if later.headers[key] != earlier.headers[key]:
             raise ValueError(f"{name}: module identity differs between captures")
+    for thread, count in earlier.thread_totals.items():
+        if later.thread_totals[thread] < count:
+            raise ValueError(f"thread {thread}: sample total decreased between captures")
+    for label, attribute in (("self", "thread_self_counts"), ("inclusive", "thread_inclusive")):
+        before_counts = getattr(earlier, attribute)
+        after_counts = getattr(later, attribute)
+        for (thread, module, offset), count in before_counts.items():
+            if after_counts[(thread, module, offset)] < count:
+                raise ValueError(f"thread {thread}: {label} count for {module}+{offset} decreased between captures")
     for name in ("stacks", "self_counts", "inclusive", "total"):
         before, after = getattr(earlier, name), getattr(later, name)
         if any(count < 0 for count in after.values()) or any(count < 0 or after[key] < count for key, count in before.items()):
