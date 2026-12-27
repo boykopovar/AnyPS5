@@ -1934,7 +1934,7 @@ def main(argv=None, *, linux_output=None):
             for entry in stops:
                 stop = entry["stop"] or {}
                 row = {"registry": entry["registry"], "nid": stop.get("nid"), "library": stop.get("library"), "name": stop.get("name")}
-                for key in ("linux_lookup", "guest_libc_fallback"):
+                for key in ("linux_lookup", "guest_libc_fallback", "name_verified"):
                     if key in stop:
                         row[key] = stop[key]
                 json_stops.append(row)
