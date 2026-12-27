@@ -277,8 +277,11 @@ WebCore::LayoutUnit APS5_VABI _ZN7WebCore14valueForLengthERKNS_6LengthENS_10Layo
     case WebCore::LengthType::FillAvailable:
     case WebCore::LengthType::Auto:
         return maximumValue;
-    case WebCore::LengthType::Calculated:
-        return WebCore::LayoutUnit{ClampToInteger(static_cast<double>(CalculatedValue(length, static_cast<float>(maximumValue.m_value) / FixedPointDenominator, __func__)) * FixedPointDenominator)};
+    case WebCore::LengthType::Calculated: {
+        const bool takesInteger = NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610;
+        const float maximum = takesInteger ? static_cast<float>(maximumValue.m_value / FixedPointDenominator) : static_cast<float>(maximumValue.m_value) / FixedPointDenominator;
+        return WebCore::LayoutUnit{ClampToInteger(static_cast<double>(CalculatedValue(length, maximum, __func__)) * FixedPointDenominator)};
+    }
     default:
         return WebCore::LayoutUnit{0};
     }

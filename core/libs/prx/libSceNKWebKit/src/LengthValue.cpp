@@ -112,6 +112,7 @@
 
 #include <cmath>
 #include <iterator>
+#include <limits>
 #include <type_traits>
 #include <unordered_map>
 
@@ -139,6 +140,11 @@ CalculationEntry& FindCalculation(unsigned handle, const char* caller) {
     const auto entry = entries.find(handle);
     if (entry == entries.end()) GuestFault_nid_no_patch(caller);
     return entry->second;
+}
+
+int ToInt(float value) {
+    constexpr float limit = 2147483648.0f;
+    return value >= -limit && value < limit ? static_cast<int>(value) : std::numeric_limits<int>::min();
 }
 
 class CalcExpressionLength final : public CalcExpressionNode {
@@ -317,7 +323,8 @@ CalculationValue& GetCalculation(unsigned handle, const char* caller) {
 }
 
 float NonNanCalculatedValue(unsigned handle, float maxValue, const char* caller) {
-    const float result = GetCalculation(handle, caller).Evaluate(maxValue);
+    const float maximum = ProgramWebKitVersion() == WebKitVersion::V610 ? static_cast<float>(ToInt(maxValue)) : maxValue;
+    const float result = GetCalculation(handle, caller).Evaluate(maximum);
     return std::isnan(result) ? 0 : result;
 }
 
@@ -331,10 +338,8 @@ float FloatValueForLength(const Length& length, float maximumValue) {
     case Type::FillAvailable:
     case Type::Auto:
         return maximumValue;
-    case Type::Calculated: {
-        const float result = length.Calculation().Evaluate(maximumValue);
-        return std::isnan(result) ? 0 : result;
-    }
+    case Type::Calculated:
+        return NonNanCalculatedValue(length.Storage().m_calculationValueHandle, maximumValue, __func__);
     default:
         return 0;
     }

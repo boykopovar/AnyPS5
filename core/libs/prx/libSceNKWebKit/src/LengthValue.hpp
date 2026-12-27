@@ -176,6 +176,7 @@ public:
 
 private:
     WebCore::Length Copied() const {
+        if (ProgramWebKitVersion() == WebKitVersion::V610) return m_storage;
         if (IsAuto() || IsUndefined() || LengthType() == Type::Content) return WebCore::Length(0, LengthType(), HasQuirk());
         WebCore::Length copy(m_storage.m_intValue, LengthType(), HasQuirk());
         copy.m_isFloat = !IsCalculated() && m_storage.m_isFloat;

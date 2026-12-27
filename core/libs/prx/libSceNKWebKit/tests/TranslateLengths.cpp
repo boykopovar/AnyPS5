@@ -73,11 +73,19 @@ static const WebCore::Length& Given(const Bytes& length) { return reinterpret_ca
 static const Program& Stored(const Operation* operation) { return reinterpret_cast<const Program&>(*operation); }
 static Operation* Taken(WebCore::TransformOperationRef reference) { return static_cast<Operation*>(reference.m_ptr); }
 
+struct Size {
+    std::array<float, 3> data;
+
+    Size(float width, float height) : data{0, width, height} {}
+    operator const WebCore::FloatSize&() const {
+        const bool isLarge = sdkVersion >= 0x06000000 && sdkVersion < 0x09000000;
+        return *reinterpret_cast<const WebCore::FloatSize*>(isLarge ? data.data() : data.data() + 1);
+    }
+};
+
 static const WebCore::FloatSize& Box() {
-    static const std::array<float, 2> small{200, 100};
-    static const std::array<float, 3> large{0, 200, 100};
-    const bool isLarge = sdkVersion >= 0x06000000 && sdkVersion < 0x09000000;
-    return *reinterpret_cast<const WebCore::FloatSize*>(isLarge ? large.data() : small.data());
+    static const Size box(200, 100);
+    return box;
 }
 
 static bool IsSame(const Bytes& first, const Bytes& second) { return ValueOf(first) == ValueOf(second) && first.data[4] == second.data[4] && first.data[5] == second.data[5]; }
@@ -356,6 +364,44 @@ static void TestCalculatedRelease() {
     target->deref();
 }
 
+static void TestCalculatedBox() {
+    const bool isWhole = sdkVersion == Version5;
+    const Size box(101.5f, -7.5f);
+    const Bytes ten = Encode(10, Fixed), percent = Encode(50, Percent), calculated = MakeCalculated();
+    const auto value = [&](float maximum) { return _ZN7WebCore19floatValueForLengthERKNS_6LengthEf(Given(calculated), maximum); };
+    const auto units = [&](int maximum) { return _ZN7WebCore14valueForLengthERKNS_6LengthENS_10LayoutUnitE(Given(calculated), WebCore::LayoutUnit{maximum}).m_value; };
+    Require(value(101.5f) == (isWhole ? 50.5f : 50.75f) && value(-7.5f) == (isWhole ? -3.5f : -3.75f) && value(1e10f) == (isWhole ? -1073741824.0f : 5e9f));
+    Require(units(101 * 64 + 32) == (isWhole ? 3232 : 3248) && units(-7 * 64 - 32) == (isWhole ? -224 : -240) && units((1 << 30) + 127) == (isWhole ? 536870912 : 536870976));
+    auto* const operation = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE(Given(calculated), Given(calculated), Given(ten), Type::Translate));
+    Release(calculated);
+    Require(_ZNK7WebCore27TranslateTransformOperation1xERKNS_9FloatSizeE(operation, box) == (isWhole ? 50.5f : 50.75f));
+    Require(_ZNK7WebCore27TranslateTransformOperation1yERKNS_9FloatSizeE(operation, box) == (isWhole ? -3.5f : -3.75f));
+    operation->deref();
+    auto* const from = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE(Given(ten), Given(ten), Type::Translate));
+    auto* const to = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE(Given(percent), Given(percent), Type::Translate));
+    auto* const blended = Taken(_ZN7WebCore27TranslateTransformOperation5blendEPKNS_18TransformOperationEdb(to, from, 0.5, false));
+    Require(_ZNK7WebCore27TranslateTransformOperation1xERKNS_9FloatSizeE(blended, box) == (isWhole ? 30.25f : 30.375f));
+    for (Operation* item : {from, to, blended}) item->deref();
+    Require(!liveExpressions);
+}
+
+static void TestStoredBytes() {
+    const Bytes fixed = Encode(10, Fixed, true), automatic = Encode(5, Auto, true);
+    auto* const operation = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE(Given(fixed), Given(automatic), Type::Translate));
+    auto* const clone = Taken(_ZNK7WebCore27TranslateTransformOperation5cloneEv(operation));
+    Bytes expected = automatic;
+    if (sdkVersion != Version5) {
+        expected = Encode(0, Auto, true);
+        expected.data[6] = 0;
+    }
+    for (const Operation* item : {operation, clone}) {
+        Require(!std::memcmp(&Stored(item).x, &fixed, 7) && !std::memcmp(&Stored(item).y, &expected, 7));
+        const Bytes returned = Returned(_ZNK7WebCore27TranslateTransformOperation1yEv, item);
+        Require(!std::memcmp(&returned, &expected, 7));
+    }
+    for (Operation* item : {operation, clone}) item->deref();
+}
+
 static void TestResolvedValues() {
     using Resolve = WebCore::TransformOperationRef APS5_VABI(Operation*, const WebCore::FloatSize&);
     const Bytes ten = Encode(10, Fixed), percent = Encode(25, Percent), zero = Encode(0, Fixed), calculated = Encode(0, Calculated);
@@ -386,6 +432,8 @@ int main() {
         TestBlends();
         TestBlendRules();
         TestCalculatedRelease();
+        TestCalculatedBox();
+        TestStoredBytes();
         TestResolvedValues();
     }
     std::puts("TranslateLengths passed");
