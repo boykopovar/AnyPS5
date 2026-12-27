@@ -24,12 +24,17 @@ the mean of the differences. Every arm other than A gets its own row of each met
 A requested program's phase metric is omitted if a report lists 12 programs
 without it: the list may be truncated, so the program's time is unknown.
 A counted present report with missing batch completion records also refuses the comparison.
-Logs with dropped native profiling output are refused because they may omit phase boundaries."""
+Logs with dropped native profiling output are refused because they may omit phase boundaries.
+A frame replay with --repeat restores the captured memory between two passes. No present falls into that time, so
+it is taken out of the frame time of the phase that holds it ("[frame-replay] pass <n> ran from <s> to <s>" lines), and a
+[present] report over it counts for GPU busy but not for idle gaps. If the log ends before the next pass does, the
+length of the break is unknown and that phase gets no frame time."""
 
 PHASE = re.compile(r"\[ab\] phase ([A-Za-z0-9_+]+) ([0-9]+) (begins|settled) at present ([0-9]+) \(t ([0-9]+(?:\.[0-9]+)?) s\)(:.*)?")
 ROTATION = re.compile(r", the arm order rotates by one at every cycle of (\d+) phases")
 PROFILE_OUTPUT_LOSS = re.compile(r"\[profile-output\] dropped [1-9][0-9]* chunks because the diagnostic writer fell behind\Z")
 ARM_ENTRY = re.compile(r"; ([A-Za-z0-9_+]+): ")
+REPLAY_PASS = re.compile(r"\[frame-replay\] pass ([0-9]+) ran from ([0-9]+(?:\.[0-9]+)?) to ([0-9]+(?:\.[0-9]+)?)")
 KINDS = (("present", re.compile(r"\[present\] \d+ presents")), ("gputime", re.compile(r"\[gputime\] [\d.]+ ms of GPU time")),
          ("draw", re.compile(r"\[draw\] pipelined \(")), ("syncwait", re.compile(r"\[syncwait\] unlocked hook waits")))
 
@@ -100,11 +105,31 @@ def read_log(lines):
     config, phases, current = None, [], None
     previous = {kind: None for kind, _ in KINDS}
     unmatched_settlement = None
+    last_pass = None
+    passes_seen = 0
+    passes_at_present = 0
     for line_number, line in enumerate(lines, 1):
         text = line.rstrip("\r\n")
         if PROFILE_OUTPUT_LOSS.search(text):
             raise ValueError(f"line {line_number}: profiling output dropped chunks; A/B phase boundaries and measurements may be incomplete")
-        if not text.startswith(("[ab]", "[present]", "[gputime]", "[draw]", "[syncwait]")):
+        if not text.startswith(("[ab]", "[present]", "[gputime]", "[draw]", "[syncwait]", "[frame-replay] pass ")):
+            continue
+        ran = REPLAY_PASS.fullmatch(text.rstrip())
+        if ran is not None:
+            index, start, end = int(ran[1]), finite(float(ran[2])), finite(float(ran[3]))
+            if last_pass is not None:
+                if index != last_pass["index"] + 1 or start < last_pass["end"]:
+                    raise ValueError(f"line {line_number}: replay pass {index} does not follow pass {last_pass['index']}")
+                if last_pass["phase"] is not None:
+                    last_pass["phase"]["breaks"][last_pass["place"]] = start - last_pass["end"]
+            settled_phase = current if current is not None and current["settled"] is not None else None
+            last_pass = {"index": index, "end": end, "phase": settled_phase, "place": 0}
+            if settled_phase is not None:
+                last_pass["place"] = len(settled_phase["breaks"])
+                settled_phase["breaks"].append(None)
+            passes_seen += 1
+            continue
+        if text.startswith("[frame-replay] pass "):
             continue
         if text.startswith("[ab] in-run A/B:"):
             if config is not None or phases:
@@ -132,7 +157,7 @@ def read_log(lines):
                     if index == current["index"] + 1:
                         current["end"] = point
 
-                current = {"kind": kind, "index": index, "begin": point, "settled": None, "end": None,
+                current = {"kind": kind, "index": index, "begin": point, "settled": None, "end": None, "breaks": [],
                            "reports": {name: [] for name, _ in KINDS}}
                 unmatched_settlement = None
                 phases.append(current)
@@ -158,7 +183,11 @@ def read_log(lines):
                 if state is not None and state[1] and previous[name] == state:
                     report = parse_report(name, text)
                     if report is not None:
+                        if name == "present" and passes_seen != passes_at_present:
+                            report["gaps"] = None
                         current["reports"][name].append(report)
+                if name == "present":
+                    passes_at_present = passes_seen
                 previous[name] = state
                 break
     if unmatched_settlement is not None:
@@ -167,14 +196,17 @@ def read_log(lines):
 
 
 def weighted(rows, value, weight):
+    rows = [row for row in rows if row[value] is not None]
     total = finite_sum(row[weight] for row in rows)
     return finite_sum(row[value] * row[weight] for row in rows) / total if total else None
 
 
 def metrics(phase, programs, classes):
     out = {}
-    if phase["settled"] is not None and phase["end"] is not None and phase["end"][1] > phase["settled"][1]:
-        presents, seconds = phase["end"][0] - phase["settled"][0], phase["end"][1] - phase["settled"][1]
+    if phase["settled"] is not None and phase["end"] is not None and phase["end"][1] > phase["settled"][1] and None not in phase["breaks"]:
+        presents, seconds = phase["end"][0] - phase["settled"][0], phase["end"][1] - phase["settled"][1] - finite_sum(phase["breaks"])
+        if seconds <= 0:
+            raise ValueError(f"the breaks between replay passes are longer than phase {phase['kind']} {phase['index']}")
         out["presents/10s"] = presents / seconds * 10
         if presents > 0:
             out["frame ms"] = seconds / presents * 1000

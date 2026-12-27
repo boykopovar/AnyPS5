@@ -1303,7 +1303,7 @@ DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t numb
             if (number == unorm) return {alternate ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM, 4, reversed};
             if (number == snorm) return {alternate ? VK_FORMAT_B8G8R8A8_SNORM : VK_FORMAT_R8G8B8A8_SNORM, 4, reversed};
             if (number == srgb) return {alternate ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_R8G8B8A8_SRGB, 4, reversed};
-            if (number == uint && !alternate) return {VK_FORMAT_R8G8B8A8_UINT, 4, reversed};
+            if (number == uint) return {VK_FORMAT_R8G8B8A8_UINT, 4, rgbaMapping};
             if (number == sint && !alternate) return {VK_FORMAT_R8G8B8A8_SINT, 4, reversed};
             return fail();
         }
@@ -2909,12 +2909,7 @@ ColorTarget DecodeGcnColorBuffer(const Registers& cx, std::uint32_t slot) {
 std::uint32_t ColorSliceXor(const ColorTarget& color, std::uint32_t slice) {
     const auto* equation = FindTextureSwizzleEquation(static_cast<std::uint32_t>(color.tileMode), color.elementBytes);
     Require(equation != nullptr, "a sliced color target has no swizzle equation");
-    const auto coordinates = slice << 24u;
-    std::uint32_t xorBits = 0;
-    for (std::uint32_t bit = 0; bit < equation->bits.size(); ++bit) {
-        xorBits ^= (std::popcount(equation->bits[bit] & coordinates) & 1u) << bit;
-    }
-    return xorBits;
+    return SwizzleSliceXor(*equation, slice);
 }
 
 GuestTextureResource ArraySurfaceForTarget(const ColorTarget& color) {
@@ -3249,6 +3244,7 @@ std::optional<ColorMetadataPass> DecodeColorMetadataPass(const QueueState& queue
         Require(destination.cmaskAddress == 0, "CB resolve into a fast-clear color target is unsupported (the resolve does not update its CMASK)");
         Require(source.format == destination.format && source.extent.width == destination.extent.width && source.extent.height == destination.extent.height, "CB resolve between different formats or extents is unsupported");
         if (source.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || destination.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10) Require(source.packing == destination.packing && source.componentMapping == destination.componentMapping, "CB resolve between 11_11_10 float color targets of different layouts is unsupported");
+        Require(source.format != VK_FORMAT_R8G8B8A8_UINT || source.componentMapping == destination.componentMapping, "CB resolve between 8_8_8_8 UINT color targets of different component orders is unsupported");
         if (WordPacked(source.packing) && source.packing != ShaderRecompiler::ColorExportPacking::Float11_11_10) throw std::runtime_error("AGC graphics: CB resolves of " + std::string(PackedColorTargetName(source.packing)) + " color targets are unsupported");
         requireCovered(destination);
         pass.source = source;
