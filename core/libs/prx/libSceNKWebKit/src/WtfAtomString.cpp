@@ -81,7 +81,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -153,9 +156,9 @@ public:
 
     ~AtomTable() {
         const std::vector<StringImpl*> released = takeReleasedAtoms();
-        for (StringImpl* impl : atoms) impl->hashAndFlags &= ~StringImplIsAtom;
-        atoms.clear();
+        unmarkAtoms();
         for (StringImpl* impl : released) FreeStringImpl(impl);
+        unmarkAtoms();
     }
 
     StringImpl* Find(const StringView& view) const {
@@ -163,11 +166,14 @@ public:
         return found == atoms.end() ? nullptr : *found;
     }
 
+    void Sweep() {
+        if (atoms.size() < sizeAtNextSweep) return;
+        const std::vector<StringImpl*> released = takeReleasedAtoms();
+        sizeAtNextSweep = std::max(MinimumSweepSize, atoms.size() * 2);
+        for (StringImpl* impl : released) FreeStringImpl(impl);
+    }
+
     void Insert(StringImpl* impl) {
-        if (atoms.size() >= sizeAtNextSweep) {
-            for (StringImpl* released : takeReleasedAtoms()) FreeStringImpl(released);
-            sizeAtNextSweep = std::max(MinimumSweepSize, atoms.size() * 2);
-        }
         atoms.insert(impl);
         impl->hashAndFlags |= StringImplIsAtom;
     }
@@ -192,6 +198,11 @@ private:
         return released;
     }
 
+    void unmarkAtoms() {
+        for (StringImpl* impl : atoms) impl->hashAndFlags &= ~StringImplIsAtom;
+        atoms.clear();
+    }
+
     std::size_t sizeAtNextSweep{MinimumSweepSize};
     std::unordered_set<StringImpl*, AtomHash, AtomEqual> atoms;
 };
@@ -203,7 +214,7 @@ AtomTable& CurrentAtomTable() {
 }
 
 String Retained(StringImpl* impl) {
-    impl->refCount += 2;
+    std::atomic_ref(impl->refCount).fetch_add(2, std::memory_order_acq_rel);
     return String(impl);
 }
 
@@ -216,11 +227,14 @@ String InsertNewAtom(String string) {
 template <typename TCreate>
 String FindOrInsert(const StringView& view, TCreate create) {
     if (!view.length) return String(EmptyStringImpl());
-    if (StringImpl* existing = CurrentAtomTable().Find(view)) return Retained(existing);
+    AtomTable& table = CurrentAtomTable();
+    table.Sweep();
+    if (StringImpl* existing = table.Find(view)) return Retained(existing);
     return InsertNewAtom(create());
 }
 
-String CopyLatin1(const StringView& view) {
+String CopyOf(const StringView& view) {
+    if (!view.is8Bit) return MakeString({static_cast<const char16_t*>(view.data), view.length});
     void* characters = nullptr;
     String copy(CreateUninitialized(view.length, true, characters));
     std::memcpy(characters, view.data, view.length);
@@ -230,6 +244,28 @@ String CopyLatin1(const StringView& view) {
 String CreateWithoutCopying(const StringView& view) {
     void* storage = Allocate(sizeof(StringImpl));
     return String(new (storage) StringImpl{2, view.length, view.data, view.is8Bit ? StringImplIs8Bit : 0u});
+}
+
+StringView PartOf(StringView view, unsigned start, unsigned length) {
+    view.data = static_cast<const char*>(view.data) + start * (view.is8Bit ? sizeof(char) : sizeof(char16_t));
+    view.length = std::min(length, view.length - start);
+    return view;
+}
+
+String AtomOfStatic(const StringImpl& string, const StringView& characters) {
+    return FindOrInsert(characters, [&] { return CreateWithoutCopying(ViewOfImpl(&string)); });
+}
+
+String AtomOfString(const String& string, const StringView& characters) {
+    if (string.impl->hashAndFlags & StringImplIsAtom) return string;
+    if (string.impl->refCount & 1) return AtomOfStatic(*string.impl, characters);
+    return FindOrInsert(characters, [&] { return string.impl->hashAndFlags & StringImplIsSymbol ? CopyOf(characters) : string; });
+}
+
+String AtomOfPart(const String& base, unsigned start, const StringView& characters) {
+    const bool isSymbol = base.impl->hashAndFlags & StringImplIsSymbol;
+    if (!isSymbol && characters.length == base.impl->length) return AtomOfString(base, characters);
+    return FindOrInsert(characters, [&] { return isSymbol ? CopyOf(characters) : SubstringSharingImpl(base, start, characters.length); });
 }
 
 }  // namespace
@@ -251,37 +287,11 @@ String AtomFrom(std::u16string_view characters) {
 
 String AtomFrom(std::string_view latin1) {
     const StringView view{latin1.data() ? latin1.data() : "", static_cast<unsigned>(latin1.size()), true};
-    return FindOrInsert(view, [&] { return CopyLatin1(view); });
-}
-
-String AtomFromStatic(const StringImpl& string) {
-    const StringView view = ViewOfImpl(&string);
-    return FindOrInsert(view, [&] { return CreateWithoutCopying(view); });
+    return FindOrInsert(view, [&] { return CopyOf(view); });
 }
 
 String AtomFrom(const String& string) {
-    if (!string.impl || string.impl->hashAndFlags & StringImplIsAtom) return string;
-    if (string.impl->refCount & 1) return AtomFromStatic(*string.impl);
-    if (string.impl->hashAndFlags & StringImplIsSymbol) return AtomFromSubstring(string, 0, string.impl->length);
-    return FindOrInsert(ViewOfImpl(string.impl), [&] { return string; });
-}
-
-String AtomFromSubstring(const String& base, unsigned start, unsigned length) {
-    if (!base.impl) return String();
-    if (!length || start >= base.impl->length) return String(EmptyStringImpl());
-    StringView view = ViewOfImpl(base.impl);
-    const bool isSymbol = base.impl->hashAndFlags & StringImplIsSymbol;
-    if (length >= view.length - start) {
-        if (!start && !isSymbol) return AtomFrom(base);
-        length = view.length - start;
-    }
-    view.data = static_cast<const char*>(view.data) + start * (view.is8Bit ? sizeof(char) : sizeof(char16_t));
-    view.length = length;
-    return FindOrInsert(view, [&] {
-        if (!isSymbol) return SubstringSharingImpl(base, start, length);
-        if (view.is8Bit) return CopyLatin1(view);
-        return MakeString({static_cast<const char16_t*>(view.data), view.length});
-    });
+    return string.impl ? AtomOfString(string, ViewOfImpl(string.impl)) : String();
 }
 
 String LookUpAtom(const StringView& view) {
@@ -303,7 +313,7 @@ String AtomUppercase(const String& atom) {
 
 void DestroyAtom(StringImpl* impl) {
     if (CurrentAtomTable().Remove(impl)) FreeStringImpl(impl);
-    else std::atomic_ref(impl->refCount).store(0, std::memory_order_release);
+    else std::atomic_ref(impl->refCount).fetch_sub(2, std::memory_order_acq_rel);
 }
 
 bool EqualStrings(const StringImpl* left, const StringImpl* right) {
@@ -346,9 +356,46 @@ TObject& Checked(TObject* pointer, const char* function) {
     return *pointer;
 }
 
+class CheckedCharacters {
+public:
+    CheckedCharacters(const StringView& guest, const char* function) : characters{inlineCopy, guest.length, guest.is8Bit} {
+        const std::size_t size = guest.length * (guest.is8Bit ? sizeof(char) : sizeof(char16_t));
+        void* copy = inlineCopy;
+        const int savedErrno = errno;
+        bool isReadable = size <= sizeof(inlineCopy) || GuestReadable_nid_no_patch(guest.data, size);
+        if (isReadable && size > sizeof(inlineCopy)) {
+            heapCopy = std::make_unique_for_overwrite<std::byte[]>(size);
+            characters.data = copy = heapCopy.get();
+        }
+        isReadable = isReadable && GuestCopyIn_nid_no_patch(copy, guest.data, size);
+        errno = savedErrno;
+        if (!isReadable) throw std::invalid_argument(std::string(function) + ": unreadable characters");
+    }
+    CheckedCharacters(const CheckedCharacters&) = delete;
+    CheckedCharacters& operator=(const CheckedCharacters&) = delete;
+
+    const StringView& View() const { return characters; }
+
+private:
+    char16_t inlineCopy[128];
+    std::unique_ptr<std::byte[]> heapCopy;
+    StringView characters;
+};
+
 String Borrowed(StringImpl& impl) {
     impl.refCount += 2;
     return String(&impl);
+}
+
+String AddStatic(const StringImpl& string, const char* function) {
+    const CheckedCharacters copy(NKWebKit::WtfAbi::ViewOf(&string), function);
+    return NKWebKit::WtfAbi::AtomOfStatic(string, copy.View());
+}
+
+const String& CheckedAtom(const AtomString* atom, const char* function) {
+    const String& string = Checked(atom, function).string;
+    if (string.impl) static_cast<void>(CheckedCharacters(NKWebKit::WtfAbi::ViewOf(&Checked(string.impl, function)), function));
+    return string;
 }
 
 AtomString NumberAtom(const String& digits) {
@@ -361,53 +408,62 @@ extern "C" {
 
 String APS5_VABI _ZN3WTF14AtomStringImpl3addEPKDsj(const char16_t* characters, unsigned length) {
     if (!characters) return String();
-    return NKWebKit::WtfAbi::AtomFrom(std::u16string_view(characters, length));
+    const CheckedCharacters copy({characters, length, false}, __func__);
+    return NKWebKit::WtfAbi::AtomFrom(std::u16string_view(static_cast<const char16_t*>(copy.View().data), length));
 }
 
 String APS5_VABI _ZN3WTF14AtomStringImpl3addEPKhj(const unsigned char* characters, unsigned length) {
     if (!characters) return String();
-    return NKWebKit::WtfAbi::AtomFrom(std::string_view(reinterpret_cast<const char*>(characters), length));
+    const CheckedCharacters copy({characters, length, true}, __func__);
+    return NKWebKit::WtfAbi::AtomFrom(std::string_view(static_cast<const char*>(copy.View().data), length));
 }
 
 String APS5_VABI _ZN3WTF14AtomStringImpl3addEPNS_10StringImplEjj(StringImpl* baseString, unsigned start, unsigned length) {
     if (!baseString) return String();
-    return NKWebKit::WtfAbi::AtomFromSubstring(Borrowed(Checked(baseString, __func__)), start, length);
+    StringImpl& base = Checked(baseString, __func__);
+    if (!length || start >= base.length) return String(NKWebKit::WtfAbi::EmptyStringImpl());
+    const CheckedCharacters copy(NKWebKit::WtfAbi::PartOf(NKWebKit::WtfAbi::ViewOf(&base), start, length), __func__);
+    return NKWebKit::WtfAbi::AtomOfPart(Borrowed(base), start, copy.View());
 }
 
 String APS5_VABI _ZN3WTF14AtomStringImpl3addEPKNS_10StringImpl16StaticStringImplE(const StringImpl* string) {
-    return NKWebKit::WtfAbi::AtomFromStatic(Checked(string, __func__));
+    return AddStatic(Checked(string, __func__), __func__);
 }
 
 String APS5_VABI _ZN3WTF14AtomStringImpl10addLiteralEPKcj(const char* characters, unsigned length) {
     if (!characters && length) throw std::invalid_argument("WTF::AtomStringImpl::addLiteral: null characters");
     const StringImpl literal{1, length, characters, NKWebKit::WtfAbi::StringImplIs8Bit};
-    return NKWebKit::WtfAbi::AtomFromStatic(literal);
+    return AddStatic(literal, __func__);
 }
 
 String APS5_VABI _ZN3WTF14AtomStringImpl11addSlowCaseERNS_10StringImplE(StringImpl* string) {
     StringImpl& impl = Checked(string, __func__);
     if (!impl.length) return String(NKWebKit::WtfAbi::EmptyStringImpl());
-    return NKWebKit::WtfAbi::AtomFrom(Borrowed(impl));
+    const CheckedCharacters copy(NKWebKit::WtfAbi::ViewOf(&impl), __func__);
+    return NKWebKit::WtfAbi::AtomOfString(Borrowed(impl), copy.View());
 }
 
 String APS5_VABI _ZN3WTF14AtomStringImpl14lookUpSlowCaseERNS_10StringImplE(StringImpl* string) {
     const StringImpl& impl = Checked(string, __func__);
     if (!impl.length) return String(NKWebKit::WtfAbi::EmptyStringImpl());
-    return NKWebKit::WtfAbi::LookUpAtom(NKWebKit::WtfAbi::ViewOf(&impl));
+    return NKWebKit::WtfAbi::LookUpAtom(CheckedCharacters(NKWebKit::WtfAbi::ViewOf(&impl), __func__).View());
 }
 
 String APS5_VABI _ZN3WTF14AtomStringImpl6lookUpEPKDsj(const char16_t* characters, unsigned length) {
-    return NKWebKit::WtfAbi::LookUpAtom({characters, length, false});
+    return NKWebKit::WtfAbi::LookUpAtom(CheckedCharacters({characters, length, false}, __func__).View());
 }
 
 String APS5_VABI _ZN3WTF14AtomStringImpl6lookUpEPKhj(const unsigned char* characters, unsigned length) {
-    return NKWebKit::WtfAbi::LookUpAtom({characters, length, true});
+    return NKWebKit::WtfAbi::LookUpAtom(CheckedCharacters({characters, length, true}, __func__).View());
 }
 
 AtomString APS5_VABI _ZN3WTF10AtomString16fromUTF8InternalEPKcS2_(const char* start, const char* end) {
     if (!start) throw std::invalid_argument("WTF::AtomString::fromUTF8Internal: null characters");
-    const auto* bytes = reinterpret_cast<const unsigned char*>(start);
-    return AtomString{NKWebKit::WtfAbi::AtomFrom(end ? _ZN3WTF6String8fromUTF8EPKhm(bytes, static_cast<std::size_t>(end - start)) : _ZN3WTF6String8fromUTF8EPKh(bytes))};
+    if (!end) return AtomString{NKWebKit::WtfAbi::AtomFrom(_ZN3WTF6String8fromUTF8EPKh(reinterpret_cast<const unsigned char*>(start)))};
+    const std::uintptr_t length = reinterpret_cast<std::uintptr_t>(end) - reinterpret_cast<std::uintptr_t>(start);
+    if (length > std::numeric_limits<int>::max()) throw std::length_error("WTF::AtomString::fromUTF8Internal: too many characters");
+    const CheckedCharacters copy({start, static_cast<unsigned>(length), true}, __func__);
+    return AtomString{NKWebKit::WtfAbi::AtomFrom(_ZN3WTF6String8fromUTF8EPKhm(static_cast<const unsigned char*>(copy.View().data), length))};
 }
 
 AtomString APS5_VABI _ZN3WTF10AtomString6numberEi(int number) {
@@ -427,11 +483,11 @@ AtomString APS5_VABI _ZN3WTF10AtomString6numberEy(unsigned long long number) {
 }
 
 AtomString APS5_VABI _ZNK3WTF10AtomString23convertToASCIILowercaseEv(const AtomString* self) {
-    return AtomString{NKWebKit::WtfAbi::AtomLowercase(Checked(self, __func__).string)};
+    return AtomString{NKWebKit::WtfAbi::AtomLowercase(CheckedAtom(self, __func__))};
 }
 
 AtomString APS5_VABI _ZNK3WTF10AtomString23convertToASCIIUppercaseEv(const AtomString* self) {
-    return AtomString{NKWebKit::WtfAbi::AtomUppercase(Checked(self, __func__).string)};
+    return AtomString{NKWebKit::WtfAbi::AtomUppercase(CheckedAtom(self, __func__))};
 }
 
 }
