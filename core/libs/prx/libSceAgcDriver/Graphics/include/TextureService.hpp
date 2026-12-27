@@ -108,6 +108,7 @@ class TextureService {
 public:
     static constexpr std::uint64_t PageBytes = 4096u;
     static constexpr std::size_t MaxRejectionDetails = 64u;
+    static constexpr std::size_t MaxRefusalReasons = 256u;
 
     struct Options {
         bool lazy = false;
@@ -331,10 +332,9 @@ private:
     std::set<DeviceImageKeys::Key> perUseKeys;
     std::set<DeviceImageKeys::Key> tableSamplerKeys;
     std::set<DeviceImageKeys::Key> permanentRefusals;
-    std::set<std::string> reportedReasons;
+    std::map<std::string, std::uint32_t> refusalReasons;
     std::vector<std::string> rejections;
     std::map<DeviceImageKeys::Key, std::uint32_t> rejectionIndex;
-    std::uint32_t cappedRejection = 0;
     std::uint64_t nextId = 1;
     std::uint64_t evictionEpoch = 0;
     std::uint64_t victimEpoch = 0;

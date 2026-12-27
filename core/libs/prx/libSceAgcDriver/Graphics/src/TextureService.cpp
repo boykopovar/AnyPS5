@@ -47,7 +47,7 @@ double Milliseconds(std::uint64_t nanoseconds) {
 
 constexpr std::array<const char*, static_cast<std::size_t>(BindlessRefusalKind::Count)> RefusalKindNames{"storage", "msaa", "compare", "unmapped", "no-mode", "sampler", "interface", "border-table", "other"};
 
-static_assert(TextureService::MaxRejectionDetails + 1u < Abi::FaultFlag, "a fault record must be able to name every retained rejection");
+static_assert(TextureService::MaxRejectionDetails + TextureService::MaxRefusalReasons + RefusalKindNames.size() < Abi::FaultFlag, "a fault record must be able to name every retained rejection");
 
 std::string RejectionDetail(const DeviceImageKeys::Key& key, const std::string& reason) {
     std::string message = "(words";
@@ -69,8 +69,18 @@ std::string RejectionDetail(const DeviceImageKeys::Key& key, const std::string& 
 }
 
 std::string NormalizedReason(std::string_view reason) {
+    if (const auto words = reason.rfind("; T# "); words != std::string_view::npos) return std::string(reason.substr(0u, words));
+    constexpr std::array<std::string_view, 14> keptNumbers{"format ", "type ", "class ", "dim ", "dimension ", "shape ", "mode ", "conversion ", "packed ", "cube ", "depthBits ", "unorm16 ", "srgb ", "result -"};
+    constexpr std::size_t DescriptorWordDigits = 8u;
+    const auto wordEdge = [&](std::size_t index) { return index >= reason.size() || std::isalnum(static_cast<unsigned char>(reason[index])) == 0; };
     std::string normalized;
     for (std::size_t index = 0; index < reason.size();) {
+        const auto word = reason.substr(index, DescriptorWordDigits);
+        if (word.size() == DescriptorWordDigits && (index == 0u || wordEdge(index - 1u)) && wordEdge(index + DescriptorWordDigits) && std::ranges::all_of(word, [](unsigned char digit) { return std::isxdigit(digit) != 0; })) {
+            index += DescriptorWordDigits;
+            normalized += '#';
+            continue;
+        }
         if (reason.substr(index, 2) == "0x") {
             index += 2u;
             while (index < reason.size() && std::isxdigit(static_cast<unsigned char>(reason[index])) != 0) ++index;
@@ -78,8 +88,11 @@ std::string NormalizedReason(std::string_view reason) {
             continue;
         }
         if (std::isdigit(static_cast<unsigned char>(reason[index])) != 0) {
+            const auto begin = index;
             while (index < reason.size() && std::isdigit(static_cast<unsigned char>(reason[index])) != 0) ++index;
-            normalized += '#';
+            const bool kept = std::ranges::any_of(keptNumbers, [&](std::string_view label) { return reason.substr(0u, begin).ends_with(label); });
+            if (kept) normalized += reason.substr(begin, index - begin);
+            else normalized += '#';
             continue;
         }
         normalized += reason[index++];
@@ -445,34 +458,33 @@ BindlessResolution TextureService::settle(const BindlessPrepared& prepared) {
 }
 
 std::uint32_t TextureService::refuse(const DeviceImageKeys::Key& key, const std::string& reason, bool permanent) {
-    ++totals.refusals[static_cast<std::size_t>(ClassifyBindlessRefusal(reason))];
+    const auto kind = static_cast<std::size_t>(ClassifyBindlessRefusal(reason));
+    ++totals.refusals[kind];
     if (permanent) {
         permanentRefusals.insert(key);
     } else {
         permanentRefusals.erase(key);
     }
-    if (BindlessStatsRequested()) {
-        if (auto normalized = NormalizedReason(reason); reportedReasons.insert(normalized).second) std::fprintf(stderr, "[bindless] refusal reason (first of its kind, %s, %s): %s\n", RefusalKindNames[static_cast<std::size_t>(ClassifyBindlessRefusal(reason))], permanent ? "kept" : "retried on mapping changes", normalized.c_str());
-    }
+    auto normalized = NormalizedReason(reason);
+    const bool told = refusalReasons.size() < MaxRefusalReasons || refusalReasons.contains(normalized);
+    const auto [known, first] = refusalReasons.try_emplace(told ? std::move(normalized) : std::string(RefusalKindNames[kind]), 0u);
+    if (first && BindlessStatsRequested()) std::fprintf(stderr, "[bindless] refusal reason (first of its kind, %s, %s): %s\n", RefusalKindNames[kind], permanent ? "kept" : "retried on mapping changes", reason.c_str());
     if (const auto found = rejectionIndex.find(key); found != rejectionIndex.end()) {
         rejections[found->second] = RejectionDetail(key, reason);
         return found->second + 1u;
     }
-    if (cappedRejection != 0u) {
-        ++totals.refused;
-        return cappedRejection;
-    }
-    if (rejections.size() < MaxRejectionDetails) {
+    ++totals.refused;
+    if (rejectionIndex.size() < MaxRejectionDetails) {
         rejections.push_back(RejectionDetail(key, reason));
         const auto fault = static_cast<std::uint32_t>(rejections.size());
         rejectionIndex.emplace(key, fault - 1u);
-        ++totals.refused;
         return fault;
     }
-    rejections.push_back("further texture service refusal details were suppressed because the detail cap was reached");
-    cappedRejection = static_cast<std::uint32_t>(rejections.size());
-    ++totals.refused;
-    return cappedRejection;
+    if (known->second == 0u) {
+        rejections.push_back(told ? "(one of several descriptors refused for this reason, whose text is from the first of them): rejected by the driver: " + reason : "(one of several descriptors refused after the limit of separately kept reasons): rejected by the driver, reason class " + known->first);
+        known->second = static_cast<std::uint32_t>(rejections.size());
+    }
+    return known->second;
 }
 
 std::uint64_t TextureService::idleSerial(const Recorder& recorder) const {
@@ -1781,6 +1793,7 @@ void TextureService::hostBytes(Counts& counts) const {
     counts.rejections = rejections.size();
     counts.rejectionHostBytes = (rejectionIndex.size() + permanentRefusals.size()) * (sizeof(DeviceImageKeys::Key) + 4u * sizeof(void*));
     for (const auto& rejection : rejections) counts.rejectionHostBytes += sizeof(rejection) + rejection.capacity();
+    for (const auto& [reason, fault] : refusalReasons) counts.rejectionHostBytes += sizeof(reason) + sizeof(fault) + reason.capacity() + 4u * sizeof(void*);
 }
 
 TextureService::Counts TextureService::Totals() const {
