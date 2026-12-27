@@ -1903,6 +1903,23 @@ test("the live log and failure details keep the last 150 lines across worker mes
   assert.ok(report.endsWith("Conversion log (last 150 lines):\n" + expected + "\n\n2 earlier log lines were omitted."));
 });
 
+test("batch log labels are retained on every physical line", async t => {
+  const { get, workers } = await setup(t, "batch-log-line-labels");
+  get("file").files = [{ name: "part-1.zip" }, { name: "part-2.zip" }];
+  get("file").onchange();
+  const worker = workers[0];
+  await inspect(worker, 2, []);
+  const lines = Array.from({ length: 151 }, (_, index) => `line ${index + 1}`);
+  await worker.onmessage({ data: { type: "progress", appName: "part-2.zip", message: lines.join("\r\n") } });
+  await worker.onmessage({ data: { type: "progress", appName: "part-3.zip", message: "final line" } });
+  const expected = [...lines.slice(2).map(line => `part-2.zip: ${line}`), "part-3.zip: final line"];
+  assert.equal(get("log").textContent, expected.join("\n"));
+
+  await worker.onmessage({ data: { type: "error", message: "conversion failed" } });
+  const report = get("error").children[1].children[1].textContent;
+  assert.ok(report.endsWith("Conversion log (last 150 lines):\n" + expected.join("\n") + "\n\n2 earlier log lines were omitted."));
+});
+
 test("omitted log lines stay localized and reset with a new job", async t => {
   const { get, workers } = await setup(t, "omitted-log-lines");
   const first = await selected(get, workers, "first.zip");
