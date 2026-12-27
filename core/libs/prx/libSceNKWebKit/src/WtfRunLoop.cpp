@@ -480,7 +480,9 @@ TTimer* DispatchAfter(RunLoop* target, double delay, VoidFunction* function, con
 namespace NKWebKit::WtfAbi {
 
 void InitializeMainRunLoop() {
-    mainRunLoop = _ZN3WTF7RunLoop7currentEv();
+    RunLoop* loop = _ZN3WTF7RunLoop7currentEv();
+    AddReference(*loop);
+    mainRunLoop = loop;
 }
 
 bool IsMainRunLoop() {

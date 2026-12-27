@@ -355,10 +355,11 @@ void TestTimersOfOneRound() {
     Require(order == "rrs" && !started.IsActive());
     repeating.Stop();
 
+    double interval = 0;
     Timer second(loop, [&](Timer&) { order += '2'; });
     Timer first(loop, [&](Timer&) {
         order += '1';
-        second.Start(0);
+        second.Start(interval);
     });
     first.Start(0);
     second.Start(0);
@@ -366,6 +367,16 @@ void TestTimersOfOneRound() {
     Require(order == "rrs12" && !second.IsActive());
     Cycle();
     Require(order == "rrs12" && loop.schedules.size == 0);
+
+    interval = 60;
+    first.Start(0);
+    second.Start(0);
+    Cycle();
+    Require(order == "rrs1212" && !second.IsActive() && second.SecondsUntilFire() == 0 && loop.schedules.size == 1);
+    Cycle();
+    Require(order == "rrs1212");
+    second.Stop();
+    Require(loop.schedules.size == 0);
 }
 
 void DispatchAfter(RunLoop& loop, double delay, std::function<void()> body) {
