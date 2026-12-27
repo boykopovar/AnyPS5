@@ -208,18 +208,25 @@ def library_build_plan(source_root, targets, changed_paths):
 def shared_library_test_inputs(build_dir, source_root, targets, changed_paths):
     changed = {Path(path).as_posix() for path in changed_paths or () if path}
     broad = changed_paths is None or broad_guest_change(changed)
-    if not broad and not any(host_only.is_core_libs_test_source(source_root / path, source_root / "core/libs") for path in changed):
+    changed_sources = {path for path in changed if path.startswith("core/libs/")}
+    if not broad and not changed_sources:
         return set(), set()
     libraries = set()
     for target in targets.values():
         if target.get("type") not in {"SHARED_LIBRARY", "MODULE_LIBRARY"}:
             continue
         for source in target.get("sources", []):
+            if source.get("isGenerated"):
+                continue
             path = source_root / source["path"]
-            if not source.get("isGenerated") and (broad or host_only.source_relative_path(source_root, path) in changed):
-                if host_only.is_core_libs_test_source(path, source_root / "core/libs"):
-                    libraries.add(target["name"])
-                    break
+            modified = host_only.source_relative_path(source_root, path) in changed_sources
+            if not broad and not modified:
+                continue
+            if host_only.is_core_libs_test_source(path, source_root / "core/libs") or (
+                modified and host_only.is_product_library(target, source_root)
+            ):
+                libraries.add(target["name"])
+                break
     cases, required = set(), set()
     if libraries:
         root = build_dir.resolve()
