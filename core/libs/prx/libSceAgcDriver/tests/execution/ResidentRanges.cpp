@@ -138,6 +138,14 @@ void StoreAfterSkip(std::uint64_t begin, std::uint64_t end, bool copied) {
     SkippedStores.fetch_add(1, std::memory_order_relaxed);
 }
 
+std::atomic<std::uint32_t> UncollectedStores = 0;
+
+void StoreUncollected(std::uint64_t begin, std::uint64_t end, bool copied) {
+    if (copied || begin != reinterpret_cast<std::uintptr_t>(Data) || end != begin + BlockBytes) return;
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) std::atomic_ref<std::uint32_t>(Data[lane]).store(600 + lane, std::memory_order_relaxed);
+    UncollectedStores.fetch_add(1, std::memory_order_relaxed);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -217,7 +225,7 @@ int main(int argc, char** argv) {
         check(counts.skipped == (skips ? 1u : 0u) && counts.copied == (skips ? 0u : 1u), "the second build after the raced store reported skipped " + std::to_string(counts.skipped) + ", copied " + std::to_string(counts.copied) + (skips ? ", expected 1 / 0" : ", expected 0 / 1"));
         std::puts("resident ranges: a store landing after the stamp and before the copy executed reached the GPU and never left stale bytes in the resident buffer");
 
-        if (skips && AgcDriver::GuestMemory::WriteWatched() && GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(Data), BlockBytes)) {
+        if (skips && AgcDriver::GuestMemory::WriteWatched() && AgcDriver::GuestMemory::CollectWritesUncached(reinterpret_cast<std::uintptr_t>(Data), BlockBytes) != 0) {
             AgcDriver::Graphics::SetResidentCopyHookForTests(StoreAfterSkip);
             counts = Build(400, "the build whose skipped copy-in raced a store");
             AgcDriver::Graphics::SetResidentCopyHookForTests(nullptr);
@@ -227,6 +235,17 @@ int main(int argc, char** argv) {
             counts = Build(500, "the build after the store raced a skipped copy-in");
             check(counts.copied == 1 && counts.skipped == 0 && invalidatedByMark + counts.invalidated == 1, "the build after the store raced a skipped copy-in reported copied " + std::to_string(counts.copied) + ", skipped " + std::to_string(counts.skipped) + ", invalidated " + std::to_string(invalidatedByMark + counts.invalidated) + " across the two builds, expected 1 / 0 / 1");
             std::puts("resident ranges: a store landing after a skipped copy-in's check and before the mark invalidated the resident copy");
+            counts = Build(500, "the build before the uncollected store");
+            check(counts.skipped == 1 && counts.copied == 0 && counts.invalidated == 0, "the build before the uncollected store reported skipped " + std::to_string(counts.skipped) + ", copied " + std::to_string(counts.copied) + ", invalidated " + std::to_string(counts.invalidated) + ", expected 1 / 0 / 0");
+            AgcDriver::Graphics::SetResidentCopyHookForTests(StoreUncollected);
+            counts = Build(500, "the build whose skipped copy-in raced a store that no walk collected");
+            AgcDriver::Graphics::SetResidentCopyHookForTests(nullptr);
+            check(UncollectedStores.load() == 1, "the resident skip hook ran " + std::to_string(UncollectedStores.load()) + " times, expected 1");
+            check(counts.skipped == 1 && counts.copied == 0, "the build whose skipped copy-in raced a store that no walk collected reported skipped " + std::to_string(counts.skipped) + ", copied " + std::to_string(counts.copied) + ", expected 1 / 0");
+            const auto invalidatedBeforeUse = counts.invalidated;
+            counts = Build(600, "the build after the uncollected store");
+            check(counts.copied == 1 && counts.skipped == 0 && invalidatedBeforeUse + counts.invalidated == 1, "the build after the uncollected store reported copied " + std::to_string(counts.copied) + ", skipped " + std::to_string(counts.skipped) + ", invalidated " + std::to_string(invalidatedBeforeUse + counts.invalidated) + " across the two builds, expected 1 / 0 / 1");
+            std::puts("resident ranges: a store that no walk had collected at the mark invalidated the resident copy at the next build");
         } else {
             std::puts("resident ranges: the block is not write-watched on this device (imports are compared): a store racing a skipped copy-in not tested");
         }

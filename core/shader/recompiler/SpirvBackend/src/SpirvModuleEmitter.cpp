@@ -421,14 +421,11 @@ std::uint32_t EmitParameterDeltaF32(SpirvEmitterState& state, std::uint32_t lhsF
     const auto f32 = TypeF32(state);
     const auto boolean = TypeBool(state);
     const auto rawBits = Unary(state, spv::OpBitcast, u32, Binary(state, spv::OpFSub, f32, lhsF32, rhsF32));
-    if (!state.program.Metadata().directedF32Interpolation) {
-        return rawBits;
-    }
     const auto lhsBits = Unary(state, spv::OpBitcast, u32, lhsF32);
     const auto rhsBits = Unary(state, spv::OpBitcast, u32, rhsF32);
     const auto lhsMag = Binary(state, spv::OpBitwiseAnd, u32, lhsBits, ConstantU32(state, 0x7fffffffu));
     const auto rhsMag = Binary(state, spv::OpBitwiseAnd, u32, rhsBits, ConstantU32(state, 0x7fffffffu));
-    if (state.float32DenormPreserve && !state.float32FlushToZero) {
+    if (!state.program.Metadata().directedF32Interpolation || (state.float32DenormPreserve && !state.float32FlushToZero)) {
         return SelectParameterDeltaNan(state, lhsF32, rhsF32, rawBits);
     }
     const auto scaleUp = [&](std::uint32_t bits, std::uint32_t mag) {
@@ -1558,7 +1555,7 @@ void DefineTessellationInterfaces(SpirvEmitterState& state) {
 
 void DefineTessellationExecutionModes(SpirvEmitterState& state) {
     const auto& tess = state.inputInfo.vertex->tess;
-    if ((tess.domain != 1u && tess.domain != 2u) || (tess.partitioning != 0u && tess.partitioning != 2u && tess.partitioning != 3u) || (tess.outputTopology != 2u && tess.outputTopology != 3u)) {
+    if ((tess.domain != 1u && tess.domain != 2u) || tess.partitioning > 3u || (tess.outputTopology != 2u && tess.outputTopology != 3u)) {
         throw std::runtime_error("unsupported tessellation domain, partitioning, or output topology");
     }
     state.module.EmitCapability(spv::CapabilityTessellation);
@@ -1566,7 +1563,7 @@ void DefineTessellationExecutionModes(SpirvEmitterState& state) {
         state.module.AddExecutionMode(state.mainFunc, spv::ExecutionModeOutputVertices, tess.outputControlPoints);
     } else {
         state.module.AddExecutionMode(state.mainFunc, tess.domain == 2u ? spv::ExecutionModeQuads : spv::ExecutionModeTriangles);
-        state.module.AddExecutionMode(state.mainFunc, tess.partitioning == 0u ? spv::ExecutionModeSpacingEqual : tess.partitioning == 3u ? spv::ExecutionModeSpacingFractionalEven : spv::ExecutionModeSpacingFractionalOdd);
+        state.module.AddExecutionMode(state.mainFunc, tess.partitioning <= 1u ? spv::ExecutionModeSpacingEqual : tess.partitioning == 3u ? spv::ExecutionModeSpacingFractionalEven : spv::ExecutionModeSpacingFractionalOdd);
         state.module.AddExecutionMode(state.mainFunc, tess.outputTopology == 3u ? spv::ExecutionModeVertexOrderCcw : spv::ExecutionModeVertexOrderCw);
     }
 }

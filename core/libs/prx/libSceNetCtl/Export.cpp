@@ -37,6 +37,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
+#include "prx/libc/include/HostThread.hpp"
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -608,7 +609,7 @@ static std::vector<sockaddr_in> ResolveStunServers(int& timeoutMs, std::uint64_t
     const auto dnsCap = now + std::chrono::milliseconds(STUN_DEFAULT_TIMEOUT_MS * 2);
     const auto dnsDeadline = dnsCap < totalDeadline ? dnsCap : totalDeadline;
     auto state = std::make_shared<DnsQueryState>();
-    std::thread([state, dnsDeadline] {
+    Libc::StartDetachedHostThread([state, dnsDeadline] {
         for (const auto& entry : kDefaultHosts) {
             if (std::chrono::steady_clock::now() >= dnsDeadline) break;
             addrinfo hints{};
@@ -632,7 +633,7 @@ static std::vector<sockaddr_in> ResolveStunServers(int& timeoutMs, std::uint64_t
             state->done = true;
         }
         state->cv.notify_one();
-    }).detach();
+    });
     std::unique_lock lock(state->lock);
     state->cv.wait_until(lock, dnsDeadline, [&] { return state->done; });
     return state->servers;
