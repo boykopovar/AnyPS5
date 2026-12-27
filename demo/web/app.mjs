@@ -47,12 +47,16 @@ function bytes(value) {
 const MAX_ZIP_STEM_BYTES = 80;
 const FAILURE_REPORT_URL_LIFETIME = 30000;
 
+function inputStem(input) {
+  return input.files ? input.name : input.name.replace(/\.zip$/iu, "");
+}
+
 function zipFilename(inputs, target) {
   if (inputs.length > 1) return `anyps5-${target}-apps.zip`;
   const encoder = new TextEncoder();
   let bytes = 0;
   let stem = "";
-  for (const character of inputs[0].name.replace(/\.zip$/iu, "")) {
+  for (const character of inputStem(inputs[0])) {
     bytes += encoder.encode(character).byteLength;
     if (bytes > MAX_ZIP_STEM_BYTES) break;
     stem += character;
@@ -804,7 +808,7 @@ $("convert").onclick = async () => {
       sinkName = name;
     } else if ($("save").value === "disk") {
       $("cancel").hidden = false;
-      const stem = selectedInputs[0].name.replace(/\.zip$/iu, "");
+      const stem = inputStem(selectedInputs[0]);
       const parent = await window.showDirectoryPicker({ mode: "readwrite" });
       if (currentWorker !== worker) return;
       const name = await outputFolderName(stem, target);
