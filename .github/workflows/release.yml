@@ -65,9 +65,9 @@ jobs:
         with:
           key: ${{ matrix.platform }}
           save: false
-      - name: Install lavapipe for the GPU execution tests and the audio development files
+      - name: Install Linux build dependencies
         if: matrix.platform == 'linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libpipewire-0.3-dev libpulse-dev libasound2-dev libxrandr-dev libudev-dev libwayland-dev libxkbcommon-dev libegl-dev libdecor-0-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 libpipewire-0.3-dev libpulse-dev libasound2-dev libxrandr-dev libudev-dev libwayland-dev libxkbcommon-dev libegl-dev libdecor-0-dev
       - name: Configure Linux
         if: matrix.platform == 'linux'
         run: cmake -S . -B build $CONFIGURE
@@ -82,12 +82,35 @@ jobs:
         if: matrix.platform == 'windows'
         shell: cmd
         run: cmake --build build
+      - name: Build lavapipe for Linux release tests
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends llvm-20-dev glslang-tools bison flex python3-venv python3-mako python3-packaging python3-ply python3-yaml \
+            libdrm-dev libelf-dev libexpat1-dev libunwind-dev libzstd-dev zlib1g-dev libx11-xcb-dev \
+            libxcb-dri3-dev libxcb-present-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libxshmfence-dev
+          cd "$RUNNER_TEMP"
+          version=26.0.8
+          archive="mesa-$version.tar.xz"
+          curl -fsSL --retry 3 -o "$archive" "https://archive.mesa3d.org/$archive"
+          echo "caf1c0061a68e88dfa74967a7e780c0e85d65b6c4e334cd69095a5dc54ad78bc  $archive" | sha256sum -c -
+          tar -xf "$archive"
+          /usr/bin/python3 -m venv --system-site-packages mesa-env
+          mesa-env/bin/pip install meson==1.8.5
+          export PATH="$PWD/mesa-env/bin:/usr/lib/llvm-20/bin:/usr/bin:$PATH"
+          meson setup mesa-build "mesa-$version" --prefix "$PWD/lavapipe" --buildtype release \
+            -Dvulkan-drivers=swrast -Dgallium-drivers=llvmpipe -Dplatforms=x11 \
+            -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dgles1=disabled -Dgles2=disabled \
+            -Dopengl=false -Dllvm=enabled -Dshared-llvm=enabled -Dvideo-codecs= -Dgallium-va=disabled
+          meson compile -C mesa-build -j 4
+          meson install -C mesa-build --no-rebuild
+          test -s "$PWD/lavapipe/share/vulkan/icd.d/lvp_icd.x86_64.json"
       - name: Run tests (Linux)
         if: matrix.platform == 'linux'
         run: ctest --test-dir build --output-on-failure --timeout 120 --repeat until-pass:2 --output-log ctest.log --no-tests=error -E '^precise_wait$'
         env:
           ANYPS5_REQUIRE_VULKAN: 1
           GALLIUM_OVERRIDE_CPU_CAPS: avx
+          VK_DRIVER_FILES: ${{ runner.temp }}/lavapipe/share/vulkan/icd.d/lvp_icd.x86_64.json
       - name: Run tests (Windows)
         if: matrix.platform == 'windows'
         shell: cmd
