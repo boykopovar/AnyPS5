@@ -62,9 +62,7 @@ GsOccupancyLimits getGsOccupancyLimits(std::span<const ShaderRegister> gs, std::
 extern "C" {
 
 int APS5_VABI sceAgcGetGsOversubscription(ShaderRegister* regs, const Shader* gs, std::uint32_t budget, float factor) {
-    if (regs == nullptr) {
-        throw std::runtime_error(std::string(__func__) + ": regs is null");
-    }
+    if (regs == nullptr) GuestFault_nid_no_patch(__func__);
 
     ShaderRegister pcAlloc{ShaderRegs::GE_PC_ALLOC, 0u};
     ShaderRegister rsrc4{ShaderRegs::SPI_SHADER_PGM_RSRC4_GS, 0u};
@@ -73,9 +71,10 @@ int APS5_VABI sceAgcGetGsOversubscription(ShaderRegister* regs, const Shader* gs
         pcAlloc.value = GE_PC_ALLOC_FULL;
         rsrc4.value = LATE_ALLOC_GS_FULL;
     } else if (budget != 0) {
+        if (gs == nullptr) GuestFault_nid_no_patch(__func__);
         Shader shader{};
-        if (gs == nullptr || !GuestCopyIn_nid_no_patch(&shader, gs, sizeof(shader)) || shader.specials == nullptr) {
-            throw std::runtime_error(std::string(__func__) + ": gs or its special registers are null or not readable");
+        if (!GuestCopyIn_nid_no_patch(&shader, gs, sizeof(shader)) || shader.specials == nullptr) {
+            throw std::runtime_error(std::string(__func__) + ": gs is not readable or has no special registers");
         }
         ShaderSpecialRegs specials{};
         std::array<ShaderRegister, std::numeric_limits<std::uint8_t>::max()> registers{};
@@ -113,9 +112,7 @@ int APS5_VABI sceAgcGetGsOversubscription(ShaderRegister* regs, const Shader* gs
     }
 
     const std::array<ShaderRegister, 2> result{pcAlloc, rsrc4};
-    if (!GuestCopyOut_nid_no_patch(regs, result.data(), sizeof(result))) {
-        throw std::runtime_error(std::string(__func__) + ": regs is not writable");
-    }
+    if (!GuestCopyOut_nid_no_patch(regs, result.data(), sizeof(result))) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
