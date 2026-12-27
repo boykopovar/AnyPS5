@@ -74,6 +74,16 @@ bool IsUserLoggedIn(int userId) {
  return userConnected[index];
 }
 
+int CopyAccessibilitySetting(int32_t* setting, int32_t value) {
+ const int savedErrno = errno;
+ const bool copied = GuestCopyOut_nid_no_patch(setting, &value, sizeof(value));
+ errno = savedErrno;
+ if (!copied) {
+  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+ }
+ return USER_SERVICE_OK;
+}
+
 int ReportAccessibilitySetting(int user_id, int32_t* setting, int32_t value) {
  if (!initialized.load()) {
   return USER_SERVICE_ERROR_NOT_INITIALIZED;
@@ -84,13 +94,7 @@ int ReportAccessibilitySetting(int user_id, int32_t* setting, int32_t value) {
  if (setting == nullptr) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
  }
- const int savedErrno = errno;
- const bool copied = GuestCopyOut_nid_no_patch(setting, &value, sizeof(value));
- errno = savedErrno;
- if (!copied) {
-  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
- }
- return USER_SERVICE_OK;
+ return CopyAccessibilitySetting(setting, value);
 }
 
 int ReportServiceCheckedAccessibilitySetting(int user_id, int32_t* setting, int32_t value) {
@@ -103,7 +107,7 @@ int ReportServiceCheckedAccessibilitySetting(int user_id, int32_t* setting, int3
  if (!IsUserLoggedIn(user_id)) {
   return USER_SERVICE_ERROR_UNKNOWN_USER;
  }
- return ReportAccessibilitySetting(user_id, setting, value);
+ return CopyAccessibilitySetting(setting, value);
 }
 
 void PopulateInitialLoginEvents() {

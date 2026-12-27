@@ -201,6 +201,7 @@ void CheckAccessibilityAndPresets(GuardedPage& guard) {
         value = 99;
         Require(fn(USER_SERVICE_INITIAL_USER_ID + 1, &value) == USER_SERVICE_ERROR_UNKNOWN_USER && value == 99, "standalone setting unlogged user");
         Require(RequireErrno(0x1311, [&] { return fn(USER_SERVICE_INITIAL_USER_ID, guard.UnmappedPtr<std::int32_t>()); }, "standalone setting unmapped errno") == USER_SERVICE_ERROR_INVALID_ARGUMENT, "standalone setting unmapped");
+        Require(RequireErrno(0x1314, [&] { return fn(USER_SERVICE_INITIAL_USER_ID, guard.StraddlingPtr<std::int32_t>(2)); }, "standalone setting straddling errno") == USER_SERVICE_ERROR_INVALID_ARGUMENT, "standalone setting straddling");
         guard.SetFirstPageReadOnly(true);
         Require(RequireErrno(0x1312, [&] { return fn(USER_SERVICE_INITIAL_USER_ID, guard.FirstPagePtr<std::int32_t>()); }, "standalone setting ro errno") == USER_SERVICE_ERROR_INVALID_ARGUMENT, "standalone setting ro");
         guard.SetFirstPageReadOnly(false);
