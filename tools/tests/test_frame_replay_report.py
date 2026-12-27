@@ -722,6 +722,20 @@ class FrameReplaySweepTests(unittest.TestCase):
         self.assertEqual(mixed.returncode, 2)
         self.assertIn("baseline settings differ", mixed.stderr)
 
+    def test_refuses_case_aliases_of_one_bundle(self):
+        first = self.bundle("passed")
+        other = first.with_name("PASSED")
+        if not other.exists():
+            self.bundle(other.name)
+        result = self.sweep(("First", first), ("Second", other))
+        if first.samefile(other):
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("supply distinct comparison bundles", result.stderr)
+            self.assertEqual(result.stdout, "")
+        else:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("| Second |", result.stdout)
+
     def test_preserves_repeated_spaces_in_case_labels(self):
         first, second = self.bundle("first"), self.bundle("second")
         result = self.sweep(("Case A", first), ("Case  A", second))
@@ -833,6 +847,11 @@ class FrameReplaySweepContractTests(unittest.TestCase):
         case = self.root / "case"
         self.assertIn("supply distinct comparison bundles",
                       self.parse_error(("First", case), ("Second", case / ".." / "case")))
+
+        case.mkdir()
+        with patch.object(Path, "stat", return_value=case.stat()):
+            self.assertIn("supply distinct comparison bundles",
+                          self.parse_error(("First", case), ("Second", self.root / "alias")))
 
     def test_reports_a_missing_bundle_with_its_case_label(self):
         output, errors = io.StringIO(), io.StringIO()
