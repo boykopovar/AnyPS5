@@ -53,6 +53,15 @@ struct ComponentWalk {
     FT_UInt records = 0;
 };
 
+std::int32_t ClassicAutohintFlags(FT_Face host, std::int32_t flags) {
+    constexpr std::int32_t decided = FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_NO_AUTOHINT | FT_LOAD_FORCE_AUTOHINT;
+    if ((flags & decided) || FT_LOAD_TARGET_MODE(flags) == FT_RENDER_MODE_LIGHT || !FT_IS_SCALABLE(host) || FT_IS_TRICKY(host)) return flags;
+    const char* format = FT_Get_Font_Format(host);
+    const auto* profile = static_cast<const TT_MaxProfile*>(FT_Get_Sfnt_Table(host, FT_SFNT_MAXP));
+    if (!profile || !format || std::strcmp(format, "TrueType") != 0) return flags;
+    return flags | (profile->maxSizeOfInstructions == 0 ? FT_LOAD_FORCE_AUTOHINT : FT_LOAD_NO_AUTOHINT);
+}
+
 bool RoundsComponentOffsets(FT_Face host, std::int32_t flags) {
     if (!(flags & FT_LOAD_NO_HINTING) || (flags & (FT_LOAD_NO_SCALE | FT_LOAD_NO_RECURSE))) return false;
     if ((FT_IS_TRICKY(host) && !(flags & FT_LOAD_NO_AUTOHINT)) || FT_IS_VARIATION(host) || FT_IS_NAMED_INSTANCE(host)) return false;
@@ -201,6 +210,7 @@ extern "C" {
 int APS5_VABI sceFreeTypeOtLoadGlyph_nid_no_patch(GuestFaceRec* face, std::uint32_t glyphIndex, std::int32_t loadFlags) {
     LoadTarget target;
     if (!ReadTarget(face, target)) return FreeTypeLoadGlyph_nid_no_patch(face, glyphIndex, loadFlags);
+    loadFlags = ClassicAutohintFlags(target.owner->host, loadFlags);
     if (RoundsComponentOffsets(target.owner->host, loadFlags)) {
         return KeepClearedBitmap(target, LoadRoundingComponents(target, glyphIndex, loadFlags));
     }
@@ -212,6 +222,7 @@ int APS5_VABI sceFreeTypeOtLoadChar_nid_no_patch(GuestFaceRec* face, std::uint64
     LoadTarget target;
     if (!ReadTarget(face, target)) return FreeTypeLoadChar_nid_no_patch(face, charCode, loadFlags);
     const FT_Face host = target.owner->host;
+    loadFlags = ClassicAutohintFlags(host, loadFlags);
     if (RoundsComponentOffsets(host, loadFlags)) {
         const FT_ULong code = static_cast<std::uint32_t>(charCode);
         const FT_UInt glyph = host->charmap ? FT_Get_Char_Index(host, code) : static_cast<FT_UInt>(code);
