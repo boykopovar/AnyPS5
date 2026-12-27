@@ -121,6 +121,7 @@ public:
     enum class AheadDemand { Dispatch, Speculative };
     PipelineAhead ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, AheadDemand demand = AheadDemand::Dispatch);
     void AbandonComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
+    void ReleaseComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
     bool AwaitComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, std::chrono::steady_clock::time_point deadline);
     // Starts the journal replay if the device has not (a headless device starts it at its first
     // draw or dispatch) and joins it (tests; the teardown joins it anyway).
