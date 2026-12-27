@@ -46,9 +46,13 @@ constexpr std::array<TargetFlag, 14> targetFlags{{
     {"twoLaneSpanReadInline", &ShaderRecompiler::SpirvTarget::twoLaneSpanReadInline},
 }};
 
+constexpr std::array<TargetFlag, 2> optionalTargetFlags{{
+    {"inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs},
+    {"barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord},
+}};
+
 constexpr std::array<const char*, 2> storageReadFormatNames{"storageReadFormats0", "storageReadFormats1"};
 constexpr const char* BindlessImagesName = "bindlessImages";
-constexpr const char* InlineNanRepairsName = "inlineNanRepairs";
 constexpr const char* NativeUnaryF32Name = "nativeUnaryF32";
 constexpr const char* GcnGuestShadersName = "gcnGuestShaders";
 constexpr const char* ConvertedSamplesName = "convertedSamples";
@@ -1377,7 +1381,9 @@ PipelineInputTarget PipelineInputTargetFields(const ShaderRecompiler::SpirvTarge
     fields.emplace_back(BindlessImagesName, target.bindlessImages ? 1u : 0u);
     for (std::size_t index = 0; index < storageReadFormatNames.size(); ++index) fields.emplace_back(storageReadFormatNames[index], target.storageReadFormats[index]);
     fields.emplace_back(GcnGuestShadersName, ShaderRecompiler::GcnGuestShaders() ? 1u : 0u);
-    if (target.inlineNanRepairs) fields.emplace_back(InlineNanRepairsName, 1u);
+    for (const auto& flag : optionalTargetFlags) {
+        if (target.*flag.member) fields.emplace_back(flag.name, 1u);
+    }
     if (target.nativeUnaryF32 != 0u) fields.emplace_back(NativeUnaryF32Name, target.nativeUnaryF32);
     return fields;
 }
@@ -1392,7 +1398,8 @@ std::string ApplyPipelineInputTarget(const PipelineInputTarget& recorded, Shader
         return found == recorded.end() ? std::nullopt : std::optional(found->second);
     };
     for (const auto& [name, ignored] : recorded) {
-        const bool known = std::ranges::any_of(targetFlags, [&](const TargetFlag& flag) { return name == flag.name; }) || std::ranges::find(storageReadFormatNames, name) != storageReadFormatNames.end() || name == GcnGuestShadersName || name == BindlessImagesName || name == InlineNanRepairsName || name == NativeUnaryF32Name;
+        const auto named = [&](const TargetFlag& flag) { return name == flag.name; };
+        const bool known = std::ranges::any_of(targetFlags, named) || std::ranges::any_of(optionalTargetFlags, named) || std::ranges::find(storageReadFormatNames, name) != storageReadFormatNames.end() || name == GcnGuestShadersName || name == BindlessImagesName || name == NativeUnaryF32Name;
         if (!known) return "incompatible: unknown target field " + name;
     }
     if (const auto heap = value(BindlessImagesName); heap && *heap != 0u) return "incompatible: a request needs bindless images";
@@ -1407,9 +1414,11 @@ std::string ApplyPipelineInputTarget(const PipelineInputTarget& recorded, Shader
         if (!recordedValue) return std::string("incompatible: input missing: target ") + storageReadFormatNames[index];
         target.storageReadFormats[index] = *recordedValue;
     }
-    const auto inlineNanRepairs = value(InlineNanRepairsName);
-    if (inlineNanRepairs && *inlineNanRepairs > 1u) return std::string("unreadable: malformed target ") + InlineNanRepairsName;
-    target.inlineNanRepairs = inlineNanRepairs.value_or(0u) == 1u;
+    for (const auto& flag : optionalTargetFlags) {
+        const auto recordedValue = value(flag.name).value_or(0u);
+        if (recordedValue > 1u) return std::string("unreadable: malformed target ") + flag.name;
+        target.*flag.member = recordedValue == 1u;
+    }
     const auto nativeUnaryF32 = value(NativeUnaryF32Name).value_or(0u);
     if ((nativeUnaryF32 & ~std::uint64_t{ShaderRecompiler::NativeUnaryF32::All}) != 0u) return std::string("unreadable: malformed target ") + NativeUnaryF32Name;
     target.nativeUnaryF32 = static_cast<std::uint32_t>(nativeUnaryF32);
