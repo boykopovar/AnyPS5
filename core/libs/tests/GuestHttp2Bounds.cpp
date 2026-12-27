@@ -1,4 +1,5 @@
 #include "prx/libSceHttp2/include/Http2.hpp"
+#include "prx/libSceSsl/include/Ssl.hpp"
 
 #include <cerrno>
 #include <cstddef>
@@ -147,7 +148,9 @@ int main() {
     Require(sceHttp2Init(1, 1, 0x10000, 0) == kErrInvalidValue);
     Require(sceHttp2CreateCookieBox(0xFFFF) == kErrTooSmallPool);
 
-    const int ctx = sceHttp2Init(1, 1, 0x10000, 4);
+    const int ssl = sceSslInit_nid_postfix(0x80000);
+    Require(ssl > 0);
+    const int ctx = sceHttp2Init(1, ssl, 0x80000, 4);
     Require(ctx > 0);
     const int tmpl = sceHttp2CreateTemplate(ctx, "bounds-agent", 3, 0);
     Require(tmpl > 0);
@@ -164,7 +167,7 @@ int main() {
     Require(sceHttp2GetMemoryPoolStats(-1, &poolStats) == kErrInvalidId);
     Require(poolStats.pool_size == 0 && poolStats.max_inuse_size == 0 && poolStats.current_inuse_size == 0 && poolStats.reserved == 0);
     Require(sceHttp2GetMemoryPoolStats(ctx, &poolStats) == kOk);
-    Require(poolStats.pool_size == 0x10000);
+    Require(poolStats.pool_size == 0x80000);
 
     RequireErrno(sceHttp2GetAuthEnabled(tmpl, reinterpret_cast<int*>(span.end() - 2)), kErrNullPointer);
     RequireErrno(sceHttp2GetAuthEnabled(tmpl, reinterpret_cast<int*>(ro.ptr())), kErrNullPointer);
@@ -249,6 +252,7 @@ int main() {
     Require(sceHttp2DeleteTemplate(tmpl) == kOk);
     Require(sceHttp2DeleteCookieBox(box) == kOk);
     Require(sceHttp2Term(ctx) == kOk);
+    Require(sceSslTerm_nid_postfix(ssl) == kOk);
 
     std::puts("guest_http2_bounds ok");
     return 0;
