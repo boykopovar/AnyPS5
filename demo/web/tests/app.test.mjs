@@ -1376,6 +1376,82 @@ test("expanded failure details stay open across interface updates", async t => {
   assert.equal(Boolean(error.children[1].open), false);
 });
 
+test("failure report downloads match the visible locale and release every temporary URL", async t => {
+  let fetchCalls = 0;
+  const { get, workers } = await setup(t, "failure-report-download", {
+    fetch: async () => {
+      fetchCalls++;
+      return validReleaseResponse();
+    }
+  });
+  const created = [];
+  const revoked = [];
+  const anchors = [];
+  const doc = document;
+  const originalCreate = URL.createObjectURL;
+  const originalRevoke = URL.revokeObjectURL;
+  const originalElement = doc.createElement;
+  let nextUrl = 1;
+  URL.createObjectURL = blob => {
+    created.push(blob);
+    return `blob:failure-${nextUrl++}`;
+  };
+  URL.revokeObjectURL = url => revoked.push(url);
+  doc.createElement = tag => {
+    const element = originalElement(tag);
+    if (tag === "a") element.click = () => anchors.push(element);
+    return element;
+  };
+  t.after(() => {
+    URL.createObjectURL = originalCreate;
+    URL.revokeObjectURL = originalRevoke;
+    doc.createElement = originalElement;
+  });
+
+  get("file").files = [{ name: "app.zip" }];
+  get("file").onchange();
+  for (let line = 1; line <= 160; line++) {
+    await workers[0].onmessage({ data: { type: "progress", message: `log ${line}` } });
+  }
+  await workers[0].onmessage({ data: { type: "error", message: "worker failed" } });
+  const details = get("error").children[1];
+  const report = details.children[1];
+  const download = details.children[2];
+  assert.equal(download.textContent, translate("en", "downloadFailureReport"));
+  const requestsBeforeDownload = fetchCalls;
+  assert.match(report.textContent, /log 11/u);
+  assert.match(report.textContent, /log 160/u);
+  assert.doesNotMatch(report.textContent, /log 10(?:\n|$)/u);
+
+  download.onclick();
+  assert.equal(anchors[0].download, "anyps5-failure-report.txt");
+  assert.equal(await created[0].text(), report.textContent);
+
+  selectLanguage(get, "de");
+  assert.equal(download.textContent, translate("de", "downloadFailureReport"));
+  download.onclick();
+  assert.equal(await created[1].text(), report.textContent);
+  assert.equal(fetchCalls, requestsBeforeDownload);
+  assert.deepEqual(revoked, []);
+
+  get("change").onclick();
+  assert.deepEqual(revoked, ["blob:failure-1", "blob:failure-2"]);
+});
+
+test("simple failures do not show a failure report download", async t => {
+  const { get, workers } = await setup(t, "simple-failure-no-report-download", {
+    fetch: () => new Promise(() => {})
+  });
+  const doc = document;
+  get("file").files = [{ name: "app.zip" }];
+  get("file").onchange();
+  await inspect(workers[0], 1, []);
+  doc.querySelector = () => ({ value: "" });
+  get("current-file").textContent = "";
+  await workers[0].onmessage({ data: { type: "error", message: "simple failure" } });
+  assert.equal(get("error").children.length, 1);
+});
+
 for (const stage of ["inspection", "conversion"]) {
   test(`failure details translate the recorded ${stage} progress`, async t => {
     const { get, workers } = await setup(t, `locale-failure-progress-${stage}`);
