@@ -439,6 +439,7 @@ struct TraceSummary {
     std::uint64_t firstPresent = 0;
     double gpuBusyMs = 0;
     std::uint64_t ownedDrawUnbound = 0;
+    std::uint64_t ownedStorageUnbound = 0;
     std::optional<Allocations> allocations;
     std::optional<SubmitWaitCounts> submitWaits;
     std::optional<TransferBytes> transferBytes;
@@ -817,8 +818,10 @@ public:
         std::map<std::string, Clock::duration> waitedPhases;
         std::map<std::string, std::uint64_t> ownedCounts;
         std::map<std::string, std::uint64_t> graphicsCounts;
-        bool dropped = summary.ownedDrawUnbound != 0;
+        std::map<std::string, std::uint64_t> storageCounts;
+        bool dropped = summary.ownedDrawUnbound != 0 || summary.ownedStorageUnbound != 0;
         if (summary.ownedDrawUnbound != 0) ownedCounts["OwnedDraw.unbound"] = summary.ownedDrawUnbound;
+        if (summary.ownedStorageUnbound != 0) storageCounts["OwnedStorage.unbound"] = summary.ownedStorageUnbound;
         struct DroppedThread {
             std::string name;
             std::uint64_t eventsLost = 0;
@@ -841,6 +844,7 @@ public:
                 if (total.stage == nullptr && std::find(WorkerBusyScopes.begin(), WorkerBusyScopes.end(), scope) != WorkerBusyScopes.end()) busy += total.length;
                 if (total.stage == nullptr && GraphicsTrackScope(scope)) graphicsCounts[std::string(scope)] += total.count;
                 else if (scope.starts_with("OwnedDraw.") && total.stage == nullptr) ownedCounts[std::string(scope)] += total.count;
+                else if (scope.starts_with("OwnedStorage.") && total.stage == nullptr) storageCounts[std::string(scope)] += total.count;
                 else if (scope != WorkerWaitScope) {
                     const auto name = Name(total.scope, total.stage);
                     phases[name] += total.length;
@@ -892,6 +896,15 @@ public:
         output += ",\"owned_draw_counts\":{";
         bool firstCount = true;
         for (const auto& [name, value] : ownedCounts) {
+            if (!firstCount) output += ',';
+            firstCount = false;
+            AppendString(output, name);
+            output += ':' + std::to_string(value);
+        }
+        output += '}';
+        output += ",\"owned_storage_counts\":{";
+        firstCount = true;
+        for (const auto& [name, value] : storageCounts) {
             if (!firstCount) output += ',';
             firstCount = false;
             AppendString(output, name);
@@ -1134,6 +1147,7 @@ public:
 
     static void CountOwnedDraw(const char* scope, std::uint64_t amount = 1);
     static std::uint64_t OwnedDrawUnbound();
+    static std::uint64_t OwnedStorageUnbound();
 
     static void Allocated(AllocationPool pool, std::uint64_t bytes) noexcept {
 #ifdef _WIN32
@@ -1217,6 +1231,7 @@ private:
 
     static std::atomic<bool> recording;
     static std::atomic<std::uint64_t> ownedDrawUnbound;
+    static std::atomic<std::uint64_t> ownedStorageUnbound;
     static std::array<std::array<std::atomic<std::uint64_t>, 4>, AllocationPoolNames.size()> allocationCounts;
     static std::array<std::atomic<std::uint64_t>, SubmitCauseNames.size()> submitted;
     static std::atomic<std::uint64_t> gpuWriteWaits;

@@ -563,22 +563,26 @@ bool GuestThreadStack(std::uintptr_t address, std::uintptr_t* start, std::uintpt
     return false;
 }
 
-bool GuestThreadStackHostRangeOverlaps(std::uintptr_t start, std::uintptr_t end) {
+std::vector<std::pair<std::uintptr_t, std::uintptr_t>> GuestThreadStackHostRanges(std::uintptr_t start, std::uintptr_t end) {
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ranges;
 #if defined(__linux__)
     std::lock_guard lock(guestStackMappingsLock);
     auto it = guestStackMappings.upper_bound(start);
     if (it != guestStackMappings.begin()) --it;
     for (; it != guestStackMappings.end() && it->first < end; ++it) {
-        const auto mappingStart = it->first;
         const auto& stack = it->second;
-        if (start < stack.stackStart && end > mappingStart) return true;
-        if (start < stack.mappingEnd && end > stack.stackEnd) return true;
+        for (const auto& [low, high] : {std::pair{it->first, stack.stackStart}, std::pair{stack.stackEnd, stack.mappingEnd}})
+            if (start < high && end > low) ranges.emplace_back(std::max(start, low), std::min(end, high));
     }
 #else
     (void)start;
     (void)end;
 #endif
-    return false;
+    return ranges;
+}
+
+bool GuestThreadStackHostRangeOverlaps(std::uintptr_t start, std::uintptr_t end) {
+    return !GuestThreadStackHostRanges(start, end).empty();
 }
 
 struct CpuClockRegistry {
@@ -1179,7 +1183,7 @@ void ThreadCancel::BeginWait(TimedWait::Condition* condition) {
 #endif
     std::lock_guard lock(state.current->cancelLock);
     state.current->cancelWait = condition;
-    state.current->cancelWaitExiting = condition && state.exiting;
+    state.current->cancelWaitInactive = condition && (state.exiting || state.cancelState != GUEST_CANCEL_ENABLE);
 }
 
 void ThreadCancel::EndWait() {
@@ -2004,7 +2008,7 @@ int APS5_VABI scePthreadCancel(Pthread thread) {
     for (;;) {
         {
             std::lock_guard lock(thread->cancelLock);
-            if (thread->_finished.load(std::memory_order_acquire) || !thread->cancelWait || thread->cancelWaitExiting) return SCE_OK;
+            if (thread->_finished.load(std::memory_order_acquire) || !thread->cancelWait || thread->cancelWaitInactive) return SCE_OK;
             thread->cancelWait->NotifyAll();
             if (thread->parked.load(std::memory_order_seq_cst) != 0) return SCE_OK;
         }
@@ -2016,7 +2020,7 @@ int APS5_VABI scePthreadCancel(Pthread thread) {
         {
             TimedWait::DeliveryDeferral deferral;
             std::lock_guard lock(thread->cancelLock);
-            if (thread->_finished.load(std::memory_order_acquire) || !thread->cancelWait || thread->cancelWaitExiting) done = true;
+            if (thread->_finished.load(std::memory_order_acquire) || !thread->cancelWait || thread->cancelWaitInactive) done = true;
             else thread->cancelWait->NotifyAll();
         }
         TimedWait::DeliverDeferred();
@@ -2073,9 +2077,14 @@ int APS5_VABI scePthreadGetaffinity(Pthread thread, KernelCpumask* mask) {
     return SCE_OK;
 }
 
+static int ThreadNameFault() {
+    *__error_nid_postfix() = 14;
+    return SCE_KERNEL_ERROR_EFAULT;
+}
+
 int APS5_VABI scePthreadGetname(Pthread thread, char* name) {
     if (!thread) return SCE_KERNEL_ERROR_ESRCH;
-    if (!name) return SCE_KERNEL_ERROR_EFAULT;
+    if (!name) return ThreadNameFault();
     char copy[THREAD_NAME_CAPACITY];
     std::size_t length = 0;
     {
@@ -2086,7 +2095,7 @@ int APS5_VABI scePthreadGetname(Pthread thread, char* name) {
         std::memcpy(copy, thread->name.data(), length);
         copy[length] = '\0';
     }
-    if (!GuestCopyOut_nid_no_patch(name, copy, length + 1)) return SCE_KERNEL_ERROR_EFAULT;
+    if (!GuestCopyOut_nid_no_patch(name, copy, length + 1)) return ThreadNameFault();
     return SCE_OK;
 }
 

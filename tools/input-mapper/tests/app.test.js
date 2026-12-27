@@ -106,7 +106,9 @@ async function setup(t, name, storage) {
         replaceDialog.returnValue = dialogDecision;
         queueMicrotask(() => replaceDialog.dispatchEvent(new Event('close')));
     };
-    get('capture-dialog').close = () => {};
+    const captureDialog = get('capture-dialog');
+    captureDialog.showModal = () => { captureDialog.open = true; };
+    captureDialog.close = () => { captureDialog.open = false; };
     get('picker-dialog').close = () => {};
     const draftDialog = get('draft-dialog');
     draftDialog.showModal = () => { draftDialog.open = true; };
@@ -233,6 +235,62 @@ for (const outcome of ['valid', 'invalid', 'failed']) {
         assert.equal(app.get('status').textContent, status);
         assert.equal(app.get('import-report').children[0].textContent, 'Import read successfully');
         assert.equal(app.dialogOpens(), 0);
+    });
+}
+
+for (const outcome of ['replace', 'cancel', 'discard', 'invalid']) {
+    test('capture during a delayed import: ' + outcome, async t => {
+        const storage = draftStorage();
+        const app = await setup(t, 'capture-import-' + outcome, storage);
+        await app.importFile('first.ini', 'Cross = KEY:J\n');
+        const read = Promise.withResolvers();
+        const replacement = outcome === 'invalid' ? 'Square = invalid\n' : 'Square = KEY:Z\n';
+        await app.importFile('second.ini', replacement, read.promise);
+
+        const cross = app.get('mappings').querySelector('[data-action="Cross"]');
+        const confirmation = app.get('replace-dialog');
+        const dirty = outcome === 'cancel' || outcome === 'discard';
+        if (dirty) {
+            changeValue(cross.querySelectorAll('select')[1], 'F');
+            confirmation.showModal = () => { confirmation.open = true; };
+        }
+        const draft = storage.getItem(draftKey);
+        const capture = cross.querySelectorAll('button').find(button => button.textContent === 'Capture');
+        capture.click();
+        assert.equal(app.get('capture-dialog').open, true);
+        read.resolve();
+        await setImmediate();
+
+        const key = Object.assign(new Event('keydown', {cancelable: true}), {code: dirty ? 'Enter' : 'KeyV'});
+        if (outcome === 'invalid') {
+            assert.equal(app.get('preview').value, 'Cross = KEY:J\n');
+            assert.equal(app.get('capture-dialog').open, true);
+            assert.equal(window.dispatchEvent(key), false);
+            assert.equal(app.get('preview').value, 'Cross = KEY:V\n');
+            return;
+        }
+
+        assert.equal(app.get('capture-dialog').open, false);
+        assert.equal(window.dispatchEvent(key), true);
+        if (dirty) {
+            assert.equal(confirmation.open, true);
+            assert.ok(draft);
+            assert.equal(storage.getItem(draftKey), draft);
+            confirmation.open = false;
+            confirmation.returnValue = outcome;
+            if (outcome === 'discard') capture.click();
+            confirmation.dispatchEvent(new Event('close'));
+            await setImmediate();
+        }
+        if (outcome === 'cancel') {
+            assert.equal(app.get('preview').value, 'Cross = KEY:F\n');
+            assert.equal(storage.getItem(draftKey), draft);
+        } else {
+            assert.equal(app.get('capture-dialog').open, false);
+            assert.equal(app.get('preview').value, replacement);
+            assert.equal(app.get('status').textContent, 'Imported second.ini.');
+            assert.equal(storage.getItem(draftKey), null);
+        }
     });
 }
 
@@ -1095,6 +1153,29 @@ test('reloading restores shared and player-specific remaps of the same button', 
     });
 });
 
+test('reloading restores player stick and trigger overrides alongside shared axes', async t => {
+    const storage = draftStorage();
+    const ini = 'Cross = KEY:V\nSDLAxis:righty = RightStickY\nSDLAxis:P4:righty = None\n';
+    await t.test('edit only player axes', async sub => {
+        const app = await setup(sub, 'draft-player-axes-edit', storage);
+        await app.importFile('anyps5-input.ini', ini);
+        changeValue(app.get('controller-remap-scope'), 'P2');
+        const axes = app.get('axis-remaps').querySelectorAll('select');
+        changeValue(axes[3], '-RightStickY');
+        changeValue(axes[4], 'R2');
+    });
+    await t.test('restore the preview and player controls', async sub => {
+        const app = await setup(sub, 'draft-player-axes-restore', storage);
+        assert.equal(app.get('draft-dialog').open, true);
+        app.get('restore-draft').click();
+        assert.equal(app.get('preview').value, `${ini}SDLAxis:P2:righty = -RightStickY\nSDLAxis:P2:lefttrigger = R2\n`);
+        changeValue(app.get('controller-remap-scope'), 'P2');
+        const axes = app.get('axis-remaps').querySelectorAll('select');
+        assert.equal(axes[3].value, '-RightStickY');
+        assert.equal(axes[4].value, 'R2');
+    });
+});
+
 test('restoring unfinished edits retains invalid fields and does not enable export', async t => {
     const data = JSON.parse(storedConfiguration('invalid title id'));
     data.entries[0].value = '';
@@ -1158,6 +1239,11 @@ for (const [name, raw] of [
     ['unknown player button', storedConfiguration().replace('"button":"a"', '"button":"P2:unknown"')],
     ['duplicate player button', storedConfiguration().replace('{"button":"a","destination":"Circle"}',
         '{"button":"P2:a","destination":"Cross"},{"button":"P2:a","destination":"Circle"}')],
+    ['unknown axis slot', storedConfiguration().replace('"axis":"lefty"', '"axis":"P5:lefty"')],
+    ['unknown player axis', storedConfiguration().replace('"axis":"lefty"', '"axis":"P2:unknown"')],
+    ['stick destination on a player trigger', storedConfiguration().replace('"axis":"lefty"', '"axis":"P2:lefttrigger"')],
+    ['duplicate player axis', storedConfiguration().replace('{"axis":"lefty","destination":"-LeftStickY"}',
+        '{"axis":"P2:lefty","destination":"None"},{"axis":"P2:lefty","destination":"-LeftStickY"}')],
     ['oversized', 'x'.repeat(4 * 1024 * 1024 + 1)]
 ]) {
     test(`ignores the ${name} draft without breaking editing`, async t => {
