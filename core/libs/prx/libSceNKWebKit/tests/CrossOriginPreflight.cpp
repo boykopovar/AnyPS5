@@ -1122,6 +1122,21 @@ static void TestHeaderNumbersOfProgram(std::uint32_t sdkVersion, int contentType
     Clear();
 }
 
+static void TestRangeOfProgram(std::uint32_t sdkVersion, bool isSafe) {
+    ProgramSdkVersion::Set(sdkVersion);
+    for (const char* value : {"bytes=0-499", "BYTES=500-"}) Require(IsSafe("Range", value) == isSafe);
+    Require(IsSafe("Range", "bytes=" + std::string(121, '0') + "-") == isSafe);
+    Require(!IsSafe("Range", "bytes=" + std::string(122, '0') + "-"));
+    for (const char* value : {"", "bytes=-500", "bytes=0-1,3-4", "bytes=2-1", "bytes=0-1 ", "items=0-1"}) Require(!IsSafe("Range", value));
+
+    Clear();
+    Headers headers;
+    headers.Set("Range", "bytes=0-1");
+    AppendGuest(Now() + 100, doNotUse);
+    Require(CanSkip("GET", doNotUse, headers.map) == isSafe);
+    Clear();
+}
+
 int main() {
     ProgramSdkVersion::Set(0x09000000u);
     TestSingleton();
@@ -1140,6 +1155,8 @@ int main() {
     TestHeaderNumbersOfProgram(0x03200000, 25);
     TestHeaderNumbersOfProgram(0x08000000, 25);
     TestHeaderNumbersOfProgram(0x09000000, 26);
+    for (const std::uint32_t sdkVersion : {0x03200000u, 0x05500000u, 0x08600000u, 0u}) TestRangeOfProgram(sdkVersion, false);
+    TestRangeOfProgram(0x09000000u, true);
     std::puts("libSceNKWebKit CORS preflight tests passed");
     return 0;
 }

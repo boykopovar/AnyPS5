@@ -178,6 +178,7 @@
 #include "prx/libSceNKWebKit/include/CrossOriginPreflightExports.hpp"
 #include "prx/libSceNKWebKit/include/ResourceResponseExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/CrossOriginSafeRange.hpp"
 #include "prx/libSceIcu/Properties.hpp"
 
 #include <algorithm>
@@ -654,6 +655,9 @@ bool IsCrossOriginSafeRequestHeaderValue(HTTPHeaderName name, std::u16string_vie
         break;
     case HTTPHeaderName::ContentType:
         if (ContainsCORSUnsafeRequestHeaderBytes(value) || !IsFormContentType(value)) return false;
+        break;
+    case HTTPHeaderName::Range:
+        if (!NKWebKit::HttpAbi::IsCrossOriginSafeRange(value)) return false;
         break;
     default:
         return false;
