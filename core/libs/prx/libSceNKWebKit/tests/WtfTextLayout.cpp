@@ -3,6 +3,7 @@
 #include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 #include "tests/GuardedBuffer.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -26,6 +27,7 @@ using NKWebKit::WtfAbi::TextStream;
 constexpr std::size_t StringOffset = 0;
 constexpr std::size_t BufferOffset = 8;
 constexpr unsigned HugeLength = 0x7FFFFFF0;
+constexpr std::uint32_t Sdk500 = 0x05000000;
 unsigned char guard = 0xA5;
 
 struct Current {
@@ -520,6 +522,26 @@ void TestStreamInProtectedMemory() {
             else Check(String(_ZN3WTF10TextStream7releaseEv(&stream)).impl->length);
         }
     }
+    constexpr const char* names[] = {"_ZN7WebCorelsERN3WTF10TextStreamERKNS_6RegionE", "_ZN7WebCorelsERN3WTF10TextStreamERKNS_12VelocityDataE", "_ZNK7WebCore27TranslateTransformOperation4dumpERN3WTF10TextStreamE"};
+    ProgramSdk::Use(Sdk500);
+    for (int output = 0; output < 3; ++output) {
+        GuardedBuffer memory;
+        auto* const bytes = memory.At(Legacy::MultiLine);
+        std::memset(bytes, 0xAA, Legacy::MultiLine);
+        std::string refusal;
+        try {
+            dump(*reinterpret_cast<TextStream*>(bytes), output);
+        } catch (const std::runtime_error& error) {
+            refusal = error.what();
+        }
+        Check(refusal == std::string(names[output]) + " not implemented");
+        Check(std::all_of(bytes, bytes + Legacy::MultiLine, [](unsigned char byte) { return byte == 0xAA; }));
+        StreamObject<Legacy> stream;
+        dump(*stream.Stream(), output);
+        stream.CheckState();
+        Check(stream.Length());
+    }
+    ProgramSdk::Use(0);
     _ZN7WebCore6RegionD1Ev(&region);
 }
 

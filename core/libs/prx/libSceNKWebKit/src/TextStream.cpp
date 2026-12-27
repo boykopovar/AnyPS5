@@ -28,6 +28,7 @@
 
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/WindowsFormatting.hpp"
+#include "prx/libSceJsc/src/WtfStringBuilderProgram.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
 #include <charconv>
@@ -113,6 +114,7 @@ void WriteIndent(TextStream& stream) {
 namespace NKWebKit::WtfAbi {
 
 std::size_t StreamSize(const TextStream& stream) {
+    if (Jsc::WtfAbi::GetStringBuilderProgram() == Jsc::WtfAbi::StringBuilderProgram::Legacy) return sizeof(LegacyTextStream);
     return IsLegacy(stream.text) ? sizeof(LegacyTextStream) : sizeof(TextStream);
 }
 
