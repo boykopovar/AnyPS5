@@ -43,6 +43,7 @@
 #include <time.h>
 #include <sys/time.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/resource.h>
@@ -1391,10 +1392,30 @@ static std::int64_t LatestDaylightAmount(std::int64_t utcTime) {
 #endif
 }
 
+static std::string HostZoneIdentity() {
+    const char* const variable = std::getenv("TZ");
+    std::string identity = variable == nullptr ? "-" : std::string("=") + variable;
+#ifdef _WIN32
+    if (variable != nullptr && variable[0] != 0) return identity;
+    TIME_ZONE_INFORMATION system{};
+    if (GetTimeZoneInformation(&system) != TIME_ZONE_ID_INVALID) identity.append(reinterpret_cast<const char*>(&system), sizeof(system));
+#else
+    if (variable != nullptr && variable[0] != ':') return identity;
+    struct stat file{};
+    const int savedErrno = errno;
+    if (::stat("/etc/localtime", &file) == 0) {
+        for (const auto value : {static_cast<std::int64_t>(file.st_dev), static_cast<std::int64_t>(file.st_ino), static_cast<std::int64_t>(file.st_mtime)})
+            identity += ' ' + std::to_string(value);
+    }
+    errno = savedErrno;
+#endif
+    return identity;
+}
+
 static std::int64_t DaylightAmountAt(std::int64_t utcTime, const HostZone& zone) {
     if (zone.daylight != 0) return zone.daylight;
     struct Memo {
-        std::string variable;
+        std::string identity;
         std::int64_t standardEast;
         std::int64_t day;
         std::int64_t amount;
@@ -1404,13 +1425,13 @@ static std::int64_t DaylightAmountAt(std::int64_t utcTime, const HostZone& zone)
     constexpr std::int64_t daySeconds = 86400;
     constexpr std::int64_t limit = std::numeric_limits<std::int64_t>::max() - 146097LL * daySeconds;
     const std::int64_t day = std::clamp(utcTime, -limit, limit) / daySeconds;
-    const char* const variable = std::getenv("TZ");
-    const std::string key = variable == nullptr ? "-" : variable;
-    if (const std::unique_lock lock(memoMutex, std::try_to_lock); lock && memo && memo->day == day && memo->standardEast == zone.standardEast && memo->variable == key) {
+    const std::string identity = HostZoneIdentity();
+    if (const std::unique_lock lock(memoMutex, std::try_to_lock); lock && memo && memo->day == day && memo->standardEast == zone.standardEast && memo->identity == identity) {
         return memo->amount;
     }
     const std::int64_t amount = LatestDaylightAmount(day * daySeconds);
-    if (const std::unique_lock lock(memoMutex, std::try_to_lock); lock) memo = Memo{key, zone.standardEast, day, amount};
+    if (HostZoneIdentity() != identity) return amount;
+    if (const std::unique_lock lock(memoMutex, std::try_to_lock); lock) memo = Memo{identity, zone.standardEast, day, amount};
     return amount;
 }
 
