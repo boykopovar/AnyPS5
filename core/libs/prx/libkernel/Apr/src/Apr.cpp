@@ -23,6 +23,7 @@
 #include "prx/libkernel/File/include/NativeStat.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -1739,7 +1740,7 @@ void _reserve(std::uint64_t address, std::uint64_t size) {
 void _mapRun(std::uint64_t address, std::uint64_t physical, std::uint64_t size, std::int32_t protection) {
     void* target = reinterpret_cast<void*>(address);
     const GuestArena::MapperAccess access;
-    if (DoMapDirect(&target, size, _ammHostProtection(protection), GuestMapFixed, static_cast<std::int64_t>(physical), 0) != 0) throw std::runtime_error("AMM: map failed");
+    if (DoMapDirect(&target, size, _ammHostProtection(protection), GuestMapFixed, static_cast<std::int64_t>(physical), 0, KeepMemoryType, false) != 0) throw std::runtime_error("AMM: map failed");
 }
 
 void _mapPages(AmmState& state, std::uint64_t address, const std::vector<AmmPage>& pages) {
@@ -2181,7 +2182,7 @@ struct AprQueue {
 
 struct AprCompletion {
     std::mutex mutex;
-    std::condition_variable done;
+    TimedWait::Condition done;
     std::set<std::uint32_t> outstanding;
     std::map<std::uint32_t, int> failures;
     std::uint32_t issued = 0;
@@ -2204,7 +2205,7 @@ void _complete(bool amm, std::uint32_t id, int status) {
             while (completion.failures.size() > MaxRecordedFailures) completion.failures.erase(completion.failures.begin());
         }
     }
-    completion.done.notify_all();
+    completion.done.NotifyAll();
 }
 
 AprQueue* _startQueue(bool amm) {
@@ -2294,7 +2295,7 @@ std::optional<std::uint32_t> _submit(const std::uint8_t* base, std::uint32_t byt
 int _submissionStatus(std::uint32_t id, bool amm, bool wait) {
     auto& completion = _completion(amm);
     std::unique_lock lock(completion.mutex);
-    if (wait) completion.done.wait(lock, [&] { return id > completion.issued || !completion.outstanding.contains(id); });
+    if (wait) completion.done.Wait(lock, [&] { return id > completion.issued || !completion.outstanding.contains(id); });
     const auto failure = completion.failures.find(id);
     return failure == completion.failures.end() ? 0 : failure->second;
 }

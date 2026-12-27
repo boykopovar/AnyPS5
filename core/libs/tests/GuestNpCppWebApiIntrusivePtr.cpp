@@ -352,7 +352,7 @@ static void TestVectorPushBackReleasesElements() {
 }
 
 static void TestVectorCopyFromSelfPreservesElements() {
-    int context = 0;
+    std::uint64_t context = 0;
     alignas(8) unsigned char objectA[ObjectSize];
     alignas(8) unsigned char objectB[ObjectSize];
     std::memset(objectA, 0x5a, sizeof(objectA));
@@ -1479,7 +1479,7 @@ static void TestUserProfileBoolAndSize() {
 }
 
 static void TestResidualAccessors() {
-    int context = 0;
+    std::uint64_t context = 0;
     alignas(8) unsigned char object[ObjectSize];
     deleterCalls = 0;
     deletedObject = nullptr;
@@ -1589,7 +1589,7 @@ static void TestResidualAccessors() {
 }
 
 static void TestAuditedModelAccessors() {
-    int context = 0;
+    std::uint64_t context = 0;
     deleterCalls = 0;
     deletedObject = nullptr;
 

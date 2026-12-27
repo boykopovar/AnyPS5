@@ -39,6 +39,15 @@ std::uint64_t KeepNewerDepthUnits(std::uint64_t address, std::size_t bytes, std:
 bool DepthSurfacePendingResultsOverlap(std::uint64_t address, std::size_t bytes);
 bool DepthPlanesStaleOver(std::uint64_t address, std::size_t bytes);
 std::uint64_t StalePlanesSerial();
+struct DepthResultsQuery {
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    const Texture* sampled = nullptr;
+    bool over = false;
+};
+void DepthSurfacesPendingResultsOverlap(std::span<DepthResultsQuery> queries);
+std::uint64_t DepthProducerSerial();
+void HostWrittenDepthGuardsOverlap(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<bool> over);
 struct DepthPlaneStoreStatistics {
     std::uint64_t stores = 0;
     std::uint64_t units = 0;
@@ -210,6 +219,8 @@ std::optional<VkExtent2D> ActiveDepthExtent(VkDevice device, std::uint64_t addre
 std::shared_ptr<Texture> DepthSurfaceFirstSample(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, VkComponentMapping components);
 std::size_t DepthPlaneCopyCount();
 VkDeviceSize DepthPlaneCopyBytes();
+VkDeviceSize DepthPlaneCopyBudget(const VkPhysicalDeviceMemoryProperties& memory, const VkPhysicalDeviceMemoryBudgetPropertiesEXT* reported = nullptr, bool integratedGpu = false);
+VkDeviceSize DepthPlaneCopyBudget(const Context& context);
 VkFormat HostDepthFormat(const Context& context, VkFormat format);
 struct DepthBiasConstant {
     float value;

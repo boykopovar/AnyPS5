@@ -95,11 +95,13 @@ def csv_decimal(value, label, maximum=MAX_TIME):
     return number
 
 
-def presentmon_stream(raw, run):
+def presentmon_stream(raw, run, recording=None):
     reader = csv.reader(io.StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
     header = next((row for row in reader if row), [])
     if len(header) != len(set(header)) or not set(CSV_FIELDS).issubset(header):
         raise ValueError("expected distinct PresentMon v1 CSV columns: " + ", ".join(CSV_FIELDS))
+    if recording is not None:
+        recording.update(json.dumps(header).encode())
     columns = [header.index(field) for field in CSV_FIELDS]
     loss_columns = [(field, header.index(field)) for field in LOSS_FIELDS if field in header]
     pid = run["pid"]
@@ -110,6 +112,8 @@ def presentmon_stream(raw, run):
             continue
         if len(row) != len(header):
             raise ValueError(f"CSV line {reader.line_num} has the wrong column count")
+        if recording is not None:
+            recording.update(json.dumps(row).encode())
         for field, index in loss_columns:
             counter = row[index]
             if not re.fullmatch(r"[0-9]{1,10}", counter) or int(counter) > UINT32_MAX:
@@ -134,14 +138,14 @@ def presentmon_stream(raw, run):
         )
 
 
-def presentmon_metrics(raw, run, duration):
+def presentmon_metrics(raw, run, duration, recording=None):
     start = Decimal(str(run["start_s"]))
     end = start + Decimal(str(duration))
     first = previous = runtime = None
     samples = []
     dropped = presents = 0
     try:
-        for row_runtime, row_dropped, timestamp, interval in presentmon_stream(raw, run):
+        for row_runtime, row_dropped, timestamp, interval in presentmon_stream(raw, run, recording):
             if runtime is not None and row_runtime != runtime:
                 raise ValueError("selected PID and swapchain have multiple Runtime values")
             runtime = row_runtime
@@ -248,6 +252,7 @@ def load_presentmon_runs(runs, directory, duration):
     results = []
     seen_digests = set()
     seen_files = set()
+    seen_recordings = set()
     total_bytes = 0
     for run in runs:
         result = {**run, "metrics": None}
@@ -262,7 +267,12 @@ def load_presentmon_runs(runs, directory, duration):
                 total_bytes += source["bytes"]
                 if total_bytes > MAX_TOTAL_BYTES:
                     raise ValueError(f"captures exceed {MAX_TOTAL_BYTES} bytes in total")
-                result.update(presentmon_metrics(raw, run, duration), source=source)
+                recording = hashlib.sha256()
+                result.update(presentmon_metrics(raw, run, duration, recording), source=source)
+                digest = recording.digest()
+                if digest in seen_recordings:
+                    raise ValueError("capture is reused across attempts")
+                seen_recordings.add(digest)
             except (ValueError, OSError) as error:
                 raise ValueError(f"run {run['id']!r} ({capture}): {error}") from error
         results.append(result)

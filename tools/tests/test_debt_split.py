@@ -324,6 +324,27 @@ class DebtSplitTests(unittest.TestCase):
         for path in (INDEX, "docs/dev/debt/libSceA.md"):
             self.assertNotIn(b"\r", (self.root / path).read_bytes())
 
+
+    def test_split_validates_all_destinations_before_writing_any(self):
+        index_before = (self.root / INDEX).read_bytes()
+        b_path = self.root / "docs/dev/debt/libSceB.md"
+        b_path.parent.mkdir(parents=True, exist_ok=True)
+        invalid_b = b"# libSceB technical debt\n\n\xff\n"
+        b_path.write_bytes(invalid_b)
+
+        result = self.tool("split")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("libSceB.md", result.stderr)
+        self.assertFalse((self.root / "docs/dev/debt/libSceA.md").exists())
+        self.assertEqual(b_path.read_bytes(), invalid_b)
+        self.assertEqual((self.root / INDEX).read_bytes(), index_before)
+
+        self.write("docs/dev/debt/libSceB.md", "# libSceB technical debt\n\n### Silent stubs\n\n")
+        repaired = self.tool("split")
+        self.assertEqual(repaired.returncode, 0, repaired.stdout + repaired.stderr)
+        a = self.read("docs/dev/debt/libSceA.md")
+        self.assertEqual(a.count(A_STUB.replace("../../", "../../../")), 1)
+
     def test_split_again_appends_to_existing_files(self):
         self.split()
         moved = self.read("docs/dev/debt/libSceA.md")

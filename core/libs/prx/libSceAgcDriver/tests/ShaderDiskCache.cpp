@@ -380,6 +380,7 @@ CompiledVariant sampleVariant() {
     buffer.formattedReadMask = 5u;
     buffer.typedAlignment = 2u;
     buffer.baseFormattedReads = true;
+    buffer.returnsData = true;
     buffer.baseReadZeroMasks = {{2u, 0x00ff0000u}, {5u, 0xffffu}};
     info.info.buffers = {buffer, BufferResource{}};
     ImageResource image{};
@@ -424,7 +425,7 @@ CompiledVariant sampleVariant() {
     ResourceMaterializer::PrepareImageModes(info.info);
     info.info.samplers = {{7, 0x10, 3, true, false, SamplerUseExplicitLod | SamplerUseGather, true, 1}};
     info.info.usesFaultBuffer = true;
-    info.info.sampledPairs = {{0, 0, 0x10}};
+    info.info.sampledPairs = {{0, 0, 0x10, false, true}};
     StageInput input{};
     input.kind = StageInputKind::GlobalInvocationId;
     input.location = 2;
@@ -569,6 +570,48 @@ void verifyElementFlags() {
     require(flags.empty() && flags == ElementFlags{}, "cleared element flags are not empty");
 }
 
+CompiledVariant liftedOffsetVariant(std::uint32_t count) {
+    auto variant = sampleVariant();
+    variant.info.bindings.liftedOffsetCount = count;
+    variant.bindings.layout.liftedOffsetCount = count;
+    variant.artifact.liftedOffsetValues.clear();
+    for (std::uint32_t slot = 0; slot < count; ++slot) variant.artifact.liftedOffsetValues.push_back(0x40u + slot * 4u);
+    return variant;
+}
+
+ShaderDiskCache::LoadStatus decodeWithoutThrow(std::span<const std::byte> file, std::span<const std::byte> key, CompiledVariant& variant, const std::string& what) {
+    try {
+        return ShaderDiskCache::DecodeEntry(file, key, variant);
+    } catch (const std::exception& error) {
+        throw std::runtime_error(what + " throws instead of being rejected: " + error.what());
+    }
+}
+
+void verifyLiftedOffsetCapacity() {
+    SampleRequest sample;
+    const auto key = sample.Key();
+    const auto atCapacity = liftedOffsetVariant(LiftedOffsetCapacity);
+    CompiledVariant decoded;
+    require(decodeWithoutThrow(ShaderDiskCache::EncodeEntry(key, atCapacity), key, decoded, "an entry at the lifted-offset capacity") == ShaderDiskCache::LoadStatus::Loaded, "an entry with " + std::to_string(LiftedOffsetCapacity) + " lifted offsets does not decode");
+    requireSameVariant(atCapacity, decoded, "lifted offsets at capacity");
+    require(decoded.artifact.liftedOffsetValues == atCapacity.artifact.liftedOffsetValues, "lifted offset values do not round trip");
+    for (const bool allocation : {false, true}) {
+        auto oversized = atCapacity;
+        (allocation ? oversized.bindings.layout : oversized.info.bindings).liftedOffsetCount = LiftedOffsetCapacity + 1u;
+        const std::string what = std::string("an entry whose ") + (allocation ? "allocation" : "info") + " layout claims " + std::to_string(LiftedOffsetCapacity + 1u) + " lifted offsets";
+        CompiledVariant rejected;
+        require(decodeWithoutThrow(ShaderDiskCache::EncodeEntry(key, oversized), key, rejected, what) == ShaderDiskCache::LoadStatus::Rejected, what + " is not rejected");
+        require(rejected.info.bindings.liftedOffsetCount == 0 && rejected.bindings.layout.liftedOffsetCount == 0 && rejected.artifact.liftedOffsetValues.empty(), what + " changed the variant it was rejected into");
+    }
+    for (const std::size_t values : {std::size_t{0}, std::size_t{LiftedOffsetCapacity - 1u}, std::size_t{LiftedOffsetCapacity + 1u}}) {
+        auto mismatched = atCapacity;
+        mismatched.artifact.liftedOffsetValues.resize(values, 0x7cu);
+        const std::string what = "an entry with " + std::to_string(values) + " lifted offset values for " + std::to_string(LiftedOffsetCapacity) + " lifted words";
+        CompiledVariant rejected;
+        require(decodeWithoutThrow(ShaderDiskCache::EncodeEntry(key, mismatched), key, rejected, what) == ShaderDiskCache::LoadStatus::Rejected, what + " is not rejected");
+    }
+}
+
 void verifyEntryRoundTrip() {
     SampleRequest sample;
     const auto key = sample.Key();
@@ -620,6 +663,7 @@ void verifyEntryRoundTrip() {
     unknownStage.info.stage = static_cast<IrShaderStage>(static_cast<unsigned>(IrShaderStage::TessellationEvaluation) + 1u);
     require(ShaderDiskCache::DecodeEntry(ShaderDiskCache::EncodeEntry(key, unknownStage), key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "an entry with an unknown shader stage loads");
     requireSameVariant(variant, decoded, "a rejected entry changed the decoded variant");
+    verifyLiftedOffsetCapacity();
 }
 
 struct ScopedZstdEnabled {
@@ -1655,6 +1699,35 @@ void verifyStore() {
     require(ShaderDiskCache::Load(key, loaded), "a rewritten entry does not load");
 }
 
+void verifyOversizedLiftedOffsetsMiss() {
+    require(ShaderDiskCache::Enabled(), "the disk cache is not enabled");
+    for (const auto count : {LiftedOffsetCapacity + 1u, LiftedOffsetCapacity}) {
+        SampleRequest sample;
+        sample.code[3] = 0x1f7e0000u + count;
+        const auto key = sample.Key();
+        const auto variant = liftedOffsetVariant(count);
+        const auto path = ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key);
+        require(WriteFileAtomically(path, ShaderDiskCache::EncodeEntry(key, variant)), "cannot write the entry with " + std::to_string(count) + " lifted offsets");
+        const auto before = ShaderDiskCache::Totals();
+        CompiledVariant loaded;
+        bool hit = false;
+        try {
+            hit = ShaderDiskCache::Load(key, loaded);
+        } catch (const std::exception& error) {
+            throw std::runtime_error("loading a cache entry with " + std::to_string(count) + " lifted offsets throws: " + error.what());
+        }
+        const auto after = ShaderDiskCache::Totals();
+        if (count > LiftedOffsetCapacity) {
+            require(!hit, "a cache entry with " + std::to_string(count) + " lifted offsets loads");
+            require(after.loadFailures == before.loadFailures + 1 && after.hits == before.hits && after.misses == before.misses, "a cache entry with " + std::to_string(count) + " lifted offsets is not counted as one rejected entry");
+        } else {
+            require(hit, "a cache entry with " + std::to_string(count) + " lifted offsets does not load");
+            require(after.hits == before.hits + 1 && after.loadFailures == before.loadFailures, "a cache entry with " + std::to_string(count) + " lifted offsets is not counted as a hit");
+            require(loaded.artifact.liftedOffsetValues == variant.artifact.liftedOffsetValues && loaded.bindings.layout.liftedOffsetCount == count, "a cache entry with " + std::to_string(count) + " lifted offsets loads other values");
+        }
+    }
+}
+
 void verifyOversizedStore() {
     require(ShaderDiskCache::Enabled(), "the disk cache is not enabled");
     const std::vector<std::byte> key{std::byte{0x6f}, std::byte{0x76}, std::byte{0x72}, std::byte{0x73}, std::byte{0x7a}};
@@ -2091,13 +2164,18 @@ void verifySpecializationConstantNames() {
     require(SpecializationConstantName(StorePages) == "store-pages", "the store-pages constant was traced as " + SpecializationConstantName(StorePages));
     require(SpecializationConstantName(GatherImageShapeBase + 1u) == "gather-image-shape[1]", "a gather image shape constant was not named");
     require(SpecializationConstantName(StorageReadBase + 1u) == "storage-read[1]", "a storage read constant was traced as " + SpecializationConstantName(StorageReadBase + 1u));
+    require(SpecializationConstantName(ScaleUnnormalizedBase + 1u) == "scale-unnormalized[1]", "a scaled unnormalized sampler constant was traced as " + SpecializationConstantName(ScaleUnnormalizedBase + 1u));
+    require(SpecializationConstantName(VolumeFilterBase + 1u) == "volume-filter[1]", "a volume filter constant was traced as " + SpecializationConstantName(VolumeFilterBase + 1u));
     require(SpecializationConstantName(NormalizedImageBase) == "normalized-image[0]", "a normalized image constant was not named");
     require(SpecializationConstantName(D16TowardZeroBase + 2u) == "d16-toward-zero[2]", "a D16 toward-zero constant was traced as " + SpecializationConstantName(D16TowardZeroBase + 2u));
     require(SpecializationConstantName(PackedStoreSwizzleModeBase) == "packed-store-swizzle-mode[0]", "a packed store swizzle mode constant was traced as " + SpecializationConstantName(PackedStoreSwizzleModeBase));
     require(SpecializationConstantName(PackedStoreSwizzleModeBase + 3u) == "packed-store-swizzle-mode[3]", "a packed store swizzle mode constant was traced as " + SpecializationConstantName(PackedStoreSwizzleModeBase + 3u));
     require(SpecializationConstantName(HalfBorderUnnormalizedBase - 1u) == "gather-lod-bias[" + std::to_string(HalfBorderUnnormalizedBase - 1u - GatherLodBiasBase) + "]", "the last gather LOD bias constant was traced as " + SpecializationConstantName(HalfBorderUnnormalizedBase - 1u));
     require(SpecializationConstantName(HalfBorderUnnormalizedBase + 1u) == "half-border-unnormalized[1]", "a half-border unnormalized constant was traced as " + SpecializationConstantName(HalfBorderUnnormalizedBase + 1u));
-    require(SpecializationConstantName(PackedStoreSwizzleModeBase - 1u) == "half-border-unnormalized[" + std::to_string(PackedStoreSwizzleModeBase - 1u - HalfBorderUnnormalizedBase) + "]", "the last half-border unnormalized constant was traced as " + SpecializationConstantName(PackedStoreSwizzleModeBase - 1u));
+    require(SpecializationConstantName(PackedGatherClampBase - 1u) == "unnormalized-scaled[" + std::to_string(PackedGatherClampBase - 1u - UnnormalizedScaledBase) + "]", "the last scaled unnormalized constant was traced as " + SpecializationConstantName(PackedGatherClampBase - 1u));
+    require(SpecializationConstantName(PackedGatherClampBase + 1u) == "packed-gather-clamp[1]", "a packed gather clamp constant was traced as " + SpecializationConstantName(PackedGatherClampBase + 1u));
+    require(SpecializationConstantName(PackedGatherClampBase + ShaderInfo::MaxSamplers - 1u) == "packed-gather-clamp[" + std::to_string(ShaderInfo::MaxSamplers - 1u) + "]", "the last packed gather clamp constant was traced as " + SpecializationConstantName(PackedGatherClampBase + ShaderInfo::MaxSamplers - 1u));
+    require(SpecializationConstantName(RectListCullNan) == "rect-list-cull-nan", "the rectangle list NaN cull constant was traced as " + SpecializationConstantName(RectListCullNan));
     require(SpecializationConstantName(CompareReferenceFormatBase) == "compare-reference-format[0]", "a compare reference format constant was traced as " + SpecializationConstantName(CompareReferenceFormatBase));
     require(SpecializationConstantName(CompareReferenceFormatBase + 2u) == "compare-reference-format[2]", "a compare reference format constant was traced as " + SpecializationConstantName(CompareReferenceFormatBase + 2u));
     require(SpecializationConstantName(CompareReferenceFormatBase - 1u) == "d16-toward-zero[" + std::to_string(CompareReferenceFormatBase - 1u - D16TowardZeroBase) + "]", "the last D16 toward-zero constant was traced as " + SpecializationConstantName(CompareReferenceFormatBase - 1u));
@@ -4062,6 +4140,7 @@ int main(int argc, char** argv) {
         verifyPlanKey();
         verifySharedPlans();
         verifyStore();
+        verifyOversizedLiftedOffsetsMiss();
         verifyOversizedStore();
         verifySpecializedStore();
         verifySpecializedSwitch(argv[0]);

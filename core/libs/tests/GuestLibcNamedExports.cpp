@@ -1,6 +1,8 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -46,9 +48,9 @@ int main() {
     Require(_Cnd_init_with_name_nid_postfix(&condition, "NamedCondition") == success);
     Require(condition != nullptr);
     _Cnd_destroy_nid_postfix(&condition);
-    Require(condition == nullptr);
+    Require(condition == reinterpret_cast<void*>(std::uintptr_t{1}));
 
-    RequireThrows<std::invalid_argument>([] {
+    RequireThrows<GuestFaultError>([] {
         _Cnd_init_with_name_nid_postfix(nullptr, "NullHandle");
     });
 
@@ -57,6 +59,7 @@ int main() {
     Require(_Cnd_init_with_name_nid_postfix(&unnamed, reinterpret_cast<const char*>(0x10)) != success && errno == 14 && unnamed == nullptr);
     Require(_Cnd_init_with_name_nid_postfix(&unnamed, "ThirtyOneCharacterConditionName") == success && unnamed != nullptr);
     _Cnd_destroy_nid_postfix(&unnamed);
+    unnamed = nullptr;
     errno = 0;
     Require(_Cnd_init_with_name_nid_postfix(&unnamed, "ThirtyTwoCharacterConditionNames") != success && errno == 63 && unnamed == nullptr);
 

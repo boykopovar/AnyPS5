@@ -35,6 +35,20 @@ class DecoderReferenceTests(unittest.TestCase):
         words = {text: words for _, words, text, _ in tool.parse(HEADER)}
         self.assertEqual(tool.regenerate(HEADER, NAMES, source, FakeLlvm(words)), HEADER)
 
+    def test_regeneration_preserves_reindented_reading(self):
+        words = {text: words for _, words, text, _ in tool.parse(HEADER)}
+        edited = HEADER.replace("    {Op::", "  {Op::", 1)
+        regenerated = tool.regenerate(edited, NAMES, tool.SOURCE.search(HEADER).group(1), FakeLlvm(words))
+        self.assertEqual(len(tool.parse(regenerated)), len(words))
+        self.assertEqual(regenerated, HEADER)
+
+    def test_regeneration_rejects_unparsed_reading(self):
+        entries = tool.parse(HEADER)
+        words = {text: words for _, words, text, _ in entries}
+        edited = HEADER.replace("{Op::" + entries[1][0], "{Op ::" + entries[1][0], 1)
+        with self.assertRaisesRegex(tool.TableError, "LlvmReadings"):
+            tool.regenerate(edited, NAMES, "llvm", FakeLlvm(words))
+
     def test_wrong_words_and_opcodes_are_replaced(self):
         words = {text: words for _, words, text, _ in tool.parse(HEADER)}
         op, encoded, text, _ = tool.parse(HEADER)[0]
