@@ -656,6 +656,21 @@ constexpr LeftCase LeftCases[]{
         Require(AgcDriver::Graphics::RepeatDepthSurfaceView(context, target, false, true) == VK_NULL_HANDLE, "a draw repeats a depth surface that has not loaded the guest's write");
         plane.KeepsGuestWrite(LateGuestStencil);
     }},
+    {"expand", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        AgcDriver::Graphics::DepthExpandPass pass{};
+        pass.source = AgcDriver::Graphics::DepthTarget{plane.surface.depth, plane.surface.stencil, LeftExtent, plane.surface.format, 1.0f, plane.surface.clearStencil, plane.surface.htile, plane.surface.htileStencil};
+        pass.source.depthSwizzle = plane.surface.swizzle;
+        pass.stencilDestination = plane.surface.depth + LeftDepthBytes;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            AgcDriver::Graphics::RunDepthExpandPass(plane.device.graphicsContext(), pass);
+        }
+        AgcDriver::Graphics::StorageTexture::FlushPending(pass.stencilDestination, LeftStencilBytes, nullptr, "test");
+        plane.device.WaitIdle();
+        const auto* expanded = reinterpret_cast<const std::uint8_t*>(pass.stencilDestination);
+        Require(static_cast<std::size_t>(std::count(expanded, expanded + LeftStencilBytes, LateGuestStencil)) == LateGuestBytes, "an expand does not see the guest's write");
+    }},
     {"second store", [](LeftPlane& plane) {
         plane.StoresBesideGuestWrite();
         plane.Clears();
