@@ -340,10 +340,18 @@ void TestScrollingAndLayerEnums() {
     for (int i = 0; i < 3; ++i)
         Check(Dump([&](TextStream& s) -> TextStream& { return _ZN7WebCorelsERN3WTF10TextStreamENS_25ScrollPositioningBehaviorE(s, static_cast<WebCore::ScrollPositioningBehavior>(i)); }) == behaviors[i]);
 
-    const char* appearances[] = {"none", "scrolling-overhang", "scrolling-shadow"};
-    for (int i = 0; i < 3; ++i) {
-        WebCore::GraphicsLayer::CustomAppearance appearance = static_cast<WebCore::GraphicsLayer::CustomAppearance>(i);
-        Check(Dump([&](TextStream& s) -> TextStream& { return _ZN7WebCorelsERN3WTF10TextStreamERKNS_13GraphicsLayer16CustomAppearanceE(s, appearance); }) == appearances[i]);
+}
+
+void TestCustomAppearance() {
+    const char* appearances[] = {"none", "scrolling-overhang", "scrolling-shadow", "light-backdrop", "dark-backdrop", ""};
+    for (const std::uint32_t version : {0x03200000u, 0x05000000u, 0x06000000u, 0x08000000u, 0x09000000u, 0x11000000u}) {
+        ProgramSdkVersion::Set(version);
+        for (int i = 0; i < 6; ++i) {
+            const auto appearance = static_cast<WebCore::GraphicsLayer::CustomAppearance>(i);
+            TextStream stream = NewStream();
+            Check(&_ZN7WebCorelsERN3WTF10TextStreamERKNS_13GraphicsLayer16CustomAppearanceE(stream, appearance) == &stream);
+            Check(Release(stream) == (version >= 0x09000000 && i > 2 ? "" : appearances[i]));
+        }
     }
 }
 
@@ -566,6 +574,7 @@ void TestVisiblePositionDump() {
 int main() {
     ProgramSdkVersion::Set(0);
     TestEnums();
+    TestCustomAppearance();
     ProgramSdkVersion::Set(0x05000000);
     TestIntegerGeometry();
     TestFloatGeometry();

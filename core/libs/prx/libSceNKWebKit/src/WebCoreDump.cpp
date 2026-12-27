@@ -110,6 +110,7 @@
 #include "prx/libSceNKWebKit/include/WebCoreDumpExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/ProgramColor.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreLayoutUnit.hpp"
 #include "prx/libSceNKWebKit/src/WtfVector.hpp"
 #include "prx/libSceNKWebKit/src/FloatDump.hpp"
@@ -672,10 +673,13 @@ NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamENS_25Sc
 
 NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_13GraphicsLayer16CustomAppearanceE(TextStream& stream, const WebCore::GraphicsLayer::CustomAppearance& value) {
     using WebCore::GraphicsLayer;
+    const bool hasBackdrops = NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V616;
     switch (value) {
     case GraphicsLayer::CustomAppearance::None: return Text(stream, "none");
     case GraphicsLayer::CustomAppearance::ScrollingOverhang: return Text(stream, "scrolling-overhang");
     case GraphicsLayer::CustomAppearance::ScrollingShadow: return Text(stream, "scrolling-shadow");
+    case GraphicsLayer::CustomAppearance::LightBackdrop: return hasBackdrops ? Text(stream, "light-backdrop") : stream;
+    case GraphicsLayer::CustomAppearance::DarkBackdrop: return hasBackdrops ? Text(stream, "dark-backdrop") : stream;
     }
     return stream;
 }
