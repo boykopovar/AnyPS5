@@ -819,7 +819,7 @@ a regression when the contexts differ. Use
 
 ## Checker scripts
 
-- `tools/check_test_registration.py [build]` fails when a test executable is built but no ctest test runs it, or when a library source that defines exports is never compiled. `--list` and `--json` print the findings.
+- `tools/check_test_registration.py [build]` fails when a test executable is built but no ctest test runs it, when a library source that defines exports is never compiled, or when an `APS5_EXPORT` names a function that another source of its library defines: the assembler drops such an alias without an error. `--list` and `--json` print the findings.
   Run `python3 tools/check_test_registration.py --scripts` after changing Python test registration. It checks for
   test scripts omitted from CTest or workflows and test classes omitted from explicitly selected suites.
   Run it in a Git checkout. No build directory is needed. With `--json`, `unregistered` lists omitted scripts
