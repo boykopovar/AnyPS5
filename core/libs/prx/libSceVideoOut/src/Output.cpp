@@ -215,8 +215,9 @@ int APS5_VABI sceVideoOutSetFlipRate(int handle, int rate) try {
     if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
     if (cfg == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    if (rate < 0 || rate > 2) return VIDEO_OUT_ERROR_INVALID_VALUE;
     std::lock_guard lock(cfg->mutex);
+    const int highestRate = cfg->ps4 || sceKernelIsPs4Process() ? 2 : 3;
+    if (rate < 0 || rate > highestRate) return VIDEO_OUT_ERROR_INVALID_VALUE;
     cfg->Check();
     cfg->flipRate = ConfiguredFlipRate(rate);
     return 0;
@@ -292,9 +293,7 @@ int APS5_VABI sceVideoOutGetOutputStatusWithVrr(int handle, void* status) try {
 }
 
 int APS5_VABI sceVideoOutGetResolutionStatus(int handle, VideoOutResolutionStatus* status) try {
-    if (status == nullptr) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
-    }
+    if (status == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     if (!VideoOutDriver::Get().HasConfig(handle) || !VideoOutDriver::Get().IsOpen(handle)) {
         return VIDEO_OUT_ERROR_INVALID_HANDLE;
     }

@@ -49,7 +49,7 @@ Put bundled PRX modules in `sce_module/`, `sce_modules/`, or `prx/` beside the i
 
 - `--sce-module-path` accepts absolute paths and paths relative to the current working directory. Give the parent directory, not the `sce_module` directory itself.
 - Only files directly inside the module directories are processed.
-- Backup copies are skipped with a message, both on the command line and in the online converter. A module counts as a backup when its file name extends the name of another module in the same directory and both have the same SONAME, or, when neither has a SONAME, both export the same module names. Example: a dumper's `libX.prx.esbak` or `libX.prxbak` beside an ELF `libX.prx`.
+- Backup copies are skipped with a message, both on the command line and in the online converter. A module counts as a backup when its file name extends the name of another module in the same directory and both have the same SONAME, or, when neither has a SONAME, both export the same module names. Example: a dumper's `libX.prx.esbak` or `libX.prxbak` beside an ELF `libX.prx`. A single `.esbak` beside a SELF container is relinked under the SELF's name: `X.esbak` stands in for `X`, the output is `X.guest.prx`, and excluding `X.esbak` still keeps it out.
 - `prx/` can exist together with either `sce_module/` or `sce_modules/`.
 - Having both `sce_module/` and `sce_modules/` is an error.
 - Having none of the three is an error, unless you give an explicit `--module-dir`.
@@ -428,7 +428,7 @@ Set `ANYPS5_ASPECT=stretch` to fill the window, or the screen in fullscreen, wit
 
 Set `ANYPS5_ASPECT=native` to center the display buffer at its own size when it fits. For example, a 1920×1080 display buffer occupies the central 1920×1080 pixels of a 3840×2160 window, with black borders. A smaller window scales the buffer down proportionally to fit. This mode also leaves FSR inactive. Unset, empty or `keep` fits the display buffer to the window while keeping its aspect ratio. An unknown value stops the app with an error that names the variable. F12 screenshots keep the display buffer's own size in all three modes.
 
-`APS5_OUTPUT_RESOLUTION=<width>x<height>`, for example `APS5_OUTPUT_RESOLUTION=1920x1080`, makes the app's video output status report the 1080p class when the width is below 3840 and the height below 2160, and the 2160p class otherwise, instead of the class of the display's current mode. The two numbers must be positive integers separated by `x` or `X`. An empty value is the same as an unset one; any other value stops the app with an error that names the variable.
+`APS5_OUTPUT_RESOLUTION=<width>x<height>`, for example `APS5_OUTPUT_RESOLUTION=1920x1080`, makes the app's video output status report the 2160p class when the width is at least 2560 and the height at least 1440, and the 1080p class otherwise, instead of the class of the display's current mode. The two numbers must be positive integers separated by `x` or `X`. An empty value is the same as an unset one; any other value stops the app with an error that names the variable.
 
 `ANYPS5_DISPLAY_INDEX=<n>` opens the window centred on display `n`, counted from 0 in the order SDL lists the displays. Unset, the first display is used. A value that is not the index of a connected display, including an empty value, stops the app at start with an error that names the variable.
 
