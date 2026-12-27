@@ -7,6 +7,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -122,13 +123,22 @@ template<typename Function> std::string DumpLegacy(Function function, unsigned f
     return text;
 }
 
+std::string WithoutPositionAddresses(std::string text) {
+    constexpr std::string_view label = "(Position ";
+    for (auto address = text.find(label); address != std::string::npos; address = text.find(label, address)) {
+        address += label.size();
+        text.erase(address, text.find_first_not_of("0123456789abcdef", address) - address);
+    }
+    return text;
+}
+
 template<typename Function> std::string Dump(Function function, unsigned flags = 0, bool multiLine = true, int indent = 0) {
     TextStream stream = NewStream(flags, multiLine);
     stream.indent = indent;
     Check(&function(stream) == &stream);
     Check(stream.formattingFlags == flags && stream.indent == indent && stream.multiLineMode == multiLine);
     auto text = Release(stream);
-    Check(DumpLegacy(function, flags, multiLine, indent) == text);
+    Check(WithoutPositionAddresses(DumpLegacy(function, flags, multiLine, indent)) == WithoutPositionAddresses(text));
     return text;
 }
 
