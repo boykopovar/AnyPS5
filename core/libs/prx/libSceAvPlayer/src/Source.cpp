@@ -1169,6 +1169,15 @@ private:
             return false;
         }
         const auto chromaHeight = (height + 1) / 2;
+        const auto chromaBytes = AlignUp(width, 2);
+        for (std::uint32_t row = 0; row < height; ++row) {
+            auto* padding = buffer + static_cast<std::size_t>(row) * pitch + width;
+            std::memset(padding, padding[-1], pitch - width);
+        }
+        for (std::uint32_t row = 0; row < chromaHeight; ++row) {
+            auto* line = chroma + static_cast<std::size_t>(row) * pitch;
+            for (std::uint32_t column = chromaBytes; column < pitch; column += 2) std::memcpy(line + column, line + chromaBytes - 2, 2);
+        }
         for (std::uint32_t row = height; row < alignedHeight; ++row) std::memcpy(buffer + static_cast<std::size_t>(row) * pitch, buffer + static_cast<std::size_t>(height - 1) * pitch, pitch);
         for (std::uint32_t row = chromaHeight; row < alignedHeight / 2; ++row) std::memcpy(chroma + static_cast<std::size_t>(row) * pitch, chroma + static_cast<std::size_t>(chromaHeight - 1) * pitch, pitch);
         Frame output{buffer, {}, epoch, seamless};

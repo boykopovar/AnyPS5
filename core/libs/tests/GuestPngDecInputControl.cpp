@@ -342,6 +342,61 @@ void CheckHeaderBeforePayload(const std::vector<std::uint8_t>& png, const std::v
     }
 }
 
+std::int32_t APS5_VABI ReadBody(PngDecInputChunk* chunk, void* argument) {
+    auto* source = static_cast<Source*>(argument);
+    source->errorAt = -1;
+    return ReadChunk(chunk, source);
+}
+
+void CheckDecodeSource(const std::vector<std::uint8_t>& png, const std::vector<std::uint8_t>& expectedImage) {
+    TestDecoder decoder(IMAGE_WIDTH);
+    Source header{&png, 0, 1};
+    PngDecInputControlParam param{};
+    param.input = &ReadChunk;
+    param.input_argument = &header;
+    param.operation = 0x10;
+    PngDecImageInfo info{};
+    Require(scePngDecDecodeWithInputControl(decoder.handle, &param, &info) == 0);
+    const auto calls = header.calls;
+    header.errorAt = 0;
+
+    Source body{&png, header.offset, 5, 0};
+    std::vector<std::uint8_t> image(expectedImage.size());
+    param.operation = 0x20;
+    param.input = &ReadBody;
+    param.input_argument = &body;
+    param.image_mem_addr = image.data();
+    param.image_mem_size = static_cast<std::uint32_t>(image.size());
+    param.alpha_value = 0x77;
+    Require(scePngDecDecodeWithInputControl(decoder.handle, &param, &info) == (IMAGE_WIDTH << 16 | IMAGE_HEIGHT));
+    Require(header.calls == calls && body.offset == png.size());
+    Require(image == expectedImage);
+}
+
+void CheckRefillRetry(const std::vector<std::uint8_t>& png, const std::vector<std::uint8_t>& expectedImage) {
+    TestDecoder decoder(IMAGE_WIDTH);
+    Source source{&png, 0, 1};
+    PngDecInputControlParam param{};
+    param.input = &ReadChunk;
+    param.input_argument = &source;
+    param.operation = 0x10;
+    PngDecImageInfo info{};
+    Require(scePngDecDecodeWithInputControl(decoder.handle, &param, &info) == 0);
+
+    source.errorAt = static_cast<std::int32_t>(source.offset + 5);
+    std::vector<std::uint8_t> image(expectedImage.size(), 0xCC);
+    param.operation = 0x20;
+    param.image_mem_addr = image.data();
+    param.image_mem_size = static_cast<std::uint32_t>(image.size());
+    param.alpha_value = 0x77;
+    Require(scePngDecDecodeWithInputControl(decoder.handle, &param, &info) == -123);
+    Require(std::all_of(image.begin(), image.end(), [](auto byte) { return byte == 0xCC; }));
+
+    source.errorAt = -1;
+    Require(scePngDecDecodeWithInputControl(decoder.handle, &param, &info) == (IMAGE_WIDTH << 16 | IMAGE_HEIGHT));
+    Require(image == expectedImage);
+}
+
 void CheckIncompleteBoundary(const std::vector<std::uint8_t>& png, bool callbackError) {
     const std::vector<std::uint8_t> truncated(png.begin(), png.end() - 1);
     TestDecoder decoder(2);
@@ -514,6 +569,27 @@ void CheckStreamHeaderValidation(const std::vector<std::uint8_t>& rgbPng, const 
     Require(parseWith(2, hugePalette, 7, info, source) == invalidData);
     Require(source.offset <= 128);
 
+    struct InvalidPalette {
+        std::uint8_t colorType;
+        std::uint8_t length;
+    };
+    constexpr InvalidPalette invalidPalettes[] = {{0, 3}, {2, 4}, {3, 0}, {4, 3}, {6, 4}};
+    for (const auto [colorType, length] : invalidPalettes) {
+        std::vector<std::uint8_t> header(rgbPng.begin(), rgbPng.begin() + 8);
+        std::vector<std::uint8_t> fields(rgbPng.begin() + 16, rgbPng.begin() + 29);
+        fields[9] = colorType;
+        AppendTestChunk(header, "IHDR", fields);
+        header.insert(header.end(), {0, 0, 0, length, 'P', 'L', 'T', 'E'});
+        TestDecoder decoder(IMAGE_WIDTH);
+        Source input{&header, 0, header.size(), static_cast<std::int32_t>(header.size())};
+        PngDecInputControlParam param{};
+        param.operation = 0x10;
+        param.input = &ReadChunk;
+        param.input_argument = &input;
+        Require(scePngDecDecodeWithInputControl(decoder.handle, &param, &info) == invalidData);
+        Require(input.calls == 1);
+    }
+
     std::vector<std::uint8_t> badPaletteCrc = palette;
     badPaletteCrc[56] ^= 1u;
     badPaletteCrc.insert(badPaletteCrc.end(), 4096, 0);
@@ -681,6 +757,8 @@ int main() {
     Require(expectedInfo.color_space == 3 && expectedInfo.bit_depth == 8 && expectedInfo.image_flag == 0);
 
     CheckHeaderBeforePayload(png, expectedImage);
+    CheckDecodeSource(png, expectedImage);
+    CheckRefillRetry(png, expectedImage);
     CheckGuestMemory(png, expectedImage);
     CheckShortIdat();
     CheckUnreadableChunk(png);

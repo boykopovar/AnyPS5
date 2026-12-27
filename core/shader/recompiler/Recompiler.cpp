@@ -688,8 +688,8 @@ struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     // title issues every frame (0x1048947300 at the intro video). APS5_NO_FAILURE_MEMO=1 rebuilds.
     std::exception_ptr planFailure;
     std::unique_ptr<IrProgram> program;
-    std::uint8_t compressedMrtMask = 0;
-    bool compressedMrtKnown = false;
+    std::uint16_t mrtExportMask = 0;
+    bool mrtExportMaskKnown = false;
     std::vector<std::shared_ptr<const CompiledVariant>> variants;
     std::vector<EmissionFailure> emissionFailures;
     std::unique_ptr<ResultMemoTable> memo;
@@ -778,6 +778,17 @@ struct ResourcePlanState {
 ResourcePlanState& resourcePlans() {
     static ResourcePlanState state;
     return state;
+}
+
+bool declaresSpecialization(std::span<const std::uint32_t> words, bool (*selected)(std::uint32_t)) {
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = SpirvInstructions::InstructionWordCount(words, cursor);
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if (op == spv::OpFunction) break;
+        if (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationSpecId && selected(words[cursor + 3u])) return true;
+        cursor += count;
+    }
+    return false;
 }
 
 std::atomic<std::uint64_t>& resourcePlanBudgetBytes() {
@@ -1062,6 +1073,11 @@ void prepareInterface(const RecompileRequest& request, IrProgram& program) {
     }
 }
 
+bool incoherentReadOnlyLoads() {
+    static const bool enabled = std::getenv("APS5_INCOHERENT_READ_ONLY_LOADS") != nullptr;
+    return enabled;
+}
+
 CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program) {
     const auto inputInfo = RequestInputInfo(request);
     constexpr BindingAllocator bindingAllocator;
@@ -1273,6 +1289,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
         }
     }
 
+    if (incoherentReadOnlyLoads()) result.spirv = UseIncoherentReadOnlyLoads(result.spirv.Words());
     const bool embedded = !result.vertexInputs.empty() && inputInfo.vertex != nullptr && inputInfo.vertex->fetchEmbedded;
     if (embedded) PrepareVertexInputSpecialization(result);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
@@ -1401,9 +1418,9 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
                 cursor += count;
                 continue;
             }
-            if (PipelineSpecialization::IsAtomicLockTable(words[cursor + 3u])) {
-                if (supplied.contains(words[cursor + 3u])) throw std::runtime_error("the atomic lock table is supplied with the pipeline, not prepared");
-                if (!retained.insert(words[cursor + 1u]).second) throw std::runtime_error("duplicate atomic lock table specialization");
+            if (PipelineSpecialization::IsPipelineAddress(words[cursor + 3u])) {
+                if (supplied.contains(words[cursor + 3u])) throw std::runtime_error("the atomic lock table and the sample counter are supplied with the pipeline, not prepared");
+                if (!retained.insert(words[cursor + 1u]).second) throw std::runtime_error("duplicate pipeline address specialization");
                 cursor += count;
                 continue;
             }
@@ -1444,6 +1461,7 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
         cursor += count;
     }
     materialized = SpecializeFragmentOutputs(SpecializeSpirv(materialized), constants, specializedIds);
+    if (incoherentReadOnlyLoads()) materialized = UseIncoherentReadOnlyLoads(materialized);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
     materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, true, retained.empty(), true);
 #endif
@@ -1633,7 +1651,7 @@ SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, 
         if (op == spv::OpDecorate && count == 4u && materialized[cursor + 2u] == spv::DecorationDescriptorSet && (materialized[cursor + 3u] == PixelFunctionLdsDescriptorSet || materialized[cursor + 3u] == MeshWindowDescriptorSet || materialized[cursor + 3u] == BindlessImageAbi::HeapDescriptorSet || (compute && materialized[cursor + 3u] == WorkgroupMemoryDescriptorSet))) ldsBuffers.insert(materialized[cursor + 1u]);
         if (op == spv::OpDecorate && count == 4u && materialized[cursor + 2u] == spv::DecorationSpecId) {
             const auto id = materialized[cursor + 3u];
-            if (!PipelineSpecialization::IsDispatchSupplied(id) && !PipelineSpecialization::IsAtomicLockTable(id)) module->specialization.push_back({id, supplied.at(id)});
+            if (!PipelineSpecialization::IsDispatchSupplied(id) && !PipelineSpecialization::IsPipelineAddress(id)) module->specialization.push_back({id, supplied.at(id)});
         }
         if (op == spv::OpVariable && count >= 4u && !ldsBuffers.contains(materialized[cursor + 2u])) {
             if (const auto found = bindingNumbers.find(materialized[cursor + 2u]); found != bindingNumbers.end()) module->bindings.push_back(found->second);
@@ -1847,7 +1865,7 @@ std::string SpecializationConstantName(std::uint32_t id) {
         {StorePages, "store-pages", true}, {DepthRemapBase, "depth-remap", false}, {WorkgroupOffsetBase, "workgroup-offset", false}, {AtomicLockTableBase, "atomic-lock-table", false}, {HeapCountBase, "heap-count", false},
         {MipCountBase, "mip-count", false}, {StoreQuantizeBase, "store-quantize", false}, {DescriptorIndexBase, "descriptor-index", false}, {CompareBase, "compare", false},
         {UnnormalizedBaseLevelBase, "unnormalized-base-level", false}, {MinLodBase, "min-lod", false}, {GatherLodBase, "gather-lod", false}, {GatherImageMinLodBase, "gather-image-min-lod", false},
-        {FmaskFormatBase, "fmask-format", false}, {VolumeGatherBase, "volume-gather", false}, {GatherImageShapeBase, "gather-image-shape", false}, {StorageReadBase, "storage-read", false}, {GatherBorderBase, "gather-border", false},
+        {FmaskFormatBase, "fmask-format", false}, {VolumeGatherBase, "volume-gather", false}, {GatherImageShapeBase, "gather-image-shape", false}, {StorageReadBase, "storage-read", false}, {ScaleUnnormalizedBase, "scale-unnormalized", false}, {VolumeFilterBase, "volume-filter", false}, {GatherBorderBase, "gather-border", false},
         {FoldOffsetBase, "fold-offset", false}, {MirrorUnnormalizedBase, "mirror-unnormalized", false}, {SamplerLodBiasBase, "sampler-lod-bias", false}, {GatherLodBiasBase, "gather-lod-bias", false},
         {HalfBorderUnnormalizedBase, "half-border-unnormalized", false}, {PackedStoreSwizzleModeBase, "packed-store-swizzle-mode", false}, {ImageComponentBase, "image-component", false}, {NormalizedImageBase, "normalized-image", false}, {D16TowardZeroBase, "d16-toward-zero", false},
         {CompareReferenceFormatBase, "compare-reference-format", false}};
@@ -2222,6 +2240,9 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     if (variant.atomicLockTable.value_or(false) || (!variant.atomicLockTable.has_value() && DeclaresAtomicLockTable(artifact.spirv.Words()))) {
         for (std::uint32_t word = 0; word < PipelineSpecialization::AtomicLockTableWords; ++word) result.specialization.push_back({PipelineSpecialization::AtomicLockTableBase + word, 0u});
     }
+    if (request.shader.stage == ShaderStage::Fragment && request.context.pixel && !request.context.pixel->targetMerges.empty() && declaresSpecialization(artifact.spirv.Words(), PipelineSpecialization::IsSampleCounter)) {
+        for (std::uint32_t word = 0; word < PipelineSpecialization::SampleCounterWords; ++word) result.specialization.push_back({PipelineSpecialization::SampleCounterBase + word, 0u});
+    }
     if (!artifact.stencilReferences.empty()) {
         if (artifact.stencilReferenceDword * sizeof(std::uint32_t) != result.pushConstants.size() || result.pushConstants.size() + sizeof(std::uint32_t) > request.layout.pushConstantSizeBytes) throw std::runtime_error("stencil replay push constant lies outside the stage range");
         result.pushConstants.resize(result.pushConstants.size() + sizeof(std::uint32_t));
@@ -2384,12 +2405,12 @@ auto CountedCompile(Compile&& compile) {
     }
 }
 
-unsigned compressedMrtMask(SourceEntry& source, const RecompileRequest& request) {
-    if (source.compressedMrtKnown) return source.compressedMrtMask;
+unsigned mrtExportMask(SourceEntry& source, const RecompileRequest& request) {
+    if (source.mrtExportMaskKnown) return source.mrtExportMask;
     const auto derive = [](const IrProgram& program) {
         unsigned mask = 0;
         for (const auto& exp : program.Metadata().exportInfo) {
-            if (exp.kind == ExportTargetKind::Mrt && exp.compr && exp.index < 8u) mask |= 1u << exp.index;
+            if (exp.kind == ExportTargetKind::Mrt && exp.en != 0u && exp.index < 8u) mask |= 1u << (exp.index + (exp.compr ? 0u : 8u));
         }
         return mask;
     };
@@ -2400,32 +2421,33 @@ unsigned compressedMrtMask(SourceEntry& source, const RecompileRequest& request)
         const auto program = PrepareResourceProgram(request);
         mask = derive(program);
     }
-    source.compressedMrtMask = static_cast<std::uint8_t>(mask);
-    source.compressedMrtKnown = true;
+    source.mrtExportMask = static_cast<std::uint16_t>(mask);
+    source.mrtExportMaskKnown = true;
     return mask;
 }
 
-void validateCompressedSIntExports(SourceEntry& source, const RecompileRequest& request) {
+void validateSIntExports(SourceEntry& source, const RecompileRequest& request) {
     if (!request.context.pixel) return;
     const auto& packings = request.context.pixel->targetExportPacking;
     if (std::ranges::none_of(packings, [](ColorExportPacking packing) { return packing == ColorExportPacking::Sint; })) return;
-    const auto mask = compressedMrtMask(source, request);
+    const auto mask = mrtExportMask(source, request);
     for (std::uint32_t i = 0; i < packings.size(); ++i) {
-        if (((mask >> i) & 1u) != 0u && packings[i] == ColorExportPacking::Sint) {
-            throw std::runtime_error("ShaderRecompiler: a compressed export into a signed integer color target is unsupported");
+        const auto wrong = request.context.pixel->targetOutputMode[i] == 8u ? mask >> 8u : mask;
+        if (((wrong >> i) & 1u) != 0u && packings[i] == ColorExportPacking::Sint) {
+            throw std::runtime_error("ShaderRecompiler: a signed integer color target takes a compressed SINT16_ABGR export or a raw 32-bit one");
         }
     }
 }
 
-void validateCompressedSIntExportsUnlocked(SourceEntry& source, const RecompileRequest& request) {
+void validateSIntExportsUnlocked(SourceEntry& source, const RecompileRequest& request) {
     if (!request.context.pixel) return;
     const auto& packings = request.context.pixel->targetExportPacking;
     if (std::ranges::none_of(packings, [](ColorExportPacking packing) { return packing == ColorExportPacking::Sint; })) return;
     std::lock_guard lock(source.mutex);
-    validateCompressedSIntExports(source, request);
+    validateSIntExports(source, request);
 }
 
-bool validateCompressedSIntExportsIfMemoized(SourceEntry& source, const RecompileRequest& request, bool* contended) {
+bool validateSIntExportsIfMemoized(SourceEntry& source, const RecompileRequest& request, bool* contended) {
     if (!request.context.pixel) return true;
     const auto& packings = request.context.pixel->targetExportPacking;
     if (std::ranges::none_of(packings, [](ColorExportPacking packing) { return packing == ColorExportPacking::Sint; })) return true;
@@ -2434,12 +2456,12 @@ bool validateCompressedSIntExportsIfMemoized(SourceEntry& source, const Recompil
         if (contended != nullptr) *contended = true;
         return false;
     }
-    validateCompressedSIntExports(source, request);
+    validateSIntExports(source, request);
     return true;
 }
 
 std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source, const RecompileRequest& request, bool& cacheHit, ShaderPreparationContext* preparation = nullptr) {
-    validateCompressedSIntExports(source, request);
+    validateSIntExports(source, request);
     if (source.nanSpeculated) MarkNanSpeculationApplied(request.shader.codeAddress);
     for (const auto& candidate : source.variants) {
         if (sameLayout(candidate->layout, request.layout)) {
@@ -3522,7 +3544,7 @@ std::shared_ptr<const RecompileResult> PreparedShaderInvocation::Materialize(con
     const ScopedGcnGuestShadersOverride gcnOverride(handle->gcnGuestShaders);
     if (capture.bindlessBorderSource.value_or(capture.source) != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
     if (capture.bindlessBorderSource) return Recompile(request, capture);
-    validateCompressedSIntExportsUnlocked(*handle->source, request);
+    validateSIntExportsUnlocked(*handle->source, request);
     requireCaptureLowering(request, capture);
     if (request.useCache && ResultMemo()) return materializePreparedMemoized(*handle->source, handle->artifact, request, capture.snapshot, true, nullptr);
     auto result = std::make_shared<RecompileResult>(materializeResult(*handle->artifact, request, capture.snapshot));
@@ -3536,7 +3558,7 @@ std::shared_ptr<const RecompileResult> PreparedShaderInvocation::MaterializeIfMe
     if (capture.bindlessBorderSource) return nullptr;
     requireCaptureLowering(request, capture);
     if (!request.useCache || !ResultMemo()) return nullptr;
-    if (!validateCompressedSIntExportsIfMemoized(*handle->source, request, contended)) return nullptr;
+    if (!validateSIntExportsIfMemoized(*handle->source, request, contended)) return nullptr;
     return materializePreparedMemoized(*handle->source, handle->artifact, request, capture.snapshot, true, nullptr, true, contended);
 }
 
@@ -3566,7 +3588,7 @@ std::shared_ptr<const RecompileResult> RegistrationResult(const RecompileRequest
     if (!request.target.registrationModules || !handle.artifact->artifact.registrationModule) return nullptr;
     const auto& info = handle.artifact->info.info;
     if (std::ranges::any_of(info.buffers, [](const BufferResource& buffer) { return buffer.descriptorFormatted; }) || std::ranges::any_of(info.samplers, [](const SamplerResource& sampler) { return FoldsTexelOffsets(sampler) || (sampler.uses & SamplerUseGatherLod) != 0u; })) return nullptr;
-    validateCompressedSIntExportsUnlocked(*handle.source, request);
+    validateSIntExportsUnlocked(*handle.source, request);
     ResourceSnapshot snapshot;
     snapshot.buffers.assign(info.buffers.size(), {{}, 4u});
     snapshot.images.assign(info.images.size(), {{}, 8u});
@@ -3582,7 +3604,7 @@ std::shared_ptr<const RecompileResult> MaterializeShader(const RecompileRequest&
     if (!MatchesPreparedShader(request, handle)) throw std::runtime_error("ShaderRecompiler: prepared artifact does not match the static ABI");
     if (capture.bindlessBorderSource.value_or(capture.source) != handle.source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
     if (capture.bindlessBorderSource) return Recompile(request, capture);
-    validateCompressedSIntExportsUnlocked(*handle.source, request);
+    validateSIntExportsUnlocked(*handle.source, request);
     requireCaptureLowering(request, capture);
     if (request.useCache && ResultMemo()) return materializePreparedMemoized(*handle.source, handle.artifact, request, capture.snapshot, true, nullptr);
     auto result = std::make_shared<RecompileResult>(materializeResult(*handle.artifact, request, capture.snapshot));
