@@ -895,6 +895,35 @@ class SymbolizeSamplesTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), "")
         self.assertEqual(out.read_bytes(), b"previous profile")
 
+    def test_since_rejects_single_thread_and_process_thread_address_snapshots(self):
+        single = self.root / "single.txt"
+        process = self.root / "process.txt"
+        single.write_text("# 10 samples\nworker.dll 0x1010 10 10\n", encoding="utf-8")
+        process.write_text("thread 1 samples 6\nworker.dll 0x1010 6 6\n"
+                           "thread 2 samples 7\nworker.dll 0x1010 7 7\n", encoding="utf-8")
+        for source, baseline in ((process, single), (single, process)):
+            with self.subTest(source=source.name):
+                result = subprocess.run([sys.executable, symbolize_samples.__file__, str(source),
+                                         "--since", str(baseline), "--libs", str(self.libs), "--json"],
+                                        capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(single.name, result.stderr)
+                self.assertIn(process.name, result.stderr)
+                self.assertIn("different data formats", result.stderr)
+
+        earlier = self.root / "single-earlier.txt"
+        later = self.root / "single-later.txt"
+        earlier.write_text("# 10 samples\nworker.dll 0x1010 10 10\n", encoding="utf-8")
+        later.write_text("# 13 samples\nworker.dll 0x1010 13 13\n", encoding="utf-8")
+        result = subprocess.run([sys.executable, symbolize_samples.__file__, str(later),
+                                 "--since", str(earlier), "--libs", str(self.libs), "--json"],
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["samples"], 3)
+        self.assertEqual(report["self"][0]["count"], 3)
+
     def test_a_symbol_does_not_reach_into_a_later_code_section(self):
         build_pe(self.libs / "two.prx", second_code=True)
         module = symbolize_samples.PeModule(self.libs / "two.prx")
