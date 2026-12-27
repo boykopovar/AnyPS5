@@ -14,6 +14,7 @@
 #include "prx/libkernel/File/include/WindowsSymbolicLink.hpp"
 #include "prx/libc/include/WindowsDescriptor.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
+#include "prx/libc/include/GuestFileName.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include <io.h>
 #include <sys/stat.h>
@@ -118,7 +119,7 @@ static int DoLstat(const std::filesystem::path& p, NativeStat* st) {
         return 0;
     }
     st->st_mode = SymbolicLinkMode;
-    st->st_size = static_cast<__int64>(target.size());
+    st->st_size = static_cast<__int64>(GuestFileName::FromHost(target).size());
     st->isSymbolicLink = true;
     return 0;
 }

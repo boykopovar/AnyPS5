@@ -272,6 +272,20 @@ int APS5_VABI SSL_set_alpn_protos_nid_postfix(LibreSsl3Ssl* ssl, const std::uint
     return ReplaceAlpnList(&ssl->alpnClientProtoList, &ssl->alpnClientProtoListLength, protos, protosLength, __func__);
 }
 
+int APS5_VABI SSL_CTX_set_alpn_protos_nid_disambig1_nid_postfix(LibreSsl3SslCtx* context, const std::uint8_t* protos, std::uint32_t protosLength) {
+    if (!context)
+        GuestFault_nid_no_patch(__func__);
+    if (!protos)
+        protosLength = 0;
+    if (protosLength > 0 && !ValidGuestAlpnList(protos, protosLength, __func__))
+        return 1;
+    if (ParentContext(context, __func__)) {
+        auto* const internal = ReadField(reinterpret_cast<const LibreSslCtx*>(context), &LibreSslCtx::internal, __func__);
+        return ReplaceAlpnList(&internal->alpnClientProtoList, &internal->alpnClientProtoListLen, protos, protosLength, __func__);
+    }
+    return ReplaceAlpnList(&context->alpnClientProtoList, &context->alpnClientProtoListLength, protos, protosLength, __func__);
+}
+
 int APS5_VABI SSL_is_quic_nid_postfix(const LibreSsl3Ssl* ssl) {
     if (!ssl)
         throw std::invalid_argument("SSL_is_quic requires an SSL");

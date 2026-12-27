@@ -85,6 +85,7 @@ struct Submission {
 
     std::uint64_t received = 0;
     std::vector<std::uint64_t> labelWrites;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> storedRanges;
     std::set<std::size_t> heldAtSubmit;
     std::chrono::steady_clock::time_point receivedAt{};
     std::chrono::steady_clock::time_point copiedAt{};
@@ -112,6 +113,12 @@ struct Submission {
         std::shared_ptr<const std::vector<std::uint32_t>> source{};
     };
     std::vector<IndirectSegment> indirectSegments;
+    const std::uint32_t* root = nullptr;
+    std::size_t rootWords = 0;
+    std::uint64_t rootCopiedAt = 0;
+    bool rootCopiedUnderWrite = false;
+    bool rootUnread = false;
+    PreparedWaits rootWaits;
     std::size_t loweredPackets = 0;
 };
 

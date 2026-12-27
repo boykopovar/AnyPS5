@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 
 #include "SDL_keyboard.h"
 #include "SDL_filesystem.h"
@@ -425,12 +426,22 @@ std::filesystem::path defaultConfigPath() {
     return "anyps5-input.ini";
 }
 
+std::pair<std::size_t, std::string> controllerRemapSource(std::string_view text, std::string_view source, std::size_t lineNumber) {
+    const auto separator = text.find(':');
+    if (separator == std::string_view::npos) return {0, std::string(trim(text))};
+    const auto player = upper(trim(text.substr(0, separator)));
+    if (player.size() != 2 || player.front() != 'P' || player.back() < '1' || player.back() > '0' + PAD_MAX_CONTROLLERS) {
+        invalidLine(source, lineNumber, "controller slot must be P1, P2, P3 or P4");
+    }
+    return {static_cast<std::size_t>(player.back() - '0'), std::string(trim(text.substr(separator + 1)))};
+}
+
 void applyInputStream(Pad::InputConfiguration& configuration, std::istream& file, std::string_view source) {
     auto& bindings = configuration.bindings;
     std::unordered_set<std::string> overriddenActions;
     std::array<bool, settingNames.size()> configuredSettings{};
-    std::array<bool, SDL_CONTROLLER_BUTTON_MAX> configuredControllerButtons{};
-    std::array<bool, SDL_CONTROLLER_AXIS_MAX> configuredControllerAxes{};
+    std::array<std::array<bool, SDL_CONTROLLER_BUTTON_MAX>, PAD_MAX_CONTROLLERS + 1> configuredControllerButtons{};
+    std::array<std::array<bool, SDL_CONTROLLER_AXIS_MAX>, PAD_MAX_CONTROLLERS + 1> configuredControllerAxes{};
     bool configuredToggleActions = false;
     std::string line;
     std::size_t lineNumber = 0;
@@ -447,27 +458,31 @@ void applyInputStream(Pad::InputConfiguration& configuration, std::istream& file
         const auto value = trim(content.substr(separator + 1));
         const auto colon = actionName.find(':');
         if (colon != std::string_view::npos && upper(trim(actionName.substr(0, colon))) == "SDLBUTTON") {
-            const std::string name(trim(actionName.substr(colon + 1)));
+            const auto [player, name] = controllerRemapSource(actionName.substr(colon + 1), source, lineNumber);
             const auto button = SDL_GameControllerGetButtonFromString(name.c_str());
             if (button == SDL_CONTROLLER_BUTTON_INVALID) invalidLine(source, lineNumber, "unknown SDL controller button '" + name + "'");
             const auto index = static_cast<std::size_t>(button);
-            if (configuredControllerButtons[index]) invalidLine(source, lineNumber, "SDL controller button '" + name + "' is set more than once");
+            auto& configured = configuredControllerButtons[player][index];
+            if (configured) invalidLine(source, lineNumber, "SDL controller button '" + name + "' is set more than once");
             try {
-                configuration.controllerButtons[index] = upper(value) == "NONE" ? Pad::PadButton::None : parsePadButton(value);
+                auto& buttons = player == 0 ? configuration.controllerButtons : configuration.controllerSlots[player - 1].buttons;
+                buttons[index] = upper(value) == "NONE" ? Pad::PadButton::None : parsePadButton(value);
             } catch (const std::runtime_error& error) {
                 invalidLine(source, lineNumber, error.what());
             }
-            configuredControllerButtons[index] = true;
+            configured = true;
             continue;
         }
         if (colon != std::string_view::npos && upper(trim(actionName.substr(0, colon))) == "SDLAXIS") {
-            const std::string name(trim(actionName.substr(colon + 1)));
+            const auto [player, name] = controllerRemapSource(actionName.substr(colon + 1), source, lineNumber);
             try {
                 const auto axis = parseControllerAxis(name);
                 const auto index = static_cast<std::size_t>(axis);
-                if (configuredControllerAxes[index]) throw std::runtime_error("SDL controller axis '" + name + "' is set more than once");
-                configuration.controllerAxes[index] = parseControllerAxisTarget(axis, value);
-                configuredControllerAxes[index] = true;
+                auto& configured = configuredControllerAxes[player][index];
+                if (configured) throw std::runtime_error("SDL controller axis '" + name + "' is set more than once");
+                auto& axes = player == 0 ? configuration.controllerAxes : configuration.controllerSlots[player - 1].axes;
+                axes[index] = parseControllerAxisTarget(axis, value);
+                configured = true;
             } catch (const std::runtime_error& error) {
                 invalidLine(source, lineNumber, error.what());
             }
