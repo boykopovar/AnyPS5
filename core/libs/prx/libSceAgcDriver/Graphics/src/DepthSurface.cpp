@@ -1050,6 +1050,7 @@ bool StencilShadowCopyWorks(const Context& context, VkFormat format, std::uint32
 class DepthSurface;
 std::pair<std::uint64_t, std::uint64_t> staleStencilRange(const DepthSurface& surface);
 void noteStalePlane(std::uint64_t begin, std::uint64_t end);
+bool mirrorable(const DepthTarget& target);
 void retireStencil(DepthSurface& surface);
 std::uint64_t nextPlaneSerial();
 void noteDepthProducer();
@@ -1622,6 +1623,21 @@ public:
         if (guestSnapshot != source.guestSnapshot) DropMirror();
         guestSnapshot = source.guestSnapshot;
         unitGeneration = source.unitGeneration;
+    }
+
+    void TakeStaleUnitsFrom(DepthSurface& source) {
+        if (!source.AnyStale()) return;
+        SizeUnits(source.planeBytes);
+        const bool raised = staleCount != staleUnits.size();
+        for (std::size_t unit = 0; unit < staleUnits.size(); ++unit) {
+            if (unit >= source.staleUnits.size() || !source.staleUnits[unit]) continue;
+            if (!staleUnits[unit]) ++staleCount;
+            staleUnits[unit] = true;
+            unitDrawn[unit] = std::max(unitDrawn[unit], source.unitDrawn[unit]);
+        }
+        depthMark = std::max(depthMark, source.depthMark);
+        source.ClearStale();
+        if (raised) noteDepthProducer();
     }
 
     void CopyAspectFrom(const DepthSurface& source, VkImageAspectFlagBits aspect) {
@@ -3980,6 +3996,7 @@ void takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
             surface.stencilGeneration = owner->stencilGeneration;
         }
     }
+    if (compatible && aspect == VK_IMAGE_ASPECT_DEPTH_BIT && mirrorable(surface.target) && mirrorable(owner->target)) surface.TakeStaleUnitsFrom(*owner);
     if (compatible && aspect == VK_IMAGE_ASPECT_STENCIL_BIT && surface.StencilMirrorable() && owner->stencilStale) {
         surface.MarkStencilStale();
         retireStencil(*owner);
