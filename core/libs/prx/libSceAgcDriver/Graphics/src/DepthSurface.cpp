@@ -4395,6 +4395,42 @@ std::map<std::uint64_t, HtileRead>& htileReads() {
     return *reads;
 }
 
+std::map<std::uint64_t, std::uint64_t>& depthOnlyExpandedRanges() {
+    static auto* ranges = new std::map<std::uint64_t, std::uint64_t>();
+    return *ranges;
+}
+
+void cutDepthOnlyExpanded(std::uint64_t address, std::uint64_t end) {
+    auto& ranges = depthOnlyExpandedRanges();
+    auto range = ranges.upper_bound(address);
+    if (range != ranges.begin()) --range;
+    while (range != ranges.end() && range->first < end) {
+        const auto [first, last] = *range;
+        if (last <= address) {
+            ++range;
+            continue;
+        }
+        range = ranges.erase(range);
+        if (first < address) ranges.emplace(first, address);
+        if (end < last) ranges.emplace(end, last);
+    }
+}
+
+void noteHtileRead(std::uint64_t address, const HtileRead& read) {
+    auto end = address + read.bytes;
+    cutDepthOnlyExpanded(address, end);
+    htileReads()[address] = read;
+    if (!read.depthOnlyExpanded || read.bytes == 0u) return;
+    auto& ranges = depthOnlyExpandedRanges();
+    auto next = ranges.lower_bound(address);
+    if (next != ranges.end() && next->first == end) {
+        end = next->second;
+        next = ranges.erase(next);
+    }
+    if (next != ranges.begin() && std::prev(next)->second == address) std::prev(next)->second = end;
+    else ranges.emplace(address, end);
+}
+
 using UntrackedHtileStamp = std::array<std::uint64_t, 5>;
 
 struct UntrackedHtileScan {
@@ -4430,6 +4466,7 @@ void forgetOverlapping(Memo& memo, std::uint64_t address, std::size_t bytes) {
 void forgetHtileReads(std::uint64_t address, std::size_t bytes) {
     std::lock_guard lock(htileReadsMutex());
     forgetOverlapping(htileReads(), address, bytes);
+    cutDepthOnlyExpanded(address, address + bytes);
     forgetOverlapping(untrackedHtileScans(), address, bytes);
 }
 
@@ -4948,11 +4985,7 @@ bool forgetCopiesWithoutClears(std::uint64_t address, std::size_t bytes, bool de
             return std::ranges::any_of(words.subspan(from, static_cast<std::size_t>((last - begin + 3u) / 4u) - from), [](std::uint32_t word) { return HtileFillClears(word, true) != 0u; });
         });
     }
-    if (expanded) {
-        replaced = {{address, end}};
-        std::lock_guard lock(htileReadsMutex());
-        std::erase_if(htileReads(), [&](const auto& read) { return address < read.first && read.first + read.second.bytes <= end; });
-    }
+    if (expanded) replaced = {{address, end}};
     std::lock_guard lock(copyDestinationsMutex());
     for (const auto& [first, last] : replaced) endLockedCopies(first, last, notAfter);
     return expanded;
@@ -4960,10 +4993,14 @@ bool forgetCopiesWithoutClears(std::uint64_t address, std::size_t bytes, bool de
 
 bool readAsDepthOnlyExpanded(std::uint64_t address, std::size_t bytes) {
     std::lock_guard lock(htileReadsMutex());
-    auto found = htileReads().upper_bound(address);
-    if (found == htileReads().begin()) return false;
-    --found;
-    return address + bytes <= found->first + found->second.bytes && found->second.depthOnlyExpanded;
+    const auto found = htileReads().find(address);
+    return found != htileReads().end() && found->second.bytes == bytes && found->second.depthOnlyExpanded;
+}
+
+bool insideDepthOnlyExpanded(std::uint64_t address, std::size_t bytes) {
+    std::lock_guard lock(htileReadsMutex());
+    const auto after = depthOnlyExpandedRanges().upper_bound(address);
+    return after != depthOnlyExpandedRanges().begin() && address + bytes <= std::prev(after)->second;
 }
 
 VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarget& target) {
@@ -4986,7 +5023,8 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
             if (scanned != untrackedHtileScans().end() && scanned->second.bytes == bytes && scanned->second.stencil == target.htileStencil && scanned->second.stamp == *untracked) return 0;
         }
     }
-    const bool depthOnlyExpanded = readAsDepthOnlyExpanded(target.htileAddress, bytes);
+    const bool readExpanded = readAsDepthOnlyExpanded(target.htileAddress, bytes);
+    bool depthOnlyExpanded = readExpanded || (!pending && insideDepthOnlyExpanded(target.htileAddress, bytes));
     const auto clears = [&](std::uint32_t word) { return depthOnlyExpanded && word == DepthOnlyExpandedHtile ? 0u : HtileFillClears(word, target.htileStencil); };
     static const bool pendingFills = std::getenv("APS5_NO_PENDING_HTILE_FILLS") == nullptr;
     if (pending && pendingFills) {
@@ -4996,20 +5034,20 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
             const VkImageAspectFlags cleared = (VK_IMAGE_ASPECT_DEPTH_BIT | (target.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u)) & clears(*landed);
             if (cleared == 0) {
                 std::lock_guard lock(htileReadsMutex());
-                htileReads()[target.htileAddress] = {bytes, collected, target.htileStencil || *landed == DepthOnlyExpandedHtile, *landed == DepthOnlyExpandedHtile};
+                noteHtileRead(target.htileAddress, {bytes, collected, target.htileStencil || *landed == DepthOnlyExpandedHtile, *landed == DepthOnlyExpandedHtile});
                 return 0;
             }
             if (storeHtileOnGpu(context, *recorder, target.htileAddress, bytes, expandedHtileWord(*landed, target.htileStencil, cleared, target.htileVrsEncoding == 1u))) {
                 const auto generation = GuestMemory::CollectWrites(target.htileAddress, bytes);
                 std::lock_guard lock(htileReadsMutex());
-                htileReads()[target.htileAddress] = {bytes, generation, true, !target.htileStencil};
+                noteHtileRead(target.htileAddress, {bytes, generation, true, !target.htileStencil});
                 return cleared;
             }
         } else if (const auto known = htileAfterMaskClear(*recorder, target, bytes, &fromHiZPatch); known.has_value() && storeHtileOnGpu(context, *recorder, target.htileAddress, bytes, known->second)) {
             if (fromHiZPatch) hiZPatchCounters().taken.fetch_add(1u, std::memory_order_relaxed);
             const auto generation = GuestMemory::CollectWrites(target.htileAddress, bytes);
             std::lock_guard lock(htileReadsMutex());
-            htileReads()[target.htileAddress] = {bytes, generation, true, !target.htileStencil};
+            noteHtileRead(target.htileAddress, {bytes, generation, true, !target.htileStencil});
             return known->first;
         } else if (htileKeptByHiZPatch(*recorder, target, bytes)) {
             hiZPatchCounters().taken.fetch_add(1u, std::memory_order_relaxed);
@@ -5021,6 +5059,7 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
     }
     std::vector<std::uint32_t> words(copied ? 0u : bytes / 4u);
     if (!copied) GuestMemory::Read(target.htileAddress, std::as_writable_bytes(std::span(words)), 4);
+    if (!readExpanded && depthOnlyExpanded) depthOnlyExpanded = std::ranges::all_of(words, [](std::uint32_t word) { return word == DepthOnlyExpandedHtile; });
     VkImageAspectFlags cleared = copied ? 0u : VK_IMAGE_ASPECT_DEPTH_BIT | (target.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
     for (const auto word : words) cleared &= clears(word);
     auto generation = collected;
@@ -5031,7 +5070,7 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
     }
     const bool expanded = copied ? forgetCopiesWithoutClears(target.htileAddress, bytes, depthOnlyExpanded || !target.htileStencil, copiesBefore) : std::ranges::all_of(words, [](std::uint32_t word) { return word == DepthOnlyExpandedHtile; });
     std::lock_guard lock(htileReadsMutex());
-    htileReads()[target.htileAddress] = {bytes, generation, target.htileStencil || cleared != 0 || expanded, expanded};
+    noteHtileRead(target.htileAddress, {bytes, generation, target.htileStencil || cleared != 0 || expanded, expanded});
     if (cleared == 0 && untracked) untrackedHtileScans()[target.htileAddress] = {bytes, target.htileStencil, *untracked};
     else untrackedHtileScans().erase(target.htileAddress);
     return cleared;
