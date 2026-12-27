@@ -2,6 +2,7 @@
 #include "prx/libSceNKWebKit/src/ColorAbi.hpp"
 #include "prx/libSceNKWebKit/src/FilterOperationAbi.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/tests/FreedMemory.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <array>
@@ -53,6 +54,7 @@ static TFunction Slot(const Filter* filter, std::size_t slot) {
 }
 
 static Filter* Clone(const Filter* filter) {
+    FillFreedMemory();
     return Slot<FilterRef (APS5_VABI*)(const Filter*)>(filter, 2)(filter).Leak();
 }
 
@@ -61,6 +63,7 @@ static bool IsEqual(const Filter* filter, const Filter* other) {
 }
 
 static Filter* Blend(Filter* filter, const Filter* from, const BlendingContext& context, bool blendToPassthrough) {
+    FillFreedMemory();
     return Slot<FilterRef (APS5_VABI*)(Filter*, const Filter*, const BlendingContext&, bool)>(filter, 4)(filter, from, context, blendToPassthrough).Leak();
 }
 
@@ -100,6 +103,7 @@ static WebCore::FilterOperation* Storage(unsigned char* storage) {
 static Filter* CreateShadow(int x, int y, int stdDeviation, std::uint64_t color) {
     const WebCore::IntPoint location{x, y};
     WebCore::FilterOperation* result = nullptr;
+    FillFreedMemory();
     Require(_ZN7WebCore25DropShadowFilterOperation6createERKNS_8IntPointEiRKNS_5ColorE(&result, location, stdDeviation, reinterpret_cast<const WebCore::Color&>(color)) == &result);
     return reinterpret_cast<Filter*>(result);
 }
@@ -208,6 +212,7 @@ static WebCore::Length CalculatedLength() {
 
 static Filter* CreateBlur(WebCore::Length length) {
     WebCore::FilterOperation* result = nullptr;
+    FillFreedMemory();
     Require(_ZN7WebCore19BlurFilterOperation6createENS_6LengthE(&result, length) == &result);
     auto* const blur = reinterpret_cast<Filter*>(result);
     Require(length.m_type == WebCore::LengthType::Auto && IsFilter(blur, FilterOperationType::Blur));
@@ -272,6 +277,7 @@ static WebCore::SRGBA<float> Transformed(const Filter* filter, WebCore::SRGBA<fl
 
 static Filter* CreateInvertLightness() {
     WebCore::FilterOperation* result = nullptr;
+    FillFreedMemory();
     Require(_ZN7WebCore30InvertLightnessFilterOperation6createEv(&result) == &result);
     return reinterpret_cast<Filter*>(result);
 }
@@ -296,6 +302,7 @@ static void TestInvertLightness() {
 
 static void TestTable() {
     const auto create = &_ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE;
+    FillFreedMemory();
     auto operation = create(300);
     WebCore::FilterOperation* result = nullptr;
     Require(_ZNK7WebCore22DefaultFilterOperation5cloneEv(&result, operation.get()) == &result);

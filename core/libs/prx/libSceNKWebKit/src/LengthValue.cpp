@@ -112,6 +112,7 @@
 
 #include <cmath>
 #include <iterator>
+#include <type_traits>
 #include <unordered_map>
 
 namespace NKWebKit::Lengths {
@@ -155,17 +156,18 @@ private:
     Length m_length;
 };
 
+template<typename TProgress>
 class CalcExpressionBlendLength final : public CalcExpressionNode {
 public:
     APS5_VABI ~CalcExpressionBlendLength() override = default;
-    CalcExpressionBlendLength(const Length& from, const Length& to, float progress)
+    CalcExpressionBlendLength(const Length& from, const Length& to, TProgress progress)
         : CalcExpressionNode(CalcExpressionNodeType::BlendLength), m_from(from), m_to(to), m_progress(progress) {
         if (const auto* nested = Nested(m_from)) m_from = Length(nested->m_from);
         if (const auto* nested = Nested(m_to)) m_to = Length(nested->m_to);
     }
 
     float APS5_VABI Evaluate(float maxValue) const override {
-        return (1.0f - m_progress) * FloatValueForLength(m_from, maxValue) + m_progress * FloatValueForLength(m_to, maxValue);
+        return static_cast<float>((TProgress(1) - m_progress) * FloatValueForLength(m_from, maxValue) + m_progress * FloatValueForLength(m_to, maxValue));
     }
     bool APS5_VABI IsEqual(const CalcExpressionNode& other) const override {
         if (other.Type() != CalcExpressionNodeType::BlendLength) return false;
@@ -178,7 +180,8 @@ public:
         Write(stream, ", ");
         DumpLength(stream, m_to);
         Write(stream, ", ");
-        _ZN3WTF10TextStreamlsEf(&stream, m_progress);
+        if constexpr (std::is_same_v<TProgress, double>) _ZN3WTF10TextStreamlsEd(&stream, m_progress);
+        else _ZN3WTF10TextStreamlsEf(&stream, m_progress);
         Write(stream, ")");
     }
 
@@ -191,11 +194,12 @@ private:
 
     Length m_from;
     Length m_to;
-    float m_progress;
+    TProgress m_progress;
 };
 
 static_assert(sizeof(CalcExpressionLength) == 24);
-static_assert(sizeof(CalcExpressionBlendLength) == 32);
+static_assert(sizeof(CalcExpressionBlendLength<float>) == 32);
+static_assert(sizeof(CalcExpressionBlendLength<double>) == 40);
 
 class CalcExpressionSum final : public CalcExpressionNode {
 public:
@@ -240,7 +244,9 @@ private:
 static_assert(sizeof(CalcExpressionSum) == 40);
 
 Length BlendExpression(const Length& from, const Length& to, double progress) {
-    auto expression = std::make_unique<CalcExpressionBlendLength>(from, to, static_cast<float>(progress));
+    std::unique_ptr<CalcExpressionNode> expression;
+    if (ProgramWebKitVersion() == WebKitVersion::V616) expression = std::make_unique<CalcExpressionBlendLength<double>>(from, to, progress);
+    else expression = std::make_unique<CalcExpressionBlendLength<float>>(from, to, static_cast<float>(progress));
     return Length(*new CalculationValue(std::move(expression), ValueRange::All));
 }
 

@@ -1,11 +1,13 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceNKWebKit/tests/DumpedText.hpp"
+#include "prx/libSceNKWebKit/tests/FreedMemory.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -132,9 +134,27 @@ static void TestBlendBefore6() {
     Require(text(Length(30, LengthType::Fixed), percent, 1.1) == "calc(blend(30px, 40%, 1.10))");
 }
 
+template<typename TProgress>
+static void TestBlendMembers(std::uint32_t sdkVersion, TProgress progress, float value) {
+    using WebCore::LengthType;
+    ProgramSdkVersion::Set(sdkVersion);
+    const Length from(7, LengthType::Fixed);
+    const Length to(30, LengthType::Percent);
+    FillFreedMemory();
+    const Length blended = BlendLength(from, to, {0.1});
+    Require(FloatValueForLength(blended, 100) == value && Text(blended) == "calc(blend(7px, 30%, 0.10))");
+    const auto* const expression = reinterpret_cast<const char*>(&blended.Calculation().Expression());
+    const auto holds = [expression](std::size_t offset, const auto& expected) { return !std::memcmp(expression + offset, &expected, sizeof(expected)); };
+    Require(holds(8, std::uint8_t{6}) && holds(12, from.Storage().m_intValue) && holds(20, to.Storage().m_intValue) && holds(sizeof(TProgress) == 4 ? 28 : 32, progress));
+    Require(BlendLength(from, to, {0.1}) == blended && !(BlendLength(from, to, {0.2}) == blended));
+}
+
 int main() {
     ProgramSdkVersion::Set(0x08000000);
     TestBlend();
+    TestBlendMembers(0x05000000, 0.1f, 9.299999f);
+    TestBlendMembers(0x08000000, 0.1f, 9.299999f);
+    TestBlendMembers(0x09000000, 0.1, 9.3f);
     TestBlendBefore6();
     const WebCore::Length length = MakeCalculated(-0.5f, ValueRange::All);
     Require(length.m_type == WebCore::LengthType::Calculated && !length.m_isFloat && !length.m_hasQuirk);

@@ -1,5 +1,6 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceNKWebKit/tests/DumpedText.hpp"
+#include "prx/libSceNKWebKit/tests/FreedMemory.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cmath>
@@ -69,6 +70,7 @@ struct Operation {
     bool IsType(OperationType expected) const { return type == Number(expected); }
     Operation* Clone() const {
         Operation* result = nullptr;
+        FillFreedMemory();
         Slot<Operation** APS5_VABI(Operation**, const Operation*)>(2)(&result, this);
         return result;
     }
@@ -78,6 +80,7 @@ struct Operation {
     template<typename TContext>
     Operation* Blend(const Operation* from, const TContext& context, bool toIdentity) {
         Operation* result = nullptr;
+        FillFreedMemory();
         Slot<Operation** APS5_VABI(Operation**, Operation*, const Operation*, const TContext&, bool)>(6)(&result, this, from, context, toIdentity);
         return result;
     }
@@ -113,6 +116,7 @@ static bool Near(double value, double expected) {
 template<typename TCreate>
 static Operation* Make(TCreate create) {
     TransformOperation* result = nullptr;
+    FillFreedMemory();
     create(&result);
     Require(result && result->m_vptr && result->m_refCount == 1);
     return reinterpret_cast<Operation*>(result);
