@@ -597,6 +597,7 @@ struct HostImports {
     VkPhysicalDevice reportedDevice = VK_NULL_HANDLE;
     std::chrono::steady_clock::time_point reportedAt{};
     std::uint64_t reportedBudget = 0;
+    std::uint64_t grownBudget = 0;
     std::uint32_t reportedHeap = 0;
     std::uint64_t reportedHeapBudget = 0;
     std::uint64_t reportedHeapUsage = 0;
@@ -2555,20 +2556,22 @@ std::uint64_t effectiveBudget(const Context& context, HostImports& state) {
             state.reportedHeap = heap.value_or(0);
             state.reportedHeapBudget = heap ? report.heapBudget[*heap] : 0;
             state.reportedHeapUsage = heap ? report.heapUsage[*heap] : 0;
+            state.grownBudget = GrownHostImportBudget(HostImportBudget(context.memory, physicalMemoryBytes()), state.reportedHeapBudget, state.reportedHeapUsage, importedTotal(state));
             state.reportedDevice = context.physical;
             state.reportedAt = now;
         }
         reported = state.reportedBudget;
     }
     noteReportedBudget(state, configured, set, reported);
-    const auto budget = HostImportBudgetWith(configured, set, reported, state.allocationFailed, state.ceiling);
+    const bool grows = !set && !state.allocationFailed && reported != std::numeric_limits<std::uint64_t>::max();
+    const auto budget = HostImportBudgetWith(grows ? state.grownBudget : configured, set, reported, state.allocationFailed, state.ceiling);
     if (budget > state.growthFloor) state.growthDue = true;
     return budget;
 }
 
 std::string budgetSource(const Context& context, const HostImports& state, std::uint64_t budget) {
     const auto configured = importBudget(context);
-    const char* source = state.ceiling != 0 && budget == state.ceiling ? "lowered after vkAllocateMemory failed" : budget < configured ? "the host heap's VK_EXT_memory_budget report" : configuredBudget() != 0 ? "APS5_HOST_IMPORT_MIB" : "the default";
+    const char* source = state.ceiling != 0 && budget == state.ceiling ? "lowered after vkAllocateMemory failed" : budget < configured ? "the host heap's VK_EXT_memory_budget report" : configuredBudget() != 0 ? "APS5_HOST_IMPORT_MIB" : budget > configured ? "the default, raised into the host heap's free memory" : "the default";
     if (state.reportedHeapBudget == 0) return source;
     char text[192];
     std::snprintf(text, sizeof(text), "%s; host heap %u reports a budget of %llu MiB and a usage of %llu MiB", source, state.reportedHeap, static_cast<unsigned long long>(state.reportedHeapBudget >> 20u), static_cast<unsigned long long>(state.reportedHeapUsage >> 20u));
@@ -6085,6 +6088,22 @@ VkPhysicalDeviceMemoryBudgetPropertiesEXT UsageWithoutHostImports(const VkPhysic
     return reported;
 }
 
+std::uint64_t GrownHostImportBudget(std::uint64_t configured, std::uint64_t granted, std::uint64_t usage, std::uint64_t liveBytes) {
+#ifdef _WIN32
+    constexpr std::uint64_t largest = 6144ull << 20u;
+    constexpr std::uint64_t reserve = 2048ull << 20u;
+    constexpr std::uint64_t step = 256ull << 20u;
+    if (granted == 0 || usage < liveBytes) return configured;
+    const auto held = usage - liveBytes + reserve;
+    return std::max(configured, std::min(largest, granted > held ? (granted - held) / step * step : 0u));
+#else
+    static_cast<void>(granted);
+    static_cast<void>(usage);
+    static_cast<void>(liveBytes);
+    return configured;
+#endif
+}
+
 std::uint64_t HostImportBudgetWith(std::uint64_t configured, bool set, std::uint64_t reported, bool allocationFailed, std::uint64_t ceiling) {
     const auto budget = set || !allocationFailed ? configured : std::max<std::uint64_t>(std::min(configured, reported), 1);
     return ceiling != 0 ? std::min(budget, ceiling) : budget;
@@ -8392,7 +8411,14 @@ bool residentCurrent(std::uint64_t begin, std::uint64_t end, const std::shared_p
     if (found == residents.ranges.end() || found->second.buffer != buffer) return false;
     const auto bytes = static_cast<std::size_t>(end - begin);
     auto& range = found->second;
-    if (range.forgetStamp != GuestMemory::ForgetStamp(begin, bytes)) return false;
+    if (const auto forget = GuestMemory::ForgetStamp(begin, bytes); range.forgetStamp != forget) {
+        ++residents.invalidated;
+        range.forgetStamp = forget;
+        range.syncGeneration = 0;
+        range.shadow.clear();
+        range.ownNote = 0;
+        return false;
+    }
     if (const auto topology = guestTopology(begin, end); topology.stamp != range.aliasStamp || !singleGuestView(topology, begin, end)) {
         ++residents.invalidated;
         residents.ranges.erase(found);
