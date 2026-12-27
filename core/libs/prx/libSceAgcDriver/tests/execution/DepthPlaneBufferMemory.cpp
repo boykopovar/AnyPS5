@@ -121,6 +121,30 @@ void DrawBlendKeepingMemory(AgcDriver::VulkanDevice& device, const DepthFastClea
     device.WaitIdle();
 }
 
+void CheckClearWithoutDepthWrite(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, bool drawnBefore, bool noted) {
+    constexpr auto texels = static_cast<std::size_t>(Width) * Height;
+    auto* block = static_cast<float*>(AllocateWatched(Block));
+    const std::span<float> plane(block, Block / sizeof(float));
+    std::fill(plane.begin(), plane.end(), 0.25f);
+    Htile.fill(0xffffffffu);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const Surface surface{reinterpret_cast<std::uintptr_t>(block), 0, reinterpret_cast<std::uintptr_t>(Htile.data()), false, VK_FORMAT_D32_SFLOAT, 0, 0, any.swizzle};
+    const auto reader = Compile(device, block);
+    const std::string name = std::string(noted ? "a noted fill" : "the words") + " of the HTILE of " + (drawnBefore ? "a surface drawn and stored before" : "a new surface");
+    if (drawnBefore) {
+        Require(Draw(device, shaders, surface, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}) == Covered, "the draw before a clear from " + name + " did not cover the target");
+        Draw(device, reader, any, {.depthTest = false});
+        Require(Holding(plane, 0.5f) == texels, "a vertex fetch did not see the depth drawn before a clear from " + name);
+    }
+    if (noted) AgcDriver::Graphics::NoteDepthMetadataFill(surface.htile, HtileBytes, 0u);
+    else Htile.fill(0u);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(Draw(device, shaders, surface, {}) == Covered, "a draw that only tests depth did not take a clear from " + name);
+    Draw(device, reader, any, {.depthTest = false});
+    const auto cleared = Holding(plane, 1.0f);
+    Require(cleared >= texels, std::to_string(cleared) + " of " + std::to_string(texels) + " texels in memory hold the clear that a draw without depth writes took from " + name);
+}
+
 }
 
 int main() {
@@ -135,6 +159,7 @@ int main() {
         const auto shaders = Compile(*device);
         const auto reader = Compile(*device, block);
         const Surface depth{address, 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX)};
+        for (const auto& [drawnBefore, noted] : {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) CheckClearWithoutDepthWrite(*device, shaders, depth, drawnBefore, noted);
 
         Require(Draw(*device, shaders, depth, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}) == Covered, "the draw writing depth 0.5 did not cover the target");
         Draw(*device, reader, depth, {.depthTest = false});
