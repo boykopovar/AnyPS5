@@ -47,13 +47,13 @@ static bool ReplaceFile(const std::filesystem::path& temporary, const std::files
 }
 
 #ifndef _WIN32
-static bool rejectFlush = false;
+static int flushError = 0;
 static struct stat flushedFile {};
 
 extern "C" int fsync(int descriptor) {
     Require(::fstat(descriptor, &flushedFile) == 0);
-    if (!rejectFlush) return 0;
-    errno = EIO;
+    if (flushError == 0) return 0;
+    errno = flushError;
     return -1;
 }
 
@@ -75,11 +75,13 @@ static void CheckFlushBeforeReplace(const std::filesystem::path& path) {
     Require(attempted);
     Require(ReadFile(path) == replacement);
 
-    rejectFlush = true;
-    Require(!savedata::replace_file(path, oldData.data(), oldData.size()));
-    rejectFlush = false;
-    Require(ReadFile(path) == replacement);
-    Require(std::distance(std::filesystem::directory_iterator(path.parent_path()), std::filesystem::directory_iterator{}) == 1);
+    for (const int error : {EIO, EINVAL}) {
+        flushError = error;
+        Require(!savedata::replace_file(path, oldData.data(), oldData.size()));
+        flushError = 0;
+        Require(ReadFile(path) == replacement);
+        Require(std::distance(std::filesystem::directory_iterator(path.parent_path()), std::filesystem::directory_iterator{}) == 1);
+    }
     std::filesystem::remove(path);
 }
 #endif

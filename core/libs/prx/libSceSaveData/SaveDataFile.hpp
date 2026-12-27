@@ -28,7 +28,7 @@ inline bool flush_file(std::FILE* file) {
 #ifdef _WIN32
     return ::FlushFileBuffers(reinterpret_cast<HANDLE>(::_get_osfhandle(::_fileno(file)))) != 0;
 #else
-    return ::fsync(::fileno(file)) == 0 || errno == EINVAL;
+    return ::fsync(::fileno(file)) == 0;
 #endif
 }
 
