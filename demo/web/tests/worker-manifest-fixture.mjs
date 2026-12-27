@@ -4,6 +4,7 @@ import vm from "node:vm";
 import { webcrypto } from "node:crypto";
 import { PATCH_LIMIT } from "../batch.mjs";
 import { translate } from "../i18n.mjs";
+import { releaseAsset } from "../release-manifest.mjs";
 
 const bytes = new Uint8Array([1, 2, 3]);
 const digest = Buffer.from(await webcrypto.subtle.digest("SHA-256", bytes)).toString("hex");
@@ -28,6 +29,7 @@ async function load(release, options = {}) {
   await module.link(async name => {
     const exports = name === "./batch.mjs" ? { batchMemoryEstimate() {}, batchOutputDirectory() {}, MEMORY_LIMIT: 0, PATCH_LIMIT }
       : name === "./i18n.mjs" ? { translate }
+      : name === "./release-manifest.mjs" ? { releaseAsset }
       : { Archive: options.Archive ?? class {}, CONVERSION_LIMIT: 0, createPackageWriter() {},
           async loadRelinker() {
             if (!options.native) throw new Error("fixture-stop");

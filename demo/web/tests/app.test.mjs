@@ -4,6 +4,13 @@ import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
 import { locales, translate } from "../i18n.mjs";
 
+const testAsset = (target, expandedBytes) => {
+  const sha256 = "a".repeat(64);
+  return { size: 3, expandedBytes, sha256, path: `libraries/${target}-${sha256}.zip` };
+};
+const releaseManifest = (linux = 1024, windows = 1024, tag = "v1-test") => ({ tag,
+  platforms: { linux: testAsset("linux", linux), windows: testAsset("windows", windows) } });
+
 class Element {
   children = [];
   dataset = {};
@@ -60,7 +67,7 @@ async function setup(t, name, overrides = {}) {
     localStorage: overrides.storage ?? { getItem: () => null, setItem: () => {} },
     fetch: overrides.fetch ?? (async () => ({
       ok: true,
-      json: async () => ({ tag: "v1-test", platforms: { linux: { expandedBytes: 1024 }, windows: { expandedBytes: 1024 } } })
+      json: async () => releaseManifest()
     }))
   };
   for (const [key, value] of Object.entries(globals)) {
@@ -612,13 +619,13 @@ async function selected(get, workers, name) {
   return current;
 }
 
-const validReleaseResponse = () => ({ ok: true, json: async () => ({ tag: "v1-test", platforms: { linux: { expandedBytes: 1024 }, windows: { expandedBytes: 1024 } } }) });
+const validReleaseResponse = () => ({ ok: true, json: async () => releaseManifest() });
 
 test("the download estimate follows the inspected batch and platform", async t => {
   const { get, workers } = await setup(t, "download-estimate", {
     showSaveFilePicker: async () => ({}),
     fetch: async () => ({ ok: true, json: async () => ({
-      tag: "v1-test", platforms: { linux: { expandedBytes: 0 }, windows: { expandedBytes: 150 * 1024 * 1024 } }
+      ...releaseManifest(0, 150 * 1024 * 1024)
     }) })
   });
   const note = get("save-note");
@@ -643,11 +650,7 @@ test("Memory downloads reflect the target budget before inspection", async t => 
     fetch: async () => ({
       ok: true,
       json: async () => ({
-        tag: "v1-test",
-        platforms: {
-          linux: { expandedBytes: 248 * 1024 * 1024 + 1 },
-          windows: { expandedBytes: 248 * 1024 * 1024 }
-        }
+        ...releaseManifest(248 * 1024 * 1024 + 1, 248 * 1024 * 1024)
       })
     })
   });
@@ -672,9 +675,7 @@ test("selecting an input refreshes a previously loaded release and its memory bu
   let calls = 0;
   const { get, workers } = await setup(t, "refresh-loaded-release", { fetch: () => {
     calls++;
-    return calls === 1 ? Promise.resolve({ ok: true, json: async () => ({ tag: "v1-previous", platforms: {
-      linux: { expandedBytes: 250 * 1024 * 1024 }, windows: { expandedBytes: 1024 }
-    } }) }) : pending.promise;
+    return calls === 1 ? Promise.resolve({ ok: true, json: async () => releaseManifest(250 * 1024 * 1024, 1024, "v1-previous") }) : pending.promise;
   } });
   const memory = get("save").querySelector('[value="memory"]');
   assert.equal(memory.disabled, true);
@@ -894,6 +895,49 @@ for (const [name, bad] of [
     assert.equal(get("convert").disabled, false);
   });
 }
+
+test("invalid target asset metadata blocks only that target and can be retried", async t => {
+  let releaseCalls = 0;
+  let pickerCalls = 0;
+  const invalidRelease = releaseManifest();
+  invalidRelease.platforms.windows.sha256 = "bad-digest";
+  const { get, workers } = await setup(t, "invalid-target-asset", {
+    showSaveFilePicker: async () => { pickerCalls++; return {}; },
+    fetch: async () => ++releaseCalls <= 2
+      ? { ok: true, json: async () => invalidRelease }
+      : validReleaseResponse()
+  });
+  let target = "windows";
+  document.querySelector = () => ({ value: target });
+  const setTarget = value => {
+    target = value;
+    get("target").listeners.get("change")();
+  };
+  get("file").files = [{ name: "app.zip" }];
+  get("file").onchange();
+  await inspect(workers[0], 1, []);
+  get("acknowledge").checked = true;
+  get("acknowledge").listeners.get("change")();
+  await setImmediate();
+
+  assert.equal(releaseCalls, 2);
+  assert.equal(get("release-failure").hidden, false);
+  assert.equal(get("release-message").textContent, translate("en", "invalidReleaseInfo"));
+  assert.equal(get("convert").disabled, true);
+  assert.equal(pickerCalls, 0);
+
+  setTarget("linux");
+  assert.equal(get("release-failure").hidden, true);
+  assert.equal(get("convert").disabled, false);
+  setTarget("windows");
+  assert.equal(get("convert").disabled, true);
+  await get("retry-release").onclick();
+  await setImmediate();
+  assert.equal(releaseCalls, 3);
+  assert.equal(get("release-failure").hidden, true);
+  assert.equal(get("convert").disabled, false);
+  assert.equal(pickerCalls, 0);
+});
 
 for (const focused of ["cancel", "locale"]) {
   test("memory ZIP completion handles focus from " + focused, async t => {
@@ -1719,7 +1763,7 @@ test("simple failures do not show a failure report download", async t => {
 test("conversion failures use the verified worker release and ignore a late prior release", async t => {
   const { get, workers } = await setup(t, "verified-release-failure-context", {
     fetch: async () => ({ ok: true, json: async () => ({
-      tag: "v1-preview", platforms: { linux: { expandedBytes: 1024 }, windows: { expandedBytes: 1024 } }
+      ...releaseManifest(1024, 1024, "v1-preview")
     }) })
   });
   const first = await selected(get, workers, "first.zip");
