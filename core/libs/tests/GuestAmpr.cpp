@@ -1675,6 +1675,8 @@ void TestAmm() {
     Require(sceAmprCommandBufferWriteAddressOnCompletion(&apr.buffer, &done, 1) == permissionDenied);
     Require(sceAmprCommandBufferWriteCounterOnCompletion(&apr.buffer, 30, 1) == permissionDenied);
     Require(sceAmprCommandBufferWriteKernelEventQueueOnCompletion(&apr.buffer, 1, 1, 0) == permissionDenied);
+    Require(sceAmprCommandBufferWriteAddress_04_00(&apr.buffer, &done, 1, 0) == permissionDenied);
+    Require(sceAmprCommandBufferWriteAddress_04_00(&apr.buffer, &done, 1, 1) == 0);
     Require(sceAmprCommandBufferWriteAddressFromCounter_04_00(&apr.buffer, &done, 30, 0) == permissionDenied);
     Require(sceAmprCommandBufferWriteCounter_04_00(&apr.buffer, 30, 1, 5, 0, 0) == permissionDenied);
     Require(sceAmprCommandBufferWriteCounter_04_00(&apr.buffer, 30, 1, 5, 0, 1) == 0);
@@ -2222,8 +2224,11 @@ void TestWriteAddressCommand() {
     Require(sceAmprMeasureCommandSizeWriteAddress_04_00() == sizeof(Apr::WriteAddressCommand));
     Require(sceAmprMeasureCommandSizeWriteKernelEventQueue_04_00(0, 0, 0) == sizeof(Apr::WriteKernelEventQueueCommand));
     Require(sceAmprCommandBufferGetType(&recorder.buffer) == static_cast<std::uint32_t>(Apr::BufferType::Apr));
+    alignas(8) std::uint64_t atStart = 0;
+    Require(sceAmprCommandBufferWriteAddress_04_00(&recorder.buffer, &atStart, 0x8877665544332211ull, 1) == 0);
     Require(sceKernelAprSubmitCommandBuffer(&recorder.buffer, 0) == 0);
     Require(target == 0x1122334455667788ull);
+    Require(atStart == 0x8877665544332211ull);
     Apr::CommandBufferObject generic{};
     Require(sceAmprCommandBufferConstructor(&generic) == 0);
     Require(sceAmprCommandBufferGetType(&generic) == static_cast<std::uint32_t>(Apr::BufferType::Generic));
