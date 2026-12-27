@@ -8,16 +8,19 @@ namespace AgcDriver {
 enum class ResultWarning : std::size_t {
     ImageResultsDropped,
     ImageDestroyedWithResults,
+    ShadowResultsLost,
     MultisampleTargetNotPublished,
     WriteBackFailed,
     LabelsDropped,
+    OcclusionSamplesLost,
     SnapshotChanged,
     DrawSkipped,
     DispatchSkipped,
+    DrawNotCompiled,
+    DispatchNotCompiled,
     ViewportIndexIgnored,
     LayerExportIgnored,
     MipDccKeysIgnored,
-    DccColorTransformIgnored,
     Count
 };
 

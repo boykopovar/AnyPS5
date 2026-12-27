@@ -5821,6 +5821,7 @@ void StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
         if (at < to) kept.emplace_back(at, to);
     }
     if (removed == 0) return;
+    if (paged != 0) NoteResultWarning(ResultWarning::ImageResultsDropped);
     stores = std::move(kept);
     const auto count = guestNewerWriteBacks.fetch_add(1, std::memory_order_relaxed) + 1;
     guestNewerExactBytes.fetch_add(exact, std::memory_order_relaxed);

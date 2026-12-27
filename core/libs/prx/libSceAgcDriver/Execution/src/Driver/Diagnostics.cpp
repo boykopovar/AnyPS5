@@ -293,6 +293,7 @@ bool PreparationClosed() {
 }
 
 void NoteDispatchDropped(std::uint64_t address) {
+    NoteResultWarning(ResultWarning::DispatchNotCompiled);
     auto& dropped = droppedDispatches();
     std::lock_guard lock(dropped.mutex);
     if (dropped.dropped[address]++ == 0) std::fprintf(stderr, "[dispatch] dropping the dispatches of compute shader 0x%llx while its shader is prepared in the background (APS5_ASYNC_DRAW_COMPILE)\n", static_cast<unsigned long long>(address));
@@ -366,9 +367,7 @@ bool RefusedDispatch(std::uint64_t address) {
     if (!SkipRefusedDispatches()) return false;
     auto& shaders = refusedShaders();
     std::lock_guard lock(shaders.mutex);
-    const bool refused = shaders.reported.contains(address);
-    if (refused) NoteResultWarning(ResultWarning::DispatchSkipped);
-    return refused;
+    return shaders.reported.contains(address);
 }
 
 std::size_t MaxComputeSpirvWords() {

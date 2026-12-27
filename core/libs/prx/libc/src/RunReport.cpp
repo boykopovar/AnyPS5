@@ -1496,6 +1496,7 @@ struct Collector::GameState {
 };
 
 constexpr std::size_t TrackedEntries = 512;
+constexpr unsigned long long MaxCount = 9007199254740991ull;
 
 struct Collector::Tables {
     std::timed_mutex mutex;
@@ -1740,8 +1741,9 @@ void Collector::SetFormatCounters(const std::atomic<unsigned long long>* counter
     formatCounters = counters;
 }
 
-void Collector::SetGraphicsWarnings(const RunReportGraphicsWarning* warnings, unsigned count) {
-    graphicsWarningCount = count;
+void Collector::SetGraphicsWarnings(std::vector<std::string> ids, const RunReportGraphicsWarning* warnings) {
+    std::lock_guard guard(graphicsWarningsMutex);
+    graphicsWarningIds = std::move(ids);
     graphicsWarnings = warnings;
 }
 
@@ -1861,12 +1863,12 @@ Observations Collector::Observe() const {
             if (count != 0) o.imageFormats.push_back({static_cast<std::int64_t>(format), std::nullopt, Status::Accepted, 5, static_cast<std::int64_t>(count)});
         }
     }
-    if (const auto* warnings = graphicsWarnings.load()) {
+    if (std::lock_guard guard(graphicsWarningsMutex); graphicsWarnings != nullptr) {
         auto& list = o.graphicsWarnings.emplace();
-        for (unsigned index = 0; index < graphicsWarningCount.load(); ++index) {
-            const auto count = warnings[index].count.load(std::memory_order_relaxed);
-            const std::chrono::steady_clock::time_point first{std::chrono::steady_clock::duration{warnings[index].first.load(std::memory_order_relaxed)}};
-            if (count != 0) list.push_back({warnings[index].id, static_cast<std::int64_t>(count), std::chrono::duration<double>(first - started).count()});
+        for (std::size_t index = 0; index < graphicsWarningIds.size(); ++index) {
+            const auto count = std::min(graphicsWarnings[index].count.load(std::memory_order_acquire), MaxCount);
+            const std::chrono::steady_clock::time_point first{std::chrono::steady_clock::duration{graphicsWarnings[index].first.load(std::memory_order_relaxed)}};
+            if (count != 0) list.push_back({graphicsWarningIds[index], static_cast<std::int64_t>(count), std::chrono::duration<double>(first - started).count()});
         }
     }
     std::unique_lock guard(tables->mutex, std::defer_lock);
@@ -2197,8 +2199,14 @@ extern "C" void LibcRunReportSetDescriptorCounters_nid_no_patch(const std::atomi
     if (collector != nullptr) collector->SetDescriptorCounters(counters);
 }
 
-extern "C" void LibcRunReportSetGraphicsWarnings_nid_no_patch(const RunReportGraphicsWarning* warnings, unsigned count) noexcept {
-    if (collector != nullptr) collector->SetGraphicsWarnings(warnings, count);
+extern "C" RunReportGraphicsWarning* LibcRunReportGraphicsWarnings_nid_no_patch(const char* const* ids, unsigned count) noexcept {
+    static std::array<RunReportGraphicsWarning, RunReport::MaxListedWarnings> warnings;
+    if (count > warnings.size()) return nullptr;
+    try {
+        if (collector != nullptr) collector->SetGraphicsWarnings({ids, ids + count}, warnings.data());
+    } catch (...) {
+    }
+    return warnings.data();
 }
 
 extern "C" void LibcRunReportSetFormatCounters_nid_no_patch(const std::atomic<unsigned long long>* counters, unsigned count) noexcept {

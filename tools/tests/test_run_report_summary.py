@@ -113,7 +113,7 @@ class RunReportSummaryTests(unittest.TestCase):
         self.assertIn("Graphics warnings: none", render(report))
         del report["graphics"]
         self.assertNotIn("Graphics warnings", render(report))
-        for malformed in ([], {"warnings": 3}, {"warnings": ["image-results-dropped"]}):
+        for malformed in ([], {}, {"warnings": 3}, {"warnings": ["image-results-dropped"]}):
             report["graphics"] = malformed
             with self.assertRaises(ValueError):
                 render(report)

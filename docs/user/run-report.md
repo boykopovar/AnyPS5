@@ -133,17 +133,20 @@ Values pass through the same text filter as the report, so a path or a user name
 
 | `id` | What happened |
 |---|---|
-| `image-results-dropped` | The CPU wrote into a block of an image that still held results of the GPU. The CPU's bytes were kept. |
+| `image-results-dropped` | Memory of an image was written while the image still held results of the GPU for the same block or page. The written bytes were kept and the results of that block or page were dropped. This is normal when a title overwrites all of it. |
 | `image-destroyed-with-results` | An image was released before its results reached the app's memory. This is normal at the very end of a run. |
+| `shadow-results-lost` | Results that the runtime held beside imported memory were lost when the import ended or changed. |
 | `multisample-target-not-published` | A multisampled color target could not be stored to memory before the GPU read it there. |
-| `write-back-failed` | Storing results to the app's memory failed after the GPU had finished. |
-| `labels-dropped` | Labels that the app may wait for were not written, because recording them failed. |
-| `snapshot-changed` | The app changed constants or descriptors after the draw or dispatch that reads them had been prepared. |
-| `draw-skipped`, `dispatch-skipped` | `APS5_SKIP_REFUSED_DRAWS` or `APS5_SKIP_REFUSED_DISPATCHES` left out a draw or dispatch that the runtime cannot run. |
-| `viewport-index-ignored`, `layer-export-ignored` | A shader selected a viewport or layer and the draw went to the first one. |
-| `mip-dcc-keys-ignored`, `dcc-color-transform-ignored` | Compression settings of an image that the runtime does not follow. |
+| `write-back-failed` | A step after the end of GPU work failed, so its results can be missing in the app's memory. |
+| `labels-dropped` | Recording labels that the app may wait for failed. Some of them may not have been written. |
+| `occlusion-samples-lost` | Counted samples of an occlusion query were lost with discarded work. |
+| `snapshot-changed` | Constants or descriptors changed after the draw or dispatch that reads them had been prepared. |
+| `draw-skipped`, `dispatch-skipped` | A switch such as `APS5_SKIP_REFUSED_DRAWS`, `APS5_SKIP_REFUSED_DISPATCHES` or `APS5_SKIP_SHADER` left out a draw or dispatch. |
+| `draw-not-compiled`, `dispatch-not-compiled` | A draw or dispatch was left out because its shader was still being compiled. |
+| `viewport-index-ignored`, `layer-export-ignored` | A shader can select a viewport or layer that the draw does not follow. |
+| `mip-dcc-keys-ignored` | Compression metadata of a mipmapped array or 3D color target is not read. |
 
-`count` is how often it happened, `firstSeconds` the time since the start when it happened first. The list is empty when nothing was noted. `graphics` is missing when the app loaded no graphics library, and in reports of older builds.
+`count` is how often it happened, and `firstSeconds` the time since the start when it happened first. The last three ids are settings: their `count` says how often the setting was decoded, not how many draws it changed. The list is empty when nothing was noted. `graphics` is missing when the app loaded no graphics library, and in reports of older builds.
 
 ## Lists, coverage and truncation
 

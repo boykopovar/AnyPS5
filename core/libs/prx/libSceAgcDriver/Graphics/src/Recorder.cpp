@@ -7156,6 +7156,7 @@ void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
     if (pendingSamples.size() + batch->foldedSamples.size() <= pendingSamples.capacity()) {
         pendingSamples.insert(pendingSamples.begin(), std::make_move_iterator(batch->foldedSamples.begin()), std::make_move_iterator(batch->foldedSamples.end()));
     } else {
+        NoteResultWarning(ResultWarning::OcclusionSamplesLost);
         std::fprintf(stderr, "[samples] %zu occlusion samples folded by a discarded batch are lost: no capacity was reserved to restore them\n", batch->foldedSamples.size());
     }
     for (auto& action : batch->discards) {

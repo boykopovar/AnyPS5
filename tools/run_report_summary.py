@@ -257,8 +257,9 @@ def validate_report(report):
     for key in ("game", "system", "run", "coverage", "missing", "shaders", "truncated", "stop"):
         if not isinstance(report.get(key), dict):
             raise ValueError(f"report field {key!r} must be an object")
-    if not isinstance(report.get("graphics", {}), dict):
-        raise ValueError("report field 'graphics' must be an object")
+    graphics = report.get("graphics", {"warnings": []})
+    if not isinstance(graphics, dict) or "warnings" not in graphics:
+        raise ValueError("report field 'graphics' must be an object with 'warnings'")
     for key in ("milestones", "missing", "shaders", "unsupported"):
         if type(report["coverage"].get(key)) is not bool:
             raise ValueError(f"report field 'coverage.{key}' must be a boolean")

@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
@@ -1081,6 +1082,7 @@ void MarkShadowed(const HostImport& import, std::span<const ShadowedRange> range
         if (turnedLive) liveChanged();
     }
     if (lost != 0) {
+        NoteResultWarning(ResultWarning::ShadowResultsLost);
         Stats().slabLost.fetch_add(lost, std::memory_order_relaxed);
         static std::atomic<int> reports{0};
         if (reports.fetch_add(1) < 4) std::fprintf(stderr, "[shadow] %llu retiled units of import 0x%llx lost their slab before they were marked\n", static_cast<unsigned long long>(lost), static_cast<unsigned long long>(import.base));
@@ -1129,6 +1131,7 @@ void RetireShadow(VkDevice device, const HostImport& import, const std::function
         if (GuestMemory::GpuMutex().HeldByThisThread() && shadow->context.device == device) {
             published = publishUnits(shadow, 0, shadow->Units() - 1, selected, PublishReason::Retire);
         } else {
+            NoteResultWarning(ResultWarning::ShadowResultsLost);
             Stats().lostOnRetire.fetch_add(shadow->liveUnits, std::memory_order_relaxed);
             static std::atomic<int> reports{0};
             if (reports.fetch_add(1) < 4) std::fprintf(stderr, "[shadow] import 0x%llx+0x%llx retired outside the device lock: %u shadowed units lost\n", static_cast<unsigned long long>(import.base), static_cast<unsigned long long>(import.bytes), shadow->liveUnits);

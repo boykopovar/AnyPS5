@@ -26,7 +26,6 @@ struct RunReportGame {
 };
 
 struct RunReportGraphicsWarning {
-    const char* id = nullptr;
     std::atomic<unsigned long long> count{0};
     std::atomic<long long> first{0};
 };
@@ -47,7 +46,7 @@ extern "C" void LibcRunReportImageFormat_nid_no_patch(unsigned format, const cha
 extern "C" void LibcRunReportDescriptor_nid_no_patch(int type, int status, int usage) noexcept;
 extern "C" void LibcRunReportSetDescriptorCounters_nid_no_patch(const std::atomic<unsigned long long>* counters) noexcept;
 extern "C" void LibcRunReportSetFormatCounters_nid_no_patch(const std::atomic<unsigned long long>* counters, unsigned count) noexcept;
-extern "C" void LibcRunReportSetGraphicsWarnings_nid_no_patch(const RunReportGraphicsWarning* warnings, unsigned count) noexcept;
+extern "C" RunReportGraphicsWarning* LibcRunReportGraphicsWarnings_nid_no_patch(const char* const* ids, unsigned count) noexcept;
 extern "C" void LibcRunReportSetGpu_nid_no_patch(unsigned vendorId, const char* name, const char* driver, unsigned apiVersion) noexcept;
 extern "C" void LibcRunReportPadInput_nid_no_patch(const char* text, unsigned long long size) noexcept;
 
@@ -329,7 +328,7 @@ public:
     void NoteDescriptor(int type, Status status, int usage);
     void NoteGpu(GpuInfo gpu);
     void SetDescriptorCounters(const std::atomic<unsigned long long>* counters);
-    void SetGraphicsWarnings(const RunReportGraphicsWarning* warnings, unsigned count);
+    void SetGraphicsWarnings(std::vector<std::string> ids, const RunReportGraphicsWarning* warnings);
     void SetFormatCounters(const std::atomic<unsigned long long>* counters, unsigned count);
     void NoteGame();
     std::unique_lock<std::timed_mutex> LockTablesForTest();
@@ -372,8 +371,9 @@ private:
     std::atomic<const std::atomic<unsigned long long>*> descriptorCounters{nullptr};
     std::atomic<const std::atomic<unsigned long long>*> formatCounters{nullptr};
     std::atomic<unsigned> formatCounterCount{0};
-    std::atomic<const RunReportGraphicsWarning*> graphicsWarnings{nullptr};
-    std::atomic<unsigned> graphicsWarningCount{0};
+    mutable std::mutex graphicsWarningsMutex;
+    std::vector<std::string> graphicsWarningIds;
+    const RunReportGraphicsWarning* graphicsWarnings = nullptr;
     HostIdentifiers host;
 };
 
