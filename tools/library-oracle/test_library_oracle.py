@@ -639,6 +639,27 @@ class OutputTests(unittest.TestCase):
         self.assertEqual(self.run_main(["libc", "rtc"], (matches, None), ["--skip-offline", "--write-known"])[0], 77)
         self.assertEqual(self.run_main(["libc", "rtc"], (matches, matches), ["--skip-offline", "--write-known"])[0], 0)
 
+    def test_conflicting_case_ids_name_both_families_in_either_order(self):
+        first = ({"shared": ("diff", "first outcome")}, "compared 1 mismatched 1 skipped 0")
+        second = ({"shared": ("throw", "second outcome")}, "compared 1 mismatched 1 skipped 0")
+        for families, replies, expected in ((["libc", "rtc"], (first, second), ("libc", "rtc")),
+                                            (["rtc", "libc"], (second, first), ("rtc", "libc"))):
+            with self.subTest(families=families), mock.patch.object(library_oracle, "write_known") as write, \
+                    self.assertRaises(SystemExit) as raised:
+                self.run_main(families, replies, ["--write-known"])
+            self.assertIn("shared", str(raised.exception))
+            self.assertIn(expected[0], str(raised.exception))
+            self.assertIn(expected[1], str(raised.exception))
+            write.assert_not_called()
+
+    def test_unique_case_ids_keep_the_existing_multi_family_report(self):
+        first = ({"libc_case": ("diff", "first outcome")}, "compared 1 mismatched 1 skipped 0")
+        second = ({"rtc_case": ("throw", "second outcome")}, "compared 1 mismatched 1 skipped 0")
+        status, output = self.run_main(["libc", "rtc"], (first, second))
+        self.assertEqual(status, 1)
+        self.assertIn("NEW diff\tlibc_case\tfirst outcome", output)
+        self.assertIn("NEW throw\trtc_case\tsecond outcome", output)
+
     def test_comparing_no_case_fails(self):
         for found in ({}, {"known": ("missing", "sceMissing")}):
             status, output = self.run_main(["libc"], ((found, "compared 0 mismatched 0 skipped 0"),))
