@@ -204,7 +204,8 @@ function clearProgress() {
 function renderProgress() {
   if (!progressState) return;
   const { fileKey, fileValues } = progressState;
-  $("phase").textContent = progressPhase(progressState);
+  const phase = progressPhase(progressState);
+  if ($("phase").textContent !== phase) $("phase").textContent = phase;
   if (fileKey) $("current-file").textContent = translate(locale, fileKey, fileValues);
 }
 
