@@ -5390,10 +5390,6 @@ int APS5_VABI libSceNKWebKitLegacyUnknown_ha_plus_LsDS43YA_nid_no_patch() {
 }
 APS5_EXPORT("ha+LsDS43YA", libSceNKWebKitLegacyUnknown_ha_plus_LsDS43YA_nid_no_patch);
 
-int APS5_VABI _ZNK7WebCore7Element24computeInheritedLanguageEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore14DocumentLoader58stopLoadingAfterXFrameOptionsOrContentSecurityPolicyDeniedEmRKNS_16ResourceResponseE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -12562,10 +12558,6 @@ int APS5_VABI _ZN7WebCore12CryptoKeyAES9importRawENS_25CryptoAlgorithmIdentifier
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore12DOMTokenList6tokensEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore12DataTransferD1Ev() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -12827,14 +12819,6 @@ int APS5_VABI _ZN7WebCore12NamedNodeMap15removeNamedItemERKN3WTF10AtomStringE() 
 }
 
 int APS5_VABI _ZN7WebCore12NamedNodeMap17removeNamedItemNSERKN3WTF10AtomStringES4_() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore12NamedNodeMap3refEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore12NamedNodeMap5derefEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -19594,10 +19578,6 @@ int APS5_VABI _ZN7WebCore7Element15removeAttributeERKN3WTF10AtomStringE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore7Element16getAttributeNodeERKN3WTF10AtomStringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore7Element16setAttributeNodeERNS_4AttrE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -19607,10 +19587,6 @@ int APS5_VABI _ZN7WebCore7Element17removeAttributeNSERKN3WTF10AtomStringES4_() {
 }
 
 int APS5_VABI _ZN7WebCore7Element18boundingClientRectEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore7Element18getAttributeNodeNSERKN3WTF10AtomStringES4_() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -19687,10 +19663,6 @@ int APS5_VABI _ZN7WebCore7Element7closestERKN3WTF6StringE() {
 }
 
 int APS5_VABI _ZN7WebCore7Element7matchesERKN3WTF6StringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore7Element9classListEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -23158,35 +23130,11 @@ int APS5_VABI _ZNK7WebCore12CSSStyleRule12selectorTextEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore12DOMTokenList5valueEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore12DOMTokenList8containsERKN3WTF10AtomStringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore12EventHandler27capsLockStateMayHaveChangedEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
 
-
-int APS5_VABI _ZNK7WebCore12NamedNodeMap12getNamedItemERKN3WTF10AtomStringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore12NamedNodeMap14getNamedItemNSERKN3WTF10AtomStringES4_() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore12NamedNodeMap4itemEj() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore12NamedNodeMap6lengthEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 int APS5_VABI _ZNK7WebCore12RenderInline16linesBoundingBoxEv() {
     NotImplemented_nid_no_patch(__func__);
@@ -24727,10 +24675,6 @@ int APS5_VABI _ZNK7WebCore37BasicComponentTransferFilterOperationeqERKNS_15Filte
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore4Attr5valueEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore4Blob4sizeEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -25034,19 +24978,7 @@ int APS5_VABI _ZNK7WebCore6Widget9frameRectEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore7Element10attributesEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore7Element10screenRectEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore7Element15absoluteLinkURLEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore7Element15getURLAttributeERKNS_13QualifiedNameE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
