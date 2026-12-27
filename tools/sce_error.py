@@ -99,7 +99,14 @@ def parse_error_code(text):
     if re.fullmatch(r"8[0-9A-Fa-f]{7}", raw):
         return int(raw, 16)
     if re.fullmatch(r"-?[0-9]+", raw):
-        value = int(raw, 10)
+        negative = raw.startswith("-")
+        digits = raw[1:] if negative else raw
+        significant = digits.lstrip("0") or "0"
+        if len(significant) > 10:
+            return None
+        value = int(significant, 10)
+        if negative:
+            value = -value
         if -(1 << 31) <= value < (1 << 32):
             return value & 0xFFFFFFFF
     return None
@@ -461,6 +468,8 @@ def main(argv=None):
     results = []
     for query in args.queries:
         code = parse_error_code(query)
+        if code is None and re.fullmatch(r"-?[0-9]+", query):
+            parser.error("decimal error code must fit in a signed or unsigned 32-bit integer")
         if code is not None:
             results.append(query_code(definitions, code))
         else:
