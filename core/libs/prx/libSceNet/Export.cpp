@@ -262,18 +262,12 @@ bool WriteOnlySocketOption(int option) { return option == 0x4000 || option == 0x
 
 int IgnoredSocketOptionError(int family, int type, int option, int value) {
     if (family != NET_AF_INET || (type != NET_SOCK_STREAM && type != NET_SOCK_DGRAM)) return NET_EOPNOTSUPP;
-    if (option == NET_SO_OPTION_1017) return value == 1 ? 0 : NET_EOPNOTSUPP;
-    if (type == NET_SOCK_DGRAM) return NET_EOPNOTSUPP;
-    switch (option) {
-        case NET_SO_USECRYPTO: case NET_SO_OPTION_1108: return 0;
-        case NET_SO_POLICY:
-            if (value == 0x100) return NET_EINVAL;
-            return value == -1 || value == 0 || value == 1 || value == 4 ? 0 : NET_EOPNOTSUPP;
-        case NET_SO_OPTION_1203:
-            if (value == -1 || value == 0 || value == 0x100) return NET_EINVAL;
-            return value == 1 || value == 4 ? 0 : NET_EOPNOTSUPP;
-        default: return NET_EOPNOTSUPP;
-    }
+    if (option == NET_SO_USECRYPTO || option == NET_SO_OPTION_1108) return 0;
+    const bool known = option == NET_SO_POLICY || option == NET_SO_OPTION_1203 || option == NET_SO_OPTION_1017;
+    if (!known || (value != 0x100 && value != 4 && (value < -1 || value > 2))) return NET_EOPNOTSUPP;
+    if (option == NET_SO_POLICY) return value == 0x100 ? NET_EINVAL : 0;
+    if (option == NET_SO_OPTION_1203) return value == 1 || value == 2 || value == 4 ? 0 : NET_EINVAL;
+    return value >= 0 && value <= 2 ? 0 : NET_EINVAL;
 }
 
 bool RawProtocolEntry(int family, int protocol) {
