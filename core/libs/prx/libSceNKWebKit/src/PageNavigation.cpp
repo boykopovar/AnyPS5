@@ -18,8 +18,9 @@ bool CanGoForward(const NKWebKit::Page* page) {
 }
 
 void GoToItemFromCurrent(const void* pageRef, int offset, const char* function) {
+    const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, function);
     auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, function);
-    const auto item = ListOf(static_cast<const NKWebKit::Page*>(pageRef))->ItemFromCurrent(offset);
+    const auto item = ListOf(page)->ItemFromCurrent(offset);
     if (item) loader.GoToItem(item, function);
 }
 
@@ -46,8 +47,9 @@ void APS5_VABI WKPageGoForward(const void* page) {
 }
 
 void APS5_VABI WKPageGoToBackForwardListItem(const void* page, const void* itemRef) {
+    const auto* p = NKWebKit::Cast<NKWebKit::Page>(page, __func__);
     auto& loader = NKWebKit::PageLoader::OfMutable(page, __func__);
-    if (static_cast<const NKWebKit::Page*>(page)->isClosed) return;
+    if (p->isClosed) return;
     const auto* item = NKWebKit::Cast<NKWebKit::BackForwardListItem>(itemRef, __func__);
     loader.GoToItem(NKWebKit::Retained<NKWebKit::BackForwardListItem>::Share(const_cast<NKWebKit::BackForwardListItem*>(item)), __func__);
 }
