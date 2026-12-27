@@ -2424,6 +2424,7 @@ int64_t APS5_VABI sceKernelPwrite(int d, const void* buf, size_t nbytes, int64_t
 }
 
 int64_t APS5_VABI sceKernelReadv(int d, const KernelIovec* iov, int iovcnt) {
+    QueueReadyNotesOfWatchedKqueues(static_cast<std::uintptr_t>(d));
     return File::RunKernelFileCall([&] { return KernelReadv(d, iov, iovcnt); });
 }
 

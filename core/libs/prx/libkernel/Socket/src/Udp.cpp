@@ -2778,6 +2778,7 @@ int APS5_VABI listen_nid_postfix(int descriptor, int backlog) {
     return Fail(error == 56 ? 22 : error);
 }
 int APS5_VABI accept_nid_postfix(int descriptor, void* address, std::uint32_t* length) {
+    QueueReadyNotesOfWatchedKqueues(static_cast<std::uintptr_t>(descriptor));
     std::uint32_t capacity = 0;
     if (address && !GuestCopyIn_nid_no_patch(&capacity, length, sizeof(capacity))) return Fail(14);
     if (const auto* forwards = ForwardsFor(descriptor).forwards; forwards != nullptr) {
@@ -2875,6 +2876,7 @@ static std::int64_t SendWithoutSignal(int descriptor, const void* buffer, std::u
     return result < 0 ? Fail(SendError(*socket)) : result;
 }
 std::int64_t APS5_VABI recv_nid_postfix(int descriptor, void* buffer, std::uint64_t length, int flags) {
+    QueueReadyNotesOfWatchedKqueues(static_cast<std::uintptr_t>(descriptor));
     if (const auto* forwards = ForwardsFor(descriptor).forwards; forwards != nullptr) {
         if ((flags & ~GuestReceiveFlags) != 0) return Fail(45);
         if (length > INT_MAX) return Fail(40);
@@ -3207,6 +3209,7 @@ static std::int64_t SendToWithoutSignal(int descriptor, const void* buffer, std:
 }
 std::int64_t APS5_VABI recvfrom_nid_postfix(int descriptor, void* buffer, std::uint64_t length,
     int flags, void* address, std::uint32_t* addressLength) {
+    QueueReadyNotesOfWatchedKqueues(static_cast<std::uintptr_t>(descriptor));
     std::uint32_t capacity = 0;
     if (addressLength && !GuestCopyIn_nid_no_patch(&capacity, addressLength, sizeof(capacity))) return Fail(14);
     if (const auto* forwards = ForwardsFor(descriptor).forwards; forwards != nullptr) {
@@ -3676,6 +3679,7 @@ static std::vector<unsigned char> ArrivalTimestamps(const Socket& socket, int ke
     return records;
 }
 std::int64_t APS5_VABI recvmsg_nid_postfix(int descriptor, GuestMsghdr* message, int flags) {
+    QueueReadyNotesOfWatchedKqueues(static_cast<std::uintptr_t>(descriptor));
     GuestMsghdr header{};
     if (!message || !ReadGuest(&header, message, sizeof(header))) return Fail(14);
     if (header.iovLength < 0 || header.iovLength > 1024) return Fail(40);

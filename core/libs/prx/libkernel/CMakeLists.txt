@@ -2819,6 +2819,8 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
     set_tests_properties(guest_kqueue PROPERTIES TIMEOUT 20)
     add_test(NAME guest_kqueue_cleared_race COMMAND guest_kqueue_tests cleared-race)
     set_tests_properties(guest_kqueue_cleared_race PROPERTIES TIMEOUT 30)
+    add_test(NAME guest_kqueue_watched COMMAND guest_kqueue_tests watched)
+    set_tests_properties(guest_kqueue_watched PROPERTIES TIMEOUT 20)
     add_test(NAME guest_kqueue_edges COMMAND guest_kqueue_tests edges)
     set_tests_properties(guest_kqueue_edges PROPERTIES TIMEOUT 60)
     if(WIN32)
