@@ -85,7 +85,7 @@ std::string Hex(std::uint32_t value) {
     return text;
 }
 
-ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint32_t waveSize = 32u, bool spanned = false, std::uint32_t threads = 0u) {
+ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint32_t waveSize = 32u, bool spanned = false, std::uint32_t threads = 0u, std::uint32_t hostLanes = 0u) {
     std::vector<std::uint32_t> userData(8, 0u);
     const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(Output.size() * 4u));
     std::copy(output.begin(), output.end(), userData.begin());
@@ -101,6 +101,7 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, std::
         {0, 0, 0, 128}
     };
     request.target.spannedWaves = spanned;
+    if (hostLanes != 0u) request.target.subgroupSize = hostLanes;
     request.useCache = false;
     return ShaderRecompiler::Recompile(request);
 }
@@ -144,6 +145,16 @@ void Check(bool int64Atomics, const std::string& layout) {
     }
 }
 
+void CheckSingleLaneHostRefused(AgcDriver::VulkanDevice& device) {
+    std::string refusal;
+    try {
+        static_cast<void>(Compile(device, ConcurrentCode, 32u, false, 0u, 1u));
+    } catch (const std::exception& error) {
+        refusal = error.what();
+    }
+    Require(refusal.find("cannot elect one invocation across this guest wave") != std::string::npos, "scalar atomics on a host subgroup of one lane were not refused: " + refusal);
+}
+
 void CheckConcurrentAtomics(AgcDriver::VulkanDevice& device, std::uint32_t threads) {
     constexpr std::uint32_t workgroups = 16u;
     Output.fill(0u);
@@ -167,7 +178,10 @@ int main() {
         if (device->Target().subgroupSize < 32u) {
             Run(*device, code, 32u, false, 1u);
             Check(int64Atomics, "single-invocation workgroup");
-            std::puts("full wave execution requires a host subgroup of at least 32 lanes");
+            for (const std::uint32_t waveSize : {32u, 64u}) {
+                Run(*device, code, waveSize, false);
+                Check(int64Atomics, "wave" + std::to_string(waveSize) + " across narrow subgroups");
+            }
         } else {
             for (const auto& [waveSize, spanned, layout] : {std::tuple{32u, false, "wave32"}, std::tuple{64u, false, "wave64"}, std::tuple{64u, true, "wave64 spanned"}}) {
                 if (spanned && !spannable) continue;
@@ -177,8 +191,9 @@ int main() {
         }
         if (!spannable) std::puts("skipped the spanned wave64 layout, the device has no full 32-lane compute subgroups");
         if (!int64Atomics) std::puts("skipped the 64-bit atomic rows, the device has no shaderBufferInt64Atomics");
-        CheckConcurrentAtomics(*device, device->Target().subgroupSize < 32u ? 1u : 32u);
-        if (device->Target().subgroupSize >= 64u) CheckConcurrentAtomics(*device, 64u);
+        CheckSingleLaneHostRefused(*device);
+        CheckConcurrentAtomics(*device, 32u);
+        if (device->Target().subgroupSize != 32u) CheckConcurrentAtomics(*device, 64u);
         std::puts("smem store/atomic tests passed");
         return 0;
     } catch (const std::exception& error) {
