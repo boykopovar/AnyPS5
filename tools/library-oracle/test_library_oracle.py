@@ -157,6 +157,38 @@ class LibcComparisonTests(unittest.TestCase):
 
 
 class KnownTests(unittest.TestCase):
+    def test_known_change_preview_is_sorted_and_uses_write_rules(self):
+        known = {"case_b": ("crash", "old", ""), "case_a": ("crash", "old", ""),
+                 "case_skip": ("skip", "environment", "")}
+        findings = {"case_z": ("throw", "new"), "case_m": ("throw", "new"),
+                    "case_b": ("throw", "changed")}
+        changes = library_oracle.known_changes(known, findings, {"case_a", "case_b", "case_m", "case_z", "case_skip"})
+        self.assertEqual(changes, dict(added=["case_m", "case_z"], removed=["case_a"], modified=["case_b"]))
+
+    def test_preview_cli_does_not_change_known_bytes_or_modification_time(self):
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            known = root / "known.tsv"
+            known.write_bytes(b"case_a\tcrash\tknown failure\ncase_b\tskip\tenvironment\n")
+            before = known.stat()
+            golden = root / "libc.golden.tsv"
+            golden.write_text("case_a\tfixture\ncase_b\tfixture\ncase_c\tfixture\n", encoding="utf-8")
+            replay = root / "library_oracle_replay"
+            replay.write_bytes(b"runner")
+            output = io.StringIO()
+            findings = {"case_c": ("throw", "observed failure")}
+            with mock.patch.object(library_oracle, "fetch", return_value=golden), \
+                    mock.patch.object(library_oracle, "replay", return_value=(findings, "compared 3")), \
+                    mock.patch.object(library_oracle, "missing_warning", return_value=None), \
+                    redirect_stdout(output):
+                status = library_oracle.main(["libc", "--replay", str(replay), "--known", str(known), "--preview-known"])
+            self.assertEqual(status, 1)
+            self.assertEqual(output.getvalue().splitlines()[1:3], ["ADDED\tcase_c", "REMOVED\tcase_a"])
+            self.assertEqual(known.read_bytes(), b"case_a\tcrash\tknown failure\ncase_b\tskip\tenvironment\n")
+            self.assertEqual(known.stat().st_mtime_ns, before.st_mtime_ns)
+
     def test_expected_fault_transitions_are_reported_without_changing_the_verdict(self):
         cases = (("crash", "hang", "TRANSITION\tcase_a\tcrash -> hang"),
                  ("hang", "crash", "TRANSITION\tcase_a\thang -> crash"),
