@@ -401,6 +401,19 @@ unsigned DoubleHash(unsigned key) {
     return key;
 }
 
+class ProbeStep {
+public:
+    explicit ProbeStep(unsigned hash)
+        : m_isQuadratic(NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616)
+        , m_step(m_isQuadratic ? 1 : 1 | DoubleHash(hash)) {}
+
+    unsigned Next() { return m_isQuadratic ? m_step++ : m_step; }
+
+private:
+    bool m_isQuadratic;
+    unsigned m_step;
+};
+
 unsigned* Metadata(ParsedContentTypeParameter* table) {
     return reinterpret_cast<unsigned*>(table);
 }
@@ -427,7 +440,7 @@ ParsedContentTypeParameter* Probe(ParsedContentTypeParameter* table, const Strin
     const unsigned sizeMask = Metadata(table)[TableSizeMaskOffset];
     const unsigned hash = KeyHash(key);
     unsigned index = hash & sizeMask;
-    unsigned step = 0;
+    ProbeStep step(hash);
     while (true) {
         ParsedContentTypeParameter* entry = table + index;
         if (!entry->name) {
@@ -438,8 +451,7 @@ ParsedContentTypeParameter* Probe(ParsedContentTypeParameter* table, const Strin
             found = true;
             return entry;
         }
-        if (!step) step = 1 | DoubleHash(hash);
-        index = (index + step) & sizeMask;
+        index = (index + step.Next()) & sizeMask;
     }
 }
 
@@ -634,14 +646,13 @@ Text LookupGuestParameter(const ParsedContentTypeParameter* table, const Text& n
         hash = KeyHash(hostKey.impl);
     }
     unsigned index = hash & meta.tableSizeMask;
-    unsigned step = 0;
+    ProbeStep step(hash);
     for (unsigned probes = 0; probes < meta.tableSize; ++probes) {
         const ParsedContentTypeParameter entry = ReadGuestValue(table + index, function);
         if (!entry.name) return {};
         const Text entryName = TextOfGuest(entry.name, function);
         if (entryName.units == nameText.units) return TextOfGuest(entry.value, function);
-        if (!step) step = 1 | DoubleHash(hash);
-        index = (index + step) & meta.tableSizeMask;
+        index = (index + step.Next()) & meta.tableSizeMask;
     }
     NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 }

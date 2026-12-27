@@ -101,16 +101,31 @@ unsigned KeyCount(const ParsedContentTypeParameter* table) {
     return reinterpret_cast<const unsigned*>(table)[-3];
 }
 
-const StringImpl* Lookup(const ParsedContentType& value, const char* name) {
-    if (!value.m_parameterValues) return nullptr;
-    for (unsigned index = 0; index < TableSize(value.m_parameterValues); ++index) {
-        const ParsedContentTypeParameter& entry = value.m_parameterValues[index];
-        if (entry.name && Equals(entry.name, name)) return entry.value;
-    }
-    return nullptr;
+NKWebKit::WebKitVersion currentVersion;
+
+unsigned ProgramStep(unsigned hash, unsigned probeCount) {
+    if (currentVersion == NKWebKit::WebKitVersion::V616) return probeCount;
+    unsigned key = ~hash + (hash >> 23);
+    key ^= key << 12;
+    key ^= key >> 7;
+    key ^= key << 2;
+    key ^= key >> 20;
+    return key | 1;
 }
 
-NKWebKit::WebKitVersion currentVersion;
+const StringImpl* Lookup(const ParsedContentType& value, const char* name) {
+    const ParsedContentTypeParameter* table = value.m_parameterValues;
+    if (!table) return nullptr;
+    const String key = Make(name);
+    const unsigned hash = _ZNK3WTF10StringImpl12hashSlowCaseEv(key.impl);
+    unsigned index = hash;
+    for (unsigned probeCount = 1;; ++probeCount) {
+        const ParsedContentTypeParameter& entry = table[index & (TableSize(table) - 1)];
+        if (!entry.name) return nullptr;
+        if (Equals(entry.name, name)) return entry.value;
+        index += ProgramStep(hash, probeCount);
+    }
+}
 
 std::optional<ParsedContentType> Create(const String& input, Mode mode) {
     return ReturnedOptional::Read<ParsedContentType>(currentVersion, _ZN7WebCore17ParsedContentType6createERKN3WTF6StringENS_4ModeE, &input, mode);
@@ -429,13 +444,14 @@ void TestRfc2045() {
 
 void TestTableGrowth() {
     std::string text = "a/b";
-    for (int index = 0; index < 20; ++index) text += ";p" + std::to_string(index) + "=" + std::to_string(index);
+    for (int index = 0; index < 40; ++index) text += ";p" + std::to_string(index) + "=" + std::to_string(index);
     String input = Make(text.c_str());
     std::optional<ParsedContentType> result = Create(input, Mode::MimeSniff);
     Require(result.has_value());
-    Require(KeyCount(result->m_parameterValues) == 20);
-    Require(TableSize(result->m_parameterValues) == 32);
-    Require(result->m_parameterNames.size == 20);
+    Require(KeyCount(result->m_parameterValues) == 40);
+    Require(TableSize(result->m_parameterValues) == 64);
+    Require(result->m_parameterNames.size == 40);
+    for (int index = 0; index < 40; ++index) Require(Equals(Lookup(*result, ("p" + std::to_string(index)).c_str()), std::to_string(index).c_str()));
     String serialized = _ZNK7WebCore17ParsedContentType9serializeEv(&*result);
     Require(Equals(serialized.impl, text.c_str()));
     Destroy(result);
