@@ -248,6 +248,25 @@ def validate_entry(directory, entry):
     return patch, {name: digest.lower() for name, digest in targets.items()}, metadata
 
 
+def filter_duplicate_verified_ids(matches, records_by_number, emit):
+    id_counts = Counter(catalog_metadata["id"] for _, _, _, _, catalog_metadata in matches
+                        if "id" in catalog_metadata)
+    if not any(count > 1 for count in id_counts.values()):
+        return matches
+    unique = []
+    for match in matches:
+        number, entry, patch, targets, catalog_metadata = match
+        identifier = catalog_metadata.get("id")
+        if identifier is not None and id_counts[identifier] > 1:
+            record = records_by_number[number]
+            record.pop("conversion_options", None)
+            record.update(status="rejected", reason=f"duplicate verified id {identifier!r}")
+            emit(f"Catalog entry {number} ({entry['patch']!r}): rejected: duplicate verified id {identifier!r}")
+        else:
+            unique.append(match)
+    return unique
+
+
 def resolve_path(path):
     path = Path(path)
     try:
@@ -339,9 +358,11 @@ def main(argv=None):
             emit(f"{prefix}: no catalog entry for {title} {version}.")
             return finish(1, "no_match")
         relinker_errors = False
+        records_by_number = {}
         for number, entry in entries:
             record = {"number": number, "patch": entry.get("patch"), "status": "rejected"}
             report["entries"].append(record)
+            records_by_number[number] = record
             label = f"Catalog entry {number} ({entry.get('patch')!r})"
             try:
                 patch, targets, catalog_metadata = validate_entry(catalog, entry)
@@ -404,20 +425,7 @@ def main(argv=None):
             record.update(status="verified", targets=targets, metadata=catalog_metadata,
                           conversion_options=conversion_arguments(args, patch))
             matches.append((number, entry, patch, targets, catalog_metadata))
-        id_counts = Counter(catalog_metadata["id"] for _, _, _, _, catalog_metadata in matches if "id" in catalog_metadata)
-        if any(count > 1 for count in id_counts.values()):
-            unique = []
-            for match in matches:
-                number, entry, patch, targets, catalog_metadata = match
-                identifier = catalog_metadata.get("id")
-                if identifier is not None and id_counts[identifier] > 1:
-                    record = next(record for record in report["entries"] if record["number"] == number)
-                    record.pop("conversion_options", None)
-                    record.update(status="rejected", reason=f"duplicate verified id {identifier!r}")
-                    emit(f"Catalog entry {number} ({entry['patch']!r}): rejected: duplicate verified id {identifier!r}")
-                else:
-                    unique.append(match)
-            matches = unique
+        matches = filter_duplicate_verified_ids(matches, records_by_number, emit)
         if args.list_verified and matches:
             emit(f"Verified catalog entries: {len(matches)}")
             emit("Choose one patch file; listed entries are not combined.")
