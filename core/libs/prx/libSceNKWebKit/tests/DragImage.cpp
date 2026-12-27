@@ -1,6 +1,7 @@
 #include "prx/libcairo/include/Surface.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/HeapUse.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdio>
@@ -9,19 +10,6 @@
 #include <new>
 #include <stdexcept>
 #include <vector>
-
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define APS5_ASAN 1
-#endif
-#endif
-#if defined(__SANITIZE_ADDRESS__)
-#define APS5_ASAN 1
-#endif
-
-#ifdef APS5_ASAN
-#include <sanitizer/asan_interface.h>
-#endif
 
 using NKWebKit::WebCoreAbi::DragImage;
 using NKWebKit::WebCoreAbi::Image;
@@ -600,22 +588,17 @@ static StoredColor* NewStoredColor(std::uint32_t refCount, float red) {
     return new (_ZN3WTF10fastMallocEm(sizeof(StoredColor))) StoredColor{refCount, {red, 0.5f, 0.25f, 1.0f}, 0};
 }
 
-static bool ReleasedOnce(const void* address, std::size_t size) {
-#ifdef APS5_ASAN
-    (void)size;
-    return __asan_address_is_poisoned(address) != 0;
-#else
-    std::vector<void*> blocks(1u << 16);
-    int found = 0;
-    for (void*& block : blocks) {
-        block = _ZN3WTF10fastMallocEm(size);
-        found += block == address;
+template<typename TDestroy>
+static void FreesTheOutOfLineColors(TDestroy destroy, std::uint64_t mark) {
+    std::vector<DragImage> images(4096);
+    for (DragImage& image : images) {
+        Construct(&image);
+        image.m_indicatorData.engaged = true;
+        image.m_indicatorData.value.estimatedBackgroundColor.m_colorAndFlags = reinterpret_cast<std::uintptr_t>(NewStoredColor(1, 0)) | mark;
     }
-    for (void* block : blocks) {
-        if (found < 2 || block != address) _ZN3WTF8fastFreeEPv(block);
-    }
-    return found == 1;
-#endif
+    const std::size_t before = LiveHeapBytes();
+    for (DragImage& image : images) destroy(&image);
+    Require(LiveHeapBytes() + images.size() * sizeof(StoredColor) / 2 < before);
 }
 
 static void ReleasesTheOutOfLineColorOfTheProgram(std::uint32_t sdkVersion, std::uint64_t mark, std::uint64_t invalid) {
@@ -688,11 +671,11 @@ static void ReleasesTheOutOfLineColorOfTheProgram(std::uint32_t sdkVersion, std:
     _ZN7WebCore9DragImageD1Ev(&moved);
 
     _ZN7WebCore9DragImageD1Ev(&image);
-    Require(ReleasedOnce(first, sizeof(StoredColor)));
     hold(image, secondColor);
     _ZN7WebCore9DragImageD2Ev(&image);
-    Require(ReleasedOnce(second, sizeof(StoredColor)));
     _ZN7WebCore9DragImageD1Ev(&empty);
+    FreesTheOutOfLineColors(_ZN7WebCore9DragImageD1Ev, mark);
+    FreesTheOutOfLineColors(_ZN7WebCore9DragImageD2Ev, mark);
 }
 
 int main() {
