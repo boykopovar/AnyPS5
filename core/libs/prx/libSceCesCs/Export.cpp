@@ -382,6 +382,11 @@ bool isSjis(const void* profile) {
     return copyProfileTag(profile, bytes) && isSjisBytes(bytes);
 }
 
+bool startsWithPrintableAscii(const uint8_t* source, uint32_t sourceMax) {
+    uint8_t first = 0;
+    return source && sourceMax != 0 && CesGuest::CopyIn(&first, source, sizeof(first)) && first >= 0x20 && first <= 0x7E;
+}
+
 bool isEucJis2004(const void* profile) {
     return hasTag(profile, EUC_JIS2004_TAG);
 }
@@ -2811,7 +2816,7 @@ int APS5_VABI sceCesEucJpToUtf8(const void* profile, const uint8_t* eucBuffer, u
     if (eucLength && !CesGuest::Store(eucLength, uint32_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
     if (utf8Length && !CesGuest::Store(utf8Length, uint32_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
     if (!profile) return CES_ERROR_INVALID_PROFILE;
-    if (!isEucJp(profile)) return CES_ERROR_INVALID_PARAMETER;
+    if (!isEucJp(profile) && !(hasSheetTag(profile, SJIS_TAG) && startsWithPrintableAscii(eucBuffer, eucMax))) return CES_ERROR_INVALID_PARAMETER;
     if (!eucBuffer || eucMax == 0) return CES_ERROR_INVALID_SRC_BUFFER;
     uint32_t consumed = 0;
     uint32_t code = 0;
@@ -2849,17 +2854,18 @@ int APS5_VABI sceCesSJisToUtf8(const void* profile, const uint8_t* sjisBuffer, u
         if (utf8Length && !CesGuest::Store(utf8Length, uint32_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
         return !profile ? CES_ERROR_INVALID_PROFILE : CES_ERROR_INVALID_SRC_BUFFER;
     }
+    const auto accepts = hasSheetTag(profile, EUC_JP_TAG) && startsWithPrintableAscii(sjisBuffer, sjisMax) ? isEucJp : isSjis;
     if (!utf8Buffer) {
         uint8_t encoded[4];
         uint32_t length = 0;
         uint32_t code = 0;
-        if (decodeProfiled(isSjis, profile, sjisBuffer, sjisMax, encoded, length, code) == 0) {
+        if (decodeProfiled(accepts, profile, sjisBuffer, sjisMax, encoded, length, code) == 0) {
             if (sjisSize && !CesGuest::Store(sjisSize, length)) return CES_ERROR_INVALID_DST_BUFFER;
             if (utf8Length) CesGuest::Store(utf8Length, encodeUtf8(code, encoded));
             return CES_ERROR_INVALID_DST_BUFFER;
         }
     }
-    return profiledToUtf8(isSjis, profile, sjisBuffer, sjisMax, sjisSize, utf8Buffer, utf8Max, utf8Length);
+    return profiledToUtf8(accepts, profile, sjisBuffer, sjisMax, sjisSize, utf8Buffer, utf8Max, utf8Length);
 }
 
 int APS5_VABI sceCesSJisToUtf16(const void* profile, const uint8_t* sjisBuffer, uint32_t sjisMax, uint32_t* sjisSize, uint16_t* utf16Buffer, uint32_t utf16Max, uint32_t* utf16Length) {
