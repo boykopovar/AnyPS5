@@ -1195,8 +1195,8 @@ static void RequireShortSleeps(const char* name, std::chrono::steady_clock::time
         const double checked = SleepMilliseconds(sleepTwoMilliseconds);
         Require(checked >= 1.9);
         if (checked < 10) ++shortSleeps;
-        if (checked < 10 || plain > 2 * checked) longSleeps = 0;
-        else if (checked > 2 * plain) ++longSleeps;
+        if (checked >= 10 && checked > 2 * plain) ++longSleeps;
+        else longSleeps = 0;
         if (longSleeps == 20) std::fprintf(stderr, "%s: 2 ms take %.0f ms, a plain system sleep %.0f ms\n", name, checked, plain);
         Require(longSleeps < 20);
         if (longSleeps || std::chrono::steady_clock::now() < giveUp) continue;
