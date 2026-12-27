@@ -13,7 +13,7 @@
 - [Document tree exports by system version](../../../core/libs/prx/libSceNKWebKit/src/DomExportSupport.hpp) (libSceNKWebKit) - only programs of system versions 6.00 to 8.60 can use them. Older and newer programs have WebKit 610 or 616, whose nodes, elements and documents have other layouts and virtual functions, so every export that takes such an object throws `NotImplemented_nid_no_patch` for them. Loading a page does not depend on this.
 - [Id and name maps](../../../core/libs/prx/libSceNKWebKit/src/DomTree.cpp) (libSceNKWebKit) - the two maps of `TreeScope` are host containers behind the upstream members, so guest code that reads a `TreeScopeOrderedMap` itself misreads them.
 - [Moving parsed nodes](../../../core/libs/prx/libSceNKWebKit/src/HtmlConstructionSite.cpp) (libSceNKWebKit) - a move that would put a node into itself or into one of its descendants is skipped; upstream has no check there.
-- [Element attributes](../../../core/libs/prx/libSceNKWebKit/src/DomExports.cpp) (libSceNKWebKit) - `getAttribute`, `hasAttribute` and `isEqualNode` throw when the `style` attribute or an animated SVG attribute has to be synchronized first. `shadowHost` throws inside a shadow tree.
+- [Element attributes](../../../core/libs/prx/libSceNKWebKit/src/ElementAttributes.cpp) (libSceNKWebKit) - every export that reads attributes throws when the `style` attribute or an animated SVG attribute has to be synchronized first. [`shadowHost`](../../../core/libs/prx/libSceNKWebKit/src/DomExports.cpp) throws inside a shadow tree.
 
 ## remove `_ZN7WebCore13CharacterData13substringDataEjj`
 

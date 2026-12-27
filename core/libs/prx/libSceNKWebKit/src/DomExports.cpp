@@ -208,6 +208,7 @@
 #include "prx/libSceNKWebKit/include/WebCoreParsersExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/DomExportSupport.hpp"
+#include "prx/libSceNKWebKit/src/ElementAttributes.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
 #include <algorithm>
@@ -224,7 +225,10 @@ using namespace NKWebKit::WebCoreAbi;
 namespace Dom = NKWebKit::Dom;
 using Dom::AsAtom;
 using Dom::Checked;
+using Dom::FindSynchronizedAttribute;
 using Dom::NullAtom;
+using Dom::SynchronizeAllAttributes;
+using Dom::ValueOf;
 namespace Markup = NKWebKit::Markup;
 namespace WtfAbi = NKWebKit::WtfAbi;
 using NKWebKit::WtfAbi::AtomString;
@@ -249,45 +253,8 @@ const AtomString& NullIfEmpty(const AtomString& atom) {
     return IsEmpty(atom.string.impl) ? NullAtom() : atom;
 }
 
-void SynchronizeStyleAttribute(const Element& element) {
-    if (element.elementData && element.elementData->arraySizeAndFlags & ElementDataFlagStyleAttributeIsDirty)
-        NotImplemented_nid_no_patch("WebCore::StyledElement::synchronizeStyleAttributeInternal");
-}
-
-void SynchronizeSvgAttributes(const Element& element) {
-    if (element.elementData && element.elementData->arraySizeAndFlags & ElementDataFlagAnimatedSVGAttributesAreDirty)
-        NotImplemented_nid_no_patch("WebCore::SVGElement::synchronizeAttribute");
-}
-
-void SynchronizeAttributes(const Element& element) {
-    SynchronizeStyleAttribute(element);
-    SynchronizeSvgAttributes(element);
-}
-
-const AtomString& ValueOf(const Attribute* attribute) {
-    return attribute ? AsAtom(attribute->value) : NullAtom();
-}
-
-const Attribute* FindAttributeByName(const Element& element, const WebCore::QualifiedNameImpl& name) {
-    if (&name == Markup::NameForNode(Dom::NodeName::styleAttr).Get()) SynchronizeStyleAttribute(element);
-    SynchronizeSvgAttributes(element);
-    return Dom::FindAttribute(element, name);
-}
-
-const Attribute* FindAttributeByName(const Element& element, const AtomString& qualifiedName) {
-    const bool isStyle = Dom::IgnoresAttributeCase(element) ? WtfAbi::EqualsLettersIgnoringAsciiCase(qualifiedName.string.impl, "style") : WtfAbi::EqualsLiteral(qualifiedName.string.impl, "style");
-    if (isStyle) SynchronizeStyleAttribute(element);
-    SynchronizeSvgAttributes(element);
-    return Dom::FindAttribute(element, qualifiedName.string);
-}
-
-const Attribute* FindAttributeByNamespace(const Element& element, const AtomString& namespaceURI, const AtomString& localName) {
-    if (!element.elementData) return nullptr;
-    return FindAttributeByName(element, *Markup::Name(String(), localName.string, namespaceURI.string).Get());
-}
-
 WtfAbi::StringView AttributeView(const Element* self, const WebCore::QualifiedName* attributeName, const char* function) {
-    const Attribute* attribute = FindAttributeByName(Checked(self, function), Checked(Checked(attributeName, function).m_impl, function));
+    const Attribute* attribute = FindSynchronizedAttribute(Checked(self, function), Checked(Checked(attributeName, function).m_impl, function));
     return WtfAbi::ViewOf(attribute ? attribute->value : nullptr);
 }
 
@@ -323,7 +290,7 @@ const AtomString& LocateDefaultNamespace(const Node& node, const AtomString& pre
     for (const Element* element = NamespaceStart(node); element; element = Dom::ParentElement(*element)) {
         const WebCore::QualifiedNameImpl& tagName = *element->tagName;
         if (tagName.m_namespace && WtfAbi::EqualStrings(tagName.m_prefix, prefix.string.impl)) return AsAtom(tagName.m_namespace);
-        SynchronizeAttributes(*element);
+        SynchronizeAllAttributes(*element);
         for (const Attribute& attribute : Dom::AttributesOf(*element)) {
             const WebCore::QualifiedNameImpl& name = *attribute.name;
             if (Markup::FindNamespace(name.m_namespace) != Markup::Namespace::XMLNS) continue;
@@ -338,7 +305,7 @@ const AtomString& LocateDefaultNamespace(const Node& node, const AtomString& pre
 const AtomString& LocateNamespacePrefix(const Node& node, const AtomString& namespaceURI) {
     for (const Element* element = NamespaceStart(node); element; element = Dom::ParentElement(*element)) {
         if (WtfAbi::EqualStrings(element->tagName->m_namespace, namespaceURI.string.impl)) return AsAtom(element->tagName->m_prefix);
-        SynchronizeAttributes(*element);
+        SynchronizeAllAttributes(*element);
         for (const Attribute& attribute : Dom::AttributesOf(*element)) {
             if (WtfAbi::EqualsLiteral(attribute.name->m_prefix, "xmlns") && WtfAbi::EqualStrings(attribute.value, namespaceURI.string.impl))
                 return AsAtom(attribute.name->m_localName);
@@ -358,8 +325,8 @@ bool HaveEqualValues(const Node& left, const Node& right) {
     case Dom::NodeType::Element: {
         const auto& leftElement = static_cast<const Element&>(left);
         const auto& rightElement = static_cast<const Element&>(right);
-        SynchronizeAttributes(leftElement);
-        SynchronizeAttributes(rightElement);
+        SynchronizeAllAttributes(leftElement);
+        SynchronizeAllAttributes(rightElement);
         return leftElement.tagName == rightElement.tagName && Dom::HaveEquivalentAttributes(leftElement, rightElement);
     }
     case Dom::NodeType::Text:
@@ -521,32 +488,32 @@ ExceptionOrString APS5_VABI _ZN7WebCore13CharacterData13substringDataEjj(Charact
 }
 
 const AtomString* APS5_VABI _ZNK7WebCore7Element12getAttributeERKNS_13QualifiedNameE(const Element* self, const WebCore::QualifiedName* name) {
-    return &ValueOf(FindAttributeByName(Checked(self, __func__), Checked(Checked(name, __func__).m_impl, __func__)));
+    return &ValueOf(FindSynchronizedAttribute(Checked(self, __func__), Checked(Checked(name, __func__).m_impl, __func__)));
 }
 
 const AtomString* APS5_VABI _ZNK7WebCore7Element12getAttributeERKN3WTF10AtomStringE(const Element* self, const AtomString* qualifiedName) {
-    return &ValueOf(FindAttributeByName(Checked(self, __func__), Checked(qualifiedName, __func__)));
+    return &ValueOf(FindSynchronizedAttribute(Checked(self, __func__), Checked(qualifiedName, __func__).string));
 }
 
 const AtomString* APS5_VABI _ZNK7WebCore7Element14getAttributeNSERKN3WTF10AtomStringES4_(const Element* self, const AtomString* namespaceURI, const AtomString* localName) {
-    return &ValueOf(FindAttributeByNamespace(Checked(self, __func__), Checked(namespaceURI, __func__), Checked(localName, __func__)));
+    return &ValueOf(FindSynchronizedAttribute(Checked(self, __func__), Checked(namespaceURI, __func__).string, Checked(localName, __func__).string));
 }
 
 bool APS5_VABI _ZNK7WebCore7Element12hasAttributeERKNS_13QualifiedNameE(const Element* self, const WebCore::QualifiedName* name) {
-    return FindAttributeByName(Checked(self, __func__), Checked(Checked(name, __func__).m_impl, __func__)) != nullptr;
+    return FindSynchronizedAttribute(Checked(self, __func__), Checked(Checked(name, __func__).m_impl, __func__)) != nullptr;
 }
 
 bool APS5_VABI _ZNK7WebCore7Element12hasAttributeERKN3WTF10AtomStringE(const Element* self, const AtomString* qualifiedName) {
-    return FindAttributeByName(Checked(self, __func__), Checked(qualifiedName, __func__)) != nullptr;
+    return FindSynchronizedAttribute(Checked(self, __func__), Checked(qualifiedName, __func__).string) != nullptr;
 }
 
 bool APS5_VABI _ZNK7WebCore7Element14hasAttributeNSERKN3WTF10AtomStringES4_(const Element* self, const AtomString* namespaceURI, const AtomString* localName) {
-    return FindAttributeByNamespace(Checked(self, __func__), Checked(namespaceURI, __func__), Checked(localName, __func__)) != nullptr;
+    return FindSynchronizedAttribute(Checked(self, __func__), Checked(namespaceURI, __func__).string, Checked(localName, __func__).string) != nullptr;
 }
 
 bool APS5_VABI _ZNK7WebCore7Element13hasAttributesEv(const Element* self) {
     const Element& element = Checked(self, __func__);
-    SynchronizeAttributes(element);
+    SynchronizeAllAttributes(element);
     return !Dom::AttributesOf(element).empty();
 }
 
