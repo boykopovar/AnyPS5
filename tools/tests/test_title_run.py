@@ -980,6 +980,8 @@ class PreparationTests(unittest.TestCase):
             ('{"titles":{"PPSA00001":{"name":"Test","runs":[{"outcome":"rendering","report":[1]}]}}}', "report must be an object"),
             ('{"titles":{"PPSA00001":{"name":"Test","runs":[{"outcome":"rendering","report":{"shaders":[1]}}]}}}', "shaders must be an object"),
             ('{"titles":{"PPSA00001":{"name":"Test","runs":[{"outcome":"rendering","report":{"missing":[1]}}]}}}', "missing must be a list of objects"),
+            ('{"titles":{"PPSA00001":{"name":"Test","runs":[{"outcome":"rendering","report":{"missing":[{"calls":2}]}}]}}}',
+             "comparison title PPSA00001 report missing must be a list of named functions"),
         )
         for text, message in cases:
             with self.subTest(message=message):
@@ -2415,6 +2417,14 @@ class CompareTests(unittest.TestCase):
         self.assertIsNone(compared["missingFunctions"])
         self.assertEqual(compared["missingFunctionsTruncated"], {"before": None, "now": None})
 
+    def test_named_missing_function_without_a_library_still_compares(self):
+        before = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 1.0,
+                                         "report": {"missing": [{"name": "sceExample", "calls": 2}]}}])
+        now = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 1.0,
+                                       "report": {"missing": []}}])
+        diff = feature("compare_runs")(now, before)["PPSA00001"]["missingFunctions"]
+        self.assertEqual(diff["onlyBefore"], [{"library": None, "name": "sceExample", "calls": 2}])
+
     def test_unsupported_instructions_are_diffed_by_encoding_opcode_and_modifiers(self):
         before = {"unsupported": [{"encoding": "VOP3", "opcode": "V_FOO", "opcodeValue": 4, "modifiers": ["clamp"], "count": 2},
                                   {"encoding": None, "opcode": None, "opcodeValue": 9, "modifiers": None, "count": 1}]}
@@ -2712,6 +2722,14 @@ class RunReportTests(unittest.TestCase):
         self.assertEqual(report["unsupported"][0]["opcode"], "V_FOO")
         self.assertEqual(report["truncated"], {"functions": 0, "unsupported": 0})
 
+    def test_unidentifiable_covered_function_list_is_unavailable_without_losing_other_metrics(self):
+        document = self.report(missing={"functions": [
+            {"library": "libSceNet", "name": "sceNetFoo", "calls": 3}, {"calls": 2}]})
+        report = self.read(document)
+        self.assertIsNone(report["missing"])
+        self.assertEqual(report["averageFps"], 59.9)
+        self.assertEqual(report["shaders"]["compiled"], 12)
+
     def test_cache_hits_are_optional(self):
         document = self.report()
         del document["shaders"]["cacheHits"]
@@ -2782,10 +2800,13 @@ class RunReportTests(unittest.TestCase):
         self.assertEqual(report["shaders"], {"compiled": None, "failed": None, "cacheHits": None})
         self.assertIsNone(report["unsupported"])
 
-    def test_list_entries_that_are_not_objects_are_dropped(self):
+    def test_unidentifiable_function_entry_makes_the_covered_list_unavailable(self):
         report = self.read(self.report(missing={"functions": [1, {"name": "f", "calls": None}]}))
+        self.assertIsNone(report["missing"])
+
+    def test_named_function_without_a_library_is_kept(self):
+        report = self.read(self.report(missing={"functions": [{"name": "f", "calls": None}]}))
         self.assertEqual(report["missing"], [{"name": "f", "calls": None}])
-        self.assertEqual(title_run.tally(report["missing"], ["name"], "calls"), {'["f"]': 0})
 
 
 class InsideTests(unittest.TestCase):
