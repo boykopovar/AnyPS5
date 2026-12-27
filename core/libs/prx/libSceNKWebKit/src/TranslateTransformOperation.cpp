@@ -44,6 +44,7 @@
  *
  */
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/WebCore/platform/Length.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/WebCore/platform/Length.cpp
 /*
  * Copyright (C) 1999 Lars Knoll (knoll@kde.org)
  *           (C) 1999 Antti Koivisto (koivisto@kde.org)
@@ -290,6 +291,22 @@ std::optional<WebCore::TransformOperation::Type> SharedPrimitiveType(
     return SharedPrimitiveTypeOfTypes(PrimitiveTypeOf(self), PrimitiveTypeOf(*otherTranslate));
 }
 
+WebCore::Length BlendValues(const WebCore::Length& from, const WebCore::Length& to, double progress) {
+    const float fromValue = IsZero(from) ? 0.0f : LengthValue(from);
+    const float toValue = IsZero(to) ? 0.0f : LengthValue(to);
+    return WebCore::Length{static_cast<float>(fromValue + (toValue - fromValue) * progress), IsZero(to) ? from.type() : to.type()};
+}
+
+WebCore::Length BlendLength610(const WebCore::Length& from, const WebCore::Length& to, double progress) {
+    if (from.isAuto() || to.isAuto()) return progress < 0.5 ? from : to;
+    if (from.type() == WebCore::LengthType::Undefined || to.type() == WebCore::LengthType::Undefined) return to;
+    if (from.isCalculated() || to.isCalculated()) NotImplemented_nid_no_patch(__func__);
+    if (IsZero(from) || IsZero(to) || from.type() == to.type()) return BlendValues(from, to, progress);
+    if (progress <= 0) return from;
+    if (progress >= 1) return to;
+    NotImplemented_nid_no_patch(__func__);
+}
+
 WebCore::Length BlendLength(const WebCore::Length& from, const WebCore::Length& to, double progress);
 
 WebCore::Length BlendMixedTypes(const WebCore::Length& from, const WebCore::Length& to, double progress) {
@@ -309,6 +326,7 @@ WebCore::Length BlendMixedTypes(const WebCore::Length& from, const WebCore::Leng
 }
 
 WebCore::Length BlendLength(const WebCore::Length& from, const WebCore::Length& to, double progress) {
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610) return BlendLength610(from, to, progress);
     if ((from.isAuto() || to.isAuto())
         || from.type() == WebCore::LengthType::Undefined || to.type() == WebCore::LengthType::Undefined) {
         return progress < 0.5 ? from : to;
@@ -318,19 +336,7 @@ WebCore::Length BlendLength(const WebCore::Length& from, const WebCore::Length& 
     }
     if (progress == 0.0) return from;
     if (progress == 1.0) return to;
-
-    WebCore::LengthType resultType = to.type();
-    if (IsZero(to)) resultType = from.type();
-
-    if (resultType == WebCore::LengthType::Percent) {
-        float fromPercent = IsZero(from) ? 0.0f : LengthValue(from);
-        float toPercent = IsZero(to) ? 0.0f : LengthValue(to);
-        return WebCore::Length{static_cast<float>(fromPercent + (toPercent - fromPercent) * progress), WebCore::LengthType::Percent};
-    }
-
-    float fromValue = IsZero(from) ? 0.0f : LengthValue(from);
-    float toValue = IsZero(to) ? 0.0f : LengthValue(to);
-    return WebCore::Length{static_cast<float>(fromValue + (toValue - fromValue) * progress), resultType};
+    return BlendValues(from, to, progress);
 }
 
 TextStream& Text(TextStream& stream, const char* text) {

@@ -254,6 +254,46 @@ static void TestBlends() {
     source->deref();
 }
 
+static void TestBlendRules() {
+    struct Rule {
+        Bytes from, to;
+        double progress;
+        bool isKnown;
+        float value;
+        std::uint8_t type;
+    };
+    const bool isEarly = sdkVersion == Version5;
+    const Bytes zeroPixels = Encode(0, Fixed), zeroPercent = Encode(0, Percent), ten = Encode(10, Fixed), half = Encode(50, Percent), undefined = Encode(0, Undefined()), automatic = Encode(0, Auto);
+    const Rule rules[] = {
+        {zeroPixels, half, 0.5, true, 25, Percent},
+        {half, zeroPixels, 0.5, true, 25, Percent},
+        {zeroPercent, ten, 0.5, isEarly, 5, Fixed},
+        {ten, zeroPercent, 0.5, isEarly, 5, Fixed},
+        {zeroPixels, zeroPercent, 0.5, true, 0, isEarly ? Fixed : Percent},
+        {ten, half, 0, isEarly, 10, Fixed},
+        {ten, half, 0.5, false, 0, Fixed},
+        {ten, half, 1, true, 50, Percent},
+        {ten, half, -0.5, isEarly, 10, Fixed},
+        {ten, half, 1.5, isEarly, 50, Percent},
+        {undefined, ten, 0.25, true, isEarly ? 10.0f : 0.0f, isEarly ? Fixed : Undefined()},
+        {ten, undefined, 0.25, true, isEarly ? 0.0f : 10.0f, isEarly ? Undefined() : Fixed},
+        {automatic, ten, 0.25, true, 0, Auto},
+        {automatic, ten, 0.75, true, 10, Fixed},
+    };
+    for (const Rule& rule : rules) {
+        auto* const from = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE(Given(rule.from), Given(rule.from), Type::Translate));
+        auto* const to = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE(Given(rule.to), Given(rule.to), Type::Translate));
+        if (rule.isKnown) {
+            const Blended blended(to, from, rule.progress, false);
+            Require(IsLength(Stored(blended.operation).x, rule.value, rule.type) && IsLength(Stored(blended.operation).y, rule.value, rule.type));
+        } else {
+            Require(Stops([&] { const Blended blended(to, from, rule.progress, false); }));
+        }
+        from->deref();
+        to->deref();
+    }
+}
+
 static void TestResolvedValues() {
     using Resolve = WebCore::TransformOperationRef APS5_VABI(Operation*, const WebCore::FloatSize&);
     const Bytes ten = Encode(10, Fixed), percent = Encode(25, Percent), zero = Encode(0, Fixed), calculated = Encode(0, Calculated);
@@ -282,6 +322,7 @@ int main() {
         TestReaders();
         TestUndefined();
         TestBlends();
+        TestBlendRules();
         TestResolvedValues();
     }
     std::puts("TranslateLengths passed");
