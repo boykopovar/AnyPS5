@@ -516,17 +516,26 @@ bool ReplaceColor(ColorValue* color, ColorValue (*transform)(const ColorValue&),
 }
 
 template<typename TFilter>
+TFilter* WithUsableStorage(TFilter* filter, const char* function) {
+    if constexpr (requires { filter->RequireStorage(function); }) filter->RequireStorage(function);
+    return filter;
+}
+
+template<typename TFilter>
 struct Slots {
     static constexpr bool IsDefault = std::is_same_v<TFilter, DefaultFilter>;
     static constexpr bool IsInvertLightness = std::is_same_v<TFilter, InvertLightnessFilter>;
+    static constexpr const char* DestroyName = "WebCore::FilterOperation::~FilterOperation()";
+    static constexpr const char* CloneName = "WebCore::FilterOperation::clone() const";
+    static constexpr const char* IsEqualName = "WebCore::FilterOperation::operator== const";
     static constexpr const char* BlendName = "WebCore::FilterOperation::blend";
     static constexpr const char* TransformColorName = "WebCore::FilterOperation::transformColor(SRGBA<float>&) const";
     static constexpr const char* InverseTransformColorName = "WebCore::FilterOperation::inverseTransformColor(SRGBA<float>&) const";
 
-    static void APS5_VABI Destroy(TFilter* self) { self->~TFilter(); }
-    static void APS5_VABI DestroyAndFree(TFilter* self) { delete self; }
-    static Filter** APS5_VABI Clone(Filter** result, const TFilter* self) { return Return(result, self->Clone(), "WebCore::FilterOperation::clone() const"); }
-    static bool APS5_VABI IsEqual(const TFilter* self, const Filter& other) { return ::IsEqual(*self, &other, "WebCore::FilterOperation::operator== const"); }
+    static void APS5_VABI Destroy(TFilter* self) { WithUsableStorage(self, DestroyName)->~TFilter(); }
+    static void APS5_VABI DestroyAndFree(TFilter* self) { delete WithUsableStorage(self, DestroyName); }
+    static Filter** APS5_VABI Clone(Filter** result, const TFilter* self) { return Return(result, WithUsableStorage(self, CloneName)->Clone(), CloneName); }
+    static bool APS5_VABI IsEqual(const TFilter* self, const Filter& other) { return ::IsEqual(*WithUsableStorage(self, IsEqualName), &other, IsEqualName); }
     static Filter** APS5_VABI Blend610(Filter** result, TFilter* self, const Filter* from, double progress, bool blendToPassthrough) {
         if constexpr (IsDefault) return Return(result, FilterRef(nullptr), BlendName);
         else if constexpr (IsInvertLightness) return Return(result, BlendFilter(*self, from, {progress}, blendToPassthrough, BlendName), BlendName);
@@ -534,7 +543,7 @@ struct Slots {
     }
     static Filter** APS5_VABI Blend613(Filter** result, TFilter* self, const Filter* from, const BlendingContext& context, bool blendToPassthrough) {
         if constexpr (IsDefault) return Return(result, FilterRef(nullptr), BlendName);
-        else return Return(result, BlendFilter(*self, from, LoadGuest(&context, BlendName), blendToPassthrough, BlendName), BlendName);
+        else return Return(result, BlendFilter(*WithUsableStorage(self, BlendName), from, LoadGuest(&context, BlendName), blendToPassthrough, BlendName), BlendName);
     }
     static Filter** APS5_VABI Blend616(Filter** result, TFilter* self, const Filter* from, const NKWebKit::Transforms::BlendingContext616& context, bool blendToPassthrough) {
         if constexpr (IsDefault) return Return(result, FilterRef(nullptr), BlendName);
