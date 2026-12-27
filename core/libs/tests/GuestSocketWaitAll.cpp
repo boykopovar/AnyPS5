@@ -43,6 +43,9 @@ constexpr std::size_t Readers = 8;
 constexpr std::size_t LargeRequest = 4096;
 constexpr std::size_t SharedStreams = 6;
 constexpr int SharedRounds = 3;
+constexpr std::chrono::milliseconds RaceTimeout{100};
+constexpr std::chrono::milliseconds RaceStart{20};
+constexpr int RaceRounds = 10;
 constexpr std::chrono::seconds Limit{45};
 
 using Clock = std::chrono::steady_clock;
@@ -110,7 +113,7 @@ static void AwaitTaken(int descriptor) {
     std::this_thread::sleep_for(SplitDelay);
 }
 
-enum class Call { Recv, Recvfrom, Recvmsg };
+enum class Call { Recv, Recvfrom, Recvmsg, RecvmsgControl };
 
 static std::int64_t Receive(Call call, int descriptor, char* buffer, int flags) {
     if (call == Call::Recv) return recv_nid_postfix(descriptor, buffer, RequestSize, flags);
@@ -119,6 +122,11 @@ static std::int64_t Receive(Call call, int descriptor, char* buffer, int flags) 
     GuestMsghdr message{};
     message.iov = vectors;
     message.iovLength = 2;
+    alignas(16) std::array<char, 64> control{};
+    if (call == Call::RecvmsgControl) {
+        message.control = control.data();
+        message.controlLength = control.size();
+    }
     return recvmsg_nid_postfix(descriptor, &message, flags);
 }
 
@@ -382,6 +390,38 @@ static void AReaderTakesTheLastByte(int family) {
     std::fprintf(stderr, "wait-all: the readers got %lld of %lld bytes and left %d\n", static_cast<long long>(received), static_cast<long long>(sent), left);
 }
 
+static void OthersTakeTheOnlyByte(int family, Call call, const std::string& step) {
+    for (int round = 0; round < RaceRounds; ++round) {
+        Pair pair;
+        Connect(pair, family);
+        SetTimeout(pair.receiver, RaceTimeout);
+        std::array<Reader, Readers> readers;
+        for (auto& reader : readers) {
+            reader.thread = std::thread([&] {
+                reader.result = Receive(call, pair.receiver, reader.buffer.data(), 0);
+                reader.error = *__error_nid_postfix();
+                reader.done.store(true);
+            });
+        }
+        std::this_thread::sleep_for(RaceStart);
+        Send(pair.sender, "x", 1);
+        const bool prompt = AllDone(readers);
+        if (!prompt) Require(shutdown_nid_postfix(pair.sender, ShutWrite) == 0);
+        std::int64_t received = 0;
+        bool others = true;
+        for (auto& reader : readers) {
+            reader.thread.join();
+            if (reader.result > 0) received += reader.result;
+            else if (reader.result != -1 || reader.error != WouldBlock) others = false;
+        }
+        if (prompt && received + Queued(pair.receiver) == 1 && others) continue;
+        ++failures;
+        std::fprintf(stderr, "wait-all: %s in round %d of %s\n",
+            prompt ? "wrong results of the readers of one byte" : "a receive outlasted its timeout after another one took the only byte", round, step.c_str());
+        return;
+    }
+}
+
 static std::atomic<int> handled{0};
 
 static void APS5_VABI Handle(int, void*) {
@@ -449,6 +489,12 @@ int main() {
             for (auto& stream : streams) stream.join();
         }
     }
+    for (const int family : {Inet, Unix}) {
+        const std::string name = family == Inet ? "TCP " : "socketpair ";
+        for (const auto& [call, function] : {std::pair{Call::Recv, "recv"}, std::pair{Call::Recvfrom, "recvfrom"}, std::pair{Call::Recvmsg, "recvmsg"}})
+            OthersTakeTheOnlyByte(family, call, name + function);
+    }
+    OthersTakeTheOnlyByte(Unix, Call::RecvmsgControl, "socketpair recvmsg with a control buffer");
     PeerResets();
     return failures == 0 ? 0 : 1;
 }
