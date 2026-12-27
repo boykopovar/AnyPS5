@@ -1104,7 +1104,7 @@ void TestConstructed() {
 }
 
 std::uint8_t FileByte(std::size_t offset) {
-    return static_cast<std::uint8_t>(offset * 7u + 3u);
+    return static_cast<std::uint8_t>((offset ^ offset >> 8u ^ offset >> 16u) * 7u + 3u);
 }
 
 bool MatchesFile(const std::uint8_t* data, std::size_t offset, std::size_t bytes) {
