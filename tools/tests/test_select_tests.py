@@ -51,6 +51,25 @@ def excessively_nested_json(test):
 
 
 class SharedTargetTests(unittest.TestCase):
+    def test_explain_indexes_direct_inputs_and_separates_fixture_additions(self):
+        graph = {"closures": {"shared": ["include/shared.h"], "unrelated": []}, "tests": {
+            "alpha": {"target": "shared", "arguments": [], "registered": [], "sets": ["data"], "requires": [], "depends": []},
+            "beta": {"target": "shared", "arguments": [], "registered": [], "sets": [], "requires": [], "depends": []},
+            "consumer": {"target": "unrelated", "arguments": [], "registered": [], "sets": [], "requires": ["data"], "depends": []}}}
+        details = {}
+        picked, full = select_tests.select(graph, ["include/shared.h"], details=details)
+        self.assertEqual(full, [])
+        self.assertEqual(picked, {"alpha", "beta", "consumer"})
+        self.assertEqual(details["direct_tests"], ["alpha", "beta"])
+        self.assertEqual(details["transitive_tests"], ["consumer"])
+        self.assertEqual(details["by_input"]["include/shared.h"],
+                         {"direct": ["alpha", "beta"], "directory_fallback": [], "unmatched": []})
+
+        fallback = {}
+        select_tests.select(graph, ["include/new.h"], details=fallback)
+        self.assertEqual(fallback["by_input"]["include/new.h"],
+                         {"direct": [], "directory_fallback": ["alpha", "beta"], "unmatched": []})
+
     def test_directory_argument_selects_descendants_without_matching_sibling_prefixes(self):
         graph = {"closures": {"shared": [], "other": ["data/maps/known.txt"]}, "tests": {
             name: {"target": "shared", "arguments": [f"data/{name}"],
@@ -624,8 +643,12 @@ class SelectArgumentTests(SelectFixture):
                     if path == "alpha/alpha.h":
                         self.assertIn("input: alpha/alpha.h", report["reasons"]["alpha"])
                         self.assertIn("no build executable", report["reasons"]["script"])
+                        self.assertEqual(report["by_input"][path]["direct"], ["alpha", "alpha_data"])
+                        self.assertIn("script", report["by_input"][path]["unmatched"])
                     elif path == "beta/main.c":
                         self.assertIn("fixture setup for: beta", report["reasons"]["beta_setup"])
+                        self.assertIn("beta", report["direct_tests"])
+                        self.assertIn("beta_setup", report["transitive_tests"])
         finally:
             saved.rename(cache)
 
