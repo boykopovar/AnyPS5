@@ -50,7 +50,7 @@ void Driver::flushBetweenPackets(std::uint32_t queue, std::uint32_t header, bool
     const auto work = Graphics::Recorder::RecordedWorkSinceSubmit();
     const bool capped = !submit && !record && batchCap() != 0 && work >= batchCap();
     const bool reap = !submit && !record && !capped && reapDue && (reapEachPacket() || now - LastReapTry::Get() >= ReapInterval);
-    const bool probe = !submit && !record && !recordAtLock && !capped && !reap && batchIdleCap() != 0 && !(DrawPipeline::Active() && DrawPipeline::Queue0().Busy()) && Graphics::Recorder::IdleProbeDue(batchIdleCap());
+    const bool probe = !submit && !record && !recordAtLock && !capped && batchIdleCap() != 0 && !(DrawPipeline::Active() && DrawPipeline::Queue0().Busy()) && Graphics::Recorder::IdleProbeDue(batchIdleCap());
     if (!submit && !record && !capped && !reap && !probe) {
         if (recordAtLock) ++recordTriesSkipped;
         return;
@@ -91,6 +91,10 @@ void Driver::flushBetweenPackets(std::uint32_t queue, std::uint32_t header, bool
         if ((!labelPacket && packetFlush) || deferredDue) submit = true;
     }
     if (localDevice == nullptr) return;
+    if (reap) {
+        localDevice->ReapRecorded();
+        ++boundaryReaps;
+    }
     if (submit || capped || probe) {
         const auto currentPending = Graphics::Recorder::PendingLabelSince();
         const bool currentCap = batchCap() != 0 && Graphics::Recorder::RecordedWorkSinceSubmit() >= batchCap();
@@ -107,9 +111,6 @@ void Driver::flushBetweenPackets(std::uint32_t queue, std::uint32_t header, bool
         else if (labelDeadline) ++deadlineFlushes;
         else if (idle) ++idleFlushes;
         else ++capFlushes;
-    } else if (reap) {
-        localDevice->ReapRecorded();
-        ++boundaryReaps;
     }
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
 

@@ -139,6 +139,7 @@ void WaitEqual(std::vector<std::uint32_t>& words, volatile std::uint32_t* target
 }
 
 void OpenBatch(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
     const std::array<std::uint32_t, 4> zero{};
     Require(device.FillBuffer(block.Address(), BlockBytes, zero), "batch cap: the device must import the test block");
     device.WaitIdle();
@@ -216,6 +217,7 @@ bool GpuStillBusy(AgcDriver::VulkanDevice& device) {
 }
 
 void RecordWork(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& work, std::uint64_t count) {
+    std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
     for (std::uint64_t index = 0; index < count; ++index) device.Dispatch(work, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(SpinCode.data()));
 }
 
@@ -225,6 +227,10 @@ void CheckIdleGpu(AgcDriver::VulkanDevice& device, const GuestBlock& block, cons
     auto* recorder = Recorder::Active();
     CountWork(idleCap);
     RecordWork(device, work, idleCap - 1);
+    {
+        std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+        recorder->OnComplete([] {});
+    }
     const auto epoch = device.SubmittedEpoch();
     Fire(device, packets);
     Require(device.SubmittedEpoch() == epoch && Recorder::OpenGuestWork() == idleCap - 1, "batch cap: " + site + " submitted the open batch below the idle cap");
@@ -241,8 +247,10 @@ void CheckFillBehindIdleSubmit(AgcDriver::VulkanDevice& device, const GuestBlock
     RecordWork(device, work, idleCap);
     Fire(device, false);
     const std::array<std::uint32_t, 4> zero{};
+    std::unique_lock gpuLock(AgcDriver::GuestMemory::GpuMutex());
     Require(Recorder::Active()->OpenBatchSerial() == 0 && device.FillBuffer(block.Address() + BlockBytes - 16, 16, zero), "batch cap: no fill was recorded behind a submit to an idle GPU");
     Require(Recorder::Active()->OpenBatchSerial() != 0 && Recorder::RecordedWorkSinceSubmit() == 0 && Recorder::OpenGuestWork() == 0, "batch cap: the fill behind a submit to an idle GPU counts as a draw");
+    gpuLock.unlock();
     DriverTestAccess::SubmitOpenWork();
     Require(Recorder::Active()->OpenBatchSerial() == 0, "batch cap: the end of a submission left a fill open that followed a submit to an idle GPU");
     device.WaitIdle();
@@ -373,7 +381,9 @@ void CheckBusyGpu(AgcDriver::VulkanDevice& device, GuestBlock& block, const Shad
 int RunIdle(std::uint64_t expected) {
     const auto cap = DriverTestAccess::BatchCap();
     Require(DriverTestAccess::BatchIdleCap() == expected && expected != 0 && expected < cap, "batch cap: the idle cap is " + std::to_string(DriverTestAccess::BatchIdleCap()) + ", expected " + std::to_string(expected));
+    std::unique_lock setup(AgcDriver::GuestMemory::GpuMutex());
     std::shared_ptr<AgcDriver::VulkanDevice> device = OpenVulkanTestDevice();
+    setup.unlock();
     if (device == nullptr) return VulkanTestSkipped;
     DriverTestAccess::UseDevice(device);
     {
