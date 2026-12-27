@@ -635,10 +635,10 @@ function(add_shader_recompiler target runtimeTarget)
         set_target_properties(shader_cache_final_step_closure_tests PROPERTIES CXX_EXTENSIONS OFF)
         configure_windows_unwind(shader_cache_final_step_closure_tests)
         add_test(NAME shader_cache_final_step_closure COMMAND shader_cache_final_step_closure_tests)
-        set_tests_properties(shader_cache_final_step_closure PROPERTIES TIMEOUT 30)
+        set_tests_properties(shader_cache_final_step_closure PROPERTIES TIMEOUT 30 ENVIRONMENT_MODIFICATION "APS5_SPIRV_OPT=unset:")
         if(MINGW)
             target_link_libraries(shader_cache_final_step_closure_tests PRIVATE libc)
-            set_tests_properties(shader_cache_final_step_closure PROPERTIES ENVIRONMENT_MODIFICATION
+            set_property(TEST shader_cache_final_step_closure APPEND PROPERTY ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
     endif()
