@@ -32,6 +32,7 @@
  */
 
 // Derived from Source/WTF/wtf/HashTable.h@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WTF/wtf/HashTable.h
 /*
  * Copyright (C) 2005-2022 Apple Inc. All rights reserved.
  * Copyright (C) 2008 David Levin <levin@chromium.org>
@@ -56,6 +57,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/JsonExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringBuilderScope.hpp"
 
 #include <cstddef>
@@ -129,19 +131,41 @@ std::size_t KeySizeInBytes(const StringImpl* key) {
     return std::size_t(key->length) * (key->hashAndFlags & Is8BitFlag ? 1U : 2U);
 }
 
+unsigned DoubleHash(unsigned key) {
+    key = ~key + (key >> 23);
+    key ^= (key << 12);
+    key ^= (key >> 7);
+    key ^= (key << 2);
+    key ^= (key >> 20);
+    return key;
+}
+
+struct BucketProbe {
+    unsigned step;
+    unsigned growth;
+
+    explicit BucketProbe(unsigned hash) : step(0U), growth(1U) {
+        if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616) return;
+        step = 1U | DoubleHash(hash);
+        growth = 0U;
+    }
+
+    unsigned Next() { return step += growth; }
+};
+
 StringValuePair* Find(const StringValueMap& map, const String& name) {
     StringValuePair* table = map.table;
     if (!table) return nullptr;
     if (!name.impl) throw std::invalid_argument("null WTF JSON object key");
     unsigned sizeMask = Metadata(table)[TableSizeMaskOffset];
-    unsigned i = KeyHash(name.impl) & sizeMask;
-    unsigned probeCount = 0;
+    unsigned hash = KeyHash(name.impl);
+    unsigned i = hash & sizeMask;
+    BucketProbe probe(hash);
     while (true) {
         StringValuePair* entry = table + i;
         if (IsEmptyBucket(*entry)) return nullptr;
         if (!IsDeletedBucket(*entry) && _ZN3WTF5equalEPKNS_10StringImplES2_(entry->key.impl, name.impl)) return entry;
-        ++probeCount;
-        i = (i + probeCount) & sizeMask;
+        i = (i + probe.Next()) & sizeMask;
     }
 }
 
@@ -159,12 +183,10 @@ void Rehash(StringValueMap& map, unsigned newTableSize) {
     for (unsigned j = 0U; j < oldTableSize; ++j) {
         StringValuePair& oldEntry = oldTable[j];
         if (IsEmptyBucket(oldEntry) || IsDeletedBucket(oldEntry)) continue;
-        unsigned i = KeyHash(oldEntry.key.impl) & sizeMask;
-        unsigned probeCount = 0;
-        while (!IsEmptyBucket(table[i])) {
-            ++probeCount;
-            i = (i + probeCount) & sizeMask;
-        }
+        unsigned hash = KeyHash(oldEntry.key.impl);
+        unsigned i = hash & sizeMask;
+        BucketProbe probe(hash);
+        while (!IsEmptyBucket(table[i])) i = (i + probe.Next()) & sizeMask;
         table[i].key.impl = oldEntry.key.impl;
         table[i].value.ptr = oldEntry.value.ptr;
         oldEntry.key.impl = nullptr;
