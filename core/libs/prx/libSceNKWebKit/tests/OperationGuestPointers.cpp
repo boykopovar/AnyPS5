@@ -487,11 +487,12 @@ static void RefusesShadowColors() {
     GuestPages pages;
     GuestPages readOnly;
     readOnly.MakeReadOnly();
+    alignas(8) unsigned char writable[32]{};
     std::vector<std::uint64_t> colors{ExtendedColor, ExtendedColor | 8};
-    for (const unsigned char* const components : {pages.LastBytes(16), readOnly.LastBytes(20)}) colors.push_back(ExtendedColor | reinterpret_cast<std::uintptr_t>(components));
+    for (const unsigned char* const components : {pages.LastBytes(16), readOnly.LastBytes(20), writable + 1, writable + 2}) colors.push_back(ExtendedColor | reinterpret_cast<std::uintptr_t>(components));
     const auto refuses = [](const char* name, auto call) {
         if (StopsAs(name, call)) return;
-        std::fprintf(stderr, "%s of %x accepts a color without components\n", name, g_version);
+        std::fprintf(stderr, "%s of %x accepts a color without usable components\n", name, g_version);
         std::abort();
     };
     const WebCore::IntPoint location{};
@@ -521,6 +522,7 @@ static void RefusesShadowColors() {
         refuses(FilterBlend, [&] { shadow->Slot<BlendSlot>(4)(reinterpret_cast<Object**>(&result), shadow, reinterpret_cast<const Object*>(broken), BlendingContext{0.5}, false); });
     }
     Require(!result && std::all_of(std::begin(storage), std::end(storage), [](unsigned char byte) { return byte == 0xAA; }));
+    Require(std::all_of(std::begin(writable), std::end(writable), [](unsigned char byte) { return byte == 0; }));
     shadow->Free();
 }
 
