@@ -74,6 +74,10 @@ class DependencyTests(unittest.TestCase):
                        signals=["f"]),
                   dict(lane="gpu", name="target", start_us=9.5e307, end_us=1e308,
                        waits=["f"])], "gap"),
+                ([dict(lane="cpu", name="source", start_us=-1e308, end_us=0,
+                       signals=["f"]),
+                  dict(lane="gpu", name="target", start_us=0, end_us=1e308,
+                       waits=["f"])], "accumulated cost"),
             ]
             for index, (operations, diagnostic) in enumerate(cases):
                 sidecar = root / f"operations-{index}.json"
