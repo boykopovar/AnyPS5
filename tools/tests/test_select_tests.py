@@ -1371,6 +1371,34 @@ class ChunkTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("ctest"), "needs ctest")
 class CTestIndexFileTests(unittest.TestCase):
+    def run_saved_selection_text(self, text):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "select.tests").write_text(text, encoding="utf-8")
+            with mock.patch.object(select_tests, "read_cmake_cache", return_value={}), \
+                    mock.patch.object(select_tests, "ctest_program", return_value="ctest"), \
+                    mock.patch.object(select_tests.subprocess, "run") as run, \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                try:
+                    result = select_tests.main(["ctest", directory])
+                except SystemExit as error:
+                    result = error.code
+                return result, stderr.getvalue(), run
+
+    def test_ctest_rejects_repeated_saved_indices_before_running_tests(self):
+        for text in ('{"1":"alpha","1":"beta"}\n', '{"1":"alpha","1":"alpha"}\n'):
+            with self.subTest(selection=text):
+                result, stderr, run = self.run_saved_selection_text(text)
+                self.assertEqual(result, 2)
+                self.assertIn("duplicate test index: 1", stderr)
+                self.assertIn("Run select again to regenerate the test selection", stderr)
+                run.assert_not_called()
+
+    def test_saved_selection_allows_one_name_at_distinct_indices(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "select.tests")
+            path.write_text('{"1":"smoke","2":"smoke"}\n', encoding="utf-8")
+            self.assertEqual(select_tests.read_test_selection(path), {"1": "smoke", "2": "smoke"})
+
     def run_saved_listing(self, listing, selection):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
