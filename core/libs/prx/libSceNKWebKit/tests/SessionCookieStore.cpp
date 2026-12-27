@@ -12,6 +12,19 @@
 #include <string_view>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 using NKWebKit::NetworkAbi::LegacyNetworkStorageSession;
@@ -521,6 +534,40 @@ void TestHeaderOfLaterPrograms(std::uint32_t sdk) {
     ProgramSdkVersion::Set(Sdk300);
 }
 
+void TestUnreadableProxyFlag() {
+    static const char session{};
+    constexpr std::size_t page = 4096;
+    constexpr std::size_t urlOffset = 48;
+    constexpr std::size_t urlEnd = 88;
+#ifdef _WIN32
+    auto* const pages = static_cast<std::byte*>(VirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    DWORD previous = 0;
+    Require(pages && VirtualProtect(pages + page, page, PAGE_NOACCESS, &previous));
+#else
+    Require(sysconf(_SC_PAGESIZE) == static_cast<long>(page));
+    void* const mapped = mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* const pages = static_cast<std::byte*>(mapped);
+    Require(!mprotect(pages + page, page, PROT_NONE));
+#endif
+    const Address url("http://x.example/");
+    auto* const memory = pages + page - urlEnd;
+    std::memcpy(memory + urlOffset, &url.url, sizeof(url.url));
+    const auto* const proxy = reinterpret_cast<const LegacyCookieRequestHeaderFieldProxy*>(memory);
+    Put(&session, "n", "v", "x.example", "/");
+    ProgramSdkVersion::Set(Sdk800);
+    Require(Chars(HeaderValueOfProxy(&session, proxy).value) == "n=v");
+    ProgramSdkVersion::Set(Sdk900);
+    Require(ThrowsInvalidArgument([&] { HeaderValueOfProxy(&session, proxy); }));
+    ProgramSdkVersion::Set(Sdk300);
+    DeleteAll(&session);
+#ifdef _WIN32
+    Require(VirtualFree(pages, 0, MEM_RELEASE));
+#else
+    Require(!munmap(pages, 2 * page));
+#endif
+}
+
 void TestSearch() {
     static const char session{};
     Put(&session, "exact", "1", "www.shop.example", "/");
@@ -698,6 +745,7 @@ int main() {
     TestDeletionByCookie();
     TestHeaderWidth();
     for (const auto sdk : {Sdk800, Sdk900}) TestHeaderOfLaterPrograms(sdk);
+    TestUnreadableProxyFlag();
     TestSearch();
     TestSessionLifetime();
     TestCookieJar();

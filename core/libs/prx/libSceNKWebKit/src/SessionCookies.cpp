@@ -429,7 +429,10 @@ NKWebKit::WebCoreAbi::LegacyCookieRequestHeaderFieldValue APS5_VABI _ZNK7WebCore
     const auto* const message = "WebCore::NetworkStorageSession::cookieRequestHeaderFieldValue: unreadable URL";
     if (NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V616) return CookieHeaderText(session, &proxy->url, true, message);
     const auto* const laterProxy = reinterpret_cast<const CookieRequestHeaderFieldProxy616*>(proxy);
-    return CookieHeaderText(session, &laterProxy->url, true, message, laterProxy->includeSecureCookies);
+    std::uint8_t includeSecureCookies = 0;
+    if (!CopyIn(&laterProxy->includeSecureCookies, includeSecureCookies))
+        throw std::invalid_argument("WebCore::NetworkStorageSession::cookieRequestHeaderFieldValue: unreadable proxy");
+    return CookieHeaderText(session, &laterProxy->url, true, message, includeSecureCookies != 0);
 }
 
 bool APS5_VABI _ZNK7WebCore21NetworkStorageSession13getRawCookiesERKN3WTF3URLERKNS_12SameSiteInfoES4_NS1_8OptionalINS1_16ObjectIdentifierINS_19FrameIdentifierTypeEEEEENS8_INS9_INS_18PageIdentifierTypeEEEEENS_12ShouldAskITPENS_35ShouldRelaxThirdPartyCookieBlockingERNS1_6VectorINS_6CookieELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(const void* session, const NKWebKit::WtfAbi::URL*, const NKWebKit::WebCoreAbi::LegacySameSiteInfo*, const NKWebKit::WtfAbi::URL* url, const NKWebKit::WebCoreAbi::LegacyOptionalIdentifier*, const NKWebKit::WebCoreAbi::LegacyOptionalIdentifier*, bool, bool, NKWebKit::WebCoreAbi::CookieVector* rawCookies) {
