@@ -527,7 +527,8 @@ def recorded_span(trace, tid, frames, full_at):
 
 
 def slowest_frames(trace, frames, worst):
-    ranked = sorted(frames, key=lambda frame: frame[1] - frame[2])[:worst]
+    limit = slice(worst).indices(len(frames))[1]
+    ranked = heapq.nsmallest(limit, frames, key=lambda frame: frame[1] - frame[2])
     if not ranked:
         return []
     chronological = sorted(ranked)
