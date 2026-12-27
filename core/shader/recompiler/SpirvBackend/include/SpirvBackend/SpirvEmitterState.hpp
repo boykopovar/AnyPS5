@@ -98,6 +98,7 @@ struct SpirvSwizzleSelector {
 struct SpirvTableAccess {
     std::uint32_t element = 0;
     std::uint32_t dword3 = 0;
+    std::uint32_t ownExtent = 0;
     std::array<SpirvSwizzleSelector, 4> swizzle{};
     std::uint32_t modeSelector = 0;
     std::vector<std::pair<std::uint32_t, const ImageResource*>> conversionModes;
@@ -254,6 +255,8 @@ struct SpirvEmitterState {
     };
     std::vector<BufferLengthCacheEntry> bufferLengths;
     std::uint32_t bufferMisalignmentOverride = 0;
+    std::uint32_t bufferElementOverride = 0;
+    std::uint32_t bufferByteOffsetOverride = 0;
     std::uint32_t nestedRegionDepth = 0;
     std::unordered_set<const IrBlock*> programBlocks;
     std::uint32_t bufferFormatTable = 0;

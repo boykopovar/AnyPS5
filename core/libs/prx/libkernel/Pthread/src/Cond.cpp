@@ -251,8 +251,7 @@ int APS5_VABI scePthreadCondattrSetclock(PthreadCondattr* attr, KernelClockid cl
 }
 
 int APS5_VABI scePthreadCondInit(PthreadCond* cond, const PthreadCondattr* attr, const char*) {
-    if (!cond)
-        throw std::invalid_argument("Condition variable pointer is null");
+    if (!cond) GuestFault_nid_no_patch(__func__);
     PthreadCondattr attribute = nullptr;
     if (attr && !GuestCopyIn_nid_no_patch(&attribute, attr, sizeof(attribute)))
         return SCE_KERNEL_ERROR_EFAULT;
@@ -268,8 +267,7 @@ int APS5_VABI scePthreadCondInit(PthreadCond* cond, const PthreadCondattr* attr,
 }
 
 int APS5_VABI scePthreadCondDestroy(PthreadCond* cond) {
-    if (!cond)
-        throw std::invalid_argument("Condition variable pointer is null");
+    if (!cond) GuestFault_nid_no_patch(__func__);
     PthreadCond probe = nullptr;
     if (!GuestCopyIn_nid_no_patch(&probe, cond, sizeof(probe)))
         return SCE_KERNEL_ERROR_EFAULT;

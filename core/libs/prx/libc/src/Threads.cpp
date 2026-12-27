@@ -343,6 +343,7 @@ struct DinkumwareCondition {
 };
 
 char destroyedMutexMarker;
+constexpr std::uintptr_t destroyedConditionHandle = 1;
 
 DinkumwareMutex* ResolveMutex(void** handle, const char* function) {
     if (!handle)
@@ -364,6 +365,8 @@ DinkumwareCondition* ResolveCondition(void** handle, const char* function) {
     auto* condition = static_cast<DinkumwareCondition*>(*handle);
     if (!condition)
         throw std::invalid_argument(std::string(function) + ": null condition handle");
+    if (reinterpret_cast<std::uintptr_t>(condition) == destroyedConditionHandle)
+        throw std::invalid_argument(std::string(function) + ": destroyed condition");
     if (condition->tag != conditionTag)
         throw std::invalid_argument(std::string(function) + ": not a condition created by _Cnd_init");
     return condition;
@@ -378,11 +381,9 @@ bool IsOwnedByCaller(const DinkumwareMutex* mutex) {
 extern "C" {
 
 int APS5_VABI _Mtx_init_nid_no_patch(void** handle, int type) {
-    if (!handle)
-        throw std::invalid_argument("_Mtx_init: null handle pointer");
     void* stored = nullptr;
     if (!GuestCopyOut_nid_no_patch(handle, &stored, sizeof(stored)))
-        throw std::invalid_argument("_Mtx_init: unwritable handle pointer");
+        GuestFault_nid_no_patch("_Mtx_init_nid_postfix");
     auto* mutex = new (std::nothrow) DinkumwareMutex();
     if (!mutex)
         return threadNomem;
@@ -390,7 +391,7 @@ int APS5_VABI _Mtx_init_nid_no_patch(void** handle, int type) {
     stored = mutex;
     if (!GuestCopyOut_nid_no_patch(handle, &stored, sizeof(stored))) {
         delete mutex;
-        throw std::invalid_argument("_Mtx_init: unwritable handle pointer");
+        GuestFault_nid_no_patch("_Mtx_init_nid_postfix");
     }
     return threadSuccess;
 }
@@ -571,18 +572,16 @@ int APS5_VABI _Mtx_unlock_nid_postfix(void** handle) {
 }
 
 int APS5_VABI _Cnd_init_nid_no_patch(void** handle) {
-    if (!handle)
-        throw std::invalid_argument("_Cnd_init: null handle pointer");
     void* stored = nullptr;
     if (!GuestCopyOut_nid_no_patch(handle, &stored, sizeof(stored)))
-        throw std::invalid_argument("_Cnd_init: unwritable handle pointer");
+        GuestFault_nid_no_patch("_Cnd_init_nid_postfix");
     auto* condition = new (std::nothrow) DinkumwareCondition();
     if (!condition)
         return threadNomem;
     stored = condition;
     if (!GuestCopyOut_nid_no_patch(handle, &stored, sizeof(stored))) {
         delete condition;
-        throw std::invalid_argument("_Cnd_init: unwritable handle pointer");
+        GuestFault_nid_no_patch("_Cnd_init_nid_postfix");
     }
     return threadSuccess;
 }
@@ -609,16 +608,14 @@ int APS5_VABI _Cnd_init_with_name_nid_postfix(void** handle, const char* name) {
 }
 
 void APS5_VABI _Cnd_destroy_nid_no_patch(void** handle) {
-    if (!handle)
-        throw std::invalid_argument("_Cnd_destroy: null condition handle pointer");
     void* current = nullptr;
     if (!GuestCopyIn_nid_no_patch(&current, handle, sizeof(current)))
-        throw std::invalid_argument("_Cnd_destroy: unreadable condition handle pointer");
-    if (!current)
+        GuestFault_nid_no_patch("_Cnd_destroy_nid_postfix");
+    if (!current || reinterpret_cast<std::uintptr_t>(current) == destroyedConditionHandle)
         return;
     auto* condition = ResolveCondition(&current, "_Cnd_destroy");
-    void* const cleared = nullptr;
-    if (!GuestCopyOut_nid_no_patch(handle, &cleared, sizeof(cleared)))
+    void* const destroyed = reinterpret_cast<void*>(destroyedConditionHandle);
+    if (!GuestCopyOut_nid_no_patch(handle, &destroyed, sizeof(destroyed)))
         throw std::invalid_argument("_Cnd_destroy: unwritable condition handle pointer");
     condition->tag = 0;
     delete condition;

@@ -20,12 +20,17 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
+#include <mutex>
+#include <semaphore>
 #include <span>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -262,6 +267,84 @@ void CheckReconciledImportSettles(AgcDriver::VulkanDevice& device) {
     AgcDriver::Graphics::SetImportWatch(context, AgcDriver::Graphics::ImportWatch::Watch);
 }
 
+constexpr auto ContentionLimit = std::chrono::seconds(5);
+
+struct StoreContention {
+    std::counting_semaphore<> released{0};
+    std::counting_semaphore<> held{0};
+    std::counting_semaphore<> waiting{0};
+    std::atomic<std::thread::id> storing{};
+    std::atomic<bool> stored{false};
+};
+StoreContention Contention;
+
+void YieldGpuLock() {
+    if (std::this_thread::get_id() != Contention.storing.load()) return;
+    Contention.released.release();
+    static_cast<void>(Contention.held.try_acquire_for(ContentionLimit));
+}
+
+void NoteGpuLockWait() {
+    if (std::this_thread::get_id() == Contention.storing.load()) Contention.waiting.release();
+}
+
+void CheckStencilStoreLockOrder(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle) {
+    auto* blocks = static_cast<std::byte*>(AllocateBlocks(DepthBytes + StencilBytes));
+    auto* depth = reinterpret_cast<float*>(blocks);
+    auto* stencil = reinterpret_cast<std::uint8_t*>(blocks + DepthBytes);
+    std::fill(depth, depth + DepthBytes / sizeof(float), 1.0f);
+    Fill(stencil, 0u);
+    const auto stencilBase = reinterpret_cast<std::uintptr_t>(stencil);
+    if (AgcDriver::GuestMemory::Watched(stencilBase, StencilBytes)) AgcDriver::GuestMemory::Unwatch(stencilBase, StencilBytes);
+    Require(!AgcDriver::GuestMemory::Watched(stencilBase, StencilBytes), "the stencil plane of the lock order check stayed write-watched");
+    const Surface surface{reinterpret_cast<std::uintptr_t>(depth), stencilBase, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, swizzle};
+    Require(Draw(device, shaders, surface, {.depthTest = false, .stencilTest = true, .stencil = Stencil(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, 0x18u)}, PlaneExtent, Colors) == PlaneTexels, "the draw of the lock order check did not cover the plane");
+
+    const auto vulkan = device.graphicsContext().device;
+    bool reachable = true;
+    unsigned contended = 0;
+    std::thread holder([&] {
+        for (Contention.released.acquire(); !Contention.stored; Contention.released.acquire()) {
+            std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+            Contention.held.release();
+            if (Contention.waiting.try_acquire_for(ContentionLimit) && !Contention.stored) ++contended;
+            std::binary_semaphore answered{0};
+            std::thread lookup([&] {
+                static_cast<void>(AgcDriver::Graphics::DepthSurfaceOverlaps(vulkan, surface.depth, DepthBytes));
+                answered.release();
+            });
+            reachable = answered.try_acquire_for(ContentionLimit);
+            if (!reachable) Contention.storing = std::thread::id{};
+            gpu.unlock();
+            lookup.join();
+        }
+    });
+    AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(&NoteGpuLockWait);
+    AgcDriver::GuestMemory::SetGpuUnlockHook(&YieldGpuLock);
+    Contention.storing = std::this_thread::get_id();
+    const auto endContention = [&] {
+        Contention.storing = std::thread::id{};
+        Contention.stored = true;
+        Contention.waiting.release();
+        Contention.released.release();
+        holder.join();
+        AgcDriver::GuestMemory::SetGpuUnlockHook(nullptr);
+        AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(nullptr);
+    };
+    bool stored = false;
+    try {
+        stored = !AgcDriver::Graphics::FlushDepthPlanes(stencilBase, StencilBytes).empty();
+    } catch (...) {
+        endContention();
+        throw;
+    }
+    endContention();
+    device.WaitIdle();
+    Require(stored && Holding(stencil, 0x18u) == StencilBytes, "a stencil plane store did not reach guest memory while another thread took the GPU lock in between");
+    Require(contended != 0, "no other thread held the GPU lock when the stencil plane store asked for it");
+    Require(reachable, "a stencil plane store waits for the GPU lock with the depth surfaces locked, so a thread that has the GPU lock and looks one up never ends");
+}
+
 void CheckReusedStencilPlane(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle) {
     auto* blocks = static_cast<std::byte*>(AllocateSharedBlocks(DepthBytes + StencilBytes));
     auto* depth = reinterpret_cast<float*>(blocks);
@@ -346,6 +429,7 @@ int main(int argc, char** argv) {
 
         if (argc == 2 && std::string(argv[1]) == "--rewatch-only") {
             for (int mode = 0; mode != 3; ++mode) CheckRewatchAfterStencilWrite(*device, shaders, swizzle, mode);
+            CheckStencilStoreLockOrder(*device, shaders, swizzle);
             return 0;
         }
 
@@ -435,6 +519,7 @@ int main(int argc, char** argv) {
         Require(Holding(stencilPlane, 0x18u) == StencilBytes, "the stencil drawn after the unmap did not reach guest memory");
 
         CheckReusedStencilPlane(*device, shaders, swizzle);
+        CheckStencilStoreLockOrder(*device, shaders, swizzle);
         std::puts("stencil plane memory tests passed");
         return 0;
     } catch (const std::exception& error) {

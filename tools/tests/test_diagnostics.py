@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest import mock
 
-from test_trace_digest import EVENTS, SUMMARY
+from test_trace_digest import EVENTS, SUMMARY, interval_line
 import diagnostic_engine as engine
 
 
@@ -354,6 +354,45 @@ class DiagnosticsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exceeds"):
             engine.digest.load_summary_lines(path, max_bytes=8)
 
+    def test_summary_must_match_recorded_presents(self):
+        path = self.folder / "aps5-summary.jsonl"
+        for row in (dict(SUMMARY, presents=4),
+                    dict(SUMMARY, window=dict(SUMMARY["window"], first_present=400, spec="frames 400:3", ms=80)),
+                    dict(SUMMARY, window=dict(SUMMARY["window"], ms=18))):
+            path.write_text(json.dumps(row), encoding="utf8")
+            with self.subTest(row=row):
+                item = self.cli("analyze", self.trace, code=7)["artifacts"][0]
+                self.assertIsNone(item["metadata"]["summary"])
+                self.assertEqual(item["frames"]["window_ms"], 30)
+                self.assertEqual(item["performance"]["frame_time_max_ms"], 20)
+
+    def test_empty_interval_has_no_per_present_baseline(self):
+        before, after = self.folder / "before.jsonl", self.folder / "after.jsonl"
+        empty = interval_line(0, 30, 0, 0, presents=0, frame_ms=dict(p50=0, p90=0, p99=0, max=0))
+        before.write_text(json.dumps(empty), encoding="utf8")
+        after.write_text(json.dumps(interval_line(0, 30, 20, 5)), encoding="utf8")
+        item = self.cli("analyze", before)["artifacts"][0]
+        self.assertNotIn("performance", item)
+        self.assertNotIn("gpu", item)
+        self.assertEqual(item["metadata"], [empty])
+        metrics = self.cli("compare", before, after)["comparisons"][0]["metrics"]
+        for key in ("frame_time_p99_ms", "gpu.gpu_busy_ms_per_present"):
+            self.assertIsNone(metrics[key]["baseline"])
+            self.assertIsNone(metrics[key]["change"])
+
+    def test_compare_interval_window_settings(self):
+        before, after = self.folder / "before.jsonl", self.folder / "after.jsonl"
+        env = dict(SUMMARY["env"], APS5_TRACE_SUMMARY_EVERY="30")
+        row = interval_line(0, 30, 20, 5, env=env)
+        before.write_text(json.dumps(row), encoding="utf8")
+        after.write_text(json.dumps(interval_line(30, 60, 25, 6, env=env)), encoding="utf8")
+        result = self.cli("compare", before, after)["comparisons"][0]
+        self.assertEqual(result["configuration_differences"], {})
+        after.write_text(json.dumps(dict(SUMMARY, env=env)), encoding="utf8")
+        result = self.cli("compare", before, after)["comparisons"][0]
+        self.assertEqual(result["comparability"], "incomparable")
+        self.assertEqual(result["configuration_differences"]["window.spec"], ["summary_every 30", "frames 600:3"])
+
     def test_summary_byte_order_mark(self):
         path = self.folder / "aps5-summary.jsonl"
         path.write_text(json.dumps(SUMMARY) + "\n", encoding="utf-8-sig")
@@ -366,6 +405,47 @@ class DiagnosticsTests(unittest.TestCase):
         path.write_bytes(b"{}\n\xef\xbb\xbf{}\n")
         with self.assertRaisesRegex(ValueError, "aps5-summary.jsonl:2: invalid JSON"):
             engine.digest.load_summary_lines(path, max_bytes=100)
+
+    def test_incomplete_totals_are_not_event_loss(self):
+        path = self.folder / "aps5-summary.jsonl"
+        unbound = {"owned_draw_counts": {"OwnedDraw.unbound": 1}}
+        for details, lost in (({"trace_dropped_threads": {"worker": {"totals_full": True}}}, False),
+                              (unbound, False),
+                              (dict(unbound, interval_start_s=0, interval_end_s=1), False),
+                              ({}, True),
+                              ({"trace_dropped_threads": {"worker": {}}}, True),
+                              ({"trace_dropped_threads": {"gpu": {"totals_full": True, "events_lost": 3}}}, True)):
+            with self.subTest(details=details):
+                path.write_text(json.dumps(dict(SUMMARY, trace_dropped=True, **details)), encoding="utf-8")
+                report = self.cli("analyze", self.folder, code=7)
+                self.assertEqual(report["status"], "incomplete")
+                self.assertEqual([f["category"] for f in report["findings"]], ["loss"] if lost else [])
+                for item in report["artifacts"]:
+                    expected = "Summary reports incomplete trace data"
+                    if lost:
+                        expected = "Trace events dropped" if item["kind"] == "trace" else "Summary reports dropped events"
+                    self.assertIn(expected, item["quality"]["warnings"])
+
+    def test_loss_reason_survives_a_duration_mismatch(self):
+        end = {"name": "present window end", "ph": "i", "ts": 50000, "tid": 2}
+        self.trace.write_bytes(gzip.compress(json.dumps(EVENTS + [end]).encode()))
+        path = self.folder / "aps5-summary.jsonl"
+        for threads, lost in (({"worker": {"totals_full": True}}, False), ({"worker": {"events_lost": 3}}, True)):
+            with self.subTest(threads=threads):
+                path.write_text(json.dumps(dict(SUMMARY, trace_dropped=True, trace_dropped_threads=threads)), encoding="utf-8")
+                report = self.cli("analyze", self.trace, code=7)
+                self.assertEqual([f["category"] for f in report["findings"]], ["loss"] if lost else [])
+                self.assertEqual(report["artifacts"][0]["quality"]["warnings"][:2],
+                                 ["Summary duration disagrees with recorded window end",
+                                  "Trace events dropped" if lost else "Summary reports incomplete trace data"])
+
+    def test_malformed_interval_loss_details(self):
+        path = self.folder / "aps5-summary.jsonl"
+        row = dict(SUMMARY, interval_start_s=0, interval_end_s=1, trace_dropped=True)
+        for threads in ([], {"worker": 1}, {"worker": {"events_lost": -1}}):
+            with self.subTest(threads=threads):
+                path.write_text(json.dumps(dict(row, trace_dropped_threads=threads)), encoding="utf-8")
+                self.assertIn("trace_dropped_threads", self.cli("analyze", path, code=3)["errors"][0]["message"])
 
     def test_incomplete(self):
         marker = {"name": "trace buffer full", "ph": "i", "ts": 1500, "tid": 1, "args": {"events_lost": 8}}
