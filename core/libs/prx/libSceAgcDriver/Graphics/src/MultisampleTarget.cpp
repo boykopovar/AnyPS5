@@ -53,6 +53,7 @@ bool singleSliceAtBase(const ColorTarget& target) {
 
 VkFormat uintStorageViewFormat(VkFormat format) {
     switch (format) {
+        case VK_FORMAT_R8_SINT: return VK_FORMAT_R8_UINT;
         case VK_FORMAT_R8G8_SINT: return VK_FORMAT_R8G8_UINT;
         case VK_FORMAT_R8G8B8A8_SINT: return VK_FORMAT_R8G8B8A8_UINT;
         case VK_FORMAT_R16_SINT:
@@ -474,6 +475,7 @@ public:
 
     void makeStorable(Recorder& recorder) {
         if ((usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0) return;
+        recorder.KeepBytes(this, chargedBytes);
         const auto storable = allocate(usage | VK_IMAGE_USAGE_STORAGE_BIT, storageFlags);
         const auto source = image;
         recordToGeneral(recorder.Commands(PassBreak::Copy), storable.image);
@@ -495,6 +497,7 @@ public:
         usage |= VK_IMAGE_USAGE_STORAGE_BIT;
         allocationBytes += storable.bytes;
         recorder.Keep(shared_from_this(), static_cast<std::size_t>(storable.bytes));
+        chargedBytes = static_cast<std::size_t>(allocationBytes) + guestColorBaseline.size();
     }
 
     std::shared_ptr<Texture> FmaskSampled(const GuestTextureResource& resource, VkComponentMapping components) {
@@ -520,10 +523,20 @@ public:
         return {shared_from_this(), texture.get()};
     }
 
+    void ChargeRetired(Recorder& recorder) {
+        if (recorder.Device() != context.device) return;
+        if (recorder.Recording()) recorder.KeepBytes(this, chargedBytes);
+        recorder.CountRetainedBytes(this, chargedBytes);
+    }
+
     void Keep() {
         if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Device() == context.device) {
             recorder->Keep(shared_from_this());
-            recorder->KeepBytes(this, allocationBytes + guestColorBaseline.size());
+            const auto bytes = static_cast<std::size_t>(allocationBytes) + guestColorBaseline.size();
+            if (!active->load(std::memory_order_acquire) || chargedBytes != bytes) {
+                recorder->KeepBytes(this, bytes);
+                chargedBytes = bytes;
+            }
         }
     }
 
@@ -753,7 +766,7 @@ public:
         GuestMemory::CheckRange(reinterpret_cast<const void*>(target.address), bytes, 1u, true);
         Require(!Recorder::SnapshotWriteOverlaps(target.address, bytes), "pending guest writes overlap native color publication");
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> ranges{{{target.address, end}}};
-        Require(!StorageTexture::AnyPendingOverlaps(ranges), "pending storage image results overlap native color publication");
+        Require(!StorageTexture::AnyPendingInside(ranges), "pending storage image results overlap native color publication");
         const auto used = use->writes.load(std::memory_order_acquire);
         Require(used == 0 || !GuestMemory::Watched(target.address, bytes) || (GuestMemory::UnchangedSinceCollected(target.address, bytes, used) && (snapshot.kept.empty() ? !GuestMemory::StoredOver(target.address, bytes, used) : GuestMemory::DriverStoredRanges_nid_no_patch(target.address, static_cast<std::size_t>(guardedColorBytes(target)), used) == snapshot.kept)), "guest color was written before native multisample publication");
         GuestMemory::StoreOwnBytes(target.address, bytes, [&] {
@@ -1053,6 +1066,7 @@ private:
     VkImageView uintStorageView = VK_NULL_HANDLE;
     bool storageWritten = false;
     VkDeviceSize allocationBytes = 0;
+    std::size_t chargedBytes = 0;
     std::optional<GuestMemory::UnchangedQuery> fmaskRange;
     std::map<std::array<std::uint32_t, 5>, std::unique_ptr<Texture>> fmaskTextures;
     std::map<std::array<std::uint32_t, 5>, std::shared_ptr<Texture>> textures;
@@ -1601,7 +1615,12 @@ std::vector<std::shared_ptr<MultisampleTarget>>& targets() {
 }
 
 void discardRetiredTargets() {
-    std::erase_if(targets(), [](const auto& target) { return !target->active->load(std::memory_order_acquire); });
+    auto* recorder = GuestMemory::GpuMutex().HeldByThisThread() ? Recorder::Active() : nullptr;
+    std::erase_if(targets(), [&](const auto& target) {
+        if (target->active->load(std::memory_order_acquire)) return false;
+        if (recorder != nullptr && target.use_count() > 1) target->ChargeRetired(*recorder);
+        return true;
+    });
 }
 
 template<class Visit>
