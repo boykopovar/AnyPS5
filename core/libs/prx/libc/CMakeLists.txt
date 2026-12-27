@@ -264,6 +264,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxNextPrime.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxWeakCount.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxSharedControl.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxAlign.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxSort.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIstream.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIstreamExtract.cpp
@@ -285,6 +286,9 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Valloc.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIntegerToString.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemAbsolute.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemError.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemOperations.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemPath.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AtomicBuiltins.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/FileAndHeap.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/HashSearch.cpp

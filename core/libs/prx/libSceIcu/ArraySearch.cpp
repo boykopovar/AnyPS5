@@ -23,8 +23,8 @@ std::int32_t APS5_VABI uprv_stableBinarySearch_nid_postfix(char* array, std::int
     bool found = false;
 
     while ((limit - start) >= MinQsort) {
-        const std::int32_t i = (start + limit) / 2;
-        const std::int32_t diff = cmp(context, item, array + i * itemSize);
+        const std::int32_t i = start + (limit - start) / 2;
+        const std::int32_t diff = cmp(context, item, array + static_cast<std::size_t>(i) * static_cast<std::size_t>(itemSize));
         if (diff == 0) {
             found = true;
             start = i + 1;
@@ -36,7 +36,7 @@ std::int32_t APS5_VABI uprv_stableBinarySearch_nid_postfix(char* array, std::int
     }
 
     while (start < limit) {
-        const std::int32_t diff = cmp(context, item, array + start * itemSize);
+        const std::int32_t diff = cmp(context, item, array + static_cast<std::size_t>(start) * static_cast<std::size_t>(itemSize));
         if (diff == 0) {
             found = true;
         } else if (diff < 0) {

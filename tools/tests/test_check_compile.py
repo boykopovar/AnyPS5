@@ -1894,6 +1894,7 @@ class CheckCompileCompilationOutputTests(unittest.TestCase):
                 (["gcc", "-c", "unit.c", "-object-file-name=debug.obj"], "bject-file-name=debug.obj"),
                 (["C:\\clang-tools\\bin\\gcc.exe", "-c", "unit.c", "-object"], "bject"),
                 (["gcc", "-c", "unit.c", "--output", "long.o"], "long.o"),
+                (["gcc", "-c", "unit.c", "-aux-info", "aux.out", "-o", "unit.o"], "unit.o"),
                 (["gcc", "-c", "unit.c", "--output=eq.o"], "eq.o"),
                 (["cmake", "-E", "env", "FOO=1", "ccache", "gcc", "-c", "unit.c", "-onested.o"], "nested.o"),
                 (["gcc", "@flags.rsp"], "from_rsp.o"),
@@ -1922,6 +1923,11 @@ class CheckCompileCompilationOutputTests(unittest.TestCase):
     def test_syntax_arguments_drops_joined_long_output_and_preserves_include_values(self):
         source = Path("unit.c").resolve()
         cases = (
+            (["gcc", "-c", "-aux-info", "aux.out", "-aux-info=joined.out", "-fstack-usage",
+              "-fcallgraph-info", "-fcallgraph-info=su,da", str(source)],
+             ["gcc", "-fsyntax-only", str(source)]),
+            (["gcc", "-I", "-fstack-usage", "-aux-info", "aux.out", "-c", str(source)],
+             ["gcc", "-fsyntax-only", "-I", "-fstack-usage", str(source)]),
             (["gcc", "-c", "-ounit.o", str(source)], ["gcc", "-fsyntax-only", str(source)]),
             (["gcc", "-c", "-object", str(source)], ["gcc", "-fsyntax-only", str(source)]),
             (["gcc", "-c", "-object-file-name", str(source)], ["gcc", "-fsyntax-only", str(source)]),
@@ -1951,6 +1957,41 @@ class CheckCompileCompilationOutputTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaisesRegex(ValueError, "missing operand"):
                     check_compile.syntax_arguments(bad, Path.cwd(), source)
+
+    def test_syntax_arguments_skip_gcc_auxiliary_report_options(self):
+        compiler = shutil.which("gcc")
+        if not compiler:
+            self.skipTest("requires GCC")
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            source = build / "unit.c"
+            source.write_text("int unit(void) { return 1; }\n", encoding="utf-8")
+            aux = build / "aux.out"
+            joined_aux = build / "joined.out"
+            aux.write_bytes(b"existing report")
+            reports = ("-aux-info", str(aux), f"-aux-info={joined_aux}", "-fstack-usage",
+                       "-fcallgraph-info", "-fcallgraph-info=su,da")
+            for contents, expected_status in (("int unit(void) { return 1; }\n", 0),
+                                               ("int unit( { return 1; }\n", 1)):
+                with self.subTest(valid=expected_status == 0):
+                    source.write_text(contents, encoding="utf-8")
+                    arguments = check_compile.syntax_arguments([compiler, *reports, str(source)], build, source)
+                    result = subprocess.run(arguments, cwd=build, capture_output=True, text=True,
+                                            encoding="utf-8", errors="replace")
+                    self.assertEqual(result.returncode == 0, expected_status == 0, result.stderr)
+                    self.assertEqual(aux.read_bytes(), b"existing report")
+                    self.assertFalse(joined_aux.exists())
+                    self.assertFalse((build / "unit.su").exists())
+                    self.assertFalse((build / "unit.ci").exists())
+                    if expected_status:
+                        self.assertTrue(result.stderr)
+            include_name = "-fstack-usage"
+            (build / include_name).mkdir()
+            arguments = check_compile.syntax_arguments(
+                [compiler, "-I", include_name, "-fstack-usage", str(source)], build, source)
+            self.assertIn("-I", arguments)
+            self.assertIn(include_name, arguments)
+            self.assertEqual(arguments.count("-fstack-usage"), 1)
 
 
 if __name__ == "__main__":
