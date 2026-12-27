@@ -62,6 +62,11 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(agc_driver_prepared_shaders_abi_deferred_compute_lazy PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_driver_prepared_shaders_abi_deferred_registration_failure_capped COMMAND agc_driver_prepared_shaders_tests --abi-deferred-registration-failure)
+    set_tests_properties(agc_driver_prepared_shaders_abi_deferred_registration_failure_capped PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_FAILURE_MEMO=1;APS5_SKIP_REQUEST_DUMPS=0" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_prepared_shaders_abi_deferred_registration_failure_capped PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_driver_undrawn_graphics_plans COMMAND agc_driver_prepared_shaders_tests --undrawn-graphics-plans)
     set_tests_properties(agc_driver_undrawn_graphics_plans PROPERTIES
             ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=0;ANYPS5_SHADER_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/undrawn graphics plans cache;APS5_LAZY_SHADER_PREPARE=1"
