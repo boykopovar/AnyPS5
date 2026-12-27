@@ -803,10 +803,18 @@ class AbRotationTests(unittest.TestCase):
         result, _ = busy_rows(["A", "X", "Y"], True, 3, {"X": 10.0})
         text = ab_split.text_report(result)
         self.assertIn("the arm order rotates by one at every cycle of 3 phases", text)
+        self.assertIn("candidate-A", text)
+        self.assertIn("candidate/A-1", text)
         self.assertIn("arm vs A of its cycle", text)
         self.assertIn("GPU busy ms/frame [X]", text)
         two, _ = busy_rows(["A", "B"], False, 2, {})
-        self.assertIn("B vs neighbouring A", ab_split.text_report(two))
+        two_text = ab_split.text_report(two)
+        self.assertIn("B-A", two_text)
+        self.assertIn("B vs neighbouring A", two_text)
+        multi, _ = busy_rows(["A", "X", "Y"], False, 3, {"X": 10.0})
+        multi_text = ab_split.text_report(multi)
+        self.assertIn("candidate-A", multi_text)
+        self.assertIn("arm vs A of its cycle", multi_text)
 
     def test_log_without_a_header_pairs_the_neighbours(self):
         lines = [line for line in plan_log(["A", "B"], True, 2, {"B": 10.0}) if not line.startswith("[ab] in-run A/B:")]
