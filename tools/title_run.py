@@ -638,7 +638,7 @@ def render_compare(compared):
             ("Shader cache hits", title["shaders"]["cacheHits"]),
         ]
         if "redZoneUnframed" in title:
-            measures.append(("Red-zone unframed (main)", title["redZoneUnframed"]))
+            measures.append(("Red-zone unframed (main conversion)", title["redZoneUnframed"]))
         for label, key in (("Missing functions", "missingFunctions"), ("Unsupported instructions", "unsupportedInstructions")):
             diff = title[key]
             omitted = title[key + "Truncated"]
@@ -1934,8 +1934,16 @@ def run_cli(argv, capture_resources):
                 entry_summary["red_zone"] = current["red_zone"]
             summary["titles"][title_id] = entry_summary
         summary["cancelled"] = {"title": title_id, "name": found[title_id]["name"], "run": number}
-        if not current["runs"] and current.get("red_zone") is not None:
-            summary["cancelled"]["red_zone"] = current["red_zone"]
+        cancelled_rz = current.get("red_zone")
+        log_path = current.get("log_path")
+        if cancelled_rz is None and isinstance(log_path, Path) and log_path.is_file():
+            cancelled_rz = parse_red_zone(log_path.read_text(encoding="utf-8", errors="replace"))
+            dest_log = output / title_id / "relink.log"
+            if not dest_log.exists():
+                dest_log.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(log_path, dest_log)
+        if not current["runs"] and cancelled_rz is not None:
+            summary["cancelled"]["red_zone"] = cancelled_rz
         write_summary(output, summary)
         if args.profile != "performance":
             (output / "summary.md").write_text(render_markdown(summary, previous), encoding="utf-8")
@@ -1949,7 +1957,7 @@ def run_cli(argv, capture_resources):
         seconds = args.seconds or entry.get("seconds", 60)
         work = args.out.resolve() / "work" / title_id
         missing = []
-        current.update(title=title_id, seconds=seconds, run=None, runs=[], missing=missing)
+        current.update(title=title_id, seconds=seconds, run=None, runs=[], missing=missing, red_zone=None, log_path=work / "relink.log")
         try:
             reset_work(work)
         except OSError as error:

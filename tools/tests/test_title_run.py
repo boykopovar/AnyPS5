@@ -1865,6 +1865,74 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(title["runs"][0]["outcome"], "relink-failed")
         self.assertIn("staging failed", title["runs"][0]["first_error"])
 
+    def test_cancelling_staging_after_relink_preserves_red_zone_and_log(self):
+        games = self.root / "games"
+        package = games / "title"
+        (package / "sce_sys").mkdir(parents=True)
+        (package / "eboot.bin").write_bytes(b"")
+        (package / "sce_sys/param.json").write_text(json.dumps({"titleId": "PPSA00001", "localizedParameters": {"en-US": {"titleName": "Game"}}, "contentVersion": "1.0"}), encoding="utf-8")
+        out = self.root / "out"
+        build = self.root / "build"
+        build.mkdir()
+        (build / "CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:PATH={title_run.ROOT}\n", encoding="utf-8")
+
+        def prepare(title_id, found, entry, platform, build, work, frame_red_zone=False):
+            work.mkdir(parents=True, exist_ok=True)
+            (work / "relink.log").write_text("Red-zone framing: 2 of 80 red-zone leaves left unframed\n", encoding="utf-8")
+            return work / title_id
+
+        with patch.object(title_run, "prepare", side_effect=prepare), \
+                patch.object(title_run, "stage_files", side_effect=KeyboardInterrupt), \
+                patch.object(title_run, "git", return_value="abc1234"):
+            with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+                rc = title_run.main(["--games", str(games), "--out", str(out), "--build", str(build), "--runs", "1", "PPSA00001"])
+        self.assertEqual(rc, title_run.CANCELLED_EXIT)
+        run_dir = next(out.glob("abc1234-*"))
+        summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            summary["cancelled"]["red_zone"],
+            {"leaves": 80, "unframed": 2, "images_without_bounds": 0, "skipped": []},
+        )
+        self.assertTrue((run_dir / "PPSA00001" / "relink.log").is_file())
+
+    def test_cli_forwards_frame_red_zone_and_guards_non_windows(self):
+        games = self.root / "games"
+        package = games / "title"
+        (package / "sce_sys").mkdir(parents=True)
+        (package / "eboot.bin").write_bytes(b"")
+        (package / "sce_sys/param.json").write_text(json.dumps({"titleId": "PPSA00001", "localizedParameters": {"en-US": {"titleName": "Game"}}, "contentVersion": "1.0"}), encoding="utf-8")
+        out = self.root / "out"
+        build = self.root / "build"
+        build.mkdir()
+        (build / "CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:PATH={title_run.ROOT}\n", encoding="utf-8")
+        seen = []
+
+        def prepare(title_id, found, entry, platform, build, work, frame_red_zone=False):
+            seen.append(frame_red_zone)
+            work.mkdir(parents=True, exist_ok=True)
+            (work / "relink.log").write_text("", encoding="utf-8")
+            return work / title_id
+
+        fake_run = {"outcome": "exited", "exit_code": 0, "seconds": 0.1, "presents": 0, "fps": 0.0,
+                    "first_error": "", "warnings": {}, "frames": [], "report": None, "os": "", "gpu": "", "driver": "", "cpu": ""}
+        for extra, expected in (([], False), (["--frame-red-zone"], True)):
+            seen.clear()
+            with patch.object(title_run, "prepare", side_effect=prepare), \
+                    patch.object(title_run, "run_title", return_value=dict(fake_run)), \
+                    patch.object(title_run.os, "name", "nt"), \
+                    patch.object(title_run, "git", return_value="abc1234"):
+                with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+                    rc = title_run.main(["--games", str(games), "--out", str(out), "--build", str(build), "--runs", "1", *extra, "PPSA00001"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen, [expected])
+        with patch.object(title_run.os, "name", "posix"), \
+                patch.object(title_run.sys, "platform", "linux"), \
+                io.StringIO() as err, contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as caught:
+                title_run.main(["--games", str(games), "--out", str(out), "--build", str(build), "--frame-red-zone", "PPSA00001"])
+            self.assertNotEqual(caught.exception.code, 0)
+            self.assertIn("only supported on Windows", err.getvalue())
+
     def test_a_cancelled_run_kills_its_session(self):
         work = self.root / "work"
         work.mkdir()
@@ -3233,7 +3301,7 @@ class RedZoneReportingTests(unittest.TestCase):
         self.assertIn("- Gap (PPSA00002): 6/760 unframed, 1 images without bounds (store with no room for a guard)", md_before)
         md_compare = title_run.render_markdown(now, before)
         self.assertIn("Red-zone framing: 2/2 titles without coverage gaps (860 leaves).", md_compare)
-        self.assertIn("| Gap | PPSA00002 | Red-zone unframed (main) | 6 | 0 |", md_compare)
+        self.assertIn("| Gap | PPSA00002 | Red-zone unframed (main conversion) | 6 | 0 |", md_compare)
         compared = json.loads(title_run.compare_json(now, before))["titles"]
         self.assertEqual(compared["PPSA00002"]["redZoneUnframed"], {"before": 6, "now": 0})
 
@@ -3278,7 +3346,7 @@ class RedZoneReportingTests(unittest.TestCase):
         self.assertEqual(title_run.red_zone_unframed(summary["titles"]["PPSA00001"]), 0)
         compared = json.loads(title_run.compare_json(summary, summary))["titles"]
         self.assertEqual(compared["PPSA00001"]["redZoneUnframed"], {"before": 0, "now": 0})
-        self.assertIn("| ExtraGap | PPSA00001 | Red-zone unframed (main) | 0 | 0 |", title_run.render_markdown(summary, summary))
+        self.assertIn("| ExtraGap | PPSA00001 | Red-zone unframed (main conversion) | 0 | 0 |", title_run.render_markdown(summary, summary))
 
 
 if __name__ == "__main__":
