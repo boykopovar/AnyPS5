@@ -1,6 +1,12 @@
 #include "prx/libSceAgc/include/Agc.hpp"
 #include "prx/libSceAgcDriver/Resource/include/Registration.hpp"
+#include "prx/libSceAgc/Cb/include/Branch.hpp"
+#include "prx/libSceAgc/Cb/include/Sync.hpp"
+#include "prx/libSceAgc/Patch/include/Branch.hpp"
+#include "prx/libSceAgc/Patch/include/Dma.hpp"
+#include "prx/libSceAgc/Patch/include/Rewind.hpp"
 #include "prx/libSceAgc/Patch/include/WaitRegMem.hpp"
+#include "prx/libSceAgc/Predication/include/Predication.hpp"
 #include "prx/libSceAgc/Patch/include/IndirectRegisters.hpp"
 #include "prx/libSceAgc/Patch/include/Nop.hpp"
 #include "prx/libSceAgc/Patch/include/QueueEndOfPipeAction.hpp"
@@ -9,6 +15,7 @@
 #include "prx/libSceAgc/Patch/include/Jump.hpp"
 #include "prx/libSceAgc/Misc/include/PacketInfo.hpp"
 #include "prx/libSceAgc/Misc/include/Debug.hpp"
+#include "prx/libSceAgc/DcbState/include/Registers.hpp"
 #include "prx/libSceAgc/DcbState/include/Workload.hpp"
 #include "prx/libSceAgc/DcbState/include/Marker.hpp"
 #include "prx/libSceAgc/DcbState/include/Init.hpp"
@@ -51,6 +58,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -145,6 +153,27 @@ void testReserveGrowthLock() {
     reserving.join();
     check(growth.most == 1, "a command buffer grew in two threads at once");
     check(growth.calls == 1, "a command buffer grown by Reserve was grown again by a waiting Allocate");
+}
+
+void testResetGrowthLock() {
+    ConcurrentGrowth growth;
+    CommandBuffer buffer{nullptr, nullptr, nullptr, nullptr, growConcurrent, &growth, 0};
+    std::thread reserving([&] { Agc::Command::Reserve(&buffer, 4, __func__); });
+    while (!growth.entered) std::this_thread::yield();
+    const auto* reset = sceAgcAcbResetQueue(&buffer, 0x40, 0);
+    reserving.join();
+    check(growth.most == 1 && growth.calls == 1, "queue reset did not share the allocator growth lock");
+    check(reset == growth.words.data() && buffer.cursor_up == reset + 15, "waiting reset did not write a complete packet sequence");
+
+    ConcurrentGrowth resetGrowth;
+    CommandBuffer growingReset{nullptr, nullptr, nullptr, nullptr, growConcurrent, &resetGrowth, 0};
+    std::uint32_t* firstPacket = nullptr;
+    std::thread resetting([&] { firstPacket = sceAgcAcbResetQueue(&growingReset, 0x40, 0); });
+    while (!resetGrowth.entered) std::this_thread::yield();
+    const auto* nextPacket = Agc::Command::Allocate(&growingReset, 4, __func__);
+    resetting.join();
+    check(resetGrowth.most == 1 && resetGrowth.calls == 1, "allocation did not wait for queue reset growth");
+    check(firstPacket == resetGrowth.words.data() && nextPacket == firstPacket + 15, "allocation split the reset packet sequence");
 }
 
 void testPackets() {
@@ -318,7 +347,7 @@ void testTagHeaders() {
         check(wait64 == wait32 + expected32.size() && std::equal(expected64.begin(), expected64.end(), wait64), "64-bit wait tag words mismatch");
         check(sceAgcWaitRegMemPatchReference(wait32, 2) == 0 && wait32[8] == 2u, "wait reference patch refused the queue's tag headers");
         check(sceAgcWaitRegMemPatchReference(wait64, 3) == 0 && wait64[8] == 3u, "64-bit wait reference patch refused the queue's tag headers");
-        for (const auto header : {0xc0027901u, 0xc0027902u}) {
+        for (const auto header : {0xc0027902u, 0xc0027903u}) {
             const auto start = wait32[0];
             wait32[0] = header;
             const auto before = storage.words;
@@ -773,10 +802,13 @@ void testIndirectBase() {
 }
 
 void testContextState() {
+    Storage uninitialized;
+    expectFailure([&] { sceAgcDcbContextStateOp_0100(&uninitialized.buffer, 0); });
+    check(uninitialized.buffer.cursor_up == uninitialized.words.data(), "uninitialized context restore advanced its cursor");
     const std::array<std::array<std::uint32_t, 6>, 4> sizes{{{5}, {5, 8, 9, 3, 2}, {3, 5, 8, 9, 2}, {5, 8, 9, 3, 2, 5}}};
     const std::array<std::array<std::uint32_t, 4>, 4> reservations{{{5}, {22, 3, 2}, {3, 22, 2}, {22, 3, 2, 5}}};
     const std::array<std::uint32_t, 4> totals{5, 27, 27, 32};
-    for (std::uint32_t operation = 0; operation < sizes.size(); ++operation) {
+    for (std::uint32_t operation = 1; operation < sizes.size(); ++operation) {
         for (std::uint32_t capacity = 0; capacity <= totals[operation]; ++capacity) {
             Storage source;
             source.words.fill(0xdeadbeefu);
@@ -902,8 +934,8 @@ void testFlowPackets() {
     const std::array<std::uint32_t, 4> renderingExpected{0xc0021018u, 7, 2, 0};
     check(std::equal(renderingExpected.begin(), renderingExpected.end(), rendering.words.begin()), "rendering wait packet mismatch");
     Storage reset;
-    sceAgcAcbResetQueue(&reset.buffer, 5, 9);
-    check(reset.words[0] == 0xc0001024u && reset.words[1] == 5 && reset.words[2] == 0, "compute queue reset packet mismatch");
+    sceAgcAcbResetQueue(&reset.buffer, 5, 0);
+    check(reset.words[0] == 0xc0027900u && reset.words[1] == 0x342u && reset.words[2] == 0xce200005u, "compute queue reset packet mismatch");
     expectFailure([&] { sceAgcAcbResetQueue(nullptr, 5, 9); });
 }
 
@@ -959,6 +991,33 @@ void testUnregisteredFlipHandle() {
         check(refused([&](CommandBuffer& buffer) { return sceAgcAcbSetFlip(&buffer, arguments.handle, arguments.index, arguments.mode, arguments.argument); }), "compute flip accepted an unregistered video output");
         check(refused([&](CommandBuffer& buffer) { return sceAgcDcbWaitUntilSafeForRendering(&buffer, arguments.handle, static_cast<std::uint32_t>(arguments.index)); }), "graphics rendering wait accepted an unregistered video output");
         check(refused([&](CommandBuffer& buffer) { return sceAgcAcbWaitUntilSafeForRendering(&buffer, arguments.handle, static_cast<std::uint32_t>(arguments.index)); }), "compute rendering wait accepted an unregistered video output");
+    }
+}
+
+void testDisplayBufferIndexRange(bool registered) {
+    const auto writes = [](const auto& builder, std::int32_t index, const std::vector<std::uint32_t>& expected) {
+        Storage storage;
+        storage.words.fill(0xdeadbeefu);
+        const auto* packet = builder(&storage.buffer, index);
+        const bool untouched = std::all_of(storage.words.begin() + expected.size(), storage.words.end(), [](std::uint32_t word) { return word == 0xdeadbeefu; });
+        return packet == (expected.empty() ? nullptr : storage.words.data()) && std::equal(expected.begin(), expected.end(), storage.words.begin()) && untouched && storage.buffer.cursor_up == storage.words.data() + expected.size();
+    };
+    const auto checkBuilders = [&](const auto& flip, const auto& wait) {
+        for (const std::int32_t index : {-3, 16, 17, 0x22222222}) {
+            check(writes(flip, index, {}), "a flip to a display buffer index outside -2 to 15 was written");
+            check(writes(wait, index, {}), "a rendering wait for a display buffer index outside -2 to 15 was written");
+        }
+        for (const std::int32_t index : {-2, -1, 0, 15}) check(writes(flip, index, registered ? std::vector<std::uint32_t>{0xc004105cu, 1, static_cast<std::uint32_t>(index), 1, 0, 0} : std::vector<std::uint32_t>{}), "flip packet mismatch for a valid display buffer index");
+        for (const std::int32_t index : {0, 15}) check(writes(wait, index, registered ? std::vector<std::uint32_t>{0xc0021018u, 1, static_cast<std::uint32_t>(index), 0} : std::vector<std::uint32_t>{}), "rendering wait packet mismatch for a valid display buffer index");
+        for (const std::int32_t index : {-2, -1}) check(writes(wait, index, {0xc0021000u, 0, 0, 0}), "a rendering wait for a blank or black buffer is not empty");
+    };
+    checkBuilders([](CommandBuffer* buffer, std::int32_t index) { return sceAgcDcbSetFlip(buffer, 1, index, 1, 0); }, [](CommandBuffer* buffer, std::int32_t index) { return sceAgcDcbWaitUntilSafeForRendering(buffer, 1, static_cast<std::uint32_t>(index)); });
+    checkBuilders([](CommandBuffer* buffer, std::int32_t index) { return sceAgcAcbSetFlip(buffer, 1, index, 1, 0); }, [](CommandBuffer* buffer, std::int32_t index) { return sceAgcAcbWaitUntilSafeForRendering(buffer, 1, static_cast<std::uint32_t>(index)); });
+    for (const std::int32_t index : {-3, -1, 0, 16}) {
+        expectFailure([&] { sceAgcDcbSetFlip(nullptr, 1, index, 1, 0); });
+        expectFailure([&] { sceAgcAcbSetFlip(nullptr, 1, index, 1, 0); });
+        expectFailure([&] { sceAgcDcbWaitUntilSafeForRendering(nullptr, 1, static_cast<std::uint32_t>(index)); });
+        expectFailure([&] { sceAgcAcbWaitUntilSafeForRendering(nullptr, 1, static_cast<std::uint32_t>(index)); });
     }
 }
 
@@ -1194,6 +1253,38 @@ void testWaitPatchesOfOtherPackets() {
     expectFailure([&] { sceAgcWaitRegMemPatchReference(mismatched.data(), 1); });
     expectFailure([&] { sceAgcWaitRegMemPatchMask(mismatched.data(), 1); });
     check(mismatched == before, "a wait whose size differs from its tag was patched");
+}
+
+void testPredicatedPatches() {
+    alignas(8) static std::array<std::uint32_t, 4> target{};
+    const auto patchBoth = [](const char* name, auto build, auto patch) {
+        Storage plain;
+        Storage predicated;
+        build(&plain.buffer);
+        build(&predicated.buffer);
+        check(sceAgcSetRangePredication(predicated.words.data(), predicated.buffer.cursor_up, 1) == 0 && (predicated.words[0] & 1u) != 0, "a built packet was not predicated");
+        check(patch(plain.words.data()) == 0, "a patch of a built packet failed");
+        try {
+            check(patch(predicated.words.data()) == 0, "a patch of a predicated packet failed");
+        } catch (const std::exception& error) {
+            throw std::runtime_error(std::string("a patch refused a predicated packet: ") + name + ": " + error.what());
+        }
+        check(sceAgcSetRangePredication(plain.words.data(), plain.buffer.cursor_up, 1) == 0, "a patched packet was not predicated");
+        check(predicated.words == plain.words, "a patch of a predicated packet cleared a predicate bit or wrote other words");
+    };
+    const auto address = reinterpret_cast<std::uint64_t>(target.data());
+    for (const std::uint8_t size : {0, 1}) {
+        const auto wait = [size](CommandBuffer* buffer) { sceAgcDcbWaitRegMem(buffer, size, 3, 0, 0, target.data(), 1, 1, 16); };
+        patchBoth("wait address", wait, [](std::uint32_t* packet) { return sceAgcWaitRegMemPatchAddress(packet, target.data() + 2); });
+        patchBoth("wait reference", wait, [](std::uint32_t* packet) { return sceAgcWaitRegMemPatchReference(packet, 7); });
+        patchBoth("compute wait mask", [size](CommandBuffer* buffer) { sceAgcAcbWaitRegMem(buffer, size, 3, 0, target.data(), 1, 1, 16); }, [](std::uint32_t* packet) { return sceAgcWaitRegMemPatchMask(packet, 7); });
+    }
+    patchBoth("DMA_DATA", [address](CommandBuffer* buffer) { sceAgcDcbDmaData(buffer, 0, 0, 0, address, 2, 0, 1, 4, 0, 1, 1); }, [address](std::uint32_t* packet) { return sceAgcDmaDataPatchSetDstAddressOrOffset(packet, address + 8); });
+    patchBoth("jump", [](CommandBuffer* buffer) { sceAgcDcbJump(buffer, 0, 0, target.data(), 2); }, [](std::uint32_t* packet) { return sceAgcJumpPatchSetTarget(packet, target.data() + 2, 1); });
+    patchBoth("branch", [](CommandBuffer* buffer) { sceAgcCbBranch(buffer, 1, 0, reinterpret_cast<const std::uint64_t*>(target.data()), 0, 0, 0, target.data(), 2, 0, target.data(), 0); }, [](std::uint32_t* packet) { return sceAgcBranchPatchSetThenTarget(packet, target.data() + 2, 1); });
+    patchBoth("indirect registers", [](CommandBuffer* buffer) { sceAgcDcbSetShRegistersIndirect(buffer, reinterpret_cast<const ShaderRegister*>(target.data()), 1); }, [](std::uint32_t* packet) { return sceAgcSetShRegIndirectPatchSetNumRegisters(packet, 2); });
+    patchBoth("RELEASE_MEM", [](CommandBuffer* buffer) { sceAgcCbReleaseMem(buffer, 0x28, 0, 1, 0, reinterpret_cast<const Label*>(target.data()), 2, 1, 0, 0, 0, 0); }, [](std::uint32_t* packet) { return sceAgcQueueEndOfPipeActionPatchData(packet, 9); });
+    patchBoth("REWIND", [](CommandBuffer* buffer) { sceAgcDcbRewind(buffer, 0); }, [](std::uint32_t* packet) { return sceAgcRewindPatchSetRewindState(packet, 1); });
 }
 
 void testEndOfPipePatches() {
@@ -1519,7 +1610,7 @@ void testDefaults() {
 constexpr std::size_t PairEntryBytes = 8;
 constexpr std::size_t CompactEntryBytes = 12;
 
-std::uint32_t colourTargetBlock(const void* root, std::size_t entryBytes) {
+std::pair<std::uint32_t, const ShaderRegister*> contextDefaults(const void* root, std::size_t entryBytes, std::uint32_t type) {
     const auto* bytes = static_cast<const unsigned char*>(root);
     ShaderRegister** contextBlocks = nullptr;
     const unsigned char* types = nullptr;
@@ -1539,17 +1630,29 @@ std::uint32_t colourTargetBlock(const void* root, std::size_t entryBytes) {
         bankIndex &= 0x3ffu;
         if ((bankIndex & 3u) == 0)
             ++contexts;
-        if (key != 0x38e92c91u)
+        if (key != type)
             continue;
-        check((bankIndex & 3u) == 0, "MRT0 defaults are not in the context bank");
+        check((bankIndex & 3u) == 0, "register defaults of a context type are not in the context bank");
         block = bankIndex >> 2;
         ++matches;
     }
-    check(matches == 1 && block < contexts && contextBlocks[block] != nullptr, "MRT0 defaults key is missing, repeated or outside the context blocks");
+    check(matches == 1 && block < contexts && contextBlocks[block] != nullptr, "a register defaults key is missing, repeated or outside the context blocks");
+    return {block, contextBlocks[block]};
+}
+
+std::uint32_t colourTargetBlock(const void* root, std::size_t entryBytes) {
+    const auto [block, registers] = contextDefaults(root, entryBytes, 0x38e92c91u);
     constexpr std::array<std::uint32_t, 16> offsets{0x318, 0x31b, 0x31c, 0x31d, 0x31e, 0x31f, 0x321, 0x323, 0x324, 0x325, 0x390, 0x398, 0x3a0, 0x3a8, 0x3b0, 0x3b8};
     for (std::size_t i = 0; i < offsets.size(); ++i)
-        check(contextBlocks[block][i].offset == offsets[i], "MRT0 defaults block does not hold the colour target registers");
+        check(registers[i].offset == offsets[i], "MRT0 defaults block does not hold the colour target registers");
     return block;
+}
+
+void testBlendColourDefaults(const void* root, std::size_t entryBytes) {
+    const auto* registers = contextDefaults(root, entryBytes, 0x43fbd769u).second;
+    constexpr std::array<std::uint32_t, 4> offsets{0x105, 0x107, 0x106, 0x108};
+    for (std::size_t i = 0; i < offsets.size(); ++i)
+        check(registers[i].offset == offsets[i] && registers[i].value == 0, "blend colour defaults are not red, blue, green, alpha");
 }
 
 void testDefaultsTypes() {
@@ -1560,6 +1663,10 @@ void testDefaultsTypes() {
     check(colourTargetBlock(sceAgcGetRegisterDefaults2(10), CompactEntryBytes) == 73, "versioned MRT0 defaults are not block 73 of the compact 128-entry table");
     for (std::uint32_t version = 4; version < 14; ++version)
         colourTargetBlock(sceAgcGetRegisterDefaults2(version), CompactEntryBytes);
+
+    testBlendColourDefaults(legacy, PairEntryBytes);
+    for (std::uint32_t version = 0; version < 14; ++version)
+        testBlendColourDefaults(sceAgcGetRegisterDefaults2(version), CompactEntryBytes);
 
     const auto checkCompactTypes = [](const void* root, std::uint32_t count, std::uint32_t key,
                                       std::uint32_t packedType, std::uint32_t extra) {
@@ -1753,6 +1860,7 @@ int main(int argc, char** argv) {
         registerOutputs(output);
         testPackets();
         testReserveGrowthLock();
+        testResetGrowthLock();
         testEventWrite();
         testAcquireMem();
         testNop();
@@ -1780,14 +1888,17 @@ int main(int argc, char** argv) {
         testFlowPackets();
         testCondExecConsoleArguments();
         testFlip();
+        testDisplayBufferIndexRange(true);
         unregisterOutputs(output);
         testUnregisteredFlipHandle();
+        testDisplayBufferIndexRange(false);
         testRegisters();
         testIndirectRegisterPatches();
         testRegisterRange();
         testPacketPayloadAddress();
         testMemory();
         testEndOfPipePatches();
+        testPredicatedPatches();
         testWaitPatchesOfOtherPackets();
         testAtomicGds();
         testDebugRaiseException();

@@ -108,7 +108,9 @@ def text_only(lines):
 
 def shown(text):
     text, unterminated, _ = text.partition("\n")
-    return text[:100].replace("\r", "\\r") + (" (no newline at end of file)" if unterminated else "")
+    if len(text) > 100:
+        text = f"{text[:60]}... <{len(text)} chars> ...{text[-32:]}"
+    return text.replace("\r", "\\r") + (" (no newline at end of file)" if unterminated else "")
 
 
 Change = collections.namedtuple("Change", "old_mode new_mode old_blob new_blob binary")

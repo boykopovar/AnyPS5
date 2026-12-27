@@ -54,6 +54,21 @@ std::string param(const std::string& title) {
     return R"({"titleId": "PPSA00000", "defaultLanguage": "en-US", "localizedParameters": {"en-US": {"titleName": ")" + title + R"("}}})";
 }
 
+std::vector<std::uint8_t> sfo(const std::string& title) {
+    const std::string keys("TITLE\0TITLE_ID\0\0", 16);
+    std::string data = title + '\0';
+    const auto titleBytes = static_cast<std::uint32_t>(data.size());
+    data += std::string("CUSA00000\0", 10);
+    std::vector<std::uint8_t> bytes{0, 'P', 'S', 'F'};
+    const auto word = [&](const std::uint32_t value) {
+        for (int shift = 0; shift < 32; shift += 8) bytes.push_back(static_cast<std::uint8_t>(value >> shift));
+    };
+    for (const std::uint32_t value : {0x101u, 52u, 68u, 2u, 0x02040000u, titleBytes, titleBytes, 0u, 0x02040006u, 10u, 10u, titleBytes}) word(value);
+    bytes.insert(bytes.end(), keys.begin(), keys.end());
+    bytes.insert(bytes.end(), data.begin(), data.end());
+    return bytes;
+}
+
 std::map<std::string, std::string> readEntry(const std::filesystem::path& path) {
     std::ifstream stream(path);
     std::string line;
@@ -118,7 +133,11 @@ void run(const std::filesystem::path& root) {
     write(untitledSceSys, untitled);
     const auto untitledFields = readEntry(untitled.string() + ".desktop");
     requireField(untitledFields, "Name", "100% $HOME");
-    requireField(untitledFields, "Exec", "\"" + (root / "untitled" / "out").string() + "/100%% \\\\$HOME\"");
+    requireField(untitledFields, "Exec", R"xxx(sh -c "exec \\"\\$1\\"" sh ")xxx" + (root / "untitled" / "out").string() + "/100%% \\\\$HOME\"");
+
+    const auto equals = root / "untitled" / "out" / "game=edition";
+    write(untitledSceSys, equals);
+    requireField(readEntry(equals.string() + ".desktop"), "Exec", R"xxx(sh -c "exec \\"\\$1\\"" sh ")xxx" + equals.string() + "\"");
 
     const auto leadingSpace = root / "untitled" / "out" / "  game";
     for (const bool emptyTitle : {false, true}) {
@@ -128,6 +147,17 @@ void run(const std::filesystem::path& root) {
         requireField(leadingSpaceFields, "Name", "\\s\\sgame");
         requireField(leadingSpaceFields, "Exec", "\"" + leadingSpace.string() + "\"");
     }
+
+    const auto sfoSceSys = root / "sfo" / "app0" / "sce_sys";
+    const auto sfoTitled = root / "sfo" / "out" / "app";
+    writeBytes(sfoSceSys / "icon0.png", Png);
+    writeBytes(sfoSceSys / "param.sfo", sfo("Some™ PS4 Game"));
+    std::filesystem::create_directories(sfoTitled.parent_path());
+    write(sfoSceSys, sfoTitled);
+    requireField(readEntry(sfoTitled.string() + ".desktop"), "Name", "Some PS4 Game");
+    writeText(sfoSceSys / "param.json", param("Preferred"));
+    write(sfoSceSys, sfoTitled);
+    requireField(readEntry(sfoTitled.string() + ".desktop"), "Name", "Preferred");
 
     const auto badPngSceSys = root / "badpng" / "game" / "sce_sys";
     writeText(badPngSceSys / "icon0.png", "GIF89a" + std::string(40, '\0'));
@@ -167,6 +197,9 @@ void run(const std::filesystem::path& root) {
     writeText(badParamSceSys / "param.json", "{");
     std::filesystem::create_directories(root / "badparam" / "out");
     requireFailure(badParamSceSys, root / "badparam" / "out" / "game", "param.json");
+    std::filesystem::remove(badParamSceSys / "param.json");
+    writeText(badParamSceSys / "param.sfo", "{");
+    requireFailure(badParamSceSys, root / "badparam" / "out" / "game", "param.sfo");
 
     const auto controlSceSys = root / "control" / "game" / "sce_sys";
     writeBytes(controlSceSys / "icon0.png", Png);

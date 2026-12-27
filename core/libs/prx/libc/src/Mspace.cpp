@@ -180,6 +180,15 @@ void Release(Arena& arena, std::map<std::uintptr_t, Chunk>::iterator chunk) {
     }
 }
 
+void ShrinkInPlace(Arena& arena, std::map<std::uintptr_t, Chunk>::iterator chunk, std::size_t needed) {
+    const auto finish = chunk->first + needed;
+    const auto end = chunk->second.end;
+    if (finish >= end) return;
+    const auto tail = arena.chunks.emplace_hint(std::next(chunk), finish, Chunk{end, true});
+    chunk->second.end = finish;
+    Release(arena, tail);
+}
+
 bool InsideAllocation(const Arena& arena, std::uintptr_t start, std::size_t size) {
     auto found = arena.chunks.upper_bound(start);
     if (found == arena.chunks.begin()) return false;
@@ -214,7 +223,7 @@ int FillStats(void* handle, MallocManagedSize* stats) {
 }
 
 extern "C" {
-void* APS5_VABI sceLibcMspaceCreate_nid_postfix(const char* name, void* base,
+void* APS5_VABI sceLibcMspaceCreate_nid_no_patch(const char* name, void* base,
                                               std::size_t size, unsigned flags) {
     (void)name;
     const auto start = reinterpret_cast<std::uintptr_t>(base);
@@ -242,7 +251,11 @@ void* APS5_VABI sceLibcMspaceCreate_nid_postfix(const char* name, void* base,
     return base;
 }
 
-int APS5_VABI sceLibcMspaceDestroy_nid_postfix(void* handle) {
+void* APS5_VABI sceLibcMspaceCreate_nid_postfix(const char* name, void* base, std::size_t size, unsigned flags) {
+    return sceLibcMspaceCreate_nid_no_patch(name, base, size, flags);
+}
+
+int APS5_VABI sceLibcMspaceDestroy_nid_no_patch(void* handle) {
     std::lock_guard lock(arenaMutex);
     const auto target = reinterpret_cast<std::uintptr_t>(handle);
     const auto it = std::lower_bound(arenas.begin(), arenas.end(), target,
@@ -255,12 +268,20 @@ int APS5_VABI sceLibcMspaceDestroy_nid_postfix(void* handle) {
     return -1;
 }
 
-void* APS5_VABI sceLibcMspaceMalloc_nid_postfix(void* handle, std::size_t size) {
+int APS5_VABI sceLibcMspaceDestroy_nid_postfix(void* handle) {
+    return sceLibcMspaceDestroy_nid_no_patch(handle);
+}
+
+void* APS5_VABI sceLibcMspaceMalloc_nid_no_patch(void* handle, std::size_t size) {
     std::lock_guard lock(arenaMutex);
     return Allocate(Find(handle), size, Granule);
 }
 
-void APS5_VABI sceLibcMspaceFree_nid_postfix(void* handle, void* pointer) {
+void* APS5_VABI sceLibcMspaceMalloc_nid_postfix(void* handle, std::size_t size) {
+    return sceLibcMspaceMalloc_nid_no_patch(handle, size);
+}
+
+void APS5_VABI sceLibcMspaceFree_nid_no_patch(void* handle, void* pointer) {
     if (!pointer) return;
     std::lock_guard lock(arenaMutex);
     auto* arena = Find(handle);
@@ -268,7 +289,11 @@ void APS5_VABI sceLibcMspaceFree_nid_postfix(void* handle, void* pointer) {
     if (FindUsed(arena, pointer, chunk)) Release(*arena, chunk);
 }
 
-void* APS5_VABI sceLibcMspaceCalloc_nid_postfix(void* handle, std::size_t count, std::size_t size) {
+void APS5_VABI sceLibcMspaceFree_nid_postfix(void* handle, void* pointer) {
+    sceLibcMspaceFree_nid_no_patch(handle, pointer);
+}
+
+void* APS5_VABI sceLibcMspaceCalloc_nid_no_patch(void* handle, std::size_t count, std::size_t size) {
     if (size && count > std::numeric_limits<std::size_t>::max() / size) {
         Error(12);
         return nullptr;
@@ -282,7 +307,7 @@ void* APS5_VABI sceLibcMspaceCalloc_nid_postfix(void* handle, std::size_t count,
             const std::size_t bytes = count * size;
             for (std::size_t offset = 0; offset < bytes;) {
                 const std::size_t chunk = (std::min)(bytes - offset, sizeof(zeros));
-                if (!GuestCopyOut_nid_no_patch(static_cast<char*>(result) + offset, zeros, chunk)) GuestFault_nid_no_patch(__func__);
+                if (!GuestCopyOut_nid_no_patch(static_cast<char*>(result) + offset, zeros, chunk)) GuestFault_nid_no_patch("sceLibcMspaceCalloc_nid_postfix");
                 offset += chunk;
             }
         } catch (...) {
@@ -293,7 +318,11 @@ void* APS5_VABI sceLibcMspaceCalloc_nid_postfix(void* handle, std::size_t count,
     return result;
 }
 
-void* APS5_VABI sceLibcMspaceRealloc_nid_postfix(void* handle, void* pointer, std::size_t size) {
+void* APS5_VABI sceLibcMspaceCalloc_nid_postfix(void* handle, std::size_t count, std::size_t size) {
+    return sceLibcMspaceCalloc_nid_no_patch(handle, count, size);
+}
+
+void* APS5_VABI sceLibcMspaceRealloc_nid_no_patch(void* handle, void* pointer, std::size_t size) {
     std::lock_guard lock(arenaMutex);
     auto* arena = Find(handle);
     if (!pointer) return Allocate(arena, size, Granule);
@@ -304,12 +333,15 @@ void* APS5_VABI sceLibcMspaceRealloc_nid_postfix(void* handle, void* pointer, st
     if (needed < size) { Error(12); return nullptr; }
     const auto start = chunk->first;
     const auto capacity = chunk->second.end - start;
-    if (needed <= capacity) return pointer;
+    if (needed <= capacity) {
+        ShrinkInPlace(*arena, chunk, needed);
+        return pointer;
+    }
     if (ExpandInPlace(*arena, chunk, needed)) return pointer;
     void* result = Allocate(arena, size, Granule);
     if (result) {
         try {
-            CopyGuestBlock(result, pointer, (std::min)(capacity, size), __func__);
+            CopyGuestBlock(result, pointer, (std::min)(capacity, size), "sceLibcMspaceRealloc_nid_postfix");
         } catch (...) {
             Release(*arena, arena->chunks.find(reinterpret_cast<std::uintptr_t>(result)));
             throw;
@@ -319,7 +351,11 @@ void* APS5_VABI sceLibcMspaceRealloc_nid_postfix(void* handle, void* pointer, st
     return result;
 }
 
-int APS5_VABI sceLibcMspacePosixMemalign_nid_postfix(void* handle, void** result,
+void* APS5_VABI sceLibcMspaceRealloc_nid_postfix(void* handle, void* pointer, std::size_t size) {
+    return sceLibcMspaceRealloc_nid_no_patch(handle, pointer, size);
+}
+
+int APS5_VABI sceLibcMspacePosixMemalign_nid_no_patch(void* handle, void** result,
                                                    std::size_t alignment, std::size_t size) {
     if (!result || alignment < sizeof(void*) || (alignment & (alignment - 1))) return 22;
     std::lock_guard lock(arenaMutex);
@@ -337,7 +373,11 @@ int APS5_VABI sceLibcMspacePosixMemalign_nid_postfix(void* handle, void** result
     return 0;
 }
 
-void* APS5_VABI sceLibcMspaceMemalign_nid_postfix(void* handle, std::size_t alignment, std::size_t size) {
+int APS5_VABI sceLibcMspacePosixMemalign_nid_postfix(void* handle, void** result, std::size_t alignment, std::size_t size) {
+    return sceLibcMspacePosixMemalign_nid_no_patch(handle, result, alignment, size);
+}
+
+void* APS5_VABI sceLibcMspaceMemalign_nid_no_patch(void* handle, std::size_t alignment, std::size_t size) {
     if (alignment == 0 || (alignment & (alignment - 1))) {
         Error(22);
         return nullptr;
@@ -346,11 +386,15 @@ void* APS5_VABI sceLibcMspaceMemalign_nid_postfix(void* handle, std::size_t alig
     return Allocate(Find(handle), size, alignment);
 }
 
+void* APS5_VABI sceLibcMspaceMemalign_nid_postfix(void* handle, std::size_t alignment, std::size_t size) {
+    return sceLibcMspaceMemalign_nid_no_patch(handle, alignment, size);
+}
+
 void* APS5_VABI sceLibcMspaceAlignedAlloc_nid_postfix(void* handle, std::size_t alignment, std::size_t size) {
     return sceLibcMspaceMemalign_nid_postfix(handle, alignment, size);
 }
 
-void* APS5_VABI sceLibcMspaceReallocalign_nid_postfix(void* handle, void* pointer, std::size_t alignment, std::size_t size) {
+void* APS5_VABI sceLibcMspaceReallocalign_nid_no_patch(void* handle, void* pointer, std::size_t alignment, std::size_t size) {
     if (alignment >> 63) return nullptr;
     const auto effective = std::bit_ceil(std::max<std::size_t>(alignment, MinimumAlignment));
     std::lock_guard lock(arenaMutex);
@@ -363,12 +407,13 @@ void* APS5_VABI sceLibcMspaceReallocalign_nid_postfix(void* handle, void* pointe
     const auto start = chunk->first;
     const auto capacity = chunk->second.end - start;
     if ((start & (effective - 1)) == 0 && (needed <= capacity || ExpandInPlace(*arena, chunk, needed))) {
+        ShrinkInPlace(*arena, chunk, needed);
         return pointer;
     }
     void* result = Allocate(arena, size, effective);
     if (result) {
         try {
-            CopyGuestBlock(result, pointer, (std::min)(capacity, size), __func__);
+            CopyGuestBlock(result, pointer, (std::min)(capacity, size), "sceLibcMspaceReallocalign_nid_postfix");
         } catch (...) {
             Release(*arena, arena->chunks.find(reinterpret_cast<std::uintptr_t>(result)));
             throw;
@@ -378,12 +423,24 @@ void* APS5_VABI sceLibcMspaceReallocalign_nid_postfix(void* handle, void* pointe
     return result;
 }
 
+void* APS5_VABI sceLibcMspaceReallocalign_nid_postfix(void* handle, void* pointer, std::size_t alignment, std::size_t size) {
+    return sceLibcMspaceReallocalign_nid_no_patch(handle, pointer, alignment, size);
+}
+
+int APS5_VABI sceLibcMspaceMallocStats_nid_no_patch(void* handle, MallocManagedSize* stats) {
+    return FillStats(handle, stats);
+}
+
 int APS5_VABI sceLibcMspaceMallocStats_nid_postfix(void* handle, MallocManagedSize* stats) {
+    return sceLibcMspaceMallocStats_nid_no_patch(handle, stats);
+}
+
+int APS5_VABI sceLibcMspaceMallocStatsFast_nid_no_patch(void* handle, MallocManagedSize* stats) {
     return FillStats(handle, stats);
 }
 
 int APS5_VABI sceLibcMspaceMallocStatsFast_nid_postfix(void* handle, MallocManagedSize* stats) {
-    return FillStats(handle, stats);
+    return sceLibcMspaceMallocStatsFast_nid_no_patch(handle, stats);
 }
 
 int APS5_VABI sceLibcMspaceIsHeapEmpty_nid_postfix(void* handle) {
@@ -392,7 +449,7 @@ int APS5_VABI sceLibcMspaceIsHeapEmpty_nid_postfix(void* handle) {
     return arena && arena->inUse == 0 ? 1 : 0;
 }
 
-std::size_t APS5_VABI sceLibcMspaceMallocUsableSize_nid_postfix(const void* pointer) {
+std::size_t APS5_VABI sceLibcMspaceMallocUsableSize_nid_no_patch(const void* pointer) {
     if (!pointer) return 0;
     std::lock_guard lock(arenaMutex);
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
@@ -406,6 +463,10 @@ std::size_t APS5_VABI sceLibcMspaceMallocUsableSize_nid_postfix(const void* poin
     }
     Error(22);
     return 0;
+}
+
+std::size_t APS5_VABI sceLibcMspaceMallocUsableSize_nid_postfix(const void* pointer) {
+    return sceLibcMspaceMallocUsableSize_nid_no_patch(pointer);
 }
 
 void* APS5_VABI sceLibcPafMspaceCreate_nid_postfix(const char* name, void* base, std::size_t size, unsigned flags, const void* options) {

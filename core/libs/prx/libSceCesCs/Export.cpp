@@ -318,36 +318,68 @@ constexpr uint8_t SJIS_X0208_TAG[8] = {'S', 'J', 'I', 'S', 'X', '2', '0', 0};
 constexpr uint8_t EUC_JIS2004_TAG[8] = {'E', 'U', 'C', 'J', 'I', 'S', '0', '4'};
 constexpr uint8_t SJIS2004_TAG[8] = {'S', 'J', 'I', 'S', '2', '0', '0', '4'};
 
+bool copyProfileTag(const void* profile, uint8_t (&bytes)[8]) {
+    return profile != nullptr && CesGuest::CopyIn(bytes, profile, sizeof(bytes));
+}
+
+bool matchesTag(const uint8_t* bytes, const uint8_t (&tag)[8]) {
+    return std::memcmp(bytes, tag, sizeof(tag)) == 0;
+}
+
+bool matchesSheetTag(const uint8_t* bytes, const uint8_t (&tag)[8]) {
+    return std::memcmp(bytes, tag, sizeof(tag) - 1) == 0;
+}
+
 bool hasTag(const void* profile, const uint8_t (&tag)[8]) {
-    return profile != nullptr && std::memcmp(profile, tag, sizeof(tag)) == 0;
+    uint8_t bytes[8]{};
+    return copyProfileTag(profile, bytes) && matchesTag(bytes, tag);
 }
 
 bool hasSheetTag(const void* profile, const uint8_t (&tag)[8]) {
-    return profile != nullptr && std::memcmp(profile, tag, sizeof(tag) - 1) == 0;
+    uint8_t bytes[8]{};
+    return copyProfileTag(profile, bytes) && matchesSheetTag(bytes, tag);
+}
+
+bool isEucJpX0208Bytes(const uint8_t* bytes) {
+    return matchesSheetTag(bytes, EUC_JP_X0208_TAG) || matchesSheetTag(bytes, EUC_JP_X0208_SS2_TAG) || matchesSheetTag(bytes, EUC_JP_X0208_SS3_TAG);
+}
+
+bool isEucJpBytes(const uint8_t* bytes) {
+    return matchesSheetTag(bytes, EUC_JP_TAG) || isEucJpX0208Bytes(bytes);
+}
+
+bool isSjisBytes(const uint8_t* bytes) {
+    return matchesSheetTag(bytes, SJIS_TAG) || matchesSheetTag(bytes, SJIS_X0208_TAG);
 }
 
 bool isEucJpX0208(const void* profile) {
-    return hasSheetTag(profile, EUC_JP_X0208_TAG) || hasSheetTag(profile, EUC_JP_X0208_SS2_TAG) || hasSheetTag(profile, EUC_JP_X0208_SS3_TAG);
+    uint8_t bytes[8]{};
+    return copyProfileTag(profile, bytes) && isEucJpX0208Bytes(bytes);
 }
 
 bool isEucJp(const void* profile) {
-    return hasSheetTag(profile, EUC_JP_TAG) || isEucJpX0208(profile);
+    uint8_t bytes[8]{};
+    return copyProfileTag(profile, bytes) && isEucJpBytes(bytes);
 }
 
 bool hasSs2(const void* profile) {
-    return !hasSheetTag(profile, EUC_JP_X0208_TAG);
+    uint8_t bytes[8]{};
+    return !copyProfileTag(profile, bytes) || !matchesSheetTag(bytes, EUC_JP_X0208_TAG);
 }
 
 bool hasSs3(const void* profile) {
-    return hasSheetTag(profile, EUC_JP_X0208_SS3_TAG);
+    uint8_t bytes[8]{};
+    return copyProfileTag(profile, bytes) && matchesSheetTag(bytes, EUC_JP_X0208_SS3_TAG);
 }
 
 bool isSjisX0208(const void* profile) {
-    return hasSheetTag(profile, SJIS_X0208_TAG);
+    uint8_t bytes[8]{};
+    return copyProfileTag(profile, bytes) && matchesSheetTag(bytes, SJIS_X0208_TAG);
 }
 
 bool isSjis(const void* profile) {
-    return hasSheetTag(profile, SJIS_TAG) || isSjisX0208(profile);
+    uint8_t bytes[8]{};
+    return copyProfileTag(profile, bytes) && isSjisBytes(bytes);
 }
 
 bool isEucJis2004(const void* profile) {
@@ -359,7 +391,8 @@ bool isSjis2004(const void* profile) {
 }
 
 bool isJis2004(const void* profile) {
-    return isEucJis2004(profile) || isSjis2004(profile);
+    uint8_t bytes[8]{};
+    return copyProfileTag(profile, bytes) && (matchesTag(bytes, EUC_JIS2004_TAG) || matchesTag(bytes, SJIS2004_TAG));
 }
 
 struct JisChange {
@@ -407,18 +440,20 @@ constexpr uint32_t GBK_UDA_DECODED_FIRST = 0xE234;
 constexpr uint32_t GB_UDA_LAST = 0xE765;
 
 bool gbUdaMapped(const void* profile) {
-    return static_cast<const uint8_t*>(profile)[GB_UDA_BYTE] != 0;
+    uint8_t value = 0;
+    return CesGuest::CopyIn(&value, static_cast<const uint8_t*>(profile) + GB_UDA_BYTE, sizeof(value)) && value != 0;
 }
 
 bool isGbUda(uint32_t code) {
     return code >= GB_UDA_FIRST && code <= GB_UDA_LAST;
 }
 
-void initGbSheet(void* sheet, const uint8_t (&tag)[8], uint8_t range, uint8_t uda) {
-    auto* bytes = static_cast<uint8_t*>(sheet);
+bool initGbSheet(void* sheet, const uint8_t (&tag)[8], uint8_t range, uint8_t uda) {
+    uint8_t bytes[10]{};
     std::memcpy(bytes, tag, sizeof(tag));
     bytes[GB_RANGE_BYTE] = range;
     bytes[GB_UDA_BYTE] = uda;
+    return CesGuest::CopyOut(sheet, bytes, sizeof(bytes));
 }
 
 uint32_t gbkUserDefined(uint32_t cell);
@@ -597,12 +632,17 @@ bool mapsGb18030Supplementary(const Gb18030Tables& tables, uint32_t code) {
     return tables.edition2005 && code >= 0x20000 && code <= 0x2FFFF;
 }
 
-const Gb18030Tables* gb18030Tables(const void* profile) {
-    if (profile == nullptr) return nullptr;
-    if (hasSheetTag(profile, GB18030_2000_TAG)) return &GB18030_2000;
-    if (hasSheetTag(profile, GB18030_2005_TAG)) return &GB18030_2005;
-    if (hasSheetTag(profile, GB18030_2022_TAG)) return &GB18030_2022;
+const Gb18030Tables* gb18030TablesFromBytes(const uint8_t* bytes) {
+    if (matchesSheetTag(bytes, GB18030_2000_TAG)) return &GB18030_2000;
+    if (matchesSheetTag(bytes, GB18030_2005_TAG)) return &GB18030_2005;
+    if (matchesSheetTag(bytes, GB18030_2022_TAG)) return &GB18030_2022;
     return nullptr;
+}
+
+const Gb18030Tables* gb18030Tables(const void* profile) {
+    uint8_t bytes[8]{};
+    if (!copyProfileTag(profile, bytes)) return nullptr;
+    return gb18030TablesFromBytes(bytes);
 }
 
 bool isGb18030(const void* profile) {
@@ -615,7 +655,8 @@ const Gb18030Range* gb18030Range(int value) {
 }
 
 bool gb18030FourByteMapped(const void* profile, const Gb18030Tables& tables, uint32_t code) {
-    const uint8_t stored = static_cast<const uint8_t*>(profile)[GB_RANGE_BYTE];
+    uint8_t stored = 0;
+    if (!CesGuest::CopyIn(&stored, static_cast<const uint8_t*>(profile) + GB_RANGE_BYTE, sizeof(stored))) return false;
     const Gb18030Range* range = gb18030Range(stored);
     if (!range) throw std::runtime_error("GB 18030 profile: the sheet holds no valid four-byte range");
     if (code <= 0xFFFF) return range->fourByteBmp;
@@ -626,7 +667,8 @@ bool gb18030FourByteMapped(const void* profile, const Gb18030Tables& tables, uin
 }
 
 bool isGb(const void* profile) {
-    return isGbk(profile) || isGb18030(profile);
+    uint8_t bytes[8]{};
+    return copyProfileTag(profile, bytes) && (matchesSheetTag(bytes, GBK_TAG) || gb18030TablesFromBytes(bytes) != nullptr);
 }
 
 const uint32_t* findRun(std::span<const uint32_t[3]> runs, uint32_t key) {
@@ -838,23 +880,24 @@ struct ClassifiedProfile {
 ClassifiedProfile classifyMbcsProfile(const void* profile) {
     if (!profile) return {};
     if (const uint8_t idx = sbcProfileIndex(profile); idx != 0) return {profile, MbcsKind::Sbc, idx};
-    if (hasTag(profile, EUC_JIS2004_TAG)) return {profile, MbcsKind::EucJis2004, 0};
-    if (hasTag(profile, SJIS2004_TAG)) return {profile, MbcsKind::Sjis2004, 0};
-    const uint8_t rawSheet = static_cast<const uint8_t*>(profile)[7];
-    const uint8_t sheetIdx = rawSheet <= std::size(PROFILES) ? rawSheet : 0;
-    if (hasSheetTag(profile, EUC_KR_TAG)) return {profile, MbcsKind::EucKr, sheetIdx};
-    if (hasSheetTag(profile, UHC_TAG)) return {profile, MbcsKind::Uhc, sheetIdx};
-    if (hasSheetTag(profile, BIG5_TAG)) return {profile, MbcsKind::Big5, sheetIdx};
-    if (hasSheetTag(profile, GB18030_2000_TAG)) return {profile, MbcsKind::Gb18030_2000, sheetIdx};
-    if (hasSheetTag(profile, GB18030_2005_TAG) || hasSheetTag(profile, GB18030_2022_TAG)) return {profile, MbcsKind::Gb18030_2005, sheetIdx};
-    if (hasSheetTag(profile, EUC_CN_TAG)) return {profile, MbcsKind::EucCn, sheetIdx};
-    if (hasSheetTag(profile, GBK_TAG)) return {profile, MbcsKind::Gbk, sheetIdx};
-    if (hasSheetTag(profile, SJIS_TAG)) return {profile, MbcsKind::Sjis, sheetIdx};
-    if (hasSheetTag(profile, SJIS_X0208_TAG)) return {profile, MbcsKind::SjisX0208, sheetIdx};
-    if (hasSheetTag(profile, EUC_JP_TAG)) return {profile, MbcsKind::EucJpScalar, sheetIdx};
-    if (hasSheetTag(profile, EUC_JP_X0208_TAG)) return {profile, MbcsKind::EucJpX0208, sheetIdx};
-    if (hasSheetTag(profile, EUC_JP_X0208_SS2_TAG)) return {profile, MbcsKind::EucJpX0208Ss2, sheetIdx};
-    if (hasSheetTag(profile, EUC_JP_X0208_SS3_TAG)) return {profile, MbcsKind::EucJpX0208Ss3, sheetIdx};
+    uint8_t bytes[8]{};
+    if (!copyProfileTag(profile, bytes)) return {};
+    if (matchesTag(bytes, EUC_JIS2004_TAG)) return {profile, MbcsKind::EucJis2004, 0};
+    if (matchesTag(bytes, SJIS2004_TAG)) return {profile, MbcsKind::Sjis2004, 0};
+    const uint8_t sheetIdx = bytes[7] <= std::size(PROFILES) ? bytes[7] : 0;
+    if (matchesSheetTag(bytes, EUC_KR_TAG)) return {profile, MbcsKind::EucKr, sheetIdx};
+    if (matchesSheetTag(bytes, UHC_TAG)) return {profile, MbcsKind::Uhc, sheetIdx};
+    if (matchesSheetTag(bytes, BIG5_TAG)) return {profile, MbcsKind::Big5, sheetIdx};
+    if (matchesSheetTag(bytes, GB18030_2000_TAG)) return {profile, MbcsKind::Gb18030_2000, sheetIdx};
+    if (matchesSheetTag(bytes, GB18030_2005_TAG) || matchesSheetTag(bytes, GB18030_2022_TAG)) return {profile, MbcsKind::Gb18030_2005, sheetIdx};
+    if (matchesSheetTag(bytes, EUC_CN_TAG)) return {profile, MbcsKind::EucCn, sheetIdx};
+    if (matchesSheetTag(bytes, GBK_TAG)) return {profile, MbcsKind::Gbk, sheetIdx};
+    if (matchesSheetTag(bytes, SJIS_TAG)) return {profile, MbcsKind::Sjis, sheetIdx};
+    if (matchesSheetTag(bytes, SJIS_X0208_TAG)) return {profile, MbcsKind::SjisX0208, sheetIdx};
+    if (matchesSheetTag(bytes, EUC_JP_TAG)) return {profile, MbcsKind::EucJpScalar, sheetIdx};
+    if (matchesSheetTag(bytes, EUC_JP_X0208_TAG)) return {profile, MbcsKind::EucJpX0208, sheetIdx};
+    if (matchesSheetTag(bytes, EUC_JP_X0208_SS2_TAG)) return {profile, MbcsKind::EucJpX0208Ss2, sheetIdx};
+    if (matchesSheetTag(bytes, EUC_JP_X0208_SS3_TAG)) return {profile, MbcsKind::EucJpX0208Ss3, sheetIdx};
     return {};
 }
 
@@ -867,8 +910,7 @@ int setSheetSbcs(void* sheet, const void* sbcs, bool family, std::initializer_li
     if (std::find(accepted.begin(), accepted.end(), static_cast<const uint8_t*>(sbcs)) == accepted.end()) return CES_ERROR_INVALID_PROFILE;
     const uint8_t index = sbcProfileIndex(sbcs);
     if (index == 0) return CES_ERROR_INVALID_PROFILE;
-    static_cast<uint8_t*>(sheet)[7] = index;
-    return 0;
+    return CesGuest::CopyOut(static_cast<uint8_t*>(sheet) + 7, &index, sizeof(index)) ? 0 : CES_ERROR_INVALID_PROFILE;
 }
 
 struct Replacement {
@@ -1072,8 +1114,10 @@ int decodeEucJpStrict(bool strictX0208, bool allowSs2, bool allowSs3, const uint
 }
 
 int decodeEucJp(const void* profile, const uint8_t* mbcs, uint32_t mbcsMax, uint32_t& length, uint32_t& code) {
-    if (hasSheetTag(profile, EUC_JP_TAG)) return decodeEucJpScalar(mbcs, mbcsMax, length, code);
-    return decodeEucJpStrict(isEucJpX0208(profile), hasSs2(profile), hasSs3(profile), mbcs, mbcsMax, length, code);
+    uint8_t bytes[8]{};
+    if (!copyProfileTag(profile, bytes)) return CES_ERROR_INVALID_PARAMETER;
+    if (matchesSheetTag(bytes, EUC_JP_TAG)) return decodeEucJpScalar(mbcs, mbcsMax, length, code);
+    return decodeEucJpStrict(isEucJpX0208Bytes(bytes), !matchesSheetTag(bytes, EUC_JP_X0208_TAG), matchesSheetTag(bytes, EUC_JP_X0208_SS3_TAG), mbcs, mbcsMax, length, code);
 }
 
 constexpr JisChange JIS_X0213_FALLBACKS[2] = {{0x216F, 0x00A5}, {0x2131, 0x203E}};
@@ -1644,11 +1688,13 @@ constexpr uint8_t ISO2022_CP50222_TAG[8] = {'I', 'S', 'O', '2', '0', '2', '2', '
 constexpr uint32_t ISO2022_NO_CHARACTER = 0xFFFFFFFFu;
 
 bool isIso2022(const void* profile) {
-    return hasTag(profile, ISO2022_RFC1468_TAG) || hasTag(profile, ISO2022_CP50221_TAG) || hasTag(profile, ISO2022_CP50222_TAG);
+    uint8_t bytes[8]{};
+    return copyProfileTag(profile, bytes) && (matchesTag(bytes, ISO2022_RFC1468_TAG) || matchesTag(bytes, ISO2022_CP50221_TAG) || matchesTag(bytes, ISO2022_CP50222_TAG));
 }
 
 bool iso2022Katakana(const void* profile) {
-    return hasTag(profile, ISO2022_CP50221_TAG) || hasTag(profile, ISO2022_CP50222_TAG);
+    uint8_t bytes[8]{};
+    return copyProfileTag(profile, bytes) && (matchesTag(bytes, ISO2022_CP50221_TAG) || matchesTag(bytes, ISO2022_CP50222_TAG));
 }
 
 bool iso2022ShiftsKatakana(const void* profile) {
@@ -2236,8 +2282,8 @@ constexpr uint32_t JISCS_PLANE1 = 0x03010000;
 constexpr uint32_t JISCS_X0213_PLANE2 = 0x03020000;
 constexpr uint32_t JISCS_X0212 = 0x04000000;
 
-bool isJiscsProfile(const void* profile) {
-    return isSjis(profile) || isEucJp(profile) || isJis2004(profile);
+bool isJiscsProfileBytes(const uint8_t* bytes) {
+    return isSjisBytes(bytes) || isEucJpBytes(bytes) || matchesTag(bytes, EUC_JIS2004_TAG) || matchesTag(bytes, SJIS2004_TAG);
 }
 
 bool isJisGraphic(uint32_t byte) {
@@ -3201,19 +3247,19 @@ void* APS5_VABI sceCesUcsProfileInitEucCnGb2312(void* sheet) {
 
 void* APS5_VABI sceCesUcsProfileInitGbkCp936(void* sheet) {
     if (!sheet) return nullptr;
-    initGbSheet(sheet, GBK_TAG, 0, 0);
+    if (!initGbSheet(sheet, GBK_TAG, 0, 0)) return nullptr;
     return sheet;
 }
 
 void* APS5_VABI sceCesUcsProfileInitGb18030_2000(void* sheet) {
     if (!sheet) return nullptr;
-    initGbSheet(sheet, GB18030_2000_TAG, GB18030_2000.defaultRange, 1);
+    if (!initGbSheet(sheet, GB18030_2000_TAG, GB18030_2000.defaultRange, 1)) return nullptr;
     return sheet;
 }
 
 void* APS5_VABI sceCesUcsProfileInitGb18030_2005(void* sheet) {
     if (!sheet) return nullptr;
-    initGbSheet(sheet, GB18030_2005_TAG, GB18030_2005.defaultRange, 1);
+    if (!initGbSheet(sheet, GB18030_2005_TAG, GB18030_2005.defaultRange, 1)) return nullptr;
     return sheet;
 }
 
@@ -3223,7 +3269,10 @@ void* APS5_VABI sceCesUcsProfileInitGb18030_2022(void* sheet) {
         errno = savedErrno;
         return nullptr;
     }
-    initGbSheet(sheet, GB18030_2022_TAG, GB18030_2022.defaultRange, 1);
+    if (!initGbSheet(sheet, GB18030_2022_TAG, GB18030_2022.defaultRange, 1)) {
+        errno = savedErrno;
+        return nullptr;
+    }
     errno = savedErrno;
     return sheet;
 }
@@ -3595,7 +3644,9 @@ int APS5_VABI sceCesJiscsToUcs(const void* profile, uint32_t jiscs, uint32_t* uc
         if (jiscs == 0x8FA2AF) GuestFault_nid_no_patch(__func__);
         return CES_ERROR_INVALID_PROFILE;
     }
-    if (!isJiscsProfile(profile)) throw std::runtime_error("sceCesJiscsToUcs: a profile other than the eight JIS profiles is not implemented");
+    uint8_t profileBytes[8]{};
+    if (!copyProfileTag(profile, profileBytes)) return CES_ERROR_INVALID_PARAMETER;
+    if (!isJiscsProfileBytes(profileBytes)) throw std::runtime_error("sceCesJiscsToUcs: a profile other than the eight JIS profiles is not implemented");
     uint32_t code = 0;
     const int result = jiscsToUnicode(profile, jiscs, code);
     if (result != 0) return result;
@@ -3620,7 +3671,9 @@ int APS5_VABI sceCesUcsToJiscs(uint32_t ucs, const void* profile, uint32_t* jisc
     if (!isScalar(ucs)) return CES_ERROR_ILLEGAL_CODE;
     if (ucs > 0xFFFF && ucs >> 16 != 2) throw std::runtime_error("sceCesUcsToJiscs: code point " + hexCode(ucs) + " outside the BMP and plane 2 is not implemented");
     if (!profile) return CES_ERROR_INVALID_PROFILE;
-    if (!isJiscsProfile(profile)) throw std::runtime_error("sceCesUcsToJiscs: a profile other than the eight JIS profiles is not implemented");
+    uint8_t profileBytes[8]{};
+    if (!copyProfileTag(profile, profileBytes)) return CES_ERROR_INVALID_PARAMETER;
+    if (!isJiscsProfileBytes(profileBytes)) throw std::runtime_error("sceCesUcsToJiscs: a profile other than the eight JIS profiles is not implemented");
     if (ucs > 0xFFFF && !isJis2004(profile)) return CES_ERROR_UNASSIGNED_CODE;
     uint32_t code = 0;
     const int result = unicodeToJiscs(profile, ucs, code);

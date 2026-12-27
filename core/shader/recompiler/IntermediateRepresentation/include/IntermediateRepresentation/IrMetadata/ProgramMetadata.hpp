@@ -36,9 +36,11 @@ struct IrProgramMetadata {
     std::uint32_t pixelPerspectiveInputs = 0;
     std::uint32_t pixelVertexOrderInputs = 0;
     std::uint32_t pixelFirstVertexInputs = 0;
+    bool directedF32Interpolation = false;
     bool pixelIteratesSamples = false;
     bool barycentricEmulation = false;
     bool barycentricBuiltinsUnnormalized = false;
+    bool barycentricBuiltinsReadFragCoord = false;
     bool invalidatesCaches = false;
     bool scalarMemoryAtomics = false;
     bool scalarMemoryAtomics64 = false;
@@ -64,6 +66,7 @@ struct IrProgramMetadata {
     std::uint32_t vectorWindowIndexedReadSlot = 0;
     std::uint32_t vectorWindowIndexedWriteSlot = 0;
     bool splitState = false;
+    bool wholeWaveWorkgroup = false;
     std::uint32_t tessellationControlStride = 0;
     std::uint32_t tessellationPatchStride = 0;
     std::uint32_t tessellationGeometryItemDwords = 0;

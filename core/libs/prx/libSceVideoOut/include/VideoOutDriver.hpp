@@ -23,6 +23,7 @@
 #include "prx/libSceVideoOut/include/HostDisplayMode.hpp"
 #include "prx/libSceVideoOut/include/HostHdrProbe.hpp"
 #endif
+#include "prx/libSceVideoOut/include/PresentHold.hpp"
 #include "prx/libSceVideoOut/include/BufferReuseTracker.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
@@ -91,7 +92,17 @@ static constexpr int VIDEO_OUT_EVENT_FLIP = 0;
 static constexpr int VIDEO_OUT_EVENT_VBLANK = 1;
 static constexpr int VIDEO_OUT_EVENT_PRE_VBLANK_START = 2;
 static constexpr int VIDEO_OUT_EVENT_SET_MODE = 8;
+static constexpr int VIDEO_OUT_EVENT_DISPLAY_POSITION = 12;
 static constexpr int VIDEO_OUT_EVENT_VRR_STATUS = 16;
+
+static constexpr std::uint16_t VIDEO_OUT_KERNEL_EVENT_FLIP = 0x06;
+static constexpr std::uint16_t VIDEO_OUT_KERNEL_EVENT_VBLANK = 0x07;
+static constexpr std::uint16_t VIDEO_OUT_KERNEL_EVENT_SET_MODE = 0x51;
+static constexpr std::uint16_t VIDEO_OUT_KERNEL_EVENT_VRR_STATUS = 0x53;
+static constexpr std::uint16_t VIDEO_OUT_KERNEL_EVENT_DISPLAY_POSITION = 0x58;
+static constexpr std::uint16_t VIDEO_OUT_KERNEL_EVENT_PRE_VBLANK_START = 0x59;
+
+std::uintptr_t VideoOutEventIdent(int eventKind, int handle);
 
 static constexpr int VIDEO_OUT_FLIP_MODE_VSYNC = 1;
 static constexpr int VIDEO_OUT_FLIP_MODE_VSYNC_MULTI = 4;
@@ -144,6 +155,7 @@ struct EventRegistration {
 struct VideoOutConfig {
     std::mutex mutex;
     std::condition_variable_any vblankCond;
+    int handle = 0;
 
     std::vector<EventRegistration> flipEvents;
     std::vector<EventRegistration> vblankEvents;
@@ -214,6 +226,7 @@ struct FlipRequest final : AgcDriver::IFlipRequest, std::enable_shared_from_this
     int flipMode = 0;
     int flipRate = 0;
     int64_t flipArg = 0;
+    std::uint64_t submitTsc = 0;
     uint32_t width = 0;
     uint32_t height = 0;
     VideoOutBuffer buffer;
@@ -247,6 +260,7 @@ struct FlipQueue {
     TimedWait::Condition changed;
     std::list<std::shared_ptr<FlipRequest>> requests;
     std::atomic<std::size_t> reservations = 0;
+    PresentHold hold;
     std::uint64_t nextFlipId = 0;
     std::list<std::weak_ptr<FlipRequest>> uncapturedSlaveFlips;
     std::list<std::shared_ptr<FlipRequest>> parkedSlaveFlips;

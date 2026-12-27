@@ -17,6 +17,8 @@ add_library(libSceVideoOut SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/src/InputMapping.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/KeyboardMouse.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/HostHdrProbe.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/HostPauseSettings.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/HostPause.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../libkernel/Time/TimedWait.cpp
 )
 
@@ -34,7 +36,7 @@ else()
     set(videoOutSdl SDL2-static)
     set(videoOutSdlInclude)
 endif()
-target_link_libraries(libSceVideoOut PRIVATE libSceAgcDriver libScePad libSceUserService libSceMouse libSceKeyboard libSceIme libc libkernel libkernel_sys decoder_png ${videoOutSdl})
+target_link_libraries(libSceVideoOut PRIVATE libSceAgcDriver libScePad libSceUserService libSceMouse libSceKeyboard libSceIme libc libkernel libkernel_sys decoder_png ${videoOutSdl} libSceAudioOut)
 if(WIN32)
     target_link_libraries(libSceVideoOut PRIVATE comctl32 dxgi)
 endif()
@@ -52,8 +54,10 @@ configure_windows_unwind(video_out_mouse_tests)
 if(BUILD_TESTING)
     set_target_properties(video_out_mouse_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
     add_test(NAME video_out_mouse COMMAND video_out_mouse_tests)
+    add_test(NAME video_out_mouse_ignored COMMAND video_out_mouse_tests ignored)
+    set_tests_properties(video_out_mouse_ignored PROPERTIES ENVIRONMENT "APS5_NO_PAD_INPUT=1")
     if(WIN32)
-        set_tests_properties(video_out_mouse PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(video_out_mouse video_out_mouse_ignored PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceVideoOut>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceMouse>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIme>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()
@@ -74,7 +78,7 @@ endif()
 
 add_test_executable(video_out_flip_tests EXCLUDE_FROM_ALL tests/Flip.cpp)
 target_include_directories(video_out_flip_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/core/shader/recompiler ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
-target_link_libraries(video_out_flip_tests PRIVATE libSceVideoOut libSceAgcDriver libkernel libc ${videoOutSdl})
+target_link_libraries(video_out_flip_tests PRIVATE libSceVideoOut libSceAudioOut libSceAgcDriver libkernel libc ${videoOutSdl})
 set_target_properties(video_out_flip_tests PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(video_out_flip_tests)
 if(BUILD_TESTING)
@@ -316,6 +320,12 @@ if(BUILD_TESTING)
         set_tests_properties(video_out_flip_unavailable PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME video_out_flip_host_pause COMMAND video_out_flip_tests hostpause)
+    set_tests_properties(video_out_flip_host_pause PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77 RESOURCE_LOCK videoout_app0 ENVIRONMENT "SDL_VIDEODRIVER=${ANYPS5_VIDEO_OUT_TEST_DRIVER};ANYPS5_PAUSE_KEY=F9")
+    if(WIN32)
+        set_tests_properties(video_out_flip_host_pause PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
 endif()
 
 if(BUILD_TESTING AND NOT WIN32)
@@ -411,6 +421,16 @@ if(BUILD_TESTING)
         target_link_options(pad_host_volume_tests PRIVATE -static -static-libgcc -static-libstdc++)
     endif()
     add_test(NAME pad_host_volume COMMAND pad_host_volume_tests)
+
+    add_test_executable(video_out_host_pause_tests tests/HostPause.cpp src/HostPauseSettings.cpp src/HostPause.cpp)
+    target_include_directories(video_out_host_pause_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/SDL2/include)
+    target_link_libraries(video_out_host_pause_tests PRIVATE SDL2-static)
+    if(MINGW)
+        target_compile_options(video_out_host_pause_tests PRIVATE -fasynchronous-unwind-tables)
+        target_link_options(video_out_host_pause_tests PRIVATE -static -static-libgcc -static-libstdc++)
+    endif()
+    add_test(NAME video_out_host_pause COMMAND video_out_host_pause_tests)
+    set_tests_properties(video_out_host_pause PROPERTIES TIMEOUT 10)
 endif()
 
 if(BUILD_TESTING)
@@ -566,6 +586,19 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+    add_test_executable(guest_video_out_vrr_active_status_event_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestVideoOutVrrActiveStatusEventBounds.cpp)
+    target_include_directories(guest_video_out_vrr_active_status_event_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_video_out_vrr_active_status_event_bounds_tests PRIVATE libSceVideoOut libSceAgcDriver libkernel libc)
+    configure_windows_unwind(guest_video_out_vrr_active_status_event_bounds_tests)
+    add_test(NAME guest_video_out_vrr_active_status_event_bounds COMMAND guest_video_out_vrr_active_status_event_bounds_tests)
+    set_tests_properties(guest_video_out_vrr_active_status_event_bounds PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77 RESOURCE_LOCK videoout_app0)
+    if(WIN32)
+        set_tests_properties(guest_video_out_vrr_active_status_event_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
     add_test_executable(guest_video_out_output_mode_tests ${LIBS_INCLUDE_DIR}/tests/GuestVideoOutOutputMode.cpp)
     target_include_directories(guest_video_out_output_mode_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_video_out_output_mode_tests PRIVATE libSceVideoOut libSceAgcDriver libkernel libc)
@@ -651,6 +684,17 @@ if(BUILD_TESTING)
     set_tests_properties(guest_video_out_flip_event_codes PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77 RESOURCE_LOCK videoout_app0)
     if(WIN32)
         set_tests_properties(guest_video_out_flip_event_codes PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+
+    add_test_executable(guest_video_out_port_events_tests ${LIBS_INCLUDE_DIR}/tests/GuestVideoOutPortEvents.cpp)
+    target_include_directories(guest_video_out_port_events_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})
+    target_link_libraries(guest_video_out_port_events_tests PRIVATE libSceVideoOut libSceAgcDriver libkernel libc)
+    configure_windows_unwind(guest_video_out_port_events_tests)
+    add_test(NAME guest_video_out_port_events COMMAND guest_video_out_port_events_tests)
+    set_tests_properties(guest_video_out_port_events PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77 RESOURCE_LOCK videoout_app0)
+    if(WIN32)
+        set_tests_properties(guest_video_out_port_events PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 

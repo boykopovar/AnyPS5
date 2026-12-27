@@ -2347,6 +2347,45 @@ static void APS5_VABI RenderFromCallback(const Ngs2VoiceCallbackInfo* info) {
     static_cast<void>(RenderI16(info->callback_data));
 }
 
+struct CreateInCallback {
+    uintptr_t system = 0;
+    std::uint32_t calls = 0;
+};
+
+static void APS5_VABI CreateRacksFromCallback(const Ngs2VoiceCallbackInfo* info) {
+    auto& create = *reinterpret_cast<CreateInCallback*>(info->callback_data);
+    ++create.calls;
+    for (int i = 0; i < 16; ++i) CreateRack(create.system, SCE_NGS2_RACK_ID_SAMPLER);
+}
+
+static void APS5_VABI CountCallback(const Ngs2VoiceCallbackInfo* info) {
+    ++*reinterpret_cast<std::uint32_t*>(info->callback_data);
+}
+
+static void TestRackCreateDuringVoiceCallback() {
+    const auto system = CreateSystem();
+    const std::vector<std::int16_t> pcm(Grain / 2, 1000);
+    CreateInCallback create{system};
+    std::array<std::uint32_t, 2> calls{};
+    const auto first = Sampler(system, pcm, 0);
+    const auto mastering = Mastering(system, 1);
+    const std::array<uintptr_t, 2> later{Sampler(system, pcm, 0), Sampler(system, pcm, 0)};
+    Patch(first, mastering);
+    Control(first, SCE_NGS2_VOICE_PARAM_CALLBACK, Ngs2VoiceCallbackParam{{}, CreateRacksFromCallback, reinterpret_cast<std::uintptr_t>(&create), SCE_NGS2_VOICE_CALLBACK_FLAG_BLOCK_END, 0});
+    Event(first, SCE_NGS2_VOICE_EVENT_PLAY);
+    for (std::size_t i = 0; i < later.size(); ++i) {
+        Patch(later[i], mastering);
+        Control(later[i], SCE_NGS2_VOICE_PARAM_CALLBACK, Ngs2VoiceCallbackParam{{}, CountCallback, reinterpret_cast<std::uintptr_t>(&calls[i]), SCE_NGS2_VOICE_CALLBACK_FLAG_BLOCK_END, 0});
+        Event(later[i], SCE_NGS2_VOICE_EVENT_PLAY);
+    }
+    RenderI16(system);
+    Require(create.calls == 1);
+    Require(calls[0] == 1 && calls[1] == 1);
+    RenderI16(system);
+    Require(create.calls == 1 && calls[0] == 1 && calls[1] == 1);
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+
 static void TestDestroyDuringOwnRenderThrows() {
     for (const bool destroySystem : {false, true}) {
         const auto system = CreateSystem();
@@ -2532,6 +2571,7 @@ static uintptr_t CustomMastering(uintptr_t system, std::uint32_t channels) {
     common.max_ports = 0;
     option.custom_rack_option.num_buffers = 1;
     option.custom_rack_option.num_modules = 0;
+    option.custom_rack_option.state_size = SCE_NGS2_CUSTOM_MASTERING_MIN_STATE_SIZE;
     option.max_channels = 8;
     option.max_inputs = 1;
     Ngs2ContextBufferInfo query{};
@@ -2541,7 +2581,9 @@ static uintptr_t CustomMastering(uintptr_t system, std::uint32_t channels) {
     Require(sceNgs2RackCreate(system, SCE_NGS2_RACK_ID_CUSTOM_MASTERING, &common, &info, &rack) == SCE_NGS2_OK);
     const auto voice = Voice(rack);
     Control(voice, SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_SETUP, Ngs2MasteringVoiceSetupParam{{}, channels, 0});
+#ifdef APS5_NGS2_PS4_LIBRARY
     Control(voice, SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_OUTPUT, Ngs2MasteringVoiceOutputParam{{}, 0, 0});
+#endif
     Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
     return voice;
 }
@@ -3149,6 +3191,7 @@ static void TestOddChannelCountsLikePs4() {
         common.max_matrices = 0;
         common.max_ports = 0;
         option.custom_rack_option.num_buffers = 1;
+        option.custom_rack_option.state_size = SCE_NGS2_CUSTOM_MASTERING_MIN_STATE_SIZE;
         option.max_channels = 8;
         option.max_inputs = 1;
         Ngs2ContextBufferInfo query{};
@@ -4221,6 +4264,7 @@ int main() {
     TestRackLocksAcrossSystemsAndRender();
     TestRackDestroyWaitsForLock();
     TestDestroyDuringOwnRenderThrows();
+    TestRackCreateDuringVoiceCallback();
 
     TestI16RenderConversionLikePs5();
 

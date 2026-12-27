@@ -1,6 +1,7 @@
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
 #include "SpirvBackend/SpirvAnalysis.hpp"
 #include "PipelineSpecialization.hpp"
+#include "SpirvBackend/SpirvMemory/SpirvBufferAccess.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvSubgroup.hpp"
 #include "IntermediateRepresentation/IrBlock.hpp"
 #include "IntermediateRepresentation/IrValue.hpp"
@@ -429,7 +430,32 @@ private:
             }
             return ZeroBitOnEdge(value->Argument(1), junction, edge) && ZeroBitOnEdge(value->Argument(2), junction, edge);
         }
+        if (const auto words = LaneBitWords(value)) return WordOnEdge((*words)[0], 0u, junction, edge) && WordOnEdge((*words)[1], 1u, junction, edge);
         return ZeroBit(value);
+    }
+
+    bool WordOnEdge(const IrValue* word, std::uint32_t half, const IrBlock* junction, const IrBlock* edge) {
+        word = Resolved(word);
+        if (word == nullptr || !Spend()) return false;
+        if (Is(word, IrOpcode::Phi) && word->Parent() == junction) {
+            const auto* arm = ArmFrom(word, edge);
+            return arm != nullptr && Word(arm, half);
+        }
+        if (Is(word, IrOpcode::BitwiseAnd32)) return WordOnEdge(word->Argument(0), half, junction, edge) || WordOnEdge(word->Argument(1), half, junction, edge);
+        if (Is(word, IrOpcode::BitwiseOr32)) return WordOnEdge(word->Argument(0), half, junction, edge) && WordOnEdge(word->Argument(1), half, junction, edge);
+        if (Is(word, IrOpcode::CompositeExtractU64)) return IsU32(word->Argument(1), half) && Word64OnEdge(word->Argument(0), half, junction, edge);
+        return Word(word, half);
+    }
+
+    bool Word64OnEdge(const IrValue* mask, std::uint32_t half, const IrBlock* junction, const IrBlock* edge) {
+        mask = Resolved(mask);
+        if (mask == nullptr || !Spend()) return false;
+        if (Is(mask, IrOpcode::Phi) && mask->Parent() == junction) {
+            const auto* arm = ArmFrom(mask, edge);
+            return arm != nullptr && Word64(arm, half);
+        }
+        if (Is(mask, IrOpcode::CompositeConstructU64)) return WordOnEdge(mask->Argument(half), half, junction, edge);
+        return Word64(mask, half);
     }
 
     template<typename TCheck>
@@ -1856,6 +1882,7 @@ std::uint32_t EmitSampleNanQuery(SpirvValueEmitContext& ctx, const IrValue& inst
     const auto* source = NanQuerySource(&inst);
     if (inst.Opcode() == IrOpcode::FPIsNan32) return SampleNanQuery(ctx, source, EmitFPIsNan32(state, ctx.Arg(inst, 0)));
     if (source == nullptr) return EmitUGreaterThan32(state, ctx.Arg(inst, 0), ctx.Arg(inst, 1));
+    if (state.inlineNanRepairs && source->Opcode() == IrOpcode::BitCastU32F32) return SampleNanQuery(ctx, source, EmitFPIsNan32(state, ctx.Def(source->Argument(0))));
     auto& raw = EmitF32NanSource(state, ctx.Def(source), false);
     return SampleNanQuery(ctx, source, EmitF32NanPredicate(state, raw));
 }
@@ -1929,12 +1956,9 @@ std::uint32_t EmitBallot(SpirvValueEmitContext& ctx, const IrValue* predicate) {
 
 std::uint32_t NarrowReadFirstLaneSlot(SpirvEmitterState& state, std::uint32_t index, std::uint32_t slots) {
     if (state.narrowReadFirstLaneVariable == 0u) {
-        state.narrowReadFirstLaneVariable = state.module.DefineGlobalVariable(TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, slots), spv::StorageClassWorkgroup);
-        state.module.AddName(state.narrowReadFirstLaneVariable, state.program.WaveSize() == 32u ? "wave32_readfirstlane_exchange" : "wave64_readfirstlane_exchange");
+        state.narrowReadFirstLaneVariable = DefineWorkgroupU32Array(state, state.program.WaveSize() == 32u ? "wave32_readfirstlane_exchange" : "wave64_readfirstlane_exchange", slots);
     }
-    const auto pointer = state.module.AllocateId();
-    state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, state.narrowReadFirstLaneVariable, index);
-    return pointer;
+    return EmitWorkgroupU32ElementPointer(state, state.narrowReadFirstLaneVariable, index);
 }
 
 void NarrowReadFirstLaneBarrier(SpirvEmitterState& state) {
