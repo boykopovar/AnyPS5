@@ -152,6 +152,13 @@ class BenchmarkCompareTests(unittest.TestCase):
         self.assertEqual(result["metrics"]["frame_ms"]["max"], 20)
         self.assertEqual(self.summarize(data)["metrics"]["frame_ms"]["max"], 1000)
 
+    def test_bad_selection_names_the_affected_attempt(self):
+        runs = self.abba()
+        runs[2]["intervals"] = [1, 1]
+        with self.assertRaisesRegex(ValueError, "B2: .*outside retained coverage"):
+            benchmark_compare.compare_benchmark_runs(self.write_series(runs))
+
+
     def test_selection_requires_retained_complete_bounds(self):
         loaded = benchmark_compare.load_benchmark(self.write_capture())
         for selection in ((-1, 1), (0, 0), (0, -1), (1, 1), (0, 2), (True, 1), (0, True), (0.5, 1)):
