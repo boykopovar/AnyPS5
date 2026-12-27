@@ -29,10 +29,12 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
+#include "prx/libSceNKWebKit/tests/ReturnedOptional.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -48,7 +50,6 @@ namespace {
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
 using WebCore::Mode;
-using WebCore::OptionalParsedContentType;
 using WebCore::ParsedContentType;
 using WebCore::ParsedContentTypeParameter;
 
@@ -109,15 +110,15 @@ const StringImpl* Lookup(const ParsedContentType& value, const char* name) {
     return nullptr;
 }
 
-OptionalParsedContentType Create(const String& input, Mode mode) {
-    OptionalParsedContentType result {};
-    Require(_ZN7WebCore17ParsedContentType6createERKN3WTF6StringENS_4ModeE(&result, &input, mode) == &result);
-    return result;
+NKWebKit::WebKitVersion currentVersion;
+
+std::optional<ParsedContentType> Create(const String& input, Mode mode) {
+    return ReturnedOptional::Read<ParsedContentType>(currentVersion, _ZN7WebCore17ParsedContentType6createERKN3WTF6StringENS_4ModeE, &input, mode);
 }
 
-void Destroy(OptionalParsedContentType& result) {
-    if (!result.engaged) return;
-    ParsedContentType& value = result.value;
+void Destroy(std::optional<ParsedContentType>& result) {
+    if (!result) return;
+    ParsedContentType& value = *result;
     if (ParsedContentTypeParameter* table = value.m_parameterValues) {
         for (unsigned index = 0; index < TableSize(table); ++index) {
             NKWebKit::WtfAbi::Release(table[index].name);
@@ -129,13 +130,13 @@ void Destroy(OptionalParsedContentType& result) {
     if (value.m_parameterNames.buffer) _ZN3WTF8fastFreeEPv(value.m_parameterNames.buffer);
     NKWebKit::WtfAbi::Release(value.m_contentType);
     NKWebKit::WtfAbi::Release(value.m_mimeType);
-    result.engaged = false;
+    result.reset();
 }
 
 bool IsValid(const char* input, Mode mode) {
     String string = Make(input);
-    OptionalParsedContentType result = Create(string, mode);
-    const bool valid = result.engaged;
+    std::optional<ParsedContentType> result = Create(string, mode);
+    const bool valid = result.has_value();
     Destroy(result);
     return valid;
 }
@@ -156,9 +157,9 @@ std::string Escape(const StringImpl* impl) {
 
 std::string SerializeIfValid(const char* input) {
     String string = Make(input);
-    OptionalParsedContentType result = Create(string, Mode::MimeSniff);
-    if (!result.engaged) return "NOTVALID";
-    String serialized = _ZNK7WebCore17ParsedContentType9serializeEv(&result.value);
+    std::optional<ParsedContentType> result = Create(string, Mode::MimeSniff);
+    if (!result) return "NOTVALID";
+    String serialized = _ZNK7WebCore17ParsedContentType9serializeEv(&*result);
     std::string escaped = Escape(serialized.impl);
     Destroy(result);
     return escaped;
@@ -379,9 +380,9 @@ void TestSerialize() {
 void TestFieldsAndOwnership() {
     String input = Make("Text/HTML; Charset=UTF-8; boundary=\"a b\"");
     const unsigned references = input.impl->refCount;
-    OptionalParsedContentType result = Create(input, Mode::MimeSniff);
-    Require(result.engaged);
-    const ParsedContentType& value = result.value;
+    std::optional<ParsedContentType> result = Create(input, Mode::MimeSniff);
+    Require(result.has_value());
+    const ParsedContentType& value = *result;
     Require(value.m_contentType == input.impl);
     Require(input.impl->refCount == references + 2);
     Require(Equals(value.m_mimeType, "text/html"));
@@ -401,27 +402,27 @@ void TestFieldsAndOwnership() {
 
 void TestStrippedContentType() {
     String input = Make("  text/plain\t");
-    OptionalParsedContentType sniffed = Create(input, Mode::MimeSniff);
-    Require(sniffed.engaged);
-    Require(sniffed.value.m_contentType != input.impl);
-    Require(Equals(sniffed.value.m_contentType, "text/plain"));
-    Require(!sniffed.value.m_parameterValues);
-    Require(!sniffed.value.m_parameterNames.buffer);
+    std::optional<ParsedContentType> sniffed = Create(input, Mode::MimeSniff);
+    Require(sniffed.has_value());
+    Require(sniffed->m_contentType != input.impl);
+    Require(Equals(sniffed->m_contentType, "text/plain"));
+    Require(!sniffed->m_parameterValues);
+    Require(!sniffed->m_parameterNames.buffer);
     Destroy(sniffed);
-    OptionalParsedContentType rfc = Create(input, Mode::Rfc2045);
-    Require(rfc.engaged);
-    Require(rfc.value.m_contentType == input.impl);
-    Require(Equals(rfc.value.m_mimeType, "text/plain"));
+    std::optional<ParsedContentType> rfc = Create(input, Mode::Rfc2045);
+    Require(rfc.has_value());
+    Require(rfc->m_contentType == input.impl);
+    Require(Equals(rfc->m_mimeType, "text/plain"));
     Destroy(rfc);
 }
 
 void TestRfc2045() {
     String input = Make("Text/Plain;Charset=\"UTF-8\"");
-    OptionalParsedContentType result = Create(input, Mode::Rfc2045);
-    Require(result.engaged);
-    Require(Equals(result.value.m_mimeType, "Text/Plain"));
-    Require(Equals(result.value.m_parameterNames.buffer[0], "Charset"));
-    Require(Equals(Lookup(result.value, "Charset"), "UTF-8\""));
+    std::optional<ParsedContentType> result = Create(input, Mode::Rfc2045);
+    Require(result.has_value());
+    Require(Equals(result->m_mimeType, "Text/Plain"));
+    Require(Equals(result->m_parameterNames.buffer[0], "Charset"));
+    Require(Equals(Lookup(*result, "Charset"), "UTF-8\""));
     Destroy(result);
     Require(!IsValid("text/plain;test=\"value\";a=b", Mode::Rfc2045));
 }
@@ -430,31 +431,43 @@ void TestTableGrowth() {
     std::string text = "a/b";
     for (int index = 0; index < 20; ++index) text += ";p" + std::to_string(index) + "=" + std::to_string(index);
     String input = Make(text.c_str());
-    OptionalParsedContentType result = Create(input, Mode::MimeSniff);
-    Require(result.engaged);
-    Require(KeyCount(result.value.m_parameterValues) == 20);
-    Require(TableSize(result.value.m_parameterValues) == 32);
-    Require(result.value.m_parameterNames.size == 20);
-    String serialized = _ZNK7WebCore17ParsedContentType9serializeEv(&result.value);
+    std::optional<ParsedContentType> result = Create(input, Mode::MimeSniff);
+    Require(result.has_value());
+    Require(KeyCount(result->m_parameterValues) == 20);
+    Require(TableSize(result->m_parameterValues) == 32);
+    Require(result->m_parameterNames.size == 20);
+    String serialized = _ZNK7WebCore17ParsedContentType9serializeEv(&*result);
     Require(Equals(serialized.impl, text.c_str()));
     Destroy(result);
 }
 
 void TestSixteenBit() {
     String input = Make16(u"text/plain;name=\"\u0142\"");
-    OptionalParsedContentType result = Create(input, Mode::MimeSniff);
-    Require(result.engaged);
-    Require(!Is8Bit(result.value.m_mimeType));
-    Require(Equals(result.value.m_mimeType, "text/plain"));
-    Require(result.value.m_parameterNames.size == 0);
+    std::optional<ParsedContentType> result = Create(input, Mode::MimeSniff);
+    Require(result.has_value());
+    Require(!Is8Bit(result->m_mimeType));
+    Require(Equals(result->m_mimeType, "text/plain"));
+    Require(result->m_parameterNames.size == 0);
     Destroy(result);
     String latin = Make16(u"text/plain;name=\u00e9");
     result = Create(latin, Mode::MimeSniff);
-    Require(result.engaged);
-    String serialized = _ZNK7WebCore17ParsedContentType9serializeEv(&result.value);
+    Require(result.has_value());
+    String serialized = _ZNK7WebCore17ParsedContentType9serializeEv(&*result);
     Require(!Is8Bit(serialized.impl));
     Require(Units(serialized.impl) == u"text/plain;name=\"\u00e9\"");
     Destroy(result);
+}
+
+void TestSpaceBeforeSemicolon() {
+    const bool isBefore613 = currentVersion == NKWebKit::WebKitVersion::V610;
+    for (const std::string space : {"\t", "\n", "\r", " \t ", "\r\n"}) {
+        Require(SerializeIfValid(("text/plain" + space + ";a=b").c_str()) == (isBefore613 ? "NOTVALID" : "text/plain;a=b"));
+        Require(IsValid(("text/plain" + space + ";a=b").c_str(), Mode::Rfc2045) == (space.find_first_of("\r\n") == std::string::npos));
+    }
+    Require(SerializeIfValid("text/plain;a=b\t;c=d") == (isBefore613 ? "text/plain;a=\"b{9}\";c=d" : "text/plain;a=b;c=d"));
+    Require(SerializeIfValid("text/plain;a=b\n;c=d") == (isBefore613 ? "text/plain;c=d" : "text/plain;a=b;c=d"));
+    Require(SerializeIfValid("text/plain;a=b  ;c=d") == "text/plain;a=b;c=d");
+    Require(SerializeIfValid("text/plain;a= \t ;c=d") == (isBefore613 ? "text/plain;a=\" {9}\";c=d" : "text/plain;a=\"\";c=d"));
 }
 
 void TestDuplicateParameters() {
@@ -464,14 +477,29 @@ void TestDuplicateParameters() {
 
 void TestNullArguments() {
     String input = Make("text/plain");
-    OptionalParsedContentType result {};
+    unsigned char result[48];
     RequireThrows([&] { _ZN7WebCore17ParsedContentType6createERKN3WTF6StringENS_4ModeE(nullptr, &input, Mode::MimeSniff); });
-    RequireThrows([&] { _ZN7WebCore17ParsedContentType6createERKN3WTF6StringENS_4ModeE(&result, nullptr, Mode::MimeSniff); });
-    RequireThrows([&] { _ZN7WebCore17ParsedContentType6createERKN3WTF6StringENS_4ModeE(&result, &input, static_cast<Mode>(2)); });
+    RequireThrows([&] { _ZN7WebCore17ParsedContentType6createERKN3WTF6StringENS_4ModeE(result, nullptr, Mode::MimeSniff); });
+    RequireThrows([&] { _ZN7WebCore17ParsedContentType6createERKN3WTF6StringENS_4ModeE(result, &input, static_cast<Mode>(2)); });
     RequireThrows([] { _ZNK7WebCore17ParsedContentType9serializeEv(nullptr); });
     String empty;
-    result = Create(empty, Mode::MimeSniff);
-    Require(!result.engaged);
+    Require(!Create(empty, Mode::MimeSniff));
+}
+
+void TestRefusedInput() {
+    constexpr unsigned char untouched = 0x5a;
+    const bool isFlagFirst = currentVersion == NKWebKit::WebKitVersion::V610;
+    for (const Mode mode : {Mode::Rfc2045, Mode::MimeSniff}) {
+        String input = Make("text;charset=utf-8");
+        const unsigned references = input.impl->refCount;
+        ReturnedOptional::Bytes<ParsedContentType> result;
+        std::memset(result.bytes, untouched, sizeof(result.bytes));
+        _ZN7WebCore17ParsedContentType6createERKN3WTF6StringENS_4ModeE(&result, &input, mode);
+        Require(input.impl->refCount == references);
+        Require(result.bytes[isFlagFirst ? 0 : sizeof(ParsedContentType)] == 0);
+        const unsigned char* const value = result.bytes + (isFlagFirst ? alignof(ParsedContentType) : 0);
+        for (std::size_t index = 0; index < sizeof(ParsedContentType); ++index) Require(value[index] == untouched);
+    }
 }
 
 template<typename Function>
@@ -546,13 +574,14 @@ void TestGuestPointers() {
     constexpr auto serialize = &_ZNK7WebCore17ParsedContentType9serializeEv;
 
     String validInput = Make("text/plain;charset=utf-8");
-    auto* unmappedResult = reinterpret_cast<OptionalParsedContentType*>(pages.Guard());
-    auto* readOnlyResult = reinterpret_cast<OptionalParsedContentType*>(pages.ReadOnly());
-    auto* splitResult = pages.SplitReadWriteToReadOnly<OptionalParsedContentType>();
+    using Result = ReturnedOptional::Bytes<ParsedContentType>;
+    auto* unmappedResult = reinterpret_cast<Result*>(pages.Guard());
+    auto* readOnlyResult = reinterpret_cast<Result*>(pages.ReadOnly());
+    auto* splitResult = pages.SplitReadWriteToReadOnly<Result>();
     const auto* unmappedString = reinterpret_cast<const String*>(pages.Guard());
     const auto* splitString = pages.SplitReadOnlyToGuard<const String>();
 
-    OptionalParsedContentType sentinel{};
+    Result sentinel{};
     std::memset(&sentinel, 0x5A, sizeof(sentinel));
     RequireNotImplemented([&] { create(&sentinel, unmappedString, Mode::MimeSniff); });
     for (std::size_t i = 0; i < sizeof(sentinel); ++i) Require(reinterpret_cast<const unsigned char*>(&sentinel)[i] == 0x5A);
@@ -561,7 +590,7 @@ void TestGuestPointers() {
 
     RequireNotImplemented([&] { create(unmappedResult, &validInput, Mode::MimeSniff); });
     RequireNotImplemented([&] { create(readOnlyResult, &validInput, Mode::MimeSniff); });
-    const std::size_t splitResultHead = sizeof(OptionalParsedContentType) / 2;
+    const std::size_t splitResultHead = sizeof(Result) / 2;
     std::memset(splitResult, 0x6B, splitResultHead);
     RequireNotImplemented([&] { create(splitResult, &validInput, Mode::MimeSniff); });
     for (std::size_t i = 0; i < splitResultHead; ++i) Require(reinterpret_cast<const unsigned char*>(splitResult)[i] == 0x6B);
@@ -623,15 +652,20 @@ void TestGuestPointers() {
 }
 
 int main() {
-    TestValidity();
-    TestSerialize();
-    TestFieldsAndOwnership();
-    TestStrippedContentType();
-    TestRfc2045();
-    TestTableGrowth();
-    TestSixteenBit();
-    TestDuplicateParameters();
-    TestNullArguments();
-    TestGuestPointers();
+    ReturnedOptional::ForEachProgram([](NKWebKit::WebKitVersion version) {
+        currentVersion = version;
+        TestValidity();
+        TestSerialize();
+        TestFieldsAndOwnership();
+        TestStrippedContentType();
+        TestRfc2045();
+        TestTableGrowth();
+        TestSixteenBit();
+        TestSpaceBeforeSemicolon();
+        TestDuplicateParameters();
+        TestNullArguments();
+        TestRefusedInput();
+        TestGuestPointers();
+    });
     return 0;
 }
