@@ -663,10 +663,14 @@ void SecondSlice(TexelReader& reader) {
     const Surfaces plain{surfaces.depth + depthSlice, surfaces.stencil + static_cast<std::size_t>(DepthSliceBytes({Width, Height}, 1u)), Address(NewBlock(Block))};
     const auto copied = NewPlane();
     draw.vertices = &SecondGradient;
-    Submit(Draw(surfaces, draw), "second slice: another depth draw into slice 1");
-    Submit(Draw(plain, Expand(copied)), "second slice: DB expand of a plain target at the address of slice 1");
+    auto words = Draw(surfaces, draw);
+    const auto plainExpand = Draw(plain, Expand(copied));
+    words.insert(words.end(), plainExpand.begin(), plainExpand.end());
+    Submit(std::move(words), "second slice: another depth draw into slice 1 and a DB expand of a plain target at its address");
     const auto stored = StoredPlane(plain.depth);
-    Require(stored != RequireDepth(reader, plain.depth | SliceOneXor, SecondGradient, "second slice: slice 1 of the read base after the second draw"), "depth expand review: second slice: the swizzles of slice 1 and of a plain target store the same picture");
+    const auto drawn = StoredPlane(plain.depth | SliceOneXor);
+    RequireSame(drawn, RequireDepth(reader, plain.depth | SliceOneXor, SecondGradient, "second slice: slice 1 of the read base after the second draw"), "second slice: slice 1 in memory once the expand has read it");
+    Require(stored != drawn, "depth expand review: second slice: the swizzles of slice 1 and of a plain target store the same picture");
     RequireExpanded(reader, copied, stored, "second slice: the write base of the plain target");
 }
 
