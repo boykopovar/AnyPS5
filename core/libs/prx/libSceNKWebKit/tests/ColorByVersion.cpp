@@ -544,6 +544,27 @@ void TestUnreadableColor() {
     Require(IsSame(result, InlineColor(0x11223344)));
 }
 
+void TestMisalignedComponents() {
+    alignas(8) std::byte memory[32]{};
+    const Color aligned = ColorIn(memory, Space::DisplayP3, someComponents, 1);
+    std::byte before[sizeof(memory)];
+    std::memcpy(before, memory, sizeof(memory));
+    for (const unsigned offset : {1u, 2u, 3u}) {
+        if (program.hasOldColor && offset % 2) continue;
+        const Color misaligned{aligned.m_colorAndFlags + offset};
+        const Color inlined = InlineColor(0x11223344);
+        Color result = inlined;
+        Require(Stops([&] { _ZN7WebCore5ColorC1ERKS0_(&result, misaligned); }, "_ZN7WebCore5ColorC1ERKS0_"));
+        Require(Stops([&] { _ZN7WebCore5ColorC2ERKS0_(&result, misaligned); }, "_ZN7WebCore5ColorC2ERKS0_"));
+        Require(Stops([&] { _ZN7WebCore5ColoraSERKS0_(&result, misaligned); }, "_ZN7WebCore5ColoraSERKS0_"));
+        Color source = inlined;
+        Color target = misaligned;
+        Require(Stops([&] { _ZN7WebCore5ColoraSERKS0_(&target, source); }, "_ZN7WebCore5ColoraSERKS0_"));
+        Require(Stops([&] { _ZN7WebCore5ColoraSEOS0_(&target, std::move(source)); }, "_ZN7WebCore5ColoraSEOS0_"));
+        Require(IsSame(result, inlined) && IsSame(source, inlined) && IsSame(target, misaligned) && std::memcmp(memory, before, sizeof(memory)) == 0);
+    }
+}
+
 void TestProgram() {
     TestCopies();
     TestMoves();
@@ -558,6 +579,7 @@ void TestProgram() {
     TestInlineResults();
     TestSpaceNames();
     TestUnreadableColor();
+    TestMisalignedComponents();
     if (program.hasOldColor) TestOldExtendedResults();
     else TestExtendedTextStops();
     if (program.sdkVersion == 0x08000000) TestExtendedResults(extendedCasesOf613);
