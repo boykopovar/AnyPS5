@@ -242,6 +242,8 @@ Use `--json` to get the per-entry results on stdout with `entries`, `total` and 
 one-based index, patch path when available, validation status and error. If the index cannot be read or validated,
 the JSON instead contains a top-level `error`.
 
+When IDs may match across entries, text output lists every affected entry and its peers. JSON includes a separate `conflicts` array with one record per affected entry and the peer entry numbers. These are possible matches based on catalog metadata; they do not establish that the patch files will match an actual title. Existing per-entry validity flags, total and invalid counts, and exit status keep their meanings.
+
 The validator reports each invalid entry and exits `2` if any entry is invalid; a valid catalog exits `0`. This is a structural check: the relinker accepts a stricter subset of TOML, and only `relinker --verify-patches` with the title files can establish whether the patch parses and matches those files. The validator does not read target files, download anything, or apply patches.
 
 The advisor reads `titleId` and `contentVersion` from the specified `param.json`, checks the SHA-256 of every file targeted by a candidate patch, then calls the relinker specified by `--relinker` to run `--verify-patches`. A relative path such as `--relinker ./relinker` resolves to that local file. The explicit metadata path also works when `param.json` and the unwrapped ELF files are stored separately. The catalog directory must contain an `index.json` with `format: 1` and an `entries` array. Each entry has `titleId`, `contentVersion`, a relative `patch` path, and `targets` mapping every patch target to its SHA-256. Hexadecimal digests are case-insensitive. For example:
