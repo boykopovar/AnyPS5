@@ -306,6 +306,40 @@ class StripCommentsAndRawTests(unittest.TestCase):
 
 
 class PackageHeadersPublicAndResolvedTests(unittest.TestCase):
+    def test_explanation_returns_the_deterministic_shortest_chain_through_a_cycle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            library = root / "core/libs/prx/libSample"
+            library.mkdir(parents=True)
+            (library / "libSample.hpp").write_text('#include "left.hpp"\n#include "right.hpp"\n', encoding="utf-8")
+            (library / "left.hpp").write_text('#include "branch.hpp"\n', encoding="utf-8")
+            (library / "branch.hpp").write_text('#include "shared.hpp"\n', encoding="utf-8")
+            (library / "right.hpp").write_text('#include "shared.hpp"\n', encoding="utf-8")
+            (library / "shared.hpp").write_text('#include "libSample.hpp"\n', encoding="utf-8")
+            target = "core/libs/prx/libSample/shared.hpp"
+            chain = package_headers.explain_public_header(root, target)
+            self.assertEqual([path.relative_to(root).as_posix() for path in chain], [
+                "core/libs/prx/libSample/libSample.hpp",
+                "core/libs/prx/libSample/right.hpp",
+                target,
+            ])
+            self.assertEqual([path.relative_to(root).as_posix() for path in package_headers.public_headers(root)], [
+                "core/libs/prx/libSample/branch.hpp",
+                "core/libs/prx/libSample/left.hpp",
+                "core/libs/prx/libSample/libSample.hpp",
+                "core/libs/prx/libSample/right.hpp",
+                "core/libs/prx/libSample/shared.hpp",
+            ])
+
+    def test_explanation_returns_none_for_an_unincluded_header(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            library = root / "core/libs/prx/libSample"
+            library.mkdir(parents=True)
+            (library / "libSample.hpp").write_text("#include <cstdint>\n", encoding="utf-8")
+            (library / "private.hpp").write_text("#pragma once\n", encoding="utf-8")
+            self.assertIsNone(package_headers.explain_public_header(root, "core/libs/prx/libSample/private.hpp"))
+
     def test_public_headers_requires_some_library_headers(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

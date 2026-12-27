@@ -1,4 +1,6 @@
 import datetime
+import argparse
+from collections import deque
 import errno
 import gzip
 import io
@@ -140,7 +142,7 @@ def resolved_path(path):
     return resolved
 
 
-def public_headers(root):
+def public_header_chains(root):
     resolved_cache = {}
     exists_cache = {}
     seen_sources = set()
@@ -157,10 +159,14 @@ def public_headers(root):
     directories = sorted(path for path in (libs / "prx").iterdir() if path.is_dir() and not path.name.startswith("."))
     if not directories:
         raise RuntimeError("No public library headers found")
-    pending = [path / (path.name + ".hpp") for path in directories]
+    pending = deque()
+    for path in directories:
+        header = path / (path.name + ".hpp")
+        pending.append((header, (Path(os.path.abspath(header)),)))
     visited = set()
+    chains = {}
     while pending:
-        source = pending.pop()
+        source, chain = pending.popleft()
         source_key = os.fspath(source)
         if source_key in seen_sources:
             continue
@@ -176,6 +182,7 @@ def public_headers(root):
         if not header.is_file():
             raise RuntimeError(f"Missing public header: {header}")
         visited.add(header)
+        chains[header] = chain
         seen_sources.add(source_key)
         text = header.read_text(encoding="utf-8-sig")
         if "\\\n" in text:
@@ -208,10 +215,24 @@ def public_headers(root):
             if len(candidates) > 1:
                 raise RuntimeError(f"Ambiguous public include in {header}: {name}")
             if candidates:
-                pending.append(next(iter(candidates.values())))
+                child = next(iter(candidates.values()))
+                pending.append((child, chain + (Path(os.path.abspath(child)),)))
             elif quoted or name not in SYSTEM_HEADERS:
                 raise RuntimeError(f"Missing project or unsupported external include in {header}: {name}")
-    return sorted(visited)
+    return chains
+
+
+def public_headers(root):
+    return sorted(public_header_chains(root))
+
+
+def explain_public_header(root, target):
+    root = Path(root)
+    target = Path(target)
+    if not target.is_absolute():
+        target = root / target
+    target = Path(os.path.abspath(target))
+    return public_header_chains(root).get(target)
 
 
 def source_date_epoch():
@@ -352,3 +373,23 @@ def package(root, output, version):
         if not preserve_staging:
             shutil.rmtree(staging)
     write_stdout(f"Packaged {len(headers)} public headers and recursive dependencies\n")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Explain why a header is included in the public header package")
+    parser.add_argument("root", type=Path, help="repository root")
+    parser.add_argument("--explain-header", required=True, help="repository-relative or absolute header path")
+    args = parser.parse_args(argv)
+    try:
+        chain = explain_public_header(args.root, args.explain_header)
+    except (OSError, RuntimeError) as error:
+        parser.error(str(error))
+    if chain is None:
+        print(f"Header is not included in the public package: {args.explain_header}", file=sys.stderr)
+        return 1
+    print(" -> ".join(path.relative_to(Path(os.path.abspath(args.root))).as_posix() for path in chain))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
