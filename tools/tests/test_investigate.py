@@ -42,6 +42,94 @@ class InvestigationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tool.investigation_recipe(dict(self.recipe, **change), self.report["run"]["id"], self.report["anyps5"]["commit"])
 
+    def content_pair(self, content_ids, change_stage=False):
+        reports = []
+        for index, content_id in enumerate(content_ids, 1):
+            run_id = format(index, "x") * 32
+            commit = format(index, "x") * 40
+            self.report["run"]["id"] = run_id
+            self.report["anyps5"]["commit"] = commit
+            self.report["game"]["contentId"] = content_id
+            if change_stage and index == 2:
+                self.report["run"]["stage"] = "starts"
+            self.recipe["run"]["id"] = run_id
+            self.recipe["anyps5"]["commit"] = commit
+            reports.append(self.inputs(index))
+        return reports
+
+    def test_content_id_mismatch_is_private_and_blocks_planning(self):
+        content_ids = ("UP9000-PPSA12345_00-EXAMPLE00000000A", "UP9000-PPSA12345_00-EXAMPLE00000000B")
+        output = tool.report_matrix(self.content_pair(content_ids, change_stage=True))
+        self.assertIn("contentId", output["changed_fields"])
+        self.assertIn("contentId", output["comparison_limits"])
+        self.assertNotIn(content_ids[0], json.dumps(output))
+        self.assertNotIn(content_ids[1], json.dumps(output))
+        with patch.object(tool.subprocess, "run") as run, patch.object(tool.subprocess, "check_output") as check_output:
+            with self.assertRaisesRegex(ValueError, "comparison gaps"):
+                tool.regression_plan(output)
+            run.assert_not_called()
+            check_output.assert_not_called()
+
+    def test_equal_content_ids_add_no_limit_and_missing_ids_are_unverified(self):
+        content_id = "UP9000-PPSA12345_00-EXAMPLE00000000A"
+        equal = tool.report_matrix(self.content_pair((content_id, content_id)))
+        self.assertNotIn("contentId", equal["changed_fields"])
+        self.assertNotIn("contentId unverified", equal["comparison_limits"])
+        self.assertNotIn(content_id, json.dumps(equal))
+        missing = tool.report_matrix(self.content_pair((content_id, None)))
+        self.assertNotIn("contentId", missing["changed_fields"])
+        self.assertIn("contentId unverified", missing["comparison_limits"])
+        self.assertNotIn(content_id, json.dumps(missing))
+
+    def test_cli_identifies_mismatched_recipe_without_private_values(self):
+        import subprocess
+
+        runs = []
+        for index, run_id in enumerate(("a" * 32, "b" * 32), 1):
+            self.report["run"]["id"] = run_id
+            self.recipe["run"]["id"] = run_id
+            runs.append(self.inputs(index))
+        recipe_path = runs[1][1]
+        recipe = json.loads(recipe_path.read_text())
+        recipe["run"]["id"] = "c" * 32
+        recipe_path.write_text(json.dumps(recipe))
+        command = [sys.executable, tool.__file__]
+        for paths in runs:
+            command.extend(("--run", *(str(path) for path in paths)))
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("error: run 2 recipe: recipe mismatch", result.stderr)
+        self.assertNotIn(str(self.folder), result.stderr)
+        self.assertNotIn("private", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_git_range_failure_is_bounded_and_keeps_plan_output(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+
+        self.recipe["configFiles"] = []
+        runs = []
+        for index, run_id in enumerate(("a" * 32, "b" * 32), 1):
+            self.report["run"]["id"] = run_id
+            self.recipe["run"]["id"] = run_id
+            runs.append(self.inputs(index))
+        command = ["investigate.py"]
+        for paths in runs:
+            command.extend(("--run", *(str(path) for path in paths)))
+        command.append("--plan")
+        stdout = StringIO()
+        stderr = StringIO()
+        failure = tool.subprocess.CalledProcessError(1, ["git"])
+        with patch.object(tool.sys, "argv", command), patch.object(tool, "regression_plan", side_effect=failure), \
+                redirect_stdout(stdout), redirect_stderr(stderr):
+            status = tool.main()
+        self.assertEqual(status, 2)
+        self.assertIn("runs 1 and 2 Git range: unavailable or invalid", stderr.getvalue())
+        self.assertNotIn("private", stderr.getvalue())
+        output = json.loads(stdout.getvalue())
+        self.assertEqual(len(output["runs"]), 2)
+        self.assertEqual(output["plan"], dict(available=False, reason="local revision range unavailable"))
+
     def test_partial(self):
         a = self.inputs(1)
         self.recipe["run"]["id"] = self.report["run"]["id"] = "a" * 32
@@ -82,6 +170,69 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual(group["titles"], 2)
         self.assertEqual(group["observations"], 3)
 
+    def test_baseline_compares_every_other_run_independently(self):
+        reports = []
+        for index, host in enumerate(("linux", "linux", "windows"), 1):
+            run_id = format(index, "x") * 32
+            self.report["run"]["id"] = run_id
+            self.report["system"]["os"] = host
+            self.report["run"]["incomplete"] = index == 3
+            self.recipe["run"]["id"] = run_id
+            reports.append(self.inputs(index))
+        output = tool.report_matrix([[paths[0], paths[1], paths[2]] for paths in reports], baseline=1)
+        comparisons = output["comparisons"]
+        self.assertEqual([item["input"] for item in comparisons], [2, 3])
+        self.assertEqual(comparisons[0]["changed_fields"], [])
+        self.assertEqual(comparisons[0]["comparison_limits"], ["config file contents unverified"])
+        self.assertEqual(comparisons[1]["changed_fields"], ["host"])
+        self.assertEqual(comparisons[1]["comparison_limits"],
+                         ["config file contents unverified", "host", "unknown or incomplete run conditions"])
+
+    def test_guest_exit_code_change(self):
+        self.recipe["configFiles"] = []
+        a = self.inputs(1)
+        self.recipe["run"]["id"] = self.report["run"]["id"] = "b" * 32
+        self.recipe["anyps5"]["commit"] = self.report["anyps5"]["commit"] = "c" * 40
+        for code in (0, None, 1, -2147483648, 4294967295):
+            with self.subTest(code=code):
+                self.report["run"]["exitCode"] = code
+                output = tool.report_matrix([a, self.inputs(2)])
+                self.assertEqual([row["exit_code"] for row in output["runs"]], [0, code])
+                self.assertEqual(output["comparison_limits"], [])
+                with patch.object(tool.subprocess, "run") as run, patch.object(
+                        tool.subprocess, "check_output", return_value="d" * 40):
+                    if code in (None, 0):
+                        with self.assertRaisesRegex(ValueError, "no observed"):
+                            tool.regression_plan(output)
+                        run.assert_not_called()
+                    else:
+                        self.assertEqual(tool.regression_plan(output)["untested"], ["d" * 40])
+        for code in (True, "1", 1.5, -2147483649, 4294967296):
+            self.report["run"]["exitCode"] = code
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, "exitCode"):
+                tool.observation(self.inputs(2))
+
+    def test_changed_quit_provenance(self):
+        self.recipe["configFiles"] = []
+        a = self.inputs(1)
+        self.recipe["run"]["id"] = self.report["run"]["id"] = "b" * 32
+        self.recipe["anyps5"]["commit"] = self.report["anyps5"]["commit"] = "c" * 40
+        self.report["stop"]["reason"] = "quit-requested"
+        self.report["run"]["exitCode"] = 3
+        b = self.inputs(2)
+        output = tool.report_matrix([a, b])
+        self.assertEqual([row["stop_reason"] for row in output["runs"]], ["guest-exit", "quit-requested"])
+        self.assertEqual(output["comparison_limits"], ["host requested quit in only one run"])
+        with self.assertRaisesRegex(ValueError, "comparison gaps"):
+            tool.regression_plan(output)
+
+        self.report["run"]["exitCode"] = 0
+        self.recipe["run"]["id"] = self.report["run"]["id"] = "e" * 32
+        self.recipe["anyps5"]["commit"] = self.report["anyps5"]["commit"] = "f" * 40
+        output = tool.report_matrix([b, self.inputs(3)])
+        with self.assertRaisesRegex(ValueError, "no observed"):
+            tool.regression_plan(output)
+
     def test_midpoint(self):
         a = dict(stage="loads", exit="abort", stop="other", commit="a" * 40)
         b = dict(a, stage="starts", commit="b" * 40)
@@ -89,6 +240,25 @@ class InvestigationTests(unittest.TestCase):
             result = tool.regression_plan(dict(runs=[a, b], comparison_limits=[]))
             self.assertEqual(result["untested"], ["c" * 40])
             self.assertEqual(run.call_args.args[0][:3], ["git", "merge-base", "--is-ancestor"])
+
+    def test_unavailable_plan_keeps_matrix_and_exits_nonzero(self):
+        import subprocess
+
+        self.recipe["configFiles"] = []
+        paths = []
+        for index in (1, 2):
+            run_id = format(index, "x") * 32
+            self.report["run"]["id"] = run_id
+            self.recipe["run"]["id"] = run_id
+            paths.append(self.inputs(index))
+        command = [sys.executable, tool.__file__]
+        for run in paths:
+            command.extend(("--run", *(str(path) for path in run)))
+        result = subprocess.run(command + ["--plan"], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        output = json.loads(result.stdout)
+        self.assertEqual(len(output["runs"]), 2)
+        self.assertEqual(output["plan"], dict(available=False, reason="no observed stage, exit or stop change"))
 
 
 class ClosedPipeTests(unittest.TestCase):
