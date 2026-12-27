@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +23,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <random>
 #include <set>
 #include <span>
 #include <stop_token>
@@ -51,7 +53,7 @@ static_assert(sizeof(VkStencilOpState) == 28, "VkStencilOpState changed: update 
 static_assert(sizeof(VkVertexInputBindingDescription) == 12, "VkVertexInputBindingDescription changed: update the recipe codec");
 static_assert(sizeof(VkVertexInputAttributeDescription) == 16, "VkVertexInputAttributeDescription changed: update the recipe codec");
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
-static_assert(sizeof(State) == 1080, "State changed: update CanonicalPipelineState and the recipe codec");
+static_assert(sizeof(State) == 1088, "State changed: update CanonicalPipelineState and the recipe codec");
 static_assert(sizeof(ShaderStages) == 172, "ShaderStages changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfiguration changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update the recipe codec");
@@ -69,7 +71,7 @@ struct FileHeader {
     std::uint32_t magic;
     std::uint32_t format;
     std::uint32_t runtimeAbi;
-    std::uint32_t reserved;
+    std::uint32_t generation;
     std::uint64_t sourceVersion;
     std::uint64_t device;
 };
@@ -590,6 +592,7 @@ struct LoadedJournal {
     std::uint64_t validBytes = 0;
     std::uint64_t bytes = 0;
     std::uint64_t dropped = 0;
+    std::uint32_t generation = 0;
     bool headerValid = false;
 };
 
@@ -742,7 +745,7 @@ bool scanSpans(const std::filesystem::path& path, std::uint64_t device, SpanScan
     return true;
 }
 
-bool copySpans(const std::filesystem::path& path, const SpanScan& scan, const std::set<std::size_t>& kept, const std::filesystem::path& temporary) {
+bool copySpans(const std::filesystem::path& path, const SpanScan& scan, const std::set<std::size_t>& kept, const std::filesystem::path& temporary, std::uint32_t generation) {
     std::ifstream source(path, std::ios::binary);
     if (!source) return false;
     std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
@@ -750,6 +753,7 @@ bool copySpans(const std::filesystem::path& path, const SpanScan& scan, const st
     std::array<std::byte, 64u * 1024u> chunk{};
     source.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(padded(sizeof(FileHeader))));
     if (source.gcount() != static_cast<std::streamsize>(padded(sizeof(FileHeader)))) return false;
+    std::memcpy(chunk.data() + offsetof(FileHeader, generation), &generation, sizeof(generation));
     out.write(reinterpret_cast<const char*>(chunk.data()), static_cast<std::streamsize>(padded(sizeof(FileHeader))));
     for (std::size_t position = 0; position < scan.spans.size(); ++position) {
         if (!kept.contains(position)) continue;
@@ -818,6 +822,7 @@ public:
                 indexed = true;
                 validBytes = loaded.validBytes;
                 headerValid = loaded.headerValid;
+                generation = loaded.generation;
                 writtenModules = loaded.indexModules;
                 writtenRecords = loaded.indexRecords;
             }
@@ -957,6 +962,7 @@ private:
             FileHeader fileHeader;
             if (!file.ReadValue(0, fileHeader)) return false;
             header = fileHeader.magic == FileMagic && fileHeader.format == PipelineJournalFileFormat && fileHeader.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && fileHeader.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion() && fileHeader.device == device.load(std::memory_order_relaxed);
+            loaded.generation = fileHeader.generation;
         }
         if (header) {
             valid = padded(sizeof(FileHeader));
@@ -1065,11 +1071,14 @@ private:
         if (std::filesystem::exists(path, error)) {
             const JournalFile file(path);
             if (!file.Open() || !parse(file, index, false)) return false;
+        } else if (error) {
+            return false;
         }
         std::lock_guard lock(mutex);
         indexed = true;
         validBytes = index.validBytes;
         headerValid = index.headerValid;
+        generation = index.generation;
         writtenModules = std::move(index.indexModules);
         writtenRecords = std::move(index.indexRecords);
         return true;
@@ -1183,7 +1192,8 @@ private:
         }
         for (const auto& identity : keptModules) kept.insert(moduleSpans[identity]);
         const auto temporary = path.string() + ".evict";
-        if (!copySpans(path, scan, kept, temporary)) {
+        const auto rewritten = static_cast<std::uint32_t>(std::random_device{}());
+        if (!copySpans(path, scan, kept, temporary, rewritten)) {
             std::error_code error;
             std::filesystem::remove(temporary, error);
             return false;
@@ -1210,6 +1220,7 @@ private:
             }
             validBytes = used;
             headerValid = true;
+            generation = rewritten;
         }
         counters.evictedRecords.fetch_add(evicted, std::memory_order_relaxed);
         counters.evictedBytes.fetch_add(evictedBytes, std::memory_order_relaxed);
@@ -1268,21 +1279,27 @@ private:
             return true;
         }
         bool fresh = false;
+        bool stale = false;
         bool overCap = false;
         {
             std::lock_guard lock(mutex);
             fresh = !headerValid;
             if (!fresh) {
                 const auto size = std::filesystem::file_size(path, error);
-                if (error) fresh = true;
-                else if (size > validBytes) {
+                FileHeader header{};
+                stale = error || !JournalFile(path).ReadValue(0, header) || header.generation != generation;
+                if (!stale && size > validBytes) {
                     const auto tail = validTail(path, validBytes, size);
                     if (tail < size) std::filesystem::resize_file(path, tail, error);
-                    if (error) fresh = true;
+                    if (error) stale = true;
                     else validBytes = tail;
                 }
             }
-            overCap = !fresh && validBytes + batchSize > maxBytes;
+            overCap = !fresh && !stale && validBytes + batchSize > maxBytes;
+        }
+        if (stale) {
+            if (!indexLocked()) throw std::runtime_error("the journal could not be read");
+            return false;
         }
         if (fresh && std::filesystem::exists(path, error)) {
             if (!indexLocked()) throw std::runtime_error("the journal could not be read");
@@ -1330,8 +1347,9 @@ private:
             }
         }
         std::vector<std::byte> prefix;
+        const auto freshGeneration = fresh ? static_cast<std::uint32_t>(std::random_device{}()) : 0u;
         if (fresh) {
-            const FileHeader header{FileMagic, PipelineJournalFileFormat, ShaderRecompiler::RuntimeAbi::Version, 0u, ShaderRecompiler::ShaderDiskCache::SourceVersion(), device.load(std::memory_order_relaxed)};
+            const FileHeader header{FileMagic, PipelineJournalFileFormat, ShaderRecompiler::RuntimeAbi::Version, freshGeneration, ShaderRecompiler::ShaderDiskCache::SourceVersion(), device.load(std::memory_order_relaxed)};
             Writer writer(prefix);
             writer.Raw(header);
             prefix.resize(static_cast<std::size_t>(padded(prefix.size())));
@@ -1344,6 +1362,7 @@ private:
         if (file.fail()) throw std::runtime_error("the journal write failed");
         std::lock_guard lock(mutex);
         headerValid = true;
+        if (fresh) generation = freshGeneration;
         validBytes = (fresh ? padded(sizeof(FileHeader)) : validBytes) + batch.size();
         for (const auto& identity : missing) writtenModules.insert(identity);
         writtenRecords.insert(recordHash);
@@ -1368,6 +1387,7 @@ private:
     bool writing = false;
     bool indexed = false;
     bool headerValid = false;
+    std::uint32_t generation = 0;
     std::uint64_t validBytes = 0;
     std::set<ShaderRecompiler::PipelineIdentity> writtenModules;
     std::set<std::uint64_t> writtenRecords;

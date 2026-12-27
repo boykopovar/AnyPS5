@@ -460,8 +460,8 @@ class CTestBundleCliTests(BundleFixture, unittest.TestCase):
 
 class CTestFixture(BundleFixture):
     def configure_fixture(self):
-        if not CMAKE or not CTEST:
-            self.skipTest("CMake and CTest are required")
+        if not CMAKE or not CTEST or not shutil.which("ninja"):
+            self.skipTest("CMake, CTest and Ninja are required")
         script = """from pathlib import Path
 import sys
 import time
@@ -504,7 +504,7 @@ if mode.startswith('repeat_'):
         project += 'set_tests_properties(repeat_timeout_once PROPERTIES TIMEOUT 1)\n'
         (self.source / "CMakeLists.txt").write_bytes(project.encode("utf-8"))
         self.build = self.root / "build"
-        completed = subprocess.run([CMAKE, "-S", str(self.source), "-B", str(self.build)],
+        completed = subprocess.run([CMAKE, "-S", str(self.source), "-B", str(self.build), "-G", "Ninja"],
                                    capture_output=True, text=True, timeout=15)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
 
