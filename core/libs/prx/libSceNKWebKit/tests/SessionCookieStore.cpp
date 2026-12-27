@@ -40,6 +40,7 @@ using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::URL;
 
 constexpr std::uint32_t Sdk300 = 0x03000000;
+constexpr std::uint32_t Sdk400 = 0x04000000;
 constexpr std::uint32_t Sdk550 = 0x05500000;
 constexpr std::uint32_t Sdk800 = 0x08000000;
 constexpr std::uint32_t Sdk900 = 0x09000000;
@@ -178,9 +179,9 @@ bool Raw(const void* session, std::string_view address, CookieVector& cookies) {
 
 void TestStoredForm() {
     static const char session{};
-    for (const auto sdk : {Sdk300, Sdk800, Sdk900}) {
+    for (const auto sdk : {Sdk300, Sdk400, Sdk550, Sdk800, Sdk900}) {
         ProgramSdkVersion::Set(sdk);
-        const bool legacy = sdk == Sdk300;
+        const bool legacy = sdk <= Sdk550;
         auto cookie = MakeCookie("name", "", "Shop.Example", "/Path");
         cookie.session = false;
         cookie.secure = true;
@@ -284,6 +285,35 @@ void TestSameSiteWidth() {
         _ZN7WebCore21NetworkStorageSession10setCookiesERKN3WTF6VectorINS_6CookieELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEERKNS1_3URLESB_(&session, &batch, &url.url, &url.url);
         FillFreedMemory();
         expect(_ZN7WebCore21NetworkStorageSession10getCookiesERKN3WTF3URLE(&session, &url.url), strict);
+        DeleteAll(&session);
+    }
+    ProgramSdkVersion::Set(Sdk300);
+}
+
+void TestNullText() {
+    static const char session{};
+    for (const auto sdk : {Sdk300, Sdk550, Sdk800, Sdk900}) {
+        ProgramSdkVersion::Set(sdk);
+        for (const auto member : {&Cookie::name, &Cookie::value, &Cookie::domain, &Cookie::path}) {
+            auto cookie = MakeCookie("n", "v", "x.example", "/");
+            cookie.*member = String{};
+            SetCookie(&session, &cookie);
+            const auto stored = AllCookies(&session);
+            Require(stored.size == 1 && (stored[0].*member).impl && !(stored[0].*member).impl->length);
+            cookie.*member = Text("");
+            SetCookie(&session, &cookie);
+            Require(AllCookies(&session).size == 1);
+            cookie.*member = String{};
+            cookie.session = false;
+            SetCookie(&session, &cookie);
+            Require(!AllCookies(&session).size);
+        }
+        Put(&session, "", "v", "x.example", "/");
+        Put(&session, "n", "v", "x.example", "/");
+        const Address url("https://x.example/");
+        const String nullName;
+        DeleteByUrl(&session, &url.url, &nullName);
+        Require(All(&session) == "n=v@x.example/ ");
         DeleteAll(&session);
     }
     ProgramSdkVersion::Set(Sdk300);
@@ -740,6 +770,7 @@ int main() {
     ProgramSdkVersion::Set(Sdk300);
     TestStoredForm();
     TestSameSiteWidth();
+    TestNullText();
     TestReplacement();
     TestDeletionByUrl();
     TestDeletionByCookie();
