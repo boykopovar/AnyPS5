@@ -3226,6 +3226,9 @@ static void CheckRemainderFlags() {
         run(std::bit_cast<Value>(infinity), one, false, sign | quiet, EDOM, 1, 1);
         run(one, std::bit_cast<Value>(signaling), false, quiet | 1, 37, 1, 1);
         run(std::bit_cast<Value>(quiet), 0, false, quiet, 37, 0, 0);
+        run(std::bit_cast<Value>(quiet), std::bit_cast<Value>(signaling), false, quiet | 1, 37, 1, 1);
+        run(std::bit_cast<Value>(quiet), tiny, false, quiet, 37, 2, 2);
+        run(std::bit_cast<Value>(quiet), tiny, true, quiet, 37, 0, 2);
         run(one, tiny, false, 0, 37, 2, 2);
         run(one, tiny, true, 0, EDOM, 1, 3);
         run(-tiny, tiny, true, sign, EDOM, 1, 3);
