@@ -382,7 +382,15 @@ void vertexPointListTests() {
         queue.context[0x192] = sprite;
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "point sprite texture coordinates (SPI_PS_INPUT_CNTL PT_SPRITE_TEX) are not implemented");
         queue.context[0x1b5] = 0x4869u;
-        Require(AgcDriver::Graphics::DecodeState(queue).vertexPoints, "PT_SPRITE_TEX was refused with point sprites off");
+        std::vector<AgcDriver::Graphics::RegisterRead> pointLog;
+        {
+            const AgcDriver::Graphics::RegisterReadLogScope logScope(&pointLog);
+            Require(AgcDriver::Graphics::DecodeState(queue).vertexPoints, "PT_SPRITE_TEX was refused with point sprites off");
+        }
+        for (const auto offset : {0x280u, 0x281u, 0x1b5u}) {
+            Require(std::ranges::any_of(pointLog, [&](const auto& read) { return read.bank == AgcDriver::Graphics::RegisterBank::Context && read.offset == offset; }), "the point list decode did not read context register " + std::to_string(offset));
+        }
+        for (const auto read : pointLog) Require(AgcDriver::Graphics::DrawKeyCovers(read), "DrawKeyRegisters lacks a point list register the decoder reads: " + std::to_string(read.offset));
     }
 }
 
@@ -1579,12 +1587,14 @@ void ShaderStageTests() {
     Require(stages.path == AgcDriver::Graphics::ShaderPath::Tessellation && stages.tessellation, "tessellation routing changed");
     const auto& tessellation = *stages.tessellation;
     Require(tessellation.inputControlPoints == 3 && tessellation.outputControlPoints == 3 && tessellation.domain == 1 && tessellation.partitioning == 2 && tessellation.outputTopology == 2 && stages.minTessellationLevel == 1.0f && stages.maxTessellationLevel == 64.0f && tessellation.patchesPerGroup == 85 && tessellation.primitiveGroupSize == 85 && !tessellation.breakAtInstance, "the passthrough triangle-patch configuration decoded differently");
-    for (const auto [parameters, reason] : {std::pair{0x44049u, "VGT_TF_PARAM"}, std::pair{0x140049u, "VGT_TF_PARAM"}, std::pair{0x2040049u, "VGT_TF_PARAM"}, std::pair{0x40059u, "fractional-odd partitioning"}, std::pair{0x40045u, "fractional-odd partitioning"}, std::pair{0x40048u, "fractional-odd partitioning"}, std::pair{0x40029u, "fractional-odd partitioning"}, std::pair{0x4004bu, "fractional-odd partitioning"}}) {
+    for (const auto [parameters, reason] : {std::pair{0x44049u, "VGT_TF_PARAM"}, std::pair{0x140049u, "VGT_TF_PARAM"}, std::pair{0x2040049u, "VGT_TF_PARAM"}, std::pair{0x40059u, "fractional-odd partitioning"}, std::pair{0x40048u, "fractional-odd partitioning"}, std::pair{0x40029u, "fractional-odd partitioning"}, std::pair{0x4004bu, "fractional-odd partitioning"}}) {
         queue.context[0x2db] = parameters;
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, reason);
     }
     queue.context[0x2db] = 0x40041;
     Require(AgcDriver::Graphics::DecodeState(queue).stages.tessellation->partitioning == 0, "integer-partitioned triangle patches decoded differently");
+    queue.context[0x2db] = 0x40045;
+    Require(AgcDriver::Graphics::DecodeState(queue).stages.tessellation->partitioning == 1, "power-of-two-partitioned triangle patches decoded differently");
     queue.context[0x2db] = 0x4004d;
     Require(AgcDriver::Graphics::DecodeState(queue).stages.tessellation->partitioning == 3, "fractional-even-partitioned triangle patches decoded differently");
     queue.context[0x2d6] = 0x1043f;
@@ -1689,9 +1699,16 @@ void UnsupportedTessellationFieldTests() {
     queue.userConfig[0x25b] = 0x1fe55;
     queue.context[0x286] = 0x42800000;
     queue.context[0x287] = 0x3f800000;
+    for (const auto [config, parameters, domain, topology] : {
+             std::tuple{0xc355u, 0x40045u, 1u, 2u},
+             std::tuple{0x1033fu, 0x40066u, 2u, 3u}}) {
+        queue.context[0x2d6] = config;
+        queue.context[0x2db] = parameters;
+        const auto tess = AgcDriver::Graphics::DecodeState(queue).stages.tessellation;
+        Require(tess && tess->partitioning == 1u && tess->domain == domain && tess->outputTopology == topology,
+                "power-of-two partitioning did not decode as a tessellation configuration");
+    }
     for (const auto [config, parameters, fields] : {
-             std::tuple{0xc355u, 0x40045u, "VGT_TF_PARAM=0x40045 (TYPE=1 TESS_TRIANGLE, PARTITIONING=1 PART_POW2, TOPOLOGY=2 OUTPUT_TRIANGLE_CW), VGT_LS_HS_CONFIG=0xc355 (NUM_PATCHES=85, HS_NUM_INPUT_CP=3, HS_NUM_OUTPUT_CP=3)"},
-             std::tuple{0x1033fu, 0x40066u, "VGT_TF_PARAM=0x40066 (TYPE=2 TESS_QUAD, PARTITIONING=1 PART_POW2, TOPOLOGY=3 OUTPUT_TRIANGLE_CCW), VGT_LS_HS_CONFIG=0x1033f (NUM_PATCHES=63, HS_NUM_INPUT_CP=3, HS_NUM_OUTPUT_CP=4)"},
              std::tuple{0xc355u, 0x40048u, "VGT_TF_PARAM=0x40048 (TYPE=0 TESS_ISOLINE, PARTITIONING=2 PART_FRAC_ODD, TOPOLOGY=2 OUTPUT_TRIANGLE_CW)"},
              std::tuple{0xc355u, 0x40029u, "(TYPE=1 TESS_TRIANGLE, PARTITIONING=2 PART_FRAC_ODD, TOPOLOGY=1 OUTPUT_LINE)"},
              std::tuple{0xc355u, 0x4000du, "(TYPE=1 TESS_TRIANGLE, PARTITIONING=3 PART_FRAC_EVEN, TOPOLOGY=0 OUTPUT_POINT)"},
@@ -1701,7 +1718,7 @@ void UnsupportedTessellationFieldTests() {
         queue.context[0x2db] = parameters;
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "VGT_SHADER_STAGES_EN=0x200210d: VGT_TF_PARAM=0x");
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, fields);
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "): only triangle and quad domains with integer, fractional-even or fractional-odd partitioning and triangle output are supported by the reference path");
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "): only triangle and quad domains with integer, power-of-two, fractional-even or fractional-odd partitioning and triangle output are supported by the reference path");
     }
 }
 
@@ -11209,7 +11226,7 @@ std::vector<std::uint32_t> makeModule(const ModuleShape& shape) {
     if (shape.fragmentMode) emit(words, spv::OpExecutionMode, {main, *shape.fragmentMode});
     if (shape.tessellationModel == spv::ExecutionModelTessellationControl) emit(words, spv::OpExecutionMode, {main, spv::ExecutionModeOutputVertices, 3});
     if (shape.tessellationModel == spv::ExecutionModelTessellationEvaluation) {
-        for (const auto mode : {spv::ExecutionModeQuads, spv::ExecutionModeSpacingFractionalOdd, spv::ExecutionModeVertexOrderCw}) emit(words, spv::OpExecutionMode, {main, mode});
+        for (const auto mode : {spv::ExecutionModeQuads, spv::ExecutionModeSpacingEqual, spv::ExecutionModeVertexOrderCw}) emit(words, spv::OpExecutionMode, {main, mode});
     }
     if (shape.fragment) emit(words, spv::OpExecutionMode, {main, spv::ExecutionModeOriginUpperLeft});
     if (shape.fragDepth) emit(words, spv::OpExecutionMode, {main, spv::ExecutionModeDepthReplacing});
@@ -18132,6 +18149,111 @@ void pipelineJournalReplayPriorityTests() {
 }
 #endif
 
+void pipelineJournalDeletedFileTests() {
+    using namespace AgcDriver::Graphics;
+    const auto root = std::filesystem::temp_directory_path() / ("aps5-pipeline-journal-deleted-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(root);
+    struct Cleanup {
+        std::filesystem::path directory;
+        ~Cleanup() {
+            ShaderRecompiler::ShaderDiskCache::Shutdown();
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup{root};
+#ifdef _WIN32
+    _putenv_s("ANYPS5_NO_SHADER_CACHE", "0");
+    _wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", root.c_str());
+    _putenv_s("APS5_PIPELINE_JOURNAL_THREADS", "1");
+    _putenv_s("APS5_PIPELINE_JOURNAL_MAX_MIB", "1");
+#else
+    setenv("ANYPS5_NO_SHADER_CACHE", "0", 1);
+    setenv("ANYPS5_SHADER_CACHE_DIR", root.string().c_str(), 1);
+    setenv("APS5_PIPELINE_JOURNAL_THREADS", "1", 1);
+    setenv("APS5_PIPELINE_JOURNAL_MAX_MIB", "1", 1);
+#endif
+    Require(PipelineJournalEnabled(), "the journal is disabled with a shader cache directory set");
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    constexpr std::uint64_t fingerprint = 0x5eed'0000'0000'0004ull;
+    const auto module = [](std::uint32_t workgroupDwords) {
+        ShaderRecompiler::RecompileResult result;
+        result.spirv = makeModule({});
+        result.workgroupMemoryDwords = workgroupDwords;
+        result.pushConstants.resize(16);
+        result.hostSubgroupSize = 32;
+        return result;
+    };
+    const auto replayed = [&](std::uint64_t pipelines, std::uint64_t modules, const std::string& what) {
+        FlushPipelineJournal();
+        const auto before = PipelineJournalTotals();
+        auto replay = StartPipelineJournalReplay(context, fingerprint, {[](const ShaderRecompiler::RecompileResult&, bool, std::stop_token) { return ComputePipelineReplayStatus::Built; }});
+        Require(replay != nullptr, "the replay did not start " + what);
+        replay->Wait();
+        const auto after = PipelineJournalTotals();
+        const auto built = after.replayedCompute - before.replayedCompute;
+        const auto rejected = after.replayRejected - before.replayRejected;
+        Require(after.loadedRecipes == pipelines && after.loadedModules == modules && after.droppedRecords == 0 && built == pipelines && rejected == 0 && after.writeFailures == 0,
+                "the journal held " + std::to_string(after.loadedRecipes) + " pipelines and " + std::to_string(after.loadedModules) + " modules, dropped " + std::to_string(after.droppedRecords) + " records and rejected " + std::to_string(rejected) + " pipelines " + what);
+    };
+    replayed(0, 0, "before the first record");
+    const auto journal = PipelineJournalPath();
+    const auto shared = module(1);
+    RecordComputePipeline(shared, false);
+    replayed(1, 1, "after the first record");
+    Require(std::filesystem::remove(journal), "the journal file could not be deleted");
+    RecordComputePipeline(shared, true);
+    replayed(1, 1, "after its file was deleted");
+    RecordComputePipeline(shared, false);
+    replayed(2, 1, "after a pipeline of the deleted file was recorded again");
+
+    Require(std::filesystem::remove(journal), "the journal file could not be deleted");
+    for (std::uint32_t workgroupDwords = 2; workgroupDwords < 10; ++workgroupDwords) RecordComputePipeline(module(workgroupDwords), false);
+    replayed(8, 8, "after its file was deleted again");
+    std::vector<std::byte> other;
+    Require(ShaderRecompiler::ReadWholeFile(journal, other), "cannot read the other process's journal");
+    Require(std::filesystem::remove(journal), "the journal file could not be deleted");
+    auto longer = module(10);
+    longer.pushConstants.resize(48);
+    RecordComputePipeline(longer, false);
+    replayed(1, 1, "before another process started the file over");
+    Require(std::filesystem::file_size(journal) < other.size(), "the other process's journal is not longer than the one it replaces");
+    {
+        std::ofstream file(journal, std::ios::binary | std::ios::trunc);
+        file.write(reinterpret_cast<const char*>(other.data()), static_cast<std::streamsize>(other.size()));
+        file.close();
+        Require(file.good(), "cannot write the other process's journal");
+    }
+    RecordComputePipeline(longer, true);
+    replayed(9, 9, "after another process started the file over");
+
+    const auto generation = [&] {
+        constexpr std::size_t GenerationOffset = 12;
+        std::vector<std::byte> bytes;
+        Require(ShaderRecompiler::ReadWholeFile(journal, bytes) && bytes.size() >= GenerationOffset + sizeof(std::uint32_t), "cannot read the journal's header");
+        std::uint32_t value = 0;
+        std::memcpy(&value, bytes.data() + GenerationOffset, sizeof(value));
+        return value;
+    };
+    const auto kept = generation();
+    const auto evicted = PipelineJournalTotals().evictedRecords;
+    std::mt19937 random(1);
+    for (std::uint32_t workgroupDwords = 100; workgroupDwords < 124; ++workgroupDwords) {
+        auto large = module(workgroupDwords);
+        auto words = makeModule({});
+        for (std::uint32_t word = 0; word < 16384; ++word) words.push_back(random());
+        large.spirv = std::move(words);
+        RecordComputePipeline(large, false);
+        FlushPipelineJournal();
+        if (PipelineJournalTotals().evictedRecords != evicted) break;
+        Require(generation() == kept, "an append changed the journal's generation");
+    }
+    Require(PipelineJournalTotals().evictedRecords != evicted, "the journal was not rewritten at its size cap");
+    Require(generation() != kept, "a rewrite at the size cap kept the journal's generation, so another process would not notice it");
+    Require(mock.live == 0, "the deleted journal test leaked Vulkan objects");
+}
+
 void pipelineJournalTests(bool longPath = false, bool extended = false, bool privateGraphics = false) {
     using namespace AgcDriver::Graphics;
     using Stage = ShaderRecompiler::ShaderStage;
@@ -19668,6 +19790,10 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-library-deferred-relink-after-clear") {
             deferredRelinkAfterClearTests();
             std::cout << "deferred optimized relink is skipped after pipeline libraries are cleared\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-journal-deleted-file") {
+            pipelineJournalDeletedFileTests();
             return 0;
         }
 #if defined(_WIN32) || defined(__APPLE__)

@@ -743,6 +743,20 @@ class AnnotateModuleTests(unittest.TestCase):
         self.assertEqual(int(line.split(":")[0], 16), entry)
         self.assertIn("nop", line)
 
+    def test_direct_jump_to_elf_entry_gets_fallback_name_without_overriding_export(self):
+        code = b"\xe9" + struct.pack("<i", 0) + b"\xc3"
+        image = bytearray(build_module(code=code, symbols=[], relocations=()))
+        struct.pack_into("<Q", image, 24, CODE_ADDRESS + 5)
+        self.annotate(image)
+        listing = self.read(".asm").splitlines()
+        self.assertEqual(listing.count("; ===== ELF entry point"), 1)
+        self.assertTrue(instruction(listing, "jmp").endswith("; -> elf_entry"))
+
+        exported = bytearray(build_module(code=code, symbols=[(EXPORT_NAME, 1, 0x12, CODE_ADDRESS + 5)], relocations=()))
+        struct.pack_into("<Q", exported, 24, CODE_ADDRESS + 5)
+        self.annotate(exported)
+        self.assertTrue(instruction(self.read(".asm").splitlines(), "jmp").endswith("; -> " + EXPORT_NAME))
+
     def test_mismatching_database_name_is_not_used(self):
         wrong = self.root / "wrong.csv"
         wrong.write_text("%s sceKernelOther\n" % nid(IMPORT_NAME), encoding="utf-8")
@@ -1381,6 +1395,18 @@ class FakeNamer:
 
 
 class ListingHelperTests(unittest.TestCase):
+    def test_entry_fallback_requires_a_matching_listing_address_and_preserves_existing_names(self):
+        targets = {}
+        listing = ["  1000:\tjmp 0x1005", "  1005:\tret"]
+        annotate_module.name_entry_branch(listing, targets, 0x1005)
+        self.assertEqual(targets, {0x1005: "elf_entry"})
+        targets = {0x1005: EXPORT_NAME}
+        annotate_module.name_entry_branch(listing, targets, 0x1005)
+        self.assertEqual(targets, {0x1005: EXPORT_NAME})
+        targets = {}
+        annotate_module.name_entry_branch(["  1000:\tjmp 0x1005"], targets, 0x1005)
+        self.assertEqual(targets, {})
+
     def test_export_lines_lists_exports_then_thread_local_offsets(self):
         self.assertEqual(annotate_module.export_lines({0x10: ["a"]}, {0x4: ["tl"]}, FakeNamer()),
                          ["0x10 a A", "tls+0x4 tl TL"])

@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -336,12 +337,16 @@ void WaitForWord(std::uint64_t address, std::uint32_t value, const char* what) {
 }
 
 std::atomic<bool> GateOpen{true};
+std::atomic<bool> GateExpired{false};
 
 void GateUntilQueued() {
     AgcDriver::DriverDetail::DrawPipeline::Queue0().Enqueue([] {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (AgcDriver::DriverDetail::DrawPipeline::QueuedItems() < 2 || !GateOpen.load()) {
-            if (std::chrono::steady_clock::now() >= deadline) return;
+            if (std::chrono::steady_clock::now() >= deadline) {
+                GateExpired = true;
+                return;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }, {});
@@ -360,6 +365,7 @@ void RequireHeldRange(std::uint64_t address, std::size_t bytes, const char* what
     while (!AgcDriver::DriverDetail::DrawPipeline::HeldReads(address, bytes) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     const bool held = AgcDriver::DriverDetail::DrawPipeline::HeldReads(address, bytes);
     if (!held) GateOpen = true;
+    Require(!GateExpired.load(), std::string("queued index read: the queue in front of the draw was released before the ") + what + " range was seen held");
     Require(held, std::string("queued index read: the queued draw holds no read of its ") + what + " range");
 }
 
@@ -466,6 +472,7 @@ void CopyDrawnDepth(std::size_t bytes, bool together, const char* phase) {
     Submit(Draw(Vertices.data(), Vertices.size(), Pool, PixelShader, {}, ColorMemory, DepthRegisters()), phase);
     if (!together) AgcDriverWaitIdle_nid_postfix();
     Submit(CopyFrom(DepthPlane, bytes), phase);
+    if (together) RequireHeldRange(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(DepthPlane)), bytes, "depth copy source");
     GateOpen = true;
     WaitForCommits();
     AgcDriverWaitIdle_nid_postfix();
@@ -582,8 +589,10 @@ int main() {
         Require(PoolWord(ConstantTexelWord + 8) == ConstantTexelValue, "queued index read: the earlier image's results beside the draw's buffer store were lost");
         DrawOverEarlierTarget(1, "the draw that loads an earlier draw's color target through a buffer");
         DrawOverEarlierTarget(2, "the draw that loads the color target of two earlier draws through a buffer");
-        CopyDrawnDepth(PoolBytes, false, "a copy out of a depth plane drawn in an earlier submission");
-        CopyDrawnDepth(PoolBytes, true, "a copy out of a depth plane whose draw is still queued");
+        for (const std::size_t bytes : {2 * Block, Block, std::size_t{4096}}) {
+            CopyDrawnDepth(bytes, false, "a copy out of a depth plane drawn in an earlier submission");
+            CopyDrawnDepth(bytes, true, "a copy out of a depth plane whose draw is still queued");
+        }
         std::puts("queued index read vs. deferred storage write-back tests passed");
         AgcDriverShutdown_nid_postfix();
         return 0;
