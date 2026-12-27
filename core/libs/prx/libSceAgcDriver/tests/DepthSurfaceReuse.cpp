@@ -1091,6 +1091,14 @@ void TestHtileClearFollowsBinding(const Context& context) {
     image = sharing[1].second;
     Require(clears(sharer), "sampling one surface ended a shader clear of the HTILE for the other surface, though it leaves the HTILE as it is");
 
+    for (const bool replaced : {false, true}) {
+        start(none);
+        DepthSurfaceView(context, sharer);
+        NoteHtileDepthClear(first.htileAddress, bytes);
+        if (replaced) RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(first.htileAddress), 4096u);
+        Require(clears(first) != replaced, replaced ? "a surface that joined an HTILE after a page of it was replaced took a shader clear from before that" : "a surface that joined an HTILE did not take the shader clear that another surface holds for it");
+    }
+
     auto paired = first;
     paired.stencilAddress = 0x37000000;
     paired.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
