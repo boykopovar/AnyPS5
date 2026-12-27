@@ -4096,18 +4096,31 @@ void publishRegisteredHtileFills() {
 }
 
 void forgetClearedHtiles(std::uint64_t address, std::size_t bytes) {
+    struct Kept {
+        std::uint64_t begin;
+        std::size_t size;
+        HtileFillState state;
+    };
     auto& cleared = clearedHtiles();
+    auto& states = htileFillStates();
     const auto end = address + bytes;
-    std::vector<std::pair<std::uint64_t, std::size_t>> kept;
+    std::vector<Kept> kept;
     const auto overlapped = std::erase_if(cleared, [&](const auto& entry) {
         const auto entryEnd = entry.first + entry.second;
         if (entry.first >= end || address >= entryEnd) return false;
-        if (entry.first < address) kept.emplace_back(entry.first, static_cast<std::size_t>(address - entry.first));
-        if (entryEnd > end) kept.emplace_back(end, static_cast<std::size_t>(entryEnd - end));
+        const auto found = states.find(entry.first);
+        const auto state = found != states.end() ? found->second : HtileFillState{};
+        if (entry.first < address) kept.push_back({entry.first, static_cast<std::size_t>(address - entry.first), state});
+        if (entryEnd > end) kept.push_back({end, static_cast<std::size_t>(entryEnd - end), state});
         return true;
     });
     if (overlapped == 0u) return;
-    for (const auto& [begin, size] : kept) cleared[begin] = std::max(cleared[begin], size);
+    for (const auto& part : kept) {
+        const auto beside = cleared.find(part.begin);
+        if (beside != cleared.end() && (part.state.pending || beside->second >= part.size)) continue;
+        cleared[part.begin] = part.size;
+        states[part.begin] = part.state;
+    }
     publishRegisteredHtileFills();
 }
 
@@ -7069,8 +7082,9 @@ bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::siz
 void CommitHtileFill(HtileFillNote& note) {
     if (note.serial != 0u) {
         std::lock_guard lock(surfacesMutex());
-        auto& states = htileFillStates();
-        if (const auto found = states.find(note.address); found != states.end() && found->second.serial == note.serial) found->second.pending = false;
+        for (auto& [address, state] : htileFillStates()) {
+            if (state.serial == note.serial) state.pending = false;
+        }
     }
     if (note.copyBytes != 0u) forgetCopiesInside(note.copyAddress, note.copyBytes, note.copiesBefore);
     forgetPendingFillSpan(note.spanId);
@@ -7085,16 +7099,18 @@ void DropHtileFill(HtileFillNote& note) noexcept {
     }
     {
         std::lock_guard lock(surfacesMutex());
+        auto& cleared = clearedHtiles();
         auto& states = htileFillStates();
-        if (const auto found = states.find(note.address); found != states.end() && found->second.serial == note.serial) {
-            if (note.previousBytes.has_value()) {
-                clearedHtiles()[note.address] = *note.previousBytes;
-                found->second = {note.previousSerial, note.previousPending};
-            } else {
-                clearedHtiles().erase(note.address);
-            }
-            publishRegisteredHtileFills();
+        const auto found = states.find(note.address);
+        const auto whole = cleared.find(note.address);
+        if (note.previousBytes.has_value() && found != states.end() && found->second.serial == note.serial && whole != cleared.end()) {
+            whole->second = whole->second < note.copyBytes ? std::min(*note.previousBytes, whole->second) : *note.previousBytes;
+            found->second = {note.previousSerial, note.previousPending};
         }
+        for (const auto& [address, state] : states) {
+            if (state.serial == note.serial) cleared.erase(address);
+        }
+        publishRegisteredHtileFills();
     }
     note = {};
 }
