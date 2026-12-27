@@ -86,6 +86,19 @@ def render_build(build):
     return ", ".join(parts) if parts else None
 
 
+def render_red_zone(run):
+    rz = run.get("redZone")
+    if not isinstance(rz, dict):
+        return None
+    leaves, unframed, missing_bounds = rz.get("leaves"), rz.get("unframed"), rz.get("imagesWithoutBounds")
+    if any(type(value) is not int or value < 0 for value in (leaves, unframed, missing_bounds)):
+        return None
+    summary = f"{unframed}/{leaves} unframed"
+    if missing_bounds:
+        summary += f", {count_text(missing_bounds, 'image')} without bounds"
+    return summary
+
+
 def render_frame_times(run):
     parts = []
     frame_ms = run.get("frameMs")
@@ -175,6 +188,9 @@ def render(report, recipe=None):
             lines.append(f"Frame times: {frame_times}")
     else:
         lines.append("Rendering: milestone data was not collected")
+    red_zone = render_red_zone(run)
+    if red_zone:
+        lines.append(f"Red-zone: {red_zone}")
 
     gpu = system.get("gpu")
     gpu_name = gpu.get("name") if isinstance(gpu, dict) else None
@@ -326,7 +342,17 @@ def triage_record(report):
         coverage = "partial"
     else:
         coverage = "complete"
-    return run_id, identity, (outcome, coverage, run["recovered"], run["incomplete"], functions)
+    rz = run.get("redZone")
+    red_zone = None
+    if isinstance(rz, dict):
+        red_zone = (
+            triage_count(rz.get("leaves"), "run.redZone.leaves"),
+            triage_count(rz.get("unframed"), "run.redZone.unframed"),
+            triage_count(rz.get("imagesWithoutBounds"), "run.redZone.imagesWithoutBounds"),
+        )
+    elif rz is not None:
+        raise ValueError("invalid report field 'run.redZone'")
+    return run_id, identity, (outcome, coverage, run["recovered"], run["incomplete"], functions, red_zone)
 
 
 def summarize_group(identity, records):
@@ -335,7 +361,7 @@ def summarize_group(identity, records):
     calls = Counter()
     runs_by_function = Counter()
     recovered = incomplete = 0
-    for outcome, status, was_recovered, was_incomplete, functions in records:
+    for outcome, status, was_recovered, was_incomplete, functions, _ in records:
         outcomes[outcome] += 1
         coverage[status] += 1
         if status == "complete" and not functions:
@@ -394,12 +420,26 @@ def triage(paths):
             continue
         seen[run_id] = (identity, record)
         groups[identity].append(record)
-    return {
+    result = {
         "format": "anyps5-run-triage", "version": 1,
         "input_reports": len(paths), "unique_runs": len(seen), "duplicate_reports": len(paths) - len(seen),
         "groups": [summarize_group(identity, groups[identity])
                    for identity in sorted(groups, key=lambda key: tuple(map(str, key)))],
     }
+    red_zone_gaps = []
+    for identity in sorted(groups, key=lambda key: tuple(map(str, key))):
+        gap_records = [record[5] for record in groups[identity] if record[5] is not None and (record[5][1] > 0 or record[5][2] > 0)]
+        if gap_records:
+            leaves, unframed, missing_bounds = max(gap_records, key=lambda item: (item[1], item[2], item[0]))
+            red_zone_gaps.append({
+                "title_id": identity[0], "content_version": identity[1],
+                "build_commit": identity[2],
+                "leaves": leaves, "unframed": unframed, "images_without_bounds": missing_bounds,
+                "runs": len(gap_records),
+            })
+    if red_zone_gaps:
+        result["red_zone_gaps"] = red_zone_gaps
+    return result
 
 
 def write_stdout(text):
