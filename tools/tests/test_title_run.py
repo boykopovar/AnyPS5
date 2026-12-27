@@ -1014,6 +1014,9 @@ class PreparationTests(unittest.TestCase):
             ('{"titleId":"PPSA00001","localizedParameters":[]}', "localizedParameters must be an object"),
             ('{"titleId":"PPSA00001","localizedParameters":{"defaultLanguage":[]}}', "defaultLanguage must be a string"),
             ('{"titleId":"PPSA00001","localizedParameters":{"en-US":null}}', "localized entry must be an object"),
+            ('{"titleId":"PPSA00001","defaultLanguage":null,"localizedParameters":{}}', "defaultLanguage must be a string"),
+            ('{"titleId":"PPSA00001","defaultLanguage":"fr-FR","localizedParameters":{"fr-FR":null,"en-US":{}}}',
+             "localized entry must be an object"),
             ('{"titleId":"PPSA00001","contentVersion":4}', "contentVersion must be a string"),
         )
         for text, message in cases:
@@ -1048,6 +1051,24 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(sorted(found), ["PPSA00001", "PPSA00002"])
         self.assertEqual(found["PPSA00001"]["version"], "01.000.110")
         self.assertEqual(found["PPSA00001"]["name"], "Light")
+
+    def test_discover_uses_runtime_language_fallbacks(self):
+        param = package(self.root / "pkg", "PPSA00001") / "sce_sys/param.json"
+        english = {"titleName": "English"}
+        french = {"titleName": "French"}
+        japanese = {"titleName": "Japanese"}
+        cases = (
+            ({"defaultLanguage": "fr-FR"}, {"en-US": english, "fr-FR": french}, "French"),
+            ({"defaultLanguage": "fr-FR"}, {"defaultLanguage": "ja-JP", "fr-FR": french, "ja-JP": japanese}, "Japanese"),
+            ({"defaultLanguage": "fr-FR"}, {"defaultLanguage": "es-ES", "fr-FR": french, "en-US": english}, "English"),
+            ({}, {"fr-FR": french}, "French"),
+            ({}, {"defaultLanguage": "es-ES", "ja-JP": japanese, "fr-FR": french}, "Japanese"),
+        )
+        for root, localized, expected in cases:
+            with self.subTest(root=root, localized=localized):
+                data = {"titleId": "PPSA00001", **root, "localizedParameters": localized}
+                param.write_text(json.dumps(data), encoding="utf-8")
+                self.assertEqual(title_run.discover([self.root])["PPSA00001"]["name"], expected)
 
     def test_overlapping_game_directories_find_each_package_once(self):
         games = self.root / "games"
