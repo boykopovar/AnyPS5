@@ -378,6 +378,34 @@ void testWaitConsoleArguments() {
         check(wait == storage.words.data() && std::equal(expected.begin(), expected.end(), wait), "DCB wait does not match the console's packet");
         check(storage.buffer.cursor_up == storage.words.data() + expected.size(), "DCB wait cursor advance mismatch");
     }
+    struct ConsoleWait { std::uint8_t size; std::uint8_t compareFunction; std::uintptr_t address; std::uint32_t pollCycles; std::uint32_t control; std::uint32_t addressLow; std::uint32_t poll; };
+    constexpr std::uint64_t reference = 0xa1a2a3a4a5a6a7a8ull;
+    constexpr std::uint64_t mask = 0xb1b2b3b4b5b6b7b8ull;
+    const std::array<ConsoleWait, 6> consoleWaits{{
+        {0, 3, 0x112233445564u, 0x100000u, 0x02000013u, 0x33445564u, 0xffffu},
+        {0, 3, 0x112233445564u, ~0u, 0x02000013u, 0x33445564u, 0xffffu},
+        {1, 3, 0x112233445560u, ~0u, 0x02000013u, 0x33445560u, 0xffffu},
+        {0, 7, 0x112233445564u, 0x1230u, 0x02000017u, 0x33445564u, 0x123u},
+        {1, 7, 0x112233445560u, 0x1230u, 0x02000017u, 0x33445560u, 0x123u},
+        {0, 3, 0x11223344556fu, 0x1230u, 0x02000013u, 0x3344556cu, 0x123u},
+    }};
+    for (const bool compute : {false, true}) {
+        const auto tagFlags = compute ? 0u : 4u;
+        for (const auto& item : consoleWaits) {
+            Storage storage;
+            const auto* wait = compute ? sceAgcAcbWaitRegMem(&storage.buffer, item.size, item.compareFunction, 1, pointer(item.address), reference, mask, item.pollCycles) : sceAgcDcbWaitRegMem(&storage.buffer, item.size, item.compareFunction, 0, 1, pointer(item.address), reference, mask, item.pollCycles);
+            const auto tagLow = static_cast<std::uint32_t>(item.address);
+            const std::vector<std::uint32_t> expected = item.size == 0
+                ? std::vector<std::uint32_t>{0xc0027900u | tagFlags, 0x342u, 0xc8011122u, tagLow, 0xc0053c00u, item.control, item.addressLow, 0x1122u, 0xa5a6a7a8u, 0xb5b6b7b8u, item.poll, 0xc0017900u | tagFlags, 0x342u, 0xc8000000u}
+                : std::vector<std::uint32_t>{0xc0027900u | tagFlags, 0x342u, 0xc8021122u, tagLow, 0xc0079300u, item.control, item.addressLow, 0x1122u, 0xa5a6a7a8u, 0xa1a2a3a4u, 0xb5b6b7b8u, 0xb1b2b3b4u, item.poll, 0xc0017900u | tagFlags, 0x342u, 0xc8000000u};
+            check(wait == storage.words.data() && std::equal(expected.begin(), expected.end(), wait), "wait arguments were not encoded as the console does");
+            check(storage.buffer.cursor_up == storage.words.data() + expected.size(), "console wait cursor advance mismatch");
+        }
+        expectFailure([&] {
+            Storage storage;
+            compute ? sceAgcAcbWaitRegMem(&storage.buffer, 0, 8, 1, pointer(0x1000u), 0, 0, 0) : sceAgcDcbWaitRegMem(&storage.buffer, 0, 8, 0, 1, pointer(0x1000u), 0, 0, 0);
+        });
+    }
     const auto rejects = [](const auto& build, const char* message) {
         Storage storage;
         storage.words.fill(0xdeadbeefu);
@@ -547,6 +575,20 @@ void testMarkerSpans() {
     expectFailure([] { sceAgcAcbPushMarker(nullptr, reinterpret_cast<const char*>(std::uintptr_t{0x10}), 0); });
     expectFailure([] { sceAgcDcbSetMarkerSpan(nullptr, "frame", 5, 0); });
     expectFailure([&] { sceAgcDcbPushMarkerSpan(&dcb.buffer, nullptr, 4, 0); });
+
+    const auto* unreadable = reinterpret_cast<const char*>(std::uintptr_t{0x10});
+    const auto dcbBefore = dcb.words;
+    const auto acbBefore = acb.words;
+    expectFailure([&] { sceAgcDcbPushMarker(&dcb.buffer, unreadable, 0); });
+    expectFailure([&] { sceAgcDcbSetMarker(&dcb.buffer, unreadable, 0); });
+    expectFailure([&] { sceAgcDcbPushMarkerSpan(&dcb.buffer, unreadable, 4, 0); });
+    expectFailure([&] { sceAgcDcbSetMarkerSpan(&dcb.buffer, unreadable, 4, 0); });
+    expectFailure([&] { sceAgcAcbPushMarker(&acb.buffer, unreadable, 0); });
+    expectFailure([&] { sceAgcAcbSetMarker(&acb.buffer, unreadable, 0); });
+    expectFailure([&] { sceAgcAcbPushMarkerSpan(&acb.buffer, unreadable, 4, 0); });
+    expectFailure([&] { sceAgcAcbSetMarkerSpan(&acb.buffer, unreadable, 4, 0); });
+    check(dcb.words == dcbBefore && dcb.buffer.cursor_up == dcb.words.data() + 12, "an unreadable DCB marker text changed the command buffer");
+    check(acb.words == acbBefore && acb.buffer.cursor_up == acb.words.data() + 12, "an unreadable ACB marker text changed the command buffer");
 }
 
 void testEndOfPipeAddressPatch() {
@@ -991,6 +1033,33 @@ void testUnregisteredFlipHandle() {
         check(refused([&](CommandBuffer& buffer) { return sceAgcAcbSetFlip(&buffer, arguments.handle, arguments.index, arguments.mode, arguments.argument); }), "compute flip accepted an unregistered video output");
         check(refused([&](CommandBuffer& buffer) { return sceAgcDcbWaitUntilSafeForRendering(&buffer, arguments.handle, static_cast<std::uint32_t>(arguments.index)); }), "graphics rendering wait accepted an unregistered video output");
         check(refused([&](CommandBuffer& buffer) { return sceAgcAcbWaitUntilSafeForRendering(&buffer, arguments.handle, static_cast<std::uint32_t>(arguments.index)); }), "compute rendering wait accepted an unregistered video output");
+    }
+}
+
+void testDisplayBufferIndexRange(bool registered) {
+    const auto writes = [](const auto& builder, std::int32_t index, const std::vector<std::uint32_t>& expected) {
+        Storage storage;
+        storage.words.fill(0xdeadbeefu);
+        const auto* packet = builder(&storage.buffer, index);
+        const bool untouched = std::all_of(storage.words.begin() + expected.size(), storage.words.end(), [](std::uint32_t word) { return word == 0xdeadbeefu; });
+        return packet == (expected.empty() ? nullptr : storage.words.data()) && std::equal(expected.begin(), expected.end(), storage.words.begin()) && untouched && storage.buffer.cursor_up == storage.words.data() + expected.size();
+    };
+    const auto checkBuilders = [&](const auto& flip, const auto& wait) {
+        for (const std::int32_t index : {-3, 16, 17, 0x22222222}) {
+            check(writes(flip, index, {}), "a flip to a display buffer index outside -2 to 15 was written");
+            check(writes(wait, index, {}), "a rendering wait for a display buffer index outside -2 to 15 was written");
+        }
+        for (const std::int32_t index : {-2, -1, 0, 15}) check(writes(flip, index, registered ? std::vector<std::uint32_t>{0xc004105cu, 1, static_cast<std::uint32_t>(index), 1, 0, 0} : std::vector<std::uint32_t>{}), "flip packet mismatch for a valid display buffer index");
+        for (const std::int32_t index : {0, 15}) check(writes(wait, index, registered ? std::vector<std::uint32_t>{0xc0021018u, 1, static_cast<std::uint32_t>(index), 0} : std::vector<std::uint32_t>{}), "rendering wait packet mismatch for a valid display buffer index");
+        for (const std::int32_t index : {-2, -1}) check(writes(wait, index, {0xc0021000u, 0, 0, 0}), "a rendering wait for a blank or black buffer is not empty");
+    };
+    checkBuilders([](CommandBuffer* buffer, std::int32_t index) { return sceAgcDcbSetFlip(buffer, 1, index, 1, 0); }, [](CommandBuffer* buffer, std::int32_t index) { return sceAgcDcbWaitUntilSafeForRendering(buffer, 1, static_cast<std::uint32_t>(index)); });
+    checkBuilders([](CommandBuffer* buffer, std::int32_t index) { return sceAgcAcbSetFlip(buffer, 1, index, 1, 0); }, [](CommandBuffer* buffer, std::int32_t index) { return sceAgcAcbWaitUntilSafeForRendering(buffer, 1, static_cast<std::uint32_t>(index)); });
+    for (const std::int32_t index : {-3, -1, 0, 16}) {
+        expectFailure([&] { sceAgcDcbSetFlip(nullptr, 1, index, 1, 0); });
+        expectFailure([&] { sceAgcAcbSetFlip(nullptr, 1, index, 1, 0); });
+        expectFailure([&] { sceAgcDcbWaitUntilSafeForRendering(nullptr, 1, static_cast<std::uint32_t>(index)); });
+        expectFailure([&] { sceAgcAcbWaitUntilSafeForRendering(nullptr, 1, static_cast<std::uint32_t>(index)); });
     }
 }
 
@@ -1861,8 +1930,10 @@ int main(int argc, char** argv) {
         testFlowPackets();
         testCondExecConsoleArguments();
         testFlip();
+        testDisplayBufferIndexRange(true);
         unregisterOutputs(output);
         testUnregisteredFlipHandle();
+        testDisplayBufferIndexRange(false);
         testRegisters();
         testIndirectRegisterPatches();
         testRegisterRange();
