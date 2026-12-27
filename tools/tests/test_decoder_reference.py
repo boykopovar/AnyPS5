@@ -1,6 +1,7 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import decoder_reference as tool
@@ -63,6 +64,18 @@ class DecoderReferenceTests(unittest.TestCase):
         self.assertIn(("SNop", (0xBF800000,), "s_nop 0", ""), entries)
         self.assertEqual({entry for entry in entries if entry[3]}, {entry for entry in tool.parse(HEADER) if entry[3]})
         self.assertEqual([entry[2].split(" ")[0] for entry in entries], sorted(entry[2].split(" ")[0] for entry in entries))
+        existing = tool.parse(HEADER)[0][2]
+        source = tool.SOURCE.search(HEADER).group(1)
+        self.assertEqual(tool.regenerate(HEADER, NAMES, source, FakeLlvm(words), [existing, existing]), HEADER)
+
+    def test_conflicting_annotations_name_both_entries_before_assembling(self):
+        text = ('Source = "old"\nLlvmReadings[] = {\n'
+                '    {Op::SNop, 1u, {0xbf800000u}, "s_nop 0", "ignored-one"},\n'
+                '    {Op::SNop, 1u, {0xbf800000u}, "s_nop 0", "ignored-two"},\n};\n')
+        run = mock.Mock()
+        with self.assertRaisesRegex(tool.TableError, "s_nop 0.*lines 3 and 4"):
+            tool.regenerate(text, {"SNop"}, "llvm", run)
+        run.assert_not_called()
 
     def test_text_that_llvm_misreads_is_refused(self):
         text = "v_fmaak_f32 v118, v115, v127, 0xc1"
