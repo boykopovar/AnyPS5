@@ -114,6 +114,27 @@ async function inspect(worker, count, warnings = [{ key: "warnModulesMissing" }]
   await setImmediate();
 }
 
+test("mixed file drops name only unsupported files and retain selection context", async t => {
+  const { get, workers } = await setup(t, "mixed-file-drop-diagnostics");
+  const files = ["game.ZIP", "notes.txt", "cover.png"].map(name => new File(["input"], name));
+  get("drop").classList = { remove() {} };
+  get("drop").ondrop({ preventDefault() {}, dataTransfer: { files } });
+  await setImmediate();
+
+  assert.equal(workers.length, 0);
+  assert.equal(get("error").children[0].textContent,
+    translate("en", "unsupportedBatchInputs", { names: "notes.txt, cover.png" }));
+  const report = get("error").children[1].children[1].textContent;
+  assert.match(report, /game\.ZIP, notes\.txt, cover\.png/u);
+
+  get("file").files = [new File(["zip"], "valid.zip"), new File(["zip"], "other.ZIP")];
+  get("file").onchange();
+  await setImmediate();
+  assert.equal(workers.length, 1);
+  assert.deepEqual(workers[0].messages.map(message => message.type), ["inspect"]);
+  assert.equal(get("error").hidden, true);
+});
+
 test("collapsed advanced options identify a selected patch until input changes", async t => {
   const { get, workers } = await setup(t, "advanced-patch");
   await selected(get, workers, "app.zip");
