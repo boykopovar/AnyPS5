@@ -232,6 +232,28 @@ class CheckMainSyncHistoryTests(CheckMainSyncFixture):
         self.check_squash_merge(True)
 
 
+    def test_squash_numbers_must_end_the_subject_and_touch_shared_paths(self):
+        self.branch("feature")
+        self.repo.write("shared.txt", "zero\none\ntwo\nthree\n")
+        self.repo.commit("feature edit")
+        self.repo.git("checkout", "-q", "main")
+        self.repo.write("shared.txt", "one\ntwo\nthree\nfour\n")
+        self.repo.commit("fix(test): reference (#13) without merging it")
+        self.assertEqual(check_main_sync.report(self.repo.path, "main", "feature")["pulls"], {})
+        self.repo.write("shared.txt", "one\ntwo\nthree\nfour\nfive\n")
+        self.repo.commit("fix(test): mention (#13) but merge (#4242)")
+        squash_revision = check_main_sync.git(self.repo.path, "rev-parse", "--short", "main").stdout.strip()
+        self.repo.write("shared.txt", "one\ntwo\nthree\nfour\nfive\nsix\n")
+        self.repo.commit('fix(test): revert "Merge pull request #13 from team/old" (#4243)')
+        quoted_revision = check_main_sync.git(self.repo.path, "rev-parse", "--short", "main").stdout.strip()
+        self.repo.write("other.txt", "unrelated\n")
+        self.repo.commit("fix(test): an unrelated pull request (#9000)")
+        self.assertEqual(
+            check_main_sync.report(self.repo.path, "main", "feature")["pulls"],
+            {4242: squash_revision, 4243: quoted_revision},
+        )
+
+
     def test_criss_cross_histories_mark_shared_paths_ambiguous_in_both_directions(self):
         self.branch("left")
         self.repo.write("left.txt", "left\n")
@@ -269,28 +291,6 @@ class CheckMainSyncHistoryTests(CheckMainSyncFixture):
         strict = run_tool(self.repo.path, "--base", "left-merge", "--head", "right-merge", "--strict")
         self.assertEqual(strict.returncode, 1, strict.stderr)
         self.assertIn("merge: clean", strict.stdout)
-
-
-    def test_squash_numbers_must_end_the_subject_and_touch_shared_paths(self):
-        self.branch("feature")
-        self.repo.write("shared.txt", "zero\none\ntwo\nthree\n")
-        self.repo.commit("feature edit")
-        self.repo.git("checkout", "-q", "main")
-        self.repo.write("shared.txt", "one\ntwo\nthree\nfour\n")
-        self.repo.commit("fix(test): reference (#13) without merging it")
-        self.assertEqual(check_main_sync.report(self.repo.path, "main", "feature")["pulls"], {})
-        self.repo.write("shared.txt", "one\ntwo\nthree\nfour\nfive\n")
-        self.repo.commit("fix(test): mention (#13) but merge (#4242)")
-        squash_revision = check_main_sync.git(self.repo.path, "rev-parse", "--short", "main").stdout.strip()
-        self.repo.write("shared.txt", "one\ntwo\nthree\nfour\nfive\nsix\n")
-        self.repo.commit('fix(test): revert "Merge pull request #13 from team/old" (#4243)')
-        quoted_revision = check_main_sync.git(self.repo.path, "rev-parse", "--short", "main").stdout.strip()
-        self.repo.write("other.txt", "unrelated\n")
-        self.repo.commit("fix(test): an unrelated pull request (#9000)")
-        self.assertEqual(
-            check_main_sync.report(self.repo.path, "main", "feature")["pulls"],
-            {4242: squash_revision, 4243: quoted_revision},
-        )
 
 
 
