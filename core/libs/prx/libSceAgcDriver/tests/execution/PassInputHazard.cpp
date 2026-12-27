@@ -48,6 +48,7 @@ alignas(4096) std::array<float, Width * Height * 2> SecondDepth{};
 
 alignas(256) constexpr std::array<std::uint32_t, 4> CoverCode{0x7e0002f2, 0xf800180f, 0x00000000, 0xbf810000};
 alignas(256) constexpr std::array<std::uint32_t, 8> StoreTailCode{0x7e0a0280, 0x7e0c0284, 0xe0701000, 0x80010506, 0x7e0e02f2, 0xf800180f, 0x07070707, 0xbf810000};
+alignas(256) constexpr std::array<std::uint32_t, 10> LoadBesideTailCode{0xe0200000, 0x80000500, 0xbf8c0000, 0x7e0c0284, 0xe0701000, 0x80010506, 0x7e0e02f2, 0xf800180f, 0x07070707, 0xbf810000};
 alignas(256) constexpr std::array<std::uint32_t, 8> StoreCode{0x7e0a0280, 0x7e0c0280, 0xe0702000, 0x80010506, 0x7e0e02f2, 0xf800180f, 0x07070707, 0xbf810000};
 
 struct Block {
@@ -118,7 +119,7 @@ struct Program {
     std::uint32_t vertexPush = 0;
 };
 
-Program Compile(AgcDriver::VulkanDevice& device, const void* vertices, std::span<const std::uint32_t> pixelCode, const void* stored, std::uint32_t rawBytes = 0u) {
+Program Compile(AgcDriver::VulkanDevice& device, const void* vertices, std::span<const std::uint32_t> pixelCode, const void* stored, std::uint32_t rawBytes = 0u, const void* loaded = nullptr) {
     const auto target = device.Target();
     Program program;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -147,6 +148,11 @@ Program Compile(AgcDriver::VulkanDevice& device, const void* vertices, std::span
         auto storeBuffer = BufferDescriptor(stored, rawBytes == 0u ? 4u : 0u, rawBytes == 0u ? 1u : rawBytes);
         if (rawBytes != 0u) storeBuffer[3] = 0x21016facu;
         std::copy(storeBuffer.begin(), storeBuffer.end(), pixelUserData.begin() + 4);
+    }
+    if (loaded != nullptr) {
+        auto loadBuffer = BufferDescriptor(loaded, 0u, 3u);
+        loadBuffer[3] = 0x21016facu;
+        std::copy(loadBuffer.begin(), loadBuffer.end(), pixelUserData.begin());
     }
     const std::array<ShaderRecompiler::MemoryRegion, 1> pixelMemory{{{reinterpret_cast<std::uintptr_t>(pixelCode.data()), std::as_bytes(pixelCode)}}};
     ShaderRecompiler::RecompileRequest fragment{
@@ -261,6 +267,9 @@ int main() {
             Require(!ReaderFenced(inputs.Address() + 8u, 4u), "pass input hazard: a read behind the last DWORD of a buffer that an open pass stores to took a barrier");
             Draw(*device, tail, written, nullptr, nullptr);
             Require(!StoreOnlyFenced(inputs.Address(), 8u), "pass input hazard: a pass that only stores to a buffer that ends inside a DWORD, after another one that does, took a barrier");
+            const auto beside = Compile(*device, Triangles().data(), LoadBesideTailCode, inputs.data, 5u, inputs.data + 5);
+            Draw(*device, beside, written, nullptr, nullptr);
+            Require(StoreOnlyFenced(inputs.Address(), 8u), "pass input hazard: a pass that only stores to a DWORD took no barrier after one that reads its last 3 bytes and stores the first one");
             device->WaitIdle();
         }
         std::puts("pass input hazard tests passed");

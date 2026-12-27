@@ -4064,7 +4064,9 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
             if (!item.writeOnly || item.size == 0) continue;
             const auto begin = item.address;
             const auto end = item.address + item.size;
-            const bool shared = std::any_of(allocations.begin(), allocations.end(), [&](const Allocation& other) { return !other.writeOnly && other.size != 0 && other.address < end && begin < other.address + other.size; });
+            const auto firstDword = begin & ~std::uint64_t{3};
+            const auto lastDword = (end + 3u) & ~std::uint64_t{3};
+            const bool shared = std::any_of(allocations.begin(), allocations.end(), [&](const Allocation& other) { return !other.writeOnly && other.size != 0 && other.address < lastDword && firstDword < other.address + other.size; });
             if (!shared) writeOnlyRanges.emplace_back(begin, end);
         }
         timing.descriptorsMs = phase(BuildPhase::Descriptors);
