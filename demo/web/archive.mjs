@@ -316,8 +316,9 @@ export class Archive {
     if (!this.modules.length && !moduleDirs.some(present)) warnings.push({ key: "warnModulesMissing" });
     if (selfModules.length > 0) warnings.push({ key: "warnSelfModuleSkipped", values: { names: selfModules.join(", ") } });
     this.totalBytes = total;
+    const retainedBytes = this.files.reduce((sum, item) => safeSize(sum + safeSize(item.entry.uncompressedSize, locale), locale), 0);
     const pendingModules = confirmed.length !== this.modules.length;
-    return { pendingSelf: this.executable.self || pendingModules, pendingModules, name: this.executable.name, files: files.length, entryCount: this.files.length, modules: confirmed.length, totalBytes: total, selectedBytes: this.selectedBytes, windowsSelectedBytes: this.windowsSelectedBytes, windowsIconTooLarge: (this.icon?.entry.uncompressedSize ?? 0) > ICON_LIMIT, root: prefix, warnings };
+    return { pendingSelf: this.executable.self || pendingModules, pendingModules, name: this.executable.name, files: files.length, retainedEntryCount: this.files.length, entryCount: this.files.length, modules: confirmed.length, totalBytes: total, retainedBytes, selectedBytes: this.selectedBytes, windowsSelectedBytes: this.windowsSelectedBytes, windowsIconTooLarge: (this.icon?.entry.uncompressedSize ?? 0) > ICON_LIMIT, root: prefix, warnings };
   }
 
   selectedBytesForTarget(target) {
