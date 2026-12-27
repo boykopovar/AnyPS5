@@ -331,6 +331,18 @@ class DiffTests(unittest.TestCase):
         self.assertIn("FAIL", missing.stderr)
 
 
+    def test_absent_stdout_still_checks_both_captures(self):
+        from unittest.mock import patch
+
+        a = write_trace(self.tmp.name, "a.json.gz", events(10000))
+        b = write_trace(self.tmp.name, "b.json.gz", events(12000))
+        with patch.object(sys, "stdout", None):
+            self.assertEqual(trace_diff.main([str(a), str(b)]), 0)
+            self.assertEqual(trace_diff.main([str(a), str(b), "--json"]), 0)
+            with self.assertRaises(FileNotFoundError):
+                trace_diff.main([str(a), str(b) + ".missing"])
+
+
     def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
         a = write_trace(self.tmp.name, "a.json.gz", events(10000))
         b = write_trace(self.tmp.name, "b.json.gz", events(12000))
