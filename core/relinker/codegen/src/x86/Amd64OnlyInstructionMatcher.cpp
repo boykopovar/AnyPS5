@@ -28,6 +28,8 @@
 #include <codegen/x86/Avx2TwinLowering.hpp>
 #include <codegen/x86/LaneSplitLowering.hpp>
 #include <codegen/x86/FmaLowering.hpp>
+#include <codegen/x86/VariableShiftLowering.hpp>
+#include <codegen/x86/GatherLowering.hpp>
 #include <codegen/x86/PermuteLowering.hpp>
 #include <codegen/x86/WidenBroadcastLowering.hpp>
 #include <codegen/x86/F16cLowering.hpp>
@@ -345,7 +347,7 @@ Amd64OnlyMatch Amd64OnlyInstructionMatcher::_matchSse4a(const DecodedInstruction
             return Amd64OnlyMatch{entry.Name, instr.Length, Amd64OnlyLowering::InPlace, std::move(*inPlace), {}, 0};
     }
     const auto& name = operands.RegisterForm ? registerFormEntry.Name : entry.Name;
-    return _trampoline(name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { _lowering.EmitOutOfLine(body, operands); }));
+    return _trampoline(name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { _lowering.EmitOutOfLine(body, operands); }), false, true);
 }
 
 Amd64OnlyMatch Amd64OnlyInstructionMatcher::_matchSha256(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing) const {
@@ -366,7 +368,7 @@ Amd64OnlyMatch Amd64OnlyInstructionMatcher::_matchClzero(const DecodedInstructio
 Amd64OnlyMatch Amd64OnlyInstructionMatcher::_matchRdpru(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing) const {
     if (!_validWait(instr))
         return _unsupported(kRdpru, instr.Length);
-    return _trampoline(kRdpru.Name, instr.Length, _outOfLine(instr.Length, trailing, [](StubBodyBuilder& body) { _emitRdpru(body); }));
+    return _trampoline(kRdpru.Name, instr.Length, _outOfLine(instr.Length, trailing, [](StubBodyBuilder& body) { _emitRdpru(body); }), false, true);
 }
 
 Amd64OnlyMatch Amd64OnlyInstructionMatcher::_matchMcommit(const DecodedInstruction& instr) const {
@@ -429,6 +431,14 @@ const char* Amd64OnlyInstructionMatcher::_emitOutOfLine(StubBodyBuilder& body, c
     if (const auto widen = _target == Amd64OnlyTarget::Avx ? DecodeWidenBroadcast(instr.Data, instr.Length) : std::nullopt) {
         EmitWidenBroadcast(body, *widen);
         return widen->Name;
+    }
+    if (const auto shift = _target == Amd64OnlyTarget::Avx ? DecodeVariableShift(instr.Data, instr.Length) : std::nullopt) {
+        EmitVariableShift(body, *shift);
+        return shift->Name;
+    }
+    if (const auto gather = _target == Amd64OnlyTarget::Avx ? DecodeGather(instr.Data, instr.Length) : std::nullopt) {
+        EmitGather(body, *gather);
+        return gather->Name;
     }
     if (const auto f16c = _target == Amd64OnlyTarget::Avx ? DecodeF16c(instr.Data, instr.Length) : std::nullopt) {
         EmitF16c(body, *f16c);
@@ -743,6 +753,10 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::Match(
                 return _trampoline(widen->Name, length, _outOfLine(length, trailing, [&](StubBodyBuilder& body) { EmitWidenBroadcast(body, *widen); }), false, true);
             if (const auto f16c = DecodeF16c(data, length))
                 return _trampoline(f16c->Name, length, _outOfLine(length, trailing, [&](StubBodyBuilder& body) { EmitF16c(body, *f16c); }), false, true);
+            if (const auto shift = DecodeVariableShift(data, length))
+                return _trampoline(shift->Name, length, _outOfLine(length, trailing, [&](StubBodyBuilder& body) { EmitVariableShift(body, *shift); }), false, true);
+            if (const auto gather = DecodeGather(data, length))
+                return _trampoline(gather->Name, length, _outOfLine(length, trailing, [&](StubBodyBuilder& body) { EmitGather(body, *gather); }), false, true);
         }
     }
 

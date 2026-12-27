@@ -1,4 +1,6 @@
 #include "ControlFlow/RequestSerializer.hpp"
+#include "PipelineSpecialization.hpp"
+#include <array>
 #include <bit>
 #include <stdexcept>
 
@@ -245,7 +247,7 @@ ConservativeZExport readConservativeZExport(Reader& reader) {
 
 ColorExportPacking readColorExportPacking(Reader& reader) {
     const auto value = reader.ReadU8();
-    if (value > static_cast<std::uint8_t>(ColorExportPacking::Sint)) {
+    if (value > static_cast<std::uint8_t>(LastColorExportPacking)) {
         throw std::runtime_error("RequestSerializer: invalid ColorExportPacking value");
     }
     return static_cast<ColorExportPacking>(value);
@@ -603,6 +605,11 @@ MeshTargetLimits readMeshTargetLimits(Reader& reader) {
     return limits;
 }
 
+std::array<std::uint32_t*, 24> descriptorLimitFields(DescriptorTargetLimits& limits) {
+    return {&limits.stageResources, &limits.stageStorageBuffers, &limits.stageSampledImages, &limits.stageStorageImages, &limits.stageSamplers, &limits.setStorageBuffers, &limits.setSampledImages, &limits.setStorageImages, &limits.setSamplers, &limits.imageTable, &limits.storageTable, &limits.samplerTable,
+            &limits.heapSamplers, &limits.heapSampledImages, &limits.heapStorageImages, &limits.afterBindStageResources, &limits.afterBindStageStorageBuffers, &limits.afterBindStageSampledImages, &limits.afterBindStageStorageImages, &limits.afterBindStageSamplers, &limits.afterBindSetStorageBuffers, &limits.afterBindSetSampledImages, &limits.afterBindSetStorageImages, &limits.afterBindSetSamplers};
+}
+
 void writeTessellationTargetLimits(Writer& writer, const TessellationTargetLimits& limits) {
     writer.WriteU32(limits.maxPatchSize);
     writer.WriteU32(limits.maxControlPerVertexInputComponents);
@@ -927,8 +934,17 @@ GraphicsCompileContext readGraphicsCompileContext(Reader& reader, DeserializedGr
 std::string RequestSerializer::Serialize(const RecompileRequest& request) const {
     std::string buffer;
     Writer writer(buffer);
+    const bool descriptorLimits = request.target.descriptorLimits.has_value() && PipelineSpecialization::RuntimeDescriptorFields(true);
     writer.WriteU32(0x41505335u);
-    writer.WriteU32(71u);
+    const bool extended = !request.context.splitState.empty();
+    const bool heapOptions = request.target.bindlessImages || !request.target.bindlessFragmentSubgroups;
+    const bool gcnOption = request.gcnGuestShaders.has_value();
+    const bool sharedInt64Atomics = request.target.sharedInt64Atomics;
+    const bool coupledDenorms = request.target.coupledF16F64Denorms;
+    const bool lifted = !request.context.liftedOffsets.empty();
+    const bool tessellated = request.graphics.has_value() && request.graphics->tessellation.has_value();
+    const bool numberedForm = tessellated || extended || lifted || sharedInt64Atomics || coupledDenorms;
+    writer.WriteU32(tessellated ? OnChipTessellationRequestVersion : lifted ? LiftedOffsetsRequestVersion : extended ? 95u : coupledDenorms ? CoupledDenormsRequestVersion : sharedInt64Atomics ? SharedInt64AtomicsRequestVersion : descriptorLimits ? DescriptorLimitsRequestVersion : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -996,10 +1012,32 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.float16HostNans);
     writer.WriteBool(request.target.meshInlineFunctions);
     writer.WriteBool(request.target.splitWaveGroups);
-    writer.WriteU8(request.gcnGuestShaders.has_value() ? (*request.gcnGuestShaders ? 2u : 1u) : 0u);
-    if (request.graphics && request.graphics->tessellation) writer.WriteBool(request.graphics->tessellation->onChip);
+    if (numberedForm || descriptorLimits || gcnOption) writer.WriteU8(!gcnOption ? 0u : *request.gcnGuestShaders ? 2u : 1u);
+    if (numberedForm || descriptorLimits || heapOptions) {
+        writer.WriteBool(request.target.bindlessImages);
+        writer.WriteBool(request.target.bindlessFragmentSubgroups);
+    }
+    if (numberedForm) writer.WriteBool(descriptorLimits);
+    if (descriptorLimits) {
+        auto limits = *request.target.descriptorLimits;
+        for (const auto* field : descriptorLimitFields(limits)) writer.WriteU32(*field);
+        writer.WriteU64(limits.missingPlaceholderHeaps);
+    }
+    if (numberedForm) writer.WriteBool(sharedInt64Atomics);
+    if (tessellated || extended || lifted || coupledDenorms) writer.WriteBool(coupledDenorms);
+    if (tessellated || lifted) writer.WriteU32Span(request.context.liftedOffsets);
+    if (tessellated) writer.WriteBool(request.graphics->tessellation->onChip);
     if (request.graphics.has_value() && request.graphics->emulateBarycentrics) writer.WriteBool(true);
     return base64Encode(buffer);
+}
+
+std::uint32_t RequestSerializer::Version(std::string_view text) {
+    constexpr std::size_t HeaderCharacters = 12u;
+    if (text.size() < HeaderCharacters) throw std::runtime_error("RequestSerializer: truncated data");
+    const std::string decoded = base64Decode(text.substr(0, HeaderCharacters));
+    Reader reader(decoded);
+    if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
+    return reader.ReadU32();
 }
 
 DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const {
@@ -1007,7 +1045,9 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || version > 71u || version == 50u || (version >= 58u && version <= 61u) || version == 70u) throw std::runtime_error("unsupported recompile request serialization version");
+    const bool tessellatedForm = version == OnChipTessellationRequestVersion;
+    const bool numberedForm = tessellatedForm || version == SharedInt64AtomicsRequestVersion || version == CoupledDenormsRequestVersion || version == 95u || version == LiftedOffsetsRequestVersion;
+    if (version < 1u || (version > 69u && version != 74u && version != 82u && version != DescriptorLimitsRequestVersion && !numberedForm) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);
@@ -1085,6 +1125,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     if (version >= 62u) result.request.target.spannedAnySubgroup = reader.ReadBool();
     if (version >= 64u) {
         result.splitState = reader.ReadU32Vector();
+        if (!tessellatedForm && version != 95u && version != LiftedOffsetsRequestVersion && result.splitState.size() >= 4u) result.splitState.insert(result.splitState.begin() + 4, 2u, 0u);
         result.request.context.splitState = result.splitState;
     }
     if (version >= 65u) result.request.target.windowSelects = reader.ReadBool();
@@ -1102,12 +1143,35 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.target.meshInlineFunctions = reader.ReadBool();
     }
     if (version >= 68u) result.request.target.splitWaveGroups = reader.ReadBool();
-    if (version >= 69u) {
+    if (version == 69u || version == 82u || version == DescriptorLimitsRequestVersion || numberedForm) {
         const auto gcnGuestShaders = reader.ReadU8();
         if (gcnGuestShaders > 2u) throw std::runtime_error("RequestSerializer: invalid gcnGuestShaders value");
         if (gcnGuestShaders != 0u) result.request.gcnGuestShaders = gcnGuestShaders == 2u;
     }
-    if (version >= 71u && result.request.graphics && result.request.graphics->tessellation) result.request.graphics->tessellation->onChip = reader.ReadBool();
+    if (version == 74u || version == 82u || version == DescriptorLimitsRequestVersion || numberedForm) {
+        result.request.target.bindlessImages = reader.ReadBool();
+        result.request.target.bindlessFragmentSubgroups = reader.ReadBool();
+    }
+    if (version == DescriptorLimitsRequestVersion || (numberedForm && reader.ReadBool())) {
+        DescriptorTargetLimits limits;
+        for (auto* field : descriptorLimitFields(limits)) *field = reader.ReadU32();
+        limits.missingPlaceholderHeaps = reader.ReadU64();
+        result.request.target.descriptorLimits = limits;
+    }
+    if (numberedForm) result.request.target.sharedInt64Atomics = reader.ReadBool();
+    if (tessellatedForm || version == 95u || version == LiftedOffsetsRequestVersion) result.request.target.coupledF16F64Denorms = reader.ReadBool();
+    if (version == CoupledDenormsRequestVersion) {
+        if (!reader.ReadBool()) throw std::runtime_error("RequestSerializer: a written coupled denormals flag is clear");
+        result.request.target.coupledF16F64Denorms = true;
+    }
+    if (tessellatedForm || version == LiftedOffsetsRequestVersion) {
+        result.liftedOffsets = reader.ReadU32Vector();
+        result.request.context.liftedOffsets = result.liftedOffsets;
+    }
+    if (tessellatedForm) {
+        if (!result.request.graphics.has_value() || !result.request.graphics->tessellation.has_value()) throw std::runtime_error("RequestSerializer: a tessellated request has no tessellation configuration");
+        result.request.graphics->tessellation->onChip = reader.ReadBool();
+    }
     if (version >= 63u && reader.Remaining() != 0u) {
         if (!reader.ReadBool()) throw std::runtime_error("RequestSerializer: a written emulated barycentrics flag is clear");
         if (!result.request.graphics.has_value()) throw std::runtime_error("RequestSerializer: emulated barycentrics without a graphics context");

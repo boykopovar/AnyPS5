@@ -211,7 +211,7 @@ void APS5_VABI RecordCxaValue4(void* context) {
 void APS5_VABI RegisterNestedCxaDestructor(void* context) {
     auto* trace = static_cast<CxaFinalizeTrace*>(context);
     trace->calls.push_back(10);
-    Require(__cxa_atexit_nid_postfix(RecordCxaValue4, trace, trace->handleA) == 0, "__cxa_atexit registers nested destructor");
+    Require(__cxa_atexit_nid_no_patch(RecordCxaValue4, trace, trace->handleA) == 0, "__cxa_atexit registers nested destructor");
 }
 
 void CheckCxaFinalize() {
@@ -228,9 +228,9 @@ void CheckCxaFinalize() {
     __cxa_finalize_nid_postfix(nullptr);
     __cxa_finalize_nid_postfix(handleUnknown);
 
-    Require(__cxa_atexit_nid_postfix(RecordCxaValue1, &trace, handleA) == 0, "__cxa_atexit registers first handleA destructor");
-    Require(__cxa_atexit_nid_postfix(RecordCxaValue2, &trace, handleB) == 0, "__cxa_atexit registers handleB destructor");
-    Require(__cxa_atexit_nid_postfix(RecordCxaValue3, &trace, handleA) == 0, "__cxa_atexit registers second handleA destructor");
+    Require(__cxa_atexit_nid_no_patch(RecordCxaValue1, &trace, handleA) == 0, "__cxa_atexit registers first handleA destructor");
+    Require(__cxa_atexit_nid_no_patch(RecordCxaValue2, &trace, handleB) == 0, "__cxa_atexit registers handleB destructor");
+    Require(__cxa_atexit_nid_no_patch(RecordCxaValue3, &trace, handleA) == 0, "__cxa_atexit registers second handleA destructor");
 
     __cxa_finalize_nid_postfix(handleUnknown);
     Require(trace.calls.empty(), "__cxa_finalize ignores unregistered handle");
@@ -246,14 +246,14 @@ void CheckCxaFinalize() {
     Require(trace.calls == std::vector<int>({2}), "__cxa_finalize runs remaining handleB destructor");
 
     trace.calls.clear();
-    Require(__cxa_atexit_nid_postfix(RecordCxaValue1, &trace, handleA) == 0, "__cxa_atexit registers handleA destructor before nested test");
-    Require(__cxa_atexit_nid_postfix(RegisterNestedCxaDestructor, &trace, handleA) == 0, "__cxa_atexit registers nested-spawning handleA destructor");
+    Require(__cxa_atexit_nid_no_patch(RecordCxaValue1, &trace, handleA) == 0, "__cxa_atexit registers handleA destructor before nested test");
+    Require(__cxa_atexit_nid_no_patch(RegisterNestedCxaDestructor, &trace, handleA) == 0, "__cxa_atexit registers nested-spawning handleA destructor");
     __cxa_finalize_nid_postfix(handleA);
     Require(trace.calls == std::vector<int>({10, 4, 1}), "__cxa_finalize drains destructors registered during finalization");
 
     trace.calls.clear();
-    Require(__cxa_atexit_nid_postfix(RecordCxaValue1, &trace, handleA) == 0, "__cxa_atexit registers handleA destructor for null finalize");
-    Require(__cxa_atexit_nid_postfix(RecordCxaValue2, &trace, handleB) == 0, "__cxa_atexit registers handleB destructor for null finalize");
+    Require(__cxa_atexit_nid_no_patch(RecordCxaValue1, &trace, handleA) == 0, "__cxa_atexit registers handleA destructor for null finalize");
+    Require(__cxa_atexit_nid_no_patch(RecordCxaValue2, &trace, handleB) == 0, "__cxa_atexit registers handleB destructor for null finalize");
     __cxa_finalize_nid_postfix(nullptr);
     Require(trace.calls == std::vector<int>({2, 1}), "__cxa_finalize(nullptr) runs all remaining destructors in LIFO order");
 

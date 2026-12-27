@@ -166,12 +166,19 @@ def render(title, sections, order, preamble=()):
     return "\n".join(out)
 
 
+def read_text(path, encoding="utf-8-sig"):
+    try:
+        return path.read_text(encoding=encoding)
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{path}: {error}") from error
+
+
 def read_debt(root, name):
     path = root / debt_file(name)
     sections = {}
     if path.exists():
         section = None
-        for kind, item_section, text in parse(path.read_text(encoding="utf-8-sig")):
+        for kind, item_section, text in parse(read_text(path)):
             if kind == "heading" and item_section and text.startswith("### "):
                 section = item_section
                 sections.setdefault(section, [])
@@ -184,7 +191,7 @@ def read_preamble(root, name):
     path = root / debt_file(name)
     lines = []
     if path.exists():
-        for kind, item_section, text in parse(path.read_text(encoding="utf-8-sig")):
+        for kind, item_section, text in parse(read_text(path)):
             if item_section is not None:
                 break
             if kind == "heading" and text.startswith("# ") and not text.startswith("## "):
@@ -242,21 +249,25 @@ def index_note():
 
 
 def command_split(root):
-    text = (root / INDEX).read_text(encoding="utf-8-sig")
+    text = read_text(root / INDEX)
     index, files, order = split(text)
     if not files:
         sys.exit(f"{INDEX} has no entries to move")
     above = [item for kind, section, item in parse(text) if section is None and kind == "entry"]
     if above:
         sys.exit(f"{INDEX}: an entry is above the first ### section, so there is no section to file it under: {above[0].splitlines()[0][:100]}")
+    plans = {}
     for name, sections in files.items():
         existing = read_debt(root, name)
         for section, entries in sections.items():
             existing.setdefault(section, []).extend(entries)
-        write_debt(root, name, existing, order, read_preamble(root, name))
+        plans[name] = (existing, read_preamble(root, name))
     if index_note() not in index:
         index.insert(1, index_note())
-    write_lf(root / INDEX, render_index(index))
+    new_index = render_index(index)
+    for name, (existing, preamble) in plans.items():
+        write_debt(root, name, existing, order, preamble)
+    write_lf(root / INDEX, new_index)
     write_stdout("\n".join(sorted(debt_file(name) for name in files)) + "\n")
 
 
@@ -411,7 +422,10 @@ def main(argv=None):
         parser.error(f"not a git repository: {error}")
     except OSError as error:
         parser.error(f"cannot run git: {error}")
-    command_split(root) if args.command == "split" else command_resolve(root)
+    try:
+        command_split(root) if args.command == "split" else command_resolve(root)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
 
 
 if __name__ == "__main__":

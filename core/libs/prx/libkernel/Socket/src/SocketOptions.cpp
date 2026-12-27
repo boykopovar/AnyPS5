@@ -15,9 +15,11 @@
 #include "prx/libkernel/Socket/include/SocketError.hpp"
 #include "prx/libkernel/Socket/include/SocketOptions.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 
 namespace GuestSockets {
 namespace {
@@ -185,9 +187,15 @@ int ReadLinger(LingerValue& guest, const void* value, std::uint32_t length) {
 }
 
 int Copy(void* output, std::uint32_t* length, const void* value, std::uint32_t size) {
-    const std::uint32_t count = output ? std::min(*length, size) : 0;
-    if (count != 0 && !GuestCopyOut_nid_no_patch(output, value, count)) return ErrorFault;
+    std::uint32_t capacity = 0;
+    if (!GuestCopyIn_nid_no_patch(&capacity, length, sizeof(capacity))) return ErrorFault;
+    const std::uint32_t count = output ? std::min(capacity, size) : 0;
+    const GuestArena::HostWrite lengthWrite(length, sizeof(count));
+    const GuestArena::HostWrite valueWrite(count == 0 ? nullptr : output, count);
+    if (!lengthWrite.Open() || !valueWrite.Open() || !GuestWritable_nid_no_patch(length, sizeof(count)) ||
+        !GuestWritable_nid_no_patch(output, count)) return ErrorFault;
     if (!GuestCopyOut_nid_no_patch(length, &count, sizeof(count))) return ErrorFault;
+    if (count != 0 && !GuestCopyOut_nid_no_patch(output, value, count)) return ErrorFault;
     return 0;
 }
 
@@ -380,6 +388,8 @@ int GetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int fa
 #ifdef _WIN32
         if (pending != 0 && pending == state.reportedError) pending = 0;
         else if (pending != 0) state.reportedError = pending;
+#else
+        if (pending == 0) pending = std::exchange(state.keptError, 0);
 #endif
         number = pending == 0 ? 0 : GuestErrorFromHost(pending);
     } else if (option == GuestSendBuffer || option == GuestReceiveBuffer || option == GuestSendLowWater || option == GuestReceiveLowWater) {
@@ -636,6 +646,14 @@ extern "C" int GuestSocketSetIpLevelOption_nid_no_patch(std::uintptr_t native, G
 
 extern "C" int GuestSocketGetIpLevelOption_nid_no_patch(GuestSockets::SocketOptionState* state, bool ipv4, bool datagram, int option, void* value, std::uint32_t* length) {
     return GuestSockets::GetIpLevelOption(*state, ipv4, datagram, option, value, length);
+}
+
+extern "C" int GuestSocketSetSocketLevelOption_nid_no_patch(std::uintptr_t native, GuestSockets::SocketOptionState* state, int family, int type, int option, const void* value, std::uint32_t length) {
+    return GuestSockets::SetSocketLevelOption(native, *state, family, type, option, value, length);
+}
+
+extern "C" int GuestSocketGetSocketLevelOption_nid_no_patch(std::uintptr_t native, GuestSockets::SocketOptionState* state, int family, int type, int option, void* value, std::uint32_t* length) {
+    return GuestSockets::GetSocketLevelOption(native, *state, family, type, option, value, length);
 }
 
 extern "C" int GuestSocketSetLinger_nid_no_patch(std::uintptr_t native, const void* value, std::uint32_t length) {
