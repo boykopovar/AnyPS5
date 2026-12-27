@@ -430,6 +430,26 @@ class ConfigureSeedTests(ConfigureSeedProject):
                         "--include", "no_match_*"], check=True, capture_output=True)
         self.assertEqual(seed.read_text(encoding="utf-8"), "")
 
+    def test_filtered_type_size_results_drop_their_orphaned_guards(self):
+        cache = self.root / "fresh" / "CMakeCache.txt"
+        original = configure_seed.checks(cache)
+        self.assertIn("MINI_SIZEOF_INT", original)
+        self.assertIn("HAVE_MINI_SIZEOF_INT", original)
+
+        cases = (
+            ("exclude-size", ("--exclude", "MINI_SIZEOF_INT")),
+            ("include-guard", ("--include", "HAVE_*")),
+        )
+        for name, options in cases:
+            with self.subTest(options=options):
+                seed = self.root / f"{name}.cmake"
+                subprocess.run([sys.executable, str(TOOL), str(cache), str(seed), *options],
+                               check=True, capture_output=True, text=True, encoding="utf-8")
+                self.assertNotIn("HAVE_MINI_SIZEOF_INT", seed.read_text(encoding="utf-8"))
+                self.configure(f"{name}-configured", "-C", str(seed))
+                configured = configure_seed.checks(self.root / f"{name}-configured" / "CMakeCache.txt")
+                self.assertEqual(configured["MINI_SIZEOF_INT"], original["MINI_SIZEOF_INT"])
+
 
 class ConfigureSeedCheckNameRoundTripTests(ConfigureSeedProject):
     def test_check_names_with_leading_slashes_round_trip_through_cmake(self):
