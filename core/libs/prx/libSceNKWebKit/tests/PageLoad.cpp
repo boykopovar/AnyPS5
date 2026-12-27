@@ -2857,6 +2857,136 @@ void TestAnswersAtACommit() {
     }
 }
 
+template <typename TCall>
+std::string ErrorOf(TCall&& call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return error.what();
+    }
+    return "no error";
+}
+
+Scene::Hook Throwing(const char* error) {
+    return [error](Scene&) { throw std::runtime_error(error); };
+}
+
+void TestCallbacksThatThrow() {
+    const std::string endedPage = "active - prov - comm - pend - title '' prog 0.00 | no frame";
+    const auto open = [](Scene& scene) {
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        scene.TakeEvents();
+    };
+    const auto ask = [](Asked& first, Asked& second) {
+        first.Ask(WKPageGetSamplingProfilerOutput);
+        second.Ask(WKPageGetSamplingProfilerOutput);
+    };
+    for (const std::uint32_t sdkVersion : {0x05000000, 0x06000000, 0x09000000}) {
+        const ProgramOf program(sdkVersion);
+        const bool isOf610 = sdkVersion < 0x06000000;
+        const std::string noAnswer = isOf610 ? " '' '' 0 '' ''" : " ''";
+        const auto answers = "\none" + noAnswer + "\ntwo" + noAnswer;
+        {
+            Scene first("answers and a client throw while the process ends");
+            Scene second("another page while the process ends", false, first.page);
+            open(first);
+            open(second);
+            const Owned frame(WKRetain(WKPageGetMainFrame(second.page)));
+            Asked one{first, "one", Throwing("one")};
+            Asked two{first, "two"};
+            Asked three{second, "one", Throwing("three")};
+            Asked four{second, "two"};
+            ask(one, two);
+            ask(three, four);
+            first.hooks[Terminated] = Throwing("terminated");
+            first.stateHooks[TitleChanged] = Throwing("title");
+            Require(ErrorOf([&] { WKPageTerminate(first.page); }) == "one");
+            Require(first.TakeEvents().starts_with(answers + "\nterminated\n. wTitle") && second.TakeEvents().starts_with(answers));
+            Require(PageText(first.page) == endedPage && PageText(second.page) == endedPage && !WKFrameGetPage(frame.Get()));
+            Require(ErrorOf(&RunUntilIdle) == "no error");
+            for (auto* scene : {&second, &first}) {
+                open(*scene);
+                Require(Quoted(Owned(WKPageCopyTitle(scene->page))) == "'x'");
+            }
+        }
+        {
+            Scene first("a state client throws while the process ends");
+            Scene second("another page that waits for a policy", false, first.page);
+            for (auto* scene : {&first, &second}) {
+                scene->ListenToNavigation(true);
+                open(*scene);
+            }
+            const Owned frame(WKRetain(WKPageGetMainFrame(second.page)));
+            first.stateHooks[LoadingChanged] = Throwing("state");
+            Require(ErrorOf([&] { WKPageTerminate(first.page); }) == "state");
+            Require(PageText(first.page) == endedPage && PageText(second.page) == endedPage && !WKFrameGetPage(frame.Get()));
+            Require(ErrorOf(&RunUntilIdle) == "no error");
+        }
+        for (const bool isReleased : {false, true}) {
+            Scene kept("a page beside one that ends while an answer throws");
+            Scene closed("an answer throws while the page ends", false, kept.page);
+            open(kept);
+            open(closed);
+            Asked one{closed, "one", Throwing("one")};
+            Asked two{closed, "two"};
+            ask(one, two);
+            const auto end = [&] { isReleased ? WKRelease(std::exchange(closed.view, nullptr)) : WKPageClose(closed.page); };
+            const bool throwsAtOnce = isOf610 && !isReleased;
+            Require(ErrorOf(end) == (throwsAtOnce ? "one" : "no error"));
+            Require(RelatedPages(kept.page) == 0);
+            Require(throwsAtOnce || ErrorOf(&RunUntilIdle) == "one");
+            Require(ErrorOf(&RunUntilIdle) == "no error");
+            RequireEvents(closed, answers);
+            Require(ErrorOf([&] { WKPageTerminate(kept.page); }) == "no error" && PageText(kept.page) == endedPage);
+        }
+        {
+            Scene scene("an answer throws at the release of the only page");
+            open(scene);
+            Asked one{scene, "one", Throwing("one")};
+            Asked two{scene, "two"};
+            ask(one, two);
+            Require(ErrorOf([&] { WKRelease(std::exchange(scene.view, nullptr)); }) == "no error");
+            Require(ErrorOf(&RunUntilIdle) == "one" && ErrorOf(&RunUntilIdle) == "no error");
+            RequireEvents(scene, answers);
+        }
+        for (const bool isReleased : {false, true}) {
+            if (isOf610) continue;
+            Scene scene("an answer throws after the process ended while it started");
+            scene.Load("<title>x</title>");
+            Asked one{scene, "one", Throwing("one")};
+            Asked two{scene, "two"};
+            ask(one, two);
+            WKPageTerminate(scene.page);
+            scene.TakeEvents();
+            if (isReleased) {
+                Require(ErrorOf([&] { WKRelease(std::exchange(scene.view, nullptr)); }) == "no error" && ErrorOf(&RunUntilIdle) == "one");
+                RequireEvents(scene, answers);
+                continue;
+            }
+            scene.Turn();
+            scene.stateHooks[ProcessesSwapped] = Throwing("swap");
+            Require(ErrorOf([&] { scene.Load("<title>y</title>"); }) == "one");
+            RequireEvents(scene, answers + "\n. " + kStateNames[ProcessesSwapped]);
+            open(scene);
+            Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'x'");
+        }
+        if (isOf610) {
+            Scene scene("an answer throws at a commit");
+            open(scene);
+            Asked one{scene, "one", Throwing("one")};
+            Asked two{scene, "two"};
+            scene.hooks[Start] = [&](Scene&) { ask(one, two); };
+            scene.Load("<title>y</title>", "https://example.test/2");
+            Require(ErrorOf(&RunUntilIdle) == "one");
+            Require(scene.TakeEvents().ends_with(answers));
+            Require(FrameText(WKPageGetMainFrame(scene.page)) == "frame committed url 'H/2' prov - title '' type 'text/html'");
+            Require(ErrorOf(&RunUntilIdle) == "no error" && scene.TakeEvents().ends_with("\nfinish"));
+            Require(PageText(scene.page).starts_with("active 'H/2' prov - comm 'H/2' pend - title 'y' prog 1.00"));
+        }
+    }
+}
+
 void TestProgramOfWebKit610() {
     const ProgramOf program(0x05000000);
     struct Questions {
@@ -3116,5 +3246,6 @@ int main() {
     TestProgramOfWebKit616();
     TestProgramOfWebKit610();
     TestAnswersAtACommit();
+    TestCallbacksThatThrow();
     TestCallsThatStop();
 }

@@ -79,6 +79,7 @@
 
 namespace NKWebKit {
 
+class FirstError;
 class Page;
 
 struct WebProcess {
@@ -185,7 +186,7 @@ private:
     void leaveProcess();
     void disconnectFrame();
     void resetStateAfterProcessExited();
-    static void resetPagesAndDispatchTermination(std::span<const Retained<Page>> pages, const std::function<void()>& dispatch);
+    static void resetPagesAndDispatchTermination(std::span<const Retained<Page>> pages, const std::function<void()>& dispatch, FirstError& error);
     void dispatchProcessDidTerminate();
     bool swapsProcess(const std::string& address) const;
     void setUpPolicyListener(const Load& load, FramePolicyListener& listener);
