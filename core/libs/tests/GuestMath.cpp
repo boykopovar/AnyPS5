@@ -1309,14 +1309,20 @@ static void CheckFmodFinite() {
     };
     for (const auto& [x, y, expected] : cases) {
         for (const auto mode : {0x1f84u, 0x3fc4u, 0xdf84u, 0xffc4u}) {
-            asm volatile("fnclex");
-            _mm_setcsr(mode);
-            errno = 37;
-            const auto result = fmod_nid_postfix(std::bit_cast<double>(x), std::bit_cast<double>(y));
-            Require(std::bit_cast<std::uint64_t>(result) == expected);
-            Require(errno == 37);
-            Require(_mm_getcsr() == mode);
-            Require((X87StatusWord() & 0x3f) == 0);
+            for (const unsigned sticky : {0u, 5u, 0x3fu}) {
+                std::uint32_t environment[7];
+                asm volatile("fnstenv %0" : "=m"(environment));
+                environment[1] = (environment[1] & ~0x3fu) | sticky;
+                asm volatile("fldenv %0" : : "m"(environment));
+                Require((X87StatusWord() & 0x3f) == sticky);
+                _mm_setcsr(mode);
+                errno = 37;
+                const auto result = fmod_nid_postfix(std::bit_cast<double>(x), std::bit_cast<double>(y));
+                Require(std::bit_cast<std::uint64_t>(result) == expected);
+                Require(errno == 37);
+                Require(_mm_getcsr() == mode);
+                Require((X87StatusWord() & 0x3f) == sticky);
+            }
         }
     }
 }
