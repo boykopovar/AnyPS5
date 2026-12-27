@@ -3,6 +3,9 @@
 // Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/PAL/pal/text/TextCodecLatin1.cpp
 // Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/PAL/pal/text/TextCodecUTF8.cpp
 // Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/PAL/pal/text/TextCodecUTF16.cpp
+// Derived from https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/WebCore/html/parser/HTMLMetaCharsetParser.cpp
+// Derived from https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/WebCore/platform/text/TextCodecUTF8.cpp
+// Derived from https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/WebCore/platform/text/TextCodecUTF16.cpp
 /*
     Copyright (C) 1999 Lars Knoll (knoll@mpi-hd.mpg.de)
     Copyright (C) 2003-2017 Apple Inc. All rights reserved.
@@ -100,6 +103,7 @@
 #include "prx/libSceNKWebKit/src/DocumentDecoder.hpp"
 
 #include "prx/libSceNKWebKit/src/HtmlTokenizer.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <algorithm>
 #include <array>
@@ -181,6 +185,7 @@ std::u16string DecodeUtf16(std::span<const std::uint8_t> bytes, bool bigEndian) 
         const unsigned high = bytes[index + (bigEndian ? 0 : 1)];
         text.push_back(static_cast<char16_t>(high << 8 | low));
     }
+    if (ProgramWebKitVersion() == WebKitVersion::V610) return text;
     const bool endsWithLeadSurrogate = !text.empty() && (text.back() & 0xfc00) == 0xd800;
     for (std::size_t index = 0; index < text.size(); ++index) {
         if ((text[index] & 0xf800) != 0xd800) continue;
@@ -204,6 +209,7 @@ bool IsSecondUtf8Byte(std::uint8_t first, std::uint8_t second) {
 }
 
 std::u16string DecodeUtf8(std::span<const std::uint8_t> bytes) {
+    const bool isUnfinishedEndOneError = ProgramWebKitVersion() == WebKitVersion::V610;
     std::u16string text;
     text.reserve(bytes.size());
     for (std::size_t index = 0; index < bytes.size();) {
@@ -214,6 +220,10 @@ std::u16string DecodeUtf8(std::span<const std::uint8_t> bytes) {
             continue;
         }
         const auto length = Utf8SequenceLength(first);
+        if (isUnfinishedEndOneError && length > bytes.size() - index) {
+            text.push_back(kReplacement);
+            break;
+        }
         std::uint32_t character = first & (0x7fu >> length);
         std::size_t valid = 1;
         for (; valid < length && index + valid < bytes.size(); ++valid) {
@@ -286,18 +296,22 @@ std::u16string_view ExtractCharset(std::u16string_view value) {
 }
 
 std::u16string EncodingFromMeta(const std::vector<Html::RawAttribute>& attributes) {
+    const bool isFirstCharsetUsed = ProgramWebKitVersion() == WebKitVersion::V610;
     bool isContentType = false;
     bool hasCharset = false;
     std::u16string_view charset;
     for (const auto& attribute : attributes) {
         if (attribute.name == u"http-equiv") {
             isContentType = isContentType || Lowered(attribute.value) == u"content-type";
+        } else if (isFirstCharsetUsed && !charset.empty()) {
+            continue;
         } else if (attribute.name == u"charset") {
             charset = attribute.value;
             hasCharset = true;
-            break;
+            if (!isFirstCharsetUsed) break;
         } else if (attribute.name == u"content") {
             charset = ExtractCharset(attribute.value);
+            if (!charset.empty()) hasCharset = false;
         }
     }
     if (!hasCharset && !isContentType) return {};

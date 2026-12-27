@@ -2336,6 +2336,50 @@ void TestProcessSwapSites() {
     }
 }
 
+std::u16string TitleUnits(const void* page) {
+    const Owned title(WKPageCopyTitle(page));
+    std::vector<unsigned short> units(title.Get() ? WKStringGetLength(title.Get()) : 0);
+    if (!units.empty()) WKStringGetCharacters(title.Get(), units.data(), units.size());
+    return {units.begin(), units.end()};
+}
+
+struct VersionedText {
+    std::string_view bytes;
+    const char* encoding;
+    std::u16string_view in610;
+    std::u16string_view later;
+};
+
+void TestDecodingByVersion() {
+    constexpr VersionedText Cases[] = {
+        {"<\0t\0i\0t\0l\0e\0>\0\x3d\xd8" "a\0"sv, "utf-16le", u"\xd83d" u"a", u"\xfffd" u"a"},
+        {"<\0t\0i\0t\0l\0e\0>\0\0\xde" "a\0"sv, "utf-16le", u"\xde00" u"a", u"\xfffd" u"a"},
+        {"\0<\0t\0i\0t\0l\0e\0>\0a\xd8\x3d"sv, "utf-16be", u"a\xd83d", u"a\xfffd"},
+        {"<\0t\0i\0t\0l\0e\0>\0a\0="sv, "utf-16le", u"a", u"a\xfffd"},
+        {"<\0t\0i\0t\0l\0e\0>\0\x3d\xd8\0\xde"sv, "utf-16le", u"\xd83d\xde00", u"\xd83d\xde00"},
+        {"<title>a\xf0" "b"sv, "utf-8", u"a\xfffd", u"a\xfffd" u"b"},
+        {"<title>a\xe2\xc3"sv, "utf-8", u"a\xfffd", u"a\xfffd\xfffd"},
+        {"<title>a\xf0" "bcd"sv, "utf-8", u"a\xfffd" u"bcd", u"a\xfffd" u"bcd"},
+        {"<title>a\xe2\x82\xe2"sv, "utf-8", u"a\xfffd\xfffd", u"a\xfffd\xfffd"},
+        {"<title>a\xf0\x9f\x98"sv, "utf-8", u"a\xfffd", u"a\xfffd"},
+        {"<meta http-equiv=content-type content='charset=utf-8' charset=latin1><title>\xc3\xa9"sv, nullptr, u"\xe9", u"\xc3\xa9"},
+        {"<meta content='charset=latin1' charset=utf-8><title>\xc3\xa9"sv, nullptr, u"\xc3\xa9", u"\xe9"},
+        {"<meta charset content='charset=utf-8' http-equiv=content-type><title>\xc3\xa9"sv, nullptr, u"\xe9", u"\xc3\xa9"},
+        {"<meta charset content='charset=utf-8'><title>\xc3\xa9"sv, nullptr, u"\xc3\xa9", u"\xc3\xa9"},
+        {"<meta http-equiv=content-type content='charset=utf-8' content=x><title>\xc3\xa9"sv, nullptr, u"\xe9", u"\xc3\xa9"},
+        {"<meta charset=utf-8 http-equiv=content-type content='charset=latin1'><title>\xc3\xa9"sv, nullptr, u"\xe9", u"\xe9"},
+    };
+    for (const auto version : kSdkVersions) {
+        const ProgramOf program(version);
+        for (const VersionedText& test : Cases) {
+            Scene scene("text that the versions decode in different ways");
+            LoadBytes(scene, test.bytes, "text/html", test.encoding);
+            scene.Turn();
+            Require(TitleUnits(scene.page) == (version == 0x05000000 ? test.in610 : test.later));
+        }
+    }
+}
+
 void TestProcessSwapAfterTwoSites() {
     for (const auto version : kSdkVersions) {
         const ProgramOf program(version);
@@ -3030,6 +3074,7 @@ int main() {
     TestProcessSwapPreference();
     TestProcessSwapSites();
     TestProcessSwapAfterTwoSites();
+    TestDecodingByVersion();
     TestProcessSwapOfRelatedPages();
     TestProcessSwapInASingleProcess();
     TestRelatedPageOfAnotherContext();
