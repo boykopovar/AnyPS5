@@ -2684,7 +2684,9 @@ void storeTrappedImage(std::uint64_t begin, std::size_t bytes) {
 }
 
 bool testReadTrappedPages(const std::filesystem::path& directory, bool deferred) {
+#if defined(__linux__) || defined(__APPLE__)
     if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) return false;
+#endif
     constexpr std::size_t Size = FrameCaptureWriter::BlockBytes;
     auto* bytes = allocate(Size);
     std::fill_n(bytes, Size, std::byte{0x5a});
