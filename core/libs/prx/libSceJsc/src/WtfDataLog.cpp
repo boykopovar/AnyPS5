@@ -174,15 +174,16 @@ PrintStream* LockedFileData() {
 }
 
 void InstallDataFile(FilePrintStream* file) {
+    static auto* const locked = new (lockedFileData) LockedPrintStream{LockedPrintStreamVtable + 2, {}, nullptr};
+    std::lock_guard guard(locked->lock);
     if (PrintStream* previous = dataFile.load(std::memory_order_acquire)) Slot<Flush>(previous, Jsc::WtfAbi::PrintStreamFlush)(previous);
-    auto* locked = new (lockedFileData) LockedPrintStream{};
-    locked->vtable = LockedPrintStreamVtable + 2;
     locked->target = reinterpret_cast<PrintStream*>(file);
     dataFile.store(LockedFileData(), std::memory_order_release);
 }
 
 void SetDefaultDataFile() {
-    InstallDataFile(new (fileData) FilePrintStream{FilePrintStreamVtable + 2, &_Stdout_nid_postfix, Jsc::WtfAbi::FilePrintStreamBorrow});
+    static auto* const file = new (fileData) FilePrintStream{FilePrintStreamVtable + 2, &_Stdout_nid_postfix, Jsc::WtfAbi::FilePrintStreamBorrow};
+    InstallDataFile(file);
 }
 
 void InitializeLogFileOnce() {

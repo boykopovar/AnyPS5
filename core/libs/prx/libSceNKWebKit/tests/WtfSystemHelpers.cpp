@@ -8,6 +8,8 @@
 #include "prx/libkernel/include/Api.hpp"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
@@ -17,6 +19,7 @@
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -104,11 +107,72 @@ void Print(const char* text) {
     reinterpret_cast<Vprintf>(const_cast<void*>(stream->vtable[2]))(stream, text, &arguments);
 }
 
-FileStream* DataFileStream() {
+Jsc::WtfAbi::FilePrintStream* BeginDataFile() {
     Jsc::WtfAbi::PrintStream* stream = &_ZN3WTF8dataFileEv();
-    auto* target = reinterpret_cast<Jsc::WtfAbi::FilePrintStream*>(reinterpret_cast<Begin>(const_cast<void*>(stream->vtable[4]))(stream));
+    return reinterpret_cast<Jsc::WtfAbi::FilePrintStream*>(reinterpret_cast<Begin>(const_cast<void*>(stream->vtable[4]))(stream));
+}
+
+void EndDataFile() {
+    Jsc::WtfAbi::PrintStream* stream = &_ZN3WTF8dataFileEv();
     reinterpret_cast<End>(const_cast<void*>(stream->vtable[5]))(stream);
+}
+
+FileStream* DataFileStream() {
+    auto* target = BeginDataFile();
+    EndDataFile();
     return target->file;
+}
+
+void TestDataFileMovesWhileItIsLocked(const std::filesystem::path& directory) {
+    _ZN3WTF11setDataFileEPKc("/nkwebkit-system-helpers/locked.txt");
+    const auto* stream = &_ZN3WTF8dataFileEv();
+    BeginDataFile();
+    _ZN3WTF11setDataFileEPKc("/nkwebkit-system-helpers/moved.txt");
+    std::atomic<bool> hasPrinted{false};
+    std::thread other([&] {
+        Print("other");
+        hasPrinted = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const bool hasPrintedWhileLocked = hasPrinted;
+    Print("own ");
+    EndDataFile();
+    other.join();
+    Require(!hasPrintedWhileLocked, "another thread waits for the lock after the log moved");
+    Require(&_ZN3WTF8dataFileEv() == stream, "the log stream stays the same");
+    Require(ReadAll(directory / "locked.txt").empty() && ReadAll(directory / "moved.txt") == "own other", "both threads print to the new file");
+}
+
+void TestDataFileMovesWhileAThreadPrints(const std::filesystem::path& directory) {
+    constexpr int Lines = 20000;
+    constexpr int Files = 8;
+    std::atomic<int> failures{0};
+    std::atomic<int> printed{0};
+    _ZN3WTF11setDataFileEPKc("/nkwebkit-system-helpers/lines0.txt");
+    std::thread other([&] {
+        for (int line = 0; line < Lines; ++line) {
+            try {
+                Print("line\n");
+            } catch (const std::exception&) {
+                ++failures;
+            }
+            ++printed;
+        }
+    });
+    for (int file = 1; file < Files; ++file) {
+        while (printed < file * Lines / Files) std::this_thread::yield();
+        _ZN3WTF11setDataFileEPKc(("/nkwebkit-system-helpers/lines" + std::to_string(file) + ".txt").c_str());
+    }
+    other.join();
+    std::string lines;
+    for (int file = 0; file < Files; ++file) {
+        const auto text = ReadAll(directory / ("lines" + std::to_string(file) + ".txt"));
+        Require(text.ends_with("line\n"), "every file gets whole lines");
+        lines += text;
+    }
+    std::string expected;
+    for (int line = 0; line < Lines; ++line) expected += "line\n";
+    Require(failures == 0 && lines == expected, "no line is lost while the log moves");
 }
 
 void TestDataFile() {
@@ -129,6 +193,8 @@ void TestDataFile() {
     Require(DataFileStream() == &_Stdout_nid_postfix, "an unusable path falls back to stdout");
     _ZN3WTF11setDataFileEPKc("/nkwebkit-system-helpers/third.txt");
     Require(DataFileStream() != &_Stdout_nid_postfix, "a path can follow stdout");
+    TestDataFileMovesWhileItIsLocked(directory);
+    TestDataFileMovesWhileAThreadPrints(directory);
     _ZN3WTF11setDataFileEPKc(nullptr);
     Require(DataFileStream() == &_Stdout_nid_postfix, "a null path selects stdout");
 
