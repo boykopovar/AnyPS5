@@ -133,13 +133,19 @@ static void VerifyConcurrentCreateDestroyAndAbort() {
     alignas(16) std::array<std::uint8_t, 0x1E0> connStorage{};
     auto* conn = reinterpret_cast<NetResolverConnection*>(connStorage.data());
     std::atomic<bool> done{false};
+    std::atomic<int> abortCalls{0};
+    std::atomic<int> connectCalls{0};
     constexpr int iterations = 300;
+    constexpr int minWorkerCalls = 32;
     const int badfCode = static_cast<int>(0x80410100u | 9u);
     const int invalCode = static_cast<int>(0x80410100u | 22u);
     std::thread lifecycle([&]() {
-        for (int i = 0; i < iterations; ++i) {
+        for (int i = 0; i < iterations || abortCalls.load(std::memory_order_acquire) < minWorkerCalls ||
+                        connectCalls.load(std::memory_order_acquire) < minWorkerCalls;
+             ++i) {
             Require(sceNetResolverConnectCreate("churn", 1, conn, 0) == 0);
             Require(sceNetResolverConnectDestroy(conn) == 0);
+            if (i >= iterations) std::this_thread::yield();
         }
         done.store(true, std::memory_order_release);
     });
@@ -147,17 +153,21 @@ static void VerifyConcurrentCreateDestroyAndAbort() {
         while (!done.load(std::memory_order_acquire)) {
             const int rc = sceNetResolverConnectAbort(conn, 0);
             Require(rc == 0 || rc == badfCode);
+            abortCalls.fetch_add(1, std::memory_order_release);
         }
     });
     std::thread connector([&]() {
         while (!done.load(std::memory_order_acquire)) {
             const int rc = sceNetResolverConnect(conn, "", 0, nullptr);
             Require(rc == badfCode || rc == invalCode);
+            connectCalls.fetch_add(1, std::memory_order_release);
         }
     });
     lifecycle.join();
     aborter.join();
     connector.join();
+    Require(abortCalls.load(std::memory_order_relaxed) >= minWorkerCalls);
+    Require(connectCalls.load(std::memory_order_relaxed) >= minWorkerCalls);
 }
 
 int main() {
@@ -205,6 +215,16 @@ int main() {
     GuestSceNetTest::SetConnectStartForTests_nid_no_patch(nullptr);
     Failed(abortedRc, 4);
     Require(aborted);
+
+    static bool recreated = false;
+    GuestSceNetTest::SetConnectStartForTests_nid_no_patch([](int) {
+        Require(sceNetResolverConnectCreate("recreated", 1, abortConnection, 0) == 0);
+        recreated = true;
+    });
+    int recreatedRc = sceNetResolverConnect(conn, "127.0.0.1", port, &opt);
+    GuestSceNetTest::SetConnectStartForTests_nid_no_patch(nullptr);
+    Failed(recreatedRc, 4);
+    Require(recreated);
     Require(sceNetSocketClose(listener) == 0);
 
     Require(sceNetResolverConnectDestroy(conn) == 0);

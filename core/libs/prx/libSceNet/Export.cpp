@@ -4436,6 +4436,18 @@ struct ResolverConnectionState {
     std::int32_t activeSocket{-1};
 };
 
+void CancelResolverConnectionState(ResolverConnectionState& state, bool markDestroyed) {
+    std::int32_t activeSock = -1;
+    {
+        std::lock_guard lk(state.mutex);
+        if (markDestroyed) state.destroyed = true;
+        state.aborted.store(true);
+        activeSock = std::exchange(state.activeSocket, -1);
+    }
+    state.cv.notify_all();
+    if (activeSock >= 0) sceNetSocketClose(activeSock);
+}
+
 std::mutex g_resolverConnMutex;
 std::unordered_map<const NetResolverConnection*, std::shared_ptr<ResolverConnectionState>> g_resolverConnections;
 
@@ -4456,14 +4468,7 @@ int APS5_VABI sceNetResolverConnectAbort(NetResolverConnection* connection, std:
         if (it != g_resolverConnections.end()) state = it->second;
     }
     if (!state) return fail(NET_EBADF);
-    std::int32_t activeSock = -1;
-    {
-        std::lock_guard lk(state->mutex);
-        state->aborted.store(true);
-        activeSock = std::exchange(state->activeSocket, -1);
-    }
-    state->cv.notify_all();
-    if (activeSock >= 0) sceNetSocketClose(activeSock);
+    CancelResolverConnectionState(*state, false);
     return 0;
 }
 
@@ -4487,15 +4492,26 @@ int APS5_VABI sceNetResolverConnectCreate(const char* name, std::int32_t socketT
             previous = std::move(it->second);
             it->second = state;
         }
-        if (!GuestCopyOut_nid_no_patch(connection, zeroBuf.data(), zeroBuf.size())) {
-            if (inserted) {
-                g_resolverConnections.erase(it);
-            } else {
-                it->second = std::move(previous);
+        bool committed = false;
+        struct CreateRollback {
+            std::unordered_map<const NetResolverConnection*, std::shared_ptr<ResolverConnectionState>>& map;
+            std::unordered_map<const NetResolverConnection*, std::shared_ptr<ResolverConnectionState>>::iterator it;
+            bool inserted;
+            std::shared_ptr<ResolverConnectionState>& previous;
+            bool& committed;
+            ~CreateRollback() {
+                if (committed) return;
+                if (inserted) {
+                    map.erase(it);
+                } else {
+                    it->second = std::move(previous);
+                }
             }
-            return fail(NET_EFAULT);
-        }
+        } rollback{g_resolverConnections, it, inserted, previous, committed};
+        if (!GuestCopyOut_nid_no_patch(connection, zeroBuf.data(), zeroBuf.size())) return fail(NET_EFAULT);
+        committed = true;
     }
+    if (previous) CancelResolverConnectionState(*previous, true);
     return 0;
 }
 
@@ -4694,17 +4710,7 @@ int APS5_VABI sceNetResolverConnectDestroy(NetResolverConnection* connection) {
             g_resolverConnections.erase(it);
         }
     }
-    if (state) {
-        std::int32_t activeSock = -1;
-        {
-            std::lock_guard lk(state->mutex);
-            state->destroyed = true;
-            state->aborted.store(true);
-            activeSock = std::exchange(state->activeSocket, -1);
-        }
-        state->cv.notify_all();
-        if (activeSock >= 0) sceNetSocketClose(activeSock);
-    }
+    if (state) CancelResolverConnectionState(*state, true);
     return 0;
 }
 
