@@ -442,7 +442,8 @@ public:
         std::vector<std::uint8_t> fileBytes,
         const std::vector<Domain::ProgramHeader>& segments,
         const std::vector<Domain::CodeRange>& dataRanges,
-        const std::vector<Domain::CodeRange>& unwindRanges
+        const std::vector<Domain::CodeRange>& unwindRanges,
+        const std::vector<Domain::CodeRange>& patchedRanges
     ) const override;
 
 private:
@@ -463,6 +464,7 @@ private:
         const std::vector<Domain::ProgramHeader>& segments,
         const std::vector<Domain::CodeRange>& dataRanges,
         const std::vector<Domain::CodeRange>& unwindRanges,
+        const std::vector<Domain::CodeRange>& patchedRanges,
         ConvertResult& result,
         std::uint64_t completed,
         std::uint64_t total
@@ -676,6 +678,7 @@ void Amd64OnlyConverter::_convertSegment(
     const std::vector<Domain::ProgramHeader>& segments,
     const std::vector<Domain::CodeRange>& dataRanges,
     const std::vector<Domain::CodeRange>& unwindRanges,
+    const std::vector<Domain::CodeRange>& patchedRanges,
     ConvertResult& result,
     std::uint64_t completed,
     std::uint64_t total
@@ -820,16 +823,17 @@ void Amd64OnlyConverter::_convertSegment(
             movableNopOffsets.insert(offset);
             if (item.Index != kNoMatchIndex)
                 movableNops.insert(item.Index);
-        } else if (item.Index != kNoMatchIndex) {
+        } else if (item.Index != kNoMatchIndex && !item.Substitution.PlacedLast) {
             pendingIndices.insert(item.Index);
         }
     }
+    std::stable_partition(pending.begin(), pending.end(), [](const Pending& item) { return !item.Substitution.PlacedLast; });
 
     std::size_t processed = 0;
     for (const auto& item : pending) {
-        if (progress && processed != 0 && processed % 256 == 0) progress(completed + std::uint64_t{2} * segSize + item.Instruction.Offset, total);
+        if (progress && !item.Substitution.PlacedLast && processed != 0 && processed % 256 == 0) progress(completed + std::uint64_t{2} * segSize + item.Instruction.Offset, total);
         ++processed;
-        if (item.Index != kNoMatchIndex && consumed.contains(item.Index))
+        if (item.Index != kNoMatchIndex && (consumed.contains(item.Index) || (item.Substitution.PlacedLast && claimed.contains(item.Index))))
             continue;
         const auto& match = item.Instruction;
         const auto& substitution = item.Substitution;
@@ -903,6 +907,12 @@ void Amd64OnlyConverter::_convertSegment(
                 const auto hit = std::upper_bound(branchTargets.begin(), branchTargets.end(), address);
                 if (hit != branchTargets.end() && *hit < address + siteLength)
                     throw CodegenException("Branch enters an AMD-only instruction", ph.Offset + (*hit - ph.MappedAddress));
+                if (substitution.PlacedLast) {
+                    if (std::any_of(patchedRanges.begin(), patchedRanges.end(), [&](const Domain::CodeRange& range) { return range.Begin < address + siteLength && range.End > address; }))
+                        throw CodegenException("A patch covers the site of an optional stub", fileOffset);
+                    for (const auto k : taken)
+                        result.KeptCount -= std::erase_if(result.Reports, [&](const Amd64OnlySubstitutionReport& report) { return report.Offset == ph.Offset + matches[k].Offset && report.Lowering == Amd64OnlyLowering::Kept; });
+                }
                 const auto begin = seg.begin() + static_cast<std::ptrdiff_t>(match.Offset);
                 result.Trampolines.push_back({
                     fileOffset,
@@ -943,7 +953,8 @@ ConvertResult Amd64OnlyConverter::Convert(
     std::vector<std::uint8_t> fileBytes,
     const std::vector<Domain::ProgramHeader>& segments,
     const std::vector<Domain::CodeRange>& dataRanges,
-    const std::vector<Domain::CodeRange>& unwindRanges
+    const std::vector<Domain::CodeRange>& unwindRanges,
+    const std::vector<Domain::CodeRange>& patchedRanges
 ) const {
     ConvertResult result{};
     std::uint64_t total = 0;
@@ -956,7 +967,7 @@ ConvertResult Amd64OnlyConverter::Convert(
     std::uint64_t completed = 0;
     for (const auto& ph : segments) {
         if (ph.Type != kLoadSegment || (ph.Flags & kExecutableSegment) == 0) continue;
-        _convertSegment(fileBytes, ph, segments, dataRanges, unwindRanges, result, completed, total);
+        _convertSegment(fileBytes, ph, segments, dataRanges, unwindRanges, patchedRanges, result, completed, total);
         completed += 3 * ph.FileSize;
     }
     if (progress) progress(total, total);
