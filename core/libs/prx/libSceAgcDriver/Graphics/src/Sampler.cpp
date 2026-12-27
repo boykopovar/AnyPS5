@@ -221,7 +221,13 @@ namespace AgcDriver::Graphics {
             }
             if (oldest != entries.end()) entries.erase(oldest);
         }
-        auto sampler = std::make_shared<Sampler>(context, resource, borderMapping);
+        std::shared_ptr<Sampler> sampler;
+        try {
+            sampler = std::make_shared<Sampler>(context, resource, borderMapping);
+        } catch (const SamplerCreationError&) {
+            if (std::erase_if(entries, [](const auto& entry) { return entry.second.sampler.use_count() == 1; }) == 0u) throw;
+        }
+        if (sampler == nullptr) sampler = std::make_shared<Sampler>(context, resource, borderMapping);
         // The cap keeps live samplers well below the device's limit (NVIDIA: ~4000); a set in flight
         // still holds the evicted sampler through its own shared_ptr.
         while (entries.size() >= capacity) {

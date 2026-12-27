@@ -627,6 +627,44 @@ private:
     std::shared_ptr<std::atomic<std::size_t>> live = std::make_shared<std::atomic<std::size_t>>(0u);
 };
 
+struct LimitedSamplers {
+    static inline PFN_vkGetDeviceProcAddr deviceProc = nullptr;
+    static inline PFN_vkCreateSampler create = nullptr;
+    static inline PFN_vkDestroySampler destroy = nullptr;
+    static inline std::atomic<std::size_t> live{0};
+    static inline std::atomic<std::size_t> failures{0};
+    static inline std::size_t limit = 0;
+
+    static VKAPI_ATTR VkResult VKAPI_CALL Create(VkDevice device, const VkSamplerCreateInfo* info, const VkAllocationCallbacks* allocator, VkSampler* sampler) {
+        if (live >= limit) {
+            ++failures;
+            return VK_ERROR_TOO_MANY_OBJECTS;
+        }
+        const auto result = create(device, info, allocator, sampler);
+        if (result == VK_SUCCESS) ++live;
+        return result;
+    }
+    static VKAPI_ATTR void VKAPI_CALL Destroy(VkDevice device, VkSampler sampler, const VkAllocationCallbacks* allocator) {
+        destroy(device, sampler, allocator);
+        --live;
+    }
+    static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL Proc(VkDevice device, const char* name) {
+        if (std::string_view(name) == "vkCreateSampler") return reinterpret_cast<PFN_vkVoidFunction>(&Create);
+        if (std::string_view(name) == "vkDestroySampler") return reinterpret_cast<PFN_vkVoidFunction>(&Destroy);
+        return deviceProc(device, name);
+    }
+    static Context Limit(const Context& context, std::size_t samplers) {
+        deviceProc = context.deviceProc;
+        create = context.Function<PFN_vkCreateSampler>("vkCreateSampler");
+        destroy = context.Function<PFN_vkDestroySampler>("vkDestroySampler");
+        failures = 0;
+        limit = samplers;
+        auto limited = context;
+        limited.deviceProc = &Proc;
+        return limited;
+    }
+};
+
 class TestResolver final : public BindlessResolver {
 public:
     TestResolver(const Context& context, const Images& images, HostMemory& memory, std::uint64_t surfaces) : samplerFactory(context), images(images), memory(memory), surfaces(surfaces) {
@@ -667,6 +705,14 @@ public:
             if (failSampler == half) {
                 failSampler.reset();
                 throw std::logic_error("injected sampler half failure");
+            }
+            if (samplerCache != nullptr) {
+                const std::array<std::uint32_t, 4> words{0u, half.second, 0u, 0u};
+                auto sampler = samplerCache->Get(*limitedContext, words, false);
+                BindlessResolution resolution;
+                resolution.sampler = sampler->Handle();
+                resolution.samplerOwner = std::move(sampler);
+                return resolution;
             }
             const auto identity = sharedSampler ? std::pair<std::uint32_t, std::uint32_t>{} : half;
             if (samplerLimit != 0u) {
@@ -746,6 +792,8 @@ public:
 
     std::size_t LiveSamplers() const { return samplerFactory.Live(); }
 
+    AgcDriver::Graphics::SamplerCache* samplerCache = nullptr;
+    std::optional<Context> limitedContext;
     bool holdSamplers = false;
     std::size_t samplerLimit = 0;
     std::uint64_t samplerFailures = 0;
@@ -3016,6 +3064,7 @@ void samplerLimitReplaceTests(const Device& device) {
 void samplerShareTests(const Device& device) {
     constexpr std::uint32_t Share = 40u;
     Fixture fixture(device, DeviceImageKeys::InitialBuckets, DeviceImageKeys::MaxBuckets, BindlessTable::DefaultRingCapacity, 16384u, 2u * Share);
+    for (std::uint32_t record = 0; record < 8u; ++record) fixture.resolver->variants[fixture.records[record].image] = Abi::SamplerVariant::Compare;
     Recorder recorder(fixture.context, device.Timeline());
     recorder.Activate();
     TextureService::Options options;
@@ -3038,6 +3087,119 @@ void samplerShareTests(const Device& device) {
     Require(wrongPairs(fixture, service, 16u, 8u, 109u) == 0u && fixture.table->Totals().misses == 0u, "a table with more samplers than the share read a wrong sampler");
     recorder.FlushDeferredReleases();
     std::cout << "sampler share: idle samplers give way at half the device's limit, a larger table is still served whole\n";
+}
+
+void samplerShareServedTests(const Device& device) {
+    constexpr std::uint32_t Share = 40u;
+    constexpr std::uint32_t Registered = 30u;
+    constexpr std::uint32_t Read = 50u;
+    Fixture fixture(device, DeviceImageKeys::InitialBuckets, DeviceImageKeys::MaxBuckets, BindlessTable::DefaultRingCapacity, 16384u, 2u * Share);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    PairReader reader(fixture, service, recorder, 8u);
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, 8u, 0u, Registered))};
+    std::uint32_t pc = 0x1951u;
+    for (auto first = Registered; first < Read; first += 4u) {
+        for (std::uint32_t record = 0; record < 8u; ++record) reader.Choose(record, record < 4u ? first + record : record);
+        service.Serve(served, recorder);
+        reader.missing = {0u, 1u, 2u, 3u};
+        reader.Read("samplers a served table does not register, before their misses", pc++);
+        reader.missing.clear();
+        service.Serve(served, recorder);
+        reader.Read("samplers a served table does not register, after their misses", pc++);
+        Advance(recorder);
+    }
+    const auto misses = fixture.table->Totals().misses;
+    Require(misses == Read - Registered && service.Totals().samplerSlots == Read, "a served table's samplers did not miss once each: " + std::to_string(misses) + " misses, " + std::to_string(service.Totals().samplerSlots) + " slots");
+    for (std::uint32_t round = 0; round < 7u; ++round) {
+        for (std::uint32_t record = 0; record < 8u; ++record) reader.Choose(record, (round * 8u + record) % Read);
+        service.Serve(served, recorder);
+        reader.Read("served samplers over the share", pc++);
+        Advance(recorder);
+    }
+    Require(service.Totals().evicted == 0u && fixture.table->Totals().misses == misses, "a served table over the sampler share lost a sampler");
+    recorder.FlushDeferredReleases();
+    std::cout << "sampler share with a served table: " << Read << " samplers over a share of " << Share << " stay for 7 serves, no eviction\n";
+}
+
+void samplerScanTests(const Device& device) {
+    constexpr std::uint32_t Share = 20u;
+    constexpr std::uint32_t Served = 60u;
+    {
+        Fixture fixture(device, DeviceImageKeys::InitialBuckets, DeviceImageKeys::MaxBuckets, BindlessTable::DefaultRingCapacity, 16384u, 2u * Share);
+        fixture.table = std::make_unique<BindlessTable>(fixture.context, DescriptorHeap::Capacities{64u, 16384u, 64u}, DeviceImageKeys::InitialBuckets, DeviceImageKeys::MaxBuckets, BindlessTable::DefaultRingCapacity);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, 8u, 0u, Served))};
+        service.Serve(served, recorder);
+        const auto totals = service.Totals();
+        Require(missingHalves(fixture, service, 0u, 8u, 0u, Served) == 0u && totals.evicted == 0u, "a served table over the share was not installed whole");
+        Require(totals.idleSamplerScans == 1u, std::to_string(Served - Share) + " samplers over the share scanned the entries " + std::to_string(totals.idleSamplerScans) + " times");
+        recorder.FlushDeferredReleases();
+    }
+    constexpr std::uint32_t Limit = 32u;
+    constexpr std::uint32_t Late = 8u;
+    Fixture fixture(device);
+    fixture.resolver->samplerLimit = Limit;
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> used{service.Register(fixture.PairRegistration(0u, 8u, 0u, Limit))};
+    const std::array<std::uint64_t, 1> late{service.Register(fixture.PairRegistration(8u, 8u, Limit, Late))};
+    service.Serve(used, recorder);
+    service.Serve(late, recorder);
+    const auto commits = fixture.resolver->commits.load();
+    const auto scans = service.Totals().idleSamplerScans;
+    gpu.unlock();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    gpu.lock();
+    const auto tried = fixture.resolver->commits.load() - commits;
+    Require(service.Totals().queued == Late, "the worker lost the waiting samplers");
+    Require(tried <= Late && service.Totals().idleSamplerScans - scans <= 1u, "the worker tried " + std::to_string(tried) + " creations and scanned " + std::to_string(service.Totals().idleSamplerScans - scans) + " times for " + std::to_string(Late) + " waiting samplers in an unchanged batch");
+    recorder.Sync();
+    gpu.unlock();
+    for (std::uint32_t wait = 0; wait < 2000u && service.Totals().queued != 0u; ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    service.StopAndJoinWorker();
+    gpu.lock();
+    Require(service.Totals().queued == 0u && missingHalves(fixture, service, 8u, 8u, Limit, Late) == 0u, "the worker did not create the waiting samplers after the batch completed");
+    recorder.FlushDeferredReleases();
+    std::cout << "sampler scans: one for a served table over the share; the worker tried " << tried << " creations in 200 ms of an unchanged batch\n";
+}
+
+void samplerCacheLimitTests(const Device& device) {
+    constexpr std::uint32_t Limit = 48u;
+    constexpr std::uint32_t TableSamplers = 40u;
+    AgcDriver::Graphics::SamplerCache cache;
+    Fixture fixture(device);
+    fixture.resolver->limitedContext = LimitedSamplers::Limit(fixture.context, Limit);
+    fixture.resolver->samplerCache = &cache;
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    PairReader reader(fixture, service, recorder, 8u);
+    for (std::uint32_t round = 0; round < 4u; ++round) {
+        const auto first = round % 2u * TableSamplers;
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, 8u, first, TableSamplers))};
+        service.Serve(served, recorder);
+        Require(missingHalves(fixture, service, 0u, 8u, first, TableSamplers) == 0u && service.Totals().queued == 0u, "samplers only the sampler cache holds kept a new sampler from being created");
+        for (std::uint32_t record = 0; record < 8u; ++record) reader.Choose(record, first + record * 5u);
+        reader.Read("sampler cache at the device limit", 0x1981u + round);
+    }
+    Require(LimitedSamplers::failures != 0u && LimitedSamplers::live <= Limit && fixture.table->Totals().misses == 0u, "the device sampler limit was not reached or a sampler missed");
+    recorder.FlushDeferredReleases();
+    std::cout << "sampler limit with the sampler cache: " << LimitedSamplers::failures << " failed vkCreateSampler calls, every served sampler was created\n";
 }
 
 void samplerWorkerPrimeTests(const Device& device) {
@@ -5084,6 +5246,9 @@ int main(int argc, char** argv) {
         samplerLimitHeldTests(*device);
         samplerLimitReplaceTests(*device);
         samplerShareTests(*device);
+        samplerShareServedTests(*device);
+        samplerScanTests(*device);
+        samplerCacheLimitTests(*device);
         samplerWorkerPrimeTests(*device);
         perUseTests(*device);
         descriptorReuseTests(*device);

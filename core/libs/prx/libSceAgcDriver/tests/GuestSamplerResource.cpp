@@ -148,6 +148,22 @@ VKAPI_ATTR VkResult VKAPI_CALL captureCreateSampler(VkDevice, const VkSamplerCre
 
 VKAPI_ATTR void VKAPI_CALL captureDestroySampler(VkDevice, VkSampler, const VkAllocationCallbacks*) {}
 
+struct LimitedSamplers {
+    static inline std::size_t live = 0;
+    static inline std::size_t limit = 0;
+    static VKAPI_ATTR VkResult VKAPI_CALL Create(VkDevice, const VkSamplerCreateInfo*, const VkAllocationCallbacks*, VkSampler* sampler) {
+        if (live >= limit) return VK_ERROR_TOO_MANY_OBJECTS;
+        *sampler = reinterpret_cast<VkSampler>(++live);
+        return VK_SUCCESS;
+    }
+    static VKAPI_ATTR void VKAPI_CALL Destroy(VkDevice, VkSampler, const VkAllocationCallbacks*) { --live; }
+    static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL Proc(VkDevice, const char* name) {
+        if (std::strcmp(name, "vkCreateSampler") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&Create);
+        if (std::strcmp(name, "vkDestroySampler") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&Destroy);
+        return nullptr;
+    }
+};
+
 PFN_vkVoidFunction VKAPI_CALL captureProc(VkDevice, const char* name) {
     if (std::strcmp(name, "vkCreateSampler") == 0) return reinterpret_cast<PFN_vkVoidFunction>(captureCreateSampler);
     if (std::strcmp(name, "vkDestroySampler") == 0) return reinterpret_cast<PFN_vkVoidFunction>(captureDestroySampler);
@@ -399,6 +415,38 @@ void RunCustomBorderCacheLimitTests(const Fields& base) {
         Require(live.load() == limit, "releasing a retained sampler did not make its cache slot reusable");
     }
     Require(live.load() == 0, "custom border cache leaked samplers after a capacity rejection");
+}
+
+void RunSamplerCacheLimitTests(const Fields& base) {
+    constexpr std::uint32_t Limit = 8u;
+    Context context{};
+    context.limits.maxSamplerAnisotropy = 1.0f;
+    context.deviceProc = LimitedSamplers::Proc;
+    LimitedSamplers::limit = Limit;
+    const auto get = [&](SamplerCache& cache, std::uint32_t index) {
+        auto words = pack(base);
+        words[1] = index << 12u;
+        return cache.Get(context, words, false);
+    };
+    {
+        SamplerCache cache;
+        std::vector<std::shared_ptr<Sampler>> held;
+        for (std::uint32_t index = 0; index < Limit; ++index) held.push_back(get(cache, index));
+        bool refused = false;
+        try {
+            get(cache, Limit);
+        } catch (const SamplerCreationError& error) {
+            refused = error.AllocationFailed();
+        }
+        Require(refused && LimitedSamplers::live == Limit && get(cache, 0u) == held[0], "a sampler created over the device limit did not fail or dropped a held sampler");
+        held.resize(3u);
+        const auto created = get(cache, Limit);
+        Require(created != nullptr && LimitedSamplers::live == 4u, "a failed creation did not drop exactly the samplers only the cache holds");
+        const auto hits = cache.Hits();
+        for (std::uint32_t index = 0; index < 3u; ++index) Require(get(cache, index) == held[index], "a failed creation dropped a held sampler from the cache");
+        Require(cache.Hits() == hits + 3u, "a held sampler was not served from the cache after a failed creation");
+    }
+    Require(LimitedSamplers::live == 0u, "the sampler cache leaked a sampler after a failed creation");
 }
 
 bool SameSwizzles(const VkComponentMapping& left, const VkComponentMapping& right) {
@@ -858,6 +906,7 @@ void RunGuestSamplerResourceTests() {
     Require(forced.forceDegamma && !plain.forceDegamma, "FORCE_DEGAMMA must be decoded into forceDegamma");
     Require(forced.magFilter == plain.magFilter && forced.minFilter == plain.minFilter && forced.mipmapMode == plain.mipmapMode && forced.maxLod == plain.maxLod, "FORCE_DEGAMMA must not change the host sampler state");
     RunSamplerCacheDegammaTests(base);
+    RunSamplerCacheLimitTests(base);
     RunCustomBorderCacheLimitTests(base);
     RunBorderComponentMappingTests(base);
 

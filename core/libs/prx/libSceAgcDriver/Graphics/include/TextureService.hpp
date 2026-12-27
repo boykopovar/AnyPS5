@@ -159,6 +159,7 @@ public:
         std::uint64_t entries = 0;
         std::uint64_t imageSlots = 0;
         std::uint64_t samplerSlots = 0;
+        std::uint64_t idleSamplerScans = 0;
         std::uint64_t pinnedBytes = 0;
         std::uint64_t budgetBytes = 0;
         std::uint64_t tables = 0;
@@ -296,12 +297,13 @@ private:
     void reclaimSlots(DescriptorHeap::Array array, Recorder& recorder, Lock& lock);
     bool evictSlots(DescriptorHeap::Array array, Recorder& recorder, Lock& lock);
     std::uint64_t idleSerial(const Recorder& recorder) const;
+    std::array<std::uint64_t, 3> idleStamp(std::uint64_t idleBefore) const { return {idleEpoch, evictionEpoch, idleBefore}; }
     bool freshImageSlot(VkImageView view) const;
     bool freshSamplerSlot(VkSampler sampler) const;
     void releaseResolution(const BindlessResolution& resolution, Recorder& recorder, bool imageFresh = false, bool samplerFresh = false);
     static void discard(const BindlessResolution& resolution, Recorder& recorder);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
-    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> slots = std::nullopt);
+    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> slots = std::nullopt, bool plainlyIdle = false);
     bool evictUnserved(Recorder& recorder, std::size_t wanted);
     bool evictSamplers(Recorder& recorder, std::size_t wanted);
     std::size_t keysToInstall() const;
@@ -359,6 +361,10 @@ private:
     std::uint64_t nextId = 1;
     std::uint64_t evictionEpoch = 0;
     std::uint64_t victimEpoch = 0;
+    std::uint64_t idleEpoch = 0;
+    std::array<std::optional<std::array<std::uint64_t, 3>>, 2> noIdleSampler;
+    std::optional<std::array<std::uint64_t, 3>> samplersBlocked;
+    bool backgroundMisses = false;
     std::optional<std::array<std::uint64_t, 4>> noVictim;
     std::uint64_t perUseEpoch = 0;
     std::uint64_t samplerEpoch = 0;
