@@ -93,6 +93,8 @@ void CheckConsumedStencilClear(AgcDriver::VulkanDevice& device, const DepthFastC
     Require(!AgcDriver::Graphics::FlushDepthPlanes(stencilBase, StencilBytes).empty(), "the clear control did not store its initial stencil");
     device.WaitIdle();
     Require(Holding(stencil, 0x18u) == StencilBytes, "the clear control stencil was not stored");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(Draw(device, shaders, surface, {.depthTest = false, .stencilTest = false}, PlaneExtent, Colors) == PlaneTexels, "the bind after the stencil store did not cover the plane");
     Require(AgcDriver::Graphics::FlushDepthPlanes(stencilBase, StencilBytes).empty(), "the clear control stencil is not clean");
     std::fill(htile, htile + htileBytes / sizeof(*htile), 0u);
     AgcDriver::GuestMemory::BumpCollectEpoch();
@@ -203,6 +205,7 @@ void CheckRewatchAfterStencilWrite(AgcDriver::VulkanDevice& device, const DepthF
     Require(!AgcDriver::Graphics::FlushDepthPlanes(stencilBase, StencilBytes).empty(), "the rewatch stencil setup did not store the plane");
     device.WaitIdle();
     Require(Holding(stencil, 0x18u) == StencilBytes, "the rewatch stencil setup did not reach guest memory");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
     Require(draw({.depthTest = false, .stencilTest = true, .stencil = Stencil(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, 0x2bu)}) == PlaneTexels, "the divergent rewatch stencil draw did not cover the plane");
     device.WaitIdle();
 
