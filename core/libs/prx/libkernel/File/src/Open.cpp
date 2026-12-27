@@ -543,7 +543,7 @@ static int OpenNativeLocked(const std::filesystem::path& native, int flags, std:
                 error = *__error_nid_postfix();
             else if ((hostError = File::TruncateOpenedFile(fd)) == 0)
                 RecordWrittenPath_nid_no_patch(native);
-        } else if (flock_nid_postfix(fd, operation) != 0 || (truncate && ftruncate_nid_postfix(fd, 0) != 0)) {
+        } else if (flock_nid_postfix(fd, operation) != 0 || (truncate && File::TruncateLockedOpen(fd) != 0)) {
             error = *__error_nid_postfix();
         }
     } catch (...) {
@@ -808,6 +808,11 @@ int APS5_VABI sceKernelStat(const char* path, FileStat* sb) {
         if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return SceKernelError(error);
         path = copy.c_str();
         if (copy.empty()) return SceErrorFromErrno(2);
+        if (File::IsDevicePath(copy)) {
+            FileStat device{};
+            if (!File::FillDeviceStat(&device)) return SceErrorFromErrno(errno);
+            return sb != nullptr && GuestCopyOut_nid_no_patch(sb, &device, sizeof(device)) ? 0 : SceErrorFromErrno(GuestEfault);
+        }
         std::filesystem::path native;
         if (const int error = ResolvePathError_nid_no_patch(path, native, true, true)) return SceKernelError(error);
         return StatNative(native, std::string_view(path).back() == '/', sb);

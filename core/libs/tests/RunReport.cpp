@@ -312,16 +312,16 @@ void FlagFromTemporaryTest() {
 
 void FinishWhileProviderBlockedTest() {
     Directory executable, user;
-    std::mutex metadata;
+    const auto metadata = std::make_shared<std::mutex>();
     auto settings = SettingsFor(executable.path, user.path, IdA);
-    settings.game = [&metadata] {
-        std::lock_guard guard(metadata);
+    settings.game = [metadata] {
+        std::lock_guard guard(*metadata);
         RunReport::GameInfo game;
         game.titleId = "PPSA12345";
         return game;
     };
     RunReport::Collector collector(std::move(settings));
-    std::unique_lock held(metadata);
+    std::unique_lock held(*metadata);
     std::thread starter([&collector] { collector.Start(); });
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     auto done = std::async(std::launch::async, [&collector] { collector.Finish(RunReport::Exit::Abort, {RunReport::Kind::Assert, RunReport::Reason::Crash, std::nullopt}, std::nullopt); });
@@ -361,10 +361,10 @@ void StartDoesNotWaitForGameTest() {
 
 void CleanFinishReadsGameOnceTest() {
     Directory executable, user;
-    std::atomic<int> calls{0};
+    const auto calls = std::make_shared<std::atomic<int>>(0);
     auto settings = SettingsFor(executable.path, user.path, IdA);
-    settings.game = [&calls] {
-        ++calls;
+    settings.game = [calls] {
+        ++*calls;
         RunReport::GameInfo game;
         game.titleId = "PPSA12345";
         game.name = "Example Game";
@@ -373,7 +373,7 @@ void CleanFinishReadsGameOnceTest() {
     RunReport::Collector collector(std::move(settings));
     Require(collector.Start(), "the collector did not start");
     collector.Finish(RunReport::Exit::Clean, {}, 0);
-    Require(calls == 1 && Contains(Read(collector.ReportPath()), "\"titleId\": \"PPSA12345\""), "a clean finish did not read the game once");
+    Require(*calls == 1 && Contains(Read(collector.ReportPath()), "\"titleId\": \"PPSA12345\""), "a clean finish did not read the game once");
 }
 
 void ParentLinkTest() {
