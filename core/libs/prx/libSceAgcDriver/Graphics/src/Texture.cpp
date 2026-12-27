@@ -6810,7 +6810,7 @@ void StorageTexture::SetFlushingCheckHookForTest(void (*hook)(std::uint64_t addr
 }
 
 bool StorageTexture::UnwatchHookLocksGpu(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
-    if (MultisampleDccUnwatchLocksGpu(ranges)) return true;
+    if (MultisampleDccUnwatchLocksGpu(ranges) || StencilUnwatchLocksGpu(ranges)) return true;
     if (AnyPendingOverlaps(ranges)) return true;
     auto& live = Live();
     std::lock_guard lock(live.mutex);
@@ -6835,6 +6835,7 @@ void StorageTexture::InstallUnwatchHook() {
 void StorageTexture::SaveBeforeUnwatch(std::uint64_t address, std::size_t bytes) {
     if (bytes == 0) return;
     SaveMultisampleDccBeforeUnwatch(address, bytes);
+    SaveStencilBeforeUnwatch(address, bytes);
     std::vector<std::shared_ptr<StorageTexture>> overlapping;
     {
         auto& pending = Pending();

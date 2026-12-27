@@ -1512,15 +1512,17 @@ public:
         if ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) stencilFill.reset();
     }
 
-    void TakeStencilBaseline() {
+    void TakeStencilBaseline(bool leavingWatch = false) {
         const auto [begin, end] = staleStencilRange(*this);
         const auto bytes = static_cast<std::size_t>(end - begin);
-        if (GuestMemory::Watched(begin, bytes) || !GuestMemory::Accessible(reinterpret_cast<const void*>(begin), bytes)) {
+        if ((!leavingWatch && GuestMemory::Watched(begin, bytes)) || !GuestMemory::Accessible(reinterpret_cast<const void*>(begin), bytes)) {
+            StorageTexture::InstallUnwatchHook();
             stencilBaseline.clear();
             return;
         }
         stencilBaseline.resize(bytes);
-        GuestMemory::Read(begin, stencilBaseline);
+        if (leavingWatch) GuestMemory::ReadCommittedUnsynced(begin, stencilBaseline);
+        else GuestMemory::Read(begin, stencilBaseline);
     }
 
     void MarkStencilStale(bool written = false) {
@@ -6230,6 +6232,26 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
         entry.surface->NoteMemory();
     }
     return ranges;
+}
+
+bool StencilUnwatchLocksGpu(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    return std::ranges::any_of(ranges, [](const auto& range) { return range.first < range.second && overlapsStalePlane(range.first, range.second); });
+}
+
+void SaveStencilBeforeUnwatch(std::uint64_t address, std::size_t bytes) {
+    const auto end = address + bytes;
+    if (!overlapsStalePlane(address, end)) return;
+    RequireGpuLockBeforeImports("the stencil unwatch hook");
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    std::lock_guard lock(surfacesMutex());
+    for (const auto& surface : surfaces()) {
+        if (!surface->stencilStale) continue;
+        const auto [stencilBegin, stencilEnd] = staleStencilRange(*surface);
+        const auto stencilBytes = static_cast<std::size_t>(stencilEnd - stencilBegin);
+        if (stencilBegin >= end || address >= stencilEnd || !GuestMemory::Watched(stencilBegin, stencilBytes)) continue;
+        if (stencilWrittenSinceBaseline(*surface, stencilBegin, stencilBytes)) retireStencil(*surface);
+        else if (const auto* recorder = Recorder::Active(); recorder == nullptr || !recorder->PendingWriteOverlaps(stencilBegin, stencilBytes)) surface->TakeStencilBaseline(true);
+    }
 }
 
 DepthPlaneStoreStatistics DepthPlaneStoreCounts() {

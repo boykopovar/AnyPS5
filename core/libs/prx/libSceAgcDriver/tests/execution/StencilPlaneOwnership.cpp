@@ -246,6 +246,25 @@ void UnwatchedHandoff(Fixture& fixture, std::string_view mode) {
     if (gpuAfter) fixture.CheckDepth(2u);
 }
 
+void LeavesWatch(Fixture& fixture, std::string_view mode) {
+    const auto store = [&] {
+        std::memset(reinterpret_cast<void*>(fixture.Stencil()), 5, Block);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+    };
+    fixture.Write(0u, 203u);
+    if (mode == "leaves_watch_cpu_before") store();
+    AgcDriver::GuestMemory::Unwatch(fixture.Stencil(), Block);
+    Require(!AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block), "the stencil plane stayed write-watched");
+    if (mode == "leaves_watch_cpu_after") store();
+    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(fixture.Stencil(), Block));
+    fixture.device.WaitIdle();
+    std::vector<std::byte> bytes(Block);
+    AgcDriver::GuestMemory::ReadCommitted(fixture.Stencil(), bytes);
+    const auto expected = mode == "leaves_watch" ? std::byte{203} : std::byte{5};
+    const auto kept = std::ranges::count(bytes, expected);
+    Require(kept == Block, std::to_string(kept) + " of " + std::to_string(Block) + (expected == std::byte{5} ? " bytes the CPU stored over a drawn stencil plane that leaves the write watch are kept" : " bytes of a drawn stencil plane that left the write watch reached memory"));
+}
+
 void PendingClear(Fixture& fixture) {
     auto surface = fixture.Surface(0u);
     surface.htile = fixture.Stencil(3u);
@@ -285,12 +304,13 @@ int main(int argc, char** argv) {
         if (mode == "write" || mode == "d16") SharedWrites(fixture);
         else if (mode == "alternate") AlternatingWrites(fixture);
         else if (mode == "readonly") ReadOnly(fixture);
-        else if (mode == "cpu" || mode == "cpu_fresh") {
+        else if (mode == "cpu" || mode == "cpu_fresh" || mode.starts_with("leaves_watch")) {
             if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block)) {
                 std::puts("skipped, guest write watch unavailable");
                 return VulkanTestSkipped;
             }
-            CpuStore(fixture, mode == "cpu_fresh");
+            if (mode.starts_with("leaves_watch")) LeavesWatch(fixture, mode);
+            else CpuStore(fixture, mode == "cpu_fresh");
         } else if (mode == "unwatched_cpu_fresh" || mode == "unwatched_cpu_reused" || mode == "unwatched_cpu_after" || mode == "unwatched_gpu_after") {
             UnwatchedHandoff(fixture, mode);
         } else if (mode == "clear") PendingClear(fixture);
