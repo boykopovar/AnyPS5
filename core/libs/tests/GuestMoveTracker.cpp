@@ -3,10 +3,23 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <stdexcept>
 
 namespace {
 
 void Require(bool value) { if (!value) std::abort(); }
+
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
 
 constexpr int kErrInvalidArg = static_cast<int>(0x80ef0003);
 constexpr std::uint32_t kFill = 0xaaaaaaaau;
@@ -52,11 +65,12 @@ int main() {
     Require(sceMoveTrackerGetWorkingMemorySize(nullptr, nullptr) == kErrInvalidArg);
     Require(errno == 71);
     errno = 71;
-    Require(sceMoveTrackerGetWorkingMemorySize(reinterpret_cast<std::uint32_t*>(0x10), processing.data()) == kErrInvalidArg);
-    Require(errno == 71);
+    Require(Faults([&] { sceMoveTrackerGetWorkingMemorySize(reinterpret_cast<std::uint32_t*>(0x10), processing.data()); }, "sceMoveTrackerGetWorkingMemorySize"));
+    Require(errno == 71 && processing[0] == kFill);
     errno = 71;
-    Require(sceMoveTrackerGetWorkingMemorySize(total.data(), reinterpret_cast<std::uint32_t*>(0x10)) == kErrInvalidArg);
-    Require(errno == 71);
+    Require(Faults([&] { sceMoveTrackerGetWorkingMemorySize(total.data(), reinterpret_cast<std::uint32_t*>(0x10)); }, "sceMoveTrackerGetWorkingMemorySize"));
+    Require(errno == 71 && total[0] == 0xa00000);
+    total[0] = kFill;
     errno = 71;
     Require(sceMoveTrackerGetWorkingMemorySize(total.data(), nullptr) == kErrInvalidArg);
     Require(errno == 71);

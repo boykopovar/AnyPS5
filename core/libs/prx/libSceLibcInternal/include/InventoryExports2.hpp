@@ -34,5 +34,4 @@ double APS5_VABI _Tan_nid_postfix(double x, int quadrants);
 int APS5_VABI _Strcollx_nid_postfix(const char* s1, const char* s2, LibcCollationState* state);
 
 int APS5_VABI _ZN6Dinkum7codecvt10_Cvt_checkEmm_nid_postfix();
-int APS5_VABI _ZNKSt24_Iostream_error_category7messageEi_nid_postfix();
 }

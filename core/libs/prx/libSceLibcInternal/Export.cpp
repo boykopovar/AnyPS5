@@ -313,6 +313,8 @@ APS5_EXPORT("9HILqEoh24E", sceLibcInternalPending4_109_nid_no_patch);
 
 [[noreturn]] void APS5_VABI sceLibcInternalPending4_123_nid_no_patch(const char* message, const GuestLocale::String* path1,
     const GuestLocale::String* path2, LibcException::ErrorCode code) {
+    if (message == nullptr || path1 == nullptr || path2 == nullptr || code.category == nullptr)
+        GuestFault_nid_no_patch(__func__);
     FilesystemErrorTwoPaths_nid_no_patch(message, path1, path2, code);
 }
 APS5_EXPORT("Wut42WAe7Rw", sceLibcInternalPending4_123_nid_no_patch);
@@ -603,7 +605,7 @@ int APS5_VABI _Atthreadexit_nid_postfix(void (APS5_VABI *func)()) {
 
 size_t APS5_VABI _CStrftime_nid_postfix(char* destination, size_t count, const char* format, const GuestTm* time, const GuestLocale::TimeInfo* names) {
     const std::string formatText = CStrftimeFormat(format, names, time);
-    return strftime_nid_postfix(destination, count, formatText.c_str(), time);
+    return strftime_nid_no_patch(destination, count, formatText.c_str(), time);
 }
 
 size_t APS5_VABI _CStrxfrm_nid_postfix(char* destination, const char* source, size_t count) {
@@ -626,12 +628,13 @@ int APS5_VABI _Closreg_nid_postfix() {
 int APS5_VABI _Daysto_nid_postfix(int year, int month) {
     static constexpr short DaysBeforeMonth[12] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
     static constexpr short LeapDaysBeforeMonth[12] = {0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335};
-    if (month < 0 || month >= 12) throw std::out_of_range("_Daysto: the month index is outside the twelve-entry tables");
     const auto bits = static_cast<std::uint32_t>(year);
     std::uint32_t leapDays = 0;
     if (year > 0) leapDays = (bits - 1u) >> 2;
     else if (year <= -4) leapDays = ((4u - bits) >> 2) + 1u;
     const bool common = (bits & 3u) != 0 || year == 0;
+    if (!common && (month == -1 || month == 12)) return static_cast<int>(leapDays);
+    if (month < 0 || month >= 12) throw std::out_of_range("_Daysto: the month index is outside the twelve-entry tables");
     return static_cast<int>(leapDays + static_cast<std::uint32_t>(common ? DaysBeforeMonth[month] : LeapDaysBeforeMonth[month]));
 }
 

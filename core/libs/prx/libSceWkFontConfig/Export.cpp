@@ -68,15 +68,13 @@ int APS5_VABI sceWkFontConfigGetFont(void* font, std::uint32_t fontId, const voi
         const auto* bytes = static_cast<const std::uint8_t*>(attr);
         std::uint32_t size = 0;
         if (!GuestCopyIn_nid_no_patch(&size, bytes, sizeof(size))) {
-            NotImplemented_nid_no_patch(__func__);
-            return 0;
+            GuestFault_nid_no_patch(__func__);
         }
         if (size != WkFontConfigAttrSize) return SCE_WK_FONT_CONFIG_ERROR_INVALID_ARGUMENT;
         for (const auto& limit : WkFontConfigAttrLimits) {
             std::uint32_t value = 0;
             if (!GuestCopyIn_nid_no_patch(&value, bytes + limit.offset, sizeof(value))) {
-                NotImplemented_nid_no_patch(__func__);
-                return 0;
+                GuestFault_nid_no_patch(__func__);
             }
             if (value > limit.maximum) return SCE_WK_FONT_CONFIG_ERROR_INVALID_ARGUMENT;
         }
