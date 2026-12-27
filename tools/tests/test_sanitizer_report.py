@@ -159,6 +159,38 @@ class SanitizerReportTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("4 tests: 0 passed, 2 skipped, 2 failed.", stdout)
 
+    def test_ctest_skip_does_not_hide_a_sanitizer_finding(self):
+        skip_code = '<skipped message="SKIP_RETURN_CODE=77"/>'
+        skip_regex = '<skipped message="SKIP_REGULAR_EXPRESSION_MATCHED"/>'
+        overflow = "setup.cpp:10:15: runtime error: signed integer overflow"
+        summary = "SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior setup.cpp:10:15"
+        path = self.write(suite(
+            case("code", "notrun", skip_code + f"<system-out>{overflow}</system-out>"),
+            case("regex", "notrun", skip_regex + f"<system-out>device unavailable\n{summary}</system-out>"),
+            case("clean", "notrun", skip_code + "<system-out>runtime error: device unavailable</system-out>"),
+        ))
+        output = Path(self.directory.name) / "summary.md"
+        code, stdout, stderr = self.run_main(path, "--json", "--summary", output)
+        self.assertEqual((code, stderr), (1, ""))
+        tests = json.loads(stdout)["tests"]
+        self.assertEqual([(test["name"], test["outcome"], test["unexpected"]) for test in tests],
+                         [("clean", "skipped", False), ("code", "failed", True), ("regex", "failed", True)])
+        markdown = output.read_text(encoding="utf-8")
+        self.assertIn("3 tests: 0 passed, 1 skipped, 2 failed.", markdown)
+        self.assertIn(f"| `code` | {overflow} |", markdown)
+        self.assertIn(f"| `regex` | {summary} |", markdown)
+
+    def test_unrun_and_disabled_tests_keep_their_status(self):
+        output = "<system-out>ERROR: AddressSanitizer: invalid access</system-out>"
+        path = self.write(suite(
+            case("missing", "notrun", '<skipped message="Unable to find executable"/>' + output),
+            case("disabled", "disabled", output),
+            case("skipped", "run", "<skipped/>" + output),
+        ))
+        self.assertEqual(sanitizer_report.results(path), {
+            "missing": "notrun", "disabled": "skipped", "skipped": "skipped",
+        })
+
     def test_known_failure_cannot_hide_a_test_that_did_not_run(self):
         path = self.write(suite(
             case("fiber", "notrun", '<skipped message="Unable to find executable"/>'),

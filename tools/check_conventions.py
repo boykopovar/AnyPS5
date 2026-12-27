@@ -371,15 +371,10 @@ class Check:
         fragments = [path for path in sorted(self.tree) if is_debt_fragment(path)]
         if fragments:
             import debt_fold
-            with tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                for path in list(texts) + fragments:
-                    (root / path).parent.mkdir(parents=True, exist_ok=True)
-                    (root / path).write_bytes(self.blob(path))
-                try:
-                    folded, _ = debt_fold.fold(root, write=False)
-                except debt_fold.FoldError:
-                    folded = {}
+            try:
+                folded = debt_fold.fold_blobs({path: self.blob(path) for path in list(texts) + fragments})
+            except debt_fold.FoldError:
+                folded = {}
             texts.update({debt_fold.debt_file(library): text for library, text in folded.items()})
         return [entry for path, text in texts.items() for entry in silent_stub_debt(text, path)]
 
@@ -684,50 +679,40 @@ class Check:
                 else:
                     merged[path] = self.merged_with_target(path, target.get(path))
 
-        def write(root, files):
-            for path, data in files.items():
-                (root / path).parent.mkdir(parents=True, exist_ok=True)
-                (root / path).write_bytes(data)
-
-        def problems(root):
+        def problems(files):
             try:
-                debt_fold.fold(root, write=False)
+                debt_fold.fold_blobs(files)
             except debt_fold.FoldError as error:
                 return str(error).split("\n")
             return []
 
-        with tempfile.TemporaryDirectory() as directory:
-            write(Path(directory), target)
-            already = set(problems(Path(directory)))
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            write(root, merged)
-            for problem in problems(root):
-                found = [(path, int(line)) for path, line in re.findall(r"(\S+\.md):(\d+)", problem)]
-                ours = [place for place in found if place[0] in changed]
-                if ours:
-                    self.report("debt-fragment", ours[0][0], ours[0][1], problem)
-                elif found and problem not in already:
-                    self.report("debt-fragment", found[0][0], found[0][1], problem)
-            for path in sorted(changed):
-                try:
-                    operations = debt_fold.parse(root / path, root)
-                except debt_fold.FoldError:
-                    continue
-                for operation in operations:
-                    for entry in debt_fold.units(operation.body).values():
-                        if not entry.startswith("- "):
-                            continue
-                        name = debt_name(entry)
-                        expected = f"{DEBT_DIR}{name}.md" if name else DEBT
-                        if expected != debt_fold.debt_file(operation.library):
-                            self.report("debt-file", path, operation.line, expected)
-                        first = entry.split("\n")[0]
-                        if long_debt_entry(first):
-                            self.report("debt-length", path, operation.line, f"{len(first)} characters")
-                        for label in debt_labels(entry):
-                            if label not in known:
-                                self.report("debt-labels", path, operation.line, label)
+        already = set(problems(target))
+        for problem in problems(merged):
+            found = [(path, int(line)) for path, line in re.findall(r"(\S+\.md):(\d+)", problem)]
+            ours = [place for place in found if place[0] in changed]
+            if ours:
+                self.report("debt-fragment", ours[0][0], ours[0][1], problem)
+            elif found and problem not in already:
+                self.report("debt-fragment", found[0][0], found[0][1], problem)
+        for path in sorted(changed):
+            try:
+                operations = debt_fold.parse_fragment(merged, path)
+            except debt_fold.FoldError:
+                continue
+            for operation in operations:
+                for entry in debt_fold.units(operation.body).values():
+                    if not entry.startswith("- "):
+                        continue
+                    name = debt_name(entry)
+                    expected = f"{DEBT_DIR}{name}.md" if name else DEBT
+                    if expected != debt_fold.debt_file(operation.library):
+                        self.report("debt-file", path, operation.line, expected)
+                    first = entry.split("\n")[0]
+                    if long_debt_entry(first):
+                        self.report("debt-length", path, operation.line, f"{len(first)} characters")
+                    for label in debt_labels(entry):
+                        if label not in known:
+                            self.report("debt-labels", path, operation.line, label)
 
     def workflows(self):
         for path in sorted(self.status):

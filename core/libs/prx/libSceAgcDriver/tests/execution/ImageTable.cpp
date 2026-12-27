@@ -4755,7 +4755,7 @@ void RunPixelCustomBorderTests(AgcDriver::VulkanDevice& device) {
     static std::array<BorderTable, 2> colors{{{{1.0f, 0.0f, 0.0f, 1.0f}}, {{0.0f, 1.0f, 0.0f, 1.0f}}}};
     PixelRegistration registeredColors(colors.data(), sizeof(colors));
     auto sampler = SamplePointSampler;
-    sampler[0] |= 4u;
+    sampler[0] |= 6u;
     sampler[3] = 3u << 30u;
     for (std::size_t index = 0u; index < colors.size(); ++index) {
         const auto base = reinterpret_cast<std::uintptr_t>(colors[index].color.data());
