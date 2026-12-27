@@ -2451,6 +2451,28 @@ class CompareTests(unittest.TestCase):
         self.assertIsNone(compared["missingFunctions"])
         self.assertEqual(compared["missingFunctionsTruncated"], {"before": None, "now": None})
 
+    def test_persistent_missing_call_changes_rank_by_absolute_delta_and_mark_partial(self):
+        before = {"missing": [{"library": "libSceNet", "name": "A", "calls": 5},
+                              {"library": "libSceNet", "name": "Z", "calls": 0},
+                              {"library": "libSceNet", "name": "gone", "calls": 12}],
+                  "truncated": {"functions": 3}}
+        now = {"missing": [{"library": "libSceNet", "name": "A", "calls": 2},
+                           {"library": "libSceNet", "name": "Z", "calls": 200},
+                           {"library": "libSceNet", "name": "new", "calls": 80}],
+               "truncated": {"functions": 0}}
+        previous = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 1.0, "report": before}])
+        summary = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 1.0, "report": now}])
+        compared = feature("compare_runs")(summary, previous)["PPSA00001"]
+        self.assertEqual(compared["missingFunctionCallChanges"], {"partial": True, "changes": [
+            {"library": "libSceNet", "name": "Z", "before": 0, "now": 200, "delta": 200},
+            {"library": "libSceNet", "name": "A", "before": 5, "now": 2, "delta": -3},
+        ]})
+        lines = feature("render_compare")({"PPSA00001": compared})
+        ranking = next(line for line in lines if "largest persistent missing-function call changes" in line)
+        self.assertIn("(partial; retained entries only): libSceNet/Z +200, libSceNet/A -3", ranking)
+        self.assertNotIn("libSceNet/new", ranking)
+        self.assertNotIn("libSceNet/gone", ranking)
+
     def test_named_missing_function_without_a_library_still_compares(self):
         before = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 1.0,
                                          "report": {"missing": [{"name": "sceExample", "calls": 2}]}}])
