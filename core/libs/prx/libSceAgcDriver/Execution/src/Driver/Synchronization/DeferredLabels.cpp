@@ -143,6 +143,7 @@ bool Driver::submitIfGpuIdle(VulkanDevice& localDevice, bool draws) {
     if (localDevice.SubmittedWorkRunning()) return false;
     const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GpuIdle);
     localDevice.SubmitRecorded(draws);
+    Graphics::Recorder::NoteEarlySubmit();
     return true;
 }
 

@@ -605,6 +605,7 @@ void SubtractCount(std::atomic<std::uint64_t>& counter, std::uint64_t count) {
 std::atomic<std::uint64_t> workSinceSubmit{0};
 std::atomic<std::uint64_t> openGuestWork{0};
 std::atomic<std::uint64_t> workAtIdleProbe{0};
+std::atomic<bool> submittedEarly{false};
 
 // APS5_COUNT_ALL_COMPLETION_LABELS=1: a completion label also stored on the GPU counts as pending
 // from its registration, as before (see Recorder::AfterCompletions).
@@ -1661,6 +1662,7 @@ Recorder::~Recorder() {
         workSinceSubmit.store(0, std::memory_order_release);
         openGuestWork.store(0, std::memory_order_release);
         workAtIdleProbe.store(0, std::memory_order_release);
+        submittedEarly.store(false, std::memory_order_release);
     }
     {
         // A thread that released the mutex around a wait on this recorder re-checks the id when it
@@ -1794,7 +1796,7 @@ std::uint64_t Recorder::OpenGuestWork() {
 }
 
 bool Recorder::HasOpenWork() {
-    return RecordedWorkSinceSubmit() != 0 || OpenGuestWork() != 0;
+    return RecordedWorkSinceSubmit() != 0 || OpenGuestWork() != 0 || submittedEarly.load(std::memory_order_relaxed);
 }
 
 bool Recorder::IdleProbeDue(std::uint64_t step) {
@@ -1804,6 +1806,11 @@ bool Recorder::IdleProbeDue(std::uint64_t step) {
 void Recorder::NoteIdleProbe() {
     GuestMemory::AssertGpuLockHeld("Recorder::NoteIdleProbe");
     workAtIdleProbe.store(OpenGuestWork(), std::memory_order_relaxed);
+}
+
+void Recorder::NoteEarlySubmit() {
+    GuestMemory::AssertGpuLockHeld("Recorder::NoteEarlySubmit");
+    submittedEarly.store(true, std::memory_order_relaxed);
 }
 
 namespace {
@@ -6006,6 +6013,7 @@ void Recorder::Submit() {
         workSinceSubmit.store(0, std::memory_order_relaxed);
         openGuestWork.store(0, std::memory_order_relaxed);
         workAtIdleProbe.store(0, std::memory_order_relaxed);
+        submittedEarly.store(false, std::memory_order_relaxed);
     }
     dropStaleHoldKept();
     if (open == nullptr) return;

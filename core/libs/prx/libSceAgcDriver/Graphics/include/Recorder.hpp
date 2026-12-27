@@ -723,6 +723,7 @@ public:
     static bool HasOpenWork();
     static bool IdleProbeDue(std::uint64_t step);
     static void NoteIdleProbe();
+    static void NoteEarlySubmit();
     bool NoteGuestWork(VkCommandBuffer commands);
     bool OpenGuestWorkForTest() const;
 

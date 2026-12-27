@@ -235,6 +235,19 @@ void CheckIdleGpu(AgcDriver::VulkanDevice& device, const GuestBlock& block, cons
     std::cout << "batch cap: " << site << " submitted at the idle cap of " << idleCap << " to an idle GPU\n";
 }
 
+void CheckFillBehindIdleSubmit(AgcDriver::VulkanDevice& device, const GuestBlock& block, const ShaderRecompiler::RecompileResult& work, std::uint64_t idleCap) {
+    OpenBatch(device, block);
+    CountWork(idleCap);
+    RecordWork(device, work, idleCap);
+    Fire(device, false);
+    const std::array<std::uint32_t, 4> zero{};
+    Require(Recorder::Active()->OpenBatchSerial() == 0 && device.FillBuffer(block.Address() + BlockBytes - 16, 16, zero), "batch cap: no fill was recorded behind a submit to an idle GPU");
+    Require(Recorder::Active()->OpenBatchSerial() != 0 && Recorder::RecordedWorkSinceSubmit() == 0 && Recorder::OpenGuestWork() == 0, "batch cap: the fill behind a submit to an idle GPU counts as a draw");
+    DriverTestAccess::SubmitOpenWork();
+    Require(Recorder::Active()->OpenBatchSerial() == 0, "batch cap: the end of a submission left a fill open that followed a submit to an idle GPU");
+    device.WaitIdle();
+}
+
 struct QueuedCommitBatches {
     AgcDriver::VulkanDevice* device = nullptr;
     std::uint64_t epoch = 0;
@@ -371,6 +384,7 @@ int RunIdle(std::uint64_t expected) {
             CheckBusyGpu(*device, block, work, cap, packets);
         }
         Require(DrawPipeline::Depth() > QueuedCommits, "batch cap: the draw pipeline does not hold " + std::to_string(QueuedCommits) + " commits");
+        CheckFillBehindIdleSubmit(*device, block, work, expected);
         CheckQueuedDraws(*device, work, expected);
         CheckQueuedDispatches(*device, block.Data(), expected);
     }
