@@ -570,14 +570,15 @@ function renderResult() {
 
 async function selectInputs(inputs) {
   if (working || !supported || !inputs.length) return;
-  const unsupported = inputs.filter(input => !input.files && !input.name.toLowerCase().endsWith(".zip"));
+  const isFolder = input => Boolean(input.files || input.folder);
+  const unsupported = inputs.filter(input => !isFolder(input) && !input.name.toLowerCase().endsWith(".zip"));
   if (unsupported.length) {
     await fail(() => translate(locale, "unsupportedBatchInputs", { names: unsupported.map(input => input.name).join(", ") }), {
       input: inputs.map(item => item.name).filter(Boolean).join(", ")
     });
     return;
   }
-  if (inputs.length > 1 && inputs.some(input => input.files)) {
+  if (inputs.length > 1 && inputs.some(isFolder)) {
     await fail(() => translate(locale, "batchZipOnly"), { input: inputs.map(item => item.name).filter(Boolean).join(", ") });
     return;
   }
