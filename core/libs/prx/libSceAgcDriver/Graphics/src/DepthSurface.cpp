@@ -5724,8 +5724,9 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     const bool inherits = owner != depthOwners().end() && owner->second.surface->active->load(std::memory_order_acquire) && !owner->second.surface->retired;
     surface->clearDepth = target.clearDepth;
     surface->clearStencil = target.clearStencil;
+    const bool joinsHtile = created || surface->htileTarget.htileAddress != target.htileAddress;
     if (target.samples == 1u) bindHtile(*surface, target);
-    cleared = cleared || (!surface->shaderCleared && sharesShaderClear(*surface, target));
+    cleared = cleared || (joinsHtile && !surface->shaderCleared && sharesShaderClear(*surface, target));
     const bool takesClear = cleared || surface->shaderCleared || (htileCleared & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u;
     const auto stencilOwner = stencilOwners().find({context.device, target.stencilAddress});
     const bool stencilRebound = stencilOwner == stencilOwners().end() || stencilOwner->second.surface != surface;
