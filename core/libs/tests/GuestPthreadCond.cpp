@@ -114,6 +114,9 @@ int main() {
     Require(Faults([&] { pthread_cond_init_nid_postfix(nullptr, nullptr); }));
     Require(Faults([&] { pthread_cond_init_nid_postfix(nullptr, &attr); }));
     Require(Faults([&] { pthread_cond_destroy_nid_postfix(nullptr); }));
+    Require(Faults([&] { scePthreadCondInit(nullptr, nullptr, nullptr); }));
+    Require(Faults([&] { scePthreadCondInit(nullptr, &attr, "null"); }));
+    Require(Faults([&] { scePthreadCondDestroy(nullptr); }));
     Require(Faults([&] { pthread_cond_signal_nid_postfix(nullptr); }));
     Require(Faults([&] { pthread_cond_broadcast_nid_postfix(nullptr); }));
     Require(pthread_cond_wait_nid_postfix(nullptr, &mutex) == POSIX_EINVAL);

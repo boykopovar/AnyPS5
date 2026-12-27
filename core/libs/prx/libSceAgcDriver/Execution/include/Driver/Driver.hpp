@@ -87,6 +87,8 @@ public:
     void WaitDeviceIdle();
     bool WaitSubmissionPacedFor(std::chrono::milliseconds timeout, bool allowGraphicsLabelWait);
     void ResetReplayQueueState();
+    void SetPacketObserver(IPacketObserver* observer);
+    void FinishObservedWork(std::uint32_t queue);
     std::uint32_t ReserveEopFlip(const FlipInfo& info);
     std::uint32_t ReserveEopFlipAt(const FlipInfo& info, std::uint32_t token);
     std::vector<std::uint32_t> PendingEopFlipTokens();
@@ -136,7 +138,7 @@ public:
     static void tagVariantRuns(DispatchVariant& variant, std::span<const ShaderRecompiler::MemoryRegion> regions, const ShaderRecompiler::SrtUserDataUse& use, bool eligible, std::uint32_t hiddenWords, std::span<const std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> supplied = {});
     static void tagUserValueWords(DispatchVariant& variant, const DrawProgram& program);
     static std::uint64_t relocatedContentKey(const RelocatableUserWord& word, std::uint32_t value, bool& readable);
-    static void applyShaderDataPatches(DispatchVariant& variant);
+    static void applyShaderDataPatches(DispatchVariant& variant, const std::vector<std::uint32_t>* dataWords = nullptr);
     static std::string dumpRequest(std::uint64_t address, const ShaderRecompiler::RecompileRequest& request, std::string_view suffix = {});
     static void reportSkip(const char* kind, const std::string& what);
     DrawEntryCounters DrawCacheCounters();
@@ -211,6 +213,7 @@ private:
     void finishFlipWork(const std::shared_ptr<FlipWork>& work, std::uint64_t workSerial);
     std::uint64_t submitFlipWork(std::uint32_t queue, SubmitCause cause);
     void waitFlipWork(std::uint64_t workSerial);
+    static void waitRecordedWork(std::shared_ptr<VulkanDevice> localDevice, std::uint64_t workSerial);
     static void noteCensusCommands(Submission& submission);
     static QueueCensusSegment censusSegment(const Submission& submission);
     static void censusFailureReport() noexcept;
@@ -297,7 +300,8 @@ private:
     static void patchForwardedWord(ShaderRecompiler::RecompileResult& result, std::uint32_t slot, std::uint32_t value);
     void learnPendingRelocation(std::uint64_t key);
     void learnPendingRelocation(const DrawRelocationPending& pending);
-    void relocateDrawEntry(const QueueState& queue, std::uint64_t alias, std::shared_ptr<DrawEntry>& entry, std::shared_ptr<const DrawDecode>& decode, std::vector<DrawUserPatch>& patches);
+    void findRelocationDonor(const QueueState& queue, std::uint64_t alias, std::shared_ptr<DrawEntry>& donor, std::shared_ptr<const DrawDecode>& decode, std::vector<DrawUserPatch>& patches);
+    static std::shared_ptr<DrawEntry> relocateDrawEntry(const std::shared_ptr<DrawEntry>& donor, std::span<const DrawUserPatch> patches, std::uint64_t& refused);
     void reportDrawRelocation();
     static bool dispatchRelocationEnabled();
     void learnDispatchRelocation(std::uint64_t identity, std::uint64_t key, const DispatchVariant& variant, std::span<const std::uint32_t> userData);
@@ -320,6 +324,7 @@ private:
     static std::uint32_t drawUserWord(const DrawProgram& program, std::int32_t sgpr);
     DrawVerdict draw(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::size_t packetOffset, std::string& rejected, DrawSplit& split);
     DrawVerdict drawLateTestMergeSplit(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::size_t packetOffset, const DrawSplit& split, std::string& rejected);
+    void resolveDrawStages(DrawTail& tail);
     DrawVerdict finishDraw(DrawTail& tail, PerformanceTimer& timing);
     void restartFinishedDraw(DrawTail& tail);
     void addDriverPhases(DispatchClass which, const std::array<double, DriverPhaseCount>& ms, bool hit, bool validated);
@@ -424,6 +429,7 @@ private:
     bool captureStable(std::span<const ShaderRecompiler::MemoryRegion> captured);
     bool validateCaptured(std::uint64_t program, std::uint32_t queue, std::span<const ShaderRecompiler::MemoryRegion> captured, const ShaderRecompiler::RecompileResult& compiled, bool inPlace, const PendingView& view, bool* unmapped = nullptr, std::optional<SampledReadScope>* sampling = nullptr, const DataMask* data = nullptr, std::span<const VouchedRegions> vouched = {});
     static void appendEntryRegions(const DispatchVariant& variant, std::vector<ShaderRecompiler::MemoryRegion>& regions, const std::vector<std::uint32_t>* words = nullptr);
+    static void writeDataWords(ShaderRecompiler::RecompileResult& result, const DispatchVariant& variant, const std::vector<std::uint32_t>& words);
     static std::shared_ptr<const ShaderRecompiler::RecompileResult> patchDataWords(const DispatchVariant& variant, const std::vector<std::uint32_t>& words);
     bool syncPendingRuns(std::uint64_t program, std::uint32_t queue, const ShaderRecompiler::RecompileResult& compiled, std::span<const ShaderRecompiler::MemoryRegion> regions, std::uint64_t& synced, PendingView& pending, std::optional<SampledReadScope>& sampling, std::span<const VouchedRegions> skipped = {}, const PreparedShaderState::UserDataLink* linking = nullptr);
     EntryOutcome validateVariant(std::uint64_t program, std::uint32_t queue, const DispatchVariant& variant, std::span<const ShaderRecompiler::MemoryRegion> regions, std::uint64_t& imagesFlushed, std::uint64_t& runsSynced, std::optional<SampledReadScope>& sampling, std::vector<std::pair<std::uint32_t, std::uint32_t>>* live = nullptr);
@@ -492,8 +498,11 @@ private:
     static bool labelTryEachPacket();
     static std::chrono::microseconds labelFlushDeadline();
     static std::chrono::microseconds labelIdleDeadline();
+    static std::chrono::microseconds labelIdleFallbackDeadline();
     static std::chrono::microseconds labelFlushBusyDeadline();
     static bool labelFlushDue();
+    static std::chrono::microseconds labelTrappedDeadline();
+    static bool pendingLabelDue(std::chrono::steady_clock::time_point now, std::chrono::microseconds deadline);
     static bool completionsPending();
     static bool reapEachPacket();
     static std::uint64_t batchCap();
@@ -577,6 +586,7 @@ private:
 
     std::list<std::uint64_t> dispatchOrder;
     AgcDriver::Mutex dispatchCacheMutex;
+    AgcDriver::Mutex splitTableCallMutex;
     std::unordered_map<std::uint64_t, std::vector<DispatchDonor>> dispatchDonors;
     DispatchRelocationCounters dispatchRelocationCounters;
     std::uint64_t dispatchCacheHits = 0;
@@ -644,6 +654,7 @@ private:
     std::vector<std::shared_ptr<VulkanDevice>> replacedDevices;
     std::stop_token shutdownToken = LibcShutdownToken_nid_postfix();
     DeviceUseGate deviceReplacement;
+    std::atomic<IPacketObserver*> packetObserver{nullptr};
     std::uint64_t accepted = 0;
     std::uint64_t completed = 0;
     std::uint64_t queue0ExecutingSerial = 0;

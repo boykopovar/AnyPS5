@@ -35,6 +35,14 @@ bool Ready(int descriptor, bool write, std::int64_t* data, bool* eof);
 int Poll(KernelSocketPoll::Entry* entries, int count, int timeoutMilliseconds);
 #ifdef _WIN32
 bool PipeReady(int descriptor, short events, short& revents);
+struct Traffic {
+    std::uint64_t arrived = 0;
+    std::uint64_t unsizedReceives = 0;
+    std::uint64_t refusedSends = 0;
+    bool settled = true;
+};
+bool MeasureTraffic(int descriptor, bool write, Traffic& traffic);
+std::weak_ptr<const void> Identity(int descriptor);
 #endif
 struct Interest {
     int descriptor;
@@ -45,6 +53,9 @@ bool Wake(const std::weak_ptr<WakerState>& waker);
 bool WaitAny(const std::vector<Interest>& interests, std::uint64_t deadlineNanos);
 bool PipeReadState(int descriptor, std::int64_t* data, bool* eof);
 bool PipeWriteState(int descriptor, std::int64_t* data, bool* eof, bool* writable);
+#ifdef _WIN32
+bool PipeWriteSpace(void* handle, std::int64_t* space, bool* closed);
+#endif
 std::int64_t Readv(int descriptor, const Iovec* iov, int iovcnt);
 std::int64_t Writev(int descriptor, const Iovec* iov, int iovcnt);
 }
