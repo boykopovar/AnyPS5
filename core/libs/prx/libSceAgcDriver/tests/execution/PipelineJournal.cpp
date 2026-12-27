@@ -1188,6 +1188,17 @@ std::map<std::filesystem::path, std::string> PipelineBlobs(const std::filesystem
     return blobs;
 }
 
+std::size_t DriverCacheBytes(const AgcDriver::VulkanDevice& device) {
+    const auto context = device.graphicsContext();
+    Require(context.pipelineCache != VK_NULL_HANDLE, "the recording device has no pipeline cache");
+    const auto getData = context.Function<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData");
+    std::size_t bytes = 0;
+    Require(getData(context.device, context.pipelineCache, &bytes, nullptr) == VK_SUCCESS, "the driver did not name the size of its pipeline cache");
+    std::vector<std::byte> data(bytes);
+    Require(getData(context.device, context.pipelineCache, &bytes, data.data()) >= VK_SUCCESS, "the driver did not return its pipeline cache");
+    return bytes;
+}
+
 #ifdef __APPLE__
 void WarmMemoryCapTests(const char* tool, const std::filesystem::path& directory) {
     using namespace NarrowConstantStoreFixture;
@@ -1247,6 +1258,7 @@ int CompileOnlyReplayTests() {
     Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
     const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
     std::optional<ShaderRecompiler::DescriptorTargetLimits> recordedLimits;
+    bool driverHasCache = false;
     {
         const auto lockPath = directory / "pipelines.journal.users";
         std::filesystem::remove(lockPath);
@@ -1286,12 +1298,11 @@ int CompileOnlyReplayTests() {
         Draw(*device, DecodeTarget(target), Program(red));
         device->WaitIdle();
         AgcDriver::Graphics::FlushPipelineJournal();
+        driverHasCache = DriverCacheBytes(*device) >= sizeof(VkPipelineCacheHeaderVersionOne);
     }
     Require(Use::TryAcquire(directory, Use::Mode::Exclusive) != nullptr, "the closed device still holds the cache-use lock");
-    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-        const auto name = entry.path().filename().string();
-        if (name.starts_with("vk-pipelines-") && name.ends_with(".bin")) std::filesystem::remove(entry.path());
-    }
+    for (const auto& [name, bytes] : PipelineBlobs(directory)) std::filesystem::remove(directory / name);
+    if (!driverHasCache) std::puts("the driver returns no pipeline cache with a whole header: the compile-only device's file is not checked");
     const auto journalBytes = ReadFileBytes(journalPath);
     const auto before = Snapshot();
     {
@@ -1311,7 +1322,7 @@ int CompileOnlyReplayTests() {
     }
     Require(ReadFileBytes(journalPath) == journalBytes, "compile-only build changed the journal");
     const auto blobs = PipelineBlobs(directory);
-    Require(!blobs.empty() && std::ranges::any_of(blobs, [](const auto& blob) { return !blob.second.empty(); }), "the compile-only device did not save its pipeline cache");
+    Require(!driverHasCache || std::ranges::any_of(blobs, [](const auto& blob) { return !blob.second.empty(); }), "the compile-only device did not save its pipeline cache");
     {
         AgcDriver::VulkanDevice dryRun(CompileOnly{CompileOnly::Warm::DryRun});
         const auto totals = dryRun.WarmPipelineJournal();

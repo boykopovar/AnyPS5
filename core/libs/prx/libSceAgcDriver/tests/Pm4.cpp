@@ -988,7 +988,6 @@ void testImmediateHighDword() {
     };
     for (const bool compute : {false, true}) {
         for (const std::uint8_t twoDwords : {0, 1}) {
-            if (!compute && twoDwords == 0) continue;
             const auto stores = run([&](CommandBuffer* buffer) {
                 const auto target = reinterpret_cast<std::uint64_t>(data.data());
                 if (compute) sceAgcAcbCopyData(buffer, 2, 0, target, 5, 0, immediate, twoDwords, 1);

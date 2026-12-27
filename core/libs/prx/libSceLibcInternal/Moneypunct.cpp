@@ -74,7 +74,7 @@ struct ScopedLocinfo {
 
 template<typename Text> Text* MakeMoneyString(const char* text) {
     const std::size_t count = std::strlen(text) + 1;
-    auto* copy = static_cast<Text*>(_Znam_nid_postfix(count * sizeof(Text)));
+    auto* copy = static_cast<Text*>(_Znam_nid_no_patch(count * sizeof(Text)));
     if (copy == nullptr) throw std::bad_alloc();
     for (std::size_t i = 0; i < count; ++i) copy[i] = static_cast<Text>(static_cast<unsigned char>(text[i]));
     return copy;
@@ -97,16 +97,16 @@ MoneyPattern MakeMoneyPattern(bool international, unsigned sepBySpace, unsigned 
 }
 
 template<typename Text> void TidyMpunct(MpunctFacet<Text>* self) {
-    _ZdaPv_nid_postfix(const_cast<char*>(self->grouping));
-    _ZdaPv_nid_postfix(const_cast<Text*>(self->currency));
-    _ZdaPv_nid_postfix(const_cast<Text*>(self->positiveSign));
-    _ZdaPv_nid_postfix(const_cast<Text*>(self->negativeSign));
+    _ZdaPv_nid_no_patch(const_cast<char*>(self->grouping));
+    _ZdaPv_nid_no_patch(const_cast<Text*>(self->currency));
+    _ZdaPv_nid_no_patch(const_cast<Text*>(self->positiveSign));
+    _ZdaPv_nid_no_patch(const_cast<Text*>(self->negativeSign));
 }
 
 template<typename Text> void InitMpunct(MpunctFacet<Text>* self, const GuestLocale::LocinfoStorage* locinfo, bool isDefault) {
     if (self == nullptr) throw std::invalid_argument("_Mpunct::_Init: null object");
     if (locinfo == nullptr) throw std::invalid_argument("_Mpunct::_Init: null _Locinfo");
-    const SonyLconv* conventions = localeconv_nid_postfix();
+    const SonyLconv* conventions = localeconv_nid_no_patch();
     const auto* chars = reinterpret_cast<const unsigned char*>(conventions->chars);
     self->grouping = nullptr;
     self->currency = nullptr;
@@ -140,7 +140,7 @@ template<typename Text> void APS5_VABI DestroyMpunct(GuestLocale::Facet* self) {
 
 template<typename Text> void APS5_VABI DeleteMpunct(GuestLocale::Facet* self) {
     DestroyMpunct<Text>(self);
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 void APS5_VABI RetainMpunct(GuestLocale::Facet* self) {
@@ -218,11 +218,11 @@ template<typename Text, bool International> std::size_t GetcatMpunct(GuestLocale
             }
             const GuestWriteScope facetWrite(facet, sizeof(*facet));
             if (!facetWrite.ok) throw std::invalid_argument("moneypunct::_Getcat: unwritable facet pointer");
-            auto* object = static_cast<MpunctFacet<Text>*>(_Znwm_nid_postfix(sizeof(MpunctFacet<Text>)));
+            auto* object = static_cast<MpunctFacet<Text>*>(_Znwm_nid_no_patch(sizeof(MpunctFacet<Text>)));
             try {
                 ConstructNamed(object, name, 0, International, true);
             } catch (...) {
-                _ZdlPv_nid_postfix(object);
+                _ZdlPv_nid_no_patch(object);
                 throw;
             }
             struct FacetGuard {
@@ -230,7 +230,7 @@ template<typename Text, bool International> std::size_t GetcatMpunct(GuestLocale
                 ~FacetGuard() {
                     if (object != nullptr) {
                         TidyMpunct(object);
-                        _ZdlPv_nid_postfix(object);
+                        _ZdlPv_nid_no_patch(object);
                     }
                 }
             } guard{object};
