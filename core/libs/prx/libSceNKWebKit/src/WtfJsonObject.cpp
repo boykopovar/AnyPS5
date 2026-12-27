@@ -77,7 +77,7 @@ using NKWebKit::JsonAbi::StringValueMap;
 using NKWebKit::JsonAbi::StringValuePair;
 using NKWebKit::JsonAbi::Value;
 using NKWebKit::JsonAbi::ValueType;
-using NKWebKit::JsonAbi::ValueVtableStorage;
+using NKWebKit::JsonAbi::ValueVtables;
 using NKWebKit::JsonAbi::Vector;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringBuilderScope;
@@ -224,11 +224,11 @@ void DestroyMap(StringValueMap& map) {
     map.table = nullptr;
 }
 
-extern const ValueVtableStorage ObjectVtableInstance;
+extern const ValueVtables ObjectVtableInstance;
 
 void APS5_VABI ObjectVtableD1(Value* self) {
     auto& object = static_cast<ObjectBase&>(Checked(self));
-    object.vptr = &ObjectVtableInstance.dispatch;
+    object.vptr = ObjectVtableInstance.ForProgram();
     DestroyOrder(object.order);
     DestroyMap(object.map);
     _ZN3WTF8JSONImpl5ValueD2Ev(&object);
@@ -252,6 +252,16 @@ RefPtr<Array> APS5_VABI ObjectAsArray(Value* self) {
     return RefPtr<Array>(nullptr);
 }
 
+bool APS5_VABI ObjectAsObject610(Value* self, RefPtr<Object>& output) {
+    output = ObjectAsObject(self);
+    return true;
+}
+
+bool APS5_VABI ObjectAsArray610(Value* self, RefPtr<Array>&) {
+    Checked(self);
+    return false;
+}
+
 void APS5_VABI ObjectWriteJSON(const Value* self, StringBuilder& output) {
     const auto& object = static_cast<const ObjectBase&>(Checked(self));
     if (object.order.size > object.order.capacity || (object.order.size && !object.order.buffer))
@@ -262,7 +272,7 @@ void APS5_VABI ObjectWriteJSON(const Value* self, StringBuilder& output) {
         const StringValuePair* entry = Find(object.map, object.order.buffer[i]);
         if (!entry) throw std::invalid_argument("WTF JSON object key order names a missing key");
         const Value* value = entry->value.Get();
-        if (!value || !value->vptr || !value->vptr->writeJSON)
+        if (!value || !value->vptr.HasWriteJSON())
             throw std::invalid_argument("invalid WTF JSON object value");
         {
             StringBuilderScope scope(output);
@@ -279,18 +289,9 @@ std::size_t APS5_VABI ObjectVtableMemoryCost(const Value* self) {
     return _ZNK3WTF8JSONImpl10ObjectBase10memoryCostEv(static_cast<const ObjectBase*>(self));
 }
 
-const ValueVtableStorage ObjectVtableInstance = {
-    0,
-    nullptr,
-    {
-        &ObjectVtableD1,
-        &ObjectVtableD0,
-        &ObjectAsObject,
-        &ObjectAsObjectConst,
-        &ObjectAsArray,
-        &ObjectWriteJSON,
-        &ObjectVtableMemoryCost,
-    },
+const ValueVtables ObjectVtableInstance = {
+    {0, nullptr, {&ObjectVtableD1, &ObjectVtableD0, &ObjectAsObject610, &ObjectAsArray610, &ObjectWriteJSON, &ObjectVtableMemoryCost}},
+    {0, nullptr, {&ObjectVtableD1, &ObjectVtableD0, &ObjectAsObject, &ObjectAsObjectConst, &ObjectAsArray, &ObjectWriteJSON, &ObjectVtableMemoryCost}},
 };
 
 }  // namespace
@@ -298,7 +299,7 @@ const ValueVtableStorage ObjectVtableInstance = {
 Ref<Object> APS5_VABI _ZN3WTF8JSONImpl6Object6createEv() {
     auto* self = static_cast<Object*>(_ZN3WTF10fastMallocEm(sizeof(Object)));
     _ZN3WTF8JSONImpl5ValueC2ENS1_4TypeE(self, ValueType::Object);
-    self->vptr = &ObjectVtableInstance.dispatch;
+    self->vptr = ObjectVtableInstance.ForProgram();
     self->map.table = nullptr;
     self->order.buffer = nullptr;
     self->order.capacity = 0U;

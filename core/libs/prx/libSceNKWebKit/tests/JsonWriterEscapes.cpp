@@ -29,7 +29,7 @@ using NKWebKit::WtfAbi::String;
 
 static std::string Serialize(const Value* value) {
     NKWebKit::JsonAbi::StringBuilder output{String()};
-    if (!value || !value->vptr || !value->vptr->writeJSON) throw std::invalid_argument("invalid JSON value");
+    if (!value || !value->vptr.HasWriteJSON()) throw std::invalid_argument("invalid JSON value");
     value->vptr->writeJSON(value, output);
     auto* text = output.buffer ? output.buffer : output.string.impl;
     std::string result;
@@ -252,18 +252,20 @@ static void TestStringWithNewlinesAndQuotesInArray() {
 static void TestEscapesByProgram() {
     const unsigned char narrow[] = {'<', '>', '&', 0x01, 0x1f, 0x7f, 0xe9, '\t', '"', '\\'};
     const char16_t wide[] = {0xDC00, '<', 0x1b};
-    const auto array = _ZN3WTF8JSONImpl5Array6createEv();
-    _ZN3WTF8JSONImpl9ArrayBase10pushStringERKNS_6StringE(array.Get(), Make8BitString(narrow, sizeof(narrow)));
-    _ZN3WTF8JSONImpl9ArrayBase10pushStringERKNS_6StringE(array.Get(), Make8BitString(narrow, 0));
-    const auto value = _ZN3WTF8JSONImpl5Value6createERKNS_6StringE(Make16BitString(wide, 3));
-    for (const std::uint32_t version : {std::uint32_t{0}, ProgramSdk::Sdk300, ProgramSdk::Sdk800}) {
+    for (const std::uint32_t version : {std::uint32_t{0}, ProgramSdk::Sdk300, ProgramSdk::Sdk800, ProgramSdk::Sdk900}) {
         ProgramSdk::Use(version);
+        const auto array = _ZN3WTF8JSONImpl5Array6createEv();
+        _ZN3WTF8JSONImpl9ArrayBase10pushStringERKNS_6StringE(array.Get(), Make8BitString(narrow, sizeof(narrow)));
+        _ZN3WTF8JSONImpl9ArrayBase10pushStringERKNS_6StringE(array.Get(), Make8BitString(narrow, 0));
+        const auto value = _ZN3WTF8JSONImpl5Value6createERKNS_6StringE(Make16BitString(wide, 3));
+        if (version == ProgramSdk::Sdk900) {
+            Require(Serialize(array.Get()) == "[\"<>&\\u0001\\u001f\x7f\xe9\\t\\\"\\\\\",\"\"]");
+            Require(Serialize(value.Get()) == "\"\\udc00<\\u001b\"");
+            continue;
+        }
         Require(Serialize(array.Get()) == "[\"\\u003C\\u003E&\\u0001\\u001F\\u007F\\u00E9\\t\\\"\\\\\",\"\"]");
         Require(Serialize(value.Get()) == "\"\\uDC00\\u003C\\u001B\"");
     }
-    ProgramSdk::Use(ProgramSdk::Sdk900);
-    Require(Serialize(array.Get()) == "[\"<>&\\u0001\\u001f\x7f\xe9\\t\\\"\\\\\",\"\"]");
-    Require(Serialize(value.Get()) == "\"\\udc00<\\u001b\"");
     ProgramSdk::Use(0);
 }
 

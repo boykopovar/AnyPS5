@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/JsonTitleValue.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -159,7 +160,7 @@ static void TestCreate() {
     auto asObject = object->vptr->asObject(object.Get());
     Require(asObject.Get() == object.Get());
     Require(object->refCount == 2U);
-    auto asConst = object->vptr->asObjectConst(object.Get());
+    auto asConst = JsonTitle::Slot<NKWebKit::JsonAbi::RefPtr<const Object> (APS5_VABI *)(const Value*)>(object.Get(), 3)(object.Get());
     Require(asConst.Get() == object.Get());
     Require(!object->vptr->asArray(object.Get()));
 
@@ -474,8 +475,8 @@ static void TestNestedOutput() {
     auto object = _ZN3WTF8JSONImpl6Object6createEv();
     auto value = _ZN3WTF8JSONImpl5Value6createEi(1);
     auto& vptr = value->vptr;
-    const auto* const original = vptr;
-    auto recording = *original;
+    const auto original = vptr;
+    NKWebKit::JsonAbi::ValueVtable recording{};
     recording.writeJSON = &RecordOutput;
     vptr = &recording;
     Set(*object, Make("key"), std::move(value));
@@ -488,6 +489,34 @@ static void TestNestedOutput() {
     Require(NestedOutput == &output && builder.length == 8 && !builder.string.impl);
     Require(std::string(static_cast<const char*>(builder.characters), 8) == "{\"key\":}");
     NKWebKit::WtfAbi::Release(builder.buffer);
+}
+
+static bool ToJSONStringThrows(const Value* value) {
+    try {
+        _ZNK3WTF8JSONImpl5Value12toJSONStringEv(value);
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
+static void TestValuesOfTheTitle() {
+    for (const JsonTitle::Program& program : JsonTitle::Programs) {
+        ProgramSdk::Use(program.version);
+        JsonTitle::TitleValue title(program);
+        auto inner = _ZN3WTF8JSONImpl6Object6createEv();
+        Set(*inner, Make("a"), Ref<Value>::Share(&title.value));
+        auto object = _ZN3WTF8JSONImpl6Object6createEv();
+        Set(*object, Make("b"), Ref<Value>(inner));
+        Set(*object, Make("c"), Ref<Value>::Share(&title.value));
+        const String text = _ZNK3WTF8JSONImpl5Value12toJSONStringEv(object.Get());
+        Require(std::string(static_cast<const char*>(text.impl->data), text.impl->length) == "{\"b\":{\"a\":title},\"c\":title}");
+        Require(_ZNK3WTF8JSONImpl10ObjectBase10memoryCostEv(object.Get()) == 8 + 1 + (8 + 1 + 1000) + 1 + 1000);
+        Require(title.value.refCount == 3);
+        title.table[program.WriteJSONSlot()] = nullptr;
+        Require(ToJSONStringThrows(inner.Get()) && ToJSONStringThrows(object.Get()));
+    }
+    ProgramSdk::Use(0);
 }
 
 static void TestNullObject() {
@@ -529,6 +558,7 @@ int main() {
     TestWriteJSONKeysByProgram();
     TestWriteJSONInvalidStorage();
     TestNestedOutput();
+    TestValuesOfTheTitle();
     TestNullObject();
     return 0;
 }

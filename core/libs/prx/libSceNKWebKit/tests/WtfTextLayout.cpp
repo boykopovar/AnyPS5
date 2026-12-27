@@ -593,8 +593,8 @@ template<typename Layout> void TestWriteJSON() {
     write(value.Get(), &_ZNK3WTF8JSONImpl5Value9writeJSONERNS_13StringBuilderE, u"-3");
 
     auto& vptr = array->elements.buffer[1].ptr->vptr;
-    const auto* const original = vptr;
-    auto recording = *original;
+    const auto original = vptr;
+    NKWebKit::JsonAbi::ValueVtable recording{};
     recording.writeJSON = &RecordOutput;
     vptr = &recording;
     Object<Layout> builder;

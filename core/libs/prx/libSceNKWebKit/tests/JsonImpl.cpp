@@ -46,7 +46,7 @@ static std::string Take(NKWebKit::JsonAbi::StringBuilder& output) {
 
 static std::string Serialize(const Value* value) {
     NKWebKit::JsonAbi::StringBuilder output{String()};
-    if (!value || !value->vptr || !value->vptr->writeJSON) throw std::invalid_argument("invalid JSON value");
+    if (!value || !value->vptr.HasWriteJSON()) throw std::invalid_argument("invalid JSON value");
     value->vptr->writeJSON(value, output);
     return Take(output);
 }

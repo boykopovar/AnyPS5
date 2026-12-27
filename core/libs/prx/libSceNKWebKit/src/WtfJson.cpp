@@ -58,8 +58,12 @@ using NKWebKit::JsonAbi::RefPtr;
 using NKWebKit::JsonAbi::StringBuilder;
 using NKWebKit::JsonAbi::Value;
 using NKWebKit::JsonAbi::ValueType;
-using NKWebKit::JsonAbi::ValueVtableStorage;
+using NKWebKit::JsonAbi::ValueVtable;
+using NKWebKit::JsonAbi::ValueVtable610;
+using NKWebKit::JsonAbi::ValueVtablePointer;
+using NKWebKit::JsonAbi::ValueVtables;
 using NKWebKit::JsonAbi::Vector;
+using NKWebKit::WtfAbi::LegacyStringBuilder;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringBuilderScope;
 using NKWebKit::WtfAbi::StringImpl;
@@ -68,6 +72,10 @@ template<typename T>
 T& Checked(T* ptr) {
     if (!ptr) throw std::invalid_argument("null WTF JSON object");
     return *ptr;
+}
+
+bool IsWebKit610() {
+    return NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610;
 }
 
 char HexDigit(unsigned nibble) {
@@ -149,7 +157,7 @@ void APS5_VABI ArrayWriteJSON(const Value* self, StringBuilder& output) {
     for (unsigned i = 0; i < array.elements.size; ++i) {
         if (i) NKWebKit::WtfAbi::AppendCharacter(StringBuilderScope(output).builder, ',');
         const auto* value = array.elements.buffer[i].ptr;
-        if (!value || !value->vptr || !value->vptr->writeJSON)
+        if (!value || !value->vptr.HasWriteJSON())
             throw std::invalid_argument("invalid WTF JSON array value");
         value->vptr->writeJSON(value, output);
     }
@@ -164,6 +172,22 @@ struct OwnedStringBuilder {
 
     StringBuilder builder{};
 };
+
+struct OwnedLegacyStringBuilder : LegacyStringBuilder {
+    OwnedLegacyStringBuilder() : LegacyStringBuilder{} { shouldCrashOnOverflow = true; }
+    OwnedLegacyStringBuilder(const OwnedLegacyStringBuilder&) = delete;
+    OwnedLegacyStringBuilder& operator=(const OwnedLegacyStringBuilder&) = delete;
+    ~OwnedLegacyStringBuilder() { NKWebKit::WtfAbi::Release(buffer); }
+
+    StringBuilder& Guest() { return reinterpret_cast<StringBuilder&>(*this); }
+};
+
+String ToJSONString610(const Value& value) {
+    OwnedLegacyStringBuilder result;
+    NKWebKit::WtfAbi::ReserveCapacity(StringBuilderScope(result.Guest()).builder, 512);
+    value.vptr->writeJSON(&value, result.Guest());
+    return NKWebKit::WtfAbi::ToString(StringBuilderScope(result.Guest()).builder);
+}
 
 RefPtr<Object> APS5_VABI ValueAsObject(Value* self) {
     Checked(self);
@@ -184,8 +208,23 @@ RefPtr<Array> APS5_VABI ArrayBaseAsArray(Value* self) {
     return RefPtr<Array>::Share(static_cast<Array*>(static_cast<ArrayBase*>(&Checked(self))));
 }
 
-extern const ValueVtableStorage ValueVtableInstance;
-extern const ValueVtableStorage ArrayVtableInstance;
+bool APS5_VABI ValueAsObject610(Value* self, RefPtr<Object>&) {
+    Checked(self);
+    return false;
+}
+
+bool APS5_VABI ValueAsArray610(Value* self, RefPtr<Array>&) {
+    Checked(self);
+    return false;
+}
+
+bool APS5_VABI ArrayBaseAsArray610(Value* self, RefPtr<Array>& output) {
+    output = ArrayBaseAsArray(self);
+    return true;
+}
+
+extern const ValueVtables ValueVtableInstance;
+extern const ValueVtables ArrayVtableInstance;
 
 void APS5_VABI ArrayVtableD1(Value* self) {
     _ZN3WTF8JSONImpl9ArrayBaseD1Ev(static_cast<ArrayBase*>(self));
@@ -199,37 +238,19 @@ std::size_t APS5_VABI ArrayVtableMemoryCost(const Value* self) {
     return _ZNK3WTF8JSONImpl9ArrayBase10memoryCostEv(static_cast<const ArrayBase*>(self));
 }
 
-const ValueVtableStorage ValueVtableInstance = {
-    0,
-    nullptr,
-    {
-        &_ZN3WTF8JSONImpl5ValueD1Ev,
-        &_ZN3WTF8JSONImpl5ValueD0Ev,
-        &ValueAsObject,
-        &ValueAsObjectConst,
-        &ValueAsArray,
-        &ValueWriteJSON,
-        &_ZNK3WTF8JSONImpl5Value10memoryCostEv,
-    },
+const ValueVtables ValueVtableInstance = {
+    {0, nullptr, {&_ZN3WTF8JSONImpl5ValueD1Ev, &_ZN3WTF8JSONImpl5ValueD0Ev, &ValueAsObject610, &ValueAsArray610, &ValueWriteJSON, &_ZNK3WTF8JSONImpl5Value10memoryCostEv}},
+    {0, nullptr, {&_ZN3WTF8JSONImpl5ValueD1Ev, &_ZN3WTF8JSONImpl5ValueD0Ev, &ValueAsObject, &ValueAsObjectConst, &ValueAsArray, &ValueWriteJSON, &_ZNK3WTF8JSONImpl5Value10memoryCostEv}},
 };
 
-const ValueVtableStorage ArrayVtableInstance = {
-    0,
-    nullptr,
-    {
-        &ArrayVtableD1,
-        &ArrayVtableD0,
-        &ValueAsObject,
-        &ValueAsObjectConst,
-        &ArrayBaseAsArray,
-        &ArrayWriteJSON,
-        &ArrayVtableMemoryCost,
-    },
+const ValueVtables ArrayVtableInstance = {
+    {0, nullptr, {&ArrayVtableD1, &ArrayVtableD0, &ValueAsObject610, &ArrayBaseAsArray610, &ArrayWriteJSON, &ArrayVtableMemoryCost}},
+    {0, nullptr, {&ArrayVtableD1, &ArrayVtableD0, &ValueAsObject, &ValueAsObjectConst, &ArrayBaseAsArray, &ArrayWriteJSON, &ArrayVtableMemoryCost}},
 };
 
 void InitValue(Value* self, ValueType type) {
     auto& v = Checked(self);
-    v.vptr = &ValueVtableInstance.dispatch;
+    v.vptr = ValueVtableInstance.ForProgram();
     v.refCount = 1U;
     v.valueType = type;
     v.data.bits = 0ULL;
@@ -268,6 +289,40 @@ void DestroyValueVector(Vector<Ref<Value>>& vec) {
 }
 
 }  // namespace
+
+ValueVtablePointer ValueVtables::ForProgram() const {
+    if (IsWebKit610()) return ValueVtablePointer(&v610.dispatch);
+    return ValueVtablePointer(&v613.dispatch);
+}
+
+RefPtr<Object> ValueVtablePointer::asObject(Value* self) const {
+    if (!IsWebKit610()) return static_cast<const ValueVtable*>(table)->asObject(self);
+    RefPtr<Object> object;
+    if (!static_cast<const ValueVtable610*>(table)->asObject(self, object)) return RefPtr<Object>();
+    return object;
+}
+
+RefPtr<Array> ValueVtablePointer::asArray(Value* self) const {
+    if (!IsWebKit610()) return static_cast<const ValueVtable*>(table)->asArray(self);
+    RefPtr<Array> array;
+    if (!static_cast<const ValueVtable610*>(table)->asArray(self, array)) return RefPtr<Array>();
+    return array;
+}
+
+bool ValueVtablePointer::HasWriteJSON() const {
+    if (!table) return false;
+    return IsWebKit610() ? static_cast<const ValueVtable610*>(table)->writeJSON : static_cast<const ValueVtable*>(table)->writeJSON;
+}
+
+void ValueVtablePointer::writeJSON(const Value* self, StringBuilder& output) const {
+    if (IsWebKit610()) static_cast<const ValueVtable610*>(table)->writeJSON(self, output);
+    else static_cast<const ValueVtable*>(table)->writeJSON(self, output);
+}
+
+std::size_t ValueVtablePointer::memoryCost(const Value* self) const {
+    if (IsWebKit610()) return static_cast<const ValueVtable610*>(table)->memoryCost(self);
+    return static_cast<const ValueVtable*>(table)->memoryCost(self);
+}
 
 void NKWebKit::JsonAbi::AppendDoubleQuotedString_nid_no_patch(StringBuilder& builder, const StringImpl* string) {
     if (string && string->length && !string->data) throw std::invalid_argument("invalid WTF string storage");
@@ -337,7 +392,7 @@ void APS5_VABI _ZN3WTF8JSONImpl5ValueC2ERKNS_6StringE(Value* self, const String&
 
 void APS5_VABI _ZN3WTF8JSONImpl5ValueD2Ev(Value* self) {
     auto& v = Checked(self);
-    v.vptr = &ValueVtableInstance.dispatch;
+    v.vptr = ValueVtableInstance.ForProgram();
     if (v.valueType == ValueType::String && v.data.string) {
         NKWebKit::WtfAbi::Release(v.data.string);
         v.data.string = nullptr;
@@ -417,7 +472,7 @@ std::size_t APS5_VABI _ZNK3WTF8JSONImpl5Value10memoryCostEv(const Value* self) {
 void APS5_VABI _ZN3WTF8JSONImpl9ArrayBaseC1Ev(ArrayBase* self) {
     auto& arr = Checked(self);
     _ZN3WTF8JSONImpl5ValueC2ENS1_4TypeE(&arr, ValueType::Array);
-    arr.vptr = &ArrayVtableInstance.dispatch;
+    arr.vptr = ArrayVtableInstance.ForProgram();
     arr.elements.buffer = nullptr;
     arr.elements.capacity = 0U;
     arr.elements.size = 0U;
@@ -429,7 +484,7 @@ void APS5_VABI _ZN3WTF8JSONImpl9ArrayBaseC2Ev(ArrayBase* self) {
 
 void APS5_VABI _ZN3WTF8JSONImpl9ArrayBaseD1Ev(ArrayBase* self) {
     auto& arr = Checked(self);
-    arr.vptr = &ArrayVtableInstance.dispatch;
+    arr.vptr = ArrayVtableInstance.ForProgram();
     DestroyValueVector(arr.elements);
     _ZN3WTF8JSONImpl5ValueD2Ev(&arr);
 }
@@ -492,7 +547,8 @@ std::size_t APS5_VABI _ZNK3WTF8JSONImpl9ArrayBase10memoryCostEv(const ArrayBase*
 
 String APS5_VABI _ZNK3WTF8JSONImpl5Value12toJSONStringEv(const Value* self) {
     const auto& value = Checked(self);
-    if (!value.vptr || !value.vptr->writeJSON) throw std::invalid_argument("invalid WTF JSON value");
+    if (!value.vptr.HasWriteJSON()) throw std::invalid_argument("invalid WTF JSON value");
+    if (IsWebKit610()) return ToJSONString610(value);
     OwnedStringBuilder result;
     NKWebKit::WtfAbi::ReserveCapacity(result.builder, 512);
     value.vptr->writeJSON(&value, result.builder);
