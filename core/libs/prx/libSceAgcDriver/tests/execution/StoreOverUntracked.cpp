@@ -334,6 +334,36 @@ Outcome RunSecondStore(const char* name) {
     return Outcome::Lost;
 }
 
+Outcome RunFillAfterKeptBlock(const char* name) {
+    Surface surface;
+    struct WaitForWork {
+        ~WaitForWork() { AgcDriverWaitIdle_nid_postfix(); }
+    } waitForWork;
+    const auto address = surface.Address();
+    Require(!AgcDriver::GuestMemory::Watched(address, SurfaceBytes), "store over untracked: the surface filled after a kept block is write-watched");
+    std::unique_lock hold(AgcDriver::GuestMemory::GpuMutex(), std::defer_lock);
+    Store(surface.Texels());
+    if (!HoldPending(hold, surface, Stored)) return Outcome::Missed;
+    auto* written = surface.Bytes() + 2 * Block;
+    for (std::size_t offset = 0; offset < Page; ++offset) static_cast<volatile std::uint8_t*>(written)[offset] = Pattern(offset);
+    StorageTexture::FlushAllPending("store over untracked fixture");
+    hold.unlock();
+    std::vector<std::byte> whole(SurfaceBytes);
+    AgcDriver::GuestMemory::Read(address, whole);
+    Require(LostBytes(written) == 0, "store over untracked: the block the CPU wrote before the fill was lost");
+    Fill(surface.Texels());
+    if (!HoldPending(hold, surface, Filled)) return Outcome::Missed;
+    StorageTexture::FlushAllPending("store over untracked fixture");
+    hold.unlock();
+    AgcDriver::GuestMemory::Read(address, whole);
+    const auto* words = static_cast<const volatile std::uint32_t*>(surface.Texels());
+    std::size_t missing = 0;
+    for (std::size_t index = 0; index < SurfaceBytes / 4u; ++index) missing += words[index] == Filled ? 0u : 4u;
+    if (missing == 0) return Outcome::Kept;
+    std::fprintf(stderr, "[store over untracked] %s: %zu of 0x%zx filled bytes did not reach guest memory\n", name, missing, SurfaceBytes);
+    return Outcome::Lost;
+}
+
 Outcome RunStoredThenLeftWatch(const char* name, bool cpuWrites, bool landed) {
     Surface surface(true, 0, 16 * Block);
     struct WaitForWork {
@@ -559,6 +589,13 @@ int main(int argc, char** argv) {
             for (std::uint32_t attempt = 0; attempt < 256u && outcome == Outcome::Missed; ++attempt) outcome = RunSecondStore(name);
             Require(outcome != Outcome::Missed, "store over untracked: the result was never held pending");
             kept = outcome == Outcome::Kept && kept;
+        }
+        {
+            constexpr auto name = "a fill of a surface with a block kept for the CPU";
+            auto outcome = Outcome::Missed;
+            for (std::uint32_t attempt = 0; attempt < 256u && outcome == Outcome::Missed; ++attempt) outcome = RunFillAfterKeptBlock(name);
+            Require(outcome != Outcome::Missed, "store over untracked: the fill was never held pending");
+            Require(outcome == Outcome::Kept, "a fill after a write-back that kept a block for the CPU did not reach guest memory");
         }
         for (const auto tile : {TileR64KBX, TileLinear}) {
             for (const auto& [cpuWrites, landed] : {std::pair{false, true}, std::pair{true, true}, std::pair{false, false}}) {
