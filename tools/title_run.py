@@ -299,21 +299,37 @@ RED_ZONE_SUMMARY = re.compile(
     r"^Red-zone framing: (\d+) of (\d+) red-zone leaves left unframed(?:, (\d+) images without function bounds)?\s*$",
     re.MULTILINE,
 )
-RED_ZONE_SKIPPED = re.compile(r"^Red-zone framing: skipped (\d+): (.+?) in (.+?)\s*$", re.MULTILINE)
+RED_ZONE_SKIPPED = re.compile(r"^Red-zone framing: skipped (\d+): (.+) in (.+?)\s*$", re.MULTILINE)
 RED_ZONE_NO_BOUNDS = re.compile(r"^Red-zone framing: .+ has no function bounds in \.eh_frame and is not framed\s*$", re.MULTILINE)
+RED_ZONE_EXECUTABLE = re.compile(r"^Executable: (.+?)\s*$", re.MULTILINE)
+
+
+def _parse_red_zone_section(section):
+    matches = RED_ZONE_SUMMARY.findall(section)
+    if not matches:
+        return None
+    unframed_text, leaves_text, missing_text = matches[-1]
+    skipped = [{"count": int(count), "reason": reason, "image": image}
+               for count, reason, image in RED_ZONE_SKIPPED.findall(section)]
+    images_without_bounds = int(missing_text) if missing_text else len(RED_ZONE_NO_BOUNDS.findall(section))
+    return {"leaves": int(leaves_text), "unframed": int(unframed_text), "images_without_bounds": images_without_bounds, "skipped": skipped}
 
 
 def parse_red_zone(text):
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     final = re.split(r"^Relinking with .*$", normalized, flags=re.MULTILINE)[-1]
-    matches = RED_ZONE_SUMMARY.findall(final)
-    if not matches:
+    parts = RED_ZONE_EXECUTABLE.split(final)
+    main = _parse_red_zone_section(parts[0])
+    if main is None:
         return None
-    unframed_text, leaves_text, missing_text = matches[-1]
-    skipped = [{"count": int(count), "reason": reason, "image": image}
-               for count, reason, image in RED_ZONE_SKIPPED.findall(final)]
-    images_without_bounds = int(missing_text) if missing_text else len(RED_ZONE_NO_BOUNDS.findall(final))
-    return {"leaves": int(leaves_text), "unframed": int(unframed_text), "images_without_bounds": images_without_bounds, "skipped": skipped}
+    extras = {}
+    for index in range(1, len(parts) - 1, 2):
+        parsed = _parse_red_zone_section(parts[index + 1])
+        if parsed is not None:
+            extras[parts[index]] = parsed
+    if extras:
+        main["extra_executables"] = extras
+    return main
 
 
 ERROR = re.compile(r"what\(\):|libc\+\+abi(?:\.dylib)?: terminating(?![\w-])|FAIL:|FATAL|not implemented|unhandled exception|DEVICE_LOST|has not reached submission|Failed to load module:|error while loading shared libraries:")
@@ -692,16 +708,29 @@ def render_markdown(summary, previous=None):
     rz_titles = [(title_id, title) for title_id, title in sorted(summary["titles"].items()) if isinstance(title.get("red_zone"), dict)]
     if rz_titles:
         total_leaves = sum(title["red_zone"]["leaves"] for _, title in rz_titles)
-        gaps = [(title_id, title) for title_id, title in rz_titles
-                if title["red_zone"]["unframed"] > 0 or title["red_zone"].get("images_without_bounds", 0) > 0]
-        lines += ["", f"Red-zone framing: {len(rz_titles) - len(gaps)}/{len(rz_titles)} titles at 0 unframed ({total_leaves} leaves)."]
-        for title_id, title in gaps:
+        has_gap = lambda rz: rz["unframed"] > 0 or rz.get("images_without_bounds", 0) > 0
+        gaps = []
+        for title_id, title in rz_titles:
+            rz = title["red_zone"]
+            extra_gaps = {name: data for name, data in rz.get("extra_executables", {}).items() if has_gap(data)}
+            if has_gap(rz) or extra_gaps:
+                gaps.append((title_id, title, extra_gaps))
+        lines += ["", f"Red-zone framing: {len(rz_titles) - len(gaps)}/{len(rz_titles)} titles without coverage gaps ({total_leaves} leaves)."]
+        for title_id, title, extra_gaps in gaps:
             rz = title["red_zone"]
             parts = [f"{rz['unframed']}/{rz['leaves']} unframed"]
             if rz.get("images_without_bounds", 0) > 0:
                 parts.append(f"{rz['images_without_bounds']} images without bounds")
-            reasons = ", ".join(dict.fromkeys(item["reason"] for item in rz.get("skipped", [])))
-            suffix = f" ({reasons})" if reasons else ""
+            reasons = list(dict.fromkeys(item["reason"] for item in rz.get("skipped", [])))
+            for name, data in extra_gaps.items():
+                extra_desc = f"{name}: {data['unframed']}/{data['leaves']} unframed"
+                if data.get("images_without_bounds", 0) > 0:
+                    extra_desc += f", {data['images_without_bounds']} images without bounds"
+                parts.append(extra_desc)
+                for item in data.get("skipped", []):
+                    if item["reason"] not in reasons:
+                        reasons.append(item["reason"])
+            suffix = f" ({', '.join(reasons)})" if reasons else ""
             lines.append(f"- {title['name']} ({title_id}): {', '.join(parts)}{suffix}")
     if previous and (compared := compare_runs(summary, previous)):
         lines += ["", *render_compare(compared)]
@@ -1928,7 +1957,7 @@ def run_cli(argv, capture_resources):
             print(f"{title_id}: --content lacks {', '.join(missing)}; running without", file=progress, flush=True)
         (output / title_id).mkdir(parents=True, exist_ok=True)
         shutil.copyfile(work / "relink.log", output / title_id / "relink.log")
-        red_zone = parse_red_zone((work / "relink.log").read_text(encoding="utf-8", errors="replace")) if executable is not None else None
+        red_zone = parse_red_zone((work / "relink.log").read_text(encoding="utf-8", errors="replace"))
         runs = []
         current.update(runs=runs, missing=missing, red_zone=red_zone)
         for number in range(1, args.runs + 1):

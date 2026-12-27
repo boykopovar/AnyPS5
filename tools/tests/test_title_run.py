@@ -3132,6 +3132,24 @@ class RedZoneReportingTests(unittest.TestCase):
             title_run.parse_red_zone("Red-zone framing: 0 of 612 red-zone leaves left unframed\n"),
             {"leaves": 612, "unframed": 0, "images_without_bounds": 0, "skipped": []},
         )
+        multi = (
+            "Red-zone framing: skipped 1: push or pop in a leaf without pushes in eboot.elf\n"
+            "Red-zone framing: 2 of 100 red-zone leaves left unframed\n"
+            "Executable: picker/picker.bin\n"
+            "Red-zone framing: 0 of 10 red-zone leaves left unframed\n"
+        )
+        self.assertEqual(
+            title_run.parse_red_zone(multi),
+            {
+                "leaves": 100,
+                "unframed": 2,
+                "images_without_bounds": 0,
+                "skipped": [{"count": 1, "reason": "push or pop in a leaf without pushes", "image": "eboot.elf"}],
+                "extra_executables": {
+                    "picker/picker.bin": {"leaves": 10, "unframed": 0, "images_without_bounds": 0, "skipped": []},
+                },
+            },
+        )
 
     def test_render_markdown_and_compare_include_red_zone_coverage(self):
         def make_summary(rz_a, rz_b):
@@ -3165,10 +3183,10 @@ class RedZoneReportingTests(unittest.TestCase):
             {"leaves": 760, "unframed": 0, "images_without_bounds": 0, "skipped": []},
         )
         md_before = title_run.render_markdown(before)
-        self.assertIn("Red-zone framing: 1/2 titles at 0 unframed (860 leaves).", md_before)
+        self.assertIn("Red-zone framing: 1/2 titles without coverage gaps (860 leaves).", md_before)
         self.assertIn("- Gap (PPSA00002): 6/760 unframed, 1 images without bounds (store with no room for a guard)", md_before)
         md_compare = title_run.render_markdown(now, before)
-        self.assertIn("Red-zone framing: 2/2 titles at 0 unframed (860 leaves).", md_compare)
+        self.assertIn("Red-zone framing: 2/2 titles without coverage gaps (860 leaves).", md_compare)
         self.assertIn("| Gap | PPSA00002 | Red-zone unframed | 6 | 0 |", md_compare)
         compared = json.loads(title_run.compare_json(now, before))["titles"]
         self.assertEqual(compared["PPSA00002"]["redZoneUnframed"], {"before": 6, "now": 0})
