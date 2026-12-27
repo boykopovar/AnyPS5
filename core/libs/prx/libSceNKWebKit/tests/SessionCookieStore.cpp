@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -26,6 +27,7 @@ using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::URL;
 
 constexpr std::uint32_t Sdk300 = 0x03000000;
+constexpr std::uint32_t Sdk550 = 0x05500000;
 constexpr std::uint32_t Sdk800 = 0x08000000;
 constexpr std::uint32_t Sdk900 = 0x09000000;
 
@@ -213,6 +215,63 @@ void TestStoredForm() {
         const auto forHost = _ZN7WebCore21NetworkStorageSession17domCookiesForHostERKN3WTF6StringE(&session, &host);
         Require(!forHost.buffer && !forHost.capacity && !forHost.size);
         Require(_ZNK7WebCore21NetworkStorageSession18cookieAcceptPolicyEv(&session) == 0);
+    }
+    ProgramSdkVersion::Set(Sdk300);
+}
+
+void FillFreedMemory() {
+    constexpr std::size_t largestBlock = 2048;
+    constexpr unsigned blocksPerSize = 8;
+    std::vector<void*> blocks;
+    for (std::size_t size = 16; size <= largestBlock; size += 16) {
+        for (unsigned count = 0; count < blocksPerSize; ++count) {
+            blocks.push_back(_ZN3WTF10fastMallocEm(size));
+            std::memset(blocks.back(), 0xaa, size);
+        }
+    }
+    for (void* block : blocks) _ZN3WTF8fastFreeEPv(block);
+}
+
+void TestSameSiteWidth() {
+    static const char session{};
+    constexpr std::size_t sameSiteOffset = 128;
+    constexpr std::uint32_t none = 0;
+    constexpr std::uint32_t strict = 2;
+    const Address url("https://shop.example/");
+    const auto strictCookie = [&](std::string_view name, std::uint32_t sdk) {
+        auto cookie = MakeCookie(name, "1", "shop.example", "/");
+        auto* const field = reinterpret_cast<std::byte*>(&cookie) + sameSiteOffset;
+        std::memcpy(field, &strict, sizeof(strict));
+        if (sdk >= Sdk900) std::memset(field + 1, 0xaa, sizeof(strict) - 1);
+        return cookie;
+    };
+    const auto expect = [&](const CookieVector& cookies, std::uint32_t expected) {
+        Require(cookies.size == 3);
+        for (const auto& cookie : cookies) {
+            std::uint32_t sameSite;
+            std::memcpy(&sameSite, reinterpret_cast<const std::byte*>(&cookie) + sameSiteOffset, sizeof(sameSite));
+            Require(sameSite == expected);
+        }
+    };
+    for (const auto sdk : {Sdk300, Sdk550, Sdk800, Sdk900}) {
+        ProgramSdkVersion::Set(sdk);
+        CookieVector batch;
+        for (const auto* name : {"a", "b", "c"}) {
+            const auto cookie = strictCookie(name, sdk);
+            SetCookie(&session, &cookie);
+            batch.append(cookie);
+        }
+        FillFreedMemory();
+        expect(AllCookies(&session), none);
+        FillFreedMemory();
+        CookieVector raw;
+        Require(Raw(&session, "https://shop.example/", raw));
+        expect(raw, none);
+        DeleteAll(&session);
+        _ZN7WebCore21NetworkStorageSession10setCookiesERKN3WTF6VectorINS_6CookieELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEERKNS1_3URLESB_(&session, &batch, &url.url, &url.url);
+        FillFreedMemory();
+        expect(_ZN7WebCore21NetworkStorageSession10getCookiesERKN3WTF3URLE(&session, &url.url), strict);
+        DeleteAll(&session);
     }
     ProgramSdkVersion::Set(Sdk300);
 }
@@ -633,6 +692,7 @@ void TestCookieJar() {
 int main() {
     ProgramSdkVersion::Set(Sdk300);
     TestStoredForm();
+    TestSameSiteWidth();
     TestReplacement();
     TestDeletionByUrl();
     TestDeletionByCookie();
