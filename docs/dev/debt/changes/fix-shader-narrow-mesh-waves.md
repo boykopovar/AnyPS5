@@ -6,7 +6,7 @@
 
 ## change [NGG host subgroup layout]
 
-- [NGG host subgroup layout](../../../core/shader/recompiler/SpirvBackend/src/SpirvEmitter.cpp) (shader recompiler) - wave64 mesh programs run on 32- or 64-lane host subgroups. On a host subgroup narrower than the wave (llvmpipe's 8 lanes) a mesh program takes the lane from its invocation index and exchanges ballots, lane reads and `v_readfirstlane_b32` through workgroup memory, with separate slots for each wave of the group. Where that would put a workgroup barrier into control flow that differs between the invocations of the group, the program keeps them inside the host subgroup and logs `[wave-exchange]` or `[wave-readfirstlane]`; a ballot then holds the lanes of one host subgroup only. The exchange memory is not checked against `maxMeshSharedMemorySize`. Run on llvmpipe only, not on a hardware driver.
+- [NGG host subgroup layout](../../../core/shader/recompiler/SpirvBackend/src/SpirvEmitter.cpp) (shader recompiler) - wave64 mesh programs run on 32- or 64-lane host subgroups. On a host subgroup narrower than the wave (llvmpipe's 8 lanes) a mesh program takes the lane from its invocation index and exchanges ballots, lane reads and `v_readfirstlane_b32` through workgroup memory, with separate slots for each wave of the group. Where that would put a workgroup barrier into control flow that differs between the invocations of the group, the program keeps them inside the host subgroup and logs `[wave-exchange]` or `[wave-readfirstlane]`; a ballot then holds the lanes of one host subgroup only. A program whose exchange memory and LDS together do not fit into `maxMeshSharedMemorySize` is refused; no title with such a program is known. Run on llvmpipe only, not on a hardware driver.
 
 # libSceAgcDriver
 
