@@ -1629,7 +1629,9 @@ int APS5_VABI sceNgs2VoiceQueryInfo(uintptr_t voice_handle, uint32_t info_id, vo
     const Ngs2VoiceAccess access(voice_handle);
     auto* found = access.voice;
     if (found == nullptr) {
-        if (PS4_LIBRARY) return SCE_NGS2_ERROR_INVALID_VOICE_HANDLE;
+        if (PS4_LIBRARY || GuestReadable_nid_no_patch(reinterpret_cast<const void*>(voice_handle), sizeof(voice_handle))) {
+            return SCE_NGS2_ERROR_INVALID_VOICE_HANDLE;
+        }
         GuestFault_nid_no_patch(__func__);
     }
     const auto& voice = *found;
