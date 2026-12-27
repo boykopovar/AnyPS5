@@ -5241,7 +5241,31 @@ int main(int argc, char** argv) {
     Require(sceNetResolverAbort(other, 0) == static_cast<int>(0x80410109) && *sceNetErrnoLoc() == 9);
     Require(sceNetResolverAbort(-1, 1) == static_cast<int>(0x80410109) && *sceNetErrnoLoc() == 9);
     Require(sceNetResolverGetError(resolver, nullptr) == static_cast<int>(0x80410116) && *sceNetErrnoLoc() == 22);
-    Require(Failed(sceNetResolverGetError(resolver, reinterpret_cast<int*>(std::uintptr_t{0x10})), 14));
+    errno = 71;
+    *sceNetErrnoLoc() = 73;
+    Require(Faults([&] { sceNetResolverGetError(resolver, reinterpret_cast<int*>(std::uintptr_t{0x10})); }) &&
+        errno == 71 && *sceNetErrnoLoc() == 73);
+    constexpr std::size_t statusPage = 0x4000;
+    std::int64_t statusPhysical = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, statusPage * 2, 0, 0, &statusPhysical) == 0);
+    void* statusMapping = nullptr;
+    Require(sceKernelMapDirectMemory(&statusMapping, statusPage * 2, 3, 0, statusPhysical, 0) == 0);
+    auto* statusBase = static_cast<unsigned char*>(statusMapping);
+    auto* statusBoundary = statusBase + statusPage;
+    std::memset(statusBase, 0x5A, statusPage * 2);
+    Require(sceKernelMprotect(statusBoundary, statusPage, 1) == 0);
+    errno = 71;
+    *sceNetErrnoLoc() = 73;
+    Require(Faults([&] { sceNetResolverGetError(resolver, reinterpret_cast<int*>(statusBoundary)); }) &&
+        errno == 71 && *sceNetErrnoLoc() == 73);
+    Require(std::all_of(statusBoundary, statusBoundary + sizeof(int), [](unsigned char value) { return value == 0x5A; }));
+    errno = 71;
+    *sceNetErrnoLoc() = 73;
+    Require(Faults([&] { sceNetResolverGetError(resolver, reinterpret_cast<int*>(statusBoundary - 2)); }) &&
+        errno == 71 && *sceNetErrnoLoc() == 73);
+    Require(statusBoundary[-2] == 0x5A && statusBoundary[-1] == 0x5A);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(statusMapping), statusPage * 2) == 0);
+    Require(sceKernelReleaseDirectMemory(statusPhysical, statusPage * 2) == 0);
     Require(sceNetClearDnsCache(0) == 0);
     ipv4.fill(0xA5);
     Require(sceNetResolverStartNtoa(resolver, "localhost", ipv4.data(), 5000000, 1, 0) == 0 && ipv4[0] == 127);

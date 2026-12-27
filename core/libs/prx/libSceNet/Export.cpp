@@ -4294,10 +4294,17 @@ int APS5_VABI sceNetResolverStartAton6(int rid, const void* addr, char* hostname
 
 int APS5_VABI sceNetResolverGetError(int rid, int* status) {
     if (!status) return fail(NET_EINVAL);
-    std::lock_guard lk(g_mutex);
-    const auto resolver = g_resolvers.find(rid);
-    if (resolver == g_resolvers.end()) return fail(NET_EBADF);
-    if (!GuestCopyOut_nid_no_patch(status, &resolver->second.error, sizeof(*status))) return fail(NET_EFAULT);
+    int error = 0;
+    {
+        std::lock_guard lk(g_mutex);
+        const auto resolver = g_resolvers.find(rid);
+        if (resolver == g_resolvers.end()) return fail(NET_EBADF);
+        error = resolver->second.error;
+    }
+    if (!GuestWritable_nid_no_patch(status, sizeof(error)) ||
+        !GuestCopyOut_nid_no_patch(status, &error, sizeof(error))) {
+        GuestFault_nid_no_patch(__func__);
+    }
     return 0;
 }
 
