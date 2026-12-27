@@ -321,6 +321,17 @@ class PerformanceRunTests(PerformanceFixture, unittest.TestCase):
                                               "frames", (2, 5), "owned scene", 2, "PPSA00001", pad=pad, console=self.console)
         self.assertEqual(command.read_bytes(), original)
 
+    def test_timeline_checks_warmup_recording_before_capture(self):
+        run = self.root / "run"
+        replay = run / "warmup" / "pad-record.txt"
+        pad = {"events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        with mock.patch.dict(self.runner.os.environ, {"APS5_PAD_REPLAY": str(replay)}, clear=True), \
+                mock.patch.object(self.runner, "performance_phase", side_effect=AssertionError("unexpected launch")), \
+                self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+            self.runner.run_performance_title(self.executable, self.work, run, 5, {},
+                                              "frames", (2, 5), "owned scene", 2, "PPSA00001", pad=pad, console=self.console)
+        self.assertFalse(run.exists())
+
     def test_ambient_replay_does_not_override_catalog_pad(self):
         pad = {"events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
         for timeline, expected in ((pad, None), (None, "ambient.txt")):

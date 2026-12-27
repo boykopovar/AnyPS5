@@ -113,6 +113,14 @@ def check_pad(pad):
     pad_text(pad, pad_input.MAX_SEQUENCE)
 
 
+def pad_paths_match(source, target):
+    try:
+        return source.samefile(target)
+    except FileNotFoundError:
+        first, second = comparison_path(source), comparison_path(target)
+        return first == second or (sys.platform == "darwin" and str(first).casefold() == str(second).casefold())
+
+
 def check_pad_replay(pad, extra_env, child=None, work=None):
     if not pad:
         return
@@ -121,23 +129,44 @@ def check_pad_replay(pad, extra_env, child=None, work=None):
         raise ValueError("APS5_PAD_REPLAY conflicts with the pad timeline")
     if child is None:
         return
-    child.pop("APS5_PAD_REPLAY", None)
-    replay = os.environ.get("APS5_PAD_REPLAY")
+    replay = child.pop("APS5_PAD_REPLAY", None)
+    if os.name == "nt":
+        for key in list(child):
+            if key.upper() == "APS5_PAD_REPLAY":
+                replay = child.pop(key)
     if not replay:
         return
-    source = work / replay
-    targets = [("pad-input.txt", work / "pad-input.txt"), ("APS5_PAD_RECORD", pad_record_path(work, child))]
-    if os.name == "nt":
-        targets.extend(("APS5_PAD_RECORD", work / value) for key, value in child.items()
-                       if key != "APS5_PAD_RECORD" and key.upper() == "APS5_PAD_RECORD" and value)
-    for name, path in targets:
-        try:
-            if source.samefile(path):
-                raise SystemExit(f"APS5_PAD_REPLAY conflicts with {name}: {path}")
-        except FileNotFoundError:
-            continue
-        except OSError as error:
-            raise SystemExit(f"cannot compare APS5_PAD_REPLAY with {name}: {error}") from error
+    directories = {work}
+    targets = [("pad-input.txt", work.resolve() / "pad-input.txt")]
+    for key, value in child.items():
+        name = key.upper() if os.name == "nt" else key
+        if name == "APS5_EBOOT" and value:
+            directories.add((work / value).parent)
+        if name == "APS5_PAD_RECORD" and value:
+            targets.append((name, Path(value)))
+    if not child.get("APS5_PAD_RECORD") and "APS5_TRACE_DIR" in child:
+        targets.append(("APS5_PAD_RECORD", pad_record_path(work, child)))
+    for directory in directories:
+        source = directory / replay
+        for name, target in targets:
+            path = directory / target
+            try:
+                if pad_paths_match(source, path):
+                    raise SystemExit(f"APS5_PAD_REPLAY conflicts with {name}: {path}")
+            except (OSError, RuntimeError) as error:
+                raise SystemExit(f"cannot compare APS5_PAD_REPLAY with {name}: {error}") from error
+
+
+def check_pad_group(entry, work, performance):
+    if not entry.get("pad"):
+        return
+    extra_env = entry.get("env", {})
+    child = dict(os.environ)
+    child.pop("APS5_TRACE_DIR", None)
+    child.update(extra_env)
+    if performance:
+        child = {key: value for key, value in child.items() if key.upper() not in ("APS5_PAD_RECORD", "APS5_TRACE_DIR")}
+    check_pad_replay(entry["pad"], extra_env, child, work)
 
 
 def pad_record_signature(path):
@@ -1465,8 +1494,6 @@ def collect_frames(work, destination):
 
 
 def run_title(executable, work, run_dir, seconds, extra_env, pad=None):
-    run_dir.mkdir(parents=True)
-    (work / REPORT_FILE).unlink(missing_ok=True)
     inherited = {key: value for key, value in os.environ.items() if key not in ("ANYPS5_SHADER_CACHE_DIR", "ANYPS5_NO_SHADER_CACHE", "APS5_PAD_INPUT_FILE")}
     env = {**inherited, "SDL_WINDOW_NO_ACTIVATION_WHEN_SHOWN": "1",
            "APS5_TRACE_SUMMARY_EVERY": "10", "APS5_TRACE_DIR": str(run_dir), **FRAME_ENV,
@@ -1474,6 +1501,8 @@ def run_title(executable, work, run_dir, seconds, extra_env, pad=None):
     env.setdefault("SDL_AUDIODRIVER", "dummy")
     pad_file, queued = work / "pad-input.txt", None
     check_pad_replay(pad, extra_env, env, work)
+    run_dir.mkdir(parents=True)
+    (work / REPORT_FILE).unlink(missing_ok=True)
     if pad:
         pad_file.unlink(missing_ok=True)
         env["APS5_PAD_INPUT_FILE"] = str(pad_file)
@@ -1587,13 +1616,10 @@ def run_performance_title(executable, work, run_dir, seconds, extra_env, window_
     import performance_capture
     from performance_console import InteractiveConsole
 
-    run_dir.mkdir(parents=True)
     warmup = run_dir / "warmup"
-    warmup.mkdir()
     cache = work / "driver-cache"
     settings = {"MESA_SHADER_CACHE_DIR": str(cache), "__GL_SHADER_DISK_CACHE_PATH": str(cache), **extra_env}
     env, removed = performance_capture.clean_environment(os.environ, settings, run_dir, window_kind, window)
-    check_pad_replay(pad, extra_env, env, work)
     cache_settings = {name.upper(): value for name, value in env.items()}
     if (cache_settings.get("ANYPS5_NO_SHADER_CACHE", "") not in ("", "0") or
             cache_settings.get("MESA_SHADER_CACHE_DISABLE", "").lower() in ("1", "true") or
@@ -1602,6 +1628,10 @@ def run_performance_title(executable, work, run_dir, seconds, extra_env, window_
     warmup_env = dict(env, APS5_TRACE_DIR=str(warmup))
     warmup_env.pop("APS5_TRACE_FRAMES", None)
     warmup_env.pop("APS5_TRACE_SECONDS", None)
+    check_pad_replay(pad, extra_env, env, work)
+    check_pad_replay(pad, extra_env, warmup_env, work)
+    run_dir.mkdir(parents=True)
+    warmup.mkdir()
     restarted = False
     try:
         with contextlib.ExitStack() as resources:
@@ -1849,6 +1879,8 @@ def run_cli(argv, capture_resources):
         validate_layout(args, found, ids, titles, source, platform, packages=packages)
     except (OSError, RuntimeError, ValueError) as error:
         parser.error(f"unsafe title-run layout: {error}")
+    for title_id in ids:
+        check_pad_group(titles.get(title_id, {}), args.out.resolve() / "work" / title_id, args.profile == "performance")
     locks = {}
     for title_id in ids:
         handle = lock_work(args.out.resolve() / "work" / f"{title_id}.lock")

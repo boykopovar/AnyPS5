@@ -752,6 +752,19 @@ class PreparationTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
 
+    def test_replay_conflicts_are_rejected_before_the_default_run_group(self):
+        package(self.root / "games/PPSA00001", "PPSA00001")
+        out = self.root / "out"
+        titles = self.root / "titles.json"
+        pad = {"events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        titles.write_text(json.dumps({"PPSA00001": {"pad": pad}}), encoding="utf-8")
+        for replay in ("pad-record.txt", "pad-input.txt"):
+            with self.subTest(replay=replay), patch.dict(os.environ, {"APS5_PAD_REPLAY": replay, "APS5_PAD_RECORD": "pad-record.txt"}), \
+                    patch.object(title_run, "prepare", side_effect=AssertionError("unexpected preparation")), \
+                    self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY"):
+                title_run.main(["--games", str(self.root / "games"), "--out", str(out), "--titles", str(titles), "PPSA00001"])
+        self.assertFalse(out.exists())
+
     def test_reset_work_removes_a_read_only_file(self):
         work = self.root / "work"
         (work / "cert_cache").mkdir(parents=True)
@@ -2170,6 +2183,38 @@ class PadTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
             self.run_with(pad, extra_env={"APS5_PAD_RECORD": "alias.txt"})
         self.assertEqual(replay.read_bytes(), original)
+
+    def test_timeline_rejects_dangling_replay_alias(self):
+        try:
+            (self.work / "link.txt").symlink_to("missing.txt")
+        except OSError as error:
+            self.skipTest(f"symlinks unavailable: {error}")
+        self.environment["APS5_PAD_REPLAY"] = "link.txt"
+        pad = {"events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        with self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+            self.run_with(pad, extra_env={"APS5_PAD_RECORD": "missing.txt"})
+        self.assertFalse((self.work / "missing.txt").exists())
+
+    def test_timeline_honors_empty_replay_override(self):
+        self.environment["APS5_PAD_REPLAY"] = "saved.txt"
+        saved = self.work / "saved.txt"
+        saved.write_bytes(b"previous")
+        pad = {"after_s": 0, "events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        result, env = self.run_with(pad, extra_env={"APS5_PAD_REPLAY": "", "APS5_PAD_RECORD": "saved.txt"})
+        self.assertIsNotNone(result["pad_queued_s"])
+        self.assertNotIn("APS5_PAD_REPLAY", env)
+        self.assertNotEqual(saved.read_bytes(), b"previous")
+
+    def test_timeline_protects_relative_replay_in_eboot_directory(self):
+        directory = self.work / "successor"
+        directory.mkdir()
+        saved = directory / "saved.txt"
+        saved.write_bytes(b"previous")
+        self.environment["APS5_PAD_REPLAY"] = saved.name
+        pad = {"events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        with self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+            self.run_with(pad, extra_env={"APS5_EBOOT": str(directory / "main"), "APS5_PAD_RECORD": str(saved)})
+        self.assertEqual(saved.read_bytes(), b"previous")
 
     def test_ambient_replay_does_not_override_catalog_pad(self):
         self.environment["APS5_PAD_REPLAY"] = "ambient.txt"
