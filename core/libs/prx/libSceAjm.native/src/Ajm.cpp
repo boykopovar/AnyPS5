@@ -1732,18 +1732,19 @@ void OpenAac(Instance& instance) {
     static const bool quiet = (av_log_set_level(TraceEnabled() ? AV_LOG_WARNING : AV_LOG_QUIET), true);
     (void)quiet;
     const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_AAC);
-    if (instance.aac) avcodec_free_context(&instance.aac);
-    instance.aac = codec ? avcodec_alloc_context3(codec) : nullptr;
-    if (!instance.aac) throw std::runtime_error("AJM: cannot allocate the FFmpeg AAC decoder");
+    std::unique_ptr<AVCodecContext, void (*)(AVCodecContext*)> context(codec ? avcodec_alloc_context3(codec) : nullptr, [](AVCodecContext* c) { avcodec_free_context(&c); });
+    if (!context) throw std::runtime_error("AJM: cannot allocate the FFmpeg AAC decoder");
     if (instance.aacConfig == M4AAC_CONFIG_RAW) {
         const std::uint32_t config = (2u << 11u) | (instance.aacFrequencyIndex << 7u) | (AacRawChannels(instance) << 3u);
-        instance.aac->extradata = static_cast<std::uint8_t*>(av_mallocz(2 + AV_INPUT_BUFFER_PADDING_SIZE));
-        if (!instance.aac->extradata) throw std::bad_alloc();
-        instance.aac->extradata[0] = static_cast<std::uint8_t>(config >> 8u);
-        instance.aac->extradata[1] = static_cast<std::uint8_t>(config);
-        instance.aac->extradata_size = 2;
+        context->extradata = static_cast<std::uint8_t*>(av_mallocz(2 + AV_INPUT_BUFFER_PADDING_SIZE));
+        if (!context->extradata) throw std::bad_alloc();
+        context->extradata[0] = static_cast<std::uint8_t>(config >> 8u);
+        context->extradata[1] = static_cast<std::uint8_t>(config);
+        context->extradata_size = 2;
     }
-    if (avcodec_open2(instance.aac, codec, nullptr) < 0) throw std::runtime_error("AJM: cannot open the FFmpeg AAC decoder");
+    if (avcodec_open2(context.get(), codec, nullptr) < 0) throw std::runtime_error("AJM: cannot open the FFmpeg AAC decoder");
+    if (instance.aac) avcodec_free_context(&instance.aac);
+    instance.aac = context.release();
 }
 
 std::int32_t InitializeAac(Instance& instance, const std::uint8_t* parameters, std::uint64_t size) {
