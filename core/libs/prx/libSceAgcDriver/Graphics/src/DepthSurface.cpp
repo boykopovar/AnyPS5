@@ -1050,6 +1050,8 @@ bool StencilShadowCopyWorks(const Context& context, VkFormat format, std::uint32
 struct SampledHtileClears {
     std::uint64_t depth = 0;
     std::uint64_t stencil = 0;
+
+    bool operator==(const SampledHtileClears&) const = default;
 };
 
 class DepthSurface;
@@ -5193,9 +5195,9 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
     return cleared;
 }
 
-void forgetSampledHtileRead(std::uint64_t address) {
+void forgetSampledHtileRead(std::uint64_t address, const SampledHtileClears& clears) {
     std::lock_guard lock(htileReadsMutex());
-    sampledHtileReads().erase(address);
+    if (const auto read = sampledHtileReads().find(address); read != sampledHtileReads().end() && read->second.clears == clears) sampledHtileReads().erase(read);
 }
 
 std::uint64_t htileChangeCount(const DepthTarget& target) {
@@ -7457,7 +7459,7 @@ void takeSampledHtileClears(const Context& context, const GuestTextureResource& 
         const bool sampled = htileWordsSampled(target);
         std::lock_guard lock(surfacesMutex());
         if (!sampled || htileChangeCount(target) != changes) {
-            forgetSampledHtileRead(target.htileAddress);
+            forgetSampledHtileRead(target.htileAddress, clears);
             continue;
         }
         for (const auto& surface : surfaces()) {

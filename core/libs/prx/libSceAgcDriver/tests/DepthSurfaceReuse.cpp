@@ -1395,6 +1395,21 @@ void TestSampledHtileClearReplacedByAFill(const Context& context) {
     ClearDepthSurfaces(context.device);
 }
 
+void TestSampledHtileClearBesideAStaleRead(const Context& context) {
+    SampledHtilePlane plane(context);
+    plane.StoreClear();
+    plane.WhileAnotherThreadTakesTheClear([&] {
+        plane.FillExpanded();
+        plane.Sample();
+        plane.StoreClear();
+        plane.Sample();
+    });
+    Require(plane.Clears() == 1, "a second HTILE clear was not applied while another thread held the first one");
+    plane.Sample();
+    Require(plane.Clears() == 1, "an HTILE clear was applied twice because another thread gave up an older one");
+    ClearDepthSurfaces(context.device);
+}
+
 void TestSampledHtileClearReplacedByACopy(const Context& context) {
     SampledHtilePlane plane(context);
     plane.StoreClear();
@@ -2228,6 +2243,7 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     TestSampledHtileClearTakenByABind(context);
     TestSampledHtileClearReplacedByAFill(context);
     TestSampledHtileClearReplacedByACopy(context);
+    TestSampledHtileClearBesideAStaleRead(context);
     TestHtileClearSampledDuringABind(context);
     TestRepeatedDepthViewAllocations(context);
     TestStencilWriteBeyondPlane(context);
