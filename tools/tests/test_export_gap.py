@@ -110,10 +110,27 @@ class ExportGapTests(unittest.TestCase):
                     elf.write_bytes(build(symbols))
                     self.assertEqual(run_tool_with_stderr(root, prx, args + ["--elf", str(elf)]), expected)
 
+    def test_module_aliases_normalize_and_deduplicate_before_elf_read(self):
+        missing = nid_of("Missing")
+        with tempfile.TemporaryDirectory() as directory:
+            root, prx, _ = tree(directory)
+            write_module(prx, MODULE, {})
+            db = write_db(directory, [(missing, "Missing")])
+            elf = Path(directory) / "module.prx"
+            elf.write_bytes(b"mock ELF")
+            args = ["--module", MODULE, "--module", MODULE + ".PRX", "--module", MODULE + ".sprx",
+                    "--db", str(db), "--elf", str(elf)]
+            with patch.object(export_gap, "parse_elf_nids", return_value=[missing]) as read_elf:
+                code, report, error = run_tool_with_stderr(root, prx, args)
+            self.assertEqual(code, 0, error)
+            self.assertEqual(read_elf.call_count, 1)
+            self.assertEqual(report.count(missing), 1)
+
     def test_elf_input_errors_preserve_output(self):
         with tempfile.TemporaryDirectory() as directory:
             root, prx, _ = tree(directory)
             write_module(prx, MODULE, {})
+            write_module(prx, "libSceOther", {})
             elf = Path(directory) / "module.prx"
             out = Path(directory) / "missing.txt"
             out.write_bytes(b"keep")
@@ -124,7 +141,7 @@ class ExportGapTests(unittest.TestCase):
                 (b"\x7fELF", [], "ELF header"),
                 (build_elf([("module_start", 1, 0x12)]), [], "no NID-shaped dynamic exports"),
                 (b"", ["--nids", str(out)], "exactly one"),
-                (b"", ["--module", MODULE], "single --module"),
+                (b"", ["--module", "libSceOther"], "single --module"),
             ):
                 with self.subTest(reason=reason):
                     elf.write_bytes(data)
@@ -1050,7 +1067,10 @@ class ExportGapTests(unittest.TestCase):
     def test_normalize_module_strips_prx_suffix_only_with_a_stem(self):
         self.assertEqual(export_gap.normalize_module("libSceFoo.prx"), "libSceFoo")
         self.assertEqual(export_gap.normalize_module("libSceFoo.PRX"), "libSceFoo")
+        self.assertEqual(export_gap.normalize_module("libSceFoo.sprx"), "libSceFoo")
+        self.assertEqual(export_gap.normalize_module("libSceFoo.SPRX"), "libSceFoo")
         self.assertEqual(export_gap.normalize_module(".prx"), ".prx")
+        self.assertEqual(export_gap.normalize_module(".sprx"), ".sprx")
         self.assertEqual(export_gap.normalize_module("libSceFoo"), "libSceFoo")
 
 

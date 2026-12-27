@@ -2,6 +2,7 @@
 #include <cerrno>
 #include "prx/libSceUsbStorage/include/HostVolumes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestFileName.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -269,16 +270,15 @@ void TestInitializeAndTerminate() {
 }
 
 void TestRegisterCallbacks() {
-    Require(ThrowsWith([] { sceUsbStorageRegisterCallback(1, Callback(), nullptr); },
-                       "sceUsbStorageRegisterCallback: registering before sceUsbStorageInit is not implemented"),
-            "register a callback before initialize did not throw");
-    Require(ThrowsWith([] { sceUsbStorageUnregisterCallback(1, Callback()); }, "sceUsbStorageUnregisterCallback not implemented"),
-            "unregister a callback before initialize did not throw its marker");
+    Require(sceUsbStorageRegisterCallback(1, Callback(), nullptr) == UsbStorage::ClientNotValid,
+            "register a callback before initialize answers the invalid client");
+    Require(sceUsbStorageUnregisterCallback(1, Callback()) == UsbStorage::ClientNotValid,
+            "unregister a callback before initialize answers the invalid client");
+    Require(sceUsbStorageInit(nullptr) == 0, "initialize for callbacks");
     Require(sceUsbStorageRegisterCallback(1, nullptr, nullptr) == UsbStorage::InvalidArgument, "register a null callback");
     Require(sceUsbStorageRegisterCallback(0, Callback(), nullptr) == UsbStorage::InvalidArgument, "register callback of event type 0");
     Require(sceUsbStorageRegisterCallback(3, Callback(), nullptr) == UsbStorage::InvalidArgument, "register callback of event type 3");
     Require(sceUsbStorageRegisterCallback(-1, Callback(), nullptr) == UsbStorage::InvalidArgument, "register callback of a negative event type");
-    Require(sceUsbStorageInit(nullptr) == 0, "initialize for callbacks");
     Require(sceUsbStorageRegisterCallback(1, Callback(), nullptr) == 0, "register a mount callback");
     Require(sceUsbStorageRegisterCallback(2, Callback(), &g_attr) == 0, "register an unmount callback");
     Require(ThrowsWith([] { sceUsbStorageRegisterCallback(1, Callback(), &g_attr); },
@@ -294,11 +294,22 @@ void TestRegisterCallbacks() {
             "unregister an unregistered callback did not throw its marker");
     Require(sceUsbStorageRegisterCallback(2, Callback(), nullptr) == 0, "register a callback before terminate");
     Require(sceUsbStorageTerm() == 0, "terminate with a registered callback");
-    Require(ThrowsWith([] { sceUsbStorageUnregisterCallback(2, Callback()); }, "sceUsbStorageUnregisterCallback not implemented"),
+    Require(sceUsbStorageUnregisterCallback(2, Callback()) == UsbStorage::ClientNotValid,
             "terminate kept the registered callback");
 }
 
 void TestMapCallbacks() {
+    Require(sceUsbStorageRegisterCallbackForMapAvailable(0, nullptr, Callback(), nullptr) == UsbStorage::ClientNotValid,
+            "register a map-available callback before initialize answers the invalid client");
+    Require(sceUsbStorageRegisterCallbackForMapAvailable(0, "/data", Callback(), nullptr) == UsbStorage::ClientNotValid,
+            "register a map-available callback before initialize answers the invalid client");
+    Require(sceUsbStorageUnregisterCallbackForMapAvailable(0, "/data", Callback()) == UsbStorage::ClientNotValid,
+            "unregister a map-available callback before initialize answers the invalid client");
+    Require(sceUsbStorageRegisterCallbackForMapUnavailable(0, "/data", Callback(), nullptr) == UsbStorage::ClientNotValid,
+            "register a map-unavailable callback before initialize answers the invalid client");
+    Require(sceUsbStorageUnregisterCallbackForMapUnavailable(0, "/data", Callback()) == UsbStorage::ClientNotValid,
+            "unregister a map-unavailable callback before initialize answers the invalid client");
+    Require(sceUsbStorageInit(nullptr) == 0, "initialize for map callbacks");
     Require(sceUsbStorageRegisterCallbackForMapAvailable(0, nullptr, Callback(), nullptr) == UsbStorage::InvalidArgument, "register map-available callback with a null directory");
     Require(sceUsbStorageRegisterCallbackForMapAvailable(0, "/data", nullptr, nullptr) == UsbStorage::InvalidArgument, "register a null map-available callback");
     Require(sceUsbStorageUnregisterCallbackForMapAvailable(0, nullptr, Callback()) == UsbStorage::InvalidArgument, "unregister map-available callback with a null directory");
@@ -308,9 +319,6 @@ void TestMapCallbacks() {
     Require(sceUsbStorageUnregisterCallbackForMapUnavailable(0, nullptr, Callback()) == UsbStorage::InvalidArgument, "unregister map-unavailable callback with a null directory");
     Require(sceUsbStorageUnregisterCallbackForMapUnavailable(0, "/data", nullptr) == UsbStorage::InvalidArgument, "unregister a null map-unavailable callback");
     char directory[] = "/dir";
-    Require(ThrowsWith([&] { sceUsbStorageRegisterCallbackForMapAvailable(0, directory, Callback(), nullptr); },
-                       "sceUsbStorageRegisterCallbackForMapAvailable: registering before sceUsbStorageInit is not implemented"),
-            "register a map-available callback with a readable directory before initialize did not throw");
     auto* const unreadable = reinterpret_cast<const char*>(0x10);
     Require(ThrowsWith([&] { sceUsbStorageRegisterCallbackForMapAvailable(0, unreadable, Callback(), nullptr); },
                        "sceUsbStorageRegisterCallbackForMapAvailable: an unreadable directory is not implemented"),
@@ -324,9 +332,21 @@ void TestMapCallbacks() {
     Require(ThrowsWith([&] { sceUsbStorageUnregisterCallbackForMapUnavailable(0, unreadable, Callback()); },
                        "sceUsbStorageUnregisterCallbackForMapUnavailable: an unreadable directory is not implemented"),
             "unregister a map-unavailable callback with an unreadable directory did not throw");
+    Require(sceUsbStorageTerm() == 0, "terminate after the map callbacks");
 }
 
 void TestNoDevice() {
+    {
+        UsbStorageDeviceInfo info;
+        char mountPoint[UsbStorage::MountPointSize];
+        std::uint8_t exists = 1;
+        Require(sceUsbStorageGetDeviceInfo(0, &info) == UsbStorage::ClientNotValid,
+                "get device info before initialize answers the invalid client");
+        Require(sceUsbStorageGetMountPointOfShellCore(0, mountPoint) == UsbStorage::ClientNotValid,
+                "get the mount point before initialize answers the invalid client");
+        Require(sceUsbStorageIsExist(0, "/mnt/usb0", &exists) == false && exists == 1,
+                "existence before initialize answers false without writing its output");
+    }
     Require(sceUsbStorageInit(nullptr) == 0, "initialize without a device");
     std::uint32_t devices[4]{0x5a5a5a5a, 0x5a5a5a5a, 0x5a5a5a5a, 0x5a5a5a5a};
     std::int32_t count = -1;
@@ -371,6 +391,13 @@ void TestMapRequests() {
     std::uint64_t mountId = 0x5a5a5a5a5a5a5a5aull;
     std::int32_t status = 0x5a5a5a5a;
     std::memset(mountPoint, 0x5a, sizeof(mountPoint));
+    Require(sceUsbStorageRequestMap(0, "/data", 0, 0, mountPoint, &mountId) == UsbStorage::ClientNotValid, "request a map of device 0 before initialize");
+    Require(sceUsbStorageRequestMap(1, nullptr, 0, 0, nullptr, nullptr) == UsbStorage::ClientNotValid, "request a map of device 1 before initialize");
+    Require(sceUsbStorageRequestMapWSB(0, "/data", 0, 0, mountPoint, &status) == UsbStorage::ClientNotValid, "request a WSB map before initialize");
+    Require(sceUsbStorageRequestUnmap(0, nullptr) == UsbStorage::ClientNotValid, "unmap before initialize");
+    Require(mountId == 0x5a5a5a5a5a5a5a5aull && mountPoint[0] == static_cast<char>(0x5a) && status == 0x5a5a5a5a,
+            "the refused map requests wrote their outputs");
+    Require(sceUsbStorageInit(nullptr) == 0, "initialize for map requests");
     Require(sceUsbStorageRequestMap(0, "/data", 0, 0, mountPoint, &mountId) == UsbStorage::DeviceNotFound, "request a map of device 0");
     Require(sceUsbStorageRequestMap(1, nullptr, 0, 0, nullptr, nullptr) == UsbStorage::DeviceNotFound, "request a map of device 1");
     Require(mountId == 0x5a5a5a5a5a5a5a5aull && mountPoint[0] == static_cast<char>(0x5a), "the map request wrote its outputs");
@@ -383,11 +410,19 @@ void TestMapRequests() {
             "unmap a directory did not throw its marker");
     Require(ThrowsWith([] { sceUsbStorageRequestUnmap(7, "/mnt/usb7"); }, "sceUsbStorageRequestUnmap not implemented"),
             "unmap a directory of another device did not throw its marker");
+    Require(sceUsbStorageTerm() == 0, "terminate after the map requests");
 }
 
 void TestGetdents() {
     std::int32_t fd = -1;
     std::uint64_t bufferSize = 0x5a5a5a5a5a5a5a5aull;
+    std::uint8_t buffer[64];
+    std::uint64_t bytesRead = 0x5a5a5a5a5a5a5a5aull;
+    Require(sceUsbStorageGetdentsOpen(0, &fd, &bufferSize) == UsbStorage::ClientNotValid, "open a getdents scan before initialize");
+    Require(sceUsbStorageGetdentsRead(1, buffer, sizeof(buffer), &bytesRead) == UsbStorage::ClientNotValid, "read a getdents scan before initialize");
+    Require(sceUsbStorageGetdentsClose(1) == UsbStorage::ClientNotValid, "close a getdents scan before initialize");
+    Require(sceUsbStorageInit(nullptr) == 0, "initialize for getdents");
+    std::memset(buffer, 0x5a, sizeof(buffer));
     Require(sceUsbStorageGetdentsOpen(0, &fd, &bufferSize) == UsbStorage::DeviceNotFound, "open a getdents scan of device 0");
     Require(sceUsbStorageGetdentsOpen(3, &fd, &bufferSize) == UsbStorage::DeviceNotFound, "open a getdents scan of device 3");
     Require(fd == -1 && bufferSize == 0x5a5a5a5a5a5a5a5aull, "the getdents open wrote its outputs");
@@ -395,9 +430,6 @@ void TestGetdents() {
     Require(sceUsbStorageGetdentsOpen(0, &fd, nullptr) == UsbStorage::InvalidArgument, "open a getdents scan without a buffer size");
     Require(sceUsbStorageGetdentsOpen(0, nullptr, nullptr) == UsbStorage::InvalidArgument, "open getdents scan without descriptor and buffer size");
 
-    std::uint8_t buffer[64];
-    std::uint64_t bytesRead = 0x5a5a5a5a5a5a5a5aull;
-    std::memset(buffer, 0x5a, sizeof(buffer));
     Require(sceUsbStorageGetdentsRead(1, buffer, sizeof(buffer), &bytesRead) == UsbStorage::NotSupported, "read a getdents scan that was never opened");
     Require(bytesRead == 0, "the getdents read did not answer zero bytes");
     Require(buffer[0] == 0x5a, "the getdents read wrote the buffer");
@@ -409,6 +441,7 @@ void TestGetdents() {
             "close a getdents scan that was never opened did not throw its marker");
     Require(ThrowsWith([] { sceUsbStorageGetdentsClose(0); }, "sceUsbStorageGetdentsClose not implemented"),
             "close descriptor 0 did not throw its marker");
+    Require(sceUsbStorageTerm() == 0, "terminate after the getdents scans");
 }
 
 void TestThrowingExports() {
@@ -496,11 +529,7 @@ void TestDeviceMaps(const FakeHost& host) {
     Require(ThrowsWith([&] { sceUsbStorageRequestMap(0, "/Music/../Music", 0, 0, mountPoint, nullptr); },
                        "sceUsbStorageRequestMap: a directory with . or .. components is not implemented"),
             "map a directory with a .. component did not throw");
-#ifdef _WIN32
-    constexpr std::string_view otherDrive = "sceUsbStorageRequestMap: a directory with a root name is not implemented";
-#else
     constexpr std::string_view otherDrive = "sceUsbStorageRequestMap: mapping a directory the device does not hold is not implemented";
-#endif
     Require(ThrowsWith([&] { sceUsbStorageRequestMap(0, "C:/Windows", 0, 0, mountPoint, nullptr); }, otherDrive),
             "map a directory of another drive did not throw");
     Require(ThrowsWith([&] { sceUsbStorageRequestMap(0, "/C:Windows", 0, 0, mountPoint, nullptr); }, otherDrive),
@@ -560,9 +589,8 @@ void TestMapAvailability(const FakeHost& host) {
     Require(sceUsbStorageUnregisterCallbackForMapAvailable(0, "Music", &Record) == 0, "unregister the map-available callback");
     Require(sceUsbStorageUnregisterCallbackForMapUnavailable(0, "/mnt/usb0/Music", &Record) == 0, "unregister the map-unavailable callback");
     Require(sceUsbStorageTerm() == 0, "terminate after the map callbacks");
-    Require(ThrowsWith([&] { sceUsbStorageRegisterCallbackForMapAvailable(0, "Music", &Record, nullptr); },
-                       "sceUsbStorageRegisterCallbackForMapAvailable: registering before sceUsbStorageInit is not implemented"),
-            "register a map-available callback after terminating did not throw");
+    Require(sceUsbStorageRegisterCallbackForMapAvailable(0, "Music", &Record, nullptr) == UsbStorage::ClientNotValid,
+            "register a map-available callback after terminating answers the invalid client");
     std::lock_guard lock(Events().mutex);
     Require(Events().events.size() == seen + 2, "the map callbacks raised no other event");
 }
@@ -707,7 +735,7 @@ void TestDevices(const FakeHost& host) {
     Require(sceUsbStorageTerm() == 0, "terminate with a device");
     std::uint32_t devices[UsbStorage::MaxDevices]{};
     std::int32_t count = -1;
-    Require(sceUsbStorageGetDeviceList(devices, &count) == 0 && count == 0, "terminate released the device list");
+    Require(sceUsbStorageGetDeviceList(devices, &count) == UsbStorage::ClientNotValid, "terminate released the device list");
     std::error_code error;
     Require(!std::filesystem::equivalent(ResolvePath_nid_no_patch("/mnt/usb0/song.txt"), host.firstMount / "song.txt", error),
             "terminate removed the mount point");
@@ -914,6 +942,47 @@ void TestSysfsScan(const FakeHost& host) {
 
 }
 
+std::set<std::string> DeviceNames() {
+    std::int32_t fd = -1;
+    std::uint64_t bufferSize = 0;
+    std::uint64_t bytesRead = 0;
+    Require(sceUsbStorageGetdentsOpen(0, &fd, &bufferSize) == 0, "open a scan of a device with reserved names");
+    std::vector<char> buffer(bufferSize);
+    Require(sceUsbStorageGetdentsRead(fd, buffer.data(), buffer.size(), &bytesRead) == 0 && sceUsbStorageGetdentsClose(fd) == 0, "read a scan of a device with reserved names");
+    std::set<std::string> names;
+    std::uint16_t length = 0;
+    for (std::uint64_t offset = 0; offset < bytesRead; offset += length) {
+        std::memcpy(&length, buffer.data() + offset + 4, sizeof(length));
+        names.emplace(buffer.data() + offset + 8);
+    }
+    return names;
+}
+
+void TestReservedNames(const FakeHost& host) {
+    const std::string longName = std::string(80, ':') + std::string(20, 'n');
+    const std::set<std::string> names{"save:1", "C:x", longName};
+    std::vector<std::filesystem::path> created;
+    for (const auto& name : names) {
+        const auto spelled = GuestFileName::ToHost(name);
+        created.push_back(host.firstMount / std::filesystem::path(std::u8string(spelled.begin(), spelled.end())));
+        std::filesystem::create_directory(created.back());
+    }
+    Inject(host, true, false);
+    Require(sceUsbStorageInit(nullptr) == 0, "initialize for reserved names");
+    const auto listed = DeviceNames();
+    for (const auto& name : names) Require(listed.contains(name), ("the scan does not list " + name).c_str());
+    for (const std::string name : {"save:1", "C:x"}) {
+        std::uint8_t exists = 0;
+        Require(sceUsbStorageIsExist(0, name.c_str(), &exists) && exists == 1, ("the listed directory does not exist: " + name).c_str());
+        char mountPoint[UsbStorage::MountPointSize]{};
+        Require(sceUsbStorageRequestMap(0, name.c_str(), 0, 0, mountPoint, nullptr) == 0 && mountPoint == "/mnt/usb0/" + name, ("map the listed directory " + name).c_str());
+        Require(sceUsbStorageRequestUnmap(0, mountPoint) == 0, ("unmap " + name).c_str());
+        Require(sceUsbStorageRequestMapWSB(0, name.c_str(), 0, 0, mountPoint, nullptr) == 0 && sceUsbStorageRequestUnmap(0, mountPoint) == 0, ("map through WSB " + name).c_str());
+    }
+    Require(sceUsbStorageTerm() == 0, "terminate after reserved names");
+    for (const auto& path : created) std::filesystem::remove(path);
+}
+
 int main() {
     const auto host = CreateHost();
     TestInitializeAndTerminate();
@@ -933,6 +1002,7 @@ int main() {
     TestUnregisterDuringDispatch(host);
     TestMapAvailability(host);
     TestMapCallbackIdentity(host);
+    TestReservedNames(host);
     if (CreateSysfs(host)) {
         TestSysfsScan(host);
     } else {

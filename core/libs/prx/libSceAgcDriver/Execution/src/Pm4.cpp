@@ -455,7 +455,7 @@ void ValidateGeneral(std::span<const std::uint32_t> packet, std::uint32_t queue,
             require(packet[3] <= 0xffffu, "unsupported index address bits");
             require((packet[5] & ~0x20u) == 0, "unsupported indexed draw flags");
             break;
-        case 0x2a: graphics(); size(2); require(packet[1] <= 3, "unsupported index-type modifiers"); break;
+        case 0x2a: graphics(); size(2); require((packet[1] & 0xcu) == 0, "unsupported index-type swap mode"); break;
         case 0x91:
             graphics();
             size(4);
@@ -1306,7 +1306,7 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
         }
         case 0x3f: throw std::runtime_error(std::string(UnsupportedReason(packet[0])));
         case 0x26: queue.indexBase = address(packet[1], packet[2]); return;
-        case 0x2a: queue.indexType = packet[1]; return;
+        case 0x2a: queue.indexType = packet[1] & 3u; return;
         case 0x91: executeIndexAttributes(readIndexAttributes(packet), queue); return;
         case 0x2f: queue.instanceCount = packet[1] == 0 && ShaderRecompiler::GcnGuestShaders() ? 1u : packet[1]; return;
         case 0x46:
@@ -1394,7 +1394,10 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             for (std::size_t i = 2; i < packet.size(); ++i) writeRegister(queue, 0x69, packet[1] - GcnConfigContextOffset + static_cast<std::uint32_t>(i - 2), packet[i]);
             return;
         case 0x69: case 0x76: case 0x79: case 0x7a: {
-            if (IsTagMarker(packet)) return;
+            if (IsTagMarker(packet)) {
+                if ((packet[2] & 0xff800000u) == 0xce000000u) queue = std::move(*std::make_unique<QueueState>());
+                return;
+            }
             const auto offset = registerOffset(packet[1]);
             if (offset.has_value()) for (std::size_t i = 2; i < packet.size(); ++i) writeRegister(queue, opcode, *offset + static_cast<std::uint32_t>(i - 2), packet[i]);
             return;

@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -51,6 +52,27 @@ SceV2StreamManipulator Make(int kind, std::int64_t argument) {
     }
 }
 
+const char* FunctionName(int kind) {
+    switch (kind) {
+    case 0: return "ResetSceV2Flags_nid_no_patch";
+    case 1: return "SetSceV2FlagBits_nid_no_patch";
+    case 2: return "SetSceV2Base_nid_no_patch";
+    default: return "SetSceV2Precision_nid_no_patch";
+    }
+}
+
+bool NullFaults(const SceV2StreamManipulator& manipulator, int kind) {
+    errno = 71;
+    bool faulted = false;
+    try {
+        manipulator.function(nullptr, manipulator.argument);
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        faulted = std::strstr(message, FunctionName(kind)) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return faulted && errno == 71;
+}
+
 }
 
 int main() {
@@ -74,13 +96,8 @@ int main() {
         bool untouched = high == 0x44444444u;
         for (int i = 0; i < 9; ++i)
             if (i != 3 && i != 4 && words[i] != 0x1111111111111111ULL * static_cast<std::uint64_t>(i + 1)) untouched = false;
-        bool nullThrows = false;
-        try {
-            manipulator.function(nullptr, manipulator.argument);
-        } catch (const std::invalid_argument&) {
-            nullThrows = true;
-        }
-        if (manipulator.argument == entry.returned && flags == entry.resultFlags && precision == entry.resultPrecision && untouched && nullThrows) continue;
+        const bool nullFaults = NullFaults(manipulator, entry.kind);
+        if (manipulator.argument == entry.returned && flags == entry.resultFlags && precision == entry.resultPrecision && untouched && nullFaults) continue;
         std::fprintf(stderr, "sce v2 iomanip: %s: argument %llx flags %x precision %llx\n", entry.label,
             static_cast<unsigned long long>(manipulator.argument), flags, static_cast<unsigned long long>(precision));
         return EXIT_FAILURE;

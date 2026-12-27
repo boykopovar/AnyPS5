@@ -1,0 +1,5 @@
+# libSceVdecShevc
+
+## change [The answers without a decoder]
+
+- [The answers without a decoder](../../../core/libs/prx/libSceVdecShevc/Export.cpp) (libSceVdecShevc) - 11 exports answer only what firmware 13.42 does before a decoder exists, because `sceSdecCreateSwHevc` throws once its first check passes. In `libSceVdecShevc.sprx` (SHA-256 `17f91c9f288028aca9b794a9b12af7afafc5a78ecbaec8f89cfb727d65bf4b07`), read from disassembly, not run on a console: nine return 1 when the handle or its first 8 bytes are null, else call through that object (throws here); `sceSdecCreateSwHevc` returns 3 when the word its argument points to is not 1, read without a null check; `sceSdecDestroySwHevc` returns 0 for a null handle and, when offset `0x10` is null, zeroes a non-null offset `0x8` and returns 0, else calls through the object at `0x10` (throws here). These reads and the store are unchecked, so an unreadable argument or handle word and an unwritable `0x8` field call `GuestFault_nid_no_patch`. Field meanings are unverified.

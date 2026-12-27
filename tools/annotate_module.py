@@ -577,6 +577,13 @@ def same_file(left, right):
         raise ModuleError(f"cannot resolve annotation path {left} or {right}: {error}") from error
 
 
+def name_entry_branch(listing, branch_targets, entry):
+    if entry is None or entry in branch_targets:
+        return
+    if any((match := LINE_ADDRESS.match(line)) and int(match.group(1), 16) == entry for line in listing):
+        branch_targets[entry] = "elf_entry"
+
+
 def annotate(module_path, prefix, namer):
     source = Path(module_path)
     outputs = [Path(prefix + suffix) for suffix in (".imports.txt", ".exports.txt", ".asm")]
@@ -637,14 +644,14 @@ def annotate(module_path, prefix, namer):
         print(f"{source}: skipping unwind labels: {error}", file=sys.stderr)
         unwind_labels = {}
     code_labels = {}
-    if dynamic or unwind_labels:
-        decoded = (int(head.group(1), 16) for line in listing if (head := LINE_ADDRESS.match(line)))
-        for address in decoded:
-            if address in dynamic:
-                code_labels[address] = branch_targets[address] = ", ".join(sorted(dynamic[address]))
-            elif address in unwind_labels:
-                branch_targets[address] = unwind_labels[address]
-                code_labels[address] = "unwind range " + unwind_labels[address]
+    decoded = (int(head.group(1), 16) for line in listing if (head := LINE_ADDRESS.match(line)))
+    for address in decoded:
+        if address in dynamic:
+            code_labels[address] = branch_targets[address] = ", ".join(sorted(dynamic[address]))
+        elif address in unwind_labels:
+            branch_targets[address] = unwind_labels[address]
+            code_labels[address] = "unwind range " + unwind_labels[address]
+    name_entry_branch(listing, branch_targets, entry)
     write_lines(prefix + ".imports.txt", ["%#x %s %s" % (slot, slots[slot], namer.resolve(slots[slot])) for slot in sorted(slots)])
     write_lines(prefix + ".exports.txt", export_lines(exports, thread_local, namer))
     write_lines(prefix + ".asm", annotate_listing(listing, slots, export_labels, branch_targets, namer, entry, code_labels, address_exports))
