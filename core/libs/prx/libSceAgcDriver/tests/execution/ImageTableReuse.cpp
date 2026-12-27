@@ -949,6 +949,29 @@ bool RunMultisampleDepthRefusal(AgcDriver::VulkanDevice& device, const GuestBloc
     ExpectRetried(device, block, result, "while guest writes race its multisample depth surface's publication", "after a publication the guest raced", [&] {
         AgcDriver::Graphics::SetDepthPublicationHookForTest(nullptr);
     });
+    const auto releasedAddress = address + MultisamplePlaneBytes / 2u;
+    constexpr std::size_t releasedBytes = 4096u;
+    for (const bool released : {false, true}) {
+        device.WaitIdle();
+        AgcDriver::Graphics::ClearDepthSurfaces(context.device);
+        for (std::uint32_t texture = 0; texture < MultisamplePlaneBytes / TextureBytes; ++texture) Fill(block, texture, 0.625f);
+        std::memset(metadata.Texels(0), 0, metadataBytes);
+        device.BindlessPresentWait();
+        draw();
+        if (released) {
+            AgcDriver::GuestMemory::Unwatch(releasedAddress, releasedBytes);
+            AgcDriver::Graphics::RetireUnmappedDepth_nid_no_patch(releasedAddress, releasedBytes);
+            Require(!AgcDriver::GuestMemory::Watched(releasedAddress, releasedBytes) && AgcDriver::Graphics::ResidentDepthGuardOverlaps_nid_no_patch(address, TextureBytes), "image table reuse: the released page of a multisample depth plane is still watched, or its surface went away");
+        }
+        AgcDriver::Graphics::SetDepthPublicationHookForTest([](AgcDriver::Graphics::DepthPublicationStage stage) {
+            if (stage == AgcDriver::Graphics::DepthPublicationStage::GuestCopied) throw std::runtime_error("image table reuse: the publication is refused");
+        });
+        const std::string plane = released ? " a multisample depth plane with a released page" : " a whole multisample depth plane";
+        ExpectRetried(device, block, result, "while the publication of" + plane + " is refused", "after the guest wrote a mapped page of" + plane, [&] {
+            AgcDriver::Graphics::SetDepthPublicationHookForTest(nullptr);
+            block.Texels(RetakenEntry)[1] += 1.0f;
+        });
+    }
     return true;
 }
 

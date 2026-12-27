@@ -1665,7 +1665,7 @@ public:
         });
         for (const auto& plane : sampling.initial) {
             const std::pair<std::uint64_t, std::uint64_t> range{plane.address, plane.address + plane.bytes};
-            static_cast<void>(GuestMemory::CollectWritesUncached(plane.address, plane.bytes));
+            static_cast<void>(collectMappedWrites(plane));
             state.insert(state.end(), {GuestMemory::NewestStamp(plane.address, plane.bytes), StorageTexture::AnyPendingUnitsOverlap(std::span(&range, 1u)) ? 1u : 0u});
         }
     }
