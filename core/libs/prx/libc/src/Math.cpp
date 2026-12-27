@@ -3741,7 +3741,7 @@ static double LgammaSinPi(double x) {
     double z = vz - 0x1p52;
     if (z == y) return 0.0;
     vz = y + 0x1p50;
-    std::int32_t n = static_cast<std::int32_t>(static_cast<std::uint32_t>(std::bit_cast<std::uint64_t>(static_cast<double>(vz))));
+    auto n = static_cast<std::uint32_t>(std::bit_cast<std::uint64_t>(static_cast<double>(vz)));
     z = vz - 0x1p50;
     if (z > y) {
         z -= 0.25;
@@ -3758,6 +3758,12 @@ static double LgammaSinPi(double x) {
         case 5:
         case 6: y = -KernelCos(pi * (y - 1.5), 0.0); break;
         default: y = KernelSin(pi * (y - 2.0), 0.0, 0); break;
+    }
+    if (y == 0.0 && x <= -0x1p50) {
+        const auto whole = static_cast<std::int64_t>(-x);
+        const double fraction = -x - static_cast<double>(whole);
+        const double magnitude = fraction == 0.5 ? 1.0 : KernelSin(0.25 * pi, 0.0, 0);
+        return (whole & 1) != 0 ? magnitude : -magnitude;
     }
     return -y;
 }
