@@ -68,6 +68,8 @@ ANYPS5_HOST_REPORT: 1
 
 def warm_native():
     native = copy.deepcopy(NATIVE)
+    native["frames"] = 12
+    native["frame_ms"] = {"p50": 20.0, "p90": 25.0, "max": 25.0, "each": [20] * 3 + [15] * 3 + [25] * 3}
     native["passes"] = [
         {"replay_s": 1.0, "frames": 4, "p50": 250.0, "pace_timeouts": 0, "synthesized": 0, "draws": 400,
          "dispatches": 80, "gpu_busy_ms": 100.0, "timed_batches": 8, "draw_packet_ms": 400.0, "dispatch_packet_ms": 40.0},
@@ -127,6 +129,21 @@ class WarmPassSummaryTests(unittest.TestCase):
         self.assertIn("native replay completed 4 of 5 requested passes",
                       report.parse_replay_result(stdout, HOST, repeat=5)["issues"])
 
+    def test_repeated_pass_frame_counts_must_match_measured_passes(self):
+        native = warm_native()
+        native["passes"][1]["frames"] = 0
+        native["passes"][2]["frames"] = 1
+        native["frames"] = 5
+        native["frame_ms"]["each"] = [25] * 3
+        self.assertEqual(report.parse_replay_result(json.dumps(native), HOST, repeat=4)["issues"], [])
+        for frames, intervals in ((6, 3), (5, 4)):
+            with self.subTest(frames=frames, intervals=intervals):
+                native["frames"] = frames
+                native["frame_ms"]["each"] = [25] * intervals
+                assessment = report.parse_replay_result(json.dumps(native), HOST, repeat=4)
+                self.assertIn("native replay result: native replay pass/frame counts disagree", assessment["issues"])
+                self.assertIsNone(assessment["native"])
+
     def test_one_ready_frame_per_pass_has_no_frame_percentiles(self):
         native = warm_native()
         for entry in native["passes"]:
@@ -138,8 +155,6 @@ class WarmPassSummaryTests(unittest.TestCase):
         self.assertTrue(any("fewer than two ready frames" in issue for issue in assessment["issues"]))
         self.assertIsNone(report.comparison_metric(native, "p50_ms"))
         native = warm_native()
-        native["frames"] = 12
-        native["frame_ms"]["each"] = [20] * 9
         assessment = report.parse_replay_result(json.dumps(native), HOST, repeat=4)
         self.assertEqual(assessment["issues"], [])
         self.assertEqual(report.comparison_metric(native, "p50_ms"), native["frame_ms"]["p50"])

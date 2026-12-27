@@ -356,6 +356,7 @@ def select(graph, changed, reasons=None):
         return None, full
     tests, closures = graph["tests"], {t: set(f) for t, f in graph["closures"].items()}
     files = set(changed)
+    ancestors = {path[:i] for path in files for i, char in enumerate(path) if char == "/"}
     unknown = {path for path in files if "/" in path and not LOCAL.search(path)}
     for scope in closures.values():
         if not unknown:
@@ -373,12 +374,14 @@ def select(graph, changed, reasons=None):
         arguments, registered = set(test["arguments"]), set(test["registered"])
         if (test["target"] is None or test["target"] in affected
                 or not files.isdisjoint(registered) or not files.isdisjoint(arguments)
+                or not ancestors.isdisjoint(arguments)
                 or (dirs and any(path.startswith(dirs) for path in arguments | registered))):
             picked.add(name)
             if reasons is not None:
                 scope = closures.get(test["target"], set()) | arguments
                 reasons[name] = (["no build executable"] if test["target"] is None else [])
                 reasons[name] += ["input: " + path for path in sorted(files & scope)]
+                reasons[name] += ["directory argument: " + path + "/" for path in sorted(ancestors & arguments)]
                 reasons[name] += ["registration: " + path for path in sorted(files & set(test["registered"]))]
                 reasons[name] += ["directory: " + directory for directory in dirs
                                   if any(path.startswith(directory) for path in scope | set(test["registered"]))]
