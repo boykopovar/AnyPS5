@@ -1063,6 +1063,88 @@ void TestHtileClearFollowsBinding(const Context& context) {
         Require(!clears(sharer), sharedBefore ? "a shader clear of an HTILE that one surface had taken was applied again after another surface left the HTILE" : "a shader clear from before a surface was bound with an HTILE cleared it after another surface left the HTILE");
     }
 
+    start(first);
+    const auto sharerCreated = createdImages.size();
+    DepthSurfaceView(context, sharer);
+    Require(createdImages.size() > sharerCreated, "a second depth surface was not created");
+    const std::array<std::pair<DepthTarget, VkImage>, 2> sharing{{{first, image}, {sharer, createdImages[sharerCreated]}}};
+    for (const std::size_t taking : {0u, 1u, 1u, 0u}) {
+        const auto clearsSharing = [&](std::size_t index) {
+            image = sharing[index].second;
+            return clears(sharing[index].first);
+        };
+        NoteHtileDepthClear(first.htileAddress, bytes);
+        Require(clearsSharing(taking), "a shader clear of a shared HTILE did not clear the surface that was bound with it first");
+        Require(!clearsSharing(1u - taking), "a shader clear of a shared HTILE that one surface had taken cleared the other one too");
+        Require(!clearsSharing(taking), "a shader clear of a shared HTILE was applied twice to the surface that had taken it");
+    }
+
+    NoteHtileDepthClear(first.htileAddress, bytes);
+    clearedImages.clear();
+    static_cast<void>(lookup(context, {first.address, FormatR32Float, extent.width, extent.height}));
+    Require(clearedImages == std::vector<VkImage>{sharing[0].second}, "sampling a surface with a pending shader clear did not clear that surface alone");
+    image = sharing[1].second;
+    Require(clears(sharer), "sampling one surface ended a shader clear of the HTILE for the other surface, though it leaves the HTILE as it is");
+
+    auto paired = first;
+    paired.stencilAddress = 0x37000000;
+    paired.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    auto repaired = paired;
+    repaired.stencilAddress = 0x37800000;
+    auto array = first;
+    array.layers = 2;
+    const auto handsClearOver = [&](const std::array<DepthTarget, 2>& targets, std::size_t taking, bool takingExists, const std::string& taker) {
+        start(targets[0]);
+        std::array<VkImage, 2> images{image, VK_NULL_HANDLE};
+        const auto bind = [&](std::size_t index) {
+            const auto created = createdImages.size();
+            clearedImages.clear();
+            imageCopies.clear();
+            DepthSurfaceView(context, targets[index]);
+            if (createdImages.size() > created) images[index] = createdImages[created];
+        };
+        const auto cleared = [&](std::size_t index) { return std::ranges::find(clearedImages, images[index]) != clearedImages.end(); };
+        const auto owning = 1u - taking;
+        if (takingExists) {
+            bind(1u);
+            bind(owning);
+        }
+        NoteHtileDepthClear(first.htileAddress, bytes);
+        bind(taking);
+        Require(images[1] != VK_NULL_HANDLE && images[0] != images[1], taker + " has no image of its own");
+        Require(imageCopies.empty(), taker + " took the depth from before a shader cleared the HTILE that it shares with the owner of the depth plane");
+        Require(cleared(taking), taker + " lost a shader clear of the HTILE that it shares with the owner of the depth plane");
+        bind(owning);
+        Require(!cleared(owning), "a shader clear that " + taker + " had taken was applied again to the surface that owned the depth plane before");
+        Require(imageCopies.size() == 1u && imageCopies[0] == std::make_tuple(images[taking], images[owning], static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT)), "the depth that " + taker + " held after a shader clear was not carried over");
+    };
+    handsClearOver({paired, repaired}, 0u, true, "a surface with another stencil plane");
+    handsClearOver({paired, repaired}, 1u, false, "a new surface with another stencil plane");
+    handsClearOver({first, array}, 1u, true, "a layer of an array view");
+    handsClearOver({first, array}, 1u, false, "a layer of a new array view");
+    handsClearOver({first, array}, 0u, true, "a surface under an array view");
+
+    auto sharerElsewhere = sharer;
+    sharerElsewhere.htileAddress = second.htileAddress;
+    for (const bool covered : {false, true}) {
+        auto joining = first;
+        if (!covered) joining.extent.width *= 2u;
+        auto before = joining;
+        before.htileAddress = 0;
+        start(before);
+        const auto joiningImage = image;
+        const auto notedCreated = createdImages.size();
+        DepthSurfaceView(context, sharerElsewhere);
+        Require(createdImages.size() > notedCreated, "a second depth surface was not created");
+        const auto notedImage = createdImages[notedCreated];
+        DepthSurfaceView(context, sharer);
+        NoteHtileDepthClear(sharer.htileAddress, bytes);
+        image = joiningImage;
+        Require(clears(joining) == covered, covered ? "a shader clear of an HTILE was lost when a surface that was bound without it before took the HTILE first" : "a shader clear of a part of an HTILE cleared the surface that was bound with the whole HTILE");
+        image = notedImage;
+        Require(clears(sharer) == !covered, covered ? "a shader clear of a shared HTILE that one surface had taken cleared the other one too" : "a shader clear was lost when a surface that it does not cover was bound with the HTILE");
+    }
+
     start(none);
     Require(!clears(first), "a depth surface bound with an HTILE was cleared without a clear");
     Require(!clears(none), "a depth surface bound without an HTILE was cleared without a clear");
