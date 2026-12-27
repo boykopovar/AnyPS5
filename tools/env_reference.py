@@ -170,6 +170,26 @@ def documented_pattern(prefixes):
     return re.compile(r"^\|[ \t]*`(" + _name(prefixes) + r")`[ \t]*\|", re.M)
 
 
+def documented_names(text, prefixes=PREFIXES):
+    names = set()
+    pattern = documented_pattern(prefixes)
+    fence = None
+    for line in text.splitlines():
+        if fence:
+            closing = re.match(r"^ {0,3}(`+|~+)[ \t]*$", line)
+            if closing and closing.group(1)[0] == fence[0] and len(closing.group(1)) >= fence[1]:
+                fence = None
+            continue
+        opening = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if opening and not (opening.group(1)[0] == "`" and "`" in opening.group(2)):
+            fence = (opening.group(1)[0], len(opening.group(1)))
+            continue
+        match = pattern.match(line)
+        if match:
+            names.add(match.group(1))
+    return names
+
+
 def kind_of(reader, window):
     if reader == "IsEnvironmentSet":
         return "presence"
@@ -919,7 +939,7 @@ def reads_with_includes(seeds, paths, load):
 
 def documented(path, prefixes=PREFIXES):
     try:
-        return set(documented_pattern(prefixes).findall(Path(path).read_text(encoding="utf-8")))
+        return documented_names(Path(path).read_text(encoding="utf-8"), prefixes)
     except (OSError, UnicodeDecodeError):
         return None
 
