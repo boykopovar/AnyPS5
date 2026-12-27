@@ -52,7 +52,7 @@ SDLButton:b = Cross
 SDLButton:back = None
 ```
 
-Jede SDL-Taste darf einmal pro Datei vorkommen. Eine weggelassene Taste behält ihre Standardzuordnung oder ihre Zuordnung aus der gemeinsamen Datei. Diese Überschreibungen gelten für alle Controller-Plätze. Bei SDL-Tastennamen wird Groß- und Kleinschreibung nicht unterschieden; sie umfassen je nach Gerät `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` bis `paddle4` und `touchpad`. Das Ziel akzeptiert dieselben Tastennamen wie `PAD:`-Kombinationen oder `None`. Eine Zuordnung auf `L2` oder `R2` erzeugt einen vollen Triggerdruck. `PAD:`-Hotkeys folgen den resultierenden Zuordnungen der PlayStation-Tasten.
+Jede SDL-Taste darf pro Zuordnungsbereich höchstens einmal in jeder Datei vorkommen. Eine weggelassene Taste behält ihre Standardzuordnung oder ihre Zuordnung aus der gemeinsamen Datei. Diese Überschreibungen gelten für alle Controller-Plätze. Bei SDL-Tastennamen wird Groß- und Kleinschreibung nicht unterschieden; sie umfassen je nach Gerät `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` bis `paddle4` und `touchpad`. Das Ziel akzeptiert dieselben Tastennamen wie `PAD:`-Kombinationen oder `None`. Eine Zuordnung auf `L2` oder `R2` erzeugt einen vollen Triggerdruck. `PAD:`-Hotkeys folgen den resultierenden Zuordnungen der PlayStation-Tasten.
 
 ### Controller-Sticks und -Trigger neu zuordnen
 
@@ -69,7 +69,7 @@ SDLAxis:righttrigger = L2
 | `leftx`, `lefty`, `rightx`, `righty` | `LeftStickX`, `LeftStickY`, `RightStickX`, `RightStickY` oder `None`. Ein vorangestelltes `-` kehrt die Stick-Achse um. |
 | `lefttrigger`, `righttrigger` | Dieselben Tastennamen wie bei `SDLButton:` oder `None`. `L2` und `R2` behalten den analogen Wert. Andere Tasten gelten ab halbem Weg als gedrückt. |
 
-Um die Sticks zu vertauschen, ordne alle vier Stick-Achsen zu. Teilen sich mehrere SDL-Achsen ein Ziel, gewinnt die mit der größten Auslenkung. `LeftStickDeadzone` und `RightStickDeadzone` gelten für die resultierenden PlayStation-Sticks. Jede SDL-Achse darf einmal pro Datei vorkommen. Eine weggelassene Achse behält ihre Standardzuordnung oder ihre Zuordnung aus der gemeinsamen Datei. Diese Überschreibungen gelten für alle Controller-Plätze, und bei den Namen wird Groß- und Kleinschreibung nicht unterschieden.
+Um die Sticks zu vertauschen, ordne alle vier Stick-Achsen zu. Teilen sich mehrere SDL-Achsen ein Ziel, gewinnt die mit der größten Auslenkung. `LeftStickDeadzone` und `RightStickDeadzone` gelten für die resultierenden PlayStation-Sticks. Jede SDL-Achse darf pro Zuordnungsbereich höchstens einmal in jeder Datei vorkommen. Eine weggelassene Achse behält ihre Standardzuordnung oder ihre Zuordnung aus der gemeinsamen Datei. Diese Überschreibungen gelten für alle Controller-Plätze, und bei den Namen wird Groß- und Kleinschreibung nicht unterschieden.
 
 ### Belegung neu laden
 
@@ -289,7 +289,7 @@ Für eine Emulatoraktion wie `ToggleFullscreen` füge eine Eingabe hinzu, wähle
 
 Gib auf der Seite Konfiguration die exakte Title-ID der App ein, um ein [Profil pro App](#profile-pro-app) wie `anyps5-input.PPSA00001.ini` herunterzuladen. Lass das Feld leer, um die gemeinsame `anyps5-input.ini` herunterzuladen. Der Import von `anyps5-input.<TITLEID>.ini` füllt das Feld aus dem Dateinamen. Der Import von `anyps5-input.ini` leert es.
 
-Öffne auf der Seite Konfiguration **Controller-Tasten**, um eine SDL-Taste einer PlayStation-Taste zuzuordnen. Wähle `None`, um sie zu deaktivieren, oder **Keine eigene Belegung**, um ihre `SDLButton:`-Zeile wegzulassen und die geerbte Zuordnung zu behalten. Öffne **Controller-Sticks und -Trigger**, um dasselbe für `SDLAxis:`-Zeilen zu tun. Diese Zuordnungen gelten für alle verbundenen Controller.
+Wähle oben auf der Konfigurationsseite im Feld **Controller-Zuordnung für** entweder **Alle Controller** für gemeinsame Zuordnungen oder **P2**, um nur den Spielerplatz 2 zu bearbeiten. Ordne im Bereich P2 beispielsweise `a` `Circle` und `righty` `-RightStickY` zu; exportiert werden `SDLButton:P2:a = Circle` und `SDLAxis:P2:righty = -RightStickY`. Eine P2-Zuordnung hat für diesen Platz Vorrang vor der gemeinsamen Zuordnung; für die übrigen Plätze bleibt die gemeinsame Zuordnung wirksam. Wähle `None`, um eine Taste oder Achse ausdrücklich zu deaktivieren. **Keine eigene Belegung** lässt die Zeile in diesem Bereich weg, sodass die gemeinsame Zuordnung oder, falls keine vorhanden ist, die Standardzuordnung gilt. Jede SDL-Taste und -Achse darf pro Zuordnungsbereich höchstens einmal in jeder Datei vorkommen.
 
 Bearbeite unter Eingabeeinstellungen Werte wie `MouseSensitivity` oder `ToggleActions`. Lass eine Einstellung leer, um ihren Wert zu übernehmen. Der Konfigurator prüft Einstellungen und Controller-Zuordnungen und übernimmt sie in Vorschau, Zwischenablage und heruntergeladene Datei. Ungültige oder doppelte Einträge werden mit ihrer Zeilennummer gemeldet.
 
