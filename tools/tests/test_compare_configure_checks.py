@@ -94,6 +94,17 @@ class Tests(unittest.TestCase):
             "name": "X", "before": {"value": "1", "help": "Test old help"},
             "after": {"value": "1", "help": "Test new help"},
         }])
+        values_only = self.run_tool(a, b, "--values-only")
+        self.assertEqual(values_only.returncode, 0, values_only.stderr)
+        self.assertEqual(json.loads(values_only.stdout), {"added": [], "removed": [], "changed": []})
+
+        b.write_text("//Test new help\nX:INTERNAL=2\n", encoding="utf-8")
+        values_changed = self.run_tool(a, b, "--values-only")
+        self.assertEqual(values_changed.returncode, 1, values_changed.stderr)
+        self.assertEqual(json.loads(values_changed.stdout)["changed"], [{
+            "name": "X", "before": {"value": "1", "help": "Test old help"},
+            "after": {"value": "2", "help": "Test new help"},
+        }])
 
     def test_multiline_probe_help_change(self):
         a, b = self.root / "a", self.root / "b"
