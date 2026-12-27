@@ -101,6 +101,7 @@ export const messages = {
 
         "removingOutputFolder": "Removing incomplete output folder",
         "failureDetails": "Failure details",
+        "downloadFailureReport": "Download failure report",
         "stage0": "Converting executable",
         "stage1": "Converting PRX modules",
         "stage2": "Scanning syscalls",
@@ -300,6 +301,7 @@ export const messages = {
 
         "removingOutputFolder": "Eliminando carpeta de salida incompleta",
         "failureDetails": "Detalles del fallo",
+        "downloadFailureReport": "Descargar informe del error",
         "stage0": "Convirtiendo ejecutable",
         "stage1": "Convirtiendo módulos PRX",
         "stage2": "Analizando syscalls",
@@ -499,6 +501,7 @@ export const messages = {
 
         "removingOutputFolder": "Unvollständiger Ausgabeordner wird entfernt",
         "failureDetails": "Fehlerdetails",
+        "downloadFailureReport": "Fehlerbericht herunterladen",
         "stage0": "Ausführbare Datei wird konvertiert",
         "stage1": "PRX-Module werden konvertiert",
         "stage2": "Systemaufrufe werden gescannt",
@@ -698,6 +701,7 @@ export const messages = {
 
         "removingOutputFolder": "جارٍ حذف مجلد الناتج غير المكتمل",
         "failureDetails": "تفاصيل الفشل",
+        "downloadFailureReport": "تنزيل تقرير الخطأ",
         "stage0": "جارٍ تحويل الملف التنفيذي",
         "stage1": "جارٍ تحويل وحدات PRX",
         "stage2": "جارٍ فحص استدعاءات النظام",
@@ -897,6 +901,7 @@ export const messages = {
 
         "removingOutputFolder": "Suppression du dossier de sortie incomplet",
         "failureDetails": "Détails de l’échec",
+        "downloadFailureReport": "Télécharger le rapport d’échec",
         "stage0": "Conversion de l’exécutable",
         "stage1": "Conversion des modules PRX",
         "stage2": "Analyse des appels système",
@@ -1096,6 +1101,7 @@ export const messages = {
 
         "removingOutputFolder": "Removendo pasta de saída incompleta",
         "failureDetails": "Detalhes da falha",
+        "downloadFailureReport": "Baixar relatório da falha",
         "stage0": "Convertendo o executável",
         "stage1": "Convertendo módulos PRX",
         "stage2": "Analisando syscalls",
@@ -1293,6 +1299,7 @@ export const messages = {
         "downloadZip": "Скачать ZIP",
         "removingOutputFolder": "Удаление незавершённой папки результата",
         "failureDetails": "Подробности ошибки",
+        "downloadFailureReport": "Скачать отчёт об ошибке",
         "stage0": "Конвертация исполняемого файла",
         "stage1": "Конвертация модулей PRX",
         "stage2": "Сканирование системных вызовов",
@@ -1485,6 +1492,7 @@ export const messages = {
         "downloadZip": "ZIP indir",
         "removingOutputFolder": "Tamamlanmamış çıktı klasörü kaldırılıyor",
         "failureDetails": "Hata ayrıntıları",
+        "downloadFailureReport": "Hata raporunu indir",
         "stage0": "Çalıştırılabilir dosya dönüştürülüyor",
         "stage1": "PRX modülleri dönüştürülüyor",
         "stage2": "Sistem çağrıları taranıyor",

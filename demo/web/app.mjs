@@ -22,6 +22,7 @@ let outputTransaction;
 let downloadUrl;
 let completedResult;
 let patchRead;
+const failureDownloadUrls = new Map();
 let logs = [];
 let release;
 let progressState = null;
@@ -41,6 +42,7 @@ function bytes(value) {
 }
 
 const MAX_ZIP_STEM_BYTES = 80;
+const FAILURE_REPORT_URL_LIFETIME = 30000;
 
 function zipFilename(inputs, target) {
   if (inputs.length > 1) return `anyps5-${target}-apps.zip`;
@@ -227,6 +229,14 @@ function localizedError(render) {
   return error;
 }
 
+function releaseFailureDownloadUrls() {
+  for (const [url, timer] of failureDownloadUrls) {
+    clearTimeout(timer);
+    URL.revokeObjectURL(url);
+  }
+  failureDownloadUrls.clear();
+}
+
 function renderError() {
   const error = $("error");
   if (!errorState || error.hidden || errorState.renderedLocale === locale) return;
@@ -243,7 +253,21 @@ function renderError() {
       const details = document.createElement("details");
       view.summary = document.createElement("summary");
       view.text = document.createElement("pre");
-      details.append(view.summary, view.text);
+      view.download = document.createElement("button");
+      view.download.type = "button";
+      view.download.className = "button";
+      view.download.onclick = () => {
+        const url = URL.createObjectURL(new Blob([view.text.textContent], { type: "text/plain;charset=utf-8" }));
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = "anyps5-failure-report.txt";
+        const timer = setTimeout(() => {
+          if (failureDownloadUrls.delete(url)) URL.revokeObjectURL(url);
+        }, FAILURE_REPORT_URL_LIFETIME);
+        failureDownloadUrls.set(url, timer);
+        anchor.click();
+      };
+      details.append(view.summary, view.text, view.download);
       error.replaceChildren(headline, details);
     }
     errorState.view = view;
@@ -253,12 +277,14 @@ function renderError() {
   if (summary) {
     summary.textContent = translate(locale, "failureDetails");
     text.textContent = report;
+    errorState.view.download.textContent = translate(locale, "downloadFailureReport");
   }
   errorState.renderedLocale = locale;
 }
 
 async function fail(value, { keepInspection = false, patchError = false, input } = {}) {
   if (failing) return;
+  releaseFailureDownloadUrls();
   failing = true;
   errorState = {
     worker,
@@ -480,6 +506,7 @@ async function selectInputs(inputs) {
     await fail(() => translate(locale, "batchZipOnly"), { input: inputs.map(item => item.name).filter(Boolean).join(", ") });
     return;
   }
+  releaseFailureDownloadUrls();
   worker?.terminate();
   if (downloadUrl) { URL.revokeObjectURL(downloadUrl); downloadUrl = null; }
   selectedInputs = inputs;
@@ -524,6 +551,7 @@ $("choose").onclick = () => { $("file").value = ""; $("file").click(); };
 $("change").onclick = () => {
   if (working) return;
   const restoreFocus = document.activeElement === $("change");
+  releaseFailureDownloadUrls();
   releaseVersion++;
   releaseRequest = null;
   worker?.terminate();
@@ -632,6 +660,7 @@ $("remove-patch").onclick = () => {
 };
 $("patch").onchange = async () => {
   if (errorState?.patchError) {
+    releaseFailureDownloadUrls();
     errorState = null;
     $("error").hidden = true;
   }
