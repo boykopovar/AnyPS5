@@ -285,3 +285,31 @@ A device with native f16 math (`Float16`, `RoundingModeRTE` and `DenormPreserve`
 ### T# minimum LOD
 
 A T#'s MIN_LOD is applied through `VK_EXT_image_view_min_lod`. A device that also has `shaderResourceMinLod` runs a probe when it is created (`ProbeImageViewMinLod`): [`ImageViewMinLodProbe.cpp`](../../core/libs/prx/libSceAgcDriver/Execution/src/ImageViewMinLodProbe.cpp) samples a mipmapped 2D texture with `image_sample_d_cl` in 32 lanes and compares the level each lane reads with the one Vulkan's level selection gives (the view's clamp raises the level after the gradient LOD and the clamp operand are applied). It runs once without a view clamp, which must match for the probe to count, and over BASE_LEVEL 0 and 1 with MIN_LOD 512. When the clamped runs differ, `VulkanDevice` stops using the view clamp and the device takes the shader lane that MoltenVK uses, where the clamp is folded into the `MinLod` operand or the explicit LOD (`SpirvTarget::shaderImageMinLod`, set from `VulkanDevice::Target`). A derivative sample without a clamp operand of its own gets the `MinLod` operand only where the clamp is not 0, as a branch on that specialization constant (registration modules branch on the clamp they read from the T# words), because ANV lowers `Grad` with `MinLod` to an explicit-LOD sample even at 0 and keeps `sample_d` for the plain `Grad`. Only direct images take the shader lane: the extension stays enabled (also under `APS5_NO_IMAGE_VIEW_MIN_LOD`, which only turns the view lane off), so an image table entry keeps the view clamp, in a cached view of its own. Mesa ANV, on an Intel HD Graphics 520, returns the larger of the clamp operand and the view clamp for those lanes and drops the gradient LOD. Fragment shaders emitted as registration modules read the clamp from the T# words in their runtime image metadata (`RuntimeMinLodClamp`), all other modules from the `MinLodBase` specialization constant, so the lane works with graphics pipeline libraries on. `APS5_NO_IMAGE_VIEW_MIN_LOD` takes the shader lane on any device, `APS5_NO_IMAGE_VIEW_MIN_LOD_PROBE` skips the probe.
+
+### Shader request fields
+
+`RequestSerializer` writes a recompile request as text for captures and replays. A new optional property of a request does not need a format version of its own. It gets one file in `core/shader/recompiler/ControlFlow/src/RequestFields` (the first field creates the folder), and [`RequestFields.cmake`](../../core/shader/recompiler/ControlFlow/RequestFields.cmake) collects these files into a table. Do not add new version numbers: the version with the list has a fixed layout, so a property that only a version of its own writes is lost as soon as a request also has a field.
+
+- The file is named `Field<id>Name.cpp` and defines an object of the same name. The id is the number of the pull request that adds it, so two pull requests never choose the same one. The number is known only once the pull request is open: rename the file and the object then. The configure step refuses two files with the same id, so a pull request with several properties writes them all in one field.
+- `present` tells whether the request differs from the default. If no field is present, the text is the same as without the list.
+- `write` writes the value and `read` reads exactly the same bytes back. A field with unread bytes, an unknown id, and ids that are repeated or out of order are refused.
+- A property that is a span needs storage in `DeserializedRequest`, which `read` fills first.
+- The list only covers captures and replays. A property that changes the generated shader also belongs in the cache key ([`CacheKey.hpp`](../../core/shader/recompiler/CacheKey.hpp)).
+- An id and its byte layout stay as they are once merged, because captures contain them. A changed layout is a new field.
+
+For a `std::uint32_t` target property `exampleLimit` with the default 0, added by pull request 12345, `Field12345ExampleLimit.cpp` is:
+
+```cpp
+#include "ControlFlow/RequestFields.hpp"
+
+namespace ShaderRecompiler {
+
+extern const RequestField Field12345ExampleLimit{
+    [](const RecompileRequest& request) { return request.target.exampleLimit != 0u; },
+    [](RequestWriter& writer, const RecompileRequest& request) { writer.WriteU32(request.target.exampleLimit); },
+    [](RequestReader& reader, DeserializedRequest& result) { result.request.target.exampleLimit = reader.ReadU32(); }};
+
+}
+```
+
+A test in `RequestSerializerTests.cpp` sets the property, serializes and reads the request back, and checks the value.
