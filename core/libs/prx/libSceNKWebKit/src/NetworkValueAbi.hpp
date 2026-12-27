@@ -482,8 +482,8 @@ template<typename TBase>
 struct ChallengeWithClient {
     TBase base;
     AuthenticationClientRef authenticationClient;
-    bool isForMainResource{};
-    bool isInMainFrame{};
+    unsigned char isForMainResource{};
+    unsigned char isInMainFrame{};
     URL requestURL;
 };
 
@@ -493,8 +493,8 @@ using AuthenticationChallengeSdk400 = ChallengeWithClient<AuthenticationChalleng
 
 struct AuthenticationChallenge616 {
     AuthenticationChallengeBase616 base;
-    bool isForMainResource{};
-    bool isInMainFrame{};
+    unsigned char isForMainResource{};
+    unsigned char isInMainFrame{};
     URL requestURL;
 };
 
