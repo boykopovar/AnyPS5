@@ -325,7 +325,7 @@ void Reserve(std::size_t slot, const char* role, std::optional<unsigned> logical
         const auto& committer = reservations[CommitterSlot]->set;
         singleCache = !sets.empty();
         for (const auto& set : sets) {
-            if (set.group != committer.group || set.lastLevelCache != committer.lastLevelCache) {
+            if (!set.lastLevelCacheKnown || set.group != committer.group || set.lastLevelCache != committer.lastLevelCache) {
                 singleCache = false;
                 break;
             }

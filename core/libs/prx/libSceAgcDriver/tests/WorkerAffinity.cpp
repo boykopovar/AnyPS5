@@ -215,7 +215,7 @@ int main(int argc, char** argv) {
         Require(!onCoreOf(finisher, *committerCore), "the finisher selected the committer's physical core");
         Require(!onCoreOf(afterFinisher, *finisherCore), "another thread of the process kept a processor of the finisher's core");
         bool singleCache = !sets.empty();
-        for (const auto& set : sets) singleCache = singleCache && set.group == committerCore->group && set.lastLevelCache == committerCore->lastLevelCache;
+        for (const auto& set : sets) singleCache = singleCache && set.lastLevelCacheKnown && set.group == committerCore->group && set.lastLevelCache == committerCore->lastLevelCache;
         const bool committerShared = singleCache && !noWorkersOnCommitter;
         Require(!Contains(worker, chosen), "a queue worker may run on the draw committer's single selected processor");
         if (committerShared) {
@@ -232,7 +232,7 @@ int main(int argc, char** argv) {
         Require(!Contains(committerAfterFinisher, finisherChosen), "the committer kept the processor the finisher reserved after it");
         Require(Contains(committerAfterFinisher, chosen), "the finisher reservation took the committer off its reserved processor");
         bool singleCache = !sets.empty();
-        for (const auto& set : sets) singleCache = singleCache && set.group == expected->chosen.group && set.lastLevelCache == expected->chosen.lastLevelCache;
+        for (const auto& set : sets) singleCache = singleCache && set.lastLevelCacheKnown && set.group == expected->chosen.group && set.lastLevelCache == expected->chosen.lastLevelCache;
         const bool committerShared = singleCache && !noWorkersOnCommitter;
         if (committerShared && requested == nullptr) {
             Require(Contains(worker, chosen), "a queue worker may not run on the draw committer's reserved core");

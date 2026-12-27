@@ -172,6 +172,9 @@ static void SysfsTests() {
     Require(masked.size() == 14 && masked.back().id == 14, "processors outside the process are left out");
     const auto hybrid = CpuTopology::SysfsCpuSets(single.string(), 0xffffull, 0xf0f0ull);
     Require(hybrid[4].efficiencyClass == 0 && hybrid[3].efficiencyClass == 1, "efficient processors get the lower class");
+    std::filesystem::remove_all(single / "cpu5" / "cache");
+    const auto missingCache = CpuTopology::SysfsCpuSets(single.string(), 0xffffull, 0);
+    Require(missingCache.size() == 16 && !missingCache[5].lastLevelCacheKnown && missingCache[0].lastLevelCacheKnown, "a processor without cache ids keeps its cache unknown");
     std::filesystem::remove(single / "cpu5" / "topology" / "core_id");
     Require(CpuTopology::SysfsCpuSets(single.string(), 0xffffull, 0).empty(), "a processor without a core id lists nothing");
     std::filesystem::remove_all(single);
