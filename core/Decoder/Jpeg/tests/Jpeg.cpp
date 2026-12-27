@@ -71,6 +71,35 @@ static FrameInfo ReadFrame(const std::vector<std::uint8_t>& jpeg) {
     std::abort();
 }
 
+static std::size_t CompleteFrameEnd(const std::vector<std::uint8_t>& jpeg) {
+    std::size_t offset = 2;
+    while (offset + 3 < jpeg.size()) {
+        Require(jpeg[offset++] == 0xFF);
+        while (offset < jpeg.size() && jpeg[offset] == 0xFF) ++offset;
+        Require(offset < jpeg.size());
+        const std::uint8_t marker = jpeg[offset++];
+        Require(marker != 0xDA && marker != 0xD9 && offset + 1 < jpeg.size());
+        const std::size_t length = (static_cast<std::size_t>(jpeg[offset]) << 8) | jpeg[offset + 1];
+        Require(length >= 2 && offset + length <= jpeg.size());
+        if (marker == 0xC0 || marker == 0xC1 || marker == 0xC2) return offset + length;
+        offset += length;
+    }
+    std::abort();
+}
+
+static void RequireFrameReadiness(const std::vector<std::uint8_t>& jpeg, std::uint32_t width,
+                                  std::uint32_t height, bool progressive) {
+    const std::size_t frameEnd = CompleteFrameEnd(jpeg);
+    const std::vector<std::uint8_t> frameOnly(jpeg.begin(), jpeg.begin() + static_cast<std::ptrdiff_t>(frameEnd));
+    const auto frameHeader = Decoder::Jpeg::ParseHeader(frameOnly);
+    Require(frameHeader && frameHeader->width == width && frameHeader->height == height && frameHeader->channels == 3);
+    Require(frameHeader->progressive == progressive);
+    Require(!Decoder::Jpeg::HasScanHeader(frameOnly));
+    const auto completeHeader = Decoder::Jpeg::ParseHeader(jpeg);
+    Require(completeHeader && completeHeader->width == width && completeHeader->height == height && completeHeader->channels == 3);
+    Require(completeHeader->progressive == progressive && Decoder::Jpeg::HasScanHeader(jpeg));
+}
+
 static void RequireFullScaleMatchesStbi(const std::vector<std::uint8_t>& jpeg, std::uint32_t width,
                                         std::uint32_t height, std::uint32_t channels) {
     int stbiWidth = 0;
@@ -183,6 +212,7 @@ int main() {
     }
 
     const std::vector<std::uint8_t> rgbJpeg = Decoder::Jpeg::Encode(rgb, width, height, 3, 90);
+    RequireFrameReadiness(rgbJpeg, width, height, false);
     Require(IsJpeg(rgbJpeg));
     Require(ReadFrame(rgbJpeg).components == 3 && ReadFrame(rgbJpeg).sampling == 0x11);
     const auto rgbImage = Decoder::Jpeg::Decode(rgbJpeg);
