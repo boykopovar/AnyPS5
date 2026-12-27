@@ -301,6 +301,36 @@ void VerifyTexelOffsetLimits() {
             Require(serializer.Serialize(replay.request) == encoded);
         }
     }
+    const std::vector<std::uint32_t> lifted{0x1e8cu, 0x1ea4u};
+    for (const std::vector<std::uint32_t>& state : {std::vector<std::uint32_t>{}, std::vector<std::uint32_t>{3u, 7u, 11u}, std::vector<std::uint32_t>{3u, 7u, 11u, 13u, 17u, 19u, 23u, 29u}}) {
+        for (const bool lift : {false, true}) {
+            for (const bool all : {false, true}) {
+                ShaderRecompiler::RecompileRequest request{};
+                request.target.texelOffsetLimits = {-8, 7, -16, 15, 4.0f};
+                request.context.splitState = state;
+                if (lift) request.context.liftedOffsets = lifted;
+                if (all) {
+                    request.gcnGuestShaders = true;
+                    request.target.bindlessImages = true;
+                    request.target.sharedInt64Atomics = true;
+                    request.target.coupledF16F64Denorms = true;
+                    if (ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true)) request.target.descriptorLimits.emplace().stageResources = 7u;
+                    request.graphics.emplace().emulateBarycentrics = true;
+                }
+                const auto encoded = serializer.Serialize(request);
+                Require(ShaderRecompiler::RequestSerializer::Version(encoded) == ShaderRecompiler::TexelOffsetLimitsRequestVersion);
+                const auto replay = serializer.Deserialize(encoded);
+                Require(replay.request.target.texelOffsetLimits == request.target.texelOffsetLimits);
+                Require(std::ranges::equal(replay.request.context.splitState, state));
+                Require(std::ranges::equal(replay.request.context.liftedOffsets, request.context.liftedOffsets));
+                Require(replay.request.gcnGuestShaders == request.gcnGuestShaders);
+                Require(replay.request.target.bindlessImages == all && replay.request.target.sharedInt64Atomics == all && replay.request.target.coupledF16F64Denorms == all);
+                Require(replay.request.target.descriptorLimits.has_value() == request.target.descriptorLimits.has_value());
+                Require((replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics) == all);
+                Require(serializer.Serialize(replay.request) == encoded);
+            }
+        }
+    }
     for (const auto& limits : {ShaderRecompiler::TexelOffsetLimits{7, -8, -8, 7}, ShaderRecompiler::TexelOffsetLimits{-8, 7, 7, -8}, ShaderRecompiler::TexelOffsetLimits{-8, 7, -8, 7, -1.0f},
             ShaderRecompiler::TexelOffsetLimits{-33, 7, -8, 7}, ShaderRecompiler::TexelOffsetLimits{-8, 32, -8, 7}, ShaderRecompiler::TexelOffsetLimits{-8, 7, -33, 7}, ShaderRecompiler::TexelOffsetLimits{-8, 7, -8, 32}}) {
         ShaderRecompiler::RecompileRequest request{};
