@@ -3840,6 +3840,56 @@ void TestPageControlsAfterACallbackThrew() {
     }
 }
 
+void TestAnswersAtAProcessStart() {
+    const std::string answer = "\none ''";
+    const auto openWithAnswer = [&](Scene& scene, Scene::Hook hook) {
+        Asked one{scene, "one", std::move(hook)};
+        scene.Load("<title>1</title>", "https://example.test/1");
+        one.Ask(WKPageGetSamplingProfilerOutput);
+        WKPageTerminate(scene.page);
+        scene.TakeEvents();
+        scene.Load("<title>3</title>", "https://example.test/3");
+    };
+    for (const std::uint32_t sdkVersion : {0x06000000, 0x09000000}) {
+        const ProgramOf program(sdkVersion);
+        {
+            Scene scene("terminate inside an answer at a process start");
+            openWithAnswer(scene, [](Scene& at) { WKPageTerminate(at.page); });
+            RequireEvents(scene, answer + kLoadCall);
+            scene.Turn();
+            scene.Load("<title>4</title>", "https://example.test/4");
+            WKPageTerminate(scene.page);
+            scene.Turn();
+            RequireEvents(scene, "\n. wAct dAct");
+            Require(PageText(scene.page) == "active 'H/4' prov - comm - pend 'H/4' title '' prog 0.10 | no frame");
+        }
+        {
+            Scene scene("load inside an answer at a process start");
+            openWithAnswer(scene, [](Scene& at) { at.Load("<title>2</title>", "https://example.test/2"); });
+            RequireEvents(scene, answer + kLoadCall + " swap wAct dAct");
+            scene.Turn();
+            Require(PageText(scene.page) == "active 'H/3' prov - comm 'H/3' pend - title '3' prog 1.00 | frame finished url 'H/3' prov - title '3' type 'text/html'");
+        }
+        {
+            Scene scene("terminate and load inside an answer at a process start");
+            openWithAnswer(scene, [](Scene& at) {
+                WKPageTerminate(at.page);
+                at.Load("<title>2</title>", "https://example.test/2");
+            });
+            RequireEvents(scene, answer + kLoadCall + " swap wAct dAct");
+            scene.Turn();
+            Require(PageText(scene.page) == "active 'H/3' prov - comm 'H/3' pend - title '3' prog 1.00 | frame finished url 'H/3' prov - title '3' type 'text/html'");
+        }
+        {
+            Scene scene("close inside an answer at a process start");
+            openWithAnswer(scene, [](Scene& at) { WKPageClose(at.page); });
+            RequireEvents(scene, answer + kNextLoadCall);
+            scene.Turn();
+            RequireEvents(scene, "");
+        }
+    }
+}
+
 void TestProgramOfWebKit610() {
     const ProgramOf program(0x05000000);
     struct Questions {
@@ -4065,5 +4115,6 @@ int main() {
     TestAnswersAtACommit();
     TestCallbacksThatThrow();
     TestPageControlsAfterACallbackThrew();
+    TestAnswersAtAProcessStart();
     TestCallsThatStop();
 }
