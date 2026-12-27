@@ -75,7 +75,16 @@ function sum(values) {
 }
 
 function updateLocaleLabels() {
-  if (!canChooseFolder) $("choose-folder").title = translate(locale, "folderUnsupported");
+  const fallback = $("folder-fallback");
+  fallback.hidden = canChooseFolder;
+  if (canChooseFolder) {
+    $("choose").removeAttribute("aria-describedby");
+  } else {
+    const message = translate(locale, "folderUnsupported");
+    fallback.textContent = message;
+    $("choose-folder").title = message;
+    $("choose").setAttribute("aria-describedby", "folder-fallback");
+  }
 }
 
 function renderSelection() {
