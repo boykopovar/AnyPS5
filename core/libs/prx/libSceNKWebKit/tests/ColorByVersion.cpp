@@ -121,12 +121,14 @@ template<typename TFunction>
 std::string Print(TFunction print) {
     StringBuilder builder{String()};
     builder.shouldCrashOnOverflow = true;
-    builder.is8Bit = true;
     TextStream stream{builder};
     stream.multiLineMode = false;
     Require(&print(stream) == &stream);
     const String text = _ZN3WTF10TextStream7releaseEv(&stream);
-    return text.impl && text.impl->length ? Text(text) : std::string();
+    if (!text.impl || !text.impl->length) return {};
+    if (text.impl->hashAndFlags & 4) return Text(text);
+    const auto* const characters = static_cast<const char16_t*>(text.impl->data);
+    return std::string(characters, characters + text.impl->length);
 }
 
 std::string Dump(const Color& color) {
