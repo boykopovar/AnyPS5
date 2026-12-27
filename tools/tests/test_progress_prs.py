@@ -186,6 +186,29 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertEqual((result["baseline"]["done"], result["baseline"]["total"]), (0, 4))
         self.assertEqual((result["potential"]["done"], result["potential"]["total"]), (1, 4))
         self.assertEqual(result["pull_requests"], {"open": 1, "included": 1, "excluded": 0})
+        self.assertNotIn("pull_request_details", result)
+
+    def test_estimate_explains_each_pr_and_directly_excluded_dependencies(self):
+        first = self.branch(1, {"first": "1"})
+        conflict = self.branch(2, {"first": "2"})
+        dependent = self.branch(3, {"second": "3"}, parent=conflict["sha"])
+        dependent["depends"] = {2}
+        independent = self.branch(4, {"second": "4"})
+        pulls = {1: first, 2: conflict, 3: dependent, 4: independent}
+        with patch.object(progress_prs, "collect_open_prs", return_value=(pulls, self.base)):
+            result = progress_prs.estimate("fixture/repo", self.root, explain=True)
+        self.assertEqual(result["pull_requests"], {"open": 4, "included": 2, "excluded": 2})
+        self.assertEqual(result["excluded_reasons"], {"conflict": 1, "dependency_excluded": 1})
+        self.assertEqual(result["pull_request_details"], [
+            {"number": 1, "head_sha": first["sha"], "included": True, "reason": None,
+             "excluded_dependencies": []},
+            {"number": 2, "head_sha": conflict["sha"], "included": False, "reason": "conflict",
+             "excluded_dependencies": []},
+            {"number": 3, "head_sha": dependent["sha"], "included": False,
+             "reason": "dependency_excluded", "excluded_dependencies": [2]},
+            {"number": 4, "head_sha": independent["sha"], "included": True, "reason": None,
+             "excluded_dependencies": []},
+        ])
 
     def test_identical_implementation_is_only_counted_once(self):
         first = self.branch(1, {"first": "1"})
@@ -341,6 +364,14 @@ class OpenPrProgressTests(unittest.TestCase):
             rc = progress_prs.main(["--root", str(self.root), "--output", str(output)])
         self.assertEqual(rc, 0)
         estimate.assert_called_once_with("boykopovar/AnyPS5", self.root, "main")
+
+    def test_cli_explain_argument_enables_per_pr_details(self):
+        output = Path(self.temp.name) / "out.json"
+        with patch.object(progress_prs, "estimate", return_value={"available": True}) as estimate:
+            rc = progress_prs.main(["--repo", "fixture/repo", "--root", str(self.root), "--output", str(output),
+                                    "--explain"])
+        self.assertEqual(rc, 0)
+        estimate.assert_called_once_with("fixture/repo", self.root, "main", explain=True)
 
     def test_unavailable_estimate_keeps_failure_reason(self):
         with patch.object(progress_prs, "collect_open_prs", side_effect=RuntimeError("API unavailable")):
