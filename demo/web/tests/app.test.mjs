@@ -1045,6 +1045,55 @@ for (const type of ["write", "close-file", "complete"]) {
   }
 }
 
+for (const stage of ["write", "close-file"]) {
+  test(`streamed ${stage} failures identify the nested output and clean up`, async t => {
+    let removed = 0;
+    let aborted = 0;
+    let parentLookups = 0;
+    const reason = `${stage} failed`;
+    const sink = {
+      async write() { if (stage === "write") throw new Error(reason); },
+      async close() { if (stage === "close-file") throw new Error(reason); },
+      async abort() { aborted++; }
+    };
+    const nested = { async getFileHandle(name) {
+      assert.equal(name, "game.elf");
+      return { async createWritable() { return sink; } };
+    } };
+    const output = { async getDirectoryHandle(name, options) {
+      assert.equal(name, "nested");
+      assert.equal(options?.create, true);
+      return nested;
+    } };
+    const parent = {
+      async getDirectoryHandle(_name, options) {
+        parentLookups++;
+        if (!options?.create) throw Object.assign(new Error("missing"), { name: "NotFoundError" });
+        return output;
+      },
+      async removeEntry() { removed++; }
+    };
+    const { get, workers } = await setup(t, `streamed-${stage}-filename`, { showDirectoryPicker: async () => parent });
+    const worker = await selected(get, workers, "game.zip");
+    get("save").value = "disk";
+    get("save").listeners.get("change")();
+    await get("convert").onclick();
+    await worker.onmessage({ data: { type: "open-file", name: "nested/game.elf" } });
+    await worker.onmessage({ data: stage === "write"
+      ? { type: "write", bytes: new Uint8Array([1]) }
+      : { type: "close-file" } });
+
+    const expected = locale => translate(locale, "cannotWriteFile", { name: "nested/game.elf", message: reason });
+    assert.equal(get("error").children[0].textContent, expected("en"));
+    assert.equal(get("error").children[0].textContent.split("nested/game.elf").length - 1, 1);
+    assert.equal(aborted, 1);
+    assert.equal(removed, 1);
+    assert.equal(parentLookups, 2);
+    selectLanguage(get, "de");
+    assert.equal(get("error").children[0].textContent, expected("de"));
+  });
+}
+
 for (const outcome of ["saved", "failed"]) {
   test(`final ZIP close reports ${outcome} even if a late Cancel click arrives`, async t => {
     const pending = deferred();
@@ -1069,7 +1118,8 @@ for (const outcome of ["saved", "failed"]) {
 
     assert.equal(get("done").hidden, outcome === "failed");
     assert.equal(get("error").hidden, outcome === "saved");
-    if (outcome === "failed") assert.equal(get("error").children[0].textContent, "Cannot commit ZIP");
+    if (outcome === "failed") assert.equal(get("error").children[0].textContent,
+      translate("en", "cannotWriteFile", { name: "app-linux.zip", message: "Cannot commit ZIP" }));
     assert.equal(cancelWasHidden, true);
     if (outcome === "saved") {
       assert.equal(document.activeElement, get("locale"));
