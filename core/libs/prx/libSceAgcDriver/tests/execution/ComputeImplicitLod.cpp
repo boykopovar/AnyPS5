@@ -39,6 +39,18 @@ alignas(256) constexpr std::array<std::uint32_t, 44> Code{
     0x80010c01, 0xe0701014, 0x80010d01, 0xbf810000,
 };
 
+constexpr std::uint32_t AtomicWord = 6;
+alignas(256) constexpr auto ScalarAtomicCode = [] {
+    static_assert(Code.back() == 0xbf810000u);
+    std::array<std::uint32_t, Code.size() + 3u> code{};
+    std::copy(Code.begin(), Code.end() - 1, code.begin());
+    code[Code.size() - 1u] = 0xbe9c0381u;
+    code[Code.size()] = 0xf5080702u;
+    code[Code.size() + 1u] = 0xfa000000u | (AtomicWord * 4u);
+    code[Code.size() + 2u] = 0xbf810000u;
+    return code;
+}();
+
 alignas(256) constexpr std::array<std::uint32_t, 16> CompareCode{
     0x34020085, 0x8f1a1819, 0x4a02021a, 0xe0301004, 0x80000301, 0xe0301008, 0x80000401, 0xe0301014,
     0x80000201, 0xbf8c3f70, 0xf0a00108, 0x00a20d02, 0xbf8c3f70, 0xe0701014, 0x80010d01, 0xbf810000,
@@ -187,11 +199,11 @@ std::vector<std::uint32_t> UserData(std::uint32_t groupThreads, bool line = fals
     return userData;
 }
 
-bool Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, std::uint32_t groupThreads, const ShaderRecompiler::SpirvTarget& target, bool zeroUnusedDims = false, bool line = false, bool maskedQuad = false, bool baseLevel = false, bool partialGroups = false) {
+bool Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, std::uint32_t groupThreads, const ShaderRecompiler::SpirvTarget& target, bool zeroUnusedDims = false, bool line = false, bool maskedQuad = false, bool baseLevel = false, bool partialGroups = false, bool scalarAtomic = false) {
     if (maskedQuad) std::printf("compute implicit LOD masked quad coordinate: wave%u subgroup%u threads%u spanned requested %u\n", waveSize, target.subgroupSize, groupThreads, static_cast<unsigned>(target.spannedWaves));
     Output.fill(0xdeadbeefu);
     const auto userData = UserData(groupThreads, line);
-    const auto code = maskedQuad ? std::span<const std::uint32_t>(MaskedQuadCode) : line ? std::span<const std::uint32_t>(CompareCode) : std::span<const std::uint32_t>(Code);
+    const auto code = maskedQuad ? std::span<const std::uint32_t>(MaskedQuadCode) : line ? std::span<const std::uint32_t>(CompareCode) : scalarAtomic ? std::span<const std::uint32_t>(ScalarAtomicCode) : std::span<const std::uint32_t>(Code);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const auto unused = zeroUnusedDims ? 0u : 1u;
     ShaderRecompiler::ShaderComputeStageInfo compute{{groupThreads, unused, unused}, 0u, {true, false, false}, false, 1};
@@ -221,10 +233,14 @@ bool Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, std::uint32_t 
     }
     device.Dispatch(compiled, Invocations / groupThreads, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
-    const auto run = "wave" + std::to_string(waveSize) + " subgroup" + std::to_string(target.subgroupSize) + " threads" + std::to_string(groupThreads) + (zeroUnusedDims ? " zero unused dimensions" : "") + (target.spannedWaves ? " spanned requested" : "") + (line ? " native DIM2D comparison on 1D" : "") + (maskedQuad ? " masked quad coordinate" : "");
+    const auto run = "wave" + std::to_string(waveSize) + " subgroup" + std::to_string(target.subgroupSize) + " threads" + std::to_string(groupThreads) + (zeroUnusedDims ? " zero unused dimensions" : "") + (target.spannedWaves ? " spanned requested" : "") + (line ? " native DIM2D comparison on 1D" : "") + (maskedQuad ? " masked quad coordinate" : "") + (scalarAtomic ? " scalar atomic" : "");
     if (maskedQuad) CheckMaskedQuad(run);
     else if (line) CheckLine(run);
     else Check(run, baseLevel, partialGroups ? PartialInvocations : Invocations);
+    if (scalarAtomic) {
+        const auto updates = Output[AtomicWord] - 0xdeadbeefu;
+        Require(updates == Invocations / waveSize, "compute implicit LOD " + run + ": s_buffer_atomic_add ran " + std::to_string(updates) + " times, expected once per wave, " + std::to_string(Invocations / waveSize));
+    }
     std::printf("compute implicit LOD %s passed\n", run.c_str());
     return true;
 }
@@ -254,7 +270,8 @@ void CheckBaseLevel(AgcDriver::VulkanDevice& device, const ShaderRecompiler::Spi
 int main(int argc, char** argv) {
     try {
         const bool maskedQuad = argc == 2 && std::string_view(argv[1]) == "--masked-quad-coordinate";
-        Require(argc == 1 || maskedQuad, "compute implicit LOD: unexpected argument");
+        const bool scalarAtomic = argc == 2 && std::string_view(argv[1]) == "--scalar-atomic";
+        Require(argc == 1 || maskedQuad || scalarAtomic, "compute implicit LOD: unexpected argument");
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         FillTexture();
@@ -280,6 +297,15 @@ int main(int argc, char** argv) {
             return 0;
         }
         FillInput();
+        if (scalarAtomic) {
+            if (!TargetHasCapability(wave32, spv::CapabilityComputeDerivativeGroupLinearKHR)) {
+                std::puts("skipped, compute derivatives are unavailable");
+                return VulkanTestSkipped;
+            }
+            static_cast<void>(Run(*device, 32, 128, wave32, false, false, false, false, false, true));
+            static_cast<void>(Run(*device, 64, 128, wave64, false, false, false, false, false, true));
+            return 0;
+        }
         CheckBaseLevel(*device, wave32);
         if (!TargetHasCapability(wave32, spv::CapabilityComputeDerivativeGroupLinearKHR)) {
             std::puts("skipped, compute derivatives are unavailable for the implicit LOD cases");
