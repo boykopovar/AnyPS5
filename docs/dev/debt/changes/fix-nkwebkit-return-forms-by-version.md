@@ -1,0 +1,5 @@
+# libSceNKWebKit
+
+## change [WTF ICU string transforms]
+
+- [WTF ICU string transforms](../../../core/libs/prx/libSceNKWebKit/src/WtfStringIcu.cpp) (libSceNKWebKit) - not compared with a console module; non-ASCII text goes through `libSceIcu`, whose Unicode data may differ. Behaviour follows StringView.cpp and [StringImpl.cpp](https://github.com/WebKit/WebKit/blob/c55364d53f971f63a709976f168d932d558b8909/Source/WTF/wtf/text/StringImpl.cpp#L351-L689). The 24 bytes that `normalizedNFC(StringView)` returns start with the view for programs built below 9.00, as in [613](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WTF/wtf/text/StringView.h#L253-L257), and with the `String` for later ones, as in [11.x](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WTF/wtf/text/StringView.h#L278-L288). Null references, null characters with a nonzero length, a failing index past the end or on a 16-bit string, and ICU normalizer errors throw where the source asserts.
