@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import zlib
+from decimal import Decimal, InvalidOperation
 from itertools import chain, islice
 from pathlib import Path
 
@@ -128,11 +129,12 @@ def page(svg_text, title, notes):
 def nonnegative_number(value):
     try:
         number = float(value)
-    except ValueError:
+        milliseconds = Decimal(value)
+    except (ValueError, InvalidOperation):
         raise argparse.ArgumentTypeError("must be a non-negative number below 1e300")
-    if not math.isfinite(number) or not 0 <= number < 1e300:
+    if not math.isfinite(number) or milliseconds < 0 or number >= 1e300:
         raise argparse.ArgumentTypeError("must be a non-negative number below 1e300")
-    return number
+    return milliseconds
 
 
 def positive_integer(value):
@@ -192,7 +194,7 @@ def main(arguments=None):
     parser.add_argument("--width", type=pixel_width, default=1000, help="width of the time axis in pixels (default 1000)")
     options = parser.parse_args(arguments)
     trace = trace_digest.load_trace(options.trace, include_batches=False)
-    start_us = options.from_ms * 1000.0
+    start_us = float(options.from_ms * 1000)
     if options.to_ms is None:
         end_us = max(chain(
             (ts + dur for slices in trace.slices.values() for ts, dur, _, _, _ in slices),
@@ -201,7 +203,7 @@ def main(arguments=None):
             (ts for _, ts, _ in trace.losses),
         ), default=0.0)
     else:
-        end_us = options.to_ms * 1000.0
+        end_us = float(options.to_ms * 1000)
     if options.thread:
         trace.select_threads(options.thread)
     if end_us < start_us:
