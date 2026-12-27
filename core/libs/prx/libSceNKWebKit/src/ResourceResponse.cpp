@@ -29,8 +29,11 @@
 #include "prx/libSceNKWebKit/include/HttpHeaderMapExports.hpp"
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ResponseTimes.hpp"
+#include "prx/libSceNKWebKit/src/ReturnedSeconds.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -42,7 +45,7 @@ using NKWebKit::WebCoreAbi::ResourceResponseBase;
 
 using NKWebKit::HttpAbi::HTTPHeaderName;
 using NKWebKit::HttpAbi::ProgramHeaderName;
-using NKWebKit::WebCoreAbi::ResponseOptionalTime;
+using NKWebKit::WebCoreAbi::ReturnedPair;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
 
@@ -66,19 +69,25 @@ NKWebKit::HttpAbi::CacheControlDirectives CacheControl(const ResourceResponseBas
     return _ZN7WebCore27parseCacheControlDirectivesERKNS_13HTTPHeaderMapE(Checked(self).httpHeaderFields);
 }
 
-ResponseOptionalTime OptionalTime(double seconds) {
-    return std::isnan(seconds) ? ResponseOptionalTime{} : ResponseOptionalTime{true, seconds};
+std::optional<double> OptionalTime(double seconds) {
+    return std::isnan(seconds) ? std::nullopt : std::optional(seconds);
 }
 
-ResponseOptionalTime HeaderDate(const ResourceResponseBase* self, HTTPHeaderName name) {
-    const auto value = Header(self, name);
+ReturnedPair ReturnTime(void* first, const void* second, std::optional<double> (*read)(const ResourceResponseBase&)) {
+    return NKWebKit::WebCoreAbi::ReturnSeconds(first, second, [&](const void* response) {
+        return read(Checked(static_cast<const ResourceResponseBase*>(response)));
+    });
+}
+
+std::optional<double> HeaderDate(const ResourceResponseBase& response, HTTPHeaderName name) {
+    const auto value = Header(&response, name);
     if (IsEmpty(value)) return {};
     const auto utf8 = _ZNK3WTF6String4utf8ENS_14ConversionModeE(&value, 0);
     if (!utf8.buffer) return {};
     const auto milliseconds = _ZN3WTF37parseDateFromNullTerminatedCharactersEPKc(
         reinterpret_cast<const char*>(utf8.buffer + 1));
     if (!std::isfinite(milliseconds)) return {};
-    return {true, milliseconds / 1000};
+    return milliseconds / 1000;
 }
 
 template<class Operation>
@@ -168,6 +177,44 @@ String SanitizeFilename(std::basic_string_view<Char> value) {
 }
 
 }
+
+namespace NKWebKit::WebCoreAbi {
+
+std::optional<double> ResponseMaxAge(const ResourceResponseBase& response) {
+    return OptionalTime(CacheControl(&response).maxAge);
+}
+
+std::optional<double> ResponseStaleWhileRevalidate(const ResourceResponseBase& response) {
+    return OptionalTime(CacheControl(&response).staleWhileRevalidate);
+}
+
+std::optional<double> ResponseDate(const ResourceResponseBase& response) {
+    return HeaderDate(response, HTTPHeaderName::Date);
+}
+
+std::optional<double> ResponseExpires(const ResourceResponseBase& response) {
+    return HeaderDate(response, HTTPHeaderName::Expires);
+}
+
+std::optional<double> ResponseLastModified(const ResourceResponseBase& response) {
+    return HeaderDate(response, HTTPHeaderName::LastModified);
+}
+
+std::optional<double> ResponseAge(const ResourceResponseBase& response) {
+    const auto age = Header(&response, HTTPHeaderName::Age);
+    return VisitString(age.impl, [](auto value) -> std::optional<double> {
+        if (value.empty()) return {};
+        bool ok;
+        double seconds;
+        if constexpr (sizeof(typename decltype(value)::value_type) == 1)
+            seconds = _ZN3WTF18charactersToDoubleEPKhmPb(reinterpret_cast<const unsigned char*>(value.data()), value.size(), &ok);
+        else
+            seconds = _ZN3WTF18charactersToDoubleEPKDsmPb(value.data(), value.size(), &ok);
+        return ok ? OptionalTime(seconds) : std::nullopt;
+    });
+}
+
+}  // namespace NKWebKit::WebCoreAbi
 
 extern "C" {
 
@@ -269,38 +316,28 @@ bool APS5_VABI _ZNK7WebCore20ResourceResponseBase34cacheControlContainsMustReval
     return CacheControl(self).mustRevalidate;
 }
 
-ResponseOptionalTime APS5_VABI _ZNK7WebCore20ResourceResponseBase18cacheControlMaxAgeEv(const ResourceResponseBase* self) {
-    return OptionalTime(CacheControl(self).maxAge);
+ReturnedPair APS5_VABI _ZNK7WebCore20ResourceResponseBase18cacheControlMaxAgeEv(void* first, const void* second) {
+    return ReturnTime(first, second, NKWebKit::WebCoreAbi::ResponseMaxAge);
 }
 
-ResponseOptionalTime APS5_VABI _ZNK7WebCore20ResourceResponseBase32cacheControlStaleWhileRevalidateEv(const ResourceResponseBase* self) {
-    return OptionalTime(CacheControl(self).staleWhileRevalidate);
+ReturnedPair APS5_VABI _ZNK7WebCore20ResourceResponseBase32cacheControlStaleWhileRevalidateEv(void* first, const void* second) {
+    return ReturnTime(first, second, NKWebKit::WebCoreAbi::ResponseStaleWhileRevalidate);
 }
 
-ResponseOptionalTime APS5_VABI _ZNK7WebCore20ResourceResponseBase4dateEv(const ResourceResponseBase* self) {
-    return HeaderDate(self, HTTPHeaderName::Date);
+ReturnedPair APS5_VABI _ZNK7WebCore20ResourceResponseBase4dateEv(void* first, const void* second) {
+    return ReturnTime(first, second, NKWebKit::WebCoreAbi::ResponseDate);
 }
 
-ResponseOptionalTime APS5_VABI _ZNK7WebCore20ResourceResponseBase7expiresEv(const ResourceResponseBase* self) {
-    return HeaderDate(self, HTTPHeaderName::Expires);
+ReturnedPair APS5_VABI _ZNK7WebCore20ResourceResponseBase7expiresEv(void* first, const void* second) {
+    return ReturnTime(first, second, NKWebKit::WebCoreAbi::ResponseExpires);
 }
 
-ResponseOptionalTime APS5_VABI _ZNK7WebCore20ResourceResponseBase12lastModifiedEv(const ResourceResponseBase* self) {
-    return HeaderDate(self, HTTPHeaderName::LastModified);
+ReturnedPair APS5_VABI _ZNK7WebCore20ResourceResponseBase12lastModifiedEv(void* first, const void* second) {
+    return ReturnTime(first, second, NKWebKit::WebCoreAbi::ResponseLastModified);
 }
 
-ResponseOptionalTime APS5_VABI _ZNK7WebCore20ResourceResponseBase3ageEv(const ResourceResponseBase* self) {
-    const auto age = Header(self, HTTPHeaderName::Age);
-    return VisitString(age.impl, [](auto value) {
-        if (value.empty()) return ResponseOptionalTime{};
-        bool ok;
-        double seconds;
-        if constexpr (sizeof(typename decltype(value)::value_type) == 1)
-            seconds = _ZN3WTF18charactersToDoubleEPKhmPb(reinterpret_cast<const unsigned char*>(value.data()), value.size(), &ok);
-        else
-            seconds = _ZN3WTF18charactersToDoubleEPKDsmPb(value.data(), value.size(), &ok);
-        return ok ? OptionalTime(seconds) : ResponseOptionalTime{};
-    });
+ReturnedPair APS5_VABI _ZNK7WebCore20ResourceResponseBase3ageEv(void* first, const void* second) {
+    return ReturnTime(first, second, NKWebKit::WebCoreAbi::ResponseAge);
 }
 
 }
