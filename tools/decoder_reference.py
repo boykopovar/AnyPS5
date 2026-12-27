@@ -1,4 +1,5 @@
 import argparse
+import difflib
 import re
 import subprocess
 import sys
@@ -131,9 +132,13 @@ def main():
     except (OSError, UnicodeError, TableError, subprocess.CalledProcessError) as error:
         sys.exit(f"decoder_reference: {error}")
     if options.check:
-        changed = [f"{HEADER.name}: {line}" for line in sorted(set(new.splitlines()) ^ set(text.splitlines()))]
         if new != text:
-            sys.exit("\n".join([*changed[:20], f"{HEADER.name} differs from what llvm-mc {version} gives"]))
+            diff = list(difflib.unified_diff(text.splitlines(), new.splitlines(), fromfile=HEADER.name,
+                                             tofile=f"{HEADER.name} (generated)", n=3, lineterm=""))
+            limit = 60
+            if len(diff) > limit:
+                diff = [*diff[:limit], f"... {len(diff) - limit} additional diff lines omitted"]
+            sys.exit("\n".join([*diff, f"{HEADER.name} differs from what llvm-mc {version} gives"]))
     elif new != text:
         HEADER.write_text(new, encoding="utf-8", newline="\n")
     print(f"{len(parse(new))} instructions, llvm-mc {version}")
