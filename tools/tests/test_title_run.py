@@ -1893,7 +1893,8 @@ class PreparationTests(unittest.TestCase):
             summary["cancelled"]["red_zone"],
             {"leaves": 80, "unframed": 2, "images_without_bounds": 0, "skipped": []},
         )
-        self.assertTrue((run_dir / "PPSA00001" / "relink.log").is_file())
+        copied = run_dir / "PPSA00001" / "relink.log"
+        self.assertIn("Red-zone framing: 2 of 80 red-zone leaves left unframed", copied.read_text(encoding="utf-8"))
 
     def test_cli_forwards_frame_red_zone_and_guards_non_windows(self):
         games = self.root / "games"
@@ -1919,14 +1920,13 @@ class PreparationTests(unittest.TestCase):
             seen.clear()
             with patch.object(title_run, "prepare", side_effect=prepare), \
                     patch.object(title_run, "run_title", return_value=dict(fake_run)), \
-                    patch.object(title_run.os, "name", "nt"), \
+                    patch.object(title_run, "host_platform", return_value="windows"), \
                     patch.object(title_run, "git", return_value="abc1234"):
                 with io.StringIO() as buf, contextlib.redirect_stdout(buf):
                     rc = title_run.main(["--games", str(games), "--out", str(out), "--build", str(build), "--runs", "1", *extra, "PPSA00001"])
             self.assertEqual(rc, 0)
             self.assertEqual(seen, [expected])
-        with patch.object(title_run.os, "name", "posix"), \
-                patch.object(title_run.sys, "platform", "linux"), \
+        with patch.object(title_run, "host_platform", return_value="linux"), \
                 io.StringIO() as err, contextlib.redirect_stderr(err):
             with self.assertRaises(SystemExit) as caught:
                 title_run.main(["--games", str(games), "--out", str(out), "--build", str(build), "--frame-red-zone", "PPSA00001"])

@@ -1829,6 +1829,10 @@ def compare_saved_smoke_runs(argv):
     return 0
 
 
+def host_platform():
+    return "windows" if os.name == "nt" else "macos" if sys.platform == "darwin" else "linux"
+
+
 def run_cli(argv, capture_resources):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -1874,7 +1878,7 @@ def run_cli(argv, capture_resources):
             validate_comparison(previous)
     except (OSError, ValueError) as error:
         parser.error(f"--compare: {error}")
-    platform = "windows" if os.name == "nt" else "macos" if sys.platform == "darwin" else "linux"
+    platform = host_platform()
     if args.frame_red_zone and platform != "windows":
         parser.error("--frame-red-zone is only supported on Windows")
     frame_red_zone = bool(args.frame_red_zone)
@@ -1936,12 +1940,16 @@ def run_cli(argv, capture_resources):
         summary["cancelled"] = {"title": title_id, "name": found[title_id]["name"], "run": number}
         cancelled_rz = current.get("red_zone")
         log_path = current.get("log_path")
-        if cancelled_rz is None and isinstance(log_path, Path) and log_path.is_file():
-            cancelled_rz = parse_red_zone(log_path.read_text(encoding="utf-8", errors="replace"))
-            dest_log = output / title_id / "relink.log"
-            if not dest_log.exists():
-                dest_log.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(log_path, dest_log)
+        if isinstance(log_path, Path) and log_path.is_file():
+            try:
+                if cancelled_rz is None:
+                    cancelled_rz = parse_red_zone(log_path.read_text(encoding="utf-8", errors="replace"))
+                dest_log = output / title_id / "relink.log"
+                if not dest_log.exists():
+                    dest_log.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(log_path, dest_log)
+            except OSError:
+                pass
         if not current["runs"] and cancelled_rz is not None:
             summary["cancelled"]["red_zone"] = cancelled_rz
         write_summary(output, summary)
@@ -1957,11 +1965,12 @@ def run_cli(argv, capture_resources):
         seconds = args.seconds or entry.get("seconds", 60)
         work = args.out.resolve() / "work" / title_id
         missing = []
-        current.update(title=title_id, seconds=seconds, run=None, runs=[], missing=missing, red_zone=None, log_path=work / "relink.log")
+        current.update(title=title_id, seconds=seconds, run=None, runs=[], missing=missing, red_zone=None, log_path=None)
         try:
             reset_work(work)
         except OSError as error:
             parser.error(f"cannot reset work directory {work}: {error}")
+        current["log_path"] = work / "relink.log"
         red_zone = None
         try:
             executable = prepare(title_id, found[title_id], entry, platform, args.build, work, frame_red_zone=frame_red_zone)
@@ -1971,6 +1980,7 @@ def run_cli(argv, capture_resources):
             log_path = work / "relink.log"
             if log_path.is_file():
                 red_zone = parse_red_zone(log_path.read_text(encoding="utf-8", errors="replace"))
+                current["red_zone"] = red_zone
             log_path.write_text(f"{type(error).__name__}: {error}\n", encoding="utf-8")
             executable = None
         if missing:
