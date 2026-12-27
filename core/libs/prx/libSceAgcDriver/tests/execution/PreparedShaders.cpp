@@ -1933,6 +1933,15 @@ std::shared_ptr<const AgcDriver::DriverDetail::ShaderSnapshot> RegisteredSnapsho
     return snapshot;
 }
 
+std::size_t PendingPreparations() {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (;;) {
+        if (const auto pending = AgcDriver::DriverDetail::RegistrationPreparationsPending()) return *pending;
+        Require(std::chrono::steady_clock::now() < deadline, "registration preparation backlog stayed unavailable");
+        std::this_thread::yield();
+    }
+}
+
 std::size_t ResolvingAbis(const AgcDriver::DriverDetail::ShaderSnapshot& snapshot) {
     std::lock_guard lock(snapshot.prepared->mutex);
     return snapshot.prepared->resolving;
@@ -2017,12 +2026,11 @@ void AbiBackgroundClose() {
         AgcDriverResolveShaderAbi_nid_postfix(&header.shader, queuedContext, {});
         Require(ResolvingAbis(*snapshot) == 1, "a resolved static ABI was not queued while every pool worker was busy");
         queued = ShaderRecompiler::FrontEndBuilds();
-        const auto pending = AgcDriver::DriverDetail::RegistrationPreparationsPending();
-        Require(pending.has_value(), "the pool counters were busy");
+        const auto pending = PendingPreparations();
         closing = std::async(std::launch::async, [] { AgcDriver::DriverDetail::CloseRegistrationPreparation(); });
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        while (AgcDriver::DriverDetail::RegistrationPreparationsPending() == pending && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
-        Require(AgcDriver::DriverDetail::RegistrationPreparationsPending() != pending, "closing the pool did not drop the queued ABI");
+        while (PendingPreparations() == pending && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        Require(PendingPreparations() != pending, "closing the pool did not drop the queued ABI");
     }
     closing.get();
     Require(ResolvingAbis(*snapshot) == 0, "a resolved ABI the pool dropped stayed pending");

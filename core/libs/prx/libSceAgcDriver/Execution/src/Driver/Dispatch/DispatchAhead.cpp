@@ -317,6 +317,13 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
                         first = false;
                     }
                 }
+                if (first && opcode == 0x16) {
+                    try {
+                        first = indirectArgumentsPath(packet, Pm4::DispatchArgumentAddress(packet, scratch)) == IndirectGpu;
+                    } catch (const std::exception&) {
+                        first = false;
+                    }
+                }
                 if (first) {
                     currentPacketOffset() = cursor;
                     try {

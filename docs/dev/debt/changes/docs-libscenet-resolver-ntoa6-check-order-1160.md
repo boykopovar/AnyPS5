@@ -1,0 +1,5 @@
+# libSceNet
+
+## change [sceNetResolverStartNtoa6]
+
+- [sceNetResolverStartNtoa6](../../../core/libs/prx/libSceNet/Export.cpp) (libSceNet) resolves a host name to its first IPv6 address through the host's `getaddrinfo`. A name with no IPv6 address fails with `RESOLVER_ENODNS` (`0x804101E1`); whether the console returns IPv4-mapped addresses is not verified. On a PS5 (firmware 11.60, payload process, [one run](https://github.com/boykopovar/AnyPS5/pull/32906#issuecomment-8090437358), no valid resolver id) a timeout of -1, 1 or 999999, a retry of -1 and flags 0x10 and 0x11 returned `EINVAL`; all other calls, also with flags 0x1, 0x10000 or a null pointer, `EBADF`. Known difference: here timeout and retry are ignored, nonzero flags throw, and a null pointer returns `EINVAL` before the id is checked. A valid id was not measured. On macOS an IPv4-mapped result is dropped, because macOS maps an IPv4 address without `AI_V4MAPPED`; an AAAA record whose value is itself IPv4-mapped is dropped too, where FreeBSD 11.4 returns it.

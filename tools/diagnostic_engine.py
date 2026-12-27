@@ -1,6 +1,7 @@
 import ast
 import collections
 import copy
+import errno
 import gzip
 import hashlib
 import importlib.util
@@ -329,16 +330,29 @@ def trace_data(item, data, options, summary):
         item["additional"] = {k: v for k, v in data.items() if k != "traceEvents"}
     quality = item["quality"]
     dropped = summary and summary.get("trace_dropped")
+    lost = trace.losses or dropped and performance.has_event_loss(summary)
     if summary and trace.window_end is not None and not math.isclose(
             summary["window"]["ms"] * 1000, trace.window_end, abs_tol=1):
         quality["warnings"].append("Summary duration disagrees with recorded window end")
         summary = None
+    if summary and trace.presents:
+        window = summary["window"]
+        if len(trace.presents) != summary["presents"] or any(
+                number is not None and number != window["first_present"] + index
+                for index, (_, number) in enumerate(trace.presents)):
+            quality["warnings"].append("Summary present range disagrees with trace")
+            summary = None
+        elif trace.presents[-1][0] > window["ms"] * 1000 + 1:
+            quality["warnings"].append("Summary ends before the last recorded present")
+            summary = None
     if trace.losses:
         quality["events_lost"] = sum(x[2] for x in trace.losses)
-    if trace.losses or dropped:
+    if lost:
         quality["warnings"].append("Trace events dropped")
         finding(item, "loss", "event_loss", "Dropped events", dict(quality), "high",
                 "Unrecorded work is unknown", "Retry with a shorter capture")
+    elif dropped:
+        quality["warnings"].append("Summary reports incomplete trace data")
     if options.thread:
         trace.select_threads(options.thread)
     end = None
@@ -477,6 +491,15 @@ def read_document(path):
     return capture.strict_json(raw, path.name)
 
 
+def alternate_trace_exists(file, alternate):
+    try:
+        return file.with_name(alternate).exists()
+    except OSError as error:
+        if error.errno != errno.ENAMETOOLONG:
+            raise
+        return False
+
+
 def analyze_capture(path, options):
     if path.is_dir():
         files = sorted(p for p in path.iterdir() if not p.is_symlink() and p.is_file() and
@@ -486,7 +509,6 @@ def analyze_capture(path, options):
         files = [path]
     if not files:
         raise ValueError("no capture artifacts")
-    filenames = {file.name for file in files}
     items, summaries, errors = [], {}, []
     for file in sorted(files, key=lambda p: p.suffix.lower() != ".jsonl"):
         item = {"id": identifier(file.name), "artifact": file.name, "findings": [],
@@ -500,18 +522,26 @@ def analyze_capture(path, options):
                     performance.check_finite_json(record)
                     if "interval_start_s" in record or "interval_end_s" in record:
                         digest.validate_interval(record)
+                        if record.get("trace_dropped"):
+                            performance.validate_trace_drops(record)
                     else:
                         performance.validate(record)
                     records.append(record)
                 if not records:
                     raise ValueError("empty summary")
                 item.update(kind="summary", metadata=records)
-                if any(r.get("trace_dropped") for r in records):
+                dropped = [r for r in records if r.get("trace_dropped")]
+                if any(performance.has_event_loss(r) for r in dropped):
                     item["quality"]["warnings"].append("Summary reports dropped events")
+                elif dropped:
+                    item["quality"]["warnings"].append("Summary reports incomplete trace data")
                 if len(records) == 1:
                     row = records[0]
-                    item["performance"] = {"frame_time_" + k + "_ms": row["frame_ms"][k] for k in performance.PERCENTILES}
-                    item["gpu"] = {"gpu_busy_ms_per_present": row["gpu_busy_ms_per_present"]}
+                    if row["presents"]:
+                        item["performance"] = {"frame_time_" + k + "_ms": row["frame_ms"][k] for k in performance.PERCENTILES}
+                        item["gpu"] = {"gpu_busy_ms_per_present": row["gpu_busy_ms_per_present"]}
+                    else:
+                        item["quality"]["unavailable"].append("No presents for frame or per-present timings")
                     if "worker_busy_pct" in row:
                         item["cpu"] = row["worker_busy_pct"]
                     if "device_allocations" in row:
@@ -524,7 +554,7 @@ def analyze_capture(path, options):
                 mapping_data(item, file, options)
             else:
                 alternate = file.name[:-3] if file.name.lower().endswith(".gz") else file.name + ".gz"
-                if file.name not in summaries and alternate not in filenames and alternate in summaries:
+                if file.name not in summaries and alternate in summaries and not alternate_trace_exists(file, alternate):
                     summaries[file.name] = summaries[alternate]
                 data = read_document(file)
                 if isinstance(data, dict) and data.get("format") == "anyps5-report":
@@ -543,7 +573,7 @@ def analyze_capture(path, options):
                                 raise ValueError("oversized companion")
                             records = [r for r in digest.load_summary_lines(companion, max_bytes=4194304) if "window" in r]
                             matches = [r for r in records if r.get("trace") == file.name]
-                            if not matches and alternate and not file.with_name(alternate).exists():
+                            if not matches and alternate and not alternate_trace_exists(file, alternate):
                                 matches = [r for r in records if r.get("trace") == alternate]
                             if len(matches) == 1:
                                 performance.check_finite_json(matches[0])
@@ -630,6 +660,10 @@ def compare_captures(before, after):
         else:
             keys = set(a) | set(b) if kind == "report" else set(digest.INTERVAL_IDENTITY_KEYS) - {"commit"}
             changes = {key: [a.get(key), b.get(key)] for key in sorted(keys) if a.get(key) != b.get(key)}
+            if kind == "summary":
+                specs = [v["window"].get("spec") if isinstance(v.get("window"), dict) else None for v in (a, b)]
+                if specs[0] != specs[1]:
+                    changes["window.spec"] = specs
         for key in ("scene", "cache_state", "runtime", "profile", "resolution"):
             if a.get(key) != b.get(key):
                 changes[key] = [a.get(key), b.get(key)]

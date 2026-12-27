@@ -21,6 +21,34 @@ STUB_SOURCE = "int APS5_VABI {name}(int value) {{ NotImplemented_nid_no_patch(__
 DONE_SOURCE = "int APS5_VABI {name}(int value) {{ return value; }}\n"
 MESSAGE_NID = "wTpfglkmv34"
 MESSAGE_NAME = "sceMsgDialogProgressBarSetValue"
+IMPORT_AUDIT_TEST_SHARDS = 3
+
+
+def iter_test_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from iter_test_cases(test)
+        else:
+            yield test
+
+
+def discovered_test_cases():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    return list(iter_test_cases(suite))
+
+
+def import_audit_test_shard(shard, shard_count=IMPORT_AUDIT_TEST_SHARDS):
+    if shard_count <= 0 or shard < 0 or shard >= shard_count:
+        raise ValueError("shard index must be within the shard count")
+    return unittest.TestSuite(test for index, test in enumerate(discovered_test_cases()) if index % shard_count == shard)
+
+
+class TestShardTests(unittest.TestCase):
+    def test_shards_discover_each_case_once(self):
+        discovered = [test.id() for test in discovered_test_cases()]
+        shards = [[test.id() for test in import_audit_test_shard(shard)] for shard in range(IMPORT_AUDIT_TEST_SHARDS)]
+        self.assertTrue(all(shards))
+        self.assertEqual(sorted(name for shard in shards for name in shard), sorted(discovered))
 
 
 def build_dual_metadata_elf(symbols, needed=(), gnu_hash=False, conflict=None):
@@ -5552,4 +5580,16 @@ class FastScanTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--shard":
+        if len(sys.argv) != 3 or "/" not in sys.argv[2]:
+            print("usage: test_import_audit.py --shard INDEX/COUNT", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            shard_index, shard_count = (int(part) for part in sys.argv[2].split("/", 1))
+            suite = import_audit_test_shard(shard_index, shard_count)
+        except ValueError as error:
+            print(f"invalid shard: {error}", file=sys.stderr)
+            raise SystemExit(2)
+        result = unittest.TextTestRunner().run(suite)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
     unittest.main()

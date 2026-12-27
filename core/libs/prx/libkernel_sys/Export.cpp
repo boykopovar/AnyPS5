@@ -427,6 +427,7 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
         if (!relative.empty() && *relative.begin() != "..") return GuestEinval;
     }
 #ifdef _WIN32
+    if (destinationExists && IsOtherHardLink_nid_no_patch(source, destination)) return 0;
     if (destinationExists && !sameFile && destinationIsDirectory) {
         error.clear();
         if (!fs::is_empty(destination, error)) {
@@ -439,15 +440,7 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
     }
 #endif
 
-    error.clear();
-#ifdef __APPLE__
     error = RenameNative_nid_no_patch(source, destination, destinationExists && !sameFile);
-#else
-    fs::rename(source, destination, error);
-#endif
-#ifndef _WIN32
-    if (error == std::errc::file_exists) return GuestEnotempty;
-#endif
     return error ? FilesystemError(error) : 0;
 }
 }
@@ -1225,7 +1218,7 @@ int APS5_VABI unlinkat_nid_postfix(int fd, const char* path, int flag) {
     native = HostLongPath(native);
     std::error_code statusError;
     const auto symlinkStatus = std::filesystem::symlink_status(native, statusError);
-    if (IsDotOrDotDot(copy.c_str())) return static_cast<int>(Fail(GuestEinval));
+    if (IsDotOrDotDot(copy.c_str())) return static_cast<int>(Fail((flag & GuestAtRemovedir) ? GuestEinval : GuestEperm));
     if (flag & GuestAtRemovedir) {
         if (std::filesystem::is_symlink(symlinkStatus)) return static_cast<int>(Fail(GuestEnotdir));
 #ifdef _WIN32
