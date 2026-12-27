@@ -257,9 +257,14 @@ int main() {
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download, &availableKb) == 0);
     Require(availableKb == 2047);
     Require(std::filesystem::exists(downloadData / "preserve.bin"));
-    Require(reachesService([&] { sceAppContentDownload0Shrink(1); }));
+    Require(reachesService([&] { sceAppContentDownload0Shrink(0); }));
+    Require(sceAppContentDownload0Shrink(3) == 0);
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download, &availableKb) == 0);
     Require(availableKb == 2047);
+    Require(sceAppContentDownload0Shrink(1) == 0);
+    Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download, &availableKb) == 0);
+    Require(availableKb == 1023);
+    Require(std::filesystem::exists(downloadData / "preserve.bin"));
 
     const int32_t expectedParams[] = {3, 23566, -7, 0, 2147483647};
     for (uint32_t id = 0; id < 5; ++id) {

@@ -10,6 +10,7 @@
 #include <cstring>
 #include <ctime>
 #include <stdexcept>
+#include <string_view>
 
 static constexpr int SCE_OK = 0;
 
@@ -35,6 +36,16 @@ static constexpr std::int64_t IDLE_LIMIT_NANOS = 100 * NANOS_PER_MILLISECOND;
 static constexpr std::int64_t GIVE_UP_NANOS = 10 * NANOS_PER_SECOND;
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+template<typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 
 static void SetTimeZone(const char* zone) {
 #ifdef _WIN32
@@ -197,16 +208,16 @@ static void ResolutionsAreTheConsoles() {
     Read(GUEST_CLOCK_PROCESS_CPUTIME_ID);
 }
 
-static void Clock20UsesScaledMonotonicTime() {
+static void Clock20UsesMonotonicTime() {
     constexpr int clockId = 20;
     constexpr std::int64_t tickCeilingNanos = 30518;
     constexpr std::int64_t microsecondTruncationNanos = 1000;
-    const auto before = Nanos(GUEST_CLOCK_MONOTONIC) / 64;
+    const auto before = Nanos(GUEST_CLOCK_MONOTONIC);
     const auto posix = Nanos(clockId);
     KernelTimespec sceTime{-1, -1};
     Require(sceKernelClockGettime(clockId, &sceTime) == SCE_OK);
     const auto sce = sceTime.tv_sec * NANOS_PER_SECOND + sceTime.tv_nsec;
-    const auto after = Nanos(GUEST_CLOCK_MONOTONIC) / 64;
+    const auto after = Nanos(GUEST_CLOCK_MONOTONIC);
     Require(before - tickCeilingNanos - microsecondTruncationNanos <= posix && posix <= sce && sce <= after);
     Require(posix % 1000 == 0 && sce % 1000 == 0);
 }
@@ -366,9 +377,9 @@ static void CalendarConversionsInitializeTheirState() {
     Require(sceKernelConvertLocaltimeToUtc(0, 0, badTime, nullptr, nullptr) == static_cast<int>(0x8002000eu));
     Require(sceKernelConvertLocaltimeToUtc(0, 0, nullptr, badState, nullptr) == static_cast<int>(0x8002000eu));
     Require(sceKernelConvertLocaltimeToUtc(0, 0, nullptr, nullptr, badDst) == static_cast<int>(0x8002000eu));
-    Require(sceKernelConvertUtcToLocaltime(0, badTime, nullptr, nullptr) == static_cast<int>(0x8002000eu));
-    Require(sceKernelConvertUtcToLocaltime(0, nullptr, badState, nullptr) == static_cast<int>(0x8002000eu));
-    Require(sceKernelConvertUtcToLocaltime(0, nullptr, nullptr, badDst) == static_cast<int>(0x8002000eu));
+    Require(Faults([&] { sceKernelConvertUtcToLocaltime(0, badTime, nullptr, nullptr); }));
+    Require(Faults([&] { sceKernelConvertUtcToLocaltime(0, nullptr, badState, nullptr); }));
+    Require(Faults([&] { sceKernelConvertUtcToLocaltime(0, nullptr, nullptr, badDst); }));
 }
 
 static void RequireSettimeError(int clockId, const KernelTimespec* time, int error) {
@@ -466,12 +477,27 @@ static void RequireTimezone(const char* zone, std::int32_t minutesEast, std::int
     Require(tz.tz_minuteswest == minutesEast && tz.tz_dsttime == RuntimeDaylight(daylightMinutes * 60) / 60);
 }
 
+#ifndef _WIN32
+static bool HostZonesUseNegativeDaylight() {
+    SetTimeZone("Europe/Dublin");
+    const std::time_t winter = 1768478400;
+    std::tm local{};
+    Require(localtime_r(&winter, &local) != nullptr);
+    return local.tm_isdst > 0;
+}
+#endif
+
 static void TimezoneReportsTheStandardOffsetAndDaylightAmount() {
     RequireTimezone("UTC0", 0, 0);
     RequireTimezone("IST-5:30", 330, 0);
     RequireTimezone("BRT+3", -180, 0);
     RequireTimezone("EST5EDT", -300, 60);
     RequireTimezone("CET-1CEST", 60, 60);
+#ifndef _WIN32
+    RequireTimezone("IST-1GMT0,M10.5.0,M3.5.0/1", 60, -60);
+    if (HostZonesUseNegativeDaylight()) RequireTimezone("Europe/Dublin", 60, -60);
+    else RequireTimezone("Europe/Dublin", 0, 60);
+#endif
     Require(sceKernelGettimezone(nullptr) == SCE_OK);
     SetTimeZone("UTC0");
 }
@@ -484,6 +510,24 @@ static void CalendarConversionsFollowTheHostZone() {
     RequireZone("BRT+3", summer, -10800, 0, 0);
     RequireZone("EST5EDT", winter, -18000, 3600, 0);
     RequireZone("EST5EDT", summer, -18000, 3600, 3600);
+#ifndef _WIN32
+    constexpr std::int64_t dublinSummer1940 = -931003200;
+    constexpr std::int64_t casablancaRamadan2025 = 1742040000;
+    RequireZone("IST-1GMT0,M10.5.0,M3.5.0/1", winter, 3600, -3600, -3600);
+    RequireZone("IST-1GMT0,M10.5.0,M3.5.0/1", summer, 3600, -3600, 0);
+    if (HostZonesUseNegativeDaylight()) {
+        RequireZone("Europe/Dublin", winter, 3600, -3600, -3600);
+        RequireZone("Europe/Dublin", summer, 3600, -3600, 0);
+        RequireZone("Africa/Casablanca", casablancaRamadan2025, 3600, -3600, -3600);
+    } else {
+        RequireZone("Europe/Dublin", winter, 0, 3600, 0);
+        RequireZone("Europe/Dublin", summer, 0, 3600, 3600);
+        RequireZone("Africa/Casablanca", casablancaRamadan2025, 0, 3600, 0);
+    }
+    RequireZone("Europe/Dublin", dublinSummer1940, 0, 3600, 3600);
+    RequireZone("Australia/Lord_Howe", winter, 37800, 1800, 1800);
+    RequireZone("Australia/Lord_Howe", summer, 37800, 1800, 0);
+#endif
     constexpr std::int64_t cycle = 146097LL * 86400LL;
     for (const std::int64_t cycles : {700000000LL, -700000000LL}) {
         RequireZone("IST-5:30", winter + cycles * cycle, 19800, 0, 0);
@@ -541,7 +585,7 @@ int main() {
     BadTimePointersFault();
     InvalidClockIdFailsGettime();
     ClockIoErrorIds();
-    Clock20UsesScaledMonotonicTime();
+    Clock20UsesMonotonicTime();
     SettimeFollowsTheMeasuredConsoleModel();
     SettimeofdayFollowsTheMeasuredConsoleModel();
     CalendarConversionsInitializeTheirState();

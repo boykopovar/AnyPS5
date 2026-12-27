@@ -1,0 +1,5 @@
+# libSceUserService
+
+## change [sceUserServiceGetAgeLevel]
+
+- [sceUserServiceGetAgeLevel](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - on a PS5 (firmware 13.60) the value is the age set in the user's parental restriction (0, 7, 12 and 15 were measured) and `0xFFFFFFFF` without one; a user who is not logged in returns `0x80960009` with or without an output. In firmware 13.60 `libSceUserService.sprx` (`0xa130`) the value is written to the output unchecked, so an unwritable output faults and here calls `GuestFault_nid_no_patch` (read from disassembly, not measured). Parental restrictions are not modelled, so the initial user is always reported as unrestricted. PPSA12544 (Unity) only stores the value for its user profile. The one call in PPSA12544 (0x16a80a0), made only when bit 0x4 of its flags is set, writes the value to a field of its own object (offset 0x5170) and ends its chain of getters on any nonzero result; what it does with the value afterwards was not read.

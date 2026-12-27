@@ -501,8 +501,8 @@ PadInputState Pad::KeyboardMouse::Compose(const PadInputState& controller) const
     }
     if (mouseGyro && mouseMode && (gyroRate[0] != 0.0 || gyroRate[1] != 0.0)) {
         state.hasMotion = true;
-        state.gyro[1] += static_cast<float>(gyroRate[1] * MouseGyroRadiansPerCount);
-        state.gyro[2] += static_cast<float>(gyroRate[0] * MouseGyroRadiansPerCount);
+        state.gyro[0] -= static_cast<float>(gyroRate[1] * MouseGyroRadiansPerCount);
+        state.gyro[1] -= static_cast<float>(gyroRate[0] * MouseGyroRadiansPerCount);
     }
     if (mouseTouch) {
         if (!state.touch[0].active) state.touch[0] = *mouseTouch;

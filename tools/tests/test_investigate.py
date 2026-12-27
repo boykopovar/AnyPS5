@@ -82,6 +82,51 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual(group["titles"], 2)
         self.assertEqual(group["observations"], 3)
 
+    def test_guest_exit_code_change(self):
+        self.recipe["configFiles"] = []
+        a = self.inputs(1)
+        self.recipe["run"]["id"] = self.report["run"]["id"] = "b" * 32
+        self.recipe["anyps5"]["commit"] = self.report["anyps5"]["commit"] = "c" * 40
+        for code in (0, None, 1, -2147483648, 4294967295):
+            with self.subTest(code=code):
+                self.report["run"]["exitCode"] = code
+                output = tool.report_matrix([a, self.inputs(2)])
+                self.assertEqual([row["exit_code"] for row in output["runs"]], [0, code])
+                self.assertEqual(output["comparison_limits"], [])
+                with patch.object(tool.subprocess, "run") as run, patch.object(
+                        tool.subprocess, "check_output", return_value="d" * 40):
+                    if code in (None, 0):
+                        with self.assertRaisesRegex(ValueError, "no observed"):
+                            tool.regression_plan(output)
+                        run.assert_not_called()
+                    else:
+                        self.assertEqual(tool.regression_plan(output)["untested"], ["d" * 40])
+        for code in (True, "1", 1.5, -2147483649, 4294967296):
+            self.report["run"]["exitCode"] = code
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, "exitCode"):
+                tool.observation(self.inputs(2))
+
+    def test_changed_quit_provenance(self):
+        self.recipe["configFiles"] = []
+        a = self.inputs(1)
+        self.recipe["run"]["id"] = self.report["run"]["id"] = "b" * 32
+        self.recipe["anyps5"]["commit"] = self.report["anyps5"]["commit"] = "c" * 40
+        self.report["stop"]["reason"] = "quit-requested"
+        self.report["run"]["exitCode"] = 3
+        b = self.inputs(2)
+        output = tool.report_matrix([a, b])
+        self.assertEqual([row["stop_reason"] for row in output["runs"]], ["guest-exit", "quit-requested"])
+        self.assertEqual(output["comparison_limits"], ["host requested quit in only one run"])
+        with self.assertRaisesRegex(ValueError, "comparison gaps"):
+            tool.regression_plan(output)
+
+        self.report["run"]["exitCode"] = 0
+        self.recipe["run"]["id"] = self.report["run"]["id"] = "e" * 32
+        self.recipe["anyps5"]["commit"] = self.report["anyps5"]["commit"] = "f" * 40
+        output = tool.report_matrix([b, self.inputs(3)])
+        with self.assertRaisesRegex(ValueError, "no observed"):
+            tool.regression_plan(output)
+
     def test_midpoint(self):
         a = dict(stage="loads", exit="abort", stop="other", commit="a" * 40)
         b = dict(a, stage="starts", commit="b" * 40)
@@ -89,6 +134,85 @@ class InvestigationTests(unittest.TestCase):
             result = tool.regression_plan(dict(runs=[a, b], comparison_limits=[]))
             self.assertEqual(result["untested"], ["c" * 40])
             self.assertEqual(run.call_args.args[0][:3], ["git", "merge-base", "--is-ancestor"])
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        import os
+        import subprocess
+        import tempfile
+
+        report = json.loads((Path(tool.__file__).resolve().parents[1] / "docs/run-report-fixtures/stop-none.json").read_bytes())
+        recipe = dict(format="anyps5-recipe", version=1, run=dict(id=report["run"]["id"]),
+                      anyps5=dict(commit=report["anyps5"]["commit"]), argv=["private"], configFiles=["private"],
+                      environment={"example": "private"},
+                      input=dict(live=False, recording="anyps5-pad.txt", keyboardIgnored=True, recordingTruncated=False,
+                                 script=None, record=None, replay=None, scriptLoopMs=None))
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            report_path = folder / "report.json.gz"
+            recipe_path = folder / "recipe.json"
+            pad_path = folder / "pad.txt"
+            report_path.write_bytes(gzip.compress(json.dumps(report).encode()))
+            recipe_path.write_text(json.dumps(recipe), encoding="utf-8")
+            pad_path.write_bytes(b"private")
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                result = subprocess.run([sys.executable, tool.__file__, "--run", str(report_path), str(recipe_path), str(pad_path)],
+                                        stdout=write_fd, stderr=subprocess.PIPE)
+            finally:
+                os.close(write_fd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = tool.sys.stdout
+        try:
+            tool.sys.stdout = None
+            tool.write_stdout("output")
+        finally:
+            tool.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = tool.sys.stdout
+        try:
+            broken = BrokenPipe()
+            tool.sys.stdout = broken
+            with patch.object(tool.os, "open", side_effect=OSError(24, "too many open files")):
+                tool.write_stdout("output")
+            self.assertIsNot(tool.sys.stdout, broken)
+            tool.sys.stdout.flush()
+        finally:
+            tool.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        import os
+
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = tool.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            tool.sys.stdout = broken
+            with patch.object(tool.os, "open", return_value=devnull), \
+                    patch.object(tool.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                tool.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(tool.sys.stdout, broken)
+            tool.sys.stdout.flush()
+        finally:
+            tool.sys.stdout = original
 
 
 if __name__ == "__main__":

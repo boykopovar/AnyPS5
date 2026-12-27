@@ -237,6 +237,10 @@ extern "C" bool AgcDriverSettled_nid_postfix() {
     return AgcDriver::DriverDetail::Driver::Get().Settled();
 }
 
+extern "C" void AgcDriverUnsettledState_nid_postfix(AgcDriver::UnsettledState* state) {
+    *state = AgcDriver::DriverDetail::Driver::Get().Unsettled();
+}
+
 extern "C" void AgcDriverSubmitFlip_nid_postfix(const AgcDriver::FlipInfo& info) try {
     auto* const recorder = AgcDriver::FrameRecorder::Active();
     if (recorder == nullptr) {
@@ -352,6 +356,14 @@ void captureFailure(std::exception_ptr* failure, Work&& work) noexcept {
     }
 }
 
+}
+
+extern "C" void AgcDriverSetPacketObserver_nid_no_patch(AgcDriver::IPacketObserver* observer, std::exception_ptr* failure) {
+    captureFailure(failure, [&] { AgcDriver::DriverDetail::Driver::Get().SetPacketObserver(observer); });
+}
+
+extern "C" void AgcDriverFinishObservedWork_nid_no_patch(std::uint32_t queue, std::exception_ptr* failure) {
+    captureFailure(failure, [&] { AgcDriver::DriverDetail::Driver::Get().FinishObservedWork(queue); });
 }
 
 extern "C" void AgcDriverFlushGuestMemory_nid_no_patch(std::uint64_t address, std::size_t bytes, std::exception_ptr* failure) {

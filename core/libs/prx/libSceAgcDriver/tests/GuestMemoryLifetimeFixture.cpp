@@ -41,7 +41,11 @@ extern "C" int APS5_VABI Fill_nid_no_patch(void* pointer, int gpu) {
             return 1;
         }
     }
-    if (!device->FillBuffer(reinterpret_cast<std::uintptr_t>(pointer), 4096, Pattern)) return 1;
+    if (!device->FillBuffer(reinterpret_cast<std::uintptr_t>(pointer), 4096, Pattern)) {
+        if (!GuestMemoryLifetimeLacksDmaBuf()) return 1;
+        std::fflush(stdout);
+        std::_Exit(VulkanTestSkipped);
+    }
     AgcDriver::Graphics::Context probe{};
     probe.device = device->Device();
     probe.hostImportAlignment = 1;

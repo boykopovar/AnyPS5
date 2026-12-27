@@ -49,6 +49,14 @@ bool isMeasuredRejectedInternalId(const std::uint32_t id) {
     return id == 0x8000ffffu || id == 0x80ffff00u;
 }
 
+bool isMeasuredInvalidLoadedQueryId(const std::uint32_t id) {
+    return id == 0x80000081u || id == 0x800000ffu || id == 0x80000100u || id == 0x80000200u || id == 0x80001000u;
+}
+
+bool isMeasuredUnloadedLoadedQueryId(const std::uint32_t id) {
+    return id == kMeasuredInternalUnloadedModuleId || id == 0x800000c2u || id == 0x800000c5u;
+}
+
 bool isPublicModuleId(const std::uint16_t id) {
     return id < kPublicModuleLookup.size() && kPublicModuleLookup[id];
 }
@@ -475,10 +483,10 @@ int APS5_VABI sceSysmoduleIsLoadedInternal(std::uint32_t id) {
     }
     const std::size_t slot = findModuleSlot(id);
     if (slot == kInvalidModuleSlot) {
-        if (id == kMeasuredInternalUnloadedModuleId) {
+        if (isMeasuredUnloadedLoadedQueryId(id)) {
             return SCE_SYSMODULE_ERROR_UNLOADED;
         }
-        if (isMeasuredRejectedInternalId(id) || id == 0x00ffffffu) {
+        if (isMeasuredRejectedInternalId(id) || id == 0x00ffffffu || isMeasuredInvalidLoadedQueryId(id)) {
             return SCE_SYSMODULE_ERROR_INVALID_VALUE;
         }
         throw std::runtime_error(std::string("sceSysmoduleIsLoadedInternal: unknown id ") + std::to_string(id));
@@ -537,7 +545,8 @@ KernelModule APS5_VABI sceSysmoduleLoadModuleByNameInternal(const char* fname, s
     KernelModule result = static_cast<KernelModule>(SCE_KERNEL_ERROR_ENOENT);
     const auto attempt = [&](const char* root, const char* tier, const char* ext) {
         std::snprintf(path, sizeof(path), "/%s/%s/lib/%s.%s", root, tier, name.c_str(), ext);
-        result = sceKernelLoadStartModule(path, args, argp, flags, nullptr, res);
+        result = flags == 0x10000 ? sceKernelLoadStartModuleForSysmodule(path, args, argp, flags, nullptr, res)
+                                : sceKernelLoadStartModule(path, args, argp, flags, nullptr, res);
         return result > 0;
     };
     if (sandbox != nullptr &&

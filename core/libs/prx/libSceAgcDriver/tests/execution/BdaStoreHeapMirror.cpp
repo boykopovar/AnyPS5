@@ -566,6 +566,30 @@ void ZeroStoreTests(AgcDriver::VulkanDevice& device) {
     }
 }
 
+void StorePagesOutsideMutexTest(AgcDriver::VulkanDevice& device) {
+    GuestHeap heap(true);
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    const auto userData = AddressData(heap.Address() + StoreOffset);
+    const auto result = Compile(device, StoreCode, userData);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(StoreCode.data()));
+    const auto start = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    auto prepared = device.PrepareDispatch(result, {}, Threads, address);
+    Require(prepared != nullptr, "BDA store heap mirror: the store dispatch was not prepared outside the GPU mutex");
+    const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    StderrCapture log;
+    {
+        std::unique_lock gpuLock(AgcDriver::GuestMemory::GpuMutex());
+        device.Dispatch(result, 1, 1, 1, {}, address, std::move(prepared));
+    }
+    device.WaitIdle();
+    const auto text = log.Finish();
+    const auto after = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    RequireAccepted(text, "a prepared store into a heap mirror recorded under the GPU mutex");
+    for (std::uint32_t thread = 0; thread < Threads; ++thread) Require(heap.Load(StoreOffset + thread * sizeof(std::uint32_t)) == Stored(thread), "BDA store heap mirror: the prepared store of thread " + std::to_string(thread) + " did not reach guest memory");
+    Require(after.created - start.created >= 2, "BDA store heap mirror: the prepared store built " + std::to_string(after.created - start.created) + " compute pipeline(s), expected its own and its store-page variant");
+    Require(after.underGpuMutex == before.underGpuMutex, "BDA store heap mirror: recording a prepared store into a heap mirror created " + std::to_string(after.underGpuMutex - before.underGpuMutex) + " compute pipeline(s) under the GPU mutex");
+}
+
 void StorePageTests(AgcDriver::VulkanDevice& device) {
     const auto slots = AgcDriver::Graphics::BdaResources::StorePageSlots();
     Require(slots == Threads, "BDA store heap mirror: the store page test needs " + std::to_string(Threads) + " store pages (APS5_BDA_STORE_PAGES), the driver has " + std::to_string(slots));
@@ -747,6 +771,33 @@ void ReadOnlyTests(AgcDriver::VulkanDevice& device) {
     Require(heap.Load(StoreOffset) == 0x33333333u, "BDA store heap mirror: a refused store changed the read-only heap");
 }
 
+void DeclaredHeapThenStoreTests(AgcDriver::VulkanDevice& device) {
+    const AddressSpaceLimit limit(1);
+    GuestHeap heap(true);
+    constexpr std::uint64_t Source = 9 * Block + 0x100;
+    constexpr std::uint32_t SourceMarker = 0x61000000u;
+    for (std::uint32_t thread = 0; thread < Threads; ++thread) heap.Store(Source + thread * sizeof(std::uint32_t), SourceMarker | thread);
+    const auto requireCopied = [&](const std::string& when) {
+        for (std::uint32_t thread = 0; thread < Threads; ++thread) {
+            const auto value = heap.Load(thread * sizeof(std::uint32_t));
+            Require(value == (SourceMarker | thread), "BDA store heap mirror: " + when + " the heap's V# holds " + Hex(value) + " for thread " + std::to_string(thread) + ", expected " + Hex(SourceMarker | thread));
+        }
+    };
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    std::vector<std::uint32_t> userData(8, 0u);
+    const auto address = AddressData(heap.Address() + Source);
+    std::copy(address.begin(), address.end(), userData.begin());
+    const auto out = BufferDescriptor(heap.Address(), static_cast<std::uint32_t>(HeapBytes));
+    std::copy(out.begin(), out.end(), userData.begin() + 4);
+    RequireAccepted(Run(device, LoadCode, userData), "a dispatch reading through an address and writing a V# over the whole heap");
+    const auto held = AgcDriver::Graphics::HeapMirrorsWithin(heap.Address(), heap.Address() + HeapBytes);
+    Require(held.mirrors == 1 && held.resident == 0, "BDA store heap mirror: the heap under a whole-heap V# has " + std::to_string(held.mirrors) + " mirrors, " + std::to_string(held.resident) + " of them resident, expected 1 copy-backed mirror");
+    requireCopied("after the dispatch writing it");
+    RequireAccepted(Store(device, heap.Address() + StoreOffset), "a store through an address after a dispatch wrote a V# over the whole heap");
+    RequireStored(heap, StoreOffset, "a store through an address after a dispatch wrote a V# over the whole heap");
+    requireCopied("after the store through an address");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -754,6 +805,7 @@ int main(int argc, char** argv) {
         const bool budget = argc > 1 && std::string_view(argv[1]) == "--budget";
         const bool storePages = argc > 1 && std::string_view(argv[1]) == "--store-pages";
         const bool storePagesDefault = argc > 1 && std::string_view(argv[1]) == "--store-pages-default";
+        const bool outsideMutex = argc > 1 && std::string_view(argv[1]) == "--store-pages-outside-mutex";
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
 #ifdef _WIN32
@@ -789,6 +841,11 @@ int main(int argc, char** argv) {
             std::puts("BDA store heap mirror store page tests passed");
             return 0;
         }
+        if (outsideMutex) {
+            StorePagesOutsideMutexTest(*device);
+            std::puts("BDA store heap mirror store pages outside the GPU mutex test passed");
+            return 0;
+        }
         if (storePagesDefault) {
             for (const bool copyBacked : {false, true}) {
                 const AddressSpaceLimit limit(copyBacked ? 1 : 0);
@@ -813,6 +870,7 @@ int main(int argc, char** argv) {
             ChainedDispatchTests(*device);
         }
         ReadOnlyTests(*device);
+        DeclaredHeapThenStoreTests(*device);
         std::puts("BDA store heap mirror tests passed");
         return 0;
     } catch (const std::exception& error) {

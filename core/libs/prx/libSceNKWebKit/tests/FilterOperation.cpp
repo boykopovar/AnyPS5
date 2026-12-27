@@ -203,6 +203,22 @@ void TestInvertLightnessBlend() {
         threw = true;
     }
     Require(threw);
+    threw = false;
+    try {
+        _ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb(
+            reinterpret_cast<WebCore::InvertLightnessFilterOperation*>(std::uintptr_t{0x10}), nullptr, 0.0, false);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
+    threw = false;
+    try {
+        _ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb(
+            self, reinterpret_cast<const WebCore::FilterOperation*>(std::uintptr_t{0x10}), 0.0, false);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
 
     delete other;
     delete self;

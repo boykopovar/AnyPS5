@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
@@ -112,6 +113,11 @@ void RequireUnit(const float* plane, std::size_t unit, float depth, std::size_t 
     Require(held == count, what + ": unit " + std::to_string(unit) + " holds " + std::to_string(held) + " texels of " + std::to_string(depth) + " instead of " + std::to_string(count));
 }
 
+void ReadEveryPage(const void* memory, std::size_t bytes) {
+    for (std::size_t offset = 0; offset < bytes; offset += 4096u) static_cast<void>(static_cast<const volatile std::uint8_t*>(memory)[offset]);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+}
+
 DepthPlaneStoreStatistics Since(const DepthPlaneStoreStatistics& before) {
     const auto now = AgcDriver::Graphics::DepthPlaneStoreCounts();
     DepthPlaneStoreStatistics difference;
@@ -127,6 +133,54 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> ReadStart(AgcDriver::Vulkan
     return stored;
 }
 
+}
+
+constexpr std::uint32_t Threads = 32;
+constexpr std::uint32_t Format16Unorm = 7;
+constexpr std::uint32_t Format32Float = 22;
+constexpr std::uint32_t TileDepth64KB = 0x18;
+constexpr std::uint32_t Type2D = 9;
+constexpr std::uint32_t Type2DArray = 13;
+constexpr std::uint32_t RowPasses = 15;
+
+alignas(256) constexpr std::array<std::uint32_t, 9> StoreRowCode{
+    0x7e280d00, 0x102828ff, 0x3cf80000, 0x7e3c0300, 0x7e3e0280, 0xf0201108, 0x0001141e, 0xbf810000, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 10> StoreRowLayerCode{
+    0x7e280d00, 0x102828ff, 0x3cf80000, 0x7e3c0300, 0x7e3e0280, 0x7e400280, 0xf0201128, 0x0001141e, 0xbf810000, 0xbf810000,
+};
+
+std::array<std::uint32_t, 8> StorageView(std::uint64_t address, std::uint32_t format, std::uint32_t layers, std::uint32_t baseLevel = 0, std::uint32_t lastLevel = 0) {
+    return {
+        static_cast<std::uint32_t>(address >> 8u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((PlaneWidth - 1u) & 3u) << 30u),
+        ((PlaneWidth - 1u) >> 2u) | ((PlaneHeight - 1u) << 14u),
+        0xfacu | (baseLevel << 12u) | (lastLevel << 16u) | (TileDepth64KB << 20u) | ((layers > 1u ? Type2DArray : Type2D) << 28u),
+        layers - 1u, lastLevel << 4u, 0u, 0u,
+    };
+}
+
+void Store(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, 8>& view, std::span<const std::uint32_t> code) {
+    std::vector<std::uint32_t> userData(16, 0u);
+    std::copy(view.begin(), view.end(), userData.begin() + 4);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderRecompiler::ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+        {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    const auto program = ShaderRecompiler::Recompile(request);
+    device.Dispatch(program, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    device.WaitIdle();
+}
+
+void StoreRow(AgcDriver::VulkanDevice& device, std::uint8_t* plane, VkFormat format, std::uint32_t layers, std::uint32_t level = 0) {
+    const std::span<const std::uint32_t> code = layers > 1u ? std::span<const std::uint32_t>(StoreRowLayerCode) : std::span<const std::uint32_t>(StoreRowCode);
+    Store(device, StorageView(reinterpret_cast<std::uintptr_t>(plane), format == VK_FORMAT_D16_UNORM ? Format16Unorm : Format32Float, layers, level, level), code);
 }
 
 int main(int argc, char** argv) {
@@ -151,6 +205,50 @@ int main(int argc, char** argv) {
         const auto draw = [&](const Surface& surface, const DrawOptions& options) { return Draw(*device, shaders, surface, options, PlaneExtent, Colors); };
         const DrawOptions writeHalf{.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS};
 
+        if (argc == 2 && std::string_view(argv[1]).starts_with("--alias-")) {
+            const std::string mode(argv[1]);
+            if (!AgcDriver::GuestMemory::Watched(base, PlaneBytes)) return VulkanTestSkipped;
+            Fill(plane, 0.25f);
+            if (mode.ends_with("-prebind")) std::printf("first bind covered %u pixels\n", draw(depth, writeHalf));
+            StoreRow(*device, reinterpret_cast<std::uint8_t*>(plane), VK_FORMAT_D32_SFLOAT, 1);
+            AgcDriver::Graphics::StorageTexture::FlushPending(base, PlaneBytes, nullptr, "test");
+            device->WaitIdle();
+            const auto above = [&] { return static_cast<std::size_t>(std::count_if(plane, plane + PlaneBytes / 4, [](float x) { return x > 0.5f; })); };
+            std::printf("published row guest > half %zu, registered cached writer %d\n", above(), AgcDriver::Graphics::StorageTexture::FindLive(base, PlaneBytes) != nullptr);
+            if (mode.ends_with("-split")) {
+                const auto first = draw(depth, {});
+                std::printf("before unit replacement draw passed %u texels\n", first);
+                Require(first == RowPasses, "guest shader row was not readable through depth");
+            }
+            AgcDriver::GuestMemory::CollectWritesUncached(base, PlaneBytes);
+            const auto before = AgcDriver::GuestMemory::TrackerGeneration();
+            auto expected = RowPasses;
+            if (mode.find("-cpu") != std::string::npos) {
+                FillUnit(plane, 2, 0.75f);
+                expected += UnitTexels;
+            } else if (mode.find("-dma") != std::string::npos) {
+                const auto source = reinterpret_cast<std::uintptr_t>(blocks);
+                const auto destination = base + 2 * Block;
+                std::fill_n(reinterpret_cast<float*>(blocks), UnitTexels, 0.75f);
+                const std::array<std::uint32_t, 7> packet{0xc0055000, 0x60000000, static_cast<std::uint32_t>(source), static_cast<std::uint32_t>(source >> 32), static_cast<std::uint32_t>(destination), static_cast<std::uint32_t>(destination >> 32), Block};
+                AgcDriver::QueueState queue;
+                AgcDriver::Pm4::Validate(packet, 0);
+                AgcDriver::Pm4::Execute(packet, queue);
+                expected += UnitTexels;
+            }
+            const auto inMemory = above();
+            AgcDriver::GuestMemory::CollectWritesUncached(base, PlaneBytes);
+            std::array<std::uint64_t, Units> generation{};
+            generation.fill(before);
+            std::array<std::uint8_t, Units> changed{}, cpu{};
+            if (!AgcDriver::GuestMemory::ChangedBlocks(base, PlaneBytes, generation, changed, cpu)) return VulkanTestSkipped;
+            std::printf("unit 2 guest stamp %u CPU stamp %u\n", changed[2], cpu[2]);
+            const auto got = draw(depth, {});
+            std::printf("mode %s guest %zu GPU %u expected %u\n", mode.c_str(), inMemory, got, expected);
+            Require(inMemory == expected, "guest bytes before draw must contain both ordered writes");
+            Require(got == expected, "depth test must observe both ordered writes");
+            return 0;
+        }
         const bool pageWatch = argc == 2 && std::string_view(argv[1]) == "--cpu-write-after-page-unwatch";
         const bool partialWatch = pageWatch || (argc == 2 && std::string_view(argv[1]) == "--cpu-write-after-partial-unwatch");
         if (partialWatch || (argc == 2 && std::string_view(argv[1]) == "--cpu-write-after-memo")) {
@@ -219,6 +317,63 @@ int main(int argc, char** argv) {
             for (const std::size_t unit : {0u, 1u, 3u, 5u}) RequireUnit(plane, unit, 0.5f, Texels(unit), "the retire of a plane the guest wrote into, an untouched unit");
             Require(std::memcmp(table, descriptor.data(), sizeof(descriptor)) == 0, "the retire of a depth surface overwrote CPU descriptors written after a memoized collect");
             std::puts("depth plane CPU descriptors after a memoized collect survive the retire");
+            return 0;
+        }
+
+        if (argc == 2 && std::string_view(argv[1]) == "--first-read-of-untouched-planes") {
+            constexpr std::size_t StencilBytes = 2u * Block;
+            auto* fresh = static_cast<std::byte*>(AllocateBlocks(PlaneBytes + StencilBytes, true));
+            auto* freshPlane = reinterpret_cast<float*>(fresh);
+            const auto* freshStencil = reinterpret_cast<const std::uint8_t*>(fresh + PlaneBytes);
+            const auto freshBase = reinterpret_cast<std::uintptr_t>(fresh);
+            if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(freshBase, PlaneBytes + StencilBytes)) return VulkanTestSkipped;
+#ifdef _WIN32
+            std::size_t untouched = 0;
+            GuestArena::GuestArenaKnownZero_nid_no_patch(freshBase, PlaneBytes + StencilBytes, [](void* context, std::uintptr_t begin, std::uintptr_t end) { *static_cast<std::size_t*>(context) += end - begin; }, &untouched);
+            Require(untouched == PlaneBytes + StencilBytes, "the fresh depth and stencil planes were touched before the draw");
+#endif
+            const Surface both{freshBase, freshBase + PlaneBytes, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, swizzle};
+            const VkStencilOpState replace{VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_COMPARE_OP_ALWAYS, 0xffu, 0xffu, 0x5au};
+            const DrawOptions writeBoth{.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .stencilTest = true, .stencil = replace};
+            const auto drawn = [&] { return static_cast<std::size_t>(std::count(freshStencil, freshStencil + StencilBytes, std::uint8_t{0x5a})); };
+            Require(draw(both, writeBoth) == PlaneTexels, "the draw over planes nothing had touched did not cover them");
+            ReadEveryPage(fresh, PlaneBytes + StencilBytes);
+            static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(freshBase, PlaneBytes + StencilBytes));
+            device->WaitIdle();
+            for (std::size_t unit = 0; unit < Units; ++unit) RequireUnit(freshPlane, unit, 0.5f, Texels(unit), "the first read of a drawn depth plane nothing had touched");
+            Require(drawn() == PlaneTexels, "the first read of a drawn stencil plane nothing had touched left " + std::to_string(drawn()) + " drawn texels");
+
+            Require(draw(both, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.25f, .maxDepth = 0.25f}) == PlaneTexels, "the second draw over the planes did not cover them");
+            FillUnit(freshPlane, 4, 0.0f);
+            static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(freshBase, PlaneBytes));
+            device->WaitIdle();
+            for (const std::size_t unit : {0u, 1u, 2u, 3u, 5u}) RequireUnit(freshPlane, unit, 0.25f, Texels(unit), "a guest store into unit 4 of a plane first touched by the driver, another unit");
+            RequireUnit(freshPlane, 4, 0.0f, UnitTexels, "a guest store of zeros into a plane first touched by the driver, the written unit");
+            std::puts("depth and stencil planes drawn over untouched memory survive their first read");
+            return 0;
+        }
+
+        if (argc == 2 && std::string_view(argv[1]) == "--first-read-of-untouched-cleared-depth") {
+            const auto htileBytes = static_cast<std::size_t>(AgcDriver::Graphics::HtileMetadataBytes(PlaneExtent));
+            auto* fresh = reinterpret_cast<float*>(AllocateBlocks(PlaneBytes, true));
+            const auto freshBase = reinterpret_cast<std::uintptr_t>(fresh);
+            const auto htileBase = reinterpret_cast<std::uintptr_t>(AllocateBlocks((htileBytes + Block - 1u) / Block * Block, true));
+            if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(freshBase, PlaneBytes)) return VulkanTestSkipped;
+#ifdef _WIN32
+            std::size_t untouched = 0;
+            GuestArena::GuestArenaKnownZero_nid_no_patch(freshBase, PlaneBytes, [](void* context, std::uintptr_t begin, std::uintptr_t end) { *static_cast<std::size_t*>(context) += end - begin; }, &untouched);
+            Require(untouched == PlaneBytes, "the fresh depth plane was touched before the draw");
+#endif
+            AgcDriver::Graphics::NoteDepthMetadataFill(htileBase, htileBytes, 0u);
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            Require(AgcDriver::GuestMemory::CollectWrites(freshBase, PlaneBytes) != 0, "the fresh depth plane was not collected before the draw");
+            const Surface cleared{freshBase, 0, htileBase, false, VK_FORMAT_D32_SFLOAT, 0, 0, swizzle};
+            Require(draw(cleared, {.depthWrite = true}) == PlaneTexels, "the draw at depth 0.5 did not pass LESS against the cleared depth over untouched memory");
+            ReadEveryPage(fresh, PlaneBytes);
+            static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(freshBase, PlaneBytes));
+            device->WaitIdle();
+            for (std::size_t unit = 0; unit < Units; ++unit) RequireUnit(fresh, unit, 0.5f, Texels(unit), "the first read of a cleared and drawn depth plane nothing had touched");
+            std::puts("a cleared depth plane drawn over untouched memory survives its first read");
             return 0;
         }
 

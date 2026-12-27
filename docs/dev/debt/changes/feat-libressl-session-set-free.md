@@ -10,4 +10,4 @@
 
 ## add Functional
 
-- [SSL_set_session and SSL_SESSION_free](../../../core/libs/prx/libSceLibreSsl3/src/Ssl.cpp) (libSceLibreSsl3) - a non-null session throws. `d2i_SSL_SESSION` builds the LibreSSL 4.0.0 layout with `references` at 184, which the libSceLibreSsl code (`references` at 160) cannot retain or release. A null session is cleared or ignored. Nothing is checked on the console. Closes when: the 3.x session has its own retain and release.
+- [SSL_set_session and SSL_SESSION_free](../../../core/libs/prx/libSceLibreSsl3/src/SslSessionDer.cpp) (libSceLibreSsl3) - `SSL_set_session` still throws for a non-null session: `d2i_SSL_SESSION` builds the LibreSSL 4.0.0 layout with `references` at 184, which the libSceLibreSsl code (`references` at 160) cannot retain. `SSL_SESSION_free` now releases a 4.0 session: earlier references only decrement; the last releases the peer certificate reference, the hostname and ticket buffers, clears the session bytes and frees the session. An unreadable or unwritable session throws `GuestFault`. A null session is cleared or ignored. Nothing is checked on the console. Closes when: the 3.x session has its own retain and release.

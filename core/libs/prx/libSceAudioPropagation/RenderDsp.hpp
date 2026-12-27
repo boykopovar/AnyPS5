@@ -21,6 +21,8 @@ inline constexpr std::size_t MaterialBandTaps = 513;
 inline constexpr int MaterialBandHalf = static_cast<int>(MaterialBandTaps / 2);
 inline constexpr std::size_t HistorySize = 1u << 18;
 inline constexpr std::size_t FrameSamples = 1024;
+inline constexpr std::size_t MaxFrameSamples = 4096;
+inline constexpr std::uint32_t MaxChannels = 36;
 inline constexpr std::size_t FftRealSize = 2048;
 inline constexpr std::size_t FftComplexSize = 1024;
 inline constexpr std::size_t FftHalfBins = FftRealSize / 2 + 1;
@@ -46,8 +48,8 @@ struct RenderScratch {
     alignas(32) std::array<float, FftComplexSize> re{};
     alignas(32) std::array<float, FftComplexSize> im{};
     alignas(32) std::array<float, ConvolveInputSize + 1> raw{};
-    alignas(32) std::array<float, FrameSamples> samples{};
-    alignas(32) std::array<float, FrameSamples * 4> mix{};
+    alignas(32) std::array<float, MaxFrameSamples> samples{};
+    alignas(32) std::array<float, MaxFrameSamples * MaxChannels> mix{};
 };
 
 template <std::size_t Q>
@@ -1245,7 +1247,152 @@ inline void convertS16ToF32(const std::int16_t* src, float* dst, std::size_t cou
     convertS16ToF32Scalar(src, dst, count);
 }
 
-inline void renderPath(
+inline void ambisonicCoefficients(const float direction[3], float* out) {
+    const float x = direction[2];
+    const float y = -direction[0];
+    const float z = direction[1];
+    constexpr int MaxDegree = 5;
+    std::array<float, MaxDegree + 1> realPower{};
+    std::array<float, MaxDegree + 1> imagPower{};
+    realPower[0] = 1.0f;
+    for (int m = 1; m <= MaxDegree; ++m) {
+        realPower[m] = realPower[m - 1] * x - imagPower[m - 1] * y;
+        imagPower[m] = imagPower[m - 1] * x + realPower[m - 1] * y;
+    }
+    std::array<std::array<float, MaxDegree + 1>, MaxDegree + 1> derivative{};
+    derivative[0][0] = 1.0f;
+    for (int m = 1; m <= MaxDegree; ++m) derivative[m][m] = static_cast<float>(2 * m - 1) * derivative[m - 1][m - 1];
+    for (int m = 0; m <= MaxDegree; ++m) {
+        if (m < MaxDegree) derivative[m + 1][m] = static_cast<float>(2 * m + 1) * z * derivative[m][m];
+        for (int l = m + 2; l <= MaxDegree; ++l) {
+            derivative[l][m] = (static_cast<float>(2 * l - 1) * z * derivative[l - 1][m] -
+                static_cast<float>(l + m - 1) * derivative[l - 2][m]) / static_cast<float>(l - m);
+        }
+    }
+    for (int l = 0; l <= MaxDegree; ++l) {
+        for (int m = -l; m <= l; ++m) {
+            const int order = m < 0 ? -m : m;
+            float denominator = 1.0f;
+            for (int value = l - order + 1; value <= l + order; ++value) denominator *= static_cast<float>(value);
+            const float normalization = std::sqrt((m == 0 ? 1.0f : 2.0f) / denominator);
+            float value = derivative[l][order] * normalization;
+            if (m > 0) value *= realPower[order];
+            else if (m < 0) value *= imagPower[order];
+            out[l * (l + 1) + m] = value;
+        }
+    }
+}
+
+inline void panCoefficients(const float direction[3], float* out) {
+    for (int i = 0; i < 8; ++i) out[i] = 0.0f;
+    constexpr float TwoPi = 6.2831854820251465f;
+    constexpr float HalfPi = 1.5707963705062866f;
+    float angle = std::atan2(direction[0], -direction[2]);
+    if (angle < 0.0f) angle += TwoPi;
+    struct Speaker {
+        float azimuth;
+        int channel;
+    };
+    constexpr std::array<Speaker, 8> ring{{
+        {0.0f, 2},
+        {0.6981317400932312f, 1},
+        {1.919862151145935f, 5},
+        {2.6179940700531006f, 7},
+        {3.665191650390625f, 6},
+        {4.363323211669922f, 4},
+        {5.58505392074585f, 0},
+        {TwoPi, 2},
+    }};
+    for (std::size_t index = 0; index + 1 < ring.size(); ++index) {
+        if (angle < ring[index].azimuth || angle >= ring[index + 1].azimuth) continue;
+        const float position = (angle - ring[index].azimuth) / (ring[index + 1].azimuth - ring[index].azimuth) * HalfPi;
+        out[ring[index].channel] += std::cos(position);
+        out[ring[index + 1].channel] += std::sin(position);
+        return;
+    }
+}
+
+struct BiquadStage {
+    float a0 = 1.0f;
+    float a1 = 0.0f;
+    float a2 = 0.0f;
+    float b1 = 0.0f;
+    float b2 = 0.0f;
+    float y1 = 0.0f;
+    float y2 = 0.0f;
+    float x1 = 0.0f;
+    float x2 = 0.0f;
+};
+
+struct PathFilter {
+    std::array<BiquadStage, 3> stages{};
+};
+
+inline void applyPathFilter(PathFilter& filter, float* samples, std::uint32_t frame) {
+    for (auto& stage : filter.stages) {
+        for (std::uint32_t n = 0; n < frame; ++n) {
+            const float x = samples[n];
+            float y = stage.a1 * stage.x1;
+            y = std::fma(stage.a0, x, y);
+            y = std::fma(stage.a2, stage.x2, y);
+            y = std::fma(stage.b1, stage.y1, y);
+            y = std::fma(stage.b2, stage.y2, y);
+            samples[n] = y;
+            const float oldY1 = stage.y1;
+            const float oldX1 = stage.x1;
+            stage.y1 = y;
+            stage.y2 = oldY1;
+            stage.x1 = x;
+            stage.x2 = oldX1;
+        }
+    }
+}
+
+inline void producePathSamplesScalar(
+    const std::vector<float>& history,
+    std::uint64_t start,
+    std::uint32_t frame,
+    float delay,
+    bool filtered,
+    const std::array<float, 6>& absorption,
+    float* out) {
+    const auto read = [&](std::int64_t index) {
+        if (index < 0 || history.empty()) return 0.0f;
+        return history[static_cast<std::uint64_t>(index) & (HistorySize - 1)];
+    };
+    std::array<float, MaterialBandTaps> taps{};
+    if (filtered) {
+        taps[MaterialBandHalf] = 1.0f;
+        const auto& responses = materialBandData().taps;
+        for (std::size_t band = 0; band < 6; ++band) {
+            for (std::size_t tap = 0; tap < MaterialBandTaps; ++tap) {
+                taps[tap] -= absorption[band] * responses[band][tap];
+            }
+        }
+    }
+    for (std::uint32_t n = 0; n < frame; ++n) {
+        const double at = static_cast<double>(start + n) - static_cast<double>(delay);
+        const auto whole = static_cast<std::int64_t>(std::floor(at));
+        const float fraction = static_cast<float>(at - static_cast<double>(whole));
+        float sample = 0.0f;
+        if (filtered) {
+            for (int tap = -MaterialBandHalf; tap <= MaterialBandHalf; ++tap) {
+                const float weight = taps[static_cast<std::size_t>(tap + MaterialBandHalf)];
+                if (weight == 0.0f) continue;
+                const float a = read(whole - tap);
+                const float b = read(whole - tap + 1);
+                sample += weight * (a + (b - a) * fraction);
+            }
+        } else {
+            const float a = read(whole);
+            const float b = read(whole + 1);
+            sample = a + (b - a) * fraction;
+        }
+        out[n] = sample;
+    }
+}
+
+inline void producePathSamples(
     const std::vector<float>& history,
     std::uint64_t start,
     std::uint32_t frame,
@@ -1253,11 +1400,10 @@ inline void renderPath(
     bool filtered,
     const std::array<float, 6>& absorption,
     const FilterSpectrum* spectrum,
-    const std::array<float, 4>& from,
-    const std::array<float, 4>& to,
-    RenderScratch& scratch) {
+    RenderScratch& scratch,
+    float* out) {
     if (frame != FrameSamples || start + frame >= ExactDelaySampleLimit || (filtered && spectrum == nullptr)) {
-        renderPathScalarReference(history, start, frame, delay, filtered, absorption, from, to, scratch.mix.data());
+        producePathSamplesScalar(history, start, frame, delay, filtered, absorption, out);
         return;
     }
     const double at0 = static_cast<double>(start) - static_cast<double>(delay);
@@ -1269,43 +1415,71 @@ inline void renderPath(
         if (cpuSupportsAvx2Fma()) {
             const InputPackStatus status = packFilteredInputAvx2(scratch.raw.data(), fraction, scratch.re.data(), scratch.im.data());
             if (status == InputPackStatus::Fallback) {
-                renderPathScalarReference(history, start, frame, delay, filtered, absorption, from, to, scratch.mix.data());
+                producePathSamplesScalar(history, start, frame, delay, filtered, absorption, out);
                 return;
             }
             if (status == InputPackStatus::AllZero) {
-                std::memset(scratch.samples.data(), 0, FrameSamples * sizeof(float));
-                mixAmbisonicAvx2(scratch.samples.data(), from, to, scratch.mix.data());
+                std::memset(out, 0, FrameSamples * sizeof(float));
                 return;
             }
             executeFilteredFftAvx2Fma(scratch.re.data(), scratch.im.data(), *spectrum, scratch.samples.data());
-            mixAmbisonicAvx2(scratch.samples.data(), from, to, scratch.mix.data());
+            if (out != scratch.samples.data()) std::memcpy(out, scratch.samples.data(), FrameSamples * sizeof(float));
             return;
         }
 #endif
         const InputPackStatus status = packFilteredInputScalar(scratch.raw.data(), fraction, scratch.re.data(), scratch.im.data());
         if (status == InputPackStatus::Fallback) {
-            renderPathScalarReference(history, start, frame, delay, filtered, absorption, from, to, scratch.mix.data());
+            producePathSamplesScalar(history, start, frame, delay, filtered, absorption, out);
             return;
         }
         if (status == InputPackStatus::AllZero) {
-            std::memset(scratch.samples.data(), 0, FrameSamples * sizeof(float));
-            mixAmbisonicScalar(scratch.samples.data(), from, to, scratch.mix.data());
+            std::memset(out, 0, FrameSamples * sizeof(float));
             return;
         }
         executeFilteredFftScalar(scratch.re.data(), scratch.im.data(), *spectrum, scratch.samples.data());
-        mixAmbisonicScalar(scratch.samples.data(), from, to, scratch.mix.data());
+        if (out != scratch.samples.data()) std::memcpy(out, scratch.samples.data(), FrameSamples * sizeof(float));
         return;
     }
     unwrapHistory(history, whole0, FrameSamples + 1, scratch.raw.data());
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     if (cpuSupportsAvx2()) {
         lerpUnfilteredAvx2(scratch.raw.data(), fraction, scratch.samples.data());
-        mixAmbisonicAvx2(scratch.samples.data(), from, to, scratch.mix.data());
+        if (out != scratch.samples.data()) std::memcpy(out, scratch.samples.data(), FrameSamples * sizeof(float));
         return;
     }
 #endif
     lerpUnfilteredScalar(scratch.raw.data(), fraction, scratch.samples.data());
-    mixAmbisonicScalar(scratch.samples.data(), from, to, scratch.mix.data());
+    if (out != scratch.samples.data()) std::memcpy(out, scratch.samples.data(), FrameSamples * sizeof(float));
+}
+
+inline void mixPathSamples(
+    const float* samples,
+    std::uint32_t frame,
+    std::uint32_t channels,
+    const float* from,
+    const float* to,
+    bool interleaved,
+    float* mix) {
+    for (std::uint32_t channel = 0; channel < channels; ++channel) {
+        const float oldValue = from[channel];
+        const float newValue = to[channel];
+        const std::size_t first = interleaved ? channel : static_cast<std::size_t>(channel) * frame;
+        const std::size_t stride = interleaved ? channels : 1;
+        if (oldValue == newValue) {
+            if (oldValue == 0.0f) continue;
+            std::size_t index = first;
+            for (std::uint32_t n = 0; n < frame; ++n, index += stride) {
+                mix[index] = std::fma(samples[n], oldValue, mix[index]);
+            }
+            continue;
+        }
+        const float delta = (newValue - oldValue) / static_cast<float>(frame);
+        std::size_t index = first;
+        for (std::uint32_t n = 0; n < frame; ++n, index += stride) {
+            const float coefficient = std::fma(static_cast<float>(n), delta, oldValue);
+            mix[index] = std::fma(samples[n], coefficient, mix[index]);
+        }
+    }
 }
 
 }

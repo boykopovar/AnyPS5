@@ -2,7 +2,9 @@
 #define CORE_SHADER_RECOMPILER_CACHEKEY_HPP
 
 #include "Recompiler.hpp"
+#include "PipelineSpecialization.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include <algorithm>
 #include <bit>
@@ -57,6 +59,7 @@ public:
         append(key, request.context.floatMode);
         append(key, request.context.convertedSamples);
         append(key, request.context.layerRowSamples);
+        append(key, request.gcnGuestShaders.value_or(GcnGuestShaders()));
         appendFallbacks(key, request);
         appendMesh(key, request);
         appendTessellation(key, request);
@@ -103,6 +106,7 @@ private:
         append(key, request.context.floatMode);
         append(key, request.context.convertedSamples);
         append(key, request.context.layerRowSamples);
+        append(key, request.gcnGuestShaders.value_or(GcnGuestShaders()));
         appendFallbacks(key, request);
         appendMesh(key, request);
         appendTessellation(key, request);
@@ -117,6 +121,8 @@ private:
         for (const auto programCounter : request.context.linkedCallFallbacks) append(key, programCounter);
         append(key, request.context.splitState.size());
         for (const auto word : request.context.splitState) append(key, word);
+        append(key, request.context.liftedOffsets.size());
+        for (const auto programCounter : request.context.liftedOffsets) append(key, programCounter);
     }
 
     static void appendMesh(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
@@ -243,7 +249,7 @@ private:
         append(key, value.ditheredAlphaToCoverage);
         append(key, value.ditheredAlphaSamples);
         append(key, static_cast<std::uint8_t>(value.singleSampleDither));
-        append(key, value.quadPixelMask);
+        append(key, value.RuntimeQuadPixelMask() ? std::uint8_t{0} : value.quadPixelMask);
         append(key, value.quadSampleMask);
         append(key, value.iteratesSamples);
         append(key, value.positionLocation);
@@ -315,6 +321,12 @@ private:
         append(key, value.outputPerPrimitiveGranularity);
     }
 
+    static void append(std::vector<std::uint64_t>& key, const DescriptorTargetLimits& value) {
+        for (const auto limit : {value.stageResources, value.stageStorageBuffers, value.stageSampledImages, value.stageStorageImages, value.stageSamplers, value.setStorageBuffers, value.setSampledImages, value.setStorageImages, value.setSamplers, value.imageTable, value.storageTable, value.samplerTable}) append(key, limit);
+        for (const auto limit : {value.heapSamplers, value.heapSampledImages, value.heapStorageImages, value.afterBindStageResources, value.afterBindStageStorageBuffers, value.afterBindStageSampledImages, value.afterBindStageStorageImages, value.afterBindStageSamplers, value.afterBindSetStorageBuffers, value.afterBindSetSampledImages, value.afterBindSetStorageImages, value.afterBindSetSamplers}) append(key, limit);
+        append(key, value.missingPlaceholderHeaps);
+    }
+
     static void append(std::vector<std::uint64_t>& key, const TessellationTargetLimits& value) {
         append(key, value.maxPatchSize);
         append(key, value.maxControlPerVertexInputComponents);
@@ -375,6 +387,7 @@ private:
         append(key, value.maxImageArrayLayers);
         append(key, value.narrowSubgroupClock);
         append(key, value.fragmentBarycentricBuiltins);
+        append(key, value.barycentricBuiltinsReadFragCoord);
         append(key, value.float64DenormPreserve);
         append(key, value.depthRangeRemap);
         append(key, value.registrationModules);
@@ -383,6 +396,7 @@ private:
         append(key, value.tessellationEvaluationSubgroups);
         append(key, value.pixelWave32Subgroups);
         append(key, value.float16DenormPreserve);
+        append(key, value.coupledF16F64Denorms);
         append(key, value.spannedWaves);
         append(key, value.spannedAnySubgroup);
         append(key, value.windowSelects);
@@ -401,6 +415,7 @@ private:
         append(key, value.meshWindowBuffer);
         append(key, value.hostInterpolationFirst);
         append(key, value.shaderImageMinLod);
+        append(key, value.nullDescriptor);
         append(key, value.float16WidenNans);
         append(key, value.float16NarrowNans);
         append(key, value.float16HostNans);
@@ -409,9 +424,13 @@ private:
         append(key, value.spannedUnreachableStays);
         append(key, value.spannedUnreachableVerify);
         append(key, value.bindlessImages);
+        append(key, value.bindlessFragmentSubgroups);
         append(key, value.twoLaneSpanReadInline);
+        if (value.bindlessImages || PipelineSpecialization::RuntimeDescriptorFields(true)) append(key, value.descriptorLimits);
         if (value.runtimeBufferDescriptors) append(key, 0x72746276ull);
         append(key, value.allowBdaLookupUnroll);
+        append(key, value.inlineNanRepairs);
+        append(key, value.sharedInt64Atomics);
     }
 };
 

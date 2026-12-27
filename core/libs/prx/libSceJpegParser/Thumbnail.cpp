@@ -17,6 +17,7 @@
 #include <mutex>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -192,7 +193,7 @@ int Extract(const char* path, JpegParserThumbnail* output) {
 }
 
 template<class TOperation>
-int WithPath(const void* pathObject, TOperation operation) {
+int WithPath(const void* pathObject, TOperation operation, bool hostCopy = false) {
     GuestString path{};
     CopyIn(&path, pathObject, sizeof(path));
     if (path.size > path.capacity || path.size == UINT64_MAX)
@@ -213,6 +214,11 @@ int WithPath(const void* pathObject, TOperation operation) {
     CopyIn(text, path.capacity < 16 ? path.bytes : path.pointer, path.size);
     text[path.size] = '\0';
     if (!state.context) return kParserError;
+    if (hostCopy) {
+        std::string snapshot(path.size, '\0');
+        CopyIn(snapshot.data(), text, path.size);
+        return operation(snapshot.c_str(), state.config);
+    }
     return operation(text, state.config);
 }
 
@@ -290,5 +296,22 @@ int APS5_VABI libSceJpegParserUnknown_minus_0oLMyS3AcA_nid_no_patch(const void* 
     return WithPath(pathObject, [&](const char* text, const Config&) { return Extract(text, output); });
 }
 APS5_EXPORT("-0oLMyS3AcA", libSceJpegParserUnknown_minus_0oLMyS3AcA_nid_no_patch);
+
+int APS5_VABI libSceJpegParserUnknown_947b0wgy_plus_oo_nid_no_patch(const void* path, const void* metadata) {
+    return WithPath(path, [&](const char* text, const Config& config) {
+        return JpegParser::WriteFields_nid_no_patch(text, metadata, config.allocate, config.release);
+    }, true);
+}
+APS5_EXPORT("947b0wgy+oo", libSceJpegParserUnknown_947b0wgy_plus_oo_nid_no_patch);
+
+int APS5_VABI libSceJpegParserUnknown_EU_minus_X_plus_AriMlg_nid_no_patch() {
+    return static_cast<int>(0x809D4054u);
+}
+APS5_EXPORT("EU-X+AriMlg", libSceJpegParserUnknown_EU_minus_X_plus_AriMlg_nid_no_patch);
+
+int APS5_VABI libSceJpegParserUnknown_mQgXX9lB5f8_nid_no_patch(const void* source, const void* destination, const void* info, std::int32_t* result) {
+    NotImplemented_nid_no_patch(__func__);
+}
+APS5_EXPORT("mQgXX9lB5f8", libSceJpegParserUnknown_mQgXX9lB5f8_nid_no_patch);
 
 }

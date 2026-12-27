@@ -68,13 +68,11 @@ bool ComputeSizes(const SdecConfig& config, const SdecRecord& record, std::uint3
 }
 
 int CheckCreate(const SdecConfig& config, const SdecRecord& record, const SdecMemory& memory) {
-    if (memory.blocks[0].size - HandleHeaderSize <= MinimumDecoderSize) return SdecInvalid;
-    if (record.instanceMode > 1) return SdecInvalid;
     if (const int status = CheckShape(config); status != 0) return status;
     SdecSizes sizes{};
     if (!ComputeSizes(config, record, DpbFrames(config), &sizes)) NotImplemented_nid_no_patch("sceSdecCreateSw for a picture past the layout limits");
     if (memory.blocks[0].alignment != 0 || memory.blocks[1].alignment != PictureAlignment || memory.blocks[2].alignment != PictureAlignment) return SdecMemoryMismatch;
-    if (memory.blocks[0].size + FirstBlockSlack < sizes.first || memory.blocks[1].size < sizes.second || memory.blocks[2].size < sizes.third) return SdecMemoryMismatch;
+    if (memory.blocks[0].size < sizes.first - FirstBlockSlack || memory.blocks[1].size < sizes.second || memory.blocks[2].size < sizes.third) return SdecMemoryMismatch;
     return 0;
 }
 
@@ -88,18 +86,46 @@ int APS5_VABI sceSdecCreateSw(const SdecConfig* config, const void* attributes, 
     SdecRecord localRecord{};
     SdecMemory localMemory{};
     const int savedErrno = errno;
-    const bool readable = GuestCopyIn_nid_no_patch(&localConfig, config, sizeof(localConfig)) &&
-        GuestCopyIn_nid_no_patch(&localRecord, record, sizeof(localRecord)) &&
-        GuestCopyIn_nid_no_patch(&localMemory, memory, sizeof(localMemory));
+    std::uint32_t firstWord = 0;
+    const bool firstWordReadable = GuestCopyIn_nid_no_patch(&firstWord, config, sizeof(firstWord));
     errno = savedErrno;
-    if (!readable || localConfig.reserved0 != 0) return SdecInvalid;
-    if (localMemory.blocks[0].base == 0 || localMemory.blocks[0].size < HandleHeaderSize) return SdecInvalid;
-    if (const int status = CheckCreate(localConfig, localRecord, localMemory); status != 0) {
+    if (!firstWordReadable) GuestFault_nid_no_patch(__func__);
+    if (firstWord != 0) return SdecInvalid;
+    SdecMemoryBlock firstBlock{};
+    const bool firstBlockReadable = GuestCopyIn_nid_no_patch(&firstBlock, memory, offsetof(SdecMemoryBlock, alignment));
+    errno = savedErrno;
+    if (!firstBlockReadable) GuestFault_nid_no_patch(__func__);
+    if (firstBlock.base == 0 || firstBlock.size < HandleHeaderSize) return SdecInvalid;
+    const bool memoryReadable = GuestCopyIn_nid_no_patch(&localMemory, memory, sizeof(localMemory));
+    errno = savedErrno;
+    if (!memoryReadable) GuestFault_nid_no_patch(__func__);
+    const char* const caller = __func__;
+    const auto refuse = [&](const int status) {
         void* const none = nullptr;
-        GuestCopyOut_nid_no_patch(handle, &none, sizeof(none));
+        const bool cleared = GuestCopyOut_nid_no_patch(handle, &none, sizeof(none));
         errno = savedErrno;
+        if (!cleared) GuestFault_nid_no_patch(caller);
         return status;
-    }
+    };
+    if (localMemory.blocks[0].size - HandleHeaderSize <= MinimumDecoderSize) return refuse(SdecInvalid);
+    const auto* const recordBytes = reinterpret_cast<const std::byte*>(record);
+    const bool recordReadable =
+        GuestCopyIn_nid_no_patch(&localRecord.instanceMode, recordBytes + offsetof(SdecRecord, instanceMode), sizeof(localRecord.instanceMode)) &&
+        GuestCopyIn_nid_no_patch(&localRecord.unknown8, recordBytes + offsetof(SdecRecord, unknown8), sizeof(localRecord.unknown8)) &&
+        GuestCopyIn_nid_no_patch(&localRecord.extraFrames, recordBytes + offsetof(SdecRecord, extraFrames), sizeof(localRecord.extraFrames));
+    errno = savedErrno;
+    if (!recordReadable) GuestFault_nid_no_patch(__func__);
+    if (localRecord.instanceMode > 1) return refuse(SdecInvalid);
+    localConfig.reserved0 = firstWord;
+    const auto* const configBytes = reinterpret_cast<const std::byte*>(config);
+    const bool configReadable =
+        GuestCopyIn_nid_no_patch(&localConfig.unknown4, configBytes + offsetof(SdecConfig, unknown4), sizeof(localConfig.unknown4)) &&
+        GuestCopyIn_nid_no_patch(&localConfig.level, configBytes + offsetof(SdecConfig, level), sizeof(localConfig.level)) &&
+        GuestCopyIn_nid_no_patch(&localConfig.unknown10, configBytes + offsetof(SdecConfig, unknown10), sizeof(localConfig.unknown10)) &&
+        GuestCopyIn_nid_no_patch(&localConfig.unknown18, configBytes + offsetof(SdecConfig, unknown18), sizeof(localConfig) - offsetof(SdecConfig, unknown18));
+    errno = savedErrno;
+    if (!configReadable) GuestFault_nid_no_patch(__func__);
+    if (const int status = CheckCreate(localConfig, localRecord, localMemory); status != 0) return refuse(status);
     NotImplemented_nid_no_patch("sceSdecCreateSw decoder setup");
 }
 
@@ -121,27 +147,29 @@ void APS5_VABI sceSdecGetVersionSw(std::uint32_t* version) {
 }
 
 int APS5_VABI sceSdecQueryMemorySw(const SdecConfig* config, const SdecRecord* record, SdecMemory* memory, std::uint32_t* dpbFrames) {
+    if (dpbFrames == nullptr) return SdecInvalid;
     SdecConfig localConfig{};
     SdecRecord localRecord{};
     const int savedErrno = errno;
     const bool readable = GuestCopyIn_nid_no_patch(&localConfig, config, sizeof(localConfig)) &&
         GuestCopyIn_nid_no_patch(&localRecord, record, sizeof(localRecord));
     errno = savedErrno;
-    if (!readable || dpbFrames == nullptr) return SdecInvalid;
+    if (!readable) GuestFault_nid_no_patch(__func__);
     const bool dividesByZero = localConfig.frameCount < 0 && localConfig.widthInMbs >= 0 && localConfig.heightInMbs >= 0 &&
         (localConfig.widthInMbs == 0 || localConfig.heightInMbs == 0);
-    if (dividesByZero) return SdecInvalid;
+    if (dividesByZero) GuestFault_nid_no_patch(__func__);
     const std::uint32_t frames = DpbFrames(localConfig);
     const bool written = GuestCopyOut_nid_no_patch(dpbFrames, &frames, sizeof(frames));
     errno = savedErrno;
-    if (!written) return SdecInvalid;
+    if (!written) GuestFault_nid_no_patch(__func__);
     if (const int status = CheckShape(localConfig); status != 0) return status;
     SdecSizes sizes{};
     if (!ComputeSizes(localConfig, localRecord, frames, &sizes)) return SdecInvalid;
     const SdecMemory result{{{0, sizes.first, 0, 0}, {0, sizes.second, static_cast<std::uint32_t>(PictureAlignment), 0}, {0, sizes.third, static_cast<std::uint32_t>(PictureAlignment), 0}}};
     const bool stored = GuestCopyOut_nid_no_patch(memory, &result, sizeof(result));
     errno = savedErrno;
-    return stored ? 0 : SdecInvalid;
+    if (!stored) GuestFault_nid_no_patch(__func__);
+    return 0;
 }
 
 }
