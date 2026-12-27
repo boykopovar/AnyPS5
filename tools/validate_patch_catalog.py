@@ -43,6 +43,16 @@ def unique_json_keys(pairs):
     return result
 
 
+def render_conflicts(conflicts):
+    lines = ["Potential duplicate-ID matches:"]
+    for conflict in conflicts:
+        patch = f" ({conflict['patch']!r})" if conflict["patch"] is not None else ""
+        peers = ", ".join(str(peer) for peer in conflict["peers"])
+        lines.append(f"  Entry {conflict['entry']}{patch}, id {conflict['id']!r} for "
+                     f"{conflict['titleId']} {conflict['contentVersion']}: peers {peers}")
+    return "\n".join(lines) + "\n"
+
+
 def validate(directory, json_output=False):
     index = Path(directory) / "index.json"
     try:
@@ -52,6 +62,8 @@ def validate(directory, json_output=False):
     except ValueError as error:
         raise ValueError(f"{error} (input: {index})") from error
     seen_ids = {}
+    conflict_peers = {}
+    conflict_details = {}
     errors = 0
     records = []
     for number, entry in enumerate(entries, 1):
@@ -69,12 +81,17 @@ def validate(directory, json_output=False):
             identifier = metadata.get("id")
             if identifier is not None:
                 key = (entry["titleId"], entry["contentVersion"], identifier)
+                conflict_details[number] = {"patch": patch_name if isinstance(patch_name, str) else None,
+                                            "titleId": entry["titleId"], "contentVersion": entry["contentVersion"],
+                                            "id": identifier}
                 prior_entries = seen_ids.setdefault(key, [])
                 conflict = None
                 for previous, previous_targets in prior_entries:
                     if not any(name in previous_targets and previous_targets[name] != digest for name, digest in targets.items()):
-                        conflict = previous
-                        break
+                        if conflict is None:
+                            conflict = previous
+                        conflict_peers.setdefault(number, set()).add(previous)
+                        conflict_peers.setdefault(previous, set()).add(number)
                 prior_entries.append((number, targets))
                 if conflict is not None:
                     raise ValueError(f"duplicate id {identifier!r} for {key[0]} {key[1]} may match entry {conflict}")
@@ -89,9 +106,14 @@ def validate(directory, json_output=False):
                 print(f"{label}: invalid: entry or patch file is nested too deeply", file=sys.stderr)
             errors += 1
         records.append(record)
+    conflicts = [{"entry": number, **conflict_details[number], "peers": sorted(conflict_peers[number])}
+                 for number in sorted(conflict_peers)]
     if json_output:
-        write_stdout(json.dumps({"entries": records, "total": len(entries), "invalid": errors}, ensure_ascii=False, allow_nan=False, indent=2) + "\n")
+        write_stdout(json.dumps({"entries": records, "total": len(entries), "invalid": errors,
+                                 "conflicts": conflicts}, ensure_ascii=False, allow_nan=False, indent=2) + "\n")
         return 2 if errors else 0
+    if conflicts:
+        print(render_conflicts(conflicts), file=sys.stderr, end="")
     if errors:
         print(f"Catalog validation: {errors} invalid of {len(entries)} entries.", file=sys.stderr)
         return 2
