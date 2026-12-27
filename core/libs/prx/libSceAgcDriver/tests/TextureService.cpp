@@ -3837,7 +3837,7 @@ int main(int argc, char** argv) {
             quietDccStorageTests(*device);
             quietDccRefusalTests(*device);
             quietDccClearTests(*device);
-            return 0;
+            return AgcDriver::GuestMemory::WriteWatched() ? 0 : Skipped;
         }
         if (mode == "--per-use-gain") {
             perUseGainTests(*device);
