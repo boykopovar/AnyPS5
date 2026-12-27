@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -161,6 +162,18 @@ void Run() {
     Require(target == kept && reinterpret_cast<LibreSsl3X509*>(kept)->references == 1, "a failed read leaves the output");
     FreeCertificate_nid_no_patch(kept);
     Require(allocations == baseline, "the kept certificate is released");
+
+    LibreSsl::Bio* guarded = BIO_new_mem_buf_nid_postfix(Certificate.data(), static_cast<int>(Certificate.size()));
+    Require(guarded != nullptr, "bio for the guarded output");
+    bool threw = false;
+    try {
+        d2i_X509_bio_nid_postfix(guarded, reinterpret_cast<LibreSsl3Certificate**>(std::uintptr_t{0x10}));
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw, "an unreadable output pointer is accepted");
+    BIO_free_nid_postfix(guarded);
+    Require(allocations == baseline, "an unreadable output pointer leaves nothing allocated");
 }
 
 }

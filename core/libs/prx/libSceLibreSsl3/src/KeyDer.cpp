@@ -1750,15 +1750,23 @@ LibreSsl3Certificate* APS5_VABI d2i_X509_bio_nid_postfix(LibreSsl::Bio* bio, Lib
     std::vector<unsigned char> bytes;
     if (!ReadSingleDerObjectFromBio(bio, bytes)) return nullptr;
     if (output) {
-        if (auto* const previous = *output) {
+        LibreSsl3Certificate* previous = nullptr;
+        if (!CopyGuestIn(&previous, output, sizeof(previous)))
+            throw std::invalid_argument("d2i_X509_bio: unreadable output pointer");
+        if (previous) {
             std::atomic_ref<std::int32_t> references(reinterpret_cast<LibreSsl3X509*>(previous)->references);
             if (references.fetch_sub(1, std::memory_order_acq_rel) == 1) FreeCertificate_nid_no_patch(previous);
-            *output = nullptr;
+            LibreSsl3Certificate* cleared = nullptr;
+            if (!CopyGuestOut(output, &cleared, sizeof(cleared)))
+                throw std::invalid_argument("d2i_X509_bio: unwritable output pointer");
         }
     }
     std::span<const unsigned char> input(bytes);
     LibreSsl3Certificate* certificate = DecodeCertificate_nid_no_patch(input);
-    if (certificate && output) *output = certificate;
+    if (certificate && output && !CopyGuestOut(output, &certificate, sizeof(certificate))) {
+        FreeCertificate_nid_no_patch(certificate);
+        throw std::invalid_argument("d2i_X509_bio: unwritable output pointer");
+    }
     return certificate;
 }
 
