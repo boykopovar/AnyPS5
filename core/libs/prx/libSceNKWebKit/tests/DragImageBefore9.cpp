@@ -496,6 +496,7 @@ struct Tests {
         Image withoutTable{nullptr, 1};
         alignas(Image) unsigned char misaligned[2 * sizeof(Image)]{};
         CountedImage valid(2);
+        std::memcpy(misaligned + 4, static_cast<const void*>(valid.Get()), sizeof(Image));
         SurfaceFlag flag;
         CairoSurface* const surface = TrackedSurface(flag);
         for (void* const address : {reinterpret_cast<void*>(8), static_cast<void*>(misaligned + 4), static_cast<void*>(pages.LastBytes(8)), static_cast<void*>(readOnly.LastBytes(16)), static_cast<void*>(&withoutTable)}) {
