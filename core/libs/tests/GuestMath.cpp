@@ -3310,6 +3310,40 @@ static void CheckTrigfConsoleBits() {
     }
 }
 
+static void CheckRemainderFlags() {
+    const RestoreFloatingPointState saved;
+    const auto check = [](auto function, auto one, auto infinity, auto quiet, auto signaling) {
+        using Value = decltype(one);
+        using Bits = decltype(infinity);
+        const auto run = [function](Value x, Value y, bool daz, Bits bits, int error, unsigned mx, unsigned x87) {
+            asm volatile("fnclex");
+            const auto control = daz ? 0x9fc4u : 0x1f84u;
+            _mm_setcsr(control);
+            errno = 37;
+            const auto result = function(x, y);
+            Require(std::bit_cast<Bits>(result) == bits);
+            Require(errno == error);
+            Require(_mm_getcsr() == (control | mx));
+            Require((X87StatusWord() & 0x3f) == x87);
+        };
+        constexpr Bits sign = Bits{1} << (sizeof(Bits) * 8 - 1);
+        const Value tiny = std::bit_cast<Value>(Bits{1});
+        run(one, 0, false, sign | quiet, EDOM, 1, 1);
+        run(std::bit_cast<Value>(infinity), one, false, sign | quiet, EDOM, 1, 1);
+        run(one, std::bit_cast<Value>(signaling), false, quiet | 1, 37, 1, 1);
+        run(std::bit_cast<Value>(quiet), 0, false, quiet, 37, 0, 0);
+        run(std::bit_cast<Value>(quiet), std::bit_cast<Value>(signaling), false, quiet | 1, 37, 1, 1);
+        run(std::bit_cast<Value>(quiet), tiny, false, quiet, 37, 2, 2);
+        run(std::bit_cast<Value>(quiet), tiny, true, quiet, 37, 0, 2);
+        run(one, tiny, false, 0, 37, 2, 2);
+        run(one, tiny, true, 0, EDOM, 1, 3);
+        run(-tiny, tiny, true, sign, EDOM, 1, 3);
+        run(tiny, one, true, 1, 37, 0, 2);
+    };
+    check(remainder_nid_postfix, 1.0, 0x7ff0000000000000ull, 0x7ff8000000000000ull, 0x7ff0000000000001ull);
+    check(remainderf_nid_postfix, 1.0f, 0x7f800000u, 0x7fc00000u, 0x7f800001u);
+}
+
 static void CheckRemainderf() {
     Require(remainderf_nid_postfix(5.0f, 2.0f) == 1.0f && remainderf_nid_postfix(7.0f, 2.0f) == -1.0f);
     Require(remainderf_nid_postfix(-5.0f, 2.0f) == -1.0f && remainderf_nid_postfix(5.5f, 2.0f) == -0.5f);
@@ -6167,6 +6201,7 @@ int main() {
     CheckLog1pConsoleBits();
     CheckNextafterConsoleBits();
     CheckNexttowardAndNextafterlBits();
+    CheckRemainderFlags();
     CheckRemainderf();
     CheckLroundRoundingModes();
     CheckTanhConsoleBits();

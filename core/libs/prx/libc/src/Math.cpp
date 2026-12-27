@@ -6025,6 +6025,22 @@ static void SetRemainderDomainError(long double x, long double y) {
     }
 }
 
+extern "C++" {
+template<typename TFloat, typename TBits>
+static void RaiseRemainderFlags(TFloat x, TFloat y) {
+    constexpr TBits infinity = std::bit_cast<TBits>(std::numeric_limits<TFloat>::infinity());
+    constexpr TBits mask = ~TBits{0} >> 1;
+    const auto ix = std::bit_cast<TBits>(x) & mask;
+    const auto iy = std::bit_cast<TBits>(y) & mask;
+    if (ix == infinity && iy <= infinity) {
+        _Feraise_nid_postfix(0x01);
+        return;
+    }
+    const volatile bool zero = y == 0;
+    if (zero && ix < infinity) _Feraise_nid_postfix(0x01);
+}
+}
+
 static int RemquoQuotient(std::uint16_t status, bool negative) {
     const int quotient = ((status >> 8) & 1) << 2 | ((status >> 14) & 1) << 1 | ((status >> 9) & 1);
     return negative ? -quotient : quotient;
@@ -6033,7 +6049,7 @@ static int RemquoQuotient(std::uint16_t status, bool negative) {
 float APS5_VABI remainderf_nid_no_patch(float x, float y) {
     std::uint16_t status;
     const long double remainder = PartialRemainder(x, y, &status);
-    SetRemainderDomainError(x, y);
+    RaiseRemainderFlags<float, std::uint32_t>(x, y);
     return static_cast<float>(remainder);
 }
 
@@ -6962,7 +6978,7 @@ int APS5_VABI ilogbf_nid_postfix(float x) { return BinaryExponent<std::uint32_t,
 double APS5_VABI remainder_nid_no_patch(double x, double y) {
     std::uint16_t status;
     const long double remainder = PartialRemainder(x, y, &status);
-    SetRemainderDomainError(x, y);
+    RaiseRemainderFlags<double, std::uint64_t>(x, y);
     return static_cast<double>(remainder);
 }
 
