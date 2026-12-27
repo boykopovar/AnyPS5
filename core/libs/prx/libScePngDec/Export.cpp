@@ -422,9 +422,11 @@ std::unordered_map<const Context*, std::shared_ptr<InputStream>> streams;
 
 class StreamUse {
 public:
+    struct AlreadyBusy {};
     explicit StreamUse(std::shared_ptr<InputStream> stream) : stream(std::move(stream)) {
         if (this->stream->busy.exchange(true)) throw std::runtime_error("scePngDecDecodeWithInputControl: a call on a handle whose input stream another call is still reading is not implemented");
     }
+    StreamUse(std::shared_ptr<InputStream> stream, AlreadyBusy) : stream(std::move(stream)) {}
     ~StreamUse() { stream->busy = false; }
     StreamUse(const StreamUse&) = delete;
     StreamUse& operator=(const StreamUse&) = delete;
@@ -873,20 +875,49 @@ int32_t APS5_VABI scePngDecDecodeWithInputControl(void* handle, const PngDecInpu
         auto stream = std::make_shared<InputStream>();
         stream->input = localParam.input;
         stream->argument = localParam.input_argument;
+        std::shared_ptr<InputStream> guardStream;
+        bool inserted = false;
         {
             std::lock_guard lock(streamMutex);
-            streams[context] = stream;
+            const auto found = streams.find(context);
+            if (found != streams.end()) {
+                guardStream = found->second;
+            } else {
+                guardStream = stream;
+                streams.emplace(context, stream);
+                inserted = true;
+            }
+            if (guardStream->busy.exchange(true)) {
+                throw std::runtime_error("scePngDecDecodeWithInputControl: a call on a handle whose input stream another call is still reading is not implemented");
+            }
         }
-        const StreamUse use(stream);
-        while (!headerAvailable(*use) && (*use).status == 0) pull(*use, PARSE_BLOCK_SIZE, true);
-        if ((*use).status < 0) return (*use).status;
-        const ChunkScan scan = scanChunks((*use).data);
+        const StreamUse use(guardStream, StreamUse::AlreadyBusy{});
+        struct ParseCleanup {
+            const Context* context;
+            std::shared_ptr<InputStream> stream;
+            bool active;
+            ~ParseCleanup() {
+                if (!active) return;
+                std::lock_guard lock(streamMutex);
+                const auto found = streams.find(context);
+                if (found != streams.end() && found->second == stream) streams.erase(found);
+            }
+        } cleanup{context, stream, inserted};
+        while (!headerAvailable(*stream) && stream->status == 0) pull(*stream, PARSE_BLOCK_SIZE, true);
+        if (stream->status < 0) return stream->status;
+        const ChunkScan scan = scanChunks(stream->data);
         if (scan.headerResult != 0) return SCE_PNG_DEC_ERROR_INVALID_DATA;
         const std::optional<Decoder::Png::Header> header = Decoder::Png::ParseHeader(scan.png);
         if (!header) return SCE_PNG_DEC_ERROR_INVALID_DATA;
         PngDecImageInfo localInfo{};
         fillImageInfo(*header, &localInfo);
         if (!CopyOutPreservingErrno(imageInfo, &localInfo, sizeof(localInfo))) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
+        if (!inserted) {
+            std::lock_guard lock(streamMutex);
+            const auto found = streams.find(context);
+            if (found != streams.end() && found->second == guardStream) found->second = stream;
+        }
+        cleanup.active = false;
         return 0;
     }
     if (localParam.operation != 0x20) return SCE_PNG_DEC_ERROR_INVALID_PARAM;
