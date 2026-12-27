@@ -5918,10 +5918,31 @@ double APS5_VABI fmod_nid_no_patch(double x, double y) {
         }
         return (x * y) / (x * y);
     }
-    const int saved_errno = errno;
-    const double result = std::fmod(x, y);
-    errno = saved_errno;
-    return result;
+    if (ix < iy) return x;
+
+    constexpr std::uint64_t hidden = 1ull << 52;
+    const std::uint64_t sign = std::bit_cast<std::uint64_t>(x) & 0x8000000000000000ull;
+    if (ix == iy) return std::bit_cast<double>(sign);
+
+    const int xExponent = ix < hidden ? 1 : static_cast<int>(ix >> 52);
+    int yExponent = iy < hidden ? 1 : static_cast<int>(iy >> 52);
+    const std::uint64_t divisor = iy < hidden ? iy : (iy & (hidden - 1)) | hidden;
+    std::uint64_t remainder = ix < hidden ? ix : (ix & (hidden - 1)) | hidden;
+    int remaining = xExponent - yExponent;
+    do {
+        const int room = std::countl_zero(remainder);
+        const int shift = room < remaining ? room : remaining;
+        remainder = (remainder << shift) % divisor;
+        if (remainder == 0) return std::bit_cast<double>(sign);
+        remaining -= shift;
+    } while (remaining > 0);
+
+    const int leading = std::countl_zero(remainder) - std::countl_zero(hidden);
+    const int shift = leading < yExponent ? leading : yExponent - 1;
+    remainder <<= shift;
+    yExponent -= shift;
+    const auto exponent = static_cast<std::uint64_t>(yExponent - 1) << 52;
+    return std::bit_cast<double>(sign | (exponent + remainder));
 }
 
 
