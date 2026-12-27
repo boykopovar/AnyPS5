@@ -691,6 +691,7 @@ void TestDocumentsThatNeedNothing() {
     constexpr const char* documents[] = {
         "<svg viewBox='0 0 1 1'><use href='#a'/><rect id=a fill='url(#b)' style='fill: url( \"#b\" )'/><title>no</title></svg>",
         "<svg id='url(x#a)' class='url(x)'><path data-a='url(x)' d='url(x)' marker='url(x)' font-family='url(x)'/><title>url(x)</title></svg>",
+        "<p fill='url(x#a)' mask='url(x)' to='url(x)'>a</p>",
         "<svg><feImage/><feImage href='#a'/><feImage href='x#a'/><image href='' xlink:href=x /><image href=' '/><font-face-uri/></svg>",
         "<svg><use><set attributeName=href to='#a'/><animate attributeName=href values='#a; ; #b' dur=x /><set attributeName=xlink:href to='x#a'/><set attributeName=x to=x /></use></svg>",
         "<svg xmlns:xlink=x><use><set attributeName=xlink:href to='x#a'/></use></svg>",
