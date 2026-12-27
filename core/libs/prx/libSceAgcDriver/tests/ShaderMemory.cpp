@@ -17210,6 +17210,27 @@ void verifyMultisamplePlaneReadMode() {
     refused(other, "a 2D storage access to a 2D MSAA T# was accepted");
 }
 
+void verifyMultisamplePlaneAccesses() {
+    using namespace ShaderRecompiler;
+    const std::array<std::uint32_t, 16> userData{};
+    const auto compatible = [&](std::uint32_t opcode, std::uint32_t operands) {
+        const std::vector<std::uint32_t> code{0xf0000108u | ((opcode & 0x7fu) << 18u) | (opcode >> 7u), operands, 0xe0700000u, 0x80000000u, 0xbf810000u};
+        const auto plan = GetResourcePlan(FrontendRequest(code, userData));
+        require(plan->info.images.size() == 1u, "a DIM 2D image instruction did not track one image");
+        return plan->info.images[0].multisamplePlaneCompatible;
+    };
+    constexpr std::uint32_t operands = 0x00610002u;
+    constexpr std::uint32_t a16 = 1u << 30u;
+    require(compatible(0x00u, operands), "image_load left the image unfit for an MSAA plane read");
+    require(compatible(0x20u, operands), "image_sample left the image unfit for an MSAA plane read");
+    require(compatible(0x40u, operands), "image_gather4 left the image unfit for an MSAA plane read");
+    require(!compatible(0x01u, operands), "image_load_mip was accepted for an MSAA plane read");
+    require(!compatible(0x61u, operands), "image_gather4h was accepted for an MSAA plane read");
+    require(!compatible(0x28u, operands), "image_sample_c was accepted for an MSAA plane read");
+    require(!compatible(0x20u, operands | a16), "an A16 image_sample was accepted for an MSAA plane read");
+    require(!compatible(0xa2u, operands), "image_sample_d_g16 was accepted for an MSAA plane read");
+}
+
 void verifyMsaaDimensionQueryModes() {
     using namespace ShaderRecompiler;
     const auto msaaDescriptor = [](std::uint32_t log2Fragments) {
@@ -18345,6 +18366,7 @@ int main(int argc, char** argv) {
         verifyArrayVolumeStoreMode();
         verifyPlaneVolumeStoreMode();
         verifyMultisamplePlaneReadMode();
+        verifyMultisamplePlaneAccesses();
         verifyMsaaDimensionQueryModes();
         verifyOneFragmentMultisampleRead();
         verifyVolumeBiasTableRejection();
