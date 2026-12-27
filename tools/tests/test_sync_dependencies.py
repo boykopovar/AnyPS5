@@ -180,7 +180,8 @@ class DependencyTests(unittest.TestCase):
                     result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=10)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(json.loads(result.stdout)["hotspots"],
-                                     [dict(site="read", calls=3, max_ms=30, timeouts=2, last_tid=8)])
+                                     [dict(site="read", calls=3, total_s=0.1, avg_ms=12.1,
+                                           max_ms=30, timeouts=2, last_tid=8)])
             log.write_bytes(line.encode("utf-16"))
             result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=10)
             self.assertEqual(result.returncode, 2, result.stdout)
