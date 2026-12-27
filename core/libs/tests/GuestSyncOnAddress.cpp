@@ -2,10 +2,12 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "SceTypes.hpp"
+#include "GuardedBuffer.hpp"
 #include <atomic>
 #include <chrono>
 #include <climits>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
@@ -27,7 +29,7 @@ static void AwaitCount(const std::atomic<int>& counter, int value) {
 }
 
 static void FailsAgainWhenTheValueDiffers() {
-    std::uint32_t word = 2;
+    std::uint64_t word = 2;
     Require(sceKernelSyncOnAddressWait(&word, 1, nullptr, "differs") == SCE_KERNEL_ERROR_EAGAIN);
     KernelUseconds timeout = SHORT_TIMEOUT;
     Require(sceKernelSyncOnAddressWait(&word, 1, &timeout, nullptr) == SCE_KERNEL_ERROR_EAGAIN && timeout == SHORT_TIMEOUT);
@@ -36,7 +38,7 @@ static void FailsAgainWhenTheValueDiffers() {
 }
 
 static void TimesOutWhileTheValueMatches() {
-    std::uint32_t word = 1;
+    std::uint64_t word = 1;
     KernelUseconds none = 0;
     Require(sceKernelSyncOnAddressWait(&word, 1, &none, "timeout") == SCE_KERNEL_ERROR_ETIMEDOUT && none == 0);
 
@@ -49,7 +51,7 @@ static void TimesOutWhileTheValueMatches() {
 }
 
 static void WakeReleasesAWaiterAndReportsTheTimeLeft() {
-    std::uint32_t word = 1;
+    std::uint64_t word = 1;
     std::atomic<int> started{0};
     std::atomic<int> finished{0};
     int result = -1;
@@ -72,8 +74,8 @@ static void WakeReleasesAWaiterAndReportsTheTimeLeft() {
 }
 
 static void WakeCountsOfOneOrLessWakeOneWaiter() {
-    std::uint32_t word = 1;
-    std::uint32_t other = 1;
+    std::uint64_t word = 1;
+    std::uint64_t other = 1;
     std::atomic<int> started{0};
     std::atomic<int> finished{0};
     std::atomic<int> otherFinished{0};
@@ -119,9 +121,9 @@ static void WakeCountsOfOneOrLessWakeOneWaiter() {
     Require(otherResult == SCE_OK);
 }
 
-static void WaitsOnTheLowHalfOfAnOnceState() {
+static void WaitsOnAnOnceState() {
     std::atomic<std::uint64_t> state{1};
-    auto* word = reinterpret_cast<std::uint32_t*>(&state);
+    auto* word = reinterpret_cast<std::uint64_t*>(&state);
     std::thread waiter([&] {
         while (state.load() == 1) {
             const int result = sceKernelSyncOnAddressWait(word, 1, nullptr, "once");
@@ -132,6 +134,42 @@ static void WaitsOnTheLowHalfOfAnOnceState() {
     state.store(2);
     Require(sceKernelSyncOnAddressWake(word, INT_MAX) >= 0);
     waiter.join();
+}
+
+static void WaitComparesSixtyFourBits() {
+    struct Case { std::uint64_t memory; std::uint64_t expected; bool equal; };
+    for (const Case& test : {Case{0x5ULL, 0x5ULL, true}, Case{0x6ULL, 0x5ULL, false}, Case{0x105ULL, 0x5ULL, false}, Case{0x10005ULL, 0x5ULL, false},
+                             Case{0xffffffff00000005ULL, 0x5ULL, false}, Case{0xffffffff00000005ULL, 0xffffffff00000005ULL, true}, Case{0x5ULL, 0x100000005ULL, false}}) {
+        std::uint64_t cell[2] = {test.memory, ~0ULL};
+        KernelUseconds timeout = SHORT_TIMEOUT;
+        const int result = sceKernelSyncOnAddressWait(cell, test.expected, &timeout, "wide");
+        const int wanted = test.equal ? SCE_KERNEL_ERROR_ETIMEDOUT : SCE_KERNEL_ERROR_EAGAIN;
+        if (result != wanted) {
+            std::fprintf(stderr, "64-bit wait on 0x%llx for 0x%llx returned 0x%x instead of 0x%x\n", static_cast<unsigned long long>(test.memory),
+                         static_cast<unsigned long long>(test.expected), static_cast<unsigned>(result), static_cast<unsigned>(wanted));
+        }
+        Require(result == wanted);
+        Require(timeout == (test.equal ? 0 : SHORT_TIMEOUT));
+    }
+}
+
+static void WaitNeedsEightReadableBytes() {
+    GuardedBuffer buffer;
+    auto* last = buffer.At<std::uint64_t>(1);
+    *last = 0x500000005ULL;
+    KernelUseconds timeout = SHORT_TIMEOUT;
+    Require(sceKernelSyncOnAddressWait(last, 5, &timeout, "page end") == SCE_KERNEL_ERROR_EAGAIN);
+    Require(sceKernelSyncOnAddressWait(last, 0x500000005ULL, &timeout, "page end") == SCE_KERNEL_ERROR_ETIMEDOUT && timeout == 0);
+    auto* half = buffer.At<std::uint32_t>(1);
+    timeout = SHORT_TIMEOUT;
+    Require(sceKernelSyncOnAddressWait(reinterpret_cast<std::uint64_t*>(half), 5, &timeout, "page end") == SCE_KERNEL_ERROR_EFAULT && timeout == SHORT_TIMEOUT);
+    Require(sceKernelSyncOnAddressWait32(half, 5, &timeout, "page end") == SCE_KERNEL_ERROR_ETIMEDOUT && timeout == 0);
+}
+
+static void Wait32IgnoresTheHighHalf() {
+    std::uint64_t value = 0xffffffff00000005ULL;
+    KernelUseconds timeout = SHORT_TIMEOUT;
+    Require(sceKernelSyncOnAddressWait32(reinterpret_cast<std::uint32_t*>(&value), 5, &timeout, "low") == SCE_KERNEL_ERROR_ETIMEDOUT && timeout == 0);
 }
 
 static void SizedWaitsTimeOutWhileTheValueMatches() {
@@ -173,7 +211,7 @@ static void WakeReleasesWaitersOfEverySize() {
     waiters.emplace_back([&] {
         ++started;
         KernelUseconds timeout = FAILSAFE_TIMEOUT;
-        results[0] = sceKernelSyncOnAddressWait(word, 1, &timeout, "sized");
+        results[0] = sceKernelSyncOnAddressWait(&value, 1, &timeout, "sized");
         ++finished;
     });
     waiters.emplace_back([&] {
@@ -424,8 +462,11 @@ int main() {
     TimesOutWhileTheValueMatches();
     WakeReleasesAWaiterAndReportsTheTimeLeft();
     WakeCountsOfOneOrLessWakeOneWaiter();
-    WaitsOnTheLowHalfOfAnOnceState();
+    WaitsOnAnOnceState();
     SizedWaitsTimeOutWhileTheValueMatches();
+    WaitComparesSixtyFourBits();
+    WaitNeedsEightReadableBytes();
+    Wait32IgnoresTheHighHalf();
     Wait64ComparesTheHighHalf();
     WakeReleasesWaitersOfEverySize();
     NarrowWaitsCompareOnlyTheirWidth();

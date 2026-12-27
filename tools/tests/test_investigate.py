@@ -82,6 +82,51 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual(group["titles"], 2)
         self.assertEqual(group["observations"], 3)
 
+    def test_guest_exit_code_change(self):
+        self.recipe["configFiles"] = []
+        a = self.inputs(1)
+        self.recipe["run"]["id"] = self.report["run"]["id"] = "b" * 32
+        self.recipe["anyps5"]["commit"] = self.report["anyps5"]["commit"] = "c" * 40
+        for code in (0, None, 1, -2147483648, 4294967295):
+            with self.subTest(code=code):
+                self.report["run"]["exitCode"] = code
+                output = tool.report_matrix([a, self.inputs(2)])
+                self.assertEqual([row["exit_code"] for row in output["runs"]], [0, code])
+                self.assertEqual(output["comparison_limits"], [])
+                with patch.object(tool.subprocess, "run") as run, patch.object(
+                        tool.subprocess, "check_output", return_value="d" * 40):
+                    if code in (None, 0):
+                        with self.assertRaisesRegex(ValueError, "no observed"):
+                            tool.regression_plan(output)
+                        run.assert_not_called()
+                    else:
+                        self.assertEqual(tool.regression_plan(output)["untested"], ["d" * 40])
+        for code in (True, "1", 1.5, -2147483649, 4294967296):
+            self.report["run"]["exitCode"] = code
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, "exitCode"):
+                tool.observation(self.inputs(2))
+
+    def test_changed_quit_provenance(self):
+        self.recipe["configFiles"] = []
+        a = self.inputs(1)
+        self.recipe["run"]["id"] = self.report["run"]["id"] = "b" * 32
+        self.recipe["anyps5"]["commit"] = self.report["anyps5"]["commit"] = "c" * 40
+        self.report["stop"]["reason"] = "quit-requested"
+        self.report["run"]["exitCode"] = 3
+        b = self.inputs(2)
+        output = tool.report_matrix([a, b])
+        self.assertEqual([row["stop_reason"] for row in output["runs"]], ["guest-exit", "quit-requested"])
+        self.assertEqual(output["comparison_limits"], ["host requested quit in only one run"])
+        with self.assertRaisesRegex(ValueError, "comparison gaps"):
+            tool.regression_plan(output)
+
+        self.report["run"]["exitCode"] = 0
+        self.recipe["run"]["id"] = self.report["run"]["id"] = "e" * 32
+        self.recipe["anyps5"]["commit"] = self.report["anyps5"]["commit"] = "f" * 40
+        output = tool.report_matrix([b, self.inputs(3)])
+        with self.assertRaisesRegex(ValueError, "no observed"):
+            tool.regression_plan(output)
+
     def test_midpoint(self):
         a = dict(stage="loads", exit="abort", stop="other", commit="a" * 40)
         b = dict(a, stage="starts", commit="b" * 40)

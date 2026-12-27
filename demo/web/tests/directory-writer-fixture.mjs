@@ -12,8 +12,40 @@ await module.link(async name => {
   return new vm.SyntheticModule(Object.keys(exports), function() { for (const [key, value] of Object.entries(exports)) this.setExport(key, value); }, { context });
 });
 await module.evaluate();
-const { DirectoryWriter } = module.namespace;
+const { Archive, DirectoryWriter, batchMemoryEstimate, MEMORY_LIMIT } = module.namespace;
 let scenarios = 0;
+async function testDirectoryEntryBudget(count) {
+  const archive = new Archive([]);
+  archive.reader = {
+    async *getEntriesGenerator() {
+      yield { filename: "outer/", directory: true, uncompressedSize: 0 };
+      yield { filename: "other/", directory: true, uncompressedSize: 0 };
+      yield {
+        filename: "outer/main.elf", compressionMethod: 0, uncompressedSize: 4,
+        async getData(stream) { await stream.getWriter().write(Uint8Array.of(127, 69, 76, 70)); }
+      };
+      for (let i = 0; i < count; i++) yield { filename: `outer/empty${i}/`, directory: true, uncompressedSize: 0 };
+    }
+  };
+  const summary = await archive.inspect(() => {});
+  assert.equal(summary.root, "outer/");
+  assert.equal(summary.files, 1);
+  assert.equal(summary.entryCount, count + 1);
+  assert.equal(summary.totalBytes, 4);
+  return summary;
+}
+
+const plain = await testDirectoryEntryBudget(0);
+const directories = await testDirectoryEntryBudget(250);
+for (const target of ["linux", "windows"]) {
+  const base = batchMemoryEstimate([plain], target, 0);
+  assert.equal(batchMemoryEstimate([directories], target, 0), base + 250 * 1024);
+  const libraryBytes = MEMORY_LIMIT - base - 1024;
+  assert.ok(batchMemoryEstimate([plain], target, libraryBytes) < MEMORY_LIMIT);
+  assert.ok(batchMemoryEstimate([directories], target, libraryBytes) > MEMORY_LIMIT);
+}
+scenarios++;
+
 let opened = 0;
 await assert.rejects(new DirectoryWriter({ async file() { opened++; return new WritableStream(); } }).add("file", { async init() { throw new Error("init failed"); } }), /init failed/);
 assert.equal(opened, 0);
