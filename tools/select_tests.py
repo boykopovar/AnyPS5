@@ -511,6 +511,17 @@ def ctest_listing(command, *arguments):
                                      capture_output=True, text=True, encoding="utf-8", check=True).stdout)
 
 
+def validate_ctest_listing(listing):
+    if not isinstance(listing, dict) or not isinstance(listing.get("tests"), list):
+        raise ValueError("expected an object with a tests array")
+    for index, test in enumerate(listing["tests"]):
+        if not isinstance(test, dict):
+            raise ValueError(f"test entry {index} must be an object")
+        if not isinstance(test.get("name"), str) or not test["name"].strip():
+            raise ValueError(f"test entry {index} must have a nonblank string name")
+    return listing
+
+
 def ctest_tests(build_dir, *arguments):
     return ctest_listing(["ctest", "--test-dir", str(build_dir)], *arguments).get("tests", [])
 
@@ -816,12 +827,13 @@ def main(argv=None):
         with ctest_index_file(indices) as index_file:
             if selection:
                 try:
-                    listing = ctest_listing(command, "-I", index_file)
+                    listing = validate_ctest_listing(ctest_listing(command, "-I", index_file))
                     names = [test["name"] for test in listing["tests"]]
                     if collections.Counter(names) != collections.Counter(selection.values()):
                         parser.error(f"{selected}: CTest registration changed. Run select again and rebuild the selected targets")
                     if registry_args:
-                        registry = ctest_listing(command, *registry_args, "-FA", ".*", "-I", index_file)
+                        registry = validate_ctest_listing(
+                            ctest_listing(command, *registry_args, "-FA", ".*", "-I", index_file))
                         expected = [selection[index] for index in sorted(selection, key=int)]
                         if [test["name"] for test in registry["tests"]] != expected:
                             parser.error(f"{selected}: CTest preset or configuration changes the saved test registration")
