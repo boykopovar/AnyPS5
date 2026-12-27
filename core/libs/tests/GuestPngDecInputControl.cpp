@@ -467,7 +467,7 @@ void AppendTestChunk(std::vector<std::uint8_t>& output, const char* type, std::s
     append32((~crc) ^ (corruptCrc ? 1u : 0u));
 }
 
-void CheckFailedParsePreservesStream(const std::vector<std::uint8_t>& png, const std::vector<std::uint8_t>& expectedImage) {
+void CheckFailedParseDropsStream(const std::vector<std::uint8_t>& png, const std::vector<std::uint8_t>& expectedImage) {
     constexpr auto invalidAddr = static_cast<std::int32_t>(0x80690001);
     constexpr auto invalidData = static_cast<std::int32_t>(0x80690010);
     const std::vector<std::uint8_t> truncated(png.begin(), png.begin() + 10);
@@ -476,67 +476,54 @@ void CheckFailedParsePreservesStream(const std::vector<std::uint8_t>& png, const
     std::memset(guestInfo, 0xA5, sizeof(PngDecImageInfo));
     output.Protect(true);
 
-    for (const int failure : {0, 1, 2}) {
-        TestDecoder decoder(IMAGE_WIDTH);
-        Source failSource{};
-        PngDecInputControlParam failParam{};
-        failParam.input = &ReadChunk;
-        failParam.input_argument = &failSource;
-        failParam.operation = 0x10;
-        if (failure == 0) {
-            failSource = Source{&png, 0, 5, 0};
-            Require(scePngDecDecodeWithInputControl(decoder.handle, &failParam, guestInfo) == -123);
-        } else if (failure == 1) {
-            failSource = Source{&truncated};
-            Require(scePngDecDecodeWithInputControl(decoder.handle, &failParam, guestInfo) == invalidData);
-        } else {
-            failSource = Source{&png};
-            Require(scePngDecDecodeWithInputControl(decoder.handle, &failParam, guestInfo) == invalidAddr);
+    for (const bool preParsed : {false, true}) {
+        for (const int failure : {0, 1, 2}) {
+            TestDecoder decoder(IMAGE_WIDTH);
+            Source validSource{&png};
+            PngDecInputControlParam parse{};
+            parse.input = &ReadChunk;
+            parse.input_argument = &validSource;
+            parse.operation = 0x10;
+            PngDecImageInfo info{};
+            if (preParsed) {
+                Require(scePngDecDecodeWithInputControl(decoder.handle, &parse, &info) == 0);
+                Require(info.image_width == IMAGE_WIDTH && info.image_height == IMAGE_HEIGHT);
+            }
+
+            Source failSource{};
+            PngDecInputControlParam failParam{};
+            failParam.input = &ReadChunk;
+            failParam.input_argument = &failSource;
+            failParam.operation = 0x10;
+            if (failure == 0) {
+                failSource = Source{&png, 0, 5, 0};
+                Require(scePngDecDecodeWithInputControl(decoder.handle, &failParam, preParsed ? &info : guestInfo) == -123);
+            } else if (failure == 1) {
+                failSource = Source{&truncated};
+                Require(scePngDecDecodeWithInputControl(decoder.handle, &failParam, preParsed ? &info : guestInfo) == invalidData);
+            } else {
+                failSource = Source{&png};
+                Require(scePngDecDecodeWithInputControl(decoder.handle, &failParam, guestInfo) == invalidAddr);
+            }
+            std::vector<std::uint8_t> image(expectedImage.size(), 0xCC);
+            PngDecInputControlParam decode{};
+            decode.input = &ReadChunk;
+            decode.input_argument = preParsed ? &validSource : &failSource;
+            decode.operation = 0x20;
+            decode.image_mem_addr = image.data();
+            decode.image_mem_size = static_cast<std::uint32_t>(image.size());
+            decode.alpha_value = 0x77;
+            Require(ThrowsRuntimeError([&] { scePngDecDecodeWithInputControl(decoder.handle, &decode, preParsed ? &info : nullptr); }));
+            Require(std::all_of(image.begin(), image.end(), [](std::uint8_t byte) { return byte == 0xCC; }));
+
+            Source recoverySource{&png};
+            parse.input_argument = &recoverySource;
+            Require(scePngDecDecodeWithInputControl(decoder.handle, &parse, &info) == 0);
+            decode.input_argument = &recoverySource;
+            Require(scePngDecDecodeWithInputControl(decoder.handle, &decode, &info) == static_cast<std::int32_t>((IMAGE_WIDTH << 16) | IMAGE_HEIGHT));
+            Require(image == expectedImage);
         }
-        std::vector<std::uint8_t> image(expectedImage.size(), 0xCC);
-        PngDecInputControlParam decode{};
-        decode.input = &ReadChunk;
-        decode.input_argument = &failSource;
-        decode.operation = 0x20;
-        decode.image_mem_addr = image.data();
-        decode.image_mem_size = static_cast<std::uint32_t>(image.size());
-        decode.alpha_value = 0x77;
-        Require(ThrowsRuntimeError([&] { scePngDecDecodeWithInputControl(decoder.handle, &decode, nullptr); }));
-        Require(std::all_of(image.begin(), image.end(), [](std::uint8_t byte) { return byte == 0xCC; }));
     }
-
-    TestDecoder decoder(IMAGE_WIDTH);
-    Source validSource{&png};
-    PngDecInputControlParam parse{};
-    parse.input = &ReadChunk;
-    parse.input_argument = &validSource;
-    parse.operation = 0x10;
-    PngDecImageInfo info{};
-    Require(scePngDecDecodeWithInputControl(decoder.handle, &parse, &info) == 0);
-    Require(info.image_width == IMAGE_WIDTH && info.image_height == IMAGE_HEIGHT);
-
-    Source errorSource{&png, 0, 5, 0};
-    parse.input_argument = &errorSource;
-    Require(scePngDecDecodeWithInputControl(decoder.handle, &parse, &info) == -123);
-
-    Source truncatedSource{&truncated};
-    parse.input_argument = &truncatedSource;
-    Require(scePngDecDecodeWithInputControl(decoder.handle, &parse, &info) == invalidData);
-
-    Source unwritableSource{&png};
-    parse.input_argument = &unwritableSource;
-    Require(scePngDecDecodeWithInputControl(decoder.handle, &parse, guestInfo) == invalidAddr);
-
-    std::vector<std::uint8_t> image(expectedImage.size(), 0xCC);
-    PngDecInputControlParam decode{};
-    decode.input = &ReadChunk;
-    decode.input_argument = &validSource;
-    decode.operation = 0x20;
-    decode.image_mem_addr = image.data();
-    decode.image_mem_size = static_cast<std::uint32_t>(image.size());
-    decode.alpha_value = 0x77;
-    Require(scePngDecDecodeWithInputControl(decoder.handle, &decode, &info) == static_cast<std::int32_t>((IMAGE_WIDTH << 16) | IMAGE_HEIGHT));
-    Require(image == expectedImage);
 }
 
 struct BlockingSource {
@@ -634,8 +621,9 @@ void CheckConcurrentParseThrows(const std::vector<std::uint8_t>& png, const std:
         PngDecImageInfo info{};
         Require(scePngDecDecodeWithInputControl(decoder.handle, &parse, &info) == 0);
 
+        const std::vector<std::uint8_t> secondPng(std::begin(PALETTE_TRNS), std::end(PALETTE_TRNS));
         BlockingSource second{};
-        second.source = Source{&png, 0, 5};
+        second.source = Source{&secondPng, 0, 5};
         parse.input = &ReadBlockingChunk;
         parse.input_argument = &second;
         const std::int32_t secondResult = runBlocking(decoder.handle, parse, second, [&] {
@@ -649,6 +637,20 @@ void CheckConcurrentParseThrows(const std::vector<std::uint8_t>& png, const std:
             Require(thirdSource.calls == 0);
         });
         Require(secondResult == 0);
+
+        std::vector<std::uint8_t> secondImage(16, 0xCC);
+        PngDecInputControlParam decode{};
+        decode.input = &ReadChunk;
+        decode.input_argument = &second.source;
+        decode.operation = 0x20;
+        decode.image_mem_addr = secondImage.data();
+        decode.image_mem_size = static_cast<std::uint32_t>(secondImage.size());
+        decode.alpha_value = 0x77;
+        PngDecImageInfo decodedInfo{};
+        Require(scePngDecDecodeWithInputControl(decoder.handle, &decode, &decodedInfo) == (2 << 16 | 2));
+        Require(decodedInfo.image_width == 2 && decodedInfo.image_height == 2);
+        const std::vector<std::uint8_t> expectedSecond = {255, 0, 0, 255, 0, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 128};
+        Require(secondImage == expectedSecond);
     }
 
     {
@@ -985,7 +987,7 @@ int main() {
     CheckShortIdat();
     CheckUnreadableChunk(png);
     CheckReusedWorkMemory(png, expectedImage);
-    CheckFailedParsePreservesStream(png, expectedImage);
+    CheckFailedParseDropsStream(png, expectedImage);
     CheckConcurrentParseThrows(png, expectedImage);
     CheckStreamHeaderValidation(png, expectedImage);
 
