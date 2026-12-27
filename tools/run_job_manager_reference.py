@@ -82,9 +82,8 @@ def runtime_environment(libraries):
     return environment
 
 
-def run(args, directory, available=None):
-    if available is None:
-        available = host_cases() if args.host else CASES
+def run(args, directory):
+    available = host_cases() if args.host else CASES
     libraries = directory / "libs"
     libraries.mkdir()
     helper = args.build / "tests/job_manager_reference.prx"
@@ -194,16 +193,20 @@ def main():
     parser.add_argument("--relinker", type=Path, required=True)
     parser.add_argument("--toolchain", type=Path, help="Directory containing the matching compiler runtime DLLs (required on Windows)")
     parser.add_argument("--output", type=Path, help="New directory for staged modules, per-case logs and results.json; defaults to a temporary directory")
+    registration_error = None
     try:
         registered = host_cases()
     except (OSError, ValueError) as error:
-        parser.error(str(error))
+        registered = CASES
+        registration_error = str(error)
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--cases", nargs="+", choices=registered,
                            help="Host-only cases: " + ", ".join(case for case in registered if case not in CASES))
     selection.add_argument("--suite", choices=("all", "parity"), help="all runs every case for the provider (default); parity runs shared cases except node_pool and worker_wait")
     parser.add_argument("--timeout", type=float, default=20)
     args = parser.parse_args()
+    if args.host and registration_error is not None:
+        parser.error(registration_error)
     available = registered if args.host else CASES
     if args.cases is None:
         args.suite = args.suite or "all"
@@ -227,7 +230,7 @@ def main():
         if args.output:
             directory.mkdir(parents=True, exist_ok=False)
         write_stdout(f"Artifacts: {directory}\n")
-        return run(args, directory, available)
+        return run(args, directory)
     except (AuditError, OSError, Refused, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(str(error), file=sys.stderr)
         if isinstance(error, subprocess.CalledProcessError) and error.stderr:

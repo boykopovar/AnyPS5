@@ -79,6 +79,13 @@ class CaseSelectionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "CPU JobManager cases"):
                 runner.host_cases()
 
+    def test_module_suite_does_not_require_host_registration(self):
+        with mock.patch.object(runner, "host_cases", side_effect=FileNotFoundError("missing registration")):
+            self.assertEqual(self.run_suite(host=False), (list(runner.CASES), []))
+            with self.assertRaises(SystemExit) as error:
+                self.run_suite()
+            self.assertEqual(error.exception.code, 2)
+
     def test_explicit_shutdown_case_selection(self):
         launched, excluded = self.run_suite("--cases", "shutdown_queued")
         self.assertEqual(launched, ["shutdown_queued"])
