@@ -380,6 +380,27 @@ int RunIdle(std::uint64_t expected) {
     return 0;
 }
 
+void CheckEndOfQueuedDraws(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& work, std::uint64_t cap) {
+    device.WaitIdle();
+    std::atomic<bool> queued{false};
+    for (std::uint64_t index = 0; index < cap; ++index) {
+        DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Draw, [&] {
+            while (!queued.load(std::memory_order_acquire)) std::this_thread::yield();
+            RecordWork(device, work, 1);
+            Fire(device, false);
+        }, {});
+        Recorder::CountRecordedWork();
+    }
+    const auto epoch = device.SubmittedEpoch();
+    queued.store(true, std::memory_order_release);
+    DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Submission);
+    Require(device.SubmittedEpoch() == epoch + 1 && Recorder::Active()->OpenBatchSerial() != 0, "batch cap: the queued draws were not submitted once at the cap");
+    DriverTestAccess::SubmitOpenWork();
+    Require(Recorder::Active()->OpenBatchSerial() == 0, "batch cap: the end of a submission left the draws open that were recorded after the submit at the cap");
+    device.WaitIdle();
+    std::cout << "batch cap " << cap << ": the end of a submission submitted the draws recorded after the submit at the cap\n";
+}
+
 int RunCap(std::uint64_t expected) {
     Require(DriverTestAccess::BatchCap() == expected, "batch cap: the cap is " + std::to_string(DriverTestAccess::BatchCap()) + ", expected " + std::to_string(expected));
     std::shared_ptr<AgcDriver::VulkanDevice> device = OpenVulkanTestDevice();
@@ -388,6 +409,7 @@ int RunCap(std::uint64_t expected) {
     {
         GuestBlock block;
         for (const bool packets : {false, true}) CheckCap(*device, block, expected, packets);
+        if (expected != 0 && expected < DrawPipeline::Depth()) CheckEndOfQueuedDraws(*device, CompileSpin(*device, block.Data(), 1u), expected);
     }
     device.reset();
     DriverTestAccess::Stop();
