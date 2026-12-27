@@ -216,13 +216,21 @@ void CheckFilesystemErrorTwoPaths() {
     Require(SceV2Selector == 2, "filesystem::_Xfilesystem_error with two paths throws a std::system_error");
     Require(caughtType == "NSt10filesystem16filesystem_errorE", "filesystem::_Xfilesystem_error with two paths throws a filesystem_error");
 
-    bool rejected = false;
-    try {
-        sceLibcInternalPending4_123_nid_no_patch("copy_file", &paths[0], nullptr, {0, 17, _ZSt16generic_categoryv_nid_postfix()});
-    } catch (const std::invalid_argument&) {
-        rejected = true;
-    }
-    Require(rejected, "filesystem::_Xfilesystem_error with a null second path throws std::invalid_argument");
+    const auto faults = [&](const char* message, const GuestLocale::String* first, const GuestLocale::String* second, LibcException::ErrorCode code) {
+        try {
+            sceLibcInternalPending4_123_nid_no_patch(message, first, second, code);
+        } catch (const std::runtime_error& error) {
+            const char* text = error.what();
+            constexpr const char* name = "sceLibcInternalPending4_123_nid_no_patch";
+            return std::strncmp(text, name, std::strlen(name)) == 0 && std::strstr(text, "faults on") != nullptr;
+        }
+        return false;
+    };
+    const LibcException::ErrorCode code{0, 17, _ZSt16generic_categoryv_nid_postfix()};
+    Require(faults(nullptr, &paths[0], &paths[1], code), "filesystem::_Xfilesystem_error with a null message faults like libc");
+    Require(faults("copy_file", nullptr, &paths[1], code), "filesystem::_Xfilesystem_error with a null first path faults like libc");
+    Require(faults("copy_file", &paths[0], nullptr, code), "filesystem::_Xfilesystem_error with a null second path faults like libc");
+    Require(faults("copy_file", &paths[0], &paths[1], {0, 17, nullptr}), "filesystem::_Xfilesystem_error with a null error category faults like libc");
 }
 
 void CheckOverflow() {

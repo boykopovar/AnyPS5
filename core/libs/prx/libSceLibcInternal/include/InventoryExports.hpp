@@ -14,8 +14,6 @@ struct ErrorCode;
 
 extern "C" {
 
-int APS5_VABI _ZNKSt22_System_error_category23default_error_conditionEi_nid_no_patch();
-int APS5_VABI _ZNKSt22_System_error_category7messageEi_nid_no_patch();
 void APS5_VABI _ZNSt12system_errorC2ESt10error_codePKc_nid_no_patch(LibcException::SystemErrorObject* self, LibcException::ErrorCode code, const char* message);
 void APS5_VABI _ZNSt13bad_exceptionD1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt13bad_exceptionD2Ev_nid_no_patch(void* self);
@@ -39,7 +37,6 @@ int APS5_VABI _ZNSt13basic_ostreamIwSt11char_traitsIwEE6sentryC2ERS2__nid_no_pat
 int APS5_VABI _ZNSt13basic_ostreamIwSt11char_traitsIwEE6sentryD2Ev_nid_no_patch();
 std::streamsize APS5_VABI _ZNSt15basic_streambufIcSt11char_traitsIcEE9showmanycEv_nid_no_patch(std::basic_streambuf<char>*);
 std::streamsize APS5_VABI _ZNSt15basic_streambufIwSt11char_traitsIwEE9showmanycEv_nid_no_patch(std::basic_streambuf<wchar_t>*);
-int APS5_VABI _ZNSt24_Iostream_error_categoryD1Ev_nid_no_patch();
 int APS5_VABI _ZNSt5ctypeIwED0Ev_nid_no_patch();
 void APS5_VABI _ZNSt6_WinitC1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt6_WinitC2Ev_nid_no_patch(void* self);
@@ -57,18 +54,9 @@ void APS5_VABI _ZNSt7codecvtIcc9_MbstatetED1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt7codecvtIwc9_MbstatetED1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt7collateIcED1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt7collateIcED2Ev_nid_no_patch(void* self);
-int APS5_VABI _ZNSt7collateIwE5_InitERKSt8_Locinfo_nid_no_patch();
-int APS5_VABI _ZNSt7collateIwEC1EPKcm_nid_no_patch();
-int APS5_VABI _ZNSt7collateIwEC1ERKSt8_Locinfom_nid_no_patch();
-int APS5_VABI _ZNSt7collateIwEC2EPKcm_nid_no_patch();
-int APS5_VABI _ZNSt7collateIwEC2ERKSt8_Locinfom_nid_no_patch();
-int APS5_VABI _ZNSt7collateIwEC2Em_nid_no_patch();
 void APS5_VABI _ZNSt7collateIwED0Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt7collateIwED1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt7collateIwED2Ev_nid_no_patch(void* self);
-int APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC1Em_nid_no_patch();
-int APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC2ERKSt8_Locinfom_nid_no_patch();
-int APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC2Em_nid_no_patch();
 void APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEED0Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEED1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEED2Ev_nid_no_patch(void* self);
@@ -81,19 +69,12 @@ void APS5_VABI _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED0Ev_
 void APS5_VABI _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED2Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE5_InitERKSt8_Locinfo_nid_no_patch(void* self, const void* locinfo);
-int APS5_VABI _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC1ERKSt8_Locinfom_nid_no_patch();
-int APS5_VABI _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC1Em_nid_no_patch();
-int APS5_VABI _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC2ERKSt8_Locinfom_nid_no_patch();
 void APS5_VABI _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEED0Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEED1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_no_patch(void* self, const void* info, std::size_t refs);
 void APS5_VABI _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEED0Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEED1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEED2Ev_nid_no_patch(void* self);
-int APS5_VABI _ZNSt8_Locinfo8_AddcatsEiPKc_nid_no_patch();
-int APS5_VABI _ZNSt8_LocinfoC1ERKSs_nid_no_patch();
-int APS5_VABI _ZNSt8_LocinfoC2ERKSs_nid_no_patch();
-int APS5_VABI _ZNSt8_LocinfoC2EiPKc_nid_no_patch();
 void APS5_VABI _ZNSt8ios_base4InitC1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt8ios_base4InitD1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt8ios_base4InitD2Ev_nid_postfix(void* self);
@@ -124,8 +105,6 @@ void APS5_VABI _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEED0Ev
 void APS5_VABI _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEED1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE5_TidyEv_nid_no_patch(void* self);
 void APS5_VABI _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED1Ev_nid_no_patch(void* self);
-int APS5_VABI _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_no_patch();
-int APS5_VABI _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_no_patch();
 int APS5_VABI _ZNSt9basic_iosIcSt11char_traitsIcEE4initEPSt15basic_streambufIcS1_Eb_nid_no_patch();
 int APS5_VABI _ZNSt9basic_iosIwSt11char_traitsIwEE4initEPSt15basic_streambufIwS1_Eb_nid_no_patch();
 void APS5_VABI _ZNSt9money_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE5_InitERKSt8_Locinfo_nid_no_patch(void* self, const void* locinfo);

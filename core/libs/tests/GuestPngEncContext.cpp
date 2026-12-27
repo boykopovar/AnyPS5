@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #ifdef _WIN32
@@ -75,15 +76,149 @@ public:
 #endif
     }
 
+    void ProtectPage(std::size_t index, bool readOnly) {
+        Require((index + 1) * pageSize <= alignedSize);
+        std::uint8_t* const page = base + index * pageSize;
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(page, pageSize, readOnly ? PAGE_READONLY : PAGE_READWRITE, &previous) != 0);
+#else
+        Require(mprotect(page, pageSize, readOnly ? PROT_READ : (PROT_READ | PROT_WRITE)) == 0);
+#endif
+    }
+
     std::uint8_t* Data() const { return base; }
     std::uint8_t* GuardStart() const { return base + alignedSize; }
     std::size_t Size() const { return alignedSize; }
+    std::size_t PageSize() const { return pageSize; }
 
 private:
     std::uint8_t* base = nullptr;
     std::size_t pageSize = 0;
     std::size_t alignedSize = 0;
 };
+
+struct CreateRollbackHookState {
+    GuardedMemory* handleMem = nullptr;
+    GuardedMemory* workMem = nullptr;
+    std::uintptr_t targetAddress = 0;
+    std::size_t protectPageIndex = 0;
+    std::size_t triggerOnCall = 0;
+    std::size_t hitCount = 0;
+    bool protectWorkPage = false;
+};
+
+static CreateRollbackHookState gCreateRollbackHook{};
+
+static void CreateRollbackWriteHook(std::uintptr_t address, std::size_t) {
+    errno = EACCES;
+    if (address != gCreateRollbackHook.targetAddress) return;
+    const std::size_t call = gCreateRollbackHook.hitCount++;
+    if (call != gCreateRollbackHook.triggerOnCall) return;
+    if (gCreateRollbackHook.protectWorkPage && gCreateRollbackHook.workMem) {
+        gCreateRollbackHook.workMem->ProtectPage(gCreateRollbackHook.protectPageIndex, true);
+    } else if (gCreateRollbackHook.handleMem) {
+        gCreateRollbackHook.handleMem->Protect(true);
+    }
+}
+
+static void CheckCreatePreservesLiveContext() {
+    constexpr int invalidAddr = static_cast<int>(0x80690101);
+    constexpr int invalidParam = static_cast<int>(0x80690103);
+    const PngEncCreateParam initial{sizeof(PngEncCreateParam), 0, 8u, 4u};
+    const PngEncCreateParam replacement{sizeof(PngEncCreateParam), 0, 16u, 2u};
+    const int replacementSize = scePngEncQueryMemorySize(&replacement);
+    Require(replacementSize > 0);
+
+    GuardedMemory handleMem(1);
+    void* overflowHandle = reinterpret_cast<void*>(std::uintptr_t{0x1234});
+    errno = EAGAIN;
+    Require(scePngEncCreate(&initial, reinterpret_cast<void*>(std::numeric_limits<std::uintptr_t>::max() - 8), static_cast<std::uint32_t>(replacementSize), &overflowHandle) == invalidAddr);
+    Require(errno == EAGAIN && overflowHandle == reinterpret_cast<void*>(std::uintptr_t{0x1234}));
+
+    {
+        GuardedMemory workMem(static_cast<std::size_t>(replacementSize) + 16);
+        std::memset(workMem.Data(), 0x5A, workMem.Size());
+        void* const handleSlot = handleMem.Data();
+        void* liveHandle = nullptr;
+        Require(scePngEncCreate(&initial, workMem.Data(), static_cast<std::uint32_t>(replacementSize), &liveHandle) == 0);
+        std::memcpy(handleSlot, &liveHandle, sizeof(liveHandle));
+        PngEncContextMirror expected{};
+        std::memcpy(&expected, liveHandle, sizeof(expected));
+
+        gCreateRollbackHook = CreateRollbackHookState{&handleMem, nullptr, reinterpret_cast<std::uintptr_t>(handleSlot), 0, 1, 0, false};
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(CreateRollbackWriteHook);
+        errno = EAGAIN;
+        Require(scePngEncCreate(&replacement, workMem.Data(), static_cast<std::uint32_t>(replacementSize), reinterpret_cast<void**>(handleSlot)) == invalidAddr);
+        Require(errno == EAGAIN);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
+        const std::size_t hits = gCreateRollbackHook.hitCount;
+        gCreateRollbackHook = {};
+        handleMem.Protect(false);
+        Require(hits == 2);
+
+        void* afterHandle = nullptr;
+        std::memcpy(&afterHandle, handleSlot, sizeof(afterHandle));
+        Require(afterHandle == liveHandle);
+        PngEncContextMirror actual{};
+        std::memcpy(&actual, liveHandle, sizeof(actual));
+        Require(actual.self == expected.self && actual.size == expected.size && actual.reserved == expected.reserved &&
+                actual.maxImageWidth == expected.maxImageWidth && actual.maxFilterNumber == expected.maxFilterNumber &&
+                actual.scratchSize == expected.scratchSize);
+
+        alignas(4) std::uint8_t pixels[16 * 4]{};
+        std::vector<std::uint8_t> png(4096, 0xCC);
+        PngEncEncodeParam encode{pixels, png.data(), sizeof(pixels), static_cast<std::uint32_t>(png.size()), 16, 1, 64, 0, 19, 8, 0, 0, 6};
+        Require(scePngEncEncode(liveHandle, &encode, nullptr) == invalidParam);
+        encode.image_width = 8;
+        encode.image_pitch = 32;
+        Require(scePngEncEncode(liveHandle, &encode, nullptr) > 0);
+        Require(scePngEncDelete(liveHandle) == 0);
+    }
+
+    {
+        GuardedMemory workMem(static_cast<std::size_t>(replacementSize) + 16384);
+        std::uint8_t* const ctxAddr = workMem.Data() + workMem.PageSize() - 16;
+        void* const handleSlot = handleMem.Data();
+        void* liveHandle = nullptr;
+        Require(scePngEncCreate(&initial, ctxAddr, static_cast<std::uint32_t>(replacementSize), &liveHandle) == 0);
+        std::memcpy(handleSlot, &liveHandle, sizeof(liveHandle));
+        PngEncContextMirror expected{};
+        std::memcpy(&expected, ctxAddr, sizeof(expected));
+        expected.size = 0xCAFEBABEu;
+        expected.reserved = 0x12345678u;
+        std::memcpy(ctxAddr, &expected, sizeof(expected));
+
+        gCreateRollbackHook = CreateRollbackHookState{nullptr, &workMem, reinterpret_cast<std::uintptr_t>(ctxAddr), 1, 1, 0, true};
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(CreateRollbackWriteHook);
+        errno = EAGAIN;
+        Require(scePngEncCreate(&replacement, ctxAddr, static_cast<std::uint32_t>(replacementSize), reinterpret_cast<void**>(handleSlot)) == invalidAddr);
+        Require(errno == EAGAIN);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
+        const std::size_t hits = gCreateRollbackHook.hitCount;
+        gCreateRollbackHook = {};
+        workMem.ProtectPage(1, false);
+        Require(hits == 3);
+
+        void* afterHandle = nullptr;
+        std::memcpy(&afterHandle, handleSlot, sizeof(afterHandle));
+        Require(afterHandle == liveHandle);
+        PngEncContextMirror actual{};
+        std::memcpy(&actual, ctxAddr, sizeof(actual));
+        Require(actual.self == expected.self && actual.size == expected.size && actual.reserved == expected.reserved &&
+                actual.maxImageWidth == expected.maxImageWidth && actual.maxFilterNumber == expected.maxFilterNumber &&
+                actual.scratchSize == expected.scratchSize);
+
+        alignas(4) std::uint8_t pixels[16 * 4]{};
+        std::vector<std::uint8_t> png(4096, 0xCC);
+        PngEncEncodeParam encode{pixels, png.data(), sizeof(pixels), static_cast<std::uint32_t>(png.size()), 16, 1, 64, 0, 19, 8, 0, 0, 6};
+        Require(scePngEncEncode(liveHandle, &encode, nullptr) == invalidParam);
+        encode.image_width = 8;
+        encode.image_pitch = 32;
+        Require(scePngEncEncode(liveHandle, &encode, nullptr) > 0);
+        Require(scePngEncDelete(liveHandle) == 0);
+    }
+}
 
 int main() {
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrno);
@@ -217,8 +352,10 @@ int main() {
 
     errno = EAGAIN;
     Require(scePngEncCreate(reinterpret_cast<const PngEncCreateParam*>(smallMem.GuardStart() - 4), workMem.Data(), static_cast<std::uint32_t>(workMem.Size()), &guardHandle) == invalidAddr && errno == EAGAIN);
+    std::memset(workMem.GuardStart() - 16, 0x5A, 16);
     errno = EAGAIN;
     Require(scePngEncCreate(&validCreate, workMem.GuardStart() - 16, static_cast<std::uint32_t>(workMem.Size()), &guardHandle) == invalidAddr && errno == EAGAIN);
+    Require(std::all_of(workMem.GuardStart() - 16, workMem.GuardStart(), [](std::uint8_t b) { return b == 0x5A; }));
     workMem.Protect(true);
     errno = EAGAIN;
     Require(scePngEncCreate(&validCreate, workMem.Data(), static_cast<std::uint32_t>(workMem.Size()), &guardHandle) == invalidAddr && errno == EAGAIN);
@@ -394,6 +531,8 @@ int main() {
     Require(scePngEncDelete(smallHandle) == 0);
     Require(errno == EAGAIN);
     CheckWorkCanaries();
+
+    CheckCreatePreservesLiveContext();
 
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);

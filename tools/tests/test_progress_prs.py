@@ -119,6 +119,56 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertEqual(excluded, {})
         self.assertEqual(progress_prs.measure(self.root, combined), baseline)
 
+    def test_measure_restores_scan_root_after_success_and_removes_worktree(self):
+        sentinel = Path("original-scan-root")
+        previous = progress_prs.progress.PRX
+        progress_prs.progress.PRX = sentinel
+        observed = []
+        original_git = progress_prs.git
+
+        def collect():
+            observed.append(progress_prs.progress.PRX)
+            return {"done": 1, "total": 2, "percent": 50.0}
+
+        try:
+            with patch.object(progress_prs.progress, "collect_libraries", side_effect=collect), \
+                    patch.object(progress_prs, "git", wraps=original_git) as git_call:
+                result = progress_prs.measure(self.root, self.base)
+            self.assertEqual(result, {"done": 1, "total": 2, "percent": 50.0})
+            self.assertEqual(progress_prs.progress.PRX, sentinel)
+            self.assertEqual(len(observed), 1)
+            self.assertNotEqual(observed[0], sentinel)
+            remove_call = next(call for call in git_call.call_args_list if call.args[1] == "worktree"
+                               and call.args[2] == "remove")
+            self.assertFalse(Path(remove_call.args[4]).exists())
+        finally:
+            progress_prs.progress.PRX = previous
+
+    def test_measure_restores_scan_root_after_collector_failure_and_removes_worktree(self):
+        sentinel = Path("original-scan-root")
+        previous = progress_prs.progress.PRX
+        progress_prs.progress.PRX = sentinel
+        observed = []
+        original_git = progress_prs.git
+
+        def fail_collect():
+            observed.append(progress_prs.progress.PRX)
+            raise RuntimeError("collector failed")
+
+        try:
+            with patch.object(progress_prs.progress, "collect_libraries", side_effect=fail_collect), \
+                    patch.object(progress_prs, "git", wraps=original_git) as git_call, \
+                    self.assertRaisesRegex(RuntimeError, "collector failed"):
+                progress_prs.measure(self.root, self.base)
+            self.assertEqual(progress_prs.progress.PRX, sentinel)
+            self.assertEqual(len(observed), 1)
+            self.assertNotEqual(observed[0], sentinel)
+            remove_call = next(call for call in git_call.call_args_list if call.args[1] == "worktree"
+                               and call.args[2] == "remove")
+            self.assertFalse(Path(remove_call.args[4]).exists())
+        finally:
+            progress_prs.progress.PRX = previous
+
     def test_estimate_scans_many_libraries_in_parallel(self):
         for name in ("libSceOther", "libSceThird"):
             path = self.root / "core/libs/prx" / name / "Export.cpp"
@@ -136,6 +186,29 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertEqual((result["baseline"]["done"], result["baseline"]["total"]), (0, 4))
         self.assertEqual((result["potential"]["done"], result["potential"]["total"]), (1, 4))
         self.assertEqual(result["pull_requests"], {"open": 1, "included": 1, "excluded": 0})
+        self.assertNotIn("pull_request_details", result)
+
+    def test_estimate_explains_each_pr_and_directly_excluded_dependencies(self):
+        first = self.branch(1, {"first": "1"})
+        conflict = self.branch(2, {"first": "2"})
+        dependent = self.branch(3, {"second": "3"}, parent=conflict["sha"])
+        dependent["depends"] = {2}
+        independent = self.branch(4, {"second": "4"})
+        pulls = {1: first, 2: conflict, 3: dependent, 4: independent}
+        with patch.object(progress_prs, "collect_open_prs", return_value=(pulls, self.base)):
+            result = progress_prs.estimate("fixture/repo", self.root, explain=True)
+        self.assertEqual(result["pull_requests"], {"open": 4, "included": 2, "excluded": 2})
+        self.assertEqual(result["excluded_reasons"], {"conflict": 1, "dependency_excluded": 1})
+        self.assertEqual(result["pull_request_details"], [
+            {"number": 1, "head_sha": first["sha"], "included": True, "reason": None,
+             "excluded_dependencies": []},
+            {"number": 2, "head_sha": conflict["sha"], "included": False, "reason": "conflict",
+             "excluded_dependencies": []},
+            {"number": 3, "head_sha": dependent["sha"], "included": False,
+             "reason": "dependency_excluded", "excluded_dependencies": [2]},
+            {"number": 4, "head_sha": independent["sha"], "included": True, "reason": None,
+             "excluded_dependencies": []},
+        ])
 
     def test_identical_implementation_is_only_counted_once(self):
         first = self.branch(1, {"first": "1"})
@@ -292,6 +365,14 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         estimate.assert_called_once_with("boykopovar/AnyPS5", self.root, "main")
 
+    def test_cli_explain_argument_enables_per_pr_details(self):
+        output = Path(self.temp.name) / "out.json"
+        with patch.object(progress_prs, "estimate", return_value={"available": True}) as estimate:
+            rc = progress_prs.main(["--repo", "fixture/repo", "--root", str(self.root), "--output", str(output),
+                                    "--explain"])
+        self.assertEqual(rc, 0)
+        estimate.assert_called_once_with("fixture/repo", self.root, "main", explain=True)
+
     def test_unavailable_estimate_keeps_failure_reason(self):
         with patch.object(progress_prs, "collect_open_prs", side_effect=RuntimeError("API unavailable")):
             result = progress_prs.estimate("boykopovar/AnyPS5", self.root)
@@ -340,6 +421,37 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
 class DependencyProbeFailureTests(unittest.TestCase):
+    def test_shared_closed_dependency_is_checked_once_per_ordering_call(self):
+        pulls = {1: {"depends": {99}, "sha": "first"},
+                 2: {"depends": {99}, "sha": "second"}}
+        ancestry = []
+
+        def is_ancestor(root, ancestor, descendant):
+            ancestry.append((ancestor, descendant))
+            return ancestor == "merged"
+
+        with patch.object(progress_prs, "closed_dependency_status", return_value="merged") as status, \
+                patch.object(progress_prs, "is_ancestor", side_effect=is_ancestor):
+            first = progress_prs.dependency_order(pulls, Path("fixture"), "base", "fixture/repo")
+            self.assertEqual(first, ([1, 2], {}))
+            status.assert_called_once_with("fixture/repo", 99)
+            self.assertEqual(ancestry.count(("merged", "base")), 1)
+
+            second = progress_prs.dependency_order(pulls, Path("fixture"), "base", "fixture/repo")
+            self.assertEqual(second, ([1, 2], {}))
+            self.assertEqual(status.call_count, 2)
+            self.assertEqual(ancestry.count(("merged", "base")), 2)
+
+    def test_unresolved_shared_dependency_is_checked_once(self):
+        pulls = {1: {"depends": {99}, "sha": "first"},
+                 2: {"depends": {99}, "sha": "second"}}
+        with patch.object(progress_prs, "closed_dependency_status", return_value=None) as status, \
+                patch.object(progress_prs, "is_ancestor", return_value=False):
+            order, excluded = progress_prs.dependency_order(pulls, Path("fixture"), "base", "fixture/repo")
+        self.assertEqual(order, [])
+        self.assertEqual(excluded, {1: "unresolved_dependency", 2: "unresolved_dependency"})
+        status.assert_called_once_with("fixture/repo", 99)
+
     def test_dependency_order(self):
         requirements = {9: set(), 7: {8}, 8: {7}, 6: {7, 8}, 5: set(), 4: {3, 5}, 3: {5},
                         2: {1}, 1: {99}, 10: {10}, 11: {6, 10}}
@@ -437,6 +549,14 @@ class ClosedDependencyStatusTests(unittest.TestCase):
         with patch.object(progress_prs.subprocess, "run",
                           return_value=self.answer(stdout='{"merged_at": "2026-01-01T00:00:00Z"}')):
             with self.assertRaisesRegex(RuntimeError, "omitted the merge commit"):
+                progress_prs.closed_dependency_status("owner/repo", 7)
+
+    def test_malformed_response_shapes_and_merge_commits_name_dependency(self):
+        for response in ("[]", "null", "{}", '{"merged_at": "2026-01-01T00:00:00Z", '
+                         '"merge_commit_sha": 123}'):
+            with self.subTest(response=response), \
+                    patch.object(progress_prs.subprocess, "run", return_value=self.answer(stdout=response)), \
+                    self.assertRaisesRegex(RuntimeError, "dependency pull request #7"):
                 progress_prs.closed_dependency_status("owner/repo", 7)
 
 
