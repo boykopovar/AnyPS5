@@ -1726,6 +1726,7 @@ void frameSegment(
             const auto zeroExtendSource = [&](const std::uint8_t* code, const Insn& insn) -> std::optional<std::tuple<std::uint8_t, std::uint8_t, std::int64_t>> {
                 const auto& info = insn.Info;
                 if (!info.IsTwoByteOpcode || !info.HasModRm || (info.ModRmByte >> 6) != 3) return std::nullopt;
+                if (legacyPp(code, insn) == 1) return std::nullopt;
                 if (info.Opcode != 0xb6 && info.Opcode != 0xb7) return std::nullopt;
                 if (info.Opcode == 0xb6 && info.RexPrefix == 0 && (info.ModRmByte & 7) >= 4) return std::nullopt;
                 return std::tuple{regRegister(info), rmRegister(info), info.Opcode == 0xb6 ? std::int64_t{1} : std::int64_t{2}};
@@ -1792,10 +1793,17 @@ void frameSegment(
                 }
                 if (!count) {
                     if (const auto moved = registerMove(j, true); moved && indices.contains(moved->first)) {
+                        const auto found = minCompareWidth.find(moved->first);
+                        const auto width = found != minCompareWidth.end() ? std::optional<std::int64_t>{found->second} : std::nullopt;
+                        indices.erase(moved->first);
+                        if (found != minCompareWidth.end()) minCompareWidth.erase(found);
                         indices.insert(moved->second);
-                        if (const auto found = minCompareWidth.find(moved->first); found != minCompareWidth.end()) minCompareWidth[moved->second] = found->second;
+                        if (width) minCompareWidth[moved->second] = *width;
                     } else if (const auto extended = zeroExtendSource(code, insn); extended && indices.contains(std::get<0>(*extended))) {
+                        const auto dst = std::get<0>(*extended);
                         const auto src = std::get<1>(*extended);
+                        indices.erase(dst);
+                        minCompareWidth.erase(dst);
                         indices.insert(src);
                         minCompareWidth[src] = std::get<2>(*extended);
                     }
@@ -2015,6 +2023,7 @@ void frameSegment(
                 const auto zeroExtendSource = [&](const std::uint8_t* code, const Insn& insn) -> std::optional<std::tuple<std::uint8_t, std::uint8_t, std::int64_t>> {
                     const auto& info = insn.Info;
                     if (!info.IsTwoByteOpcode || !info.HasModRm || (info.ModRmByte >> 6) != 3) return std::nullopt;
+                    if (legacyPp(code, insn) == 1) return std::nullopt;
                     if (info.Opcode != 0xb6 && info.Opcode != 0xb7) return std::nullopt;
                     if (info.Opcode == 0xb6 && info.RexPrefix == 0 && (info.ModRmByte & 7) >= 4) return std::nullopt;
                     return std::tuple{regRegister(info), rmRegister(info), info.Opcode == 0xb6 ? std::int64_t{1} : std::int64_t{2}};
@@ -2028,7 +2037,7 @@ void frameSegment(
                         const auto& info = body[j - 1].Info;
                         if (info.FlowKind == ControlFlowKind::Sequential) continue;
                         const bool above = info.FlowKind == ControlFlowKind::ConditionalBranch && (info.IsTwoByteOpcode ? (info.Opcode == 0x87 || info.Opcode == 0x83) : (info.Opcode == 0x77 || info.Opcode == 0x73));
-                        if (!above || targetInside(body[j - 1].Offset + body[j - 1].Length - 1, body[k].Offset + 1)) break;
+                        if (!above || targets.contains(body[j - 1].Offset) || targetInside(body[j - 1].Offset + body[j - 1].Length - 1, body[k].Offset + 1)) break;
                         const auto compared = comparedWithImmediate(at(j - 2), body[j - 2]);
                         if (!compared || compared->second >= 4096) break;
                         const auto& cmpInfo = body[j - 2].Info;
@@ -2384,7 +2393,7 @@ void frameSegment(
                         for (const auto& [begin, end] : spare) {
                             if (end < low + kJumpBytes || begin > from + 127) continue;
                             for (auto candidate = std::max(begin, low); candidate + kJumpBytes <= end && candidate <= from + 127 && !slot; ++candidate)
-                                if (!overlapsExisting(candidate, candidate + kJumpBytes) && !targets.contains(candidate) && !targetInside(candidate, candidate + kJumpBytes) && !caseInside(candidate, candidate + kJumpBytes) && std::none_of(claimed.begin(), claimed.end(), [&](const auto& range) { return candidate < range.second && range.first < candidate + kJumpBytes; }))
+                                if (!overlapsExisting(candidate, candidate + kJumpBytes) && !targets.contains(candidate) && !targetInside(candidate, candidate + kJumpBytes) && !caseInside(candidate, candidate + kJumpBytes) && entries.lower_bound(candidate) == entries.lower_bound(candidate + kJumpBytes) && std::none_of(claimed.begin(), claimed.end(), [&](const auto& range) { return candidate < range.second && range.first < candidate + kJumpBytes; }))
                                     slot = candidate;
                             if (slot) break;
                         }

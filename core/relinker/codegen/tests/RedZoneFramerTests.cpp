@@ -2605,6 +2605,81 @@ void refusesNarrowCompareBoundForFullIndex() {
                 "a guard bounded a full-width index with an 8-bit compare");
 }
 
+void refusesBoundFromOverwrittenIndexRegister() {
+    std::vector<std::uint8_t> code{
+        0x4c, 0x89, 0x44, 0x24, 0xe0, 0x83, 0xfe, 0x01, 0x77, 0x1d, 0x89, 0xd6, 0x48, 0x8d, 0x0d, 0x5d,
+        0x00, 0x00, 0x00, 0x48, 0x63, 0x04, 0xb1, 0x48, 0x01, 0xc8, 0xff, 0xe0, 0x89, 0x37, 0x89, 0x77,
+        0x04, 0x48, 0x8b, 0x44, 0x24, 0xe0, 0xc3, 0xc3,
+    };
+    code.resize(0x70, 0xcc);
+    append(code, {0xac, 0xff, 0xff, 0xff, 0xac, 0xff, 0xff, 0xff, 0xae, 0xff, 0xff, 0xff, 0xb1, 0xff, 0xff, 0xff});
+    auto input = image({code});
+    const auto begin = input.functions.front().Begin;
+    input.functions = {{begin, begin + 40}};
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, {}, &guards);
+    const auto caseAddr = begin + 0x1e;
+    for (const auto& site : sites)
+        require(site.Address > caseAddr || site.Address + site.Length <= caseAddr,
+                "a guard bounded a switch using a register overwritten by mov idx, src");
+}
+
+void refusesBoundWhenBranchTargetsConditionalJump() {
+    std::vector<std::uint8_t> code{
+        0x4c, 0x89, 0x44, 0x24, 0xe0, 0x45, 0x85, 0xc9, 0x74, 0x06, 0x41, 0x83, 0xf9, 0x01, 0xeb, 0x05,
+        0x89, 0xd0, 0x83, 0xf8, 0x01, 0x77, 0x1e, 0x83, 0xe0, 0x03, 0x48, 0x8d, 0x0d, 0x5f, 0x00, 0x00,
+        0x00, 0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0, 0x89, 0x37, 0x89, 0x77, 0x04, 0x48,
+        0x8b, 0x44, 0x24, 0xe0, 0xc3, 0xc3,
+    };
+    code.resize(0x80, 0xcc);
+    append(code, {0xaa, 0xff, 0xff, 0xff, 0xaa, 0xff, 0xff, 0xff, 0xac, 0xff, 0xff, 0xff, 0xaf, 0xff, 0xff, 0xff});
+    auto input = image({code});
+    const auto begin = input.functions.front().Begin;
+    input.functions = {{begin, begin + 54}};
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, {}, &guards);
+    const auto caseAddr = begin + 0x2c;
+    for (const auto& site : sites)
+        require(site.Address > caseAddr || site.Address + site.Length <= caseAddr,
+                "a guard trusted a conditional jump that another branch targets directly");
+}
+
+void refusesSixteenBitMovzxAsFullZeroExtension() {
+    const std::vector<std::uint8_t> code{
+        0x48, 0x89, 0x74, 0x24, 0xe0,
+        0x3c, 0x01,
+        0x77, 0x19,
+        0x66, 0x0f, 0xb6, 0xc0,
+        0x48, 0x8d, 0x0d, 0x14, 0x00, 0x00, 0x00,
+        0x48, 0x63, 0x04, 0x81,
+        0x48, 0x01, 0xc8,
+        0xff, 0xe0,
+        0x89, 0x32,
+        0x89, 0x72, 0x04,
+        0x48, 0x8b, 0x44, 0x24, 0xe0,
+        0xc3,
+        0xf5, 0xff, 0xff, 0xff,
+        0xf5, 0xff, 0xff, 0xff,
+        0xf7, 0xff, 0xff, 0xff,
+        0xfa, 0xff, 0xff, 0xff,
+    };
+    auto input = image({code});
+    const auto begin = input.functions.front().Begin;
+    input.functions = {{begin, begin + 40}};
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, {}, &guards);
+    const auto caseAddr = begin + 31;
+    for (const auto& site : sites)
+        require(site.Address > caseAddr || site.Address + site.Length <= caseAddr,
+                "a guard treated 16-bit movzx ax, al as a full-register zero extension");
+}
+
 int main() {
     try {
         framesRedZoneLeaf();
@@ -2736,6 +2811,9 @@ int main() {
         refusesSpillBoundWhenNarrowedByMovzxBeforeCompare();
         refusesSpillBoundOnSixteenBitReload();
         refusesNarrowCompareBoundForFullIndex();
+        refusesBoundFromOverwrittenIndexRegister();
+        refusesBoundWhenBranchTargetsConditionalJump();
+        refusesSixteenBitMovzxAsFullZeroExtension();
         std::cout << "red-zone framer tests passed\n";
         return 0;
     } catch (const std::exception& error) {
