@@ -74,6 +74,7 @@ inline constexpr std::uint32_t FmaskFormatBase = 58048u;
 inline constexpr std::uint32_t VolumeGatherBase = 58176u;
 inline constexpr std::uint32_t GatherImageShapeBase = 58432u;
 inline constexpr std::uint32_t StorageReadBase = 58560u;
+inline constexpr std::uint32_t VolumeFilterBase = 59008u;
 inline constexpr std::uint32_t HalfBorderUnnormalizedBase = 59968u;
 inline constexpr std::uint32_t UnnormalizedScaledBase = 60096u;
 inline constexpr std::uint32_t PointRoundCoordBase = 58752u;
@@ -86,6 +87,8 @@ inline constexpr std::uint32_t PointRoundCoordFixedLevel = 1u << 27u;
 inline constexpr std::uint32_t PointRoundCoordGuestBiasBeyond = 1u << 28u;
 inline constexpr std::uint32_t ScaleUnnormalizedBase = 58880u;
 inline constexpr std::uint32_t GatherBorderBase = 59328u;
+inline constexpr std::uint32_t PackedGatherClampBase = 60224u;
+inline constexpr std::uint32_t PackedGatherClampToEdge = 0x92u;
 
 inline constexpr std::uint32_t DescriptorIndex(std::uint32_t binding, std::uint32_t element) {
     return DescriptorIndexBase + binding * DescriptorIndexStride + element;

@@ -52,12 +52,15 @@
 
 extern "C" {
 static int publish_transactions(const std::vector<const MountSlot*>& mounts);
+static SaveDataEvent backup_mount(std::uint32_t type, const MountSlot& mounted);
+static void post_event(const SaveDataEvent& event);
 }
 
 static constexpr char SAVE_DIR[] = "_sd";
 static constexpr char TRANSACTION_DIR[] = "_sd_transaction";
 static constexpr char PUBLICATION_DIR[] = "_sd_transaction/publication";
 static constexpr char PUBLICATION_LOCK[] = "_sd_transaction/publication.lock";
+static constexpr char WORKING_COPIES_LOCK[] = "_sd_transaction/working.lock";
 
 static std::atomic<std::int32_t> g_transaction_counter{1};
 static std::atomic<int> g_initializations{0};
@@ -73,6 +76,7 @@ static std::mutex g_state_mutex;
 static std::deque<SaveDataEvent> g_events;
 constexpr std::uint32_t SAVE_DATA_EVENT_TYPE_UMOUNT_BACKUP = 1;
 constexpr std::uint32_t SAVE_DATA_EVENT_TYPE_BACKUP = 2;
+constexpr std::uint32_t SAVE_DATA_EVENT_TYPE_COMMIT_BACKUP = 4;
 constexpr std::uint32_t SAVE_DATA_EVENT_TYPE_CONVERT = 5;
 
 namespace {
@@ -604,7 +608,7 @@ extern "C" {
 int APS5_VABI sceSaveDataCommit(const SaveDataCommitParam* param) {
     SaveDataCommitParam local{};
     if (param != nullptr && !readGuest(param, local)) return SAVE_DATA_ERROR_PARAMETER;
-    if (local.commit_mode != 0) NotImplemented_nid_no_patch(__func__);
+    if ((local.commit_mode & ~SAVE_DATA_COMMIT_MODE_BACKUP) != 0) NotImplemented_nid_no_patch(__func__);
     std::lock_guard lock(g_slots_mutex);
     std::vector<const MountSlot*> mounts;
     for (const auto& slot : g_slots) {
@@ -613,6 +617,9 @@ int APS5_VABI sceSaveDataCommit(const SaveDataCommitParam* param) {
     const int rc = publish_transactions(mounts);
     for (auto& slot : g_slots) {
         if (!slot.transaction_dir.empty() && slot.resource == local.resource) slot.committed = rc == SAVE_DATA_OK;
+    }
+    if (rc == SAVE_DATA_OK && (local.commit_mode & SAVE_DATA_COMMIT_MODE_BACKUP) != 0) {
+        for (const auto* mounted : mounts) post_event(backup_mount(SAVE_DATA_EVENT_TYPE_COMMIT_BACKUP, *mounted));
     }
     SAVEDATA_TRACE("commit resource=%d mode=0x%x mounts=%zu -> 0x%08x", local.resource, local.commit_mode, mounts.size(), static_cast<unsigned>(rc));
     return rc;
@@ -828,14 +835,55 @@ private:
 #endif
 };
 
+static void remove_abandoned_working_copies() try {
+    std::error_code error;
+    std::filesystem::directory_iterator entry(TRANSACTION_DIR, error);
+    for (; !error && entry != std::filesystem::directory_iterator{}; entry.increment(error)) {
+        const auto name = entry->path().filename().native();
+        if (!std::ranges::all_of(name, [](auto digit) { return digit >= '0' && digit <= '9'; })) continue;
+        const auto status = entry->symlink_status(error);
+        if (error) return;
+        if (is_link(entry->path(), status) || !std::filesystem::is_directory(status)) continue;
+        std::error_code ignored;
+        RemoveTree(entry->path(), ignored);
+    }
+} catch (const std::exception&) {
+}
+
+static bool hold_working_copies() {
+#ifdef _WIN32
+    const HANDLE lease = CreateFileW(std::filesystem::path(WORKING_COPIES_LOCK).c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (lease == INVALID_HANDLE_VALUE) return false;
+    OVERLAPPED range{};
+    if (LockFileEx(lease, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &range)) {
+        remove_abandoned_working_copies();
+        UnlockFileEx(lease, 0, 1, 0, &range);
+    }
+    if (LockFileEx(lease, 0, 0, 1, 0, &range)) return true;
+    CloseHandle(lease);
+    return false;
+#else
+    const int lease = ::open(WORKING_COPIES_LOCK, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (lease < 0) return false;
+    if (::flock(lease, LOCK_EX | LOCK_NB) == 0) remove_abandoned_working_copies();
+    while (::flock(lease, LOCK_SH) != 0) {
+        if (errno == EINTR) continue;
+        ::close(lease);
+        return false;
+    }
+    return true;
+#endif
+}
+
 struct TransactionDirectory {
     std::string path;
 
     TransactionDirectory() {
         static std::uint64_t next = 0;
         ensure_transaction_directory();
+        static const std::string copy = std::string(TRANSACTION_DIR) + (hold_working_copies() ? "/" : "/unlocked-");
         do {
-            path = std::string(TRANSACTION_DIR) + "/" + std::to_string(++next);
+            path = copy + std::to_string(++next);
         } while (!std::filesystem::create_directory(path));
     }
 
@@ -2262,6 +2310,31 @@ int APS5_VABI sceSaveDataTransferringMount(const SaveDataTransferringMount* moun
     return rc;
 }
 
+static SaveDataEvent backup_mount(std::uint32_t type, const MountSlot& mounted) {
+    SaveDataEvent event{};
+    event.type = type;
+    event.error_code = SAVE_DATA_OK;
+    event.user_id = mounted.user_id;
+    const AppTitleId title = GetAppTitleId_nid_postfix();
+    const std::string dirName = std::filesystem::path(mounted.real_path).filename().string();
+    std::memcpy(event.title_id.data, title.value, strnlen(title.value, sizeof(event.title_id.data) - 1));
+    std::memcpy(event.dir_name.data, dirName.data(), std::min(dirName.size(), sizeof(event.dir_name.data) - 1));
+    try {
+        backupSave(dirName);
+    } catch (const std::exception&) {
+        event.error_code = SAVE_DATA_ERROR_INTERNAL;
+    }
+    return event;
+}
+
+static void post_event(const SaveDataEvent& event) {
+    {
+        std::lock_guard lock(g_state_mutex);
+        g_events.push_back(event);
+    }
+    DeliverEvent(event);
+}
+
 static int unmountMountPoint(const SaveDataMountPoint* mount_point, std::string* tracePoint, bool backup, bool invalidate = false) {
     SaveDataMountPoint localPoint{};
     if (!copy_mount_point(mount_point, &localPoint)) {
@@ -2269,10 +2342,6 @@ static int unmountMountPoint(const SaveDataMountPoint* mount_point, std::string*
     }
     if (tracePoint != nullptr) *tracePoint = localPoint.data;
     SaveDataEvent event{};
-    if (backup) {
-        event.type = SAVE_DATA_EVENT_TYPE_UMOUNT_BACKUP;
-        event.error_code = SAVE_DATA_OK;
-    }
     {
         std::lock_guard lock(g_slots_mutex);
         const int slot = find_slot_by_mount_point(localPoint.data);
@@ -2295,26 +2364,9 @@ static int unmountMountPoint(const SaveDataMountPoint* mount_point, std::string*
         }
         RemovePathAlias_nid_no_patch(mounted.mount_point.c_str());
         g_slots[slot] = MountSlot{};
-        if (backup) {
-            const AppTitleId title = GetAppTitleId_nid_postfix();
-            const std::string dirName = std::filesystem::path(mounted.real_path).filename().string();
-            event.user_id = mounted.user_id;
-            std::memcpy(event.title_id.data, title.value, strnlen(title.value, sizeof(event.title_id.data) - 1));
-            std::memcpy(event.dir_name.data, dirName.data(), std::min(dirName.size(), sizeof(event.dir_name.data) - 1));
-            try {
-                backupSave(dirName);
-            } catch (const std::exception&) {
-                event.error_code = SAVE_DATA_ERROR_INTERNAL;
-            }
-        }
+        if (backup) event = backup_mount(SAVE_DATA_EVENT_TYPE_UMOUNT_BACKUP, mounted);
     }
-    if (backup) {
-        {
-            std::lock_guard lock(g_state_mutex);
-            g_events.push_back(event);
-        }
-        DeliverEvent(event);
-    }
+    if (backup) post_event(event);
     return SAVE_DATA_OK;
 }
 

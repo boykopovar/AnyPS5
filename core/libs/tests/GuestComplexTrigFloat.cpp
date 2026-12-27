@@ -24,6 +24,14 @@ bool Near(__complex__ float value, float real, float imaginary) {
     return std::fabs(__real__ value - real) < tolerance && std::fabs(__imag__ value - imaginary) < tolerance;
 }
 
+bool Close(float value, float expected) {
+    return std::fabs(value - expected) <= std::fabs(expected) * 1e-6f;
+}
+
+bool CloseParts(__complex__ float value, float real, float imaginary) {
+    return Close(__real__ value, real) && Close(__imag__ value, imaginary);
+}
+
 }
 
 int main() {
@@ -119,5 +127,39 @@ int main() {
     const __complex__ float negative = Make(-0.5f, -0.75f);
     Require(Near(casinhf_nid_postfix(negative), -0.60633500f, -0.68220397f));
     Require(Near(catanhf_nid_postfix(negative), -0.31042828f, -0.72322067f));
+    const float infinity = std::numeric_limits<float>::infinity();
+    const auto coshLarge = ccoshf_nid_postfix(Make(-100.0f, 0.0f));
+    Require(__real__ coshLarge == infinity && __imag__ coshLarge == 0.0f && std::signbit(__imag__ coshLarge));
+    const auto sinhLarge = csinhf_nid_postfix(Make(100.0f, 0.0f));
+    Require(__real__ sinhLarge == infinity && __imag__ sinhLarge == 0.0f && !std::signbit(__imag__ sinhLarge));
+    const auto expLarge = cexpf_nid_postfix(Make(100.0f, 0.0f));
+    Require(__real__ expLarge == infinity && __imag__ expLarge == 0.0f && !std::signbit(__imag__ expLarge));
+    const auto cosLarge = ccosf_nid_postfix(Make(0.0f, 100.0f));
+    Require(__real__ cosLarge == infinity && __imag__ cosLarge == 0.0f && std::signbit(__imag__ cosLarge));
+    const auto sinLarge = csinf_nid_postfix(Make(0.0f, 100.0f));
+    Require(__real__ sinLarge == 0.0f && __imag__ sinLarge == infinity);
+    const float scaledImaginary = 0x1p-100f;
+    const auto coshScaled = ccoshf_nid_postfix(Make(-100.0f, scaledImaginary));
+    Require(__real__ coshScaled == infinity && Close(__imag__ coshScaled, -0x1.3494aap+43f));
+    const auto sinhScaled = csinhf_nid_postfix(Make(-100.0f, scaledImaginary));
+    Require(__real__ sinhScaled == -infinity && Close(__imag__ sinhScaled, 0x1.3494aap+43f));
+    const auto expScaled = cexpf_nid_postfix(Make(100.0f, scaledImaginary));
+    Require(__real__ expScaled == infinity && Close(__imag__ expScaled, 0x1.3494aap+44f));
+    const auto coshFiniteReal = ccoshf_nid_postfix(Make(90.0f, 1.5703125f));
+    Require(Close(__real__ coshFiniteReal, 0x1.c6e074p+117f) && __imag__ coshFiniteReal == infinity);
+    const auto expFiniteReal = cexpf_nid_postfix(Make(90.0f, 1.5703125f));
+    Require(Close(__real__ expFiniteReal, 0x1.c6e074p+118f) && __imag__ expFiniteReal == infinity);
+    const auto expInfinities = cexpf_nid_postfix(Make(-infinity, infinity));
+    Require(__real__ expInfinities == 0.0f && __imag__ expInfinities == 0.0f);
+    const auto sinhInfinities = csinhf_nid_postfix(Make(infinity, infinity));
+    Require(std::isinf(__real__ sinhInfinities) && std::isnan(__imag__ sinhInfinities));
+    Require(CloseParts(cacosf_nid_postfix(Make(232.75f, -0x1p-18f)), 0x1.19933ap-26f, 0x1.8928acp+2f));
+    Require(CloseParts(cacosf_nid_postfix(Make(1.0f, -0x1p-76f)), 0x1p-38f, 0x1p-38f));
+    Require(CloseParts(cacosf_nid_postfix(Make(maximum, -maximum)), 0x1.921fb6p-1f, 0x1.670cdcp+6f));
+    Require(CloseParts(cacoshf_nid_postfix(Make(0.5f, 0x1p-120f)), 0x1.279a74p-120f, 0x1.0c1524p+0f));
+    Require(CloseParts(cacoshf_nid_postfix(Make(0.5f, -0.0f)), 0.0f, -0x1.0c1524p+0f));
+    Require(CloseParts(casinhf_nid_postfix(Make(-0x1p-11f, -0x1p-76f)), -0x1.fffffep-12f, -0x1.fffffcp-77f));
+    Require(CloseParts(casinhf_nid_postfix(Make(-0x1p+122f, -maximum)), -0x1.65aa18p+6f, -0x1.8e1fcap+0f));
+    Require(CloseParts(casinf_nid_postfix(Make(1.0f, 0x1p-96f)), 0x1.921fb6p+0f, 0x1p-48f));
     return 0;
 }
