@@ -37,6 +37,7 @@ FETCH_REFS = 100
 PR_PAGE_SIZE = 100
 MAX_PR_PAGES = 1000
 PR_PAGE_JOBS = 8
+DIFF_PAIRS = 100
 BASE_REF = "refs/pr/base"
 LOCAL_AUTHOR = object()
 PROGRESS_EVERY = 100
@@ -951,13 +952,18 @@ def related(branches, executor, use_cache):
 
     found = list(executor.map(base_of, others.values()))
     pairs = [(base, pr["ref"]) for pr, (base, _) in zip(others.values(), found) if base is not None]
-    changes = iter(diff_many(pairs, "--name-status", "--no-renames", "-z"))
-    patches = iter(diff_many(pairs, "-p", "--find-renames", "-l1000", "-U0", "--no-color", "--", *EXPORT_PATHS))
-    prefetched = [(base, next(changes), next(patches)) if base is not None else (None, None, None) for base, _ in found]
+
+    def diff_chunk(chunk):
+        return zip(diff_many(chunk, "--name-status", "--no-renames", "-z"),
+                   diff_many(chunk, "-p", "--find-renames", "-l1000", "-U0", "--no-color", "--", *EXPORT_PATHS))
+
+    chunks = [pairs[start:start + DIFF_PAIRS] for start in range(0, len(pairs), DIFF_PAIRS)]
+    diffs = iter([diff for part in executor.map(diff_chunk, chunks) for diff in part])
+    prefetched = [(base, *next(diffs)) if base is not None else (None, None, None) for base, _ in found]
 
     def inspect(item):
-        (number, pr), diffs, (_, bases) = item
-        return probe(dict(pr, _number=number), prefetched=diffs), bases
+        (number, pr), known, (_, bases) = item
+        return probe(dict(pr, _number=number), prefetched=known), bases
 
     probes = executor.map(inspect, zip(others.items(), prefetched, found))
     for index, ((n, pr), (result, bases)) in enumerate(zip(others.items(), probes), 1):
