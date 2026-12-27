@@ -406,6 +406,11 @@ void WebProcess::AnswerOpenQuestions() {
     error.Throw();
 }
 
+void PageLoader::Link::Show(Load load) {
+    if (document && document->content.document) Dom::LeavePage(*document->content.document);
+    document = std::move(load);
+}
+
 PageLoader::PageLoader(Page& page, std::shared_ptr<WebProcess> process)
     : page(page), pageLoadState(page), process(std::move(process)), isAttachedToProcess(this->process->running), link(std::make_shared<Link>(Link{&page, nullptr})) {
     this->process->pages.push_back(&page);
@@ -499,7 +504,7 @@ void PageLoader::Close() {
         if (link->page) link->page->loader->isWebPageClosed = true;
         DispatchOnMainRunLoop([link] {
             DispatchOnMainRunLoop([link] {
-                link->document = nullptr;
+                link->Show(nullptr);
                 if (!link->page) return;
                 link->page->loader->policyLoad = nullptr;
                 link->page->loader->provisionalLoad = nullptr;
@@ -737,7 +742,7 @@ void PageLoader::resetStateAfterProcessExited() {
     page.inspector->page = nullptr;
     policyLoad = nullptr;
     provisionalLoad = nullptr;
-    link->document = nullptr;
+    link->Show(nullptr);
     FirstError error;
     error.Keep([this] { endQuestions(); });
     pageLoadState.Reset();
@@ -994,7 +999,7 @@ void PageLoader::webPageLoadSubstituteData(const Load& load) {
     }
     RequireEncoding(*load, "NKWebKit page load");
     provisionalLoad = nullptr;
-    link->document = load;
+    link->Show(load);
     if (load->usesNetwork && load->source.bytes.empty()) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     post([load](PageLoader& loader) { loader.didCommitLoad(load); });
     const bool tellsTitleWhileParsing = ProgramWebKitVersion() == WebKitVersion::V610;

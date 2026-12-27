@@ -802,6 +802,10 @@ const LoadedPage* LoadedPageOf(const Document& document) {
     return page ? &*page : nullptr;
 }
 
+void LeavePage(Document& document) {
+    static_cast<DocumentStorage&>(RequireDocument(document)).environment.page->mimeType = String();
+}
+
 UnsupportedState& UnsupportedStateOf(Document& document) {
     return static_cast<DocumentStorage&>(RequireDocument(document)).unsupportedState;
 }

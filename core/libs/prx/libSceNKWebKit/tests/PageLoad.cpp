@@ -1492,24 +1492,65 @@ void TestDocumentsAProgramCanFind() {
     }
     RunUntilIdle();
     Require(AllDocuments().empty());
+
+    const auto typeOf = [&](const NKWebKit::Dom::Ref<NKWebKit::Dom::Document>& document) { return textOf(_ZNK7WebCore8Document11contentTypeEv(document.Get())); };
+    NKWebKit::Dom::Ref<NKWebKit::Dom::Document> last;
+    {
+        Scene scene("the content type of a document that the page no longer shows");
+        const auto load = [&] {
+            const auto before = AllDocuments();
+            LoadBytes(scene, "hello", "text/plain", nullptr);
+            auto after = AllDocuments();
+            std::erase_if(after, [&](const auto* document) { return std::find(before.begin(), before.end(), document) != before.end(); });
+            Require(after.size() == 1);
+            const NKWebKit::Dom::Ref<NKWebKit::Dom::Document> loading(after.front());
+            scene.Turn();
+            return loading;
+        };
+        const auto first = load();
+        Require(typeOf(first) == "text/plain");
+        const auto second = load();
+        Require(typeOf(first) == "text/html" && typeOf(second) == "text/plain");
+        WKPageTerminate(scene.page);
+        Require(typeOf(second) == "text/html");
+        last = load();
+        Require(typeOf(last) == "text/plain");
+    }
+    RunUntilIdle();
+    Require(typeOf(last) == "text/html");
+
+    const auto encodingOf = [&](const char* defaultEncoding) {
+        Scene scene("the encoding that a document gets by default");
+        WKPreferencesSetDefaultTextEncodingName(WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page)), Text(defaultEncoding).Get());
+        LoadBytes(scene, "x", "text/plain", nullptr);
+        scene.Turn();
+        for (auto* document : AllDocuments()) if (document != last.Get()) return textOf(_ZNK7WebCore8Document28characterSetWithUTF8FallbackEv(document));
+        return std::string();
+    };
+    Require(encodingOf("utf-8") == "UTF-8" && encodingOf("latin1") == "windows-1252");
 }
 
 void TestOriginOfALocalPage() {
-    const auto originAfter = [](void (APS5_VABI* set)(const void*, bool), bool value) {
+    using Change = void (*)(const void* preferences, bool isOn);
+    const auto originAfter = [](Change change) {
         Scene scene("the origin of a local page");
         const void* preferences = WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page));
-        if (set) set(preferences, value);
+        if (change) change(preferences, true);
         scene.Load("x", "file:///app0/x.html");
         scene.Turn();
-        if (set) set(preferences, !value);
-        const auto& origin = NKWebKit::Dom::SecurityOriginOf(*AllDocuments().front());
-        return NKWebKit::EncodeUtf8(NKWebKit::Dom::UnitsOf(_ZNK7WebCore14SecurityOrigin8toStringEv(&origin).impl));
+        if (change) change(preferences, false);
+        const auto& object = NKWebKit::Dom::SecurityOriginOf(*AllDocuments().front());
+        const auto& origin = reinterpret_cast<const NKWebKit::WebCoreAbi::SecurityOrigin613&>(object);
+        return NKWebKit::EncodeUtf8(NKWebKit::Dom::UnitsOf(_ZNK7WebCore14SecurityOrigin8toStringEv(&object).impl)) + (origin.universalAccess ? " universal" : "")
+            + (origin.enforcesFilePathSeparation ? " separate" : "") + (origin.needsStorageAccessFromFileURLsQuirk ? " quirk " : " ") + std::to_string(static_cast<int>(origin.storageBlockingPolicy));
     };
     const ProgramOf program(0x06000000);
-    Require(originAfter(nullptr, false) == "null");
-    Require(originAfter(&WKPreferencesSetFileAccessFromFileURLsAllowed, true) == "file://");
-    Require(originAfter(&WKPreferencesSetUniversalAccessFromFileURLsAllowed, true) == "file://");
-    Require(originAfter(&WKPreferencesSetWebSecurityEnabled, false) == "file://");
+    Require(originAfter(nullptr) == "null separate quirk 0");
+    Require(originAfter([](const void* preferences, bool isOn) { WKPreferencesSetFileAccessFromFileURLsAllowed(preferences, isOn); }) == "file:// quirk 0");
+    Require(originAfter([](const void* preferences, bool isOn) { WKPreferencesSetUniversalAccessFromFileURLsAllowed(preferences, isOn); }) == "file:// universal quirk 0");
+    Require(originAfter([](const void* preferences, bool isOn) { WKPreferencesSetWebSecurityEnabled(preferences, !isOn); }) == "file:// universal quirk 0");
+    Require(originAfter([](const void* preferences, bool isOn) { WKPreferencesSetNeedsStorageAccessFromFileURLsQuirk(preferences, !isOn); }) == "null separate 0");
+    Require(originAfter([](const void* preferences, bool isOn) { WKPreferencesSetStorageBlockingPolicy(preferences, isOn ? kWKBlockAllStorage : kWKBlockThirdPartyStorage); }) == "null separate quirk 2");
 }
 
 void TestContentsOfPlainText() {

@@ -167,6 +167,8 @@ private:
     struct Link {
         Page* page;
         Load document;
+
+        void Show(Load load);
     };
 
     struct Question {

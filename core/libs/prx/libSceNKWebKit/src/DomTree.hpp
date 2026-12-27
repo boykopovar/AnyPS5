@@ -113,6 +113,7 @@ Document& RequireDocument(Document& document);
 const Document& RequireDocument(const Document& document);
 const ParserEnvironment& ParserEnvironmentOf(const Document& document);
 const LoadedPage* LoadedPageOf(const Document& document);
+void LeavePage(Document& document);
 UnsupportedState& UnsupportedStateOf(Document& document);
 const UnsupportedState& UnsupportedStateOf(const Document& document);
 bool IsHtmlDocument(const Document& document);

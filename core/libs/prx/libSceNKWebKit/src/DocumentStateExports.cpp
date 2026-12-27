@@ -198,7 +198,7 @@ ExceptionOrVoid APS5_VABI _ZN7WebCore8Document13setXMLVersionERKN3WTF6StringE(Do
 String APS5_VABI _ZNK7WebCore8Document11contentTypeEv(const Document* self) {
     const Document& document = CheckedDocument(self, __func__);
     if (document.overriddenMIMEType.impl) return document.overriddenMIMEType;
-    if (const Dom::LoadedPage* page = Dom::LoadedPageOf(document)) return page->mimeType;
+    if (const Dom::LoadedPage* page = Dom::LoadedPageOf(document); page && page->mimeType.impl) return page->mimeType;
     RequireNoFrame(document, "WebCore::DocumentLoader::currentContentType");
     String mimeType = SuggestedMimeType(document);
     return mimeType.impl ? mimeType : WtfAbi::MakeString(u"application/xml");
