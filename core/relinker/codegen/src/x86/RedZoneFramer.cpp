@@ -1033,12 +1033,10 @@ void frameSegment(
     for (const auto& [begin, end] : owners) entries.insert(begin);
     const auto addTarget = [&](const std::size_t at, const DecodedInstructionInfo& info) {
         if (!info.HasBranchTarget || info.HasRipRelativeDisp) return;
-        if (info.FlowKind == ControlFlowKind::Call) {
-            const auto callee = static_cast<std::int64_t>(at + info.Length) + info.BranchDisp;
-            if (callee >= 0 && static_cast<std::size_t>(callee) < seg.size()) entries.insert(static_cast<std::size_t>(callee));
-        }
         const auto target = static_cast<std::int64_t>(at + info.Length) + info.BranchDisp;
-        if (target < 0 || static_cast<std::size_t>(target) >= seg.size() || !inFunction(static_cast<std::size_t>(target))) return;
+        if (target < 0 || static_cast<std::size_t>(target) >= seg.size()) return;
+        entries.insert(static_cast<std::size_t>(target));
+        if (!inFunction(static_cast<std::size_t>(target))) return;
         const auto into = owner(static_cast<std::size_t>(target));
         const bool call = info.FlowKind == ControlFlowKind::Call;
         if (call && into == static_cast<std::size_t>(target)) return;
@@ -1069,7 +1067,7 @@ void frameSegment(
                 if (!info.HasBranchTarget || info.HasRipRelativeDisp) continue;
                 const auto target = static_cast<std::int64_t>(other.MappedAddress + at) + info.BranchDisp - static_cast<std::int64_t>(ph.MappedAddress);
                 if (target < 0 || static_cast<std::size_t>(target) >= seg.size()) continue;
-                if (info.FlowKind == ControlFlowKind::Call) entries.insert(static_cast<std::size_t>(target));
+                entries.insert(static_cast<std::size_t>(target));
                 if (!inFunction(static_cast<std::size_t>(target))) continue;
                 const bool entry = owner(static_cast<std::size_t>(target)) == static_cast<std::size_t>(target);
                 if (info.FlowKind == ControlFlowKind::Call && entry) continue;
@@ -1717,6 +1715,7 @@ void frameSegment(
             const auto registerMove = [&](const std::size_t j, const bool narrow) -> std::optional<std::pair<std::uint8_t, std::uint8_t>> {
                 const auto& info = body[j].Info;
                 if (!info.HasModRm || (info.ModRmByte >> 6) != 3 || ((info.RexPrefix & 8) == 0 && !narrow)) return std::nullopt;
+                if (legacyPp(at(j), body[j]) == 1) return std::nullopt;
                 if (legacyOneByte(at(j), body[j], 0x89)) return std::pair{rmRegister(info), regRegister(info)};
                 if (legacyOneByte(at(j), body[j], 0x8b)) return std::pair{regRegister(info), rmRegister(info)};
                 if (narrow && info.IsTwoByteOpcode && (info.Opcode == 0xb6 || info.Opcode == 0xb7) && legacyPp(at(j), body[j]) == 0 && (info.RexPrefix != 0 || (info.ModRmByte & 7) < 4)) return std::pair{regRegister(info), rmRegister(info)};
@@ -1747,7 +1746,7 @@ void frameSegment(
                 if (info.FlowKind == ControlFlowKind::ConditionalBranch) {
                     const bool above = info.IsTwoByteOpcode ? (info.Opcode == 0x87 || info.Opcode == 0x83) : (info.Opcode == 0x77 || info.Opcode == 0x73);
                     if (!base || !above || j == 0) return std::nullopt;
-                    if (targetInside(insn.Offset + insn.Length - 1, body[k].Offset + 1)) return std::nullopt;
+                    if (targets.contains(insn.Offset) || targetInside(insn.Offset + insn.Length - 1, body[k].Offset + 1)) return std::nullopt;
                     auto compared = comparedWithImmediate(at(j - 1), body[j - 1]);
                     if (compared && !indices.contains(compared->first) && j >= 2)
                         if (const auto moved = registerMove(j - 2, true); moved && indices.contains(moved->first) && moved->second == compared->first) {
@@ -1768,17 +1767,48 @@ void frameSegment(
                     const bool alias = moved && indices.contains(moved->first);
                     const bool extAlias = extended && indices.contains(std::get<0>(*extended));
                     if (!alias && !extAlias && std::any_of(indices.begin(), indices.end(), [&](const std::uint8_t index) { return namesRegister(code, insn, index); })) return std::nullopt;
+                    if (!info.HasModRm) {
+                        const auto op = info.Opcode;
+                        const bool benign = !info.IsTwoByteOpcode && ((op >= 0x50 && op <= 0x57) || op == 0x68 || op == 0x6a || (op == 0x90 && (info.RexPrefix & 1) == 0) || op == 0xa8 || op == 0xa9 || op == 0x3c || op == 0x3d || op == 0x24 || op == 0x25);
+                        const bool popReg = !info.IsTwoByteOpcode && op >= 0x58 && op <= 0x5f;
+                        const bool movImm = !info.IsTwoByteOpcode && op >= 0xb0 && op <= 0xbf;
+                        if (popReg || movImm) {
+                            const auto dst = static_cast<std::uint8_t>((op & 7) | ((info.RexPrefix & 1) << 3));
+                            if (indices.contains(dst) || (!table && dst == *base)) return std::nullopt;
+                            if (movImm && op <= 0xb7 && info.RexPrefix == 0 && (op & 7) >= 4) {
+                                const auto low = static_cast<std::uint8_t>((op & 7) - 4);
+                                if (indices.contains(low) || (!table && low == *base)) return std::nullopt;
+                            }
+                            continue;
+                        }
+                        if (!benign) return std::nullopt;
+                        continue;
+                    }
                 }
-                if (!info.HasModRm) continue;
+                if (!info.HasModRm) {
+                    if (!base) {
+                        const auto op = info.Opcode;
+                        const bool benign = !info.IsTwoByteOpcode && ((op >= 0x50 && op <= 0x57) || op == 0x68 || op == 0x6a || (op == 0x90 && (info.RexPrefix & 1) == 0) || op == 0xa8 || op == 0xa9 || op == 0x3c || op == 0x3d || op == 0x24 || op == 0x25);
+                        if (!benign) return std::nullopt;
+                    }
+                    continue;
+                }
                 if (added.empty()) {
                     if (wide && mod == 3 && (legacyOneByte(code, insn, 0x01) || legacyOneByte(code, insn, 0x03))) {
                         const bool toRm = legacyOneByte(code, insn, 0x01);
                         if ((toRm ? rmRegister(info) : regRegister(info)) == target) added.insert(toRm ? regRegister(info) : rmRegister(info));
+                    } else if (namesRegister(code, insn, target)) {
+                        return std::nullopt;
                     }
                     continue;
                 }
                 if (!base) {
-                    if (const auto moved = registerMove(j, false); moved && added.contains(moved->first)) { added.insert(moved->second); continue; }
+                    if (const auto moved = registerMove(j, false); moved && added.contains(moved->first)) {
+                        if (moved->first == target) return std::nullopt;
+                        added.erase(moved->first);
+                        added.insert(moved->second);
+                        continue;
+                    }
                     if (wide && legacyOneByte(code, insn, 0x63) && (info.ModRmByte & 7) == 4 && (mod == 0 || (mod == 1 && code[info.ModRmOffset + 2] == 0))) {
                         const auto sib = code[info.ModRmOffset + 1];
                         const auto sibBase = static_cast<std::uint8_t>((sib & 7) | ((info.RexPrefix & 1) << 3));
@@ -1788,6 +1818,8 @@ void frameSegment(
                         if (!((dst == target && added.contains(sibBase)) || (sibBase == target && added.contains(dst)))) return std::nullopt;
                         base = sibBase;
                         indices.insert(sibIndex);
+                    } else if (namesRegister(code, insn, target) || std::any_of(added.begin(), added.end(), [&](const std::uint8_t r) { return namesRegister(code, insn, r); })) {
+                        return std::nullopt;
                     }
                     continue;
                 }
@@ -1809,7 +1841,7 @@ void frameSegment(
                     }
                 }
                 if (!table && wide && mod == 0 && (info.ModRmByte & 7) == 5 && legacyOneByte(code, insn, 0x8d) && regRegister(info) == *base) {
-                    if (targetInside(insn.Offset + insn.Length - 1, body[k].Offset + 1)) return std::nullopt;
+                    if (targets.contains(insn.Offset) || targetInside(insn.Offset + insn.Length - 1, body[k].Offset + 1)) return std::nullopt;
                     std::int32_t displacement = 0;
                     std::memcpy(&displacement, code + info.ModRmOffset + 1, sizeof(displacement));
                     table = ph.MappedAddress + insn.Offset + insn.Length + static_cast<std::int64_t>(displacement);
