@@ -2597,6 +2597,43 @@ class SavedSmokeComparisonTests(unittest.TestCase):
         self.assertIn("Nouveau cinéma | PPSA00002 | Candidate | - | warm | crashed 1 | 0/1", result.stdout)
         self.assertNotIn("Mixed outcomes within cache groups:", result.stdout)
 
+    def test_candidate_cancellation_without_a_finished_title_is_visible_without_fps(self):
+        baseline = {"titles": {"PPSA00001": {"name": "Game", "runs": [
+            {"cache": "cold", "outcome": "rendering", "fps": 24.0},
+        ]}}}
+        candidate = {"titles": {}, "cancelled": {"title": "PPSA00001", "name": "Game", "run": 1}}
+        result = self.compare(baseline, candidate, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        title = json.loads(result.stdout)["titles"]["PPSA00001"]
+        self.assertEqual(title["baseline"]["groups"]["cold"]["fps"]["median"], 24.0)
+        self.assertEqual(title["candidate"], {"version": None, "groups": {}, "cancelled": {"run": 1}})
+        text = self.compare(baseline, candidate).stdout
+        self.assertIn("Game | PPSA00001 | Candidate | - | - | not recorded | - | - | - | run 1", text)
+
+    def test_cancellation_on_both_sides_before_preparation_keeps_the_title_visible(self):
+        baseline = {"titles": {}, "cancelled": {"title": "PPSA00001", "name": "Game", "run": None}}
+        candidate = {"titles": {}, "cancelled": {"title": "PPSA00001", "name": "Game", "run": None}}
+        result = self.compare(baseline, candidate, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        title = json.loads(result.stdout)["titles"]["PPSA00001"]
+        self.assertEqual(title["baseline"]["cancelled"], {"run": None})
+        self.assertEqual(title["candidate"]["cancelled"], {"run": None})
+        text = self.compare(baseline, candidate).stdout
+        self.assertIn("Game | PPSA00001 | Baseline | - | - | not recorded | - | - | - | preparation", text)
+        self.assertIn("Game | PPSA00001 | Candidate | - | - | not recorded | - | - | - | preparation", text)
+
+    def test_cancellation_after_a_finished_cold_trial_preserves_its_sample(self):
+        summary = {"titles": {"PPSA00001": {"name": "Game", "runs": [
+            {"cache": "cold", "outcome": "rendering", "fps": 24.0},
+        ]}}, "cancelled": {"title": "PPSA00001", "name": "Game", "run": 2}}
+        result = self.compare(summary, summary, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        title = json.loads(result.stdout)["titles"]["PPSA00001"]
+        self.assertEqual(title["candidate"]["groups"]["cold"]["fps"]["median"], 24.0)
+        self.assertEqual(title["candidate"]["cancelled"], {"run": 2})
+        text = self.compare(summary, summary).stdout
+        self.assertIn("Game | PPSA00001 | Candidate | - | cold | rendering 1 | 1/1 | 24.0 | 24.0 to 24.0 | run 2", text)
+
     def test_performance_capture_is_rejected_as_a_smoke_summary(self):
         result = self.compare({"titles": {}}, {"format": "anyps5-performance-capture/1", "titles": {}}, "--json")
         self.assertEqual(result.returncode, 2)
