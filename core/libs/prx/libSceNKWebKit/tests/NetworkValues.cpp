@@ -404,6 +404,8 @@ void TestSetters(const ResponseOffsets& offsets) {
     Require(!_ZNK7WebCore16ResourceResponse25platformSuggestedFilenameEv(self).impl);
     UpdateCommonHeader_nid_no_patch(HeadersAt(memory, 80), HTTPHeaderName::ContentDisposition, Text("attachment; filename=\"a b.txt\""), false);
     Require(Equals(_ZNK7WebCore16ResourceResponse25platformSuggestedFilenameEv(self).impl, "a b.txt"));
+    UpdateCommonHeader_nid_no_patch(HeadersAt(memory, 80), HTTPHeaderName::ContentDisposition, Text("attachment; filename=\xc3\xa9"), false);
+    Require(Equals(_ZNK7WebCore16ResourceResponse25platformSuggestedFilenameEv(self).impl, offsets.sdk == Sdk900 ? "\xe9" : "\xc3\xa9"));
     Require(memory.IsUntouchedFrom(offsets.size));
     _ZN7WebCore16ResourceResponseD1Ev(self);
 }
