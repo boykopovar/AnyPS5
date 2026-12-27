@@ -178,6 +178,8 @@ struct DeviceBarriers {
     std::uint32_t workgroup = 0;
     std::uint32_t otherScope = 0;
     std::uint32_t otherSemantics = 0;
+    std::uint32_t guestWritesBeforeWorkgroup = 0;
+    std::uint32_t guestWritesAfterWorkgroup = 0;
 };
 
 DeviceBarriers deviceBarriers(std::span<const std::uint32_t> code, bool workgroupSemantics, std::span<const std::uint32_t> userData, ShaderRecompiler::ShaderStage stage = ShaderRecompiler::ShaderStage::Compute) {
@@ -185,8 +187,23 @@ DeviceBarriers deviceBarriers(std::span<const std::uint32_t> code, bool workgrou
     const auto& words = result.spirv.Words();
     const auto constants = constantsOf(words);
     DeviceBarriers barriers;
+    std::uint32_t voidType = 0;
+    std::uint32_t functionWrites = 0;
+    bool workgroupSeen = false;
     for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
-        if (static_cast<spv::Op>(words[at] & 0xffffu) != spv::OpMemoryBarrier) continue;
+        const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
+        if (op == spv::OpTypeVoid) voidType = words[at + 1];
+        if (op == spv::OpFunction) {
+            functionWrites = 0;
+            workgroupSeen = false;
+        }
+        const bool alignedStore = op == spv::OpStore && (words[at] >> 16u) > 3u && (words[at + 3] & spv::MemoryAccessAlignedMask) != 0;
+        const bool voidCall = op == spv::OpFunctionCall && words[at + 1] == voidType;
+        if (alignedStore || voidCall) {
+            if (workgroupSeen) ++barriers.guestWritesAfterWorkgroup;
+            else ++functionWrites;
+        }
+        if (op != spv::OpMemoryBarrier) continue;
         const auto scope = constants.find(words[at + 1]);
         const auto semantics = constants.find(words[at + 2]);
         require(scope != constants.end() && semantics != constants.end(), "device barrier operands are not 32-bit constants");
@@ -195,8 +212,12 @@ DeviceBarriers deviceBarriers(std::span<const std::uint32_t> code, bool workgrou
             continue;
         }
         if (semantics->second == (spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsUniformMemoryMask)) ++barriers.uniform;
-        else if (semantics->second == (spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask)) ++barriers.workgroup;
-        else ++barriers.otherSemantics;
+        else if (semantics->second == (spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask)) {
+            ++barriers.workgroup;
+            barriers.guestWritesBeforeWorkgroup += functionWrites;
+            functionWrites = 0;
+            workgroupSeen = true;
+        } else ++barriers.otherSemantics;
     }
     return barriers;
 }
@@ -224,30 +245,30 @@ void verifyAddressStoreBarriers() {
         const char* name;
         std::uint32_t instruction;
         std::uint32_t operands;
-        bool routesToLds;
+        std::uint32_t ldsBarriers;
     };
     const std::array<Store, 8> stores{{
-        {"global_store_byte", 0xdc608000u, 0x00040401u, false},
-        {"global_store_dword", 0xdc708000u, 0x00040401u, false},
-        {"global_store_dwordx2", 0xdc748000u, 0x00040401u, false},
-        {"flat_store_dword", 0xdc700000u, 0x007d0406u, true},
-        {"flat_store_dwordx2", 0xdc740000u, 0x007d0406u, true},
-        {"buffer_store_dword over the whole window", 0xe0701000u, 0x80020401u, false},
-        {"buffer_store_dwordx4 over the whole window", 0xe0781000u, 0x80020401u, false},
-        {"buffer_store_format_x over the whole window", 0xe0101000u, 0x80020401u, false},
+        {"global_store_byte", 0xdc608000u, 0x00040401u, 0u},
+        {"global_store_dword", 0xdc708000u, 0x00040401u, 0u},
+        {"global_store_dwordx2", 0xdc748000u, 0x00040401u, 0u},
+        {"flat_store_dword", 0xdc700000u, 0x007d0406u, 4u},
+        {"flat_store_dwordx2", 0xdc740000u, 0x007d0406u, 8u},
+        {"buffer_store_dword over the whole window", 0xe0701000u, 0x80020401u, 0u},
+        {"buffer_store_dwordx4 over the whole window", 0xe0781000u, 0x80020401u, 0u},
+        {"buffer_store_format_x over the whole window", 0xe0101000u, 0x80020401u, 0u},
     }};
     for (const auto& store : stores) {
         const std::array<std::uint32_t, 10> bound{0xbe8a03c1u, 0xbe8b03ffu, 0x31016facu, 0x34020082u, 0xe0301000u, 0x80000401u, 0xbf8c0000u, store.instruction, store.operands, 0xbf810000u};
         const auto none = deviceBarriers(bound, false, userData);
-        const auto ldsBarriers = store.routesToLds ? none.otherScope : 0u;
-        require(onlyWorkgroupBarriers(none, 0, ldsBarriers), std::string(store.name) + " emitted a memory barrier by default");
+        require(onlyWorkgroupBarriers(none, 0, store.ldsBarriers), std::string(store.name) + " emitted a memory barrier by default");
         const auto workgroup = deviceBarriers(bound, true, userData);
-        require(onlyWorkgroupBarriers(workgroup, 1, ldsBarriers), std::string(store.name) + " with workgroup-memory barrier flag did not emit exactly one WorkgroupMemory barrier");
+        require(onlyWorkgroupBarriers(workgroup, 1, store.ldsBarriers), std::string(store.name) + " with workgroup-memory barrier flag did not emit exactly one WorkgroupMemory barrier");
+        require(workgroup.guestWritesBeforeWorkgroup != 0 && workgroup.guestWritesAfterWorkgroup == 0, std::string(store.name) + " did not emit its memory barrier after its last guest write");
         const auto pixel = deviceBarriers(bound, true, userData, ShaderRecompiler::ShaderStage::Fragment);
         require(onlyWorkgroupBarriers(pixel, 0, 0), std::string(store.name) + " emitted a memory barrier in a pixel shader");
         const std::array<std::uint32_t, 7> unbound{0xbe8a03c1u, 0xbe8b03ffu, 0x31016facu, 0x34020082u, store.instruction, store.operands, 0xbf810000u};
         const auto alone = deviceBarriers(unbound, true, userData);
-        require(onlyWorkgroupBarriers(alone, 0, ldsBarriers), std::string(store.name) + " emitted a memory barrier in a program without bound buffers");
+        require(onlyWorkgroupBarriers(alone, 0, store.ldsBarriers), std::string(store.name) + " emitted a memory barrier in a program without bound buffers");
     }
 }
 
