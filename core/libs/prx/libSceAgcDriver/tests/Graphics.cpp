@@ -2798,14 +2798,22 @@ void ReversedComponentOrderBlendTests() {
         twoTargets.context[0x8e] = 0xffu;
         twoTargets.context[0x8f] = 0xffu;
         twoTargets.context[0x1e1] = 0;
-        expectFailure([&] { DecodeState(twoTargets); }, "reversed component order through a second source color needs that target to be the shader's only color export");
+        expectFailure([&] { DecodeState(twoTargets); }, "reversed component order through a second source color needs that target to be the draw's only written color target");
+        auto oneWritten = twoTargets;
+        oneWritten.context[0x8e] = 0xfu;
+        const auto written = DecodeState(oneWritten);
+        Require(written.colors.size() == 1 && written.reversedBlend != 0u, "a reversed target beside an export that no target takes was not blended through a second source color");
+        ShaderRecompiler::ShaderPixelStageInfo exports{};
+        exports.targetOutputMode = {9u, 9u};
+        AgcDriver::Graphics::DropUnwrittenExports(written, exports);
+        Require(exports.targetOutputMode == std::array<std::uint8_t, 8>{9u}, "the export that no target takes was kept beside the second source color");
         twoTargets.context[0x1e0] = 0x40000101u;
         const auto two = DecodeState(twoTargets);
         Require(two.colors.size() == 2 && two.reversedBlend == 0u && two.blends.at(0).srcColorBlendFactor == VK_BLEND_FACTOR_ONE && two.blends.at(0).dstColorBlendFactor == VK_BLEND_FACTOR_ONE, "a reversed target blended by Vulkan alone was refused next to a second target");
         twoTargets.context[0x31c + 0xfu] |= swap << 11u;
         twoTargets.context[0x1e0] = 0x65010504u;
         twoTargets.context[0x1e1] = 0x40000101u;
-        expectFailure([&] { DecodeState(twoTargets); }, "reversed component order through a second source color needs that target to be the shader's only color export");
+        expectFailure([&] { DecodeState(twoTargets); }, "reversed component order through a second source color needs that target to be the draw's only written color target");
         auto alphaReader = twoTargets;
         alphaReader.context[0x31c + 0xfu] &= ~(3u << 11u);
         alphaReader.context[0x1e0] = 0x40000e0du;
@@ -11000,6 +11008,7 @@ struct ModuleShape {
     bool terminateInvocation = false;
     bool omitTerminateExtension = false;
     bool noPosition = false;
+    std::vector<ShaderRecompiler::PipelineSpecializationConstant> specialization;
 };
 
 void emit(std::vector<std::uint32_t>& out, spv::Op op, std::initializer_list<std::uint32_t> operands) {
@@ -11030,6 +11039,11 @@ std::vector<std::uint32_t> makeModule(const ModuleShape& shape) {
     emit(declarations, spv::OpTypeFloat, {floatType, 32});
     emit(declarations, spv::OpTypeVector, {vectorType, floatType, 4});
     emit(declarations, spv::OpTypeInt, {uintType, 32, 0});
+    for (const auto& constant : shape.specialization) {
+        const auto specialized = id();
+        emit(declarations, spv::OpSpecConstant, {uintType, specialized, constant.value});
+        emit(annotations, spv::OpDecorate, {specialized, spv::DecorationSpecId, constant.id});
+    }
     emit(declarations, spv::OpTypePointer, {outputPointer, spv::StorageClassOutput, vectorType});
     emit(declarations, spv::OpVariable, {outputPointer, output, spv::StorageClassOutput});
     if (shape.parameterOutput) {
@@ -15613,11 +15627,15 @@ void unorm4_4_4_4TargetTests() {
         offCentre.context.pixel->iteratesSamples = rasterizedState.perSampleShading;
         offCentre.context.pixel->sampleLocations = AgcDriver::Graphics::PixelSampleLocations(rasterizedState, *offCentre.context.pixel);
         Require(std::ranges::any_of(offCentre.context.pixel->sampleLocations, [](std::uint8_t location) { return location != 0u; }), "a 2-sample rasterizer's merge did not pass its off-centre sample locations");
-        offCentre.target.supportedCapabilities = capabilities;
+        const std::array<std::uint32_t, 4> noInterpolationFunctions{spv::CapabilityShader, spv::CapabilityFragmentShaderPixelInterlockEXT, spv::CapabilityStorageImageReadWithoutFormat, spv::CapabilityStorageImageMultisample};
+        offCentre.target.supportedCapabilities = noInterpolationFunctions;
         offCentre.target.fragmentShaderBarycentricEnabled = false;
         expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(offCentre)); }, "its centre-located barycentrics would follow the sample");
-        offCentre.target.fragmentShaderBarycentricEnabled = true;
-        static_cast<void>(ShaderRecompiler::Recompile(offCentre));
+        offCentre.target.supportedCapabilities = capabilities;
+        for (const bool barycentrics : {false, true}) {
+            offCentre.target.fragmentShaderBarycentricEnabled = barycentrics;
+            static_cast<void>(ShaderRecompiler::Recompile(offCentre));
+        }
         alignas(16) static std::array<std::uint32_t, 4> counted{};
         static const std::array<std::uint32_t, 4> counter{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(counted.data())), static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(counted.data()) >> 32u) & 0xffffu, 16u, 0x31016facu};
         constexpr std::array<std::uint32_t, 6> countingCode{0x7e000281u, 0xe0c80000u, 0x80000000u, 0xf800180fu, 0x07060504u, 0xbf810000u};
@@ -16324,6 +16342,51 @@ void validationTests() {
             clamped.resource.fields[3] |= 2u << 28u;
             const std::array selective{attribute, clamped};
             Require(!AgcDriver::Graphics::ZeroFetchVertex(selective).has_value(), "an attribute with out-of-bounds select 2 was taken to read zeros past its records");
+            using AgcDriver::Graphics::ZeroFetchAllZeroPadded;
+            auto zeroPadded = attribute;
+            zeroPadded.resource.fields[3] &= ~(3u << 28u);
+            auto livePastRecords = zeroPadded;
+            livePastRecords.resource.fields[3] |= 1u << 28u;
+            Require(ZeroFetchAllZeroPadded(std::array{zeroPadded, zeroPadded}), "OOB_SELECT 0 attributes were not treated as zero-padded");
+            Require(!ZeroFetchAllZeroPadded(std::array{zeroPadded, livePastRecords}), "an OOB_SELECT 1 attribute was taken as zero-padded");
+            auto zeroStrideLive = livePastRecords;
+            zeroStrideLive.resource.fields[1] &= ~(0x3fffu << 16u);
+            Require(!ZeroFetchAllZeroPadded(std::array{zeroPadded, zeroStrideLive}), "an OOB_SELECT 1 zero-stride attribute with records was taken as zero-padded");
+            auto zeroStrideSelect2 = zeroPadded;
+            zeroStrideSelect2.resource.fields[1] &= ~(0x3fffu << 16u);
+            zeroStrideSelect2.resource.fields[3] = (zeroStrideSelect2.resource.fields[3] & ~(3u << 28u)) | (2u << 28u);
+            Require(ZeroFetchAllZeroPadded(std::array{zeroPadded, zeroStrideSelect2}), "a zero-stride OOB_SELECT 2 attribute blocked the all-base clamp");
+            using AgcDriver::Graphics::ZeroFetchBaseRecord;
+            Require(ZeroFetchBaseRecord(9u, 0u, 10u) == 9u && ZeroFetchBaseRecord(9u, 3u, 6u) == 9u, "a base vertex past the zero record did not select the zero record");
+            Require(!ZeroFetchBaseRecord(9u, 0u, 8u).has_value() && !ZeroFetchBaseRecord(9u, 3u, 5u).has_value() && !ZeroFetchBaseRecord(0u, 0u, 10u).has_value() && !ZeroFetchBaseRecord(9u, 0u, 0xffffffffu).has_value(), "a reachable index or no zero record was treated as past every record");
+            using AgcDriver::Graphics::ZeroFetchClampFor;
+            const auto beyondZero = ZeroFetchClampFor(6776u, 0u, 456u, 137585888u);
+            Require(beyondZero && beyondZero->limit == 0u && beyondZero->vertexOffset == 6776u && beyondZero->baseRecord, "a base vertex past every record did not clamp to the zero record");
+            const auto clampedPast = ZeroFetchClampFor(100u, 150u, 200u, 0u);
+            Require(!clampedPast.has_value(), "a base vertex less than the slack past the zero record was clamped");
+            const auto smallBase = ZeroFetchClampFor(1u, 0u, 300u, 1000u);
+            Require(!smallBase.has_value(), "a small draw with a large base vertex was clamped without saving vertex bytes");
+            const auto pastSlack = ZeroFetchClampFor(100u, 150u, 0x10000u + 200u, 0u);
+            Require(pastSlack && pastSlack->limit == 0u && pastSlack->vertexOffset == 100u && pastSlack->baseRecord, "a base vertex far past the zero record did not clamp to the zero record");
+            using AgcDriver::Graphics::ZeroFetchBasePastSlack;
+            Require(ZeroFetchBasePastSlack(9u, 9u + 0x10000u, 0u) && !ZeroFetchBasePastSlack(9u, 8u + 0x10000u, 0u), "the zero-record slack boundary is wrong");
+            Require(!ZeroFetchBasePastSlack(1u, 300u, 1000u), "a small draw with a large base vertex passed the zero-record slack");
+            const auto allHigh = ZeroFetchClampFor(9u, 0xffffffffu, 0xffffffffu, 0u);
+            Require(allHigh && allHigh->limit == 0u && allHigh->vertexOffset == 9u && allHigh->baseRecord, "indices far past every record did not keep the zero record as their effective vertex");
+            const auto trimmedFetch = ZeroFetchClampFor(9u, 2u, 0x30000u, 0u);
+            Require(trimmedFetch && trimmedFetch->limit == 9u && trimmedFetch->vertexOffset == 0u && !trimmedFetch->baseRecord, "a large index past the zero record did not keep the existing clamp");
+            using AgcDriver::Graphics::VertexFetchAliasesTarget;
+            Require(!VertexFetchAliasesTarget(0x1000u, 0xa0u, 0x90u, true, true, 0x1090u, 0x10u), "a clamped strided per-vertex fetch was treated as aliasing the target");
+            Require(VertexFetchAliasesTarget(0x1000u, 0xa0u, 0x90u, false, true, 0x1090u, 0x10u), "an unclamped fetch over the color target was accepted");
+            Require(!VertexFetchAliasesTarget(0x1000u, 0xf0u, 0x90u, false, true, 0x1000u, 0x40u), "an unaffected fetch was checked before its firstByte");
+            Require(!VertexFetchAliasesTarget(0x1000u, 0xa0u, 0x90u, false, false, 0x1090u, 0x10u), "a fetch without a color target aliased it");
+            using AgcDriver::Graphics::IndexedVertexRangeFits;
+            Require(IndexedVertexRangeFits(0u, 456u, 137585888u) && IndexedVertexRangeFits(100u, 0x80000000u, 0x7fffffffu), "a vertex range within 32 bits was refused");
+            Require(!IndexedVertexRangeFits(100u, 0x80000001u, 0x7fffffffu), "an expanded draw whose original vertex range overflowed was admitted for the all-base clamp");
+            Require(!IndexedVertexRangeFits(0u, 1u, 0xffffffffu), "a negative base vertex range was admitted");
+            Require(!ZeroFetchClampFor(9u, 2u, 9u, 0u).has_value() && !ZeroFetchClampFor(std::nullopt, 0u, 0x30000u, 0u).has_value(), "a small index past the zero record or no zero record was clamped");
+            Require(!ZeroFetchClampFor(0u, 0u, 200u, 0u).has_value() && !ZeroFetchClampFor(0x80000000u, 0x80000000u, 0x80000000u, 0u).has_value(), "a zero or unreachable zero record clamped every index");
+            Require(!ZeroFetchClampFor(6776u, 0u, 456u, 137585888u, 0x10000u, false).has_value(), "an indirect draw whose base vertex puts every fetch past the zero record was clamped");
             std::array<std::uint32_t, 4> indices{0xffffffffu, 2u, 0x12345u, 0xffffffffu};
             const auto clampedTo = [](const auto& bounds, std::uint32_t lowest, std::uint32_t highest) { return bounds.has_value() && bounds->lowest == lowest && bounds->highest == highest; };
             Require(clampedTo(AgcDriver::Graphics::ClampDrawIndices(std::as_writable_bytes(std::span(indices)), 4, true, 9u), 2u, 9u) && indices == std::array<std::uint32_t, 4>{0xffffffffu, 2u, 9u, 0xffffffffu}, "clamping kept an index past the limit or moved a restart index");
@@ -16478,6 +16541,32 @@ void validationTests() {
         attribute.resource.fields = {0x1000, 12u << 16u, 3, 74u << 12u};
         expectFailure([&] { AgcDriver::Graphics::BuildVertexInputLayout(context, std::span(&attribute, 1)); }, "device does not support vertex format 106");
         expectFailure([&] { AgcDriver::Graphics::VertexReadBytes(attribute, VK_FORMAT_R32G32B32A32_SFLOAT); }, "is not a form of");
+    }
+    {
+        // Position export reads v0..v3; the second shader first copies the vertex index from v5 into v0.
+        alignas(256) static constexpr std::array<std::uint32_t, 3> indexUnusedCode{0xf80008cfu, 0x03020100u, 0xbf810000u};
+        alignas(256) static constexpr std::array<std::uint32_t, 4> indexUsedCode{0x7e000305u, 0xf80008cfu, 0x03020100u, 0xbf810000u};
+        static constexpr std::array<std::uint32_t, 7> capabilities{spv::CapabilityShader, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityFloat16, spv::CapabilityInt16, spv::CapabilityClipDistance};
+        const auto compile = [&](const std::span<const std::uint32_t> code) {
+            ShaderRecompiler::RecompileRequest request{};
+            request.shader = {ShaderRecompiler::ShaderStage::Vertex, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}};
+            request.context.waveSize = 64u;
+            request.context.vertex = ShaderRecompiler::ShaderVertexStageInfo{};
+            request.target.vulkanVersion = 0x00401000u;
+            request.target.spirvVersion = 0x00010300u;
+            request.target.subgroupSize = 64;
+            request.target.supportedCapabilities = capabilities;
+            request.target.supportedExtensions = {};
+            request.useCache = false;
+            return ShaderRecompiler::Recompile(request);
+        };
+        const auto indexUnused = compile(indexUnusedCode);
+        const auto indexUsed = compile(indexUsedCode);
+        const std::array<AgcDriver::Graphics::CompiledShader, 1> unobservedShaders{{{ShaderRecompiler::ShaderStage::Vertex, &indexUnused, 0}}};
+        const std::array<AgcDriver::Graphics::CompiledShader, 1> observedShaders{{{ShaderRecompiler::ShaderStage::Vertex, &indexUsed, 0}}};
+        Require(!indexUnused.observesVertexIndex, "a vertex shader not reading its index was taken to observe it");
+        Require(indexUsed.observesVertexIndex, "a vertex shader reading its vertex index was not detected");
+        Require(!AgcDriver::Graphics::ShadersObserveVertexIndex(unobservedShaders) && AgcDriver::Graphics::ShadersObserveVertexIndex(observedShaders), "the all-base clamp eligibility did not follow the shader's vertex-index observation");
     }
     for (const auto capability : {spv::CapabilityInt64Atomics, spv::CapabilityInt64ImageEXT}) {
         ShaderRecompiler::RecompileResult vertex;
@@ -17559,14 +17648,6 @@ void pipelineDeferredBuildTests(bool refuseBackground) {
         const PipelineSetLayouts resources{mainLayout, fragmentLayout, true, *mainKey, fragmentKey};
         Require(ResidentPipelineOrDeferredBuild(context, State{}, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &hash) == nullptr && hash == 0, "a cold deferred pipeline was returned before its build");
     }
-    if (refuseBackground) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (AgcDriver::PipelineCompileMemory().Skipped() == skipped) {
-            Require(std::chrono::steady_clock::now() < deadline, "the deferred pipeline did not honor the compile reserve");
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        Require(mock.pipelineCreateCount == created, "Vulkan built the deferred pipeline despite the compile reserve");
-    }
     const auto copiedVertex = *vertex;
     vertex.reset();
     mainKey.reset();
@@ -17580,6 +17661,7 @@ void pipelineDeferredBuildTests(bool refuseBackground) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     Require(mock.pipelineCreateCount > created, "the deferred build created no pipeline");
+    Require(AgcDriver::PipelineCompileMemory().Skipped() == skipped, "the deferred build was refused to keep the compile reserve");
     const auto built = mock.pipelineCreateCount;
     Require(CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders) == resident && mock.pipelineCreateCount == built, "the deferred build stored a pipeline under another key than the draw's");
     VertexInputLayout other;
@@ -17599,7 +17681,7 @@ bool waitUntil(const std::function<bool()>& ready) {
     return true;
 }
 
-void pipelineDeferredBuildStopTests() {
+void pipelineDeferredBuildMemoryTests() {
     using namespace AgcDriver::Graphics;
     using AgcDriver::CompileMemory;
     mock = MockVulkan{};
@@ -17620,28 +17702,16 @@ void pipelineDeferredBuildStopTests() {
     const std::array<std::uint32_t, 1> fragmentKey{62};
     const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), makeHandle<VkDescriptorSetLayout>(), true, mainKey, fragmentKey};
     Require(DefersPipelineBuild(shaders), "APS5_ASYNC_PIPELINE_WORDS=1 did not defer a pipeline with SPIR-V");
-    const auto created = mock.pipelineCreateCount;
-    std::atomic<bool> cleared{false};
-    std::thread clearing;
-    bool parked = false;
-    bool clearedWhileHeld = false;
     {
         const CompileMemory::Background hold(memory, 0);
         Require(hold.Admitted(), "the fixture could not hold a background compile");
-        std::uint64_t hash = 1;
-        Require(ResidentPipelineOrDeferredBuild(context, State{}, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &hash) == nullptr, "a cold deferred pipeline was returned before its build");
-        parked = waitUntil([&] { return memory.BackgroundWaiting() == 1; });
-        clearing = std::thread([&] {
-            ClearCachedPipelines(context.device);
-            cleared.store(true, std::memory_order_release);
-        });
-        clearedWhileHeld = waitUntil([&] { return cleared.load(std::memory_order_acquire); });
+        const auto build = [&] { return ResidentPipelineOrDeferredBuild(context, State{}, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, nullptr); };
+        Require(build() == nullptr, "a cold deferred pipeline was returned before its build");
+        Require(waitUntil([&] { return build() != nullptr; }), "a deferred build waited for a background compile to free memory while its draws were skipped");
+        Require(memory.BackgroundWaiting() == 0 && memory.Skipped() == 0, "a deferred build asked for a background admission");
     }
-    clearing.join();
-    Require(parked, "the deferred build did not wait for compile memory admission");
-    Require(clearedWhileHeld, "clearing a device's pipelines waited for a deferred build that was still waiting for compile memory admission");
-    Require(mock.pipelineCreateCount == created, "a deferred build stopped by its device's teardown still created a pipeline");
-    Require(mock.live == 0, "the stopped deferred build leaked Vulkan objects");
+    ClearCachedPipelines(context.device);
+    Require(mock.live == 0, "the deferred build leaked Vulkan objects");
 }
 
 void pipelineLibraryRelinkStopTests() {
@@ -19716,6 +19786,198 @@ void commandStateTests() {
     statePipelines.clear();
 }
 
+std::uint64_t specializationTraceHash(std::initializer_list<std::pair<std::uint32_t, std::uint32_t>> constants) {
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    for (const auto& [id, value] : constants) {
+        for (const std::uint64_t word : {std::uint64_t{id}, std::uint64_t{value}}) hash = (hash ^ word) * 0x100000001b3ull;
+    }
+    return hash;
+}
+
+ShaderRecompiler::RecompileResult specializedTraceShader(std::span<const ShaderRecompiler::PipelineSpecializationConstant> constants) {
+    std::vector<std::uint32_t> words{spv::MagicNumber, 0x00010000u, 0u, 2u + static_cast<std::uint32_t>(constants.size()), 0u, (4u << 16u) | spv::OpTypeInt, 1u, 32u, 0u};
+    for (std::uint32_t index = 0; index < constants.size(); ++index) {
+        words.insert(words.end(), {(4u << 16u) | spv::OpSpecConstant, 1u, 2u + index, constants[index].value});
+        words.insert(words.end(), {(4u << 16u) | spv::OpDecorate, 2u + index, spv::DecorationSpecId, constants[index].id});
+    }
+    ShaderRecompiler::RecompileResult shader;
+    shader.spirv = ShaderRecompiler::SharedSpirv(std::move(words));
+    shader.specialization.assign(constants.begin(), constants.end());
+    return shader;
+}
+
+struct HandedStage {
+    VkShaderStageFlagBits stage;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> constants;
+};
+
+std::vector<HandedStage> handedStages;
+
+VKAPI_ATTR VkResult VKAPI_CALL handoffCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, std::uint32_t count, const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines) {
+    for (std::uint32_t pipeline = 0; pipeline < count; ++pipeline) {
+        for (std::uint32_t index = 0; index < infos[pipeline].stageCount; ++index) {
+            const auto& stage = infos[pipeline].pStages[index];
+            HandedStage handed{stage.stage, {}};
+            if (const auto* info = stage.pSpecializationInfo; info != nullptr) {
+                for (std::uint32_t entry = 0; entry < info->mapEntryCount; ++entry) {
+                    const auto& map = info->pMapEntries[entry];
+                    Require(map.size == sizeof(std::uint32_t) && map.offset + map.size <= info->dataSize, "a specialization entry handed to Vulkan lies outside its data");
+                    std::uint32_t value = 0;
+                    std::memcpy(&value, static_cast<const std::byte*>(info->pData) + map.offset, sizeof(value));
+                    handed.constants.emplace_back(map.constantID, value);
+                }
+            }
+            handedStages.push_back(std::move(handed));
+        }
+    }
+    return mockCreateGraphicsPipelines(device, cache, count, infos, allocator, pipelines);
+}
+
+void tracedStageHandoffTests() {
+    using namespace AgcDriver::Graphics;
+    namespace S = ShaderRecompiler::PipelineSpecialization;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.deviceProc = +[](VkDevice device, const char* name) -> PFN_vkVoidFunction {
+        if (std::string_view(name) == "vkCreateGraphicsPipelines") return reinterpret_cast<PFN_vkVoidFunction>(handoffCreateGraphicsPipelines);
+        return mockProc(device, name);
+    };
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.atomicLockTable = 0x0000001234560000ull;
+    const auto functions = CommandStateLog::stateFunctions();
+    context.functions = &functions;
+    context.limits.maxColorAttachments = 1;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    context.limits.framebufferDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    context.limits.maxFramebufferWidth = 64;
+    context.limits.maxFramebufferHeight = 64;
+    context.limits.maxFramebufferLayers = 1;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.specialization = {{S::AtomicLockTableBase, 0u}, {S::AtomicLockTableBase + 1u, 0u}};
+    fragment.specialization = {{S::PushDataOffset, 16u}};
+    vertex.spirv = makeModule({.specialization = vertex.specialization});
+    fragment.spirv = makeModule({.fragment = true, .specialization = fragment.specialization});
+    vertex.variantId = 351;
+    fragment.variantId = 352;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), VK_NULL_HANDLE, false, {}, {}};
+    State state{};
+    state.viewport = {0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+    state.scissor = {{0, 0}, {64, 64}};
+    state.color = {0, {64, 64}, VK_FORMAT_R8G8B8A8_UNORM, 64u * 64u * 4u, 0xe4u};
+    state.colors = {state.color};
+    state.hasColorTarget = true;
+    state.blend.colorWriteMask = 15;
+    state.blends = {state.blend};
+    const auto describe = [](const std::vector<HandedStage>& stages) {
+        std::string text;
+        for (const auto& stage : stages) {
+            text += " " + std::to_string(stage.stage) + ":";
+            for (const auto& [id, value] : stage.constants) text += " " + std::to_string(id) + "=" + std::to_string(value);
+        }
+        return text;
+    };
+    const auto handedTrace = [&](const std::vector<HandedStage>& stages) {
+        std::string text;
+        for (const auto& stage : stages) {
+            const auto& shader = stage.stage == VK_SHADER_STAGE_VERTEX_BIT ? vertex : fragment;
+            std::uint64_t hash = 0;
+            if (!stage.constants.empty()) {
+                hash = 0xcbf29ce484222325ull;
+                for (const auto& [id, value] : stage.constants) {
+                    const auto traced = S::IsAtomicLockTable(id) ? 0u : value;
+                    for (const std::uint64_t word : {std::uint64_t{id}, std::uint64_t{traced}}) hash = (hash ^ word) * 0x100000001b3ull;
+                }
+            }
+            char entry[64];
+            std::snprintf(entry, sizeof(entry), " %s=m%016llx/s%016llx", stage.stage == VK_SHADER_STAGE_VERTEX_BIT ? "vs" : stage.stage == VK_SHADER_STAGE_FRAGMENT_BIT ? "ps" : "??", static_cast<unsigned long long>(shader.spirv.ContentHash().low), static_cast<unsigned long long>(hash));
+            text += entry;
+        }
+        return text.empty() ? text : " stages" + text;
+    };
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>> lockTable{{S::AtomicLockTableBase, 0x34560000u}, {S::AtomicLockTableBase + 1u, 0x12u}};
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>> pushOffset{{S::PushDataOffset, 16u}};
+    for (const bool discard : {false, true}) {
+        auto drawn = state;
+        drawn.rasterizerDiscard = discard;
+        handedStages.clear();
+        {
+            Pipeline pipeline(context, drawn, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_GENERAL);
+        }
+        const auto handed = handedStages;
+        const auto traced = TracedGraphicsStages(context, drawn, shaders);
+        const auto kind = std::string(discard ? "a pipeline that discards rasterization" : "a pipeline that rasterizes");
+        Require(handed.size() == (discard ? 1u : 2u) && handed[0].stage == VK_SHADER_STAGE_VERTEX_BIT && handed[0].constants == lockTable && (discard || (handed[1].stage == VK_SHADER_STAGE_FRAGMENT_BIT && handed[1].constants == pushOffset)), kind + " handed Vulkan the stages" + describe(handed));
+        Require(traced == handedTrace(handed), kind + " traced its stages as \"" + traced + "\", but handed Vulkan \"" + handedTrace(handed) + "\"");
+        Require(!discard || traced.find(" ps=") == std::string::npos, kind + " traced a pixel stage Vulkan never received: \"" + traced + "\"");
+        const auto infos = GraphicsStageInfos(context, drawn, shaders);
+        Require(infos.stages.size() == handed.size(), kind + " described " + std::to_string(infos.stages.size()) + " stages, but handed Vulkan " + std::to_string(handed.size()));
+    }
+    ClearPipelineLibraries(context.device);
+    {
+        const std::array<ShaderRecompiler::PipelineSpecializationConstant, 3> counterConstants{{{S::PushDataOffset, 16u}, {S::SampleCounterBase, 0u}, {S::SampleCounterBase + 1u, 0u}}};
+        const auto counting = specializedTraceShader(counterConstants);
+        const std::array<CompiledShader, 2> counted{{shaders[0], {ShaderRecompiler::ShaderStage::Fragment, &counting, PipelinePushSlotBytes}}};
+        constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        context.bufferDeviceAddress = true;
+        Buffer first(context, sizeof(std::uint64_t), usage);
+        Buffer second(context, sizeof(std::uint64_t), usage);
+        Require(first.DeviceAddress() != 0u && second.DeviceAddress() != 0u && first.DeviceAddress() != second.DeviceAddress(), "the traced sample counters have no distinct device addresses");
+        const auto traced = [&](Buffer* counter, bool counts) {
+            auto drawn = state;
+            drawn.countsSamples = counts;
+            context.shaderSampleCounter = counter;
+            return TracedGraphicsStages(context, drawn, counted);
+        };
+        const auto on = traced(&first, true);
+        Require(on == traced(&second, true), "the traced pixel stage changed with the sample counter's address: \"" + on + "\"");
+        const auto off = traced(&first, false);
+        Require(on != off && off == traced(nullptr, true), "the traced pixel stage does not tell a counting draw from one that counts no samples: \"" + on + "\", then \"" + off + "\"");
+        context.shaderSampleCounter = nullptr;
+    }
+    context.bufferPool.reset();
+    Require(mock.live == 0, "traced stage handoff tests leaked Vulkan objects");
+}
+
+void tracedStagesTests() {
+    using AgcDriver::Graphics::TracedGraphicsStages;
+    namespace S = ShaderRecompiler::PipelineSpecialization;
+    const std::array<ShaderRecompiler::PipelineSpecializationConstant, 3> meshConstants{{{S::MeshLayerBase, 0u}, {S::MeshLayerCount, 0xffffffffu}, {S::PushDataOffset, 16u}}};
+    const std::array<ShaderRecompiler::PipelineSpecializationConstant, 2> atomicConstants{{{S::AtomicLockTableBase, 0u}, {S::AtomicLockTableBase + 1u, 0u}}};
+    const auto mesh = specializedTraceShader(meshConstants);
+    const auto atomic = specializedTraceShader(atomicConstants);
+    const auto pixel = specializedTraceShader({});
+    const auto module = [](const ShaderRecompiler::RecompileResult& shader) { return shader.spirv.ContentHash().low; };
+    const auto expected = [](const char* stage, std::uint64_t moduleHash, std::uint64_t specialization) {
+        char text[64];
+        std::snprintf(text, sizeof(text), " %s=m%016llx/s%016llx", stage, static_cast<unsigned long long>(moduleHash), static_cast<unsigned long long>(specialization));
+        return std::string(text);
+    };
+    AgcDriver::Graphics::Context context{};
+    context.atomicLockTable = 0x0000001234560000ull;
+    AgcDriver::Graphics::State state{};
+    const std::array<AgcDriver::Graphics::CompiledShader, 2> meshPair{{{ShaderRecompiler::ShaderStage::Mesh, &mesh, 0}, {ShaderRecompiler::ShaderStage::Fragment, &pixel, 0}}};
+    const auto whole = TracedGraphicsStages(context, state, meshPair);
+    const auto wholeHash = specializationTraceHash({{S::MeshLayerBase, 0u}, {S::MeshLayerCount, 0xffffffffu}, {S::PushDataOffset, 16u}});
+    Require(wholeHash != 0u && whole == " stages" + expected("ms", module(mesh), wholeHash) + expected("ps", module(pixel), 0u), "the traced stages of a mesh draw over every layer were \"" + whole + "\"");
+    auto windowed = state;
+    windowed.meshLayerBase = 2048u;
+    windowed.meshLayerCount = 32u;
+    const auto window = TracedGraphicsStages(context, windowed, meshPair);
+    const auto windowHash = specializationTraceHash({{S::MeshLayerBase, 2048u}, {S::MeshLayerCount, 32u}, {S::PushDataOffset, 16u}});
+    Require(windowHash != wholeHash && window == " stages" + expected("ms", module(mesh), windowHash) + expected("ps", module(pixel), 0u), "the traced stages of a mesh draw over a layer window were \"" + window + "\", the whole draw's \"" + whole + "\"");
+    const std::array<AgcDriver::Graphics::CompiledShader, 2> atomicPair{{{ShaderRecompiler::ShaderStage::Vertex, &atomic, 0}, {ShaderRecompiler::ShaderStage::Fragment, &pixel, 0}}};
+    const auto first = TracedGraphicsStages(context, state, atomicPair);
+    auto moved = context;
+    moved.atomicLockTable = 0x0000002000000000ull;
+    const auto second = TracedGraphicsStages(moved, state, atomicPair);
+    Require(first == " stages" + expected("vs", module(atomic), specializationTraceHash({{S::AtomicLockTableBase, 0u}, {S::AtomicLockTableBase + 1u, 0u}})) + expected("ps", module(pixel), 0u), "the traced stages of a vertex stage with 64-bit atomics were \"" + first + "\"");
+    Require(second == first, "the traced stages of a vertex stage with 64-bit atomics changed with the lock table's address: \"" + first + "\", then \"" + second + "\"");
+    tracedStageHandoffTests();
+    std::cout << "graphics traced stage tests passed\n";
+}
+
 std::atomic<bool> g_watchOptimizedAfterClear{false};
 std::atomic<std::uint32_t> g_optimizedAfterClear{0};
 
@@ -19864,6 +20126,10 @@ int main(int argc, char** argv) {
     setenv("APS5_HEAP_MIRROR_MIB", "4", 1);
 #endif
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--traced-stages") {
+            tracedStagesTests();
+            return 0;
+        }
         if (argc == 3 && std::string_view(argv[1]) == "--depth-surface-refresh") {
             RunDepthSurfaceReuseTests(argv[2]);
             return 0;
@@ -20068,9 +20334,9 @@ int main(int argc, char** argv) {
             std::cout << "pipeline store bound follows the evicted pipelines that come back\n";
             return 0;
         }
-        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build-stop") {
-            pipelineDeferredBuildStopTests();
-            std::cout << "a deferred build waiting for compile memory leaves when its device's pipelines are cleared\n";
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build-memory") {
+            pipelineDeferredBuildMemoryTests();
+            std::cout << "a deferred build compiles while a background compile holds memory\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-library-relink-stop") {
