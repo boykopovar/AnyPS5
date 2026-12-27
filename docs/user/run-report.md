@@ -133,7 +133,7 @@ Values pass through the same text filter as the report, so a path or a user name
 
 | `id` | What happened |
 |---|---|
-| `image-results-dropped` | Memory of an image was written while the image still held results of the GPU for the same block or page. The written bytes were kept and the results of that block or page were dropped. This is normal when a title overwrites all of it. |
+| `image-results-dropped` | Memory of an image was written while the image still held results of the GPU for the same block or page. The written bytes were kept and the results of that block or page were dropped. This is normal when a title overwrites all of it. Results that the runtime could compare are dropped only in the 16 bytes around a write, and those are not counted. |
 | `image-destroyed-with-results` | An image was released before its results reached the app's memory. This is normal at the very end of a run. |
 | `shadow-results-lost` | Results that the runtime held beside imported memory were lost when the import ended or changed. |
 | `multisample-target-not-published` | A multisampled color target could not be stored to memory before the GPU read it there. |

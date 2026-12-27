@@ -39,7 +39,7 @@ RunReportGraphicsWarning& entryOf(ResultWarning warning) noexcept {
 unsigned long long NoteResultWarning(ResultWarning warning) noexcept {
     auto& entry = entryOf(warning);
     long long unset = 0;
-    if (entry.first.load(std::memory_order_relaxed) == unset) entry.first.compare_exchange_strong(unset, std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+    if (entry.first.load(std::memory_order_acquire) == unset) entry.first.compare_exchange_strong(unset, std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_acq_rel, std::memory_order_acquire);
     return entry.count.fetch_add(1, std::memory_order_release);
 }
 

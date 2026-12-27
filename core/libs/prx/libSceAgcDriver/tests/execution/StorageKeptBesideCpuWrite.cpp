@@ -227,8 +227,10 @@ int main(int argc, char** argv) {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
         }
-        const bool requireWatch = argc > 1 && std::string_view(argv[1]) == "--require-write-watch";
-        const bool requireWarning = argc > 1 && std::string_view(argv[1]) == "--require-warning";
+        const std::span<char*> options(argv + 1, static_cast<std::size_t>(argc - 1));
+        const auto given = [&](std::string_view option) { return std::ranges::any_of(options, [&](const char* text) { return text == option; }); };
+        const bool requireWatch = given("--require-write-watch");
+        const bool requireWarning = given("--require-warning");
         if (requireWatch && !AgcDriver::GuestMemory::WriteWatched()) {
             std::puts("skipped, the device lacks a write watch for guest memory");
             return VulkanTestSkipped;

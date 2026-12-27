@@ -1930,7 +1930,9 @@ int main(int argc, char** argv) {
             }
             if (mode == "gpu") {
                 const char* const id = "snapshot-changed";
-                LibcRunReportGraphicsWarnings_nid_no_patch(&id, 1)->count = 5;
+                auto* const warning = LibcRunReportGraphicsWarnings_nid_no_patch(&id, 1);
+                warning->first = std::chrono::steady_clock::now().time_since_epoch().count();
+                warning->count = 5;
                 LibcRunReportSetGpu_nid_no_patch(0x10deu, "Test GPU 4090", "NVIDIA 575.64.03", (1u << 22u) | (3u << 12u) | 280u);
                 LibcRunReportFinishExit_nid_no_patch(0);
                 return 0;
