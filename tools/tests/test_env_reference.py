@@ -273,6 +273,19 @@ class ComputedEnvironmentTests(unittest.TestCase):
 
 
 class EnvReferenceTests(unittest.TestCase):
+    def test_adjacent_narrow_literals_form_a_direct_getenv_name(self):
+        root = self.fixture()
+        source = root / "core" / "Sample.cpp"
+        source.write_text('auto first = std::getenv("APS5_" "X");\n'
+                          'auto second = std::getenv("APS5_" /* joined */\n'
+                          '    "Y");\n'
+                          'auto dynamic = std::getenv("APS5_" ENV_SUFFIX);\n'
+                          '// auto ignored = std::getenv("APS5_COMMENT");\n', encoding="utf-8")
+        found = env_reference.reads([root / "core"])
+        self.assertEqual(set(found), {"APS5_X", "APS5_Y"})
+        self.assertEqual(found["APS5_X"][0][1], 1)
+        self.assertEqual(found["APS5_Y"][0][1], 2)
+
     def test_python_comments_do_not_create_reads(self):
         root = self.fixture()
         (root / "core" / "Sample.cpp").unlink()
