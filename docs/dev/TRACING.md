@@ -77,6 +77,16 @@ determines whether it falls inside the window. Records without a logged interval
 stages are ranked by recorded total duration and respect `--match` and `--top`. These inclusive timings can
 overlap. The interval measures host flip completions. With `--json`, requesting outliers adds an `outliers` array.
 
+To check whether a particular stage ran on the longest interval, combine the two filters:
+
+```sh
+python3 tools/frame_timing_report.py frame-timing.log --outliers 1 --match Driver.Draw --json
+```
+
+The tool ranks flips before filtering stage names. If an 80 ms flip has only wait stages and
+a 20 ms flip has a draw, the 80 ms flip still wins. Its `stages` list is empty even though the
+aggregate report contains `Driver.Draw`. Rerun without `--match` to see what ran on that log line.
+
 ## GPU and memory
 
 | Switch | Output |
