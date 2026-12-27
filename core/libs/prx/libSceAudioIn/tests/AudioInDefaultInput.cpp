@@ -36,6 +36,10 @@ std::latch abandonedClosed{1};
 bool stallFirstOpen = false;
 std::latch firstOpenEntered{1};
 std::latch releaseFirstOpen{1};
+bool explicitDeviceMode = false;
+bool explicitMicAAvailable = true;
+bool explicitMicBAvailable = true;
+int explicitNameLookups = 0;
 constexpr SDL_AudioDeviceID AbandonedDevice = 99;
 constexpr std::uint64_t FocusReturned = 4;
 
@@ -47,7 +51,11 @@ void Require(bool value, const char* message) {
 extern "C" std::uint64_t HostAudioInMuteState_nid_no_patch() { return muteState; }
 extern "C" int SDLCALL SDL_InitSubSystem(Uint32) { return 0; }
 extern "C" int SDLCALL SDL_GetNumAudioDevices(int) { return 1; }
-extern "C" const char* SDLCALL SDL_GetAudioDeviceName(int, int) { return "Headset microphone"; }
+extern "C" const char* SDLCALL SDL_GetAudioDeviceName(int, int) {
+    if (!explicitDeviceMode) return "Headset microphone";
+    ++explicitNameLookups;
+    return explicitNameLookups == 1 ? "Mic A" : "Mic B";
+}
 extern "C" int SDLCALL SDL_GetDefaultAudioInfo(char** name, SDL_AudioSpec* spec, int capture) {
     Require(capture == 1 && spec != nullptr, "the default input was not queried as a capture device");
     if (!defaultName) return -1;
@@ -58,6 +66,19 @@ extern "C" int SDLCALL SDL_GetDefaultAudioInfo(char** name, SDL_AudioSpec* spec,
 }
 extern "C" void SDLCALL SDL_free(void* memory) { std::free(memory); }
 extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int capture, const SDL_AudioSpec* desired, SDL_AudioSpec* obtained, int) {
+    if (explicitDeviceMode) {
+        Require(capture == 1 && name != nullptr, "the explicitly selected input was not opened by name");
+        ++openAttempts;
+        const std::string_view requested = name;
+        const bool available = (requested == "Mic A" && explicitMicAAvailable) || (requested == "Mic B" && explicitMicBAvailable);
+        if (!available) return 0;
+        openedName = requested;
+        ++opened;
+        device = static_cast<SDL_AudioDeviceID>(40 + opened);
+        unplugged = false;
+        *obtained = *desired;
+        return device;
+    }
     Require(capture == 1 && (defaultName == nullptr ? name == nullptr : name != nullptr && std::string_view(name) == defaultName), "the port was not opened on the default input by name");
     ++openAttempts;
     if (stallNextOpen) {
@@ -130,6 +151,43 @@ bool IsSilent(int port) {
     return std::ranges::all_of(block, [](auto sample) { return sample == 0; });
 }
 
+void SetConfiguredDevice(const char* name) {
+#ifdef _WIN32
+    _putenv_s("ANYPS5_AUDIO_IN_DEVICE", name);
+#else
+    if (name[0] == '\0') unsetenv("ANYPS5_AUDIO_IN_DEVICE");
+    else setenv("ANYPS5_AUDIO_IN_DEVICE", name, 1);
+#endif
+}
+
+void CheckExplicitDeviceIdentity() {
+    explicitDeviceMode = true;
+    explicitMicAAvailable = true;
+    explicitMicBAvailable = true;
+    explicitNameLookups = 0;
+    openAttempts = opened = closed = 0;
+    SetConfiguredDevice("Mic A");
+    const int first = sceAudioInOpen(1, 0, 0, 256, 48000, 2);
+    Require(first > 0 && opened == 1 && openedName == "Mic A" && explicitNameLookups == 1,
+            "a reordered device index did not preserve the requested microphone identity");
+    Require(sceAudioInClose(first) == 0 && closed == 1, "the explicitly selected microphone did not close");
+
+    explicitMicAAvailable = false;
+    explicitNameLookups = 0;
+    const int missing = sceAudioInOpen(1, 0, 0, 256, 48000, 2);
+    Require(missing == static_cast<int>(0x8026010F) && opened == 1,
+            "a vanished requested microphone fell back to another device");
+
+    explicitMicAAvailable = true;
+    explicitNameLookups = 0;
+    const int reused = sceAudioInOpen(1, 0, 0, 256, 48000, 2);
+    Require(reused == first && opened == 2 && openedName == "Mic A",
+            "a failed explicit open did not release its port slot for the requested microphone");
+    Require(sceAudioInClose(reused) == 0 && closed == 2, "the reopened explicit microphone did not close");
+    explicitDeviceMode = false;
+    SetConfiguredDevice("");
+}
+
 void CheckMicrophoneThatAppearsLater(bool firstOpenTimesOut) {
     defaultName = nullptr;
     haveSamples = true;
@@ -161,6 +219,7 @@ void CheckMicrophoneThatAppearsLater(bool firstOpenTimesOut) {
 
 int main() {
     try {
+        CheckExplicitDeviceIdentity();
         CheckMicrophoneThatAppearsLater(false);
         CheckMicrophoneThatAppearsLater(true);
         defaultName = "Headset microphone";
