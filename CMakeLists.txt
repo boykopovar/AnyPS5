@@ -41,8 +41,13 @@ if(MINGW)
             set(testExecutableManifest "${CMAKE_BINARY_DIR}/test_executables-$<CONFIG>.txt")
         endif()
         file(GENERATE OUTPUT "${testExecutableManifest}" CONTENT "${testExecutableFiles}\n")
-        add_test(NAME test_executable_manifests COMMAND ${CMAKE_COMMAND} "-DEXECUTABLES=${testExecutableManifest}"
-            -P ${CMAKE_SOURCE_DIR}/cmake/ExecutableManifests.cmake)
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME test_executable_manifests COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_SOURCE_DIR}/cmake/ExecutableManifests.py "${testExecutableManifest}")
+        else()
+            add_test(NAME test_executable_manifests COMMAND ${CMAKE_COMMAND} "-DEXECUTABLES=${testExecutableManifest}"
+                -P ${CMAKE_SOURCE_DIR}/cmake/ExecutableManifests.cmake)
+        endif()
         set_tests_properties(test_executable_manifests PROPERTIES TIMEOUT 60)
     endfunction()
     cmake_language(DEFER CALL add_test_executable_manifests_test)
