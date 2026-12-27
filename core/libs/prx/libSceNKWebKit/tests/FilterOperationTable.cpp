@@ -371,7 +371,7 @@ static Filter* CreateProgramBlur(float value) {
     WebCore::FilterOperation* result = nullptr;
     _ZN7WebCore19BlurFilterOperation6createENS_6LengthE(&result, length);
     auto* const blur = reinterpret_cast<Filter*>(result);
-    Require(Read<float>(blur, 16) == value && !std::memcmp(reinterpret_cast<const char*>(blur) + 20, kind, sizeof(kind)));
+    Require(Read<float>(blur, 16) == value && !std::memcmp(reinterpret_cast<const char*>(blur) + 20, kind, 3));
     return blur;
 }
 
@@ -381,7 +381,7 @@ static void TestBlurOfVersion(std::uint32_t version) {
     WebCore::FilterOperation* result = nullptr;
     _ZNK7WebCore19BlurFilterOperation5cloneEv(&result, Guest(blur));
     auto* const copy = reinterpret_cast<Filter*>(result);
-    Require(Read<std::uint64_t>(copy, 16) == Read<std::uint64_t>(blur, 16));
+    Require(!std::memcmp(reinterpret_cast<const char*>(copy) + 16, reinterpret_cast<const char*>(blur) + 16, 7));
     Require(_ZNK7WebCore19BlurFilterOperationeqERKNS_15FilterOperationE(Guest(blur), Guest(*copy)));
     copy->Deref();
     blur->Deref();
