@@ -47,11 +47,11 @@ bool IsExponentMarker(const Radix& radix, TChar character) {
 }
 
 char LocalePoint(const char*) {
-    return localeconv_nid_postfix()->decimal_point[0];
+    return localeconv_nid_no_patch()->decimal_point[0];
 }
 
 char16_t LocalePoint(const char16_t*) {
-    const char narrow = localeconv_nid_postfix()->decimal_point[0];
+    const char narrow = localeconv_nid_no_patch()->decimal_point[0];
     if (narrow == '\0') return 0;
     const std::uint32_t wide = btowc_nid_postfix(static_cast<unsigned char>(narrow));
     return wide < 0x10000 ? static_cast<char16_t>(wide) : 0;

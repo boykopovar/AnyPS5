@@ -356,6 +356,7 @@ std::vector<std::uint8_t> Encode(std::span<const std::uint8_t> pixels, std::uint
     }
     if (options.bitDepth != 8 && options.bitDepth != 16)
         throw std::invalid_argument("Png::Encode: unsupported sample depth");
+    if (options.bt2100Pq && channels < 3) throw std::invalid_argument("Png::Encode: BT.2100 PQ requires RGB samples");
     const std::uint32_t pixelSize = channels * (options.bitDepth / 8);
     const std::uint64_t rowSize = static_cast<std::uint64_t>(width) * pixelSize;
     if (width == 0 || height == 0 || rowSize > INT_MAX || (rowSize + 1) * height > INT_MAX) {
@@ -424,6 +425,10 @@ std::vector<std::uint8_t> Encode(std::span<const std::uint8_t> pixels, std::uint
     output.reserve(SIGNATURE.size() + 3 * CHUNK_OVERHEAD + IHDR_SIZE + bkgdSize + static_cast<std::size_t>(compressedSize));
     output.insert(output.end(), SIGNATURE.begin(), SIGNATURE.end());
     appendChunk(output, "IHDR", header);
+    if (options.bt2100Pq) {
+        constexpr std::array<std::uint8_t, 4> bt2100Pq{9, 16, 0, 1};
+        appendChunk(output, "cICP", bt2100Pq);
+    }
     if (options.whiteBackground) {
         const auto high = static_cast<std::uint8_t>(options.bitDepth == 16 ? 255 : 0);
         const std::array<std::uint8_t, 6> background{high, 255, high, 255, high, 255};

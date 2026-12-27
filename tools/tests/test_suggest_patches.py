@@ -166,6 +166,32 @@ class PatchAdvisorTests(unittest.TestCase):
         run.return_value.stderr = ""
         self.assertEqual(self.advise(), 1)
 
+    def test_input_errors_name_the_paths(self):
+        self.param.write_text("{not json", encoding="utf-8")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.advise(), 2)
+        self.assertIn(str(self.param), stderr.getvalue())
+        self.param.write_text(json.dumps({"titleId": "TEST00001", "contentVersion": "01.000.000"}), encoding="utf-8")
+        (self.catalog / "index.json").write_text("{not json", encoding="utf-8")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.advise(), 2)
+        self.assertIn(str(self.catalog / "index.json"), stderr.getvalue())
+        self.write_index()
+        self.input = self.root / "missing.bin"
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.advise(), 2)
+        self.assertIn(str(self.input), stderr.getvalue())
+        self.input.write_bytes(b"main executable")
+        not_directory = self.root / "not-a-directory"
+        not_directory.write_bytes(b"x")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.advise("--sce-module-path", str(not_directory)), 2)
+        self.assertIn(str(not_directory), stderr.getvalue())
+
     @patch.object(suggest_patches.subprocess, "run")
     def test_excessively_nested_json_is_a_usage_error(self, run):
         depth = sys.getrecursionlimit() + 64
@@ -400,7 +426,7 @@ class PatchAdvisorTests(unittest.TestCase):
                 result = subprocess.run(
                     [sys.executable, str(tool), *arguments, "--param-json", str(self.param), "--input", str(self.input),
                      "--module-dir", "Media/Modules"],
-                    capture_output=True, text=True, timeout=30, env=env)
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, env=env)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertRegex(result.stderr, r"Symlink loop|Too many levels of symbolic links")

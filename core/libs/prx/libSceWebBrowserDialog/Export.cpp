@@ -6,15 +6,22 @@
 #include <cstddef>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include "SceTypes.hpp"
 #include "prx/libSceCommonDialog/CommonDialog.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceIme/include/PsnDialogNotice.hpp"
+#include "prx/libSceSystemService/HostUrlBackends.hpp"
 
 static_assert(sizeof(WebBrowserDialogCookieParam) == 280);
 static_assert(offsetof(WebBrowserDialogCookieParam, address) == 8);
 static_assert(offsetof(WebBrowserDialogCookieParam, cookie) == 16);
 static_assert(sizeof(WebBrowserDialogResetCookieParam) == 264);
+static_assert(sizeof(WebBrowserDialogParam) == 0x148);
+static_assert(offsetof(WebBrowserDialogParam, size) == 0x30);
+static_assert(offsetof(WebBrowserDialogParam, mode) == 0x38);
+static_assert(offsetof(WebBrowserDialogParam, userId) == 0x3c);
+static_assert(offsetof(WebBrowserDialogParam, url) == 0x40);
 static_assert(sizeof(WebBrowserDialogNavigateParam) == 0x140);
 static_assert(offsetof(WebBrowserDialogNavigateParam, size) == 0x30);
 static_assert(offsetof(WebBrowserDialogNavigateParam, url) == 0x38);
@@ -69,7 +76,25 @@ bool LengthWithin(const char* text, std::size_t limit) {
     return length != 0 && length < limit;
 }
 
-int OpenDialog(const void* param) {
+OpenUrlGateOutcome OpenPageOnHost(const void* param, const char* caller) {
+    WebBrowserDialogParam local{};
+    if (!CopyIn(&local, param, sizeof(local))) return OpenUrlGateOutcome::Rejected;
+    if (!ValidateCommonDialogBaseParam(local.base, reinterpret_cast<std::uintptr_t>(param)) || local.size != sizeof(local)) return OpenUrlGateOutcome::Rejected;
+    const int savedErrno = errno;
+    std::string url;
+    const bool copied = CopyGuestString_nid_no_patch(local.url, HOST_URL_MAX_LENGTH + 1, url) == 0;
+    const OpenUrlGateOutcome outcome = copied ? SystemServiceOpenHostUrl_nid_no_patch(url.c_str(), caller) : OpenUrlGateOutcome::Rejected;
+    errno = savedErrno;
+    return outcome;
+}
+
+void ShowPage(const void* param, const char* caller) {
+    const OpenUrlGateOutcome outcome = OpenPageOnHost(param, caller);
+    if (outcome == OpenUrlGateOutcome::Launched || outcome == OpenUrlGateOutcome::Declined || outcome == OpenUrlGateOutcome::Busy) return;
+    PsnDialogNoticeOffer_nid_postfix(PsnDialogNoticeKind::GenericFeature);
+}
+
+int OpenDialog(const void* param, const char* caller) {
     {
         std::lock_guard lock(g_mutex);
         if (g_status == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
@@ -80,7 +105,7 @@ int OpenDialog(const void* param) {
         g_status = COMMON_DIALOG_STATUS_FINISHED;
         g_open = true;
     }
-    PsnDialogNoticeOffer_nid_postfix(PsnDialogNoticeKind::GenericFeature);
+    ShowPage(param, caller);
     return 0;
 }
 
@@ -152,7 +177,7 @@ int APS5_VABI sceWebBrowserDialogGetStatus(void) {
 }
 
 int APS5_VABI sceWebBrowserDialogOpen(const void* param) {
-    return OpenDialog(param);
+    return OpenDialog(param, __func__);
 }
 
 int APS5_VABI sceWebBrowserDialogUpdateStatus(void) {
@@ -262,7 +287,7 @@ int APS5_VABI sceWebBrowserDialogSetZoom(const WebBrowserDialogZoomParam* param)
 extern "C" {
 
 int APS5_VABI libSceWebBrowserDialogUnknown_8r4EJ3FiX4w_nid_no_patch(const void* param) {
-    return OpenDialog(param);
+    return OpenDialog(param, __func__);
 }
 APS5_EXPORT("8r4EJ3FiX4w", libSceWebBrowserDialogUnknown_8r4EJ3FiX4w_nid_no_patch);
 

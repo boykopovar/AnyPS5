@@ -26,6 +26,7 @@ class Window:
         self.path = tk.StringVar()
         self.filter = tk.StringVar()
         self.status = tk.StringVar(value="Open a trace, summary, memory log or run report")
+        self.full = tk.BooleanVar(value=False)
         self.safe = tk.BooleanVar(value=True)
         self.fields = {}
         setup = ttk.LabelFrame(root, text="Record a relinked executable • Stop terminates the launched process")
@@ -49,7 +50,7 @@ class Window:
             ttk.Label(bar, text=key).pack(side="left", padx=5)
             value = self.fields[key] = tk.StringVar(value=default)
             ttk.Entry(bar, textvariable=value, width=8).pack(side="left")
-        self.buttons(bar, [("Launch and Record", self.launch), ("Stop / Cancel", self.cancel)])
+        self.buttons(bar, [("Check setup", lambda: self.launch(True)), ("Launch and Record", self.launch), ("Stop / Cancel", self.cancel)])
         line = self.row()
         ttk.Entry(line, textvariable=self.path).pack(side="left", fill="x", expand=True)
         self.buttons(line, [("Open file", lambda: self.open(False)), ("Open folder", lambda: self.open(True)),
@@ -60,6 +61,7 @@ class Window:
                             ("Copy AI Summary", self.summary), ("Copy selected", self.copy_row),
                             ("Copy function", lambda: self.copy_row(True))])
         ttk.Checkbutton(line, text="Sanitize exports", variable=self.safe).pack(side="left")
+        ttk.Checkbutton(line, text="All analysis rows", variable=self.full).pack(side="left")
         ttk.Label(line, text="Filter").pack(side="left", padx=5)
         ttk.Entry(line, textvariable=self.filter).pack(fill="x", expand=True)
         line = self.row()
@@ -70,6 +72,14 @@ class Window:
         self.section.bind("<<ComboboxSelected>>", lambda _: self.show_section())
         self.buttons(line, [("Open output folder", self.open_output)])
         ttk.Label(line, text="Double-click any result row for details. Additional tools are inspection only.").pack(side="left")
+        line = self.row()
+        self.topic = ttk.Combobox(line, values=["auto", *engine.WORKFLOWS], state="readonly", width=18)
+        self.topic.current(0)
+        self.topic.pack(side="left")
+        self.buttons(line, [("Guide", self.show_guide)])
+        self.step = ttk.Combobox(line, state="readonly", width=20)
+        self.step.pack(side="left", padx=5)
+        self.buttons(line, [("View evidence", self.run_guide_step)])
         self.tabs = ttk.Notebook(root)
         self.tabs.pack(fill="both", expand=True, padx=8, pady=5)
         self.overview = self.viewer("Overview")
@@ -77,6 +87,7 @@ class Window:
         self.details = self.viewer("Evidence")
         self.extra = self.grid("Additional Diagnostics", ("name", "status", "description", "parameters"))
         self.raw = self.viewer("Raw JSON")
+        self.guide = self.viewer("Guide")
         self.filter.trace_add("write", lambda *_: self.populate())
         self.progress = ttk.Progressbar(root, mode="indeterminate")
         self.progress.pack(fill="x", padx=8)
@@ -152,12 +163,17 @@ class Window:
         self.status.set("Copied JSON")
 
     def copy_row(self, function=False):
+        if self.tabs.index("current") not in (1, 2, 3):
+            return
         rows = self.selection()
         if rows:
             self.copy([x.get("evidence", {}).get("name", x.get("subject", x.get("name"))) for x in rows] if function else rows)
 
     def export(self):
         data = self.tools if self.tabs.index("current") == 3 else self.report
+        if not data:
+            self.status.set("No current data to export")
+            return
         path = filedialog.asksaveasfilename(defaultextension=".json")
         if path:
             try:
@@ -180,8 +196,9 @@ class Window:
         self.tabs.select(2)
 
     def open_output(self):
-        value = self.fields["Output (new)"].get() or self.path.get()
-        if value:
+        for value in (self.fields["Output (new)"].get(), self.path.get()):
+            if not value:
+                continue
             folder = Path(value).resolve()
             if folder.is_file():
                 folder = folder.parent
@@ -191,6 +208,9 @@ class Window:
         self.status.set("Choose an existing capture or record a new one first")
 
     def open(self, folder):
+        if self.child:
+            self.status.set("Operation in progress. Cancel or wait for completion.")
+            return
         path = filedialog.askdirectory() if folder else filedialog.askopenfilename()
         if path:
             self.path.set(path)
@@ -202,7 +222,7 @@ class Window:
 
     def analyze(self):
         if self.path.get():
-            self.start("analyze", self.path.get(), *self.budget())
+            self.start("analyze", self.path.get(), *self.budget(), *(["--full"] if self.full.get() else []))
 
     def summary(self):
         if not self.report.get("omitted") and getattr(self, "analyzed", None) == (self.path.get(), self.budget()):
@@ -213,26 +233,51 @@ class Window:
     def compare(self, folder):
         path = filedialog.askdirectory() if folder else filedialog.askopenfilename()
         if path and self.path.get():
-            self.start("compare", self.path.get(), path, *self.budget())
+            self.start("compare", self.path.get(), path, *self.budget(), *(["--full"] if self.full.get() else []))
 
     def timeline(self):
         path = filedialog.asksaveasfilename(defaultextension=".html")
         if path and self.path.get() and Path(path).suffix.lower() == ".html":
             self.start("timeline", self.path.get(), "--output", path)
 
-    def launch(self):
+    def show_guide(self):
+        if not self.path.get():
+            self.status.set("Open a report or capture first.")
+            return
+        if self.child:
+            self.status.set("Wait for the current operation.")
+            return
+        self.guide_input = self.path.get(), self.budget()
+        self.step.set("")
+        self.step.configure(values=[])
+        topic = [] if self.topic.get() == "auto" else [self.topic.get()]
+        self.start("guide", *topic, "--input", self.path.get(), *self.budget())
+
+    def run_guide_step(self):
+        section = self.step.get()
+        if section not in engine.SECTIONS:
+            self.status.set("Run Guide and choose an available section.")
+            return
+        if self.guide_input != (self.path.get(), self.budget()):
+            self.status.set("Input changed. Run Guide again.")
+            return
+        self.start("analyze", self.path.get(), "--section", section, *self.budget())
+
+    def launch(self, check=False):
         values = {k: v.get() for k, v in self.fields.items()}
         try:
             args = json.loads(values["Arguments (JSON array)"] or "[]")
             if not isinstance(args, list) or not all(isinstance(x, str) for x in args):
                 raise ValueError("Expected an array of strings")
+            if any("\x00" in arg for arg in args):
+                raise ValueError("Arguments cannot contain a null character")
             if not values["Executable"] or not values["Output (new)"]:
                 raise ValueError("Select an executable and a new output directory")
         except ValueError as error:
             self.status.set(str(error))
             return
         cwd = values["Working directory"]
-        self.start("capture", "--exe", values["Executable"], "--output", values["Output (new)"],
+        self.start("readiness" if check else "capture", "--exe", values["Executable"], "--output", values["Output (new)"],
                    "--profile", self.profile.get(), "--delay", values["Delay"], "--duration", values["Seconds / frames"],
                    "--timeout", values["Timeout s"], *(["--cwd", cwd] if cwd else []), *("--arg=" + x for x in args))
 
@@ -240,8 +285,21 @@ class Window:
         if self.child:
             self.status.set("Operation in progress. Cancel or wait for completion.")
             return
-        self.operation = command
-        self.source = (args[0], list(args[1:])) if command == "analyze" else None
+        self.operation = "guide-section" if command == "analyze" and "--section" in args else command
+        self.source = (args[0], [arg for arg in args[1:] if arg != "--full"]) if command == "analyze" else None
+        if self.operation == "analyze":
+            self.step.set("")
+            self.step.configure(values=[])
+            self.display(self.guide, {})
+        if self.operation == "analyze" and not getattr(self, "automatic", False):
+            self.analyzed = None
+            self.report = {}
+            self.tools = [x for x in self.tools if x["status"] != "output"]
+            self.evidence_rows = []
+            self.populate()
+            self.display(self.details, {})
+            self.display(self.overview, {})
+            self.display(self.raw, {})
         self.temp = tempfile.TemporaryDirectory()
         self.signal = Path(self.temp.name) / "cancel"
         if command == "capture":
@@ -260,9 +318,25 @@ class Window:
         self.root.after(75, self.finish)
 
     def collect(self):
-        out, err = self.child.communicate()
         try:
-            self.inbox.put(json.loads(out))
+            out, err = self.child.communicate()
+        except (OSError, ValueError) as error:
+            try:
+                if getattr(self, "operation", None) == "capture":
+                    self.signal.touch()
+                    self.child.wait(timeout=6)
+                else:
+                    self.child.kill()
+                    self.child.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired) as cleanup:
+                error = f"{error}. Check process {self.child.pid}: {cleanup}"
+            self.inbox.put({"status": "error", "errors": [str(error)]})
+            return
+        try:
+            result = json.loads(out)
+            if not isinstance(result, dict) or not isinstance(result.get("status"), str):
+                raise ValueError
+            self.inbox.put(result)
         except ValueError:
             self.inbox.put({"status": "error", "errors": [err.decode(errors="replace") or "Cancelled"]})
 
@@ -271,6 +345,7 @@ class Window:
             self.root.after(75, self.finish)
             return
         data = self.inbox.get()
+        late = self.operation == "capture" and self.signal.exists() and data["status"] != "error"
         self.child = None
         self.temp.cleanup()
         self.progress.stop()
@@ -286,6 +361,28 @@ class Window:
         if self.operation == "discover":
             self.tools = [x for x in data["tools"] if x["status"] != "integrated"] + [
                 x for x in self.tools if x["status"] == "output"]
+        elif self.operation == "guide-section":
+            self.evidence_rows = []
+            self.display(self.details, data)
+            self.tabs.select(2)
+        elif self.operation == "readiness":
+            self.evidence_rows = []
+            self.display(self.details, data)
+            self.tabs.select(2)
+        elif self.operation == "guide":
+            sections = list(dict.fromkeys(step[3] for flow in data["workflows"].values()
+                                          for step in flow["steps"] if step[:3] == ["analyze", "INPUT", "--section"]
+                                          and step[3] in engine.SECTIONS))
+            self.step.configure(values=sections)
+            if sections:
+                self.step.current(0)
+            data = {"investigations": [{"topic": topic, **{k: flow[k] for k in ("question", "check", "unavailable")}}
+                                       for topic, flow in data["workflows"].items()],
+                    "coverage_advice": data["coverage_advice"], "errors": data["errors"],
+                    "status": data["status"], "errors_omitted": data["errors_omitted"],
+                    "advice_omitted": data["advice_omitted"]}
+            self.display(self.guide, data)
+            self.tabs.select(5)
         elif self.operation == "summary":
             self.copy(data)
         elif self.operation == "timeline":
@@ -307,9 +404,15 @@ class Window:
             self.tabs.select(0)
             if self.operation == "capture":
                 self.path.set(self.destination)
-                if data["status"] == "complete":
-                    self.analyze()
-                    if data.get("process_left_running"):
+                if late:
+                    self.status.set("Stop arrived after recording ended. " + self.status.get())
+                elif data["status"] == "complete":
+                    self.automatic = True
+                    try:
+                        self.analyze()
+                    finally:
+                        self.automatic = False
+                    if self.child and data.get("process_left_running"):
                         self.status.set(f"Analyzing. Process {data['pid']} is still running.")
         self.populate()
 

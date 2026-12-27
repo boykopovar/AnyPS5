@@ -17,6 +17,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestArenaDriverMemory.hpp"
@@ -169,6 +170,7 @@ Driver& Driver::Get() {
 
 Driver::~Driver() {
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
     GuestAllocations::GuestAllocationsSetGpuMapObserver_nid_postfix(nullptr);
     stop();
 }
@@ -242,6 +244,7 @@ void Driver::stop() {
     if (stopped) return;
     stopQueueCensus();
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
     if (!GuestMemory::StopHostWrites(1000)) std::fprintf(stderr, "[driver] a host write was still inside the driver's hook 1 s into the shutdown; stopping without waiting for it\n");
     LibcRequestShutdown_nid_postfix();
     {
@@ -304,6 +307,7 @@ Driver::Driver() {
         throw;
     }
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&GuestMemory::PrepareHostWrite);
+    GuestArena::GuestArenaSetArmGate_nid_no_patch([] { return Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::ArmBlocks); });
     GuestAllocations::GuestAllocationsSetGpuMapObserver_nid_postfix([](const GuestAllocations::Mapped& ranges, std::uint64_t generation) {
         const auto import = [&] {
             try {
@@ -586,6 +590,21 @@ void Driver::ResetReplayQueueState() {
     require(completed == accepted, "cannot reset replay queue state with submissions in flight");
     queues.clear();
     resetGraphics = false;
+}
+
+void Driver::SetPacketObserver(IPacketObserver* observer) {
+    packetObserver.store(observer, std::memory_order_release);
+}
+
+void Driver::FinishObservedWork(std::uint32_t queue) {
+    require(onWorkerThread(), "observed work is finished on the worker of its queue");
+    require(DrawPipeline::Depth() == 0, "observed work finishes on its queue's worker only with APS5_PIPELINED_DRAWS=0");
+    {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
+        std::lock_guard gpuLock(GuestMemory::GpuMutex());
+        recordDeferredLabels(device.Load().get(), queue);
+    }
+    waitVulkanIdle();
 }
 
 std::pair<std::uint64_t, std::uint64_t> Driver::SerialProgress() {

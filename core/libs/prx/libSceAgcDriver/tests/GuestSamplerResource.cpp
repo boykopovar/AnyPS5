@@ -1,6 +1,7 @@
 #include "GraphicsTests.hpp"
 #include "AllocationCounter.hpp"
 #include "Optimization/DescriptorBindingBuilder.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestSamplerResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
 #include <array>
@@ -681,6 +682,18 @@ void RunGuestSamplerResourceTests() {
     Require(result.addressModeV == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, "clamp mode 1 must decode to mirrored repeat");
     Require(result.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, "clamp mode 4 must decode to clamp-to-border");
 
+    Fields pointHalfBorder = nearest;
+    pointHalfBorder.clampX = 4;
+    pointHalfBorder.clampY = 4;
+    pointHalfBorder.clampZ = 4;
+    result = DecodeSamplerResource(pack(pointHalfBorder));
+    Require(result.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE && result.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, "clamp mode 4 with point XY filters must decode to clamp-to-edge");
+    Require(result.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, "clamp mode 4 on Z keeps clamp-to-border");
+    Fields linearMagHalfBorder = pointHalfBorder;
+    linearMagHalfBorder.xyMagFilter = 1;
+    result = DecodeSamplerResource(pack(linearMagHalfBorder));
+    Require(result.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER && result.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, "clamp mode 4 with a bilinear filter keeps clamp-to-border");
+
     Fields aniso = base;
     aniso.xyMagFilter = 2;
     aniso.xyMinFilter = 2;
@@ -926,6 +939,12 @@ void RunGuestSamplerResourceTests() {
     anisoOverride.xyMinFilter = 3;
     const auto linearPlain = DecodeSamplerResource(*SingleLevelSamplerWords(pack(anisoOverride), true, false));
     Require(!linearPlain.anisotropyEnable && linearPlain.magFilter == VK_FILTER_LINEAR && linearPlain.minFilter == VK_FILTER_LINEAR, "ANISO_OVERRIDE did not keep linear filtering");
+    {
+        const ShaderRecompiler::ScopedGcnGuestShadersOverride gcn(true);
+        Require(!SingleLevelSamplerWords(pack(anisoOverride), true, false).has_value(), "DISABLE_LSB_CEIL of a GCN S# removed anisotropy as ANISO_OVERRIDE");
+        Require(!SingleLevelSamplerWords(pack(anisoOverride), true, true).has_value(), "DISABLE_LSB_CEIL of a GCN S# changed a sampler of single-level and mipmapped images");
+    }
+    Require(SingleLevelSamplerWords(pack(anisoOverride), true, false).has_value(), "the GCN S# case left ANISO_OVERRIDE disabled for RDNA2 samplers");
 
     Fields badBlendZero = base;
     badBlendZero.blendZeroPrt = true;

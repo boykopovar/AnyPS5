@@ -26,6 +26,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <iostream>
@@ -640,6 +641,7 @@ void RequireRestartAfterConstantsReload(const LowBlock& block) {
 }
 
 int main() {
+    setenv("APS5_WRITE_EVIDENCE_AFTER", "4", 1);
     try {
         ShaderRecompiler::SetGcnGuestShaders(true);
         RequireProgramDecode();
