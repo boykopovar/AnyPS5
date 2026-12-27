@@ -11,6 +11,7 @@
 #include <spirv/unified1/GLSL.std.450.h>
 #include <spirv/unified1/spirv.hpp>
 #include "PipelineSpecialization.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -807,6 +808,45 @@ void MergeBlendTarget(SpirvEmitterState& state, std::size_t entry, std::uint32_t
     state.module.AddFunction(spv::OpStore, state.mergePendingVariables[entry], ConstantU32(state, 1u));
 }
 
+std::uint32_t Blend4444Color(SpirvEmitterState& state, const TargetMerge& merge, std::uint32_t color, std::uint32_t stored) {
+    namespace Packing = Packed4444Blend;
+    const auto mapping = merge.blendControl >> Packing::MappingShift;
+    const auto componentAt = [mapping](std::uint32_t field) { return (mapping >> (2u * field)) & 3u; };
+    const auto low = ConstantF32Value(state, 0.0f);
+    const auto high = ConstantF32Value(state, 1.0f);
+    const auto format = GetFormatInfo(IrBufferFormat::Format4_4_4_4UNorm);
+    std::array<std::uint32_t, 4> source{};
+    std::array<std::uint32_t, 4> destination{};
+    for (std::uint32_t field = 0; field < 4u; ++field) {
+        const auto component = componentAt(field);
+        source[component] = BlendGlsl(state, GLSLstd450NMin, BlendGlsl(state, GLSLstd450NMax, BlendComponent(state, color, field), low), high);
+        const auto nibble = EmitAndConstant(state, EmitBinaryU32(state, spv::OpShiftRightLogical, stored, ConstantU32(state, 4u * field)), 0xfu);
+        destination[component] = Unary(state, spv::OpBitcast, TypeF32(state), NormalizeFormatComponent(state, format, field, nibble));
+    }
+    TargetBlend blend{};
+    std::array<std::uint32_t, 4> result{};
+    for (std::uint32_t field = 0; field < 4u; ++field) {
+        const auto component = componentAt(field);
+        result[field] = low;
+        if ((merge.mask & (0xfu << (4u * field))) == 0u) continue;
+        const bool alpha = component == 3u;
+        const auto equation = (merge.blendControl >> (alpha ? Packing::AlphaShift : 0u)) & Packing::EquationMask;
+        const auto sourceFactor = BlendFactor(state, blend, equation & 0xfu, component, alpha, source, destination);
+        const auto destinationFactor = BlendFactor(state, blend, (equation >> 4u) & 0xfu, component, alpha, source, destination);
+        const auto operation = equation >> 8u;
+        if (operation == 3u || operation == 4u) {
+            const auto sourceTerm = BlendArithmetic(state, spv::OpFMul, source[component], sourceFactor);
+            const auto destinationTerm = BlendArithmetic(state, spv::OpFMul, destination[component], destinationFactor);
+            result[field] = BlendGlsl(state, operation == 3u ? GLSLstd450FMin : GLSLstd450FMax, sourceTerm, destinationTerm);
+        } else {
+            result[field] = BlendEquation(state, operation, sourceFactor, destinationFactor, source[component], destination[component]);
+        }
+    }
+    const auto merged = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 4u), merged, result[0], result[1], result[2], result[3]);
+    return merged;
+}
+
 void MergeColorTarget(SpirvEmitterState& state, std::size_t entry, std::uint32_t color) {
     const auto& merge = PixelInfo(state).merges[entry];
     if (merge.blend.enabled) return MergeBlendTarget(state, entry, color);
@@ -817,9 +857,11 @@ void MergeColorTarget(SpirvEmitterState& state, std::size_t entry, std::uint32_t
     const bool unorm = merge.packing == ColorExportPacking::Unorm10_11_11 || merge.packing == ColorExportPacking::Unorm10_11_11Truncated;
     const bool truncated = merge.packing == ColorExportPacking::Unorm4_4_4_4Truncated || merge.packing == ColorExportPacking::Unorm10_11_11Truncated;
     if (!floating && !unorm && !truncated && merge.packing != ColorExportPacking::Unorm4_4_4_4) FailEmit("a color target merge into an unsupported packing");
-    if (merge.blendControl != 0u && !floating && !unorm) FailEmit("a blending color target merge into a target other than 11_11_10 float or 10_11_11 unorm");
     const auto format = floating ? IrBufferFormat::Format10_11_11Float : unorm ? IrBufferFormat::Format11_11_10UNorm : IrBufferFormat::Format4_4_4_4UNorm;
-    const auto word = PackExport(state, format, merge.blendControl != 0u ? BlendPackedColor(state, format, color, stored, merge.blendControl) : color, truncated);
+    if (merge.blendControl != 0u) {
+        color = floating || unorm ? BlendPackedColor(state, format, color, stored, merge.blendControl) : Blend4444Color(state, merge, color, stored);
+    }
+    const auto word = PackExport(state, format, color, truncated);
     const auto kept = EmitBinaryU32(state, spv::OpBitwiseAnd, stored, ConstantU32(state, ~merge.mask));
     const auto merged = EmitOrU32(state, kept, EmitBinaryU32(state, spv::OpBitwiseAnd, word, ConstantU32(state, merge.mask)));
     state.module.AddFunction(spv::OpStore, state.mergeValueVariables[entry], merged);
@@ -938,8 +980,9 @@ std::uint32_t WidenedHalfWord(SpirvEmitterState& state, std::uint32_t half) {
 
 std::uint32_t ExportVector(SpirvValueEmitContext& ctx, std::uint32_t data, const ExportInfo& exp, bool uintOutput) {
     auto& state = ctx.state;
-    if (exp.compr && !uintOutput) {
-        const auto mode = MrtOutputMode(state, exp);
+    const auto mode = MrtOutputMode(state, exp);
+    const bool signedHalves = mode == 8u;
+    if (exp.compr && !uintOutput && !signedHalves) {
         const auto unpack = mode == 5u ? GLSLstd450UnpackUnorm2x16 : mode == 6u ? GLSLstd450UnpackSnorm2x16 : GLSLstd450UnpackHalf2x16;
         const auto words = mode == 4u ? EmitCompareU32Constant(state, spv::OpUGreaterThanEqual, state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ExportPackingBase + exp.index, static_cast<std::uint32_t>(ColorExportPacking::None)), static_cast<std::uint32_t>(ColorExportPacking::Uint)) : 0u;
         std::array<std::uint32_t, 4> f32 {ConstantF32(state, 0u), ConstantF32(state, 0u), ConstantF32(state, 0u), ConstantF32(state, 0x3f800000u)};
@@ -972,9 +1015,8 @@ std::uint32_t ExportVector(SpirvValueEmitContext& ctx, std::uint32_t data, const
         ConstantU32(state, 0u),
         ConstantU32(state, 0u),
         ConstantU32(state, 0u),
-        ConstantU32(state, uintOutput ? 1u : 0x3f800000u),
+        ConstantU32(state, uintOutput || signedHalves ? 1u : 0x3f800000u),
     };
-    const auto mode = MrtOutputMode(state, exp);
     const auto exported = exp.en & (mode == 1u ? 0x1u : mode == 2u || mode == 3u ? 0x3u : 0xfu);
     if (exp.compr) {
         for (std::uint32_t pair = 0; pair < 2u; pair++) {
@@ -988,7 +1030,7 @@ std::uint32_t ExportVector(SpirvValueEmitContext& ctx, std::uint32_t data, const
                     continue;
                 }
                 raw.at(component) = state.module.AllocateId();
-                state.module.AddFunction(spv::OpBitFieldUExtract, TypeU32(state), raw.at(component), packed, ConstantU32(state, lane * 16u), ConstantU32(state, 16u));
+                state.module.AddFunction(signedHalves ? spv::OpBitFieldSExtract : spv::OpBitFieldUExtract, TypeU32(state), raw.at(component), packed, ConstantU32(state, lane * 16u), ConstantU32(state, 16u));
             }
         }
     } else {
@@ -1015,8 +1057,8 @@ std::uint32_t ExportVector(SpirvValueEmitContext& ctx, std::uint32_t data, const
 
 std::uint32_t EmitRtzColorExport(SpirvValueEmitContext& ctx, const IrValue& inst, const ExportInfo& exp, bool uintOutput) {
     auto& state = ctx.state;
-    if (exp.compr && state.inputInfo.pixel != nullptr && exp.index < std::size(state.inputInfo.pixel->targetExportPacking) && state.inputInfo.pixel->targetExportPacking[exp.index] == ColorExportPacking::Sint) {
-        FailEmit("a compressed export into a signed integer color target is unsupported");
+    if (state.inputInfo.pixel != nullptr && exp.index < std::size(state.inputInfo.pixel->targetExportPacking) && state.inputInfo.pixel->targetExportPacking[exp.index] == ColorExportPacking::Sint && exp.en != 0u && exp.compr != (MrtOutputMode(state, exp) == 8u)) {
+        FailEmit("a signed integer color target takes a compressed SINT16_ABGR export or a raw 32-bit one");
     }
     const auto* data = inst.Argument(0)->Resolve();
     if (!exp.compr || exp.en != 15u || MrtOutputMode(state, exp) != 4u || data->Opcode() != IrOpcode::CompositeConstructU32x4 || data->UseCount() != 1u) {
@@ -1083,7 +1125,7 @@ void EmitAuxPositionExport(SpirvValueEmitContext& ctx, std::uint32_t data, const
         if ((exp.en & (1u << component)) == 0u) {
             continue;
         }
-        const auto output = DecodePositionExportComponent(state.inputInfo.vertex->paClVsOutCntl, exp.index, component);
+        const auto output = DecodePositionExportComponent(state.inputInfo.vertex->paClVsOutCntl, exp.index, component, GcnGuestShaders());
         if (output.layer || output.viewport) {
             const auto raw = ExportRawComponent(ctx, data, component);
             if (output.layer) {
@@ -1094,7 +1136,7 @@ void EmitAuxPositionExport(SpirvValueEmitContext& ctx, std::uint32_t data, const
             }
             if (output.viewport) {
                 const auto viewport = state.module.AllocateId();
-                state.module.AddFunction(spv::OpBitFieldUExtract, TypeU32(state), viewport, raw, ConstantU32(state, 16u), ConstantU32(state, 4u));
+                state.module.AddFunction(spv::OpBitFieldUExtract, TypeU32(state), viewport, raw, ConstantU32(state, GcnGuestShaders() ? 0u : 16u), ConstantU32(state, 4u));
                 const auto pointer = state.program.Resources().stage == IrShaderStage::Mesh ? MeshOutputPointer(state, StageOutputKind::ViewportIndex) : state.viewportIndexVariable;
                 state.module.AddFunction(spv::OpStore, pointer, viewport);
             }
@@ -1270,6 +1312,48 @@ void FlushTargetMerge(SpirvEmitterState& state, std::size_t entry) {
 
 void FlushColorTargetMerge(SpirvEmitterState& state) {
     for (std::size_t entry = 0; entry < state.mergePendingVariables.size(); ++entry) FlushTargetMerge(state, entry);
+}
+
+bool CountsSurvivingSamples(const SpirvEmitterState& state) {
+    if (state.program.Resources().stage != IrShaderStage::Pixel || state.inputInfo.pixel == nullptr) return false;
+    const auto& pixel = *state.inputInfo.pixel;
+    return !pixel.merges.empty() && pixel.psPixelKillEnable && !pixel.psEarlyZ;
+}
+
+void EmitSurvivingSampleCount(SpirvEmitterState& state) {
+    if (!CountsSurvivingSamples(state)) return;
+    const auto u32 = TypeU32(state);
+    const auto u64 = TypeScalarU64(state);
+    const auto widen = [&](std::uint32_t value) { return Unary(state, spv::OpUConvert, u64, value); };
+    const auto low = state.module.SpecializationConstant(u32, PipelineSpecialization::SampleCounterBase, 0u);
+    const auto high = state.module.SpecializationConstant(u32, PipelineSpecialization::SampleCounterBase + 1u, 0u);
+    const auto address = Binary(state, spv::OpBitwiseOr, u64, widen(low), Binary(state, spv::OpShiftLeftLogical, u64, widen(high), ConstantU32(state, 32u)));
+    const auto device = ConstantU32(state, spv::ScopeDevice);
+    const auto relaxed = ConstantU32(state, spv::MemorySemanticsMaskNone);
+    const auto add = [&](std::uint32_t word) {
+        const auto pointer = state.module.AllocateId();
+        state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, word);
+        const auto previous = state.module.AllocateId();
+        state.module.AddFunction(spv::OpAtomicIAdd, u32, previous, pointer, device, relaxed, ConstantU32(state, 1u));
+        return previous;
+    };
+    auto counts = EmitCompareU32Constant(state, spv::OpINotEqual, EmitOrU32(state, low, high), 0u);
+    if (state.pixelValidMaskVariable != 0u) {
+        const auto valid = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, u32, valid, state.pixelValidMaskVariable);
+        counts = Binary(state, spv::OpLogicalAnd, TypeBool(state), counts, EmitCompareU32Constant(state, spv::OpINotEqual, valid, 0u));
+    }
+    if (const auto helperVariable = InputVariableForKind(state, StageInputKind::HelperInvocation); helperVariable != 0u) {
+        const auto helper = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, TypeBool(state), helper, helperVariable);
+        counts = Binary(state, spv::OpLogicalAnd, TypeBool(state), counts, Unary(state, spv::OpLogicalNot, TypeBool(state), helper));
+    }
+    EmitIfCondition(state, counts, [&] {
+        const auto previous = add(address);
+        EmitIfCondition(state, EmitCompareU32Constant(state, spv::OpIEqual, previous, 0xffffffffu), [&] {
+            add(Binary(state, spv::OpIAdd, u64, address, widen(ConstantU32(state, 4u))));
+        });
+    });
 }
 
 namespace {
@@ -2346,8 +2430,13 @@ void EmitProgram(SpirvEmitterState& state) {
     if (state.program.Resources().stage == IrShaderStage::Pixel && state.inputInfo.pixel != nullptr && state.inputInfo.pixel->QuadMasked()) {
         const auto& pixel = *state.inputInfo.pixel;
         const auto quad = EmitQuadPixel(state);
-        auto bit = EmitBinaryU32(state, spv::OpBitwiseAnd, EmitBinaryU32(state, spv::OpShiftRightLogical, ConstantU32(state, pixel.quadPixelMask), quad), ConstantU32(state, 1u));
-        if (pixel.QuadSampleMaskPartial()) {
+        std::uint32_t bit = 0;
+        if (pixel.RuntimeQuadPixelMask()) {
+            const auto& layout = state.program.Metadata().bindings;
+            if (layout.runtimeStateDwords != (state.registrationModules ? RuntimeAbi::StateDwords : 0u) + RuntimeAbi::StateQuadPixelMaskDwords) FailEmit("the quad pixel mask has no word in the shader data layout");
+            const auto pixels = EmitShaderDataDwordLoad(state, layout.RuntimeStateDword() + layout.runtimeStateDwords - RuntimeAbi::StateQuadPixelMaskDwords);
+            bit = EmitBinaryU32(state, spv::OpBitwiseAnd, EmitBinaryU32(state, spv::OpShiftRightLogical, pixels, quad), ConstantU32(state, 1u));
+        } else {
             const auto top = ConstantU32(state, static_cast<std::uint32_t>(pixel.quadSampleMask[0]) | (static_cast<std::uint32_t>(pixel.quadSampleMask[1]) << 16u));
             const auto bottom = ConstantU32(state, static_cast<std::uint32_t>(pixel.quadSampleMask[2]) | (static_cast<std::uint32_t>(pixel.quadSampleMask[3]) << 16u));
             const auto lower = EmitCompareU32Constant(state, spv::OpIEqual, EmitBinaryU32(state, spv::OpBitwiseAnd, quad, ConstantU32(state, 2u)), 2u);
@@ -2360,11 +2449,10 @@ void EmitProgram(SpirvEmitterState& state) {
             bit = EmitBinaryU32(state, spv::OpBitwiseAnd, guestRasterized, covered);
             state.quadSampleCoverage = Unary(state, spv::OpBitcast, TypeI32(state), covered);
         }
-        const auto mask = static_cast<std::uint32_t>(pixel.quadPixelMask);
         const bool demoteCore = state.spirvVersion >= 0x00010600u;
         const bool demote = DemoteToHelperAvailable(state);
         if (!demote && state.requirements.neighbourLaneReads) {
-            throw std::runtime_error("the PA_SC_AA_MASK quad pixel mask " + std::to_string(mask) + " leaves helper pixels whose lanes the pixel program reads (implicit-LOD sampling, whole-quad mode or cross-lane reads), which needs the device's shaderDemoteToHelperInvocation");
+            throw std::runtime_error("a PA_SC_AA_MASK quad pixel mask leaves helper pixels whose lanes the pixel program reads (implicit-LOD sampling, whole-quad mode or cross-lane reads), which needs the device's shaderDemoteToHelperInvocation");
         }
         const auto uncovered = state.module.AllocateId();
         state.module.AddFunction(spv::OpIEqual, TypeBool(state), uncovered, bit, ConstantU32(state, 0u));
@@ -2405,6 +2493,7 @@ void EmitProgram(SpirvEmitterState& state) {
             state.module.AddFunction(spv::OpKill);
             EmitLabel(state, mergeLabel);
         }
+        EmitSurvivingSampleCount(state);
         EmitReturnReleasingScratch(state);
     } else {
         StructuredFunctionState functionState;

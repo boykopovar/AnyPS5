@@ -1,3 +1,4 @@
+import errno
 import gzip
 import json
 import os
@@ -188,6 +189,43 @@ class DiagnosticsTests(unittest.TestCase):
         self.trace.write_bytes(gzip.compress(plain.read_bytes()))
         self.assertIsNone(trace_item(SUMMARY)["metadata"]["summary"])
 
+    def test_trace_summary_sibling_case(self):
+        plain = self.trace.with_suffix("")
+        compressed = self.trace.read_bytes()
+        self.trace.unlink()
+        plain.write_bytes(gzip.decompress(compressed))
+        self.trace.with_suffix(".GZ").write_bytes(compressed)
+        (self.folder / "aps5-summary.jsonl").write_text(json.dumps(SUMMARY), encoding="utf8")
+
+        single = self.cli("analyze", plain)["artifacts"][0]
+        directory = self.cli("analyze", self.folder)["artifacts"]
+        scanned = next(item for item in directory if item["artifact"] == plain.name)
+        self.assertEqual(scanned["metadata"]["summary"], single["metadata"]["summary"])
+        self.assertEqual(scanned["performance"]["frames"], single["performance"]["frames"])
+        if self.trace.exists():
+            self.assertIsNone(scanned["metadata"]["summary"])
+
+    def test_trace_summary_overlong_alternate(self):
+        import diagnostics
+        plain = self.trace.with_suffix("")
+        plain.write_bytes(gzip.decompress(self.trace.read_bytes()))
+        self.trace.unlink()
+        (self.folder / "aps5-summary.jsonl").write_text(json.dumps(SUMMARY), encoding="utf8")
+        exists = Path.exists
+
+        def check(path):
+            if path == self.trace:
+                raise OSError(errno.ENAMETOOLONG, "File name too long", str(path))
+            return exists(path)
+
+        for source in (plain, self.folder):
+            with self.subTest(source=source), mock.patch.object(Path, "exists", check):
+                result = engine.analyze_capture(source, diagnostics.arguments(["analyze", str(source)]))
+                self.assertEqual(result["status"], "complete", result["errors"])
+                trace = next(item for item in result["artifacts"] if item["kind"] == "trace")
+                self.assertEqual(trace["metadata"]["summary"], SUMMARY)
+                self.assertEqual(trace["performance"]["frames"], 3)
+
     def test_case_insensitive_capture_extensions(self):
         capture_dir = self.folder / "upper"
         capture_dir.mkdir()
@@ -328,6 +366,47 @@ class DiagnosticsTests(unittest.TestCase):
         path.write_bytes(b"{}\n\xef\xbb\xbf{}\n")
         with self.assertRaisesRegex(ValueError, "aps5-summary.jsonl:2: invalid JSON"):
             engine.digest.load_summary_lines(path, max_bytes=100)
+
+    def test_incomplete_totals_are_not_event_loss(self):
+        path = self.folder / "aps5-summary.jsonl"
+        unbound = {"owned_draw_counts": {"OwnedDraw.unbound": 1}}
+        for details, lost in (({"trace_dropped_threads": {"worker": {"totals_full": True}}}, False),
+                              (unbound, False),
+                              (dict(unbound, interval_start_s=0, interval_end_s=1), False),
+                              ({}, True),
+                              ({"trace_dropped_threads": {"worker": {}}}, True),
+                              ({"trace_dropped_threads": {"gpu": {"totals_full": True, "events_lost": 3}}}, True)):
+            with self.subTest(details=details):
+                path.write_text(json.dumps(dict(SUMMARY, trace_dropped=True, **details)), encoding="utf-8")
+                report = self.cli("analyze", self.folder, code=7)
+                self.assertEqual(report["status"], "incomplete")
+                self.assertEqual([f["category"] for f in report["findings"]], ["loss"] if lost else [])
+                for item in report["artifacts"]:
+                    expected = "Summary reports incomplete trace data"
+                    if lost:
+                        expected = "Trace events dropped" if item["kind"] == "trace" else "Summary reports dropped events"
+                    self.assertIn(expected, item["quality"]["warnings"])
+
+    def test_loss_reason_survives_a_duration_mismatch(self):
+        end = {"name": "present window end", "ph": "i", "ts": 50000, "tid": 2}
+        self.trace.write_bytes(gzip.compress(json.dumps(EVENTS + [end]).encode()))
+        path = self.folder / "aps5-summary.jsonl"
+        for threads, lost in (({"worker": {"totals_full": True}}, False), ({"worker": {"events_lost": 3}}, True)):
+            with self.subTest(threads=threads):
+                path.write_text(json.dumps(dict(SUMMARY, trace_dropped=True, trace_dropped_threads=threads)), encoding="utf-8")
+                report = self.cli("analyze", self.trace, code=7)
+                self.assertEqual([f["category"] for f in report["findings"]], ["loss"] if lost else [])
+                self.assertEqual(report["artifacts"][0]["quality"]["warnings"][:2],
+                                 ["Summary duration disagrees with recorded window end",
+                                  "Trace events dropped" if lost else "Summary reports incomplete trace data"])
+
+    def test_malformed_interval_loss_details(self):
+        path = self.folder / "aps5-summary.jsonl"
+        row = dict(SUMMARY, interval_start_s=0, interval_end_s=1, trace_dropped=True)
+        for threads in ([], {"worker": 1}, {"worker": {"events_lost": -1}}):
+            with self.subTest(threads=threads):
+                path.write_text(json.dumps(dict(row, trace_dropped_threads=threads)), encoding="utf-8")
+                self.assertIn("trace_dropped_threads", self.cli("analyze", path, code=3)["errors"][0]["message"])
 
     def test_incomplete(self):
         marker = {"name": "trace buffer full", "ph": "i", "ts": 1500, "tid": 1, "args": {"events_lost": 8}}

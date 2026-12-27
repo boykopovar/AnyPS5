@@ -87,6 +87,8 @@ public:
     void WaitDeviceIdle();
     bool WaitSubmissionPacedFor(std::chrono::milliseconds timeout, bool allowGraphicsLabelWait);
     void ResetReplayQueueState();
+    void SetPacketObserver(IPacketObserver* observer);
+    void FinishObservedWork(std::uint32_t queue);
     std::uint32_t ReserveEopFlip(const FlipInfo& info);
     std::uint32_t ReserveEopFlipAt(const FlipInfo& info, std::uint32_t token);
     std::vector<std::uint32_t> PendingEopFlipTokens();
@@ -495,8 +497,11 @@ private:
     static bool labelTryEachPacket();
     static std::chrono::microseconds labelFlushDeadline();
     static std::chrono::microseconds labelIdleDeadline();
+    static std::chrono::microseconds labelIdleFallbackDeadline();
     static std::chrono::microseconds labelFlushBusyDeadline();
     static bool labelFlushDue();
+    static std::chrono::microseconds labelTrappedDeadline();
+    static bool pendingLabelDue(std::chrono::steady_clock::time_point now, std::chrono::microseconds deadline);
     static bool completionsPending();
     static bool reapEachPacket();
     static std::uint64_t batchCap();
@@ -580,6 +585,7 @@ private:
 
     std::list<std::uint64_t> dispatchOrder;
     AgcDriver::Mutex dispatchCacheMutex;
+    AgcDriver::Mutex splitTableCallMutex;
     std::unordered_map<std::uint64_t, std::vector<DispatchDonor>> dispatchDonors;
     DispatchRelocationCounters dispatchRelocationCounters;
     std::uint64_t dispatchCacheHits = 0;
@@ -647,6 +653,7 @@ private:
     std::vector<std::shared_ptr<VulkanDevice>> replacedDevices;
     std::stop_token shutdownToken = LibcShutdownToken_nid_postfix();
     DeviceUseGate deviceReplacement;
+    std::atomic<IPacketObserver*> packetObserver{nullptr};
     std::uint64_t accepted = 0;
     std::uint64_t completed = 0;
     std::uint64_t queue0ExecutingSerial = 0;
