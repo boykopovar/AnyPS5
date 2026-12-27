@@ -110,6 +110,26 @@ class ConfigureSeedStdoutTests(unittest.TestCase):
                     self.assertEqual(cache.read_bytes(), original)
                     self.assertEqual(list(root.iterdir()), [cache])
 
+    def test_nul_cache_input_fails_before_stdout_or_seed_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / "CMakeCache.txt"
+            cache.write_bytes(b"//Test FIRST\nFIRST:INTERNAL=1\n//Test SECOND\nSECOND:INTERNAL=a\0b\n")
+            seed = root / "seed.cmake"
+            sentinel = b"existing seed must survive\n"
+            seed.write_bytes(sentinel)
+            for arguments in (("--stdout",), (str(seed),)):
+                with self.subTest(arguments=arguments):
+                    result = subprocess.run([sys.executable, str(TOOL), str(cache), *arguments],
+                                            capture_output=True, text=True, encoding="utf-8")
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn(f"{cache}:4", result.stderr)
+                    self.assertIn("NUL byte", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertEqual(seed.read_bytes(), sentinel)
+                    self.assertEqual({path.name for path in root.iterdir()}, {cache.name, seed.name})
+
 
 class ConfigureSeedPathTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, "mkfifo"), "requires named pipes")
