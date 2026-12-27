@@ -1617,6 +1617,7 @@ struct WriteTracker {
     struct Leaf {
         std::array<std::uint64_t, LeafBlocks> blocks{};
         std::array<std::uint64_t, LeafBlocks> cpuBlocks{};
+        std::array<std::uint64_t, LeafBlocks> driverBlocks{};
         std::array<std::uint64_t, LeafBlocks / CoarseBlocks> coarseBlocks{};
 #ifdef _WIN32
         std::array<std::uint64_t, LeafBlocks> hintBlocks{};
@@ -2100,6 +2101,11 @@ struct WriteTracker {
         return leaf != nullptr ? leaf->cpuBlocks[block % LeafBlocks] : 0;
     }
 
+    std::uint64_t driverStampOf(std::uint64_t block) const {
+        const auto& leaf = leaves[block / LeafBlocks];
+        return leaf != nullptr ? leaf->driverBlocks[block % LeafBlocks] : 0;
+    }
+
     bool storedOver(std::uint64_t address, std::uint64_t end, std::uint64_t generation, bool walked, bool storesOnly = false) const {
         for (auto block = blockOf(address); block <= blockOf(end - 1); ++block) {
             if (stampOf(block) <= generation) continue;
@@ -2231,6 +2237,7 @@ struct WriteTracker {
             coarse = std::max(coarse, stampGeneration);
         }
         if (cpu) leaf.cpuBlocks[block % LeafBlocks] = stampGeneration;
+        else leaf.driverBlocks[block % LeafBlocks] = stampGeneration;
         if (stored) bumpSubscriptions(blockBegin(block), WriteBlockBytes, kind == StampKind::Driver ? WriteBumpSource::Driver : WriteBumpSource::Cpu);
     }
 };
@@ -3425,8 +3432,15 @@ void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
             continue;
         }
         GuestArena::GuestArenaCompareWhenShared_nid_no_patch(static_cast<std::uintptr_t>(begin), bytes);
-        tracker.rewatching = true;
-        const bool walked = walkWrites(tracker, begin, end, StampKind::Cpu);
+        bool walked = true;
+        for (auto from = begin; walked && from < end;) {
+            const bool watched = tracker.coverage.Covers(from, WritePageBytes);
+            auto to = from + WritePageBytes;
+            while (to < end && tracker.coverage.Covers(to, WritePageBytes) == watched) to += WritePageBytes;
+            tracker.rewatching = !watched;
+            walked = walkWrites(tracker, from, to, StampKind::Cpu);
+            from = to;
+        }
         tracker.rewatching = false;
         if (!walked || !tracker.coverage.Restore(begin, bytes)) continue;
         clearExplicitUnwatchPages(begin, bytes);
@@ -3591,6 +3605,7 @@ static bool rewatchedSince(std::uint64_t address, std::size_t bytes, std::uint64
             return stored != stamps.end() && stored->second > generation;
         };
         if (tracker.anyGenuineStamp.load(std::memory_order_acquire) && (storedSince(tracker.genuineStamps) || (!acceptUnwatchedStores && storedSince(tracker.unwatchedStamps)))) return false;
+        if (tracker.driverStampOf(block) > generation) return false;
         const auto stamp = tracker.stampOf(block);
         if (stamp <= generation) continue;
         const auto found = tracker.rewatchStamps.find(block);

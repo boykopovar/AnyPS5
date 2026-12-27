@@ -348,6 +348,16 @@ void DrawBeforeRewatch(AgcDriver::VulkanDevice& device, const DepthFastClearHarn
     AgcDriver::GuestMemory::Rewatch(watchedAgain);
     AgcDriver::GuestMemory::BumpCollectEpoch();
     expect(3u, stencil ? Block : Block / sizeof(float), "what the CPU wrote before the memory was watched again");
+    if (!stencil) return;
+    draw(1u);
+    const std::vector<std::byte> stored(Block, std::byte{2});
+    AgcDriver::GuestMemory::Write(begin, stored);
+    AgcDriver::GuestMemory::Unwatch(begin + 4096u, 4096u);
+    AgcDriver::GuestMemory::Rewatch(std::array<std::pair<std::uint64_t, std::uint64_t>, 1>{{{begin + 4096u, begin + 8192u}}});
+    DepthFastClearHarness::DrawOptions options{.depthTest = false, .stencilTest = true};
+    options.stencil = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL, 0xffu, 0u, 2u};
+    const auto passed = Draw(device, shaders, target, options);
+    Require(passed == Covered, std::to_string(passed) + " of " + std::to_string(Covered) + " samples hold what the driver stored into a stencil plane before one of its pages was watched again");
 }
 
 void DrawBlendKeepingMemory(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& compiled, std::uint64_t address) {
