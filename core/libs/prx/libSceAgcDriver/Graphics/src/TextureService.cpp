@@ -93,6 +93,11 @@ bool KeyMatchesUse(const DeviceImageKeys::Key& key, const BindlessUse& use) {
     return use.samplerClass == Heap::TableSamplerClass || std::equal(use.sampler.begin(), use.sampler.end(), key.begin() + Abi::SamplerWord);
 }
 
+bool OverlapsSorted(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint64_t begin, std::uint64_t end) {
+    const auto after = std::partition_point(ranges.begin(), ranges.end(), [&](const auto& range) { return range.first < end; });
+    return after != ranges.begin() && begin < std::prev(after)->second;
+}
+
 }
 
 BindlessRefusalKind ClassifyBindlessRefusal(std::string_view reason) {
@@ -1325,23 +1330,33 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> TextureService::collectPerU
         ranges.emplace_back(resolution.address, resolution.address + resolution.bytes);
         ranges.emplace_back(resolution.keyAddress, resolution.keyAddress + resolution.keyBytes);
     }
+    if (ranges.empty()) return ranges;
     std::sort(ranges.begin(), ranges.end());
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
-    for (const auto& range : ranges) {
-        if (!merged.empty() && range.first <= merged.back().second) merged.back().second = std::max(merged.back().second, range.second);
-        else merged.push_back(range);
-    }
-    if (merged.empty()) return merged;
+    const auto merge = [&] {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
+        for (const auto& range : ranges) {
+            if (!merged.empty() && range.first <= merged.back().second) merged.back().second = std::max(merged.back().second, range.second);
+            else merged.push_back(range);
+        }
+        return merged;
+    };
+    const auto collected = [&](const auto& range) { return memory->Collect(range.first, static_cast<std::size_t>(range.second - range.first)) != 0u; };
+    auto untracked = merge();
     lock.unlock();
-    std::erase_if(merged, [&](const auto& range) { return memory->Collect(range.first, static_cast<std::size_t>(range.second - range.first)) != 0u; });
+    std::erase_if(untracked, collected);
+    if (!untracked.empty()) {
+        ranges.erase(std::unique(ranges.begin(), ranges.end()), ranges.end());
+        std::erase_if(ranges, [&](const auto& range) { return !OverlapsSorted(untracked, range.first, range.second) || collected(range); });
+        untracked = merge();
+    }
     lock.lock();
-    return merged;
+    return untracked;
 }
 
 bool TextureService::keepsPerUse(const BindlessResolution& resolution, std::span<const std::pair<std::uint64_t, std::uint64_t>> untracked) {
     if (resolution.keyGeneration == 0u || resolver->LookupSerial() != resolution.lookupSerial) return false;
     const auto unwritten = [&](std::uint64_t address, std::uint64_t bytes, std::uint64_t generation) {
-        if (std::any_of(untracked.begin(), untracked.end(), [&](const auto& range) { return address < range.second && range.first < address + bytes; })) return false;
+        if (OverlapsSorted(untracked, address, address + bytes)) return false;
         return !memory->WritePending(address, static_cast<std::size_t>(bytes)) && memory->Unchanged(address, static_cast<std::size_t>(bytes), generation);
     };
     return unwritten(resolution.address, resolution.bytes, resolution.generation) && unwritten(resolution.keyAddress, resolution.keyBytes, resolution.keyGeneration) && resolver->Reuse(resolution);

@@ -368,10 +368,11 @@ std::optional<std::uint64_t> DriverBindlessResolver::LookupSerial() {
 bool DriverBindlessResolver::Reuse(const BindlessResolution& resolution) {
     const auto* texture = static_cast<const Texture*>(resolution.owner.get());
     if (texture == nullptr || texture->Released()) return false;
-    const auto* source = texture->StorageSource();
-    if (source == nullptr) return true;
-    if (!source->Cached()) return false;
-    source->NoteProved();
+    if (const auto* source = texture->StorageSource(); source != nullptr) {
+        if (!source->Cached()) return false;
+        source->NoteProved();
+    }
+    texture->NoteKept();
     return true;
 }
 

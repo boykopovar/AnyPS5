@@ -3471,7 +3471,7 @@ void quietDccPressureTests(const Device& device) {
     TextureService::Options options;
     options.worker = false;
     options.idleSubmits = 1u;
-    options.budgetBytes = 16u * TextureService::PageBytes;
+    options.budgetBytes = 8u * TextureService::PageBytes;
     options.deviceRoomSource = [] { return TextureService::DeviceRoom{8ull << 30u, 20ull << 30u}; };
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
     fixture.resolver->dcc = {Idle, Kept};
@@ -3542,13 +3542,112 @@ void quietDccRetirementTests(const Device& device) {
     }
     Recorder::FailNextOpensForTest(0u);
     Require(failed, "the fixture did not fail the budget eviction's retirement");
+    std::uint64_t retired = 0;
+    for (std::uint32_t record = 0; record < 4u; ++record) retired += fixture.table->Find(fixture.Key(record)).has_value() ? 0u : 1u;
+    Require(retired != 0u, "the failed retirement took no key out of the shader's table");
+    const auto commits = fixture.resolver->commits.load();
     service.Serve(served, recorder);
+    Require(fixture.resolver->commits.load() - commits == retired, "the serve after the failed retirement looked up " + std::to_string(fixture.resolver->commits.load() - commits) + " entries, expected the " + std::to_string(retired) + " whose keys had left the shader's table");
     for (std::uint32_t record = 0; record < 4u; ++record) {
         const auto found = service.Find(fixture.Key(record));
         Require(found.has_value() && found == fixture.table->Find(fixture.Key(record)), "a DCC entry was kept although a failed retirement had taken its key out of the shader's table");
     }
     recorder.Sync();
     std::cout << "kept DCC entries, failed retirement: every key is in the shader's table after the next serve\n";
+}
+
+void quietDccCollectionTests(const Device& device) {
+    constexpr std::uint32_t First = 20u;
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    fixture.resolver->dcc = {First, First + 1u, First + 2u};
+    fixture.resolver->keyed = fixture.resolver->dcc;
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(First, 3u))};
+    service.Serve(served, recorder);
+    const auto serve = [&](std::uint64_t kept, std::uint64_t refreshed, const std::string& label) {
+        const auto before = service.Totals();
+        service.Serve(served, recorder);
+        const auto after = service.Totals();
+        const auto keptNow = after.dccKept - before.dccKept;
+        const auto refreshedNow = after.dccRefreshed - before.dccRefreshed;
+        Require(keptNow == kept && refreshedNow == refreshed, label + ": kept " + std::to_string(keptNow) + " and refreshed " + std::to_string(refreshedNow) + " entries, expected " + std::to_string(kept) + " and " + std::to_string(refreshed));
+    };
+    serve(3u, 0u, "nothing written");
+    fixture.memory->watchedSurface = fixture.resolver->Surface(First + 1u);
+    fixture.memory->hookOnRetry = true;
+    serve(3u, 0u, "only the merged range of the adjacent surfaces cannot be collected");
+    fixture.memory->hookOnRetry = false;
+    fixture.memory->watchedSurface = 0u;
+    fixture.memory->untracked = std::pair{fixture.resolver->Surface(First + 1u), fixture.resolver->Surface(First + 2u)};
+    serve(2u, 1u, "the surface between two others cannot be collected");
+    fixture.memory->untracked.reset();
+    recorder.Sync();
+    std::cout << "kept DCC entries, failed collection: only the entry whose own range cannot be collected is looked up again\n";
+}
+
+void quietDccCeilingTests(const Device& device) {
+    using AgcDriver::Graphics::TextureCacheUsage;
+    using ShaderRecompiler::ResourceMaterializer;
+    constexpr std::uint32_t IdleTextures = 3u;
+    auto context = device.GetContext();
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    const QuietDccBlock block(3u + IdleTextures);
+    if (block.memory == nullptr) {
+        std::cout << "kept DCC entries over the cache's ceiling skipped: guest memory is not write watched\n";
+        return;
+    }
+    const auto image = quietDccImage();
+    const auto interfaceId = ResourceMaterializer::RegisterBindlessInterface(image, ResourceMaterializer::RuntimeImageModes(image));
+    const auto words = DccDescriptor(block.Address(0u), block.Address(1u));
+    const auto key = Abi::MakeKey(words, interfaceId, 0u);
+    const QuietDccTextures clearTextures{context.device};
+    const auto capacities = DescriptorHeap::DeviceCapacities(context);
+    BindlessTable table(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, 64u), std::min(capacities.storageImages, 64u)});
+    Recorder recorder(context, device.Timeline());
+    recorder.Activate();
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    AgcDriver::Graphics::ClearCachedTextures(context.device);
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(table, std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(context), std::make_shared<AgcDriver::Graphics::GuestBindlessMemory>(), options);
+    auto serving = context;
+    serving.textureService = &service;
+    const std::array<BindlessTableRegistration, 1> tables{BindlessTableRegistration{reinterpret_cast<std::uint64_t>(words.data()), 1u, 32u, {BindlessUse{interfaceId, 0u, {}}}}};
+    const auto serve = [&] {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto before = service.Totals().dccKept;
+        AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+        recorder.Sync();
+        return service.Totals().dccKept - before;
+    };
+    const auto sample = [&](std::uint32_t index) {
+        static_cast<void>(AgcDriver::Graphics::CachedSampledTexture(context, GuestDescriptor(block.Address(2u + index), GuestBlock::SurfaceSide)));
+        recorder.Sync();
+    };
+    AgcDriver::Graphics::PrimeBindlessTables(serving, tables);
+    for (std::uint32_t round = 0; round < 3u; ++round) serve();
+    const auto one = TextureCacheUsage().sampledBytes;
+    for (std::uint32_t index = 0; index < IdleTextures; ++index) sample(index);
+    Require(one != 0u && TextureCacheUsage().sampledBytes == (1u + IdleTextures) * one, "the fixture's textures do not take the same memory in the cache");
+    Require(serve() == 1u, "the entry was not kept before the cache went over its ceiling");
+    const auto owner = service.Owner(key);
+    struct Budget {
+        explicit Budget(std::uint64_t bytes) { AgcDriver::Graphics::OverrideCacheBudgetForTest(bytes); }
+        ~Budget() { AgcDriver::Graphics::OverrideCacheBudgetForTest(0u); }
+    };
+    {
+        const Budget budget(3u * one);
+        sample(IdleTextures);
+        Require(TextureCacheUsage().sampledBytes == 3u * one, "the cache did not evict down to its budget");
+    }
+    Require(serve() == 1u && service.Owner(key) == owner, "the cache evicted the texture of a kept entry before textures that were used less recently");
+    std::cout << "kept DCC entries over the cache's ceiling: older idle textures are evicted first\n";
 }
 
 class AliasedMemory {
@@ -3577,7 +3676,9 @@ private:
     std::array<void*, 2> views{};
 };
 
-void quietDccAliasTests(const Device& device) {
+bool quietDccAliasTests(const Device& device) {
+    using AgcDriver::Graphics::RuntimeSwitch;
+    namespace RuntimeSwitches = AgcDriver::Graphics::RuntimeSwitches;
     using ShaderRecompiler::ResourceMaterializer;
     auto context = device.GetContext();
     AgcDriver::Graphics::TextureDetiler detiler(context);
@@ -3587,7 +3688,7 @@ void quietDccAliasTests(const Device& device) {
     block.Fill(0u, 1u, 0xffu);
     if (!AgcDriver::GuestMemory::Watched(block.Address(0u), 2u * QuietDccBlock::Bytes)) {
         std::cout << "kept DCC alias writes skipped: direct memory is not write watched\n";
-        return;
+        return false;
     }
     const auto image = quietDccImage();
     const auto interfaceId = ResourceMaterializer::RegisterBindlessInterface(image, ResourceMaterializer::RuntimeImageModes(image));
@@ -3645,12 +3746,28 @@ void quietDccAliasTests(const Device& device) {
     reads(0x35353535u, "a serve in a new epoch after an alias write of the surface");
     settle(0x35353535u, "after the second alias write of the surface");
 
+    for (const bool keeps : {true, false}) {
+        const std::string label = keeps ? "with the keep" : "with APS5_NO_BINDLESS_DCC_KEEP";
+        RuntimeSwitches::Assign(RuntimeSwitch::NoBindlessDccKeep, !keeps);
+        serve(true);
+        const auto held = AgcDriver::GuestMemory::ThreadCollectEpoch();
+        block.Fill(1u, 1u, 0u, QuietDccBlock::KeyBytes);
+        Require(serve(false) == (keeps ? 1u : 0u) && AgcDriver::GuestMemory::ThreadCollectEpoch() == held, "the serve after a key write in the same epoch did not take the expected path " + label);
+        reads(0x35353535u, "a serve in the epoch that had already collected the keys, " + label);
+        serve(true);
+        reads(0u, "a serve in the next epoch after an alias write of the keys, " + label);
+        block.Fill(1u, 1u, 0xffu, QuietDccBlock::KeyBytes);
+        RuntimeSwitches::Assign(RuntimeSwitch::NoBindlessDccKeep, false);
+        settle(0x35353535u, "after the keys were restored, " + label);
+    }
+
     block.Fill(1u, 1u, 0u, QuietDccBlock::KeyBytes);
     static_cast<void>(present());
     Require(serve(true) == 0u, "an entry was kept although its keys were written through another view before the present");
     reads(0u, "a fast clear stored through another view of the keys");
     settle(0u, "after the alias write of the keys");
-    std::cout << "kept DCC entries, alias writes: a surface write is seen by the next present and by a serve in the next epoch, a key write by a serve in the next epoch\n";
+    std::cout << "kept DCC entries, alias writes: a surface write is seen by the next present and by a serve in the next epoch, a key write by a serve in the next epoch, with and without the keep\n";
+    return true;
 }
 
 void driverTests(const Device& device) {
@@ -4755,8 +4872,13 @@ int main(int argc, char** argv) {
             quietDccClearTests(*device);
             quietDccPressureTests(*device);
             quietDccRetirementTests(*device);
-            quietDccAliasTests(*device);
+            quietDccCollectionTests(*device);
+            quietDccCeilingTests(*device);
             return AgcDriver::GuestMemory::WriteWatched() ? 0 : Skipped;
+        }
+        if (mode == "--quiet-dcc-alias") {
+            AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoBindlessDccKeep, false);
+            return quietDccAliasTests(*device) ? 0 : Skipped;
         }
         if (mode == "--per-use-gain") {
             perUseGainTests(*device);
