@@ -286,6 +286,18 @@ int main() {
     }
     const auto oddJpeg = Decoder::Jpeg::Encode(odd, 31, 23, 3, 95, Decoder::Jpeg::Sampling::Yuv420);
     for (const std::uint32_t denominator : {2u, 4u, 8u}) {
+        const std::uint32_t scaledWidth = Decoder::Jpeg::ScaledDimension(31, denominator);
+        const std::uint32_t scaledHeight = Decoder::Jpeg::ScaledDimension(23, denominator);
+        std::vector<std::uint8_t> tightRgb(static_cast<std::size_t>(scaledWidth) * scaledHeight * 3);
+        std::uint32_t decodedWidth = 0;
+        std::uint32_t decodedHeight = 0;
+        std::uint32_t sourceChannels = 0;
+        Require(Decoder::Jpeg::DecodeInto(oddJpeg, denominator, Decoder::Jpeg::PixelFormat::Rgb, tightRgb, 0,
+                                          decodedWidth, decodedHeight, sourceChannels));
+        Require(decodedWidth == scaledWidth && decodedHeight == scaledHeight && sourceChannels == 3);
+    }
+
+    for (const std::uint32_t denominator : {2u, 4u, 8u}) {
         const auto scaled = Decoder::Jpeg::DecodeScaled(oddJpeg, denominator);
         Require(scaled.has_value() && scaled->channels == 3);
         Require(scaled->width == Decoder::Jpeg::ScaledDimension(31, denominator) && scaled->height == Decoder::Jpeg::ScaledDimension(23, denominator));
