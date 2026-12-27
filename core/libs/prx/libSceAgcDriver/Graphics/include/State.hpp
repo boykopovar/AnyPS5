@@ -320,6 +320,7 @@ bool DepthStencilWrites(const State& state);
 bool DepthStencilTests(const State& state);
 std::uint32_t LateTestMergeSplitTargets(const Registers& context, const State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel, std::span<const std::uint32_t> capabilities);
 std::vector<ShaderRecompiler::TargetMerge> ExportTargetMerges(const State& state);
+void DropUnwrittenExports(const State& state, ShaderRecompiler::ShaderPixelStageInfo& pixel);
 ShaderRecompiler::RasterPrimitive RasterPrimitiveOf(const State& state);
 bool RasterizesPointsOrLines(const State& state);
 bool CollapsedViewportDrawsNothing(const State& state);

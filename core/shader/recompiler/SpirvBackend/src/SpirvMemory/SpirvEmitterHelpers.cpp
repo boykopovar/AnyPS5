@@ -552,6 +552,7 @@ void DefineOutputs(SpirvEmitterState& state) {
             if (pixelMrt) {
                 const auto& merges = PixelInfo(state).merges;
                 if (std::ranges::find(merges, binding.index, &TargetMerge::target) != merges.end()) break;
+                if (binding.index != 0u && binding.index < std::size(PixelInfo(state).targetOutputMode) && PixelInfo(state).targetOutputMode[binding.index] == 0u) break;
             }
             const bool uintOutput = pixelMrt && binding.index < std::size(PixelInfo(state).targetOutputMode) && PixelInfo(state).targetOutputMode[binding.index] == 7u;
             const auto type = uintOutput ? TypeU32Vector(state, 4u) : TypeF32Vector(state, 4u);

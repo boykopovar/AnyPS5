@@ -244,7 +244,8 @@ std::vector<std::uint8_t> Version66Bytes(std::vector<std::uint8_t> bytes) {
 std::vector<std::uint8_t> WithoutTessellationTail(std::vector<std::uint8_t> bytes) {
     if (bytes.size() <= 4u || bytes[4] != ShaderRecompiler::TessellationConstantsRequestVersion) return bytes;
     const auto replay = ShaderRecompiler::RequestSerializer{}.Deserialize(EncodeBase64(bytes));
-    constexpr std::array<std::uint8_t, 16> defaults{0u, 0u, 1u};
+    std::array<std::uint8_t, 22> defaults{0u, 0u, 1u};
+    defaults[18] = ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true) ? 1u : 0u;
     const auto at = bytes.end() - static_cast<std::ptrdiff_t>(defaults.size()) - (replay.request.graphics->emulateBarycentrics ? 1 : 0);
     Require(std::equal(defaults.begin(), defaults.end(), at));
     bytes.erase(at, at + static_cast<std::ptrdiff_t>(defaults.size()));
@@ -955,7 +956,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u, 71u, 72u, 73u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 84u, 91u, 93u, 113u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u, 71u, 72u, 73u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 84u, 91u, 94u, 113u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1430,7 +1431,7 @@ void VerifySingleSampleVersion63() {
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
         }
     }
-    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{70u, 3u}, std::pair{75u, 3u}, std::pair{84u, 3u}, std::pair{93u, 3u}}) {
+    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{70u, 3u}, std::pair{75u, 3u}, std::pair{84u, 3u}, std::pair{94u, 3u}}) {
         auto invalid = first;
         invalid[4] = version;
         invalid[ditherByte] = dither;
@@ -1439,6 +1440,23 @@ void VerifySingleSampleVersion63() {
             static_cast<void>(serializer.Deserialize(EncodeBase64(invalid)));
         } catch (const std::runtime_error&) {
             rejected = true;
+        }
+        Require(rejected);
+    }
+    request.target.bindlessImages = true;
+    request.context.pixel->ditheredAlphaSamples = 1u;
+    request.context.pixel->singleSampleDither = ShaderRecompiler::SingleSampleDither::E701;
+    const auto bindless = DecodeBase64(serializer.Serialize(request));
+    const auto replay = serializer.Deserialize(EncodeBase64(bindless));
+    Require(bindless[4] == 74u && replay.request.target.bindlessImages && replay.runtimeGraphicsFields == ShaderRecompiler::RuntimeGraphicsFieldsOff);
+    Require(bindless.at(ditherByte) == 3u && replay.request.context.pixel->singleSampleDither == ShaderRecompiler::SingleSampleDither::E701);
+    for (auto invalid : {first, bindless}) {
+        invalid[ditherByte] = 5u;
+        bool rejected = false;
+        try {
+            static_cast<void>(serializer.Deserialize(EncodeBase64(invalid)));
+        } catch (const std::runtime_error& error) {
+            rejected = std::string_view(error.what()) == "RequestSerializer: invalid alpha-to-coverage dither value";
         }
         Require(rejected);
     }
@@ -1957,22 +1975,217 @@ void VerifyDescriptorLimits() {
     Require(serializer.Serialize(replay.request) == encoded);
 }
 
+void VerifyGraphicsFields() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    const DescriptorTargetLimits limits{.heapSampledImages = 1024u, .missingPlaceholderHeaps = 5u};
+    for (const bool heap : {false, true}) {
+        for (const bool fragmentSubgroups : {false, true}) {
+            for (const bool withLimits : {false, true}) {
+                for (const auto gcn : {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+                    RecompileRequest request{};
+                    request.target.waveLdsMemoryBarriers = true;
+                    request.target.splitWaveGroups = true;
+                    request.target.bindlessImages = heap;
+                    request.target.bindlessFragmentSubgroups = fragmentSubgroups;
+                    request.gcnGuestShaders = gcn;
+                    if (withLimits) request.target.descriptorLimits = limits;
+                    request.graphics.emplace();
+                    request.graphics->specializedImageSelectors = true;
+                    request.graphics->emulateBarycentrics = true;
+                    const auto encoded = serializer.Serialize(request);
+                    Require(RequestSerializer::Version(encoded) == GraphicsFieldsRequestVersion);
+                    const auto replay = serializer.Deserialize(encoded);
+                    Require(replay.request.target.bindlessImages == heap && replay.request.target.bindlessFragmentSubgroups == fragmentSubgroups && replay.request.gcnGuestShaders == gcn);
+                    Require(replay.request.target.waveLdsMemoryBarriers && replay.request.target.splitWaveGroups);
+                    Require(replay.request.target.descriptorLimits == request.target.descriptorLimits);
+                    Require(replay.request.graphics->specializedImageSelectors && replay.request.graphics->emulateBarycentrics);
+                    Require(replay.runtimeGraphicsFields.has_value() && replay.runtimeDescriptorFields == PipelineSpecialization::RuntimeDescriptorFields(true));
+                    Require(serializer.Serialize(replay.request) == encoded);
+                    auto invalid = DecodeBase64(encoded);
+                    invalid[invalid.size() - 7u] = 3u;
+                    bool rejected = false;
+                    try {
+                        static_cast<void>(serializer.Deserialize(EncodeBase64(invalid)));
+                    } catch (const std::runtime_error& error) {
+                        rejected = std::string_view(error.what()) == "RequestSerializer: invalid run-time graphics fields mode";
+                    }
+                    Require(rejected);
+                }
+            }
+        }
+    }
+    const std::vector<std::uint32_t> state{3u, 7u, 11u, 13u, 17u};
+    RecompileRequest split{};
+    split.context.splitState = state;
+    split.graphics.emplace();
+    split.graphics->specializedImageSelectors = true;
+    const auto encoded = serializer.Serialize(split);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(RequestSerializer::Version(encoded) == GraphicsFieldsRequestVersion && std::ranges::equal(replay.request.context.splitState, state));
+    Require(serializer.Serialize(replay.request) == encoded);
+    const std::vector<std::uint32_t> lifted{0x1e8cu, 0x1ea4u};
+    split.context.liftedOffsets = lifted;
+    split.graphics->emulateBarycentrics = true;
+    const auto liftedText = serializer.Serialize(split);
+    const auto liftedReplay = serializer.Deserialize(liftedText);
+    Require(RequestSerializer::Version(liftedText) == GraphicsFieldsRequestVersion && std::ranges::equal(liftedReplay.request.context.splitState, state));
+    Require(std::ranges::equal(liftedReplay.request.context.liftedOffsets, lifted) && liftedReplay.request.graphics->emulateBarycentrics);
+    Require(serializer.Serialize(liftedReplay.request) == liftedText && replay.request.context.liftedOffsets.empty());
+}
+
+bool Refused(const std::vector<std::uint8_t>& bytes, std::string_view reason) {
+    try {
+        static_cast<void>(ShaderRecompiler::RequestSerializer{}.Deserialize(EncodeBase64(bytes)));
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()) == reason;
+    }
+    return false;
+}
+
+constexpr std::array WrittenVersions{74u, 82u, 83u, 89u, 92u, 93u, 95u, 109u, 110u, 111u, 112u};
+
+void VerifyRequestLayouts() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    const bool descriptorFields = PipelineSpecialization::RuntimeDescriptorFields(true);
+    const auto mode = !PipelineSpecialization::RuntimeGraphicsFields(false) ? RuntimeGraphicsFieldsOff : PipelineSpecialization::RuntimeGraphicsFormats(false) ? RuntimeGraphicsFieldsAll : RuntimeGraphicsFieldsStride;
+    DescriptorTargetLimits limits{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u, 0x00f0e0d0c0b0a090ull};
+    const auto append = [](std::vector<std::uint8_t>& bytes, std::uint64_t value, std::uint32_t count) {
+        for (std::uint32_t byte = 0u; byte < count; ++byte) bytes.push_back(static_cast<std::uint8_t>(value >> (8u * byte)));
+    };
+    for (std::uint32_t options = 0u; options < 256u; ++options) {
+        const bool shared = (options & 1u) != 0u;
+        const bool withLimits = (options & 2u) != 0u;
+        const bool heap = (options & 4u) != 0u;
+        const bool fragmentSubgroups = (options & 8u) != 0u;
+        const bool selectors = (options & 16u) != 0u;
+        const bool barycentrics = (options & 32u) != 0u;
+        const bool coupled = (options & 128u) != 0u;
+        const auto stage = (options & 64u) != 0u ? ShaderStage::Compute : ShaderStage::Fragment;
+        for (const auto gcn : {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+            RecompileRequest request{};
+            request.shader.stage = stage;
+            request.target.splitWaveGroups = true;
+            request.graphics.emplace();
+            auto expected = DecodeBase64(serializer.Serialize(request));
+            if (mode != RuntimeGraphicsFieldsOff) expected.resize(expected.size() - 10u);
+            request.target.sharedInt64Atomics = shared;
+            request.target.coupledF16F64Denorms = coupled;
+            if (withLimits) request.target.descriptorLimits = limits;
+            request.target.bindlessImages = heap;
+            request.target.bindlessFragmentSubgroups = fragmentSubgroups;
+            request.graphics->specializedImageSelectors = selectors;
+            request.graphics->emulateBarycentrics = barycentrics;
+            request.gcnGuestShaders = gcn;
+            const bool graphics = selectors || mode != RuntimeGraphicsFieldsOff;
+            const bool writesLimits = withLimits && (graphics || descriptorFields);
+            const bool heapOptions = heap || !fragmentSubgroups;
+            const bool numbered = shared || coupled;
+            const bool extended = graphics || numbered || writesLimits;
+            expected[4] = static_cast<std::uint8_t>(graphics ? 93u : coupled ? 92u : shared ? 89u : writesLimits ? 83u : heapOptions ? (gcn ? 82u : 74u) : (gcn ? 69u : 68u));
+            if (extended || gcn) expected.push_back(gcn ? (*gcn ? 2u : 1u) : 0u);
+            if (extended || heapOptions) {
+                expected.push_back(heap ? 1u : 0u);
+                expected.push_back(fragmentSubgroups ? 1u : 0u);
+            }
+            if (graphics || numbered) expected.push_back(writesLimits ? 1u : 0u);
+            if (writesLimits) {
+                for (std::uint32_t value = 1u; value <= 24u; ++value) append(expected, value, 4u);
+                append(expected, limits.missingPlaceholderHeaps, 8u);
+            }
+            const auto modeOffset = expected.size();
+            if (graphics) {
+                append(expected, mode | (shared ? 0x100u : 0u) | (coupled ? 0x200u : 0u), 4u);
+                expected.push_back(descriptorFields ? 1u : 0u);
+                expected.push_back(selectors ? 1u : 0u);
+            } else if (numbered) {
+                expected.push_back(shared ? 1u : 0u);
+                if (coupled) expected.push_back(1u);
+            }
+            if (barycentrics) expected.push_back(1u);
+            const auto encoded = serializer.Serialize(request);
+            Require(DecodeBase64(encoded) == expected);
+            const auto replay = serializer.Deserialize(encoded);
+            Require(replay.request.target.sharedInt64Atomics == shared && replay.request.target.coupledF16F64Denorms == coupled);
+            Require(replay.request.target.descriptorLimits == (writesLimits ? std::optional(limits) : std::nullopt));
+            Require(replay.request.target.bindlessImages == heap && replay.request.target.bindlessFragmentSubgroups == fragmentSubgroups && replay.request.target.splitWaveGroups);
+            Require(replay.request.gcnGuestShaders == gcn);
+            Require(replay.request.graphics.has_value() && replay.request.graphics->specializedImageSelectors == selectors && replay.request.graphics->emulateBarycentrics == barycentrics);
+            Require(replay.runtimeGraphicsFields == (graphics ? std::optional(mode) : heap && stage != ShaderStage::Compute ? std::optional(RuntimeGraphicsFieldsOff) : std::nullopt));
+            Require(replay.runtimeDescriptorFields == (graphics ? std::optional(descriptorFields) : std::nullopt));
+            Require(serializer.Serialize(replay.request) == encoded);
+            for (std::uint32_t version = 70u; version <= 128u; ++version) {
+                if (std::ranges::find(WrittenVersions, version) != WrittenVersions.end()) continue;
+                auto unused = expected;
+                unused[4] = static_cast<std::uint8_t>(version);
+                Require(Refused(unused, "unsupported recompile request serialization version"));
+            }
+            if (!graphics) continue;
+            for (std::uint32_t bit = 2u; bit < 31u; ++bit) {
+                if (std::ranges::find(GraphicsFieldsTargetFlags, 1u << bit, &RequestTargetFlag::bit) != GraphicsFieldsTargetFlags.end()) continue;
+                auto unknown = expected;
+                unknown[modeOffset + bit / 8u] |= static_cast<std::uint8_t>(1u << (bit % 8u));
+                Require(Refused(unknown, "RequestSerializer: invalid run-time graphics fields mode"));
+            }
+        }
+    }
+}
+
+struct SpirvTargetBool {
+    std::string_view name;
+    bool ShaderRecompiler::SpirvTarget::*member;
+};
+
+constexpr std::array SpirvTargetBools{std::to_array<SpirvTargetBool>({
+#include "SpirvTargetBools.inc"
+})};
+
+void VerifyGraphicsFieldsTarget() {
+    using namespace ShaderRecompiler;
+    if (PipelineSpecialization::RuntimeGraphicsFields(false)) return;
+    const RequestSerializer serializer;
+    std::size_t listed = 0u;
+    for (const auto& [name, member] : SpirvTargetBools) {
+        RecompileRequest request{};
+        request.graphics.emplace();
+        const bool value = !(request.target.*member);
+        request.target.*member = value;
+        const bool written = serializer.Deserialize(serializer.Serialize(request)).request.target.*member == value;
+        const bool flag = std::ranges::find(GraphicsFieldsTargetFlags, member, &RequestTargetFlag::member) != GraphicsFieldsTargetFlags.end();
+        if (flag) ++listed;
+        if (!written && !flag) continue;
+        request.graphics->specializedImageSelectors = true;
+        bool kept = false;
+        try {
+            kept = written && serializer.Deserialize(serializer.Serialize(request)).request.target.*member == value;
+        } catch (const std::runtime_error&) {
+        }
+        if (!kept) throw std::runtime_error("SpirvTarget::" + std::string(name) + " is not kept both with and without run-time graphics fields; GraphicsFieldsTargetFlags lists the flags version 93 adds");
+    }
+    Require(listed == GraphicsFieldsTargetFlags.size());
+}
+
 void VerifyOnChipTessellation() {
     using namespace ShaderRecompiler;
     const RequestSerializer serializer;
-    const bool writesLimits = PipelineSpecialization::RuntimeDescriptorFields(true);
+    const bool descriptorFields = PipelineSpecialization::RuntimeDescriptorFields(true);
+    const auto mode = !PipelineSpecialization::RuntimeGraphicsFields(false) ? RuntimeGraphicsFieldsOff : PipelineSpecialization::RuntimeGraphicsFormats(false) ? RuntimeGraphicsFieldsAll : RuntimeGraphicsFieldsStride;
+    constexpr std::size_t fieldsBytes = sizeof(std::uint32_t) + 2u;
     constexpr std::size_t limitBytes = 24u * sizeof(std::uint32_t) + sizeof(std::uint64_t);
     constexpr std::size_t configurationBytes = 7u * sizeof(std::uint32_t) + 2u;
     const std::array<std::uint32_t, TessellationConstantWords> constants{128u, 128u, 15u, 0u, 96u, 1920u, 128u, 0x3f800000u, 7u};
     const std::vector<std::uint32_t> lifted{0x1e8cu, 0x1ea4u};
     const std::vector<std::uint32_t> state{3u, 7u, 11u, 13u, 17u, 19u, 23u};
     const DescriptorTargetLimits limits{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u, 0x00f0e0d0c0b0a090ull};
-    for (std::uint32_t options = 0u; options < 1024u; ++options) {
+    for (std::uint32_t options = 0u; options < 2048u; ++options) {
         const auto option = [&](std::uint32_t bit) { return (options >> bit & 1u) != 0u; };
         const bool onChip = option(0u);
         const bool heap = option(1u);
         const bool fragmentSubgroups = option(2u);
-        const bool limited = option(3u) && writesLimits;
+        const bool selectors = option(9u);
+        const bool graphics = selectors || mode != RuntimeGraphicsFieldsOff;
+        const bool limited = option(3u) && (descriptorFields || graphics);
         const bool shared = option(4u);
         const bool coupled = option(5u);
         const bool barycentrics = option(6u);
@@ -1988,30 +2201,39 @@ void VerifyOnChipTessellation() {
             if (option(7u)) request.context.liftedOffsets = lifted;
             if (option(8u)) request.context.splitState = state;
             request.graphics.emplace().emulateBarycentrics = barycentrics;
+            request.graphics->specializedImageSelectors = selectors;
             const auto plain = DecodeBase64(serializer.Serialize(request));
-            Require(plain[4] != OnChipTessellationRequestVersion && plain[4] != TessellationConstantsRequestVersion);
+            Require(plain[4] != OnChipTessellationRequestVersion && plain[4] != TessellationConstantsRequestVersion && (plain[4] == GraphicsFieldsRequestVersion) == graphics);
             request.graphics->tessellation = TessellationConfiguration{3u, 3u, 1u, 0u, 2u};
             request.graphics->tessellation->onChip = onChip;
-            if (option(9u)) request.graphics->tessellationConstants = constants;
+            if (option(10u)) request.graphics->tessellationConstants = constants;
             const auto encoded = serializer.Serialize(request);
             const auto bytes = DecodeBase64(encoded);
             Require(RequestSerializer::Version(encoded) == TessellationConstantsRequestVersion);
-            const std::size_t constantBytes = option(9u) ? sizeof(constants) : 0u;
+            const std::size_t constantBytes = option(10u) ? sizeof(constants) : 0u;
             const std::size_t span = sizeof(std::uint64_t) + sizeof(std::uint32_t) * request.context.liftedOffsets.size();
-            const std::size_t tail = 8u + (limited ? limitBytes : 0u) + span + constantBytes + (barycentrics ? 1u : 0u);
+            const std::size_t tail = 8u + (limited ? limitBytes : 0u) + span + fieldsBytes + constantBytes + (barycentrics ? 1u : 0u);
             const std::size_t at = bytes.size() - tail;
             Require(bytes[at - 1u] == 1u && bytes[at] == (!gcn.has_value() ? 0u : *gcn ? 2u : 1u) && bytes[at + 1u] == (heap ? 1u : 0u) && bytes[at + 2u] == (fragmentSubgroups ? 1u : 0u) && bytes[at + 3u] == (limited ? 1u : 0u));
             const std::size_t atomics = at + 4u + (limited ? limitBytes : 0u);
-            Require(bytes[atomics] == (shared ? 1u : 0u) && bytes[atomics + 1u] == (coupled ? 1u : 0u) && bytes[atomics + 2u] == request.context.liftedOffsets.size() && bytes[atomics + 2u + span] == (onChip ? 1u : 0u) && bytes[atomics + 3u + span] == (option(9u) ? 1u : 0u));
+            Require(bytes[atomics] == (shared ? 1u : 0u) && bytes[atomics + 1u] == (coupled ? 1u : 0u) && bytes[atomics + 2u] == request.context.liftedOffsets.size() && bytes[atomics + 2u + span + fieldsBytes] == (onChip ? 1u : 0u) && bytes[atomics + 3u + span + fieldsBytes] == (option(10u) ? 1u : 0u));
+            const std::size_t fields = atomics + 2u + span;
+            Require(bytes[fields] == mode && bytes[fields + 1u] == 0u && bytes[fields + 2u] == 0u && bytes[fields + 3u] == 0u && bytes[fields + 4u] == (descriptorFields ? 1u : 0u) && bytes[fields + 5u] == (selectors ? 1u : 0u));
             const auto verify = [&](const RecompileRequest& read, bool readOnChip, bool readConstants) {
                 Require(read.graphics->tessellationConstants == (readConstants ? request.graphics->tessellationConstants : std::nullopt));
-                Require(read.graphics.has_value() && read.graphics->tessellation.has_value() && read.graphics->tessellation->onChip == readOnChip && read.graphics->tessellation->outputTopology == 2u && read.graphics->emulateBarycentrics == barycentrics);
+                Require(read.graphics.has_value() && read.graphics->tessellation.has_value() && read.graphics->tessellation->onChip == readOnChip && read.graphics->tessellation->outputTopology == 2u && read.graphics->emulateBarycentrics == barycentrics && read.graphics->specializedImageSelectors == selectors);
                 Require(read.gcnGuestShaders == gcn && read.target.bindlessImages == heap && read.target.bindlessFragmentSubgroups == fragmentSubgroups && read.target.splitWaveGroups);
                 Require(read.target.descriptorLimits == (limited ? request.target.descriptorLimits : std::nullopt) && read.target.sharedInt64Atomics == shared && read.target.coupledF16F64Denorms == coupled);
                 Require(std::ranges::equal(read.context.liftedOffsets, request.context.liftedOffsets) && std::ranges::equal(read.context.splitState, request.context.splitState));
             };
             const auto replay = serializer.Deserialize(encoded);
             verify(replay.request, onChip, true);
+            Require(replay.runtimeGraphicsFields == mode && replay.runtimeDescriptorFields == descriptorFields);
+            for (std::size_t byte = 0u; byte < sizeof(std::uint32_t); ++byte) {
+                auto unknown = bytes;
+                unknown[fields + byte] = 3u;
+                Require(Refused(unknown, "RequestSerializer: invalid run-time graphics fields mode"));
+            }
             Require(serializer.Serialize(replay.request) == encoded);
             for (std::size_t missing = 1u; missing <= tail; ++missing) {
                 if (barycentrics && missing == 1u) continue;
@@ -2026,7 +2248,7 @@ void VerifyOnChipTessellation() {
                 Require(rejected);
             }
             auto withoutConstants = bytes;
-            const auto constantsAt = withoutConstants.begin() + static_cast<std::ptrdiff_t>(atomics + 3u + span);
+            const auto constantsAt = withoutConstants.begin() + static_cast<std::ptrdiff_t>(fields + fieldsBytes + 1u);
             withoutConstants.erase(constantsAt, constantsAt + static_cast<std::ptrdiff_t>(1u + constantBytes));
             withoutConstants[4] = OnChipTessellationRequestVersion;
             verify(serializer.Deserialize(EncodeBase64(withoutConstants)).request, onChip, false);
@@ -2035,11 +2257,13 @@ void VerifyOnChipTessellation() {
             older[4] = plain[4];
             const auto olderReplay = serializer.Deserialize(EncodeBase64(older));
             verify(olderReplay.request, false, false);
+            Require(!graphics || (olderReplay.runtimeGraphicsFields == mode && olderReplay.runtimeDescriptorFields == descriptorFields));
             request.graphics->tessellation->onChip = false;
             request.graphics->tessellationConstants.reset();
             Require(serializer.Serialize(olderReplay.request) == serializer.Serialize(request));
         }
     }
+    if (mode != RuntimeGraphicsFieldsOff) return;
     RecompileRequest untessellated{};
     untessellated.context.liftedOffsets = lifted;
     untessellated.graphics.emplace();
@@ -2059,6 +2283,8 @@ void VerifyOnChipTessellation() {
 void VerifyGeometryRequests() {
     using namespace ShaderRecompiler;
     const RequestSerializer serializer;
+    const bool descriptorFields = PipelineSpecialization::RuntimeDescriptorFields(true);
+    const auto mode = !PipelineSpecialization::RuntimeGraphicsFields(false) ? RuntimeGraphicsFieldsOff : PipelineSpecialization::RuntimeGraphicsFormats(false) ? RuntimeGraphicsFieldsAll : RuntimeGraphicsFieldsStride;
     GeometryConfiguration geometry;
     geometry.inputVertices = 1u;
     geometry.outputTopology = 2u;
@@ -2071,7 +2297,7 @@ void VerifyGeometryRequests() {
     const std::array<std::uint32_t, TessellationConstantWords> constants{128u, 128u, 15u, 0u, 96u, 1920u, 128u, 0x3f800000u, 7u};
     const std::vector<std::uint32_t> lifted{0x1e8cu, 0x1ea4u};
     const std::vector<std::uint32_t> state{3u, 7u, 11u, 13u, 17u, 19u, 23u};
-    for (std::uint32_t options = 0u; options < 1024u; ++options) {
+    for (std::uint32_t options = 0u; options < 2048u; ++options) {
         const auto option = [&](std::uint32_t bit) { return (options >> bit & 1u) != 0u; };
         RecompileRequest request{};
         if (option(0u)) request.gcnGuestShaders = option(1u);
@@ -2083,6 +2309,7 @@ void VerifyGeometryRequests() {
         if (option(6u)) request.context.liftedOffsets = lifted;
         if (option(7u)) request.context.splitState = state;
         request.graphics.emplace().emulateBarycentrics = option(8u);
+        request.graphics->specializedImageSelectors = option(10u);
         if (option(9u)) {
             request.graphics->tessellation = TessellationConfiguration{3u, 3u, 1u, 0u, 2u};
             request.graphics->tessellation->onChip = true;
@@ -2099,6 +2326,8 @@ void VerifyGeometryRequests() {
         Require(!option(9u) || (read.graphics->tessellation->onChip && read.graphics->tessellationConstants == constants));
         Require(read.gcnGuestShaders == request.gcnGuestShaders && read.target.bindlessImages == option(1u) && read.target.bindlessFragmentSubgroups == option(2u) && read.target.sharedInt64Atomics == option(4u) && read.target.coupledF16F64Denorms == option(5u));
         Require(std::ranges::equal(read.context.liftedOffsets, request.context.liftedOffsets) && std::ranges::equal(read.context.splitState, request.context.splitState));
+        Require(read.graphics->specializedImageSelectors == option(10u) && replay.runtimeGraphicsFields == mode && replay.runtimeDescriptorFields == descriptorFields);
+        Require(read.target.descriptorLimits == (descriptorFields || option(10u) || mode != RuntimeGraphicsFieldsOff ? request.target.descriptorLimits : std::nullopt));
         Require(serializer.Serialize(read) == encoded);
         const auto bytes = DecodeBase64(encoded);
         const std::size_t barycentrics = option(8u) ? 1u : 0u;
@@ -2131,7 +2360,7 @@ void VerifyOlderTessellationRequests() {
     request.graphics->tessellation = ShaderRecompiler::TessellationConfiguration{3u, 3u, 1u, 0u, 2u};
     request.graphics->tessellation->onChip = true;
     auto older = DecodeBase64(serializer.Serialize(request));
-    older.resize(older.size() - 16u);
+    older.resize(older.size() - 22u);
     constexpr std::array<std::pair<std::uint8_t, std::size_t>, 5> steps{{{68u, 0u}, {67u, 1u}, {65u, 11u}, {64u, 1u}, {63u, 8u}}};
     for (const auto& [version, removed] : steps) {
         older.resize(older.size() - removed);
@@ -2160,10 +2389,14 @@ void VerifyVersion74Tessellation() {
     Require(again.request.target.bindlessImages && !again.request.target.bindlessFragmentSubgroups && again.request.graphics->tessellation.has_value() && !again.request.graphics->tessellation->onChip);
 }
 
-int main() {
+int main(int argc, char** argv) {
+    VerifyGraphicsFields();
+    VerifyRequestLayouts();
     VerifyGeometryRequests();
-    VerifyOlderTessellationRequests();
     VerifyOnChipTessellation();
+    if (argc == 2 && std::string_view(argv[1]) == "--layouts") return 0;
+    VerifyGraphicsFieldsTarget();
+    VerifyOlderTessellationRequests();
     VerifyVersion74Tessellation();
     VerifyLiftedOffsets();
     VerifyLiftedOffsetsWithSplitState();

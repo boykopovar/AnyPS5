@@ -44,7 +44,7 @@ int APS5_VABI __std_init_once_begin_initialize_clr_nid_postfix(void** once, unsi
             const int finished = 0;
             return GuestCopyOut_nid_no_patch(pending, &finished, sizeof(finished)) ? 1 : 0;
         }
-        sceKernelSyncOnAddressWait(reinterpret_cast<std::uint32_t*>(once), static_cast<std::uint32_t>(OnceRunning), nullptr, nullptr);
+        sceKernelSyncOnAddressWait(reinterpret_cast<std::uint64_t*>(once), OnceRunning, nullptr, nullptr);
     }
 }
 

@@ -320,6 +320,7 @@ function(add_shader_recompiler target runtimeTarget)
             PipelineSpecialization::IsPipelineAddress
             PipelineSpecialization::IsSampleCounter
             PipelineSpecialization::IsWorkgroupOffset
+            PipelineSpecialization::RuntimeGraphicsFields
             PipelineSpecialization::WorkgroupOffsetBase
             PipelineSpecialization::WorkgroupOffsetWords
             PixelInput
