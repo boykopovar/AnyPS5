@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <latch>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -2244,13 +2245,12 @@ int main() {
     Require(flaggedDirectory >= 0 && sceKernelFstat(flaggedDirectory, &directoryStatus) == 0 && directoryStatus.st_blksize == 0x10000);
     Require(sceKernelStat(rootName.c_str(), &directoryStatus) == 0 && directoryStatus.st_blksize == 0x10000);
     FileStat fileStatus{};
-#ifdef _WIN32
-    Require(sceKernelStat(presentName.c_str(), &fileStatus) == 0 && fileStatus.st_blksize == 512);
-#else
-    struct stat presentHostStat {};
-    Require(::stat(presentName.c_str(), &presentHostStat) == 0);
-    Require(sceKernelStat(presentName.c_str(), &fileStatus) == 0 && fileStatus.st_blksize == static_cast<decltype(fileStatus.st_blksize)>(presentHostStat.st_blksize));
-#endif
+    Require(sceKernelStat(presentName.c_str(), &fileStatus) == 0 && fileStatus.st_blksize == 0x10000);
+    fileStatus = {};
+    Require(lstat_nid_postfix(presentName.c_str(), &fileStatus) == 0 && fileStatus.st_blksize == 0x10000);
+    const int sizedFile = sceKernelOpen(presentName.c_str(), 0, 0);
+    fileStatus = {};
+    Require(sizedFile >= 0 && sceKernelFstat(sizedFile, &fileStatus) == 0 && fileStatus.st_blksize == 0x10000 && sceKernelClose(sizedFile) == 0);
     Require(sceKernelClose(flaggedDirectory) == 0);
     std::vector<char> entries(4096);
     for (const auto& directoryName : {std::string("/"), std::string("."), rootName + "/", rootName + "/.."}) {
@@ -2335,6 +2335,22 @@ int main() {
     Require(mkdir_nid_postfix(deepUnderFile.c_str(), 0700) == -1 && *__error_nid_postfix() == 20);
     Require(sceKernelMkdir(underFile.c_str(), 0700) == static_cast<int>(0x80020014u));
     Require(sceKernelMkdir(deepUnderFile.c_str(), 0700) == static_cast<int>(0x80020014u));
+    for (int round = 0; round < 500; ++round) {
+        const auto contested = (std::filesystem::path(presentName).parent_path() / ("contested-" + std::to_string(round))).string();
+        std::array<int, 4> results{};
+        std::latch start(results.size());
+        std::vector<std::thread> creators;
+        for (auto& result : results) {
+            creators.emplace_back([&start, &contested, &result] {
+                start.arrive_and_wait();
+                result = sceKernelMkdir(contested.c_str(), 0700);
+            });
+        }
+        for (auto& creator : creators) creator.join();
+        Require(std::ranges::count(results, 0) == 1);
+        Require(std::ranges::count(results, static_cast<int>(0x80020011u)) == static_cast<std::ptrdiff_t>(results.size()) - 1);
+        Require(rmdir_nid_postfix(contested.c_str()) == 0);
+    }
     Require(rmdir_nid_postfix(underFile.c_str()) == -1 && *__error_nid_postfix() == 20);
     Require(sceKernelRmdir(deepUnderFile.c_str()) == static_cast<int>(0x80020014u));
     Require(rmdir_nid_postfix((presentName + "/").c_str()) == -1 && *__error_nid_postfix() == 20);
