@@ -1000,6 +1000,7 @@ void singleComponentDccClearTests() {
     };
     const std::array formats{
         Format{VK_FORMAT_R8_UNORM, 1u, 0xffu},
+        Format{VK_FORMAT_R8_SNORM, 1u, 0x7fu},
         Format{VK_FORMAT_R8_SINT, 1u, 0x7fu},
         Format{VK_FORMAT_R16_SNORM, 2u, 0x7fffu},
         Format{VK_FORMAT_R16_SINT, 2u, 0x7fffu},
@@ -1028,6 +1029,10 @@ void singleComponentDccClearTests() {
                 Require(texels[i] == byte, "a single-channel DCC clear filled the wrong channel value");
             }
         }
+    }
+    for (const auto& [keys, texel] : {std::pair{DccKeys::Clear0000, 0u}, std::pair{DccKeys::Clear0001, 0x7f000000u}, std::pair{DccKeys::Clear1110, 0x007f7f7fu}, std::pair{DccKeys::Clear1111, 0x7f7f7f7fu}}) {
+        std::array<std::uint32_t, 2> bgra{};
+        Require(FillDccClear(VK_FORMAT_B8G8R8A8_SNORM, keys, true, std::as_writable_bytes(std::span(bgra))) && bgra == std::array{texel, texel}, "a BGRA8 snorm DCC clear filled the wrong texels");
     }
     std::array legacyTexels{0u, 0u};
     const bool previousProfile = ShaderRecompiler::GcnGuestShaders();
