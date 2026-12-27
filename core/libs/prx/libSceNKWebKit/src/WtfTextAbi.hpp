@@ -56,6 +56,7 @@ std::string NumberToString(float number);
 std::string NumberToString(double number);
 std::string NumberToFixedWidthString(double number, unsigned decimalPlaces);
 std::string NumberToFixedPrecisionString(double number, unsigned significantFigures);
+std::size_t StreamSize(const TextStream& stream);
 int& Indent(TextStream& stream);
 bool IsMultiLine(const TextStream& stream);
 unsigned FormattingFlags(const TextStream& stream);

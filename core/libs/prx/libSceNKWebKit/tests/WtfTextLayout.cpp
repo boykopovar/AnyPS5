@@ -10,6 +10,7 @@
 #include <cstring>
 #include <new>
 #include <source_location>
+#include <stdexcept>
 #include <string>
 
 namespace {
@@ -347,7 +348,7 @@ void TestOlderBytesBehindNewerBuilder() {
 }
 
 void TestNewerBuilderAtEndOfMemory() {
-    for (const std::uint32_t version : {ProgramSdk::Sdk800, ProgramSdk::Sdk900}) {
+    for (const std::uint32_t version : {std::uint32_t{0}, ProgramSdk::Sdk300, ProgramSdk::Sdk800, ProgramSdk::Sdk900}) {
         ProgramSdk::Use(version);
         GuardedBuffer memory;
         auto* builder = new (memory.At(Current::BuilderSize)) StringBuilder{};
@@ -357,6 +358,73 @@ void TestNewerBuilderAtEndOfMemory() {
         NKWebKit::WtfAbi::Release(builder->buffer);
     }
     ProgramSdk::Use(0);
+}
+
+template<typename Operation> bool IsRejected(Operation operation) {
+    try {
+        operation();
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+void TestStreamInProtectedMemory() {
+    WebCore::Region region;
+    _ZN7WebCore6RegionC1ERKNS_7IntRectE(&region, {{1, 2}, {3, 4}});
+    const WebCore::VelocityData velocity{1.0f, 0.0f, 0.0f, {2.0}};
+    WebCore::TranslateTransformOperation translation;
+    _ZN7WebCore27TranslateTransformOperationC1ERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE(&translation, {}, {}, {}, WebCore::TransformOperation::Type::Translate);
+    const auto dump = [&](TextStream& stream, int output) {
+        if (output == 0) _ZN7WebCorelsERN3WTF10TextStreamERKNS_6RegionE(stream, region);
+        else if (output == 1) _ZN7WebCorelsERN3WTF10TextStreamERKNS_12VelocityDataE(stream, velocity);
+        else _ZNK7WebCore27TranslateTransformOperation4dumpERN3WTF10TextStreamE(&translation, stream);
+    };
+    for (int output = 0; output < 3; ++output) {
+        GuardedBuffer readOnly;
+        auto* const other = readOnly.At(Legacy::StreamSize);
+        readOnly.ReadOnly();
+        Check(IsRejected([&] { dump(*reinterpret_cast<TextStream*>(other), output); }));
+        GuardedBuffer end;
+        auto* const newer = end.At(Current::StreamSize);
+        std::memset(newer, 0, Current::StreamSize);
+        newer[Current::CrashFlag] = 1;
+        dump(*reinterpret_cast<TextStream*>(newer), output);
+        Check(String(_ZN3WTF10TextStream7releaseEv(reinterpret_cast<TextStream*>(newer))).impl->length);
+        for (const std::size_t size : {Legacy::StreamSize, Legacy::MultiLine}) {
+            GuardedBuffer memory;
+            unsigned char older[Legacy::StreamSize]{};
+            older[Legacy::CrashFlag] = 1;
+            older[Legacy::Is8Bit] = 1;
+            older[Legacy::MultiLine] = 1;
+            auto* bytes = memory.At(size);
+            std::memcpy(bytes, older, size);
+            auto& stream = *reinterpret_cast<TextStream*>(bytes);
+            const bool isRejected = IsRejected([&] { dump(stream, output); });
+            Check(isRejected == (size < Legacy::StreamSize));
+            if (isRejected) Check(!std::memcmp(bytes, older, size));
+            else Check(String(_ZN3WTF10TextStream7releaseEv(&stream)).impl->length);
+        }
+    }
+    _ZN7WebCore6RegionD1Ev(&region);
+}
+
+template<typename Layout> void TestCrashingOverflow() {
+    StringImpl huge{4, HugeLength, "", 4};
+    Object<Layout> builder(true);
+    builder.Set(BufferOffset, &huge);
+    builder.Set(Layout::Length, HugeLength);
+    if constexpr (Layout::IsLegacy) builder.Set(Layout::Characters, huge.data);
+    bool hasOverflowed = false;
+    try {
+        Append(builder, "sixteen letters.");
+    } catch (const std::length_error&) {
+        hasOverflowed = true;
+    }
+    Check(hasOverflowed && builder.Buffer() == &huge && !builder.Reified() && builder.bytes[Layout::CrashFlag] == 1);
+    if constexpr (Layout::IsLegacy) Check(builder.bytes[Layout::Overflowed] == 1 && builder.Length() == HugeLength);
+    else Check(builder.Length() == 0xFFFFFFFF);
+    builder.Set(BufferOffset, std::uint64_t{0});
 }
 
 template<typename Layout> void TestOverflow() {
@@ -509,6 +577,7 @@ template<typename Layout> void TestLayout() {
         TestAdoptedString<Layout>(shouldCrashOnOverflow);
     }
     TestOverflow<Layout>();
+    TestCrashingOverflow<Layout>();
     TestWriteJSON<Layout>();
     TestTextStream<Layout>();
     TestTextStreamStrings<Layout>();
@@ -527,6 +596,7 @@ int main() {
         TestEmptiedWideBuilderOfOlderProgram();
         TestOlderBytesBehindNewerBuilder();
         TestNewerBuilderAtEndOfMemory();
+        TestStreamInProtectedMemory();
         TestSVGPathStringBuilder();
     }
     return 0;

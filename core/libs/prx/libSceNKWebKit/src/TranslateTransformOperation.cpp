@@ -591,6 +591,7 @@ void APS5_VABI _ZNK7WebCore27TranslateTransformOperation4dumpERN3WTF10TextStream
     CheckedConst(self, "dump");
     const auto local = ReadGuestValue(self, __func__);
     RequireWritableGuestBytes(&stream, sizeof(TextStream), __func__);
+    RequireWritableGuestBytes(&stream, NKWebKit::WtfAbi::StreamSize(stream), __func__);
     DumpType(stream, local.m_type);
     Text(stream, "(");
     DumpLength(stream, local.m_x);

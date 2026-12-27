@@ -26,6 +26,7 @@
 
 // Derived from https://github.com/WebKit/WebKit/tree/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WTF/wtf/text: StringBuilder.cpp, StringBuilder.h and StringBuilderInternals.h; appendNumber(float) and resize from Source/WTF/wtf/text/StringBuilder.cpp (WebKit c55364d53f97)
 
+#include "prx/libc/include/GuestPtr.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceJsc/include/WtfStringBuilderLayout.hpp"
 #include "prx/libSceJsc/src/WtfStringBuilderProgram.hpp"
@@ -198,7 +199,7 @@ bool IsLegacy(const StringBuilder& builder) {
     const auto program = Jsc::WtfAbi::GetStringBuilderProgram();
     if (program == Jsc::WtfAbi::StringBuilderProgram::Current) return false;
     Jsc::WtfAbi::LegacyStringBuilderTail tail;
-    std::memcpy(&tail, object + Jsc::WtfAbi::LegacyStringBuilderTailOffset, sizeof(tail));
+    if (!GuestPtr<const Jsc::WtfAbi::LegacyStringBuilderTail>(object + Jsc::WtfAbi::LegacyStringBuilderTailOffset).CopyIn(tail)) return false;
     return Jsc::WtfAbi::IsLegacyStringBuilderTail(string, tail, program == Jsc::WtfAbi::StringBuilderProgram::Legacy);
 }
 
@@ -212,8 +213,8 @@ bool Is8Bit(const StringBuilder& builder) {
 }
 
 void DidOverflow(StringBuilder& builder) {
-    if (builder.shouldCrashOnOverflow) throw std::length_error("WTF::StringBuilder overflowed");
     builder.length = std::numeric_limits<unsigned>::max();
+    if (builder.shouldCrashOnOverflow) throw std::length_error("WTF::StringBuilder overflowed");
 }
 
 void AllocateBufferUpConvert(StringBuilder& builder, unsigned requiredCapacity) {

@@ -32,6 +32,7 @@
 
 #include <charconv>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -104,6 +105,10 @@ void WriteIndent(TextStream& stream) {
 }  // namespace
 
 namespace NKWebKit::WtfAbi {
+
+std::size_t StreamSize(const TextStream& stream) {
+    return IsLegacy(stream.text) ? sizeof(LegacyTextStream) : sizeof(TextStream);
+}
 
 int& Indent(TextStream& stream) {
     return IsLegacy(stream.text) ? reinterpret_cast<LegacyTextStream&>(stream).indent : stream.indent;
