@@ -276,6 +276,74 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const
     return ShaderRecompiler::Recompile(request);
 }
 
+
+void RunScalarScratchTwoWaves(AgcDriver::VulkanDevice& device, std::uint32_t waveSize) {
+    constexpr std::uint32_t ScratchDwords = 4u;
+    const std::uint32_t threads = waveSize * 2u;
+
+    std::vector<std::uint32_t> output(threads * 2u, 0xdeadbeefu);
+    std::vector<std::uint32_t> userData(4u, 0u);
+
+    const auto descriptor = BufferDescriptor(
+        output.data(), static_cast<std::uint32_t>(output.size() * 4u)
+    );
+    std::copy(descriptor.begin(), descriptor.end(), userData.begin());
+
+    Words code;
+
+    EmitGlobalLaneSetup(code, waveSize == 64u ? 7u : 6u);
+    code.push_back(VMov(14u, Inline(0u)));
+    code.push_back(VMov(15u, Vgpr(9u)));
+    EmitScratch(code, StoreDwordOp, 0u, 15u, 14u);
+    code.push_back(WaitCnt0);
+
+    code.push_back(0xbe900380u);
+
+    code.push_back(0xf4140384u);
+    code.push_back(0x20000000u);
+    code.push_back(WaitCnt0);
+
+    code.push_back(VMov(20u, 14u));
+
+    code.push_back(VShiftLeft(1u, 3u, 9u));
+    EmitOutputStore(code, 20u, 0u);
+    EmitScratch(code, LoadDwordOp, 21u, 0u, 14u);
+    code.push_back(WaitCnt0);
+    EmitOutputStore(code, 21u, 4u);
+    code.push_back(EndProgram);
+
+    const auto result = Compile(
+        device, code, userData, waveSize, threads, false, ScratchDwords
+    );
+
+    Require(
+        result.scratchPoolSlotDwords == threads * ScratchDwords,
+        "scalar scratch: unexpected scratch pool size"
+    );
+
+    device.Dispatch(
+        result, 1, 1, 1, {},
+        reinterpret_cast<std::uintptr_t>(code.data())
+    );
+    device.WaitIdle();
+
+
+
+    for (std::uint32_t lane = 0; lane < threads; ++lane) {
+        const std::uint32_t expectedScalar = (lane / waveSize) * waveSize;
+        const std::uint32_t actualScalar = output[lane * 2u];
+        const std::uint32_t actualVector = output[lane * 2u + 1u];
+        Require(actualScalar == expectedScalar,
+            "scalar scratch wave" + std::to_string(waveSize) + " lane " + std::to_string(lane) +
+                " scalar " + Hex(actualScalar) + ", expected " + Hex(expectedScalar));
+        Require(actualVector == lane,
+            "scalar scratch wave" + std::to_string(waveSize) + " lane " + std::to_string(lane) +
+                " vector " + Hex(actualVector) + ", expected " + Hex(lane));
+    }
+
+    std::printf("SCALAR_SCRATCH_WAVE%u=PASS\n", waveSize);
+}
+
 void RunAlias(AgcDriver::VulkanDevice& device, Form form, bool atomic, std::uint32_t waveSize) {
     const std::string name = std::string("scratch pool alias ") + FormNames[static_cast<std::size_t>(form)] + (atomic ? " atomic" : " store") + " wave" + std::to_string(waveSize);
     std::vector<std::uint32_t> table(waveSize * 8u, 0u);
@@ -294,7 +362,7 @@ void RunAlias(AgcDriver::VulkanDevice& device, Form form, bool atomic, std::uint
     std::copy(tableDescriptor.begin(), tableDescriptor.end(), userData.begin() + 4);
     const auto code = AliasKernel(form, atomic);
     const auto result = Compile(device, code, userData, waveSize, waveSize, false, AliasScratchDwords);
-    const auto facts = Inspect(std::span<const std::uint32_t>(result.spirv.data(), result.spirv.size()));
+    const auto facts = Inspect(std::span<const std::uint32_t>(result.spirv.Words()));
     Require(facts.poolBinding && result.scratchPoolSlotDwords != 0u, name + ": the scratch program has no scratch pool binding");
     Require(!facts.functionArrayAccess, name + ": the scratch program indexes a Function array");
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
@@ -343,7 +411,7 @@ void RunPlain(AgcDriver::VulkanDevice& device) {
     std::copy(tableDescriptor.begin(), tableDescriptor.end(), userData.begin() + 4);
     const auto code = PlainKernel();
     const auto result = Compile(device, code, userData, 32u, 32u, false, 0u);
-    const auto facts = Inspect(std::span<const std::uint32_t>(result.spirv.data(), result.spirv.size()));
+    const auto facts = Inspect(std::span<const std::uint32_t>(result.spirv.Words()));
     Require(!facts.poolBinding && result.scratchPoolSlotDwords == 0u, "scratch pool: a program without scratch got a scratch pool binding");
 }
 
@@ -477,6 +545,8 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         const bool wave64 = device->Target().subgroupSize >= 32u;
+        RunScalarScratchTwoWaves(*device, 32);
+        RunScalarScratchTwoWaves(*device, 64);
         RunPlain(*device);
         RunDiscardedInitialization(*device);
         RunEviction(*device);

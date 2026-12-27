@@ -1,8 +1,10 @@
 import argparse
 import collections
 import contextlib
+import errno
 import functools
 import hashlib
+import io
 import json
 import math
 import os
@@ -378,6 +380,32 @@ def save(output, report):
     (output / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -495,7 +523,7 @@ def main(argv=None):
         report.update(compare(report["iterations"]))
         report["status"] = "complete"
         save(output, report)
-        print(f"{len(names)} tests, {args.repeat} iterations per build; report: {output / 'report.json'}")
+        write_stdout(f"{len(names)} tests, {args.repeat} iterations per build; report: {output / 'report.json'}\n")
         return report["exit_code"]
     except (GateError, OSError, RuntimeError, ValueError, KeyError, ET.ParseError, subprocess.SubprocessError) as error:
         report["error"] = str(error)

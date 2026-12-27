@@ -1135,7 +1135,7 @@ _Unwind_Reason_Code APS5_VABI _Unwind_RaiseException_nid_postfix(_Unwind_Excepti
     return _URC_FATAL_PHASE1_ERROR;
 }
 
-[[noreturn]] void APS5_VABI _Unwind_Resume_nid_postfix(_Unwind_Exception* exception) {
+[[noreturn]] void APS5_VABI _Unwind_Resume_nid_no_patch(_Unwind_Exception* exception) {
 #ifdef __APPLE__
     LibcUnwind::TakeCleanup(exception);
 #endif
@@ -1152,6 +1152,11 @@ _Unwind_Reason_Code APS5_VABI _Unwind_RaiseException_nid_postfix(_Unwind_Excepti
     if (!LibcUnwind::Step(context)) std::abort();
     LibcUnwind::PhaseTwo(context, exception);
     std::abort();
+}
+
+
+[[noreturn]] void APS5_VABI _Unwind_Resume_nid_postfix(_Unwind_Exception* exception) {
+    _Unwind_Resume_nid_no_patch(exception);
 }
 
 _Unwind_Reason_Code APS5_VABI _Unwind_Resume_or_Rethrow_nid_postfix(_Unwind_Exception* exception) {
@@ -1241,7 +1246,12 @@ bool LibcUnwindHasFrame_nid_no_patch(const std::uintptr_t*) {
 
 extern "C" {
 _Unwind_Reason_Code APS5_VABI _Unwind_RaiseException_nid_postfix(_Unwind_Exception*) { std::abort(); }
-[[noreturn]] void APS5_VABI _Unwind_Resume_nid_postfix(_Unwind_Exception*) { std::abort(); }
+[[noreturn]] void APS5_VABI _Unwind_Resume_nid_no_patch(_Unwind_Exception*) { std::abort(); }
+
+
+[[noreturn]] void APS5_VABI _Unwind_Resume_nid_postfix(_Unwind_Exception* a0) {
+    _Unwind_Resume_nid_no_patch(a0);
+}
 _Unwind_Reason_Code APS5_VABI _Unwind_Resume_or_Rethrow_nid_postfix(_Unwind_Exception*) { std::abort(); }
 void APS5_VABI _Unwind_DeleteException_nid_postfix(_Unwind_Exception* e) { if (e && e->exception_cleanup) e->exception_cleanup(_URC_FOREIGN_EXCEPTION_CAUGHT, e); }
 _Unwind_Word APS5_VABI _Unwind_GetGR_nid_postfix(_Unwind_Context*, int) { std::abort(); }

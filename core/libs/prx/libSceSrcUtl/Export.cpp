@@ -1,15 +1,21 @@
 #include "prx/libSceSrcUtl/include/Api.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <memory>
+#include <new>
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libSceAjm.native/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libkernel_sys/include/AdditionalExports.hpp"
+#include "prx/libkernel_sys/include/Api.hpp"
 
 namespace {
 
@@ -80,6 +86,26 @@ bool IsRate(const std::uint32_t (&rates)[N], std::uint32_t rate) {
     return std::find(std::begin(rates), std::end(rates), rate) != std::end(rates);
 }
 
+template <std::size_t N>
+std::size_t RateIndex(const std::uint32_t (&rates)[N], int rate) {
+    return static_cast<std::size_t>(std::find(std::begin(rates), std::end(rates), static_cast<std::uint32_t>(rate)) - std::begin(rates));
+}
+
+std::array<std::atomic<int>, std::size(SRC_UTILITY_INPUT_RATES) * std::size(SRC_UTILITY_OUTPUT_RATES)> g_delaySamples{};
+
+int MeasureDelaySamples(std::uint32_t inputRate, std::uint32_t outputRate, int& delay) {
+    std::vector<std::uint8_t> handle(SRC_UTILITY_HANDLE_SIZE);
+    const std::vector<float> input(inputRate);
+    std::vector<float> output(outputRate);
+    if (const int status = sceSrcUtilityInitialize(1, 0, inputRate, outputRate, handle.data())) return status;
+    const std::unique_ptr<std::uint8_t, decltype(&sceSrcUtilityFinalize)> finalize(handle.data(), &sceSrcUtilityFinalize);
+    std::uint32_t produced = 0;
+    const int status = sceSrcUtilityResample(handle.data(), static_cast<std::int32_t>(inputRate), input.data(), static_cast<std::int32_t>(outputRate), output.data(), &produced);
+    if (status != 0) return status;
+    delay = static_cast<int>(outputRate - produced);
+    return 0;
+}
+
 bool CopyInPreserveErrno(void* dst, const void* src, std::size_t bytes) {
     const int savedErrno = errno;
     const bool ok = GuestCopyIn_nid_no_patch(dst, src, bytes);
@@ -92,6 +118,23 @@ bool CopyOutPreserveErrno(void* dst, const void* src, std::size_t bytes) {
     const bool ok = GuestCopyOut_nid_no_patch(dst, src, bytes);
     errno = savedErrno;
     return ok;
+}
+
+bool ProbeGuestReadable(const void* address, std::size_t bytes) {
+    try {
+        GuestArena::GuestArenaPrepareHostRead_nid_no_patch(address, bytes);
+        return GuestReadable_nid_no_patch(address, bytes);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ProbeGuestWritable(void* address, std::size_t bytes) {
+    try {
+        return GuestWritable_nid_no_patch(address, bytes);
+    } catch (...) {
+        return false;
+    }
 }
 
 bool HandleIsInitialized(const void* handle) {
@@ -247,7 +290,13 @@ int APS5_VABI sceSrcUtilityFlush(void* handle, std::int32_t maxOutputSamples, vo
 
     const std::size_t frameBytes = static_cast<std::size_t>(channels) * sizeof(float);
     const std::size_t outBytes = static_cast<std::size_t>(maxOutputSamples) * frameBytes;
-    std::vector<std::uint8_t> outLocal(outBytes);
+    if (outBytes > 0 && !ProbeGuestWritable(outputBuffer, outBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    std::vector<std::uint8_t> outLocal;
+    try {
+        outLocal.resize(outBytes);
+    } catch (const std::bad_alloc&) {
+        return SRC_UTILITY_ERROR_INVALID_POINTER;
+    }
     AjmBuffer outAjm{outLocal.data(), outLocal.size()};
 
     alignas(16) std::array<std::uint8_t, 512> batchBuffer{};
@@ -282,16 +331,26 @@ int APS5_VABI sceSrcUtilityGetAjmContext(const void* handle, std::uint32_t* cont
     if (handle == nullptr) return SRC_UTILITY_ERROR_INVALID_HANDLE;
     if (context == nullptr) return 0;
     std::uint32_t value = 0;
-    if (!ReadHandleWord(handle, SRC_UTILITY_AJM_CONTEXT_OFFSET, value)) return SRC_UTILITY_ERROR_INVALID_HANDLE;
-    if (!CopyOutPreserveErrno(context, &value, sizeof(value))) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    if (!ReadHandleWord(handle, SRC_UTILITY_AJM_CONTEXT_OFFSET, value)) GuestFault_nid_no_patch(__func__);
+    if (!CopyOutPreserveErrno(context, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
-int APS5_VABI sceSrcUtilityGetDelaySamples(const void* handle, std::uint32_t* delaySamples) {
-    if (handle == nullptr || !HandleIsInitialized(handle)) return SRC_UTILITY_ERROR_INVALID_HANDLE;
-    if (delaySamples == nullptr) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSrcUtilityGetDelaySamples(int inputRate, int outputRate) {
+    const std::size_t input = RateIndex(SRC_UTILITY_INPUT_RATES, inputRate);
+    if (input == std::size(SRC_UTILITY_INPUT_RATES)) return SRC_UTILITY_ERROR_INVALID_INPUT_RATE;
+    const std::size_t output = RateIndex(SRC_UTILITY_OUTPUT_RATES, outputRate);
+    if (output == std::size(SRC_UTILITY_OUTPUT_RATES)) return SRC_UTILITY_ERROR_INVALID_OUTPUT_RATE;
+    if (sceKernelIsPs4Process() == 0) {
+        std::int32_t version = 0;
+        if (const int status = sceKernelGetProsperoCompiledSdkVersion(&version)) return status;
+    }
+    auto& cached = g_delaySamples[input * std::size(SRC_UTILITY_OUTPUT_RATES) + output];
+    if (const int known = cached.load(std::memory_order_relaxed); known != 0) return known - 1;
+    int delay = 0;
+    if (const int status = MeasureDelaySamples(SRC_UTILITY_INPUT_RATES[input], SRC_UTILITY_OUTPUT_RATES[output], delay)) return status;
+    cached.store(delay + 1, std::memory_order_relaxed);
+    return delay;
 }
 
 int APS5_VABI sceSrcUtilityGetHandleSize(std::uint32_t channels, std::uint32_t mode, std::uint32_t input_rate, std::uint32_t output_rate) {
@@ -356,9 +415,21 @@ int APS5_VABI sceSrcUtilityResample(void* handle, std::int32_t inputSamples, con
     const std::size_t frameBytes = static_cast<std::size_t>(channels) * sizeof(float);
     const std::size_t inBytes = static_cast<std::size_t>(inputSamples) * frameBytes;
     const std::size_t outBytes = static_cast<std::size_t>(maxOutputSamples) * frameBytes;
-    std::vector<std::uint8_t> inLocal(inBytes);
+    if (outBytes > 0 && !ProbeGuestWritable(outputBuffer, outBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    if (inBytes > 0 && !ProbeGuestReadable(inputBuffer, inBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    std::vector<std::uint8_t> inLocal;
+    try {
+        inLocal.resize(inBytes);
+    } catch (const std::bad_alloc&) {
+        return SRC_UTILITY_ERROR_INVALID_POINTER;
+    }
     if (inBytes > 0 && !CopyInPreserveErrno(inLocal.data(), inputBuffer, inBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    std::vector<std::uint8_t> outLocal(outBytes);
+    std::vector<std::uint8_t> outLocal;
+    try {
+        outLocal.resize(outBytes);
+    } catch (const std::bad_alloc&) {
+        return SRC_UTILITY_ERROR_INVALID_POINTER;
+    }
 
     alignas(16) std::array<std::uint8_t, 512> batchBuffer{};
     AjmBatchInfo batch{};

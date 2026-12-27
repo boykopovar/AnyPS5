@@ -1515,6 +1515,71 @@ for (const stage of ["waiting for the lock", "creating the folder"]) {
   });
 }
 
+for (const stage of ["during creation", "on lock release", "after replacement", "after replacement failure"]) {
+  test(`failed folder removal after cancellation ${stage}`, async t => {
+    const waiting = deferred();
+    const resume = deferred();
+    const removed = [];
+    const parent = {
+      async getDirectoryHandle(name, options) {
+        if (!options?.create) throw new DOMException("Folder not found", "NotFoundError");
+        if (stage !== "on lock release") {
+          waiting.resolve();
+          await resume.promise;
+        }
+        return { name };
+      },
+      async removeEntry(name, options) {
+        removed.push([name, options]);
+        throw new Error("busy");
+      }
+    };
+    const { get, workers } = await setup(t, `cancel-removal-${stage}`, {
+      showDirectoryPicker: async () => parent,
+      navigator: { locks: { async request(_name, acquire) {
+        const transaction = await acquire();
+        if (stage === "on lock release") {
+          waiting.resolve();
+          await resume.promise;
+        }
+        return transaction;
+      } } }
+    });
+    const original = await selected(get, workers, "app.zip");
+    get("save").value = "disk";
+    get("save").listeners.get("change")();
+    const converting = get("convert").onclick();
+    await waiting.promise;
+    await get("cancel").onclick();
+    assert.equal(original.terminated, true);
+    const error = get("error");
+    assert.equal(error.children[0].textContent, translate("en", "cancelled"));
+    const replacement = stage.startsWith("after replacement") && await selected(get, workers, "replacement.zip");
+    if (stage === "after replacement failure") await replacement.onerror({ message: "replacement failed" });
+    resume.resolve();
+    await converting;
+    assert.deepEqual(removed, [["app-linux", { recursive: true }]]);
+    if (stage === "after replacement failure") {
+      assert.equal(error.hidden, false);
+      assert.equal(error.children[0].textContent, "replacement failed");
+      return;
+    }
+    if (replacement) {
+      assert.equal(replacement.terminated, false);
+      assert.equal(get("archive-name").textContent, "replacement.zip");
+      assert.equal(error.hidden, true);
+      return;
+    }
+    for (const locale of ["en", "de"]) {
+      if (locale !== "en") selectLanguage(get, locale);
+      const warning = translate(locale, "discardFolderFailed", { name: "app-linux", message: "busy" });
+      assert.equal(error.hidden, false);
+      assert.equal(error.children[0].textContent, translate(locale, "cancelled") + "\n" + warning);
+      assert.ok(error.children[1].children[1].textContent.includes(warning));
+    }
+  });
+}
+
 test("folder output accepts a ZIP name at the filesystem limit", async t => {
   const stem = "a".repeat(233) + "\u{1F4C1}" + "b".repeat(14);
   const encoder = new TextEncoder();
@@ -1797,4 +1862,107 @@ test("changing input does not let its old release request end the new inspection
   get("acknowledge").listeners.get("change")();
   await setImmediate();
   assert.equal(get("convert").disabled, false);
+});
+
+test("a new input error does not inherit logs, phase or filename from a previous job", async t => {
+  const { get, workers } = await setup(t, "no-stale-failure-context");
+  const first = await selected(get, workers, "secret-game.zip");
+  await get("convert").onclick();
+  await first.onmessage({ data: { type: "progress", stage: 1, appCount: 1, appIndex: 0, appName: "secret-game.zip", input: "eboot.bin" } });
+  await first.onmessage({ data: { type: "progress", appName: "secret-game.zip", message: "private native log line" } });
+  await first.onmessage({ data: { type: "error", message: "first failure" } });
+  const firstReport = get("error").children[1].children[1].textContent;
+  assert.match(firstReport, /private native log line/u);
+  assert.match(firstReport, /secret-game\.zip · eboot\.bin/u);
+
+  get("file").files = [{ name: "readme.txt" }];
+  get("file").onchange();
+  await setImmediate();
+  const secondReport = get("error").children[1].children[1].textContent;
+  assert.doesNotMatch(secondReport, /private native log line/u);
+  assert.doesNotMatch(secondReport, /secret-game\.zip/u);
+  assert.doesNotMatch(secondReport, /Phase:/u);
+  assert.match(secondReport, /Input: readme\.txt/u);
+});
+
+test("changing input after completion clears previous logs before a later error", async t => {
+  const { get, workers } = await setup(t, "change-clears-logs");
+  const first = await selected(get, workers, "finished.zip");
+  await get("convert").onclick();
+  await first.onmessage({ data: { type: "progress", appName: "finished.zip", message: "completed log line" } });
+  await first.onmessage({ data: { type: "complete", mode: "memory", blob: new Blob(["zip"]), outputName: "main.elf", size: 3, release: "v1-test", apps: 1 } });
+  get("change").onclick();
+  assert.equal(get("log").textContent, "");
+
+  get("file").files = [{ name: "notes.txt" }];
+  get("file").onchange();
+  await setImmediate();
+  const report = get("error").children[1].children[1].textContent;
+  assert.doesNotMatch(report, /completed log line/u);
+  assert.doesNotMatch(report, /finished\.zip/u);
+  assert.match(report, /Input: notes\.txt/u);
+});
+
+test("patch preflight failure reports the patch filename without stale inspection phase", async t => {
+  const { get, workers } = await setup(t, "patch-failure-context");
+  get("file").files = [{ name: "app.zip" }];
+  get("file").onchange();
+  await workers[0].onmessage({ data: { type: "progress", phaseKey: "inspectingFiles", appName: "app.zip", input: "sce_module/lib.prx", completed: 1, total: 1 } });
+  await inspect(workers[0], 1, []);
+  get("patch").files = [new File([new Uint8Array([0xff, 0xfe])], "broken.toml")];
+  await get("patch").onchange();
+  await get("convert").onclick();
+  const report = get("error").children[1].children[1].textContent;
+  assert.match(report, /Input: broken\.toml/u);
+  assert.doesNotMatch(report, /sce_module\/lib\.prx/u);
+  assert.doesNotMatch(report, /Phase:/u);
+});
+
+test("worker messageerror fails cleanly and restores selection", async t => {
+  const { get, workers } = await setup(t, "worker-messageerror");
+  const current = await selected(get, workers, "app.zip");
+  await get("convert").onclick();
+  await current.onmessageerror();
+  assert.equal(current.terminated, true);
+  assert.equal(get("error").hidden, false);
+  assert.equal(get("error").children[0].textContent, translate("en", "workerStopped"));
+  assert.equal(get("drop").hidden, false);
+  assert.equal(get("cancel").hidden, true);
+  assert.equal(get("choose").disabled, false);
+
+  const replacement = await selected(get, workers, "next.zip");
+  assert.equal(replacement.terminated, false);
+  assert.equal(get("archive-name").textContent, "next.zip");
+});
+
+test("beforeunload warns only while inspection, conversion or cleanup is active", async t => {
+  const windowListeners = new Map();
+  const cleanup = deferred();
+  const { get, workers } = await setup(t, "beforeunload-guard", {
+    addEventListener(type, listener) { windowListeners.set(type, listener); },
+    showSaveFilePicker: async () => ({ async createWritable() { return { abort: () => cleanup.promise }; } })
+  });
+  const beforeunload = windowListeners.get("beforeunload");
+  assert.equal(typeof beforeunload, "function");
+  const trigger = () => {
+    let prevented = false;
+    beforeunload({ preventDefault() { prevented = true; } });
+    return prevented;
+  };
+
+  assert.equal(trigger(), false);
+  get("file").files = [{ name: "app.zip" }];
+  get("file").onchange();
+  assert.equal(trigger(), true);
+  await inspect(workers[0], 1, []);
+  assert.equal(trigger(), false);
+
+  await get("convert").onclick();
+  assert.equal(trigger(), true);
+  const cancelling = get("cancel").onclick();
+  await setImmediate();
+  assert.equal(trigger(), true);
+  cleanup.resolve();
+  await cancelling;
+  assert.equal(trigger(), false);
 });

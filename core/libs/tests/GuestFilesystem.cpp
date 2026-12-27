@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <latch>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -2335,6 +2336,22 @@ int main() {
     Require(mkdir_nid_postfix(deepUnderFile.c_str(), 0700) == -1 && *__error_nid_postfix() == 20);
     Require(sceKernelMkdir(underFile.c_str(), 0700) == static_cast<int>(0x80020014u));
     Require(sceKernelMkdir(deepUnderFile.c_str(), 0700) == static_cast<int>(0x80020014u));
+    for (int round = 0; round < 500; ++round) {
+        const auto contested = (std::filesystem::path(presentName).parent_path() / ("contested-" + std::to_string(round))).string();
+        std::array<int, 4> results{};
+        std::latch start(results.size());
+        std::vector<std::thread> creators;
+        for (auto& result : results) {
+            creators.emplace_back([&start, &contested, &result] {
+                start.arrive_and_wait();
+                result = sceKernelMkdir(contested.c_str(), 0700);
+            });
+        }
+        for (auto& creator : creators) creator.join();
+        Require(std::ranges::count(results, 0) == 1);
+        Require(std::ranges::count(results, static_cast<int>(0x80020011u)) == static_cast<std::ptrdiff_t>(results.size()) - 1);
+        Require(rmdir_nid_postfix(contested.c_str()) == 0);
+    }
     Require(rmdir_nid_postfix(underFile.c_str()) == -1 && *__error_nid_postfix() == 20);
     Require(sceKernelRmdir(deepUnderFile.c_str()) == static_cast<int>(0x80020014u));
     Require(rmdir_nid_postfix((presentName + "/").c_str()) == -1 && *__error_nid_postfix() == 20);

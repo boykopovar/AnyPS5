@@ -9,8 +9,12 @@ do not give shader identity. Overlap measures wall time, not causation.
 
 import argparse
 import bisect
+import errno
+import io
 import json
 import math
+import os
+import sys
 import zlib
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -31,7 +35,8 @@ def union_ms(spans):
 def category(name):
     if name.endswith((".shader_compile_and_link", ".shader_compile")):
         return "compile"
-    if name == "Vulkan.GraphicsPipeline.create" or name.endswith(".pipeline_create"):
+    if name in ("Vulkan.GraphicsPipeline.create", "Vulkan.GraphicsPipelineLibrary",
+                "Vulkan.GraphicsPipelineLink") or name.endswith(".pipeline_create"):
         return "create"
     if name in ("Shader.PrepareArtifact", "Vulkan.GraphicsPipelinePrebuild", "Vulkan.ComputePipeline"):
         return "prepare"
@@ -123,6 +128,32 @@ def read_report(path):
         raise ValueError(f"{path}: {error}") from error
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path)
@@ -150,7 +181,7 @@ def main():
             result["overlap_delta_ms"] = result["second"]["slow_overlap_ms"] - result["first"]["slow_overlap_ms"]
         elif args.compare_jobs or args.compare_report:
             parser.error("comparison inputs require --compare")
-        print(json.dumps(result, indent=2))
+        write_stdout(json.dumps(result, indent=2) + "\n")
     except (EOFError, OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
         parser.error(str(error))
 

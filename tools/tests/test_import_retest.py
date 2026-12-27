@@ -1,4 +1,6 @@
 import gzip
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -63,6 +65,34 @@ class TrackerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tracker.pull_snapshot(items)
 
+    def test_non_utf8_tracker_error_names_the_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "Jos\u00e9" / "tracker-\u00e9.md"
+            try:
+                path.parent.mkdir()
+            except UnicodeEncodeError:
+                path = Path(folder) / "tracker.md"
+            path.write_bytes(b"\xff\xfe| `a` | Data | |\n")
+            with self.assertRaises(ValueError) as caught:
+                tracker.read_input(path)
+            self.assertIn(str(path), str(caught.exception))
+            self.assertIn("utf-8", str(caught.exception))
+            env = dict(os.environ, PYTHONIOENCODING="utf-8")
+            result = subprocess.run([sys.executable, str(Path(tracker.__file__)), str(path)],
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, env=env)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(str(path), result.stderr)
+            self.assertIn("utf-8", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+    def test_oversized_input_error_names_the_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "tracker.md"
+            path.write_bytes(gzip.compress(b"x" * 4194305))
+            with self.assertRaises(ValueError) as caught:
+                tracker.read_input(path)
+            self.assertIn(str(path), str(caught.exception))
+
     def test_size_and_truncation(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "tracker"
@@ -74,6 +104,76 @@ class TrackerTests(unittest.TestCase):
             path.write_bytes(gzip.compress(b"x" * 4194305))
             with self.assertRaises(ValueError):
                 tracker.read_input(path)
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        import os
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as directory:
+            tracker_file = Path(directory) / "tracker.md"
+            tracker_file.write_text("| `a` | Data | |\n", encoding="utf-8")
+            repository = Path(tracker.__file__).resolve().parents[1]
+            for options in ([], ["--json"]):
+                with self.subTest(options=options):
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    try:
+                        result = subprocess.run([sys.executable, tracker.__file__, str(tracker_file), *options],
+                                                cwd=repository, stdout=write_fd, stderr=subprocess.PIPE)
+                    finally:
+                        os.close(write_fd)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = tracker.sys.stdout
+        try:
+            tracker.sys.stdout = None
+            tracker.write_stdout("output")
+        finally:
+            tracker.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = tracker.sys.stdout
+        try:
+            broken = BrokenPipe()
+            tracker.sys.stdout = broken
+            with patch.object(tracker.os, "open", side_effect=OSError(24, "too many open files")):
+                tracker.write_stdout("output")
+            self.assertIsNot(tracker.sys.stdout, broken)
+            tracker.sys.stdout.flush()
+        finally:
+            tracker.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        import os
+
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = tracker.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            tracker.sys.stdout = broken
+            with patch.object(tracker.os, "open", return_value=devnull), \
+                    patch.object(tracker.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                tracker.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(tracker.sys.stdout, broken)
+            tracker.sys.stdout.flush()
+        finally:
+            tracker.sys.stdout = original
 
 
 if __name__ == "__main__":
