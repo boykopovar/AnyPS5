@@ -119,6 +119,8 @@ extern "C" {
 
 std::size_t APS5_VABI _ZN3rtc8tokenizeENSt8__sce_v217basic_string_viewIcNS0_11char_traitsIcEEEEcPNS0_6vectorINS0_12basic_stringIcS3_NS0_9allocatorIcEEEENS7_IS9_EEEE_nid_postfix(
     const char* source, std::size_t sourceSize, char delimiter, WebRtcGuestStringVector* fields) {
+    if (sourceSize != 0 && (!source || !GuestReadable_nid_no_patch(source, sourceSize)))
+        GuestFault_nid_no_patch(__func__);
     std::string text(sourceSize, '\0');
     if (sourceSize != 0 && (!source || !GuestCopyIn_nid_no_patch(text.data(), source, sourceSize)))
         GuestFault_nid_no_patch(__func__);

@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <set>
 #include <source_location>
 #include <stdexcept>
@@ -249,6 +250,8 @@ void TestFaultsAndMalformedVectors() {
     RequireFault([&] { Tokenize("a,b", ',', &unreadable); });
     WebRtcGuestStringVector readOnly {reinterpret_cast<WebRtcGuestString*>(pages.ReadOnly()), reinterpret_cast<WebRtcGuestString*>(pages.ReadOnly()), reinterpret_cast<WebRtcGuestString*>(pages.ReadOnly()) + 4};
     RequireFault([&] { Tokenize("a,b", ',', &readOnly); });
+    RequireFault([&] { _ZN3rtc8tokenizeENSt8__sce_v217basic_string_viewIcNS0_11char_traitsIcEEEEcPNS0_6vectorINS0_12basic_stringIcS3_NS0_9allocatorIcEEEENS7_IS9_EEEE_nid_postfix("a,b", std::numeric_limits<std::size_t>::max(), ',', &fields); });
+    RequireFault([&] { _ZN3rtc8tokenizeENSt8__sce_v217basic_string_viewIcNS0_11char_traitsIcEEEEcPNS0_6vectorINS0_12basic_stringIcS3_NS0_9allocatorIcEEEENS7_IS9_EEEE_nid_postfix("a,b", std::size_t{0x3ffffffffffffffeULL}, ',', &fields); });
 
     WebRtcGuestStringVector reversed {fields.end, fields.begin, fields.capacityEnd};
     RequireInvalid([&] { Tokenize("a,b", ',', &reversed); });
