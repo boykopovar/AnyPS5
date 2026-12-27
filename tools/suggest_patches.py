@@ -159,7 +159,7 @@ def validate_metadata(entry):
             raise ValueError("contributors must be a nonempty array")
         for contributor in contributors:
             single_line(contributor, "contributor")
-        if len({contributor.casefold() for contributor in contributors}) != len(contributors):
+        if len({contributor.strip().casefold() for contributor in contributors}) != len(contributors):
             raise ValueError("duplicate contributor")
     if "tested" in metadata:
         records = metadata["tested"]
