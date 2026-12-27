@@ -958,6 +958,41 @@ void ClearRwlockBits(UserRwlock* rwlock, std::uint32_t bits) {
     std::atomic_ref<std::uint32_t>(rwlock->state).fetch_and(~bits);
 }
 
+struct RwlockWait {
+    UserRwlock* rwlock;
+    bool writer;
+    std::atomic_ref<std::uint32_t> blocked;
+    std::uintptr_t key;
+    std::uint32_t waiterBit;
+
+    void Finish(bool woken) const {
+        std::atomic_ref<std::uint32_t> state(rwlock->state);
+        std::uint32_t left;
+        {
+            std::lock_guard<std::mutex> lock(BucketOf(key).mutex);
+            left = blocked.fetch_sub(1) - 1;
+            if (left == 0 && (writer || woken)) {
+                ClearRwlockBits(rwlock, waiterBit);
+                if (blocked.load() != 0) {
+                    std::uint32_t current = state.load();
+                    while ((current & waiterBit) == 0 && !state.compare_exchange_weak(current, current | waiterBit)) {
+                    }
+                }
+            }
+        }
+        if (!woken) {
+            constexpr auto rwlockWaiterState = URWLOCK_WRITE_OWNER | URWLOCK_WRITE_WAITERS | URWLOCK_READ_WAITERS;
+            if (writer && left == 0 && (state.load() & rwlockWaiterState) == URWLOCK_READ_WAITERS) {
+                WakeAddress(reinterpret_cast<std::uintptr_t>(&rwlock->state), std::numeric_limits<std::int32_t>::max(), false);
+            }
+        }
+    }
+};
+
+void RemoveRwlockWaiterOnThreadExit(void* raw) {
+    static_cast<RwlockWait*>(raw)->Finish(false);
+}
+
 int RwlockLock(UserRwlock* rwlock, bool writer, std::uint64_t operationFlags, const void* sizeArgument, const void* timeArgument, const void* caller) {
     if (const int error = CheckRwlock(rwlock); error != 0) {
         return error;
@@ -971,9 +1006,11 @@ int RwlockLock(UserRwlock* rwlock, bool writer, std::uint64_t operationFlags, co
     const std::uint32_t waiterBit = writer ? URWLOCK_WRITE_WAITERS : URWLOCK_READ_WAITERS;
     const bool preferReader = ((std::atomic_ref<std::uint32_t>(rwlock->flags).load() | operationFlags) & URWLOCK_PREFER_READER) != 0;
     const auto key = reinterpret_cast<std::uintptr_t>(writer ? &rwlock->blockedWriters : &rwlock->state);
+    RwlockWait wait{rwlock, writer, blocked, key, waiterBit};
     for (;;) {
         int error = 0;
         bool done = false;
+        TimedWait::ThreadExitCleanup exitCleanup;
         const bool woken = WaitOnKeyUntil(key, [&] {
             std::uint32_t current = state.load();
             for (;;) {
@@ -996,29 +1033,17 @@ int RwlockLock(UserRwlock* rwlock, bool writer, std::uint64_t operationFlags, co
                 }
             }
             blocked.fetch_add(1);
+            exitCleanup.Register(RemoveRwlockWaiterOnThreadExit, &wait);
             return false;
         }, deadline, caller);
         if (done) {
             return error;
         }
-        std::uint32_t left;
-        {
-            std::lock_guard<std::mutex> lock(BucketOf(key).mutex);
-            left = blocked.fetch_sub(1) - 1;
-            if (left == 0 && (writer || woken)) {
-                ClearRwlockBits(rwlock, waiterBit);
-                if (blocked.load() != 0) {
-                    std::uint32_t current = state.load();
-                    while ((current & waiterBit) == 0 && !state.compare_exchange_weak(current, current | waiterBit)) {
-                    }
-                }
-            }
-        }
+        DeferringDelivery([&] {
+            exitCleanup.Unregister();
+            wait.Finish(woken);
+        });
         if (!woken) {
-            constexpr auto rwlockWaiterState = URWLOCK_WRITE_OWNER | URWLOCK_WRITE_WAITERS | URWLOCK_READ_WAITERS;
-            if (writer && left == 0 && (state.load() & rwlockWaiterState) == URWLOCK_READ_WAITERS) {
-                WakeAddress(reinterpret_cast<std::uintptr_t>(&rwlock->state), std::numeric_limits<std::int32_t>::max(), false);
-            }
             return GUEST_ETIMEDOUT;
         }
     }
