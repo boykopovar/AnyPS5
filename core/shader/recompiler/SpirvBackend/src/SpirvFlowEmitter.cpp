@@ -117,7 +117,12 @@ void EmitReturnTerminator(SpirvValueEmitContext& ctx) {
             state.module.AddFunction(spv::OpLoad, TypeI32(state), loaded, input->variableId);
             primitive = Unary(state, spv::OpBitcast, TypeU32(state), loaded);
         }
-        const auto object = EmitShaderDataDwordLoad(state, state.program.Metadata().bindings.objectPrimitiveIdDword);
+        const auto& layout = state.program.Metadata().bindings;
+        const auto index = layout.objectPrimitiveIdDword - layout.PushSlotDword();
+        const auto pointer = state.module.AllocateId();
+        state.module.AddFunction(spv::OpAccessChain, TypePushConstantElementPointer(state), pointer, state.pushConstantVariable, ConstantU32(state, 0u), ConstantU32(state, index));
+        const auto object = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, TypeU32(state), object, pointer);
         state.module.AddFunction(spv::OpStore, state.objectPrimitiveIdVariable, EmitAddU32(state, object, primitive));
     }
     if (state.stencilReplay) {

@@ -1436,14 +1436,22 @@ bool StencilReplayLanesFixed(std::span<const std::uint32_t> capabilities) {
     return has(spv::CapabilityPhysicalStorageBufferAddresses) && has(spv::CapabilityInt64);
 }
 
-bool StencilReplayNeedsStore(const IrProgram& program, std::span<const std::uint32_t> capabilities) {
-    return StencilReplayLanesFixed(capabilities) && !StencilReplaySafe(program, false);
+bool StencilReplayNeedsStore(const IrProgram& program, std::span<const std::uint32_t> capabilities, bool automaticPrimitiveId) {
+    return StencilReplayLanesFixed(capabilities) && !StencilReplaySafe(program, false, automaticPrimitiveId);
 }
 
-bool StencilReplaySafe(const IrProgram& program, bool lanesFixed) {
+bool StencilReplaySafe(const IrProgram& program, bool lanesFixed, bool automaticPrimitiveId) {
     if (program.Info().sharedMemoryBytes != 0u || program.Info().bdaWrites || (program.Info().usesFaultBuffer && program.Resources().guardedSrtSlots.empty())) return false;
     if (program.Info().usesFaultBuffer && !FaultControlFlowAcyclic(program)) return false;
-    for (const auto& input : program.Info().inputs) if (input.kind == StageInputKind::PrimitiveId) return false;
+    if (!automaticPrimitiveId) {
+        for (const auto& input : program.Info().inputs) if (input.kind == StageInputKind::PrimitiveId) return false;
+    } else {
+        for (const auto& block : program.Blocks()) {
+            for (const auto* instruction : block->Instructions()) {
+                if (instruction->Opcode() == IrOpcode::GetBuiltin && instruction->ArgumentCount() == 2u && Immediate(instruction->Argument(0), static_cast<std::uint32_t>(StageInputKind::PrimitiveId))) return false;
+            }
+        }
+    }
     bool masks = false;
     WaveUniformValues uniform(program);
     for (const auto& info : program.Metadata().blockInfo) {

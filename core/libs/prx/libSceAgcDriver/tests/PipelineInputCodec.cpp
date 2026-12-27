@@ -891,6 +891,24 @@ void CheckBothFamilies(const std::filesystem::path& directory) {
     const auto loaded = ReadPipelineInputs(current);
     requireBoth(loaded, PipelineInputsFormat, 1, "a store with both record families did not load");
     Require(loaded.skipped.empty() && !loaded.recordErrors, "a store with both record families reported a skipped record");
+    {
+        auto old = EncodePortableGraphicsRecipe(portableGraphics);
+        const std::uint32_t oldVersion = 1u;
+        std::memcpy(old.data() + sizeof(std::uint32_t), &oldVersion, sizeof(oldVersion));
+        constexpr std::size_t hashedBytes = 2 * sizeof(std::uint32_t) + 2 * sizeof(std::uint64_t);
+        const auto hash = ShaderRecompiler::HashBytes(std::span<const std::byte>(old.data(), hashedBytes));
+        std::memcpy(old.data() + hashedBytes, &hash, sizeof(hash));
+        const auto olderPortable = directory / "older-portable";
+        const std::array<std::vector<std::byte>, 1> oldRecords{old};
+        WriteRecords(olderPortable, oldRecords);
+        const auto skipped = ReadPipelineInputs(olderPortable);
+        Require(skipped.headerValid && !skipped.recordErrors && skipped.portableGraphics.empty() &&
+                skipped.skipped.contains("incompatible: portable graphics record version 1"),
+                "an old portable graphics record was not skipped as incompatible");
+        Require(AppendPortableGraphicsRecipe(olderPortable, portableGraphics), "a store with an old portable graphics record refused a new record");
+        const auto appended = ReadPipelineInputs(olderPortable);
+        Require(appended.portableGraphics.size() == 1 && !appended.recordErrors, "appending after an old portable graphics record did not work");
+    }
 
     const auto older = directory / "both-families-format-3";
     WriteFormat3Records(older, records);

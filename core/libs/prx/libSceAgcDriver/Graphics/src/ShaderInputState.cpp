@@ -198,6 +198,7 @@ ShaderRecompiler::ShaderPixelStageInfo DecodePixelStageInfo(const Registers& con
     const auto loaded = [&](PixelInput input) { return (activeInputs & PixelInputBit(input)) != 0; };
     std::uint32_t objectPrimitiveIdOutput = 0;
     const bool objectPrimitiveId = ObjectPrimitiveIdTarget(context, objectPrimitiveIdOutput);
+    const std::uint32_t writtenColorExports = objectPrimitiveId ? ColorExportIndexMask(context) : 0u;
     std::uint32_t positionControl = 0;
     if (loaded(PixelInput::PositionX) || loaded(PixelInput::PositionY)) {
         NoteRegisterRead(RegisterBank::Context, spiBarycCntl);
@@ -237,6 +238,7 @@ ShaderRecompiler::ShaderPixelStageInfo DecodePixelStageInfo(const Registers& con
         .targetExportMapping = nullProgram ? std::array<std::uint8_t, 8>{} : exportMappings,
         .objectPrimitiveId = objectPrimitiveId,
         .objectPrimitiveIdOutput = objectPrimitiveIdOutput,
+        .writtenColorExports = writtenColorExports,
         .stencilRefExportEnable = stencilRefExportEnable,
         .stencilOperationValueExport = stencilOperationValue,
         .positionLocation = (positionControl & 0x100000u) != 0u ? ShaderRecompiler::PixelPositionLocation::UpperLeft : static_cast<ShaderRecompiler::PixelPositionLocation>(floatLocation)

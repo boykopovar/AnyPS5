@@ -534,6 +534,8 @@ void CollectOutputs(const IrProgram& program, ShaderStageInputInfo inputInfo, Sh
                     AddOutput(info, StageOutputKind::Parameter, exportInfo.index, exportInfo.index, "out_param_" + std::to_string(exportInfo.index));
                     break;
                 case ExportTargetKind::Mrt:
+                    if (inputInfo.pixel != nullptr && inputInfo.pixel->objectPrimitiveId &&
+                        (exportInfo.index >= 32u || ((inputInfo.pixel->writtenColorExports >> exportInfo.index) & 1u) == 0u)) break;
                     AddOutput(info, StageOutputKind::Mrt, exportInfo.index, exportInfo.index, "out_mrt_" + std::to_string(exportInfo.index));
                     break;
                 default:

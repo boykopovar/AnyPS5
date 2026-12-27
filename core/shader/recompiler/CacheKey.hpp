@@ -263,6 +263,7 @@ private:
         append(key, value.targetOutputMode);
         append(key, value.objectPrimitiveId);
         append(key, value.objectPrimitiveIdOutput);
+        append(key, value.writtenColorExports);
         append(key, value.targetMerges.size());
         for (const auto& merge : value.targetMerges) {
             append(key, merge.target);

@@ -979,6 +979,7 @@ std::size_t appendPortableBatch(const std::filesystem::path& path, std::span<con
         if (kind != PipelineInputKind::PortableCompute &&
             kind != PipelineInputKind::PortableStage &&
             kind != PipelineInputKind::PortableGraphics) return;
+        if (kind == PipelineInputKind::PortableGraphics && record.header.version < PipelineInputsRecordVersion) return;
         Fields fields;
         PipelineInputId id{};
         if (!parseFields(record.payload, kind, fields).empty() ||
@@ -1584,9 +1585,12 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     try {
         scan = scanFile(path, 0, [&](const ScannedRecord& record) {
             ++contents.records;
+            const auto kind = static_cast<PipelineInputKind>(record.header.kind);
+            if (kind == PipelineInputKind::PortableGraphics && record.header.version < PipelineInputsRecordVersion) {
+                return skipped("incompatible: portable graphics record version " + std::to_string(record.header.version));
+            }
             if (!hold(RecordBookkeepingBytes)) return badRecord(holdLimitReason);
             if (const auto problem = recordProblem(record.header); !problem.empty()) return badRecord(problem);
-            const auto kind = static_cast<PipelineInputKind>(record.header.kind);
             Fields fields;
             if (const auto problem = parseFields(record.payload, kind, fields); !problem.empty()) return badRecord(problem);
             PipelineInputId id{};

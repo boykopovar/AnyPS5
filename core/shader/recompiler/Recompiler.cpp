@@ -1254,7 +1254,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     result.layerReplaySafe = LayerReplaySafe(program);
     result.bindlessHeap = BindlessLowering(request) && ResourceMaterializer::UsesBindlessImages(program.Info(), program.Resources().stage);
     if (result.bindlessHeap) ResourceMaterializer::RegisterBindlessInterfaces(program.Info(), program.Resources().stage);
-    result.stencilReplaySafe = (request.shader.stage == ShaderStage::Vertex || stencilReplay) && StencilReplaySafe(program, stencilReplay && StencilReplayNeedsStore(program, request.target.supportedCapabilities));
+    result.stencilReplaySafe = (request.shader.stage == ShaderStage::Vertex || stencilReplay) && StencilReplaySafe(program, stencilReplay && StencilReplayNeedsStore(program, request.target.supportedCapabilities, objectPrimitiveId), objectPrimitiveId);
     result.bdaWrites = program.Info().bdaWrites;
     if (stencilReplay) {
         result.stencilReferences = StencilReferenceValues(program, request.context.pixel.has_value() && request.context.pixel->stencilOperationValueExport ? 8u : 0u);
@@ -2260,8 +2260,10 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     result.pushConstants = std::move(bindings.pushConstants);
     result.readsDepthRemapPush = depthRemap;
     if (request.context.pixel && request.context.pixel->objectPrimitiveId) {
+        const auto stageStartDword = request.layout.pushConstantOffsetBytes / 4u;
         if (variant.bindings.layout.objectPrimitiveIdDword == PushData::NoStart ||
-            variant.bindings.layout.objectPrimitiveIdDword * sizeof(std::uint32_t) != result.pushConstants.size() ||
+            variant.bindings.layout.objectPrimitiveIdDword < stageStartDword ||
+            (variant.bindings.layout.objectPrimitiveIdDword - stageStartDword) * sizeof(std::uint32_t) != result.pushConstants.size() ||
             result.pushConstants.size() + sizeof(std::uint32_t) > request.layout.pushConstantSizeBytes) {
             throw std::runtime_error("object and primitive ID output lies outside the push data");
         }
@@ -3548,10 +3550,11 @@ bool MatchesPreparedShader(const RecompileRequest& request, const SourceHandle& 
     const auto pushSize = layout.pushConstantSizeBytes / 4u;
     const bool objectPrimitiveId = request.context.pixel && request.context.pixel->objectPrimitiveId;
     const auto reserved = (handle.artifact->artifact.stencilReferences.empty() ? 0u : 1u) + (objectPrimitiveId ? 1u : 0u);
-    const auto dataSize = pushSize >= reserved ? pushSize - reserved : 0u;
+    if (pushSize < reserved) return false;
+    const auto dataSize = pushSize - reserved;
     const bool usesPush = (words != 0u || objectPrimitiveId) && words <= dataSize;
     if (prepared.UsesPushData() != usesPush) return false;
-    if (objectPrimitiveId && prepared.objectPrimitiveIdDword != words) return false;
+    if (objectPrimitiveId && prepared.objectPrimitiveIdDword != layout.pushConstantOffsetBytes / 4u + (usesPush ? words : 0u)) return false;
     if (!handle.artifact->artifact.stencilReferences.empty() && (prepared.stencilReferenceDword >= layout.pushConstantSizeBytes / 4u || prepared.stencilReferenceDword != (usesPush ? words : 0u) + (objectPrimitiveId ? 1u : 0u))) return false;
     if (!std::ranges::equal(key, handle.staticKey) || handle.source->code.size() != request.shader.code.size()) return false;
     return handle.source->code.data() == request.shader.code.data() || std::ranges::equal(handle.source->code, request.shader.code);

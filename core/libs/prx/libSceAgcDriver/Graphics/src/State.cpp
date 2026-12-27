@@ -2102,6 +2102,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     auto exportCount = ColorExportCount(cx, targetMask, exportSlots);
     result.objectPrimitiveId = ObjectPrimitiveIdTarget(cx, result.objectPrimitiveIdOutput);
     if (result.objectPrimitiveId) {
+        Require(!result.stages.mesh.has_value() && result.stages.path != ShaderPath::Geometry && result.stages.path != ShaderPath::TessellationGeometry, "object and primitive ID output does not support geometry shaders or mesh shaders");
         const auto objectId = find(queue.userConfig, 0x248, RegisterBank::UserConfig);
         result.objectId = objectId == queue.userConfig.end() ? 0u : objectId->second;
     }
@@ -2121,23 +2122,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     } else {
         if (positionFormat != 4u) Require(false, "position export format " + std::to_string(positionFormat) + " is unsupported");
     }
-    for (std::uint32_t index = 0; index < exportCount; ++index) {
-        const auto slot = exportSlots[index];
-        if (((targetMask >> (4u * slot)) & 0xfu) == 0) continue;
-        // Export formats only matter for the targets the draw writes.
-        const auto slotExport = (exportFormat >> (4u * index)) & 0xfu;
-        if (slotExport == 0) continue;
-        if (slotExport > 9) throw std::runtime_error("AGC graphics: color export format " + std::to_string(slotExport) + " is unsupported");
-        auto color = DecodeColorBuffer(cx, slot);
-        if (slotExport == 8 && !NarrowSintFormat(color.format)) throw std::runtime_error("AGC graphics: color export format 8 (SINT16_ABGR) into a target that is not an 8- or 16-bit signed integer is unsupported");
-        if (slotExport == 7 && ((read(cx, 0x31c + slot * 0xfu) >> 8u) & 7u) != 4u) {
-            const auto alias = Uint16ExportAlias(color.format);
-            if (alias == VK_FORMAT_UNDEFINED) throw std::runtime_error("AGC graphics: color export format 7 (UINT16_ABGR) into a target that is not unsigned integer is unsupported");
-            color.format = alias;
-        }
-        color.exportIndex = index;
-        color.uintExport = slotExport == 7;
-        if (color.uintExport && color.packing == ShaderRecompiler::ColorExportPacking::Uint) color.packing = ShaderRecompiler::ColorExportPacking::None;
+    const auto addColor = [&](ColorTarget color, std::uint32_t slot) {
         if (color.samples == 1 && result.samples > 1 && result.colors.empty() && !result.depth && (read(cx, 0x292) & 1u) == 0) {
             const auto coverageInput = read(cx, 0x1b3) & read(cx, 0x1b4) & ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::SampleCoverage);
             Require(coverageInput == 0 && (read(cx, 0x203) & 0x100u) == 0, "a one-sample color target under a multisampled rasterizer without MSAA_ENABLE is unsupported with a coverage input or a sample-mask export");
@@ -2168,6 +2153,24 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             result.renderExtent = {std::min(result.renderExtent.width, color.extent.width), std::min(result.renderExtent.height, color.extent.height)};
         }
         result.colors.push_back(color);
+    };
+    for (std::uint32_t index = 0; index < exportCount; ++index) {
+        const auto slot = exportSlots[index];
+        if (((targetMask >> (4u * slot)) & 0xfu) == 0) continue;
+        const auto slotExport = (exportFormat >> (4u * index)) & 0xfu;
+        if (slotExport == 0) continue;
+        if (slotExport > 9) throw std::runtime_error("AGC graphics: color export format " + std::to_string(slotExport) + " is unsupported");
+        auto color = DecodeColorBuffer(cx, slot);
+        if (slotExport == 8 && !NarrowSintFormat(color.format)) throw std::runtime_error("AGC graphics: color export format 8 (SINT16_ABGR) into a target that is not an 8- or 16-bit signed integer is unsupported");
+        if (slotExport == 7 && ((read(cx, 0x31c + slot * 0xfu) >> 8u) & 7u) != 4u) {
+            const auto alias = Uint16ExportAlias(color.format);
+            if (alias == VK_FORMAT_UNDEFINED) throw std::runtime_error("AGC graphics: color export format 7 (UINT16_ABGR) into a target that is not unsigned integer is unsupported");
+            color.format = alias;
+        }
+        color.exportIndex = index;
+        color.uintExport = slotExport == 7;
+        if (color.uintExport && color.packing == ShaderRecompiler::ColorExportPacking::Uint) color.packing = ShaderRecompiler::ColorExportPacking::None;
+        addColor(color, slot);
     }
     if (result.objectPrimitiveId) {
         auto color = DecodeColorBuffer(cx, 7);
@@ -2176,12 +2179,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         color.uintExport = true;
         color.packing = ShaderRecompiler::ColorExportPacking::None;
         color.componentMapping = 0xe4u;
-        if (result.colors.empty()) {
-            result.renderExtent = color.extent;
-        } else {
-            result.renderExtent = {std::min(result.renderExtent.width, color.extent.width), std::min(result.renderExtent.height, color.extent.height)};
-        }
-        result.colors.push_back(color);
+        addColor(color, 7);
         ++exportCount;
     }
     if (result.hasColorTarget) {
@@ -2781,8 +2779,12 @@ std::uint32_t ColorWriteMask(const Registers& context) {
 bool ObjectPrimitiveIdTarget(const Registers& context, std::uint32_t& outputIndex) {
     const auto payload = find(context, 0x2a6);
     if (payload == context.end() || (payload->second & 1u) == 0u) return false;
+    if (const auto colorControl = find(context, 0x202); colorControl != context.end() && ((colorControl->second >> 4u) & 7u) == 0u) return false;
     const auto targetMask = find(context, 0x8e);
     if (targetMask == context.end() || (targetMask->second & 0xf0000000u) == 0u) return false;
+    const auto targetInfo = find(context, 0x31c + 7u * 0xfu);
+    if (targetInfo == context.end() || ((targetInfo->second >> 2u) & 0x1fu) == 0u) return false;
+    if ((payload->second & 4u) != 0u) throw std::runtime_error("AGC graphics: object and primitive ID output with OBJECT_ID_INST_EN is unsupported");
     const auto control = find(context, 0x20d);
     if (control == context.end() || control->second != 2u || (payload->second & 8u) == 0u) {
         throw std::runtime_error("AGC graphics: object and primitive ID output requires VGT_DRAW_PAYLOAD_CNTL bit 3, bit 0 and PA_CL_OBJPRIM_ID_CNTL = 2");
@@ -2794,6 +2796,23 @@ bool ObjectPrimitiveIdTarget(const Registers& context, std::uint32_t& outputInde
     const auto slots = ColorExportSlots(shaderMask);
     outputIndex = ColorExportCount(context, ColorWriteMask(context), slots.Span());
     return true;
+}
+
+std::uint32_t ColorExportIndexMask(const Registers& context) {
+    const auto shaderMask = read(context, 0x8f);
+    const auto targetMask = ColorWriteMask(context);
+    const auto exportFormatEntry = find(context, 0x1c5);
+    const auto exportFormat = exportFormatEntry == context.end() ? 0u : exportFormatEntry->second;
+    const auto exportStorage = ColorExportSlots(shaderMask);
+    const auto exportSlots = exportStorage.Span();
+    std::uint32_t mask = 0;
+    for (std::uint32_t index = 0; index < static_cast<std::uint32_t>(exportSlots.size()); ++index) {
+        const auto slot = exportSlots[index];
+        if (((targetMask >> (4u * slot)) & 0xfu) == 0u) continue;
+        if (((exportFormat >> (4u * index)) & 0xfu) == 0u) continue;
+        mask |= 1u << index;
+    }
+    return mask;
 }
 
 namespace {

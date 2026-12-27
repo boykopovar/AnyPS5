@@ -145,6 +145,7 @@ ShaderStageInputInfo BuildShaderStageInputInfo(ShaderStageKind stage, const Gues
         }
         pixelStorage.objectPrimitiveId = pixel.objectPrimitiveId;
         pixelStorage.objectPrimitiveIdOutput = pixel.objectPrimitiveIdOutput;
+        pixelStorage.writtenColorExports = pixel.writtenColorExports;
         pixelStorage.psPosX = pixel.posX;
         pixelStorage.psPosY = pixel.posY;
         pixelStorage.psPosZ = pixel.posZ;

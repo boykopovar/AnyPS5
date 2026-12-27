@@ -2378,7 +2378,7 @@ std::vector<PreparedShaders::Entry> PrepareRegistered(RegisteredPreparation& pla
     if (request.context.compute) {
         request.context.compute->partialThreads = {1, 1, 1};
         append();
-    } else if (request.context.pixel) {
+    } else if (request.context.pixel && !request.context.pixel->objectPrimitiveId) {
         request.layout.pushConstantSizeBytes = 0;
         append();
     }

@@ -289,6 +289,7 @@ struct ShaderPixelStageInfo {
     std::array<ColorExportPacking, 8> targetExportPacking;
     bool objectPrimitiveId = false;
     std::uint32_t objectPrimitiveIdOutput = 0;
+    std::uint32_t writtenColorExports = 0;
     bool dualSourceBlend;
     bool alphaToCoverage;
     bool stencilRefExportEnable;

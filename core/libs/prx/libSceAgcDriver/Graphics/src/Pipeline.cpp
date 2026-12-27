@@ -1110,6 +1110,10 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
     if (state.rectList) Require(context.tessellationShader && context.limits.maxTessellationPatchSize >= 4, "rect-list requires tessellation with four output control points");
     const bool barycentricPatches = BarycentricPatches(state, shaders);
     const bool generatedAfterVertex = GeneratedAfterVertex(state, shaders);
+    if (state.objectPrimitiveId) {
+        Require(!generatedAfterVertex, "object and primitive ID output does not support generated geometry shaders");
+        Require(context.tessellationShader, "object and primitive ID output requires tessellation shader support");
+    }
     if (barycentricPatches) Require(context.tessellationShader && ((state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && (!state.primitiveRestart || !context.primitiveListRestart)) || state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP), "emulated barycentrics through tessellation require a triangle list or strip, with primitive restart in a list only on a device without VK_EXT_primitive_topology_list_restart");
     if (std::any_of(shaders.begin(), shaders.end(), [](const CompiledShader& shader) { return shader.stage == ShaderRecompiler::ShaderStage::Geometry; })) Require(context.geometryShader, "device does not support geometry shaders");
     if (state.stages.tessellation) {

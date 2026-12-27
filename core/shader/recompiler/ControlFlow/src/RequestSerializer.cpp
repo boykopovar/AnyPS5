@@ -409,6 +409,7 @@ void writePixelInfo(Writer& writer, const ShaderPixelStageInfo& info) {
     if (info.objectPrimitiveId) {
         writer.WriteBool(info.objectPrimitiveId);
         writer.WriteU32(info.objectPrimitiveIdOutput);
+        writer.WriteU32(info.writtenColorExports);
     }
 }
 
@@ -531,6 +532,7 @@ ShaderPixelStageInfo readPixelInfo(Reader& reader, std::uint32_t version, bool o
     if (objectPrimitiveId) {
         info.objectPrimitiveId = reader.ReadBool();
         info.objectPrimitiveIdOutput = reader.ReadU32();
+        info.writtenColorExports = reader.ReadU32();
     }
     if (version < 5u) {
         const auto input = [](PixelInput value, bool present) { return present ? PixelInputBit(value) : 0u; };
