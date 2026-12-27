@@ -171,7 +171,8 @@ def replay(binary, modules, golden, skip, timeout, run=subprocess.run):
             elif fields[0] == "SUMMARY":
                 summary = " ".join(fields[1:])
         if not hung and code == 0 and summary is not None:
-            return findings, summary
+            ran = {line.split("\t", 1)[1] for line in errors.splitlines() if line.startswith("RUN\t")}
+            return findings, summary, ran
         started = [line.split("\t", 1)[1] for line in errors.splitlines() if line.startswith("RUN\t")]
         if not started or started[-1] in skipped:
             tail = errors.strip().splitlines()[-1:] or ["no output"]
@@ -287,12 +288,12 @@ def main(argv=None):
             print(f"skipped, the {family} measurements are not cached and could not be downloaded: {error}")
             offline.append(family)
             continue
-        found, summary = replay(binary, modules, golden, skip, args.timeout)
+        found, summary, ran = replay(binary, modules, golden, skip, args.timeout)
         print(f"{family}: {summary}")
         if re.search(r"\bcompared 0\b", summary):
             idle.append(family)
         findings.update(found)
-        ran_cases |= case_ids(golden) - skip
+        ran_cases |= ran | set(found)
     if len(offline) == len(families):
         return SKIPPED
     note = missing_warning(binary, modules, findings)
