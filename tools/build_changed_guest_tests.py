@@ -23,6 +23,9 @@ BROAD_CHANGES = {
 LIBRARY_LOAD_TEST = "patched_libraries_tests"
 PUBLIC_HEADER_TESTS = re.compile(r"^public_headers(_compile_\d+)?$")
 NID_TESTS = re.compile(r"^nid_")
+LIBRARY_ORACLE_REPLAY = "library_oracle_replay"
+LIBRARY_ORACLE_INPUTS = "tools/library-oracle/"
+LIBRARY_ORACLE_TESTS = re.compile(r"^library_oracle(_|$)")
 PUBLIC_HEADER_INPUTS = {"core/libs/tests/test_public_headers.py", "tools/nid_names.py"}
 HEADER_SUFFIXES = (".h", ".hpp", ".hh", ".inl")
 
@@ -265,6 +268,18 @@ def guest_test_targets(source_root, targets, changed_paths=None):
     ] + load_test
 
 
+def library_oracle_patterns(source_root, targets, changed_paths=None):
+    replay = next((target for target in targets.values() if target.get("name") == LIBRARY_ORACLE_REPLAY), None)
+    if replay is None:
+        return []
+    if changed_paths is not None:
+        changed = {Path(path).as_posix() for path in changed_paths if path}
+        if (not broad_guest_change(changed) and not any(path.startswith(LIBRARY_ORACLE_INPUTS) for path in changed)
+                and not changed & host_only.target_reached_sources(replay, targets, source_root, include_product_libraries=True)):
+            return []
+    return [LIBRARY_ORACLE_TESTS]
+
+
 def core_lib_test_targets(source_root, targets, changed_paths=None):
     guest = guest_test_targets(source_root, targets, changed_paths)
     host = host_only.host_only_test_targets(source_root, targets, changed_paths)
@@ -446,6 +461,8 @@ def main(argv=None):
         if verdict_tests:
             script_tests.extend(re.compile(re.escape(name) + r"\Z") for name in sorted(verdict_tests))
             print("CTest verdict selection: " + ", ".join(sorted(verdict_tests)))
+        else:
+            script_tests.extend(library_oracle_patterns(source_root, targets, changed_paths))
         run(args.build_dir, selected, targets_by_name, args.output_log, script_tests, changed_wrappers, required_inputs,
             library_build_plan(source_root, targets, changed_paths))
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError, subprocess.CalledProcessError) as error:

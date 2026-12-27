@@ -647,6 +647,36 @@ class Main(unittest.TestCase):
             self.assertEqual(self.main(build, ["core/libs/prx/libSceXml/src/Xml.cpp"]), 0)
         self.assertEqual(selections, [])
 
+    def test_a_change_a_measured_library_is_built_from_runs_the_library_oracle(self):
+        libc = {**self.target("libc", "SHARED_LIBRARY", "core/libs/prx/libc/src/Strings.cpp"), "dependencies": [{"id": "shared_code"}]}
+        shared_code = self.target("shared_code", "STATIC_LIBRARY", "core/libs/shared/src/Text.cpp")
+        other = self.target("libScePad", "SHARED_LIBRARY", "core/libs/prx/libScePad/src/Pad.cpp")
+        replay = {**self.target("library_oracle_replay", source="tools/library-oracle/replay.cpp"), "dependencies": [{"id": "libc"}]}
+        build = self.fixture([libc, shared_code, other, replay])
+        listing = json.dumps({"tests": [
+            {"name": "library_oracle", "command": ["C:/python.exe", "test_library_oracle.py"]},
+            {"name": "library_oracle_libc", "command": ["C:/python.exe", "library_oracle.py", "libc", "--replay", "C:/b/tests/library_oracle_replay.exe"]},
+            {"name": "library_oracles", "command": ["C:/python.exe", "x.py"]},
+        ]})
+        ran, built = [], []
+
+        def execute(cmd, **_):
+            if runs_selected_tests(cmd):
+                ran.append(Path(cmd[cmd.index("-I") + 1]).read_text())
+            if "--build" in cmd:
+                built.extend(cmd[cmd.index("--target") + 1:])
+            return run_result(listing if "--show-only=json-v1" in cmd else "")
+
+        for path, runs in (("core/libs/prx/libc/src/Strings.cpp", True), ("core/libs/shared/src/Text.cpp", True), ("core/libs/prx/libc/CMakeLists.txt", True),
+                           ("tools/library-oracle/replay.cpp", True), ("tools/library-oracle/known.tsv", True), ("core/libs/prx/libScePad/src/Pad.cpp", False), ("core/libs/tests/Guest.cpp", False)):
+            with self.subTest(path=path), mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute), \
+                    mock.patch.object(build_changed_guest_tests, "script_test_patterns", return_value=[]):
+                ran.clear()
+                built.clear()
+                self.assertEqual(self.main(build, [path]), 0)
+                self.assertEqual(ran, ["0,0,0,1,2\n"] if runs else [])
+                self.assertEqual("library_oracle_replay" in built, runs)
+
     def test_a_missing_public_header_registration_is_an_error(self):
         build = self.fixture([self.target("guest_pad_tests", source="core/libs/tests/Guest.cpp", fragment="libc.prx")])
         listing = json.dumps({"tests": [{"name": "guest_pad", "command": ["C:/b/tests/guest_pad_tests.exe"]}]})
