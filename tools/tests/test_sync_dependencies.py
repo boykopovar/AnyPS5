@@ -130,8 +130,39 @@ class DependencyTests(unittest.TestCase):
         self.assertEqual(len(graph["external"]), 1)
 
     def test_wait_log(self):
-        line = "[waits] | read x3 0.1s (avg 12.1 ms, max 30 ms, 2 timeouts, tid 8)"
-        self.assertEqual(subject.hotspots([line])[0]["timeouts"], 2)
+        lines = [
+            "[waits] | frequent x100 5s (avg 5 ms, max 5 ms, 2 timeouts, tid 8)",
+            "[waits] | slow x10 1s (avg 100 ms, max 100 ms, 1 timeouts, tid 9)",
+        ]
+        by_max = subject.hotspots(lines)
+        by_cumulative = subject.hotspots(lines, sort_by="cumulative")
+        self.assertEqual([row["site"] for row in by_max], ["slow", "frequent"])
+        self.assertEqual([row["site"] for row in by_cumulative], ["frequent", "slow"])
+        self.assertEqual(by_cumulative[0]["total_s"], 5)
+        self.assertEqual(by_cumulative[0]["avg_ms"], 5)
+        self.assertEqual(by_cumulative[0]["timeouts"], 2)
+
+    def test_wait_log_cli_selects_cumulative_order(self):
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trace = root / "trace.json"
+            trace.write_text("[]", encoding="utf-8")
+            log = root / "waits.log"
+            log.write_text(
+                "[waits] | frequent x100 5s (avg 5 ms, max 5 ms, 2 timeouts, tid 8)\n"
+                "[waits] | slow x10 1s (avg 100 ms, max 100 ms, 1 timeouts, tid 9)\n",
+                encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, subject.__file__, str(trace), "--wait-log", str(log),
+                 "--wait-sort", "cumulative"],
+                capture_output=True, text=True, timeout=10)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([row["site"] for row in json.loads(result.stdout)["hotspots"]],
+                         ["frequent", "slow"])
 
     def test_wait_log_encodings_are_read_or_refused(self):
         import subprocess
