@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include <algorithm>
@@ -26,6 +27,7 @@
 namespace {
 
 std::string mode;
+std::uint64_t clockAtEntry = 0;
 std::atomic<unsigned> entered{0};
 
 void Require(bool condition, const char* message) {
@@ -86,6 +88,31 @@ void Invoke(unsigned index, std::uint64_t address = 0x12340000u) {
     Require(handle == nullptr, "compiler return value was changed");
 }
 
+void CheckPreparationClock() {
+    using ShaderRecompiler::ShaderStage;
+    ShaderRecompiler::RecompileRequest request{};
+    const auto prepare = [&](ShaderStage stage, bool blocking, bool fail) {
+        request.shader.stage = stage;
+        const auto before = KernelGuestClockPauseGeneration_nid_no_patch();
+        const bool hold = mode == "clock-on" && blocking && stage != ShaderStage::Compute;
+        const auto expected = before + hold;
+        clockAtEntry = ~expected;
+        try {
+            AgcDriver::DriverDetail::PrepareShaderWithDiagnostics(request);
+            Require(!fail, "compiler failure was swallowed");
+        } catch (const std::runtime_error& error) {
+            Require(fail && std::string(error.what()).ends_with("compiler sentinel"), "unexpected compiler failure");
+        }
+        Require(clockAtEntry == expected && KernelGuestClockPauseGeneration_nid_no_patch() == expected, "wrong clock hold count during preparation");
+    };
+    prepare(ShaderStage::Vertex, false, false);
+    AgcDriver::HostStall::MarkGuestBlockingThread();
+    prepare(ShaderStage::Compute, true, false);
+    prepare(ShaderStage::Fragment, true, true);
+    prepare(ShaderStage::Mesh, true, false);
+    prepare(ShaderStage::Vertex, true, false);
+}
+
 void WriteFailure() {
     const std::array<std::uint32_t, 1> code{0xbf810000u};
     ShaderRecompiler::RecompileRequest request{};
@@ -132,6 +159,11 @@ namespace ShaderRecompiler {
 
 std::shared_ptr<const SourceHandle> PrepareShader(const RecompileRequest& request, ShaderPreparationContext*) {
     ++entered;
+    if (mode.starts_with("clock-")) {
+        clockAtEntry = KernelGuestClockPauseGeneration_nid_no_patch();
+        if (request.shader.stage == ShaderStage::Fragment) throw std::runtime_error("compiler sentinel");
+        return {};
+    }
     const auto inputs = Inputs(request.shader.codeAddress);
     const bool expected = mode != "disabled" && mode != "failure-only" && (mode != "selected" || request.shader.codeAddress == 0x12340000u);
     bool found = false;
@@ -153,6 +185,10 @@ int main(int argc, char** argv) {
     try {
         Require(argc == 2, "expected one test mode");
         mode = argv[1];
+        if (mode.starts_with("clock-")) {
+            CheckPreparationClock();
+            return 0;
+        }
         Directory directory;
         SetEnvironment("APS5_DUMP_PREPARE_INPUTS", mode == "disabled" ? "" : "1");
         SetEnvironment("APS5_DUMP_SHADERS", mode == "selected" ? "12340000" : mode == "failure" ? "1" : mode == "failure-only" ? "failed" : "");

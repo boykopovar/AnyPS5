@@ -29,6 +29,7 @@ void Check(std::uint32_t index, bool nsa, std::uint32_t mask) {
     const auto elements = (encoding & 1u) != 0u ? 4u : 2u;
     const auto dwords = static_cast<std::uint32_t>(std::popcount(mask));
     const bool store = (encoding & 0x10u) != 0u;
+    const bool covered = mask == 15u || (elements == 2u && mask == 3u);
     Require(inst.op == Opcodes[index] && IsImageOpcode(inst.op));
     Require(inst.dataDwordCount == dwords && inst.dataComponents == dwords);
     Require(inst.imageAddressComponents == ((encoding & 8u) != 0u ? 3u : 2u));
@@ -52,13 +53,15 @@ void Check(std::uint32_t index, bool nsa, std::uint32_t mask) {
         for (auto* value : block.Instructions()) {
             if (value->Opcode() == IrOpcode::ImageWrite) stores.push_back(value);
         }
-        Require(reads.empty() && stores.size() == 1u);
+        Require(reads.empty() && writes == 0u && stores.size() == (covered ? 1u : 0u));
+        if (!covered) return;
         const auto& memory = program.Resources().memoryInfo[stores[0]->Flags<MemoryFlags>().index];
         Require(memory.imageByElements == elements && memory.dmask == mask && memory.dataDwords == dwords);
         Require(memory.imageHasMip == ((encoding & 8u) != 0u));
         return;
     }
-    Require(reads.size() == 1u && writes == dwords);
+    Require(reads.size() == (covered ? 1u : 0u) && writes == dwords);
+    if (!covered) return;
     const auto& memory = program.Resources().memoryInfo[reads[0]->Flags<MemoryFlags>().index];
     Require(memory.imageByElements == elements && memory.dmask == mask && memory.dataDwords == dwords);
     Require(memory.imageHasMip == ((encoding & 8u) != 0u));
@@ -95,14 +98,10 @@ void Refused(std::uint32_t encoding, std::uint32_t control, std::uint32_t word1 
 int main() {
     for (auto encoding : {0u, 1u, 8u, 9u}) CheckOrdinary(encoding);
     for (std::uint32_t index = 0; index < Encodings.size(); ++index) {
-        const bool by2 = (Encodings[index] & 1u) == 0u;
         for (const bool nsa : {false, true}) {
-            Check(index, nsa, 15u);
-            if (by2) Check(index, nsa, 3u);
+            for (std::uint32_t mask = 1u; mask < 16u; ++mask) Check(index, nsa, mask);
         }
-        for (std::uint32_t mask = 0u; mask < 15u; ++mask) {
-            if (!(by2 && mask == 3u)) Refused(Encodings[index], 0u, 0x00101e1eu, mask);
-        }
+        Refused(Encodings[index], 0u, 0x00101e1eu, 0u);
         for (auto bits : {0x8000u, 0x10000u, 0x20000u}) Refused(Encodings[index], bits);
         for (auto bits : {0x40000000u, 0x80000000u}) Refused(Encodings[index], 0u, 0x00101e1eu | bits);
         Refused(Encodings[index], 0u, 0x0010fd1eu);
