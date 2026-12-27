@@ -197,6 +197,14 @@ int main() {
         const auto scalar = compileStores(scalarSum).arrayLengths;
         Check(guarded == 2u, "two stores across an ended-wave branch emitted " + std::to_string(guarded) + " OpArrayLength instructions (expected 2)");
         Check(scalar == 2u, "two scalar reads and a store of their sum emitted " + std::to_string(scalar) + " OpArrayLength instructions (expected 2)");
+        constexpr std::array<std::uint32_t, 6> oneRead{0xf4200200u, 0xfa000000u, 0x7e020208u, 0xe0701000u, 0x80010100u, 0xbf810000u};
+        constexpr std::array<std::uint32_t, 12> threeReads{
+            0xf4200200u, 0xfa000000u, 0xf4200240u, 0xfa000004u, 0xf4200280u, 0xfa000008u, 0x80080908u, 0x80080a08u, 0x7e020208u, 0xe0701000u, 0x80010100u, 0xbf810000u,
+        };
+        const auto reads = compileStores(threeReads, true);
+        const auto readOrderings = reads.orderings - compileStores(oneRead, true).orderings;
+        Check(readOrderings == 2u, "two more scalar reads of one buffer emitted " + std::to_string(readOrderings) + " comparisons (expected one for each)");
+        Check(reads.lengthSelects == 0u, "scalar reads emitted " + std::to_string(reads.lengthSelects) + " OpSelect on OpArrayLength, which NVIDIA's compute compiler does not survive");
 #endif
         const auto gpuThree = Compile(3, false, true);
         Check(gpuThree.functions == gpuOne.functions && gpuThree.calls > gpuOne.calls, "formatted buffer once: two more formatted loads from a GPU-selected descriptor emitted " + std::to_string(gpuThree.functions - gpuOne.functions) + " more functions, expected calls to the shared one");

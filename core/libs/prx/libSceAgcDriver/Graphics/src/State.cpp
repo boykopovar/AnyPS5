@@ -580,8 +580,8 @@ DepthTarget decodeDepthPlane(const Registers& cx) {
         if (depth.stencilAddress != 0) depth.stencilAddress += stencilMips.at(viewMip).tiledOffset;
         depth.extent = {depthMips.at(viewMip).width, depthMips.at(viewMip).height};
     } else if (const auto slice = view & 0x1fffu; slice != 0) {
-        if (depth.address != 0) depth.address += static_cast<std::uint64_t>(slice) * DepthSliceBytes(depth.extent, zFormat == 1 ? 2u : 4u);
-        if (depth.stencilAddress != 0) depth.stencilAddress += static_cast<std::uint64_t>(slice) * DepthSliceBytes(depth.extent, 1u);
+        if (depth.address != 0) depth.address += static_cast<std::uint64_t>(slice) * DepthPlaneBytes(depth, zFormat == 1 ? 2u : 4u);
+        if (depth.stencilAddress != 0) depth.stencilAddress += static_cast<std::uint64_t>(slice) * DepthPlaneBytes(depth, 1u);
     }
     depth.format = zFormat == 1 ? (stencil ? VK_FORMAT_D16_UNORM_S8_UINT : VK_FORMAT_D16_UNORM) : (stencil ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT);
     depth.htileDepthOnly = (stencilInfo & (1u << 29u)) != 0u;
@@ -1194,6 +1194,36 @@ ShaderRecompiler::ColorExportPacking NarrowUintPacking(VkFormat format, ShaderRe
     if (format == VK_FORMAT_R16_UINT || format == VK_FORMAT_R16G16_UINT || format == VK_FORMAT_R16G16B16A16_UINT) return sixteen;
     if (format == VK_FORMAT_A2B10G10R10_UINT_PACK32) return ten;
     return ShaderRecompiler::ColorExportPacking::Uint;
+}
+
+ShaderRecompiler::ColorExportPacking UnormTruncation(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_R8_UNORM:
+        case VK_FORMAT_R8G8_UNORM:
+        case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_B8G8R8A8_UNORM:
+            return ShaderRecompiler::ColorExportPacking::UnormTruncated8;
+        case VK_FORMAT_R16_UNORM:
+        case VK_FORMAT_R16G16_UNORM:
+        case VK_FORMAT_R16G16B16A16_UNORM:
+            return ShaderRecompiler::ColorExportPacking::UnormTruncated16;
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+            return ShaderRecompiler::ColorExportPacking::UnormTruncated10_10_10_2;
+        case VK_FORMAT_R5G6B5_UNORM_PACK16:
+            return ShaderRecompiler::ColorExportPacking::UnormTruncated5_6_5;
+        case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
+            return ShaderRecompiler::ColorExportPacking::UnormTruncated5_5_5_1;
+        default:
+            return ShaderRecompiler::ColorExportPacking::None;
+    }
+}
+
+void ApplyRoundMode(ColorTarget& color, std::uint32_t info) {
+    constexpr std::uint32_t RoundModeTruncate = 0x00040000u;
+    if ((info & RoundModeTruncate) == 0) return;
+    if (color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4) color.packing = ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4Truncated;
+    color.truncation = UnormTruncation(color.format);
 }
 
 bool WordPacked(ShaderRecompiler::ColorExportPacking packing) {
@@ -2147,6 +2177,9 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     }
     result.quadSampleMask = decodeQuadSampleMask(cx, result.samples);
     result.pixelEarlyZ = !PixelProgramSkipped(queue) && PixelEarlyZ(read(cx, 0x203));
+    if (const auto countControl = find(cx, 0x001); countControl != cx.end()) {
+        result.countsSamples = (countControl->second & 1u) == 0u && (countControl->second & 0xf00u) != 0u;
+    }
     result.pixelKill = !PixelProgramSkipped(queue) && (read(cx, 0x203) & 0x40u) != 0;
     result.viewportExports = read(cx, 0x207) & ViewportIndexExport;
     if ((read(cx, 0x207) & LayerExports & ~result.layerExports & ~result.viewportExports & ~(1u << 21u)) != 0) {
@@ -2440,7 +2473,9 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
 std::array<ShaderRecompiler::ColorExportPacking, 8> ExportPackings(const State& state) {
     std::array<ShaderRecompiler::ColorExportPacking, 8> packings{};
     for (const auto& color : state.colors) {
-        if (color.exportIndex < packings.size()) packings[color.exportIndex] = color.packing;
+        if (color.exportIndex >= packings.size()) continue;
+        const bool blended = color.exportIndex < state.blends.size() && state.blends[color.exportIndex].blendEnable != VK_FALSE;
+        packings[color.exportIndex] = blended || color.packing != ShaderRecompiler::ColorExportPacking::None ? color.packing : color.truncation;
     }
     return packings;
 }
@@ -2536,7 +2571,7 @@ std::uint32_t LateTestMergeSplitTargets(const Registers& context, const State& s
         targets = 0xfu << (color.slot * 4u);
     }
     const auto* recorder = Recorder::Active();
-    return recorder != nullptr && recorder->CountingSamples() ? 0u : targets;
+    return recorder != nullptr && recorder->CountsDraw(state.countsSamples) ? 0u : targets;
 }
 
 bool DepthStencilTests(const State& state) {
@@ -2791,6 +2826,7 @@ ColorTarget DecodeGcnColorBuffer(const Registers& cx, std::uint32_t slot) {
     color.format = decoded.format;
     color.componentMapping = decoded.componentMapping;
     color.packing = decoded.packing;
+    ApplyRoundMode(color, info);
     if (thick) {
         color.volume = true;
         color.depth = lastSlice + 1u;
@@ -2962,7 +2998,7 @@ ColorTarget DecodeColorBuffer(const Registers& cx, std::uint32_t slot, bool allo
     color.packing = decoded.packing;
     if (WordPacked(color.packing) && (info & 0x10000000u) != 0) throw std::runtime_error("AGC graphics: DCC-compressed " + std::string(PackedColorTargetName(color.packing)) + " color targets are unsupported");
     Require(color.packing != ShaderRecompiler::ColorExportPacking::Unorm10_11_11 || (info & 0x00040000u) == 0, "truncating (ROUND_MODE) 10_11_11 unorm color targets are unsupported");
-    if (color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 && (info & 0x00040000u) != 0) color.packing = ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4Truncated;
+    ApplyRoundMode(color, info);
     for (std::uint32_t word = 0; word < 2; ++word) {
         const auto clear = find(cx, 0x323 + word + stride);
         color.clearWords[word] = clear == cx.end() ? 0u : clear->second;
