@@ -334,7 +334,7 @@ void CheckSampledStencilClearBesideDepthOnlyBind(AgcDriver::VulkanDevice& device
     Require(Holding(planes.stencil, FirstClear) == StencilBytes, "a stencil clear was not taken beside a bound surface with a depth-only HTILE");
 }
 
-void CheckSampledClearOfSharedStencil(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle) {
+void CheckSampledClearOfSharedStencil(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle, bool byDepth) {
     const SampledClearPlanes planes(swizzle, 3u);
     auto sharing = planes.surface;
     sharing.depth += DepthBytes;
@@ -347,14 +347,17 @@ void CheckSampledClearOfSharedStencil(AgcDriver::VulkanDevice& device, const Dep
     planes.DrawStencil(device, shaders, planes.surface);
     planes.StoreClearWords();
     const auto& context = device.graphicsContext();
-    Require(AgcDriver::Graphics::DepthSurfaceTexture(context, NoDescriptorWords, StencilTexture(planes.surface, planes.surface.htile), {}) != nullptr, "the stencil of the first of three surfaces with the same HTILE could not be sampled");
-    auto resource = StencilTexture(depthOnly, depthOnly.htile);
-    resource.baseAddress = depthOnly.depth;
-    resource.format = 22u;
-    Require(AgcDriver::Graphics::DepthSurfaceTexture(context, NoDescriptorWords, resource, {}) != nullptr, "the depth of a surface with a depth-only HTILE could not be sampled");
+    const auto depthTexture = [](const Surface& surface) {
+        auto resource = StencilTexture(surface, surface.htile);
+        resource.baseAddress = surface.depth;
+        resource.format = 22u;
+        return resource;
+    };
+    Require(AgcDriver::Graphics::DepthSurfaceTexture(context, NoDescriptorWords, byDepth ? depthTexture(planes.surface) : StencilTexture(planes.surface, planes.surface.htile), {}) != nullptr, "the first of three surfaces with the same HTILE could not be sampled");
+    Require(AgcDriver::Graphics::DepthSurfaceTexture(context, NoDescriptorWords, depthTexture(depthOnly), {}) != nullptr, "the depth of a surface with a depth-only HTILE could not be sampled");
     static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(planes.surface.stencil, 3u * StencilBytes));
     device.WaitIdle();
-    Require(Holding(planes.stencil, FirstClear) == StencilBytes, "the HTILE clear was not taken when the stencil of the first of three surfaces with the same HTILE was sampled");
+    Require(Holding(planes.stencil, FirstClear) == StencilBytes, "the stencil's HTILE clear was not taken when the first of three surfaces with the same HTILE was sampled");
     Require(Holding(planes.stencil + StencilBytes, DrawnStencil) == StencilBytes, "sampling a surface with a depth-only HTILE cleared the stencil plane that another surface shares with it");
 }
 
@@ -681,7 +684,7 @@ int main(int argc, char** argv) {
         CheckSampledClearBesideOtherStencil(*device, shaders, swizzle);
         CheckSampledClearBesideDepthOnlyHtile(*device, shaders, swizzle);
         CheckSampledStencilClearBesideDepthOnlyBind(*device, shaders, swizzle);
-        CheckSampledClearOfSharedStencil(*device, shaders, swizzle);
+        for (const bool byDepth : {false, true}) CheckSampledClearOfSharedStencil(*device, shaders, swizzle, byDepth);
         CheckReboundHtile(*device, shaders, swizzle);
         CheckClearOfFormerHtile(*device, shaders, swizzle);
         CheckStencilClearHandedOver(*device, shaders, swizzle);

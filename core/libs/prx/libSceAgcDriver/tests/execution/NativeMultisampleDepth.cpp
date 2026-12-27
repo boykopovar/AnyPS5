@@ -2584,8 +2584,9 @@ void CheckSampleBesideHtileOwner(Context context, VkFormat format, std::uint32_t
     resource.dstSelX = 4u; resource.dstSelY = 5u; resource.dstSelZ = 6u; resource.dstSelW = 7u;
     const std::array<std::uint32_t, 8> descriptor{};
     Require(DepthSurfaceTexture(context, descriptor, resource, {}) != nullptr, "a depth surface whose HTILE a native depth target uses could not be sampled");
-    Require(HasResidentDepthGuards_nid_no_patch(), "sampling a depth surface published the native depth owner that has its HTILE");
-    std::printf("Native depth format=%u samples=%u: a sample beside the owner left its guard alone\n", static_cast<std::uint32_t>(format), fragments);
+    const std::span words(reinterpret_cast<const std::uint32_t*>(metadata.Data()), HtileMetadataBytes(extent) / sizeof(std::uint32_t));
+    Require(HasResidentDepthGuards_nid_no_patch() && std::ranges::all_of(words, [](std::uint32_t word) { return word == 0u; }), "sampling a depth surface published the native depth owner that has its HTILE");
+    std::printf("Native depth format=%u samples=%u: a sample beside the owner left its guard and its HTILE alone\n", static_cast<std::uint32_t>(format), fragments);
 }
 
 enum class StencilFault { None, DepthWord, StencilWord, PartialStencil, MixedDepth, UnwatchedStencil, StencilWrite, StencilQueued, FillPartial, FillDepthWord, FillStencilWord, FillPartialStore, FillCpuWrite, FillStencilWrite, FillOverlap, MaskClear, HtileWord, HtileNeighbour };

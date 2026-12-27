@@ -5176,6 +5176,11 @@ std::uint64_t htileChangeCount(const DepthTarget& target) {
     return changes.count;
 }
 
+bool htileWordsSampled(const DepthTarget& target) {
+    const auto bytes = static_cast<std::size_t>(DepthHtileBytes(target));
+    return !RoutesToNativeDepthOwner(target) && GuestMemory::Accessible(reinterpret_cast<const void*>(target.htileAddress), bytes) && !copiedOver(target.htileAddress, bytes);
+}
+
 SampledHtileClears readSampledHtileClears(const Context& context, const DepthTarget& target) {
     const auto address = target.htileAddress;
     const auto bytes = static_cast<std::size_t>(DepthHtileBytes(target));
@@ -5186,7 +5191,7 @@ SampledHtileClears readSampledHtileClears(const Context& context, const DepthTar
         std::lock_guard lock(htileReadsMutex());
         if (const auto sampled = sampledHtileReads().find(address); sampled != sampledHtileReads().end() && covers(sampled->second) && sampled->second.look == look) return sampled->second.clears;
     }
-    if (RoutesToNativeDepthOwner(target) || !GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes) || copiedOver(address, bytes)) return {};
+    if (!htileWordsSampled(target)) return {};
     const auto collected = GuestMemory::CollectWrites(address, bytes);
     const bool pending = recorder != nullptr && recorder->PendingWriteOverlaps(address, bytes);
     if (pending && recorder->NewestStoreNote(address, bytes) < recorder->NewestWriteNote(address, bytes)) return {};
@@ -7418,8 +7423,9 @@ void takeSampledHtileClears(const Context& context, const GuestTextureResource& 
         const bool takesStencil = target.htileStencil && target.stencilAddress != 0u;
         if ((clears.depth == 0u || clears.depth == taken.depth) && (!takesStencil || clears.stencil == 0u || clears.stencil == taken.stencil)) continue;
         std::lock_guard gpu(GuestMemory::GpuMutex());
+        const bool sampled = htileWordsSampled(target);
         std::lock_guard lock(surfacesMutex());
-        if (htileChangeCount(target) != changes) {
+        if (!sampled || htileChangeCount(target) != changes) {
             forgetSampledHtileRead(target.htileAddress);
             continue;
         }

@@ -1389,6 +1389,14 @@ void TestSampledHtileClearReplacedByAFill(const Context& context) {
     ClearDepthSurfaces(context.device);
 }
 
+void TestSampledHtileClearReplacedByACopy(const Context& context) {
+    SampledHtilePlane plane(context);
+    plane.StoreClear();
+    plane.WhileAnotherThreadTakesTheClear([&] { NoteCopyDestination(plane.target.htileAddress, plane.words.size() * sizeof(std::uint32_t)); });
+    Require(plane.Clears() == 0, "an HTILE clear that another thread was sampling was applied over a later copy into the HTILE");
+    ClearDepthSurfaces(context.device);
+}
+
 std::function<void()> atHtileScan;
 int htileReadsToScan = 0;
 
@@ -2213,6 +2221,7 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     TestSampledHtileClearWhileAnotherThreadTakesIt(context);
     TestSampledHtileClearTakenByABind(context);
     TestSampledHtileClearReplacedByAFill(context);
+    TestSampledHtileClearReplacedByACopy(context);
     TestHtileClearSampledDuringABind(context);
     TestRepeatedDepthViewAllocations(context);
     TestStencilWriteBeyondPlane(context);
