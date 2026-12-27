@@ -1047,6 +1047,11 @@ bool StencilShadowCopyWorks(const Context& context, VkFormat format, std::uint32
     return works;
 }
 
+struct SampledHtileClears {
+    std::uint64_t depth = 0;
+    std::uint64_t stencil = 0;
+};
+
 class DepthSurface;
 std::pair<std::uint64_t, std::uint64_t> staleStencilRange(const DepthSurface& surface);
 void noteStalePlane(std::uint64_t begin, std::uint64_t end);
@@ -1752,6 +1757,7 @@ public:
 
     VkImageAspectFlags pendingClear = 0;
     bool shaderCleared = false;
+    SampledHtileClears sampledClears;
     float clearDepth = 0.0f;
     std::uint8_t clearStencil = 0;
     std::optional<float> depthFill;
@@ -4428,7 +4434,7 @@ struct SampledHtileRead {
     bool stencil = false;
     SampledHtileLook look;
     std::optional<UntrackedHtileStamp> untracked;
-    VkImageAspectFlags taken = 0;
+    SampledHtileClears clears;
 };
 
 std::map<std::uint64_t, SampledHtileRead>& sampledHtileReads() {
@@ -5025,7 +5031,7 @@ std::uint64_t newestHtileBindRead(std::uint64_t address) {
     return read != htileReads().end() ? read->second.serial : 0u;
 }
 
-VkImageAspectFlags readSampledHtileClear(const Context& context, const DepthTarget& target) {
+SampledHtileClears readSampledHtileClears(const Context& context, const DepthTarget& target) {
     const auto address = target.htileAddress;
     const auto bytes = static_cast<std::size_t>(DepthHtileBytes(target));
     auto* recorder = RecorderFor(context);
@@ -5033,24 +5039,24 @@ VkImageAspectFlags readSampledHtileClear(const Context& context, const DepthTarg
     const auto covers = [&](const auto& read) { return read.bytes == bytes && (read.stencil || !target.htileStencil); };
     if (const auto look = lookNow(); look.epoch != 0) {
         std::lock_guard lock(htileReadsMutex());
-        if (const auto sampled = sampledHtileReads().find(address); sampled != sampledHtileReads().end() && covers(sampled->second) && sampled->second.look == look) return 0;
+        if (const auto sampled = sampledHtileReads().find(address); sampled != sampledHtileReads().end() && covers(sampled->second) && sampled->second.look == look) return sampled->second.clears;
     }
-    if (RoutesToNativeDepthOwner(target) || !GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes) || copiedOver(address, bytes)) return 0;
+    if (RoutesToNativeDepthOwner(target) || !GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes) || copiedOver(address, bytes)) return {};
     const auto collected = GuestMemory::CollectWrites(address, bytes);
     const bool pending = recorder != nullptr && recorder->PendingWriteOverlaps(address, bytes);
-    if (pending && recorder->NewestStoreNote(address, bytes) < recorder->NewestWriteNote(address, bytes)) return 0;
+    if (pending && recorder->NewestStoreNote(address, bytes) < recorder->NewestWriteNote(address, bytes)) return {};
     const auto untracked = !pending && collected == 0 ? untrackedHtileStamp(recorder, address, bytes) : std::nullopt;
     const auto look = lookNow();
     const auto stillRead = [&](const auto& read) { return covers(read) && read.generation != 0 && GuestMemory::UnchangedSince(address, bytes, read.generation); };
     {
         std::lock_guard lock(htileReadsMutex());
         if (const auto bound = htileReads().find(address); !pending && bound != htileReads().end() && stillRead(bound->second)) {
-            sampledHtileReads()[address] = {bytes, collected, bound->second.stencil, look, untracked, 0};
-            return 0;
+            sampledHtileReads()[address] = {bytes, collected, bound->second.stencil, look, untracked, {}};
+            return {};
         }
         if (const auto sampled = sampledHtileReads().find(address); sampled != sampledHtileReads().end() && covers(sampled->second) && sampled->second.look.writeNote == look.writeNote && (stillRead(sampled->second) || (untracked && sampled->second.untracked == untracked))) {
             sampled->second.look = look;
-            return 0;
+            return sampled->second.clears;
         }
     }
     const bool depthOnlyExpanded = readAsDepthOnlyExpanded(address, bytes);
@@ -5071,10 +5077,12 @@ VkImageAspectFlags readSampledHtileClear(const Context& context, const DepthTarg
         for (const auto word : words) cleared &= clears(word);
     }
     std::lock_guard lock(htileReadsMutex());
+    static std::uint64_t newestClear = 0;
     auto& read = sampledHtileReads()[address];
-    const auto taken = read.bytes == bytes ? read.taken : 0u;
-    read = {bytes, collected, target.htileStencil, look, untracked, cleared};
-    return cleared & ~taken;
+    const auto before = read.bytes == bytes ? read.clears : SampledHtileClears{};
+    const auto clearOf = [&](VkImageAspectFlags aspect, std::uint64_t known) { return (cleared & aspect) == 0u ? 0u : known != 0u ? known : ++newestClear; };
+    read = {bytes, collected, target.htileStencil, look, untracked, {clearOf(VK_IMAGE_ASPECT_DEPTH_BIT, before.depth), clearOf(VK_IMAGE_ASPECT_STENCIL_BIT, before.stencil)}};
+    return read.clears;
 }
 
 struct StalePlanes {
@@ -7184,8 +7192,8 @@ std::vector<DepthTarget> sampledHtileTargets(const Context& context, const Guest
 void takeSampledHtileClears(const Context& context, const GuestTextureResource& resource) {
     for (const auto& target : sampledHtileTargets(context, resource)) {
         const auto bound = newestHtileBindRead(target.htileAddress);
-        const auto cleared = readSampledHtileClear(context, target);
-        if (cleared == 0u) continue;
+        const auto clears = readSampledHtileClears(context, target);
+        if (clears.depth == 0u && clears.stencil == 0u) continue;
         std::lock_guard gpu(GuestMemory::GpuMutex());
         std::lock_guard lock(surfacesMutex());
         if (newestHtileBindRead(target.htileAddress) != bound) {
@@ -7196,7 +7204,10 @@ void takeSampledHtileClears(const Context& context, const GuestTextureResource& 
             const auto& htile = surface->htileTarget;
             if (!surface->active->load(std::memory_order_acquire) || surface->retired || surface->context.device != context.device || surface->target.samples != 1u || htile.htileAddress != target.htileAddress || DepthHtileBytes(htile) != DepthHtileBytes(target)) continue;
             const bool stencil = htile.htileStencil && target.stencilAddress != 0u && surface->target.stencilAddress == target.stencilAddress;
-            const auto aspects = cleared & ((surface->target.address == target.address ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) | (stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u));
+            const auto takes = [](std::uint64_t clear, std::uint64_t& taken) { return clear != 0u && std::exchange(taken, clear) != clear; };
+            VkImageAspectFlags aspects = 0u;
+            if (surface->target.address == target.address && takes(clears.depth, surface->sampledClears.depth)) aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+            if (stencil && takes(clears.stencil, surface->sampledClears.stencil)) aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
             if (aspects == 0u) continue;
             surface->expanded = false;
             surface->NoteHtileClear(aspects);

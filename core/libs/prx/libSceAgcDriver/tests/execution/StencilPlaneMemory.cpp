@@ -275,17 +275,21 @@ void CheckSampledClearBesideFormerUser(AgcDriver::VulkanDevice& device, const De
 }
 
 void CheckSampledClearBesideOtherStencil(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle) {
-    const SampledClearPlanes planes(swizzle, 2u);
+    const SampledClearPlanes planes(swizzle, 3u);
     auto other = planes.surface;
     other.stencil += StencilBytes;
+    auto unsampled = other;
+    unsampled.stencil += StencilBytes;
+    planes.DrawStencil(device, shaders, unsampled);
     planes.DrawStencil(device, shaders, other);
     planes.DrawStencil(device, shaders, planes.surface);
     planes.StoreClearWords();
-    Require(AgcDriver::Graphics::DepthSurfaceTexture(device.graphicsContext(), NoDescriptorWords, StencilTexture(planes.surface, planes.surface.htile), {}) != nullptr, "the stencil of one of two surfaces with the same depth plane could not be sampled");
-    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(planes.surface.stencil, 2u * StencilBytes));
+    for (const auto& sampled : {planes.surface, other}) Require(AgcDriver::Graphics::DepthSurfaceTexture(device.graphicsContext(), NoDescriptorWords, StencilTexture(sampled, sampled.htile), {}) != nullptr, "the stencil of one of three surfaces with the same depth plane could not be sampled");
+    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(planes.surface.stencil, 3u * StencilBytes));
     device.WaitIdle();
-    Require(Holding(planes.stencil, FirstClear) == StencilBytes, "the HTILE clear was not taken when the stencil of one of two surfaces with the same depth plane was sampled");
-    Require(Holding(planes.stencil + StencilBytes, DrawnStencil) == StencilBytes, "a sampled HTILE clear reached the stencil plane of another surface with the same depth plane");
+    Require(Holding(planes.stencil, FirstClear) == StencilBytes, "the HTILE clear was not taken when the stencil of one of three surfaces with the same depth plane was sampled");
+    Require(Holding(planes.stencil + StencilBytes, FirstClear) == StencilBytes, "a second stencil plane sampled with the same HTILE did not take the clear that the first one took");
+    Require(Holding(planes.stencil + 2u * StencilBytes, DrawnStencil) == StencilBytes, "a sampled HTILE clear reached a stencil plane with the same depth plane that was not sampled");
 }
 
 void CheckReboundHtile(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle) {
