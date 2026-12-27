@@ -682,6 +682,26 @@ class DiagnosticsTests(unittest.TestCase):
         self.cli("history", first, first, code=3)
         self.cli("history", first, self.report_file(5, "PPSA99999"), code=3)
 
+    def test_memory_range_arguments(self):
+        log = self.folder / "memory.log"
+        log.write_text("[memory] map anon 0x0+0x20\n[memory] map anon 0x1000+0x20\n")
+        args = ("analyze", log, "--section", "memory")
+        for flags in (("--address", ""), ("--length", "1"), ("--length", "4"),
+                      ("--address", "0", "--length", ""), ("--address", "0", "--length", "0"),
+                      ("--address", "0xffffffffffffffff", "--length", "2")):
+            with self.subTest(flags=flags):
+                result = self.cli(*args, *flags, code=2)
+                self.assertEqual(result["errors"][0]["code"], 2)
+        for flags, addresses in (((), [0, 4096]), (("--address", "0"), [0]),
+                                 (("--address", "0x1000"), [4096]), (("--address", "4095"), []),
+                                 (("--address", "4095", "--length", "2"), [4096])):
+            with self.subTest(flags=flags):
+                events = self.cli(*args, *flags)["artifacts"][0]["memory"]["events"]
+                self.assertEqual([event["address"] for event in events], addresses)
+        missing = self.folder / "missing.log"
+        self.cli("summary", missing, "--address", "invalid", code=2)
+        self.cli("summary", missing, "--address", "0", code=3)
+
     def test_memory(self):
         log = self.folder / "memory.log"
         log.write_text("[memory] map anon 0x100+0x20\n[memory] unmap 0x200+0x30\n")
