@@ -4412,12 +4412,6 @@ std::map<std::uint64_t, HtileRead>& htileReads() {
     return *reads;
 }
 
-void noteHtileRead(std::uint64_t address, HtileRead read) {
-    static std::uint64_t reads = 0;
-    read.serial = ++reads;
-    htileReads()[address] = read;
-}
-
 using UntrackedHtileStamp = std::array<std::uint64_t, 5>;
 
 struct SampledHtileLook {
@@ -4440,6 +4434,13 @@ struct SampledHtileRead {
 std::map<std::uint64_t, SampledHtileRead>& sampledHtileReads() {
     static auto* reads = new std::map<std::uint64_t, SampledHtileRead>();
     return *reads;
+}
+
+void noteHtileRead(std::uint64_t address, HtileRead read) {
+    static std::uint64_t reads = 0;
+    read.serial = ++reads;
+    htileReads()[address] = read;
+    sampledHtileReads().erase(address);
 }
 
 struct UntrackedHtileScan {
@@ -5051,8 +5052,9 @@ SampledHtileClears readSampledHtileClears(const Context& context, const DepthTar
     {
         std::lock_guard lock(htileReadsMutex());
         if (const auto bound = htileReads().find(address); !pending && bound != htileReads().end() && stillRead(bound->second)) {
-            sampledHtileReads()[address] = {bytes, collected, bound->second.stencil, look, untracked, {}};
-            return {};
+            auto& read = sampledHtileReads()[address];
+            read = {bytes, collected, bound->second.stencil, look, untracked, {0u, bound->second.stencil || read.bytes != bytes ? 0u : read.clears.stencil}};
+            return read.clears;
         }
         if (const auto sampled = sampledHtileReads().find(address); sampled != sampledHtileReads().end() && covers(sampled->second) && sampled->second.look.writeNote == look.writeNote && (stillRead(sampled->second) || (untracked && sampled->second.untracked == untracked))) {
             sampled->second.look = look;
@@ -7223,7 +7225,7 @@ void takeSampledHtileClears(const Context& context, const GuestTextureResource& 
         for (const auto& surface : surfaces()) {
             const auto& htile = surface->htileTarget;
             if (!surface->active->load(std::memory_order_acquire) || surface->retired || surface->context.device != context.device || surface->target.samples != 1u || htile.htileAddress != target.htileAddress || DepthHtileBytes(htile) != DepthHtileBytes(target)) continue;
-            const bool stencil = htile.htileStencil && target.stencilAddress != 0u && surface->target.stencilAddress == target.stencilAddress;
+            const bool stencil = takesStencil && htile.htileStencil && surface->target.stencilAddress == target.stencilAddress;
             const auto takes = [](std::uint64_t clear, std::uint64_t& taken) { return clear != 0u && std::exchange(taken, clear) != clear; };
             VkImageAspectFlags aspects = 0u;
             if (surface->target.address == target.address && takes(clears.depth, surface->sampledClears.depth)) aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
