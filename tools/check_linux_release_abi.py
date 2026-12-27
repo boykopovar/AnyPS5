@@ -40,13 +40,20 @@ def version_needs(output):
 
 def incompatible_versions(output):
     for provider, version in version_needs(output):
-        family, separator, required = version.partition("_")
-        limit = LIMITS.get(family)
-        if not separator or limit is None or version in NAMED_VERSIONS:
-            continue
-        if not NUMERIC.fullmatch(required) or tuple(map(int, required.split("."))) > limit:
-            maximum = family + "_" + ".".join(map(str, limit))
-            yield f"requires {version} from {provider} (release baseline: {maximum})"
+        finding = incompatible_requirement(provider, version)
+        if finding:
+            yield finding
+
+
+def incompatible_requirement(provider, version):
+    family, separator, required = version.partition("_")
+    limit = LIMITS.get(family)
+    if not separator or limit is None or version in NAMED_VERSIONS:
+        return None
+    if not NUMERIC.fullmatch(required) or tuple(map(int, required.split("."))) > limit:
+        maximum = family + "_" + ".".join(map(str, limit))
+        return f"requires {version} from {provider} (release baseline: {maximum})"
+    return None
 
 
 def read_version_info(path):
@@ -63,6 +70,7 @@ def read_version_info(path):
 def check_archive(path, scratch):
     count = 0
     issues = []
+    maxima = {}
     try:
         with tarfile.open(path, "r|gz") as archive:
             for member in archive:
@@ -74,16 +82,38 @@ def check_archive(path, scratch):
                 with archive.extractfile(member) as source, scratch.open("wb") as output:
                     shutil.copyfileobj(source, output)
                 try:
-                    findings = list(incompatible_versions(read_version_info(scratch)))
+                    requirements = list(version_needs(read_version_info(scratch)))
                 except ValueError as error:
                     raise ValueError(f"{path}:{member.name}: {error}") from error
-                issues.extend(f"{path}:{member.name}: {finding}" for finding in findings)
+                for provider, version in requirements:
+                    finding = incompatible_requirement(provider, version)
+                    if finding:
+                        issues.append(f"{path}:{member.name}: {finding}")
+                    family, separator, required = version.partition("_")
+                    if not separator or family not in LIMITS or version in NAMED_VERSIONS or not NUMERIC.fullmatch(required):
+                        continue
+                    numeric = tuple(map(int, required.split(".")))
+                    current = maxima.get(family)
+                    contributor = (provider, member.name)
+                    if current is None or numeric > current[0]:
+                        maxima[family] = (numeric, version, [contributor])
+                    elif numeric == current[0] and contributor not in current[2]:
+                        current[2].append(contributor)
                 count += 1
     except tarfile.TarError as error:
         raise ValueError(f"{path}: {error}") from error
     if not count:
         raise ValueError(f"{path}: no runtime libraries under libs/")
-    return count, issues
+    return count, issues, maxima
+
+
+def write_maxima(path, maxima):
+    for family in LIMITS:
+        if family not in maxima:
+            continue
+        _, version, contributors = maxima[family]
+        for provider, member in contributors:
+            write_stdout(f"{path}: highest {family} requirement {version} from {provider} in {member}\n")
 
 
 def write_stdout(text):
@@ -118,16 +148,20 @@ def main(argv=None):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description="Check Linux release archives against the supported glibc and libstdc++ ABI")
     parser.add_argument("archives", nargs="+", type=Path, help="patched and unpatched Linux .tar.gz release archives")
+    parser.add_argument("--report-maxima", action="store_true",
+                        help="report the highest numeric GLIBC, GLIBCXX, and CXXABI requirement in each archive")
     args = parser.parse_args(argv)
     failed = False
     try:
         with tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory) / "runtime.elf"
             for archive in args.archives:
-                count, issues = check_archive(archive, scratch)
+                count, issues, maxima = check_archive(archive, scratch)
                 for issue in issues:
                     print(issue, file=sys.stderr)
                 write_stdout(f"{archive}: checked {count} runtime libraries\n")
+                if args.report_maxima:
+                    write_maxima(archive, maxima)
                 failed = failed or bool(issues)
     except (OSError, ValueError, tarfile.TarError) as error:
         parser.error(str(error))
