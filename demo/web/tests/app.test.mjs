@@ -2217,28 +2217,41 @@ test("an existing output folder permits retrying with the same inspected input",
 });
 
 for (const target of ["windows", "linux"]) {
-  test(`${target} batch ZIP results show platform-specific instructions`, async t => {
+  test(`${target} batch ZIP results list numbered output folders`, async t => {
     const { get, workers } = await setup(t, `batch-result-note-${target}`);
     document.querySelector = () => ({ value: target });
-    get("file").files = [{ name: "first.zip" }, { name: "second.zip" }];
+    get("file").files = [{ name: "game.zip" }, { name: "game.zip" }, { name: "...zip" }];
     get("file").onchange();
     const worker = workers[0];
-    await inspect(worker, 2);
+    await inspect(worker, 3);
     get("acknowledge").checked = true;
     get("acknowledge").listeners.get("change")();
     await get("convert").onclick();
     assert.equal(worker.messages.at(-1).target, target);
     await worker.onmessage({ data: {
       type: "complete", mode: "memory", blob: new Blob(["zip"]),
-      outputName: "anyps5-apps", size: 3, release: "v1-test", apps: 2
+      outputName: "anyps5-apps", outputFolders: [
+        { inputName: "game.zip", folderName: "01-game" },
+        { inputName: "game.zip", folderName: "02-game" },
+        { inputName: "...zip", folderName: "03-app" }
+      ], size: 3, release: "v1-test", apps: 3
     } });
     assert.equal(get("done").hidden, false);
     assert.match(get("result-note").textContent, /Extract the ZIP/u);
     assert.equal(get("result-note").textContent.includes("chmod +x */*.elf"), target === "linux");
+    assert.equal(get("result-folders").hidden, false);
+    assert.equal(get("result-folders-summary").textContent, "Output folders (3)");
+    assert.deepEqual(get("result-folders-list").children.map(item => item.textContent), [
+      "game.zip → 01-game", "game.zip → 02-game", "...zip → 03-app"
+    ]);
 
     document.querySelector = () => ({ value: target === "linux" ? "windows" : "linux" });
     selectLanguage(get, "de");
     assert.equal(get("result-note").textContent.includes("chmod +x */*.elf"), target === "linux");
+    assert.equal(get("result-folders-summary").textContent, "Ausgabeordner (3)");
+    get("change").onclick();
+    assert.equal(get("result-folders").hidden, true);
+    assert.equal(get("result-folders-list").children.length, 0);
   });
 }
 

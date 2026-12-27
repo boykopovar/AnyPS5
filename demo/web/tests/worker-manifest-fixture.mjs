@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { webcrypto } from "node:crypto";
-import { PATCH_LIMIT } from "../batch.mjs";
+import { batchOutputDirectory, PATCH_LIMIT } from "../batch.mjs";
 import { translate } from "../i18n.mjs";
 import { releaseAsset } from "../release-manifest.mjs";
 
@@ -27,7 +27,7 @@ async function load(release, options = {}) {
     context
   });
   await module.link(async name => {
-    const exports = name === "./batch.mjs" ? { batchMemoryEstimate() {}, batchOutputDirectory() {}, MEMORY_LIMIT: 0, PATCH_LIMIT }
+    const exports = name === "./batch.mjs" ? { batchMemoryEstimate() {}, batchOutputDirectory, MEMORY_LIMIT: 0, PATCH_LIMIT }
       : name === "./i18n.mjs" ? { translate }
       : name === "./release-manifest.mjs" ? { releaseAsset }
       : { Archive: options.Archive ?? class {}, CONVERSION_LIMIT: 0, createPackageWriter() {},
@@ -123,6 +123,28 @@ for (const [revision, expectedRevision, target, toIntel] of [
     version: 1, release: { tag: release.tag, revision: expectedRevision }, target, toIntel
   });
 }
+const batchFolders = [];
+const batchResult = await load(valid("linux"), {
+  Archive: class {
+    async inspect() { return { selectedBytes: 0, windowsSelectedBytes: 0 }; }
+    async conversionInput() { return { outputName: "app.elf", selectedBytes: 0 }; }
+    async close() {}
+  },
+  native: { Convert() { return { ok: true }; } },
+  async packageArchive(_archive, _converted, _name, _libraries, _destination, _report, _directory, options) {
+    batchFolders.push(options.prefix);
+  }
+});
+const batchInputs = [{ name: "game.zip" }, { name: "game.zip" }, { name: "...zip" }];
+await batchResult.self.onmessage({ data: { type: "inspect", locale: "en", inputs: batchInputs } });
+await batchResult.self.onmessage({ data: { type: "convert", locale: "en", target: "linux", mode: "memory" } });
+const batchComplete = batchResult.progress.find(item => item.type === "complete");
+assert.deepEqual(batchFolders, ["01-game/", "02-game/", "03-app/"]);
+assert.deepEqual(JSON.parse(JSON.stringify(batchComplete.outputFolders)), [
+  { inputName: "game.zip", folderName: "01-game" },
+  { inputName: "game.zip", folderName: "02-game" },
+  { inputName: "...zip", folderName: "03-app" }
+]);
 let validCount = 0;
 for (const target of ["linux", "windows"]) {
   for (const rateLimit of [false, true]) {
