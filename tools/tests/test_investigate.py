@@ -42,6 +42,55 @@ class InvestigationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tool.investigation_recipe(dict(self.recipe, **change), self.report["run"]["id"], self.report["anyps5"]["commit"])
 
+    def test_cli_identifies_mismatched_recipe_without_private_values(self):
+        import subprocess
+
+        runs = []
+        for index, run_id in enumerate(("a" * 32, "b" * 32), 1):
+            self.report["run"]["id"] = run_id
+            self.recipe["run"]["id"] = run_id
+            runs.append(self.inputs(index))
+        recipe_path = runs[1][1]
+        recipe = json.loads(recipe_path.read_text())
+        recipe["run"]["id"] = "c" * 32
+        recipe_path.write_text(json.dumps(recipe))
+        command = [sys.executable, tool.__file__]
+        for paths in runs:
+            command.extend(("--run", *(str(path) for path in paths)))
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("error: run 2 recipe: recipe mismatch", result.stderr)
+        self.assertNotIn(str(self.folder), result.stderr)
+        self.assertNotIn("private", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_git_range_failure_is_bounded_and_keeps_plan_output(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+
+        self.recipe["configFiles"] = []
+        runs = []
+        for index, run_id in enumerate(("a" * 32, "b" * 32), 1):
+            self.report["run"]["id"] = run_id
+            self.recipe["run"]["id"] = run_id
+            runs.append(self.inputs(index))
+        command = ["investigate.py"]
+        for paths in runs:
+            command.extend(("--run", *(str(path) for path in paths)))
+        command.append("--plan")
+        stdout = StringIO()
+        stderr = StringIO()
+        failure = tool.subprocess.CalledProcessError(1, ["git"])
+        with patch.object(tool.sys, "argv", command), patch.object(tool, "regression_plan", side_effect=failure), \
+                redirect_stdout(stdout), redirect_stderr(stderr):
+            status = tool.main()
+        self.assertEqual(status, 2)
+        self.assertIn("runs 1 and 2 Git range: unavailable or invalid", stderr.getvalue())
+        self.assertNotIn("private", stderr.getvalue())
+        output = json.loads(stdout.getvalue())
+        self.assertEqual(len(output["runs"]), 2)
+        self.assertEqual(output["plan"], dict(available=False, reason="local revision range unavailable"))
+
     def test_partial(self):
         a = self.inputs(1)
         self.recipe["run"]["id"] = self.report["run"]["id"] = "a" * 32
