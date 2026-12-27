@@ -581,7 +581,8 @@ void CheckDelayQueryUnderProbeFailure() {
             if (fd < 0) break;
         }
         if (errno != EMFILE) _exit(22);
-        if (sceSrcUtilityGetDelaySamples(22050, 44100) < 0) _exit(23);
+        const int delay = sceSrcUtilityGetDelaySamples(22050, 44100);
+        if (delay <= 0) _exit(23);
         _exit(0);
     }
     int status = 0;
