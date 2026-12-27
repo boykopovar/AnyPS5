@@ -244,7 +244,7 @@ int main(int argc, char** argv) {
         const int finisherChosen = *own;
         const auto finisherCore = std::ranges::find(sets, static_cast<std::uint32_t>(finisherChosen), &CpuTopology::CpuSet::id);
         Require(finisherCore != sets.end(), "the finisher selects an unknown CPU set");
-        Require(finisherCore->group == committerCore->group && finisherCore->efficiencyClass == committerCore->efficiencyClass, "the finisher did not reserve a core of the expected efficiency class");
+        Require(second.has_value() && finisherCore->group == second->chosen.group && finisherCore->efficiencyClass == second->chosen.efficiencyClass, "the finisher did not reserve a core of the expected efficiency class");
         Require(!onCoreOf(finisher, *committerCore), "the finisher selected the committer's physical core");
         Require(!onCoreOf(afterFinisher, *finisherCore), "another thread of the process kept a processor of the finisher's core");
         const auto third = CpuTopology::ChooseReservedCore(Sets(), {*committerCore, *finisherCore}, std::nullopt);
@@ -254,10 +254,15 @@ int main(int argc, char** argv) {
             const int graphicsChosen = *graphicsOwn;
             const auto graphicsCore = std::ranges::find(sets, static_cast<std::uint32_t>(graphicsChosen), &CpuTopology::CpuSet::id);
             Require(graphicsCore != sets.end(), "the graphics queue worker selects an unknown CPU set");
-            Require(graphicsCore->group == committerCore->group && graphicsCore->efficiencyClass == committerCore->efficiencyClass, "the graphics queue worker did not reserve a core of the expected efficiency class");
+            Require(third.has_value() && graphicsCore->group == third->chosen.group && graphicsCore->efficiencyClass == third->chosen.efficiencyClass, "the graphics queue worker did not reserve a core of the expected efficiency class");
             Require(Contains(graphicsFinal, graphicsChosen), "the graphics queue worker lost its reserved CPU set after later reservations");
             Require(!onCoreOf(graphicsFinal, *committerCore), "the graphics queue worker kept the committer's physical core");
             Require(!onCoreOf(graphicsFinal, *finisherCore), "the graphics queue worker kept the finisher's physical core");
+            for (const auto& set : sets) {
+                const bool reserved = (set.group == committerCore->group && set.core == committerCore->core) || (set.group == finisherCore->group && set.core == finisherCore->core);
+                if (reserved) Require(!Contains(graphicsFinal, static_cast<int>(set.id)), "the graphics queue worker may not use a reserved committer or finisher processor");
+                else Require(Contains(graphicsFinal, static_cast<int>(set.id)), "the graphics queue worker may use its own core and the unreserved processors");
+            }
             Require(!onCoreOf(afterGraphics, *graphicsCore), "another thread of the process kept a processor of the graphics queue worker's core");
             if (graphicsFirst) {
                 Require(Contains(afterGraphics, chosen), "the graphics queue worker reservation moved another thread off the committer's future core");

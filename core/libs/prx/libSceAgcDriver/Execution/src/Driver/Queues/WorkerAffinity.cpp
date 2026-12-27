@@ -250,7 +250,7 @@ void Reserve(std::size_t slot, const char* role, std::optional<unsigned> logical
     }
     std::size_t moved = 0;
 #ifdef _WIN32
-    own = Reservation{reservation->chosen, GetCurrentThreadId(), slot == FinisherSlot ? CpuTopology::ReservedThreadCpus(sets, *reservation) : std::vector<std::uint32_t>{}};
+    own = Reservation{reservation->chosen, GetCurrentThreadId(), slot != CommitterSlot ? CpuTopology::ReservedThreadCpus(sets, *reservation) : std::vector<std::uint32_t>{}};
     own->handle = OpenOwnThread(own->thread);
     const std::vector<ULONG> others(reservation->others.begin(), reservation->others.end());
     const bool process = setDefault(GetCurrentProcess(), others.data(), static_cast<ULONG>(others.size())) != 0;
