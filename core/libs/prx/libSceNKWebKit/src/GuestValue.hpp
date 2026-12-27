@@ -39,6 +39,7 @@ class LoadedGuest {
 public:
     LoadedGuest(const void* object, const char* function, std::size_t size = sizeof(T)) {
         if (!GuestCopyIn_nid_no_patch(m_bytes, object, size)) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        if constexpr (requires(const T& value) { value.RequireStorage(function); }) (**this).RequireStorage(function);
     }
     LoadedGuest(const LoadedGuest&) = delete;
     LoadedGuest& operator=(const LoadedGuest&) = delete;

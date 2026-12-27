@@ -109,6 +109,29 @@ static void TestBlend() {
     Require(copy.m_type == LengthType::Content && copy.m_hasQuirk && !copy.m_isFloat && !copy.m_intValue);
 }
 
+static bool IsFaultOf(const char* name, const Length& from, const Length& to) {
+    FillFreedMemory();
+    try {
+        BlendLength(from, to, {1, false, CompositeOperation::Add});
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).find(name) != std::string::npos;
+    }
+    return false;
+}
+
+static void TestSumOfUnknownCalculation() {
+    WebCore::Length storage(0, WebCore::LengthType::Calculated);
+    storage.m_calculationValueHandle = 0x7fffffff;
+    const Length& unknown = NKWebKit::Lengths::Owned(storage);
+    const Length fixed(10, WebCore::LengthType::Fixed);
+    const Length known(Create(1, ValueRange::All));
+    for (const Length* const length : {&fixed, &known}) {
+        Require(IsFaultOf("Length", *length, unknown));
+        Require(IsFaultOf("Length", unknown, *length));
+    }
+    Require(g_live == 1 && FloatValueForLength(known, 5) == 5);
+}
+
 static void TestBlendBefore6() {
     using WebCore::LengthType;
     ProgramSdkVersion::Set(0x05000000);
@@ -155,6 +178,7 @@ static void TestBlendMembers(std::uint32_t sdkVersion, TProgress progress, float
 int main() {
     ProgramSdkVersion::Set(0x08000000);
     TestBlend();
+    TestSumOfUnknownCalculation();
     TestBlendMembers(0x05000000, 0.1f, 9.299999f);
     TestBlendMembers(0x08000000, 0.1f, 9.299999f);
     TestBlendMembers(0x09000000, 0.1, 9.3f);

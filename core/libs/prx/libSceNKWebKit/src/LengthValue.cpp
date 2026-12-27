@@ -208,8 +208,10 @@ class CalcExpressionSum final : public CalcExpressionNode {
 public:
     APS5_VABI ~CalcExpressionSum() override = default;
     CalcExpressionSum(const Length& first, const Length& second) : CalcExpressionNode(CalcExpressionNodeType::Operation), m_children(2) {
-        new (&m_children.buffer[m_children.size++]) Child(new CalcExpressionLength(first));
-        new (&m_children.buffer[m_children.size++]) Child(new CalcExpressionLength(second));
+        for (const Length* const length : {&first, &second}) {
+            new (&m_children.buffer[m_children.size]) Child(new CalcExpressionLength(*length));
+            ++m_children.size;
+        }
     }
 
     float APS5_VABI Evaluate(float maxValue) const override {

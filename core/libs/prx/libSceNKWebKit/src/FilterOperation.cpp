@@ -448,6 +448,7 @@ public:
     DropShadowFilter(const IntPoint& location, int stdDeviation, const Color& color)
         : Filter(ProgramSlots<DropShadowFilter>(), FilterOperationType::DropShadow), m_location(location), m_stdDeviation(stdDeviation), m_color(color) {}
 
+    void RequireStorage(const char* function) const { m_color.RequireStorage(function); }
     FilterRef Clone() const { return FilterRef(new DropShadowFilter(m_location, m_stdDeviation, m_color)); }
     bool HasSameValue(const DropShadowFilter& shadow) const {
         return m_location.m_x == shadow.m_location.m_x && m_location.m_y == shadow.m_location.m_y && m_stdDeviation == shadow.m_stdDeviation

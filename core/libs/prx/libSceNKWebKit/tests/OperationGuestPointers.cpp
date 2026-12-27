@@ -390,6 +390,7 @@ constexpr const char* FilterClone = "WebCore::FilterOperation::clone() const";
 constexpr const char* FilterBlend = "WebCore::FilterOperation::blend";
 constexpr const char* FilterIsEqual = "WebCore::FilterOperation::operator== const";
 constexpr std::uint64_t InvalidColor = 0;
+constexpr std::uint64_t ExtendedColor = 0x110CULL << 48;
 
 struct FilterExports {
     const char* cloneName;
@@ -481,6 +482,47 @@ static void RefusesShadowArguments() {
     Require(!result && std::all_of(std::begin(storage), std::end(storage), [](unsigned char byte) { return byte == 0xAA; }));
 }
 
+static void RefusesShadowColors() {
+    GuestPages pages;
+    GuestPages readOnly;
+    readOnly.MakeReadOnly();
+    std::vector<std::uint64_t> colors{ExtendedColor, ExtendedColor | 8};
+    for (const unsigned char* const components : {pages.LastBytes(16), readOnly.LastBytes(20)}) colors.push_back(ExtendedColor | reinterpret_cast<std::uintptr_t>(components));
+    const auto refuses = [](const char* name, auto call) {
+        if (StopsAs(name, call)) return;
+        std::fprintf(stderr, "%s of %x accepts a color without components\n", name, g_version);
+        std::abort();
+    };
+    const WebCore::IntPoint location{};
+    FilterOperation* result = nullptr;
+    alignas(8) unsigned char storage[40];
+    std::memset(storage, 0xAA, sizeof(storage));
+    auto* const self = reinterpret_cast<FilterOperation*>(storage);
+    auto* const shadow = Make<FilterOperation>(_ZN7WebCore25DropShadowFilterOperation6createERKNS_8IntPointEiRKNS_5ColorE, location, 3, reinterpret_cast<const WebCore::Color&>(InvalidColor));
+    auto* const filter = shadow->As<FilterOperation>();
+    alignas(8) unsigned char bytes[40];
+    std::memcpy(bytes, static_cast<const void*>(shadow), sizeof(bytes));
+    auto* const broken = reinterpret_cast<FilterOperation*>(bytes);
+    for (const std::uint64_t& value : colors) {
+        const auto& color = reinterpret_cast<const WebCore::Color&>(value);
+        std::memcpy(bytes + 32, &value, sizeof(value));
+        refuses("_ZN7WebCore25DropShadowFilterOperation6createERKNS_8IntPointEiRKNS_5ColorE", [&] { _ZN7WebCore25DropShadowFilterOperation6createERKNS_8IntPointEiRKNS_5ColorE(&result, location, 3, color); });
+        refuses("_ZN7WebCore25DropShadowFilterOperationC1ERKNS_8IntPointEiRKNS_5ColorE", [&] { _ZN7WebCore25DropShadowFilterOperationC1ERKNS_8IntPointEiRKNS_5ColorE(self, location, 3, color); });
+        refuses("_ZN7WebCore25DropShadowFilterOperationC2ERKNS_8IntPointEiRKNS_5ColorE", [&] { _ZN7WebCore25DropShadowFilterOperationC2ERKNS_8IntPointEiRKNS_5ColorE(self, location, 3, color); });
+        refuses("_ZNK7WebCore25DropShadowFilterOperation5cloneEv", [&] { _ZNK7WebCore25DropShadowFilterOperation5cloneEv(&result, broken); });
+        refuses("_ZNK7WebCore25DropShadowFilterOperationeqERKNS_15FilterOperationE", [&] { _ZNK7WebCore25DropShadowFilterOperationeqERKNS_15FilterOperationE(filter, *broken); });
+        refuses("_ZNK7WebCore25DropShadowFilterOperationeqERKNS_15FilterOperationE", [&] { _ZNK7WebCore25DropShadowFilterOperationeqERKNS_15FilterOperationE(broken, *filter); });
+        refuses("_ZN7WebCore25DropShadowFilterOperationD0Ev", [&] { _ZN7WebCore25DropShadowFilterOperationD0Ev(broken); });
+        refuses("_ZN7WebCore25DropShadowFilterOperationD1Ev", [&] { _ZN7WebCore25DropShadowFilterOperationD1Ev(broken); });
+        refuses("_ZN7WebCore25DropShadowFilterOperationD2Ev", [&] { _ZN7WebCore25DropShadowFilterOperationD2Ev(broken); });
+        if (IsFrom9()) continue;
+        using BlendSlot = Object** APS5_VABI(Object**, Object*, const Object*, const BlendingContext&, bool);
+        refuses(FilterBlend, [&] { shadow->Slot<BlendSlot>(4)(reinterpret_cast<Object**>(&result), shadow, reinterpret_cast<const Object*>(broken), BlendingContext{0.5}, false); });
+    }
+    Require(!result && std::all_of(std::begin(storage), std::end(storage), [](unsigned char byte) { return byte == 0xAA; }));
+    shadow->Free();
+}
+
 static void TestFilters() {
     RefusesResults(Named(_ZN7WebCore30InvertLightnessFilterOperation6createEv));
     RefusesResults(Named(_ZN7WebCore30InvertLightnessFilterOperationC1Ev));
@@ -510,6 +552,7 @@ static void TestFilters() {
     };
     if (IsFrom6()) {
         RefusesShadowArguments();
+        RefusesShadowColors();
         filters.push_back({Make<FilterOperation>(_ZN7WebCore25DropShadowFilterOperation6createERKNS_8IntPointEiRKNS_5ColorE, WebCore::IntPoint{}, 3, reinterpret_cast<const WebCore::Color&>(InvalidColor)), 40,
             FilterExportsOf(25DropShadowFilterOperation)});
     }
