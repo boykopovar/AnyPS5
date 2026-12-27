@@ -304,6 +304,22 @@ class CheckCompileRecordedCommandTests(CheckCompileFixture):
                 for label, status in zip(("first", "second"), statuses):
                     self.assertEqual(f"{label}: configuration failed" in result.stderr, bool(status))
 
+    def test_silent_configuration_failure_names_source_output_and_exit_code(self):
+        source = self.source("unit.cpp")
+        script = self.compiler("import sys\nsys.exit(int(sys.argv[1]))\n")
+        second = self.build / "second"
+        second.mkdir()
+        self.manifest([
+            self.entry("unit.cpp", f'"{sys.executable}" "{script}" 0 -c -o first.o "{source}"'),
+            {"directory": str(second), "file": str(source),
+             "arguments": [sys.executable, str(script), "7", "-c", "-o", "second.o", str(source)]},
+        ])
+        result = self.tool("unit.cpp")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("unit.cpp: configuration 2 (output second.o) failed with exit code 7", result.stderr)
+        self.assertIn("1 of 1 translation units did not compile", result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_a_later_configuration_with_a_real_compiler_error_fails(self):
         compiler = shutil.which("clang")
         if compiler is None:
