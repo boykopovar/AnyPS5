@@ -420,6 +420,66 @@ std::vector<const FrameMemoryChunk*> mapHostRanges(const FrameCaptureReader& rea
     return mapped;
 }
 
+using Runs = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+
+Runs subtractRuns(const Runs& from, const Runs& taken) {
+    Runs left;
+    auto next = taken.begin();
+    for (auto [begin, end] : from) {
+        while (next != taken.end() && next->second <= begin) ++next;
+        for (auto cut = next; cut != taken.end() && cut->first < end; ++cut) {
+            if (cut->first > begin) left.emplace_back(begin, cut->first);
+            begin = std::max(begin, cut->second);
+        }
+        if (begin < end) left.emplace_back(begin, end);
+    }
+    return left;
+}
+
+std::uint64_t runBytes(const Runs& runs) {
+    std::uint64_t bytes = 0;
+    for (const auto& [begin, end] : runs) bytes += end - begin;
+    return bytes;
+}
+
+struct FirstContents {
+    std::uint64_t address = 0;
+    std::vector<std::byte> bytes;
+};
+
+struct UnreadContents {
+    std::vector<FirstContents> pieces;
+    std::uint64_t unread = 0;
+    std::uint64_t recorded = 0;
+};
+
+UnreadContents unreadContents(const FrameCaptureReader& reader, const Skipped& skipped) {
+    UnreadContents contents;
+    Runs missing;
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.UnreadAtStart() && !skipped.Overlaps(chunk)) missing.emplace_back(chunk.address, chunk.address + chunk.bytes);
+    }
+    std::sort(missing.begin(), missing.end());
+    contents.unread = runBytes(missing);
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind != FrameMemoryKind::Delta) continue;
+        const auto end = chunk.address + chunk.bytes;
+        const auto left = subtractRuns(missing, {{chunk.address, end}});
+        if (left == missing) continue;
+        const auto bytes = reader.Read(chunk);
+        for (const auto& [first, last] : missing) {
+            const auto from = std::max(first, chunk.address);
+            const auto to = std::min(last, end);
+            if (from >= to) continue;
+            contents.pieces.push_back({from, {bytes.begin() + static_cast<std::ptrdiff_t>(from - chunk.address), bytes.begin() + static_cast<std::ptrdiff_t>(to - chunk.address)}});
+            contents.recorded += to - from;
+        }
+        missing = left;
+    }
+    std::ranges::sort(contents.pieces, {}, &FirstContents::address);
+    return contents;
+}
+
 void restoreSnapshot(const FrameCaptureReader& reader, const Skipped& skipped) {
     std::vector<const FrameMemoryChunk*> snapshot;
     for (const auto& chunk : reader.Chunks()) {
@@ -519,10 +579,14 @@ Skipped restoreMemory(const FrameCaptureReader& reader) {
                      static_cast<unsigned long long>(assumedRanges), static_cast<double>(assumedBytes) / (1024.0 * 1024.0));
     }
     restoreSnapshot(reader, skipped);
+    const auto unread = unreadContents(reader, skipped);
+    for (const auto& piece : unread.pieces) std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(piece.address)), piece.bytes.data(), piece.bytes.size());
+    if (unread.unread != 0) {
+        std::fprintf(stderr, "[frame-replay] the recorder could not read %llu bytes of the captured memory when it started; %llu of them start with the first contents it recorded later, the rest with zeros\n",
+                     static_cast<unsigned long long>(unread.unread), static_cast<unsigned long long>(unread.recorded));
+    }
     return skipped;
 }
-
-using Runs = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
 
 constexpr std::uint64_t ResetPage = 4096;
 constexpr std::uint64_t ResetWindow = 1024 * ResetPage;
@@ -532,8 +596,14 @@ struct Staged {
     std::vector<std::byte> bytes;
 };
 
-void desiredBytes(const FrameCaptureReader& reader, std::span<const FrameMemoryChunk* const> snapshot, std::uint64_t begin, std::uint64_t end, std::vector<std::byte>& desired, Staged& staged) {
+struct StartContents {
+    std::vector<const FrameMemoryChunk*> snapshot;
+    UnreadContents unread;
+};
+
+void desiredBytes(const FrameCaptureReader& reader, const StartContents& start, std::uint64_t begin, std::uint64_t end, std::vector<std::byte>& desired, Staged& staged) {
     desired.assign(static_cast<std::size_t>(end - begin), std::byte{0});
+    const auto& snapshot = start.snapshot;
     auto chunk = std::partition_point(snapshot.begin(), snapshot.end(), [&](const auto* piece) { return piece->address + piece->bytes <= begin; });
     for (; chunk != snapshot.end() && (*chunk)->address < end; ++chunk) {
         const auto& piece = **chunk;
@@ -550,6 +620,11 @@ void desiredBytes(const FrameCaptureReader& reader, std::span<const FrameMemoryC
             staged.piece = &piece;
         }
         std::memcpy(desired.data() + (first - begin), staged.bytes.data() + (first - piece.address), static_cast<std::size_t>(last - first));
+    }
+    for (const auto& piece : start.unread.pieces) {
+        const auto first = std::max(piece.address, begin);
+        const auto last = std::min(piece.address + piece.bytes.size(), end);
+        if (first < last) std::memcpy(desired.data() + (first - begin), piece.bytes.data() + (first - piece.address), static_cast<std::size_t>(last - first));
     }
 }
 
@@ -576,38 +651,18 @@ Runs candidateRuns(const FrameMemoryChunk& range, const Runs& changed, const Run
     return merged;
 }
 
-Runs subtractRuns(const Runs& from, const Runs& taken) {
-    Runs left;
-    auto next = taken.begin();
-    for (auto [begin, end] : from) {
-        while (next != taken.end() && next->second <= begin) ++next;
-        for (auto cut = next; cut != taken.end() && cut->first < end; ++cut) {
-            if (cut->first > begin) left.emplace_back(begin, cut->first);
-            begin = std::max(begin, cut->second);
-        }
-        if (begin < end) left.emplace_back(begin, end);
-    }
-    return left;
-}
-
-std::uint64_t runBytes(const Runs& runs) {
-    std::uint64_t bytes = 0;
-    for (const auto& [begin, end] : runs) bytes += end - begin;
-    return bytes;
-}
-
 struct Differing {
     Runs runs;
     std::uint64_t ownedBytes = 0;
 };
 
-Differing restoreDiffering(const FrameCaptureReader& reader, std::span<const FrameMemoryChunk* const> snapshot, const Runs& candidates, const Runs& owned, std::vector<std::byte>& desired, Staged& staged) {
+Differing restoreDiffering(const FrameCaptureReader& reader, const StartContents& start, const Runs& candidates, const Runs& owned, std::vector<std::byte>& desired, Staged& staged) {
     Differing differing;
     auto& runs = differing.runs;
     for (const auto& [first, last] : candidates) {
         for (auto window = first; window < last; window += ResetWindow) {
             const auto windowEnd = std::min(window + ResetWindow, last);
-            desiredBytes(reader, snapshot, window, windowEnd, desired, staged);
+            desiredBytes(reader, start, window, windowEnd, desired, staged);
             for (auto address = window; address < windowEnd;) {
                 const auto end = std::min((address & ~(ResetPage - 1)) + ResetPage, windowEnd);
                 auto* const actual = reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(address));
@@ -688,7 +743,7 @@ struct ResetResult {
 
 struct ResetPlan {
     std::vector<const FrameMemoryChunk*> ranges;
-    std::vector<const FrameMemoryChunk*> snapshot;
+    StartContents start;
     std::uint64_t rangeBytes = 0;
 };
 
@@ -700,10 +755,11 @@ ResetPlan planReset(const FrameCaptureReader& reader, const Skipped& skipped) {
             plan.ranges.push_back(&chunk);
             plan.rangeBytes += chunk.bytes;
         } else if (chunk.kind == FrameMemoryKind::Snapshot) {
-            plan.snapshot.push_back(&chunk);
+            plan.start.snapshot.push_back(&chunk);
         }
     }
-    std::sort(plan.snapshot.begin(), plan.snapshot.end(), [](const auto* left, const auto* right) { return left->address < right->address; });
+    std::sort(plan.start.snapshot.begin(), plan.start.snapshot.end(), [](const auto* left, const auto* right) { return left->address < right->address; });
+    plan.start.unread = unreadContents(reader, skipped);
     return plan;
 }
 
@@ -764,7 +820,7 @@ void verifyReset(const FrameCaptureReader& reader, const ResetPlan& plan, std::s
         for (const auto& [first, last] : pieces[index].runs) {
             for (auto window = first; window < last; window += ResetWindow) {
                 const auto end = std::min(window + ResetWindow, last);
-                desiredBytes(reader, plan.snapshot, window, end, desired, staged);
+                desiredBytes(reader, plan.start, window, end, desired, staged);
                 const auto* actual = reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(window));
                 std::uint64_t offset = 0;
                 while (offset < end - window && actual[offset] == desired[offset]) ++offset;
@@ -825,7 +881,7 @@ ResetResult resetMemory(const FrameCaptureReader& reader, const Skipped& skipped
         }
         const auto pieces = splitRuns(candidates);
         std::vector<Differing> runs(pieces.size());
-        result.workers = parallelPieces(pieces.size(), [&](std::size_t index, std::vector<std::byte>& desired, Staged& staged) { runs[index] = restoreDiffering(reader, plan.snapshot, pieces[index].runs, owned[pieces[index].range], desired, staged); });
+        result.workers = parallelPieces(pieces.size(), [&](std::size_t index, std::vector<std::byte>& desired, Staged& staged) { runs[index] = restoreDiffering(reader, plan.start, pieces[index].runs, owned[pieces[index].range], desired, staged); });
         Runs replaced;
         for (const auto& part : runs) {
             for (const auto& run : part.runs) {

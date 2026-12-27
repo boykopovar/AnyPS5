@@ -5,6 +5,7 @@
 #include <io/BufferUtils.hpp>
 #include <io/NativePath.hpp>
 #include <algorithm>
+#include <set>
 
 namespace Elfpatcher {
 
@@ -83,6 +84,7 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteMacOs(const Relinker::GuestIma
     apply(guest.Dynamic.RelaData);
     apply(guest.Dynamic.RelaPltData);
 
+    std::set<std::string> exported;
     for (std::size_t index = 1; index < guest.Symbols.size(); ++index) {
         const auto& symbol = guest.Symbols[index];
         if (symbol.Section == 0 || symbol.Section == Relinker::AbsoluteSection || (symbol.Info >> 4) == 0 || symbol.Visibility == 1 || symbol.Visibility == 2) continue;
@@ -92,6 +94,7 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteMacOs(const Relinker::GuestIma
             input.TlsExports.push_back({name, symbol.Value, flags});
             continue;
         }
+        if (!exported.insert(name).second) continue;
         input.Exports.push_back({name, image.GetRva(symbol.Value, guest.FunctionSymbolRoots && (symbol.Info & 15) == 2 ? 1 : std::max<std::uint64_t>(symbol.Size, 1)), flags});
     }
 

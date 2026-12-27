@@ -2973,7 +2973,7 @@ float APS5_VABI sinf_nid_no_patch(float x) {
         return TrigfKernelSin(x + (hx > 0 ? -s4pio2 : s4pio2));
     }
     if (ix >= 0x7f800000) {
-        if (ix == 0x7f800000) errno = EDOM;
+        if (ix == 0x7f800000) _Feraise_nid_postfix(0x01);
         return x - x;
     }
     const int n = TrigfRemPio2(x, &y);
@@ -3011,7 +3011,7 @@ float APS5_VABI cosf_nid_no_patch(float x) {
         return hx > 0 ? TrigfKernelSin(x - TrigfPio2[3]) : TrigfKernelSin(-TrigfPio2[3] - x);
     }
     if (ix >= 0x7f800000) {
-        if (ix == 0x7f800000) errno = EDOM;
+        if (ix == 0x7f800000) _Feraise_nid_postfix(0x01);
         return x - x;
     }
     const int n = TrigfRemPio2(x, &y);
@@ -3060,7 +3060,7 @@ float APS5_VABI tanf_nid_no_patch(float x) {
         return TrigfKernelTan(x + (hx > 0 ? -TrigfPio2[4] : TrigfPio2[4]), 1);
     }
     if (ix >= 0x7f800000) {
-        if (ix == 0x7f800000) errno = EDOM;
+        if (ix == 0x7f800000) _Feraise_nid_postfix(0x01);
         return x - x;
     }
     const int n = TrigfRemPio2(x, &y);
@@ -3741,7 +3741,7 @@ static double LgammaSinPi(double x) {
     double z = vz - 0x1p52;
     if (z == y) return 0.0;
     vz = y + 0x1p50;
-    std::int32_t n = static_cast<std::int32_t>(static_cast<std::uint32_t>(std::bit_cast<std::uint64_t>(static_cast<double>(vz))));
+    auto n = static_cast<std::uint32_t>(std::bit_cast<std::uint64_t>(static_cast<double>(vz)));
     z = vz - 0x1p50;
     if (z > y) {
         z -= 0.25;
@@ -3758,6 +3758,12 @@ static double LgammaSinPi(double x) {
         case 5:
         case 6: y = -KernelCos(pi * (y - 1.5), 0.0); break;
         default: y = KernelSin(pi * (y - 2.0), 0.0, 0); break;
+    }
+    if (y == 0.0 && x <= -0x1p50) {
+        const auto whole = static_cast<std::int64_t>(-x);
+        const double fraction = -x - static_cast<double>(whole);
+        const double magnitude = fraction == 0.5 ? 1.0 : KernelSin(0.25 * pi, 0.0, 0);
+        return (whole & 1) != 0 ? magnitude : -magnitude;
     }
     return -y;
 }
@@ -3959,7 +3965,7 @@ double APS5_VABI sin_nid_no_patch(double x) {
     }
     if (ix >= 0x7ff00000) {
         if (ix == 0x7ff00000) {
-            errno = EDOM;
+            _Feraise_nid_postfix(0x01);
         }
         return x - x;
     }
@@ -3998,7 +4004,7 @@ double APS5_VABI cos_nid_no_patch(double x) {
     }
     if (ix >= 0x7ff00000) {
         if (ix == 0x7ff00000) {
-            errno = EDOM;
+            _Feraise_nid_postfix(0x01);
         }
         return x - x;
     }
@@ -4036,7 +4042,7 @@ double APS5_VABI tan_nid_no_patch(double x) {
     }
     if (ix >= 0x7ff00000) {
         if (ix == 0x7ff00000) {
-            errno = EDOM;
+            _Feraise_nid_postfix(0x01);
         }
         return x - x;
     }
@@ -4404,7 +4410,7 @@ static void SincosHost(double x, double& sine, double& cosine) {
     }
     if (ix >= 0x7ff00000) {
         if (ix == 0x7ff00000) {
-            errno = EDOM;
+            _Feraise_nid_postfix(0x01);
         }
         sine = x - x;
         cosine = x - x;
@@ -5918,10 +5924,31 @@ double APS5_VABI fmod_nid_no_patch(double x, double y) {
         }
         return (x * y) / (x * y);
     }
-    const int saved_errno = errno;
-    const double result = std::fmod(x, y);
-    errno = saved_errno;
-    return result;
+    if (ix < iy) return x;
+
+    constexpr std::uint64_t hidden = 1ull << 52;
+    const std::uint64_t sign = std::bit_cast<std::uint64_t>(x) & 0x8000000000000000ull;
+    if (ix == iy) return std::bit_cast<double>(sign);
+
+    const int xExponent = ix < hidden ? 1 : static_cast<int>(ix >> 52);
+    int yExponent = iy < hidden ? 1 : static_cast<int>(iy >> 52);
+    const std::uint64_t divisor = iy < hidden ? iy : (iy & (hidden - 1)) | hidden;
+    std::uint64_t remainder = ix < hidden ? ix : (ix & (hidden - 1)) | hidden;
+    int remaining = xExponent - yExponent;
+    do {
+        const int room = std::countl_zero(remainder);
+        const int shift = room < remaining ? room : remaining;
+        remainder = (remainder << shift) % divisor;
+        if (remainder == 0) return std::bit_cast<double>(sign);
+        remaining -= shift;
+    } while (remaining > 0);
+
+    const int leading = std::countl_zero(remainder) - std::countl_zero(hidden);
+    const int shift = leading < yExponent ? leading : yExponent - 1;
+    remainder <<= shift;
+    yExponent -= shift;
+    const auto exponent = static_cast<std::uint64_t>(yExponent - 1) << 52;
+    return std::bit_cast<double>(sign | (exponent + remainder));
 }
 
 
@@ -6004,6 +6031,22 @@ static void SetRemainderDomainError(long double x, long double y) {
     }
 }
 
+extern "C++" {
+template<typename TFloat, typename TBits>
+static void RaiseRemainderFlags(TFloat x, TFloat y) {
+    constexpr TBits infinity = std::bit_cast<TBits>(std::numeric_limits<TFloat>::infinity());
+    constexpr TBits mask = ~TBits{0} >> 1;
+    const auto ix = std::bit_cast<TBits>(x) & mask;
+    const auto iy = std::bit_cast<TBits>(y) & mask;
+    if (ix == infinity && iy <= infinity) {
+        _Feraise_nid_postfix(0x01);
+        return;
+    }
+    const volatile bool zero = y == 0;
+    if (zero && ix < infinity) _Feraise_nid_postfix(0x01);
+}
+}
+
 static int RemquoQuotient(std::uint16_t status, bool negative) {
     const int quotient = ((status >> 8) & 1) << 2 | ((status >> 14) & 1) << 1 | ((status >> 9) & 1);
     return negative ? -quotient : quotient;
@@ -6012,7 +6055,7 @@ static int RemquoQuotient(std::uint16_t status, bool negative) {
 float APS5_VABI remainderf_nid_no_patch(float x, float y) {
     std::uint16_t status;
     const long double remainder = PartialRemainder(x, y, &status);
-    SetRemainderDomainError(x, y);
+    RaiseRemainderFlags<float, std::uint32_t>(x, y);
     return static_cast<float>(remainder);
 }
 
@@ -6488,7 +6531,7 @@ long double APS5_VABI atan2l_nid_postfix(long double y, long double x) {
     if (quadrant == 2) return Pi - (z - PiLow);
     return (z - PiLow) - Pi;
 }
-/* Adapted from FreeBSD release/11.4.0 lib/msun/src/s_ccosh.c, s_csinh.c, s_cexp.c and k_exp.c: https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/lib/msun/src/s_ccosh.c */
+/* Adapted from FreeBSD release/11.4.0 lib/msun/src/s_ccosh.c, s_csinh.c, s_cexp.c, k_exp.c and their float forms s_ccoshf.c, s_csinhf.c, s_cexpf.c and k_expf.c: https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/lib/msun/src/s_ccosh.c */
 /*-
  * Copyright (c) 2005 Bruce D. Evans and Steven G. Kargl
  * All rights reserved.
@@ -6572,7 +6615,7 @@ long double APS5_VABI atan2l_nid_postfix(long double y, long double x) {
  */
 extern "C++" {
 template<typename T>
-using ComplexExponentialValue = std::conditional_t<std::is_same_v<T, double>, __complex__ double, __complex__ long double>;
+using ComplexExponentialValue = std::conditional_t<std::is_same_v<T, float>, __complex__ float, std::conditional_t<std::is_same_v<T, double>, __complex__ double, __complex__ long double>>;
 
 template<typename T>
 static ComplexExponentialValue<T> ComplexExponentialMake(T real, T imaginary) {
@@ -6582,19 +6625,33 @@ static ComplexExponentialValue<T> ComplexExponentialMake(T real, T imaginary) {
     return result;
 }
 
+static float ComplexExponentialCos(float x) { return cosf_nid_postfix(x); }
 static double ComplexExponentialCos(double x) { return cos_nid_postfix(x); }
 static long double ComplexExponentialCos(long double x) { return CoslMsun(x); }
+static float ComplexExponentialSin(float x) { return sinf_nid_postfix(x); }
 static double ComplexExponentialSin(double x) { return sin_nid_postfix(x); }
 static long double ComplexExponentialSin(long double x) { return SinlMsun(x); }
+static float ComplexExponentialCosh(float x) { return coshf_nid_postfix(x); }
 static double ComplexExponentialCosh(double x) { return cosh_nid_postfix(x); }
 static long double ComplexExponentialCosh(long double x) { return CoshlMsun(x); }
+static float ComplexExponentialSinh(float x) { return sinhf_nid_postfix(x); }
 static double ComplexExponentialSinh(double x) { return sinh_nid_postfix(x); }
 static long double ComplexExponentialSinh(long double x) { return SinhlMsun(x); }
+static float ComplexExponentialExp(float x) { return expf_nid_postfix(x); }
 static double ComplexExponentialExp(double x) { return exp_nid_postfix(x); }
 static long double ComplexExponentialExp(long double x) { return ExplMsun(x); }
 
 template<typename T>
 struct ComplexExponentialLimits;
+
+template<>
+struct ComplexExponentialLimits<float> {
+    static constexpr float Large = 9;
+    static constexpr float ScaledStart = 0x1.62e43p+6f;
+    static constexpr float ScaledEnd = 0x1.8000eap+7f;
+    static constexpr float HyperbolicScaledEnd = 0x1.8163cep+7f;
+    static constexpr float Huge = 0x1p127f;
+};
 
 template<>
 struct ComplexExponentialLimits<double> {
@@ -6613,6 +6670,19 @@ struct ComplexExponentialLimits<long double> {
     static constexpr long double HyperbolicScaledEnd = ScaledEnd + 0xb17217f7d1cf79acp-64L;
     static constexpr long double Huge = 0x1p16383L;
 };
+
+static void ScaledComplexExponential(float x, float y, int exponent, float& real, float& imaginary) {
+    constexpr int Reduction = 235;
+    constexpr float ReductionLn2 = 162.88958740f;
+    int reducedExponent;
+    const float mantissa = std::frexp(expf_nid_postfix(x - ReductionLn2), &reducedExponent);
+    const float value = std::ldexp(mantissa, 128);
+    exponent += reducedExponent - 128 + Reduction;
+    const float scale1 = std::ldexp(1.0f, exponent / 2);
+    const float scale2 = std::ldexp(1.0f, exponent - exponent / 2);
+    real = cosf_nid_postfix(y) * value * scale1 * scale2;
+    imaginary = sinf_nid_postfix(y) * value * scale1 * scale2;
+}
 
 static void ScaledComplexExponential(double x, double y, int exponent, double& real, double& imaginary) {
     constexpr int Reduction = 1799;
@@ -6716,6 +6786,14 @@ static ComplexExponentialValue<T> ComplexExp(T x, T y) {
     const T exponential = ComplexExponentialExp(x);
     return ComplexExponentialMake(exponential * ComplexExponentialCos(y), exponential * ComplexExponentialSin(y));
 }
+}
+__complex__ float APS5_VABI ccoshf_nid_postfix(__complex__ float z) { return ComplexCosh(__real__ z, __imag__ z); }
+__complex__ float APS5_VABI csinhf_nid_postfix(__complex__ float z) { return ComplexSinh(__real__ z, __imag__ z); }
+__complex__ float APS5_VABI cexpf_nid_postfix(__complex__ float z) { return ComplexExp(__real__ z, __imag__ z); }
+__complex__ float APS5_VABI ccosf_nid_postfix(__complex__ float z) { return ComplexCosh(-__imag__ z, __real__ z); }
+__complex__ float APS5_VABI csinf_nid_postfix(__complex__ float z) {
+    const __complex__ float result = ComplexSinh(__imag__ z, __real__ z);
+    return ComplexExponentialMake(__imag__ result, __real__ result);
 }
 __complex__ double APS5_VABI ccosh_nid_postfix(__complex__ double z) { return ComplexCosh(__real__ z, __imag__ z); }
 __complex__ double APS5_VABI csinh_nid_postfix(__complex__ double z) { return ComplexSinh(__real__ z, __imag__ z); }
@@ -6906,7 +6984,7 @@ int APS5_VABI ilogbf_nid_postfix(float x) { return BinaryExponent<std::uint32_t,
 double APS5_VABI remainder_nid_no_patch(double x, double y) {
     std::uint16_t status;
     const long double remainder = PartialRemainder(x, y, &status);
-    SetRemainderDomainError(x, y);
+    RaiseRemainderFlags<double, std::uint64_t>(x, y);
     return static_cast<double>(remainder);
 }
 
