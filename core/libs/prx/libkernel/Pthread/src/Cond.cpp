@@ -147,7 +147,7 @@ int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mut
     } trace{caller, timedOut, waitStart};
     if (m->_type == MutexType::Recursive) {
         const auto waiter = AddWaiter(condition.get());
-        WakingLock<std::recursive_timed_mutex> waking{m, m->_rmtx};
+        WakingLock<RecursiveTimedMutex> waking{m, m->_rmtx};
         std::unique_lock lock(waking, std::adopt_lock);
         const auto previousCount = m->_count;
         m->_count = 0;

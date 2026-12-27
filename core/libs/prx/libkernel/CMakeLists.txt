@@ -1553,6 +1553,10 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(guest_pthread_mutex_contention PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    elseif(APPLE)
+        add_test(NAME guest_pthread_mutex_contention_guard_malloc COMMAND guest_pthread_mutex_contention_tests)
+        set_tests_properties(guest_pthread_mutex_contention_guard_malloc PROPERTIES TIMEOUT 30
+            ENVIRONMENT "DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib")
     endif()
     add_test_executable(guest_sync_wakeups_tests ${LIBS_INCLUDE_DIR}/tests/GuestSyncWakeups.cpp)
     target_include_directories(guest_sync_wakeups_tests PRIVATE ${LIBS_INCLUDE_DIR})
