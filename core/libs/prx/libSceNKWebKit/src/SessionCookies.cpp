@@ -252,6 +252,15 @@ String TextOf(const StringView& view) {
         : _ZN3WTF10StringImpl6createEPKDsj(static_cast<const char16_t*>(view.data), view.length);
 }
 
+void DeleteCookieAt(NKWebKit::WebCoreAbi::SessionCookieJar& jar, const String& address, const String& name) {
+    const URL base{};
+    URL parsed{};
+    _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(&parsed, &base, &address, nullptr);
+    const String parsedText(parsed.impl);
+    if ((parsed.bits & 1U) == 0) return;
+    jar.deleteCookie(name, TextOf(_ZNK3WTF3URL4hostEv(&parsed)), TextOf(_ZNK3WTF3URL4pathEv(&parsed)));
+}
+
 void DeleteCookieOfUrl(const void* session, const URL* url, const String* name, const char* message) {
     const OwnedUrl ownedUrl = ReadGuestUrl(url, message);
     StringImpl* nameImpl{};
@@ -264,13 +273,18 @@ void DeleteCookieOfUrl(const void* session, const URL* url, const String* name, 
         text.data = static_cast<const unsigned char*>(text.data) + (text.is8Bit ? 1 : 2);
         --text.length;
     }
-    const String urlText = TextOf(text);
-    const URL base{};
-    URL parsed{};
-    _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(&parsed, &base, &urlText, nullptr);
-    const String parsedText(parsed.impl);
-    if ((parsed.bits & 1U) == 0) return;
-    jar.deleteCookie(ownedName, TextOf(_ZNK3WTF3URL4hostEv(&parsed)), TextOf(_ZNK3WTF3URL4pathEv(&parsed)));
+    DeleteCookieAt(jar, TextOf(text), ownedName);
+}
+
+String AddressOf(const Cookie& cookie) {
+    std::u16string address = cookie.secure ? u"https://" : u"http://";
+    for (const auto* part : {&cookie.domain, &cookie.path}) {
+        const auto view = NKWebKit::WebCoreAbi::View(*part);
+        for (unsigned index = 0; index < view.length; ++index) address.push_back(NKWebKit::WtfAbi::CodeUnitAt(view, index));
+    }
+    constexpr std::size_t longestString = std::numeric_limits<std::int32_t>::max();
+    if (address.size() > longestString) throw std::length_error("WebCore::NetworkStorageSession::deleteCookie: address too long");
+    return _ZN3WTF10StringImpl6createEPKDsj(address.data(), static_cast<unsigned>(address.size()));
 }
 
 struct HeaderText {
@@ -373,7 +387,7 @@ void APS5_VABI _ZN7WebCore21NetworkStorageSession12deleteCookieERKNS_6CookieE(co
     if (!cookie) throw std::invalid_argument("WebCore::NetworkStorageSession::deleteCookie requires a cookie");
     if (!session) throw std::invalid_argument("NetworkStorageSession requires a session");
     const Cookie ownedCookie = ReadGuestCookie(cookie, "WebCore::NetworkStorageSession::deleteCookie: unreadable cookie");
-    SessionCookies(session).deleteCookie(ownedCookie);
+    DeleteCookieAt(SessionCookies(session), AddressOf(ownedCookie), ownedCookie.name);
 }
 
 void APS5_VABI _ZN7WebCore21NetworkStorageSession9setCookieERKNS_6CookieE(const void* session, const NKWebKit::WebCoreAbi::Cookie* cookie) {

@@ -14,7 +14,6 @@ class SessionCookieJar {
 public:
     void setCookie(const Cookie& cookie);
     void addCookie(const Cookie& cookie, const WtfAbi::URL& url);
-    void deleteCookie(const Cookie& cookie);
     void deleteCookie(const WtfAbi::String& name, const WtfAbi::String& domain, const WtfAbi::String& path);
     void deleteAllCookies();
     CookieVector cookiesForURL(const WtfAbi::URL& url) const;

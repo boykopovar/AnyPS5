@@ -310,11 +310,6 @@ void SessionCookieJar::addCookie(const Cookie& cookie, const WtfAbi::URL& url) {
     }
 }
 
-void SessionCookieJar::deleteCookie(const Cookie& cookie) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    std::erase_if(m_cookies, [&](const Cookie& stored) { return KeyEqual(stored, cookie); });
-}
-
 void SessionCookieJar::deleteAllCookies() {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_cookies.clear();

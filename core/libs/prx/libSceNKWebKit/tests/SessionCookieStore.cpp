@@ -50,6 +50,7 @@ bool ThrowsInvalidArgument(Operation operation) {
 constexpr auto SetCookie = _ZN7WebCore21NetworkStorageSession9setCookieERKNS_6CookieE;
 constexpr auto AllCookies = _ZN7WebCore21NetworkStorageSession13getAllCookiesEv;
 constexpr auto DeleteAll = _ZN7WebCore21NetworkStorageSession16deleteAllCookiesEv;
+constexpr auto DeleteCookie = _ZN7WebCore21NetworkStorageSession12deleteCookieERKNS_6CookieE;
 constexpr auto DeleteByUrl = _ZNK7WebCore21NetworkStorageSession12deleteCookieERKN3WTF3URLERKNS1_6StringE;
 constexpr auto CookiesForDOM = _ZNK7WebCore21NetworkStorageSession13cookiesForDOMERKN3WTF3URLERKNS_12SameSiteInfoES4_NS1_8OptionalINS1_16ObjectIdentifierINS_19FrameIdentifierTypeEEEEENS8_INS9_INS_18PageIdentifierTypeEEEEENS_20IncludeSecureCookiesENS_12ShouldAskITPENS_35ShouldRelaxThirdPartyCookieBlockingE;
 constexpr auto HeaderValue = _ZNK7WebCore21NetworkStorageSession29cookieRequestHeaderFieldValueERKN3WTF3URLERKNS_12SameSiteInfoES4_NS1_8OptionalINS1_16ObjectIdentifierINS_19FrameIdentifierTypeEEEEENS8_INS9_INS_18PageIdentifierTypeEEEEENS_20IncludeSecureCookiesENS_12ShouldAskITPENS_35ShouldRelaxThirdPartyCookieBlockingE;
@@ -294,6 +295,74 @@ void TestDeletionByUrl() {
     Require(AllCookies(&session).size == 2);
     Require(ThrowsInvalidArgument([&] { DeleteByUrl(&session, nullptr, &name); }) && ThrowsInvalidArgument([&] { DeleteByUrl(&session, &null, nullptr); }));
     DeleteAll(&session);
+}
+
+struct Deletion {
+    std::string_view storedDomain;
+    std::string_view storedPath;
+    std::string_view domain;
+    std::string_view path;
+    bool removes;
+};
+
+String WideText(std::string_view text) {
+    const std::u16string units(text.begin(), text.end());
+    return _ZN3WTF10StringImpl6createEPKDsj(units.data(), static_cast<unsigned>(units.size()));
+}
+
+void TestDeletionByCookie() {
+    static const char session{};
+    static constexpr Deletion deletions[] = {
+        {"x.example", "/dir", "x.example", "/dir", true},
+        {"x.example", "/dir", "x.example", "/Dir", false},
+        {"x.example", "/dir", "y.example", "/dir", false},
+        {"x.example", "/dir", "x.example", "", false},
+        {"x.example", "/", "x.example", "", true},
+        {"x.example", "", "x.example", "", false},
+        {"x.example", "/", "X.Example", "/", true},
+        {"X.example", "/", "X.example", "/", false},
+        {".x.example", "/", ".x.example", "/", true},
+        {"x.example", "/", ".x.example", "/", false},
+        {"x.example", "/b", "x.example", "/a/../b", true},
+        {"x.example", "/a/../b", "x.example", "/a/../b", false},
+        {"x.example", "/a", "x.example", "/a?query", true},
+        {"x.example", "/a", "x.example", "/a#fragment", true},
+        {"x.example", "/a%20b", "x.example", "/a b", true},
+        {"x.example", "/a b", "x.example", "/a b", false},
+        {"x.example", "/dir", "x.example:81", "/dir", true},
+        {"x.example", "/", "user:password@x.example", "/", true},
+        {"10.0.0.1", "/", "10.1", "/", true},
+        {"x", "/", "", "/x", true},
+        {"x y.example", "/", "x y.example", "/", false},
+    };
+    for (const auto& deletion : deletions) {
+        for (const bool secure : {false, true}) {
+            for (const bool wide : {false, true}) {
+                Put(&session, "a", "1", deletion.storedDomain, deletion.storedPath);
+                Put(&session, "A", "2", deletion.storedDomain, deletion.storedPath);
+                auto cookie = MakeCookie("a", "", deletion.domain, deletion.path);
+                cookie.secure = secure;
+                if (wide) {
+                    cookie.name = WideText("a");
+                    cookie.domain = WideText(deletion.domain);
+                    cookie.path = WideText(deletion.path);
+                }
+                DeleteCookie(&session, &cookie);
+                const auto left = AllCookies(&session);
+                Require(left.size == (deletion.removes ? 1u : 2u) && Chars(left[left.size - 1].name) == "A");
+                DeleteAll(&session);
+            }
+        }
+    }
+    Put(&session, "a", "1", "x.example", "/");
+    auto cookie = MakeCookie("a", "", "x.example", "/");
+    cookie.domain = String{};
+    DeleteCookie(&session, &cookie);
+    Require(AllCookies(&session).size == 1);
+    cookie = MakeCookie("a", "", "x.example", "/");
+    cookie.path = String{};
+    DeleteCookie(&session, &cookie);
+    Require(!AllCookies(&session).size);
 }
 
 void TestHeaderWidth() {
@@ -566,6 +635,7 @@ int main() {
     TestStoredForm();
     TestReplacement();
     TestDeletionByUrl();
+    TestDeletionByCookie();
     TestHeaderWidth();
     for (const auto sdk : {Sdk800, Sdk900}) TestHeaderOfLaterPrograms(sdk);
     TestSearch();
