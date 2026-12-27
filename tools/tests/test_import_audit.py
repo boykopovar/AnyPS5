@@ -3313,6 +3313,25 @@ class ImportAuditTests(unittest.TestCase):
         self.assertEqual(data["stops"], [{"registry": str(registry), "nid": None, "library": None, "name": None}])
         self.assertIn(f"  {registry}: none", out)
 
+    def test_current_stop_preserves_name_verification(self):
+        work = self.work
+        (work.libs / "libSceA.prx").write_bytes(exporting("AAAAAAAAAAA"))
+        registry, names, report = work.root / "game.json", work.root / "aerolib.csv", work.root / "audit.json"
+        names.write_text(f"{MESSAGE_NID} {MESSAGE_NAME}\nDDDDDDDDDDD wrongname\n", encoding="utf-8")
+        write_registry(registry, [("DDDDDDDDDDD", "libSceA.prx")])
+        code, _, err = work.run(registry, "--names", str(names), "--json", str(report))
+        self.assertEqual((code, err), (1, ""))
+        stop, = json.loads(report.read_text())["stops"]
+        self.assertEqual(stop["name"], "wrongname")
+        self.assertIs(stop["name_verified"], False)
+
+        write_registry(registry, [(MESSAGE_NID, "libSceA.prx")])
+        code, _, err = work.run(registry, "--names", str(names), "--json", str(report))
+        self.assertEqual((code, err), (1, ""))
+        stop, = json.loads(report.read_text())["stops"]
+        self.assertEqual(stop["name"], MESSAGE_NAME)
+        self.assertIs(stop["name_verified"], True)
+
     def test_duplicate_import_strength_is_order_independent(self):
         for strengths in ((False, True), (True, False), (False, False), (True, True)):
             with self.subTest(strengths=strengths):
