@@ -13,13 +13,6 @@ namespace {
 
 using WtfAbi::Vector;
 
-Image* Retained(Image* image) {
-    if (image) {
-        image->refCount.fetch_add(1, std::memory_order_relaxed);
-    }
-    return image;
-}
-
 template<typename T>
 void AssignVector(Vector<T>& to, const Vector<T>& from) {
     static_assert(std::is_trivially_copyable_v<T>);
@@ -39,6 +32,9 @@ void AssignIndicatorData(TData& to, const TData& from) {
     to.contentImageWithoutSelectionRectInRootViewCoordinates = from.contentImageWithoutSelectionRectInRootViewCoordinates;
     AssignVector(to.textRectsInBoundingRectCoordinates, from.textRectsInBoundingRectCoordinates);
     to.contentImageScaleFactor = from.contentImageScaleFactor;
+    Replace(to.contentImageWithHighlight, Retained(from.contentImageWithHighlight.ptr));
+    Replace(to.contentImageWithoutSelection, Retained(from.contentImageWithoutSelection.ptr));
+    Replace(to.contentImage, Retained(from.contentImage.ptr));
     _ZN7WebCore5ColoraSERKS0_(&to.estimatedBackgroundColor, from.estimatedBackgroundColor);
     to.presentationTransition = from.presentationTransition;
     to.options = from.options;
@@ -53,15 +49,13 @@ void ConstructIndicatorData(TData& to, const TData& from) {
         rects = std::remove_reference_t<decltype(rects)>(from.textRectsInBoundingRectCoordinates.capacity);
     }
     AssignIndicatorData(to, from);
-    to.contentImageWithHighlight.ptr = Retained(from.contentImageWithHighlight.ptr);
-    to.contentImageWithoutSelection.ptr = Retained(from.contentImageWithoutSelection.ptr);
-    to.contentImage.ptr = Retained(from.contentImage.ptr);
 }
 
 template<typename TData>
 void DestroyIndicatorData(TData& data) {
-    data.textRectsInBoundingRectCoordinates.clear();
     WebCore::Deref(data.estimatedBackgroundColor);
+    ReleaseImages(data);
+    data.textRectsInBoundingRectCoordinates.clear();
 }
 
 template<typename TOptional>

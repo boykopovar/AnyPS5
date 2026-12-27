@@ -5,6 +5,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceNKWebKit/src/DragImageBefore9.hpp"
+#include "prx/libSceNKWebKit/tests/CountedImage.hpp"
 #include "prx/libSceNKWebKit/tests/CutGuest.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
@@ -429,82 +430,114 @@ struct Tests {
         Destroy1(&nullPath);
     }
 
-    static void DtorThrowsForUnmodeledIndicatorImage() {
+    static void ReleasesImages() {
         for (auto destruct : {&Destroy1, &Destroy2}) {
-            DragImage image;
-            Construct2(&image);
-            Engage(image);
-            image.m_indicatorData.value.contentImage.ptr = reinterpret_cast<Image*>(1);
-            Require(ThrowsNotImplemented([&] { destruct(&image); }));
-            _ZN3WTF8fastFreeEPv(image.m_indicatorData.value.textRectsInBoundingRectCoordinates.buffer);
+            CountedImage highlight(1);
+            CountedImage withoutSelection(1);
+            CountedImage content(1);
+            for (auto move : {&Move1, &Move2}) {
+                DragImage source;
+                DragImage target;
+                Construct2(&source);
+                Engage(source);
+                FillIndicatorData(source.m_indicatorData.value);
+                HoldImages(source.m_indicatorData.value, highlight, withoutSelection, content);
+                move(&target, &source);
+                Require(HoldsImages(source.m_indicatorData.value, highlight.Get(), withoutSelection.Get(), content.Get()));
+                Require(HoldsImages(target.m_indicatorData.value, highlight.Get(), withoutSelection.Get(), content.Get()));
+                Require(highlight.References() == 2 && withoutSelection.References() == 2 && content.References() == 2);
+                destruct(&target);
+                Require(highlight.References() == 1 && withoutSelection.References() == 1 && content.References() == 1);
+                Require(HoldsImages(target.m_indicatorData.value, nullptr, nullptr, nullptr) && CountedImage::WereDestroyed({}));
+                Assign(&source, &source);
+                source.m_indicatorData.value.contentImageWithHighlight.ptr = nullptr;
+                source.m_indicatorData.value.contentImageWithoutSelection.ptr = nullptr;
+                source.m_indicatorData.value.contentImage.ptr = nullptr;
+                destruct(&source);
+            }
+            DragImage last;
+            Construct2(&last);
+            Engage(last);
+            HoldImages(last.m_indicatorData.value, highlight, withoutSelection, content);
+            destruct(&last);
+            Require(CountedImage::WereDestroyed({content.Get(), withoutSelection.Get(), highlight.Get()}));
         }
-        DragImage highlight;
-        Construct2(&highlight);
-        Engage(highlight);
-        highlight.m_indicatorData.value.contentImageWithHighlight.ptr = reinterpret_cast<Image*>(1);
-        Require(ThrowsNotImplemented([&] { Destroy2(&highlight); }));
-        _ZN3WTF8fastFreeEPv(highlight.m_indicatorData.value.textRectsInBoundingRectCoordinates.buffer);
-        DragImage withoutSelection;
-        Construct2(&withoutSelection);
-        Engage(withoutSelection);
-        withoutSelection.m_indicatorData.value.contentImageWithoutSelection.ptr = reinterpret_cast<Image*>(1);
-        Require(ThrowsNotImplemented([&] { Destroy2(&withoutSelection); }));
-        _ZN3WTF8fastFreeEPv(withoutSelection.m_indicatorData.value.textRectsInBoundingRectCoordinates.buffer);
     }
 
-    static void MoveConstructSharesImagesAndColor() {
+    static void AssignsImages() {
+        CountedImage old(1);
+        CountedImage kept(5);
+        CountedImage incoming(1);
+        DragImage target;
+        DragImage source;
+        DragImage empty;
+        for (DragImage* image : {&target, &source, &empty}) Construct2(image);
+        Engage(target);
+        Engage(source);
+        HoldImages(target.m_indicatorData.value, old, kept, kept);
+        source.m_indicatorData.value.contentImageWithoutSelection.ptr = incoming.Get();
+        source.m_indicatorData.value.contentImage.ptr = kept.Get();
+        Assign(&target, &source);
+        Require(HoldsImages(target.m_indicatorData.value, nullptr, incoming.Get(), kept.Get()) && HoldsImages(source.m_indicatorData.value, nullptr, incoming.Get(), kept.Get()));
+        Require(incoming.References() == 2 && kept.References() == 4);
+        Require(CountedImage::WereDestroyed({old.Get()}));
+        Assign(&source, &empty);
+        Require(!source.m_indicatorData.engaged && incoming.References() == 1 && kept.References() == 3);
+        Assign(&source, &target);
+        Require(HoldsImages(source.m_indicatorData.value, nullptr, incoming.Get(), kept.Get()) && incoming.References() == 2 && kept.References() == 4);
+        for (DragImage* image : {&target, &source, &empty}) Destroy2(image);
+        Require(kept.References() == 2 && CountedImage::WereDestroyed({incoming.Get()}));
+    }
+
+    static void RefusesUnreachableImages() {
+        GuestPages pages;
+        GuestPages readOnly;
+        readOnly.MakeReadOnly();
+        Image withoutTable{nullptr, 1};
+        alignas(Image) unsigned char misaligned[2 * sizeof(Image)]{};
+        CountedImage valid(2);
+        SurfaceFlag flag;
+        CairoSurface* const surface = TrackedSurface(flag);
+        for (void* const address : {reinterpret_cast<void*>(8), static_cast<void*>(misaligned + 4), static_cast<void*>(pages.LastBytes(8)), static_cast<void*>(readOnly.LastBytes(16)), static_cast<void*>(&withoutTable)}) {
+            auto* const broken = static_cast<Image*>(address);
+            for (auto member : {&TextIndicatorData::contentImageWithHighlight, &TextIndicatorData::contentImageWithoutSelection, &TextIndicatorData::contentImage}) {
+                DragImage image;
+                DragImage other;
+                Construct2(&image);
+                Construct2(&other);
+                image.m_dragImageRef.ptr = surface;
+                Engage(image);
+                HoldImages(image.m_indicatorData.value, valid, valid, valid);
+                (image.m_indicatorData.value.*member).ptr = broken;
+                for (auto destruct : {&Destroy1, &Destroy2}) Require(ThrowsNotImplemented([&] { destruct(&image); }));
+                Require(ThrowsNotImplemented([&] { Assign(&image, &other); }) && ThrowsNotImplemented([&] { Assign(&other, &image); }));
+                for (auto move : {&Move1, &Move2}) Require(IsGuestFault([&] { move(&other, &image); }));
+                Require(image.m_dragImageRef.ptr == surface && image.m_indicatorData.engaged && (image.m_indicatorData.value.*member).ptr == broken);
+                Require(!other.m_dragImageRef.ptr && !other.m_indicatorData.engaged && valid.References() == 2 && flag.destroyed == 0);
+            }
+        }
+        cairo_surface_destroy(surface);
+        Require(flag.destroyed == 1 && CountedImage::WereDestroyed({}));
+    }
+
+    static void MoveConstructSharesColor() {
         StoredColor components{1, {0.25f, 0.5f, 0.75f, 1.0f}, 0};
-        Image highlight{nullptr, 1};
-        Image withoutSelection{nullptr, 4};
-        Image content{nullptr, 7};
         const std::uint64_t color = TForm::OutOfLine | reinterpret_cast<std::uintptr_t>(&components);
-        std::uint32_t copies = 0;
         for (auto moveConstruct : {&Move1, &Move2}) {
             DragImage source;
+            DragImage target;
             Construct2(&source);
             Engage(source);
-            TextIndicatorData& data = source.m_indicatorData.value;
-            FillIndicatorData(data);
-            data.contentImageWithHighlight.ptr = &highlight;
-            data.contentImageWithoutSelection.ptr = &withoutSelection;
-            data.contentImage.ptr = &content;
-            data.estimatedBackgroundColor.m_colorAndFlags = color;
-            alignas(DragImage) unsigned char storage[sizeof(DragImage)];
-            ConstructDefaultStorage(storage);
-            auto* target = reinterpret_cast<DragImage*>(storage);
-            moveConstruct(target, &source);
-            copies += 1;
-            Require(highlight.refCount == 1 + copies && withoutSelection.refCount == 4 + copies && content.refCount == 7 + copies);
-            Require(components.refCount == 1 + copies);
-            for (DragImage* image : {target, &source}) {
-                TextIndicatorData& held = image->m_indicatorData.value;
-                Require(image->m_indicatorData.engaged && held.contentImageWithHighlight.ptr == &highlight);
-                Require(held.contentImageWithoutSelection.ptr == &withoutSelection && held.contentImage.ptr == &content);
-                Require(held.estimatedBackgroundColor.m_colorAndFlags == color);
-                held.contentImageWithHighlight.ptr = held.contentImageWithoutSelection.ptr = held.contentImage.ptr = nullptr;
-                held.estimatedBackgroundColor.m_colorAndFlags = TForm::InvalidColor;
+            source.m_indicatorData.value.estimatedBackgroundColor.m_colorAndFlags = color;
+            const std::uint32_t before = components.refCount;
+            moveConstruct(&target, &source);
+            Require(components.refCount == before + 1);
+            for (DragImage* image : {&target, &source}) {
+                Require(image->m_indicatorData.engaged && image->m_indicatorData.value.estimatedBackgroundColor.m_colorAndFlags == color);
+                image->m_indicatorData.value.estimatedBackgroundColor.m_colorAndFlags = TForm::InvalidColor;
                 Destroy2(image);
             }
         }
-    }
-
-    static void MoveAssignThrowsForUnmodeledSourceImage() {
-        SurfaceFlag flag;
-        CairoSurface* const surface = TrackedSurface(flag);
-        DragImage source;
-        Construct2(&source);
-        source.m_dragImageRef.ptr = surface;
-        Engage(source);
-        FillIndicatorData(source.m_indicatorData.value);
-        source.m_indicatorData.value.contentImage.ptr = reinterpret_cast<Image*>(1);
-        DragImage target;
-        Construct2(&target);
-        Require(ThrowsNotImplemented([&] { Assign(&target, &source); }));
-        Require(!target.m_indicatorData.engaged && !target.m_dragImageRef.ptr && source.m_dragImageRef.ptr == surface);
-        source.m_indicatorData.value.contentImage.ptr = nullptr;
-        Destroy2(&source);
-        Destroy2(&target);
-        Require(flag.destroyed == 1);
     }
 
     static void MoveAssignReplacesVisiblePath() {
@@ -718,9 +751,10 @@ struct Tests {
         ReleasesOutOfLineColor();
         CopiesVisiblePath();
         DestructsFullyPopulatedReproducibleState();
-        DtorThrowsForUnmodeledIndicatorImage();
-        MoveConstructSharesImagesAndColor();
-        MoveAssignThrowsForUnmodeledSourceImage();
+        ReleasesImages();
+        AssignsImages();
+        RefusesUnreachableImages();
+        MoveConstructSharesColor();
         MoveAssignReplacesVisiblePath();
         SelfMoveAssignKeepsPopulatedState();
         MoveAssignThrowsAtomically();

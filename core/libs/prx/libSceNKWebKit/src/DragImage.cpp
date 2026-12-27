@@ -35,8 +35,7 @@ DragImage& Source(DragImage* other, const char* operation) {
 
 template<typename TData>
 bool IndicatorDataDestructible(const TData& data) {
-    return !data.contentImageWithHighlight.ptr && !data.contentImageWithoutSelection.ptr && !data.contentImage.ptr
-        && WebCore::IsReleasable(data.estimatedBackgroundColor);
+    return HoldsReleasableImages(data) && WebCore::IsReleasable(data.estimatedBackgroundColor);
 }
 
 void RequireComparable(const WebCore::Color& target, const WebCore::Color& source, const char* function) {
@@ -65,9 +64,9 @@ void AdoptIndicatorData(TextIndicatorData& to, TextIndicatorData& from) {
     to.textRectsInBoundingRectCoordinates.capacity = std::exchange(from.textRectsInBoundingRectCoordinates.capacity, 0);
     to.textRectsInBoundingRectCoordinates.size = std::exchange(from.textRectsInBoundingRectCoordinates.size, 0);
     to.contentImageScaleFactor = from.contentImageScaleFactor;
-    to.contentImageWithHighlight.ptr = std::exchange(from.contentImageWithHighlight.ptr, nullptr);
-    to.contentImageWithoutSelection.ptr = std::exchange(from.contentImageWithoutSelection.ptr, nullptr);
-    to.contentImage.ptr = std::exchange(from.contentImage.ptr, nullptr);
+    Replace(to.contentImageWithHighlight, std::exchange(from.contentImageWithHighlight.ptr, nullptr));
+    Replace(to.contentImageWithoutSelection, std::exchange(from.contentImageWithoutSelection.ptr, nullptr));
+    Replace(to.contentImage, std::exchange(from.contentImage.ptr, nullptr));
     _ZN7WebCore5ColoraSEOS0_(&to.estimatedBackgroundColor, std::move(from.estimatedBackgroundColor));
     to.presentationTransition = from.presentationTransition;
     to.options = from.options;
@@ -79,8 +78,9 @@ void AssignIndicatorData(TextIndicatorData& to, TextIndicatorData& from) {
 }
 
 void DestroyIndicatorData(TextIndicatorData& data) {
-    data.textRectsInBoundingRectCoordinates.clear();
     WebCore::Deref(data.estimatedBackgroundColor);
+    ReleaseImages(data);
+    data.textRectsInBoundingRectCoordinates.clear();
 }
 
 void ConstructOptionalIndicator(Optional<TextIndicatorData>& to, Optional<TextIndicatorData>& from) {
@@ -165,7 +165,7 @@ void MoveConstruct(DragImage* self, DragImage* other, const char* function) {
             MoveInto(to, from);
         } else {
             const auto& indicator = from.m_indicatorData;
-            if (indicator.engaged && !WebCore::IsReleasable(indicator.value.estimatedBackgroundColor)) GuestFault_nid_no_patch(function);
+            if (indicator.engaged && !IndicatorDataDestructible(indicator.value)) GuestFault_nid_no_patch(function);
             ConstructDragImage(to, from);
         }
     });

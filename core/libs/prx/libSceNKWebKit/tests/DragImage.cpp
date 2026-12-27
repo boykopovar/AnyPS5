@@ -1,6 +1,7 @@
 #include "prx/libcairo/include/Surface.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/CountedImage.hpp"
 #include "prx/libSceNKWebKit/tests/HeapUse.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
@@ -327,30 +328,73 @@ static void DestructsFullyPopulatedReproducibleState() {
     _ZN7WebCore9DragImageD1Ev(&nullPath);
 }
 
-static void DtorThrowsForUnmodeledIndicatorImage() {
+static void ReleasesImages() {
     for (auto destruct : {&_ZN7WebCore9DragImageD1Ev, &_ZN7WebCore9DragImageD2Ev}) {
-        DragImage image;
-        Construct(&image);
-        image.m_indicatorData.engaged = true;
-        image.m_indicatorData.value.contentImage.ptr = reinterpret_cast<Image*>(1);
-        Require(ThrowsNotImplemented([&] { destruct(&image); }));
-        _ZN3WTF8fastFreeEPv(image.m_indicatorData.value.textRectsInBoundingRectCoordinates.buffer);
+        for (auto move : {&_ZN7WebCore9DragImageC1EOS0_, &_ZN7WebCore9DragImageC2EOS0_}) {
+            CountedImage highlight(1);
+            CountedImage withoutSelection(3);
+            CountedImage content(1);
+            DragImage source;
+            DragImage target;
+            Construct(&source);
+            source.m_indicatorData.engaged = true;
+            FillIndicatorData(source.m_indicatorData.value);
+            HoldImages(source.m_indicatorData.value, highlight, withoutSelection, content);
+            move(&target, &source);
+            Require(source.m_indicatorData.engaged && HoldsImages(source.m_indicatorData.value, nullptr, nullptr, nullptr));
+            Require(HoldsImages(target.m_indicatorData.value, highlight.Get(), withoutSelection.Get(), content.Get()));
+            Require(highlight.References() == 1 && withoutSelection.References() == 3 && content.References() == 1);
+            destruct(&source);
+            Require(withoutSelection.References() == 3 && CountedImage::WereDestroyed({}));
+            destruct(&target);
+            Require(HoldsImages(target.m_indicatorData.value, nullptr, nullptr, nullptr) && withoutSelection.References() == 2);
+            Require(CountedImage::WereDestroyed({content.Get(), highlight.Get()}));
+        }
     }
-    DragImage highlight;
-    Construct(&highlight);
-    highlight.m_indicatorData.engaged = true;
-    highlight.m_indicatorData.value.contentImageWithHighlight.ptr = reinterpret_cast<Image*>(1);
-    Require(ThrowsNotImplemented([&] { _ZN7WebCore9DragImageD2Ev(&highlight); }));
-    _ZN3WTF8fastFreeEPv(highlight.m_indicatorData.value.textRectsInBoundingRectCoordinates.buffer);
-    DragImage withoutSelection;
-    Construct(&withoutSelection);
-    withoutSelection.m_indicatorData.engaged = true;
-    withoutSelection.m_indicatorData.value.contentImageWithoutSelection.ptr = reinterpret_cast<Image*>(1);
-    Require(ThrowsNotImplemented([&] { _ZN7WebCore9DragImageD2Ev(&withoutSelection); }));
-    _ZN3WTF8fastFreeEPv(withoutSelection.m_indicatorData.value.textRectsInBoundingRectCoordinates.buffer);
 }
 
-static void MoveConstructAdoptsUnmodeledIndicatorImage() {
+static void AssignsImages() {
+    CountedImage old(1);
+    CountedImage kept(5);
+    CountedImage incoming(1);
+    DragImage target;
+    DragImage source;
+    DragImage empty;
+    for (DragImage* image : {&target, &source, &empty}) Construct(image);
+    target.m_indicatorData.engaged = true;
+    source.m_indicatorData.engaged = true;
+    HoldImages(target.m_indicatorData.value, old, kept, kept);
+    source.m_indicatorData.value.contentImageWithoutSelection.ptr = incoming.Get();
+    source.m_indicatorData.value.contentImage.ptr = kept.Get();
+    _ZN7WebCore9DragImageaSEOS0_(&target, &source);
+    Require(HoldsImages(target.m_indicatorData.value, nullptr, incoming.Get(), kept.Get()) && HoldsImages(source.m_indicatorData.value, nullptr, nullptr, nullptr));
+    Require(incoming.References() == 1 && kept.References() == 3 && CountedImage::WereDestroyed({old.Get()}));
+    _ZN7WebCore9DragImageaSEOS0_(&target, &empty);
+    Require(!target.m_indicatorData.engaged && kept.References() == 2 && CountedImage::WereDestroyed({incoming.Get()}));
+    for (DragImage* image : {&target, &source, &empty}) _ZN7WebCore9DragImageD2Ev(image);
+    Require(kept.References() == 2 && CountedImage::WereDestroyed({}));
+}
+
+static void RefusesUnreachableImages() {
+    Image withoutTable{nullptr, 1};
+    CountedImage valid(2);
+    for (Image* const broken : {reinterpret_cast<Image*>(1), reinterpret_cast<Image*>(8), &withoutTable}) {
+        for (auto member : {&TextIndicatorData::contentImageWithHighlight, &TextIndicatorData::contentImageWithoutSelection, &TextIndicatorData::contentImage}) {
+            DragImage image;
+            DragImage other;
+            Construct(&image);
+            Construct(&other);
+            image.m_indicatorData.engaged = true;
+            HoldImages(image.m_indicatorData.value, valid, valid, valid);
+            (image.m_indicatorData.value.*member).ptr = broken;
+            for (auto destruct : {&_ZN7WebCore9DragImageD1Ev, &_ZN7WebCore9DragImageD2Ev}) Require(ThrowsNotImplemented([&] { destruct(&image); }));
+            Require(ThrowsNotImplemented([&] { _ZN7WebCore9DragImageaSEOS0_(&image, &other); }));
+            Require(image.m_indicatorData.engaged && (image.m_indicatorData.value.*member).ptr == broken && valid.References() == 2);
+        }
+    }
+}
+
+static void MoveConstructAdoptsUnreachableImage() {
     DragImage source;
     Construct(&source);
     source.m_indicatorData.engaged = true;
@@ -689,8 +733,10 @@ int main() {
     ThrowsForOutOfLineColor();
     MovesVisiblePath();
     DestructsFullyPopulatedReproducibleState();
-    DtorThrowsForUnmodeledIndicatorImage();
-    MoveConstructAdoptsUnmodeledIndicatorImage();
+    ReleasesImages();
+    AssignsImages();
+    RefusesUnreachableImages();
+    MoveConstructAdoptsUnreachableImage();
     DtorThrowsForUnmodeledPathImpl();
     MoveAssignThrowsForUnmodeledPathImpl();
     MoveAssignReplacesVisiblePathIndex();

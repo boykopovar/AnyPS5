@@ -25,13 +25,13 @@ void StoreGuest(T* destination, const T& value, const char* function) {
     if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(T))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 }
 
+inline bool IsWritableGuest(void* pointer, std::size_t size) {
+    const GuestArena::HostWrite guard(pointer, size);
+    return guard.Open() && GuestWritable_nid_no_patch(pointer, size);
+}
+
 inline void RequireWritableGuest(void* pointer, std::size_t size, const char* function) {
-    bool isWritable = false;
-    {
-        const GuestArena::HostWrite guard(pointer, size);
-        isWritable = guard.Open() && GuestWritable_nid_no_patch(pointer, size);
-    }
-    if (!isWritable) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if (!IsWritableGuest(pointer, size)) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 }
 
 inline void RequireReadableGuest(const void* pointer, std::size_t size, const char* function) {

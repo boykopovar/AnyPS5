@@ -1,22 +1,15 @@
 #pragma once
 
 #include "prx/libSceNKWebKit/src/DragImageAbi.hpp"
+#include "prx/libSceNKWebKit/src/IndicatorImage.hpp"
 #include "prx/libSceNKWebKit/src/PathAbi.hpp"
 #include "prx/libSceNKWebKit/src/ProgramFloatTypes.hpp"
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
 namespace NKWebKit::WebCoreAbi {
-
-struct Image {
-    const void* vtable;
-    std::atomic<std::uint32_t> refCount;
-};
-
-static_assert(offsetof(Image, refCount) == 8);
 
 struct TextIndicatorData613 {
     WebCore::FloatRect613 selectionRectInRootViewCoordinates;
