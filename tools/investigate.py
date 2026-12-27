@@ -218,13 +218,23 @@ def main():
         parser.error("maximum 32 runs")
     try:
         output = report_matrix(args.run, args.baseline)
-        if args.plan:
-            output["plan"] = regression_plan(output)
-        write_stdout(json.dumps(output, indent=2) + "\n")
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, EOFError,
             OverflowError, zlib.error, subprocess.SubprocessError):
         parser.error("invalid, mismatched or unreadable inputs, or no comparable local revision range")
+    status = 0
+    if args.plan:
+        try:
+            output["plan"] = regression_plan(output)
+        except ValueError as error:
+            output["plan"] = dict(available=False, reason=str(error))
+            status = 2
+        except (OSError, TypeError, KeyError, AttributeError, RecursionError, EOFError,
+                OverflowError, subprocess.SubprocessError):
+            output["plan"] = dict(available=False, reason="local revision range unavailable")
+            status = 2
+    write_stdout(json.dumps(output, indent=2) + "\n")
+    return status
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
