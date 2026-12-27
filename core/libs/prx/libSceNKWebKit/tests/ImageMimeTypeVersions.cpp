@@ -13,19 +13,20 @@ struct Program {
     std::uint32_t sdkVersion;
     bool hasWebP;
     bool acceptsAliases;
+    bool isWebKit616;
 };
 
 constexpr Program programs[] = {
-    {0x03000000, false, true},
-    {0x04510000, false, true},
-    {0x04ffffff, false, true},
-    {0x05000000, true, true},
-    {0x05500000, true, true},
-    {0x06000000, true, false},
-    {0x08600000, true, false},
-    {0, true, false},
-    {0x09000000, true, true},
-    {0x12000000, true, true},
+    {0x03000000, false, true, false},
+    {0x04510000, false, true, false},
+    {0x04ffffff, false, true, false},
+    {0x05000000, true, true, false},
+    {0x05500000, true, true, false},
+    {0x06000000, true, false, false},
+    {0x08600000, true, false, false},
+    {0, true, false, false},
+    {0x09000000, true, true, true},
+    {0x12000000, true, true, true},
 };
 
 constexpr const char* aliases[] = {
@@ -74,6 +75,15 @@ void TestWebPExtension(const Program& program) {
     ExpectText(program, _ZN7WebCore16MIMETypeRegistry15mimeTypeForPathERKN3WTF6StringE(MakeString("a/b.webp")), program.hasWebP ? "image/webp" : "application/octet-stream", "mimeTypeForPath", "a/b.webp");
 }
 
+void TestTextTypes(const Program& program) {
+    for (const char* type : {"text/json", "TEXT/Json"})
+        Expect(_ZN7WebCore16MIMETypeRegistry23isSupportedJSONMIMETypeERKN3WTF6StringE(MakeString(type)) == program.isWebKit616, program, "isSupportedJSONMIMEType", type);
+    for (const char* type : {"text/xsl", "Text/XSL"})
+        Expect(_ZN7WebCore16MIMETypeRegistry13isXMLMIMETypeERKN3WTF6StringE(MakeString(type)) != program.isWebKit616, program, "isXMLMIMEType", type);
+    Expect(_ZN7WebCore16MIMETypeRegistry14isTextMIMETypeERKN3WTF6StringE(MakeString("text/json")), program, "isTextMIMEType", "text/json");
+    Expect(!_ZN7WebCore16MIMETypeRegistry14isTextMIMETypeERKN3WTF6StringE(MakeString("text/xsl")), program, "isTextMIMEType", "text/xsl");
+}
+
 }  // namespace
 
 int main() {
@@ -84,6 +94,7 @@ int main() {
         for (const char* type : commonTypes) ExpectType(program, type, true);
         for (const char* type : otherTypes) ExpectImage(program, type, false);
         TestWebPExtension(program);
+        TestTextTypes(program);
     }
     return failures != 0;
 }

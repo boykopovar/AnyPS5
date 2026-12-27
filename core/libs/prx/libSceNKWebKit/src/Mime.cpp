@@ -406,9 +406,8 @@ bool IsUnsupportedTextMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
 
 bool IsSupportedJSONMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     if (!impl || impl->length == 0) return false;
-    if (EqualLettersIgnoringASCIICase(impl, "application/json") || EqualLettersIgnoringASCIICase(impl, "text/json")) {
-        return true;
-    }
+    if (EqualLettersIgnoringASCIICase(impl, "application/json")) return true;
+    if (EqualLettersIgnoringASCIICase(impl, "text/json")) return NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616;
     if (EndsWithIgnoringASCIICase(impl, "+json") && impl->length >= 8) {
         int slashPos = -1;
         for (unsigned i = 0; i < impl->length; ++i) {
@@ -429,6 +428,7 @@ bool IsXMLMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     if (EqualLettersIgnoringASCIICase(impl, "text/xml") || EqualLettersIgnoringASCIICase(impl, "application/xml")) {
         return true;
     }
+    if (EqualLettersIgnoringASCIICase(impl, "text/xsl")) return NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V616;
     if (!EndsWithIgnoringASCIICase(impl, "+xml")) {
         return false;
     }
