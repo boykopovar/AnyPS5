@@ -1060,6 +1060,8 @@ def report(argv):
     parser.add_argument("--prefix", action="append", default=None,
                         help="name prefix to scan (default: %s); repeatable" % ", ".join(PREFIXES))
     args = parser.parse_args(argv)
+    if args.table and args.header:
+        parser.error("--header cannot be combined with --table")
     roots = args.root if args.root else ROOTS
     prefixes = tuple(args.prefix) if args.prefix else PREFIXES
     for root in roots:
@@ -1071,10 +1073,13 @@ def report(argv):
     except ValueError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
-    if args.header:
-        return check_header(found, args.header, prefixes, sys.stdout)
+    results = []
     if args.check:
-        return check(found, args.doc, prefixes, sys.stdout)
+        results.append(check(found, args.doc, prefixes, sys.stdout))
+    if args.header:
+        results.append(check_header(found, args.header, prefixes, sys.stdout))
+    if results:
+        return max(results)
     if args.table:
         table(found, sys.stdout)
         return 0
