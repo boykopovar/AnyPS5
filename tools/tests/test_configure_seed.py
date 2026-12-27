@@ -400,6 +400,35 @@ class ConfigureSeedTests(ConfigureSeedProject):
                         "--include", "no_match_*"], check=True, capture_output=True)
         self.assertEqual(seed.read_text(encoding="utf-8"), "")
 
+    def test_prototype_definition_checks_are_seeded(self):
+        source = self.root / "prototype-source"
+        source.mkdir()
+        (source / "CMakeLists.txt").write_text(
+            'cmake_minimum_required(VERSION 3.20)\nproject(prototype_check C)\n'
+            'include(CheckPrototypeDefinition)\n'
+            'check_prototype_definition(puts "int puts(const char *s)" "0" "stdio.h" MINI_PUTS_MATCHES)\n'
+            'check_prototype_definition(puts "int puts(char *s)" "0" "stdio.h" MINI_PUTS_DIFFERS)\n'
+            'set(MINI_STRING_CONTROL "1" CACHE STRING "Not a check result")\n', encoding="utf-8")
+
+        def configure(name, *extra):
+            return subprocess.run(["cmake", *extra, "-S", str(source), "-B", str(self.root / name), "-G", "Ninja",
+                                   f"-DCMAKE_C_COMPILER={self.compiler}"],
+                                  check=True, capture_output=True, text=True).stdout
+
+        fresh = configure("prototype-fresh")
+        self.assertIn("Checking prototype puts for MINI_PUTS_MATCHES", fresh)
+        self.assertIn("Checking prototype puts for MINI_PUTS_DIFFERS", fresh)
+        cache = self.root / "prototype-fresh" / "CMakeCache.txt"
+        found = configure_seed.checks(cache)
+        self.assertEqual(found["MINI_PUTS_MATCHES"], ("1", "Have correct prototype for puts"))
+        self.assertEqual(found["MINI_PUTS_DIFFERS"], ("0", "Have correct prototype for puts"))
+        self.assertNotIn("MINI_STRING_CONTROL", found)
+
+        seeded = self.seed(cache, "prototype.cmake")
+        output = configure("prototype-seeded", "-C", str(seeded))
+        self.assertNotIn("Checking prototype puts for", output)
+        self.assertEqual(configure_seed.checks(self.root / "prototype-seeded" / "CMakeCache.txt"), found)
+
 
 class ConfigureSeedCheckNameRoundTripTests(ConfigureSeedProject):
     def test_check_names_with_leading_slashes_round_trip_through_cmake(self):

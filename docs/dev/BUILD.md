@@ -317,6 +317,8 @@ With `ANYPS5_USE_SYSTEM_DEPS=ON` those libraries come from the system (on Debian
 
 `tools/configure_seed.py` writes the configure check results of a configured tree's `CMakeCache.txt` as an initial cache file for `cmake -C`. `--include` and `--exclude` take case-sensitive glob patterns on the check names. Repeat either flag to supply several patterns. An exclusion wins even if an inclusion matches. Quote the patterns to keep the shell from expanding them. `--stdout` prints the seed instead of writing a file. `tools/check_configure_seed.py` checks an unfiltered seed against its cache without writing anything. It compares the generated text byte for byte, so an edited seed or one generated with filters can be reported as stale. The exit status is 0 for a match, 1 for a missing or stale seed, and 2 for an input error.
 
+Prototype checks made with CMake's `CheckPrototypeDefinition` module are included when their `CMakeCache.txt` entries have the help text `Have correct prototype for ...`. Seeds preserve these results, and `tools/compare_configure_checks.py` reports changes to them. Other cache entry types, including `STRING` controls, are not treated as check results.
+
 ## Profile-guided driver build
 
 The AGC driver's hot paths (the queue worker, the draw finisher and the draw committer) gain from a profile-guided build. Use a separate build directory:
