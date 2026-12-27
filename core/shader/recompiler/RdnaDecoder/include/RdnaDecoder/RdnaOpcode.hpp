@@ -1174,6 +1174,11 @@ enum class RdnaOpcode : std::uint16_t {
 [[nodiscard]] bool IsVectorAluOpcode(RdnaOpcode opcode);
 [[nodiscard]] bool IsBranchOpcode(RdnaOpcode opcode);
 [[nodiscard]] bool IsScalarMemoryOpcode(RdnaOpcode opcode);
+[[nodiscard]] bool IsScalarMemoryStoreOpcode(RdnaOpcode opcode);
+[[nodiscard]] bool IsScalarMemoryAtomicOpcode(RdnaOpcode opcode);
+[[nodiscard]] bool IsScalarBufferMemoryOpcode(RdnaOpcode opcode);
+[[nodiscard]] std::uint32_t ScalarMemoryAtomicReturnDwords(RdnaOpcode opcode);
+[[nodiscard]] std::uint32_t ScalarMemoryDataDwords(RdnaOpcode opcode);
 [[nodiscard]] bool IsBufferMemoryOpcode(RdnaOpcode opcode);
 [[nodiscard]] bool IsImageOpcode(RdnaOpcode opcode);
 [[nodiscard]] bool IsExportOpcode(RdnaOpcode opcode);
