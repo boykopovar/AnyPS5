@@ -315,8 +315,11 @@ def main(argv=None):
             raise ValueError("param.json must be an object")
         title = metadata.get("titleId")
         version = metadata.get("contentVersion")
-        if not isinstance(title, str) or not title or not isinstance(version, str) or not version:
-            raise ValueError("param.json needs nonempty titleId and contentVersion")
+        try:
+            title = single_line(title, "titleId")
+            version = single_line(version, "contentVersion")
+        except ValueError as error:
+            raise ValueError(f"{args.param_json}: {error}") from error
         invalid = [str(path) for path in (args.input, args.relinker) if not path.is_file()]
         if invalid:
             raise ValueError("input and relinker must be files: " + ", ".join(invalid))

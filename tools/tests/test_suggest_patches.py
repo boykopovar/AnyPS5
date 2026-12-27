@@ -328,6 +328,23 @@ class PatchAdvisorTests(unittest.TestCase):
                 run.assert_not_called()
 
     @patch.object(suggest_patches.subprocess, "run")
+    def test_blank_or_multiline_title_metadata_is_rejected_before_catalog_lookup(self, run):
+        invalid = (
+            ({"titleId": "   ", "contentVersion": "01.000.000"}, "titleId must be nonempty single-line text"),
+            ({"titleId": "TEST00001", "contentVersion": "01.000.000\n"},
+             "contentVersion must be nonempty single-line text"),
+        )
+        for metadata, message in invalid:
+            with self.subTest(metadata=metadata):
+                self.param.write_text(json.dumps(metadata), encoding="utf-8")
+                errors = io.StringIO()
+                with patch.object(suggest_patches, "load_catalog", side_effect=AssertionError("catalog lookup ran")), \
+                        contextlib.redirect_stderr(errors):
+                    self.assertEqual(self.advise(), 2)
+                self.assertEqual(errors.getvalue(), f"Patch advisor: {self.param}: {message}\n")
+        run.assert_not_called()
+
+    @patch.object(suggest_patches.subprocess, "run")
     def test_byte_order_mark_is_accepted_in_param_json(self, run):
         run.return_value = subprocess.CompletedProcess([], 0, VERIFIED, "")
         self.param.write_text('{"titleId": "TEST00001", "contentVersion": "01.000.000"}', encoding="utf-8-sig")
@@ -693,6 +710,14 @@ class PatchAdvisorTests(unittest.TestCase):
         with contextlib.redirect_stdout(output):
             self.assertEqual(self.advise(), 1)
         self.assertIn("no catalog entry for TEST00001 01.000.000", output.getvalue())
+        run.assert_not_called()
+
+    @patch.object(suggest_patches.subprocess, "run")
+    def test_valid_title_metadata_is_not_trimmed_before_exact_lookup(self, run):
+        self.param.write_text(json.dumps({"titleId": " TEST00001 ", "contentVersion": "01.000.000"}))
+        with patch.object(suggest_patches, "load_catalog", wraps=suggest_patches.load_catalog) as load:
+            self.assertEqual(self.advise(), 1)
+        load.assert_called_once_with(self.catalog, " TEST00001 ", "01.000.000")
         run.assert_not_called()
 
     @patch.object(suggest_patches.subprocess, "run")
