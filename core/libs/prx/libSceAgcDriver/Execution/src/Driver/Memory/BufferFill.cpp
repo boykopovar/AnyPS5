@@ -409,7 +409,13 @@ void Driver::storeBufferFill(std::uint32_t queueId, std::uint64_t base, std::siz
     phase(FillClassify);
 
     static const bool traceKeys = std::getenv("APS5_TRACE_DCC_KEYS") != nullptr;
-    if (traceKeys && coverage.cover == Graphics::StorageTexture::FillCover::Keys) std::fprintf(stderr, "[dcc-keys] title fills keys 0x%llx+0x%zx with %08x %08x %08x %08x (queue 0x%x)\n", static_cast<unsigned long long>(base), bytes, pattern[0], pattern[1], pattern[2], pattern[3], queueId);
+    if (traceKeys) {
+        char writer[80];
+        if (pattern[0] == pattern[1] && pattern[1] == pattern[2] && pattern[2] == pattern[3]) std::snprintf(writer, sizeof(writer), "fill 0x%08x", pattern[0]);
+        else std::snprintf(writer, sizeof(writer), "fill 0x%08x,%08x,%08x,%08x", pattern[0], pattern[1], pattern[2], pattern[3]);
+        const std::pair<std::uint64_t, std::uint64_t> range{base, base + bytes};
+        Graphics::StorageTexture::TraceDccKeyWriters(writer, std::span(&range, 1));
+    }
     const bool uniformKeysFill = coverage.cover == Graphics::StorageTexture::FillCover::Keys && IsByteFill(pattern);
     if (uniformKeysFill) {
         Graphics::StorageTexture::NoteKeysFill(base, bytes, static_cast<std::uint8_t>(pattern[0]));
@@ -421,6 +427,18 @@ void Driver::storeBufferFill(std::uint32_t queueId, std::uint64_t base, std::siz
     if (uniform && !absorbable) static_cast<void>(Graphics::DiscardFilledDepthPlanes(base, bytes, pattern[0]));
     const auto discarded = fillClearEnabled() ? Graphics::StorageTexture::DiscardPendingInside(base, bytes) : 0u;
     phase(FillDiscard);
+    const auto fillOnCpu = [&](std::uint64_t address, std::size_t size) {
+        localDevice->WaitIdle();
+        static thread_local std::vector<std::byte>* blockSlot = nullptr;
+        auto& block = ShaderRecompiler::ThreadOwned(blockSlot);
+        const auto chunk = std::min<std::size_t>(size, 1u << 20u);
+        block.resize(chunk);
+        for (std::size_t at = 0; at < chunk; at += 16) std::memcpy(block.data() + at, pattern.data(), 16);
+        for (std::size_t done = 0; done < size; done += chunk) {
+            const auto piece = std::min<std::size_t>(chunk, size - done);
+            GuestMemory::Write(address + done, std::span<const std::byte>(block).first(piece), 16, [&] { FrameRecorder::NoteGpuFill(address + done, piece, pattern); });
+        }
+    };
     const char* refusal = nullptr;
     bool cleared = false;
     if (coverage.image != nullptr) {
@@ -431,7 +449,10 @@ void Driver::storeBufferFill(std::uint32_t queueId, std::uint64_t base, std::siz
         } else {
 
             Graphics::StorageTexture::FlushPending(base, bytes, coverage.image.get(), "buffer fill", Graphics::PublishScope::PartialUnits);
-            cleared = coverage.image->FillClear(pattern, coverage.layer, refusal);
+            cleared = coverage.image->FillClear(pattern, coverage.layer, refusal, false, [&](std::uint64_t address, std::size_t size) {
+                if (localDevice->FillBuffer(address, size, pattern)) FrameRecorder::NoteGpuFill(address, size, pattern);
+                else fillOnCpu(address, size);
+            });
         }
     }
     phase(FillClearPhase);
@@ -460,17 +481,7 @@ void Driver::storeBufferFill(std::uint32_t queueId, std::uint64_t base, std::siz
     }
     if (!stored) {
         ++cpuFills;
-
-        localDevice->WaitIdle();
-        static thread_local std::vector<std::byte>* blockSlot = nullptr;
-        auto& block = ShaderRecompiler::ThreadOwned(blockSlot);
-        const auto chunk = std::min<std::size_t>(bytes, 1u << 20u);
-        block.resize(chunk);
-        for (std::size_t at = 0; at < chunk; at += 16) std::memcpy(block.data() + at, pattern.data(), 16);
-        for (std::size_t done = 0; done < bytes; done += chunk) {
-            const auto piece = std::min<std::size_t>(chunk, bytes - done);
-            GuestMemory::Write(base + done, std::span<const std::byte>(block).first(piece), 16, [&] { FrameRecorder::NoteGpuFill(base + done, piece, pattern); });
-        }
+        fillOnCpu(base, bytes);
         phase(FillCpu);
     } else {
         FrameRecorder::NoteGpuFill(base, bytes, pattern);

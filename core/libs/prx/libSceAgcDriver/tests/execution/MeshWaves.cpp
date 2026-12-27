@@ -27,9 +27,10 @@ constexpr std::uint32_t Threads = 256;
 constexpr std::uint32_t WaveSize = 64;
 constexpr std::uint32_t Waves = Threads / WaveSize;
 constexpr std::uint32_t NarrowWaveSize = 32;
+constexpr std::uint32_t NarrowThreads = 128;
 constexpr std::uint32_t GeometryWave32 = 1u << 22u;
-constexpr std::uint32_t GroupVertices = 192;
-constexpr std::uint32_t GroupPrimitives = 64;
+constexpr std::uint32_t GroupPrimitives = Threads / 4u;
+constexpr std::uint32_t GroupVertices = 3u * GroupPrimitives;
 constexpr std::uint32_t Width = 64;
 constexpr std::uint32_t Height = 64;
 
@@ -93,14 +94,16 @@ void Write(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::uint
     commands.insert(commands.end(), {0xc0010000u | (opcode << 8u), offset, value});
 }
 
-void Draw(const std::uint32_t* code, std::uint32_t waveSize = WaveSize) {
+void Draw(const std::uint32_t* code, std::uint32_t waveSize = WaveSize, std::uint32_t threads = Threads) {
+    const auto primitives = threads / 4u;
+    const auto vertices = 3u * primitives;
     Mismatches.fill(0xdeadbeefu);
     const auto color = reinterpret_cast<std::uintptr_t>(Pixels.data());
     const auto geometry = reinterpret_cast<std::uintptr_t>(code);
     const auto pixel = reinterpret_cast<std::uintptr_t>(PixelCode.data());
     const auto table = reinterpret_cast<std::uintptr_t>(Descriptor.data());
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
-        {0x2d5, 0x20u | (waveSize == NarrowWaveSize ? GeometryWave32 : 0u)}, {0x1ff, Threads}, {0x2ce, 3}, {0x29b, 2}, {0x2ab, 4}, {0x260, 0},
+        {0x2d5, 0x20u | (waveSize == NarrowWaveSize ? GeometryWave32 : 0u)}, {0x1ff, threads}, {0x2ce, 3}, {0x29b, 2}, {0x2ab, 4}, {0x260, 0},
         {0x1b6, 1}, {0x1b3, 2}, {0x1b4, 2}, {0x191, 0},
         {0x207, 0}, {0x200, 0}, {0x203, 0x800},
         {0x2dc, 0xaa00}, {0x2f8, 0}, {0x292, 2}, {0x293, 0},
@@ -128,10 +131,10 @@ void Draw(const std::uint32_t* code, std::uint32_t waveSize = WaveSize) {
     };
     std::vector<std::uint32_t> commands;
     Write(commands, 0x79, 0x242, 4u);
-    Write(commands, 0x79, 0x25b, (GroupVertices << 9u) | GroupPrimitives);
+    Write(commands, 0x79, 0x25b, (vertices << 9u) | primitives);
     for (const auto& [offset, value] : context) Write(commands, 0x69, offset, value);
     for (const auto& [offset, value] : shaders) Write(commands, 0x76, offset, value);
-    commands.insert(commands.end(), {0xc0012d00u, GroupVertices, 2u});
+    commands.insert(commands.end(), {0xc0012d00u, vertices, 2u});
     Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
     Require(sceAgcDriverSubmitDcb(&packet) == 0, "mesh wave submission failed");
     AgcDriverWaitIdle_nid_postfix();
@@ -175,10 +178,10 @@ FunctionControls HelperFunctions(const ShaderRecompiler::SpirvTarget& target, st
     return controls;
 }
 
-void Check(const std::string& name, std::uint32_t waveSize = WaveSize) {
-    std::vector<std::uint32_t> wrong(Threads / waveSize);
+void Check(const std::string& name, std::uint32_t waveSize = WaveSize, std::uint32_t threads = Threads) {
+    std::vector<std::uint32_t> wrong(threads / waveSize);
     std::string first;
-    for (std::uint32_t thread = 0; thread < Threads; ++thread) {
+    for (std::uint32_t thread = 0; thread < threads; ++thread) {
         if (Mismatches[thread] == 0u) continue;
         ++wrong[thread / waveSize];
         if (first.empty()) first = "thread " + std::to_string(thread) + " stored " + std::to_string(Mismatches[thread]);
@@ -224,8 +227,8 @@ int main() {
         for (std::uint32_t pass = 0; pass < 2; ++pass) {
             Draw(LaneCode.data());
             Check("mesh lane count of a compare (1), first active lane (2), lane 51 (4) and v_permlanex16 (8) in each wave");
-            Draw(Wave32LaneCode.data(), NarrowWaveSize);
-            Check("mesh lane count of a compare (1), first active lane (2), lane 27 (4) and v_permlanex16 (8) in each wave of 32 lanes", NarrowWaveSize);
+            Draw(Wave32LaneCode.data(), NarrowWaveSize, NarrowThreads);
+            Check("mesh lane count of a compare (1), first active lane (2), lane 27 (4) and v_permlanex16 (8) in each wave of 32 lanes", NarrowWaveSize, NarrowThreads);
         }
         AgcDriverShutdown_nid_postfix();
         std::cout << "mesh wave tests passed\n";
