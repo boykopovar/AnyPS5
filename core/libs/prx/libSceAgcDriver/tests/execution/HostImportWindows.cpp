@@ -14,6 +14,7 @@
 #else
 #include <sys/mman.h>
 #endif
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -57,12 +58,13 @@ std::string Hex(std::uint64_t value) {
 
 class GuestBlock {
 public:
-    explicit GuestBlock(std::uint64_t size, std::uint64_t committedBytes = 0) : bytes(size), committed(committedBytes == 0 ? size : committedBytes) {
+    explicit GuestBlock(std::uint64_t size, std::uint64_t committedBytes = 0, std::uint64_t alignment = GuestAlignment) : bytes(size), committed(committedBytes == 0 ? size : committedBytes) {
 #ifdef _WIN32
-        block = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_NOACCESS));
-        Require(block != nullptr && VirtualAlloc(block, committed, MEM_COMMIT, PAGE_READWRITE) != nullptr, "host import windows: cannot commit guest memory");
+        reserved = VirtualAlloc(nullptr, bytes + alignment - GuestAlignment, MEM_RESERVE, PAGE_NOACCESS);
+        block = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(reserved) + alignment - 1) & ~static_cast<std::uintptr_t>(alignment - 1));
+        Require(reserved != nullptr && VirtualAlloc(block, committed, MEM_COMMIT, PAGE_READWRITE) != nullptr, "host import windows: cannot commit guest memory");
 #else
-        block = static_cast<std::uint8_t*>(std::aligned_alloc(GuestAlignment, bytes));
+        block = static_cast<std::uint8_t*>(std::aligned_alloc(alignment, bytes));
 #endif
         Require(block != nullptr, "host import windows: cannot allocate a guest block of " + Hex(bytes));
 #ifndef _WIN32
@@ -75,7 +77,7 @@ public:
     ~GuestBlock() {
         GuestAllocations::Mutation().Remove(block);
 #ifdef _WIN32
-        VirtualFree(block, 0, MEM_RELEASE);
+        VirtualFree(reserved, 0, MEM_RELEASE);
 #else
         if (committed < bytes) mprotect(block + committed, bytes - committed, PROT_READ | PROT_WRITE);
         std::free(block);
@@ -89,6 +91,9 @@ public:
     std::uint64_t Address() const { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block)); }
 
 private:
+#ifdef _WIN32
+    void* reserved = nullptr;
+#endif
     std::uint8_t* block = nullptr;
     std::uint64_t bytes = 0;
     std::uint64_t committed = 0;
@@ -338,12 +343,13 @@ Outcome MixedBlocksImportInSmallerRuns() {
 }
 
 Outcome SmallMappingsImportOnFirstUse() {
-    GuestBlock small(MiB);
-    GuestBlock large(MiB + GuestAlignment);
     auto device = OpenVulkanTestDevice();
     if (!device) return Outcome::NoDevice;
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
-    if (context.hostImportAlignment == 0) return Outcome::NoImport;
+    if (context.hostImportAlignment == 0 || MiB % context.hostImportAlignment != 0) return Outcome::NoImport;
+    const auto alignment = std::max<std::uint64_t>(context.hostImportAlignment, GuestAlignment);
+    GuestBlock small(MiB, 0, alignment);
+    GuestBlock large(MiB + alignment, 0, alignment);
     for (auto* guest : {&small, &large}) {
         Graphics::ClearHostImports(device->Device());
         GuestAllocations::Mapped ranges;
