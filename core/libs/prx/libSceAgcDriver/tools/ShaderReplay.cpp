@@ -30,6 +30,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -67,38 +68,95 @@ const char* SwitchState(bool on) {
     return on ? "on" : "off";
 }
 
-bool FollowCapturedRuntimeDescriptorFields(std::span<const std::filesystem::path> paths) {
+const char* GraphicsFieldsState(std::uint32_t mode) {
+    return mode == ShaderRecompiler::RuntimeGraphicsFieldsAll ? "on" : mode == ShaderRecompiler::RuntimeGraphicsFieldsStride ? "stride" : "off";
+}
+
+bool DescriptorFieldsCaptured(const ShaderRecompiler::DeserializedRequest& request) {
+    return request.runtimeDescriptorFields.value_or(request.request.target.descriptorLimits.has_value());
+}
+
+const char* GraphicsFieldsEnvironment() {
     using namespace ShaderRecompiler::PipelineSpecialization;
-    std::vector<std::filesystem::path> on;
-    std::vector<std::filesystem::path> off;
+    const char* value = RuntimeGraphicsFieldsValue(std::getenv(RuntimeGraphicsFieldsSwitch));
+    return value == nullptr ? "off" : std::string_view(value) == RuntimeGraphicsStrideValue ? "stride" : "on";
+}
+
+const char* GraphicsFieldsCurrent() {
+    using namespace ShaderRecompiler::PipelineSpecialization;
+    return !RuntimeGraphicsFields(false) ? "off" : RuntimeGraphicsFormats(false) ? "on" : "stride";
+}
+
+struct CapturedSwitch {
+    std::string_view state;
+    std::filesystem::path path;
+};
+
+bool FollowCapturedSwitch(const char* name, std::vector<CapturedSwitch> captured, const char* current, std::size_t kept = 0) {
+    if (captured.empty()) return true;
+    const auto rank = [](std::string_view state) { return state == "on" ? 0 : state == "stride" ? 1 : 2; };
+    std::ranges::stable_sort(captured, {}, [&](const CapturedSwitch& entry) { return rank(entry.state); });
+    std::vector<std::pair<std::string_view, std::size_t>> seen;
+    for (const auto& entry : captured) {
+        if (seen.empty() || seen.back().first != entry.state) seen.emplace_back(entry.state, 0u);
+        ++seen.back().second;
+    }
+    const char* environment = std::getenv(name);
+    if (seen.size() > 1u) {
+        std::string counts;
+        for (std::size_t index = 0; index < seen.size(); ++index) {
+            const auto& [state, count] = seen[index];
+            if (index == 0u) {
+                counts = std::to_string(count) + (count == 1u ? " request was" : " requests were") + " captured with " + name + " " + std::string(state);
+                continue;
+            }
+            counts += index + 1u == seen.size() ? (seen.size() == 2u ? " and " : ", and ") : ", ";
+            counts += std::to_string(count) + " with it " + std::string(state);
+        }
+        std::printf("%s: %s\n", environment == nullptr ? "error" : "warning", counts.c_str());
+        for (const auto& entry : captured) std::printf("  %s: %s\n", std::string(entry.state).c_str(), Display(entry.path).c_str());
+        if (environment == nullptr) {
+            std::printf("one replay reads %s once, so it cannot replay more than one setting; replay each group separately, or set %s to replay them all under one setting\n", name, name);
+            return false;
+        }
+        std::printf("replaying them all with it %s, as the environment sets it\n", current);
+        return true;
+    }
+    if (environment != nullptr) return true;
+    const std::string state(seen.front().first);
+    if (state == current) return true;
+    if (kept != 0u) {
+        std::printf("warning: the requests were captured with %s %s, and %zu graphics request%s without a mode keep%s it %s from the environment; each is replayed with it %s, as the environment sets it\n", name, state.c_str(), kept, kept == 1u ? "" : "s", kept == 1u ? "s" : "", current, current);
+        return true;
+    }
+    const char* value = state == "stride" ? "stride" : "1";
+#ifdef _WIN32
+    const bool set = _putenv_s(name, value) == 0;
+#else
+    const bool set = setenv(name, value, 1) == 0;
+#endif
+    if (!set) throw std::runtime_error(std::string("cannot set ") + name + " to follow the requests");
+    std::printf("the requests include a capture with %s %s; replaying them with it %s\n", name, state.c_str(), state.c_str());
+    return true;
+}
+
+bool FollowCapturedSwitches(std::span<const std::filesystem::path> paths) {
+    using namespace ShaderRecompiler::PipelineSpecialization;
+    std::vector<CapturedSwitch> descriptorFields;
+    std::vector<CapturedSwitch> graphicsFields;
+    std::size_t keptGraphics = 0;
     for (const auto& path : paths) {
         try {
             const auto request = ShaderRecompiler::RequestSerializer{}.Deserialize(ReadText(path));
-            (request.request.target.descriptorLimits ? on : off).push_back(path);
+            descriptorFields.push_back({SwitchState(DescriptorFieldsCaptured(request)), path});
+            if (request.request.shader.stage == ShaderRecompiler::ShaderStage::Compute) continue;
+            if (request.runtimeGraphicsFields.has_value()) graphicsFields.push_back({GraphicsFieldsState(*request.runtimeGraphicsFields), path});
+            else ++keptGraphics;
         } catch (const std::exception&) {
         }
     }
-    const char* environment = std::getenv(RuntimeDescriptorFieldsSwitch);
-    if (!on.empty() && !off.empty()) {
-        std::printf("%s: %zu request%s captured with %s on and %zu with it off\n", environment == nullptr ? "error" : "warning", on.size(), on.size() == 1u ? " was" : "s were", RuntimeDescriptorFieldsSwitch, off.size());
-        for (const auto& path : on) std::printf("  on: %s\n", Display(path).c_str());
-        for (const auto& path : off) std::printf("  off: %s\n", Display(path).c_str());
-        if (environment == nullptr) {
-            std::printf("one replay reads %s once, so it cannot replay both; replay each group separately, or set %s to replay them all under one setting\n", RuntimeDescriptorFieldsSwitch, RuntimeDescriptorFieldsSwitch);
-            return false;
-        }
-        std::printf("replaying them all with it %s, as the environment sets it\n", SwitchState(SwitchOn(RuntimeDescriptorFieldsSwitch)));
-        return true;
-    }
-    if (on.empty() || environment != nullptr) return true;
-#ifdef _WIN32
-    const bool set = _putenv_s(RuntimeDescriptorFieldsSwitch, "1") == 0;
-#else
-    const bool set = setenv(RuntimeDescriptorFieldsSwitch, "1", 1) == 0;
-#endif
-    if (!set) throw std::runtime_error(std::string("cannot set ") + RuntimeDescriptorFieldsSwitch + " to follow the requests");
-    std::printf("the requests include a capture with %s on; replaying them with it on\n", RuntimeDescriptorFieldsSwitch);
-    return true;
+    if (!FollowCapturedSwitch(RuntimeDescriptorFieldsSwitch, std::move(descriptorFields), SwitchState(SwitchOn(RuntimeDescriptorFieldsSwitch)))) return false;
+    return FollowCapturedSwitch(RuntimeGraphicsFieldsSwitch, std::move(graphicsFields), GraphicsFieldsEnvironment(), keptGraphics);
 }
 
 bool g_disassemble = false;
@@ -158,8 +216,11 @@ bool OutputSpirv(const std::filesystem::path& path, std::span<const std::uint32_
 bool Replay(const std::filesystem::path& path) {
     auto request = ShaderRecompiler::RequestSerializer{}.Deserialize(ReadText(path));
     const std::optional<ShaderRecompiler::ScopedGcnGuestShadersOverride> gcnOverride = request.request.gcnGuestShaders ? std::optional<ShaderRecompiler::ScopedGcnGuestShadersOverride>(std::in_place, *request.request.gcnGuestShaders) : std::nullopt;
-    if (const bool captured = request.request.target.descriptorLimits.has_value(), replayed = ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true); captured != replayed) {
+    if (const bool captured = DescriptorFieldsCaptured(request), replayed = ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true); captured != replayed) {
         std::printf("%s: warning: captured with %s %s, replayed with it %s\n", Display(path).c_str(), ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFieldsSwitch, SwitchState(captured), SwitchState(replayed));
+    }
+    if (const auto* captured = request.runtimeGraphicsFields.has_value() && request.request.shader.stage != ShaderRecompiler::ShaderStage::Compute ? GraphicsFieldsState(*request.runtimeGraphicsFields) : GraphicsFieldsCurrent(); std::string_view(captured) != GraphicsFieldsCurrent()) {
+        std::printf("%s: warning: captured with %s %s, replayed with it %s\n", Display(path).c_str(), ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFieldsSwitch, captured, GraphicsFieldsCurrent());
     }
     const auto recordedBdaAbi = request.request.target.bdaAbiVersion;
     if (recordedBdaAbi != 0u) request.request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
@@ -374,7 +435,7 @@ int main(int argc, char** argv) {
     for (std::size_t i = 1; i < arguments.size(); ++i) {
         if (!arguments[i].starts_with("--")) requests.push_back(paths[i]);
     }
-    if (!FollowCapturedRuntimeDescriptorFields(requests)) return 2;
+    if (!FollowCapturedSwitches(requests)) return 2;
     for (std::size_t i = 1; i < arguments.size(); ++i) {
         if (arguments[i] == "--gcn") {
             ShaderRecompiler::SetGcnGuestShaders(true);
