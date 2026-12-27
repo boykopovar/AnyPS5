@@ -73,18 +73,26 @@ def observation(paths):
         content_id = report["game"].get("contentId")
         if content_id is not None and (not isinstance(content_id, str) or not re.fullmatch("[A-Z0-9_-]{1,48}", content_id)):
             raise ValueError("invalid content ID")
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, EOFError,
+        exit_code = report["run"].get("exitCode")
+        if exit_code is not None and (type(exit_code) is not int or not -2147483648 <= exit_code <= 4294967295):
+            raise ValueError("invalid report field 'run.exitCode'")
+    except ValueError as error:
+        reason = "invalid exitCode" if str(error) == "invalid report field 'run.exitCode'" else "invalid or unreadable report"
+        raise InputFailure("report", reason) from None
+    except (OSError, TypeError, KeyError, AttributeError, RecursionError, EOFError,
             OverflowError, UnicodeError, zlib.error):
         raise InputFailure("report", "invalid or unreadable report") from None
     title, version, commit, _, modified = identity
     outcome, coverage, recovered, incomplete, functions = record
+    exit_kind, stage, stop_kind, stop_reason = outcome
     system = report["system"]
     host = system.get("os")
     if host not in ("linux", "windows", "macos"):
         host = None
     public = dict(report_sha256=hashlib.sha256(raw).hexdigest(), title=title, version=version,
-                  commit=commit, modified=modified, host=host, stage=outcome[1], exit=outcome[0],
-                  stop=outcome[2], coverage=coverage, partial=bool(recovered or incomplete),
+                  commit=commit, modified=modified, host=host, stage=stage, exit=exit_kind,
+                  exit_code=exit_code, stop=stop_kind, stop_reason=stop_reason,
+                  coverage=coverage, partial=bool(recovered or incomplete),
                   recording="no-recipe")
     private = {"system": system, "contentId": content_id}
     if len(paths) > 1:
@@ -130,6 +138,8 @@ def comparison(a, b, x, y, include_system=False):
     reasons = list(changed)
     if left_content_id is None or right_content_id is None:
         reasons.append("contentId unverified")
+    if (a["stop_reason"] == "quit-requested") != (b["stop_reason"] == "quit-requested"):
+        reasons.append("host requested quit in only one run")
     for row in (a, b):
         if (not all(row[k] for k in ("title", "version", "host", "commit")) or row["modified"] is not False
                 or row["partial"] or row["stage"] == "unknown" or row["coverage"] != "complete"):
@@ -201,7 +211,10 @@ def regression_plan(output):
     if len(output["runs"]) != 2 or output["comparison_limits"]:
         raise ValueError("need two distinct runs without known comparison gaps")
     a, b = output["runs"]
-    if all(a[k] == b[k] for k in ("stage", "exit", "stop")):
+    guest_codes = all(row.get("stop_reason") == "guest-exit" and row.get("exit_code") is not None
+                      for row in (a, b))
+    if (all(a.get(k) == b.get(k) for k in ("stage", "exit", "stop", "stop_reason"))
+            and not (guest_codes and a["exit_code"] != b["exit_code"])):
         raise ValueError("no observed stage, exit or stop change")
     old, new = a["commit"], b["commit"]
     if old == new or any(not re.fullmatch("[0-9a-f]{40}", sha) for sha in (old, new)):
