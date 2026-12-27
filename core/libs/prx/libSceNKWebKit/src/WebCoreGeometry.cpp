@@ -357,7 +357,7 @@ void APS5_VABI _ZN7WebCore9FloatRect9intersectERKS0_(WebCore::FloatRect* guestSe
 }
 
 void APS5_VABI _ZN7WebCore9FloatRectC1ERKNS_7IntRectE(WebCore::FloatRect* guestSelf, const WebCore::IntRect& guestR) {
-    WebCore::FloatRect613 selfValue;
+    WebCore::FloatRect613 selfValue{};
     auto* self = &selfValue;
     const auto r = WebCore::LoadGuest(&guestR, __func__);
     self->m_location.m_x = static_cast<float>(r.m_location.m_x);
@@ -368,7 +368,7 @@ void APS5_VABI _ZN7WebCore9FloatRectC1ERKNS_7IntRectE(WebCore::FloatRect* guestS
 }
 
 void APS5_VABI _ZN7WebCore9FloatRectC2ERKNS_7IntRectE(WebCore::FloatRect* guestSelf, const WebCore::IntRect& guestR) {
-    WebCore::FloatRect613 selfValue;
+    WebCore::FloatRect613 selfValue{};
     auto* self = &selfValue;
     const auto r = WebCore::LoadGuest(&guestR, __func__);
     self->m_location.m_x = static_cast<float>(r.m_location.m_x);
@@ -463,7 +463,7 @@ bool APS5_VABI _ZNK7WebCore9FloatQuad13isRectilinearEv(const WebCore::FloatQuad*
 
 void APS5_VABI _ZN7WebCore16FloatRoundedRectC1ERKNS_9FloatRectERKNS0_5RadiiE(
     WebCore::FloatRoundedRect* guestSelf, const WebCore::FloatRect& guestRect, const WebCore::FloatRoundedRect::Radii& guestRadii) {
-    WebCore::FloatRoundedRect613 selfValue;
+    WebCore::FloatRoundedRect613 selfValue{};
     auto* self = &selfValue;
     const auto rect = WebCore::LoadProgramFloats(&guestRect, __func__);
     const auto radii = WebCore::LoadProgramFloats(&guestRadii, __func__);
@@ -474,7 +474,7 @@ void APS5_VABI _ZN7WebCore16FloatRoundedRectC1ERKNS_9FloatRectERKNS0_5RadiiE(
 
 void APS5_VABI _ZN7WebCore16FloatRoundedRectC2ERKNS_9FloatRectERKNS0_5RadiiE(
     WebCore::FloatRoundedRect* guestSelf, const WebCore::FloatRect& guestRect, const WebCore::FloatRoundedRect::Radii& guestRadii) {
-    WebCore::FloatRoundedRect613 selfValue;
+    WebCore::FloatRoundedRect613 selfValue{};
     auto* self = &selfValue;
     const auto rect = WebCore::LoadProgramFloats(&guestRect, __func__);
     const auto radii = WebCore::LoadProgramFloats(&guestRadii, __func__);

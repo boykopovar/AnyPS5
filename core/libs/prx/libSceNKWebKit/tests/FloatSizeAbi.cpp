@@ -441,6 +441,62 @@ static void TestProgram(unsigned version, bool typeFollowsQuirk) {
     TestTranslate<TSize>(typeFollowsQuirk);
 }
 
+[[gnu::noinline]] static void FillStack() {
+    volatile unsigned char bytes[0x4000];
+    for (auto& byte : bytes) byte = 0xA5;
+}
+
+struct SizeBits {
+    unsigned flags;
+    float width, height;
+};
+
+struct RectBits {
+    float x, y;
+    SizeBits size;
+};
+
+template<typename TWrite>
+static void RequireNoStrayBytes(TWrite write) {
+    RectBits rect;
+    std::memset(&rect, 0xA5, sizeof(rect));
+    FillStack();
+    write(&rect);
+    Require(!rect.size.flags);
+}
+
+static void TestPadding() {
+    const IntRect intRect{{1, 2}, {3, 4}};
+    for (const auto construct : {&_ZN7WebCore9FloatRectC1ERKNS_7IntRectE, &_ZN7WebCore9FloatRectC2ERKNS_7IntRectE})
+        RequireNoStrayBytes([&](RectBits* rect) { As<void APS5_VABI(RectBits*, const IntRect&)>(construct)(rect, intRect); });
+    for (const auto construct : {&_ZN7WebCore9FloatSizeC1ERKNS_7IntSizeE, &_ZN7WebCore9FloatSizeC2ERKNS_7IntSizeE})
+        RequireNoStrayBytes([&](RectBits* rect) { As<void APS5_VABI(SizeBits*, const IntSize&)>(construct)(&rect->size, intRect.m_size); });
+
+    const RectBits rect{10, 20, {0, 30, 40}};
+    const auto isClean = [](const RectBits& result) { return !result.size.flags; };
+    const AffineTransform scale{{2, 0, 0, 3, 5, 6}};
+    TransformationMatrix matrix;
+    matrix.m_matrix[0][0] = 2;
+    const FloatQuad quad{{1, 2}, {3, 2}, {3, 4}, {1, 4}};
+    const Items quads{&quad, 1, 1}, rects{&rect, 1, 1};
+    FillStack();
+    Require(isClean(As<RectBits APS5_VABI(const AffineTransform*, const RectBits&)>(&_ZNK7WebCore15AffineTransform7mapRectERKNS_9FloatRectE)(&scale, rect)));
+    FillStack();
+    Require(isClean(As<RectBits APS5_VABI(const TransformationMatrix*, const RectBits&)>(&_ZNK7WebCore20TransformationMatrix7mapRectERKNS_9FloatRectE)(&matrix, rect)));
+    FillStack();
+    Require(isClean(As<RectBits APS5_VABI(const RectBits&, float)>(&_ZN7WebCore25encloseRectToDevicePixelsERKNS_9FloatRectEf)(rect, 2)));
+    FillStack();
+    Require(isClean(As<RectBits APS5_VABI(const FloatQuad*)>(&_ZNK7WebCore9FloatQuad11boundingBoxEv)(&quad)));
+    FillStack();
+    Require(isClean(As<RectBits APS5_VABI(const Items&)>(&_ZN7WebCore19unitedBoundingBoxesERKN3WTF6VectorINS_9FloatQuadELm0ENS0_15CrashOnOverflowELm16ENS0_10FastMallocEEE)(quads)));
+    FillStack();
+    Require(isClean(As<RectBits APS5_VABI(const Items&)>(&_ZN7WebCore9unionRectERKN3WTF6VectorINS_9FloatRectELm0ENS0_15CrashOnOverflowELm16ENS0_10FastMallocEEE)(rects)));
+    FillStack();
+    Require(!As<SizeBits APS5_VABI(const AffineTransform*, const SizeBits&)>(&_ZNK7WebCore15AffineTransform7mapSizeERKNS_9FloatSizeE)(&scale, rect.size).flags);
+    FillStack();
+    Require(!As<SizeBits APS5_VABI(const SizeBits*, const SizeBits&, const SizeBits&)>(&_ZNK7WebCore9FloatSize18constrainedBetweenERKS0_S2_)(&rect.size, rect.size, rect.size).flags);
+}
+
 static std::uintptr_t ExportAddress(const char* name) {
 #if defined(_WIN32)
     return reinterpret_cast<std::uintptr_t>(GetProcAddress(GetModuleHandleW(L"libSceNKWebKit.prx"), name));
@@ -473,6 +529,7 @@ int main() {
     static_assert(sizeof(Size12) == 12 && sizeof(Rect<Size12>) == 20);
     TestProgram<Size8>(0x05000000, true);
     TestProgram<Size12>(0x08000000, false);
+    TestPadding();
     TestProgram<Size8>(0x09000000, false);
     TestMemberPointers();
     std::puts("FloatSizeAbi passed");

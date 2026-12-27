@@ -5,6 +5,7 @@
 #include "prx/libSceNKWebKit/src/WebCoreTypes.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <type_traits>
 #include <utility>
@@ -14,6 +15,7 @@ namespace WebCore {
 struct FloatSize613 {
     bool hasIntrinsicWidth{false};
     bool hasIntrinsicHeight{false};
+    std::uint16_t padding{0};
     float m_width{0.0f};
     float m_height{0.0f};
 
