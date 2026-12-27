@@ -859,8 +859,8 @@ struct Fixture {
     static constexpr std::uint32_t Groups = Records / 64u;
 
     Fixture(const Device& device, std::uint32_t buckets = DeviceImageKeys::InitialBuckets, std::uint32_t maxBuckets = DeviceImageKeys::MaxBuckets, std::uint32_t ringCapacity = BindlessTable::DefaultRingCapacity, std::uint32_t imageSlots = 16384u, std::uint32_t deviceSamplers = 0u) : context(device.GetContext()) {
-        if (deviceSamplers != 0u) context.limits.maxSamplerAllocationCount = deviceSamplers;
         const auto capacities = DescriptorHeap::DeviceCapacities(context);
+        if (deviceSamplers != 0u) context.limits.maxSamplerAllocationCount = deviceSamplers;
         table = std::make_unique<BindlessTable>(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, imageSlots), std::min(capacities.storageImages, 64u)}, buckets, maxBuckets, ringCapacity);
         images = std::make_unique<Images>(context, DistinctImages);
         pipeline = std::make_unique<LookupPipeline>(context, table->Heap(), images->View(0));
