@@ -54,6 +54,51 @@ static int Difference(std::uint8_t left, std::uint8_t right) {
 
 struct FrameInfo { int components; std::uint8_t sampling; };
 
+struct RestartInfo { std::uint16_t interval; std::size_t markers; };
+
+static RestartInfo ReadRestartInfo(const std::vector<std::uint8_t>& jpeg) {
+    std::uint16_t interval = 0;
+    std::size_t markers = 0;
+    std::size_t offset = 2;
+    bool inScan = false;
+    while (offset + 1 < jpeg.size()) {
+        if (inScan) {
+            if (jpeg[offset] != 0xFF) {
+                ++offset;
+                continue;
+            }
+            const std::size_t markerOffset = offset++;
+            while (offset < jpeg.size() && jpeg[offset] == 0xFF) ++offset;
+            Require(offset < jpeg.size());
+            const std::uint8_t marker = jpeg[offset++];
+            if (marker == 0x00) continue;
+            if (marker >= 0xD0 && marker <= 0xD7) {
+                ++markers;
+                continue;
+            }
+            inScan = false;
+            offset = markerOffset;
+            continue;
+        }
+
+        Require(jpeg[offset++] == 0xFF);
+        while (offset < jpeg.size() && jpeg[offset] == 0xFF) ++offset;
+        Require(offset < jpeg.size());
+        const std::uint8_t marker = jpeg[offset++];
+        if (marker == 0xD9) break;
+        Require(offset + 1 < jpeg.size());
+        const std::size_t length = (static_cast<std::size_t>(jpeg[offset]) << 8) | jpeg[offset + 1];
+        Require(length >= 2 && offset + length <= jpeg.size());
+        if (marker == 0xDD) {
+            Require(length == 4);
+            interval = static_cast<std::uint16_t>((jpeg[offset + 2] << 8) | jpeg[offset + 3]);
+        }
+        inScan = marker == 0xDA;
+        offset += length;
+    }
+    return {interval, markers};
+}
+
 static FrameInfo ReadFrame(const std::vector<std::uint8_t>& jpeg) {
     std::size_t offset = 2;
     while (offset + 3 < jpeg.size()) {
