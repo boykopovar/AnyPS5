@@ -183,6 +183,7 @@ export const messages = {
         "invalidAppIndex": "Invalid app index",
 
         "folderAlreadyExists": "The folder {name} already exists. Choose another destination or rename the existing folder.",
+        "createOutputFolderFailed": "Could not create output folder {name}: {message}",
         "transactionInactive": "Output directory transaction is no longer active",
         "discardFileFailed": "Could not discard the output file: {message}",
         "discardFolderFailed": "Could not remove incomplete output folder {name}/: {message}",
@@ -389,6 +390,7 @@ export const messages = {
         "invalidAppIndex": "Índice de app no válido",
 
         "folderAlreadyExists": "La carpeta {name} ya existe. Elige otro destino o cambia el nombre de la carpeta existente.",
+        "createOutputFolderFailed": "No se pudo crear la carpeta de salida {name}: {message}",
         "transactionInactive": "La transacción del directorio de salida ya no está activa",
         "discardFileFailed": "No se pudo descartar el archivo de salida: {message}",
         "discardFolderFailed": "No se pudo eliminar la carpeta de salida incompleta {name}/: {message}",
@@ -595,6 +597,7 @@ export const messages = {
         "invalidAppIndex": "Ungültiger App-Index",
 
         "folderAlreadyExists": "Der Ordner {name} existiert bereits. Wähle ein anderes Ziel oder benenne den vorhandenen Ordner um.",
+        "createOutputFolderFailed": "Ausgabeordner {name} konnte nicht erstellt werden: {message}",
         "transactionInactive": "Die Ausgabeordner-Transaktion ist nicht mehr aktiv",
         "discardFileFailed": "Die Ausgabedatei konnte nicht verworfen werden: {message}",
         "discardFolderFailed": "Der unvollständige Ausgabeordner {name}/ konnte nicht entfernt werden: {message}",
@@ -801,6 +804,7 @@ export const messages = {
         "invalidAppIndex": "رقم التطبيق غير صالح",
 
         "folderAlreadyExists": "المجلد {name} موجود بالفعل. اختر وجهة أخرى أو أعد تسمية المجلد الموجود.",
+        "createOutputFolderFailed": "تعذّر إنشاء مجلد الإخراج {name}: {message}",
         "transactionInactive": "لم تعد عملية إنشاء مجلد الإخراج نشطة",
         "discardFileFailed": "تعذر حذف ملف الإخراج غير المكتمل: {message}",
         "discardFolderFailed": "تعذر حذف مجلد الإخراج غير المكتمل {name}/: {message}",
@@ -1007,6 +1011,7 @@ export const messages = {
         "invalidAppIndex": "Index d’application invalide",
 
         "folderAlreadyExists": "Le dossier {name} existe déjà. Choisissez une autre destination ou renommez le dossier existant.",
+        "createOutputFolderFailed": "Impossible de créer le dossier de sortie {name} : {message}",
         "transactionInactive": "Le dossier de sortie n’est plus disponible en écriture",
         "discardFileFailed": "Impossible de supprimer le fichier de sortie : {message}",
         "discardFolderFailed": "Impossible de supprimer le dossier de sortie incomplet {name}/ : {message}",
@@ -1213,6 +1218,7 @@ export const messages = {
         "invalidAppIndex": "Índice de app inválido",
 
         "folderAlreadyExists": "A pasta {name} já existe. Escolha outro destino ou renomeie a pasta existente.",
+        "createOutputFolderFailed": "Não foi possível criar a pasta de saída {name}: {message}",
         "transactionInactive": "A transação do diretório de saída não está mais ativa",
         "discardFileFailed": "Não foi possível descartar o arquivo de saída: {message}",
         "discardFolderFailed": "Não foi possível remover a pasta de saída incompleta {name}/: {message}",
@@ -1414,6 +1420,7 @@ export const messages = {
         "invalidModulePath": "Некорректный путь сконвертированного модуля",
         "invalidAppIndex": "Некорректный индекс приложения",
         "folderAlreadyExists": "Папка {name} уже существует. Выберите другое место или переименуйте существующую папку.",
+        "createOutputFolderFailed": "Не удалось создать папку результата {name}: {message}",
         "transactionInactive": "Транзакция папки результата больше не активна",
         "discardFileFailed": "Не удалось удалить файл результата: {message}",
         "discardFolderFailed": "Не удалось удалить незавершённую папку результата {name}/: {message}",
@@ -1613,6 +1620,7 @@ export const messages = {
         "invalidModulePath": "Geçersiz dönüştürülmüş modül yolu",
         "invalidAppIndex": "Geçersiz uygulama dizini",
         "folderAlreadyExists": "{name} klasörü zaten mevcut. Başka bir hedef seçin veya mevcut klasörü yeniden adlandırın.",
+        "createOutputFolderFailed": "{name} çıktı klasörü oluşturulamadı: {message}",
         "transactionInactive": "Çıktı dizini işlemi artık etkin değil",
         "discardFileFailed": "Çıktı dosyası silinemedi: {message}",
         "discardFolderFailed": "Tamamlanmamış {name}/ çıktı klasörü kaldırılamadı: {message}",

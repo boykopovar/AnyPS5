@@ -735,8 +735,10 @@ async function outputFolderName(stem, target) {
 }
 async function createZipSink(name, current) {
   let handle;
+  let pickerPending = true;
   try {
     handle = await window.showSaveFilePicker({ suggestedName: name, types: [{ description: "ZIP archive", accept: { "application/zip": [".zip"] } }] });
+    pickerPending = false;
     if (!current()) return null;
     const writable = await handle.createWritable();
     if (!current()) {
@@ -745,6 +747,7 @@ async function createZipSink(name, current) {
     }
     return { writable, name: typeof handle.name === "string" && handle.name ? handle.name : null };
   } catch (error) {
+    if (pickerPending && error.name === "AbortError") return null;
     if (error.name === "AbortError" && handle) {
       throw localizedError(() => translate(locale, "errorPrefixed", { name: handle.name, message: error.message || error.name }));
     }
@@ -821,14 +824,38 @@ $("convert").onclick = async () => {
       $("cancel").hidden = false;
       const name = zipFilename(selectedInputs, target);
       const output = await createZipSink(name, () => currentWorker === worker);
-      if (output === null) return;
+      if (output === null) {
+        if (currentWorker !== worker) return;
+        progressState = null;
+        $("status").hidden = true;
+        $("cancel").hidden = true;
+        working = false;
+        lock(false);
+        update();
+        if (restoreFocus && document.activeElement === document.body) $("convert").focus();
+        return;
+      }
       sink = output.writable;
       sinkName = output.name;
       sinkErrorName = output.name ?? name;
     } else if ($("save").value === "disk") {
       $("cancel").hidden = false;
       const stem = inputStem(selectedInputs[0]);
-      const parent = await window.showDirectoryPicker({ mode: "readwrite" });
+      let parent;
+      try {
+        parent = await window.showDirectoryPicker({ mode: "readwrite" });
+      } catch (error) {
+        if (currentWorker !== worker) return;
+        if (error.name !== "AbortError") throw error;
+        progressState = null;
+        $("status").hidden = true;
+        $("cancel").hidden = true;
+        working = false;
+        lock(false);
+        update();
+        if (restoreFocus && document.activeElement === document.body) $("convert").focus();
+        return;
+      }
       if (currentWorker !== worker) return;
       const name = await outputFolderName(stem, target);
       const discard = async transaction => {
@@ -841,7 +868,13 @@ $("convert").onclick = async () => {
           renderError();
         }
       };
-      const transaction = await OutputDirectoryTransaction.create(parent, name, folderLocks, locale, () => currentWorker === worker, discard);
+      let transaction;
+      try {
+        transaction = await OutputDirectoryTransaction.create(parent, name, folderLocks, locale, () => currentWorker === worker, discard);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw localizedError(() => translate(locale, "createOutputFolderFailed", { name, message }));
+      }
       if (!transaction) return;
       if (currentWorker !== worker) {
         await discard(transaction);
@@ -856,16 +889,8 @@ $("convert").onclick = async () => {
     currentWorker.postMessage({ type: "convert", target, toIntel: $("intel").checked, mode: $("save").value, patchFile, locale });
   } catch (error) {
     if (currentWorker !== worker) return;
-    if (preparingOutput && error.name !== "AbortError") {
-      await fail(error, { keepInspection: true });
-    } else if (error.name === "AbortError") {
-      progressState = null;
-      $("status").hidden = true;
-      $("cancel").hidden = true;
-      working = false;
-      lock(false);
-      update();
-    } else return fail(error);
+    if (preparingOutput) await fail(error, { keepInspection: true });
+    else return fail(error);
     if (currentWorker === worker && restoreFocus && document.activeElement === document.body) $("convert").focus();
   }
 };
