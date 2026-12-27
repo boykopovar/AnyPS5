@@ -436,6 +436,7 @@ void PageLoader::LoadData(const std::vector<std::uint8_t>& data, const std::stri
         auto document = ReadDocument(data, encoding, function);
         load->title = std::move(document.title);
         load->usesDefaultEncoding = document.usesDefaultEncoding;
+        load->isReadAtEnd = document.isReadAtEnd;
     }
     load->url = request.text;
     load->mimeType = mimeType;
@@ -917,8 +918,9 @@ void PageLoader::webPageLoadSubstituteData(const Load& load) {
     if (load->usesNetwork && load->isEmpty) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     post([load](PageLoader& loader) { loader.didCommitLoad(load); });
     const bool tellsTitleWhileParsing = ProgramWebKitVersion() == WebKitVersion::V610;
-    if (load->title && tellsTitleWhileParsing) webPageUpdateTitle(load);
+    if (load->title && tellsTitleWhileParsing && !load->isReadAtEnd) webPageUpdateTitle(load);
     if (load->usesNetwork && !load->isEmpty) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
+    if (load->title && tellsTitleWhileParsing && load->isReadAtEnd) webPageUpdateTitle(load);
     post([load](PageLoader& loader) { loader.didFinishDocumentLoad(load); });
     post(&PageLoader::didReachLayoutMilestone);
     post(&PageLoader::didFinishProgress);
