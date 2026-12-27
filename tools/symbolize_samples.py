@@ -494,6 +494,12 @@ def window(later, earlier, require_matching=False):
     return result
 
 
+def validate_capture_consistency(samples, path=None):
+    if samples.threads and ("samples" in samples.total or samples.unheaded_addresses):
+        location = f"{path}: " if path is not None else ""
+        raise ValueError(f"{location}mixes single-thread and process-thread address records")
+
+
 def sample_counts(symbolizer, samples, frame_key=None):
     validate_capture_consistency(samples)
     if frame_key is None:
@@ -516,12 +522,6 @@ def sample_counts(symbolizer, samples, frame_key=None):
             inclusive[frame_key(f"{module}+{offset}")] += count
         total = samples.total["threads"] or samples.total["samples"] or sum(samples.self_counts.values())
     return total, self_counts, inclusive
-
-
-def validate_capture_consistency(samples, path=None):
-    if samples.threads and ("samples" in samples.total or samples.unheaded_addresses):
-        location = f"{path}: " if path is not None else ""
-        raise ValueError(f"{location}mixes single-thread and process-thread address records")
 
 
 def summarize(symbolizer, samples, top):
