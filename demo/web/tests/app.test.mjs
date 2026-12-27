@@ -151,6 +151,33 @@ test("the visible inspection progress follows language changes", async t => {
   assert.equal(get("percent").textContent, "50%");
 });
 
+test("unchanged progress phases are written once and still follow language changes", async t => {
+  const { get, workers } = await setup(t, "progress-phase-write-count");
+  get("file").files = [{ name: "app.zip" }];
+  get("file").onchange();
+  const phase = get("phase");
+  let phaseText = phase.textContent;
+  let writes = 0;
+  Object.defineProperty(phase, "textContent", {
+    configurable: true,
+    get: () => phaseText,
+    set: value => { writes++; phaseText = value; }
+  });
+  phaseText = "";
+  for (const completed of [10, 20, 30]) {
+    await workers[0].onmessage({ data: {
+      type: "progress", phaseKey: "inspectingFiles", completed, total: 100, appName: "app.zip"
+    } });
+  }
+  assert.equal(writes, 1);
+  assert.equal(get("progress").value, 30);
+  assert.equal(get("percent").textContent, "30%");
+
+  selectLanguage(get, "de");
+  assert.equal(writes, 2);
+  assert.equal(phase.textContent, translate("de", "inspectingFiles"));
+});
+
 test("later worker progress uses the active language", async t => {
   const { get, workers } = await setup(t, "locale-progress-future");
   get("file").files = [{ name: "app.zip" }];
@@ -430,6 +457,43 @@ test("removal preserves output errors and allows another patch", async t => {
   await get("cancel").onclick();
   assert.equal(get("remove-patch").hidden, true);
   assert.deepEqual(picker.files, []);
+});
+
+test("the readiness note tracks the current pending patch read", async t => {
+  const { get, workers } = await setup(t, "pending-patch-note");
+  const picker = patchPicker(get);
+  await selected(get, workers, "app.zip");
+
+  const firstRead = deferred();
+  const first = new File(["first"], "first.toml");
+  first.arrayBuffer = () => firstRead.promise;
+  picker.files = [first];
+  const pendingFirst = picker.onchange();
+  assert.equal(get("ready-note").textContent, translate("en", "readyReadingPatch", { name: first.name }));
+  assert.equal(get("convert").disabled, true);
+
+  picker.files = [];
+  picker.onchange();
+  assert.match(get("ready-note").textContent, /Libraries:/u);
+  assert.equal(get("convert").disabled, false);
+
+  const secondRead = deferred();
+  const second = new File(["second"], "second.toml");
+  second.arrayBuffer = () => secondRead.promise;
+  picker.files = [second];
+  const pendingSecond = picker.onchange();
+  assert.equal(get("ready-note").textContent, translate("en", "readyReadingPatch", { name: second.name }));
+  assert.equal(get("convert").disabled, true);
+
+  firstRead.resolve(new TextEncoder().encode("first").buffer);
+  await pendingFirst;
+  assert.equal(get("ready-note").textContent, translate("en", "readyReadingPatch", { name: second.name }));
+  assert.equal(get("convert").disabled, true);
+
+  secondRead.resolve(new TextEncoder().encode("second").buffer);
+  await pendingSecond;
+  assert.match(get("ready-note").textContent, /Libraries:/u);
+  assert.equal(get("convert").disabled, false);
 });
 
 test("an oversized game patch is rejected before opening the ZIP destination", async t => {
@@ -1310,6 +1374,82 @@ test("expanded failure details stay open across interface updates", async t => {
   await setImmediate();
   assert.notEqual(error.children[1], details);
   assert.equal(Boolean(error.children[1].open), false);
+});
+
+test("failure report downloads match the visible locale and release every temporary URL", async t => {
+  let fetchCalls = 0;
+  const { get, workers } = await setup(t, "failure-report-download", {
+    fetch: async () => {
+      fetchCalls++;
+      return validReleaseResponse();
+    }
+  });
+  const created = [];
+  const revoked = [];
+  const anchors = [];
+  const doc = document;
+  const originalCreate = URL.createObjectURL;
+  const originalRevoke = URL.revokeObjectURL;
+  const originalElement = doc.createElement;
+  let nextUrl = 1;
+  URL.createObjectURL = blob => {
+    created.push(blob);
+    return `blob:failure-${nextUrl++}`;
+  };
+  URL.revokeObjectURL = url => revoked.push(url);
+  doc.createElement = tag => {
+    const element = originalElement(tag);
+    if (tag === "a") element.click = () => anchors.push(element);
+    return element;
+  };
+  t.after(() => {
+    URL.createObjectURL = originalCreate;
+    URL.revokeObjectURL = originalRevoke;
+    doc.createElement = originalElement;
+  });
+
+  get("file").files = [{ name: "app.zip" }];
+  get("file").onchange();
+  for (let line = 1; line <= 160; line++) {
+    await workers[0].onmessage({ data: { type: "progress", message: `log ${line}` } });
+  }
+  await workers[0].onmessage({ data: { type: "error", message: "worker failed" } });
+  const details = get("error").children[1];
+  const report = details.children[1];
+  const download = details.children[2];
+  assert.equal(download.textContent, translate("en", "downloadFailureReport"));
+  const requestsBeforeDownload = fetchCalls;
+  assert.match(report.textContent, /log 11/u);
+  assert.match(report.textContent, /log 160/u);
+  assert.doesNotMatch(report.textContent, /log 10(?:\n|$)/u);
+
+  download.onclick();
+  assert.equal(anchors[0].download, "anyps5-failure-report.txt");
+  assert.equal(await created[0].text(), report.textContent);
+
+  selectLanguage(get, "de");
+  assert.equal(download.textContent, translate("de", "downloadFailureReport"));
+  download.onclick();
+  assert.equal(await created[1].text(), report.textContent);
+  assert.equal(fetchCalls, requestsBeforeDownload);
+  assert.deepEqual(revoked, []);
+
+  get("change").onclick();
+  assert.deepEqual(revoked, ["blob:failure-1", "blob:failure-2"]);
+});
+
+test("simple failures do not show a failure report download", async t => {
+  const { get, workers } = await setup(t, "simple-failure-no-report-download", {
+    fetch: () => new Promise(() => {})
+  });
+  const doc = document;
+  get("file").files = [{ name: "app.zip" }];
+  get("file").onchange();
+  await inspect(workers[0], 1, []);
+  doc.querySelector = () => ({ value: "" });
+  get("current-file").textContent = "";
+  await workers[0].onmessage({ data: { type: "error", message: "simple failure" } });
+  assert.equal(get("error").children.length, 1);
 });
 
 for (const stage of ["inspection", "conversion"]) {
