@@ -17185,15 +17185,19 @@ void verifyMultisamplePlaneReadMode() {
     const auto refused = [&](const ImageResource& access, const char* what) {
         expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(access, descriptor, ResourceMaterializer::RuntimeImageModes(access))); }, "incompatible with the static runtime image interface", what);
     };
+    const auto selectsPlane = [&](const ImageResource& access, const char* what) {
+        const auto accessModes = ResourceMaterializer::RuntimeImageModes(access);
+        require(accessModes[ResourceMaterializer::RuntimeImageMode(access, descriptor, accessModes)].dimension == RdnaImageDimension::Dim2D, what);
+    };
     auto other = image;
     other.multisamplePlaneCompatible = false;
     refused(other, "a 2D read of a 2D MSAA T# through a mip, depth comparison, query, packed or A16 access was accepted");
     other = image;
     other.cubeFaceCompatible = false;
-    require(modes[ResourceMaterializer::RuntimeImageMode(other, descriptor, ResourceMaterializer::RuntimeImageModes(other))].dimension == RdnaImageDimension::Dim2D, "a 2D bias, gradient, offset or gather of a 2D MSAA T# did not select the 2D runtime mode");
+    selectsPlane(other, "a 2D bias, gradient, offset or gather of a 2D MSAA T# did not select the 2D runtime mode");
     other = image;
     other.adjustedSample = true;
-    require(modes[ResourceMaterializer::RuntimeImageMode(other, descriptor, ResourceMaterializer::RuntimeImageModes(other))].dimension == RdnaImageDimension::Dim2D, "a 2D image_sample_a of a 2D MSAA T# did not select the 2D runtime mode");
+    selectsPlane(other, "a 2D image_sample_a of a 2D MSAA T# did not select the 2D runtime mode");
     const DescriptorValue cube{{0x02143930u, 71u << 20u, 0u, 0xb1b00facu, 5u, 0u, 0u, 0u}, 8u};
     require(modes[ResourceMaterializer::RuntimeImageMode(image, cube, modes)].cube, "a 2D sample of a cube T# did not select a cube face runtime mode");
     expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(other, cube, ResourceMaterializer::RuntimeImageModes(other))); }, "incompatible with the static runtime image interface", "a 2D image_sample_a of a cube T# selected a cube face runtime mode");
