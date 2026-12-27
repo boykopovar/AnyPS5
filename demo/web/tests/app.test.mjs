@@ -729,6 +729,39 @@ test("selecting an input does not duplicate an in-flight release request", async
   assert.equal(get("convert").disabled, false);
 });
 
+test("malformed release JSON stays localized and can be retried after inspection", async t => {
+  let calls = 0;
+  const { get, workers } = await setup(t, "malformed-release-json", { fetch: async () => {
+    calls++;
+    return calls === 2
+      ? { ok: true, json: async () => { throw new SyntaxError("Unexpected end of JSON input"); } }
+      : validReleaseResponse();
+  } });
+  get("file").files = [{ name: "app.zip" }];
+  get("file").onchange();
+  const worker = workers[0];
+  await inspect(worker, 1);
+  get("acknowledge").checked = true;
+  get("acknowledge").listeners.get("change")();
+  await setImmediate();
+
+  assert.equal(calls, 2);
+  assert.equal(workers.length, 1);
+  assert.equal(get("release-failure").hidden, false);
+  assert.equal(get("release-message").textContent, translate("en", "invalidReleaseInfo"));
+  assert.equal(get("convert").disabled, true);
+  selectLanguage(get, "de");
+  assert.equal(get("release-message").textContent, translate("de", "invalidReleaseInfo"));
+
+  get("retry-release").onclick();
+  await setImmediate();
+  assert.equal(calls, 3);
+  assert.equal(workers.length, 1);
+  assert.equal(get("release-failure").hidden, true);
+  assert.equal(get("convert").disabled, false);
+  assert.equal(worker.messages.filter(message => message.type === "inspect").length, 1);
+});
+
 test("release information retry can fail again and later recover", async t => {
   let calls = 0;
   const { get, workers } = await setup(t, "release-repeat-failure", { fetch: async () => {
