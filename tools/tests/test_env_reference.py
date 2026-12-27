@@ -1208,6 +1208,20 @@ class SourceFilesTests(unittest.TestCase):
 
 
 class SourceFileFilterTests(unittest.TestCase):
+    def test_reads_opens_a_source_once_across_overlapping_roots(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        source = Path(temporary.name) / "core" / "foo" / "a.cpp"
+        source.parent.mkdir(parents=True)
+        source.write_text('getenv("APS5_FIRST");\ngetenv("APS5_SECOND");\n', encoding="utf-8")
+        original_read_text = Path.read_text
+        with mock.patch.object(Path, "read_text", autospec=True, side_effect=original_read_text) as read_text:
+            found = env_reference.reads([source.parents[1], source.parent])
+        self.assertEqual(read_text.call_count, 1)
+        self.assertEqual(read_text.call_args.args[0], source)
+        self.assertEqual([site[1] for site in found["APS5_FIRST"]], [1])
+        self.assertEqual([site[1] for site in found["APS5_SECOND"]], [2])
+
     def test_source_files_keeps_sources_outside_skipped_folders(self):
         import env_reference
         with tempfile.TemporaryDirectory() as directory:
