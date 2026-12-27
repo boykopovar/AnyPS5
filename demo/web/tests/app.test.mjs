@@ -1800,6 +1800,42 @@ test("cancelling the ZIP picker does not report a failure", async t => {
   assert.equal(get("convert").disabled, false);
 });
 
+test("folder creation AbortError is reported and the inspected input can retry", async t => {
+  let pickerCalls = 0;
+  let createCalls = 0;
+  const parent = {
+    async getDirectoryHandle(name, options) {
+      assert.equal(name, "app-linux");
+      if (!options?.create) throw new DOMException("Folder not found", "NotFoundError");
+      if (++createCalls === 1) throw new DOMException("creation interrupted", "AbortError");
+      return {};
+    }
+  };
+  const { get, workers } = await setup(t, "folder-create-abort-retry", {
+    showDirectoryPicker: async () => { pickerCalls++; return parent; }
+  });
+  const worker = await selected(get, workers, "app.zip");
+  get("save").value = "disk";
+  get("save").listeners.get("change")();
+  await get("convert").onclick();
+
+  assert.equal(get("error").hidden, false);
+  assert.equal(get("error").children[0].textContent,
+    translate("en", "createOutputFolderFailed", { name: "app-linux", message: "creation interrupted" }));
+  assert.equal(get("selection").hidden, false);
+  assert.equal(get("convert").disabled, false);
+  assert.deepEqual(worker.messages.map(message => message.type), ["inspect"]);
+  selectLanguage(get, "de");
+  assert.equal(get("error").children[0].textContent,
+    translate("de", "createOutputFolderFailed", { name: "app-linux", message: "creation interrupted" }));
+
+  await get("convert").onclick();
+  assert.equal(pickerCalls, 2);
+  assert.equal(createCalls, 2);
+  assert.equal(get("error").hidden, true);
+  assert.deepEqual(worker.messages.map(message => message.type), ["inspect", "convert"]);
+});
+
 for (const stage of ["waiting for the lock", "creating the folder"]) {
   test(`Cancel works while folder output is ${stage}`, async t => {
     const waiting = deferred();
