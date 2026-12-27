@@ -1462,12 +1462,12 @@ test("selected batch details follow a language switch", async t => {
   await inspect(workers[0], names.length);
   const rows = () => get("app-list").children.map(row => row.children.map(cell => cell.textContent));
   assert.equal(get("archive-name").textContent, "2 app ZIPs");
-  assert.deepEqual(rows(), names.map(name => [name, "1 file · 1.0 KiB expanded · 0 modules"]));
+  assert.deepEqual(rows(), names.map(name => [name, "1 file · 1.0 KiB expanded · 0 modules · 1.0 KiB selected for conversion"]));
 
   selectLanguage(get, "de");
   assert.equal(document.documentElement.lang, "de");
   assert.equal(get("archive-name").textContent, "2 App-ZIPs");
-  assert.deepEqual(rows(), names.map(name => [name, "1 Datei · 1.0 KiB entpackt · 0 Module"]));
+  assert.deepEqual(rows(), names.map(name => [name, "1 Datei · 1.0 KiB entpackt · 0 Module · 1.0 KiB zur Konvertierung"]));
 });
 
 test("batch rows mark only pending module counts as provisional", async t => {
@@ -1477,13 +1477,53 @@ test("batch rows mark only pending module counts as provisional", async t => {
   const worker = workers[0];
   for (const index of [0, 1]) {
     const summary = { files: 1, totalBytes: 1024, modules: 0, selectedBytes: 1024, windowsSelectedBytes: 1024,
-      pendingSelf: true, pendingModules: index === 0, warnings: [] };
+      pendingSelf: index === 0, pendingModules: index === 0, warnings: [] };
     await worker.onmessage({ data: { type: "inspected", index, summary } });
   }
   await worker.onmessage({ data: { type: "inspection-complete" } });
   const rows = get("app-list").children;
-  assert.match(rows[0].children[1].textContent, /≥ 0 modules$/u);
-  assert.match(rows[1].children[1].textContent, /· 0 modules$/u);
+  assert.match(rows[0].children[1].textContent, /≥ 0 modules · ≥ 1\.0 KiB selected for conversion$/u);
+  assert.match(rows[1].children[1].textContent, /· 0 modules · 1\.0 KiB selected for conversion$/u);
+});
+
+test("batch rows show active-target selected bytes and provisional markers", async t => {
+  const { get, workers } = await setup(t, "batch-target-selected-bytes");
+  let target = "linux";
+  document.querySelector = () => ({ value: target });
+  const setTarget = value => {
+    target = value;
+    get("target").listeners.get("change")();
+  };
+  const names = ["first.zip", "second.zip"];
+  get("file").files = names.map(name => ({ name }));
+  get("file").onchange();
+  const worker = workers[0];
+  const summaries = [
+    { files: 1, totalBytes: 1024, modules: 0, selectedBytes: 1024, windowsSelectedBytes: 2048, pendingSelf: true, warnings: [] },
+    { files: 1, totalBytes: 1024, modules: 0, selectedBytes: 4096, windowsSelectedBytes: 8192, pendingSelf: false, warnings: [] }
+  ];
+  for (const [index, summary] of summaries.entries()) await worker.onmessage({ data: { type: "inspected", index, summary } });
+  await worker.onmessage({ data: { type: "inspection-complete" } });
+
+  const details = () => get("app-list").children.map(row => row.children[1].textContent);
+  assert.deepEqual(details(), [
+    "1 file · 1.0 KiB expanded · 0 modules · ≥ 1.0 KiB selected for conversion",
+    "1 file · 1.0 KiB expanded · 0 modules · 4.0 KiB selected for conversion"
+  ]);
+  assert.match(get("archive-info").textContent, /≥ 5\.0 KiB/u);
+
+  setTarget("windows");
+  assert.deepEqual(details(), [
+    "1 file · 1.0 KiB expanded · 0 modules · ≥ 2.0 KiB selected for conversion",
+    "1 file · 1.0 KiB expanded · 0 modules · 8.0 KiB selected for conversion"
+  ]);
+  assert.match(get("archive-info").textContent, /≥ 10\.0 KiB/u);
+  selectLanguage(get, "de");
+  assert.deepEqual(details(), [
+    "1 Datei · 1.0 KiB entpackt · 0 Module · ≥ 2.0 KiB zur Konvertierung",
+    "1 Datei · 1.0 KiB entpackt · 0 Module · 8.0 KiB zur Konvertierung"
+  ]);
+  assert.equal(workers.length, 1);
 });
 
 test("batch rows identify target blockers per archive and clear them for Linux", async t => {
