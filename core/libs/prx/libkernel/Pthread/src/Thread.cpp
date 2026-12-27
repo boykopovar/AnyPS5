@@ -18,7 +18,9 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
+#include "prx/libc/include/GuestStacks.hpp"
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <condition_variable>
 #include <cstddef>
@@ -76,6 +78,7 @@ static constexpr std::size_t GUEST_THREAD_NAME_CAPACITY = 32;
 static constexpr int GUEST_EINVAL = 22;
 
 static constexpr std::size_t HOST_STACK_MARGIN = 1u << 20;
+static constexpr std::size_t MIN_STACK_SIZE = 16384;
 static constexpr int DETACH_DETACHED = 1;
 static constexpr std::size_t THREAD_NAME_CAPACITY = 32;
 static constexpr std::uint16_t GUEST_THREAD_FPU_CONTROL = 0x037f;
@@ -1155,9 +1158,87 @@ static void finishThread(PthreadPrivate* self, void* retval) {
 }
 
 #ifdef _WIN32
+static void ReleaseThread(PthreadPrivate* thread);
+
 static void HoldStackUntilCollected(PthreadPrivate* self) {
     std::unique_lock<std::mutex> lk(self->_join_mtx);
     self->_collected_cv.wait(lk, [self] { return self->_detached.load(std::memory_order_acquire) || self->_joined.load(std::memory_order_acquire); });
+}
+
+struct EndedStack {
+    void* guestStart;
+    std::size_t guestBytes;
+    void* allocation = nullptr;
+};
+
+static constexpr std::size_t ENDED_STACK_LIMIT = 64u << 20;
+static TimedWait::QueueLock endedStacksLock;
+static std::array<EndedStack, ENDED_STACK_LIMIT / MIN_STACK_SIZE + 1> endedStacks{};
+static std::size_t oldestEndedStack = 0;
+static std::size_t endedStackCount = 0;
+static std::size_t endedStackBytes = 0;
+
+static void ReportEndedStackFailure(const char* call, const void* stack, DWORD error) {
+    std::fprintf(stderr, "[thread] %s failed for the stack of an ended thread at %p, error %lu\n", call, stack, error);
+}
+
+static void ReleaseEndedStacks(std::unique_lock<TimedWait::QueueLock>& lock, std::size_t keptBytes) {
+    while (endedStackBytes > keptBytes) {
+        const auto stack = endedStacks[oldestEndedStack];
+        const bool released = VirtualFree(stack.allocation, 0, MEM_RELEASE);
+        const auto error = GetLastError();
+        endedStackBytes -= stack.guestBytes;
+        oldestEndedStack = (oldestEndedStack + 1) % endedStacks.size();
+        --endedStackCount;
+        if (released) continue;
+        lock.unlock();
+        ReportEndedStackFailure("VirtualFree", stack.allocation, error);
+        lock.lock();
+    }
+}
+
+static void ReleaseAllEndedStacks() {
+    std::unique_lock lock(endedStacksLock);
+    ReleaseEndedStacks(lock, 0);
+}
+
+static void KeepEndedStack(EndedStack stack) {
+    MEMORY_BASIC_INFORMATION memory{};
+    if (VirtualQuery(stack.guestStart, &memory, sizeof(memory)) != sizeof(memory)) {
+        ReportEndedStackFailure("VirtualQuery", stack.guestStart, GetLastError());
+        return;
+    }
+    stack.allocation = memory.AllocationBase;
+    const auto margin = reinterpret_cast<std::uintptr_t>(stack.guestStart) - reinterpret_cast<std::uintptr_t>(stack.allocation);
+    const auto unusedBytes = margin / PS5_PAGE_SIZE * PS5_PAGE_SIZE;
+    if (unusedBytes != 0 && !VirtualFree(stack.allocation, unusedBytes, MEM_DECOMMIT)) ReportEndedStackFailure("VirtualFree", stack.allocation, GetLastError());
+    std::unique_lock lock(endedStacksLock);
+    endedStacks[(oldestEndedStack + endedStackCount) % endedStacks.size()] = stack;
+    endedStackBytes += stack.guestBytes;
+    ++endedStackCount;
+    ReleaseEndedStacks(lock, ENDED_STACK_LIMIT);
+}
+
+static void APS5_VABI EndHostThread(void* opaque) {
+    const auto& stack = *static_cast<const EndedStack*>(opaque);
+    if (!GuestArena::GuestArenaContains_nid_postfix(stack.guestStart, stack.guestBytes)) KeepEndedStack(stack);
+    _endthreadex(0);
+}
+
+static void* AllocateExitStack() {
+    return VirtualAlloc(nullptr, HOST_STACK_MARGIN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+}
+
+[[noreturn]] static void LeaveHostThread(PthreadPrivate* self) {
+    EndedStack stack{self->stackAddress, self->stackSize};
+    void* exitStack = AllocateExitStack();
+    if (exitStack == nullptr) {
+        ReleaseAllEndedStacks();
+        exitStack = AllocateExitStack();
+    }
+    ReleaseThread(self);
+    if (exitStack != nullptr) GuestStacks::EnterHostStack_nid_no_patch(exitStack, HOST_STACK_MARGIN, &stack, &EndHostThread);
+    _endthreadex(0);
 }
 #endif
 
@@ -1594,8 +1675,7 @@ static unsigned __stdcall StartNativeThread(void* opaque) {
     HoldStackUntilCollected(self);
     CurrentGuestState().current = nullptr;
     asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
-    ReleaseThread(self);
-    return 0;
+    LeaveHostThread(self);
 }
 #else
 static void* StartNativeThread(void* opaque) {
@@ -1703,12 +1783,16 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
 #ifdef _WIN32
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
-    if (p->stackSize < 16384 || p->stackSize > std::numeric_limits<unsigned>::max() - HOST_STACK_MARGIN - system.dwPageSize)
+    if (p->stackSize < MIN_STACK_SIZE || p->stackSize > std::numeric_limits<unsigned>::max() - HOST_STACK_MARGIN - system.dwPageSize)
         throw std::runtime_error("scePthreadCreate: invalid Windows stack size");
     const std::size_t nativeStack = (p->stackSize + HOST_STACK_MARGIN + system.dwPageSize - 1) / system.dwPageSize * system.dwPageSize;
     auto native = std::make_unique<NativeThreadArgs>(NativeThreadArgs{std::move(args), start.get_future(), {}});
     auto initialized = native->initialized.get_future();
-    const auto handle = _beginthreadex(nullptr, static_cast<unsigned>(nativeStack), StartNativeThread, native.get(), 0, nullptr);
+    auto handle = _beginthreadex(nullptr, static_cast<unsigned>(nativeStack), StartNativeThread, native.get(), 0, nullptr);
+    if (handle == 0) {
+        ReleaseAllEndedStacks();
+        handle = _beginthreadex(nullptr, static_cast<unsigned>(nativeStack), StartNativeThread, native.get(), 0, nullptr);
+    }
     if (handle == 0)
         throw std::system_error(errno, std::generic_category(), "Creating guest thread");
     {
@@ -1735,7 +1819,7 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
 #else
     const auto reserve = HostStackReserve();
     const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
-    if (p->stackSize < 16384 || p->stackSize > std::numeric_limits<std::size_t>::max() - reserve - HOST_STACK_MARGIN - page)
+    if (p->stackSize < MIN_STACK_SIZE || p->stackSize > std::numeric_limits<std::size_t>::max() - reserve - HOST_STACK_MARGIN - page)
         throw std::runtime_error("scePthreadCreate: invalid stack size");
     const std::size_t nativeStack = (p->stackSize + reserve + HOST_STACK_MARGIN + page - 1) / page * page;
     sigset_t creatorMask;
@@ -1918,8 +2002,7 @@ void APS5_VABI scePthreadExit(void* retval) {
     asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
 #ifdef _WIN32
     HoldStackUntilCollected(self);
-    ReleaseThread(self);
-    _endthreadex(0);
+    LeaveHostThread(self);
 #else
     if (threadExitJump)
         _longjmp(*threadExitJump, 1);
