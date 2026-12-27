@@ -242,10 +242,16 @@ class CheckMainSyncHistoryTests(CheckMainSyncFixture):
         self.assertEqual(check_main_sync.report(self.repo.path, "main", "feature")["pulls"], {})
         self.repo.write("shared.txt", "one\ntwo\nthree\nfour\nfive\n")
         self.repo.commit("fix(test): mention (#13) but merge (#4242)")
-        revision = check_main_sync.git(self.repo.path, "rev-parse", "--short", "main").stdout.strip()
+        squash_revision = check_main_sync.git(self.repo.path, "rev-parse", "--short", "main").stdout.strip()
+        self.repo.write("shared.txt", "one\ntwo\nthree\nfour\nfive\nsix\n")
+        self.repo.commit('fix(test): revert "Merge pull request #13 from team/old" (#4243)')
+        quoted_revision = check_main_sync.git(self.repo.path, "rev-parse", "--short", "main").stdout.strip()
         self.repo.write("other.txt", "unrelated\n")
         self.repo.commit("fix(test): an unrelated pull request (#9000)")
-        self.assertEqual(check_main_sync.report(self.repo.path, "main", "feature")["pulls"], {4242: revision})
+        self.assertEqual(
+            check_main_sync.report(self.repo.path, "main", "feature")["pulls"],
+            {4242: squash_revision, 4243: quoted_revision},
+        )
 
 
 
@@ -402,6 +408,7 @@ class CheckMainSyncGitTests(CheckMainSyncFixture):
         result = run_tool(self.repo.path, "--head", "island")
         self.assertEqual(result.returncode, 2)
         self.assertIn("no common ancestor", result.stderr)
+        self.assertIn(str(self.repo.path.resolve()).replace("\\", "/"), result.stderr.replace("\\", "/"))
         result = run_tool(self.repo.path, "--head", "missing")
         expected = subprocess.run(
             ["git", "-C", str(self.repo.path), "merge-base", "main", "missing"],
@@ -410,6 +417,7 @@ class CheckMainSyncGitTests(CheckMainSyncFixture):
         ).stderr.strip()
         self.assertEqual(result.returncode, 2)
         self.assertIn(f"git merge-base failed: {expected}", result.stderr)
+        self.assertIn(str(self.repo.path.resolve()).replace("\\", "/"), result.stderr.replace("\\", "/"))
         self.assertNotIn("no common ancestor", result.stderr)
 
 
@@ -425,10 +433,22 @@ class CheckMainSyncGitTests(CheckMainSyncFixture):
 
 
     def test_missing_base_is_an_error_not_a_pass(self):
-        result = subprocess.run([sys.executable, str(TOOL), "--repo", self.directory.name, "--base", "upstream/main"], capture_output=True, text=True)
+        result = subprocess.run([sys.executable, str(TOOL), "--repo", self.directory.name, "--base", "upstream/main"],
+                                capture_output=True, text=True, encoding="utf-8",
+                                env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         self.assertEqual(result.returncode, 2)
         self.assertIn("no base ref found", result.stderr)
+        self.assertIn(self.directory.name, result.stderr)
 
+
+    def test_git_errors_name_the_repo(self):
+        result = subprocess.run([sys.executable, str(TOOL), "--repo", str(self.repo.path), "--base", "upstream/main", "--fetch"],
+                                capture_output=True, text=True, encoding="utf-8", timeout=15,
+                                env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(str(self.repo.path).replace("\\", "/"), result.stderr.replace("\\", "/"))
+        self.assertIn("git fetch", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_explicit_base_is_fetched_before_it_is_resolved(self):
         with tempfile.TemporaryDirectory() as other:
@@ -437,6 +457,31 @@ class CheckMainSyncGitTests(CheckMainSyncFixture):
             result = subprocess.run([sys.executable, str(TOOL), "--repo", self.directory.name, "--base", "upstream/main", "--fetch"], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("merge: clean", result.stdout)
+
+
+    def test_explicit_fetch_uses_its_destination_when_a_local_branch_shadows_it(self):
+        with tempfile.TemporaryDirectory() as other:
+            subprocess.run(["git", "clone", "-q", self.directory.name, other], check=True, capture_output=True)
+            (Path(other) / "upstream.txt").write_text("new upstream commit\n", encoding="utf-8")
+            subprocess.run(["git", "-C", other, "add", "upstream.txt"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", other, "commit", "-qm", "upstream change"], check=True,
+                           capture_output=True, env={**os.environ, **IDENTITY})
+            self.repo.git("remote", "add", "upstream", other)
+            self.repo.git("branch", "upstream/main", "main")
+
+            fetched = subprocess.run(
+                [sys.executable, str(TOOL), "--repo", self.directory.name, "--base", "upstream/main", "--fetch", "--strict"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(fetched.returncode, 1, fetched.stdout + fetched.stderr)
+            self.assertIn("0 ahead and 1 behind upstream/main", fetched.stdout)
+
+            local = subprocess.run(
+                [sys.executable, str(TOOL), "--repo", self.directory.name, "--base", "refs/heads/upstream/main", "--strict"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(local.returncode, 0, local.stdout + local.stderr)
+            self.assertIn("0 ahead and 0 behind refs/heads/upstream/main", local.stdout)
 
 
     def test_default_base_is_fetched_before_it_is_resolved(self):
@@ -717,9 +762,11 @@ class ResolveBaseTests(unittest.TestCase):
             result = subprocess.run(
                 [sys.executable, str(TOOL), "--repo", str(clone), "--fetch", "--strict"],
                 capture_output=True, text=True, encoding="utf-8",
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
             )
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
             self.assertIn("git fetch --quiet failed", result.stderr)
+            self.assertIn(str(clone), result.stderr)
 
     def test_fetch_with_upstream_does_not_query_origin(self):
         ls_remote_remotes = []

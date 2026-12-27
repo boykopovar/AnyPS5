@@ -69,6 +69,11 @@ def tested_table():
 CALLBACK_USES = (
     ("callback-tested-before-call", callback_in_rbx(bytes.fromhex("48 85 db 74 02 ff d3 c3"))),
     ("callback-called-on-taken-branch", callback_in_rbx(bytes.fromhex("85 ff 75 03 31 db c3 ff d3 c3"))),
+    ("callback-selected-by-cmov", callback_in_rbx(bytes.fromhex("31 c0 85 ff 48 0f 45 c3 c3"))),
+    ("callback-called-after-unused-cmov-copy", callback_in_rbx(bytes.fromhex("85 ff 48 0f 45 c3 31 c0 ff d3 c3"))),
+    ("callback-called-on-branch-past-cmov-copies", callback_in_rbx(bytes.fromhex("48 85 ff 75 21") + b"".join(bytes((0x4C, 0x0F, 0x45, 0xC3 | index << 3)) for index in range(8)) + bytes.fromhex("c3 ff d3 c3"))),
+    ("callback-returned-after-nop", returned(CALLBACK)[:-1] + bytes.fromhex("90 c3")),
+    ("callback-returned-after-long-nop", returned(CALLBACK)[:-1] + bytes.fromhex("66 0f 1f 44 00 00 c3")),
     ("callback-kept-across-call", callback_in_rbx(b"\xe8" + struct.pack("<i", SECOND - (FIRST + 12)) + bytes.fromhex("ff d3 c3"))),
 )
 

@@ -5,12 +5,14 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HandoffSpin.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileCounter.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/EpochProofCounters.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
@@ -126,6 +128,14 @@ std::uint64_t DrawPipeline::PipelinedMetadataPasses() {
 
 std::uint64_t DrawPipeline::CommitClockReads() {
     return commitClockReads.Sum();
+}
+
+FrameTiming* DrawPipeline::BackgroundTiming() {
+    return FrameTiming::Async();
+}
+
+FrameTiming* DrawPipeline::ThreadTiming() {
+    return PerformanceContext::Current();
 }
 
 void DrawPipeline::CountPipelinedMetadataPass() {
@@ -473,6 +483,10 @@ std::size_t DrawPipeline::QueuedItems() {
     return pipeline.items.size();
 }
 
+bool DrawPipeline::ReadsBehindQueue() {
+    return Active() || DrawFinisher::OnFinisherThread();
+}
+
 DrawPipeline::ActiveFlag::operator bool() const {
     return DrawThreadFlag(ActiveBit);
 }
@@ -517,6 +531,8 @@ void DrawPipeline::FollowEpoch(std::uint64_t token) {
     const auto since = slot.since.load(std::memory_order_relaxed);
     GuestMemory::BumpCollectEpochSince(noted && slot.token.load(std::memory_order_acquire) == token ? since : 0);
 }
+
+std::atomic<std::uint64_t> DrawPipeline::knownStores{0};
 
 unsigned DrawPipeline::Committers() {
     return runningCommitters.load(std::memory_order_acquire);
@@ -608,6 +624,7 @@ void DrawPipeline::enqueue(Item item) {
     ++enqueued;
     heldReadRanges.Add(item.reads.size());
     countWrites(item.writes, true);
+    if (item.store) knownStores.fetch_add(1, std::memory_order_acq_rel);
     items.push_back(std::move(item));
     outstanding.fetch_add(1, std::memory_order_release);
     if (!thread.joinable()) {
@@ -622,8 +639,15 @@ void DrawPipeline::enqueue(Item item) {
         wake.notify_one();
     }
     static const bool stats = std::getenv("APS5_PIPELINE_STATS") != nullptr;
-    if (!profile && !stats) return;
-    reportIfDue(std::chrono::steady_clock::now());
+    if (!profile && !stats && !Graphics::EpochProofCountsProfiled()) return;
+    const auto now = std::chrono::steady_clock::now();
+    const auto previous = lastReport;
+    if (profile || stats) {
+        reportIfDue(now);
+    } else if (now - previous >= std::chrono::seconds(10)) {
+        lastReport = now;
+    }
+    if (lastReport != previous) Graphics::ReportEpochProofCounts();
 }
 
 void DrawPipeline::reportIfDue(std::chrono::steady_clock::time_point now) {
@@ -690,6 +714,9 @@ void DrawPipeline::run() {
         ~CommitterScope() { committerPipeline = nullptr; }
     } const committerScope{this};
     PerformanceTrace::BindThread("draw committer");
+#if APS5_ENABLE_TIMING_LOG
+    PerformanceContext timingContext(BackgroundTiming());
+#endif
     ReserveCommitterCore();
     StartCommitterSampler();
     static const bool timed = std::getenv("APS5_PROFILE_DRAW") != nullptr || std::getenv("APS5_PIPELINE_STATS") != nullptr;
@@ -731,6 +758,7 @@ void DrawPipeline::run() {
         {
             std::lock_guard lock(mutex);
             countWrites(items.front().writes, false);
+            if (items.front().store) knownStores.fetch_sub(1, std::memory_order_acq_rel);
             const auto kindIndex = static_cast<std::size_t>(items.front().kind);
             kindCommits[kindIndex].fetch_add(1, std::memory_order_relaxed);
             kindNs[kindIndex].fetch_add(spent, std::memory_order_relaxed);
@@ -742,9 +770,11 @@ void DrawPipeline::run() {
             if (failed) ++commitErrors;
             if (fatal != nullptr && failure == nullptr) failure = fatal;
             emptied = outstanding.fetch_sub(1, std::memory_order_acq_rel) == 1;
-            if ((producersWaiting != 0 && items.size() <= ResumeDepth()) || (drainersWaiting != 0 && items.empty())) {
+            const bool awaited = retiredItems.load(std::memory_order_relaxed) >= retirementAwaited;
+            if (awaited || (producersWaiting != 0 && items.size() <= ResumeDepth()) || (drainersWaiting != 0 && items.empty())) {
                 producersWaiting = 0;
                 drainersWaiting = 0;
+                retirementAwaited = std::numeric_limits<std::uint64_t>::max();
                 idle.notify_all();
             }
         }
@@ -773,9 +803,50 @@ void DrawPipeline::ReleaseRetired() {
     reclaimedItems += done.size();
 }
 
-void DrawPipeline::Drain(DrainReason reason, std::uint32_t opcode, const char* site) {
+void DrawPipeline::countDrainRequest(DrainReason reason, std::uint32_t opcode) {
     drainRequests[std::min<std::uint32_t>(opcode, 0x100)].fetch_add(1, std::memory_order_relaxed);
     reasonRequests[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
+}
+
+void DrawPipeline::countDrain(DrainReason reason, std::uint32_t opcode, std::chrono::steady_clock::time_point start) {
+    const auto index = static_cast<std::size_t>(reason);
+    ++drains[index];
+    ++drainOpcodes[std::min<std::uint32_t>(opcode, 0x100)];
+    drainWaitNs[index] += elapsedNs(start);
+}
+
+void DrawPipeline::DrainWrites(std::span<const Range> ranges, DrainReason reason, std::uint32_t opcode, const char* site) {
+    static const bool whole = std::getenv("APS5_PIPELINE_WHOLE_DRAINS") != nullptr;
+    if (whole) return Drain(reason, opcode, site);
+    countDrainRequest(reason, opcode);
+    const bool finisherBusy = DrawFinisher::Busy() && !DrawFinisher::OnFinisherThread();
+    if ((finisherBusy || Busy()) && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw pipeline drain under the GPU lock (reason " + std::to_string(static_cast<unsigned>(reason)) + ", opcode " + std::to_string(opcode) + ")");
+    if (finisherBusy) DrawFinisher::Get().Drain();
+    if (!Busy()) return;
+    const auto start = std::chrono::steady_clock::now();
+    auto* const trace = PerformanceTrace::Recording() ? PerformanceTrace::Thread() : nullptr;
+    std::unique_lock lock(mutex);
+    const auto writer = std::find_if(items.rbegin(), items.rend(), [&](const Item& item) {
+        return std::ranges::any_of(item.writes, [&](const Range& written) { return std::ranges::any_of(ranges, [&](const Range& range) { return range.first < written.second && written.first < range.second; }); });
+    });
+    const auto retirement = retiredItems.load(std::memory_order_relaxed) + static_cast<std::uint64_t>(items.rend() - writer);
+    const auto retiredThrough = [&] { return retiredItems.load(std::memory_order_acquire) >= retirement; };
+    lock.unlock();
+    SpinUntil(HandoffSpinWindow() * 2, retiredThrough);
+    lock.lock();
+    while (!retiredThrough()) {
+        retirementAwaited = std::min(retirementAwaited, retirement);
+        drainWaits.fetch_add(1, std::memory_order_release);
+        idle.wait(lock);
+    }
+    countDrain(reason, opcode, start);
+    rethrowFailure();
+    lock.unlock();
+    if (trace != nullptr) trace->Add(DrainScopes[static_cast<std::size_t>(reason)], site, start, std::chrono::steady_clock::now());
+}
+
+void DrawPipeline::Drain(DrainReason reason, std::uint32_t opcode, const char* site) {
+    countDrainRequest(reason, opcode);
     const bool finisherBusy = DrawFinisher::Busy() && !DrawFinisher::OnFinisherThread();
     if ((finisherBusy || Busy()) && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw pipeline drain under the GPU lock (reason " + std::to_string(static_cast<unsigned>(reason)) + ", opcode " + std::to_string(opcode) + ")");
     if (finisherBusy) DrawFinisher::Get().Drain();
@@ -789,13 +860,10 @@ void DrawPipeline::Drain(DrainReason reason, std::uint32_t opcode, const char* s
         drainWaits.fetch_add(1, std::memory_order_release);
         idle.wait(lock);
     }
-    const auto index = static_cast<std::size_t>(reason);
-    ++drains[index];
-    ++drainOpcodes[std::min<std::uint32_t>(opcode, 0x100)];
-    drainWaitNs[index] += elapsedNs(start);
+    countDrain(reason, opcode, start);
     rethrowFailure();
     lock.unlock();
-    if (trace != nullptr) trace->Add(DrainScopes[index], site, start, std::chrono::steady_clock::now());
+    if (trace != nullptr) trace->Add(DrainScopes[static_cast<std::size_t>(reason)], site, start, std::chrono::steady_clock::now());
 }
 
 std::uint64_t DrawPipeline::DrainRequestsByOpcode(std::uint32_t opcode) {
@@ -872,6 +940,38 @@ DrawPipeline::QueuedWrite DrawPipeline::StoredBytes(std::uint64_t address, std::
         return QueuedWrite::Stored;
     }
     return answer;
+}
+
+bool DrawPipeline::LeavesBytes(std::uint64_t address, std::span<const std::byte> bytes, std::vector<Range>* unwritten) {
+    const auto end = address + bytes.size();
+    if (DrawFinisher::Overlap() && DrawFinisher::Get().PendingOverlaps(address, end)) return false;
+    std::lock_guard lock(mutex);
+    const auto overlaps = [&](const Range& range) { return address < range.second && range.first < end; };
+    std::vector<Range> open{{address, end}};
+    if (std::none_of(queuedWrites.begin(), queuedWrites.end(), [&](const auto& entry) { return overlaps(entry.first); })) {
+        if (unwritten != nullptr) *unwritten = std::move(open);
+        return true;
+    }
+    for (auto item = items.rbegin(); item != items.rend() && !open.empty(); ++item) {
+        if (std::none_of(item->writes.begin(), item->writes.end(), [&](const Range& range) { return std::any_of(open.begin(), open.end(), [&](const Range& part) { return part.first < range.second && range.first < part.second; }); })) continue;
+        if (!item->store) return false;
+        const auto storeEnd = item->labelAddress + item->labelBytes.size();
+        std::vector<Range> rest;
+        for (const auto& [from, to] : open) {
+            const auto first = std::max(from, item->labelAddress);
+            const auto last = std::min(to, storeEnd);
+            if (first >= last) {
+                rest.emplace_back(from, to);
+                continue;
+            }
+            if (std::memcmp(bytes.data() + (first - address), item->labelBytes.data() + (first - item->labelAddress), last - first) != 0) return false;
+            if (from < first) rest.emplace_back(from, first);
+            if (last < to) rest.emplace_back(last, to);
+        }
+        open = std::move(rest);
+    }
+    if (unwritten != nullptr) *unwritten = std::move(open);
+    return true;
 }
 
 void DrawPipeline::countWrites(const std::vector<Range>& writes, bool added) {

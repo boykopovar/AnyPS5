@@ -62,6 +62,43 @@ for (const directory of ["Media/Modules", "Media/Plugins"]) {
     }
   }
 }
+const container = new Uint8Array(1024);
+container.set([0x4f, 0x15, 0x3d, 0x1d]);
+for (const [main, library] of [[header, header], [container, container], [header, container], [container, header]]) {
+  const entries = [["title/eboot.bin", false, main], ["title/libfmod.prx", false, library], ["title/old.prx.guest.prx", false, library], ["title/sce_module/libc.prx", false, library]];
+  for (const selection of [await zipped(entries), entries.map(([path, , bytes]) => ({ path, file: new Blob([bytes]) }))]) {
+    const archive = new Archive(selection);
+    try {
+      const summary = await archive.inspect(() => {});
+      assert.equal(summary.root, "title/");
+      assert.equal(summary.name, "eboot.bin");
+      assert.deepEqual(archive.modules.map(item => item.name).sort(), ["libfmod.prx", "sce_module/libc.prx"]);
+      if (main !== header || library !== header) continue;
+      const input = await archive.conversionInput("linux", false, () => {});
+      assert(input.modules.some(module => module.name === "libfmod.prx"));
+      const written = [];
+      await packageArchive(archive, { executable: header, modules: [{ name: "app0/libfmod.prx.guest.prx", bytes: header }] }, "eboot.elf", libraryBundle, {
+        async directory(name) { written.push(name); },
+        async file(name) { written.push(name); return new WritableStream(); }
+      }, () => {}, true);
+      assert(written.includes("app0/libfmod.prx") && written.includes("app0/libfmod.prx.guest.prx"));
+    } finally { await archive.close(); }
+  }
+}
+for (const bytes of [header, container]) {
+  const archive = new Archive(await zipped([["title/main.prx", false, bytes], ["title/sce_module/libc.prx", false]]));
+  try {
+    assert.equal((await archive.inspect(() => {})).name, "main.prx");
+    assert.deepEqual(archive.modules.map(item => item.name), ["sce_module/libc.prx"]);
+  } finally { await archive.close(); }
+}
+{
+  const archive = new Archive(await zipped([["title/eboot.bin", false], ["title/libfmod.prx", false, container.subarray(0, 4)]]));
+  try {
+    assert.deepEqual((await archive.inspect(() => {})).warnings.find(warning => warning.key === "warnSelfModuleSkipped"),
+      { key: "warnSelfModuleSkipped", values: { names: "libfmod.prx" } });
+  } finally { await archive.close(); }
+}
 for (const directory of ["Media/Modules", "Media/Plugins"]) {
   const archive = new Archive(await zipped([
     ["title/main.elf", false],
@@ -366,6 +403,48 @@ for (const [entries, message] of [
   const archive = new Archive(await zipped(entries));
   try { await assert.rejects(archive.inspect(() => {}), { message }); }
   finally { await archive.close(); }
+}
+
+function selfFile(magic, encrypted = false) {
+  const bytes = new Uint8Array(0x400);
+  bytes.set(magic);
+  bytes[0x18] = 2;
+  bytes[0x20] = 4;
+  bytes[0x40] = encrypted ? 6 : 4;
+  return bytes;
+}
+const plainSelf = selfFile([0x4f, 0x15, 0x3d, 0x1d]);
+const kernelSelf = selfFile([0x54, 0x14, 0xf5, 0xee]);
+const encryptedSelf = selfFile([0x54, 0x14, 0xf5, 0xee], true);
+for (const [files, chosen] of [
+  [{ "eboot.bin": plainSelf, "helper.elf": header }, "eboot.bin"],
+  [{ "eboot.bin": kernelSelf, "helper.elf": header, "updater.elf": header }, "eboot.bin"],
+  [{ "EBOOT.BIN": plainSelf, "helper.elf": plainSelf }, "EBOOT.BIN"],
+  [{ "eboot.bin": header, "helper.elf": header }, "eboot.bin"],
+  [{ "eboot.bin": plainSelf, "eboot.elf": header, "helper.elf": header }, "eboot.elf"],
+  [{ "eboot.bin": encryptedSelf, "eboot.bin.esbak": header }, "eboot.bin.esbak"],
+  [{ "eboot.bin": header, "eboot.bin.esbak": header }, "eboot.bin"],
+  [{ "eboot.bin": encryptedSelf, "game.elf": header }, "game.elf"],
+  [{ "eboot.bin": encryptedSelf }, "eboot.bin"],
+  [{ "eboot.bin": encryptedSelf, "game.elf": header, "other.elf": header }, null],
+  [{ "eboot.elf": header, "eboot.dec.elf": header }, null],
+  [{ "game.self": plainSelf, "other.self": plainSelf }, null]
+]) {
+  for (const [root, refusal] of [["title/", /Found 2 executables next to sce_sys/], ["prx/", /This doesn't look like a PS5 app/]]) {
+    const entries = [...Object.entries(files).map(([name, bytes]) => [root + name, false, bytes]), [root + "sce_sys/param.json", false, new TextEncoder().encode("{}")]];
+    for (const selection of [await zipped(entries), entries.map(([name, , bytes]) => ({ path: name, file: new Blob([bytes]) }))]) {
+      const archive = new Archive(selection);
+      try {
+        if (chosen === null) await assert.rejects(archive.inspect(() => {}), refusal);
+        else {
+          const summary = await archive.inspect(() => {});
+          assert.equal(summary.name, chosen);
+          assert.equal(summary.root, root);
+          assert.equal(summary.files, entries.length);
+        }
+      } finally { await archive.close(); }
+    }
+  }
 }
 
 for (const cleanupRejects of [false, true]) {

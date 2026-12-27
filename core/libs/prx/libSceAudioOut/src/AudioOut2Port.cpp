@@ -288,7 +288,7 @@ extern "C" {
 
 int APS5_VABI sceAudioOut2PortCreate(AudioOut2ContextHandle ctx, const AudioOut2PortParam* params, AudioOut2PortHandle* port) try {
     const AudioOutCall call;
-    auto* context = AudioOut2FindContext(ctx);
+    const auto context = AudioOut2FindContext(ctx);
     if (!context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
     if (!params || !port) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
     AudioOut2PortParam local{};
@@ -324,7 +324,7 @@ int APS5_VABI sceAudioOut2PortCreate(AudioOut2ContextHandle ctx, const AudioOut2
     entry = AudioOut2Port{};
     entry.used = true;
     entry.generation = ++g_portGeneration;
-    entry.context = context;
+    entry.context = context.get();
     entry.type = local.port_type;
     entry.dataFormat = local.data_format;
     entry.samplingFreq = local.sampling_freq;

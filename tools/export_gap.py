@@ -8,6 +8,8 @@ the format tools/stubgen.py --nids takes.
 """
 import argparse
 from bisect import bisect_right
+import errno
+import io
 import os
 import re
 import sys
@@ -601,6 +603,32 @@ def normalize_module(name):
     return name
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="report the console exports an AnyPS5 library does not provide")
     parser.add_argument("--module", action="append", default=[], help="AnyPS5 library to report on, e.g. libScePad; repeat for several")
@@ -666,9 +694,12 @@ def main(argv=None):
                 raise GapError(f"{destination}: cannot write output: {error.strerror or error}") from error
         else:
             for nid in missing_nids:
-                print(nid)
+                write_stdout(nid + "\n")
         for line in report:
-            print(line, file=sys.stdout if args.out is not None else sys.stderr)
+            if args.out is not None:
+                write_stdout(line + "\n")
+            else:
+                print(line, file=sys.stderr)
     except GapError as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 2

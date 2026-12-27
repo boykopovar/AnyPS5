@@ -71,6 +71,19 @@ inline constexpr std::uint32_t ReferenceZero = 3u;
 [[nodiscard]] inline std::uint32_t Reference(std::uint32_t state) { return (state >> ReferenceShift) & 0x3u; }
 }
 
+namespace VolumeFilter {
+
+inline constexpr std::uint32_t NearestSlice = 1u << 0u;
+inline constexpr std::uint32_t BlendSlices = 1u << 1u;
+inline constexpr std::uint32_t Truncate = 1u << 2u;
+inline constexpr std::uint32_t Periodic = 1u << 3u;
+inline constexpr std::uint32_t ReduceMin = 1u << 4u;
+inline constexpr std::uint32_t ReduceMax = 1u << 5u;
+inline constexpr std::uint32_t HoldsBaseLevel = 1u << 6u;
+inline constexpr std::uint32_t LevelZeroReadsBaseLevel = 1u << 7u;
+
+}
+
 namespace VolumeGather {
 inline constexpr std::uint32_t ClampXShift = 0u;
 inline constexpr std::uint32_t ClampYShift = 3u;
@@ -121,7 +134,7 @@ struct ImageResource {
     bool adjustedSample = false;
     bool flatLineCompatible = true;
     bool flatVolumeLineCompatible = true;
-    bool dimensionQueryOnly = true;
+    bool dimensionQueryOnly = false;
     bool sampledOnly = true;
     bool foldTexelOffsetsOnly = false;
     bool cubeTexelOffsetsOnly = false;
@@ -203,8 +216,16 @@ inline bool SamplesBaseLevelIfUnnormalized(const SamplerResource& sampler) {
     return (sampler.uses & (SamplerUseImplicitLod | SamplerUseGradient)) != 0u && (sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseImplicitLod | SamplerUseGradient | SamplerUseNonZeroLod | SamplerUseOffset)) == 0u && !sampler.depthCompare;
 }
 
+inline bool SamplesScaledIfUnnormalized(const SamplerResource& sampler) {
+    return sampler.table == NoTable && !sampler.depthCompare && (sampler.uses & SamplerUseNonZeroLod) != 0u && (sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseNonZeroLod | SamplerUseOffset)) == 0u;
+}
+
 inline bool MirrorsIfUnnormalized(const SamplerResource& sampler) {
     return sampler.table == NoTable && !sampler.depthCompare && sampler.uses != 0u && ((sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseOffset | SamplerUseNonZeroLod)) == 0u || SamplesBaseLevelIfUnnormalized(sampler));
+}
+
+inline bool ScalesIfUnnormalized(const SamplerResource& sampler) {
+    return sampler.table == NoTable && !sampler.depthCompare && sampler.uses != 0u && (sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseImplicitLod | SamplerUseOffset | SamplerUseNonZeroLod)) == 0u;
 }
 
 inline bool AppliesLodBiasInShader(const SamplerResource& sampler) {

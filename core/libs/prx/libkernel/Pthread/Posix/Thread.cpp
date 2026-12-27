@@ -2,6 +2,7 @@
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
 #include "prx/libkernel/Pthread/include/Cond.hpp"
 #include "prx/libkernel/Pthread/include/Rwlock.hpp"
+#include "prx/libkernel/Socket/include/SocketPoll.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include <array>
@@ -15,6 +16,7 @@
 #include "../include/Pthread.hpp"
 #include "Common.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include <atomic>
 #include <mutex>
 #include <cstring>
@@ -477,6 +479,7 @@ struct RegisterPthreadOnLoad {
             reinterpret_cast<decltype(sync.condTimedwait)>(scePthreadCondTimedwait),
             __pthread_cleanup_push_imp_nid_postfix,
             __pthread_cleanup_pop_imp_nid_postfix,
+            KernelReapRaisedDeliveries_nid_no_patch,
         };
         RegisterPthreadSyncForwards_nid_no_patch(&sync);
     }
@@ -490,7 +493,10 @@ int APS5_VABI pthread_rename_np_nid_postfix(Pthread thread, const char* name) {
 
 int APS5_VABI pthread_getname_np_nid_postfix(Pthread thread, char* name) {
     if (!thread) return PosixThread::GUEST_ESRCH;
-    if (!name) return PosixThread::GUEST_EFAULT;
+    if (!name) {
+        *__error_nid_postfix() = PosixThread::GUEST_EFAULT;
+        return PosixThread::GUEST_EFAULT;
+    }
     auto registered = LockRegisteredGuestThread(thread);
     if (!registered) return PosixThread::GUEST_ESRCH;
     // A joined thread answers ESRCH on the console (PS5 firmware 13.60); the object is retained
@@ -572,15 +578,17 @@ void APS5_VABI pthread_yield_nid_postfix(void) {
 
 unsigned int APS5_VABI sleep_nid_postfix(unsigned int seconds) {
     ThreadCancel::Check();
-    {
-        const auto deadline = TimedWait::DeadlineNanos(static_cast<std::uint64_t>(seconds) * 1000000ULL);
+    SleepGuestNanos(static_cast<std::uint64_t>(seconds) * 1000000000ULL, true, [](std::uint64_t nanos) {
+        const auto deadline = TimedWait::DeadlineNanos((nanos + 999ULL) / 1000ULL);
         std::mutex mutex;
         TimedWait::Condition condition;
         std::unique_lock lock(mutex);
         while (!ThreadCancel::Requested()) {
             if (!ThreadCancel::Wait(condition, lock, deadline)) break;
         }
-    }
+        lock.unlock();
+        ThreadCancel::Check();
+    });
     ThreadCancel::Check();
     return 0;
 }

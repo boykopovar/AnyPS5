@@ -36,16 +36,20 @@ int APS5_VABI sceNpSpeechToTextGetEvent() {
 
 int APS5_VABI sceNpSpeechToTextInitialize(const void* param) {
     if (param == nullptr) return SCE_NP_STT_ERROR_INVALID_ARGUMENT;
-    std::uint8_t bytes[64];
+    std::uint8_t header[sizeof(std::uint32_t)];
     const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(bytes, param, sizeof(bytes));
+    bool copied = GuestCopyIn_nid_no_patch(header, param, sizeof(header));
     errno = savedErrno;
-    if (!copied) return SCE_NP_STT_ERROR_INVALID_ARGUMENT;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     std::uint32_t value;
-    std::memcpy(&value, bytes, sizeof(value));
+    std::memcpy(&value, header, sizeof(value));
     if (value != INITIALIZE_PARAM_VALUE) return SCE_NP_STT_ERROR_INVALID_ARGUMENT;
-    for (std::size_t index = 4; index < sizeof(bytes); ++index) {
-        if (bytes[index] != 0) return SCE_NP_STT_ERROR_INVALID_ARGUMENT;
+    std::uint8_t tail[64 - sizeof(header)];
+    copied = GuestCopyIn_nid_no_patch(tail, static_cast<const std::uint8_t*>(param) + sizeof(header), sizeof(tail));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
+    for (std::size_t index = 0; index < sizeof(tail); ++index) {
+        if (tail[index] != 0) return SCE_NP_STT_ERROR_INVALID_ARGUMENT;
     }
     NotImplemented_nid_no_patch(__func__);
 }

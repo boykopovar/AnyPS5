@@ -1,0 +1,20 @@
+if(BUILD_TESTING)
+    add_test(NAME agc_driver_split_table_call_parallel_part_builds_gpu_rounds COMMAND agc_driver_split_table_call_driver_tests)
+    add_test(NAME agc_driver_split_table_call_parallel_part_builds_cpu_rounds COMMAND agc_driver_split_table_call_driver_tests --cpu-rounds)
+    add_test(NAME agc_driver_split_table_call_parallel_part_builds_table_sequence COMMAND agc_driver_split_table_call_driver_tests --table-sequence)
+    add_test(NAME agc_driver_split_table_call_parallel_part_builds_two_sites COMMAND agc_driver_split_table_call_driver_tests --two-sites)
+    add_test(NAME agc_driver_split_table_call_parallel_part_builds_held_background COMMAND agc_driver_split_table_call_driver_tests --held-background)
+    set(splitTableCallParallelPartBuilds agc_driver_split_table_call_parallel_part_builds_gpu_rounds agc_driver_split_table_call_parallel_part_builds_cpu_rounds agc_driver_split_table_call_parallel_part_builds_table_sequence agc_driver_split_table_call_parallel_part_builds_two_sites agc_driver_split_table_call_parallel_part_builds_held_background)
+    set_tests_properties(${splitTableCallParallelPartBuilds} PROPERTIES
+        ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_PARALLEL_SPLIT_PART_BUILDS=1"
+        SKIP_RETURN_CODE 77 TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    set_tests_properties(agc_driver_split_table_call_parallel_part_builds_gpu_rounds PROPERTIES PASS_REGULAR_EXPRESSION "a batch of [0-9]+ rounds ran [1-9][0-9]*.*split table call driver test passed")
+    set_tests_properties(agc_driver_split_table_call_parallel_part_builds_cpu_rounds PROPERTIES FAIL_REGULAR_EXPRESSION "rounds selected on the GPU")
+    set_tests_properties(agc_driver_split_table_call_parallel_part_builds_table_sequence PROPERTIES PASS_REGULAR_EXPRESSION "1100 callees, [0-9]+ state slots.*60 callees, [0-9]+ state slots.*split table call driver test passed")
+    set_tests_properties(agc_driver_split_table_call_parallel_part_builds_two_sites PROPERTIES PASS_REGULAR_EXPRESSION "2 table call sites merged into one at pc 0x[0-9a-f]+, selecting the site in s[0-9]+.*split table call driver test passed")
+    set_tests_properties(agc_driver_split_table_call_parallel_part_builds_held_background PROPERTIES
+        ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_PARALLEL_SPLIT_PART_BUILDS=1;APS5_BACKGROUND_COMPILE_BUILDS=1")
+    if(WIN32)
+        set_tests_properties(${splitTableCallParallelPartBuilds} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
