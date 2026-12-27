@@ -384,18 +384,19 @@ void Run() {
         auto* const straddleSlot = reinterpret_cast<LibreSsl3Certificate**>(straddle.SlotAddress());
         LibreSsl::Bio* straddleBio = BIO_new_mem_buf_nid_postfix(Certificate.data(), static_cast<int>(Certificate.size()));
         Require(straddleBio != nullptr, "bio for the writable straddling slot");
-        bool rejectedStraddle = false;
+        bool accepted = false;
+        LibreSsl3Certificate* straddleResult = nullptr;
         try {
-            d2i_X509_bio_nid_postfix(straddleBio, straddleSlot);
-        } catch (const std::invalid_argument&) {
-            rejectedStraddle = true;
+            straddleResult = d2i_X509_bio_nid_postfix(straddleBio, straddleSlot);
+            accepted = true;
+        } catch (const std::exception&) {
+            accepted = false;
         }
         BIO_free_nid_postfix(straddleBio);
-        Require(rejectedStraddle, "a slot spanning two writable pages is rejected");
-        std::uintptr_t slotValue = 1;
-        std::memcpy(&slotValue, straddle.SlotAddress(), sizeof(slotValue));
-        Require(slotValue == 0, "a slot spanning two writable pages is not written");
-        Require(allocations == baseline, "a slot spanning two writable pages allocates nothing");
+        Require(accepted && straddleResult != nullptr && *straddleSlot == straddleResult,
+                "a slot spanning two writable pages receives the certificate");
+        FreeCertificate_nid_no_patch(straddleResult);
+        Require(allocations == baseline, "a slot spanning two writable pages releases the certificate");
     }
 
     {

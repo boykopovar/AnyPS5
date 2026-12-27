@@ -369,32 +369,8 @@
 #include <span>
 #include <stdexcept>
 #include <vector>
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#else
-#include <unistd.h>
-#endif
 
 namespace {
-
-std::size_t HostPageSize() {
-    static const std::size_t size = [] {
-#ifdef _WIN32
-        SYSTEM_INFO info{};
-        GetSystemInfo(&info);
-        const std::size_t page = info.dwPageSize;
-#else
-        const long raw = sysconf(_SC_PAGESIZE);
-        const std::size_t page = raw > 0 ? static_cast<std::size_t>(raw) : 4096u;
-#endif
-        return page != 0 && (page & (page - 1)) == 0 ? page : 4096u;
-    }();
-    return size;
-}
 
 constexpr int ErrLibRsa = 4;
 constexpr int ErrLibEvp = 6;
@@ -1777,9 +1753,6 @@ LibreSsl3Certificate* APS5_VABI d2i_X509_bio_nid_postfix(LibreSsl::Bio* bio, Lib
         LibreSsl3Certificate* previous = nullptr;
         if (!CopyGuestIn(&previous, output, sizeof(previous)))
             throw std::invalid_argument("d2i_X509_bio: unreadable output pointer");
-        const std::size_t pageSize = HostPageSize();
-        if (reinterpret_cast<std::uintptr_t>(output) % pageSize + sizeof(LibreSsl3Certificate*) > pageSize)
-            throw std::invalid_argument("d2i_X509_bio: output slot crosses a page boundary");
         std::int32_t* references = nullptr;
         if (previous) {
             references = &reinterpret_cast<LibreSsl3X509*>(previous)->references;
