@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "Recompiler.hpp"
+#include "TestPart.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
@@ -343,8 +344,12 @@ void ExpectFailure(AgcDriver::VulkanDevice& device, const Program& program, cons
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        const std::string only = argc > 1 ? argv[1] : "";
+        Require(only.empty() || only == "samplers" || only == "other", "image sample unnormalized: unknown section " + only);
+        const auto part = argc > 2 ? ParseTestPart(argv[2]) : TestPart{};
+        Require(part.count == 1u || only == "samplers", "image sample unnormalized: only samplers runs in parts");
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         FillTexture(SingleLevel, 1);
@@ -358,7 +363,9 @@ int main() {
         fromLevelOne[3] |= 1u << 12u;
         const bool driverSamplesUnnormalizedAboveMipZero = device->DeviceName().find("llvmpipe") == std::string::npos;
         const auto offsetCoordinates = OffsetCoordinates();
-        for (const auto& sampler : Samplers) {
+        for (std::size_t index = 0; index < Samplers.size() && only != "other"; ++index) {
+            if (!part.Holds(index)) continue;
+            const auto& sampler = Samplers[index];
             const auto singleSamples = Run(*device, Plain, single, sampler.words, coordinates);
             Check(Plain, sampler, {0u}, "1-level image", coordinates, singleSamples);
             const auto multiSamples = Run(*device, Plain, multi, sampler.words, coordinates);
@@ -380,6 +387,10 @@ int main() {
             Check(LevelZero, sampler, {0u}, "4-level view", coordinates, levelZeroChain);
             Require(levelZeroChain == levelZeroSingle, std::string(sampler.name) + ": a 4-level view read by image_sample_lz does not sample its base level like a 1-level image");
             if (driverSamplesUnnormalizedAboveMipZero) Check(LevelZero, sampler, {1u}, "3-level view starting at mip 1", levelOneCoordinates, Run(*device, LevelZero, fromLevelOne, sampler.words, levelOneCoordinates));
+        }
+        if (only == "samplers") {
+            std::puts("image sample unnormalized sampler tests passed");
+            return 0;
         }
         constexpr std::array<SamplerCase, 6> AnisotropicSamplers{{
             {"16x anisotropic linear clamp-to-last-texel, point mips", {0x00008892u, 0x00fff000u, 0x05f00000u, 0u}, true, true},

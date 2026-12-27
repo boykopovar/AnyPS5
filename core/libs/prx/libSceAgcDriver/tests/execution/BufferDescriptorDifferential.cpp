@@ -573,6 +573,16 @@ void VertexAttributeRefusal(AgcDriver::VulkanDevice& device, const GuestBlock& g
 
 int main(int argc, char** argv) {
     try {
+        std::string only = argc > 1 ? argv[1] : "";
+        std::span<const NamedProgram> programs(Programs);
+        const auto named = std::ranges::find_if(Programs, [&only](const NamedProgram& program) { return only == program.name; });
+        const bool oneProgram = named != Programs.end();
+        if (oneProgram) {
+            programs = std::span<const NamedProgram>(&*named, 1u);
+            only.clear();
+        }
+        constexpr std::array<std::string_view, 6> sections{"formats", "bounds", "null", "type", "reserved", "vertex"};
+        Require(only.empty() || std::ranges::find(sections, only) != sections.end(), "buffer descriptor differential: unknown section or program " + only);
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         device->WaitForPipelineJournalReplay();
@@ -595,16 +605,6 @@ int main(int argc, char** argv) {
             std::memcpy(guest.At(SourceOffset + word * 4u), &value, 4u);
         }
         std::memcpy(guest.At(SourceOffset), specials.data(), sizeof(specials));
-        std::string only = argc > 1 ? argv[1] : "";
-        std::span<const NamedProgram> programs(Programs);
-        const auto named = std::ranges::find_if(Programs, [&only](const NamedProgram& program) { return only == program.name; });
-        const bool oneProgram = named != Programs.end();
-        if (oneProgram) {
-            programs = std::span<const NamedProgram>(&*named, 1u);
-            only.clear();
-        }
-        constexpr std::array<std::string_view, 6> sections{"formats", "bounds", "null", "type", "reserved", "vertex"};
-        Require(only.empty() || std::ranges::find(sections, only) != sections.end(), "buffer descriptor differential: unknown section or program " + only);
         Differential differential(*device, guest);
         if (only.empty() || only == "formats") FormatMatrix(differential, guest, programs);
         if (only.empty() || only == "bounds") BoundsMatrix(differential, guest, programs);

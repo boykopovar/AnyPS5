@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
+#include "TestPart.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -319,19 +320,6 @@ void RunRuntimeFormat(AgcDriver::VulkanDevice& device, GuestBlock& guest, const 
     }
 }
 
-struct Part {
-    std::uint32_t index = 0;
-    std::uint32_t count = 1;
-    bool Holds(std::size_t item) const { return item % count == index; }
-};
-
-Part ParsePart(const std::string& value) {
-    Part part;
-    char rest = 0;
-    Require(std::sscanf(value.c_str(), "%u/%u%c", &part.index, &part.count, &rest) == 2 && part.index < part.count, "formatted store dst_sel: the part must be K/N with K < N, not " + value);
-    return part;
-}
-
 }
 
 int main(int argc, char** argv) {
@@ -339,7 +327,7 @@ int main(int argc, char** argv) {
         const std::string only = argc > 1 ? argv[1] : "";
         constexpr std::array<std::string_view, 5> sections{"fixed_untyped", "fixed_d16", "fixed_typed", "runtime_untyped", "runtime_d16"};
         Require(only.empty() || std::ranges::find(sections, only) != sections.end(), "formatted store dst_sel: unknown section " + only);
-        const auto part = argc > 2 ? ParsePart(argv[2]) : Part{};
+        const auto part = argc > 2 ? ParseTestPart(argv[2]) : TestPart{};
         const auto selected = [&only](std::string_view section) { return only.empty() || only == section; };
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
