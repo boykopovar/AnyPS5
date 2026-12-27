@@ -102,7 +102,9 @@ bool SameColor(const Color& a, const Color& b, const char* function) {
 static_assert(offsetof(StoredColor, refCount) == 0);
 
 bool IsReleasable(const Color& color) {
-    return !IsOutOfLine(color) || IsGuestWritable(Stored(color), sizeof(StoredColor::refCount));
+    if (!IsOutOfLine(color)) return true;
+    StoredColor* const stored = Stored(color);
+    return reinterpret_cast<std::uintptr_t>(stored) % alignof(StoredColor) == 0 && IsGuestWritable(stored, sizeof(stored->refCount));
 }
 
 void Deref(const Color& color) {
