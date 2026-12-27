@@ -241,11 +241,11 @@ class Symbolizer:
     def candidate_path(self, name):
         paths = list(self.files.get(name.lower(), {}).values())
         if len(paths) <= 1:
-            return paths[0] if paths else None
+            return (paths[0], None) if paths else (None, None)
         identity = self.headers.get(name.lower())
         if identity is None and not self.unverified:
             self.warn(f"{name}: the samples have no '# module' record; multiple candidates stay unsymbolized")
-            return None
+            return None, None
         matches = []
         for path in paths:
             try:
@@ -254,14 +254,14 @@ class Symbolizer:
                 self.warn(f"{name}: {path}: {error}")
                 continue
             if identity is None or identity == (candidate.size, candidate.timestamp):
-                matches.append(path)
+                matches.append((path, candidate))
         if len(matches) == 1:
             return matches[0]
         if matches:
             self.warn(f"{name}: ambiguous module candidates; matching size and timestamp do not identify one file, so frames stay unsymbolized")
         else:
             self.warn(f"{name}: no module candidate matches the sampled size and timestamp; frames stay unsymbolized")
-        return None
+        return None, None
 
     def module(self, name):
         if name in self.modules:
@@ -271,12 +271,13 @@ class Symbolizer:
             self.warn(f"{name}: multiple sampled modules share this name, so their frames stay unsymbolized")
             self.modules[name] = None
             return None
-        path = self.candidate_path(name)
+        path, module = self.candidate_path(name)
         if path is not None:
-            try:
-                module = PeModule(path)
-            except (OSError, ValueError, struct.error) as error:
-                self.warn(f"{name}: {error}")
+            if module is None:
+                try:
+                    module = PeModule(path)
+                except (OSError, ValueError, struct.error) as error:
+                    self.warn(f"{name}: {error}")
             if module is not None and name.lower() not in self.headers and not self.unverified:
                 self.warn(f"{name}: the samples have no '# module' record for it, so {path} may be another build; its frames stay unsymbolized (--unverified symbolizes them anyway)")
                 module = None
