@@ -142,28 +142,15 @@ struct WeekRule {
 constexpr WeekRule WeekRules[] = {{"en_US", 1, 1}, {"de_DE", 2, 4}, {"fr_FR", 2, 4},
                                   {"en_GB", 2, 4}, {"ar_EG", 7, 1}, {"ja_JP", 1, 1}};
 
-bool OpensWithWeekRule(const WeekRule& rule) {
-    std::int32_t status = 0;
-    UCalendar* calendar = nullptr;
-    try {
-        calendar = ucal_open_nid_postfix(u"UTC", 3, rule.locale, DefaultType, &status);
-    } catch (const std::runtime_error&) {
-        Require(status == 0);
-        return false;
-    }
-    Require(calendar && status <= 0);
-    Require(ucal_getAttribute_nid_postfix(calendar, 1) == rule.firstDay, rule.locale);
-    Require(ucal_getAttribute_nid_postfix(calendar, 2) == rule.minimalDays, rule.locale);
-    ucal_close_nid_postfix(calendar);
-    return true;
-}
-
 void WeekRulesMatch() {
-    for (const auto& rule : WeekRules) Require(OpensWithWeekRule(rule), rule.locale);
-}
-
-void WeekRulesMatchOrThrow() {
-    for (const auto& rule : WeekRules) OpensWithWeekRule(rule);
+    for (const auto& rule : WeekRules) {
+        std::int32_t status = 0;
+        auto* calendar = ucal_open_nid_postfix(u"UTC", 3, rule.locale, DefaultType, &status);
+        Require(calendar && status <= 0, rule.locale);
+        Require(ucal_getAttribute_nid_postfix(calendar, 1) == rule.firstDay, rule.locale);
+        Require(ucal_getAttribute_nid_postfix(calendar, 2) == rule.minimalDays, rule.locale);
+        ucal_close_nid_postfix(calendar);
+    }
 }
 
 void LateData(const std::string& directory) {
@@ -173,7 +160,7 @@ void LateData(const std::string& directory) {
     } catch (const std::runtime_error&) {
     }
     RegisterData(directory);
-    WeekRulesMatchOrThrow();
+    WeekRulesMatch();
 }
 
 void SetGuestZone(const char* zone) {
@@ -286,6 +273,32 @@ void HandlesAreIndependent() {
     RequireThrows([&] { ucal_clone_nid_postfix(clone, &status); });
     RequireThrows([&] { ucal_clone_nid_postfix(nullptr, &status); });
     Require(status == 0);
+}
+
+void DateFormatCalendar() {
+    constexpr std::int32_t PatternStyle = -2;
+    std::int32_t status = 0;
+    auto* format = udat_open_nid_postfix(PatternStyle, PatternStyle, "en_US", u"UTC", 3, u"yyyy-MM-dd", 10, &status);
+    Require(format && status <= 0);
+    auto* calendar = const_cast<UCalendar*>(udat_getCalendar_nid_postfix(format));
+    Require(calendar && udat_getCalendar_nid_postfix(format) == calendar);
+    SetMillis(calendar, November2023);
+    Require(Get(calendar, Year) == 2023 && Get(calendar, DayOfMonth) == 14);
+    std::array<char16_t, 16> text{};
+    status = 0;
+    Require(udat_format_nid_postfix(format, 0.0, text.data(), 16, nullptr, &status) == 10 && status == 0);
+    Require(std::u16string_view(text.data()) == u"1970-01-01" && Get(calendar, Year) == 2023);
+
+    auto* clone = ucal_clone_nid_postfix(calendar, &status);
+    Require(clone && clone != calendar && status == 0);
+    RequireThrows([&] { ucal_close_nid_postfix(calendar); });
+    Require(Get(calendar, Year) == 2023);
+    udat_close_nid_postfix(format);
+    RequireThrows([&] { ucal_get_nid_postfix(calendar, Year, &status); });
+    RequireThrows([&] { ucal_close_nid_postfix(calendar); });
+    RequireThrows([&] { udat_getCalendar_nid_postfix(format); });
+    Require(status == 0 && Get(clone, Year) == 2023);
+    ucal_close_nid_postfix(clone);
 }
 
 void LocaleSelectsWeekAndType() {
@@ -422,11 +435,12 @@ void DisplayNames() {
     CheckText(u"EST", name(newYork, 1, "en_US"));
     CheckText(u"EDT", name(newYork, 3, "en_US"));
     CheckText(u"heure normale d\u2019Europe centrale", name(paris, 0, "fr_FR"));
+    CheckText(u"Mitteleurop\u00e4ische Normalzeit", name(paris, 0, "de_DE"));
     CheckPreflight(3, name(newYork, 1, "en_US"));
 
     std::int32_t localeStatus = 0;
-    for (const auto& [fallback, locale, expected] : {std::tuple{"fr_FR", "de_DE", u"heure normale d\u2019Europe centrale"},
-                                                     std::tuple{"en_US", "es_ES", u"Central European Standard Time"}}) {
+    for (const auto& [fallback, locale, expected] : {std::tuple{"fr_FR", "tlh", u"heure normale d\u2019Europe centrale"},
+                                                     std::tuple{"en_US", "qaa", u"Central European Standard Time"}}) {
         uloc_setDefault_nid_postfix(fallback, &localeStatus);
         std::array<char16_t, 64> text{};
         std::int32_t status = 0;
@@ -587,7 +601,8 @@ void PageBoundaries() {
 }
 
 void BundledData() {
-    WeekRulesMatchOrThrow();
+    WeekRulesMatch();
+    DateFormatCalendar();
     ZoneEnumerations();
     CalendarKeywords();
     CanonicalZones();
@@ -598,15 +613,12 @@ void BundledData() {
     Require(std::u16string_view(buffer.data()) == u"Europe/Paris");
 }
 
-void MissingZoneNamesThrow(const std::string& directory) {
+void ZoneNamesComeFromTheBundle(const std::string& directory) {
     RegisterData(directory, false);
     auto* calendar = Open(u"Europe/Paris", "en_US");
-    std::array<char16_t, 64> buffer{};
-    std::int32_t status = 0;
-    RequireThrows([&] {
-        ucal_getTimeZoneDisplayName_nid_postfix(calendar, 0, "en_US", buffer.data(), 64, &status);
+    CheckText(u"Central European Standard Time", [=](char16_t* result, std::int32_t capacity, std::int32_t* status) {
+        return ucal_getTimeZoneDisplayName_nid_postfix(calendar, 0, "en_US", result, capacity, status);
     });
-    Require(status == 0 && buffer[0] == 0);
     ucal_close_nid_postfix(calendar);
 }
 
@@ -699,13 +711,14 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (mode == "no-zone-names") {
-            MissingZoneNamesThrow(argv[1]);
+            ZoneNamesComeFromTheBundle(argv[1]);
             return 0;
         }
         SelectHostZone();
         RegisterData(argv[1]);
         FieldsFollowTheZone();
         HandlesAreIndependent();
+        DateFormatCalendar();
         LocaleSelectsWeekAndType();
         WeekRulesMatch();
         GregorianChange();

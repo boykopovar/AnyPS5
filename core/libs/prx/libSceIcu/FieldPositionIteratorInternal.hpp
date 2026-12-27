@@ -1,5 +1,5 @@
 #pragma once
-#include "prx/libSceIcu/RecoveredSignatures.hpp"
+#include "prx/libSceIcu/FieldPositionIterator.hpp"
 #include <cstdint>
 #include <memory>
 #include <mutex>

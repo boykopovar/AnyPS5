@@ -301,6 +301,7 @@ void CollectPixelInputs(const IrProgram& program, const ShaderPixelInputInfo* pi
                 }
                 read[input] = true;
                 interpolated[input] = true;
+                if (program.Metadata().pixelIteratesSamples && input < 32u && (program.Metadata().pixelSampleInputs >> input & 1u) != 0u) AddInput(info, StageInputKind::SampleId, 0, 1, "gl_SampleID");
             } else if (inst->Opcode() == IrOpcode::GetInterpolationParameter) {
                 const auto input = inst->Argument(0)->Resolve()->ImmediateU32();
                 const auto mode = inst->Argument(2)->Resolve()->ImmediateU32();
@@ -606,7 +607,7 @@ void CollectSamplerUses(const IrProgram& program, ShaderInfo& info) {
                 return Fail("image instruction references an unknown sampler");
             }
             auto& sampler = info.samplers[memory.sampler];
-            sampler.uses = static_cast<std::uint16_t>(sampler.uses | SamplerUseOf(inst->Opcode(), memory.imageSampleFlags, program.Resources().stage));
+            sampler.uses = static_cast<std::uint16_t>(sampler.uses | SamplerUseOf(inst->Opcode(), memory.imageSampleFlags, program.Resources().stage) | (memory.imagePacked ? SamplerUsePackedGather : 0u));
         }
     }
 }
