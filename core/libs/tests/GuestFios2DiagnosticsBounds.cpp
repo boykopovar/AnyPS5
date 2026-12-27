@@ -235,7 +235,6 @@ void TestDebugDumpOpConcurrentDelete() {
     std::atomic<SceFiosOp> currentOp{0};
     std::atomic<bool> stop{false};
     std::atomic<std::uint64_t> observedValid{0};
-    std::atomic<std::uint64_t> observedInvalid{0};
 
     auto dumpLoop = [&] {
         char dumpBuf[256];
@@ -249,7 +248,6 @@ void TestDebugDumpOpConcurrentDelete() {
             const char* res = sceFiosDebugDumpOp(op, dumpBuf, sizeof(dumpBuf));
             Require(res == dumpBuf);
             if (std::strncmp(dumpBuf, "Invalid op ", 11) == 0) {
-                observedInvalid.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
             int parsedOp = 0;
@@ -267,7 +265,7 @@ void TestDebugDumpOpConcurrentDelete() {
                 Require(parsedError == 1u);
                 Require(std::strcmp(parsedPath, pathA.c_str()) == 0 || std::strcmp(parsedPath, pathB.c_str()) == 0);
             }
-            observedValid.fetch_add(1, std::memory_order_relaxed);
+            observedValid.fetch_add(1, std::memory_order_release);
         }
     };
 
@@ -281,7 +279,13 @@ void TestDebugDumpOpConcurrentDelete() {
             : sceFiosFileExists(nullptr, pathB.c_str(), nullptr);
         Require(op > 0);
         currentOp.store(op, std::memory_order_release);
-        std::this_thread::yield();
+        if (iteration == 0) {
+            while (observedValid.load(std::memory_order_acquire) == 0) {
+                std::this_thread::yield();
+            }
+        } else {
+            std::this_thread::yield();
+        }
         sceFiosOpDelete(op);
         if (useA) {
             const SceFiosOp churn = sceFiosFileExists(nullptr, pathB.c_str(), nullptr);
@@ -292,7 +296,7 @@ void TestDebugDumpOpConcurrentDelete() {
     stop.store(true, std::memory_order_relaxed);
     dumperA.join();
     dumperB.join();
-    Require(observedValid.load(std::memory_order_relaxed) > 0 || observedInvalid.load(std::memory_order_relaxed) > 0);
+    Require(observedValid.load(std::memory_order_acquire) > 0);
     sceFiosTerminate();
 }
 
