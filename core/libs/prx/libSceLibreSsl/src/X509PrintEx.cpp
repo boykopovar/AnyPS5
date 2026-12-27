@@ -50,6 +50,8 @@ constexpr int NidEcPublicKey = 408;
 constexpr int NidDsaWithSha224 = 802;
 constexpr int NidDsaWithSha256 = 803;
 constexpr int NidRsaSsaPss = 912;
+constexpr int NidX25519 = 950;
+constexpr int NidEd25519 = 952;
 
 struct Asn1Type {
     std::int32_t type;
@@ -666,7 +668,22 @@ bool ValidEcPublicKeyPoint(int curveNid, const std::vector<unsigned char>& rawKe
     }
 }
 
-bool PrintPublicKey(LibreSsl::Bio* bio, const void* guestKey) {
+bool PrintEcxPublicKey(LibreSsl::Bio* bio, int nid, const std::vector<unsigned char>& key) {
+    if (!WriteIndent(bio, 16)) return false;
+    if (!WriteBytes(bio, std::string(nid == NidEd25519 ? "Ed25519" : "X25519") + " Public-Key:\n")) return false;
+    if (!WriteIndent(bio, 16) || !WriteBytes(bio, "pub:\n")) return false;
+    for (std::size_t i = 0; i < key.size(); ++i) {
+        if (i % 15 == 0 && !WriteIndent(bio, 20)) return false;
+        std::string piece = ByteHexLower(key[i]);
+        if (i + 1 != key.size()) piece.push_back(':');
+        if (i % 15 == 14 || i + 1 == key.size()) piece.push_back('\n');
+        if (!WriteBytes(bio, piece)) return false;
+    }
+    return true;
+}
+
+bool PrintPublicKey(LibreSsl::Bio* bio, const void* guestKey, bool libressl4) {
+    const std::string rsaLabel = libressl4 ? "RSA " : "";
     if (!WriteBytes(bio, "        Subject Public Key Info:\n")) return false;
     if (!WriteBytes(bio, "            Public Key Algorithm: ")) return false;
     if (!guestKey) throw std::invalid_argument("X509_print_ex: null public key");
@@ -693,7 +710,7 @@ bool PrintPublicKey(LibreSsl::Bio* bio, const void* guestKey) {
         const bool hasN = ExtractBignumBytes(rsa.n, nBytes, nNeg, nBits, __func__);
         const bool hasE = ExtractBignumBytes(rsa.e, eBytes, eNeg, eBits, __func__);
         if (!WriteIndent(bio, 16)) return false;
-        const std::string header = "Public-Key: (" + Decimal(static_cast<std::uint64_t>(nBits)) + " bit)\n";
+        const std::string header = rsaLabel + "Public-Key: (" + Decimal(static_cast<std::uint64_t>(nBits)) + " bit)\n";
         if (!WriteBytes(bio, header)) return false;
         if (hasN && !WriteAsn1Bn(bio, "Modulus:", nBytes, nNeg, 16)) return false;
         if (hasE && !WriteAsn1Bn(bio, "Exponent:", eBytes, eNeg, 16)) return false;
@@ -717,7 +734,7 @@ bool PrintPublicKey(LibreSsl::Bio* bio, const void* guestKey) {
             return WriteBytes(bio, "            Unable to load Public Key\n");
         const int modBits = BitLengthOfBigEndian(nBytes);
         if (!WriteIndent(bio, 16)) return false;
-        if (!WriteBytes(bio, "Public-Key: (" + Decimal(static_cast<std::uint64_t>(modBits)) + " bit)\n")) return false;
+        if (!WriteBytes(bio, rsaLabel + "Public-Key: (" + Decimal(static_cast<std::uint64_t>(modBits)) + " bit)\n")) return false;
         if (!WriteAsn1Bn(bio, "Modulus:", nBytes, nNeg, 16)) return false;
         return WriteAsn1Bn(bio, "Exponent:", eBytes, eNeg, 16);
     }
@@ -746,11 +763,15 @@ bool PrintPublicKey(LibreSsl::Bio* bio, const void* guestKey) {
         }
         return true;
     }
+    if (libressl4 && (algNid == NidX25519 || algNid == NidEd25519)) {
+        if (algor.parameter || rawKey.size() != 32) return WriteBytes(bio, "            Unable to load Public Key\n");
+        return PrintEcxPublicKey(bio, algNid, rawKey);
+    }
     NotImplemented_nid_no_patch("X509_print_ex: unsupported public key algorithm");
 }
 
 bool PrintExtensions(LibreSsl::Bio* bio, const void* guestExtensions, std::uint64_t certFlags,
-    int (APS5_VABI* writeObject)(LibreSsl::Bio*, const LibreSslAsn1Object*)) {
+    int (APS5_VABI* writeObject)(LibreSsl::Bio*, const LibreSslAsn1Object*), bool libressl4) {
     if (!guestExtensions) return true;
     const LibreSslStack stack = CopyIn(static_cast<const LibreSslStack*>(guestExtensions), __func__);
     if (stack.num < 0 || stack.numAlloc < 0 || stack.num > stack.numAlloc)
@@ -781,7 +802,7 @@ bool PrintExtensions(LibreSsl::Bio* bio, const void* guestExtensions, std::uint6
         X509Extension hostExt{objPtr, ext.critical, 0, valPtr};
         if (!WriteIndent(bio, 12)) return false;
         if (!WriteObject(bio, objPtr, writeObject)) return false;
-        if (!WriteBytes(bio, ext.critical > 0 ? ": critical\n" : ": \n")) return false;
+        if (!WriteBytes(bio, ext.critical > 0 ? ": critical\n" : libressl4 ? ":\n" : ": \n")) return false;
         const int extResult = X509V3_EXT_print_nid_postfix(proxy.Get(), &hostExt, certFlags, 16);
         if (proxy.WriteFailed()) return false;
         if (extResult == 0) {
@@ -822,7 +843,7 @@ extern "C" {
 
 int APS5_VABI LibreSslX509PrintEx_nid_no_patch(LibreSsl::Bio* bio, const LibreSslX509* certificate,
     std::uint64_t nameFlags, std::uint64_t certFlags,
-    int (APS5_VABI* writeObject)(LibreSsl::Bio*, const LibreSslAsn1Object*)) {
+    int (APS5_VABI* writeObject)(LibreSsl::Bio*, const LibreSslAsn1Object*), bool libressl4) {
     if (!bio) return 0;
     if (!certificate) throw std::invalid_argument("X509_print_ex: null certificate");
     const LibreSslX509 cert = CopyIn(certificate, __func__);
@@ -860,10 +881,10 @@ int APS5_VABI LibreSslX509PrintEx_nid_no_patch(LibreSsl::Bio* bio, const LibreSs
         if (!PrintNameSection(bio, info.subject, "        Subject:", mlch, nameIndent, nameFlags)) return 0;
     }
     if (!(certFlags & X509FlagNoPubkey)) {
-        if (!PrintPublicKey(bio, info.key)) return 0;
+        if (!PrintPublicKey(bio, info.key, libressl4)) return 0;
     }
     if (!(certFlags & X509FlagNoExtensions)) {
-        if (!PrintExtensions(bio, info.extensions, certFlags, writeObject)) return 0;
+        if (!PrintExtensions(bio, info.extensions, certFlags, writeObject, libressl4)) return 0;
     }
     if (!(certFlags & X509FlagNoSigDump)) {
         if (!PrintSignature(bio, cert.signatureAlgorithm, cert.signature)) return 0;
@@ -874,7 +895,7 @@ int APS5_VABI LibreSslX509PrintEx_nid_no_patch(LibreSsl::Bio* bio, const LibreSs
 
 int APS5_VABI X509_print_ex_nid_postfix(LibreSsl::Bio* bio, const LibreSslX509* certificate,
     std::uint64_t nameFlags, std::uint64_t certFlags) {
-    return LibreSslX509PrintEx_nid_no_patch(bio, certificate, nameFlags, certFlags, nullptr);
+    return LibreSslX509PrintEx_nid_no_patch(bio, certificate, nameFlags, certFlags, nullptr, false);
 }
 
 }
