@@ -511,7 +511,14 @@ static void RequireFilterParity() {
     for (const std::uint8_t bitDepth : {std::uint8_t{8}, std::uint8_t{16}}) {
         for (const std::uint32_t channels : {1u, 2u, 3u, 4u}) {
             for (const auto& shape : shapes) {
-                const auto pixels = MakeFilterTestPixels(shape.width, shape.height, channels, bitDepth);
+                auto pixels = MakeFilterTestPixels(shape.width, shape.height, channels, bitDepth);
+                if (bitDepth == 16) {
+                    const std::uint16_t samples[]{0x1234, 0xABCD, 0x5678, 0xABCD};
+                    for (std::uint32_t channel = 0; channel < channels; ++channel) {
+                        pixels[channel * 2] = static_cast<std::uint8_t>(samples[channel] >> 8);
+                        pixels[channel * 2 + 1] = static_cast<std::uint8_t>(samples[channel]);
+                    }
+                }
                 for (const std::uint8_t mask : filterMasks) {
                     const bool whiteBg = (mask == Decoder::Png::FILTER_ALL && shape.height == 5);
                     const auto png = Decoder::Png::Encode(pixels, shape.width, shape.height, channels, {0, mask, bitDepth, whiteBg});
@@ -523,6 +530,7 @@ static void RequireFilterParity() {
                         const auto rgba16 = Decoder::Png::DecodeRgba16(png);
                         RequireRgba16MatchesSource(pixels, shape.width, shape.height, channels, rgba16);
                     } else {
+                        Require(Decoder::Png::DecodeRgba16(png).empty());
                         const auto decoded = Decoder::Png::Decode(png);
                         Require(decoded.has_value() && decoded->width == shape.width && decoded->height == shape.height);
                     }
