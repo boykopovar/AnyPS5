@@ -10,6 +10,7 @@
 #include "TerminateBuffer.hpp"
 #include "Mutex.hpp"
 #include "Enumeration.hpp"
+#include "prx/libSceIcu/Currency.hpp"
 #include "List.hpp"
 #include "ErrorName.hpp"
 #include "Invariant.hpp"
