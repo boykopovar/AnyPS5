@@ -20,6 +20,8 @@ using HostSharedMemory = void*;
 using HostSharedMemory = int;
 #endif
 
+struct VirtualQueryInfo;
+
 size_t DirectMemorySize();
 int DirectMemoryAlloc(int64_t searchStart, int64_t searchEnd, size_t len, size_t alignment, int memoryType, int64_t* physOut);
 void DirectMemoryFree(int64_t start, size_t len);
@@ -84,6 +86,7 @@ bool GuestPoolCommit(std::uintptr_t addr);
 std::size_t PoolCommittedBytes();
 bool GuestProtection(uintptr_t addr, int* prot);
 bool GuestReservation(std::uintptr_t addr, std::uintptr_t* start, std::uintptr_t* end);
+bool QueryGuestRange(std::uintptr_t address, VirtualQueryInfo& info);
 bool GuestRangeMapped(std::uintptr_t start, std::uintptr_t end);
 void ForgetJitSharedMemory(int descriptor);
 void DuplicateJitSharedMemory(int from, int to);
