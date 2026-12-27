@@ -86,6 +86,15 @@ class CaseSelectionTests(unittest.TestCase):
                 self.run_suite()
             self.assertEqual(error.exception.code, 2)
 
+    def test_shared_host_selections_without_registration(self):
+        with mock.patch.object(runner, "host_cases", side_effect=FileNotFoundError("missing registration")):
+            for options, expected in ((("--suite", "parity"), list(runner.PARITY_CASES)), (("--cases", "memory"), ["memory"])):
+                with self.subTest(options=options):
+                    self.assertEqual(self.run_suite(*options), (expected, [case for case in runner.CASES if case not in expected]))
+            with self.assertRaises(SystemExit) as error:
+                self.run_suite("--suite", "all")
+            self.assertEqual(error.exception.code, 2)
+
     def test_explicit_shutdown_case_selection(self):
         launched, excluded = self.run_suite("--cases", "shutdown_queued")
         self.assertEqual(launched, ["shutdown_queued"])
@@ -112,7 +121,7 @@ class CaseLogTests(unittest.TestCase):
             helper.parent.mkdir()
             helper.write_bytes(b"helper")
             args = mock.Mock(build=root, module=None, host=True, relinker=root / "relinker",
-                             toolchain=None, cases=["memory", "memory"], timeout=1, suite=None)
+                             toolchain=None, available=runner.CASES, cases=["memory", "memory"], timeout=1, suite=None)
             runs = iter([(1, b"first failure"), (0, b"retry passed")])
 
             def process(command, **kwargs):
@@ -148,7 +157,7 @@ class RuntimeEnvironmentTests(unittest.TestCase):
                 output = root / "output"
                 output.mkdir()
                 args = mock.Mock(build=build, module=None, host=True, relinker=relinker, toolchain=None,
-                                 cases=["memory"], timeout=1, suite="all")
+                                 available=runner.CASES, cases=["memory"], timeout=1, suite="all")
                 calls = []
 
                 def process(command, **kwargs):

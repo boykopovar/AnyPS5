@@ -83,7 +83,6 @@ def runtime_environment(libraries):
 
 
 def run(args, directory):
-    available = host_cases() if args.host else CASES
     libraries = directory / "libs"
     libraries.mkdir()
     helper = args.build / "tests/job_manager_reference.prx"
@@ -150,7 +149,7 @@ def run(args, directory):
         write_stdout(json.dumps(results[-1]) + "\n")
     summary = {"provider": "host" if args.host else "guest", "module_sha256": module_hash,
                "selection": getattr(args, "suite", None) or "custom",
-               "excluded_cases": [case for case in available if case not in args.cases], "cases": results}
+               "excluded_cases": [case for case in args.available if case not in args.cases], "cases": results}
     (directory / "results.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return 0 if all(result["status"] == "passed" for result in results) else 1
 
@@ -206,14 +205,16 @@ def main():
     parser.add_argument("--timeout", type=float, default=20)
     args = parser.parse_args()
     if args.host and registration_error is not None:
-        parser.error(registration_error)
-    available = registered if args.host else CASES
+        if args.cases is None and args.suite != "parity":
+            parser.error(registration_error)
+        print(f"{registration_error}. Reporting exclusions for shared cases only.", file=sys.stderr)
+    args.available = registered if args.host else CASES
     if args.cases is None:
         args.suite = args.suite or "all"
-        args.cases = list(PARITY_CASES if args.suite == "parity" else available)
+        args.cases = list(PARITY_CASES if args.suite == "parity" else args.available)
     else:
         for case in args.cases:
-            if case not in available:
+            if case not in args.available:
                 parser.error(f"{case} requires --host")
     if sys.platform not in ("win32", "linux"):
         parser.error("The reference adapter supports Windows and Linux")
