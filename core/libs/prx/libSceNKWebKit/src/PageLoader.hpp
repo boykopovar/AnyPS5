@@ -128,6 +128,7 @@ struct DocumentLoad {
     std::string mimeType;
     std::optional<std::u16string> title;
     bool usesDefaultEncoding = false;
+    bool isReadAtEnd = false;
     bool isEmpty = false;
     bool usesNetwork = false;
     bool reloadsCurrentItem = false;
