@@ -283,6 +283,10 @@ void testPs4InitialStatus() {
     const int handle = sceVideoOutOpen(255, 0, 0, nullptr);
     checkPs4FlipStatus(handle);
     checkPs4VblankStatus(handle);
+    for (const int rate : {0, 1, 2}) {
+        check(sceVideoOutSetFlipRate(handle, rate) == 0, "a PS4 flip rate within 0..2 was refused");
+    }
+    check(sceVideoOutSetFlipRate(handle, 3) == VIDEO_OUT_ERROR_INVALID_VALUE, "a PS4 flip rate outside 0..2 was accepted");
     check(sceVideoOutClose(handle) == 0, "closing the PS4 video out handle failed");
     LibcRunShutdown_nid_postfix();
 }
@@ -719,15 +723,15 @@ void testDecode() {
     sceVideoOutAddBufferAttributeOption(&group.attribute, 0x20);
     check(group.attribute.option == 0x28, "an added buffer option did not keep the existing bits");
     check(expectFailure([&] { DescribeVideoOutBuffer(registered, group); }).find("buffer option 40") != std::string::npos, "an unsupported added buffer option was accepted");
-    check(expectFailure([&] { sceVideoOutAddBufferAttributeOption(nullptr, 0x20); }).find("null attribute") != std::string::npos, "a null attribute was accepted");
+    check(expectFailure([&] { sceVideoOutAddBufferAttributeOption(nullptr, 0x20); }).find("faults on") != std::string::npos, "a null attribute was accepted");
     sceVideoOutRemoveBufferAttributeOption(&group.attribute, 0x21);
     check(group.attribute.option == VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_STRICT_COLORIMETRY && group.attribute.width == 259 && group.attribute.height == 137, "a removed buffer option was not cleared alone");
     check(DescribeVideoOutBuffer(registered, group).address == plain.address, "a buffer whose unsupported option was removed was rejected");
     sceVideoOutRemoveBufferAttributeOption(&group.attribute, VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_STRICT_COLORIMETRY);
     check(group.attribute.option == VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_NONE, "removing the last buffer option did not clear it");
-    check(expectFailure([&] { sceVideoOutRemoveBufferAttributeOption(nullptr, 0x20); }).find("null attribute") != std::string::npos, "a null attribute was accepted for removal");
-    check(expectFailure([&] { sceVideoOutSetBufferAttribute(nullptr, 0x80000000u, 0, 0, 1920, 1080, 0); }).find("null attribute") != std::string::npos, "a null attribute was accepted");
-    check(expectFailure([&] { sceVideoOutSetBufferAttribute2(nullptr, 0x8000000000000000ull, 0, 1920, 1080, 0, 0, 0); }).find("null attribute") != std::string::npos, "a null attribute was accepted");
+    check(expectFailure([&] { sceVideoOutRemoveBufferAttributeOption(nullptr, 0x20); }).find("faults on") != std::string::npos, "a null attribute was accepted for removal");
+    check(expectFailure([&] { sceVideoOutSetBufferAttribute(nullptr, 0x80000000u, 0, 0, 1920, 1080, 0); }).find("faults on") != std::string::npos, "a null attribute was accepted");
+    check(expectFailure([&] { sceVideoOutSetBufferAttribute2(nullptr, 0x8000000000000000ull, 0, 1920, 1080, 0, 0, 0); }).find("faults on") != std::string::npos, "a null attribute was accepted");
     VideoOutBuffer dccBuffer{0, reinterpret_cast<uint64_t>(tiled.data()), 0x7f0000};
     sceVideoOutSetBufferAttribute2(&group.attribute, 0x8000000000000000ull, 0, 259, 137, VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_NONE, 0x208, 0x11223344);
     group.category = VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_COMPRESSED;
@@ -803,12 +807,12 @@ void testControls() {
     for (const std::pair<int, int> margins : {std::pair{-1, -1}, std::pair{4096, 0}, std::pair{0, 4096}, std::pair{65536, 0}, std::pair{0, 65536}, std::pair{100000, 0}, std::pair{0, 100000}}) {
         check(sceVideoOutSetWindowModeMargins(handle, margins.first, margins.second) == VIDEO_OUT_ERROR_INVALID_VALUE, "window mode margins outside the measured range were accepted");
     }
-    for (int rate = 0; rate <= 2; ++rate) {
+    for (int rate = 0; rate <= 3; ++rate) {
         check(sceVideoOutSetFlipRate(handle, rate) == 0 && cfg->flipRate == rate, "flip rate was not applied");
     }
-    for (const int rate : {3, 60, -1}) {
-        check(sceVideoOutSetFlipRate(handle, rate) == VIDEO_OUT_ERROR_INVALID_VALUE, "flip rate outside 0..2 was accepted");
-        check(cfg->flipRate == 2, "a rejected flip rate changed the stored rate");
+    for (const int rate : {30, 60, -1, std::numeric_limits<int>::max()}) {
+        check(sceVideoOutSetFlipRate(handle, rate) == VIDEO_OUT_ERROR_INVALID_VALUE, "flip rate outside 0..3 was accepted");
+        check(cfg->flipRate == 3, "a rejected flip rate changed the stored rate");
     }
     VideoOutColorSettings settings{};
     expectFailure([&] { sceVideoOutColorSettingsSetGamma(&settings, std::numeric_limits<float>::quiet_NaN()); });
@@ -945,8 +949,8 @@ void testControls() {
     check(sceVideoOutVrrPegToFixedRate(-1, 0, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE, "VRR peg on handle -1 was not refused");
     check(sceVideoOutVrrUnpegFromFixedRate(-1) == VIDEO_OUT_ERROR_INVALID_HANDLE, "VRR unpeg on handle -1 was not refused");
     sceVideoOutClose(handle);
-    expectFailure([&] { sceVideoOutVrrPegToFixedRate(handle, 0, 0); });
-    expectFailure([&] { sceVideoOutVrrUnpegFromFixedRate(handle); });
+    check(sceVideoOutVrrPegToFixedRate(handle, 0, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE, "VRR peg on a closed handle was not refused");
+    check(sceVideoOutVrrUnpegFromFixedRate(handle) == VIDEO_OUT_ERROR_INVALID_HANDLE, "VRR unpeg on a closed handle was not refused");
     check(sceVideoOutSetWindowModeMargins(handle, 0, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE, "window mode margins on a closed handle were not refused");
     check(owner->GetTriggeredEvents(&event, 1) == 0, "closed port retained pending events");
     check(sceKernelDeleteEqueue(queue) == 0, "event queue deletion failed");
@@ -1131,6 +1135,8 @@ void testOverlay() {
 }
 
 void testUnavailable() {
+    check(sceVideoOutVrrPegToFixedRate(-1, 0, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE, "VRR peg on handle -1 needs a display");
+    check(sceVideoOutVrrUnpegFromFixedRate(-1) == VIDEO_OUT_ERROR_INVALID_HANDLE, "VRR unpeg on handle -1 needs a display");
     const auto message = expectFailure([] { sceVideoOutOpen(255, 0, 0, nullptr); });
     check(expectFailure([] { sceVideoOutOpen(255, 0, 0, nullptr); }) == message, "a second open lost the presentation failure");
     std::printf("presentation unavailable: %s\n", message.c_str());

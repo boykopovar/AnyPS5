@@ -313,6 +313,8 @@ function(add_shader_recompiler target runtimeTarget)
             FmaskLayoutOf
             IsFmaskTextureFormat
             PipelineSpecialization::IsAtomicLockTable
+            PipelineSpecialization::IsPipelineAddress
+            PipelineSpecialization::IsSampleCounter
             PipelineSpecialization::IsWorkgroupOffset
             PipelineSpecialization::WorkgroupOffsetBase
             PipelineSpecialization::WorkgroupOffsetWords
@@ -323,7 +325,7 @@ function(add_shader_recompiler target runtimeTarget)
             RayTracingStrict
             RayTracingMiss
             ReadWholeFile
-            RelocateVertexLayerOutput
+            RelocateVertexOutputs
             RetargetTableCallPointer
             SamplerMaxLod
             SamplerMinLod
