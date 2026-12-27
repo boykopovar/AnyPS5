@@ -5,6 +5,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include "zlib.h"
@@ -362,7 +363,14 @@ std::vector<std::uint8_t> Encode(std::span<const std::uint8_t> pixels, std::uint
     if (width == 0 || height == 0 || rowSize > INT_MAX || (rowSize + 1) * height > INT_MAX) {
         throw std::invalid_argument("Png::Encode: unsupported image size");
     }
-    if (pixels.size() < rowSize * height) {
+    const std::size_t rowSizeBytes = static_cast<std::size_t>(rowSize);
+    const std::size_t rowStride = options.rowStride == 0 ? rowSizeBytes : options.rowStride;
+    if (rowStride < rowSizeBytes ||
+        (height > 1 && rowStride > (std::numeric_limits<std::size_t>::max() - rowSizeBytes) / (height - 1))) {
+        throw std::invalid_argument("Png::Encode: input row stride is too small or overflows");
+    }
+    const std::size_t inputSize = rowStride * (height - 1) + rowSizeBytes;
+    if (pixels.size() < inputSize) {
         throw std::invalid_argument("Png::Encode: pixel buffer is too small");
     }
 
@@ -371,8 +379,8 @@ std::vector<std::uint8_t> Encode(std::span<const std::uint8_t> pixels, std::uint
     if ((options.filters & (options.filters - 1u)) == 0) {
         const std::uint8_t filterType = singleFilterType(options.filters);
         for (std::uint32_t y = 0; y < height; ++y) {
-            const std::uint8_t* row = pixels.data() + rowSize * y;
-            const std::uint8_t* previousRow = y == 0 ? nullptr : row - rowSize;
+            const std::uint8_t* row = pixels.data() + rowStride * y;
+            const std::uint8_t* previousRow = y == 0 ? nullptr : row - rowStride;
             std::uint8_t* filteredRow = filtered.get() + (rowSize + 1) * y;
             filteredRow[0] = filterType;
             writeFilterRow(row, previousRow, rowSize, pixelSize, filterType, filteredRow + 1);
@@ -380,8 +388,8 @@ std::vector<std::uint8_t> Encode(std::span<const std::uint8_t> pixels, std::uint
     } else {
         const auto candidate = std::make_unique_for_overwrite<std::uint8_t[]>(static_cast<std::size_t>(rowSize));
         for (std::uint32_t y = 0; y < height; ++y) {
-            const std::uint8_t* row = pixels.data() + rowSize * y;
-            const std::uint8_t* previousRow = y == 0 ? nullptr : row - rowSize;
+            const std::uint8_t* row = pixels.data() + rowStride * y;
+            const std::uint8_t* previousRow = y == 0 ? nullptr : row - rowStride;
             std::uint8_t* filteredRow = filtered.get() + (rowSize + 1) * y;
             std::uint64_t bestCost = UINT64_MAX;
             for (std::uint8_t filterType = 0; filterType < FILTER_TYPE_COUNT; ++filterType) {

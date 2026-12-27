@@ -1,6 +1,7 @@
 #ifndef DECODER_PNG_HPP
 #define DECODER_PNG_HPP
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -52,6 +53,7 @@ struct EncodeOptions {
     std::uint8_t bitDepth = 8;
     bool whiteBackground = false;
     bool bt2100Pq = false;
+    std::size_t rowStride = 0;
 };
 
 std::vector<std::uint8_t> Encode(std::span<const std::uint8_t> pixels, std::uint32_t width, std::uint32_t height,
