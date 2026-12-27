@@ -218,6 +218,7 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     std::copy_n(key.begin() + Abi::SamplerWord, Abi::SamplerWords, state->sampler.begin());
     if (state->samplerClass != Heap::NoSamplerClass) {
         if (const auto entry = BorderColorTableIndex(state->sampler); entry.has_value()) throw BindlessKeyRefusal("AGC graphics: a sampler that reads border color table entry " + std::to_string(*entry) + " through the bindless heap is not implemented, because its key holds neither the table base nor the entry's color");
+        if (state->samplerClass == Heap::DirectSamplerClass) state->sampler[0] = ShaderRecompiler::BorderKeepingSamplerWord(state->sampler[0]);
         if (Materializer::RequiresPointSampler(mode)) state->sampler[2] = ShaderRecompiler::PointFilteredSamplerWord(state->sampler[0], state->sampler[2]);
         if (state->samplerClass == Heap::TableSamplerClass) {
             if ((state->sampler[0] & (1u << 15u)) != 0u) throw BindlessKeyRefusal("AGC graphics: a sampler table entry with unnormalized coordinates is not implemented for table images");
