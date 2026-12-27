@@ -38,6 +38,7 @@ static void TestRotateAndScale() {
     Require(Near(Rotation(0, 1, 0, 90), {{{0, 0, -1, 0}, {0, 1, 0, 0}, {1, 0, 0, 0}, {0, 0, 0, 1}}}));
     Require(Near(Rotation(1, 1, 1, 120), {{{0, 1, 0, 0}, {0, 0, 1, 0}, {1, 0, 0, 0}, {0, 0, 0, 1}}}));
     Require(Near(Rotation(0, 0, 0, 33), {}));
+    Require(Near(Rotation(1e-200, 0, 0, 90), {}));
 
     TransformationMatrix matrix = Rotation(1, 1, 1, 120);
     Require(&_ZN7WebCore20TransformationMatrix7scale3dEddd(&matrix, 2, 3, 4) == &matrix);
