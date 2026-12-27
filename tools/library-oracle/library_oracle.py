@@ -162,16 +162,36 @@ def replay(binary, modules, golden, skip, timeout, run=subprocess.run):
         except subprocess.TimeoutExpired as expired:
             code, output, errors, hung = None, text(expired.stdout), text(expired.stderr), True
         findings = dict(failures)
-        summary = None
-        for line in output.splitlines():
+        lines = output.splitlines()
+        summary_lines = []
+        diff_count = 0
+        malformed_diffs = []
+        for line in lines:
             fields = line.split("\t")
+            if fields[0] == "DIFF":
+                diff_count += 1
+                if len(fields) <= 2:
+                    malformed_diffs.append(line)
             if fields[0] in ("DIFF", "MISSING", "BADSPEC") and len(fields) > 2:
                 detail = "\t".join(fields[2:])
                 findings[fields[1]] = ("throw" if fields[0] == "DIFF" and " threw '" in detail else fields[0].lower(), detail)
-            elif fields[0] == "SUMMARY":
-                summary = " ".join(fields[1:])
-        if not hung and code == 0 and summary is not None:
-            return findings, summary
+            if fields[0] == "SUMMARY":
+                summary_lines.append(line)
+        if not hung and code == 0:
+            if len(summary_lines) != 1 or not lines or lines[-1] != summary_lines[0]:
+                raise SystemExit(f"{golden}: replay must end with exactly one SUMMARY record")
+            summary = re.fullmatch(r"SUMMARY\tcompared ([0-9]+)\tmismatched ([0-9]+)\tskipped ([0-9]+)",
+                                   summary_lines[0])
+            if summary is None:
+                raise SystemExit(f"{golden}: malformed replay SUMMARY record")
+            compared, mismatched, _ = map(int, summary.groups())
+            if malformed_diffs:
+                raise SystemExit(f"{golden}: malformed DIFF record: {malformed_diffs[0]}")
+            if mismatched > compared:
+                raise SystemExit(f"{golden}: replay SUMMARY mismatched count {mismatched} exceeds compared count {compared}")
+            if mismatched != diff_count:
+                raise SystemExit(f"{golden}: replay SUMMARY reports {mismatched} mismatches but emitted {diff_count} DIFF records")
+            return findings, " ".join(summary_lines[0].split("\t")[1:])
         started = [line.split("\t", 1)[1] for line in errors.splitlines() if line.startswith("RUN\t")]
         if not started or started[-1] in skipped:
             tail = errors.strip().splitlines()[-1:] or ["no output"]
