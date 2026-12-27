@@ -62,6 +62,39 @@ const overlongZip = new Archive(await zipped([["title/main.elf", false], ["title
 try { await assert.rejects(overlongZip.inspect(() => {}), /Unsafe ZIP path/); }
 finally { await overlongZip.close(); }
 
+const outputNameCases = [
+  ["a".repeat(251), "a".repeat(251)],
+  ["a".repeat(252), "a".repeat(251)],
+  ["\u4e2d".repeat(84), "\u4e2d".repeat(83)],
+  ["program.pkg", "program"]
+];
+for (const [sourceName, expectedStem] of outputNameCases) {
+  for (const sourceType of ["folder", "zip"]) {
+    const archive = new Archive(sourceType === "folder"
+      ? [{ path: sourceName, file: new Blob([header]) }]
+      : await zipped([[sourceName, false]], dos));
+    try {
+      await archive.inspect(() => {});
+      for (const [target, suffix] of [["linux", ".elf"], ["windows", ".exe"]]) {
+        const input = await archive.conversionInput(target, false, () => {});
+        assert.equal(input.outputName, expectedStem + suffix);
+        assert.ok(new TextEncoder().encode(input.outputName).length <= 255);
+        const libraryWriter = new ZipWriter(new BlobWriter(), { useWebWorkers: false, useCompressionStream: false });
+        await libraryWriter.add("libs/libc.prx", new Uint8ArrayReader(header));
+        const chunks = [];
+        await packageArchive(archive, { executable: header, modules: [] }, input.outputName, await libraryWriter.close(),
+          new WritableStream({ write(chunk) { chunks.push(chunk.slice()); } }), () => {});
+        const result = new ZipReader(new BlobReader(new Blob(chunks)));
+        try {
+          const names = (await result.getEntries()).filter(entry => !entry.directory).map(entry => entry.filename);
+          assert.ok(names.includes("app0/" + sourceName));
+          assert.ok(names.includes(input.outputName));
+        } finally { await result.close(); }
+      }
+    } finally { await archive.close(); }
+  }
+}
+
 const longExecutable = "a".repeat(255);
 const longSource = new Archive([{ path: longExecutable, file: new Blob([header]) }, { path: "sce_sys/param.json", file: new Blob(["{}"]) }]);
 try {
