@@ -1614,6 +1614,31 @@ class CTestIndexFileTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertNotRegex(result.stdout, r"Start\s+\d+:")
 
+    def test_rerun_failed_rejects_reordered_default_saved_registration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = Path(sys.executable).as_posix()
+            registrations = root / "CTestTestfile.cmake"
+            retry = f'add_test(retry "{runner}" -c "raise SystemExit(1)")\n'
+            stable = f'add_test(stable "{runner}" --version)\n'
+            registrations.write_text(retry + stable, encoding="utf-8")
+            saved = root / "select.tests"
+            saved.write_text('{"2":"stable","1":"retry"}\n', encoding="utf-8")
+            history = subprocess.run(["ctest", "--test-dir", directory], capture_output=True, text=True)
+            self.assertEqual(history.returncode, 8, history.stdout + history.stderr)
+
+            command = [sys.executable, str(TOOL), "ctest", directory, "--rerun-failed"]
+            unchanged = subprocess.run(command, cwd=root, capture_output=True, text=True)
+            self.assertEqual(unchanged.returncode, 8, unchanged.stdout + unchanged.stderr)
+            self.assertRegex(unchanged.stdout, r"Start\s+1: retry")
+            self.assertNotRegex(unchanged.stdout, r"Start\s+\d+: stable")
+
+            registrations.write_text(stable + retry, encoding="utf-8")
+            reordered = subprocess.run(command, cwd=root, capture_output=True, text=True)
+            self.assertEqual(reordered.returncode, 2, reordered.stdout + reordered.stderr)
+            self.assertIn("CTest registration changed. Run select again", reordered.stderr)
+            self.assertNotRegex(reordered.stdout, r"Start\s+\d+:")
+
     def test_rerun_failed_keeps_preset_environment_and_ignores_preset_selection(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
