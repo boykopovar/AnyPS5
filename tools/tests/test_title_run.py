@@ -197,6 +197,24 @@ def bmp(path, width, height, color):
     return path
 
 
+def bmp_rows(path, rows, top_down=True, bits=32):
+    height, width = len(rows), len(rows[0])
+    channels = bits // 8
+    stride = (width * channels + 3) & ~3
+    stored = rows if top_down else rows[::-1]
+    encoded = bytearray()
+    for row in stored:
+        pixels = bytearray()
+        for color in row:
+            pixels.extend(color[:3] if channels == 3 else (*color[:3], color[3] if len(color) > 3 else 255))
+        encoded.extend(pixels)
+        encoded.extend(bytes(stride - len(pixels)))
+    header = struct.pack("<2sIHHI", b"BM", 54 + len(encoded), 0, 0, 54)
+    info = struct.pack("<IiiHHIIiiII", 40, width, -height if top_down else height, 1, bits, 0, len(encoded), 0, 0, 0, 0)
+    path.write_bytes(header + info + encoded)
+    return path
+
+
 class AnalysisTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -343,6 +361,22 @@ class AnalysisTests(unittest.TestCase):
         cut = self.root / "cut.bmp"
         cut.write_bytes(noisy.read_bytes()[:-20])
         self.assertIsNone(title_run.frame_is_uniform(cut))
+
+    def test_blank_classification_uses_channel_ranges_in_both_bmp_orientations(self):
+        rows = [[(16, 16, 16)], [(0, 0, 0)], [(8, 8, 8)]]
+        for top_down in (True, False):
+            with self.subTest(top_down=top_down):
+                frame = bmp_rows(self.root / f"orientation-{top_down}.bmp", rows, top_down=top_down)
+                self.assertFalse(title_run.frame_is_uniform(frame, tolerance=8))
+
+    def test_blank_threshold_is_inclusive_and_alpha_is_ignored(self):
+        rows = [[(16, 24, 32)], [(8, 16, 24)], [(12, 20, 28)]]
+        for top_down in (True, False):
+            with self.subTest(top_down=top_down):
+                frame = bmp_rows(self.root / f"threshold-{top_down}.bmp", rows, top_down=top_down)
+                self.assertTrue(title_run.frame_is_uniform(frame, tolerance=8))
+        alpha = bmp_rows(self.root / "alpha.bmp", [[(8, 16, 24, 0), (8, 16, 24, 255)]])
+        self.assertTrue(title_run.frame_is_uniform(alpha, tolerance=8))
 
     def test_malformed_bmp_headers_are_unreadable(self):
         frame = bmp(self.root / "frame.bmp", 8, 4, lambda x, y: (0, 0, 0))
