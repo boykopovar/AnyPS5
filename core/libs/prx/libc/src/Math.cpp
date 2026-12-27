@@ -4910,7 +4910,7 @@ double APS5_VABI pow_nid_no_patch(double x, double y) {
         if (hy < 0) z = 1.0 / z;
         if (hx < 0) {
             if (((ix - 0x3ff00000) | yisint) == 0) {
-                errno = EDOM;
+                _Feraise_nid_postfix(0x01);
                 z = (z - z) / (z - z);
             } else if (yisint == 1) {
                 z = -z;
@@ -4920,7 +4920,7 @@ double APS5_VABI pow_nid_no_patch(double x, double y) {
     }
     std::int32_t n = static_cast<std::int32_t>((static_cast<std::uint32_t>(hx) >> 31) - 1);
     if ((n | yisint) == 0) {
-        errno = EDOM;
+        _Feraise_nid_postfix(0x01);
         return (x - x) / (x - x);
     }
     double s = 1.0;
@@ -4994,12 +4994,12 @@ double APS5_VABI pow_nid_no_patch(double x, double y) {
     const std::int32_t i0 = static_cast<std::int32_t>(static_cast<std::uint32_t>(zbits));
     if (j >= 0x40900000) {
         if (((j - 0x40900000) | i0) != 0 || p_l + ovt > z - p_h) {
-            errno = ERANGE;
+            _Feraise_nid_postfix(0x08);
             return s * huge * huge;
         }
     } else if ((j & 0x7fffffff) >= 0x4090cc00) {
         if (((static_cast<std::uint32_t>(j) - 0xc090cc00u) | static_cast<std::uint32_t>(i0)) != 0 || p_l <= z - p_h) {
-            errno = ERANGE;
+            _Feraise_nid_postfix(0x10);
             return s * underflow * underflow;
         }
     }
@@ -5026,7 +5026,7 @@ double APS5_VABI pow_nid_no_patch(double x, double y) {
     j = static_cast<std::int32_t>(std::bit_cast<std::uint64_t>(z) >> 32);
     j += static_cast<std::int32_t>(static_cast<std::uint32_t>(n) << 20);
     if ((j >> 20) <= 0) {
-        z = std::scalbn(z, n);
+        z = scalbn_nid_no_patch(z, n);
     } else {
         z = SetHighWord(z, static_cast<std::uint32_t>(j));
     }
