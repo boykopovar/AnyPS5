@@ -29,6 +29,7 @@ DEFINE_DECL = re.compile(
 ENUM_DECL = re.compile(
     rf"^\s*(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*{VALUE_EXPR}\s*,?\s*$"
 )
+LOCAL_INCLUDE = re.compile(r'^\s*#\s*include\s+"([^"\r\n]+)"')
 
 SIGNED_DECL = re.compile(
     r"^\s*(?:(?:inline|static|constexpr|const)\s+)+"
@@ -145,11 +146,31 @@ def library_for_path(path, prx_root):
     return relative.parts[0] if relative.parts else prx_root.name
 
 
-def scan_file(path, prx_root, repo_root):
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
+def _direct_error_values(text):
+    values = defaultdict(set)
+    for line in text.splitlines():
+        line = line.partition("//")[0]
+        match = CONST_DECL.match(line) or DEFINE_DECL.match(line) or ENUM_DECL.match(line)
+        if match is None:
+            continue
+        name, value = match.group("name"), match.group(2)
+        if value.startswith("SceKernelError("):
+            number = int(value.removeprefix("SceKernelError(").removesuffix(")"))
+            code = 0x80020000 | number if number <= 0xFFFF else None
+        else:
+            code = parse_error_code(value)
+        if code is not None and 0x80000000 < code <= 0x8FFFFFFF and (
+                is_error_identifier(name) or SIGNED_DECL.match(line) is not None):
+            values[name].add(code)
+    return values
+
+
+def scan_file(path, prx_root, repo_root, *, text=None, include_values=()):
+    if text is None:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return []
     library = library_for_path(path, prx_root)
     try:
         rel_path = path.relative_to(repo_root).as_posix()
@@ -172,9 +193,16 @@ def scan_file(path, prx_root, repo_root):
                 continue
             code = 0x80020000 | number
         elif value.startswith("SCE_KERNEL_ERROR_"):
-            if value not in kernel:
-                continue
-            code = kernel[value]
+            if value in kernel:
+                code = kernel[value]
+            else:
+                candidates = set()
+                for include_line, values in include_values:
+                    if include_line < line_no:
+                        candidates.update(values.get(value, ()))
+                if len(candidates) != 1:
+                    continue
+                code = candidates.pop()
         else:
             code = parse_error_code(value)
         if code is None or not 0x80000000 < code <= 0x8fffffff:
@@ -193,12 +221,39 @@ def scan_definitions(prx_root, repo_root=None):
     definitions = []
     if not root.exists():
         return definitions
+    paths = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d.lower() not in SKIP_DIRS)
         for filename in sorted(filenames):
             if not filename.endswith(SOURCE_EXTENSIONS):
                 continue
-            definitions.extend(scan_file(Path(dirpath) / filename, root, base))
+            paths.append(Path(dirpath) / filename)
+    sources = {}
+    direct_values = {}
+    for path in paths:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        resolved = path.resolve()
+        sources[resolved] = (path, text)
+        direct_values[resolved] = _direct_error_values(text)
+    for path in paths:
+        source = sources.get(path.resolve())
+        if source is None:
+            continue
+        text = source[1]
+        library = library_for_path(path, root)
+        includes = []
+        for line_no, line in enumerate(text.splitlines(), 1):
+            match = LOCAL_INCLUDE.match(line)
+            if match is None:
+                continue
+            included = (path.parent / match.group(1)).resolve()
+            if included not in direct_values or library_for_path(included, root) != library:
+                continue
+            includes.append((line_no, direct_values[included]))
+        definitions.extend(scan_file(path, root, base, text=text, include_values=includes))
     return definitions
 
 
