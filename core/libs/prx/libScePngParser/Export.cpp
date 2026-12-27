@@ -99,6 +99,13 @@ std::string ReadGuestString(const void* object) {
     }
     if (header.data == nullptr)
         NotImplemented_nid_no_patch(kReadName);
+    if (header.size > 0) {
+        const int savedErrno = errno;
+        const bool readable = GuestReadable_nid_no_patch(header.data, header.size);
+        errno = savedErrno;
+        if (!readable)
+            throw std::invalid_argument("MBQfjtzRyh0: unreadable path text");
+    }
     std::string text(header.size, '\0');
     if (!CopyIn(text.data(), header.data, text.size()))
         throw std::invalid_argument("MBQfjtzRyh0: unreadable path text");
