@@ -62,7 +62,8 @@ std::string requestDumpKey(std::string_view reason) {
     }
     for (std::size_t index = 0; index < reason.size();) {
         const auto rest = reason.substr(index);
-        const std::size_t marker = rest.starts_with("pc=") ? 3 : rest.starts_with("at pc ") ? 6 : 0;
+        const bool hash = rest.starts_with("hash=") && (index == 0 || (reason[index - 1] != '_' && !std::isalnum(static_cast<unsigned char>(reason[index - 1]))));
+        const std::size_t marker = rest.starts_with("pc=") ? 3 : rest.starts_with("at pc ") ? 6 : hash ? 5 : 0;
         if (marker == 0) {
             key += reason[index++];
             continue;

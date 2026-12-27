@@ -398,6 +398,15 @@ void RequestDumpCap() {
     Require(!kept(CapRequestDump(2, message("0x2", "no translation at pc 3456: stop"), 1)), "reasons that differ in a decimal at pc did not share the cap");
     Require(!kept(CapRequestDump(3, message("0x3", "no translation at pc 0x1a: stop"), 1)), "reasons that differ in a hex at pc did not share the cap");
     Require(kept(CapRequestDump(1, message("0x1", "bad opcode 0x12"), 1)) && kept(CapRequestDump(2, message("0x2", "bad opcode 0x34"), 1)), "reasons that differ outside the program counter shared one cap");
+    const auto hashed = [&](std::uint64_t shader, const std::string& before, const std::string& value, const std::string& after) { return CapRequestDump(shader, message("0x" + std::to_string(shader), before + value + after), 1); };
+    const std::string srt = "shader SRT: hash=";
+    Require(kept(hashed(1, srt, "0x00000000deadbeef", " stage=compute pc=0x00000010 unresolved read")), "a request dump within the cap was left out");
+    Require(left(hashed(2, srt, "0x0000000012345678", " stage=compute pc=0x00000020 unresolved read"), "shader 0x2 stage 1: shader SRT: hash=0x0000000012345678 stage=compute pc=0x00000020 unresolved read"), "reasons that differ in a hex hash did not share the cap, or the hash was not printed");
+    const std::string binding = "shader binding resolution failed during SPIR-V emit: hash=";
+    Require(kept(hashed(1, binding, "1311768467294899695", " stage=4 resource=1")), "a request dump within the cap was left out");
+    Require(left(hashed(2, binding, "81985529216486895", " stage=4 resource=1"), "shader 0x2 stage 1: " + binding + "81985529216486895 stage=4 resource=1"), "reasons that differ in a decimal hash did not share the cap, or the hash was not printed");
+    Require(kept(hashed(3, binding, "81985529216486895", " stage=4 resource=2")), "another reason with a hash shared a cap");
+    Require(kept(hashed(1, "layout known_hash=", "11", " differs")) && kept(hashed(2, "layout known_hash=", "22", " differs")), "a word that only ends in hash= was taken for a shader hash");
     const std::string replayHeader = "replay\nRecompileRequest (without SpirvTarget::runtimeBufferDescriptors, which it does not record: a replay compiles specialized buffers):\nQUJD";
     Require(left(CapRequestDump(1, replayHeader, 0), "replay"), "a request dump under the longer header was not capped");
     const std::string plain = "shader 0x1 stage 1: " + std::string(4096, 'r') + "\nsecond line at pc=0x10";
