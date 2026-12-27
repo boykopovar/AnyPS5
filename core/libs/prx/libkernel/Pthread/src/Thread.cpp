@@ -2077,9 +2077,14 @@ int APS5_VABI scePthreadGetaffinity(Pthread thread, KernelCpumask* mask) {
     return SCE_OK;
 }
 
+static int ThreadNameFault() {
+    *__error_nid_postfix() = 14;
+    return SCE_KERNEL_ERROR_EFAULT;
+}
+
 int APS5_VABI scePthreadGetname(Pthread thread, char* name) {
     if (!thread) return SCE_KERNEL_ERROR_ESRCH;
-    if (!name) return SCE_KERNEL_ERROR_EFAULT;
+    if (!name) return ThreadNameFault();
     char copy[THREAD_NAME_CAPACITY];
     std::size_t length = 0;
     {
@@ -2090,7 +2095,7 @@ int APS5_VABI scePthreadGetname(Pthread thread, char* name) {
         std::memcpy(copy, thread->name.data(), length);
         copy[length] = '\0';
     }
-    if (!GuestCopyOut_nid_no_patch(name, copy, length + 1)) return SCE_KERNEL_ERROR_EFAULT;
+    if (!GuestCopyOut_nid_no_patch(name, copy, length + 1)) return ThreadNameFault();
     return SCE_OK;
 }
 
