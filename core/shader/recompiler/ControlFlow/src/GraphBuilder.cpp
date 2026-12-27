@@ -1468,6 +1468,7 @@ std::uint32_t branchWord(std::uint32_t opcode, std::size_t from, std::size_t to,
 }
 
 std::vector<std::uint32_t> expandProgramCounterReads(std::span<const std::uint32_t> code, std::uint64_t address) {
+    if (std::ranges::none_of(code, [](std::uint32_t word) { return (word & 0xff80ff00u) == 0xbe801f00u; })) return {code.begin(), code.end()};
     constexpr auto Inside = std::numeric_limits<std::size_t>::max();
     std::vector<RdnaInstruction> instructions;
     std::vector<std::size_t> moved(code.size() + 1u, Inside);
