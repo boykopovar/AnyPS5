@@ -149,6 +149,29 @@ class RebaseVerifyTests(unittest.TestCase):
         self.assertIn(self.old, str(raised.exception))
         self.assertIn(unrelated, str(raised.exception))
 
+    def test_strict_base_check_rejects_an_unchanged_tip_without_changing_default(self):
+        onto = self.git("rev-parse", "main")
+        tip = self.git("rev-parse", "old")
+        self.assertEqual(rebase_verify.verify(self.root, "old", "old", "main")[3], [])
+        problems = rebase_verify.verify(self.root, "old", "old", "main", require_onto_ancestor=True)[3]
+        self.assertEqual(problems, [f"new tip {tip} does not contain requested base {onto}"])
+
+    def test_strict_base_check_accepts_pinned_onto_after_main_advances(self):
+        pinned = self.git("rev-parse", "main")
+        self.assertEqual(rebase_verify.verify(self.root, "old", "new", pinned, require_onto_ancestor=True)[3], [])
+        self.git("checkout", "-q", "main")
+        self.write("g.txt", "main advanced after the pinned integration\n")
+        self.git("commit", "-q", "-am", "docs(tools): advance main after pinning")
+        self.assertEqual(rebase_verify.verify(self.root, "old", "new", pinned, require_onto_ancestor=True)[3], [])
+
+    def test_cli_strict_base_check_reports_the_resolved_commits(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            status = rebase_verify.main(["old", "old", "--onto", "main", "--repo", str(self.root),
+                                         "--require-onto-ancestor"])
+        self.assertEqual(status, 1)
+        self.assertIn("does not contain requested base", output.getvalue())
+
     def test_a_check_lists_the_files_of_each_range_once(self):
         with patch.object(rebase_verify, "git", wraps=rebase_verify.git) as git:
             self.assertEqual(self.verify(), [])
