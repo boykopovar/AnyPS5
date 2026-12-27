@@ -100,6 +100,12 @@ constexpr ParserCase Cases[] = {
     {u"<style>a{"sv, "quirks html(head(style('a{')) body)"},
     {u"<script>a"sv, "quirks html(head(script('a')) body)"},
     {u"<![CDATA[x"sv, "quirks <!--[CDATA[x--> html(head body)"},
+    {u"<!D"sv, "noquirks "},
+    {u"<!D>x"sv, "noquirks "},
+    {u"<!D>text<p>y"sv, "quirks <!--D--> html(head body('text' p('y')))"},
+    {u"a<!DOC"sv, "quirks html(head body('a'))"},
+    {u"<!DOCTYPE html pub"sv, "noquirks "},
+    {u"<svg><![CD"sv, "quirks html(head body(svg svg))"},
     {u"<svg><path d=\"M0"sv, "quirks html(head body(svg svg))"},
     {u"&amp;&lt;&gt;&quot;&nbsp;&copy;"sv, "quirks html(head body('&<>\"\\u00a0\\u00a9'))"},
     {u"&amp &lt &gt"sv, "quirks html(head body('& < >'))"},
@@ -692,6 +698,18 @@ void TestNodeLifetime() {
     Require(id.impl->refCount < referencesWithElement);
 }
 
+void TestFinishedElements() {
+    constexpr std::pair<std::u16string_view, std::string_view> documents[] = {
+        {u"<p>x"sv, "html body p"sv}, {u""sv, "html"sv}, {u"</p>"sv, "html"sv}, {u"<head></head><p>x"sv, "html head body p"sv}, {u"<body></body>"sv, "html body"sv}};
+    for (const auto& [input, expected] : documents) {
+        const Dom::Ref<Dom::Document> document = Html::ParseDocument(input, false);
+        std::string finished;
+        for (const Dom::Node* node = document->firstChild; node; node = Dom::NextInTree(*node, nullptr))
+            if (node->nodeFlags & WebCoreAbi::NodeFlagIsParsingChildrenFinished && Dom::As<Dom::Element>(node)) finished += (finished.empty() ? "" : " ") + Describe(*node).substr(0, Describe(*node).find('('));
+        Require(finished == expected);
+    }
+}
+
 void TestSpecialElements() {
     const Dom::Ref<Dom::Document> document = Html::ParseDocument(u"", false);
     const auto isSpecial = [&](Dom::ElementName name) { return Html::StackItem(Dom::CreateElement(*document, Markup::NameForNode(name)), {}).IsSpecial(); };
@@ -757,6 +775,7 @@ int main() {
         TestLimits();
         TestReferenceAtTheEndOfAPiece();
         TestNodeLifetime();
+        TestFinishedElements();
         TestSpecialElements();
         TestTextDocuments();
         TestParserOnThreads();
