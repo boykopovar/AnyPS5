@@ -171,6 +171,22 @@ class Tests(unittest.TestCase):
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertEqual(result.stderr, b"")
 
+    def test_prototype_definition_result_changes_are_compared(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        for cache, value, control in ((baseline, "1", "before"), (candidate, "0", "after")):
+            cache.write_text("//Have correct prototype for puts\n"
+                             f"PUTS_PROTOTYPE:INTERNAL={value}\n"
+                             f"//Control\nSTRING_CONTROL:STRING={control}\n", encoding="utf-8")
+        result = self.run_tool(baseline, candidate)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "added": [], "removed": [], "changed": [{
+                "name": "PUTS_PROTOTYPE",
+                "before": {"value": "1", "help": "Have correct prototype for puts"},
+                "after": {"value": "0", "help": "Have correct prototype for puts"},
+            }],
+        })
+
 
 if __name__ == "__main__":
     unittest.main()
