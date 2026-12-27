@@ -157,16 +157,18 @@ def main(argv=None):
         parser.error("supply at least two printable case labels that are distinct after trimming edge whitespace")
     try:
         cases = [(label, Path(bundle).absolute()) for label, bundle in args.case]
-        identities = set()
+        seen = set()
         for _, bundle in cases:
             try:
                 info = bundle.stat()
             except OSError:
-                identities.add(bundle.resolve())
-            else:
-                identities.add((info.st_dev, info.st_ino) if info.st_ino else bundle.resolve())
-        if len(identities) != len(cases):
-            parser.error("supply distinct comparison bundles")
+                info = None
+            identities = {bundle.resolve()}
+            if info is not None and info.st_ino:
+                identities.add((info.st_dev, info.st_ino))
+            if not seen.isdisjoint(identities):
+                parser.error("supply distinct comparison bundles")
+            seen.update(identities)
         sys.stdout.write(_sweep_markdown(cases))
     except (OSError, ValueError) as error:
         print(f"frame_replay_sweep: {error}", file=sys.stderr)
