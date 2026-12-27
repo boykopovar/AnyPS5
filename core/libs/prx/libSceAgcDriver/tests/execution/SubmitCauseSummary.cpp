@@ -253,15 +253,22 @@ void FlushAtBatchCap(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     device.WaitIdle();
 }
 
+void RecordGuestWork(std::uint64_t count) {
+    std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+    auto* recorder = Recorder::Active();
+    const auto commands = recorder->Commands();
+    for (std::uint64_t index = 0; index < count; ++index) Require(recorder->NoteGuestWork(commands), "submit causes: the open batch did not take the recorded work");
+}
+
 void GpuIdle(AgcDriver::VulkanDevice& device, const GuestBlock& block, bool packets) {
     const auto idleCap = DriverTestAccess::BatchIdleCap();
     Require(idleCap != 0 && idleCap < DriverTestAccess::BatchCap(), "submit causes: the idle cap is not below the batch cap");
     OpenBatch(device, block);
-    for (std::uint64_t index = 0; index < idleCap; ++index) Recorder::CountRecordedWork();
+    RecordGuestWork(idleCap);
     const auto before = PerformanceTrace::SubmitWaits();
     if (packets) DriverTestAccess::FlushBetweenPackets();
     else CommitDue(device);
-    Require(Recorder::RecordedWorkSinceSubmit() == 0, "submit causes: an idle GPU did not get the open batch at the idle cap");
+    Require(Recorder::OpenGuestWork() == 0, "submit causes: an idle GPU did not get the open batch at the idle cap");
     RequireOne(Since(before), SubmitCause::GpuIdle, packets ? "the idle cap at the flush between packets" : "the idle cap at a commit");
     device.WaitIdle();
 }
