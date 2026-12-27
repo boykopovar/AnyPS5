@@ -397,11 +397,13 @@ class Samples:
         self.thread_self_counts = collections.Counter()
         self.thread_inclusive = collections.Counter()
         self.unheaded_addresses = False
+        self.source_path = None
 
 
 def load(path, thread=None):
     lines = Path(path).read_text(encoding="utf-8-sig").split("\n")
     samples = Samples()
+    samples.source_path = str(path)
     samples.headers = read_headers(lines, path)
     current = None
 
@@ -515,11 +517,19 @@ def window(later, earlier, require_matching=False):
             if count >= PROCESS_THREAD_ADDRESS_LIMIT:
                 raise ValueError(f"{label} snapshot: thread {thread} reached the {PROCESS_THREAD_ADDRESS_LIMIT}-address limit; "
                                  "use complete address or collapsed-stack snapshots with --since")
+    earlier_kind = capture_kind(earlier)
+    later_kind = capture_kind(later)
+    if earlier_kind is not None and later_kind is not None and earlier_kind != later_kind:
+        earlier_path = earlier.source_path or "earlier capture"
+        later_path = later.source_path or "later capture"
+        raise ValueError(f"{earlier_path} and {later_path} have different data formats "
+                         f"({earlier_kind} vs {later_kind})")
     if require_matching:
         validate_window(later, earlier)
     result = Samples()
     result.headers = dict(later.headers)
     result.capture_format = later.capture_format or earlier.capture_format
+    result.source_path = later.source_path
     for name in ("stacks", "self_counts", "inclusive", "total"):
         setattr(result, name, subtract(getattr(later, name), getattr(earlier, name)))
     return result
@@ -529,6 +539,17 @@ def validate_capture_consistency(samples, path=None):
     if samples.threads and ("samples" in samples.total or samples.unheaded_addresses):
         location = f"{path}: " if path is not None else ""
         raise ValueError(f"{location}mixes single-thread and process-thread address records")
+
+
+def capture_kind(samples, path=None):
+    validate_capture_consistency(samples, path if path is not None else samples.source_path)
+    if samples.capture_format == "collapsed":
+        return "collapsed"
+    if samples.threads:
+        return "process-thread-address"
+    if samples.capture_format == "address" or "samples" in samples.total:
+        return "single-thread-address"
+    return None
 
 
 def sample_counts(symbolizer, samples, frame_key=None):
@@ -588,16 +609,14 @@ def json_report(symbolizer, samples, top):
 
 def comparison_capture(path, libs, label):
     samples = load(path)
-    validate_capture_consistency(samples, path)
-    if samples.capture_format == "collapsed":
-        kind = "collapsed"
+    kind = capture_kind(samples, path)
+    if kind == "collapsed":
         total = sum(samples.stacks.values())
-    elif samples.threads:
-        kind = "process-thread-address"
+    elif kind == "process-thread-address":
         total = samples.total["threads"]
     else:
-        kind = "single-thread-address"
         total = samples.total["samples"]
+        kind = kind or "single-thread-address"
     if total <= 0:
         raise ValueError(f"{path}: comparison needs a positive sample total")
     symbolizer = Symbolizer(libs, samples.headers, warn=lambda message: print(f"warning: {label}: {message}", file=sys.stderr))
