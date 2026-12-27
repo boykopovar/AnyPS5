@@ -269,6 +269,9 @@ def main(argv=None):
     unknown = sorted(set(args.families) - set(FAMILIES))
     if unknown:
         parser.error(f"unknown families: {', '.join(unknown)}")
+    duplicates = sorted({family for family in args.families if args.families.count(family) > 1})
+    if duplicates:
+        parser.error(f"duplicate families: {', '.join(duplicates)}")
     families = args.families or sorted(FAMILIES)
     modules = args.modules or args.build / "core" / "libs" / "libs" / "unpatched"
     binary = args.replay or default_replay(args.build)
