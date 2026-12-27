@@ -498,7 +498,7 @@ void TranslationContext::vPermlane16B32(const RdnaInstruction& inst, bool x16) {
 bool TranslationContext::TranslateSelectedTargetLiteral(const RdnaInstruction& decoded, const SplitStateAbi::Plan& plan) {
     using namespace SplitStateAbi;
     static const bool enabled = std::getenv("APS5_NO_SPLIT_RUNTIME_TARGET") == nullptr;
-    if (!enabled || plan.selectedTarget == 0u || decoded.wordCount != 2u) return false;
+    if (!enabled || plan.selectedTarget == 0u || (decoded.wordCount != 2u && decoded.wordCount != 3u)) return false;
     const auto recorded = std::ranges::find_if(plan.targetLiterals, [&](std::uint32_t literal) { return (literal & ~TargetLiteralKindMask) == decoded.programCounter; });
     if (recorded == plan.targetLiterals.end()) return false;
     const auto kind = *recorded & TargetLiteralKindMask;
@@ -518,6 +518,13 @@ bool TranslationContext::TranslateSelectedTargetLiteral(const RdnaInstruction& d
         return true;
     };
     const auto mismatch = [&] { return std::runtime_error("the split part's target literal at program counter " + std::to_string(decoded.programCounter) + " is not the instruction the builder recorded"); };
+    if (inst.wordCount == 3u) {
+        const auto half = kind == TargetCompareLow ? 0u : 1u;
+        if (kind > TargetCompareHigh || word != 0xd4d2007eu || literal != (0x0201fe00u | (plan.targetRegister + half)) || inst.rawWords[2] != (half == 0u ? targetLow : targetHigh)) throw mismatch();
+        IrValue& value = ir.GetScalarReg(static_cast<ScalarReg>(plan.targetRegister + half));
+        emitCompareResult(inst, IrU1(ir.IEqual(value, header(SelectedTargetDword + half))), false, true);
+        return true;
+    }
     if (kind == TargetCompareLow) {
         if (word != (0xbf07ff00u | plan.targetRegister) || literal != targetLow) throw mismatch();
         return compare(plan.targetRegister, SelectedTargetDword);

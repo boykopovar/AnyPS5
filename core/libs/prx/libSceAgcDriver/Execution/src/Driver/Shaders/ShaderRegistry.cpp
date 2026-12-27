@@ -1694,11 +1694,15 @@ std::shared_ptr<const ShaderRecompiler::SplitTableCallProgram> CanonicalizeSplit
     if (decoded.targetLiterals.empty()) return nullptr;
     std::uint32_t offset = 0;
     for (const auto literal : decoded.targetLiterals) {
-        const auto word = (literal & ~ShaderRecompiler::SplitStateAbi::TargetLiteralKindMask) / 4u + 1u;
+        const auto first = (literal & ~ShaderRecompiler::SplitStateAbi::TargetLiteralKindMask) / 4u;
+        require(first < code.size(), "a split part's target literal lies outside its code");
+        const bool entry = code[first] == 0xd4d2007eu;
+        const auto compare = entry ? 0x0201fe00u : 0xbf07ff00u;
+        const auto word = first + (entry ? 2u : 1u);
         require(word < code.size(), "a split part's target literal lies outside its code");
         switch (literal & ShaderRecompiler::SplitStateAbi::TargetLiteralKindMask) {
-        case ShaderRecompiler::SplitStateAbi::TargetCompareLow: require(code[word] == low && code[word - 1u] == (0xbf07ff00u | targetRegister), "a split part's target compare differs from its plan"); code[word] = canonicalLow; break;
-        case ShaderRecompiler::SplitStateAbi::TargetCompareHigh: require(code[word] == high && code[word - 1u] == (0xbf07ff00u | (targetRegister + 1u)), "a split part's target compare differs from its plan"); code[word] = canonicalHigh; break;
+        case ShaderRecompiler::SplitStateAbi::TargetCompareLow: require(code[word] == low && code[word - 1u] == (compare | targetRegister), "a split part's target compare differs from its plan"); code[word] = canonicalLow; break;
+        case ShaderRecompiler::SplitStateAbi::TargetCompareHigh: require(code[word] == high && code[word - 1u] == (compare | (targetRegister + 1u)), "a split part's target compare differs from its plan"); code[word] = canonicalHigh; break;
         case ShaderRecompiler::SplitStateAbi::TargetAddressLow: offset = code[word] - low; code[word] = canonicalLow + offset; break;
         default: require(code[word] == static_cast<std::uint32_t>((target + offset) >> 32u), "a split part's target address differs from its plan"); code[word] = static_cast<std::uint32_t>((CanonicalSplitTarget + offset) >> 32u); break;
         }

@@ -2629,6 +2629,7 @@ SplitRegisters scalarWritesOf(const RdnaInstruction& instruction) {
 
 struct SharedSplitCallee {
     std::vector<std::uint32_t> code;
+    std::vector<std::uint32_t> literals;
     std::uint32_t vectors = 0;
     std::uint32_t loadProgramCounter = 0;
     std::uint32_t saveProgramCounter = 0;
@@ -2875,6 +2876,8 @@ std::optional<SharedSplitCallee> sharedSplitCallee(const RdnaProgram& program, c
     auto linked = LinkCalls(decodedShared, {}, {}, calls, linkedCallees);
     for (const auto fallback : linked.fallbacks) linked.code[fallback / 4u] = NopWord;
     shared.code = std::move(linked.code);
+    shared.literals = {SplitStateAbi::TargetCompareLow, 12u | SplitStateAbi::TargetCompareHigh};
+    shared.literals.insert(shared.literals.end(), linked.targetLiterals.begin(), linked.targetLiterals.end());
     shared.marker = marker;
     shared.pickVector = pickVector;
     for (const auto& instruction : RdnaInstructionDecoder{}.Decode(shared.code).instructions) shared.lds = shared.lds || instruction.family == RdnaInstructionFamily::DS || instruction.lds;
@@ -2960,7 +2963,7 @@ SplitTableCallPrograms BuildSplitTableCallPrograms(const RdnaProgram& program, c
                 {shared[index]->loadProgramCounter, false, Action::Load, Area::Exit},
                 {shared[index]->loadProgramCounter, false, Action::LoadPick, Area::Exit},
                 {shared[index]->saveProgramCounter, false, Action::SaveSelected, Area::Exit},
-            }, shared[index]->vectors));
+            }, shared[index]->vectors, 0u, shared[index]->literals));
             programs.callees.back().shared = !shared[index]->lds;
             continue;
         }

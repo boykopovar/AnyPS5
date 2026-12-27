@@ -7,6 +7,7 @@
 #include "ControlFlow/GraphBuilder.hpp"
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <algorithm>
 #include <initializer_list>
@@ -593,7 +594,7 @@ static void CheckTableCallSplitPrograms() {
         Require(plan.plan.selectedTarget == callees[callee].target && plan.registers == std::vector<std::uint32_t>{0u, 1u} && plan.plan.pickRegister == shared && plan.points.size() == 4u);
         Require(plan.points[0].action == Action::LoadTarget && plan.points[0].programCounter == 0u && plan.points[1].action == Action::Load && plan.points[2].action == Action::LoadPick && plan.points[3].action == Action::SaveSelected);
         const auto partIr = TranslateSplit(part.code, part.plan, swappc);
-        Require(SplitOpcodes(partIr, IrOpcode::StoreSplitState) == shared && SplitOpcodes(partIr, IrOpcode::LoadSplitState) == 5u + shared);
+        Require(SplitOpcodes(partIr, IrOpcode::StoreSplitState) == shared && SplitOpcodes(partIr, IrOpcode::LoadSplitState) == 5u + shared + (std::getenv("APS5_NO_SPLIT_RUNTIME_TARGET") == nullptr ? 8u : 0u));
     }
 
     const std::vector<std::uint32_t> wide{0x7e600281u, 0xbe80200eu};
