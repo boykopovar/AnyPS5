@@ -4435,13 +4435,20 @@ std::map<std::uint64_t, SampledHtileRead>& sampledHtileReads() {
     return *reads;
 }
 
-std::map<std::uint64_t, std::uint64_t>& htileBindReads() {
-    static auto* binds = new std::map<std::uint64_t, std::uint64_t>();
-    return *binds;
+struct HtileChanges {
+    std::size_t bytes = 0;
+    std::uint64_t count = 0;
+};
+
+std::map<std::uint64_t, HtileChanges>& htileChanges() {
+    static auto* changes = new std::map<std::uint64_t, HtileChanges>();
+    return *changes;
 }
 
 void noteHtileRead(std::uint64_t address, HtileRead read) {
-    ++htileBindReads()[address];
+    auto& changes = htileChanges()[address];
+    changes.bytes = std::max(changes.bytes, read.bytes);
+    ++changes.count;
     htileReads()[address] = read;
     sampledHtileReads().erase(address);
 }
@@ -4481,6 +4488,9 @@ void forgetHtileReads(std::uint64_t address, std::size_t bytes) {
     forgetOverlapping(htileReads(), address, bytes);
     forgetOverlapping(sampledHtileReads(), address, bytes);
     forgetOverlapping(untrackedHtileScans(), address, bytes);
+    for (auto changes = htileChanges().begin(), end = htileChanges().lower_bound(address + bytes); changes != end; ++changes) {
+        if (changes->first + changes->second.bytes > address) ++changes->second.count;
+    }
 }
 
 bool overlapsDepthGuard(std::uint64_t address, std::uint64_t bytes) {
@@ -5029,10 +5039,11 @@ void forgetSampledHtileRead(std::uint64_t address) {
     sampledHtileReads().erase(address);
 }
 
-std::uint64_t htileBindReadCount(std::uint64_t address) {
+std::uint64_t htileChangeCount(const DepthTarget& target) {
     std::lock_guard lock(htileReadsMutex());
-    const auto binds = htileBindReads().find(address);
-    return binds != htileBindReads().end() ? binds->second : 0u;
+    auto& changes = htileChanges()[target.htileAddress];
+    changes.bytes = std::max(changes.bytes, static_cast<std::size_t>(DepthHtileBytes(target)));
+    return changes.count;
 }
 
 SampledHtileClears readSampledHtileClears(const Context& context, const DepthTarget& target) {
@@ -7215,13 +7226,13 @@ std::vector<SampledHtileTarget> sampledHtileTargets(const Context& context, cons
 
 void takeSampledHtileClears(const Context& context, const GuestTextureResource& resource) {
     for (const auto& [target, taken] : sampledHtileTargets(context, resource)) {
-        const auto binds = htileBindReadCount(target.htileAddress);
+        const auto changes = htileChangeCount(target);
         const auto clears = readSampledHtileClears(context, target);
         const bool takesStencil = target.htileStencil && target.stencilAddress != 0u;
         if ((clears.depth == 0u || clears.depth == taken.depth) && (!takesStencil || clears.stencil == 0u || clears.stencil == taken.stencil)) continue;
         std::lock_guard gpu(GuestMemory::GpuMutex());
         std::lock_guard lock(surfacesMutex());
-        if (htileBindReadCount(target.htileAddress) != binds) {
+        if (htileChangeCount(target) != changes) {
             forgetSampledHtileRead(target.htileAddress);
             continue;
         }

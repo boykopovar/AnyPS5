@@ -1324,6 +1324,14 @@ void TestSampledHtileClearTakenByABind(const Context& context) {
     ClearDepthSurfaces(context.device);
 }
 
+void TestSampledHtileClearReplacedByAFill(const Context& context) {
+    SampledHtilePlane plane(context);
+    plane.StoreClear();
+    plane.WhileAnotherThreadTakesTheClear([&] { plane.FillExpanded(); });
+    Require(plane.Clears() == 0, "an HTILE clear that another thread was sampling was applied over a later metadata fill");
+    ClearDepthSurfaces(context.device);
+}
+
 std::function<void()> atHtileScan;
 int htileReadsToScan = 0;
 
@@ -2147,6 +2155,7 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     TestStencilClearHandedToDepthOnlyHtile(context);
     TestSampledHtileClearWhileAnotherThreadTakesIt(context);
     TestSampledHtileClearTakenByABind(context);
+    TestSampledHtileClearReplacedByAFill(context);
     TestHtileClearSampledDuringABind(context);
     TestRepeatedDepthViewAllocations(context);
     TestStencilWriteBeyondPlane(context);
