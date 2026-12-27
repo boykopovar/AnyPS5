@@ -863,7 +863,7 @@ private:
         IrValue* selector = nullptr;
         std::uint32_t stride = 0;
         std::uint32_t addend = 0;
-        if (MatchAffineOffset(key->Argument(1), selector, stride, addend)) {
+        if (MatchAffineOffset(key->Argument(1), selector, stride, addend) && addend < 0x80000000u) {
             return KeyDomain{sourceIndex, (memory->offset & ~3u) + (addend & ~3u), stride};
         }
         const auto bits = possibleU32Bits(key->Argument(1));
