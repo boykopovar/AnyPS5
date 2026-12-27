@@ -18,6 +18,8 @@ using Dom::Node;
 using Dom::NodeName;
 
 constexpr std::size_t kNotFound = std::u16string_view::npos;
+constexpr std::u16string_view kSvgAttributesWithAddress[] = {u"clip-path", u"cursor", u"fill", u"filter", u"marker-end", u"marker-mid", u"marker-start", u"mask", u"stroke"};
+constexpr std::u16string_view kAnimationValues[] = {u"by", u"from", u"to", u"values"};
 
 bool IsSpace(char16_t character) {
     return character == u' ' || (character >= u'\t' && character <= u'\r' && character != u'\v');
@@ -45,6 +47,11 @@ bool LoadsAddress(std::u16string_view style) {
         if (index == style.size() || style[index] != u'#') return true;
     }
     return false;
+}
+
+bool TakesStyleAddress(std::u16string_view svgAttribute) {
+    const auto isAttribute = [svgAttribute](std::u16string_view name) { return name == svgAttribute; };
+    return std::ranges::any_of(kSvgAttributesWithAddress, isAttribute) || std::ranges::any_of(kAnimationValues, isAttribute);
 }
 
 bool NamesAnotherDocument(std::u16string_view address) {
@@ -100,7 +107,7 @@ private:
             const auto value = Dom::UnitsOf(attribute.value);
             if (settings.isScriptingEnabled && name.starts_with(u"on")) stop(u"the attribute " + name);
             if (name == u"style") CheckStyle(value, caller + ": a document");
-            else if (isSvg && LoadsAddress(Lowered(value))) stop(u"the style text url(");
+            else if (isSvg && TakesStyleAddress(name) && LoadsAddress(Lowered(value))) stop(u"the style text url(");
             else if (isSvg && name == u"attributeName" && namesAddress(element, value) && setsAddressToLoad(element)) stopAt(element);
         }
     }
