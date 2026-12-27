@@ -986,13 +986,14 @@ int APS5_VABI sceKernelBatchMap2(KernelBatchMapEntry* entries, int num_entries, 
 
 int32_t APS5_VABI sceKernelMapNamedSystemFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags, const char* name) {
     constexpr size_t MaximumNameLength = 32;
-    if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
+    constexpr int IgnoredSystemFlag = 0x8000;
+    if (UndefinedProtection(prot) || len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
     std::string copy;
     const int error = name == nullptr ? 0 : CopyRangeName(name, MaximumNameLength, copy);
     if (name != nullptr && error != 0 && error != 63) throw std::runtime_error("sceKernelMapNamedSystemFlexibleMemory: unreadable name");
     void* hint = nullptr;
     if (const int slotError = ReadMapSlot(addr_in_out, hint)) return slotError;
-    const int result = DoMapAnon(addr_in_out ? &hint : nullptr, len, prot, flags);
+    const int result = DoMapAnon(addr_in_out ? &hint : nullptr, len, prot, flags == IgnoredSystemFlag ? 0 : flags);
     if (result != 0) return result;
     _releaseFlexible(reinterpret_cast<uintptr_t>(hint), len);
     if (const int slotError = WriteMapSlot(addr_in_out, hint)) return slotError;

@@ -259,7 +259,10 @@ int APS5_VABI pthread_create_nid_postfix(Pthread* thread, const PthreadAttr* att
 }
 
 int APS5_VABI pthread_create_name_np_nid_postfix(Pthread* thread, const PthreadAttr* attr, PthreadEntry entry, void* arg, const char* name) {
-    return PosixThread::ToErrno(scePthreadCreate(thread, attr, entry, arg, name));
+    const int savedErrno = *__error_nid_postfix();
+    const int result = PosixThread::ToErrno(scePthreadCreate(thread, attr, entry, arg, name));
+    *__error_nid_postfix() = savedErrno;
+    return result;
 }
 
 int APS5_VABI pthread_detach_nid_postfix(Pthread thread) {

@@ -3014,7 +3014,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
                             if (stalled.submissions != 0u) noteStalledStretch(cache, present);
                             for (auto it = cache.entries.end(); it != cache.entries.begin();) {
                                 --it;
-                                if (it->texture->Dirty()) {
+                                if (it->texture->HasUnstoredResults()) {
                                     ++storagePending;
                                     continue;
                                 }
@@ -9524,7 +9524,7 @@ TableVramMiss StorageViewMiss(const TableVramImage& view, const TableVramImage& 
     if (!SameSurfaceLayout(sampled, from)) return TableVramMiss::Pitch;
     if (sampled.tileMode != from.tileMode || sampled.pipeBankXor != from.pipeBankXor) return TableVramMiss::Tile;
     if (!ArrayLayersServeView(from, sampled)) return TableVramMiss::Layers;
-    if (sampled.mipCount > from.mipCount) return TableVramMiss::Levels;
+    if (!LevelsLieAsInChain(sampled, from)) return TableVramMiss::Levels;
     return TableVramMiss::Fits;
 }
 

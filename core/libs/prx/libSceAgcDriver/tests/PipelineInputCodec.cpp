@@ -1013,32 +1013,32 @@ void RehashRecordHeader(std::vector<std::byte>& record) {
 
 }
 
-void CheckRecordedNanRepairTarget() {
+void CheckRecordedOptionalTarget(const std::string& name, bool ShaderRecompiler::SpirvTarget::*member) {
     using ShaderRecompiler::SpirvTarget;
-    const auto field = [](const PipelineInputTarget& fields) {
-        return std::ranges::find_if(fields, [](const auto& entry) { return entry.first == "inlineNanRepairs"; });
+    const auto field = [&](const PipelineInputTarget& fields) {
+        return std::ranges::find_if(fields, [&](const auto& entry) { return entry.first == name; });
     };
-    SpirvTarget inlineRepairs{};
-    inlineRepairs.inlineNanRepairs = true;
-    const auto withRepairs = PipelineInputTargetFields(inlineRepairs);
-    const auto recorded = field(withRepairs);
-    Require(recorded != withRepairs.end() && recorded->second == 1u, "the recorded target dropped inline NaN repairs");
+    SpirvTarget enabled{};
+    enabled.*member = true;
+    const auto withField = PipelineInputTargetFields(enabled);
+    const auto recorded = field(withField);
+    Require(recorded != withField.end() && recorded->second == 1u, "the recorded target dropped " + name);
     SpirvTarget restored{};
     bool gcnGuestShaders = false;
-    const auto applied = ApplyPipelineInputTarget(withRepairs, restored, gcnGuestShaders);
-    Require(applied.empty() && restored.inlineNanRepairs, "a recorded target with inline NaN repairs was restored without them: '" + applied + "'");
+    const auto applied = ApplyPipelineInputTarget(withField, restored, gcnGuestShaders);
+    Require(applied.empty() && restored.*member, "a recorded target with " + name + " was restored without it: '" + applied + "'");
 
-    const auto withoutRepairs = PipelineInputTargetFields(SpirvTarget{});
-    Require(field(withoutRepairs) == withoutRepairs.end(), "a target without inline NaN repairs recorded the field, which changes the ID of its record");
+    const auto withoutField = PipelineInputTargetFields(SpirvTarget{});
+    Require(field(withoutField) == withoutField.end(), "a target without " + name + " recorded the field, which changes the ID of its record");
     SpirvTarget applyTo{};
-    applyTo.inlineNanRepairs = true;
-    Require(ApplyPipelineInputTarget(withoutRepairs, applyTo, gcnGuestShaders).empty() && !applyTo.inlineNanRepairs,
-            "a record without inline NaN repairs kept them from the target it was applied to");
+    applyTo.*member = true;
+    Require(ApplyPipelineInputTarget(withoutField, applyTo, gcnGuestShaders).empty() && !(applyTo.*member),
+            "a record without " + name + " kept it from the target it was applied to");
 
-    auto malformed = withRepairs;
-    malformed[static_cast<std::size_t>(std::distance(withRepairs.begin(), recorded))].second = 2u;
-    Require(ApplyPipelineInputTarget(malformed, restored, gcnGuestShaders) == "unreadable: malformed target inlineNanRepairs",
-            "a malformed inline NaN repair field was accepted");
+    auto malformed = withField;
+    malformed[static_cast<std::size_t>(std::distance(withField.begin(), recorded))].second = 2u;
+    Require(ApplyPipelineInputTarget(malformed, restored, gcnGuestShaders) == "unreadable: malformed target " + name,
+            "a malformed " + name + " field was accepted");
 }
 
 int main() try {
@@ -1234,7 +1234,8 @@ int main() try {
     CheckPortableOutput(root);
     CheckReservedKindsRejected(root / "reserved-kinds");
     CheckPortableBatchAndBudget(root);
-    CheckRecordedNanRepairTarget();
+    CheckRecordedOptionalTarget("inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs);
+    CheckRecordedOptionalTarget("barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord);
     CheckBothFamilies(root);
     CheckPortablePipelineBound(root);
     {
