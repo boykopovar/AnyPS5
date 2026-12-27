@@ -10,6 +10,7 @@
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/File/include/PipeTransfer.hpp"
 #include "prx/libkernel/File/include/SharedMemory.hpp"
 #include "prx/libkernel/File/include/DirectoryDescriptor.hpp"
 #include "prx/libkernel/File/include/DescriptorControl.hpp"
@@ -167,7 +168,8 @@ static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
         errno = EISDIR;
         return -1;
     }
-    const auto positioned = File::LockPositionedTransfer(fd);
+    auto positioned = File::LockPositionedTransfer(fd);
+    if (File::OpenPipe pipe(fd, positioned); pipe) return pipe.Read(buf, n);
     const auto handle = WindowsDescriptorHandle_nid_no_patch(fd);
     if (handle == INVALID_HANDLE_VALUE) {
         errno = EBADF;
@@ -177,7 +179,7 @@ static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
     std::size_t done = 0;
     do {
         const auto part = parts ? File::TransferPartBytes(n, done) : n;
-        EdgeWatch::PipeRead read(fd);
+        EdgeWatch::PipeRead read(handle);
         const int result = File::TransferDescriptor(handle, [&] { return ::_read(fd, static_cast<char*>(buf) + done, static_cast<unsigned int>(part)); });
         read.Took(result);
         if (result < 0) {
@@ -198,7 +200,9 @@ void File::RaiseBrokenPipeAfterWrite(bool failed) {
     if (std::exchange(brokenPipeWrite, false) && failed) RaiseBrokenPipeSignal_nid_no_patch();
 }
 static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
-    const auto positioned = File::LockPositionedTransfer(fd);
+    auto positioned = File::LockPositionedTransfer(fd);
+    const File::WriteSync sync(fd);
+    if (File::OpenPipe pipe(fd, positioned); pipe) return pipe.Write(buf, n);
     if (File::HasFixedSizeWrites(fd)) {
         const auto position = ::_lseeki64(fd, 0, SEEK_CUR);
         if (position < 0 || !File::LimitSharedMemoryWrite_nid_no_patch(fd, n, position)) return -1;
@@ -320,6 +324,7 @@ static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
     return parts == -2 ? ::read(fd, buf, n) : parts;
 }
 static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
+    const File::WriteSync sync(fd);
     const auto result = File::WriteSharedMemory_nid_no_patch(fd, buf, n);
     if (result != -2) return result;
 #ifdef __APPLE__
@@ -543,7 +548,7 @@ static int OpenNativeLocked(const std::filesystem::path& native, int flags, std:
                 error = *__error_nid_postfix();
             else if ((hostError = File::TruncateOpenedFile(fd)) == 0)
                 RecordWrittenPath_nid_no_patch(native);
-        } else if (flock_nid_postfix(fd, operation) != 0 || (truncate && ftruncate_nid_postfix(fd, 0) != 0)) {
+        } else if (flock_nid_postfix(fd, operation) != 0 || (truncate && File::TruncateLockedOpen(fd) != 0)) {
             error = *__error_nid_postfix();
         }
     } catch (...) {
@@ -567,20 +572,30 @@ void File::ForgetClosedDescriptor(int descriptor) {
 
 namespace {
 
+#ifdef _WIN32
+struct ClosingStream {
+    explicit ClosingStream(int descriptor) : positioned(File::LockPositionedTransfer(descriptor)), notice(descriptor) {}
+    File::PositionedTransferLock positioned;
+    File::ClosedPipeNotice notice;
+};
+#endif
+
 void* BeginClosingStreamDescriptor(int descriptor) {
     EqueueDescriptorClosed(descriptor);
 #ifdef _WIN32
-    auto positioned = std::make_unique<File::PositionedTransferLock>(File::LockPositionedTransfer(descriptor));
+    auto closing = std::make_unique<ClosingStream>(descriptor);
     File::ForgetClosedDescriptor(descriptor);
-    return positioned.release();
+    return closing.release();
 #else
     File::ForgetClosedDescriptor(descriptor);
     return nullptr;
 #endif
 }
 
-void EndClosingStreamDescriptor(void* closing) {
-    delete static_cast<File::PositionedTransferLock*>(closing);
+void EndClosingStreamDescriptor([[maybe_unused]] void* closing) {
+#ifdef _WIN32
+    delete static_cast<ClosingStream*>(closing);
+#endif
 }
 
 struct ClosedDescriptorRegistration {
@@ -656,6 +671,7 @@ int APS5_VABI sceKernelClose(int d) {
         EqueueDescriptorClosed(d);
 #ifdef _WIN32
         const auto positioned = File::LockPositionedTransfer(d);
+        const File::ClosedPipeNotice notice(d);
 #endif
         File::ForgetClosedDescriptor(d);
         if (NativeClose(d) != 0) {
@@ -703,7 +719,6 @@ static std::int64_t KernelWrite(int d, const void* buf, std::size_t nbytes) {
         const char empty = 0;
         return KernelWrite(d, &empty, 0);
     }
-    const File::WriteSync sync(d);
     GuestArena::GuestArenaPrepareHostRead_nid_no_patch(buf, nbytes);
     auto n = NativeWrite(d, buf, nbytes);
     if (n < 0) return SceIoErrorFromErrno(errno);
@@ -808,6 +823,11 @@ int APS5_VABI sceKernelStat(const char* path, FileStat* sb) {
         if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return SceKernelError(error);
         path = copy.c_str();
         if (copy.empty()) return SceErrorFromErrno(2);
+        if (File::IsDevicePath(copy)) {
+            FileStat device{};
+            if (!File::FillDeviceStat(&device)) return SceErrorFromErrno(errno);
+            return sb != nullptr && GuestCopyOut_nid_no_patch(sb, &device, sizeof(device)) ? 0 : SceErrorFromErrno(GuestEfault);
+        }
         std::filesystem::path native;
         if (const int error = ResolvePathError_nid_no_patch(path, native, true, true)) return SceKernelError(error);
         return StatNative(native, std::string_view(path).back() == '/', sb);

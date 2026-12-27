@@ -1229,6 +1229,8 @@ int APS5_VABI sceNpGetAccountCountryA(int user_id, void* country_code) {
 
 int APS5_VABI sceNpGetAccountIdA(int user_id, uint64_t* account_id) {
     if (user_id == USER_SERVICE_USER_ID_INVALID || !account_id) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    constexpr uint64_t noAccount = 0;
+    CopyGuestOut(account_id, &noAccount, sizeof(noAccount));
     return SCE_NP_ERROR_SIGNED_OUT;
 }
 

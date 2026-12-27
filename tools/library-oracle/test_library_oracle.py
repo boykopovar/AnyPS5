@@ -255,6 +255,24 @@ class KnownTests(unittest.TestCase):
 
 
 class FetchTests(unittest.TestCase):
+    def test_a_local_family_is_read_from_the_repository_without_a_download(self):
+        opener = mock.Mock()
+        for family, path in library_oracle.LOCAL.items():
+            self.assertNotIn(family, library_oracle.FAMILIES)
+            self.assertEqual(library_oracle.fetch(family, Path("no-cache"), opener), path)
+            ids = library_oracle.case_ids(path)
+            self.assertTrue(ids)
+            self.assertTrue(all(case.startswith(f"{family}_") for case in ids))
+        opener.assert_not_called()
+
+    def test_every_local_call_fits_the_replay(self):
+        for path in library_oracle.LOCAL.values():
+            rows = [line.split("\t") for line in path.read_text(encoding="utf-8").splitlines() if not line.startswith("#")]
+            self.assertEqual(len(rows), len({row[0] for row in rows}))
+            self.assertTrue(all(len(row) >= 8 and len(row[3].split(",")) <= 16 for row in rows))
+        rows = [line.split("\t") for line in library_oracle.LOCAL["agcargs"].read_text(encoding="utf-8").splitlines() if not line.startswith("#")]
+        self.assertTrue(all(len(row[3].split(",")) > 6 for row in rows))
+
     def test_fetch_checks_the_pinned_digest_and_caches(self):
         data = b"# console-oracle golden v1\n"
         calls = []
