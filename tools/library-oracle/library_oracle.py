@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -143,6 +144,8 @@ def positive_seconds(value):
         raise argparse.ArgumentTypeError("must be a positive number of seconds") from None
     if not 0 < seconds < float("inf"):
         raise argparse.ArgumentTypeError("must be a positive number of seconds")
+    if seconds > threading.TIMEOUT_MAX:
+        raise argparse.ArgumentTypeError(f"must be no greater than {threading.TIMEOUT_MAX:g} seconds on this platform")
     return seconds
 
 
@@ -164,6 +167,8 @@ def replay(binary, modules, golden, skip, timeout, run=subprocess.run):
             code, output, errors = done.returncode, text(done.stdout), text(done.stderr)
         except subprocess.TimeoutExpired as expired:
             code, output, errors, hung = None, text(expired.stdout), text(expired.stderr), True
+        except OverflowError:
+            raise SystemExit(f"{golden}: timeout {timeout:g} s cannot be represented by subprocess on this platform") from None
         findings = dict(failures)
         summary = None
         for line in output.splitlines():
