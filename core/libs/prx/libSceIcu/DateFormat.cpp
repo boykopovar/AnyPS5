@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -182,12 +183,17 @@ std::int32_t APS5_VABI udat_format_nid_postfix(const UDateFormat* format, double
     return FormatResult(result, capacity, status, caller, [&](UErrorCode& error) {
         RequireFormat(format, caller);
         UFieldPosition field{};
-        if (position) CopyIn(&field, position, sizeof(field), caller);
+        if (position) CopyIn(&field.field, position, sizeof(field.field), caller);
         const auto calendarLock = Icu::LockBorrowedCalendar(udat_getCalendar(format));
         const auto length = WriteResult(result, capacity, error, caller, [&](char16_t* out, int size, UErrorCode* ec) {
             return udat_format(format, date, out, size, position ? &field : nullptr, ec);
         });
-        if (position) CopyOut(position, &field, sizeof(field), caller);
+        if (position) {
+            CopyOut(reinterpret_cast<std::uint8_t*>(position) + offsetof(UFieldPosition, beginIndex), &field.beginIndex,
+                    sizeof(field.beginIndex), caller);
+            CopyOut(reinterpret_cast<std::uint8_t*>(position) + offsetof(UFieldPosition, endIndex), &field.endIndex,
+                    sizeof(field.endIndex), caller);
+        }
         return length;
     });
 }
