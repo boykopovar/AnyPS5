@@ -180,9 +180,20 @@ class DecoderReferenceTests(unittest.TestCase):
         self.assertEqual(tool.encodings(output), [("ds_add_u32 v1, v2 offset:4", (0xD8000004, 0x00000201))])
         four_bytes = "v_add_u32 v0, v1, v2 ; encoding: [0x01,0x02,0x03,0x04]"
         self.assertEqual(tool.encodings(four_bytes)[0][1], (0x04030201,))
+        twenty_bytes = "v_add_u32 v0, v1, v2 ; encoding: [" + ",".join("0x00" for _ in range(20)) + "]"
+        self.assertEqual(tool.encodings(twenty_bytes)[0][1], (0, 0, 0, 0, 0))
+        three_bytes = "v_add_u32 v0, v1, v2 ; encoding: [0x01,0x02,0x03]"
+        with self.assertRaisesRegex(tool.TableError, "v_add_u32 v0, v1, v2.*3 bytes"):
+            tool.encodings(three_bytes)
         five_bytes = "v_add_u32 v0, v1, v2 ; encoding: [0x01,0x02,0x03,0x04,0x05]"
-        with self.assertRaisesRegex(tool.TableError, "output line 1 has 5 bytes"):
+        with self.assertRaisesRegex(tool.TableError, "v_add_u32 v0, v1, v2.*5 bytes"):
             tool.encodings(five_bytes)
+        twenty_four_bytes = "v_add_u32 v0, v1, v2 ; encoding: [" + ",".join("0x00" for _ in range(24)) + "]"
+        with self.assertRaisesRegex(tool.TableError, "v_add_u32 v0, v1, v2.*24 bytes"):
+            tool.encodings(twenty_four_bytes)
+        malformed = "v_add_u32 v0, v1, v2 ; encoding: [0x01,not-a-byte,0x03,0x04]"
+        with self.assertRaisesRegex(tool.TableError, "invalid LLVM encoding for 'v_add_u32 v0, v1, v2'"):
+            tool.encodings(malformed)
 
     def test_partial_llvm_word_does_not_rewrite_header(self):
         with tempfile.TemporaryDirectory() as directory:
