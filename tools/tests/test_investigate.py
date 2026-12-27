@@ -108,6 +108,25 @@ class InvestigationTests(unittest.TestCase):
             self.assertEqual(result["untested"], ["c" * 40])
             self.assertEqual(run.call_args.args[0][:3], ["git", "merge-base", "--is-ancestor"])
 
+    def test_unavailable_plan_keeps_matrix_and_exits_nonzero(self):
+        import subprocess
+
+        self.recipe["configFiles"] = []
+        paths = []
+        for index in (1, 2):
+            run_id = format(index, "x") * 32
+            self.report["run"]["id"] = run_id
+            self.recipe["run"]["id"] = run_id
+            paths.append(self.inputs(index))
+        command = [sys.executable, tool.__file__]
+        for run in paths:
+            command.extend(("--run", *(str(path) for path in run)))
+        result = subprocess.run(command + ["--plan"], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        output = json.loads(result.stdout)
+        self.assertEqual(len(output["runs"]), 2)
+        self.assertEqual(output["plan"], dict(available=False, reason="no observed stage, exit or stop change"))
+
 
 class ClosedPipeTests(unittest.TestCase):
     def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
