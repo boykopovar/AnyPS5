@@ -25,6 +25,7 @@ ENTRY_FIELDS = {"titleId", "contentVersion", "patch", "targets", "id", "name", "
 CATEGORIES = {"compatibility", "fps", "graphics", "memory", "other"}
 TEST_STAGES = {"verification", "conversion", "launch", "gameplay"}
 TEST_RESULTS = {"passed", "failed", "partial"}
+TIMEOUT_OUTPUT_LIMIT = 4096
 
 
 def relative_path(name):
@@ -74,6 +75,20 @@ def cached_sha256(path, cache):
 
 def command_line(arguments):
     return subprocess.list2cmdline(arguments) if os.name == "nt" else shlex.join(arguments)
+
+
+def timeout_output_tail(value):
+    if isinstance(value, bytes):
+        text = value.decode("utf-8", errors="replace")
+    elif isinstance(value, str):
+        text = value
+    else:
+        text = ""
+    truncated = len(text) > TIMEOUT_OUTPUT_LIMIT
+    if truncated:
+        marker = "[earlier output truncated]\n"
+        text = marker + text[-(TIMEOUT_OUTPUT_LIMIT - len(marker)):]
+    return text, truncated
 
 
 def conversion_arguments(args, patch):
@@ -375,8 +390,17 @@ def main(argv=None):
             try:
                 result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
                                         timeout=args.timeout_seconds)
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as error:
                 record["reason"] = "verification_timeout"
+                stdout_tail, stdout_truncated = timeout_output_tail(error.stdout)
+                stderr_tail, stderr_truncated = timeout_output_tail(error.stderr)
+                record["verification"] = {
+                    "timeout_seconds": args.timeout_seconds,
+                    "stdout_tail": stdout_tail,
+                    "stdout_truncated": stdout_truncated,
+                    "stderr_tail": stderr_tail,
+                    "stderr_truncated": stderr_truncated,
+                }
                 emit(f"{label}: rejected: relinker verification exceeded {args.timeout_seconds} seconds")
                 continue
             summary = VERIFY_SUMMARY.search(result.stdout)
