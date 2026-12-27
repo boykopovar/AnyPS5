@@ -3382,6 +3382,45 @@ void failedSamplerServeTests(const Device& device) {
     std::cout << "failed serve: the images it installed gave their slots to the next batch's table\n";
 }
 
+void failedSamplerServeRetryTests(const Device& device) {
+    constexpr std::uint32_t TableImages = 12u;
+    constexpr std::uint32_t TableSamplers = 40u;
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> earlier{service.Register(fixture.PairRegistration(100u, TableImages, 0u, TableSamplers))};
+    const std::array<std::uint64_t, 1> table{service.Register(fixture.PairRegistration(0u, TableImages, TableSamplers, TableSamplers))};
+    service.Serve(earlier, recorder);
+    bool full = false;
+    try {
+        service.Serve(table, recorder);
+    } catch (const AgcDriver::Graphics::DescriptorHeapExhausted&) {
+        full = true;
+    }
+    Require(full && missingHalves(fixture, service, 0u, TableImages, 0u, 0u) == 0u, "two tables of one batch with more samplers than the sampler array did not fail the second serve after its images were installed");
+    std::vector<std::uint32_t> slots;
+    for (std::uint32_t record = 0; record < TableImages; ++record) slots.push_back(service.Find(fixture.ImageHalf(record))->slot);
+    Advance(recorder);
+    recorder.Sync();
+    const auto missing = missingHalves(fixture, service, 0u, 0u, TableSamplers, TableSamplers);
+    const auto created = service.Totals().created;
+    std::uint32_t images = 0;
+    fixture.resolver->onPrepare = [&](const DeviceImageKeys::Key& key) { images += key[Table::SamplerClassWord] == Abi::TableImageKeyClass ? 1u : 0u; };
+    service.Serve(table, recorder);
+    fixture.resolver->onPrepare = nullptr;
+    Require(missing != 0u && missingHalves(fixture, service, 0u, TableImages, TableSamplers, TableSamplers) == 0u, "the table was not complete when its failed serve was tried again in the next batch");
+    Require(images == 0u && service.Totals().created - created == missing, "the retry of a failed serve prepared " + std::to_string(images) + " images again and created " + std::to_string(service.Totals().created - created) + " entries for " + std::to_string(missing) + " missing sampler halves");
+    for (std::uint32_t record = 0; record < TableImages; ++record) Require(service.Find(fixture.ImageHalf(record))->slot == slots[record], "the retry of a failed serve moved an image to another slot");
+    dispatchPairs(fixture, recorder, 0u, TableImages, TableSamplers + 7u, 0x1b02u);
+    Require(wrongPairs(fixture, service, 0u, TableImages, TableSamplers + 7u) == 0u, "the table read a wrong image or sampler after its failed serve was tried again");
+    recorder.FlushDeferredReleases();
+    std::cout << "failed serve, retry: " << TableImages << " images reused, only the " << missing << " missing sampler halves created\n";
+}
+
 void samplerWorkerPrimeTests(const Device& device) {
     constexpr std::uint32_t TableSamplers = 40u;
     Fixture fixture(device);
@@ -6158,6 +6197,7 @@ int main(int argc, char** argv) {
         samplerCacheLimitTests(*device, false);
         samplerCacheLimitTests(*device, true);
         failedSamplerServeTests(*device);
+        failedSamplerServeRetryTests(*device);
         samplerWorkerPrimeTests(*device);
         perUseTests(*device);
         descriptorReuseTests(*device);
