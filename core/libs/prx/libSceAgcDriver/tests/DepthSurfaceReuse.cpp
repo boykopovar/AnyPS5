@@ -562,6 +562,39 @@ void TestFilledHtileAfterCopyClears(const Context& context) {
     ClearDepthSurfaces(context.device);
 }
 
+void TestReplacedCopyWordsClear(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 512};
+    constexpr std::uint32_t expanded = 0xfffffff3u;
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> words(bytes / 2u, expanded);
+    const auto htile = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    const auto surfaceWords = std::span(words).first(bytes / 4u);
+    DepthTarget target{0xc0000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    target.htileAddress = htile;
+    const auto clears = [&] {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        clearedImages.clear();
+        DepthSurfaceView(context, target);
+        return std::ranges::find(clearedImages, lastImage) != clearedImages.end();
+    };
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthSurfaceView(context, target);
+    NoteCopyDestination(htile, words.size() * sizeof(std::uint32_t));
+    std::ranges::fill(surfaceWords.first(surfaceWords.size() / 2u), 0u);
+    Require(!clears(), "an HTILE with clear words in one half fast-cleared its depth surface");
+    std::ranges::fill(surfaceWords, 0u);
+    Require(!clears(), "clear words that a copy may have written fast-cleared a depth surface once the words beside them were clear");
+    std::ranges::fill(surfaceWords, expanded);
+    Require(!clears(), "expanded words over a copy fast-cleared a depth surface");
+    std::ranges::fill(surfaceWords, 0u);
+    Require(clears(), "clear words stored after the copied words were gone did not fast-clear the depth surface");
+    NoteCopyDestination(htile, words.size() * sizeof(std::uint32_t));
+    std::ranges::fill(surfaceWords, 0u);
+    Require(!clears(), "clear words that a later copy wrote fast-cleared the depth surface");
+    ClearDepthSurfaces(context.device);
+}
+
 bool HostBiasIs(const Context& context, VkFormat format, DepthBiasUnits units, float constant, float value, VkDepthBiasRepresentationEXT representation) {
     const auto host = HostDepthBiasConstant(context, format, units, constant);
     return host.value == value && host.representation == representation;
@@ -1810,6 +1843,7 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     TestCopiedHtileProvesNoClear(context);
     TestPendingDepthClearKeepsOwnStencilView(context);
     TestFilledHtileAfterCopyClears(context);
+    TestReplacedCopyWordsClear(context);
     TestMultisampleDepthOwnership(context);
     TestMultisampleStencilAliases(context);
     TestRetiredMultisampleHtileReplacement(context);

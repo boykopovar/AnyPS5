@@ -4895,6 +4895,23 @@ void forgetReplacedCopies(std::uint64_t address, std::uint64_t end) {
     evictedCopyDestinations() = std::move(evicted);
 }
 
+void forgetCopiesWithoutClears(std::uint64_t address, std::span<const std::uint32_t> words, const auto& clears) {
+    const auto end = address + words.size_bytes();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> replaced;
+    {
+        std::lock_guard lock(copyDestinationsMutex());
+        for (const auto& range : copyDestinations()) {
+            const auto first = std::max(range.first, address);
+            const auto last = std::min(range.second, end);
+            if (last <= first) continue;
+            const auto begin = static_cast<std::size_t>((first - address) / 4u);
+            const auto count = static_cast<std::size_t>((last - address + 3u) / 4u) - begin;
+            if (std::ranges::all_of(words.subspan(begin, count), [&](std::uint32_t word) { return clears(word) == 0; })) replaced.emplace_back(first, last);
+        }
+    }
+    for (const auto& [first, last] : replaced) forgetReplacedCopies(first, last);
+}
+
 bool readAsDepthOnlyExpanded(std::uint64_t address, std::size_t bytes) {
     std::lock_guard lock(htileReadsMutex());
     const auto found = htileReads().find(address);
@@ -4905,10 +4922,11 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
     if (target.htileAddress == 0) return 0;
     const auto bytes = static_cast<std::size_t>(DepthHtileBytes(target));
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(target.htileAddress), bytes, true)) return 0;
-    if (copiedOver(target.htileAddress, bytes)) return 0;
-    const auto collected = GuestMemory::CollectWrites(target.htileAddress, bytes);
     auto* recorder = RecorderFor(context);
     const bool pending = recorder != nullptr && recorder->PendingWriteOverlaps(target.htileAddress, bytes);
+    const bool copied = copiedOver(target.htileAddress, bytes);
+    if (copied && pending) return 0;
+    const auto collected = GuestMemory::CollectWrites(target.htileAddress, bytes);
     const auto untracked = !pending && collected == 0 ? untrackedHtileStamp(recorder, target.htileAddress, bytes) : std::nullopt;
     if (!pending) {
         std::lock_guard lock(htileReadsMutex());
@@ -4956,6 +4974,10 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
     GuestMemory::Read(target.htileAddress, std::as_writable_bytes(std::span(words)), 4);
     VkImageAspectFlags cleared = VK_IMAGE_ASPECT_DEPTH_BIT | (target.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
     for (const auto word : words) cleared &= clears(word);
+    if (copied) {
+        forgetCopiesWithoutClears(target.htileAddress, words, clears);
+        cleared = 0;
+    }
     auto generation = collected;
     if (cleared != 0) {
         for (auto& word : words) word = expandedHtileWord(word, target.htileStencil, cleared, target.htileVrsEncoding == 1u);
@@ -6737,7 +6759,7 @@ void NoteCopyDestination(std::uint64_t address, std::size_t bytes) {
     ranges.push_back({address, address + bytes, ++copyDestinationSerial()});
     coverCopyHoles(address, address + bytes);
     std::erase_if(evictedCopyDestinations(), [&](const auto& range) { return address <= range.first && range.second <= address + bytes; });
-    if (ranges.size() > 256u) {
+    while (ranges.size() > 256u) {
         keepEvictedCopy(ranges.front());
         ranges.erase(ranges.begin());
     }
