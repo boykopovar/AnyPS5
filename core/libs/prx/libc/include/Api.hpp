@@ -498,6 +498,9 @@ void APS5_VABI qsort_nid_no_patch(void* base, size_t count, size_t size, int (AP
 int APS5_VABI qsort_s_nid_postfix(void* base, size_t count, size_t size, GuestContextCompare compare, void* context);
 void APS5_VABI qsort_r_nid_postfix(void* base, size_t count, size_t size, void* thunk, int (APS5_VABI *compare)(void*, const void*, const void*));
 void APS5_VABI _ZNSt3__16__sortIRNS_6__lessIjjEEPjEEvT0_S5_T__nid_postfix(std::uint32_t* first, std::uint32_t* last, const void* comparator);
+void APS5_VABI _ZNSt3__16__sortIRNS_6__lessImmEEPmEEvT0_S5_T__nid_postfix(std::uint64_t* first, std::uint64_t* last, const void* comparator);
+void APS5_VABI _ZNSt3__16__sortIRNS_6__lessIccEEPcEEvT0_S5_T__nid_postfix(char* first, char* last, const void* comparator);
+void* APS5_VABI _ZNSt3__15alignEmmRPvRm_nid_postfix(std::uint64_t alignment, std::uint64_t size, void** pointer, std::uint64_t* space);
 int APS5_VABI access_nid_postfix(const char* path, int mode);
 int GuestAccess_nid_no_patch(const char* path, int mode);
 int APS5_VABI remove_nid_postfix(const char* path);
@@ -2516,6 +2519,7 @@ LibcxxStringView APS5_VABI _ZNKSt3__14__fs10filesystem4path11__extensionEv_nid_p
 LibcxxStringView APS5_VABI _ZNKSt3__14__fs10filesystem4path13__parent_pathEv_nid_postfix(const void* self);
 std::int64_t APS5_VABI _ZNSt3__16chrono12steady_clock3nowEv_nid_postfix() noexcept;
 std::int64_t APS5_VABI _ZNSt3__16chrono12system_clock3nowEv_nid_postfix() noexcept;
+std::int64_t APS5_VABI _ZNSt3__16chrono12system_clock11from_time_tEl_nid_postfix(std::int64_t seconds) noexcept;
 std::int64_t APS5_VABI _ZNSt3__16chrono12system_clock9to_time_tERKNS0_10time_pointIS1_NS0_8durationIxNS_5ratioILl1ELl1000000EEEEEEE_nid_postfix(const std::int64_t* microseconds);
 [[noreturn]] void APS5_VABI _ZSt19_Xbad_function_callv_nid_postfix();
 [[noreturn]] void APS5_VABI _ZSt19_Xbad_function_callv_nid_no_patch();
