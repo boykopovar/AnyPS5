@@ -55,6 +55,7 @@ struct DepthPlaneStoreStatistics {
 };
 DepthPlaneStoreStatistics DepthPlaneStoreCounts();
 std::optional<RenderedSampleLocations> NoteDepthSurfaceWrite(const Context& context, const DepthTarget& target);
+void KeepDrawnDepthPlanesStale(bool depthWritten, bool stencilWritten);
 void NoteDepthSurfaceRendered(const Context& context, const DepthTarget& target, const RenderedSampleLocations& rendered);
 bool SampleLocationsCompatibleDepth(const Context& context, VkFormat format, std::uint32_t samples);
 std::uint64_t DepthSurfacesSerial();
