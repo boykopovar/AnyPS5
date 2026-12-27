@@ -280,6 +280,18 @@ python3 tools/performance_csv.py before.jsonl after.jsonl --baseline-trace aps5-
 A zero baseline can yield an absolute `change` with an empty `change_pct`. If either metric value is unavailable,
 both change fields are empty. Keep missing cells distinct from numeric zero when importing the report.
 
+### Checking a present gap before exporting intervals
+
+Run `python3 tools/trace_intervals_csv.py summary.jsonl --require-complete` before importing
+a capture into a comparison sheet. If the command reports an unexpected present number, open
+the two adjacent interval records in the source file. Add the earlier record's `presents` to
+its `window.first_present`.
+
+For example, a window starting at present 120 with 30 presents requires the next window to start
+at 150. A start of 151 leaves one present unaccounted for even if the time boundaries touch.
+The strict export exits 2 before writing CSV. Inspect the source capture for a missing interval
+before using the default export to examine individual rows.
+
 ## AnyPS5 Diagnostics
 
 ### First run
