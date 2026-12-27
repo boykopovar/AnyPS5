@@ -115,6 +115,7 @@ function renderSelection(target = document.querySelector('input[name="target"]:c
       moduleCount: (summary.pendingModules ? "≥ " : "") + pluralCount(locale, "module", summary.modules),
       selected: (summary.pendingSelf ? "≥ " : "") + bytes(target === "windows" ? summary.windowsSelectedBytes : summary.selectedBytes)
     });
+    if (summary.root) details.textContent += translate(locale, "archiveInfoRoot", { root: summary.root });
     item.append(name, details);
     if (blockers[index].length) {
       const reason = document.createElement("span");
