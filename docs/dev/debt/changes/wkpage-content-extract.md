@@ -3,7 +3,7 @@
 ## add Silent stubs
 
 - [WKPage content extraction](../../../core/libs/prx/libSceNKWebKit/src/PageContentExtract.cpp) (libSceNKWebKit) - `WKPageRenderTreeExternalRepresentation` throws while the page is open in a running web process, because nothing is laid out. `WKPageGetContentsAsString` throws there for an HTML document and when a user style sheet exists, because the text depends on the layout; a `text/plain` document and a page without a document are answered. `WKPageGetSourceForFrame`, asked through another page of the process, answers with an empty string for a frame whose page was closed in the same turn; upstream still reads the source then. `WKPageGetSelectionAsWebArchiveData` answers with empty data. `WKPageGetContentsAsMHTMLData` never calls back, as upstream built for PlayStation.
-- [WKPage profiling controls](../../../core/libs/prx/libSceNKWebKit/src/PageContentExtract.cpp) (libSceNKWebKit) - `WKPageGetBytecodeProfile` and `WKPageGetSamplingProfilerOutput` answer with an empty string on a later turn of the main run loop. Without a web process every question is answered with an empty string or null.
+- [WKPage profiling controls](../../../core/libs/prx/libSceNKWebKit/src/PageContentExtract.cpp) (libSceNKWebKit) - `WKPageGetBytecodeProfile` and `WKPageGetSamplingProfilerOutput` answer with an empty string, because no script runs. The answer comes on a later turn of the main run loop; below SDK version 6.00, without a running web process, it comes inside the call.
 
 ## add Functional
 
