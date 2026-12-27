@@ -23,6 +23,10 @@ class SceErrorParserTests(unittest.TestCase):
         self.assertIsNone(sce_error.parse_error_code("EINVAL"))
         self.assertIsNone(sce_error.parse_error_code(""))
 
+    def test_parse_error_code_handles_long_decimal_inputs_without_conversion_errors(self):
+        self.assertEqual(sce_error.parse_error_code("0" * 5000 + "2147614742"), 0x80020016)
+        self.assertIsNone(sce_error.parse_error_code("9" * 5000))
+
     def test_parse_facility_accepts_short_prefix_and_full_code(self):
         self.assertEqual(sce_error.parse_facility("0x09E"), 0x09E)
         self.assertEqual(sce_error.parse_facility("0x809E"), 0x09E)
@@ -187,6 +191,20 @@ class SceErrorScanAndCliTests(unittest.TestCase):
             exit_code = sce_error.main(["--root", str(self.root), *args])
         self.assertEqual(exit_code, 0)
         return output.getvalue()
+
+    def test_cli_rejects_oversized_decimal_query_without_traceback(self):
+        from contextlib import redirect_stderr
+
+        errors = io.StringIO()
+        with redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+            sce_error.main(["--root", str(self.root), "9" * 5000])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("decimal error code must fit in a signed or unsigned 32-bit integer", errors.getvalue())
+        self.assertNotIn("Traceback", errors.getvalue())
+
+    def test_cli_accepts_heavily_zero_padded_decimal_query(self):
+        result = self.run_cli("0" * 5000 + "2147614742")
+        self.assertIn("0x80020016", result)
 
     def test_scan_skips_tests_and_non_error_constants(self):
         defs = sce_error.scan_definitions(self.root)
