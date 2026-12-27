@@ -358,6 +358,7 @@ def read_report(path):
     functions = [entry for entry in functions if isinstance(entry, dict)] if isinstance(functions, list) else functions
     unsupported = [entry for entry in unsupported if isinstance(entry, dict)] if isinstance(unsupported, list) else unsupported
     return {"averageFps": run.get("averageFps"),
+            "incomplete": run.get("incomplete") if type(run.get("incomplete")) is bool else None,
             "frameMs": section(run, "frameMs") or None,
             "shaders": {name: shaders.get(name) for name in SHADER_COUNTS} if coverage.get("shaders") is True else None,
             "missing": functions if coverage.get("missing") is True and isinstance(functions, list) else None,
@@ -531,6 +532,11 @@ def truncated_unsupported(run):
     return (report_field(run, "truncated") or {}).get("unsupported")
 
 
+def report_incomplete(run):
+    value = report_field(run, "incomplete")
+    return value if type(value) is bool else None
+
+
 def compare_runs(summary, previous):
     compared = {}
     for title_id in sorted(set(summary["titles"]) & set(previous["titles"])):
@@ -539,6 +545,7 @@ def compare_runs(summary, previous):
         now_frames = section(now.get("report") or {}, "frameMs")
         compared[title_id] = {"name": summary["titles"][title_id]["name"], "fps": pair(fps_of(before), fps_of(now)),
                               "averageFps": pair(report_field(before, "averageFps"), report_field(now, "averageFps")),
+                              "reportIncomplete": pair(report_incomplete(before), report_incomplete(now)),
                               "frameMs": {name: pair(before_frames.get(name), now_frames.get(name)) for name in FRAME_PERCENTILES},
                               "shaders": {name: pair(shader_count(before, name), shader_count(now, name)) for name in SHADER_COUNTS},
                               "missingFunctions": diff_entries(missing_functions(before), missing_functions(now), ("library", "name"), "calls"),
@@ -555,6 +562,10 @@ def display(value):
     if value is None:
         return "not recorded"
     return f"{value:.1f}" if isinstance(value, float) else str(value)
+
+
+def display_incomplete(value):
+    return "yes" if value is True else "no" if value is False else "not recorded"
 
 
 def label(entry):
@@ -583,6 +594,7 @@ def render_compare(compared):
         measures = [
             ("FPS", title["fps"]),
             ("Average FPS (report)", title["averageFps"]),
+            ("Native report incomplete", title["reportIncomplete"]),
             *((f"Frame time {name} (ms)", title["frameMs"][name]) for name in FRAME_PERCENTILES),
             ("Shaders compiled", title["shaders"]["compiled"]),
             ("Shaders failed", title["shaders"]["failed"]),
@@ -607,8 +619,14 @@ def render_compare(compared):
                 details.append(f"{title['name']} ({title_id}), {label.lower()} {unit}: "
                                f"only before: {before}; only now: {now}; in both: {both}")
         for label, values in measures:
-            row = [title["name"], title_id, label, display(values["before"]), display(values["now"])]
+            format_value = display_incomplete if label == "Native report incomplete" else display
+            row = [title["name"], title_id, label, format_value(values["before"]), format_value(values["now"])]
             lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
+        incomplete_sides = [side for side, key in (("baseline", "before"), ("candidate", "now"))
+                            if title["reportIncomplete"][key] is True]
+        if incomplete_sides:
+            details.append(f"{title['name']} ({title_id}), native report incomplete on "
+                           f"{', '.join(incomplete_sides)}; compared metrics may be partial.")
     return lines + [""] + details
 
 
