@@ -2537,9 +2537,10 @@ void Ignore(Scene& scene) { WKFramePolicyListenerIgnore(scene.listener); }
 void Wait(Scene&) {}
 
 struct ItemScene : PolicyScene {
-    explicit ItemScene(const char* name, std::initializer_list<const char*> addresses = {"https://example.test/x", "https://example.test/y"}, const void* relatedPage = nullptr)
+    explicit ItemScene(const char* name, std::initializer_list<const char*> addresses = {"https://example.test/x", "https://example.test/y"}, const void* relatedPage = nullptr, bool watchesList = true)
         : PolicyScene(name, false, relatedPage) {
-        ListenToList(*this, &KeepItem<true>);
+        if (watchesList) ListenToList(*this, &KeepItem<true>);
+        else ListenToAlternateNavigation(*this);
         for (const auto* address : addresses) {
             LoadAlternate(*this, "", "https://example.test/", address);
             Turn();
@@ -2940,13 +2941,65 @@ void TestScales() {
         Require(WKViewGetPageScaleFactor(scene.view) == (hides ? 1.0 : 2.0) && WKViewGetViewScaleFactor(scene.view) == (hides ? 1.0 : 3.0));
         Require(WKPageGetScaleFactor(scene.page) == 2.0);
     }
-    const ProgramOf program(0x05000000);
-    ItemScene scene("scale of an alternate page for the item of the question");
-    WKViewSetPageScaleFactor(scene.view, 2.0);
-    scene.Answer([](Scene& at) { LoadAlternate(at, "", "https://example.test/2", "https://example.test/x"); });
-    WKPageGoBack(scene.page);
-    scene.Turn();
-    Require(ListText(scene.page) == "0/1 forward 'H/x' '' 'H/x'" && WKPageGetScaleFactor(scene.page) == 2.0);
+    for (const auto version : kSdkVersions) {
+        const ProgramOf program(version);
+        const std::string atCommit = version == 0x05000000u ? "2 2" : "1 1";
+        std::string scales;
+        const auto note = [&scales](Scene& at) { scales += (scales.empty() ? "" : " ") + std::to_string(static_cast<int>(WKPageGetScaleFactor(at.page))); };
+        const auto scalesOf = [&](Scene& scene, const std::function<void()>& load) {
+            scales.clear();
+            for (const auto event : {Commit, Parsed, Finish}) {
+                if (!scene.hooks[event]) scene.hooks[event] = note;
+            }
+            load();
+            scene.Turn();
+            note(scene);
+            return scales;
+        };
+        const auto set = [](double scale) { return [scale](Scene& at) { WKViewSetPageScaleFactor(at.view, scale); }; };
+
+        const std::initializer_list<const char*> items = {"https://example.test/x", "https://example.test/y"};
+        ItemScene scene("scale of alternate pages for an item", items, nullptr, false);
+        const auto takeItem = [&] {
+            scene.Answer([](Scene& at) { LoadAlternate(at, "", "https://example.test/2", "https://example.test/x"); });
+            WKPageGoBack(scene.page);
+        };
+        set(2.0)(scene);
+        Require(scalesOf(scene, takeItem) == atCommit + " 2 2" && ListText(scene.page) == "0/1 forward 'H/x' '' 'H/x'");
+        set(3.0)(scene);
+        Require(scalesOf(scene, [&] { LoadAlternate(scene, "", "https://example.test/3", "https://example.test/x"); }) == (version == 0x05000000u ? "3 3 3 3" : "1 1 3 3"));
+        set(4.0)(scene);
+        Require(scalesOf(scene, [&] { LoadAlternate(scene, "", "https://example.test/4", "https://example.test/z"); }) == "1 1 1 1");
+
+        ItemScene late("scale set while an alternate page for an item is committed", items, nullptr, false);
+        set(2.0)(late);
+        late.hooks[Commit] = set(3.0);
+        Require(scalesOf(late, [&] {
+            late.Answer([](Scene& at) { LoadAlternate(at, "", "https://example.test/2", "https://example.test/x"); });
+            WKPageGoBack(late.page);
+        }) == "3 2 3");
+
+        Scene plain("scale set while a page starts and is committed");
+        plain.hooks[Start] = set(3.0);
+        Require(scalesOf(plain, [&] { plain.Load("<p>one"); }) == "1 1 1 3");
+        plain.hooks[Commit] = set(4.0);
+        Require(scalesOf(plain, [&] { plain.Load("<p>two", "https://example.test/2"); }) == "1 1 4");
+
+        Scene first("scale set while the first page is committed");
+        first.hooks[Commit] = set(4.0);
+        Require(scalesOf(first, [&] { first.Load("<p>one"); }) == "4 4 4");
+
+        ItemScene ended("scale of an alternate page for an item in a new process", items, nullptr, false);
+        ended.navigationType = 5;
+        set(2.0)(ended);
+        ended.Turn();
+        WKPageTerminate(ended.page);
+        set(5.0)(ended);
+        Require(scalesOf(ended, [&] {
+            ended.Answer([](Scene& at) { LoadAlternate(at, "", "https://example.test/2", "https://example.test/x"); });
+            WKPageGoBack(ended.page);
+        }) == (version == 0x05000000u ? "5 5 1 1" : "1 1 1 1"));
+    }
 }
 
 void TestProcessSwapSites() {

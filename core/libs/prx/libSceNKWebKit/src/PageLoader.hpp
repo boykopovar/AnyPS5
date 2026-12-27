@@ -152,6 +152,7 @@ public:
     void LoadAlternateHTML(const std::vector<std::uint8_t>& data, const std::optional<std::u16string>& encoding, std::string baseURL, const std::optional<std::string>& unreachableURL, const char* function);
     void GoToItem(const Retained<BackForwardListItem>& item, const char* function);
     void StopLoading();
+    void SetPageScaleFactor(double scale);
     void CallAfterNextPresentationUpdate(WKPagePostPresentationUpdateFunction callback, void* context);
     bool ShouldKeepCurrentBackForwardListItem(const BackForwardListItem& item) const;
     void LogBackNavigation(std::size_t delta);
@@ -242,6 +243,7 @@ private:
     void webPageCancelProvisionalLoad();
     void webPageReceivedPolicyDecision(const Load& load, bool use);
     void webPageLoadSubstituteData(const Load& load);
+    void webPageSetPageScaleFactor(double scale);
     void webPageUpdateTitle(const Load& load);
     void webPageTellWaitingTitle();
 
@@ -272,6 +274,7 @@ private:
     Load loadWithWaitingTitle;
     Retained<BackForwardListItem> currentItem;
     bool webPageReloads = false;
+    float webPageScaleFactor = 1.0f;
 };
 
 }  // namespace NKWebKit

@@ -745,6 +745,11 @@ Object& PageLoader::Context() const {
     return process->context ? *process->context : *page.configuration->context;
 }
 
+void PageLoader::SetPageScaleFactor(double scale) {
+    page.pageScaleFactor = scale;
+    if (hasRunningProcess()) postToWebPage([scale](PageLoader& loader) { loader.webPageSetPageScaleFactor(scale); });
+}
+
 bool PageLoader::HidesScales() const {
     return ProgramWebKitVersion() == WebKitVersion::V610 && !hasRunningProcess();
 }
@@ -864,6 +869,7 @@ void PageLoader::resetStateAfterProcessExited() {
     documentLoad = nullptr;
     currentItem = nullptr;
     webPageReloads = false;
+    webPageScaleFactor = 1.0f;
     endQuestions();
     pageLoadState.Reset();
 }
@@ -1259,16 +1265,24 @@ void PageLoader::webPageLoadSubstituteData(const Load& load) {
     }
     if (load->usesNetwork && load->isEmpty) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     post([load](PageLoader& loader) { loader.didCommitLoad(load); });
+    if (!load->reloadsCurrentItem && !load->targetItem) webPageSetPageScaleFactor(1.0);
     const bool tellsTitleWhileParsing = ProgramWebKitVersion() == WebKitVersion::V610;
     if (load->title && tellsTitleWhileParsing) webPageUpdateTitle(load);
     if (load->usesNetwork && !load->isEmpty) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     post([load](PageLoader& loader) { loader.didFinishDocumentLoad(load); });
     post(&PageLoader::didReachLayoutMilestone);
+    if (load->targetItem) post([scale = webPageScaleFactor](PageLoader& loader) { loader.page.pageScaleFactor = scale; });
     post(&PageLoader::didFinishProgress);
     post([load](PageLoader& loader) { loader.didFinishLoad(load); });
     if (!load->title || tellsTitleWhileParsing) return;
     loadWithWaitingTitle = load;
     postToWebPage(&PageLoader::webPageTellWaitingTitle);
+}
+
+void PageLoader::webPageSetPageScaleFactor(double scale) {
+    if (scale == webPageScaleFactor) return;
+    webPageScaleFactor = static_cast<float>(scale);
+    post([scale](PageLoader& loader) { loader.page.pageScaleFactor = scale; });
 }
 
 void PageLoader::webPageTellWaitingTitle() {
