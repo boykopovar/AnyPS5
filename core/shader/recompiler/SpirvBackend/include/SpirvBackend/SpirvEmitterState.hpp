@@ -169,6 +169,7 @@ struct SpirvEmitterState {
     bool spannedWave = false;
     bool wholeWaveWorkgroup = false;
     bool narrowWave = false;
+    bool laneFromInvocationIndex = false;
     bool narrowWaveExchange = false;
     bool usedNarrowWaveExchange = false;
     bool spannedAnySubgroup = false;

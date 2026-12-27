@@ -70,6 +70,7 @@ struct SpirvTargetOptions {
     bool allowBdaLookupUnroll = false;
     bool inlineNanRepairs = false;
     bool sharedInt64Atomics = false;
+    bool laneFromInvocationIndex = false;
 };
 
 struct SpirvEmitInfo {

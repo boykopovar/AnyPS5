@@ -21,6 +21,11 @@ namespace ShaderRecompiler
         std::uint32_t HostInvocationId(SpirvEmitterState& state) {
             if (HostSubgroupSingleLane(state)) return ConstantU32(state, 0u);
             if (!state.module.InHelperFunction() && state.cachedSubgroupLocalInvocationId != 0u) return state.cachedSubgroupLocalInvocationId;
+            if (state.laneFromInvocationIndex) {
+                const auto index = state.module.AllocateId();
+                state.module.AddFunction(spv::OpLoad, TypeU32(state), index, InputVariableForKind(state, StageInputKind::LocalInvocationIndex));
+                return EmitBinaryU32(state, spv::OpBitwiseAnd, index, ConstantU32(state, state.hostSubgroupSize - 1u));
+            }
             if (state.subgroupLocalInvocationIdVariable == 0) {
                 FailEmit("SubgroupLocalInvocationId was not declared before function emission");
             }

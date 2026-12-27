@@ -337,6 +337,7 @@ private:
             if (invocation) {
                 const auto name = rootName(instruction[3]);
                 if (name == "gl_WorkGroupID") return invocation->hostGroup.at(value(definition(instruction[3]).back()));
+                if (name == "gl_LocalInvocationIndex") return invocation->lane;
                 if (name == "gl_SubgroupID") return invocation->lane / 32u;
                 if (name == "gl_SubgroupInvocationID") return invocation->lane % 32u;
             }
