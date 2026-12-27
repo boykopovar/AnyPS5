@@ -1936,6 +1936,10 @@ class ReleasePackageTests(unittest.TestCase):
                     os.utime(path, (timestamp, timestamp))
                 package_release.package_web(self.build, output, "v1", revision)
                 archives.append((output / "web-v1.zip").read_bytes())
+            changed_revision = "b" * 40
+            changed_output = self.output / "changed-revision"
+            package_release.package_web(self.build, changed_output, "v1", changed_revision)
+            changed_archive = (changed_output / "web-v1.zip").read_bytes()
         self.assertEqual(archives[0], archives[1])
         with zipfile.ZipFile(io.BytesIO(archives[0])) as archive:
             self.assertEqual(archive.namelist(), [*package_release.WEB_FILES, "web-release.json"])
@@ -1946,6 +1950,45 @@ class ReleasePackageTests(unittest.TestCase):
                     self.assertEqual(archive.read(entry), b"project license")
                 elif entry.filename != "web-release.json":
                     self.assertEqual(archive.read(entry), entry.filename.encode())
+        with zipfile.ZipFile(io.BytesIO(archives[0])) as original, zipfile.ZipFile(io.BytesIO(changed_archive)) as changed:
+            self.assertEqual(original.namelist(), changed.namelist())
+            for name in package_release.WEB_FILES:
+                self.assertEqual(original.read(name), changed.read(name))
+            self.assertEqual(json.loads(changed.read("web-release.json")), {"tag": "v1", "revision": changed_revision})
+            self.assertNotEqual(original.read("web-release.json"), changed.read("web-release.json"))
+
+    def test_web_package_size_limits_accept_exact_boundary_and_preserve_existing_output(self):
+        for name in package_release.WEB_FILES:
+            path = self.build / "web" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+        reference = self.output / "reference"
+        package_release.package_web(self.build, reference, "v1", "a" * 40)
+        reference_asset = reference / "web-v1.zip"
+        with zipfile.ZipFile(reference_asset) as archive:
+            expanded_size = sum(entry.file_size for entry in archive.infolist())
+        compressed_size = reference_asset.stat().st_size
+
+        exact = self.output / "exact"
+        with patch.object(package_release, "MAX_WEB_ARCHIVE_BYTES", compressed_size), \
+             patch.object(package_release, "MAX_WEB_EXPANDED_BYTES", expanded_size):
+            package_release.package_web(self.build, exact, "v1", "a" * 40)
+        self.assertEqual((exact / "web-v1.zip").stat().st_size, compressed_size)
+
+        for limit_name, limit in (("MAX_WEB_ARCHIVE_BYTES", compressed_size - 1),
+                                  ("MAX_WEB_EXPANDED_BYTES", expanded_size - 1)):
+            with self.subTest(limit=limit_name):
+                output = self.output / limit_name
+                output.mkdir()
+                previous = output / "web-v1.zip"
+                previous.write_bytes(b"previous archive")
+                with patch.object(package_release, "MAX_WEB_ARCHIVE_BYTES", compressed_size), \
+                     patch.object(package_release, "MAX_WEB_EXPANDED_BYTES", expanded_size), \
+                     patch.object(package_release, limit_name, limit):
+                    with self.assertRaisesRegex(RuntimeError, "web release exceeds"):
+                        package_release.package_web(self.build, output, "v1", "a" * 40)
+                self.assertEqual(previous.read_bytes(), b"previous archive")
+                self.assertEqual(list(output.iterdir()), [previous])
 
     def test_invalid_reproducible_epoch_leaves_existing_assets_alone(self):
         self.output.mkdir()
@@ -2999,6 +3042,26 @@ class NativeAuxiliaryRuntimesTests(unittest.TestCase):
     def test_unknown_platform_is_refused(self):
         with self.assertRaises(KeyError):
             self.runtimes("plan9")
+
+
+class StalePrxInventoryTests(unittest.TestCase):
+    def test_lists_only_unexpected_prx_files_and_keeps_sanitizer_exclusion_separate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            libraries = []
+            for name in ("libExpected.prx", "libOld.prx", "libSceAddressSanitizer.prx", "libOlder.prx"):
+                path = root / name
+                path.write_bytes(b"prx")
+                libraries.append(path)
+            self.assertEqual(package_release.stale_prx_files(
+                libraries, {"libExpected.prx"}, {"libSceAddressSanitizer.prx"}),
+                ["libOld.prx", "libOlder.prx"])
+
+    def test_empty_stale_inventory_is_reported_as_empty(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "libExpected.prx"
+            path.write_bytes(b"prx")
+            self.assertEqual(package_release.stale_prx_files([path], {path.name}), [])
 
 
 if __name__ == "__main__":

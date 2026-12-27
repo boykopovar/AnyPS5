@@ -32,6 +32,7 @@ class CompileMemory;
 namespace AgcDriver::Graphics {
 
 
+class Buffer;
 class TextureDetiler;
 class GpuColorTransfer;
 class BufferPool;
@@ -404,6 +405,7 @@ struct Context {
     bool nullDescriptors = false;
     bool bufferInt64Atomics = false;
     VkDeviceAddress atomicLockTable = 0;
+    Buffer* shaderSampleCounter = nullptr;
     const PlaceholderImages* placeholderImages = nullptr;
     BindlessTable* bindlessTable = nullptr;
     TextureService* textureService = nullptr;
@@ -414,6 +416,7 @@ struct Context {
     bool fmaFloat16 = false;
     bool primitiveListRestart = false;
     bool imageViewMinLod = false;
+    bool imageViewMinLodExtension = false;
     bool shaderResourceMinLod = false;
     bool shaderImageMinLod = false;
     bool pipelineExecutableInfo = false;

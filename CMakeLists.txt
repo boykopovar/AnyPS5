@@ -484,6 +484,9 @@ if(BUILD_TESTING)
         add_test(NAME tools_frame_capture_minimize COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_capture_minimize.py)
         set_tests_properties(tools_frame_capture_minimize PROPERTIES TIMEOUT 60)
+        add_test(NAME tools_shader_compare COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_shader_compare.py)
+        set_tests_properties(tools_shader_compare PROPERTIES TIMEOUT 60)
         add_test(NAME tools_patch_advisor_json COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_patch_advisor_json.py)
         set_tests_properties(tools_patch_advisor_json PROPERTIES TIMEOUT 60)
@@ -652,6 +655,9 @@ if(BUILD_TESTING)
         add_test(NAME ffmpeg_cache_keys COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_ffmpeg_cache_keys.py)
         set_tests_properties(ffmpeg_cache_keys PROPERTIES TIMEOUT 30)
+        add_test(NAME ffmpeg_package_sha256 COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_ffmpeg_package_sha256.py --cmake "${CMAKE_COMMAND}")
+        set_tests_properties(ffmpeg_package_sha256 PROPERTIES TIMEOUT 30)
         add_test(NAME winlibs_digest COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_winlibs_digest.py)
         set_tests_properties(winlibs_digest PROPERTIES TIMEOUT 30)
@@ -1482,7 +1488,8 @@ if(FFMPEG_PREBUILT_DIR)
         file(REAL_PATH "${FFMPEG_PREBUILT_DIR}" FFMPEG_PREBUILT_DIR)
     endif()
 endif()
-add_subdirectory(3rdparty/ffmpeg-core)
+include(cmake/FfmpegPackage.cmake)
+anyps5_add_ffmpeg(3rdparty/ffmpeg-core)
 get_directory_property(ffmpegPackageDirectory DIRECTORY 3rdparty/ffmpeg-core DEFINITION FFMPEG_PREBUILT_DIR)
 get_filename_component(ffmpegPackageDirectory "${ffmpegPackageDirectory}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/ffmpeg-core")
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/release-ffmpeg-notices.txt"

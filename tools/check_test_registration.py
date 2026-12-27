@@ -37,6 +37,9 @@ SET_VARIABLE = re.compile(r'^[ \t]*set\(\s*(\w+)\s+"?([^"\s()]+)"?\s*\)', re.M |
 VARIABLE = re.compile(r"\$\{(\w+)\}")
 SCRIPT = re.compile(r"(?<![\w./-])(?:[\w.-]+/)*test_\w+\.py(?![\w./-])")
 EXPORTED = re.compile(r"\bAPS5_VABI\s+[A-Za-z_]\w*\s*\([^;{}]*\)\s*(?:noexcept\s*)?(?:->\s*[^;{]+)?(?:try\s*)?\{")
+DEFINED = re.compile(EXPORTED.pattern.replace(r"[A-Za-z_]\w*", r"([A-Za-z_]\w*)", 1))
+ASSEMBLED = re.compile(r'ASM_FUNCTION\s*\(\s*"(\w+)"')
+ALIASED = re.compile(r'\bAPS5_EXPORT\s*\(\s*"[^"]*"\s*,\s*(\w+)\s*\)')
 INCLUDED_SOURCE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+\.cpp)"', re.M)
 COMPILE_FLAG = re.compile(r"(?:^|\s)[-/]c(?:\s|$)")
 
@@ -286,6 +289,29 @@ def unbuilt_exports(root, sources, skipped=()):
         if EXPORTED.search(cpp_source(file.read_text(encoding="utf-8", errors="replace"))):
             unbuilt.append(Path("core/libs/prx") / relative)
     return unbuilt
+
+
+def displaced_exports(root):
+    prx = Path(root) / "core" / "libs" / "prx"
+    libraries = defaultdict(dict)
+    for file in sorted(prx.glob("*/**/*.cpp")):
+        relative = file.relative_to(prx)
+        if any(part in ("tests", "test") for part in relative.parts[1:-1]):
+            continue
+        text = file.read_text(encoding="utf-8", errors="replace")
+        if "APS5_EXPORT" in text or "APS5_VABI" in text:
+            libraries[relative.parts[0]][Path("core/libs/prx") / relative] = text
+    displaced = []
+    for texts in libraries.values():
+        if not any("APS5_EXPORT" in text for text in texts.values()):
+            continue
+        sources = {path: cpp_source(text, keep_strings=True) for path, text in texts.items()}
+        defined = {path: {*DEFINED.findall(source), *ASSEMBLED.findall(source)} for path, source in sources.items()}
+        for path, source in sources.items():
+            for name in ALIASED.findall(source):
+                if name not in defined[path]:
+                    displaced += [(path, name, other) for other in defined if name in defined[other]]
+    return displaced
 
 
 def _mask_cmake(content):
@@ -898,7 +924,9 @@ def main(argv=None):
         every = sorted(built(args.build))
         run = registered(args.build)
         skipped = skipped_libraries(args.build)
-        unbuilt = None if skipped is None else unbuilt_exports(source_directory(args.build), compiled(args.build), skipped)
+        source = source_directory(args.build) if skipped is not None else None
+        unbuilt = None if skipped is None else unbuilt_exports(source, compiled(args.build), skipped)
+        displaced = [] if skipped is None else displaced_exports(source)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
     if args.list:
@@ -912,8 +940,9 @@ def main(argv=None):
         emit_stdout(json.dumps({"mode": "executables", "tests": every, "registered": sorted(set(every) & run),
                           "unregistered": unrun, "known_unrun": sorted(set(unrun) & KNOWN_UNRUN),
                           "stale_exceptions": stale, "new_unregistered": fresh,
-                          "unbuilt_exports": None if unbuilt is None else [path.as_posix() for path in unbuilt]}, sort_keys=True))
-        return int(not every or bool(stale or fresh or unbuilt))
+                          "unbuilt_exports": None if unbuilt is None else [path.as_posix() for path in unbuilt],
+                          "displaced_exports": [[path.as_posix(), name, other.as_posix()] for path, name, other in displaced]}, sort_keys=True))
+        return int(not every or bool(stale or fresh or unbuilt or displaced))
     if not every:
         emit_stdout(f"no test executables found under {args.build}; is it configured with -DBUILD_TESTING=ON?")
         return 1
@@ -931,7 +960,9 @@ def main(argv=None):
         emit_stdout(f"error: {path.as_posix()} defines APS5_VABI functions but no target compiles it")
     if unbuilt:
         emit_stdout(f"{len(unbuilt)} library source(s) are never built: their exports are counted but never exported; list each in its library's add_library or target_sources")
-    if stale or fresh or unbuilt:
+    for path, name, other in displaced:
+        emit_stdout(f"error: {path.as_posix()} exports {name}, which {other.as_posix()} defines: the assembler drops the alias, so move the APS5_EXPORT there")
+    if stale or fresh or unbuilt or displaced:
         return 1
     emit_stdout(f"{len(every)} test executable(s), {len(unrun)} built and not run as recorded, none new")
     if unbuilt is None:

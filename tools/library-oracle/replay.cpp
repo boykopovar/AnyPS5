@@ -58,6 +58,10 @@ bool HasFlag(const std::string& expect, const std::string& flag) {
     return false;
 }
 
+bool Returns16Bits(const std::string& function) {
+    return function == "sceNetHtons" || function == "sceNetNtohs";
+}
+
 std::uint64_t Integer(const std::string& text) {
     return text.find('-') != std::string::npos ? static_cast<std::uint64_t>(std::stoll(text, nullptr, 0)) : std::stoull(text, nullptr, 0);
 }
@@ -352,7 +356,7 @@ int main(int argc, char** argv) {
                     const auto got = Relative(result, base);
                     if (got != columns[7]) difference << " retn console=" << columns[7] << " anyps5=" << got;
                 } else {
-                    const std::uint64_t mask = HasFlag(expect, "r64") ? ~0ull : 0xFFFFFFFFull;
+                    const std::uint64_t mask = HasFlag(expect, "r64") ? ~0ull : Returns16Bits(function) ? 0xFFFFull : 0xFFFFFFFFull;
                     const std::uint64_t console = std::stoull(columns[6], nullptr, 16) & mask;
                     if ((result & mask) != console) difference << " ret console=0x" << std::hex << console << " anyps5=0x" << (result & mask) << std::dec;
                 }

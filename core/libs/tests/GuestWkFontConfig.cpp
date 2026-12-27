@@ -1,6 +1,7 @@
 #include "prx/libSceWkFontConfig/libSceWkFontConfig.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -91,6 +92,23 @@ void RequireEarlyReturnBeforeUnreadableTail(int invalidArgument) {
     }
 }
 
+void CheckUnreadableAttributesFault() {
+    const void* fontOut = nullptr;
+    GuardedPage page;
+    constexpr std::array<std::uint32_t, 5> valid{0x14, 6, 9, 2, 2};
+    for (std::size_t readable = 0; readable < valid.size(); ++readable) {
+        unsigned char* block = page.data + page.size - readable * sizeof(std::uint32_t);
+        for (std::size_t field = 0; field < readable; ++field) {
+            std::memcpy(block + field * sizeof(std::uint32_t), &valid[field], sizeof(valid[field]));
+        }
+        errno = 71;
+        Require(Faults([&] { sceWkFontConfigGetFont(&fontOut, 0, block); }, "sceWkFontConfigGetFont"));
+        Require(errno == 71);
+    }
+    errno = 71;
+    Require(Faults([&] { sceWkFontConfigGetFont(&fontOut, 0x95, reinterpret_cast<const void*>(std::uintptr_t{0x10})); }, "sceWkFontConfigGetFont"));
+    Require(errno == 71);
+}
 
 struct FontRecord {
     const char* path;
@@ -199,6 +217,7 @@ int main() {
         }
     }
     RequireEarlyReturnBeforeUnreadableTail(invalidArgument);
+    CheckUnreadableAttributesFault();
     CheckAttributeCopyOrder();
     CheckRecordReads();
     return 0;

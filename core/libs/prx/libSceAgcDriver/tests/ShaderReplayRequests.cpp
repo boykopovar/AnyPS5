@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 int main(int argc, char** argv) try {
@@ -66,6 +67,14 @@ int main(int argc, char** argv) try {
         if (RequestSerializer::Version(text) != DescriptorLimitsRequestVersion || RequestSerializer::Version(RequestSerializer{}.Serialize(request)) == DescriptorLimitsRequestVersion) throw std::runtime_error("a request with descriptor limits and one without did not take the two request versions");
         std::ofstream file(directory / "runtime_fields.req", std::ios::binary);
         file << text;
+        if (!file) throw std::runtime_error("cannot write synthetic replay request");
+    }
+    const std::array<std::uint32_t, 7> globalCode{0x7e020280u, 0xdc308000u, 0x027d0000u, 0xbf8c3f70u, 0xdc708000u, 0x007d0200u, 0xbf810000u};
+    request.shader.code = globalCode;
+    for (const auto& [name, version] : {std::pair{"this_abi.req", BdaAbi::Version}, std::pair{"earlier_abi.req", BdaAbi::Version - 1u}, std::pair{"later_abi.req", BdaAbi::Version + 1u}, std::pair{"no_abi.req", 0u}}) {
+        request.target.bdaAbiVersion = version;
+        std::ofstream file(directory / name, std::ios::binary);
+        file << RequestSerializer{}.Serialize(request);
         if (!file) throw std::runtime_error("cannot write synthetic replay request");
     }
     const std::array<std::uint32_t, 19> ldsCode{
