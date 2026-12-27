@@ -1,7 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
-#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -247,31 +246,6 @@ void UnwatchedHandoff(Fixture& fixture, std::string_view mode) {
     if (gpuAfter) fixture.CheckDepth(2u);
 }
 
-void LeavesWatchBesideStore(Fixture& fixture) {
-    fixture.Write(0u, 203u);
-    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(fixture.Stencil(), Block));
-    fixture.Write(0u, 91u);
-    {
-        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        const auto* recorder = AgcDriver::Graphics::Recorder::Active();
-        Require(recorder != nullptr && recorder->PendingWriteOverlaps(fixture.Stencil(), Block), "the first stencil draw has no store pending");
-    }
-    AgcDriver::GuestMemory::Unwatch(fixture.Stencil(), Block);
-    fixture.device.WaitIdle();
-    std::memset(reinterpret_cast<void*>(fixture.Stencil()), 5, Block);
-    AgcDriver::GuestMemory::BumpCollectEpoch();
-    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> plane{{{fixture.Stencil(), fixture.Stencil() + Block}}};
-    AgcDriver::GuestMemory::Rewatch(plane);
-    Require(AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block), "the stencil plane is not write-watched again");
-    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(fixture.Stencil(), Block));
-    fixture.device.WaitIdle();
-    std::vector<std::byte> bytes(Block);
-    AgcDriver::GuestMemory::ReadCommitted(fixture.Stencil(), bytes);
-    const auto kept = std::ranges::count(bytes, std::byte{5});
-    const auto tested = fixture.Draw(fixture.Surface(0u), Fixture::Options(5u, false));
-    Require(kept == static_cast<std::ptrdiff_t>(Block) && tested == Texels, std::to_string(kept) + " of " + std::to_string(Block) + " bytes and " + std::to_string(tested) + " of " + std::to_string(Texels) + " samples hold a CPU store made after a stencil plane left the write watch beside a store of its own");
-}
-
 void LeavesWatch(Fixture& fixture, std::string_view mode) {
     const auto store = [&] {
         std::memset(reinterpret_cast<void*>(fixture.Stencil()), 5, Block);
@@ -382,8 +356,7 @@ int main(int argc, char** argv) {
                 std::puts("skipped, the guest write watch cannot take a range back");
                 return VulkanTestSkipped;
             }
-            if (mode == "leaves_watch_again_cpu_beside_store") LeavesWatchBesideStore(fixture);
-            else if (mode.starts_with("leaves_watch")) LeavesWatch(fixture, mode);
+            if (mode.starts_with("leaves_watch")) LeavesWatch(fixture, mode);
             else CpuStore(fixture, mode == "cpu_fresh");
         } else if (mode == "unwatched_cpu_fresh" || mode == "unwatched_cpu_reused" || mode == "unwatched_cpu_after" || mode == "unwatched_gpu_after") {
             UnwatchedHandoff(fixture, mode);

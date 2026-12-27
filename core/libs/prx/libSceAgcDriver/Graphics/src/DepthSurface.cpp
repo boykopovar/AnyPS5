@@ -1570,7 +1570,6 @@ public:
     void TakeStencilBaseline(bool leavingWatch = false) {
         const auto [begin, end] = staleStencilRange(*this);
         const auto bytes = static_cast<std::size_t>(end - begin);
-        stencilLeftWatchUnread = false;
         if ((!leavingWatch && GuestMemory::Watched(begin, bytes)) || !GuestMemory::Accessible(reinterpret_cast<const void*>(begin), bytes)) {
             StorageTexture::InstallUnwatchHook();
             stencilBaseline.clear();
@@ -1582,10 +1581,7 @@ public:
     }
 
     void MarkStencilStale(bool written = false) {
-        if (written) {
-            stencilWrittenSinceClear = true;
-            unloadedPlanes &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
-        }
+        if (written) stencilWrittenSinceClear = true;
         if (!StencilMirrorable()) return;
         const auto [begin, end] = staleStencilRange(*this);
         if (stencilBaseline.size() != static_cast<std::size_t>(end - begin) || (written && !GuestMemory::EqualsCommittedUnsynced(begin, stencilBaseline))) TakeStencilBaseline();
@@ -2476,7 +2472,7 @@ public:
         const bool compared = stencilBaseline.size() == bytes;
         if (GuestMemory::Watched(begin, bytes)) {
             if (stencilGeneration == 0u || !GuestMemory::WrittenSince(begin, bytes, stencilGeneration)) return false;
-            if (!compared) return stencilLeftWatchUnread || !GuestMemory::OnlyRewatchedSince(begin, bytes, stencilGeneration);
+            if (!compared) return !GuestMemory::OnlyRewatchedSince(begin, bytes, stencilGeneration);
             if (!GuestMemory::StoredOnlyUnwatchedSince(begin, bytes, stencilGeneration)) return true;
             Syncing guard{syncing};
             GuestMemory::FlushGpuWrites(begin, bytes);
@@ -2493,7 +2489,6 @@ public:
     bool writtenSinceClear = false;
     bool stencilWrittenSinceClear = false;
     bool stencilStale = false;
-    bool stencilLeftWatchUnread = false;
     std::uint64_t stencilGeneration = 0;
     std::vector<std::byte> stencilBaseline;
 
@@ -4110,7 +4105,6 @@ void takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
         if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT && surface.StencilMirrorable() && owner->StencilMirrorable()) {
             surface.stencilBaseline = owner->stencilBaseline;
             surface.stencilGeneration = owner->stencilGeneration;
-            surface.stencilLeftWatchUnread = owner->stencilLeftWatchUnread;
         }
         if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) surface.unloadedPlanes = (surface.unloadedPlanes & ~static_cast<VkImageAspectFlags>(aspect)) | (owner->unloadedPlanes & aspect);
     }
@@ -6568,8 +6562,6 @@ void SaveStencilBeforeUnwatch(std::uint64_t address, std::size_t bytes) {
             surface->unloadedPlanes |= VK_IMAGE_ASPECT_STENCIL_BIT;
         } else if (const auto* recorder = Recorder::Active(); recorder == nullptr || !recorder->PendingWriteOverlaps(stencilBegin, stencilBytes)) {
             surface->TakeStencilBaseline(true);
-        } else {
-            surface->stencilLeftWatchUnread = true;
         }
     }
 }
