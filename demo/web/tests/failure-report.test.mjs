@@ -27,6 +27,14 @@ test("keeps only the last 150 log lines", () => {
   assert.equal(lines.at(-1), "line 200");
 });
 
+test("reports omitted log lines separately from the retained tail", () => {
+  const log = Array.from({ length: 152 }, (_, index) => `line ${index + 1}`);
+  const report = failureReport({ message: "failed", log, omittedLogLines: 2 });
+  assert.match(report, /Conversion log \(last 150 lines\):\nline 3/u);
+  assert.match(report, /line 152\n\n2 earlier log lines were omitted\./u);
+  assert.doesNotMatch(report, /(?:^|\n)line 2(?:\n|$)/u);
+});
+
 test("prints a bare message when there is no context or log", () => {
   assert.equal(failureReport({ message: "cancelled" }), "cancelled");
   assert.equal(failureReport({ message: "cancelled", log: [] }), "cancelled");

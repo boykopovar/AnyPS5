@@ -1900,7 +1900,39 @@ test("the live log and failure details keep the last 150 lines across worker mes
   assert.equal(get("log").textContent, expected);
   await send({ type: "error", message: "conversion failed" });
   const report = get("error").children[1].children[1].textContent;
-  assert.ok(report.endsWith("Conversion log (last 150 lines):\n" + expected));
+  assert.ok(report.endsWith("Conversion log (last 150 lines):\n" + expected + "\n\n2 earlier log lines were omitted."));
+});
+
+test("omitted log lines stay localized and reset with a new job", async t => {
+  const { get, workers } = await setup(t, "omitted-log-lines");
+  const first = await selected(get, workers, "first.zip");
+  const lines = Array.from({ length: 152 }, (_, index) => `line ${index + 1}`);
+  const separators = ["\r\n", "\n", "\r"];
+  for (let start = 0; start < lines.length; start += 19) {
+    const batch = lines.slice(start, start + 19);
+    const message = batch.reduce((result, line, index) => index ? result + separators[(start + index) % separators.length] + line : line, "");
+    await first.onmessage({ data: { type: "progress", message } });
+  }
+  assert.equal(get("log").textContent, lines.slice(2).join("\n"));
+  assert.equal(get("log-omitted").hidden, false);
+  assert.equal(get("log-omitted").textContent, translate("en", "omittedLogLines", { count: 2 }));
+
+  selectLanguage(get, "de");
+  assert.equal(get("log-omitted").textContent, translate("de", "omittedLogLines", { count: 2 }));
+  await first.onmessage({ data: { type: "error", message: "conversion failed" } });
+  const report = get("error").children[1].children[1].textContent;
+  assert.match(report, /line 3/u);
+  assert.match(report, /line 152/u);
+  assert.match(report, new RegExp(translate("de", "reportOmittedLogLines", { count: 2 }), "u"));
+
+  get("change").onclick();
+  assert.equal(get("log-omitted").hidden, true);
+  assert.equal(get("log-omitted").textContent, "");
+  const replacement = await selected(get, workers, "replacement.zip");
+  for (let start = 0; start < 150; start += 15) {
+    await replacement.onmessage({ data: { type: "progress", message: lines.slice(0, 15).map((_, index) => `replacement ${start + index + 1}`).join("\n") } });
+  }
+  assert.equal(get("log-omitted").hidden, true);
 });
 
 for (const [key, otherWarnings] of [
