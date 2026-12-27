@@ -210,6 +210,17 @@ int main() {
             }
             const bool inlineExpected = device->DriverId() == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_NO_MESH_INLINE_FUNCTIONS") == nullptr;
             Require(device->Target().meshInlineFunctions == inlineExpected, std::string("the device target ") + (inlineExpected ? "does not ask" : "asks") + " for inlined mesh helper functions on Vulkan driver " + std::to_string(static_cast<int>(device->DriverId())) + "; NVIDIA's proprietary driver needs them unless APS5_NO_MESH_INLINE_FUNCTIONS is set, and other drivers keep the calls");
+            auto narrow = device->Target();
+            narrow.subgroupSize = 8u;
+            static_cast<void>(HelperFunctions(narrow, LaneCode));
+            narrow.mesh->maxSharedMemoryBytes = 64u;
+            std::string refusal;
+            try {
+                static_cast<void>(HelperFunctions(narrow, LaneCode));
+            } catch (const std::exception& error) {
+                refusal = error.what();
+            }
+            Require(refusal.find("more than the 64 bytes of shared memory the device has") != std::string::npos, "a mesh program whose waves need more shared memory than the device has was not refused: " + refusal);
             if (device->Target().meshInlineFunctions) {
                 const auto controls = HelperFunctions(device->Target(), ScalarCode);
                 Require(controls.helpers != 0u, "a wave64 mesh program's scalar buffer load through a descriptor read from memory calls no helper function, so the scalar load draw does not cover helper calls");
