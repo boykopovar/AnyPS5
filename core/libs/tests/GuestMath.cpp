@@ -1452,6 +1452,44 @@ static void CheckLogConsoleBits() {
     }
 }
 
+static void CheckPowGuestStatus() {
+    const RestoreFloatingPointState saved;
+    constexpr struct {
+        double base;
+        double exponent;
+        std::uint64_t bits;
+        int error;
+        unsigned mxcsr;
+        unsigned x87;
+    } cases[] = {
+        {-1.0, 0.5, 0xfff8000000000000ull, EDOM, 1, 1},
+        {-2.0, 3.5, 0xfff8000000000000ull, EDOM, 1, 1},
+        {2.0, 1024.0, 0x7ff0000000000000ull, ERANGE, 0x28, 0x28},
+        {-2.0, -1075.0, 0x8000000000000000ull, ERANGE, 0x30, 0x30},
+        {1.1, 1e10, 0x7ff0000000000000ull, 37, 0x28, 0},
+        {0.0, -1.0, 0x7ff0000000000000ull, 37, 4, 0},
+        {2.0, -1074.0, 1, 37, 2, 0},
+        {0x1p-1074, 0x1.0000000000001p0, 1, 37, 0x22, 0x30},
+    };
+    Require(std::fesetround(FE_TONEAREST) == 0);
+    for (const auto& test : cases) {
+        asm volatile("fnclex");
+        _mm_setcsr(0x1f84);
+        errno = 37;
+        const double result = pow_nid_postfix(test.base, test.exponent);
+        Require(std::bit_cast<std::uint64_t>(result) == test.bits && errno == test.error);
+        Require(_mm_getcsr() == (0x1f84u | test.mxcsr));
+        Require((X87StatusWord() & 0x3fu) == test.x87);
+    }
+    Require(std::fesetround(FE_DOWNWARD) == 0);
+    asm volatile("fnclex");
+    _mm_setcsr(0x3f80);
+    errno = 37;
+    const double result = pow_nid_postfix(0x1p-1074, 0x1.0000000000001p0);
+    Require(std::bit_cast<std::uint64_t>(result) == 0 && errno == 37);
+    Require(_mm_getcsr() == 0x3fa2 && (X87StatusWord() & 0x3fu) == 0x30);
+}
+
 static void CheckPowRangeFlags() {
     constexpr int over = FE_OVERFLOW | FE_INEXACT, under = FE_UNDERFLOW | FE_INEXACT;
     constexpr struct {
@@ -6218,6 +6256,7 @@ int main() {
     CheckAsinEdgeFlags();
     CheckTinyInverseTrigFlags();
     CheckPowConsoleBits();
+    CheckPowGuestStatus();
     CheckPowRangeFlags();
     CheckLogConsoleBits();
     CheckLogfNegativeFlags();
