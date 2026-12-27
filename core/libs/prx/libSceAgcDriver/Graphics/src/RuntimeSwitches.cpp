@@ -66,6 +66,7 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_PARALLEL_TABLE_COMPARE",
     "APS5_NO_TABLE_COMPARE_SKIP",
     "APS5_NO_JOIN_RETIRES_DIRECT_IMPORTS",
+    "APS5_NO_BINDLESS_DCC_KEEP",
 };
 
 struct SwitchValues {
@@ -121,6 +122,7 @@ struct SwitchValues {
             std::getenv("APS5_NO_PARALLEL_TABLE_COMPARE") != nullptr,
             std::getenv("APS5_NO_TABLE_COMPARE_SKIP") != nullptr,
             std::getenv("APS5_NO_JOIN_RETIRES_DIRECT_IMPORTS") != nullptr,
+            std::getenv("APS5_NO_BINDLESS_DCC_KEEP") != nullptr,
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }

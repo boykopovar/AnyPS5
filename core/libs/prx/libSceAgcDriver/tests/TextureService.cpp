@@ -3,6 +3,9 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessResolvers.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
@@ -17,6 +20,7 @@
 #include "BindlessImageAbi.hpp"
 #include "BindlessLookup_spv.h"
 #include "SoftwareLookupDevice.hpp"
+#include "WatchedBlock.hpp"
 #include <SDL_loadso.h>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -521,9 +525,13 @@ public:
         std::memcpy(words.data(), reinterpret_cast<const void*>(address), words.size() * 4u);
         return true;
     }
-    std::uint64_t Collect(std::uint64_t, std::size_t) override {
+    std::uint64_t Collect(std::uint64_t address, std::size_t bytes) override {
         std::lock_guard lock(mutex);
-        return generation;
+        return overlaps(untracked, address, bytes) ? 0u : generation;
+    }
+    bool WritePending(std::uint64_t address, std::size_t bytes) override {
+        std::lock_guard lock(mutex);
+        return overlaps(pending, address, bytes);
     }
     bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t since) override {
         std::lock_guard lock(mutex);
@@ -587,7 +595,14 @@ public:
         return reads;
     }
 
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> untracked;
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> pending;
+
 private:
+    static bool overlaps(const std::optional<std::pair<std::uint64_t, std::uint64_t>>& range, std::uint64_t address, std::size_t bytes) {
+        return range.has_value() && address < range->second && range->first < address + bytes;
+    }
+
     bool mappedLocked(std::uint64_t address, std::size_t bytes) const {
         return std::none_of(holes.begin(), holes.end(), [&](const auto& hole) { return address < hole.second && hole.first < address + bytes; });
     }
@@ -653,12 +668,19 @@ public:
         resolution.generation = prepared.generation;
         resolution.dcc = dcc.contains(image);
         resolution.perUse = resolution.dcc;
+        if (keyed.contains(image)) {
+            resolution.keyAddress = Keys(image);
+            resolution.keyBytes = KeyBytes;
+            resolution.lookupSerial = lookupSerial;
+            const bool pending = memory.WritePending(Keys(image), KeyBytes) || memory.WritePending(prepared.address, static_cast<std::size_t>(prepared.bytes));
+            resolution.keyGeneration = pending ? 0u : memory.Collect(Keys(image), KeyBytes);
+        }
 #ifdef APS5_AGC_ALLOCATION_COUNT
         if (failAllocation >= 0) SetAllocationFailureCountdown_nid_no_patch(std::exchange(failAllocation, -1));
 #endif
         return resolution;
     }
-    bool Current(const BindlessResolution&) override { return true; }
+    bool Current(const BindlessResolution& resolution) override { return resolution.owner == nullptr || !released.contains(*std::static_pointer_cast<std::uint32_t>(resolution.owner)); }
     void ScanProducers(std::span<BindlessProducerQuery> queries) override {
         if (std::exchange(settleOnScan, false)) {
             producer.reset();
@@ -674,6 +696,7 @@ public:
         }
     }
     std::optional<std::uint64_t> ProducerSerial() override { return producerSerial; }
+    std::optional<std::uint64_t> LookupSerial() override { return lookupSerial; }
     bool RefreshGeneration(BindlessPrepared& prepared) override {
         ++refreshes;
         if (prepared.settled.has_value()) return true;
@@ -682,6 +705,9 @@ public:
         return true;
     }
     std::uint64_t Surface(std::uint32_t image) const { return surfaces + static_cast<std::uint64_t>(image) * TextureService::PageBytes; }
+    static constexpr std::size_t KeyBytes = TextureService::PageBytes / 256u;
+    static constexpr std::uint64_t Keys(std::uint32_t image) { return (std::uint64_t{1} << 62u) + static_cast<std::uint64_t>(image) * TextureService::PageBytes; }
+    long References(std::uint32_t image) const { return owners.at(image).use_count(); }
 
     void UnmapAfterPrepares(std::uint64_t count, std::uint64_t address, std::size_t bytes) {
         unmapAddress = address;
@@ -709,6 +735,9 @@ public:
     bool refuseWhilePending = false;
     bool settleOnPrepare = false;
     bool settleOnScan = false;
+    std::set<std::uint32_t> keyed;
+    std::set<std::uint32_t> released;
+    std::uint64_t lookupSerial = 1;
 
 private:
     const Images& images;
@@ -2228,6 +2257,488 @@ std::array<std::uint32_t, 8> GuestDescriptor(std::uint64_t address, std::uint32_
     };
 }
 
+void quietDccTests(const Device& device) {
+    using AgcDriver::Graphics::RuntimeSwitch;
+    namespace RuntimeSwitches = AgcDriver::Graphics::RuntimeSwitches;
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    constexpr std::uint32_t First = 5u;
+    constexpr std::uint32_t Second = 9u;
+    constexpr std::uint32_t Copy = 12u;
+    fixture.resolver->dcc = {First, Second, Copy};
+    fixture.resolver->keyed = {First, Second};
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 64u))};
+    service.Serve(served, recorder);
+    const auto serve = [&](std::uint64_t kept, std::uint64_t refreshed, const std::string& label) {
+        const auto before = service.Totals();
+        const auto commits = fixture.resolver->commits.load();
+        service.Serve(served, recorder);
+        const auto after = service.Totals();
+        const auto keptNow = after.dccKept - before.dccKept;
+        const auto refreshedNow = after.dccRefreshed - before.dccRefreshed;
+        Require(after.servedStale == before.servedStale, label + ": an entry was re-resolved before the per-use refresh");
+        Require(keptNow == kept && refreshedNow == refreshed && fixture.resolver->commits.load() - commits == refreshed, label + ": kept " + std::to_string(keptNow) + " and refreshed " + std::to_string(refreshedNow) + " entries, expected " + std::to_string(kept) + " and " + std::to_string(refreshed));
+    };
+    serve(2u, 1u, "nothing written");
+    serve(2u, 1u, "nothing written again");
+    Require(service.TakeFrameLine(0u).find(" dcc kept)") != std::string::npos, "the frame line does not report the kept DCC entries");
+
+    fixture.memory->Touch(TestResolver::Keys(First), TestResolver::KeyBytes);
+    serve(1u, 2u, "only the DCC keys written");
+    serve(2u, 1u, "after the refresh that read the new keys");
+
+    ++fixture.resolver->lookupSerial;
+    serve(0u, 3u, "the pending result serial moved");
+    serve(2u, 1u, "after the refresh at the new serial");
+
+    fixture.memory->pending = std::pair{TestResolver::Keys(First), TestResolver::Keys(First) + TestResolver::KeyBytes};
+    serve(1u, 2u, "a recorded write over the keys has not landed");
+    fixture.memory->pending.reset();
+    serve(1u, 2u, "the keys were last read while a recorded write was pending");
+    serve(2u, 1u, "after the refresh that read the landed keys");
+
+    fixture.memory->pending = std::pair{fixture.resolver->Surface(Second), fixture.resolver->Surface(Second) + TextureService::PageBytes};
+    serve(1u, 2u, "a recorded write over the surface has not landed");
+    fixture.memory->pending.reset();
+    serve(1u, 2u, "the surface was last read while a recorded write was pending");
+    serve(2u, 1u, "after the refresh that read the landed surface");
+
+    fixture.memory->untracked = std::pair{TestResolver::Keys(Second), TestResolver::Keys(Second) + TestResolver::KeyBytes};
+    serve(1u, 2u, "the writes of the keys cannot be collected");
+    fixture.memory->untracked.reset();
+    serve(1u, 2u, "the keys were last read without a generation");
+    serve(2u, 1u, "after the refresh with tracked keys");
+
+    fixture.memory->Touch(TestResolver::Keys(First), TestResolver::KeyBytes);
+    fixture.resolver->onCommit = [&] { fixture.memory->Touch(fixture.resolver->Surface(Second), TextureService::PageBytes); };
+    serve(0u, 3u, "an earlier refresh wrote a later entry's surface");
+    serve(2u, 1u, "after the refresh that read the new surface");
+
+    fixture.memory->Touch(TestResolver::Keys(First), TestResolver::KeyBytes);
+    fixture.resolver->onCommit = [&] { fixture.resolver->released.insert(Second); };
+    serve(0u, 3u, "an earlier refresh released a later entry's texture");
+    fixture.resolver->released.clear();
+    serve(2u, 1u, "after the released texture was replaced");
+
+    RuntimeSwitches::Assign(RuntimeSwitch::NoBindlessDccKeep, true);
+    serve(0u, 3u, "APS5_NO_BINDLESS_DCC_KEEP set");
+    RuntimeSwitches::Assign(RuntimeSwitch::NoBindlessDccKeep, false);
+    serve(2u, 1u, "APS5_NO_BINDLESS_DCC_KEEP unset");
+
+    recorder.Sync();
+    static_cast<void>(recorder.Commands());
+    serve(2u, 1u, "a new batch");
+    const auto held = fixture.resolver->References(First);
+    fixture.memory->Touch(fixture.resolver->Surface(First), TextureService::PageBytes);
+    fixture.resolver->reused.insert(First);
+    service.Serve(served, recorder);
+    Require(service.Owner(fixture.Key(First)) != nullptr && fixture.resolver->References(First) >= held, "the texture a kept entry named was released while the batch that may sample it was open");
+    Advance(recorder);
+    recorder.Sync();
+    std::cout << "per-use DCC entries: kept while surface, keys and pending results are unchanged, refreshed after each change\n";
+}
+
+struct QuietDccBlock {
+    static constexpr std::size_t Bytes = 65536u;
+    static constexpr std::size_t KeyBytes = GuestBlock::SurfaceBytes / 256u;
+    static_assert(GuestBlock::SurfaceBytes == Bytes);
+
+    explicit QuietDccBlock(std::size_t blocks) : size(blocks * Bytes), memory(AllocateWatched(size, Bytes)) {
+        if (memory == nullptr) return;
+        GuestAllocations::Mutation().Add(memory, size, true, true, false);
+        std::memset(memory, 0xff, size);
+        std::memset(memory, 0x35, Bytes);
+    }
+    ~QuietDccBlock() {
+        if (memory == nullptr) return;
+        GuestAllocations::Mutation().Remove(memory);
+        ReleaseWatched(memory, size);
+    }
+    QuietDccBlock(const QuietDccBlock&) = delete;
+    QuietDccBlock& operator=(const QuietDccBlock&) = delete;
+    std::uint64_t Address(std::size_t index) const { return reinterpret_cast<std::uint64_t>(memory) + index * Bytes; }
+
+    std::size_t size;
+    void* memory;
+};
+
+struct QuietDccTextures {
+    VkDevice device;
+    ~QuietDccTextures() { AgcDriver::Graphics::ClearCachedTextures(device); }
+};
+
+ShaderRecompiler::ImageResource quietDccImage() {
+    ShaderRecompiler::ImageResource image{};
+    image.resourceClass = ShaderRecompiler::ImageResourceClass::Sampled;
+    image.dimension = ShaderRecompiler::RdnaImageDimension::Dim2D;
+    image.read = true;
+    return image;
+}
+
+std::array<std::uint32_t, 8> DccDescriptor(std::uint64_t surface, std::uint64_t keys, std::uint32_t format = 20u) {
+    auto descriptor = GuestDescriptor(surface, GuestBlock::SurfaceSide, format);
+    descriptor[6] |= (1u << 21u) | (static_cast<std::uint32_t>((keys >> 8u) & 0xffu) << 24u);
+    descriptor[7] = static_cast<std::uint32_t>(keys >> 16u);
+    return descriptor;
+}
+
+bool readsTexel(const Context& context, BindlessTable& table, Recorder& recorder, const AgcDriver::Graphics::Texture& texture, std::uint32_t texel) {
+    constexpr std::uint32_t Texels = 4096u;
+    Require(texture.Layout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, "the texture to read back is not in the layout the lookup pipeline samples");
+    const LookupPipeline pipeline(context, table.Heap(), texture.View());
+    Buffer indices(context, Texels * sizeof(std::uint32_t), AddressUsage);
+    Buffer results(context, Texels * sizeof(std::uint32_t), AddressUsage);
+    auto* order = reinterpret_cast<std::uint32_t*>(indices.Bytes().data());
+    for (std::uint32_t index = 0; index < Texels; ++index) order[index] = index;
+    std::memset(results.Bytes().data(), 0xa5, results.Bytes().size());
+    const Push push{0u, 0u, indices.DeviceAddress(), results.DeviceAddress(), 0u, 0u, 0u, 0u, 1u, Texels - 1u, 0u};
+    pipeline.Record(recorder.Commands(), table.Heap(), push, Texels / 64u);
+    recorder.OweHostRead();
+    recorder.Sync();
+    const std::span read(reinterpret_cast<const std::uint32_t*>(results.Bytes().data()), Texels);
+    return std::all_of(read.begin(), read.end(), [&](std::uint32_t value) { return value == texel; });
+}
+
+void quietDccDriverTests(const Device& device) {
+    using AgcDriver::Graphics::RuntimeSwitch;
+    namespace RuntimeSwitches = AgcDriver::Graphics::RuntimeSwitches;
+    using ShaderRecompiler::ResourceMaterializer;
+    auto context = device.GetContext();
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    constexpr auto Block = QuietDccBlock::Bytes;
+    constexpr auto KeyBytes = QuietDccBlock::KeyBytes;
+    const QuietDccBlock block(4u);
+    if (block.memory == nullptr) {
+        std::cout << "kept DCC entries skipped: guest memory is not write watched\n";
+        return;
+    }
+    const auto surface = block.Address(0u);
+    const auto keys = block.Address(1u);
+    auto image = quietDccImage();
+    const auto interfaceId = ResourceMaterializer::RegisterBindlessInterface(image, ResourceMaterializer::RuntimeImageModes(image));
+    image.depthBitsCompatible = true;
+    const auto depthInterfaceId = ResourceMaterializer::RegisterBindlessInterface(image, ResourceMaterializer::RuntimeImageModes(image));
+    const auto key = Abi::MakeKey(DccDescriptor(surface, keys), interfaceId, Abi::NoSamplerClass);
+    const QuietDccTextures clearTextures{context.device};
+    Recorder recorder(context, device.Timeline());
+    recorder.Activate();
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    AgcDriver::Graphics::DriverBindlessResolver resolver(context);
+    AgcDriver::Graphics::GuestBindlessMemory memory;
+    const auto resolve = [&] {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        return resolver.Commit(resolver.Prepare(key));
+    };
+    static_cast<void>(resolve());
+    recorder.Sync();
+    const auto settled = resolve();
+    Require(settled.dcc && settled.perUse && settled.keyGeneration != 0u && settled.keyAddress == keys && settled.keyBytes == KeyBytes, "a settled DCC surface carries no proof of its keys");
+    Require(resolver.LookupSerial() == settled.lookupSerial && memory.Unchanged(keys, KeyBytes, settled.keyGeneration) && memory.Unchanged(surface, Block, settled.generation) && resolver.Reuse(settled), "a DCC entry nothing wrote is not kept");
+
+    *reinterpret_cast<volatile std::uint8_t*>(keys) = 0xffu;
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(memory.Collect(surface, Block) != 0u && memory.Collect(keys, KeyBytes) != 0u, "the writes of the watched block were not collected");
+    Require(!memory.Unchanged(keys, KeyBytes, settled.keyGeneration) && memory.Unchanged(surface, Block, settled.generation), "a store to the keys alone did not end the proof through the keys alone");
+
+    const auto rewritten = resolve();
+    Require(rewritten.keyGeneration != 0u && memory.Unchanged(keys, KeyBytes, rewritten.keyGeneration), "the next resolve did not prove the rewritten keys");
+    AgcDriver::Graphics::StorageTexture::BumpPendingSerial();
+    Require(resolver.LookupSerial() != rewritten.lookupSerial, "a change of the pending results did not end the proof");
+
+    static_cast<void>(recorder.Commands());
+    recorder.NotePendingFill(keys, KeyBytes, 0xffu);
+    Require(memory.WritePending(keys, KeyBytes) && !memory.WritePending(surface, Block), "a recorded write of the keys is not pending over the keys alone");
+    Require(resolve().keyGeneration == 0u, "keys read while a recorded write of them had not landed were proved");
+    recorder.Sync();
+    Require(!memory.WritePending(keys, KeyBytes) && resolve().keyGeneration != 0u, "the keys were not proved after the recorded write landed");
+
+    const auto beforeDepth = resolve();
+    Require(beforeDepth.keyGeneration != 0u && resolver.LookupSerial() == beforeDepth.lookupSerial, "the entry was not proved before the depth surfaces changed");
+    AgcDriver::Graphics::ClearDepthSurfaces(context.device);
+    Require(resolver.LookupSerial() != beforeDepth.lookupSerial, "a change of the depth surfaces did not end the proof");
+    AgcDriver::Graphics::DepthSurfaceView(context, {keys, 0u, {64u, 64u}, VK_FORMAT_D32_SFLOAT, 1.0f, 0u});
+    recorder.Sync();
+    Require(AgcDriver::Graphics::DepthSurfaceOverlaps(context.device, keys, KeyBytes) && !AgcDriver::Graphics::DepthSurfaceOverlaps(context.device, surface, Block), "the depth surface does not lie over the keys alone");
+    Require(resolve().keyGeneration == 0u, "keys under a depth surface, which a later draw writes without a new serial, were proved");
+    AgcDriver::Graphics::ClearDepthSurfaces(context.device);
+
+    std::memset(reinterpret_cast<void*>(block.Address(3u)), 0, Block);
+    auto depthDescriptor = DccDescriptor(block.Address(2u), block.Address(3u));
+    depthDescriptor[3] = (depthDescriptor[3] & ~(0x1fu << 20u)) | (24u << 20u);
+    depthDescriptor[6] |= 1u << 19u;
+    const auto depthKey = Abi::MakeKey(depthDescriptor, depthInterfaceId, Abi::NoSamplerClass);
+    for (std::uint32_t round = 0; round < 2u; ++round) {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto depth = resolver.Commit(resolver.Prepare(depthKey));
+        recorder.Sync();
+        Require(depth.dcc && depth.perUse && depth.keyGeneration == 0u, "a depth-layout integer entry, whose metadata is read as HTILE, was proved by its DCC key range");
+    }
+
+    RuntimeSwitches::Assign(RuntimeSwitch::NoBindlessDccKeep, true);
+    const auto off = resolve();
+    RuntimeSwitches::Assign(RuntimeSwitch::NoBindlessDccKeep, false);
+    Require(off.dcc && off.perUse && off.keyGeneration == 0u, "APS5_NO_BINDLESS_DCC_KEEP left a proof on a DCC entry");
+
+    const auto last = resolve();
+    Require(resolver.Reuse(last), "a cached texture is not reusable");
+    AgcDriver::Graphics::ClearCachedTextures(context.device);
+    Require(!resolver.Reuse(last), "a texture released from the cache is reusable");
+    recorder.Sync();
+    std::cout << "DCC entry proof: taken for settled keys, ended by a key store, a pending result change, a depth surface change and a release, refused while a key write is pending and for a depth layout\n";
+}
+
+void quietDccStorageTests(const Device& device) {
+    using AgcDriver::Graphics::StorageTexture;
+    using ShaderRecompiler::ResourceMaterializer;
+    auto context = device.GetContext();
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    const QuietDccBlock block(5u);
+    if (block.memory == nullptr) {
+        std::cout << "kept DCC storage views skipped: guest memory is not write watched\n";
+        return;
+    }
+    const auto surface = block.Address(0u);
+    const auto image = quietDccImage();
+    const auto interfaceId = ResourceMaterializer::RegisterBindlessInterface(image, ResourceMaterializer::RuntimeImageModes(image));
+    const auto descriptor = DccDescriptor(surface, block.Address(1u));
+    const auto key = Abi::MakeKey(descriptor, interfaceId, Abi::NoSamplerClass);
+    const auto otherKey = Abi::MakeKey(DccDescriptor(surface, block.Address(2u)), interfaceId, Abi::NoSamplerClass);
+    const QuietDccTextures clearTextures{context.device};
+    Recorder recorder(context, device.Timeline());
+    recorder.Activate();
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    AgcDriver::Graphics::DriverBindlessResolver resolver(context);
+    const auto resolve = [&](const Table::Key& entry) {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        return resolver.Commit(resolver.Prepare(entry));
+    };
+    const auto source = [](const BindlessResolution& resolution) { return static_cast<const AgcDriver::Graphics::Texture*>(resolution.owner.get())->StorageSource(); };
+    const auto settle = [&](const Table::Key& entry, std::uint64_t address) {
+        Require(StorageTexture::FlushPending(address, QuietDccBlock::Bytes, nullptr, "kept DCC entry test"), "the storage image had no pending results to store");
+        recorder.Sync();
+        static_cast<void>(resolve(entry));
+        recorder.Sync();
+        return resolve(entry);
+    };
+    const auto storage = AgcDriver::Graphics::CachedStorageSurface(context, AgcDriver::Graphics::DecodeTextureResource(descriptor));
+
+    storage->MarkDirty();
+    const auto pending = resolve(key);
+    Require(source(pending) == storage.get(), "a surface with pending storage results is not sampled through its storage image");
+    Require(pending.dcc && pending.perUse && pending.keyGeneration == 0u, "an entry was proved while results of its storage image were pending");
+
+    const auto stored = settle(key, surface);
+    Require(source(stored) == storage.get(), "the entry left its storage image after the results were stored");
+    Require(stored.keyGeneration != 0u && resolver.LookupSerial() == stored.lookupSerial && resolver.Reuse(stored), "a settled view of a storage image is not kept");
+    storage->SetCached(false);
+    const bool reusedUncached = resolver.Reuse(stored);
+    storage->SetCached(true);
+    Require(!reusedUncached && resolver.Reuse(stored), "a view is kept although its storage image left the cache");
+
+    storage->MarkDirty();
+    Require(resolver.LookupSerial() != stored.lookupSerial, "new results of the storage image did not end the proof");
+    Require(source(resolve(otherKey)) == storage.get(), "the T# with other uncompressed keys is not served by the pending storage image");
+    const auto other = settle(otherKey, surface);
+    Require(source(other) == storage.get() && other.keyGeneration == 0u, "a view of a storage image that follows other DCC keys was proved");
+
+    static_cast<void>(resolve(key));
+    recorder.Sync();
+    Require(resolve(key).keyGeneration != 0u, "the view was not proved before its storage image took a fast clear");
+    std::memset(reinterpret_cast<void*>(block.Address(1u)), 0, QuietDccBlock::KeyBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto cleared = AgcDriver::Graphics::CachedStorageSurface(context, AgcDriver::Graphics::DecodeTextureResource(descriptor));
+    recorder.Sync();
+    std::memset(reinterpret_cast<void*>(block.Address(1u)), 0xff, QuietDccBlock::KeyBytes);
+    const auto outdated = resolve(key);
+    Require(cleared == storage && source(outdated) == storage.get() && storage->UploadedKeys() == AgcDriver::Graphics::DccKeys::Clear0000, "the fixture did not leave the storage image at the fast clear its keys no longer name");
+    Require(outdated.keyGeneration == 0u, "a view was proved although its storage image was uploaded under other keys");
+
+    std::memset(reinterpret_cast<void*>(block.Address(3u)), 0x35, QuietDccBlock::Bytes);
+    constexpr std::uint32_t Format32Float = 22u;
+    constexpr std::uint32_t Format8888Unorm = 56u;
+    const auto depthLayout = [&](std::uint32_t format) {
+        auto depth = DccDescriptor(block.Address(3u), block.Address(4u), format);
+        depth[3] = (depth[3] & ~(0x1fu << 20u)) | (24u << 20u);
+        depth[6] |= 1u << 19u;
+        return depth;
+    };
+    const auto floating = AgcDriver::Graphics::CachedStorageSurface(context, AgcDriver::Graphics::DecodeTextureResource(depthLayout(Format32Float)));
+    const auto mixedKey = Abi::MakeKey(depthLayout(Format8888Unorm), interfaceId, Abi::NoSamplerClass);
+    floating->MarkDirty();
+    Require(source(resolve(mixedKey)) == floating.get(), "an RGBA8 T# is not served by the pending R32_SFLOAT storage image of its surface");
+    const auto mixed = settle(mixedKey, block.Address(3u));
+    Require(source(mixed) == floating.get() && mixed.keyGeneration == 0u, "an RGBA8 view of an R32_SFLOAT storage image, whose metadata is read as HTILE, was proved by its DCC key range");
+
+    const GuestBlock plain;
+    AgcDriver::Graphics::GuestBindlessMemory memory;
+    if (memory.Collect(plain.Surface(0u), GuestBlock::SurfaceBytes) == 0u) {
+        const auto untrackedDescriptor = DccDescriptor(plain.Surface(0u), block.Address(2u));
+        const auto untrackedKey = Abi::MakeKey(untrackedDescriptor, interfaceId, Abi::NoSamplerClass);
+        const auto untracked = AgcDriver::Graphics::CachedStorageSurface(context, AgcDriver::Graphics::DecodeTextureResource(untrackedDescriptor));
+        untracked->MarkDirty();
+        Require(source(resolve(untrackedKey)) == untracked.get(), "an unwatched surface with pending storage results is not sampled through its storage image");
+        const auto unproved = settle(untrackedKey, plain.Surface(0u));
+        Require(source(unproved) == untracked.get() && unproved.keyGeneration == 0u, "a view was proved although its storage image cannot tell whether the surface changed");
+        AgcDriver::Graphics::ClearCachedTextures(context.device);
+    } else {
+        std::cout << "unwatched DCC storage view skipped: plain guest memory is write watched\n";
+    }
+    recorder.Sync();
+    std::cout << "DCC storage views: kept once stored, refused while pending, uncached, following other keys, uploaded under other keys, over an R32_SFLOAT image or over an unwatched surface\n";
+}
+
+void quietDccRefusalTests(const Device& device) {
+    using AgcDriver::Graphics::StorageTexture;
+    using ShaderRecompiler::ResourceMaterializer;
+    auto context = device.GetContext();
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    constexpr auto Block = QuietDccBlock::Bytes;
+    constexpr auto KeyBytes = QuietDccBlock::KeyBytes;
+    const QuietDccBlock block(4u);
+    if (block.memory == nullptr) {
+        std::cout << "refused DCC entries skipped: guest memory is not write watched\n";
+        return;
+    }
+    const auto surface = block.Address(0u);
+    const auto keys = block.Address(1u);
+    const auto image = quietDccImage();
+    const auto interfaceId = ResourceMaterializer::RegisterBindlessInterface(image, ResourceMaterializer::RuntimeImageModes(image));
+    const auto key = Abi::MakeKey(DccDescriptor(surface, keys), interfaceId, Abi::NoSamplerClass);
+    const QuietDccTextures clearTextures{context.device};
+    Recorder recorder(context, device.Timeline());
+    recorder.Activate();
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    AgcDriver::Graphics::DriverBindlessResolver resolver(context);
+    AgcDriver::Graphics::GuestBindlessMemory memory;
+    const auto resolve = [&](const Table::Key& entry) {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto resolution = resolver.Commit(resolver.Prepare(entry));
+        recorder.Sync();
+        return resolution;
+    };
+    const auto settle = [&](const Table::Key& entry) {
+        static_cast<void>(resolve(entry));
+        return resolve(entry);
+    };
+    const auto expectProved = [&](const std::string& label) { Require(settle(key).keyGeneration != 0u, "the entry is not proved " + label); };
+    const auto depthOver = [&](std::uint64_t address, std::size_t bytes) { return AgcDriver::Graphics::DepthSurfaceOverlaps(context.device, address, bytes); };
+    const auto multisampledOver = [](std::uint64_t address, std::size_t bytes) { return AgcDriver::Graphics::MultisampleColorTargetOverlaps(address, bytes); };
+
+    expectProved("before its formats changed");
+    for (const std::uint32_t format : {22u, 7u}) {
+        const auto refused = settle(Abi::MakeKey(DccDescriptor(block.Address(2u), block.Address(3u), format), interfaceId, Abi::NoSamplerClass));
+        Require(refused.dcc && refused.perUse && refused.keyGeneration == 0u, "an entry of format " + std::to_string(format) + ", whose metadata may be HTILE, was proved by its DCC key range");
+    }
+
+    auto layered = DccDescriptor(block.Address(1u), block.Address(3u));
+    layered[3] = (layered[3] & 0x0fffffffu) | (13u << 28u);
+    layered[4] = 1u;
+    const auto layers = settle(Abi::MakeKey(layered, interfaceId, Abi::NoSamplerClass));
+    Require(layers.bytes == 2u * Block && layers.keyGeneration != 0u && layers.keyBytes == 2u * KeyBytes, "the proof of an array surface does not cover the keys of every layer");
+    AgcDriver::Graphics::ClearCachedTextures(context.device);
+
+    expectProved("before a write of its surface was recorded");
+    static_cast<void>(recorder.Commands());
+    recorder.NotePendingFill(surface, Block, 0x35353535u);
+    Require(memory.WritePending(surface, Block) && !memory.WritePending(keys, KeyBytes), "the recorded write is not pending over the surface alone");
+    Require(resolve(key).keyGeneration == 0u, "a surface read while a recorded write of it had not landed was proved");
+
+    expectProved("before a depth surface was made over its surface");
+    AgcDriver::Graphics::DepthSurfaceView(context, {surface, 0u, {64u, 64u}, VK_FORMAT_D32_SFLOAT, 1.0f, 0u});
+    recorder.Sync();
+    Require(depthOver(surface, Block) && !depthOver(keys, KeyBytes), "the depth surface does not lie over the surface alone");
+    Require(resolve(key).keyGeneration == 0u, "a surface under a depth surface was proved");
+    AgcDriver::Graphics::ClearDepthSurfaces(context.device);
+
+    expectProved("before a multisampled target was made over its keys");
+    const auto beforeTarget = resolver.LookupSerial();
+    AgcDriver::Graphics::ColorTarget target{};
+    target.address = keys;
+    target.surfaceAddress = target.address;
+    target.extent = {64u, 64u};
+    target.surfaceExtent = target.extent;
+    target.format = VK_FORMAT_R8G8B8A8_UNORM;
+    target.elementBytes = 4u;
+    target.bytes = Block / 4u;
+    target.samples = 4u;
+    Require(AgcDriver::Graphics::MultisampleTargetView(context, target) != VK_NULL_HANDLE, "the multisampled target has no view");
+    recorder.Sync();
+    Require(multisampledOver(keys, KeyBytes) && !multisampledOver(surface, Block), "the multisampled target does not lie over the keys alone");
+    Require(resolver.LookupSerial() != beforeTarget, "a multisampled target over the keys did not end the proof");
+    Require(resolve(key).keyGeneration == 0u, "keys under a multisampled target were proved");
+    AgcDriver::Graphics::ClearMultisampleTargets(context.device);
+
+    expectProved("before another image stored over its keys");
+    const auto other = AgcDriver::Graphics::CachedStorageSurface(context, AgcDriver::Graphics::DecodeTextureResource(GuestDescriptor(keys, GuestBlock::SurfaceSide)));
+    recorder.Sync();
+    other->MarkDirty();
+    Require(StorageTexture::AnyPendingOverlaps(std::array{std::pair<std::uint64_t, std::uint64_t>{keys, keys + KeyBytes}}) && !memory.WritePending(keys, KeyBytes), "the other image's results are not pending over the keys");
+    Require(resolve(key).keyGeneration == 0u, "keys under the pending results of another image were proved");
+    static_cast<void>(StorageTexture::FlushPending(keys, Block, nullptr, "kept DCC entry test"));
+    recorder.Sync();
+    std::cout << "refused DCC entries: R32_SFLOAT, R16_UNORM, a recorded surface write, a depth surface over the surface, and a multisampled target or another image's results over the keys; an array's proof covers every layer\n";
+}
+
+void quietDccClearTests(const Device& device) {
+    using ShaderRecompiler::ResourceMaterializer;
+    auto context = device.GetContext();
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    const QuietDccBlock block(2u);
+    if (block.memory == nullptr) {
+        std::cout << "kept DCC fast clear skipped: guest memory is not write watched\n";
+        return;
+    }
+    const auto image = quietDccImage();
+    const auto interfaceId = ResourceMaterializer::RegisterBindlessInterface(image, ResourceMaterializer::RuntimeImageModes(image));
+    const auto words = DccDescriptor(block.Address(0u), block.Address(1u));
+    const auto key = Abi::MakeKey(words, interfaceId, 0u);
+    const QuietDccTextures clearTextures{context.device};
+    const auto capacities = DescriptorHeap::DeviceCapacities(context);
+    BindlessTable table(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, 64u), std::min(capacities.storageImages, 64u)});
+    Recorder recorder(context, device.Timeline());
+    recorder.Activate();
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(table, std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(context), std::make_shared<AgcDriver::Graphics::GuestBindlessMemory>(), options);
+    auto serving = context;
+    serving.textureService = &service;
+    const std::array<BindlessTableRegistration, 1> tables{BindlessTableRegistration{reinterpret_cast<std::uint64_t>(words.data()), 1u, 32u, {BindlessUse{interfaceId, 0u, {}}}}};
+    const auto serve = [&] {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+        recorder.Sync();
+    };
+    const auto expect = [&](std::uint64_t kept, std::uint64_t refreshed, std::uint32_t texel, const std::string& label) {
+        const auto before = service.Totals();
+        serve();
+        const auto after = service.Totals();
+        Require(after.dccKept - before.dccKept == kept && after.dccRefreshed - before.dccRefreshed == refreshed, label + ": kept " + std::to_string(after.dccKept - before.dccKept) + " and refreshed " + std::to_string(after.dccRefreshed - before.dccRefreshed) + " entries, expected " + std::to_string(kept) + " and " + std::to_string(refreshed));
+        const auto texture = std::static_pointer_cast<AgcDriver::Graphics::Texture>(service.Owner(key));
+        Require(texture != nullptr, label + ": the entry has no texture");
+        Require(readsTexel(context, table, recorder, *texture, texel), label + ": the served texture holds other texels than the surface and its keys");
+    };
+    AgcDriver::Graphics::PrimeBindlessTables(serving, tables);
+    serve();
+    serve();
+    expect(1u, 0u, 0x35353535u, "nothing written");
+    std::memset(reinterpret_cast<void*>(block.Address(1u)), 0, QuietDccBlock::KeyBytes);
+    expect(0u, 1u, 0u, "a fast clear that stores the keys alone");
+    serve();
+    expect(1u, 0u, 0u, "after the fast clear");
+    recorder.Sync();
+    std::cout << "kept DCC fast clear: a store to the keys alone refreshes the entry and its texels read the clear\n";
+}
+
 void driverTests(const Device& device) {
     using ShaderRecompiler::ResourceMaterializer;
     auto context = device.GetContext();
@@ -3317,6 +3828,15 @@ int main(int argc, char** argv) {
         if (mode == "--driver") {
             driverTests(*device);
             r128Tests(*device);
+            return 0;
+        }
+        if (mode == "--quiet-dcc") {
+            AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoBindlessDccKeep, false);
+            quietDccTests(*device);
+            quietDccDriverTests(*device);
+            quietDccStorageTests(*device);
+            quietDccRefusalTests(*device);
+            quietDccClearTests(*device);
             return 0;
         }
         if (mode == "--per-use-gain") {

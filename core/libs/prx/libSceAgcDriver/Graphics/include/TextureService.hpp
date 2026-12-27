@@ -71,6 +71,10 @@ struct BindlessResolution {
     bool perUse = false;
     bool dcc = false;
     std::shared_ptr<void> state;
+    std::uint64_t keyAddress = 0;
+    std::uint64_t keyBytes = 0;
+    std::uint64_t keyGeneration = 0;
+    std::uint64_t lookupSerial = 0;
 };
 
 struct BindlessProducerQuery {
@@ -88,6 +92,8 @@ public:
     virtual bool Current(const BindlessResolution& resolution) = 0;
     virtual void ScanProducers(std::span<BindlessProducerQuery> queries) { static_cast<void>(queries); }
     virtual std::optional<std::uint64_t> ProducerSerial() { return std::nullopt; }
+    virtual std::optional<std::uint64_t> LookupSerial() { return std::nullopt; }
+    virtual bool Reuse(const BindlessResolution& resolution) { return Current(resolution); }
     virtual bool RefreshGeneration(BindlessPrepared& prepared) {
         static_cast<void>(prepared);
         return false;
@@ -102,6 +108,11 @@ public:
     virtual bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) = 0;
     virtual std::uint64_t MappingSerial() = 0;
     virtual bool Mapped(std::uint64_t address, std::size_t bytes) = 0;
+    virtual bool WritePending(std::uint64_t address, std::size_t bytes) {
+        static_cast<void>(address);
+        static_cast<void>(bytes);
+        return true;
+    }
 };
 
 class TextureService {
@@ -144,6 +155,7 @@ public:
         std::uint64_t servedStale = 0;
         std::uint64_t refreshed = 0;
         std::uint64_t dccRefreshed = 0;
+        std::uint64_t dccKept = 0;
         std::uint64_t retired = 0;
         std::uint64_t unmapped = 0;
         std::uint64_t evicted = 0;
@@ -300,6 +312,8 @@ private:
     void resolveMisses(Recorder& recorder, Lock& lock);
     void commitMisses(Recorder& recorder, Lock& lock, bool background);
     void stageMisses(Lock& lock);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> collectPerUse(const std::set<DeviceImageKeys::Key>& keys, Lock& lock);
+    bool keepsPerUse(const BindlessResolution& resolution, std::span<const std::pair<std::uint64_t, std::uint64_t>> untracked);
     void refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock);
     void checkMapping(Recorder& recorder);
     void checkRefusalMapping(Recorder& recorder);
