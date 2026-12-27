@@ -444,5 +444,22 @@ int main() {
         Require(convertedGray[pixel] == expected);
     }
 
+    std::vector<std::uint8_t> grayRgb(static_cast<std::size_t>(width) * height * 3);
+    std::vector<std::uint8_t> grayRgba(static_cast<std::size_t>(width) * height * 4);
+    std::vector<std::uint8_t> grayBgra(static_cast<std::size_t>(width) * height * 4);
+    Require(Decoder::Jpeg::DecodeInto(grayJpeg, 1, Decoder::Jpeg::PixelFormat::Rgb, grayRgb, 0, outW, outH, outC));
+    Require(outW == width && outH == height && outC == 1);
+    Require(Decoder::Jpeg::DecodeInto(grayJpeg, 1, Decoder::Jpeg::PixelFormat::Rgba, grayRgba, 0, outW, outH, outC));
+    Require(outW == width && outH == height && outC == 1);
+    Require(Decoder::Jpeg::DecodeInto(grayJpeg, 1, Decoder::Jpeg::PixelFormat::Bgra, grayBgra, 0, outW, outH, outC));
+    Require(outW == width && outH == height && outC == 1);
+    for (std::size_t pixel = 0; pixel < decodedGray.size(); ++pixel) {
+        const std::uint8_t value = decodedGray[pixel];
+        const std::size_t rgbOffset = pixel * 3;
+        const std::size_t rgbaOffset = pixel * 4;
+        Require(grayRgb[rgbOffset] == value && grayRgb[rgbOffset + 1] == value && grayRgb[rgbOffset + 2] == value);
+        Require(grayRgba[rgbaOffset] == value && grayRgba[rgbaOffset + 1] == value && grayRgba[rgbaOffset + 2] == value && grayRgba[rgbaOffset + 3] == 0xFF);
+        Require(grayBgra[rgbaOffset] == value && grayBgra[rgbaOffset + 1] == value && grayBgra[rgbaOffset + 2] == value && grayBgra[rgbaOffset + 3] == 0xFF);
+    }
     return 0;
 }
