@@ -60,6 +60,9 @@ if(BUILD_TESTING)
         if(testName STREQUAL "wtf" OR testName STREQUAL "presentingapplicationpid" OR testName STREQUAL "blobdatafilereference" OR testName STREQUAL "wtfplatformdefaults")
             target_link_libraries(nkwebkit_${testName}_tests PRIVATE libkernel)
         endif()
+        if(testName STREQUAL "wtfsystemhelpers")
+            target_link_libraries(nkwebkit_${testName}_tests PRIVATE libkernel libcairo)
+        endif()
         if(testName STREQUAL "dragimage")
             target_link_libraries(nkwebkit_${testName}_tests PRIVATE libcairo)
         endif()
@@ -115,7 +118,7 @@ if(BUILD_TESTING)
     endif()
 
     add_test_executable(nkwebkit_wtftext_allocation_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/allocation/WtfTextAllocation.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/StringBuilder.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/WtfString.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/WtfNumberFormat.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/StringBuilder.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/WtfAtomString.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/WtfString.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/WtfNumberFormat.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/CharactersToNumber.cpp)
     target_include_directories(nkwebkit_wtftext_allocation_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(nkwebkit_wtftext_allocation_tests PRIVATE libc)
@@ -126,6 +129,7 @@ if(BUILD_TESTING)
         set_tests_properties(nkwebkit_wtftext_allocation PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+
 endif()
 
 if(BUILD_TESTING)

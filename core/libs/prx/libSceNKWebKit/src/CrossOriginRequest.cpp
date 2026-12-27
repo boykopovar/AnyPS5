@@ -154,6 +154,8 @@ using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
 
 constexpr unsigned kStringImplFlag8Bit = 4u;
+constexpr unsigned kStringImplFlagAtom = 16u;
+constexpr unsigned kStringImplFlagSymbol = 32u;
 constexpr unsigned kStringImplBufferOwnershipMask = 3u;
 constexpr unsigned kStringImplBufferSubstring = 2u;
 constexpr std::size_t kSubstringHeaderBytes = 24u + sizeof(StringImpl*);
@@ -267,6 +269,18 @@ struct PlannedReleaseState {
     unsigned hashAndFlags;
 };
 
+void ValidateGuestStringReadable(const StringImpl* guestImpl, const char* function) {
+    if (!guestImpl) return;
+    const StringImpl header = ReadGuestStringImpl(guestImpl, function);
+    if (!header.length) return;
+    if (!header.data) throw std::invalid_argument("null WTF::StringImpl characters");
+    const bool is8Bit = (header.hashAndFlags & kStringImplFlag8Bit) != 0;
+    const std::size_t unitSize = is8Bit ? 1u : sizeof(char16_t);
+    if (header.length > std::numeric_limits<std::size_t>::max() / unitSize)
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    RequireReadableGuestBytes(header.data, static_cast<std::size_t>(header.length) * unitSize, function);
+}
+
 void ValidatePlannedRelease(StringImpl* impl, std::vector<PlannedReleaseState>& states, const char* function, unsigned depth = 0) {
     if (!impl) return;
     if (depth >= 64u) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
@@ -288,8 +302,9 @@ void ValidatePlannedRelease(StringImpl* impl, std::vector<PlannedReleaseState>& 
         return;
     }
     state->refCount = 0u;
-    if ((state->hashAndFlags & 48u) != 0u || (state->hashAndFlags & kStringImplBufferOwnershipMask) == 3u)
+    if ((state->hashAndFlags & kStringImplFlagSymbol) != 0u || (state->hashAndFlags & kStringImplBufferOwnershipMask) == 3u)
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if ((state->hashAndFlags & kStringImplFlagAtom) != 0u) ValidateGuestStringReadable(impl, function);
     if ((state->hashAndFlags & kStringImplBufferOwnershipMask) == kStringImplBufferSubstring) {
         RequireReadableGuestBytes(impl, kSubstringHeaderBytes, function);
         StringImpl* owner = nullptr;
@@ -297,18 +312,6 @@ void ValidatePlannedRelease(StringImpl* impl, std::vector<PlannedReleaseState>& 
             NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
         if (owner) ValidatePlannedRelease(owner, states, function, depth + 1u);
     }
-}
-
-void ValidateGuestStringReadable(const StringImpl* guestImpl, const char* function) {
-    if (!guestImpl) return;
-    const StringImpl header = ReadGuestStringImpl(guestImpl, function);
-    if (!header.length) return;
-    if (!header.data) throw std::invalid_argument("null WTF::StringImpl characters");
-    const bool is8Bit = (header.hashAndFlags & kStringImplFlag8Bit) != 0;
-    const std::size_t unitSize = is8Bit ? 1u : sizeof(char16_t);
-    if (header.length > std::numeric_limits<std::size_t>::max() / unitSize)
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    RequireReadableGuestBytes(header.data, static_cast<std::size_t>(header.length) * unitSize, function);
 }
 
 void ValidateGuestHeaderMapModifiable(const void* guestHeaderMap, const char* function) {

@@ -41,12 +41,15 @@
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libkernel/include/Api.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <mutex>
 #include <new>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -170,8 +173,7 @@ PrintStream* LockedFileData() {
     return reinterpret_cast<PrintStream*>(lockedFileData);
 }
 
-void SetDefaultDataFile() {
-    auto* file = new (fileData) FilePrintStream{FilePrintStreamVtable + 2, &_Stdout_nid_postfix, Jsc::WtfAbi::FilePrintStreamBorrow};
+void InstallDataFile(FilePrintStream* file) {
     if (PrintStream* previous = dataFile.load(std::memory_order_acquire)) Slot<Flush>(previous, Jsc::WtfAbi::PrintStreamFlush)(previous);
     auto* locked = new (lockedFileData) LockedPrintStream{};
     locked->vtable = LockedPrintStreamVtable + 2;
@@ -179,9 +181,32 @@ void SetDefaultDataFile() {
     dataFile.store(LockedFileData(), std::memory_order_release);
 }
 
+void SetDefaultDataFile() {
+    InstallDataFile(new (fileData) FilePrintStream{FilePrintStreamVtable + 2, &_Stdout_nid_postfix, Jsc::WtfAbi::FilePrintStreamBorrow});
+}
+
 void InitializeLogFileOnce() {
     if (dataFile.load(std::memory_order_acquire)) return;
     SetDefaultDataFile();
+}
+
+std::string DataFilePath(const char* path) {
+    constexpr std::size_t MaxPathLength = 1024;
+    constexpr int GuestNameTooLong = 63;
+    std::string text;
+    std::size_t capacity = MaxPathLength + 1;
+    const int savedErrno = errno;
+    int error = CopyGuestString_nid_no_patch(path, capacity, text);
+    while (error == GuestNameTooLong) error = CopyGuestString_nid_no_patch(path, capacity *= 2, text);
+    errno = savedErrno;
+    if (error) GuestFault_nid_no_patch("_ZN3WTF11setDataFileEPKc");
+    const std::size_t format = text.find("%pid");
+    if (format == std::string::npos) return text;
+    std::string result = text.substr(0, std::min(format, MaxPathLength));
+    const std::string process = std::to_string(getpid_nid_postfix());
+    const std::size_t available = MaxPathLength - result.size();
+    if (process.size() < available) return result + process + text.substr(format + 4, available - process.size());
+    return result + process.substr(0, available ? available - 1 : 0);
 }
 
 void RequireGuestCopy(bool copied, int savedErrno, const char* message) {
@@ -221,6 +246,19 @@ void APS5_VABI _ZN3WTF11setDataFileEOSt10unique_ptrINS_11PrintStreamESt14default
     PrintStream* const released = nullptr;
     RequireGuestCopy(GuestCopyOut_nid_no_patch(&file->pointer, &released, sizeof(released)), savedErrno, "WTF::setDataFile: unwritable unique_ptr");
     dataFile.store(stream, std::memory_order_release);
+}
+
+void WtfSetDataFilePath_nid_no_patch(const char* path) {
+    constexpr int Unbuffered = 2;
+    if (!path) return SetDefaultDataFile();
+    const std::string opened = DataFilePath(path);
+    Jsc::WtfAbi::FilePrintStreamPtr file{};
+    _ZN3WTF15FilePrintStream4openEPKcS2_(&file, opened.c_str(), "w");
+    const std::string message = file.pointer ? "*** DataLog output to \"" + opened + "\" ***\n" : "Warning: Could not open DataLog file " + opened + " for writing.\n";
+    fputs_nid_postfix(message.c_str(), &_Stderr_nid_postfix);
+    if (!file.pointer) return SetDefaultDataFile();
+    setvbuf_nid_postfix(file.pointer->file, nullptr, Unbuffered, 0);
+    InstallDataFile(file.pointer);
 }
 
 Jsc::WtfAbi::FilePrintStreamPtr* APS5_VABI _ZN3WTF15FilePrintStream4openEPKcS2_(Jsc::WtfAbi::FilePrintStreamPtr* result, const char* filename, const char* mode) {

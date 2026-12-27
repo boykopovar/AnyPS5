@@ -652,6 +652,19 @@ static void TestExpiry() {
     Require(!CanSkip());
 }
 
+static void TestAtomItems() {
+    Clear();
+    const auto* method = reinterpret_cast<const unsigned char*>("ATOM");
+    std::vector<String> watched;
+    String atom = _ZN3WTF14AtomStringImpl3addEPKhj(method, 4);
+    StringImpl** methods = MakeTable(watched, {});
+    methods[2] = std::exchange(atom.impl, nullptr);
+    reinterpret_cast<unsigned*>(methods)[-3] = 1;
+    AppendGuest(Now() + 100, doNotUse, methods, nullptr);
+    Require(CanSkip("ATOM"));
+    Require(!_ZN3WTF14AtomStringImpl6lookUpEPKhj(method, 4).impl);
+}
+
 static void TestGuestItems() {
     Clear();
     {
@@ -986,7 +999,7 @@ static void TestGuestPointers() {
     fakeMeta[2] = 1;
     fakeMeta[3] = 2;
     auto** fakeTable = reinterpret_cast<StringImpl**>(fakeMeta + 4);
-    StringImpl terminatingEntry{2, 0, nullptr, 16};
+    StringImpl terminatingEntry{2, 0, nullptr, 32};
     fakeTable[0] = &terminatingEntry;
     CrossOriginPreflightResultCacheItem terminatingTableItem{Now() + 60, doNotUse, fakeTable, nullptr};
     auto* terminatingTablePtr = &terminatingTableItem;
@@ -1030,6 +1043,19 @@ static void TestGuestPointers() {
             Cache(), &origin, &url, &forgedTablePtr);
     }, kAppendSymbol));
     Require(forgedTablePtr == &externalTableItem && externalEntry->refCount == 2);
+    auto* const substringEntry = static_cast<StringImpl*>(_ZN8Gigacage6mallocENS_4KindEm(0, sizeof(StringImpl) + sizeof(StringImpl*)));
+    *substringEntry = StringImpl{2, 1, "a", 4 | 2};
+    std::memcpy(substringEntry + 1, &externalEntry, sizeof(externalEntry));
+    fakeTable[0] = substringEntry;
+    for (const StringImpl& stoppingOwner : {StringImpl{2, 3, pages.Guard(), 4 | 16}, StringImpl{2, 1, "a", 4 | 32}}) {
+        *externalEntry = stoppingOwner;
+        Require(ThrowsNotImplemented([&] {
+            _ZN7WebCore31CrossOriginPreflightResultCache11appendEntryERKN3WTF6StringERKNS1_3URLESt10unique_ptrINS_35CrossOriginPreflightResultCacheItemESt14default_deleteIS9_EE(
+                Cache(), &origin, &url, &externalTablePtr);
+        }, kAppendSymbol));
+        Require(externalTablePtr == &externalTableItem && substringEntry->refCount == 2 && externalEntry->refCount == 2);
+    }
+    _ZN8Gigacage4freeENS_4KindEPv(0, substringEntry);
     _ZN8Gigacage4freeENS_4KindEPv(0, externalEntry);
 
     Require(ThrowsNotImplemented([&] {
@@ -1148,6 +1174,7 @@ int main() {
     TestSafeRequestHeaders();
     TestCacheKeys();
     TestExpiry();
+    TestAtomItems();
     TestGuestItems();
     TestStaticStringEntries();
     TestNullArguments();
