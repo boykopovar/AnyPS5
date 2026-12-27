@@ -1543,11 +1543,16 @@ void TestFileReplacementAutoStart() {
 struct FaultingMovie {
     std::vector<std::uint8_t> bytes{Movie.begin(), Movie.end()};
     bool fail = false;
+    std::atomic_bool empty = false;
     std::atomic<unsigned> failedReads{0};
 };
 
 std::int32_t APS5_VABI ReadFaultingMovie(void* object, std::uint8_t* buffer, std::uint64_t position, std::uint32_t length) {
     auto& source = *static_cast<FaultingMovie*>(object);
+    if (source.empty) {
+        ++source.failedReads;
+        return 0;
+    }
     if (source.fail) {
         ++source.failedReads;
         return -1;
@@ -1562,8 +1567,7 @@ std::int32_t APS5_VABI OpenFaultingMovie(void*, const char*) { return 0; }
 std::int32_t APS5_VABI CloseFaultingMovie(void*) { return 0; }
 std::uint64_t APS5_VABI FaultingMovieSize(void* object) { return static_cast<FaultingMovie*>(object)->bytes.size(); }
 
-void TestReadErrorDoesNotLoop() {
-    FaultingMovie movie;
+void SeparateMovieChunks(FaultingMovie& movie) {
     constexpr std::uint32_t gap = 128 * 1024;
     constexpr std::size_t split = 3068;
     constexpr std::size_t mediaBox = 2942;
@@ -1587,6 +1591,11 @@ void TestReadErrorDoesNotLoop() {
         }
     }
     movie.bytes.insert(movie.bytes.begin() + split, gap, 0);
+}
+
+void TestReadErrorDoesNotLoop() {
+    FaultingMovie movie;
+    SeparateMovieChunks(movie);
     Events events;
     AvPlayerInitData init = InitData(&events);
     init.file_replacement = {&movie, OpenFaultingMovie, CloseFaultingMovie, ReadFaultingMovie, FaultingMovieSize};
@@ -2721,8 +2730,9 @@ void WriteShortAudioMovie() {
 }
 
 void TestBufferedAudioEof() {
-    const auto open = [](Events& events, bool hold) {
+    const auto open = [](Events& events, bool hold, FaultingMovie* movie = nullptr) {
         AvPlayerInitData init = InitData(&events);
+        if (movie) init.file_replacement = {movie, OpenFaultingMovie, CloseFaultingMovie, ReadFaultingMovie, FaultingMovieSize};
         auto* player = sceAvPlayerInit(&init);
         Check(player != nullptr, "audio eof clock init failed");
         Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "audio eof clock source failed");
@@ -2804,6 +2814,26 @@ void TestBufferedAudioEof() {
         Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &sound) != 0; }), "buffered audio did not loop");
         Check(sound.timestamp < last, "loop did not rewind");
         Check(events.Count(EventWarning, LoopingBack) == 1, "buffered loop warning missing");
+        close(player);
+    }
+
+    for (bool cancel : {true, false}) {
+        FaultingMovie movie;
+        SeparateMovieChunks(movie);
+        Events events;
+        auto* player = open(events, true, &movie);
+        leaveFinalFrame(player, false);
+        movie.empty = !cancel;
+        Check(sceAvPlayerSetLooping(player, true) == 0, "late loop request failed");
+        if (cancel) Check(sceAvPlayerSetLooping(player, false) == 0, "late loop cancellation failed");
+        AvPlayer::HoldAvPlayerAudioEofForTest_nid_no_patch(player, false);
+        AvPlayerFrameInfo sound{};
+        pullFinal(player, sound);
+        Check(WaitFor([&] { return !sceAvPlayerIsActive(player); }, 1000), "late loop did not finish");
+        Check(!sceAvPlayerGetAudioData(player, &sound), "late loop produced extra audio");
+        Check(cancel || movie.failedReads != 0, "rewind did not reach the replacement reader");
+        Check(WaitFor([&] { return events.Seen(EventStop); }), "late loop stop event missing");
+        Check(events.Count(EventWarning, LoopingBack) == 1, "unexpected late loop warning count");
         close(player);
     }
 }
