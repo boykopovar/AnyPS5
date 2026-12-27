@@ -1209,6 +1209,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.bindlessImages = BindlessLowering(request);
     targetOptions.bindlessFragmentSubgroups = request.target.bindlessFragmentSubgroups;
     targetOptions.twoLaneSpanReadInline = request.target.twoLaneSpanReadInline;
+    targetOptions.laneReadShuffle = request.target.laneReadShuffle;
     targetOptions.allowBdaLookupUnroll = request.target.allowBdaLookupUnroll;
     targetOptions.inlineNanRepairs = request.target.inlineNanRepairs;
     targetOptions.sharedInt64Atomics = request.target.sharedInt64Atomics;
