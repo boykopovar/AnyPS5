@@ -7,6 +7,7 @@
 #include <optional>
 #include <source_location>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #define STB_IMAGE_STATIC
@@ -107,6 +108,25 @@ static void AppendTestChunk(std::vector<std::uint8_t>& png, const char* type, st
     png.insert(png.end(), type, type + 4);
     png.insert(png.end(), data.begin(), data.end());
     AppendBigEndian32(png, Crc32(std::span<const std::uint8_t>(png.data() + start, png.size() - start)));
+}
+
+static std::vector<std::uint8_t> InsertChunkBeforeIdat(std::vector<std::uint8_t> png, const char* type,
+                                                       std::span<const std::uint8_t> data) {
+    std::size_t offset = sizeof(PNG_SIGNATURE);
+    while (offset + 12 <= png.size()) {
+        const std::size_t length = static_cast<std::size_t>(png[offset]) << 24 | static_cast<std::size_t>(png[offset + 1]) << 16
+            | static_cast<std::size_t>(png[offset + 2]) << 8 | png[offset + 3];
+        Require(length <= png.size() - offset - 12);
+        if (std::equal(png.begin() + static_cast<std::ptrdiff_t>(offset + 4),
+                       png.begin() + static_cast<std::ptrdiff_t>(offset + 8), "IDAT")) {
+            std::vector<std::uint8_t> chunk;
+            AppendTestChunk(chunk, type, data);
+            png.insert(png.begin() + static_cast<std::ptrdiff_t>(offset), chunk.begin(), chunk.end());
+            return png;
+        }
+        offset += length + 12;
+    }
+    std::abort();
 }
 
 static std::vector<std::uint8_t> ZlibStore(std::span<const std::uint8_t> bytes) {
@@ -642,6 +662,32 @@ int main() {
         Require(image.has_value() && image->width == 64 && image->height == 64);
         for (std::size_t pixel = 0; pixel < 64 * 64; ++pixel) Require(image->pixels[pixel * 4] == gradient[pixel * 3]);
     }
+
+    std::vector<std::uint8_t> rgbScreenshot(2 * 2 * 3);
+    for (std::size_t i = 0; i < rgbScreenshot.size(); ++i) rgbScreenshot[i] = static_cast<std::uint8_t>(i * 31);
+    const auto ordinaryPng = Decoder::Png::Encode(rgbScreenshot, 2, 2, 3);
+    const auto ordinaryHeader = Decoder::Png::ParseHeader(ordinaryPng);
+    Require(ordinaryHeader.has_value() && !ordinaryHeader->colorInformation.has_value());
+
+    const auto pqPng = Decoder::Png::Encode(rgbScreenshot, 2, 2, 3, {8, Decoder::Png::FILTER_ALL, 8, false, true});
+    const auto pqHeader = Decoder::Png::ParseHeader(pqPng);
+    Require(pqHeader.has_value() && pqHeader->colorInformation.has_value());
+    Require(pqHeader->colorInformation->primaries == 9 && pqHeader->colorInformation->transfer == 16 &&
+            pqHeader->colorInformation->matrix == 0 && pqHeader->colorInformation->fullRange);
+
+    const std::uint8_t grayScreenshot[]{0, 64, 128, 255};
+    const std::uint8_t transparentGray[]{0, 0};
+    const std::uint8_t colorInformation[]{9, 16, 0, 1};
+    auto transparencyThenColor = Decoder::Png::Encode(grayScreenshot, 2, 2, 1);
+    transparencyThenColor = InsertChunkBeforeIdat(std::move(transparencyThenColor), "tRNS", transparentGray);
+    transparencyThenColor = InsertChunkBeforeIdat(std::move(transparencyThenColor), "cICP", colorInformation);
+    const auto transparencyThenColorHeader = Decoder::Png::ParseHeader(transparencyThenColor);
+    Require(transparencyThenColorHeader.has_value() && transparencyThenColorHeader->hasTransparency);
+    Require(transparencyThenColorHeader->colorInformation.has_value());
+    Require(transparencyThenColorHeader->colorInformation->primaries == 9 &&
+            transparencyThenColorHeader->colorInformation->transfer == 16 &&
+            transparencyThenColorHeader->colorInformation->matrix == 0 &&
+            transparencyThenColorHeader->colorInformation->fullRange);
 
     return 0;
 }
