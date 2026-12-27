@@ -1073,6 +1073,11 @@ void prepareInterface(const RecompileRequest& request, IrProgram& program) {
     }
 }
 
+bool incoherentReadOnlyLoads() {
+    static const bool enabled = std::getenv("APS5_INCOHERENT_READ_ONLY_LOADS") != nullptr;
+    return enabled;
+}
+
 CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program) {
     const auto inputInfo = RequestInputInfo(request);
     constexpr BindingAllocator bindingAllocator;
@@ -1284,6 +1289,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
         }
     }
 
+    if (incoherentReadOnlyLoads()) result.spirv = UseIncoherentReadOnlyLoads(result.spirv.Words());
     const bool embedded = !result.vertexInputs.empty() && inputInfo.vertex != nullptr && inputInfo.vertex->fetchEmbedded;
     if (embedded) PrepareVertexInputSpecialization(result);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
@@ -1455,6 +1461,7 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
         cursor += count;
     }
     materialized = SpecializeFragmentOutputs(SpecializeSpirv(materialized), constants, specializedIds);
+    if (incoherentReadOnlyLoads()) materialized = UseIncoherentReadOnlyLoads(materialized);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
     materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, true, retained.empty(), true);
 #endif
@@ -1858,7 +1865,7 @@ std::string SpecializationConstantName(std::uint32_t id) {
         {StorePages, "store-pages", true}, {DepthRemapBase, "depth-remap", false}, {WorkgroupOffsetBase, "workgroup-offset", false}, {AtomicLockTableBase, "atomic-lock-table", false}, {HeapCountBase, "heap-count", false},
         {MipCountBase, "mip-count", false}, {StoreQuantizeBase, "store-quantize", false}, {DescriptorIndexBase, "descriptor-index", false}, {CompareBase, "compare", false},
         {UnnormalizedBaseLevelBase, "unnormalized-base-level", false}, {MinLodBase, "min-lod", false}, {GatherLodBase, "gather-lod", false}, {GatherImageMinLodBase, "gather-image-min-lod", false},
-        {FmaskFormatBase, "fmask-format", false}, {VolumeGatherBase, "volume-gather", false}, {GatherImageShapeBase, "gather-image-shape", false}, {StorageReadBase, "storage-read", false}, {GatherBorderBase, "gather-border", false},
+        {FmaskFormatBase, "fmask-format", false}, {VolumeGatherBase, "volume-gather", false}, {GatherImageShapeBase, "gather-image-shape", false}, {StorageReadBase, "storage-read", false}, {ScaleUnnormalizedBase, "scale-unnormalized", false}, {VolumeFilterBase, "volume-filter", false}, {GatherBorderBase, "gather-border", false},
         {FoldOffsetBase, "fold-offset", false}, {MirrorUnnormalizedBase, "mirror-unnormalized", false}, {SamplerLodBiasBase, "sampler-lod-bias", false}, {GatherLodBiasBase, "gather-lod-bias", false},
         {HalfBorderUnnormalizedBase, "half-border-unnormalized", false}, {PackedStoreSwizzleModeBase, "packed-store-swizzle-mode", false}, {ImageComponentBase, "image-component", false}, {NormalizedImageBase, "normalized-image", false}, {D16TowardZeroBase, "d16-toward-zero", false},
         {CompareReferenceFormatBase, "compare-reference-format", false}};

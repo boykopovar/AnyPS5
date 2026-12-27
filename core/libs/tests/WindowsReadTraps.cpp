@@ -334,6 +334,9 @@ void CheckRearm() {
     Require(!held, "a trap that could not be closed again was still held");
 }
 
+std::atomic<unsigned> storeNotices{0};
+std::atomic<std::uintptr_t> noticedPage{0};
+
 void CheckNotices() {
     constexpr auto Limit = std::chrono::seconds(5);
     GuestWriteWatchSetReadTrapBypass_nid_postfix(+[] { return bypassing; });
@@ -341,6 +344,19 @@ void CheckNotices() {
     Region region(Block);
     const auto arm = [&] { return GuestArena::GuestArenaArmWriteNotices_nid_no_patch(region.Address(), Block); };
     const auto armed = [&] { return GuestArena::GuestArenaWriteNoticesArmed_nid_no_patch(region.Address(), Block); };
+    GuestArena::GuestArenaSetWriteSink_nid_no_patch(+[](std::uintptr_t begin, std::uintptr_t end) noexcept {
+        if (noticedPage.load(std::memory_order_acquire) >= begin && noticedPage.load(std::memory_order_acquire) < end) storeNotices.fetch_add(1, std::memory_order_acq_rel);
+    });
+    noticedPage.store(region.Address(), std::memory_order_release);
+    std::uint8_t value = 0x20;
+    const auto noticesOfStore = [&] {
+        Require(arm(), "a block was not armed for write notices after its trap was released");
+        const auto before = storeNotices.load(std::memory_order_acquire);
+        ++value;
+        static_cast<volatile std::uint8_t*>(region.base)[7] = value;
+        Require(static_cast<volatile std::uint8_t*>(region.base)[7] == value, "a store into an armed block did not land");
+        return storeNotices.load(std::memory_order_acquire) - before;
+    };
     Require(arm() && armed() && Protection(region.base) == PAGE_READONLY, "a private block was not armed for write notices");
     Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), Page), "an armed page was not trapped");
     Require(!armed() && !arm(), "a block with a trapped page is armed for write notices");
@@ -352,26 +368,34 @@ void CheckNotices() {
     Require(arm() && armed(), "a block whose trapped page is open was not armed for write notices");
     GuestWriteWatchRearmReadTraps_nid_postfix();
     Require(Protection(region.base) == PAGE_NOACCESS, "an opened trap over an armed block was not closed again");
-    Require(!armed(), "closing a trap again left its block armed for write notices");
+    const bool leftArmed = armed();
     GuestWriteWatchReleaseReads_nid_postfix(region.Address(), Page);
+    Require(noticesOfStore() == 1u, "a store after a trap that was closed again and released did not give exactly one notice");
+    Require(!leftArmed, "closing a trap again left its block armed for write notices");
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), Page), "a page was not trapped again after its store");
+    GuestWriteWatchReleaseReads_nid_postfix(region.Address(), Page);
+    Require(noticesOfStore() == 1u, "a store after a released trap did not give exactly one notice");
 
-    std::atomic<bool> done{false};
-    std::thread armer([&] {
-        while (!done.load(std::memory_order_acquire)) static_cast<void>(arm());
+    std::jthread armer([&](std::stop_token stop) {
+        while (!stop.stop_requested()) static_cast<void>(arm());
     });
     unsigned kept = 0;
+    unsigned missed = 0;
     unsigned trapped = 0;
     const auto deadline = std::chrono::steady_clock::now() + Limit;
-    while (kept == 0 && trapped < 200000 && std::chrono::steady_clock::now() < deadline) {
+    while (kept == 0 && missed == 0 && trapped < 200000 && std::chrono::steady_clock::now() < deadline) {
         if (!GuestWriteWatchTrapReads_nid_postfix(region.Address(), Page)) continue;
         ++trapped;
         if (armed() || Protection(region.base) != PAGE_NOACCESS) ++kept;
         GuestWriteWatchReleaseReads_nid_postfix(region.Address(), Page);
+        if (noticesOfStore() == 0u) ++missed;
     }
-    done.store(true, std::memory_order_release);
+    armer.request_stop();
     armer.join();
+    GuestArena::GuestArenaSetWriteSink_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
     Require(trapped != 0, "no page was trapped while its block was being armed");
+    Require(missed == 0, "a store after a trap raced with arming gave no notice");
     Require(kept == 0, "a block was armed for write notices between opening it and trapping its page");
 }
 
