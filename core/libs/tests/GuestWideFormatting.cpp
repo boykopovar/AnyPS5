@@ -675,6 +675,30 @@ static void CheckNullBuffer() {
     Require(returns(FormatList(vswprintf_nid_postfix, buffer, 3, u"abc"), -1, 77) && buffer == std::u16string(u"ab"), "vswprintf truncation keeps errno");
 }
 
+static void CheckLargeFields() {
+    char16_t buffer[8] = {};
+    int count = 0;
+    errno = 77;
+    for (const char16_t* format : {u"%5000000d%n", u"%-5000000d%n", u"%05000000d%n", u"%.5000000d%n"}) {
+        Require(swprintf_nid_postfix(buffer, 8, format, 7, &count) == -1 && errno == 77 && count == 5000000, "swprintf large field in a short buffer");
+        for (const std::size_t size : {0u, 1u}) {
+            count = 0;
+            Require(swprintf_nid_postfix(nullptr, size, format, 7, &count) == -1 && errno == 77 && count == 5000000, "swprintf large field without room");
+        }
+        Require(swprintf_nid_postfix(nullptr, 8, format, 7, &count) == -1 && errno == 22, "swprintf large field through a null buffer");
+        errno = 77;
+    }
+    std::u16string text(5002, u'x');
+    const auto writes = [&text](const char16_t* format, const std::u16string& expected) {
+        return swprintf_nid_postfix(text.data(), text.size(), format, -7) == static_cast<int>(expected.size()) && text.c_str() == expected;
+    };
+    Require(writes(u"%5000d", std::u16string(4998, u' ') + u"-7"), "swprintf large width");
+    Require(writes(u"%-5000d", u"-7" + std::u16string(4998, u' ')), "swprintf large left aligned width");
+    Require(writes(u"%05000d", u"-" + std::u16string(4998, u'0') + u"7"), "swprintf large zero padded width");
+    Require(writes(u"%.5000d", u"-" + std::u16string(4999, u'0') + u"7"), "swprintf large precision");
+    Require(writes(u"%#5000x", std::u16string(4990, u' ') + u"0xfffffff9"), "swprintf large hexadecimal width");
+}
+
 static void CheckUnwritableBuffer() {
     auto* unmapped = reinterpret_cast<char16_t*>(std::uintptr_t{0x10});
     errno = 0;
@@ -725,6 +749,7 @@ int main() {
     CheckCount();
     CheckSwprintf();
     CheckNullBuffer();
+    CheckLargeFields();
     CheckUnwritableBuffer();
     CheckFloat();
     CheckSecureWideBoundary();

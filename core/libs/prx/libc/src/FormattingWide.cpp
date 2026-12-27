@@ -90,11 +90,9 @@ std::string ToUtf8(const std::u16string& text) {
 }
 
 template<class TValue> void AppendNumber(std::u16string& out, const std::string& spec, TValue value) {
-    const int size = std::snprintf(nullptr, 0, spec.c_str(), value);
-    if (size < 0) throw std::runtime_error("Formatting conversion failed");
-    std::string text(static_cast<std::size_t>(size) + 1, '\0');
-    std::snprintf(&text[0], text.size(), spec.c_str(), value);
-    out.append(text.begin(), text.begin() + size);
+    std::string text;
+    LibcDetail::FormatOutput(nullptr, 0, &text).Value(spec, value);
+    out.append(text.begin(), text.end());
 }
 
 int AppendDecimalDigit(int value, char16_t digit) {
