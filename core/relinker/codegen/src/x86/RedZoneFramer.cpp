@@ -1750,7 +1750,10 @@ void frameSegment(
                     }
                     continue;
                 }
-                if (const auto moved = registerMove(j, true); !count && moved && indices.contains(moved->first)) indices.insert(moved->second);
+                if (const auto moved = registerMove(j, true); !count && moved && indices.contains(moved->first)) {
+                    indices.erase(moved->first);
+                    indices.insert(moved->second);
+                }
                 if (!table && wide && mod == 0 && (info.ModRmByte & 7) == 5 && legacyOneByte(code, insn, 0x8d) && regRegister(info) == *base) {
                     if (targetInside(insn.Offset + insn.Length - 1, body[k].Offset + 1)) return std::nullopt;
                     std::int32_t displacement = 0;
