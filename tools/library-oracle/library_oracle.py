@@ -272,7 +272,6 @@ def main(argv=None):
     parser.add_argument("--skip-offline", action="store_true", help=f"exit with {SKIPPED} when the measurements are not cached and cannot be downloaded")
     parser.add_argument("--write-known", action="store_true", help="record every current finding in the known file, keeping existing reasons")
     args = parser.parse_args(argv)
-    reject_duplicate_families(args.families, parser)
     unknown = sorted(set(args.families) - set(FAMILIES))
     if unknown:
         parser.error(f"unknown families: {', '.join(unknown)}")
@@ -281,6 +280,7 @@ def main(argv=None):
     binary = args.replay or default_replay(args.build)
     if not binary.is_file():
         raise SystemExit(f"no library_oracle_replay at {binary}; build it with: cmake --build {args.build} --target library_oracle_replay")
+    reject_duplicate_families(args.families, parser)
     known = load_known(args.known)
     skip = {case for case, (kind, *_) in known.items() if kind == "skip"}
     cache = cache_directory(os.environ)
