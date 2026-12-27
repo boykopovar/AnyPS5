@@ -1,0 +1,5 @@
+# libc
+
+## change [std::__sce_v2 _Locimp facet references]
+
+- [std::__sce_v2 _Locimp facet references](../../../core/libs/prx/libc/src/LocaleSupport.cpp) (libc) - measured from the `libc.prx` bundled with PPSA03671 (J03848509). `_Locimp_ctor` (`XBQPgR5196I`), `_Locimp_dtor` (`L2pyahLSGFk`), `_New_Locimp(const&)` and `_Locimp_Addfac` lock a host recursive mutex of their own instead of the console's single locale `_Lockit`. A null object or facet calls `GuestFault_nid_no_patch`, since the console dereferences it, and a facet count whose vector size overflows throws `bad_alloc` instead of wrapping. The classic `_Locimp` here has a one-slot static vector, so copies of it start without the console's classic facets, and `_Locimp_Addfac` moves a vector shared with it into a heap one instead of passing it to `realloc`. A versioned copy of a locale built by the unversioned calls retains facets those calls never retained, so its last release can delete a facet the unversioned locale still points at.

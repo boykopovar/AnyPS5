@@ -1,6 +1,7 @@
 #include "prx/libSceAudioPropagation/include/Api.hpp"
 #include <cerrno>
 #include "prx/libSceAudioPropagation/AudioPropagation.hpp"
+#include "prx/libSceAudioPropagation/RenderDsp.hpp"
 
 #include <array>
 #include <cmath>
@@ -34,6 +35,52 @@ void Require(bool condition, const char* message) {
     if (!condition) {
         std::fprintf(stderr, "AudioPropagation: %s\n", message);
         std::abort();
+    }
+}
+
+void TestSignedPcmConversionVectorTails() {
+    constexpr std::array<std::size_t, 8> counts{0, 1, 7, 8, 9, 15, 16, 17};
+    constexpr std::int16_t inputGuard = 12345;
+    constexpr float outputGuard = 12345.0f;
+    for (const std::size_t count : counts) {
+        std::array<std::int16_t, 19> input{};
+        input.front() = inputGuard;
+        input.back() = inputGuard;
+        for (std::size_t index = 0; index < count; ++index) {
+            constexpr std::array<std::int16_t, 3> samples{32767, -32768, 0};
+            input[index + 1] = samples[index % samples.size()];
+        }
+
+        std::array<float, 19> expected{};
+        std::array<float, 19> actual{};
+        expected.fill(outputGuard);
+        actual.fill(outputGuard);
+        AudioPropagation::Dsp::convertS16ToF32Scalar(input.data() + 1, expected.data() + 1, count);
+        AudioPropagation::Dsp::convertS16ToF32(input.data() + 1, actual.data() + 1, count);
+        Require(expected.front() == outputGuard && expected.back() == outputGuard, "scalar PCM conversion output guards");
+        Require(actual.front() == outputGuard && actual.back() == outputGuard, "dispatched PCM conversion output guards");
+        Require(input.front() == inputGuard && input.back() == inputGuard, "PCM conversion input guards");
+        for (std::size_t index = 0; index < count; ++index) {
+            Require(actual[index + 1] == expected[index + 1], "dispatched PCM conversion matches scalar");
+        }
+        if (count != 0) {
+            Require(actual[1] == 1.0f, "positive full-scale PCM maps to one");
+        }
+        if (count > 1) {
+            Require(actual[2] < -1.0f, "negative full-scale PCM remains below minus one");
+        }
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (AudioPropagation::Dsp::cpuSupportsAvx2()) {
+            std::array<float, 19> vector{};
+            vector.fill(outputGuard);
+            AudioPropagation::Dsp::convertS16ToF32Avx2(input.data() + 1, vector.data() + 1, count);
+            Require(vector.front() == outputGuard && vector.back() == outputGuard, "AVX2 PCM conversion output guards");
+            for (std::size_t index = 0; index < count; ++index) {
+                Require(vector[index + 1] == expected[index + 1], "AVX2 PCM conversion matches scalar");
+            }
+        }
+#endif
     }
 }
 
@@ -1361,6 +1408,7 @@ void TestMeasuredRenderExpanded() {
 }
 
 int main() {
+    TestSignedPcmConversionVectorTails();
     const AudioPropagation::SystemOptions options{{AudioPropagation::SystemOptionsId, AudioPropagation::SystemOptionsSize}, 2, 2, 6, 1, 256, 343.0f, 343.0f, 0, {}};
 
     auto memory = Memory();

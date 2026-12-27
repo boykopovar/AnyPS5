@@ -195,8 +195,8 @@ static_assert(offsetof(X509Extension, object) == 0);
 static_assert(offsetof(X509Extension, critical) == 8);
 static_assert(offsetof(X509Extension, value) == 16);
 
-int writeFormatted(LibreSsl::Bio* bio, const char* data, int length) {
-    return LibreSslBioWrite_nid_no_patch(bio, data, length);
+void writeFormatted(LibreSsl::Bio* bio, const char* data, int length) {
+    LibreSslBioWrite_nid_no_patch(bio, data, length);
 }
 
 } // namespace
@@ -224,20 +224,19 @@ int APS5_VABI BIO_printf_nid_postfix(LibreSsl::Bio* bio, const char* format, ...
 #else
     va_end(arguments);
 #endif
-    int result = -1;
     if (length >= 0 && static_cast<std::size_t>(length) < small.size()) {
-        result = writeFormatted(bio, small.data(), length);
+        writeFormatted(bio, small.data(), length);
     } else if (length >= 0) {
         std::vector<char> large(static_cast<std::size_t>(length) + 1);
         vsnprintf_nid_postfix(large.data(), large.size(), format, reinterpret_cast<VaList*>(again));
-        result = writeFormatted(bio, large.data(), length);
+        writeFormatted(bio, large.data(), length);
     }
 #ifdef _WIN32
     __builtin_sysv_va_end(again);
 #else
     va_end(again);
 #endif
-    return result;
+    return length < 0 ? -1 : length;
 }
 
 int APS5_VABI BIO_write_nid_postfix(LibreSsl::Bio* bio, const void* source, int size) {
