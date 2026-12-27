@@ -17,6 +17,13 @@ from pathlib import Path
 from run_report_summary import triage_record, unique_json_object
 
 
+class InputFailure(ValueError):
+    def __init__(self, role, reason, run=None):
+        super().__init__(reason)
+        self.role = role
+        self.run = run
+
+
 def read_capture(path):
     with path.open("rb") as stream:
         source = gzip.GzipFile(fileobj=stream) if stream.peek(2)[:2] == b"\x1f\x8b" else stream
@@ -59,9 +66,13 @@ def investigation_recipe(recipe, run, commit):
 
 
 def observation(paths):
-    raw = read_capture(paths[0])
-    report = document(raw)
-    run, identity, record = triage_record(report)
+    try:
+        raw = read_capture(paths[0])
+        report = document(raw)
+        run, identity, record = triage_record(report)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, EOFError,
+            OverflowError, UnicodeError, zlib.error):
+        raise InputFailure("report", "invalid or unreadable report") from None
     title, version, commit, _, modified = identity
     outcome, coverage, recovered, incomplete, functions = record
     system = report["system"]
@@ -74,16 +85,26 @@ def observation(paths):
                   recording="no-recipe")
     private = {"system": system}
     if len(paths) > 1:
-        recipe = document(read_capture(paths[1]))
-        controls = investigation_recipe(recipe, run, commit)
+        try:
+            recipe = document(read_capture(paths[1]))
+            controls = investigation_recipe(recipe, run, commit)
+        except ValueError as error:
+            reason = "recipe mismatch" if str(error) == "unsupported recipe or mismatched run/build" else "invalid recipe"
+            raise InputFailure("recipe", reason) from None
+        except (OSError, TypeError, KeyError, AttributeError, RecursionError, EOFError,
+                OverflowError, UnicodeError, zlib.error):
+            raise InputFailure("recipe", "invalid or unreadable recipe") from None
         private.update({key: recipe[key] for key in ("argv", "configFiles", "environment", "input")})
         public["recording"] = "missing" if controls["recording"] else "not-recorded"
         if len(paths) == 3:
             if not controls["recording"]:
-                raise ValueError("recipe did not record pad input")
-            pad = read_capture(paths[2])
+                raise InputFailure("recipe", "recording not declared")
+            try:
+                pad = read_capture(paths[2])
+            except (OSError, ValueError, TypeError, RecursionError, EOFError, OverflowError, UnicodeError, zlib.error):
+                raise InputFailure("recording", "invalid or unreadable recording") from None
             if not pad:
-                raise ValueError("empty recording")
+                raise InputFailure("recording", "empty recording")
             public["pad_sha256"] = hashlib.sha256(pad).hexdigest()
             public["recording"] = "supplied"
         if controls["recordingTruncated"]:
@@ -123,12 +144,15 @@ def report_matrix(inputs, baseline=None):
     input_results = {}
     for index, paths in enumerate(inputs, 1):
         if not 1 <= len(paths) <= 3:
-            raise ValueError("use REPORT [RECIPE [PAD]]")
-        run, row, context, functions = observation(paths)
+            raise InputFailure("inputs", "expected report, optional recipe and optional recording", index)
+        try:
+            run, row, context, functions = observation(paths)
+        except InputFailure as error:
+            raise InputFailure(error.role, str(error), index) from None
         input_results[index] = (run, row, context)
         if run in seen:
             if seen[run] != (row, context):
-                raise ValueError("different evidence supplied for the same run")
+                raise InputFailure("report", "conflicting evidence for the same run", index)
             continue
         seen[run] = row, context
         results.append(dict(row, input=index))
@@ -218,9 +242,11 @@ def main():
         parser.error("maximum 32 runs")
     try:
         output = report_matrix(args.run, args.baseline)
+    except InputFailure as error:
+        parser.exit(2, f"{parser.prog}: error: run {error.run} {error.role}: {error}\n")
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, EOFError,
-            OverflowError, zlib.error, subprocess.SubprocessError):
-        parser.error("invalid, mismatched or unreadable inputs, or no comparable local revision range")
+            OverflowError, UnicodeError, zlib.error, subprocess.SubprocessError):
+        parser.exit(2, f"{parser.prog}: error: invalid investigation input\n")
     status = 0
     if args.plan:
         try:
@@ -231,6 +257,7 @@ def main():
         except (OSError, TypeError, KeyError, AttributeError, RecursionError, EOFError,
                 OverflowError, subprocess.SubprocessError):
             output["plan"] = dict(available=False, reason="local revision range unavailable")
+            print(f"{parser.prog}: error: runs 1 and 2 Git range: unavailable or invalid", file=sys.stderr)
             status = 2
     write_stdout(json.dumps(output, indent=2) + "\n")
     return status
