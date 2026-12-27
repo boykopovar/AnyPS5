@@ -50,6 +50,10 @@ IMAGE_SYM_CLASS_STATIC = 3
 PROCESS_THREAD_ADDRESS_LIMIT = 40
 
 
+def split_frame_offset(frame):
+    return frame.rpartition("+0x")
+
+
 class PeModule:
     def __init__(self, path):
         data = Path(path).read_bytes()
@@ -288,7 +292,7 @@ class Symbolizer:
         return module
 
     def resolve_frame(self, frame):
-        name, separator, offset = frame.partition("+0x")
+        name, separator, offset = split_frame_offset(frame)
         if not separator:
             return None
         module = self.module(name)
@@ -460,7 +464,7 @@ def validate_window(later, earlier):
     for samples in (earlier, later):
         for frames in samples.stacks:
             for frame in frames.split(";"):
-                name, separator, _ = frame.partition("+0x")
+                name, separator, _ = split_frame_offset(frame)
                 if separator:
                     modules.add(name)
     modules.discard("?")
@@ -690,7 +694,7 @@ def symbolize(parser, args):
         referenced_modules.update(name.lower() for name, _ in samples.inclusive)
         for frames in samples.stacks:
             for frame in frames.split(";"):
-                name, separator, _ = frame.partition("+0x")
+                name, separator, _ = split_frame_offset(frame)
                 if separator:
                     referenced_modules.add(name.lower())
         module_output_alias = False
