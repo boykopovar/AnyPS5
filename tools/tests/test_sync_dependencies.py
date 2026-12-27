@@ -77,6 +77,28 @@ class DependencyTests(unittest.TestCase):
         self.assertEqual((empty["path_work_us"], empty["path_elapsed_us"], empty["path_gap_us"]),
                          (0, 0, 0))
 
+    def test_dot_shows_deduplicated_external_wait_nodes(self):
+        token = 'fence "quoted"'
+        rows = [
+            dict(name="first", lane="cpu", start_us=0, end_us=2,
+                 waits=[token, token]),
+            dict(name="second", lane="gpu", start_us=3, end_us=7,
+                 waits=[token]),
+        ]
+        graph = subject.linked_operations(rows)
+        before = (graph["critical_path"], graph["path_work_us"])
+        self.assertEqual(before, ([1], 4))
+
+        rendered = subject.dot(dict(synchronization=graph, batches=[], snapshot=[]))
+
+        self.assertEqual(rendered.count("ext0 ["), 1)
+        self.assertNotIn("ext1 [", rendered)
+        self.assertIn('ext0 [label="external fence \\\"quoted\\\"",shape=box,style=dashed];', rendered)
+        self.assertIn("ext0 -> op0 [style=dashed];", rendered)
+        self.assertIn("ext0 -> op1 [style=dashed];", rendered)
+        self.assertEqual(rendered.count("style=dashed"), 3)
+        self.assertEqual((graph["critical_path"], graph["path_work_us"]), before)
+
     def test_wait_ordering_compares_mixed_timestamps_before_subtraction(self):
         time = 2 ** 53
         producer = dict(name="producer", lane="cpu", start_us=time - 2,
