@@ -174,6 +174,9 @@ void stateDecodeMessageFreeTests() {
     packed.context[0x1b3] = 2;
     packed.context[0x1b4] = 2;
     noExtra("10_11_11 unorm", packed);
+    auto alphaPacked = packed;
+    alphaPacked.context[0x31c] = (packed.context.at(0x31c) & ~0x7cu) | (8u << 2u);
+    noExtra("10_10_10_2 unorm", alphaPacked);
     for (std::uint32_t i = 0; i < 4; ++i) packed.context[0x105 + i] = 0;
     packed.context[0x1e0] = 0x40050504u;
     noExtra("blended 10_11_11 unorm", packed);
