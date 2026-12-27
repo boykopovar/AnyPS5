@@ -133,8 +133,18 @@ int main(int argc, char** argv) {
     ClearVariable("APS5_NO_WORKERS_ON_GRAPHICS_QUEUE_SIBLING");
     ClearVariable("APS5_WORKER_AFFINITY_MASK");
     SetVariable("APS5_NO_WORKER_AFFINITY", "1");
-    const bool graphicsFirst = argc > 1 && std::strcmp(argv[1], "--graphics-first") == 0;
-    const char* requested = argc > 1 && !graphicsFirst ? argv[1] : nullptr;
+    bool graphicsFirst = false;
+    bool noWorkersOnCommitter = false;
+    bool noGraphicsSibling = false;
+    const char* requested = nullptr;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--graphics-first") == 0) graphicsFirst = true;
+        else if (std::strcmp(argv[i], "--no-workers-on-committer") == 0) noWorkersOnCommitter = true;
+        else if (std::strcmp(argv[i], "--no-graphics-sibling") == 0) noGraphicsSibling = true;
+        else if (requested == nullptr) requested = argv[i];
+    }
+    if (noWorkersOnCommitter) SetVariable("APS5_NO_WORKERS_ON_COMMITTER_CORE", "1");
+    if (noGraphicsSibling) SetVariable("APS5_NO_WORKERS_ON_GRAPHICS_QUEUE_SIBLING", "1");
     if (requested != nullptr) SetVariable("APS5_COMMITTER_CPU", requested);
     else ClearVariable("APS5_COMMITTER_CPU");
     const auto sets = Sets();
@@ -170,12 +180,17 @@ int main(int argc, char** argv) {
         reserved.get_future().wait();
     };
     std::vector<int> finisher;
+    std::promise<void> finisherDone;
+    std::promise<void> finisherRelease;
+    std::thread finisherThread;
     const auto reserveFinisher = [&] {
-        std::thread finisherThread([&] {
+        finisherThread = std::thread([&] {
             AgcDriver::DriverDetail::ReserveFinisherCore();
             finisher = ReservedThreadSelection();
+            finisherDone.set_value();
+            finisherRelease.get_future().wait();
         });
-        finisherThread.join();
+        finisherDone.get_future().wait();
     };
     std::vector<int> graphics;
     std::vector<int> graphicsFinal;
@@ -214,6 +229,8 @@ int main(int argc, char** argv) {
     thread.join();
     graphicsRelease.set_value();
     graphicsThread.join();
+    finisherRelease.set_value();
+    finisherThread.join();
     workerRelease.set_value();
     workerThread.join();
 #ifdef _WIN32
@@ -253,10 +270,14 @@ int main(int argc, char** argv) {
         Require(second.has_value() && finisherCore->group == second->chosen.group && finisherCore->core == second->chosen.core, "the finisher did not reserve the next unparked core");
         Require(!onCoreOf(finisher, *committerCore), "the finisher selected the committer's physical core");
         Require(!onCoreOf(afterFinisher, *finisherCore), "another thread of the process kept a processor of the finisher's core");
-        const bool pipelineCache = !CpuTopology::PipelineCacheSet(sets, {*committerCore, *finisherCore}, std::nullopt).empty();
-        const bool committerShared = !pipelineCache && std::getenv("APS5_NO_WORKERS_ON_COMMITTER_CORE") == nullptr;
-        if (committerShared) Require(Contains(worker, chosen), "a queue worker may not run on the draw committer's reserved core");
-        else Require(!Contains(worker, chosen), "APS5_NO_WORKERS_ON_COMMITTER_CORE left a queue worker on the draw committer's core");
+        bool singleCache = !sets.empty();
+        for (const auto& set : sets) singleCache = singleCache && set.group == committerCore->group && set.lastLevelCache == committerCore->lastLevelCache;
+        const bool committerShared = singleCache && !noWorkersOnCommitter;
+        Require(!Contains(worker, chosen), "a queue worker may run on the draw committer's single selected processor");
+        if (committerShared) {
+            const auto sibling = std::ranges::find_if(sets, [&](const auto& set) { return set.group == committerCore->group && set.core == committerCore->core && set.id != committerCore->id; });
+            if (sibling != sets.end()) Require(Contains(worker, static_cast<int>(sibling->id)), "a queue worker may not run on the draw committer's sibling processor");
+        }
         const auto third = CpuTopology::ChooseReservedCore(Sets(), {*committerCore, *finisherCore}, std::nullopt);
         if (third.has_value() || !graphics.empty()) {
             const auto graphicsOwn = std::ranges::find_if(graphics, [&](int id) { return !Contains(afterGraphics, id); });
@@ -269,13 +290,17 @@ int main(int argc, char** argv) {
             Require(!onCoreOf(graphicsFinal, *committerCore), "the graphics queue worker kept the committer's physical core");
             Require(!onCoreOf(graphicsFinal, *finisherCore), "the graphics queue worker kept the finisher's physical core");
             Require(!onCoreOf(afterGraphics, *graphicsCore), "another thread of the process kept a processor of the graphics queue worker's core");
-            const bool siblingOpen = std::getenv("APS5_NO_WORKERS_ON_GRAPHICS_QUEUE_SIBLING") == nullptr;
-            const bool pipelineCacheSibling = !CpuTopology::PipelineCacheSet(sets, {*committerCore, *finisherCore, *graphicsCore}, std::nullopt).empty();
+            const bool siblingOpen = !noGraphicsSibling;
+            const bool pipelineCacheSibling = false;
             for (const auto& set : sets) {
                 if (set.group != graphicsCore->group || set.core != graphicsCore->core || set.id == graphicsCore->id) continue;
                 if (pipelineCacheSibling) continue;
                 if (siblingOpen) Require(Contains(worker, static_cast<int>(set.id)), "a queue worker may not run on the graphics queue worker's sibling processor");
                 else Require(!Contains(worker, static_cast<int>(set.id)), "APS5_NO_WORKERS_ON_GRAPHICS_QUEUE_SIBLING left a queue worker on the graphics queue worker's sibling processor");
+            }
+            if (graphicsFirst) {
+                Require(Contains(afterGraphics, chosen), "the graphics queue worker reservation moved another thread off the committer's future core");
+                if (second.has_value()) Require(Contains(afterGraphics, static_cast<int>(second->chosen.id)), "the graphics queue worker reservation moved another thread off the finisher's future core");
             }
         }
 #else
@@ -285,10 +310,20 @@ int main(int argc, char** argv) {
         Require(Contains(finisher, finisherChosen) && !Contains(finisher, chosen), "the finisher is not allowed its own reserved processor alone among the reserved ones");
         Require(!Contains(committerAfterFinisher, finisherChosen), "the committer kept the processor the finisher reserved after it");
         Require(Contains(committerAfterFinisher, chosen), "the finisher reservation took the committer off its reserved processor");
-        const bool pipelineCache = !CpuTopology::PipelineCacheSet(sets, {expected->chosen, second->chosen}).empty();
-        const bool committerShared = !pipelineCache && std::getenv("APS5_NO_WORKERS_ON_COMMITTER_CORE") == nullptr;
-        if (committerShared) Require(Contains(worker, chosen), "a queue worker may not run on the draw committer's reserved core");
-        else Require(!Contains(worker, chosen), "APS5_NO_WORKERS_ON_COMMITTER_CORE left a queue worker on the draw committer's core");
+        bool singleCache = !sets.empty();
+        for (const auto& set : sets) singleCache = singleCache && set.group == expected->chosen.group && set.lastLevelCache == expected->chosen.lastLevelCache;
+        const bool committerShared = singleCache && !noWorkersOnCommitter;
+        if (committerShared && requested == nullptr) {
+            Require(Contains(worker, chosen), "a queue worker may not run on the draw committer's reserved core");
+        } else {
+            Require(!Contains(worker, chosen), "a queue worker may run on the draw committer's reserved core when it should not");
+        }
+        if (committerShared && requested != nullptr) {
+            for (const auto& set : sets) {
+                if (set.group == expected->chosen.group && set.core == expected->chosen.core && set.id != expected->chosen.id)
+                    Require(Contains(worker, static_cast<int>(set.id)), "a queue worker may not run on the draw committer's sibling processor");
+            }
+        }
         const auto third = CpuTopology::ChooseReservedCore(sets, {expected->chosen, second->chosen}, std::nullopt);
         if (third.has_value()) {
             const int graphicsChosen = static_cast<int>(third->chosen.id);
@@ -296,13 +331,17 @@ int main(int argc, char** argv) {
             Require(Contains(graphics, graphicsChosen), "the graphics queue worker was not allowed its reserved processor");
             Require(Contains(graphicsFinal, graphicsChosen) && !Contains(graphicsFinal, chosen) && !Contains(graphicsFinal, finisherChosen), "a later reservation left the graphics queue worker without its own reserved processor alone");
             Require(!Contains(worker, graphicsChosen), "a queue worker may run on the processor the graphics queue worker reserved");
-            const bool siblingOpen = std::getenv("APS5_NO_WORKERS_ON_GRAPHICS_QUEUE_SIBLING") == nullptr;
+            const bool siblingOpen = !noGraphicsSibling;
             const bool pipelineCacheSibling = !CpuTopology::PipelineCacheSet(sets, {expected->chosen, second->chosen, third->chosen}).empty();
             for (const auto& set : sets) {
                 if (set.group != third->chosen.group || set.core != third->chosen.core || set.id == third->chosen.id) continue;
                 if (pipelineCacheSibling) continue;
                 if (siblingOpen) Require(Contains(worker, static_cast<int>(set.id)), "a queue worker may not run on the graphics queue worker's sibling processor");
                 else Require(!Contains(worker, static_cast<int>(set.id)), "APS5_NO_WORKERS_ON_GRAPHICS_QUEUE_SIBLING left a queue worker on the graphics queue worker's sibling processor");
+            }
+            if (graphicsFirst) {
+                Require(Contains(afterGraphics, chosen), "the graphics queue worker reservation moved another thread off the committer's future core");
+                Require(Contains(afterGraphics, finisherChosen), "the graphics queue worker reservation moved another thread off the finisher's future core");
             }
             std::printf("graphics queue worker reserved %d, allowed %zu; queue worker allowed %zu\n", graphicsChosen, graphicsFinal.size(), worker.size());
         }
