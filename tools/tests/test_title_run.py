@@ -2402,6 +2402,48 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(compared["PPSA00001"]["fps"], {"before": 30.0, "now": 45.5})
         self.assertEqual(compared["PPSA00001"]["name"], "Game PPSA00001")
 
+    def test_opt_in_fps_distribution_is_separate_by_cache_and_keeps_last_run_fps(self):
+        previous = self.summary(PPSA00001=[{"outcome": "rendering", "cache": "cold", "fps": 20.0},
+                                           {"outcome": "rendering", "cache": "cold", "fps": 40.0},
+                                           {"outcome": "rendering", "cache": "warm", "fps": 30.0}])
+        summary = self.summary(PPSA00001=[{"outcome": "rendering", "cache": "cold", "fps": 10.0},
+                                          {"outcome": "rendering", "cache": "cold", "fps": 30.0},
+                                          {"outcome": "rendering", "cache": "warm", "fps": 40.0},
+                                          {"outcome": "rendering", "cache": "warm", "fps": 50.0}])
+        title = feature("compare_runs")(summary, previous, include_fps_distribution=True)["PPSA00001"]
+        self.assertEqual(title["fps"], {"before": 30.0, "now": 50.0})
+        self.assertEqual(title["fpsDistribution"]["before"]["cold"],
+                         {"count": 2, "median": 30.0, "range": {"min": 20.0, "max": 40.0}})
+        self.assertEqual(title["fpsDistribution"]["now"]["cold"],
+                         {"count": 2, "median": 20.0, "range": {"min": 10.0, "max": 30.0}})
+        self.assertEqual(title["fpsDistribution"]["before"]["warm"]["count"], 1)
+        self.assertEqual(title["fpsDistribution"]["now"]["warm"]["median"], 45.0)
+        lines = feature("render_compare")({"PPSA00001": title})
+        self.assertIn("FPS distribution (cold)", "\n".join(lines))
+        self.assertIn("2 samples; median 30.0; range 20.0 to 40.0", "\n".join(lines))
+        document = json.loads(feature("compare_json")(summary, previous, include_fps_distribution=True))
+        self.assertIn("fpsDistribution", document["titles"]["PPSA00001"])
+        for value in (summary, previous):
+            value.update(build={"commit": "abc123", "dirty": False, "note": ""},
+                         machine={"os": "Windows", "gpu": "", "driver": "", "cpu": ""}, runs=3, seconds=60)
+            value["titles"]["PPSA00001"].update(version="01.000.000", seconds=60)
+            for run in value["titles"]["PPSA00001"]["runs"]:
+                run.setdefault("first_error", "")
+        report = feature("render_markdown")(summary, previous, include_fps_distribution=True)
+        self.assertIn("FPS distribution (warm)", report)
+
+    def test_fps_distribution_is_absent_by_default(self):
+        summary = self.summary(PPSA00001=[{"outcome": "rendering", "cache": "cold", "fps": 30.0}])
+        title = feature("compare_runs")(summary, summary)["PPSA00001"]
+        self.assertNotIn("fpsDistribution", title)
+
+    def test_fps_distribution_flag_requires_compare(self):
+        result = subprocess.run([sys.executable, str(title_run.ROOT / "tools/title_run.py"), "--games",
+                                 str(title_run.ROOT), "--fps-distribution"],
+                                cwd=title_run.ROOT, capture_output=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--fps-distribution needs --compare", result.stderr)
+
     def test_a_run_that_did_not_start_has_no_fps(self):
         previous = self.summary(PPSA00001=[{"outcome": "relink-failed", "fps": 0.0}])
         summary = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 12.0}])
