@@ -239,7 +239,7 @@ int BlendInt(int from, int to, const BlendingContext& context) {
     const double start = from;
     const bool replaces = context.compositeOperation == CompositeOperation::Replace;
     const double difference = replaces ? to - start : static_cast<int>(static_cast<unsigned>(to) - static_cast<unsigned>(from));
-    return static_cast<int>(std::floor((replaces ? start : start + start) + difference * context.progress + 0.5));
+    return NKWebKit::Lengths::ToInt(std::floor((replaces ? start : start + start) + difference * context.progress + 0.5));
 }
 
 IntPoint BlendPoint(const IntPoint& from, const IntPoint& to, const BlendingContext& context) {

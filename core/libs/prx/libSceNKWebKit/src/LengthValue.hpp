@@ -61,6 +61,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <utility>
 
@@ -68,6 +69,10 @@ namespace NKWebKit::Lengths {
 
 using WtfAbi::FastAllocated;
 using WtfAbi::TextStream;
+
+inline int ToInt(double value) {
+    return value > -2147483649.0 && value < 2147483648.0 ? static_cast<int>(value) : std::numeric_limits<int>::min();
+}
 
 enum class CalcExpressionNodeType : std::uint8_t { Undefined, Number, Length, Operation, Negation, Inversion, BlendLength };
 

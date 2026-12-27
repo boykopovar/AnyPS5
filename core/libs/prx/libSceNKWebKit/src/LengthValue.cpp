@@ -112,7 +112,6 @@
 
 #include <cmath>
 #include <iterator>
-#include <limits>
 #include <type_traits>
 #include <unordered_map>
 
@@ -140,11 +139,6 @@ CalculationEntry& FindCalculation(unsigned handle, const char* caller) {
     const auto entry = entries.find(handle);
     if (entry == entries.end()) GuestFault_nid_no_patch(caller);
     return entry->second;
-}
-
-int ToInt(float value) {
-    constexpr float limit = 2147483648.0f;
-    return value >= -limit && value < limit ? static_cast<int>(value) : std::numeric_limits<int>::min();
 }
 
 class CalcExpressionLength final : public CalcExpressionNode {

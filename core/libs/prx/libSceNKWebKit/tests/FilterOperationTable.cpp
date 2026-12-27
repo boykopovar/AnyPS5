@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <new>
 #include <stdexcept>
@@ -107,6 +108,21 @@ static Filter* CreateShadow(int x, int y, int stdDeviation, std::uint64_t color)
     FillFreedMemory();
     Require(_ZN7WebCore25DropShadowFilterOperation6createERKNS_8IntPointEiRKNS_5ColorE(&result, location, stdDeviation, reinterpret_cast<const WebCore::Color&>(color)) == &result);
     return reinterpret_cast<Filter*>(result);
+}
+
+static void TestNumbersBeyondInt() {
+    constexpr int outOfRange = std::numeric_limits<int>::min();
+    Filter* const shadow = CreateShadow(5, -7, 4, InlineColor(0xFF0000FF));
+    for (const double progress : {std::nan(""), 1e300, -1e300, std::numeric_limits<double>::infinity(), 1e9}) {
+        Filter* const blended = Blend(shadow, nullptr, At(progress), false);
+        Filter* const passthrough = Blend(shadow, nullptr, At(progress), true);
+        Require(Read<int>(blended, 16) == outOfRange && Read<int>(blended, 20) == outOfRange && Read<int>(blended, 24) == 0);
+        Require(Read<int>(passthrough, 16) == outOfRange && Read<int>(passthrough, 24) == outOfRange);
+        for (Filter* item : {blended, passthrough}) item->Deref();
+    }
+    Filter* const largest = Blend(shadow, nullptr, At(429496729.4), false);
+    Require(Read<int>(largest, 16) == std::numeric_limits<int>::max() && Read<int>(largest, 24) == 1717986918);
+    for (Filter* item : {shadow, largest}) item->Deref();
 }
 
 static void TestExtendedShadow() {
@@ -438,6 +454,7 @@ static void TestTableFrom9() {
 int main() {
     ProgramSdkVersion::Set(0x08000000);
     TestDropShadow();
+    TestNumbersBeyondInt();
     TestExtendedShadow();
     TestShadowColors();
     TestBlur();
