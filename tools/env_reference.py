@@ -794,13 +794,13 @@ def identifier_reads(code, constants, shadowed, prefixes=PREFIXES):
 
 def reads(roots, prefixes=PREFIXES):
     raw_sources = []
-    for root in roots:
-        for path in source_files(root):
-            try:
-                raw = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as error:
-                raise ValueError(f"cannot read {path.as_posix()}: {error}") from error
-            raw_sources.append((path, raw))
+    paths = dict.fromkeys(path for root in roots for path in source_files(root))
+    for path in paths:
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as error:
+            raise ValueError(f"cannot read {path.as_posix()}: {error}") from error
+        raw_sources.append((path, raw))
     return reads_from_sources(raw_sources, prefixes)
 
 
