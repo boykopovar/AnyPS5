@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libc/include/HostThread.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameDumpIo.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
@@ -2825,6 +2826,10 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     enabled.shaderStorageImageArrayDynamicIndexing = available.shaderStorageImageArrayDynamicIndexing;
     if (enabled.shaderSampledImageArrayDynamicIndexing) state->capabilities.push_back(spv::CapabilitySampledImageArrayDynamicIndexing);
     if (enabled.shaderStorageImageArrayDynamicIndexing) state->capabilities.push_back(spv::CapabilityStorageImageArrayDynamicIndexing);
+    if (ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFields(false)) {
+        enabled.shaderStorageBufferArrayDynamicIndexing = available.shaderStorageBufferArrayDynamicIndexing;
+        if (enabled.shaderStorageBufferArrayDynamicIndexing) state->capabilities.push_back(spv::CapabilityStorageBufferArrayDynamicIndexing);
+    }
     VkPhysicalDeviceDescriptorIndexingFeaturesEXT descriptorIndexingFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT};
     if (hasExtension(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &descriptorIndexingFeatures};
@@ -6058,7 +6063,8 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.srgbDecodeFormats = state->srgbDecodeFormats & ~state->srgbCopyFormats;
     target.storageReadFormats = state->storageReadFormats;
     target.maxImageArrayLayers = limits.maxImageArrayLayers;
-    if (state->bindlessImages || ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true)) {
+    if (state->bindlessImages || ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true) ||
+        ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFields(false)) {
         Graphics::Context tables{};
         tables.physical = state->physical;
         tables.formatProperties = state->InstanceFunction<PFN_vkGetPhysicalDeviceFormatProperties>("vkGetPhysicalDeviceFormatProperties");
@@ -6134,6 +6140,37 @@ std::pair<VkBuffer, std::uint64_t> VulkanDevice::scratchPoolHeader(const ShaderR
     const auto found = state->scratchPools.find(shader.Identity());
     if (found == state->scratchPools.end() || found->second == nullptr) return {VK_NULL_HANDLE, 0};
     return {found->second->buffer->Handle(), found->second->headerBytes};
+}
+
+namespace {
+
+struct DescriptorLimitClamp {
+    std::uint32_t stageStorageBuffers = 0;
+    std::uint32_t stageResources = 0;
+    std::uint32_t setStorageBuffers = 0;
+};
+
+DescriptorLimitClamp& descriptorLimitClamp() {
+    static DescriptorLimitClamp clamp;
+    return clamp;
+}
+
+void clampDescriptorLimits(Graphics::Context& context) {
+    const auto& clamp = descriptorLimitClamp();
+    const auto apply = [](std::uint32_t value, auto&... limits) {
+        if (value == 0u) return;
+        ((limits = std::min<std::uint32_t>(limits, value)), ...);
+    };
+    auto& indexed = context.descriptorIndexingLimits;
+    apply(clamp.stageStorageBuffers, context.limits.maxPerStageDescriptorStorageBuffers, indexed.maxPerStageDescriptorUpdateAfterBindStorageBuffers);
+    apply(clamp.stageResources, context.limits.maxPerStageResources, indexed.maxPerStageUpdateAfterBindResources);
+    apply(clamp.setStorageBuffers, context.limits.maxDescriptorSetStorageBuffers, indexed.maxDescriptorSetUpdateAfterBindStorageBuffers);
+}
+
+}
+
+void VulkanDevice::ClampDescriptorLimitsForTest(std::uint32_t stageStorageBuffers, std::uint32_t stageResources, std::uint32_t setStorageBuffers) {
+    descriptorLimitClamp() = {stageStorageBuffers, stageResources, setStorageBuffers};
 }
 
 Graphics::Context VulkanDevice::graphicsContext() const {
@@ -6254,6 +6291,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.functions = state->functionsReady ? &state->deviceFunctions : nullptr;
     context.imageInt64Atomics = state->imageInt64Atomics;
     describeDescriptorIndexing(context);
+    clampDescriptorLimits(context);
     context.geometryShader = state->geometryShader;
     context.multiViewport = state->multiViewport;
     context.largePoints = state->largePoints;
@@ -6312,6 +6350,10 @@ VulkanDevice::IndirectDrawSupport VulkanDevice::DrawIndirectSupport() const {
 
 std::optional<std::string> VulkanDevice::KnownDrawRejection(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const {
     return Graphics::KnownValidationFailure(graphicsContext(), shaders, graphics);
+}
+
+bool VulkanDevice::DrawDescriptorsFit(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const {
+    return Graphics::DrawDescriptorsFit(graphicsContext(), shaders, static_cast<std::uint32_t>(graphics.colors.size()));
 }
 
 void VulkanDevice::ColorMetadataPass(const Graphics::ColorMetadataPass& pass) {
@@ -6718,13 +6760,17 @@ void reportDispatchMove() {
     const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     auto last = moves.lastReport.load();
     if (nowMs - last < 10000 || !moves.lastReport.compare_exchange_strong(last, nowMs)) return;
-    const auto take = [](std::atomic<std::uint64_t>& counter) { return static_cast<unsigned long long>(counter.exchange(0, std::memory_order_relaxed)); };
-    const auto list = [&](std::array<std::atomic<std::uint64_t>, MoveRefusals>& counters) {
+    static DispatchMoveCounters previous;
+    const auto take = [](const std::atomic<std::uint64_t>& counter, std::atomic<std::uint64_t>& prior) {
+        const auto current = counter.load(std::memory_order_relaxed);
+        return static_cast<unsigned long long>(current - prior.exchange(current, std::memory_order_relaxed));
+    };
+    const auto list = [&](const std::array<std::atomic<std::uint64_t>, MoveRefusals>& counters, std::array<std::atomic<std::uint64_t>, MoveRefusals>& priors) {
         std::string text;
         unsigned long long total = 0;
         char item[80];
         for (std::size_t i = 1; i < MoveRefusals; ++i) {
-            const auto count = take(counters[i]);
+            const auto count = take(counters[i], priors[i]);
             total += count;
             if (count == 0) continue;
             std::snprintf(item, sizeof(item), "%s %s %llu", text.empty() ? "" : ",", Graphics::ShaderResources::MoveRefusalName(static_cast<Graphics::ShaderResources::MoveRefusal>(i)), count);
@@ -6733,25 +6779,25 @@ void reportDispatchMove() {
         std::snprintf(item, sizeof(item), "%llu (", total);
         return std::string(item) + text + ")";
     };
-    const auto checked = take(moves.checked);
-    const auto exact = take(moves.exact);
-    const auto moved = take(moves.moved);
-    const auto buffers = take(moves.buffers);
-    const auto bytes = take(moves.bytes);
-    const auto inPlace = take(moves.inPlace);
-    const auto rebuilt = take(moves.rebuilt);
-    const auto kept = take(moves.kept);
-    const auto served = take(moves.served);
-    const auto recipeChecked = take(moves.recipeChecked);
-    const auto recipeMoved = take(moves.recipeMoved);
-    const auto recipeBuffers = take(moves.recipeBuffers);
-    const auto recipeInPlace = take(moves.recipeInPlace);
-    const auto recipeBytes = take(moves.recipeBytes);
-    const auto recipeRefused = take(moves.recipeRefused);
+    const auto checked = take(moves.checked, previous.checked);
+    const auto exact = take(moves.exact, previous.exact);
+    const auto moved = take(moves.moved, previous.moved);
+    const auto buffers = take(moves.buffers, previous.buffers);
+    const auto bytes = take(moves.bytes, previous.bytes);
+    const auto inPlace = take(moves.inPlace, previous.inPlace);
+    const auto rebuilt = take(moves.rebuilt, previous.rebuilt);
+    const auto kept = take(moves.kept, previous.kept);
+    const auto served = take(moves.served, previous.served);
+    const auto recipeChecked = take(moves.recipeChecked, previous.recipeChecked);
+    const auto recipeMoved = take(moves.recipeMoved, previous.recipeMoved);
+    const auto recipeBuffers = take(moves.recipeBuffers, previous.recipeBuffers);
+    const auto recipeInPlace = take(moves.recipeInPlace, previous.recipeInPlace);
+    const auto recipeBytes = take(moves.recipeBytes, previous.recipeBytes);
+    const auto recipeRefused = take(moves.recipeRefused, previous.recipeRefused);
     unsigned long long sizes[5];
-    for (std::size_t i = 0; i < 5; ++i) sizes[i] = take(moves.sizes[i]);
-    const auto refused = list(moves.refused);
-    const auto filtered = list(moves.filtered);
+    for (std::size_t i = 0; i < 5; ++i) sizes[i] = take(moves.sizes[i], previous.sizes[i]);
+    const auto refused = list(moves.refused, previous.refused);
+    const auto filtered = list(moves.filtered, previous.filtered);
     AgcDriver::ProfilePrint_nid_no_patch("[dispmove] (10 s) %llu template hits checked: %llu with every read-only buffer where it was built, %llu with %llu moved ones (%llu bound in place, %.2f MiB snapshotted; per dispatch up to 1 KiB %llu, 16 KiB %llu, 256 KiB %llu, 4 MiB %llu, more %llu); refused %s at stage A (the hit was dropped before the record), %s at record; after a refusal: %llu rebuilt, %llu inserted beside the movable template (kept), %llu served by an exact entry; moved-buffer recipe hits %llu: %llu with %llu moved ones (%llu bound in place, %.2f MiB snapshotted), %llu rebuilt\n", checked, exact, moved, buffers, inPlace, static_cast<double>(bytes) / 1048576.0, sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], filtered.c_str(), refused.c_str(), rebuilt, kept, served, recipeChecked, recipeMoved, recipeBuffers, recipeInPlace, static_cast<double>(recipeBytes) / 1048576.0, recipeRefused);
 }
 
@@ -6934,7 +6980,7 @@ bool VulkanDevice::DmaBufImportSelected() const {
 
 VulkanDevice::DispatchMoveCount VulkanDevice::DispatchMoveCounts() {
     auto& moves = DispatchMoves();
-    DispatchMoveCount count{moves.checked.load(), moves.exact.load(), moves.moved.load(), 0, 0, moves.rebuilt.load(), moves.kept.load(), moves.served.load(), moves.inPlace.load()};
+    DispatchMoveCount count{moves.checked.load(), moves.exact.load(), moves.moved.load(), 0, 0, moves.rebuilt.load(), moves.kept.load(), moves.served.load(), moves.inPlace.load(), moves.recipeMoved.load()};
     for (std::size_t i = 1; i < MoveRefusals; ++i) {
         count.refused += moves.refused[i].load();
         count.filtered += moves.filtered[i].load();
@@ -7355,7 +7401,13 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     const auto overlapQueue = Graphics::Recorder::TakeDispatchOrder(unordered);
     const auto* groupLimit = state->properties.limits.maxComputeWorkGroupCount;
     const bool overlapCapable = !split && overlapQueue != 0 && Graphics::Recorder::DispatchOverlapEnabled() && arguments == 0 && argumentImport == nullptr && record.threadGroup == std::array<std::uint32_t, 3>{} && record.shader->program->workgroupMemoryDwords == 0 && state->checkpointMarker == nullptr && state->bufferMarker == nullptr && record.x <= groupLimit[0] && record.y <= groupLimit[1] && record.z <= groupLimit[2] && !resources.HasHostGpuCopies();
-    std::vector<Graphics::Recorder::RunAccess> runAccesses;
+    struct RunAccessesStorage {};
+    struct RunAccessesLoan {
+        std::vector<Graphics::Recorder::RunAccess>& kept;
+        std::vector<Graphics::Recorder::RunAccess> taken = std::move(kept);
+        ~RunAccessesLoan() { kept = std::move(taken); }
+    } runAccessesLoan{HostThreadLocal<std::vector<Graphics::Recorder::RunAccess>, RunAccessesStorage>()};
+    auto& runAccesses = runAccessesLoan.taken;
     if (overlapCapable) resources.RunAccesses(runAccesses, record.dataRefresh != RecordedDispatch::DataRefresh::None, record.shader->program->bindlessHeap);
     if (overlapCapable && record.bindings != nullptr) resources.MovedRunAccesses(*record.bindings, runAccesses);
     VkAccessFlags covered = 0;

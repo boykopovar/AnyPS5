@@ -15,6 +15,7 @@
 #include <cerrno>
 #include "SceTypes.hpp"
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <exception>
@@ -30,6 +31,8 @@
 #include <memory>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <set>
@@ -52,6 +55,9 @@
 #include "prx/libc/include/specifics/linux/HostMapping.hpp"
 #elif defined(__APPLE__)
 #include <unistd.h>
+#endif
+#ifndef _WIN32
+#include <dlfcn.h>
 #endif
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -76,6 +82,22 @@ static const char* NameAt(const void* address) {
     static VirtualQueryInfo info;
     Require(sceKernelVirtualQuery(address, 0, &info, sizeof(info)) == 0);
     return info.name;
+}
+
+static std::uintptr_t CallerIn(const char* name) {
+    constexpr char prefix[] = "anon:";
+    constexpr std::size_t digits = 12;
+    constexpr std::size_t start = sizeof(prefix) - 1;
+    const std::string_view text(name);
+    Require(text.size() == start + digits && text.starts_with(prefix));
+    std::uintptr_t caller = 0;
+    const auto [end, error] = std::from_chars(name + start, name + start + digits, caller, 16);
+    Require(error == std::errc{} && end == name + start + digits);
+    return caller;
+}
+
+static bool NamesItsCaller(const void* address) {
+    return std::strncmp(NameAt(address), "anon:", 5) == 0 && CallerIn(NameAt(address)) != 0;
 }
 
 static void CheckReleaseFlexibleMemory() {
@@ -248,7 +270,7 @@ static void CheckVirtualRangeNames() {
     void* mapping = nullptr;
     Require(sceKernelMapFlexibleMemory(&mapping, length, 3, 0) == 0);
     Require(sceKernelSetVirtualRangeName(mapping, length, nullptr) == static_cast<int>(0x8002000eu));
-    Require(NameAt(mapping)[0] == '\0');
+    Require(NamesItsCaller(mapping));
     Require(sceKernelSetVirtualRangeName(mapping, length, "first") == 0);
     Require(sceKernelSetVirtualRangeName(mapping, length, "second") == 0);
     Require(std::strcmp(NameAt(mapping), "second") == 0);
@@ -288,7 +310,7 @@ static void CheckVirtualRangeNames() {
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), length) == 0);
     void* again = mapping;
     Require(sceKernelMapFlexibleMemory(&again, length, 3, 0x90) == 0 && again == mapping);
-    Require(NameAt(again)[0] == '\0');
+    Require(NamesItsCaller(again));
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(again), length) == 0);
 }
 
@@ -299,8 +321,8 @@ static void CheckMapNamedDirectMemoryNames() {
     const char* const longest = "0123456789012345678901234567890";
     const struct { const char* name; int result; const char* mapped; } cases[] = {
         {longest, 0, longest},
-        {"01234567890123456789012345678901", static_cast<int>(0x8002003fu), ""},
-        {nullptr, static_cast<int>(0x8002000eu), ""},
+        {"01234567890123456789012345678901", static_cast<int>(0x8002003fu), nullptr},
+        {nullptr, static_cast<int>(0x8002000eu), nullptr},
     };
     void* mappings[std::size(cases)] = {};
     std::int64_t offset = 0;
@@ -309,7 +331,7 @@ static void CheckMapNamedDirectMemoryNames() {
         void*& mapping = mappings[index++];
         Require(sceKernelMapNamedDirectMemory(&mapping, length, 3, 0, physical + offset, 0x10000, item.name) == item.result);
         Require(mapping != nullptr);
-        Require(std::strcmp(NameAt(mapping), item.mapped) == 0);
+        Require(item.mapped != nullptr ? std::strcmp(NameAt(mapping), item.mapped) == 0 : NamesItsCaller(mapping));
         offset += length;
     }
     for (void* mapping : mappings) Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), length) == 0);
@@ -326,6 +348,49 @@ static void CheckMapNamedDirectMemoryNames() {
     }
 }
 
+static bool InTestProgram(std::uintptr_t address) {
+#ifdef _WIN32
+    HMODULE module = nullptr;
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(address), &module) != 0 && module == GetModuleHandleW(nullptr);
+#else
+    Dl_info caller{};
+    Dl_info own{};
+    return dladdr(reinterpret_cast<const void*>(address), &caller) != 0 && dladdr(reinterpret_cast<const void*>(&NameAt), &own) != 0 && caller.dli_fbase == own.dli_fbase;
+#endif
+}
+
+[[gnu::noinline]] static unsigned char* MapUnnamed(int method, std::size_t length, std::int64_t physical) {
+    void* mapped = nullptr;
+    switch (method) {
+    case 0: Require(sceKernelMapFlexibleMemory(&mapped, length, 3, 0) == 0); break;
+    case 1: Require(sceKernelMapDirectMemory(&mapped, length, 3, 0, physical, 0) == 0); break;
+    default: Require(sceKernelMapNamedDirectMemory(&mapped, length, 3, 0, physical, 0, nullptr) == SCE_KERNEL_ERROR_EFAULT); break;
+    }
+    return static_cast<unsigned char*>(mapped);
+}
+
+static void CheckUnnamedMappingsNameTheirCaller() {
+    constexpr std::size_t page = 0x4000;
+    constexpr std::size_t length = page * 4;
+    std::int64_t physical = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, length, page, 0, &physical) == 0);
+    std::uintptr_t callers[3] = {};
+    for (int method = 0; method < 3; ++method) {
+        auto* const first = MapUnnamed(method, length, physical);
+        auto* const second = MapUnnamed(method, length, physical);
+        callers[method] = CallerIn(NameAt(first));
+        Require(InTestProgram(callers[method]));
+        Require(CallerIn(NameAt(second)) == callers[method]);
+        Require(CallerIn(NameAt(first + length - 1)) == callers[method]);
+        Require(sceKernelSetVirtualRangeName(first + page, page, "part") == 0);
+        Require(CallerIn(NameAt(first)) == callers[method] && std::strcmp(NameAt(first + page), "part") == 0 && CallerIn(NameAt(first + page * 2)) == callers[method]);
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(first), length) == 0);
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(second), length) == 0);
+    }
+    Require(callers[0] != callers[1] && callers[1] != callers[2] && callers[0] != callers[2]);
+    Require(sceKernelReleaseDirectMemory(physical, length) == 0);
+}
+
 static void CheckReleaseDropsRangeNames() {
     constexpr std::size_t length = 0x10000;
     int (APS5_VABI * const releases[])(std::int64_t, std::size_t) = {sceKernelReleaseDirectMemory, sceKernelCheckedReleaseDirectMemory};
@@ -339,7 +404,7 @@ static void CheckReleaseDropsRangeNames() {
         Require(std::strcmp(NameAt(kept), "before release") == 0);
         void* again = mapping;
         Require(sceKernelMapFlexibleMemory(&again, length, 3, 0x90) == 0 && again == mapping);
-        Require(NameAt(again)[0] == '\0');
+        Require(NamesItsCaller(again));
         Require(std::strcmp(NameAt(kept), "before release") == 0);
         Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), length * 2) == 0);
         Require(sceKernelReleaseDirectMemory(physical + static_cast<std::int64_t>(length), length) == 0);
@@ -596,7 +661,7 @@ static void CheckFixedReplacementDropsRangeNames() {
         Require(sceKernelReleaseFlexibleMemory(middle, length) == 0);
         Require(std::strcmp(NameAt(middle), "replaced") == 0);
         replace(method, middle);
-        if (NameAt(middle)[0] != '\0') {
+        if (std::strcmp(NameAt(middle), "replaced") == 0) {
             std::fprintf(stderr, "replacement %d kept the old range name\n", method);
             ++stale;
         }
@@ -6864,6 +6929,7 @@ int main(int argc, char** argv) {
     CheckNamedAndHintedMappings();
     CheckVirtualRangeNames();
     CheckMapNamedDirectMemoryNames();
+    CheckUnnamedMappingsNameTheirCaller();
     CheckReleaseDropsRangeNames();
     CheckVirtualRangeNameBounds();
     CheckInternalNamedFlexibleMapping();
