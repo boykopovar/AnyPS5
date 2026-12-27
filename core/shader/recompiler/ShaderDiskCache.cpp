@@ -566,7 +566,7 @@ constexpr bool validEnum(std::uint32_t raw, TValue value) {
 constexpr bool validEnum(std::uint32_t raw, IrBufferFormat) {
     return raw <= static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float) ||
         (raw >= static_cast<std::uint32_t>(IrBufferFormat::Format8Srgb) && raw <= static_cast<std::uint32_t>(IrBufferFormat::Format4_4UNorm)) ||
-        raw == static_cast<std::uint32_t>(IrBufferFormat::Format8_24UNorm) ||
+        (raw >= static_cast<std::uint32_t>(IrBufferFormat::Format8_24UNorm) && raw <= static_cast<std::uint32_t>(IrBufferFormat::FormatX24_8_32Float)) ||
         (raw >= static_cast<std::uint32_t>(IrBufferFormat::Fmask8_S2_F1) && raw <= static_cast<std::uint32_t>(IrBufferFormat::Bc7Srgb));
 }
 
