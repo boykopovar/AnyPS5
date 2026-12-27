@@ -78,6 +78,7 @@
 
 namespace NKWebKit {
 
+class FirstError;
 class Page;
 
 struct WebProcess {
@@ -86,7 +87,7 @@ struct WebProcess {
     WebProcess() = default;
     WebProcess(const WebProcess&) = delete;
     WebProcess& operator=(const WebProcess&) = delete;
-    ~WebProcess() { answerOpenQuestions(); }
+    ~WebProcess();
 
     bool launched = false;
     bool running = false;
@@ -100,14 +101,13 @@ struct WebProcess {
 
     std::uint64_t Ask(Answer answer);
     void AnswerQuestion(std::uint64_t question);
+    void AnswerOpenQuestions();
     void End();
     void MaybeShutDown() {
         if (pages.empty() && shutdownPreventingScopes == 0) End();
     }
 
 private:
-    void answerOpenQuestions();
-
     std::map<std::uint64_t, Answer> openQuestions;
     std::uint64_t lastQuestion = 0;
 };
@@ -177,7 +177,7 @@ private:
     void leaveProcess();
     void disconnectFrame();
     void resetStateAfterProcessExited();
-    static void resetPagesAndDispatchTermination(std::span<const Retained<Page>> pages, const std::function<void()>& dispatch);
+    static void resetPagesAndDispatchTermination(std::span<const Retained<Page>> pages, const std::function<void()>& dispatch, FirstError& error);
     void dispatchProcessDidTerminate();
     bool swapsProcess(const std::string& address) const;
     void setUpPolicyListener(const Load& load, FramePolicyListener& listener);
