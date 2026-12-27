@@ -4459,6 +4459,100 @@ void allocationRetryTests(const Device& device) {
     std::cout << "allocation failure, queued retry: the texture was prepared once and installed by its retry after the drop\n";
 }
 
+void allocationSamplerTests(const Device& device) {
+    constexpr std::uint32_t Compare = Abi::SamplerVariant::Compare;
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    const std::uint64_t page = TextureService::PageBytes;
+    TextureService::DeviceRoom room{8ull << 30u, 20ull << 30u};
+    TextureService::Options options;
+    options.worker = false;
+    options.idleSubmits = 1u;
+    options.budgetBytes = 16u * page;
+    options.deviceRoomSource = [&room] { return room; };
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto residentImages = [&](std::uint32_t first, std::uint32_t count) { return count - missingHalves(fixture, service, first, count, 0u, 0u); };
+    const auto checkHeld = [&](const char* when) {
+        const auto totals = service.Totals();
+        const auto samplers = 32u - missingHalves(fixture, service, 0u, 0u, 0u, 16u) - missingHalves(fixture, service, 0u, 0u, 0u, 16u, Compare);
+        const auto images = totals.entries - samplers;
+        Require(totals.pinnedBytes == images * page && totals.imageSlots == images, std::string(when) + ": " + std::to_string(totals.pinnedBytes / page) + " surfaces counted as held and " + std::to_string(totals.imageSlots) + " image slots for " + std::to_string(images) + " resident images");
+        return images;
+    };
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.PairRegistration(0u, 28u, 0u, 8u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    const auto failing = fixture.records[28].image;
+    fixture.resolver->variants[failing] = Compare;
+    fixture.resolver->failImage = failing;
+    fixture.resolver->failCommits = 2u;
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.PairRegistration(28u, 12u, 8u, 8u))};
+    service.Serve(newer, recorder);
+    const auto dropped = service.Totals().evicted;
+    Require(fixture.resolver->failCommits == 0u && !service.Find(fixture.ImageHalf(28u)).has_value(), "the fixture did not fail the allocation and its retry");
+    Require(dropped != 0u && residentImages(0u, 28u) == 28u - dropped, "a failed texture allocation dropped entries other than the idle table's images");
+    Require(missingHalves(fixture, service, 0u, 0u, 0u, 16u) == 0u, "a failed texture allocation dropped sampler halves, which hold no texture memory");
+    Require(missingHalves(fixture, service, 0u, 0u, 8u, 8u, Compare) == 8u, "sampler halves of a variant were installed before the only image that needs them");
+    checkHeld("after the failed allocation");
+    fixture.records[30].image = 200u;
+    fixture.write(30u, true);
+    service.Serve(newer, recorder);
+    Require(missingHalves(fixture, service, 28u, 12u, 8u, 8u) == 0u, "the served table was not complete after its failed allocation was tried again");
+    Require(missingHalves(fixture, service, 0u, 0u, 8u, 8u, Compare) == 0u, "an image installed by its queued retry, in the serve that also installed a rewritten record, did not bring the sampler halves of its variant");
+    dispatchPairs(fixture, recorder, 29u, 11u, 11u, 0x1a01u);
+    Require(wrongPairs(fixture, service, 29u, 11u, 11u) == 0u, "the table served after a failed allocation read a wrong image or sampler");
+    service.Serve(older, recorder);
+    Require(missingHalves(fixture, service, 0u, 28u, 0u, 8u) == 0u, "the images dropped after the failed allocation did not come back beside their sampler halves");
+    dispatchPairs(fixture, recorder, 0u, 28u, 5u, 0x1a02u);
+    Require(wrongPairs(fixture, service, 0u, 28u, 5u) == 0u, "a table whose images came back after a drop read a wrong image or sampler");
+    Advance(recorder);
+    Advance(recorder);
+    recorder.Sync();
+    const auto samplers = service.Totals().samplerSlots;
+    room.free = 1ull << 30u;
+    service.Revalidate(recorder);
+    const auto kept = checkHeld("after the eviction under low memory");
+    Require(kept <= 16u && service.Totals().samplerSlots == samplers && missingHalves(fixture, service, 0u, 0u, 0u, 16u) == 0u && missingHalves(fixture, service, 0u, 0u, 8u, 8u, Compare) == 0u, "the eviction under low memory kept " + std::to_string(kept) + " images over a limit of 16, or dropped sampler halves");
+    service.Serve(older, recorder);
+    dispatchPairs(fixture, recorder, 0u, 28u, 6u, 0x1a03u);
+    Require(missingHalves(fixture, service, 0u, 28u, 0u, 8u) == 0u && wrongPairs(fixture, service, 0u, 28u, 6u) == 0u, "a table served after the eviction under low memory read a wrong image or sampler");
+    Require(fixture.table->Totals().misses == 0u, "a served table missed a half");
+    recorder.FlushDeferredReleases();
+    std::cout << "allocation failure, sampler halves: " << dropped << " idle images dropped, " << kept << " images kept under low memory, no sampler half dropped or counted as held\n";
+}
+
+void allocationSamplerLimitTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.idleSubmits = 1u;
+    options.budgetBytes = 16u * TextureService::PageBytes;
+    options.deviceRoomSource = [] { return TextureService::DeviceRoom{8ull << 30u, 20ull << 30u}; };
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.PairRegistration(0u, 28u, 0u, 8u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    fixture.resolver->samplerLimit = 8u;
+    fixture.resolver->holdSamplers = true;
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.PairRegistration(28u, 12u, 8u, 8u))};
+    service.Serve(newer, recorder);
+    Require(fixture.resolver->samplerFailures != 0u && missingHalves(fixture, service, 0u, 0u, 8u, 8u) == 8u, "the fixture did not fail the sampler creations");
+    Require(missingHalves(fixture, service, 0u, 40u, 0u, 0u) == 0u, "a failed sampler creation dropped textures, which frees no sampler");
+    fixture.resolver->samplerLimit = 0u;
+    service.Serve(newer, recorder);
+    Require(missingHalves(fixture, service, 28u, 12u, 8u, 8u) == 0u, "the sampler halves did not arrive once their samplers could be created");
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+    std::cout << "sampler limit over the texture floor: " << fixture.resolver->samplerFailures << " failed creations dropped no texture\n";
+}
+
 void workerRetirementTests(const Device& device) {
     Fixture fixture(device);
     Recorder recorder(fixture.context, device.Timeline());
@@ -4591,6 +4685,48 @@ void failedRetirementTests(const Device& device) {
     }
     recorder.Sync();
     std::cout << "failed retirement: the key installed again from its miss and the keys the retirement had not reached yet were all served after the next serve\n";
+}
+
+void failedSamplerRetirementTests(const Device& device) {
+    constexpr std::uint32_t TableSamplers = 40u;
+    constexpr std::uint32_t Compare = Abi::SamplerVariant::Compare;
+    Fixture fixture(device);
+    for (std::uint32_t record = 0; record < 8u; ++record) fixture.resolver->variants[fixture.records[record].image] = Compare;
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> first{service.Register(fixture.PairRegistration(0u, 8u, 0u, TableSamplers))};
+    const std::array<std::uint64_t, 1> second{service.Register(fixture.PairRegistration(8u, 8u, TableSamplers, TableSamplers))};
+    service.Serve(first, recorder);
+    Advance(recorder);
+    recorder.Sync();
+    Recorder::FailNextOpensForTest(1u);
+    bool failed = false;
+    try {
+        service.Serve(second, recorder);
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    Recorder::FailNextOpensForTest(0u);
+    std::uint32_t unpublished = 0;
+    for (std::uint32_t sampler = 0; sampler < TableSamplers; ++sampler) {
+        const auto key = Fixture::SamplerHalf(Compare, sampler);
+        unpublished += service.Find(key).has_value() && !fixture.table->Find(key).has_value() ? 1u : 0u;
+    }
+    Require(failed && unpublished != 0u, "the fixture did not leave a retirement of sampler halves unfinished");
+    service.Serve(first, recorder);
+    for (std::uint32_t sampler = 0; sampler < TableSamplers; ++sampler) {
+        const auto found = service.Find(Fixture::SamplerHalf(Compare, sampler));
+        Require(found.has_value() && found == fixture.table->Find(Fixture::SamplerHalf(Compare, sampler)), "a sampler half that an unfinished retirement had left out of the shader's table was missing after the serve");
+    }
+    PairReader reader(fixture, service, recorder, 8u);
+    for (std::uint32_t record = 0; record < 8u; ++record) reader.Choose(record, record * 5u);
+    reader.Read("a table served after an unfinished retirement of its sampler halves", 0x1c01u);
+    recorder.FlushDeferredReleases();
+    std::cout << "failed retirement, sampler halves: " << unpublished << " halves left out of the shader's table were served again after the next serve\n";
 }
 
 void fixedBudgetAllocationTests(const Device& device) {
@@ -6037,9 +6173,12 @@ int main(int argc, char** argv) {
         allocationServeTests(*device);
         allocationGrowthTests(*device);
         allocationRetryTests(*device);
+        allocationSamplerTests(*device);
+        allocationSamplerLimitTests(*device);
         workerRetirementTests(*device);
         allocationCutoffTests(*device);
         failedRetirementTests(*device);
+        failedSamplerRetirementTests(*device);
         fixedBudgetAllocationTests(*device);
         keepRecentTests(*device);
         lazyLiveBudgetTests(*device);
