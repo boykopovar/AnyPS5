@@ -452,6 +452,13 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     }
     EmitModuleHeader(state, bindings);
     EmitProgram(state);
+    if (meshStage && state.workgroupArrayBytes != 0u) {
+        const auto ldsBytes = state.ldsVariable != 0u ? static_cast<std::uint64_t>(LdsDwordCount(state)) * 4u : 0u;
+        if (ldsBytes + state.workgroupArrayBytes > target.maxWorkgroupSharedMemoryBytes) {
+            const auto reason = "a mesh workgroup needs " + std::to_string(state.workgroupArrayBytes) + " bytes to exchange lanes beside " + std::to_string(ldsBytes) + " bytes of LDS, more than the " + std::to_string(target.maxWorkgroupSharedMemoryBytes) + " bytes of shared memory the device has";
+            FailProgram(program, reason.c_str());
+        }
+    }
     state.module.EmitEntryPoint(ExecutionModelForStage(state.program.Resources().stage), state.mainFunc, "main", state.interfaceVariables);
     std::vector<std::uint32_t> outlined;
     state.module.ApplyFunctionReplacements();

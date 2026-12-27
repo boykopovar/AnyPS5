@@ -1136,7 +1136,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.spannedWaves = request.target.spannedWaves;
     targetOptions.maxWorkgroupSize = request.target.maxWorkgroupSize;
     targetOptions.maxWorkgroupInvocations = request.target.maxWorkgroupInvocations;
-    targetOptions.maxWorkgroupSharedMemoryBytes = request.target.maxWorkgroupSharedMemoryBytes;
+    targetOptions.maxWorkgroupSharedMemoryBytes = request.shader.stage == ShaderStage::Mesh && request.target.mesh.has_value() ? request.target.mesh->maxSharedMemoryBytes : request.target.maxWorkgroupSharedMemoryBytes;
     targetOptions.spannedAnySubgroup = request.target.spannedAnySubgroup;
     targetOptions.windowSelects = request.target.windowSelects;
     targetOptions.splitWaveGroups = request.target.splitWaveGroups;
