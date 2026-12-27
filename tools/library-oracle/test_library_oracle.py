@@ -1,5 +1,6 @@
 import hashlib
 import io
+import os
 import re
 import subprocess
 import sys
@@ -157,6 +158,64 @@ class LibcComparisonTests(unittest.TestCase):
 
 
 class KnownTests(unittest.TestCase):
+    def test_known_change_preview_is_sorted_and_uses_write_rules(self):
+        known = {"case_b": ("crash", "old", ""), "case_a": ("crash", "old", ""),
+                 "case_skip": ("skip", "environment", "")}
+        findings = {"case_z": ("throw", "new"), "case_m": ("throw", "new"),
+                    "case_b": ("throw", "changed")}
+        changes = library_oracle.known_changes(known, findings, {"case_a", "case_b", "case_m", "case_z", "case_skip"})
+        self.assertEqual(changes, dict(added=["case_m", "case_z"], removed=["case_a"], modified=["case_b"]))
+
+    def test_preview_cli_does_not_change_known_bytes_or_modification_time(self):
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            known = root / "known.tsv"
+            known.write_bytes(b"case_a\tcrash\tknown failure\ncase_b\tskip\tenvironment\n")
+            before = known.stat()
+            golden = root / "libc.golden.tsv"
+            golden.write_text("case_a\tfixture\ncase_b\tfixture\ncase_c\tfixture\n", encoding="utf-8")
+            replay = root / "library_oracle_replay"
+            replay.write_bytes(b"runner")
+            output = io.StringIO()
+            findings = {"case_c": ("throw", "observed failure")}
+            with mock.patch.object(library_oracle, "fetch", return_value=golden), \
+                    mock.patch.object(library_oracle, "replay", return_value=(findings, "compared 3")), \
+                    mock.patch.object(library_oracle, "missing_warning", return_value=None), \
+                    redirect_stdout(output):
+                status = library_oracle.main(["libc", "--replay", str(replay), "--known", str(known), "--preview-known"])
+            self.assertEqual(status, 1)
+            self.assertEqual(output.getvalue().splitlines()[1:3], ["ADDED\tcase_c", "REMOVED\tcase_a"])
+            self.assertEqual(known.read_bytes(), b"case_a\tcrash\tknown failure\ncase_b\tskip\tenvironment\n")
+            self.assertEqual(known.stat().st_mtime_ns, before.st_mtime_ns)
+
+    def test_expected_fault_transitions_are_reported_without_changing_the_verdict(self):
+        cases = (("crash", "hang", "TRANSITION\tcase_a\tcrash -> hang"),
+                 ("hang", "crash", "TRANSITION\tcase_a\thang -> crash"),
+                 ("crash", "crash", None))
+        for expected, observed, transition in cases:
+            with self.subTest(expected=expected, observed=observed), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                known = root / "known.tsv"
+                known.write_text(f"case_a\t{expected}\tknown failure\n", encoding="utf-8")
+                golden = root / "libc.golden.tsv"
+                golden.write_text("case_a\tfixture\n", encoding="utf-8")
+                replay = root / "library_oracle_replay"
+                replay.write_bytes(b"runner")
+                findings = {"case_a": (observed, "timed out" if observed == "hang" else "crashed")}
+                output = io.StringIO()
+                with mock.patch.object(library_oracle, "fetch", return_value=golden), \
+                        mock.patch.object(library_oracle, "replay", return_value=(findings, "compared 1")), \
+                        mock.patch.object(library_oracle, "missing_warning", return_value=None), \
+                        mock.patch("sys.stdout", output):
+                    status = library_oracle.main(["libc", "--replay", str(replay), "--known", str(known)])
+                self.assertEqual(status, 0)
+                if transition:
+                    self.assertIn(transition, output.getvalue().splitlines())
+                else:
+                    self.assertFalse(any(line.startswith("TRANSITION\t") for line in output.getvalue().splitlines()))
+
     def test_classify_separates_new_known_and_now_matching_findings(self):
         known = {"a": ("diff", "#1", "ret=0x1"), "b": ("crash", "#2", ""), "c": ("diff", "#3", "ret=0x3"), "e": ("crash", "#4", ""), "s": ("skip", "env", "")}
         findings = {"a": ("diff", "f() ret console=0x0 anyps5=0x1"), "b": ("diff", "y"), "d": ("hang", "z"), "e": ("hang", "w")}
@@ -199,6 +258,58 @@ class KnownTests(unittest.TestCase):
             known = library_oracle.load_known(path)
             library_oracle.write_known(path, known, {"a": ("diff", "x"), "n": ("crash", "y")}, {"a", "n", "old"})
             self.assertEqual(path.read_text(encoding="utf-8"), "a\tdiff\t#1\nn\tcrash\ns\tskip\tenvironment\n")
+
+    def test_write_known_partial_write_failure_preserves_original_and_cleans_sibling(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "known.tsv"
+            original = b"old\tcrash\tmanual reason\n"
+            path.write_bytes(original)
+            actual_named_temporary_file = tempfile.NamedTemporaryFile
+
+            class PartialWrite:
+                def __init__(self, **kwargs):
+                    self.file = actual_named_temporary_file(**kwargs)
+                    self.name = self.file.name
+
+                def __enter__(self):
+                    self.file.__enter__()
+                    return self
+
+                def __exit__(self, *args):
+                    return self.file.__exit__(*args)
+
+                def write(self, data):
+                    self.file.write(data[:4])
+                    self.file.flush()
+                    raise OSError("injected partial write failure")
+
+            with mock.patch.object(library_oracle.tempfile, "NamedTemporaryFile", side_effect=PartialWrite), \
+                    self.assertRaisesRegex(OSError, re.escape(str(path))):
+                library_oracle.write_known(path, {}, {"new": ("throw", "failure")}, {"new"})
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(Path(directory).iterdir()), [path])
+
+    def test_write_known_replace_failure_preserves_original_and_cleans_sibling(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "known.tsv"
+            original = b"old\tcrash\tmanual reason\n"
+            path.write_bytes(original)
+            with mock.patch.object(library_oracle.os, "replace", side_effect=OSError("injected replace failure")), \
+                    self.assertRaisesRegex(OSError, re.escape(str(path))):
+                library_oracle.write_known(path, {}, {"new": ("throw", "failure")}, {"new"})
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(Path(directory).iterdir()), [path])
+
+    def test_write_known_preserves_existing_permissions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "known.tsv"
+            path.write_text("old\tcrash\tmanual reason\n", encoding="utf-8")
+            path.chmod(0o640)
+            expected_mode = path.stat().st_mode & 0o777
+            library_oracle.write_known(path, {}, {"new": ("throw", "failure")}, {"new"})
+            if os.name != "nt":
+                self.assertEqual(path.stat().st_mode & 0o777, expected_mode)
+            self.assertEqual(path.read_text(encoding="utf-8"), "new\tthrow\n")
 
     def test_a_byte_order_mark_is_not_part_of_the_first_case(self):
         with tempfile.TemporaryDirectory() as directory:
