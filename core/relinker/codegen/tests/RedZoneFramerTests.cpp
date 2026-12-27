@@ -2680,6 +2680,28 @@ void refusesSixteenBitMovzxAsFullZeroExtension() {
                 "a guard treated 16-bit movzx ax, al as a full-register zero extension");
 }
 
+void refusesBoundFromHighByteMovzx() {
+    std::vector<std::uint8_t> code{
+        0x89, 0x4c, 0x24, 0xf8, 0x31, 0xc0, 0x83, 0xfe, 0x01, 0x77, 0x2a, 0x0f, 0xb6, 0xc6, 0x48, 0x8d,
+        0x15, 0xd4, 0x01, 0x00, 0x00, 0x48, 0x63, 0x04, 0x82, 0x48, 0x01, 0xd0, 0xff, 0xe0, 0xb8, 0x08,
+        0x00, 0x00, 0x00, 0x89, 0xce, 0xeb, 0x07, 0x89, 0x37, 0xb8, 0x04, 0x00, 0x00, 0x00, 0x89, 0x34,
+        0x07, 0x8b, 0x44, 0x24, 0xf8, 0xc3, 0x89, 0x4f, 0x14, 0x89, 0xc8, 0xc3,
+    };
+    code.resize(0x1e9, 0xcc);
+    append(code, {0x35, 0xfe, 0xff, 0xff, 0x4d, 0xfe, 0xff, 0xff, 0x3e, 0xfe, 0xff, 0xff, 0x40, 0xfe, 0xff, 0xff});
+    auto input = image({code});
+    const auto begin = input.functions.front().Begin;
+    input.functions = {{begin, begin + 60}};
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, {}, &guards);
+    const auto caseAddr = begin + 0x29;
+    for (const auto& site : sites)
+        require(site.Address > caseAddr || site.Address + site.Length <= caseAddr,
+                "a guard trusted a bound copied through movzx from a high-byte register");
+}
+
 int main() {
     try {
         framesRedZoneLeaf();
@@ -2814,6 +2836,7 @@ int main() {
         refusesBoundFromOverwrittenIndexRegister();
         refusesBoundWhenBranchTargetsConditionalJump();
         refusesSixteenBitMovzxAsFullZeroExtension();
+        refusesBoundFromHighByteMovzx();
         std::cout << "red-zone framer tests passed\n";
         return 0;
     } catch (const std::exception& error) {

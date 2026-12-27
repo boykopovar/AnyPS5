@@ -1190,7 +1190,7 @@ void frameSegment(
             }
         } else if (op == 0xb6 || op == 0xb7 || op == 0xbe || op == 0xbf) {
             written = reg;
-            if (direct && (op == 0xb6 || op == 0xb7)) source = rm;
+            if (direct && (op == 0xb7 || (op == 0xb6 && (rex != 0 || rm < 4)))) source = rm;
         } else if (op >= 0x40 && op <= 0x4f) {
             written = reg;
         } else if (op >= 0x90 && op <= 0x9f) {
