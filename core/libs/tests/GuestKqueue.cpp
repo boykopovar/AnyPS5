@@ -1391,6 +1391,28 @@ static void WatchedKqueueCountsQueuedPipeNotes() {
     Require(close_nid_postfix(watching) == 0 && close_nid_postfix(watched) == 0);
 }
 
+static void WatchedKqueueReportsFileNoteAsLastEvaluated() {
+    const std::string path = "anyps5-kqueue-oneshot-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const int file = open_nid_postfix(path.c_str(), ReadWrite | Create, 0644);
+    const int watched = kqueue_nid_postfix();
+    const int watching = kqueue_nid_postfix();
+    Require(file >= 0 && watched >= 0 && watching >= 0);
+    Require(write_nid_postfix(file, "a", 1) == 1 && lseek_nid_postfix(file, 0, 0) == 0);
+    const auto ident = static_cast<std::uintptr_t>(file);
+    const auto queue = static_cast<std::uintptr_t>(watched);
+    KernelEvent events[4]{};
+    char byte = 0;
+    Require(Apply(watching, Change(queue, EvfiltRead, EvAdd)) == 0);
+    Require(Apply(watched, Change(ident, EvfiltRead, EvAdd | EvOneshot)) == 0);
+    Require(read_nid_postfix(file, &byte, 1) == 1 && byte == 'a');
+    Require(Poll(watching, events, 4) == 1 && events[0].ident == queue && events[0].data == 1);
+    Require(Poll(watched, events, 4) == 1 && events[0].ident == ident && events[0].flags == EvOneshot && events[0].data == 1);
+    Require(Poll(watched, events, 4) == 0);
+    Require(Poll(watching, events, 4) == 0);
+    Require(close_nid_postfix(watching) == 0 && close_nid_postfix(watched) == 0 && close_nid_postfix(file) == 0);
+    Require(unlink_nid_postfix(path.c_str()) == 0);
+}
+
 static void ReadsBesideBlockedPipeOfWatchedKqueue() {
     const int watched = kqueue_nid_postfix();
     const int watching = kqueue_nid_postfix();
@@ -1400,19 +1422,28 @@ static void ReadsBesideBlockedPipeOfWatchedKqueue() {
     Require(pipe_nid_postfix(blocked) == 0 && pipe_nid_postfix(other) == 0);
     Require(Apply(watched, Change(static_cast<std::uintptr_t>(blocked[0]), EvfiltRead, EvAdd)) == 0);
     Require(Apply(watching, Change(static_cast<std::uintptr_t>(watched), EvfiltRead, EvAdd)) == 0);
+    const int unrelated = kqueue_nid_postfix();
+    Require(unrelated >= 0);
+    std::atomic<bool> entering{false};
     std::atomic<bool> returned{false};
     std::thread reader([&] {
         char byte = 0;
+        entering = true;
         Require(read_nid_postfix(blocked[0], &byte, 1) == 1 && byte == 'x');
         returned = true;
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    char byte = 0;
-    Require(write_nid_postfix(other[1], "y", 1) == 1);
-    Require(read_nid_postfix(other[0], &byte, 1) == 1 && byte == 'y');
-    const int unrelated = kqueue_nid_postfix();
-    KernelEvent events[4]{};
-    Require(unrelated >= 0 && Poll(unrelated, events, 4) == 0);
+    while (!entering) {
+        std::this_thread::yield();
+    }
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    do {
+        char byte = 0;
+        KernelEvent events[4]{};
+        Require(write_nid_postfix(other[1], "y", 1) == 1);
+        Require(read_nid_postfix(other[0], &byte, 1) == 1 && byte == 'y');
+        Require(Poll(unrelated, events, 4) == 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (std::chrono::steady_clock::now() < until);
     Require(!returned);
     Require(write_nid_postfix(blocked[1], "x", 1) == 1);
     reader.join();
@@ -3144,6 +3175,7 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "watched") {
         WatchedKqueueCountsQueuedPipeNotes();
+        WatchedKqueueReportsFileNoteAsLastEvaluated();
         ReadsBesideBlockedPipeOfWatchedKqueue();
         ClearedKqueue();
         ClearedKqueueRechecksTheWatchedCount();
