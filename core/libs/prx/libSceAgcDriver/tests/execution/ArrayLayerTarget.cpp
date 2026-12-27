@@ -619,7 +619,11 @@ bool LayerBorrowBesideUpload(AgcDriver::VulkanDevice& device, std::uint8_t* texe
     std::fill_n(reinterpret_cast<std::uint32_t*>(texels + written * LayerBytes), LayerBytes / sizeof(std::uint32_t), bits(0.125f));
     AgcDriver::GuestMemory::CollectWrites(surface + written * LayerBytes, LayerBytes);
     AgcDriver::GuestMemory::BumpCollectEpoch();
-    if (!AgcDriver::Graphics::HostImportCovers(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), surface, LongArrayBytes) || !AgcDriver::GuestMemory::Watched(surface, LongArrayBytes)) return false;
+    if (!AgcDriver::Graphics::HostImportCovers(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), surface, LongArrayBytes) || !AgcDriver::GuestMemory::Watched(surface, LongArrayBytes)) {
+        StorageTexture::FlushPending(surface, LongArrayBytes, nullptr, "test");
+        device.WaitIdle();
+        return false;
+    }
     const auto own = StorageTexture::FindPending(target, LayerBytes);
     Require(own != nullptr && own->Descriptor().dimension == TextureDimension::k2D && inGuest(0.5f) == 0, name + ": the draw into the slice is not pending in the slice's own image");
     auto& code = StoreCodes[slice];
