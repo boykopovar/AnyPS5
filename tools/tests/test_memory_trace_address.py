@@ -98,6 +98,13 @@ class ParseTests(FeatureRequired):
         with self.assertRaisesRegex(ValueError, "line 1: protect event has no address range"):
             trace.parse_events(["[memory] protect with a truncated record\n"])
 
+    def test_truncated_operation_at_end_of_log(self):
+        for operation in trace.OPERATIONS:
+            for ending in ("", "\r", "\n", "\r\n"):
+                with self.subTest(operation=operation, ending=ending):
+                    with self.assertRaisesRegex(ValueError, f"line 2: {operation} event has no address range"):
+                        trace.parse_events(["other output\n", f"[memory] {operation}{ending}"])
+
     def test_rejects_corrupt_mapping_ranges_at_the_source_line(self):
         invalid = (
             ("protect unavailable fallback=0x2000+0x10", "no address range"),
@@ -359,6 +366,16 @@ class CliTests(FeatureRequired):
                 self.assertEqual(result.stdout, "")
                 self.assertIn("error:", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
+
+    def test_cli_rejects_truncated_final_unmap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "truncated.log"
+            path.write_text("[memory] map anon 0x1000+0x1000\n[memory] unmap", encoding="utf-8")
+            result = subprocess.run([sys.executable, str(TOOL), str(path), "--address", "0x1000"],
+                                    capture_output=True, text=True, encoding="utf-8", timeout=10)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("line 2: unmap event has no address range", result.stderr)
 
     def test_cli_identifies_the_file_of_a_corrupt_mapping(self):
         with tempfile.TemporaryDirectory() as directory:
