@@ -224,6 +224,9 @@ class StaleNoteTests(unittest.TestCase):
             self.assertEqual(output.getvalue(),
                              "note: allow-listed modules that no longer import __emutls_get_address: clean.prx\n")
             self.assertIn("new.prx imports __emutls_get_address from libgcc_s_seh-1.dll", errors.getvalue())
+            self.assertNotIn("current.prx", errors.getvalue())
+            self.assertNotIn("unbuilt.prx", output.getvalue())
+            self.assertNotIn("all are allow-listed", output.getvalue())
 
 
 def minimal_pe():
