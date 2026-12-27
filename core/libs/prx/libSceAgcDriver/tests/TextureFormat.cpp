@@ -589,6 +589,32 @@ void htileFillDropTests() {
     }
     Require(keys() == DccKeys::Clear1111, "a drop must leave a later fill noted outside a dispatch");
     forget();
+    const auto forgetPart = [&](std::size_t begin, std::size_t size) {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(address + begin), size);
+    };
+    constexpr std::size_t parts = 4u;
+    for (const bool recorded : {false, true}) {
+        {
+            PendingHtileFill fill;
+            NoteHtileDepthClear(address - bytes, bytes * parts, 0u, fill.note);
+            forgetPart(bytes, bytes);
+            Require(RegisteredHtileFillCount() == base + 2u && keys() == DccKeys::Uncompressed, "a pending fill that lost its middle must keep both ends pending");
+            if (recorded) fill.Commit();
+        }
+        Require(RegisteredHtileFillCount() == (recorded ? base + 2u : base), recorded ? "a recorded fill must keep the ends beside a replaced range" : "a dropped dispatch must take back every part of its fill that a replacement left");
+        Require(keys() == (recorded ? DccKeys::Clear1111 : DccKeys::Uncompressed), recorded ? "a recorded fill must prove the clear of the part that was kept" : "a dropped dispatch must not leave a sampled clear in a part of its fill");
+        forgetPart(0u - bytes, bytes * parts);
+    }
+    NoteHtileDepthClear(address, bytes);
+    {
+        PendingHtileFill fill;
+        NoteHtileDepthClear(address, bytes, 0u, fill.note);
+        forgetPart(bytes / 2u, bytes / 2u);
+    }
+    Require(keys() == DccKeys::Uncompressed, "a dropped refill must not bring back the replaced part of an earlier fill");
+    Require(RegisteredHtileFillCount() == base + 1u, "a dropped refill must bring back the part of an earlier fill that was not replaced");
+    forget();
     Require(RegisteredHtileFillCount() == base, "the fill drop tests must leave the registry as they found it");
 }
 
