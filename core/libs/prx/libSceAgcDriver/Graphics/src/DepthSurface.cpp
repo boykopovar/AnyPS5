@@ -7502,6 +7502,7 @@ void NoteDepthMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32
     settleImportsUnderFill(address, bytes);
     std::lock_guard lock(surfacesMutex());
     forgetHtileReads(address, bytes);
+    if (HtileFillClears(pattern, false) == 0u && std::erase_if(clearedHtiles(), [&](const auto& cleared) { return PlaneFillCovers(cleared.first, cleared.second, address, bytes); }) != 0u) publishRegisteredHtileFills();
     for (const auto& surface : surfaces()) {
         if (!surface->active->load(std::memory_order_acquire)) continue;
         const auto& target = surface->target;
