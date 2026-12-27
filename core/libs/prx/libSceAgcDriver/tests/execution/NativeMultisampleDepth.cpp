@@ -339,10 +339,10 @@ constexpr std::uintptr_t LowHintStep = std::uintptr_t{1} << 32u;
 
 class TargetMemory {
 public:
-    explicit TargetMemory(std::size_t bytes, bool registerAllocation = false, bool initialise = true, bool gcnAddressable = false) : bytes(bytes), registered(registerAllocation) {
+    explicit TargetMemory(std::size_t bytes, bool registerAllocation = false, bool initialise = true, bool gcnAddressable = false, [[maybe_unused]] std::size_t commitGranule = 0u) : bytes(bytes), registered(registerAllocation) {
 #ifdef _WIN32
         pointer = GuestArena::GuestArenaAllocate_nid_postfix(bytes, 65536u);
-        GuestArena::GuestArenaCommit_nid_postfix(pointer, bytes, PAGE_READWRITE, bytes);
+        GuestArena::GuestArenaCommit_nid_postfix(pointer, bytes, PAGE_READWRITE, commitGranule != 0u ? commitGranule : bytes);
 #else
 #ifdef __linux__
         backing = memfd_create("native-depth-htile-clear", MFD_CLOEXEC | MFD_ALLOW_SEALING);
@@ -3756,14 +3756,18 @@ void CheckClearDispatchSupersedesPlaneWrites(Context context, std::uint32_t frag
     std::printf("Native depth samples=%u: a %s write to the depth plane before a full HTILE clear dispatch is superseded by it, and one after it still refuses\n", fragments, queued ? "queued" : "landed");
 }
 
-#ifndef _WIN32
 void CheckClearOverReleasedDepthPlane(Context context, std::uint32_t fragments) {
     const VkExtent2D extent{129u, 3u};
     const auto depthBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, fragments));
     const auto stencilBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 1u, fragments));
     const auto metadataBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+#ifdef _WIN32
+    constexpr std::size_t ReleaseGranule = 16384u;
+#else
+    constexpr std::size_t ReleaseGranule = 4096u;
+#endif
     for (const bool middle : {false, true}) {
-        TargetMemory memory(depthBytes, true), stencil(stencilBytes, true), metadata(65536u, true);
+        TargetMemory memory(depthBytes, true, true, false, ReleaseGranule), stencil(stencilBytes, true), metadata(65536u, true);
         std::memset(stencil.Data(), 0x5a, stencilBytes);
         const std::uint32_t htileWord = 0xfffffff0u;
         for (std::size_t offset = 0u; offset < metadataBytes; offset += 4u) std::memcpy(metadata.Data() + offset, &htileWord, 4u);
@@ -3783,36 +3787,46 @@ void CheckClearOverReleasedDepthPlane(Context context, std::uint32_t fragments) 
         DepthSurfaceView(context, target);
         const auto words = DepthSampleWords(target);
         Require(CachedSampledTexture(context, words) != nullptr, "native depth for the released depth plane clear check was not imported");
-        const auto unmapOffset = middle ? ((depthBytes / 2u) & ~std::size_t{4095u}) : 0u;
-        const auto unmapBytes = middle ? std::size_t{4096u} : depthBytes;
+        const auto unmapOffset = middle ? ((depthBytes / 2u) & ~(ReleaseGranule - 1u)) : 0u;
+        const auto unmapBytes = middle ? ReleaseGranule : depthBytes;
         struct Restore {
             void* pointer;
             std::size_t bytes;
             ~Restore() {
 #ifdef _WIN32
-                DWORD previous = 0u;
-                VirtualProtect(pointer, bytes, PAGE_READWRITE, &previous);
+                GuestArena::GuestArenaCommit_nid_postfix(pointer, bytes, PAGE_READWRITE, ReleaseGranule);
 #else
                 mprotect(pointer, bytes, PROT_READ | PROT_WRITE);
-#endif
                 GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(pointer, bytes);
+#endif
             }
         } restore{memory.Data() + unmapOffset, unmapBytes};
+#ifndef _WIN32
         Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(memory.Data() + unmapOffset, unmapBytes), "cannot release the native depth plane watch");
+#endif
         {
             GuestAllocations::Mutation mutation;
             mutation.Unmap(memory.Data() + unmapOffset, unmapBytes, [&](const void* pointer, std::size_t bytes, const void*, bool) {
 #ifdef _WIN32
-                DWORD previous = 0u;
-                Require(VirtualProtect(const_cast<void*>(pointer), bytes, PAGE_NOACCESS, &previous) != 0, "cannot release the native depth plane pages");
+                GuestArena::GuestArenaReset_nid_postfix(const_cast<void*>(pointer), bytes);
 #else
                 Require(mprotect(const_cast<void*>(pointer), bytes, PROT_NONE) == 0, "cannot release the native depth plane pages");
 #endif
             });
         }
         RetireUnmappedDepth_nid_no_patch(memory.Address() + unmapOffset, unmapBytes);
-        Require(!AgcDriver::GuestMemory::Watched(memory.Address() + unmapOffset, unmapBytes) && !AgcDriver::GuestMemory::Accessible(memory.Data() + unmapOffset, unmapBytes), "released depth plane fixture is still watched or accessible");
+#ifndef _WIN32
+        Require(!AgcDriver::GuestMemory::Watched(memory.Address() + unmapOffset, unmapBytes), "released depth plane fixture is still watched");
+#endif
+        Require(!AgcDriver::GuestMemory::Accessible(memory.Data() + unmapOffset, unmapBytes), "released depth plane fixture is still accessible");
         Require(DepthSurfaceAt(target.address), "releasing part of the depth plane retired the whole native depth owner");
+        NoteDepthSurfaceWrite(context, target);
+        std::array<std::byte, 1> stored{};
+        Require(ResidentDepthOwnersOver(target.stencilAddress, stencilBytes, true) != 0u, "the released depth plane fixture has no unpublished stencil");
+        AgcDriver::GuestMemory::Read(target.stencilAddress, stored);
+        Require(ResidentDepthOwnersOver(target.stencilAddress, stencilBytes, true) == 0u, "a guest read beside a released depth plane did not publish the stencil plane");
+        Require(stored[0] == std::byte{0x5a} && DepthSurfaceAt(target.address), "a guest read beside a released depth plane returned stale stencil or retired the native depth owner");
+        std::printf("Native depth samples=%u: a guest read beside a %s released depth plane publishes the stencil plane\n", fragments, middle ? "partly" : "fully");
         NoteDepthSurfaceWrite(context, target);
         NoteDepthMetadataFill(target.htileAddress, metadataBytes, htileWord);
         AgcDriver::GuestMemory::StoreOwnBytes(target.htileAddress, metadataBytes, [&] { for (std::size_t offset = 0u; offset < metadataBytes; offset += 4u) std::memcpy(metadata.Data() + offset, &htileWord, 4u); });
@@ -3826,7 +3840,6 @@ void CheckClearOverReleasedDepthPlane(Context context, std::uint32_t fragments) 
         std::printf("Native depth samples=%u: a %s released depth plane keeps its host capture, clear value and remaining-page write refusal\n", fragments, middle ? "partly" : "fully");
     }
 }
-#endif
 
 void CheckInitialOwner(Context context, VkFormat format, std::uint32_t samples, bool one, bool depthOnly) {
     constexpr VkExtent2D extent{5u, 3u};
@@ -7997,10 +8010,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--released-depth-plane-clear") {
-#ifdef _WIN32
-            std::puts("skipped, the released depth plane fixture needs an unwatched host range, and host imports are compared here, not write-watched");
-            return VulkanTestSkipped;
-#else
+            std::unique_lock lock(AgcDriver::GuestMemory::GpuMutex());
             TextureDetiler detiler(context);
             auto publishing = context;
             publishing.detiler = &detiler;
@@ -8012,7 +8022,6 @@ int main(int argc, char** argv) {
             }
             Require(checked != 0u, "no sampled multisampled D32S8 depth for the released depth plane clear check");
             return 0;
-#endif
         }
         if (argc == 2 && std::string_view(argv[1]) == "--expand-gate") {
             const auto supported = [&](std::uint32_t samples, bool stencilPlane) { return DepthSupported(context, stencilPlane ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT, samples) && (!stencilPlane || (context.limits.framebufferStencilSampleCounts & samples) != 0u); };
