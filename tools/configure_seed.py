@@ -105,11 +105,19 @@ def omission_reasons(results, include, exclude):
 
 def prepare_seed(cache, include, exclude, explain):
     results = checks(cache, for_seed=not explain)
+    reasons = omission_reasons(results, include, exclude) if explain else {}
     if explain:
-        for name, reason in sorted(omission_reasons(results, include, exclude).items()):
-            print(f"omitted {name}: {reason}", file=sys.stderr)
         results = seedable(results)
-    return selected(results, include, exclude)
+    found = selected(results, include, exclude)
+    for name, (_, doc) in results.items():
+        if doc.startswith("CHECK_TYPE_SIZE: ") and name not in found:
+            guard = f"HAVE_{name}"
+            if guard in found and found[guard][1].startswith("Result of TRY_COMPILE"):
+                found.pop(guard)
+                reasons[guard] = f"matching type-size result {name} was omitted"
+    for name, reason in sorted(reasons.items()):
+        print(f"omitted {name}: {reason}", file=sys.stderr)
+    return found
 
 
 def render(found):
