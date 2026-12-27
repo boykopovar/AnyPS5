@@ -432,6 +432,43 @@ test("removal preserves output errors and allows another patch", async t => {
   assert.deepEqual(picker.files, []);
 });
 
+test("the readiness note tracks the current pending patch read", async t => {
+  const { get, workers } = await setup(t, "pending-patch-note");
+  const picker = patchPicker(get);
+  await selected(get, workers, "app.zip");
+
+  const firstRead = deferred();
+  const first = new File(["first"], "first.toml");
+  first.arrayBuffer = () => firstRead.promise;
+  picker.files = [first];
+  const pendingFirst = picker.onchange();
+  assert.equal(get("ready-note").textContent, translate("en", "readyReadingPatch", { name: first.name }));
+  assert.equal(get("convert").disabled, true);
+
+  picker.files = [];
+  picker.onchange();
+  assert.match(get("ready-note").textContent, /Libraries:/u);
+  assert.equal(get("convert").disabled, false);
+
+  const secondRead = deferred();
+  const second = new File(["second"], "second.toml");
+  second.arrayBuffer = () => secondRead.promise;
+  picker.files = [second];
+  const pendingSecond = picker.onchange();
+  assert.equal(get("ready-note").textContent, translate("en", "readyReadingPatch", { name: second.name }));
+  assert.equal(get("convert").disabled, true);
+
+  firstRead.resolve(new TextEncoder().encode("first").buffer);
+  await pendingFirst;
+  assert.equal(get("ready-note").textContent, translate("en", "readyReadingPatch", { name: second.name }));
+  assert.equal(get("convert").disabled, true);
+
+  secondRead.resolve(new TextEncoder().encode("second").buffer);
+  await pendingSecond;
+  assert.match(get("ready-note").textContent, /Libraries:/u);
+  assert.equal(get("convert").disabled, false);
+});
+
 test("an oversized game patch is rejected before opening the ZIP destination", async t => {
   let pickers = 0;
   const { get, workers } = await setup(t, "oversized-patch", {

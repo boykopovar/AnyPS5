@@ -177,6 +177,7 @@ function update() {
       : conversionTooLarge ? translate(locale, "conversionTooLargeHint", { target })
       : memoryBlocked ? translate(locale, "readyMemoryRequired")
       : release && needsAcknowledgement ? translate(locale, "readyWarnings")
+      : patchRead?.pending && patchRead.source === patch ? translate(locale, "readyReadingPatch", { name: patch.name })
       : release ? translate(locale, "readyLibraries", { tag: release.tag, mode: multi ? translate(locale, "readyModeBatch") : $("save").value === "disk" ? translate(locale, "readyModeDisk") : translate(locale, "readyModeZip") })
       : translate(locale, "readyLoading"))
     : translate(locale, "readyChooseInput");
