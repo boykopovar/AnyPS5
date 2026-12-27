@@ -1278,3 +1278,10 @@ extern "C" void AgcDriverPipelineBuildProgress_nid_no_patch(std::uint64_t* build
     *replayDone = replay.running != 0 ? replay.done : 0;
     *replayTotal = replay.running != 0 ? replay.total : 0;
 }
+
+extern "C" bool AgcDriverShaderPreparationPending_nid_no_patch(bool& pending) {
+    const auto count = AgcDriver::DriverDetail::RegistrationPreparationsPending();
+    if (!count) return false;
+    pending = *count != 0;
+    return true;
+}

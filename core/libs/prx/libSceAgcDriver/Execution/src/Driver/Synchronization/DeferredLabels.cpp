@@ -96,6 +96,10 @@ std::chrono::microseconds Driver::labelIdleDeadline() {
     return EffectiveLabelIdleDeadline(labelDeadlines());
 }
 
+std::chrono::microseconds Driver::labelIdleFallbackDeadline() {
+    return labelDeadlines().idle;
+}
+
 std::chrono::microseconds Driver::labelFlushBusyDeadline() {
     static const std::chrono::microseconds value = [] {
         const char* text = std::getenv("APS5_LABEL_FLUSH_BUSY_US");
