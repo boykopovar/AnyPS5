@@ -1,4 +1,5 @@
 #define SDL_MAIN_HANDLED
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include <atomic>
@@ -99,6 +100,30 @@ void CheckFlipQueueWakeup(ReleaseAction action) {
     }
 }
 
+void CheckReadyFlipIsReached() {
+    auto cfg = std::make_shared<VideoOutConfig>();
+    cfg->opened = true;
+    cfg->flipStatus.flipPendingNum = 1;
+    cfg->bufferPending[0] = 1;
+    auto request = std::make_shared<FlipRequest>();
+    request->cfg = cfg;
+    request->queue = std::make_shared<FlipQueue>();
+    request->queue->reservations.store(1);
+    request->generation = cfg->generation;
+    request->index = 0;
+    request->reserved = true;
+    request->reuseTicket = cfg->bufferReuse[0].Reserve();
+    Require(cfg->bufferReuse[0].Reached().empty(), "a reserved flip counts as reached before the GPU got to it");
+    request->GpuReached();
+    Require(cfg->bufferReuse[0].Reached().size() == 1, "a flip the GPU got to does not count as reached");
+    request->GpuReady(std::make_shared<AgcDriver::FrameTiming>(1));
+    Require(cfg->bufferReuse[0].Reached().size() == 1, "a ready flip does not count as reached");
+    request->Cancel();
+    Require(cfg->bufferReuse[0].Reached().empty(), "a cancelled flip still counts as reached");
+    request->GpuReached();
+    Require(cfg->bufferReuse[0].Reached().empty(), "a cancelled flip counts as reached again");
+}
+
 void CheckVblankTimesIgnoreALateThread() {
     VideoOutConfig cfg;
     const auto first = KernelGuestClockNanos_nid_no_patch();
@@ -141,6 +166,7 @@ int main() {
     CheckFlipQueueWakeup(ReleaseAction::Cancel);
     CheckFlipQueueWakeup(ReleaseAction::Fail);
     CheckRegisteredSetRefusesMoreBuffers();
+    CheckReadyFlipIsReached();
     std::puts("video_out_buffer_and_flip_wakeup: ok");
     return 0;
 }

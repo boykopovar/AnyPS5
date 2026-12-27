@@ -261,6 +261,20 @@ public:
     }
 };
 
+class ReachedFlipsWait final : public AgcDriver::IRenderingWait {
+    std::shared_ptr<VideoOutConfig> _config;
+    std::uint32_t _index;
+public:
+    ReachedFlipsWait(std::shared_ptr<VideoOutConfig> config, std::uint32_t index) : _config(std::move(config)), _index(index) {}
+    void Wait() override {
+        std::unique_lock lock(_config->mutex);
+        const auto& reuse = _config->bufferReuse[_index];
+        const auto flips = reuse.Reached();
+        _config->vblankCond.wait(lock, _config->shutdownToken, [&] { return _config->failure || _config->Closed() || reuse.AreComplete(flips); });
+        _config->CheckAlive();
+    }
+};
+
 class VideoOutput final : public AgcDriver::IVideoOutput {
 public:
     VideoOutput(std::shared_ptr<VideoOutConfig> config, std::shared_ptr<FlipQueue> requests) : cfg(std::move(config)), queue(std::move(requests)) {}
@@ -270,6 +284,11 @@ public:
         checkConfig(*cfg);
         require(index < VIDEO_OUT_BUFFER_NUM_MAX && cfg->buffers[index].Occupied(), "wait buffer is not registered");
         return std::make_shared<RenderingWait>(cfg, index, cfg->bufferReuse[index].Capture());
+    }
+
+    std::shared_ptr<AgcDriver::IRenderingWait> CaptureReachedFlipsWait(std::uint32_t index) override {
+        require(index < VIDEO_OUT_BUFFER_NUM_MAX, "invalid wait buffer");
+        return std::make_shared<ReachedFlipsWait>(cfg, index);
     }
 
     void WaitForFlipRoom() override {
@@ -428,6 +447,11 @@ void FlipRequest::Cancel() noexcept {
     }
 }
 
+void FlipRequest::GpuReached() {
+    std::lock_guard lock(cfg->mutex);
+    if (reserved && !terminal && index >= 0) cfg->bufferReuse[index].Reach(reuseTicket);
+}
+
 void FlipRequest::GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>& frameTiming) {
     require(frameTiming != nullptr, "missing frame timing");
     timing = frameTiming;
@@ -448,6 +472,7 @@ void FlipRequest::GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>& frameT
         resolveFlipBuffer(*this, *cfg);
         readiness.Mark("locks_validate");
         queuedAt = AgcDriver::FrameTiming::Clock::now();
+        if (index >= 0) cfg->bufferReuse[index].Reach(reuseTicket);
         queue->requests.push_back(shared_from_this());
         readyClockNanos = KernelGuestClockNanos_nid_no_patch();
         ready = true;
