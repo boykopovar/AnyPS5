@@ -33,6 +33,7 @@ WRITE_PAUSE = 1.0
 COMMENT = (f"{MARKER}\nThis pull request is labeled `perf`, so it needs the summary line of a capture on `main` and one with the change, "
            "from the same title, scene and machine, as the Performance report form asks. "
            "Please paste both `aps5-summary.jsonl` lines, attach the two traces and add the output of `tools/trace_digest.py`.")
+TRANSIENT_HTTP_STATUS = re.compile(r"\bHTTP(?:/\d(?:\.\d)?)?\s+(?:status(?:\s+code)?\s+)?(?:500|502|503|504)\b|\bstatus(?:\s+code)?\s*[:= ]\s*(?:500|502|503|504)\b|\breturned error:\s*(?:500|502|503|504)\b", re.I)
 
 
 def gh(*args, attempts=3, delay=0.5):
@@ -43,10 +44,11 @@ def gh(*args, attempts=3, delay=0.5):
             raise ValueError("GitHub CLI 'gh' is required on PATH") from error
         if result.returncode == 0:
             return result.stdout
-        transient = any(code in result.stderr for code in ("500", "502", "503", "504", "server error", "connection reset", "Connection reset", "timed out", "i/o timeout", "TLS handshake", "stream error:", "unexpected EOF",
-                                                          "A connection attempt failed because the connected party did not properly respond",
-                                                          "An existing connection was forcibly closed by the remote host",
-                                                          "An established connection was aborted"))
+        transient = bool(TRANSIENT_HTTP_STATUS.search(result.stderr)) or any(phrase in result.stderr for phrase in (
+            "server error", "connection reset", "Connection reset", "timed out", "i/o timeout", "TLS handshake", "stream error:", "unexpected EOF",
+            "A connection attempt failed because the connected party did not properly respond",
+            "An existing connection was forcibly closed by the remote host",
+            "An established connection was aborted"))
         if attempt + 1 == attempts or not transient:
             raise subprocess.CalledProcessError(result.returncode, ["gh", *args], output=result.stdout, stderr=result.stderr)
         time.sleep(delay * (2 ** attempt))
