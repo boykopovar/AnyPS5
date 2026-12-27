@@ -87,6 +87,15 @@ LONG WINAPI ShrinkSourceInterval(EXCEPTION_POINTERS* info) {
     std::exit(1);
 }
 
+[[gnu::noinline]] void FaultUnderMappingLock(const char* mode) {
+    AddVectoredExceptionHandler(0, EndAfterReport);
+    const auto address = reinterpret_cast<std::uintptr_t>(GuardedSource());
+    std::size_t count = 0;
+    if (std::strcmp(mode, "mappings-read") == 0) GuestArena::GuestArenaComparedPages_nid_no_patch(address, GuardedBytes, nullptr, nullptr);
+    if (std::strcmp(mode, "mappings-write") == 0) GuestArena::GuestArenaAliasRanges_nid_no_patch(address, GuardedBytes, nullptr, 1, &count, nullptr);
+    std::exit(1);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -94,6 +103,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "repeat-fatal") == 0) return TestRepeatedFatal();
     if (argc == 2 && std::strcmp(argv[1], "fault") == 0) FaultHoldingObject();
     if (argc == 2 && std::strncmp(argv[1], "guarded-", 8) == 0) GuardedWildFault(argv[1]);
+    if (argc == 2 && std::strncmp(argv[1], "mappings-", 9) == 0) FaultUnderMappingLock(argv[1]);
     if (argc == 2 && std::strcmp(argv[1], "report") == 0) {
         LibcRegisterFailureReport_nid_no_patch(DroppedReport);
         LibcRegisterFailureReport_nid_no_patch(KeptReport);
