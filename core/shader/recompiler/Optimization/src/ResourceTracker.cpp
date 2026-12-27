@@ -140,23 +140,23 @@ public:
 
     [[nodiscard]] LaneMasks IntoPhi(const IrBlock* block, BlockDominance& dominance) const {
         LaneMasks incoming;
-        for (const IrValue* mask : m_masks) incoming.addDefinedBefore(mask, block, dominance);
+        std::unordered_set<const IrValue*> visited;
+        for (const IrValue* mask : m_masks) incoming.addDefinedBefore(mask, block, dominance, visited);
         std::ranges::sort(incoming.m_masks, std::less<>{});
-        const auto repeated = std::ranges::unique(incoming.m_masks);
-        incoming.m_masks.erase(repeated.begin(), repeated.end());
         return incoming;
     }
 
     auto operator<=>(const LaneMasks&) const = default;
 
 private:
-    void addDefinedBefore(const IrValue* mask, const IrBlock* block, BlockDominance& dominance) {
+    void addDefinedBefore(const IrValue* mask, const IrBlock* block, BlockDominance& dominance, std::unordered_set<const IrValue*>& visited) {
         mask = mask->Resolve();
+        if (!visited.insert(mask).second) return;
         if (mask->HasImmediate() || mask->Parent() == nullptr || (mask->Parent() != block && dominance.Dominates(mask->Parent(), block))) {
             m_masks.push_back(mask);
         } else if (mask->Opcode() == IrOpcode::LogicalAnd && mask->ArgumentCount() == 2u) {
-            addDefinedBefore(mask->Argument(0), block, dominance);
-            addDefinedBefore(mask->Argument(1), block, dominance);
+            addDefinedBefore(mask->Argument(0), block, dominance, visited);
+            addDefinedBefore(mask->Argument(1), block, dominance, visited);
         }
     }
 
