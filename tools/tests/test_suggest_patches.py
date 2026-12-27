@@ -861,6 +861,8 @@ class ValidateMetadataTests(unittest.TestCase):
             ({"category": "nope"}, "invalid category"),
             ({"source": "http://example.com"}, "source must be an HTTPS URL"),
             ({"source": "https://"}, "source must be an HTTPS URL"),
+            ({"source": "https://example.invalid:99999/project"}, "source must be an HTTPS URL"),
+            ({"source": "https://example.invalid:service/project"}, "source must be an HTTPS URL"),
             ({"revision": 0}, "revision must be a positive integer"),
             ({"revision": True}, "revision must be a positive integer"),
             ({"contributors": []}, "contributors must be a nonempty array"),
@@ -876,6 +878,12 @@ class ValidateMetadataTests(unittest.TestCase):
         for change, message in cases:
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, message):
                 suggest_patches.validate_metadata(change)
+
+    def test_source_accepts_valid_default_and_ipv6_ports(self):
+        for source in ("https://example.invalid/project", "https://example.invalid:443/project",
+                       "https://[2001:db8::1]:8443/project"):
+            with self.subTest(source=source):
+                self.assertEqual(suggest_patches.validate_metadata({"source": source}), {"source": source})
 
 
 class ValidateEntryTests(unittest.TestCase):
