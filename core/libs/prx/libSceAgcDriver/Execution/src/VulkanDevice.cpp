@@ -26,6 +26,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Execution/include/OpenXr.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/HeadsetQueue.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Float16ConversionProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Float16NanProbe.hpp"
@@ -203,11 +205,13 @@ std::string ComputePipelineBuildDetails(std::uint64_t program, ComputeBuildOrigi
     return text;
 }
 
-DeviceQueuePlan PlanDeviceQueues(std::span<const VkQueueFamilyProperties> families, std::uint32_t family, bool settles, bool sparseBinding, bool presents) {
+DeviceQueuePlan PlanDeviceQueues(std::span<const VkQueueFamilyProperties> families, std::uint32_t family, bool settles, bool sparseBinding, bool presents, bool headset) {
     DeviceQueuePlan plan;
     const auto count = static_cast<std::uint32_t>(families.size());
+    plan.headset = headset && family < count && families[family].queueCount >= 2;
+    const auto familyQueues = family < count ? families[family].queueCount - (plan.headset ? 1u : 0u) : 0u;
     if (settles) {
-        if (family < count && families[family].queueCount >= 2) {
+        if (familyQueues >= 2) {
             plan.mainCount = 2;
             plan.settle = true;
             plan.settleFamily = family;
@@ -223,12 +227,13 @@ DeviceQueuePlan PlanDeviceQueues(std::span<const VkQueueFamilyProperties> famili
         }
     }
     if (presents && family < count) {
-        if (const auto index = SelectPresentQueue(families[family].queueCount, plan.mainCount)) {
+        if (const auto index = SelectPresentQueue(familyQueues, plan.mainCount)) {
             plan.present = true;
             plan.presentIndex = *index;
             plan.mainCount = *index + 1;
         }
     }
+    if (plan.headset) plan.headsetIndex = plan.mainCount++;
     if (!sparseBinding) return plan;
     const auto taken = [&](std::uint32_t index) { return plan.settle && index == plan.settleFamily ? plan.settleIndex + 1 : 0u; };
     const auto binds = [&](std::uint32_t index) { return index != family && families[index].queueCount > taken(index) && (families[index].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0; };
@@ -1589,6 +1594,7 @@ struct VulkanDevice::State {
     }
 
     ~State() {
+        OpenXr::EndSession(device);
         if (textureService != nullptr) textureService->StopAndJoinWorker();
         if (journalReplay != nullptr) {
             journalReplay->Cancel();
@@ -1953,6 +1959,30 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
             state->swapchainColorSpaces = true;
         }
     }
+    std::vector<std::string> headsetExtensions;
+    if (OpenXr::Requested() && OpenXr::Prepare()) {
+        std::uint32_t xrAvailableCount = 0;
+        const auto xrEnumerateExtensions = state->InstanceFunction<PFN_vkEnumerateInstanceExtensionProperties>("vkEnumerateInstanceExtensionProperties");
+        check(xrEnumerateExtensions(nullptr, &xrAvailableCount, nullptr), "vkEnumerateInstanceExtensionProperties");
+        std::vector<VkExtensionProperties> xrAvailable(xrAvailableCount);
+        check(xrEnumerateExtensions(nullptr, &xrAvailableCount, xrAvailable.data()), "vkEnumerateInstanceExtensionProperties");
+        const auto minimumVersion = OpenXr::MinimumVulkanVersion();
+        const auto enumerateVersion = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(state->instanceProc(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
+        std::uint32_t loaderVersion = VK_API_VERSION_1_0;
+        if (enumerateVersion != nullptr) check(enumerateVersion(&loaderVersion), "vkEnumerateInstanceVersion");
+        headsetExtensions = OpenXr::InstanceExtensions();
+        const auto missing = std::find_if(headsetExtensions.begin(), headsetExtensions.end(), [&](const auto& name) { return std::none_of(xrAvailable.begin(), xrAvailable.end(), [&](const auto& item) { return name == item.extensionName; }); });
+        if (missing != headsetExtensions.end()) {
+            OpenXr::Disable(("the Vulkan loader does not offer the instance extension " + *missing).c_str());
+        } else if (minimumVersion > loaderVersion) {
+            OpenXr::Disable("the runtime needs a newer Vulkan loader");
+        } else {
+            application.apiVersion = std::max(application.apiVersion, minimumVersion);
+            for (const auto& name : headsetExtensions) {
+                if (std::none_of(instanceExtensions.begin(), instanceExtensions.end(), [&](const char* item) { return name == item; })) instanceExtensions.push_back(name.c_str());
+            }
+        }
+    }
 #ifdef __APPLE__
     instanceExtensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
     create.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
@@ -1977,6 +2007,8 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     std::vector<VkPhysicalDevice> devices(count);
     check(enumerate(state->instance, &count, devices.data()), "vkEnumeratePhysicalDevices");
     devices.resize(count);
+    const VkPhysicalDevice openXrDevice = OpenXr::PreferredPhysicalDevice(state->instance);
+    if (openXrDevice != VK_NULL_HANDLE) APS5_LOG_OUT("[openxr] the runtime wants physical device %p", reinterpret_cast<void*>(openXrDevice));
     VkPhysicalDevice selected = VK_NULL_HANDLE;
     std::uint32_t family = 0;
     int selectedRank = -1;
@@ -2022,7 +2054,8 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         }
         if (requestedIndex.has_value() && deviceIndex != *requestedIndex) continue;
         if (requestedName != nullptr && !matchesRequest(properties.deviceName)) continue;
-        const int rank = explicitRequest ? 4 : rankDeviceType(properties.deviceType);
+        const bool headsetDevice = physical == openXrDevice && properties.apiVersion >= application.apiVersion;
+        const int rank = headsetDevice ? 5 : explicitRequest ? 4 : rankDeviceType(properties.deviceType);
         if (rank <= selectedRank) {
             continue;
         }
@@ -2077,6 +2110,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     if (selected == VK_NULL_HANDLE) {
         throw VulkanUnavailable(window ? "Vulkan: no Vulkan 1.1 device with graphics, compute and swapchain presentation" : "Vulkan: no Vulkan 1.1 graphics and compute queue");
     }
+    if (selectedRank != 5) OpenXr::Disable("the GPU the runtime needs is not usable for this device");
     APS5_LOG_OUT("Physical device selected physical=%p queueFamily=%u", reinterpret_cast<void*>(selected), family);
     VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     properties.pNext = &state->subgroup;
@@ -2678,7 +2712,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     queueInfo.queueFamilyIndex = family;
     queueInfo.queueCount = 1;
     queueInfo.pQueuePriorities = &priority;
-    const float priorities[3]{1.0f, 1.0f, 1.0f};
+    const float priorities[4]{1.0f, 1.0f, 1.0f, 1.0f};
 #ifdef _WIN32
     const bool settles = true;
 #else
@@ -2733,7 +2767,8 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     require(available.independentBlend, "device lacks independentBlend, required for color targets with different blend states");
     enabled.independentBlend = VK_TRUE;
     enabled.robustBufferAccess = available.robustBufferAccess;
-    const auto plan = PlanDeviceQueues(queues, family, settles, available.sparseBinding == VK_TRUE, window != nullptr);
+    const auto plan = PlanDeviceQueues(queues, family, settles, available.sparseBinding == VK_TRUE, window != nullptr, window != nullptr && OpenXr::Prepared());
+    if (window != nullptr && !plan.headset) OpenXr::Disable("the graphics queue family has no second queue");
     const bool settleQueue = plan.settle;
     const auto settleFamily = plan.settleFamily;
     const auto settleIndex = plan.settleIndex;
@@ -2878,6 +2913,14 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     deviceInfo.pEnabledFeatures = &enabled;
     const char* calibratedTimestamps = !PerformanceTrace::Configured() ? nullptr : hasExtension(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) ? VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME : hasExtension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) ? VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME : nullptr;
     if (calibratedTimestamps != nullptr) deviceExtensions.push_back(calibratedTimestamps);
+    headsetExtensions = OpenXr::DeviceExtensions();
+    if (const auto missing = std::find_if(headsetExtensions.begin(), headsetExtensions.end(), [&](const auto& name) { return !hasExtension(name.c_str()); }); missing != headsetExtensions.end()) {
+        OpenXr::Disable(("the GPU does not offer the device extension " + *missing).c_str());
+        headsetExtensions.clear();
+    }
+    for (const auto& name : headsetExtensions) {
+        if (std::none_of(deviceExtensions.begin(), deviceExtensions.end(), [&](const char* item) { return name == item; })) deviceExtensions.push_back(name.c_str());
+    }
     deviceInfo.enabledExtensionCount = static_cast<std::uint32_t>(deviceExtensions.size());
     deviceInfo.ppEnabledExtensionNames = deviceExtensions.data();
     if (state->meshShader) {
@@ -3642,6 +3685,16 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     }
     state->journalReplayPending.store(!compileOnly, std::memory_order_release);
     if (window != nullptr) startJournalReplay();
+    if (plan.headset) {
+        OpenXr::SessionVulkan headset;
+        headset.instance = state->instance;
+        headset.physicalDevice = selected;
+        headset.device = state->device;
+        headset.queueFamily = family;
+        headset.queueIndex = plan.headsetIndex;
+        headset.instanceProc = state->instanceProc;
+        if (!OpenXr::StartSession(headset)) OpenXr::Disable("the session did not start");
+    }
 }
 
 void VulkanDevice::startJournalReplay() {
@@ -4064,6 +4117,8 @@ void VulkanDevice::DropGraphicsPipelines() {
     Graphics::ClearCachedPipelines(state->device);
 }
 
+void VulkanDevice::EndHeadsetSession() { OpenXr::EndSession(state->device); }
+
 void VulkanDevice::WaitIdle() {
     APS5_LOG_CHARS_OUT_DEBUG("VulkanDevice::WaitIdle begin");
     static_cast<void>(Graphics::StorageTexture::StoreDrawnLinear("wait idle"));
@@ -4080,6 +4135,7 @@ void VulkanDevice::WaitIdle() {
     if (state->sparseQueue != VK_NULL_HANDLE) sparseQueueLock.lock();
     {
         const Graphics::QueueAccess access(state->queue);
+        std::lock_guard headsetLock(Graphics::HeadsetQueueMutex());
         check(state->DeviceFunction<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(state->device), "vkDeviceWaitIdle");
     }
     Graphics::CheckPixelFunctionLds(graphicsContext());
@@ -6057,6 +6113,9 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.spannedUnreachableStays = std::getenv("APS5_SPANNED_UNREACHABLE_STAYS") != nullptr;
     target.spannedUnreachableVerify = std::getenv("APS5_VERIFY_SPANNED_UNREACHABLE_STAYS") != nullptr;
     target.twoLaneSpanReadInline = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_NO_TWO_LANE_SPAN_READ_INLINE") == nullptr;
+#ifdef _WIN32
+    target.laneReadShuffle = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_NO_LANE_READ_SHUFFLE") == nullptr;
+#endif
     target.allowBdaLookupUnroll = state->driverId == VK_DRIVER_ID_MESA_LLVMPIPE;
     target.inlineNanRepairs = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_SPLIT_NAN_REPAIRS") == nullptr;
     target.sharedInt64Atomics = state->sharedInt64Atomics;

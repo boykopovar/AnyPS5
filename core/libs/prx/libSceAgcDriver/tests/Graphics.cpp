@@ -2798,14 +2798,22 @@ void ReversedComponentOrderBlendTests() {
         twoTargets.context[0x8e] = 0xffu;
         twoTargets.context[0x8f] = 0xffu;
         twoTargets.context[0x1e1] = 0;
-        expectFailure([&] { DecodeState(twoTargets); }, "reversed component order through a second source color needs that target to be the shader's only color export");
+        expectFailure([&] { DecodeState(twoTargets); }, "reversed component order through a second source color needs that target to be the draw's only written color target");
+        auto oneWritten = twoTargets;
+        oneWritten.context[0x8e] = 0xfu;
+        const auto written = DecodeState(oneWritten);
+        Require(written.colors.size() == 1 && written.reversedBlend != 0u, "a reversed target beside an export that no target takes was not blended through a second source color");
+        ShaderRecompiler::ShaderPixelStageInfo exports{};
+        exports.targetOutputMode = {9u, 9u};
+        AgcDriver::Graphics::DropUnwrittenExports(written, exports);
+        Require(exports.targetOutputMode == std::array<std::uint8_t, 8>{9u}, "the export that no target takes was kept beside the second source color");
         twoTargets.context[0x1e0] = 0x40000101u;
         const auto two = DecodeState(twoTargets);
         Require(two.colors.size() == 2 && two.reversedBlend == 0u && two.blends.at(0).srcColorBlendFactor == VK_BLEND_FACTOR_ONE && two.blends.at(0).dstColorBlendFactor == VK_BLEND_FACTOR_ONE, "a reversed target blended by Vulkan alone was refused next to a second target");
         twoTargets.context[0x31c + 0xfu] |= swap << 11u;
         twoTargets.context[0x1e0] = 0x65010504u;
         twoTargets.context[0x1e1] = 0x40000101u;
-        expectFailure([&] { DecodeState(twoTargets); }, "reversed component order through a second source color needs that target to be the shader's only color export");
+        expectFailure([&] { DecodeState(twoTargets); }, "reversed component order through a second source color needs that target to be the draw's only written color target");
         auto alphaReader = twoTargets;
         alphaReader.context[0x31c + 0xfu] &= ~(3u << 11u);
         alphaReader.context[0x1e0] = 0x40000e0du;
@@ -15619,11 +15627,15 @@ void unorm4_4_4_4TargetTests() {
         offCentre.context.pixel->iteratesSamples = rasterizedState.perSampleShading;
         offCentre.context.pixel->sampleLocations = AgcDriver::Graphics::PixelSampleLocations(rasterizedState, *offCentre.context.pixel);
         Require(std::ranges::any_of(offCentre.context.pixel->sampleLocations, [](std::uint8_t location) { return location != 0u; }), "a 2-sample rasterizer's merge did not pass its off-centre sample locations");
-        offCentre.target.supportedCapabilities = capabilities;
+        const std::array<std::uint32_t, 4> noInterpolationFunctions{spv::CapabilityShader, spv::CapabilityFragmentShaderPixelInterlockEXT, spv::CapabilityStorageImageReadWithoutFormat, spv::CapabilityStorageImageMultisample};
+        offCentre.target.supportedCapabilities = noInterpolationFunctions;
         offCentre.target.fragmentShaderBarycentricEnabled = false;
         expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(offCentre)); }, "its centre-located barycentrics would follow the sample");
-        offCentre.target.fragmentShaderBarycentricEnabled = true;
-        static_cast<void>(ShaderRecompiler::Recompile(offCentre));
+        offCentre.target.supportedCapabilities = capabilities;
+        for (const bool barycentrics : {false, true}) {
+            offCentre.target.fragmentShaderBarycentricEnabled = barycentrics;
+            static_cast<void>(ShaderRecompiler::Recompile(offCentre));
+        }
         alignas(16) static std::array<std::uint32_t, 4> counted{};
         static const std::array<std::uint32_t, 4> counter{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(counted.data())), static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(counted.data()) >> 32u) & 0xffffu, 16u, 0x31016facu};
         constexpr std::array<std::uint32_t, 6> countingCode{0x7e000281u, 0xe0c80000u, 0x80000000u, 0xf800180fu, 0x07060504u, 0xbf810000u};
@@ -16330,6 +16342,51 @@ void validationTests() {
             clamped.resource.fields[3] |= 2u << 28u;
             const std::array selective{attribute, clamped};
             Require(!AgcDriver::Graphics::ZeroFetchVertex(selective).has_value(), "an attribute with out-of-bounds select 2 was taken to read zeros past its records");
+            using AgcDriver::Graphics::ZeroFetchAllZeroPadded;
+            auto zeroPadded = attribute;
+            zeroPadded.resource.fields[3] &= ~(3u << 28u);
+            auto livePastRecords = zeroPadded;
+            livePastRecords.resource.fields[3] |= 1u << 28u;
+            Require(ZeroFetchAllZeroPadded(std::array{zeroPadded, zeroPadded}), "OOB_SELECT 0 attributes were not treated as zero-padded");
+            Require(!ZeroFetchAllZeroPadded(std::array{zeroPadded, livePastRecords}), "an OOB_SELECT 1 attribute was taken as zero-padded");
+            auto zeroStrideLive = livePastRecords;
+            zeroStrideLive.resource.fields[1] &= ~(0x3fffu << 16u);
+            Require(!ZeroFetchAllZeroPadded(std::array{zeroPadded, zeroStrideLive}), "an OOB_SELECT 1 zero-stride attribute with records was taken as zero-padded");
+            auto zeroStrideSelect2 = zeroPadded;
+            zeroStrideSelect2.resource.fields[1] &= ~(0x3fffu << 16u);
+            zeroStrideSelect2.resource.fields[3] = (zeroStrideSelect2.resource.fields[3] & ~(3u << 28u)) | (2u << 28u);
+            Require(ZeroFetchAllZeroPadded(std::array{zeroPadded, zeroStrideSelect2}), "a zero-stride OOB_SELECT 2 attribute blocked the all-base clamp");
+            using AgcDriver::Graphics::ZeroFetchBaseRecord;
+            Require(ZeroFetchBaseRecord(9u, 0u, 10u) == 9u && ZeroFetchBaseRecord(9u, 3u, 6u) == 9u, "a base vertex past the zero record did not select the zero record");
+            Require(!ZeroFetchBaseRecord(9u, 0u, 8u).has_value() && !ZeroFetchBaseRecord(9u, 3u, 5u).has_value() && !ZeroFetchBaseRecord(0u, 0u, 10u).has_value() && !ZeroFetchBaseRecord(9u, 0u, 0xffffffffu).has_value(), "a reachable index or no zero record was treated as past every record");
+            using AgcDriver::Graphics::ZeroFetchClampFor;
+            const auto beyondZero = ZeroFetchClampFor(6776u, 0u, 456u, 137585888u);
+            Require(beyondZero && beyondZero->limit == 0u && beyondZero->vertexOffset == 6776u && beyondZero->baseRecord, "a base vertex past every record did not clamp to the zero record");
+            const auto clampedPast = ZeroFetchClampFor(100u, 150u, 200u, 0u);
+            Require(!clampedPast.has_value(), "a base vertex less than the slack past the zero record was clamped");
+            const auto smallBase = ZeroFetchClampFor(1u, 0u, 300u, 1000u);
+            Require(!smallBase.has_value(), "a small draw with a large base vertex was clamped without saving vertex bytes");
+            const auto pastSlack = ZeroFetchClampFor(100u, 150u, 0x10000u + 200u, 0u);
+            Require(pastSlack && pastSlack->limit == 0u && pastSlack->vertexOffset == 100u && pastSlack->baseRecord, "a base vertex far past the zero record did not clamp to the zero record");
+            using AgcDriver::Graphics::ZeroFetchBasePastSlack;
+            Require(ZeroFetchBasePastSlack(9u, 9u + 0x10000u, 0u) && !ZeroFetchBasePastSlack(9u, 8u + 0x10000u, 0u), "the zero-record slack boundary is wrong");
+            Require(!ZeroFetchBasePastSlack(1u, 300u, 1000u), "a small draw with a large base vertex passed the zero-record slack");
+            const auto allHigh = ZeroFetchClampFor(9u, 0xffffffffu, 0xffffffffu, 0u);
+            Require(allHigh && allHigh->limit == 0u && allHigh->vertexOffset == 9u && allHigh->baseRecord, "indices far past every record did not keep the zero record as their effective vertex");
+            const auto trimmedFetch = ZeroFetchClampFor(9u, 2u, 0x30000u, 0u);
+            Require(trimmedFetch && trimmedFetch->limit == 9u && trimmedFetch->vertexOffset == 0u && !trimmedFetch->baseRecord, "a large index past the zero record did not keep the existing clamp");
+            using AgcDriver::Graphics::VertexFetchAliasesTarget;
+            Require(!VertexFetchAliasesTarget(0x1000u, 0xa0u, 0x90u, true, true, 0x1090u, 0x10u), "a clamped strided per-vertex fetch was treated as aliasing the target");
+            Require(VertexFetchAliasesTarget(0x1000u, 0xa0u, 0x90u, false, true, 0x1090u, 0x10u), "an unclamped fetch over the color target was accepted");
+            Require(!VertexFetchAliasesTarget(0x1000u, 0xf0u, 0x90u, false, true, 0x1000u, 0x40u), "an unaffected fetch was checked before its firstByte");
+            Require(!VertexFetchAliasesTarget(0x1000u, 0xa0u, 0x90u, false, false, 0x1090u, 0x10u), "a fetch without a color target aliased it");
+            using AgcDriver::Graphics::IndexedVertexRangeFits;
+            Require(IndexedVertexRangeFits(0u, 456u, 137585888u) && IndexedVertexRangeFits(100u, 0x80000000u, 0x7fffffffu), "a vertex range within 32 bits was refused");
+            Require(!IndexedVertexRangeFits(100u, 0x80000001u, 0x7fffffffu), "an expanded draw whose original vertex range overflowed was admitted for the all-base clamp");
+            Require(!IndexedVertexRangeFits(0u, 1u, 0xffffffffu), "a negative base vertex range was admitted");
+            Require(!ZeroFetchClampFor(9u, 2u, 9u, 0u).has_value() && !ZeroFetchClampFor(std::nullopt, 0u, 0x30000u, 0u).has_value(), "a small index past the zero record or no zero record was clamped");
+            Require(!ZeroFetchClampFor(0u, 0u, 200u, 0u).has_value() && !ZeroFetchClampFor(0x80000000u, 0x80000000u, 0x80000000u, 0u).has_value(), "a zero or unreachable zero record clamped every index");
+            Require(!ZeroFetchClampFor(6776u, 0u, 456u, 137585888u, 0x10000u, false).has_value(), "an indirect draw whose base vertex puts every fetch past the zero record was clamped");
             std::array<std::uint32_t, 4> indices{0xffffffffu, 2u, 0x12345u, 0xffffffffu};
             const auto clampedTo = [](const auto& bounds, std::uint32_t lowest, std::uint32_t highest) { return bounds.has_value() && bounds->lowest == lowest && bounds->highest == highest; };
             Require(clampedTo(AgcDriver::Graphics::ClampDrawIndices(std::as_writable_bytes(std::span(indices)), 4, true, 9u), 2u, 9u) && indices == std::array<std::uint32_t, 4>{0xffffffffu, 2u, 9u, 0xffffffffu}, "clamping kept an index past the limit or moved a restart index");
@@ -16484,6 +16541,32 @@ void validationTests() {
         attribute.resource.fields = {0x1000, 12u << 16u, 3, 74u << 12u};
         expectFailure([&] { AgcDriver::Graphics::BuildVertexInputLayout(context, std::span(&attribute, 1)); }, "device does not support vertex format 106");
         expectFailure([&] { AgcDriver::Graphics::VertexReadBytes(attribute, VK_FORMAT_R32G32B32A32_SFLOAT); }, "is not a form of");
+    }
+    {
+        // Position export reads v0..v3; the second shader first copies the vertex index from v5 into v0.
+        alignas(256) static constexpr std::array<std::uint32_t, 3> indexUnusedCode{0xf80008cfu, 0x03020100u, 0xbf810000u};
+        alignas(256) static constexpr std::array<std::uint32_t, 4> indexUsedCode{0x7e000305u, 0xf80008cfu, 0x03020100u, 0xbf810000u};
+        static constexpr std::array<std::uint32_t, 7> capabilities{spv::CapabilityShader, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityFloat16, spv::CapabilityInt16, spv::CapabilityClipDistance};
+        const auto compile = [&](const std::span<const std::uint32_t> code) {
+            ShaderRecompiler::RecompileRequest request{};
+            request.shader = {ShaderRecompiler::ShaderStage::Vertex, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}};
+            request.context.waveSize = 64u;
+            request.context.vertex = ShaderRecompiler::ShaderVertexStageInfo{};
+            request.target.vulkanVersion = 0x00401000u;
+            request.target.spirvVersion = 0x00010300u;
+            request.target.subgroupSize = 64;
+            request.target.supportedCapabilities = capabilities;
+            request.target.supportedExtensions = {};
+            request.useCache = false;
+            return ShaderRecompiler::Recompile(request);
+        };
+        const auto indexUnused = compile(indexUnusedCode);
+        const auto indexUsed = compile(indexUsedCode);
+        const std::array<AgcDriver::Graphics::CompiledShader, 1> unobservedShaders{{{ShaderRecompiler::ShaderStage::Vertex, &indexUnused, 0}}};
+        const std::array<AgcDriver::Graphics::CompiledShader, 1> observedShaders{{{ShaderRecompiler::ShaderStage::Vertex, &indexUsed, 0}}};
+        Require(!indexUnused.observesVertexIndex, "a vertex shader not reading its index was taken to observe it");
+        Require(indexUsed.observesVertexIndex, "a vertex shader reading its vertex index was not detected");
+        Require(!AgcDriver::Graphics::ShadersObserveVertexIndex(unobservedShaders) && AgcDriver::Graphics::ShadersObserveVertexIndex(observedShaders), "the all-base clamp eligibility did not follow the shader's vertex-index observation");
     }
     for (const auto capability : {spv::CapabilityInt64Atomics, spv::CapabilityInt64ImageEXT}) {
         ShaderRecompiler::RecompileResult vertex;
@@ -17565,14 +17648,6 @@ void pipelineDeferredBuildTests(bool refuseBackground) {
         const PipelineSetLayouts resources{mainLayout, fragmentLayout, true, *mainKey, fragmentKey};
         Require(ResidentPipelineOrDeferredBuild(context, State{}, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &hash) == nullptr && hash == 0, "a cold deferred pipeline was returned before its build");
     }
-    if (refuseBackground) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (AgcDriver::PipelineCompileMemory().Skipped() == skipped) {
-            Require(std::chrono::steady_clock::now() < deadline, "the deferred pipeline did not honor the compile reserve");
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        Require(mock.pipelineCreateCount == created, "Vulkan built the deferred pipeline despite the compile reserve");
-    }
     const auto copiedVertex = *vertex;
     vertex.reset();
     mainKey.reset();
@@ -17586,6 +17661,7 @@ void pipelineDeferredBuildTests(bool refuseBackground) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     Require(mock.pipelineCreateCount > created, "the deferred build created no pipeline");
+    Require(AgcDriver::PipelineCompileMemory().Skipped() == skipped, "the deferred build was refused to keep the compile reserve");
     const auto built = mock.pipelineCreateCount;
     Require(CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders) == resident && mock.pipelineCreateCount == built, "the deferred build stored a pipeline under another key than the draw's");
     VertexInputLayout other;
@@ -17605,7 +17681,7 @@ bool waitUntil(const std::function<bool()>& ready) {
     return true;
 }
 
-void pipelineDeferredBuildStopTests() {
+void pipelineDeferredBuildMemoryTests() {
     using namespace AgcDriver::Graphics;
     using AgcDriver::CompileMemory;
     mock = MockVulkan{};
@@ -17626,28 +17702,16 @@ void pipelineDeferredBuildStopTests() {
     const std::array<std::uint32_t, 1> fragmentKey{62};
     const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), makeHandle<VkDescriptorSetLayout>(), true, mainKey, fragmentKey};
     Require(DefersPipelineBuild(shaders), "APS5_ASYNC_PIPELINE_WORDS=1 did not defer a pipeline with SPIR-V");
-    const auto created = mock.pipelineCreateCount;
-    std::atomic<bool> cleared{false};
-    std::thread clearing;
-    bool parked = false;
-    bool clearedWhileHeld = false;
     {
         const CompileMemory::Background hold(memory, 0);
         Require(hold.Admitted(), "the fixture could not hold a background compile");
-        std::uint64_t hash = 1;
-        Require(ResidentPipelineOrDeferredBuild(context, State{}, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &hash) == nullptr, "a cold deferred pipeline was returned before its build");
-        parked = waitUntil([&] { return memory.BackgroundWaiting() == 1; });
-        clearing = std::thread([&] {
-            ClearCachedPipelines(context.device);
-            cleared.store(true, std::memory_order_release);
-        });
-        clearedWhileHeld = waitUntil([&] { return cleared.load(std::memory_order_acquire); });
+        const auto build = [&] { return ResidentPipelineOrDeferredBuild(context, State{}, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, nullptr); };
+        Require(build() == nullptr, "a cold deferred pipeline was returned before its build");
+        Require(waitUntil([&] { return build() != nullptr; }), "a deferred build waited for a background compile to free memory while its draws were skipped");
+        Require(memory.BackgroundWaiting() == 0 && memory.Skipped() == 0, "a deferred build asked for a background admission");
     }
-    clearing.join();
-    Require(parked, "the deferred build did not wait for compile memory admission");
-    Require(clearedWhileHeld, "clearing a device's pipelines waited for a deferred build that was still waiting for compile memory admission");
-    Require(mock.pipelineCreateCount == created, "a deferred build stopped by its device's teardown still created a pipeline");
-    Require(mock.live == 0, "the stopped deferred build leaked Vulkan objects");
+    ClearCachedPipelines(context.device);
+    Require(mock.live == 0, "the deferred build leaked Vulkan objects");
 }
 
 void pipelineLibraryRelinkStopTests() {
@@ -20270,9 +20334,9 @@ int main(int argc, char** argv) {
             std::cout << "pipeline store bound follows the evicted pipelines that come back\n";
             return 0;
         }
-        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build-stop") {
-            pipelineDeferredBuildStopTests();
-            std::cout << "a deferred build waiting for compile memory leaves when its device's pipelines are cleared\n";
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build-memory") {
+            pipelineDeferredBuildMemoryTests();
+            std::cout << "a deferred build compiles while a background compile holds memory\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-library-relink-stop") {
