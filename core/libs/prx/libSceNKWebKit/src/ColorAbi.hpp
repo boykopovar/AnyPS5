@@ -27,6 +27,7 @@
 #pragma once
 
 #include "prx/libSceNKWebKit/src/FastAllocated.hpp"
+#include "prx/libSceNKWebKit/src/GuestValue.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <algorithm>
@@ -72,6 +73,10 @@ public:
         };
         return m_value >> ColorFlagsShift == other.m_value >> ColorFlagsShift
             && std::equal(std::begin(components->values), std::end(components->values), otherComponents->values, isSame);
+    }
+
+    void RequireStorage(const char* function) const {
+        if (m_value & OutOfLineColorFlag) RequireWritableGuest(Components(), sizeof(ColorComponents), function);
     }
 
     std::uint64_t Value() const { return m_value; }
