@@ -1918,6 +1918,7 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
     }
     registered = LockRegisteredGuestThread(thread);
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
+    std::optional<TimedWait::DeliveryDeferral> joinDelivery;
     {
         std::unique_lock lock(thread->_join_mtx);
         if (thread->_detached) return SCE_KERNEL_ERROR_EINVAL;
@@ -1955,7 +1956,12 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
             }
         }
         thread->_joining = false;
-        if (thread->_joined.exchange(true, std::memory_order_acq_rel)) return SCE_KERNEL_ERROR_ESRCH;
+        joinDelivery.emplace();
+        if (thread->_joined.exchange(true, std::memory_order_acq_rel)) {
+            joinDelivery.reset();
+            TimedWait::DeliverDeferred();
+            return SCE_KERNEL_ERROR_ESRCH;
+        }
     }
 #ifdef _WIN32
     thread->_collected_cv.notify_all();
@@ -1969,6 +1975,8 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
     void* const returned = thread->_retval;
     const bool stored = !retval || GuestCopyOut_nid_no_patch(retval, &returned, sizeof(returned));
     RetainJoinedThread(thread);
+    joinDelivery.reset();
+    TimedWait::DeliverDeferred();
     return stored ? SCE_OK : SCE_KERNEL_ERROR_EFAULT;
 }
 
